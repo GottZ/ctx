@@ -24,9 +24,9 @@ hermes ctx-discord-policy routing set <server id> <profile>   on the host: run a
   configuration on the host. Nothing in Discord can extend it: no role, no server admin, no guidance text.
 - **Members can talk to the bot.** They mention it, reply to it, call it by one of its names ("Nova, …",
   "hey Nova"), or react to a message with the server's wake emoji; in a conversation channel the bot reads along
-  and joins in when it has something to add. Their turns run without tools, except the member tools you allow
-  for that server: the current channel's recent messages, linked messages, skills you name, entries of your
-  knowledge sources you name.
+  and joins in when it has something to add, and posts nothing when it has not. Their turns run without tools,
+  except the member tools you allow for that server: the current channel's recent messages, linked messages,
+  skills you name, entries of your knowledge sources you name.
 - **Links and channels in a message.** When a message links Discord messages or mentions channels, the bot sees
   that content as quoted data, read with the rights of the person who wrote the message. In members' turns only
   what everyone who sees the answer may read.

@@ -173,6 +173,25 @@ def _in_guild(event: Any) -> bool:
     return bool(getattr(getattr(event, "source", None), "guild_id", None))
 
 
+def _expect_no_reply_when_ambient(adapter: Any, event: Any) -> None:
+    """Tell Hermes that a turn in ambient mode expects no reply (``MessageEvent.reply_expected = False``).
+
+    In ambient mode the bot reads along and the prompt lets the model answer ``NO_REPLY``
+    (``prompts.assemble.SILENCE_RULE``). Hermes keeps such an answer silent only for an event that says no
+    reply is expected; its Discord adapter leaves the field unset, and Hermes then posts its notice ("The
+    model returned only a silence marker for a message that needed a reply") into the channel instead. Only
+    an unset field is written, only on a Hermes whose event has the field, and only for a route in ambient
+    mode: an addressed message that ends in a bare marker keeps Hermes' notice."""
+    if getattr(event, "reply_expected", True) is not None:
+        return                                       # no such field on this Hermes, or already decided
+    binding = RUNTIME.bots.for_adapter(adapter)
+    if binding is None:
+        return
+    candidate = authority.candidate_for_event(event, bot_id=binding.bot_id)
+    if candidate is not None and candidate.mode == AMBIENT:
+        event.reply_expected = False
+
+
 def _make_event_gate(original: Any) -> Any:
     async def policy_event(self: Any, event: Any, *args: Any, **kwargs: Any) -> Any:
         try:
@@ -186,6 +205,11 @@ def _make_event_gate(original: Any) -> Any:
                            "it: %s", getattr(source, "message_id", None) or getattr(event, "message_id", None),
                            getattr(source, "chat_id", None), refusal)
             return None
+        try:
+            _expect_no_reply_when_ambient(self, event)
+        except Exception:
+            # Comfort only: without the mark Hermes answers a bare NO_REPLY with its notice, as before.
+            logger.exception("ctx_discord_policy: could not mark an ambient turn as expecting no reply")
         return await original(self, event, *args, **kwargs)
 
     return policy_event
