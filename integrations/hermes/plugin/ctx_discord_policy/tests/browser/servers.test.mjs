@@ -1,9 +1,9 @@
-// Server detail: per-section save, the 409 conflict banner, 422 errors at the field, the offline notice,
-// lifecycle and the guidance editor (SETTINGS-PAGE §5.2, §5.3, §5.7).
+// Server detail: per-section save, the 409 conflict banner, 422 errors at the field, the offline notice and
+// the guidance editor (SETTINGS-PAGE §5.2, §5.3, §5.7; API 2).
 import { assert } from './harness.mjs'
 import { afterEach, test } from 'node:test'
 
-import { ALICE, BOT, GUILD, GUILD2, ch, directory, guildDetail, iso, overview, routes, secs } from './fixtures.mjs'
+import { ALICE, BOT, GUILD, GUILD2, directory, guildDetail, iso, overview, previewBody, routes, secs } from './fixtures.mjs'
 import {
   $, $$, NOW, button, byText, cleanup, click, consoleErrors, document, focus, httpError, keydown, memoryStorage, mount,
   settle, text, type
@@ -12,8 +12,11 @@ import {
 const GUILD_PATH = `/v1/guilds/${BOT}/${GUILD}`
 const picked = () => memoryStorage({ server: { bot: BOT, guild: GUILD } })
 
-async function addAmbient(container, name) {
-  const input = $(container, '#dsp-field-conversation-ambient_channels')
+const MODERATORS = '400000000000000001'
+const HELPERS = '400000000000000002'
+
+async function addRole(container, name) {
+  const input = $(container, '#dsp-field-managers-role_ids')
   await focus(input)
   await type(input, name)
   await keydown(input, 'ArrowDown')
@@ -30,17 +33,16 @@ afterEach(cleanup)
 test('Save sends only the section’s changed paths with expected_rev and focuses the status line', async () => {
   const r = routes({
     [`PATCH ${GUILD_PATH}`]: (req) => ({ guild: guildDetail({ rev: 8, settings: { rev: 8,
-      conversation: { ambient_channels: req.body.changes['conversation.ambient_channels'], excluded_channels: [ch(10)],
-        language: 'the language of the message' } } }), warnings: [] })
+      managers: { mode: 'discord_admins', role_ids: req.body.changes['managers.role_ids'] } } }), warnings: [] })
   })
   const { container, api } = await mount('Servers', { routes: r, storage: picked() })
   assert.match(text(container), /Example Guild/)
-  assert.equal(sectionSave(container, 'channels').disabled, true, 'nothing to save yet')
-  await addAmbient(container, 'general')
-  await click(sectionSave(container, 'channels'))
+  assert.equal(sectionSave(container, 'managers').disabled, true, 'nothing to save yet')
+  await addRole(container, 'Help')
+  await click(sectionSave(container, 'managers'))
   const [patch] = api.find('PATCH', GUILD_PATH)
-  assert.deepEqual(patch.body, { expected_rev: 7, section: 'channels', changes: { 'conversation.ambient_channels': [ch(1)] } })
-  const status = document.getElementById('dsp-section-channels-status')
+  assert.deepEqual(patch.body, { expected_rev: 7, section: 'managers', changes: { 'managers.role_ids': [HELPERS] } })
+  const status = document.getElementById('dsp-section-managers-status')
   assert.equal(text(status), '✓ Saved (rev 8).')
   assert.equal(document.activeElement, status, 'focus moves to the section status line')
   assert.ok(byText(container, 'span', '● active · rev 8'))
@@ -57,18 +59,18 @@ test('a 409 shows who changed what and keeps the unsaved edits until Reload', as
     })
   })
   const { container } = await mount('Servers', { routes: r, storage: picked() })
-  await addAmbient(container, 'memes')
-  await click(sectionSave(container, 'channels'))
+  await addRole(container, 'Moder')
+  await click(sectionSave(container, 'managers'))
   const banner = byText(container, '[role="alert"]', /Not saved/)
   assert.ok(banner, 'conflict banner')
   assert.equal(text(banner), '⚠ Not saved: @alice changed this server\'s settings 12 seconds ago (Discord), after you opened ' +
     'this page. Reload — your unsaved edits stay in the form until you reload.')
-  assert.ok(button(container, 'Remove #memes'), 'the edit is still in the form')
-  assert.match(text(document.getElementById('dsp-section-channels-status')), /^✕ Not saved/)
+  assert.ok(button(container, 'Remove @Moderators'), 'the edit is still in the form')
+  assert.match(text(document.getElementById('dsp-section-managers-status')), /^✕ Not saved/)
   current = guildDetail({ rev: 9, settings: { rev: 9 } })
   await click(button(banner, 'Reload'))
   assert.equal(byText(container, '[role="alert"]', /Not saved/), null)
-  assert.equal(button(container, 'Remove #memes'), null, 'Reload drops the unsaved edits')
+  assert.equal(button(container, 'Remove @Moderators'), null, 'Reload drops the unsaved edits')
   assert.ok(byText(container, 'span', '● active · rev 9'))
 })
 
@@ -101,23 +103,23 @@ test('findings of a 422 land at their fields; warnings of a 200 are shown too', 
   const r = routes({
     [`PATCH ${GUILD_PATH}`]: () => fail
       ? httpError(422, { error: { code: 'invalid', message: 'Some values are not available.', findings: [
-        { level: 'error', field: 'lanes.skills[0]', code: 'skill_missing', message: 'The skill nope is not installed in profile default.' }
+        { level: 'error', field: 'managers.role_ids[0]', code: 'role_missing', message: 'The role 400000000000000099 is not in this server.' }
       ] } })
       : { guild: guildDetail({ rev: 8, settings: { rev: 8 } }), warnings: [
-        { level: 'warning', field: 'lanes.skills', code: 'x', message: 'Heads up.' }] }
+        { level: 'warning', field: 'managers.role_ids', code: 'x', message: 'Heads up.' }] }
   })
   const { container } = await mount('Servers', { routes: r, storage: picked() })
-  const input = $(container, '#dsp-field-lanes-skills')
+  const input = $(container, '#dsp-field-managers-role_ids')
   await focus(input)
-  await type(input, 'nope')
-  assert.equal(text($$(document.getElementById(input.getAttribute('aria-controls')), '[role="option"]')[0]), 'Use skill “nope”')
+  await type(input, '400000000000000099')
+  assert.equal(text($$(document.getElementById(input.getAttribute('aria-controls')), '[role="option"]')[0]), 'Use ID 400000000000000099')
   await keydown(input, 'Enter')
-  await click(sectionSave(container, 'public_lanes'))
-  assert.match(text(container), /✕ The skill nope is not installed in profile default\./)
-  assert.ok(input.getAttribute('aria-describedby').split(' ').some((id) => /not installed/.test(document.getElementById(id)?.textContent || '')))
+  await click(sectionSave(container, 'managers'))
+  assert.match(text(container), /✕ The role 400000000000000099 is not in this server\./)
+  assert.ok(input.getAttribute('aria-describedby').split(' ').some((id) => /not in this server/.test(document.getElementById(id)?.textContent || '')))
   fail = false
-  await click(sectionSave(container, 'public_lanes'))
-  assert.match(text(document.getElementById('dsp-section-public_lanes-status')), /✓ Saved \(rev 8\)\. 1 warning at the fields\./)
+  await click(sectionSave(container, 'managers'))
+  assert.match(text(document.getElementById('dsp-section-managers-status')), /✓ Saved \(rev 8\)\. 1 warning at the fields\./)
   assert.match(text(container), /⚠ Heads up\./)
 })
 
@@ -141,31 +143,24 @@ test('with the bot offline the page says where suggestions come from and how old
 test('Reset section asks first; a 501 disables it with a visible reason', async () => {
   const r = routes({ [`POST ${GUILD_PATH}/reset`]: httpError(501, { error: { code: 'not_available', message: 'not in this build' } }) })
   const { container, api } = await mount('Servers', { routes: r, storage: picked() })
-  const section = document.getElementById('dsp-section-progress').closest('section')
+  const section = document.getElementById('dsp-section-operator_lane').closest('section')
   await click(button(section, 'Reset section'))
-  assert.match(text(section), /Reset Progress to the defaults\?/)
+  assert.match(text(section), /Reset Operator turns to the defaults\?/)
   await click(button(section, 'Reset'))
-  assert.deepEqual(api.find('POST', `${GUILD_PATH}/reset`)[0].body, { expected_rev: 7, section: 'progress' })
-  assert.equal(text(document.getElementById('dsp-section-progress-status')), '✕ Resetting a section is not available in this version.')
+  assert.deepEqual(api.find('POST', `${GUILD_PATH}/reset`)[0].body, { expected_rev: 7, section: 'operator_lane' })
+  assert.equal(text(document.getElementById('dsp-section-operator_lane-status')), '✕ Resetting a section is not available in this version.')
   const resets = $$(container, 'button').filter((b) => text(b) === 'Reset section')
   assert.ok(resets.length > 1 && resets.every((b) => b.disabled), 'every Reset section button is disabled')
   assert.ok(byText(section, 'span', 'Reset is not available in this version.'), 'the reason is visible, not only a tooltip')
 })
 
-test('routing is reserved and says it is not available in this version', async () => {
-  const { container } = await mount('Servers', { routes: routes(), storage: picked() })
-  const routing = document.getElementById('dsp-section-routing').closest('section')
-  assert.match(text(routing), /Not available in this version/)
-  assert.equal($$(routing, 'button').length, 0)
-})
-
 test('choice fields use the segmented control and save their typed value', async () => {
   const r = routes({ [`PATCH ${GUILD_PATH}`]: { guild: guildDetail({ rev: 8, settings: { rev: 8 } }), warnings: [] } })
   const { container, api } = await mount('Servers', { routes: r, storage: picked() })
-  const section = document.getElementById('dsp-section-worklog').closest('section')
-  await click(button(section, '3 days'))
-  await click(sectionSave(container, 'worklog'))
-  assert.deepEqual(api.find('PATCH', GUILD_PATH)[0].body.changes, { 'worklog.archive_minutes': 4320 })
+  const section = document.getElementById('dsp-section-managers').closest('section')
+  await click(button(section, 'Operators only'))
+  await click(sectionSave(container, 'managers'))
+  assert.deepEqual(api.find('PATCH', GUILD_PATH)[0].body.changes, { 'managers.mode': 'operators_only' })
 })
 
 test('the last pick is remembered and the picker changes it', async () => {
@@ -178,20 +173,6 @@ test('the last pick is remembered and the picker changes it', async () => {
   await keydown(pick, 'ArrowDown')
   await keydown(pick, 'Enter')
   assert.deepEqual(storage.data.server, { bot: BOT, guild: GUILD2 })
-})
-
-test('Delete settings needs the server name typed', async () => {
-  const r = routes({ [`POST ${GUILD_PATH}/state`]: { guild: null, purged: true } })
-  const { container, api } = await mount('Servers', { routes: r, storage: picked() })
-  await click(button(container, 'Delete settings…'))
-  const confirm = button(container, 'Delete settings')
-  assert.equal(confirm.disabled, true)
-  await type($(container, '#dsp-purge-name'), 'Example')
-  assert.equal(button(container, 'Delete settings').disabled, true)
-  await type($(container, '#dsp-purge-name'), 'Example Guild')
-  await click(button(container, 'Delete settings'))
-  assert.deepEqual(api.find('POST', `${GUILD_PATH}/state`)[0].body, { expected_rev: 7, state: 'unbound', purge: true })
-  assert.match(text(document.getElementById('dsp-lifecycle-status')), /Settings deleted/)
 })
 
 test('the guidance editor previews after 400 ms, separates the sections and warns about unknown placeholders', async () => {

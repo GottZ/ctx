@@ -1,4 +1,4 @@
-// Overview, Operators, Status and Activity pages, and the ctx.rest error parser (SETTINGS-PAGE §5.1–§5.6).
+// Overview, Operators and Activity pages, and the ctx.rest error parser (SETTINGS-PAGE §5.1–§5.6, API 2).
 import { assert } from './harness.mjs'
 import { afterEach, test } from 'node:test'
 
@@ -24,50 +24,24 @@ test('overview without a bot explains when it appears and offers the next step',
   assert.deepEqual(navigated, ['operators'])
 })
 
-test('overview lists the bot, protection, operators and servers with state words', async () => {
+test('overview lists the bot, operators and servers with state words', async () => {
   const { container, navigated, api } = await mount('Overview', { routes: routes() })
   const all = text(container)
-  assert.match(all, /Lamplighter\s*\(application 100…\)\s*● online\s*· directory live/)
-  assert.match(all, /✓ armed in 1 profile \(default\) · comfort: 1 fallback/)
+  assert.match(all, /Lamplighter\s*\(application 100…\)\s*● online\s*· directory of 14:30 UTC/)
+  assert.match(all, /Bot-wide members' profile: members · ✓ check ok/)
+  assert.match(all, /✓ Hermes’ configuration matches the policy\./)
   assert.match(all, /1 operator configured/)
   assert.match(all, /Servers \(2\)/)
-  assert.match(all, /● active\s*Example Guild\s*rev 7\s*ambient in 2 · 1 excluded · guidance 1,842\/6,000 · worklog/)
+  assert.match(all, /● active\s*Example Guild\s*rev 7\s*ambient in 2 · 1 excluded · guidance 1,842\/6,000/)
+  assert.doesNotMatch(all, /worklog|Protection|armed/)
+  assert.match(all, /member role @Members · members' profile members \(bot-wide default\) ✓ check ok · ✓ members are let in/)
   assert.match(all, /○ not active\s*Second Server\s*the bot is in this server · not set up/)
-  await click(button(container, 'View status'))
   await click(button(container, 'Edit'))
-  assert.deepEqual(navigated, ['status', 'operators'])
+  assert.deepEqual(navigated, ['operators'])
   await type($(container, 'input[type="search"]'), 'second')
   assert.equal(byText(container, 'button', 'Example Guild'), null)
   assert.ok(byText(container, 'button', 'Second Server'))
   assert.equal(api.find('GET', '/v1/overview').length, 1)
-})
-
-test('overview says when the protection status is stale or the plugin cannot run here', async () => {
-  const stale = overview({ protection: { ...overview().protection, writer: { state: 'stopped', reason: 'no process holds its lock any more' },
-    isolation: { mode: 'in_process', evidence: 'x', allows_plugin: true } } })
-  let { container } = await mount('Overview', { routes: routes({ 'GET /v1/overview': stale }) })
-  assert.match(text(container), /⚠ Stale: the gateway that wrote this status has stopped\. At its last run: ✓ armed in 1 profile \(default\)/)
-  await cleanup()
-  const host = overview({ protection: { ...overview().protection, writer: { state: 'running', reason: 'x' },
-    isolation: { mode: 'host', evidence: 'x', allows_plugin: false } } })
-  ;({ container } = await mount('Overview', { routes: routes({ 'GET /v1/overview': host }) }))
-  assert.match(text(container), /⚠ Not active in this profile: plugins\.isolation is host, and the plugin runs only inside the gateway process\. Hermes handles Discord here without it\./)
-  await cleanup()
-  ;({ container } = await mount('Overview', { routes: routes() }))   // running, in process: as before
-  assert.doesNotMatch(text(container), /Stale|Not active/)
-})
-
-test('"Activate…" asks first and activates with the row revision', async () => {
-  const r = routes({ [`POST /v1/guilds/${BOT}/${GUILD2}/state`]: { guild: { state: 'active', rev: 1 } } })
-  const { container, api } = await mount('Overview', { routes: r })
-  const activate = $$(container, 'button').filter((b) => text(b) === 'Activate…')
-  assert.equal(activate.length, 1, 'only the server that is not active offers it')
-  await click(activate[0])
-  assert.match(text(container), /Activate the policy in Second Server\?/)
-  await click(button(container, 'Activate'))
-  assert.deepEqual(api.find('POST', `/v1/guilds/${BOT}/${GUILD2}/state`)[0].body, { expected_rev: 0, state: 'active' })
-  assert.match(text(container), /✓ Activated in Second Server\./)
-  assert.equal(api.find('GET', '/v1/overview').length, 2, 'the list reloads')
 })
 
 test('opening a server stores the pick and navigates to Servers', async () => {
@@ -114,7 +88,7 @@ test('an offline bot shows the directory age on the overview', async () => {
 test('the page works with the plain fallbacks when the kit is empty', async () => {
   const { container } = await mount('Overview', { routes: routes(), kit: {} })
   assert.match(text(container), /Example Guild/)
-  assert.ok(button(container, 'View status'))
+  assert.ok(button(container, 'Edit'))
 })
 
 // ── operators ────────────────────────────────────────────────────────────────────────────────────────
@@ -125,7 +99,7 @@ test('operators: chips carry names, the empty list and self-removal are explaine
   await click(button(container, 'Remove Opal (500…)'))
   assert.match(text(container), /⚠ You are removing 500000000000000002|⚠ You are removing Opal \(500…\)/)
   assert.match(text(container), /Removing yourself: you keep host access, but lose tool authority in Discord on the next turn\./)
-  assert.match(text(container), /No operator: only public lanes; activation only from this page or the CLI\./)
+  assert.match(text(container), /No operator: nobody has tool authority in Discord, and servers are activated only on the host \(hermes ctx-discord-policy\)\./)
 })
 
 test('operators: member search, falling back to ID entry on 503', async () => {
@@ -200,64 +174,16 @@ test('operators: an unreadable configuration blocks saving and says why', async 
   assert.equal(button(container, 'Save'), null)
 })
 
-// ── status and activity ──────────────────────────────────────────────────────────────────────────────
-
-test('status marks a stopped gateway and host isolation', async () => {
-  const base = { status: { status_schema: 1, pid: 4242 }, page: null, armed_profiles: ['default'], at: secs(NOW - 120000),
-    pid: 4242, plugin_version: '3.0.0', hermes_version: '0.23.1', interventions: [] }
-  let { container } = await mount('Status', { routes: routes({ 'GET /v1/status': { ...base,
-    writer: { state: 'stopped', reason: 'no process holds its lock any more' },
-    isolation: { mode: 'in_process', evidence: 'x', allows_plugin: true } } }) })
-  assert.match(text(container), /⚠ Stale: the gateway that wrote this status \(pid 4242\) has stopped; this is its last state\./)
-  assert.match(text(container), /At its last run: ✓ Armed in default\./)
-  await cleanup()
-  ;({ container } = await mount('Status', { routes: routes({ 'GET /v1/status': { ...base,
-    writer: { state: 'running', reason: 'x' }, isolation: { mode: 'host', evidence: 'x', allows_plugin: false } } }) }))
-  assert.match(text(container), /⚠ Not active in this profile: plugins\.isolation is host/)
-  assert.doesNotMatch(text(container), /Stale/)
-})
-
-test('status lists the interventions by class and downloads status.json', async () => {
-  const status = { status_schema: 1, pid: 4242 }
-  const r = routes({
-    'GET /v1/status': { status, page: { process: 'dashboard', at: secs(NOW - 60000) }, armed_profiles: ['default', 'second'],
-      at: secs(NOW - 120000), pid: 4242, plugin_version: '3.0.0', hermes_version: '0.23.1',
-      interventions: [{ id: 'A1[default]', klass: 'S', outcome: 'ok', reason: 'in_process', probe: 'x', at: secs(NOW - 120000) },
-        { id: 'K2', klass: 'K', outcome: 'native', reason: 'Hermes does it itself', probe: 'y', at: secs(NOW - 120000) }] },
-    'GET /v1/status/history': { entries: [{ at: secs(Date.UTC(2031, 2, 5, 1, 12)), id: 'K2', from: 'injected', to: 'native',
-      reason: 'upstream', hermes_version: '0.23.1' }] }
-  })
-  const { container } = await mount('Status', { routes: r })
-  const all = text(container)
-  assert.match(all, /plugin 3\.0\.0 · Hermes 0\.23\.1 · gateway pid 4242 · 2 minutes ago/)
-  assert.match(all, /✓ Armed in default, second\./)
-  const rows = $$(container, 'tbody tr').map((tr) => $$(tr, 'td').slice(0, 4).map(text))
-  assert.deepEqual(rows, [['S', 'A1[default]', 'ok', 'in_process'], ['K', 'K2', 'native', 'Hermes does it itself']])
-  assert.match(all, /2031-03-05 01:12 UTC · K2 · injected → native · upstream · Hermes 0\.23\.1/)
-  let saved = null
-  window.URL.createObjectURL = (blob) => { saved = blob; return 'blob:x' }
-  window.URL.revokeObjectURL = () => {}
-  globalThis.URL.createObjectURL = window.URL.createObjectURL
-  globalThis.URL.revokeObjectURL = window.URL.revokeObjectURL
-  await click(button(container, 'Download status.json'))
-  assert.ok(saved, 'a blob was offered for download')
-  assert.deepEqual(JSON.parse(await saved.text()), status)
-})
-
-test('status without a status file says what to do', async () => {
-  const { container } = await mount('Status', { routes: routes() })
-  assert.match(text(container), /No status yet/)
-  assert.match(text(container), /starts with this plugin enabled/)
-})
+// ── activity ──────────────────────────────────────────────────────────────────────────────
 
 test('activity says "changed" and filters by origin', async () => {
   const r = routes({ 'GET /v1/audit': { entries: [
-    { at: iso(NOW - 60000), bot: BOT, guild: GUILD, field: 'progress.grouping', by: 'dashboard', label: 'the Hermes settings page', via: 'dashboard' },
+    { at: iso(NOW - 60000), bot: BOT, guild: GUILD, field: 'lanes.permalink_hydration', by: 'dashboard', label: 'the Hermes settings page', via: 'dashboard' },
     { at: iso(NOW - 120000), bot: BOT, guild: GUILD, field: 'conversation.ambient_channels', by: ALICE, label: `Discord user ${ALICE}`, via: 'discord' }
   ] } })
   const { container } = await mount('Activity', { routes: r })
   const rows = () => $$(container, 'tbody tr').map((tr) => $$(tr, 'td').map(text))
-  assert.deepEqual(rows()[0].slice(1), ['Example Guild', 'progress.grouping', 'changed', 'the Hermes settings page', 'settings page'])
+  assert.deepEqual(rows()[0].slice(1), ['Example Guild', 'lanes.permalink_hydration', 'changed', 'the Hermes settings page', 'settings page'])
   assert.deepEqual(rows()[1].slice(3), ['changed', '@alice', 'Discord'])
   await click(button(container, 'Discord'))
   assert.equal(rows().length, 1)
