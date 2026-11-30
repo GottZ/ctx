@@ -220,6 +220,12 @@ def apply(desired: Desired, *, root: Optional[Path] = None, dry_run: bool = Fals
         default_doc = hermes_api.read_config_raw(root)
         env_blocks, env_notes = env_problems(environment(root, start), desired.caps)
         report.notes += env_notes
+        for name in ("group_user_allowed_commands", "user_allowed_commands"):
+            for path in docpath.discord_places(default_doc, name):
+                listed = docpath.read_list(docpath.get(default_doc, path)[1])[0]
+                if listed:
+                    report.notes.append(f"discord {name} lets everyone Hermes admits run: {', '.join(listed)} "
+                                        "(the plugin does not change it)")
         route_times = work.setdefault("routes", {})
         previously_admitted = set(work.get("admitted") or [])
         current_routes = {e.get("name"): e for e in own_routes(default_doc)}

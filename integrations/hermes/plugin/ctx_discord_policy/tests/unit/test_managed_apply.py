@@ -454,3 +454,11 @@ def test_a_member_profile_with_its_own_bot_token_is_refused(world):
         run(world, desired(server(member_profile="botty")))
     (home / ".env").write_text("DISCORD_BOT_TOKEN=\n", encoding="utf-8")
     run(world, desired(server(member_profile="botty")))
+
+
+def test_commands_the_operator_opened_to_everyone_are_named(world):
+    cfg = world.read("default")
+    cfg["discord"]["group_user_allowed_commands"] = ["reset", "model"]
+    world.write("default", cfg)
+    report = run(world, desired(server()))
+    assert any("group_user_allowed_commands" in n and "reset" in n for n in report.notes)
