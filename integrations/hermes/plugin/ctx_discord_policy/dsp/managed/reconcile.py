@@ -115,7 +115,14 @@ def _scalars(doc: Any, entry: dict, wish: FileWish, changes: list[Change]) -> No
     emptied: set[tuple[str, ...]] = set()
     for key in sorted(set(wish.scalars) | set(records)):
         record = records.get(key)
-        path = _record_path(record or {}, doc, key)
+        try:
+            path = _record_path(record or {}, doc, key)
+        except docpath.Conflict:
+            # Set in two places by hand since: giving the plugin's value back stays possible where it wrote it.
+            recorded = tuple((record or {}).get("path") or ())
+            if key in wish.scalars or not recorded or not docpath.get(doc, recorded)[0]:
+                raise
+            path = recorded
         exists, current = docpath.get(doc, path)
         if key in wish.scalars:
             value = wish.scalars[key]
