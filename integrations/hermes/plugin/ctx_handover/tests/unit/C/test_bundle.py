@@ -89,10 +89,18 @@ def _move(src: MemoryBlockStore, sink, object_ids):
     assert sink.missing(ids) == []
 
 
-def make_bundle(tmp_path, exp: Exporter, *, as_dir=False, retire=True, name="out"):
+def make_bundle(tmp_path, exp: Exporter, *, as_dir=False, retire=True, name="out", keyless=False):
+    """``keyless``: the exporter has no key (``identity`` None); returns ``(out, op)``, ``op`` being the commit's
+    ``OpStatus``."""
     out = tmp_path / (f"{name}.d" if as_dir else f"{name}.ctxh.tar")
     target = BundleTarget(
-        out, exp.identity, as_dir=as_dir, declared_facts=None, ledger=exp.ledger, retire=retire, exporter_name="server"
+        out,
+        None if keyless else exp.identity,
+        as_dir=as_dir,
+        declared_facts=None,
+        ledger=exp.ledger,
+        retire=retire,
+        exporter_name="server",
     )
     assert isinstance(target, contracts.TargetAPI)
     job = job_ctx()
@@ -153,6 +161,8 @@ def make_bundle(tmp_path, exp: Exporter, *, as_dir=False, retire=True, name="out
     op = target.start_prepare(job, req)
     assert op.state == OpState.DONE, op
     op = target.start_commit(job)
+    if keyless:
+        return out, op
     assert op.state == OpState.DONE, op
     ack = from_wire(CommitAck, op.result)
     assert str(out) in " ".join(ack.warnings)
@@ -244,6 +254,26 @@ def test_bundle_signature_trust_only_stored_keys(tmp_path):
     assert trusted.verified and trusted.signer == "server"
     importer.revoke_peer("server")
     assert BundleSource(out, trusted_pubkeys=set(), trust_unsigned=True, ledger=importer).verified is False
+
+
+def test_bundle_refusals_without_a_key_render_their_own_text(tmp_path):
+    """``render_error`` shows the refusal of a file no key here signed as it is, with ``--trust-unsigned``, and so the
+    refusal of a commit without a key. Until 0.1.4 it rendered every ``unauthorized`` code as "the other machine did not
+    accept this machine's key. Pair again", which neither involves."""
+    from ctx_handover.engine import surfaces
+
+    exp = Exporter(tmp_path)
+    out, *_ = make_bundle(tmp_path, exp)
+    importer = make_ledger(tmp_path / "importer" / "ledger.sqlite3")
+    with pytest.raises(Unauthorized) as info:
+        BundleSource(out, trusted_pubkeys=set(), trust_unsigned=False, ledger=importer)
+    text = surfaces.render_error(info.value, None)
+    assert "--trust-unsigned" in text and "did not accept this machine's key" not in text, text
+    from ctx_handover.engine.conductor import error_from
+
+    _out, op = make_bundle(tmp_path, exp, name="keyless", keyless=True)
+    text = surfaces.render_error(error_from(op.error), None)
+    assert "/handover export" in text and "did not accept this machine's key" not in text, text
 
 
 def _rewrite_tar(src, dst, *, edit=None, extra=()):
@@ -386,6 +416,20 @@ def test_bundle_reimport_needs_again(tmp_path):
     assert "--again" in info.value.message and "s1" in info.value.message
     again = BundleSource(out, trusted_pubkeys=trusted, trust_unsigned=False, ledger=importer, again=True)
     assert again.reimport_of == "s1"
+
+
+def test_bundle_without_a_key_plans_and_refuses_to_commit(tmp_path):
+    """A profile without a key (``export --dry-run`` before any pairing or export): the target says hello with the
+    ledger's instance id and no public key and plans; the commit, which would sign the manifest, is refused and no
+    file appears (``/handover export`` creates the key before a real export)."""
+    exp = Exporter(tmp_path)
+    target = BundleTarget(tmp_path / "k.ctxh.tar", None, as_dir=False, declared_facts=None, ledger=exp.ledger)
+    hello = target.hello()
+    assert hello.instance_id == exp.ledger.instance_id() and hello.listener_pubkey == ""
+    out, op = make_bundle(tmp_path, exp, name="keyless", keyless=True)
+    assert op.state != OpState.DONE, op
+    assert (op.error or {}).get("code") == "unauthorized", op
+    assert not out.exists()
 
 
 def test_bundle_partial_dir_private_and_abort_cleans(tmp_path):

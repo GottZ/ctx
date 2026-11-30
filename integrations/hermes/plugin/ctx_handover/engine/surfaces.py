@@ -1645,6 +1645,11 @@ def render_error(err: HandoverError, peer: str | None, *, here: bool = False) ->
             "The pairing line is wrong, expired or already used (it works once, for 10 minutes unless --ttl said "
             f"otherwise). Run /handover pair again on {p} and paste the new line."
         )
+    if code == "unauthorized" and _d(err, "reason") in ("unsigned_bundle", "no_identity"):
+        # a handover file no key here signed (``bundle.BundleSource``), or an export without a key to sign one
+        # (``bundle.BundleTarget``): no other machine is involved
+        text = err.message.rstrip(".")
+        return f"{text[:1].upper()}{text[1:]}."
     if code == "unauthorized":
         skew = _d(err, "skew_s")
         clock = f" (they differ by {skew} s)" if skew is not None else ""
