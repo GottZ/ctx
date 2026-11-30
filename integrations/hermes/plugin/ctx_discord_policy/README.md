@@ -93,7 +93,9 @@ member profile that fails its check), the change stays recorded as wanted: `stat
 Status show the entries that differ, and **Apply configuration** there (or `hermes ctx-discord-policy apply`)
 writes them once the cause is fixed. Such a record never lets members in (a member role is written only as in
 Finish above); but a pause or removal that could not be written leaves Hermes' configuration, and with it the
-members, as they were until it is applied.
+members, as they were until it is applied. While the plugin is loaded, `pre_gateway_dispatch` already drops the
+messages of non-operators in a server that the store holds as pending, paused or removed, and `/policy` shows
+who is let in from what Hermes' configuration says, not from the store.
 
 `hermes ctx-discord-policy uninstall` takes every server out and gives back the default profile's entries;
 after a gateway restart `hermes ctx-discord-policy release` gives back what it wrote into member and operator
@@ -344,8 +346,9 @@ and open pull requests). The plugin probes for each and uses it once Hermes has 
 - **Hermes' history backfill** is off for the whole bot, your turns included (until #155908 ask 1).
 - **Without the plugin loaded**, a member profile that lost its `config.yaml` after activation runs with
   Hermes' default Discord tools ("Without the plugin").
-- **A write that fails** stays recorded, not applied: a pause or removal then takes effect only once **Apply
-  configuration** or `apply` succeeds ("What the plugin writes into Hermes' configuration").
+- **A write that fails** stays recorded, not applied: without the plugin loaded, a pause or removal then takes
+  effect only once **Apply configuration** or `apply` succeeds ("What the plugin writes into Hermes'
+  configuration"); with it loaded, `pre_gateway_dispatch` drops those members' messages meanwhile.
 - **`plugins.isolation: host`**: no `/policy` and no CLI ("Before you start").
 - **The settings page** shows servers, member profiles and what is pending, and edits the plugin's settings and
   each server's plain settings; activation, Finish, pause, member role, profiles and channels are in `/policy`

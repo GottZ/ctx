@@ -21,7 +21,8 @@ public hooks; the protection holds without it. See the README, "How it works" an
   plugin, memory provider, context engine, extra media folder or Discord bot of their own, a readable
   `config.yaml`, and Hermes' own resolver agreeing. Members are let in only to profiles that pass, and only
   once the running gateway started after their route was written, multiplexes and serves the profile.
-- Hooks: `pre_gateway_dispatch` drops a non-operator's message routed anywhere but a checked member profile;
+- Hooks: `pre_gateway_dispatch` drops a non-operator's message routed anywhere but a checked member profile,
+  and in a server the store holds as pending, paused or removed;
   `pre_llm_call` adds the turn context and ends a non-operator's turn that reached an operators' profile;
   `pre_tool_call` allows only the plugin's tool in member profiles and no tool for a non-operator's turn in an
   operators' profile; `transform_llm_output` neutralises paths, `MEDIA:` directives and pings in members'
@@ -69,7 +70,8 @@ public hooks; the protection holds without it. See the README, "How it works" an
   three read-only ones (README, "Disclosure").
 - Members outside Hermes' allowlist (they come in through the server's member role now).
 - The worklog thread for the operators' tool work and cards, deleting the messages moved there from their
-  channel, and hidden processing reactions in conversation channels.
+  channel, and hidden processing reactions in conversation channels. The guidance placeholder
+  `{worklog_channel}` is no longer filled; `migrate` names guidance that uses it.
 - The progress display per server (the profile's own display settings apply).
 - The wake reaction (wake emoji) and wake greetings.
 - Wake names that wake the bot, until Hermes has `discord.mention_patterns` (#66836); they stay in the turn
