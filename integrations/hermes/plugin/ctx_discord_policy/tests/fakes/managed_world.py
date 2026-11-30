@@ -21,6 +21,9 @@ class World:
     started_at: Optional[float] = 0.0
     clock: float = 1000.0
     managed: Optional[str] = None
+    served: Optional[tuple] = ("default", "members", "members2", "fresh", "owner")
+    standalone: Optional[str] = None
+    gateway_env: dict[str, str] = field(default_factory=dict)
     fail_write: set[str] = field(default_factory=set)
     writes: list[str] = field(default_factory=list)
 
@@ -91,6 +94,11 @@ class World:
         monkeypatch.setattr(api, "env_value", lambda home, key: world.env.get(key))
         monkeypatch.setattr(api, "managed_system", lambda: world.managed)
         monkeypatch.setattr(api, "live_gateway_pid", lambda home: world.pid)
+        monkeypatch.setattr(api, "gateway_record", lambda home: None if world.pid is None else {
+            "pid": world.pid, "served_profiles": list(world.served) if world.served is not None else None,
+            "multiplex_standalone_reason": world.standalone})
+        monkeypatch.setattr(api, "process_environ", lambda pid, keys: {k: v for k, v in world.gateway_env.items()
+                                                                        if k in keys})
         monkeypatch.setattr(api, "process_started_at", lambda pid: world.started_at)
         monkeypatch.setattr(api, "now", lambda: world.clock)
         monkeypatch.setattr(api, "project_root", lambda: None)

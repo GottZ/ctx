@@ -56,6 +56,8 @@ _MISSING = _Missing()
 
 
 def _record_path(record: dict, doc: Any, key: str) -> tuple[str, ...]:
+    if key.startswith(docpath.DISCORD_PREFIX):
+        return docpath.locate(doc, key)          # raises Conflict when the key is set in two places
     path = tuple(record.get("path") or ())
     if path and docpath.get(doc, path)[0]:
         return path

@@ -17,7 +17,7 @@ import os
 import re
 import time
 from pathlib import Path
-from typing import Any, Iterator, Optional
+from typing import Any, Iterable, Iterator, Optional
 
 PLUGIN = "ctx_discord_policy"
 # Hermes' profile id rule (``hermes_constants`` / ``hermes_cli.profiles``), mirrored so the plugin can
@@ -269,6 +269,36 @@ def live_gateway_pid(home: os.PathLike | str) -> Optional[int]:
     return int(pid) if pid else None
 
 
+def gateway_record(root: os.PathLike | str) -> Optional[dict[str, Any]]:
+    """The running gateway's own record of the default home (``gateway_state.json``, Hermes' reader), or
+    None when there is none or its process is gone. Carries ``served_profiles`` (the profiles routes may
+    send to; empty when multiplexing is off) and ``multiplex_standalone_reason``."""
+    try:
+        from gateway.status import read_runtime_status, runtime_status_pid_is_live
+    except ImportError:
+        return None
+    try:
+        record = read_runtime_status(Path(root) / "gateway_state.json")
+        if not isinstance(record, dict) or not runtime_status_pid_is_live(record):
+            return None
+        return record
+    except Exception:
+        return None
+
+
+def process_environ(pid: int, keys: Iterable[str]) -> Optional[dict[str, str]]:
+    """``keys`` from the environment of process ``pid`` (psutil), or None when it cannot be read."""
+    try:
+        import psutil  # type: ignore
+    except ImportError:
+        return None
+    try:
+        env = psutil.Process(int(pid)).environ()
+    except Exception:
+        return None
+    return {k: str(env[k]) for k in keys if k in env}
+
+
 def process_started_at(pid: int) -> Optional[float]:
     """Wall-clock start time of process ``pid`` (psutil, a Hermes dependency), or None when unknown."""
     try:
@@ -310,6 +340,45 @@ def secret(name: str) -> Optional[str]:
     except Exception:
         return None
     return str(value) if value else None
+
+
+# ── what Hermes will give a member turn (read-only; the second documented exception) ────────────────
+
+def effective_discord_toolsets(home: os.PathLike | str) -> Optional[frozenset[str]]:
+    """The Discord toolsets Hermes resolves for a turn routed to ``home``: its effective user config (managed
+    overlay included, ``hermes_cli.config_effective.load_user_config_effective``, what the gateway reads for
+    a routed turn) through Hermes' own resolver (``hermes_cli.tools_config._get_platform_tools``). Neither is
+    on the published plugin API; there is no public way to ask "what would this profile's turn get", and the
+    member-profile check must not guess it. Read-only; None when either is missing or fails (the check then
+    relies on its own rules)."""
+    try:
+        from hermes_cli.config_effective import load_user_config_effective
+        from hermes_cli.tools_config import _get_platform_tools
+    except ImportError:
+        return None
+    try:
+        with home_override(home):
+            config = load_user_config_effective(config_path(home))
+            return frozenset(str(t) for t in _get_platform_tools(config, "discord"))
+    except Exception:
+        return None
+
+
+def dotenv_has_value(home: os.PathLike | str, key: str) -> bool:
+    """Whether ``<home>/.env`` assigns ``key`` a non-empty value (only emptiness is looked at)."""
+    path = Path(home) / ".env"
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return False
+    for line in lines:
+        text = line.strip()
+        if text.startswith("export "):
+            text = text[len("export "):].lstrip()
+        name, sep, value = text.partition("=")
+        if sep and name.strip() == key and value.strip().strip("\"'"):
+            return True
+    return False
 
 
 # ── read-only capability probe (the documented exception to the public-API rule) ────────────────────

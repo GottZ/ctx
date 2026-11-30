@@ -156,16 +156,28 @@ def test_text_lists_keep_their_form(world):
     assert world.read("default")["discord"]["allowed_roles"] == "999,998"
 
 
-def test_platforms_extra_wins_where_it_already_holds_the_key(world):
+def test_a_key_in_platforms_extra_is_managed_there(world):
     cfg = world.read("default")
-    cfg["platforms"] = {"discord": {"extra": {"allowed_roles": ["777"]}}}
+    del cfg["discord"]
+    cfg["platforms"] = {"discord": {"enabled": True, "extra": {"allowed_roles": ["777"]}}}
     world.write("default", cfg)
     run(world, desired(server()))
     world.restart()
     run(world, desired(server()))
     cfg = world.read("default")
     assert cfg["platforms"]["discord"]["extra"]["allowed_roles"] == ["777", ROLE]
-    assert cfg["discord"]["allowed_roles"] == ["999"]
+    assert cfg["platforms"]["discord"]["extra"]["group_allow_admin_from"] == [OP]   # nested block: its extra
+    assert "discord" not in cfg
+
+
+def test_a_key_set_in_two_places_is_refused(world):
+    cfg = world.read("default")
+    cfg["platforms"] = {"discord": {"extra": {"allowed_roles": ["777"]}}}   # and discord.allowed_roles
+    world.write("default", cfg)
+    before = world.text("default")
+    with pytest.raises(Refused, match="2 places"):
+        run(world, desired(server()))
+    assert world.text("default") == before
 
 
 def test_routes_under_gateway_stay_there(world):
@@ -367,3 +379,78 @@ def test_apply_module_has_no_hermes_import():
     import inspect
     source = inspect.getsource(apply_mod)
     assert "from hermes" not in source and "import gateway" not in source
+
+
+def test_a_gateway_that_does_not_multiplex_gets_no_members(world):
+    run(world, desired(server()))
+    world.restart()
+    world.standalone = "an s6 container"
+    report = run(world, desired(server()))
+    assert report.admitted == [] and "does not multiplex" in report.pending[GUILD]
+
+
+def test_a_gateway_that_does_not_serve_the_member_profile_loses_its_members(world):
+    run(world, desired(server()))
+    world.restart()
+    run(world, desired(server()))
+    world.served = ("default",)
+    report = run(world, desired(server()))
+    assert report.admitted == [] and "does not serve profile 'members'" in report.pending[GUILD]
+    assert ROLE not in world.read("default")["discord"]["allowed_roles"]
+
+
+def test_no_running_gateway_keeps_an_earlier_admission(world):
+    run(world, desired(server()))
+    world.restart()
+    run(world, desired(server()))
+    world.pid = None
+    assert run(world, desired(server())).admitted == [GUILD]
+
+
+def test_the_running_gateways_environment_counts(world):
+    run(world, desired(server()))
+    world.restart()
+    world.gateway_env["GATEWAY_MULTIPLEX_PROFILES"] = "false"
+    report = run(world, desired(server()))
+    assert report.admitted == [] and "GATEWAY_MULTIPLEX_PROFILES" in report.pending[GUILD]
+
+
+def test_allow_all_is_a_note_not_a_refusal(world):
+    world.env["DISCORD_ALLOWED_USERS"] = "*"
+    run(world, desired(server()))
+    world.restart()
+    report = run(world, desired(server()))
+    assert report.admitted == [GUILD] and any("admits everyone" in n for n in report.notes)
+
+
+def test_a_foreign_user_route_into_a_full_profile_keeps_members_out(world):
+    cfg = world.read("default")
+    cfg["profile_routes"].append({"name": "friend", "platform": "discord", "user_id": "555555555555555555",
+                                  "profile": "tg"})
+    world.write("default", cfg)
+    run(world, desired(server()))
+    world.restart()
+    report = run(world, desired(server()))
+    assert report.admitted == [] and "friend" in report.pending[GUILD]
+
+
+@pytest.mark.parametrize("extra, needle", [
+    ({"memory": {"provider": "honcho"}}, "memory.provider"),
+    ({"context": {"engine": "lcm"}}, "context.engine"),
+    ({"gateway": {"strict": True, "trust_recent_files": False, "media_delivery_allow_dirs": ["/srv"]}},
+     "media_delivery_allow_dirs"),
+    ({"discord": {"enabled": True}}, "Discord is enabled"),
+])
+def test_member_profile_settings_that_reach_members_are_refused(world, extra, needle):
+    world.make_profile("wide", member_profile_config(**extra))
+    with pytest.raises(Refused, match=needle):
+        run(world, desired(server(member_profile="wide")))
+
+
+def test_a_member_profile_with_its_own_bot_token_is_refused(world):
+    home = world.make_profile("botty", member_profile_config())
+    (home / ".env").write_text("DISCORD_BOT_TOKEN=abc\n", encoding="utf-8")
+    with pytest.raises(Refused, match="DISCORD_BOT_TOKEN"):
+        run(world, desired(server(member_profile="botty")))
+    (home / ".env").write_text("DISCORD_BOT_TOKEN=\n", encoding="utf-8")
+    run(world, desired(server(member_profile="botty")))

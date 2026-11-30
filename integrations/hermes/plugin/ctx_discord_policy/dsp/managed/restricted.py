@@ -15,7 +15,15 @@ A member's turn runs in the routed profile's home with that profile's configurat
   ``gateway/media_policy.py``);
 * ``plugins.enabled`` holds no plugin but this one and Hermes' bundled platform adapters: another plugin's
   toolset would be on for Discord by default (``_enabled_plugin_toolsets``);
-* no context engine other than Hermes' default (a non-default engine adds its own tools).
+* no context engine other than Hermes' default (a non-default engine adds its own tools);
+* no external memory provider (``memory.provider``): its recall reaches every turn and it stores what members
+  write, whatever the toolsets (``agent/agent_init.py``); a provider shared with the operator's profile would
+  carry the operator's memories into members' turns and members' text into the operator's;
+* no ``gateway.media_delivery_allow_dirs`` (an extra trusted folder for file delivery);
+* no Discord bot of its own (no ``DISCORD_BOT_TOKEN`` in its ``.env``, Discord not enabled in its config):
+  Hermes would run that bot with this profile's own command rules, which have no admin list;
+* where Hermes' own resolver can be asked (``hermes_api.effective_discord_toolsets``), what it resolves for
+  Discord is nothing but the plugin's toolset.
 """
 
 from __future__ import annotations
@@ -108,6 +116,19 @@ def check_config(name: str, config: Optional[dict[str, Any]], *,
     engine = str(context.get("engine") or "compressor").strip().lower()
     if engine not in ("", "compressor"):
         problems.append(f"context.engine is {engine!r}: a context engine adds its own tools")
+    memory = config.get("memory") if isinstance(config.get("memory"), dict) else {}
+    provider = str(memory.get("provider") or "").strip()
+    if provider:
+        problems.append(f"memory.provider is {provider!r}: an external memory provider reaches members' turns "
+                        "and stores what they write")
+    if gateway.get("media_delivery_allow_dirs"):
+        problems.append("gateway.media_delivery_allow_dirs is set: answers could attach files from those folders")
+    for block in (config.get("discord"), (config.get("platforms") or {}).get("discord")
+                  if isinstance(config.get("platforms"), dict) else None):
+        if isinstance(block, dict) and block.get("enabled") is True:
+            problems.append("Discord is enabled in this profile: a bot of its own would follow this profile's "
+                            "command rules")
+            break
     return ProfileCheck(name, tuple(problems))
 
 
@@ -118,4 +139,19 @@ def check(name: str, root: Optional[Path] = None) -> ProfileCheck:
         return ProfileCheck(name, ("the profile does not exist (create it with `hermes profile create "
                                    f"{name}`)",))
     home = hermes_api.profile_home(name, root)
-    return check_config(name, hermes_api.read_config_plain(home), platform_plugins=bundled_platform_plugins())
+    result = check_config(name, hermes_api.read_config_plain(home), platform_plugins=bundled_platform_plugins())
+    return ProfileCheck(name, result.problems + tuple(home_problems(name, home)))
+
+
+def home_problems(name: str, home: Path) -> list[str]:
+    """What the profile's home adds to its configuration: a bot token, and Hermes' own toolset resolution."""
+    problems = []
+    if hermes_api.dotenv_has_value(home, "DISCORD_BOT_TOKEN"):
+        problems.append("its .env has a DISCORD_BOT_TOKEN: Hermes would run a bot of its own for it, with this "
+                        "profile's command rules")
+    if name != "default" and hermes_api.config_path(home).is_file():
+        resolved = hermes_api.effective_discord_toolsets(home)
+        if resolved is not None and not resolved <= {MEMBER_TOOLSET}:
+            problems.append("Hermes resolves these Discord toolsets for the profile: "
+                            + ", ".join(sorted(resolved - {MEMBER_TOOLSET})))
+    return problems

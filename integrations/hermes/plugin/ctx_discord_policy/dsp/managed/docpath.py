@@ -4,12 +4,15 @@ Placement follows Hermes' loader (``gateway/config_loader.py``):
 
 * ``multiplex_profiles`` and ``profile_routes``: a root key wins over the same key under ``gateway:``
   (``_bridge_lookup``). The plugin writes where the key already is (root first), else at the root.
-* ``discord.<key>``: an authored ``platforms.discord.extra.<key>`` beats the same key in the ``discord:``
-  block (``_authored_wins``); a root ``discord:`` block has all its keys promoted into ``extra``
-  (``_bridged_keys(root_block=True)``), a nested ``platforms.discord`` block only the shared keys. The plugin
-  writes into ``platforms.discord.extra`` when the key is there, else into a root ``discord:`` block when one
-  exists, else into ``platforms.discord.extra`` when a ``platforms.discord`` block exists, else it creates a
-  root ``discord:`` block. The contract suite checks each layout against Hermes' real loader.
+* ``discord.<key>``: Hermes reads a Discord key from several places and merges them
+  (``merge_platform_sections``, ``_authored_wins``, ``_bridged_keys``): the root ``discord:`` block and its
+  ``extra:``, ``platforms.discord`` and its ``extra:``, ``gateway.platforms.discord`` and its ``extra:``,
+  ``gateway.discord`` and its ``extra:``. The plugin manages a key only where it is set in at most one of
+  them: there, if it is set; else in the root ``discord:`` block when one exists (all its keys reach the
+  adapter), else in the ``extra:`` of the first nested block that exists (``platforms.discord``,
+  ``gateway.platforms.discord``, ``gateway.discord``), else in a new root ``discord:`` block. A key set in
+  two places is a :class:`Conflict`. The contract suite checks each layout against Hermes' real loader, and
+  the CLI reads the result back through it.
 * everything else: the dotted path as written (``approvals.approvers``, ``gateway.strict``,
   ``platform_toolsets.discord``).
 
@@ -77,6 +80,24 @@ def delete_empty(doc: dict, created: Iterable[Path_]) -> None:
                 holder.pop(parent_path[-1], None)
 
 
+class Conflict(ValueError):
+    """A key the plugin manages is set in more than one place Hermes reads it from."""
+
+
+DISCORD_BLOCKS: tuple[Path_, ...] = (("discord",), ("platforms", "discord"), ("gateway", "platforms", "discord"),
+                                     ("gateway", "discord"))
+
+
+def discord_places(doc: Any, name: str) -> list[Path_]:
+    """Every path in ``doc`` that sets Discord key ``name``."""
+    found = []
+    for block in DISCORD_BLOCKS:
+        for path in (block + (name,), block + ("extra", name)):
+            if get(doc, path)[0]:
+                found.append(path)
+    return found
+
+
 def locate(doc: Any, key: str) -> Path_:
     """The path the plugin writes ``key`` (dotted) to in ``doc`` (see module docstring)."""
     if key in ROOT_OR_GATEWAY:
@@ -88,17 +109,17 @@ def locate(doc: Any, key: str) -> Path_:
         return (key,)
     if key.startswith(DISCORD_PREFIX):
         name = key[len(DISCORD_PREFIX):]
-        extra_path = ("platforms", "discord", "extra", name)
-        if get(doc, extra_path)[0]:
-            return extra_path
-        root_block = doc.get("discord") if _is_map(doc) else None
-        if _is_map(root_block):
-            if _is_map(root_block.get("extra")) and name in root_block["extra"]:
-                return ("discord", "extra", name)
+        places = discord_places(doc, name)
+        if len(places) > 1:
+            raise Conflict(f"discord {name} is set in {len(places)} places ({', '.join('.'.join(p) for p in places)}); "
+                           "keep one of them, then try again")
+        if places:
+            return places[0]
+        if _is_map(get(doc, ("discord",))[1]):
             return ("discord", name)
-        platforms_block = get(doc, ("platforms", "discord"))
-        if platforms_block[0] and _is_map(platforms_block[1]):
-            return extra_path
+        for block in DISCORD_BLOCKS[1:]:
+            if _is_map(get(doc, block)[1]):
+                return block + ("extra", name)
         return ("discord", name)
     return tuple(key.split("."))
 

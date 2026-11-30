@@ -30,15 +30,37 @@ RELOAD_GRACE = 5.0        # seconds a live-reloading Hermes gets to pick a write
 class GatewayStart:
     pid: Optional[int]
     started_at: Optional[float]
+    served_profiles: Optional[tuple[str, ...]] = None   # from the gateway's own record; None = not published
+    standalone_reason: Optional[str] = None             # why a gateway asked to multiplex runs standalone
 
     @property
     def known(self) -> bool:
         return self.pid is not None and self.started_at is not None
 
+    def serves(self, profile: str) -> tuple[bool, str]:
+        """Whether the running gateway routes to ``profile``: multiplexing on and the profile served."""
+        if self.standalone_reason:
+            return False, (f"the running gateway does not multiplex profiles ({self.standalone_reason}); "
+                           "Hermes ignores every route then")
+        if self.served_profiles is None:
+            return False, ("the running gateway published no served profiles, so it is not known that it "
+                           "multiplexes; Hermes ignores every route without multiplexing")
+        if profile not in self.served_profiles:
+            return False, (f"the running gateway does not serve profile {profile!r} (multiplexing off, or the "
+                           "profile parked or created after the start)")
+        return True, "served"
+
 
 def gateway_start(root: Path) -> GatewayStart:
     pid = hermes_api.live_gateway_pid(root)
-    return GatewayStart(pid, hermes_api.process_started_at(pid) if pid else None)
+    record = hermes_api.gateway_record(root) if pid else None
+    served = None
+    reason = None
+    if isinstance(record, dict) and int(record.get("pid") or 0) == pid:
+        raw = record.get("served_profiles")
+        served = tuple(str(p) for p in raw) if isinstance(raw, list) else None
+        reason = str(record.get("multiplex_standalone_reason") or "") or None
+    return GatewayStart(pid, hermes_api.process_started_at(pid) if pid else None, served, reason)
 
 
 def in_force(written_at: Optional[float], start: GatewayStart, *, follows_config: bool = False,

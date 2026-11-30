@@ -135,9 +135,12 @@ def build_world(hermes, tmp_path, monkeypatch, *, member_role: str = GUILD, extr
         desired = Desired(operators=(OP,), general_profile="members", caps=Capabilities(),
                           servers=(Server(GUILD, "active", "members", member_roles=(member_role,),
                                           conversation_channels=()),))
-        first = apply(desired, root=root, start=GatewayStart(1, time.time() - 60))
+        # The gateway the manager sees: started before the first write, then again after it (a restart),
+        # multiplexing and serving the member profile (what a real gateway publishes in gateway_state.json).
+        served = ("default", "members")
+        first = apply(desired, root=root, start=GatewayStart(1, time.time() - 60, served))
         assert first.admitted == [] and GUILD in first.pending        # no role before a restart
-        second = apply(desired, root=root, start=GatewayStart(2, time.time() + 60))
+        second = apply(desired, root=root, start=GatewayStart(2, time.time() + 60, served))
         assert second.admitted == [GUILD], second.pending
         _forget_plugin_modules()
     return _hermes_objects(root)
@@ -401,9 +404,26 @@ def test_a_member_profile_without_config_runs_with_the_platform_default_tools(wo
     assert not result.ok and "missing" in result.problems[0]
 
 
-def test_a_member_profile_with_a_broken_config_runs_with_the_platform_default_tools(world):
-    (world.root / "profiles" / "members" / "config.yaml").write_text("platform_toolsets: [\n", encoding="utf-8")
+def test_a_member_profile_with_a_broken_config(world):
+    """A broken config.yaml: Hermes serves the last copy it parsed (in this process, else a ``*.good.*``
+    backup) and only without one an empty config, i.e. the platform's default tools."""
+    from hermes_cli import config_effective
+
+    path = world.root / "profiles" / "members" / "config.yaml"
     event = event_for(world, message(world, world.d.member, world.d.channel, 114, "hello"))
+    _toolsets, before = turn_toolsets(world, event.source)                # parsed once, in this process
+    assert before == set()
+    path.write_text("platform_toolsets: [\n", encoding="utf-8")
+    _toolsets, tools = turn_toolsets(world, event.source)
+    assert tools == set()                                                  # the last good copy is served
+    config_effective._LAST_GOOD_USER_RAW.pop(str(path), None)             # test only: a fresh process
+    backups = world.root / "profiles" / "members" / "backups" / "config"
+    assert list(backups.glob("config.yaml.good.*"))                       # Hermes kept a good copy
+    _toolsets, tools = turn_toolsets(world, event.source)
+    assert tools == set()                                                  # ... and serves it
+    import shutil
+
+    shutil.rmtree(backups)                                                 # no good copy anywhere
     _toolsets, tools = turn_toolsets(world, event.source)
     assert "terminal" in tools
 
@@ -421,3 +441,80 @@ def test_red_without_the_configuration_a_role_member_runs_as_the_operator(hermes
     _toolsets, tools = turn_toolsets(w, event.source)
     assert "terminal" in tools
     assert w.runner._check_slash_access(event.source, "restart") is None
+
+
+# ── where the plugin writes, read back by Hermes' loader ─────────────────────────────────────────────
+
+@pytest.mark.parametrize("layout", ["root-block", "nested-platforms", "nested-extra-key", "gateway-platforms"])
+def test_each_layout_reads_back_through_hermes_loader(hermes, tmp_path, monkeypatch, layout):
+    """The manager writes a Discord key where Hermes reads it, whatever block the operator uses."""
+    blocks = {
+        "root-block": "discord:\n  allow_from: ['%s']\n  auto_thread: false\n" % OP,
+        "nested-platforms": "platforms:\n  discord:\n    enabled: true\n    extra:\n      allow_from: ['%s']\n"
+                            "      auto_thread: false\n" % OP,
+        "nested-extra-key": "platforms:\n  discord:\n    enabled: true\n    extra:\n      allow_from: ['%s']\n"
+                            "      allowed_roles: ['%s']\n      auto_thread: false\n" % (OP, MEMBER_ROLE),
+        "gateway-platforms": "gateway:\n  platforms:\n    discord:\n      enabled: true\n      extra:\n"
+                             "        allow_from: ['%s']\n        auto_thread: false\n" % OP,
+    }
+    root = tmp_path / "root"
+    root.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(root))
+    for name in ("DISCORD_ALLOWED_ROLES", "DISCORD_HISTORY_BACKFILL", "GATEWAY_MULTIPLEX_PROFILES"):
+        monkeypatch.delenv(name, raising=False)
+    _write(root / "config.yaml", "model:\n  default: test-model\n" + blocks[layout])
+    from hermes_cli.profiles import create_profile
+
+    create_profile("members", no_alias=True, no_skills=True, seed_model=False)
+    from dsp.capabilities import Capabilities
+    from dsp.managed.apply import apply
+    from dsp.managed.desired import Desired, Server
+    from dsp.managed.liveness import GatewayStart
+
+    desired = Desired(operators=(OP,), general_profile="members", caps=Capabilities(),
+                      servers=(Server(GUILD, "active", "members", member_roles=(GUILD,)),))
+    served = ("default", "members")
+    apply(desired, root=root, start=GatewayStart(1, time.time() - 60, served))
+    report = apply(desired, root=root, start=GatewayStart(2, time.time() + 60, served))
+    _forget_plugin_modules()
+    assert report.admitted == [GUILD], report.pending
+    from gateway.config import Platform, load_gateway_config
+
+    config = load_gateway_config()
+    extra = config.platforms[Platform.DISCORD].extra
+    roles = {str(r).strip() for r in str(extra.get("allowed_roles")).replace("[", "").replace("]", "")
+             .replace("'", "").split(",") if str(r).strip()}
+    assert GUILD in roles
+    if layout == "nested-extra-key":
+        assert MEMBER_ROLE in roles                                       # the operator's role stays
+    admins = extra.get("group_allow_admin_from")
+    assert OP in (admins if isinstance(admins, list) else str(admins))
+    assert str(extra.get("history_backfill")).lower() == "false"
+    assert config.multiplex_profiles is True
+    assert {r.name for r in config.profile_routes} >= {"ctx_discord_policy:catch-all",
+                                                       f"ctx_discord_policy:server:{GUILD}:members"}
+
+
+def test_red_multiplexing_turned_off_in_the_environment_ignores_every_route(hermes, tmp_path, monkeypatch):
+    """GATEWAY_MULTIPLEX_PROFILES=false wins over config.yaml: Hermes ignores the routes and the role member
+    runs as the operator. The manager reads that variable and admits nobody then."""
+    w = build_world(hermes, tmp_path, monkeypatch)
+    monkeypatch.setenv("GATEWAY_MULTIPLEX_PROFILES", "false")
+    from gateway.config import load_gateway_config
+
+    config = load_gateway_config()
+    assert config.multiplex_profiles is False
+    w.runner.config = config
+    event = event_for(w, message(w, w.d.member, w.d.channel, 116, "hello"))
+    assert w.runner._profile_name_for_source(event.source) is None
+    _toolsets, tools = turn_toolsets(w, event.source)
+    assert "terminal" in tools
+    from dsp.capabilities import Capabilities
+    from dsp.managed.apply import env_problems, environment
+    from dsp.managed.liveness import GatewayStart
+
+    try:
+        problems, _notes = env_problems(environment(w.root, GatewayStart(None, None)), Capabilities())
+    finally:
+        _forget_plugin_modules()
+    assert any("GATEWAY_MULTIPLEX_PROFILES" in p for p in problems)

@@ -26,17 +26,22 @@ from typing import Any, Callable, Optional
 
 from .. import hermes_api
 from ..store.file import _file_lock
+from . import docpath
 from . import ledger as ledger_mod
 from .desired import (Desired, FileWish, default_wish, is_own_route, member_wish, members_route_name, owner_wish,
                       routes)
 from .liveness import GatewayStart, gateway_start, in_force
 from .reconcile import Change, own_routes, reconcile, verify
-from .restricted import ProfileCheck, bundled_platform_plugins, check as check_profile, check_config
+from .restricted import ProfileCheck, bundled_platform_plugins, check as check_profile, check_config, home_problems
 
-ENV_OVERRIDES = {
-    "DISCORD_ALLOWED_ROLES": "member roles written to config.yaml would be ignored",
-}
 BACKFILL_ENV = "DISCORD_HISTORY_BACKFILL"
+# Environment variables that win over config.yaml for the keys the plugin writes (``adapter.py:_gate_raw``,
+# ``gateway/config.py`` multiplex override). Read from the default home's ``.env`` / scope and, when a
+# gateway runs, from that process's environment.
+ENV_KEYS = ("DISCORD_ALLOWED_ROLES", BACKFILL_ENV, "GATEWAY_MULTIPLEX_PROFILES", "DISCORD_ALLOWED_USERS",
+            "DISCORD_ALLOW_ALL_USERS", "GATEWAY_ALLOW_ALL_USERS", "DISCORD_IGNORED_CHANNELS",
+            "DISCORD_FREE_RESPONSE_CHANNELS", "DISCORD_ALLOW_BOTS")
+_FALSE = ("0", "false", "no", "off")
 RESTART_KEYS = ("profile_routes", "multiplex_profiles", "discord.group_allow_admin_from",
                 "discord.allow_admin_from", "discord.history_backfill")
 
@@ -51,6 +56,7 @@ class Refused(RuntimeError):
 class Report:
     changes: list[Change] = field(default_factory=list)
     problems: list[str] = field(default_factory=list)      # why something was not done
+    notes: list[str] = field(default_factory=list)         # settings of Hermes worth knowing, not blocking
     admitted: list[str] = field(default_factory=list)      # servers whose members are let in after this run
     pending: dict[str, str] = field(default_factory=dict)  # server -> why its members are not let in yet
     written: list[str] = field(default_factory=list)       # profiles whose config.yaml was written
@@ -78,12 +84,48 @@ def _truthy(value: Optional[str]) -> bool:
     return str(value or "").strip().lower() in ("1", "true", "yes", "on")
 
 
-def _foreign_route_problems(doc: Any, guild_id: str, checks: dict[str, ProfileCheck],
-                            check: Callable[[str], ProfileCheck]) -> list[str]:
-    """Foreign Discord routes of the default bot without ``user_id`` that could take a member of
-    ``guild_id`` somewhere other than a member profile (higher or equal specificity than the guild route)."""
-    from . import docpath
+def environment(root: Path, start: GatewayStart) -> dict[str, str]:
+    """The ENV_KEYS that are set for the default home (``.env``/scope) or in the running gateway."""
+    out: dict[str, str] = {}
+    for key in ENV_KEYS:
+        value = hermes_api.env_value(root, key)
+        if value not in (None, ""):
+            out[key] = value
+    if start.pid:
+        for key, value in (hermes_api.process_environ(start.pid, ENV_KEYS) or {}).items():
+            if value != "":
+                out.setdefault(key, value)
+    return out
 
+
+def env_problems(env: dict[str, str], caps: Any) -> tuple[list[str], list[str]]:
+    """``(problems that keep members out, notes)`` for the environment overrides."""
+    problems, notes = [], []
+    if env.get("DISCORD_ALLOWED_ROLES"):
+        problems.append("DISCORD_ALLOWED_ROLES is set in the environment and wins over config.yaml: the member "
+                        "roles the plugin writes would be ignored")
+    if _truthy(env.get(BACKFILL_ENV)) and not caps.route_history_backfill:
+        problems.append(f"{BACKFILL_ENV} is on in the environment: members' turns would get the channel's recent "
+                        "messages, also ones they cannot read")
+    if str(env.get("GATEWAY_MULTIPLEX_PROFILES", "")).strip().lower() in _FALSE:
+        problems.append("GATEWAY_MULTIPLEX_PROFILES turns multiplexing off: Hermes would ignore every route")
+    if "*" in str(env.get("DISCORD_ALLOWED_USERS", "")) or _truthy(env.get("DISCORD_ALLOW_ALL_USERS")) \
+            or _truthy(env.get("GATEWAY_ALLOW_ALL_USERS")):
+        notes.append("Hermes admits everyone on Discord (allow-all or '*'): all of them run in the member "
+                     "profile through the catch-all route, in every server and in direct messages")
+    for key in ("DISCORD_IGNORED_CHANNELS", "DISCORD_FREE_RESPONSE_CHANNELS"):
+        if env.get(key):
+            notes.append(f"{key} is set in the environment and wins over the channels the plugin writes")
+    if env.get("DISCORD_ALLOW_BOTS") and env["DISCORD_ALLOW_BOTS"].strip().lower() not in ("", "none"):
+        notes.append("other bots are admitted (DISCORD_ALLOW_BOTS); they run in the member profile")
+    return problems, notes
+
+
+def _foreign_route_problems(doc: Any, guild_id: str, checks: dict[str, ProfileCheck],
+                            check: Callable[[str], ProfileCheck], operators: set[str]) -> list[str]:
+    """Foreign Discord routes of the default bot that could take a member of ``guild_id`` somewhere other
+    than a member profile: any route without ``user_id``, and a ``user_id`` route for anyone but an operator
+    (that person, once admitted through the member role, would run in its target)."""
     exists, raw = docpath.get(doc, docpath.locate(doc, "profile_routes"))
     problems = []
     for entry in (raw if exists and isinstance(raw, list) else []):
@@ -91,7 +133,9 @@ def _foreign_route_problems(doc: Any, guild_id: str, checks: dict[str, ProfileCh
             continue
         if str(entry.get("platform") or "") != "discord" or entry.get("enabled", True) is False:
             continue
-        if str(entry.get("bot_profile") or "default") not in ("", "default") or entry.get("user_id") is not None:
+        if str(entry.get("bot_profile") or "default") not in ("", "default"):
+            continue
+        if entry.get("user_id") is not None and str(entry.get("user_id")) in operators:
             continue
         route_guild = entry.get("guild_id")
         if route_guild is not None and str(route_guild) != guild_id:
@@ -150,10 +194,17 @@ def apply(desired: Desired, *, root: Optional[Path] = None, dry_run: bool = Fals
                 if is_member:
                     checks[profile] = ProfileCheck(profile, (f"config.yaml cannot be read: {exc}",))
                 continue
-            changes = reconcile(doc, ledger_mod.file_entry(work, profile), wish)
+            try:
+                changes = reconcile(doc, ledger_mod.file_entry(work, profile), wish)
+            except docpath.Conflict as exc:
+                raise Refused([f"profile {profile!r}: {exc}"]) from exc
             if is_member:
                 prepared = hermes_api.to_plain(doc) if (path_exists or changes) else None
-                checks[profile] = check_config(profile, prepared, platform_plugins=platform_plugins)
+                result = check_config(profile, prepared, platform_plugins=platform_plugins)
+                # The home's own findings (a bot token; Hermes' resolver, which reads the file as it is now)
+                # count once the file is prepared: before this run's write the resolver sees the old file.
+                extra = [p for p in home_problems(profile, home) if not (changes and p.startswith("Hermes resolves"))]
+                checks[profile] = ProfileCheck(profile, result.problems + tuple(extra))
             if changes:
                 planned.append((profile, doc, wish, changes))
                 report.changes += changes
@@ -167,8 +218,8 @@ def apply(desired: Desired, *, root: Optional[Path] = None, dry_run: bool = Fals
         # 2. admission: which servers' members may be let in now
         start = start if start is not None else gateway_start(root)
         default_doc = hermes_api.read_config_raw(root)
-        env_roles = hermes_api.env_value(root, "DISCORD_ALLOWED_ROLES")
-        env_backfill = hermes_api.env_value(root, BACKFILL_ENV)
+        env_blocks, env_notes = env_problems(environment(root, start), desired.caps)
+        report.notes += env_notes
         route_times = work.setdefault("routes", {})
         previously_admitted = set(work.get("admitted") or [])
         current_routes = {e.get("name"): e for e in own_routes(default_doc)}
@@ -183,12 +234,8 @@ def apply(desired: Desired, *, root: Optional[Path] = None, dry_run: bool = Fals
             member_check = check_of(server.member_profile)
             if not member_check.ok:
                 why.append(f"member profile {server.member_profile!r}: " + "; ".join(member_check.problems))
-            if env_roles:
-                why.append("DISCORD_ALLOWED_ROLES is set in the environment: " + ENV_OVERRIDES["DISCORD_ALLOWED_ROLES"])
-            if _truthy(env_backfill) and not desired.caps.route_history_backfill:
-                why.append(f"{BACKFILL_ENV} is on in the environment: members' turns would get the channel's "
-                           "recent messages, also ones they cannot read")
-            why += _foreign_route_problems(default_doc, server.guild_id, checks, check_of)
+            why += env_blocks
+            why += _foreign_route_problems(default_doc, server.guild_id, checks, check_of, set(desired.operators))
             if not server.member_roles:
                 why.append("no member role chosen")
             if not why and server.guild_id not in previously_admitted:
@@ -202,6 +249,13 @@ def apply(desired: Desired, *, root: Optional[Path] = None, dry_run: bool = Fals
                                           follows_config=desired.caps.routes_follow_config, now=now)
                     if not ok:
                         why.append(reason)
+            if not why and start.pid is not None:
+                # Whenever a gateway runs, not only at first admission: one that does not multiplex (or does
+                # not serve the member profile) ignores the routes. With no gateway running, an admission
+                # given earlier stays; a new one needs a running gateway anyway (in_force).
+                served, reason = start.serves(server.member_profile)
+                if not served:
+                    why.append(reason)
             if why:
                 report.pending[server.guild_id] = "; ".join(why)
             else:
@@ -220,7 +274,10 @@ def apply(desired: Desired, *, root: Optional[Path] = None, dry_run: bool = Fals
                                 + "; ".join(result.problems))
         if refusals:
             raise Refused(refusals)
-        changes = reconcile(default_doc, ledger_mod.file_entry(work, "default"), default)
+        try:
+            changes = reconcile(default_doc, ledger_mod.file_entry(work, "default"), default)
+        except docpath.Conflict as exc:
+            raise Refused([f"default profile: {exc}"]) from exc
         if changes:
             planned.append(("default", default_doc, default, changes))
             report.changes += changes
