@@ -51,6 +51,46 @@ def _reply_type(adapter: Any) -> Any:
     return discord_module.MessageType.reply
 
 
+class WidenedAllowlist(set):
+    """The allowlist A5 puts on the adapter for one admission call: Hermes' set plus one author.
+
+    Hermes may change its list in place while this one is on the adapter: a pairing revoke (``gateway.pairing``)
+    runs ``intersection_update`` on whatever set the adapter holds, from another thread. Every removal made
+    through this set's methods and operators is made to Hermes' set too, so it survives when A5 puts Hermes'
+    set back, also when it lands after that. Additions are never carried over: Hermes makes none in place, and
+    one carried over could put the author into Hermes' list (a lost addition fails closed). Copies (also
+    ``copy``, ``pickle``) and set operations return plain sets."""
+
+    __slots__ = ("_base",)
+
+    def __init__(self, base: set, author: str) -> None:
+        set.__init__(self, base)
+        set.add(self, author)
+        self._base = base
+
+    def __reduce__(self) -> Any:
+        return (set, (list(self),))
+
+
+def _carried(name: str) -> Any:
+    method = getattr(set, name)
+
+    def carried(self: WidenedAllowlist, *args: Any) -> Any:
+        before = set(self)
+        result = method(self, *args)
+        self._base.difference_update(before - set(self))
+        return result
+
+    carried.__name__ = carried.__qualname__ = name
+    return carried
+
+
+for _name in ("add", "discard", "remove", "pop", "clear", "update", "difference_update", "intersection_update",
+              "symmetric_difference_update", "__ior__", "__iand__", "__isub__", "__ixor__"):
+    setattr(WidenedAllowlist, _name, _carried(_name))
+del _name
+
+
 def _make_admission(original: Any) -> Any:
     def policy_admission(self: Any, message: Any, *args: Any, **kwargs: Any) -> Any:
         decision = admission.decide(self, message)
@@ -66,12 +106,19 @@ def _make_admission(original: Any) -> Any:
                                          "adapter._allowed_user_ids is no longer a set", "runtime check"))
             return original(self, message, *args, **kwargs)
         widened = decision.author_id not in allowed
-        # Synchronous call: the widened allowlist is visible to nothing else while it is in place.
-        self._allowed_user_ids = set(allowed) | {decision.author_id}
+        # Only the adapter's attribute changes, for this synchronous call: holders of Hermes' own set (approval
+        # views, the voice receiver) never see the author. Hermes may change its list meanwhile: by assigning a
+        # new set (0.23.2+: config.yaml changed, re-read inside this call), or in place (a pairing revoke from
+        # another thread; WidenedAllowlist carries the removal over to Hermes' set).
+        ours = WidenedAllowlist(allowed, decision.author_id)
+        self._allowed_user_ids = ours
         try:
             result = original(self, admission.admission_view(message), *args, **kwargs)
         finally:
-            self._allowed_user_ids = allowed
+            # A set Hermes assigned stays: it is built from the edited file, never held the author, and putting
+            # ours or the old one back would undo the edit. Only our own set is taken back.
+            if getattr(self, "_allowed_user_ids", None) is ours:
+                self._allowed_user_ids = allowed
         if not (isinstance(result, tuple) and len(result) == 2 and all(isinstance(v, bool) for v in result)):
             RUNTIME.status.record(Result("A5", SECURITY, Outcome.OFF,
                                          f"admission returned {type(result).__name__}, not (bool, bool)",

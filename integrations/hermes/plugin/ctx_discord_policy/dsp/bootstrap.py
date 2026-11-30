@@ -80,15 +80,18 @@ def _a1_isolation(profile: str) -> Result:
 
 
 def _a8_register_hooks(ctx: Any) -> Result:
-    """Register every policy hook; any failure propagates so Hermes disposes the partial registration."""
-    handles = []
-    for name, callback in hooks.HOOKS:
-        handle = ctx.register_hook(name, callback)
-        if handle is None:  # Hermes ignores registrations after a timed-out (abandoned) load
-            raise RuntimeError(f"register_hook({name!r}) returned no handle; plugin load was abandoned")
-        handles.append(handle)
-    return Result("A8", SECURITY, Outcome.ARMED, f"{len(handles)} hooks registered",
-                  "ctx.register_hook")
+    """Register every policy hook. Armed only when Hermes answered every registration with a handle.
+
+    Hermes returns a handle for each registration; ``None`` only once it gave up on this load (a load that
+    overran ``plugins.load_timeout_seconds``: Hermes has swept what the load registered and ignores every
+    later registration). Without a handle for every hook the profile is not armed (off). A registration
+    that raises propagates, so Hermes disposes the partial registration."""
+    unconfirmed = [name for name, callback in hooks.HOOKS if ctx.register_hook(name, callback) is None]
+    if unconfirmed:
+        return Result("A8", SECURITY, Outcome.OFF,
+                      f"Hermes confirmed no registration of {', '.join(unconfirmed)} (a load Hermes gave up "
+                      "on): this profile is not armed", "ctx.register_hook")
+    return Result("A8", SECURITY, Outcome.ARMED, f"{len(hooks.HOOKS)} hooks registered", "ctx.register_hook")
 
 
 def _install_config_reader(ctx: Any) -> None:
@@ -149,6 +152,12 @@ def register(ctx: Any, *, plugin_dir: Path) -> bool:
         RUNTIME.status.record(Result(f"A8[{profile}]", SECURITY, Outcome.OFF,
                                      f"hook registration failed in profile {profile}: {exc}", "ctx.register_hook"))
         raise
+    if result.outcome is not Outcome.ARMED:
+        # Not armed, exactly like the isolation case above: nothing below runs (no armed entry, no platform
+        # handler, no runner wraps from here), and routes into this profile stay closed (hooks.armed_live).
+        RUNTIME.status.record(Result(f"A8[{profile}]", SECURITY, Outcome.OFF, result.reason, result.probe))
+        logger.error("ctx_discord_policy: not active in profile %s: %s", profile, result.reason)
+        return False
     instance = Instance(home_key=home_key, profile=profile, plugin_id=plugin_id, plugin_dir=str(plugin_dir),
                         home=str(home))
     with RUNTIME.lock:

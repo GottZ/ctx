@@ -76,8 +76,11 @@ for Discord (see Before you start).
   commands from the plugin host); the settings page still opens, its backend runs in the plugin host, and says
   that the plugin is not active. `hermes plugins info ctx_discord_policy` reads "Runs in: plugin host".
 - A Discord application with the **Message Content** intent (Hermes needs it as well).
-- One session per member: with `group_sessions_per_user: false` Hermes would put several members of a channel
-  into one session, so the plugin keeps the server closed for members.
+- Hermes' `group_sessions_per_user` on, its default: Hermes then keeps each person of a channel in a session of
+  their own. With it off, Hermes would put everyone in a channel into one session, you included, so the plugin
+  keeps the server closed for members. In a conversation channel the plugin itself runs members' messages
+  that do not address the bot in one shared session per channel; a message that addresses it runs in the
+  member's own session, and your own messages never join the shared one.
 - The test suites run on Linux, against Hermes 0.22.4, 0.23.0 and upstream `main`; the settings page is tested
   in a browser emulation, not yet in Hermes Desktop itself.
 
@@ -222,10 +225,64 @@ so, members get no answer until the model works again.
 
 ### Disclosure
 
+- **It changes Hermes while it runs.** The plugin replaces methods of Hermes' Discord adapter class, of
+  `GatewayRunner` and of `TurnRunner` with wrappers that call Hermes' own code, each after a check of the
+  method's form; where the adapter has only Hermes' empty `delete_message`, it adds one of its own. It also
+  adds listeners to the bot's discord.py client and `/policy` to its command tree. The wraps sit on the
+  classes, so they act for every Discord adapter and gateway runner in the process; for a bot or a server
+  the plugin does not run they hand on to Hermes (a server's message whose check fails inside the plugin is
+  dropped). The plugin never takes them off: they stay until the gateway process ends. When Hermes unloads
+  the plugin in a profile, the plugin only disarms that profile: until the plugin loads there again or the
+  gateway restarts, members of the servers that route to it get no turn.
+- **Where it protects, and where not.** Only Discord messages in servers you activated, and only while the
+  plugin is loaded in the gateway. Everything else reaches Hermes under Hermes' own rules, which the plugin
+  leaves alone: Discord direct messages and servers you never activated (whoever Hermes' allowlist lets in
+  gets Hermes' normal turn, with tools), other platforms, Hermes' API server, cron jobs, and sessions in the
+  CLI, the TUI or Hermes Desktop. Without the plugin in the gateway (not installed, not loaded, disabled and
+  restarted, or under `plugins.isolation: host`) your servers follow Hermes' rules too: members outside
+  Hermes' Discord allowlist get no turn, and anyone in that allowlist gets Hermes' normal turn with tools.
+- **Members' turns run on your account.** Every message in a conversation channel, every message that
+  addresses the bot and every wake reaction starts a model turn on your provider and your bill; the plugin
+  has no rate limit of its own. A member's turn runs in the server's profile like any other turn there: it
+  gets that profile's memory as Hermes adds it to every turn, and a memory provider of the profile may store
+  what members wrote, which later turns, yours included, may recall. Members' messages in a conversation
+  channel that do not address the bot share one session per channel.
+- **Members' text reaches your turns.** Your turns have tools, and they can contain text members wrote:
+  Hermes' history backfill of the channel, the linked messages and mentioned channels your message points at
+  (on by default; `/policy` → Operator turns), the message you reply to, and the message you wake the bot on
+  with a reaction. A server's guidance, which server managers who are not operators may edit, reaches your
+  turns only where you switch that on (same page). The plugin quotes all of it as data; it does not remove
+  it.
+- **Approval and question cards.** Those of your turns go to the worklog thread when the server has one.
+  Who may answer them is Hermes' setting `approvals.approvers` (Hermes 0.23.1 and newer), by default `["*"]`:
+  anyone Hermes' own Discord allowlist lets in (allowed users or roles, pairing, or everyone under
+  `DISCORD_ALLOW_ALL_USERS`) who can see the card can answer it; from Hermes 0.23.2 on, an admin list for
+  slash commands in that chat narrows this default. Members the plugin admits but Hermes' allowlist does not
+  cannot press the buttons. The plugin does not change the setting; to keep the answers with your
+  operators:
+
+  ```bash
+  hermes config set approvals.approvers '["<your Discord user id>"]'
+  ```
+
+  (`[]` leaves each card to the operator whose turn asked, and Hermes' admins.) Hermes 0.23.0 and older have
+  no such setting: their allowlist alone decides.
+- **Credentials.** The only credential the plugin uses itself is the Discord bot token, read through Hermes'
+  secret scope (`agent.secret_scope.get_secret("DISCORD_BOT_TOKEN")`) for the settings page's member search
+  and user names. To tell whether a server's profile can run a model, it takes the names of the credentials
+  in that profile's secret scope (Hermes' `current_secret_scope()` hands the mapping to the plugin's process,
+  else the process environment; it keeps the names), calls Hermes'
+  `hermes_cli.auth.read_credential_pool(provider)` (which hands that provider's stored entries to the plugin's
+  process; it keeps only whether there is one) and `get_auth_status(provider)` for a sign-in. To run a
+  server's model, and to check one when you choose it, it has Hermes resolve the provider's runtime in that
+  profile (the resolution Hermes uses for a channel's model override, API key included) and hands it to
+  Hermes for that conversation. The plugin stores none of this and sends it nowhere itself; Hermes'
+  context-window lookup may use the key with that provider.
 - **Network:** the plugin itself talks only to Discord: through the bot Hermes already runs, and with the
   bot's token for the member search of the settings page (`member_search: auto`) when the gateway cannot
   answer it. The *Models* panel lists models through Hermes' own model picker, which may ask your configured
-  providers for their model lists. No other services, no telemetry, no update checks.
+  providers for their model lists, and checking a model you choose asks Hermes for its context window, which
+  may ask the provider. No other services, no telemetry, no update checks.
 - **Stored:** the server settings in `plugin-data/ctx_discord_policy/` of the profile that runs the bot
   (`policy.json`, readable by you alone, with a list of the last 500 changes that holds only hashes of the old
   and new values), the server directory for the settings page (names of servers, channels, roles and emojis,

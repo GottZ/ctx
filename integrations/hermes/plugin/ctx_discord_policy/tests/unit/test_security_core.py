@@ -306,6 +306,74 @@ async def test_admission_return_type_change_closes(world, anchor):
     cls._discord_message_admission.__wrapped__ = original
 
 
+def test_an_allowlist_hermes_replaces_during_admission_stays(world, anchor):
+    """Hermes 0.23.2+ re-reads its allowlist inside admission when config.yaml changed (a new set, built from
+    the edited file). That set stays; the member let in for this one call is in neither list afterwards."""
+    stock = type(world.adapter)._discord_message_admission.__wrapped__
+    edited = {"950000000000000777"}
+
+    def refreshing(self, msg, *, claim):
+        self._allowed_user_ids = set(edited)  # Hermes' _rederive_live_gates assigns a new set
+        return stock(self, msg, claim=claim)
+
+    wrapper = anchor.mod("adapt.interventions")._make_admission(refreshing)
+    before = world.adapter._allowed_user_ids
+    result = wrapper(world.adapter, message(user(MEMBER), mid=9301, mentions=mention()), claim=True)
+    assert world.adapter._allowed_user_ids == edited and world.adapter._allowed_user_ids is not before
+    assert MEMBER not in world.adapter._allowed_user_ids and MEMBER not in before
+    assert result == (False, False)  # judged against the edited list, which does not hold the member
+    # Without a re-read the call ends on the very list it started with.
+    current = world.adapter._allowed_user_ids
+    assert type(world.adapter)._discord_message_admission(
+        world.adapter, message(user(MEMBER), mid=9302, mentions=mention()), claim=True) == (True, False)
+    assert world.adapter._allowed_user_ids is current
+
+
+def test_an_allowlist_hermes_changes_in_place_during_admission_keeps_the_change(world, anchor):
+    """A pairing revoke runs ``intersection_update`` on the set the adapter holds, from another thread: inside
+    the admission call that is A5's set. The revoke reaches Hermes' set, also when it lands only after A5 has
+    put that set back (the revoking thread read the attribute during the call)."""
+    stock = type(world.adapter)._discord_message_admission.__wrapped__
+    revoked, kept = "950000000000000888", "950000000000000999"
+    world.adapter._allowed_user_ids = hermes_set = {revoked, kept}
+    held = []
+
+    def revoking(self, msg, *, claim):
+        current = self._allowed_user_ids
+        current.intersection_update(current - {revoked})  # gateway.pairing._sync_live_adapter_allowlist_remove
+        held.append(current)
+        return stock(self, msg, claim=claim)
+
+    wrapper = anchor.mod("adapt.interventions")._make_admission(revoking)
+    assert wrapper(world.adapter, message(user(MEMBER), mid=9311, mentions=mention()), claim=True) == (True, False)
+    assert held[0] is not hermes_set and MEMBER in held[0]  # the revoke landed on A5's set
+    assert hermes_set == {kept} and world.adapter._allowed_user_ids is hermes_set
+    # Late: the revoking thread got A5's set during the call and changes it after the call ended.
+    world.adapter._allowed_user_ids = hermes_set = {revoked, kept}
+    held.clear()
+
+    def reading(self, msg, *, claim):
+        held.append(self._allowed_user_ids)
+        return stock(self, msg, claim=claim)
+
+    wrapper = anchor.mod("adapt.interventions")._make_admission(reading)
+    assert wrapper(world.adapter, message(user(MEMBER), mid=9312, mentions=mention()), claim=True) == (True, False)
+    held[0].intersection_update(held[0] - {revoked})
+    assert hermes_set == {kept} and world.adapter._allowed_user_ids is hermes_set
+    assert MEMBER not in hermes_set
+    # Additions are never carried over, so the author cannot reach Hermes' set, not even after a removal.
+    held[0].discard(MEMBER)
+    held[0].add(MEMBER)
+    held[0] |= {MEMBER, "950000000000000777"}
+    held[0] ^= {MEMBER}
+    held[0] ^= {MEMBER}
+    assert hermes_set == {kept}
+    # Copies and set operations of A5's set are plain sets: nothing else carries changes over.
+    import copy
+
+    assert type(held[0].copy()) is set and type(held[0] | {"1"}) is set and type(copy.copy(held[0])) is set
+
+
 async def test_unverified_reply_is_checked_before_routing(world):
     async def fetch_own(mid):
         return SimpleNamespace(author=SimpleNamespace(id=int(BOT_USER)))
@@ -436,6 +504,51 @@ async def test_failed_registration_leaves_routes_powerless(anchor, monkeypatch):
                                                         message_id="1"))
     finally:
         anchor.RUNTIME.route.reset(token)
+
+
+async def test_a_profile_whose_load_hermes_gave_up_on_admits_no_member(world, anchor, monkeypatch):
+    """register() returns instead of raising when Hermes confirmed none of its hook registrations (a load
+    Hermes gave up on). The class wraps the bound profile installed stay in place; a server routed to the
+    profile that is not armed gets no member turn, and the armed profile is untouched."""
+    routed = anchor.tmp / "routed-gave-up"
+    routed.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(routed))
+    ctx = FakeCtx("routed", abandoned=True)
+    anchor.entry.register(ctx)
+    monkeypatch.setenv("HERMES_HOME", str(world.owner))
+    key = anchor.mod("hermes").home_key(routed)
+    status = anchor.RUNTIME.status
+    assert not anchor.RUNTIME.armed.is_armed(key) and ctx.platform_handlers == []
+    assert status.get("A8[routed]").outcome.value == "off" and status.get("A8[default]").outcome.value == "armed"
+    assert all(status.get(name).outcome.value == "wrapped" for name in ("A5", "A6", "A7", "A10"))
+    world.target = routed
+    assert await world.deliver(message(user(MEMBER), mid=11601, mentions=mention())) is None
+    assert world.runner.turns == []
+    route = anchor.routes.Route(bot_id=APP_ID, guild_id=GUILD, channel_id=CHANNEL, message_id="11602",
+                                author_id=MEMBER, lane="public", target_home_key=key)
+    token = anchor.RUNTIME.route.set(route)
+    try:
+        assert not anchor.mod("policy.authority").authorizes(
+            SimpleNamespace(platform="discord", user_id=MEMBER, chat_id=CHANNEL, message_id="11602"))
+    finally:
+        anchor.RUNTIME.route.reset(token)
+    world.target = world.owner
+    assert isinstance(await world.deliver(message(user(MEMBER), mid=11603, mentions=mention())), dict)
+
+
+async def test_a_reload_hermes_gave_up_on_leaves_the_bound_profile_closed(world, anchor):
+    """The profile that bound the bot reloads: Hermes unloads the earlier load, and gives up on the new one.
+    register() returns; the wraps stay installed and no member of its servers gets a turn."""
+    assert isinstance(await world.deliver(message(user(MEMBER), mid=11701, mentions=mention())), dict)
+    turns = len(world.runner.turns)
+    world.ctx.run_unload()
+    anchor.entry.register(FakeCtx("default", abandoned=True))
+    status = anchor.RUNTIME.status
+    assert not anchor.RUNTIME.armed.is_armed(anchor.mod("hermes").home_key(world.owner))
+    assert status.get("A8[default]").outcome.value == "off"
+    assert all(status.get(name).outcome.value == "wrapped" for name in ("A5", "A6", "A7", "A10"))
+    assert await world.deliver(message(user(MEMBER), mid=11702, mentions=mention())) is None
+    assert len(world.runner.turns) == turns
 
 
 async def test_public_members_cannot_run_gateway_commands(world):

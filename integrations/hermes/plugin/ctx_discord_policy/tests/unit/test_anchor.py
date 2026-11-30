@@ -98,7 +98,7 @@ def test_status_file_is_private_and_reports_changes(anchor, monkeypatch, caplog)
     assert not path.exists()  # register() never writes it (CLI processes load plugins too)
     anchor.bootstrap.write_status(home)
     data = json.loads(path.read_text(encoding="utf-8"))
-    assert data["plugin_version"] == "3.0.2"
+    assert data["plugin_version"] == "3.0.3"
     assert data["interventions"]["A8[default]"]["outcome"] == "armed"
     if os.name == "posix":
         assert stat.S_IMODE(path.stat().st_mode) == 0o600
@@ -120,10 +120,25 @@ def test_anchor_survives_profile_module_eviction(anchor, monkeypatch):
 
 
 def test_abandoned_load_never_arms(anchor, monkeypatch):
-    """After a load timeout Hermes turns register_hook into a silent no-op returning None."""
-    with pytest.raises(RuntimeError):
-        _register_in(anchor, anchor.entry, anchor.tmp / "root", "default", monkeypatch, abandoned=True)
+    """After a load timeout Hermes turns register_hook into a silent no-op returning None. register() returns
+    (Hermes has already given up on the load) and goes no further: not armed, no platform handler."""
+    ctx = _register_in(anchor, anchor.entry, anchor.tmp / "root", "default", monkeypatch, abandoned=True)
     assert anchor.RUNTIME.armed.snapshot() == {}
+    result = anchor.RUNTIME.status.get("A8[default]")
+    assert result is not None and result.outcome.value == "off"
+    assert ctx.platform_handlers == [] and ctx.unload == []
+
+
+def test_hooks_answered_without_a_handle_never_arm(anchor, monkeypatch):
+    """A context that takes every hook but answers None (the shape of Hermes' validation probe): every hook is
+    offered, none counts, the profile is not armed, and register() returns before the platform handler."""
+    ctx = _register_in(anchor, anchor.entry, anchor.tmp / "root", "default", monkeypatch, handles=False)
+    assert [name for name, _ in ctx.hooks] == [name for name, _ in anchor.hooks.HOOKS]
+    assert anchor.RUNTIME.armed.snapshot() == {}
+    result = anchor.RUNTIME.status.get("A8[default]")
+    assert result is not None and result.outcome.value == "off" and "not armed" in result.reason
+    assert ctx.platform_handlers == [] and ctx.unload == []
+    assert [c["name"] for c in ctx.cli] == ["ctx-discord-policy"]  # the CLI stays (status must work exactly now)
 
 
 def test_cli_is_registered_even_when_protection_is_off(anchor, monkeypatch):
