@@ -4,22 +4,24 @@ One door for the CLI and ``/policy``. Every function takes the operator's identi
 in this order: the policy store records the wish (state, member role, profiles), then
 :func:`dsp.managed.apply.apply` writes what Hermes needs and reports what is still pending (a restart, a check
 that fails). Callers must have checked that ``by`` is an operator; nothing here grants authority.
+:func:`preview` answers what such an action would write, on a copy of the store, and writes nothing.
 """
 
 from __future__ import annotations
 
+import copy
 import json
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from . import capabilities, config, hermes_api
 from .managed.apply import Refused, Report, apply, release_profiles
 from .managed.desired import Desired, Server
 from .store import ops
-from .store.file import PolicyStore, Snapshot, _write_atomic
-from .store.schema import GENERAL_PROFILE_KEY
+from .store.file import OK, PolicyStore, Snapshot, _write_atomic
+from .store.schema import GENERAL_PROFILE_KEY, validate_document
 
 STORE_NAME = "policy.json"
 BOT_FILE = "bot.json"
@@ -114,11 +116,38 @@ def reconcile(bot_id: str, *, root: Optional[Path] = None, dry_run: bool = False
     if not snapshot.writable and snapshot.state != "missing":
         raise Refused([f"the policy store is {snapshot.state} ({snapshot.error}); nothing is written until it "
                        "is repaired"])
+    return _planned(snapshot, bot_id, root=root, dry_run=dry_run, **kwargs)
+
+
+def _planned(snapshot: Snapshot, bot_id: str, *, root: Optional[Path], dry_run: bool, **kwargs: Any) -> Report:
     plan = plan_for(snapshot, bot_id, root=root)
     report = apply(plan.desired, root=root, dry_run=dry_run, **kwargs)
     for guild_id, why in plan.skipped.items():
         report.pending.setdefault(guild_id, why)
     return report
+
+
+def preview(bot_id: str, change: Optional[Callable[[dict[str, Any]], None]] = None, *,
+            root: Optional[Path] = None, **kwargs: Any) -> Report:
+    """What :func:`reconcile` would write if ``change`` were made to the store first: ``change`` edits a copy of
+    the store's document (nothing is written, neither the store nor Hermes' configuration).
+
+    Refuses (:class:`Refused` and the errors the real run raises before writing) exactly where an operator
+    action with that change would refuse before touching anything, including the check a dry run of the
+    configuration manager skips: a Hermes managed by a package manager, where the plugin writes nothing."""
+    system = hermes_api.managed_system()
+    if system:
+        raise Refused([f"this Hermes is managed by {system}: the plugin writes no configuration here. Apply the "
+                       "entries `hermes ctx-discord-policy plan` shows through the package manager's configuration."])
+    snapshot = store(root).read()
+    if not snapshot.writable:
+        raise Refused([f"the policy store is {snapshot.state} ({snapshot.error}); nothing is written until it "
+                       "is repaired"])
+    data = copy.deepcopy(snapshot.data)
+    if change is not None:
+        change(data)
+        data, _ = validate_document(data)
+    return _planned(Snapshot(OK, data), bot_id, root=root, dry_run=True, **kwargs)
 
 
 # ── operator actions ─────────────────────────────────────────────────────────────────────────────────
@@ -176,6 +205,22 @@ def set_profiles(bot_id: str, guild_id: str, *, by: str, members: Any = ops._KEE
     with ops.origin(via):
         ops.set_profiles(store(root), bot_id, guild_id, members=members, operators=operators, by=by,
                          expected_rev=expected_rev)
+    return reconcile(bot_id, root=root)
+
+
+def set_channels(bot_id: str, guild_id: str, *, by: str, conversation: Any = ops._KEEP, excluded: Any = ops._KEEP,
+                 root: Optional[Path] = None, expected_rev: Optional[int] = None, via: str = "cli") -> Report:
+    """The server's conversation channels (Hermes' free-response channels while its members are let in) and its
+    excluded channels (Hermes' ignored channels); a list left out stays as it is."""
+    changes: dict[str, Any] = {}
+    if conversation is not ops._KEEP:
+        changes["conversation.ambient_channels"] = list(conversation or ())
+    if excluded is not ops._KEEP:
+        changes["conversation.excluded_channels"] = list(excluded or ())
+    if not changes:
+        raise ValueError("set_channels: name the conversation or the excluded channels")
+    with ops.origin(via):
+        ops.update_fields(store(root), bot_id, guild_id, changes, by=by, expected_rev=expected_rev)
     return reconcile(bot_id, root=root)
 
 

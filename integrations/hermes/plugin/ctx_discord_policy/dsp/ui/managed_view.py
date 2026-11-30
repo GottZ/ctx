@@ -15,11 +15,11 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from .. import hermes_api, manage
-from ..managed.apply import Refused, Report, apply
+from ..managed.apply import Refused, Report
 from ..managed.restricted import ProfileCheck
 from ..managed.restricted import check as check_profile
-from ..store.file import OK, Snapshot, StoreError
-from ..store.schema import GENERAL_PROFILE_KEY, SchemaError, guild_defaults, validate_document
+from ..store.file import StoreError
+from ..store.schema import GENERAL_PROFILE_KEY, SchemaError, guild_defaults
 
 logger = logging.getLogger("ctx_discord_policy")
 
@@ -55,27 +55,11 @@ def dry_run(binding: Any) -> Report:
 
 
 def preview(binding: Any, change: Callable[[dict], None]) -> Report:
-    """The dry run of the policy file with ``change`` applied to a copy of it.
+    """:func:`dsp.manage.preview`: the dry run of the policy file with ``change`` applied to a copy of it.
 
     Raises :class:`Refused` (and the other :data:`EXPECTED` errors) exactly where the real run would refuse
-    before writing anything — including a package-managed Hermes, which a dry run of the configuration manager
-    does not look at."""
-    system = hermes_api.managed_system()
-    if system:
-        raise Refused([f"this Hermes is managed by {system}: the plugin writes no configuration here. Apply the "
-                       "entries `hermes ctx-discord-policy plan` shows through the package manager's configuration."])
-    snapshot = binding.store.read()
-    if not snapshot.writable:
-        raise Refused([f"the policy file is {snapshot.state} ({snapshot.error}); nothing is written until it is "
-                       "repaired"])
-    data = copy.deepcopy(snapshot.data)
-    change(data)
-    data, _ = validate_document(data)
-    plan = manage.plan_for(Snapshot(OK, data), binding.bot_id, root=binding.root)
-    report = apply(plan.desired, root=binding.root, dry_run=True)
-    for guild_id, why in plan.skipped.items():
-        report.pending.setdefault(guild_id, why)
-    return report
+    before writing anything — including a package-managed Hermes."""
+    return manage.preview(binding.bot_id, change, root=binding.root)
 
 
 # ── changes to a copy of the policy file (mirroring what dsp.manage records) ─────────────────────────────

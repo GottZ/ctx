@@ -2,7 +2,7 @@
 
 Both lists end up in Hermes' configuration: conversation channels in ``discord.free_response_channels`` (while
 the server's members are let in), excluded channels in ``discord.ignored_channels``. A choice is previewed on a
-copy of the policy file, saved, and then written into Hermes' configuration through ``dsp.manage.reconcile``.
+copy of the policy file, then saved and written into Hermes' configuration through ``dsp.manage.set_channels``.
 
 Each list is a channel select of this server. Discord shows at most 25 chosen channels in one select, so a
 longer list (for example from an import) is shown but not edited here.
@@ -11,7 +11,6 @@ longer list (for example from an import) is shown but not edited here.
 from __future__ import annotations
 
 from ... import manage
-from ...store import ops
 from ..panels import Control, Ctx, Page, Panel, action, register_panel
 from .common import config_write, foreign, guild_channel_ids, mentions, report_notice, selected_ids
 
@@ -89,10 +88,11 @@ async def _set(ctx: Ctx) -> None:
                       "other list first.")
         return
     binding, guild_id, rev, by = ctx.binding, ctx.guild_id, ctx.ref.rev, ctx.actor.user_id
+    which = {"conversation" if ctx.ref.arg == "ambient" else "excluded": chosen}
 
     def job():
-        ops.update_fields(binding.store, binding.bot_id, guild_id, {path: chosen}, by=by, expected_rev=rev)
-        return manage.reconcile(binding.bot_id, root=binding.root)
+        return manage.set_channels(binding.bot_id, guild_id, by=by, root=binding.root, expected_rev=rev,
+                                   via="discord", **which)
 
     report = await config_write(ctx, SETTING, {path: chosen}, job, page=KEY)
     if report is not None:
