@@ -98,6 +98,12 @@ def plan_for(snapshot: Snapshot, bot_id: str, *, root: Optional[Path] = None,
             conversation_channels=tuple(conversation.get("ambient_channels") or ()),
             excluded_channels=tuple(conversation.get("excluded_channels") or ()),
             wake_names=tuple((guild.get("identity") or {}).get("wake_names") or ())))
+    if servers and not general:
+        # The catch-all route needs a member profile; without one no route of the pattern is written.
+        for server in servers:
+            skipped[server.guild_id] = ("no general member profile for the catch-all route (hermes "
+                                        "ctx-discord-policy general-profile <profile>)")
+        servers = []
     return Plan(Desired(operators=operators, general_profile=general, servers=tuple(servers),
                         caps=caps or capabilities.probe()), skipped)
 
