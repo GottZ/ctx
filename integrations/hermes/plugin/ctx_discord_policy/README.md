@@ -197,12 +197,12 @@ replaces none: after the upgrade, members are only let in once you have chosen a
 the activation. Do this before the restart that loads 4.0:
 
 1. Create a member profile (`hermes profile create <name>`, a model for it) and install the plugin there.
-2. `hermes ctx-discord-policy migrate --dry-run`: what 4.0 keeps, drops (worklog, progress display, wake
+2. `hermes ctx-discord-policy migrate --members-profile <name> --role everyone --dry-run`: what 4.0 keeps, drops (worklog, progress display, wake
    reaction and greetings, server models, the skill and knowledge lanes) and changes (an active server becomes
    pending; its 3.x profile becomes the profile of your own turns there; the 3.x route is replaced), and what it
    would write.
-3. `hermes ctx-discord-policy migrate`, then `profiles <server id> --members <name>` (or `general-profile <name>`)
-   and `role <server id> everyone` (or a member role).
+3. `hermes ctx-discord-policy migrate --members-profile <name> --role everyone` (or `--role <role id>`): the
+   store moves to schema 2 (a copy of the 3.x file is kept), the 3.x route is replaced by 4.0's routes.
 4. Restart the gateway, then `hermes ctx-discord-policy finish <server id>`.
 
 Until then a 4.0 plugin in the gateway drops non-operators' messages in servers it knows (pending servers

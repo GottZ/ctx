@@ -54,8 +54,8 @@ public hooks; the protection holds without it. See the README, "How it works" an
 
 The policy store moves to schema 2 on the first write (a copy of the 3.x file is kept): an active server
 becomes pending, its 3.x profile becomes the profile of the operators' turns there, members need a member
-profile. Run `hermes ctx-discord-policy migrate --dry-run`, then `migrate`, choose a member profile and role,
-restart the gateway, `finish`. README, "Upgrading from 3.x".
+profile. Run `hermes ctx-discord-policy migrate --members-profile <name> --role everyone --dry-run`, then without
+`--dry-run`, restart the gateway, `finish`. README, "Upgrading from 3.x".
 
 ## 3.0.3
 

@@ -139,3 +139,35 @@ def test_import_keeps_state_role_and_profiles(world, tmp_path, capsys):
     assert guild["prompts"]["guild"] == "Be kind."
     assert guild["state"] == "pending" and guild["admission"]["member_role"] == ROLE
     assert guild["profiles"]["members"] == "members"
+
+
+def test_migrate_with_a_members_profile_writes_4_0_routes_in_one_step(world, capsys):
+    v1 = {"schema": 1, "audit": [], "bots": {BOT: {"guilds": {GUILD: {
+        "state": "active", "rev": 3, "bound_by": "cli", "bound_at": None,
+        "identity": {"bot_name": "", "wake_names": [], "greetings": ["hey"], "reaction_emoji": None},
+        "conversation": {"ambient_channels": [], "excluded_channels": [], "language": "English"},
+        "prompts": {"guild": "", "guild_in_operator_lane": False, "history": [], "template_overrides": {}},
+        "progress": {"grouping": "default"},
+        "worklog": {"channel": None, "archive_minutes": 1440, "final_to_origin": True},
+        "lanes": {"channel_history": {"enabled": True, "max_limit": 100}, "permalink_hydration": True,
+                  "skills": [], "knowledge": []},
+        "operator_lane": {"channel_hydration": True}, "managers": {"mode": "discord_admins", "role_ids": []},
+        "audit_channel": None, "updated_by": None, "updated_at": None,
+        "routing": {"profile": "owner", "set_by": "op", "set_at": None},
+        "models": {"public": None, "operator": None, "public_choices": [], "manager_pick": None,
+                   "on_unavailable": "profile"}}}}}}
+    world.make_profile("owner", {"model": {"default": "m"}})
+    manage.store_path(world.root).write_text(json.dumps(v1), encoding="utf-8")
+    cfg = world.read("default")
+    cfg["profile_routes"] = [{"name": f"ctx_discord_policy:{BOT}:{GUILD}", "platform": "discord",
+                              "guild_id": GUILD, "profile": "owner"}]
+    world.write("default", cfg)
+    assert run("migrate", "--members-profile", "members", "--role", "everyone") == 0
+    routes = {r["name"]: r for r in world.read("default")["profile_routes"]}
+    assert f"ctx_discord_policy:{BOT}:{GUILD}" not in routes                       # the 3.x route is gone
+    assert routes[f"ctx_discord_policy:server:{GUILD}:members"]["profile"] == "members"
+    assert routes[f"ctx_discord_policy:server:{GUILD}:operator:{OP}"]["profile"] == "owner"
+    guild = manage.store(world.root).read().guild(BOT, GUILD)
+    assert guild["state"] == "pending" and guild["admission"]["member_role"] == GUILD
+    assert list(manage.store_path(world.root).parent.glob("policy.json.bak-1-*"))
+    assert "allowed_roles" not in world.read("default").get("discord", {})           # members after a restart

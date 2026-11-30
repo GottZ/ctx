@@ -178,6 +178,12 @@ def _migrate(args: argparse.Namespace) -> int:
     if args.dry_run:
         print("the store would be written as schema 2 (a copy of the 3.x file is kept); then:")
         snapshot = manage.store(root).read()           # read() migrates in memory
+        bot = (snapshot.data.get("bots") or {}).get(bot_id) or {}
+        if args.members_profile:
+            bot["general_profile"] = args.members_profile
+        for guild_id, guild in (bot.get("guilds") or {}).items():
+            if args.role:
+                guild["admission"] = {"member_role": _role(args.role, guild_id)}
         plan = manage.plan_for(snapshot, bot_id, root=root)
         try:
             report = apply_mod.apply(plan.desired, root=root, dry_run=True)
@@ -192,6 +198,13 @@ def _migrate(args: argparse.Namespace) -> int:
     store = manage.store(root)
     with ops.origin("cli"):
         store.update(lambda document: [], by="cli migrate")       # persists schema 2, keeps the 3.x copy
+        guilds = sorted(((store.read().data.get("bots") or {}).get(bot_id) or {}).get("guilds", {}))
+        # Chosen in the same step, so the reconcile below writes 4.0's routes instead of only removing 3.x's.
+        if args.members_profile:
+            ops.set_general_profile(store, bot_id, args.members_profile, by="cli migrate")
+        for guild_id in guilds:
+            if args.role:
+                ops.set_member_role(store, bot_id, guild_id, _role(args.role, guild_id), by="cli migrate")
     return _run(lambda: manage.reconcile(bot_id, root=root), bot_id)
 
 
@@ -332,6 +345,8 @@ def setup(parser: argparse.ArgumentParser) -> None:
     p.add_argument("name")
     p.set_defaults(fn=_profile_check)
     p = sub.add_parser("migrate", help="take over the settings of plugin 3.x")
+    p.add_argument("--members-profile", help="the restricted profile members' turns run in (every server)")
+    p.add_argument("--role", help="the member role of every migrated server ('everyone' or a role id)")
     p.add_argument("--dry-run", action="store_true")
     p.set_defaults(fn=_migrate)
     p = sub.add_parser("uninstall", help="every server out, then the plugin's entries out of config.yaml")
