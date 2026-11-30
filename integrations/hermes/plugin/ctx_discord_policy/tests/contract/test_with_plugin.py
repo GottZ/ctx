@@ -67,6 +67,19 @@ def test_hermes_loads_the_plugin_and_it_registers_only_public_parts(loaded):
     assert loaded.root_manager.get_platform_handler_factories("discord")
 
 
+def test_the_bot_profile_serves_the_four_read_only_rpc_methods_and_a_member_profile_none(loaded):
+    """The settings page's live fallbacks: Hermes serves ``plugin.<id>.<name>`` for exactly the four read methods
+    in the default profile (the manager's own table; Hermes has no public accessor for it)."""
+    prefix = f"plugin.{PLUGIN}."
+
+    def served(manager):
+        return sorted(m[len(prefix):] for m in manager._plugin_rpc_methods if m.startswith(prefix))
+
+    assert served(loaded.root_manager) == sorted(["directory.guilds", "directory.guild", "members.search",
+                                                  "users.resolve"])
+    assert served(loaded.member_manager) == []
+
+
 def _store_activate(loaded):
     """The server as the operator activated it, in the plugin's store (its own write path)."""
     from dsp import manage
