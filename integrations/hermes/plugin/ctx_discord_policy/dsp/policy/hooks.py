@@ -14,7 +14,7 @@ Hermes' configuration keeps members apart (``dsp.managed``). The hooks add, thro
   an operators' profile no tool runs for a non-operator's Discord turn once the plugin manages the
   configuration. Any failure blocks (Hermes treats a raising ``pre_tool_call`` as a block as well).
 * ``transform_llm_output`` (member profiles): a member's final answer loses attachment directives, host paths
-  and pings (``dsp.turn.answer``).
+  and pings (``dsp.turn.answer``); registered with ``hold_stream`` there, so nothing unfiltered streams to Discord.
 """
 
 from __future__ import annotations
@@ -184,9 +184,26 @@ def hook_names(instance: Instance) -> list[str]:
     return names + (["pre_gateway_dispatch"] if instance.is_bot_profile else [])
 
 
+def holds_stream(instance: Instance) -> bool:
+    """Whether a member's answer must not stream: a profile the policy names for members, or one the plugin
+    prepared for them (its Discord toolsets are the plugin's). Hermes then sends the answer once, after the
+    filter (``hold_stream``); an operators' profile keeps its streaming."""
+    if instance.is_bot_profile:
+        return False
+    if instance.is_member_profile():
+        return True
+    from .. import hermes_api
+    from ..managed.desired import MEMBER_TOOLSETS
+
+    config = hermes_api.read_yaml_cached(hermes_api.config_path(instance.home)) or {}
+    toolsets = config.get("platform_toolsets") if isinstance(config.get("platform_toolsets"), dict) else {}
+    return list(toolsets.get("discord") or ()) == list(MEMBER_TOOLSETS)
+
+
 def register(ctx: Any, instance: Instance) -> None:
     ctx.register_hook("pre_llm_call", make_pre_llm_call(instance))
     ctx.register_hook("pre_tool_call", make_pre_tool_call(instance))
-    ctx.register_hook("transform_llm_output", make_transform_llm_output(instance))
+    ctx.register_hook("transform_llm_output", make_transform_llm_output(instance),
+                      hold_stream=holds_stream(instance))
     if instance.is_bot_profile:
         ctx.register_hook("pre_gateway_dispatch", make_pre_gateway_dispatch(instance))

@@ -239,3 +239,24 @@ def test_registered_hook_names_match_the_manifest(world):
     names = set(hooks.hook_names(instance(world)))
     assert names == set(manifest["provides_hooks"])
     assert set(hooks.hook_names(instance(world, "members"))) == names - {"pre_gateway_dispatch"}
+
+
+def test_member_profiles_hold_the_stream_and_operators_profiles_keep_it(world):
+    configure(world)
+    assert hooks.holds_stream(instance(world, "members")) is True
+    assert hooks.holds_stream(instance(world, "owner")) is False
+    assert hooks.holds_stream(instance(world)) is False
+    world.make_profile("prepared", member_profile_config())              # prepared, not yet named by the store
+    assert hooks.holds_stream(instance(world, "prepared")) is True
+
+
+def test_register_passes_hold_stream_for_the_answer_filter(world):
+    configure(world)
+    calls = []
+
+    class Ctx:
+        def register_hook(self, name, callback, **kwargs):
+            calls.append((name, kwargs))
+
+    hooks.register(Ctx(), instance(world, "members"))
+    assert ("transform_llm_output", {"hold_stream": True}) in calls

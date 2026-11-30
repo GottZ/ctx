@@ -102,8 +102,9 @@ What the configuration alone cannot cover, and the plugin does while loaded:
   hand) take effect without the plugin noticing. With the plugin loaded, a non-operator's message that does not
   land in a checked member profile is dropped; `status` reports the drift.
 - **File delivery**: `gateway.strict` limits attachments to Hermes' trusted folders, and those include the
-  media caches of every profile. With the plugin loaded, `MEDIA:` directives and host paths in a member's answer
-  are neutralised before Hermes reads them.
+  media caches of every profile. With the plugin loaded, `MEDIA:` directives, host paths and pings in a member's
+  answer are neutralised before Hermes reads them; in member profiles the plugin registers that filter with
+  `hold_stream`, so the answer is sent once, after the filter, instead of streaming.
 
 ## Before you start
 
