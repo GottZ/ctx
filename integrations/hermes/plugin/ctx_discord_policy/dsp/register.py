@@ -28,17 +28,30 @@ def _step(name: str, fn: Any, *args: Any) -> None:
 
 def register(ctx: Any) -> None:
     instance = Instance.from_ctx(ctx)
-    from . import cli, tools
-    from .policy import hooks
-
-    _step("the CLI", cli.register, ctx)
-    _step("the hooks", hooks.register, ctx, instance)
-    _step("the channel-history tool", tools.register, ctx, instance)
+    # Static imports (Hermes' admission lints follow them), each in its own try: a part that fails to import
+    # or to register leaves the others registered.
+    try:
+        from . import cli
+        _step("the CLI", cli.register, ctx)
+    except Exception:
+        logger.exception("ctx_discord_policy: loading the CLI failed")
+    try:
+        from .policy import hooks
+        _step("the hooks", hooks.register, ctx, instance)
+    except Exception:
+        logger.exception("ctx_discord_policy: loading the hooks failed")
+    try:
+        from . import tools
+        _step("the channel-history tool", tools.register, ctx, instance)
+    except Exception:
+        logger.exception("ctx_discord_policy: loading the channel-history tool failed")
     if instance.is_bot_profile:
-        from . import rpc
-
         _step("the Discord platform handler", ctx.register_platform_handler, "discord", platform_handler(instance))
-        _step("the RPC methods", rpc.register, ctx, instance)
+        try:
+            from . import rpc
+            _step("the RPC methods", rpc.register, ctx, instance)
+        except Exception:
+            logger.exception("ctx_discord_policy: loading the RPC methods failed")
     logger.info("ctx_discord_policy loaded in profile %s", instance.profile)
 
 
@@ -55,10 +68,20 @@ def platform_handler(instance: Instance) -> Any:
             logger.warning("ctx_discord_policy: the connected Discord bot has no application id yet")
             return
         _step("the bot id", manage.record_bot, bot_id, instance.root)
-        from .discord_side import listener
-        from .ui import commands as ui_commands
-
-        _step("the message listener", listener.install, native, bot_id, instance.root)
-        _step("/policy", ui_commands.install, native, bot_id, instance.root)
+        try:
+            from .discord_side import listener
+            _step("the message listener", listener.install, native, bot_id, instance.root)
+        except Exception:
+            logger.exception("ctx_discord_policy: loading the message listener failed")
+        try:
+            from . import snapshot
+            _step("the server directory", snapshot.install, native, bot_id, instance.root)
+        except Exception:
+            logger.exception("ctx_discord_policy: loading the server directory failed")
+        try:
+            from .ui import commands as ui_commands
+            _step("/policy", ui_commands.install, native, bot_id, instance.root)
+        except Exception:
+            logger.exception("ctx_discord_policy: loading /policy failed")
 
     return discord_platform_handler

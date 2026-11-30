@@ -1,0 +1,144 @@
+"""The plugin loaded by Hermes' own plugin manager: what it registers, and its second line on real Hermes.
+
+The home is the one ``test_without_plugin.build_world`` builds (the plugin's configuration written, members of
+the server admitted through the @everyone role). Then the plugin is installed into the default profile and the
+member profile and loaded by ``hermes_cli.plugins`` exactly as the gateway loads it, and Hermes calls its hooks:
+``GatewayRunner._hm_pre_gateway_dispatch_hook`` (the gateway's own ingress call), Hermes' ``pre_tool_call``
+dispatch and ``invoke_hook("transform_llm_output")``.
+"""
+
+from __future__ import annotations
+
+import asyncio
+
+import pytest
+from fakes.hermes_homes import PLUGIN, install_plugin, link_plugin, load_in
+
+from contract.test_without_plugin import GUILD, MEMBER, OP, build_world, event_for, message
+
+
+def _enable(home, operators=()):
+    from hermes_cli.config import atomic_config_replace, read_user_config_raw
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+
+    path = home / "config.yaml"
+    token = set_hermes_home_override(str(home))
+    try:
+        doc = read_user_config_raw(path) if path.is_file() else {}
+        plugins = doc.setdefault("plugins", {})
+        plugins["enabled"] = list(dict.fromkeys(list(plugins.get("enabled") or []) + [PLUGIN]))
+        if operators:
+            plugins.setdefault("entries", {}).setdefault(PLUGIN, {}).setdefault("settings", {})["operators"] = \
+                list(operators)
+        atomic_config_replace(path, doc)
+    finally:
+        reset_hermes_home_override(token)
+
+
+@pytest.fixture
+def loaded(hermes, tmp_path, monkeypatch):
+    w = build_world(hermes, tmp_path, monkeypatch)
+    plugin_dir = install_plugin(w.root / "plugins" / PLUGIN)
+    member_home = w.root / "profiles" / "members"
+    link_plugin(member_home, plugin_dir)
+    _enable(w.root, operators=(OP,))
+    _enable(member_home)
+    w.root_manager = load_in(w.root)
+    w.member_manager = load_in(member_home)
+    w.member_home = member_home
+    return w
+
+
+def _loaded_plugin(manager):
+    return next((p for p in manager.list_plugins() if p.get("name") == PLUGIN), None)
+
+
+def test_hermes_loads_the_plugin_and_it_registers_only_public_parts(loaded):
+    root = _loaded_plugin(loaded.root_manager)
+    member = _loaded_plugin(loaded.member_manager)
+    assert root is not None and member is not None
+    assert not root.get("error") and not member.get("error"), (root, member)
+    hooks = {name for name, callbacks in loaded.root_manager._hooks.items() if callbacks}
+    assert {"pre_llm_call", "pre_tool_call", "transform_llm_output", "pre_gateway_dispatch"} <= hooks
+    member_hooks = {name for name, callbacks in loaded.member_manager._hooks.items() if callbacks}
+    assert {"pre_llm_call", "pre_tool_call", "transform_llm_output"} <= member_hooks
+    assert "pre_gateway_dispatch" not in member_hooks
+    assert "ctx-discord-policy" in loaded.root_manager._cli_commands
+    assert loaded.root_manager.get_platform_handler_factories("discord")
+
+
+def _store_activate(loaded):
+    """The server as the operator activated it, in the plugin's store (its own write path)."""
+    from dsp import manage
+    from dsp.store import ops
+
+    store = manage.store(loaded.root)
+    ops.activate(store, "910000000000000009", GUILD, by="cli")
+    ops.set_profiles(store, "910000000000000009", GUILD, members="members", by="cli")
+    ops.set_member_role(store, "910000000000000009", GUILD, GUILD, by="cli")
+    ops.set_general_profile(store, "910000000000000009", "members", by="cli")
+    ops.finish(store, "910000000000000009", GUILD, by="cli")
+
+
+def _dispatch(loaded, event):
+    return asyncio.run(loaded.runner._hm_pre_gateway_dispatch_hook(event, event.source))
+
+
+def test_the_gateway_drops_a_member_whose_route_leads_to_the_operators_profile(loaded, monkeypatch):
+    _store_activate(loaded)
+    member = event_for(loaded, message(loaded, loaded.d.member, loaded.d.channel, 201, "hello"))
+    assert member.source.profile == "members"
+    assert _dispatch(loaded, member) is member                           # routed to the checked member profile
+    operator = event_for(loaded, message(loaded, loaded.d.operator, loaded.d.channel, 202, "hello"))
+    assert _dispatch(loaded, operator) is operator
+    member.source.profile = None                                          # as without the routes in force
+    assert _dispatch(loaded, member) is None                              # dropped before Hermes' auth
+
+
+def test_a_member_profile_without_config_is_closed_by_the_gateway(loaded):
+    _store_activate(loaded)
+    member = event_for(loaded, message(loaded, loaded.d.member, loaded.d.channel, 203, "hello"))
+    (loaded.member_home / "config.yaml").unlink()                         # the gap: Hermes' default tools
+    assert _dispatch(loaded, member) is None
+
+
+def _tool_decision(home, tool, actor):
+    from gateway.session_context import clear_session_vars, set_session_vars
+    from hermes_cli import plugins
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+
+    token = set_hermes_home_override(str(home))
+    tokens = set_session_vars(platform="discord", chat_id="930000000000000001", user_id=actor,
+                              scope_id=GUILD, message_id="1")
+    try:
+        return plugins._dispatch_pre_tool_call_hooks(tool, {}, task_id="t", session_id="s")[0]
+    finally:
+        clear_session_vars(tokens)
+        reset_hermes_home_override(token)
+
+
+def test_hermes_blocks_tools_in_a_members_turn_through_the_plugins_hook(loaded):
+    _store_activate(loaded)
+    blocked = _tool_decision(loaded.member_home, "terminal", MEMBER)
+    assert blocked and "BLOCKED by ctx_discord_policy" in str(blocked)
+    assert _tool_decision(loaded.member_home, "policy_channel_history", MEMBER) is None
+    assert "BLOCKED" in str(_tool_decision(loaded.root, "terminal", MEMBER))
+    assert _tool_decision(loaded.root, "terminal", OP) is None
+
+
+def test_hermes_filters_a_members_answer_through_the_plugins_hook(loaded):
+    from gateway.session_context import clear_session_vars, set_session_vars
+    from hermes_cli import plugins
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+
+    _store_activate(loaded)
+    token = set_hermes_home_override(str(loaded.member_home))
+    tokens = set_session_vars(platform="discord", chat_id="930000000000000001", user_id=MEMBER, scope_id=GUILD)
+    try:
+        results = plugins.invoke_hook("transform_llm_output", response_text="MEDIA:/etc/hostname @everyone",
+                                      session_id="s", model="m", platform="discord")
+    finally:
+        clear_session_vars(tokens)
+        reset_hermes_home_override(token)
+    text = next(r for r in results if isinstance(r, str))
+    assert "MEDIA:" not in text and "/etc" not in text and "@everyone" not in text
