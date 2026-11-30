@@ -21,7 +21,7 @@ from .managed.apply import Refused, Report, apply, release_profiles
 from .managed.desired import Desired, Server
 from .store import ops
 from .store.file import OK, PolicyStore, Snapshot, _write_atomic
-from .store.schema import GENERAL_PROFILE_KEY, validate_document
+from .store.schema import GENERAL_PROFILE_KEY, guild_defaults, validate_document
 
 STORE_NAME = "policy.json"
 BOT_FILE = "bot.json"
@@ -148,6 +148,32 @@ def preview(bot_id: str, change: Optional[Callable[[dict[str, Any]], None]] = No
         change(data)
         data, _ = validate_document(data)
     return _planned(Snapshot(OK, data), bot_id, root=root, dry_run=True, **kwargs)
+
+
+def activation(bot_id: str, guild_id: str, *, member_role: Optional[str] = None,
+               members_profile: Optional[str] = None, operators_profile: Any = ops._KEEP
+               ) -> Callable[[dict[str, Any]], None]:
+    """What :func:`activate` records, as a change to a copy of the store's document (for :func:`preview`): the
+    server pending (a paused one active), its member role and profiles, and the bot's general member profile
+    when it has none yet."""
+
+    def change(data: dict[str, Any]) -> None:
+        bot = data.setdefault("bots", {}).setdefault(str(bot_id), {"guilds": {}})
+        guild = bot.setdefault("guilds", {}).setdefault(str(guild_id), guild_defaults())
+        if guild["state"] == "paused":
+            guild["state"] = "active"
+        elif guild["state"] != "active":
+            guild["state"] = "pending"
+        if member_role is not None:
+            guild["admission"]["member_role"] = str(member_role)
+        if members_profile is not None:
+            guild["profiles"]["members"] = members_profile
+        if operators_profile is not ops._KEEP:
+            guild["profiles"]["operators"] = operators_profile
+        if not bot.get(GENERAL_PROFILE_KEY) and members_profile:
+            bot[GENERAL_PROFILE_KEY] = members_profile
+
+    return change
 
 
 # ── operator actions ─────────────────────────────────────────────────────────────────────────────────

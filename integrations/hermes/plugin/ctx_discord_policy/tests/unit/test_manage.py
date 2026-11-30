@@ -127,6 +127,27 @@ def test_preview_says_what_the_action_writes_and_writes_nothing(world):
     assert done.lines() == preview.lines() and done.admitted == preview.admitted
 
 
+def test_the_preview_of_an_activation_is_what_the_activation_writes(world):
+    change = manage.activation(BOT, GUILD, member_role=ROLE, members_profile="members")
+    preview = manage.preview(BOT, change, root=world.root)
+    assert any(f"ctx_discord_policy:server:{GUILD}:members" in line for line in preview.lines())
+    assert manage.store(world.root).read().guild(BOT, GUILD) is None
+    done = activate(world)
+    assert done.lines() == preview.lines() and done.pending == preview.pending
+    stored = manage.store(world.root).read()
+    document = {"schema": 2, "bots": {}, "audit": []}
+    change(document)
+    made = document["bots"][BOT]["guilds"][GUILD]
+    real = stored.guild(BOT, GUILD)
+
+    def chosen(profiles):
+        return {k: v for k, v in profiles.items() if k not in ("set_by", "set_at")}
+
+    assert made["state"] == real["state"] == "pending" and made["admission"] == real["admission"]
+    assert chosen(made["profiles"]) == chosen(real["profiles"])
+    assert document["bots"][BOT]["general_profile"] == stored.data["bots"][BOT]["general_profile"] == "members"
+
+
 def test_preview_of_no_change_is_the_dry_run_of_the_store_as_it_is(world):
     admitted(world)
     assert manage.preview(BOT, root=world.root).lines() == []

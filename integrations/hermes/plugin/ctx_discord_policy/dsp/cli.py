@@ -212,13 +212,14 @@ def _migrate(args: argparse.Namespace) -> int:
 
 def _activate(args: argparse.Namespace) -> int:
     bot_id, guild_id = _bot(args), _guild(args.guild)
+    settings = dict(member_role=_role(args.role, guild_id), members_profile=args.members_profile,
+                    operators_profile=args.operators_profile if args.operators_profile is not None else ops._KEEP)
     if args.dry_run:
+        # The activation on a copy of the store: the plan includes the server it would record.
         print("dry run: the server would be recorded as pending with these settings; Hermes' configuration then:")
-    return _run(lambda: (manage.activate(bot_id, guild_id, by="cli", member_role=_role(args.role, guild_id),
-                                         members_profile=args.members_profile,
-                                         operators_profile=args.operators_profile
-                                         if args.operators_profile is not None else ops._KEEP, root=_root())
-                         if not args.dry_run else manage.reconcile(bot_id, root=_root(), dry_run=True)), bot_id)
+        return _run(lambda: manage.preview(bot_id, manage.activation(bot_id, guild_id, **settings), root=_root()),
+                    bot_id)
+    return _run(lambda: manage.activate(bot_id, guild_id, by="cli", root=_root(), **settings), bot_id)
 
 
 def _simple(name: str):

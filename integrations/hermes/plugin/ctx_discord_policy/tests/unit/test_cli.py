@@ -67,6 +67,22 @@ def test_pause_and_deactivate(world, capsys):
     assert manage.store(world.root).read().guild(BOT, GUILD) is None
 
 
+def test_activate_dry_run_plans_the_server_it_would_record_and_writes_nothing(world, capsys):
+    store_path = manage.store_path(world.root)
+    before = world.text("default")
+    assert run("activate", GUILD, "--role", ROLE, "--members-profile", "members", "--dry-run") == 0
+    out = capsys.readouterr().out
+    assert f"ctx_discord_policy:server:{GUILD}:members" in out and "ctx_discord_policy:catch-all" in out
+    assert f"server {GUILD}: members are not let in: waiting for an operator to finish" in out
+    assert not store_path.exists() or manage.store(world.root).read().guild(BOT, GUILD) is None
+    assert world.text("default") == before
+    run("activate", GUILD, "--role", ROLE, "--members-profile", "members")
+    capsys.readouterr()
+    after = world.text("default")
+    assert run("activate", GUILD, "--dry-run") == 0                          # already recorded: nothing to do
+    assert "no change to Hermes' configuration" in capsys.readouterr().out and world.text("default") == after
+
+
 def test_plan_writes_nothing(world, capsys):
     run("activate", GUILD, "--role", ROLE, "--members-profile", "members", "--dry-run")
     assert manage.store(world.root).read().guild(BOT, GUILD) is None

@@ -19,7 +19,7 @@ from ..managed.apply import Refused, Report
 from ..managed.restricted import ProfileCheck
 from ..managed.restricted import check as check_profile
 from ..store.file import StoreError
-from ..store.schema import GENERAL_PROFILE_KEY, SchemaError, guild_defaults
+from ..store.schema import GENERAL_PROFILE_KEY, SchemaError
 
 logger = logging.getLogger("ctx_discord_policy")
 
@@ -65,30 +65,9 @@ def preview(binding: Any, change: Callable[[dict], None]) -> Report:
 # ── changes to a copy of the policy file (mirroring what dsp.manage records) ─────────────────────────────
 
 
-def _guild(data: dict, bot_id: str, guild_id: str) -> dict:
-    bot = data["bots"].setdefault(str(bot_id), {"guilds": {}})
-    return bot["guilds"].setdefault(str(guild_id), guild_defaults())
-
-
 def activation(bot_id: str, guild_id: str, *, role: Optional[str], members: Optional[str]) -> Callable[[dict], None]:
-    """:func:`dsp.manage.activate`: the server pending (a paused one active), its member role and profile, and
-    the bot's general member profile when it has none yet."""
-
-    def change(data: dict) -> None:
-        guild = _guild(data, bot_id, guild_id)
-        if guild["state"] == "paused":
-            guild["state"] = "active"
-        elif guild["state"] != "active":
-            guild["state"] = "pending"
-        if role is not None:
-            guild["admission"]["member_role"] = str(role)
-        if members is not None:
-            guild["profiles"]["members"] = members
-        bot = data["bots"][str(bot_id)]
-        if not bot.get(GENERAL_PROFILE_KEY) and members:
-            bot[GENERAL_PROFILE_KEY] = members
-
-    return change
+    """:func:`dsp.manage.activation`: what :func:`dsp.manage.activate` records, on a copy of the policy file."""
+    return manage.activation(bot_id, guild_id, member_role=role, members_profile=members)
 
 
 def guild_fields(bot_id: str, guild_id: str, fields: dict[str, Any]) -> Callable[[dict], None]:
