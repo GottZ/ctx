@@ -59,7 +59,7 @@ def test_install_scan_is_safe(hermes, tmp_path):
     assert result.verdict == "safe" and allowed is True and not blocking, format_scan_report(result)
 
 
-def test_validation_probe_records_every_declared_hook(hermes, tmp_path):
+def test_validation_probe_records_every_declared_hook_and_tool(hermes, tmp_path):
     """``hermes plugins validate`` (the catalog's admission check) imports the plugin in a scratch process and
     calls register() with a recording context whose registrars answer None. No hook has a handle there, so the
     profile is not armed and register() returns: the probe passes and has seen every declared hook."""
@@ -72,6 +72,7 @@ def test_validation_probe_records_every_declared_hook(hermes, tmp_path):
     hermes.write_report("validation-probe", {"recorded": recorded, "error": error})
     assert recorded is not None, error
     assert sorted(recorded["hooks"]) == sorted(manifest["provides_hooks"])
+    assert sorted(recorded["tools"]) == sorted(manifest["provides_tools"])
     assert "ctx-discord-policy" in recorded["commands"]
 
 

@@ -22,15 +22,14 @@ KEYS: dict[str, dict[str, Any]] = {
     "operators": {"label": "Operators", "kind": "user_list",
                   "help": "Discord users who run in the bot's own profile with its tools, and who alone can "
                           "activate servers and admit members. Settable here or on the host, never from Discord. "
-                          "Routes and admin lists follow a change once an operator runs "
-                          "`hermes ctx-discord-policy apply` and the gateway restarts."},
+                          "Routes and admin lists follow a change once an operator applies it (/policy → Apply "
+                          "configuration, or `hermes ctx-discord-policy apply`) and the gateway restarts."},
     "operator_label": {"label": "Operator label", "kind": "text", "max_length": 100,
                        "help": "How public texts refer to the operator ({operator_label})."},
     "guild_prompt_max_chars": {"label": "Guidance limit", "kind": "int", "min": 0, "max": HARD_PROMPT_LIMIT,
                                "help": f"Upper bound for each server's guidance (hard ceiling {HARD_PROMPT_LIMIT})."},
     "notify_operators": {"label": "Direct-message operators", "kind": "bool",
-                         "help": "About activation requests, guidance changes and a member profile that fails "
-                                 "its check."},
+                         "help": "About activation requests and guidance changes (with the difference)."},
     "frame_prompt": {"label": "Operator frame", "kind": "frame", "max_length": HARD_PROMPT_LIMIT,
                      "help": "Placed before every server's guidance. Empty: the built-in neutral frame."},
     "member_search": {"label": "Member search", "kind": "choice",
