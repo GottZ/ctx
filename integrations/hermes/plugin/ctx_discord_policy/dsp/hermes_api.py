@@ -4,7 +4,8 @@ Every Hermes import of the runtime lives here, inside a function, so (a) unit te
 a missing or renamed name fails one call (``HermesUnavailable``) instead of the import of the plugin, and
 (c) the list of what the plugin touches is one file long. Imported names are on Hermes' published plugin
 API (``hermes_cli/data/plugin_api.json``): ``hermes_constants``, ``hermes_cli.config``, ``gateway.config``,
-``gateway.status``, ``gateway.session_context:get_session_env``, ``agent.secret_scope``. The one exception
+``gateway.status``, ``gateway.session_context:get_session_env``, ``agent.secret_scope``,
+``hermes_cli.plugin_events`` (the settings page's change event). The one exception
 is the read-only capability probe :func:`route_fields` (see there).
 
 Nothing here assigns to a Hermes object, wraps a Hermes function or reads a private attribute.
@@ -450,3 +451,65 @@ def ships_file(*parts: str) -> bool:
     behaviour that has no configuration key; nothing is imported."""
     root = project_root()
     return bool(root) and root.joinpath(*parts).is_file()
+
+
+# ── the settings page (dashboard backend) ────────────────────────────────────────────────────────────
+
+class SettingsNotStored(ConfigNotWritable):
+    """The plugin's settings were written but do not read back as written (someone wrote in between)."""
+
+
+def set_plugin_settings(home: os.PathLike | str, values: dict[str, Any]) -> list[str]:
+    """Set ``plugins.entries.ctx_discord_policy.settings.<key>`` of ``home``'s ``config.yaml`` to ``values`` and
+    nothing else: read as written (:func:`read_config_raw`, refuses an unreadable or broken file), changed in
+    memory, replaced atomically (:func:`write_config_raw`, refuses a managed install), read back and compared.
+    Returns the keys whose value changed. The caller holds the plugin's configuration lock."""
+    document = read_config_raw(home)
+    node: Any = document
+    for key in ("plugins", "entries", PLUGIN, "settings"):
+        child = node.get(key) if isinstance(node, dict) else None
+        if child is None:
+            node[key] = {}
+            child = node[key]
+        if not isinstance(child, dict):
+            raise ConfigNotWritable(f"{config_path(home)}: {key} is not a mapping; fix config.yaml first")
+        node = child
+    changed = sorted(k for k, v in values.items() if k not in node or to_plain(node[k]) != v)
+    if not changed:
+        return []
+    for key in changed:
+        node[key] = values[key]
+    write_config_raw(home, document)
+    after = read_config_raw(home)
+    stored = (((after.get("plugins") or {}).get("entries") or {}).get(PLUGIN) or {}).get("settings") or {}
+    wrong = sorted(k for k in values if to_plain(stored.get(k)) != values[k])
+    if wrong:
+        raise SettingsNotStored(f"{config_path(home)}: {', '.join(wrong)} did not read back as written")
+    return changed
+
+
+def broadcast_settings_changed(written: Iterable[str]) -> None:
+    """``plugin.ctx_discord_policy.settings.changed`` to every connected client, as Hermes' own settings form
+    sends it (``hermes_cli.plugin_events.broadcast_plugin_event``); a process without a gateway drops it."""
+    try:
+        from hermes_cli.plugin_events import broadcast_plugin_event
+    except ImportError:
+        return
+    with contextlib.suppress(Exception):
+        broadcast_plugin_event(PLUGIN, "settings.changed", {"written": sorted(written)})
+
+
+def dashboard_public_url() -> str:
+    """The dashboard's public URL as the operator declared it (``HERMES_DASHBOARD_PUBLIC_URL``, else
+    ``dashboard.public_url`` of the active profile), or ``""``. For the settings page's origin check of a
+    browser without Fetch Metadata."""
+    value = os.environ.get("HERMES_DASHBOARD_PUBLIC_URL", "").strip()
+    if value:
+        return value
+    try:
+        config = read_config_plain(current_home()) or {}
+    except HermesUnavailable:
+        return ""
+    section = config.get("dashboard") if isinstance(config.get("dashboard"), dict) else {}
+    url = section.get("public_url")
+    return url.strip() if isinstance(url, str) else ""

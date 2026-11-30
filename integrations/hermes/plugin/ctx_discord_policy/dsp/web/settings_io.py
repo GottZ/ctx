@@ -1,9 +1,11 @@
-"""Global settings of the plugin (Hermes configuration, DESIGN §5.1) for the settings page (§2.4).
+"""Global settings of the plugin for the settings page: ``plugins.entries.ctx_discord_policy.settings`` of the
+default profile's ``config.yaml`` (the profile that runs the bot; every copy of the plugin reads them there).
 
-They do not live in the policy store: reading uses the active profile's Hermes configuration (fail-closed
-like ``config.operators``), writing goes only through Hermes' own settings writer
-(``plugins_settings.save_plugin_settings``: schema-checked, file-locked, refuses managed installs). A digest
-of the values read guards against overwriting a change made elsewhere since the page loaded them.
+They do not live in the policy store. Reading is fail-closed like ``dsp.config`` (an unreadable file shows
+defaults and no operator, and nothing can be saved); writing goes through ``hermes_api.set_plugin_settings``
+(Hermes' own comment-preserving reader and atomic writer, refuses a managed install, reads back) under the
+plugin's configuration lock. A digest of the values read guards against overwriting a change made elsewhere
+since the page loaded them.
 """
 
 from __future__ import annotations
@@ -18,14 +20,17 @@ from ..store.schema import HARD_PROMPT_LIMIT, is_snowflake
 
 KEYS: dict[str, dict[str, Any]] = {
     "operators": {"label": "Operators", "kind": "user_list",
-                  "help": "Discord users with tool authority. Only settable here or on the host, never from "
-                          "Discord."},
+                  "help": "Discord users who run in the bot's own profile with its tools, and who alone can "
+                          "activate servers and admit members. Settable here or on the host, never from Discord. "
+                          "Routes and admin lists follow a change once an operator runs "
+                          "`hermes ctx-discord-policy apply` and the gateway restarts."},
     "operator_label": {"label": "Operator label", "kind": "text", "max_length": 100,
                        "help": "How public texts refer to the operator ({operator_label})."},
     "guild_prompt_max_chars": {"label": "Guidance limit", "kind": "int", "min": 0, "max": HARD_PROMPT_LIMIT,
                                "help": f"Upper bound for each server's guidance (hard ceiling {HARD_PROMPT_LIMIT})."},
     "notify_operators": {"label": "Direct-message operators", "kind": "bool",
-                         "help": "About activation requests, guidance changes and degraded protection."},
+                         "help": "About activation requests, guidance changes and a member profile that fails "
+                                 "its check."},
     "frame_prompt": {"label": "Operator frame", "kind": "frame", "max_length": HARD_PROMPT_LIMIT,
                      "help": "Placed before every server's guidance. Empty: the built-in neutral frame."},
     "member_search": {"label": "Member search", "kind": "choice",
@@ -42,6 +47,43 @@ class SettingsError(ValueError):
     def __init__(self, field_name: str, message: str) -> None:
         super().__init__(message)
         self.field = field_name
+
+
+class ConflictingSettings(RuntimeError):
+    def __init__(self, current_digest: str) -> None:
+        super().__init__("The settings changed since this page loaded them.")
+        self.digest = current_digest
+
+
+class HermesSettings:
+    """The default profile's plugin settings through ``hermes_api`` (tests substitute a stand-in with the same
+    three methods)."""
+
+    def read_settings(self) -> dict:
+        from .. import hermes_api
+
+        settings = hermes_api.plugin_settings(hermes_api.default_root())
+        if settings is None:
+            raise PermissionError("the default profile's config.yaml cannot be read")
+        return dict(settings)
+
+    def write_settings(self, values: dict) -> list:
+        """Write under the plugin's configuration lock (the one every operator action holds)."""
+        from .. import hermes_api
+        from ..managed.ledger import LOCKNAME
+        from ..store.file import _file_lock
+
+        root = hermes_api.default_root()
+        try:
+            with _file_lock(hermes_api.plugin_data_dir(root) / LOCKNAME):
+                return hermes_api.set_plugin_settings(root, values)
+        except hermes_api.ConfigNotWritable as exc:
+            raise PermissionError(str(exc)) from exc
+
+    def settings_changed(self, written: list) -> None:
+        from .. import hermes_api
+
+        hermes_api.broadcast_settings_changed(written)
 
 
 def normalise(raw: Mapping[str, Any]) -> dict[str, Any]:
@@ -79,7 +121,7 @@ def read(backend: Any) -> dict[str, Any]:
     """``{values, digest, readable, error}``. Unreadable configuration ⇒ defaults, ``readable`` False."""
     try:
         raw = backend.read_settings()
-    except Exception as exc:  # ConfigUnreadable or Hermes missing: nothing is trusted, nothing written
+    except Exception as exc:
         values = normalise({})
         values["operators"] = []
         return {"values": values, "digest": digest({"unreadable": True}), "readable": False,
@@ -90,7 +132,7 @@ def read(backend: Any) -> dict[str, Any]:
 
 
 def validate(values: Any) -> dict[str, Any]:
-    """Check a set of changes before Hermes' writer sees them (SETTINGS-PAGE §2.4)."""
+    """Check a set of changes before anything is written."""
     if not isinstance(values, Mapping) or not values:
         raise SettingsError("values", "No settings given.")
     clean: dict[str, Any] = {}
@@ -107,8 +149,8 @@ def validate(values: Any) -> dict[str, Any]:
                     raise SettingsError(key, f"{entry!r} is not a Discord user ID (17–20 digits).")
                 if text not in ids:
                     ids.append(text)
-            # Stored as the text form Hermes' own settings form saves (its writer refuses a list for this
-            # text field); config.list_entries reads it back as these ids.
+            # Stored as the text form Hermes' own settings form edits (the manifest declares no type for it);
+            # config.list_entries reads it back as these ids.
             clean[key] = ", ".join(ids)
         elif key == "guild_prompt_max_chars":
             if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= HARD_PROMPT_LIMIT:
@@ -160,36 +202,17 @@ def keys() -> list[dict[str, Any]]:
     return [{"key": k, **v} for k, v in KEYS.items()]
 
 
-def write(backend: Any, plugin_dir: Any, expected_digest: Optional[str], values: Any) -> dict[str, Any]:
-    """Validate, compare the digest with a fresh read, write through Hermes, notify. Raises on refusal."""
+def write(backend: Any, expected_digest: Optional[str], values: Any) -> dict[str, Any]:
+    """Validate, compare the digest with a fresh read, write, announce. Raises on refusal. ``apply_needed``:
+    the operator list changed, so routes and admin lists differ until an operator applies."""
     clean = validate(values)
     current = read(backend)
     if not current["readable"]:
         raise PermissionError(current["error"])
     if expected_digest != current["digest"]:
         raise ConflictingSettings(current["digest"])
-    try:
-        written = backend.write_settings(plugin_dir, clean)
-    except PermissionError as exc:
-        # Hermes writes key by key: a managed key late in the set can refuse after earlier keys were saved.
-        after = read(backend)
-        if after["readable"] and after["digest"] != current["digest"]:
-            changed = sorted(k for k in clean if after["values"].get(k) != current["values"].get(k))
-            backend.settings_changed(changed)
-            raise PartlySaved(str(exc) or "a setting is managed by the administrator", changed) from exc
-        raise
+    written = backend.write_settings(clean)
     backend.settings_changed(written)
     after = read(backend)
-    return {"values": after["values"], "digest": after["digest"], "written": sorted(written)}
-
-
-class ConflictingSettings(RuntimeError):
-    def __init__(self, current_digest: str) -> None:
-        super().__init__("The settings changed since this page loaded them.")
-        self.digest = current_digest
-
-
-class PartlySaved(PermissionError):
-    def __init__(self, message: str, written: list) -> None:
-        super().__init__(message)
-        self.written = written
+    return {"values": after["values"], "digest": after["digest"], "written": sorted(written),
+            "apply_needed": after["values"]["operators"] != current["values"]["operators"]}

@@ -99,26 +99,46 @@ def test_deeply_nested_json_text_fails_closed(config, anchor):
     assert config.operator_list(anchor.home) == (frozenset(), True)
 
 
+class _SettingsPage:
+    """The settings page's view of the default profile's plugin settings (``web.settings_io.HermesSettings``)."""
+
+    def __init__(self, settings):
+        self.settings = dict(settings)
+        self.writes = []
+
+    def read_settings(self):
+        return dict(self.settings)
+
+    def write_settings(self, values):
+        self.writes.append(dict(values))
+        self.settings.update(values)
+        return sorted(values)
+
+    def settings_changed(self, written):
+        pass
+
+
+@pytest.mark.parametrize("raw", [f"{A}, {B}", f'["{A}", "{B}"]', [A, B], [int(A), f" {B} "], f",{A},, ,{B},"])
 def test_the_settings_page_shows_the_operators_the_policy_uses(config, anchor, raw):
     settings_io = anchor.mod("web.settings_io")
     _set(config, operators=raw)
-    shown = settings_io.read(_Backend({"operators": raw}))["values"]["operators"]
+    shown = settings_io.read(_SettingsPage({"operators": raw}))["values"]["operators"]
     assert shown == [A, B]
     assert frozenset(shown) == config.operators(anchor.home)
 
 
 def test_the_settings_page_writes_the_text_form_hermes_form_accepts(config, anchor):
-    """Hermes' writer checks a value against the manifest type; the list fields are text there, so the page
-    saves the comma form, and every reader gets the same operators back."""
+    """The manifest declares ``operators`` without a type, so Hermes' own settings form edits it as one line of
+    text; the page saves the same comma form, and every reader gets the same operators back."""
     settings_io = anchor.mod("web.settings_io")
-    backend = _Backend({"operators": [A]})
+    backend = _SettingsPage({"operators": [A]})
     state = settings_io.read(backend)
-    after = settings_io.write(backend, ".", state["digest"], {"operators": [A, B, A]})
+    after = settings_io.write(backend, state["digest"], {"operators": [A, B, A]})
     assert backend.writes == [{"operators": f"{A}, {B}"}]
-    assert after["values"]["operators"] == [A, B]
+    assert after["values"]["operators"] == [A, B] and after["apply_needed"] is True
     _set(config, operators=backend.settings["operators"])
     assert config.operators(anchor.home) == frozenset({A, B})
-    settings_io.write(backend, ".", after["digest"], {"operators": []})
+    settings_io.write(backend, after["digest"], {"operators": []})
     assert backend.writes[-1] == {"operators": ""}
     _set(config, operators=backend.settings["operators"])
     assert config.operators(anchor.home) == frozenset()
