@@ -75,8 +75,12 @@ The grant gives the plugin no other server than the one it already reaches, and 
 checkpoint sends through `call_mcp` only its own tools (`search`, `get`, `store`) and
 only those Hermes registered for the entry (its `tools.include`/`tools.exclude` filter
 holds as before); `call_mcp` itself skips the argument check and the hosted-scope
-refusal of Hermes' tool dispatch and reaches every tool of a granted server. Recall
-and the agent tools keep the dispatch. Without the grant, or on a Hermes that hands
+refusal of Hermes' tool dispatch and reaches every tool of a granted server. Once a
+checkpoint has read the grant, two more calls that carry their own time limit go through
+`call_mcp` as well, with the memory layer on: the recall's second query (`query`, blocks of
+the type `session-digest`) and the one-row `search` before a typed store of a fact or a
+digest. The recall's first query and the agent tools carry no time limit of their own and
+keep the dispatch. Without the grant, or on a Hermes that hands
 the plugin no `call_mcp`, nothing changes; the terminal setup's summary says so. Under
 `plugins.isolation: host` the MCP transport does not reach ctx at all: Hermes loads the
 plugin in its plugin host process, which has neither the MCP entry's tools nor a way
