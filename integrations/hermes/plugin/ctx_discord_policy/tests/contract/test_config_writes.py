@@ -1,5 +1,6 @@
 """The configuration manager's writes through Hermes' own writer: foreign entries keep their bytes, the way
-back gives the file back, a managed install gets nothing written, a key in two places is refused."""
+back gives the file back, a managed install and a read-only configuration get nothing written, a key in two
+places is refused."""
 
 from __future__ import annotations
 
@@ -95,3 +96,32 @@ def test_a_discord_key_in_two_places_is_refused(root):
     with pytest.raises(Refused, match="2 places"):
         apply(_desired(), root=root, start=_start(False))
     assert (root / "config.yaml").read_text(encoding="utf-8") == before
+
+
+def test_a_read_only_configuration_is_refused_with_the_systems_reason_and_nothing_is_written(root, monkeypatch):
+    """A config.yaml on a read-only file system: Hermes' own writer fails, the plugin says why, no file
+    changes and nobody is let in. (Injected at ``os.replace`` for config.yaml only: the suite may run as root,
+    where permissions do not stop a write.)"""
+    import errno
+    import os
+
+    from dsp import hermes_api
+    from dsp.managed.apply import apply
+
+    real_replace = os.replace
+
+    def read_only(src, dst, *args, **kwargs):
+        if os.path.basename(os.fspath(dst)) == "config.yaml":
+            raise OSError(errno.EROFS, os.strerror(errno.EROFS), os.fspath(dst))
+        return real_replace(src, dst, *args, **kwargs)
+
+    members = root / "profiles" / "members" / "config.yaml"
+    members_before = members.read_bytes() if members.exists() else None
+    monkeypatch.setattr(os, "replace", read_only)
+    with pytest.raises(hermes_api.ConfigNotWritable, match=os.strerror(errno.EROFS)):
+        apply(_desired(), root=root, start=_start(False))
+    monkeypatch.setattr(os, "replace", real_replace)
+    assert (root / "config.yaml").read_text(encoding="utf-8") == ORIGINAL
+    assert (members.read_bytes() if members.exists() else None) == members_before
+    report = apply(_desired(), root=root, start=_start(True))
+    assert report.admitted == []                     # the route was never in force: written only now
