@@ -27,7 +27,8 @@ def _guilds(document: dict[str, Any], bot_id: str) -> dict[str, Any]:
 
 
 def bind(store: PolicyStore, bot_id: str, guild_id: str, *, by: str) -> Snapshot:
-    """Activate a guild (creating it with defaults); a paused or unbound guild becomes active again."""
+    """Start activating a guild (created with defaults): it becomes ``pending`` (routes are written, members
+    are let in by :func:`finish` once those routes are in force); a paused guild becomes active again."""
     bot_id, guild_id = _require_ids(bot_id, guild_id)
 
     def mutate(document: dict[str, Any]) -> list[dict[str, Any]]:
@@ -37,10 +38,11 @@ def bind(store: PolicyStore, bot_id: str, guild_id: str, *, by: str) -> Snapshot
         if guild is None:
             guild = guilds[guild_id] = guild_defaults()
             changes.append({"bot": bot_id, "guild": guild_id, "field": "created", "old": None, "new": True})
-        if guild["state"] != "active":
+        target = "active" if guild["state"] == "paused" else "pending"
+        if guild["state"] not in ("active", target):
             changes.append({"bot": bot_id, "guild": guild_id, "field": "state", "old": guild["state"],
-                            "new": "active"})
-            guild["state"] = "active"
+                            "new": target})
+            guild["state"] = target
             guild["bound_by"] = by
             guild["bound_at"] = utc_now()
         return changes
@@ -50,8 +52,8 @@ def bind(store: PolicyStore, bot_id: str, guild_id: str, *, by: str) -> Snapshot
 
 def set_state(store: PolicyStore, bot_id: str, guild_id: str, state: str, *, by: str,
               expected_rev: Optional[int] = None) -> Snapshot:
-    if state not in ("active", "paused", "unbound"):
-        raise SchemaError(f"state: {state!r} is not active, paused or unbound")
+    if state not in ("pending", "active", "paused", "unbound"):
+        raise SchemaError(f"state: {state!r} is not pending, active, paused or unbound")
     bot_id, guild_id = _require_ids(bot_id, guild_id)
 
     def mutate(document: dict[str, Any]) -> list[dict[str, Any]]:
@@ -134,13 +136,33 @@ def activate(store: PolicyStore, bot_id: str, guild_id: str, *, by: str,
             guild = guilds[guild_id] = guild_defaults()
             changes.append({"bot": bot_id, "guild": guild_id, "field": "created", "old": None, "new": True,
                             "expected_rev": expected_rev})
-        if guild["state"] != "active":
+        target = "active" if guild["state"] == "paused" else "pending"
+        if guild["state"] not in ("active", target):
             changes.append({"bot": bot_id, "guild": guild_id, "field": "state", "old": guild["state"],
-                            "new": "active", "expected_rev": expected_rev})
-            guild["state"] = "active"
+                            "new": target, "expected_rev": expected_rev})
+            guild["state"] = target
             guild["bound_by"] = by
             guild["bound_at"] = utc_now()
         return changes
+
+    return store.update(mutate, by=by)
+
+
+def finish(store: PolicyStore, bot_id: str, guild_id: str, *, by: str,
+           expected_rev: Optional[int] = None) -> Snapshot:
+    """``pending`` -> ``active``: the operator asks for the members to be let in. Whether they are is the
+    configuration manager's decision (routes in force, member profile narrow); the state records the wish."""
+    bot_id, guild_id = _require_ids(bot_id, guild_id)
+
+    def mutate(document: dict[str, Any]) -> list[dict[str, Any]]:
+        guild = _guilds(document, bot_id).get(guild_id)
+        if guild is None:
+            raise SchemaError(f"guild {guild_id} is not configured for bot {bot_id}")
+        if guild["state"] not in ("pending", "paused"):
+            return []
+        old, guild["state"] = guild["state"], "active"
+        return [{"bot": bot_id, "guild": guild_id, "field": "state", "old": old, "new": "active",
+                 "expected_rev": expected_rev}]
 
     return store.update(mutate, by=by)
 
@@ -406,142 +428,96 @@ def reset_fields(store: PolicyStore, bot_id: str, guild_id: str, paths: Any, *, 
     return store.update(mutate, by=by, via=via)
 
 
-# --- S12/S13 --- Hermes profile and models per server (PROFILE-PER-GUILD §3.2, §4.7, §B5) ------------
-#
-# The routing and model fields carry checks that depend on the host (is the profile served and armed,
-# does it have the provider's credential, is the context window large enough). Those checks live in
-# ``dsp.routing`` and ``dsp.models``; the operations below are the store half, and ``update_fields`` refuses
-# these fields, so no settings write skips the checks. An import (host access only, ``import_guild``) can
-# still carry them unchecked: a profile chosen that way is not routed until it is applied, so A4-P keeps the
-# server closed for members, and K8 checks a model's credential again on every turn.
-
-from typing import Callable  # noqa: E402  (imports of this block kept inside it: other layers extend this file)
+# --- 4.0: profiles, member role, general profile (operators only; the CLI and /policy check the caller) ---
 
 from . import schema  # noqa: E402
 from .file import ConflictError  # noqa: E402
 
-ROUTING_PATHS = ("routing.profile", "routing.set_by", "routing.set_at")
-MODEL_PATHS = ("models.public", "models.operator", "models.public_choices", "models.on_unavailable")
-MANAGER_PICK_PATH = "models.manager_pick"
-
-_NOT_SETTINGS = _NOT_SETTINGS + ROUTING_PATHS + MODEL_PATHS + (MANAGER_PICK_PATH,)
-
-# effects(guild_before, profile) runs under the store lock after the revision check and before the
-# write; raising aborts the operation with nothing written (used for the Hermes configuration write).
-Effects = Callable[[dict[str, Any], Optional[str]], Any]
-
-
-def _commit(store: PolicyStore, mutate: Callable[[dict[str, Any]], list[dict[str, Any]]], *, by: str,
-            via: Optional[str]) -> Snapshot:
-    """``store.update`` with the audit origin (``via``, else the context's ``origin(...)``)."""
-    return store.update(mutate, by=by, via=via)
+PROFILE_PATHS = ("profiles.members", "profiles.operators", "profiles.set_by", "profiles.set_at")
+MEMBER_ROLE_PATH = "admission.member_role"
+_NOT_SETTINGS = _NOT_SETTINGS + PROFILE_PATHS + (MEMBER_ROLE_PATH,)
 
 
 def _configured(document: dict[str, Any], bot_id: str, guild_id: str, expected_rev: Optional[int]) -> dict:
     guild = _guilds(document, bot_id).get(guild_id)
     if guild is None:
         raise SchemaError(f"guild {guild_id} is not configured for bot {bot_id}")
-    base_rev = int(guild.get("rev", 0))   # the guild exists here, so this is ``Snapshot.guild_rev``
+    base_rev = int(guild.get("rev", 0))
     if expected_rev is not None and expected_rev != base_rev:
-        # Checked before any side effect: a stale panel must not change the Hermes configuration.
         raise ConflictError(f"guild {guild_id} changed (rev {base_rev}, you had {expected_rev}); reload")
     return guild
 
 
-def set_routing(store: PolicyStore, bot_id: str, guild_id: str, profile: Optional[str], *, by: str,
-                via: Optional[str] = None, expected_rev: Optional[int] = None, effects: Optional[Effects] = None,
-                reset_models: bool = True) -> Snapshot:
-    """Record the Hermes profile this server runs in (``None`` = the bot's own profile).
+_KEEP = object()
 
-    A changed profile resets ``models`` to their defaults (providers and credentials belong to the
-    profile, PROFILE-PER-GUILD §B5). ``effects`` (the Hermes configuration write) runs under the store
-    lock, after the revision check, also when the profile is unchanged (re-applying is idempotent)."""
+
+def set_profiles(store: PolicyStore, bot_id: str, guild_id: str, *, members: Any = _KEEP, operators: Any = _KEEP,
+                 by: str, via: Optional[str] = None, expected_rev: Optional[int] = None) -> Snapshot:
+    """Choose the members' profile (a restricted one; ``None`` = the bot's general member profile) and the
+    operators' profile (``None`` = the default profile) of a server."""
     bot_id, guild_id = _require_ids(bot_id, guild_id)
-    if profile is not None:
-        schema._profile_name("routing.profile", profile)
+    if members is not _KEEP and members is not None:
+        schema._member_profile("profiles.members", members)
+    if operators is not _KEEP and operators is not None:
+        schema._profile_name("profiles.operators", operators)
 
     def mutate(document: dict[str, Any]) -> list[dict[str, Any]]:
         guild = _configured(document, bot_id, guild_id, expected_rev)
-        before = copy.deepcopy(guild)
-        if effects is not None:
-            effects(before, profile)
-        old = (guild.get("routing") or schema.routing_defaults()).get("profile")
-        if old == profile:
-            return []
-        changes = [{"bot": bot_id, "guild": guild_id, "field": "routing.profile", "old": old, "new": profile,
-                    "expected_rev": expected_rev}]
-        guild["routing"] = {"profile": profile, "set_by": str(by)[:64], "set_at": utc_now()}
-        if reset_models and guild.get("models") != schema.models_defaults():
-            changes.append({"bot": bot_id, "guild": guild_id, "field": "models", "old": guild.get("models"),
-                            "new": schema.models_defaults(), "expected_rev": expected_rev})
-            guild["models"] = schema.models_defaults()
+        current = dict(guild.get("profiles") or schema.profiles_defaults())
+        changes = []
+        for key, value in (("members", members), ("operators", operators)):
+            if value is _KEEP or current.get(key) == value:
+                continue
+            changes.append({"bot": bot_id, "guild": guild_id, "field": f"profiles.{key}", "old": current.get(key),
+                            "new": value, "expected_rev": expected_rev})
+            current[key] = value
+        if changes:
+            current["set_by"], current["set_at"] = str(by)[:64], utc_now()
+            guild["profiles"] = current
         return changes
 
-    return _commit(store, mutate, by=by, via=via)
+    return store.update(mutate, by=by, via=via)
 
 
-def adopt_routing(store: PolicyStore, bot_id: str, guild_id: str, profile: str, *, by: str,
-                  via: Optional[str] = None, expected_rev: Optional[int] = None,
-                  effects: Optional[Effects] = None) -> Snapshot:
-    """Take over a hand-written Hermes route of this server (PROFILE-PER-GUILD §4.7): the server already
-    runs in ``profile``, so its models stay; only the ownership of the route changes."""
-    return set_routing(store, bot_id, guild_id, profile, by=by, via=via, expected_rev=expected_rev, effects=effects,
-                       reset_models=False)
-
-
-def set_models(store: PolicyStore, bot_id: str, guild_id: str, changes: dict[str, Any], *, by: str,
-               via: Optional[str] = None, expected_rev: Optional[int] = None) -> Snapshot:
-    """Set operator model settings by path (``{"models.public": {"provider": …, "model": …}}``).
-
-    A manager's pick that is no longer in ``models.public_choices`` is cleared in the same write."""
+def set_member_role(store: PolicyStore, bot_id: str, guild_id: str, role_id: Optional[str], *, by: str,
+                    via: Optional[str] = None, expected_rev: Optional[int] = None) -> Snapshot:
+    """The role whose holders are let in (the server's own id is its @everyone role); ``None`` clears it."""
     bot_id, guild_id = _require_ids(bot_id, guild_id)
-    if not isinstance(changes, dict) or not changes:
-        raise SchemaError("models: no settings given")
-    for path in changes:
-        if path not in MODEL_PATHS:
-            raise SchemaError(f"{path}: not a model setting of the operator")
+    if role_id is not None and not is_snowflake(str(role_id)):
+        raise SchemaError(f"{MEMBER_ROLE_PATH}: {role_id!r} is not a Discord role id")
 
     def mutate(document: dict[str, Any]) -> list[dict[str, Any]]:
         guild = _configured(document, bot_id, guild_id, expected_rev)
-        candidate = copy.deepcopy(guild)
-        for path, value in changes.items():
-            candidate["models"][path.split(".", 1)[1]] = copy.deepcopy(value)
-        models = candidate["models"]
-        if models.get("manager_pick") is not None and models["manager_pick"] not in (models.get("public_choices") or []):
-            models["manager_pick"] = None
-        clean, _ = validate_guild(candidate, strict=True)
-        records = []
-        for leaf in ("public", "operator", "public_choices", "on_unavailable", "manager_pick"):
-            old, new = guild["models"].get(leaf), clean["models"][leaf]
-            if old != new:
-                records.append({"bot": bot_id, "guild": guild_id, "field": f"models.{leaf}", "old": old, "new": new,
-                                "expected_rev": expected_rev})
-        guild["models"] = clean["models"]
-        return records
-
-    return _commit(store, mutate, by=by, via=via)
-
-
-def set_manager_pick(store: PolicyStore, bot_id: str, guild_id: str, pick: Optional[dict[str, str]], *, by: str,
-                     via: Optional[str] = None, expected_rev: Optional[int] = None) -> Snapshot:
-    """A server manager's choice of the members' model; only models the operator released count."""
-    bot_id, guild_id = _require_ids(bot_id, guild_id)
-    if pick is not None:
-        pick = schema._model_ref(MANAGER_PICK_PATH, pick)
-
-    def mutate(document: dict[str, Any]) -> list[dict[str, Any]]:
-        guild = _configured(document, bot_id, guild_id, expected_rev)
-        models = guild.get("models") or schema.models_defaults()
-        if pick is not None and pick not in (models.get("public_choices") or []):
-            raise SchemaError("models.manager_pick: the operator has not released this model for this server")
-        if models.get("manager_pick") == pick:
+        admission = dict(guild.get("admission") or {"member_role": None})
+        new = None if role_id is None else str(role_id)
+        if admission.get("member_role") == new:
             return []
-        old, models["manager_pick"] = models.get("manager_pick"), pick
-        guild["models"] = models
-        return [{"bot": bot_id, "guild": guild_id, "field": MANAGER_PICK_PATH, "old": old, "new": pick,
+        old, admission["member_role"] = admission.get("member_role"), new
+        guild["admission"] = admission
+        return [{"bot": bot_id, "guild": guild_id, "field": MEMBER_ROLE_PATH, "old": old, "new": new,
                  "expected_rev": expected_rev}]
 
-    return _commit(store, mutate, by=by, via=via)
+    return store.update(mutate, by=by, via=via)
 
 
-# --- end S12/S13 -------------------------------------------------------------------------------------
+def set_general_profile(store: PolicyStore, bot_id: str, profile: Optional[str], *, by: str,
+                        via: Optional[str] = None) -> Snapshot:
+    """The member profile of the catch-all route of ``bot_id``."""
+    if not is_snowflake(str(bot_id)):
+        raise SchemaError(f"bot: {bot_id!r} is not a Discord application id")
+    if profile is not None:
+        schema._member_profile(schema.GENERAL_PROFILE_KEY, profile)
+
+    def mutate(document: dict[str, Any]) -> list[dict[str, Any]]:
+        bot = document["bots"].setdefault(str(bot_id), {"guilds": {}})
+        old = bot.get(schema.GENERAL_PROFILE_KEY)
+        if old == profile:
+            return []
+        if profile is None:
+            bot.pop(schema.GENERAL_PROFILE_KEY, None)
+        else:
+            bot[schema.GENERAL_PROFILE_KEY] = profile
+        return [{"bot": str(bot_id), "field": schema.GENERAL_PROFILE_KEY, "old": old, "new": profile,
+                 "bot_level": True}]
+
+    return store.update(mutate, by=by, via=via)

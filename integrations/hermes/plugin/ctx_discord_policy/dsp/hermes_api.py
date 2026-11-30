@@ -210,6 +210,52 @@ def to_plain(value: Any) -> Any:
     return value
 
 
+_YAML_CACHE: dict[str, tuple[Any, Any]] = {}
+
+
+def read_yaml_cached(path: os.PathLike | str) -> Optional[dict[str, Any]]:
+    """A YAML mapping parsed by Hermes' safe loader (``hermes_yaml.safe_load``), cached by the file's signature
+    (mtime, ctime, size, inode); None when missing, unreadable or no mapping. For hot paths (hooks)."""
+    path = Path(path)
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    signature = (st.st_mtime_ns, st.st_ctime_ns, st.st_size, st.st_ino)
+    cached = _YAML_CACHE.get(str(path))
+    if cached is not None and cached[0] == signature:
+        return cached[1]
+    try:
+        from hermes_yaml import safe_load
+    except ImportError:
+        import yaml  # type: ignore
+
+        safe_load = yaml.safe_load
+    try:
+        data = safe_load(path.read_text(encoding="utf-8"))
+    except Exception:
+        data = None
+    value = to_plain(data) if isinstance(data, dict) else None
+    _YAML_CACHE[str(path)] = (signature, value)
+    return value
+
+
+def plugin_settings(home: os.PathLike | str) -> Optional[dict[str, Any]]:
+    """``plugins.entries.ctx_discord_policy.settings`` of ``home``'s config.yaml (``{}`` when unset, None when the
+    file cannot be read)."""
+    path = config_path(home)
+    if not path.is_file():
+        return {}
+    config = read_yaml_cached(path)
+    if config is None:
+        return None
+    plugins = config.get("plugins") if isinstance(config.get("plugins"), dict) else {}
+    entries = plugins.get("entries") if isinstance(plugins.get("entries"), dict) else {}
+    entry = entries.get(PLUGIN) if isinstance(entries.get(PLUGIN), dict) else {}
+    settings = entry.get("settings") if isinstance(entry.get("settings"), dict) else {}
+    return settings
+
+
 def env_value(home: os.PathLike | str, key: str) -> Optional[str]:
     """``key`` as Hermes sees it for ``home`` (scoped environment, then that home's ``.env``)."""
     try:

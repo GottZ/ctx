@@ -1,4 +1,4 @@
-"""Schema v1 of the per-guild policy state (DESIGN §5.2/§5.3) and its validation.
+"""Schema v2 of the per-guild policy state and its validation (v1 documents are migrated, ``migrate.py``).
 
 Deliberately absent: any field that maps to authority. Who is an operator comes only from the Hermes
 configuration (``plugins.entries.ctx_discord_policy.settings.operators``); the stored state can switch
@@ -10,13 +10,13 @@ from __future__ import annotations
 
 import copy
 import re
-from typing import Any, Callable
+from typing import Any, Callable, Optional
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
-STATES = ("unbound", "active", "paused")
-GROUPINGS = ("default", "rotate", "separate")
-ARCHIVE_MINUTES = (60, 1440, 4320, 10080)
+# pending: routes written, members not let in yet (a gateway restart, then an operator finishes);
+# active: members let in through the member role; paused: members out, routes kept.
+STATES = ("unbound", "pending", "active", "paused")
 MANAGER_MODES = ("discord_admins", "role", "operators_only")
 DEFAULT_GREETINGS = ("hey", "hi", "yo", "ok", "okay", "please")
 DEFAULT_LANGUAGE = "the language of the message"
@@ -25,14 +25,6 @@ PROMPT_HISTORY = 10
 AUDIT_RING = 500
 
 _SNOWFLAKE = re.compile(r"[1-9][0-9]{5,19}")
-_SKILL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
-# Knowledge lookups are MCP read tools by name ("mcp__<server>__get…" etc.): a state field may fill the
-# catalog entry's parameter list, never name an effectful tool such as terminal. Hermes names MCP tools
-# "mcp__<server>__<tool>" and both parts may contain "__", so the read verb must open the LAST part: in
-# "mcp__kb__delete__get_x" the tool can be "delete__get_x" of server "kb", and in "mcp__kb__get__wipe" the tool
-# "wipe" of server "kb__get". Neither part may contain "__" (one boundary only, so the verb is the tool's).
-_TOOL = re.compile(r"(?=.{1,120}\Z)mcp__[A-Za-z0-9-]+(?:_[A-Za-z0-9-]+)*"
-                   r"__(?:get|read|fetch|lookup|view|show)[A-Za-z0-9]*(?:_[A-Za-z0-9]+)*_?", re.S)
 _CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\x85\u2028\u2029]")
 _LINE_BREAK = re.compile(r"[\n\r\x0b\x0c\x1c-\x1e\x85\u2028\u2029]")
 
@@ -45,27 +37,28 @@ def is_snowflake(value: Any) -> bool:
     return isinstance(value, str) and bool(_SNOWFLAKE.fullmatch(value))
 
 
-# --- S12/S13 --- Hermes profile and models per server ---------------------------------------------
-# ``routing.profile`` only chooses among profiles the Hermes configuration lets the plugin route to
-# (served, armed, no Discord bot of their own, not in ``settings.locked_profiles``); ``models`` only
-# choose among providers the chosen profile has credentials for. Neither maps to authority.
+def snowflake(value: Any) -> Optional[str]:
+    """Canonical Discord id string, or None for anything that is not a plain positive integer id."""
+    text = str(value if value is not None else "").strip()
+    if text.isdigit() and 0 < len(text) <= 20 and not text.startswith("0"):
+        return text
+    if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+        return str(value)
+    return None
+
+
+# --- profiles of a server (4.0) ---------------------------------------------------------------------
+# ``profiles.members``: the restricted Hermes profile members' turns run in (``None``: the bot's general
+# member profile); ``profiles.operators``: where the operators' turns in this server run (``None``: the
+# default profile). Neither maps to authority: the operator list lives in the Hermes configuration, and a
+# member profile is used only after the configuration manager's check (``managed.restricted``).
 
 # Hermes' profile id rule (hermes_constants.PROFILE_ID_RE), mirrored so unit tests run without Hermes.
 PROFILE_ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
-# Hermes provider ids, including ``custom:<name>`` (PROFILE-PER-GUILD §B5).
-PROVIDER_ID = re.compile(r"[a-z0-9][a-z0-9._:-]{0,63}")
-MODEL_ID_MAX = 200
-ON_UNAVAILABLE = ("profile", "close")
-MODEL_CHOICES_MAX = 25
 
 
-def routing_defaults() -> dict[str, Any]:
-    return {"profile": None, "set_by": None, "set_at": None}
-
-
-def models_defaults() -> dict[str, Any]:
-    return {"public": None, "operator": None, "public_choices": [], "manager_pick": None,
-            "on_unavailable": "profile"}
+def profiles_defaults() -> dict[str, Any]:
+    return {"members": None, "operators": None, "set_by": None, "set_at": None}
 
 
 def _profile_name(path: str, value: Any) -> str:
@@ -74,46 +67,34 @@ def _profile_name(path: str, value: Any) -> str:
     return value
 
 
-def _model_ref(path: str, value: Any) -> dict[str, str]:
-    if not isinstance(value, dict) or set(value) != {"provider", "model"}:
-        raise SchemaError(f"{path}: expected {{provider, model}}")
-    provider, model = value["provider"], value["model"]
-    if not isinstance(provider, str) or not PROVIDER_ID.fullmatch(provider):
-        raise SchemaError(f"{path}.provider: not a Hermes provider id")
-    if not isinstance(model, str) or not model.strip() or model != model.strip():
-        raise SchemaError(f"{path}.model: expected a model id without surrounding spaces")
-    _text(MODEL_ID_MAX, allow_empty=False)(f"{path}.model", model)
-    return {"provider": provider, "model": model}
+def _member_profile(path: str, value: Any) -> str:
+    value = _profile_name(path, value)
+    if value == "default":
+        raise SchemaError(f"{path}: the default profile cannot run members' turns")
+    return value
 
 
-# --- end S12/S13 ---------------------------------------------------------------------------------
 
 
 def guild_defaults() -> dict[str, Any]:
-    """Defaults after activation (OPEN L8): direct address only, no ambient channel, public lane limited
-    to reading the current channel's history, no worklog until the operator picks a channel."""
+    """Defaults of a server the operator activates: direct address only, no conversation channel, members
+    may read the current channel's recent messages, no member role chosen yet."""
     return {
         "state": "unbound",
         "rev": 0,
         "bound_by": None,
         "bound_at": None,
-        "identity": {"bot_name": "", "wake_names": [], "greetings": list(DEFAULT_GREETINGS),
-                     "reaction_emoji": None},
+        "identity": {"bot_name": "", "wake_names": []},
         "conversation": {"ambient_channels": [], "excluded_channels": [], "language": DEFAULT_LANGUAGE},
         "prompts": {"guild": "", "guild_in_operator_lane": False, "history": [], "template_overrides": {}},
-        "progress": {"grouping": "default"},
-        "worklog": {"channel": None, "archive_minutes": 1440, "final_to_origin": True},
-        "lanes": {"channel_history": {"enabled": True, "max_limit": 100}, "permalink_hydration": True,
-                  "skills": [], "knowledge": []},
-        "operator_lane": {"channel_hydration": True},
+        "lanes": {"channel_history": {"enabled": True, "max_limit": 100}, "permalink_hydration": True},
+        "operator_lane": {"channel_hydration": False},
         "managers": {"mode": "discord_admins", "role_ids": []},
         "audit_channel": None,
+        "admission": {"member_role": None},
+        "profiles": profiles_defaults(),
         "updated_by": None,
         "updated_at": None,
-        # --- S12/S13 --- Hermes profile and models of this server (PROFILE-PER-GUILD §5.1, §B5)
-        "routing": routing_defaults(),
-        "models": models_defaults(),
-        # --- end S12/S13 ---
     }
 
 
@@ -193,34 +174,6 @@ def _int_range(low: int, high: int) -> Callable[[str, Any], int]:
     return check
 
 
-def _skill(path: str, value: Any) -> str:
-    if not isinstance(value, str) or not _SKILL.fullmatch(value):
-        raise SchemaError(f"{path}: not a skill name")
-    return value
-
-
-def _knowledge(path: str, value: Any) -> dict[str, str]:
-    if not isinstance(value, dict) or set(value) != {"tool", "id"}:
-        raise SchemaError(f"{path}: expected {{tool, id}}")
-    tool, ident = value["tool"], value["id"]
-    if not isinstance(tool, str) or not _TOOL.fullmatch(tool):
-        raise SchemaError(f"{path}.tool: not an MCP read tool (mcp__<server>__get…/read…/fetch…/lookup…/view…)")
-    if not isinstance(ident, str) or not ident.strip() or len(ident) > 200 or _CONTROL.search(ident):
-        raise SchemaError(f"{path}.id: expected a non-empty id of at most 200 characters")
-    return {"tool": tool, "id": ident}
-
-
-def _emoji(path: str, value: Any) -> Any:
-    if isinstance(value, str):
-        if not value or len(value) > 32 or _CONTROL.search(value) or value.isascii():
-            raise SchemaError(f"{path}: expected a unicode emoji")
-        return value
-    if isinstance(value, dict) and set(value) == {"id", "name"}:
-        return {"id": _snowflake(f"{path}.id", value["id"]), "name": _text(32, allow_empty=False)(f"{path}.name",
-                                                                                            value["name"])}
-    raise SchemaError(f"{path}: expected a unicode emoji or {{id, name}}")
-
-
 def _history(path: str, value: Any) -> dict[str, Any]:
     if not isinstance(value, dict) or set(value) != {"sha256", "by", "at", "text"}:
         raise SchemaError(f"{path}: expected {{sha256, by, at, text}}")
@@ -248,8 +201,6 @@ _GUILD_FIELDS: dict[str, Any] = {
     "identity": {
         "bot_name": _text(32),
         "wake_names": _list(_text(32, allow_empty=False), 5),
-        "greetings": _list(_text(24, allow_empty=False), 12),
-        "reaction_emoji": _optional(_emoji),
     },
     "conversation": {
         "ambient_channels": _list(_snowflake, 100),
@@ -262,37 +213,23 @@ _GUILD_FIELDS: dict[str, Any] = {
         "history": _list(_history, PROMPT_HISTORY, unique=False),
         "template_overrides": _overrides,
     },
-    "progress": {"grouping": _choice(GROUPINGS)},
-    "worklog": {
-        "channel": _optional(_snowflake),
-        "archive_minutes": _choice(ARCHIVE_MINUTES),
-        "final_to_origin": _bool,
-    },
     "lanes": {
         "channel_history": {"enabled": _bool, "max_limit": _int_range(1, 100)},
         "permalink_hydration": _bool,
-        "skills": _list(_skill, 25),
-        "knowledge": _list(_knowledge, 25),
     },
     "operator_lane": {"channel_hydration": _bool},
     "managers": {"mode": _choice(MANAGER_MODES), "role_ids": _list(_snowflake, 25)},
     "audit_channel": _optional(_snowflake),
-    "updated_by": _optional(_text(64)),
-    "updated_at": _optional(_text(40)),
-    # --- S12/S13 ---
-    "routing": {
-        "profile": _optional(_profile_name),
+    # the role whose holders are let in (the server's own id is its @everyone role); None: not chosen
+    "admission": {"member_role": _optional(_snowflake)},
+    "profiles": {
+        "members": _optional(_member_profile),
+        "operators": _optional(_profile_name),
         "set_by": _optional(_text(64)),
         "set_at": _optional(_text(40)),
     },
-    "models": {
-        "public": _optional(_model_ref),
-        "operator": _optional(_model_ref),
-        "public_choices": _list(_model_ref, MODEL_CHOICES_MAX),
-        "manager_pick": _optional(_model_ref),
-        "on_unavailable": _choice(ON_UNAVAILABLE),
-    },
-    # --- end S12/S13 ---
+    "updated_by": _optional(_text(64)),
+    "updated_at": _optional(_text(40)),
 }
 
 
@@ -348,6 +285,9 @@ def validate_guild(value: Any, *, strict: bool = True, prompt_cap: int = HARD_PR
 # ``bots.<bot>.purged`` = {guild id: revision its purge left}. A guild created again continues from there,
 # so a revision a panel showed before the purge never matches again (no ABA through purge + reactivate).
 PURGED_KEY = "purged"
+# ``bots.<bot>.general_profile``: the member profile of the catch-all route (everyone the bot admits who is not
+# an operator and has no server route of their own lands there).
+GENERAL_PROFILE_KEY = "general_profile"
 
 
 def validate_purged(path: str, value: Any) -> dict[str, int]:
@@ -362,10 +302,10 @@ def validate_purged(path: str, value: Any) -> dict[str, int]:
 
 
 def validate_document(doc: Any, *, strict: bool = True) -> tuple[dict[str, Any], list[str]]:
-    """Validate a whole v1 document.
+    """Validate a whole v2 document.
 
     ``strict`` (default, every read of a v1 file): any invalid value or unknown key raises, so the store
-    treats the file as corrupt (all guilds paused, never rewritten) instead of silently replacing a
+    treats the file as corrupt (no member is let in, never rewritten) instead of silently replacing a
     restrictive value with a wider default. ``strict=False`` only for reading a newer schema (downgrade),
     whose snapshot is read-only and pauses every guild anyway."""
     if not isinstance(doc, dict):
@@ -387,11 +327,15 @@ def validate_document(doc: Any, *, strict: bool = True) -> tuple[dict[str, Any],
             clean, issues = validate_guild(guild, strict=strict)
             problems.extend(f"bots.{bot_id}.guilds.{guild_id}.{p}" for p in issues)
             guilds[guild_id] = clean
-        extra = set(bot) - {"guilds", PURGED_KEY}
+        extra = set(bot) - {"guilds", PURGED_KEY, GENERAL_PROFILE_KEY}
         if extra and strict:
             raise SchemaError(f"bots.{bot_id}: unknown setting {sorted(extra)[0]}")
         problems.extend(f"bots.{bot_id}.{k}: unknown setting dropped" for k in sorted(extra))
         out["bots"][bot_id] = {"guilds": guilds}
+        general = bot.get(GENERAL_PROFILE_KEY)
+        if general is not None:
+            out["bots"][bot_id][GENERAL_PROFILE_KEY] = _member_profile(f"bots.{bot_id}.{GENERAL_PROFILE_KEY}",
+                                                                       general)
         if PURGED_KEY in bot:
             try:
                 purged = validate_purged(f"bots.{bot_id}.{PURGED_KEY}", bot[PURGED_KEY])

@@ -231,6 +231,10 @@ def apply(desired: Desired, *, root: Optional[Path] = None, dry_run: bool = Fals
                     report.pending[server.guild_id] = "waiting for an operator to finish the activation"
                 continue
             why = []
+            if not desired.operators:
+                # Without an operator the admin lists would be empty, and an empty admin list turns Hermes'
+                # command gating off (gateway/slash_access.py): nobody is let in then.
+                why.append("no operator is configured (plugins.entries.ctx_discord_policy.settings.operators)")
             member_check = check_of(server.member_profile)
             if not member_check.ok:
                 why.append(f"member profile {server.member_profile!r}: " + "; ".join(member_check.problems))

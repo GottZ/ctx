@@ -1,0 +1,231 @@
+"""Operator actions: change the plugin's state of a server, then bring Hermes' configuration to it.
+
+One door for the CLI and ``/policy``. Every function takes the operator's identity (``by``) and does two things
+in this order: the policy store records the wish (state, member role, profiles), then
+:func:`dsp.managed.apply.apply` writes what Hermes needs and reports what is still pending (a restart, a check
+that fails). Callers must have checked that ``by`` is an operator; nothing here grants authority.
+"""
+
+from __future__ import annotations
+
+import json
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Optional
+
+from . import capabilities, config, hermes_api
+from .managed.apply import Refused, Report, apply, release_profiles
+from .managed.desired import Desired, Server
+from .store import ops
+from .store.file import PolicyStore, Snapshot, _write_atomic
+from .store.schema import GENERAL_PROFILE_KEY
+
+STORE_NAME = "policy.json"
+BOT_FILE = "bot.json"
+CONFIGURED = ("pending", "active", "paused")
+
+
+def store_path(root: Optional[Path] = None) -> Path:
+    return hermes_api.plugin_data_dir(root) / STORE_NAME
+
+
+def store(root: Optional[Path] = None) -> PolicyStore:
+    return PolicyStore(store_path(root))
+
+
+# ── which bot ────────────────────────────────────────────────────────────────────────────────────────
+
+def record_bot(application_id: str, root: Optional[Path] = None) -> None:
+    """Called by the gateway when the default profile's Discord bot connects: the CLI then knows its id."""
+    _write_atomic(hermes_api.plugin_data_dir(root) / BOT_FILE,
+                  {"application_id": str(application_id), "seen_at": time.time()})
+
+
+def known_bot(root: Optional[Path] = None) -> Optional[str]:
+    path = hermes_api.plugin_data_dir(root) / BOT_FILE
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    value = str(data.get("application_id") or "") if isinstance(data, dict) else ""
+    return value or None
+
+
+def resolve_bot(snapshot: Snapshot, explicit: Optional[str], root: Optional[Path] = None) -> str:
+    if explicit:
+        return str(explicit)
+    bots = sorted((snapshot.data.get("bots") or {}).keys())
+    if len(bots) == 1:
+        return bots[0]
+    seen = known_bot(root)
+    if seen:
+        return seen
+    if not bots:
+        raise ValueError("no bot known yet: start the gateway once (it records the bot's id), or pass --bot")
+    raise ValueError(f"several bots in the policy store ({', '.join(bots)}); pass --bot")
+
+
+# ── what Hermes' configuration should hold ───────────────────────────────────────────────────────────
+
+@dataclass(frozen=True)
+class Plan:
+    desired: Desired
+    skipped: dict[str, str]          # server -> why it gets no routes (no member profile)
+
+
+def plan_for(snapshot: Snapshot, bot_id: str, *, root: Optional[Path] = None,
+             caps: Optional[capabilities.Capabilities] = None) -> Plan:
+    bot = (snapshot.data.get("bots") or {}).get(str(bot_id)) or {}
+    general = bot.get(GENERAL_PROFILE_KEY)
+    operators = tuple(sorted(config.operators(root or hermes_api.default_root())))
+    servers, skipped = [], {}
+    for guild_id, guild in sorted((bot.get("guilds") or {}).items()):
+        state = guild.get("state")
+        if state not in CONFIGURED:
+            continue
+        profiles = guild.get("profiles") or {}
+        members = profiles.get("members") or general
+        if not members:
+            skipped[guild_id] = "no member profile chosen (and no general member profile)"
+            continue
+        role = (guild.get("admission") or {}).get("member_role")
+        conversation = guild.get("conversation") or {}
+        servers.append(Server(
+            guild_id=guild_id, state=state, member_profile=members,
+            owner_profile=profiles.get("operators") or "default",
+            member_roles=(role,) if role else (),
+            conversation_channels=tuple(conversation.get("ambient_channels") or ()),
+            excluded_channels=tuple(conversation.get("excluded_channels") or ()),
+            wake_names=tuple((guild.get("identity") or {}).get("wake_names") or ())))
+    return Plan(Desired(operators=operators, general_profile=general, servers=tuple(servers),
+                        caps=caps or capabilities.probe()), skipped)
+
+
+def reconcile(bot_id: str, *, root: Optional[Path] = None, dry_run: bool = False, **kwargs: Any) -> Report:
+    """Bring Hermes' configuration to what the store says, for ``bot_id``."""
+    snapshot = store(root).read()
+    if not snapshot.writable and snapshot.state != "missing":
+        raise Refused([f"the policy store is {snapshot.state} ({snapshot.error}); nothing is written until it "
+                       "is repaired"])
+    plan = plan_for(snapshot, bot_id, root=root)
+    report = apply(plan.desired, root=root, dry_run=dry_run, **kwargs)
+    for guild_id, why in plan.skipped.items():
+        report.pending.setdefault(guild_id, why)
+    return report
+
+
+# ── operator actions ─────────────────────────────────────────────────────────────────────────────────
+
+def activate(bot_id: str, guild_id: str, *, by: str, member_role: Optional[str] = None,
+             members_profile: Optional[str] = None, operators_profile: Any = ops._KEEP,
+             root: Optional[Path] = None, expected_rev: Optional[int] = None, via: str = "cli") -> Report:
+    """Phase A: record the server (pending), its member role and profiles, write routes and admin lists.
+    Members are let in by :func:`finish` after the gateway has restarted."""
+    s = store(root)
+    with ops.origin(via):
+        ops.activate(s, bot_id, guild_id, by=by, expected_rev=expected_rev)
+        if member_role is not None:
+            ops.set_member_role(s, bot_id, guild_id, member_role, by=by)
+        if members_profile is not None or operators_profile is not ops._KEEP:
+            ops.set_profiles(s, bot_id, guild_id, by=by,
+                             members=members_profile if members_profile is not None else ops._KEEP,
+                             operators=operators_profile)
+        bot = (s.read().data.get("bots") or {}).get(str(bot_id)) or {}
+        if not bot.get(GENERAL_PROFILE_KEY) and members_profile:
+            ops.set_general_profile(s, bot_id, members_profile, by=by)
+    return reconcile(bot_id, root=root)
+
+
+def finish(bot_id: str, guild_id: str, *, by: str, root: Optional[Path] = None,
+           expected_rev: Optional[int] = None, via: str = "cli") -> Report:
+    """Phase B: let the server's members in, if their route is in force (else the report says why not)."""
+    with ops.origin(via):
+        ops.finish(store(root), bot_id, guild_id, by=by, expected_rev=expected_rev)
+    return reconcile(bot_id, root=root)
+
+
+def pause(bot_id: str, guild_id: str, *, by: str, root: Optional[Path] = None,
+          expected_rev: Optional[int] = None, via: str = "cli") -> Report:
+    """Members out at once (the role gate is live); routes stay."""
+    with ops.origin(via):
+        ops.set_state(store(root), bot_id, guild_id, "paused", by=by, expected_rev=expected_rev)
+    return reconcile(bot_id, root=root)
+
+
+def deactivate(bot_id: str, guild_id: str, *, by: str, purge: bool = False, root: Optional[Path] = None,
+               expected_rev: Optional[int] = None, via: str = "cli") -> Report:
+    """Members out, the server's routes and entries out (the last server takes the plugin's base with it)."""
+    s = store(root)
+    with ops.origin(via):
+        if purge:
+            ops.purge_checked(s, bot_id, guild_id, by=by, expected_rev=expected_rev)
+        else:
+            ops.set_state(s, bot_id, guild_id, "unbound", by=by, expected_rev=expected_rev)
+    return reconcile(bot_id, root=root)
+
+
+def set_profiles(bot_id: str, guild_id: str, *, by: str, members: Any = ops._KEEP, operators: Any = ops._KEEP,
+                 root: Optional[Path] = None, expected_rev: Optional[int] = None, via: str = "cli") -> Report:
+    with ops.origin(via):
+        ops.set_profiles(store(root), bot_id, guild_id, members=members, operators=operators, by=by,
+                         expected_rev=expected_rev)
+    return reconcile(bot_id, root=root)
+
+
+def set_member_role(bot_id: str, guild_id: str, role_id: Optional[str], *, by: str,
+                    root: Optional[Path] = None, expected_rev: Optional[int] = None, via: str = "cli") -> Report:
+    with ops.origin(via):
+        ops.set_member_role(store(root), bot_id, guild_id, role_id, by=by, expected_rev=expected_rev)
+    return reconcile(bot_id, root=root)
+
+
+def set_general_profile(bot_id: str, profile: Optional[str], *, by: str, root: Optional[Path] = None,
+                        via: str = "cli") -> Report:
+    with ops.origin(via):
+        ops.set_general_profile(store(root), bot_id, profile, by=by)
+    return reconcile(bot_id, root=root)
+
+
+def uninstall(bot_id: str, *, by: str, root: Optional[Path] = None, dry_run: bool = False) -> Report:
+    """Every server out (unbound), then the plugin's entries out of the default profile; the entries in
+    member and operator profiles go once no route of the plugin can be in force (:func:`release`)."""
+    s = store(root)
+    if not dry_run:
+        snapshot = s.read()
+        for guild_id, guild in sorted(((snapshot.data.get("bots") or {}).get(str(bot_id)) or {})
+                                      .get("guilds", {}).items()):
+            if guild.get("state") in CONFIGURED:
+                with ops.origin("cli"):
+                    ops.set_state(s, bot_id, guild_id, "unbound", by=by)
+    return reconcile(bot_id, root=root, dry_run=dry_run)
+
+
+def release(*, root: Optional[Path] = None, dry_run: bool = False) -> Report:
+    return release_profiles(root=root, dry_run=dry_run)
+
+
+# ── reading ──────────────────────────────────────────────────────────────────────────────────────────
+
+def configured_guilds(root: Optional[Path] = None) -> dict[str, dict[str, Any]]:
+    """``{guild id: guild settings}`` of every configured server of every bot (hot path: hooks)."""
+    snapshot = store(root).read()
+    out: dict[str, dict[str, Any]] = {}
+    for bot in (snapshot.data.get("bots") or {}).values():
+        for guild_id, guild in (bot.get("guilds") or {}).items():
+            if guild.get("state") in CONFIGURED:
+                out[guild_id] = guild
+    return out
+
+
+def member_profiles(root: Optional[Path] = None) -> frozenset[str]:
+    """Every profile the store names for members (general and per server)."""
+    snapshot = store(root).read()
+    names: set[str] = set()
+    for bot in (snapshot.data.get("bots") or {}).values():
+        if bot.get(GENERAL_PROFILE_KEY):
+            names.add(bot[GENERAL_PROFILE_KEY])
+        for guild in (bot.get("guilds") or {}).values():
+            if guild.get("state") in CONFIGURED and (guild.get("profiles") or {}).get("members"):
+                names.add(guild["profiles"]["members"])
+    return frozenset(names)
