@@ -95,7 +95,9 @@ When the two machines cannot reach each other, move the session as a single file
 
    This writes one handover file, `<title>-<date>-<time>.ctxh.tar`, into `~/hermes-handover` (setting `workspace_root`);
    the final message names it. The session is locked here, as in section 1. With `/handover export --keep` it stays
-   active here instead, and the file is marked as a copy.
+   active here instead, and the file is marked as a copy. The file is signed with this machine's handover key; on a
+   machine that was never paired, the first export creates that key (as `/handover identity rotate` does) and says
+   so. `--dry-run` creates no key.
 2. Copy the file to the other machine (USB stick, file share, …). It holds the conversation and the project files
    unencrypted, so keep it as safe as the project itself.
 3. On the other machine, in any chat:
