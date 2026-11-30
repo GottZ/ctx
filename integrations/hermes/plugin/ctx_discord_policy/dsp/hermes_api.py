@@ -1,0 +1,337 @@
+"""The plugin's only door into Hermes: public plugin surfaces and the published plugin API.
+
+Every Hermes import of the runtime lives here, inside a function, so (a) unit tests run without Hermes, (b)
+a missing or renamed name fails one call (``HermesUnavailable``) instead of the import of the plugin, and
+(c) the list of what the plugin touches is one file long. Imported names are on Hermes' published plugin
+API (``hermes_cli/data/plugin_api.json``): ``hermes_constants``, ``hermes_cli.config``, ``gateway.config``,
+``gateway.status``, ``gateway.session_context:get_session_env``, ``agent.secret_scope``. The one exception
+is the read-only capability probe :func:`route_fields` (see there).
+
+Nothing here assigns to a Hermes object, wraps a Hermes function or reads a private attribute.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import os
+import re
+import time
+from pathlib import Path
+from typing import Any, Iterator, Optional
+
+PLUGIN = "ctx_discord_policy"
+# Hermes' profile id rule (``hermes_constants`` / ``hermes_cli.profiles``), mirrored so the plugin can
+# compute a profile's home without the private profiles module. ``default`` is the root home.
+PROFILE_ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
+
+
+class HermesUnavailable(RuntimeError):
+    """A Hermes name the plugin needs is missing (another Hermes version) or failed."""
+
+
+class ConfigNotWritable(RuntimeError):
+    """The Hermes configuration may not or could not be written; nothing was changed."""
+
+
+# ── homes and profiles ───────────────────────────────────────────────────────────────────────────────
+
+def default_root() -> Path:
+    """The default profile's home (where the bot, the routes and the plugin's data live)."""
+    try:
+        from hermes_constants import get_default_hermes_root
+    except ImportError as exc:
+        raise HermesUnavailable(f"hermes_constants.get_default_hermes_root: {exc}") from exc
+    return Path(get_default_hermes_root())
+
+
+def current_home() -> Path:
+    try:
+        from hermes_constants import get_hermes_home
+    except ImportError as exc:
+        raise HermesUnavailable(f"hermes_constants.get_hermes_home: {exc}") from exc
+    return Path(get_hermes_home())
+
+
+def valid_profile_name(name: Any) -> bool:
+    return isinstance(name, str) and bool(PROFILE_ID.fullmatch(name))
+
+
+def profile_home(name: str, root: Optional[Path] = None) -> Path:
+    """Home of profile ``name`` (``default`` is the root itself)."""
+    if not valid_profile_name(name):
+        raise ValueError(f"not a Hermes profile name: {name!r}")
+    base = Path(root) if root is not None else default_root()
+    return base if name == "default" else base / "profiles" / name
+
+
+def profile_exists(name: str, root: Optional[Path] = None) -> bool:
+    """True when ``name`` is ``default`` or a live named profile (identity present, not deleted)."""
+    if name == "default":
+        return True
+    home = profile_home(name, root)
+    if not home.is_dir():
+        return False
+    try:
+        from hermes_constants import named_profile_is_live
+    except ImportError:
+        return (home / "config.yaml").is_file() or (home / "profile.yaml").is_file()
+    try:
+        return bool(named_profile_is_live(home))
+    except Exception:
+        return False
+
+
+def list_profiles(root: Optional[Path] = None) -> list[str]:
+    base = Path(root) if root is not None else default_root()
+    names = ["default"]
+    folder = base / "profiles"
+    if folder.is_dir():
+        for child in sorted(folder.iterdir()):
+            if child.is_dir() and valid_profile_name(child.name) and child.name != "default" \
+                    and profile_exists(child.name, base):
+                names.append(child.name)
+    return names
+
+
+def profile_name_for_home(home: Path) -> Optional[str]:
+    try:
+        from hermes_constants import profile_name_for_home as _name
+    except ImportError:
+        return None
+    try:
+        return _name(home)
+    except Exception:
+        return None
+
+
+@contextlib.contextmanager
+def home_override(home: os.PathLike | str) -> Iterator[None]:
+    """Run Hermes' config readers and writers for ``home`` (Hermes' own task-local override)."""
+    try:
+        from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+    except ImportError as exc:
+        raise HermesUnavailable(f"hermes_constants home override: {exc}") from exc
+    token = set_hermes_home_override(str(home))
+    try:
+        yield
+    finally:
+        reset_hermes_home_override(token)
+
+
+def plugin_data_dir(home: Optional[Path] = None) -> Path:
+    """``<home>/plugin-data/ctx_discord_policy`` (default home unless given), created with 0700."""
+    base = Path(home) if home is not None else default_root()
+    path = base / "plugin-data" / PLUGIN
+    path.mkdir(parents=True, exist_ok=True)
+    with contextlib.suppress(OSError):
+        path.chmod(0o700)
+    return path
+
+
+# ── configuration ────────────────────────────────────────────────────────────────────────────────────
+
+def config_path(home: os.PathLike | str) -> Path:
+    return Path(home) / "config.yaml"
+
+
+def managed_system() -> Optional[str]:
+    """Name of the package manager that owns this Hermes, or None (configuration writable)."""
+    try:
+        from hermes_cli import config as hc
+    except ImportError as exc:
+        raise HermesUnavailable(f"hermes_cli.config: {exc}") from exc
+    if not hc.is_managed():
+        return None
+    with contextlib.suppress(Exception):
+        from hermes_constants import get_managed_system
+        return str(get_managed_system() or "a package manager")
+    return "a package manager"
+
+
+def read_config_raw(home: os.PathLike | str) -> dict[str, Any]:
+    """``config.yaml`` of ``home`` exactly as written (comment-preserving document, no defaults); ``{}`` when
+    the file does not exist. Raises ``ConfigNotWritable`` when it exists but cannot be read or parsed."""
+    try:
+        from hermes_cli.config import require_readable_config_before_write
+    except ImportError as exc:
+        raise HermesUnavailable(f"hermes_cli.config.require_readable_config_before_write: {exc}") from exc
+    path = config_path(home)
+    try:
+        with home_override(home):
+            data = require_readable_config_before_write(path)
+    except HermesUnavailable:
+        raise
+    except Exception as exc:
+        raise ConfigNotWritable(f"{path}: {exc}") from exc
+    return data if isinstance(data, dict) else {}
+
+
+def write_config_raw(home: os.PathLike | str, document: dict[str, Any]) -> None:
+    """Replace ``config.yaml`` of ``home`` with ``document`` atomically, comments preserved (Hermes'
+    ``atomic_config_replace``: temp file + rename, refuses an unreadable target). ``document`` must be
+    the complete file as read by :func:`read_config_raw` with the plugin's changes applied."""
+    system = managed_system()
+    if system:
+        raise ConfigNotWritable(f"this Hermes is managed by {system}; its configuration is not written by "
+                                "plugins. Apply the change through the package manager's configuration.")
+    try:
+        from hermes_cli.config import atomic_config_replace
+    except ImportError as exc:
+        raise HermesUnavailable(f"hermes_cli.config.atomic_config_replace: {exc}") from exc
+    path = config_path(home)
+    try:
+        with home_override(home):
+            atomic_config_replace(path, document)
+    except Exception as exc:
+        raise ConfigNotWritable(f"{path}: {exc}") from exc
+    with contextlib.suppress(OSError):
+        path.chmod(0o600)
+
+
+def read_config_plain(home: os.PathLike | str) -> Optional[dict[str, Any]]:
+    """``config.yaml`` of ``home`` as plain data, or None when it is missing, unreadable or no mapping
+    (used by checks that must treat every such case as 'not configured')."""
+    path = config_path(home)
+    if not path.is_file():
+        return None
+    try:
+        data = read_config_raw(home)
+    except (ConfigNotWritable, HermesUnavailable):
+        return None
+    return to_plain(data) if isinstance(data, dict) else None
+
+
+def to_plain(value: Any) -> Any:
+    """Plain dict/list/scalar copy of a (ruamel) document."""
+    if isinstance(value, dict):
+        return {str(k): to_plain(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [to_plain(v) for v in value]
+    return value
+
+
+def env_value(home: os.PathLike | str, key: str) -> Optional[str]:
+    """``key`` as Hermes sees it for ``home`` (scoped environment, then that home's ``.env``)."""
+    try:
+        from hermes_cli.config import get_env_value
+    except ImportError as exc:
+        raise HermesUnavailable(f"hermes_cli.config.get_env_value: {exc}") from exc
+    with home_override(home):
+        value = get_env_value(key)
+    return None if value is None else str(value)
+
+
+def default_discord_keys() -> frozenset[str]:
+    """Keys Hermes documents for the ``discord:`` section (``DEFAULT_CONFIG``): a public capability probe."""
+    try:
+        from hermes_cli.config import DEFAULT_CONFIG
+    except ImportError:
+        return frozenset()
+    section = DEFAULT_CONFIG.get("discord") if isinstance(DEFAULT_CONFIG, dict) else None
+    return frozenset(section) if isinstance(section, dict) else frozenset()
+
+
+def project_root() -> Optional[Path]:
+    try:
+        from hermes_cli.config import get_project_root
+    except ImportError:
+        return None
+    try:
+        return Path(get_project_root())
+    except Exception:
+        return None
+
+
+def effective_gateway_config(home: os.PathLike | str) -> Any:
+    """Hermes' own ``GatewayConfig`` for ``home`` (``gateway.config.load_gateway_config``). For the CLI only:
+    the loader bridges configuration into the process environment, which the gateway process must not
+    get from a plugin."""
+    try:
+        from gateway.config import load_gateway_config
+    except ImportError as exc:
+        raise HermesUnavailable(f"gateway.config.load_gateway_config: {exc}") from exc
+    with home_override(home):
+        return load_gateway_config()
+
+
+# ── the running gateway ──────────────────────────────────────────────────────────────────────────────
+
+def live_gateway_pid(home: os.PathLike | str) -> Optional[int]:
+    """PID of the gateway that serves ``home`` (Hermes' verified liveness reader), or None."""
+    try:
+        from gateway.status import live_gateway_pid_for_home
+    except ImportError as exc:
+        raise HermesUnavailable(f"gateway.status.live_gateway_pid_for_home: {exc}") from exc
+    try:
+        pid = live_gateway_pid_for_home(Path(home))
+    except Exception:
+        return None
+    return int(pid) if pid else None
+
+
+def process_started_at(pid: int) -> Optional[float]:
+    """Wall-clock start time of process ``pid`` (psutil, a Hermes dependency), or None when unknown."""
+    try:
+        import psutil  # type: ignore
+    except ImportError:
+        return None
+    try:
+        return float(psutil.Process(int(pid)).create_time())
+    except Exception:
+        return None
+
+
+def now() -> float:
+    return time.time()
+
+
+# ── the running turn ─────────────────────────────────────────────────────────────────────────────────
+
+def session_env(name: str) -> str:
+    """One ``HERMES_SESSION_*`` value of the running turn (task-local; ``""`` when unbound)."""
+    try:
+        from gateway.session_context import get_session_env
+    except ImportError:
+        return ""
+    try:
+        return str(get_session_env(name, "") or "")
+    except Exception:
+        return ""
+
+
+def secret(name: str) -> Optional[str]:
+    """A credential of the current profile scope (``agent.secret_scope.get_secret``)."""
+    try:
+        from agent.secret_scope import get_secret
+    except ImportError:
+        return None
+    try:
+        value = get_secret(name)
+    except Exception:
+        return None
+    return str(value) if value else None
+
+
+# ── read-only capability probe (the documented exception to the public-API rule) ────────────────────
+
+def route_capabilities() -> tuple[frozenset[str], bool]:
+    """``(ProfileRoute field names, routes follow config.yaml)``. ``gateway.profile_routing`` is not on the
+    published plugin API; this reads the dataclass's field list and one module flag, nothing else, so the
+    plugin uses a route field (``history_backfill``, NousResearch/hermes-agent#155908 ask 1) and live route
+    reloading (ask 2, announced by ``ROUTES_FOLLOW_CONFIG = True`` in that module) as soon as Hermes has
+    them, without a version comparison. Any failure reads as 'neither'."""
+    try:
+        import dataclasses
+
+        from gateway import profile_routing
+        fields = frozenset(f.name for f in dataclasses.fields(profile_routing.ProfileRoute))
+        return fields, getattr(profile_routing, "ROUTES_FOLLOW_CONFIG", False) is True
+    except Exception:
+        return frozenset(), False
+
+
+def ships_file(*parts: str) -> bool:
+    """Whether the Hermes checkout ships the file ``parts`` (relative to its project root). A probe for a
+    behaviour that has no configuration key; nothing is imported."""
+    root = project_root()
+    return bool(root) and root.joinpath(*parts).is_file()

@@ -1,0 +1,311 @@
+"""Write the wanted configuration, in an order that never admits a member before their route is in force.
+
+Order of one :func:`apply`:
+
+1. member profiles (``platform_toolsets.discord``, ``gateway.strict``, ``gateway.trust_recent_files``): inert
+   until a route points there;
+2. the operators' profiles (``approvals.approvers: []``): only narrows who answers cards;
+3. the default profile: routes, ``multiplex_profiles``, admin lists, ``approvals.approvers``,
+   ``history_backfill``, excluded channels, and the admission entries (member roles, conversation channels) of
+   the servers whose members route is in force (:mod:`.liveness`) and whose member profile passes
+   :mod:`.restricted`. A server whose route is new waits for a gateway restart ("pending").
+
+Each file is read, changed in memory, written atomically by Hermes (``atomic_config_replace``) and read back;
+a file that does not read back as written stops the run with an error. Nothing is written when Hermes is
+package-managed. Removing a server takes its admission entries out in the same write that changes its routes,
+so members lose access at once (the role gate is live), while the routes that only narrow stay in force until
+the next restart.
+"""
+
+from __future__ import annotations
+
+import contextlib
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable, Optional
+
+from .. import hermes_api
+from ..store.file import _file_lock
+from . import ledger as ledger_mod
+from .desired import (Desired, FileWish, default_wish, is_own_route, member_wish, members_route_name, owner_wish,
+                      routes)
+from .liveness import GatewayStart, gateway_start, in_force
+from .reconcile import Change, own_routes, reconcile, verify
+from .restricted import ProfileCheck, bundled_platform_plugins, check as check_profile, check_config
+
+ENV_OVERRIDES = {
+    "DISCORD_ALLOWED_ROLES": "member roles written to config.yaml would be ignored",
+}
+BACKFILL_ENV = "DISCORD_HISTORY_BACKFILL"
+RESTART_KEYS = ("profile_routes", "multiplex_profiles", "discord.group_allow_admin_from",
+                "discord.allow_admin_from", "discord.history_backfill")
+
+
+class Refused(RuntimeError):
+    def __init__(self, problems: list[str]) -> None:
+        super().__init__("; ".join(problems))
+        self.problems = problems
+
+
+@dataclass
+class Report:
+    changes: list[Change] = field(default_factory=list)
+    problems: list[str] = field(default_factory=list)      # why something was not done
+    admitted: list[str] = field(default_factory=list)      # servers whose members are let in after this run
+    pending: dict[str, str] = field(default_factory=dict)  # server -> why its members are not let in yet
+    written: list[str] = field(default_factory=list)       # profiles whose config.yaml was written
+    restart_needed: bool = False
+    dry_run: bool = False
+    checks: dict[str, ProfileCheck] = field(default_factory=dict)
+
+    def lines(self) -> list[str]:
+        return [c.line() for c in self.changes]
+
+
+def _merge(wishes: list[FileWish]) -> dict[str, FileWish]:
+    out: dict[str, FileWish] = {}
+    for wish in wishes:
+        have = out.setdefault(wish.profile, FileWish(wish.profile))
+        for key, items in wish.lists.items():
+            have.lists.setdefault(key, set()).update(items)
+        have.scalars.update(wish.scalars)
+        if wish.routes is not None:
+            have.routes = wish.routes
+    return out
+
+
+def _truthy(value: Optional[str]) -> bool:
+    return str(value or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _foreign_route_problems(doc: Any, guild_id: str, checks: dict[str, ProfileCheck],
+                            check: Callable[[str], ProfileCheck]) -> list[str]:
+    """Foreign Discord routes of the default bot without ``user_id`` that could take a member of
+    ``guild_id`` somewhere other than a member profile (higher or equal specificity than the guild route)."""
+    from . import docpath
+
+    exists, raw = docpath.get(doc, docpath.locate(doc, "profile_routes"))
+    problems = []
+    for entry in (raw if exists and isinstance(raw, list) else []):
+        if is_own_route(entry) or not isinstance(entry, dict):
+            continue
+        if str(entry.get("platform") or "") != "discord" or entry.get("enabled", True) is False:
+            continue
+        if str(entry.get("bot_profile") or "default") not in ("", "default") or entry.get("user_id") is not None:
+            continue
+        route_guild = entry.get("guild_id")
+        if route_guild is not None and str(route_guild) != guild_id:
+            continue
+        target = str(entry.get("profile") or "")
+        result = checks.get(target) or check(target)
+        checks[target] = result
+        if not result.ok:
+            problems.append(f"route {entry.get('name') or '(unnamed)'} sends Discord messages to profile {target!r}, "
+                            f"which is not a member profile ({'; '.join(result.problems)})")
+    return problems
+
+
+def apply(desired: Desired, *, root: Optional[Path] = None, dry_run: bool = False,
+          start: Optional[GatewayStart] = None, now: Optional[Callable[[], float]] = None,
+          check: Optional[Callable[[str], ProfileCheck]] = None) -> Report:
+    """Bring Hermes' configuration to ``desired``. ``check`` overrides the member-profile check of a profile
+    that is not prepared in this run (tests); a prepared profile is checked as it will be written."""
+    root = Path(root) if root is not None else hermes_api.default_root()
+    now = now or hermes_api.now
+    report = Report(dry_run=dry_run)
+    if not dry_run:
+        system = hermes_api.managed_system()
+        if system:
+            raise Refused([f"this Hermes is managed by {system}: the plugin writes no configuration here. "
+                           "Apply the entries `plan` shows through the package manager's configuration."])
+    conflicts = sorted(set(desired.member_profiles()) & set(desired.owner_profiles()))
+    if conflicts:
+        raise Refused([f"profile {name!r} is chosen both for members and for operators" for name in conflicts])
+    data_dir = hermes_api.plugin_data_dir(root)
+    lock = _file_lock(data_dir / ledger_mod.LOCKNAME) if not dry_run else contextlib.nullcontext()
+    with lock:
+        led = ledger_mod.load(data_dir)
+        work = ledger_mod.clone(led)
+        planned: list[tuple[str, Any, FileWish, list[Change]]] = []
+
+        # 1. member and operator profiles, prepared in memory; members' profiles checked as prepared
+        platform_plugins = bundled_platform_plugins()
+        checks: dict[str, ProfileCheck] = {}
+        member_wishes = _merge([member_wish(p) for p in desired.member_profiles()])
+        owner_wishes = _merge([owner_wish(p) for p in desired.owner_profiles() if p != "default"])
+        for profile, wish in [(p, member_wishes[p]) for p in sorted(member_wishes)] + \
+                             [(p, owner_wishes[p]) for p in sorted(owner_wishes)]:
+            is_member = profile in member_wishes
+            if not hermes_api.valid_profile_name(profile) or not hermes_api.profile_exists(profile, root):
+                report.problems.append(f"profile {profile!r} does not exist; nothing written there")
+                if is_member:
+                    checks[profile] = ProfileCheck(profile, ("the profile does not exist",))
+                continue
+            home = hermes_api.profile_home(profile, root)
+            path_exists = hermes_api.config_path(home).is_file()
+            try:
+                doc = hermes_api.read_config_raw(home)
+            except hermes_api.ConfigNotWritable as exc:
+                report.problems.append(f"profile {profile!r}: {exc}")
+                if is_member:
+                    checks[profile] = ProfileCheck(profile, (f"config.yaml cannot be read: {exc}",))
+                continue
+            changes = reconcile(doc, ledger_mod.file_entry(work, profile), wish)
+            if is_member:
+                prepared = hermes_api.to_plain(doc) if (path_exists or changes) else None
+                checks[profile] = check_config(profile, prepared, platform_plugins=platform_plugins)
+            if changes:
+                planned.append((profile, doc, wish, changes))
+                report.changes += changes
+        report.checks = checks
+
+        def check_of(name: str) -> ProfileCheck:
+            if name not in checks:
+                checks[name] = check(name) if check else check_profile(name, root)
+            return checks[name]
+
+        # 2. admission: which servers' members may be let in now
+        start = start if start is not None else gateway_start(root)
+        default_doc = hermes_api.read_config_raw(root)
+        env_roles = hermes_api.env_value(root, "DISCORD_ALLOWED_ROLES")
+        env_backfill = hermes_api.env_value(root, BACKFILL_ENV)
+        route_times = work.setdefault("routes", {})
+        previously_admitted = set(work.get("admitted") or [])
+        current_routes = {e.get("name"): e for e in own_routes(default_doc)}
+        wanted_routes = {e["name"]: e for e in routes(desired)}
+        admitted: set[str] = set()
+        for server in desired.servers:
+            if not server.wants_admission:
+                if server.state == "pending":
+                    report.pending[server.guild_id] = "waiting for an operator to finish the activation"
+                continue
+            why = []
+            member_check = check_of(server.member_profile)
+            if not member_check.ok:
+                why.append(f"member profile {server.member_profile!r}: " + "; ".join(member_check.problems))
+            if env_roles:
+                why.append("DISCORD_ALLOWED_ROLES is set in the environment: " + ENV_OVERRIDES["DISCORD_ALLOWED_ROLES"])
+            if _truthy(env_backfill) and not desired.caps.route_history_backfill:
+                why.append(f"{BACKFILL_ENV} is on in the environment: members' turns would get the channel's "
+                           "recent messages, also ones they cannot read")
+            why += _foreign_route_problems(default_doc, server.guild_id, checks, check_of)
+            if not server.member_roles:
+                why.append("no member role chosen")
+            if not why and server.guild_id not in previously_admitted:
+                name = members_route_name(server.guild_id)
+                record = route_times.get(name) or {}
+                if not (record.get("entry") == current_routes.get(name) == wanted_routes.get(name)):
+                    why.append("the server's route is new or changed and takes effect at the next gateway start; "
+                               "restart the gateway, then finish")
+                else:
+                    ok, reason = in_force(record.get("written_at"), start,
+                                          follows_config=desired.caps.routes_follow_config, now=now)
+                    if not ok:
+                        why.append(reason)
+            if why:
+                report.pending[server.guild_id] = "; ".join(why)
+            else:
+                admitted.add(server.guild_id)
+
+        # 3. the default profile; refuse a new or changed route into a profile that is not narrow
+        default = default_wish(desired, admitted)
+        refusals = []
+        for entry in default.routes or []:
+            target = entry["profile"]
+            if target == "default" or entry.get("user_id") or target in desired.owner_profiles():
+                continue
+            result = check_of(target)
+            if not result.ok and current_routes.get(entry["name"]) != entry:
+                refusals.append(f"route {entry['name']} would send members to profile {target!r}: "
+                                + "; ".join(result.problems))
+        if refusals:
+            raise Refused(refusals)
+        changes = reconcile(default_doc, ledger_mod.file_entry(work, "default"), default)
+        if changes:
+            planned.append(("default", default_doc, default, changes))
+            report.changes += changes
+        report.admitted = sorted(admitted)
+        report.restart_needed = any(c.key in RESTART_KEYS for c in report.changes)
+        if dry_run:
+            return report
+
+        # 4. intent: the ledger first (a route changed now counts as never written until it reads back)
+        changed_routes = _changed_routes(route_times, current_routes, default)
+        for name in changed_routes:
+            route_times[name] = {"written_at": None, "entry": _entry_of(default, name)}
+        wanted_names = {e["name"] for e in (default.routes or [])}
+        for name in list(route_times):
+            if name not in wanted_names:
+                route_times.pop(name, None)
+        if not wanted_names and current_routes:
+            work["routes_removed_at"] = None
+        work["admitted"] = sorted(admitted)
+        ledger_mod.prune(work)
+        ledger_mod.save(data_dir, work)
+
+        # 5. write in order (member profiles, operator profiles, default), read each back
+        for profile, doc, wish, _changes in planned:
+            home = hermes_api.profile_home(profile, root)
+            hermes_api.write_config_raw(home, doc)
+            problems = verify(hermes_api.read_config_raw(home), wish)
+            if problems:
+                raise Refused([f"{profile}: config.yaml does not read back as written: {'; '.join(problems)}"])
+            report.written.append(profile)
+        stamp = now()
+        for name in changed_routes:
+            route_times[name] = {"written_at": stamp, "entry": _entry_of(default, name)}
+        if "routes_removed_at" in work and work["routes_removed_at"] is None:
+            work["routes_removed_at"] = stamp
+        ledger_mod.save(data_dir, work)
+    return report
+
+
+def _entry_of(wish: FileWish, name: str) -> dict:
+    return next(dict(e) for e in wish.routes or [] if e["name"] == name)
+
+
+def _changed_routes(route_times: dict, current_routes: dict, default: FileWish) -> list[str]:
+    """The plugin's routes this run writes anew: content differs from the file or from the ledger, or the
+    ledger has no verified write time for it (counted as written now, so it waits for the next restart)."""
+    out = []
+    for entry in default.routes or []:
+        record = route_times.get(entry["name"]) or {}
+        if (current_routes.get(entry["name"]) != entry or record.get("entry") != entry
+                or record.get("written_at") is None):
+            out.append(entry["name"])
+    return out
+
+
+def release_profiles(*, root: Optional[Path] = None, start: Optional[GatewayStart] = None,
+                     now: Optional[Callable[[], float]] = None, dry_run: bool = False) -> Report:
+    """Give back what the plugin wrote into member and operator profiles. Only once the plugin has no route
+    in the configuration and the running gateway started after they were removed (none can be in force)."""
+    root = Path(root) if root is not None else hermes_api.default_root()
+    now = now or hermes_api.now
+    report = Report(dry_run=dry_run)
+    data_dir = hermes_api.plugin_data_dir(root)
+    with (_file_lock(data_dir / ledger_mod.LOCKNAME) if not dry_run else contextlib.nullcontext()):
+        work = ledger_mod.load(data_dir)
+        if own_routes(hermes_api.read_config_raw(root)):
+            raise Refused(["the plugin still has routes in config.yaml; deactivate every server first"])
+        removed = work.get("routes_removed_at")
+        start = start if start is not None else gateway_start(root)
+        if removed is not None or "routes_removed_at" in work:
+            ok, reason = in_force(removed, start, now=now)
+            if not ok and start.pid is not None:
+                raise Refused([f"routes of the plugin may still be in force in the running gateway: {reason}"])
+        for profile in sorted(p for p in work.get("files", {}) if p != "default"):
+            home = hermes_api.profile_home(profile, root)
+            if not hermes_api.profile_exists(profile, root):
+                work["files"].pop(profile, None)
+                continue
+            doc = hermes_api.read_config_raw(home)
+            changes = reconcile(doc, ledger_mod.file_entry(work, profile), FileWish(profile))
+            report.changes += changes
+            if changes and not dry_run:
+                hermes_api.write_config_raw(home, doc)
+                report.written.append(profile)
+        if not dry_run:
+            ledger_mod.prune(work)
+            ledger_mod.save(data_dir, work)
+    return report
