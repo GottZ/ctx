@@ -441,6 +441,18 @@ def test_red_without_the_configuration_a_role_member_runs_as_the_operator(hermes
     _toolsets, tools = turn_toolsets(w, event.source)
     assert "terminal" in tools
     assert w.runner._check_slash_access(event.source, "restart") is None
+    # and under Hermes' default approvers ["*"] a member answers the operator's clarify card
+    from gateway.approval_actor import clarify_refusal
+    from tools import clarify_gateway
+
+    operator = event_for(w, message(w, w.d.operator, w.d.channel, 117, "hello")).source
+    with _operator_turn_scope(w, operator):
+        clarify_gateway.register("contract-clarify-red", "contract-session-red", "which?", ["a", "b"])
+    try:
+        assert clarify_refusal("contract-clarify-red", MEMBER,
+                               extra=w.config.platforms[w.Platform.DISCORD].extra) is None
+    finally:
+        clarify_gateway.clear_session("contract-session-red")
 
 
 # ── where the plugin writes, read back by Hermes' loader ─────────────────────────────────────────────
