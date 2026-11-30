@@ -1,4 +1,7 @@
-"""S8: the rights table of /policy (DESIGN §4.2), complete per role x setting, and role resolution."""
+"""The rights table of /policy (4.0), complete per role x setting, and role resolution.
+
+The invariant of 4.0: every setting that changes Hermes' configuration is operator-only.
+"""
 
 from __future__ import annotations
 
@@ -12,18 +15,20 @@ ROLE_B = "900000000000000042"
 
 O, M = "operator", "manager"
 
-# DESIGN §4.2 written out independently of the code: who may use what.
+# Written out independently of the code: who may use what.
 EXPECTED = {
     "panel.open": {O, M},
     "guild.activate": {O},
+    "guild.pause": {O},                 # 3.x: managers too; 4.0: pausing changes Hermes' configuration
     "guild.unbind": {O},
     "guild.request": {M},
-    "guild.pause": {O, M},
-    "channels": {O, M},
+    "channels": {O},                    # 3.x: managers too; 4.0: free_response_channels / ignored_channels
+    "member_role": {O},
+    "profile": {O},
+    "general_profile": {O},
+    "config.apply": {O},
     "identity": {O, M},
     "guidance": {O, M},
-    "progress": {O, M},
-    "worklog": {O},
     "public_lanes": {O},
     "operator_lane": {O},
     "managers": {O},
@@ -31,11 +36,9 @@ EXPECTED = {
     "operators": set(),
     "status.full": {O},
     "status.summary": {O, M},
-    # S12/S13 (PROFILE-PER-GUILD §4.1, §B6)
-    "profile": {O},
-    "model": {O},
-    "model.pick": {O, M},
 }
+CONFIG = {"guild.activate", "guild.pause", "guild.unbind", "channels", "member_role", "profile", "general_profile",
+          "config.apply"}
 
 
 @pytest.fixture
@@ -71,6 +74,24 @@ def test_matrix(perms, key, role):
         assert str(exc.value)  # every refusal says why
 
 
+def test_every_setting_that_changes_hermes_configuration_is_operator_only(perms):
+    assert perms.CONFIG_SETTINGS == CONFIG
+    for key in CONFIG:
+        assert perms.SETTINGS[key].roles == frozenset({O}), key
+        for role in ("manager", "member", "host"):
+            with pytest.raises(perms.Refused):
+                perms.require_config(actor(perms, role), key)
+        perms.require_config(actor(perms, "operator"), key)
+    with pytest.raises(perms.Refused, match="not a configuration action"):
+        perms.require_config(actor(perms, "operator"), "identity")
+
+
+def test_config_paths_are_the_ones_hermes_configuration_carries(perms):
+    paths = {f for key in CONFIG for f in perms.SETTINGS[key].fields}
+    assert paths == {"conversation.ambient_channels", "conversation.excluded_channels", "admission.member_role",
+                     "profiles.members", "profiles.operators", "profiles.set_by", "profiles.set_at"}
+
+
 def test_every_schema_field_belongs_to_exactly_one_setting(perms, anchor):
     schema = anchor.mod("store.schema")
     for path in schema.field_paths():
@@ -81,10 +102,9 @@ def test_every_schema_field_belongs_to_exactly_one_setting(perms, anchor):
             assert len(owners) == 1, (path, owners)
 
 
-def test_operator_only_settings_are_exactly_the_locked_rows_of_the_design(perms):
+def test_operator_only_settings_are_exactly_the_locked_rows(perms):
     locked = {k for k, roles in EXPECTED.items() if roles == {O}}
-    assert locked == {"guild.activate", "guild.unbind", "worklog", "public_lanes", "operator_lane", "managers",
-                      "templates", "status.full", "profile", "model"}
+    assert locked == CONFIG | {"public_lanes", "operator_lane", "managers", "templates", "status.full"}
     for key in locked:
         assert not perms.may(actor(perms, "manager"), key)
 
@@ -93,20 +113,19 @@ def test_no_setting_writes_the_operator_list_or_authority(perms):
     written = {f for s in perms.TABLE for f in s.fields}
     assert not {f for f in written if "operator" in f and f not in ("operator_lane.channel_hydration",
                                                                        "prompts.guild_in_operator_lane",
-                                                                       "models.operator")}  # model of operator turns
+                                                                       "profiles.operators")}
     assert perms.SETTINGS["operators"].roles == frozenset()
 
 
 def test_state_transitions_need_the_matching_setting(perms):
     t = perms.TRANSITIONS
-    assert t[("unbound", "active")] == "guild.activate"
+    assert t[("unbound", "pending")] == t[("pending", "active")] == "guild.activate"
     assert t[("active", "paused")] == t[("paused", "active")] == "guild.pause"
-    assert t[("active", "unbound")] == t[("paused", "unbound")] == "guild.unbind"
+    assert t[("pending", "unbound")] == t[("active", "unbound")] == t[("paused", "unbound")] == "guild.unbind"
     manager = actor(perms, "manager")
-    assert perms.may(manager, perms.transition_setting("active", "paused"))
-    assert perms.may(manager, perms.transition_setting("paused", "active"))
-    assert not perms.may(manager, perms.transition_setting("unbound", "active"))
-    assert not perms.may(manager, perms.transition_setting("active", "unbound"))
+    for pair in t:
+        assert not perms.may(manager, perms.transition_setting(*pair)), pair
+    assert perms.transition_setting("unbound", "active") is None             # activation is two steps
     assert perms.transition_setting("unbound", "paused") is None
 
 
@@ -153,29 +172,33 @@ def test_member_refusals_name_the_reason_and_the_next_step(perms, anchor):
     assert "Manage Server" in perms.refusal(plain, "panel.open") and "Next step" in perms.refusal(plain, "panel.open")
     role_mode = resolve(perms, anchor.home, ADMIN, manage=True, roles=[ROLE_B],
                         guild={"managers": {"mode": "role", "role_ids": [ROLE_A]}})
-    assert f"<@&{ROLE_A}>" in perms.refusal(role_mode, "progress")
+    assert f"<@&{ROLE_A}>" in perms.refusal(role_mode, "identity")
     closed = resolve(perms, anchor.home, ADMIN, manage=True, guild={"managers": {"mode": "operators_only"}})
-    assert "only the bot's operator" in perms.refusal(closed, "progress")
+    assert "only the bot's operator" in perms.refusal(closed, "identity")
 
 
 def test_manager_refusals_point_to_the_operator(perms):
     manager = actor(perms, "manager")
     assert "Ask the operator to activate" in perms.refusal(manager, "guild.activate")
-    for key in ("worklog", "public_lanes", "managers", "templates", "guild.unbind"):
+    for key in ("public_lanes", "managers", "templates", "guild.unbind", "guild.pause", "channels", "member_role",
+                "profile"):
         text = perms.refusal(manager, key)
         assert "Only the bot's operator" in text and "Next step" in text
+    for key in ("guild.pause", "channels", "member_role"):
+        refusal = perms.refusal(manager, key)
+        assert "Hermes'" in refusal and "configuration" in refusal
     assert "Hermes configuration" in perms.refusal(manager, "operators")
     assert "activate the policy directly" in perms.refusal(actor(perms, "operator"), "guild.request")
 
 
 def test_check_write_refuses_paths_outside_the_setting(perms):
     manager = actor(perms, "manager")
-    perms.check_write(manager, "progress", ["progress.grouping"])
+    perms.check_write(manager, "identity", ["identity.bot_name"])
     with pytest.raises(perms.Refused):
-        perms.check_write(manager, "progress", ["progress.grouping", "worklog.channel"])
+        perms.check_write(manager, "identity", ["identity.bot_name", "conversation.ambient_channels"])
     with pytest.raises(perms.Refused):
-        perms.check_write(manager, "worklog", ["worklog.channel"])
-    perms.check_write(actor(perms, "operator"), "worklog", ["worklog.channel"])
+        perms.check_write(manager, "channels", ["conversation.ambient_channels"])
+    perms.check_write(actor(perms, "operator"), "channels", ["conversation.ambient_channels"])
 
 
 def test_visible_settings_are_derived_from_the_table(perms):

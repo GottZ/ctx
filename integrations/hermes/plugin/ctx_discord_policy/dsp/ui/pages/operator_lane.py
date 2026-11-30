@@ -1,6 +1,11 @@
 """Operator turns: how the bot treats the operator's own messages in this server (operators only; setting
-``operator_lane``). Server guidance in operator turns is off by default (OPEN U3); switching it on needs
-a confirmation that shows the risk from ``perms.TABLE``.
+``operator_lane``). Saved in the policy file only.
+
+* message links (``operator_lane.channel_hydration``, default off): the operator's turn gets the text of a
+  message of this server the operator links. That text is other people's: it is framed as data, but it reaches a
+  turn that can use every tool;
+* server guidance in operator turns (``prompts.guild_in_operator_lane``, default off): switching it on needs a
+  confirmation that shows the risk from ``perms.TABLE``.
 """
 
 from __future__ import annotations
@@ -14,28 +19,28 @@ SETTING = "operator_lane"
 
 
 def _flags(guild: dict) -> tuple:
-    hydration = bool((guild.get("operator_lane") or {}).get("channel_hydration", True))
+    links = (guild.get("operator_lane") or {}).get("channel_hydration") is True
     guidance = (guild.get("prompts") or {}).get("guild_in_operator_lane") is True
-    return hydration, guidance
+    return links, guidance
 
 
 def summary(guild: dict, ctx: Ctx) -> str:
-    hydration, guidance = _flags(guild)
-    return f"channel context {onoff(hydration)} · server guidance {onoff(guidance)}"
+    links, guidance = _flags(guild)
+    return f"message links {onoff(links)} · server guidance {onoff(guidance)}"
 
 
 def page(ctx: Ctx) -> Page:
-    hydration, guidance = _flags(ctx.guild or {})
+    links, guidance = _flags(ctx.guild or {})
     fields = [
-        ("Channel context", f"{onoff(hydration)} — the bot reads the messages around the operator's message in "
-                            "this channel"),
-        ("Server guidance in operator turns", f"{onoff(guidance)} — " + (
-            "the server's guidance (tone, names, language) also shapes the operator's turns" if guidance else
-            "the operator's turns use the bot's own defaults, not the server's guidance")),
-        ("Why off by default", perms.SETTINGS[SETTING].note + " Operator turns can use every tool."),
+        ("Message links in my turns", f"{onoff(links)} — the bot reads a message of this server you link. Linked "
+                                      "messages are other people's text: the bot gets them as data, in a turn that "
+                                      "can use every tool."),
+        ("Server guidance in my turns", f"{onoff(guidance)} — " + (
+            "the server's guidance (tone, names, language) also shapes your turns" if guidance else
+            "your turns use the bot's own defaults, not the server's guidance")),
+        ("Why both are off by default", perms.SETTINGS[SETTING].note),
     ]
-    controls = [Control(SETTING, "ol_hydration", f"Channel context: {onoff(hydration)}", arg=onoff(not hydration),
-                        mutates=True)]
+    controls = [Control(SETTING, "ol_links", f"Message links: {onoff(links)}", arg=onoff(not links), mutates=True)]
     if guidance:
         controls.append(Control(SETTING, "ol_guidance", "Server guidance in my turns: on", arg="off", mutates=True))
     else:
@@ -54,11 +59,11 @@ def confirm_page(ctx: Ctx) -> Page:
     ], tone="paused")
 
 
-@action("ol_hydration", SETTING, mutates=True, page=KEY)
-async def _hydration(ctx: Ctx) -> None:
+@action("ol_links", SETTING, mutates=True, page=KEY)
+async def _links(ctx: Ctx) -> None:
     value = ctx.ref.arg == "on"
     if await ctx.write(SETTING, {"operator_lane.channel_hydration": value}, expected_rev=ctx.ref.rev, page=KEY):
-        await ctx.show_page(KEY, notice=f"✅ Channel context: {onoff(value)}.")
+        await ctx.show_page(KEY, notice=f"✅ Message links in your turns: {onoff(value)}.")
 
 
 @action("ol_guidance_ask", SETTING, mutates=True, page=KEY)
@@ -73,4 +78,4 @@ async def _guidance(ctx: Ctx) -> None:
         await ctx.show_page(KEY, notice=f"✅ Server guidance in operator turns: {onoff(value)}.")
 
 
-register_panel(Panel(KEY, "Operator turns", SETTING, 75, page, summary=summary))
+register_panel(Panel(KEY, "Operator turns", SETTING, 70, page, summary=summary))

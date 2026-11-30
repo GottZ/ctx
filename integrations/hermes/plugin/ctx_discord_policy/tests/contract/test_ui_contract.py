@@ -1,11 +1,13 @@
-"""S8 contract: where the /policy interface meets Hermes, executed against real Hermes source per ref.
+"""Contract: where the /policy interface meets Hermes, executed against real Hermes source per ref.
 
-1. The platform-handler factory is called as ``factory(native, adapter)`` (``_wire_plugin_handlers``).
-2. The discord.py Hermes ships offers the full interface strategy (K6 probe on a real ``commands.Bot``).
+1. The platform-handler factory is called as ``factory(native, adapter)`` (``_wire_plugin_handlers``), once
+   per native client; the plugin's own factory (``dsp.register.platform_handler``) installs /policy on the
+   ``commands.Bot`` Hermes hands it, and wiring it twice leaves one binding.
+2. The discord.py Hermes ships offers the full interface strategy (probe on a real ``commands.Bot``).
 3. Hermes' own slash-command sync works on global commands only: the guild command ``/policy`` changes
-   neither its fingerprint nor what its ``safe`` sync creates or deletes (DESIGN §12, OPEN L1). The sync runs
-   on a logged-in client, as in the gateway, against a local stand-in for Discord's REST API.
-4. S9: the control kinds of the settings panels (selects with emojis, channel and role selects with
+   neither its fingerprint nor what its ``safe`` sync creates or deletes. The sync runs on a logged-in client,
+   as in the gateway, against a local stand-in for Discord's REST API.
+4. The control kinds of the settings panels (a select with descriptions, channel and role selects with
    preselected ids, disabled buttons on fixed rows) and the upload form (file field and checkbox in labels)
    build with the discord.py Hermes ships.
 """
@@ -50,6 +52,46 @@ def test_platform_handler_factory_receives_native_and_adapter(hermes, monkeypatc
     hermes.write_report("ui-factory", {"factory_args": ["native", "adapter"], "idempotent": True})
 
 
+def test_the_plugins_factory_installs_policy_on_the_bot_hermes_wires(hermes, anchor, monkeypatch):
+    base = importlib.import_module("gateway.platforms.base")
+    plugins = importlib.import_module("hermes_cli.plugins")
+    try:
+        importlib.import_module("dsp.discord_side.listener")
+    except ImportError:
+        # The message listener is another layer's module; where it is not there yet, a stub stands in (it is not
+        # what this test checks).
+        import sys
+
+        package = types.ModuleType("dsp.discord_side")
+        package.__path__ = []
+        listener = types.ModuleType("dsp.discord_side.listener")
+        listener.install = lambda native, bot_id, root: None
+        package.listener = listener
+        monkeypatch.setitem(sys.modules, "dsp.discord_side", package)
+        monkeypatch.setitem(sys.modules, "dsp.discord_side.listener", listener)
+    register, items = anchor.mod("register"), anchor.mod("ui.items")
+    instance = anchor.mod("instance").Instance(plugin_id="ctx_discord_policy", profile="default", home=anchor.home,
+                                               root=anchor.home)
+    factory = register.platform_handler(instance)
+    discord, bot = _bot()
+
+    def adapter_for():
+        return types.SimpleNamespace(platform=types.SimpleNamespace(value="discord"), name="discord",
+                                     _plugin_handler_native=None, _plugin_handlers_wired=None)
+
+    manager = types.SimpleNamespace(get_platform_handler_factories=lambda platform: [(factory, "ctx_discord_policy")])
+    monkeypatch.setattr(plugins, "get_plugin_manager", lambda: manager)
+    base.BasePlatformAdapter._wire_plugin_handlers(adapter_for(), bot)
+    first = items.binding_for(bot)
+    assert first is not None and first.bot_id == BOT and first.root == anchor.home
+    assert anchor.mod("manage").known_bot(anchor.home) == BOT
+    base.BasePlatformAdapter._wire_plugin_handlers(adapter_for(), bot)    # a fresh adapter wires again
+    second = items.binding_for(bot)
+    assert second is not first
+    assert all(len(bot.extra_events.get(name, [])) == 1 for name in ("on_ready", "on_guild_join", "on_guild_remove"))
+    hermes.write_report("ui-plugin-factory", {"installed": True, "rewired_bindings": 1})
+
+
 def _bot(**options):
     discord = importlib.import_module("discord")
     from discord.ext import commands
@@ -61,7 +103,7 @@ def _bot(**options):
 def test_shipped_discord_py_supports_the_full_interface(hermes, anchor):
     discord, bot = _bot()
     caps = anchor.mod("ui.commands").probe(discord, bot)
-    hermes.write_report("ui-k6", {"discord_py": discord.__version__, "mode": caps.mode, "reason": caps.reason})
+    hermes.write_report("ui-probe", {"discord_py": discord.__version__, "mode": caps.mode, "reason": caps.reason})
     assert caps.mode == "full", caps.reason
 
 
@@ -182,8 +224,7 @@ def test_hermes_command_sync_ignores_the_guild_command(hermes, anchor, monkeypat
                                     raising=False)
                 before = adapter._desired_command_sync_fingerprint()
 
-                binding = anchor.mod("ui.commands").install(bot, adapter, bot_id=BOT, owner_home=anchor.home,
-                                                            schedule=False)
+                binding = anchor.mod("ui.commands").install(bot, BOT, anchor.home, schedule=False)
                 assert binding is not None
                 binding.ensure_command(GUILD)
                 assert bot.tree.get_command("policy", guild=discord.Object(GUILD)) is not None
@@ -210,21 +251,21 @@ def test_shipped_discord_py_builds_the_settings_controls(hermes, anchor):
     panels, modals = anchor.mod("ui.panels"), anchor.mod("ui.modals")
     ctx = types.SimpleNamespace(discord=discord, guild_id=str(GUILD), rev=3,
                                 binding=types.SimpleNamespace(persistent=False))
-    emoji = discord.PartialEmoji(name="example", id=880000000000000001)
     view = discord.ui.View(timeout=None)
     for control in (
-        panels.Control("identity", "id_emoji", kind="select", row=0,
-                       options=(("example", "880000000000000001", None, True, emoji),)),
+        panels.Control("guild.activate", "act_prof", kind="select", arg="0123456789", row=0,
+                       options=(("members", "members", "passes the member-profile check", True),
+                                ("fresh", "fresh", "3 findings: " + "x" * 120, False))),
         panels.Control("channels", "ch_set", kind="channel_select", arg="ambient", min_values=0, max_values=25,
                        defaults=("444444444444444445",)),
-        panels.Control("managers", "mg_roles", kind="role_select", min_values=0, max_values=25,
-                       defaults=("777777777777777771",)),
-        panels.Control("guidance", "gd_download", "Download", disabled=True, row=3),
+        panels.Control("member_role", "rl_set", kind="role_select", defaults=("777777777777777771",)),
+        panels.Control("member_role", "rl_all", "@everyone", disabled=True, row=3),
     ):
         view.add_item(panels._item(ctx, control))
     rows = [row["components"][0] for row in view.to_components()]
     select, channels, roles, button = rows
-    assert str(select["options"][0]["emoji"]["id"]) == "880000000000000001" and select["options"][0]["default"]
+    assert select["options"][0]["default"] and select["options"][0]["description"] == "passes the member-profile check"
+    assert len(select["options"][1]["description"]) == 100
     assert channels["type"] == 8
     assert [(str(v["id"]), v["type"]) for v in channels["default_values"]] == [("444444444444444445", "channel")]
     assert {discord.ChannelType(t).name for t in channels["channel_types"]} == {"text", "news", "forum"}
