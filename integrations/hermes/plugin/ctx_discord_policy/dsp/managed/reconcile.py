@@ -68,13 +68,24 @@ def _lists(doc: Any, entry: dict, wish: FileWish, changes: list[Change]) -> None
     records = entry.setdefault("lists", {})
     for key in sorted(set(wish.lists) | set(records)):
         record = records.get(key) or {}
-        path = _record_path(record, doc, key)
+        conflict = None
+        try:
+            path = _record_path(record, doc, key)
+        except docpath.Conflict as exc:
+            # The key is set in two places now. Taking the plugin's own entries out stays possible where the
+            # plugin put them (pausing or deactivating must always work); adding is refused below.
+            recorded = tuple(record.get("path") or ())
+            if not recorded or not docpath.get(doc, recorded)[0]:
+                raise
+            path, conflict = recorded, exc
         exists, raw = docpath.get(doc, path)
         current, _form = docpath.read_list(raw if exists else None)
         ours = set(record.get("added") or ())
         want = set(wish.lists.get(key, set()))
         remove = (ours - want) & set(current)
         add = want - set(current)
+        if conflict is not None and add:
+            raise conflict
         new = docpath.merged(current, remove, add)
         created = [tuple(p) for p in record.get("created") or ()]
         key_created = bool(record.get("key_created"))
@@ -203,15 +214,34 @@ def verify(doc: Any, wish: FileWish, admitted_lists: Optional[set[str]] = None) 
     """Problems when ``doc`` (re-read after the write) does not hold what ``wish`` asked for."""
     problems: list[str] = []
     for key, want in wish.lists.items():
-        exists, raw = docpath.get(doc, docpath.locate(doc, key))
-        have = set(docpath.read_list(raw if exists else None)[0])
+        have = _list_everywhere(doc, key)
         missing = want - have
         if missing:
             problems.append(f"{key} lacks {', '.join(sorted(missing))}")
     for key, value in wish.scalars.items():
-        exists, current = docpath.get(doc, docpath.locate(doc, key))
+        exists, current = docpath.get(doc, _scalar_path(doc, key))
         if not exists or not docpath.same_value(current, value):
             problems.append(f"{key} is {docpath.plain(current) if exists else '(absent)'!r}, not {value!r}")
     if wish.routes is not None and own_routes(doc) != [dict(e) for e in wish.routes]:
         problems.append("profile_routes do not hold the plugin's routes")
     return problems
+
+
+def _list_everywhere(doc: Any, key: str) -> set[str]:
+    """Entries of a list key in every place Hermes reads it from (a conflict is reported where it is written)."""
+    if key.startswith(docpath.DISCORD_PREFIX):
+        paths = docpath.discord_places(doc, key[len(docpath.DISCORD_PREFIX):]) or [docpath.locate(doc, key)]
+    else:
+        paths = [docpath.locate(doc, key)]
+    out: set[str] = set()
+    for path in paths:
+        exists, raw = docpath.get(doc, path)
+        out |= set(docpath.read_list(raw if exists else None)[0])
+    return out
+
+
+def _scalar_path(doc: Any, key: str) -> tuple[str, ...]:
+    try:
+        return docpath.locate(doc, key)
+    except docpath.Conflict:
+        return docpath.discord_places(doc, key[len(docpath.DISCORD_PREFIX):])[0]

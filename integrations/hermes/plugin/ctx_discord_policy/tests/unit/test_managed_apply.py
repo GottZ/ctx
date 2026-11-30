@@ -462,3 +462,16 @@ def test_commands_the_operator_opened_to_everyone_are_named(world):
     world.write("default", cfg)
     report = run(world, desired(server()))
     assert any("group_user_allowed_commands" in n and "reset" in n for n in report.notes)
+
+
+def test_a_conflict_that_appears_later_never_blocks_taking_members_out(world):
+    run(world, desired(server()))
+    world.restart()
+    run(world, desired(server()))
+    cfg = world.read("default")
+    cfg["platforms"] = {"discord": {"extra": {"allowed_roles": ["777"]}}}     # a second place, by hand
+    world.write("default", cfg)
+    with pytest.raises(Refused, match="2 places"):
+        run(world, desired(server(member_roles=(ROLE, "300000000000000003"))))   # adding: refused
+    run(world, desired(server(state="paused")))                               # taking out: still works
+    assert ROLE not in world.read("default")["discord"]["allowed_roles"]
