@@ -143,6 +143,72 @@ def test_readme_says_what_host_isolation_leaves():
     assert "does not run at all" not in " ".join((ROOT / "README.md").read_text(encoding="utf-8").split())
 
 
+def _runtime_sources() -> str:
+    return "\n".join(p.read_text(encoding="utf-8") for p in sorted((ROOT / "dsp").rglob("*.py")))
+
+
+def test_readme_discloses_the_runtime_wraps_and_where_they_act():
+    """Every Hermes class the contract suite strips wrappers from (tests/contract/conftest.py) is named, and
+    the disclosure says the wraps act process-wide and stay until the gateway process ends."""
+    section = " ".join(_readme_section("Safety in short").split())
+    conftest = (ROOT / "tests" / "contract" / "conftest.py").read_text(encoding="utf-8")
+    classes = set(re.findall(r'\("(?:gateway|plugins)\.[\w.]+", "(\w+)"', conftest))
+    assert classes == {"GatewayRunner", "DiscordAdapter", "TurnRunner"}, classes
+    named = {"GatewayRunner": "`GatewayRunner`", "TurnRunner": "`TurnRunner`",
+             "DiscordAdapter": "Hermes' Discord adapter class"}
+    assert all(named[c] in section for c in classes), classes
+    assert "every Discord adapter and gateway runner in the process" in section
+    assert "stay until the gateway process ends" in section
+    assert "only disarms that profile" in section          # bootstrap.register's on_unload: _disarm, no unwrap
+    assert "adds one of its own" in section and "listeners to the bot's discord.py client" in section
+    for path in ("Discord direct messages", "Hermes' API server", "cron jobs", "the TUI or Hermes Desktop"):
+        assert path in section, path
+
+
+def test_readme_names_every_credential_accessor_the_code_calls():
+    """The Hermes calls below hand the plugin a credential or tell it about one. Each is named in the
+    disclosure, and each is still called: a call the code drops fails here, so the list stays in step with it
+    (a new call has to be added by hand)."""
+    section = " ".join(_readme_section("Safety in short").split())
+    sources = _runtime_sources()
+    accessors = {"read_credential_pool": "`hermes_cli.auth.read_credential_pool(provider)`",
+                 "get_auth_status": "`get_auth_status(provider)`",
+                 "get_secret": '`agent.secret_scope.get_secret("DISCORD_BOT_TOKEN")`',
+                 "current_secret_scope": "`current_secret_scope()`",
+                 "_resolve_runtime_agent_kwargs_for_provider": "API key included",
+                 "get_model_context_length": "context-window lookup may use the key"}
+    called = {name for name in accessors if re.search(rf"\b{name}\(", sources)}
+    assert called == set(accessors), called
+    for name in called:
+        assert accessors[name] in section, name
+
+
+def test_readme_discloses_cost_memory_member_text_and_approvers():
+    section = " ".join(_readme_section("Safety in short").split())
+    assert "on your provider and your bill" in section and "no rate limit of its own" in section
+    assert "that profile's memory" in section and "a memory provider of the profile may store" in section
+    for source in ("history backfill", "linked messages and mentioned channels", "the message you reply to",
+                   "wake the bot on with a reaction"):
+        assert source in section, source
+    assert "`approvals.approvers`" in section and '`["*"]`' in section
+    assert "hermes config set approvals.approvers '[\"<your Discord user id>\"]'" in section
+
+
+def test_readme_says_members_of_a_conversation_channel_share_one_session():
+    """Members' ambient messages run under one identity per channel, messages that address the bot under the
+    author's own (dsp/policy/routes.py Route.session_user_id); the README must not promise one session per
+    member."""
+    routes = (ROOT / "dsp" / "policy" / "routes.py").read_text(encoding="utf-8")
+    assert 'return f"ambient:{channel_id}"' in routes
+    assert "ambient_user_id(self.channel_id) if self.mode == AMBIENT and self.lane == PUBLIC else self.author_id" \
+        in routes
+    text = " ".join((ROOT / "README.md").read_text(encoding="utf-8").split())
+    assert "One session per member" not in text
+    assert "that do not address the bot in one shared session per channel" in text
+    assert "a message that addresses it runs in the member's own session" in text
+    assert "Members' messages in a conversation channel that do not address the bot share one session" in text
+
+
 def test_readme_links_nothing_above_the_plugin_directory():
     """An installed copy is the plugin directory alone: a relative path out of it (the banner) leads nowhere
     there, and Hermes' install scanner reports it as a path traversal."""
