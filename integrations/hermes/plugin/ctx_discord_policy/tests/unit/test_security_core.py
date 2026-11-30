@@ -506,6 +506,51 @@ async def test_failed_registration_leaves_routes_powerless(anchor, monkeypatch):
         anchor.RUNTIME.route.reset(token)
 
 
+async def test_a_profile_whose_load_hermes_gave_up_on_admits_no_member(world, anchor, monkeypatch):
+    """register() returns instead of raising when Hermes confirmed none of its hook registrations (a load
+    Hermes gave up on). The class wraps the bound profile installed stay in place; a server routed to the
+    profile that is not armed gets no member turn, and the armed profile is untouched."""
+    routed = anchor.tmp / "routed-gave-up"
+    routed.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(routed))
+    ctx = FakeCtx("routed", abandoned=True)
+    anchor.entry.register(ctx)
+    monkeypatch.setenv("HERMES_HOME", str(world.owner))
+    key = anchor.mod("hermes").home_key(routed)
+    status = anchor.RUNTIME.status
+    assert not anchor.RUNTIME.armed.is_armed(key) and ctx.platform_handlers == []
+    assert status.get("A8[routed]").outcome.value == "off" and status.get("A8[default]").outcome.value == "armed"
+    assert all(status.get(name).outcome.value == "wrapped" for name in ("A5", "A6", "A7", "A10"))
+    world.target = routed
+    assert await world.deliver(message(user(MEMBER), mid=11601, mentions=mention())) is None
+    assert world.runner.turns == []
+    route = anchor.routes.Route(bot_id=APP_ID, guild_id=GUILD, channel_id=CHANNEL, message_id="11602",
+                                author_id=MEMBER, lane="public", target_home_key=key)
+    token = anchor.RUNTIME.route.set(route)
+    try:
+        assert not anchor.mod("policy.authority").authorizes(
+            SimpleNamespace(platform="discord", user_id=MEMBER, chat_id=CHANNEL, message_id="11602"))
+    finally:
+        anchor.RUNTIME.route.reset(token)
+    world.target = world.owner
+    assert isinstance(await world.deliver(message(user(MEMBER), mid=11603, mentions=mention())), dict)
+
+
+async def test_a_reload_hermes_gave_up_on_leaves_the_bound_profile_closed(world, anchor):
+    """The profile that bound the bot reloads: Hermes unloads the earlier load, and gives up on the new one.
+    register() returns; the wraps stay installed and no member of its servers gets a turn."""
+    assert isinstance(await world.deliver(message(user(MEMBER), mid=11701, mentions=mention())), dict)
+    turns = len(world.runner.turns)
+    world.ctx.run_unload()
+    anchor.entry.register(FakeCtx("default", abandoned=True))
+    status = anchor.RUNTIME.status
+    assert not anchor.RUNTIME.armed.is_armed(anchor.mod("hermes").home_key(world.owner))
+    assert status.get("A8[default]").outcome.value == "off"
+    assert all(status.get(name).outcome.value == "wrapped" for name in ("A5", "A6", "A7", "A10"))
+    assert await world.deliver(message(user(MEMBER), mid=11702, mentions=mention())) is None
+    assert len(world.runner.turns) == turns
+
+
 async def test_public_members_cannot_run_gateway_commands(world):
     """`@bot /restart` from a member is typed as a gateway command by Hermes and would bypass every tool
     hook; public routes carrying a command are dropped, operator commands pass."""
