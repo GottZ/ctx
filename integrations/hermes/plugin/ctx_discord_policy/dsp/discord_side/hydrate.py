@@ -480,8 +480,8 @@ def history_readable(client: Any, message: Any, turn: Turn, guild_config: Any) -
 
 def defuse(text: str) -> str:
     """``@everyone``/``@here`` and user, role and channel pings can no longer ping."""
-    text = _MASS_MENTION.sub("@​\\1", text)
-    return _ENTITY_MENTION.sub(lambda m: f"<{m.group(1)}​{m.group(2)}>", text)
+    text = _MASS_MENTION.sub("@\u200b\\1", text)
+    return _ENTITY_MENTION.sub(lambda m: f"<{m.group(1)}\u200b{m.group(2)}>", text)
 
 
 def quoted(text: Any, limit: int) -> list[str]:
