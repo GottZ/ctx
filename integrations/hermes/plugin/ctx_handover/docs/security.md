@@ -110,8 +110,8 @@ and a folder the same peer delivered into here before (a later handover from tha
 over uncommitted local work except an unchanged copy this plugin handed away earlier, and the session's cache files
 under HERMES_HOME; on the source — ends, archives, hides and renames the handed-over session, pauses its
 goal/heartbeat/loop and blocks new turns on it (each blocked message leaves a placeholder that `/handover reclaim`
-rewinds; reclaim restores everything else too); `.env` gets `CTX_HANDOVER_IDENTITY_KEY` (at the first pairing or the
-first export, or with `/handover identity rotate`), the peer token/password you
+rewinds; reclaim restores everything else too); `.env` gets `CTX_HANDOVER_IDENTITY_KEY` (at the first pairing or,
+since 0.1.5, the first export that is not a dry run, or with `/handover identity rotate`), the peer token/password you
 enter in the plugin settings form and, at each pairing, a copy of that credential and of the proxy header values for
 that peer alone (`CTX_HANDOVER_PEER_TOKEN_<peer id>`, `CTX_HANDOVER_PEER_PASSWORD_<peer id>`,
 `CTX_HANDOVER_PEER_HEADER<n>_<peer id>`, through Hermes' own `.env` writer and read back; `/handover peers remove`
