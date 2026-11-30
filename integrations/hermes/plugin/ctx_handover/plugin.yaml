@@ -135,7 +135,7 @@ config_schema:
     choices: [auto, side_question, llm, "off"]
     default: auto
     label: Ask a model what else the work needs (files, tools)
-    description: "auto = one side question to the session's own model when you allowed that, else your main model with up to 60,000 characters of the conversation, secrets blanked out; side_question or llm = only that way; off = a scan of the files only. You pay for the model calls."
+    description: "auto = one side question to the session's own model when you allowed that, and your main model with up to 60,000 characters of the conversation, secrets blanked out, when there is no side question or its answer is missing or does not parse; side_question or llm = only that way; off = a scan of the files only. You pay for the model calls."
   refine_timeout_s:
     type: int
     default: 45

@@ -153,7 +153,10 @@ All commands and options: `/handover help`, and [Use](docs/usage.md).
 - **The stored sign-in opens the server's whole dashboard**, not only this plugin. A reverse proxy that passes only
   `/api/plugins/ctx_handover/` limits that. If you lose the laptop, run `/handover peers revoke laptop` on the server
   and change the dashboard token.
-- **Your AI model is asked once per handover** which files the work needs. Setting `refine` to `off` stops it.
+- **Your AI model is asked which files the work needs**: a side question to the session's own model where you
+  allowed that, and your main model where that is not possible or its answer is missing, fails, times out or does not
+  parse as a valid reply (a valid reply ends it, even an empty one) — one or two calls each time the plugin asks. For an
+  offer that has no stored answer, the plugin asks again when the offer is taken. Setting `refine` to `off` stops it.
 
 ### Disclosure
 
