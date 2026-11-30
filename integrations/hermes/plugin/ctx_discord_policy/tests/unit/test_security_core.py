@@ -306,6 +306,74 @@ async def test_admission_return_type_change_closes(world, anchor):
     cls._discord_message_admission.__wrapped__ = original
 
 
+def test_an_allowlist_hermes_replaces_during_admission_stays(world, anchor):
+    """Hermes 0.23.2+ re-reads its allowlist inside admission when config.yaml changed (a new set, built from
+    the edited file). That set stays; the member let in for this one call is in neither list afterwards."""
+    stock = type(world.adapter)._discord_message_admission.__wrapped__
+    edited = {"950000000000000777"}
+
+    def refreshing(self, msg, *, claim):
+        self._allowed_user_ids = set(edited)  # Hermes' _rederive_live_gates assigns a new set
+        return stock(self, msg, claim=claim)
+
+    wrapper = anchor.mod("adapt.interventions")._make_admission(refreshing)
+    before = world.adapter._allowed_user_ids
+    result = wrapper(world.adapter, message(user(MEMBER), mid=9301, mentions=mention()), claim=True)
+    assert world.adapter._allowed_user_ids == edited and world.adapter._allowed_user_ids is not before
+    assert MEMBER not in world.adapter._allowed_user_ids and MEMBER not in before
+    assert result == (False, False)  # judged against the edited list, which does not hold the member
+    # Without a re-read the call ends on the very list it started with.
+    current = world.adapter._allowed_user_ids
+    assert type(world.adapter)._discord_message_admission(
+        world.adapter, message(user(MEMBER), mid=9302, mentions=mention()), claim=True) == (True, False)
+    assert world.adapter._allowed_user_ids is current
+
+
+def test_an_allowlist_hermes_changes_in_place_during_admission_keeps_the_change(world, anchor):
+    """A pairing revoke runs ``intersection_update`` on the set the adapter holds, from another thread: inside
+    the admission call that is A5's set. The revoke reaches Hermes' set, also when it lands only after A5 has
+    put that set back (the revoking thread read the attribute during the call)."""
+    stock = type(world.adapter)._discord_message_admission.__wrapped__
+    revoked, kept = "950000000000000888", "950000000000000999"
+    world.adapter._allowed_user_ids = hermes_set = {revoked, kept}
+    held = []
+
+    def revoking(self, msg, *, claim):
+        current = self._allowed_user_ids
+        current.intersection_update(current - {revoked})  # gateway.pairing._sync_live_adapter_allowlist_remove
+        held.append(current)
+        return stock(self, msg, claim=claim)
+
+    wrapper = anchor.mod("adapt.interventions")._make_admission(revoking)
+    assert wrapper(world.adapter, message(user(MEMBER), mid=9311, mentions=mention()), claim=True) == (True, False)
+    assert held[0] is not hermes_set and MEMBER in held[0]  # the revoke landed on A5's set
+    assert hermes_set == {kept} and world.adapter._allowed_user_ids is hermes_set
+    # Late: the revoking thread got A5's set during the call and changes it after the call ended.
+    world.adapter._allowed_user_ids = hermes_set = {revoked, kept}
+    held.clear()
+
+    def reading(self, msg, *, claim):
+        held.append(self._allowed_user_ids)
+        return stock(self, msg, claim=claim)
+
+    wrapper = anchor.mod("adapt.interventions")._make_admission(reading)
+    assert wrapper(world.adapter, message(user(MEMBER), mid=9312, mentions=mention()), claim=True) == (True, False)
+    held[0].intersection_update(held[0] - {revoked})
+    assert hermes_set == {kept} and world.adapter._allowed_user_ids is hermes_set
+    assert MEMBER not in hermes_set
+    # Additions are never carried over, so the author cannot reach Hermes' set, not even after a removal.
+    held[0].discard(MEMBER)
+    held[0].add(MEMBER)
+    held[0] |= {MEMBER, "950000000000000777"}
+    held[0] ^= {MEMBER}
+    held[0] ^= {MEMBER}
+    assert hermes_set == {kept}
+    # Copies and set operations of A5's set are plain sets: nothing else carries changes over.
+    import copy
+
+    assert type(held[0].copy()) is set and type(held[0] | {"1"}) is set and type(copy.copy(held[0])) is set
+
+
 async def test_unverified_reply_is_checked_before_routing(world):
     async def fetch_own(mid):
         return SimpleNamespace(author=SimpleNamespace(id=int(BOT_USER)))
