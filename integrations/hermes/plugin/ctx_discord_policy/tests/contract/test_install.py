@@ -195,3 +195,30 @@ def test_every_command_in_the_readme_parses(hermes, anchor):
         except SystemExit as exc:
             failures.append(f"{command}: exit {exc.code}: {stderr.getvalue().strip()[-300:]}")
     assert not failures, "\n".join(failures)
+
+
+def test_every_hermes_name_the_plugin_imports_is_published_or_named_as_an_exception(hermes):
+    """``dsp/hermes_api.py`` is the plugin's only door into Hermes. Each Hermes name it imports is on this
+    Hermes' published plugin API (``hermes_cli/data/plugin_api.json``) or is one of the exceptions its module
+    docstring names (read-only, explained where used)."""
+    import ast
+    import json
+
+    import dsp.hermes_api as api_mod
+
+    published: set[str] = set()
+    for group in json.loads((hermes.src / "hermes_cli" / "data" / "plugin_api.json").read_text())["groups"]:
+        published.update(group["entries"])
+    source = Path(api_mod.__file__).read_text(encoding="utf-8")
+    unpublished = set()
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.ImportFrom) and node.module and node.module.split(".")[0] in (
+                "hermes_constants", "hermes_cli", "hermes_yaml", "gateway", "agent", "tools", "plugins"):
+            for alias in node.names:
+                if not {f"{node.module}:{alias.name}", node.module, f"{node.module}.{alias.name}"} & published:
+                    unpublished.add(f"{node.module}.{alias.name}")
+    hermes.write_report("unpublished-imports", {"names": sorted(unpublished)})
+    named = api_mod.__doc__ or ""
+    assert unpublished == {"hermes_cli.config_effective.load_user_config_effective",
+                           "hermes_cli.tools_config._get_platform_tools", "gateway.profile_routing"}
+    assert all(f"``{name}``" in named for name in unpublished)

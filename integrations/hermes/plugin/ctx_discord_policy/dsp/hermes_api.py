@@ -3,12 +3,15 @@
 Every Hermes import of the runtime lives here, inside a function, so (a) unit tests run without Hermes, (b)
 a missing or renamed name fails one call (``HermesUnavailable``) instead of the import of the plugin, and
 (c) the list of what the plugin touches is one file long. Imported names are on Hermes' published plugin
-API (``hermes_cli/data/plugin_api.json``): ``hermes_constants``, ``hermes_cli.config``, ``gateway.config``,
-``gateway.status``, ``gateway.session_context:get_session_env``, ``agent.secret_scope``,
-``hermes_cli.plugin_events`` (the settings page's change event). The one exception
-is the read-only capability probe :func:`route_fields` (see there).
+API (``hermes_cli/data/plugin_api.json``): ``hermes_constants``, ``hermes_cli.config``, ``hermes_yaml``,
+``gateway.config``, ``gateway.status``, ``gateway.session_context:get_session_env``, ``agent.secret_scope``,
+``hermes_cli.plugin_events`` (the settings page's change event); ``psutil`` is a library Hermes depends on,
+not Hermes. Three names are not on that API, each imported read-only where it is used and explained there:
+``hermes_cli.config_effective.load_user_config_effective`` and ``hermes_cli.tools_config._get_platform_tools``
+(:func:`effective_discord_toolsets`: what a member profile's turn really gets), and ``gateway.profile_routing``
+(:func:`route_capabilities`: which route fields Hermes knows).
 
-Nothing here assigns to a Hermes object, wraps a Hermes function or reads a private attribute.
+Nothing here assigns to a Hermes object, wraps a Hermes function or reads a private attribute of one.
 """
 
 from __future__ import annotations
@@ -389,7 +392,7 @@ def secret(name: str) -> Optional[str]:
     return str(value) if value else None
 
 
-# ── what Hermes will give a member turn (read-only; the second documented exception) ────────────────
+# ── what Hermes will give a member turn (read-only; not on the published API, see the module) ─────
 
 def effective_discord_toolsets(home: os.PathLike | str) -> Optional[frozenset[str]]:
     """The Discord toolsets Hermes resolves for a turn routed to ``home``: its effective user config (managed
@@ -428,7 +431,7 @@ def dotenv_has_value(home: os.PathLike | str, key: str) -> bool:
     return False
 
 
-# ── read-only capability probe (the documented exception to the public-API rule) ────────────────────
+# ── read-only capability probe (not on the published API, see the module) ──────────────────────────
 
 def route_capabilities() -> tuple[frozenset[str], bool]:
     """``(ProfileRoute field names, routes follow config.yaml)``. ``gateway.profile_routing`` is not on the
