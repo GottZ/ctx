@@ -248,7 +248,6 @@ def environment_for(found: directory.GuildDirectory) -> checks.Environment:
     known = found.known
     return checks.Environment(channels=found.channel_kinds() if known else None,
                               roles=found.role_ids() if known else None,
-                              emojis=found.emoji_ids() if known else None,
                               directory_source=found.label() if known else "")
 
 
@@ -386,7 +385,7 @@ def get_overview(req: WebRequest) -> WebResponse:
 def get_schema(req: WebRequest) -> WebResponse:
     return ok({"sections": catalog.sections(), "readonly": catalog.readonly(), "readonly_note": catalog.WHERE,
                "states": list(schema.STATES), "manager_modes": list(schema.MANAGER_MODES),
-               "placeholders": [p for p in prompts.PLACEHOLDERS if p != "worklog_channel"],
+               "placeholders": list(prompts.PLACEHOLDERS),
                "lanes": list(prompts.LANES), "modes": list(prompts.MODES), "templates": list(prompts.TEMPLATES),
                "limits": {"guidance_hard": schema.HARD_PROMPT_LIMIT,
                           "guidance_max": settings_io.prompt_cap(req.backend)}})

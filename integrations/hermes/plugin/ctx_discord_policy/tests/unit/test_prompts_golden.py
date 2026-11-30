@@ -164,8 +164,7 @@ def test_golden_metadata(a):
     }
     assert meta["operator_direct_guidance_on"].placeholders == {
         "bot_name": "Bolt", "server_name": "Example Guild", "channel_name": "general",
-        "channel": f"<#{CHANNEL_ID}>", "language": "English", "worklog_channel": "the work log channel",
-        "operator_label": "the host",
+        "channel": f"<#{CHANNEL_ID}>", "language": "English", "operator_label": "the host",
     }
     # operator turn without server guidance: the managers' bot name and language are not used either
     assert meta["operator_direct_guidance_off"].placeholders["bot_name"] == "Pixel"

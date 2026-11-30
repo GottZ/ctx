@@ -109,6 +109,7 @@ def bound(dash):
     ops.activate(store, BOT, GUILD, by=OP)
     ops.set_member_role(store, BOT, GUILD, ROLE, by=OP)
     ops.set_profiles(store, BOT, GUILD, members="members", by=OP)
+    ops.set_general_profile(store, BOT, "members", by=OP)     # as manage.activate does for the first server
     ops.update_fields(store, BOT, GUILD, {"conversation.ambient_channels": [CHANNEL]}, by=OP)
     yield store
     shutil.rmtree(data, ignore_errors=True)

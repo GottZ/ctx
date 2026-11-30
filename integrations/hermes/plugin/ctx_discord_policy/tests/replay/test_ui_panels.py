@@ -396,9 +396,9 @@ async def test_guidance_page_explains_itself(ui):
         assert {"Length", "What the bot does with it", "In the operator's turns", "Placeholders"} <= set(
             field_names(page))
         placeholders = field(page, "Placeholders")
-        for name in ("bot_name", "server_name", "channel_name", "channel", "language", "worklog_channel",
-                     "operator_label"):
+        for name in ("bot_name", "server_name", "channel_name", "channel", "language", "operator_label"):
             assert "{" + name + "}" in placeholders
+        assert "{worklog_channel}" not in placeholders                   # 4.0 has no worklog
         assert labels(page) == ["Edit…", "Upload file…", "Download", "History (0)", "Reset…", "Back"]
         opened = await click(h, page, custom_id(page, "gd_edit"), user=ADMIN_USER_ID, perms=MANAGE)
         parts = [row["component"] for row in opened[0].data["components"]]

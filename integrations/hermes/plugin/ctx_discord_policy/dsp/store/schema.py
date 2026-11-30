@@ -18,7 +18,6 @@ SCHEMA_VERSION = 2
 # active: members let in through the member role; paused: members out, routes kept.
 STATES = ("unbound", "pending", "active", "paused")
 MANAGER_MODES = ("discord_admins", "role", "operators_only")
-DEFAULT_GREETINGS = ("hey", "hi", "yo", "ok", "okay", "please")
 DEFAULT_LANGUAGE = "the language of the message"
 HARD_PROMPT_LIMIT = 20000          # absolute ceiling; the operator setting guild_prompt_max_chars caps lower
 PROMPT_HISTORY = 10

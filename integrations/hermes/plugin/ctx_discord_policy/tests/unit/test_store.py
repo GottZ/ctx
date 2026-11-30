@@ -145,6 +145,11 @@ def test_v1_document_migrates_to_v2_and_the_report_names_what_goes(store_mod):
                    "no longer quoted into operator turns"):
         assert needle in report, needle
     assert "knowledge lane" not in report and "per-server models" not in report    # defaults: nothing lost
+    assert "{worklog_channel}" not in report                       # the guidance does not use it
+    v1_guild["prompts"]["guild"] = "Long answers go to {worklog_channel}."
+    assert any("uses {worklog_channel}, which 4.0 no longer fills" in line
+               for line in store_mod.migrate.v1_report(v1))
+    v1_guild["prompts"]["guild"] = "Be nice."
     store_mod.path.parent.mkdir(parents=True)
     store_mod.path.write_text(json.dumps(v1))
     guild = store_mod.store.read().guild(BOT, GUILD)

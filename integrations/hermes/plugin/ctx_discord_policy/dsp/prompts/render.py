@@ -28,7 +28,7 @@ from pathlib import Path
 from typing import Any, Mapping, Optional
 
 PLACEHOLDERS: tuple[str, ...] = (
-    "bot_name", "server_name", "channel_name", "channel", "language", "worklog_channel", "operator_label",
+    "bot_name", "server_name", "channel_name", "channel", "language", "operator_label",
 )
 VALUE_LIMIT = 100
 # Tighter caps per placeholder; everything else uses VALUE_LIMIT.
@@ -41,7 +41,6 @@ FALLBACKS: dict[str, str] = {
     "channel_name": "this channel",
     "channel": "this channel",
     "language": "the language of the message",
-    "worklog_channel": "the work log channel",
     "operator_label": "the operator",
 }
 
@@ -167,7 +166,6 @@ def placeholder_values(
         "channel_name": channel_name,
         "channel": channel_mention(channel_id),
         "language": conversation.get("language"),
-        "worklog_channel": "",          # 3.x placeholder: 4.0 has no worklog; guidance that uses it still renders
         "operator_label": settings.get("operator_label"),
     }
     out: dict[str, str] = {}

@@ -46,7 +46,6 @@ PLACEHOLDER_HELP = {
     "channel_name": "the name of the channel the message is in",
     "channel": "a link to that channel",
     "language": "the reply language set under Identity",
-    "worklog_channel": "kept from 3.x for older texts; 4.0 has no worklog, it reads “the work log channel”",
     "operator_label": "how the bot refers to its operator",
 }
 WHAT_IT_DOES = ("The bot reads this text in every member's turn as guidance about tone, topics and the norms "

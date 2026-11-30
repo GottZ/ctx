@@ -187,9 +187,9 @@ def purge_checked(store: PolicyStore, bot_id: str, guild_id: str, *, by: str,
 
 def update_fields(store: PolicyStore, bot_id: str, guild_id: str, changes: dict[str, Any], *, by: str,
                   expected_rev: Optional[int] = None, prompt_cap: int = HARD_PROMPT_LIMIT) -> Snapshot:
-    """Set settings of a configured guild by dotted schema path (``{"progress.grouping": "rotate"}``).
+    """Set settings of a configured guild by dotted schema path (``{"identity.bot_name": "Pixel"}``).
 
-    Every path must be a settings leaf of schema v1 (never ``state``, ``rev`` or bookkeeping); the guild with
+    Every path must be a settings leaf of the schema (never ``state``, ``rev`` or bookkeeping); the guild with
     the changes applied is validated strictly before anything is written. One audit entry per changed path.
     """
     bot_id, guild_id = _require_ids(bot_id, guild_id)

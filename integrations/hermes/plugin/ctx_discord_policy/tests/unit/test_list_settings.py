@@ -3,7 +3,7 @@
 Hermes' settings form edits them as text (comma-separated), earlier versions and ``hermes config set``
 wrote YAML lists, a single ID set on the command line arrives as a number. Every reader goes through
 ``dsp.config``: ``operators`` fails closed (an entry that is no user ID counts for nobody, an unreadable
-value means no operator), ``locked_profiles`` never unlocks a profile on a doubtful value.
+value means no operator).
 """
 
 from __future__ import annotations

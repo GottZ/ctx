@@ -1,1 +1,1 @@
-"""Plugin state: schema v1, atomic locked file store, migrations, audit."""
+"""Plugin state: schema v2, atomic locked file store, migrations, audit."""

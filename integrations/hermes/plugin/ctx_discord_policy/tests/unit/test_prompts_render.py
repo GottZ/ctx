@@ -23,17 +23,21 @@ def values(r, **over):
 
 
 def test_whitelist_is_exactly_the_designed_set(r):
-    assert r.PLACEHOLDERS == ("bot_name", "server_name", "channel_name", "channel", "language",
-                              "worklog_channel", "operator_label")
+    assert r.PLACEHOLDERS == ("bot_name", "server_name", "channel_name", "channel", "language", "operator_label")
 
 
 def test_every_whitelisted_placeholder_is_substituted(r):
     template = " ".join("{" + name + "}" for name in r.PLACEHOLDERS)
     out = r.render(template, values(r, bot_name="Pixel", server_name="Example Guild", channel_name="general",
-                                    channel="<#42>", language="German", worklog_channel="<#43>",
-                                    operator_label="the host"))
-    assert out.text == "Pixel Example Guild general <#42> German <#43> the host"
+                                    channel="<#42>", language="German", operator_label="the host"))
+    assert out.text == "Pixel Example Guild general <#42> German the host"
     assert out.unknown == ()
+
+
+def test_the_3x_worklog_placeholder_is_kept_as_written_and_reported(r):
+    """4.0 has no worklog: ``{worklog_channel}`` is an unknown placeholder like any other."""
+    out = r.render("See {worklog_channel}.", r.placeholder_values({}, {}))
+    assert out.text == "See {worklog_channel}." and out.unknown == ("{worklog_channel}",)
 
 
 def test_only_whitelisted_names_are_substituted_even_if_the_caller_supplies_more(r):
@@ -197,7 +201,6 @@ def test_placeholder_values_are_sanitised_and_fall_back(r):
         "channel_name": "general",
         "channel": "<#111222333444555666>",
         "language": "Deutsch",
-        "worklog_channel": "the work log channel",     # 4.0 has no worklog: the placeholder's fallback
         "operator_label": "the host",
     }
     assert r.placeholder_values({}, {}) == r.FALLBACKS

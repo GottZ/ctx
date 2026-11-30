@@ -55,20 +55,6 @@ def test_platform_handler_factory_receives_native_and_adapter(hermes, monkeypatc
 def test_the_plugins_factory_installs_policy_on_the_bot_hermes_wires(hermes, anchor, monkeypatch):
     base = importlib.import_module("gateway.platforms.base")
     plugins = importlib.import_module("hermes_cli.plugins")
-    try:
-        importlib.import_module("dsp.discord_side.listener")
-    except ImportError:
-        # The message listener is another layer's module; where it is not there yet, a stub stands in (it is not
-        # what this test checks).
-        import sys
-
-        package = types.ModuleType("dsp.discord_side")
-        package.__path__ = []
-        listener = types.ModuleType("dsp.discord_side.listener")
-        listener.install = lambda native, bot_id, root: None
-        package.listener = listener
-        monkeypatch.setitem(sys.modules, "dsp.discord_side", package)
-        monkeypatch.setitem(sys.modules, "dsp.discord_side.listener", listener)
     register, items = anchor.mod("register"), anchor.mod("ui.items")
     instance = anchor.mod("instance").Instance(plugin_id="ctx_discord_policy", profile="default", home=anchor.home,
                                                root=anchor.home)
@@ -85,10 +71,22 @@ def test_the_plugins_factory_installs_policy_on_the_bot_hermes_wires(hermes, anc
     first = items.binding_for(bot)
     assert first is not None and first.bot_id == BOT and first.root == anchor.home
     assert anchor.mod("manage").known_bot(anchor.home) == BOT
+
+    def listeners():
+        return {name: list(found) for name, found in bot.extra_events.items() if found}
+
+    wired = listeners()
+    ui_listeners = [listener for listener, _name in first._listeners]
+    assert len(wired["on_message"]) == 1                                  # the message facts listener
+    for name in ("on_ready", "on_guild_join", "on_guild_remove"):        # /policy's and the server directory's
+        assert sum(1 for listener in wired[name] if listener in ui_listeners) == 1
     base.BasePlatformAdapter._wire_plugin_handlers(adapter_for(), bot)    # a fresh adapter wires again
     second = items.binding_for(bot)
     assert second is not first
-    assert all(len(bot.extra_events.get(name, [])) == 1 for name in ("on_ready", "on_guild_join", "on_guild_remove"))
+    # Every part replaces or keeps its own listeners: wiring again adds none and leaves none of the old binding.
+    assert {name: len(found) for name, found in listeners().items()} == {name: len(found)
+                                                                       for name, found in wired.items()}
+    assert not any(listener in ui_listeners for found in listeners().values() for listener in found)
     hermes.write_report("ui-plugin-factory", {"installed": True, "rewired_bindings": 1})
 
 

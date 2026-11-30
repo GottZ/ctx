@@ -59,9 +59,6 @@ class GuildDirectory:
     def role_ids(self) -> frozenset:
         return frozenset(str(r.get("id")) for r in self.roles if isinstance(r, dict))
 
-    def emoji_ids(self) -> frozenset:
-        return frozenset(str(e.get("id")) for e in self.emojis if isinstance(e, dict))
-
     def role_name(self, role_id: Any, guild_id: Any = None) -> Optional[str]:
         if role_id is not None and guild_id is not None and str(role_id) == str(guild_id):
             return "@everyone"

@@ -101,6 +101,9 @@ def v1_report(document: dict[str, Any]) -> list[str]:
                              "in force and an operator finishes")
             if ((guild.get("operator_lane") or {}).get("channel_hydration", True)) is not False:
                 lines.append(f"{where}: linked messages are no longer quoted into operator turns unless switched on")
+            if "{worklog_channel}" in str(((guild.get("prompts") or {}).get("guild")) or ""):
+                lines.append(f"{where}: its guidance uses {{worklog_channel}}, which 4.0 no longer fills; the text "
+                             "keeps it as written until a manager edits it")
     return lines
 
 
