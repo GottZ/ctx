@@ -33,13 +33,14 @@ def store_mod(anchor):
 def test_bind_creates_defaults_audits_hashes_and_is_private(store_mod):
     snap = store_mod.ops.bind(store_mod.store, BOT, GUILD, by="cli")
     guild = snap.guild(BOT, GUILD)
-    assert snap.state == "ok" and guild["state"] == "active" and guild["rev"] == 1
-    # Defaults after activation (OPEN L8)
+    assert snap.state == "ok" and guild["state"] == "pending" and guild["rev"] == 1
+    # Defaults after activation: no conversation channel, history lane on, no member role or profile chosen
     assert guild["conversation"]["ambient_channels"] == []
     assert guild["lanes"]["channel_history"] == {"enabled": True, "max_limit": 100}
-    assert guild["lanes"]["skills"] == [] and guild["lanes"]["knowledge"] == []
-    assert guild["worklog"]["channel"] is None
-    assert guild["prompts"]["guild_in_operator_lane"] is False  # OPEN U3 default off
+    assert guild["admission"] == {"member_role": None}
+    assert guild["profiles"] == {"members": None, "operators": None, "set_by": None, "set_at": None}
+    assert guild["prompts"]["guild_in_operator_lane"] is False
+    assert guild["operator_lane"]["channel_hydration"] is False   # linked content in operator turns: opt-in
     audit = snap.data["audit"]
     assert {a["field"] for a in audit} == {"created", "state"}
     assert all(len(a["old_sha256"]) == 64 and "old" not in a for a in audit)
@@ -71,6 +72,7 @@ def test_optimistic_rev_conflict(store_mod):
                                      b'{"schema": 1, "bots": {"x": 1}}', b"\xff\xfe"])
 def test_corrupt_file_is_kept_never_overwritten_and_pauses_everything(store_mod, garbage):
     store_mod.ops.bind(store_mod.store, BOT, GUILD, by="cli")
+    store_mod.ops.finish(store_mod.store, BOT, GUILD, by="cli")
     assert store_mod.store.read().guild_state(BOT, GUILD) == "active"
     store_mod.path.write_bytes(garbage)  # disk damage / a botched hand edit
     os.utime(store_mod.path, ns=(1, 1))
@@ -85,8 +87,9 @@ def test_corrupt_file_is_kept_never_overwritten_and_pauses_everything(store_mod,
 
 def test_newer_schema_is_read_only(store_mod):
     store_mod.ops.bind(store_mod.store, BOT, GUILD, by="cli")
+    store_mod.ops.finish(store_mod.store, BOT, GUILD, by="cli")
     doc = json.loads(store_mod.path.read_text())
-    doc["schema"] = 2
+    doc["schema"] = 3
     doc["bots"][BOT]["guilds"][GUILD]["future_field"] = {"x": 1}
     store_mod.path.write_text(json.dumps(doc))
     snap = store_mod.store.read()
@@ -95,25 +98,62 @@ def test_newer_schema_is_read_only(store_mod):
     assert any("future_field" in p for p in snap.problems)
     with pytest.raises(store_mod.file.StoreError):
         store_mod.ops.set_state(store_mod.store, BOT, GUILD, "paused", by="cli")
-    assert json.loads(store_mod.path.read_text())["schema"] == 2
+    assert json.loads(store_mod.path.read_text())["schema"] == 3
 
 
-def test_migration_chain_backs_up_then_upgrades(store_mod, monkeypatch):
+def test_migration_chain_upgrades_in_memory_and_backs_up_on_the_first_write(store_mod, monkeypatch):
     def v0_to_v1(doc):
         return {"bots": {BOT: {"guilds": {GUILD: dict(state=doc["active"] and "active" or "paused")}}},
                 "audit": []}
 
-    monkeypatch.setattr(store_mod.migrate, "MIGRATIONS", {0: v0_to_v1})
+    monkeypatch.setattr(store_mod.migrate, "MIGRATIONS", {0: v0_to_v1, 1: store_mod.migrate.v1_to_v2})
     store_mod.path.parent.mkdir(parents=True)
     store_mod.path.write_text(json.dumps({"schema": 0, "active": True}))
     snap = store_mod.store.read()
-    assert snap.state == "ok" and snap.guild_state(BOT, GUILD) == "active"
+    assert snap.state == "ok" and snap.guild_state(BOT, GUILD) == "pending"   # 3.x active -> 4.0 pending
+    assert snap.migrated_from == 0
+    assert not list(store_mod.path.parent.glob("policy.json.bak-*"))      # reading never writes
+    assert json.loads(store_mod.path.read_text())["schema"] == 0
+    store_mod.ops.bind(store_mod.store, BOT, "900000000000000009", by="cli")  # the next write persists it
     backups = list(store_mod.path.parent.glob("policy.json.bak-0-*"))
     assert backups and json.loads(backups[0].read_text())["schema"] == 0
-    assert json.loads(store_mod.path.read_text())["schema"] == 0  # reading never writes (no lock on reads)
-    store_mod.ops.bind(store_mod.store, BOT, "900000000000000009", by="cli")  # the next write persists it
     on_disk = json.loads(store_mod.path.read_text())
-    assert on_disk["schema"] == 1 and on_disk["bots"][BOT]["guilds"][GUILD]["state"] == "active"
+    assert on_disk["schema"] == 2 and on_disk["bots"][BOT]["guilds"][GUILD]["state"] == "pending"
+
+
+def test_v1_document_migrates_to_v2_and_the_report_names_what_goes(store_mod):
+    v1_guild = {
+        "state": "active", "rev": 7, "bound_by": "cli", "bound_at": None,
+        "identity": {"bot_name": "Pixel", "wake_names": ["pixel"], "greetings": ["yo"], "reaction_emoji": "👀"},
+        "conversation": {"ambient_channels": ["900000000000000031"], "excluded_channels": [], "language": "English"},
+        "prompts": {"guild": "Be nice.", "guild_in_operator_lane": False, "history": [], "template_overrides": {}},
+        "progress": {"grouping": "rotate"},
+        "worklog": {"channel": "900000000000000032", "archive_minutes": 1440, "final_to_origin": True},
+        "lanes": {"channel_history": {"enabled": True, "max_limit": 50}, "permalink_hydration": True,
+                  "skills": ["howto"], "knowledge": []},
+        "operator_lane": {"channel_hydration": True},
+        "managers": {"mode": "discord_admins", "role_ids": []}, "audit_channel": None,
+        "updated_by": None, "updated_at": None,
+        "routing": {"profile": "community", "set_by": "op", "set_at": "2026-01-01T00:00:00Z"},
+        "models": {"public": None, "operator": None, "public_choices": [], "manager_pick": None,
+                   "on_unavailable": "profile"},
+    }
+    v1 = {"schema": 1, "bots": {BOT: {"guilds": {GUILD: v1_guild}}}, "audit": []}
+    report = "\n".join(store_mod.migrate.v1_report(v1))
+    for needle in ("wake greetings", "the wake reaction", "progress display", "worklog thread", "skill lane",
+                   "'community' becomes the profile of the operators' turns", "active becomes pending",
+                   "no longer quoted into operator turns"):
+        assert needle in report, needle
+    assert "knowledge lane" not in report and "per-server models" not in report    # defaults: nothing lost
+    store_mod.path.parent.mkdir(parents=True)
+    store_mod.path.write_text(json.dumps(v1))
+    guild = store_mod.store.read().guild(BOT, GUILD)
+    assert guild["state"] == "pending" and guild["rev"] == 7
+    assert guild["profiles"]["operators"] == "community" and guild["profiles"]["members"] is None
+    assert guild["admission"] == {"member_role": None}
+    assert guild["operator_lane"]["channel_hydration"] is False
+    assert guild["conversation"]["ambient_channels"] == ["900000000000000031"]
+    assert "worklog" not in guild and "models" not in guild and "routing" not in guild
 
 
 def test_missing_migration_step_fails_closed(store_mod, monkeypatch):
@@ -140,24 +180,49 @@ def test_import_is_strict_and_rejects_authority_shaped_keys(store_mod):
 
 
 def test_schema_has_no_authority_field(store_mod):
-    """Pinned list of every settable field: none of them names who may use tools (DESIGN §4.2)."""
+    """Pinned list of every settable field: none of them names who may use tools. The member role says who
+    may talk to the bot in this server; the profiles say where turns run; both are applied only through the
+    configuration manager after its checks, and only operators change them."""
     paths = store_mod.schema.field_paths()
     assert paths == [
         "state", "rev", "bound_by", "bound_at",
-        "identity.bot_name", "identity.wake_names", "identity.greetings", "identity.reaction_emoji",
+        "identity.bot_name", "identity.wake_names",
         "conversation.ambient_channels", "conversation.excluded_channels", "conversation.language",
         "prompts.guild", "prompts.guild_in_operator_lane", "prompts.history", "prompts.template_overrides",
-        "progress.grouping",
-        "worklog.channel", "worklog.archive_minutes", "worklog.final_to_origin",
         "lanes.channel_history.enabled", "lanes.channel_history.max_limit", "lanes.permalink_hydration",
-        "lanes.skills", "lanes.knowledge",
         "operator_lane.channel_hydration",
         "managers.mode", "managers.role_ids",
-        "audit_channel", "updated_by", "updated_at",
-        # S12/S13: the chosen Hermes profile and models (choices among what the Hermes configuration allows)
-        "routing.profile", "routing.set_by", "routing.set_at",
-        "models.public", "models.operator", "models.public_choices", "models.manager_pick", "models.on_unavailable",
+        "audit_channel",
+        "admission.member_role",
+        "profiles.members", "profiles.operators", "profiles.set_by", "profiles.set_at",
+        "updated_by", "updated_at",
     ]
+
+
+def test_the_default_profile_can_never_be_a_member_profile(store_mod):
+    with pytest.raises(store_mod.schema.SchemaError):
+        store_mod.schema.validate_guild({"profiles": {"members": "default"}})
+    store_mod.ops.bind(store_mod.store, BOT, GUILD, by="cli")
+    with pytest.raises(store_mod.schema.SchemaError):
+        store_mod.ops.set_profiles(store_mod.store, BOT, GUILD, members="default", by="cli")
+    with pytest.raises(store_mod.schema.SchemaError):
+        store_mod.ops.set_general_profile(store_mod.store, BOT, "default", by="cli")
+
+
+def test_profiles_and_member_role_are_not_plain_settings(store_mod):
+    store_mod.ops.bind(store_mod.store, BOT, GUILD, by="cli")
+    for path, value in (("profiles.members", "community"), ("admission.member_role", GUILD), ("state", "active")):
+        with pytest.raises(store_mod.schema.SchemaError):
+            store_mod.ops.update_fields(store_mod.store, BOT, GUILD, {path: value}, by="cli")
+
+
+def test_general_profile_is_a_bot_level_setting_with_an_audit_entry(store_mod):
+    store_mod.ops.bind(store_mod.store, BOT, GUILD, by="cli")
+    snap = store_mod.ops.set_general_profile(store_mod.store, BOT, "community", by="cli")
+    assert snap.data["bots"][BOT]["general_profile"] == "community"
+    assert snap.data["audit"][-1]["field"] == "general_profile" and snap.data["audit"][-1]["guild"] == ""
+    assert snap.guild(BOT, GUILD)["rev"] == 1                           # no guild revision touched
+    assert "purged" not in snap.data["bots"][BOT]
 
 
 def test_threads_never_lose_updates(store_mod):
@@ -226,23 +291,6 @@ def test_single_line_fields_reject_every_line_break(store_mod, text):
         store_mod.schema.validate_guild({"identity": {"bot_name": text}})
 
 
-@pytest.mark.parametrize("tool, ok", [("mcp__kb__get", True), ("mcp__notes__get_page", True),
-                                      ("mcp__notes__read_note", True), ("terminal", False),
-                                      ("mcp__kb__delete", False), ("skill_view", False), ("mcp__kb__", False),
-                                      ("mcp__my_notes__getNote", True),
-                                      # "__" ends the server part: the read verb must open the tool part, which
-                                      # is the last one ("delete__get_x" of kb, "wipe" of kb__get)
-                                      ("mcp__kb__delete__get_x", False), ("mcp__kb__get__wipe", False),
-                                      ("mcp__kb___get", False), ("mcp__" + "k" * 120 + "__get", False)])
-def test_knowledge_entries_name_only_mcp_read_tools(store_mod, tool, ok):
-    entry = {"lanes": {"knowledge": [{"tool": tool, "id": "doc-1"}]}}
-    if ok:
-        store_mod.schema.validate_guild(entry)
-    else:
-        with pytest.raises(store_mod.schema.SchemaError):
-            store_mod.schema.validate_guild(entry)
-
-
 def test_short_write_fails_and_keeps_the_old_file(store_mod, monkeypatch):
     store_mod.ops.bind(store_mod.store, BOT, GUILD, by="cli")
     before = store_mod.path.read_bytes()
@@ -283,6 +331,7 @@ def test_import_never_takes_bookkeeping_from_the_file(store_mod):
 def test_corrupt_file_never_falls_back_to_a_cached_good_snapshot(store_mod):
     """An old, cached good snapshot must not survive the file turning corrupt (closed, not stale)."""
     store_mod.ops.bind(store_mod.store, BOT, GUILD, by="cli")
+    store_mod.ops.finish(store_mod.store, BOT, GUILD, by="cli")
     os.utime(store_mod.path, ns=(1_000_000_000, 1_000_000_000))  # old enough to be cached
     assert store_mod.store.read() is store_mod.store.read()
     assert store_mod.store.read().guild_state(BOT, GUILD) == "active"

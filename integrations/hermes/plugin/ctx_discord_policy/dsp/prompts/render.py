@@ -46,7 +46,7 @@ FALLBACKS: dict[str, str] = {
 }
 
 # Templates shipped in ``templates/<name>.txt``; each one may be replaced by the operator (DESIGN §7.1).
-TEMPLATES: tuple[str, ...] = ("frame", "ambient", "direct", "worklog", "reaction_wakeup")
+TEMPLATES: tuple[str, ...] = ("frame", "ambient", "ambient_answer", "direct")
 TEMPLATE_DIR = Path(__file__).resolve().with_name("templates")
 
 # One token per match, left to right: an escape, a whitelisted placeholder, or any other brace field
@@ -160,7 +160,6 @@ def placeholder_values(
     settings = settings if isinstance(settings, Mapping) else {}
     identity = _section(guild, "identity") if use_guild_text else {}
     conversation = _section(guild, "conversation") if use_guild_text else {}
-    worklog = _section(guild, "worklog")
     bot_name = identity.get("bot_name")
     raw = {
         "bot_name": bot_name if isinstance(bot_name, str) and bot_name.strip() else bot_display_name,
@@ -168,7 +167,7 @@ def placeholder_values(
         "channel_name": channel_name,
         "channel": channel_mention(channel_id),
         "language": conversation.get("language"),
-        "worklog_channel": channel_mention(worklog.get("channel")),
+        "worklog_channel": "",          # 3.x placeholder: 4.0 has no worklog; guidance that uses it still renders
         "operator_label": settings.get("operator_label"),
     }
     out: dict[str, str] = {}
