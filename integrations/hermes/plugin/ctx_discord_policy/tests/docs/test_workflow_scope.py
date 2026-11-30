@@ -91,23 +91,24 @@ def test_platforms_without_a_test_run_are_named_in_the_readme():
     assert runners == {"ubuntu-latest"}, runners
     untested = {"macos": "macOS", "windows": "Windows"}
     listed = [untested[p] for p in _manifest()["platforms"] if p in untested]
-    limits = _readme().split("What does not work, or only partly:", 1)[1].split("\n## ", 1)[0]
+    limits = _readme().split("## What does not work, or only partly", 1)[1].split("\n## ", 1)[0]
     assert listed and all(name in limits for name in listed), listed
 
 
-def test_the_self_check_and_the_fail_closed_claims_say_when_they_hold():
-    """The form of each attachment point is probed when Hermes loads the plugin and when the bot connects (not
-    "at start"); nothing of the plugin runs under host isolation, so nothing fails closed there."""
-    manifest = _manifest()["description"]
-    for text in (" ".join(_readme().split()), manifest):     # README lines wrap anywhere
-        assert "when it starts" not in text and "checked at start" not in text
-        assert "when the Discord bot connects" in text
-    assert "while it runs, protection fails closed" in manifest
-    how = _readme().split("## How it works", 1)[1].split("\n## ", 1)[0]
-    assert "Under `plugins.isolation: host` none of this applies" in how
+def test_the_protection_claims_say_where_the_protection_is():
+    """The boundary is Hermes' configuration: the manifest says so, and the README says what holds without the
+    plugin and what goes with it (a claim about checks "at start" or "fail closed while it runs" belongs to 3.x)."""
+    manifest = " ".join(_manifest()["description"].split())
+    assert "the protection holds without the plugin" in manifest
+    text = " ".join(_readme().split())
+    assert "## Without the plugin" in _readme()
+    for old in ("while it runs, protection fails closed", "when the Discord bot connects, the plugin checks"):
+        assert old not in text and old not in manifest
+    assert "Under `plugins.isolation: host`" in text and "The configuration the plugin wrote earlier keeps protecting" \
+        in text
 
 
 def test_setting_descriptions_name_what_else_acts_on_them():
     schema = _manifest()["config_schema"]
     assert "template" in schema["frame_prompt"]["description"]          # a server's frame template replaces it
-    assert "model" in schema["notify_operators"]["description"]         # the model notice is a direct message too
+    assert "activation request" in schema["notify_operators"]["description"]

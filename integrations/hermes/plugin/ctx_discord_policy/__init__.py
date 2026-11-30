@@ -15,7 +15,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from .dsp import __version__ as PLUGIN_VERSION  # noqa: F401  (read by the docs tests)
+PLUGIN_VERSION = "4.0.0"   # the docs tests check it against plugin.yaml and dsp.__version__
 
 
 def register(ctx: Any) -> None:
