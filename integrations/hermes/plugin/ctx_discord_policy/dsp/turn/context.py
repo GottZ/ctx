@@ -68,3 +68,10 @@ def build(guild: Mapping[str, Any], *, lane: str, facts: Optional[Mapping[str, A
 
 QUOTES_MAX = 4000
 QUOTES_CUT = "[Quoted content shortened here to fit the limits of this context.]"
+
+
+def capability_text(lane: str, guild: Mapping[str, Any]) -> str:
+    """The capability-lane section a turn of ``lane`` (``public``/``operator``) gets in ``guild`` (previews)."""
+    from ..tools import HISTORY_TOOL
+
+    return OPERATOR_LANE if lane == "operator" else member_lane(guild, HISTORY_TOOL)
