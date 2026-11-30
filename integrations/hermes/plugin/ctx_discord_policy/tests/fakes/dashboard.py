@@ -25,6 +25,7 @@ class FakeReport:
     problems: list = field(default_factory=list)
     notes: list = field(default_factory=list)
     admitted: list = field(default_factory=list)
+    let_in: list = field(default_factory=list)         # what Hermes' configuration holds now (the ledger)
     pending: dict = field(default_factory=dict)
     restart_needed: bool = False
     checks: dict = field(default_factory=dict)

@@ -108,6 +108,26 @@ def test_the_gateway_drops_a_member_whose_route_leads_to_the_operators_profile(l
     assert _dispatch(loaded, member) is None                              # dropped before Hermes' auth
 
 
+@pytest.mark.parametrize("state", ["paused", "unbound", "purged"])
+def test_the_gateway_drops_a_member_of_a_server_the_policy_stopped_while_hermes_still_admits_them(loaded, state):
+    """A pause or deactivation recorded in the policy store whose configuration write failed: Hermes' own
+    admission still lets the member in and routes them to the member profile; the plugin drops the message."""
+    from dsp import manage
+    from dsp.store import ops
+
+    _store_activate(loaded)
+    store = manage.store(loaded.root)
+    if state == "purged":
+        ops.purge_checked(store, "910000000000000009", GUILD, by="cli")
+    else:
+        ops.set_state(store, "910000000000000009", GUILD, state, by="cli")
+    member = event_for(loaded, message(loaded, loaded.d.member, loaded.d.channel, 204, "hello"))
+    assert member.source.profile == "members"                             # Hermes' configuration admits it
+    assert _dispatch(loaded, member) is None                              # the plugin drops it
+    operator = event_for(loaded, message(loaded, loaded.d.operator, loaded.d.channel, 205, "hello"))
+    assert _dispatch(loaded, operator) is operator
+
+
 def test_a_member_profile_without_config_is_closed_by_the_gateway(loaded):
     _store_activate(loaded)
     member = event_for(loaded, message(loaded, loaded.d.member, loaded.d.channel, 203, "hello"))

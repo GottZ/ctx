@@ -289,11 +289,19 @@ def test_members_line_and_check_line(anchor):
     view = anchor.mod("ui.managed_view")
     apply = anchor.mod("managed.apply")
     restricted = anchor.mod("managed.restricted")
-    report = apply.Report(admitted=[GUILD], pending={"900000000000000003": "restart the gateway, then finish"})
+    report = apply.Report(admitted=[GUILD], let_in=[GUILD],
+                          pending={"900000000000000003": "restart the gateway, then finish"})
     assert view.members_line(report, GUILD, "active") == "let in"
     assert view.members_line(report, "900000000000000003", "pending") == "not let in yet: restart the gateway, then finish"
-    assert view.members_line(report, GUILD, "paused").startswith("not let in: the policy is paused")
+    assert view.members_line(apply.Report(), GUILD, "paused").startswith("not let in: the policy is paused")
     assert view.members_line(None, GUILD, "active").startswith("unknown")
+    # What Hermes' configuration holds decides, not the policy file: a pause whose write failed ...
+    held = view.members_line(apply.Report(let_in=[GUILD]), GUILD, "paused")
+    assert held.startswith("⚠️ still let in by Hermes' configuration, although the policy is paused here")
+    assert "Apply configuration" in held
+    # ... and a finish whose write failed.
+    owed = view.members_line(apply.Report(admitted=[GUILD]), GUILD, "active")
+    assert owed.startswith("not let in yet: Hermes' configuration does not hold it yet") and "Apply configuration" in owed
     assert view.check_line(restricted.ProfileCheck("x")) == "passes the member-profile check"
     line = view.check_line(restricted.ProfileCheck("x", ("a" * 200, "b")))
     assert line.startswith("2 findings: a") and len(line) == 100

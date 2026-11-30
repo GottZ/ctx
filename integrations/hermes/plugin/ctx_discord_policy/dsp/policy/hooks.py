@@ -3,10 +3,12 @@
 Hermes' configuration keeps members apart (``dsp.managed``). The hooks add, through public hook names only:
 
 * ``pre_gateway_dispatch`` (the bot's profile, before Hermes' own authorization): once the plugin manages the
-  configuration, a non-operator's Discord message whose route leads anywhere but a member profile that passes
-  its check is dropped. That covers what the configuration alone cannot: a route table not yet in force or
-  changed by hand, multiplexing off, a member profile whose ``config.yaml`` went missing (Hermes would give that
-  turn the platform's default tools). A failure inside the check drops the message.
+  configuration, a non-operator's Discord message is dropped when it comes from a server the policy knows but
+  does not let in (pending, paused, unbound, deleted), or when its route leads anywhere but a member profile
+  that passes its check. That covers what the configuration alone cannot: a pause or deactivation whose
+  configuration write failed, a route table not yet in force or changed by hand, multiplexing off, a member
+  profile whose ``config.yaml`` went missing (Hermes would give that turn the platform's default tools). A
+  failure inside the check, an unreadable policy store included, drops the message.
 * ``pre_llm_call`` (every profile): the turn context of a configured server (``dsp.turn.context``); in an
   operators' profile, a non-operator's Discord turn in a configured server is ended before the model runs
   (a turn that reached that profile without passing the gateway, such as one Hermes resumes after a restart).
@@ -42,8 +44,9 @@ CHECK_TTL = 10.0          # seconds a member profile's check result is reused by
 # ── what the policy manages ──────────────────────────────────────────────────────────────────────────
 
 def managing(root: Any) -> bool:
-    """Whether the plugin manages Hermes' configuration (a configured server, or routes it wrote). A policy
-    store that cannot be read counts as managing when the ledger says so: closed, not open."""
+    """Whether the plugin manages Hermes' configuration (a configured server, routes it wrote, or a server whose
+    admission Hermes' configuration may still hold). A policy store that cannot be read counts as managing when
+    the ledger says so: closed, not open."""
     try:
         if manage.configured_guilds(root):
             return True
@@ -53,7 +56,8 @@ def managing(root: Any) -> bool:
         from ..managed import ledger
         from .. import hermes_api
 
-        return bool(ledger.load(hermes_api.plugin_data_dir(root)).get("routes"))
+        data = ledger.load(hermes_api.plugin_data_dir(root))
+        return bool(data.get("routes")) or bool(ledger.let_in(data))
     except Exception:
         logger.exception("ctx_discord_policy: reading the configuration ledger failed; treating it as managed")
         return True
@@ -98,6 +102,14 @@ def make_pre_gateway_dispatch(instance: Instance):
                 return None
             if _is_operator(instance.root, getattr(source, "user_id", None)):
                 return None
+            guild_id = str(getattr(source, "scope_id", None) or getattr(source, "guild_id", None) or "")
+            state = manage.server_state(guild_id, instance.root) if guild_id else None
+            if state is not None and state != "active":
+                # Members of a server the policy does not let in are dropped even while Hermes' configuration
+                # still admits them (a pause or deactivation whose write failed, or not yet applied).
+                return {"action": "skip",
+                        "reason": f"ctx_discord_policy: a non-operator's Discord message in a server that is {state} "
+                                  "in the policy"}
             profile = str(getattr(source, "profile", None) or "default")
             if profile != "default" and member_profile_ok(profile, instance.root):
                 return None

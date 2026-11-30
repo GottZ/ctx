@@ -58,6 +58,8 @@ class Report:
     problems: list[str] = field(default_factory=list)      # why something was not done
     notes: list[str] = field(default_factory=list)         # settings of Hermes worth knowing, not blocking
     admitted: list[str] = field(default_factory=list)      # servers whose members are let in after this run
+    # servers whose admission Hermes' configuration may hold now: before a dry run (the ledger), after a run
+    let_in: list[str] = field(default_factory=list)
     pending: dict[str, str] = field(default_factory=dict)  # server -> why its members are not let in yet
     written: list[str] = field(default_factory=list)       # profiles whose config.yaml was written
     restart_needed: bool = False
@@ -169,6 +171,7 @@ def apply(desired: Desired, *, root: Optional[Path] = None, dry_run: bool = Fals
     lock = _file_lock(data_dir / ledger_mod.LOCKNAME) if not dry_run else contextlib.nullcontext()
     with lock:
         led = ledger_mod.load(data_dir)
+        report.let_in = sorted(ledger_mod.let_in(led))
         work = ledger_mod.clone(led)
         planned: list[tuple[str, Any, FileWish, list[Change]]] = []
 
@@ -308,22 +311,36 @@ def apply(desired: Desired, *, root: Optional[Path] = None, dry_run: bool = Fals
             work["routes_removed_at"] = None
         work["admitted"] = sorted(admitted)
         ledger_mod.prune(work)
-        ledger_mod.save(data_dir, ledger_mod.intent(led, work))
+        intent = ledger_mod.intent(led, work)
+        ledger_mod.save(data_dir, intent)
 
         # 5. write in order (member profiles, operator profiles, default), read each back
-        for profile, doc, wish, _changes in planned:
-            home = hermes_api.profile_home(profile, root)
-            hermes_api.write_config_raw(home, doc)
-            problems = verify(hermes_api.read_config_raw(home), wish)
-            if problems:
-                raise Refused([f"{profile}: config.yaml does not read back as written: {'; '.join(problems)}"])
-            report.written.append(profile)
+        replaced: set[str] = set()
+        try:
+            for profile, doc, wish, _changes in planned:
+                home = hermes_api.profile_home(profile, root)
+                hermes_api.write_config_raw(home, doc)
+                replaced.add(profile)
+                problems = verify(hermes_api.read_config_raw(home), wish)
+                if problems:
+                    raise Refused([f"{profile}: config.yaml does not read back as written: {'; '.join(problems)}"])
+                report.written.append(profile)
+        except Exception:
+            if "default" not in replaced:
+                # Admission lives in the default profile's file only, and that file is as it was (one atomic
+                # replace): so is which servers' members it lets in.
+                intent["let_in"] = sorted(ledger_mod.let_in(led))
+                with contextlib.suppress(Exception):
+                    ledger_mod.save(data_dir, intent)
+            raise
         stamp = now()
         for name in changed_routes:
             route_times[name] = {"written_at": stamp, "entry": _entry_of(default, name)}
         if "routes_removed_at" in work and work["routes_removed_at"] is None:
             work["routes_removed_at"] = stamp
+        work["let_in"] = sorted(admitted)
         ledger_mod.save(data_dir, work)
+        report.let_in = sorted(admitted)
     return report
 
 

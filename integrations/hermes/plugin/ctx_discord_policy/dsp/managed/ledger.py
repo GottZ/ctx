@@ -12,6 +12,11 @@ which the next reconcile corrects; never a file entry the plugin would not recog
 record claims what the ledger claimed before the run **and** what it claims after it (an entry the run takes
 out stays the plugin's until the file without it is written), and it records a server's members as let in
 only where the ledger did so before the run as well.
+
+``admitted`` is that cautious record (the configuration manager lets members in without a new check of their
+route only where it says so); ``let_in`` is the other bound, the servers whose admission Hermes' configuration
+may hold now (what ``/policy`` and the settings page show): after a write that fails, both the servers let in
+before and those the write was letting in.
 """
 
 from __future__ import annotations
@@ -75,6 +80,12 @@ def clone(ledger: dict[str, Any]) -> dict[str, Any]:
     return copy.deepcopy(ledger)
 
 
+def let_in(ledger: dict[str, Any]) -> set[str]:
+    """The servers whose admission Hermes' configuration may hold (a ledger from before ``let_in`` existed:
+    ``admitted``)."""
+    return set(ledger.get("let_in", ledger.get("admitted")) or ())
+
+
 def intent(before: dict[str, Any], after: dict[str, Any]) -> dict[str, Any]:
     """The ledger to save before a write: ``after`` (the ledger once the write is done), widened by every claim of
     ``before`` and narrowed to the servers both let in.
@@ -98,6 +109,10 @@ def intent(before: dict[str, Any], after: dict[str, Any]) -> dict[str, Any]:
             have["created"] = created
         for key, record in (old.get("scalars") or {}).items():
             new["scalars"].setdefault(key, copy.deepcopy(record))
+    for name, record in (before.get("routes") or {}).items():
+        # A route the run takes out may stay in the file; one it writes anew keeps its unwritten mark.
+        out.setdefault("routes", {}).setdefault(name, copy.deepcopy(record))
     out["admitted"] = sorted(set(out.get("admitted") or ()) & set(before.get("admitted") or ()))
+    out["let_in"] = sorted(let_in(before) | set(after.get("admitted") or ()))
     prune(out)
     return out

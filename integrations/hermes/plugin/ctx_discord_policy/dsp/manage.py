@@ -20,8 +20,8 @@ from . import capabilities, config, hermes_api
 from .managed.apply import Refused, Report, apply, release_profiles
 from .managed.desired import Desired, Server
 from .store import ops
-from .store.file import OK, PolicyStore, Snapshot, _write_atomic
-from .store.schema import GENERAL_PROFILE_KEY, guild_defaults, validate_document
+from .store.file import OK, PolicyStore, Snapshot, StoreError, _write_atomic
+from .store.schema import GENERAL_PROFILE_KEY, PURGED_KEY, guild_defaults, validate_document
 
 STORE_NAME = "policy.json"
 BOT_FILE = "bot.json"
@@ -293,6 +293,30 @@ def configured_guilds(root: Optional[Path] = None) -> dict[str, dict[str, Any]]:
             if guild.get("state") in CONFIGURED:
                 out[guild_id] = guild
     return out
+
+
+def server_state(guild_id: str, root: Optional[Path] = None) -> Optional[str]:
+    """The policy's state of a server the store knows (``pending``/``active``/``paused``/``unbound``, or
+    ``purged`` when its settings were deleted), for the bot that last connected (else every bot: ``active`` only
+    where all say so); None for a server the store has never known. A store that cannot be read faithfully
+    raises (callers fail closed)."""
+    snapshot = store(root).read()
+    if snapshot.state not in (OK, "missing"):
+        raise StoreError(f"the policy store is {snapshot.state}")
+    bots = snapshot.data.get("bots") or {}
+    seen = known_bot(root)
+    states = []
+    for bot_id, bot in bots.items():
+        if seen and bot_id != seen and seen in bots:
+            continue
+        guild = (bot.get("guilds") or {}).get(str(guild_id))
+        if guild is not None:
+            states.append(str(guild.get("state")))
+        elif str(guild_id) in (bot.get(PURGED_KEY) or {}):
+            states.append("purged")
+    if not states:
+        return None
+    return "active" if all(s == "active" for s in states) else next(s for s in states if s != "active")
 
 
 def member_profiles(root: Optional[Path] = None) -> frozenset[str]:

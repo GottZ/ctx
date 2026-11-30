@@ -242,11 +242,18 @@ def test_schema_lists_the_page_sections_and_the_read_only_fields(web):
 def test_guild_body_carries_the_read_only_policy_and_says_where_to_act(web):
     _directory(web)
     _bind(web)
-    web.backend.report = FakeReport(admitted=[GUILD])
+    web.backend.report = FakeReport(admitted=[GUILD], let_in=[GUILD])
     body = web.call("GET", f"/guilds/{BOT}/{GUILD}").body
     assert body["state"] == "pending" and body["name"] == "Example Server"
     assert body["policy"]["member_role"] == ROLE and body["policy"]["member_role_name"] == "Members"
     assert body["policy"]["admission"] == {"admitted": True, "pending": None}
+    # Shown is what Hermes' configuration holds, not what the policy wants.
+    web.backend.report = FakeReport(admitted=[GUILD])
+    assert web.call("GET", f"/guilds/{BOT}/{GUILD}").body["policy"]["admission"] == {
+        "admitted": False, "pending": "Hermes' configuration does not hold it yet; an operator's apply writes it"}
+    web.backend.report = FakeReport(let_in=[GUILD], pending={GUILD: "paused"})
+    assert web.call("GET", f"/guilds/{BOT}/{GUILD}").body["policy"]["admission"] == {"admitted": True,
+                                                                                    "pending": None}
     assert "/policy" in body["policy"]["how"] and "hermes ctx-discord-policy" in body["policy"]["how"]
     assert set(body["readonly_paths"]) == {r["path"] for r in web.catalog.READONLY}
     settings = body["settings"]

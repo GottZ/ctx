@@ -129,14 +129,25 @@ def check_line(result: Optional[ProfileCheck], limit: int = 100) -> str:
 
 
 def members_line(report: Optional[Report], guild_id: str, state: str) -> str:
-    """Whether the server's members are let in, in the words of the configuration manager's report."""
+    """Whether the server's members are let in: what Hermes' configuration holds now (``report.let_in``, from
+    the configuration ledger), not what the policy file wants; a difference names **Apply configuration**."""
+    if report is None:
+        return "unknown: Hermes' configuration could not be checked"
+    held = guild_id in report.let_in
+    wanted = guild_id in report.admitted
+    if held and not wanted:
+        why = {"unbound": "the policy is not active here", "paused": "the policy is paused here"}.get(state) or \
+            report.pending.get(guild_id) or "the policy does not let them in"
+        return (f"⚠️ still let in by Hermes' configuration, although {why}: the change was not written. Next "
+                "step: **Apply configuration** on the status page.")
+    if held:
+        return "let in"
+    if wanted:
+        return ("not let in yet: Hermes' configuration does not hold it yet. Next step: **Apply configuration** on "
+                "the status page.")
     if state == "unbound":
         return "not let in by this policy (not active)"
     if state == "paused":
         return "not let in: the policy is paused here"
-    if report is None:
-        return "unknown: Hermes' configuration could not be checked"
-    if guild_id in report.admitted:
-        return "let in"
     reason = report.pending.get(guild_id)
     return f"not let in yet: {reason}" if reason else "not let in yet"

@@ -71,9 +71,10 @@ def turn(world, actor, guild=GUILD, message=MSG, platform="discord"):
                               "HERMES_SESSION_ACTOR_ID": actor})
 
 
-def event(user, profile=None, platform="discord"):
+def event(user, profile=None, platform="discord", guild=None):
     return SimpleNamespace(internal=False, source=SimpleNamespace(platform=SimpleNamespace(value=platform),
-                                                                  user_id=user, profile=profile))
+                                                                  user_id=user, profile=profile, scope_id=guild,
+                                                                  guild_id=guild))
 
 
 # ── pre_gateway_dispatch (the bot's profile) ─────────────────────────────────────────────────────────
@@ -141,6 +142,58 @@ def test_the_ledger_alone_keeps_the_gate_closed(world):
     ledger.save(hermes_api.plugin_data_dir(world.root), data)
     gate = hooks.make_pre_gateway_dispatch(instance(world))
     assert gate(event=event(MEMBER, None))["action"] == "skip"
+
+
+@pytest.mark.parametrize("state", ["pending", "paused", "unbound", "purged"])
+def test_a_member_of_a_server_the_policy_does_not_let_in_is_dropped_even_into_the_member_profile(world, state):
+    """The second line behind a pause or deactivation whose configuration write failed: Hermes may still admit
+    and route the member; the store's state decides."""
+    configure(world)
+    store = manage.store(world.root)
+    ops.activate(store, BOT, OTHER_GUILD, by="cli")
+    ops.finish(store, BOT, OTHER_GUILD, by="cli")                      # a second server stays active
+    if state == "purged":
+        ops.purge_checked(store, BOT, GUILD, by="cli")
+    else:
+        ops.set_state(store, BOT, GUILD, state, by="cli")
+    gate = hooks.make_pre_gateway_dispatch(instance(world))
+    dropped = gate(event=event(MEMBER, "members", guild=GUILD))
+    assert dropped and dropped["action"] == "skip" and state in dropped["reason"]
+    assert gate(event=event(OP, None, guild=GUILD)) is None                 # operators pass
+    assert gate(event=event(MEMBER, "members", guild=OTHER_GUILD)) is None  # the active server is untouched
+
+
+def test_a_server_the_policy_never_knew_and_direct_messages_are_left_to_the_routes(world):
+    configure(world)
+    gate = hooks.make_pre_gateway_dispatch(instance(world))
+    assert gate(event=event(MEMBER, "members", guild="200000000000000099")) is None
+    assert gate(event=event(MEMBER, "members")) is None
+
+
+def test_an_unreadable_policy_store_drops_a_members_message_in_a_server(world):
+    configure(world)
+    from dsp.managed import ledger
+    data = ledger.empty()
+    data["routes"] = {"ctx_discord_policy:catch-all": {"written_at": 1.0}}
+    ledger.save(hermes_api.plugin_data_dir(world.root), data)
+    manage.store_path(world.root).write_text("{damaged", encoding="utf-8")
+    gate = hooks.make_pre_gateway_dispatch(instance(world))
+    assert gate(event=event(MEMBER, "members", guild=GUILD))["action"] == "skip"
+    assert gate(event=event(OP, None, guild=GUILD)) is None
+
+
+def test_a_deactivation_whose_write_failed_keeps_the_gate_closed(world):
+    """No configured server and no route in the ledger, but Hermes' configuration may still let members in
+    (the ledger's ``let_in``): the plugin still manages, and the server's members are dropped."""
+    from dsp.managed import ledger
+    configure(world)
+    ops.set_state(manage.store(world.root), BOT, GUILD, "unbound", by="cli")
+    data = ledger.empty()
+    data["let_in"] = [GUILD]
+    ledger.save(hermes_api.plugin_data_dir(world.root), data)
+    assert hooks.managing(world.root)
+    gate = hooks.make_pre_gateway_dispatch(instance(world))
+    assert gate(event=event(MEMBER, "members", guild=GUILD))["action"] == "skip"
 
 
 # ── pre_llm_call ─────────────────────────────────────────────────────────────────────────────────────

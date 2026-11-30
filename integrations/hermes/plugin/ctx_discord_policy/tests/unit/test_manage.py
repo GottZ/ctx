@@ -203,6 +203,26 @@ def test_policy_changes_hermes_configuration_only_through_dsp_manage():
 # ── no open intermediate state ───────────────────────────────────────────────────────────────────────
 
 
+MEMBER = "100000000000000002"
+
+
+def _gate(world):
+    from dsp.instance import Instance
+    from dsp.policy import hooks
+
+    hooks._CHECKS.clear()
+    return hooks.make_pre_gateway_dispatch(Instance(plugin_id="ctx_discord_policy", profile="default",
+                                                    home=world.root, root=world.root))
+
+
+def _member_event():
+    from types import SimpleNamespace
+
+    return SimpleNamespace(internal=False, source=SimpleNamespace(
+        platform=SimpleNamespace(value="discord"), user_id=MEMBER, profile="members", scope_id=GUILD,
+        guild_id=GUILD))
+
+
 def test_activation_and_finish_that_cannot_write_keep_the_intent_and_let_nobody_in_until_the_route_is_in_force(
         world):
     world.fail_write.add("default")
@@ -277,6 +297,8 @@ def test_taking_members_out_that_cannot_write_reaches_the_caller_and_the_next_ru
     assert (stored is None) if action == "purge" else stored["state"] == ("paused" if action == "pause"
                                                                             else "unbound")
     assert ROLE in roles(world)                           # not written: the error said so
+    # With the plugin loaded, its second line drops the members' messages at once.
+    assert _gate(world)(event=_member_event())["action"] == "skip"
     status = manage.reconcile(BOT, root=world.root, dry_run=True)
     assert any(c.key == "discord.allowed_roles" and c.kind == "remove" for c in status.changes), status.lines()
     world.fail_write.clear()
@@ -328,3 +350,47 @@ def test_a_failed_finish_does_not_count_as_letting_members_in_when_the_route_cha
     assert report.admitted == [] and "restart" in report.pending[GUILD] and roles(world) == ["999"]
     world.restart()
     assert manage.reconcile(BOT, root=world.root).admitted == [GUILD] and ROLE in roles(world)
+
+
+def test_policy_shows_what_hermes_configuration_holds_after_a_failed_pause_and_a_failed_finish(world):
+    """``/policy``'s members line follows Hermes' configuration (the ledger's ``let_in``), not the store: a pause
+    whose write failed shows the members still let in, a finish whose write failed shows them not let in yet,
+    each with **Apply configuration**; after a successful run the line follows again."""
+    from dsp.ui import managed_view
+
+    admitted(world)
+    world.fail_write.add("default")
+    with pytest.raises(hermes_api.ConfigNotWritable):
+        manage.pause(BOT, GUILD, by=OP, root=world.root)
+    status = manage.reconcile(BOT, root=world.root, dry_run=True)
+    assert status.let_in == [GUILD] and status.admitted == [] and ROLE in roles(world)
+    line = managed_view.members_line(status, GUILD, "paused")
+    assert line.startswith("⚠️ still let in by Hermes' configuration") and "Apply configuration" in line
+    world.fail_write.clear()
+    done = manage.reconcile(BOT, root=world.root)
+    assert done.let_in == [] and manage.reconcile(BOT, root=world.root, dry_run=True).let_in == []
+    assert managed_view.members_line(done, GUILD, "paused") == "not let in: the policy is paused here"
+
+    world.fail_write.add("default")
+    with pytest.raises(hermes_api.ConfigNotWritable):
+        manage.finish(BOT, GUILD, by=OP, root=world.root)
+    status = manage.reconcile(BOT, root=world.root, dry_run=True)
+    assert status.let_in == [] and status.admitted == [GUILD] and ROLE not in roles(world)
+    line = managed_view.members_line(status, GUILD, "active")
+    assert line.startswith("not let in yet: Hermes' configuration does not hold it yet") and "Apply" in line
+    world.fail_write.clear()
+    assert managed_view.members_line(manage.reconcile(BOT, root=world.root), GUILD, "active") == "let in"
+
+
+def test_server_state_reads_the_store_and_fails_closed(world):
+    assert manage.server_state(GUILD, world.root) is None
+    activate(world)
+    assert manage.server_state(GUILD, world.root) == "pending"
+    world.restart()
+    manage.finish(BOT, GUILD, by=OP, root=world.root)
+    assert manage.server_state(GUILD, world.root) == "active"
+    manage.deactivate(BOT, GUILD, by=OP, purge=True, root=world.root)
+    assert manage.server_state(GUILD, world.root) == "purged"
+    manage.store_path(world.root).write_text("{damaged", encoding="utf-8")
+    with pytest.raises(Exception):
+        manage.server_state(GUILD, world.root)
