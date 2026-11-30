@@ -299,6 +299,38 @@ def test_a_failed_write_leaves_no_admission_and_heals(world):
     assert run(world, desired(server())).admitted == [GUILD]
 
 
+@pytest.mark.parametrize("later", ["paused", "gone"])
+def test_a_failed_write_that_takes_entries_out_keeps_them_the_plugins_own(world, later):
+    """The ledger saved before the write still claims what the write was taking out: when the write fails, the
+    member role and the conversation channel stay the plugin's, and the next run takes them out."""
+    run(world, desired(server()))
+    world.restart()
+    run(world, desired(server()))
+    assert ROLE in world.read("default")["discord"]["allowed_roles"]
+    wish = desired(server(state="paused")) if later == "paused" else desired()
+    world.fail_write.add("default")
+    with pytest.raises(hermes_api.ConfigNotWritable):
+        run(world, wish)
+    owned = ledger_mod.load(hermes_api.plugin_data_dir(world.root))["files"]["default"]["lists"]
+    assert ROLE in owned["discord.allowed_roles"]["added"] and CHAN in owned["discord.free_response_channels"]["added"]
+    world.fail_write.clear()
+    run(world, wish)
+    cfg = world.read("default")
+    assert cfg["discord"]["allowed_roles"] == ["999"] and "free_response_channels" not in cfg["discord"]
+
+
+def test_a_failed_write_that_lets_members_in_records_no_admission(world):
+    run(world, desired(server()))
+    world.restart()
+    world.fail_write.add("default")
+    with pytest.raises(hermes_api.ConfigNotWritable):
+        run(world, desired(server()))
+    assert ledger_mod.load(hermes_api.plugin_data_dir(world.root)).get("admitted") == []
+    world.fail_write.clear()
+    assert run(world, desired(server())).admitted == [GUILD]
+    assert ledger_mod.load(hermes_api.plugin_data_dir(world.root))["admitted"] == [GUILD]
+
+
 def test_changing_the_member_profile_keeps_admitted_members_routed_narrowly(world):
     world.make_profile("members2", member_profile_config())
     run(world, desired(server()))

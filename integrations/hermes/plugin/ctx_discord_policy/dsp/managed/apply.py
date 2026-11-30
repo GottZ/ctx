@@ -308,7 +308,7 @@ def apply(desired: Desired, *, root: Optional[Path] = None, dry_run: bool = Fals
             work["routes_removed_at"] = None
         work["admitted"] = sorted(admitted)
         ledger_mod.prune(work)
-        ledger_mod.save(data_dir, work)
+        ledger_mod.save(data_dir, ledger_mod.intent(led, work))
 
         # 5. write in order (member profiles, operator profiles, default), read each back
         for profile, doc, wish, _changes in planned:

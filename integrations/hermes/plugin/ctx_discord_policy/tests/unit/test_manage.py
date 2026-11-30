@@ -1,7 +1,11 @@
 """``dsp.manage``, the one door for operator actions, on files (no Hermes).
 
 * :func:`dsp.manage.set_channels` and :func:`dsp.manage.preview`, which ``/policy`` uses instead of writing the
-  store and running the configuration manager itself.
+  store and running the configuration manager itself;
+* no open intermediate state: the store is the operator's declared intent and Hermes' configuration is derived
+  from it, store first. When writing the configuration fails, the error reaches the caller, the store keeps
+  the intent, members are let in only once their route is written, read back and in force in the running
+  gateway, and the next successful run takes members out that the intent no longer lets in.
 
 Hermes' reader/writer and the running gateway are stood in by ``tests/fakes/managed_world.py`` (``fail_write``
 makes writing a profile's ``config.yaml`` fail; ``restart`` starts a new gateway process).
@@ -173,3 +177,133 @@ def test_policy_changes_hermes_configuration_only_through_dsp_manage():
                                      and call.func.attr == "update_fields")):
                         offenders.append(f"{path.name}:{call.lineno} {node.name}: {call.func.attr}")
     assert not offenders, offenders
+
+
+# ── no open intermediate state ───────────────────────────────────────────────────────────────────────
+
+
+def test_activation_and_finish_that_cannot_write_keep_the_intent_and_let_nobody_in_until_the_route_is_in_force(
+        world):
+    world.fail_write.add("default")
+    with pytest.raises(hermes_api.ConfigNotWritable):
+        activate(world)
+    assert guild(world)["state"] == "pending" and guild(world)["admission"]["member_role"] == ROLE   # intent kept
+    assert roles(world) == ["999"] and "profile_routes" not in world.read("default")
+    world.restart()                       # a restart while nothing could be written proves nothing
+    with pytest.raises(hermes_api.ConfigNotWritable):
+        manage.finish(BOT, GUILD, by=OP, root=world.root)
+    assert guild(world)["state"] == "active" and roles(world) == ["999"]
+    preview = manage.reconcile(BOT, root=world.root, dry_run=True)
+    assert preview.lines() and preview.admitted == []     # the status shows what is still to write
+
+    world.fail_write.clear()
+    first = manage.reconcile(BOT, root=world.root)        # the routes are written now ...
+    assert any(r.get("guild_id") == GUILD for r in world.read("default")["profile_routes"])
+    assert first.admitted == [] and "restart" in first.pending[GUILD] and roles(world) == ["999"]
+    world.tick()
+    assert manage.reconcile(BOT, root=world.root).admitted == [] and roles(world) == ["999"]   # same gateway
+    world.restart()                                       # ... and in force once the gateway started after them
+    assert manage.reconcile(BOT, root=world.root).admitted == [GUILD] and ROLE in roles(world)
+
+
+def test_finish_that_cannot_write_reaches_the_caller_and_the_next_run_lets_members_in_through_the_live_route(world):
+    activate(world)
+    world.restart()
+    world.fail_write.add("default")
+    with pytest.raises(hermes_api.ConfigNotWritable):
+        manage.finish(BOT, GUILD, by=OP, root=world.root)
+    assert guild(world)["state"] == "active" and roles(world) == ["999"] and free(world) == []
+    status = manage.reconcile(BOT, root=world.root, dry_run=True)
+    assert any(c.key == "discord.allowed_roles" for c in status.changes)
+    world.fail_write.clear()
+    assert manage.reconcile(BOT, root=world.root).admitted == [GUILD] and ROLE in roles(world)
+
+
+def test_a_member_role_change_that_cannot_write_admits_no_new_role(world):
+    activate(world)
+    world.fail_write.add("default")
+    manage.set_member_role(BOT, GUILD, ROLE2, by=OP, root=world.root)   # pending: no role is written yet
+    assert guild(world)["admission"]["member_role"] == ROLE2 and roles(world) == ["999"]
+    world.fail_write.clear()
+    world.restart()
+    manage.finish(BOT, GUILD, by=OP, root=world.root)
+    assert roles(world) == ["999", ROLE2]
+    world.fail_write.add("default")
+    with pytest.raises(hermes_api.ConfigNotWritable):
+        manage.set_member_role(BOT, GUILD, ROLE, by=OP, root=world.root)
+    assert guild(world)["admission"]["member_role"] == ROLE              # the intent is kept
+    assert roles(world) == ["999", ROLE2]                                # the new role is not let in, the old stays
+    status = manage.reconcile(BOT, root=world.root, dry_run=True)
+    assert {(c.kind, tuple(c.after or c.before)) for c in status.changes if c.key == "discord.allowed_roles"} == \
+        {("add", (ROLE,)), ("remove", (ROLE2,))}
+    world.fail_write.clear()
+    manage.reconcile(BOT, root=world.root)
+    assert roles(world) == ["999", ROLE]                                 # the next run reaches the intent
+
+
+@pytest.mark.parametrize("action", ["pause", "deactivate", "purge"])
+def test_taking_members_out_that_cannot_write_reaches_the_caller_and_the_next_run_takes_them_out(world, action):
+    admitted(world)
+    manage.set_channels(BOT, GUILD, by=OP, conversation=[CHAN], root=world.root)
+    assert free(world) == [CHAN]
+    world.fail_write.add("default")
+    with pytest.raises(hermes_api.ConfigNotWritable):
+        if action == "pause":
+            manage.pause(BOT, GUILD, by=OP, root=world.root)
+        else:
+            manage.deactivate(BOT, GUILD, by=OP, purge=action == "purge", root=world.root)
+    stored = guild(world)
+    assert (stored is None) if action == "purge" else stored["state"] == ("paused" if action == "pause"
+                                                                            else "unbound")
+    assert ROLE in roles(world)                           # not written: the error said so
+    status = manage.reconcile(BOT, root=world.root, dry_run=True)
+    assert any(c.key == "discord.allowed_roles" and c.kind == "remove" for c in status.changes), status.lines()
+    world.fail_write.clear()
+    report = manage.reconcile(BOT, root=world.root)
+    assert report.admitted == [] and roles(world) == ["999"] and free(world) == []
+    with_routes = any(r["name"].startswith("ctx_discord_policy:")
+                      for r in world.read("default").get("profile_routes") or [])
+    assert with_routes is (action == "pause")             # paused: routes stay; deactivated: they go with the role
+
+
+def test_a_take_out_that_fails_again_on_the_retry_is_still_owed(world):
+    admitted(world)
+    world.fail_write.add("default")
+    with pytest.raises(hermes_api.ConfigNotWritable):
+        manage.pause(BOT, GUILD, by=OP, root=world.root)
+    with pytest.raises(hermes_api.ConfigNotWritable):                    # still to write, not forgotten
+        manage.reconcile(BOT, root=world.root)
+    world.fail_write.clear()
+    world.restart()
+    manage.reconcile(BOT, root=world.root)
+    assert roles(world) == ["999"]
+
+
+def test_after_a_failed_deactivation_the_routes_never_go_while_the_member_role_stays(world):
+    """The worst intermediate state: a member role in Discord's allowlist and no route, so members run in the
+    default profile. Whatever fails in between, a run that takes the routes out takes the role out with them."""
+    admitted(world)
+    world.fail_write.add("default")
+    with pytest.raises(hermes_api.ConfigNotWritable):
+        manage.deactivate(BOT, GUILD, by=OP, root=world.root)
+    world.fail_write.clear()
+    manage.reconcile(BOT, root=world.root)
+    config_now = world.read("default")
+    assert not [r for r in config_now.get("profile_routes") or [] if r["name"].startswith("ctx_discord_policy:")]
+    assert roles(world) == ["999"]
+
+
+def test_a_failed_finish_does_not_count_as_letting_members_in_when_the_route_changes_later(world):
+    """Members count as let in only once that was written: after a finish that could not write, changing the
+    member profile (a new route) waits for the new route to be in force like a first admission."""
+    world.make_profile("members2", member_profile_config())
+    activate(world)
+    world.restart()
+    world.fail_write.add("default")
+    with pytest.raises(hermes_api.ConfigNotWritable):
+        manage.finish(BOT, GUILD, by=OP, root=world.root)
+    world.fail_write.clear()
+    report = manage.set_profiles(BOT, GUILD, by=OP, members="members2", root=world.root)
+    assert report.admitted == [] and "restart" in report.pending[GUILD] and roles(world) == ["999"]
+    world.restart()
+    assert manage.reconcile(BOT, root=world.root).admitted == [GUILD] and ROLE in roles(world)

@@ -6,9 +6,12 @@ values, the value before the plugin's first write (or that there was none) and t
 mappings it created. Routes carry their own mark (the ``ctx_discord_policy:`` name prefix); the ledger keeps
 when each route was last written, which decides when it is in force (``liveness``).
 
-The ledger is written before the configuration it describes (an intent record): a crash between the two
-leaves the ledger claiming an entry the file lacks, which the next reconcile corrects; never a file entry the
-plugin would not recognise as its own.
+The ledger is written before the configuration it describes (an intent record, :func:`intent`) and again
+after it: a write that fails or a crash between the two leaves the ledger claiming an entry the file lacks,
+which the next reconcile corrects; never a file entry the plugin would not recognise as its own. So the intent
+record claims what the ledger claimed before the run **and** what it claims after it (an entry the run takes
+out stays the plugin's until the file without it is written), and it records a server's members as let in
+only where the ledger did so before the run as well.
 """
 
 from __future__ import annotations
@@ -70,3 +73,31 @@ def prune(ledger: dict[str, Any]) -> None:
 
 def clone(ledger: dict[str, Any]) -> dict[str, Any]:
     return copy.deepcopy(ledger)
+
+
+def intent(before: dict[str, Any], after: dict[str, Any]) -> dict[str, Any]:
+    """The ledger to save before a write: ``after`` (the ledger once the write is done), widened by every claim of
+    ``before`` and narrowed to the servers both let in.
+
+    Without the widening, a write that takes the member role out and fails would leave the role in the file and
+    out of the ledger: a foreign entry the plugin never removes again, which keeps members let in after their
+    server is paused or its routes are gone. Without the narrowing, a write that lets members in and fails would
+    count them as let in before their admission was ever written."""
+    out = copy.deepcopy(after)
+    for profile, old in (before.get("files") or {}).items():
+        new = file_entry(out, profile)
+        for key, record in (old.get("lists") or {}).items():
+            have = new["lists"].get(key)
+            if have is None:
+                new["lists"][key] = copy.deepcopy(record)
+                continue
+            have["added"] = sorted(set(have.get("added") or ()) | set(record.get("added") or ()))
+            have["key_created"] = bool(have.get("key_created") or record.get("key_created"))
+            created = [list(p) for p in have.get("created") or ()]
+            created += [list(p) for p in record.get("created") or () if list(p) not in created]
+            have["created"] = created
+        for key, record in (old.get("scalars") or {}).items():
+            new["scalars"].setdefault(key, copy.deepcopy(record))
+    out["admitted"] = sorted(set(out.get("admitted") or ()) & set(before.get("admitted") or ()))
+    prune(out)
+    return out
