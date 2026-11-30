@@ -355,13 +355,15 @@ def check_guidance(
     *,
     budget: Optional[int],
     capabilities: Mapping[str, str],
+    silence: bool = True,
 ) -> GuidanceCheck:
     """Save-time check of a server guidance text for the editor (DESIGN §7.3, §7.5).
 
     Measures the text against the operator's cap and against the room the context budget leaves in the
     tightest lane and mode where the guidance would appear (public lanes always, operator lanes when
     switched on), assuming the longest names Discord can render. ``capabilities`` maps each lane to its
-    capability section as the runtime would generate it for this guild.
+    capability section as the runtime would generate it for this guild; ``silence`` is the same Hermes
+    capability :func:`assemble` takes, so an ambient turn is measured with the template it really gets.
     """
     budget = _check_budget(budget)
     settings = _mapping(settings)
@@ -380,7 +382,8 @@ def check_guidance(
     if budget is not None:
         overrides = _overrides(guild, [])
         overhead = len(SEPARATOR) + len(_guidance_section("", False))
-        room = max(0, min(budget - len(_fixed_text(settings, mode, caps[lane], values, overrides, [])) - overhead
+        room = max(0, min(budget - len(_fixed_text(settings, mode, caps[lane], values, overrides, [], silence))
+                          - overhead
                           for lane in lanes for mode in MODES))
 
     problems: list[str] = []

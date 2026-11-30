@@ -447,3 +447,30 @@ def test_check_guidance_needs_the_capability_text_of_every_lane_it_covers(a):
         a.check_guidance("hi", {}, make_guild(guild_in_operator_lane=True), budget=9500,
                          capabilities={"public": CAP_PUBLIC})
     assert a.check_guidance("hi", {}, make_guild(), budget=9500, capabilities={"public": CAP_PUBLIC}).fits
+
+
+@pytest.mark.parametrize("silence", [True, False])
+def test_check_guidance_measures_the_ambient_template_the_turn_gets(a, silence):
+    """Whether an ambient turn may end in silence decides its template (``ambient`` or ``ambient_answer``);
+    the save-time check measures the same one, so what it accepts is never shortened at runtime and what
+    it refuses really does not fit."""
+    other = "ambient" if not silence else "ambient_answer"
+    used = "ambient_answer" if not silence else "ambient"
+    long_template = "Keep to the topic of the channel. " * 60
+    worst = "W" * 100
+
+    def guild_with(text, template):
+        return make_guild(text, template_overrides={template: long_template})
+
+    # A long override of the template this Hermes does not use changes nothing; of the one it uses, it does.
+    base = a.check_guidance("hi", {}, make_guild(), budget=4000, capabilities=CAPS, silence=silence)
+    unused = a.check_guidance("hi", {}, guild_with("hi", other), budget=4000, capabilities=CAPS, silence=silence)
+    tight = a.check_guidance("hi", {}, guild_with("hi", used), budget=4000, capabilities=CAPS, silence=silence)
+    assert unused.room == base.room and tight.room < base.room
+    for text, fits in (("y" * (tight.room - 2), True), ("y" * (tight.room + 1), False)):
+        guild = guild_with(text, used)
+        check = a.check_guidance(text, {}, guild, budget=4000, capabilities=CAPS, silence=silence)
+        out = a.assemble({}, guild, lane="public", mode="ambient", capability=CAP_PUBLIC, budget=4000,
+                         server_name=worst, channel_name=worst, channel_id="9" * 20, bot_display_name=worst,
+                         silence=silence)
+        assert check.fits is fits and (out.guidance == "included") is fits, (len(text), check, out.guidance)

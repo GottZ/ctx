@@ -414,10 +414,14 @@ def test_every_store_field_that_reaches_the_configuration_is_read_only_on_the_pa
     base, _ = web.schema.validate_guild(base)
 
     def plan(guild):
-        snap = web.file.Snapshot("ok", {"schema": 2, "bots": {BOT: {"guilds": {GUILD: guild}}}, "audit": []})
+        # A bot without a general member profile gets no server routes at all (the catch-all needs one), so
+        # every field would look ineffective: the plan is derived for a bot that has one.
+        bot = {"guilds": {GUILD: guild}, "general_profile": "general"}
+        snap = web.file.Snapshot("ok", {"schema": 2, "bots": {BOT: bot}, "audit": []})
         return manage.plan_for(snap, BOT, root=web.root, caps=caps).desired
 
     reference = plan(base)
+    assert [s.guild_id for s in reference.servers] == [GUILD], "the reference plan must route the server"
     store_owned = {"rev", "bound_by", "bound_at", "updated_by", "updated_at"}
     leaves = [p for p in web.schema.field_paths() if p not in store_owned]
     assert sorted(leaves) == sorted(ALTERNATE), "a new schema field needs an alternate value here"
@@ -605,9 +609,23 @@ def test_preview_assembles_the_unsaved_draft_and_writes_nothing(web):
     body = response.body
     assert "> Talk about" in body["text"] and body["guidance"] == "included"
     assert [s["kind"] for s in body["sections"]] == ["frame", "capability", "conversation", "guidance"]
-    assert body["capability_source"] == "approximate" and body["budget"] == 9500
+    assert body["capability_source"] == "runtime" and body["budget"] == 9500
     assert "{botname}" in body["unknown_placeholders"]
     assert path.stat().st_mtime_ns == before and web.store.read().guild(BOT, GUILD)["rev"] == rev
+
+
+@pytest.mark.parametrize("lane", ["public", "operator"])
+@pytest.mark.parametrize("history", [True, False])
+def test_preview_shows_exactly_the_capability_section_a_turn_gets(web, anchor, lane, history):
+    """One source: the page's capability section is ``dsp.turn.context.capability_text`` for the same server."""
+    rev = _bind(web)
+    web.ops.update_fields(web.store, BOT, GUILD, {"lanes.channel_history.enabled": history,
+                                                  "lanes.channel_history.max_limit": 37}, by=OP,
+                          expected_rev=rev)
+    body = web.call("POST", "/preview", {"bot": BOT, "guild": GUILD, "lane": lane, "mode": "direct"}).body
+    expected = anchor.mod("turn.context").capability_text(lane, web.store.read().guild(BOT, GUILD))
+    assert [s["text"] for s in body["sections"] if s["kind"] == "capability"] == [expected.strip("\n")]
+    assert expected in body["text"] and ("up to 37 recent messages" in expected) is (lane == "public" and history)
 
 
 def test_preview_in_the_operator_lane_leaves_guidance_out_by_default(web):

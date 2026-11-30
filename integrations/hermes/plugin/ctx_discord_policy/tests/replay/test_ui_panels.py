@@ -506,13 +506,13 @@ async def test_preview_is_what_assemble_returns(ui, key, lane, mode):
 
         # Independent of the panel: the prompt engine with the same turn facts.
         from dsp import prompts
-        from dsp.ui.pages import guidance
+        from dsp.turn import context
 
         settings = {"frame_prompt": "You serve {server_name}.", "operator_label": "the host",
                     "guild_prompt_max_chars": 6000, "notify_operators": True}
         guild = ui.guild()
         expected = prompts.assemble(settings, guild, lane=lane, mode=mode,
-                                    capability=guidance.capability_sections(guild)[lane],
+                                    capability=context.capability_text(lane, guild),
                                     budget=prompts.budget_from_spill(None), server_name="Example Guild",
                                     channel_name="general", channel_id=str(PUBLIC_CHANNEL),
                                     bot_display_name="replay-bot", silence=False)
@@ -538,7 +538,7 @@ def _attachment_resolved(att):
 
 @pytest.mark.parametrize(("filename", "data", "replace", "outcome"), [
     ("rules.md", "New rules.\n".encode(), True, "New rules.\n"),
-    ("rules.txt", "﻿More.".encode("utf-8"), False, "Old text.\n\nMore."),
+    ("rules.txt", "\ufeffMore.".encode("utf-8"), False, "Old text.\n\nMore."),
     ("rules.exe", b"x", True, "only .md and .txt"),
     ("rules.md", b"\xff\xfe\x00", True, "not UTF-8"),
     ("big.md", b"x" * (64 * 1024 + 1), True, "at most 65 536"),

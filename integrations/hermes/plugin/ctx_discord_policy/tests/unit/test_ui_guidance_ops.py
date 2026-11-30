@@ -201,3 +201,27 @@ def test_a_held_back_diff_is_not_stuck_after_a_restart_or_during_a_flush(env, mo
     finally:
         config.set_reader(None)
 
+
+
+@pytest.mark.parametrize("silence", [True, False])
+def test_the_guidance_page_checks_and_previews_with_the_turns_capability_text_and_template(anchor, silence):
+    """``/policy`` → Guidance measures a text the way a turn of this Hermes gets it: the capability section of
+    ``dsp.turn.context.capability_text`` and the ambient template that Hermes' silence capability selects."""
+    guidance = anchor.mod("ui.pages.guidance")
+    context, prompts_mod, schema = anchor.mod("turn.context"), anchor.mod("prompts"), anchor.mod("store.schema")
+    guild = schema.guild_defaults()
+    guild["lanes"]["channel_history"]["max_limit"] = 37
+    guild["prompts"]["template_overrides"] = {"ambient_answer": "Keep to the topic of the channel. " * 60}
+    settings = {"guild_prompt_max_chars": 6000}
+    binding = SimpleNamespace(root=anchor.home, spill=lambda home: None,
+                              hermes_caps=SimpleNamespace(ambient_silence=silence))
+    ctx = SimpleNamespace(guild=guild, binding=binding, general_profile="members", settings=lambda: settings)
+    assert guidance.capability_sections(guild) == {lane: context.capability_text(lane, guild)
+                                                   for lane in ("public", "operator")}
+    expected = prompts_mod.check_guidance("hi", settings, guild, budget=9500, silence=silence,
+                                          capabilities={lane: context.capability_text(lane, guild)
+                                                        for lane in ("public", "operator")})
+    assert guidance.check(ctx, "hi") == expected
+    other = prompts_mod.check_guidance("hi", settings, guild, budget=9500, silence=not silence,
+                                       capabilities=guidance.capability_sections(guild))
+    assert other.room != expected.room

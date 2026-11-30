@@ -32,6 +32,7 @@ from ..prompts.assemble import GUIDANCE_HEADER
 from ..store import checks, ops, schema
 from ..store.file import ConflictError, PolicyStore, Snapshot, StoreError
 from ..store.schema import SchemaError, is_snowflake
+from ..turn import context as turn_context
 from . import catalog, directory, policy_view, settings_io, sources
 from .responses import WebResponse, error, ok, redact_paths
 
@@ -613,34 +614,6 @@ def post_import(req: WebRequest, bot: str, guild: str) -> WebResponse:
     return ok({"guild": _after_write(req, bot, guild), "warnings": warnings, "changed": True, "ignored": ignored})
 
 
-def capability_text(lane: str, guild: dict) -> tuple[str, str]:
-    """``(text, source)``: the capability section a turn of ``lane`` gets in this server. The turn layer's own
-    text when it offers one (``dsp.turn.context.capability_text(lane, guild)``), else a stand-in that names
-    what the page knows (``approximate``)."""
-    try:
-        from ..turn import context as turn_context  # type: ignore[attr-defined]
-
-        make = getattr(turn_context, "capability_text", None)
-        if callable(make):
-            return str(make(lane, guild)), "runtime"
-    except Exception:
-        pass
-    if lane == "operator":
-        return ("[Capability lane: operator]\nThis turn was written by an operator of this bot. Tool use follows the "
-                "operator's normal Hermes permissions and approvals."), "approximate"
-    lanes = guild.get("lanes") or {}
-    history = lanes.get("channel_history") or {}
-    allowed = []
-    if history.get("enabled"):
-        allowed.append(f"read up to {history.get('max_limit', 100)} recent messages of this Discord channel "
-                       "(policy_channel_history, only messages everyone in this conversation may read)")
-    text = ("[Capability lane: public]\nThis turn was written by a member of this server, not by an operator. It "
-            "runs in the server's restricted Hermes profile and has only that profile's tools.")
-    if allowed:
-        text += " Members' turns may: " + "; ".join(allowed) + "."
-    return text, "approximate"
-
-
 def _sections(text: str, capability: str, mode: str) -> list[dict[str, str]]:
     marks = [("frame", "Operator frame", 0)]
     at_cap = text.find(capability)
@@ -690,15 +663,18 @@ def post_preview(req: WebRequest) -> WebResponse:
     bot_found = bot_dir(req, bot)
     channel = str(body.get("channel") or "")
     channel_name = next((c.get("name") for c in found.channels if str(c.get("id")) == channel), "") if channel else ""
-    made = {name: capability_text(name, guild) for name in prompts.LANES}
-    capabilities = {name: text for name, (text, _source) in made.items()}
+    # The capability section is the one a turn gets (``dsp.turn.context``); ``capability_source`` stays in the
+    # page API for the bundle, which marks anything but ``runtime`` as approximate.
+    capabilities = {name: turn_context.capability_text(name, guild) for name in prompts.LANES}
     budget = prompts.budget_from_spill(req.backend.spill_config())
+    silence = _silence()
     assembled = prompts.assemble(settings, guild, lane=lane, mode=mode, capability=capabilities[lane], budget=budget,
                                  server_name=found.name or "", channel_name=channel_name or "", channel_id=channel,
-                                 bot_display_name=bot_found.bot_name or "", silence=_silence())
-    check = prompts.check_guidance(guild["prompts"]["guild"], settings, guild, budget=budget, capabilities=capabilities)
+                                 bot_display_name=bot_found.bot_name or "", silence=silence)
+    check = prompts.check_guidance(guild["prompts"]["guild"], settings, guild, budget=budget, capabilities=capabilities,
+                                   silence=silence)
     return ok({"text": assembled.text, "sections": _sections(assembled.text, capabilities[lane].strip("\n"), mode),
-               "capability_source": made[lane][1],
+               "capability_source": "runtime",
                "length": assembled.length, "budget": assembled.budget, "over_budget": assembled.over_budget,
                "guidance": assembled.guidance, "guidance_chars": assembled.guidance_chars,
                "guidance_chars_used": assembled.guidance_chars_used, "truncated_by": list(assembled.truncated_by),
