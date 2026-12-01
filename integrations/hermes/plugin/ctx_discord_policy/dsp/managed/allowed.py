@@ -845,8 +845,13 @@ def findings(config: Mapping[str, Any], *, context: Context = Context(),
         return [Finding("", REQUIRED, "the configuration is not a mapping")]
     for key, item in config.items():
         visit((str(key),), item)
+    # A ${...} reference is locked; where the path is not classified as well, the locked reason is the one that
+    # counts (an entry for the path would not open it), so that is the finding.
+    refs = env_ref_findings(config)
+    referenced = {f.path for f in refs}
+    out = [f for f in out if not (f.kind == UNCLASSIFIED and f.path in referenced)]
     seen = {f.path for f in out}
-    out += [f for f in env_ref_findings(config) if f.path not in seen]
+    out += [f for f in refs if f.path not in seen]
     for path, spec in REQUIRED_VALUES.items():
         if path not in seen_required:
             wanted = context.workspace if spec.value is WORKSPACE else spec.value

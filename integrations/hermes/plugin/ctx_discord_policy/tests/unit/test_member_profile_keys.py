@@ -474,6 +474,48 @@ def test_suggestions_without_hermes_offer_the_known_keys_and_what_member_profile
     assert "zq-region-7" not in str(body)                                # names, never values
 
 
+def test_what_the_page_says_a_member_profile_carries_is_exactly_what_entries_open(world, monkeypatch):
+    """Offered as carried: the findings an entry opens, in the file as written, as Hermes loads it (an overlay) and
+    in the .env, each as an entry that opens it (a block classified key by key is never offered whole). Never a
+    locked key, a refused value, a ${...} reference under a key nobody classified, or what the home adds: allowing
+    every carried entry leaves exactly those."""
+    _hermes_loads(monkeypatch, {"newblock": {"mode": "x"}})
+    data = world.read("members")
+    data["curator"] = {"note": "${MY_PROVIDER_REGION}"}                  # not classified, but a reference: locked
+    data["context"] = {"engine": "elsewhere"}                            # a refused value
+    data.setdefault("security", {})["website_blocklist"] = {"enabled": True, "rules_next": ["x"]}
+    world.write("members", data)
+    (world.home("members") / "gateway.json").write_text('{"platforms": {"telegram": {"enabled": true}}}',
+                                                        encoding="utf-8")
+    (world.home("members") / "hooks").mkdir()
+    (world.home("members") / "hooks" / "handler.py").write_text("x = 1\n", encoding="utf-8")
+    hooks._CHECKS.clear()
+    suggestions = member_profiles.key_suggestions(world.root)["suggestions"]
+    carried = {s["key"] for s in suggestions if s["carried_by"]}
+    assert carried == {"newblock.mode", "security.website_blocklist.rules_next", "env:MY_PROVIDER_REGION"}, carried
+    assert not {s["key"] for s in suggestions} & {"curator.note", "context", "context.engine",
+                                                   "security.website_blocklist"}
+    _settings(world, ", ".join(sorted(carried)))
+    result = manage.check_member_profile("members", world.root)
+    assert not [f.path for f in result.findings if f.unlockable], result.problems
+    assert {f.path: f.kind for f in result.findings} == {"curator.note": allowed.LOCKED,
+                                                         "context.engine": allowed.LOCKED}
+    assert any("gateway.json holds settings" in p for p in result.problems)
+    assert any("gateway hook handlers" in p for p in result.problems)
+    _settings(world, ", ".join(sorted(carried | {"curator"})))         # an entry does not open the reference
+    assert {f.path: f.kind for f in manage.check_member_profile("members", world.root).findings}["curator.note"] \
+        == allowed.LOCKED
+
+
+def test_a_reference_under_a_key_nobody_classified_is_reported_as_locked(world):
+    found = allowed.findings({"curator": {"note": "${X}", "enabled": True}})
+    kinds = {f.path: f.kind for f in found}
+    assert kinds["curator.note"] == allowed.LOCKED and kinds["curator.enabled"] == allowed.UNCLASSIFIED
+    opened = {f.path: f.kind for f in allowed.findings({"curator": {"note": "${X}"}}, unlocked=["curator"])
+              if f.kind != allowed.REQUIRED}
+    assert opened == {"curator.note": allowed.LOCKED}
+
+
 def test_suggestions_from_hermes_defaults_never_offer_a_locked_or_required_path_or_a_mixed_block(world, monkeypatch):
     monkeypatch.setattr(hermes_api, "default_config_paths", lambda: [
         "hooks", "hooks.pre_tool_call", "gateway", "gateway.proxy_url", "gateway.bot_loop_guard", "gateway.strict",

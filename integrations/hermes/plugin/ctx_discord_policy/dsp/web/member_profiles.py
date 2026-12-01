@@ -31,8 +31,11 @@ DEPTH = 2          # a suggestion names a key and at most one level below it
 
 def _carried(root: Path) -> tuple[dict[str, set[str]], dict[str, set[str]]]:
     """``(key path -> profiles, env:<NAME> -> profiles)``: what the policy's member profiles carry that the
-    allowlist itself does not let through. The operator's own entries are left out on purpose (``unlocked=()``):
-    a key they already allowed is still one the profile carries."""
+    allowlist itself does not let through and an entry would open: the findings an operator may allow
+    (``Finding.unlockable``), in the file as written and as Hermes loads it (the managed overlay), and in the
+    ``.env``s. A locked key, a refused value, a ``${...}`` reference and what the home adds are never offered: no
+    entry opens them. The operator's own entries are left out on purpose (``unlocked=()``): a key they already
+    allowed is still one the profile carries."""
     from .. import hermes_api, manage
     from ..managed import allowed, restricted
 
@@ -44,7 +47,8 @@ def _carried(root: Path) -> tuple[dict[str, set[str]], dict[str, set[str]]]:
         home = hermes_api.profile_home(name, root)
         config = hermes_api.read_config_plain(home)
         if isinstance(config, dict):
-            for finding in allowed.findings(config, context=restricted.context(home), unlocked=()):
+            raw = tuple(allowed.findings(config, context=restricted.context(home), unlocked=()))
+            for finding in raw + restricted.effective_findings(config, home, raw, unlocked=()):
                 if finding.unlockable:
                     paths.setdefault(_suggested(finding.path), set()).add(name)
         for finding in restricted.env_check(home, unlocked=()):
@@ -101,15 +105,21 @@ def key_suggestions(root: Path) -> dict[str, Any]:
 
 
 def _suggested(path: str) -> str:
-    """The entry offered for a finding at ``path``: the deliberately unclassified key it lies in, else the path cut
-    to :data:`DEPTH` segments."""
+    """The entry offered for a finding at ``path`` (a path that is not classified): the deliberately unclassified key
+    it lies in, else the path cut to :data:`DEPTH` segments, or longer where that cut is itself classified (a block
+    whose keys are classified one by one is never offered whole), so the entry opens the finding."""
+    from .. import hermes_api
     from ..managed import allowed
 
     parts = allowed.split(path)
     for size in range(1, len(parts) + 1):
         if ".".join(parts[:size]) in allowed.UNCLASSIFIED_KNOWN:
             return ".".join(parts[:size])
-    return ".".join(parts[:DEPTH])
+    platforms = hermes_api.platform_names()
+    for size in range(min(DEPTH, len(parts)), len(parts) + 1):
+        if allowed.classify(".".join(parts[:size]), platforms=platforms) == allowed.UNCLASSIFIED:
+            return ".".join(parts[:size])
+    return path
 
 
 def _known_why(path: str) -> str:
