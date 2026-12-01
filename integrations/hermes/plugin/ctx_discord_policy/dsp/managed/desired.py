@@ -178,8 +178,9 @@ def member_wish(profile: str, home: Any, skills: Iterable[str] = (), toolsets_of
     """A member profile's file: the values the allowlist requires (``allowed.REQUIRED_VALUES``), its working
     directory being ``home``'s (``workspace.path``; the configuration manager creates the folder), every skill of
     the profile (``skills``) disabled, in Hermes' global list and in its list for Discord, and every toolset Hermes
-    could give a member's Discord turn but :data:`ALLOWED_TOOLSETS` (``toolsets_off``, ``restricted.toolsets_off``)
-    in ``agent.disabled_toolsets``, which Hermes subtracts last on every path of its resolver and in the turn. Both
+    could give a member's Discord turn but :data:`ALLOWED_TOOLSETS` (``toolsets_off``,
+    ``restricted.toolsets_to_disable``) in ``agent.disabled_toolsets``, which Hermes subtracts last on every path of
+    its resolver and in the turn. Both
     lists are written entry by entry: an entry the operator put there stays, also when the plugin gives back
     what it wrote.
 

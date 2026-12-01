@@ -55,7 +55,7 @@ class Context:
     """What the rules need to know besides the file: the profile's working directory (``terminal.cwd``), the
     plugins that may be enabled (the plugin, Hermes' bundled platform adapters and the platform plugins Hermes
     installed into the profile by default), Hermes' platform names, and the toolsets ``agent.disabled_toolsets``
-    must name (``restricted.toolsets_off``: every toolset Hermes could give a member's Discord turn but the
+    must name (``restricted.toolsets_to_disable``: every toolset Hermes could give a member's Discord turn but the
     plugin's; empty without Hermes, None where Hermes cannot say)."""
     workspace: Optional[str] = None
     platform_plugins: frozenset[str] = frozenset()
