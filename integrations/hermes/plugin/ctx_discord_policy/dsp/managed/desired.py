@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from typing import Optional
+from typing import Any, Iterable, Optional
 
 from ..capabilities import Capabilities
 
@@ -47,6 +47,9 @@ class Desired:
     # Servers the store knows that get no routes (deactivated, or without a member profile), with their member
     # role: while Hermes' allowlist holds that role by an entry the plugin cannot take out, their routes stay.
     dormant: tuple[Server, ...] = ()
+    # The operator's member_profile_keys in effect (dsp.config.member_profile_keys): what the member-profile check
+    # additionally lets through (allowed.findings, allowed.env_findings).
+    unlocked: tuple[str, ...] = ()
 
     @property
     def configured(self) -> bool:
@@ -161,9 +164,21 @@ def owner_wish(profile: str) -> FileWish:
     return FileWish(profile, scalars={"approvals.approvers": []})
 
 
-def member_wish(profile: str) -> FileWish:
-    return FileWish(profile, scalars={
-        "platform_toolsets.discord": list(MEMBER_TOOLSETS),
-        "gateway.strict": True,
-        "gateway.trust_recent_files": False,
-    })
+SKILLS_OFF_KEY = "skills.platform_disabled.discord"
+SKILLS_DISABLED_KEY = "skills.disabled"
+
+
+def member_wish(profile: str, home: Any, skills: Iterable[str] = ()) -> FileWish:
+    """A member profile's file: the values the allowlist requires (``allowed.REQUIRED_VALUES``), its working
+    directory being ``home``'s (``workspace.path``; the configuration manager creates the folder), and every
+    skill of the profile (``skills``) disabled, in Hermes' global list and in its list for Discord: a member who
+    types ``/<skill>`` or ``/<bundle>`` would load it into their turn, a path Hermes does not gate by admin rights
+    (``gateway/run_inbound.py:_hm_skill_slash_rewrite``, ``_hm_bundle_slash_rewrite``). Only the global list
+    reliably stops Hermes' essential skill (``hermes-agent``): the loader (``tools/skills_tool.py:
+    _is_skill_disabled``) reads it always, the per-platform list only for a platform bound at that point. The
+    Discord list stays as a second barrier for every other skill."""
+    from . import allowed, workspace
+
+    names = {str(s) for s in skills if str(s).strip()}
+    return FileWish(profile, lists={SKILLS_DISABLED_KEY: set(names), SKILLS_OFF_KEY: set(names)},
+                    scalars=allowed.required_values(workspace.path(home)))

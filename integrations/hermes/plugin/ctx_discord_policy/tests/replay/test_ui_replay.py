@@ -255,11 +255,12 @@ async def test_operator_activates_in_two_steps(ui):
         profiles = panel(await choose(h, role_page, custom_id(role_page, "act_role"), [MEMBER_ROLE], user=OP_ID,
                                       perms=PLAIN, component_type=6, resolved=roles_resolved(MEMBER_ROLE)))
         select = [c for c in controls(profiles) if c["type"] == 3][0]
-        assert [o["value"] for o in select["options"]] == ["fresh", "members", "wide"]   # never "default"
+        # 4.1.0: only profiles that pass the check once prepared are offered; never "default"
+        assert [o["value"] for o in select["options"]] == ["fresh", "members"]
         descriptions = {o["value"]: o.get("description", "") for o in select["options"]}
         assert descriptions["members"] == "passes the member-profile check"
-        assert descriptions["fresh"].startswith("3 findings: platform_toolsets.discord")  # before preparing
-        assert descriptions["wide"].startswith("4 findings:")
+        assert descriptions["fresh"] == "passes once the plugin prepares it"
+        assert field(profiles, "Not offered").startswith("`wide`: plugins.enabled has another_plugin")
         assert "platform_toolsets.discord: [ctx_discord_policy, no_mcp]" in json.dumps(embed(profiles))
         assert ui.raw() == ""                                                # choosing writes nothing
 
@@ -326,6 +327,22 @@ async def test_a_profile_that_stays_wide_is_refused_before_anything_is_written(u
         assert "Activate" not in labels(preview)
         assert "another_plugin" in field(preview, "Can't activate")
         assert ui.snapshot() == before
+    finally:
+        await h.close()
+
+
+async def test_without_a_profile_that_can_be_chosen_the_activation_says_what_to_do(ui):
+    for name in ("fresh", "members"):
+        ui.world.make_profile(name, {"plugins": {"enabled": ["another_plugin"]}})
+    h = await harness(ui)
+    try:
+        home = panel(await command(h, user=OP_ID, perms=PLAIN))
+        page = panel(await click(h, home, custom_id(home, "act"), user=OP_ID, perms=PLAIN))
+        page = panel(await click(h, page, custom_id(page, "act_all"), user=OP_ID, perms=PLAIN))
+        assert not [c for c in controls(page) if c["type"] == 3]              # nothing to choose from
+        assert "No profile passes the member-profile check once prepared" in field(page, "No profile to choose")
+        assert "hermes ctx-discord-policy check-profile <name>" in field(page, "No profile to choose")
+        assert field(page, "Not offered").count("plugins.enabled has another_plugin") == 3
     finally:
         await h.close()
 

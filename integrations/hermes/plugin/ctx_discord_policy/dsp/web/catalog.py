@@ -1,11 +1,14 @@
 """What the settings page may edit, and what it only shows.
 
 :data:`SECTIONS` are the page's editable sections: plain settings of the policy store that reach no Hermes
-configuration (each section saves on its own, with the server's ``rev``). :data:`READONLY` are the store
-fields an operator's action carries into Hermes' configuration (``dsp.manage.plan_for`` reads them: the
-state, the member role, the profiles, the conversation and excluded channels, the wake names): the page shows
-them and never writes them, not by a form, a reset or an import. A unit test derives the second list from
-``plan_for`` itself, so a field that starts to reach the configuration cannot stay editable here.
+configuration (each section saves on its own, with the server's ``rev``). :data:`OPERATOR_FIELDS` are the store
+fields an operator's action carries into Hermes' configuration (``dsp.manage.plan_for`` reads them: the state,
+the member role, the profiles, the conversation and excluded channels, the wake names): no form, reset or import
+writes them. Of those, :data:`READONLY` the page only shows; :data:`STORE_ONLY` (the profiles) it also lets an
+operator choose, through its own route (``dsp.web.member_profiles``), which checks the profile like ``/policy``
+does (``dsp.manage.require_member_profile``) and writes the policy store only: Hermes' configuration follows at
+the next operator action that applies it. A unit test derives the operator fields from ``plan_for`` itself, so a
+field that starts to reach the configuration cannot become a form field here.
 
 Limits restate the schema for the browser's provisional checks; the server's ``validate_guild`` stays
 authoritative (a unit test pins that the two agree).
@@ -53,16 +56,16 @@ SECTIONS: tuple[Section, ...] = (
 BY_KEY: dict[str, Section] = {s.key: s for s in SECTIONS}
 WRITABLE: frozenset[str] = frozenset(p for s in SECTIONS for p in s.fields)
 
-# Store fields that reach Hermes' configuration through an operator's action (dsp.manage.plan_for).
-READONLY: tuple[dict[str, Any], ...] = (
+# Store fields that reach Hermes' configuration through an operator's action (dsp.manage.plan_for), in page order.
+OPERATOR_FIELDS: tuple[dict[str, Any], ...] = (
     {"path": "state", "label": "State", "kind": "state",
      "help": "pending: routes written, members are let in once an operator finishes after a gateway restart; "
              "active: members are let in; paused: members are out, routes stay."},
     {"path": "admission.member_role", "label": "Member role", "kind": "role",
      "help": "Holders of this role are let in (the server's own id is its @everyone role)."},
-    {"path": "profiles.members", "label": "Members' profile", "kind": "profile",
+    {"path": "profiles.members", "label": "Members' profile", "kind": "profile", "store_only": True,
      "help": "The restricted Hermes profile members' turns run in. Empty: the bot's general member profile."},
-    {"path": "profiles.operators", "label": "Operators' profile", "kind": "profile",
+    {"path": "profiles.operators", "label": "Operators' profile", "kind": "profile", "store_only": True,
      "help": "Where the operators' turns in this server run. Empty: the default profile."},
     {"path": "conversation.ambient_channels", "label": "Conversation channels", "kind": "channel_list",
      "help": "Channels where the bot answers without being addressed."},
@@ -72,8 +75,13 @@ READONLY: tuple[dict[str, Any], ...] = (
      "help": "Messages that start with one of these names address the bot (where Hermes supports it). "
              "Operators set them in /policy (Identity → Wake words…)."},
 )
-READONLY_PATHS: frozenset[str] = frozenset(r["path"] for r in READONLY) | frozenset(
+READONLY: tuple[dict[str, Any], ...] = tuple(r for r in OPERATOR_FIELDS if not r.get("store_only"))
+# Chosen on the page through the profile route only (User decision 2026-12-01: profile choice with autocomplete on
+# the settings page as well), never by a form, a reset or an import.
+STORE_ONLY: tuple[dict[str, Any], ...] = tuple(r for r in OPERATOR_FIELDS if r.get("store_only"))
+READONLY_PATHS: frozenset[str] = frozenset(r["path"] for r in OPERATOR_FIELDS) | frozenset(
     {"profiles.set_by", "profiles.set_at"})
+STORE_ONLY_PATHS: frozenset[str] = frozenset(r["path"] for r in STORE_ONLY)
 # Bookkeeping the store owns: never a form field, never imported.
 BOOKKEEPING = frozenset({"state", "rev", "bound_by", "bound_at", "updated_by", "updated_at"})
 
@@ -140,6 +148,10 @@ def sections() -> list[dict[str, Any]]:
 
 def readonly() -> list[dict[str, Any]]:
     return [dict(r) for r in READONLY]
+
+
+def store_only() -> list[dict[str, Any]]:
+    return [dict(r) for r in STORE_ONLY]
 
 
 def section_of(path: str) -> Optional[str]:

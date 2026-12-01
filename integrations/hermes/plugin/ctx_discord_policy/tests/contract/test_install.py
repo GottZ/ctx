@@ -220,5 +220,6 @@ def test_every_hermes_name_the_plugin_imports_is_published_or_named_as_an_except
     hermes.write_report("unpublished-imports", {"names": sorted(unpublished)})
     named = api_mod.__doc__ or ""
     assert unpublished == {"hermes_cli.config_effective.load_user_config_effective",
-                           "hermes_cli.tools_config._get_platform_tools", "gateway.profile_routing"}
+                           "hermes_cli.tools_config._get_platform_tools", "gateway.profile_routing",
+                           "hermes_cli.config_effective._effective", "hermes_cli.managed_scope.load_managed_env"}
     assert all(f"``{name}``" in named for name in unpublished)

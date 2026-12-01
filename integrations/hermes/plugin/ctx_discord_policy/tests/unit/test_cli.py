@@ -42,6 +42,8 @@ def test_activate_then_finish_after_a_restart(world, capsys):
     assert run("activate", GUILD, "--role", "everyone", "--members-profile", "members") == 0
     out = capsys.readouterr().out
     assert "members are not let in" in out and "restart the gateway" in out
+    # what only a restart renews (executed: tests/contract/test_member_profile.py, a member session across the upgrade)
+    assert "keeps the system prompt it was built with" in out and "refresh-prompts` does not take" in out
     snap = manage.store(world.root).read()
     assert snap.guild(BOT, GUILD)["state"] == "pending"
     assert snap.guild(BOT, GUILD)["admission"]["member_role"] == GUILD           # everyone = the server's id

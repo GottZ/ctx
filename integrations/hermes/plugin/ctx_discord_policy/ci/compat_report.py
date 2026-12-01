@@ -12,7 +12,8 @@ Subcommands (used by ``.github/workflows/hermes-ctx-discord-policy-upstream.yml`
 ``summarize ARTIFACTS --expect main,v1.2.3 --refs-result R --out report.json [--summary FILE]``
     Reads, per ref, ``compat-<ref>/junit.xml`` (every contract test) and sorts every finding into one category:
     ``security`` (a failed or skipped contract test of the protection: Hermes' own gates on the configuration the
-    plugin writes, the plugin's hooks on real Hermes, the install scan), ``comfort`` (a failed test of
+    plugin writes, the plugin's hooks on real Hermes, the install scan, a Hermes configuration key the
+    member-profile allowlist does not classify), ``comfort`` (a failed test of
     ``/policy`` or the settings page), ``infrastructure`` (no refs, a ref whose job produced no test results).
 
 ``issues report.json --repo OWNER/NAME [--run-url URL] [--label L] [--title-prefix T] [--dry-run]``
@@ -46,6 +47,8 @@ RELEASE_TAG = re.compile(r"v\d+\.\d+\.\d+")
 REF_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 COMFORT_TESTS = {"test_ui_contract", "test_dashboard_api", "test_dashboard_sources_contract",
                  "test_dashboard_desktop"}
+# Always security, whatever a test's name says: a key of Hermes the member-profile allowlist does not know.
+SECURITY_TESTS = {"test_config_keys"}
 COMFORT_SUFFIX = "_comfort"
 CATEGORIES = ("security", "comfort", "infrastructure")
 TITLES = {
@@ -103,6 +106,8 @@ def cmd_refs(args: argparse.Namespace) -> int:
 def test_category(classname: str, name: str) -> str:
     module = classname.rsplit(".", 1)[-1]
     base = name.split("[", 1)[0]
+    if module in SECURITY_TESTS:
+        return "security"
     return "comfort" if module in COMFORT_TESTS or base.endswith(COMFORT_SUFFIX) else "security"
 
 

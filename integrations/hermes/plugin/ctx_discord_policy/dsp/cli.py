@@ -16,7 +16,7 @@ from typing import Any, Optional
 
 from . import __version__, capabilities, config, hermes_api, manage
 from .managed import apply as apply_mod
-from .managed import effective, ledger, restricted
+from .managed import effective, ledger
 from .managed.liveness import gateway_start
 from .store import migrate, ops
 from .store.file import StoreError
@@ -68,8 +68,10 @@ def _print_report(report: apply_mod.Report, *, verify: Optional[list[str]] = Non
     for problem in report.problems:
         print(f"problem: {problem}")
     if report.restart_needed and not report.dry_run:
-        print("restart the gateway so it reads the new routes and admin lists; then run "
-              "`hermes ctx-discord-policy finish <server id>` for a pending server")
+        print("restart the gateway (`hermes gateway restart` for Hermes' gateway service) so it reads the new routes, "
+              "admin lists and member-profile settings: until then a member session that is running keeps the system "
+              "prompt it was built with, and `hermes sessions refresh-prompts` does not take the profile's memory "
+              "files out of it; then run `hermes ctx-discord-policy finish <server id>` for a pending server")
     for line in verify or ():
         print(f"PROBLEM (Hermes reads it differently): {line}")
 
@@ -110,6 +112,11 @@ def _status(args: argparse.Namespace) -> int:
         print(f"  written by plugin 3.x (schema {snapshot.migrated_from}): run `hermes ctx-discord-policy migrate`")
     ops_list, readable = config.operator_list(root)
     print(f"operators: {len(ops_list)}" + ("" if readable else " (the configuration cannot be read)"))
+    keys = config.member_profile_key_list(root)
+    print("additional settings member profiles may carry (member_profile_keys): "
+          + (", ".join(keys.entries) or "none") + ("" if keys.readable else " (the setting cannot be read)"))
+    for entry, why in keys.ignored:
+        print(f"  no effect: {entry}: {why}")
     caps = capabilities.probe()
     print("Hermes capabilities: " + ", ".join(f"{k}={'yes' if v else 'no'}" for k, v in caps.as_dict().items()))
     start = gateway_start(root)
@@ -146,7 +153,7 @@ def _status(args: argparse.Namespace) -> int:
 
 
 def _profile_check(args: argparse.Namespace) -> int:
-    result = restricted.check(args.name, _root())
+    result = manage.check_member_profile(args.name, _root())
     print(f"{args.name}: " + ("passes" if result.ok else "fails"))
     for problem in result.problems:
         print(f"  {problem}")
@@ -174,6 +181,13 @@ def _migrate(args: argparse.Namespace) -> int:
               and len(str(r["name"]).split(":")) == 3]
     for route in legacy:
         print(f"  the 3.x route {route.get('name')} (to {route.get('profile')!r}) is replaced by 4.0's routes")
+    if args.members_profile:
+        try:
+            manage.require_member_profile(args.members_profile, root)
+        except apply_mod.Refused as exc:
+            for problem in exc.problems:
+                print(f"refused: {problem}", file=sys.stderr)
+            return 1
     bot_id = _bot(args)
     if args.dry_run:
         print("the store would be written as schema 2 (a copy of the 3.x file is kept); then:")
@@ -316,7 +330,8 @@ def setup(parser: argparse.ArgumentParser) -> None:
     p = sub.add_parser("activate", help="start activating a server (routes now, members after a restart)")
     p.add_argument("guild")
     p.add_argument("--role", help="the member role's id, or 'everyone' for every member of the server")
-    p.add_argument("--members-profile", help="the restricted profile members' turns run in")
+    p.add_argument("--members-profile", help="the member profile members' turns run in (one that passes "
+                   "the member-profile check once prepared)")
     p.add_argument("--operators-profile", help="the profile the operators' turns in this server run in")
     p.add_argument("--dry-run", action="store_true")
     p.set_defaults(fn=_activate)
@@ -332,7 +347,8 @@ def setup(parser: argparse.ArgumentParser) -> None:
     p.set_defaults(fn=_deactivate)
     p = sub.add_parser("profiles", help="set a server's members' or operators' profile")
     p.add_argument("guild")
-    p.add_argument("--members", help="a restricted profile, or 'general'")
+    p.add_argument("--members", help="a member profile (one that passes the member-profile check once "
+                   "prepared), or 'general'")
     p.add_argument("--operators", help="a profile, or 'default'")
     p.set_defaults(fn=_profiles)
     p = sub.add_parser("role", help="set a server's member role ('everyone' for the server's @everyone role)")

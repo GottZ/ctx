@@ -1,0 +1,356 @@
+"""The member-profile allowlist (``dsp.managed.allowed``): classes, precedence, values, the operator's additions."""
+
+from __future__ import annotations
+
+import pytest
+
+from dsp.managed import allowed
+from dsp.managed.allowed import ALLOWED, LOCKED, REQUIRED, UNCLASSIFIED, Context, classify, findings
+
+WS = "/srv/hermes/profiles/members/ctx_discord_policy/workspace"
+CTX = Context(workspace=WS)
+
+
+def base(**extra) -> dict:
+    """The values the plugin writes, as ``required_values`` says (the same source ``member_wish`` uses)."""
+    config: dict = {}
+    for dotted_key, value in allowed.required_values(WS).items():
+        node = config
+        parts = dotted_key.split(".")
+        for part in parts[:-1]:
+            node = node.setdefault(part, {})
+        node[parts[-1]] = value
+    for key, value in extra.items():
+        if isinstance(value, dict) and isinstance(config.get(key), dict):
+            config[key] = {**config[key], **value}
+        else:
+            config[key] = value
+    return config
+
+
+def paths(found) -> list[tuple[str, str]]:
+    return [(f.path, f.kind) for f in found]
+
+
+def test_the_prepared_configuration_has_no_finding():
+    assert findings(base(), context=CTX) == []
+
+
+def test_required_values_are_what_the_table_asks_for():
+    values = allowed.required_values(WS)
+    assert values == {"platform_toolsets.discord": ["ctx_discord_policy", "no_mcp"], "gateway.strict": True,
+                      "gateway.trust_recent_files": False, "terminal.cwd": WS, "memory.memory_enabled": False,
+                      "memory.user_profile_enabled": False, "display.credits_notices": False}
+    values["platform_toolsets.discord"].append("x")                       # a copy, not the table's list
+    assert allowed.required_values(WS)["platform_toolsets.discord"] == ["ctx_discord_policy", "no_mcp"]
+
+
+@pytest.mark.parametrize("path, cls", [
+    ("terminal.cwd", REQUIRED), ("memory.memory_enabled", REQUIRED), ("platform_toolsets.discord", REQUIRED),
+    ("gateway.strict", REQUIRED), ("display.credits_notices", REQUIRED), ("display.show_cost", ALLOWED),
+    ("agent.max_turns", ALLOWED), ("model.default", ALLOWED), ("model", ALLOWED), ("providers.x.base_url", ALLOWED),
+    ("hooks.output_spill.enabled", ALLOWED), ("platform_toolsets.telegram", ALLOWED), ("personalities.pirate", ALLOWED),
+    ("approvals.mode", ALLOWED), ("discord.require_mention", ALLOWED), ("context.engine", ALLOWED),
+    ("hooks", LOCKED), ("hooks.pre_llm_call", LOCKED), ("hooks.output_spill.directory", LOCKED),
+    ("hooks_auto_accept", LOCKED), ("gateway.proxy_url", LOCKED), ("gateway.platforms.discord.token", LOCKED),
+    ("gateway.discord.enabled", LOCKED), ("platforms.telegram", LOCKED), ("secrets.onepassword", LOCKED),
+    ("providers.x.key_cmd", LOCKED), ("model.codex_bin", LOCKED), ("plugins.host.launcher", LOCKED),
+    ("plugins.entries.other.llm", LOCKED), ("skills.inline_shell", LOCKED), ("skills.config.x", LOCKED),
+    ("stt.providers.x", LOCKED), ("discord.enabled", LOCKED), ("telegram.token", LOCKED),
+    ("cron", UNCLASSIFIED), ("gateway", UNCLASSIFIED), ("display.runtime_footer", UNCLASSIFIED),
+    ("model.entra", UNCLASSIFIED), ("something_new", UNCLASSIFIED), ("agent.something_new", UNCLASSIFIED),
+])
+def test_classify(path, cls):
+    assert classify(path) == cls
+
+
+def test_the_most_specific_rule_wins_and_locked_breaks_a_tie():
+    rules = allowed.rules_for()
+    assert rules.best(("hooks", "output_spill", "max_chars")).cls == ALLOWED       # deeper than hooks
+    assert rules.best(("hooks", "output_spill", "directory")).cls == LOCKED        # falls back to hooks
+    assert rules.best(("providers", "a", "key_cmd")).cls == LOCKED                 # * counts as one key
+    rule = allowed.Rule(("x", "*"), ALLOWED, "a")
+    lock = allowed.Rule(("x", "y"), LOCKED, "b")
+    same = allowed.Rule(("x", "y"), ALLOWED, "c")
+    assert max([rule, lock, same], key=allowed._rank) is lock
+
+
+def test_a_rule_covers_what_is_below_it_except_an_exact_one():
+    found = findings(base(approvals={"mode": "smart", "nested": {"deep": 1}}, model={"default": "m"}), context=CTX)
+    assert found == []
+    found = findings(base(model={"default": "m", "entra": {"tenant": "t"}}), context=CTX)
+    assert paths(found) == [("model.entra.tenant", UNCLASSIFIED)]                 # model's exact rule stops at model
+
+
+@pytest.mark.parametrize("extra, path, needle", [
+    ({"memory": {"provider": "honcho"}}, "memory.provider", "external memory provider"),
+    ({"context": {"engine": "lcm"}}, "context.engine", "context engine"),
+    ({"gateway": {"media_delivery_allow_dirs": ["/srv"]}}, "gateway.media_delivery_allow_dirs", "attach files"),
+    ({"gateway": {"proxy_url": "http://x"}}, "gateway.proxy_url", "another Hermes server"),
+    ({"discord": {"enabled": True}}, "discord.enabled", "Discord is enabled"),
+    ({"discord": {"enabled": "false"}}, "discord.enabled", "Discord is enabled"),            # a string is not false
+    ({"gateway": {"discord": {"token": "t"}}}, "gateway.discord.token", "bot of its own"),
+    ({"platforms": {"discord": {"enabled": True}}}, "platforms.discord.enabled", "bot of its own"),
+    ({"telegram": {"enabled": True}}, "telegram.enabled", "telegram is enabled"),
+    ({"hooks": {"pre_llm_call": [{"command": "x"}]}}, "hooks.pre_llm_call", "run commands"),
+    ({"hooks": {"outbound": [{"url": "http://x"}]}}, "hooks.outbound", "run commands"),
+    ({"hooks_auto_accept": True}, "hooks_auto_accept", "every hook"),
+    ({"model": {"openai_runtime": "codex_app_server"}}, "model.openai_runtime", "codex app-server"),
+    ({"model": {"api_mode": "Codex_App_Server"}}, "model.api_mode", "codex app-server"),
+    ({"model": {"codex_bin": "/bin/sh"}}, "model.codex_bin", "binary"),
+    ({"providers": {"corp": {"key_cmd": "print-token"}}}, "providers.corp.key_cmd", "command on the host"),
+    ({"providers": {"corp": {"transport": "codex_app_server"}}}, "providers.corp.transport", "codex app-server"),
+    ({"custom_providers": [{"name": "c", "key_cmd": "x"}]}, "custom_providers", "key_cmd"),
+    ({"fallback_providers": [{"provider": "c", "api_mode": "codex_app_server"}]}, "fallback_providers", "api_mode"),
+    ({"fallback_model": {"provider": "c", "key_cmd": "x"}}, "fallback_model.key_cmd", "key_cmd"),
+    ({"secrets": {"bitwarden": {"enabled": True}}}, "secrets.bitwarden.enabled", "secret manager"),
+    ({"plugins": {"enabled": ["ctx_discord_policy", "other_plugin"]}}, "plugins.enabled", "other_plugin"),
+    ({"plugins": {"enabled": "ctx_discord_policy"}}, "plugins.enabled", "not a list"),
+    ({"plugins": {"isolation": "host"}}, "plugins.isolation", "launcher"),
+    ({"plugins": {"host": {"launcher": ["firejail"]}}}, "plugins.host.launcher", "argv prefix"),
+    ({"plugins": {"entries": {"x": {"allow_tool_override": True}}}}, "plugins.entries.x.allow_tool_override", "widens"),
+    ({"skills": {"inline_shell": True}}, "skills.inline_shell", "shell lines"),
+    ({"skills": {"external_dirs": ["/srv/skills"]}}, "skills.external_dirs", "skill sources"),
+    ({"skills": {"config": {"k": "~/x"}}}, "skills.config.k", "skill sources"),
+    ({"stt": {"provider": "local_command"}}, "stt.provider", "not one of Hermes' own providers"),
+    ({"tts": {"provider": "mine"}}, "tts.provider", "not one of Hermes' own providers"),
+    ({"tts": {"providers": {"mine": {"type": "command", "command": "say"}}}}, "tts.providers.mine.type", "command"),
+    ({"agent": {"coding_context": "on"}}, "agent.coding_context", "coding posture"),
+    ({"agent": {"coding_context": True}}, "agent.coding_context", "coding posture"),
+    ({"security": {"redact_phone_numbers": False}}, "security.redact_phone_numbers", "phone numbers"),
+    ({"security": {"allow_private_urls": True}}, "security.allow_private_urls", "private addresses"),
+    ({"security": {"fake_ip_ranges": ["198.18.0.0/15"]}}, "security.fake_ip_ranges", "private addresses"),
+    ({"terminal": {"backend": "docker"}}, "terminal.backend", "must be local"),
+])
+def test_locked_paths_and_refused_values(extra, path, needle):
+    found = findings(base(**extra), context=CTX)
+    hit = [f for f in found if f.path == path]
+    assert hit and hit[0].kind == LOCKED and not hit[0].unlockable, found
+    assert needle in hit[0].text, hit[0].text
+    assert findings(base(**extra), context=CTX, unlocked=[path, path.split(".")[0]]) == found   # no unlocking
+
+
+@pytest.mark.parametrize("extra", [
+    {"memory": {"provider": ""}}, {"context": {"engine": "compressor"}}, {"hooks": {}}, {"hooks_auto_accept": False},
+    {"gateway": {"proxy_url": ""}}, {"discord": {"enabled": False, "require_mention": True}},
+    {"model": {"openai_runtime": "auto", "api_mode": "chat_completions", "default": "m", "provider": "p"}},
+    {"agent": {"coding_context": "auto"}}, {"agent": {"coding_context": "off"}}, {"agent": {"coding_context": "focus"}},
+    {"security": {"redact_phone_numbers": True, "allow_private_urls": False, "allow_lazy_installs": True}},
+    {"plugins": {"isolation": "in_process", "host": {"launcher": []}, "enabled": ["ctx_discord_policy"]}},
+    {"skills": {"inline_shell": False, "external_dirs": [], "platform_disabled": {"discord": ["a"]}}},
+    {"stt": {"provider": "groq", "groq": {"model": "m"}}}, {"tts": {"provider": "edge", "edge": {"voice": "v"}}},
+    {"terminal": {"backend": "local", "timeout": 30}},
+    {"custom_providers": [{"name": "c", "base_url": "http://x", "api_key": "k"}]},
+    {"_config_version": 22, "onboarding": {"seen": {"x": True}}, "telemetry": {"shared_metrics": {"enabled": False}},
+     "known_plugin_toolsets": {"discord": []}, "_default_plugins_installed": []},
+    {"cron": None, "unknown_empty": {}},                                                  # empty: nothing set
+    {"secrets": {"onepassword": {"enabled": False}}, "model": {"codex_bin": ""},
+     "hooks": {"pre_llm_call": []}, "telegram": {"enabled": False, "token": ""}},       # locked, but off
+])
+def test_values_that_do_no_harm(extra):
+    assert findings(base(**extra), context=CTX) == []
+
+
+def test_platform_names_from_hermes_extend_the_platform_rules():
+    config = base(newchat={"enabled": True})
+    assert paths(findings(config, context=CTX)) == [("newchat.enabled", UNCLASSIFIED)]
+    found = findings(config, context=Context(workspace=WS, platforms=frozenset({"newchat"})))
+    assert paths(found) == [("newchat.enabled", LOCKED)]
+    assert classify("newchat.enabled", platforms=["newchat"]) == LOCKED
+
+
+def test_bundled_platform_plugins_may_be_enabled():
+    config = base(plugins={"enabled": ["ctx_discord_policy", "platforms/irc", "irc"]})
+    assert findings(config, context=Context(workspace=WS, platform_plugins=frozenset({"platforms/irc", "irc"}))) == []
+    assert paths(findings(config, context=CTX)) == [("plugins.enabled", LOCKED)]
+
+
+@pytest.mark.parametrize("change, path, needle", [
+    ({"terminal": {"cwd": "."}}, "terminal.cwd", "not '" + WS + "'"),
+    ({"terminal": {"cwd": "/root"}}, "terminal.cwd", "empty folder"),
+    ({"memory": {"memory_enabled": True}}, "memory.memory_enabled", "MEMORY.md"),
+    ({"memory": {"user_profile_enabled": "false"}}, "memory.user_profile_enabled", "USER.md"),   # a string
+    ({"gateway": {"strict": False}}, "gateway.strict", "trusted folders"),
+    ({"display": {"credits_notices": True}}, "display.credits_notices", "members' chats"),
+    ({"platform_toolsets": {"discord": ["ctx_discord_policy", "no_mcp", "terminal"]}}, "platform_toolsets.discord",
+     "no MCP"),
+    ({"platform_toolsets": {"discord": ["ctx_discord_policy"]}}, "platform_toolsets.discord", "no MCP"),
+    ({"platform_toolsets": {"discord": "ctx_discord_policy,no_mcp"}}, "platform_toolsets.discord", "no MCP"),
+    ({"platform_toolsets": {"discord": ["ctx_discord_policy", "no_mcp", "no_mcp"]}}, "platform_toolsets.discord",
+     "no MCP"),
+])
+def test_a_required_value_that_differs(change, path, needle):
+    config = base()
+    for key, value in change.items():
+        config[key] = {**config[key], **value}
+    found = findings(config, context=CTX)
+    assert paths(found) == [(path, REQUIRED)] and needle in found[0].text, found
+    assert findings(config, context=CTX, unlocked=[path, path.split(".")[0]]) == found
+
+
+def test_the_order_of_the_toolsets_does_not_matter():
+    config = base(platform_toolsets={"discord": ["no_mcp", "ctx_discord_policy"]})
+    assert findings(config, context=CTX) == []
+
+
+def test_a_missing_required_value_and_an_unreadable_section():
+    config = base()
+    del config["terminal"]
+    config["memory"] = "off"
+    found = findings(config, context=CTX)
+    assert paths(found) == [("memory", UNCLASSIFIED), ("memory.memory_enabled", REQUIRED),
+                            ("memory.user_profile_enabled", REQUIRED), ("terminal.cwd", REQUIRED)]
+    assert "is not set (the plugin sets it to '" + WS + "')" in found[3].text
+
+
+def test_without_a_known_workspace_terminal_cwd_never_passes():
+    assert paths(findings(base(), context=Context())) == [("terminal.cwd", REQUIRED)]
+
+
+def test_a_configuration_that_is_no_mapping():
+    found = findings(["a"], context=CTX)
+    assert len(found) == 1 and "not a mapping" in found[0].text
+
+
+def test_unclassified_paths_are_findings_until_the_operator_allows_them():
+    config = base(cron={"jobs_dir": "x"}, gateway={"trust_env": True}, brand_new={"a": {"b": 1}})
+    found = findings(config, context=CTX)
+    assert paths(found) == [("brand_new.a.b", UNCLASSIFIED), ("cron.jobs_dir", UNCLASSIFIED),
+                            ("gateway.trust_env", UNCLASSIFIED)]
+    assert all(f.unlockable for f in found)
+    assert "is not on the list of settings a member profile may carry" in found[0].text
+    assert findings(config, context=CTX, unlocked=["cron", "gateway.trust_env", "brand_new.a"]) == []
+    assert paths(findings(config, context=CTX, unlocked=["cron.jobs"])) == paths(found)   # whole keys only
+    assert paths(findings(config, context=CTX, unlocked=["brand_new.a.b.c"])) == paths(found)
+
+
+def test_a_prefix_allows_only_what_is_not_classified_below_it():
+    config = base(gateway={"trust_env": True, "proxy_url": "http://x", "strict": False})
+    found = findings(config, context=CTX, unlocked=["gateway"])
+    assert paths(found) == [("gateway.proxy_url", LOCKED), ("gateway.strict", REQUIRED)]
+
+
+@pytest.mark.parametrize("entry, needle", [
+    ("hooks", "locked"), ("hooks.outbound", "locked"), ("gateway.proxy_url", "locked"), ("secrets", "locked"),
+    ("terminal.cwd", "set by the plugin"), ("memory.memory_enabled", "set by the plugin"),
+    ("", "not a dotted key path"), ("a..b", "not a dotted key path"), ("cron.*", "not a dotted key path"),
+    ("a. b", "not a dotted key path"), ("gateway.api_server", "locked"),
+])
+def test_entries_that_allow_nothing(entry, needle):
+    problem = allowed.unlock_problem(entry)
+    assert problem and needle in problem
+
+
+@pytest.mark.parametrize("entry", ["cron", " cron ", "gateway", "gateway.trust_env", "display.runtime_footer",
+                                   "model.entra",
+                                   "anything_new.below"])
+def test_entries_that_allow(entry):
+    assert allowed.unlock_problem(entry) is None
+
+
+def test_a_locked_entry_unlocks_nothing_even_below_it():
+    config = base(hooks={"pre_llm_call": [{"command": "x"}]})
+    assert findings(config, context=CTX, unlocked=["hooks", "hooks.pre_llm_call"]) == findings(config, context=CTX)
+
+
+def test_secret_values_are_never_shown():
+    found = findings(base(custom_providers=[{"name": "c", "api_key": "SECRET-123", "key_cmd": "x"}],
+                          providers={"p": {"api_key": "SECRET-456", "key_cmd": "print"}}), context=CTX)
+    assert found and not any("SECRET" in f.text for f in found)
+    long_value = "x" * 500
+    found = findings(base(terminal={"cwd": long_value}), context=CTX)
+    assert len(found[0].text) < 400
+
+
+def test_lists_are_read_whole_by_their_rule():
+    found = findings(base(hooks={"pre_llm_call": []}, skills={"external_dirs": []},
+                          plugins={"enabled": []}), context=CTX)
+    assert found == []
+    found = findings(base(command_allowlist=["rm -rf"], toolsets=["all"]), context=CTX)
+    assert found == []
+
+
+def test_keys_that_are_not_text_are_read_as_text():
+    config = base(discord={"channel_overrides": {123456789012345678: {"system_prompt": "be brief"}}})
+    assert findings(config, context=CTX) == []
+    config = base(**{"1": {"x": 1}})
+    assert paths(findings(config, context=CTX)) == [("1.x", UNCLASSIFIED)]
+
+
+def test_known_unclassified_paths_are_documented_and_not_classified():
+    for path in allowed.UNCLASSIFIED_KNOWN:
+        assert classify(path) == UNCLASSIFIED, path
+        assert allowed.is_known_unclassified(path)
+        assert allowed.UNCLASSIFIED_KNOWN[path].strip()
+    assert allowed.is_known_unclassified("cron.anything")
+    assert not allowed.is_known_unclassified("brand_new")
+
+
+def test_every_rule_has_a_reason_and_a_valid_class():
+    for rule in allowed.RULES + allowed._platform_rules(allowed.PLATFORMS):
+        assert rule.cls in (ALLOWED, LOCKED) and rule.why.strip() and rule.pattern and all(rule.pattern), rule
+    for path, spec in allowed.REQUIRED_VALUES.items():
+        assert spec.why.strip() and spec.where.strip(), path
+
+
+def test_no_path_is_both_required_and_ruled_otherwise():
+    rules = allowed.rules_for()
+    for path in allowed.REQUIRED_VALUES:
+        rule = rules.best(path)
+        assert rule is None or rule.cls == ALLOWED, path            # platform_toolsets.* is allowed, discord required
+
+
+def test_the_module_does_no_io():
+    import inspect
+
+    source = inspect.getsource(allowed)
+    for name in ("open(", "import os", "pathlib", "hermes_api", "subprocess"):
+        assert name not in source, name
+
+
+# ── ${VAR} references ────────────────────────────────────────────────────────────────────────────────
+
+@pytest.mark.parametrize("extra, path", [
+    ({"agent": {"system_prompt": "You help. Key: ${OPENROUTER_API_KEY}"}}, "agent.system_prompt"),
+    ({"model": {"openai_runtime": "${RUNTIME}"}}, "model.openai_runtime"),
+    ({"model": {"default": "${MODEL}"}}, "model.default"),
+    ({"personalities": {"kind": {"system_prompt": "${X}"}}}, "personalities.kind.system_prompt"),
+    ({"model": {"api_key": "prefix-${KEY}"}}, "model.api_key"),                # a key built around a reference
+    ({"custom_providers": [{"name": "c", "base_url": "${URL}", "context_length": "${N}"}]},
+     "custom_providers.0.context_length"),
+    ({"discord": {"channel_overrides": {"1": {"system_prompt": "${env:SECRET}"}}}},
+     "discord.channel_overrides.1.system_prompt"),
+])
+def test_a_reference_outside_a_providers_key_or_address_is_refused(extra, path):
+    found = {f.path: f for f in findings(base(**extra), context=CTX)}
+    assert path in found and found[path].kind == LOCKED and "${...} reference" in found[path].text, found
+    assert "OPENROUTER_API_KEY" not in found[path].text and "SECRET" not in found[path].text
+
+
+@pytest.mark.parametrize("extra", [
+    {"model": {"provider": "openrouter", "api_key": "${OPENROUTER_API_KEY}", "base_url": "${OPENROUTER_BASE_URL}"}},
+    {"providers": {"corp": {"api_key": " ${env:CORP_KEY} ", "base_url": "${CORP_URL}"}}},
+    {"custom_providers": [{"name": "c", "base_url": "${URL}", "api_key": "${KEY}"}]},
+    {"model": {"extra_headers": {"Authorization": "Bearer ${TOKEN}"}}},
+    {"agent": {"system_prompt": "costs $5 {per} hour"}},                         # no reference
+])
+def test_references_where_operators_write_them_pass(extra):
+    assert paths(findings(base(**extra), context=CTX)) == []
+
+
+def test_the_reason_without_a_value():
+    assert allowed.why("context.engine", LOCKED).startswith("context.engine is set to a value the check refuses")
+    assert "is not on the list" in allowed.why("brand_new.key", UNCLASSIFIED)
+    assert allowed.why("terminal.cwd", REQUIRED).startswith("terminal.cwd does not hold the value the plugin writes")
+
+
+def test_the_website_blocklist_is_allowed_but_its_host_files_are_not_classified():
+    assert classify("security.website_blocklist") == ALLOWED
+    assert classify("security.website_blocklist.domains") == ALLOWED
+    assert classify("security.website_blocklist.shared_files") == UNCLASSIFIED
+    assert allowed.is_known_unclassified("security.website_blocklist.shared_files")
+    cfg = base(security={"website_blocklist": {"enabled": True, "domains": ["x.invalid"], "shared_files": []}})
+    assert paths(findings(cfg, context=CTX)) == []
+    cfg = base(security={"website_blocklist": {"shared_files": ["/etc/blocklist.txt"]}})
+    assert paths(findings(cfg, context=CTX)) == [("security.website_blocklist.shared_files", UNCLASSIFIED)]
+    assert paths(findings(cfg, context=CTX, unlocked=["security.website_blocklist.shared_files"])) == []

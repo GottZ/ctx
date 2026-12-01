@@ -2,7 +2,7 @@
 the member-profile check, and what an operator's ``apply`` would do now (a dry run, nothing written).
 
 All of it is read through the same functions the operator's tools use (``dsp.manage.reconcile(...,
-dry_run=True)``, ``dsp.managed.restricted.check``), so the page never shows its own idea of the protection.
+dry_run=True)``, ``dsp.manage.check_member_profile``), so the page never shows its own idea of the protection.
 """
 
 from __future__ import annotations
@@ -18,7 +18,9 @@ from .responses import redact_paths
 logger = logging.getLogger("ctx_discord_policy")
 
 HOW = ("Activate, finish, pause or deactivate this server, and choose its member role and profiles, in Discord "
-       "with /policy or on the host with hermes ctx-discord-policy. This page never changes Hermes' configuration.")
+       "with /policy or on the host with hermes ctx-discord-policy. The profiles can be chosen on this page too: it "
+       "records the choice in the policy store, and Hermes' configuration follows when an operator applies it. This "
+       "page never changes Hermes' configuration.")
 ACT = {"discord": "/policy", "cli": "hermes ctx-discord-policy"}
 
 
@@ -31,9 +33,9 @@ class Probe:
         return manage.reconcile(bot, root=root, dry_run=True)
 
     def check_profile(self, name: str, root: Path) -> Any:
-        from ..managed import restricted
+        from .. import manage
 
-        return restricted.check(name, root)
+        return manage.check_member_profile(name, root)
 
 
 def configuration(probe: Any, bot: str, root: Path) -> tuple[dict[str, Any], Any]:
@@ -94,7 +96,7 @@ def guild_policy(snap: Snapshot, bot: str, guild_id: str, *, probe: Any, root: P
     else:
         admission = {"admitted": False if not configured else None, "pending": None}
     return {"state": state, "member_role": role, "member_role_name": role_name if role else None,
-            "profiles": {"members": profiles.get("members"), "operators": profiles.get("operators"),
+            "profiles": {"members": profiles.get("members"), "operators": profiles.get("operators"), "general": general,
                          "members_effective": members,
                          "operators_effective": (profiles.get("operators") or "default") if configured else None},
             "member_check": check_of(probe, root, members, report, cache) if configured else None,

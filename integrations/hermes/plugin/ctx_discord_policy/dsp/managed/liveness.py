@@ -18,7 +18,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Callable, Collection, Optional
 
 from .. import hermes_api
 
@@ -79,3 +79,64 @@ def in_force(written_at: Optional[float], start: GatewayStart, *, follows_config
     if start.started_at > written_at + MARGIN:
         return True, f"the gateway (pid {start.pid}) started after the route was written"
     return False, "the running gateway started before the route was written; restart the gateway, then finish"
+
+
+def retired_targets(ledger: dict, routes: Optional[list[dict]], stamp: Optional[float]) -> list[dict]:
+    """The member profiles the plugin's members' routes (no ``user_id``) led to before a run wrote ``routes``, where
+    a route is written anew (it leads elsewhere, or to the same profile with other fields, such as
+    ``history_backfill``) or is gone, as ``{profile, route: its name, until: stamp}``: a gateway that started before
+    ``stamp`` still routes members there by the former route, which :func:`routed_profiles` counts until it restarts.
+    A route written anew to the same profile counts too: its new write time is not in force for that gateway, so
+    without the record the profile would drop out of the routed set while members still run there. ``stamp`` None:
+    the write has not happened yet (the run's intent), so any gateway may route there."""
+    wanted = {e["name"]: e for e in routes or []}
+    out = []
+    for name, record in (ledger.get("routes") or {}).items():
+        old = record.get("entry") if isinstance(record, dict) else None
+        if not isinstance(old, dict) or old.get("user_id") is not None or not old.get("profile"):
+            continue
+        if wanted.get(name) != old:
+            out.append({"profile": str(old["profile"]), "route": str(name), "until": stamp})
+    return out
+
+
+def still_routed(records: list[dict], start: GatewayStart, *, follows_config: bool = False,
+                 now: Optional[Callable[[], float]] = None) -> list[dict]:
+    """``records`` (``{profile, route, until}``) whose former route may still be in the running gateway's table (it
+    has not restarted since ``until``), the latest per profile and route."""
+    latest: dict[tuple[str, str], float] = {}
+    for record in records:
+        until = record.get("until") if isinstance(record, dict) else None
+        if isinstance(until, bool) or not isinstance(until, (int, float)) or not record.get("profile"):
+            continue
+        if in_force(until, start, follows_config=follows_config, now=now)[0]:
+            continue
+        key = (str(record["profile"]), str(record.get("route") or ""))
+        latest[key] = max(until, latest.get(key, until))
+    return [{"profile": name, **({"route": route} if route else {}), "until": until}
+            for (name, route), until in sorted(latest.items())]
+
+
+def routed_profiles(ledger: dict, start: GatewayStart, *, routes: Optional[Collection[str]] = None,
+                    follows_config: bool = False, now: Optional[Callable[[], float]] = None) -> set[str]:
+    """The profiles the running gateway may route members to by the plugin's members' routes (no ``user_id``) named
+    ``routes`` (None: every one): the target of each such route whose last write is in force, and the former targets
+    of such routes a run replaced or took out since the gateway started (the ledger's ``retired``; a record without
+    a route name counts for every route). Hermes reads routes when the gateway starts, so these hold until it
+    restarts, whatever the policy store names now."""
+    names: set[str] = set()
+    for name, record in (ledger.get("routes") or {}).items():
+        entry = record.get("entry") if isinstance(record, dict) else None
+        if routes is not None and name not in routes:
+            continue
+        if isinstance(entry, dict) and entry.get("user_id") is None and entry.get("profile") \
+                and in_force(record.get("written_at"), start, follows_config=follows_config, now=now)[0]:
+            names.add(str(entry["profile"]))
+    for record in ledger.get("retired") or ():
+        if not (isinstance(record, dict) and record.get("profile")):
+            continue
+        if routes is not None and record.get("route") and record["route"] not in routes:
+            continue
+        if not in_force(record.get("until"), start, follows_config=follows_config, now=now)[0]:
+            names.add(str(record["profile"]))
+    return names

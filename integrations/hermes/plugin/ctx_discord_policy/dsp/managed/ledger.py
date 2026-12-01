@@ -3,8 +3,12 @@
 The ledger is the plugin's claim of ownership. Per profile file it records, for list keys, the entries the
 plugin **added** (an entry that was there before is not the plugin's and is never removed by it); for single
 values, the value before the plugin's first write (or that there was none) and the value it wrote; the parent
-mappings it created. Routes carry their own mark (the ``ctx_discord_policy:`` name prefix); the ledger keeps
-when each route was last written, which decides when it is in force (``liveness``).
+mappings it created; for a member profile, the folders of its working directory the plugin created
+(``workspace``: ``path`` and ``created``). Routes carry their own mark (the ``ctx_discord_policy:`` name
+prefix); the ledger keeps when each route was last written, which decides when it is in force (``liveness``),
+and, for a members' route a run wrote anew (to another profile, or to the same one with other fields) or took out,
+the profile it led to and when (``retired``; without a time in the intent, until the write is done): the running
+gateway keeps routing members there until it restarts (``manage.routed_member_profiles``).
 
 The ledger is written before the configuration it describes (an intent record, :func:`intent`) and again
 after it: a write that fails or a crash between the two leaves the ledger claiming an entry the file lacks,
@@ -79,7 +83,8 @@ def file_entry(ledger: dict[str, Any], profile: str) -> dict[str, Any]:
 def prune(ledger: dict[str, Any]) -> None:
     for profile in list(ledger.get("files", {})):
         entry = ledger["files"][profile]
-        if not entry.get("lists") and not entry.get("scalars") and not entry.get("routes"):
+        if not entry.get("lists") and not entry.get("scalars") and not entry.get("routes") \
+                and not entry.get("workspace"):
             del ledger["files"][profile]
 
 
@@ -116,6 +121,9 @@ def intent(before: dict[str, Any], after: dict[str, Any]) -> dict[str, Any]:
             have["created"] = created
         for key, record in (old.get("scalars") or {}).items():
             new["scalars"].setdefault(key, copy.deepcopy(record))
+        if old.get("workspace"):
+            have = new.setdefault("workspace", copy.deepcopy(old["workspace"]))
+            have["created"] = sorted(set(have.get("created") or ()) | set(old["workspace"].get("created") or ()))
     for name, record in (before.get("routes") or {}).items():
         # A route the run takes out may stay in the file; one it writes anew keeps its unwritten mark.
         out.setdefault("routes", {}).setdefault(name, copy.deepcopy(record))

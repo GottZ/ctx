@@ -18,8 +18,10 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from . import capabilities, config, hermes_api
+from .managed import restricted
 from .managed.apply import Refused, Report, apply, configuration_lock, release_profiles
 from .managed.desired import Desired, Server
+from .managed.restricted import ProfileCheck
 from .store import ops
 from .store.file import OK, PolicyStore, Snapshot, StoreError, _write_atomic
 from .store.schema import GENERAL_PROFILE_KEY, PURGED_KEY, guild_defaults, validate_document
@@ -82,6 +84,7 @@ def plan_for(snapshot: Snapshot, bot_id: str, *, root: Optional[Path] = None,
     bot = (snapshot.data.get("bots") or {}).get(str(bot_id)) or {}
     general = bot.get(GENERAL_PROFILE_KEY)
     operators = tuple(sorted(config.operators(root or hermes_api.default_root())))
+    unlocked = config.member_profile_keys(root or hermes_api.default_root())
     servers, skipped, dormant = [], {}, []
     for guild_id, guild in sorted((bot.get("guilds") or {}).items()):
         state = guild.get("state")
@@ -111,7 +114,90 @@ def plan_for(snapshot: Snapshot, bot_id: str, *, root: Optional[Path] = None,
         dormant += [server for server in servers if server.member_roles]
         servers = []
     return Plan(Desired(operators=operators, general_profile=general, servers=tuple(servers),
-                        caps=caps or capabilities.probe(), dormant=tuple(dormant)), skipped)
+                        caps=caps or capabilities.probe(), dormant=tuple(dormant), unlocked=unlocked), skipped)
+
+
+# ── the member-profile check ─────────────────────────────────────────────────────────────────────────
+
+def check_member_profile(name: str, root: Optional[Path] = None, *, prepared: bool = False) -> ProfileCheck:
+    """The one door to the member-profile check (:func:`dsp.managed.restricted.check`) for every reader outside
+    the configuration manager: the runtime hook, the CLI, ``/policy`` and the settings page. It takes the
+    operator's ``member_profile_keys`` from the default profile's settings, as :func:`plan_for` does for a run of
+    the configuration manager, so no caller can check a profile without them. ``prepared``: as the profile would
+    be once the plugin has prepared it (whether it can be chosen as a member profile at all)."""
+    base = root or hermes_api.default_root()
+    return restricted.check(name, base, unlocked=config.member_profile_keys(base), prepared=prepared)
+
+
+@dataclass(frozen=True)
+class Eligibility:
+    """Which profiles can be chosen for members: ``eligible`` pass the check once the plugin has prepared them
+    (``ready``: those that pass it as they are); ``others`` as ``(name, first problem, number of problems)``."""
+    eligible: tuple[str, ...] = ()
+    others: tuple[tuple[str, str, int], ...] = ()
+    ready: frozenset[str] = frozenset()
+
+
+def eligible_profiles(root: Optional[Path] = None) -> Eligibility:
+    """Every profile but ``default`` (never a member profile), in Hermes' order, as a member profile: the one rule
+    every chooser offers by and every setter refuses by (:func:`require_member_profile`)."""
+    base = root or hermes_api.default_root()
+    eligible, others, ready = [], [], set()
+    for name in hermes_api.list_profiles(base):
+        if name == "default":
+            continue
+        result = check_member_profile(name, base, prepared=True)
+        if not result.ok:
+            others.append((name, result.problems[0], len(result.problems)))
+            continue
+        eligible.append(name)
+        if check_member_profile(name, base).ok:
+            ready.add(name)
+    return Eligibility(tuple(eligible), tuple(others), frozenset(ready))
+
+
+def require_member_profile(name: str, root: Optional[Path] = None) -> None:
+    """Refuse (:class:`Refused`, before anything is written) a member profile that would not pass its check once
+    prepared, naming the profiles that can be chosen."""
+    result = check_member_profile(name, root, prepared=True)
+    if result.ok:
+        return
+    more = len(result.problems) - 1
+    choice = eligible_profiles(root).eligible
+    raise Refused([f"profile {name!r} cannot be a member profile: {result.problems[0]}"
+                   + (f" (and {more} more finding{'s' if more != 1 else ''}: hermes ctx-discord-policy check-profile "
+                      f"{name})" if more > 0 else "")
+                   + (f". Profiles that can be chosen: {', '.join(choice)}" if choice else
+                      ". No profile can be chosen now: create one (hermes profile create <name>) or fix one")])
+
+
+def routed_member_profiles(root: Optional[Path] = None) -> frozenset[str]:
+    """The profiles the running gateway may route members to by the plugin's routes, whatever the policy store
+    names now: the targets of its members' routes (catch-all and per server) that are in force (the ledger's
+    write time against the gateway's start), and the former targets of such routes a run replaced or took out
+    since the gateway started (``retired``). Hermes reads routes when the gateway starts, so a member profile
+    changed in the store, in ``/policy`` or on the settings page keeps its members until the restart either way.
+    Empty when the ledger cannot be read."""
+    from .managed import ledger as ledger_mod
+    from .managed.liveness import gateway_start, routed_profiles
+
+    base = root or hermes_api.default_root()
+    try:
+        led = ledger_mod.load(hermes_api.plugin_data_dir(base))
+    except ledger_mod.LedgerError:
+        return frozenset()
+    if not led.get("routes") and not led.get("retired"):
+        return frozenset()
+    names = routed_profiles(led, gateway_start(base), follows_config=capabilities.probe().routes_follow_config)
+    names.discard("default")
+    return frozenset(names)
+
+
+def serves_members(name: str, root: Optional[Path] = None) -> bool:
+    """Whether profile ``name`` is a member profile now: named by the policy store, or still routed to by the
+    running gateway (:func:`routed_member_profiles`). The runtime hook and the profile's own copy of the plugin
+    ask this, so a choice made in the store reaches running members the same way from every place."""
+    return name in member_profiles(root) or name in routed_member_profiles(root)
 
 
 def reconcile(bot_id: str, *, root: Optional[Path] = None, dry_run: bool = False, **kwargs: Any) -> Report:
@@ -191,7 +277,10 @@ def activate(bot_id: str, guild_id: str, *, by: str, member_role: Optional[str] 
              members_profile: Optional[str] = None, operators_profile: Any = ops._KEEP,
              root: Optional[Path] = None, expected_rev: Optional[int] = None, via: str = "cli") -> Report:
     """Phase A: record the server (pending), its member role and profiles, write routes and admin lists.
-    Members are let in by :func:`finish` after the gateway has restarted."""
+    Members are let in by :func:`finish` after the gateway has restarted. A member profile that cannot be chosen
+    is refused before anything is written."""
+    if members_profile is not None:
+        require_member_profile(members_profile, root)
     s = store(root)
     with ops.origin(via):
         ops.activate(s, bot_id, guild_id, by=by, expected_rev=expected_rev)
@@ -239,10 +328,20 @@ def deactivate(bot_id: str, guild_id: str, *, by: str, purge: bool = False, root
 
 def set_profiles(bot_id: str, guild_id: str, *, by: str, members: Any = ops._KEEP, operators: Any = ops._KEEP,
                  root: Optional[Path] = None, expected_rev: Optional[int] = None, via: str = "cli") -> Report:
+    choose_profiles(bot_id, guild_id, by=by, members=members, operators=operators, root=root,
+                    expected_rev=expected_rev, via=via)
+    return reconcile(bot_id, root=root)
+
+
+def choose_profiles(bot_id: str, guild_id: str, *, by: str, members: Any = ops._KEEP, operators: Any = ops._KEEP,
+                    root: Optional[Path] = None, expected_rev: Optional[int] = None, via: str = "cli") -> None:
+    """Record a server's members' and operators' profiles in the policy store only (Hermes' configuration follows
+    at the next operator action that applies it). A member profile that cannot be chosen is refused first."""
+    if members is not ops._KEEP and members is not None:
+        require_member_profile(members, root)
     with ops.origin(via):
         ops.set_profiles(store(root), bot_id, guild_id, members=members, operators=operators, by=by,
                          expected_rev=expected_rev)
-    return reconcile(bot_id, root=root)
 
 
 def set_channels(bot_id: str, guild_id: str, *, by: str, conversation: Any = ops._KEEP, excluded: Any = ops._KEEP,
@@ -280,9 +379,19 @@ def set_member_role(bot_id: str, guild_id: str, role_id: Optional[str], *, by: s
 
 def set_general_profile(bot_id: str, profile: Optional[str], *, by: str, root: Optional[Path] = None,
                         via: str = "cli") -> Report:
-    with ops.origin(via):
-        ops.set_general_profile(store(root), bot_id, profile, by=by)
+    choose_general_profile(bot_id, profile, by=by, root=root, via=via)
     return reconcile(bot_id, root=root)
+
+
+def choose_general_profile(bot_id: str, profile: Optional[str], *, by: str, root: Optional[Path] = None,
+                           via: str = "cli", expected: Any = ops._KEEP) -> None:
+    """Record the bot's general member profile in the policy store only; ``expected``: the value the caller last
+    read (a different one refuses with :class:`~dsp.store.file.ConflictError`). A profile that cannot be chosen is
+    refused first."""
+    if profile is not None:
+        require_member_profile(profile, root)
+    with ops.origin(via):
+        ops.set_general_profile(store(root), bot_id, profile, by=by, expected=expected)
 
 
 def uninstall(bot_id: str, *, by: str, root: Optional[Path] = None, dry_run: bool = False) -> Report:

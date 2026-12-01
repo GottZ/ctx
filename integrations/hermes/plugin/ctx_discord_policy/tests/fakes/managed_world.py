@@ -31,8 +31,11 @@ class World:
         return self.root if profile == "default" else self.root / "profiles" / profile
 
     def make_profile(self, name: str, config: Optional[dict] = None) -> Path:
+        """A profile; a :func:`member_profile_config` is completed for this home the way the plugin prepares it."""
         home = self.home(name)
         home.mkdir(parents=True, exist_ok=True)
+        if isinstance(config, MemberConfig):
+            config = prepared_member_config(name, home, config)
         if config is not None:
             self.write(name, config)
         return home
@@ -107,9 +110,25 @@ class World:
         return self.clock
 
 
-def member_profile_config(**overrides: Any) -> dict:
-    config = {"platform_toolsets": {"discord": ["ctx_discord_policy", "no_mcp"]},
-              "gateway": {"strict": True, "trust_recent_files": False},
-              "plugins": {"enabled": ["ctx_discord_policy"]}}
+class MemberConfig(dict):
+    """The top-level keys a test puts over a prepared member profile (see :func:`member_profile_config`)."""
+
+
+def member_profile_config(**overrides: Any) -> MemberConfig:
+    """A member profile's config.yaml as the plugin prepares it, the plugin enabled, then ``overrides`` (whole
+    top-level keys). :meth:`World.make_profile` completes it for the profile's home."""
+    return MemberConfig(overrides)
+
+
+def prepared_member_config(name: str, home: Path, overrides: dict) -> dict:
+    """The production path: the plugin's own wish for a member profile (``member_wish``) reconciled into a file
+    that enables the plugin, and the working directory created by ``workspace.create``; then ``overrides``."""
+    from dsp.managed import workspace
+    from dsp.managed.desired import member_wish
+    from dsp.managed.reconcile import reconcile
+
+    config: dict = {"plugins": {"enabled": ["ctx_discord_policy"]}}
+    reconcile(config, {"lists": {}, "scalars": {}}, member_wish(name, home))
+    workspace.create(home)
     config.update(overrides)
     return config

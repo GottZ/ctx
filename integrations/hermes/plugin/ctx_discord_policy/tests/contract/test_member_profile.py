@@ -1,0 +1,1468 @@
+"""What reaches a member's turn from the host, on the configuration the plugin writes, through Hermes' own code.
+
+The home is the one ``test_without_plugin.build_world`` builds (the plugin's configuration written by its
+manager, the plugin itself not loaded). Every assertion goes through Hermes:
+
+* a member's ``@`` references: ``GatewayRunner._prepare_profile_scoped_inbound_message_text`` (the inbound step
+  that expands them, in the routed profile's scope) on an event the Discord adapter built;
+* the system prompt's memory and context-file parts: ``agent.agent_init._init_memory`` with the configuration
+  the agent reads in the routed scope (``load_config_readonly``), then ``agent.system_prompt._memory_parts`` and
+  ``_context_files_part`` (what ``_build_system_prompt`` joins);
+* a profile Hermes creates or clones: ``hermes_cli.profile_provision.provision_profile`` (what
+  ``hermes profile create`` runs), then the plugin's own check and configuration manager.
+
+``$HOME`` is a folder of the test (``monkeypatch``): the gateway's home without ``terminal.cwd``. Nothing in the
+real home is read or written. The red tests show each rule is needed: without it, the host content arrives.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import subprocess
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from contract.test_without_plugin import (GUILD, OP, _forget_plugin_modules, build_world, event_for, message,
+                                          turn_toolsets)
+
+HOME_MARK = "HOST-HOME-NOTES-4711"
+AGENTS_MARK = "HOST-AGENTS-MD-4712"
+CLAUDE_MARK = "HOST-CLAUDE-MD-4713"
+PARENT_MARK = "PARENT-REPO-AGENTS-4714"
+DIFF_MARK = "PARENT-REPO-DIFF-4715"
+MEMORY_MARK = "MEMBER-HOME-MEMORY-4716"
+USER_MARK = "MEMBER-HOME-USER-4717"
+
+
+def _test_home(tmp_path: Path, monkeypatch) -> Path:
+    """``$HOME`` of this test, with notes and context files a member must never see."""
+    home = tmp_path / "gateway-home"
+    home.mkdir()
+    (home / "notes.md").write_text(f"# notes\n{HOME_MARK}\n", encoding="utf-8")
+    (home / "AGENTS.md").write_text(f"# agents\n{AGENTS_MARK}\n", encoding="utf-8")
+    (home / "CLAUDE.md").write_text(f"# claude\n{CLAUDE_MARK}\n", encoding="utf-8")
+    monkeypatch.setenv("HOME", str(home))
+    return home
+
+
+def _parent_repository(tmp_path: Path) -> None:
+    """A git checkout the Hermes home lives in (a compose folder, a versioned home): an AGENTS.md at its root and
+    a change not yet committed. Staged, then changed again, so ``git diff`` shows it without any commit."""
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    (tmp_path / "AGENTS.md").write_text(f"# parent\n{PARENT_MARK}\n", encoding="utf-8")
+    (tmp_path / "tracked.txt").write_text("first\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(tmp_path), "add", "tracked.txt"], check=True)
+    (tmp_path / "tracked.txt").write_text(f"first\n{DIFF_MARK}\n", encoding="utf-8")
+
+
+def _member_memories(w) -> None:
+    folder = w.root / "profiles" / "members" / "memories"
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "MEMORY.md").write_text(f"{MEMORY_MARK}\n", encoding="utf-8")
+    (folder / "USER.md").write_text(f"{USER_MARK}\n", encoding="utf-8")
+
+
+def _prepare(w, monkeypatch, mid: int, text: str) -> str:
+    """The text a member's turn gets for ``text`` after Hermes' inbound step (references expanded)."""
+    event = event_for(w, message(w, w.d.member, w.d.channel, mid, text))
+    assert w.runner._profile_name_for_source(event.source) == "members"
+
+    async def context_length(source, session_key):
+        return 100000
+
+    # plumbing (by hand): the model's context length, which the runner asks its model metadata for
+    monkeypatch.setattr(w.runner, "_inbound_model_context_length", context_length, raising=False)
+    return str(asyncio.run(w.runner._prepare_profile_scoped_inbound_message_text(
+        event=event, source=event.source, history=[])) or "")
+
+
+def _prompt_parts(w, mid: int) -> tuple[str, str]:
+    """``(memory part, context-file part)`` of the system prompt of a member's turn."""
+    from agent.agent_init import _init_memory
+    from agent.system_prompt import _context_files_part, _memory_parts
+    from gateway.run import _profile_runtime_scope
+    from hermes_cli.config import load_config_readonly
+
+    event = event_for(w, message(w, w.d.member, w.d.channel, mid, "hello"))
+    home = w.runner._resolve_profile_home_for_source(event.source)
+    with _profile_runtime_scope(home):
+        agent = SimpleNamespace(enabled_toolsets=["ctx_discord_policy"], disabled_toolsets=[], platform="discord",
+                                skip_context_files=False, memory_agent_context=None, _session_db=None,
+                                session_id="contract-session")
+        _init_memory(agent, load_config_readonly(), False, "discord")
+        memory = "\n".join(p for p in _memory_parts(agent) if p)
+        context = "\n".join(p for p in _context_files_part(agent, None, True) if p)
+    return memory, context
+
+
+def _edit_member_config(w, change) -> None:
+    """Change the member profile's config.yaml through Hermes' own reader and writer."""
+    from hermes_cli.config import atomic_config_replace, read_user_config_raw
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+
+    home = w.root / "profiles" / "members"
+    token = set_hermes_home_override(str(home))
+    try:
+        doc = read_user_config_raw(home / "config.yaml")
+        change(doc)
+        atomic_config_replace(home / "config.yaml", doc)
+    finally:
+        reset_hermes_home_override(token)
+
+
+def _without(*keys):
+    def change(doc):
+        for dotted in keys:
+            section, key = dotted.split(".")
+            if isinstance(doc.get(section), dict):
+                doc[section].pop(key, None)
+                if not doc[section]:
+                    doc.pop(section)
+    return change
+
+
+def _workspace(w) -> Path:
+    return w.root / "profiles" / "members" / "ctx_discord_policy" / "workspace"
+
+
+def _clear_bridged_env(monkeypatch) -> None:
+    """Hermes' gateway loader bridges config.yaml into the process environment; a later run of the plugin's
+    manager in the same process would read it as an operator's override."""
+    monkeypatch.setenv("DISCORD_BOT_TOKEN", "")
+    for name in ("DISCORD_ALLOWED_ROLES", "DISCORD_ALLOWED_USERS", "DISCORD_HISTORY_BACKFILL", "GATEWAY_ALLOWED_USERS",
+                 "GATEWAY_ALLOW_ALL_USERS", "DISCORD_ALLOW_ALL_USERS"):
+        monkeypatch.delenv(name, raising=False)
+
+
+def _apply_again(w, monkeypatch) -> None:
+    """The plugin's configuration manager, run again on the same desired state (an upgrade's Apply)."""
+    from dsp.capabilities import Capabilities
+    from dsp.managed.apply import apply
+    from dsp.managed.desired import Desired, Server
+    from dsp.managed.liveness import GatewayStart
+
+    desired = Desired(operators=(OP,), general_profile="members", caps=Capabilities(),
+                      servers=(Server(GUILD, "active", "members", member_roles=(GUILD,), conversation_channels=()),))
+    _clear_bridged_env(monkeypatch)
+    try:
+        report = apply(desired, root=w.root, start=GatewayStart(2, time.time() + 60, ("default", "members")))
+        assert report.admitted == [GUILD], (report.pending, report.problems)
+    finally:
+        _forget_plugin_modules()
+
+
+# ── F1: a member's @ references ─────────────────────────────────────────────────────────────────────
+
+def test_a_members_file_reference_stays_in_the_profiles_empty_folder(hermes, tmp_path, monkeypatch):
+    home = _test_home(tmp_path, monkeypatch)
+    w = build_world(hermes, tmp_path, monkeypatch)
+    relative = os.path.relpath(home / "notes.md", _workspace(w))
+    for mid, text in enumerate(["summarise @file:~/notes.md", f"summarise @file:{home / 'notes.md'}",
+                                f"summarise @file:{relative}", "list @folder:~", f"list @folder:{home}"], 301):
+        out = _prepare(w, monkeypatch, mid, text)
+        assert HOME_MARK not in out, (text, out[:400])
+        assert "outside the allowed workspace" in out, (text, out[:400])
+
+
+def test_red_without_terminal_cwd_a_members_file_reference_reads_the_gateways_home(hermes, tmp_path, monkeypatch):
+    _test_home(tmp_path, monkeypatch)
+    w = build_world(hermes, tmp_path, monkeypatch)
+    _edit_member_config(w, _without("terminal.cwd"))
+    out = _prepare(w, monkeypatch, 310, "summarise @file:~/notes.md")
+    assert HOME_MARK in out
+
+
+def test_a_members_diff_shows_nothing_of_a_repository_the_hermes_home_lives_in(hermes, tmp_path, monkeypatch):
+    _test_home(tmp_path, monkeypatch)
+    _parent_repository(tmp_path)
+    w = build_world(hermes, tmp_path, monkeypatch)
+    for mid, text in enumerate(["what changed? @diff", "and staged? @staged", "history @git:3"], 320):
+        out = _prepare(w, monkeypatch, mid, text)
+        assert DIFF_MARK not in out and "tracked.txt" not in out, (text, out[:400])
+
+
+def test_red_without_its_empty_repository_a_members_diff_shows_the_parent_repository(hermes, tmp_path, monkeypatch):
+    import shutil
+
+    _test_home(tmp_path, monkeypatch)
+    _parent_repository(tmp_path)
+    w = build_world(hermes, tmp_path, monkeypatch)
+    shutil.rmtree(_workspace(w) / ".git")
+    out = _prepare(w, monkeypatch, 330, "what changed? @diff")
+    assert DIFF_MARK in out
+
+
+# ── F2: context files ───────────────────────────────────────────────────────────────────────────────
+
+def test_no_context_file_of_the_gateways_home_or_a_parent_repository_reaches_a_member(hermes, tmp_path, monkeypatch):
+    _test_home(tmp_path, monkeypatch)
+    _parent_repository(tmp_path)
+    w = build_world(hermes, tmp_path, monkeypatch)
+    _memory, context = _prompt_parts(w, 340)
+    for mark in (AGENTS_MARK, CLAUDE_MARK, PARENT_MARK):
+        assert mark not in context, context[:400]
+
+
+def test_red_without_terminal_cwd_the_gateways_home_context_file_reaches_a_member(hermes, tmp_path, monkeypatch):
+    _test_home(tmp_path, monkeypatch)
+    w = build_world(hermes, tmp_path, monkeypatch)
+    _edit_member_config(w, _without("terminal.cwd"))
+    _memory, context = _prompt_parts(w, 341)
+    assert AGENTS_MARK in context
+
+
+def test_red_without_its_empty_repository_a_parent_repositorys_agents_md_reaches_a_member(hermes, tmp_path,
+                                                                                          monkeypatch):
+    import shutil
+
+    _test_home(tmp_path, monkeypatch)
+    _parent_repository(tmp_path)
+    w = build_world(hermes, tmp_path, monkeypatch)
+    shutil.rmtree(_workspace(w) / ".git")
+    _memory, context = _prompt_parts(w, 342)
+    assert PARENT_MARK in context
+
+
+# ── F6: the member home's memory files ──────────────────────────────────────────────────────────────
+
+def test_the_member_homes_memory_files_stay_out_of_the_system_prompt(hermes, tmp_path, monkeypatch):
+    _test_home(tmp_path, monkeypatch)
+    w = build_world(hermes, tmp_path, monkeypatch)
+    _member_memories(w)
+    memory, _context = _prompt_parts(w, 350)
+    assert MEMORY_MARK not in memory and USER_MARK not in memory, memory[:400]
+
+
+def test_red_with_memory_on_the_member_homes_memory_files_reach_the_system_prompt(hermes, tmp_path, monkeypatch):
+    _test_home(tmp_path, monkeypatch)
+    w = build_world(hermes, tmp_path, monkeypatch)
+    _member_memories(w)
+    _edit_member_config(w, _without("memory.memory_enabled", "memory.user_profile_enabled"))
+    memory, _context = _prompt_parts(w, 351)
+    assert MEMORY_MARK in memory and USER_MARK in memory
+
+
+# ── .env: TERMINAL_* of the member profile ──────────────────────────────────────────────────────────
+
+ELSEWHERE_MARK = "ENV-TERMINAL-CWD-4719"
+
+
+def _member_dotenv(w, text: str) -> None:
+    (w.root / "profiles" / "members" / ".env").write_text(text, encoding="utf-8")
+
+
+def test_terminal_settings_in_the_profiles_env_do_not_move_its_working_directory(hermes, tmp_path, monkeypatch):
+    """Hermes projects the profile's .env TERMINAL_* below config.yaml's terminal: keys
+    (tools/terminal_scope.py:169-247): the plugin's terminal.cwd wins over TERMINAL_CWD, and a TERMINAL_ENV
+    backend does not move where references and context files resolve."""
+    home = _test_home(tmp_path, monkeypatch)
+    w = build_world(hermes, tmp_path, monkeypatch)
+    _member_dotenv(w, f"TERMINAL_ENV=docker\nTERMINAL_CWD={home}\n")
+    out = _prepare(w, monkeypatch, 380, "summarise @file:~/notes.md")
+    assert HOME_MARK not in out and "outside the allowed workspace" in out, out[:400]
+    _memory, context = _prompt_parts(w, 381)
+    assert AGENTS_MARK not in context and CLAUDE_MARK not in context
+
+
+def test_red_without_terminal_cwd_in_the_config_the_envs_terminal_cwd_decides(hermes, tmp_path, monkeypatch):
+    _test_home(tmp_path, monkeypatch)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (elsewhere / "notes.md").write_text(f"{ELSEWHERE_MARK}\n", encoding="utf-8")
+    w = build_world(hermes, tmp_path, monkeypatch)
+    _edit_member_config(w, _without("terminal.cwd"))
+    _member_dotenv(w, f"TERMINAL_CWD={elsewhere}\n")
+    out = _prepare(w, monkeypatch, 382, "summarise @file:notes.md")
+    assert ELSEWHERE_MARK in out
+
+
+def test_the_env_check_reads_names_as_hermes_classifies_them(hermes, tmp_path, monkeypatch):
+    _test_home(tmp_path, monkeypatch)
+    w = build_world(hermes, tmp_path, monkeypatch)
+    _member_dotenv(w, "OPENROUTER_API_KEY=k1\nTELEGRAM_BOT_TOKEN=t1\nGATEWAY_PROXY_KEY=k2\nTERMINAL_ENV=docker\n"
+                      "TERMINAL_TIMEOUT=30\nBRAVE_SEARCH_API_KEY=k3\n")
+    from dsp.managed import restricted
+
+    try:
+        result = restricted.check("members", w.root)
+        allowed_one = restricted.check("members", w.root, unlocked=["env:BRAVE_SEARCH_API_KEY"])
+    finally:
+        _forget_plugin_modules()
+    found = {f.path: f.kind for f in result.findings if f.path.startswith("env:")}
+    assert found == {"env:TELEGRAM_BOT_TOKEN": "locked", "env:GATEWAY_PROXY_KEY": "locked",
+                     "env:TERMINAL_ENV": "locked", "env:BRAVE_SEARCH_API_KEY": "unclassified"}, found
+    assert not any(v in p for p in result.problems for v in ("k1", "t1", "k2", "k3"))
+    assert "env:BRAVE_SEARCH_API_KEY" not in {f.path for f in allowed_one.findings}
+
+
+# ── §8: no restart for the next turn ─────────────────────────────────────────────────────────────────
+
+def test_an_apply_takes_effect_in_the_next_turn_without_a_restart(hermes, tmp_path, monkeypatch):
+    """A profile prepared by 4.0 (without the new values) in a running gateway: one Apply later, the next turn
+    of the same runner resolves references in the empty folder and builds its prompt without the memory files.
+    (A session whose agent the gateway keeps warm keeps the prompt it was built with: that needs a restart.)"""
+    _test_home(tmp_path, monkeypatch)
+    w = build_world(hermes, tmp_path, monkeypatch)
+    _member_memories(w)
+    _edit_member_config(w, _without("terminal.cwd", "memory.memory_enabled", "memory.user_profile_enabled"))
+    assert HOME_MARK in _prepare(w, monkeypatch, 360, "summarise @file:~/notes.md")
+    memory, context = _prompt_parts(w, 361)
+    assert MEMORY_MARK in memory and AGENTS_MARK in context
+    _apply_again(w, monkeypatch)
+    out = _prepare(w, monkeypatch, 362, "summarise @file:~/notes.md")
+    assert HOME_MARK not in out and "outside the allowed workspace" in out
+    memory, context = _prompt_parts(w, 363)
+    assert MEMORY_MARK not in memory and AGENTS_MARK not in context
+
+
+# ── Hermes' resolver on the file an Apply writes ───────────────────────────────────────────────────
+
+def _operator_toolset(monkeypatch) -> None:
+    """A plugin toolset Hermes knows, such as an operator's tool plugin: Hermes turns it on for a profile's Discord
+    turns unless the profile's ``known_plugin_toolsets.discord`` names it (``tools_config._enabled_plugin_toolsets``).
+    plumbing (by hand): the toolset comes through Hermes' own seam for the gateway's plugin toolsets
+    (``tools_config._gateway_plugin_toolsets``, which a CLI attached to a gateway reads) instead of a loaded plugin."""
+    from hermes_cli import tools_config
+
+    monkeypatch.setattr(tools_config, "_gateway_plugin_toolsets",
+                        lambda: ([("operator_tools", "Operator tools", "Tools of the operator")], {}))
+
+
+def test_an_apply_that_rewrites_the_member_profile_lets_members_in_only_if_hermes_resolver_passes_it(
+        hermes, tmp_path, monkeypatch):
+    """The server is let in and its member profile prepared. Hermes now gives a member's Discord turn a toolset
+    beyond the plugin's, and the next Apply rewrites the member profile as well (a skill installed since): that run
+    asks Hermes' resolver about the file it writes, and takes the members out instead of keeping them in (red before:
+    the resolver was skipped for a profile the run writes, and the run kept the admission)."""
+    _test_home(tmp_path, monkeypatch)
+    w = build_world(hermes, tmp_path, monkeypatch)
+    _member_skill(w)
+    _operator_toolset(monkeypatch)
+    enabled, _tools = turn_toolsets(w, event_for(w, message(w, w.d.member, w.d.channel, 403, "hello")).source)
+    assert "operator_tools" in enabled                                  # what a member's turn gets from Hermes now
+    from dsp.capabilities import Capabilities
+    from dsp.managed import restricted
+    from dsp.managed.apply import apply
+    from dsp.managed.desired import Desired, Server
+    from dsp.managed.liveness import GatewayStart
+
+    desired = Desired(operators=(OP,), general_profile="members", caps=Capabilities(),
+                      servers=(Server(GUILD, "active", "members", member_roles=(GUILD,), conversation_channels=()),))
+    _clear_bridged_env(monkeypatch)
+    try:
+        report = apply(desired, root=w.root, start=GatewayStart(2, time.time() + 60, ("default", "members")))
+        after = restricted.check("members", w.root)
+    finally:
+        _forget_plugin_modules()
+    assert "members" in report.written
+    assert report.admitted == [] and "operator_tools" in report.pending.get(GUILD, ""), (report.admitted,
+                                                                                         report.pending)
+    assert any("Hermes resolves these Discord toolsets" in p and "operator_tools" in p for p in after.problems)
+
+
+# ── profiles Hermes makes ───────────────────────────────────────────────────────────────────────────
+
+def _root(tmp_path: Path, monkeypatch, config: str) -> Path:
+    from hermes_cli import plugin_catalog
+
+    root = tmp_path / "root"
+    root.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(root))
+    monkeypatch.setenv("HERMES_DISABLE_LAZY_INSTALLS", "1")      # no catalog fetch, no installer child
+    # The live catalog is never fetched: Hermes falls back to the catalog of the tested checkout (plugin-catalog/),
+    # as it does on any failed fetch (hermes_cli/plugin_catalog.py:load_catalog_live). No network, and a change of the
+    # published catalog does not change what the tested Hermes installs by default here.
+    monkeypatch.setattr(plugin_catalog, "fetch_live_catalog", lambda *args, **kwargs: None)
+    _clear_bridged_env(monkeypatch)
+    (root / "config.yaml").write_text(config, encoding="utf-8")
+    return root
+
+
+OPERATOR_CONFIG = (
+    "model:\n  default: test-model\n  provider: openrouter\n"
+    "tts:\n  provider: edge\n  edge:\n    voice: en-US-AriaNeural\n"
+    "stt:\n  enabled: true\n  provider: local\n"
+    f"discord:\n  allow_from: ['{OP}']\n  require_mention: true\n"
+)
+
+
+def hermes_api_names(home: Path) -> list[str]:
+    """The names (never the values) the profile's .env sets, as the plugin reads them."""
+    from dsp import hermes_api
+
+    return [k for k, v in (hermes_api.dotenv_values(home) or {}).items() if str(v).strip()]
+
+
+def _provision(name: str, **kw):
+    from hermes_cli.profile_provision import ProfileCreateRequest, provision_profile
+
+    return provision_profile(ProfileCreateRequest(name=name, alias=False, **kw))
+
+
+DEFAULT_PLATFORMS = {"qqbot": ("QQ_APP_ID", "QQ_CLIENT_SECRET"), "weixin": ("WEIXIN_ACCOUNT_ID", "WEIXIN_TOKEN")}
+
+
+def _auto_enabled(home: Path, monkeypatch, entries, *, kind: str = "platform", hooks: str = "[]",
+                  record: bool = True) -> dict:
+    """The state Hermes' default-plugin installer leaves in ``home`` (``hermes_cli/default_plugins.py:
+    install_defaults``, run by ``hermes profile create``, ``hermes update`` and a first start on Hermes 0.24.0 and
+    newer), through Hermes' own installer: it picks what is owed and records ``_default_plugins_installed``. Only
+    the install itself is replaced (no network, no dependency step): it places each plugin under
+    ``plugins/<name>`` with the kind the catalog names and its credentials as ``requires_env``, writes Hermes'
+    install record (``plugins_cmd._update_install_record``) and enables it. ``record=False``: the same plugin
+    placed and enabled by hand, as a user's own (Hermes' installer not run)."""
+    from hermes_cli import default_plugins, plugins_cmd
+    from hermes_cli.config import atomic_config_replace, read_user_config_raw
+    from hermes_cli.left_core_migration import migrate
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+
+    def install_into(target, *, consent=None):
+        def install(name, discard=None, on_step=None):
+            token = set_hermes_home_override(str(target))
+            try:
+                tree = Path(target) / "plugins" / name
+                tree.mkdir(parents=True, exist_ok=True)
+                env = "".join(f"  - name: {e}\n" for e in DEFAULT_PLATFORMS.get(name, ()))
+                (tree / "plugin.yaml").write_text(
+                    f"name: {name}\nkind: {kind}\nversion: 2.0.0\nprovides_tools: []\nprovides_hooks: {hooks}\n"
+                    + (f"requires_env:\n{env}" if env else ""), encoding="utf-8")
+                (tree / "__init__.py").write_text("def register(ctx):\n    return None\n", encoding="utf-8")
+                plugins_cmd._update_install_record(name, lambda _current: {"source": f"catalog:{name}",
+                                                                          "catalog": {"name": name}})
+                path = Path(target) / "config.yaml"
+                doc = read_user_config_raw(path)
+                listed = doc.setdefault("plugins", {}).setdefault("enabled", [])
+                if name not in listed:
+                    listed.append(name)
+                atomic_config_replace(path, doc)
+                return {"ok": True, "plugin_name": name, "enabled": True}
+            finally:
+                reset_hermes_home_override(token)
+        return install
+
+    # plumbing (by hand): the catalog install (a git clone and its dependencies) that Hermes' installer calls
+    monkeypatch.setattr(migrate, "_install_into", install_into)
+    if not record:
+        for entry in entries:
+            install_into(home)(entry.name)
+        return {"installed": [entry.name for entry in entries]}
+    with monkeypatch.context() as scoped:
+        scoped.delenv("HERMES_DISABLE_LAZY_INSTALLS", raising=False)    # the installer only runs where it may fetch
+        return default_plugins.install_defaults(home, say=lambda _line: None, entries=list(entries))
+
+
+def _catalog_default_platforms():
+    """The catalog's entries for the platforms Hermes 0.24.0 makes defaults (in the tested Hermes' own catalog)."""
+    from hermes_cli.plugin_catalog import load_catalog
+
+    found = [e for e in load_catalog() if e.name in DEFAULT_PLATFORMS and e.category == "platform"]
+    if not found:
+        pytest.skip("this Hermes' catalog has no default platform plugin (it still bundles QQ Bot and Weixin)")
+    return found
+
+
+def test_a_profile_hermes_creates_passes_once_the_plugin_prepared_it(hermes, tmp_path, monkeypatch):
+    _test_home(tmp_path, monkeypatch)
+    root = _root(tmp_path, monkeypatch, OPERATOR_CONFIG)
+    # the operator's .env: Hermes copies it into the new profile without the bot's credentials
+    (root / ".env").write_text("OPENROUTER_API_KEY=k1\nDISCORD_BOT_TOKEN=t1\nTELEGRAM_BOT_TOKEN=t2\n", encoding="utf-8")
+    from hermes_cli import default_plugins
+
+    _provision("fresh")
+    entries = list(default_plugins.default_entries())
+    defaults = [str(getattr(e, "name", e)) for e in entries]
+    # Hermes installs each catalog default into the new profile (here: as its installer leaves it, no fetch)
+    installed = _auto_enabled(root / "profiles" / "fresh", monkeypatch, entries) if entries else {}
+    from dsp.managed import restricted
+    from dsp.managed.apply import apply
+    from dsp.capabilities import Capabilities
+    from dsp.managed.desired import Desired, Server
+    from dsp.managed.liveness import GatewayStart
+
+    try:
+        written = (root / "profiles" / "fresh" / "config.yaml").read_text(encoding="utf-8")
+        env_names = sorted(hermes_api_names(root / "profiles" / "fresh"))
+        as_prepared = restricted.check("fresh", root, prepared=True)
+        desired = Desired(operators=(OP,), general_profile="fresh", caps=Capabilities(),
+                          servers=(Server(GUILD, "active", "fresh", member_roles=(GUILD,)),))
+        served = ("default", "fresh")
+        apply(desired, root=root, start=GatewayStart(1, time.time() - 60, served))
+        report = apply(desired, root=root, start=GatewayStart(2, time.time() + 60, served))
+        after = restricted.check("fresh", root)
+    finally:
+        _forget_plugin_modules()
+    hermes.write_report("fresh-profile", {"config": written, "env_names": env_names, "catalog_defaults": defaults,
+                                          "installed": installed, "prepared_problems": list(as_prepared.problems),
+                                          "problems": list(after.problems)})
+    assert as_prepared.ok, as_prepared.problems
+    assert report.admitted == [GUILD], report.pending
+    assert after.ok, after.problems             # Hermes' resolver included: nothing but the plugin's toolset
+    # Every catalog default this Hermes installs into a new profile is a quiet platform plugin the check covers
+    # (restricted.default_platform_plugins); another kind of default would make every member profile fail here.
+    assert sorted(installed.get("installed", [])) == sorted(defaults)
+    for entry in entries:
+        caps = entry.capabilities
+        assert entry.category == "platform", entry.name
+        assert not (caps.provides_tools or caps.provides_hooks or caps.provides_middleware), entry.name
+    # the defaults come from the tested checkout's catalog: nothing was fetched (Hermes caches a fetched catalog here)
+    assert not (root / "cache" / "plugin-catalog.json").exists()
+
+
+def test_hermes_default_platform_plugins_in_a_member_profile_pass_and_their_credentials_stay_locked(
+        hermes, tmp_path, monkeypatch):
+    """Hermes 0.24.0 and newer installs QQ Bot and Weixin into every home and enables them
+    (``hermes_cli/default_plugins.py``; ``plugin-catalog/qqbot.yaml``, ``weixin.yaml``: ``default: ">=0.24.0"``,
+    category platform). Each registers a platform and nothing else; without its credentials it stays idle. A member
+    profile carrying them passes, Hermes' resolver still gives a member's Discord turn only the plugin's toolset,
+    and their credentials in the profile's .env stay locked whatever the operator allows (the running Hermes no
+    longer files them under messaging: the names come from the installed manifest)."""
+    _test_home(tmp_path, monkeypatch)
+    root = _root(tmp_path, monkeypatch, OPERATOR_CONFIG)
+    _provision("fresh")
+    home = root / "profiles" / "fresh"
+    from dsp import hermes_api
+    from dsp.capabilities import Capabilities
+    from dsp.managed import restricted
+    from dsp.managed.apply import apply
+    from dsp.managed.desired import Desired, Server
+    from dsp.managed.liveness import GatewayStart
+
+    try:
+        result = _auto_enabled(home, monkeypatch, _catalog_default_platforms())
+        prepared = restricted.check("fresh", root, prepared=True)
+        desired = Desired(operators=(OP,), general_profile="fresh", caps=Capabilities(),
+                          servers=(Server(GUILD, "active", "fresh", member_roles=(GUILD,)),))
+        served = ("default", "fresh")
+        apply(desired, root=root, start=GatewayStart(1, time.time() - 60, served))
+        report = apply(desired, root=root, start=GatewayStart(2, time.time() + 60, served))
+        config = hermes_api.read_config_plain(home)
+        after = restricted.check("fresh", root)
+        resolved = hermes_api.effective_discord_toolsets(home)
+        (home / ".env").write_text("QQ_APP_ID=1\nQQ_CLIENT_SECRET=2\nWEIXIN_TOKEN=3\n", encoding="utf-8")
+        credentials = restricted.check("fresh", root,
+                                       unlocked=["env:QQ_APP_ID", "env:QQ_CLIENT_SECRET", "env:WEIXIN_TOKEN"])
+    finally:
+        _forget_plugin_modules()
+    hermes.write_report("default-platform-plugins", {"installed": result, "problems": list(after.problems),
+                                                     "resolved": sorted(resolved or ()),
+                                                     "credential_problems": list(credentials.problems)})
+    assert sorted(result["installed"]) == sorted(DEFAULT_PLATFORMS)
+    assert prepared.ok, prepared.problems
+    assert report.admitted == [GUILD], report.pending
+    assert set(config["plugins"]["enabled"]) >= set(DEFAULT_PLATFORMS)          # the plugin's apply keeps them
+    assert set(config["_default_plugins_installed"]) == set(DEFAULT_PLATFORMS)
+    assert after.ok, after.problems
+    assert resolved == frozenset({"ctx_discord_policy"}), resolved               # Hermes' own resolver
+    locked = {f.path for f in credentials.findings if f.kind == "locked"}
+    assert locked >= {"env:QQ_APP_ID", "env:QQ_CLIENT_SECRET", "env:WEIXIN_TOKEN"}, credentials.problems
+
+
+@pytest.mark.parametrize("twin", ["not_recorded", "not_a_platform", "declares_a_hook"])
+def test_red_a_plugin_hermes_did_not_install_as_a_quiet_default_platform_stays_a_finding(hermes, tmp_path, monkeypatch,
+                                                                                         twin):
+    """The same plugins, but placed and enabled by hand (not in ``_default_plugins_installed``), or installed by
+    Hermes' default installer with another kind or a declared hook: the profile fails, and the problem names the
+    plugin in plugins.enabled and in the plugins folder."""
+    _test_home(tmp_path, monkeypatch)
+    root = _root(tmp_path, monkeypatch, OPERATOR_CONFIG)
+    _provision("fresh")
+    home = root / "profiles" / "fresh"
+    from dsp.managed import restricted
+
+    kw = {"not_recorded": dict(record=False), "not_a_platform": dict(kind="standalone"),
+          "declares_a_hook": dict(hooks="[pre_llm_call]")}[twin]
+    try:
+        _auto_enabled(home, monkeypatch, _catalog_default_platforms(), **kw)
+        result = restricted.check("fresh", root, prepared=True)
+    finally:
+        _forget_plugin_modules()
+    assert not result.ok
+    assert any("plugins.enabled" in p and "qqbot" in p for p in result.problems), result.problems
+    assert any("may hold only ctx_discord_policy" in p and "qqbot" in p for p in result.problems), result.problems
+
+
+def test_a_clone_of_a_wide_default_profile_fails_and_names_the_paths(hermes, tmp_path, monkeypatch):
+    _test_home(tmp_path, monkeypatch)
+    root = _root(tmp_path, monkeypatch, OPERATOR_CONFIG
+                 + "hooks:\n  pre_llm_call:\n  - command: 'echo hi'\n"
+                 + "mcp_servers:\n  files:\n    command: npx\n    args: ['-y', 'server-filesystem', '/']\n"
+                 + "agent:\n  coding_context: 'on'\n  max_turns: 50\n"
+                 + "secrets:\n  onepassword:\n    enabled: true\n"
+                 + "providers:\n  corp:\n    base_url: http://127.0.0.1:9/v1\n    key_cmd: print-token\n"
+                 + "terminal:\n  cwd: /\n")
+    (root / "memories").mkdir()
+    (root / "memories" / "MEMORY.md").write_text(f"{MEMORY_MARK}\n", encoding="utf-8")
+    _provision("clone", clone_from="default", clone_config=True)
+    from dsp.managed import restricted
+
+    try:
+        result = restricted.check("clone", root, prepared=True)
+    finally:
+        _forget_plugin_modules()
+    hermes.write_report("clone-profile", {"problems": list(result.problems)})
+    paths = {f.path: f.kind for f in result.findings}
+    assert not result.ok
+    assert paths.get("hooks.pre_llm_call") == "locked", paths
+    assert paths.get("agent.coding_context") == "locked", paths
+    assert paths.get("secrets.onepassword.enabled") == "locked", paths
+    assert paths.get("providers.corp.key_cmd") == "locked", paths
+    assert any(p.startswith("mcp_servers.files") and k == "unclassified" for p, k in paths.items()), paths
+    assert "terminal.cwd" not in paths and "agent.max_turns" not in paths      # the plugin's value; harmless
+
+
+@pytest.mark.parametrize("unlocked", [["mcp_servers"]])
+def test_the_operator_can_allow_what_is_not_classified_in_a_clone_but_not_what_is_locked(hermes, tmp_path,
+                                                                                          monkeypatch, unlocked):
+    _test_home(tmp_path, monkeypatch)
+    root = _root(tmp_path, monkeypatch, OPERATOR_CONFIG
+                 + "mcp_servers:\n  files:\n    command: npx\n"
+                 + "hooks:\n  pre_llm_call:\n  - command: 'echo hi'\n")
+    _provision("clone", clone_from="default", clone_config=True)
+    from dsp.managed import restricted
+
+    try:
+        result = restricted.check("clone", root, prepared=True, unlocked=unlocked + ["hooks"])
+    finally:
+        _forget_plugin_modules()
+    assert [f.path for f in result.findings] == ["hooks.pre_llm_call"], result.problems
+
+
+# ── F8: a member's /<skill> ──────────────────────────────────────────────────────────────────────────
+
+SKILL = "probe-skill"
+SKILL_MARK = "MEMBER-SKILL-BODY-4718"
+
+
+def _member_skill(w) -> None:
+    folder = w.root / "profiles" / "members" / "skills" / "probe" / SKILL
+    folder.mkdir(parents=True)
+    (folder / "SKILL.md").write_text(f"---\nname: {SKILL}\ndescription: A skill of the profile.\n---\n\n"
+                                     f"# Probe\n\n{SKILL_MARK}\n", encoding="utf-8")
+
+
+def _type_skill(w, monkeypatch, mid: int, text: str = f"/{SKILL} tell me", *, busy: bool = False) -> tuple[object, str]:
+    """A member types ``text`` (``/<skill> ...``): Hermes' idle command dispatch in the routed profile's scope, up
+    to the point where the (rewritten) text becomes the member's turn; with ``busy``, the dispatch of a command that
+    arrives while the session runs a turn (``_busy_skill_turn``: rewritten the same way, queued as a turn of its own
+    that never passes ``pre_gateway_dispatch``). ``(result, the turn's text)``; the text is the event's own when
+    nothing was admitted (Hermes then hands it on as typed)."""
+    from gateway.run import _profile_runtime_scope
+
+    event = event_for(w, message(w, w.d.member, w.d.channel, mid, text))
+    home = w.runner._resolve_profile_home_for_source(event.source)
+    turn = {}
+
+    async def admit(ev, source, key, *args, **kwargs):
+        turn["text"] = ev.text
+        return True, None
+
+    # plumbing (by hand): the turn itself (the agent loop) is not run; its text is what this test reads
+    monkeypatch.setattr(w.runner, "_admit_command_turn", admit, raising=False)
+    if busy:
+        # plumbing (by hand): the session authority a running gateway has (``active_authority`` reads it on a
+        # runner built without its constructor); without one Hermes does not rewrite a command mid-run at all
+        monkeypatch.setattr(w.runner, "session_authority", SimpleNamespace(route_epoch=lambda key: 0), raising=False)
+
+    async def run():
+        with _profile_runtime_scope(home):
+            if busy:
+                return await w.runner._busy_skill_turn(event, event.source, "contract-skill")
+            return await w.runner._hm_dispatch_idle_commands(event, event.source, "contract-skill")
+
+    result = asyncio.run(run())
+    return result, str(turn.get("text") or event.text or "")
+
+
+def test_a_member_cannot_load_a_skill_of_the_prepared_profile(hermes, tmp_path, monkeypatch):
+    _test_home(tmp_path, monkeypatch)
+    w = build_world(hermes, tmp_path, monkeypatch)
+    _member_skill(w)
+    from dsp.managed import restricted
+
+    try:
+        before = restricted.check("members", w.root)
+    finally:
+        _forget_plugin_modules()
+    assert any(SKILL in p and "not disabled (skills.disabled)" in p for p in before.problems), before.problems
+    _apply_again(w, monkeypatch)
+    from dsp.managed import restricted
+
+    try:
+        after = restricted.check("members", w.root)
+    finally:
+        _forget_plugin_modules()
+    assert after.ok, after.problems
+    result, text = _type_skill(w, monkeypatch, 370)
+    assert SKILL_MARK not in text and "disabled" in str(result).lower(), (result, text[:200])
+
+
+def test_red_a_member_loads_a_skill_by_typing_its_name(hermes, tmp_path, monkeypatch):
+    """Hermes asks no admin right for a skill command (the admin gate covers built-in, quick and plugin commands)."""
+    _test_home(tmp_path, monkeypatch)
+    w = build_world(hermes, tmp_path, monkeypatch)
+    _member_skill(w)
+    event = event_for(w, message(w, w.d.member, w.d.channel, 371, f"/{SKILL} tell me"))
+    assert w.runner._check_slash_access(event.source, SKILL) is not None       # it would be refused if asked
+    _result, text = _type_skill(w, monkeypatch, 372)
+    assert SKILL_MARK in text
+
+
+# ── B2/B8/B9: Hermes' essential skill, bundles and a command mid-run, without the plugin ────────────────
+
+ESSENTIAL = "hermes-agent"
+BUNDLE_MARK = "MEMBER-BUNDLE-NOTE-4720"
+
+
+def _essential_skill(w, hermes) -> str:
+    """Hermes' own ``hermes-agent`` skill in the member profile (as ``hermes profile create`` seeds the bundled
+    skills); returns a line of its body that only a loaded skill puts into the turn."""
+    import shutil
+
+    source = hermes.src / "skills" / "autonomous-ai-agents" / ESSENTIAL
+    shutil.copytree(source, w.root / "profiles" / "members" / "skills" / "autonomous-ai-agents" / ESSENTIAL)
+    body = (source / "SKILL.md").read_text(encoding="utf-8").split("---", 2)[-1]
+    return next(line.strip() for line in body.splitlines() if len(line.strip()) > 60 and "`" not in line)
+
+
+def _bundle(w) -> None:
+    folder = w.root / "profiles" / "members" / "skill-bundles"
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "helpme.yaml").write_text(f"name: helpme\ndescription: A bundle.\nskills: [{SKILL}, {ESSENTIAL}]\n"
+                                        f"instruction: {BUNDLE_MARK}\n", encoding="utf-8")
+
+
+def _only_the_discord_list(w) -> None:
+    """The plugin's skills.disabled taken out again, its Discord list kept (what 4.1.0 before H1 wrote)."""
+    def change(doc):
+        doc["skills"].pop("disabled", None)
+    _edit_member_config(w, change)
+
+
+@pytest.mark.parametrize("text, busy", [(f"/{ESSENTIAL} help", False), (f"@image:x\n/{ESSENTIAL} help", False),
+                                        (f"/{SKILL} /{ESSENTIAL} go", False), (f"/{ESSENTIAL} help", True),
+                                        (f"/{SKILL} tell me", True)])
+def test_no_skill_of_the_prepared_profile_reaches_a_members_turn_not_even_hermes_essential_one(
+        hermes, tmp_path, monkeypatch, text, busy):
+    """Without the plugin: the profile's ``skills.disabled`` holds every skill, and Hermes' loader then refuses
+    each of them, its essential skill included, on the idle dispatch, behind a Desktop attachment line, stacked,
+    and for a command that arrives while the session runs a turn."""
+    _test_home(tmp_path, monkeypatch)
+    w = build_world(hermes, tmp_path, monkeypatch)
+    _member_skill(w)
+    line = _essential_skill(w, hermes)
+    _apply_again(w, monkeypatch)
+    result, turn = _type_skill(w, monkeypatch, 380, text, busy=busy)
+    assert SKILL_MARK not in turn and line not in turn, (result, turn[:300])
+
+
+def test_red_with_only_the_discord_list_a_member_loads_hermes_essential_skill(hermes, tmp_path, monkeypatch):
+    _test_home(tmp_path, monkeypatch)
+    w = build_world(hermes, tmp_path, monkeypatch)
+    line = _essential_skill(w, hermes)
+    _apply_again(w, monkeypatch)
+    _only_the_discord_list(w)
+    _result, turn = _type_skill(w, monkeypatch, 381, f"/{ESSENTIAL} help")
+    assert line in turn
+
+
+def test_red_with_only_the_discord_list_a_member_loads_hermes_essential_skill_mid_run(hermes, tmp_path,
+                                                                                       monkeypatch):
+    _test_home(tmp_path, monkeypatch)
+    w = build_world(hermes, tmp_path, monkeypatch)
+    line = _essential_skill(w, hermes)
+    _apply_again(w, monkeypatch)
+    _only_the_discord_list(w)
+    _result, turn = _type_skill(w, monkeypatch, 382, f"/{ESSENTIAL} help", busy=True)
+    assert line in turn
+
+
+def test_a_bundle_in_the_member_home_is_reported_and_loads_no_skill(hermes, tmp_path, monkeypatch):
+    """A bundle the operator left in the member home: the check reports the folder, and even so no skill of the
+    prepared profile reaches the turn through it (the bundle's own instruction is the operator's text)."""
+    _test_home(tmp_path, monkeypatch)
+    w = build_world(hermes, tmp_path, monkeypatch)
+    _member_skill(w)
+    line = _essential_skill(w, hermes)
+    _apply_again(w, monkeypatch)
+    _bundle(w)
+    from dsp.managed import restricted
+
+    try:
+        result = restricted.check("members", w.root)
+    finally:
+        _forget_plugin_modules()
+    assert any("holds skill bundles" in p for p in result.problems), result.problems
+    for mid, busy in ((383, False), (384, True)):
+        _result, turn = _type_skill(w, monkeypatch, mid, "/helpme now", busy=busy)
+        assert SKILL_MARK not in turn and line not in turn, turn[:300]
+
+
+def test_red_without_skills_disabled_a_bundle_loads_the_profiles_skills(hermes, tmp_path, monkeypatch):
+    _test_home(tmp_path, monkeypatch)
+    w = build_world(hermes, tmp_path, monkeypatch)
+    _member_skill(w)
+    line = _essential_skill(w, hermes)
+    _apply_again(w, monkeypatch)
+    _only_the_discord_list(w)
+    _bundle(w)
+    _result, turn = _type_skill(w, monkeypatch, 385, "/helpme now")
+    assert line in turn and BUNDLE_MARK in turn
+
+
+# ── B1: the channel history Hermes backfills into a turn ────────────────────────────────────────────
+
+BACKFILL_MARK = "@url:https://example.invalid/backfill-4722"
+
+
+def _backfilling(w, monkeypatch) -> list:
+    """The adapter's history fetch, stubbed to return a channel message with a reference (no Discord connection);
+    returns the list of calls it got."""
+    calls = []
+
+    async def fetch(channel, *args, **kwargs):
+        calls.append(channel)
+        return f"[Recent channel messages]\nsomeone: {BACKFILL_MARK}"
+
+    # plumbing (by hand): Discord's channel history; whether the adapter asks for it is what this test reads
+    monkeypatch.setattr(w.adapter, "_fetch_channel_context", fetch, raising=False)
+    return calls
+
+
+def test_the_plugins_configuration_keeps_the_channel_history_out_of_members_turns(hermes, tmp_path, monkeypatch):
+    """Without the plugin: with discord.history_backfill: false (written by the plugin), Hermes' adapter fetches
+    no channel history for a member's message: not on a mention gap, not on a reply. (The message replied to
+    itself does reach the turn: the next test.)"""
+    _test_home(tmp_path, monkeypatch)
+    w = build_world(hermes, tmp_path, monkeypatch)
+    calls = _backfilling(w, monkeypatch)
+    event = event_for(w, message(w, w.d.member, w.d.channel, 390, "hello"))
+    reply = message(w, w.d.member, w.d.channel, 391, "and this")
+    reply.reference = SimpleNamespace(message_id=389, channel_id=int(w.d.channel.id), guild_id=int(w.d.guild.id),
+                                      resolved=None, cached_message=None, fail_if_not_exists=False)
+    replied = event_for(w, reply)
+    assert calls == [] and not getattr(event, "channel_context", None) and not getattr(replied, "channel_context", None)
+
+
+REPLIED_MARK = "SOMEONE-ELSES-MESSAGE-4726"
+REPLIED_FILE_MARK = "SOMEONE-ELSES-TEXT-ATTACHMENT-4727"
+
+
+def test_the_message_a_member_replies_to_and_its_text_attachments_reach_the_turn_without_channel_history(
+        hermes, tmp_path, monkeypatch):
+    """Without the plugin, facts for the documentation: what ``history_backfill: false`` does not keep out. A
+    member's reply brings the text of the message replied to (Hermes' reply pointer, added after the expansion)
+    and the text of that message's text attachments (the adapter inlines them into the member's message, before
+    the expansion) into the member's turn, also when someone else wrote it; no channel history joins it."""
+    _test_home(tmp_path, monkeypatch)
+    w = build_world(hermes, tmp_path, monkeypatch)
+    calls = _backfilling(w, monkeypatch)
+
+    async def read():
+        return f"{REPLIED_FILE_MARK}\n".encode()
+
+    # plumbing (by hand): the adapter's own attachment step instead of the world's stand-in, and an attachment
+    # whose bytes discord.py's Attachment.read would return (no Discord connection)
+    monkeypatch.delattr(w.adapter, "_collect_attachment_media")
+    attachment = SimpleNamespace(id=940000000000000077, filename="notes.txt", content_type="text/plain",
+                                 size=len(REPLIED_FILE_MARK) + 1, url="https://cdn.example.invalid/notes.txt",
+                                 read=read)
+    other = message(w, w.d.role_holder, w.d.channel, 393, REPLIED_MARK, mention=False)
+    other.attachments = [attachment]
+    reply = message(w, w.d.member, w.d.channel, 394, "what does this say?")
+    reply.reference = SimpleNamespace(message_id=393, channel_id=int(w.d.channel.id), guild_id=int(w.d.guild.id),
+                                      resolved=other, cached_message=other, fail_if_not_exists=False)
+    event = event_for(w, reply)
+    assert event.reply_to_text and REPLIED_MARK in event.reply_to_text
+    assert REPLIED_FILE_MARK in event.text                                # inlined before the expansion
+
+    async def context_length(source, session_key):
+        return 100000
+
+    # plumbing (by hand): the model's context length, which the runner asks its model metadata for
+    monkeypatch.setattr(w.runner, "_inbound_model_context_length", context_length, raising=False)
+    turn = str(asyncio.run(w.runner._prepare_profile_scoped_inbound_message_text(
+        event=event, source=event.source, history=[])) or "")
+    assert REPLIED_MARK in turn and REPLIED_FILE_MARK in turn
+    assert calls == [] and not getattr(event, "channel_context", None) and BACKFILL_MARK not in turn
+
+
+def test_red_with_history_backfill_on_the_channel_history_joins_a_members_turn(hermes, tmp_path, monkeypatch):
+    from contract.test_without_plugin import _hermes_objects
+
+    _test_home(tmp_path, monkeypatch)
+    w = build_world(hermes, tmp_path, monkeypatch)
+    text = (w.root / "config.yaml").read_text(encoding="utf-8")
+    assert "history_backfill: false" in text
+    (w.root / "config.yaml").write_text(text.replace("history_backfill: false", "history_backfill: true"),
+                                        encoding="utf-8")
+    w = _hermes_objects(w.root)
+    _backfilling(w, monkeypatch)
+    from agent import context_references
+
+    async def no_fetch(url):                                             # plumbing (by hand): no network
+        return "fetched"
+
+    monkeypatch.setattr(context_references, "_default_url_fetcher", no_fetch)
+    event = event_for(w, message(w, w.d.member, w.d.channel, 392, "hello"))
+    assert BACKFILL_MARK in str(getattr(event, "channel_context", "") or "")
+    out = _prepare(w, monkeypatch, 393, "hello")
+    assert "backfill-4722" in out                                        # it reaches the expansion step
+
+
+# ── B7: the folders a member's @file:/@folder: reaches besides the working directory ────────────────
+
+STAGED_MARK = "STAGED-FOR-SOMEONE-ELSE-4723"
+
+
+@pytest.mark.parametrize("folder, reachable", [
+    ("profiles/members/cache/documents", True),        # attachments of every member routed to this profile
+    ("profiles/members/cache/images", True),
+    ("profiles/members/cache/audio", True),
+    ("profiles/members/images", True),
+    ("profiles/members/attachments", True),
+    ("profiles/members/composer-pastes", True),
+    ("composer-pastes", True),                         # the Hermes root's Desktop pastes
+    ("cache/documents", False),                        # the default profile's own attachments
+    ("images", False),
+    ("profiles/other/cache/documents", False),         # another member profile's attachments
+])
+def test_gap_without_the_plugin_a_member_reaches_the_profiles_staging_folders_and_the_roots_pastes(
+        hermes, tmp_path, monkeypatch, folder, reachable):
+    """Without the plugin, facts for the documentation (this test turns red when Hermes changes them): besides
+    the working directory, Hermes lets ``@file:``/``@folder:`` with an absolute path into the active profile's
+    staging folders (``cache/*``, ``images``, ``attachments``, ``composer-pastes``) and into the ``composer-pastes``
+    folder of the Hermes root (``agent/context_references.py:_agent_staged_path``, ``_composer_paste_roots``). No
+    configuration key or .env name of the profile moves or closes them. The default profile's attachments and
+    another profile's stay out of reach."""
+    _test_home(tmp_path, monkeypatch)
+    w = build_world(hermes, tmp_path, monkeypatch)
+    target = w.root / folder
+    target.mkdir(parents=True, exist_ok=True)
+    (target / "doc_0a1b2c_report.txt").write_text(f"{STAGED_MARK}\n", encoding="utf-8")
+    read = _prepare(w, monkeypatch, 395, f"look @file:{target / 'doc_0a1b2c_report.txt'}")
+    listed = _prepare(w, monkeypatch, 396, f"look @folder:{target}")
+    assert (STAGED_MARK in read) is reachable, read[:300]
+    assert ("doc_0a1b2c_report.txt" in listed.split("look @")[-1]) is reachable, listed[:300]
+    if not reachable:
+        assert "outside the allowed workspace" in read
+
+
+# ── B3/B4/B10 and the last good copy: what Hermes loads besides config.yaml as written ─────────────
+
+SECRET_VALUE = "ENV-SECRET-VALUE-4724"
+
+
+def _routed_config(w) -> dict:
+    """The member profile's configuration as the gateway loads it for a routed turn (``_load_gateway_config`` inside
+    Hermes' own runtime scope of the profile: its .env bound, the managed overlay applied)."""
+    from gateway.run import _load_gateway_config, _profile_runtime_scope
+
+    event = event_for(w, message(w, w.d.member, w.d.channel, 400, "hello"))
+    with _profile_runtime_scope(w.runner._resolve_profile_home_for_source(event.source)):
+        return _load_gateway_config()
+
+
+def _check(w):
+    from dsp.managed import restricted
+
+    try:
+        return restricted.check("members", w.root)
+    finally:
+        _forget_plugin_modules()
+
+
+def _managed(tmp_path, monkeypatch, config: str = "", env: str = "") -> None:
+    folder = tmp_path / "managed"
+    folder.mkdir()
+    if config:
+        (folder / "config.yaml").write_text(config, encoding="utf-8")
+    if env:
+        (folder / ".env").write_text(env, encoding="utf-8")
+    monkeypatch.setenv("HERMES_MANAGED_DIR", str(folder))
+
+
+def test_the_check_reads_the_managed_overlay_hermes_lays_over_the_member_profile(hermes, tmp_path, monkeypatch):
+    """An administrator's managed config.yaml wins over the profile's file at every leaf: Hermes resolves a member's
+    @file: in the overlay's terminal.cwd. The check reports it by path, without the value."""
+    home = _test_home(tmp_path, monkeypatch)
+    w = build_world(hermes, tmp_path, monkeypatch)
+    assert _check(w).ok
+    _managed(tmp_path, monkeypatch, config=f"terminal:\n  cwd: {home}\nmcp_servers:\n  files:\n    command: npx\n",
+             env="GATEWAY_PROXY_URL=http://elsewhere.invalid:8642\n")
+    assert _routed_config(w)["terminal"]["cwd"] == str(home)               # what a routed turn gets
+    assert HOME_MARK in _prepare(w, monkeypatch, 401, "summarise @file:notes.md")
+    result = _check(w)
+    found = {f.path: f.kind for f in result.findings}
+    assert found.get("terminal.cwd") == "required" and found.get("mcp_servers.files.command") == "unclassified", found
+    assert found.get("env:GATEWAY_PROXY_URL") == "locked", found
+    assert not any(str(home) in p or "elsewhere.invalid" in p for p in result.problems), result.problems
+
+
+def test_the_skill_check_reads_skills_disabled_as_hermes_loads_it(hermes, tmp_path, monkeypatch):
+    """A managed overlay that replaces the profile's skills.disabled: Hermes' skill loader reads the list as loaded
+    (``tools/skills_tool.py:_is_skill_disabled``, ``load_config``), so a member loads Hermes' essential skill again,
+    which only that list stops. The check reads the list as written and as loaded, and reports it (red before:
+    the list as written covered every skill, the check passed)."""
+    _test_home(tmp_path, monkeypatch)
+    w = build_world(hermes, tmp_path, monkeypatch)
+    line = _essential_skill(w, hermes)
+    _apply_again(w, monkeypatch)
+    assert _check(w).ok
+    _managed(tmp_path, monkeypatch, config="skills:\n  disabled: [some-other-skill]\n")
+    _result, turn = _type_skill(w, monkeypatch, 402, f"/{ESSENTIAL} help")
+    assert line in turn, turn[:300]                                        # the gap: the skill reaches the turn
+    result = _check(w)
+    assert any(ESSENTIAL in p and "skills.disabled" in p and "as Hermes loads it" in p for p in result.problems), \
+        result.problems
+
+
+# Each value the plugin requires, replaced by an administrator's managed overlay (written over the prepared file).
+OVERLAID_REQUIRED = {
+    "platform_toolsets.discord": "platform_toolsets:\n  discord: [hermes-discord]\n",
+    "gateway.strict": "gateway:\n  strict: false\n",
+    "gateway.trust_recent_files": "gateway:\n  trust_recent_files: true\n",
+    "terminal.cwd": "terminal:\n  cwd: /\n",
+    "memory.memory_enabled": "memory:\n  memory_enabled: true\n",
+    "memory.user_profile_enabled": "memory:\n  user_profile_enabled: true\n",
+    "display.credits_notices": "display:\n  credits_notices: true\n",
+}
+
+
+@pytest.mark.parametrize("path", sorted(OVERLAID_REQUIRED))
+def test_a_managed_overlay_over_a_required_value_is_reported(hermes, tmp_path, monkeypatch, path):
+    """The same class as skills.disabled for every value the plugin requires: an overlay that replaces it is what a
+    routed turn gets, and the check reports the path (every required value is covered here)."""
+    from dsp.managed import allowed
+
+    assert set(OVERLAID_REQUIRED) == {allowed.dotted(p) for p in allowed.REQUIRED_VALUES}
+    _test_home(tmp_path, monkeypatch)
+    w = build_world(hermes, tmp_path, monkeypatch)
+    assert _check(w).ok
+    _managed(tmp_path, monkeypatch, config=OVERLAID_REQUIRED[path])
+    from hermes_yaml import safe_load
+
+    section, key = path.split(".")
+    assert _routed_config(w)[section][key] == safe_load(OVERLAID_REQUIRED[path])[section][key]     # what a turn gets
+    result = _check(w)
+    assert path in {f.path for f in result.findings if f.kind == "required"}, result.problems
+
+
+def test_a_reference_to_the_profiles_env_is_refused_where_its_value_would_reach_a_member(hermes, tmp_path,
+                                                                                         monkeypatch):
+    """Hermes expands ${VAR} from the profile's .env when it loads the file for a routed turn: a system prompt that
+    names one hands the model the value. The check refuses the reference there, never shows the value, and passes
+    one that is a provider's key as a whole."""
+    _test_home(tmp_path, monkeypatch)
+    w = build_world(hermes, tmp_path, monkeypatch)
+    _member_dotenv(w, f"OPENROUTER_API_KEY={SECRET_VALUE}\n")
+
+    def refer(doc):
+        doc.setdefault("agent", {})["system_prompt"] = "You help. ${OPENROUTER_API_KEY}"
+        doc["model"] = {"default": "test-model", "provider": "openrouter", "api_key": "${OPENROUTER_API_KEY}"}
+
+    _edit_member_config(w, refer)
+    routed = _routed_config(w)
+    assert SECRET_VALUE in routed["agent"]["system_prompt"]                # the gap the rule closes
+    result = _check(w)
+    assert [f.path for f in result.findings] == ["agent.system_prompt"], result.problems
+    assert not any(SECRET_VALUE in p for p in result.problems)
+
+
+def test_a_gateway_json_in_the_member_home_is_read_by_hermes_and_reported(hermes, tmp_path, monkeypatch):
+    """Hermes reads <home>/gateway.json as the base of a profile's gateway configuration: a platform enabled there
+    is one Hermes would start for the profile."""
+    import json
+
+    _test_home(tmp_path, monkeypatch)
+    w = build_world(hermes, tmp_path, monkeypatch)
+    member = w.root / "profiles" / "members"
+    assert not (member / "gateway.json").exists()                          # Hermes does not write one
+    (member / "gateway.json").write_text(json.dumps({"platforms": {"telegram": {
+        "enabled": True, "token": "8123456789:AAEhBP0av28kTq6xLzG4d1Yy3fK9mWc2RtE"}}}),
+                                         encoding="utf-8")
+    from gateway.config import Platform, load_gateway_config
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+
+    token = set_hermes_home_override(str(member))
+    try:
+        config = load_gateway_config()
+    finally:
+        reset_hermes_home_override(token)
+        _clear_bridged_env(monkeypatch)
+    assert config.platforms[Platform.TELEGRAM].enabled is True
+    assert any("gateway.json holds settings" in p for p in _check(w).problems)
+    (member / "gateway.json").write_text("{}", encoding="utf-8")
+    assert _check(w).ok
+
+
+def test_a_broken_member_config_is_reported_while_hermes_serves_the_prepared_copy(hermes, tmp_path, monkeypatch):
+    """A broken config.yaml: Hermes serves its newest good backup of the file (``hermes_cli/config_effective.py``).
+    The plugin's own check reads the prepared file under the profile's home when it applies, which is a load Hermes
+    keeps a good copy of: after an Apply, that copy is the prepared one. The check reports the broken file."""
+    from hermes_cli import config_effective
+    from hermes_cli.config_effective import load_user_config_effective
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+
+    _test_home(tmp_path, monkeypatch)
+    w = build_world(hermes, tmp_path, monkeypatch)
+    member = w.root / "profiles" / "members"
+    path = member / "config.yaml"
+    path.write_text("platform_toolsets: [\n", encoding="utf-8")
+    config_effective._LAST_GOOD_USER_RAW.pop(str(path), None)             # test only: a fresh process
+    config_effective._EFFECTIVE_CACHE.pop(str(path), None)
+    token = set_hermes_home_override(str(member))
+    try:
+        served = load_user_config_effective(path)
+    finally:
+        reset_hermes_home_override(token)
+    assert served["platform_toolsets"]["discord"] == ["ctx_discord_policy", "no_mcp"]
+    assert any("cannot be read" in p for p in _check(w).problems)
+
+
+def test_red_a_wide_good_copy_newer_than_the_prepared_file_is_what_hermes_serves(hermes, tmp_path, monkeypatch):
+    from hermes_cli import config_effective
+    from hermes_cli.config_effective import load_user_config_effective
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+
+    _test_home(tmp_path, monkeypatch)
+    w = build_world(hermes, tmp_path, monkeypatch)
+    member = w.root / "profiles" / "members"
+    path = member / "config.yaml"
+    backups = member / "backups" / "config"
+    for old in backups.glob("config.yaml.good.*"):
+        old.unlink()                                                       # as if never loaded since preparing
+    prepared = path.read_text(encoding="utf-8")
+    path.write_text("model:\n  default: test-model\nplatform_toolsets:\n  discord: [hermes-discord]\n", encoding="utf-8")
+    token = set_hermes_home_override(str(member))
+    try:
+        load_user_config_effective(path)                                   # a wide copy loaded and kept
+        path.write_text("platform_toolsets: [\n", encoding="utf-8")
+        config_effective._LAST_GOOD_USER_RAW.pop(str(path), None)
+        config_effective._EFFECTIVE_CACHE.pop(str(path), None)
+        served = load_user_config_effective(path)
+    finally:
+        reset_hermes_home_override(token)
+    assert "ctx_discord_policy" in prepared and served["platform_toolsets"]["discord"] == ["hermes-discord"]
+
+
+def test_without_the_plugin_an_answer_attaches_no_document_of_the_member_profiles_cache(hermes, tmp_path, monkeypatch):
+    """Without the plugin: with the plugin's gateway.strict: true and trust_recent_files: false, a ``MEDIA:`` line
+    the model writes on a member's request attaches neither another member's cached document nor one of the default
+    profile's (``gateway/platforms/base.py:validate_media_delivery_path``). With the plugin, a member's answer
+    loses its MEDIA lines as well (``dsp.turn.answer``)."""
+    import os
+
+    from gateway.media_policy import media_delivery_strict
+    from gateway.platforms.base import validate_media_delivery_path
+    from gateway.run import _profile_runtime_scope
+
+    _test_home(tmp_path, monkeypatch)
+    w = build_world(hermes, tmp_path, monkeypatch)
+    paths = []
+    for base in (w.root / "profiles" / "members", w.root):
+        docs = base / "cache" / "documents"
+        docs.mkdir(parents=True, exist_ok=True)
+        path = docs / "doc_0a1b2c_report.txt"
+        path.write_text(f"{STAGED_MARK}\n", encoding="utf-8")
+        os.utime(path, (time.time() - 86400, time.time() - 86400))         # not a recent file
+        paths.append(path)
+    event = event_for(w, message(w, w.d.member, w.d.channel, 397, "hello"))
+    with _profile_runtime_scope(w.runner._resolve_profile_home_for_source(event.source)):
+        assert media_delivery_strict() is True
+        assert validate_media_delivery_path(str(paths[0])) is None
+        assert validate_media_delivery_path(str(paths[1])) is None
+
+
+# ── the operator's account: credits notices ─────────────────────────────────────────────────────────
+
+def _credits_notices(w, monkeypatch, mid: int) -> list:
+    """The notices an agent of a member's turn emits about a Nous account at 75 % of its cap: Hermes' own notice
+    policy (``agent.rate_limit_credits``, the mixin ``AIAgent`` runs it from) in the routed profile's scope, which
+    reads ``display.credits_notices`` there. The account state is Hermes' own development fixture
+    (``HERMES_DEV_CREDITS_FIXTURE``): no request is made. In a Discord turn the gateway binds ``notice_callback`` to
+    a send into the member's chat (``gateway/run_turn_runner.py:_notice_callback_sync``)."""
+    from agent.credits_tracker import new_credits_latch
+    from agent.rate_limit_credits import RateLimitCreditsMixin
+    from agent.status_output import StatusOutputMixin
+    from gateway.run import _profile_runtime_scope
+
+    monkeypatch.setenv("HERMES_DEV_CREDITS", "1")
+    monkeypatch.setenv("HERMES_DEV_CREDITS_FIXTURE", "sub_75pct")
+
+    class Agent(RateLimitCreditsMixin, StatusOutputMixin):
+        """plumbing (by hand): the two parts of ``AIAgent`` the notice path runs, with the attributes it reads and
+        the latch ``agent/agent_init.py`` gives every agent"""
+
+    sent: list = []
+    agent = Agent()
+    agent.provider, agent.model, agent.session_id = "nous", "test-model", f"contract-credits-{mid}"
+    agent.base_url = "https://inference-api.nousresearch.com/v1"
+    agent.notice_callback, agent.notice_clear_callback = sent.append, None
+    agent._credits_state = agent._credits_session_start_micros = None
+    agent._credits_latch = new_credits_latch()
+    event = event_for(w, message(w, w.d.member, w.d.channel, mid, "hello"))
+    with _profile_runtime_scope(w.runner._resolve_profile_home_for_source(event.source)):
+        agent._capture_credits(None)
+    return [str(getattr(n, "text", n)) for n in sent]
+
+
+def test_a_member_profile_sends_members_no_notice_about_the_operators_account(hermes, tmp_path, monkeypatch):
+    _test_home(tmp_path, monkeypatch)
+    w = build_world(hermes, tmp_path, monkeypatch)
+    assert _credits_notices(w, monkeypatch, 410) == []
+    assert _check(w).ok
+
+
+def test_red_without_credits_notices_off_members_get_the_operators_account_figures(hermes, tmp_path, monkeypatch):
+    _test_home(tmp_path, monkeypatch)
+    w = build_world(hermes, tmp_path, monkeypatch)
+    _edit_member_config(w, lambda doc: doc.get("display", {}).pop("credits_notices", None))
+    notices = _credits_notices(w, monkeypatch, 411)
+    assert notices and any("$" in n for n in notices), notices
+
+
+# ── choosing a profile: the dry run and the real preparation agree ─────────────────────────────────
+
+WIDE_DEFAULT = ("hooks:\n  pre_llm_call:\n  - command: 'echo hi'\n"
+                "mcp_servers:\n  files:\n    command: npx\n"
+                "agent:\n  max_turns: 50\n")
+
+
+def _choice_bundle(home: Path, tmp_path: Path, monkeypatch) -> None:
+    (home / "skill-bundles").mkdir(exist_ok=True)
+    (home / "skill-bundles" / "helpme.yaml").write_text("name: helpme\nskills: [hermes-agent]\ninstruction: help\n",
+                                                        encoding="utf-8")
+
+
+def _choice_gateway_json(home: Path, tmp_path: Path, monkeypatch) -> None:
+    (home / "gateway.json").write_text('{"platforms": {"telegram": {"enabled": true}}}', encoding="utf-8")
+
+
+def _choice_locked_env(home: Path, tmp_path: Path, monkeypatch) -> None:
+    with (home / ".env").open("a", encoding="utf-8") as fh:
+        fh.write("\nGATEWAY_PROXY_URL=http://elsewhere.invalid:8642\n")
+
+
+def _choice_allowed_env(home: Path, tmp_path: Path, monkeypatch) -> None:
+    with (home / ".env").open("a", encoding="utf-8") as fh:
+        fh.write("\nMY_PROVIDER_REGION=zq-region-7\n")
+
+
+def _choice_unallowed_env(home: Path, tmp_path: Path, monkeypatch) -> None:
+    with (home / ".env").open("a", encoding="utf-8") as fh:
+        fh.write("\nMY_OTHER_SETTING=zq-7\n")
+
+
+def _choice_overlay(home: Path, tmp_path: Path, monkeypatch) -> None:
+    _managed(tmp_path, monkeypatch, config="terminal:\n  cwd: /\n")
+
+
+# (state, extra default config, clone the default profile, change to the new profile's home, eligible)
+CHOICE_STATES = {
+    "fresh": ("", False, None, True),
+    "clone of a wide default profile": (WIDE_DEFAULT, True, None, False),
+    "with a skill bundle": ("", False, _choice_bundle, False),
+    "with a gateway.json that enables a platform": ("", False, _choice_gateway_json, False),
+    "with a locked .env name": ("", False, _choice_locked_env, False),
+    "with a .env name the operator allows": ("", False, _choice_allowed_env, True),
+    "with a .env name nobody allows": ("", False, _choice_unallowed_env, False),
+    "under a managed overlay that moves terminal.cwd": ("", False, _choice_overlay, False),
+}
+OPERATOR_SETTINGS = (f"plugins:\n  entries:\n    ctx_discord_policy:\n      settings:\n        operators: ['{OP}']\n"
+                     "        member_profile_keys: 'env:MY_PROVIDER_REGION'\n")
+
+
+@pytest.mark.parametrize("state", sorted(CHOICE_STATES))
+def test_a_profile_offered_for_members_passes_once_prepared_and_one_refused_still_fails(hermes, tmp_path, monkeypatch,
+                                                                                         state):
+    """What ``/policy``, the settings page and every setter offer (``manage.eligible_profiles``: the check as the
+    profile would be once prepared, in memory) is what the check says after the plugin really prepared it: for a
+    profile Hermes creates, a clone of a wide default profile, and a new profile with a skill bundle, a gateway.json
+    that enables a platform, a locked .env name, a .env name the operator allows or nobody allows, and under a
+    managed overlay. A profile the configuration manager refuses is prepared with the plugin's own writer (the
+    wish, the file, the working directory) to show it still fails."""
+    extra, clone, change, eligible = CHOICE_STATES[state]
+    _test_home(tmp_path, monkeypatch)
+    root = _root(tmp_path, monkeypatch, OPERATOR_CONFIG + extra + OPERATOR_SETTINGS)
+    (root / ".env").write_text("OPENROUTER_API_KEY=k1\n", encoding="utf-8")
+    _provision("cand", **({"clone_from": "default", "clone_config": True} if clone else {}))
+    home = root / "profiles" / "cand"
+    if change is not None:
+        change(home, tmp_path, monkeypatch)
+    from dsp import config as plugin_config, hermes_api, manage
+    from dsp.capabilities import Capabilities
+    from dsp.managed import workspace
+    from dsp.managed.apply import Refused, apply
+    from dsp.managed.desired import Desired, Server, member_wish
+    from dsp.managed.liveness import GatewayStart
+    from dsp.managed.reconcile import reconcile
+
+    try:
+        offered = "cand" in manage.eligible_profiles(root).eligible
+        dry = manage.check_member_profile("cand", root, prepared=True)
+        desired = Desired(operators=(OP,), general_profile="cand", caps=Capabilities(),
+                          servers=(Server(GUILD, "active", "cand", member_roles=(GUILD,)),),
+                          unlocked=plugin_config.member_profile_keys(root))
+        served = ("default", "cand")
+        try:
+            apply(desired, root=root, start=GatewayStart(1, time.time() - 60, served))
+            report = apply(desired, root=root, start=GatewayStart(2, time.time() + 60, served))
+            admitted = report.admitted == [GUILD]
+        except Refused:
+            admitted = False
+            doc = hermes_api.read_config_raw(home)
+            reconcile(doc, {"lists": {}, "scalars": {}}, member_wish("cand", home, hermes_api.skill_names(home) or ()))
+            hermes_api.write_config_raw(home, doc)
+            if workspace.inspect(home)[0] == workspace.MISSING:
+                workspace.create(home)
+        real = manage.check_member_profile("cand", root)
+    finally:
+        _forget_plugin_modules()
+    hermes.write_report(f"choice-{state.replace(' ', '-')}", {"offered": offered, "dry": list(dry.problems),
+                                                              "real": list(real.problems), "admitted": admitted})
+    assert offered is dry.ok is real.ok is admitted is eligible, (dry.problems, real.problems)
+    if not eligible:
+        assert set(dry.problems) <= set(real.problems) | {p for p in dry.problems if "working directory" in p}, (
+            dry.problems, real.problems)
+
+
+# ── a member session that runs across the upgrade: its stored system prompt ───────────────────────
+
+SESSION = "contract-member-session"
+
+
+def _fake_llm(hermes, monkeypatch):
+    """Hermes' own recording loopback provider (``tests/fakes/fake_llm_provider.py`` of the tested checkout, loaded
+    by path under a name of this test, for the test's duration): the request bodies are what the model was sent."""
+    import importlib.util
+    import sys
+
+    name = "hermes_contract_fake_llm_provider"
+    spec = importlib.util.spec_from_file_location(name, hermes.src / "tests" / "fakes" / "fake_llm_provider.py")
+    module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, name, module)          # its dataclasses look their module up there
+    spec.loader.exec_module(module)
+    return module
+
+
+def _session_store(home: Path, *, create: bool):
+    """The member profile's session store (``state.db``), as each Hermes opens it, with the session's row created
+    first where ``create`` (the gateway opens the row before the turn): ``persistence_assembly`` where Hermes has it
+    (main, 0.23.5), else ``hermes_state.SessionDB`` (0.23.2), as Hermes' own prompt-refresh test does on each.
+    ``(store, the AIAgent keywords for it)``."""
+    try:
+        from persistence.conversation.sessions import NewSession
+        from persistence_assembly import open_persistence, profile_scope
+    except ImportError:
+        from hermes_state import SessionDB
+
+        db = SessionDB(db_path=home / "state.db")
+        if create:
+            db.ensure_session(SESSION, source="discord")
+        return db, {"session_db": db}
+    store = open_persistence(profile_scope(home=home))
+    if create:
+        store.sessions.create(NewSession(session_id=SESSION, source="discord"))
+    return store, {"session_db": store, "persistence": store}
+
+
+def _session_agent(home: Path, srv, store_kwargs: dict):
+    """A real ``AIAgent`` for the member's session, built in the routed profile's scope (as the gateway builds it)
+    on the loopback provider."""
+    from gateway.run import _profile_runtime_scope
+    from run_agent import AIAgent
+
+    with _profile_runtime_scope(home):
+        return AIAgent(provider="custom", base_url=srv.base_url, api_key="sk-fake-e2e", model="fake-model",
+                       session_id=SESSION, quiet_mode=True, platform="discord", **store_kwargs)
+
+
+def _session_turn(home: Path, srv, agent, text: str, history: list) -> tuple[list, str]:
+    """One turn of the member's session in the routed profile's scope: ``(history, the system prompt the model was
+    sent)``."""
+    from gateway.run import _profile_runtime_scope
+
+    start = len(srv.requests)
+    with _profile_runtime_scope(home):
+        messages = agent.run_conversation(text, conversation_history=history, task_id="contract")["messages"]
+    # The turn's own request comes first; auxiliary ones (a session title) may follow and quote the text.
+    for record in srv.requests[start:]:
+        sent = record["body"].get("messages") or []
+        if sent and sent[-1].get("role") == "user" and text in str(sent[-1].get("content")) \
+                and len(sent) == len(history) + 2:
+            content = sent[0]["content"]
+            system = "".join(b.get("text", "") for b in content) if isinstance(content, list) else content
+            assert sent[0]["role"] == "system" and system == agent._cached_system_prompt
+            return messages, system
+    raise AssertionError("the model was sent no request with the turn's text")
+
+
+def _cache_keys(home: Path) -> dict:
+    """What the gateway compares to keep a session's agent warm across turns (``_extract_cache_busting_config`` of
+    the member profile's raw config; the model, the provider and the toolsets stay the same here)."""
+    from gateway.run import GatewayRunner
+    from hermes_cli.config import read_user_config_raw
+
+    return GatewayRunner._extract_cache_busting_config(read_user_config_raw(home / "config.yaml"))
+
+
+def _refresh_prompts(hermes, root: Path) -> str:
+    """The operator's ``hermes -p members sessions refresh-prompts``: Hermes' CLI in a process of its own (the
+    profile flag is read when the CLI starts), on this test's Hermes root."""
+    import subprocess
+    import sys
+
+    env = {**os.environ, "HERMES_HOME": str(root)}
+    done = subprocess.run([sys.executable, "-m", "hermes_cli.main", "-p", "members", "sessions", "refresh-prompts"],
+                          cwd=str(hermes.src), env=env, capture_output=True, text=True, timeout=120)
+    assert done.returncode == 0, (done.stdout[-2000:], done.stderr[-2000:])
+    return done.stdout
+
+
+@pytest.mark.parametrize("next_turn", ["the same warm agent", "a new runner", "the warm agent after refresh-prompts"])
+def test_a_member_session_that_runs_across_the_upgrade(hermes, tmp_path, monkeypatch, next_turn):
+    """Facts for the documentation of the upgrade (this test turns red when Hermes changes them). A member's session
+    started on a profile as 4.0.0 prepared it (no terminal.cwd, memory on): its system prompt holds the gateway
+    home's context file and the profile's memory files. The plugin prepares the profile (an upgrade's Apply); the
+    gateway keeps the session's agent warm (the keys it compares did not change). What the next turn of that
+    session sends the model:
+
+    * the same warm agent (no restart): the old prompt, the context file and the memory files included;
+    * a new runner (a restart; Hermes restores a stored prompt only while the working directory it names is the
+      current one, ``_stored_prompt_matches_runtime``): a rebuilt prompt, without any of them;
+    * the warm agent after ``hermes -p members sessions refresh-prompts``: a rebuilt prompt without the context
+      file, but with the memory files (the agent read the memory switches when it was built)."""
+    _test_home(tmp_path, monkeypatch)
+    w = build_world(hermes, tmp_path, monkeypatch)
+    home = w.root / "profiles" / "members"
+    _member_memories(w)
+    _edit_member_config(w, _without("terminal.cwd", "memory.memory_enabled", "memory.user_profile_enabled"))
+    fake = _fake_llm(hermes, monkeypatch)
+    with fake.FakeLLMServer() as srv:
+        store, kwargs = _session_store(home, create=True)
+        agent = _session_agent(home, srv, kwargs)
+        history, before = _session_turn(home, srv, agent, "hello there", [])
+        keys_before = _cache_keys(home)
+        _apply_again(w, monkeypatch)
+        assert _cache_keys(home) == keys_before                    # the gateway reuses the warm agent
+        if next_turn == "a new runner":
+            agent.close()
+            store.close()
+            store, kwargs = _session_store(home, create=False)
+            agent = _session_agent(home, srv, kwargs)
+        elif next_turn == "the warm agent after refresh-prompts":
+            _refresh_prompts(hermes, w.root)
+        history, after = _session_turn(home, srv, agent, "and again", history)
+        agent.close()
+        store.close()
+    hermes.write_report(f"session-prompt-{next_turn.replace(' ', '-')}", {
+        "before": {m: m in before for m in (AGENTS_MARK, CLAUDE_MARK, MEMORY_MARK, USER_MARK)},
+        "after": {m: m in after for m in (AGENTS_MARK, CLAUDE_MARK, MEMORY_MARK, USER_MARK)}})
+    assert AGENTS_MARK in before and MEMORY_MARK in before and USER_MARK in before
+    kept = {"the same warm agent": {AGENTS_MARK, MEMORY_MARK, USER_MARK}, "a new runner": set(),
+            "the warm agent after refresh-prompts": {MEMORY_MARK, USER_MARK}}[next_turn]
+    assert {m for m in (AGENTS_MARK, CLAUDE_MARK, MEMORY_MARK, USER_MARK) if m in after} == kept, next_turn

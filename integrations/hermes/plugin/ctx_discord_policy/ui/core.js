@@ -688,8 +688,10 @@ function createPolicyUI(deps) {
 
   /*
    * props: id (of the input), labelledBy, selected [{key, label}], options [{key, label, hint?, group?,
-   * terms?}], onAdd(option), onRemove(key), single, limit, noun [singular, plural], placeholder,
-   * freeOptions(query, chosenKeys) => [option], filter (false = options are already search results),
+   * terms?, disabled? (shown, never chosen)}], onAdd(option), onRemove(key), single, limit, noun [singular, plural],
+   * placeholder,
+   * freeOptions(query, chosenKeys) => [option], freeLast (free options after the matches: typing searches first),
+   * filter (false = options are already search results),
    * onQueryChange(query), liveText (overrides the count), describedBy, invalid, disabled.
    */
   function Combobox(props) {
@@ -715,7 +717,8 @@ function createPolicyUI(deps) {
         (o.terms ? String(o.terms).toLowerCase().indexOf(q) >= 0 : false)
     })
     const free = props.freeOptions && query.trim() ? props.freeOptions(query.trim(), chosen) || [] : []
-    const shown = full ? [] : free.concat(matches.slice(0, MAX_SHOWN))
+    const listed = matches.slice(0, MAX_SHOWN)
+    const shown = full ? [] : (props.freeLast ? listed.concat(free) : free.concat(listed))
     const expanded = open && shown.length > 0
     const act = active >= 0 && active < shown.length ? active : -1
     const optId = function (i) { return id + '-option-' + i }
@@ -743,6 +746,7 @@ function createPolicyUI(deps) {
     }
 
     function accept(option) {
+      if (option.disabled) return
       props.onAdd(option)
       setQ('')
       setOpen(false)
@@ -821,7 +825,8 @@ function createPolicyUI(deps) {
     function optionEl(o, i) {
       return h('div', {
         key: 'o' + i + '-' + o.key, id: optId(i), role: 'option', 'aria-selected': i === act ? 'true' : 'false',
-        style: optionStyle(i === act),
+        'aria-disabled': o.disabled ? 'true' : undefined,
+        style: o.disabled ? Object.assign({}, optionStyle(i === act), { opacity: 0.6, cursor: 'default' }) : optionStyle(i === act),
         onMouseDown: function (e) { e.preventDefault() },
         onMouseMove: function () { if (i !== act) setActive(i) },
         onClick: function () { accept(o) }
@@ -1051,7 +1056,7 @@ function createPolicyUI(deps) {
     const nameOf = useUserNames(props.bot, c.by ? [c.by] : [])
     const via = viaText(c.via)
     const text = '⚠ Not saved: ' + whoText({ by: c.by, label: c.label }, nameOf) + ' changed ' +
-      (props.subject || "this server's settings") + ' ' + (c.at != null ? relTime(c.at) : 'recently') +
+      (props.subject || c.subject || "this server's settings") + ' ' + (c.at != null ? relTime(c.at) : 'recently') +
       (via ? ' (' + via + ')' : '') + ', after you opened this page.'
     return h('div', { role: 'alert', style: S.banner },
       h('span', null, text + ' '),
@@ -1682,8 +1687,16 @@ function createPolicyUI(deps) {
   const READONLY_NOTE = 'Set by an operator in Discord (/policy) or on the host (hermes ctx-discord-policy): these change ' +
     'Hermes’ configuration.'
 
+  const OPERATOR_ORDER = READONLY_FALLBACK.map(function (e) { return e.path })
+
+  // What an operator sets, in page order: schema.readonly and, from 4.1.0, schema.store_only (the profiles, which
+  // the page can choose too, see ProfileChooser).
   function readonlyEntries(schema) {
-    return schema && Array.isArray(schema.readonly) && schema.readonly.length ? schema.readonly : READONLY_FALLBACK
+    if (!(schema && Array.isArray(schema.readonly) && schema.readonly.length)) return READONLY_FALLBACK
+    const rank = function (e) { const i = OPERATOR_ORDER.indexOf(String(e.path)); return i < 0 ? OPERATOR_ORDER.length : i }
+    return schema.readonly.concat(asList(schema.store_only)).map(function (e, i) { return { e: e, i: i } })
+      .sort(function (a, b) { return (rank(a.e) - rank(b.e)) || (a.i - b.i) })
+      .map(function (x) { return x.e })
   }
 
   function readonlyLabel(schema, path) {
@@ -1763,6 +1776,150 @@ function createPolicyUI(deps) {
       h('p', { style: S.small }, (props.schema && props.schema.readonly_note) || READONLY_NOTE),
       h('dl', { style: S.dl }, items),
       h('p', { id: 'dsp-policy-how', style: S.p }, 'ⓘ ' + how))
+  }
+
+  // The server detail ``current`` with the bot-wide members' profile ``value``: its policy's ``general`` and, where
+  // the server has no members' profile of its own, ``members_effective``; everything else of ``current`` as it is.
+  function withGeneral(current, value) {
+    if (!current) return current
+    const next = clone(current)
+    const profiles = (next.policy && next.policy.profiles) || {}
+    next.policy = Object.assign({}, next.policy, { profiles: Object.assign({}, profiles, { general: value,
+      members_effective: profiles.members || value }) })
+    return next
+  }
+
+  // Choosing this server's profiles and the bot-wide members' profile (4.1.0): only profiles that pass the
+  // member-profile check once prepared can be chosen for members (GET /v1/profiles; the others are shown with their
+  // first finding and cannot be chosen); a choice is saved at once to the policy store only, and Hermes'
+  // configuration follows when an operator applies it. The backend checks again and refuses what an apply would.
+  // props.onSaved gets the server's detail as the backend returned it, or (the bot-wide profile, which has no detail
+  // of its own) a function of the current detail that sets only the bot-wide fields.
+  function ProfileChooser(props) {
+    const d = props.detail
+    const p = (d.policy && d.policy.profiles) || {}
+    const choices = useLoad('/v1/profiles', { poll: false })
+    const [status, setStatus] = useState(null)
+    const [errors, setErrors] = useState({})
+    const [busy, setBusy] = useState(false)
+    const [applyNeeded, setApplyNeeded] = useState(false)
+    const act = props.act || ACT
+    const data = choices.data || {}
+    const eligible = asList(data.eligible)
+    const others = asList(data.others)
+    const general = p.general || null
+    const ro = !!props.readOnly || busy
+    function memberOptions(extra) {
+      return extra.concat(eligible.map(function (e) {
+        return { key: String(e.name), label: String(e.name), group: 'Can be chosen',
+          hint: e.ready ? 'passes the member-profile check' : 'passes once the plugin prepares it' }
+      })).concat(others.map(function (o) {
+        return { key: String(o.name), label: String(o.name), group: 'Not offered', disabled: true,
+          hint: String(o.first) + (o.count > 1 ? ' (' + plural(o.count, 'finding', 'findings') + ')' : '') }
+      }))
+    }
+    const operatorOptions = [{ key: 'default', label: 'default', hint: 'the bot’s own profile' }].concat(
+      asList(data.profiles).filter(function (n) { return n !== 'default' }).map(function (n) {
+        return { key: String(n), label: String(n), hint: 'gets approvals.approvers: []' }
+      }))
+    function done(r, field, what) {
+      setBusy(false)
+      if (r.ok) {
+        setErrors({})
+        if (r.data.apply_needed) setApplyNeeded(true)
+        setStatus('✓ Saved: ' + what + '. Hermes’ configuration follows when an operator applies it (' +
+          (act.discord || ACT.discord) + ' → Apply configuration, or ' + (act.cli || ACT.cli) + ' apply); until the ' +
+          'gateway restarts, members keep running in the profile they are routed to now.')
+        return true
+      }
+      if (r.status === 409) {
+        // the page's conflict notice, as for a section: its Reload drops the page's unsaved edits, the operator's choice
+        const subject = field === 'general' ? 'the bot-wide members’ profile' : 'this server’s profiles'
+        setStatus('✕ Not saved: ' + subject + ' changed elsewhere; see the notice at the top.')
+        if (props.onConflict) {
+          props.onConflict(Object.assign({}, r.conflict || {}, field === 'general' ? { subject: subject } : {}))
+        }
+      } else {
+        const errs = {}
+        errs[field] = r.message
+        setErrors(errs)
+        setStatus('✕ Not saved: ' + plural(1, 'problem', 'problems') + ', shown at the field.')
+      }
+      return false
+    }
+    function saveServer(field, value, what) {
+      setBusy(true)
+      const body = { expected_rev: d.rev }
+      body[field] = value
+      return call(gpath(props.bot, props.guild) + '/profiles', { method: 'PUT', body: body }).then(function (r) {
+        if (done(r, field, what) && r.data.guild) props.onSaved(r.data.guild)
+      })
+    }
+    function saveGeneral(value) {
+      setBusy(true)
+      return call('/v1/bots/' + enc(props.bot) + '/general-profile', { method: 'PUT',
+        body: { expected: general, profile: value } }).then(function (r) {
+        if (done(r, 'general', 'the bot-wide members’ profile is ' + value) && props.onSaved) {
+          // only the bot-wide fields, over the detail as it is when the answer comes: a section saved meanwhile
+          // keeps its newer revision and values (the detail this save started from may be older by then)
+          props.onSaved(function (current) { return withGeneral(current, value) })
+        }
+      })
+    }
+    function row(id, label, help, combo, field) {
+      return h('div', { key: id, style: { display: 'grid', gap: '4px' } },
+        h('span', { id: id + '-label', style: { fontWeight: 500 } }, label),
+        h('p', { style: S.small }, help),
+        combo,
+        errors[field] ? h('p', { id: id + '-error', style: S.error }, '✕ ' + errors[field]) : null)
+    }
+    const membersId = 'dsp-pf-members'
+    const operatorsId = 'dsp-pf-operators'
+    const generalId = 'dsp-pf-general'
+    const useGeneral = general ? [{ key: '', label: 'the bot-wide members’ profile (' + general + ')', group: 'Can be chosen' }] : []
+    const memberSelected = p.members ? [{ key: String(p.members), label: String(p.members) }]
+      : (general ? [{ key: '', label: 'the bot-wide members’ profile (' + general + ')' }] : [])
+    const note = choices.error ? 'The profiles cannot be listed (' + errorText(choices.error) + ').'
+      : (choices.data && !eligible.length ? 'No profile passes the member-profile check once prepared. On the host, ' +
+        'create one (hermes profile create <name>) or fix one (' + (act.cli || ACT.cli) + ' check-profile <name> lists ' +
+        'its findings); a setting the plugin does not classify can be allowed under Operators → Member profiles.' : null)
+    return h('section', { id: 'dsp-profiles', 'aria-labelledby': 'dsp-profiles-title', style: S.card },
+      h('h3', { id: 'dsp-profiles-title', style: S.h3 }, 'Choose profiles'),
+      h('p', { style: S.small }, 'Only profiles that pass the member-profile check once the plugin prepares them can be ' +
+        'chosen for members. A choice is saved at once to the policy file; Hermes’ configuration follows when an ' +
+        'operator applies it, and this page never writes it.'),
+      row(membersId, 'Members’ profile of this server', 'Members’ turns in this server run here. Empty: the ' +
+        'bot-wide members’ profile.', h(Combobox, {
+        id: membersId, labelledBy: membersId + '-label', single: true, options: memberOptions(p.members ? useGeneral : []),
+        selected: memberSelected, noun: ['profile', 'profiles'], placeholder: 'choose a profile…', disabled: ro,
+        invalid: !!errors.members, describedBy: errors.members ? membersId + '-error' : undefined,
+        onAdd: function (o) { saveServer('members', o.key === '' ? null : String(o.key), 'members’ turns here run in ' +
+          (o.key === '' ? 'the bot-wide members’ profile' : String(o.key))) },
+        onRemove: function () { if (p.members && general) saveServer('members', null, 'members’ turns here run in the bot-wide members’ profile') }
+      }), 'members'),
+      row(operatorsId, 'Operators’ profile of this server', 'Operators’ turns in this server run here. Empty: the ' +
+        'default profile.', h(Combobox, {
+        id: operatorsId, labelledBy: operatorsId + '-label', single: true, options: operatorOptions,
+        selected: [{ key: String(p.operators || 'default'), label: String(p.operators || 'default') }],
+        noun: ['profile', 'profiles'], placeholder: 'choose a profile…', disabled: ro,
+        invalid: !!errors.operators, describedBy: errors.operators ? operatorsId + '-error' : undefined,
+        onAdd: function (o) { saveServer('operators', o.key === 'default' ? null : String(o.key), 'operators’ turns here run in ' + o.key) },
+        onRemove: function () { if (p.operators) saveServer('operators', null, 'operators’ turns here run in default') }
+      }), 'operators'),
+      row(generalId, 'Bot-wide members’ profile (all servers)', 'Everyone the bot lets in without a profile of their ' +
+        'server’s own runs here (the catch-all route).', h(Combobox, {
+        id: generalId, labelledBy: generalId + '-label', single: true, options: memberOptions([]),
+        selected: general ? [{ key: String(general), label: String(general) }] : [], noun: ['profile', 'profiles'],
+        placeholder: 'choose a profile…', disabled: ro, invalid: !!errors.general,
+        describedBy: errors.general ? generalId + '-error' : undefined,
+        onAdd: function (o) { saveGeneral(String(o.key)) },
+        onRemove: function () { setStatus('ⓘ Choose another profile instead; clearing it is done on the host (' + (act.cli || ACT.cli) + ' general-profile none).') }
+      }), 'general'),
+      note ? h('p', { style: S.warning }, 'ⓘ ' + note) : null,
+      applyNeeded ? h(Banner, { key: 'apply' }, h('span', { id: 'dsp-pf-apply' }, '⚠ The choice is saved in the policy ' +
+        'file, but Hermes’ routes follow it only after an operator runs ' + (act.cli || ACT.cli) + ' apply on the host (or ' +
+        'Apply configuration in ' + (act.discord || ACT.discord) + ') and the gateway restarts.')) : null,
+      h('p', { id: 'dsp-pf-status', role: 'status', style: S.small }, status || ''))
   }
 
   function SettingsTransfer(props) {
@@ -2078,6 +2235,10 @@ function createPolicyUI(deps) {
       : sections.map(function (s) { return h(SectionView, { key: s.key, section: s, ctx: ctx }) })
     return h('div', { style: { display: 'grid', gap: '12px' } }, top,
       h(PolicyPanel, { key: 'policy', detail: base, schema: schema, directory: directory, act: act }),
+      base.configured === false ? null : h(ProfileChooser, { key: 'profiles', bot: bot, guild: guild, detail: base,
+        readOnly: readOnly, act: act,
+        onSaved: function (next) { if (next) setBase(next) },          // a detail, or a function of the current one
+        onConflict: function (c) { setConflict(c || {}) } }),
       h(SettingsTransfer, { key: 'transfer', detail: base, ctx: ctx }),
       body)
   }
@@ -2449,7 +2610,29 @@ function createPolicyUI(deps) {
       help: 'Operators get a direct message from the bot when a server asks for activation or its guidance changes.' },
     frame_prompt: { label: 'Operator frame', help: 'Placed before every server’s guidance; servers cannot change it. ' +
       'Empty = built-in neutral frame.' },
-    member_search: { label: 'Member search', help: 'Whether this page may search a server’s members by name.' }
+    member_search: { label: 'Member search', help: 'Whether this page may search a server’s members by name.' },
+    member_profile_keys: { label: 'Additional settings a member profile may carry',
+      help: 'Key paths of a member profile’s config.yaml, and env:<NAME> for its .env, that the plugin’s list does not ' +
+        'classify. Locked settings and the ones the plugin sets cannot be allowed.' }
+  }
+
+  // Suggestions for member_profile_keys (GET /v1/member-profile-keys) as combobox options: what the policy's
+  // member profiles carry first, then what the plugin leaves to the operator on purpose, then the rest.
+  function keyOptions(body) {
+    const rows = body && Array.isArray(body.suggestions) ? body.suggestions : []
+    return rows.map(function (r) {
+      const carried = Array.isArray(r.carried_by) && r.carried_by.length
+      const hint = [carried ? 'carried by ' + r.carried_by.join(', ') : '', r.why || ''].filter(Boolean).join(' · ')
+      const group = carried ? 'Carried by your member profiles' : (r.kind === 'env' ? '.env names'
+        : (r.why ? 'Left to you by the plugin' : 'Other settings of this Hermes'))
+      return { key: String(r.key), label: String(r.key), hint: hint || undefined, group: group, terms: r.why || '' }
+    })
+  }
+
+  function keyFreeOption(text, chosen, known) {
+    const t = String(text).trim()
+    if (!t || chosen.has(t) || (known && known.has(t))) return []
+    return [{ key: t, label: 'Allow ' + t, free: true }]
   }
 
   function useMemberSearch(bot, guild, query, enabled) {
@@ -2498,6 +2681,7 @@ function createPolicyUI(deps) {
     const ov = useLoad('/v1/overview')
     const st = useLoad('/v1/settings')
     const schemaL = useLoad('/v1/schema', { poll: false })
+    const keysL = useLoad('/v1/member-profile-keys', { poll: false })
     const [loaded, setLoaded] = useState(null)
     const [draft, setDraft] = useState(null)
     const [conflict, setConflict] = useState(false)
@@ -2588,16 +2772,22 @@ function createPolicyUI(deps) {
       return call('/v1/settings', { method: 'PUT', body: { expected_digest: loaded.digest, values: values } }).then(function (r) {
         setBusy(false)
         if (r.ok) {
-          const next = Object.assign({}, loaded, { values: r.data.values || loaded.values, digest: r.data.digest })
+          const next = Object.assign({}, loaded, { values: r.data.values || loaded.values, digest: r.data.digest,
+            ineffective: r.data.ineffective || loaded.ineffective })
           setLoaded(next)
           setDraft(clone(next.values))
           setErrors({})
           setSummary([])
-          const written = (r.data.written || Object.keys(values)).map(function (k) { return textOf(k, 'label') })
+          const writtenKeys = r.data.written || Object.keys(values)
+          const written = writtenKeys.map(function (k) { return textOf(k, 'label') })
           const apply = !!r.data.apply_needed
           if (apply) setApplyNeeded(true)
+          const keysNote = writtenKeys.indexOf('member_profile_keys') >= 0
+            ? ' Member profiles are checked with the new list from their next check on; members of a server that is ' +
+              'not let in yet are let in by an operator’s apply.' : ''
           setStatus('✓ Saved' + (written.length ? ': ' + written.join(', ') : '') + '.' + (apply
-            ? ' Hermes’ routes and admin lists do not follow yet; see the notice at the top.' : ' Takes effect on the next turn.'))
+            ? ' Hermes’ routes and admin lists do not follow yet; see the notice at the top.' : ' Takes effect on the next turn.') +
+            keysNote)
         } else if (r.status === 409) {
           setConflict(true)
           setStatus('✕ Not saved: the operator settings changed elsewhere; see the notice at the top.')
@@ -2695,11 +2885,44 @@ function createPolicyUI(deps) {
       removed.length ? h('p', { role: 'status', style: S.warning }, '⚠ You are removing ' + removed.map(opLabel).join(', ') +
         '. Removing yourself: you keep host access, but lose tool authority in Discord on the next turn.') : null))
 
+    const keysFid = 'dsp-op-keys'
+    const keys = draft && Array.isArray(draft.member_profile_keys) ? draft.member_profile_keys.map(String) : []
+    const keysErr = errors.member_profile_keys
+    const noEffect = {}
+    ;(((loaded && loaded.ineffective) || {}).member_profile_keys || []).forEach(function (x) { noEffect[String(x.entry)] = x.why })
+    const keyOpts = keyOptions(keysL.data)
+    const knownKeys = new Set(keyOpts.map(function (o) { return o.key }))
+    const keysNote = keysL.data && keysL.data.note ? keysL.data.note
+      : (keysL.error ? 'Suggestions cannot be loaded (' + errorText(keysL.error) + '). Any key path can be typed.' : null)
+    const shownNoEffect = keys.filter(function (k) { return hasOwn(noEffect, k) })
+    parts.push(h('section', { key: 'keys', 'aria-labelledby': 'dsp-op-keys-title', style: S.card },
+      h('h3', { id: 'dsp-op-keys-title', style: S.h3 }, 'Member profiles'),
+      h('p', { style: S.small }, textOf('member_profile_keys', 'help')),
+      h('span', { id: keysFid + '-label', style: { fontWeight: 500 } }, textOf('member_profile_keys', 'label')),
+      h(Combobox, {
+        id: keysFid, labelledBy: keysFid + '-label', options: keyOpts, noun: ['setting', 'settings'], freeLast: true,
+        selected: keys.map(function (k) {
+          return hasOwn(noEffect, k) ? { key: k, label: k + ' (no effect)', title: noEffect[k] } : { key: k, label: k }
+        }),
+        placeholder: 'search a setting or type a key path or env:NAME…',
+        describedBy: joinIds(keysErr ? keysFid + '-error' : null, shownNoEffect.length ? keysFid + '-noeffect' : null),
+        invalid: !!keysErr, disabled: ro,
+        freeOptions: function (text, chosen) { return keyFreeOption(text, chosen, knownKeys) },
+        onAdd: function (o) { setKey('member_profile_keys', keys.concat([String(o.key)])) },
+        onRemove: function (k) { setKey('member_profile_keys', keys.filter(function (x) { return x !== String(k) })) }
+      }),
+      keysErr ? h('p', { id: keysFid + '-error', style: S.error }, '✕ ' + keysErr) : null,
+      shownNoEffect.length ? h('ul', { id: keysFid + '-noeffect', style: S.list }, shownNoEffect.map(function (k) {
+        return h('li', { key: k, style: S.warning }, '⚠ ' + k + ' has no effect: ' + noEffect[k])
+      })) : null,
+      keysNote ? h('p', { style: S.small }, 'ⓘ ' + keysNote) : null))
+
     const labelErr = errors.operator_label
     const maxErr = errors.guild_prompt_max_chars
     const frame = String(draft.frame_prompt || '')
     const extraKeys = Object.keys(draft).filter(function (k) {
-      return ['operators', 'operator_label', 'guild_prompt_max_chars', 'notify_operators', 'frame_prompt'].indexOf(k) < 0
+      return ['operators', 'member_profile_keys', 'operator_label', 'guild_prompt_max_chars', 'notify_operators',
+        'frame_prompt'].indexOf(k) < 0
     })
     parts.push(h('section', { key: 'settings', 'aria-label': 'Operator settings', style: S.card },
       h(K.ListRow, {

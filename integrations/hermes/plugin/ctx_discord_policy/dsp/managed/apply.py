@@ -2,18 +2,22 @@
 
 Order of one :func:`apply`:
 
-1. member profiles (``platform_toolsets.discord``, ``gateway.strict``, ``gateway.trust_recent_files``): inert
-   until a route points there;
+1. member profiles (the values the allowlist requires, ``allowed.REQUIRED_VALUES``, its skills disabled for
+   Discord, and the profile's empty working directory, created when the run prepares the profile, before the file
+   that names it is written and before anything is decided): inert until a route points there;
 2. the operators' profiles (``approvals.approvers: []``): only narrows who answers cards;
 3. the default profile: routes, ``multiplex_profiles``, admin lists, ``approvals.approvers``,
    ``history_backfill``, excluded channels, and the admission entries (member roles, conversation channels) of
    the servers whose members route is in force (:mod:`.liveness`) and whose member profile passes
-   :mod:`.restricted`, as does the general member profile (the catch-all route's target). A server whose route
-   is new waits for a gateway restart ("pending").
+   :mod:`.restricted`, as does the general member profile (the catch-all route's target) and every profile the
+   running gateway still routes their members to until it restarts (a former target of either route,
+   :func:`.liveness.routed_profiles`). A server whose route is new waits for a gateway restart ("pending"); one
+   whose former profile fails stays out while it fails (until the restart, or a later run that finds it passing).
 
-A member or operators' profile that cannot be prepared (its file unreadable, or a value the plugin cannot write
-around, such as ``approvals: off``) is not written: the servers that use it are not let in and no new route
-leads there, while the run goes on, so the default profile's file can always take members out.
+A member or operators' profile that cannot be prepared (its file unreadable, a value the plugin cannot write
+around, such as ``approvals: off``, or a member profile's working directory that cannot be created) is not
+written: the servers that use it are not let in and no new route leads there, while the run goes on, so the
+default profile's file can always take members out.
 
 Each file is read, changed in memory, written atomically by Hermes (``atomic_config_replace``) and read back;
 a file that does not read back as written stops the run with an error. Nothing is written when Hermes is
@@ -35,11 +39,12 @@ from .. import hermes_api
 from ..store.file import _file_lock
 from . import docpath
 from . import ledger as ledger_mod
+from . import workspace
 from .desired import (Desired, FileWish, Server, default_wish, is_own_route, member_wish, members_route_name,
                       owner_wish, route_name, routes, scheme_parts)
-from .liveness import GatewayStart, gateway_start, in_force
+from .liveness import GatewayStart, gateway_start, in_force, retired_targets, routed_profiles, still_routed
 from .reconcile import Change, own_routes, reconcile, verify
-from .restricted import ProfileCheck, bundled_platform_plugins, check as check_profile, check_config, home_problems
+from .restricted import ProfileCheck, bundled_platform_plugins, check as check_profile, check_with_config
 
 BACKFILL_ENV = "DISCORD_HISTORY_BACKFILL"
 # Environment variables that win over config.yaml for the keys the plugin writes (``adapter.py:_gate_raw``,
@@ -49,8 +54,16 @@ ENV_KEYS = ("DISCORD_ALLOWED_ROLES", BACKFILL_ENV, "GATEWAY_MULTIPLEX_PROFILES",
             "DISCORD_ALLOW_ALL_USERS", "GATEWAY_ALLOW_ALL_USERS", "DISCORD_IGNORED_CHANNELS",
             "DISCORD_FREE_RESPONSE_CHANNELS", "DISCORD_ALLOW_BOTS")
 _FALSE = ("0", "false", "no", "off")
+# Keys a running gateway does not pick up for what is already running: the routes and admin lists, the member
+# profile's values a member session's system prompt was built from, and what an agent reads once and keeps
+# (``display.credits_notices``, ``agent/rate_limit_credits.py``). Executed on Hermes main, 0.23.5 and 0.23.2
+# (tests/contract/test_member_profile.py, a member session across the upgrade): the gateway keeps a session's agent
+# warm across the change, with its prompt (``agent/turn_context.py:1327-1331``); after a restart the session's next
+# turn rebuilds it, as the working directory it names changed; ``hermes sessions refresh-prompts`` rebuilds a warm
+# agent's prompt without the old context files but with the memory files the agent was built with.
 RESTART_KEYS = ("profile_routes", "multiplex_profiles", "discord.group_allow_admin_from",
-                "discord.allow_admin_from", "discord.history_backfill")
+                "discord.allow_admin_from", "discord.history_backfill", "terminal.cwd", "memory.memory_enabled",
+                "memory.user_profile_enabled", "display.credits_notices")
 
 
 class Refused(RuntimeError):
@@ -197,7 +210,8 @@ def apply(desired: Desired, *, root: Optional[Path] = None, dry_run: bool = Fals
           start: Optional[GatewayStart] = None, now: Optional[Callable[[], float]] = None,
           check: Optional[Callable[[str], ProfileCheck]] = None, lock_held: bool = False) -> Report:
     """Bring Hermes' configuration to ``desired``. ``check`` overrides the member-profile check of a profile
-    that is not prepared in this run (tests); a prepared profile is checked as it will be written.
+    that is not prepared in this run (tests); a prepared profile is checked as it will be written. Every check
+    takes the operator's ``member_profile_keys`` from ``desired.unlocked``.
     ``lock_held``: the caller holds :func:`configuration_lock` (it read what ``desired`` comes from under it)."""
     root = Path(root) if root is not None else hermes_api.default_root()
     now = now or hermes_api.now
@@ -232,23 +246,25 @@ def apply(desired: Desired, *, root: Optional[Path] = None, dry_run: bool = Fals
         platform_plugins = bundled_platform_plugins()
         checks: dict[str, ProfileCheck] = {}
         unprepared: dict[str, str] = {}      # profile -> why it could not be prepared
-        member_wishes = _merge([member_wish(p) for p in desired.member_profiles()])
+        member_names = set(desired.member_profiles())
         owner_wishes = _merge([owner_wish(p) for p in desired.owner_profiles() if p != "default"])
-        for profile, wish in [(p, member_wishes[p]) for p in sorted(member_wishes)] + \
-                             [(p, owner_wishes[p]) for p in sorted(owner_wishes)]:
-            is_member = profile in member_wishes
+        workspaces: set[str] = set()         # member profiles whose working directory this run creates
+        for profile in sorted(member_names) + sorted(owner_wishes):
+            is_member = profile in member_names
             if not hermes_api.valid_profile_name(profile) or not hermes_api.profile_exists(profile, root):
                 report.problems.append(f"profile {profile!r} does not exist; nothing written there")
                 if is_member:
                     checks[profile] = ProfileCheck(profile, ("the profile does not exist",))
                 continue
             home = hermes_api.profile_home(profile, root)
-            path_exists = hermes_api.config_path(home).is_file()
+            wish = member_wish(profile, home, hermes_api.skill_names(home) or ()) if is_member \
+                else owner_wishes[profile]
             try:
+                path_exists = hermes_api.config_path(home).is_file()
                 doc = hermes_api.read_config_raw(home)
                 entry = copy.deepcopy(ledger_mod.file_entry(work, profile))
                 changes = reconcile(doc, entry, wish)
-            except (hermes_api.ConfigNotWritable, ValueError) as exc:     # docpath.Conflict is a ValueError
+            except (hermes_api.ConfigNotWritable, ValueError, OSError) as exc:   # docpath.Conflict: a ValueError
                 why = f"config.yaml cannot be prepared: {exc}"
                 unprepared[profile] = why
                 report.problems.append(f"profile {profile!r}: {why}; nothing written there, the servers that use "
@@ -256,14 +272,43 @@ def apply(desired: Desired, *, root: Optional[Path] = None, dry_run: bool = Fals
                 if is_member:
                     checks[profile] = ProfileCheck(profile, (why,))
                 continue
+            if is_member and workspace.inspect(home)[0] == workspace.MISSING:
+                # The working directory comes before the file that names it and before anything is decided: a run
+                # that writes creates it now, claimed in the ledger first. One that cannot be created leaves the
+                # profile unprepared like an unreadable file, and the run goes on, so the default profile's file can
+                # still take members out (a pause, a removal).
+                if dry_run:
+                    workspaces.add(profile)
+                    _claim_workspace(entry, home)
+                else:
+                    why = _create_workspace(data_dir, led, work, profile, home)
+                    if why:
+                        unprepared[profile] = why
+                        report.problems.append(f"profile {profile!r}: {why}; nothing written there, the servers "
+                                               "that use it are not let in and no new route leads there")
+                        checks[profile] = ProfileCheck(profile, (why,))
+                        continue
+                    owned = ledger_mod.file_entry(work, profile).get("workspace")
+                    if owned:
+                        entry["workspace"] = copy.deepcopy(owned)
+                    else:
+                        entry.pop("workspace", None)
+                changes.append(Change(profile, "workspace", "mkdir", after=workspace.path(home)))
             work["files"][profile] = entry
             if is_member:
                 prepared = hermes_api.to_plain(doc) if (path_exists or changes) else None
-                result = check_config(profile, prepared, platform_plugins=platform_plugins)
-                # The home's own findings (a bot token; Hermes' resolver, which reads the file as it is now)
-                # count once the file is prepared: before this run's write the resolver sees the old file.
-                extra = [p for p in home_problems(profile, home) if not (changes and p.startswith("Hermes resolves"))]
-                checks[profile] = ProfileCheck(profile, result.problems + tuple(extra))
+                # The same composition as the check everywhere else (the file as written and as Hermes loads it,
+                # the .env, the home), of the file this run writes: Hermes' resolver is asked about the prepared
+                # data (pending), not the old file on disk, so a server is let in (step 2) and a route written (step
+                # 3) only where Hermes resolves the profile narrowly as it will be; a dry run creates no working
+                # directory and counts a missing one as created.
+                written = any(c.key != "workspace" for c in changes)
+                try:
+                    checks[profile] = check_with_config(profile, home, prepared, unlocked=desired.unlocked,
+                                                        platform_plugins=platform_plugins, pending=written,
+                                                        workspace_pending=profile in workspaces)
+                except Exception as exc:  # noqa: BLE001 -- fail closed for the profile, not for the whole run
+                    checks[profile] = _failed_check(profile, exc)
             if changes:
                 planned.append((profile, doc, wish, changes))
                 report.changes += changes
@@ -271,7 +316,10 @@ def apply(desired: Desired, *, root: Optional[Path] = None, dry_run: bool = Fals
 
         def check_of(name: str) -> ProfileCheck:
             if name not in checks:
-                checks[name] = check(name) if check else check_profile(name, root)
+                try:
+                    checks[name] = check(name) if check else check_profile(name, root, unlocked=desired.unlocked)
+                except Exception as exc:  # noqa: BLE001 -- fail closed for the profile, not for the whole run
+                    checks[name] = _failed_check(name, exc)
             return checks[name]
 
         # 2. admission: which servers' members may be let in now
@@ -308,6 +356,19 @@ def apply(desired: Desired, *, root: Optional[Path] = None, dry_run: bool = Fals
                 if not general_check.ok:
                     why.append(f"general member profile {general!r} (the catch-all route's target): "
                                + "; ".join(general_check.problems))
+            # Hermes reads routes when the gateway starts: until it restarts, it routes the server's members (and
+            # everyone the catch-all route takes) to the profiles those routes named then, whatever the store names
+            # now. Each must pass, as the profiles named now must, on every run; one that fails keeps the server out
+            # while it fails (until the restart, or a later run that finds it passing), also a server let in before,
+            # whose route's start time then decides again, as for a new route.
+            running = routed_profiles(led, start, routes={members_route_name(server.guild_id), route_name("catch-all")},
+                                      follows_config=desired.caps.routes_follow_config, now=now)
+            for former in sorted(running - {server.member_profile, general}):
+                former_check = check_of(former)
+                if not former_check.ok:
+                    why.append(f"the running gateway routes members to profile {former!r} until it restarts, and "
+                               f"that profile fails its check ({'; '.join(former_check.problems)}); restart the "
+                               "gateway, then finish")
             if server.owner_profile in unprepared:
                 why.append(f"operators' profile {server.owner_profile!r}: {unprepared[server.owner_profile]}")
             why += env_blocks
@@ -395,6 +456,11 @@ def apply(desired: Desired, *, root: Optional[Path] = None, dry_run: bool = Fals
         if not wanted_names and current_routes:
             work["routes_removed_at"] = None
         work["admitted"] = sorted(admitted)
+        if any(profile == "default" for profile, *_rest in planned):
+            # Members' routes this write replaces or takes out: their former targets count as routed
+            # (manage.serves_members) from now on, without a time while the route may still stand in the file (the
+            # write fails, or the process ends before it is done), through a retry, until a run's write is done.
+            work["retired"] = list(work.get("retired") or ()) + retired_targets(led, default.routes, None)
         ledger_mod.prune(work)
         intent = ledger_mod.intent(led, work)
         ledger_mod.save(data_dir, intent)
@@ -402,8 +468,10 @@ def apply(desired: Desired, *, root: Optional[Path] = None, dry_run: bool = Fals
         # 5. write in order (member profiles, operator profiles, default), read each back
         replaced: set[str] = set()
         try:
-            for profile, doc, wish, _changes in planned:
+            for profile, doc, wish, changes in planned:
                 home = hermes_api.profile_home(profile, root)
+                if not any(c.key != "workspace" for c in changes):
+                    continue
                 hermes_api.write_config_raw(home, doc)
                 replaced.add(profile)
                 problems = verify(hermes_api.read_config_raw(home), wish)
@@ -419,6 +487,13 @@ def apply(desired: Desired, *, root: Optional[Path] = None, dry_run: bool = Fals
                     ledger_mod.save(data_dir, intent)
             raise
         stamp = now()
+        # The routes stand in the file as this run wants them: a former target without a time gets this write's (a
+        # gateway started after it no longer has the route); those the running gateway may still have stay.
+        former = [dict(r, until=stamp) if isinstance(r, dict) and r.get("until") is None else r
+                  for r in work.pop("retired", None) or ()]
+        retired = still_routed(former, start, follows_config=desired.caps.routes_follow_config, now=now)
+        if retired:
+            work["retired"] = retired          # members' routes the running gateway still has (manage.serves_members)
         for name in changed_routes:
             route_times[name] = {"written_at": stamp, "entry": _entry_of(default, name)}
         if "routes_removed_at" in work and work["routes_removed_at"] is None:
@@ -562,6 +637,58 @@ def _name_allowlisted(report: Report, desired: Desired, outside: dict[str, str],
                                    "cannot take it out. Remove it there by hand, then apply again")
 
 
+def _failed_check(name: str, exc: Exception) -> ProfileCheck:
+    """A member-profile check that ended in an error (a folder of the profile's home that cannot be read, say)
+    counts as failed for that profile: its servers stay out and no new route leads there, while the run goes on, so
+    the default profile's file can still take members out."""
+    return ProfileCheck(name, (f"the check could not be completed ({type(exc).__name__}: {exc})",))
+
+
+def _to_create(home: Path) -> list[str]:
+    """The folders :func:`workspace.create` makes for ``home`` now (outermost first)."""
+    parent = Path(home) / workspace.DIRNAME
+    return ([] if parent.exists() or parent.is_symlink() else [str(parent)]) + [str(parent / workspace.NAME)]
+
+
+def _claim_workspace(entry: dict, home: Path) -> None:
+    """Claim in a profile's ledger ``entry`` the folders :func:`workspace.create` is about to make for ``home``."""
+    record = entry.setdefault("workspace", {"path": workspace.path(home), "created": []})
+    record["created"] = sorted(set(record.get("created") or ()) | set(_to_create(home)))
+
+
+def _create_workspace(data_dir: Path, led: dict, work: dict, profile: str, home: Path) -> Optional[str]:
+    """Create the working directory of member profile ``profile`` now. Claimed first in the ledger on disk (a crash
+    leaves a claim the next run or ``release`` checks, never a folder the plugin would not know as its own), then
+    owned as what the ledger claimed before (``led``) and what this attempt made, also when it fails: a folder made by
+    someone else in between is not claimed, so ``release`` never takes it away. ``led`` and ``work`` carry the
+    ownership on. Returns why it cannot be created, or None."""
+    prior = set((ledger_mod.file_entry(led, profile).get("workspace") or {}).get("created") or ())
+    claim = ledger_mod.clone(led)
+    _claim_workspace(ledger_mod.file_entry(claim, profile), home)
+    _save_pruned(data_dir, claim)
+    made: list[str] = []
+    why = None
+    try:
+        workspace.create(home, made)
+    except OSError as exc:
+        why = f"its working directory cannot be created: {exc}"
+    owned = sorted(prior | set(made))
+    for ledger in (led, work):
+        entry = ledger_mod.file_entry(ledger, profile)
+        if owned:
+            entry["workspace"] = {"path": workspace.path(home), "created": owned}
+        else:
+            entry.pop("workspace", None)
+    _save_pruned(data_dir, led)
+    return why
+
+
+def _save_pruned(data_dir: Path, ledger: dict) -> None:
+    saved = ledger_mod.clone(ledger)
+    ledger_mod.prune(saved)
+    ledger_mod.save(data_dir, saved)
+
+
 def _entry_of(wish: FileWish, name: str) -> dict:
     return next(dict(e) for e in wish.routes or [] if e["name"] == name)
 
@@ -604,11 +731,21 @@ def release_profiles(*, root: Optional[Path] = None, start: Optional[GatewayStar
                 work["files"].pop(profile, None)
                 continue
             doc = hermes_api.read_config_raw(home)
-            changes = reconcile(doc, ledger_mod.file_entry(work, profile), FileWish(profile))
+            entry = ledger_mod.file_entry(work, profile)
+            changes = reconcile(doc, entry, FileWish(profile))
             report.changes += changes
             if changes and not dry_run:
                 hermes_api.write_config_raw(home, doc)
                 report.written.append(profile)
+            # the working directory goes after the file that names it
+            record = entry.get("workspace")
+            if record:
+                report.changes.append(Change(profile, "workspace", "rmdir", before=record.get("path")))
+                if not dry_run:
+                    kept = workspace.remove(home, list(record.get("created") or ()))
+                    if kept:
+                        report.changes.append(Change(profile, "workspace", "drift", after=kept))
+                    entry.pop("workspace", None)
         if not dry_run:
             ledger_mod.prune(work)
             ledger_mod.save(data_dir, work)

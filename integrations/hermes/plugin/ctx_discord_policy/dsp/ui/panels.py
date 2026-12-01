@@ -894,28 +894,34 @@ def role_page(ctx: Ctx, draft: Draft) -> Page:
     ], tone="inactive")
 
 
-def profile_options(choices: list, index: int, current: Optional[str]) -> tuple[tuple, int, int]:
-    pages = max(1, -(-len(choices) // PER_PAGE))
+def profile_options(choice: Any, index: int, current: Optional[str]) -> tuple[tuple, int, int]:
+    """The select options of one page of the profiles that can be chosen (``managed_view.eligible``)."""
+    names = list(choice.eligible)
+    pages = max(1, -(-len(names) // PER_PAGE))
     index = max(0, min(index, pages - 1))
-    chunk = choices[index * PER_PAGE:(index + 1) * PER_PAGE]
-    options = tuple((name[:100], name, managed_view.check_line(result), name == current) for name, result in chunk)
+    chunk = names[index * PER_PAGE:(index + 1) * PER_PAGE]
+    options = tuple((name[:100], name, managed_view.eligible_text(name, choice), name == current) for name in chunk)
     return options, index, pages
 
 
-def profile_page(ctx: Ctx, draft: Draft, choices: list, index: int = 0) -> Page:
-    options, index, pages = profile_options(choices, index, draft.members)
+def profile_page(ctx: Ctx, draft: Draft, choice: Any, index: int = 0) -> Page:
+    options, index, pages = profile_options(choice, index, draft.members)
     fields = [("What the plugin sets in the profile you choose",
                "\n".join(f"• {entry}" for entry in managed_view.MEMBER_PROFILE_ENTRIES)
-               + "\nOther findings of the check must be fixed on the host; activation is refused until the profile "
-                 "passes it once prepared.")]
+               + "\nOnly profiles that pass the check once prepared are offered; other findings must be fixed on the "
+                 "host.")]
     controls = []
     if options:
         controls.append(Control("guild.activate", "act_prof", kind="select", arg=draft.token, mutates=True, row=0,
                                 placeholder="Choose the member profile", options=options))
+    elif choice.others:
+        fields.insert(0, ("No profile to choose", managed_view.NONE_ELIGIBLE + " Then press **Activate…** again."))
     else:
         fields.insert(0, ("No profile to choose", "There is no Hermes profile besides `default`. Next step: create "
                                                   "one on the host (`hermes profile create <name>`), then press "
                                                   "**Activate…** again."))
+    if choice.others:
+        fields.append(("Not offered", managed_view.not_offered(choice)))
     if pages > 1:
         controls.append(Control("guild.activate", "act_pp", "Previous", arg=f"{draft.token}.{(index - 1) % pages}",
                                 mutates=True, row=1))
@@ -964,12 +970,12 @@ async def _activation_step(ctx: Ctx, draft: Draft, *, profile_index: int = 0) ->
     members = draft.members or _member_profile(ctx)
     if not members:
         try:
-            choices = await ctx.slow(lambda: managed_view.member_choices(ctx.binding.root))
+            choice = await ctx.slow(lambda: managed_view.eligible(ctx.binding.root))
         except managed_view.EXPECTED as exc:
             await ctx.show_page("home", notice=f"⚠️ The Hermes profiles can't be listed: "
                                                f"{managed_view.problem_text(exc)}")
             return
-        await ctx.show(profile_page(ctx, draft, choices, profile_index))
+        await ctx.show(profile_page(ctx, draft, choice, profile_index))
         return
     change = managed_view.activation(ctx.bot_id, ctx.guild_id, role=draft.role, members=members)
     try:
@@ -1065,11 +1071,11 @@ async def _act_chprof(ctx: Ctx) -> None:
         await _expired(ctx)
         return
     try:
-        choices = await ctx.slow(lambda: managed_view.member_choices(ctx.binding.root))
+        choice = await ctx.slow(lambda: managed_view.eligible(ctx.binding.root))
     except managed_view.EXPECTED as exc:
         await ctx.show_page("home", notice=f"⚠️ The Hermes profiles can't be listed: {managed_view.problem_text(exc)}")
         return
-    await ctx.show(profile_page(ctx, draft, choices))
+    await ctx.show(profile_page(ctx, draft, choice))
 
 
 @action("act_ok", "guild.activate", mutates=True)

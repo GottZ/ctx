@@ -2,8 +2,9 @@
 ``general_profile``).
 
 * members' profile of this server (``profiles.members``; none: the bot's general member profile) — a restricted
-  profile; the configuration manager sets ``platform_toolsets.discord``, ``gateway.strict`` and
-  ``gateway.trust_recent_files`` there and refuses a profile that does not pass its check once prepared;
+  profile; the configuration manager writes the member values there (``managed_view.MEMBER_PROFILE_ENTRIES``).
+  Only profiles that pass the member-profile check once prepared are offered (``managed_view.eligible``); the
+  others are named with their first finding, and the setters refuse them as well (``manage.require_member_profile``);
 * operators' profile of this server (``profiles.operators``; none: ``default``) — gets
   ``approvals.approvers: []``;
 * the bot's general member profile (catch-all route for everyone the bot admits who is no operator).
@@ -77,16 +78,19 @@ def page(ctx: Ctx) -> Page:
                 "credentials and memory of the turns that run in it.", fields, controls)
 
 
-def pick_page(ctx: Ctx, kind: str, choices: list, index: int) -> Page:
+def pick_page(ctx: Ctx, kind: str, choices, index: int) -> Page:
+    """``choices``: the profile names (operators' profile) or ``managed_view.eligible`` (members' profiles)."""
     profiles = _profiles(ctx.guild or {})
     general = ctx.general_profile
+    choice = None
     if kind == "o":
         current = profiles.get("operators") or "default"
         rows = [("default", "default", "the bot's own profile")] + [
-            (name, name, "gets approvals.approvers: []") for name, _ in choices]
+            (name, name, "gets approvals.approvers: []") for name in choices]
     else:
+        choice = choices
         current = profiles.get("members") if kind == "m" else general
-        rows = [(name, name, managed_view.check_line(result)) for name, result in choices]
+        rows = [(name, name, managed_view.eligible_text(name, choice)) for name in choice.eligible]
         if kind == "m" and general:
             rows.insert(0, (f"Use the general member profile ({general})"[:100], USE_GENERAL,
                             "no profile of this server's own"))
@@ -102,9 +106,13 @@ def pick_page(ctx: Ctx, kind: str, choices: list, index: int) -> Page:
                                 placeholder=f"Choose the {KINDS[kind]}",
                                 options=tuple((label[:100], value, text, value == current)
                                               for label, value, text in chunk)))
+    elif choice is not None and choice.others:
+        fields.append(("No profile to choose", managed_view.NONE_ELIGIBLE))
     else:
         fields.append(("No profile to choose", "There is no Hermes profile besides `default`. Next step: create one "
                                                "on the host (`hermes profile create <name>`)."))
+    if choice is not None and choice.others:
+        fields.append(("Not offered", managed_view.not_offered(choice)))
     if pages > 1:
         controls.append(Control(setting, "pf_pick", "Previous", arg=f"{kind}.{(index - 1) % pages}", mutates=True,
                                 row=1))
@@ -113,8 +121,8 @@ def pick_page(ctx: Ctx, kind: str, choices: list, index: int) -> Page:
     controls.append(Control(SETTING if kind != "g" else GENERAL, "nav", "Back", arg=KEY, row=2))
     if kind != "o":
         fields.append(("What the plugin sets in the profile you choose",
-                       ", ".join(managed_view.MEMBER_PROFILE_ENTRIES) + ". Other findings must be fixed on the host; "
-                       "the change is refused while the profile does not pass the check once prepared."))
+                       ", ".join(managed_view.MEMBER_PROFILE_ENTRIES) + ". Only profiles that pass the check once "
+                       "prepared are offered; other findings must be fixed on the host."))
     fields.append(("When it takes effect", RESTART))
     text = f"Choose the {KINDS[kind]}." + (f" Page {index + 1} of {pages}." if pages > 1 else "")
     return Page(f"Choose the {KINDS[kind]}", text, fields, controls)
@@ -133,9 +141,9 @@ async def _pick(ctx: Ctx) -> None:
     root = ctx.binding.root
     try:
         if kind == "o":
-            choices = [(name, None) for name in await ctx.slow(lambda: managed_view.profiles(root))]
+            choices = await ctx.slow(lambda: managed_view.profiles(root))
         else:
-            choices = await ctx.slow(lambda: managed_view.member_choices(root))
+            choices = await ctx.slow(lambda: managed_view.eligible(root))
     except managed_view.EXPECTED as exc:
         await ctx.show_page(KEY, notice=f"⚠️ The Hermes profiles can't be listed: {managed_view.problem_text(exc)}")
         return

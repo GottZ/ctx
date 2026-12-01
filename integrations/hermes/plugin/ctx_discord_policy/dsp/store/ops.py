@@ -501,8 +501,9 @@ def set_member_role(store: PolicyStore, bot_id: str, guild_id: str, role_id: Opt
 
 
 def set_general_profile(store: PolicyStore, bot_id: str, profile: Optional[str], *, by: str,
-                        via: Optional[str] = None) -> Snapshot:
-    """The member profile of the catch-all route of ``bot_id``."""
+                        via: Optional[str] = None, expected: Any = _KEEP) -> Snapshot:
+    """The member profile of the catch-all route of ``bot_id``. ``expected``: the value the caller last read (the
+    bot has no revision of its own); another value refuses with :class:`ConflictError`."""
     if not is_snowflake(str(bot_id)):
         raise SchemaError(f"bot: {bot_id!r} is not a Discord application id")
     if profile is not None:
@@ -511,6 +512,9 @@ def set_general_profile(store: PolicyStore, bot_id: str, profile: Optional[str],
     def mutate(document: dict[str, Any]) -> list[dict[str, Any]]:
         bot = document["bots"].setdefault(str(bot_id), {"guilds": {}})
         old = bot.get(schema.GENERAL_PROFILE_KEY)
+        if expected is not _KEEP and old != expected:
+            raise ConflictError(f"the general member profile of bot {bot_id} changed ({old!r}, you had {expected!r}); "
+                                "reload")
         if old == profile:
             return []
         if profile is None:
