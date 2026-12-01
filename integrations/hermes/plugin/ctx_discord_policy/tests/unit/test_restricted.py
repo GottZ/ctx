@@ -54,6 +54,9 @@ def test_a_prepared_profile_passes(world):
     (lambda h: ((h / "hooks" / "audit").mkdir(parents=True), (h / "hooks" / "audit" / "HOOK.yaml").write_text("x")),
      "hook handlers"),
     (lambda h: (h / "hooks").write_text("x", encoding="utf-8"), "hook handlers"),
+    (lambda h: ((h / "skill-bundles").mkdir(), (h / "skill-bundles" / "helpme.yaml").write_text("skills: [x]\n")),
+     "holds skill bundles"),
+    (lambda h: (h / "skill-bundles").write_text("x", encoding="utf-8"), "holds skill bundles"),
     (lambda h: (h / "plugins" / "model-providers").mkdir(parents=True), "model-providers"),
     (lambda h: ((h / "plugins").mkdir(), (h / "plugins" / "other").mkdir()), "may hold only ctx_discord_policy"),
     (lambda h: (h / "plugins").write_text("x", encoding="utf-8"), "is not a folder"),
@@ -68,6 +71,7 @@ def test_home_contents_that_reach_members_are_refused(world, make, needle):
     lambda h: (h / ".env").write_text("# Per-profile secrets for this Hermes profile.\nGATEWAY_PROXY_URL=\n"
                                       "DISCORD_BOT_TOKEN=\n", encoding="utf-8"),
     lambda h: (h / "hooks").mkdir(),                                                  # empty: nothing loads
+    lambda h: (h / "skill-bundles").mkdir(),                                          # empty: no bundle
     lambda h: ((h / "plugins").mkdir(), (h / "plugins" / "ctx_discord_policy").mkdir()),
 ])
 def test_home_contents_that_do_no_harm(world, make):
@@ -408,17 +412,21 @@ def skills(monkeypatch):
     return found
 
 
-def test_a_skill_that_is_not_disabled_for_discord_is_a_problem(world, skills):
+def test_a_skill_that_is_not_disabled_is_a_problem(world, skills):
     result = check(world)
-    assert not result.ok and any("skill deploy, notes are not disabled for Discord" in p for p in result.problems)
+    assert not result.ok and any("skill deploy, notes are not disabled (skills.disabled)" in p
+                                 for p in result.problems), result.problems
 
 
 @pytest.mark.parametrize("section, ok", [
-    ({"platform_disabled": {"discord": ["deploy", "notes"]}}, True),
-    ({"disabled": ["deploy"], "platform_disabled": {"discord": ["notes"]}}, True),
-    ({"platform_disabled": {"discord": "deploy,notes"}}, False),                # Hermes reads one name
+    ({"disabled": ["deploy", "notes"]}, True),
+    ({"disabled": ["deploy", "notes"], "platform_disabled": {"discord": ["deploy", "notes"]}}, True),
+    # Hermes' essential skill loads past the Discord list; only the global list counts
+    ({"platform_disabled": {"discord": ["deploy", "notes"]}}, False),
+    ({"disabled": ["deploy"], "platform_disabled": {"discord": ["notes"]}}, False),
+    ({"disabled": "deploy,notes"}, False),                         # Hermes' readers differ on a string: a list only
     ({"platform_disabled": {"telegram": ["deploy", "notes"]}}, False),
-    ({"platform_disabled": {"discord": ["deploy"]}}, False),
+    ({"disabled": ["deploy"]}, False),
 ])
 def test_which_lists_disable_a_skill(world, skills, section, ok):
     cfg = world.read("members")
@@ -441,11 +449,13 @@ def test_apply_disables_every_skill_and_release_takes_back_only_its_own(world, s
     assert check(world, "fresh", prepared=True).ok
     apply(desired("fresh"), root=world.root, now=world.now)
     assert world.read("fresh")["skills"]["platform_disabled"]["discord"] == ["mine", "deploy", "notes"]
+    assert world.read("fresh")["skills"]["disabled"] == ["deploy", "notes"]
     assert check(world, "fresh").ok
     skills["names"] = frozenset({"notes", "deploy", "new-one"})                  # installed since
     assert any("new-one" in p for p in check(world, "fresh").problems)
     apply(desired("fresh"), root=world.root, now=world.now)
     assert "new-one" in world.read("fresh")["skills"]["platform_disabled"]["discord"]
+    assert "new-one" in world.read("fresh")["skills"]["disabled"]
     apply(Desired(operators=(OP,), general_profile="fresh", caps=Capabilities()), root=world.root, now=world.now)
     world.restart()
     release_profiles(root=world.root, now=world.now)

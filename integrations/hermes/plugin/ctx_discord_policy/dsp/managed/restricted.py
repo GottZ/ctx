@@ -26,16 +26,17 @@ A member's turn runs in the routed profile's home with that profile's configurat
 * its home holds no cron jobs (``cron/jobs.json``): the gateway's ticker runs the jobs of every served profile
   with that profile's configuration, without a member's message (``gateway/run.py:1641-1656``,
   ``cron/jobs.py:88-92``);
-* its home holds no gateway hook handlers (``hooks/``, loaded per served home: ``gateway/hooks.py:129-152``)
-  and no plugin folder but this plugin's (``plugins/``: model-provider plugins load from there whatever
-  ``plugins.enabled`` says, ``providers/__init__.py:588-612``);
+* its home holds no gateway hook handlers (``hooks/``, loaded per served home: ``gateway/hooks.py:129-152``),
+  no skill bundles (``skill-bundles/``: ``/<bundle>`` loads skills into a member's turn) and no plugin folder but
+  this plugin's (``plugins/``: model-provider plugins load from there whatever ``plugins.enabled`` says,
+  ``providers/__init__.py:588-612``);
 * its working directory (:mod:`.workspace`) exists, is a real folder and is empty but for its empty git
   repository: members' ``@file:``/``@folder:``/``@diff``/``@git:`` references and the system prompt's context
   files resolve there;
-* every skill Hermes finds for it is disabled for Discord (``skills.platform_disabled.discord`` or
-  ``skills.disabled``, as YAML lists): a member who types ``/<skill>`` loads it into the turn, and Hermes asks no
-  admin right for that (``gateway/run_inbound.py:_hm_skill_slash_rewrite``). Hermes ignores the list for its
-  essential skill (``hermes-agent``, ``agent/skill_utils.py:278,293``): that one stays loadable;
+* every skill Hermes finds for it is in ``skills.disabled`` (a YAML list; the plugin writes the same names into
+  ``skills.platform_disabled.discord`` as a second barrier): a member who types ``/<skill>`` loads it into the
+  turn, and Hermes asks no admin right for that (``gateway/run_inbound.py:_hm_skill_slash_rewrite``). Only the
+  global list stops Hermes' essential skill (``hermes-agent``), see :func:`_skill_problems`;
 * where Hermes can be asked (``hermes_api.effective_discord_toolsets``), what it resolves for Discord is nothing
   but the plugin's toolset; where Hermes is there and cannot answer, that is a problem too.
 """
@@ -188,19 +189,22 @@ def _listed(value: Any) -> set[str]:
 
 
 def _skill_problems(home: Path, config: dict[str, Any]) -> list[str]:
+    """Every skill Hermes finds for the profile must be in ``skills.disabled``. The per-platform list is not enough:
+    the slash dispatch takes Hermes' essential skill (``hermes-agent``) out of both lists
+    (``agent/skill_utils.py:get_disabled_skill_names``), and the loader behind it (``tools/skills_tool.py:
+    _is_skill_disabled``, asked by ``skill_view``) reads the per-platform list only for a platform it finds in the
+    environment or the session, while it reads the global list always."""
     skills = hermes_api.skill_names(home)
     if skills is None:
         return ["Hermes cannot list the profile's skills: whether a member could load one by typing /<skill> "
                 "cannot be known"] if hermes_api.hermes_available() else []
     section = config.get("skills") if isinstance(config.get("skills"), dict) else {}
-    per_platform = section.get("platform_disabled") if isinstance(section.get("platform_disabled"), dict) else {}
-    off = _listed(section.get("disabled")) | _listed(per_platform.get("discord"))
-    missing = sorted(skills - off)
+    missing = sorted(skills - _listed(section.get("disabled")))
     if not missing:
         return []
     shown = ", ".join(missing[:5]) + (f" and {len(missing) - 5} more" if len(missing) > 5 else "")
-    return [f"skill {shown} {'is' if len(missing) == 1 else 'are'} not disabled for Discord "
-            "(skills.platform_disabled.discord): a member could load it by typing /<skill>; apply adds it"]
+    return [f"skill {shown} {'is' if len(missing) == 1 else 'are'} not disabled (skills.disabled): a member could "
+            "load it by typing /<skill> or a bundle's /<name>; apply adds it"]
 
 
 def _cron_problems(home: Path) -> list[str]:
@@ -218,15 +222,25 @@ def _cron_problems(home: Path) -> list[str]:
     return []
 
 
+# Folders of the profile's home that must be missing or empty, with what Hermes does with their content.
+EMPTY_FOLDERS = (
+    ("hooks", "holds gateway hook handlers: Hermes loads them for the profile and runs them in members' turns "
+              "(gateway/hooks.py:129-152)"),
+    ("skill-bundles", "holds skill bundles: a member who types /<bundle> loads the bundle's skills and instruction "
+                      "into the turn, ahead of the skill commands (agent/skill_bundles.py, "
+                      "gateway/run_inbound.py:_hm_bundle_slash_rewrite)"),
+)
+
+
 def _folder_problems(home: Path) -> list[str]:
     problems = []
-    hooks = Path(home) / "hooks"
-    try:
-        if hooks.is_symlink() or (hooks.exists() and (not hooks.is_dir() or any(hooks.iterdir()))):
-            problems.append(f"{hooks} holds gateway hook handlers: Hermes loads them for the profile and runs them "
-                            "in members' turns")
-    except OSError as exc:
-        problems.append(f"{hooks} cannot be read ({exc})")
+    for name, why in EMPTY_FOLDERS:
+        folder = Path(home) / name
+        try:
+            if folder.is_symlink() or (folder.exists() and (not folder.is_dir() or any(folder.iterdir()))):
+                problems.append(f"{folder} {why}")
+        except OSError as exc:
+            problems.append(f"{folder} cannot be read ({exc})")
     plugins = Path(home) / "plugins"
     try:
         if plugins.is_symlink() or (plugins.exists() and not plugins.is_dir()):

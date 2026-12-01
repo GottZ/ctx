@@ -446,12 +446,15 @@ def _member_skill(w) -> None:
                                      f"# Probe\n\n{SKILL_MARK}\n", encoding="utf-8")
 
 
-def _type_skill(w, monkeypatch, mid: int) -> tuple[object, str]:
-    """A member types ``/<skill> ...``: Hermes' idle command dispatch in the routed profile's scope, up to the
-    point where the (rewritten) text becomes the member's turn. ``(result, the turn's text)``."""
+def _type_skill(w, monkeypatch, mid: int, text: str = f"/{SKILL} tell me", *, busy: bool = False) -> tuple[object, str]:
+    """A member types ``text`` (``/<skill> ...``): Hermes' idle command dispatch in the routed profile's scope, up
+    to the point where the (rewritten) text becomes the member's turn; with ``busy``, the dispatch of a command that
+    arrives while the session runs a turn (``_busy_skill_turn``: rewritten the same way, queued as a turn of its own
+    that never passes ``pre_gateway_dispatch``). ``(result, the turn's text)``; the text is the event's own when
+    nothing was admitted (Hermes then hands it on as typed)."""
     from gateway.run import _profile_runtime_scope
 
-    event = event_for(w, message(w, w.d.member, w.d.channel, mid, f"/{SKILL} tell me"))
+    event = event_for(w, message(w, w.d.member, w.d.channel, mid, text))
     home = w.runner._resolve_profile_home_for_source(event.source)
     turn = {}
 
@@ -461,12 +464,19 @@ def _type_skill(w, monkeypatch, mid: int) -> tuple[object, str]:
 
     # plumbing (by hand): the turn itself (the agent loop) is not run; its text is what this test reads
     monkeypatch.setattr(w.runner, "_admit_command_turn", admit, raising=False)
+    if busy:
+        # plumbing (by hand): the session authority a running gateway has (``active_authority`` reads it on a
+        # runner built without its constructor); without one Hermes does not rewrite a command mid-run at all
+        monkeypatch.setattr(w.runner, "session_authority", SimpleNamespace(route_epoch=lambda key: 0), raising=False)
 
     async def run():
         with _profile_runtime_scope(home):
+            if busy:
+                return await w.runner._busy_skill_turn(event, event.source, "contract-skill")
             return await w.runner._hm_dispatch_idle_commands(event, event.source, "contract-skill")
 
-    return asyncio.run(run()), str(turn.get("text") or "")
+    result = asyncio.run(run())
+    return result, str(turn.get("text") or event.text or "")
 
 
 def test_a_member_cannot_load_a_skill_of_the_prepared_profile(hermes, tmp_path, monkeypatch):
@@ -479,7 +489,7 @@ def test_a_member_cannot_load_a_skill_of_the_prepared_profile(hermes, tmp_path, 
         before = restricted.check("members", w.root)
     finally:
         _forget_plugin_modules()
-    assert any(SKILL in p and "not disabled for Discord" in p for p in before.problems), before.problems
+    assert any(SKILL in p and "not disabled (skills.disabled)" in p for p in before.problems), before.problems
     _apply_again(w, monkeypatch)
     from dsp.managed import restricted
 
@@ -489,7 +499,7 @@ def test_a_member_cannot_load_a_skill_of_the_prepared_profile(hermes, tmp_path, 
         _forget_plugin_modules()
     assert after.ok, after.problems
     result, text = _type_skill(w, monkeypatch, 370)
-    assert SKILL_MARK not in text and "disabled for discord" in str(result).lower(), (result, text[:200])
+    assert SKILL_MARK not in text and "disabled" in str(result).lower(), (result, text[:200])
 
 
 def test_red_a_member_loads_a_skill_by_typing_its_name(hermes, tmp_path, monkeypatch):
@@ -501,3 +511,105 @@ def test_red_a_member_loads_a_skill_by_typing_its_name(hermes, tmp_path, monkeyp
     assert w.runner._check_slash_access(event.source, SKILL) is not None       # it would be refused if asked
     _result, text = _type_skill(w, monkeypatch, 372)
     assert SKILL_MARK in text
+
+
+# ── B2/B8/B9: Hermes' essential skill, bundles and a command mid-run, without the plugin ────────────────
+
+ESSENTIAL = "hermes-agent"
+BUNDLE_MARK = "MEMBER-BUNDLE-NOTE-4720"
+
+
+def _essential_skill(w, hermes) -> str:
+    """Hermes' own ``hermes-agent`` skill in the member profile (as ``hermes profile create`` seeds the bundled
+    skills); returns a line of its body that only a loaded skill puts into the turn."""
+    import shutil
+
+    source = hermes.src / "skills" / "autonomous-ai-agents" / ESSENTIAL
+    shutil.copytree(source, w.root / "profiles" / "members" / "skills" / "autonomous-ai-agents" / ESSENTIAL)
+    body = (source / "SKILL.md").read_text(encoding="utf-8").split("---", 2)[-1]
+    return next(line.strip() for line in body.splitlines() if len(line.strip()) > 60 and "`" not in line)
+
+
+def _bundle(w) -> None:
+    folder = w.root / "profiles" / "members" / "skill-bundles"
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "helpme.yaml").write_text(f"name: helpme\ndescription: A bundle.\nskills: [{SKILL}, {ESSENTIAL}]\n"
+                                        f"instruction: {BUNDLE_MARK}\n", encoding="utf-8")
+
+
+def _only_the_discord_list(w) -> None:
+    """The plugin's skills.disabled taken out again, its Discord list kept (what 4.1.0 before H1 wrote)."""
+    def change(doc):
+        doc["skills"].pop("disabled", None)
+    _edit_member_config(w, change)
+
+
+@pytest.mark.parametrize("text, busy", [(f"/{ESSENTIAL} help", False), (f"@image:x\n/{ESSENTIAL} help", False),
+                                        (f"/{SKILL} /{ESSENTIAL} go", False), (f"/{ESSENTIAL} help", True),
+                                        (f"/{SKILL} tell me", True)])
+def test_no_skill_of_the_prepared_profile_reaches_a_members_turn_not_even_hermes_essential_one(
+        hermes, tmp_path, monkeypatch, text, busy):
+    """Without the plugin: the profile's ``skills.disabled`` holds every skill, and Hermes' loader then refuses
+    each of them, its essential skill included, on the idle dispatch, behind a Desktop attachment line, stacked,
+    and for a command that arrives while the session runs a turn."""
+    _test_home(tmp_path, monkeypatch)
+    w = build_world(hermes, tmp_path, monkeypatch)
+    _member_skill(w)
+    line = _essential_skill(w, hermes)
+    _apply_again(w, monkeypatch)
+    result, turn = _type_skill(w, monkeypatch, 380, text, busy=busy)
+    assert SKILL_MARK not in turn and line not in turn, (result, turn[:300])
+
+
+def test_red_with_only_the_discord_list_a_member_loads_hermes_essential_skill(hermes, tmp_path, monkeypatch):
+    _test_home(tmp_path, monkeypatch)
+    w = build_world(hermes, tmp_path, monkeypatch)
+    line = _essential_skill(w, hermes)
+    _apply_again(w, monkeypatch)
+    _only_the_discord_list(w)
+    _result, turn = _type_skill(w, monkeypatch, 381, f"/{ESSENTIAL} help")
+    assert line in turn
+
+
+def test_red_with_only_the_discord_list_a_member_loads_hermes_essential_skill_mid_run(hermes, tmp_path,
+                                                                                       monkeypatch):
+    _test_home(tmp_path, monkeypatch)
+    w = build_world(hermes, tmp_path, monkeypatch)
+    line = _essential_skill(w, hermes)
+    _apply_again(w, monkeypatch)
+    _only_the_discord_list(w)
+    _result, turn = _type_skill(w, monkeypatch, 382, f"/{ESSENTIAL} help", busy=True)
+    assert line in turn
+
+
+def test_a_bundle_in_the_member_home_is_reported_and_loads_no_skill(hermes, tmp_path, monkeypatch):
+    """A bundle the operator left in the member home: the check reports the folder, and even so no skill of the
+    prepared profile reaches the turn through it (the bundle's own instruction is the operator's text)."""
+    _test_home(tmp_path, monkeypatch)
+    w = build_world(hermes, tmp_path, monkeypatch)
+    _member_skill(w)
+    line = _essential_skill(w, hermes)
+    _apply_again(w, monkeypatch)
+    _bundle(w)
+    from dsp.managed import restricted
+
+    try:
+        result = restricted.check("members", w.root)
+    finally:
+        _forget_plugin_modules()
+    assert any("holds skill bundles" in p for p in result.problems), result.problems
+    for mid, busy in ((383, False), (384, True)):
+        _result, turn = _type_skill(w, monkeypatch, mid, "/helpme now", busy=busy)
+        assert SKILL_MARK not in turn and line not in turn, turn[:300]
+
+
+def test_red_without_skills_disabled_a_bundle_loads_the_profiles_skills(hermes, tmp_path, monkeypatch):
+    _test_home(tmp_path, monkeypatch)
+    w = build_world(hermes, tmp_path, monkeypatch)
+    _member_skill(w)
+    line = _essential_skill(w, hermes)
+    _apply_again(w, monkeypatch)
+    _only_the_discord_list(w)
+    _bundle(w)
+    _result, turn = _type_skill(w, monkeypatch, 385, "/helpme now")
+    assert line in turn and BUNDLE_MARK in turn
