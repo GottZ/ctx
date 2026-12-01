@@ -1056,7 +1056,7 @@ function createPolicyUI(deps) {
     const nameOf = useUserNames(props.bot, c.by ? [c.by] : [])
     const via = viaText(c.via)
     const text = '⚠ Not saved: ' + whoText({ by: c.by, label: c.label }, nameOf) + ' changed ' +
-      (props.subject || "this server's settings") + ' ' + (c.at != null ? relTime(c.at) : 'recently') +
+      (props.subject || c.subject || "this server's settings") + ' ' + (c.at != null ? relTime(c.at) : 'recently') +
       (via ? ' (' + via + ')' : '') + ', after you opened this page.'
     return h('div', { role: 'alert', style: S.banner },
       h('span', null, text + ' '),
@@ -1820,8 +1820,12 @@ function createPolicyUI(deps) {
         return true
       }
       if (r.status === 409) {
-        setStatus('✕ Not saved: ' + r.message)
-        if (props.onConflict) props.onConflict()
+        // the page's conflict notice, as for a section: its Reload drops the page's unsaved edits, the operator's choice
+        const subject = field === 'general' ? 'the bot-wide members’ profile' : 'this server’s profiles'
+        setStatus('✕ Not saved: ' + subject + ' changed elsewhere; see the notice at the top.')
+        if (props.onConflict) {
+          props.onConflict(Object.assign({}, r.conflict || {}, field === 'general' ? { subject: subject } : {}))
+        }
       } else {
         const errs = {}
         errs[field] = r.message
@@ -2220,7 +2224,8 @@ function createPolicyUI(deps) {
     return h('div', { style: { display: 'grid', gap: '12px' } }, top,
       h(PolicyPanel, { key: 'policy', detail: base, schema: schema, directory: directory, act: act }),
       base.configured === false ? null : h(ProfileChooser, { key: 'profiles', bot: bot, guild: guild, detail: base,
-        readOnly: readOnly, act: act, onSaved: function (next) { if (next) setBase(next) }, onConflict: reloadAll }),
+        readOnly: readOnly, act: act, onSaved: function (next) { if (next) setBase(next) },
+        onConflict: function (c) { setConflict(c || {}) } }),
       h(SettingsTransfer, { key: 'transfer', detail: base, ctx: ctx }),
       body)
   }

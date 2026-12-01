@@ -74,6 +74,54 @@ test('a 409 shows who changed what and keeps the unsaved edits until Reload', as
   assert.ok(byText(container, 'span', '● active · rev 9'))
 })
 
+async function chooseProfile(container, id, name) {
+  const input = $(container, '#' + id)
+  await focus(input)
+  await click(input)
+  await type(input, name)
+  await keydown(input, 'ArrowDown')
+  await keydown(input, 'Enter')
+}
+
+test('a 409 on a profile choice shows the conflict notice and keeps the page’s unsaved edits until Reload', async () => {
+  let current = guildDetail()
+  const r = routes({
+    [`GET ${GUILD_PATH}`]: () => current,
+    [`PUT ${GUILD_PATH}/profiles`]: httpError(409, {
+      error: { code: 'conflict', message: 'Not saved: @alice changed this server\'s settings after you opened this page.' },
+      current_rev: 9, updated_by: ALICE, updated_by_label: `Discord user ${ALICE}`, updated_at: iso(NOW - 12000),
+      updated_via: 'discord'
+    })
+  })
+  const { container, api } = await mount('Servers', { routes: r, storage: picked() })
+  await addRole(container, 'Moder')                                  // an unsaved edit of another section
+  await chooseProfile(container, 'dsp-pf-members', 'members2')
+  assert.equal(api.find('PUT', `${GUILD_PATH}/profiles`).length, 1)
+  const banner = byText(container, '[role="alert"]', /Not saved/)
+  assert.ok(banner, 'conflict banner')
+  assert.equal(text(banner), '⚠ Not saved: @alice changed this server\'s settings 12 seconds ago (Discord), after you opened ' +
+    'this page. Reload — your unsaved edits stay in the form until you reload.')
+  assert.ok(button(container, 'Remove @Moderators'), 'the edit is still in the form')
+  assert.match(text(document.getElementById('dsp-pf-status')), /^✕ Not saved: this server’s profiles changed elsewhere/)
+  current = guildDetail({ rev: 9, settings: { rev: 9 } })
+  await click(button(banner, 'Reload'))
+  assert.equal(byText(container, '[role="alert"]', /Not saved/), null)
+  assert.equal(button(container, 'Remove @Moderators'), null, 'Reload drops the unsaved edits')
+})
+
+test('a 409 on the bot-wide members’ profile names it in the conflict notice and keeps the unsaved edits', async () => {
+  const r = routes({ [`PUT /v1/bots/${BOT}/general-profile`]: httpError(409, { error: { code: 'conflict',
+    message: 'Not saved: the bot-wide members\' profile was changed elsewhere after this page loaded it. Reload to see it.' },
+  current: 'members2' }) })
+  const { container } = await mount('Servers', { routes: r, storage: picked() })
+  await addRole(container, 'Moder')
+  await chooseProfile(container, 'dsp-pf-general', 'fresh')
+  const banner = byText(container, '[role="alert"]', /Not saved/)
+  assert.ok(banner, 'conflict banner')
+  assert.match(text(banner), /^⚠ Not saved: someone changed the bot-wide members’ profile recently, after you opened this page\./)
+  assert.ok(button(container, 'Remove @Moderators'), 'the edit is still in the form')
+})
+
 test('a 422 is shown at its field (aria-describedby) and in a summary', async () => {
   const r = routes({
     [`PATCH ${GUILD_PATH}`]: httpError(422, { error: { code: 'invalid', field: 'identity.bot_name',
