@@ -933,3 +933,108 @@ def test_red_without_credits_notices_off_members_get_the_operators_account_figur
     _edit_member_config(w, lambda doc: doc.get("display", {}).pop("credits_notices", None))
     notices = _credits_notices(w, monkeypatch, 411)
     assert notices and any("$" in n for n in notices), notices
+
+
+# ── choosing a profile: the dry run and the real preparation agree ─────────────────────────────────
+
+WIDE_DEFAULT = ("hooks:\n  pre_llm_call:\n  - command: 'echo hi'\n"
+                "mcp_servers:\n  files:\n    command: npx\n"
+                "agent:\n  max_turns: 50\n")
+
+
+def _choice_bundle(home: Path, tmp_path: Path, monkeypatch) -> None:
+    (home / "skill-bundles").mkdir(exist_ok=True)
+    (home / "skill-bundles" / "helpme.yaml").write_text("name: helpme\nskills: [hermes-agent]\ninstruction: help\n",
+                                                        encoding="utf-8")
+
+
+def _choice_gateway_json(home: Path, tmp_path: Path, monkeypatch) -> None:
+    (home / "gateway.json").write_text('{"platforms": {"telegram": {"enabled": true}}}', encoding="utf-8")
+
+
+def _choice_locked_env(home: Path, tmp_path: Path, monkeypatch) -> None:
+    with (home / ".env").open("a", encoding="utf-8") as fh:
+        fh.write("\nGATEWAY_PROXY_URL=http://elsewhere.invalid:8642\n")
+
+
+def _choice_allowed_env(home: Path, tmp_path: Path, monkeypatch) -> None:
+    with (home / ".env").open("a", encoding="utf-8") as fh:
+        fh.write("\nMY_PROVIDER_REGION=zq-region-7\n")
+
+
+def _choice_unallowed_env(home: Path, tmp_path: Path, monkeypatch) -> None:
+    with (home / ".env").open("a", encoding="utf-8") as fh:
+        fh.write("\nMY_OTHER_SETTING=zq-7\n")
+
+
+def _choice_overlay(home: Path, tmp_path: Path, monkeypatch) -> None:
+    _managed(tmp_path, monkeypatch, config="terminal:\n  cwd: /\n")
+
+
+# (state, extra default config, clone the default profile, change to the new profile's home, eligible)
+CHOICE_STATES = {
+    "fresh": ("", False, None, True),
+    "clone of a wide default profile": (WIDE_DEFAULT, True, None, False),
+    "with a skill bundle": ("", False, _choice_bundle, False),
+    "with a gateway.json that enables a platform": ("", False, _choice_gateway_json, False),
+    "with a locked .env name": ("", False, _choice_locked_env, False),
+    "with a .env name the operator allows": ("", False, _choice_allowed_env, True),
+    "with a .env name nobody allows": ("", False, _choice_unallowed_env, False),
+    "under a managed overlay that moves terminal.cwd": ("", False, _choice_overlay, False),
+}
+OPERATOR_SETTINGS = (f"plugins:\n  entries:\n    ctx_discord_policy:\n      settings:\n        operators: ['{OP}']\n"
+                     "        member_profile_keys: 'env:MY_PROVIDER_REGION'\n")
+
+
+@pytest.mark.parametrize("state", sorted(CHOICE_STATES))
+def test_a_profile_offered_for_members_passes_once_prepared_and_one_refused_still_fails(hermes, tmp_path, monkeypatch,
+                                                                                         state):
+    """What ``/policy``, the settings page and every setter offer (``manage.eligible_profiles``: the check as the
+    profile would be once prepared, in memory) is what the check says after the plugin really prepared it: for a
+    profile Hermes creates, a clone of a wide default profile, and a new profile with a skill bundle, a gateway.json
+    that enables a platform, a locked .env name, a .env name the operator allows or nobody allows, and under a
+    managed overlay. A profile the configuration manager refuses is prepared with the plugin's own writer (the
+    wish, the file, the working directory) to show it still fails."""
+    extra, clone, change, eligible = CHOICE_STATES[state]
+    _test_home(tmp_path, monkeypatch)
+    root = _root(tmp_path, monkeypatch, OPERATOR_CONFIG + extra + OPERATOR_SETTINGS)
+    (root / ".env").write_text("OPENROUTER_API_KEY=k1\n", encoding="utf-8")
+    _provision("cand", **({"clone_from": "default", "clone_config": True} if clone else {}))
+    home = root / "profiles" / "cand"
+    if change is not None:
+        change(home, tmp_path, monkeypatch)
+    from dsp import config as plugin_config, hermes_api, manage
+    from dsp.capabilities import Capabilities
+    from dsp.managed import workspace
+    from dsp.managed.apply import Refused, apply
+    from dsp.managed.desired import Desired, Server, member_wish
+    from dsp.managed.liveness import GatewayStart
+    from dsp.managed.reconcile import reconcile
+
+    try:
+        offered = "cand" in manage.eligible_profiles(root).eligible
+        dry = manage.check_member_profile("cand", root, prepared=True)
+        desired = Desired(operators=(OP,), general_profile="cand", caps=Capabilities(),
+                          servers=(Server(GUILD, "active", "cand", member_roles=(GUILD,)),),
+                          unlocked=plugin_config.member_profile_keys(root))
+        served = ("default", "cand")
+        try:
+            apply(desired, root=root, start=GatewayStart(1, time.time() - 60, served))
+            report = apply(desired, root=root, start=GatewayStart(2, time.time() + 60, served))
+            admitted = report.admitted == [GUILD]
+        except Refused:
+            admitted = False
+            doc = hermes_api.read_config_raw(home)
+            reconcile(doc, {"lists": {}, "scalars": {}}, member_wish("cand", home, hermes_api.skill_names(home) or ()))
+            hermes_api.write_config_raw(home, doc)
+            if workspace.inspect(home)[0] == workspace.MISSING:
+                workspace.create(home)
+        real = manage.check_member_profile("cand", root)
+    finally:
+        _forget_plugin_modules()
+    hermes.write_report(f"choice-{state.replace(' ', '-')}", {"offered": offered, "dry": list(dry.problems),
+                                                              "real": list(real.problems), "admitted": admitted})
+    assert offered is dry.ok is real.ok is admitted is eligible, (dry.problems, real.problems)
+    if not eligible:
+        assert set(dry.problems) <= set(real.problems) | {p for p in dry.problems if "working directory" in p}, (
+            dry.problems, real.problems)
