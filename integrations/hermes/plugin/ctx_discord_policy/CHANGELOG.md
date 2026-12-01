@@ -105,8 +105,9 @@ that pass. See the README, "The member-profile check", "Without the plugin" and 
   now also count the profiles the plugin's routes in force lead to and, until the restart, the former targets of
   routes it replaced (recorded in `managed.json`); such a profile still has to pass its check. A choice made in
   `/policy`, on the CLI or on the settings page reaches running members the same way, in `pre_gateway_dispatch`
-  and in `pre_llm_call`. While such a former profile fails its check, an Apply keeps the server's members out of
-  Hermes' allowlist until the gateway restarts, as it does when the profile chosen now fails.
+  and in `pre_llm_call`. While such a former profile fails its check, each Apply keeps the server's members out of
+  Hermes' allowlist, as it does when the profile chosen now fails; that ends when the gateway restarts or when a
+  later Apply finds the former profile passing, and the other conditions for letting members in still apply.
 
 ### Upgrading from 4.0.0
 

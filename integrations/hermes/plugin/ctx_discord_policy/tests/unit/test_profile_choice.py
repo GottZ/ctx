@@ -384,6 +384,23 @@ def test_members_stay_let_in_across_a_profile_switch_while_both_profiles_pass(wo
     assert GUILD in report.admitted and ROLE in _roles(world), report.pending
 
 
+def test_a_former_profile_that_passes_again_no_longer_keeps_the_server_out(world):
+    """Every apply checks the former profile again: once it passes, that reason is gone, and the other conditions
+    decide (here the server's own route, unchanged and in force, so its members are let in before the restart)."""
+    admitted(world)
+    _choose_route(world, "server", "members2")
+    manage.reconcile(BOT, root=world.root)
+    world.restart()
+    assert GUILD in manage.reconcile(BOT, root=world.root).admitted
+    _choose_route(world, "catch-all", "members2")
+    before = world.read("members")
+    _widen(world, "members")
+    assert GUILD not in manage.reconcile(BOT, root=world.root).admitted and ROLE not in _roles(world)
+    world.write("members", before)
+    report = manage.reconcile(BOT, root=world.root)
+    assert GUILD in report.admitted and ROLE in _roles(world), report.pending
+
+
 def _rewrite_routes_to_the_same_profile(world, monkeypatch):
     """Hermes learns ``history_backfill`` on a route: the next apply writes the members' routes anew with
     ``history_backfill: false``, to the profile they already lead to; the running gateway keeps the routes it read."""

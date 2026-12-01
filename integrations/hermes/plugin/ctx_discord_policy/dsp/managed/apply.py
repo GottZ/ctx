@@ -11,8 +11,8 @@ Order of one :func:`apply`:
    the servers whose members route is in force (:mod:`.liveness`) and whose member profile passes
    :mod:`.restricted`, as does the general member profile (the catch-all route's target) and every profile the
    running gateway still routes their members to until it restarts (a former target of either route,
-   :func:`.liveness.routed_profiles`). A server whose route is new, or whose former profile fails, waits for a
-   gateway restart ("pending").
+   :func:`.liveness.routed_profiles`). A server whose route is new waits for a gateway restart ("pending"); one
+   whose former profile fails stays out while it fails (until the restart, or a later run that finds it passing).
 
 A member or operators' profile that cannot be prepared (its file unreadable, a value the plugin cannot write
 around, such as ``approvals: off``, or a member profile's working directory that cannot be created) is not
@@ -358,8 +358,9 @@ def apply(desired: Desired, *, root: Optional[Path] = None, dry_run: bool = Fals
                                + "; ".join(general_check.problems))
             # Hermes reads routes when the gateway starts: until it restarts, it routes the server's members (and
             # everyone the catch-all route takes) to the profiles those routes named then, whatever the store names
-            # now. Each must pass, as the profiles named now must; one that fails keeps the server out until the
-            # restart, also a server let in before (the gateway's start then decides, as for a new route).
+            # now. Each must pass, as the profiles named now must, on every run; one that fails keeps the server out
+            # while it fails (until the restart, or a later run that finds it passing), also a server let in before,
+            # whose route's start time then decides again, as for a new route.
             running = routed_profiles(led, start, routes={members_route_name(server.guild_id), route_name("catch-all")},
                                       follows_config=desired.caps.routes_follow_config, now=now)
             for former in sorted(running - {server.member_profile, general}):

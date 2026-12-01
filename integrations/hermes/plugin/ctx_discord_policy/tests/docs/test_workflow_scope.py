@@ -151,6 +151,20 @@ def test_the_per_server_limit_holds_only_for_a_member_profile_that_is_not_the_ge
     assert "per server" not in manifest.replace("a member role per server", ""), manifest
 
 
+def test_a_failing_former_profile_keeps_members_out_only_while_it_fails():
+    """An Apply checks the profiles the running gateway still routes members to on every run
+    (``dsp/managed/apply.py``): a former profile that fails keeps the server's members out while it fails, until the
+    gateway restarts or a later Apply finds it passing, and the other conditions for letting members in still apply.
+    The README and the changelog say so, and promise no admission before the restart."""
+    readme = " ".join(_readme().split())
+    changelog = " ".join((ROOT / "CHANGELOG.md").read_text(encoding="utf-8").split())
+    for name, text in (("README", readme), ("CHANGELOG", changelog)):
+        assert "keeps the server's members out of Hermes' allowlist until the restart)" not in text, name
+        assert "allowlist until the gateway restarts, as it does" not in text, name
+        assert "or when a later Apply finds the former profile passing" in text, name
+        assert "the other conditions for letting members in" in text, name
+
+
 def test_the_readme_claims_for_the_history_backfill_only_what_it_keeps_out():
     """``history_backfill: false`` keeps the channel history out of members' turns, not the message a member replies
     to and its text attachments (``tests/contract/test_member_profile.py``); a reply to Hermes' expansion marks is
