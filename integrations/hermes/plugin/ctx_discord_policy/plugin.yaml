@@ -12,7 +12,7 @@ provides_hooks: [pre_llm_call, pre_tool_call, transform_llm_output, pre_gateway_
 provides_tools: [policy_channel_history]
 # Plugin settings (plugins.entries.ctx_discord_policy.settings.<key>) of the profile that runs the bot. Hermes Desktop
 # renders this as the form under Settings -> Plugins -> ctx_discord_policy; the plugin's own pages hang under the
-# same entry. operators declares no type on purpose: Hermes' form edits a `list` as JSON, a field
+# same entry. operators and member_profile_keys declare no type on purpose: Hermes' form edits a `list` as JSON, a field
 # without a type is a one-line text field, and Hermes does not type-check its stored value, so a YAML list written
 # earlier stays valid. The plugin reads both forms (dsp/config.py list_entries). The form has no multi-line text field.
 config_schema:
@@ -20,6 +20,10 @@ config_schema:
     default: ""
     label: Discord users who may use the bot's tools (operators)
     description: "Discord user IDs, separated by commas, e.g. 123456789012345678, 234567890123456789 (spaces around an ID don't matter; a list written in YAML or as [\"…\"] keeps working, an entry that is no user ID counts for nobody). The plugin routes their messages to your profiles and makes them the only Discord admins of commands and of approval and question cards (a card can also be answered by the person whose message started the turn); only they can activate a server from Discord. Nothing in Discord can add an operator. /policy and the settings page follow a change at once; Hermes' routes and admin lists follow it only after an operator applies it (/policy → Apply configuration, or hermes ctx-discord-policy apply) and the gateway restarts, so a removed operator keeps their route and admin commands until then. Empty = no server's members are let in."
+  member_profile_keys:
+    default: ""
+    label: Additional settings a member profile may carry
+    description: "Key paths of a member profile's config.yaml, separated by commas, e.g. cron, display.runtime_footer (a path covers what is below it), and env:<NAME> for a name in the profile's .env, e.g. env:MY_PROVIDER_REGION. A member profile passes its check only with the settings the plugin knows to be harmless and the ones listed here; a locked setting (hooks, secret managers, a proxy to another Hermes, a bot of its own, provider commands, ...) or one the plugin sets cannot be allowed, and such an entry counts for nothing (hermes ctx-discord-policy status names it). Member profiles are checked with a changed list from their next check on; members of a server that is not let in yet are let in by an operator's apply (/policy → Apply configuration, or hermes ctx-discord-policy apply). Empty = only the plugin's own list."
   frame_prompt:
     type: str
     default: ""

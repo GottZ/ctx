@@ -47,6 +47,9 @@ class Desired:
     # Servers the store knows that get no routes (deactivated, or without a member profile), with their member
     # role: while Hermes' allowlist holds that role by an entry the plugin cannot take out, their routes stay.
     dormant: tuple[Server, ...] = ()
+    # The operator's member_profile_keys in effect (dsp.config.member_profile_keys): what the member-profile check
+    # additionally lets through (allowed.findings, allowed.env_findings).
+    unlocked: tuple[str, ...] = ()
 
     @property
     def configured(self) -> bool:

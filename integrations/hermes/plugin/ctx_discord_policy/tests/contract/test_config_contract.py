@@ -125,6 +125,19 @@ def test_hermes_form_edits_the_list_settings_as_text(homes):
     assert fields["operators"]["type"] == "string"
     assert "locked_profiles" not in fields and "bot_messages" not in fields     # gone in 4.0
     assert fields["frame_prompt"]["type"] == "string"        # Hermes' form has no multi-line text field
+    assert fields["member_profile_keys"]["type"] == "string"
+
+
+def test_the_additional_member_profile_keys_go_through_hermes_form_and_count_where_they_may(homes):
+    """What Hermes' own settings form saves for ``member_profile_keys`` (text) is what the plugin reads; a
+    locked entry counts for nothing."""
+    config = plugin_config
+    _hermes_save(homes.root, {"member_profile_keys": "curator, hooks , env:MY_PROVIDER_REGION,"})
+    keys = config.member_profile_key_list(homes.root)
+    assert keys.entries == ("curator", "env:MY_PROVIDER_REGION") and keys.readable
+    assert [entry for entry, _why in keys.ignored] == ["hooks"]
+    _hermes_save(homes.root, {"member_profile_keys": ""})
+    assert config.member_profile_keys(homes.root) == ()
 
 
 def test_an_existing_yaml_list_survives_the_form_unchanged_and_edited(homes):

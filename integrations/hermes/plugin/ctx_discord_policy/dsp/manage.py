@@ -18,8 +18,10 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from . import capabilities, config, hermes_api
+from .managed import restricted
 from .managed.apply import Refused, Report, apply, configuration_lock, release_profiles
 from .managed.desired import Desired, Server
+from .managed.restricted import ProfileCheck
 from .store import ops
 from .store.file import OK, PolicyStore, Snapshot, StoreError, _write_atomic
 from .store.schema import GENERAL_PROFILE_KEY, PURGED_KEY, guild_defaults, validate_document
@@ -82,6 +84,7 @@ def plan_for(snapshot: Snapshot, bot_id: str, *, root: Optional[Path] = None,
     bot = (snapshot.data.get("bots") or {}).get(str(bot_id)) or {}
     general = bot.get(GENERAL_PROFILE_KEY)
     operators = tuple(sorted(config.operators(root or hermes_api.default_root())))
+    unlocked = config.member_profile_keys(root or hermes_api.default_root())
     servers, skipped, dormant = [], {}, []
     for guild_id, guild in sorted((bot.get("guilds") or {}).items()):
         state = guild.get("state")
@@ -111,7 +114,19 @@ def plan_for(snapshot: Snapshot, bot_id: str, *, root: Optional[Path] = None,
         dormant += [server for server in servers if server.member_roles]
         servers = []
     return Plan(Desired(operators=operators, general_profile=general, servers=tuple(servers),
-                        caps=caps or capabilities.probe(), dormant=tuple(dormant)), skipped)
+                        caps=caps or capabilities.probe(), dormant=tuple(dormant), unlocked=unlocked), skipped)
+
+
+# ── the member-profile check ─────────────────────────────────────────────────────────────────────────
+
+def check_member_profile(name: str, root: Optional[Path] = None, *, prepared: bool = False) -> ProfileCheck:
+    """The one door to the member-profile check (:func:`dsp.managed.restricted.check`) for every reader outside
+    the configuration manager: the runtime hook, the CLI, ``/policy`` and the settings page. It takes the
+    operator's ``member_profile_keys`` from the default profile's settings, as :func:`plan_for` does for a run of
+    the configuration manager, so no caller can check a profile without them. ``prepared``: as the profile would
+    be once the plugin has prepared it (whether it can be chosen as a member profile at all)."""
+    base = root or hermes_api.default_root()
+    return restricted.check(name, base, unlocked=config.member_profile_keys(base), prepared=prepared)
 
 
 def reconcile(bot_id: str, *, root: Optional[Path] = None, dry_run: bool = False, **kwargs: Any) -> Report:

@@ -284,6 +284,24 @@ def default_discord_keys() -> frozenset[str]:
     return frozenset(section) if isinstance(section, dict) else frozenset()
 
 
+def default_config_paths() -> Optional[list[str]]:
+    """The keys of Hermes' ``DEFAULT_CONFIG`` (``hermes_cli.config``, on the published plugin API) as dotted paths:
+    every top-level key and, below a mapping, its keys; None when Hermes cannot be asked. Suggestions of the
+    settings page for ``member_profile_keys``."""
+    try:
+        from hermes_cli.config import DEFAULT_CONFIG
+    except ImportError:
+        return None
+    if not isinstance(DEFAULT_CONFIG, dict):
+        return None
+    out: list[str] = []
+    for key, value in DEFAULT_CONFIG.items():
+        out.append(str(key))
+        if isinstance(value, dict):
+            out += [f"{key}.{sub}" for sub in value]
+    return out
+
+
 def hermes_available() -> bool:
     """Whether this process runs with Hermes importable (the gateway, the CLI, the contract suite), as opposed to
     the plugin's own unit tests. A check that cannot ask Hermes fails closed only where Hermes is there to ask."""

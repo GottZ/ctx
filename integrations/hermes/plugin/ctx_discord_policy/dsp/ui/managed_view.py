@@ -18,7 +18,6 @@ from .. import hermes_api, manage
 from ..managed.apply import Refused, Report
 from ..managed.ledger import LedgerError
 from ..managed.restricted import ProfileCheck
-from ..managed.restricted import check as check_profile
 from ..store.file import StoreError
 from ..store.schema import GENERAL_PROFILE_KEY, SchemaError
 
@@ -121,7 +120,7 @@ def profiles(root: Path) -> list[str]:
 def member_choices(root: Path) -> list[tuple[str, ProfileCheck]]:
     """Every profile other than ``default`` with its member-profile check as the profile is now (before the
     configuration manager prepares it)."""
-    return [(name, check_profile(name, root)) for name in profiles(root)]
+    return [(name, manage.check_member_profile(name, root)) for name in profiles(root)]
 
 
 def check_line(result: Optional[ProfileCheck], limit: int = 100) -> str:

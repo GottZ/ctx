@@ -24,6 +24,15 @@ KEYS: dict[str, dict[str, Any]] = {
                           "activate servers and admit members. Settable here or on the host, never from Discord. "
                           "Routes and admin lists follow a change once an operator applies it (/policy → Apply "
                           "configuration, or `hermes ctx-discord-policy apply`) and the gateway restarts."},
+    "member_profile_keys": {"label": "Additional settings a member profile may carry", "kind": "key_list",
+                            "max_items": 100,
+                            "help": "Key paths of a member profile's config.yaml (a path covers what is below it) "
+                                    "and env:<NAME> for a name in its .env that the plugin's list does not classify. "
+                                    "A member profile passes its check only with keys the plugin knows to be "
+                                    "harmless and the ones listed here; a locked setting (hooks, secrets, a proxy, a "
+                                    "bot of its own, ...) or one the plugin sets cannot be allowed. Member profiles "
+                                    "are checked with the new list from the next check on; members of a server that "
+                                    "is not let in yet are let in by an operator's apply."},
     "operator_label": {"label": "Operator label", "kind": "text", "max_length": 100,
                        "help": "How public texts refer to the operator ({operator_label})."},
     "guild_prompt_max_chars": {"label": "Guidance limit", "kind": "int", "min": 0, "max": HARD_PROMPT_LIMIT,
@@ -94,6 +103,8 @@ def normalise(raw: Mapping[str, Any]) -> dict[str, Any]:
         value = raw.get(key, default)
         if key == "operators":
             out[key] = config.operator_ids(None, value)     # the policy's own reading, every form
+        elif key == "member_profile_keys":
+            out[key] = key_entries(value)                    # as written: the page shows what has no effect
         elif isinstance(default, bool):
             out[key] = value if isinstance(value, bool) else default
         elif isinstance(default, int):
@@ -103,6 +114,21 @@ def normalise(raw: Mapping[str, Any]) -> dict[str, Any]:
             out[key] = value if isinstance(value, str) else default
     out["member_search"] = member_search_of(raw)
     return out
+
+
+def key_entries(raw: Any) -> list[str]:
+    """Every entry of a raw ``member_profile_keys`` value as text, in order and each once (also the ones that allow
+    nothing: :func:`read` names those); none when the value cannot be read."""
+    try:
+        values, _ = config.list_entries(raw)
+    except config.UnreadableList:
+        return []
+    out: dict[str, None] = {}
+    for value in values:
+        text = value.strip() if isinstance(value, str) else str(value)
+        if text:
+            out[text] = None
+    return list(out)
 
 
 def member_search_of(raw: Any) -> str:
@@ -127,7 +153,9 @@ def read(backend: Any) -> dict[str, Any]:
                 "error": f"The Hermes configuration could not be read ({type(exc).__name__}). Nothing can be "
                          "saved here until config.yaml is fixed."}
     values = normalise(raw)
-    return {"values": values, "digest": digest(values), "readable": True, "error": None}
+    keys = config.key_list(None, raw.get("member_profile_keys"))
+    return {"values": values, "digest": digest(values), "readable": True, "error": None,
+            "ineffective": {"member_profile_keys": [{"entry": e, "why": w} for e, w in keys.ignored]}}
 
 
 def validate(values: Any) -> dict[str, Any]:
@@ -151,6 +179,15 @@ def validate(values: Any) -> dict[str, Any]:
             # Stored as the text form Hermes' own settings form edits (the manifest declares no type for it);
             # config.list_entries reads it back as these ids.
             clean[key] = ", ".join(ids)
+        elif key == "member_profile_keys":
+            if not isinstance(value, list) or len(value) > 100 or not all(isinstance(v, str) for v in value):
+                raise SettingsError(key, "Additional settings must be a list of at most 100 key paths or env:<NAME>.")
+            checked = config.split_keys([v.strip() for v in value if v.strip()])
+            if checked.ignored:
+                entry, why = checked.ignored[0]
+                raise SettingsError(key, f"{entry} cannot be allowed: {why}.")
+            # The text form Hermes' own settings form edits, like operators (the manifest declares no type).
+            clean[key] = ", ".join(checked.entries)
         elif key == "guild_prompt_max_chars":
             if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= HARD_PROMPT_LIMIT:
                 raise SettingsError(key, f"The guidance limit must be a whole number from 0 to {HARD_PROMPT_LIMIT}.")
@@ -214,4 +251,5 @@ def write(backend: Any, expected_digest: Optional[str], values: Any) -> dict[str
     backend.settings_changed(written)
     after = read(backend)
     return {"values": after["values"], "digest": after["digest"], "written": sorted(written),
-            "apply_needed": after["values"]["operators"] != current["values"]["operators"]}
+            "apply_needed": after["values"]["operators"] != current["values"]["operators"],
+            "ineffective": after.get("ineffective") or {}}

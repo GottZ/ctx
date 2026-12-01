@@ -16,7 +16,7 @@ from typing import Any, Optional
 
 from . import __version__, capabilities, config, hermes_api, manage
 from .managed import apply as apply_mod
-from .managed import effective, ledger, restricted
+from .managed import effective, ledger
 from .managed.liveness import gateway_start
 from .store import migrate, ops
 from .store.file import StoreError
@@ -110,6 +110,11 @@ def _status(args: argparse.Namespace) -> int:
         print(f"  written by plugin 3.x (schema {snapshot.migrated_from}): run `hermes ctx-discord-policy migrate`")
     ops_list, readable = config.operator_list(root)
     print(f"operators: {len(ops_list)}" + ("" if readable else " (the configuration cannot be read)"))
+    keys = config.member_profile_key_list(root)
+    print("additional settings member profiles may carry (member_profile_keys): "
+          + (", ".join(keys.entries) or "none") + ("" if keys.readable else " (the setting cannot be read)"))
+    for entry, why in keys.ignored:
+        print(f"  no effect: {entry}: {why}")
     caps = capabilities.probe()
     print("Hermes capabilities: " + ", ".join(f"{k}={'yes' if v else 'no'}" for k, v in caps.as_dict().items()))
     start = gateway_start(root)
@@ -146,7 +151,7 @@ def _status(args: argparse.Namespace) -> int:
 
 
 def _profile_check(args: argparse.Namespace) -> int:
-    result = restricted.check(args.name, _root())
+    result = manage.check_member_profile(args.name, _root())
     print(f"{args.name}: " + ("passes" if result.ok else "fails"))
     for problem in result.problems:
         print(f"  {problem}")

@@ -131,7 +131,7 @@ ROUTES = [("GET", "/meta"), ("GET", "/overview"), ("GET", "/schema"), ("GET", f"
           ("POST", f"/guilds/{BOT}/{GUILD}/guidance/restore"), ("POST", f"/guilds/{BOT}/{GUILD}/reset"),
           ("GET", f"/guilds/{BOT}/{GUILD}/export"), ("POST", f"/guilds/{BOT}/{GUILD}/import"), ("POST", "/preview"),
           ("GET", "/settings"), ("PUT", "/settings"), ("GET", "/audit"), ("GET", f"/directory/{BOT}/{GUILD}"),
-          ("GET", f"/members/{BOT}/{GUILD}"), ("GET", f"/users/{BOT}")]
+          ("GET", f"/members/{BOT}/{GUILD}"), ("GET", f"/users/{BOT}"), ("GET", "/member-profile-keys")]
 
 
 def test_the_route_list_is_the_page_s_route_list(dash):

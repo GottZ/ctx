@@ -204,7 +204,8 @@ def apply(desired: Desired, *, root: Optional[Path] = None, dry_run: bool = Fals
           start: Optional[GatewayStart] = None, now: Optional[Callable[[], float]] = None,
           check: Optional[Callable[[str], ProfileCheck]] = None, lock_held: bool = False) -> Report:
     """Bring Hermes' configuration to ``desired``. ``check`` overrides the member-profile check of a profile
-    that is not prepared in this run (tests); a prepared profile is checked as it will be written.
+    that is not prepared in this run (tests); a prepared profile is checked as it will be written. Every check
+    takes the operator's ``member_profile_keys`` from ``desired.unlocked``.
     ``lock_held``: the caller holds :func:`configuration_lock` (it read what ``desired`` comes from under it)."""
     root = Path(root) if root is not None else hermes_api.default_root()
     now = now or hermes_api.now
@@ -275,14 +276,15 @@ def apply(desired: Desired, *, root: Optional[Path] = None, dry_run: bool = Fals
                     record["created"] = sorted(set(record.get("created") or ()) | set(_to_create(home)))
                     changes.append(Change(profile, "workspace", "mkdir", after=workspace.path(home)))
                 prepared = hermes_api.to_plain(doc) if (path_exists or changes) else None
-                result = check_config(profile, prepared, home=home, platform_plugins=platform_plugins)
+                result = check_config(profile, prepared, home=home, platform_plugins=platform_plugins,
+                                      unlocked=desired.unlocked)
                 # The home's own findings (a bot token; Hermes' resolver, which reads the file as it is now)
                 # count once the file is prepared: before this run's write the resolver sees the old file, and
                 # a working directory this run creates is not there yet.
                 written = any(c.key != "workspace" for c in changes)
                 extra = home_problems(profile, home, pending=written, workspace_pending=profile in workspaces,
                                       config=prepared)
-                dotenv = env_check(home)
+                dotenv = env_check(home, unlocked=desired.unlocked)
                 checks[profile] = ProfileCheck(profile, result.problems + tuple(f.text for f in dotenv) + tuple(extra),
                                                result.findings + dotenv)
             if changes:
@@ -292,7 +294,7 @@ def apply(desired: Desired, *, root: Optional[Path] = None, dry_run: bool = Fals
 
         def check_of(name: str) -> ProfileCheck:
             if name not in checks:
-                checks[name] = check(name) if check else check_profile(name, root)
+                checks[name] = check(name) if check else check_profile(name, root, unlocked=desired.unlocked)
             return checks[name]
 
         # 2. admission: which servers' members may be let in now

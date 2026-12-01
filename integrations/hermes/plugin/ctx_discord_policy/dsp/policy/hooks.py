@@ -91,14 +91,13 @@ _CHECKS: dict[str, tuple[float, bool]] = {}
 
 
 def member_profile_ok(name: str, root: Any) -> bool:
-    """A member profile the policy names and whose check passes now (cached for a few seconds)."""
-    from ..managed import restricted
-
+    """A member profile the policy names and whose check passes now, with the operator's ``member_profile_keys``
+    (cached for a few seconds)."""
     now = time.monotonic()
     cached = _CHECKS.get(name)
     if cached is not None and now - cached[0] < CHECK_TTL:
         return cached[1]
-    ok = name in manage.member_profiles(root) and restricted.check(name, root).ok
+    ok = name in manage.member_profiles(root) and manage.check_member_profile(name, root).ok
     if not ok:
         logger.warning("ctx_discord_policy: member profile %r fails its check or is not named by the policy",
                        name)

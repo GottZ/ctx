@@ -33,7 +33,7 @@ from ..store import checks, ops, schema
 from ..store.file import ConflictError, PolicyStore, Snapshot, StoreError
 from ..store.schema import SchemaError, is_snowflake
 from ..turn import context as turn_context
-from . import catalog, directory, policy_view, settings_io, sources
+from . import catalog, directory, member_profiles, policy_view, settings_io, sources
 from .responses import WebResponse, error, ok, redact_paths
 
 logger = logging.getLogger("ctx_discord_policy")
@@ -717,7 +717,7 @@ ROUTES: list[tuple[str, re.Pattern, Callable[..., WebResponse]]] = [
     ("GET", re.compile(r"/settings"), get_settings),
     ("PUT", re.compile(r"/settings"), put_settings),
     ("GET", re.compile(r"/audit"), get_audit),
-] + [(m, re.compile(p), h) for m, p, h in sources.ROUTES]
+] + [(m, re.compile(p), h) for m, p, h in sources.ROUTES + member_profiles.ROUTES]
 
 # Every route that writes, and nothing else (a unit test pins the list).
 WRITE_ROUTES = frozenset((m, p.pattern) for m, p, _h in ROUTES if m != "GET")

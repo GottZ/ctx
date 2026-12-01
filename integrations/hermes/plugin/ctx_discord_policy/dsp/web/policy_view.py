@@ -2,7 +2,7 @@
 the member-profile check, and what an operator's ``apply`` would do now (a dry run, nothing written).
 
 All of it is read through the same functions the operator's tools use (``dsp.manage.reconcile(...,
-dry_run=True)``, ``dsp.managed.restricted.check``), so the page never shows its own idea of the protection.
+dry_run=True)``, ``dsp.manage.check_member_profile``), so the page never shows its own idea of the protection.
 """
 
 from __future__ import annotations
@@ -31,9 +31,9 @@ class Probe:
         return manage.reconcile(bot, root=root, dry_run=True)
 
     def check_profile(self, name: str, root: Path) -> Any:
-        from ..managed import restricted
+        from .. import manage
 
-        return restricted.check(name, root)
+        return manage.check_member_profile(name, root)
 
 
 def configuration(probe: Any, bot: str, root: Path) -> tuple[dict[str, Any], Any]:

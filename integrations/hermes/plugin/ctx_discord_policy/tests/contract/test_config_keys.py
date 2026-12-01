@@ -81,3 +81,26 @@ def test_hermes_speech_providers_are_the_allowlists():
 
     assert allowed.STT_PROVIDERS == frozenset(BUILTIN_STT_PROVIDERS) - {"local_command"}
     assert allowed.TTS_PROVIDERS == frozenset(BUILTIN_TTS_PROVIDERS)
+
+
+def test_the_settings_page_suggests_only_what_the_operator_may_allow(hermes, tmp_path):
+    """``member_profile_keys`` suggestions from the tested Hermes' own ``DEFAULT_CONFIG``: every one is a path the
+    allowlist does not classify (never locked, never set by the plugin, never a whole mixed block), and the
+    deliberately unclassified keys come with their reason."""
+    from hermes_cli.config import DEFAULT_CONFIG
+
+    from dsp.managed import allowed
+    from dsp.web import member_profiles
+
+    body = member_profiles.key_suggestions(tmp_path)
+    keys = {s["key"]: s for s in body["suggestions"]}
+    assert body["hermes"] is True and body["note"] is None
+    for key in keys:
+        assert allowed.unlock_problem(key) is None and allowed.classify(key) == allowed.UNCLASSIFIED, key
+    assert not {k for k in keys if "." not in k and _mixed(k)}, "a mixed block is offered key by key"
+    assert set(allowed.UNCLASSIFIED_KNOWN) <= set(keys)
+    assert all(keys[k]["why"] == allowed.UNCLASSIFIED_KNOWN[k] for k in allowed.UNCLASSIFIED_KNOWN)
+    offered_gateway = {k for k in keys if k.startswith("gateway.")}
+    assert offered_gateway and not offered_gateway & {"gateway.proxy_url", "gateway.strict", "gateway.platforms"}
+    assert {k for k in DEFAULT_CONFIG if allowed.classify(k) == allowed.UNCLASSIFIED and not _mixed(k)} <= set(keys)
+    assert {k for k in DEFAULT_CONFIG if allowed.classify(k) == allowed.UNCLASSIFIED and not _mixed(k)}
