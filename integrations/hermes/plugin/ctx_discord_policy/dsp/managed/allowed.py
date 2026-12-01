@@ -4,7 +4,8 @@ A member's turn runs with the routed profile's configuration (``gateway/run_turn
 in it either reaches that turn or does not. Each dotted key path is in one of four classes:
 
 * **required**: the plugin writes the value when it prepares the profile (``desired.member_wish``) and the
-  path must hold exactly that value;
+  path must hold exactly that value; a list the plugin writes entry by entry (``agent.disabled_toolsets``: every
+  toolset Hermes could give a member's Discord turn but the plugin's) must hold at least those entries;
 * **allowed**: may be there; some rules refuse particular values (``context.engine`` other than Hermes'
   compressor, a Codex app-server runtime, a provider command);
 * **locked**: never allowed, not even by the operator (``member_profile_keys``): it runs host commands, sends
@@ -53,10 +54,13 @@ def dotted(path: Iterable[str]) -> str:
 class Context:
     """What the rules need to know besides the file: the profile's working directory (``terminal.cwd``), the
     plugins that may be enabled (the plugin, Hermes' bundled platform adapters and the platform plugins Hermes
-    installed into the profile by default), Hermes' platform names."""
+    installed into the profile by default), Hermes' platform names, and the toolsets ``agent.disabled_toolsets``
+    must name (``restricted.toolsets_off``: every toolset Hermes could give a member's Discord turn but the
+    plugin's; empty without Hermes, None where Hermes cannot say)."""
     workspace: Optional[str] = None
     platform_plugins: frozenset[str] = frozenset()
     platforms: frozenset[str] = frozenset()
+    toolsets_off: Optional[frozenset[str]] = frozenset()
 
 
 # ── value tests ──────────────────────────────────────────────────────────────────────────────────────
@@ -258,7 +262,7 @@ RULES += _rules(ALLOWED, "custom_providers fallback_providers fallback_model",
 RULES += _rules(ALLOWED, _under("agent", "agent_cache api_max_retries auto_recovery_cycles bot_mode_protocol "
                                          "budget_warning_ratio build_wait_timeout clarify_timeout "
                                          "codex_request_compression "
-                                         "cron_drain_timeout daybreak disabled_toolsets empty_response_guard "
+                                         "cron_drain_timeout daybreak empty_response_guard "
                                          "environment_probe execution_guidance fast_auto_seconds "
                                          "gateway_auto_continue_freshness gateway_notify_interval "
                                          "gateway_startup_restore_drain_timeout gateway_startup_warmup_timeout "
@@ -271,7 +275,7 @@ RULES += _rules(ALLOWED, _under("agent", "agent_cache api_max_retries auto_recov
                                          "session_stall_timeout stall_guards stream_drain_timeout stream_max_lifetime "
                                          "task_completion_guidance text_verbosity tool_use_enforcement turn_liveness "
                                          "verify_guidance verify_on_stop prefill_messages_file"),
-                f"{_N}: timing, retries, prompt guidance, cost; disabled_toolsets only narrows",
+                f"{_N}: timing, retries, prompt guidance, cost",
                 "agent/agent_init.py:1105-1284; gateway/run_turn.py:425-430")
 RULES += _rules(ALLOWED, "agent.system_prompt", "the operator's text for the member's system prompt",
                 "gateway/run_config_loaders.py:183-191,307-326")
@@ -483,9 +487,13 @@ class Required:
     why: str
     where: str = ""
     as_set: bool = False
+    # A YAML list that holds at least these names: the plugin writes its entries one by one (``member_wish``), and
+    # an entry the operator adds only narrows further. Not among :func:`required_values` (single values).
+    at_least: bool = False
 
 
 WORKSPACE = object()       # the profile's workspace path (Context.workspace)
+TOOLSETS_OFF = object()    # every toolset Hermes could give a member's Discord turn but the plugin's (Context)
 
 REQUIRED_VALUES: dict[Path_, Required] = {
     ("platform_toolsets", "discord"): Required(
@@ -507,13 +515,20 @@ REQUIRED_VALUES: dict[Path_, Required] = {
         False, "notices about the provider account of the profile (with a Nous provider: credits used, the cap, a "
         "spent grant, depletion) stay out of members' chats",
         "agent/rate_limit_credits.py:_credits_notices_enabled; gateway/run_turn_runner.py:_notice_callback_sync"),
+    ("agent", "disabled_toolsets"): Required(
+        TOOLSETS_OFF, "members' turns get no toolset but the plugin's: Hermes reads the Discord list as complete only "
+        "while it names a toolset registered in the process, and turns toolsets on beside it by itself (x_search "
+        "with xAI credentials, plugin toolsets, newly shipped ones); it takes this list off last, on every path",
+        "hermes_cli/tools_config.py:_get_platform_tools; gateway/run_turn.py:_resolve_turn_toolsets; "
+        "model_tools.py:_select_tool_names", as_set=True, at_least=True),
 }
 
 
 def required_values(workspace: str) -> dict[str, Any]:
-    """The values :data:`REQUIRED_VALUES` asks for, as dotted key -> value (what ``member_wish`` writes)."""
+    """The single values :data:`REQUIRED_VALUES` asks for, as dotted key -> value (what ``member_wish`` writes as
+    values; a list it writes entry by entry, ``at_least``, is not among them)."""
     return {dotted(path): (workspace if spec.value is WORKSPACE else _copy(spec.value))
-            for path, spec in REQUIRED_VALUES.items()}
+            for path, spec in REQUIRED_VALUES.items() if not spec.at_least}
 
 
 def _copy(value: Any) -> Any:
@@ -794,6 +809,31 @@ def _unlocked(path: Path_, entries: list[Path_]) -> bool:
     return any(path[:len(e)] == e for e in entries)
 
 
+def _names(names: list[str]) -> str:
+    return ", ".join(names[:5]) + (f" and {len(names) - 5} more" if len(names) > 5 else "")
+
+
+def _at_least(path: Path_, value: Any, spec: Required, context: Context, present: bool) -> Optional[Finding]:
+    """The finding for a list that must hold at least the names ``context`` gives (``agent.disabled_toolsets``),
+    or None. A YAML list only: Hermes reads a text as a single name (``agent/skill_utils.py:
+    parse_config_string_list``; ``hermes config set`` stores a list as text), and the plugin does not rewrite one."""
+    name = dotted(path)
+    wanted = context.toolsets_off if spec.value is TOOLSETS_OFF else spec.value
+    if wanted is None:
+        return Finding(name, REQUIRED, f"{name} cannot be checked: which toolsets Hermes could give a member's "
+                                       "Discord turn cannot be known")
+    if present and not empty(value) and not isinstance(value, list):
+        return Finding(name, REQUIRED, f"{name} is {_shown(value)}, not a YAML list: Hermes reads a text as one name; "
+                                       "write it as a list in config.yaml, then apply")
+    have = {str(v).strip() for v in value} if isinstance(value, list) else set()
+    missing = sorted(set(wanted) - have)
+    if not missing:
+        return None
+    state = "lacks" if present else "is not set; it needs"
+    return Finding(name, REQUIRED, f"{name} {state} {_names(missing)}: {spec.why}; apply adds "
+                                   f"{'it' if len(missing) == 1 else 'them'}")
+
+
 def _same(value: Any, wanted: Any, as_set: bool) -> bool:
     if as_set:
         return isinstance(value, list) and sorted(str(v) for v in value) == sorted(str(v) for v in wanted) \
@@ -820,6 +860,11 @@ def findings(config: Mapping[str, Any], *, context: Context = Context(),
         if path in REQUIRED_VALUES:
             seen_required.add(path)
             spec = REQUIRED_VALUES[path]
+            if spec.at_least:
+                found = _at_least(path, value, spec, context, True)
+                if found is not None:
+                    out.append(found)
+                return
             wanted = context.workspace if spec.value is WORKSPACE else spec.value
             if wanted is None or not _same(value, wanted, spec.as_set):
                 out.append(Finding(dotted(path), REQUIRED,
@@ -859,7 +904,11 @@ def findings(config: Mapping[str, Any], *, context: Context = Context(),
     seen = {f.path for f in out}
     out += [f for f in refs if f.path not in seen]
     for path, spec in REQUIRED_VALUES.items():
-        if path not in seen_required:
+        if path not in seen_required and spec.at_least:
+            found = _at_least(path, None, spec, context, False)
+            if found is not None:
+                out.append(found)
+        elif path not in seen_required:
             wanted = context.workspace if spec.value is WORKSPACE else spec.value
             out.append(Finding(dotted(path), REQUIRED,
                                f"{dotted(path)} is not set (the plugin sets it to {_shown(wanted)}): {spec.why}"))

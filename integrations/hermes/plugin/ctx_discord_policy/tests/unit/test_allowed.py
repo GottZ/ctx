@@ -207,6 +207,52 @@ def test_without_a_known_workspace_terminal_cwd_never_passes():
     assert paths(findings(base(), context=Context())) == [("terminal.cwd", REQUIRED)]
 
 
+# ── agent.disabled_toolsets: every toolset Hermes could add, at least ───────────────────────────────
+
+OFF = frozenset({"x_search", "terminal", "operator_tools"})
+OFF_CTX = Context(workspace=WS, toolsets_off=OFF)
+
+
+def _off(value) -> dict:
+    return base(agent={"disabled_toolsets": value})
+
+
+def test_the_toolsets_hermes_could_add_must_all_be_turned_off():
+    assert paths(findings(base(), context=OFF_CTX)) == [("agent.disabled_toolsets", REQUIRED)]
+    assert "is not set; it needs operator_tools, terminal, x_search" in findings(base(), context=OFF_CTX)[0].text
+    found = findings(_off(["x_search"]), context=OFF_CTX)
+    assert paths(found) == [("agent.disabled_toolsets", REQUIRED)]
+    assert "lacks operator_tools, terminal:" in found[0].text and found[0].text.endswith("apply adds them")
+    assert findings(_off(["terminal", "x_search", "operator_tools"]), context=OFF_CTX) == []
+
+
+def test_the_operator_may_turn_off_more_toolsets():
+    assert findings(_off(["memory", "terminal", "x_search", "operator_tools", "ctx_discord_policy"]),
+                    context=OFF_CTX) == []
+
+
+def test_a_text_is_no_list_of_toolsets():
+    """Hermes reads a text as one name (``parse_config_string_list``); ``hermes config set`` writes lists as text."""
+    for value in ("x_search,terminal,operator_tools", "['x_search', 'terminal', 'operator_tools']"):
+        found = findings(_off(value), context=OFF_CTX)
+        assert paths(found) == [("agent.disabled_toolsets", REQUIRED)] and "not a YAML list" in found[0].text, value
+
+
+def test_toolsets_hermes_cannot_name_fail_and_none_known_asks_for_nothing():
+    found = findings(base(), context=Context(workspace=WS, toolsets_off=None))
+    assert paths(found) == [("agent.disabled_toolsets", REQUIRED)] and "cannot be known" in found[0].text
+    assert findings(base(), context=CTX) == []                     # without Hermes: nothing to turn off
+    assert findings(_off([]), context=CTX) == [] and findings(_off(None), context=CTX) == []
+
+
+def test_the_toolsets_to_turn_off_are_set_by_the_plugin_and_no_entry_opens_them():
+    assert classify("agent.disabled_toolsets") == REQUIRED
+    assert "set by the plugin" in allowed.unlock_problem("agent.disabled_toolsets")
+    found = findings(base(), context=OFF_CTX, unlocked=["agent", "agent.disabled_toolsets"])
+    assert paths(found) == [("agent.disabled_toolsets", REQUIRED)]
+    assert "agent.disabled_toolsets" not in allowed.required_values(WS)      # written entry by entry, not as a value
+
+
 def test_a_configuration_that_is_no_mapping():
     found = findings(["a"], context=CTX)
     assert len(found) == 1 and "not a mapping" in found[0].text

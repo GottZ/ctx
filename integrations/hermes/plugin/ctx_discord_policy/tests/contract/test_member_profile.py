@@ -332,18 +332,24 @@ def _operator_toolset(monkeypatch) -> None:
                         lambda: ([("operator_tools", "Operator tools", "Tools of the operator")], {}))
 
 
-def test_an_apply_that_rewrites_the_member_profile_lets_members_in_only_if_hermes_resolver_passes_it(
+def test_a_toolset_hermes_turns_on_after_the_profile_was_prepared_fails_the_check_until_the_next_apply(
         hermes, tmp_path, monkeypatch):
-    """The server is let in and its member profile prepared. Hermes now gives a member's Discord turn a toolset
-    beyond the plugin's, and the next Apply rewrites the member profile as well (a skill installed since): that run
-    asks Hermes' resolver about the file it writes, and takes the members out instead of keeping them in (red before:
-    the resolver was skipped for a profile the run writes, and the run kept the admission)."""
+    """The server is let in and its member profile prepared. Hermes now gives a member's Discord turn another
+    plugin's toolset (on for every platform a profile has not declined it for). The check fails at once, and the next
+    Apply, which also rewrites the member profile for a skill installed since, turns that toolset off there and lets
+    the members in again, after asking Hermes' resolver about the file it writes. (4.1.0 could only keep the members
+    out: the profile then failed until an operator edited it by hand.)"""
     _test_home(tmp_path, monkeypatch)
     w = build_world(hermes, tmp_path, monkeypatch)
     _member_skill(w)
     _operator_toolset(monkeypatch)
-    enabled, _tools = turn_toolsets(w, event_for(w, message(w, w.d.member, w.d.channel, 403, "hello")).source)
+    source = event_for(w, message(w, w.d.member, w.d.channel, 403, "hello")).source
+    enabled, _tools = turn_toolsets(w, source)
     assert "operator_tools" in enabled                                  # what a member's turn gets from Hermes now
+    before = _check(w)
+    assert any("operator_tools" in p and "agent.disabled_toolsets lacks" in p for p in before.problems), \
+        before.problems
+    assert "Hermes resolves these Discord toolsets for the profile: operator_tools" in before.problems
     from dsp.capabilities import Capabilities
     from dsp.managed import restricted
     from dsp.managed.apply import apply
@@ -358,10 +364,10 @@ def test_an_apply_that_rewrites_the_member_profile_lets_members_in_only_if_herme
         after = restricted.check("members", w.root)
     finally:
         _forget_plugin_modules()
-    assert "members" in report.written
-    assert report.admitted == [] and "operator_tools" in report.pending.get(GUILD, ""), (report.admitted,
-                                                                                         report.pending)
-    assert any("Hermes resolves these Discord toolsets" in p and "operator_tools" in p for p in after.problems)
+    assert "members" in report.written and report.admitted == [GUILD], (report.admitted, report.pending)
+    assert after.ok, after.problems
+    enabled, _tools = turn_toolsets(w, source)
+    assert enabled <= {"ctx_discord_policy"}, enabled
 
 
 # ── profiles Hermes makes ───────────────────────────────────────────────────────────────────────────
@@ -1029,6 +1035,7 @@ OVERLAID_REQUIRED = {
     "memory.memory_enabled": "memory:\n  memory_enabled: true\n",
     "memory.user_profile_enabled": "memory:\n  user_profile_enabled: true\n",
     "display.credits_notices": "display:\n  credits_notices: true\n",
+    "agent.disabled_toolsets": "agent:\n  disabled_toolsets: [memory]\n",
 }
 
 

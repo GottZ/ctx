@@ -47,12 +47,23 @@ A member's turn runs in the routed profile's home with that profile's configurat
   ``/<skill>`` loads it into the turn, and Hermes asks no admin right for that
   (``gateway/run_inbound.py:_hm_skill_slash_rewrite``). Only the global list stops Hermes' essential skill
   (``hermes-agent``), see :func:`_skill_problems`;
-* where Hermes can be asked (``hermes_api.effective_discord_toolsets``), what it resolves for Discord is nothing
-  but the plugin's toolset; where Hermes is there and cannot answer, that is a problem too.
+* its toolsets are an allowlist (``desired.ALLOWED_TOOLSETS``: the plugin's own). Hermes reads the Discord list
+  as complete only while it names a toolset registered in the process, and turns toolsets on beside it by itself:
+  ``x_search`` where xAI credentials are present (on the path it takes when the list names no registered toolset,
+  ``_composite_toolsets``), every plugin toolset the profile has not declined, newly shipped ones, a platform's own
+  (``hermes_cli/tools_config.py:_get_platform_tools``). So ``agent.disabled_toolsets``, which Hermes takes off last
+  on every path and again in the turn (``gateway/run_turn.py:_resolve_turn_toolsets``,
+  ``model_tools.py:_select_tool_names``), must name every toolset Hermes could give the turn but the plugin's
+  (:func:`toolsets_to_disable`; a finding of the allowlist names what is missing, and apply adds it); and where
+  Hermes can be asked (``hermes_api.effective_discord_toolsets``), what it resolves for Discord is nothing but the
+  plugin's toolset, as this process sees it and as a process would in which the plugin's toolset is not registered
+  (the plugin not loaded for the profile, or its tool not registered). Where Hermes is there and cannot answer,
+  that is a problem too.
 """
 
 from __future__ import annotations
 
+import copy
 import json
 import os
 import re
@@ -62,7 +73,7 @@ from typing import Any, Iterable, Optional
 
 from .. import hermes_api
 from . import allowed, workspace
-from .desired import MEMBER_TOOLSET, PLUGIN
+from .desired import ALLOWED_TOOLSETS, MEMBER_TOOLSETS, NO_MCP, PLUGIN, TOOLSETS_OFF_KEY
 
 
 @dataclass(frozen=True)
@@ -141,29 +152,85 @@ def default_platform_plugins(home: Optional[Path]) -> dict[str, frozenset[str]]:
     return found
 
 
-def context(home: Optional[Path], platform_plugins: Optional[Iterable[str]] = None) -> allowed.Context:
+def context(home: Optional[Path], platform_plugins: Optional[Iterable[str]] = None, *,
+            toolsets_off: Optional[frozenset[str]] = frozenset()) -> allowed.Context:
     """What the allowlist needs to know about this Hermes and the profile whose home is ``home``: the plugins that may
     be enabled are this one, Hermes' bundled platform adapters and the home's :func:`default_platform_plugins`,
-    whose names count as platform names too (a block of its own for one is locked like any platform's)."""
+    whose names count as platform names too (a block of its own for one is locked like any platform's);
+    ``toolsets_off``: what ``agent.disabled_toolsets`` must name (:func:`toolsets_to_disable`; empty asks for
+    nothing, for a view that collects only what the operator may allow)."""
     defaults = frozenset(default_platform_plugins(home))
     return allowed.Context(
         workspace=workspace.path(home) if home is not None else None,
         platform_plugins=frozenset(bundled_platform_plugins() if platform_plugins is None else platform_plugins)
         | defaults,
-        platforms=hermes_api.platform_names() | defaults)
+        platforms=hermes_api.platform_names() | defaults,
+        toolsets_off=toolsets_off)
+
+
+def _resolver_view(config: Optional[dict[str, Any]]) -> dict[str, Any]:
+    """``config`` (plain data) as the plugin prepares it for Hermes' resolver: its Discord list the plugin's, and
+    without ``agent.disabled_toolsets``, so the resolver shows every toolset it would turn on beside the list."""
+    view = copy.deepcopy(config) if isinstance(config, dict) else {}
+    section = view.get("platform_toolsets") if isinstance(view.get("platform_toolsets"), dict) else {}
+    view["platform_toolsets"] = {**section, "discord": list(MEMBER_TOOLSETS)}
+    agent = view.get("agent")
+    if isinstance(agent, dict):
+        view["agent"] = {k: v for k, v in agent.items() if k != TOOLSETS_OFF_KEY.split(".", 1)[1]}
+    return view
+
+
+def toolsets_to_disable(home: Optional[Path], config: Optional[dict[str, Any]]) -> Optional[frozenset[str]]:
+    """Every toolset Hermes could give a member's Discord turn in the profile whose home is ``home`` but the
+    plugin's own (``desired.ALLOWED_TOOLSETS``): what ``member_wish`` writes into ``agent.disabled_toolsets`` and the
+    check requires there. The toolsets Hermes knows (``hermes_api.toolset_names``: its toolset table and the plugin
+    toolsets) and what its resolver turns on for ``config`` as the plugin prepares it (:func:`_resolver_view`, the
+    administrator's managed overlay included), as this process sees it and as a process would in which the plugin's
+    toolset is not registered. Computed anew on every apply and check: a toolset a newer Hermes or another plugin
+    brings makes the check fail until the next apply adds it. ``frozenset()`` without Hermes (the plugin's unit
+    tests); None where Hermes is there and cannot answer."""
+    if home is None or not hermes_api.hermes_available():
+        return frozenset()
+    known = hermes_api.toolset_names()
+    view = _resolver_view(config)
+    seen = hermes_api.effective_discord_toolsets(home, view)
+    unseen = hermes_api.effective_discord_toolsets(home, view, unregistered=ALLOWED_TOOLSETS)
+    if known is None or seen is None or unseen is None:
+        return None
+    return frozenset(known | seen | unseen) - ALLOWED_TOOLSETS - {NO_MCP}
+
+
+def toolsets_off_form_problem(config: Any) -> Optional[str]:
+    """Why the plugin cannot write its entries into the profile's ``agent.disabled_toolsets``, or None: a value that
+    is not a YAML list. Hermes reads a text as a single name, or as a list when it is a list literal (``hermes
+    config set`` stores one that way); the plugin's list writer would join its entries into the text, which Hermes
+    then reads as one name."""
+    agent = config.get("agent") if isinstance(config, dict) else None
+    value = agent.get(TOOLSETS_OFF_KEY.split(".", 1)[1]) if isinstance(agent, dict) else None
+    if allowed.empty(value) or isinstance(value, list):
+        return None
+    return (f"{TOOLSETS_OFF_KEY} is not a YAML list (Hermes reads a text as one name; `hermes config set` stores a "
+            "list as text): write it as a list in config.yaml, then apply")
+
+
+_COMPUTE = object()
 
 
 def check_config(name: str, config: Optional[dict[str, Any]], *, home: Optional[Path] = None,
-                 platform_plugins: Optional[Iterable[str]] = None, unlocked: Iterable[str] = ()) -> ProfileCheck:
+                 platform_plugins: Optional[Iterable[str]] = None, unlocked: Iterable[str] = (),
+                 toolsets_off: Any = _COMPUTE) -> ProfileCheck:
     """The configuration's part of the rules above for one profile (``config``: plain data, ``None`` = missing or
-    unreadable; ``home``: the profile's home, for its working directory)."""
+    unreadable; ``home``: the profile's home, for its working directory and the toolsets it must turn off;
+    ``toolsets_off``: those toolsets when the caller has them, :func:`toolsets_to_disable`)."""
     if name == "default":
         return ProfileCheck(name, ("the default profile is where unrouted messages and the operators run; it "
                                    "cannot be a member profile",))
     if config is None:
         return ProfileCheck(name, ("its config.yaml is missing or cannot be read: Hermes would run members' turns "
                                    "with the platform's default tools",))
-    found = tuple(allowed.findings(config, context=context(home, platform_plugins), unlocked=unlocked))
+    off = toolsets_to_disable(home, config) if toolsets_off is _COMPUTE else toolsets_off
+    found = tuple(allowed.findings(config, context=context(home, platform_plugins, toolsets_off=off),
+                                   unlocked=unlocked))
     return ProfileCheck(name, tuple(f.text for f in found), found)
 
 
@@ -199,9 +266,10 @@ def check_with_config(name: str, home: Path, config: Optional[dict[str, Any]], *
     the configuration manager passes the file it is about to write (``pending``, ``workspace_pending``: see
     :func:`home_problems`). One composition for both, so the two can never see a profile differently."""
     plugins = None if platform_plugins is None else frozenset(platform_plugins)
-    result = check_config(name, config, home=home, platform_plugins=plugins, unlocked=unlocked)
-    loaded = effective_findings(config, home, result.findings, unlocked=unlocked, platform_plugins=plugins) \
-        if name != "default" else ()
+    off = toolsets_to_disable(home, config) if name != "default" and config is not None else frozenset()
+    result = check_config(name, config, home=home, platform_plugins=plugins, unlocked=unlocked, toolsets_off=off)
+    loaded = effective_findings(config, home, result.findings, unlocked=unlocked, platform_plugins=plugins,
+                                toolsets_off=off) if name != "default" else ()
     env = env_check(home, unlocked=unlocked) if name != "default" else ()
     extra = home_problems(name, home, pending=pending, workspace_pending=workspace_pending, config=config)
     return ProfileCheck(name, result.problems + tuple(f.text for f in loaded) + tuple(f.text for f in env)
@@ -213,19 +281,21 @@ LOADED_NOTE = (" (in the configuration as Hermes loads it: the administrator's m
 
 
 def effective_findings(config: Optional[dict[str, Any]], home: Optional[Path], raw: Iterable[allowed.Finding] = (),
-                       unlocked: Iterable[str] = (), *,
-                       platform_plugins: Optional[Iterable[str]] = None) -> tuple[allowed.Finding, ...]:
+                       unlocked: Iterable[str] = (), *, platform_plugins: Optional[Iterable[str]] = None,
+                       toolsets_off: Optional[frozenset[str]] = frozenset()) -> tuple[allowed.Finding, ...]:
     """The allowlist's findings for ``config`` (plain data, as written) the way Hermes loads it for a routed turn
     (:func:`hermes_api.effective_config`) that the file as written (``raw``) does not have, by path; the reason only,
-    never a value. ``unlocked``: the same operator's entries as for the file as written. Nothing without Hermes (the
-    plugin's own unit tests); a finding where Hermes is there and cannot answer."""
+    never a value. ``unlocked``: the same operator's entries as for the file as written; ``toolsets_off``: what
+    ``agent.disabled_toolsets`` must name (:func:`toolsets_to_disable`; an administrator's overlay can replace the
+    list). Nothing without Hermes (the plugin's own unit tests); a finding where Hermes is there and cannot
+    answer."""
     if config is None or not hermes_api.hermes_available():
         return ()
     loaded = hermes_api.effective_config(config)
     if loaded is None:
         return (allowed.Finding("", allowed.LOCKED, "Hermes cannot say how it loads the profile's config.yaml (its "
                                 "managed overlay, its ${...} references): what a member's turn gets cannot be known"),)
-    ctx = context(home, platform_plugins)
+    ctx = context(home, platform_plugins, toolsets_off=toolsets_off)
     seen = {f.path for f in raw}
     return tuple(allowed.Finding(f.path, f.kind, allowed.why(f.path, f.kind, platforms=ctx.platforms) + LOADED_NOTE)
                  for f in allowed.findings(loaded, context=ctx, unlocked=unlocked) if f.path not in seen)
@@ -263,7 +333,11 @@ def _as_prepared(name: str, home: Path) -> tuple[Optional[dict[str, Any]], bool,
 
     try:
         doc = hermes_api.read_config_raw(home)
-        wish = member_wish(name, home, hermes_api.skill_names(home) or ())
+        plain = hermes_api.to_plain(doc)
+        problem = toolsets_off_form_problem(plain)
+        if problem:
+            raise ValueError(problem)
+        wish = member_wish(name, home, hermes_api.skill_names(home) or (), toolsets_to_disable(home, plain) or ())
         changes = reconcile(doc, {"lists": {}, "scalars": {}}, wish)
     except (hermes_api.ConfigNotWritable, ValueError) as exc:     # docpath.Conflict is a ValueError
         return None, False, f"config.yaml cannot be prepared: {exc}"
@@ -293,15 +367,33 @@ def home_problems(name: str, home: Path, *, pending: bool = False, workspace_pen
     except OSError:
         present = True        # cannot be looked at: Hermes' resolver is asked, and its failure is a finding
     if name != "default" and present:
-        resolved = hermes_api.effective_discord_toolsets(home, config) if written \
-            else hermes_api.effective_discord_toolsets(home)
+        problems += _resolver_problems(home, config if written else None)
+    return problems
+
+
+UNREGISTERED_TEXT = ("where the plugin's toolset is not registered (the plugin not loaded for the profile, or its tool "
+                     "not registered), Hermes resolves these Discord toolsets for the profile: ")
+
+
+def _resolver_problems(home: Path, config: Optional[dict[str, Any]]) -> list[str]:
+    """Hermes' resolver for the profile (``config``: the file about to be written; None: the file on disk): nothing
+    but ``desired.ALLOWED_TOOLSETS``, as this process sees it and as a process would in which the plugin's toolset
+    is not registered (``hermes_api.effective_discord_toolsets(unregistered=...)``): there Hermes takes the path
+    that adds ``x_search`` where xAI credentials are present."""
+    shown: set[str] = set()
+    problems = []
+    for unregistered, text in ((frozenset(), "Hermes resolves these Discord toolsets for the profile: "),
+                               (ALLOWED_TOOLSETS, UNREGISTERED_TEXT)):
+        resolved = hermes_api.effective_discord_toolsets(home, config, unregistered=unregistered)
         if resolved is None:
             if hermes_api.hermes_available():
                 problems.append("Hermes resolves no Discord toolsets for the profile (its resolver failed): what a "
                                 "member's turn would get cannot be known")
-        elif not resolved <= {MEMBER_TOOLSET}:
-            problems.append("Hermes resolves these Discord toolsets for the profile: "
-                            + ", ".join(sorted(resolved - {MEMBER_TOOLSET})))
+            break
+        extra = sorted(resolved - ALLOWED_TOOLSETS - shown)
+        if extra:
+            problems.append(text + ", ".join(extra))
+            shown |= set(extra)
     return problems
 
 
