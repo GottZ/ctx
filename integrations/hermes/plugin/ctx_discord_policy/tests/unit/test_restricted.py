@@ -87,6 +87,87 @@ def test_the_plugin_may_be_linked_into_the_member_home(world, tmp_path):
     assert check(world).ok
 
 
+# ── Hermes' catalog default platform plugins (from Hermes 0.24.0: qqbot, weixin) ───────────────────────
+
+def _default_platform(world, name="qqbot", *, record=True, kind="platform", hooks="[]", label=None,
+                      env=("QQ_APP_ID", "QQ_CLIENT_SECRET")):
+    """What Hermes' default-plugin installer leaves in a home (``hermes_cli/default_plugins.py:install_defaults``):
+    the plugin under ``plugins/<name>``, Hermes' install record beside it, the name in ``plugins.enabled`` and in
+    ``_default_plugins_installed``."""
+    home = world.home("members")
+    tree = home / "plugins" / name
+    tree.mkdir(parents=True, exist_ok=True)
+    (tree / "plugin.yaml").write_text(
+        f"name: {label or name}\nkind: {kind}\nversion: 2.0.0\nprovides_tools: []\nprovides_hooks: {hooks}\n"
+        "requires_env:\n" + "".join(f"  - name: {e}\n" for e in env), encoding="utf-8")
+    (tree / "__init__.py").write_text("def register(ctx):\n    return None\n", encoding="utf-8")
+    (home / "plugins" / ".install-metadata.json").write_text("{}\n", encoding="utf-8")
+    (home / "plugins" / ".install-metadata.json.lock").write_text("", encoding="utf-8")
+    doc = world.read("members")
+    doc.setdefault("plugins", {}).setdefault("enabled", []).append(name)
+    if record:
+        doc.setdefault("_default_plugins_installed", []).append(name)
+    world.write("members", doc)
+    return home
+
+
+def test_platform_plugins_hermes_installed_by_default_pass(world):
+    _default_platform(world, "qqbot")
+    _default_platform(world, "weixin", env=("WEIXIN_ACCOUNT_ID", "WEIXIN_TOKEN"))
+    result = check(world)
+    assert result.ok, result.problems
+    assert set(restricted.default_platform_plugins(world.home("members"))) == {"qqbot", "weixin"}
+
+
+@pytest.mark.parametrize("spoil, needle", [
+    (dict(record=False), "qqbot"),                          # not one Hermes installed by default: the user's own
+    (dict(kind="standalone"), "qqbot"),                     # not a platform
+    (dict(kind="model-provider"), "qqbot"),
+    (dict(hooks="[pre_llm_call]"), "qqbot"),                # declares a hook
+    (dict(label="other"), "qqbot"),                         # the manifest names another plugin
+])
+def test_a_default_plugin_that_is_not_a_quiet_platform_stays_a_finding(world, spoil, needle):
+    _default_platform(world, "qqbot", **spoil)
+    result = check(world)
+    assert not result.ok and any(needle in p and "plugins.enabled" in p for p in result.problems), result.problems
+    assert any("may hold only ctx_discord_policy" in p for p in result.problems), result.problems
+
+
+def test_a_default_plugin_folder_that_is_a_link_stays_a_finding(world, tmp_path):
+    _default_platform(world, "qqbot")
+    plugins = world.home("members") / "plugins"
+    (plugins / "qqbot").rename(tmp_path / "elsewhere")
+    (plugins / "qqbot").symlink_to(tmp_path / "elsewhere", target_is_directory=True)
+    assert not check(world).ok
+
+
+def test_a_default_platforms_credentials_stay_locked_whatever_the_operator_allows(world):
+    """Its manifest's .env names are a platform adapter's credentials (a bot of the profile's own), even where the
+    running Hermes no longer files them under messaging (the platform left Hermes' core)."""
+    home = _default_platform(world, "qqbot")
+    (home / ".env").write_text("QQ_APP_ID=1\nQQ_CLIENT_SECRET=2\n", encoding="utf-8")
+    result = check(world, unlocked=["env:QQ_APP_ID", "env:QQ_CLIENT_SECRET"])
+    assert not result.ok
+    assert {f.path for f in result.findings if f.kind == "locked"} >= {"env:QQ_APP_ID", "env:QQ_CLIENT_SECRET"}
+
+
+@pytest.mark.parametrize("files, ok", [
+    ((".install-metadata.json", ".install-metadata.json.lock"), True),     # Hermes' install records
+    ((".install-other.json",), False),
+])
+def test_hermes_install_records_beside_the_plugin_do_no_harm(world, files, ok):
+    """``hermes -p <profile> plugins install`` writes its install record into the profile's plugins folder
+    (``hermes_cli/plugins_cmd_git.py``); a file there is no plugin Hermes could load."""
+    plugins = world.home("members") / "plugins"
+    (plugins / "ctx_discord_policy").mkdir(parents=True)
+    for name in files:
+        (plugins / name).write_text("{}\n", encoding="utf-8")
+    assert check(world).ok is ok, check(world).problems
+    (plugins / ".install-metadata.json").unlink(missing_ok=True)
+    (plugins / ".install-metadata.json").mkdir()
+    assert not check(world).ok
+
+
 # ── the working directory ────────────────────────────────────────────────────────────────────────────
 
 def _ws(world):

@@ -14,7 +14,8 @@ A member's turn runs in the routed profile's home with that profile's configurat
   ``memory.memory_enabled: false``, ``memory.user_profile_enabled: false``), nothing locked is set (hooks,
   secret managers, a proxy to another Hermes, a platform bot of its own, a plugin host launcher, provider
   commands, a Codex app-server runtime, extra skill sources, ...), ``plugins.enabled`` holds no plugin but this
-  one and Hermes' bundled platform adapters, and every other key is one the allowlist knows to be harmless or
+  one, Hermes' bundled platform adapters and the platform plugins Hermes installed by default
+  (:func:`default_platform_plugins`), and every other key is one the allowlist knows to be harmless or
   the operator allowed (``unlocked``). A key nobody classified is a problem: a newer Hermes key stays closed
   until someone looks at it;
 * the same holds for the configuration as Hermes loads it (:func:`effective_findings`): the administrator's managed
@@ -36,8 +37,8 @@ A member's turn runs in the routed profile's home with that profile's configurat
   ``cron/jobs.py:88-92``);
 * its home holds no gateway hook handlers (``hooks/``, loaded per served home: ``gateway/hooks.py:129-152``),
   no skill bundles (``skill-bundles/``: ``/<bundle>`` loads skills into a member's turn) and no plugin folder but
-  this plugin's (``plugins/``: model-provider plugins load from there whatever ``plugins.enabled`` says,
-  ``providers/__init__.py:588-612``);
+  this plugin's and those of :func:`default_platform_plugins`, besides Hermes' install records (``plugins/``:
+  model-provider plugins load from there whatever ``plugins.enabled`` says, ``providers/__init__.py:588-612``);
 * its working directory (:mod:`.workspace`) exists, is a real folder and is empty but for its empty git
   repository: members' ``@file:``/``@folder:``/``@diff``/``@git:`` references and the system prompt's context
   files resolve there;
@@ -52,6 +53,7 @@ A member's turn runs in the routed profile's home with that profile's configurat
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable, Optional
@@ -92,12 +94,58 @@ def bundled_platform_plugins() -> frozenset[str]:
     return frozenset(n for n in names if n)
 
 
+# Hermes' install records in a profile's plugins folder (``hermes_cli/plugins_cmd_git.py``: every install writes
+# one, ``hermes plugins install`` of this plugin included): files, which Hermes never loads as a plugin.
+INSTALL_RECORDS = frozenset({".install-metadata.json", ".install-metadata.json.lock"})
+_PLUGIN_NAME = re.compile(r"[a-z0-9_-]{1,64}")      # a catalog name (``hermes_cli/plugin_catalog.py:_NAME_RE``)
+_DECLARED = ("provides_tools", "provides_hooks", "provides_middleware")
+
+
+def default_platform_plugins(home: Optional[Path]) -> dict[str, frozenset[str]]:
+    """The platform plugins Hermes installed into ``home`` as catalog defaults, each with the ``.env`` names its
+    manifest declares. From Hermes 0.24.0 every home gets QQ Bot and Weixin installed and enabled once
+    (``hermes_cli/default_plugins.py``: ``hermes profile create``, ``hermes update``, the first start); each registers
+    a platform and nothing else and stays idle without its credentials, which are locked like every platform
+    adapter's (:func:`env_check`). One counts when (a) the profile's ``_default_plugins_installed`` names it,
+    (b) ``plugins/<name>/plugin.yaml`` is a file in a real folder, names the plugin and has ``kind: platform`` (how
+    Hermes reads the kind, ``hermes_cli/plugins_manifest.py:_manifest_kind``), and (c) it declares no tools, hooks or
+    middleware. Hermes' resolver must still give a member's Discord turn nothing but the plugin's toolset
+    (:func:`home_problems`)."""
+    if home is None:
+        return {}
+    config = hermes_api.read_config_plain(home) or {}
+    found: dict[str, frozenset[str]] = {}
+    for name in sorted(_listed(config.get("_default_plugins_installed"))):
+        folder = Path(home) / "plugins" / name
+        manifest = folder / "plugin.yaml"
+        if not _PLUGIN_NAME.fullmatch(name) or folder.is_symlink() or not folder.is_dir() \
+                or manifest.is_symlink() or not manifest.is_file():
+            continue
+        data = hermes_api.read_yaml_cached(manifest) or {}
+        kind = data.get("kind")
+        if str(data.get("name") or "").strip() != name or not isinstance(kind, str) \
+                or kind.strip().lower() != "platform" or any(data.get(key) for key in _DECLARED):
+            continue
+        env = set()
+        for key in ("requires_env", "optional_env"):
+            for item in data.get(key) if isinstance(data.get(key), list) else ():
+                value = item.get("name") if isinstance(item, dict) else item
+                if isinstance(value, str) and value.strip():
+                    env.add(value.strip())
+        found[name] = frozenset(env)
+    return found
+
+
 def context(home: Optional[Path], platform_plugins: Optional[Iterable[str]] = None) -> allowed.Context:
-    """What the allowlist needs to know about this Hermes and the profile whose home is ``home``."""
+    """What the allowlist needs to know about this Hermes and the profile whose home is ``home``: the plugins that may
+    be enabled are this one, Hermes' bundled platform adapters and the home's :func:`default_platform_plugins`,
+    whose names count as platform names too (a block of its own for one is locked like any platform's)."""
+    defaults = frozenset(default_platform_plugins(home))
     return allowed.Context(
         workspace=workspace.path(home) if home is not None else None,
-        platform_plugins=frozenset(bundled_platform_plugins() if platform_plugins is None else platform_plugins),
-        platforms=hermes_api.platform_names())
+        platform_plugins=frozenset(bundled_platform_plugins() if platform_plugins is None else platform_plugins)
+        | defaults,
+        platforms=hermes_api.platform_names() | defaults)
 
 
 def check_config(name: str, config: Optional[dict[str, Any]], *, home: Optional[Path] = None,
@@ -184,6 +232,10 @@ def env_check(home: Path, unlocked: Iterable[str] = ()) -> tuple[allowed.Finding
         return (allowed.Finding(allowed.ENV_PREFIX, allowed.LOCKED,
                                 "its .env cannot be read: what it sets for members' turns cannot be known"),)
     categories, terminal = hermes_api.env_classification()
+    # A default platform plugin's names are a platform adapter's settings and credentials, also where the running
+    # Hermes no longer files them under messaging (the platform left its core): locked, whatever is allowed.
+    categories = {**categories, **{name: allowed.ENV_MESSAGING for names in default_platform_plugins(home).values()
+                                   for name in names}}
     context_ = allowed.EnvContext(categories, terminal)
     found = list(allowed.env_findings(values, context=context_, unlocked=unlocked))
     managed = hermes_api.managed_env_values()
@@ -328,11 +380,15 @@ def _folder_problems(home: Path) -> list[str]:
         if plugins.is_symlink() or (plugins.exists() and not plugins.is_dir()):
             problems.append(f"{plugins} is not a folder")
         elif plugins.is_dir():
-            others = sorted(p.name for p in plugins.iterdir() if p.name != PLUGIN)
+            defaults = default_platform_plugins(home)
+            others = sorted(p.name for p in plugins.iterdir() if p.name != PLUGIN and p.name not in defaults
+                            and not (p.name in INSTALL_RECORDS and p.is_file() and not p.is_symlink()))
             if others:
                 problems.append(f"{plugins} holds {', '.join(others[:5])}{', ...' if len(others) > 5 else ''}: "
                                 "Hermes loads model-provider plugins from there whatever plugins.enabled says; a "
-                                f"member profile's plugins folder may hold only {PLUGIN}")
+                                f"member profile's plugins folder may hold only {PLUGIN}, Hermes' install records "
+                                "and the platform plugins Hermes installed by default (hermes -p <profile> plugins "
+                                "remove <name> takes another one out)")
     except OSError as exc:
         problems.append(f"{plugins} cannot be read ({exc})")
     return problems

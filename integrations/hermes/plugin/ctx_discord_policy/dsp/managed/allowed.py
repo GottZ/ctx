@@ -52,7 +52,8 @@ def dotted(path: Iterable[str]) -> str:
 @dataclass(frozen=True)
 class Context:
     """What the rules need to know besides the file: the profile's working directory (``terminal.cwd``), the
-    plugins that may be enabled (the plugin and Hermes' bundled platform adapters), Hermes' platform names."""
+    plugins that may be enabled (the plugin, Hermes' bundled platform adapters and the platform plugins Hermes
+    installed into the profile by default), Hermes' platform names."""
     workspace: Optional[str] = None
     platform_plugins: frozenset[str] = frozenset()
     platforms: frozenset[str] = frozenset()
@@ -152,8 +153,8 @@ def _enabled_plugins(path: Path_, value: Any, ctx: Context) -> Optional[str]:
     allowed = {PLUGIN} | set(ctx.platform_plugins)
     others = [str(p).strip() for p in value if str(p).strip() not in allowed]
     # hermes_cli/plugins.py:801-916 (the plugin manager reads the routed home's list)
-    return (f"has {', '.join(others)}: another plugin's tools would reach members (disable it in this profile)"
-            ) if others else None
+    return (f"has {', '.join(others)}: another plugin's tools would reach members (disable it in this profile: "
+            f"hermes -p <profile> plugins disable {others[0]})") if others else None
 
 
 # Hermes' own speech providers (``speech/transcription/settings.py:65-66``, ``speech/command_provider.py:339-341``,
@@ -332,7 +333,8 @@ RULES += _rules(LOCKED, "hooks_auto_accept", "accepts every hook of the profile 
                 "agent/shell_hooks.py:171,207,821-828", ok=_is_false)
 
 # plugins
-RULES += _rules(ALLOWED, "plugins.enabled", "the plugin and Hermes' bundled platform adapters only",
+RULES += _rules(ALLOWED, "plugins.enabled", "the plugin, Hermes' bundled platform adapters and the platform plugins "
+                "Hermes installed by default (restricted.default_platform_plugins) only",
                 "hermes_cli/plugins.py:801-916", refuse=_enabled_plugins)
 RULES += _rules(ALLOWED, "plugins.disabled", f"{_N}: only narrows", "hermes_cli/plugins_discovery.py:255-319")
 RULES += _rules(ALLOWED, _under("plugins", "hook_callback_timeout load_timeout_seconds clone_timeout_seconds"),

@@ -59,8 +59,11 @@ adds keeps member profiles closed until it is classified. A profile passes only 
   have, and your text for members' system prompt (`agent.system_prompt`, `personalities`, `platform_hints`). Some
   allowed keys refuse values: a context engine other than Hermes' compressor, an external memory provider, a
   Codex app-server runtime, a provider command (`key_cmd`), a speech provider that is not one of Hermes' own, a
-  terminal backend other than `local`, phone numbers left unmasked, a plugin other than this one and Hermes'
-  platform adapters in `plugins.enabled`; and a `${VAR}` reference anywhere but as the whole value of a provider's
+  terminal backend other than `local`, phone numbers left unmasked, a plugin other than this one, Hermes'
+  platform adapters and the platform plugins Hermes installs into every profile by default (from Hermes 0.24.0 QQ
+  Bot and Weixin, recorded in `_default_plugins_installed`: each registers a platform and nothing else, stays idle
+  without its credentials, and those stay locked in the `.env`) in `plugins.enabled`; and a `${VAR}` reference
+  anywhere but as the whole value of a provider's
   `api_key` or `base_url` or in `extra_headers` (Hermes replaces it with a value of the `.env` when it loads the
   file: the check could not see the value Hermes uses, and free text such as a system prompt would hand a
   credential to the model);
@@ -86,10 +89,10 @@ adds keeps member profiles closed until it is classified. A profile passes only 
   member's message), no gateway hook handlers (`hooks/`), no skill bundles (`skill-bundles/`, or a folder
   `HERMES_BUNDLES_DIR` of the process names: a member who types `/<bundle>` loads its skills), no `gateway.json`
   with settings (Hermes reads it as the base of the profile's gateway configuration and starts a platform it
-  enables), no plugin folder but this plugin's (`plugins/`: Hermes loads model-provider plugins from there whatever
-  `plugins.enabled` says), the working directory exists and is empty but for its empty git repository, and every
-  skill Hermes finds for the profile is in `skills.disabled` (only that list stops Hermes' own skill
-  `hermes-agent`);
+  enables), no plugin folder but this plugin's and those default platform plugins, besides Hermes' install records
+  (`plugins/`: Hermes loads model-provider plugins from there whatever `plugins.enabled` says), the working
+  directory exists and is empty but for its empty git repository, and every skill Hermes finds for the profile is
+  in `skills.disabled` (only that list stops Hermes' own skill `hermes-agent`);
 - **Hermes agrees**: where Hermes can be asked, its own resolver gives the profile's Discord turns nothing but the
   plugin's toolset; a resolver that cannot answer is a finding. A missing or unreadable `config.yaml` is one too.
 

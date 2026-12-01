@@ -55,7 +55,9 @@ that pass. See the README, "The member-profile check", "Without the plugin" and 
   as a provider's whole `api_key` or `base_url` or in `extra_headers`; the same for the configuration as Hermes
   loads it (the managed overlay, `${VAR}` expanded); the `.env` and the administrator's managed `.env` set only
   names that may reach members' turns; the home holds no cron jobs, gateway hook handlers, skill bundles,
-  `gateway.json` with settings or plugin folder but this plugin's; the working directory is the plugin's empty
+  `gateway.json` with settings or plugin folder but this plugin's (Hermes' install records and the platform plugins
+  Hermes 0.24.0 and newer installs into every profile by default, QQ Bot and Weixin, pass: they register a platform
+  and nothing else, and their credentials stay locked); the working directory is the plugin's empty
   folder; every skill is in `skills.disabled`; Hermes' own resolver agrees. A key no one classified, a key a newer
   Hermes adds included, is a finding. A contract test checks every key of the tested Hermes' `DEFAULT_CONFIG`
   against the list, and the daily run reports a new one as a security finding.

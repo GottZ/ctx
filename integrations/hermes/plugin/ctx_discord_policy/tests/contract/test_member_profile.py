@@ -351,6 +351,68 @@ def _provision(name: str, **kw):
     return provision_profile(ProfileCreateRequest(name=name, alias=False, **kw))
 
 
+DEFAULT_PLATFORMS = {"qqbot": ("QQ_APP_ID", "QQ_CLIENT_SECRET"), "weixin": ("WEIXIN_ACCOUNT_ID", "WEIXIN_TOKEN")}
+
+
+def _auto_enabled(home: Path, monkeypatch, entries, *, kind: str = "platform", hooks: str = "[]",
+                  record: bool = True) -> dict:
+    """The state Hermes' default-plugin installer leaves in ``home`` (``hermes_cli/default_plugins.py:
+    install_defaults``, run by ``hermes profile create``, ``hermes update`` and a first start on Hermes 0.24.0 and
+    newer), through Hermes' own installer: it picks what is owed and records ``_default_plugins_installed``. Only
+    the install itself is replaced (no network, no dependency step): it places each plugin under
+    ``plugins/<name>`` with the kind the catalog names and its credentials as ``requires_env``, writes Hermes'
+    install record (``plugins_cmd._update_install_record``) and enables it. ``record=False``: the same plugin
+    placed and enabled by hand, as a user's own (Hermes' installer not run)."""
+    from hermes_cli import default_plugins, plugins_cmd
+    from hermes_cli.config import atomic_config_replace, read_user_config_raw
+    from hermes_cli.left_core_migration import migrate
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+
+    def install_into(target, *, consent=None):
+        def install(name, discard=None, on_step=None):
+            token = set_hermes_home_override(str(target))
+            try:
+                tree = Path(target) / "plugins" / name
+                tree.mkdir(parents=True, exist_ok=True)
+                env = "".join(f"  - name: {e}\n" for e in DEFAULT_PLATFORMS.get(name, ()))
+                (tree / "plugin.yaml").write_text(
+                    f"name: {name}\nkind: {kind}\nversion: 2.0.0\nprovides_tools: []\nprovides_hooks: {hooks}\n"
+                    + (f"requires_env:\n{env}" if env else ""), encoding="utf-8")
+                (tree / "__init__.py").write_text("def register(ctx):\n    return None\n", encoding="utf-8")
+                plugins_cmd._update_install_record(name, lambda _current: {"source": f"catalog:{name}",
+                                                                          "catalog": {"name": name}})
+                path = Path(target) / "config.yaml"
+                doc = read_user_config_raw(path)
+                listed = doc.setdefault("plugins", {}).setdefault("enabled", [])
+                if name not in listed:
+                    listed.append(name)
+                atomic_config_replace(path, doc)
+                return {"ok": True, "plugin_name": name, "enabled": True}
+            finally:
+                reset_hermes_home_override(token)
+        return install
+
+    # plumbing (by hand): the catalog install (a git clone and its dependencies) that Hermes' installer calls
+    monkeypatch.setattr(migrate, "_install_into", install_into)
+    if not record:
+        for entry in entries:
+            install_into(home)(entry.name)
+        return {"installed": [entry.name for entry in entries]}
+    with monkeypatch.context() as scoped:
+        scoped.delenv("HERMES_DISABLE_LAZY_INSTALLS", raising=False)    # the installer only runs where it may fetch
+        return default_plugins.install_defaults(home, say=lambda _line: None, entries=list(entries))
+
+
+def _catalog_default_platforms():
+    """The catalog's entries for the platforms Hermes 0.24.0 makes defaults (in the tested Hermes' own catalog)."""
+    from hermes_cli.plugin_catalog import load_catalog
+
+    found = [e for e in load_catalog() if e.name in DEFAULT_PLATFORMS and e.category == "platform"]
+    if not found:
+        pytest.skip("this Hermes' catalog has no default platform plugin (it still bundles QQ Bot and Weixin)")
+    return found
+
+
 def test_a_profile_hermes_creates_passes_once_the_plugin_prepared_it(hermes, tmp_path, monkeypatch):
     _test_home(tmp_path, monkeypatch)
     root = _root(tmp_path, monkeypatch, OPERATOR_CONFIG)
@@ -359,7 +421,10 @@ def test_a_profile_hermes_creates_passes_once_the_plugin_prepared_it(hermes, tmp
     from hermes_cli import default_plugins
 
     _provision("fresh")
-    defaults = [str(getattr(e, "name", e)) for e in default_plugins.default_entries()]
+    entries = list(default_plugins.default_entries())
+    defaults = [str(getattr(e, "name", e)) for e in entries]
+    # Hermes installs each catalog default into the new profile (here: as its installer leaves it, no fetch)
+    installed = _auto_enabled(root / "profiles" / "fresh", monkeypatch, entries) if entries else {}
     from dsp.managed import restricted
     from dsp.managed.apply import apply
     from dsp.capabilities import Capabilities
@@ -379,12 +444,91 @@ def test_a_profile_hermes_creates_passes_once_the_plugin_prepared_it(hermes, tmp
     finally:
         _forget_plugin_modules()
     hermes.write_report("fresh-profile", {"config": written, "env_names": env_names, "catalog_defaults": defaults,
-                                          "prepared_problems": list(as_prepared.problems),
+                                          "installed": installed, "prepared_problems": list(as_prepared.problems),
                                           "problems": list(after.problems)})
     assert as_prepared.ok, as_prepared.problems
     assert report.admitted == [GUILD], report.pending
+    assert after.ok, after.problems             # Hermes' resolver included: nothing but the plugin's toolset
+    # Every catalog default this Hermes installs into a new profile is a quiet platform plugin the check covers
+    # (restricted.default_platform_plugins); another kind of default would make every member profile fail here.
+    assert sorted(installed.get("installed", [])) == sorted(defaults)
+    for entry in entries:
+        caps = entry.capabilities
+        assert entry.category == "platform", entry.name
+        assert not (caps.provides_tools or caps.provides_hooks or caps.provides_middleware), entry.name
+
+
+def test_hermes_default_platform_plugins_in_a_member_profile_pass_and_their_credentials_stay_locked(
+        hermes, tmp_path, monkeypatch):
+    """Hermes 0.24.0 and newer installs QQ Bot and Weixin into every home and enables them
+    (``hermes_cli/default_plugins.py``; ``plugin-catalog/qqbot.yaml``, ``weixin.yaml``: ``default: ">=0.24.0"``,
+    category platform). Each registers a platform and nothing else; without its credentials it stays idle. A member
+    profile carrying them passes, Hermes' resolver still gives a member's Discord turn only the plugin's toolset,
+    and their credentials in the profile's .env stay locked whatever the operator allows (the running Hermes no
+    longer files them under messaging: the names come from the installed manifest)."""
+    _test_home(tmp_path, monkeypatch)
+    root = _root(tmp_path, monkeypatch, OPERATOR_CONFIG)
+    _provision("fresh")
+    home = root / "profiles" / "fresh"
+    from dsp import hermes_api
+    from dsp.capabilities import Capabilities
+    from dsp.managed import restricted
+    from dsp.managed.apply import apply
+    from dsp.managed.desired import Desired, Server
+    from dsp.managed.liveness import GatewayStart
+
+    try:
+        result = _auto_enabled(home, monkeypatch, _catalog_default_platforms())
+        prepared = restricted.check("fresh", root, prepared=True)
+        desired = Desired(operators=(OP,), general_profile="fresh", caps=Capabilities(),
+                          servers=(Server(GUILD, "active", "fresh", member_roles=(GUILD,)),))
+        served = ("default", "fresh")
+        apply(desired, root=root, start=GatewayStart(1, time.time() - 60, served))
+        report = apply(desired, root=root, start=GatewayStart(2, time.time() + 60, served))
+        config = hermes_api.read_config_plain(home)
+        after = restricted.check("fresh", root)
+        resolved = hermes_api.effective_discord_toolsets(home)
+        (home / ".env").write_text("QQ_APP_ID=1\nQQ_CLIENT_SECRET=2\nWEIXIN_TOKEN=3\n", encoding="utf-8")
+        credentials = restricted.check("fresh", root,
+                                       unlocked=["env:QQ_APP_ID", "env:QQ_CLIENT_SECRET", "env:WEIXIN_TOKEN"])
+    finally:
+        _forget_plugin_modules()
+    hermes.write_report("default-platform-plugins", {"installed": result, "problems": list(after.problems),
+                                                     "resolved": sorted(resolved or ()),
+                                                     "credential_problems": list(credentials.problems)})
+    assert sorted(result["installed"]) == sorted(DEFAULT_PLATFORMS)
+    assert prepared.ok, prepared.problems
+    assert report.admitted == [GUILD], report.pending
+    assert set(config["plugins"]["enabled"]) >= set(DEFAULT_PLATFORMS)          # the plugin's apply keeps them
+    assert set(config["_default_plugins_installed"]) == set(DEFAULT_PLATFORMS)
     assert after.ok, after.problems
-    assert defaults == []                         # no catalog default plugin is installed into a new profile here
+    assert resolved == frozenset({"ctx_discord_policy"}), resolved               # Hermes' own resolver
+    locked = {f.path for f in credentials.findings if f.kind == "locked"}
+    assert locked >= {"env:QQ_APP_ID", "env:QQ_CLIENT_SECRET", "env:WEIXIN_TOKEN"}, credentials.problems
+
+
+@pytest.mark.parametrize("twin", ["not_recorded", "not_a_platform", "declares_a_hook"])
+def test_red_a_plugin_hermes_did_not_install_as_a_quiet_default_platform_stays_a_finding(hermes, tmp_path, monkeypatch,
+                                                                                         twin):
+    """The same plugins, but placed and enabled by hand (not in ``_default_plugins_installed``), or installed by
+    Hermes' default installer with another kind or a declared hook: the profile fails, and the problem names the
+    plugin in plugins.enabled and in the plugins folder."""
+    _test_home(tmp_path, monkeypatch)
+    root = _root(tmp_path, monkeypatch, OPERATOR_CONFIG)
+    _provision("fresh")
+    home = root / "profiles" / "fresh"
+    from dsp.managed import restricted
+
+    kw = {"not_recorded": dict(record=False), "not_a_platform": dict(kind="standalone"),
+          "declares_a_hook": dict(hooks="[pre_llm_call]")}[twin]
+    try:
+        _auto_enabled(home, monkeypatch, _catalog_default_platforms(), **kw)
+        result = restricted.check("fresh", root, prepared=True)
+    finally:
+        _forget_plugin_modules()
+    assert not result.ok
+    assert any("plugins.enabled" in p and "qqbot" in p for p in result.problems), result.problems
+    assert any("may hold only ctx_discord_policy" in p and "qqbot" in p for p in result.problems), result.problems
 
 
 def test_a_clone_of_a_wide_default_profile_fails_and_names_the_paths(hermes, tmp_path, monkeypatch):
