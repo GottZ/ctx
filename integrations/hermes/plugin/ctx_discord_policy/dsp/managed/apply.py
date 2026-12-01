@@ -19,7 +19,8 @@ Each file is read, changed in memory, written atomically by Hermes (``atomic_con
 a file that does not read back as written stops the run with an error. Nothing is written when Hermes is
 package-managed. Removing a server takes its admission entries out in the same write that changes its routes,
 so members lose access at once (the role gate is live), while the routes that only narrow stay in force until
-the next restart.
+the next restart. A server's routes stay while Hermes' allowlist may hold its member role by an entry the plugin
+cannot take out, also when the ledger no longer knows them (:func:`_hold`).
 """
 
 from __future__ import annotations
@@ -35,7 +36,7 @@ from ..store.file import _file_lock
 from . import docpath
 from . import ledger as ledger_mod
 from .desired import (Desired, FileWish, Server, default_wish, is_own_route, member_wish, members_route_name,
-                      owner_wish, route_name, routes)
+                      owner_wish, route_name, routes, scheme_parts)
 from .liveness import GatewayStart, gateway_start, in_force
 from .reconcile import Change, own_routes, reconcile, verify
 from .restricted import ProfileCheck, bundled_platform_plugins, check as check_profile, check_config, home_problems
@@ -221,7 +222,8 @@ def apply(desired: Desired, *, root: Optional[Path] = None, dry_run: bool = Fals
         default_doc = hermes_api.read_config_raw(root)
         env = environment(root, start)
         outside = _outside_roles(default_doc, led, env)
-        desired, unrouted = _hold(desired, default_doc, outside)
+        hold = _hold(desired, default_doc, outside, led)
+        desired, unrouted = hold.desired, hold.unrouted
 
         # 1. member and operator profiles, prepared in memory; members' profiles checked as prepared. A profile
         # that cannot be prepared (unreadable, or a value the plugin cannot write around) is not written; the
@@ -375,12 +377,15 @@ def apply(desired: Desired, *, root: Optional[Path] = None, dry_run: bool = Fals
             report.changes += changes
         report.admitted = sorted(admitted)
         _name_allowlisted(report, desired, outside, admitted, unrouted)
+        _name_orphans(report, hold, outside)
         report.restart_needed = any(c.key in RESTART_KEYS for c in report.changes)
         if dry_run:
             return report
 
-        # 4. intent: the ledger first (a route changed now counts as never written until it reads back)
-        changed_routes = _changed_routes(route_times, current_routes, default)
+        # 4. intent: the ledger first (a route changed now counts as never written until it reads back); a route
+        # kept only because the ledger did not know it gets no record, so it stays held run after run
+        changed_routes = [n for n in _changed_routes(route_times, current_routes, default)
+                          if n not in hold.unrecorded]
         for name in changed_routes:
             route_times[name] = {"written_at": None, "entry": _entry_of(default, name)}
         wanted_names = {e["name"] for e in (default.routes or [])}
@@ -424,23 +429,66 @@ def apply(desired: Desired, *, root: Optional[Path] = None, dry_run: bool = Fals
     return report
 
 
-def _hold(desired: Desired, default_doc: Any, outside: dict[str, str]) -> tuple[Desired, list[Server]]:
-    """Keep the routes of a server the plugin would no longer route (deactivated, or without a member profile)
-    while Hermes' allowlist holds its member role by an entry the plugin cannot take out: without its routes and
-    the catch-all route, that role's holders would run in the default profile after the next restart. Such a
-    server is kept as paused (its routes and the plugin's base, no admission) until the role is out.
+@dataclass
+class _Hold:
+    desired: Desired
+    unrouted: list[Server] = field(default_factory=list)   # dormant servers it could not keep routed
+    orphans: list[str] = field(default_factory=list)       # servers kept routed for their orphaned routes
+    orphans_lost: list[str] = field(default_factory=list)  # servers with orphaned routes it could not keep routed
+    unrecorded: set[str] = field(default_factory=set)      # route names kept only as orphans: no ledger record
 
-    Returns the desired configuration with those servers, and the servers it could not keep routed (no member
-    profile and no general member profile to route them to)."""
+
+def _orphaned(default_doc: Any, led: dict) -> list[dict]:
+    """The plugin's routes in the default profile's file, named as :func:`~.desired.routes` names them, that the
+    ledger has no record of (it was lost or replaced): orphaned. A route of another scheme, such as plugin 3.x's,
+    is never orphaned (``migrate`` replaces it)."""
+    known = set(led.get("routes") or {})
+    return [e for e in own_routes(default_doc) if scheme_parts(e.get("name")) and e.get("name") not in known]
+
+
+def _orphaned_servers(orphaned: list[dict], routed: set[str]) -> list[Server]:
+    """The servers of orphaned routes other than ``routed``: the guild from the route's name, the member profile
+    from its members route, the operators' profile from its operator routes."""
+    members: dict[str, str] = {}
+    owners: dict[str, str] = {}
+    for entry in orphaned:
+        parts = scheme_parts(entry.get("name")) or ()
+        if parts[:1] != ("server",) or parts[1] in routed:
+            continue
+        if parts[2] == "members":
+            members[parts[1]] = str(entry.get("profile") or "")
+        else:
+            owners.setdefault(parts[1], str(entry.get("profile") or "default"))
+    return [Server(guild_id=g, state="paused", member_profile=members.get(g, ""),
+                   owner_profile=owners.get(g, "default")) for g in sorted(set(members) | set(owners))]
+
+
+def _hold(desired: Desired, default_doc: Any, outside: dict[str, str], led: dict) -> _Hold:
+    """Keep the routes of a server the plugin would no longer route while Hermes' allowlist may hold its member
+    role by an entry the plugin cannot take out: without its routes and the catch-all route, that role's holders
+    would run in the default profile after the next restart. Such a server is kept as paused (its routes and the
+    plugin's base, no admission):
+
+    * a server the store knows (deactivated, or without a member profile) while the allowlist holds its member
+      role by such an entry;
+    * a server whose routes stand in the file without a record in the ledger (orphaned: the ledger was lost or
+      replaced, with the store, so nobody knows the member role) while the allowlist (or
+      ``DISCORD_ALLOWED_ROLES``) holds any entry the ledger does not own. Their routes get no ledger record, so
+      they stay held until no such entry is left.
+
+    A server it cannot route (no member profile and no general member profile, from the store or the catch-all
+    route) is left out; the report says so."""
     held = [s for s in desired.dormant if any(r in outside for r in s.member_roles)]
-    if not held:
-        return desired, []
+    orphaned = _orphaned(default_doc, led) if outside else []
+    lone = _orphaned_servers(orphaned, {s.guild_id for s in desired.servers + tuple(held)})
+    if not held and not lone:
+        return _Hold(desired)
     general = desired.general_profile or next(
         (str(e.get("profile")) for e in own_routes(default_doc) if e.get("name") == route_name("catch-all")
          and e.get("profile")), None)
     owners = set(desired.owner_profiles()) | {"default"}
     promoted, unrouted = [], []
-    for server in held:
+    for server in held + lone:
         # a profile chosen for operators since is no member profile: then the general member profile
         member = next((p for p in (server.member_profile, general) if p and p not in owners), None)
         if not (member and general) or general in owners:
@@ -449,7 +497,41 @@ def _hold(desired: Desired, default_doc: Any, outside: dict[str, str]) -> tuple[
         promoted.append(replace(server, state="paused", member_profile=member))
     members = {s.member_profile for s in list(desired.servers) + promoted} | {general}
     promoted = [replace(s, owner_profile="default") if s.owner_profile in members else s for s in promoted]
-    return replace(desired, general_profile=general, servers=desired.servers + tuple(promoted)), unrouted
+    kept = replace(desired, general_profile=general, servers=desired.servers + tuple(promoted))
+    lone_ids = {s.guild_id for s in lone}
+    without = replace(kept, servers=desired.servers + tuple(s for s in promoted if s.guild_id not in lone_ids))
+    unrecorded = ({str(e.get("name")) for e in orphaned} & {e["name"] for e in routes(kept)}) \
+        - {e["name"] for e in routes(without)}
+    return _Hold(kept, unrouted=[s for s in unrouted if s.guild_id not in lone_ids],
+                 orphans=sorted(s.guild_id for s in promoted if s.guild_id in lone_ids),
+                 orphans_lost=sorted(s.guild_id for s in unrouted if s.guild_id in lone_ids), unrecorded=unrecorded)
+
+
+def _name_orphans(report: Report, hold: _Hold, outside: dict[str, str]) -> None:
+    """Say why orphaned routes stay (or why they could not)."""
+    if not (hold.orphans or hold.orphans_lost):
+        return
+    by_place: dict[str, list[str]] = {}
+    for role, where in outside.items():
+        by_place.setdefault(where, []).append(role)
+    entries = "; ".join(f"{', '.join(sorted(roles))} in {where}" for where, roles in sorted(by_place.items()))
+    places = " and ".join(sorted(by_place))
+
+    def head(servers: list[str]) -> str:
+        return (f"config.yaml holds routes of the plugin that its record (managed.json) does not know (server "
+                f"{', '.join(servers)}), and Hermes' Discord allowlist holds entries the plugin did not write "
+                f"({entries})")
+
+    restore = "(or restore plugin-data/ctx_discord_policy from a backup), then apply"
+    if hold.orphans:
+        report.problems.append(f"{head(hold.orphans)}: the routes stay, with the catch-all route and "
+                               "multiplex_profiles, while it holds any such entry, as each may be a member role whose "
+                               "holders would run in the default profile without them. Take the member roles out of "
+                               f"{places} by hand {restore}")
+    if hold.orphans_lost:
+        report.problems.append(f"{head(hold.orphans_lost)}, and there is no catch-all route or general member "
+                               "profile to keep those servers routed: the holders of a member role among them run "
+                               f"in the default profile. Take the member roles out of {places} by hand now {restore}")
 
 
 def _name_allowlisted(report: Report, desired: Desired, outside: dict[str, str], admitted: set[str],

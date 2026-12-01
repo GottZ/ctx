@@ -150,3 +150,35 @@ def test_with_the_ledger_lost_a_member_role_in_the_allowlist_keeps_the_routes_he
     assert cfg.multiplex_profiles is True
     discord = next(pc for key, pc in cfg.platforms.items() if str(getattr(key, "value", key)) == "discord")
     assert ROLE in read_list((getattr(discord, "extra", None) or {}).get("allowed_roles"))[0]
+
+
+def test_with_the_store_and_the_ledger_lost_the_routes_hermes_loads_stay_while_the_allowlist_holds_its_entries(root):
+    """The plugin's data directory is lost after members were let in (store and ledger together): the plugin's
+    routes stand in config.yaml without a record, and the member role is an entry of the allowlist the plugin did
+    not write now. Runs with nothing configured (no general member profile either) keep the routes, the catch-all
+    route and multiplexing, read back through Hermes' own loader, and the hooks count the configuration as
+    managed."""
+    import shutil
+    from dataclasses import replace
+
+    from dsp import hermes_api
+    from dsp.managed.apply import apply
+    from dsp.managed.docpath import read_list
+    from dsp.policy import hooks
+
+    apply(_desired(), root=root, start=_start(False))
+    assert apply(_desired(), root=root, start=_start(True)).admitted == [GUILD]
+    shutil.rmtree(hermes_api.plugin_data_dir(root))
+    lost = replace(_desired(state=None), general_profile=None)
+    for _ in range(2):
+        report = apply(lost, root=root, start=_start(True))
+        assert any("managed.json" in p and "by hand" in p for p in report.problems), report.problems
+    cfg = hermes_api.effective_gateway_config(root)
+    routes = {r.name: r.profile for r in cfg.profile_routes}
+    assert routes.get("ctx_discord_policy:catch-all") == "members"
+    assert routes.get(f"ctx_discord_policy:server:{GUILD}:members") == "members"
+    assert routes.get(f"ctx_discord_policy:server:{GUILD}:operator:{OP}") == "default"
+    assert cfg.multiplex_profiles is True
+    discord = next(pc for key, pc in cfg.platforms.items() if str(getattr(key, "value", key)) == "discord")
+    assert ROLE in read_list((getattr(discord, "extra", None) or {}).get("allowed_roles"))[0]
+    assert hooks.managing(root)

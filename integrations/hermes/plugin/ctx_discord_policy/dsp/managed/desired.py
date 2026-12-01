@@ -97,6 +97,22 @@ def is_own_route(entry: object) -> bool:
     return isinstance(entry, dict) and str(entry.get("name") or "").startswith(ROUTE_PREFIX)
 
 
+def scheme_parts(name: object) -> Optional[tuple[str, ...]]:
+    """The parts after the prefix of a route name :func:`routes` writes (``catch-all``, ``operator:<user>``,
+    ``server:<guild>:members``, ``server:<guild>:operator:<user>``); None for any other name, such as the 3.x
+    route ``ctx_discord_policy:<bot>:<guild>`` that ``migrate`` replaces."""
+    text = str(name or "")
+    if not text.startswith(ROUTE_PREFIX):
+        return None
+    parts = tuple(text[len(ROUTE_PREFIX):].split(":"))
+    if parts == ("catch-all",) or (len(parts) == 2 and parts[0] == "operator" and parts[1]):
+        return parts
+    if parts[0] == "server" and len(parts) >= 3 and parts[1] and (
+            parts[2:] == ("members",) or (len(parts) == 4 and parts[2] == "operator" and parts[3])):
+        return parts
+    return None
+
+
 # ── per-file wishes ──────────────────────────────────────────────────────────────────────────────────
 
 @dataclass

@@ -187,3 +187,41 @@ def test_migrate_with_a_members_profile_writes_4_0_routes_in_one_step(world, cap
     assert guild["state"] == "pending" and guild["admission"]["member_role"] == GUILD
     assert list(manage.store_path(world.root).parent.glob("policy.json.bak-1-*"))
     assert "allowed_roles" not in world.read("default").get("discord", {})           # members after a restart
+
+
+@pytest.mark.parametrize("flags", [(), ("--members-profile", "members", "--role", "everyone")])
+def test_migrate_replaces_the_3x_route_while_the_allowlist_holds_entries_the_plugin_did_not_write(world, capsys,
+                                                                                                    flags):
+    """Migrating from 3.x, the ledger is empty and the allowlist holds a role 4.0 did not write: the 3.x route is
+    not one of 4.0's routes the ledger lost (those stay while such an entry is there), so it is replaced (with
+    4.0's routes when a member profile is chosen) or taken out."""
+    v1 = {"schema": 1, "audit": [], "bots": {BOT: {"guilds": {GUILD: {
+        "state": "active", "rev": 3, "bound_by": "cli", "bound_at": None,
+        "identity": {"bot_name": "", "wake_names": [], "greetings": [], "reaction_emoji": None},
+        "conversation": {"ambient_channels": [], "excluded_channels": [], "language": "English"},
+        "prompts": {"guild": "", "guild_in_operator_lane": False, "history": [], "template_overrides": {}},
+        "progress": {"grouping": "default"},
+        "worklog": {"channel": None, "archive_minutes": 1440, "final_to_origin": True},
+        "lanes": {"channel_history": {"enabled": True, "max_limit": 100}, "permalink_hydration": True,
+                  "skills": [], "knowledge": []},
+        "operator_lane": {"channel_hydration": True}, "managers": {"mode": "discord_admins", "role_ids": []},
+        "audit_channel": None, "updated_by": None, "updated_at": None,
+        "routing": {"profile": "owner", "set_by": "op", "set_at": None},
+        "models": {"public": None, "operator": None, "public_choices": [], "manager_pick": None,
+                   "on_unavailable": "profile"}}}}}}
+    world.make_profile("owner", {"model": {"default": "m"}})
+    manage.store_path(world.root).write_text(json.dumps(v1), encoding="utf-8")
+    cfg = world.read("default")
+    cfg["discord"]["allowed_roles"] = [ROLE]
+    cfg["profile_routes"] = [{"name": f"ctx_discord_policy:{BOT}:{GUILD}", "platform": "discord",
+                              "guild_id": GUILD, "profile": "owner"}]
+    world.write("default", cfg)
+    assert run("migrate", *flags) == 0
+    out = capsys.readouterr().out
+    routes = [r["name"] for r in world.read("default").get("profile_routes") or []]
+    assert f"ctx_discord_policy:{BOT}:{GUILD}" not in routes and "managed.json" not in out, (routes, out)
+    if flags:
+        assert "ctx_discord_policy:catch-all" in routes and f"ctx_discord_policy:server:{GUILD}:members" in routes
+    else:
+        assert routes == []
+    assert world.read("default")["discord"]["allowed_roles"] == [ROLE]

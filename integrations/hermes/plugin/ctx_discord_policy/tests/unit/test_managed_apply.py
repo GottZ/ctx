@@ -403,6 +403,17 @@ def test_routes_shape(world):
     assert yaml.safe_dump(out)  # plain data
 
 
+def test_the_route_names_the_plugin_writes_are_told_from_3x_and_foreign_names():
+    from dsp.managed.desired import scheme_parts
+
+    written = routes(desired(server(owner_profile="owner"), operators=(OP, OP2)))
+    assert all(scheme_parts(r["name"]) for r in written)
+    for name in (f"ctx_discord_policy:{OP}:{GUILD}", "ctx_discord_policy:", "ctx_discord_policy:server:",
+                 f"ctx_discord_policy:server:{GUILD}", f"ctx_discord_policy:server:{GUILD}:operator",
+                 "ctx_discord_policy:operator:", "ctx_discord_policy:catch-all:x", "theirs", None):
+        assert scheme_parts(name) is None, name
+
+
 def test_no_server_means_no_routes():
     assert routes(Desired(operators=(OP,), general_profile="members")) == []
 

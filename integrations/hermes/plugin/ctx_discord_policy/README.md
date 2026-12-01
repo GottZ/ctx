@@ -102,6 +102,10 @@ written it keeps its server pending: remove it there, then finish. While Hermes'
 a known server that the plugin did not write or no longer owns, deactivating or `uninstall` keeps that server's
 routes, the catch-all route and `multiplex_profiles`; the report names the role. Remove it by hand, then `apply`.
 Never delete `managed.json`: if it is damaged, restore it from a backup or repair its JSON.
+Keep the whole directory `plugin-data/ctx_discord_policy/` (`policy.json` with `managed.json`) in your backups:
+if it is lost, the plugin's routes that `config.yaml` still holds stay, with the catch-all route and
+`multiplex_profiles`, while `discord.allowed_roles` or `DISCORD_ALLOWED_ROLES` holds any entry the plugin did not
+write; restore the directory, or take the member roles out by hand, then `apply`.
 
 A member or operators' profile whose `config.yaml` cannot be prepared (unreadable, or a value such as
 `approvals: off`) is left as it is: the servers that use it stay pending and no new route leads there, while a
