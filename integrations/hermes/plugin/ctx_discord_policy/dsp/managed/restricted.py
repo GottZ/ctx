@@ -131,12 +131,25 @@ def check(name: str, root: Optional[Path] = None, *, unlocked: Iterable[str] = (
         config, changed, why = _as_prepared(name, home)
         if why:
             return ProfileCheck(name, (why,))
-    result = check_config(name, config, home=home, unlocked=unlocked)
-    loaded = effective_findings(config, home, result.findings, unlocked) if name != "default" else ()
-    env = env_check(home, unlocked) if name != "default" else ()
     state = workspace.inspect(home)[0]
-    extra = home_problems(name, home, pending=prepared and changed,
-                          workspace_pending=prepared and state == workspace.MISSING, config=config)
+    return check_with_config(name, home, config, unlocked=unlocked, pending=prepared and changed,
+                             workspace_pending=prepared and state == workspace.MISSING)
+
+
+def check_with_config(name: str, home: Path, config: Optional[dict[str, Any]], *, unlocked: Iterable[str] = (),
+                      platform_plugins: Optional[Iterable[str]] = None, pending: bool = False,
+                      workspace_pending: bool = False) -> ProfileCheck:
+    """The rules above for profile ``name`` whose home is ``home``, with ``config`` (plain data, ``None`` = missing or
+    unreadable) as its ``config.yaml``: the file as written, the same file as Hermes loads it, its ``.env`` and its
+    home, each with the operator's ``unlocked`` entries. :func:`check` reads the file (or prepares it in memory);
+    the configuration manager passes the file it is about to write (``pending``, ``workspace_pending``: see
+    :func:`home_problems`). One composition for both, so the two can never see a profile differently."""
+    plugins = None if platform_plugins is None else frozenset(platform_plugins)
+    result = check_config(name, config, home=home, platform_plugins=plugins, unlocked=unlocked)
+    loaded = effective_findings(config, home, result.findings, unlocked=unlocked, platform_plugins=plugins) \
+        if name != "default" else ()
+    env = env_check(home, unlocked=unlocked) if name != "default" else ()
+    extra = home_problems(name, home, pending=pending, workspace_pending=workspace_pending, config=config)
     return ProfileCheck(name, result.problems + tuple(f.text for f in loaded) + tuple(f.text for f in env)
                         + tuple(extra), result.findings + loaded + tuple(env))
 
@@ -146,18 +159,19 @@ LOADED_NOTE = (" (in the configuration as Hermes loads it: the administrator's m
 
 
 def effective_findings(config: Optional[dict[str, Any]], home: Optional[Path], raw: Iterable[allowed.Finding] = (),
-                       unlocked: Iterable[str] = ()) -> tuple[allowed.Finding, ...]:
+                       unlocked: Iterable[str] = (), *,
+                       platform_plugins: Optional[Iterable[str]] = None) -> tuple[allowed.Finding, ...]:
     """The allowlist's findings for ``config`` (plain data, as written) the way Hermes loads it for a routed turn
     (:func:`hermes_api.effective_config`) that the file as written (``raw``) does not have, by path; the reason only,
-    never a value. Nothing without Hermes (the plugin's own unit tests); a finding where Hermes is there and cannot
-    answer."""
+    never a value. ``unlocked``: the same operator's entries as for the file as written. Nothing without Hermes (the
+    plugin's own unit tests); a finding where Hermes is there and cannot answer."""
     if config is None or not hermes_api.hermes_available():
         return ()
     loaded = hermes_api.effective_config(config)
     if loaded is None:
         return (allowed.Finding("", allowed.LOCKED, "Hermes cannot say how it loads the profile's config.yaml (its "
                                 "managed overlay, its ${...} references): what a member's turn gets cannot be known"),)
-    ctx = context(home)
+    ctx = context(home, platform_plugins)
     seen = {f.path for f in raw}
     return tuple(allowed.Finding(f.path, f.kind, allowed.why(f.path, f.kind, platforms=ctx.platforms) + LOADED_NOTE)
                  for f in allowed.findings(loaded, context=ctx, unlocked=unlocked) if f.path not in seen)

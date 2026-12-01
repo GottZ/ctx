@@ -41,8 +41,7 @@ from .desired import (Desired, FileWish, Server, default_wish, is_own_route, mem
                       owner_wish, route_name, routes, scheme_parts)
 from .liveness import GatewayStart, gateway_start, in_force, retired_targets, still_routed
 from .reconcile import Change, own_routes, reconcile, verify
-from .restricted import (ProfileCheck, bundled_platform_plugins, check as check_profile, check_config, env_check,
-                         home_problems)
+from .restricted import ProfileCheck, bundled_platform_plugins, check as check_profile, check_with_config
 
 BACKFILL_ENV = "DISCORD_HISTORY_BACKFILL"
 # Environment variables that win over config.yaml for the keys the plugin writes (``adapter.py:_gate_raw``,
@@ -276,17 +275,14 @@ def apply(desired: Desired, *, root: Optional[Path] = None, dry_run: bool = Fals
                     record["created"] = sorted(set(record.get("created") or ()) | set(_to_create(home)))
                     changes.append(Change(profile, "workspace", "mkdir", after=workspace.path(home)))
                 prepared = hermes_api.to_plain(doc) if (path_exists or changes) else None
-                result = check_config(profile, prepared, home=home, platform_plugins=platform_plugins,
-                                      unlocked=desired.unlocked)
-                # The home's own findings (a bot token; Hermes' resolver, which reads the file as it is now)
-                # count once the file is prepared: before this run's write the resolver sees the old file, and
-                # a working directory this run creates is not there yet.
+                # The same composition as the check everywhere else (the file as written and as Hermes loads it,
+                # the .env, the home). The home's own findings (Hermes' resolver, which reads the file as it is
+                # now) count once the file is prepared: before this run's write the resolver sees the old file,
+                # and a working directory this run creates is not there yet.
                 written = any(c.key != "workspace" for c in changes)
-                extra = home_problems(profile, home, pending=written, workspace_pending=profile in workspaces,
-                                      config=prepared)
-                dotenv = env_check(home, unlocked=desired.unlocked)
-                checks[profile] = ProfileCheck(profile, result.problems + tuple(f.text for f in dotenv) + tuple(extra),
-                                               result.findings + dotenv)
+                checks[profile] = check_with_config(profile, home, prepared, unlocked=desired.unlocked,
+                                                    platform_plugins=platform_plugins, pending=written,
+                                                    workspace_pending=profile in workspaces)
             if changes:
                 planned.append((profile, doc, wish, changes))
                 report.changes += changes

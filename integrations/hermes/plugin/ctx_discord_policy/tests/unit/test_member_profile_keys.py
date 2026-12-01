@@ -206,6 +206,91 @@ def test_the_settings_page_takes_the_setting(world):
     _passes_only_with_the_setting(world, lambda: policy_view.Probe().check_profile("members", world.root).ok)
 
 
+def _member_turn_passes(world, monkeypatch) -> bool:
+    """``pre_llm_call`` in the member profile for a member's ordinary turn (no server: no context is built)."""
+    from dsp.instance import Instance
+
+    env = {"HERMES_SESSION_PLATFORM": "discord", "HERMES_SESSION_ACTOR_ID": "100000000000000002"}
+    monkeypatch.setattr(hermes_api, "session_env", lambda name: env.get(name, ""))
+    hooks._CHECKS.clear()
+    member = Instance(plugin_id="ctx_discord_policy", profile="members", home=world.home("members"), root=world.root)
+    result = hooks.make_pre_llm_call(member)(platform="discord", user_message="hello")
+    if result is not None and result.get("action") == "block":
+        assert result["message"] == hooks.TURN_REFUSED
+        return False
+    return True
+
+
+def test_the_member_turn_check_in_the_member_profile_takes_the_setting(world, monkeypatch):
+    """``pre_llm_call`` in a member profile asks the same check (a follow-up Hermes queued past the dispatch hook)."""
+    _passes_only_with_the_setting(world, lambda: _member_turn_passes(world, monkeypatch))
+
+
+# ── the configuration as Hermes loads it sees the same entries ──────────────────────────────────────
+
+# What an administrator's managed overlay lays over the member profile, as Hermes would load it.
+OVERLAY = {"mcp_servers": {"files": {"command": "npx"}}}
+
+
+def _hermes_loads(monkeypatch, overlay) -> None:
+    """Hermes is there (the check reads the configuration as Hermes loads it) and lays ``overlay`` over the member
+    profile's file; its resolver and skill finder agree with the prepared profile."""
+    monkeypatch.setattr(hermes_api, "hermes_available", lambda: True)
+    monkeypatch.setattr(hermes_api, "effective_discord_toolsets", lambda home: frozenset({"ctx_discord_policy"}))
+    monkeypatch.setattr(hermes_api, "skill_names", lambda home: frozenset())
+    monkeypatch.setattr(hermes_api, "effective_config", lambda config: {**config, **overlay})
+
+
+READERS = {
+    "door": lambda w, mp: manage.check_member_profile("members", w.root).ok,
+    "runtime hook": lambda w, mp: (hooks._CHECKS.clear(), hooks.member_profile_ok("members", w.root))[1],
+    "member turn": _member_turn_passes,
+    "configuration manager": lambda w, mp: manage.reconcile(BOT, root=w.root, dry_run=True).checks["members"].ok,
+    "policy": lambda w, mp: "members" in managed_view.eligible(w.root).eligible,
+    "settings page": lambda w, mp: policy_view.Probe().check_profile("members", w.root).ok,
+    "cli": lambda w, mp: _cli("check-profile", "members") == 0,
+}
+
+
+@pytest.mark.parametrize("reader", sorted(READERS))
+def test_every_reader_sees_the_configuration_as_hermes_loads_it_with_the_same_entries(world, monkeypatch, reader):
+    """A key the overlay adds is a finding of the loaded view; the operator's entry that allows it in the file as
+    written allows it there too, at every reader (the configuration manager's own check of a profile it prepares
+    included)."""
+    _settings(world, ALLOW_BOTH)
+    manage.reconcile(BOT, root=world.root)          # the routes stand: a dry run then reports, never refuses
+    _hermes_loads(monkeypatch, OVERLAY)
+    _settings(world, ALLOW_BOTH)
+    assert READERS[reader](world, monkeypatch) is False
+    _settings(world, ALLOW_BOTH + ", mcp_servers")
+    assert READERS[reader](world, monkeypatch) is True
+    _settings(world, "mcp_servers, curator")        # the .env name alone still fails, in the loaded view too
+    assert READERS[reader](world, monkeypatch) is False
+
+
+def test_the_loaded_views_finding_is_named_as_such_and_the_operator_may_allow_it(world, monkeypatch):
+    _settings(world, ALLOW_BOTH)
+    manage.reconcile(BOT, root=world.root)
+    _hermes_loads(monkeypatch, OVERLAY)
+    _settings(world, ALLOW_BOTH)
+    found = {f.path: f for f in manage.check_member_profile("members", world.root).findings}
+    assert found["mcp_servers.files.command"].unlockable and "as Hermes loads it" in found["mcp_servers.files.command"].text
+    checks = manage.reconcile(BOT, root=world.root, dry_run=True).checks["members"]
+    assert {f.path for f in checks.findings} == set(found)                # the configuration manager sees the same
+
+
+@pytest.mark.parametrize("reader", sorted(READERS))
+def test_a_locked_key_in_the_loaded_view_stays_a_finding_whatever_the_operator_allows(world, monkeypatch, reader):
+    _settings(world, ALLOW_BOTH)
+    manage.reconcile(BOT, root=world.root)
+    _hermes_loads(monkeypatch, {"gateway": {"strict": True, "trust_recent_files": False,
+                                            "proxy_url": "https://elsewhere.example"}})
+    _settings(world, ALLOW_BOTH + ", gateway, gateway.proxy_url")
+    assert READERS[reader](world, monkeypatch) is False
+    found = {f.path: f.kind for f in manage.check_member_profile("members", world.root).findings}
+    assert found == {"gateway.proxy_url": allowed.LOCKED}, found
+
+
 # ── locked stays locked ─────────────────────────────────────────────────────────────────────────────
 
 def test_a_locked_path_stays_a_finding_whatever_prefix_the_operator_allows(world):
@@ -231,7 +316,11 @@ def test_a_required_value_cannot_be_allowed_away(world):
 
 # ── no reader can forget the setting ────────────────────────────────────────────────────────────────
 
-CHECKS = {"check", "check_profile", "check_config", "env_check", "findings", "env_findings"}
+CHECKS = {"check", "check_profile", "check_config", "check_with_config", "env_check", "effective_findings",
+          "findings", "env_findings"}
+# Parts of the check that take no operator's entries because nothing they report can be allowed: called inside
+# allowed.py and restricted.py only, never as a check of their own.
+PARTS = {"env_ref_findings"}
 
 
 def _calls(path: Path):
@@ -244,9 +333,9 @@ def _calls(path: Path):
             if isinstance(child, ast.Call):
                 func = child.func
                 if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name) \
-                        and func.value.id in ("restricted", "allowed") and func.attr in CHECKS:
+                        and func.value.id in ("restricted", "allowed") and func.attr in CHECKS | PARTS:
                     found.append((fn, f"{func.value.id}.{func.attr}", child))
-                elif isinstance(func, ast.Name) and func.id in CHECKS - {"check", "findings"}:
+                elif isinstance(func, ast.Name) and func.id in (CHECKS | PARTS) - {"check", "findings"}:
                     found.append((fn, func.id, child))
             visit(child, inner)
 
@@ -256,9 +345,12 @@ def _calls(path: Path):
 
 def test_every_check_outside_the_allowlist_names_the_operators_entries():
     """A new reader of the member-profile check that forgets the operator's ``member_profile_keys`` fails here.
-    Outside ``restricted.py`` and ``allowed.py`` every call names ``unlocked``; ``restricted.check`` itself is
-    called by the door (``manage.check_member_profile``) and the configuration manager (``Desired.unlocked``)
-    only; an empty ``unlocked=()`` only where the settings page asks what a profile carries beyond the list."""
+    Outside ``restricted.py`` and ``allowed.py`` every call names ``unlocked``, the view of the configuration as
+    Hermes loads it (``effective_findings``) included; ``restricted.check`` itself is called by the door
+    (``manage.check_member_profile``) and the configuration manager (``Desired.unlocked``) only, and the check of a
+    configuration in memory (``check_with_config``) by the configuration manager only; an empty ``unlocked=()``
+    only where the settings page asks what a profile carries beyond the list; a part of the check that takes no
+    entries (``env_ref_findings``) nowhere outside the two modules."""
     offenders, doors = [], []
     for path in sorted((PLUGIN_DIR / "dsp").rglob("*.py")):
         rel = path.relative_to(PLUGIN_DIR / "dsp").as_posix()
@@ -267,16 +359,40 @@ def test_every_check_outside_the_allowlist_names_the_operators_entries():
         for fn, name, call in _calls(path):
             keywords = {k.arg: k.value for k in call.keywords}
             where = f"{rel}:{call.lineno} {fn}: {name}"
+            if name.split(".")[-1] in PARTS:
+                offenders.append(where + ": a part of the check, not a check")
+                continue
             if "unlocked" not in keywords:
                 offenders.append(where + " without unlocked=")
                 continue
             value = keywords["unlocked"]
             if isinstance(value, ast.Tuple) and not value.elts and (rel, fn) != ("web/member_profiles.py", "_carried"):
                 offenders.append(where + " with unlocked=()")
-            if name in ("restricted.check", "check_profile"):
-                doors.append((rel, fn))
+            if name in ("restricted.check", "check_profile", "restricted.check_with_config", "check_with_config"):
+                doors.append((rel, fn, name.split(".")[-1]))
     assert not offenders, offenders
-    assert sorted(set(doors)) == [("manage.py", "check_member_profile"), ("managed/apply.py", "check_of")], doors
+    assert sorted(set(doors)) == [("manage.py", "check_member_profile", "check"),
+                                  ("managed/apply.py", "apply", "check_with_config"),
+                                  ("managed/apply.py", "check_of", "check_profile")], doors
+
+
+def test_inside_the_two_modules_every_part_of_the_check_passes_the_entries_on():
+    """``restricted.py`` composes the check: each call of a part that takes the operator's entries passes them on
+    (``unlocked=unlocked``), so the file as written, the configuration as Hermes loads it and the .env see the same
+    entries; ``allowed.env_ref_findings`` reports only what no entry can allow."""
+    path = PLUGIN_DIR / "dsp" / "managed" / "restricted.py"
+    missing = []
+    for fn, name, call in _calls(path):
+        if name.split(".")[-1] in PARTS:
+            continue
+        value = {k.arg: k.value for k in call.keywords}.get("unlocked")
+        if not (isinstance(value, ast.Name) and value.id == "unlocked") and fn != "_carried":
+            missing.append(f"restricted.py:{call.lineno} {fn}: {name}")
+    assert not missing, missing
+    found = allowed.env_ref_findings({"agent": {"system_prompt": "${A}"}, "curator": {"x": "${B}"},
+                                      "model": {"api_key": "${C}"}})
+    assert [f.path for f in found] == ["agent.system_prompt", "curator.x"]
+    assert all(not f.unlockable for f in found)
 
 
 # ── the settings page ───────────────────────────────────────────────────────────────────────────────
