@@ -24,8 +24,10 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import errno
 import os
 import re
+import stat
 import time
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Optional
@@ -203,7 +205,10 @@ def read_config_plain(home: os.PathLike | str) -> Optional[dict[str, Any]]:
     """``config.yaml`` of ``home`` as plain data, or None when it is missing, unreadable or no mapping
     (used by checks that must treat every such case as 'not configured')."""
     path = config_path(home)
-    if not path.is_file():
+    try:
+        if not path.is_file():
+            return None
+    except OSError:                       # it cannot be looked at: unreadable
         return None
     try:
         data = read_config_raw(home)
@@ -224,13 +229,16 @@ def to_plain(value: Any) -> Any:
 _YAML_CACHE: dict[str, tuple[Any, Any]] = {}
 
 
-def read_yaml_cached(path: os.PathLike | str) -> Optional[dict[str, Any]]:
+def read_yaml_cached(path: os.PathLike | str, limit: Optional[int] = None) -> Optional[dict[str, Any]]:
     """A YAML mapping parsed by Hermes' safe loader (``hermes_yaml.safe_load``), cached by the file's signature
-    (mtime, ctime, size, inode); None when missing, unreadable or no mapping. For hot paths (hooks)."""
+    (mtime, ctime, size, inode); None when missing, unreadable, larger than ``limit`` bytes (when given) or no
+    mapping. For hot paths (hooks)."""
     path = Path(path)
     try:
         st = path.stat()
     except OSError:
+        return None
+    if limit is not None and st.st_size > limit:
         return None
     signature = (st.st_mtime_ns, st.st_ctime_ns, st.st_size, st.st_ino)
     cached = _YAML_CACHE.get(str(path))
@@ -539,8 +547,13 @@ def bundle_names(home: os.PathLike | str) -> Optional[frozenset[str]]:
     to the stem). Read with ``hermes_yaml.safe_load`` (published plugin API). ``frozenset()`` without the folder;
     None when a file cannot be read or parsed (the caller fails closed)."""
     folder = bundles_dir(home)
-    if not folder.is_dir():
+    try:
+        if not stat.S_ISDIR(os.stat(folder).st_mode):
+            return frozenset()
+    except (FileNotFoundError, NotADirectoryError):
         return frozenset()
+    except OSError:
+        return None
     try:
         from hermes_yaml import safe_load
     except ImportError:
@@ -551,7 +564,7 @@ def bundle_names(home: os.PathLike | str) -> Optional[frozenset[str]]:
     try:
         for path in sorted(list(folder.glob("*.yaml")) + list(folder.glob("*.yml"))):
             names.add(path.stem)
-            data = safe_load(path.read_text(encoding="utf-8-sig"))
+            data = safe_load(read_small(path).decode("utf-8-sig"))
             if isinstance(data, dict) and str(data.get("name") or "").strip():
                 names.add(str(data["name"]).strip())
     except Exception:
@@ -590,14 +603,14 @@ def tag_safe_display_name(name: Any) -> Optional[str]:
 def dotenv_values(home: os.PathLike | str) -> Optional[dict[str, str]]:
     """The names ``<home>/.env`` assigns, with their values, as Hermes reads the file into the profile's secret
     scope (``agent.secret_scope.load_env_file``, on the published plugin API; a plain ``NAME=value`` reading
-    without Hermes). ``{}`` without the file; None when it exists but cannot be read. Values stay in memory:
-    callers show names only."""
+    without Hermes). ``{}`` without the file; None when it exists but cannot be read (:func:`read_small`: no regular
+    file, or larger than the plugin reads). Values stay in memory: callers show names only."""
     path = Path(home) / ".env"
-    if not path.exists():
-        return {}
     try:
-        path.read_bytes()
-    except OSError:
+        raw = read_small(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return {}
+    except (OSError, ValueError):         # no regular file, unreadable, or larger than the plugin reads
         return None
     try:
         from agent.secret_scope import load_env_file
@@ -609,7 +622,7 @@ def dotenv_values(home: os.PathLike | str) -> Optional[dict[str, str]]:
         except Exception:
             return None
     out: dict[str, str] = {}
-    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+    for line in raw.decode("utf-8", errors="replace").splitlines():
         text = line.strip()
         if not text or text.startswith("#"):
             continue
@@ -619,6 +632,37 @@ def dotenv_values(home: os.PathLike | str) -> Optional[dict[str, str]]:
         if sep and name.strip():
             out[name.strip()] = value.strip().strip("\"'")
     return out
+
+
+# The most a check reads of one small file of a profile's home (the working directory's HEAD, gateway.json,
+# cron/jobs.json, .env, a platform plugin's manifest, a skill bundle): a larger one counts as unreadable.
+SMALL_FILE_LIMIT = 1 << 20
+
+
+def read_small(path: os.PathLike | str, limit: Optional[int] = None) -> bytes:
+    """The bytes of the regular file ``path`` (a symbolic link to one is followed), at most ``limit`` (default
+    :data:`SMALL_FILE_LIMIT`). Raises ``FileNotFoundError`` (or ``NotADirectoryError``) when it is not there, another
+    ``OSError`` when it is no regular file (a folder, a FIFO, a device) or cannot be read, ``ValueError`` when it is
+    larger. Opened without blocking, so a FIFO in its place cannot stall the caller. A check turns each of these into
+    a finding, never into an error that ends a run."""
+    limit = SMALL_FILE_LIMIT if limit is None else limit
+    fd = os.open(os.fspath(path), os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0))
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(errno.EINVAL, "not a regular file", os.fspath(path))
+        chunks: list[bytes] = []
+        size = 0
+        while size <= limit:
+            chunk = os.read(fd, min(1 << 16, limit + 1 - size))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            size += len(chunk)
+        if size > limit:
+            raise ValueError(f"{os.fspath(path)} is larger than {limit} bytes")
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
 
 
 def env_classification() -> tuple[dict[str, str], dict[str, str]]:

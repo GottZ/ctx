@@ -259,12 +259,12 @@ def apply(desired: Desired, *, root: Optional[Path] = None, dry_run: bool = Fals
             home = hermes_api.profile_home(profile, root)
             wish = member_wish(profile, home, hermes_api.skill_names(home) or ()) if is_member \
                 else owner_wishes[profile]
-            path_exists = hermes_api.config_path(home).is_file()
             try:
+                path_exists = hermes_api.config_path(home).is_file()
                 doc = hermes_api.read_config_raw(home)
                 entry = copy.deepcopy(ledger_mod.file_entry(work, profile))
                 changes = reconcile(doc, entry, wish)
-            except (hermes_api.ConfigNotWritable, ValueError) as exc:     # docpath.Conflict is a ValueError
+            except (hermes_api.ConfigNotWritable, ValueError, OSError) as exc:   # docpath.Conflict: a ValueError
                 why = f"config.yaml cannot be prepared: {exc}"
                 unprepared[profile] = why
                 report.problems.append(f"profile {profile!r}: {why}; nothing written there, the servers that use "

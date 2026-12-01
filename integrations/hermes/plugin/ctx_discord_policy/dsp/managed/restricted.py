@@ -54,6 +54,7 @@ A member's turn runs in the routed profile's home with that profile's configurat
 from __future__ import annotations
 
 import json
+import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -84,8 +85,8 @@ def bundled_platform_plugins() -> frozenset[str]:
     names: set[str] = set()
     for manifest in sorted((root / "plugins" / "platforms").glob("*/plugin.yaml")):
         try:
-            text = manifest.read_text(encoding="utf-8")
-        except OSError:
+            text = hermes_api.read_small(manifest).decode("utf-8")
+        except (OSError, ValueError):     # left out: its name is no platform adapter a member profile may enable
             continue
         names.add(f"platforms/{manifest.parent.name}")
         for line in text.splitlines():
@@ -119,10 +120,13 @@ def default_platform_plugins(home: Optional[Path]) -> dict[str, frozenset[str]]:
     for name in sorted(_listed(config.get("_default_plugins_installed"))):
         folder = Path(home) / "plugins" / name
         manifest = folder / "plugin.yaml"
-        if not _PLUGIN_NAME.fullmatch(name) or folder.is_symlink() or not folder.is_dir() \
-                or manifest.is_symlink() or not manifest.is_file():
-            continue
-        data = hermes_api.read_yaml_cached(manifest) or {}
+        try:
+            if not _PLUGIN_NAME.fullmatch(name) or folder.is_symlink() or not folder.is_dir() \
+                    or manifest.is_symlink() or not manifest.is_file():
+                continue
+        except OSError:
+            continue          # cannot be looked at: not counted, so the plugins folder's rule names it
+        data = hermes_api.read_yaml_cached(manifest, limit=hermes_api.SMALL_FILE_LIMIT) or {}
         kind = data.get("kind")
         if str(data.get("name") or "").strip() != name or not isinstance(kind, str) \
                 or kind.strip().lower() != "platform" or any(data.get(key) for key in _DECLARED):
@@ -284,7 +288,11 @@ def home_problems(name: str, home: Path, *, pending: bool = False, workspace_pen
     if config is not None:
         problems += _skill_problems(home, config)
     written = pending and config is not None
-    if name != "default" and (written or hermes_api.config_path(home).is_file()):
+    try:
+        present = written or hermes_api.config_path(home).is_file()
+    except OSError:
+        present = True        # cannot be looked at: Hermes' resolver is asked, and its failure is a finding
+    if name != "default" and present:
         resolved = hermes_api.effective_discord_toolsets(home, config) if written \
             else hermes_api.effective_discord_toolsets(home)
         if resolved is None:
@@ -340,12 +348,12 @@ def _gateway_json_problems(home: Path) -> list[str]:
     """``<home>/gateway.json``: Hermes' legacy base layer of the profile's gateway configuration (malformed reads as
     ``{}``); empty, or ``{}``, is harmless. ``hermes profile create`` does not write one."""
     path = Path(home) / "gateway.json"
-    if not path.exists() and not path.is_symlink():
-        return []
     try:
-        text = path.read_text(encoding="utf-8-sig")
+        text = hermes_api.read_small(path).decode("utf-8-sig")
         data = json.loads(text) if text.strip() else {}
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError) as exc:  # also no regular file (a FIFO), or larger than the plugin reads
+        if isinstance(exc, FileNotFoundError) and not os.path.islink(path):
+            return []
         return [f"{path} cannot be read ({exc.__class__.__name__}): Hermes reads it as the base of the profile's gateway "
                 "configuration"]
     if data in ({}, None):
@@ -357,12 +365,12 @@ def _gateway_json_problems(home: Path) -> list[str]:
 
 def _cron_problems(home: Path) -> list[str]:
     jobs_file = Path(home) / "cron" / "jobs.json"
-    if not jobs_file.exists():
-        return []
     try:
-        data = json.loads(jobs_file.read_text(encoding="utf-8"))
+        data = json.loads(hermes_api.read_small(jobs_file).decode("utf-8"))
         jobs = data.get("jobs") if isinstance(data, dict) else data
-    except (OSError, ValueError):
+    except (FileNotFoundError, NotADirectoryError):
+        return []
+    except (OSError, ValueError):         # also no regular file (a FIFO), or larger than the plugin reads
         return [f"{jobs_file} cannot be read: whether the gateway runs cron jobs in this profile cannot be known"]
     if jobs:
         return [f"{jobs_file} holds cron jobs: the gateway runs them in this profile, with its configuration and "

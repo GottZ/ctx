@@ -4,6 +4,7 @@ resolver, and the check of a profile as the plugin would prepare it (no Hermes n
 from __future__ import annotations
 
 import os
+from pathlib import Path
 
 import pytest
 from fakes.managed_world import World, member_profile_config
@@ -858,3 +859,173 @@ def test_the_managed_env_is_checked_like_the_profiles_own(world, monkeypatch):
     assert "env:OPENROUTER_API_KEY" not in found and not any("http://x" in p for p in result.problems)
     monkeypatch.setattr(hermes_api, "managed_env_values", lambda: None)
     assert any("managed .env cannot be read" in p for p in check(world).problems)
+
+
+# ── a file of the home that cannot be read, decoded, or is too large: a finding, never an error ──────────────────
+
+def _denied(monkeypatch, target):
+    """What the kernel answers for ``target`` (and below it) when this process may not search the folder that holds
+    it: EACCES, in the calls the readers make (``os.stat``/``os.lstat``, which pathlib asks, ``os.open``,
+    ``os.listdir``/``os.scandir``)."""
+    exact = os.fspath(target)
+
+    def hit(path) -> bool:
+        if not isinstance(path, (str, bytes, os.PathLike)):
+            return False
+        text = os.fsdecode(os.fspath(path))
+        return text == exact or text.startswith(exact + os.sep)
+
+    for name in ("stat", "lstat", "open", "listdir", "scandir"):
+        real = getattr(os, name)
+
+        def guarded(path, *args, _real=real, **kwargs):
+            if hit(path):
+                raise PermissionError(13, "Permission denied", os.fsdecode(os.fspath(path)))
+            return _real(path, *args, **kwargs)
+
+        monkeypatch.setattr(os, name, guarded)
+
+
+def _spoil(path, how, monkeypatch):
+    """Put something other than a readable small text file at ``path``."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.exists() or path.is_symlink():
+        path.unlink()
+    if how == "binary":
+        path.write_bytes(b"\xff\xfe\x00 not utf-8 \xc3\x28\n")
+    elif how == "folder":
+        path.mkdir()
+    elif how == "too large":
+        path.write_bytes(b" " * (hermes_api.SMALL_FILE_LIMIT + 1))
+    elif how == "fifo":
+        os.mkfifo(path)                                      # a reader that blocks on it would never return
+    elif how == "unsearchable":
+        path.write_text("{}\n", encoding="utf-8")
+        _denied(monkeypatch, path)
+
+
+SPOILS = ["binary", "folder", "too large", "unsearchable"] + (["fifo"] if hasattr(os, "mkfifo") else [])
+HEAD_PATH = (workspace.DIRNAME, workspace.NAME, ".git", "HEAD")
+
+
+@pytest.mark.parametrize("how", SPOILS)
+def test_a_working_directory_whose_head_cannot_be_read_is_bad(world, monkeypatch, how):
+    home = world.home("members")
+    _spoil(home.joinpath(*HEAD_PATH), how, monkeypatch)
+    state, why = workspace.inspect(home)
+    assert state == workspace.BAD and why, (state, why)
+
+
+def test_a_head_hermes_reads_as_the_plugins_still_passes(world):
+    """A line end of ``\\r\\n`` reads as the plugin's ``HEAD`` (as before: universal newlines), so a workspace
+    written on Windows stays the plugin's."""
+    home = world.home("members")
+    home.joinpath(*HEAD_PATH).write_bytes(workspace.HEAD.replace("\n", "\r\n").encode("utf-8"))
+    assert workspace.inspect(home) == (workspace.OK, None)
+
+
+@pytest.mark.parametrize("state", ["active", "paused"])
+def test_a_head_that_is_not_utf8_fails_the_profile_and_never_stops_the_apply(world, state):
+    """The member profile's working directory holds a ``HEAD`` that is not UTF-8: the profile fails its check, and
+    the apply still writes the default profile, so a pause takes the member role out of Hermes' allowlist (red
+    before: ``workspace.inspect`` raised UnicodeDecodeError before the check's error handling, and the run ended
+    before the default profile's write)."""
+    apply(desired(), root=world.root, now=world.now)
+    world.restart()
+    assert apply(desired(), root=world.root, now=world.now).admitted == [GUILD]
+    world.home("members").joinpath(*HEAD_PATH).write_bytes(b"ref: refs/heads/\xff\xfe\n")
+    wanted = Desired(operators=(OP,), general_profile="members", caps=Capabilities(),
+                     servers=(Server(GUILD, state, "members", member_roles=(ROLE,)),))
+    report = apply(wanted, root=world.root, now=world.now)
+    assert report.admitted == [] and ROLE not in (world.read("default").get("discord") or {}).get("allowed_roles", [])
+    assert any("working directory is not the plugin's empty folder" in p for p in report.checks["members"].problems)
+    if state == "active":
+        assert "working directory" in report.pending[GUILD], report.pending
+
+
+@pytest.mark.parametrize("how", SPOILS)
+@pytest.mark.parametrize("where, needle", [(("gateway.json",), "gateway.json"), (("cron", "jobs.json"), "jobs.json"),
+                                           ((".env",), ".env cannot be read")])
+def test_a_file_of_the_home_that_cannot_be_read_is_a_finding_never_an_error(world, monkeypatch, how, where, needle):
+    """``gateway.json``, ``cron/jobs.json`` and ``.env`` that are not a readable small file (a folder, a FIFO, larger
+    than the plugin reads, behind a folder it may not search): the check names the file and returns (red before: a
+    FIFO blocked the reader, a folder it may not search raised from ``exists()``, a large file passed unread). A
+    ``.env`` Hermes decodes (it reads invalid UTF-8 as latin-1) is read for its names instead."""
+    _spoil(world.home("members").joinpath(*where), how, monkeypatch)
+    result = check(world)
+    if where == (".env",) and how == "binary":
+        assert not any(".env cannot be read" in p for p in result.problems), result.problems
+        return
+    assert not result.ok and any(needle in p for p in result.problems), result.problems
+
+
+def test_a_binary_env_still_names_what_it_sets(world, classified):
+    (world.home("members") / ".env").write_bytes(b"GATEWAY_PROXY_URL=\xff\xfe\n")
+    result = check(world)
+    assert [(f.path, f.kind) for f in result.findings] == [("env:GATEWAY_PROXY_URL", "locked")], result.problems
+
+
+def test_a_platform_manifest_of_hermes_that_cannot_be_decoded_is_left_out(world, tmp_path, monkeypatch):
+    """Hermes' own ``plugins/platforms/*/plugin.yaml``: one that is not UTF-8, or a folder of that name, is left out
+    (its name is then no platform adapter the member profile may enable), never an error that stops an apply (red
+    before: UnicodeDecodeError)."""
+    platforms = tmp_path / "hermes" / "plugins" / "platforms"
+    (platforms / "good").mkdir(parents=True)
+    (platforms / "good" / "plugin.yaml").write_text("name: good-adapter\nkind: platform\n", encoding="utf-8")
+    (platforms / "binary").mkdir()
+    (platforms / "binary" / "plugin.yaml").write_bytes(b"name: \xff\xfe\n")
+    (platforms / "folder" / "plugin.yaml").mkdir(parents=True)
+    monkeypatch.setattr(hermes_api, "project_root", lambda: tmp_path / "hermes")
+    assert restricted.bundled_platform_plugins() == {"platforms/good", "good-adapter"}
+    assert apply(desired(), root=world.root, now=world.now).checks["members"].ok
+
+
+@pytest.mark.parametrize("how", ["too large", "unsearchable"])
+def test_a_default_platform_plugin_that_cannot_be_read_does_not_count_and_is_a_finding(world, monkeypatch, how):
+    _default_platform(world, "qqbot")
+    manifest = world.home("members") / "plugins" / "qqbot" / "plugin.yaml"
+    if how == "too large":
+        manifest.write_text("name: qqbot\nkind: platform\n" + "#" * hermes_api.SMALL_FILE_LIMIT, encoding="utf-8")
+    else:
+        _denied(monkeypatch, manifest)
+    assert "qqbot" not in restricted.default_platform_plugins(world.home("members"))
+    result = check(world)
+    assert not result.ok and any("qqbot" in p for p in result.problems), result.problems
+
+
+def test_a_bundle_folder_this_process_may_not_search_is_a_finding(world, tmp_path, monkeypatch):
+    folder = tmp_path / "bundles"
+    folder.mkdir()
+    monkeypatch.setenv("HERMES_BUNDLES_DIR", str(folder))
+    _denied(monkeypatch, folder)
+    assert any("HERMES_BUNDLES_DIR" in p for p in check(world).problems)
+
+
+class _Unstatable(type(Path())):
+    """A ``config.yaml`` whose ``stat`` gives EACCES (a folder of the home this process may not search)."""
+
+    def is_file(self, *args, **kwargs):
+        raise PermissionError(13, "Permission denied", str(self))
+
+    def exists(self, *args, **kwargs):
+        raise PermissionError(13, "Permission denied", str(self))
+
+
+@pytest.mark.parametrize("state", ["active", "paused"])
+def test_a_member_config_that_cannot_be_looked_at_leaves_the_profile_unprepared_and_the_apply_goes_on(
+        world, monkeypatch, state):
+    """``config.yaml`` of the member profile cannot be looked at: the check fails and the apply goes on to the default
+    profile's write (red before: PermissionError from ``is_file`` ended the run before it)."""
+    apply(desired(), root=world.root, now=world.now)
+    world.restart()
+    assert apply(desired(), root=world.root, now=world.now).admitted == [GUILD]
+    real = hermes_api.config_path
+    members = world.home("members")
+    monkeypatch.setattr(hermes_api, "config_path",
+                        lambda home: _Unstatable(real(home)) if Path(home) == members else real(home))
+    assert not check(world).ok
+    wanted = Desired(operators=(OP,), general_profile="members", caps=Capabilities(),
+                     servers=(Server(GUILD, state, "members", member_roles=(ROLE,)),))
+    report = apply(wanted, root=world.root, now=world.now)
+    assert report.admitted == [] and ROLE not in (world.read("default").get("discord") or {}).get("allowed_roles", [])
+    assert not report.checks["members"].ok

@@ -197,7 +197,9 @@ A member or operators' profile whose `config.yaml` cannot be prepared (unreadabl
 `approvals: off`), or a member profile whose working directory cannot be created, is left as it is: the servers
 that use it stay pending and no new route leads there, while a pause or a removal still takes members out. A
 member profile whose check ends in an error (a folder of its home that cannot be read) counts as failing it, the
-same way. Every admission also needs the general member profile (the catch-all route's target) to pass its check.
+same way, and so does one with a file of its home the check cannot read: not a regular file (a folder, a FIFO),
+larger than 1 MiB, or not text where the check needs it (a `HEAD` of the working directory that is not UTF-8). Every
+admission also needs the general member profile (the catch-all route's target) to pass its check.
 
 Every action first records the change in the plugin's store (`policy.json`), then writes Hermes'
 configuration. When that write fails or is refused (a file that does not parse, a package-managed Hermes, a key

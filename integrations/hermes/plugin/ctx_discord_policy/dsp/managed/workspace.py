@@ -28,6 +28,8 @@ import tempfile
 from pathlib import Path
 from typing import Optional
 
+from .. import hermes_api
+
 DIRNAME = "ctx_discord_policy"
 NAME = "workspace"
 HEAD = "ref: refs/heads/main\n"
@@ -83,14 +85,24 @@ def inspect(home: os.PathLike | str) -> tuple[str, Optional[str]]:
                          "recreates it")
         head = git / "HEAD"
         st = _lstat(head)
-        if st is None or not stat.S_ISREG(st.st_mode) or head.read_text(encoding="utf-8") != HEAD:
+        if st is None or not stat.S_ISREG(st.st_mode) or _head_text(head) != HEAD:
             return BAD, f"{head} was changed; remove the folder, the next apply recreates it"
         for name in ("objects", "refs"):
             if not _real_dir(git / name) or os.listdir(git / name):
                 return BAD, f"{git / name} was changed; remove the folder, the next apply recreates it"
-    except OSError as exc:
+    except (OSError, ValueError) as exc:
         return BAD, f"{folder} cannot be read ({exc})"
     return OK, None
+
+
+def _head_text(head: Path) -> Optional[str]:
+    """``HEAD`` as text, line ends read as ``read_text`` reads them; None when it is longer than the plugin's, not
+    UTF-8, or cannot be read (a folder the process may not search): then it is not the plugin's."""
+    try:
+        text = hermes_api.read_small(head, limit=4 * len(HEAD)).decode("utf-8")
+    except (OSError, ValueError):
+        return None
+    return text.replace("\r\n", "\n").replace("\r", "\n")
 
 
 def create(home: os.PathLike | str, created: Optional[list[str]] = None) -> list[str]:
