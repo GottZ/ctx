@@ -17,7 +17,9 @@ that pass. See the README, "The member-profile check", "Without the plugin" and 
   profile's working directory; a member profile without `terminal.cwd` resolved them in the home directory of the
   user the gateway runs as (executed on Hermes 0.23.2, 0.23.5 and main: a file there reached the turn). With an
   absolute path, `@file:` and `@folder:` also reach the member profile's cache of attachments: the attachments of
-  every member routed into that profile. `@url:` had the host fetch a page. The context files of the working
+  every member routed into that profile, and the `composer-pastes` folder of the Hermes root, where Hermes Desktop
+  keeps the large text pastes of the default profile's sessions, from every member profile. `@url:` had the host
+  fetch a page. The context files of the working
   directory (`AGENTS.md`, `CLAUDE.md`, `.hermes.md`, `.cursorrules`) and the profile's `MEMORY.md` and `USER.md`
   (which a clone of the operator's profile copies) were in members' system prompt. A member who typed `/<skill>`
   or a skill bundle's `/<name>` loaded a skill of the member profile into the turn; Hermes asks no admin right for

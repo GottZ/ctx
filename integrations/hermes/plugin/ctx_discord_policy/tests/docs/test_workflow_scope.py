@@ -120,6 +120,21 @@ def test_the_protection_claims_say_where_the_protection_is():
         in text
 
 
+def test_the_claims_about_separate_member_profiles_name_the_roots_desktop_pastes():
+    """Without the plugin, a member of any member profile reaches the ``composer-pastes`` folder of the Hermes root
+    (``tests/contract/test_member_profile.py``, the gap test): separate member profiles per server do not close it.
+    Every place that says what separate profiles or the loaded plugin keep out names it."""
+    readme = " ".join(_readme().split())
+    separate = readme.split("Separate member profiles per server", 1)[1].split("How the loaded plugin", 1)[0]
+    assert "`composer-pastes`" in separate and "every member profile" in separate, separate
+    safety = readme.split("## Safety in short", 1)[1].split("- **Authority lives on the host.**", 1)[0]
+    assert "`composer-pastes`" in safety and "either way" in safety, safety
+    intro = readme.split("## How it works", 1)[0]
+    assert "`composer-pastes`" in intro
+    manifest = " ".join(_manifest()["description"].split())
+    assert "Desktop pastes of the Hermes root" in manifest
+
+
 def test_the_readme_claims_for_the_history_backfill_only_what_it_keeps_out():
     """``history_backfill: false`` keeps the channel history out of members' turns, not the message a member replies
     to and its text attachments (``tests/contract/test_member_profile.py``); a reply to Hermes' expansion marks is

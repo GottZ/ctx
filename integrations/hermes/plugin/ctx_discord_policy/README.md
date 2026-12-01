@@ -14,7 +14,8 @@ privileged, everyone else restricted" (`website/docs/user-guide/multi-profile-ga
 `user_id` routes). The plugin writes that configuration for you, only when you act. Hermes applies it whether the
 plugin is loaded or not: where members' messages run, their tools, file delivery, commands, skills and cards hold
 through Hermes' configuration alone. What only the loaded plugin holds back are members' `@` references to the
-attachments in the member profile's cache and `@url:`, which has the host fetch a page ("Without the plugin").
+attachments in the member profile's cache and to Hermes Desktop's pastes in the Hermes root (`composer-pastes`), and
+`@url:`, which has the host fetch a page ("Without the plugin").
 While it is loaded, the plugin also adds each server's guidance, name and reply language to the turns, quotes
 linked messages, and keeps a second line of checks.
 
@@ -269,13 +270,15 @@ pings), and the second line of checks. What a member can reach then, in three li
   answer are neutralised before Hermes reads them; in member profiles the plugin registers that filter with
   `hold_stream`, so the answer is sent once, after the filter, instead of streaming.
 
-So **without the plugin a member can read the attachments of other members of the same member profile** with
-`@file:` or `@folder:` and an absolute path, **and have the host fetch an address** with `@url:`. The absolute
-path is no hurdle: the system prompt names the working directory `<profile home>/ctx_discord_policy/workspace`.
-Separate member profiles per server limit what a member reaches to the attachments of that server's members;
-the default profile's and other profiles' attachments are out of reach. No setting of the profile moves or closes
-these folders (read: Hermes fixes their paths), and the plugin does not shorten how long Hermes keeps attachments
-there.
+So **without the plugin a member can read the attachments of other members of the same member profile and the
+Desktop pastes in the Hermes root's `composer-pastes` folder** with `@file:` or `@folder:` and an absolute path,
+**and have the host fetch an address** with `@url:`. The absolute path is no hurdle: the system prompt names the
+working directory `<profile home>/ctx_discord_policy/workspace`.
+Separate member profiles per server limit what a member reaches of members' attachments to those of that server's
+members; the default profile's and other profiles' attachments are out of reach. They do not close the
+`composer-pastes` folder of the Hermes root, where Hermes Desktop keeps the large text pastes of the default
+profile's sessions: every member profile reaches it. No setting of the profile moves or closes these folders
+(read: Hermes fixes their paths), and the plugin does not shorten how long Hermes keeps attachments there.
 
 How the loaded plugin holds them back: `pre_gateway_dispatch` drops a non-operator's message when its text, any
 text Hermes joins to it before it expands references (the channel history it backfills, the text attachments it
@@ -494,8 +497,9 @@ loaded plugin holds those references back ("Without the plugin").
 - **The boundary is Hermes' configuration**, in a pattern Hermes documents. It is not a tenant boundary:
   members the bot admits are inside Hermes' trust envelope (`SECURITY.md` of Hermes) and get what the member
   profile gives them. Give it nothing you would not give them. Members' `@` references to the attachments in the
-  member profile's cache and `@url:` only the loaded plugin holds back ("Without the plugin"); one member profile
-  per server keeps members of different servers from each other's attachments either way.
+  member profile's cache and to the Desktop pastes in the Hermes root's `composer-pastes` folder, and `@url:`, only
+  the loaded plugin holds back ("Without the plugin"); one member profile per server keeps members of different
+  servers from each other's attachments either way, but not from those pastes, which every member profile reaches.
 - **Authority lives on the host.** Operators come from the Hermes configuration only; the plugin's own files
   hold server settings, never authority. The member role says who may talk; it never grants tools.
 - **No Hermes code is changed.** The plugin wraps no Hermes function, assigns nothing to a Hermes class or
