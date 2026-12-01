@@ -220,11 +220,13 @@ export function overview(extra = {}) {
 
 export function settingsBody(extra = {}) {
   return {
-    values: { operators: [OPAL], frame_prompt: '', operator_label: 'the operator', guild_prompt_max_chars: 6000,
-      notify_operators: true, member_search: true },
-    digest: 'digest-1', readable: true, error: null,
+    values: { operators: [OPAL], member_profile_keys: [], frame_prompt: '', operator_label: 'the operator',
+      guild_prompt_max_chars: 6000, notify_operators: true, member_search: true },
+    digest: 'digest-1', readable: true, error: null, ineffective: { member_profile_keys: [] },
     keys: [
       { key: 'operators', label: 'Operators', help: '', kind: 'list' },
+      { key: 'member_profile_keys', label: 'Additional settings a member profile may carry',
+        help: 'Key paths and env:<NAME> the plugin’s list does not classify.', kind: 'key_list' },
       { key: 'frame_prompt', label: 'Operator frame', help: '', kind: 'str' },
       { key: 'operator_label', label: 'Operator label', help: '', kind: 'str' },
       { key: 'guild_prompt_max_chars', label: 'Guidance limit', help: '', kind: 'int' },
@@ -255,6 +257,20 @@ export function previewBody(draft = '', extra = {}) {
   }
 }
 
+// GET /v1/member-profile-keys: what the operator may additionally allow member profiles to carry.
+export function keySuggestions(extra = {}) {
+  return {
+    hermes: true, note: null,
+    suggestions: [
+      { key: 'curator', kind: 'path', why: 'a background fork over the profile’s skills', carried_by: ['members'] },
+      { key: 'env:MY_PROVIDER_REGION', kind: 'env', why: '', carried_by: ['members'] },
+      { key: 'display.runtime_footer', kind: 'path', why: 'the footer field cwd shows a host path', carried_by: [] },
+      { key: 'gateway.bot_loop_guard', kind: 'path', why: '', carried_by: [] }
+    ],
+    ...extra
+  }
+}
+
 // The usual route table for a configured, active server; pass overrides per test.
 export function routes(over = {}) {
   return {
@@ -267,6 +283,7 @@ export function routes(over = {}) {
     'GET /v1/audit': { entries: [], guidance: [] },
     'POST /v1/preview': (req) => previewBody(req.body.draft || ''),
     'GET /v1/settings': settingsBody(),
+    'GET /v1/member-profile-keys': keySuggestions(),
     ...over
   }
 }
