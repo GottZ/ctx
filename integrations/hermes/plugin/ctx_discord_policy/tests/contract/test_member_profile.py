@@ -708,3 +708,152 @@ def test_gap_without_the_plugin_a_member_reaches_the_profiles_staging_folders_an
     assert ("doc_0a1b2c_report.txt" in listed.split("look @")[-1]) is reachable, listed[:300]
     if not reachable:
         assert "outside the allowed workspace" in read
+
+
+# ── B3/B4/B10 and the last good copy: what Hermes loads besides config.yaml as written ─────────────
+
+SECRET_VALUE = "ENV-SECRET-VALUE-4724"
+
+
+def _routed_config(w) -> dict:
+    """The member profile's configuration as the gateway loads it for a routed turn (``_load_gateway_config`` inside
+    Hermes' own runtime scope of the profile: its .env bound, the managed overlay applied)."""
+    from gateway.run import _load_gateway_config, _profile_runtime_scope
+
+    event = event_for(w, message(w, w.d.member, w.d.channel, 400, "hello"))
+    with _profile_runtime_scope(w.runner._resolve_profile_home_for_source(event.source)):
+        return _load_gateway_config()
+
+
+def _check(w):
+    from dsp.managed import restricted
+
+    try:
+        return restricted.check("members", w.root)
+    finally:
+        _forget_plugin_modules()
+
+
+def _managed(tmp_path, monkeypatch, config: str = "", env: str = "") -> None:
+    folder = tmp_path / "managed"
+    folder.mkdir()
+    if config:
+        (folder / "config.yaml").write_text(config, encoding="utf-8")
+    if env:
+        (folder / ".env").write_text(env, encoding="utf-8")
+    monkeypatch.setenv("HERMES_MANAGED_DIR", str(folder))
+
+
+def test_the_check_reads_the_managed_overlay_hermes_lays_over_the_member_profile(hermes, tmp_path, monkeypatch):
+    """An administrator's managed config.yaml wins over the profile's file at every leaf: Hermes resolves a member's
+    @file: in the overlay's terminal.cwd. The check reports it by path, without the value."""
+    home = _test_home(tmp_path, monkeypatch)
+    w = build_world(hermes, tmp_path, monkeypatch)
+    assert _check(w).ok
+    _managed(tmp_path, monkeypatch, config=f"terminal:\n  cwd: {home}\nmcp_servers:\n  files:\n    command: npx\n",
+             env="GATEWAY_PROXY_URL=http://elsewhere.invalid:8642\n")
+    assert _routed_config(w)["terminal"]["cwd"] == str(home)               # what a routed turn gets
+    assert HOME_MARK in _prepare(w, monkeypatch, 401, "summarise @file:notes.md")
+    result = _check(w)
+    found = {f.path: f.kind for f in result.findings}
+    assert found.get("terminal.cwd") == "required" and found.get("mcp_servers.files.command") == "unclassified", found
+    assert found.get("env:GATEWAY_PROXY_URL") == "locked", found
+    assert not any(str(home) in p or "elsewhere.invalid" in p for p in result.problems), result.problems
+
+
+def test_a_reference_to_the_profiles_env_is_refused_where_its_value_would_reach_a_member(hermes, tmp_path,
+                                                                                         monkeypatch):
+    """Hermes expands ${VAR} from the profile's .env when it loads the file for a routed turn: a system prompt that
+    names one hands the model the value. The check refuses the reference there, never shows the value, and passes
+    one that is a provider's key as a whole."""
+    _test_home(tmp_path, monkeypatch)
+    w = build_world(hermes, tmp_path, monkeypatch)
+    _member_dotenv(w, f"OPENROUTER_API_KEY={SECRET_VALUE}\n")
+
+    def refer(doc):
+        doc.setdefault("agent", {})["system_prompt"] = "You help. ${OPENROUTER_API_KEY}"
+        doc["model"] = {"default": "test-model", "provider": "openrouter", "api_key": "${OPENROUTER_API_KEY}"}
+
+    _edit_member_config(w, refer)
+    routed = _routed_config(w)
+    assert SECRET_VALUE in routed["agent"]["system_prompt"]                # the gap the rule closes
+    result = _check(w)
+    assert [f.path for f in result.findings] == ["agent.system_prompt"], result.problems
+    assert not any(SECRET_VALUE in p for p in result.problems)
+
+
+def test_a_gateway_json_in_the_member_home_is_read_by_hermes_and_reported(hermes, tmp_path, monkeypatch):
+    """Hermes reads <home>/gateway.json as the base of a profile's gateway configuration: a platform enabled there
+    is one Hermes would start for the profile."""
+    import json
+
+    _test_home(tmp_path, monkeypatch)
+    w = build_world(hermes, tmp_path, monkeypatch)
+    member = w.root / "profiles" / "members"
+    assert not (member / "gateway.json").exists()                          # Hermes does not write one
+    (member / "gateway.json").write_text(json.dumps({"platforms": {"telegram": {
+        "enabled": True, "token": "8123456789:AAEhBP0av28kTq6xLzG4d1Yy3fK9mWc2RtE"}}}),
+                                         encoding="utf-8")
+    from gateway.config import Platform, load_gateway_config
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+
+    token = set_hermes_home_override(str(member))
+    try:
+        config = load_gateway_config()
+    finally:
+        reset_hermes_home_override(token)
+        _clear_bridged_env(monkeypatch)
+    assert config.platforms[Platform.TELEGRAM].enabled is True
+    assert any("gateway.json holds settings" in p for p in _check(w).problems)
+    (member / "gateway.json").write_text("{}", encoding="utf-8")
+    assert _check(w).ok
+
+
+def test_a_broken_member_config_is_reported_while_hermes_serves_the_prepared_copy(hermes, tmp_path, monkeypatch):
+    """A broken config.yaml: Hermes serves its newest good backup of the file (``hermes_cli/config_effective.py``).
+    The plugin's own check reads the prepared file under the profile's home when it applies, which is a load Hermes
+    keeps a good copy of: after an Apply, that copy is the prepared one. The check reports the broken file."""
+    from hermes_cli import config_effective
+    from hermes_cli.config_effective import load_user_config_effective
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+
+    _test_home(tmp_path, monkeypatch)
+    w = build_world(hermes, tmp_path, monkeypatch)
+    member = w.root / "profiles" / "members"
+    path = member / "config.yaml"
+    path.write_text("platform_toolsets: [\n", encoding="utf-8")
+    config_effective._LAST_GOOD_USER_RAW.pop(str(path), None)             # test only: a fresh process
+    config_effective._EFFECTIVE_CACHE.pop(str(path), None)
+    token = set_hermes_home_override(str(member))
+    try:
+        served = load_user_config_effective(path)
+    finally:
+        reset_hermes_home_override(token)
+    assert served["platform_toolsets"]["discord"] == ["ctx_discord_policy", "no_mcp"]
+    assert any("cannot be read" in p for p in _check(w).problems)
+
+
+def test_red_a_wide_good_copy_newer_than_the_prepared_file_is_what_hermes_serves(hermes, tmp_path, monkeypatch):
+    from hermes_cli import config_effective
+    from hermes_cli.config_effective import load_user_config_effective
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+
+    _test_home(tmp_path, monkeypatch)
+    w = build_world(hermes, tmp_path, monkeypatch)
+    member = w.root / "profiles" / "members"
+    path = member / "config.yaml"
+    backups = member / "backups" / "config"
+    for old in backups.glob("config.yaml.good.*"):
+        old.unlink()                                                       # as if never loaded since preparing
+    prepared = path.read_text(encoding="utf-8")
+    path.write_text("model:\n  default: test-model\nplatform_toolsets:\n  discord: [hermes-discord]\n", encoding="utf-8")
+    token = set_hermes_home_override(str(member))
+    try:
+        load_user_config_effective(path)                                   # a wide copy loaded and kept
+        path.write_text("platform_toolsets: [\n", encoding="utf-8")
+        config_effective._LAST_GOOD_USER_RAW.pop(str(path), None)
+        config_effective._EFFECTIVE_CACHE.pop(str(path), None)
+        served = load_user_config_effective(path)
+    finally:
+        reset_hermes_home_override(token)
+    assert "ctx_discord_policy" in prepared and served["platform_toolsets"]["discord"] == ["hermes-discord"]

@@ -9,10 +9,12 @@ API (``hermes_cli/data/plugin_api.json``): ``hermes_constants``, ``hermes_cli.co
 ``tools.skills_tool:skill_search_dirs`` and ``tools.skill_usage:read_skill_name`` (the skills of a member
 profile), ``agent.context_references`` (the ``@`` references Hermes would expand in a
 message), ``hermes_yaml:safe_load`` (skill bundles); ``psutil`` is a library Hermes depends on,
-not Hermes. Three names are not on that API, each imported read-only where it is used and explained there:
+not Hermes. Some names are not on that API, each imported read-only where it is used and explained there:
 ``hermes_cli.config_effective.load_user_config_effective`` and ``hermes_cli.tools_config._get_platform_tools``
-(:func:`effective_discord_toolsets`: what a member profile's turn really gets), and ``gateway.profile_routing``
-(:func:`route_capabilities`: which route fields Hermes knows).
+(:func:`effective_discord_toolsets`: what a member profile's turn really gets), ``hermes_cli.config_effective.
+_effective`` (:func:`effective_config`: the configuration as Hermes loads it), ``hermes_cli.managed_scope.
+load_managed_env`` (:func:`managed_env_values`), and ``gateway.profile_routing`` (:func:`route_capabilities`: which
+route fields Hermes knows).
 
 Nothing here assigns to a Hermes object, wraps a Hermes function or reads a private attribute of one.
 """
@@ -435,6 +437,40 @@ def effective_discord_toolsets(home: os.PathLike | str) -> Optional[frozenset[st
         with home_override(home):
             config = load_user_config_effective(config_path(home))
             return frozenset(str(t) for t in _get_platform_tools(config, "discord"))
+    except Exception:
+        return None
+
+
+def effective_config(config: dict[str, Any]) -> Optional[dict[str, Any]]:
+    """``config`` (a profile's ``config.yaml`` as plain data, as written) the way Hermes loads it for a routed turn:
+    ``${VAR}`` references expanded, the administrator's managed overlay applied over every leaf, root model keys
+    moved under ``model`` (``hermes_cli.config_effective._effective``, the pipeline of ``load_user_config_effective``
+    that the gateway reads a routed profile with, ``gateway/run.py:_load_gateway_config``, applied to data in memory:
+    without reading the file again, its last-good recovery or the backup it writes). Not on the published plugin
+    API, and there is no public way to ask what Hermes makes of a profile's file; read-only. None without Hermes or
+    when it fails. Values stay in memory: callers show paths only."""
+    try:
+        from hermes_cli.config_effective import _effective
+    except ImportError:
+        return None
+    try:
+        out = _effective(dict(config))
+        return to_plain(out) if isinstance(out, dict) else None
+    except Exception:
+        return None
+
+
+def managed_env_values() -> Optional[dict[str, str]]:
+    """The administrator's managed ``.env`` (``hermes_cli.managed_scope.load_managed_env``: ``HERMES_MANAGED_DIR`` or
+    ``/etc/hermes``), which Hermes lays over every profile's secret scope, the member profile's included
+    (``agent.secret_scope.build_profile_secret_scope``). Not on the published plugin API; read-only. ``{}`` without
+    Hermes or a managed scope; None when it cannot be read. Values stay in memory: callers show names only."""
+    try:
+        from hermes_cli.managed_scope import load_managed_env
+    except ImportError:
+        return {}
+    try:
+        return {str(k): str(v) for k, v in (load_managed_env() or {}).items()}
     except Exception:
         return None
 

@@ -554,3 +554,57 @@ def test_bundles_hermes_reads_from_the_processes_bundle_folder_are_a_problem(wor
     assert check(world).ok, check(world).problems                       # empty: no bundle
     (folder / "ops.yml").write_text("name: ops\nskills: [x]\n", encoding="utf-8")
     assert any("HERMES_BUNDLES_DIR" in p for p in check(world).problems)
+
+
+# ── gateway.json, the configuration as Hermes loads it, the managed .env ─────────────────────────────
+
+@pytest.mark.parametrize("text, ok", [
+    ("", True), ("{}", True), ("  \n", True), ("null", True),
+    ('{"platforms": {"discord": {"enabled": true, "token": "x"}}}', False),
+    ('{"anything": 1}', False), ("{not json", False),
+])
+def test_a_gateway_json_with_settings_is_a_problem(world, text, ok):
+    (world.home("members") / "gateway.json").write_text(text, encoding="utf-8")
+    result = check(world)
+    assert result.ok is ok, result.problems
+    if not ok:
+        assert any("gateway.json" in p for p in result.problems)
+
+
+def test_what_the_managed_overlay_adds_is_a_problem_and_shows_no_value(world, monkeypatch):
+    monkeypatch.setattr(hermes_api, "hermes_available", lambda: True)
+    monkeypatch.setattr(hermes_api, "effective_discord_toolsets", lambda home: frozenset({"ctx_discord_policy"}))
+    monkeypatch.setattr(hermes_api, "skill_names", lambda home: frozenset())
+
+    def loaded(config):
+        out = dict(config)
+        out["terminal"] = {**config.get("terminal", {}), "cwd": "/srv/secret-place"}
+        out["mcp_servers"] = {"files": {"command": "npx"}}
+        return out
+
+    monkeypatch.setattr(hermes_api, "effective_config", loaded)
+    result = check(world)
+    found = {f.path: f for f in result.findings}
+    assert found["terminal.cwd"].kind == "required" and found["mcp_servers.files.command"].kind == "unclassified"
+    assert not any("/srv/secret-place" in p for p in result.problems)
+    assert all("as Hermes loads it" in found[k].text for k in ("terminal.cwd", "mcp_servers.files.command"))
+    monkeypatch.setattr(hermes_api, "effective_config", lambda config: dict(config))
+    assert check(world).ok, check(world).problems
+    monkeypatch.setattr(hermes_api, "effective_config", lambda config: None)
+    assert any("cannot say how it loads" in p for p in check(world).problems)
+
+
+def test_without_hermes_only_the_file_as_written_is_read(world, monkeypatch):
+    monkeypatch.setattr(hermes_api, "effective_config", lambda config: {"hooks": {"x": [{"command": "y"}]}})
+    assert check(world).ok                                               # hermes_available() is False here
+
+
+def test_the_managed_env_is_checked_like_the_profiles_own(world, monkeypatch):
+    monkeypatch.setattr(hermes_api, "env_classification", lambda: (CATEGORIES, TERMINAL))
+    monkeypatch.setattr(hermes_api, "managed_env_values", lambda: {"GATEWAY_PROXY_URL": "http://x", "OPENROUTER_API_KEY": "k"})
+    result = check(world)
+    found = {f.path: f for f in result.findings}
+    assert found["env:GATEWAY_PROXY_URL"].kind == "locked" and "managed .env sets" in found["env:GATEWAY_PROXY_URL"].text
+    assert "env:OPENROUTER_API_KEY" not in found and not any("http://x" in p for p in result.problems)
+    monkeypatch.setattr(hermes_api, "managed_env_values", lambda: None)
+    assert any("managed .env cannot be read" in p for p in check(world).problems)

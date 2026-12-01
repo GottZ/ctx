@@ -305,3 +305,39 @@ def test_the_module_does_no_io():
     source = inspect.getsource(allowed)
     for name in ("open(", "import os", "pathlib", "hermes_api", "subprocess"):
         assert name not in source, name
+
+
+# ── ${VAR} references ────────────────────────────────────────────────────────────────────────────────
+
+@pytest.mark.parametrize("extra, path", [
+    ({"agent": {"system_prompt": "You help. Key: ${OPENROUTER_API_KEY}"}}, "agent.system_prompt"),
+    ({"model": {"openai_runtime": "${RUNTIME}"}}, "model.openai_runtime"),
+    ({"model": {"default": "${MODEL}"}}, "model.default"),
+    ({"personalities": {"kind": {"system_prompt": "${X}"}}}, "personalities.kind.system_prompt"),
+    ({"model": {"api_key": "prefix-${KEY}"}}, "model.api_key"),                # a key built around a reference
+    ({"custom_providers": [{"name": "c", "base_url": "${URL}", "context_length": "${N}"}]},
+     "custom_providers.0.context_length"),
+    ({"discord": {"channel_overrides": {"1": {"system_prompt": "${env:SECRET}"}}}},
+     "discord.channel_overrides.1.system_prompt"),
+])
+def test_a_reference_outside_a_providers_key_or_address_is_refused(extra, path):
+    found = {f.path: f for f in findings(base(**extra), context=CTX)}
+    assert path in found and found[path].kind == LOCKED and "${...} reference" in found[path].text, found
+    assert "OPENROUTER_API_KEY" not in found[path].text and "SECRET" not in found[path].text
+
+
+@pytest.mark.parametrize("extra", [
+    {"model": {"provider": "openrouter", "api_key": "${OPENROUTER_API_KEY}", "base_url": "${OPENROUTER_BASE_URL}"}},
+    {"providers": {"corp": {"api_key": " ${env:CORP_KEY} ", "base_url": "${CORP_URL}"}}},
+    {"custom_providers": [{"name": "c", "base_url": "${URL}", "api_key": "${KEY}"}]},
+    {"model": {"extra_headers": {"Authorization": "Bearer ${TOKEN}"}}},
+    {"agent": {"system_prompt": "costs $5 {per} hour"}},                         # no reference
+])
+def test_references_where_operators_write_them_pass(extra):
+    assert paths(findings(base(**extra), context=CTX)) == []
+
+
+def test_the_reason_without_a_value():
+    assert allowed.why("context.engine", LOCKED).startswith("context.engine is set to a value the check refuses")
+    assert "is not on the list" in allowed.why("brand_new.key", UNCLASSIFIED)
+    assert allowed.why("terminal.cwd", REQUIRED).startswith("terminal.cwd does not hold the value the plugin writes")
