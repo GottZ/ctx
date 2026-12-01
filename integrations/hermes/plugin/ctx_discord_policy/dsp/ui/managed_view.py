@@ -31,7 +31,9 @@ EXPECTED = (Refused, hermes_api.ConfigNotWritable, hermes_api.HermesUnavailable,
 TEXT_MAX = 900
 # What the configuration manager writes into a member profile (``managed.desired.member_wish``), in words.
 MEMBER_PROFILE_ENTRIES = ("platform_toolsets.discord: [ctx_discord_policy, no_mcp]", "gateway.strict: true",
-                          "gateway.trust_recent_files: false")
+                          "gateway.trust_recent_files: false",
+                          "terminal.cwd: the profile's own empty folder ctx_discord_policy/workspace",
+                          "memory.memory_enabled: false", "memory.user_profile_enabled: false")
 
 
 def problem_text(exc: BaseException) -> str:

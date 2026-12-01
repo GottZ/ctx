@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from typing import Optional
+from typing import Any, Optional
 
 from ..capabilities import Capabilities
 
@@ -161,9 +161,9 @@ def owner_wish(profile: str) -> FileWish:
     return FileWish(profile, scalars={"approvals.approvers": []})
 
 
-def member_wish(profile: str) -> FileWish:
-    return FileWish(profile, scalars={
-        "platform_toolsets.discord": list(MEMBER_TOOLSETS),
-        "gateway.strict": True,
-        "gateway.trust_recent_files": False,
-    })
+def member_wish(profile: str, home: Any) -> FileWish:
+    """A member profile's file: the values the allowlist requires (``allowed.REQUIRED_VALUES``), its working
+    directory being ``home``'s (``workspace.path``; the configuration manager creates the folder)."""
+    from . import allowed, workspace
+
+    return FileWish(profile, scalars=allowed.required_values(workspace.path(home)))

@@ -28,7 +28,7 @@ _ABSENT = {"present": False}
 class Change:
     profile: str
     key: str
-    kind: str                     # add | remove | set | restore | routes | drift
+    kind: str                     # add | remove | set | restore | routes | drift | mkdir | rmdir
     before: Any = None
     after: Any = None
 
@@ -40,6 +40,10 @@ class Change:
         if self.kind == "drift":
             return (f"{self.profile}: {self.key} was changed by someone else since the plugin wrote it; left as is "
                     f"({self.after!r})")
+        if self.kind == "mkdir":
+            return f"{self.profile}: creates its empty working directory {self.after}"
+        if self.kind == "rmdir":
+            return f"{self.profile}: removes its working directory {self.before}"
         if self.kind == "routes":
             return f"{self.profile}: profile_routes: {self.after}"
         if self.kind == "restore":

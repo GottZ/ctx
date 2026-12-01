@@ -2,8 +2,8 @@
 
 Order of one :func:`apply`:
 
-1. member profiles (``platform_toolsets.discord``, ``gateway.strict``, ``gateway.trust_recent_files``): inert
-   until a route points there;
+1. member profiles (the values the allowlist requires, ``allowed.REQUIRED_VALUES``, and the profile's empty
+   working directory, created before the file that names it): inert until a route points there;
 2. the operators' profiles (``approvals.approvers: []``): only narrows who answers cards;
 3. the default profile: routes, ``multiplex_profiles``, admin lists, ``approvals.approvers``,
    ``history_backfill``, excluded channels, and the admission entries (member roles, conversation channels) of
@@ -35,6 +35,7 @@ from .. import hermes_api
 from ..store.file import _file_lock
 from . import docpath
 from . import ledger as ledger_mod
+from . import workspace
 from .desired import (Desired, FileWish, Server, default_wish, is_own_route, member_wish, members_route_name,
                       owner_wish, route_name, routes, scheme_parts)
 from .liveness import GatewayStart, gateway_start, in_force
@@ -49,8 +50,12 @@ ENV_KEYS = ("DISCORD_ALLOWED_ROLES", BACKFILL_ENV, "GATEWAY_MULTIPLEX_PROFILES",
             "DISCORD_ALLOW_ALL_USERS", "GATEWAY_ALLOW_ALL_USERS", "DISCORD_IGNORED_CHANNELS",
             "DISCORD_FREE_RESPONSE_CHANNELS", "DISCORD_ALLOW_BOTS")
 _FALSE = ("0", "false", "no", "off")
+# Keys a running gateway does not pick up for what is already running: the routes and admin lists, and the member
+# profile's values a member session's system prompt was built from (a warm session keeps its prompt,
+# ``agent/turn_context.py:1327-1331``, until the gateway restarts or ``hermes sessions refresh-prompts`` runs).
 RESTART_KEYS = ("profile_routes", "multiplex_profiles", "discord.group_allow_admin_from",
-                "discord.allow_admin_from", "discord.history_backfill")
+                "discord.allow_admin_from", "discord.history_backfill", "terminal.cwd", "memory.memory_enabled",
+                "memory.user_profile_enabled")
 
 
 class Refused(RuntimeError):
@@ -232,17 +237,18 @@ def apply(desired: Desired, *, root: Optional[Path] = None, dry_run: bool = Fals
         platform_plugins = bundled_platform_plugins()
         checks: dict[str, ProfileCheck] = {}
         unprepared: dict[str, str] = {}      # profile -> why it could not be prepared
-        member_wishes = _merge([member_wish(p) for p in desired.member_profiles()])
+        member_names = set(desired.member_profiles())
         owner_wishes = _merge([owner_wish(p) for p in desired.owner_profiles() if p != "default"])
-        for profile, wish in [(p, member_wishes[p]) for p in sorted(member_wishes)] + \
-                             [(p, owner_wishes[p]) for p in sorted(owner_wishes)]:
-            is_member = profile in member_wishes
+        workspaces: set[str] = set()         # member profiles whose working directory this run creates
+        for profile in sorted(member_names) + sorted(owner_wishes):
+            is_member = profile in member_names
             if not hermes_api.valid_profile_name(profile) or not hermes_api.profile_exists(profile, root):
                 report.problems.append(f"profile {profile!r} does not exist; nothing written there")
                 if is_member:
                     checks[profile] = ProfileCheck(profile, ("the profile does not exist",))
                 continue
             home = hermes_api.profile_home(profile, root)
+            wish = member_wish(profile, home) if is_member else owner_wishes[profile]
             path_exists = hermes_api.config_path(home).is_file()
             try:
                 doc = hermes_api.read_config_raw(home)
@@ -258,12 +264,21 @@ def apply(desired: Desired, *, root: Optional[Path] = None, dry_run: bool = Fals
                 continue
             work["files"][profile] = entry
             if is_member:
+                state, _why = workspace.inspect(home)
+                if state == workspace.MISSING:
+                    # created before the file that names it (step 5); claimed in the ledger's intent first
+                    workspaces.add(profile)
+                    record = entry.setdefault("workspace", {"path": workspace.path(home), "created": []})
+                    record["created"] = sorted(set(record.get("created") or ()) | set(_to_create(home)))
+                    changes.append(Change(profile, "workspace", "mkdir", after=workspace.path(home)))
                 prepared = hermes_api.to_plain(doc) if (path_exists or changes) else None
-                result = check_config(profile, prepared, platform_plugins=platform_plugins)
+                result = check_config(profile, prepared, home=home, platform_plugins=platform_plugins)
                 # The home's own findings (a bot token; Hermes' resolver, which reads the file as it is now)
-                # count once the file is prepared: before this run's write the resolver sees the old file.
-                extra = [p for p in home_problems(profile, home) if not (changes and p.startswith("Hermes resolves"))]
-                checks[profile] = ProfileCheck(profile, result.problems + tuple(extra))
+                # count once the file is prepared: before this run's write the resolver sees the old file, and
+                # a working directory this run creates is not there yet.
+                written = any(c.key != "workspace" for c in changes)
+                extra = home_problems(profile, home, pending=written, workspace_pending=profile in workspaces)
+                checks[profile] = ProfileCheck(profile, result.problems + tuple(extra), result.findings)
             if changes:
                 planned.append((profile, doc, wish, changes))
                 report.changes += changes
@@ -402,8 +417,15 @@ def apply(desired: Desired, *, root: Optional[Path] = None, dry_run: bool = Fals
         # 5. write in order (member profiles, operator profiles, default), read each back
         replaced: set[str] = set()
         try:
-            for profile, doc, wish, _changes in planned:
+            for profile, doc, wish, changes in planned:
                 home = hermes_api.profile_home(profile, root)
+                if profile in workspaces:
+                    try:
+                        workspace.create(home)
+                    except OSError as exc:
+                        raise Refused([f"{profile}: its working directory cannot be created: {exc}"]) from exc
+                if not any(c.key != "workspace" for c in changes):
+                    continue
                 hermes_api.write_config_raw(home, doc)
                 replaced.add(profile)
                 problems = verify(hermes_api.read_config_raw(home), wish)
@@ -562,6 +584,12 @@ def _name_allowlisted(report: Report, desired: Desired, outside: dict[str, str],
                                    "cannot take it out. Remove it there by hand, then apply again")
 
 
+def _to_create(home: Path) -> list[str]:
+    """The folders :func:`workspace.create` makes for ``home`` now (outermost first)."""
+    parent = Path(home) / workspace.DIRNAME
+    return ([] if parent.exists() or parent.is_symlink() else [str(parent)]) + [str(parent / workspace.NAME)]
+
+
 def _entry_of(wish: FileWish, name: str) -> dict:
     return next(dict(e) for e in wish.routes or [] if e["name"] == name)
 
@@ -604,11 +632,21 @@ def release_profiles(*, root: Optional[Path] = None, start: Optional[GatewayStar
                 work["files"].pop(profile, None)
                 continue
             doc = hermes_api.read_config_raw(home)
-            changes = reconcile(doc, ledger_mod.file_entry(work, profile), FileWish(profile))
+            entry = ledger_mod.file_entry(work, profile)
+            changes = reconcile(doc, entry, FileWish(profile))
             report.changes += changes
             if changes and not dry_run:
                 hermes_api.write_config_raw(home, doc)
                 report.written.append(profile)
+            # the working directory goes after the file that names it
+            record = entry.get("workspace")
+            if record:
+                report.changes.append(Change(profile, "workspace", "rmdir", before=record.get("path")))
+                if not dry_run:
+                    kept = workspace.remove(home, list(record.get("created") or ()))
+                    if kept:
+                        report.changes.append(Change(profile, "workspace", "drift", after=kept))
+                    entry.pop("workspace", None)
         if not dry_run:
             ledger_mod.prune(work)
             ledger_mod.save(data_dir, work)

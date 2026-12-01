@@ -87,7 +87,7 @@ Hermes reads it differently.
 | | `discord.allowed_roles`, `discord.free_response_channels` | after Finish: member roles, conversation channels |
 | | `discord.mention_patterns`, `discord.shared_session_channels` | only once Hermes has these keys (below): the wake names of active servers, their conversation channels |
 | | `plugins.entries.ctx_discord_policy.settings.*` | the plugin's own settings (operators among them), from the settings page |
-| member profile `config.yaml` | `platform_toolsets.discord`, `gateway.strict`, `gateway.trust_recent_files` | |
+| member profile `config.yaml` | `platform_toolsets.discord`, `gateway.strict`, `gateway.trust_recent_files`, `terminal.cwd`, `memory.memory_enabled`, `memory.user_profile_enabled` | `terminal.cwd`: the profile's empty folder `ctx_discord_policy/workspace`, which the plugin creates |
 | operators' profile `config.yaml` | `approvals.approvers: []` | for a profile you choose for your own turns in a server (whole profile, as above) |
 
 Entries already there stay the operator's: the plugin records in `plugin-data/ctx_discord_policy/managed.json`

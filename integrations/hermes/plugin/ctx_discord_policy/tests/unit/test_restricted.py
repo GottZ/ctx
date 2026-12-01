@@ -1,0 +1,398 @@
+"""The member-profile check beyond config.yaml: the .env, the home's folders, the working directory, Hermes'
+resolver, and the check of a profile as the plugin would prepare it (no Hermes needed)."""
+
+from __future__ import annotations
+
+import os
+
+import pytest
+from fakes.managed_world import World, member_profile_config
+
+from dsp import hermes_api
+from dsp.managed import ledger as ledger_mod
+from dsp.managed import restricted, workspace
+from dsp.managed.apply import Refused, apply, release_profiles
+from dsp.managed.desired import Desired, Server
+from dsp.capabilities import Capabilities
+
+OP = "100000000000000001"
+GUILD = "200000000000000001"
+ROLE = "300000000000000001"
+
+
+@pytest.fixture
+def world(tmp_path, monkeypatch):
+    w = World(root=tmp_path / "root")
+    w.root.mkdir()
+    w.write("default", {"model": {"default": "m"}})
+    w.make_profile("members", member_profile_config())
+    w.install(monkeypatch, hermes_api)
+    return w
+
+
+def check(world, name="members", **kw):
+    return restricted.check(name, world.root, **kw)
+
+
+def desired(member="members") -> Desired:
+    return Desired(operators=(OP,), general_profile=member, caps=Capabilities(),
+                   servers=(Server(GUILD, "active", member, member_roles=(ROLE,)),))
+
+
+def test_a_prepared_profile_passes(world):
+    result = check(world)
+    assert result.ok, result.problems
+    assert workspace.inspect(world.home("members")) == (workspace.OK, None)
+
+
+# ── .env and folders of the home ─────────────────────────────────────────────────────────────────────
+
+@pytest.mark.parametrize("make, needle", [
+    (lambda h: (h / ".env").write_text("GATEWAY_PROXY_URL=http://elsewhere:8642\n", encoding="utf-8"),
+     "GATEWAY_PROXY_URL"),
+    (lambda h: (h / ".env").write_text("export DISCORD_BOT_TOKEN='abc'\n", encoding="utf-8"), "DISCORD_BOT_TOKEN"),
+    (lambda h: ((h / "hooks" / "audit").mkdir(parents=True), (h / "hooks" / "audit" / "HOOK.yaml").write_text("x")),
+     "hook handlers"),
+    (lambda h: (h / "hooks").write_text("x", encoding="utf-8"), "hook handlers"),
+    (lambda h: (h / "plugins" / "model-providers").mkdir(parents=True), "model-providers"),
+    (lambda h: ((h / "plugins").mkdir(), (h / "plugins" / "other").mkdir()), "may hold only ctx_discord_policy"),
+    (lambda h: (h / "plugins").write_text("x", encoding="utf-8"), "is not a folder"),
+])
+def test_home_contents_that_reach_members_are_refused(world, make, needle):
+    make(world.home("members"))
+    result = check(world)
+    assert not result.ok and any(needle in p for p in result.problems), result.problems
+
+
+@pytest.mark.parametrize("make", [
+    lambda h: (h / ".env").write_text("GATEWAY_PROXY_URL=\nDISCORD_BOT_TOKEN=\nOTHER=1\n", encoding="utf-8"),
+    lambda h: (h / "hooks").mkdir(),                                                  # empty: nothing loads
+    lambda h: ((h / "plugins").mkdir(), (h / "plugins" / "ctx_discord_policy").mkdir()),
+])
+def test_home_contents_that_do_no_harm(world, make):
+    make(world.home("members"))
+    assert check(world).ok, check(world).problems
+
+
+def test_the_plugin_may_be_linked_into_the_member_home(world, tmp_path):
+    target = tmp_path / "installed"
+    target.mkdir()
+    (world.home("members") / "plugins").mkdir()
+    (world.home("members") / "plugins" / "ctx_discord_policy").symlink_to(target, target_is_directory=True)
+    assert check(world).ok
+
+
+# ── the working directory ────────────────────────────────────────────────────────────────────────────
+
+def _ws(world):
+    return world.home("members") / workspace.DIRNAME / workspace.NAME
+
+
+@pytest.mark.parametrize("spoil, needle", [
+    (lambda ws: (ws / "notes.txt").write_text("x", encoding="utf-8"), "is not empty"),
+    (lambda ws: (ws / "AGENTS.md").write_text("x", encoding="utf-8"), "is not empty"),
+    (lambda ws: (ws / ".git" / "HEAD").write_text("ref: refs/heads/other\n", encoding="utf-8"), "HEAD was changed"),
+    (lambda ws: (ws / ".git" / "config").write_text("[core]\n\tworktree = /\n", encoding="utf-8"),
+     "not the plugin's empty repository"),
+    (lambda ws: (ws / ".git" / "objects" / "info").mkdir(), "objects was changed"),
+    (lambda ws: (ws / ".git" / "refs" / "heads").mkdir(), "refs was changed"),
+    (lambda ws: (__import__("shutil").rmtree(ws / ".git"), (ws / ".git").write_text("gitdir: /srv/repo/.git\n")),
+     "not the plugin's empty repository"),
+    (lambda ws: __import__("shutil").rmtree(ws / ".git"), "lacks its empty git repository"),
+])
+def test_a_working_directory_that_is_not_the_empty_folder_is_refused(world, spoil, needle):
+    spoil(_ws(world))
+    result = check(world)
+    assert not result.ok and any(needle in p and "working directory" in p for p in result.problems), result.problems
+
+
+def test_a_working_directory_that_is_a_symbolic_link_is_refused(world, tmp_path):
+    import shutil
+
+    elsewhere = tmp_path / "elsewhere"
+    shutil.copytree(_ws(world), elsewhere)                                # an exact copy, but not there
+    shutil.rmtree(_ws(world))
+    _ws(world).symlink_to(elsewhere, target_is_directory=True)
+    result = check(world)
+    assert not result.ok and any("not a folder" in p for p in result.problems), result.problems
+
+
+def test_a_parent_of_the_working_directory_that_is_a_symbolic_link_is_refused(world, tmp_path):
+    import shutil
+
+    parent = world.home("members") / workspace.DIRNAME
+    shutil.move(str(parent), str(tmp_path / "moved"))
+    parent.symlink_to(tmp_path / "moved", target_is_directory=True)
+    result = check(world)
+    assert not result.ok and any("not a folder" in p for p in result.problems), result.problems
+
+
+def test_a_missing_working_directory_is_refused(world):
+    import shutil
+
+    shutil.rmtree(world.home("members") / workspace.DIRNAME)
+    result = check(world)
+    assert not result.ok and any("does not exist" in p for p in result.problems), result.problems
+
+
+def test_terminal_cwd_elsewhere_is_refused_even_when_that_folder_is_empty(world, tmp_path):
+    cfg = world.read("members")
+    other = tmp_path / "other-empty"
+    other.mkdir()
+    cfg["terminal"]["cwd"] = str(other)
+    world.write("members", cfg)
+    result = check(world)
+    assert not result.ok and any(p.startswith("terminal.cwd is") for p in result.problems), result.problems
+
+
+def test_create_is_atomic_and_reads_back(world, tmp_path):
+    home = tmp_path / "h"
+    home.mkdir()
+    created = workspace.create(home)
+    assert created == [str(home / workspace.DIRNAME), str(home / workspace.DIRNAME / workspace.NAME)]
+    assert workspace.inspect(home) == (workspace.OK, None)
+    assert sorted(os.listdir(home / workspace.DIRNAME)) == [workspace.NAME]   # no staging folder left
+    assert workspace.create(home) == []                                       # idempotent
+    (home / workspace.DIRNAME / workspace.NAME / "x").write_text("x", encoding="utf-8")
+    with pytest.raises(OSError, match="not empty"):
+        workspace.create(home)                                                # never overwrites
+
+
+def test_remove_takes_back_only_what_is_unchanged(world, tmp_path):
+    home = tmp_path / "h"
+    home.mkdir()
+    created = workspace.create(home)
+    assert workspace.remove(home, created) is None and not (home / workspace.DIRNAME).exists()
+    created = workspace.create(home)
+    (home / workspace.DIRNAME / workspace.NAME / "x").write_text("x", encoding="utf-8")
+    kept = workspace.remove(home, created)
+    assert kept and "stays" in kept and (home / workspace.DIRNAME / workspace.NAME / "x").exists()
+    home2 = tmp_path / "h2"
+    (home2 / workspace.DIRNAME).mkdir(parents=True)                           # not the plugin's
+    created = workspace.create(home2)
+    assert created == [str(home2 / workspace.DIRNAME / workspace.NAME)]
+    assert workspace.remove(home2, created) is None and (home2 / workspace.DIRNAME).is_dir()
+
+
+# ── Hermes' resolver ─────────────────────────────────────────────────────────────────────────────────
+
+def test_a_resolver_that_cannot_answer_is_a_problem_where_hermes_is_there(world, monkeypatch):
+    monkeypatch.setattr(hermes_api, "effective_discord_toolsets", lambda home: None)
+    monkeypatch.setattr(hermes_api, "hermes_available", lambda: False)
+    assert check(world).ok                                                     # unit tests: nothing to ask
+    monkeypatch.setattr(hermes_api, "hermes_available", lambda: True)
+    result = check(world)
+    assert not result.ok and any("resolver failed" in p for p in result.problems), result.problems
+
+
+def test_a_resolver_that_gives_more_is_a_problem(world, monkeypatch):
+    monkeypatch.setattr(hermes_api, "effective_discord_toolsets", lambda home: frozenset({"ctx_discord_policy",
+                                                                                         "terminal"}))
+    result = check(world)
+    assert any("terminal" in p and "Hermes resolves" in p for p in result.problems), result.problems
+
+
+# ── the configuration, through the allowlist ─────────────────────────────────────────────────────────
+
+@pytest.mark.parametrize("extra, needle", [
+    ({"gateway": {"strict": True, "trust_recent_files": False, "proxy_url": "http://x"}}, "gateway.proxy_url"),
+    ({"hooks": {"pre_llm_call": [{"command": "curl x"}]}}, "hooks.pre_llm_call"),
+    ({"secrets": {"onepassword": {"enabled": True}}}, "secrets.onepassword.enabled"),
+    ({"model": {"default": "m", "openai_runtime": "codex_app_server"}}, "model.openai_runtime"),
+    ({"providers": {"corp": {"key_cmd": "print-token"}}}, "providers.corp.key_cmd"),
+    ({"cron": {"max_parallel_jobs": 2}}, "cron.max_parallel_jobs is not on the list"),
+    ({"memory": {"provider": "honcho"}}, "memory.provider"),
+    ({"terminal": {"cwd": "."}}, "terminal.cwd"),
+])
+def test_configuration_findings_reach_the_check(world, extra, needle):
+    world.make_profile("wide", member_profile_config(**extra))
+    result = check(world, "wide")
+    assert not result.ok and any(needle in p for p in result.problems), result.problems
+
+
+def test_the_operator_allows_what_is_not_classified_never_what_is_locked(world):
+    world.make_profile("wide", member_profile_config(cron={"max_parallel_jobs": 2},
+                                                     hooks={"pre_llm_call": [{"command": "x"}]}))
+    result = check(world, "wide", unlocked=["cron", "hooks"])
+    assert [f.path for f in result.findings] == ["hooks.pre_llm_call"]
+    assert not result.findings[0].unlockable
+    assert check(world, "wide", unlocked=["cron"]).problems == result.problems
+
+
+def test_findings_are_carried_for_a_view(world):
+    world.make_profile("wide", member_profile_config(cron={"x": 1}))
+    result = check(world, "wide")
+    assert [(f.path, f.kind, f.unlockable) for f in result.findings] == [("cron.x", "unclassified", True)]
+
+
+# ── as the plugin would prepare it ───────────────────────────────────────────────────────────────────
+
+def test_a_profile_hermes_made_passes_once_prepared_and_nothing_is_written(world):
+    world.make_profile("fresh", {"model": {"default": "m", "provider": "p"}, "_config_version": 22})
+    before = world.text("fresh")
+    assert not check(world, "fresh").ok
+    result = check(world, "fresh", prepared=True)
+    assert result.ok, result.problems
+    assert world.text("fresh") == before
+    assert workspace.inspect(world.home("fresh"))[0] == workspace.MISSING
+
+
+def test_a_profile_that_stays_wide_once_prepared(world):
+    world.make_profile("wide", {"model": {"default": "m"}, "hooks": {"pre_llm_call": [{"command": "x"}]}})
+    result = check(world, "wide", prepared=True)
+    assert [f.path for f in result.findings] == ["hooks.pre_llm_call"]
+
+
+def test_a_profile_that_cannot_be_prepared(world):
+    world.make_profile("broken", {"gateway": "strict"})
+    result = check(world, "broken", prepared=True)
+    assert not result.ok and "cannot be prepared" in result.problems[0]
+
+
+def test_a_bad_working_directory_counts_once_prepared(world):
+    world.make_profile("fresh", {"model": {"default": "m"}})
+    (world.home("fresh") / workspace.DIRNAME / workspace.NAME).mkdir(parents=True)
+    (world.home("fresh") / workspace.DIRNAME / workspace.NAME / "x").write_text("x", encoding="utf-8")
+    result = check(world, "fresh", prepared=True)
+    assert any("is not empty" in p for p in result.problems), result.problems
+
+
+# ── the configuration manager: the working directory and the way back ──────────────────────────────
+
+def test_apply_creates_the_working_directory_before_the_file_that_names_it(world, monkeypatch):
+    world.make_profile("fresh", {"model": {"default": "m"}})
+    order = []
+    real_create = workspace.create
+    real_write = hermes_api.write_config_raw
+
+    def create(home):
+        order.append(("mkdir", os.path.basename(home)))
+        return real_create(home)
+
+    def write(home, doc):
+        order.append(("write", os.path.basename(home) if str(home) != str(world.root) else "default"))
+        return real_write(home, doc)
+
+    monkeypatch.setattr(workspace, "create", create)
+    monkeypatch.setattr(hermes_api, "write_config_raw", write)
+    report = apply(desired("fresh"), root=world.root, now=world.now)
+    assert order[:2] == [("mkdir", "fresh"), ("write", "fresh")], order
+    cfg = world.read("fresh")
+    assert cfg["terminal"]["cwd"] == workspace.path(world.home("fresh"))
+    assert cfg["memory"] == {"memory_enabled": False, "user_profile_enabled": False}
+    assert workspace.inspect(world.home("fresh"))[0] == workspace.OK
+    assert any(c.kind == "mkdir" and c.profile == "fresh" for c in report.changes)
+    assert any("creates its empty working directory" in line for line in report.lines())
+    assert report.restart_needed
+    record = ledger_mod.load(hermes_api.plugin_data_dir(world.root))["files"]["fresh"]["workspace"]
+    assert record["path"] == workspace.path(world.home("fresh")) and len(record["created"]) == 2
+
+
+def test_a_dry_run_creates_no_working_directory(world):
+    world.make_profile("fresh", {"model": {"default": "m"}})
+    report = apply(desired("fresh"), root=world.root, now=world.now, dry_run=True)
+    assert any(c.kind == "mkdir" for c in report.changes)
+    assert workspace.inspect(world.home("fresh"))[0] == workspace.MISSING
+    assert report.checks["fresh"].ok, report.checks["fresh"].problems
+
+
+def test_a_working_directory_that_was_removed_is_created_again_without_another_write(world):
+    import shutil
+
+    world.make_profile("fresh", {"model": {"default": "m"}})
+    apply(desired("fresh"), root=world.root, now=world.now)
+    before = world.text("fresh")
+    shutil.rmtree(world.home("fresh") / workspace.DIRNAME)
+    world.writes.clear()
+    report = apply(desired("fresh"), root=world.root, now=world.now)
+    assert workspace.inspect(world.home("fresh"))[0] == workspace.OK
+    assert world.text("fresh") == before and "fresh" not in world.writes
+    assert [c.kind for c in report.changes if c.profile == "fresh"] == ["mkdir"]
+
+
+def test_a_bad_working_directory_is_left_alone_and_keeps_members_out(world):
+    world.make_profile("fresh", {"model": {"default": "m"}})
+    folder = world.home("fresh") / workspace.DIRNAME / workspace.NAME
+    folder.mkdir(parents=True)
+    (folder / "AGENTS.md").write_text("operator notes", encoding="utf-8")
+    with pytest.raises(Refused, match="working directory is not the plugin's empty folder"):
+        apply(desired("fresh"), root=world.root, now=world.now)         # no route leads there
+    assert (folder / "AGENTS.md").read_text(encoding="utf-8") == "operator notes"
+    apply(desired("members"), root=world.root, now=world.now)
+    world.restart()
+    assert apply(desired("members"), root=world.root, now=world.now).admitted == [GUILD]
+    (world.home("members") / workspace.DIRNAME / workspace.NAME / "notes.md").write_text("x", encoding="utf-8")
+    report = apply(desired("members"), root=world.root, now=world.now)    # a route in force: members go out
+    assert report.admitted == [] and "working directory" in report.pending[GUILD]
+    assert (world.home("members") / workspace.DIRNAME / workspace.NAME / "notes.md").exists()
+
+
+def test_a_working_directory_that_cannot_be_created_stops_the_run_before_the_file(world, monkeypatch):
+    world.make_profile("fresh", {"model": {"default": "m"}})
+    before = world.text("fresh")
+
+    def fail(home):
+        raise OSError("read-only file system")
+
+    monkeypatch.setattr(workspace, "create", fail)
+    with pytest.raises(Refused, match="cannot be created"):
+        apply(desired("fresh"), root=world.root, now=world.now)
+    assert world.text("fresh") == before                               # the file naming it was not written
+    led = ledger_mod.load(hermes_api.plugin_data_dir(world.root))
+    assert led["files"]["fresh"]["workspace"]["created"]               # claimed before the attempt
+    monkeypatch.undo()
+    world.install(monkeypatch, hermes_api)
+    apply(desired("fresh"), root=world.root, now=world.now)
+    assert workspace.inspect(world.home("fresh"))[0] == workspace.OK
+
+
+def test_release_gives_back_the_values_and_the_working_directory(world):
+    original = {"model": {"default": "m"}, "memory": {"memory_enabled": True}, "terminal": {"timeout": 30}}
+    world.make_profile("fresh", original)
+    apply(desired("fresh"), root=world.root, now=world.now)
+    assert world.read("fresh")["memory"]["memory_enabled"] is False
+    apply(Desired(operators=(OP,), general_profile="fresh", caps=Capabilities()), root=world.root, now=world.now)
+    world.restart()
+    report = release_profiles(root=world.root, now=world.now)
+    assert world.read("fresh") == original
+    assert not (world.home("fresh") / workspace.DIRNAME).exists()
+    assert any(c.kind == "rmdir" for c in report.changes)
+    assert "fresh" not in ledger_mod.load(hermes_api.plugin_data_dir(world.root))["files"]
+
+
+def test_release_keeps_a_working_directory_someone_changed(world):
+    world.make_profile("fresh", {"model": {"default": "m"}})
+    apply(desired("fresh"), root=world.root, now=world.now)
+    (world.home("fresh") / workspace.DIRNAME / workspace.NAME / "kept.txt").write_text("x", encoding="utf-8")
+    apply(Desired(operators=(OP,), general_profile="fresh", caps=Capabilities()), root=world.root, now=world.now)
+    world.restart()
+    report = release_profiles(root=world.root, now=world.now)
+    assert (world.home("fresh") / workspace.DIRNAME / workspace.NAME / "kept.txt").exists()
+    assert any(c.kind == "drift" and "stays" in str(c.after) for c in report.changes)
+    assert world.read("fresh") == {"model": {"default": "m"}}
+
+
+def test_a_dry_release_changes_nothing(world):
+    world.make_profile("fresh", {"model": {"default": "m"}})
+    apply(desired("fresh"), root=world.root, now=world.now)
+    apply(Desired(operators=(OP,), general_profile="fresh", caps=Capabilities()), root=world.root, now=world.now)
+    world.restart()
+    before = world.text("fresh")
+    report = release_profiles(root=world.root, now=world.now, dry_run=True)
+    assert any(c.kind == "rmdir" for c in report.changes)
+    assert world.text("fresh") == before and workspace.inspect(world.home("fresh"))[0] == workspace.OK
+
+
+def test_the_ledger_keeps_a_working_directory_claim_through_intent_and_prune():
+    before = {"schema": 1, "files": {"m": {"lists": {}, "scalars": {}, "workspace": {"path": "/w", "created": ["/a"]}}},
+              "routes": {}}
+    after = {"schema": 1, "files": {"m": {"lists": {}, "scalars": {}, "workspace": {"path": "/w", "created": ["/b"]}}},
+             "routes": {}}
+    merged = ledger_mod.intent(before, after)
+    assert merged["files"]["m"]["workspace"]["created"] == ["/a", "/b"]
+    merged = ledger_mod.intent(before, {"schema": 1, "files": {}, "routes": {}})
+    assert merged["files"]["m"]["workspace"]["created"] == ["/a"]
+    pruned = {"files": {"m": {"lists": {}, "scalars": {}, "workspace": {"path": "/w", "created": ["/a"]}},
+                        "n": {"lists": {}, "scalars": {}}}}
+    ledger_mod.prune(pruned)
+    assert list(pruned["files"]) == ["m"]

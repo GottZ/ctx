@@ -5,7 +5,9 @@ a missing or renamed name fails one call (``HermesUnavailable``) instead of the 
 (c) the list of what the plugin touches is one file long. Imported names are on Hermes' published plugin
 API (``hermes_cli/data/plugin_api.json``): ``hermes_constants``, ``hermes_cli.config``, ``hermes_yaml``,
 ``gateway.config``, ``gateway.status``, ``gateway.session_context:get_session_env``, ``agent.secret_scope``,
-``hermes_cli.plugin_events`` (the settings page's change event); ``psutil`` is a library Hermes depends on,
+``hermes_cli.plugin_events`` (the settings page's change event), ``tools.skills_tool:find_all_skills`` (the
+skills of a member profile), ``agent.context_references`` (the ``@`` references Hermes would expand in a
+message); ``psutil`` is a library Hermes depends on,
 not Hermes. Three names are not on that API, each imported read-only where it is used and explained there:
 ``hermes_cli.config_effective.load_user_config_effective`` and ``hermes_cli.tools_config._get_platform_tools``
 (:func:`effective_discord_toolsets`: what a member profile's turn really gets), and ``gateway.profile_routing``
@@ -281,6 +283,28 @@ def default_discord_keys() -> frozenset[str]:
     return frozenset(section) if isinstance(section, dict) else frozenset()
 
 
+def hermes_available() -> bool:
+    """Whether this process runs with Hermes importable (the gateway, the CLI, the contract suite), as opposed to
+    the plugin's own unit tests. A check that cannot ask Hermes fails closed only where Hermes is there to ask."""
+    try:
+        import hermes_constants  # noqa: F401
+    except ImportError:
+        return False
+    return True
+
+
+def platform_names() -> frozenset[str]:
+    """Hermes' platform names (``gateway.config.Platform``); empty when it cannot be read."""
+    try:
+        from gateway.config import Platform
+    except ImportError:
+        return frozenset()
+    try:
+        return frozenset(str(p.value) for p in Platform)
+    except Exception:
+        return frozenset()
+
+
 def project_root() -> Optional[Path]:
     try:
         from hermes_cli.config import get_project_root
@@ -410,6 +434,35 @@ def effective_discord_toolsets(home: os.PathLike | str) -> Optional[frozenset[st
         with home_override(home):
             config = load_user_config_effective(config_path(home))
             return frozenset(str(t) for t in _get_platform_tools(config, "discord"))
+    except Exception:
+        return None
+
+
+def skill_names(home: os.PathLike | str) -> Optional[frozenset[str]]:
+    """Every skill Hermes finds for the profile whose home is ``home``, disabled ones included
+    (``tools.skills_tool.find_all_skills(skip_disabled=True)``, on the published plugin API): what a member could
+    load by typing ``/<skill>`` unless the profile disables it for Discord. None when it cannot be asked."""
+    try:
+        from tools.skills_tool import find_all_skills
+    except ImportError:
+        return None
+    try:
+        with home_override(home):
+            return frozenset(str(s["name"]) for s in find_all_skills(skip_disabled=True) if s.get("name"))
+    except Exception:
+        return None
+
+
+def reference_kinds(text: str) -> Optional[list[str]]:
+    """The kinds of the ``@`` references Hermes would expand in ``text`` (``agent.context_references``, on the
+    published plugin API: ``file``, ``folder``, ``diff``, ``staged``, ``git``, ``url`` and plugins' prefixes);
+    None when it cannot be asked."""
+    try:
+        from agent.context_references import parse_context_references
+    except ImportError:
+        return None
+    try:
+        return [str(ref.kind) for ref in parse_context_references(str(text or ""))]
     except Exception:
         return None
 

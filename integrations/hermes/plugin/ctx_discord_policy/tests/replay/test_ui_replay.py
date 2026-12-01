@@ -258,8 +258,8 @@ async def test_operator_activates_in_two_steps(ui):
         assert [o["value"] for o in select["options"]] == ["fresh", "members", "wide"]   # never "default"
         descriptions = {o["value"]: o.get("description", "") for o in select["options"]}
         assert descriptions["members"] == "passes the member-profile check"
-        assert descriptions["fresh"].startswith("3 findings: platform_toolsets.discord")  # before preparing
-        assert descriptions["wide"].startswith("4 findings:")
+        assert descriptions["fresh"].startswith("7 findings: gateway.strict")  # before preparing
+        assert descriptions["wide"].startswith("8 findings:")
         assert "platform_toolsets.discord: [ctx_discord_policy, no_mcp]" in json.dumps(embed(profiles))
         assert ui.raw() == ""                                                # choosing writes nothing
 

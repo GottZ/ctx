@@ -198,7 +198,8 @@ def test_readme_names_every_key_the_plugin_writes():
     desired = Desired(operators=("1" * 18,), general_profile="members", caps=Capabilities(),
                       servers=(Server("2" * 18, "active", "members", member_roles=("3" * 18,)),))
     keys = set(default_wish(desired, {"2" * 18}).lists) | set(default_wish(desired, {"2" * 18}).scalars)
-    keys |= set(member_wish("members").scalars) | set(owner_wish("owner").scalars) | {"profile_routes"}
+    keys |= set(member_wish("members", "/srv/hermes/profiles/members").scalars) | set(owner_wish("owner").scalars) \
+        | {"profile_routes"}
     section = _readme_section("What the plugin writes into Hermes' configuration")
     for key in keys:
         assert f"`{key}" in section, key

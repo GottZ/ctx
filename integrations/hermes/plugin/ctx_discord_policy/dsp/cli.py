@@ -68,7 +68,7 @@ def _print_report(report: apply_mod.Report, *, verify: Optional[list[str]] = Non
     for problem in report.problems:
         print(f"problem: {problem}")
     if report.restart_needed and not report.dry_run:
-        print("restart the gateway so it reads the new routes and admin lists; then run "
+        print("restart the gateway so it reads the new routes, admin lists and member-profile settings; then run "
               "`hermes ctx-discord-policy finish <server id>` for a pending server")
     for line in verify or ():
         print(f"PROBLEM (Hermes reads it differently): {line}")

@@ -8,22 +8,26 @@ A member's turn runs in the routed profile's home with that profile's configurat
   empty (``gateway/run.py:_load_gateway_config`` returns ``{}`` on any error) and then gives the turn the
   platform's default toolsets (``hermes_cli/tools_config.py:_get_platform_tools`` without a saved list:
   ``hermes-discord``) and the default media rules;
-* ``platform_toolsets.discord`` is a saved list with nothing but the plugin's own toolset and ``no_mcp``
-  (``no_mcp`` whenever the list is not empty: otherwise every MCP server of the profile joins the list,
-  ``_merge_mcp_servers``). Hermes' ``discord``/``discord_admin`` tools are not in it;
-* ``gateway.strict`` is ``true`` and ``gateway.trust_recent_files`` is ``false`` (file delivery,
-  ``gateway/media_policy.py``);
-* ``plugins.enabled`` holds no plugin but this one and Hermes' bundled platform adapters: another plugin's
-  toolset would be on for Discord by default (``_enabled_plugin_toolsets``);
-* no context engine other than Hermes' default (a non-default engine adds its own tools);
-* no external memory provider (``memory.provider``): its recall reaches every turn and it stores what members
-  write, whatever the toolsets (``agent/agent_init.py``); a provider shared with the operator's profile would
-  carry the operator's memories into members' turns and members' text into the operator's;
-* no ``gateway.media_delivery_allow_dirs`` (an extra trusted folder for file delivery);
-* no Discord bot of its own (no ``DISCORD_BOT_TOKEN`` in its ``.env``, Discord not enabled in its config):
-  Hermes would run that bot with this profile's own command rules, which have no admin list;
-* where Hermes' own resolver can be asked (``hermes_api.effective_discord_toolsets``), what it resolves for
-  Discord is nothing but the plugin's toolset.
+* every key path in it is on the allowlist (:mod:`.allowed`): the values the plugin writes are there
+  (``platform_toolsets.discord: [ctx_discord_policy, no_mcp]``, ``gateway.strict: true``,
+  ``gateway.trust_recent_files: false``, ``terminal.cwd`` on the profile's empty working directory,
+  ``memory.memory_enabled: false``, ``memory.user_profile_enabled: false``), nothing locked is set (hooks,
+  secret managers, a proxy to another Hermes, a platform bot of its own, a plugin host launcher, provider
+  commands, a Codex app-server runtime, extra skill sources, ...), ``plugins.enabled`` holds no plugin but this
+  one and Hermes' bundled platform adapters, and every other key is one the allowlist knows to be harmless or
+  the operator allowed (``unlocked``). A key nobody classified is a problem: a newer Hermes key stays closed
+  until someone looks at it;
+* its ``.env`` sets no ``DISCORD_BOT_TOKEN`` (a bot of its own, with this profile's command rules, which have
+  no admin list) and no ``GATEWAY_PROXY_URL`` (``gateway/run_turn.py:536-549``: the turn would run on another
+  Hermes server);
+* its home holds no gateway hook handlers (``hooks/``, loaded per served home: ``gateway/hooks.py:129-152``)
+  and no plugin folder but this plugin's (``plugins/``: model-provider plugins load from there whatever
+  ``plugins.enabled`` says, ``providers/__init__.py:588-612``);
+* its working directory (:mod:`.workspace`) exists, is a real folder and is empty but for its empty git
+  repository: members' ``@file:``/``@folder:``/``@diff``/``@git:`` references and the system prompt's context
+  files resolve there;
+* where Hermes can be asked (``hermes_api.effective_discord_toolsets``), what it resolves for Discord is nothing
+  but the plugin's toolset; where Hermes is there and cannot answer, that is a problem too.
 """
 
 from __future__ import annotations
@@ -33,13 +37,16 @@ from pathlib import Path
 from typing import Any, Iterable, Optional
 
 from .. import hermes_api
-from .desired import MEMBER_TOOLSET, NO_MCP, PLUGIN
+from . import allowed, workspace
+from .desired import MEMBER_TOOLSET, PLUGIN
 
 
 @dataclass(frozen=True)
 class ProfileCheck:
     name: str
     problems: tuple[str, ...] = field(default_factory=tuple)
+    # the allowlist's findings among the problems, for a view that tells the operator which ones they may allow
+    findings: tuple[allowed.Finding, ...] = field(default_factory=tuple, compare=False)
 
     @property
     def ok(self) -> bool:
@@ -65,93 +72,115 @@ def bundled_platform_plugins() -> frozenset[str]:
     return frozenset(n for n in names if n)
 
 
-def _list(value: Any) -> Optional[list[str]]:
-    if value is None:
-        return None
-    if isinstance(value, (list, tuple)):
-        return [str(v).strip() for v in value]
-    return None
+def context(home: Optional[Path], platform_plugins: Optional[Iterable[str]] = None) -> allowed.Context:
+    """What the allowlist needs to know about this Hermes and the profile whose home is ``home``."""
+    return allowed.Context(
+        workspace=workspace.path(home) if home is not None else None,
+        platform_plugins=frozenset(bundled_platform_plugins() if platform_plugins is None else platform_plugins),
+        platforms=hermes_api.platform_names())
 
 
-def check_config(name: str, config: Optional[dict[str, Any]], *,
-                 platform_plugins: Iterable[str] = ()) -> ProfileCheck:
-    """The rules above for one profile's configuration (``None`` = missing or unreadable)."""
-    problems: list[str] = []
+def check_config(name: str, config: Optional[dict[str, Any]], *, home: Optional[Path] = None,
+                 platform_plugins: Optional[Iterable[str]] = None, unlocked: Iterable[str] = ()) -> ProfileCheck:
+    """The configuration's part of the rules above for one profile (``config``: plain data, ``None`` = missing or
+    unreadable; ``home``: the profile's home, for its working directory)."""
     if name == "default":
         return ProfileCheck(name, ("the default profile is where unrouted messages and the operators run; it "
                                    "cannot be a member profile",))
     if config is None:
         return ProfileCheck(name, ("its config.yaml is missing or cannot be read: Hermes would run members' turns "
                                    "with the platform's default tools",))
-    toolsets = (config.get("platform_toolsets") or {}) if isinstance(config.get("platform_toolsets"), dict) else {}
-    saved = _list(toolsets.get("discord"))
-    if saved is None:
-        problems.append("platform_toolsets.discord is not a saved list: Hermes would give members' turns the "
-                        "platform's default tools")
-    else:
-        extra = [t for t in saved if t not in (MEMBER_TOOLSET, NO_MCP)]
-        if extra:
-            problems.append(f"platform_toolsets.discord names {', '.join(extra)}; a member profile may only have "
-                            f"[{MEMBER_TOOLSET}, {NO_MCP}]")
-        if saved and NO_MCP not in saved:
-            problems.append(f"platform_toolsets.discord lacks {NO_MCP}: every MCP server of the profile would join")
-    gateway = config.get("gateway") if isinstance(config.get("gateway"), dict) else {}
-    if gateway.get("strict") is not True:
-        problems.append("gateway.strict is not true: answers could attach files from outside Hermes' trusted folders")
-    if gateway.get("trust_recent_files") is not False:
-        problems.append("gateway.trust_recent_files is not false: recently written files would count as trusted")
-    plugins = config.get("plugins") if isinstance(config.get("plugins"), dict) else {}
-    enabled = plugins.get("enabled")
-    allowed = {PLUGIN} | set(platform_plugins)
-    if enabled is not None:
-        listed = _list(enabled)
-        if listed is None:
-            problems.append("plugins.enabled is not a list")
-        else:
-            others = [p for p in listed if p not in allowed]
-            if others:
-                problems.append(f"plugins.enabled has {', '.join(others)}: another plugin's tools would reach "
-                                "members (disable it in this profile)")
-    context = config.get("context") if isinstance(config.get("context"), dict) else {}
-    engine = str(context.get("engine") or "compressor").strip().lower()
-    if engine not in ("", "compressor"):
-        problems.append(f"context.engine is {engine!r}: a context engine adds its own tools")
-    memory = config.get("memory") if isinstance(config.get("memory"), dict) else {}
-    provider = str(memory.get("provider") or "").strip()
-    if provider:
-        problems.append(f"memory.provider is {provider!r}: an external memory provider reaches members' turns "
-                        "and stores what they write")
-    if gateway.get("media_delivery_allow_dirs"):
-        problems.append("gateway.media_delivery_allow_dirs is set: answers could attach files from those folders")
-    for block in (config.get("discord"), (config.get("platforms") or {}).get("discord")
-                  if isinstance(config.get("platforms"), dict) else None):
-        if isinstance(block, dict) and block.get("enabled") is True:
-            problems.append("Discord is enabled in this profile: a bot of its own would follow this profile's "
-                            "command rules")
-            break
-    return ProfileCheck(name, tuple(problems))
+    found = tuple(allowed.findings(config, context=context(home, platform_plugins), unlocked=unlocked))
+    return ProfileCheck(name, tuple(f.text for f in found), found)
 
 
-def check(name: str, root: Optional[Path] = None) -> ProfileCheck:
+def check(name: str, root: Optional[Path] = None, *, unlocked: Iterable[str] = (),
+          prepared: bool = False) -> ProfileCheck:
+    """The rules above for profile ``name`` as it is now; with ``prepared``, as it would be once the plugin has
+    prepared it (its values written in a copy of the file, a missing working directory counted as created):
+    whether it can be a member profile at all. Nothing is written either way."""
     if not hermes_api.valid_profile_name(name):
         return ProfileCheck(str(name), ("not a Hermes profile name",))
     if name != "default" and not hermes_api.profile_exists(name, root):
         return ProfileCheck(name, ("the profile does not exist (create it with `hermes profile create "
                                    f"{name}`)",))
     home = hermes_api.profile_home(name, root)
-    result = check_config(name, hermes_api.read_config_plain(home), platform_plugins=bundled_platform_plugins())
-    return ProfileCheck(name, result.problems + tuple(home_problems(name, home)))
+    config = hermes_api.read_config_plain(home)
+    changed = False
+    if prepared and name != "default":
+        config, changed, why = _as_prepared(name, home)
+        if why:
+            return ProfileCheck(name, (why,))
+    result = check_config(name, config, home=home, unlocked=unlocked)
+    state = workspace.inspect(home)[0]
+    extra = home_problems(name, home, pending=prepared and changed,
+                          workspace_pending=prepared and state == workspace.MISSING)
+    return ProfileCheck(name, result.problems + tuple(extra), result.findings)
 
 
-def home_problems(name: str, home: Path) -> list[str]:
-    """What the profile's home adds to its configuration: a bot token, and Hermes' own toolset resolution."""
+def _as_prepared(name: str, home: Path) -> tuple[Optional[dict[str, Any]], bool, Optional[str]]:
+    """``(plain config, whether preparing changes it, why it cannot be prepared)``, in memory only."""
+    from .desired import member_wish
+    from .reconcile import reconcile
+
+    try:
+        doc = hermes_api.read_config_raw(home)
+        changes = reconcile(doc, {"lists": {}, "scalars": {}}, member_wish(name, home))
+    except (hermes_api.ConfigNotWritable, ValueError) as exc:     # docpath.Conflict is a ValueError
+        return None, False, f"config.yaml cannot be prepared: {exc}"
+    return hermes_api.to_plain(doc), bool(changes), None
+
+
+def home_problems(name: str, home: Path, *, pending: bool = False, workspace_pending: bool = False) -> list[str]:
+    """What the profile's home adds to its configuration: its ``.env``, its hook handlers and plugin folders,
+    its working directory, and Hermes' own toolset resolution. ``pending``: the file is about to be written (the
+    resolver still reads the old one); ``workspace_pending``: a missing working directory is about to be
+    created."""
     problems = []
     if hermes_api.dotenv_has_value(home, "DISCORD_BOT_TOKEN"):
         problems.append("its .env has a DISCORD_BOT_TOKEN: Hermes would run a bot of its own for it, with this "
                         "profile's command rules")
-    if name != "default" and hermes_api.config_path(home).is_file():
+    if hermes_api.dotenv_has_value(home, "GATEWAY_PROXY_URL"):
+        problems.append("its .env has a GATEWAY_PROXY_URL: Hermes would send members' turns with their history to "
+                        "another Hermes server, where the profile's toolsets do not apply")
+    problems += _folder_problems(home)
+    state, why = workspace.inspect(home)
+    if state == workspace.BAD:
+        problems.append(f"its working directory is not the plugin's empty folder: {why}")
+    elif state == workspace.MISSING and not workspace_pending:
+        problems.append(f"its working directory {workspace.path(home)} does not exist (apply creates it): Hermes "
+                        "would resolve members' @file: references and context files in the gateway's own folder")
+    if name != "default" and hermes_api.config_path(home).is_file() and not pending:
         resolved = hermes_api.effective_discord_toolsets(home)
-        if resolved is not None and not resolved <= {MEMBER_TOOLSET}:
+        if resolved is None:
+            if hermes_api.hermes_available():
+                problems.append("Hermes resolves no Discord toolsets for the profile (its resolver failed): what a "
+                                "member's turn would get cannot be known")
+        elif not resolved <= {MEMBER_TOOLSET}:
             problems.append("Hermes resolves these Discord toolsets for the profile: "
                             + ", ".join(sorted(resolved - {MEMBER_TOOLSET})))
+    return problems
+
+
+def _folder_problems(home: Path) -> list[str]:
+    problems = []
+    hooks = Path(home) / "hooks"
+    try:
+        if hooks.is_symlink() or (hooks.exists() and (not hooks.is_dir() or any(hooks.iterdir()))):
+            problems.append(f"{hooks} holds gateway hook handlers: Hermes loads them for the profile and runs them "
+                            "in members' turns")
+    except OSError as exc:
+        problems.append(f"{hooks} cannot be read ({exc})")
+    plugins = Path(home) / "plugins"
+    try:
+        if plugins.is_symlink() or (plugins.exists() and not plugins.is_dir()):
+            problems.append(f"{plugins} is not a folder")
+        elif plugins.is_dir():
+            others = sorted(p.name for p in plugins.iterdir() if p.name != PLUGIN)
+            if others:
+                problems.append(f"{plugins} holds {', '.join(others[:5])}{', ...' if len(others) > 5 else ''}: "
+                                "Hermes loads model-provider plugins from there whatever plugins.enabled says; a "
+                                f"member profile's plugins folder may hold only {PLUGIN}")
+    except OSError as exc:
+        problems.append(f"{plugins} cannot be read ({exc})")
     return problems
