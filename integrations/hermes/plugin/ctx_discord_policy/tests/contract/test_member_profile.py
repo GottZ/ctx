@@ -321,10 +321,16 @@ def test_an_apply_takes_effect_in_the_next_turn_without_a_restart(hermes, tmp_pa
 # ── profiles Hermes makes ───────────────────────────────────────────────────────────────────────────
 
 def _root(tmp_path: Path, monkeypatch, config: str) -> Path:
+    from hermes_cli import plugin_catalog
+
     root = tmp_path / "root"
     root.mkdir()
     monkeypatch.setenv("HERMES_HOME", str(root))
     monkeypatch.setenv("HERMES_DISABLE_LAZY_INSTALLS", "1")      # no catalog fetch, no installer child
+    # The live catalog is never fetched: Hermes falls back to the catalog of the tested checkout (plugin-catalog/),
+    # as it does on any failed fetch (hermes_cli/plugin_catalog.py:load_catalog_live). No network, and a change of the
+    # published catalog does not change what the tested Hermes installs by default here.
+    monkeypatch.setattr(plugin_catalog, "fetch_live_catalog", lambda *args, **kwargs: None)
     _clear_bridged_env(monkeypatch)
     (root / "config.yaml").write_text(config, encoding="utf-8")
     return root
@@ -456,6 +462,8 @@ def test_a_profile_hermes_creates_passes_once_the_plugin_prepared_it(hermes, tmp
         caps = entry.capabilities
         assert entry.category == "platform", entry.name
         assert not (caps.provides_tools or caps.provides_hooks or caps.provides_middleware), entry.name
+    # the defaults come from the tested checkout's catalog: nothing was fetched (Hermes caches a fetched catalog here)
+    assert not (root / "cache" / "plugin-catalog.json").exists()
 
 
 def test_hermes_default_platform_plugins_in_a_member_profile_pass_and_their_credentials_stay_locked(
