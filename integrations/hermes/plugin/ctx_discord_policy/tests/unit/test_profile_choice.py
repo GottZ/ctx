@@ -177,6 +177,55 @@ def test_members_keep_running_in_their_profile_until_the_gateway_restarts_whiche
     assert member_ok(world, "members2")
 
 
+def _dispatch(world, text):
+    """``pre_gateway_dispatch`` in the bot's profile for a member's message the gateway routes to ``members``."""
+    from types import SimpleNamespace
+
+    gate = hooks.make_pre_gateway_dispatch(instance(world, "default"))
+    event = SimpleNamespace(internal=False, text=text, source=SimpleNamespace(
+        platform=SimpleNamespace(value="discord"), user_id="100000000000000009", profile="members",
+        scope_id=GUILD, guild_id=GUILD))
+    hooks._CHECKS.clear()
+    return gate(event=event)
+
+
+def _member_turn(world, monkeypatch, text):
+    """``pre_llm_call`` in the profile ``members`` for that member's turn."""
+    env = {"HERMES_SESSION_PLATFORM": "discord", "HERMES_SESSION_ACTOR_ID": "100000000000000009",
+           "HERMES_SESSION_SCOPE_ID": GUILD}
+    monkeypatch.setattr(hermes_api, "session_env", lambda name: env.get(name, ""))
+    hooks._CHECKS.clear()
+    result = hooks.make_pre_llm_call(instance(world, "members"))(platform="discord", user_message=text)
+    return result if result is not None and result.get("action") == "block" else None
+
+
+@pytest.mark.parametrize("way", ["discord", "page"])
+def test_the_member_turn_check_keeps_the_former_profile_exactly_as_the_dispatch_hook_does(world, monkeypatch, way):
+    """Until the restart a former member profile (the ledger's ``retired``) is a member profile for
+    ``pre_llm_call`` in that profile as for ``pre_gateway_dispatch``: an ordinary turn runs, one with an ``@``
+    reference is refused by both; after the restart both refuse every member turn routed there."""
+    admitted(world)
+    _choose(world, way, "members2")
+    if way == "page":
+        manage.reconcile(BOT, root=world.root)
+    assert "members" not in manage.member_profiles(world.root)
+    assert _dispatch(world, "hello") is None and _member_turn(world, monkeypatch, "hello") is None
+    assert _dispatch(world, "look @url:https://example.invalid/x")["action"] == "skip"
+    assert _member_turn(world, monkeypatch, "look @url:https://example.invalid/x") == {
+        "action": "block", "message": hooks.HOST_CONTENT_REFUSED}
+    world.restart()
+    assert _dispatch(world, "hello")["action"] == "skip"
+    assert _member_turn(world, monkeypatch, "hello") == {"action": "block", "message": hooks.TURN_REFUSED}
+
+
+def test_a_former_profile_that_fails_its_check_is_refused_by_both_hooks(world, monkeypatch):
+    admitted(world)
+    _choose(world, "discord", "members2")
+    world.write("members", {**world.read("members"), "hooks": {"pre_tool_call": [{"command": "true"}]}})
+    assert _dispatch(world, "hello")["action"] == "skip"
+    assert _member_turn(world, monkeypatch, "hello") == {"action": "block", "message": hooks.TURN_REFUSED}
+
+
 def test_without_an_apply_the_restarted_gateway_keeps_routing_to_the_profile_its_file_names(world):
     admitted(world)
     _choose(world, "page", "members2")
