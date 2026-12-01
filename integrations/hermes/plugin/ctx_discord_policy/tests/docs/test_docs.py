@@ -168,13 +168,17 @@ def test_readme_names_the_reads_outside_the_published_api():
     has no other: a new one fails here until the README names it."""
     section = " ".join(_readme_section("Safety in short").split())
     sources = _runtime_sources()
-    private = {"from gateway import profile_routing": "`gateway.profile_routing.ProfileRoute`",
+    private = {"from gateway import profile_routing": "`gateway.profile_routing`",
                "from hermes_cli.config_effective import load_user_config_effective":
                    "`hermes_cli.config_effective.load_user_config_effective`",
-               "from hermes_cli.tools_config import _get_platform_tools": "`hermes_cli.tools_config._get_platform_tools`"}
+               "from hermes_cli.tools_config import _get_platform_tools": "`hermes_cli.tools_config._get_platform_tools`",
+               "from hermes_cli.config_effective import _effective": "`hermes_cli.config_effective._effective`",
+               "from hermes_cli.managed_scope import load_managed_env": "`hermes_cli.managed_scope.load_managed_env`"}
     for statement, named in private.items():
         assert statement in sources, statement
         assert named in section, named
+    # the count the README gives is the number of names (the install contract test pins the same five)
+    assert "Five reads outside Hermes' published plugin API" in section
 
 
 def test_readme_names_every_environment_key_the_plugin_reads():
@@ -198,8 +202,8 @@ def test_readme_names_every_key_the_plugin_writes():
     desired = Desired(operators=("1" * 18,), general_profile="members", caps=Capabilities(),
                       servers=(Server("2" * 18, "active", "members", member_roles=("3" * 18,)),))
     keys = set(default_wish(desired, {"2" * 18}).lists) | set(default_wish(desired, {"2" * 18}).scalars)
-    keys |= set(member_wish("members", "/srv/hermes/profiles/members").scalars) | set(owner_wish("owner").scalars) \
-        | {"profile_routes"}
+    member = member_wish("members", "/srv/hermes/profiles/members", ["a-skill"])
+    keys |= set(member.scalars) | set(member.lists) | set(owner_wish("owner").scalars) | {"profile_routes"}
     section = _readme_section("What the plugin writes into Hermes' configuration")
     for key in keys:
         assert f"`{key}" in section, key

@@ -11,9 +11,12 @@ your profile, with everything you set up there.
 
 The separation is Hermes' own configuration, in the routing pattern Hermes documents for "one person
 privileged, everyone else restricted" (`website/docs/user-guide/multi-profile-gateways.md`, section on
-`user_id` routes). The plugin writes that configuration for you, only when you act, and the protection holds
-without the plugin. While it is loaded, the plugin adds each server's guidance, name and reply language to the
-turns, quotes linked messages, and keeps a second line of checks.
+`user_id` routes). The plugin writes that configuration for you, only when you act. Hermes applies it whether the
+plugin is loaded or not: where members' messages run, their tools, file delivery, commands, skills and cards hold
+through Hermes' configuration alone. What only the loaded plugin holds back are members' `@` references to the
+attachments in the member profile's cache and `@url:`, which has the host fetch a page ("Without the plugin").
+While it is loaded, the plugin also adds each server's guidance, name and reply language to the turns, quotes
+linked messages, and keeps a second line of checks.
 
 ```
 /policy                                                    in a server: activate it, its settings, its status
@@ -36,10 +39,11 @@ A member profile is a Hermes profile you create for members. The plugin sets its
 `gateway.strict` and turns off `gateway.trust_recent_files` (files in answers only from Hermes' own trusted
 folders), points `terminal.cwd` at an empty folder of the profile's own (members' `@file:`, `@folder:`, `@diff`
 and `@git:` references and the system prompt's context files resolve there instead of in the gateway's home
-folder), turns Hermes' built-in memory off there (`MEMORY.md` and `USER.md` stay out of members' system prompt)
-and disables every skill of the profile for Discord (a member who types `/<skill>` would load it). It routes
-members only to a profile that passes the member-profile check below, and asks Hermes' own toolset resolver what
-a turn there would get.
+folder), turns Hermes' built-in memory off there (`MEMORY.md` and `USER.md` stay out of members' system prompt),
+turns off Hermes' notices about the provider account in members' chats (`display.credits_notices`) and disables
+every skill of the profile (`skills.disabled`, and again for Discord: a member who types `/<skill>` or a skill
+bundle's `/<name>` would load it). It routes members only to a profile that passes the member-profile check
+below, and asks Hermes' own toolset resolver what a turn there would get.
 
 Members' text and images go to the model endpoints the member profile configures: its model, its `auxiliary.*`
 tasks (compression, vision and the like) and its fallback providers. That is the provider access the profile is
@@ -56,7 +60,13 @@ adds keeps member profiles closed until it is classified. A profile passes only 
   allowed keys refuse values: a context engine other than Hermes' compressor, an external memory provider, a
   Codex app-server runtime, a provider command (`key_cmd`), a speech provider that is not one of Hermes' own, a
   terminal backend other than `local`, phone numbers left unmasked, a plugin other than this one and Hermes'
-  platform adapters in `plugins.enabled`;
+  platform adapters in `plugins.enabled`; and a `${VAR}` reference anywhere but as the whole value of a provider's
+  `api_key` or `base_url` or in `extra_headers` (Hermes replaces it with a value of the `.env` when it loads the
+  file: the check could not see the value Hermes uses, and free text such as a system prompt would hand a
+  credential to the model);
+- **the same holds for the configuration as Hermes loads it**: the administrator's managed overlay
+  (`HERMES_MANAGED_DIR`, else `/etc/hermes`) laid over every key, `${VAR}` references expanded; a finding only
+  there is named by path and reason, never by value;
 - **nothing locked is set**, which no setting can allow: `hooks` (but `hooks.output_spill`'s switch and sizes),
   `hooks_auto_accept`, secret managers (`secrets`), `gateway.proxy_url`, `gateway.media_delivery_allow_dirs`, a
   platform block and any platform's `enabled` or `token` (a bot of the profile's own), `model.codex_bin`,
@@ -70,11 +80,16 @@ adds keeps member profiles closed until it is classified. A profile passes only 
   providers' credentials and endpoints (what Hermes files under `provider`) pass; `GATEWAY_PROXY_URL`,
   `GATEWAY_PROXY_KEY`, `DISCORD_BOT_TOKEN`, every platform adapter's setting or credential, `HERMES_ACCEPT_HOOKS`,
   `HERMES_ENABLE_PROJECT_PLUGINS` and a `TERMINAL_ENV` other than `local` are locked; any other name passes only
-  as `env:<NAME>` in `member_profile_keys`;
+  as `env:<NAME>` in `member_profile_keys`; the same for the administrator's managed `.env`, which Hermes lays over
+  every profile's;
 - **its home adds nothing**: no cron jobs (`cron/jobs.json`: the gateway runs them in the profile without a
-  member's message), no gateway hook handlers (`hooks/`), no plugin folder but this plugin's (`plugins/`: Hermes
-  loads model-provider plugins from there whatever `plugins.enabled` says), the working directory exists and is
-  empty but for its empty git repository, and every skill Hermes finds for the profile is disabled for Discord;
+  member's message), no gateway hook handlers (`hooks/`), no skill bundles (`skill-bundles/`, or a folder
+  `HERMES_BUNDLES_DIR` of the process names: a member who types `/<bundle>` loads its skills), no `gateway.json`
+  with settings (Hermes reads it as the base of the profile's gateway configuration and starts a platform it
+  enables), no plugin folder but this plugin's (`plugins/`: Hermes loads model-provider plugins from there whatever
+  `plugins.enabled` says), the working directory exists and is empty but for its empty git repository, and every
+  skill Hermes finds for the profile is in `skills.disabled` (only that list stops Hermes' own skill
+  `hermes-agent`);
 - **Hermes agrees**: where Hermes can be asked, its own resolver gives the profile's Discord turns nothing but the
   plugin's toolset; a resolver that cannot answer is a finding. A missing or unreadable `config.yaml` is one too.
 
@@ -89,9 +104,10 @@ your member profiles carry today first. A setting that cannot be read allows not
 
 **When it runs.** On every operator action that writes Hermes' configuration (before a route into the profile
 and before members are let in), when a profile is chosen for members, and, with the plugin loaded, on members'
-messages (`pre_gateway_dispatch`), where a result is reused for 10 seconds (`CHECK_TTL` in `dsp/policy/hooks.py`):
-a profile widened on the host counts as checked there for up to 10 seconds more. Hermes' configuration, the first
-line, does not depend on that.
+messages (`pre_gateway_dispatch`) and on members' turns in a member profile (`pre_llm_call`), where a result is
+reused for 10 seconds (`CHECK_TTL` in `dsp/policy/hooks.py`): a profile widened on the host counts as checked
+there for up to 10 seconds more. Hermes' configuration, the first line, does not depend on that; but what the
+check finds after an Apply, without the plugin loaded, takes effect ("Without the plugin").
 
 **Choosing a member profile.** `/policy` (Activate…, Profiles) and the settings page offer only profiles that
 pass the check once the plugin has prepared them, and name the others with their first finding; the CLI and every
@@ -151,7 +167,7 @@ Hermes reads it differently.
 | | `terminal.cwd` | the profile's own working directory `<profile home>/ctx_discord_policy/workspace` |
 | | `memory.memory_enabled: false`, `memory.user_profile_enabled: false` | the profile's `MEMORY.md` and `USER.md` stay out of members' system prompt |
 | | `display.credits_notices: false` | Hermes' notices about the provider account (with a Nous provider: credits used of the cap, a spent grant, depletion) are not sent into members' chats |
-| | `skills.platform_disabled.discord` | every skill Hermes finds for the profile (a member who types `/<skill>` would load it) |
+| | `skills.disabled`, `skills.platform_disabled.discord` | every skill Hermes finds for the profile (a member who types `/<skill>` or a skill bundle's `/<name>` would load it; only the first list stops Hermes' own skill `hermes-agent`) |
 | member profile home | the folder `ctx_discord_policy/workspace` with an empty git repository | created before the `config.yaml` that names it, given back by `release` while it is unchanged; Hermes looks for the nearest git repository upwards from there, so a repository your Hermes home lies in stays out of members' turns |
 | operators' profile `config.yaml` | `approvals.approvers: []` | for a profile you choose for your own turns in a server (whole profile, as above) |
 
@@ -194,27 +210,89 @@ profiles (not earlier: a running gateway may still route there).
 
 ## Without the plugin
 
-The plugin can be disabled, removed or fail to load: Hermes keeps applying the configuration. Members are let
-in by their role, routed to the member profile, get its tools (none of Hermes' own), its file delivery rules,
-no commands and no cards. What goes away with the plugin: the guidance, name and language of each server, the
-quoted links, the members' channel-history tool (its toolset is unknown to Hermes then, so it gives nothing),
-the filter on members' answers (paths and pings), and the second line of checks.
+The plugin can be disabled, removed or fail to load: Hermes keeps applying the configuration. What goes away
+with the plugin: the guidance, name and language of each server, the quoted links, the members' channel-history
+tool (its toolset is unknown to Hermes then, so it gives nothing), the filter on members' answers (paths and
+pings), and the second line of checks. What a member can reach then, in three lists (executed on Hermes 0.23.2,
+0.23.5 and main unless marked "read"; the contract suite turns red when Hermes changes one of them):
 
-What the configuration alone cannot cover, and the plugin does while loaded:
+**Holds without the plugin**, through the configuration the plugin wrote:
 
+- **Routing and admission.** Members are let in by their role and run in the member profile; members of a server
+  you did not activate, and direct messages of members, get no turn.
+- **Tools, commands and cards.** Members' turns get none of Hermes' own tools; Hermes refuses their commands and
+  their answers to your approval and question cards.
+- **File delivery.** With `gateway.strict` and `gateway.trust_recent_files: false`, a `MEDIA:` line in an answer
+  to a member attaches neither a document from the member profile's cache nor one from the default profile's.
+- **The working directory, memory and context files.** `@file:`, `@folder:`, `@diff` and `@git:` with a relative
+  path, and the context files of the system prompt (`AGENTS.md`, `CLAUDE.md`, ...), resolve in the profile's own
+  empty folder, not in the home folder of the user the gateway runs as or a repository around your Hermes home;
+  the profile's `MEMORY.md` and `USER.md` stay out of the system prompt.
+- **Skills.** No skill of the prepared profile reaches a member's turn, Hermes' own `hermes-agent` included: not
+  by `/<name>`, not behind leading `@image:`/`@FILE:`/`@Url:` lines, not as a stacked command, through a skill
+  bundle or while a turn of the session runs. Condition: an Apply after every change of the profile's skills; a
+  skill added later can be loaded until then (and makes the check fail, so with the plugin loaded it is closed).
+- **The channel history.** With `discord.history_backfill: false`, which the plugin writes for the whole bot,
+  no text of other people in the channel reaches a member's turn.
+- **A broken `config.yaml`.** Hermes serves the last good copy it kept, and the plugin's check during an Apply
+  makes that the prepared file, unless a wider version of the file is loaded later.
+
+**Holds only while the plugin is loaded** (`pre_gateway_dispatch`, `pre_llm_call` and the check at run time):
+
+- **`@url:`.** Hermes fetches the page a member names from the host, whatever the member profile says (read:
+  with its own check against private addresses, through the web backend it is configured with; Hermes turns `@`
+  references off only in its hosted scope, not by a setting of a profile).
+- **Other members' attachments.** Besides the working directory, Hermes lets `@file:` and `@folder:` with an
+  absolute path into the member profile's staging folders (`cache/` with its documents, images and audio,
+  `images`, `attachments`, `composer-pastes`) and into the `composer-pastes` folder of the Hermes root (Desktop
+  pastes at that root). There Hermes keeps the attachments of every member routed into that member profile.
+- **What the check finds after an Apply.** An administrator's managed overlay or managed `.env`, a `${VAR}`
+  reference out of place, a `gateway.json` with settings, a new skill or any other widening of the member profile
+  made after the Apply: an Apply refuses such a profile, but without the plugin a change made later takes effect.
 - **A member profile that loses its `config.yaml`** (deleted, or broken with no good copy for Hermes to fall
   back to) runs with the platform's default tools: Hermes reads a routed profile's missing config as empty
   (`gateway/run.py:_load_gateway_config`, `hermes_cli/tools_config.py:_get_platform_tools`). With the plugin
-  loaded, `pre_gateway_dispatch` drops members' messages routed to a profile that fails its check; `status`
-  reports it either way.
+  loaded, members' messages routed to a profile that fails its check are dropped; `status` reports it either way.
 - **Hand edits after activation** (the catch-all route removed, `multiplex_profiles` turned off, a role added by
   hand) take effect without the plugin noticing. With the plugin loaded, a non-operator's message that does not
   land in a checked member profile is dropped; `status` shows where the plugin's own entries differ, but a role
   or user added by hand (`allowed_roles`, `allow_from`) it neither reads nor reports.
-- **File delivery**: `gateway.strict` limits attachments to Hermes' trusted folders, and those include the
-  media caches of every profile. With the plugin loaded, `MEDIA:` directives, host paths and pings in a member's
+- **A pause or removal whose write failed**: with the plugin loaded, members of a server the policy store holds as
+  pending, paused or removed are dropped.
+- **Paths and pings in answers.** With the plugin loaded, `MEDIA:` directives, host paths and pings in a member's
   answer are neutralised before Hermes reads them; in member profiles the plugin registers that filter with
   `hold_stream`, so the answer is sent once, after the filter, instead of streaming.
+
+So **without the plugin a member can read the attachments of other members of the same member profile** with
+`@file:` or `@folder:` and an absolute path, **and have the host fetch an address** with `@url:`. The absolute
+path is no hurdle: the system prompt names the working directory `<profile home>/ctx_discord_policy/workspace`.
+Separate member profiles per server limit what a member reaches to the attachments of that server's members;
+the default profile's and other profiles' attachments are out of reach. No setting of the profile moves or closes
+these folders (read: Hermes fixes their paths), and the plugin does not shorten how long Hermes keeps attachments
+there.
+
+How the loaded plugin holds them back: `pre_gateway_dispatch` drops a non-operator's message when its text, or
+any text Hermes joins to it before it expands references (the channel history it backfills, the message replied
+to, the sender's display name, the names of attachments), carries an `@` reference Hermes' own parser would
+expand, or when Hermes reads its command as a skill or skill bundle of the member profile; the member gets a short
+reply, at most one a minute per member and chat. `pre_llm_call` in a member profile ends a member's turn whose text carries
+such a reference or Hermes' marker of an expansion, and every member turn there while the profile fails its
+check: that covers text that never passed `pre_gateway_dispatch` (a follow-up sent while the session runs a turn,
+which Hermes queues past that hook) and text Hermes adds after it (an image's description, a voice message's
+transcript).
+
+**Does not hold, even with the plugin loaded:**
+
+- **References Hermes expands before `pre_llm_call`.** For a follow-up sent while the member's session runs a
+  turn, an image's description and a voice message's transcript, Hermes has fetched the `@url:` page (with its
+  check against private addresses) and read the file by the time the plugin ends the turn; the model and the
+  member do not get the content, the refusal is the answer.
+- **A reply that quotes a message with `@` reference text** is dropped as well (closed on purpose; a false alarm
+  is possible).
+- **A member session that runs across a change** of `terminal.cwd`, the memory settings or
+  `display.credits_notices` (the upgrade to 4.1.0 is one) keeps the agent the gateway holds for it, with the
+  system prompt it was built with, until the gateway restarts ("Upgrading from 4.0.0").
+- **A widened profile counts as checked for up to 10 seconds** at run time (`CHECK_TTL`, above).
 
 ## Before you start
 
@@ -323,18 +401,22 @@ Hermes' configuration beyond the plugin's own settings.
 
 1. **Members get no answer until an operator applies the configuration** and the member profile passes the
    stricter check. With 4.1.0 loaded, the plugin checks member profiles against an allowlist and requires values
-   4.0.0 did not write (`terminal.cwd`, `memory.memory_enabled`, `memory.user_profile_enabled`, the profile's
-   skills disabled for Discord); a profile prepared by 4.0.0 fails that, and `pre_gateway_dispatch` drops
-   members' messages routed there. Run **Apply configuration** (`/policy` → Status) or
-   `hermes ctx-discord-policy apply`: the plugin writes those values and creates the working directory. Then
-   `hermes ctx-discord-policy status` (or `check-profile <profile>`) names what still fails: remove those
-   settings from the member profile, or allow the ones that are not locked (`member_profile_keys`, "The
-   member-profile check"); a later Apply configuration lets members in again.
-2. **No restart is needed for the new values**: Hermes reads `terminal.cwd` and the memory settings of the routed
-   profile for each turn, so the next turn of a member already runs with them (executed on Hermes 0.23.2, 0.23.5
-   and main). Sessions that continue keep the system prompt they were built with ("What does not work, or only
-   partly"): run `hermes -p <member profile> sessions refresh-prompts` for each member profile, so that no
-   `MEMORY.md`, `USER.md` or context file of the old working directory stays in a member's prompt.
+   4.0.0 did not write (`terminal.cwd`, `memory.memory_enabled`, `memory.user_profile_enabled`,
+   `display.credits_notices`, every skill of the profile in `skills.disabled`); a profile prepared by 4.0.0 fails
+   that, and the plugin drops members' messages routed there and ends their turns. Run **Apply configuration**
+   (`/policy` → Status) or `hermes ctx-discord-policy apply`: the plugin writes those values and creates the
+   working directory. Then `hermes ctx-discord-policy status` (or `check-profile <profile>`) names what still
+   fails: remove those settings from the member profile, or allow the ones that are not locked
+   (`member_profile_keys`, "The member-profile check"); a later Apply configuration lets members in again.
+2. **Then restart the gateway** (`hermes gateway restart` for Hermes' gateway service). Members' `@` references
+   resolve in the new working directory from their next turn on, also in a session that is running, and new
+   sessions get a system prompt without the memory and context files. But the gateway keeps the agent of a member
+   session that is running, and with it the system prompt that session was built with: the context files of the
+   gateway's home folder and the profile's `MEMORY.md` and `USER.md` stay in it until the gateway restarts. After
+   the restart, the session's next turn rebuilds its prompt, because the working directory the stored prompt names
+   changed. `hermes sessions refresh-prompts` is not enough: it rebuilds a running agent's prompt without the
+   context files, but with the memory files the agent read when it was built (all executed on Hermes 0.23.2,
+   0.23.5 and main). The report of the Apply asks for the restart.
 3. Changing a member profile no longer drops the members the running gateway still routes to the former one
    until it restarts; `/policy`, the settings page and the CLI offer and accept only profiles that pass the check
    once prepared.
@@ -388,11 +470,17 @@ and open pull requests). The plugin probes for each and uses it once Hermes has 
 
 `hermes ctx-discord-policy status` lists what the running Hermes has.
 
+Not in Hermes, and not probed: a setting that turns members' `@` references off for a profile, and `@file:` and
+`@folder:` limited to the attachments of the member's own turn in a profile's staging folders. Until then only the
+loaded plugin holds those references back ("Without the plugin").
+
 ## Safety in short
 
 - **The boundary is Hermes' configuration**, in a pattern Hermes documents. It is not a tenant boundary:
   members the bot admits are inside Hermes' trust envelope (`SECURITY.md` of Hermes) and get what the member
-  profile gives them. Give it nothing you would not give them.
+  profile gives them. Give it nothing you would not give them. Members' `@` references to the attachments in the
+  member profile's cache and `@url:` only the loaded plugin holds back ("Without the plugin"); one member profile
+  per server keeps members of different servers from each other's attachments either way.
 - **Authority lives on the host.** Operators come from the Hermes configuration only; the plugin's own files
   hold server settings, never authority. The member role says who may talk; it never grants tools.
 - **No Hermes code is changed.** The plugin wraps no Hermes function, assigns nothing to a Hermes class or
@@ -418,7 +506,8 @@ and open pull requests). The plugin probes for each and uses it once Hermes has 
   member profile's provider and bill; the plugin has no rate limit of its own. The member profile's memory is off
   for members' turns (`memory.memory_enabled` and `memory.user_profile_enabled` are false there, so its
   `MEMORY.md` and `USER.md`, which a clone of your profile would carry, are not in their system prompt); an
-  external memory provider is refused there.
+  external memory provider is refused there. Hermes' notices about the provider account (with a Nous provider: the
+  credits used of your cap, a spent grant, depletion) are off there, so they do not reach members' chats.
 - **Members' text reaches your turns** only where you let it: the message you reply to, and, if you switch
   message links on, linked messages, the recent messages of channels you mention and a media message you point
   at. Hermes' history backfill is off for the bot (above).
@@ -433,24 +522,33 @@ and open pull requests). The plugin probes for each and uses it once Hermes has 
   `DISCORD_IGNORED_CHANNELS`, `DISCORD_FREE_RESPONSE_CHANNELS`, `DISCORD_ALLOW_BOTS`); the same keys from the
   environment of the running gateway process (`psutil`); the gateway's own record `gateway_state.json`
   (`gateway.status`); the `config.yaml` of member and operators' profiles; the names a member profile's `.env`
-  sets (Hermes' `agent.secret_scope.load_env_file`; the values stay in memory, only names are shown), its
-  `cron/jobs.json`, the entries of its `hooks/` and `plugins/` folders and of its working directory, and its
-  skills (Hermes' skill finder); Hermes' own classification of keys and `.env` names (`DEFAULT_CONFIG`,
-  `OPTIONAL_ENV_VARS`, `TERMINAL_CONFIG_ENV_MAP`, the platform names), Hermes' parser of `@` references for
-  members' messages, Hermes' Discord defaults and shipped files (capability probes). The settings page backend
+  sets (Hermes' `agent.secret_scope.load_env_file`; the values stay in memory, only names are shown), the same
+  of the administrator's managed `.env`, the member profile's configuration as Hermes loads it (the managed
+  overlay, `${VAR}` expanded; values stay in memory, only paths are shown), its `cron/jobs.json`, its
+  `gateway.json`, the entries of its `hooks/`, `plugins/` and `skill-bundles/` folders (bundle names) and of its
+  working directory, and its skills (Hermes' skill finder); Hermes' own classification of keys and `.env` names
+  (`DEFAULT_CONFIG`, `OPTIONAL_ENV_VARS`, `TERMINAL_CONFIG_ENV_MAP`, the platform names), Hermes' parser of `@`
+  references and its reading of a command (`MessageEvent.get_command`) for members' messages, Hermes' Discord
+  defaults and shipped files (capability probes). The settings page backend
   also reads the bot's token through Hermes' secret scope
   (`agent.secret_scope`) to find server members and user names on Discord when you add an operator
   (`member_search: off` turns that off), and the dashboard's public URL (`HERMES_DASHBOARD_PUBLIC_URL` or
   `dashboard.public_url`) for its origin check.
-- **Three reads outside Hermes' published plugin API** (`hermes_cli/data/plugin_api.json`), all read-only and
+- **Five reads outside Hermes' published plugin API** (`hermes_cli/data/plugin_api.json`), all read-only and
   all in `dsp/hermes_api.py`; `hermes plugins validate` lists them as warnings:
-  - the field list of `gateway.profile_routing.ProfileRoute` and the module's `ROUTES_FOLLOW_CONFIG` flag
+  - `gateway.profile_routing`: the field list of its `ProfileRoute` and its `ROUTES_FOLLOW_CONFIG` flag
     (capability probe): the plugin uses a route's `history_backfill` field and live route reloading as soon as
     Hermes has them, without comparing version numbers; any failure reads as "not available";
   - `hermes_cli.config_effective.load_user_config_effective` with `hermes_cli.tools_config._get_platform_tools`
     (what Hermes resolves for a member profile's Discord turns, managed overlay included): there is no public
     way to ask what a profile's turn would get, and the member-profile check must not guess it; when either is
-    missing, the check relies on its own rules.
+    missing, the check relies on its own rules;
+  - `hermes_cli.config_effective._effective` (the member profile's configuration as Hermes loads it for a routed
+    turn: the managed overlay laid over it, `${VAR}` expanded), applied to the file in memory, without reading it
+    again, its last-good recovery or the backup Hermes writes: there is no public way to ask what Hermes makes of
+    a profile's file; where it fails, the check reports that it cannot know what a member's turn gets;
+  - `hermes_cli.managed_scope.load_managed_env` (the administrator's managed `.env`, which Hermes lays over every
+    profile's): its names are checked like the member profile's own; where it cannot be read, that is a finding.
 - **Writes:** the `config.yaml` keys above, the plugin's own settings among them
   (`plugins.entries.ctx_discord_policy.settings.*` in the default profile's `config.yaml`, from the settings
   page), each file it writes left readable by its owner only; in each member profile's home its working directory
@@ -482,19 +580,20 @@ and open pull requests). The plugin probes for each and uses it once Hermes has 
   the general member profile or the operator list. Until the restart a removed operator keeps the admin commands
   and the route into your profile, and a server's members keep running in the member profile they had (with the
   plugin loaded too, as long as that profile passes its check).
-- **A continuing member session keeps its system prompt**: Hermes stores it with the session and reuses it, also
-  after a gateway restart, while the model, the provider and the working directory it names stay the same
-  (`agent/conversation_loop.py`, `_restore_or_build_system_prompt`). After an `apply` that changes a member
-  profile's `terminal.cwd` or memory settings (the upgrade to 4.1.0 does), run `hermes -p <member profile>
-  sessions refresh-prompts`: each continuing session rebuilds its prompt from the current settings on its next
-  turn. The plugin's report asks for a gateway restart for these keys as well.
+- **A member session that is running keeps its system prompt** after an `apply` that changes a member profile's
+  `terminal.cwd`, memory settings or `display.credits_notices` (the upgrade to 4.1.0 does): the gateway keeps the
+  session's agent, and only a gateway restart renews it; the session's next turn after the restart rebuilds the
+  prompt, as the working directory it names changed. `hermes sessions refresh-prompts` leaves the memory files in
+  it ("Upgrading from 4.0.0"). The plugin's report asks for the restart for these keys.
 - **`HERMES_LOCAL_STT_COMMAND`** is read by Hermes from the gateway process's environment
   (`speech/transcription/local.py`), not from a profile; the member-profile check does not cover it.
 - **Conversation channels** (until #160365, #151982, #66836): the bot answers every message there, briefly, each
   member talks in their own session, and wake names do not wake the bot.
 - **Hermes' history backfill** is off for the whole bot, your turns included (until #155908 ask 1).
-- **Without the plugin loaded**, a member profile that lost its `config.yaml` after activation runs with
-  Hermes' default Discord tools ("Without the plugin").
+- **Without the plugin loaded**, a member can read the attachments of other members of the same member profile
+  with `@file:` or `@folder:` and an absolute path, and have the host fetch an address with `@url:`; a member
+  profile that lost its `config.yaml` after activation runs with Hermes' default Discord tools ("Without the
+  plugin").
 - **A write that fails** stays recorded, not applied: without the plugin loaded, a pause or removal then takes
   effect only once **Apply configuration** or `apply` succeeds ("What the plugin writes into Hermes'
   configuration"); with it loaded, `pre_gateway_dispatch` drops those members' messages meanwhile.

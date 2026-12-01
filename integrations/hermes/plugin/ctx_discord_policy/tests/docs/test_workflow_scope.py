@@ -97,10 +97,22 @@ def test_platforms_without_a_test_run_are_named_in_the_readme():
 
 def test_the_protection_claims_say_where_the_protection_is():
     """The boundary is Hermes' configuration: the manifest says so, and the README says what holds without the
-    plugin and what goes with it (a claim about checks "at start" or "fail closed while it runs" belongs to 3.x)."""
+    plugin and what goes with it (a claim about checks "at start" or "fail closed while it runs" belongs to 3.x).
+    Since 4.1.0 neither claims that all of it holds without the plugin: members' @ references to the member
+    profile's cache and @url: only the loaded plugin holds back (tests/contract/test_member_profile.py), and both
+    say so where they say what holds."""
     manifest = " ".join(_manifest()["description"].split())
-    assert "the protection holds without the plugin" in manifest
     text = " ".join(_readme().split())
+    for claim in (manifest, text):
+        assert "the protection holds without the plugin" not in claim
+    assert "hold through that configuration without the plugin" in manifest
+    assert "@url: only the loaded plugin holds back" in manifest
+    intro = " ".join(_readme().split("## How it works", 1)[0].split())
+    assert "through Hermes' configuration alone" in intro and "only the loaded plugin holds back" in intro
+    section = _readme().split("## Without the plugin", 1)[1].split("\n## ", 1)[0]
+    for heading in ("**Holds without the plugin**", "**Holds only while the plugin is loaded**",
+                    "**Does not hold, even with the plugin loaded:**"):
+        assert heading in section, heading
     assert "## Without the plugin" in _readme()
     for old in ("while it runs, protection fails closed", "when the Discord bot connects, the plugin checks"):
         assert old not in text and old not in manifest
