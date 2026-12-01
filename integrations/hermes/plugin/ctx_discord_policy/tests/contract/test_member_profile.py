@@ -613,3 +613,60 @@ def test_red_without_skills_disabled_a_bundle_loads_the_profiles_skills(hermes, 
     _bundle(w)
     _result, turn = _type_skill(w, monkeypatch, 385, "/helpme now")
     assert line in turn and BUNDLE_MARK in turn
+
+
+# ── B1: the channel history Hermes backfills into a turn ────────────────────────────────────────────
+
+BACKFILL_MARK = "@url:https://example.invalid/backfill-4722"
+
+
+def _backfilling(w, monkeypatch) -> list:
+    """The adapter's history fetch, stubbed to return a channel message with a reference (no Discord connection);
+    returns the list of calls it got."""
+    calls = []
+
+    async def fetch(channel, *args, **kwargs):
+        calls.append(channel)
+        return f"[Recent channel messages]\nsomeone: {BACKFILL_MARK}"
+
+    # plumbing (by hand): Discord's channel history; whether the adapter asks for it is what this test reads
+    monkeypatch.setattr(w.adapter, "_fetch_channel_context", fetch, raising=False)
+    return calls
+
+
+def test_the_plugins_configuration_keeps_the_channel_history_out_of_members_turns(hermes, tmp_path, monkeypatch):
+    """Without the plugin: with discord.history_backfill: false (written by the plugin), Hermes' adapter fetches
+    no channel history for a member's message, so no text of another message joins the member's turn before
+    Hermes expands references: not on a mention gap, not on a reply."""
+    _test_home(tmp_path, monkeypatch)
+    w = build_world(hermes, tmp_path, monkeypatch)
+    calls = _backfilling(w, monkeypatch)
+    event = event_for(w, message(w, w.d.member, w.d.channel, 390, "hello"))
+    reply = message(w, w.d.member, w.d.channel, 391, "and this")
+    reply.reference = SimpleNamespace(message_id=389, channel_id=int(w.d.channel.id), guild_id=int(w.d.guild.id),
+                                      resolved=None, cached_message=None, fail_if_not_exists=False)
+    replied = event_for(w, reply)
+    assert calls == [] and not getattr(event, "channel_context", None) and not getattr(replied, "channel_context", None)
+
+
+def test_red_with_history_backfill_on_the_channel_history_joins_a_members_turn(hermes, tmp_path, monkeypatch):
+    from contract.test_without_plugin import _hermes_objects
+
+    _test_home(tmp_path, monkeypatch)
+    w = build_world(hermes, tmp_path, monkeypatch)
+    text = (w.root / "config.yaml").read_text(encoding="utf-8")
+    assert "history_backfill: false" in text
+    (w.root / "config.yaml").write_text(text.replace("history_backfill: false", "history_backfill: true"),
+                                        encoding="utf-8")
+    w = _hermes_objects(w.root)
+    _backfilling(w, monkeypatch)
+    from agent import context_references
+
+    async def no_fetch(url):                                             # plumbing (by hand): no network
+        return "fetched"
+
+    monkeypatch.setattr(context_references, "_default_url_fetcher", no_fetch)
+    event = event_for(w, message(w, w.d.member, w.d.channel, 392, "hello"))
+    assert BACKFILL_MARK in str(getattr(event, "channel_context", "") or "")
+    out = _prepare(w, monkeypatch, 393, "hello")
+    assert "backfill-4722" in out                                        # it reaches the expansion step

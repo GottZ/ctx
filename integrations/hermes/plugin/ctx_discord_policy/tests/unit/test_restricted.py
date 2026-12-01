@@ -544,3 +544,13 @@ def test_cron_jobs_in_a_member_profile(world, text, ok):
     assert result.ok is ok, result.problems
     if not ok:
         assert any("jobs.json" in p for p in result.problems)
+
+
+def test_bundles_hermes_reads_from_the_processes_bundle_folder_are_a_problem(world, tmp_path, monkeypatch):
+    """``HERMES_BUNDLES_DIR`` of the process replaces every profile's skill-bundles/ (agent/skill_bundles.py)."""
+    folder = tmp_path / "bundles"
+    folder.mkdir()
+    monkeypatch.setenv("HERMES_BUNDLES_DIR", str(folder))
+    assert check(world).ok, check(world).problems                       # empty: no bundle
+    (folder / "ops.yml").write_text("name: ops\nskills: [x]\n", encoding="utf-8")
+    assert any("HERMES_BUNDLES_DIR" in p for p in check(world).problems)

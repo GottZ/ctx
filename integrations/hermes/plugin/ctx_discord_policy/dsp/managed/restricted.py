@@ -241,6 +241,13 @@ def _folder_problems(home: Path) -> list[str]:
                 problems.append(f"{folder} {why}")
         except OSError as exc:
             problems.append(f"{folder} cannot be read ({exc})")
+    bundles = hermes_api.bundles_dir(home)
+    if bundles != Path(home) / "skill-bundles":
+        names = hermes_api.bundle_names(home)
+        if names is None or names:
+            problems.append(f"HERMES_BUNDLES_DIR of this process names {bundles}, which holds skill bundles: every "
+                            "profile of this Hermes reads its bundles from there, and a member who types /<bundle> "
+                            "loads one into the turn")
     plugins = Path(home) / "plugins"
     try:
         if plugins.is_symlink() or (plugins.exists() and not plugins.is_dir()):

@@ -8,7 +8,7 @@ API (``hermes_cli/data/plugin_api.json``): ``hermes_constants``, ``hermes_cli.co
 ``hermes_cli.plugin_events`` (the settings page's change event), ``tools.skills_tool:find_all_skills``,
 ``tools.skills_tool:skill_search_dirs`` and ``tools.skill_usage:read_skill_name`` (the skills of a member
 profile), ``agent.context_references`` (the ``@`` references Hermes would expand in a
-message); ``psutil`` is a library Hermes depends on,
+message), ``hermes_yaml:safe_load`` (skill bundles); ``psutil`` is a library Hermes depends on,
 not Hermes. Three names are not on that API, each imported read-only where it is used and explained there:
 ``hermes_cli.config_effective.load_user_config_effective`` and ``hermes_cli.tools_config._get_platform_tools``
 (:func:`effective_discord_toolsets`: what a member profile's turn really gets), and ``gateway.profile_routing``
@@ -461,6 +461,40 @@ def skill_names(home: os.PathLike | str) -> Optional[frozenset[str]]:
         return frozenset(n for n in names if n)
     except Exception:
         return None
+
+
+def bundles_dir(home: os.PathLike | str) -> Path:
+    """The folder Hermes reads skill bundles from for the profile whose home is ``home``: ``HERMES_BUNDLES_DIR`` of
+    this process when set, else ``<home>/skill-bundles`` (``agent/skill_bundles.py:_bundles_dir``; the module is not
+    on the published plugin API, so its rule is mirrored here)."""
+    override = os.environ.get("HERMES_BUNDLES_DIR", "").strip()
+    return Path(override).expanduser() if override else Path(home) / "skill-bundles"
+
+
+def bundle_names(home: os.PathLike | str) -> Optional[frozenset[str]]:
+    """The names a member could type as ``/<bundle>`` in the profile whose home is ``home``: every ``*.yaml`` and
+    ``*.yml`` in :func:`bundles_dir`, under its ``name:`` and its file stem (Hermes slugifies the name, falling back
+    to the stem). Read with ``hermes_yaml.safe_load`` (published plugin API). ``frozenset()`` without the folder;
+    None when a file cannot be read or parsed (the caller fails closed)."""
+    folder = bundles_dir(home)
+    if not folder.is_dir():
+        return frozenset()
+    try:
+        from hermes_yaml import safe_load
+    except ImportError:
+        import yaml  # type: ignore
+
+        safe_load = yaml.safe_load
+    names: set[str] = set()
+    try:
+        for path in sorted(list(folder.glob("*.yaml")) + list(folder.glob("*.yml"))):
+            names.add(path.stem)
+            data = safe_load(path.read_text(encoding="utf-8-sig"))
+            if isinstance(data, dict) and str(data.get("name") or "").strip():
+                names.add(str(data["name"]).strip())
+    except Exception:
+        return None
+    return frozenset(n for n in names if n)
 
 
 def reference_kinds(text: str) -> Optional[list[str]]:
