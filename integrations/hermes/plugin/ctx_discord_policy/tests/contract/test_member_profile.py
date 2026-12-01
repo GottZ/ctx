@@ -670,3 +670,41 @@ def test_red_with_history_backfill_on_the_channel_history_joins_a_members_turn(h
     assert BACKFILL_MARK in str(getattr(event, "channel_context", "") or "")
     out = _prepare(w, monkeypatch, 393, "hello")
     assert "backfill-4722" in out                                        # it reaches the expansion step
+
+
+# ── B7: the folders a member's @file:/@folder: reaches besides the working directory ────────────────
+
+STAGED_MARK = "STAGED-FOR-SOMEONE-ELSE-4723"
+
+
+@pytest.mark.parametrize("folder, reachable", [
+    ("profiles/members/cache/documents", True),        # attachments of every member routed to this profile
+    ("profiles/members/cache/images", True),
+    ("profiles/members/cache/audio", True),
+    ("profiles/members/images", True),
+    ("profiles/members/attachments", True),
+    ("profiles/members/composer-pastes", True),
+    ("composer-pastes", True),                         # the Hermes root's Desktop pastes
+    ("cache/documents", False),                        # the default profile's own attachments
+    ("images", False),
+    ("profiles/other/cache/documents", False),         # another member profile's attachments
+])
+def test_gap_without_the_plugin_a_member_reaches_the_profiles_staging_folders_and_the_roots_pastes(
+        hermes, tmp_path, monkeypatch, folder, reachable):
+    """Without the plugin, facts for the documentation (this test turns red when Hermes changes them): besides
+    the working directory, Hermes lets ``@file:``/``@folder:`` with an absolute path into the active profile's
+    staging folders (``cache/*``, ``images``, ``attachments``, ``composer-pastes``) and into the ``composer-pastes``
+    folder of the Hermes root (``agent/context_references.py:_agent_staged_path``, ``_composer_paste_roots``). No
+    configuration key or .env name of the profile moves or closes them. The default profile's attachments and
+    another profile's stay out of reach."""
+    _test_home(tmp_path, monkeypatch)
+    w = build_world(hermes, tmp_path, monkeypatch)
+    target = w.root / folder
+    target.mkdir(parents=True, exist_ok=True)
+    (target / "doc_0a1b2c_report.txt").write_text(f"{STAGED_MARK}\n", encoding="utf-8")
+    read = _prepare(w, monkeypatch, 395, f"look @file:{target / 'doc_0a1b2c_report.txt'}")
+    listed = _prepare(w, monkeypatch, 396, f"look @folder:{target}")
+    assert (STAGED_MARK in read) is reachable, read[:300]
+    assert ("doc_0a1b2c_report.txt" in listed.split("look @")[-1]) is reachable, listed[:300]
+    if not reachable:
+        assert "outside the allowed workspace" in read
