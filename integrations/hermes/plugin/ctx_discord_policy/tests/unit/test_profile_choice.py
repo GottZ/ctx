@@ -265,6 +265,17 @@ def test_the_ledger_forgets_a_former_profile_once_the_gateway_restarted(world):
     assert {r["profile"] for r in retired} == {"members2"}
 
 
+def test_the_discord_pages_name_every_key_the_plugin_writes_into_a_member_profile(tmp_path):
+    """``/policy`` shows what the plugin sets in a member profile (``MEMBER_PROFILE_ENTRIES``): every key of the
+    configuration manager's wish for it, no other."""
+    from dsp.managed.desired import member_wish
+    from dsp.ui import managed_view
+
+    wish = member_wish("members", tmp_path / "members", ["a-skill"])
+    named = [entry.split(":", 1)[0] for entry in managed_view.MEMBER_PROFILE_ENTRIES]
+    assert sorted(named) == sorted(set(wish.scalars) | set(wish.lists)), named
+
+
 def test_the_profiles_not_offered_fit_a_discord_field_and_say_how_to_see_the_rest():
     from dsp.ui import managed_view
 

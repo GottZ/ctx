@@ -33,6 +33,7 @@ MEMBER_PROFILE_ENTRIES = ("platform_toolsets.discord: [ctx_discord_policy, no_mc
                           "gateway.trust_recent_files: false",
                           "terminal.cwd: the profile's own empty folder ctx_discord_policy/workspace",
                           "memory.memory_enabled: false", "memory.user_profile_enabled: false",
+                          "skills.disabled: every skill of the profile",
                           "skills.platform_disabled.discord: every skill of the profile")
 
 
