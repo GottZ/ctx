@@ -150,6 +150,7 @@ Hermes reads it differently.
 | member profile `config.yaml` | `platform_toolsets.discord`, `gateway.strict`, `gateway.trust_recent_files` | members' turns get the plugin's tool and no MCP server; files in answers only from Hermes' trusted folders |
 | | `terminal.cwd` | the profile's own working directory `<profile home>/ctx_discord_policy/workspace` |
 | | `memory.memory_enabled: false`, `memory.user_profile_enabled: false` | the profile's `MEMORY.md` and `USER.md` stay out of members' system prompt |
+| | `display.credits_notices: false` | Hermes' notices about the provider account (with a Nous provider: credits used of the cap, a spent grant, depletion) are not sent into members' chats |
 | | `skills.platform_disabled.discord` | every skill Hermes finds for the profile (a member who types `/<skill>` would load it) |
 | member profile home | the folder `ctx_discord_policy/workspace` with an empty git repository | created before the `config.yaml` that names it, given back by `release` while it is unchanged; Hermes looks for the nearest git repository upwards from there, so a repository your Hermes home lies in stays out of members' turns |
 | operators' profile `config.yaml` | `approvals.approvers: []` | for a profile you choose for your own turns in a server (whole profile, as above) |

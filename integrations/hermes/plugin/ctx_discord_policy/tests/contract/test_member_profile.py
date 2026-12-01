@@ -885,3 +885,51 @@ def test_without_the_plugin_an_answer_attaches_no_document_of_the_member_profile
         assert media_delivery_strict() is True
         assert validate_media_delivery_path(str(paths[0])) is None
         assert validate_media_delivery_path(str(paths[1])) is None
+
+
+# ── the operator's account: credits notices ─────────────────────────────────────────────────────────
+
+def _credits_notices(w, monkeypatch, mid: int) -> list:
+    """The notices an agent of a member's turn emits about a Nous account at 75 % of its cap: Hermes' own notice
+    policy (``agent.rate_limit_credits``, the mixin ``AIAgent`` runs it from) in the routed profile's scope, which
+    reads ``display.credits_notices`` there. The account state is Hermes' own development fixture
+    (``HERMES_DEV_CREDITS_FIXTURE``): no request is made. In a Discord turn the gateway binds ``notice_callback`` to
+    a send into the member's chat (``gateway/run_turn_runner.py:_notice_callback_sync``)."""
+    from agent.credits_tracker import new_credits_latch
+    from agent.rate_limit_credits import RateLimitCreditsMixin
+    from agent.status_output import StatusOutputMixin
+    from gateway.run import _profile_runtime_scope
+
+    monkeypatch.setenv("HERMES_DEV_CREDITS", "1")
+    monkeypatch.setenv("HERMES_DEV_CREDITS_FIXTURE", "sub_75pct")
+
+    class Agent(RateLimitCreditsMixin, StatusOutputMixin):
+        """plumbing (by hand): the two parts of ``AIAgent`` the notice path runs, with the attributes it reads and
+        the latch ``agent/agent_init.py`` gives every agent"""
+
+    sent: list = []
+    agent = Agent()
+    agent.provider, agent.model, agent.session_id = "nous", "test-model", f"contract-credits-{mid}"
+    agent.base_url = "https://inference-api.nousresearch.com/v1"
+    agent.notice_callback, agent.notice_clear_callback = sent.append, None
+    agent._credits_state = agent._credits_session_start_micros = None
+    agent._credits_latch = new_credits_latch()
+    event = event_for(w, message(w, w.d.member, w.d.channel, mid, "hello"))
+    with _profile_runtime_scope(w.runner._resolve_profile_home_for_source(event.source)):
+        agent._capture_credits(None)
+    return [str(getattr(n, "text", n)) for n in sent]
+
+
+def test_a_member_profile_sends_members_no_notice_about_the_operators_account(hermes, tmp_path, monkeypatch):
+    _test_home(tmp_path, monkeypatch)
+    w = build_world(hermes, tmp_path, monkeypatch)
+    assert _credits_notices(w, monkeypatch, 410) == []
+    assert _check(w).ok
+
+
+def test_red_without_credits_notices_off_members_get_the_operators_account_figures(hermes, tmp_path, monkeypatch):
+    _test_home(tmp_path, monkeypatch)
+    w = build_world(hermes, tmp_path, monkeypatch)
+    _edit_member_config(w, lambda doc: doc.get("display", {}).pop("credits_notices", None))
+    notices = _credits_notices(w, monkeypatch, 411)
+    assert notices and any("$" in n for n in notices), notices

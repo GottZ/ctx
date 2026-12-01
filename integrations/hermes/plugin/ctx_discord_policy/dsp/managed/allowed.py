@@ -418,7 +418,7 @@ RULES += _rules(ALLOWED, _under("terminal", "auto_source_bashrc client_env_passt
 RULES += _rules(ALLOWED, _under("display", "background_process_notifications battery bell_on_complete bell_on_prompt "
                                            "busy_input_mode busy_steer_ack_enabled cli_layout cli_multiline_shortcuts "
                                            "cli_rebuild_scrollback_on_redraw cli_refresh_interval compact "
-                                           "credits_notices ephemeral_system_ttl file_mutation_verifier "
+                                           "ephemeral_system_ttl file_mutation_verifier "
                                            "final_response_markdown focus_saved_tool_progress focus_view "
                                            "friendly_tool_labels inline_diffs inline_images interface "
                                            "interim_assistant_messages language memory_notifications persist_prompts "
@@ -501,6 +501,10 @@ REQUIRED_VALUES: dict[Path_, Required] = {
                                            "agent/agent_init.py:1162-1185; tools/memory_tool.py:306-309"),
     ("memory", "user_profile_enabled"): Required(False, "the profile's USER.md stays out of members' system prompt",
                                                  "agent/agent_init.py:1162-1185; tools/memory_tool.py:306-309"),
+    ("display", "credits_notices"): Required(
+        False, "notices about the provider account of the profile (with a Nous provider: credits used, the cap, a "
+        "spent grant, depletion) stay out of members' chats",
+        "agent/rate_limit_credits.py:_credits_notices_enabled; gateway/run_turn_runner.py:_notice_callback_sync"),
 }
 
 

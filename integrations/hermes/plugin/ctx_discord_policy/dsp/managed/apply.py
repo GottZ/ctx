@@ -51,12 +51,13 @@ ENV_KEYS = ("DISCORD_ALLOWED_ROLES", BACKFILL_ENV, "GATEWAY_MULTIPLEX_PROFILES",
             "DISCORD_ALLOW_ALL_USERS", "GATEWAY_ALLOW_ALL_USERS", "DISCORD_IGNORED_CHANNELS",
             "DISCORD_FREE_RESPONSE_CHANNELS", "DISCORD_ALLOW_BOTS")
 _FALSE = ("0", "false", "no", "off")
-# Keys a running gateway does not pick up for what is already running: the routes and admin lists, and the member
+# Keys a running gateway does not pick up for what is already running: the routes and admin lists, the member
 # profile's values a member session's system prompt was built from (a warm session keeps its prompt,
-# ``agent/turn_context.py:1327-1331``, until the gateway restarts or ``hermes sessions refresh-prompts`` runs).
+# ``agent/turn_context.py:1327-1331``, until the gateway restarts or ``hermes sessions refresh-prompts`` runs), and
+# what an agent reads once and keeps (``display.credits_notices``, ``agent/rate_limit_credits.py``).
 RESTART_KEYS = ("profile_routes", "multiplex_profiles", "discord.group_allow_admin_from",
                 "discord.allow_admin_from", "discord.history_backfill", "terminal.cwd", "memory.memory_enabled",
-                "memory.user_profile_enabled")
+                "memory.user_profile_enabled", "display.credits_notices")
 
 
 class Refused(RuntimeError):

@@ -40,14 +40,14 @@ def test_required_values_are_what_the_table_asks_for():
     values = allowed.required_values(WS)
     assert values == {"platform_toolsets.discord": ["ctx_discord_policy", "no_mcp"], "gateway.strict": True,
                       "gateway.trust_recent_files": False, "terminal.cwd": WS, "memory.memory_enabled": False,
-                      "memory.user_profile_enabled": False}
+                      "memory.user_profile_enabled": False, "display.credits_notices": False}
     values["platform_toolsets.discord"].append("x")                       # a copy, not the table's list
     assert allowed.required_values(WS)["platform_toolsets.discord"] == ["ctx_discord_policy", "no_mcp"]
 
 
 @pytest.mark.parametrize("path, cls", [
     ("terminal.cwd", REQUIRED), ("memory.memory_enabled", REQUIRED), ("platform_toolsets.discord", REQUIRED),
-    ("gateway.strict", REQUIRED),
+    ("gateway.strict", REQUIRED), ("display.credits_notices", REQUIRED), ("display.show_cost", ALLOWED),
     ("agent.max_turns", ALLOWED), ("model.default", ALLOWED), ("model", ALLOWED), ("providers.x.base_url", ALLOWED),
     ("hooks.output_spill.enabled", ALLOWED), ("platform_toolsets.telegram", ALLOWED), ("personalities.pirate", ALLOWED),
     ("approvals.mode", ALLOWED), ("discord.require_mention", ALLOWED), ("context.engine", ALLOWED),
@@ -171,6 +171,7 @@ def test_bundled_platform_plugins_may_be_enabled():
     ({"memory": {"memory_enabled": True}}, "memory.memory_enabled", "MEMORY.md"),
     ({"memory": {"user_profile_enabled": "false"}}, "memory.user_profile_enabled", "USER.md"),   # a string
     ({"gateway": {"strict": False}}, "gateway.strict", "trusted folders"),
+    ({"display": {"credits_notices": True}}, "display.credits_notices", "members' chats"),
     ({"platform_toolsets": {"discord": ["ctx_discord_policy", "no_mcp", "terminal"]}}, "platform_toolsets.discord",
      "no MCP"),
     ({"platform_toolsets": {"discord": ["ctx_discord_policy"]}}, "platform_toolsets.discord", "no MCP"),

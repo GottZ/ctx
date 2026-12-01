@@ -285,6 +285,7 @@ def test_apply_creates_the_working_directory_before_the_file_that_names_it(world
     cfg = world.read("fresh")
     assert cfg["terminal"]["cwd"] == workspace.path(world.home("fresh"))
     assert cfg["memory"] == {"memory_enabled": False, "user_profile_enabled": False}
+    assert cfg["display"] == {"credits_notices": False}
     assert workspace.inspect(world.home("fresh"))[0] == workspace.OK
     assert any(c.kind == "mkdir" and c.profile == "fresh" for c in report.changes)
     assert any("creates its empty working directory" in line for line in report.lines())
@@ -352,10 +353,12 @@ def test_a_working_directory_that_cannot_be_created_stops_the_run_before_the_fil
 
 
 def test_release_gives_back_the_values_and_the_working_directory(world):
-    original = {"model": {"default": "m"}, "memory": {"memory_enabled": True}, "terminal": {"timeout": 30}}
+    original = {"model": {"default": "m"}, "memory": {"memory_enabled": True}, "terminal": {"timeout": 30},
+                "display": {"credits_notices": True, "show_cost": True}}
     world.make_profile("fresh", original)
     apply(desired("fresh"), root=world.root, now=world.now)
     assert world.read("fresh")["memory"]["memory_enabled"] is False
+    assert world.read("fresh")["display"] == {"credits_notices": False, "show_cost": True}
     apply(Desired(operators=(OP,), general_profile="fresh", caps=Capabilities()), root=world.root, now=world.now)
     world.restart()
     report = release_profiles(root=world.root, now=world.now)
