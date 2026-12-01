@@ -26,7 +26,7 @@ hermes ctx-discord-policy finish <server id>               after a gateway resta
 
 | Who | What Hermes does with the configuration the plugin writes |
 |---|---|
-| You (the operators) | A route by your Discord user id (`profile_routes[].user_id`) sends your messages to your profile: the default profile, or one you choose per server. Your ids are the only admins of commands (`allow_admin_from`, `group_allow_admin_from`), and in your profiles `approvals.approvers: []` leaves approval and question cards to you. |
+| You (the operators) | A route by your Discord user id (`profile_routes[].user_id`) sends your messages to your profile: the default profile, or one you choose per server. Your ids are the only admins of commands (`allow_admin_from`, `group_allow_admin_from`), and in your profiles `approvals.approvers: []` leaves approval and question cards to the person whose message started the turn and to the admins: on Discord, you. |
 | Members of a server you activated | Discord's allowlist lets them in through the server's member role (`allowed_roles`; the server's own id is its @everyone role). A route by the server's id sends their messages to a restricted profile, the member profile. Their commands are refused (they are no admins). |
 | Everyone else Hermes lets in | (other users on Hermes' allowlist, pairing, allowed bots) A catch-all route sends them to the general member profile: in every server and in direct messages. |
 | Members of servers you did not activate | No role of theirs is on the allowlist: no turn. |
@@ -45,16 +45,24 @@ that confines them is in force:
 1. **Activate** (`/policy` → **Activate…**, or `hermes ctx-discord-policy activate`): you choose the member role
    (or @everyone) and the member profile and see what will be written. The plugin writes the member profile's
    settings, `approvals.approvers: []` into your profiles, then the routes, the admin lists and the settings
-   below into the default profile's `config.yaml`; it refuses a route into a member profile that does not pass
-   its check. The server is *pending*.
+   below into the default profile's `config.yaml`. It refuses, and writes none of Hermes' configuration, when a
+   new route would lead into a member profile that does not pass its check, when one profile is chosen both for
+   members and for operators, when a key it manages is set in two places, and on a package-managed Hermes. The
+   server is *pending*.
 2. **Restart the gateway.**
 3. **Finish** (`/policy` → **Finish activation**, or `hermes ctx-discord-policy finish <server id>`): the plugin
-   writes the server's member role (and its conversation channels) only if an operator is configured, the member
-   profile passes its check, the running gateway started after the members' route was written, multiplexes
-   profiles and serves the member profile, no other Discord route could take the server's members into a profile
-   that fails the check, and nothing in the environment overrides what the plugin wrote. Otherwise it says why and
-   writes no member role; the server stays marked as finished, and Finish (or `apply`) lets the members in once
-   the cause is gone.
+   writes the server's member role (and its conversation channels) only if an operator is configured, a member
+   role is chosen, the member profile passes its check, the members' route is in force (the running gateway
+   started after it was written; once Hermes reports that it reloads routes from `config.yaml`, a few seconds
+   after it was written), a running gateway multiplexes profiles and serves the member profile, no other Discord
+   route could take the server's members into a profile that fails the check, and the environment (the default
+   profile's `.env`, the running gateway's process) neither sets `DISCORD_ALLOWED_ROLES`, nor turns
+   `DISCORD_HISTORY_BACKFILL` on while Hermes cannot turn the backfill off per route, nor turns
+   `GATEWAY_MULTIPLEX_PROFILES` off. Otherwise it says why and writes no member role; the server stays marked as
+   finished, and Finish (or `apply`) lets the members in once the cause is gone. Other environment overrides
+   (`DISCORD_IGNORED_CHANNELS`, `DISCORD_FREE_RESPONSE_CHANNELS`, everyone allowed, `DISCORD_ALLOW_BOTS`) are
+   only reported. Roles and users entered by hand in Hermes' Discord allowlist (`allowed_roles`, `allow_from`)
+   let people in without any of these checks; the plugin neither reads nor reports them.
 
 Pausing a server takes its member role and conversation channels out of Hermes' configuration, and Hermes
 applies that at once; its routes stay. Removing it takes them out in the same write that removes its routes;
@@ -62,23 +70,25 @@ those (they only narrow) stay in force until the next restart.
 
 ## What the plugin writes into Hermes' configuration
 
-Only when an operator acts in `/policy` or on the CLI, through Hermes' own config writer
-(`hermes_cli.config.atomic_config_replace`: atomic, comments kept), and each file read back afterwards. On the
-CLI the plugin also reads the result back through Hermes' gateway config loader and says when Hermes reads it
-differently.
+The routing and admission entries only when an operator acts in `/policy` or on the CLI; the plugin's own
+settings when someone signed in to Hermes' dashboard saves them on the settings page. Both go through Hermes'
+own config writer (`hermes_cli.config.atomic_config_replace`: atomic, comments kept), and each file is read back
+afterwards. On the CLI the plugin also reads the result back through Hermes' gateway config loader and says when
+Hermes reads it differently.
 
 | File | Keys | Notes |
 |---|---|---|
 | default profile `config.yaml` | `profile_routes` entries named `ctx_discord_policy:…` | a catch-all route, one per operator, and per server one for its members and one per operator |
 | | `multiplex_profiles: true` | Hermes ignores every route without it |
 | | `discord.allow_admin_from`, `discord.group_allow_admin_from` | your operator ids |
-| | `approvals.approvers: []` | |
+| | `approvals.approvers: []` | for the whole profile, every platform: a card is answered by the person whose message started the turn, a listed approver or an admin of that chat (on Discord, your operator ids) |
 | | `discord.history_backfill: false` | for the whole bot, until Hermes can turn it off per route; then the members' routes get `history_backfill: false` instead |
 | | `discord.ignored_channels` | the channels you exclude |
 | | `discord.allowed_roles`, `discord.free_response_channels` | after Finish: member roles, conversation channels |
 | | `discord.mention_patterns`, `discord.shared_session_channels` | only once Hermes has these keys (below): the wake names of active servers, their conversation channels |
+| | `plugins.entries.ctx_discord_policy.settings.*` | the plugin's own settings (operators among them), from the settings page |
 | member profile `config.yaml` | `platform_toolsets.discord`, `gateway.strict`, `gateway.trust_recent_files` | |
-| operators' profile `config.yaml` | `approvals.approvers: []` | for a profile you choose for your own turns in a server |
+| operators' profile `config.yaml` | `approvals.approvers: []` | for a profile you choose for your own turns in a server (whole profile, as above) |
 
 Entries already there stay the operator's: the plugin records in `plugin-data/ctx_discord_policy/managed.json`
 which list entries it added and which single values it changed (with the value before), and changes or removes
@@ -88,14 +98,15 @@ Hermes (`hermes_cli.config.is_managed()`) gets nothing written: the plugin says 
 (`plan`).
 
 Every action first records the change in the plugin's store (`policy.json`), then writes Hermes'
-configuration. When that write fails or is refused (a file that does not parse, a package-managed Hermes, a
-member profile that fails its check), the change stays recorded as wanted: `status`, `plan` and `/policy` →
-Status show the entries that differ, and **Apply configuration** there (or `hermes ctx-discord-policy apply`)
-writes them once the cause is fixed. Such a record never lets members in (a member role is written only as in
-Finish above); but a pause or removal that could not be written leaves Hermes' configuration, and with it the
-members, as they were until it is applied. While the plugin is loaded, `pre_gateway_dispatch` already drops the
-messages of non-operators in a server that the store holds as pending, paused or removed, and `/policy` shows
-who is let in from what Hermes' configuration says, not from the store.
+configuration. When that write fails or is refused (a file that does not parse, a package-managed Hermes, a key
+set in two places, a new route into a member profile that fails its check), the change stays recorded as
+wanted: `status`, `plan` and `/policy` → Status show the entries that differ, and **Apply configuration** there
+(or `hermes ctx-discord-policy apply`) writes them once the cause is fixed. Such a record never lets members in
+(a member role is written only as in Finish above); but a pause or removal that could not be written leaves
+Hermes' configuration, and with it the members, as they were until it is applied. While the plugin is loaded,
+`pre_gateway_dispatch` already drops the messages of non-operators in a server that the store holds as pending,
+paused or removed, and `/policy` shows who is let in from the plugin's record of the admission entries it wrote
+into Hermes' configuration (`managed.json`), not from the store.
 
 `hermes ctx-discord-policy uninstall` takes every server out and gives back the default profile's entries;
 after a gateway restart `hermes ctx-discord-policy release` gives back what it wrote into member and operator
@@ -118,7 +129,8 @@ What the configuration alone cannot cover, and the plugin does while loaded:
   reports it either way.
 - **Hand edits after activation** (the catch-all route removed, `multiplex_profiles` turned off, a role added by
   hand) take effect without the plugin noticing. With the plugin loaded, a non-operator's message that does not
-  land in a checked member profile is dropped; `status` reports the drift.
+  land in a checked member profile is dropped; `status` shows where the plugin's own entries differ, but a role
+  or user added by hand (`allowed_roles`, `allow_from`) it neither reads nor reports.
 - **File delivery**: `gateway.strict` limits attachments to Hermes' trusted folders, and those include the
   media caches of every profile. With the plugin loaded, `MEDIA:` directives, host paths and pings in a member's
   answer are neutralised before Hermes reads them; in member profiles the plugin registers that filter with
@@ -238,10 +250,13 @@ the activation. Do steps 1 to 3 before you restart the gateway:
    the skill and knowledge lanes) and changes (an active server becomes pending; its 3.x profile becomes the
    profile of your own turns there; linked messages are no longer quoted into your own turns until you switch
    that on in `/policy` → Operator turns; the 3.x route is replaced), and what it would write. `--role` takes
-   `everyone` or a role id and applies to every server of the store; `--members-profile` becomes the general
-   member profile. Change a single server later with `role` and `profiles`.
+   `everyone` or a role id and applies to every server of the bot it acts for (`--bot`, above);
+   `--members-profile` becomes the general member profile. Change a single server later with `role` and
+   `profiles`.
 3. Run it without `--dry-run`: the store moves to schema 2 (a copy of the 3.x file is kept next to it as
-   `policy.json.bak-1-<time>`), and 4.0's routes replace the 3.x route.
+   `policy.json.bak-1-<time>`). With a general member profile (`--members-profile`), 4.0's routes replace the 3.x
+   route; without one the run removes the 3.x route and writes no route of 4.0 until you set one
+   (`hermes ctx-discord-policy general-profile <profile>`).
 4. Restart the gateway, then `hermes ctx-discord-policy finish <server id>` (or `/policy` → Finish activation)
    for each server.
 
@@ -275,24 +290,29 @@ and open pull requests). The plugin probes for each and uses it once Hermes has 
 - **No Hermes code is changed.** The plugin wraps no Hermes function, assigns nothing to a Hermes class or
   module, and listens on nothing of Hermes'. It registers through `PluginContext` only: the hooks
   `pre_gateway_dispatch` (the bot's profile), `pre_llm_call`, `pre_tool_call` and `transform_llm_output`, the
-  tool `policy_channel_history`, a CLI command, a Discord platform handler (`/policy` on the bot's command tree,
-  and listeners for messages and for the server directory added with discord.py's `add_listener` to the client
-  Hermes hands it) and read-only RPC methods. Its one entry in `sys.modules` is made by the settings page backend
-  (`dashboard/plugin_api.py`): it loads the plugin's own `dsp` package under a private module name so the
-  package's relative imports resolve, as Hermes' loader does for that file; no Hermes module is replaced, and
-  Hermes' core-override lint finds nothing. A hook that fails blocks (`pre_tool_call`), drops
-  (`pre_gateway_dispatch`) or withholds the answer (`transform_llm_output`); a failing `pre_llm_call` leaves the
-  turn without the plugin's context.
+  tool `policy_channel_history`, a CLI command, a Discord platform handler and read-only RPC methods. The
+  platform handler works on the discord.py client Hermes hands it, no Hermes object: `/policy` on the bot's
+  command tree with its buttons (`add_dynamic_items`), and listeners added with discord.py's `add_listener` for
+  messages (`on_message`), for `/policy`'s command sync (`on_ready`, `on_guild_join`, `on_guild_remove`) and for
+  the server directory (`on_ready` and the server, channel, role and emoji events). Its entries in `sys.modules`
+  are made by the settings page backend (`dashboard/plugin_api.py`): it loads the plugin's own `dsp` package
+  under a private name, `ctx_discord_policy_dashboard_<hash>`, so the package's relative imports resolve, as
+  Hermes' loader does for that file, and the package's modules it imports are entered under that name too; no
+  Hermes module is replaced, and Hermes' core-override lint finds nothing. A hook that fails blocks
+  (`pre_tool_call`), drops (`pre_gateway_dispatch`) or withholds the answer (`transform_llm_output`); a failing
+  `pre_llm_call` leaves the turn without the plugin's context.
 - **Guidance and linked content are data.** A server's guidance and quoted messages are marked and quoted in the
-  turn; they cannot open tools or change who is an operator. Linked messages are read with the rights of the
-  person who wrote the message, from the same server only; in members' turns only what everyone who sees the
-  answer may read; in your own turns only where you switch that on (`/policy` → Operator turns).
+  turn; they cannot open tools or change who is an operator. Linked messages, the recent messages of mentioned
+  channels (at most two) and an earlier media message pointed at (`^`) are read with the rights of the person
+  who wrote the message, from the same server only; in members' turns only what everyone who sees the answer
+  may read; in your own turns only where you switch that on (`/policy` → Operator turns → Message links).
 - **Members' turns run on your account.** Every message of a member that reaches the bot starts a turn on the
   member profile's provider and bill; the plugin has no rate limit of its own. A member's turn sees the member
   profile's memory as Hermes adds it, and that profile's built-in memory may keep what members wrote; an
   external memory provider is refused there.
-- **Members' text reaches your turns** only where you let it: the message you reply to, and linked messages if
-  you switch quoting on. Hermes' history backfill is off for the bot (above).
+- **Members' text reaches your turns** only where you let it: the message you reply to, and, if you switch
+  message links on, linked messages, the recent messages of channels you mention and a media message you point
+  at. Hermes' history backfill is off for the bot (above).
 - **Commands and cards.** Members are no admins: Hermes refuses their commands (except `/help` and `/whoami`)
   and your approval and question cards. Other users on Hermes' allowlist are no admins either.
 
@@ -318,12 +338,17 @@ and open pull requests). The plugin probes for each and uses it once Hermes has 
     (what Hermes resolves for a member profile's Discord turns, managed overlay included): there is no public
     way to ask what a profile's turn would get, and the member-profile check must not guess it; when either is
     missing, the check relies on its own rules.
-- **Writes:** the `config.yaml` keys above (each file it writes left readable by its owner only);
-  `plugin-data/ctx_discord_policy/` of the default profile: `policy.json` (server settings, readable by you
-  alone, with the last 500 changes as hashes; before a schema migration a copy `policy.json.bak-<schema>-<time>`),
-  `managed.json` (what the plugin wrote into `config.yaml`) and its lock file, `bot.json` (the bot's application
-  id), `facts/` (per message, for at most 15 minutes: quoted linked content and, for members' turns where
-  allowed, the channel's recent messages for the history tool), `directory/` (names of the bot's servers,
+- **Writes:** the `config.yaml` keys above, the plugin's own settings among them
+  (`plugins.entries.ctx_discord_policy.settings.*` in the default profile's `config.yaml`, from the settings
+  page), each file it writes left readable by its owner only; `plugin-data/ctx_discord_policy/` of the default
+  profile: `policy.json` (server settings, readable by you alone, with the last 500 changes as hashes; before a
+  schema migration a copy `policy.json.bak-<schema>-<time>`; a file that cannot be used is kept as
+  `policy.json.corrupt-<hash>`) and its lock file `policy.json.lock`, `managed.json` (what the plugin wrote into
+  `config.yaml`) and its lock file, `bot.json` (the bot's application id), `facts/` (one file per message in a
+  server that is active, pending or paused, addressed to the bot or not: its author, whether the author is an
+  operator, whether the bot is addressed; for a message that can become a turn also quoted linked content and,
+  for members' turns where allowed, the channel's recent messages for the history tool. A turn reads a file for
+  at most 15 minutes; a later write deletes the expired ones), `directory/` (names of the bot's servers,
   channels, roles and emojis for the settings page, never members), and the state of `/policy`
   (`command-sync.json`, `activation-requests.json`, `notify-state.json`).
 - **Network:** the plugin itself talks only to Discord: through the bot client Hermes runs (`/policy`, the

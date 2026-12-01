@@ -20,7 +20,8 @@ public hooks; the protection holds without it. See the README, "How it works" an
 - A check of member profiles: Discord toolsets `[ctx_discord_policy, no_mcp]`, strict file delivery, no other
   plugin, memory provider, context engine, extra media folder or Discord bot of their own, a readable
   `config.yaml`, and Hermes' own resolver agreeing. Members are let in only to profiles that pass, and only
-  once the running gateway started after their route was written, multiplexes and serves the profile.
+  once the running gateway started after their route was written (or, when Hermes reports that it reloads
+  routes from `config.yaml`, a few seconds after the write), multiplexes and serves the profile.
 - Hooks: `pre_gateway_dispatch` drops a non-operator's message routed anywhere but a checked member profile,
   and in a server the store holds as pending, paused or removed;
   `pre_llm_call` adds the turn context and ends a non-operator's turn that reached an operators' profile;
@@ -110,9 +111,10 @@ hermes ctx-discord-policy migrate --members-profile <profile> --role everyone --
 It lists per server what goes and what changes (an active server becomes pending, its 3.x profile becomes the
 profile of the operators' turns there) and what would be written. Without `--dry-run` the store moves to schema
 2 (a copy of the 3.x file is kept), `--members-profile` becomes the general member profile, `--role` (`everyone`
-or a role id) the member role of every server, and 4.0's routes replace the 3.x route. Then restart the gateway
-and run `hermes ctx-discord-policy finish <server id>` for each server (or `/policy` → Finish activation);
-until then its members get no turn. README, "Upgrading from 3.x".
+or a role id) the member role of every server of the bot, and, with a general member profile, 4.0's routes
+replace the 3.x route; without one the run removes the 3.x route and writes no route of 4.0. Then restart the
+gateway and run `hermes ctx-discord-policy finish <server id>` for each server (or `/policy` → Finish
+activation); until then its members get no turn. README, "Upgrading from 3.x".
 
 ## 3.0.3
 
