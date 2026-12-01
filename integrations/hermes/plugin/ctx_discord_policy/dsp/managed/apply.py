@@ -3,7 +3,8 @@
 Order of one :func:`apply`:
 
 1. member profiles (the values the allowlist requires, ``allowed.REQUIRED_VALUES``, its skills disabled for
-   Discord, and the profile's empty working directory, created when the run prepares the profile, before the file
+   Discord, every toolset Hermes could give a member's turn but the plugin's in ``agent.disabled_toolsets``,
+   and the profile's empty working directory, created when the run prepares the profile, before the file
    that names it is written and before anything is decided): inert until a route points there;
 2. the operators' profiles (``approvals.approvers: []``): only narrows who answers cards;
 3. the default profile: routes, ``multiplex_profiles``, admin lists, ``approvals.approvers``,
@@ -40,11 +41,12 @@ from ..store.file import _file_lock
 from . import docpath
 from . import ledger as ledger_mod
 from . import workspace
-from .desired import (Desired, FileWish, Server, default_wish, is_own_route, member_wish, members_route_name,
-                      owner_wish, route_name, routes, scheme_parts)
+from .desired import (TOOLSETS_OFF_KEY, Desired, FileWish, Server, default_wish, is_own_route, member_wish,
+                      members_route_name, owner_wish, route_name, routes, scheme_parts)
 from .liveness import GatewayStart, gateway_start, in_force, retired_targets, routed_profiles, still_routed
 from .reconcile import Change, own_routes, reconcile, verify
-from .restricted import ProfileCheck, bundled_platform_plugins, check as check_profile, check_with_config
+from .restricted import (ProfileCheck, bundled_platform_plugins, check as check_profile, check_with_config,
+                         toolsets_off_form_problem, toolsets_to_disable)
 
 BACKFILL_ENV = "DISCORD_HISTORY_BACKFILL"
 # Environment variables that win over config.yaml for the keys the plugin writes (``adapter.py:_gate_raw``,
@@ -200,6 +202,21 @@ def _foreign_route_problems(doc: Any, guild_id: str, checks: dict[str, ProfileCh
     return problems
 
 
+def _member_wish(profile: str, home: Path, doc: Any, entry: dict) -> FileWish:
+    """The member profile's wish (``member_wish``) for its file as read (``doc``): its skills, and the toolsets
+    Hermes could give a member's Discord turn but the plugin's (``restricted.toolsets_to_disable``). Where Hermes
+    cannot say which those are, the entries the plugin wrote before stay (``entry``, the profile's ledger record), and
+    the check reports it. Raises ``ValueError`` for an ``agent.disabled_toolsets`` the plugin cannot add to."""
+    plain = hermes_api.to_plain(doc)
+    problem = toolsets_off_form_problem(plain)
+    if problem:
+        raise ValueError(problem)
+    off = toolsets_to_disable(home, plain)
+    if off is None:
+        off = frozenset(((entry.get("lists") or {}).get(TOOLSETS_OFF_KEY) or {}).get("added") or ())
+    return member_wish(profile, home, hermes_api.skill_names(home) or (), off)
+
+
 def configuration_lock(root: Optional[Path] = None):
     """The plugin's configuration lock (threads and processes): held by every run that writes Hermes'
     configuration or the ledger, and by the settings writer. Not reentrant."""
@@ -257,12 +274,11 @@ def apply(desired: Desired, *, root: Optional[Path] = None, dry_run: bool = Fals
                     checks[profile] = ProfileCheck(profile, ("the profile does not exist",))
                 continue
             home = hermes_api.profile_home(profile, root)
-            wish = member_wish(profile, home, hermes_api.skill_names(home) or ()) if is_member \
-                else owner_wishes[profile]
             try:
                 path_exists = hermes_api.config_path(home).is_file()
                 doc = hermes_api.read_config_raw(home)
                 entry = copy.deepcopy(ledger_mod.file_entry(work, profile))
+                wish = _member_wish(profile, home, doc, entry) if is_member else owner_wishes[profile]
                 changes = reconcile(doc, entry, wish)
             except (hermes_api.ConfigNotWritable, ValueError, OSError) as exc:   # docpath.Conflict: a ValueError
                 why = f"config.yaml cannot be prepared: {exc}"

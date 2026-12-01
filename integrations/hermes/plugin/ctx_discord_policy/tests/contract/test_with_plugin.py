@@ -35,8 +35,7 @@ def _enable(home, operators=()):
         reset_hermes_home_override(token)
 
 
-@pytest.fixture
-def loaded(hermes, tmp_path, monkeypatch):
+def loaded_world(hermes, tmp_path, monkeypatch):
     w = build_world(hermes, tmp_path, monkeypatch)
     plugin_dir = install_plugin(w.root / "plugins" / PLUGIN)
     member_home = w.root / "profiles" / "members"
@@ -48,6 +47,11 @@ def loaded(hermes, tmp_path, monkeypatch):
     w.member_home = member_home
     w.src_skills = hermes.src / "skills"
     return w
+
+
+@pytest.fixture
+def loaded(hermes, tmp_path, monkeypatch):
+    return loaded_world(hermes, tmp_path, monkeypatch)
 
 
 def _loaded_plugin(manager):
@@ -176,6 +180,100 @@ def test_hermes_filters_a_members_answer_through_the_plugins_hook(loaded):
         reset_hermes_home_override(token)
     text = next(r for r in results if isinstance(r, str))
     assert "MEDIA:" not in text and "/etc" not in text and "@everyone" not in text
+
+
+# ── the channel-history tool on every supported Hermes ──────────────────────────────────────────────
+
+def _registered(home) -> bool:
+    """Whether Hermes' registry holds the plugin's tool for the profile whose home is ``home`` (a plugin's tools are
+    registered per profile: ``tools.registry`` overlays one profile's on the global ones)."""
+    from hermes_constants import hermes_home_key
+    from tools.registry import registry
+
+    return registry.get_entry("policy_channel_history", scope=hermes_home_key(home)) is not None
+
+
+def _takes_default_platforms() -> bool:
+    import inspect
+
+    from hermes_cli.plugins import PluginContext
+
+    return "default_platforms" in inspect.signature(PluginContext.register_tool).parameters
+
+
+def _profile_tools(home, platform: str) -> set:
+    """The toolsets and tools a turn of the profile whose home is ``home`` gets on ``platform``: Hermes' resolver for
+    its configuration, then every tool definition for that scope the turn can reach (availability checks included,
+    those behind Hermes' ``tool_search`` bridge too)."""
+    import model_tools
+    from gateway.run import _load_gateway_config, _profile_runtime_scope
+    from hermes_cli.tools_config import _get_platform_tools
+
+    with _profile_runtime_scope(home):
+        enabled = sorted(_get_platform_tools(_load_gateway_config(), platform))
+        defs = model_tools.get_tool_definitions(enabled_toolsets=enabled, disabled_toolsets=None, quiet_mode=True,
+                                                skip_tool_search_assembly=True)
+    return set(enabled) | {d["function"]["name"] for d in defs or []}
+
+
+def test_the_history_tool_is_registered_and_reaches_a_members_turn(loaded):
+    """On every supported Hermes: Hermes 0.23.2 and 0.23.5 have no ``default_platforms`` on ``register_tool`` (4.1.0
+    passed it there and lost the tool to a TypeError)."""
+    from contract.test_member_profile import _turn_tools
+
+    _store_activate(loaded)
+    assert _registered(loaded.member_home)
+    toolsets, tools = _turn_tools(loaded, event_for(loaded, message(loaded, loaded.d.member, loaded.d.channel, 270,
+                                                                    "hello")).source)
+    assert toolsets == {"ctx_discord_policy"} and tools == {"policy_channel_history"}, (toolsets, tools)
+
+
+def test_the_history_tool_is_on_in_no_context_of_the_operators_it_was_not_in_before(hermes, tmp_path, monkeypatch):
+    """The default profile (your turns) before and after Hermes loads the plugin there. Where ``register_tool`` takes
+    ``default_platforms``, the plugin's toolset is on by default for Discord only (your Discord turns get the tool,
+    which answers there that operators read the channel with their own tools); where it does not, Hermes would turn
+    it on for every platform, and the plugin registers the tool only in a profile whose Discord toolsets name it."""
+    w = build_world(hermes, tmp_path, monkeypatch)
+    load_in(w.root)
+    before = {p: _profile_tools(w.root, p) for p in ("cli", "telegram", "discord")}
+    install_plugin(w.root / "plugins" / PLUGIN)
+    _enable(w.root, operators=(OP,))
+    load_in(w.root)
+    after = {p: _profile_tools(w.root, p) for p in ("cli", "telegram", "discord")}
+    scoped = _takes_default_platforms()
+    hermes.write_report("history-tool-contexts", {"default_platforms": scoped, "registered_in_default":
+                                                  _registered(w.root),
+                                                  "added": {p: sorted(after[p] - before[p]) for p in after}})
+    assert after["cli"] == before["cli"] and after["telegram"] == before["telegram"], (before, after)
+    assert not {"ctx_discord_policy", "policy_channel_history"} & (after["cli"] | after["telegram"])
+    assert after["discord"] - before["discord"] == ({"ctx_discord_policy", "policy_channel_history"} if scoped
+                                                    else set())
+    assert _registered(w.root) is scoped
+
+
+def test_a_failed_registration_of_the_tool_leaves_a_members_turn_without_tools(hermes, tmp_path, monkeypatch):
+    """4.1.0 on Hermes 0.23.x: ``register_tool`` raised and the plugin went on without its tool. The protection does
+    not depend on it: Hermes resolves the member profile on its other path, ``agent.disabled_toolsets`` keeps
+    ``x_search`` out, the check passes, and the plugin's ``pre_tool_call`` still lets nothing but its own tool run."""
+    from hermes_cli.plugins import PluginContext
+
+    from contract.test_member_profile import _check, _turn_tools, _xai_credentials
+
+    def refuse(self, *args, **kwargs):
+        raise TypeError("register_tool() got an unexpected keyword argument 'default_platforms'")
+
+    # plumbing (by hand): Hermes' registrar fails as 0.23.x's did for 4.1.0
+    monkeypatch.setattr(PluginContext, "register_tool", refuse)
+    w = loaded_world(hermes, tmp_path, monkeypatch)
+    _xai_credentials(w)
+    _store_activate(w)
+    assert not _registered(w.member_home)
+    toolsets, tools = _turn_tools(w, event_for(w, message(w, w.d.member, w.d.channel, 271, "hello")).source)
+    assert toolsets <= {"ctx_discord_policy"} and tools == set(), (toolsets, tools)
+    assert _check(w).ok, _check(w).problems
+    for tool in ("x_search", "terminal", "operator_probe"):
+        blocked = _tool_decision(w.member_home, tool, MEMBER)
+        assert blocked and "BLOCKED by ctx_discord_policy" in str(blocked), tool
 
 
 # ── host content in a member's message: @ references and /<skill> ───────────────────────────────────

@@ -213,7 +213,8 @@ def test_every_hermes_name_the_plugin_imports_is_published_or_named_as_an_except
     unpublished = set()
     for node in ast.walk(ast.parse(source)):
         if isinstance(node, ast.ImportFrom) and node.module and node.module.split(".")[0] in (
-                "hermes_constants", "hermes_cli", "hermes_yaml", "gateway", "agent", "tools", "plugins"):
+                "hermes_constants", "hermes_cli", "hermes_yaml", "gateway", "agent", "tools", "plugins", "toolsets",
+                "model_tools"):
             for alias in node.names:
                 if not {f"{node.module}:{alias.name}", node.module, f"{node.module}.{alias.name}"} & published:
                     unpublished.add(f"{node.module}.{alias.name}")
@@ -221,5 +222,6 @@ def test_every_hermes_name_the_plugin_imports_is_published_or_named_as_an_except
     named = api_mod.__doc__ or ""
     assert unpublished == {"hermes_cli.config_effective.load_user_config_effective",
                            "hermes_cli.tools_config._get_platform_tools", "gateway.profile_routing",
-                           "hermes_cli.config_effective._effective", "hermes_cli.managed_scope.load_managed_env"}
+                           "hermes_cli.config_effective._effective", "hermes_cli.managed_scope.load_managed_env",
+                           "hermes_cli.tools_config._get_plugin_toolset_keys", "toolsets.TOOLSETS"}
     assert all(f"``{name}``" in named for name in unpublished)

@@ -2,6 +2,48 @@
 
 Changes of the plugin from 3.0.3 on. Earlier versions are described in the commit history of this directory.
 
+## 4.1.1
+
+Two fixes found while taking 4.1.0 into use (GitHub issue #589). The toolsets of a member profile become an
+allowlist that the plugin keeps itself; nobody has to name a toolset by hand. The members' channel-history tool
+is registered on Hermes 0.23.2 and 0.23.5 again. See the README, "The member-profile check", "Without the plugin"
+and "Upgrading from 4.1.0".
+
+### Fixed
+
+- **Hermes could give a member's Discord turn a toolset beside the plugin's.** Hermes reads
+  `platform_toolsets.discord` as a complete list only while it names a configurable or a registered plugin toolset
+  (`hermes_cli/tools_config.py:_get_platform_tools`). Where the plugin is not loaded for the member profile, or its
+  tool did not register (below), `[ctx_discord_policy, no_mcp]` names neither: Hermes then adds `x_search` when xAI
+  credentials are present, and on either path every plugin toolset the profile has not declined and every built-in
+  toolset it newly ships. On a host with xAI credentials 4.1.0's check refused every member profile ("Hermes
+  resolves these Discord toolsets for the profile: x_search"), and without the plugin a member's turn would have
+  had `x_search`. The plugin now writes every toolset Hermes could give a member's Discord turn but its own into
+  the member profile's `agent.disabled_toolsets`, which Hermes takes off last, on every path and in the turn
+  (executed on Hermes 0.23.2, 0.23.5 and main: with xAI credentials and the plugin not loaded, another plugin's
+  toolset or a newly shipped one, a member's turn gets no tool but the plugin's). The list is the toolsets Hermes
+  knows and what its resolver turns on for the profile, computed anew on every Apply; entries already there stay
+  yours, and `release` gives back only what the plugin added. The check requires the list (a new toolset after a
+  Hermes update or another plugin's install makes the profile fail until the next Apply) and asks Hermes' resolver
+  on both paths: as the process sees the profile, and as a process would that has not registered the plugin's
+  toolset. A list written as text (`hermes config set` does that) is not added to: Hermes reads a text as one name;
+  write it as a YAML list.
+- **`policy_channel_history` was not registered on Hermes 0.23.2 and 0.23.5.** `register_tool` takes
+  `default_platforms` only on Hermes after 0.23.5; the plugin passed it everywhere, and on 0.23.x the registration
+  failed (the plugin logged "registering the channel-history tool failed" and went on without the tool). The plugin
+  now reads the parameter off `register_tool`'s signature. Where Hermes lacks it, it turns a plugin toolset on for
+  every platform of every profile, so the plugin registers the tool there only in a profile whose own Discord
+  toolsets name it (a member profile the plugin prepared); your own profiles do not get it.
+
+### Upgrading from 4.1.0
+
+A member profile prepared by 4.1.0 fails the check until an Apply writes `agent.disabled_toolsets`; members get no
+answer until then. Update the plugin in the default profile, run **Apply configuration** (`/policy` →
+Status) or `hermes ctx-discord-policy apply` right away, then update it in the member profiles and your other
+profiles (`hermes plugins update` reloads the plugin in a running gateway at once). A list you set by hand
+(`agent.disabled_toolsets: [x_search]`) stays; the Apply adds the rest. No gateway restart is needed for the
+protection; README, "Upgrading from 4.1.0".
+
 ## 4.1.0
 
 The member-profile check becomes an allowlist: of the keys of a member profile's `config.yaml` (as written and as

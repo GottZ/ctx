@@ -17,7 +17,13 @@ PLUGIN = "ctx_discord_policy"
 ROUTE_PREFIX = f"{PLUGIN}:"
 MEMBER_TOOLSET = PLUGIN          # the plugin's own toolset (its tools vanish with the plugin)
 NO_MCP = "no_mcp"                # Hermes' sentinel: no MCP server of the profile joins an explicit list
-MEMBER_TOOLSETS = (MEMBER_TOOLSET, NO_MCP)
+# The toolsets a member's turn may have: the plugin's own, nothing else. The member profile's Discord list names
+# them (MEMBER_TOOLSETS), and every other toolset Hermes knows is turned off there (TOOLSETS_OFF_KEY): Hermes reads
+# that list as complete only while it names a toolset registered in the process, and turns toolsets on by itself
+# beside it (hermes_cli/tools_config.py:_get_platform_tools). A setting for more toolsets would widen this one set.
+ALLOWED_TOOLSETS: frozenset[str] = frozenset({MEMBER_TOOLSET})
+MEMBER_TOOLSETS = (*sorted(ALLOWED_TOOLSETS), NO_MCP)
+TOOLSETS_OFF_KEY = "agent.disabled_toolsets"
 
 STATES = ("pending", "active", "paused")   # unbound servers are simply absent
 
@@ -168,17 +174,25 @@ SKILLS_OFF_KEY = "skills.platform_disabled.discord"
 SKILLS_DISABLED_KEY = "skills.disabled"
 
 
-def member_wish(profile: str, home: Any, skills: Iterable[str] = ()) -> FileWish:
+def member_wish(profile: str, home: Any, skills: Iterable[str] = (), toolsets_off: Iterable[str] = ()) -> FileWish:
     """A member profile's file: the values the allowlist requires (``allowed.REQUIRED_VALUES``), its working
-    directory being ``home``'s (``workspace.path``; the configuration manager creates the folder), and every
-    skill of the profile (``skills``) disabled, in Hermes' global list and in its list for Discord: a member who
-    types ``/<skill>`` or ``/<bundle>`` would load it into their turn, a path Hermes does not gate by admin rights
-    (``gateway/run_inbound.py:_hm_skill_slash_rewrite``, ``_hm_bundle_slash_rewrite``). Only the global list
-    reliably stops Hermes' essential skill (``hermes-agent``): the loader (``tools/skills_tool.py:
+    directory being ``home``'s (``workspace.path``; the configuration manager creates the folder), every skill of
+    the profile (``skills``) disabled, in Hermes' global list and in its list for Discord, and every toolset Hermes
+    could give a member's Discord turn but :data:`ALLOWED_TOOLSETS` (``toolsets_off``,
+    ``restricted.toolsets_to_disable``) in ``agent.disabled_toolsets``, which Hermes subtracts last on every path of
+    its resolver and in the turn. Both
+    lists are written entry by entry: an entry the operator put there stays, also when the plugin gives back
+    what it wrote.
+
+    Skills: a member who types ``/<skill>`` or ``/<bundle>`` would load it into their turn, a path Hermes does not
+    gate by admin rights (``gateway/run_inbound.py:_hm_skill_slash_rewrite``, ``_hm_bundle_slash_rewrite``). Only
+    the global list reliably stops Hermes' essential skill (``hermes-agent``): the loader (``tools/skills_tool.py:
     _is_skill_disabled``) reads it always, the per-platform list only for a platform bound at that point. The
     Discord list stays as a second barrier for every other skill."""
     from . import allowed, workspace
 
     names = {str(s) for s in skills if str(s).strip()}
-    return FileWish(profile, lists={SKILLS_DISABLED_KEY: set(names), SKILLS_OFF_KEY: set(names)},
+    off = {str(t) for t in toolsets_off if str(t).strip()} - set(ALLOWED_TOOLSETS)
+    return FileWish(profile, lists={SKILLS_DISABLED_KEY: set(names), SKILLS_OFF_KEY: set(names),
+                                    TOOLSETS_OFF_KEY: off},
                     scalars=allowed.required_values(workspace.path(home)))

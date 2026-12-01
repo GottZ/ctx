@@ -12,7 +12,8 @@ message), ``gateway.platforms.helpers:tag_safe_display_name`` (a display name as
 ``hermes_yaml:safe_load`` (skill bundles); ``psutil`` is a library Hermes depends on,
 not Hermes. Some names are not on that API, each imported read-only where it is used and explained there:
 ``hermes_cli.config_effective.load_user_config_effective`` and ``hermes_cli.tools_config._get_platform_tools``
-(:func:`effective_discord_toolsets`: what a member profile's turn really gets),
+(:func:`effective_discord_toolsets`: what a member profile's turn really gets), ``toolsets.TOOLSETS`` and
+``hermes_cli.tools_config._get_plugin_toolset_keys`` (:func:`toolset_names`: the toolsets Hermes knows),
 ``hermes_cli.config_effective._effective`` (:func:`effective_config`: the configuration as Hermes loads it),
 ``hermes_cli.managed_scope.load_managed_env`` (:func:`managed_env_values`: the administrator's managed .env), and
 ``gateway.profile_routing`` (:func:`route_capabilities`: which route fields Hermes knows).
@@ -449,8 +450,11 @@ def secret(name: str) -> Optional[str]:
 
 # ── what Hermes will give a member turn (read-only; not on the published API, see the module) ─────
 
-def effective_discord_toolsets(home: os.PathLike | str,
-                               config: Optional[dict[str, Any]] = None) -> Optional[frozenset[str]]:
+UNREGISTERED = " (not registered)"     # appended to a toolset name the resolver is to see as never registered
+
+
+def effective_discord_toolsets(home: os.PathLike | str, config: Optional[dict[str, Any]] = None, *,
+                               unregistered: Iterable[str] = ()) -> Optional[frozenset[str]]:
     """The Discord toolsets Hermes resolves for a turn routed to ``home``: its effective user config (managed
     overlay included, ``hermes_cli.config_effective.load_user_config_effective``, what the gateway reads for
     a routed turn) through Hermes' own resolver (``hermes_cli.tools_config._get_platform_tools``). ``config``: the
@@ -458,19 +462,65 @@ def effective_discord_toolsets(home: os.PathLike | str,
     (:func:`effective_config`) instead of the file on disk, so the configuration manager asks about what it writes
     before it lets anyone in. Neither name is on the published plugin API; there is no public way to ask "what would
     this profile's turn get", and the member-profile check must not guess it. Read-only; None when either is missing
-    or fails (the check then relies on its own rules)."""
+    or fails (the check then relies on its own rules).
+
+    ``unregistered``: toolset names to resolve as a process would that has not registered them (the plugin not
+    loaded for the profile, or its tool failed to register), without touching the registry: each is replaced in the
+    profile's Discord list by a name no toolset has (the name with :data:`UNREGISTERED` appended). Hermes reads a
+    saved list as explicit only when it names a configurable or a registered plugin toolset; an unknown name in it
+    resolves to no tool and is passed through as itself (``_get_platform_tools``: ``_composite_toolsets``,
+    ``_merge_mcp_servers``), as the unregistered name would be. The stand-ins are left out of the answer."""
     try:
         from hermes_cli.config_effective import load_user_config_effective
         from hermes_cli.tools_config import _get_platform_tools
     except ImportError:
         return None
+    stand_ins = {str(name): str(name) + UNREGISTERED for name in unregistered}
     try:
         with home_override(home):
             loaded = load_user_config_effective(config_path(home)) if config is None \
                 else effective_config(copy.deepcopy(config))
             if loaded is None:
                 return None
-            return frozenset(str(t) for t in _get_platform_tools(loaded, "discord"))
+            if stand_ins:
+                loaded = _with_stand_ins(loaded, stand_ins)
+            resolved = {str(t) for t in _get_platform_tools(loaded, "discord")}
+            return frozenset(resolved - set(stand_ins.values()))
+    except Exception:
+        return None
+
+
+def _with_stand_ins(loaded: dict[str, Any], stand_ins: dict[str, str]) -> dict[str, Any]:
+    """A copy of ``loaded`` whose ``platform_toolsets.discord`` list names each key of ``stand_ins`` by its value."""
+    section = loaded.get("platform_toolsets")
+    listed = section.get("discord") if isinstance(section, dict) else None
+    if not isinstance(listed, list):
+        return loaded
+    out = dict(loaded)
+    out["platform_toolsets"] = {**section, "discord": [stand_ins.get(str(n), n) for n in listed]}
+    return out
+
+
+def toolset_names() -> Optional[frozenset[str]]:
+    """The toolsets Hermes knows that its resolver can turn on for a platform: every entry of its toolset table
+    (``toolsets.TOOLSETS``) that is a toolset of its own (no ``includes``, no ``hermes-<platform>`` bundle, no
+    session posture; the resolver never turns those on by name: ``hermes_cli/tools_config.py:
+    _recover_platform_native_toolsets``, ``_configurable_subset_of``), and every plugin toolset as the resolver sees
+    it (``hermes_cli.tools_config._get_plugin_toolset_keys``: the live registry, or the last launch's list while
+    discovery runs). A configurable toolset the resolver turns on is one of the first (it resolves it through that
+    table) or named in the saved list, which the plugin writes. Neither name is on the published plugin API, and
+    there is no public list of what a profile's turn could get; read-only. None without Hermes or when either
+    fails."""
+    try:
+        from hermes_cli.tools_config import _get_plugin_toolset_keys
+        from toolsets import TOOLSETS
+    except ImportError:
+        return None
+    try:
+        own = {str(name) for name, spec in TOOLSETS.items()
+               if isinstance(spec, dict) and not spec.get("includes") and not spec.get("posture")
+               and not str(name).startswith("hermes-")}
+        return frozenset(own | {str(key) for key in _get_plugin_toolset_keys()})
     except Exception:
         return None
 

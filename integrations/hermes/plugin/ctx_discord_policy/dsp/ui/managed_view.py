@@ -35,7 +35,8 @@ MEMBER_PROFILE_ENTRIES = ("platform_toolsets.discord: [ctx_discord_policy, no_mc
                           "memory.memory_enabled: false", "memory.user_profile_enabled: false",
                           "display.credits_notices: false",
                           "skills.disabled: every skill of the profile",
-                          "skills.platform_disabled.discord: every skill of the profile")
+                          "skills.platform_disabled.discord: every skill of the profile",
+                          "agent.disabled_toolsets: every toolset Hermes could add but the plugin's")
 
 
 def problem_text(exc: BaseException) -> str:

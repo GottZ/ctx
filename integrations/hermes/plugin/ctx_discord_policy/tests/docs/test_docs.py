@@ -173,12 +173,15 @@ def test_readme_names_the_reads_outside_the_published_api():
                    "`hermes_cli.config_effective.load_user_config_effective`",
                "from hermes_cli.tools_config import _get_platform_tools": "`hermes_cli.tools_config._get_platform_tools`",
                "from hermes_cli.config_effective import _effective": "`hermes_cli.config_effective._effective`",
-               "from hermes_cli.managed_scope import load_managed_env": "`hermes_cli.managed_scope.load_managed_env`"}
+               "from hermes_cli.managed_scope import load_managed_env": "`hermes_cli.managed_scope.load_managed_env`",
+               "from hermes_cli.tools_config import _get_plugin_toolset_keys":
+                   "`hermes_cli.tools_config._get_plugin_toolset_keys`",
+               "from toolsets import TOOLSETS": "`toolsets.TOOLSETS`"}
     for statement, named in private.items():
         assert statement in sources, statement
         assert named in section, named
-    # the count the README gives is the number of names (the install contract test pins the same five)
-    assert "Five reads outside Hermes' published plugin API" in section
+    # the count the README gives is the number of names (the install contract test pins the same seven)
+    assert "Seven reads outside Hermes' published plugin API" in section
 
 
 def test_readme_names_every_environment_key_the_plugin_reads():

@@ -321,29 +321,53 @@ def test_an_apply_takes_effect_in_the_next_turn_without_a_restart(hermes, tmp_pa
 
 # ── Hermes' resolver on the file an Apply writes ───────────────────────────────────────────────────
 
+def _resolver_module(name: str):
+    """The Hermes module that holds the resolver's name ``name`` (the seam for a gateway's plugin toolsets, the set of
+    newly shipped toolsets): ``tools.toolsets`` since Hermes moved the resolver there, ``hermes_cli.tools_config``
+    before. The tests set such a name where Hermes reads it."""
+    import importlib
+
+    for module_name in ("tools.toolsets", "hermes_cli.tools_config"):
+        try:
+            module = importlib.import_module(module_name)
+        except ImportError:
+            continue
+        if hasattr(module, name):
+            return module
+    raise AssertionError(f"Hermes' resolver has no {name} any more")
+
+
+def _plugin_toolsets_seam():
+    return _resolver_module("_gateway_plugin_toolsets")
+
+
 def _operator_toolset(monkeypatch) -> None:
     """A plugin toolset Hermes knows, such as an operator's tool plugin: Hermes turns it on for a profile's Discord
     turns unless the profile's ``known_plugin_toolsets.discord`` names it (``tools_config._enabled_plugin_toolsets``).
     plumbing (by hand): the toolset comes through Hermes' own seam for the gateway's plugin toolsets
-    (``tools_config._gateway_plugin_toolsets``, which a CLI attached to a gateway reads) instead of a loaded plugin."""
-    from hermes_cli import tools_config
-
-    monkeypatch.setattr(tools_config, "_gateway_plugin_toolsets",
+    (``_gateway_plugin_toolsets``, which a CLI attached to a gateway reads) instead of a loaded plugin."""
+    monkeypatch.setattr(_plugin_toolsets_seam(), "_gateway_plugin_toolsets",
                         lambda: ([("operator_tools", "Operator tools", "Tools of the operator")], {}))
 
 
-def test_an_apply_that_rewrites_the_member_profile_lets_members_in_only_if_hermes_resolver_passes_it(
+def test_a_toolset_hermes_turns_on_after_the_profile_was_prepared_fails_the_check_until_the_next_apply(
         hermes, tmp_path, monkeypatch):
-    """The server is let in and its member profile prepared. Hermes now gives a member's Discord turn a toolset
-    beyond the plugin's, and the next Apply rewrites the member profile as well (a skill installed since): that run
-    asks Hermes' resolver about the file it writes, and takes the members out instead of keeping them in (red before:
-    the resolver was skipped for a profile the run writes, and the run kept the admission)."""
+    """The server is let in and its member profile prepared. Hermes now gives a member's Discord turn another
+    plugin's toolset (on for every platform a profile has not declined it for). The check fails at once, and the next
+    Apply, which also rewrites the member profile for a skill installed since, turns that toolset off there and lets
+    the members in again, after asking Hermes' resolver about the file it writes. (4.1.0 could only keep the members
+    out: the profile then failed until an operator edited it by hand.)"""
     _test_home(tmp_path, monkeypatch)
     w = build_world(hermes, tmp_path, monkeypatch)
     _member_skill(w)
     _operator_toolset(monkeypatch)
-    enabled, _tools = turn_toolsets(w, event_for(w, message(w, w.d.member, w.d.channel, 403, "hello")).source)
+    source = event_for(w, message(w, w.d.member, w.d.channel, 403, "hello")).source
+    enabled, _tools = turn_toolsets(w, source)
     assert "operator_tools" in enabled                                  # what a member's turn gets from Hermes now
+    before = _check(w)
+    assert any("operator_tools" in p and "agent.disabled_toolsets lacks" in p for p in before.problems), \
+        before.problems
+    assert "Hermes resolves these Discord toolsets for the profile: operator_tools" in before.problems
     from dsp.capabilities import Capabilities
     from dsp.managed import restricted
     from dsp.managed.apply import apply
@@ -358,10 +382,272 @@ def test_an_apply_that_rewrites_the_member_profile_lets_members_in_only_if_herme
         after = restricted.check("members", w.root)
     finally:
         _forget_plugin_modules()
-    assert "members" in report.written
-    assert report.admitted == [] and "operator_tools" in report.pending.get(GUILD, ""), (report.admitted,
-                                                                                         report.pending)
-    assert any("Hermes resolves these Discord toolsets" in p and "operator_tools" in p for p in after.problems)
+    assert "members" in report.written and report.admitted == [GUILD], (report.admitted, report.pending)
+    assert after.ok, after.problems
+    enabled, _tools = turn_toolsets(w, source)
+    assert enabled <= {"ctx_discord_policy"}, enabled
+
+
+# ── toolsets as an allowlist: what Hermes turns on beside the Discord list ──────────────────────────
+
+def _xai_credentials(w) -> None:
+    """xAI credentials in the member profile's .env (no real key), where ``hermes profile create`` puts the operator's
+    (it copies the launch profile's .env without the bot's tokens): a routed turn reads its credentials from the
+    profile's secret scope, not from the gateway's environment."""
+    _member_dotenv(w, "XAI_API_KEY=contract-test-placeholder\n")
+
+
+def _xai_seen(home: Path) -> bool:
+    """Hermes' own test of xAI credentials (``hermes_cli/tools_config.py:_xai_credentials_present``) in the routed
+    profile's scope, as a turn there runs it."""
+    from gateway.run import _profile_runtime_scope
+    from hermes_cli.tools_config import _xai_credentials_present
+
+    with _profile_runtime_scope(home):
+        return bool(_xai_credentials_present())
+
+
+def _turn_tools(w, source) -> tuple[set, set]:
+    """``(toolsets, tools)`` of a member's turn as Hermes builds its tool list: in the routed scope the toolsets and
+    the disabled list the gateway hands the agent (``_resolve_turn_toolsets``), then the agent's own step
+    (``agent/agent_init.py``: ``session_disabled_toolsets``, ``model_tools.get_tool_definitions`` with the tools'
+    availability checks), with the turn's session bound. The tools are every one the turn can reach, also those
+    Hermes puts behind its ``tool_search`` bridge (``skip_tool_search_assembly``), from Hermes' registry for that
+    scope: the bundled plugins Hermes loads for the profile itself (``x_search`` comes from one), loaded by Hermes'
+    own loader."""
+    import model_tools
+    from fakes.hermes_homes import load_in
+    from gateway.run import _load_gateway_config, _profile_runtime_scope
+    from gateway.session_context import clear_session_vars, set_session_vars
+    from toolsets import session_disabled_toolsets
+
+    home = w.runner._resolve_profile_home_for_source(source)
+    load_in(home)
+    w.runner._delivery_adapter_for = lambda _source: w.adapter   # plumbing: the receiving adapter answers
+    with _profile_runtime_scope(home):
+        user_config = _load_gateway_config()
+        enabled, disabled = w.runner._resolve_turn_toolsets(user_config, source, "discord")
+        tokens = set_session_vars(platform="discord", chat_id=str(source.chat_id), user_id=str(source.user_id),
+                                  scope_id=GUILD, message_id="1")
+        try:
+            defs = model_tools.get_tool_definitions(enabled_toolsets=list(enabled),
+                                                    disabled_toolsets=session_disabled_toolsets(disabled, "discord"),
+                                                    quiet_mode=True, skip_tool_search_assembly=True) or []
+        finally:
+            clear_session_vars(tokens)
+    return set(enabled), {d["function"]["name"] for d in defs}
+
+
+def _member_source(w, mid: int):
+    return event_for(w, message(w, w.d.member, w.d.channel, mid, "hello")).source
+
+
+def _disabled_toolsets(w) -> list:
+    from dsp import hermes_api
+
+    try:
+        config = hermes_api.read_config_plain(w.root / "profiles" / "members") or {}
+    finally:
+        _forget_plugin_modules()
+    return list((config.get("agent") or {}).get("disabled_toolsets") or [])
+
+
+def test_with_xai_credentials_and_without_the_plugin_a_members_turn_gets_no_tool(hermes, tmp_path, monkeypatch):
+    """The production case of 4.1.0 (issue #589): xAI credentials on the host, the plugin not loaded for the profile
+    (or its tool not registered). Hermes then reads the Discord list as no explicit choice and adds ``x_search``; the
+    plugin's ``agent.disabled_toolsets`` takes it off, in the resolver and in the turn."""
+    _test_home(tmp_path, monkeypatch)
+    w = build_world(hermes, tmp_path, monkeypatch)        # prepared and let in by the plugin's manager, not loaded
+    _xai_credentials(w)
+    source = _member_source(w, 410)
+    assert _xai_seen(w.root / "profiles" / "members")
+    toolsets, tools = _turn_tools(w, source)
+    assert toolsets <= {"ctx_discord_policy"} and tools == set(), (toolsets, tools)
+    assert "x_search" in _disabled_toolsets(w)
+    assert _check(w).ok, _check(w).problems
+
+
+def test_red_with_xai_credentials_and_without_the_list_a_members_turn_gets_x_search(hermes, tmp_path, monkeypatch):
+    _test_home(tmp_path, monkeypatch)
+    w = build_world(hermes, tmp_path, monkeypatch)
+    _xai_credentials(w)
+    _edit_member_config(w, _without("agent.disabled_toolsets"))
+    assert _xai_seen(w.root / "profiles" / "members")
+    toolsets, tools = _turn_tools(w, _member_source(w, 411))
+    assert "x_search" in toolsets and "x_search" in tools, (toolsets, tools)
+    problems = _check(w).problems
+    assert "Hermes resolves these Discord toolsets for the profile: x_search" in problems, problems
+    assert any(p.startswith("agent.disabled_toolsets is not set; it needs") for p in problems), problems
+
+
+def test_the_check_asks_hermes_as_a_process_would_that_has_not_registered_the_plugins_toolset(hermes, tmp_path,
+                                                                                               monkeypatch):
+    """Where the process knows the plugin's toolset (a gateway with the plugin loaded), Hermes reads the member
+    profile's Discord list as explicit and adds no ``x_search``; a process without it (a profile the plugin is not
+    loaded for, a failed registration) would. The check asks Hermes both ways: here the profile without the plugin's
+    list fails on the second alone."""
+    _test_home(tmp_path, monkeypatch)
+    _plugin_toolset_known(monkeypatch)
+    w = build_world(hermes, tmp_path, monkeypatch)
+    _xai_credentials(w)
+    _edit_member_config(w, _without("agent.disabled_toolsets"))
+    toolsets, _tools = _turn_tools(w, _member_source(w, 417))
+    assert "x_search" not in toolsets, toolsets                          # this process: the explicit path
+    problems = _check(w).problems
+    assert not any(p.startswith("Hermes resolves these Discord toolsets") for p in problems), problems
+    assert any(p.startswith("where the plugin's toolset is not registered") and p.endswith(": x_search")
+               for p in problems), problems
+
+
+def _foreign_toolset(monkeypatch, request) -> None:
+    """Another plugin's toolset with a tool: Hermes turns such a toolset on for every platform a profile has not
+    declined it for (``known_plugin_toolsets``). plumbing (by hand): the toolset reaches Hermes' resolver through
+    Hermes' own seam for a gateway's plugin toolsets (:func:`_operator_toolset`), and its tool is registered in Hermes'
+    registry directly (taken out at the end) instead of by a loaded plugin."""
+    from tools.registry import registry
+
+    _operator_toolset(monkeypatch)
+    schema = {"name": "operator_probe", "description": "An operator's tool.",
+              "parameters": {"type": "object", "properties": {}}}
+    registry.register(name="operator_probe", toolset="operator_tools", schema=schema, handler=lambda args, **kw: "{}")
+    request.addfinalizer(lambda: registry.deregister("operator_probe"))
+
+
+def test_another_plugins_toolset_stays_out_of_a_members_turn(hermes, tmp_path, monkeypatch, request):
+    _test_home(tmp_path, monkeypatch)
+    _foreign_toolset(monkeypatch, request)
+    w = build_world(hermes, tmp_path, monkeypatch)
+    toolsets, tools = _turn_tools(w, _member_source(w, 412))
+    assert toolsets <= {"ctx_discord_policy"} and tools == set(), (toolsets, tools)
+    assert "operator_tools" in _disabled_toolsets(w) and _check(w).ok
+
+
+def test_red_without_the_list_another_plugins_tool_reaches_a_members_turn(hermes, tmp_path, monkeypatch, request):
+    _test_home(tmp_path, monkeypatch)
+    _foreign_toolset(monkeypatch, request)
+    w = build_world(hermes, tmp_path, monkeypatch)
+    _edit_member_config(w, _without("agent.disabled_toolsets"))
+    toolsets, tools = _turn_tools(w, _member_source(w, 413))
+    assert "operator_tools" in toolsets and "operator_probe" in tools, (toolsets, tools)
+    assert "Hermes resolves these Discord toolsets for the profile: operator_tools" in _check(w).problems
+
+
+def _plugin_toolset_known(monkeypatch, extra: tuple = ()) -> None:
+    """The plugin's toolset as a process knows it where the plugin is loaded: the Discord list is then an explicit
+    choice (``_explicit_toolsets``), the path on which Hermes adds a newly shipped toolset. plumbing (by hand): through
+    Hermes' seam for a gateway's plugin toolsets, as :func:`_operator_toolset`."""
+    entries = [("ctx_discord_policy", "Ctx Discord Policy", "The plugin's tool")] + list(extra)
+    monkeypatch.setattr(_plugin_toolsets_seam(), "_gateway_plugin_toolsets", lambda: (entries, {}))
+
+
+NEW_TOOL = "fresh_probe"
+
+
+def _newly_shipped(monkeypatch, request) -> None:
+    """A built-in toolset as a Hermes update ships it: ``fresh_toolset`` with a new tool, in Hermes' toolset table and
+    its Discord bundle, the tool in Hermes' registry, the toolset in ``_RECENTLY_SHIPPED_TOOLSETS`` (which turns it on
+    for a platform whose saved list predates it; empty on the tested checkouts). Hermes then turns it on for a member's
+    Discord turn on either path (``_enable_recently_shipped_toolsets``, ``_recover_platform_native_toolsets``).
+    plumbing (by hand): set on Hermes' modules and registry, taken back at the end of the test."""
+    import toolsets
+    from tools.registry import registry
+
+    monkeypatch.setitem(toolsets.TOOLSETS, "fresh_toolset", {"description": "newly shipped", "tools": [NEW_TOOL],
+                                                             "includes": []})
+    bundle = toolsets.TOOLSETS["hermes-discord"]
+    monkeypatch.setitem(bundle, "tools", list(bundle["tools"]) + [NEW_TOOL])
+    monkeypatch.setattr(_resolver_module("_RECENTLY_SHIPPED_TOOLSETS"), "_RECENTLY_SHIPPED_TOOLSETS",
+                        frozenset({"fresh_toolset"}))
+    schema = {"name": NEW_TOOL, "description": "A tool a Hermes update ships.",
+              "parameters": {"type": "object", "properties": {}}}
+    registry.register(name=NEW_TOOL, toolset="fresh_toolset", schema=schema, handler=lambda args, **kw: "{}")
+    request.addfinalizer(lambda: registry.deregister(NEW_TOOL))
+
+
+@pytest.mark.parametrize("twin", ["with_the_list", "red_without_the_list"])
+def test_a_built_in_toolset_hermes_newly_ships_stays_out_of_a_members_turn(hermes, tmp_path, monkeypatch, request,
+                                                                           twin):
+    _test_home(tmp_path, monkeypatch)
+    _plugin_toolset_known(monkeypatch)
+    _newly_shipped(monkeypatch, request)
+    w = build_world(hermes, tmp_path, monkeypatch)
+    if twin == "red_without_the_list":
+        _edit_member_config(w, _without("agent.disabled_toolsets"))
+    toolsets, tools = _turn_tools(w, _member_source(w, 414))
+    if twin == "with_the_list":
+        assert toolsets <= {"ctx_discord_policy"} and tools == set(), (toolsets, tools)
+        assert "fresh_toolset" in _disabled_toolsets(w) and _check(w).ok, _check(w).problems
+    else:
+        assert "fresh_toolset" in toolsets and NEW_TOOL in tools, (toolsets, tools)
+        assert "Hermes resolves these Discord toolsets for the profile: fresh_toolset" in _check(w).problems
+
+
+def test_a_toolset_a_hermes_update_brings_fails_the_check_until_the_next_apply(hermes, tmp_path, monkeypatch,
+                                                                              request):
+    """After the profile was prepared, an update ships a toolset Hermes turns on for Discord: the member's turn gets
+    it (the window until the next apply, without the plugin), the check fails at once (with the plugin: closed),
+    and the next Apply turns it off."""
+    _test_home(tmp_path, monkeypatch)
+    _plugin_toolset_known(monkeypatch)
+    w = build_world(hermes, tmp_path, monkeypatch)
+    source = _member_source(w, 415)
+    _newly_shipped(monkeypatch, request)
+    toolsets, tools = _turn_tools(w, source)
+    assert "fresh_toolset" in toolsets and NEW_TOOL in tools, (toolsets, tools)        # the window
+    problems = _check(w).problems
+    assert any(p.startswith("agent.disabled_toolsets lacks fresh_toolset") and p.endswith("apply adds it")
+               for p in problems), problems
+    assert "Hermes resolves these Discord toolsets for the profile: fresh_toolset" in problems
+    _apply_again(w, monkeypatch)
+    toolsets, tools = _turn_tools(w, source)
+    assert toolsets <= {"ctx_discord_policy"} and tools == set(), (toolsets, tools)
+    assert _check(w).ok, _check(w).problems
+
+
+def _as_4_1_0_left_it(w, entries: list) -> None:
+    """The member profile as 4.1.0 prepared it and an operator then edited it by hand: ``agent.disabled_toolsets``
+    holds only ``entries``, and the plugin's record (``managed.json``) knows no entry of that list. plumbing (by hand):
+    the record is changed through the plugin's own ledger module."""
+    from dsp import hermes_api
+    from dsp.managed import ledger as ledger_mod
+
+    def by_hand(doc):
+        doc.setdefault("agent", {})["disabled_toolsets"] = list(entries)
+
+    _edit_member_config(w, by_hand)
+    try:
+        data_dir = hermes_api.plugin_data_dir(w.root)
+        led = ledger_mod.load(data_dir)
+        (ledger_mod.file_entry(led, "members").get("lists") or {}).pop("agent.disabled_toolsets", None)
+        ledger_mod.save(data_dir, led)
+    finally:
+        _forget_plugin_modules()
+
+
+def test_the_upgrade_from_4_1_0_keeps_an_operators_entry_and_adds_the_rest_with_one_apply(hermes, tmp_path,
+                                                                                         monkeypatch):
+    _test_home(tmp_path, monkeypatch)
+    w = build_world(hermes, tmp_path, monkeypatch)
+    _xai_credentials(w)
+    _as_4_1_0_left_it(w, ["x_search"])
+    problems = _check(w).problems
+    assert any(p.startswith("agent.disabled_toolsets lacks") for p in problems), problems
+    _apply_again(w, monkeypatch)
+    listed = _disabled_toolsets(w)
+    assert listed[0] == "x_search" and len(listed) > 1 and len(set(listed)) == len(listed), listed
+    from dsp import hermes_api
+    from dsp.managed import ledger as ledger_mod
+
+    try:
+        led = ledger_mod.load(hermes_api.plugin_data_dir(w.root))
+        owned = set(((ledger_mod.file_entry(led, "members").get("lists") or {})
+                     .get("agent.disabled_toolsets") or {}).get("added") or ())
+    finally:
+        _forget_plugin_modules()
+    assert "x_search" not in owned and owned == set(listed) - {"x_search"}, (owned, listed)
+    assert _check(w).ok, _check(w).problems
+    toolsets, tools = _turn_tools(w, _member_source(w, 416))
+    assert toolsets <= {"ctx_discord_policy"} and tools == set(), (toolsets, tools)
 
 
 # ── profiles Hermes makes ───────────────────────────────────────────────────────────────────────────
@@ -465,14 +751,20 @@ def _catalog_default_platforms():
     return found
 
 
-def test_a_profile_hermes_creates_passes_once_the_plugin_prepared_it(hermes, tmp_path, monkeypatch):
+@pytest.mark.parametrize("xai", [False, True], ids=["plain", "xai_credentials"])
+def test_a_profile_hermes_creates_passes_once_the_plugin_prepared_it(hermes, tmp_path, monkeypatch, xai):
+    """With xAI credentials in the operator's .env, which ``hermes profile create`` copies into the new profile, Hermes
+    turns ``x_search`` on for a profile whose Discord list names no registered toolset: 4.1.0 offered no profile there
+    (issue #589); the plugin's ``agent.disabled_toolsets`` takes it off, in the trial run of the choice as well."""
     _test_home(tmp_path, monkeypatch)
     root = _root(tmp_path, monkeypatch, OPERATOR_CONFIG)
     # the operator's .env: Hermes copies it into the new profile without the bot's credentials
-    (root / ".env").write_text("OPENROUTER_API_KEY=k1\nDISCORD_BOT_TOKEN=t1\nTELEGRAM_BOT_TOKEN=t2\n", encoding="utf-8")
+    (root / ".env").write_text("OPENROUTER_API_KEY=k1\nDISCORD_BOT_TOKEN=t1\nTELEGRAM_BOT_TOKEN=t2\n"
+                               + ("XAI_API_KEY=k3\n" if xai else ""), encoding="utf-8")
     from hermes_cli import default_plugins
 
     _provision("fresh")
+    assert _xai_seen(root / "profiles" / "fresh") is xai
     entries = list(default_plugins.default_entries())
     defaults = [str(getattr(e, "name", e)) for e in entries]
     # Hermes installs each catalog default into the new profile (here: as its installer leaves it, no fetch)
@@ -495,7 +787,7 @@ def test_a_profile_hermes_creates_passes_once_the_plugin_prepared_it(hermes, tmp
         after = restricted.check("fresh", root)
     finally:
         _forget_plugin_modules()
-    hermes.write_report("fresh-profile", {"config": written, "env_names": env_names, "catalog_defaults": defaults,
+    hermes.write_report(f"fresh-profile{'-xai' if xai else ''}", {"config": written, "env_names": env_names, "catalog_defaults": defaults,
                                           "installed": installed, "prepared_problems": list(as_prepared.problems),
                                           "problems": list(after.problems)})
     assert as_prepared.ok, as_prepared.problems
@@ -510,6 +802,34 @@ def test_a_profile_hermes_creates_passes_once_the_plugin_prepared_it(hermes, tmp
         assert not (caps.provides_tools or caps.provides_hooks or caps.provides_middleware), entry.name
     # the defaults come from the tested checkout's catalog: nothing was fetched (Hermes caches a fetched catalog here)
     assert not (root / "cache" / "plugin-catalog.json").exists()
+
+
+def test_red_a_profile_hermes_creates_fails_on_an_xai_host_without_the_plugins_list(hermes, tmp_path, monkeypatch):
+    """4.1.0's preparation (no ``agent.disabled_toolsets``) of a profile Hermes created with xAI credentials: Hermes
+    resolves ``x_search`` for it, and the check refuses it."""
+    _test_home(tmp_path, monkeypatch)
+    root = _root(tmp_path, monkeypatch, OPERATOR_CONFIG)
+    (root / ".env").write_text("OPENROUTER_API_KEY=k1\nXAI_API_KEY=k3\n", encoding="utf-8")
+    _provision("fresh")
+    home = root / "profiles" / "fresh"
+    from dsp import hermes_api
+    from dsp.managed import restricted
+    from dsp.managed.desired import member_wish
+    from dsp.managed.reconcile import reconcile
+
+    try:
+        doc = hermes_api.read_config_raw(home)
+        reconcile(doc, {"lists": {}, "scalars": {}}, member_wish("fresh", home, hermes_api.skill_names(home) or ()))
+        hermes_api.write_config_raw(home, doc)
+        from dsp.managed import workspace
+
+        workspace.create(home)
+        result = restricted.check("fresh", root)
+        resolved = hermes_api.effective_discord_toolsets(home)
+    finally:
+        _forget_plugin_modules()
+    assert "x_search" in resolved, resolved
+    assert "Hermes resolves these Discord toolsets for the profile: x_search" in result.problems, result.problems
 
 
 def test_hermes_default_platform_plugins_in_a_member_profile_pass_and_their_credentials_stay_locked(
@@ -1029,6 +1349,7 @@ OVERLAID_REQUIRED = {
     "memory.memory_enabled": "memory:\n  memory_enabled: true\n",
     "memory.user_profile_enabled": "memory:\n  user_profile_enabled: true\n",
     "display.credits_notices": "display:\n  credits_notices: true\n",
+    "agent.disabled_toolsets": "agent:\n  disabled_toolsets: [memory]\n",
 }
 
 

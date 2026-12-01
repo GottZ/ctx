@@ -325,7 +325,7 @@ def test_remove_takes_back_only_what_is_unchanged(world, tmp_path):
 # ── Hermes' resolver ─────────────────────────────────────────────────────────────────────────────────
 
 def test_a_resolver_that_cannot_answer_is_a_problem_where_hermes_is_there(world, monkeypatch):
-    monkeypatch.setattr(hermes_api, "effective_discord_toolsets", lambda home: None)
+    monkeypatch.setattr(hermes_api, "effective_discord_toolsets", lambda home, *a, **k: None)
     monkeypatch.setattr(hermes_api, "hermes_available", lambda: False)
     assert check(world).ok                                                     # unit tests: nothing to ask
     monkeypatch.setattr(hermes_api, "hermes_available", lambda: True)
@@ -334,8 +334,8 @@ def test_a_resolver_that_cannot_answer_is_a_problem_where_hermes_is_there(world,
 
 
 def test_a_resolver_that_gives_more_is_a_problem(world, monkeypatch):
-    monkeypatch.setattr(hermes_api, "effective_discord_toolsets", lambda home: frozenset({"ctx_discord_policy",
-                                                                                         "terminal"}))
+    monkeypatch.setattr(hermes_api, "effective_discord_toolsets",
+                        lambda home, *a, **k: frozenset({"ctx_discord_policy", "terminal"}))
     result = check(world)
     assert any("terminal" in p and "Hermes resolves" in p for p in result.problems), result.problems
 
@@ -343,8 +343,9 @@ def test_a_resolver_that_gives_more_is_a_problem(world, monkeypatch):
 def _resolver(monkeypatch, asked: list) -> None:
     """Hermes' resolver as it treats a plugin toolset a profile has not seen (``hermes_cli/tools_config.py:
     _enabled_plugin_toolsets``): on for Discord unless the profile's ``known_plugin_toolsets.discord`` names it. It
-    reads the file on disk, or the data the configuration manager is about to write (``config``)."""
-    def resolve(home, config=None):
+    reads the file on disk, or the data the configuration manager is about to write (``config``). Hermes is not
+    there otherwise (``hermes_available`` is False), so the plugin knows no toolset to turn off."""
+    def resolve(home, config=None, *, unregistered=()):
         asked.append("memory" if config is not None else "file")
         data = config if config is not None else (hermes_api.read_config_plain(home) or {})
         known = ((data.get("known_plugin_toolsets") or {}).get("discord") or [])
@@ -751,7 +752,7 @@ def test_skills_that_cannot_be_listed_are_a_problem_where_hermes_is_there(world,
     monkeypatch.setattr(hermes_api, "skill_names", lambda home: None)
     assert check(world).ok
     monkeypatch.setattr(hermes_api, "hermes_available", lambda: True)
-    monkeypatch.setattr(hermes_api, "effective_discord_toolsets", lambda home: frozenset({"ctx_discord_policy"}))
+    monkeypatch.setattr(hermes_api, "effective_discord_toolsets", lambda home, *a, **k: frozenset({"ctx_discord_policy"}))
     result = check(world)
     assert any("cannot list the profile's skills" in p for p in result.problems), result.problems
 
@@ -772,6 +773,123 @@ def test_apply_disables_every_skill_and_release_takes_back_only_its_own(world, s
     world.restart()
     release_profiles(root=world.root, now=world.now)
     assert world.read("fresh") == {"model": {"default": "m"}, "skills": {"platform_disabled": {"discord": ["mine"]}}}
+
+
+# ── toolsets as an allowlist (agent.disabled_toolsets) ───────────────────────────────────────────────
+
+def _hermes(monkeypatch, *, known=("terminal", "web", "x_search"), plugin=("operator_tools",), xai=True) -> dict:
+    """Hermes as far as the toolset rules ask it (``hermes_cli/tools_config.py:_get_platform_tools``): the Discord list
+    is explicit while it names a registered toolset (the plugin's, unless ``unregistered``); on the other path xAI
+    credentials add ``x_search``; a plugin toolset the profile has not declined (``known_plugin_toolsets.discord``) is
+    on either way; ``agent.disabled_toolsets`` (a YAML list) is taken off last."""
+    state = {"known": set(known), "plugin": set(plugin), "names_known": True}
+    monkeypatch.setattr(hermes_api, "hermes_available", lambda: True)
+    monkeypatch.setattr(hermes_api, "skill_names", lambda home: frozenset())
+    monkeypatch.setattr(hermes_api, "effective_config", lambda config: dict(config))
+    monkeypatch.setattr(hermes_api, "toolset_names",
+                        lambda: frozenset(state["known"] | state["plugin"]) if state["names_known"] else None)
+
+    def resolve(home, config=None, *, unregistered=()):
+        data = config if config is not None else (hermes_api.read_config_plain(home) or {})
+        listed = {str(n) for n in ((data.get("platform_toolsets") or {}).get("discord") or [])}
+        out = listed & ({"ctx_discord_policy"} - set(unregistered))
+        if not out and xai:
+            out.add("x_search")
+        out |= state["plugin"] - set(((data.get("known_plugin_toolsets") or {}).get("discord")) or [])
+        disabled = (data.get("agent") or {}).get("disabled_toolsets")
+        return frozenset(out - set(disabled if isinstance(disabled, list) else []))
+
+    monkeypatch.setattr(hermes_api, "effective_discord_toolsets", resolve)
+    return state
+
+
+def _admit(world, member="members"):
+    apply(desired(member), root=world.root, now=world.now)
+    world.restart()
+    return apply(desired(member), root=world.root, now=world.now)
+
+
+def _off(world, name="members"):
+    return sorted((world.read(name).get("agent") or {}).get("disabled_toolsets") or [])
+
+
+def test_apply_turns_off_every_toolset_hermes_could_add_and_the_check_asks_for_it(world, monkeypatch):
+    _hermes(monkeypatch)
+    before = check(world)
+    assert any("agent.disabled_toolsets is not set; it needs operator_tools, terminal, web, x_search" in p
+               for p in before.problems), before.problems
+    assert "Hermes resolves these Discord toolsets for the profile: operator_tools" in before.problems
+    assert restricted.UNREGISTERED_TEXT + "x_search" in before.problems              # the plugin not loaded
+    assert _admit(world).admitted == [GUILD]
+    assert _off(world) == ["operator_tools", "terminal", "web", "x_search"]
+    assert check(world).ok, check(world).problems
+
+
+def test_red_the_same_profile_without_the_plugins_list_fails_on_both_resolver_paths(world, monkeypatch):
+    _hermes(monkeypatch)
+    _admit(world)
+    cfg = world.read("members")
+    del cfg["agent"]
+    world.write("members", cfg)
+    problems = check(world).problems
+    assert "Hermes resolves these Discord toolsets for the profile: operator_tools" in problems, problems
+    assert restricted.UNREGISTERED_TEXT + "x_search" in problems, problems
+
+
+def test_a_fresh_profile_is_offered_where_hermes_would_add_toolsets(world, monkeypatch):
+    """The trial run of a profile choice prepares the list in memory: a profile Hermes just created is offered on a
+    host with xAI credentials and another plugin's toolset (4.1.0 refused every profile there)."""
+    _hermes(monkeypatch)
+    world.make_profile("fresh", {"model": {"default": "m"}})
+    assert check(world, "fresh", prepared=True).ok, check(world, "fresh", prepared=True).problems
+    assert not check(world, "fresh").ok
+
+
+def test_a_toolset_hermes_brings_after_the_profile_was_prepared_fails_until_the_next_apply(world, monkeypatch):
+    state = _hermes(monkeypatch)
+    _admit(world)
+    state["known"].add("fresh_toolset")                                   # a Hermes update
+    found = [p for p in check(world).problems if "agent.disabled_toolsets" in p]
+    assert len(found) == 1 and "lacks fresh_toolset" in found[0] and found[0].endswith("apply adds it"), found
+    state["plugin"].add("other_plugin")                                   # another plugin, on for every platform
+    assert "Hermes resolves these Discord toolsets for the profile: other_plugin" in check(world).problems
+    apply(desired(), root=world.root, now=world.now)
+    assert {"fresh_toolset", "other_plugin"} <= set(_off(world)) and check(world).ok
+
+
+def test_the_operators_entries_stay_and_release_gives_back_only_the_plugins(world, monkeypatch):
+    _hermes(monkeypatch)
+    world.make_profile("fresh", {"model": {"default": "m"}, "agent": {"disabled_toolsets": ["x_search", "memory"]}})
+    apply(desired("fresh"), root=world.root, now=world.now)
+    assert world.read("fresh")["agent"]["disabled_toolsets"] == ["x_search", "memory", "operator_tools", "terminal",
+                                                                  "web"]
+    assert check(world, "fresh").ok, check(world, "fresh").problems
+    apply(Desired(operators=(OP,), general_profile="fresh", caps=Capabilities()), root=world.root, now=world.now)
+    world.restart()
+    release_profiles(root=world.root, now=world.now)
+    assert world.read("fresh")["agent"] == {"disabled_toolsets": ["x_search", "memory"]}
+
+
+@pytest.mark.parametrize("value", ["x_search", "['x_search']", ""])
+def test_a_list_written_as_text_is_not_added_to_and_keeps_members_out(world, monkeypatch, value):
+    """``hermes config set`` stores a list as text, which Hermes reads as one name or as a list literal; the plugin's
+    list writer would join its entries into that text. The profile is not prepared, and the check says why."""
+    _hermes(monkeypatch)
+    world.make_profile("fresh", {"model": {"default": "m"}, "agent": {"disabled_toolsets": value}})
+    report = apply(desired("fresh"), root=world.root, now=world.now)
+    assert world.read("fresh")["agent"]["disabled_toolsets"] == value
+    assert any("is not a YAML list" in p for p in report.problems), report.problems
+    assert any("not a YAML list" in p for p in check(world, "fresh").problems)
+    assert any("not a YAML list" in p for p in check(world, "fresh", prepared=True).problems)
+
+
+def test_where_hermes_cannot_name_its_toolsets_the_check_fails_and_apply_keeps_its_entries(world, monkeypatch):
+    state = _hermes(monkeypatch)
+    _admit(world)
+    state["names_known"] = False
+    assert any("cannot be known" in p for p in check(world).problems), check(world).problems
+    apply(desired(), root=world.root, now=world.now)
+    assert _off(world) == ["operator_tools", "terminal", "web", "x_search"]
 
 
 # ── the .env as an allowlist of names ────────────────────────────────────────────────────────────────
@@ -885,7 +1003,7 @@ def test_a_gateway_json_with_settings_is_a_problem(world, text, ok):
 
 def test_what_the_managed_overlay_adds_is_a_problem_and_shows_no_value(world, monkeypatch):
     monkeypatch.setattr(hermes_api, "hermes_available", lambda: True)
-    monkeypatch.setattr(hermes_api, "effective_discord_toolsets", lambda home: frozenset({"ctx_discord_policy"}))
+    monkeypatch.setattr(hermes_api, "effective_discord_toolsets", lambda home, *a, **k: frozenset({"ctx_discord_policy"}))
     monkeypatch.setattr(hermes_api, "skill_names", lambda home: frozenset())
 
     def loaded(config):

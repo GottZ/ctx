@@ -54,6 +54,51 @@ def test_register_names_the_tool_its_toolset_and_discord():
     assert params["properties"]["limit"]["maximum"] == tools.MAX_LIMIT == 100
 
 
+class _OldContext:
+    """``PluginContext.register_tool`` as Hermes 0.23.2 and 0.23.5 have it: no ``default_platforms``."""
+
+    def __init__(self):
+        self.calls = []
+
+    def register_tool(self, name, toolset, schema, handler, check_fn=None, requires_env=None, is_async=False,
+                      description="", emoji="", override=False):
+        self.calls.append({"name": name, "toolset": toolset})
+
+
+def _home(tmp_path, discord):
+    home = tmp_path / "home"
+    home.mkdir()
+    if discord is not None:
+        (home / "config.yaml").write_text(f"platform_toolsets:\n  discord: {discord}\n", encoding="utf-8")
+    return SimpleNamespace(root=tmp_path, home=home)
+
+
+def test_without_default_platforms_the_tool_registers_where_the_discord_toolsets_name_it(tmp_path):
+    """Hermes 0.23.x would turn the toolset on for every platform: only a profile that names it gets it (4.1.0 passed
+    ``default_platforms`` there, and the registration failed with a TypeError)."""
+    ctx = _OldContext()
+    tools.register(ctx, _home(tmp_path, "[ctx_discord_policy, no_mcp]"))
+    assert ctx.calls == [{"name": tools.HISTORY_TOOL, "toolset": tools.TOOLSET}]
+
+
+@pytest.mark.parametrize("discord", [None, "[hermes-discord]", "ctx_discord_policy"])
+def test_without_default_platforms_a_profile_that_does_not_name_the_toolset_gets_no_tool(tmp_path, discord):
+    ctx = _OldContext()
+    tools.register(ctx, _home(tmp_path, discord))
+    assert ctx.calls == []
+
+
+def test_with_default_platforms_the_tool_registers_in_every_profile_for_discord(tmp_path):
+    calls = []
+
+    def register_tool(name, toolset, schema, handler, check_fn=None, requires_env=None, is_async=False,
+                      description="", emoji="", override=False, default_platforms=()):
+        calls.append(default_platforms)
+
+    tools.register(SimpleNamespace(register_tool=register_tool), _home(tmp_path, None))
+    assert calls == [("discord",)]
+
+
 # ── the handler ──────────────────────────────────────────────────────────────────────────────────
 
 

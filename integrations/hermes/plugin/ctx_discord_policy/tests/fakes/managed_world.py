@@ -105,6 +105,9 @@ class World:
         monkeypatch.setattr(api, "process_started_at", lambda pid: world.started_at)
         monkeypatch.setattr(api, "now", lambda: world.clock)
         monkeypatch.setattr(api, "project_root", lambda: None)
+        # Asked only where a test makes Hermes available: a Hermes that knows no toolset beside the plugin's
+        # (its resolver, where a test stubs it, says what it turns on).
+        monkeypatch.setattr(api, "toolset_names", lambda: frozenset())
 
     def now(self) -> float:
         return self.clock
