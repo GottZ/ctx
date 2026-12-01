@@ -58,9 +58,9 @@ that pass. See the README, "The member-profile check", "Without the plugin" and 
   `gateway.json` with settings or plugin folder but this plugin's (Hermes' install records and the platform plugins
   Hermes 0.24.0 and newer installs into every profile by default, QQ Bot and Weixin, pass: they register a platform
   and nothing else, and their credentials stay locked); the working directory is the plugin's empty
-  folder; every skill is in `skills.disabled`; Hermes' own resolver agrees. A key no one classified, a key a newer
-  Hermes adds included, is a finding. A contract test checks every key of the tested Hermes' `DEFAULT_CONFIG`
-  against the list, and the daily run reports a new one as a security finding.
+  folder; every skill is in `skills.disabled`, as written and as Hermes loads it; Hermes' own resolver agrees.
+  A key no one classified, a key a newer Hermes adds included, is a finding. A contract test checks every key of
+  the tested Hermes' `DEFAULT_CONFIG` against the list, and the daily run reports a new one as a security finding.
 - **The claim "the protection holds without the plugin"** (README and manifest of 4.0.0) did not hold for `@`
   references; it is narrowed to what holds through Hermes' configuration alone, and the README lists what holds
   without the plugin, what only with it, and what not even with it.

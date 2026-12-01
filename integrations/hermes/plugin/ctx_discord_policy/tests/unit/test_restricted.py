@@ -519,6 +519,23 @@ def test_which_lists_disable_a_skill(world, skills, section, ok):
     assert check(world).ok is ok, check(world).problems
 
 
+def test_the_skill_check_reads_skills_disabled_as_hermes_loads_it_too(world, skills, monkeypatch):
+    """An administrator's managed overlay can replace skills.disabled; the loader of Hermes' essential skill reads
+    the list as loaded (``tools/skills_tool.py:_is_skill_disabled``). The file as written covers every skill."""
+    cfg = world.read("members")
+    cfg["skills"] = {"disabled": ["deploy", "notes"]}
+    world.write("members", cfg)
+    monkeypatch.setattr(hermes_api, "hermes_available", lambda: True)
+    monkeypatch.setattr(hermes_api, "effective_discord_toolsets", lambda home, *a, **k: frozenset({"ctx_discord_policy"}))
+    monkeypatch.setattr(hermes_api, "effective_config", lambda config: config)              # no overlay
+    assert not [p for p in check(world).problems if "skill" in p], check(world).problems
+    monkeypatch.setattr(hermes_api, "effective_config", lambda config: {**config, "skills": {"disabled": ["deploy"]}})
+    found = [p for p in check(world).problems if "skill" in p]
+    assert found == ["skill notes is not disabled in skills.disabled as Hermes loads it (the administrator's managed "
+                     "overlay replaces the list): a member could load it by typing /<skill> or a bundle's /<name>; "
+                     "apply cannot change the overlay"], found
+
+
 def test_skills_that_cannot_be_listed_are_a_problem_where_hermes_is_there(world, monkeypatch):
     monkeypatch.setattr(hermes_api, "skill_names", lambda home: None)
     assert check(world).ok

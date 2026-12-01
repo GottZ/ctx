@@ -42,10 +42,11 @@ A member's turn runs in the routed profile's home with that profile's configurat
 * its working directory (:mod:`.workspace`) exists, is a real folder and is empty but for its empty git
   repository: members' ``@file:``/``@folder:``/``@diff``/``@git:`` references and the system prompt's context
   files resolve there;
-* every skill Hermes finds for it is in ``skills.disabled`` (a YAML list; the plugin writes the same names into
-  ``skills.platform_disabled.discord`` as a second barrier): a member who types ``/<skill>`` loads it into the
-  turn, and Hermes asks no admin right for that (``gateway/run_inbound.py:_hm_skill_slash_rewrite``). Only the
-  global list stops Hermes' essential skill (``hermes-agent``), see :func:`_skill_problems`;
+* every skill Hermes finds for it is in ``skills.disabled`` (a YAML list), as written and as Hermes loads it (the
+  plugin writes the same names into ``skills.platform_disabled.discord`` as a second barrier): a member who types
+  ``/<skill>`` loads it into the turn, and Hermes asks no admin right for that
+  (``gateway/run_inbound.py:_hm_skill_slash_rewrite``). Only the global list stops Hermes' essential skill
+  (``hermes-agent``), see :func:`_skill_problems`;
 * where Hermes can be asked (``hermes_api.effective_discord_toolsets``), what it resolves for Discord is nothing
   but the plugin's toolset; where Hermes is there and cannot answer, that is a problem too.
 """
@@ -297,22 +298,37 @@ def _listed(value: Any) -> set[str]:
 
 
 def _skill_problems(home: Path, config: dict[str, Any]) -> list[str]:
-    """Every skill Hermes finds for the profile must be in ``skills.disabled``. The per-platform list is not enough:
-    the slash dispatch takes Hermes' essential skill (``hermes-agent``) out of both lists
-    (``agent/skill_utils.py:get_disabled_skill_names``), and the loader behind it (``tools/skills_tool.py:
-    _is_skill_disabled``, asked by ``skill_view``) reads the per-platform list only for a platform it finds in the
-    environment or the session, while it reads the global list always."""
+    """Every skill Hermes finds for the profile must be in ``skills.disabled``, in the file as written and as Hermes
+    loads it (:func:`hermes_api.effective_config`: an administrator's managed overlay replaces the list). The
+    per-platform list is not enough: the slash dispatch takes Hermes' essential skill (``hermes-agent``) out of both
+    lists (``agent/skill_utils.py:get_disabled_skill_names``, which reads the file as written), and the loader behind
+    it (``tools/skills_tool.py:_is_skill_disabled``, asked by ``skill_view``) reads the per-platform list only for a
+    platform it finds in the environment or the session, while it reads the global list always, as loaded
+    (``load_config``). Where Hermes cannot say how it loads the file, :func:`effective_findings` reports that."""
     skills = hermes_api.skill_names(home)
     if skills is None:
         return ["Hermes cannot list the profile's skills: whether a member could load one by typing /<skill> "
                 "cannot be known"] if hermes_api.hermes_available() else []
+    missing = sorted(skills - _disabled_skills(config))
+    problems = [_skill_text(missing, "(skills.disabled)", "apply adds it")] if missing else []
+    loaded = hermes_api.effective_config(config) if hermes_api.hermes_available() else None
+    if loaded is not None:
+        also = sorted(skills - _disabled_skills(loaded) - set(missing))
+        if also:
+            problems.append(_skill_text(also, "in skills.disabled as Hermes loads it (the administrator's managed "
+                                              "overlay replaces the list)", "apply cannot change the overlay"))
+    return problems
+
+
+def _disabled_skills(config: dict[str, Any]) -> set[str]:
     section = config.get("skills") if isinstance(config.get("skills"), dict) else {}
-    missing = sorted(skills - _listed(section.get("disabled")))
-    if not missing:
-        return []
+    return _listed(section.get("disabled"))
+
+
+def _skill_text(missing: list[str], where: str, remedy: str) -> str:
     shown = ", ".join(missing[:5]) + (f" and {len(missing) - 5} more" if len(missing) > 5 else "")
-    return [f"skill {shown} {'is' if len(missing) == 1 else 'are'} not disabled (skills.disabled): a member could "
-            "load it by typing /<skill> or a bundle's /<name>; apply adds it"]
+    return (f"skill {shown} {'is' if len(missing) == 1 else 'are'} not disabled {where}: a member could load it by "
+            f"typing /<skill> or a bundle's /<name>; {remedy}")
 
 
 def _gateway_json_problems(home: Path) -> list[str]:

@@ -956,6 +956,55 @@ def test_the_check_reads_the_managed_overlay_hermes_lays_over_the_member_profile
     assert not any(str(home) in p or "elsewhere.invalid" in p for p in result.problems), result.problems
 
 
+def test_the_skill_check_reads_skills_disabled_as_hermes_loads_it(hermes, tmp_path, monkeypatch):
+    """A managed overlay that replaces the profile's skills.disabled: Hermes' skill loader reads the list as loaded
+    (``tools/skills_tool.py:_is_skill_disabled``, ``load_config``), so a member loads Hermes' essential skill again,
+    which only that list stops. The check reads the list as written and as loaded, and reports it (red before:
+    the list as written covered every skill, the check passed)."""
+    _test_home(tmp_path, monkeypatch)
+    w = build_world(hermes, tmp_path, monkeypatch)
+    line = _essential_skill(w, hermes)
+    _apply_again(w, monkeypatch)
+    assert _check(w).ok
+    _managed(tmp_path, monkeypatch, config="skills:\n  disabled: [some-other-skill]\n")
+    _result, turn = _type_skill(w, monkeypatch, 402, f"/{ESSENTIAL} help")
+    assert line in turn, turn[:300]                                        # the gap: the skill reaches the turn
+    result = _check(w)
+    assert any(ESSENTIAL in p and "skills.disabled" in p and "as Hermes loads it" in p for p in result.problems), \
+        result.problems
+
+
+# Each value the plugin requires, replaced by an administrator's managed overlay (written over the prepared file).
+OVERLAID_REQUIRED = {
+    "platform_toolsets.discord": "platform_toolsets:\n  discord: [hermes-discord]\n",
+    "gateway.strict": "gateway:\n  strict: false\n",
+    "gateway.trust_recent_files": "gateway:\n  trust_recent_files: true\n",
+    "terminal.cwd": "terminal:\n  cwd: /\n",
+    "memory.memory_enabled": "memory:\n  memory_enabled: true\n",
+    "memory.user_profile_enabled": "memory:\n  user_profile_enabled: true\n",
+    "display.credits_notices": "display:\n  credits_notices: true\n",
+}
+
+
+@pytest.mark.parametrize("path", sorted(OVERLAID_REQUIRED))
+def test_a_managed_overlay_over_a_required_value_is_reported(hermes, tmp_path, monkeypatch, path):
+    """The same class as skills.disabled for every value the plugin requires: an overlay that replaces it is what a
+    routed turn gets, and the check reports the path (every required value is covered here)."""
+    from dsp.managed import allowed
+
+    assert set(OVERLAID_REQUIRED) == {allowed.dotted(p) for p in allowed.REQUIRED_VALUES}
+    _test_home(tmp_path, monkeypatch)
+    w = build_world(hermes, tmp_path, monkeypatch)
+    assert _check(w).ok
+    _managed(tmp_path, monkeypatch, config=OVERLAID_REQUIRED[path])
+    from hermes_yaml import safe_load
+
+    section, key = path.split(".")
+    assert _routed_config(w)[section][key] == safe_load(OVERLAID_REQUIRED[path])[section][key]     # what a turn gets
+    result = _check(w)
+    assert path in {f.path for f in result.findings if f.kind == "required"}, result.problems
+
+
 def test_a_reference_to_the_profiles_env_is_refused_where_its_value_would_reach_a_member(hermes, tmp_path,
                                                                                          monkeypatch):
     """Hermes expands ${VAR} from the profile's .env when it loads the file for a routed turn: a system prompt that

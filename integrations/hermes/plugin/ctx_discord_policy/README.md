@@ -92,7 +92,8 @@ adds keeps member profiles closed until it is classified. A profile passes only 
   enables), no plugin folder but this plugin's and those default platform plugins, besides Hermes' install records
   (`plugins/`: Hermes loads model-provider plugins from there whatever `plugins.enabled` says), the working
   directory exists and is empty but for its empty git repository, and every skill Hermes finds for the profile is
-  in `skills.disabled` (only that list stops Hermes' own skill `hermes-agent`);
+  in `skills.disabled`, in the file as written and as Hermes loads it (only that list stops Hermes' own skill
+  `hermes-agent`, and Hermes' loader reads it with the managed overlay laid over it);
 - **Hermes agrees**: where Hermes can be asked, its own resolver gives the profile's Discord turns nothing but the
   plugin's toolset; a resolver that cannot answer is a finding. A missing or unreadable `config.yaml` is one too.
 
