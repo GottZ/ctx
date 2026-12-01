@@ -857,3 +857,31 @@ def test_red_a_wide_good_copy_newer_than_the_prepared_file_is_what_hermes_serves
     finally:
         reset_hermes_home_override(token)
     assert "ctx_discord_policy" in prepared and served["platform_toolsets"]["discord"] == ["hermes-discord"]
+
+
+def test_without_the_plugin_an_answer_attaches_no_document_of_the_member_profiles_cache(hermes, tmp_path, monkeypatch):
+    """Without the plugin: with the plugin's gateway.strict: true and trust_recent_files: false, a ``MEDIA:`` line
+    the model writes on a member's request attaches neither another member's cached document nor one of the default
+    profile's (``gateway/platforms/base.py:validate_media_delivery_path``). With the plugin, a member's answer
+    loses its MEDIA lines as well (``dsp.turn.answer``)."""
+    import os
+
+    from gateway.media_policy import media_delivery_strict
+    from gateway.platforms.base import validate_media_delivery_path
+    from gateway.run import _profile_runtime_scope
+
+    _test_home(tmp_path, monkeypatch)
+    w = build_world(hermes, tmp_path, monkeypatch)
+    paths = []
+    for base in (w.root / "profiles" / "members", w.root):
+        docs = base / "cache" / "documents"
+        docs.mkdir(parents=True, exist_ok=True)
+        path = docs / "doc_0a1b2c_report.txt"
+        path.write_text(f"{STAGED_MARK}\n", encoding="utf-8")
+        os.utime(path, (time.time() - 86400, time.time() - 86400))         # not a recent file
+        paths.append(path)
+    event = event_for(w, message(w, w.d.member, w.d.channel, 397, "hello"))
+    with _profile_runtime_scope(w.runner._resolve_profile_home_for_source(event.source)):
+        assert media_delivery_strict() is True
+        assert validate_media_delivery_path(str(paths[0])) is None
+        assert validate_media_delivery_path(str(paths[1])) is None

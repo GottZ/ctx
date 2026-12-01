@@ -352,10 +352,16 @@ RULES += _rules(LOCKED, "secrets", "runs a secret manager's command on the host 
                 "agent/runtime_scope.py:120-127; agent/secret_sources/onepassword.py:115-120,187")
 
 # security
-RULES += _rules(ALLOWED, _under("security", "website_blocklist approval protected_instruction_files "
+RULES += _rules(ALLOWED, _under("security", "approval protected_instruction_files "
                                             "protected_instruction_extra_patterns acked_advisories "
                                             "allow_data_training_tiers_noninteractive"),
                 f"{_N}: only with a tool, or startup notices", "hermes_cli/config_defaults.py:1721-1730")
+# The blocklist itself narrows what @url: and the web tools fetch; its shared_files are read from host paths, and a
+# refusal names the matching rule and its file (tools/website_policy.py:120-135): not classified.
+RULES += [Rule(("security", "website_blocklist"), ALLOWED, f"{_N}: narrows what is fetched", "tools/website_policy.py",
+               exact=True)]
+RULES += _rules(ALLOWED, _under("security.website_blocklist", "enabled domains"), f"{_N}: narrows what is fetched",
+                "tools/website_policy.py:120-135")
 RULES += _rules(ALLOWED, "security.allow_lazy_installs",
                 f"{_N}: true is Hermes' default; it installs only packages Hermes names for a feature",
                 "pm/install.py:185-214")
@@ -524,6 +530,8 @@ UNCLASSIFIED_KNOWN: dict[str, str] = {
     "agent.reasoning_echo": "where Hermes reads it was not traced",
     "security.redact_secrets": "false stops redaction in the profile's own logs and state; answers to Discord "
                                "stay redacted",
+    "security.website_blocklist.shared_files": "rule files read from host paths; a refused fetch names the matching "
+                                               "rule and its file (tools/website_policy.py:120-135)",
     "plugins.auto_apply": "updates the code of the profile's plugins in the background",
     "plugins.auto_update_check_hours": "updates the code of the profile's plugins in the background",
     **{f"gateway.{name}": "process and adapter settings, read from the launch profile; not examined one by one"

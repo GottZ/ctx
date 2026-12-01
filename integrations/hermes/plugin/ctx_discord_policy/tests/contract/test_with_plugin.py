@@ -433,3 +433,26 @@ def test_the_hooks_command_reading_is_hermes_own(loaded, text):
     event = event_for(loaded, message(loaded, loaded.d.member, loaded.d.channel, 240, text))
     assert command(event) == (event.get_command() or None), text
     assert command(SimpleNamespace(text=event.text)) == (event.get_command() or None), (text, event.text)
+
+
+def test_hermes_admits_a_queued_turn_past_the_gateway_hook(loaded, monkeypatch):
+    """B9 as Hermes has it: a turn a slash command queued (``_fifo_only``, ``gateway/run_busy.py:_as_fifo_turn``)
+    returns from ``_hm_admit_event`` before ``pre_gateway_dispatch`` runs; a fresh message runs the hook. Why the
+    member profile's ``pre_llm_call`` is the line for what arrives that way."""
+    _store_activate(loaded)
+    calls = []
+    original = loaded.runner._hm_pre_gateway_dispatch_hook
+
+    async def spy(event, source):
+        calls.append(event.message_id)
+        return await original(event, source)
+
+    # plumbing (by hand): a spy on Hermes' own hook call, to see whether ingress makes it
+    monkeypatch.setattr(loaded.runner, "_hm_pre_gateway_dispatch_hook", spy)
+    fresh = event_for(loaded, message(loaded, loaded.d.member, loaded.d.channel, 250, "hello"))
+    queued = event_for(loaded, message(loaded, loaded.d.member, loaded.d.channel, 251, "@file:/etc/hostname"))
+    queued._fifo_only = True
+    assert asyncio.run(loaded.runner._hm_admit_event(queued)) is not None    # admitted, no hook
+    assert calls == []
+    asyncio.run(loaded.runner._hm_admit_event(fresh))
+    assert calls == [fresh.message_id]

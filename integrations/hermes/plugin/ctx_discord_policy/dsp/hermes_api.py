@@ -11,10 +11,10 @@ profile), ``agent.context_references`` (the ``@`` references Hermes would expand
 message), ``hermes_yaml:safe_load`` (skill bundles); ``psutil`` is a library Hermes depends on,
 not Hermes. Some names are not on that API, each imported read-only where it is used and explained there:
 ``hermes_cli.config_effective.load_user_config_effective`` and ``hermes_cli.tools_config._get_platform_tools``
-(:func:`effective_discord_toolsets`: what a member profile's turn really gets), ``hermes_cli.config_effective.
-_effective`` (:func:`effective_config`: the configuration as Hermes loads it), ``hermes_cli.managed_scope.
-load_managed_env`` (:func:`managed_env_values`), and ``gateway.profile_routing`` (:func:`route_capabilities`: which
-route fields Hermes knows).
+(:func:`effective_discord_toolsets`: what a member profile's turn really gets),
+``hermes_cli.config_effective._effective`` (:func:`effective_config`: the configuration as Hermes loads it),
+``hermes_cli.managed_scope.load_managed_env`` (:func:`managed_env_values`: the administrator's managed .env), and
+``gateway.profile_routing`` (:func:`route_capabilities`: which route fields Hermes knows).
 
 Nothing here assigns to a Hermes object, wraps a Hermes function or reads a private attribute of one.
 """

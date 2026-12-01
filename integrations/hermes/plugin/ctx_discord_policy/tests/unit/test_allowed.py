@@ -341,3 +341,15 @@ def test_the_reason_without_a_value():
     assert allowed.why("context.engine", LOCKED).startswith("context.engine is set to a value the check refuses")
     assert "is not on the list" in allowed.why("brand_new.key", UNCLASSIFIED)
     assert allowed.why("terminal.cwd", REQUIRED).startswith("terminal.cwd does not hold the value the plugin writes")
+
+
+def test_the_website_blocklist_is_allowed_but_its_host_files_are_not_classified():
+    assert classify("security.website_blocklist") == ALLOWED
+    assert classify("security.website_blocklist.domains") == ALLOWED
+    assert classify("security.website_blocklist.shared_files") == UNCLASSIFIED
+    assert allowed.is_known_unclassified("security.website_blocklist.shared_files")
+    cfg = base(security={"website_blocklist": {"enabled": True, "domains": ["x.invalid"], "shared_files": []}})
+    assert paths(findings(cfg, context=CTX)) == []
+    cfg = base(security={"website_blocklist": {"shared_files": ["/etc/blocklist.txt"]}})
+    assert paths(findings(cfg, context=CTX)) == [("security.website_blocklist.shared_files", UNCLASSIFIED)]
+    assert paths(findings(cfg, context=CTX, unlocked=["security.website_blocklist.shared_files"])) == []
