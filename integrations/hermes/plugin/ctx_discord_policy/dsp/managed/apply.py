@@ -26,7 +26,7 @@ from __future__ import annotations
 
 import contextlib
 import copy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -34,8 +34,8 @@ from .. import hermes_api
 from ..store.file import _file_lock
 from . import docpath
 from . import ledger as ledger_mod
-from .desired import (Desired, FileWish, default_wish, is_own_route, member_wish, members_route_name, owner_wish,
-                      routes)
+from .desired import (Desired, FileWish, Server, default_wish, is_own_route, member_wish, members_route_name,
+                      owner_wish, route_name, routes)
 from .liveness import GatewayStart, gateway_start, in_force
 from .reconcile import Change, own_routes, reconcile, verify
 from .restricted import ProfileCheck, bundled_platform_plugins, check as check_profile, check_config, home_problems
@@ -221,6 +221,7 @@ def apply(desired: Desired, *, root: Optional[Path] = None, dry_run: bool = Fals
         default_doc = hermes_api.read_config_raw(root)
         env = environment(root, start)
         outside = _outside_roles(default_doc, led, env)
+        desired, unrouted = _hold(desired, default_doc, outside)
 
         # 1. member and operator profiles, prepared in memory; members' profiles checked as prepared. A profile
         # that cannot be prepared (unreadable, or a value the plugin cannot write around) is not written; the
@@ -373,7 +374,7 @@ def apply(desired: Desired, *, root: Optional[Path] = None, dry_run: bool = Fals
             planned.append(("default", default_doc, default, changes))
             report.changes += changes
         report.admitted = sorted(admitted)
-        _name_allowlisted(report, desired, outside, admitted)
+        _name_allowlisted(report, desired, outside, admitted, unrouted)
         report.restart_needed = any(c.key in RESTART_KEYS for c in report.changes)
         if dry_run:
             return report
@@ -423,17 +424,57 @@ def apply(desired: Desired, *, root: Optional[Path] = None, dry_run: bool = Fals
     return report
 
 
-def _name_allowlisted(report: Report, desired: Desired, outside: dict[str, str], admitted: set[str]) -> None:
+def _hold(desired: Desired, default_doc: Any, outside: dict[str, str]) -> tuple[Desired, list[Server]]:
+    """Keep the routes of a server the plugin would no longer route (deactivated, or without a member profile)
+    while Hermes' allowlist holds its member role by an entry the plugin cannot take out: without its routes and
+    the catch-all route, that role's holders would run in the default profile after the next restart. Such a
+    server is kept as paused (its routes and the plugin's base, no admission) until the role is out.
+
+    Returns the desired configuration with those servers, and the servers it could not keep routed (no member
+    profile and no general member profile to route them to)."""
+    held = [s for s in desired.dormant if any(r in outside for r in s.member_roles)]
+    if not held:
+        return desired, []
+    general = desired.general_profile or next(
+        (str(e.get("profile")) for e in own_routes(default_doc) if e.get("name") == route_name("catch-all")
+         and e.get("profile")), None)
+    owners = set(desired.owner_profiles()) | {"default"}
+    promoted, unrouted = [], []
+    for server in held:
+        # a profile chosen for operators since is no member profile: then the general member profile
+        member = next((p for p in (server.member_profile, general) if p and p not in owners), None)
+        if not (member and general) or general in owners:
+            unrouted.append(server)
+            continue
+        promoted.append(replace(server, state="paused", member_profile=member))
+    members = {s.member_profile for s in list(desired.servers) + promoted} | {general}
+    promoted = [replace(s, owner_profile="default") if s.owner_profile in members else s for s in promoted]
+    return replace(desired, general_profile=general, servers=desired.servers + tuple(promoted)), unrouted
+
+
+def _name_allowlisted(report: Report, desired: Desired, outside: dict[str, str], admitted: set[str],
+                      unrouted: list[Server]) -> None:
     """Fill ``report.allowlisted`` and say, for a server the policy does not let in, that Hermes does."""
-    for server in desired.servers:
+    held = {s.guild_id for s in desired.dormant}
+    for server in list(desired.servers) + unrouted:
         if server.guild_id in admitted:
             continue
         hit = sorted(r for r in server.member_roles if r in outside)
         if not hit:
             continue
         report.allowlisted[server.guild_id] = hit
-        if server.state != "active":     # an active server's pending reason says it already
-            where = "; ".join(f"{r} in {outside[r]}" for r in hit)
+        where = "; ".join(f"{r} in {outside[r]}" for r in hit)
+        if server in unrouted:
+            report.problems.append(f"server {server.guild_id}: Hermes lets the holders of its member role in ({where}), "
+                                   "an entry the plugin did not write and cannot take out, and there is no member "
+                                   "profile to route them to: they run in the default profile. Remove it there by "
+                                   "hand now")
+        elif server.guild_id in held:
+            report.problems.append(f"server {server.guild_id} is not active in the policy, but Hermes lets the holders "
+                                   f"of its member role in ({where}): the plugin did not write that entry and cannot "
+                                   "take it out, so the server's routes stay and they run in its member profile. "
+                                   "Remove it there by hand, then apply again")
+        elif server.state != "active":     # an active server's pending reason says it already
             report.problems.append(f"server {server.guild_id} is {server.state}, but Hermes lets the holders of its "
                                    f"member role in all the same ({where}): the plugin did not write that entry and "
                                    "cannot take it out. Remove it there by hand, then apply again")
@@ -466,7 +507,9 @@ def release_profiles(*, root: Optional[Path] = None, start: Optional[GatewayStar
     with (configuration_lock(root) if not dry_run else contextlib.nullcontext()):
         work = ledger_mod.load(data_dir)
         if own_routes(hermes_api.read_config_raw(root)):
-            raise Refused(["the plugin still has routes in config.yaml; deactivate every server first"])
+            raise Refused(["the plugin still has routes in config.yaml; deactivate every server first (a "
+                           "server's routes also stay while Hermes' allowlist holds its member role by an entry the "
+                           "plugin did not write: `apply` names it; remove it by hand, then apply)"])
         removed = work.get("routes_removed_at")
         start = start if start is not None else gateway_start(root)
         if removed is not None or "routes_removed_at" in work:

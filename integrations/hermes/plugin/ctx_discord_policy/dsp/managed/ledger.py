@@ -44,8 +44,9 @@ def load(directory: Path) -> dict[str, Any]:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
-        raise LedgerError(f"{path} cannot be read ({exc}); nothing is changed until it is repaired or removed "
-                          "(removing it makes the plugin treat its earlier entries as foreign)") from exc
+        raise LedgerError(f"{path} cannot be read ({exc}); nothing is changed until it is restored (from a backup, "
+                          "or by repairing its JSON). Do not delete it: without it the plugin no longer owns what it "
+                          "wrote, and cannot take its member roles out of Hermes' allowlist") from exc
     if not isinstance(data, dict) or data.get("schema") != SCHEMA:
         raise LedgerError(f"{path} has an unknown format; nothing is changed")
     data.setdefault("files", {})

@@ -82,17 +82,19 @@ def plan_for(snapshot: Snapshot, bot_id: str, *, root: Optional[Path] = None,
     bot = (snapshot.data.get("bots") or {}).get(str(bot_id)) or {}
     general = bot.get(GENERAL_PROFILE_KEY)
     operators = tuple(sorted(config.operators(root or hermes_api.default_root())))
-    servers, skipped = [], {}
+    servers, skipped, dormant = [], {}, []
     for guild_id, guild in sorted((bot.get("guilds") or {}).items()):
         state = guild.get("state")
-        if state not in CONFIGURED:
-            continue
         profiles = guild.get("profiles") or {}
         members = profiles.get("members") or general
-        if not members:
-            skipped[guild_id] = "no member profile chosen (and no general member profile)"
-            continue
         role = (guild.get("admission") or {}).get("member_role")
+        if state not in CONFIGURED or not members:
+            if state in CONFIGURED:
+                skipped[guild_id] = "no member profile chosen (and no general member profile)"
+            if role:
+                dormant.append(Server(guild_id=guild_id, state=str(state or "unbound"), member_profile=members or "",
+                                      owner_profile=profiles.get("operators") or "default", member_roles=(role,)))
+            continue
         conversation = guild.get("conversation") or {}
         servers.append(Server(
             guild_id=guild_id, state=state, member_profile=members,
@@ -106,9 +108,10 @@ def plan_for(snapshot: Snapshot, bot_id: str, *, root: Optional[Path] = None,
         for server in servers:
             skipped[server.guild_id] = ("no general member profile for the catch-all route (hermes "
                                         "ctx-discord-policy general-profile <profile>)")
+        dormant += [server for server in servers if server.member_roles]
         servers = []
     return Plan(Desired(operators=operators, general_profile=general, servers=tuple(servers),
-                        caps=caps or capabilities.probe()), skipped)
+                        caps=caps or capabilities.probe(), dormant=tuple(dormant)), skipped)
 
 
 def reconcile(bot_id: str, *, root: Optional[Path] = None, dry_run: bool = False, **kwargs: Any) -> Report:
@@ -222,7 +225,9 @@ def pause(bot_id: str, guild_id: str, *, by: str, root: Optional[Path] = None,
 
 def deactivate(bot_id: str, guild_id: str, *, by: str, purge: bool = False, root: Optional[Path] = None,
                expected_rev: Optional[int] = None, via: str = "cli") -> Report:
-    """Members out, the server's routes and entries out (the last server takes the plugin's base with it)."""
+    """Members out, the server's routes and entries out (the last server takes the plugin's base with it). While
+    Hermes' allowlist holds the server's member role by an entry the plugin did not write (or no longer owns, its
+    ledger lost), the routes stay and the report names the role: it is taken out by hand, then applied."""
     s = store(root)
     with ops.origin(via):
         if purge:
@@ -272,7 +277,9 @@ def set_general_profile(bot_id: str, profile: Optional[str], *, by: str, root: O
 
 def uninstall(bot_id: str, *, by: str, root: Optional[Path] = None, dry_run: bool = False) -> Report:
     """Every server out (unbound), then the plugin's entries out of the default profile; the entries in
-    member and operator profiles go once no route of the plugin can be in force (:func:`release`)."""
+    member and operator profiles go once no route of the plugin can be in force (:func:`release`). A server whose
+    member role Hermes' allowlist holds by an entry the plugin cannot take out keeps its routes (see
+    :func:`deactivate`)."""
     s = store(root)
     if not dry_run:
         snapshot = s.read()
@@ -323,6 +330,16 @@ def server_state(guild_id: str, root: Optional[Path] = None) -> Optional[str]:
     if not states:
         return None
     return "active" if all(s == "active" for s in states) else next(s for s in states if s != "active")
+
+
+def member_roles(root: Optional[Path] = None) -> frozenset[str]:
+    """Every member role the store knows, of every server of every bot in any state (hot path: hooks)."""
+    snapshot = store(root).read()
+    if snapshot.state not in (OK, "missing"):
+        raise StoreError(f"the policy store is {snapshot.state}")
+    return frozenset(str(role) for bot in (snapshot.data.get("bots") or {}).values()
+                     for guild in (bot.get("guilds") or {}).values()
+                     for role in [(guild.get("admission") or {}).get("member_role")] if role)
 
 
 def member_profiles(root: Optional[Path] = None) -> frozenset[str]:

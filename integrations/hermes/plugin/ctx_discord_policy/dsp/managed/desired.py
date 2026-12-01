@@ -44,6 +44,9 @@ class Desired:
     general_profile: Optional[str]          # catch-all target; None = no base yet
     servers: tuple[Server, ...] = ()
     caps: Capabilities = field(default_factory=Capabilities)
+    # Servers the store knows that get no routes (deactivated, or without a member profile), with their member
+    # role: while Hermes' allowlist holds that role by an entry the plugin cannot take out, their routes stay.
+    dormant: tuple[Server, ...] = ()
 
     @property
     def configured(self) -> bool:

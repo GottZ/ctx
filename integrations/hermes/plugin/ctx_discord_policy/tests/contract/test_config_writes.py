@@ -125,3 +125,28 @@ def test_a_read_only_configuration_is_refused_with_the_systems_reason_and_nothin
     assert (members.read_bytes() if members.exists() else None) == members_before
     report = apply(_desired(), root=root, start=_start(True))
     assert report.admitted == []                     # the route was never in force: written only now
+
+
+def test_with_the_ledger_lost_a_member_role_in_the_allowlist_keeps_the_routes_hermes_loads(root):
+    """The ledger is lost after members were let in; the server is then deactivated. Its member role stays in
+    Hermes' allowlist (the plugin no longer owns that entry), so its routes, the catch-all route and multiplexing
+    stay too, read back through Hermes' own loader: the role's holders keep running in the member profile."""
+    from dataclasses import replace
+
+    from dsp import hermes_api
+    from dsp.managed.apply import apply
+    from dsp.managed.desired import Server
+    from dsp.managed.docpath import read_list
+
+    apply(_desired(), root=root, start=_start(False))
+    assert apply(_desired(), root=root, start=_start(True)).admitted == [GUILD]
+    (hermes_api.plugin_data_dir(root) / "managed.json").unlink()
+    gone = replace(_desired(state=None), dormant=(Server(GUILD, "unbound", "members", member_roles=(ROLE,)),))
+    report = apply(gone, root=root, start=_start(True))
+    assert any(ROLE in p and "by hand" in p for p in report.problems), report.problems
+    cfg = hermes_api.effective_gateway_config(root)
+    names = [r.name for r in cfg.profile_routes]
+    assert "ctx_discord_policy:catch-all" in names and f"ctx_discord_policy:server:{GUILD}:members" in names
+    assert cfg.multiplex_profiles is True
+    discord = next(pc for key, pc in cfg.platforms.items() if str(getattr(key, "value", key)) == "discord")
+    assert ROLE in read_list((getattr(discord, "extra", None) or {}).get("allowed_roles"))[0]

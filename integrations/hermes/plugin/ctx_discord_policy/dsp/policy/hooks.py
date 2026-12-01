@@ -44,22 +44,36 @@ CHECK_TTL = 10.0          # seconds a member profile's check result is reused by
 # ── what the policy manages ──────────────────────────────────────────────────────────────────────────
 
 def managing(root: Any) -> bool:
-    """Whether the plugin manages Hermes' configuration (a configured server, routes it wrote, or a server whose
-    admission Hermes' configuration may still hold). A policy store that cannot be read counts as managing when
-    the ledger says so: closed, not open."""
+    """Whether the plugin manages Hermes' configuration: a configured server; routes or member roles the ledger
+    says it wrote, or a server whose admission Hermes' configuration may still hold; or, read from the default
+    profile's ``config.yaml`` itself (a lost ledger), routes of the plugin or a member role the store knows in
+    Discord's allowlist. A policy store or ledger that cannot be read counts as managing: closed, not open."""
     try:
         if manage.configured_guilds(root):
             return True
     except Exception:
         logger.exception("ctx_discord_policy: reading the policy store failed")
     try:
-        from ..managed import ledger
         from .. import hermes_api
+        from ..managed import ledger
+        from ..managed.apply import allowlist_roles, owned_roles
+        from ..managed.docpath import read_list
+        from ..managed.reconcile import own_routes
 
         data = ledger.load(hermes_api.plugin_data_dir(root))
-        return bool(data.get("routes")) or bool(ledger.let_in(data))
+        if data.get("routes") or ledger.let_in(data) or owned_roles(data):
+            return True
+        document = hermes_api.read_yaml_cached(hermes_api.config_path(root)) or {}
+        if own_routes(document):
+            return True
+        known = manage.member_roles(root)
+        if not known:
+            return False
+        listed = allowlist_roles(document) | set(read_list(hermes_api.env_value(root, "DISCORD_ALLOWED_ROLES"))[0])
+        return bool(listed & known)
     except Exception:
-        logger.exception("ctx_discord_policy: reading the configuration ledger failed; treating it as managed")
+        logger.exception("ctx_discord_policy: reading the configuration ledger, the configuration or the policy "
+                         "store failed; treating it as managed")
         return True
 
 

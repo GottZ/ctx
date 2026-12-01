@@ -489,3 +489,67 @@ def test_a_member_role_already_in_the_allowlist_keeps_the_server_pending_and_is_
     assert ROLE not in roles(world) and paused.allowlisted == {}
     assert managed_view.pause_notice(paused, GUILD).startswith("⏸️ Paused. The member role left Hermes' allowlist")
     assert managed_view.members_line(paused, GUILD, "paused") == "not let in: the policy is paused here"
+
+
+def _own_routes(world) -> list:
+    return [r["name"] for r in world.read("default").get("profile_routes") or []
+            if str(r.get("name", "")).startswith("ctx_discord_policy:")]
+
+
+@pytest.mark.parametrize("action", ["deactivate", "uninstall"])
+def test_with_the_ledger_lost_the_routes_stay_while_a_member_role_the_store_knows_is_in_the_allowlist(world, action):
+    """The ledger is lost (deleted, or replaced by an empty one): the plugin no longer owns its member role's
+    entry and cannot take it out. Deactivating (or uninstalling) must then not take the routes out either, or the
+    role's holders would run in the default profile after the next restart. The routes and the base stay, the
+    report names the role, and once the role is out by hand the next run takes the routes out."""
+    from dsp.policy import hooks
+
+    admitted(world)
+    (hermes_api.plugin_data_dir(world.root) / "managed.json").unlink()
+    if action == "deactivate":
+        report = manage.deactivate(BOT, GUILD, by=OP, root=world.root)
+    else:
+        report = manage.uninstall(BOT, by=OP, root=world.root)
+    assert guild(world)["state"] == "unbound" and ROLE in roles(world)
+    own = _own_routes(world)
+    assert "ctx_discord_policy:catch-all" in own and f"ctx_discord_policy:server:{GUILD}:members" in own, own
+    assert world.read("default")["multiplex_profiles"] is True
+    assert any(ROLE in p and "by hand" in p for p in report.problems), report.problems
+    assert report.allowlisted == {GUILD: [ROLE]}
+    world.restart()
+    assert hooks.managing(world.root)
+    assert _gate(world)(event=_member_event())["action"] == "skip"
+
+    _role_by_hand(world, False)
+    manage.reconcile(BOT, root=world.root)
+    assert _own_routes(world) == [] and ROLE not in roles(world)
+
+
+def test_the_hooks_count_the_configuration_as_managed_while_it_holds_the_plugins_routes_or_a_known_member_role(
+        world):
+    """With the ledger lost and the server no longer configured in the store, Hermes' configuration itself says
+    the plugin manages it: its routes, or a member role the store knows in the allowlist."""
+    from dsp.policy import hooks
+    from dsp.store import ops
+
+    admitted(world)
+    (hermes_api.plugin_data_dir(world.root) / "managed.json").unlink()
+    ops.set_state(manage.store(world.root), BOT, GUILD, "unbound", by=OP)       # the store only
+    assert hooks.managing(world.root)                                          # the plugin's routes
+    cfg = world.read("default")
+    cfg["profile_routes"] = [r for r in cfg["profile_routes"] if not r["name"].startswith("ctx_discord_policy:")]
+    world.write("default", cfg)
+    assert hooks.managing(world.root)                                          # the member role
+    _role_by_hand(world, False)
+    assert not hooks.managing(world.root)
+
+
+def test_a_damaged_ledger_is_to_be_restored_not_removed(world):
+    from dsp.managed import ledger
+
+    admitted(world)
+    (hermes_api.plugin_data_dir(world.root) / "managed.json").write_text("{", encoding="utf-8")
+    with pytest.raises(ledger.LedgerError) as exc:
+        manage.reconcile(BOT, root=world.root)
+    text = str(exc.value)
+    assert "restore" in text and "or removed" not in text and "removing it" not in text
