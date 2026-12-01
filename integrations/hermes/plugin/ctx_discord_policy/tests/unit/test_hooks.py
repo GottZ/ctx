@@ -1,121 +1,315 @@
-"""S1: the policy hooks read only the shared anchor and fail closed."""
+"""The plugin's hooks: a second line next to Hermes' configuration (``dsp.policy.hooks``).
+
+Session identity comes from Hermes' session variables (stubbed here); the store and the ledger are real files
+in a temporary default home (``tests/fakes/managed_world.py``). The same hooks run on real Hermes in
+``tests/contract/test_with_plugin.py``.
+"""
 
 from __future__ import annotations
 
+import sys
+import types
+from types import SimpleNamespace
 
-def _route(anchor, lane, **kw):
-    routes = anchor.routes
-    fields = dict(bot_id="900", guild_id="100", channel_id="33", message_id="44", author_id="7", lane=lane)
-    fields.update(kw)
-    return routes.Route(**fields)
+import pytest
+from fakes.managed_world import World, member_profile_config
 
+from dsp import config, hermes_api, manage
+from dsp.instance import Instance
+from dsp.policy import hooks
+from dsp.store import ops
 
-def test_public_route_blocks_tools_operator_route_keeps_them(anchor):
-    hooks, runtime = anchor.hooks, anchor.RUNTIME
-    public = _route(anchor, "public")
-    token = runtime.route.set(public)
-    try:
-        assert hooks.on_pre_tool_call(tool_name="terminal", session_id="s", turn_id="t")["action"] == "block"
-        assert public.tool_started is False
-    finally:
-        runtime.route.reset(token)
-    operator = _route(anchor, "operator", message_id="45")
-    token = runtime.route.set(operator)
-    try:
-        assert hooks.on_pre_tool_call(tool_name="terminal", session_id="s", turn_id="t2") is None
-        assert operator.tool_started is True
-    finally:
-        runtime.route.reset(token)
+OP, MEMBER = "100000000000000001", "100000000000000002"
+GUILD, OTHER_GUILD, BOT = "200000000000000001", "200000000000000002", "300000000000000001"
+CHAN, MSG = "400000000000000001", "500000000000000001"
 
 
-def test_turn_binding_recovers_the_exact_route_without_the_contextvar(anchor):
-    hooks, runtime = anchor.hooks, anchor.RUNTIME
-    operator = _route(anchor, "operator", message_id="1")
-    public = _route(anchor, "public", message_id="2")
-    for route, turn in ((operator, "op-turn"), (public, "pub-turn")):
-        token = runtime.route.set(route)
-        try:
-            assert "context" in hooks.on_pre_llm_call(session_id="shared", turn_id=turn)
-        finally:
-            runtime.route.reset(token)
-    # ContextVar gone (worker without the copied context): the exact turn decides, not the latest actor.
-    assert hooks.on_pre_tool_call(tool_name="terminal", session_id="shared", turn_id="pub-turn")["action"] == "block"
-    assert hooks.on_pre_tool_call(tool_name="terminal", session_id="shared", turn_id="op-turn") is None
+@pytest.fixture
+def world(tmp_path, monkeypatch):
+    w = World(root=tmp_path / "root")
+    w.root.mkdir()
+    w.write("default", {"plugins": {"entries": {"ctx_discord_policy": {"settings": {"operators": [OP]}}}}})
+    w.make_profile("members", member_profile_config())
+    w.make_profile("owner", {"model": {"default": "m"}})
+    w.install(monkeypatch, hermes_api)
+    monkeypatch.setattr(config, "_reader", None)
+    hooks._CHECKS.clear()
+    env: dict[str, str] = {}
+    monkeypatch.setattr(hermes_api, "session_env", lambda name: env.get(name, ""))
+    w.env_session = env
+    tools = types.ModuleType("dsp.tools")
+    tools.HISTORY_TOOL = "policy_channel_history"
+    tools.allowed = lambda name, args: name == "policy_channel_history"
+    monkeypatch.setitem(sys.modules, "dsp.tools", tools)
+    facts = types.ModuleType("dsp.turn.facts")
+    facts.read = lambda root, message_id, wait=0.0: w.facts.get(message_id)
+    monkeypatch.setitem(sys.modules, "dsp.turn.facts", facts)
+    import dsp.turn as turn_pkg
+    monkeypatch.setattr(turn_pkg, "facts", facts, raising=False)
+    w.facts = {}
+    return w
 
 
-def test_public_session_without_exact_route_gets_no_tools(anchor):
-    hooks, runtime = anchor.hooks, anchor.RUNTIME
-    token = runtime.route.set(_route(anchor, "public"))
-    try:
-        hooks.on_pre_llm_call(session_id="pub-session", turn_id="t1")
-    finally:
-        runtime.route.reset(token)
-    # A later turn in the same session that arrives without a route (new ingress path, lost context).
-    assert hooks.on_pre_llm_call(session_id="pub-session", turn_id="t2") is None
-    assert hooks.on_pre_tool_call(tool_name="terminal", session_id="pub-session", turn_id="t2")["action"] == "block"
-    # An unrelated session without any policy history keeps stock behaviour.
-    assert hooks.on_pre_tool_call(tool_name="terminal", session_id="other", turn_id="t") is None
-    # Hermes fires on_session_end after EVERY turn: the marker must survive it, and finalize/reset too.
-    hooks.on_turn_end(session_id="pub-session", turn_id="t1")
-    assert hooks.on_pre_tool_call(tool_name="terminal", session_id="pub-session", turn_id="t3")["action"] == "block"
-    hooks.on_session_gone(session_id="pub-session")
-    assert hooks.on_pre_tool_call(tool_name="terminal", session_id="pub-session", turn_id="t4")["action"] == "block"
+def configure(world, state="active"):
+    store = manage.store(world.root)
+    ops.activate(store, BOT, GUILD, by="cli")
+    ops.set_profiles(store, BOT, GUILD, members="members", by="cli")
+    ops.set_general_profile(store, BOT, "members", by="cli")
+    if state == "active":
+        ops.finish(store, BOT, GUILD, by="cli")
 
 
-def test_turn_end_forgets_only_its_own_binding(anchor):
-    hooks, runtime = anchor.hooks, anchor.RUNTIME
-    for turn in ("t1", "t2"):
-        token = runtime.route.set(_route(anchor, "operator", message_id=turn))
-        try:
-            hooks.on_pre_llm_call(session_id="s", turn_id=turn)
-        finally:
-            runtime.route.reset(token)
-    hooks.on_turn_end(session_id="s", turn_id="t1")  # an interrupted turn ends after the next one started
-    assert hooks.current_route("s", "t1") is None
-    assert hooks.current_route("s", "t2") is not None
-    assert dict(hooks.HOOKS)["on_session_end"] is hooks.on_turn_end
+def instance(world, profile="default"):
+    home = world.root if profile == "default" else world.root / "profiles" / profile
+    return Instance(plugin_id="ctx_discord_policy", profile=profile, home=home, root=world.root)
 
 
-def test_armed_live_without_hermes_follows_the_armed_register(anchor, monkeypatch):
-    from fakes.ctx import FakeCtx
-
-    home = anchor.tmp / "live"
-    home.mkdir()
-    monkeypatch.setenv("HERMES_HOME", str(home))
-    key = anchor.mod("hermes").home_key(home)
-    assert not anchor.hooks.armed_live(key)
-    anchor.entry.register(FakeCtx("default"))
-    assert anchor.hooks.armed_live(key)  # no Hermes registry to consult in unit tests
-    monkeypatch.setattr(anchor.mod("hermes"), "hook_registered", lambda *a: False)
-    assert not anchor.hooks.armed_live(key)  # registry says the hook is not there: not armed
+def turn(world, actor, guild=GUILD, message=MSG, platform="discord"):
+    world.env_session.clear()
+    world.env_session.update({"HERMES_SESSION_PLATFORM": platform, "HERMES_SESSION_SCOPE_ID": guild,
+                              "HERMES_SESSION_CHAT_ID": CHAN, "HERMES_SESSION_MESSAGE_ID": message,
+                              "HERMES_SESSION_ACTOR_ID": actor})
 
 
-def test_session_id_alone_never_recovers_a_route(anchor):
-    hooks, runtime = anchor.hooks, anchor.RUNTIME
-    token = runtime.route.set(_route(anchor, "operator"))
-    try:
-        hooks.on_pre_llm_call(session_id="s", turn_id="")  # no turn id: nothing recoverable is stored
-    finally:
-        runtime.route.reset(token)
-    assert hooks.current_route("s", "") is None
+def event(user, profile=None, platform="discord", guild=None):
+    return SimpleNamespace(internal=False, source=SimpleNamespace(platform=SimpleNamespace(value=platform),
+                                                                  user_id=user, profile=profile, scope_id=guild,
+                                                                  guild_id=guild))
 
 
-def test_hook_exceptions_block(anchor, monkeypatch):
-    hooks, runtime = anchor.hooks, anchor.RUNTIME
+# ── pre_gateway_dispatch (the bot's profile) ─────────────────────────────────────────────────────────
 
-    def boom(*_a, **_k):
-        raise RuntimeError("catalog broke")
+def test_nothing_is_dropped_while_the_plugin_manages_nothing(world):
+    gate = hooks.make_pre_gateway_dispatch(instance(world))
+    assert gate(event=event(MEMBER, None)) is None
 
-    monkeypatch.setattr(anchor.mod("policy.lanes"), "public_tool_allowed", boom)
-    token = runtime.route.set(_route(anchor, "public"))
-    try:
-        result = hooks.on_pre_tool_call(tool_name="discord", session_id="s", turn_id="t")
-        assert result["action"] == "block" and "failed internally" in result["message"]
-    finally:
-        runtime.route.reset(token)
-    monkeypatch.setattr(anchor.mod("policy.lanes"), "capability_lane_text", boom)
-    token = runtime.route.set(_route(anchor, "public"))
-    try:
-        assert hooks.on_pre_llm_call(session_id="s", turn_id="t")["action"] == "block"
-    finally:
-        runtime.route.reset(token)
+
+def test_a_member_routed_to_the_default_profile_is_dropped(world):
+    configure(world)
+    gate = hooks.make_pre_gateway_dispatch(instance(world))
+    result = gate(event=event(MEMBER, None))
+    assert result and result["action"] == "skip"
+    assert gate(event=event(MEMBER, "owner"))["action"] == "skip"
+
+
+def test_a_member_routed_to_a_checked_member_profile_passes(world):
+    configure(world)
+    gate = hooks.make_pre_gateway_dispatch(instance(world))
+    assert gate(event=event(MEMBER, "members")) is None
+
+
+def test_an_operator_passes_wherever_routed(world):
+    configure(world)
+    gate = hooks.make_pre_gateway_dispatch(instance(world))
+    assert gate(event=event(OP, None)) is None and gate(event=event(OP, "owner")) is None
+
+
+def test_a_member_profile_that_fails_its_check_is_closed(world):
+    configure(world)
+    (world.root / "profiles" / "members" / "config.yaml").unlink()          # the gap: Hermes' default tools
+    gate = hooks.make_pre_gateway_dispatch(instance(world))
+    assert gate(event=event(MEMBER, "members"))["action"] == "skip"
+
+
+def test_a_profile_the_policy_does_not_name_is_closed(world):
+    configure(world)
+    world.make_profile("elsewhere", member_profile_config())
+    gate = hooks.make_pre_gateway_dispatch(instance(world))
+    assert gate(event=event(MEMBER, "elsewhere"))["action"] == "skip"
+
+
+def test_other_platforms_and_internal_events_pass(world):
+    configure(world)
+    gate = hooks.make_pre_gateway_dispatch(instance(world))
+    assert gate(event=event(MEMBER, None, platform="telegram")) is None
+    internal = event(MEMBER, None)
+    internal.internal = True
+    assert gate(event=internal) is None
+
+
+def test_a_failing_check_drops_the_message(world, monkeypatch):
+    configure(world)
+    monkeypatch.setattr(hooks, "member_profile_ok", lambda name, root: 1 / 0)
+    gate = hooks.make_pre_gateway_dispatch(instance(world))
+    assert gate(event=event(MEMBER, "members"))["action"] == "skip"
+
+
+def test_the_ledger_alone_keeps_the_gate_closed(world):
+    """A store that lost its servers (damaged, deleted) does not open the gate while the plugin's routes stay."""
+    from dsp.managed import ledger
+    data = ledger.empty()
+    data["routes"] = {"ctx_discord_policy:catch-all": {"written_at": 1.0}}
+    ledger.save(hermes_api.plugin_data_dir(world.root), data)
+    gate = hooks.make_pre_gateway_dispatch(instance(world))
+    assert gate(event=event(MEMBER, None))["action"] == "skip"
+
+
+@pytest.mark.parametrize("state", ["pending", "paused", "unbound", "purged"])
+def test_a_member_of_a_server_the_policy_does_not_let_in_is_dropped_even_into_the_member_profile(world, state):
+    """The second line behind a pause or deactivation whose configuration write failed: Hermes may still admit
+    and route the member; the store's state decides."""
+    configure(world)
+    store = manage.store(world.root)
+    ops.activate(store, BOT, OTHER_GUILD, by="cli")
+    ops.finish(store, BOT, OTHER_GUILD, by="cli")                      # a second server stays active
+    if state == "purged":
+        ops.purge_checked(store, BOT, GUILD, by="cli")
+    else:
+        ops.set_state(store, BOT, GUILD, state, by="cli")
+    gate = hooks.make_pre_gateway_dispatch(instance(world))
+    dropped = gate(event=event(MEMBER, "members", guild=GUILD))
+    assert dropped and dropped["action"] == "skip" and state in dropped["reason"]
+    assert gate(event=event(OP, None, guild=GUILD)) is None                 # operators pass
+    assert gate(event=event(MEMBER, "members", guild=OTHER_GUILD)) is None  # the active server is untouched
+
+
+def test_a_server_the_policy_never_knew_and_direct_messages_are_left_to_the_routes(world):
+    configure(world)
+    gate = hooks.make_pre_gateway_dispatch(instance(world))
+    assert gate(event=event(MEMBER, "members", guild="200000000000000099")) is None
+    assert gate(event=event(MEMBER, "members")) is None
+
+
+def test_an_unreadable_policy_store_drops_a_members_message_in_a_server(world):
+    configure(world)
+    from dsp.managed import ledger
+    data = ledger.empty()
+    data["routes"] = {"ctx_discord_policy:catch-all": {"written_at": 1.0}}
+    ledger.save(hermes_api.plugin_data_dir(world.root), data)
+    manage.store_path(world.root).write_text("{damaged", encoding="utf-8")
+    gate = hooks.make_pre_gateway_dispatch(instance(world))
+    assert gate(event=event(MEMBER, "members", guild=GUILD))["action"] == "skip"
+    assert gate(event=event(OP, None, guild=GUILD)) is None
+
+
+def test_a_deactivation_whose_write_failed_keeps_the_gate_closed(world):
+    """No configured server and no route in the ledger, but Hermes' configuration may still let members in
+    (the ledger's ``let_in``): the plugin still manages, and the server's members are dropped."""
+    from dsp.managed import ledger
+    configure(world)
+    ops.set_state(manage.store(world.root), BOT, GUILD, "unbound", by="cli")
+    data = ledger.empty()
+    data["let_in"] = [GUILD]
+    ledger.save(hermes_api.plugin_data_dir(world.root), data)
+    assert hooks.managing(world.root)
+    gate = hooks.make_pre_gateway_dispatch(instance(world))
+    assert gate(event=event(MEMBER, "members", guild=GUILD))["action"] == "skip"
+
+
+# ── pre_llm_call ─────────────────────────────────────────────────────────────────────────────────────
+
+def test_a_members_turn_in_an_operators_profile_is_ended(world):
+    configure(world)
+    turn(world, MEMBER)
+    result = hooks.make_pre_llm_call(instance(world))(platform="discord")
+    assert result == {"action": "block", "message": hooks.TURN_REFUSED}
+
+
+def test_a_turn_without_a_sender_is_not_ended(world):
+    configure(world)
+    turn(world, "")
+    result = hooks.make_pre_llm_call(instance(world))(platform="discord")
+    assert result is None or "context" in result
+
+
+def test_an_operator_turn_gets_the_operator_context(world):
+    configure(world)
+    turn(world, OP)
+    result = hooks.make_pre_llm_call(instance(world))(platform="discord")
+    assert "[Capability lane: operator]" in result["context"]
+
+
+def test_a_member_turn_in_the_member_profile_gets_the_member_context_and_its_quotes(world):
+    configure(world)
+    world.facts[MSG] = {"ambient": False, "quotes_member": "[Quoted] > hello", "quotes_operator": "secret"}
+    turn(world, MEMBER)
+    result = hooks.make_pre_llm_call(instance(world, "members"))(platform="discord")
+    assert "[Capability lane: member]" in result["context"] and "policy_channel_history" in result["context"]
+    assert result["context"].endswith("[Quoted] > hello") and "secret" not in result["context"]
+
+
+def test_an_unconfigured_server_gets_no_context(world):
+    configure(world)
+    turn(world, OP, guild=OTHER_GUILD)
+    assert hooks.make_pre_llm_call(instance(world))(platform="discord") is None
+
+
+# ── pre_tool_call ────────────────────────────────────────────────────────────────────────────────────
+
+def test_a_member_profile_runs_only_the_plugins_tools(world):
+    configure(world)
+    turn(world, MEMBER)
+    gate = hooks.make_pre_tool_call(instance(world, "members"))
+    assert gate(tool_name="policy_channel_history", args={}) is None
+    for tool in ("terminal", "read_file", "discord", "skill_manage", "memory"):
+        assert gate(tool_name=tool, args={})["action"] == "block"
+
+
+def test_an_operators_profile_runs_no_tool_for_a_member(world):
+    configure(world)
+    turn(world, MEMBER)
+    gate = hooks.make_pre_tool_call(instance(world))
+    assert gate(tool_name="terminal", args={})["action"] == "block"
+    turn(world, OP)
+    assert gate(tool_name="terminal", args={}) is None
+
+
+def test_tool_calls_outside_discord_are_left_alone(world):
+    configure(world)
+    turn(world, MEMBER, platform="cli")
+    assert hooks.make_pre_tool_call(instance(world))(tool_name="terminal", args={}) is None
+
+
+def test_a_failing_tool_check_blocks(world, monkeypatch):
+    configure(world)
+    turn(world, MEMBER)
+    monkeypatch.setattr(Instance, "is_member_profile", lambda self: 1 / 0)
+    assert hooks.make_pre_tool_call(instance(world))(tool_name="terminal", args={})["action"] == "block"
+
+
+# ── transform_llm_output ─────────────────────────────────────────────────────────────────────────────
+
+def test_a_members_answer_loses_paths_directives_and_pings(world):
+    configure(world)
+    turn(world, MEMBER)
+    out = hooks.make_transform_llm_output(instance(world, "members"))(
+        response_text="MEDIA:/srv/x.txt for @everyone", platform="discord")
+    assert out and "MEDIA:" not in out and "/srv" not in out and "@everyone" not in out
+
+
+def test_an_operators_answer_is_left_alone(world):
+    configure(world)
+    turn(world, OP)
+    assert hooks.make_transform_llm_output(instance(world))(response_text="MEDIA:/srv/x.txt",
+                                                            platform="discord") is None
+
+
+def test_registered_hook_names_match_the_manifest(world):
+    import yaml
+    from pathlib import Path
+
+    manifest = yaml.safe_load((Path(__file__).resolve().parents[2] / "plugin.yaml").read_text(encoding="utf-8"))
+    names = set(hooks.hook_names(instance(world)))
+    assert names == set(manifest["provides_hooks"])
+    assert set(hooks.hook_names(instance(world, "members"))) == names - {"pre_gateway_dispatch"}
+
+
+def test_member_profiles_hold_the_stream_and_operators_profiles_keep_it(world):
+    configure(world)
+    assert hooks.holds_stream(instance(world, "members")) is True
+    assert hooks.holds_stream(instance(world, "owner")) is False
+    assert hooks.holds_stream(instance(world)) is False
+    world.make_profile("prepared", member_profile_config())              # prepared, not yet named by the store
+    assert hooks.holds_stream(instance(world, "prepared")) is True
+
+
+def test_register_passes_hold_stream_for_the_answer_filter(world):
+    configure(world)
+    calls = []
+
+    class Ctx:
+        def register_hook(self, name, callback, **kwargs):
+            calls.append((name, kwargs))
+
+    hooks.register(Ctx(), instance(world, "members"))
+    assert ("transform_llm_output", {"hold_stream": True}) in calls

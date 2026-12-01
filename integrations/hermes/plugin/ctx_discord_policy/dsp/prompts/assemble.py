@@ -7,9 +7,10 @@ in a fixed order:
    else the shipped neutral template). Server administrators cannot change it.
 2. The capability lane — handed in as a finished section by the caller (generated from the code catalog,
    ``dsp/policy/lanes.py``); placed verbatim, never rendered or shortened here.
-3. ``[Conversation lane: ambient|direct|worklog]`` — the conversation template (the operator may replace
-   it), followed by rules that live in code and survive any replacement (``NO_REPLY`` for ambient turns,
-   honesty about media for all).
+3. ``[Conversation lane: ambient|direct]`` — the conversation template (the operator may replace it), followed
+   by rules that live in code and survive any replacement (honesty about media for all; ``NO_REPLY`` for ambient
+   turns only where Hermes lets an unaddressed message in a free-response channel end in silence — without that,
+   Hermes answers a silence marker with a notice, so the ``ambient_answer`` template asks for a short answer).
 4. The server guidance — written by the server's administrators, announced as data in a marked section,
    every line quoted with ``> `` so that no guidance line can stand at the start of a line and imitate a
    section header. In operator turns it is left out unless the operator switched it on for the guild
@@ -46,7 +47,7 @@ from .render import (
 )
 
 LANES: tuple[str, ...] = ("public", "operator")
-MODES: tuple[str, ...] = ("ambient", "direct", "worklog")
+MODES: tuple[str, ...] = ("ambient", "direct")
 
 SPILL_DEFAULT_MAX_CHARS = 10_000     # Hermes tools/hook_output_spill.py DEFAULT_MAX_CHARS
 SPILL_MARGIN = 500                   # DESIGN A9: budget = spill limit - 500
@@ -69,8 +70,8 @@ MEDIA_RULE = ("Never claim to have looked at an image, file or other attachment 
 SILENCE_RULE = "If you decide not to reply, output exactly NO_REPLY and nothing else."
 CONVERSATION_RULES: dict[str, tuple[str, ...]] = {
     "ambient": (SILENCE_RULE, MEDIA_RULE),
+    "ambient_answer": (MEDIA_RULE,),
     "direct": (MEDIA_RULE,),
-    "worklog": (MEDIA_RULE,),
 }
 
 # Turn facts used by ``check_guidance``: the longest values Discord names can render to.
@@ -227,13 +228,19 @@ def _fit(body: str, room: int) -> str:
     return _at_boundary(body, low) if low else ""
 
 
+def _conversation_template(mode: str, silence: bool) -> str:
+    """The template of a mode: an ambient turn that may not end in silence answers briefly instead."""
+    return "ambient_answer" if mode == "ambient" and not silence else mode
+
+
 def _fixed_text(settings: Mapping[str, Any], mode: str, capability: str, values: Mapping[str, str],
-                overrides: Mapping[str, str], unknown: list[str]) -> str:
+                overrides: Mapping[str, str], unknown: list[str], silence: bool = True) -> str:
+    template = _conversation_template(mode, silence)
     frame = render(_template("frame", overrides, settings), values)
-    conversation = render(_template(mode, overrides, settings), values)
+    conversation = render(_template(template, overrides, settings), values)
     _merge_unknown(unknown, frame.unknown)
     _merge_unknown(unknown, conversation.unknown)
-    conversation_body = "\n".join([conversation.text.strip(), *CONVERSATION_RULES[mode]])
+    conversation_body = "\n".join([conversation.text.strip(), *CONVERSATION_RULES[template]])
     return SEPARATOR.join([
         f"{FRAME_HEADER}\n{frame.text.strip()}",
         capability,
@@ -276,12 +283,14 @@ def assemble(
     channel_name: Any = "",
     channel_id: Any = "",
     bot_display_name: Any = "",
+    silence: bool = True,
 ) -> Assembled:
     """The context of one turn (``pre_llm_call``) and what happened to the server guidance on the way.
 
-    ``lane`` (``public``/``operator``) is decided by the caller from the Hermes configuration;
-    ``capability`` is the finished capability-lane section for that lane; ``budget`` is the maximum
-    length of the result (``budget_from_spill``), ``None`` for no limit.
+    ``lane`` (``public``/``operator``) is decided by the caller; ``capability`` is the finished capability-lane
+    section for that lane; ``budget`` is the maximum length of the result (``budget_from_spill``), ``None`` for no
+    limit; ``silence`` says whether an ambient turn may end in ``NO_REPLY`` (Hermes' capability, see the module
+    docstring).
     """
     _check_lane_mode(lane, mode)
     capability = _check_capability(capability)
@@ -293,7 +302,7 @@ def assemble(
     values = placeholder_values(settings, guild, server_name=server_name, channel_name=channel_name,
                                 channel_id=channel_id, bot_display_name=bot_display_name,
                                 use_guild_text=_guidance_applies(guild, lane))
-    fixed = _fixed_text(settings, mode, capability, values, overrides, unknown)
+    fixed = _fixed_text(settings, mode, capability, values, overrides, unknown, silence)
     over_budget = budget is not None and len(fixed) > budget
 
     raw = _prompts(guild).get("guild")
@@ -346,13 +355,15 @@ def check_guidance(
     *,
     budget: Optional[int],
     capabilities: Mapping[str, str],
+    silence: bool = True,
 ) -> GuidanceCheck:
     """Save-time check of a server guidance text for the editor (DESIGN §7.3, §7.5).
 
     Measures the text against the operator's cap and against the room the context budget leaves in the
     tightest lane and mode where the guidance would appear (public lanes always, operator lanes when
     switched on), assuming the longest names Discord can render. ``capabilities`` maps each lane to its
-    capability section as the runtime would generate it for this guild.
+    capability section as the runtime would generate it for this guild; ``silence`` is the same Hermes
+    capability :func:`assemble` takes, so an ambient turn is measured with the template it really gets.
     """
     budget = _check_budget(budget)
     settings = _mapping(settings)
@@ -371,7 +382,8 @@ def check_guidance(
     if budget is not None:
         overrides = _overrides(guild, [])
         overhead = len(SEPARATOR) + len(_guidance_section("", False))
-        room = max(0, min(budget - len(_fixed_text(settings, mode, caps[lane], values, overrides, [])) - overhead
+        room = max(0, min(budget - len(_fixed_text(settings, mode, caps[lane], values, overrides, [], silence))
+                          - overhead
                           for lane in lanes for mode in MODES))
 
     problems: list[str] = []
@@ -384,24 +396,7 @@ def check_guidance(
                          problems=tuple(problems), unknown_placeholders=rendered.unknown)
 
 
-def reaction_wakeup_text(
-    settings: Optional[Mapping[str, Any]],
-    guild: Optional[Mapping[str, Any]],
-    *,
-    server_name: Any = "",
-    channel_name: Any = "",
-    channel_id: Any = "",
-    bot_display_name: Any = "",
-) -> str:
-    """Text of the synthetic message a reaction wakeup sends to the agent (operator may replace it)."""
-    settings = _mapping(settings)
-    overrides = _overrides(guild, [])
-    values = placeholder_values(settings, guild, server_name=server_name, channel_name=channel_name,
-                                channel_id=channel_id, bot_display_name=bot_display_name)
-    return render(_template("reaction_wakeup", overrides, settings), values).text.strip()
-
-
 __all__ = [
     "Assembled", "GuidanceCheck", "LANES", "MODES", "PLACEHOLDERS", "assemble", "budget_from_spill",
-    "check_guidance", "reaction_wakeup_text",
+    "check_guidance",
 ]

@@ -2,6 +2,120 @@
 
 Changes of the plugin from 3.0.3 on. Earlier versions are described in the commit history of this directory.
 
+## 4.0.0
+
+Members are kept apart by Hermes' own configuration, in the routing pattern Hermes documents, instead of by
+replacing Hermes methods. The plugin writes that configuration when an operator acts and adds comfort through
+public hooks; the protection holds without it. See the README, "How it works" and "Without the plugin".
+
+### Added
+
+- A configuration manager (`/policy` → Activate…, Finish activation; `hermes ctx-discord-policy
+  activate|finish|apply|…`): routes by user id for the operators, a members' route per server and a catch-all
+  route into restricted member profiles, `multiplex_profiles`, admin lists for commands, `approvals.approvers: []`
+  in the operators' profiles, Discord's history backfill off, excluded channels, and, after a gateway restart,
+  the server's member role (`@everyone` or a role) and conversation channels. Only the plugin's own entries
+  change (a ledger records them), each write is atomic and read back, `plan` shows it first, `uninstall` and
+  `release` give it back; two operator actions at once write in the order they read the policy store.
+- A check of member profiles: Discord toolsets `[ctx_discord_policy, no_mcp]`, strict file delivery, no other
+  plugin, memory provider, context engine, extra media folder or Discord bot of their own, a readable
+  `config.yaml`, and Hermes' own resolver agreeing. Members are let in only to profiles that pass, and only
+  once the running gateway started after their route was written (or, when Hermes reports that it reloads
+  routes from `config.yaml`, a few seconds after the write), multiplexes and serves the profile.
+- Hooks: `pre_gateway_dispatch` drops a non-operator's message routed anywhere but a checked member profile,
+  and in a server the store holds as pending, paused or removed;
+  `pre_llm_call` adds the turn context and ends a non-operator's turn that reached an operators' profile;
+  `pre_tool_call` allows only the plugin's tool in member profiles and no tool for a non-operator's turn in an
+  operators' profile; `transform_llm_output` neutralises paths, `MEDIA:` directives and pings in members'
+  answers.
+- The tool `policy_channel_history` (toolset `ctx_discord_policy`): the recent messages of the channel for a
+  member's turn, where the member and everyone who sees the answer may read them.
+- `/policy`: the pages Member role and Profiles (the members', the operators' and the general member profile),
+  Finish activation, and on Status the entries in which Hermes' configuration differs from the policy, with
+  Apply configuration.
+- Capability probes for the Hermes changes the plugin waits on (README, "Waiting on Hermes").
+- `hermes ctx-discord-policy migrate [--members-profile <profile>] [--role <role id or everyone>] [--dry-run]`
+  takes over a 3.x installation and reports what goes.
+
+### Changed
+
+- Hermes 0.23.2 or newer (was 0.22.4): Discord's role allowlist follows `config.yaml` from there on.
+- Everyone else Hermes admits (other users on its allowlist, pairing, allowed bots) runs in the general member
+  profile, in every server and in direct messages, from the first Activate on (3.x left servers it was not
+  active in to Hermes' own behaviour).
+- Members' commands: Hermes refuses them because members are no admins (`/help` and `/whoami` still run).
+- Members' answers are filtered by `transform_llm_output` and sent once, after the filter, in member profiles;
+  attachments follow the member profile's `gateway.strict`.
+- A changed operator list reaches Hermes' routes and admin lists after `apply` and a gateway restart; `/policy`
+  reads it on every click.
+- Under `plugins.isolation: host` the protection holds (it is Hermes' configuration); `/policy` and the CLI are
+  not available there.
+- Linked messages in operator turns are opt-in (`/policy` → Operator turns, Message links in my turns; it was
+  Channel context and on by default).
+- The CLI: `bind` is `activate`, `unbind` is `deactivate`, the `routing` commands are `profiles`,
+  `general-profile` and `status`; `--bot` comes before the command; `import` needs `--guild` and leaves a
+  server's state, member role and profiles as they are.
+- `/policy`: Activate in this server → Activate…, Unbind… → Remove…, Member tools → Member lanes, Profile →
+  Profiles; on Channels, Reads along in → Conversation channels and Never responds in → Excluded channels.
+- The settings page edits the plugin's settings and each server's settings that stay inside the plugin; what
+  reaches Hermes' configuration (state, member role, profiles, channels, wake names) it shows read-only and leaves
+  out of an import. It reads the server directory the bot keeps and asks Discord's REST API or the plugin's
+  read-only RPC methods for live data.
+- The policy store has schema 2; `migrate` or the first write moves a 3.x store, after a copy of the file.
+
+### Removed
+
+- Every replacement of Hermes methods (Discord adapter, `GatewayRunner`, `TurnRunner`), the runtime anchor in
+  `sys.modules`, the hooks `on_session_end`, `on_session_reset` and `on_session_finalize`, and the protection
+  status built on them (interventions, `native`/`injected`/`wrapped`); every import of a private Hermes module but
+  three read-only ones (README, "Disclosure").
+- Members outside Hermes' allowlist (they come in through the server's member role now).
+- The worklog thread for the operators' tool work and cards, deleting the messages moved there from their
+  channel, and hidden processing reactions in conversation channels. The guidance placeholder
+  `{worklog_channel}` is no longer filled; `migrate` names guidance that uses it.
+- The progress display per server (the profile's own display settings apply).
+- The wake reaction (wake emoji) and wake greetings.
+- Wake names that wake the bot, until Hermes has `discord.mention_patterns` (#66836); they stay in the turn
+  context.
+- One shared session per conversation channel, until Hermes has `discord.shared_session_channels` (#151982).
+- Staying silent in a conversation channel, until Hermes lets unaddressed messages end in silence (#160365):
+  the bot answers every message there briefly.
+- Server models (each profile's own model applies; choose the members' and the operators' profile per server
+  instead).
+- The skill and knowledge lanes for members (they relied on filtering Hermes' own tools per call).
+- Switching a server's profile without a restart (until #155908 ask 2), and applying a route to the running
+  gateway.
+- History backfill for the operators' turns (off for the whole bot until #155908 ask 1).
+- Several bots: the plugin manages the default profile's bot.
+- The settings `bot_messages` (Hermes' `allow_bots` decides; bots it admits run in the general member profile)
+  and `locked_profiles` (members are routed only to profiles that pass the member-profile check).
+- Pausing, resuming, changing channels and changing wake names by server managers who are not operators
+  (changes to Hermes' configuration are for operators).
+- Direct messages about a server manager's pause, a worse protection status, a policy file that cannot be used
+  and a server model that cannot be used; activation requests and guidance changes remain.
+- In `/policy`: the pages Worklog, Progress and Models; on the profile page Take over, Apply again, Use
+  ‹profile›, Why not others? and Route as YAML.
+- On the settings page: the status page and its history, activating, pausing, resuming and unbinding a server,
+  the choice of profile and models, worklog, progress, wake emoji, greetings, the skill and knowledge lanes, and
+  the live data from the gateway's private client.
+- In the CLI: `routing list|set|clear|adopt`, `bind`, `unbind` and `status --json`.
+
+### Upgrading from 3.x
+
+Before the gateway restarts with 4.0: create a member profile and install the plugin there, then run
+
+```bash
+hermes ctx-discord-policy migrate --members-profile <profile> --role everyone --dry-run
+```
+
+It lists per server what goes and what changes (an active server becomes pending, its 3.x profile becomes the
+profile of the operators' turns there) and what would be written. Without `--dry-run` the store moves to schema
+2 (a copy of the 3.x file is kept), `--members-profile` becomes the general member profile, `--role` (`everyone`
+or a role id) the member role of every server of the bot, and, with a general member profile, 4.0's routes
+replace the 3.x route; without one the run removes the 3.x route and writes no route of 4.0. Then restart the
+gateway and run `hermes ctx-discord-policy finish <server id>` for each server (or `/policy` → Finish
+activation); until then its members get no turn. README, "Upgrading from 3.x".
+
 ## 3.0.3
 
 - **Allowlist changes stay in force.** The admission wrap (A5) puts a copy of the adapter's user allowlist

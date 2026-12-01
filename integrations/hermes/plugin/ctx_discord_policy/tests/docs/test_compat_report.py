@@ -71,114 +71,40 @@ def _junit(directory: Path, cases):
                                          encoding="utf-8")
 
 
-def _matrix(directory: Path, part: str, ref: str, outcomes: dict):
-    data = {"hermes_ref": ref, "hermes_sha": "a" * 40,
-            "interventions": {name: {"outcome": o, "klass": "K" if name.startswith("K") else "S", "reason": f"why {name}"}
-                              for name, o in outcomes.items()}}
-    (directory / f"status-matrix-e2e-{part}-{ref}.json").write_text(json.dumps(data), encoding="utf-8")
-
-
 def _findings(rep, category):
     return sorted((f["ref"], f["key"]) for f in rep["findings"] if f["category"] == category)
 
 
 def test_findings_are_sorted_into_security_comfort_and_infrastructure(report, tmp_path):
     good = tmp_path / "compat-main"
-    _junit(good, [("tests.contract.test_security_contract", "test_unarmed_closes", "passed"),
-                  ("tests.contract.test_end_to_end", "test_end_to_end_security", "passed")])
-    _matrix(good, "security", "main", {"A5": "wrapped", "A4": "fallback", "A9": "ok", "A9[b/g/public]": "fallback"})
-    _matrix(good, "comfort", "main", {"K1": "injected", "K2": "wrapped"})
+    _junit(good, [("tests.contract.test_without_plugin", "test_a_member_turn_runs_in_the_member_profile", "passed"),
+                  ("tests.contract.test_ui_contract", "test_factory_signature", "passed")])
+    (good / "contract-main.json").write_text(json.dumps({"hermes_sha": "a" * 40}), encoding="utf-8")
 
     bad = tmp_path / "compat-v0.23.1"
-    _junit(bad, [("tests.contract.test_security_contract", "test_tool_block_in_routed_profile", "failed"),
-                 ("tests.contract.test_two_homes", "test_unarmed", "skipped"),
-                 ("tests.contract.test_end_to_end", "test_end_to_end_comfort", "failed"),
-                 ("tests.contract.test_delivery_contract", "test_split[x]", "error"),
+    _junit(bad, [("tests.contract.test_without_plugin", "test_members_cannot_answer_the_operators_cards", "failed"),
+                 ("tests.contract.test_with_plugin", "test_gate", "skipped"),
+                 ("tests.contract.test_ui_contract", "test_components", "failed"),
+                 ("tests.contract.test_dashboard_api", "test_x[y]", "error"),
                  ("tests.contract.test_new_thing", "test_something", "failed")])
-    _matrix(bad, "security", "v0.23.1", {"A5": "off", "A4": "off", "A9": "ok"})
-    _matrix(bad, "comfort", "v0.23.1", {"A5": "wrapped", "K1": "fallback", "K6": "off"})  # degraded wins on merge
     (tmp_path / "compat-v0.23.0").mkdir()                                            # job died before pytest
 
     rep = report.summarize(tmp_path, ["main", "v0.23.1", "v0.23.0"])
     assert _findings(rep, "security") == sorted([
-        ("v0.23.1", "intervention:A4:off"), ("v0.23.1", "intervention:A5:off"),
         ("v0.23.1", "test:tests.contract.test_new_thing::test_something:failed"),
-        ("v0.23.1", "test:tests.contract.test_security_contract::test_tool_block_in_routed_profile:failed"),
-        ("v0.23.1", "test:tests.contract.test_two_homes::test_unarmed:skipped")])
+        ("v0.23.1", "test:tests.contract.test_with_plugin::test_gate:skipped"),
+        ("v0.23.1", "test:tests.contract.test_without_plugin::test_members_cannot_answer_the_operators_cards:failed")])
     assert _findings(rep, "comfort") == sorted([
-        ("v0.23.1", "intervention:K1:fallback"), ("v0.23.1", "intervention:K6:off"),
-        ("v0.23.1", "test:tests.contract.test_delivery_contract::test_split[x]:error"),
-        ("v0.23.1", "test:tests.contract.test_end_to_end::test_end_to_end_comfort:failed")])
+        ("v0.23.1", "test:tests.contract.test_dashboard_api::test_x[y]:error"),
+        ("v0.23.1", "test:tests.contract.test_ui_contract::test_components:failed")])
     assert _findings(rep, "infrastructure") == [("v0.23.0", "no-results")]
-    assert not any(f["ref"] == "main" for f in rep["findings"])  # A4 fallback (own case), A9[...] notice
+    assert not any(f["ref"] == "main" for f in rep["findings"])
+    assert rep["refs"]["main"]["hermes_sha"] == "a" * 40
     summary = report.render_summary(rep)
-    assert "`A9[b/g/public]`" in summary and "2/2 contract tests passed" in summary
+    assert "2/2 contract tests passed" in summary
 
     missing = report.summarize(tmp_path, [], "failure")
     assert _findings(missing, "infrastructure") == [("-", "refs")]  # a failed refs job is never "no drift"
-
-
-def test_p3_off_is_expected_only_on_a_release_without_plugin_rpc(report, tmp_path):
-    """P3 is off by design where Hermes has no plugin RPC (releases before v0.23.1): no drift on such a release.
-    On main, on a release from v0.23.1 on, without a readable measurement, or with another outcome it stays a
-    comfort finding, and other interventions of the same ref are not touched."""
-    cases = {  # ref: (P3 outcome, the ref's dashboard-rpc report: True/False = plugin RPC measured, else no answer)
-        "v0.23.0": ("off", False),
-        "v0.23.1": ("off", False),          # plugin RPC belongs to this release: gone here means removed
-        "v0.23.2": ("off", True),
-        "main": ("off", False),
-        "v0.22.7": ("off", None),           # no report (the measuring test did not get that far)
-        "v0.22.6": ("fallback", False),     # only "off" is the designed outcome
-        "v0.22.5": ("off", "unreadable"),
-        "v0.22.4": ("off", "no-key"),
-        "v0.22.3": ("off", "nested"),       # only the ref's own report file counts, not one further down
-        "v0.22.2": ("off", "list"),
-        "v0.22.1": ("off", "deep"),         # nesting past the parser's recursion limit reads as unreadable
-    }
-    for ref, (outcome, rpc) in cases.items():
-        directory = tmp_path / f"compat-{ref}"
-        _junit(directory, [("tests.contract.test_dashboard_sources_contract", "test_plugin_rpc_is_probed", "passed")])
-        interventions = {"P3": {"outcome": outcome, "klass": "K", "reason": "ctx.register_rpc missing"}}
-        if ref == "v0.23.0":
-            interventions.update({"K6": {"outcome": "off", "klass": "K", "reason": "x"},
-                                  "A5": {"outcome": "off", "klass": "S", "reason": "x"}})
-        matrix = {"hermes_ref": ref, "hermes_sha": "a" * 40, "interventions": interventions}
-        (directory / f"status-matrix-e2e-comfort-{ref}.json").write_text(json.dumps(matrix), encoding="utf-8")
-        measured = {"hermes_ref": ref, "hermes_sha": "a" * 40, "methods": [], "rpc": rpc}
-        if rpc == "no-key":
-            del measured["rpc"]
-        text = {"unreadable": "{not json", "list": "[false]", "deep": "[" * 200_000 + "]" * 200_000}.get(
-            rpc, json.dumps(measured))
-        if rpc == "nested":
-            measured["rpc"] = False
-            (directory / "extra").mkdir()
-            (directory / "extra" / f"dashboard-rpc-{ref}.json").write_text(json.dumps(measured), encoding="utf-8")
-        elif rpc is not None:
-            (directory / f"dashboard-rpc-{ref}.json").write_text(text, encoding="utf-8")
-
-    rep = report.summarize(tmp_path, list(cases))
-    assert _findings(rep, "comfort") == sorted([
-        ("v0.23.0", "intervention:K6:off"),
-        ("v0.23.1", "intervention:P3:off"), ("v0.23.2", "intervention:P3:off"), ("main", "intervention:P3:off"),
-        ("v0.22.7", "intervention:P3:off"), ("v0.22.6", "intervention:P3:fallback"),
-        ("v0.22.5", "intervention:P3:off"), ("v0.22.4", "intervention:P3:off"), ("v0.22.3", "intervention:P3:off"),
-        ("v0.22.2", "intervention:P3:off"), ("v0.22.1", "intervention:P3:off")])
-    assert _findings(rep, "security") == [("v0.23.0", "intervention:A5:off")]
-    assert _findings(rep, "infrastructure") == []
-    row = next(line for line in report.render_summary(rep).splitlines() if line.startswith("| `P3` |"))
-    assert row == "| `P3` | " + " | ".join(f"`{outcome}`" for outcome, _ in cases.values()) + " |"
-    # The measurement this expectation reads is the one the contract test writes.
-    source = (ROOT / "tests" / "contract" / "test_dashboard_sources_contract.py").read_text(encoding="utf-8")
-    assert 'report = {"rpc": present' in source and 'hermes.write_report("dashboard-rpc", report)' in source
-
-
-def test_a_degraded_outcome_wins_whatever_the_file_order(report, tmp_path):
-    for first, second in (("wrapped", "off"), ("off", "wrapped")):
-        directory = tmp_path / f"compat-{first}"
-        directory.mkdir()
-        _matrix(directory, "a", "main", {"A5": first})
-        _matrix(directory, "b", "main", {"A5": second})
-        assert report.read_matrices(directory)["A5"]["outcome"] == "off"
 
 
 def test_issue_is_written_only_when_the_findings_change(report):
@@ -211,8 +137,7 @@ def test_an_incomplete_run_never_closes_a_drift_issue(report, tmp_path):
     assert report.plan("infrastructure", [f for f in no_refs["findings"]], None, complete=False) == "create"
 
     good = tmp_path / "compat-main"
-    _junit(good, [("tests.contract.test_security_contract", "test_unarmed_closes", "passed")])
-    _matrix(good, "security", "main", {"A5": "wrapped"})
+    _junit(good, [("tests.contract.test_without_plugin", "test_the_plugin_is_not_loaded", "passed")])
     (tmp_path / "compat-v0.23.0").mkdir()                                  # that job died before pytest
     partial = report.summarize(tmp_path, ["main", "v0.23.0"])
     assert report.untested(partial) == ["v0.23.0"] and _findings(partial, "security") == []

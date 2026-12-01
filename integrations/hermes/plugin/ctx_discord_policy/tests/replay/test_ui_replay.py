@@ -1,14 +1,15 @@
-"""S8 L3: /policy, its persistent controls and the example panel, replayed through discord.py's real dispatch.
+"""/policy of 4.0, replayed through discord.py's real dispatch on a real ``commands.Bot``.
 
-Every test registers the real interface (``ui.commands.install``) on a real ``commands.Bot`` and feeds raw
-interaction payloads; it checks what each role sees, that every answer is ephemeral, the refusal texts,
-and that the policy store changes only when the action is allowed.
+Every test installs the real interface (``dsp.ui.commands.install``) and feeds raw interaction payloads; the
+configuration manager (``dsp.manage``) runs for real on a Hermes-shaped world (``fakes.managed_world``). The
+tests check what each role sees, that every answer is ephemeral, the refusal texts, and — the protection of
+4.0 — that nothing but an operator's click ever changes Hermes' configuration, that a control whose settings
+revision is stale changes nothing, and that every operator action goes through ``dsp.manage``.
 """
 
 from __future__ import annotations
 
 import json
-from typing import Any, Optional
 
 import pytest
 
@@ -17,159 +18,51 @@ discord = pytest.importorskip("discord")
 from tests.replay.harness import (  # noqa: E402
     ADMIN_ROLE_ID,
     ADMIN_USER_ID,
-    APP_ID,
     GUILD_ID,
     MEMBER_USER_ID,
     OTHER_GUILD_ID,
     ReplayHarness,
-    app_command_payload,
     interaction_payload,
     message_payload,
+)
+from tests.replay.uitools import (  # noqa: E402
+    ADMINISTRATOR,
+    BOT,
+    GUILD,
+    MANAGE,
+    MEMBER_ROLE,
+    OP_ID,
+    PLAIN,
+    activate_through_ui,
+    assert_all_ephemeral,
+    choose,
+    click,
+    command,
+    controls,
+    custom_id,
+    description,
+    embed,
+    field,
+    field_names,
+    forged,
+    harness,
+    kinds,
+    labels,
+    panel,
+    roles_resolved,
+    seed,
+    text,
 )
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.replay]
 
-OP_ID = 123456789012345678          # operator (only through the configuration)
-MANAGE = discord.Permissions(view_channel=True, send_messages=True, manage_guild=True)
-ADMINISTRATOR = discord.Permissions(administrator=True)
-PLAIN = discord.Permissions(view_channel=True, send_messages=True)
-BOT, GUILD, OTHER = str(APP_ID), str(GUILD_ID), str(OTHER_GUILD_ID)
-EPHEMERAL = 64
+OTHER = str(OTHER_GUILD_ID)
+OP2_ID = 123456789012345679
+ROUTE = "ctx_discord_policy:server:" + GUILD + ":members"
 
 
-# ── fixtures ─────────────────────────────────────────────────────────────────────────────────────────
-
-
-class UI:
-    def __init__(self, anchor, settings):
-        self.anchor = anchor
-        self.settings = settings
-        self.commands = anchor.mod("ui.commands")
-        self.items = anchor.mod("ui.items")
-        self.panels = anchor.mod("ui.panels")
-        self.ops = anchor.mod("store.ops")
-        self.store = anchor.mod("cli").store_for(anchor.home)
-        self.binding = None
-        self.dms: list = []
-        self.files: list = []
-
-    def install(self, client, **kwargs):
-        kwargs.setdefault("schedule", False)
-        self.binding = self.commands.install(client, None, bot_id=BOT, owner_home=self.anchor.home,
-                                             store=self.store, **kwargs)
-        return self.binding
-
-    def guild(self, gid=GUILD):
-        return self.store.read().guild(BOT, gid)
-
-    def state(self, gid=GUILD):
-        return self.store.read().guild_state(BOT, gid)
-
-    def raw(self) -> str:
-        return self.store.path.read_text() if self.store.path.exists() else ""
-
-
-@pytest.fixture
-def ui(anchor):
-    config = anchor.mod("config")
-    settings = {"operators": [str(OP_ID)]}
-    config.set_reader(lambda home, key, default: settings.get(key, default))
-    yield UI(anchor, settings)
-    config.set_reader(None)
-
-
-async def harness(ui: UI, **install) -> ReplayHarness:
-    h = ReplayHarness()
-    await h.start()
-    h.seed_guild(GUILD_ID, name="Example Guild",
-                 roles=[(ADMIN_ROLE_ID, "Operator", ADMINISTRATOR)])
-    ui.install(h.client, **install)
-
-    async def record(user_id, text, file=None):
-        ui.dms.append((user_id, text))
-        ui.files.append(file)
-
-    if ui.binding is not None:
-        ui.binding.notifier = record
-    return h
-
-
-# ── helpers ──────────────────────────────────────────────────────────────────────────────────────────
-
-
-def assert_all_ephemeral(sent) -> None:
-    """Every new message (type 4/5, followups) carries the ephemeral flag; updates (7) edit an ephemeral panel."""
-    for request in sent:
-        if request.callback_type in (4, 5):
-            assert request.data.get("flags", 0) & EPHEMERAL, request.payload
-        elif request.path == "/webhooks/{webhook_id}/{webhook_token}":
-            assert request.payload.get("flags", 0) & EPHEMERAL, request.payload
-
-
-def components(request) -> list:
-    return request.data.get("components") or []
-
-
-def controls(request) -> list:
-    out = []
-    for row in components(request):
-        for c in row.get("components", []):
-            out.append(c)
-    return out
-
-
-def labels(request) -> list:
-    return [c.get("label") for c in controls(request) if c.get("type") == 2]
-
-
-def custom_id(ui: UI, request, action: str, arg: Optional[str] = None) -> str:
-    for c in controls(request):
-        cid = c.get("custom_id", "")
-        ref = ui.items.parse(cid)
-        if ref.action == action and (arg is None or ref.arg == arg):
-            return cid
-    raise AssertionError(f"no control {action} in {labels(request)}")
-
-
-def embed(request) -> dict:
-    embeds = request.data.get("embeds") or []
-    return embeds[0] if embeds else {}
-
-
-def field_names(request) -> list:
-    return [f["name"] for f in embed(request).get("fields", [])]
-
-
-def panel_message(request) -> dict:
-    return message_payload(components(request), flags=EPHEMERAL)
-
-
-async def command(h, *, user, perms, page: Optional[str] = None, guild_id=GUILD_ID):
-    options = [{"name": "page", "type": 3, "value": page}] if page else None
-    return await h.replay(app_command_payload("policy", options=options, user_id=user, permissions=perms,
-                                              guild_id=guild_id, command_guild_id=GUILD_ID))
-
-
-async def click(h, message: dict, cid: str, *, user, perms, guild_id=GUILD_ID, values=None, roles=()):
-    data: dict[str, Any] = {"custom_id": cid, "component_type": 3 if values is not None else 2}
-    if values is not None:
-        data["values"] = values
-    return await h.replay(interaction_payload(3, data, message=message, user_id=user, permissions=perms,
-                                              guild_id=guild_id, roles=roles))
-
-
-def forged_message(cid: str, *, select: bool = False) -> dict:
-    """A message carrying one control with ``cid`` (what a modified client could send)."""
-    if select:
-        row = {"type": 1, "components": [{"type": 3, "custom_id": cid, "options": [
-            {"label": "x", "value": "rotate"}], "min_values": 1, "max_values": 1}]}
-    else:
-        row = {"type": 1, "components": [{"type": 2, "style": 1, "label": "x", "custom_id": cid}]}
-    return message_payload([row], flags=EPHEMERAL)
-
-
-def activate_directly(ui: UI, gid=GUILD) -> None:
-    ui.ops.bind(ui.store, BOT, gid, by="cli")
+def route_names(ui) -> set:
+    return {r.get("name") for r in ui.config().get("profile_routes") or []}
 
 
 # ── registration ─────────────────────────────────────────────────────────────────────────────────────
@@ -185,8 +78,26 @@ async def test_policy_is_a_guild_command_with_manage_server_default(ui):
         assert payload["contexts"] == [0]                                  # guild only
         page = payload["options"][0]
         assert page["name"] == "page" and not page["required"]
-        assert {c["value"] for c in page["choices"]} >= {"home", "status", "progress"}
-        assert ui.anchor.RUNTIME.status.get("K6").outcome.value == "ok"
+        assert [c["value"] for c in page["choices"]] == ["home", "status", "identity", "guidance", "channels",
+                                                         "role", "profile", "lanes", "operator_lane", "managers"]
+        assert ui.binding.caps.mode == "full"
+    finally:
+        await h.close()
+
+
+async def test_a_second_install_on_the_same_client_replaces_the_first(ui):
+    h = await harness(ui)
+    try:
+        first = ui.binding
+        listeners = {name: len(h.client.extra_events.get(name, [])) for name in ("on_ready", "on_guild_join",
+                                                                                  "on_guild_remove")}
+        second = ui.install(h.client)
+        assert second is not first and ui.items.binding_for(h.client) is second
+        assert {name: len(h.client.extra_events.get(name, [])) for name in listeners} == listeners
+        assert [c.name for c in h.tree.get_commands(guild=discord.Object(GUILD_ID))] == ["policy"]
+        assert len(h.state._view_store._dynamic_items) == 1
+        sent = await command(h, user=OP_ID, perms=PLAIN)                   # the new binding answers
+        assert kinds(sent) == [4] and h.task_errors == []
     finally:
         await h.close()
 
@@ -217,7 +128,6 @@ async def test_sync_is_guild_scoped_and_only_on_signature_change(ui, monkeypatch
         stored = json.loads(ui.binding.sync_path.read_text())
         assert stored[BOT][GUILD]["fingerprint"] == ui.binding.fingerprint(GUILD_ID)
 
-        # A changed signature (e.g. a new panel choice) syncs again; joining a server always syncs.
         ui.binding.command = ui.binding.command.__class__(
             name="policy", description="changed", callback=ui.binding.command.callback)
         assert await ui.binding.sync_guild(GUILD_ID) == "synced"
@@ -239,58 +149,77 @@ async def test_policy_unbound_per_role(ui):
     h = await harness(ui)
     try:
         op = await command(h, user=OP_ID, perms=PLAIN)
-        assert [r.callback_type for r in op] == [4]
-        assert embed(op[0])["title"] == "Server policy — Example Guild"
-        assert labels(op[0]) == ["Activate in this server", "Status"]
+        assert kinds(op) == [4]
+        assert embed(panel(op))["title"] == "Server policy — Example Guild"
+        assert labels(panel(op)) == ["Activate…", "Status"]
+        assert field(panel(op), "Members").startswith("not let in by this policy")
 
         manager = await command(h, user=ADMIN_USER_ID, perms=MANAGE)
-        assert labels(manager[0]) == ["Ask the operator to activate", "Status"]
-        assert "Only the bot's operator can activate" in embed(manager[0])["description"]
+        assert labels(panel(manager)) == ["Ask the operator to activate", "Status"]
+        assert "Only the bot's operator can activate" in description(panel(manager))
+        assert field_names(panel(manager)) == []                           # no host details for managers
 
         # Administrator plus a role called "Operator": still a manager, never an operator.
         admin = await command(h, user=ADMIN_USER_ID, perms=ADMINISTRATOR)
-        assert labels(admin[0]) == ["Ask the operator to activate", "Status"]
+        assert labels(panel(admin)) == ["Ask the operator to activate", "Status"]
 
         member = await command(h, user=MEMBER_USER_ID, perms=PLAIN)
-        assert [r.callback_type for r in member] == [4]
-        assert "Manage Server" in member[0].data["content"] and "Next step" in member[0].data["content"]
+        assert kinds(member) == [4]
+        assert "Manage Server" in text(member) and "Next step" in text(member)
         assert not member[0].data.get("components") and not member[0].data.get("embeds")
         assert_all_ephemeral(op + manager + admin + member)
-        assert ui.raw() == ""                                               # opening never writes
+        assert ui.raw() == "" and "profile_routes" not in ui.config()       # opening never writes
         assert h.task_errors == []
     finally:
         await h.close()
 
 
-async def test_policy_active_shows_locked_areas_only_to_the_operator(ui):
-    activate_directly(ui)
+async def test_a_panel_of_a_server_without_active_settings_opens_the_start_page(ui):
     h = await harness(ui)
     try:
-        op = (await command(h, user=OP_ID, perms=PLAIN))[0]
-        manager = (await command(h, user=ADMIN_USER_ID, perms=MANAGE))[0]
-        common = ["Identity", "Channels", "Guidance", "Progress", "Models"]  # S13 panel
-        locked = ["🔒 Worklog", "🔒 Member tools", "🔒 Operator turns", "🔒 Managers", "🔒 Profile"]  # S12 panel
-        assert labels(op) == common + locked + ["Status", "Pause", "Unbind…"]
-        assert labels(manager) == common + ["Status", "Pause"]
+        shown = panel(await command(h, user=OP_ID, perms=PLAIN, page="channels"))
+        assert embed(shown)["title"] == "Server policy — Example Guild" and labels(shown) == ["Activate…", "Status"]
+        assert field(shown, "Hermes' configuration") == "matches the policy"     # the dry run ran for it
+    finally:
+        await h.close()
+
+
+async def test_policy_active_shows_operator_areas_only_to_the_operator(ui):
+    ui.activate_directly()
+    h = await harness(ui)
+    try:
+        op = panel(await command(h, user=OP_ID, perms=PLAIN))
+        manager = panel(await command(h, user=ADMIN_USER_ID, perms=MANAGE))
+        common = ["Identity", "Guidance"]
+        locked = ["🔒 Channels", "🔒 Member role", "🔒 Profiles", "🔒 Member lanes", "🔒 Operator turns",
+                  "🔒 Managers"]
+        assert labels(op) == common + locked + ["Status", "Pause", "Remove…"]
+        assert labels(manager) == common + ["Status"]                       # no pause for managers in 4.0
         assert set(locked) <= set(field_names(op))
+        assert field(op, "Members") == "let in" and field(manager, "Members") == "let in"
+        assert field(op, "Member role") == f"<@&{MEMBER_ROLE}>"
+        assert "`members`" in field(op, "Profiles")
+        assert field(op, "Hermes' configuration") == "matches the policy"
         assert not [n for n in field_names(manager) if n.startswith("🔒")]
-        assert "Identity" in field_names(manager) and "Progress" in field_names(manager)
-        assert embed(op)["description"].startswith("**Active**")
-        assert_all_ephemeral([op, manager])
+        assert "Member role" not in field_names(manager) and "Hermes' configuration" not in field_names(manager)
+        assert description(op).startswith("**Active.**")
+        assert h.task_errors == []
     finally:
         await h.close()
 
 
 async def test_status_page_full_for_operator_summary_for_manager(ui):
-    activate_directly(ui)
+    ui.activate_directly()
     h = await harness(ui)
     try:
-        op = (await command(h, user=OP_ID, perms=PLAIN, page="status"))[0]
-        manager = (await command(h, user=ADMIN_USER_ID, perms=MANAGE, page="status"))[0]
-        assert "Interventions" in field_names(op) and "K6" in embed(op)["fields"][1]["value"]
-        assert "Interventions" not in field_names(manager) and "Protection" in field_names(manager)
-        assert labels(op) == labels(manager) == ["Back"]
-        assert_all_ephemeral([op, manager])
+        op = panel(await command(h, user=OP_ID, perms=PLAIN, page="status"))
+        manager = panel(await command(h, user=ADMIN_USER_ID, perms=MANAGE, page="status"))
+        assert {"Members", "Member role", "Profiles", "Member profile `members`", "Hermes' configuration",
+                "Operators", "This interface", "Policy file"} <= set(field_names(op))
+        assert field(op, "Member profile `members`") == "passes the member-profile check"
+        assert field_names(manager) == ["Policy in this server", "Members"]
+        assert "operator sees the details" in description(manager)
+        assert labels(op) == labels(manager) == ["Back"]                   # nothing differs: no Apply
     finally:
         await h.close()
 
@@ -301,91 +230,392 @@ async def test_operator_list_unreadable_is_shown_not_treated_as_empty(ui):
         def broken(home, key, default):
             raise RuntimeError("config.yaml could not be read")
 
-        ui.anchor.mod("config").set_reader(broken)
+        import dsp.config
+
+        dsp.config.set_reader(broken)
         sent = await command(h, user=OP_ID, perms=MANAGE)
-        assert labels(sent[0]) == ["Ask the operator to activate", "Status"]   # nobody is operator now
-        assert "operator list can't be read" in embed(sent[0])["description"]
-        request = await click(h, panel_message(sent[0]), custom_id(ui, sent[0], "request"), user=ADMIN_USER_ID,
-                              perms=MANAGE)
-        assert "can't be read" in request[-1].payload["content"] and ui.dms == []
+        assert labels(panel(sent)) == ["Ask the operator to activate", "Status"]   # nobody is operator now
+        assert "operator list can't be read" in description(panel(sent))
+        request = await click(h, panel(sent), custom_id(panel(sent), "request"), user=ADMIN_USER_ID, perms=MANAGE)
+        assert "can't be read" in text(request) and ui.dms == []
     finally:
         await h.close()
 
 
-# ── activation ───────────────────────────────────────────────────────────────────────────────────────
+# ── activation in two steps (operator, through dsp.manage) ──────────────────────────────────────────
 
 
-async def test_operator_activates_with_confirmation(ui):
+async def test_operator_activates_in_two_steps(ui):
     h = await harness(ui)
     try:
-        panel = (await command(h, user=OP_ID, perms=PLAIN))[0]
-        confirm = await click(h, panel_message(panel), custom_id(ui, panel, "activate"), user=OP_ID, perms=PLAIN)
-        assert [r.callback_type for r in confirm] == [7]
-        assert labels(confirm[0]) == ["Activate", "Cancel"]
-        assert ui.state() == "unbound"
-        done = await click(h, panel_message(confirm[0]), custom_id(ui, confirm[0], "activate_ok"), user=OP_ID,
-                           perms=PLAIN)
-        assert [r.callback_type for r in done] == [7]
-        assert embed(done[0])["description"].startswith("✅ Activated.")
+        home = panel(await command(h, user=OP_ID, perms=PLAIN))
+        role_page = panel(await click(h, home, custom_id(home, "act"), user=OP_ID, perms=PLAIN))
+        assert "member role" in embed(role_page)["title"]
+        assert labels(role_page) == ["@everyone", "Cancel"] and controls(role_page)[0]["type"] == 6
+        profiles = panel(await choose(h, role_page, custom_id(role_page, "act_role"), [MEMBER_ROLE], user=OP_ID,
+                                      perms=PLAIN, component_type=6, resolved=roles_resolved(MEMBER_ROLE)))
+        select = [c for c in controls(profiles) if c["type"] == 3][0]
+        assert [o["value"] for o in select["options"]] == ["fresh", "members", "wide"]   # never "default"
+        descriptions = {o["value"]: o.get("description", "") for o in select["options"]}
+        assert descriptions["members"] == "passes the member-profile check"
+        assert descriptions["fresh"].startswith("3 findings: platform_toolsets.discord")  # before preparing
+        assert descriptions["wide"].startswith("4 findings:")
+        assert "platform_toolsets.discord: [ctx_discord_policy, no_mcp]" in json.dumps(embed(profiles))
+        assert ui.raw() == ""                                                # choosing writes nothing
+
+        preview = panel(await choose(h, profiles, custom_id(profiles, "act_prof"), ["members"], user=OP_ID,
+                                     perms=PLAIN))
+        assert labels(preview) == ["Activate", "Change role…", "Change profile…", "Cancel"]
+        assert field(preview, "Member role") == f"<@&{MEMBER_ROLE}>"
+        assert "passes the member-profile check" in field(preview, "Member profile")
+        lines = field(preview, "Hermes' configuration that is written now")
+        assert ROUTE in lines and "allowed_roles" not in lines               # phase A: no member role yet
+        assert ui.raw() == "" and "profile_routes" not in ui.config()        # the preview writes nothing
+
+        done = await click(h, preview, custom_id(preview, "act_ok"), user=OP_ID, perms=PLAIN)
+        assert kinds(done) == [7]
+        after = panel(done)
+        assert description(after).startswith("✅ Hermes' configuration has the routes")
+        assert "restart the gateway" in description(after)
+        assert labels(after)[-2:] == ["Finish activation", "Remove…"]
         guild = ui.guild()
-        assert guild["state"] == "active" and guild["bound_by"] == str(OP_ID) and guild["rev"] == 1
+        assert guild["state"] == "pending" and guild["bound_by"] == str(OP_ID)
+        assert guild["admission"]["member_role"] == str(MEMBER_ROLE) and guild["profiles"]["members"] == "members"
+        assert ROUTE in route_names(ui) and ui.allowed_roles() == []
+        assert ui.config()["discord"]["group_allow_admin_from"] == [str(OP_ID)]
+
+        early = await click(h, after, custom_id(after, "fin"), user=OP_ID, perms=PLAIN)
+        assert description(panel(early)).startswith("⚠️ Members are not let in yet:")
+        assert "restart the gateway" in description(panel(early)) and ui.allowed_roles() == []
+
+        ui.world.restart()
+        finished = await click(h, panel(early), custom_id(panel(early), "fin"), user=OP_ID, perms=PLAIN)
+        assert description(panel(finished)).startswith(f"✅ Members with <@&{MEMBER_ROLE}> are let in.")
+        assert ui.state() == "active" and ui.allowed_roles() == [str(MEMBER_ROLE)]
+        assert "Finish activation" not in labels(panel(finished))
+        assert_all_ephemeral(done + early + finished)
         assert h.task_errors == []
     finally:
         await h.close()
 
 
-@pytest.mark.parametrize(("user", "perms", "text"), [
-    (ADMIN_USER_ID, MANAGE, "Only the bot's operator can activate"),
-    (ADMIN_USER_ID, ADMINISTRATOR, "Only the bot's operator can activate"),
-    (MEMBER_USER_ID, PLAIN, "Manage Server"),
-], ids=["manager", "administrator", "member"])
-async def test_only_the_operator_can_activate(ui, user, perms, text):
+async def test_activation_for_everyone_prepares_a_fresh_profile(ui):
     h = await harness(ui)
     try:
-        cid = ui.items.encode(GUILD, "activate_ok", "", 0)
-        sent = await click(h, forged_message(cid), cid, user=user, perms=perms, roles=[ADMIN_ROLE_ID])
-        assert [r.callback_type for r in sent] == [4]
-        assert text in sent[0].data["content"] and "Next step" in sent[0].data["content"]
+        after = await activate_through_ui(h, role="everyone", profile="fresh")
+        assert description(after).startswith("✅")
+        assert ui.guild()["admission"]["member_role"] == GUILD                # @everyone is the server's id
+        fresh = ui.config("fresh")
+        assert fresh["platform_toolsets"]["discord"] == ["ctx_discord_policy", "no_mcp"]
+        assert fresh["gateway"] == {"strict": True, "trust_recent_files": False}
+        ui.world.restart()
+        await click(h, after, custom_id(after, "fin"), user=OP_ID, perms=PLAIN)
+        assert ui.allowed_roles() == [GUILD]
+    finally:
+        await h.close()
+
+
+async def test_a_profile_that_stays_wide_is_refused_before_anything_is_written(ui):
+    h = await harness(ui)
+    try:
+        before = ui.snapshot()
+        home = panel(await command(h, user=OP_ID, perms=PLAIN))
+        page = panel(await click(h, home, custom_id(home, "act"), user=OP_ID, perms=PLAIN))
+        page = panel(await click(h, page, custom_id(page, "act_all"), user=OP_ID, perms=PLAIN))
+        preview = panel(await choose(h, page, custom_id(page, "act_prof"), ["wide"], user=OP_ID, perms=PLAIN))
+        assert "Activate" not in labels(preview)
+        assert "another_plugin" in field(preview, "Can't activate")
+        assert ui.snapshot() == before
+    finally:
+        await h.close()
+
+
+async def test_a_package_managed_hermes_is_refused_at_the_click_and_nothing_is_written(ui):
+    h = await harness(ui)
+    try:
+        home = panel(await command(h, user=OP_ID, perms=PLAIN))
+        page = panel(await click(h, home, custom_id(home, "act"), user=OP_ID, perms=PLAIN))
+        page = panel(await click(h, page, custom_id(page, "act_all"), user=OP_ID, perms=PLAIN))
+        preview = panel(await choose(h, page, custom_id(page, "act_prof"), ["members"], user=OP_ID, perms=PLAIN))
+        before = ui.snapshot()
+        ui.world.managed = "a package manager"                               # after the preview was shown
+        sent = await click(h, preview, custom_id(preview, "act_ok"), user=OP_ID, perms=PLAIN)
+        shown = panel(sent)
+        assert description(shown).startswith("⚠️ Nothing was changed: this Hermes is managed by a package manager")
+        assert ui.snapshot() == before and ui.state() == "unbound"
+        assert labels(shown) == ["Activate…", "Status"]                      # the page shows what holds now
+        assert h.task_errors == []
+    finally:
+        await h.close()
+
+
+async def test_a_failed_configuration_write_shows_the_state_that_holds_now(ui):
+    h = await harness(ui)
+    try:
+        ui.world.fail_write = {"default"}
+        after = await activate_through_ui(h)
+        assert description(after).startswith("⚠️ Not done: Hermes' configuration can't be read or written")
+        assert "what the policy file and Hermes' configuration hold now" in description(after)
+        assert "profile_routes" not in ui.config()                           # nothing of the plugin in it
+        assert ui.state() == "pending"                                       # the wish is recorded …
+        assert "Finish activation" in labels(after)                          # … and shown as such
+        assert "entries differ" in field(after, "Hermes' configuration") or \
+            "could not be checked" in field(after, "Hermes' configuration")
+        assert h.task_errors == []
+    finally:
+        await h.close()
+
+
+async def test_an_environment_override_keeps_members_out_with_the_reason(ui):
+    ui.world.env["DISCORD_ALLOWED_ROLES"] = "1"
+    h = await harness(ui)
+    try:
+        after = await activate_through_ui(h)
+        ui.world.restart()
+        finished = panel(await click(h, after, custom_id(after, "fin"), user=OP_ID, perms=PLAIN))
+        assert "DISCORD_ALLOWED_ROLES is set in the environment" in description(finished)
+        assert ui.allowed_roles() == []
+    finally:
+        await h.close()
+
+
+# ── protection: nothing but an operator's click changes Hermes' configuration ───────────────────────
+
+
+CONFIG_ACTIONS = [
+    ("act", ""), ("act_role", "0123456789"), ("act_all", "0123456789"), ("act_prof", "0123456789"),
+    ("act_pp", "0123456789.1"), ("act_chrole", "0123456789"), ("act_chprof", "0123456789"),
+    ("act_ok", "0123456789"), ("fin", ""), ("pause", ""), ("resume", ""), ("rm", ""), ("rm_ok", ""),
+    ("rm_purge", ""), ("cfg_apply", ""), ("ch_set", "ambient"), ("ch_set", "excluded"), ("rl_set", ""),
+    ("rl_all", ""), ("pf_pick", "m.0"), ("pf_pick", "g.0"), ("pf_set", "m"), ("pf_set", "o"), ("pf_set", "g"),
+]
+
+
+@pytest.mark.parametrize(("action", "arg"), CONFIG_ACTIONS, ids=[f"{a}-{b}" for a, b in CONFIG_ACTIONS])
+@pytest.mark.parametrize(("user", "perms", "roles", "refusal"), [
+    (ADMIN_USER_ID, MANAGE, (), "Only the bot's operator"),
+    (ADMIN_USER_ID, ADMINISTRATOR, (ADMIN_ROLE_ID,), "Only the bot's operator"),
+    (MEMBER_USER_ID, PLAIN, (), "Manage Server"),
+], ids=["manager", "administrator", "member"])
+async def test_no_configuration_action_for_anyone_but_an_operator(ui, action, arg, user, perms, roles, refusal):
+    ui.activate_directly()
+    h = await harness(ui)
+    try:
+        before = ui.snapshot()
+        cid = ui.items.encode(GUILD, action, arg, ui.guild()["rev"])          # the current revision
+        sent = await click(h, forged(cid), cid, user=user, perms=perms, roles=roles)
+        assert kinds(sent) == [4]
+        assert refusal in text(sent) and "Next step" in text(sent)
+        assert ui.snapshot() == before
         assert_all_ephemeral(sent)
-        assert ui.raw() == "" and ui.guild() is None
+    finally:
+        await h.close()
+
+
+async def test_an_operators_own_controls_replayed_by_a_manager_change_nothing(ui):
+    ui.activate_directly()
+    h = await harness(ui)
+    try:
+        home = panel(await command(h, user=OP_ID, perms=PLAIN))
+        rm = panel(await click(h, home, custom_id(home, "rm"), user=OP_ID, perms=PLAIN))
+        before = ui.snapshot()
+        for page, action in ((home, "pause"), (rm, "rm_ok"), (rm, "rm_purge")):
+            sent = await click(h, page, custom_id(page, action), user=ADMIN_USER_ID, perms=ADMINISTRATOR,
+                               roles=[ADMIN_ROLE_ID])
+            assert "Only the bot's operator" in text(sent)
+        assert ui.snapshot() == before and ui.state() == "active"
+    finally:
+        await h.close()
+
+
+async def test_an_activation_started_by_an_operator_is_not_completed_by_a_manager(ui):
+    h = await harness(ui)
+    try:
+        home = panel(await command(h, user=OP_ID, perms=PLAIN))
+        page = panel(await click(h, home, custom_id(home, "act"), user=OP_ID, perms=PLAIN))
+        page = panel(await click(h, page, custom_id(page, "act_all"), user=OP_ID, perms=PLAIN))
+        preview = panel(await choose(h, page, custom_id(page, "act_prof"), ["members"], user=OP_ID, perms=PLAIN))
+        before = ui.snapshot()
+        manager = await click(h, preview, custom_id(preview, "act_ok"), user=ADMIN_USER_ID, perms=MANAGE)
+        assert "Only the bot's operator can activate" in text(manager)
+        ui.settings["operators"] = [str(OP_ID), str(OP2_ID)]                 # another operator: not their draft
+        other = await click(h, preview, custom_id(preview, "act_ok"), user=OP2_ID, perms=PLAIN)
+        assert "started too long ago or by someone else" in description(panel(other))
+        assert ui.snapshot() == before
+    finally:
+        await h.close()
+
+
+async def test_a_changed_revision_is_refused_and_nothing_is_written(ui):
+    ui.activate_directly()
+    h = await harness(ui)
+    try:
+        home = panel(await command(h, user=OP_ID, perms=PLAIN))
+        ui.ops.update_fields(ui.store, BOT, GUILD, {"identity.bot_name": "Nova"}, by=str(ADMIN_USER_ID))
+        before = ui.snapshot()
+        for action in ("pause", "rm"):
+            sent = await click(h, home, custom_id(home, action), user=OP_ID, perms=PLAIN)
+            shown = panel(sent)
+            assert description(shown).startswith(f"⚠️ Not saved: <@{ADMIN_USER_ID}> changed this server's settings")
+            assert ui.items.parse(custom_id(shown, "pause")).rev == ui.guild()["rev"]   # the fresh panel works
+        assert ui.snapshot() == before and ui.state() == "active"
+    finally:
+        await h.close()
+
+
+async def test_an_old_control_cannot_be_used_twice(ui):
+    h = await harness(ui)
+    try:
+        home = panel(await command(h, user=OP_ID, perms=PLAIN))
+        page = panel(await click(h, home, custom_id(home, "act"), user=OP_ID, perms=PLAIN))
+        page = panel(await click(h, page, custom_id(page, "act_all"), user=OP_ID, perms=PLAIN))
+        preview = panel(await choose(h, page, custom_id(page, "act_prof"), ["members"], user=OP_ID, perms=PLAIN))
+        after = panel(await click(h, preview, custom_id(preview, "act_ok"), user=OP_ID, perms=PLAIN))
+        ui.world.restart()
+        await click(h, after, custom_id(after, "fin"), user=OP_ID, perms=PLAIN)
+        current = panel(await command(h, user=OP_ID, perms=PLAIN))
+        paused = panel(await click(h, current, custom_id(current, "pause"), user=OP_ID, perms=PLAIN))
+        assert ui.state() == "paused"
+        before = ui.snapshot()
+        for page_, action in ((preview, "act_ok"), (after, "fin"), (current, "pause")):
+            sent = await click(h, page_, custom_id(page_, action), user=OP_ID, perms=PLAIN)
+            assert description(panel(sent)).startswith("⚠️ Not saved:"), action
+        assert ui.snapshot() == before and ui.state() == "paused"
+        assert "Resume" in labels(paused)
+    finally:
+        await h.close()
+
+
+@pytest.mark.parametrize(("cid", "message"), [
+    (f"dsp:2:{GUILD}:zz_unknown::0", "not known to this version"),
+    (f"dsp:1:{GUILD}:pause::1", "outdated panel"),                           # a 3.x control
+    (f"dsp:1:{GUILD}:activate_ok::0", "outdated panel"),
+    (f"dsp:2:{GUILD}:pause:x:1:extra", "outdated panel"),
+    (f"dsp:2:{GUILD}:Pause::1", "outdated panel"),
+    ("dsp:2:../../etc:pause::1", "outdated panel"),
+    (f"dsp:2:{GUILD}:nav:nopage:0", "not known"),
+], ids=["unknown-action", "3x-pause", "3x-activate", "extra-field", "bad-action", "bad-guild", "unknown-page"])
+async def test_malformed_old_or_unknown_custom_ids_are_answered_and_change_nothing(ui, cid, message):
+    ui.activate_directly()
+    h = await harness(ui)
+    try:
+        before = ui.snapshot()
+        sent = await click(h, forged(cid), cid, user=OP_ID, perms=PLAIN)
+        assert kinds(sent) == [4] and message in text(sent)
+        assert_all_ephemeral(sent)
+        assert ui.snapshot() == before
+    finally:
+        await h.close()
+
+
+async def test_custom_id_of_another_server_changes_nothing(ui):
+    ui.activate_directly()
+    ui.activate_directly(OTHER)
+    h = await harness(ui)
+    try:
+        before = ui.snapshot()
+        for action in ("pause", "rm_ok", "rm_purge", "fin"):
+            cid = ui.items.encode(OTHER, action, "", ui.guild(OTHER)["rev"])
+            sent = await click(h, forged(cid), cid, user=OP_ID, perms=PLAIN)   # clicked in GUILD
+            assert "different server" in text(sent)
+        assert ui.snapshot() == before
     finally:
         await h.close()
 
 
 async def test_operator_removed_from_config_is_refused_on_the_next_click(ui):
     """Rights are checked on every interaction, not when the panel was opened."""
+    ui.activate_directly()
     h = await harness(ui)
     try:
-        panel = (await command(h, user=OP_ID, perms=PLAIN))[0]
-        confirm = await click(h, panel_message(panel), custom_id(ui, panel, "activate"), user=OP_ID, perms=PLAIN)
+        home = panel(await command(h, user=OP_ID, perms=PLAIN))
+        before = ui.snapshot()
         ui.settings["operators"] = []
-        sent = await click(h, panel_message(confirm[0]), custom_id(ui, confirm[0], "activate_ok"), user=OP_ID,
-                           perms=PLAIN)
-        assert [r.callback_type for r in sent] == [4]
-        assert "Manage Server" in sent[0].data["content"]
-        assert ui.guild() is None
+        sent = await click(h, home, custom_id(home, "pause"), user=OP_ID, perms=PLAIN)
+        assert kinds(sent) == [4] and "Manage Server" in text(sent)
+        assert ui.snapshot() == before
     finally:
         await h.close()
 
 
-# ── activation request ───────────────────────────────────────────────────────────────────────────────
+async def test_custom_ids_stay_within_discord_limits(ui):
+    longest = ui.items.encode("9" * 20, "a" * 16, "b" * 32, 10 ** 12 - 1)
+    assert len(longest) <= 100
+    ui.activate_directly()
+    h = await harness(ui)
+    try:
+        for user, perms in ((OP_ID, PLAIN), (ADMIN_USER_ID, MANAGE)):
+            for c in controls(panel(await command(h, user=user, perms=perms))):
+                assert len(c["custom_id"]) <= 100 and ui.items.parse(c["custom_id"]).guild == GUILD
+    finally:
+        await h.close()
+
+
+# ── pause, resume, remove (operator, through dsp.manage) ────────────────────────────────────────────
+
+
+async def test_operator_pauses_resumes_and_removes(ui):
+    ui.activate_directly()
+    h = await harness(ui)
+    try:
+        home = panel(await command(h, user=OP_ID, perms=PLAIN))
+        paused = panel(await click(h, home, custom_id(home, "pause"), user=OP_ID, perms=PLAIN))
+        assert description(paused).startswith("⏸️ Paused.")
+        assert ui.state() == "paused" and ui.allowed_roles() == [] and ROUTE in route_names(ui)
+        resumed = panel(await click(h, paused, custom_id(paused, "resume"), user=OP_ID, perms=PLAIN))
+        assert description(resumed).startswith(f"▶️ Resumed. ✅ Members with <@&{MEMBER_ROLE}> are let in.")
+        assert ui.state() == "active" and ui.allowed_roles() == [str(MEMBER_ROLE)]
+        confirm = panel(await click(h, resumed, custom_id(resumed, "rm"), user=OP_ID, perms=PLAIN))
+        assert labels(confirm) == ["Remove", "Remove and delete settings", "Cancel"]
+        removed = panel(await click(h, confirm, custom_id(confirm, "rm_ok"), user=OP_ID, perms=PLAIN))
+        assert description(removed).startswith("Removed. The settings are kept")
+        assert ui.state() == "unbound" and ui.guild() is not None
+        assert ui.allowed_roles() == [] and not route_names(ui) & {ROUTE}
+        assert labels(removed) == ["Activate…", "Delete settings…", "Status"]
+        confirm = panel(await click(h, removed, custom_id(removed, "rm"), user=OP_ID, perms=PLAIN))
+        assert labels(confirm) == ["Delete settings", "Cancel"]
+        deleted = panel(await click(h, confirm, custom_id(confirm, "rm_purge"), user=OP_ID, perms=PLAIN))
+        assert description(deleted).startswith("Removed and settings deleted.") and ui.guild() is None
+        assert h.task_errors == []
+    finally:
+        await h.close()
+
+
+async def test_status_offers_to_apply_what_differs(ui):
+    ui.activate_directly()
+    ui.settings["operators"] = [str(OP_ID), str(OP2_ID)]                     # a second operator, not yet written
+    h = await harness(ui)
+    try:
+        status = panel(await command(h, user=OP_ID, perms=PLAIN, page="status"))
+        assert "entries differ" in field(status, "Hermes' configuration")
+        assert str(OP2_ID) in field(status, "Entries that differ")
+        assert labels(status) == ["Apply configuration", "Back"]
+        manager = panel(await command(h, user=ADMIN_USER_ID, perms=MANAGE, page="status"))
+        assert labels(manager) == ["Back"]
+        done = panel(await click(h, status, custom_id(status, "cfg_apply"), user=OP_ID, perms=PLAIN))
+        assert description(done).startswith("✅ Hermes' configuration written")
+        assert str(OP2_ID) in ui.config()["discord"]["allow_admin_from"]
+        assert labels(done) == ["Back"]
+    finally:
+        await h.close()
+
+
+# ── activation requests (server managers) ────────────────────────────────────────────────────────────
 
 
 async def test_manager_asks_the_operator_throttled(ui):
     h = await harness(ui)
     try:
-        panel = (await command(h, user=ADMIN_USER_ID, perms=MANAGE))[0]
-        cid = custom_id(ui, panel, "request")
-        first = await click(h, panel_message(panel), cid, user=ADMIN_USER_ID, perms=MANAGE)
-        assert first[0].callback_type == 5 and first[0].data["flags"] & EPHEMERAL      # deferred, thinking
-        assert first[-1].payload["content"].startswith("✅ Request sent")
+        home = panel(await command(h, user=ADMIN_USER_ID, perms=MANAGE))
+        cid = custom_id(home, "request")
+        first = await click(h, home, cid, user=ADMIN_USER_ID, perms=MANAGE)
+        assert first[0].callback_type == 5 and first[0].data["flags"] & 64           # deferred, thinking
+        assert text(first).startswith("✅ Request sent")
         assert ui.dms == [(str(OP_ID), ui.dms[0][1])]
         assert f"<@{ADMIN_USER_ID}>" in ui.dms[0][1] and "Example Guild" in ui.dms[0][1]
-        assert f"(id {GUILD})" in ui.dms[0][1]
-        assert f"hermes ctx-discord-policy bind {GUILD} --bot {BOT}" in ui.dms[0][1]   # reachable without /policy
-        second = await click(h, panel_message(panel), cid, user=ADMIN_USER_ID, perms=MANAGE)
-        assert "already asked" in second[-1].payload["content"]
-        assert len(ui.dms) == 1
+        assert f"(id {GUILD})" in ui.dms[0][1] and "hermes ctx-discord-policy activate" in ui.dms[0][1]
+        second = await click(h, home, cid, user=ADMIN_USER_ID, perms=MANAGE)
+        assert "already asked" in text(second) and len(ui.dms) == 1
         assert_all_ephemeral(first + second)
         assert ui.raw() == ""                                               # no policy change
     finally:
@@ -396,12 +626,11 @@ async def test_request_through_discord_dm_failure_releases_the_slot(ui):
     h = await harness(ui)
     try:
         ui.binding.notifier = None                                          # the real direct-message path
-        panel = (await command(h, user=ADMIN_USER_ID, perms=MANAGE))[0]
-        sent = await click(h, panel_message(panel), custom_id(ui, panel, "request"), user=ADMIN_USER_ID,
-                           perms=MANAGE)
+        home = panel(await command(h, user=ADMIN_USER_ID, perms=MANAGE))
+        sent = await click(h, home, custom_id(home, "request"), user=ADMIN_USER_ID, perms=MANAGE)
         attempts = [r for r in sent if r.transport == "http"]
         assert attempts and attempts[0].path == "/users/{user_id}" and str(OP_ID) in attempts[0].url
-        assert "could not be delivered" in sent[-1].payload["content"]
+        assert "could not be delivered" in text(sent)
         assert ui.binding.requests.claim(BOT, GUILD)[0]                     # slot was released
     finally:
         await h.close()
@@ -411,450 +640,86 @@ async def test_request_refused_for_operator_and_member_and_without_operators(ui)
     h = await harness(ui)
     try:
         cid = ui.items.encode(GUILD, "request", "", 0)
-        op = await click(h, forged_message(cid), cid, user=OP_ID, perms=PLAIN)
-        assert "activate the policy directly" in op[0].data["content"]
-        member = await click(h, forged_message(cid), cid, user=MEMBER_USER_ID, perms=PLAIN)
-        assert "Manage Server" in member[0].data["content"]
+        op = await click(h, forged(cid), cid, user=OP_ID, perms=PLAIN)
+        assert "activate the policy directly" in text(op)
+        member = await click(h, forged(cid), cid, user=MEMBER_USER_ID, perms=PLAIN)
+        assert "Manage Server" in text(member)
         ui.settings["operators"] = []
-        none = await click(h, forged_message(cid), cid, user=ADMIN_USER_ID, perms=MANAGE)
-        assert "no operator yet" in none[-1].payload["content"]
+        none = await click(h, forged(cid), cid, user=ADMIN_USER_ID, perms=MANAGE)
+        assert "no operator yet" in text(none)
         ui.settings.update(operators=[str(OP_ID)], notify_operators=False)
-        off = await click(h, forged_message(cid), cid, user=ADMIN_USER_ID, perms=MANAGE)
-        assert "does not take activation requests" in off[-1].payload["content"]
+        off = await click(h, forged(cid), cid, user=ADMIN_USER_ID, perms=MANAGE)
+        assert "does not take activation requests" in text(off)
         assert ui.dms == []
         assert_all_ephemeral(op + member + none + off)
     finally:
         await h.close()
 
 
-# ── pause / resume / unbind ──────────────────────────────────────────────────────────────────────────
-
-
-async def test_manager_pauses_and_resumes(ui):
-    activate_directly(ui)
-    h = await harness(ui)
-    try:
-        panel = (await command(h, user=ADMIN_USER_ID, perms=MANAGE))[0]
-        paused = await click(h, panel_message(panel), custom_id(ui, panel, "pause"), user=ADMIN_USER_ID,
-                             perms=MANAGE)
-        assert [r.callback_type for r in paused] == [7]
-        assert ui.state() == "paused" and ui.guild()["updated_by"] == str(ADMIN_USER_ID)
-        assert "Resume" in labels(paused[0]) and "Pause" not in labels(paused[0])
-        resumed = await click(h, panel_message(paused[0]), custom_id(ui, paused[0], "resume"),
-                              user=ADMIN_USER_ID, perms=MANAGE)
-        assert ui.state() == "active"
-        assert embed(resumed[0])["description"].startswith("▶️ Resumed.")
-        assert h.task_errors == []
-    finally:
-        await h.close()
-
-
-async def test_member_cannot_pause_and_manager_cannot_resume_an_unbound_server(ui):
-    activate_directly(ui)
-    h = await harness(ui)
-    try:
-        before = ui.raw()
-        cid = ui.items.encode(GUILD, "pause", "", 1)
-        sent = await click(h, forged_message(cid), cid, user=MEMBER_USER_ID, perms=PLAIN)
-        assert "Manage Server" in sent[0].data["content"] and ui.raw() == before
-        ui.ops.set_state(ui.store, BOT, GUILD, "unbound", by="cli")
-        before = ui.raw()
-        cid = ui.items.encode(GUILD, "resume", "", 2)
-        sent = await click(h, forged_message(cid), cid, user=ADMIN_USER_ID, perms=MANAGE)
-        assert ui.state() == "unbound" and ui.raw() == before
-        assert_all_ephemeral(sent)
-    finally:
-        await h.close()
-
-
-async def test_operator_unbinds_or_deletes_with_confirmation(ui):
-    activate_directly(ui)
-    h = await harness(ui)
-    try:
-        panel = (await command(h, user=OP_ID, perms=PLAIN))[0]
-        confirm = await click(h, panel_message(panel), custom_id(ui, panel, "unbind"), user=OP_ID, perms=PLAIN)
-        assert labels(confirm[0]) == ["Unbind", "Unbind and delete settings", "Cancel"]
-        assert ui.state() == "active"
-        await click(h, panel_message(confirm[0]), custom_id(ui, confirm[0], "unbind_ok"), user=OP_ID, perms=PLAIN)
-        assert ui.state() == "unbound" and ui.guild() is not None
-
-        panel = (await command(h, user=OP_ID, perms=PLAIN))[0]
-        assert labels(panel) == ["Activate in this server", "Status"]
-        ui.ops.bind(ui.store, BOT, GUILD, by="cli")
-        panel = (await command(h, user=OP_ID, perms=PLAIN))[0]
-        confirm = await click(h, panel_message(panel), custom_id(ui, panel, "unbind"), user=OP_ID, perms=PLAIN)
-        done = await click(h, panel_message(confirm[0]), custom_id(ui, confirm[0], "purge_ok"), user=OP_ID,
-                           perms=PLAIN)
-        assert ui.guild() is None
-        assert "settings deleted" in embed(done[0])["description"]
-    finally:
-        await h.close()
-
-
-@pytest.mark.parametrize("action", ["unbind_ok", "purge_ok", "unbind"])
-async def test_manager_cannot_unbind(ui, action):
-    activate_directly(ui)
-    h = await harness(ui)
-    try:
-        before = ui.raw()
-        cid = ui.items.encode(GUILD, action, "", 1)
-        sent = await click(h, forged_message(cid), cid, user=ADMIN_USER_ID, perms=ADMINISTRATOR,
-                           roles=[ADMIN_ROLE_ID])
-        assert [r.callback_type for r in sent] == [4]
-        assert "Only the bot's operator" in sent[0].data["content"]
-        assert ui.raw() == before and ui.state() == "active"
-    finally:
-        await h.close()
-
-
-# ── manipulated custom ids ───────────────────────────────────────────────────────────────────────────
-
-
-async def test_custom_id_of_another_server_changes_nothing(ui):
-    activate_directly(ui)
-    activate_directly(ui, OTHER)
-    h = await harness(ui)
-    try:
-        before = ui.raw()
-        for action, rev in (("pause", 1), ("unbind_ok", 1), ("purge_ok", 1)):
-            cid = ui.items.encode(OTHER, action, "", rev)
-            sent = await click(h, forged_message(cid), cid, user=OP_ID, perms=PLAIN)   # clicked in GUILD
-            assert [r.callback_type for r in sent] == [4]
-            assert "different server" in sent[0].data["content"]
-        assert ui.raw() == before
-        assert ui.state() == ui.state(OTHER) == "active"
-    finally:
-        await h.close()
-
-
-@pytest.mark.parametrize(("cid", "text"), [
-    (f"dsp:1:{GUILD}:zz_unknown::0", "not known to this version"),
-    (f"dsp:0:{GUILD}:pause::1", "outdated panel"),
-    (f"dsp:1:{GUILD}:pause:x:1:extra", "outdated panel"),
-    (f"dsp:1:{GUILD}:Pause::1", "outdated panel"),
-    ("dsp:1:../../etc:pause::1", "outdated panel"),
-    (f"dsp:1:{GUILD}:nav:nopage:0", "not known"),
-], ids=["unknown-action", "old-version", "extra-field", "bad-action", "bad-guild", "unknown-page"])
-async def test_malformed_or_unknown_custom_ids_are_answered_and_change_nothing(ui, cid, text):
-    activate_directly(ui)
-    h = await harness(ui)
-    try:
-        before = ui.raw()
-        sent = await click(h, forged_message(cid), cid, user=OP_ID, perms=PLAIN)
-        assert [r.callback_type for r in sent] == [4]
-        assert text in sent[0].data["content"]
-        assert_all_ephemeral(sent)
-        assert ui.raw() == before
-    finally:
-        await h.close()
-
-
-async def test_custom_ids_stay_within_discord_limits(ui):
-    longest = ui.items.encode("9" * 20, "a" * 16, "b" * 32, 10 ** 12 - 1)
-    assert len(longest) <= 100
-    h = await harness(ui)
-    try:
-        activate_directly(ui)
-        for user, perms in ((OP_ID, PLAIN), (ADMIN_USER_ID, MANAGE)):
-            panel = (await command(h, user=user, perms=perms))[0]
-            for c in controls(panel):
-                assert len(c["custom_id"]) <= 100
-                assert ui.items.parse(c["custom_id"]).guild == GUILD
-    finally:
-        await h.close()
-
-
-# ── the example panel: progress display ──────────────────────────────────────────────────────────────
-
-
-async def open_progress(ui, h, user, perms):
-    panel = (await command(h, user=user, perms=perms))[0]
-    page = await click(h, panel_message(panel), custom_id(ui, panel, "nav", "progress"), user=user, perms=perms)
-    assert [r.callback_type for r in page] == [7]
-    return page[0]
-
-
-def radio_submit(modal_request, value, *, message, user, perms, guild_id=GUILD_ID):
-    label = modal_request.data["components"][0]
-    radio = label["component"]
-    data = {"custom_id": modal_request.data["custom_id"], "components": [
-        {"type": 18, "id": 1, "component": {"type": radio["type"], "id": 2, "custom_id": radio["custom_id"],
-                                            "value": value}}]}
-    return interaction_payload(5, data, message=message, user_id=user, permissions=perms, guild_id=guild_id)
-
-
-@pytest.mark.parametrize(("user", "perms"), [(ADMIN_USER_ID, MANAGE), (OP_ID, PLAIN)], ids=["manager", "operator"])
-async def test_progress_panel_modal_full_strategy(ui, user, perms):
-    activate_directly(ui)
-    h = await harness(ui)
-    try:
-        page = await open_progress(ui, h, user, perms)
-        assert embed(page)["title"] == "Progress display for tool work"
-        assert "● **Hermes default**" in embed(page)["fields"][0]["value"]
-        assert labels(page) == ["Change…", "Back"]
-        opened = await click(h, panel_message(page), custom_id(ui, page, "prog_edit"), user=user, perms=perms)
-        assert [r.callback_type for r in opened] == [9]
-        modal = opened[0].data
-        assert len(modal["title"]) <= 45 and len(modal["custom_id"]) <= 100
-        label = modal["components"][0]
-        assert label["type"] == 18 and label["component"]["type"] == 21           # Label + RadioGroup
-        assert [o["value"] for o in label["component"]["options"]] == ["default", "rotate", "separate"]
-        assert [o.get("default", False) for o in label["component"]["options"]] == [True, False, False]
-
-        saved = await h.replay(radio_submit(opened[0], "rotate", message=panel_message(page), user=user,
-                                            perms=perms))
-        assert [r.callback_type for r in saved] == [7]
-        assert embed(saved[0])["description"].startswith("✅ Saved: Newest line only.")
-        guild = ui.guild()
-        assert guild["progress"]["grouping"] == "rotate" and guild["rev"] == 2
-        assert guild["updated_by"] == str(user)
-        audit = json.loads(ui.raw())["audit"][-1]
-        assert audit["field"] == "progress.grouping" and audit["by"] == str(user)
-        assert h.task_errors == []
-    finally:
-        await h.close()
-
-
-async def test_progress_modal_rechecks_rights_submitter_and_value(ui):
-    activate_directly(ui)
-    h = await harness(ui)
-    try:
-        page = await open_progress(ui, h, ADMIN_USER_ID, MANAGE)
-        cid = custom_id(ui, page, "prog_edit")
-        msg = panel_message(page)
-
-        opened = await click(h, msg, cid, user=ADMIN_USER_ID, perms=MANAGE)
-        before = ui.raw()
-        lost = await h.replay(radio_submit(opened[0], "rotate", message=msg, user=ADMIN_USER_ID, perms=PLAIN))
-        assert "Manage Server" in lost[0].data["content"] and ui.raw() == before   # rights gone since opening
-
-        opened = await click(h, msg, cid, user=ADMIN_USER_ID, perms=MANAGE)
-        other = await h.replay(radio_submit(opened[0], "rotate", message=msg, user=OP_ID, perms=PLAIN))
-        assert "belongs to someone else" in other[0].data["content"] and ui.raw() == before
-
-        opened = await click(h, msg, cid, user=ADMIN_USER_ID, perms=MANAGE)
-        bogus = await h.replay(radio_submit(opened[0], "accumulate", message=msg, user=ADMIN_USER_ID,
-                                            perms=MANAGE))
-        assert "not available" in bogus[0].data["content"] and ui.raw() == before
-        assert_all_ephemeral(lost + other + bogus)
-    finally:
-        await h.close()
-
-
-async def test_progress_panel_classic_strategy_uses_a_select(ui):
-    activate_directly(ui)
-    h = await harness(ui, mode="classic")
-    try:
-        assert ui.anchor.RUNTIME.status.get("K6").outcome.value == "fallback"
-        page = await open_progress(ui, h, ADMIN_USER_ID, MANAGE)
-        select = [c for c in controls(page) if c["type"] == 3]
-        assert len(select) == 1 and [o["value"] for o in select[0]["options"]] == ["default", "rotate", "separate"]
-        saved = await click(h, panel_message(page), select[0]["custom_id"], user=ADMIN_USER_ID, perms=MANAGE,
-                            values=["separate"])
-        assert [r.callback_type for r in saved] == [7]
-        assert ui.guild()["progress"]["grouping"] == "separate"
-    finally:
-        await h.close()
-
-
-async def test_progress_select_refused_for_members_and_stale_panels(ui):
-    activate_directly(ui)
-    h = await harness(ui, mode="classic")
-    try:
-        page = await open_progress(ui, h, ADMIN_USER_ID, MANAGE)
-        select = [c for c in controls(page) if c["type"] == 3][0]["custom_id"]
-        before = ui.raw()
-        member = await click(h, panel_message(page), select, user=MEMBER_USER_ID, perms=PLAIN, values=["rotate"])
-        assert "Manage Server" in member[0].data["content"] and ui.raw() == before
-
-        # Someone else saves first: the stale panel is reloaded with the reason, nothing is overwritten.
-        ui.ops.update_fields(ui.store, BOT, GUILD, {"progress.grouping": "separate"}, by=str(OP_ID))
-        stale = await click(h, panel_message(page), select, user=ADMIN_USER_ID, perms=MANAGE, values=["rotate"])
-        assert [r.callback_type for r in stale] == [7]
-        description = embed(stale[0])["description"]
-        assert description.startswith("⚠️ Not saved:") and f"<@{OP_ID}>" in description
-        assert ui.guild()["progress"]["grouping"] == "separate"
-        fresh = [c for c in controls(stale[0]) if c["type"] == 3][0]
-        assert ui.items.parse(fresh["custom_id"]).rev == ui.guild()["rev"]
-        assert [o.get("default", False) for o in fresh["options"]] == [False, False, True]
-    finally:
-        await h.close()
-
-
-# ── persistence across a restart, and the non-persistent fallback ────────────────────────────────────
+# ── persistence across a restart, the non-persistent fallback, slow actions ─────────────────────────
 
 
 async def test_controls_survive_a_restart(ui):
-    activate_directly(ui)
+    ui.activate_directly()
     h = await harness(ui)
     try:
-        panel = (await command(h, user=ADMIN_USER_ID, perms=MANAGE))[0]
+        home = panel(await command(h, user=OP_ID, perms=PLAIN))
     finally:
         await h.close()
-    message = panel_message(panel)
-    cid = custom_id(ui, panel, "pause")
+    cid = custom_id(home, "pause")
 
     restarted = ReplayHarness()                       # a new process: fresh client, nothing in memory
     await restarted.start()
     try:
-        restarted.seed_guild(GUILD_ID, name="Example Guild")
-        assert await click(restarted, message, cid, user=ADMIN_USER_ID, perms=MANAGE) == []   # not installed yet
+        seed(restarted)
+        assert await click(restarted, home, cid, user=OP_ID, perms=PLAIN) == []      # not installed yet
         ui.install(restarted.client)
-        sent = await click(restarted, message, cid, user=ADMIN_USER_ID, perms=MANAGE)
-        # The interaction's answer; a manager's pause also sends the operators a direct message (no callback).
-        assert [r.callback_type for r in sent if r.callback_type is not None] == [7]
-        assert ui.state() == "paused"
+        sent = await click(restarted, home, cid, user=OP_ID, perms=PLAIN)
+        assert kinds(sent) == [7] and ui.state() == "paused"
         assert restarted.task_errors == []
     finally:
         await restarted.close()
 
 
 async def test_views_strategy_without_dynamic_items(ui):
-    activate_directly(ui)
+    ui.activate_directly()
     h = await harness(ui, mode="views")
     try:
         assert ui.binding.persistent is False
         assert not h.state._view_store._dynamic_items                    # nothing persistent registered
-        panel = (await command(h, user=ADMIN_USER_ID, perms=MANAGE))[0]
+        home = panel(await command(h, user=OP_ID, perms=PLAIN))
         stored = [mid for mid, info in h.state._view_store._views.items() if mid is not None and info]
         assert len(stored) == 1                                           # a live view with a timeout
         view = h.state._view_store._synced_message_views[stored[0]]
         assert view.timeout == ui.panels.VIEW_TIMEOUT
-        message = message_payload(components(panel), message_id=stored[0], flags=EPHEMERAL)
-        sent = await click(h, message, custom_id(ui, panel, "pause"), user=ADMIN_USER_ID, perms=MANAGE)
-        assert [r.callback_type for r in sent] == [7] and ui.state() == "paused"
+        message = message_payload(home["components"], message_id=stored[0], flags=64)
+        data = {"custom_id": custom_id(home, "pause"), "component_type": 2}
+        sent = await h.replay(interaction_payload(3, data, message=message, user_id=OP_ID, permissions=PLAIN))
+        assert kinds(sent) == [7] and ui.state() == "paused"
     finally:
         await h.close()
 
 
-# ── the dispatcher refuses before any handler runs (independent of the write-path checks) ───────────
-
-
-async def test_dispatcher_checks_rights_before_any_handler(ui):
-    """Panels S9 adds may have handlers that do not write; the per-click check must not rely on the
-    write path. A probe action and a probe form on an operator-only setting record every call."""
-    activate_directly(ui)
-    panels, modals = ui.panels, ui.anchor.mod("ui.modals")
-    calls = []
-
-    @panels.action("zz_probe", "worklog")
-    async def probe(ctx):
-        calls.append(("click", ctx.actor.role))
-        await ctx.say("probe ran")
-
-    @panels.modal_action("m_zz_probe", "worklog")
-    async def probe_form(ctx, values):
-        calls.append(("form", ctx.actor.role, values))
-        await ctx.say("probe form ran")
-
-    h = await harness(ui)
-    try:
-        cid = ui.items.encode(GUILD, "zz_probe", "", 1)
-        refused = await click(h, forged_message(cid), cid, user=ADMIN_USER_ID, perms=MANAGE)
-        assert "Only the bot's operator" in refused[0].data["content"] and calls == []
-        await click(h, forged_message(cid), cid, user=OP_ID, perms=PLAIN)
-        assert calls == [("click", "operator")]
-
-        spec = modals.ModalSpec("m_zz_probe", "Probe", [modals.Field("text", "text", "Text")])
-        for opener, perms_, expected in ((str(ADMIN_USER_ID), MANAGE, None), (str(OP_ID), PLAIN, "form")):
-            form = modals.build(discord, spec, guild_id=GUILD, rev=1, opener_id=opener, modern=True)
-            h.state.store_view(form)
-            data = {"custom_id": form.custom_id, "components": [
-                {"type": 18, "id": 1, "component": {"type": 4, "id": 2, "custom_id": "text", "value": "x"}}]}
-            sent = await h.replay(interaction_payload(5, data, user_id=int(opener), permissions=perms_))
-            assert_all_ephemeral(sent)
-            if expected is None:
-                assert "Only the bot's operator" in sent[0].data["content"]
-        assert calls == [("click", "operator"), ("form", "operator", {"text": "x"})]
-    finally:
-        await h.close()
-
-
-@pytest.mark.parametrize(("damage", "text"), [
-    ("corrupt", "policy file on the host is damaged"),
-    ("newer", "written by a newer version"),
-], ids=["corrupt", "newer-schema"])
-async def test_damaged_or_newer_store_is_shown_and_never_written(ui, damage, text):
-    activate_directly(ui)
-    h = await harness(ui)
-    try:
-        panel = (await command(h, user=OP_ID, perms=PLAIN))[0]
-        raw = json.loads(ui.raw())
-        if damage == "corrupt":
-            raw["bots"][BOT]["guilds"][GUILD]["progress"]["grouping"] = "accumulate"
-        else:
-            raw["schema"] = 99
-        ui.store.path.write_text(json.dumps(raw))
-        before = ui.raw()
-        home = (await command(h, user=OP_ID, perms=PLAIN))[0]
-        assert text in embed(home)["description"] and labels(home) == ["Status"]
-        sent = await click(h, panel_message(panel), custom_id(ui, panel, "pause"), user=OP_ID, perms=PLAIN)
-        assert [r.callback_type for r in sent] == [4]
-        assert "can't be changed right now" in sent[0].data["content"] and ui.raw() == before
-        assert_all_ephemeral(sent + [home])
-    finally:
-        await h.close()
-
-
-# ── review follow-ups: slow writes, the non-persistent fallback, unbound servers, failed installs ────
-
-
-async def test_slow_write_is_deferred_and_then_updates_the_panel(ui, monkeypatch):
+async def test_slow_action_is_deferred_and_then_updates_the_panel(ui, monkeypatch):
     import time as _time
 
-    activate_directly(ui)
-    h = await harness(ui, mode="classic")
+    ui.activate_directly()
+    h = await harness(ui)
     try:
-        page = await open_progress(ui, h, ADMIN_USER_ID, MANAGE)
-        select = [c for c in controls(page) if c["type"] == 3][0]["custom_id"]
-        real = ui.ops.update_fields
+        home = panel(await command(h, user=OP_ID, perms=PLAIN))
+        real = ui.manage.pause
 
         def slow(*args, **kwargs):
-            _time.sleep(0.3)                       # e.g. the CLI holds the store lock
+            _time.sleep(0.3)                       # e.g. the CLI holds the configuration lock
             return real(*args, **kwargs)
 
-        monkeypatch.setattr(ui.ops, "update_fields", slow)
+        monkeypatch.setattr(ui.manage, "pause", slow)
         monkeypatch.setattr(ui.panels, "DEFER_AFTER", 0.05)
-        sent = await click(h, panel_message(page), select, user=ADMIN_USER_ID, perms=MANAGE, values=["rotate"])
+        sent = await click(h, home, custom_id(home, "pause"), user=OP_ID, perms=PLAIN)
         assert sent[0].callback_type == 6                                   # acknowledged in time
-        assert (sent[1].method, sent[1].path) == ("PATCH", "/webhooks/{webhook_id}/{webhook_token}/messages/@original")
-        assert sent[1].payload["embeds"][0]["description"].startswith("✅ Saved: Newest line only.")
-        assert ui.guild()["progress"]["grouping"] == "rotate" and h.task_errors == []
-    finally:
-        await h.close()
-
-
-async def test_views_fallback_keeps_the_new_panel_working_after_the_old_view_ends(ui):
-    activate_directly(ui)
-    h = await harness(ui, mode="views")
-    try:
-        panel = (await command(h, user=ADMIN_USER_ID, perms=MANAGE))[0]
-        store = h.state._view_store
-        message_id = [mid for mid, info in store._views.items() if mid is not None and info][0]
-        first = store._synced_message_views[message_id]
-        message = message_payload(components(panel), message_id=message_id, flags=EPHEMERAL)
-        page = await click(h, message, custom_id(ui, panel, "nav", "progress"), user=ADMIN_USER_ID, perms=MANAGE)
-        back = await click(h, message_payload(components(page[0]), message_id=message_id, flags=EPHEMERAL),
-                           custom_id(ui, page[0], "nav", "home"), user=ADMIN_USER_ID, perms=MANAGE)
-        assert first.is_finished()                                          # retired when it was replaced
-        first.stop()                                                        # its timeout firing late is harmless
-        current = message_payload(components(back[0]), message_id=message_id, flags=EPHEMERAL)
-        sent = await click(h, current, custom_id(ui, back[0], "pause"), user=ADMIN_USER_ID, perms=MANAGE)
-        assert [r.callback_type for r in sent] == [7] and ui.state() == "paused"
-    finally:
-        await h.close()
-
-
-async def test_settings_of_an_unbound_server_are_not_written(ui):
-    activate_directly(ui)
-    ui.ops.set_state(ui.store, BOT, GUILD, "unbound", by="cli")             # settings kept
-    h = await harness(ui, mode="classic")
-    try:
-        page = (await command(h, user=ADMIN_USER_ID, perms=MANAGE, page="progress"))[0]
-        select = [c for c in controls(page) if c["type"] == 3][0]["custom_id"]
-        before = ui.raw()
-        sent = await click(h, panel_message(page), select, user=ADMIN_USER_ID, perms=MANAGE, values=["rotate"])
-        assert "not active in this server" in sent[0].data["content"] and ui.raw() == before
+        assert (sent[-1].method, sent[-1].path) == ("PATCH", "/webhooks/{webhook_id}/{webhook_token}/messages/@original")
+        assert sent[-1].payload["embeds"][0]["description"].startswith("⏸️ Paused.")
+        assert ui.state() == "paused" and h.task_errors == []
     finally:
         await h.close()
 
@@ -863,17 +728,143 @@ async def test_failed_install_leaves_nothing_behind(ui, monkeypatch):
     h = ReplayHarness()
     await h.start()
     try:
-        h.seed_guild(GUILD_ID, name="Example Guild")
+        seed(h)
 
         def broken(*items):
             raise RuntimeError("synthetic failure")
 
         monkeypatch.setattr(h.client, "add_dynamic_items", broken)
         assert ui.install(h.client) is None
-        result = ui.anchor.RUNTIME.status.get("K6")
-        assert result.outcome.value == "off" and "CLI" in result.reason
         assert ui.items.binding_for(h.client) is None
+        assert h.tree.get_command("policy", guild=discord.Object(GUILD_ID)) is None
+        assert not any(h.client.extra_events.get(name) for name in ("on_ready", "on_guild_join", "on_guild_remove"))
+        assert await command(h, user=OP_ID, perms=PLAIN) == []
+    finally:
+        await h.close()
+
+
+async def test_an_interface_switched_off_says_why_and_leaves_no_binding(ui, caplog):
+    h = await harness(ui)
+    try:
+        caplog.set_level("WARNING", logger="ctx_discord_policy")
+        assert ui.items.binding_for(h.client) is ui.binding
+        assert ui.commands.install(h.client, BOT, ui.root, mode="off", schedule=False) is None
+        assert "/policy is off: off (forced)" in caplog.text
+        assert ui.items.binding_for(h.client) is None                      # the previous binding is gone
         assert h.tree.get_command("policy", guild=discord.Object(GUILD_ID)) is None
         assert await command(h, user=OP_ID, perms=PLAIN) == []
     finally:
+        await h.close()
+
+
+# ── the dispatcher refuses before any handler runs (independent of the write paths) ─────────────────
+
+
+async def test_dispatcher_checks_rights_and_revision_before_any_handler(ui):
+    ui.activate_directly()
+    panels, modals = ui.panels, ui.modals
+    calls = []
+
+    @panels.action("zz_probe", "managers", mutates=True)
+    async def probe(ctx):
+        calls.append(("click", ctx.actor.role))
+        await ctx.say("probe ran")
+
+    @panels.modal_action("m_zz_probe", "managers")
+    async def probe_form(ctx, values):
+        calls.append(("form", ctx.actor.role, values))
+        await ctx.say("probe form ran")
+
+    h = await harness(ui)
+    try:
+        rev = ui.guild()["rev"]
+        cid = ui.items.encode(GUILD, "zz_probe", "", rev)
+        refused = await click(h, forged(cid), cid, user=ADMIN_USER_ID, perms=MANAGE)
+        assert "Only the bot's operator" in text(refused) and calls == []
+        stale = ui.items.encode(GUILD, "zz_probe", "", rev - 1)
+        await click(h, forged(stale), stale, user=OP_ID, perms=PLAIN)
+        assert calls == []                                                   # a stale revision never runs it
+        await click(h, forged(cid), cid, user=OP_ID, perms=PLAIN)
+        assert calls == [("click", "operator")]
+
+        spec = modals.ModalSpec("m_zz_probe", "Probe", [modals.Field("text", "text", "Text")])
+        for opener, perms_, expected in ((str(ADMIN_USER_ID), MANAGE, None), (str(OP_ID), PLAIN, "form")):
+            form = modals.build(discord, spec, guild_id=GUILD, rev=rev, opener_id=opener, modern=True)
+            h.state.store_view(form)
+            data = {"custom_id": form.custom_id, "components": [
+                {"type": 18, "id": 1, "component": {"type": 4, "id": 2, "custom_id": "text", "value": "x"}}]}
+            sent = await h.replay(interaction_payload(5, data, user_id=int(opener), permissions=perms_))
+            assert_all_ephemeral(sent)
+            if expected is None:
+                assert "Only the bot's operator" in text(sent)
+        assert calls == [("click", "operator"), ("form", "operator", {"text": "x"})]
+    finally:
+        panels.ACTIONS.pop("zz_probe", None)
+        panels.MODAL_ACTIONS.pop("m_zz_probe", None)
+        await h.close()
+
+
+@pytest.mark.parametrize(("damage", "message"), [
+    ("corrupt", "policy file on the host is damaged"),
+    ("newer", "written by a newer version"),
+], ids=["corrupt", "newer-schema"])
+async def test_damaged_or_newer_store_is_shown_and_never_written(ui, damage, message):
+    ui.activate_directly()
+    h = await harness(ui)
+    try:
+        home = panel(await command(h, user=OP_ID, perms=PLAIN))
+        raw = json.loads(ui.raw())
+        if damage == "corrupt":
+            raw["bots"][BOT]["guilds"][GUILD]["state"] = "sleeping"
+        else:
+            raw["schema"] = 99
+        ui.store.path.write_text(json.dumps(raw))
+        before = ui.snapshot()
+        shown = panel(await command(h, user=OP_ID, perms=PLAIN))
+        assert message in description(shown) and labels(shown) == ["Status"]
+        sent = await click(h, home, custom_id(home, "pause"), user=OP_ID, perms=PLAIN)
+        assert kinds(sent) == [4] and "can't be changed right now" in text(sent)
+        assert ui.snapshot() == before
+    finally:
+        await h.close()
+
+
+async def test_every_discord_write_records_its_origin(ui):
+    """Lifecycle and settings writes made in /policy all carry ``via = "discord"`` in the audit."""
+    h = await harness(ui)
+    try:
+        after = await activate_through_ui(h)
+        ui.world.restart()
+        await click(h, after, custom_id(after, "fin"), user=OP_ID, perms=PLAIN)
+        home = panel(await command(h, user=OP_ID, perms=PLAIN))
+        await click(h, home, custom_id(home, "pause"), user=OP_ID, perms=PLAIN)
+        assert ui.state() == "paused"
+        audit = ui.audit()
+        assert {"created", "state", "admission.member_role", "profiles.members"} <= {a["field"] for a in audit}
+        assert [a for a in audit if a.get("via") != "discord"] == []
+    finally:
+        await h.close()
+
+
+async def test_the_settings_path_refuses_what_changes_hermes_configuration(ui):
+    """``Ctx.write`` (the policy-file path) never writes a setting Hermes' configuration carries, even for an
+    operator: those go through dsp.manage only."""
+    ui.activate_directly()
+    panels = ui.panels
+    results = []
+
+    @panels.action("zz_bypass", "channels", mutates=True)
+    async def bypass(ctx):
+        results.append(await ctx.write("channels", {"conversation.ambient_channels": ["444444444444444446"]},
+                                       expected_rev=ctx.ref.rev, page="home"))
+
+    h = await harness(ui)
+    try:
+        before = ui.snapshot()
+        cid = ui.items.encode(GUILD, "zz_bypass", "", ui.guild()["rev"])
+        sent = await click(h, forged(cid), cid, user=OP_ID, perms=PLAIN)
+        assert results == [False] and "changes Hermes' configuration" in text(sent)
+        assert ui.snapshot() == before
+    finally:
+        panels.ACTIONS.pop("zz_bypass", None)
         await h.close()

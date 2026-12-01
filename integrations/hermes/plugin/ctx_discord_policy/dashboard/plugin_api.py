@@ -1,22 +1,26 @@
 """HTTP backend of the plugin's settings page (Hermes Desktop: Settings → Plugins → ctx_discord_policy).
 
-Hermes imports this file as ``hermes_dashboard_plugin_ctx_discord_policy`` in every process that mounts
-plugin APIs (the gateway's listener, a standalone ``hermes dashboard`` or ``hermes serve``, a plugin-host
-child) — only while the plugin is in ``plugins.enabled`` — and mounts ``router`` under
-``/api/plugins/ctx_discord_policy/`` behind its dashboard auth gate and profile scope.
+Hermes imports this file as a module of its own in every process that mounts plugin APIs (the gateway's
+listener, ``hermes dashboard``, ``hermes serve``, a plugin-host child) — only while the plugin is in
+``plugins.enabled`` — and mounts ``router`` under ``/api/plugins/ctx_discord_policy/`` behind its dashboard
+sign-in and profile scope (``web.guard``: the sign-in is Hermes' own).
 
-This file stays thin: it loads the plugin's process-wide runtime (``dsp/``, the same anchor the gateway's
-plugin instances share; loaded from this package's files when the process has none) and hands every request
-to ``dsp.web``: the guard first (admission, JSON-only writes, origin, body size), then the framework-free
-routes. Nothing happens at import time except building the router. Nothing worth protecting lives in this
-directory: Hermes serves its static files without sign-in.
+This file stays thin. It loads the plugin's package ``dsp/`` from this directory as a package of its own
+(a private module name derived from this directory, so its relative imports resolve; Python needs the package
+in ``sys.modules`` for that, as Hermes' own loader does for this file). That copy shares no state with the
+copies Hermes loaded for the profiles: everything it reads and writes is a file under the default profile's
+home. Each request then goes through the guard (JSON-only writes, origin, body size) and the framework-free
+routes (``dsp.web.routes``), off the event loop. Nothing worth protecting lives in this directory: Hermes
+serves its static files without sign-in.
 """
 
 import contextvars
+import hashlib
 import importlib
 import importlib.util
 import json
 import sys
+import threading
 from pathlib import Path
 
 from fastapi import APIRouter, Request
@@ -24,32 +28,35 @@ from fastapi.responses import JSONResponse, Response
 from starlette.concurrency import run_in_threadpool
 
 PLUGIN_DIR = Path(__file__).resolve().parent.parent
-ENTRY_NAME = "ctx_discord_policy__dashboard_entry"
+PACKAGE = "ctx_discord_policy_dashboard_" + hashlib.sha256(str(PLUGIN_DIR).encode("utf-8")).hexdigest()[:12]
 HEADERS = {"Cache-Control": "no-store"}
+_LOAD_LOCK = threading.Lock()
 
 router = APIRouter()
 
 
-def _entry():
-    module = sys.modules.get(ENTRY_NAME)
-    if module is not None:
+def _package():
+    """The plugin's ``dsp`` package as loaded for this backend (once per process)."""
+    with _LOAD_LOCK:
+        module = sys.modules.get(PACKAGE)
+        if module is not None:
+            return module
+        init = PLUGIN_DIR / "dsp" / "__init__.py"
+        spec = importlib.util.spec_from_file_location(PACKAGE, init, submodule_search_locations=[str(init.parent)])
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[PACKAGE] = module
+        try:
+            spec.loader.exec_module(module)
+        except BaseException:
+            sys.modules.pop(PACKAGE, None)
+            raise
         return module
-    spec = importlib.util.spec_from_file_location(ENTRY_NAME, PLUGIN_DIR / "__init__.py")
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[ENTRY_NAME] = module
-    try:
-        spec.loader.exec_module(module)
-    except BaseException:
-        sys.modules.pop(ENTRY_NAME, None)
-        raise
-    return module
 
 
-def _runtime():
-    """``(anchor, conflict)``: the process-wide runtime and why it cannot serve (another version) or None."""
-    entry = _entry()
-    anchor = entry.load_anchor(PLUGIN_DIR)
-    return anchor, entry.anchor_conflict(anchor)
+def _modules():
+    _package()
+    return (importlib.import_module(PACKAGE + ".hermes_api"), importlib.import_module(PACKAGE + ".web.guard"),
+            importlib.import_module(PACKAGE + ".web.routes"))
 
 
 def _error(status, code, message):
@@ -67,41 +74,23 @@ async def _read_body(request, limit):
     return b"".join(chunks)
 
 
-def _conflict_answer(request, path, conflict):
-    """Another plugin version runs in this process (files replaced without a restart): its modules may not
-    even have this backend, so nothing of it is used. Signed-in callers learn why; everything else is closed."""
-    try:
-        from hermes_cli.plugin_host_http_auth import admitted_for_sensitive_route
-
-        admitted = admitted_for_sensitive_route(request)
-    except Exception:
-        admitted = False
-    if not admitted:
-        return _error(401, "unauthorized", "Sign in to Hermes first.")
-    if request.method.upper() == "GET" and path.strip("/") == "meta":
-        return JSONResponse({"mode": "read-only", "conflict": conflict, "api": 1}, headers=HEADERS)
-    return _error(503, "restart_required", "This Hermes process runs another version of the plugin. "
-                                           "Restart Hermes to use the settings page.")
+def _headers(request):
+    """Lower-case header names; a repeated header as one comma-joined value (two origins never pass)."""
+    return {key: ", ".join(request.headers.getlist(key)) for key in {k.lower() for k in request.headers.keys()}}
 
 
 @router.api_route("/v1/{path:path}", methods=["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"])
 async def settings_api(request: Request, path: str):
     try:
-        anchor, conflict = _runtime()
+        hermes_api, guard, routes = _modules()
+        root = hermes_api.default_root()
     except Exception:
-        return _error(503, "unavailable", "The plugin's runtime could not be loaded in this Hermes process. "
+        return _error(503, "unavailable", "The plugin's settings page could not be loaded in this Hermes process. "
                                           "Details are in the Hermes log.")
-    if conflict:
-        return _conflict_answer(request, path, conflict)
-    name = anchor.__name__
-    hermes = importlib.import_module(f"{name}.hermes")
-    guard = importlib.import_module(f"{name}.web.guard")
-    routes = importlib.import_module(f"{name}.web.routes")
-
     method = request.method.upper()
-    headers = {k.lower(): v for k, v in request.headers.items()}
-    refused = guard.precheck(method, headers, admitted=guard.request_admission(request, hermes),
-                             origin_ok=guard.request_origin(request, hermes))
+    headers = _headers(request)
+    refused = guard.precheck(method, headers, origin_ok=lambda: guard.origin_ok(
+        headers, host=headers.get("host", ""), scheme=request.url.scheme, public_url=hermes_api.dashboard_public_url()))
     if refused is not None:
         return JSONResponse(refused.body, status_code=refused.status, headers=HEADERS)
 
@@ -117,11 +106,9 @@ async def settings_api(request: Request, path: str):
             except (UnicodeDecodeError, ValueError, RecursionError):
                 return _error(400, "bad_request", "The request body is not valid JSON.")
 
-    process, surface = hermes.serving_process(request.app.state)
-    req = routes.WebRequest(method=method, path=path, query=dict(request.query_params), body=body,
-                            home=hermes.current_home(), plugin_dir=PLUGIN_DIR, process=process, surface=surface)
+    req = routes.WebRequest(method=method, path=path, query=dict(request.query_params), body=body, root=root)
     # The handler may wait on the store's file lock: run it off the event loop, in this request's context
-    # (profile home and secret scope travel with it).
+    # (profile scope and secret scope travel with it).
     context = contextvars.copy_context()
     result = await run_in_threadpool(context.run, routes.handle, req)
     if method == "HEAD":

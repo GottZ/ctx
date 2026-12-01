@@ -2,12 +2,10 @@
 
 * **Audit channel** (``audit_channel``, operator-only setting): one line per change made in ``/policy``
   — who, which settings, never the values (guidance: length and version id).
-* **Operators** (``settings.notify_operators``, default on, OPEN L17): direct messages for activation
-  requests (in :mod:`.commands`), every change of a server's guidance (with a diff attached), a server
-  manager pausing or resuming the policy, a policy file that cannot be used, and a worse protection status.
-  Guidance and pause messages are coalesced per server: at most one per :data:`GUIDANCE_WINDOW`; a change
-  inside the window is not dropped but sent when the window ends. Status and policy-file messages: at most
-  one per day.
+* **Operators** (``settings.notify_operators``, default on): direct messages for activation requests (sent by
+  :mod:`.commands`) and for every change of a server's guidance (with a diff attached). Guidance messages are
+  coalesced per server: at most one per :data:`GUIDANCE_WINDOW`; a change inside the window is not dropped but
+  sent when the window ends (also after a restart).
 
 Everything here runs in the background after the interaction was answered and never raises into it.
 """
@@ -16,24 +14,22 @@ from __future__ import annotations
 
 import asyncio
 import difflib
-import io
 import json
 import logging
 import time
 from pathlib import Path
 from typing import Any, Optional
 
-from .. import config, hermes
-from ..adapt.status import write_json_atomic
-from ..store.file import _file_lock  # the store's thread+process lock, reused
+from .. import config, hermes_api
+from ..store.file import _file_lock, _write_atomic  # the store's lock and atomic writer, reused
 from ..store.ops import guidance_digest
 from . import perms
 
 logger = logging.getLogger("ctx_discord_policy")
 
 GUIDANCE_WINDOW = 300.0
-STATUS_WINDOW = 24 * 3600.0
 DIFF_LIMIT = 200_000
+STATE_FILE = "notify-state.json"
 
 
 class NotifyState:
@@ -54,7 +50,7 @@ class NotifyState:
         with _file_lock(self.lock_path):
             data = self._read()
             result = fn(data)
-            write_json_atomic(self.path, data)
+            _write_atomic(self.path, data)
             return result
 
     def get(self, key: str) -> Any:
@@ -63,8 +59,8 @@ class NotifyState:
 
 def forget_guidance(home: Any, bot_id: Any, guild_id: Any) -> None:
     """A server purged on the host (CLI, settings page) leaves no held copy of its guidance in the operator
-    message state of its owner home (``/policy`` does the same through :meth:`Notifier.forget_guild`)."""
-    path = hermes.plugin_data_dir(Path(home)) / "notify-state.json"
+    message state of the default profile (``/policy`` does the same through :meth:`Notifier.forget_guild`)."""
+    path = hermes_api.plugin_data_dir(Path(home)) / STATE_FILE
     if path.exists():
         key = f"guidance:{bot_id}:{guild_id}"
         NotifyState(path).change(lambda data: data.pop(key, None))
@@ -81,7 +77,7 @@ def diff_text(old: str, new: str, *, name: str = "guidance") -> str:
 class Notifier:
     def __init__(self, binding: Any) -> None:
         self.binding = binding
-        self.state = NotifyState(binding.sync_path.with_name("notify-state.json"))
+        self.state = NotifyState(binding.sync_path.with_name(STATE_FILE))
         self._pending: dict = {}
 
     # ── plumbing ──
@@ -97,11 +93,11 @@ class Notifier:
         task.add_done_callback(self.binding._tasks.discard)
 
     def enabled(self) -> bool:
-        return bool(config.setting(self.binding.owner_home, "notify_operators"))
+        return bool(config.setting(self.binding.root, "notify_operators"))
 
     async def dm_operators(self, text: str, *, file: Optional[tuple] = None) -> int:
         """Send ``text`` (and ``file`` = (name, bytes)) to every operator; returns how many got it."""
-        found, readable = perms.operator_list(self.binding.owner_home)
+        found, readable = perms.operator_list(self.binding.root)
         if not readable:
             return 0
         delivered = 0
@@ -133,7 +129,6 @@ class Notifier:
             return
         key = f"guidance:{self.binding.bot_id}:{ctx.guild_id}"
         now = time.time()
-
         author = str(ctx.actor.user_id)
 
         def claim(data: dict) -> tuple:
@@ -188,10 +183,7 @@ class Notifier:
     async def _flush_later(self, key: str, guild_id: str, guild_name: str) -> None:
         self._pending.pop(key, None)                    # a change arriving while this sends arms a new timer
         try:
-            if key.startswith("state:"):
-                await self.flush_state(key, guild_id, guild_name)
-            else:
-                await self.flush_pending(key, guild_id, guild_name)
+            await self.flush_pending(key, guild_id, guild_name)
         except Exception:
             logger.warning("ctx_discord_policy: sending a delayed operator message failed", exc_info=True)
 
@@ -225,164 +217,12 @@ class Notifier:
 
     async def flush_all_pending(self) -> None:
         """After a (re)start: send held-back messages whose window ended, arm timers for the others."""
-        prefixes = (f"guidance:{self.binding.bot_id}:", f"state:{self.binding.bot_id}:")
+        prefix = f"guidance:{self.binding.bot_id}:"
         for key, entry in list(self.state._read().items()):
-            prefix = next((p for p in prefixes if key.startswith(p)), None)
-            if prefix is not None and isinstance(entry, dict) and entry.get("pending"):
+            if key.startswith(prefix) and isinstance(entry, dict) and entry.get("pending"):
                 last = entry.get("at")
                 left = GUIDANCE_WINDOW - (time.time() - last) if isinstance(last, (int, float)) else 0.0
                 if left <= 0:
-                    flush = self.flush_state if prefix.startswith("state:") else self.flush_pending
-                    await flush(key, key[len(prefix):])
+                    await self.flush_pending(key, key[len(prefix):])
                 else:
                     self._arm_timer(key, key[len(prefix):], "this server", left)
-
-    # ── server models ──
-
-    async def model_unavailable(self, guild_id: str, lane: str, model: str, reason: str) -> int:
-        """A server's chosen model can't be used: tell the operators, at most once per server, lane and day."""
-        if not self.enabled():
-            return 0
-        key = f"model:{self.binding.bot_id}:{guild_id}:{lane}"
-        now = time.time()
-
-        def claim(data: dict) -> bool:
-            last = data.get(key)
-            if isinstance(last, (int, float)) and now - last < STATUS_WINDOW:
-                return False
-            data[key] = now
-            return True
-
-        if not self.state.change(claim):
-            return 0
-        from .panels import clean
-
-        guild = self.binding.store.read().guild(self.binding.bot_id, str(guild_id)) or {}
-        get_guild = getattr(self.binding.client, "get_guild", None)
-        server = getattr(get_guild(int(guild_id)), "name", None) if callable(get_guild) and str(guild_id).isdigit() \
-            else None
-        closes = lane == "public" and (guild.get("models") or {}).get("on_unavailable") == "close"
-        whose = "members' turns" if lane == "public" else "operator turns"
-        meanwhile = ("Members' messages there are not answered until it works again (the server is set to close then)."
-                     if closes else "Those turns use the profile's model until it works again.")
-        text = (f"The model chosen for {whose} in **{clean(server or 'a server', 80)}** (id {guild_id}), "
-                f"{clean(model, 200)}, can't be used: {clean(reason, 300)}. {meanwhile} "
-                "Next step: /policy → Models in that server, or `hermes ctx-discord-policy status` on the host.")
-        return await self.dm_operators(text)
-
-    # ── the policy file and the server's state ──
-
-    async def store_unreadable(self, reason: str) -> int:
-        """The policy file can't be used: members get no answer in any server of this bot. Once a day."""
-        if not self.enabled():
-            return 0
-        key = f"store:{self.binding.bot_id}"
-        now = time.time()
-
-        def claim(data: dict) -> bool:
-            last = data.get(key)
-            if isinstance(last, (int, float)) and now - last < STATUS_WINDOW:
-                return False
-            data[key] = now
-            return True
-
-        if not self.state.change(claim):
-            return 0
-        from .panels import clean
-
-        text = (f"The policy file of this bot can't be used, so members get no answer in any of its servers until "
-                f"it is repaired; your own turns run as Hermes runs them. {clean(reason, 400)} Next step: "
-                "`hermes ctx-discord-policy status` on the host.")
-        return await self.dm_operators(text)
-
-    def state_changed(self, ctx: Any, before: str, after: str) -> None:
-        """A server manager paused or resumed the policy: tell the operators, at most once per server and
-        :data:`GUIDANCE_WINDOW`; a change inside the window is sent (as the state then) when it ends."""
-        if not self.enabled() or before == after:
-            return
-        key = f"state:{self.binding.bot_id}:{ctx.guild_id}"
-        now = time.time()
-        author = str(ctx.actor.user_id)
-
-        def claim(data: dict) -> tuple:
-            entry = data.get(key) if isinstance(data.get(key), dict) else {}
-            last = entry.get("at")
-            if isinstance(last, (int, float)) and now - last < GUIDANCE_WINDOW:
-                authors = list(entry.get("by") or [])
-                if author not in authors:
-                    authors = (authors + [author])[-5:]
-                entry.update(pending=True, by=authors)
-                data[key] = entry
-                return False, float(last)
-            data[key] = {"at": now, "pending": False, "by": []}
-            return True, None
-
-        due, last = self.state.change(claim)
-        if due:
-            self.spawn(self._send_state(ctx.guild_id, ctx.guild_name, [author], after))
-        else:
-            self._arm_timer(key, ctx.guild_id, ctx.guild_name, max(0.0, GUIDANCE_WINDOW - (now - last)))
-
-    async def _send_state(self, guild_id: str, guild_name: str, authors: list, state: str) -> None:
-        from .panels import clean
-
-        who = ", ".join(f"<@{a}>" for a in authors if str(a).isdigit()) or "A server manager"
-        server = f"**{clean(guild_name, 80)}** (id {guild_id})"
-        if state == "paused":
-            text = (f"{who} paused the policy in {server}: members get no answer there until it is resumed; your "
-                    "own turns run as Hermes runs them.")
-        elif state == "active":
-            text = f"{who} resumed the policy in {server}: members are answered again under the server's settings."
-        else:
-            text = f"{who} changed the policy in {server}: it is now {clean(state, 20)}."
-        await self.dm_operators(text)
-
-    async def flush_state(self, key: str, guild_id: str, guild_name: str = "this server") -> bool:
-        """Send a held-back state change once its window has ended (also after a restart)."""
-        state = self.binding.store.read().guild_state(self.binding.bot_id, guild_id)
-        now = time.time()
-
-        def take(data: dict) -> Optional[list]:
-            entry = data.get(key) if isinstance(data.get(key), dict) else {}
-            if not entry.get("pending"):
-                return None
-            data[key] = {"at": now, "pending": False, "by": []}
-            return list(entry.get("by") or [])
-
-        authors = self.state.change(take)
-        if authors is None or not self.enabled():
-            return False
-        await self._send_state(guild_id, guild_name, authors, state)
-        return True
-
-    # ── protection status ──
-
-    async def check_status(self) -> int:
-        """Tell the operators once a day per intervention when a safety intervention is degraded."""
-        if not self.enabled():
-            return 0
-        rows = self.binding.runtime.status.snapshot().get("interventions") or {}
-        down = {name: r for name, r in rows.items()            # the policy file has its own message
-                if r.get("klass") == "S" and r.get("outcome") in ("fallback", "off") and not name.startswith("STORE[")}
-        now = time.time()
-
-        def claim(data: dict) -> list:
-            due = []
-            for name in sorted(down):
-                key = f"status:{name}"
-                last = data.get(key)
-                if isinstance(last, (int, float)) and now - last < STATUS_WINDOW:
-                    continue
-                data[key] = now
-                due.append(name)
-            return due
-
-        due = self.state.change(claim) if down else []
-        if not due:
-            return 0
-        lines = "\n".join(f"• {name}: {down[name].get('outcome')} — {str(down[name].get('reason', ''))[:160]}"
-                          for name in due)
-        text = ("Protection of ctx_discord_policy is reduced on this bot (members' messages stay "
-                f"closed where a check failed):\n{lines}\nRun `hermes ctx-discord-policy status` on the host for "
-                "details.")
-        return await self.dm_operators(text)

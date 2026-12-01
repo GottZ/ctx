@@ -1,47 +1,56 @@
-"""Settings page P1: the HTTP backend's guard and routes, without Hermes (SETTINGS-PAGE §2.3, §3.4).
+"""The settings page backend's guard and routes, without Hermes (4.0).
 
 The routes are framework-free (``dsp.web.routes.handle(WebRequest) -> WebResponse``); FastAPI only carries
-them in ``dashboard/plugin_api.py``. These tests drive the handlers directly with a fake Hermes backend;
+them in ``dashboard/plugin_api.py``. These tests drive the handlers directly with a stand-in for Hermes;
 ``tests/contract/test_dashboard_api.py`` drives the same code through Hermes' real dashboard app.
+
+Protection pinned here: the page writes plain store settings only. Whatever an operator's action carries into
+Hermes' configuration (state, member role, profiles, channels, wake names) is neither a form field, nor
+resettable, nor importable (:func:`test_every_store_field_that_reaches_the_configuration_is_read_only_on_the_page`
+derives that list from ``dsp.manage.plan_for`` itself).
 """
 
 from __future__ import annotations
 
+import copy
 import json
-import os
-import time
+import re
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from fakes.dashboard import FakeBackend
+from fakes.dashboard import FakeReport, FakeBackend
 
 BOT = "900000000000000001"
 GUILD = "900000000000000002"
 GUILD2 = "900000000000000003"
 OP = "900000000000000011"
 CHANNEL = "900000000000000051"
+CHANNEL2 = "900000000000000052"
+ROLE = "900000000000000041"
+ROLE2 = "900000000000000042"
+PLUGIN_DIR = Path(__file__).resolve().parents[2]
 
 
 @pytest.fixture
-def web(anchor, monkeypatch):
+def web(anchor):
     ns = SimpleNamespace()
     ns.anchor = anchor
     ns.routes = anchor.mod("web.routes")
     ns.guard = anchor.mod("web.guard")
+    ns.catalog = anchor.mod("web.catalog")
     ns.ops = anchor.mod("store.ops")
     ns.file = anchor.mod("store.file")
-    ns.hermes = anchor.mod("hermes")
+    ns.schema = anchor.mod("store.schema")
+    ns.hermes_api = anchor.mod("hermes_api")
     ns.backend = FakeBackend()
-    ns.backend.hermes = ns.hermes
-    ns.home = anchor.home
-    ns.data = ns.hermes.plugin_data_dir(ns.home)
+    ns.root = anchor.home
+    ns.data = ns.hermes_api.plugin_data_dir(ns.root)
     ns.store = ns.file.PolicyStore(ns.data / "policy.json")
 
-    def call(method, path, body=None, query=None, process="dashboard"):
-        req = ns.routes.WebRequest(method=method, path=path, query=query or {}, body=body, home=ns.home,
-                                   plugin_dir=Path(anchor.entry.__file__).parent, process=process,
-                                   surface=process, backend=ns.backend)
+    def call(method, path, body=None, query=None):
+        req = ns.routes.WebRequest(method=method, path=path, query=query or {}, body=body, root=ns.root,
+                                   backend=ns.backend)
         resp = ns.routes.handle(req)
         json.dumps(resp.body)  # every answer is JSON
         return resp
@@ -51,39 +60,41 @@ def web(anchor, monkeypatch):
 
 
 def _bind(web, guild=GUILD):
-    return web.ops.bind(web.store, BOT, guild, by="cli").guild(BOT, guild)["rev"]
+    """A server an operator activated (pending), with the member role and profiles chosen."""
+    ops = web.ops
+    ops.activate(web.store, BOT, guild, by=OP)
+    ops.set_member_role(web.store, BOT, guild, ROLE, by=OP)
+    ops.set_profiles(web.store, BOT, guild, members="members", by=OP)
+    return web.store.read().guild(BOT, guild)["rev"]
 
 
-def _status_file(web, bots):
-    """The gateway's status file; every bot entry names its owner home (this one unless the test says so)."""
-    bots = {b: {"owner_home": str(web.home), **info} for b, info in bots.items()}
-    web.data.mkdir(parents=True, exist_ok=True)
-    (web.data / "status.json").write_text(json.dumps({"status_schema": 1, "bots": bots, "interventions": {}}),
-                                          encoding="utf-8")
+def _directory(web, guilds=((GUILD, "Example Server"),), *, roles=((ROLE, "Members"),), at=None):
+    import time
+
+    folder = web.data / "directory" / BOT
+    folder.mkdir(parents=True, exist_ok=True)
+    when = time.time() if at is None else at
+    (folder / "index.json").write_text(json.dumps({
+        "schema": 1, "bot": BOT, "bot_name": "Lamplighter", "written_at": when, "reason": "test",
+        "guilds": [{"id": g, "name": n, "icon": None} for g, n in guilds]}), encoding="utf-8")
+    for guild, name in guilds:
+        (folder / f"{guild}.json").write_text(json.dumps({
+            "schema": 1, "guild": guild, "name": name, "icon": None, "written_at": when,
+            "channels": [{"id": CHANNEL, "name": "general", "kind": "text", "parent_id": None, "position": 0}],
+            "roles": [{"id": r, "name": n, "color": 0, "position": 1, "managed": False} for r, n in roles],
+            "emojis": []}), encoding="utf-8")
 
 
 # ── guard ───────────────────────────────────────────────────────────────────────────────────────
 
 
-def _pre(web, method, headers=None, admitted=True, origin=True):
-    return web.guard.precheck(method, {k.lower(): v for k, v in (headers or {}).items()},
-                              admitted=lambda: admitted, origin_ok=lambda: origin)
-
-
-def test_guard_refuses_without_admission_and_fails_closed_without_the_hermes_check(web):
-    assert _pre(web, "GET", admitted=False).status == 401
-    assert _pre(web, "GET", admitted=None).status == 503       # Hermes' admission check missing: closed
-
-    def boom():
-        raise RuntimeError("guard broke")
-
-    assert web.guard.precheck("GET", {}, admitted=boom, origin_ok=lambda: True).status == 503
-    assert _pre(web, "GET") is None
+def _pre(web, method, headers=None, origin=True):
+    return web.guard.precheck(method, {k.lower(): v for k, v in (headers or {}).items()}, origin_ok=lambda: origin)
 
 
 @pytest.mark.parametrize("ctype", ["text/plain", "application/x-www-form-urlencoded", "multipart/form-data", ""])
 def test_guard_writes_need_a_json_body(web, ctype):
-    """M6: an HTML form can post text/plain, urlencoded or multipart, never application/json."""
+    """An HTML form can post text/plain, urlencoded or multipart, never application/json."""
     response = _pre(web, "POST", {"Content-Type": ctype})
     assert response.status == 415 and response.body["error"]["code"] == "json_only"
 
@@ -94,61 +105,103 @@ def test_guard_checks_the_origin_of_writes_only(web):
     assert _pre(web, "GET", origin=False) is None
     for method in ("POST", "PUT", "PATCH", "DELETE"):
         assert _pre(web, method, json_ct) is None
+
+    def boom():
+        raise RuntimeError("origin check broke")
+
+    assert web.guard.precheck("POST", {"content-type": "application/json"}, origin_ok=boom).status == 403
     assert _pre(web, "OPTIONS", json_ct).status == 405
 
 
-def test_fallback_origin_check_for_hermes_without_its_own(web):
-    check = web.guard.fallback_origin_ok
-    assert check({}, host="127.0.0.1:9119", scheme="http", public_url="")                  # native client
-    assert check({"sec-fetch-site": "none"}, host="h", scheme="http", public_url="")
-    assert not check({"sec-fetch-site": "cross-site", "origin": "http://evil"}, host="h", scheme="http",
-                     public_url="")
-    assert not check({"sec-fetch-site": "same-site", "origin": "http://h:1"}, host="h", scheme="http",
-                     public_url="")
+def test_the_origin_rule_is_hermes_rule_for_cookie_writes(web):
+    check = web.guard.origin_ok
+    assert check({}, host="127.0.0.1:9119", scheme="http")                                    # native client
+    assert check({"sec-fetch-site": "none"}, host="h", scheme="http")
+    assert not check({"sec-fetch-site": "cross-site", "origin": "http://evil.example"}, host="h", scheme="http")
+    assert not check({"sec-fetch-site": "same-site", "origin": "http://h:1"}, host="h", scheme="http")
+    assert not check({"sec-fetch-site": "cross-site"}, host="h", scheme="http")                # no origin, a page
     assert check({"sec-fetch-site": "same-origin", "origin": "https://dash.example"}, host="internal:9119",
                  scheme="http", public_url="https://dash.example")
-    assert check({"origin": "http://127.0.0.1:9119"}, host="127.0.0.1:9119", scheme="http", public_url="")
+    assert check({"origin": "http://127.0.0.1:9119"}, host="127.0.0.1:9119", scheme="http")
     assert not check({"origin": "http://internal"}, host="internal", scheme="http", public_url="https://dash.example")
-    for bad in ("http://127.0.0.1:9119/path", "http://user@127.0.0.1:9119", "null", "file:///x"):
-        assert not check({"origin": bad}, host="127.0.0.1:9119", scheme="http", public_url=""), bad
-    assert not check({"origin": "http://127.0.0.1:5173"}, host="127.0.0.1:9119", scheme="http", public_url="")
+    for bad in ("http://127.0.0.1:9119/path", "http://user@127.0.0.1:9119", "null", "file:///x",
+                "http://127.0.0.1:9119, http://evil.example"):
+        assert not check({"origin": bad}, host="127.0.0.1:9119", scheme="http"), bad
+    assert not check({"origin": "http://127.0.0.1:5173"}, host="127.0.0.1:9119", scheme="http")
     assert check({"origin": "https://dash.example"}, host="internal", scheme="http",
-                 public_url="https://dash.example/")
+                 public_url="https://dash.example/hermes/")
+    assert not check({"origin": "http://h", "sec-fetch-site": "same-origin, cross-site"}, host="h", scheme="http")
 
 
-def test_host_actor_comes_from_the_guard(web, anchor):
-    actor = web.guard.host_actor()
-    perms = anchor.mod("ui.perms")
-    assert actor.role == perms.HOST and actor.user_id == "dashboard"
+_PRIVATE = re.compile(r"hermes_cli\.(plugin_host_http_auth|dashboard_auth\.|web_server|plugins_settings|plugins_state|"
+                      r"inventory|gateway_client|gateway_runtime|profiles\b|plugin_rpc)|tools\.hook_output_spill|"
+                      r"RUNTIME|status_lock|from \.\. import hermes\b|from \. import hermes\b")
+
+
+def test_the_page_reads_no_private_hermes_module():
+    """The settings page's code imports Hermes only through ``dsp.hermes_api`` (Hermes' own lint runs in the
+    contract suite against each ref); the sign-in check is Hermes' gate, not a private function."""
+    files = [PLUGIN_DIR / "dashboard" / "plugin_api.py", PLUGIN_DIR / "dsp" / "rpc.py", PLUGIN_DIR / "dsp" / "snapshot.py",
+             *sorted((PLUGIN_DIR / "dsp" / "web").glob("*.py"))]
+    hits = [(f.name, m.group(0)) for f in files for m in _PRIVATE.finditer(f.read_text(encoding="utf-8"))]
+    assert hits == []
+    for f in files:
+        text = f.read_text(encoding="utf-8")
+        assert not re.search(r"^\s*(from|import) (hermes_cli|gateway|agent|tools|hermes_constants)\b", text, re.M), f
 
 
 # ── reading ─────────────────────────────────────────────────────────────────────────────────────
 
 
-def test_meta_names_process_and_version(web):
-    body = web.call("GET", "/meta", process="gateway").body
-    assert body["plugin_version"] == "3.0.3" and body["api"] == 1 and body["process"] == "gateway"
-    assert body["features"]["guidance_ops"] is callable(getattr(web.ops, "set_guidance", None))
+def test_meta_names_version_api_and_the_rpc_methods(web):
+    body = web.call("GET", "/meta").body
+    assert body["plugin_version"] == "4.0.0" and body["api"] == 2 and body["mode"] == "snapshot"
+    assert body["features"]["rpc_methods"] == ["directory.guilds", "directory.guild", "members.search",
+                                               "users.resolve"]
+    assert body["act"] == {"discord": "/policy", "cli": "hermes ctx-discord-policy"}
+    assert not {"process", "surface", "runtime_api", "conflict"} & set(body)
 
 
 def test_overview_without_any_bot_explains_the_next_step(web):
     body = web.call("GET", "/overview").body
-    assert body["bots"] == [] and body["store"]["state"] == "missing"
-    assert "gateway" in body["next_step"].lower()
+    assert body["bots"] == [] and "start the Hermes gateway" in body["next_step"]
     assert body["operators"] == {"count": 1, "readable": True}
 
 
-def test_overview_lists_configured_and_known_servers(web):
+def test_overview_shows_each_servers_state_role_profiles_check_and_admission(web):
+    _directory(web, ((GUILD, "Example Server"), (GUILD2, "Second Server")))
     _bind(web)
-    web.ops.set_state(web.store, BOT, GUILD, "paused", by=OP, expected_rev=1)
-    _status_file(web, {BOT: {"owner_home": str(web.home)}})
+    web.ops.set_general_profile(web.store, BOT, "members", by=OP)
+    web.backend.report = FakeReport(changes=["default: discord.allowed_roles += " + ROLE], pending={
+        GUILD: "the server's route is new or changed and takes effect at the next gateway start"},
+        restart_needed=True)
+    web.backend.profile_checks["members"] = ("gateway.strict is not on",)
     body = web.call("GET", "/overview").body
-    (bot,) = body["bots"]
-    assert bot["id"] == BOT
-    (row,) = bot["guilds"]
-    assert (row["id"], row["state"], row["configured"], row["rev"]) == (GUILD, "paused", True, 2)
-    assert row["updated"]["by"] == OP and row["summary"]["ambient"] == 0
-    assert body["next_step"] is None
+    bot = body["bots"][0]
+    assert bot["id"] == BOT and bot["name"] == "Lamplighter" and bot["online"] is True
+    assert bot["general_profile"] == "members" and bot["general_check"]["ok"] is False
+    assert bot["configuration"]["available"] is True and bot["configuration"]["restart_needed"] is True
+    assert bot["configuration"]["changes"] == ["default: discord.allowed_roles += " + ROLE]
+    first, second = bot["guilds"]
+    assert first["id"] == GUILD and first["state"] == "pending" and first["configured"] is True
+    assert first["member_role"] == ROLE and first["member_role_name"] == "Members"
+    assert first["profiles"] == {"members": "members", "operators": None, "members_effective": "members",
+                                 "operators_effective": "default"}
+    assert first["member_check"] == {"profile": "members", "ok": False, "problems": ["gateway.strict is not on"]}
+    assert first["admission"] == {"admitted": False, "pending": web.backend.report.pending[GUILD]}
+    assert second == {**second, "state": "unbound", "configured": False, "member_role": None, "member_check": None,
+                      "admission": {"admitted": False, "pending": None}}
+    assert web.backend.checked == ["members"]                     # one check per profile, not per server
+    assert "protection" not in body and "other_profiles" not in body
+
+
+def test_overview_says_when_the_configuration_cannot_be_computed(web):
+    _bind(web)
+    web.backend.reconcile_error = type("Refused", (RuntimeError,), {})("x")
+    web.backend.reconcile_error.problems = ["profile 'members' is chosen both for members and for operators"]
+    bot = web.call("GET", "/overview").body["bots"][0]
+    assert bot["configuration"]["available"] is False and "chosen both" in bot["configuration"]["error"]
+    assert bot["guilds"][0]["admission"] == {"admitted": None, "pending": None}
 
 
 def test_overview_is_read_only_when_the_store_is_damaged(web):
@@ -156,79 +209,124 @@ def test_overview_is_read_only_when_the_store_is_damaged(web):
     (web.data / "policy.json").write_text("{not json", encoding="utf-8")
     body = web.call("GET", "/overview").body
     assert body["mode"] == "read-only" and body["store"]["state"] == "corrupt"
+    assert web.call("GET", "/meta").body["mode"] == "read-only"
 
 
-def test_guild_of_a_bot_this_profile_does_not_own_is_not_found(web):
-    assert web.call("GET", f"/guilds/{BOT}/{GUILD}").status == 404
+def test_a_bot_that_is_not_the_default_profiles_is_not_found(web):
     _bind(web)
-    body = web.call("GET", f"/guilds/{BOT}/{GUILD}").body
-    assert body["rev"] == 1 and body["state"] == "active" and body["settings"]["progress"]["grouping"] == "default"
-    assert web.call("GET", f"/guilds/{BOT}/{GUILD2}").status == 404
+    other = "900000000000000009"
+    assert web.call("GET", f"/guilds/{other}/{GUILD}").status == 404
+    assert web.call("GET", f"/guilds/{BOT}/900000000000000777").status == 404     # unknown server
+    assert web.call("GET", "/guilds/x/y").status == 404
 
 
-def test_schema_lists_sections_in_table_order_with_kinds(web):
+def test_the_bot_the_gateway_recorded_is_known_before_it_has_a_server(web, anchor):
+    anchor.mod("manage").record_bot(BOT, web.root)
+    assert [b["id"] for b in web.call("GET", "/overview").body["bots"]] == [BOT]
+
+
+def test_schema_lists_the_page_sections_and_the_read_only_fields(web):
     body = web.call("GET", "/schema").body
-    keys = [s["key"] for s in body["sections"]]
-    assert keys[:4] == ["channels", "identity", "guidance", "progress"]
-    fields = {f["path"]: f for s in body["sections"] for f in s["fields"]}
-    assert fields["conversation.ambient_channels"]["kind"] == "channel_list"
-    assert fields["worklog.archive_minutes"]["kind"] == "choice"
-    assert {c["value"] for c in fields["worklog.archive_minutes"]["choices"]} == {60, 1440, 4320, 10080}
-    assert fields["identity.wake_names"]["max_items"] == 5
-    assert "prompts.history" not in fields      # written only by the guidance operations
+    assert [s["key"] for s in body["sections"]] == ["identity", "guidance", "public_lanes", "operator_lane", "managers",
+                                                    "templates"]
+    paths = [f["path"] for s in body["sections"] for f in s["fields"]]
+    assert "prompts.history" not in paths and not set(paths) & {r["path"] for r in body["readonly"]}
+    assert [r["path"] for r in body["readonly"]] == ["state", "admission.member_role", "profiles.members",
+                                                     "profiles.operators", "conversation.ambient_channels",
+                                                     "conversation.excluded_channels", "identity.wake_names"]
+    assert body["states"] == ["unbound", "pending", "active", "paused"] and body["modes"] == ["ambient", "direct"]
+    assert "worklog_channel" not in body["placeholders"]
+    assert not {"archive_minutes", "groupings"} & set(body)
 
 
-def test_unknown_routes_and_wrong_methods(web):
-    assert web.call("GET", "/nope").status == 404
+def test_guild_body_carries_the_read_only_policy_and_says_where_to_act(web):
+    _directory(web)
     _bind(web)
-    for path in (f"/guilds/{BOT}/{GUILD}/state", f"/guilds/{BOT}/{GUILD}/guidance", "/preview",
-                 f"/guilds/{BOT}/{GUILD}/reset", f"/guilds/{BOT}/{GUILD}/import"):
-        response = web.call("GET", path, query={"state": "active"})   # M7: no change through GET
-        assert response.status == 405, path
-    assert web.store.read().guild(BOT, GUILD)["rev"] == 1
+    web.backend.report = FakeReport(admitted=[GUILD], let_in=[GUILD])
+    body = web.call("GET", f"/guilds/{BOT}/{GUILD}").body
+    assert body["state"] == "pending" and body["name"] == "Example Server"
+    assert body["policy"]["member_role"] == ROLE and body["policy"]["member_role_name"] == "Members"
+    assert body["policy"]["admission"] == {"admitted": True, "pending": None}
+    # Shown is what Hermes' configuration holds, not what the policy wants.
+    web.backend.report = FakeReport(admitted=[GUILD])
+    assert web.call("GET", f"/guilds/{BOT}/{GUILD}").body["policy"]["admission"] == {
+        "admitted": False, "pending": "Hermes' configuration does not hold it yet; an operator's apply writes it"}
+    web.backend.report = FakeReport(let_in=[GUILD], pending={GUILD: "paused"})
+    assert web.call("GET", f"/guilds/{BOT}/{GUILD}").body["policy"]["admission"] == {"admitted": True,
+                                                                                    "pending": None}
+    assert "/policy" in body["policy"]["how"] and "hermes ctx-discord-policy" in body["policy"]["how"]
+    assert set(body["readonly_paths"]) == {r["path"] for r in web.catalog.READONLY}
+    settings = body["settings"]
+    assert not {"progress", "worklog", "routing", "models"} & set(settings)
+    assert "greetings" not in settings["identity"] and "skills" not in settings["lanes"]
 
 
-# ── writing settings ────────────────────────────────────────────────────────────────────────────
+def test_the_everyone_role_is_named(web):
+    _directory(web)
+    _bind(web)
+    web.ops.set_member_role(web.store, BOT, GUILD, GUILD, by=OP)
+    assert web.call("GET", f"/guilds/{BOT}/{GUILD}").body["policy"]["member_role_name"] == "@everyone"
+
+
+@pytest.mark.parametrize("method,path", [
+    ("POST", f"/guilds/{BOT}/{GUILD}/state"), ("POST", f"/guilds/{BOT}/{GUILD}/routing"),
+    ("POST", f"/guilds/{BOT}/{GUILD}/routing/adopt"), ("GET", "/status"), ("GET", "/status/history"),
+    ("GET", "/hermes/profiles"), ("GET", "/hermes/skills"), ("GET", "/hermes/models")])
+def test_the_routes_of_removed_features_are_gone(web, method, path):
+    _bind(web)
+    before = web.store.read().guild(BOT, GUILD)
+    response = web.call(method, path, {"expected_rev": before["rev"], "state": "active"} if method == "POST" else None)
+    assert response.status == 404
+    assert web.store.read().guild(BOT, GUILD) == before
+
+
+def test_the_write_routes_are_exactly_these(web):
+    assert sorted(web.routes.WRITE_ROUTES) == [
+        ("PATCH", "/guilds/([^/]+)/([^/]+)"), ("POST", "/guilds/([^/]+)/([^/]+)/guidance"),
+        ("POST", "/guilds/([^/]+)/([^/]+)/guidance/restore"), ("POST", "/guilds/([^/]+)/([^/]+)/import"),
+        ("POST", "/guilds/([^/]+)/([^/]+)/reset"), ("POST", "/preview"), ("PUT", "/settings")]
+
+
+def test_unknown_routes_wrong_methods_and_head(web):
+    assert web.call("GET", "/nothing").status == 404
+    assert web.call("DELETE", "/meta").status == 405
+    assert web.call("HEAD", "/meta").status == 200
+
+
+# ── writing plain settings ──────────────────────────────────────────────────────────────────────
 
 
 def test_patch_writes_through_the_store_with_rev_and_audit(web):
     rev = _bind(web)
-    response = web.call("PATCH", f"/guilds/{BOT}/{GUILD}",
-                        {"expected_rev": rev, "section": "progress", "changes": {"progress.grouping": "rotate"}})
+    response = web.call("PATCH", f"/guilds/{BOT}/{GUILD}", {"expected_rev": rev, "section": "public_lanes",
+                                                           "changes": {"lanes.channel_history.max_limit": 20}})
     assert response.status == 200, response.body
     snap = web.store.read()
-    guild = snap.guild(BOT, GUILD)
-    assert guild["progress"]["grouping"] == "rotate" and guild["rev"] == rev + 1   # M3: rev bumped by the store
-    assert guild["updated_by"] == "dashboard"
-    last = snap.data["audit"][-1]
-    assert (last["field"], last["by"], last["via"]) == ("progress.grouping", "dashboard", "dashboard")
+    assert snap.guild(BOT, GUILD)["lanes"]["channel_history"]["max_limit"] == 20
+    assert snap.guild(BOT, GUILD)["rev"] == rev + 1 and snap.guild(BOT, GUILD)["updated_by"] == "dashboard"
+    assert snap.data["audit"][-1]["via"] == "dashboard" and snap.data["audit"][-1]["by"] == "dashboard"
     assert response.body["guild"]["rev"] == rev + 1
 
 
 def test_patch_with_a_stale_revision_is_a_conflict(web):
-    """M4: the second write with the same expected_rev must not overwrite the first."""
     rev = _bind(web)
-    body = {"expected_rev": rev, "section": "progress", "changes": {"progress.grouping": "rotate"}}
+    body = {"expected_rev": rev, "section": "identity", "changes": {"identity.bot_name": "Lamp"}}
     assert web.call("PATCH", f"/guilds/{BOT}/{GUILD}", body).status == 200
-    body["changes"] = {"progress.grouping": "separate"}
-    response = web.call("PATCH", f"/guilds/{BOT}/{GUILD}", body)
-    assert response.status == 409
-    error = response.body["error"]
-    assert error["code"] == "conflict" and response.body["current_rev"] == rev + 1
-    assert response.body["updated_by"] == "dashboard" and response.body["updated_by_label"]
-    assert web.store.read().guild(BOT, GUILD)["progress"]["grouping"] == "rotate"
+    stale = web.call("PATCH", f"/guilds/{BOT}/{GUILD}", dict(body, changes={"identity.bot_name": "Other"}))
+    assert stale.status == 409 and stale.body["current_rev"] == rev + 1
+    assert stale.body["updated_by_label"] == "the Hermes settings page"
+    assert web.store.read().guild(BOT, GUILD)["identity"]["bot_name"] == "Lamp"
 
 
 @pytest.mark.parametrize("changes,section,field", [
-    ({"worklog.archive_minutes": 7}, "worklog", "worklog.archive_minutes"),
-    ({"conversation.ambient_channels": ["x"]}, "channels", "conversation.ambient_channels"),
-    ({"identity.wake_names": ["a", "b", "c", "d", "e", "f"]}, "identity", "identity.wake_names"),
+    ({"lanes.channel_history.max_limit": 0}, "public_lanes", "lanes.channel_history.max_limit"),
+    ({"managers.mode": "everyone"}, "managers", "managers.mode"),
+    ({"identity.bot_name": "x" * 33}, "identity", "identity.bot_name"),
+    ({"conversation.language": ""}, "identity", "conversation.language"),
 ])
 def test_patch_validates_in_the_server(web, changes, section, field):
-    """M2: validation is the store's strict validate_guild, whatever the browser checked."""
     rev = _bind(web)
-    response = web.call("PATCH", f"/guilds/{BOT}/{GUILD}", {"expected_rev": rev, "section": section,
-                                                           "changes": changes})
+    response = web.call("PATCH", f"/guilds/{BOT}/{GUILD}", {"expected_rev": rev, "section": section, "changes": changes})
     assert response.status == 422 and response.body["error"]["field"] == field
     assert web.store.read().guild(BOT, GUILD)["rev"] == rev
 
@@ -236,159 +334,273 @@ def test_patch_validates_in_the_server(web, changes, section, field):
 def test_patch_refuses_paths_outside_the_named_section_and_unknown_sections(web):
     rev = _bind(web)
     url = f"/guilds/{BOT}/{GUILD}"
-    stray = web.call("PATCH", url, {"expected_rev": rev, "section": "progress",
-                                    "changes": {"progress.grouping": "rotate", "worklog.channel": CHANNEL}})
-    assert stray.status == 422
-    assert web.call("PATCH", url, {"expected_rev": rev, "section": "operators", "changes": {}}).status == 422
-    assert web.call("PATCH", url, {"expected_rev": rev, "section": "nope",
-                                   "changes": {"progress.grouping": "rotate"}}).status == 422
+    wrong = web.call("PATCH", url, {"expected_rev": rev, "section": "identity", "changes": {"managers.mode": "role"}})
+    assert wrong.status == 422 and wrong.body["error"]["field"] == "managers.mode"
+    for section in ("progress", "worklog", "routing", "model", "channels", None):
+        response = web.call("PATCH", url, {"expected_rev": rev, "section": section,
+                                           "changes": {"identity.bot_name": "x"}})
+        assert response.status == 422, section
+    for gone in ("progress.grouping", "worklog.channel", "lanes.skills", "identity.reaction_emoji"):
+        assert web.call("PATCH", url, {"expected_rev": rev, "section": "public_lanes",
+                                       "changes": {gone: None}}).status == 422, gone
+    assert web.call("PATCH", url, {"expected_rev": rev, "section": "identity", "changes": {"identity.bot_name": "x"},
+                                   "root": "/elsewhere"}).status == 422            # no store named in the body
+    assert web.call("PATCH", url, {"expected_rev": "1", "section": "identity",
+                                   "changes": {"identity.bot_name": "x"}}).status == 422
     assert web.store.read().guild(BOT, GUILD)["rev"] == rev
 
 
-def test_patch_takes_the_store_from_the_route_scope_never_from_the_body(web, tmp_path):
-    """M12: a home or profile in the body is an unknown key, not a redirect to another store."""
-    rev = _bind(web)
-    other = tmp_path / "other-home"
-    response = web.call("PATCH", f"/guilds/{BOT}/{GUILD}", {
-        "expected_rev": rev, "section": "progress", "changes": {"progress.grouping": "rotate"},
-        "home": str(other), "profile": "other"})
-    assert response.status == 422 and response.body["error"]["field"] in ("home", "profile")
-    assert not (other / "plugin-data").exists()
-
-
-def test_patch_needs_an_integer_revision(web):
-    _bind(web)
-    for rev in (None, "1", True, 1.5):
-        response = web.call("PATCH", f"/guilds/{BOT}/{GUILD}", {"expected_rev": rev, "section": "progress",
-                                                               "changes": {"progress.grouping": "rotate"}})
-        assert response.status == 422 and response.body["error"]["field"] == "expected_rev", rev
-
-
-def test_patch_refuses_a_skill_the_target_profile_lacks(web):
-    rev = _bind(web)
-    web.backend.skills_by_profile[str(web.home)] = frozenset({"faq-lookup"})
-    response = web.call("PATCH", f"/guilds/{BOT}/{GUILD}", {"expected_rev": rev, "section": "public_lanes",
-                                                           "changes": {"lanes.skills": ["missing-one"]}})
-    assert response.status == 422
-    assert [f["code"] for f in response.body["error"]["findings"]] == ["skill_missing"]
-    ok = web.call("PATCH", f"/guilds/{BOT}/{GUILD}", {"expected_rev": rev, "section": "public_lanes",
-                                                     "changes": {"lanes.skills": ["faq-lookup"]}})
-    assert ok.status == 200 and ok.body["warnings"] == []
-
-
-def test_writes_are_refused_while_the_store_is_damaged(web):
-    web.data.mkdir(parents=True, exist_ok=True)
-    (web.data / "policy.json").write_text("{not json", encoding="utf-8")
-    _status_file(web, {BOT: {}})
-    response = web.call("POST", f"/guilds/{BOT}/{GUILD}/state", {"expected_rev": 0, "state": "active"})
-    assert response.status == 423
-
-
-# ── lifecycle ───────────────────────────────────────────────────────────────────────────────────
-
-
-def test_activate_pause_resume_and_purge(web):
-    _status_file(web, {BOT: {}})
-    url = f"/guilds/{BOT}/{GUILD}/state"
-    response = web.call("POST", url, {"expected_rev": 0, "state": "active"})
-    assert response.status == 200 and response.body["guild"]["state"] == "active"
-    assert web.store.read().guild(BOT, GUILD)["bound_by"] == "dashboard"
-    assert web.call("POST", url, {"expected_rev": 1, "state": "paused"}).body["guild"]["state"] == "paused"
-    assert web.call("POST", url, {"expected_rev": 1, "state": "active"}).status == 409
-    assert web.call("POST", url, {"expected_rev": 2, "state": "active"}).body["guild"]["state"] == "active"
-    held = web.data / "notify-state.json"                 # the operator messages keep the last guidance per server
-    held.write_text(json.dumps({f"guidance:{BOT}:{GUILD}": {"text": "held copy", "at": 1.0}}), encoding="utf-8")
-    purged = web.call("POST", url, {"expected_rev": 3, "state": "unbound", "purge": True})
-    assert purged.status == 200 and purged.body["purged"] is True
+def test_a_server_without_settings_cannot_be_created_by_the_page(web):
+    _directory(web)
+    _bind(web, GUILD2)
+    response = web.call("PATCH", f"/guilds/{BOT}/{GUILD}", {"expected_rev": 0, "section": "identity",
+                                                           "changes": {"identity.bot_name": "x"}})
+    assert response.status == 404 and response.body["error"]["code"] == "not_configured"
     assert web.store.read().guild(BOT, GUILD) is None
-    assert json.loads(held.read_text(encoding="utf-8")) == {}              # a deleted server leaves none behind
-    assert web.call("POST", url, {"expected_rev": 0, "state": "sideways"}).status == 422
 
 
-def test_state_change_of_an_unknown_guild_needs_activation_first(web):
-    _status_file(web, {BOT: {}})
-    response = web.call("POST", f"/guilds/{BOT}/{GUILD}/state", {"expected_rev": 0, "state": "paused"})
-    assert response.status == 404
+READONLY_VALUES = {
+    "state": "active", "admission.member_role": ROLE2, "profiles.members": "community",
+    "profiles.operators": "work", "profiles.set_by": "dashboard", "profiles.set_at": "2026-01-01T00:00:00Z",
+    "conversation.ambient_channels": [CHANNEL2], "conversation.excluded_channels": [CHANNEL2],
+    "identity.wake_names": ["lamp"], "rev": 99, "bound_by": "dashboard", "updated_by": "dashboard",
+}
 
 
-# ── guidance, reset, routing: operations of other layers ────────────────────────────────────────
-
-
-def test_guidance_without_the_guidance_operations_saves_the_text_without_history(web, monkeypatch):
-    monkeypatch.delattr(web.ops, "set_guidance", raising=False)
-    monkeypatch.delattr(web.ops, "restore_guidance", raising=False)
+@pytest.mark.parametrize("path", sorted(READONLY_VALUES))
+@pytest.mark.parametrize("section", ["identity", "managers"])
+def test_the_page_cannot_set_a_field_that_reaches_hermes_configuration(web, path, section):
+    """Protection: state, member role, profiles, channels and wake names are written by an operator's action
+    only; a form names them in vain, under any section."""
     rev = _bind(web)
-    response = web.call("POST", f"/guilds/{BOT}/{GUILD}/guidance", {"expected_rev": rev, "text": "Be kind."})
-    assert response.status == 200 and response.body["history"] is False
+    before = web.store.read().guild(BOT, GUILD)
+    response = web.call("PATCH", f"/guilds/{BOT}/{GUILD}", {"expected_rev": rev, "section": section,
+                                                           "changes": {path: READONLY_VALUES[path]}})
+    assert response.status == 422 and response.body["error"]["code"] == "config_effective", response.body
+    assert response.body["error"]["field"] == path and "/policy" in response.body["error"]["message"]
+    reset = web.call("POST", f"/guilds/{BOT}/{GUILD}/reset", {"expected_rev": rev, "section": section, "paths": [path]})
+    assert reset.status == 422 and reset.body["error"]["code"] == "config_effective"
+    assert web.store.read().guild(BOT, GUILD) == before
+
+
+def test_resetting_a_whole_section_touches_only_its_own_fields(web):
+    rev = _bind(web)
+    web.ops.update_fields(web.store, BOT, GUILD, {"identity.wake_names": ["lamp"], "identity.bot_name": "Lamp"},
+                          by=OP)
+    rev = web.store.read().guild(BOT, GUILD)["rev"]
+    response = web.call("POST", f"/guilds/{BOT}/{GUILD}/reset", {"expected_rev": rev, "section": "identity"})
+    assert response.status == 200, response.body
     guild = web.store.read().guild(BOT, GUILD)
-    assert guild["prompts"]["guild"] == "Be kind." and guild["rev"] == rev + 1
-    assert web.call("POST", f"/guilds/{BOT}/{GUILD}/guidance/restore",
-                    {"expected_rev": rev + 1, "sha256": "0" * 64}).status == 501
+    assert guild["identity"] == {"bot_name": "", "wake_names": ["lamp"]}             # wake names untouched
+    assert guild["admission"]["member_role"] == ROLE and guild["state"] == "pending"
 
 
-def test_guidance_uses_the_shared_operation_when_it_exists(web, monkeypatch):
-    calls = []
+# The schema leaf paths and, for each, a valid value that differs from the base server below.
+ALTERNATE = {
+    "state": "paused", "identity.bot_name": "Other", "identity.wake_names": ["other"],
+    "conversation.ambient_channels": [CHANNEL2], "conversation.excluded_channels": [CHANNEL2],
+    "conversation.language": "English", "prompts.guild": "Other text", "prompts.guild_in_operator_lane": True,
+    "prompts.history": [{"sha256": "a" * 64, "by": "x", "at": "2026-01-01T00:00:00Z", "text": "t"}],
+    "prompts.template_overrides": {"direct": "Other template"}, "lanes.channel_history.enabled": False,
+    "lanes.channel_history.max_limit": 5, "lanes.permalink_hydration": False,
+    "operator_lane.channel_hydration": True, "managers.mode": "role", "managers.role_ids": [ROLE2],
+    "audit_channel": CHANNEL2, "admission.member_role": ROLE2, "profiles.members": "community",
+    "profiles.operators": "work", "profiles.set_by": "someone", "profiles.set_at": "2026-02-02T00:00:00Z",
+}
 
-    def set_guidance(store, bot, guild, text, *, by, via, expected_rev, prompt_cap):
-        calls.append((bot, guild, text, by, via, expected_rev, prompt_cap))
-        return web.ops.update_fields(store, bot, guild, {"prompts.guild": text}, by=by, expected_rev=expected_rev)
 
-    monkeypatch.setattr(web.ops, "set_guidance", set_guidance, raising=False)
+def test_every_store_field_that_reaches_the_configuration_is_read_only_on_the_page(web, anchor):
+    """Derived from the operator's own planning (``manage.plan_for``): every field whose change changes what an
+    ``apply`` would write is read-only here, and every field the page edits changes nothing there."""
+    manage, capabilities = anchor.mod("manage"), anchor.mod("capabilities")
+    caps = capabilities.Capabilities(mention_patterns=True, shared_session_channels=True)
+    base = web.schema.guild_defaults()
+    for path, value in {"state": "active", "admission.member_role": ROLE, "profiles.members": "members",
+                        "conversation.ambient_channels": [CHANNEL], "identity.wake_names": ["lamp"]}.items():
+        web.catalog.put(base, path, value)
+    base, _ = web.schema.validate_guild(base)
+
+    def plan(guild):
+        # A bot without a general member profile gets no server routes at all (the catch-all needs one), so
+        # every field would look ineffective: the plan is derived for a bot that has one.
+        bot = {"guilds": {GUILD: guild}, "general_profile": "general"}
+        snap = web.file.Snapshot("ok", {"schema": 2, "bots": {BOT: bot}, "audit": []})
+        return manage.plan_for(snap, BOT, root=web.root, caps=caps).desired
+
+    reference = plan(base)
+    assert [s.guild_id for s in reference.servers] == [GUILD], "the reference plan must route the server"
+    store_owned = {"rev", "bound_by", "bound_at", "updated_by", "updated_at"}
+    leaves = [p for p in web.schema.field_paths() if p not in store_owned]
+    assert sorted(leaves) == sorted(ALTERNATE), "a new schema field needs an alternate value here"
+    effective = set()
+    for path in leaves:
+        changed = copy.deepcopy(base)
+        web.catalog.put(changed, path, copy.deepcopy(ALTERNATE[path]))
+        changed, _ = web.schema.validate_guild(changed)
+        if plan(changed) != reference:
+            effective.add(path)
+    assert effective == {r["path"] for r in web.catalog.READONLY}
+    assert not effective & web.catalog.WRITABLE
+    assert web.catalog.WRITABLE <= set(leaves) and web.catalog.READONLY_PATHS <= set(leaves)
+
+
+# ── guidance ────────────────────────────────────────────────────────────────────────────────────
+
+
+def test_guidance_is_saved_with_history_and_restored(web):
     rev = _bind(web)
-    web.backend.settings["guild_prompt_max_chars"] = 1234
-    response = web.call("POST", f"/guilds/{BOT}/{GUILD}/guidance", {"expected_rev": rev, "text": "Hi"})
-    assert response.status == 200 and response.body["history"] is True
-    assert calls == [(BOT, GUILD, "Hi", "dashboard", "dashboard", rev, 1234)]
+    url = f"/guilds/{BOT}/{GUILD}/guidance"
+    first = web.call("POST", url, {"expected_rev": rev, "text": "Be kind."})
+    assert first.status == 200 and first.body["history"] is True
+    second = web.call("POST", url, {"expected_rev": rev + 1, "text": "Be brief."})
+    assert second.status == 200
+    history = second.body["guild"]["guidance"]["history"]
+    assert [h["chars"] for h in history] == [9, 8] and history[0]["label"] == "the Hermes settings page"
+    old = web.store.read().guild(BOT, GUILD)["prompts"]["history"][0]["sha256"]
+    restored = web.call("POST", f"{url}/restore", {"expected_rev": rev + 2, "sha256": old})
+    assert restored.status == 200 and web.store.read().guild(BOT, GUILD)["prompts"]["guild"] == "Be kind."
+    gone = web.call("POST", f"{url}/restore", {"expected_rev": rev + 3, "sha256": "f" * 64})
+    assert gone.status == 404
 
 
-def test_guidance_longer_than_the_operator_cap_is_refused(web, monkeypatch):
-    monkeypatch.delattr(web.ops, "set_guidance", raising=False)
+def test_guidance_longer_than_the_operator_cap_is_refused_and_patch_never_writes_it(web):
     rev = _bind(web)
     web.backend.settings["guild_prompt_max_chars"] = 10
     response = web.call("POST", f"/guilds/{BOT}/{GUILD}/guidance", {"expected_rev": rev, "text": "x" * 11})
-    assert response.status == 422 and response.body["error"]["field"] == "prompts.guild"
+    assert response.status == 422
+    patch = web.call("PATCH", f"/guilds/{BOT}/{GUILD}", {"expected_rev": rev, "section": "guidance",
+                                                        "changes": {"prompts.guild": "x"}})
+    assert patch.status == 422 and patch.body["error"]["field"] == "prompts.guild"
+    history = web.call("PATCH", f"/guilds/{BOT}/{GUILD}", {"expected_rev": rev, "section": "guidance",
+                                                          "changes": {"prompts.history": []}})
+    assert history.status == 422 and web.store.read().guild(BOT, GUILD)["rev"] == rev
 
 
-def test_reset_and_routing_answer_not_available_without_their_operations(web, monkeypatch):
-    for name in ("reset_fields", "set_routing", "adopt_routing", "restore_guidance"):
-        monkeypatch.delattr(web.ops, name, raising=False)
+def test_resetting_the_guidance_saves_an_empty_version(web):
     rev = _bind(web)
-    base = f"/guilds/{BOT}/{GUILD}"
-    assert web.call("POST", base + "/reset", {"expected_rev": rev, "section": "progress"}).status == 501
-    assert web.call("POST", base + "/routing", {"expected_rev": rev, "profile": None}).status == 501
-    assert web.call("POST", base + "/routing/adopt", {"expected_rev": rev}).status == 501
-    assert web.call("POST", base + "/guidance/restore", {"expected_rev": rev, "sha256": "a" * 64}).status == 501
-
-
-def test_reset_passes_the_section_paths_to_the_shared_operation(web, monkeypatch):
-    seen = {}
-
-    def reset_fields(store, bot, guild, paths, *, by, via, expected_rev):
-        seen.update(paths=sorted(paths), by=by, via=via, rev=expected_rev)
-        return store.read()
-
-    monkeypatch.setattr(web.ops, "reset_fields", reset_fields, raising=False)
-    rev = _bind(web)
-    response = web.call("POST", f"/guilds/{BOT}/{GUILD}/reset", {"expected_rev": rev, "section": "worklog"})
+    web.call("POST", f"/guilds/{BOT}/{GUILD}/guidance", {"expected_rev": rev, "text": "Be kind."})
+    response = web.call("POST", f"/guilds/{BOT}/{GUILD}/reset", {"expected_rev": rev + 1, "section": "guidance",
+                                                                "paths": ["prompts.guild"]})
     assert response.status == 200
-    assert seen == {"paths": ["worklog.archive_minutes", "worklog.channel", "worklog.final_to_origin"],
-                    "by": "dashboard", "via": "dashboard", "rev": rev}
+    guild = web.store.read().guild(BOT, GUILD)
+    assert guild["prompts"]["guild"] == "" and [h["text"] for h in guild["prompts"]["history"]] == ["Be kind.", ""]
+    assert web.call("POST", f"/guilds/{BOT}/{GUILD}/reset", {"expected_rev": rev + 2, "section": "guidance",
+                                                            "paths": ["prompts.guild", "prompts.history"]}).status == 422
 
 
-# ── import / export ─────────────────────────────────────────────────────────────────────────────
+def test_an_operation_without_a_revision_check_is_not_called(web, monkeypatch):
+    calls = []
+
+    def reset_fields(store, bot, guild, paths, *, by):
+        calls.append(paths)
+
+    monkeypatch.setattr(web.ops, "reset_fields", reset_fields)
+    rev = _bind(web)
+    response = web.call("POST", f"/guilds/{BOT}/{GUILD}/reset", {"expected_rev": rev, "section": "public_lanes"})
+    assert response.status == 501 and calls == []
+
+
+# ── export and import ───────────────────────────────────────────────────────────────────────────
 
 
 def test_export_and_import_round_trip_with_rev(web):
     rev = _bind(web)
     exported = web.call("GET", f"/guilds/{BOT}/{GUILD}/export").body
+    assert exported["schema"] == 2 and exported["bots"][BOT]["guilds"][GUILD]["admission"]["member_role"] == ROLE
     exported["bots"][BOT]["guilds"][GUILD]["identity"]["bot_name"] = "Imported"
     url = f"/guilds/{BOT}/{GUILD}/import"
     assert web.call("POST", url, {"expected_rev": rev + 5, "document": exported}).status == 409
     response = web.call("POST", url, {"expected_rev": rev, "document": exported})
-    assert response.status == 200
+    assert response.status == 200 and response.body["changed"] is True and response.body["ignored"] == []
     assert web.store.read().guild(BOT, GUILD)["identity"]["bot_name"] == "Imported"
-    bad = web.call("POST", url, {"expected_rev": rev + 1, "document": {"operators": [OP]}})
+    bad = web.call("POST", url, {"expected_rev": rev + 1, "document": {"managers": {"mode": "everyone"}}})
     assert bad.status == 422
+
+
+def test_an_import_cannot_set_a_field_that_reaches_hermes_configuration(web):
+    """Protection: a settings file is plain settings. Its state, member role, profiles, channels and wake names
+    are not taken over (they would reach Hermes' configuration with the next operator action), and the answer
+    names them."""
+    rev = _bind(web)
+    before = web.store.read().guild(BOT, GUILD)
+    document = copy.deepcopy(before)
+    document.update(state="active", admission={"member_role": ROLE2},
+                    profiles={"members": "community", "operators": "work", "set_by": "x", "set_at": None})
+    document["conversation"]["ambient_channels"] = [CHANNEL2]
+    document["conversation"]["excluded_channels"] = [CHANNEL2]
+    document["identity"]["wake_names"] = ["lamp"]
+    document["identity"]["bot_name"] = "Imported"
+    document["prompts"]["history"] = [{"sha256": "a" * 64, "by": "forged", "at": "2020-01-01T00:00:00Z",
+                                       "text": "forged"}]
+    response = web.call("POST", f"/guilds/{BOT}/{GUILD}/import", {"expected_rev": rev, "document": document})
+    assert response.status == 200, response.body
+    assert response.body["ignored"] == ["state", "admission.member_role", "profiles.members", "profiles.operators",
+                                        "conversation.ambient_channels", "conversation.excluded_channels",
+                                        "identity.wake_names"]
+    after = web.store.read().guild(BOT, GUILD)
+    assert after["identity"]["bot_name"] == "Imported"
+    for row in web.anchor.mod("web.catalog").READONLY:
+        assert web.catalog.get(after, row["path"]) == web.catalog.get(before, row["path"]), row["path"]
+    assert after["profiles"] == before["profiles"] and after["prompts"]["history"] == before["prompts"]["history"]
+
+
+def test_an_import_needs_a_server_an_operator_activated(web):
+    _directory(web)
+    _bind(web, GUILD2)
+    payload = web.schema.guild_defaults()
+    payload["state"] = "active"
+    response = web.call("POST", f"/guilds/{BOT}/{GUILD}/import", {"expected_rev": 0, "document": payload})
+    assert response.status == 404 and response.body["error"]["code"] == "not_configured"
+    assert web.store.read().guild(BOT, GUILD) is None
+
+
+def test_importing_the_current_settings_changes_nothing(web):
+    rev = _bind(web)
+    exported = web.call("GET", f"/guilds/{BOT}/{GUILD}/export").body
+    audit_before = len(web.store.read().data["audit"])
+    url = f"/guilds/{BOT}/{GUILD}/import"
+    response = web.call("POST", url, {"expected_rev": rev, "document": exported})
+    assert response.status == 200 and response.body["changed"] is False
+    snap = web.store.read()
+    assert snap.guild(BOT, GUILD)["rev"] == rev and len(snap.data["audit"]) == audit_before
+    assert web.call("POST", url, {"expected_rev": rev + 5, "document": exported}).status == 409
+
+
+def test_an_import_without_a_section_keeps_what_is_set_and_the_history(web):
+    rev = _bind(web)
+    web.call("POST", f"/guilds/{BOT}/{GUILD}/guidance", {"expected_rev": rev, "text": "Be kind."})
+    before = web.store.read().guild(BOT, GUILD)
+    response = web.call("POST", f"/guilds/{BOT}/{GUILD}/import",
+                        {"expected_rev": rev + 1, "document": {"identity": {"bot_name": "Imported"}}})
+    assert response.status == 200, response.body
+    after = web.store.read().guild(BOT, GUILD)
+    assert after["prompts"] == before["prompts"] and after["identity"]["bot_name"] == "Imported"
+    assert web.call("POST", f"/guilds/{BOT}/{GUILD}/import", {"expected_rev": rev + 2, "document": {
+        "bots": {BOT: {"guilds": {GUILD: {}, GUILD2: {}}}}}}).status == 422
+
+
+def test_writes_on_a_damaged_store_are_read_only(web):
+    _bind(web)
+    (web.data / "policy.json").write_text("{not json", encoding="utf-8")
+    web.anchor.mod("manage").record_bot(BOT, web.root)
+    for method, path, body in (
+            ("PATCH", f"/guilds/{BOT}/{GUILD}", {"expected_rev": 1, "section": "identity",
+                                                "changes": {"identity.bot_name": "x"}}),
+            ("POST", f"/guilds/{BOT}/{GUILD}/guidance", {"expected_rev": 1, "text": "x"}),
+            ("POST", f"/guilds/{BOT}/{GUILD}/import", {"expected_rev": 1, "document": {}})):
+        assert web.call(method, path, body).status == 423, path
+
+
+def test_a_busy_store_answers_unavailable(web, monkeypatch):
+    rev = _bind(web)
+
+    def locked(*args, **kwargs):
+        raise web.file.StoreError("could not lock policy.json.lock")
+
+    monkeypatch.setattr(web.ops, "update_fields", locked)
+    response = web.call("PATCH", f"/guilds/{BOT}/{GUILD}", {"expected_rev": rev, "section": "identity",
+                                                           "changes": {"identity.bot_name": "x"}})
+    assert response.status == 503 and "busy" in response.body["error"]["message"]
 
 
 # ── preview ─────────────────────────────────────────────────────────────────────────────────────
@@ -404,9 +616,23 @@ def test_preview_assembles_the_unsaved_draft_and_writes_nothing(web):
     body = response.body
     assert "> Talk about" in body["text"] and body["guidance"] == "included"
     assert [s["kind"] for s in body["sections"]] == ["frame", "capability", "conversation", "guidance"]
-    assert body["check"]["chars"] == len("Talk about {server_name}. {botname}")
-    assert "{botname}" in body["unknown_placeholders"] and body["budget"] == 9500
+    assert body["capability_source"] == "runtime" and body["budget"] == 9500
+    assert "{botname}" in body["unknown_placeholders"]
     assert path.stat().st_mtime_ns == before and web.store.read().guild(BOT, GUILD)["rev"] == rev
+
+
+@pytest.mark.parametrize("lane", ["public", "operator"])
+@pytest.mark.parametrize("history", [True, False])
+def test_preview_shows_exactly_the_capability_section_a_turn_gets(web, anchor, lane, history):
+    """One source: the page's capability section is ``dsp.turn.context.capability_text`` for the same server."""
+    rev = _bind(web)
+    web.ops.update_fields(web.store, BOT, GUILD, {"lanes.channel_history.enabled": history,
+                                                  "lanes.channel_history.max_limit": 37}, by=OP,
+                          expected_rev=rev)
+    body = web.call("POST", "/preview", {"bot": BOT, "guild": GUILD, "lane": lane, "mode": "direct"}).body
+    expected = anchor.mod("turn.context").capability_text(lane, web.store.read().guild(BOT, GUILD))
+    assert [s["text"] for s in body["sections"] if s["kind"] == "capability"] == [expected.strip("\n")]
+    assert expected in body["text"] and ("up to 37 recent messages" in expected) is (lane == "public" and history)
 
 
 def test_preview_in_the_operator_lane_leaves_guidance_out_by_default(web):
@@ -416,29 +642,32 @@ def test_preview_in_the_operator_lane_leaves_guidance_out_by_default(web):
     assert body["guidance"] == "excluded_operator_lane" and "Some guidance" not in body["text"]
 
 
-def test_preview_refuses_unknown_lanes(web):
+@pytest.mark.parametrize("lane,mode", [("root", "direct"), ("public", "worklog"), ("public", "reaction_wakeup")])
+def test_preview_refuses_unknown_lanes_and_modes(web, lane, mode):
     _bind(web)
-    assert web.call("POST", "/preview", {"bot": BOT, "guild": GUILD, "lane": "root", "mode": "direct"}).status == 422
+    assert web.call("POST", "/preview", {"bot": BOT, "guild": GUILD, "lane": lane, "mode": mode}).status == 422
 
 
-# ── global settings (Hermes configuration) ──────────────────────────────────────────────────────
+# ── global settings (the default profile's config.yaml) ─────────────────────────────────────────
 
 
-def test_settings_round_trip_through_the_hermes_writer_with_digest(web):
+def test_settings_round_trip_with_digest_and_the_apply_hint(web):
     got = web.call("GET", "/settings").body
     assert got["values"]["operators"] == [OP] and got["readable"] is True
-    assert set(got["values"]) >= {"operators", "frame_prompt", "operator_label", "guild_prompt_max_chars",
-                                  "notify_operators"}
+    assert set(got["values"]) == {"operators", "frame_prompt", "operator_label", "guild_prompt_max_chars",
+                                  "notify_operators", "member_search"}
+    assert {k["key"] for k in got["keys"]} == set(got["values"])
     response = web.call("PUT", "/settings", {"expected_digest": got["digest"],
                                              "values": {"operators": [OP, "900000000000000012"],
                                                         "operator_label": "the host"}})
     assert response.status == 200, response.body
-    # #268: the text form Hermes' own settings form saves (its writer refuses a list for this text field)
     assert web.backend.writes == [{"operators": f"{OP}, 900000000000000012", "operator_label": "the host"}]
     assert response.body["values"]["operators"] == [OP, "900000000000000012"]
-    assert web.backend.events == [["operator_label", "operators"]]
-    assert response.body["digest"] != got["digest"]
-    assert not (web.data / "policy.json").exists()      # M8: never the policy store
+    assert response.body["apply_needed"] is True and web.backend.events == [["operator_label", "operators"]]
+    again = web.call("PUT", "/settings", {"expected_digest": response.body["digest"],
+                                          "values": {"operator_label": "the owner"}})
+    assert again.status == 200 and again.body["apply_needed"] is False
+    assert not (web.data / "policy.json").exists()      # never the policy store
 
 
 def test_settings_conflict_and_validation(web):
@@ -451,14 +680,14 @@ def test_settings_conflict_and_validation(web):
                           ({"guild_prompt_max_chars": 20001}, "guild_prompt_max_chars"),
                           ({"operator_label": "two\nlines"}, "operator_label"),
                           ({"notify_operators": "yes"}, "notify_operators"),
-                          ({"unknown_key": 1}, "unknown_key")):
+                          ({"locked_profiles": "x"}, "locked_profiles"),
+                          ({"bot_messages": "member"}, "bot_messages")):
         response = web.call("PUT", "/settings", {"expected_digest": digest, "values": values})
         assert response.status == 422 and response.body["error"]["field"] == field, values
     assert web.backend.writes == []
 
 
-def test_settings_are_not_written_over_an_unreadable_configuration(web):
-    """M9: a broken config.yaml is never overwritten from a fallback copy."""
+def test_settings_are_not_written_over_an_unreadable_or_managed_configuration(web):
     web.backend.unreadable = True
     got = web.call("GET", "/settings").body
     assert got["readable"] is False and got["values"]["operators"] == []
@@ -466,384 +695,76 @@ def test_settings_are_not_written_over_an_unreadable_configuration(web):
     assert response.status == 423 and web.backend.writes == []
     web.backend.unreadable, web.backend.managed = False, True
     digest = web.call("GET", "/settings").body["digest"]
-    assert web.call("PUT", "/settings", {"expected_digest": digest,
-                                         "values": {"operator_label": "x"}}).status == 423
+    assert web.call("PUT", "/settings", {"expected_digest": digest, "values": {"operator_label": "x"}}).status == 423
 
 
-# ── status and audit ────────────────────────────────────────────────────────────────────────────
-
-
-def test_status_reads_the_gateway_status_file_and_the_page_heartbeat(web):
-    assert web.call("GET", "/status").body["status"] is None
-    web.data.mkdir(parents=True, exist_ok=True)
-    (web.data / "status.json").write_text(json.dumps({
-        "status_schema": 1, "pid": 4242, "plugin_version": "3.0.0", "hermes_version": "0.23.1",
-        "written_at": 1.0, "armed": {"k": {"profile": "default"}},
-        "interventions": {"A1[default]": {"klass": "S", "outcome": "ok", "reason": "in_process", "probe": "x",
-                                          "at": 1.0}}}), encoding="utf-8")
-    body = web.call("GET", "/status").body
-    assert body["pid"] == 4242 and body["armed_profiles"] == ["default"]
-    assert body["interventions"][0]["id"] == "A1[default]"
-    assert body["page"]["process"] == "dashboard"            # the request itself left a heartbeat
-    assert web.call("GET", "/status/history").body == {"entries": []}
+# ── audit and answers ───────────────────────────────────────────────────────────────────────────
 
 
 def test_audit_is_filtered_and_names_the_origin(web):
     rev = _bind(web)
-    web.call("PATCH", f"/guilds/{BOT}/{GUILD}", {"expected_rev": rev, "section": "progress",
-                                                "changes": {"progress.grouping": "rotate"}})
+    web.call("PATCH", f"/guilds/{BOT}/{GUILD}", {"expected_rev": rev, "section": "identity",
+                                                "changes": {"identity.bot_name": "Lamp"}})
     _bind(web, GUILD2)
     entries = web.call("GET", "/audit", query={"bot": BOT, "guild": GUILD}).body["entries"]
     assert {e["guild"] for e in entries} == {GUILD}
-    assert entries[0]["field"] == "progress.grouping" and entries[0]["via"] == "dashboard"
+    assert entries[0]["field"] == "identity.bot_name" and entries[0]["via"] == "dashboard"
     assert entries[0]["label"] == "the Hermes settings page"
+    assert entries[-1]["label"] == f"Discord user {OP}"
 
 
-def test_no_answer_carries_a_secret_from_the_environment(web, monkeypatch):
-    """F9: tokens and .env values never appear in a response."""
+def test_no_answer_carries_a_secret_or_a_host_path(web, monkeypatch):
     monkeypatch.setenv("DISCORD_BOT_TOKEN", "secret-token-value-123")
     _bind(web)
-    for method, path in (("GET", "/meta"), ("GET", "/overview"), ("GET", "/settings"), ("GET", "/status"),
-                         ("GET", f"/guilds/{BOT}/{GUILD}"), ("GET", "/schema")):
-        assert "secret-token-value-123" not in json.dumps(web.call(method, path).body)
+    web.backend.reconcile_error = RuntimeError(f"cannot read {web.root}/profiles/members/config.yaml")
+    for method, path in (("GET", "/meta"), ("GET", "/overview"), ("GET", "/settings"), ("GET", "/schema"),
+                         ("GET", f"/guilds/{BOT}/{GUILD}")):
+        text = json.dumps(web.call(method, path).body)
+        assert "secret-token-value-123" not in text and str(web.root) not in text, path
 
 
-# ── the field catalogue restates the schema's limits ────────────────────────────────────────────
+def test_settings_people_wrote_are_never_redacted(web):
+    rev = _bind(web)
+    text = "Point people to /policy/help/faq and https://example.org/a/b."
+    web.call("POST", f"/guilds/{BOT}/{GUILD}/guidance", {"expected_rev": rev, "text": text})
+    assert web.call("GET", f"/guilds/{BOT}/{GUILD}").body["settings"]["prompts"]["guild"] == text
 
 
-def _with(schema, path, value):
-    guild = schema.guild_defaults()
-    node = guild
-    *parents, leaf = path.split(".")
-    for part in parents:
-        node = node[part]
-    node[leaf] = value
-    return guild
-
-
-def test_catalogue_limits_agree_with_the_schema(anchor):
+def test_catalogue_limits_agree_with_the_schema(web):
     """The browser's provisional checks use the catalogue; the server validates with the schema. They agree."""
-    catalog, schema = anchor.mod("web.catalog"), anchor.mod("store.schema")
-    sample = {"channel_list": lambda i: str(900000000000000100 + i), "role_list": lambda i: str(900000000000000200 + i),
-              "text_list": lambda i: f"w{i}", "skill_list": lambda i: f"skill-{i}",
-              "knowledge_list": lambda i: {"tool": "mcp__kb__get", "id": f"id{i}"}}
+    catalog, schema = web.catalog, web.schema
     checked = 0
     for path, entry in catalog.FIELDS.items():
-        if entry["kind"] in sample and "max_items" in entry:
-            make = sample[entry["kind"]]
-            schema.validate_guild(_with(schema, path, [make(i) for i in range(entry["max_items"])]))
+        def guild(value):
+            out = schema.guild_defaults()
+            catalog.put(out, path, value)
+            return out
+
+        if entry["kind"] == "role_list":
+            schema.validate_guild(guild([str(900000000000000200 + i) for i in range(entry["max_items"])]))
             with pytest.raises(schema.SchemaError):
-                schema.validate_guild(_with(schema, path, [make(i) for i in range(entry["max_items"] + 1)]))
+                schema.validate_guild(guild([str(900000000000000200 + i) for i in range(entry["max_items"] + 1)]))
             checked += 1
-        if entry["kind"] == "text" and "max_length" in entry:
-            schema.validate_guild(_with(schema, path, "x" * entry["max_length"]))
+        if entry["kind"] == "text":
+            schema.validate_guild(guild("x" * entry["max_length"]))
             with pytest.raises(schema.SchemaError):
-                schema.validate_guild(_with(schema, path, "x" * (entry["max_length"] + 1)))
+                schema.validate_guild(guild("x" * (entry["max_length"] + 1)))
             checked += 1
         if entry["kind"] == "int":
-            schema.validate_guild(_with(schema, path, entry["max"]))
+            schema.validate_guild(guild(entry["max"]))
             with pytest.raises(schema.SchemaError):
-                schema.validate_guild(_with(schema, path, entry["max"] + 1))
+                schema.validate_guild(guild(entry["max"] + 1))
             checked += 1
         if entry["kind"] == "choice":
             for choice in entry["choices"]:
-                schema.validate_guild(_with(schema, path, choice["value"]))
+                schema.validate_guild(guild(choice["value"]))
             checked += 1
-    assert checked == 13
+    assert checked == 5
 
 
-def test_every_settings_field_of_the_schema_has_a_catalogue_entry(anchor):
-    catalog, perms, schema = anchor.mod("web.catalog"), anchor.mod("ui.perms"), anchor.mod("store.schema")
-    designed = [p for p in schema.field_paths() if p not in perms.BOOKKEEPING and p not in catalog.HIDDEN]
-    missing = [p for p in designed if p not in catalog.FIELDS and p.split(".")[0] not in ("routing", "models")]
-    assert missing == []
-
-
-# ── review round 1 ──────────────────────────────────────────────────────────────────────────────
-
-
-def test_a_bot_another_profile_owns_is_not_this_profiles(web):
-    """The gateway writes its process-wide bot list into every profile's status file (owner per entry)."""
-    _status_file(web, {BOT: {"owner_home": str(web.anchor.tmp / "other-profile")}})
-    assert web.call("GET", "/overview").body["bots"] == []
-    assert web.call("GET", f"/guilds/{BOT}/{GUILD}").status == 404
-    assert web.call("POST", f"/guilds/{BOT}/{GUILD}/state", {"expected_rev": 0, "state": "active"}).status == 404
-
-
-def test_patch_never_writes_the_guidance_text(web):
-    rev = _bind(web)
-    response = web.call("PATCH", f"/guilds/{BOT}/{GUILD}", {"expected_rev": rev, "section": "guidance",
-                                                           "changes": {"prompts.guild": "x"}})
-    assert response.status == 422 and response.body["error"]["field"] == "prompts.guild"
-
-
-def test_an_operation_without_a_revision_check_is_not_called(web, monkeypatch):
-    calls = []
-
-    def reset_fields(store, bot, guild, paths, *, by):
-        calls.append(paths)
-
-    monkeypatch.setattr(web.ops, "reset_fields", reset_fields, raising=False)
-    rev = _bind(web)
-    response = web.call("POST", f"/guilds/{BOT}/{GUILD}/reset", {"expected_rev": rev, "section": "progress"})
-    assert response.status == 501 and calls == []
-    assert web.call("POST", f"/guilds/{BOT}/{GUILD}/reset", {"expected_rev": rev, "section": "guidance",
-                                                            "paths": ["prompts.history"]}).status == 422
-
-
-def test_import_keeps_the_lifecycle_and_the_guidance_history(web):
-    _status_file(web, {BOT: {}})
-    payload = web.anchor.mod("store.schema").guild_defaults()
-    payload["state"] = "active"
-    payload["prompts"]["history"] = [{"sha256": "a" * 64, "by": "forged", "at": "2020-01-01T00:00:00Z",
-                                      "text": "forged"}]
-    url = f"/guilds/{BOT}/{GUILD}/import"
-    response = web.call("POST", url, {"expected_rev": 0, "document": payload})
-    assert response.status == 200, response.body
-    guild = web.store.read().guild(BOT, GUILD)
-    assert guild["state"] == "unbound" and guild["prompts"]["history"] == []     # activation stays explicit
-    web.call("POST", f"/guilds/{BOT}/{GUILD}/state", {"expected_rev": guild["rev"], "state": "active"})
-    rev = web.store.read().guild(BOT, GUILD)["rev"]
-    paused = dict(payload, state="paused")
-    assert web.call("POST", url, {"expected_rev": rev, "document": paused}).status == 200
-    assert web.store.read().guild(BOT, GUILD)["state"] == "active"
-
-
-def test_writes_on_a_damaged_store_say_so_instead_of_not_configured(web):
-    _status_file(web, {BOT: {}})
-    web.data.mkdir(parents=True, exist_ok=True)
-    (web.data / "policy.json").write_text("{not json", encoding="utf-8")
-    for path, body in ((f"/guilds/{BOT}/{GUILD}", {"expected_rev": 1, "section": "progress",
-                                                  "changes": {"progress.grouping": "rotate"}}),
-                       (f"/guilds/{BOT}/{GUILD}/guidance", {"expected_rev": 1, "text": "x"}),
-                       (f"/guilds/{BOT}/{GUILD}/import", {"expected_rev": 1, "document": {}})):
-        assert web.call("PATCH" if path.endswith(GUILD) else "POST", path, body).status == 423, path
-
-
-def test_a_busy_store_answers_unavailable(web, monkeypatch):
-    rev = _bind(web)
-
-    def locked(*args, **kwargs):
-        raise web.file.StoreError("could not lock policy.json.lock")
-
-    monkeypatch.setattr(web.ops, "update_fields", locked)
-    response = web.call("PATCH", f"/guilds/{BOT}/{GUILD}", {"expected_rev": rev, "section": "progress",
-                                                           "changes": {"progress.grouping": "rotate"}})
-    assert response.status == 503 and "busy" in response.body["error"]["message"]
-
-
-def test_head_answers_like_get(web):
-    assert web.call("HEAD", "/meta").status == 200
-
-
-def test_a_partly_saved_settings_write_says_so(web):
-    digest = web.call("GET", "/settings").body["digest"]
-    backend = web.backend
-
-    def partly(plugin_dir, values):
-        backend.settings["operator_label"] = values["operator_label"]
-        raise PermissionError("notify_operators is managed by the administrator")
-
-    backend.write_settings = partly
-    response = web.call("PUT", "/settings", {"expected_digest": digest,
-                                             "values": {"operator_label": "x", "notify_operators": False}})
-    assert response.status == 423 and response.body["error"]["code"] == "partly_saved"
-    assert response.body["written"] == ["operator_label"] and backend.events == [["operator_label"]]
-
-
-def test_answers_carry_no_host_paths(web):
-    _status_file(web, {BOT: {"store": str(web.data / "policy.json")}})
-    body = web.call("GET", "/status").body
-    text = json.dumps(body)
-    assert str(web.home) not in text and body["status"]["bots"][BOT]["owner_home"] == "(host path)"
-
-
-def test_importing_the_current_settings_changes_nothing(web):
-    """Re-importing an unchanged export is no change: no new rev, no audit entry, and the answer says so."""
-    rev = _bind(web)
-    exported = web.call("GET", f"/guilds/{BOT}/{GUILD}/export").body
-    audit_before = len(web.store.read().data["audit"])
-    url = f"/guilds/{BOT}/{GUILD}/import"
-    response = web.call("POST", url, {"expected_rev": rev, "document": exported})
-    assert response.status == 200, response.body
-    assert response.body["changed"] is False
-    snap = web.store.read()
-    assert snap.guild(BOT, GUILD)["rev"] == rev and len(snap.data["audit"]) == audit_before
-    assert web.call("POST", url, {"expected_rev": rev + 5, "document": exported}).status == 409   # stale view
-    changed = web.anchor.mod("store.schema").guild_defaults()
-    changed["identity"]["bot_name"] = "Someone else"
-    response = web.call("POST", url, {"expected_rev": rev, "document": changed})
-    assert response.status == 200 and response.body["changed"] is True
-    assert web.store.read().guild(BOT, GUILD)["rev"] == rev + 1
-
-
-# ── review round 2 ──────────────────────────────────────────────────────────────────────────────
-
-
-def test_an_import_without_a_prompts_section_keeps_the_guidance_history(web):
-    rev = _bind(web)
-    snap = web.store.update(lambda doc: [_seed_history(doc)], by="cli")
-    history = snap.guild(BOT, GUILD)["prompts"]["history"]
-    assert history, "the test needs a history to keep"
-    rev = snap.guild(BOT, GUILD)["rev"]
-    response = web.call("POST", f"/guilds/{BOT}/{GUILD}/import",
-                        {"expected_rev": rev, "document": {"identity": {"bot_name": "Imported"}}})
-    assert response.status == 200, response.body
-    assert web.store.read().guild(BOT, GUILD)["prompts"]["history"] == history
-
-
-def _seed_history(doc):
-    guild = doc["bots"][BOT]["guilds"][GUILD]
-    guild["prompts"]["guild"] = "v2"
-    guild["prompts"]["history"] = [{"sha256": "3" * 64, "by": OP, "at": "2026-11-14T00:00:00Z", "text": "v1"}]
-    return {"bot": BOT, "guild": GUILD, "field": "prompts", "old": None, "new": None, "expected_rev": None}
-
-
-def test_the_status_answer_names_profiles_not_home_paths_and_only_this_profiles_bots(web):
-    other = str(web.anchor.tmp / "other-profile")
-    web.data.mkdir(parents=True, exist_ok=True)
-    status = {"status_schema": 1, "interventions": {},
-              "armed": {str(web.home): {"profile": "default"}, other: {"profile": "work"}},
-              "instances": {str(web.home): {"profile": "default", "plugin_dir": str(web.home / "plugins" / "x")}},
-              "bots": {BOT: {"owner_home": str(web.home)}, "900000000000000099": {"owner_home": other}}}
-    (web.data / "status.json").write_text(json.dumps(status), encoding="utf-8")
-    body = web.call("GET", "/status").body
-    text = json.dumps(body)
-    assert str(web.home) not in text and other not in text
-    assert sorted(body["status"]["armed"]) == ["default", "work"] and body["armed_profiles"] == ["default", "work"]
-    assert list(body["status"]["bots"]) == [BOT]
-
-
-@pytest.mark.parametrize("body", [{"state": "unbound", "purge": True}, {"state": "paused"}])
-def test_lifecycle_writes_with_a_stale_revision_are_conflicts(web, body):
-    rev = _bind(web)
-    web.ops.update_fields(web.store, BOT, GUILD, {"progress.grouping": "rotate"}, by="cli", prompt_cap=6000)
-    response = web.call("POST", f"/guilds/{BOT}/{GUILD}/state", dict(body, expected_rev=rev))
-    assert response.status == 409, response.body
-    assert web.store.read().guild(BOT, GUILD) is not None
-
-
-def test_activating_with_a_stale_revision_is_a_conflict(web):
-    _status_file(web, {BOT: {}})
-    rev = _bind(web)
-    web.ops.set_state(web.store, BOT, GUILD, "unbound", by="cli", expected_rev=rev)
-    response = web.call("POST", f"/guilds/{BOT}/{GUILD}/state", {"expected_rev": rev, "state": "active"})
-    assert response.status == 409, response.body
-    assert web.store.read().guild(BOT, GUILD)["state"] == "unbound"
-
-
-def test_the_guidance_fallback_checks_the_revision(web, monkeypatch):
-    monkeypatch.delattr(web.ops, "set_guidance", raising=False)
-    rev = _bind(web)
-    web.ops.update_fields(web.store, BOT, GUILD, {"progress.grouping": "rotate"}, by="cli", prompt_cap=6000)
-    response = web.call("POST", f"/guilds/{BOT}/{GUILD}/guidance", {"expected_rev": rev, "text": "late"})
-    assert response.status == 409 and web.store.read().guild(BOT, GUILD)["prompts"]["guild"] == ""
-
-
-def test_patch_never_writes_the_guidance_history(web):
-    rev = _bind(web)
-    forged = [{"sha256": "a" * 64, "by": "forged", "at": "2020-01-01T00:00:00Z", "text": "x"}]
-    response = web.call("PATCH", f"/guilds/{BOT}/{GUILD}", {"expected_rev": rev, "section": "guidance",
-                                                           "changes": {"prompts.history": forged}})
-    assert response.status == 422 and response.body["error"]["field"] == "prompts.history"
-
-
-def test_live_bots_of_another_profile_are_not_this_profiles(web, monkeypatch):
-    runtime = web.anchor.mod("runtime").RUNTIME
-    other = str(web.anchor.tmp / "other-profile")
-    monkeypatch.setattr(runtime.bots, "snapshot", lambda: {"900000000000000099": {"owner_home": other},
-                                                           BOT: {"owner_home": str(web.home)}})
-    assert [b["id"] for b in web.call("GET", "/overview").body["bots"]] == [BOT]
-    assert web.call("GET", "/guilds/900000000000000099/" + GUILD).status == 404
-
-
-def test_resetting_the_guidance_goes_through_the_guidance_write(web, monkeypatch):
-    """Reset of the guidance section = set_guidance("") (SETTINGS-PAGE §5.6): the old text stays in the history."""
-    resets, texts = [], []
-
-    def reset_fields(store, bot, guild, paths, *, by, via, expected_rev, prompt_cap):
-        resets.append(list(paths))
-        return store.read()
-
-    def set_guidance(store, bot, guild, text, *, by, via, expected_rev, prompt_cap):
-        texts.append(text)
-        return store.read()
-
-    monkeypatch.setattr(web.ops, "reset_fields", reset_fields, raising=False)
-    monkeypatch.setattr(web.ops, "set_guidance", set_guidance, raising=False)
-    rev = _bind(web)
-    assert web.call("POST", f"/guilds/{BOT}/{GUILD}/reset", {"expected_rev": rev, "section": "guidance"}).status == 200
-    assert texts == [""] and resets == []
-    mixed = web.call("POST", f"/guilds/{BOT}/{GUILD}/reset", {"expected_rev": rev, "section": "identity",
-                                                             "paths": ["identity.bot_name", "prompts.guild"]})
-    assert mixed.status == 422 and resets == []
-
-
-def test_lifecycle_writes_on_a_damaged_store_are_read_only(web):
-    _status_file(web, {BOT: {}})
-    web.data.mkdir(parents=True, exist_ok=True)
-    (web.data / "policy.json").write_text("{not json", encoding="utf-8")
-    for body in ({"expected_rev": 1, "state": "paused"}, {"expected_rev": 1, "state": "unbound", "purge": True},
-                 {"expected_rev": 0, "state": "active"}):
-        assert web.call("POST", f"/guilds/{BOT}/{GUILD}/state", body).status == 423, body
-
-
-def test_the_fallback_origin_check_compares_only_the_site_of_a_public_url_with_a_path(web):
-    check = web.guard.fallback_origin_ok
-    assert check({"origin": "https://dash.example"}, host="internal", scheme="http",
-                 public_url="https://dash.example/hermes")
-    assert not check({"origin": "https://other.example"}, host="internal", scheme="http",
-                     public_url="https://dash.example/hermes")
-
-
-def test_a_deleted_server_can_be_activated_again_with_the_revision_the_page_shows(web):
-    """The store keeps a revision epoch for a purged guild (revisions never repeat): every answer names
-    ``Snapshot.guild_rev``, so the page's next write passes the optimistic check."""
-    _status_file(web, {BOT: {}})
-    root = web.data / "directory" / BOT                 # the bot is still in the server (gateway's directory)
-    root.mkdir(parents=True)
-    (root / "index.json").write_text(json.dumps({"schema": 1, "bot": BOT, "written_at": time.time(),
-                                                 "guilds": [{"id": GUILD, "name": "Example"}]}), encoding="utf-8")
-    rev = _bind(web)
-    assert web.call("POST", f"/guilds/{BOT}/{GUILD}/state", {"expected_rev": rev, "state": "unbound",
-                                                             "purge": True}).status == 200
-    shown = web.call("GET", f"/guilds/{BOT}/{GUILD}")
-    epoch = web.store.read().guild_rev(BOT, GUILD)
-    assert epoch > 0 and shown.status == 200 and shown.body["rev"] == epoch
-    row = next(g for g in web.call("GET", "/overview").body["bots"][0]["guilds"] if g["id"] == GUILD)
-    assert row["rev"] == epoch
-    again = web.call("POST", f"/guilds/{BOT}/{GUILD}/state", {"expected_rev": shown.body["rev"], "state": "active"})
-    assert again.status == 200, again.body
-    assert web.store.read().guild(BOT, GUILD)["state"] == "active"
-
-
-def test_restoring_a_version_that_left_the_history_is_not_found(web):
-    """With the shared operations (S9): a known version comes back; one no longer in the history is a 404,
-    not a validation error of the request."""
-    rev = _bind(web)
-    url = f"/guilds/{BOT}/{GUILD}"
-    assert web.call("POST", url + "/guidance", {"expected_rev": rev, "text": "first"}).status == 200
-    rev = web.store.read().guild_rev(BOT, GUILD)
-    assert web.call("POST", url + "/guidance", {"expected_rev": rev, "text": "second"}).status == 200
-    rev = web.store.read().guild_rev(BOT, GUILD)
-    first = web.ops.guidance_digest("first")
-    gone = web.call("POST", url + "/guidance/restore", {"expected_rev": rev, "sha256": "0" * 64})
-    assert gone.status == 404 and gone.body["error"]["code"] == "not_found", gone.body
-    assert web.store.read().guild_rev(BOT, GUILD) == rev                      # nothing written
-    back = web.call("POST", url + "/guidance/restore", {"expected_rev": rev, "sha256": first})
-    assert back.status == 200 and web.store.read().guild(BOT, GUILD)["prompts"]["guild"] == "first"
-
-
-def test_profile_and_model_choice_stay_with_discord_until_the_page_runs_the_routing_flow(web):
-    """S12/S13 put set_routing/adopt_routing on main; the store operation alone would record a profile
-    without Hermes' profile_routes (the routing flow in dsp.routing.apply writes those). The page shows the
-    choice but does not set it yet: 501, nothing written, and /meta says routing is not available."""
-    rev = _bind(web)
-    assert callable(getattr(web.ops, "set_routing", None)), "the test needs the operations on main"
-    url = f"/guilds/{BOT}/{GUILD}/routing"
-    for path, body in ((url, {"expected_rev": rev, "profile": "work"}), (url + "/adopt", {"expected_rev": rev})):
-        response = web.call("POST", path, body)
-        assert response.status == 501 and response.body["error"]["code"] == "not_available", (path, response.body)
-    guild = web.store.read().guild(BOT, GUILD)
-    assert guild["rev"] == rev and (guild.get("routing") or {}).get("profile") is None
-    assert web.call("GET", "/meta").body["features"]["routing_ops"] is False
+def test_every_page_field_has_a_catalogue_entry_and_exists_in_the_schema(web):
+    leaves = set(web.schema.field_paths())
+    for section in web.catalog.SECTIONS:
+        for path in section.fields:
+            assert path in leaves, path
+            assert path in web.catalog.FIELDS or path in web.catalog.HIDDEN, path

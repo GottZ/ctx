@@ -1,10 +1,8 @@
-"""``hermes ctx-discord-policy …``: host-side administration of the policy store (operator with host access).
+"""``hermes ctx-discord-policy``: status, and every operator action on the host.
 
-Subcommands: ``status``, ``bind``, ``pause``, ``unbind``, ``export``, ``import``, ``routing`` (the Hermes
-profile per server, :mod:`.routing.cli`). The store edited is the
-one of the active Hermes profile (``hermes -p <profile> ctx-discord-policy …``), i.e. the profile that owns
-the Discord bot. Operators themselves are never set here; they live in the Hermes configuration
-(``hermes config set plugins.entries.ctx_discord_policy.settings.operators '["<id>"]'``).
+Whoever runs this on the host acts as an operator (the CLI has no Discord identity). Every action records the
+wish in the policy store, then brings Hermes' configuration to it (``dsp.manage``); ``plan`` and ``--dry-run``
+show the change without writing. After a write the CLI reads the configuration back through Hermes' own loader.
 """
 
 from __future__ import annotations
@@ -14,216 +12,368 @@ import json
 import sys
 import time
 from pathlib import Path
-from typing import Any, Optional, TextIO
+from typing import Any, Optional
 
-from . import config, hermes, status_lock
-from .routing import cli as routing_cli
-from .store import ops
-from .store.file import PolicyStore, StoreError
-from .store.schema import SchemaError, is_snowflake
-from .ui.notify import forget_guidance
+from . import __version__, capabilities, config, hermes_api, manage
+from .managed import apply as apply_mod
+from .managed import effective, ledger, restricted
+from .managed.liveness import gateway_start
+from .store import migrate, ops
+from .store.file import StoreError
+from .store.schema import SchemaError, snowflake
 
-
-def store_for(home: Path) -> PolicyStore:
-    return PolicyStore(hermes.plugin_data_dir(home) / "policy.json")
-
-
-def _known_bots(home: Path, store: PolicyStore) -> list[str]:
-    """Bots of this profile: in its store, or in its gateway's status with this home as owner (the gateway
-    writes its process-wide bot list into every profile's status file)."""
-    bots = set(store.read().data.get("bots", {}))
-    status = _gateway_status(home)
-    entries = status.get("bots") if isinstance(status, dict) else None
-    key = hermes.home_key(home)
-    for bot, info in (entries.items() if isinstance(entries, dict) else ()):
-        owner = info.get("owner_home") if isinstance(info, dict) else None
-        if isinstance(owner, str) and owner and hermes.home_key(owner) == key:
-            bots.add(str(bot))
-    return sorted(b for b in bots if is_snowflake(b))
+EVERYONE = "everyone"
 
 
-def _resolve_bot(home: Path, store: PolicyStore, explicit: Optional[str]) -> str:
-    if explicit:
-        if not is_snowflake(str(explicit)):
-            raise SchemaError(f"--bot {explicit!r} is not a Discord application id")
-        return str(explicit)
-    bots = _known_bots(home, store)
-    if len(bots) == 1:
-        return bots[0]
-    if not bots:
-        raise SchemaError("no Discord bot known yet: start the gateway once, or pass --bot <application id>")
-    raise SchemaError(f"several bots are known ({', '.join(bots)}); pass --bot <application id>")
+def _root() -> Path:
+    return hermes_api.default_root()
 
 
-def _gateway_status(home: Path) -> Any:
-    try:
-        status = json.loads((hermes.plugin_data_dir(home) / "status.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+def _bot(args: argparse.Namespace) -> str:
+    return manage.resolve_bot(manage.store(_root()).read(), getattr(args, "bot", None), _root())
+
+
+def _guild(value: str) -> str:
+    guild = snowflake(value)
+    if not guild:
+        raise SchemaError(f"{value!r} is not a Discord server id")
+    return guild
+
+
+def _role(value: Optional[str], guild_id: str) -> Optional[str]:
+    if value is None:
         return None
-    return status if isinstance(status, dict) else None
+    if value.strip().lower() in (EVERYONE, "@everyone"):
+        return guild_id                      # a server's @everyone role has the server's own id
+    role = snowflake(value)
+    if not role:
+        raise SchemaError(f"{value!r} is not a Discord role id (or 'everyone')")
+    return role
 
+
+def _print_report(report: apply_mod.Report, *, verify: Optional[list[str]] = None) -> None:
+    prefix = "would change" if report.dry_run else "changed"
+    if report.changes:
+        print(f"{prefix}:")
+        for line in report.lines():
+            print(f"  {line}")
+    else:
+        print("no change to Hermes' configuration")
+    for guild_id in report.admitted:
+        print(f"server {guild_id}: members are let in (member role in Discord's allowlist)")
+    for guild_id, why in sorted(report.pending.items()):
+        print(f"server {guild_id}: members are not let in: {why}")
+    for note in report.notes:
+        print(f"note: {note}")
+    for problem in report.problems:
+        print(f"problem: {problem}")
+    if report.restart_needed and not report.dry_run:
+        print("restart the gateway so it reads the new routes and admin lists; then run "
+              "`hermes ctx-discord-policy finish <server id>` for a pending server")
+    for line in verify or ():
+        print(f"PROBLEM (Hermes reads it differently): {line}")
+
+
+def _after_write(report: apply_mod.Report, bot_id: str) -> list[str]:
+    """Read the default profile's configuration back through Hermes' loader (CLI process only)."""
+    if report.dry_run or "default" not in report.written:
+        return []
+    plan = manage.plan_for(manage.store(_root()).read(), bot_id, root=_root())
+    return effective.problems(plan.desired, set(report.admitted), _root())
+
+
+def _run(action: Any, bot_id: str) -> int:
+    try:
+        report = action()
+    except apply_mod.Refused as exc:
+        for problem in exc.problems:
+            print(f"refused: {problem}", file=sys.stderr)
+        return 1
+    except (hermes_api.ConfigNotWritable, hermes_api.HermesUnavailable, ledger.LedgerError, StoreError,
+            SchemaError, ValueError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    verify = _after_write(report, bot_id)
+    _print_report(report, verify=verify)
+    return 2 if verify else 0
+
+
+# ── status ───────────────────────────────────────────────────────────────────────────────────────────
+
+def _status(args: argparse.Namespace) -> int:
+    root = _root()
+    snapshot = manage.store(root).read()
+    print(f"ctx_discord_policy {__version__}; policy store: {manage.store_path(root)} [{snapshot.state}]")
+    if snapshot.error:
+        print(f"  {snapshot.error}")
+    if snapshot.migrated_from is not None:
+        print(f"  written by plugin 3.x (schema {snapshot.migrated_from}): run `hermes ctx-discord-policy migrate`")
+    ops_list, readable = config.operator_list(root)
+    print(f"operators: {len(ops_list)}" + ("" if readable else " (the configuration cannot be read)"))
+    caps = capabilities.probe()
+    print("Hermes capabilities: " + ", ".join(f"{k}={'yes' if v else 'no'}" for k, v in caps.as_dict().items()))
+    start = gateway_start(root)
+    if start.pid is None:
+        print("gateway: not running")
+    else:
+        when = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(start.started_at)) if start.started_at else "?"
+        served = ", ".join(start.served_profiles) if start.served_profiles is not None else "not published"
+        print(f"gateway: pid {start.pid}, started {when}; serves: {served}"
+              + (f"; standalone: {start.standalone_reason}" if start.standalone_reason else ""))
+    try:
+        bot_id = _bot(args)
+    except ValueError as exc:
+        print(f"bot: {exc}")
+        return 0
+    bot = (snapshot.data.get("bots") or {}).get(bot_id) or {}
+    print(f"bot {bot_id}; general member profile: {bot.get('general_profile') or '(none)'}")
+    for guild_id, guild in sorted((bot.get("guilds") or {}).items()):
+        profiles = guild.get("profiles") or {}
+        role = (guild.get("admission") or {}).get("member_role")
+        print(f"  server {guild_id}: {guild.get('state')}; member role: "
+              f"{'@everyone' if role == guild_id else role or '(none)'}; members' profile: "
+              f"{profiles.get('members') or '(general)'}; operators' profile: {profiles.get('operators') or 'default'}")
+    try:
+        report = manage.reconcile(bot_id, root=root, dry_run=True)
+    except apply_mod.Refused as exc:
+        for problem in exc.problems:
+            print(f"refused: {problem}")
+        return 1
+    for name, result in sorted(report.checks.items()):
+        print(f"member profile {name}: " + ("ok" if result.ok else "; ".join(result.problems)))
+    _print_report(report)
+    return 0
+
+
+def _profile_check(args: argparse.Namespace) -> int:
+    result = restricted.check(args.name, _root())
+    print(f"{args.name}: " + ("passes" if result.ok else "fails"))
+    for problem in result.problems:
+        print(f"  {problem}")
+    return 0 if result.ok else 1
+
+
+# ── migration from 3.x ───────────────────────────────────────────────────────────────────────────────
+
+def _migrate(args: argparse.Namespace) -> int:
+    root = _root()
+    path = manage.store_path(root)
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else None
+    except (OSError, ValueError) as exc:
+        print(f"error: {path} cannot be read: {exc}", file=sys.stderr)
+        return 1
+    if not raw or raw.get("schema") != 1:
+        print("the policy store is not a 3.x store (schema 1); nothing to migrate")
+        return _run(lambda: manage.reconcile(_bot(args), root=root, dry_run=args.dry_run), _bot(args))
+    print("plugin 3.x settings, and what 4.0 does with them:")
+    for line in migrate.v1_report(raw) or ["(nothing is dropped)"]:
+        print(f"  {line}")
+    legacy = [r for r in (hermes_api.read_config_plain(root) or {}).get("profile_routes") or []
+              if isinstance(r, dict) and str(r.get("name") or "").startswith("ctx_discord_policy:")
+              and len(str(r["name"]).split(":")) == 3]
+    for route in legacy:
+        print(f"  the 3.x route {route.get('name')} (to {route.get('profile')!r}) is replaced by 4.0's routes")
+    bot_id = _bot(args)
+    if args.dry_run:
+        print("the store would be written as schema 2 (a copy of the 3.x file is kept); then:")
+        snapshot = manage.store(root).read()           # read() migrates in memory
+        bot = (snapshot.data.get("bots") or {}).get(bot_id) or {}
+        if args.members_profile:
+            bot["general_profile"] = args.members_profile
+        for guild_id, guild in (bot.get("guilds") or {}).items():
+            if args.role:
+                guild["admission"] = {"member_role": _role(args.role, guild_id)}
+        plan = manage.plan_for(snapshot, bot_id, root=root)
+        try:
+            report = apply_mod.apply(plan.desired, root=root, dry_run=True)
+        except apply_mod.Refused as exc:
+            for problem in exc.problems:
+                print(f"refused: {problem}")
+            return 1
+        for guild_id, why in plan.skipped.items():
+            report.pending.setdefault(guild_id, why)
+        _print_report(report)
+        return 0
+    store = manage.store(root)
+    with ops.origin("cli"):
+        store.update(lambda document: [], by="cli migrate")       # persists schema 2, keeps the 3.x copy
+        guilds = sorted(((store.read().data.get("bots") or {}).get(bot_id) or {}).get("guilds", {}))
+        # Chosen in the same step, so the reconcile below writes 4.0's routes instead of only removing 3.x's.
+        if args.members_profile:
+            ops.set_general_profile(store, bot_id, args.members_profile, by="cli migrate")
+        for guild_id in guilds:
+            if args.role:
+                ops.set_member_role(store, bot_id, guild_id, _role(args.role, guild_id), by="cli migrate")
+    return _run(lambda: manage.reconcile(bot_id, root=root), bot_id)
+
+
+# ── actions ──────────────────────────────────────────────────────────────────────────────────────────
+
+def _activate(args: argparse.Namespace) -> int:
+    bot_id, guild_id = _bot(args), _guild(args.guild)
+    settings = dict(member_role=_role(args.role, guild_id), members_profile=args.members_profile,
+                    operators_profile=args.operators_profile if args.operators_profile is not None else ops._KEEP)
+    if args.dry_run:
+        # The activation on a copy of the store: the plan includes the server it would record.
+        print("dry run: the server would be recorded as pending with these settings; Hermes' configuration then:")
+        return _run(lambda: manage.preview(bot_id, manage.activation(bot_id, guild_id, **settings), root=_root()),
+                    bot_id)
+    return _run(lambda: manage.activate(bot_id, guild_id, by="cli", root=_root(), **settings), bot_id)
+
+
+def _simple(name: str):
+    def handler(args: argparse.Namespace) -> int:
+        bot_id, guild_id = _bot(args), _guild(args.guild)
+        fn = {"finish": manage.finish, "pause": manage.pause, "resume": manage.finish}[name]
+        return _run(lambda: fn(bot_id, guild_id, by="cli", root=_root()), bot_id)
+    return handler
+
+
+def _deactivate(args: argparse.Namespace) -> int:
+    bot_id, guild_id = _bot(args), _guild(args.guild)
+    return _run(lambda: manage.deactivate(bot_id, guild_id, by="cli", purge=args.purge, root=_root()), bot_id)
+
+
+def _profiles(args: argparse.Namespace) -> int:
+    bot_id, guild_id = _bot(args), _guild(args.guild)
+    members = ops._KEEP if args.members is None else (None if args.members == "general" else args.members)
+    operators = ops._KEEP if args.operators is None else (None if args.operators == "default" else args.operators)
+    return _run(lambda: manage.set_profiles(bot_id, guild_id, by="cli", members=members, operators=operators,
+                                            root=_root()), bot_id)
+
+
+def _role_cmd(args: argparse.Namespace) -> int:
+    bot_id, guild_id = _bot(args), _guild(args.guild)
+    return _run(lambda: manage.set_member_role(bot_id, guild_id, _role(args.role, guild_id), by="cli",
+                                               root=_root()), bot_id)
+
+
+def _general(args: argparse.Namespace) -> int:
+    bot_id = _bot(args)
+    return _run(lambda: manage.set_general_profile(bot_id, None if args.name == "none" else args.name, by="cli",
+                                                   root=_root()), bot_id)
+
+
+def _apply(args: argparse.Namespace) -> int:
+    bot_id = _bot(args)
+    return _run(lambda: manage.reconcile(bot_id, root=_root(), dry_run=args.dry_run), bot_id)
+
+
+def _uninstall(args: argparse.Namespace) -> int:
+    bot_id = _bot(args)
+    code = _run(lambda: manage.uninstall(bot_id, by="cli", root=_root(), dry_run=args.dry_run), bot_id)
+    if code == 0 and not args.dry_run:
+        print("restart the gateway; then `hermes ctx-discord-policy release` gives back what the plugin wrote into "
+              "member and operator profiles")
+    return code
+
+
+def _release(args: argparse.Namespace) -> int:
+    return _run(lambda: manage.release(root=_root(), dry_run=args.dry_run), "")
+
+
+def _export(args: argparse.Namespace) -> int:
+    snapshot = manage.store(_root()).read()
+    print(json.dumps(ops.export(snapshot, getattr(args, "bot", None), args.guild), indent=2, sort_keys=True))
+    return 0
+
+
+def _import(args: argparse.Namespace) -> int:
+    bot_id, guild_id = _bot(args), _guild(args.guild)
+    payload = json.loads(Path(args.file).read_text(encoding="utf-8"))
+    guild = payload
+    if isinstance(payload, dict) and "bots" in payload:
+        guild = next(iter(next(iter(payload["bots"].values()))["guilds"].values()))
+    # Only settings: a server's state, member role and profiles change through the actions above.
+    settings = {k: v for k, v in guild.items() if k not in ("state", "admission", "profiles")}
+    current = manage.store(_root()).read().guild(bot_id, guild_id) or {}
+    for key in ("state", "admission", "profiles"):
+        if key in current:
+            settings[key] = current[key]
+    try:
+        with ops.origin("cli"):
+            ops.import_guild(manage.store(_root()), bot_id, guild_id, settings, by="cli",
+                             prompt_cap=config.setting(_root(), "guild_prompt_max_chars"))
+    except (SchemaError, StoreError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    print(f"server {guild_id}: settings imported (state, member role and profiles unchanged)")
+    return 0
+
+
+# ── wiring ───────────────────────────────────────────────────────────────────────────────────────────
 
 def setup(parser: argparse.ArgumentParser) -> None:
-    sub = parser.add_subparsers(dest="dsp_command", metavar="COMMAND")
-    status = sub.add_parser("status", help="Show protection status, bound bots and configured servers")
-    status.add_argument("--json", action="store_true", help="Machine-readable output")
-    for name, text in (("bind", "Activate the policy in a server (creates its configuration)"),
-                       ("pause", "Pause the policy in a server (members get no answer; operators keep Hermes' behaviour)"),
-                       ("unbind", "Deactivate a server; --purge also deletes its configuration")):
-        cmd = sub.add_parser(name, help=text)
-        cmd.add_argument("guild", help="Discord server (guild) id")
-        cmd.add_argument("--bot", help="Discord application id of the bot (default: the only known bot)")
-        if name == "unbind":
-            cmd.add_argument("--purge", action="store_true", help="Delete the server's configuration")
-    exp = sub.add_parser("export", help="Print configuration as JSON")
-    exp.add_argument("--guild", help="Only this server")
-    exp.add_argument("--bot", help="Only this bot")
-    imp = sub.add_parser("import", help="Replace one server's configuration from an export file")
-    imp.add_argument("file", help="JSON file as written by export (one bot, one server)")
-    imp.add_argument("--guild", help="Server id inside the file (default: the only one)")
-    imp.add_argument("--bot", help="Bot id inside the file (default: the only one)")
-    routing_cli.setup(sub)
-
-
-def _written(status: dict) -> str:
-    stamp = status.get("written_at")
-    if not isinstance(stamp, (int, float)) or isinstance(stamp, bool) or stamp <= 0:
-        return "written at an unknown time"
-    return "written " + time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(stamp))
-
-
-def _status_heading(status: dict, writer: dict) -> str:
-    """One line on whose status this is: a gateway that still runs, or the last state of one that stopped."""
-    head = f"Gateway status (pid {status.get('pid')}, plugin {status.get('plugin_version')}, {_written(status)}"
-    if writer["state"] == status_lock.RUNNING:
-        return head + "; that gateway is running):"
-    if writer["state"] == status_lock.STOPPED:
-        return head + ") is stale: the gateway that wrote it has stopped, this is its last state:"
-    return head + f"; whether that gateway still runs is unknown: {writer['reason']}):"
-
-
-def _status(home: Path, store: PolicyStore, as_json: bool, out: TextIO) -> int:
-    snapshot = store.read()
-    status = _gateway_status(home)
-    operator_count = len(config.operators(home))
-    isolation = status_lock.isolation_report()
-    mode, evidence = isolation["mode"], isolation["evidence"]
-    writer = None
-    if status is not None:
-        state, reason = status_lock.writer_state(hermes.plugin_data_dir(home), status)
-        writer = {"state": state, "reason": reason}
-    guilds = [
-        {"bot": bot, "guild": gid, "state": snapshot.guild_state(bot, gid), "rev": snapshot.guild_rev(bot, gid)}
-        for bot, b in snapshot.data.get("bots", {}).items() for gid, g in b.get("guilds", {}).items()
-    ]
-    report = {"home": str(home), "store": str(store.path), "store_state": snapshot.state,
-              "store_error": snapshot.error, "store_problems": list(snapshot.problems),
-              "operators_configured": operator_count, "guilds": guilds, "gateway_status": status,
-              "gateway_status_writer": writer,
-              "plugins_isolation": isolation}
-    if as_json:
-        json.dump(report, out, indent=2, sort_keys=True, default=str)
-        out.write("\n")
-        return 0
-    if mode == "unknown":
-        out.write(f"Isolation mode unknown: {evidence}\n")
-    elif mode != "in_process":
-        # The plugin's own register() refuses in this mode (A1); nothing of it runs for this profile.
-        out.write(f"Not active in this profile: plugins.isolation is {mode}, and the plugin runs only inside the "
-                  "gateway process. Hermes handles Discord here without it.\n")
-    out.write(f"Store: {store.path} [{snapshot.state}]\n")
-    if snapshot.error:
-        out.write(f"  ! {snapshot.error}\n")
-    for problem in snapshot.problems:
-        out.write(f"  ~ {problem}\n")
-    out.write(f"Operators configured: {operator_count}"
-              + ("" if operator_count else "  (no operator: only public lanes; set "
-                 "plugins.entries.ctx_discord_policy.settings.operators)") + "\n")
-    for row in guilds:
-        out.write(f"  bot {row['bot']} guild {row['guild']}: {row['state']} (rev {row['rev']})\n")
-    if not guilds:
-        out.write("  no server configured\n")
-    if status is None:
-        out.write("Gateway status: none yet (the gateway writes it when a Discord bot connects)\n")
-    else:
-        out.write(_status_heading(status, writer) + "\n")
-        interventions = status.get("interventions") if isinstance(status.get("interventions"), dict) else {}
-        for name, result in sorted(interventions.items()):
-            if not isinstance(result, dict):
-                continue
-            out.write(f"  {result.get('klass', '?')} {name:<16} {result.get('outcome', '?'):<9} "
-                      f"{result.get('reason', '')}\n")
-        armed = status.get("armed") if isinstance(status.get("armed"), dict) else {}
-        names = sorted(str(v.get("profile", "?")) for v in armed.values() if isinstance(v, dict))
-        out.write(f"  armed profiles: {', '.join(names) or 'none'}\n")
-    return 0
-
-
-def run(args: argparse.Namespace, *, home: Optional[Path] = None, out: TextIO = sys.stdout,
-        err: TextIO = sys.stderr) -> int:
-    home = Path(home) if home is not None else hermes.current_home()
-    store = store_for(home)
-    command = getattr(args, "dsp_command", None)
-    try:
-        if command in (None, "status"):
-            return _status(home, store, bool(getattr(args, "json", False)), out)
-        if command == "export":
-            snapshot = store.read()
-            if snapshot.state == "corrupt":
-                raise StoreError(f"policy store is corrupt ({snapshot.error}); nothing to export")
-            json.dump(ops.export(snapshot, args.bot, args.guild), out, indent=2, sort_keys=True,
-                      ensure_ascii=False)
-            out.write("\n")
-            return 0
-        if command == "import":
-            return _import(home, store, args, out)
-        bot = _resolve_bot(home, store, getattr(args, "bot", None))
-        if command == routing_cli.COMMAND:
-            return routing_cli.run(args, home=home, store=store, bot=bot, out=out, err=err)
-        if command == "bind":
-            snapshot = ops.bind(store, bot, args.guild, by="cli")
-        elif command == "pause":
-            snapshot = ops.set_state(store, bot, args.guild, "paused", by="cli")
-        elif command == "unbind":
-            snapshot = (ops.purge if args.purge else
-                        lambda s, b, g, by: ops.set_state(s, b, g, "unbound", by=by))(store, bot, args.guild, by="cli")
-            if args.purge:
-                forget_guidance(home, bot, str(args.guild))   # no held copy of a deleted server's guidance
-        else:
-            err.write(f"unknown command {command}\n")
-            return 2
-        out.write(f"bot {bot} guild {args.guild}: {snapshot.guild_state(bot, args.guild)}\n")
-        return 0
-    except (SchemaError, StoreError, OSError, ValueError) as exc:
-        err.write(f"ctx-discord-policy: {exc}\n")
-        return 1
-
-
-def _import(home: Path, store: PolicyStore, args: argparse.Namespace, out: TextIO) -> int:
-    payload: Any = json.loads(Path(args.file).read_text(encoding="utf-8"))
-    bots = payload.get("bots") if isinstance(payload, dict) else None
-    if not isinstance(bots, dict) or not bots:
-        raise SchemaError("import: expected an export document with 'bots'")
-    bot = str(args.bot) if args.bot else (next(iter(bots)) if len(bots) == 1 else None)
-    if bot is None or bot not in bots:
-        raise SchemaError("import: pass --bot (the file has several bots or not this one)")
-    guilds = (bots[bot] or {}).get("guilds") or {}
-    guild = str(args.guild) if args.guild else (next(iter(guilds)) if len(guilds) == 1 else None)
-    if guild is None or guild not in guilds:
-        raise SchemaError("import: pass --guild (the file has several servers or not this one)")
-    snapshot = ops.import_guild(store, bot, guild, guilds[guild], by="cli",
-                                prompt_cap=config.setting(home, "guild_prompt_max_chars"))
-    out.write(f"imported bot {bot} guild {guild}: {snapshot.guild_state(bot, guild)} "
-              f"(rev {snapshot.guild_rev(bot, guild)})\n")
-    return 0
+    parser.add_argument("--bot", help="the bot's Discord application id (when the store knows several)")
+    sub = parser.add_subparsers(dest="command")
+    sub.add_parser("status", help="servers, member profiles, the gateway, what is pending").set_defaults(fn=_status)
+    p = sub.add_parser("plan", help="what `apply` would change in Hermes' configuration")
+    p.set_defaults(fn=_apply, dry_run=True)
+    p = sub.add_parser("apply", help="bring Hermes' configuration to the policy store")
+    p.add_argument("--dry-run", action="store_true")
+    p.set_defaults(fn=_apply)
+    p = sub.add_parser("activate", help="start activating a server (routes now, members after a restart)")
+    p.add_argument("guild")
+    p.add_argument("--role", help="the member role's id, or 'everyone' for every member of the server")
+    p.add_argument("--members-profile", help="the restricted profile members' turns run in")
+    p.add_argument("--operators-profile", help="the profile the operators' turns in this server run in")
+    p.add_argument("--dry-run", action="store_true")
+    p.set_defaults(fn=_activate)
+    for name, text in (("finish", "let a pending server's members in, once their route is in force"),
+                       ("pause", "keep a server's members out (routes stay)"),
+                       ("resume", "let a paused server's members in again")):
+        p = sub.add_parser(name, help=text)
+        p.add_argument("guild")
+        p.set_defaults(fn=_simple(name))
+    p = sub.add_parser("deactivate", help="take a server out (members, routes, entries)")
+    p.add_argument("guild")
+    p.add_argument("--purge", action="store_true", help="also delete the server's settings")
+    p.set_defaults(fn=_deactivate)
+    p = sub.add_parser("profiles", help="set a server's members' or operators' profile")
+    p.add_argument("guild")
+    p.add_argument("--members", help="a restricted profile, or 'general'")
+    p.add_argument("--operators", help="a profile, or 'default'")
+    p.set_defaults(fn=_profiles)
+    p = sub.add_parser("role", help="set a server's member role ('everyone' for the server's @everyone role)")
+    p.add_argument("guild")
+    p.add_argument("role")
+    p.set_defaults(fn=_role_cmd)
+    p = sub.add_parser("general-profile", help="the member profile of the catch-all route ('none' to clear)")
+    p.add_argument("name")
+    p.set_defaults(fn=_general)
+    p = sub.add_parser("check-profile", help="does a profile pass the member-profile check?")
+    p.add_argument("name")
+    p.set_defaults(fn=_profile_check)
+    p = sub.add_parser("migrate", help="take over the settings of plugin 3.x")
+    p.add_argument("--members-profile", help="the restricted profile members' turns run in (every server)")
+    p.add_argument("--role", help="the member role of every migrated server ('everyone' or a role id)")
+    p.add_argument("--dry-run", action="store_true")
+    p.set_defaults(fn=_migrate)
+    p = sub.add_parser("uninstall", help="every server out, then the plugin's entries out of config.yaml")
+    p.add_argument("--dry-run", action="store_true")
+    p.set_defaults(fn=_uninstall)
+    p = sub.add_parser("release", help="after uninstall and a restart: give back member and operator profiles")
+    p.add_argument("--dry-run", action="store_true")
+    p.set_defaults(fn=_release)
+    p = sub.add_parser("export", help="print a server's settings as JSON")
+    p.add_argument("--guild")
+    p.set_defaults(fn=_export)
+    p = sub.add_parser("import", help="replace a server's settings from an export (state, role, profiles stay)")
+    p.add_argument("file")
+    p.add_argument("--guild", required=True)
+    p.set_defaults(fn=_import)
 
 
 def handler(args: argparse.Namespace) -> int:
-    return run(args)
+    fn = getattr(args, "fn", None)
+    if fn is None:
+        return _status(args)
+    return int(fn(args) or 0)
 
 
 def register(ctx: Any) -> None:
     register_cli = getattr(ctx, "register_cli_command", None)
     if callable(register_cli):
-        register_cli("ctx-discord-policy", "ctx_discord_policy: status and server activation",
+        register_cli("ctx-discord-policy", "ctx_discord_policy: servers, member profiles, Hermes' configuration",
                      setup, handler, description=__doc__.splitlines()[0])

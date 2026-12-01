@@ -1,73 +1,109 @@
-"""Field catalogue of the settings page: labels, help, control kind and limits per schema field.
+"""What the settings page may edit, and what it only shows.
 
-Sections are the settings of ``ui.perms.TABLE`` that write schema fields, in table order (each section saves
-on its own, with the guild's ``rev`` — the same granularity as the Discord panels, S10). Limits restate the
-schema for the browser's provisional checks; the server's ``validate_guild`` stays authoritative (a unit test
-pins that the two agree). A field without an entry here (one a later layer adds) still appears, generically.
+:data:`SECTIONS` are the page's editable sections: plain settings of the policy store that reach no Hermes
+configuration (each section saves on its own, with the server's ``rev``). :data:`READONLY` are the store
+fields an operator's action carries into Hermes' configuration (``dsp.manage.plan_for`` reads them: the
+state, the member role, the profiles, the conversation and excluded channels, the wake names): the page shows
+them and never writes them, not by a form, a reset or an import. A unit test derives the second list from
+``plan_for`` itself, so a field that starts to reach the configuration cannot stay editable here.
+
+Limits restate the schema for the browser's provisional checks; the server's ``validate_guild`` stays
+authoritative (a unit test pins that the two agree).
 """
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Any, Optional
 
 from ..store import schema
-from ..ui import perms
 
 # Written only by their own operations, never as a form field.
 HIDDEN = frozenset({"prompts.history"})
 
-_ARCHIVE_LABELS = {60: "1 hour", 1440: "24 hours", 4320: "3 days", 10080: "7 days"}
-_GROUPING_LABELS = {"default": "Hermes default", "rotate": "Newest line only", "separate": "One message per tool"}
+WHERE = ("Set by an operator in Discord (/policy) or on the host (hermes ctx-discord-policy): it changes "
+         "Hermes' configuration, which this page never writes.")
+
 _MANAGER_LABELS = {"discord_admins": "Server admins (Manage Server)", "role": "Admins with one of these roles",
                    "operators_only": "Operators only"}
+
+
+@dataclass(frozen=True)
+class Section:
+    key: str
+    label: str
+    fields: tuple[str, ...]
+    note: str = ""
+
+
+SECTIONS: tuple[Section, ...] = (
+    Section("identity", "Identity", ("identity.bot_name", "conversation.language")),
+    Section("guidance", "Guidance", ("prompts.guild", "prompts.history")),
+    Section("public_lanes", "Members' lanes",
+            ("lanes.channel_history.enabled", "lanes.channel_history.max_limit", "lanes.permalink_hydration"),
+            note="What the plugin's own tools let members' turns read. Members' tools come from their "
+                 "restricted Hermes profile."),
+    Section("operator_lane", "Operator turns", ("operator_lane.channel_hydration", "prompts.guild_in_operator_lane"),
+            note="Server guidance in operator turns could steer the operator's tools."),
+    Section("managers", "Management", ("managers.mode", "managers.role_ids", "audit_channel"),
+            note="Who may change these settings in Discord (/policy). Activating and admitting members stays "
+                 "with the operators."),
+    Section("templates", "Advanced: template overrides", ("prompts.template_overrides",)),
+)
+BY_KEY: dict[str, Section] = {s.key: s for s in SECTIONS}
+WRITABLE: frozenset[str] = frozenset(p for s in SECTIONS for p in s.fields)
+
+# Store fields that reach Hermes' configuration through an operator's action (dsp.manage.plan_for).
+READONLY: tuple[dict[str, Any], ...] = (
+    {"path": "state", "label": "State", "kind": "state",
+     "help": "pending: routes written, members are let in once an operator finishes after a gateway restart; "
+             "active: members are let in; paused: members are out, routes stay."},
+    {"path": "admission.member_role", "label": "Member role", "kind": "role",
+     "help": "Holders of this role are let in (the server's own id is its @everyone role)."},
+    {"path": "profiles.members", "label": "Members' profile", "kind": "profile",
+     "help": "The restricted Hermes profile members' turns run in. Empty: the bot's general member profile."},
+    {"path": "profiles.operators", "label": "Operators' profile", "kind": "profile",
+     "help": "Where the operators' turns in this server run. Empty: the default profile."},
+    {"path": "conversation.ambient_channels", "label": "Conversation channels", "kind": "channel_list",
+     "help": "Channels where the bot answers without being addressed."},
+    {"path": "conversation.excluded_channels", "label": "Excluded channels", "kind": "channel_list",
+     "help": "Channels the bot never answers in."},
+    {"path": "identity.wake_names", "label": "Names that wake it", "kind": "text_list",
+     "help": "Messages that start with one of these names address the bot (where Hermes supports it). "
+             "Operators set them in /policy (Identity → Wake words…)."},
+)
+READONLY_PATHS: frozenset[str] = frozenset(r["path"] for r in READONLY) | frozenset(
+    {"profiles.set_by", "profiles.set_at"})
+# Bookkeeping the store owns: never a form field, never imported.
+BOOKKEEPING = frozenset({"state", "rev", "bound_by", "bound_at", "updated_by", "updated_at"})
 
 FIELDS: dict[str, dict[str, Any]] = {
     "identity.bot_name": {"label": "Name the bot uses here", "kind": "text", "max_length": 32,
                           "help": "Shown to the model as the bot's name in this server. Empty: the bot's "
                                   "Discord display name."},
-    "identity.wake_names": {"label": "Names that wake it", "kind": "text_list", "max_items": 5, "max_length": 32,
-                            "help": "Messages that start with one of these names count as addressing the bot."},
-    "identity.greetings": {"label": "Greeting words", "kind": "text_list", "max_items": 12, "max_length": 24,
-                           "help": "Words that may come before a wake name (\"hey Name\")."},
-    "identity.reaction_emoji": {"label": "Reaction emoji", "kind": "emoji",
-                                "help": "Reacting with this emoji to a message asks the bot to answer it. A unicode "
-                                        "emoji or one of the server's emojis."},
     "conversation.language": {"label": "Reply language", "kind": "text", "max_length": 100,
                               "help": "For example \"English\" or \"the language of the message\"."},
-    "conversation.ambient_channels": {"label": "Ambient listening", "kind": "channel_list", "max_items": 100,
-                                      "help": "In these channels the bot reads every message and may join the "
-                                              "conversation by itself."},
-    "conversation.excluded_channels": {"label": "Never respond in", "kind": "channel_list", "max_items": 100,
-                                       "help": "The bot never answers in these channels, not even when addressed."},
     "prompts.guild": {"label": "Server guidance", "kind": "guidance", "max_length": schema.HARD_PROMPT_LIMIT,
                       "help": "Tone, topics and community norms of this server, in your own words. It cannot "
                               "grant tools or change who the operator is."},
     "prompts.guild_in_operator_lane": {"label": "Also apply in operator turns", "kind": "bool",
                                        "help": "Off: the server's guidance is left out when the operator talks to "
                                                "the bot, so it can never steer the operator's tools."},
-    "progress.grouping": {"label": "Progress messages", "kind": "choice",
-                          "choices": [{"value": v, "label": _GROUPING_LABELS[v]} for v in schema.GROUPINGS],
-                          "help": "How the bot shows what it is doing while it works."},
-    "worklog.channel": {"label": "Worklog channel", "kind": "channel",
-                        "help": "Tool output of operator turns goes into a thread in this channel. Empty: no worklog."},
-    "worklog.archive_minutes": {"label": "Archive after", "kind": "choice",
-                                "choices": [{"value": v, "label": _ARCHIVE_LABELS[v]} for v in schema.ARCHIVE_MINUTES],
-                                "help": "Worklog threads are archived after this time without activity."},
-    "worklog.final_to_origin": {"label": "Final copy to the original channel", "kind": "bool",
-                                "help": "Post the final answer also where the operator asked."},
     "lanes.channel_history.enabled": {"label": "Read the current channel's history", "kind": "bool",
-                                      "help": "Members' turns may read recent messages of the channel they are in."},
+                                      "help": "Members' turns may read recent messages of the channel they are "
+                                              "in (only messages every reader of the turn may see)."},
     "lanes.channel_history.max_limit": {"label": "Messages at most", "kind": "int", "min": 1, "max": 100,
                                         "help": "Upper bound for one history read (1–100)."},
     "lanes.permalink_hydration": {"label": "Follow message links", "kind": "bool",
-                                  "help": "Links to messages of this server are shown to the model."},
-    "lanes.skills": {"label": "Skills members may use", "kind": "skill_list", "max_items": 25,
-                     "help": "Members' turns may read these skills. They must be installed in the profile this "
-                             "server's turns run in."},
-    "lanes.knowledge": {"label": "Knowledge references", "kind": "knowledge_list", "max_items": 25,
-                        "help": "Approved lookups members' turns may make: an MCP read tool and one id each."},
-    "operator_lane.channel_hydration": {"label": "Read the channel around the operator's message", "kind": "bool",
-                                        "help": "Operator turns see the recent conversation of the channel."},
+                                  "help": "Members' turns get linked messages of this server, the recent messages of "
+                                          "up to two mentioned channels and an earlier media message pointed at "
+                                          "(^), read with the author's rights and only where everyone who sees "
+                                          "the answer may read it."},
+    "operator_lane.channel_hydration": {"label": "Message links in operator turns", "kind": "bool",
+                                        "help": "Operator turns get linked messages of this server, the recent "
+                                                "messages of up to two mentioned channels and an earlier media "
+                                                "message pointed at (^), read with the operator's rights. That is "
+                                                "other people's text, in a turn that can use every tool."},
     "managers.mode": {"label": "Who may change settings in Discord", "kind": "choice",
                       "choices": [{"value": v, "label": _MANAGER_LABELS[v]} for v in schema.MANAGER_MODES],
                       "help": "Operators always may. This decides who else may use /policy in this server."},
@@ -78,12 +114,6 @@ FIELDS: dict[str, dict[str, Any]] = {
     "prompts.template_overrides": {"label": "Template overrides", "kind": "templates", "max_items": 16,
                                    "max_length": 8000,
                                    "help": "Replace one of the built-in prompt templates for this server."},
-}
-
-SECTION_LABELS = {
-    "identity": "Identity", "channels": "Channels", "guidance": "Guidance", "progress": "Progress",
-    "worklog": "Worklog", "public_lanes": "Public lanes", "operator_lane": "Operator turns",
-    "managers": "Management", "templates": "Advanced: template overrides", "profile": "Routing",
 }
 
 
@@ -104,17 +134,30 @@ def field(path: str) -> dict[str, Any]:
 
 
 def sections() -> list[dict[str, Any]]:
-    out = []
-    for setting in perms.TABLE:
-        paths = [p for p in setting.fields if p not in HIDDEN]
-        if not paths:
-            continue
-        out.append({"key": setting.key, "label": SECTION_LABELS.get(setting.key, setting.label[:1].upper()
-                                                                     + setting.label[1:]),
-                    "note": setting.note, "fields": [field(p) for p in paths]})
-    return out
+    return [{"key": s.key, "label": s.label, "note": s.note,
+             "fields": [field(p) for p in s.fields if p not in HIDDEN]} for s in SECTIONS]
+
+
+def readonly() -> list[dict[str, Any]]:
+    return [dict(r) for r in READONLY]
 
 
 def section_of(path: str) -> Optional[str]:
-    owners = perms.owners_of(path)
-    return owners[0] if owners else None
+    return next((s.key for s in SECTIONS if path in s.fields), None)
+
+
+def get(guild: dict[str, Any], path: str) -> tuple[bool, Any]:
+    node: Any = guild
+    for part in path.split("."):
+        if not isinstance(node, dict) or part not in node:
+            return False, None
+        node = node[part]
+    return True, node
+
+
+def put(guild: dict[str, Any], path: str, value: Any) -> None:
+    *parents, leaf = path.split(".")
+    node = guild
+    for part in parents:
+        node = node.setdefault(part, {})
+    node[leaf] = value

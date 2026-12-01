@@ -72,16 +72,22 @@ class DiscordWorld:
                 super().__init__(*args, **kwargs)
                 self.messages = {}
                 self.fetched = []
+                self.history_calls = []
 
             async def fetch_message(self, mid):
                 self.fetched.append(int(mid))
                 return self.messages[int(mid)]
 
-            def history(self, **kwargs):
-                items = list(self.messages.values())
+            def history(self, *, limit=100, before=None, oldest_first=False, **kwargs):
+                """Newest first (discord.py's order without ``oldest_first``), ``before`` honoured, at most
+                ``limit``; every call is recorded."""
+                self.history_calls.append({"limit": limit, "before": before, "oldest_first": oldest_first})
+                bound = getattr(before, "id", before)
+                items = sorted((m for m in self.messages.values() if bound is None or m.id < int(bound)),
+                               key=lambda m: m.id, reverse=True)[:limit]
 
                 async def gen():
-                    for item in reversed(items):
+                    for item in items:
                         yield item
 
                 return gen()
@@ -89,11 +95,13 @@ class DiscordWorld:
         class Thread(discord.Thread):
             def __init__(self, *args, **kwargs):
                 super().__init__(*args, **kwargs)
-                self.messages, self.fetched = {}, []
+                self.messages, self.fetched, self.history_calls = {}, [], []
 
             async def fetch_message(self, mid):
                 self.fetched.append(int(mid))
                 return self.messages[int(mid)]
+
+            history = Text.history
 
         hidden = discord.Permissions(view_channel=True).value
         self.general = Text(state=state, guild=self.guild, data=_channel_payload(CHANNEL, "general"))
@@ -126,6 +134,7 @@ class DiscordWorld:
         for m in (self.member, self.mod, self.operator, self.both):
             self.guild._add_member(m)
         world.text_class = Text
+        world.thread_class = Thread
         self.other_guild = discord.Guild(data={
             "id": OTHER_GUILD, "name": "elsewhere", "owner_id": BOT, "emojis": [], "stickers": [], "features": [],
             "channels": [], "member_count": 2, "preferred_locale": "en-US",
@@ -138,5 +147,55 @@ class DiscordWorld:
     def post(self, channel, author, content, mid):
         message = SimpleNamespace(id=mid, channel=channel, author=author, content=content, clean_content=content,
                                   attachments=[], created_at=None, guild=self.guild, jump_url="")
+        channel.messages[mid] = message
+        return message
+
+    def _payload(self, channel, author, content, mid, *, mentions=(), reply_to=None, attachments=()):
+        member = _member_payload(str(author.id), [str(r.id) for r in getattr(author, "roles", ())
+                                                  if str(r.id) != str(self.guild.id)])
+        user = dict(member.pop("user"), bot=bool(getattr(author, "bot", False)))
+        guild_id = str(channel.guild.id)
+        data = {"id": str(mid), "channel_id": str(channel.id), "guild_id": guild_id, "author": user,
+                "member": member, "content": content, "timestamp": "2026-01-02T03:04:05+00:00",
+                "edited_timestamp": None, "tts": False, "mention_everyone": False, "mention_roles": [],
+                "mentions": [], "embeds": [], "pinned": False, "type": 0, "flags": 0,
+                "attachments": [{"id": str(mid + 7 + i), "filename": name, "size": 1, "url": f"https://cdn.example/{name}",
+                                 "proxy_url": f"https://cdn.example/{name}"} for i, name in enumerate(attachments)]}
+        for target in mentions:
+            data["mentions"].append({"id": str(target.id), "username": f"user{str(target.id)[-3:]}",
+                                     "global_name": None, "discriminator": "0", "avatar": None,
+                                     "bot": bool(getattr(target, "bot", False)), "public_flags": 0})
+        if reply_to is not None:
+            data["type"] = 19
+            data["message_reference"] = {"message_id": str(reply_to.id), "channel_id": str(channel.id),
+                                         "guild_id": guild_id}
+            data["referenced_message"] = self._payloads[reply_to.id]
+        return data
+
+    def message(self, channel, author, content, mid, *, mentions=(), reply_to=None, attachments=()):
+        """A real ``discord.Message`` (author resolved to the server's ``Member`` by discord.py, mentions and
+        reply references parsed by discord.py), kept in ``channel.messages`` for history and fetches."""
+        if not hasattr(self, "_payloads"):
+            self._payloads = {}
+        data = self._payload(channel, author, content, mid, mentions=mentions, reply_to=reply_to,
+                             attachments=attachments)
+        message = self.discord.Message(state=self.guild._state, channel=channel, data=data)
+        self._payloads[mid] = data
+        channel.messages[mid] = message
+        return message
+
+    def bot_message(self, channel, content, mid):
+        """A real message written by the bot itself (author: the client's own user)."""
+        if not hasattr(self, "_payloads"):
+            self._payloads = {}
+        state = self.guild._state
+        user = {"id": BOT, "username": "contract-bot", "global_name": None, "discriminator": "0", "avatar": None,
+                "bot": True, "public_flags": 0}
+        data = {"id": str(mid), "channel_id": str(channel.id), "guild_id": str(channel.guild.id), "author": user,
+                "content": content, "timestamp": "2026-01-02T03:04:05+00:00", "edited_timestamp": None,
+                "tts": False, "mention_everyone": False, "mention_roles": [], "mentions": [], "embeds": [],
+                "pinned": False, "type": 0, "flags": 0, "attachments": []}
+        message = self.discord.Message(state=state, channel=channel, data=data)
+        self._payloads[mid] = data
         channel.messages[mid] = message
         return message

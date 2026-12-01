@@ -1,0 +1,125 @@
+"""What the plugin itself put into Hermes' configuration (``plugin-data/ctx_discord_policy/managed.json``).
+
+The ledger is the plugin's claim of ownership. Per profile file it records, for list keys, the entries the
+plugin **added** (an entry that was there before is not the plugin's and is never removed by it); for single
+values, the value before the plugin's first write (or that there was none) and the value it wrote; the parent
+mappings it created. Routes carry their own mark (the ``ctx_discord_policy:`` name prefix); the ledger keeps
+when each route was last written, which decides when it is in force (``liveness``).
+
+The ledger is written before the configuration it describes (an intent record, :func:`intent`) and again
+after it: a write that fails or a crash between the two leaves the ledger claiming an entry the file lacks,
+which the next reconcile corrects; never a file entry the plugin would not recognise as its own. So the intent
+record claims what the ledger claimed before the run **and** what it claims after it (an entry the run takes
+out stays the plugin's until the file without it is written), and it records a server's members as let in
+only where the ledger did so before the run as well.
+
+``admitted`` is that cautious record (the configuration manager lets members in without a new check of their
+route only where it says so); ``let_in`` is the other bound, the servers whose admission Hermes' configuration
+may hold now (what ``/policy`` and the settings page show): after a write that fails, both the servers let in
+before and those the write was letting in.
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+from pathlib import Path
+from typing import Any
+
+from ..store.file import _write_atomic
+
+SCHEMA = 1
+FILENAME = "managed.json"
+LOCKNAME = "managed.lock"
+
+
+def empty() -> dict[str, Any]:
+    return {"schema": SCHEMA, "files": {}, "routes": {}}
+
+
+def load(directory: Path) -> dict[str, Any]:
+    path = Path(directory) / FILENAME
+    if not path.is_file():
+        return empty()
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise LedgerError(f"{path} cannot be read ({exc}); nothing is changed until it is restored (from a backup, "
+                          "or by repairing its JSON). Do not delete it: without it the plugin no longer owns what it "
+                          "wrote, and cannot take its member roles out of Hermes' allowlist",
+                          reason=f"cannot be read ({exc})") from exc
+    if not isinstance(data, dict) or data.get("schema") != SCHEMA:
+        raise LedgerError(f"{path} has an unknown format; nothing is changed until it is restored (from a backup)",
+                          reason="has an unknown format")
+    data.setdefault("files", {})
+    data.setdefault("routes", {})
+    return data
+
+
+def save(directory: Path, data: dict[str, Any]) -> None:
+    _write_atomic(Path(directory) / FILENAME, data)
+
+
+class LedgerError(RuntimeError):
+    """The ledger cannot be used; ``reason`` says why without the file's path (for Discord)."""
+
+    def __init__(self, message: str, *, reason: str = "") -> None:
+        super().__init__(message)
+        self.reason = reason or message
+
+
+def file_entry(ledger: dict[str, Any], profile: str) -> dict[str, Any]:
+    files = ledger.setdefault("files", {})
+    entry = files.setdefault(profile, {})
+    entry.setdefault("lists", {})
+    entry.setdefault("scalars", {})
+    return entry
+
+
+def prune(ledger: dict[str, Any]) -> None:
+    for profile in list(ledger.get("files", {})):
+        entry = ledger["files"][profile]
+        if not entry.get("lists") and not entry.get("scalars") and not entry.get("routes"):
+            del ledger["files"][profile]
+
+
+def clone(ledger: dict[str, Any]) -> dict[str, Any]:
+    return copy.deepcopy(ledger)
+
+
+def let_in(ledger: dict[str, Any]) -> set[str]:
+    """The servers whose admission Hermes' configuration may hold (a ledger from before ``let_in`` existed:
+    ``admitted``)."""
+    return set(ledger.get("let_in", ledger.get("admitted")) or ())
+
+
+def intent(before: dict[str, Any], after: dict[str, Any]) -> dict[str, Any]:
+    """The ledger to save before a write: ``after`` (the ledger once the write is done), widened by every claim of
+    ``before`` and narrowed to the servers both let in.
+
+    Without the widening, a write that takes the member role out and fails would leave the role in the file and
+    out of the ledger: a foreign entry the plugin never removes again, which keeps members let in after their
+    server is paused or its routes are gone. Without the narrowing, a write that lets members in and fails would
+    count them as let in before their admission was ever written."""
+    out = copy.deepcopy(after)
+    for profile, old in (before.get("files") or {}).items():
+        new = file_entry(out, profile)
+        for key, record in (old.get("lists") or {}).items():
+            have = new["lists"].get(key)
+            if have is None:
+                new["lists"][key] = copy.deepcopy(record)
+                continue
+            have["added"] = sorted(set(have.get("added") or ()) | set(record.get("added") or ()))
+            have["key_created"] = bool(have.get("key_created") or record.get("key_created"))
+            created = [list(p) for p in have.get("created") or ()]
+            created += [list(p) for p in record.get("created") or () if list(p) not in created]
+            have["created"] = created
+        for key, record in (old.get("scalars") or {}).items():
+            new["scalars"].setdefault(key, copy.deepcopy(record))
+    for name, record in (before.get("routes") or {}).items():
+        # A route the run takes out may stay in the file; one it writes anew keeps its unwritten mark.
+        out.setdefault("routes", {}).setdefault(name, copy.deepcopy(record))
+    out["admitted"] = sorted(set(out.get("admitted") or ()) & set(before.get("admitted") or ()))
+    out["let_in"] = sorted(let_in(before) | set(after.get("admitted") or ()))
+    prune(out)
+    return out
