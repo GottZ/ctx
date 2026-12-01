@@ -27,11 +27,12 @@ class Instance:
         return self.profile == "default"
 
     def is_member_profile(self) -> bool:
-        """Whether the policy names this profile for members' turns (general or per server)."""
+        """Whether this profile runs members' turns: the policy names it (general or per server), or the running
+        gateway still routes members here until it restarts (``manage.serves_members``)."""
         from . import manage
 
         try:
-            return self.profile in manage.member_profiles(self.root)
+            return manage.serves_members(self.profile, self.root)
         except Exception:
             return False
 

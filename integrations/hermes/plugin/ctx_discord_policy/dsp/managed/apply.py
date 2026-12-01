@@ -39,7 +39,7 @@ from . import ledger as ledger_mod
 from . import workspace
 from .desired import (Desired, FileWish, Server, default_wish, is_own_route, member_wish, members_route_name,
                       owner_wish, route_name, routes, scheme_parts)
-from .liveness import GatewayStart, gateway_start, in_force
+from .liveness import GatewayStart, gateway_start, in_force, retired_targets, still_routed
 from .reconcile import Change, own_routes, reconcile, verify
 from .restricted import (ProfileCheck, bundled_platform_plugins, check as check_profile, check_config, env_check,
                          home_problems)
@@ -449,6 +449,11 @@ def apply(desired: Desired, *, root: Optional[Path] = None, dry_run: bool = Fals
                     ledger_mod.save(data_dir, intent)
             raise
         stamp = now()
+        if "default" in replaced:
+            retired = still_routed(retired_targets(led, default.routes, stamp) + list(work.pop("retired", None) or ()),
+                                   start, follows_config=desired.caps.routes_follow_config, now=now)
+            if retired:
+                work["retired"] = retired      # members' routes the running gateway still has (manage.serves_members)
         for name in changed_routes:
             route_times[name] = {"written_at": stamp, "entry": _entry_of(default, name)}
         if "routes_removed_at" in work and work["routes_removed_at"] is None:

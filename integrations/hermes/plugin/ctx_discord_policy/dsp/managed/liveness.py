@@ -79,3 +79,35 @@ def in_force(written_at: Optional[float], start: GatewayStart, *, follows_config
     if start.started_at > written_at + MARGIN:
         return True, f"the gateway (pid {start.pid}) started after the route was written"
     return False, "the running gateway started before the route was written; restart the gateway, then finish"
+
+
+def retired_targets(ledger: dict, routes: Optional[list[dict]], stamp: float) -> list[dict]:
+    """The member profiles the plugin's members' routes (no ``user_id``) led to before a run wrote ``routes``, where
+    a route now leads elsewhere or is gone, as ``{profile, until: stamp}``: a gateway that started before ``stamp``
+    still routes members there, which ``manage.routed_member_profiles`` counts until it restarts."""
+    wanted = {e["name"]: e for e in routes or []}
+    out = []
+    for name, record in (ledger.get("routes") or {}).items():
+        old = record.get("entry") if isinstance(record, dict) else None
+        if not isinstance(old, dict) or old.get("user_id") is not None or not old.get("profile"):
+            continue
+        new = wanted.get(name)
+        if new is None or new.get("profile") != old.get("profile"):
+            out.append({"profile": str(old["profile"]), "until": stamp})
+    return out
+
+
+def still_routed(records: list[dict], start: GatewayStart, *, follows_config: bool = False,
+                 now: Optional[Callable[[], float]] = None) -> list[dict]:
+    """``records`` (``{profile, until}``) whose former route may still be in the running gateway's table (it has
+    not restarted since ``until``), the latest per profile."""
+    latest: dict[str, float] = {}
+    for record in records:
+        until = record.get("until") if isinstance(record, dict) else None
+        if isinstance(until, bool) or not isinstance(until, (int, float)) or not record.get("profile"):
+            continue
+        if in_force(until, start, follows_config=follows_config, now=now)[0]:
+            continue
+        name = str(record["profile"])
+        latest[name] = max(until, latest.get(name, until))
+    return [{"profile": name, "until": until} for name, until in sorted(latest.items())]

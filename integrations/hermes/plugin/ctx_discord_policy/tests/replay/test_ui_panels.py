@@ -282,7 +282,9 @@ async def test_profiles_page_and_switching_the_member_profile(ui):
         assert "after the next gateway restart" in field(page, "When a change takes effect")
         pick = panel(await click(h, page, custom_id(page, "pf_pick", "m"), user=OP_ID, perms=PLAIN))
         options = select_of(pick, 3)[0]["options"]
-        assert [o["value"] for o in options] == ["-", "fresh", "members", "wide"]   # "-": the general profile
+        # "-": the general profile; 4.1.0: "wide" is not offered (it does not pass once prepared), and says why
+        assert [o["value"] for o in options] == ["-", "fresh", "members"]
+        assert field(pick, "Not offered").startswith("`wide`: plugins.enabled has another_plugin")
         switched = await choose(h, pick, custom_id(pick, "pf_set", "m"), ["fresh"], user=OP_ID, perms=PLAIN)
         notice = description(panel(switched))
         assert notice.startswith("✅ Members' turns here run in `fresh`.") and "gateway restart" in notice

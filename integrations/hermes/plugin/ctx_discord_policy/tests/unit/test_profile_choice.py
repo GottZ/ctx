@@ -1,0 +1,226 @@
+"""Choosing member profiles (4.1.0 design §6): an allowlist of profiles, one rule for every chooser and setter.
+
+A profile can be chosen for members when it passes the member-profile check once the plugin has prepared it
+(``manage.eligible_profiles``); every setter refuses another one before it writes anything
+(``manage.require_member_profile``): ``/policy``, the CLI and the settings page, which writes the policy store
+only. Between a choice and the gateway's restart, members keep running in the profile the running gateway routes
+them to, whichever way the choice was made (``manage.serves_members``). Hermes is stood in by
+``tests/fakes/managed_world.py``.
+"""
+
+from __future__ import annotations
+
+import argparse
+
+import pytest
+from fakes.managed_world import World, member_profile_config
+
+from dsp import cli, config, hermes_api, manage
+from dsp.instance import Instance
+from dsp.managed import effective
+from dsp.managed.apply import Refused
+from dsp.policy import hooks
+from dsp.store import ops
+from dsp.store.file import ConflictError
+
+OP, GUILD, ROLE, BOT = "100000000000000001", "200000000000000001", "300000000000000001", "400000000000000001"
+
+
+@pytest.fixture
+def world(tmp_path, monkeypatch):
+    w = World(root=tmp_path / "root")
+    w.root.mkdir()
+    w.write("default", {"plugins": {"entries": {"ctx_discord_policy": {"settings": {"operators": [OP]}}}}})
+    w.make_profile("members", member_profile_config())
+    w.make_profile("members2", member_profile_config())
+    w.make_profile("fresh", {"model": {"default": "m"}})                     # passes once prepared
+    w.make_profile("wide", member_profile_config(memory={"provider": "honcho"}))
+    w.served = ("default", "members", "members2", "fresh", "wide")
+    w.install(monkeypatch, hermes_api)
+    monkeypatch.setattr(config, "_reader", None)
+    monkeypatch.setattr(effective, "problems", lambda desired, admitted, root: [])
+    hooks._CHECKS.clear()
+    manage.record_bot(BOT, w.root)
+    return w
+
+
+def admitted(world, profile="members"):
+    """A server whose members are let in, routed to ``profile`` (also the general member profile)."""
+    manage.activate(BOT, GUILD, by=OP, member_role=ROLE, members_profile=profile, root=world.root)
+    world.restart()
+    report = manage.finish(BOT, GUILD, by=OP, root=world.root)
+    assert GUILD in report.admitted, report.pending
+
+
+def member_ok(world, name):
+    hooks._CHECKS.clear()
+    return hooks.member_profile_ok(name, world.root)
+
+
+def instance(world, profile):
+    return Instance(plugin_id="ctx_discord_policy", profile=profile, home=world.home(profile), root=world.root)
+
+
+# ── which profiles can be chosen ────────────────────────────────────────────────────────────────────
+
+def test_eligible_profiles_pass_once_prepared_and_the_others_carry_their_first_finding(world):
+    choice = manage.eligible_profiles(world.root)
+    assert choice.eligible == ("fresh", "members", "members2")
+    assert choice.ready == {"members", "members2"}                      # fresh passes once prepared
+    (name, first, count), = choice.others
+    assert name == "wide" and first.startswith("memory.provider is 'honcho'") and count == 1
+    assert "default" not in choice.eligible + tuple(n for n, _f, _c in choice.others)
+
+
+def test_an_allowed_key_makes_a_profile_eligible(world):
+    world.make_profile("curated", member_profile_config(curator={"enabled": True}))
+    assert "curated" in {n for n, _f, _c in manage.eligible_profiles(world.root).others}
+    world.write("default", {"plugins": {"entries": {"ctx_discord_policy": {"settings": {
+        "operators": [OP], "member_profile_keys": "curator"}}}}})
+    assert "curated" in manage.eligible_profiles(world.root).eligible
+
+
+# ── every setter refuses a profile that cannot be chosen, before it writes ────────────────────────────
+
+def _cli(*argv: str) -> int:
+    parser = argparse.ArgumentParser()
+    cli.setup(parser)
+    return cli.handler(parser.parse_args(list(argv)))
+
+
+SETTERS = {
+    "activate": lambda w, p: manage.activate(BOT, GUILD, by=OP, member_role=ROLE, members_profile=p, root=w.root),
+    "set_profiles": lambda w, p: manage.set_profiles(BOT, GUILD, by=OP, members=p, root=w.root),
+    "set_general_profile": lambda w, p: manage.set_general_profile(BOT, p, by=OP, root=w.root),
+    "choose_profiles": lambda w, p: manage.choose_profiles(BOT, GUILD, by="dashboard", members=p, root=w.root,
+                                                           via="dashboard"),
+    "choose_general_profile": lambda w, p: manage.choose_general_profile(BOT, p, by="dashboard", root=w.root,
+                                                                         via="dashboard"),
+}
+
+
+@pytest.mark.parametrize("setter", sorted(SETTERS))
+@pytest.mark.parametrize("profile, why", [("wide", "memory.provider"), ("nope", "does not exist"),
+                                          ("default", "default profile")])
+def test_every_setter_refuses_a_profile_that_cannot_be_chosen_before_anything_is_written(world, setter, profile, why):
+    admitted(world)
+    store_before, config_before = manage.store(world.root).read().data, world.text("default")
+    with pytest.raises(Refused) as caught:
+        SETTERS[setter](world, profile)
+    message = "; ".join(caught.value.problems)
+    assert f"profile {profile!r} cannot be a member profile" in message and why in message, message
+    assert "Profiles that can be chosen: fresh, members, members2" in message
+    assert manage.store(world.root).read().data == store_before and world.text("default") == config_before
+
+
+@pytest.mark.parametrize("argv", [("profiles", GUILD, "--members", "wide"), ("general-profile", "wide"),
+                                  ("activate", GUILD, "--role", ROLE, "--members-profile", "wide")])
+def test_the_cli_refuses_a_profile_that_cannot_be_chosen_and_names_the_ones_that_can(world, capsys, argv):
+    admitted(world)
+    before = manage.store(world.root).read().data
+    assert _cli(*argv) == 1
+    err = capsys.readouterr().err
+    assert "refused: profile 'wide' cannot be a member profile: memory.provider" in err
+    assert "Profiles that can be chosen: fresh, members, members2" in err
+    assert manage.store(world.root).read().data == before
+
+
+def test_a_setter_takes_a_profile_that_passes_once_prepared_and_the_plugin_prepares_it(world):
+    admitted(world)
+    manage.set_profiles(BOT, GUILD, by=OP, members="fresh", root=world.root)
+    assert world.read("fresh")["platform_toolsets"]["discord"] == ["ctx_discord_policy", "no_mcp"]
+    assert manage.check_member_profile("fresh", world.root).ok
+
+
+def test_the_general_profile_is_written_only_over_the_value_the_page_read(world):
+    admitted(world)
+    with pytest.raises(ConflictError):
+        manage.choose_general_profile(BOT, "members2", by="dashboard", root=world.root, expected="fresh")
+    manage.choose_general_profile(BOT, "members2", by="dashboard", root=world.root, expected="members")
+    assert manage.store(world.root).read().data["bots"][BOT]["general_profile"] == "members2"
+
+
+def test_a_choice_made_on_the_page_writes_the_policy_store_only(world):
+    admitted(world)
+    config_before = world.text("default")
+    manage.choose_profiles(BOT, GUILD, by="dashboard", members="members2", root=world.root, via="dashboard")
+    manage.choose_general_profile(BOT, "members2", by="dashboard", root=world.root)
+    assert world.text("default") == config_before
+    report = manage.reconcile(BOT, root=world.root, dry_run=True)
+    assert [c.kind for c in report.changes] == ["routes"]                 # an operator's apply writes the routes
+
+
+# ── members keep their profile until the gateway restarts, whichever way it was chosen ─────────────
+
+def _choose(world, way, profile):
+    if way == "discord":                    # /policy and the CLI: store, then Hermes' configuration at once
+        manage.set_profiles(BOT, GUILD, by=OP, members=profile, root=world.root, via="discord")
+        manage.set_general_profile(BOT, profile, by=OP, root=world.root, via="discord")
+    else:                                   # the settings page: the policy store only
+        manage.choose_profiles(BOT, GUILD, by="dashboard", members=profile, root=world.root, via="dashboard")
+        manage.choose_general_profile(BOT, profile, by="dashboard", root=world.root, via="dashboard")
+
+
+@pytest.mark.parametrize("way", ["discord", "page"])
+def test_members_keep_running_in_their_profile_until_the_gateway_restarts_whichever_way_it_was_chosen(world, way):
+    admitted(world)
+    _choose(world, way, "members2")
+    assert "members" not in manage.member_profiles(world.root)             # the store names the new one only
+    # Hermes reads routes at its start: the running gateway still routes the server's members to "members".
+    assert member_ok(world, "members") and instance(world, "members").is_member_profile()
+    assert member_ok(world, "members2") and instance(world, "members2").is_member_profile()
+    if way == "page":
+        manage.reconcile(BOT, root=world.root)                              # an operator applies the choice
+        assert member_ok(world, "members") and instance(world, "members").is_member_profile()
+    world.restart()
+    assert not member_ok(world, "members") and not instance(world, "members").is_member_profile()
+    assert member_ok(world, "members2")
+
+
+def test_without_an_apply_the_restarted_gateway_keeps_routing_to_the_profile_its_file_names(world):
+    admitted(world)
+    _choose(world, "page", "members2")
+    world.restart()                           # config.yaml still routes members to "members": Hermes does
+    assert member_ok(world, "members") and member_ok(world, "members2")
+
+
+def test_a_profile_the_gateway_still_routes_to_must_pass_its_check(world):
+    admitted(world)
+    _choose(world, "discord", "members2")
+    world.write("members", {**world.read("members"), "hooks": {"pre_tool_call": [{"command": "true"}]}})
+    assert not member_ok(world, "members")                                   # routed, but it fails: dropped
+    assert instance(world, "members").is_member_profile()                    # its own copy keeps the member rules
+
+
+def test_a_paused_server_is_not_let_back_in_through_its_former_profile(world):
+    admitted(world)
+    _choose(world, "discord", "members2")
+    manage.pause(BOT, GUILD, by=OP, root=world.root)
+    gate = hooks.make_pre_gateway_dispatch(instance(world, "default"))
+    from types import SimpleNamespace
+    event = SimpleNamespace(internal=False, text="hello", source=SimpleNamespace(
+        platform=SimpleNamespace(value="discord"), user_id="100000000000000009", profile="members",
+        scope_id=GUILD, guild_id=GUILD))
+    hooks._CHECKS.clear()
+    assert gate(event=event)["action"] == "skip"
+
+
+def test_the_ledger_forgets_a_former_profile_once_the_gateway_restarted(world):
+    admitted(world)
+    _choose(world, "discord", "members2")
+    from dsp.managed import ledger
+    assert {r["profile"] for r in ledger.load(hermes_api.plugin_data_dir(world.root))["retired"]} == {"members"}
+    world.restart()
+    manage.set_profiles(BOT, GUILD, by=OP, members="fresh", root=world.root)
+    retired = ledger.load(hermes_api.plugin_data_dir(world.root)).get("retired") or []
+    assert {r["profile"] for r in retired} == {"members2"}
+
+
+def test_the_profiles_not_offered_fit_a_discord_field_and_say_how_to_see_the_rest():
+    from dsp.ui import managed_view
+
+    choice = manage.Eligibility(others=tuple((f"profile{i:02d}", "x" * 300, 4) for i in range(60)))
+    text = managed_view.not_offered(choice)
+    assert len(text) <= 1024 and text.startswith("`profile00`: " + "x" * 50)
+    assert text.splitlines()[-1].startswith("… and ") and "check-profile <name>" in text.splitlines()[-1]
+    assert managed_view.not_offered(manage.Eligibility(others=(("one", "a finding", 1),))) == "`one`: a finding"

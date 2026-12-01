@@ -117,10 +117,38 @@ def profiles(root: Path) -> list[str]:
     return [name for name in hermes_api.list_profiles(root) if name != "default"]
 
 
-def member_choices(root: Path) -> list[tuple[str, ProfileCheck]]:
-    """Every profile other than ``default`` with its member-profile check as the profile is now (before the
-    configuration manager prepares it)."""
-    return [(name, manage.check_member_profile(name, root)) for name in profiles(root)]
+def eligible(root: Path) -> manage.Eligibility:
+    """:func:`dsp.manage.eligible_profiles`: the profiles that can be chosen for members (they pass the check once
+    prepared) and, for the others, their first finding. Choosers offer only the first; the setters refuse the
+    others themselves."""
+    return manage.eligible_profiles(root)
+
+
+def eligible_text(name: str, choice: manage.Eligibility) -> str:
+    return "passes the member-profile check" if name in choice.ready else "passes once the plugin prepares it"
+
+
+def not_offered(choice: manage.Eligibility, limit: int = 1024) -> str:
+    """The profiles that cannot be chosen, each with its first finding, within ``limit`` characters."""
+    lines: list[str] = []
+    used = 0
+    for index, (name, first, count) in enumerate(choice.others):
+        line = f"`{name}`: {first}" + (f" ({count} findings)" if count > 1 else "")
+        line = line if len(line) <= 240 else line[:239] + "…"
+        left = len(choice.others) - index
+        tail = f"… and {left} more (hermes ctx-discord-policy check-profile <name>)"
+        if used + len(line) + 1 > limit - (len(tail) + 1 if left > 1 else 0):
+            lines.append(tail)
+            break
+        lines.append(line)
+        used += len(line) + 1
+    return "\n".join(lines)
+
+
+NONE_ELIGIBLE = ("No profile passes the member-profile check once prepared. Next step: on the host, create one "
+                 "(`hermes profile create <name>`) or fix one: `hermes ctx-discord-policy check-profile <name>` lists "
+                 "its findings; remove those settings, or allow ones the plugin does not classify on the settings page "
+                 "(Operators → Member profiles).")
 
 
 def check_line(result: Optional[ProfileCheck], limit: int = 100) -> str:

@@ -231,9 +231,11 @@ def test_schema_lists_the_page_sections_and_the_read_only_fields(web):
                                                     "templates"]
     paths = [f["path"] for s in body["sections"] for f in s["fields"]]
     assert "prompts.history" not in paths and not set(paths) & {r["path"] for r in body["readonly"]}
-    assert [r["path"] for r in body["readonly"]] == ["state", "admission.member_role", "profiles.members",
-                                                     "profiles.operators", "conversation.ambient_channels",
+    assert [r["path"] for r in body["readonly"]] == ["state", "admission.member_role", "conversation.ambient_channels",
                                                      "conversation.excluded_channels", "identity.wake_names"]
+    # 4.1.0: the profiles are chosen through their own route (the policy store only), never by a section's form
+    assert [r["path"] for r in body["store_only"]] == ["profiles.members", "profiles.operators"]
+    assert not set(paths) & {r["path"] for r in body["store_only"]}
     assert body["states"] == ["unbound", "pending", "active", "paused"] and body["modes"] == ["ambient", "direct"]
     assert "worklog_channel" not in body["placeholders"]
     assert not {"archive_minutes", "groupings"} & set(body)
@@ -281,10 +283,12 @@ def test_the_routes_of_removed_features_are_gone(web, method, path):
 
 
 def test_the_write_routes_are_exactly_these(web):
+    # 4.1.0: the two profile routes (the policy store only, tests/unit/test_profile_choice_page.py)
     assert sorted(web.routes.WRITE_ROUTES) == [
         ("PATCH", "/guilds/([^/]+)/([^/]+)"), ("POST", "/guilds/([^/]+)/([^/]+)/guidance"),
         ("POST", "/guilds/([^/]+)/([^/]+)/guidance/restore"), ("POST", "/guilds/([^/]+)/([^/]+)/import"),
-        ("POST", "/guilds/([^/]+)/([^/]+)/reset"), ("POST", "/preview"), ("PUT", "/settings")]
+        ("POST", "/guilds/([^/]+)/([^/]+)/reset"), ("POST", "/preview"), ("PUT", "/bots/([^/]+)/general-profile"),
+        ("PUT", "/guilds/([^/]+)/([^/]+)/profiles"), ("PUT", "/settings")]
 
 
 def test_unknown_routes_wrong_methods_and_head(web):
@@ -409,9 +413,18 @@ ALTERNATE = {
 }
 
 
+# Store fields that reach Hermes' configuration and that the page nevertheless lets an operator choose, through
+# their own route only: checked like /policy checks them (manage.require_member_profile), refused where an apply
+# would refuse (manage.preview), written to the policy store only (Hermes' configuration follows at an operator's
+# apply). A deliberate, named exception (User decision 2026-12-01: profile choice with autocomplete on the settings
+# page as well); no form, reset or import writes them, which the tests above pin.
+STORE_ONLY_EXCEPTIONS = {"profiles.members", "profiles.operators"}
+
+
 def test_every_store_field_that_reaches_the_configuration_is_read_only_on_the_page(web, anchor):
     """Derived from the operator's own planning (``manage.plan_for``): every field whose change changes what an
-    ``apply`` would write is read-only here, and every field the page edits changes nothing there."""
+    ``apply`` would write is read-only here or one of the named store-only exceptions, and every field the page's
+    forms edit changes nothing there."""
     manage, capabilities = anchor.mod("manage"), anchor.mod("capabilities")
     caps = capabilities.Capabilities(mention_patterns=True, shared_session_channels=True)
     base = web.schema.guild_defaults()
@@ -439,8 +452,10 @@ def test_every_store_field_that_reaches_the_configuration_is_read_only_on_the_pa
         changed, _ = web.schema.validate_guild(changed)
         if plan(changed) != reference:
             effective.add(path)
-    assert effective == {r["path"] for r in web.catalog.READONLY}
+    assert {r["path"] for r in web.catalog.STORE_ONLY} == STORE_ONLY_EXCEPTIONS
+    assert effective == {r["path"] for r in web.catalog.READONLY} | STORE_ONLY_EXCEPTIONS
     assert not effective & web.catalog.WRITABLE
+    assert effective <= web.catalog.READONLY_PATHS          # no form, reset or import writes any of them
     assert web.catalog.WRITABLE <= set(leaves) and web.catalog.READONLY_PATHS <= set(leaves)
 
 

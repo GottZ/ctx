@@ -4,9 +4,10 @@
 (``web.guard.precheck``) and parsed a size-limited JSON body. Every write:
 
 * names one section of :data:`catalog.SECTIONS` and only its paths; a path that reaches Hermes' configuration
-  through an operator's action (:data:`catalog.READONLY`: state, member role, profiles, channels, wake names)
-  is refused, by a form, a reset and an import alike — activating a server and letting its members in stays
-  an operator's action (``/policy``, ``hermes ctx-discord-policy``);
+  through an operator's action (:data:`catalog.OPERATOR_FIELDS`: state, member role, profiles, channels, wake
+  names) is refused, by a form, a reset and an import alike — activating a server and letting its members in
+  stays an operator's action (``/policy``, ``hermes ctx-discord-policy``); the profiles are chosen through their
+  own route only (``member_profiles``: checked, the policy store only);
 * calls one ``store.ops`` operation inside ``ops.origin("dashboard")`` with ``by="dashboard"``, so the store's
   lock, ``rev`` check, audit and strict validation apply (no handler opens ``policy.json``);
 * uses the policy store of the default profile (``WebRequest.root``), never a home named in the body (unknown
@@ -175,6 +176,10 @@ def config_effective(path: str) -> Refusal:
 def _require_page_paths(section: str, paths: Any) -> catalog.Section:
     """The section named, if every path is one of its fields; read-only paths refused as such."""
     for path in paths:
+        if path in catalog.STORE_ONLY_PATHS:
+            raise refuse(422, "config_effective", f"{path} reaches Hermes' configuration: choose it with this page's "
+                         "profile chooser (it checks the profile), in Discord with /policy or on the host with hermes "
+                         "ctx-discord-policy.", field_name=path)
         if path in catalog.READONLY_PATHS or path in catalog.BOOKKEEPING:
             raise config_effective(path)
     entry = catalog.BY_KEY.get(section) if isinstance(section, str) else None
@@ -297,6 +302,7 @@ def guild_body(req: WebRequest, snap: Snapshot, bot: str, guild_id: str) -> dict
             "findings": [f.as_dict() for f in findings],
             "guidance": {"chars": len(settings["prompts"]["guild"]), "max_chars": cap, "history": history},
             "directory": found.meta(), "readonly_paths": sorted(r["path"] for r in catalog.READONLY),
+            "store_only_paths": sorted(catalog.STORE_ONLY_PATHS),
             "policy": _policy(req, snap, bot, guild_id, found)}
 
 
@@ -384,6 +390,7 @@ def get_overview(req: WebRequest) -> WebResponse:
 
 def get_schema(req: WebRequest) -> WebResponse:
     return ok({"sections": catalog.sections(), "readonly": catalog.readonly(), "readonly_note": catalog.WHERE,
+               "store_only": catalog.store_only(),
                "states": list(schema.STATES), "manager_modes": list(schema.MANAGER_MODES),
                "placeholders": list(prompts.PLACEHOLDERS),
                "lanes": list(prompts.LANES), "modes": list(prompts.MODES), "templates": list(prompts.TEMPLATES),
@@ -575,7 +582,7 @@ def merge_import(current: dict, incoming: dict) -> tuple[dict, list[str]]:
         if present:
             catalog.put(merged, path, copy.deepcopy(value))
     ignored = []
-    for row in catalog.READONLY:
+    for row in catalog.OPERATOR_FIELDS:
         present, value = catalog.get(incoming, row["path"])
         if present and value != catalog.get(current, row["path"])[1]:
             ignored.append(row["path"])

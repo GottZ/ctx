@@ -197,7 +197,7 @@ def test_status_names_the_entries_that_count_for_nothing(world, capsys):
 
 def test_policy_takes_the_setting(world):
     def ok_now():
-        return dict(managed_view.member_choices(world.root))["members"].ok
+        return "members" in managed_view.eligible(world.root).eligible
 
     _passes_only_with_the_setting(world, ok_now)
 

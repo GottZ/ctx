@@ -179,6 +179,13 @@ def _migrate(args: argparse.Namespace) -> int:
               and len(str(r["name"]).split(":")) == 3]
     for route in legacy:
         print(f"  the 3.x route {route.get('name')} (to {route.get('profile')!r}) is replaced by 4.0's routes")
+    if args.members_profile:
+        try:
+            manage.require_member_profile(args.members_profile, root)
+        except apply_mod.Refused as exc:
+            for problem in exc.problems:
+                print(f"refused: {problem}", file=sys.stderr)
+            return 1
     bot_id = _bot(args)
     if args.dry_run:
         print("the store would be written as schema 2 (a copy of the 3.x file is kept); then:")
@@ -321,7 +328,8 @@ def setup(parser: argparse.ArgumentParser) -> None:
     p = sub.add_parser("activate", help="start activating a server (routes now, members after a restart)")
     p.add_argument("guild")
     p.add_argument("--role", help="the member role's id, or 'everyone' for every member of the server")
-    p.add_argument("--members-profile", help="the restricted profile members' turns run in")
+    p.add_argument("--members-profile", help="the member profile members' turns run in (one that passes "
+                   "the member-profile check once prepared)")
     p.add_argument("--operators-profile", help="the profile the operators' turns in this server run in")
     p.add_argument("--dry-run", action="store_true")
     p.set_defaults(fn=_activate)
@@ -337,7 +345,8 @@ def setup(parser: argparse.ArgumentParser) -> None:
     p.set_defaults(fn=_deactivate)
     p = sub.add_parser("profiles", help="set a server's members' or operators' profile")
     p.add_argument("guild")
-    p.add_argument("--members", help="a restricted profile, or 'general'")
+    p.add_argument("--members", help="a member profile (one that passes the member-profile check once "
+                   "prepared), or 'general'")
     p.add_argument("--operators", help="a profile, or 'default'")
     p.set_defaults(fn=_profiles)
     p = sub.add_parser("role", help="set a server's member role ('everyone' for the server's @everyone role)")

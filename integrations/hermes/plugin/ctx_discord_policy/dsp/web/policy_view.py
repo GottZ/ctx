@@ -18,7 +18,9 @@ from .responses import redact_paths
 logger = logging.getLogger("ctx_discord_policy")
 
 HOW = ("Activate, finish, pause or deactivate this server, and choose its member role and profiles, in Discord "
-       "with /policy or on the host with hermes ctx-discord-policy. This page never changes Hermes' configuration.")
+       "with /policy or on the host with hermes ctx-discord-policy. The profiles can be chosen on this page too: it "
+       "records the choice in the policy store, and Hermes' configuration follows when an operator applies it. This "
+       "page never changes Hermes' configuration.")
 ACT = {"discord": "/policy", "cli": "hermes ctx-discord-policy"}
 
 

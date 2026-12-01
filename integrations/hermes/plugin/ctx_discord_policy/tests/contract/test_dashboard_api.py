@@ -131,7 +131,8 @@ ROUTES = [("GET", "/meta"), ("GET", "/overview"), ("GET", "/schema"), ("GET", f"
           ("POST", f"/guilds/{BOT}/{GUILD}/guidance/restore"), ("POST", f"/guilds/{BOT}/{GUILD}/reset"),
           ("GET", f"/guilds/{BOT}/{GUILD}/export"), ("POST", f"/guilds/{BOT}/{GUILD}/import"), ("POST", "/preview"),
           ("GET", "/settings"), ("PUT", "/settings"), ("GET", "/audit"), ("GET", f"/directory/{BOT}/{GUILD}"),
-          ("GET", f"/members/{BOT}/{GUILD}"), ("GET", f"/users/{BOT}"), ("GET", "/member-profile-keys")]
+          ("GET", f"/members/{BOT}/{GUILD}"), ("GET", f"/users/{BOT}"), ("GET", "/member-profile-keys"),
+          ("GET", "/profiles"), ("PUT", f"/guilds/{BOT}/{GUILD}/profiles"), ("PUT", f"/bots/{BOT}/general-profile")]
 
 
 def test_the_route_list_is_the_page_s_route_list(dash):
@@ -207,7 +208,9 @@ def test_writes_from_another_origin_are_refused(dash, bound, headers):
     rev = _rev(bound)
     for method, path, body in (("PATCH", f"/guilds/{BOT}/{GUILD}", {"expected_rev": rev, "section": "identity",
                                                                     "changes": {"identity.bot_name": "x"}}),
-                               ("PUT", "/settings", {"expected_digest": "x", "values": {"operator_label": "x"}})):
+                               ("PUT", "/settings", {"expected_digest": "x", "values": {"operator_label": "x"}}),
+                               ("PUT", f"/guilds/{BOT}/{GUILD}/profiles", {"expected_rev": rev, "members": None}),
+                               ("PUT", f"/bots/{BOT}/general-profile", {"expected": None, "profile": None})):
         response = dash.client.request(method, BASE + path, headers={**JSON_CT, **headers}, json=body)
         assert response.status_code == 403, (method, headers, response.text)
     assert _rev(bound) == rev
