@@ -17,9 +17,15 @@ A member's turn runs in the routed profile's home with that profile's configurat
   one and Hermes' bundled platform adapters, and every other key is one the allowlist knows to be harmless or
   the operator allowed (``unlocked``). A key nobody classified is a problem: a newer Hermes key stays closed
   until someone looks at it;
-* its ``.env`` sets no ``DISCORD_BOT_TOKEN`` (a bot of its own, with this profile's command rules, which have
-  no admin list) and no ``GATEWAY_PROXY_URL`` (``gateway/run_turn.py:536-549``: the turn would run on another
-  Hermes server);
+* every name its ``.env`` sets is on the allowlist of names (:func:`allowed.env_finding`, built on Hermes' own
+  classification of .env names): model providers' credentials and endpoints; never ``DISCORD_BOT_TOKEN`` or
+  another platform adapter's credentials and settings (a bot of its own, with this profile's command rules,
+  which have no admin list), ``GATEWAY_PROXY_URL``/``GATEWAY_PROXY_KEY`` (``gateway/run_turn.py:536-549``: the
+  turn would run on another Hermes server), ``HERMES_ACCEPT_HOOKS``, ``HERMES_ENABLE_PROJECT_PLUGINS``, or a
+  terminal backend other than local; any other name only where the operator allowed it (``env:<NAME>``);
+* its home holds no cron jobs (``cron/jobs.json``): the gateway's ticker runs the jobs of every served profile
+  with that profile's configuration, without a member's message (``gateway/run.py:1641-1656``,
+  ``cron/jobs.py:88-92``);
 * its home holds no gateway hook handlers (``hooks/``, loaded per served home: ``gateway/hooks.py:129-152``)
   and no plugin folder but this plugin's (``plugins/``: model-provider plugins load from there whatever
   ``plugins.enabled`` says, ``providers/__init__.py:588-612``);
@@ -36,6 +42,7 @@ A member's turn runs in the routed profile's home with that profile's configurat
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable, Optional
@@ -116,10 +123,22 @@ def check(name: str, root: Optional[Path] = None, *, unlocked: Iterable[str] = (
         if why:
             return ProfileCheck(name, (why,))
     result = check_config(name, config, home=home, unlocked=unlocked)
+    env = env_check(home, unlocked) if name != "default" else ()
     state = workspace.inspect(home)[0]
     extra = home_problems(name, home, pending=prepared and changed,
                           workspace_pending=prepared and state == workspace.MISSING, config=config)
-    return ProfileCheck(name, result.problems + tuple(extra), result.findings)
+    return ProfileCheck(name, result.problems + tuple(f.text for f in env) + tuple(extra),
+                        result.findings + tuple(env))
+
+
+def env_check(home: Path, unlocked: Iterable[str] = ()) -> tuple[allowed.Finding, ...]:
+    """The findings for the names the profile's ``.env`` sets (names only, never values)."""
+    values = hermes_api.dotenv_values(home)
+    if values is None:
+        return (allowed.Finding(allowed.ENV_PREFIX, allowed.LOCKED,
+                                "its .env cannot be read: what it sets for members' turns cannot be known"),)
+    categories, terminal = hermes_api.env_classification()
+    return tuple(allowed.env_findings(values, context=allowed.EnvContext(categories, terminal), unlocked=unlocked))
 
 
 def _as_prepared(name: str, home: Path) -> tuple[Optional[dict[str, Any]], bool, Optional[str]]:
@@ -142,14 +161,7 @@ def home_problems(name: str, home: Path, *, pending: bool = False, workspace_pen
     its working directory, its skills (against ``config``, plain data; not looked at without it), and Hermes'
     own toolset resolution. ``pending``: the file is about to be written (the resolver still reads the old one);
     ``workspace_pending``: a missing working directory is about to be created."""
-    problems = []
-    if hermes_api.dotenv_has_value(home, "DISCORD_BOT_TOKEN"):
-        problems.append("its .env has a DISCORD_BOT_TOKEN: Hermes would run a bot of its own for it, with this "
-                        "profile's command rules")
-    if hermes_api.dotenv_has_value(home, "GATEWAY_PROXY_URL"):
-        problems.append("its .env has a GATEWAY_PROXY_URL: Hermes would send members' turns with their history to "
-                        "another Hermes server, where the profile's toolsets do not apply")
-    problems += _folder_problems(home)
+    problems = _folder_problems(home) + _cron_problems(home)
     state, why = workspace.inspect(home)
     if state == workspace.BAD:
         problems.append(f"its working directory is not the plugin's empty folder: {why}")
@@ -189,6 +201,21 @@ def _skill_problems(home: Path, config: dict[str, Any]) -> list[str]:
     shown = ", ".join(missing[:5]) + (f" and {len(missing) - 5} more" if len(missing) > 5 else "")
     return [f"skill {shown} {'is' if len(missing) == 1 else 'are'} not disabled for Discord "
             "(skills.platform_disabled.discord): a member could load it by typing /<skill>; apply adds it"]
+
+
+def _cron_problems(home: Path) -> list[str]:
+    jobs_file = Path(home) / "cron" / "jobs.json"
+    if not jobs_file.exists():
+        return []
+    try:
+        data = json.loads(jobs_file.read_text(encoding="utf-8"))
+        jobs = data.get("jobs") if isinstance(data, dict) else data
+    except (OSError, ValueError):
+        return [f"{jobs_file} cannot be read: whether the gateway runs cron jobs in this profile cannot be known"]
+    if jobs:
+        return [f"{jobs_file} holds cron jobs: the gateway runs them in this profile, with its configuration and "
+                "without a member's message; move them to another profile"]
+    return []
 
 
 def _folder_problems(home: Path) -> list[str]:

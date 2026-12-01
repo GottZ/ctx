@@ -260,3 +260,38 @@ def test_the_plugins_own_pattern_sees_at_least_what_hermes_parser_expands(text):
 
     if parse_context_references(text):
         assert _REFERENCE_LIKE.search(text), text
+
+
+MENTIONS_AND_REFERENCES = [
+    "<@910000000000000002> hello", "@everyone look", "@here please", "hi @someone", "ping @someone: hello",
+    "mail someone@example.invalid", "@file:notes.md", "see @folder:.", "@diff", "and @staged", "@git:2",
+    "@url:https://example.invalid", "(@url:https://example.invalid)", "@file:`a b.txt`", "@ticket:42",
+]
+
+
+@pytest.mark.parametrize("text", MENTIONS_AND_REFERENCES)
+def test_the_gateway_drops_exactly_what_hermes_reads_as_a_reference(loaded, monkeypatch, text):
+    """Against Hermes' own parser (``agent.context_references.parse_context_references``), with a plugin's own
+    reference kind registered: what Hermes reads as a reference is dropped; a Discord mention is not."""
+    from agent import context_references as refs
+
+    class Tickets(refs.ContextReferenceProvider):
+        prefix = "ticket"
+        description = "a test's reference kind"
+
+        async def autocomplete(self, query, *, limit=10):
+            return []
+
+        async def expand(self, target):
+            return None
+
+    _store_activate(loaded)
+    registered = refs.register_context_reference_provider(Tickets(), owner="contract-test")
+    try:
+        expected = bool(refs.parse_context_references(text))
+        member = event_for(loaded, message(loaded, loaded.d.member, loaded.d.channel, 220, text))
+        result, _sent = _dispatch_and_replies(loaded, member, monkeypatch)
+    finally:
+        refs._context_reference_providers.pop("ticket", None)
+    assert registered is not False
+    assert (result is None) is expected, (text, expected)

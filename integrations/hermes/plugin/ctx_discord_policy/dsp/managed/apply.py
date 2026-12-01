@@ -41,7 +41,8 @@ from .desired import (Desired, FileWish, Server, default_wish, is_own_route, mem
                       owner_wish, route_name, routes, scheme_parts)
 from .liveness import GatewayStart, gateway_start, in_force
 from .reconcile import Change, own_routes, reconcile, verify
-from .restricted import ProfileCheck, bundled_platform_plugins, check as check_profile, check_config, home_problems
+from .restricted import (ProfileCheck, bundled_platform_plugins, check as check_profile, check_config, env_check,
+                         home_problems)
 
 BACKFILL_ENV = "DISCORD_HISTORY_BACKFILL"
 # Environment variables that win over config.yaml for the keys the plugin writes (``adapter.py:_gate_raw``,
@@ -281,7 +282,9 @@ def apply(desired: Desired, *, root: Optional[Path] = None, dry_run: bool = Fals
                 written = any(c.key != "workspace" for c in changes)
                 extra = home_problems(profile, home, pending=written, workspace_pending=profile in workspaces,
                                       config=prepared)
-                checks[profile] = ProfileCheck(profile, result.problems + tuple(extra), result.findings)
+                dotenv = env_check(home)
+                checks[profile] = ProfileCheck(profile, result.problems + tuple(f.text for f in dotenv) + tuple(extra),
+                                               result.findings + dotenv)
             if changes:
                 planned.append((profile, doc, wish, changes))
                 report.changes += changes

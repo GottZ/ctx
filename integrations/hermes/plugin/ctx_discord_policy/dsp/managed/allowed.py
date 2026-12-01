@@ -603,8 +603,17 @@ def is_known_unclassified(path: str) -> bool:
 
 def unlock_problem(entry: str, *, platforms: Iterable[str] = ()) -> Optional[str]:
     """Why an entry of the operator's ``member_profile_keys`` allows nothing, or None when it allows the paths
-    at and below it that are not classified (never a locked or required path, nor a refused value)."""
+    at and below it that are not classified (never a locked or required path, nor a refused value).
+    ``env:<NAME>`` allows that one name in the profile's .env (a name Hermes files under ``messaging`` stays
+    locked: that is decided where Hermes' classification is at hand, :func:`env_finding`)."""
     text = str(entry or "").strip()
+    if text.startswith(ENV_PREFIX):
+        name = text[len(ENV_PREFIX):]
+        if not env_name_valid(name):
+            return f"{text!r} is not an environment variable name"
+        if name in ENV_LOCKED:
+            return f"{name} is locked: {ENV_LOCKED[name]}"
+        return None
     parts = split(text)
     if not text or any(not p or p != p.strip() or p == "*" for p in parts):
         return f"{text!r} is not a dotted key path"
@@ -614,6 +623,81 @@ def unlock_problem(entry: str, *, platforms: Iterable[str] = ()) -> Optional[str
     if cls == REQUIRED:
         return f"{text} is set by the plugin"
     return None
+
+
+# ── the profile's .env ───────────────────────────────────────────────────────────────────────────────
+
+# A served profile's .env is its secret scope (``agent/runtime_scope.py:120-127``): every name in it is what Hermes'
+# readers (``get_secret``, ``get_env_value``) find in that profile's turns. Hermes classifies the names it knows
+# (``hermes_cli.config.OPTIONAL_ENV_VARS``, each with a ``category``) and maps ``TERMINAL_*`` onto ``terminal:``
+# keys (``TERMINAL_CONFIG_ENV_MAP``, projected into the profile's terminal policy below config.yaml:
+# ``tools/terminal_scope.py:169-247``). ``EnvContext`` carries both from the running Hermes.
+ENV_PREFIX = "env:"
+ENV_PROVIDER = "provider"          # model providers' credentials and endpoints: allowed
+ENV_MESSAGING = "messaging"        # platform adapters' credentials and settings: locked
+
+ENV_LOCKED: dict[str, str] = {
+    "GATEWAY_PROXY_URL": "Hermes would send members' turns with their history to another Hermes server, where the "
+                         "profile's toolsets do not apply (gateway/run_turn.py:536-549)",
+    "GATEWAY_PROXY_KEY": "the key for sending members' turns to another Hermes server (gateway/run_turn.py:536-549)",
+    "DISCORD_BOT_TOKEN": "Hermes would run a bot of its own for it, with this profile's command rules",
+    "HERMES_ACCEPT_HOOKS": "accepts every shell hook without asking (agent/shell_hooks.py:821-828)",
+    "HERMES_ENABLE_PROJECT_PLUGINS": "loads plugins from the working directory's .hermes/plugins "
+                                     "(hermes_cli/plugins_discovery.py:199-204)",
+}
+
+
+@dataclass(frozen=True)
+class EnvContext:
+    """Hermes' own classification of .env names: ``categories`` (name -> category, ``OPTIONAL_ENV_VARS``) and
+    ``terminal`` (``TERMINAL_*`` name -> ``terminal:`` key, ``TERMINAL_CONFIG_ENV_MAP``). Empty without Hermes."""
+    categories: Mapping[str, str] = field(default_factory=dict)
+    terminal: Mapping[str, str] = field(default_factory=dict)
+
+
+def env_name_valid(name: str) -> bool:
+    return bool(name) and (name[0].isalpha() or name[0] == "_") and all(c.isalnum() or c == "_" for c in name)
+
+
+def env_finding(name: str, value: str, context: EnvContext, unlocked: Iterable[str] = ()) -> Optional[Finding]:
+    """The finding for one name the profile's .env sets to a non-empty ``value`` (never shown), or None.
+
+    Locked: :data:`ENV_LOCKED`, every name Hermes files under ``messaging`` (a platform adapter's credentials and
+    settings: a bot of the profile's own), and ``TERMINAL_ENV`` other than ``local`` (``terminal.backend``).
+    Allowed: what Hermes files under ``provider`` (model providers' credentials and endpoints), and the other
+    ``TERMINAL_*`` names as their ``terminal:`` key is classified (``TERMINAL_CWD``: config.yaml's value, which the
+    plugin writes, wins). Everything else is not classified; ``env:<NAME>`` in ``unlocked`` allows it."""
+    path = ENV_PREFIX + name
+    if name in ENV_LOCKED:
+        return Finding(path, LOCKED, f"its .env sets {name}: {ENV_LOCKED[name]}")
+    category = str(context.categories.get(name) or "")
+    if category == ENV_MESSAGING:
+        return Finding(path, LOCKED, f"its .env sets {name}, a platform adapter's setting or credential: a bot of "
+                                     "the profile's own would follow this profile's command rules")
+    key = context.terminal.get(name)
+    if key == "backend" or name == "TERMINAL_ENV":
+        return None if _text(value) == "local" else Finding(
+            path, LOCKED, f"its .env sets {name} to another backend than local: the member profile's terminal "
+                          "backend must be local (gateway/cwd_placeholder.py:15-37)")
+    if key == "cwd":
+        return None                    # config.yaml's terminal.cwd wins (tools/terminal_scope.py:205-212)
+    if key and classify(f"terminal.{key}") == ALLOWED:
+        return None
+    if category == ENV_PROVIDER:
+        return None
+    if any(str(e).strip() == path for e in unlocked):
+        return None
+    return Finding(path, UNCLASSIFIED, f"its .env sets {name}, which is not on the list of names a member "
+                                       "profile's .env may carry")
+
+
+def env_findings(values: Mapping[str, str], *, context: EnvContext = EnvContext(),
+                 unlocked: Iterable[str] = ()) -> list[Finding]:
+    """Every finding for the names a profile's .env sets to a non-empty value (``values``: name -> value)."""
+    entries = [e for e in unlocked if str(e).startswith(ENV_PREFIX)]
+    found = [env_finding(name, value, context, entries) for name, value in values.items()
+             if str(value or "").strip()]
+    return sorted(f for f in found if f is not None)
 
 
 # ── findings ─────────────────────────────────────────────────────────────────────────────────────────
@@ -661,7 +745,8 @@ def findings(config: Mapping[str, Any], *, context: Context = Context(),
     ``unlocked``: the operator's additional paths (``member_profile_keys``); each lets the paths at and below it
     that are not classified through, never a locked or required one, nor a value a rule refuses."""
     rules = rules_for(context.platforms)
-    entries = [split(e) for e in unlocked if unlock_problem(e, platforms=context.platforms) is None]
+    entries = [split(e) for e in unlocked
+               if not str(e).startswith(ENV_PREFIX) and unlock_problem(e, platforms=context.platforms) is None]
     out: list[Finding] = []
     seen_required: set[Path_] = set()
 

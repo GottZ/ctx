@@ -477,6 +477,57 @@ def reference_kinds(text: str) -> Optional[list[str]]:
         return None
 
 
+def dotenv_values(home: os.PathLike | str) -> Optional[dict[str, str]]:
+    """The names ``<home>/.env`` assigns, with their values, as Hermes reads the file into the profile's secret
+    scope (``agent.secret_scope.load_env_file``, on the published plugin API; a plain ``NAME=value`` reading
+    without Hermes). ``{}`` without the file; None when it exists but cannot be read. Values stay in memory:
+    callers show names only."""
+    path = Path(home) / ".env"
+    if not path.exists():
+        return {}
+    try:
+        path.read_bytes()
+    except OSError:
+        return None
+    try:
+        from agent.secret_scope import load_env_file
+    except ImportError:
+        load_env_file = None
+    if load_env_file is not None:
+        try:
+            return {str(k): str(v) for k, v in (load_env_file(path) or {}).items()}
+        except Exception:
+            return None
+    out: dict[str, str] = {}
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        text = line.strip()
+        if not text or text.startswith("#"):
+            continue
+        if text.startswith("export "):
+            text = text[len("export "):].lstrip()
+        name, sep, value = text.partition("=")
+        if sep and name.strip():
+            out[name.strip()] = value.strip().strip("\"'")
+    return out
+
+
+def env_classification() -> tuple[dict[str, str], dict[str, str]]:
+    """Hermes' own classification of .env names: ``(name -> category, TERMINAL_* name -> terminal: key)`` from
+    ``hermes_cli.config.OPTIONAL_ENV_VARS`` and ``TERMINAL_CONFIG_ENV_MAP`` (``hermes_cli.config`` is on the
+    published plugin API); empty without Hermes."""
+    try:
+        from hermes_cli.config import OPTIONAL_ENV_VARS, TERMINAL_CONFIG_ENV_MAP
+    except ImportError:
+        return {}, {}
+    try:
+        categories = {str(k): str((v or {}).get("category") or "") for k, v in OPTIONAL_ENV_VARS.items()
+                      if isinstance(v, dict)}
+        terminal = {str(env): str(key) for key, env in TERMINAL_CONFIG_ENV_MAP.items()}
+        return categories, terminal
+    except Exception:
+        return {}, {}
+
+
 def dotenv_has_value(home: os.PathLike | str, key: str) -> bool:
     """Whether ``<home>/.env`` assigns ``key`` a non-empty value (only emptiness is looked at)."""
     path = Path(home) / ".env"

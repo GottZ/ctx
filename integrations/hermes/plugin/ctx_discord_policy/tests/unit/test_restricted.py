@@ -65,7 +65,8 @@ def test_home_contents_that_reach_members_are_refused(world, make, needle):
 
 
 @pytest.mark.parametrize("make", [
-    lambda h: (h / ".env").write_text("GATEWAY_PROXY_URL=\nDISCORD_BOT_TOKEN=\nOTHER=1\n", encoding="utf-8"),
+    lambda h: (h / ".env").write_text("# Per-profile secrets for this Hermes profile.\nGATEWAY_PROXY_URL=\n"
+                                      "DISCORD_BOT_TOKEN=\n", encoding="utf-8"),
     lambda h: (h / "hooks").mkdir(),                                                  # empty: nothing loads
     lambda h: ((h / "plugins").mkdir(), (h / "plugins" / "ctx_discord_policy").mkdir()),
 ])
@@ -449,3 +450,87 @@ def test_apply_disables_every_skill_and_release_takes_back_only_its_own(world, s
     world.restart()
     release_profiles(root=world.root, now=world.now)
     assert world.read("fresh") == {"model": {"default": "m"}, "skills": {"platform_disabled": {"discord": ["mine"]}}}
+
+
+# ── the .env as an allowlist of names ────────────────────────────────────────────────────────────────
+
+CATEGORIES = {"OPENROUTER_API_KEY": "provider", "OPENAI_BASE_URL": "provider", "TELEGRAM_BOT_TOKEN": "messaging",
+              "DISCORD_HOME_CHANNEL": "messaging", "TAVILY_API_KEY": "tool", "GATEWAY_PROXY_URL": "messaging"}
+TERMINAL = {"TERMINAL_ENV": "backend", "TERMINAL_CWD": "cwd", "TERMINAL_TIMEOUT": "timeout"}
+
+
+@pytest.fixture
+def classified(monkeypatch):
+    monkeypatch.setattr(hermes_api, "env_classification", lambda: (dict(CATEGORIES), dict(TERMINAL)))
+
+
+def _dotenv(world, text, name="members"):
+    (world.home(name) / ".env").write_text(text, encoding="utf-8")
+
+
+@pytest.mark.parametrize("line, kind", [
+    ("GATEWAY_PROXY_URL=http://elsewhere:8642", "locked"), ("GATEWAY_PROXY_KEY=k", "locked"),
+    ("DISCORD_BOT_TOKEN=t", "locked"), ("HERMES_ACCEPT_HOOKS=1", "locked"),
+    ("HERMES_ENABLE_PROJECT_PLUGINS=true", "locked"), ("TELEGRAM_BOT_TOKEN=t", "locked"),
+    ("DISCORD_HOME_CHANNEL=1", "locked"), ("TERMINAL_ENV=docker", "locked"),
+    ("TAVILY_API_KEY=k", "unclassified"), ("SOME_NEW_NAME=x", "unclassified"),
+    ("OPENROUTER_API_KEY=k", None), ("OPENAI_BASE_URL=http://x", None), ("TERMINAL_ENV=local", None),
+    ("TERMINAL_CWD=/", None), ("TERMINAL_TIMEOUT=30", None), ("SOME_NEW_NAME=", None), ("# SOME_NEW_NAME=x", None),
+])
+def test_names_in_the_member_profiles_env(world, classified, line, kind):
+    _dotenv(world, line + "\n")
+    result = check(world)
+    env = [f for f in result.findings if f.path.startswith("env:")]
+    if kind is None:
+        assert result.ok and not env, result.problems
+    else:
+        name = line.split("=", 1)[0]
+        assert [(f.path, f.kind) for f in env] == [(f"env:{name}", kind)], result.problems
+        assert any(name in p and ".env" in p for p in result.problems)
+
+
+def test_env_values_are_never_shown(world, classified):
+    _dotenv(world, "GATEWAY_PROXY_URL=http://SECRET-VALUE-1\nSOME_NEW_NAME=SECRET-VALUE-2\nTERMINAL_ENV=SECRET-3\n")
+    result = check(world)
+    assert len(result.findings) == 3 and not any("SECRET" in p for p in result.problems)
+
+
+def test_the_operator_allows_an_env_name_never_a_locked_one(world, classified):
+    _dotenv(world, "SOME_NEW_NAME=x\nTAVILY_API_KEY=k\nTELEGRAM_BOT_TOKEN=t\nGATEWAY_PROXY_URL=u\n")
+    result = check(world, unlocked=["env:SOME_NEW_NAME", "env:TAVILY_API_KEY", "env:TELEGRAM_BOT_TOKEN",
+                                    "env:GATEWAY_PROXY_URL", "SOME_NEW_NAME"])
+    assert [f.path for f in result.findings] == ["env:GATEWAY_PROXY_URL", "env:TELEGRAM_BOT_TOKEN"]
+    from dsp.managed import allowed
+
+    assert allowed.unlock_problem("env:SOME_NEW_NAME") is None
+    assert "locked" in allowed.unlock_problem("env:GATEWAY_PROXY_KEY")
+    assert "not an environment variable name" in allowed.unlock_problem("env:1BAD")
+    assert "not an environment variable name" in allowed.unlock_problem("env:")
+
+
+def test_an_unreadable_env_is_a_problem(world):
+    (world.home("members") / ".env").mkdir()
+    result = check(world)
+    assert any(".env cannot be read" in p for p in result.problems), result.problems
+
+
+def test_without_hermes_only_the_names_the_plugin_knows_are_decided(world):
+    _dotenv(world, "OPENROUTER_API_KEY=k\nGATEWAY_PROXY_URL=u\n")
+    result = check(world)
+    assert [(f.path, f.kind) for f in result.findings] == [("env:GATEWAY_PROXY_URL", "locked"),
+                                                            ("env:OPENROUTER_API_KEY", "unclassified")]
+
+
+# ── cron jobs in the member home ─────────────────────────────────────────────────────────────────────
+
+@pytest.mark.parametrize("text, ok", [
+    ('{"jobs": [{"id": "a", "prompt": "x"}]}', False), ('[{"id": "a"}]', False), ('{"jobs": []}', True),
+    ("{broken", False),
+])
+def test_cron_jobs_in_a_member_profile(world, text, ok):
+    (world.home("members") / "cron").mkdir()
+    (world.home("members") / "cron" / "jobs.json").write_text(text, encoding="utf-8")
+    result = check(world)
+    assert result.ok is ok, result.problems
+    if not ok:
+        assert any("jobs.json" in p for p in result.problems)

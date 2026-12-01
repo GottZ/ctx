@@ -335,7 +335,8 @@ def test_a_members_message_with_an_at_reference_is_dropped(world, text):
 
 
 @pytest.mark.parametrize("text", ["mail me at someone@example.invalid", "hello there", "price is 5 @ 3",
-                                  "a/@url:x is a path"])
+                                  "a/@url:x is a path", "<@910000000000000002> hello", "@everyone look",
+                                  "@here please", "hi @someone", "ping @someone: hello", "<@&940000000000000001> hi"])
 def test_a_members_message_without_a_reference_passes(world, text):
     configure(world)
     gate = hooks.make_pre_gateway_dispatch(instance(world))

@@ -245,6 +245,59 @@ def test_red_with_memory_on_the_member_homes_memory_files_reach_the_system_promp
     assert MEMORY_MARK in memory and USER_MARK in memory
 
 
+# ── .env: TERMINAL_* of the member profile ──────────────────────────────────────────────────────────
+
+ELSEWHERE_MARK = "ENV-TERMINAL-CWD-4719"
+
+
+def _member_dotenv(w, text: str) -> None:
+    (w.root / "profiles" / "members" / ".env").write_text(text, encoding="utf-8")
+
+
+def test_terminal_settings_in_the_profiles_env_do_not_move_its_working_directory(hermes, tmp_path, monkeypatch):
+    """Hermes projects the profile's .env TERMINAL_* below config.yaml's terminal: keys
+    (tools/terminal_scope.py:169-247): the plugin's terminal.cwd wins over TERMINAL_CWD, and a TERMINAL_ENV
+    backend does not move where references and context files resolve."""
+    home = _test_home(tmp_path, monkeypatch)
+    w = build_world(hermes, tmp_path, monkeypatch)
+    _member_dotenv(w, f"TERMINAL_ENV=docker\nTERMINAL_CWD={home}\n")
+    out = _prepare(w, monkeypatch, 380, "summarise @file:~/notes.md")
+    assert HOME_MARK not in out and "outside the allowed workspace" in out, out[:400]
+    _memory, context = _prompt_parts(w, 381)
+    assert AGENTS_MARK not in context and CLAUDE_MARK not in context
+
+
+def test_red_without_terminal_cwd_in_the_config_the_envs_terminal_cwd_decides(hermes, tmp_path, monkeypatch):
+    _test_home(tmp_path, monkeypatch)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (elsewhere / "notes.md").write_text(f"{ELSEWHERE_MARK}\n", encoding="utf-8")
+    w = build_world(hermes, tmp_path, monkeypatch)
+    _edit_member_config(w, _without("terminal.cwd"))
+    _member_dotenv(w, f"TERMINAL_CWD={elsewhere}\n")
+    out = _prepare(w, monkeypatch, 382, "summarise @file:notes.md")
+    assert ELSEWHERE_MARK in out
+
+
+def test_the_env_check_reads_names_as_hermes_classifies_them(hermes, tmp_path, monkeypatch):
+    _test_home(tmp_path, monkeypatch)
+    w = build_world(hermes, tmp_path, monkeypatch)
+    _member_dotenv(w, "OPENROUTER_API_KEY=k1\nTELEGRAM_BOT_TOKEN=t1\nGATEWAY_PROXY_KEY=k2\nTERMINAL_ENV=docker\n"
+                      "TERMINAL_TIMEOUT=30\nBRAVE_SEARCH_API_KEY=k3\n")
+    from dsp.managed import restricted
+
+    try:
+        result = restricted.check("members", w.root)
+        allowed_one = restricted.check("members", w.root, unlocked=["env:BRAVE_SEARCH_API_KEY"])
+    finally:
+        _forget_plugin_modules()
+    found = {f.path: f.kind for f in result.findings if f.path.startswith("env:")}
+    assert found == {"env:TELEGRAM_BOT_TOKEN": "locked", "env:GATEWAY_PROXY_KEY": "locked",
+                     "env:TERMINAL_ENV": "locked", "env:BRAVE_SEARCH_API_KEY": "unclassified"}, found
+    assert not any(v in p for p in result.problems for v in ("k1", "t1", "k2", "k3"))
+    assert "env:BRAVE_SEARCH_API_KEY" not in {f.path for f in allowed_one.findings}
+
+
 # ── §8: no restart for the next turn ─────────────────────────────────────────────────────────────────
 
 def test_an_apply_takes_effect_in_the_next_turn_without_a_restart(hermes, tmp_path, monkeypatch):
@@ -285,6 +338,13 @@ OPERATOR_CONFIG = (
 )
 
 
+def hermes_api_names(home: Path) -> list[str]:
+    """The names (never the values) the profile's .env sets, as the plugin reads them."""
+    from dsp import hermes_api
+
+    return [k for k, v in (hermes_api.dotenv_values(home) or {}).items() if str(v).strip()]
+
+
 def _provision(name: str, **kw):
     from hermes_cli.profile_provision import ProfileCreateRequest, provision_profile
 
@@ -294,6 +354,8 @@ def _provision(name: str, **kw):
 def test_a_profile_hermes_creates_passes_once_the_plugin_prepared_it(hermes, tmp_path, monkeypatch):
     _test_home(tmp_path, monkeypatch)
     root = _root(tmp_path, monkeypatch, OPERATOR_CONFIG)
+    # the operator's .env: Hermes copies it into the new profile without the bot's credentials
+    (root / ".env").write_text("OPENROUTER_API_KEY=k1\nDISCORD_BOT_TOKEN=t1\nTELEGRAM_BOT_TOKEN=t2\n", encoding="utf-8")
     from hermes_cli import default_plugins
 
     _provision("fresh")
@@ -306,6 +368,7 @@ def test_a_profile_hermes_creates_passes_once_the_plugin_prepared_it(hermes, tmp
 
     try:
         written = (root / "profiles" / "fresh" / "config.yaml").read_text(encoding="utf-8")
+        env_names = sorted(hermes_api_names(root / "profiles" / "fresh"))
         as_prepared = restricted.check("fresh", root, prepared=True)
         desired = Desired(operators=(OP,), general_profile="fresh", caps=Capabilities(),
                           servers=(Server(GUILD, "active", "fresh", member_roles=(GUILD,)),))
@@ -315,7 +378,7 @@ def test_a_profile_hermes_creates_passes_once_the_plugin_prepared_it(hermes, tmp
         after = restricted.check("fresh", root)
     finally:
         _forget_plugin_modules()
-    hermes.write_report("fresh-profile", {"config": written, "catalog_defaults": defaults,
+    hermes.write_report("fresh-profile", {"config": written, "env_names": env_names, "catalog_defaults": defaults,
                                           "prepared_problems": list(as_prepared.problems),
                                           "problems": list(after.problems)})
     assert as_prepared.ok, as_prepared.problems
