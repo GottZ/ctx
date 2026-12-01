@@ -436,8 +436,9 @@ Hermes' configuration beyond the plugin's own settings.
    context files, but with the memory files the agent read when it was built (all executed on Hermes 0.23.2,
    0.23.5 and main). The report of the Apply asks for the restart.
 3. Changing a member profile no longer drops the members the running gateway still routes to the former one
-   until it restarts; `/policy`, the settings page and the CLI offer and accept only profiles that pass the check
-   once prepared.
+   until it restarts, while the former one passes its check (one that fails keeps the server's members out of
+   Hermes' allowlist until the restart); `/policy`, the settings page and the CLI offer and accept only profiles
+   that pass the check once prepared.
 4. The settings page can choose profiles (the policy store only) and edit `member_profile_keys`.
 
 ## Upgrading from 3.x

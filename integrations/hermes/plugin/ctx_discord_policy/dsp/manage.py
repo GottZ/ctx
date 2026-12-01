@@ -179,7 +179,7 @@ def routed_member_profiles(root: Optional[Path] = None) -> frozenset[str]:
     changed in the store, in ``/policy`` or on the settings page keeps its members until the restart either way.
     Empty when the ledger cannot be read."""
     from .managed import ledger as ledger_mod
-    from .managed.liveness import gateway_start, in_force
+    from .managed.liveness import gateway_start, routed_profiles
 
     base = root or hermes_api.default_root()
     try:
@@ -188,18 +188,7 @@ def routed_member_profiles(root: Optional[Path] = None) -> frozenset[str]:
         return frozenset()
     if not led.get("routes") and not led.get("retired"):
         return frozenset()
-    start = gateway_start(base)
-    follows = capabilities.probe().routes_follow_config
-    names: set[str] = set()
-    for record in (led.get("routes") or {}).values():
-        entry = record.get("entry") if isinstance(record, dict) else None
-        if isinstance(entry, dict) and entry.get("user_id") is None and entry.get("profile") \
-                and in_force(record.get("written_at"), start, follows_config=follows)[0]:
-            names.add(str(entry["profile"]))
-    for record in led.get("retired") or ():
-        if isinstance(record, dict) and record.get("profile") \
-                and not in_force(record.get("until"), start, follows_config=follows)[0]:
-            names.add(str(record["profile"]))
+    names = routed_profiles(led, gateway_start(base), follows_config=capabilities.probe().routes_follow_config)
     names.discard("default")
     return frozenset(names)
 

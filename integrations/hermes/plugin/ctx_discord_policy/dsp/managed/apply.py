@@ -9,8 +9,10 @@ Order of one :func:`apply`:
 3. the default profile: routes, ``multiplex_profiles``, admin lists, ``approvals.approvers``,
    ``history_backfill``, excluded channels, and the admission entries (member roles, conversation channels) of
    the servers whose members route is in force (:mod:`.liveness`) and whose member profile passes
-   :mod:`.restricted`, as does the general member profile (the catch-all route's target). A server whose route
-   is new waits for a gateway restart ("pending").
+   :mod:`.restricted`, as does the general member profile (the catch-all route's target) and every profile the
+   running gateway still routes their members to until it restarts (a former target of either route,
+   :func:`.liveness.routed_profiles`). A server whose route is new, or whose former profile fails, waits for a
+   gateway restart ("pending").
 
 A member or operators' profile that cannot be prepared (its file unreadable, a value the plugin cannot write
 around, such as ``approvals: off``, or a member profile's working directory that cannot be created) is not
@@ -40,7 +42,7 @@ from . import ledger as ledger_mod
 from . import workspace
 from .desired import (Desired, FileWish, Server, default_wish, is_own_route, member_wish, members_route_name,
                       owner_wish, route_name, routes, scheme_parts)
-from .liveness import GatewayStart, gateway_start, in_force, retired_targets, still_routed
+from .liveness import GatewayStart, gateway_start, in_force, retired_targets, routed_profiles, still_routed
 from .reconcile import Change, own_routes, reconcile, verify
 from .restricted import ProfileCheck, bundled_platform_plugins, check as check_profile, check_with_config
 
@@ -354,6 +356,18 @@ def apply(desired: Desired, *, root: Optional[Path] = None, dry_run: bool = Fals
                 if not general_check.ok:
                     why.append(f"general member profile {general!r} (the catch-all route's target): "
                                + "; ".join(general_check.problems))
+            # Hermes reads routes when the gateway starts: until it restarts, it routes the server's members (and
+            # everyone the catch-all route takes) to the profiles those routes named then, whatever the store names
+            # now. Each must pass, as the profiles named now must; one that fails keeps the server out until the
+            # restart, also a server let in before (the gateway's start then decides, as for a new route).
+            running = routed_profiles(led, start, routes={members_route_name(server.guild_id), route_name("catch-all")},
+                                      follows_config=desired.caps.routes_follow_config, now=now)
+            for former in sorted(running - {server.member_profile, general}):
+                former_check = check_of(former)
+                if not former_check.ok:
+                    why.append(f"the running gateway routes members to profile {former!r} until it restarts, and "
+                               f"that profile fails its check ({'; '.join(former_check.problems)}); restart the "
+                               "gateway, then finish")
             if server.owner_profile in unprepared:
                 why.append(f"operators' profile {server.owner_profile!r}: {unprepared[server.owner_profile]}")
             why += env_blocks

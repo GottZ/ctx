@@ -302,6 +302,88 @@ def test_the_ledger_forgets_a_former_profile_once_the_gateway_restarted(world):
     assert {r["profile"] for r in retired} == {"members2"}
 
 
+# ── a server stays let in only while every profile the running gateway routes its members to passes ──────────
+
+def _roles(world):
+    return list((world.read("default").get("discord") or {}).get("allowed_roles") or [])
+
+
+def _widen(world, name):
+    world.write(name, {**world.read(name), "hooks": {"pre_tool_call": [{"command": "true"}]}})
+
+
+def _choose_route(world, route, profile):
+    """The settings page's choice for one route only: the server's members route or the catch-all route."""
+    if route == "server":
+        manage.choose_profiles(BOT, GUILD, by="dashboard", members=profile, root=world.root, via="dashboard")
+    else:
+        manage.choose_general_profile(BOT, profile, by="dashboard", root=world.root, via="dashboard")
+
+
+def test_an_admitted_server_whose_member_profile_fails_its_check_loses_its_members_at_the_next_apply(world):
+    admitted(world)
+    _widen(world, "members")
+    report = manage.reconcile(BOT, root=world.root)
+    assert GUILD not in report.admitted and ROLE not in _roles(world)
+
+
+@pytest.mark.parametrize("route", ["server", "catch-all"])
+def test_a_server_stays_out_while_the_running_gateway_routes_its_members_to_a_former_profile_that_fails(
+        world, route):
+    """The operator moves a route of an admitted server from ``members`` to ``members2``; ``members`` fails its check
+    by the time of the apply. The running gateway routes members to ``members`` until it restarts, so the apply takes
+    the server's members out until then, as it would without the switch (red before: the admission loop checked
+    only the profiles the store names now, and the member role stayed in Hermes' allowlist)."""
+    admitted(world)
+    other = "catch-all" if route == "server" else "server"
+    _choose_route(world, other, "members2")                      # the other route leads elsewhere, in force
+    manage.reconcile(BOT, root=world.root)
+    world.restart()
+    assert GUILD in manage.reconcile(BOT, root=world.root).admitted
+    _choose_route(world, route, "members2")
+    _widen(world, "members")
+    for _run in range(2):                                         # the switch's apply, and each one until the restart
+        report = manage.reconcile(BOT, root=world.root)
+        assert GUILD not in report.admitted and ROLE not in _roles(world), report.pending
+        why = report.pending[GUILD]
+        assert "the running gateway routes members to profile 'members' until it restarts" in why, why
+        assert "restart the gateway, then finish" in why
+    world.restart()
+    report = manage.finish(BOT, GUILD, by=OP, root=world.root)
+    assert GUILD in report.admitted and ROLE in _roles(world), report.pending
+
+
+def test_a_former_target_counts_for_its_own_route_only():
+    """``liveness.routed_profiles``: the targets of routes in force and the former targets of routes replaced since
+    the gateway started, per route (a record from before records named their route counts for every route)."""
+    from dsp.managed.liveness import GatewayStart, routed_profiles
+
+    start = GatewayStart(pid=1, started_at=100.0)
+    led = {"routes": {"a": {"entry": {"name": "a", "profile": "p-a"}, "written_at": 50.0},
+                      "b": {"entry": {"name": "b", "profile": "p-b"}, "written_at": 150.0},
+                      "op": {"entry": {"name": "op", "profile": "owner", "user_id": OP}, "written_at": 50.0}},
+           "retired": [{"profile": "old-a", "route": "a", "until": 150.0},
+                       {"profile": "old-b", "route": "b", "until": 150.0},
+                       {"profile": "unnamed", "until": 150.0},
+                       {"profile": "gone", "route": "a", "until": 50.0}]}
+    assert routed_profiles(led, start, routes={"a"}) == {"p-a", "old-a", "unnamed"}
+    assert routed_profiles(led, start, routes={"b"}) == {"old-b", "unnamed"}       # b's new target is not in force
+    assert routed_profiles(led, start) == {"p-a", "old-a", "old-b", "unnamed"}
+
+
+@pytest.mark.parametrize("route", ["server", "catch-all"])
+def test_members_stay_let_in_across_a_profile_switch_while_both_profiles_pass(world, route):
+    """The normal case: the former profile and the new one pass, so members stay let in until the restart (they run
+    in the former one) and after it (in the new one)."""
+    admitted(world)
+    _choose_route(world, route, "members2")
+    report = manage.reconcile(BOT, root=world.root)
+    assert GUILD in report.admitted and ROLE in _roles(world), report.pending
+    world.restart()
+    report = manage.reconcile(BOT, root=world.root)
+    assert GUILD in report.admitted and ROLE in _roles(world), report.pending
+
+
 def test_the_discord_pages_name_every_key_the_plugin_writes_into_a_member_profile(tmp_path):
     """``/policy`` shows what the plugin sets in a member profile (``MEMBER_PROFILE_ENTRIES``): every key of the
     configuration manager's wish for it, no other."""
