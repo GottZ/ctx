@@ -122,6 +122,24 @@ def list_entries(raw: Any) -> tuple[list[Any], bool]:
     return [part.strip() for part in text.split(",") if part.strip()], True
 
 
+def entries_text(entries: list[str]) -> str:
+    """The text form the settings page stores a list setting in (what Hermes' settings form edits): ``entries``
+    joined by ", ", such that :func:`list_entries` reads it back as exactly ``entries``. Raises ``ValueError``
+    naming the first entry it would not keep: one with a comma (read as two) or one starting with ``[`` (as the
+    first entry, the whole text would be read as JSON; refused anywhere, so removing an entry before it cannot make
+    it first)."""
+    for entry in entries:
+        if "," in entry:
+            raise ValueError(f"{entry} contains a comma, which separates entries (add each one on its own)")
+        if entry.strip().startswith("["):
+            raise ValueError(f"{entry} starts with [, which would make the list read as JSON (no key path or id "
+                             "starts with it)")
+    text = ", ".join(entry.strip() for entry in entries)
+    if list_entries(text)[0] != [entry.strip() for entry in entries if entry.strip()]:
+        raise ValueError("the entries would not read back as written")
+    return text
+
+
 def operator_ids(home: Any, raw: Any) -> list[str]:
     """The Discord user ids of a raw ``settings.operators`` value, in order, each once (fails closed: an
     entry that is no user id counts for nobody, an unreadable value means no operator; both are logged)."""

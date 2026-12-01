@@ -177,17 +177,22 @@ def validate(values: Any) -> dict[str, Any]:
                 if text not in ids:
                     ids.append(text)
             # Stored as the text form Hermes' own settings form edits (the manifest declares no type for it);
-            # config.list_entries reads it back as these ids.
-            clean[key] = ", ".join(ids)
+            # config.list_entries reads it back as these ids (an id has neither a comma nor a bracket).
+            clean[key] = config.entries_text(ids)
         elif key == "member_profile_keys":
             if not isinstance(value, list) or len(value) > 100 or not all(isinstance(v, str) for v in value):
                 raise SettingsError(key, "Additional settings must be a list of at most 100 key paths or env:<NAME>.")
-            checked = config.split_keys([v.strip() for v in value if v.strip()])
+            # The text form Hermes' own settings form edits, like operators (the manifest declares no type). What is
+            # checked is what every reader splits that text into (config.list_entries), not the entries as sent.
+            try:
+                text = config.entries_text([v.strip() for v in value if v.strip()])
+            except ValueError as exc:
+                raise SettingsError(key, f"{exc}.") from None
+            checked = config.split_keys(config.list_entries(text)[0])
             if checked.ignored:
                 entry, why = checked.ignored[0]
                 raise SettingsError(key, f"{entry} cannot be allowed: {why}.")
-            # The text form Hermes' own settings form edits, like operators (the manifest declares no type).
-            clean[key] = ", ".join(checked.entries)
+            clean[key] = config.entries_text(list(checked.entries))
         elif key == "guild_prompt_max_chars":
             if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= HARD_PROMPT_LIMIT:
                 raise SettingsError(key, f"The guidance limit must be a whole number from 0 to {HARD_PROMPT_LIMIT}.")

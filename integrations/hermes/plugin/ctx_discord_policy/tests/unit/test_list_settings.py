@@ -127,6 +127,23 @@ def test_the_settings_page_shows_the_operators_the_policy_uses(config, anchor, r
     assert frozenset(shown) == config.operators(anchor.home)
 
 
+@pytest.mark.parametrize("entry", [f"{A}, {B}", f"{A},{B}", f"[{A}]", f'["{A}"]', f"[{A}", "[1]"])
+def test_the_settings_page_refuses_an_operator_entry_the_text_would_split_or_read_as_json(config, anchor, entry):
+    """An operator is a Discord user id (digits only): an entry with a comma or a bracket is no id, so the page
+    refuses it, and the text it stores reads back as exactly the ids it checked (the same split as
+    ``member_profile_keys``)."""
+    settings_io = anchor.mod("web.settings_io")
+    backend = _SettingsPage({"operators": [A]})
+    state = settings_io.read(backend)
+    with pytest.raises(settings_io.SettingsError):
+        settings_io.write(backend, state["digest"], {"operators": [entry]})
+    assert backend.writes == []
+    settings_io.write(backend, state["digest"], {"operators": [f" {B} ", A]})
+    assert config.list_entries(backend.settings["operators"])[0] == [B, A]
+    _set(config, operators=backend.settings["operators"])
+    assert config.operator_ids(anchor.home, backend.settings["operators"]) == [B, A]
+
+
 def test_the_settings_page_writes_the_text_form_hermes_form_accepts(config, anchor):
     """The manifest declares ``operators`` without a type, so Hermes' own settings form edits it as one line of
     text; the page saves the same comma form, and every reader gets the same operators back."""

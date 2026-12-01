@@ -444,6 +444,32 @@ def test_the_page_refuses_to_save_an_entry_that_cannot_be_allowed_with_the_reaso
     assert "member_profile_keys" not in world.read("default")["plugins"]["entries"]["ctx_discord_policy"]["settings"]
 
 
+@pytest.mark.parametrize("values", [
+    ["curator"], [" curator ", "env:MY_PROVIDER_REGION"], ["cron, hooks"], ["curator", "cron,hooks"], ["[1]"],
+    ["[curator]", "curator"], ["curator", "[x]"], ['["curator"]'], ["curator.enabled", "env:MY_PROVIDER_REGION"],
+])
+def test_what_the_page_accepts_is_read_back_as_exactly_the_entries_it_checked(world, values):
+    """The page checks the entries it is sent and stores them as text; every reader splits that text
+    (``config.list_entries``). Whatever the page accepts, ``member_profile_keys`` reads as exactly those entries:
+    an entry the text would split (a comma) or turn into JSON (a leading ``[``) is refused with the reason."""
+    got = _page(world, "GET", "/settings").body
+    response = _page(world, "PUT", "/settings", {"expected_digest": got["digest"],
+                                                 "values": {"member_profile_keys": values}})
+    stored = world.read("default")["plugins"]["entries"]["ctx_discord_policy"]["settings"]
+    entries = [v.strip() for v in values]
+    if response.status == 200:
+        assert list(config.member_profile_key_list(world.root).entries) == entries
+        assert response.body["values"]["member_profile_keys"] == entries
+        assert config.list_entries(stored["member_profile_keys"])[0] == entries
+    else:
+        bad = next(v for v in entries if "," in v or v.startswith("["))
+        assert response.status == 422 and response.body["error"]["field"] == "member_profile_keys", response.body
+        assert bad in response.body["error"]["message"]
+        assert ("comma" if "," in bad else "starts with [") in response.body["error"]["message"]
+        assert "member_profile_keys" not in stored
+    assert response.status == (422 if any("," in v or v.startswith("[") for v in entries) else 200)
+
+
 def test_the_page_saves_the_entries_as_text_and_the_check_follows(world):
     hooks._CHECKS.clear()
     assert not hooks.member_profile_ok("members", world.root)
