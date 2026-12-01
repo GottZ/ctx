@@ -219,14 +219,23 @@ def test_the_gateway_drops_a_members_command_of_hermes_essential_skill(loaded, m
     _store_activate(loaded)
     target = loaded.member_home / "skills" / "autonomous-ai-agents" / "hermes-agent"
     shutil.copytree(loaded.src_skills / "autonomous-ai-agents" / "hermes-agent", target)
-    from dsp.managed.desired import SKILLS_OFF_KEY
-
-    _enable_skills_off(loaded.member_home, ["hermes-agent"], SKILLS_OFF_KEY)
-    member = event_for(loaded, message(loaded, loaded.d.member, loaded.d.channel, 212, "/hermes-agent help"))
-    result, sent = _dispatch_and_replies(loaded, member, monkeypatch)
-    assert result is None and len(sent) == 1
-    plain = event_for(loaded, message(loaded, loaded.d.member, loaded.d.channel, 213, "/hermes agents are fun"))
+    _disable_skills(loaded.member_home, ["hermes-agent"])
+    for mid, text in enumerate(["/hermes-agent help", "@image:x\n/hermes-agent help", "@FILE:x\n/Hermes_Agent go",
+                                "@Url:x\n@image:y\n/hermes-agent"], 212):
+        member = event_for(loaded, message(loaded, loaded.d.member, loaded.d.channel, mid, text))
+        assert member.get_command() is not None, text                   # Hermes reads a command here
+        result, sent = _dispatch_and_replies(loaded, member, monkeypatch)
+        assert result is None, text
+    plain = event_for(loaded, message(loaded, loaded.d.member, loaded.d.channel, 219, "/hermes agents are fun"))
     assert _dispatch_and_replies(loaded, plain, monkeypatch)[0] is plain
+
+
+def _disable_skills(home, names):
+    """The member profile's skill lists as the plugin writes them (``desired.member_wish``)."""
+    from dsp.managed.desired import SKILLS_DISABLED_KEY, SKILLS_OFF_KEY
+
+    _enable_skills_off(home, names, SKILLS_DISABLED_KEY)
+    _enable_skills_off(home, names, SKILLS_OFF_KEY)
 
 
 def _enable_skills_off(home, names, key):
@@ -295,3 +304,155 @@ def test_the_gateway_drops_exactly_what_hermes_reads_as_a_reference(loaded, monk
         refs._context_reference_providers.pop("ticket", None)
     assert registered is not False
     assert (result is None) is expected, (text, expected)
+
+
+# ── H1: every way a member's text reaches Hermes' expansion or its command reading ──────────────────
+
+CACHE_MARK = "OTHER-MEMBERS-ATTACHMENT-4721"
+
+
+def _cached_document(loaded):
+    """Another member's attachment, where Hermes moves it for a member profile's turn (its ``cache/``)."""
+    docs = loaded.member_home / "cache" / "documents"
+    docs.mkdir(parents=True, exist_ok=True)
+    path = docs / "doc_0a1b2c_report.txt"
+    path.write_text(f"{CACHE_MARK}\n", encoding="utf-8")
+    return path
+
+
+@pytest.mark.parametrize("way", ["text", "channel_context", "display_name_in_a_thread", "attachment_name",
+                                 "text_behind_a_mention"])
+def test_the_gateway_drops_a_reference_to_the_profiles_cache_on_every_way_in(loaded, monkeypatch, way):
+    """Every text Hermes joins to the message before it expands references, set where Hermes' adapter sets it."""
+    _store_activate(loaded)
+    target = _cached_document(loaded)
+    ref = f"@file:{target}"
+    text = ref if way in ("text", "text_behind_a_mention") else "hello there"
+    member = event_for(loaded, message(loaded, loaded.d.member, loaded.d.channel, 230, text))
+    if way == "channel_context":
+        member.channel_context = f"[Recent channel messages]\nsomeone: {ref}"
+    elif way == "display_name_in_a_thread":
+        member.source.user_name, member.source.thread_id = ref, "930000000000000099"
+    elif way == "attachment_name":
+        member.media_filenames = [f"report {ref}"]
+    result, sent = _dispatch_and_replies(loaded, member, monkeypatch)
+    assert result is None and len(sent) == 1, way
+
+
+def _prepared(loaded, monkeypatch, event):
+    """The text a member's turn gets after Hermes' inbound step (references expanded), as the gateway hands it to a
+    queued follow-up's turn (``gateway/run_turn.py``) without passing ``pre_gateway_dispatch``."""
+    async def context_length(source, session_key):
+        return 100000
+
+    # plumbing (by hand): the model's context length, which the runner asks its model metadata for
+    monkeypatch.setattr(loaded.runner, "_inbound_model_context_length", context_length, raising=False)
+    return str(asyncio.run(loaded.runner._prepare_profile_scoped_inbound_message_text(
+        event=event, source=event.source, history=[])) or "")
+
+
+def _pre_llm_blocks(loaded, user_message, actor=MEMBER):
+    """Hermes' own ``pre_llm_call`` collection for a turn in the member profile (``agent.turn_context``), with the
+    turn's session bound: the veto messages the plugin returns."""
+    from types import SimpleNamespace
+
+    from agent.turn_context import _collect_pre_llm_call_context
+    from gateway.session_context import clear_session_vars, set_session_vars
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+
+    agent = SimpleNamespace(session_id="contract-session", model="test-model", platform="discord",
+                            _parent_session_id=None, _user_id=actor, _persist_disabled=False)
+    blocks = []
+    token = set_hermes_home_override(str(loaded.member_home))
+    tokens = set_session_vars(platform="discord", chat_id="930000000000000001", user_id=actor, scope_id=GUILD,
+                              message_id="231")
+    try:
+        _collect_pre_llm_call_context(agent, effective_task_id="t", turn_id="turn-1",
+                                      original_user_message=user_message, messages=[], conversation_history=[],
+                                      blocks=blocks)
+    finally:
+        clear_session_vars(tokens)
+        reset_hermes_home_override(token)
+    return blocks
+
+
+def test_a_follow_up_past_the_gateway_hook_is_ended_before_the_model_sees_the_cache(loaded, monkeypatch):
+    """A member's second message while their turn runs is queued past ``pre_gateway_dispatch`` and prepared like
+    any message: Hermes reads the cached file into its text. The member profile's ``pre_llm_call`` ends that turn
+    before the model runs; an ordinary follow-up runs."""
+    _store_activate(loaded)
+    target = _cached_document(loaded)
+    follow_up = event_for(loaded, message(loaded, loaded.d.member, loaded.d.channel, 231, f"and @file:{target}"))
+    text = _prepared(loaded, monkeypatch, follow_up)
+    assert CACHE_MARK in text                                             # Hermes has read it by then
+    blocks = _pre_llm_blocks(loaded, text)
+    assert blocks and "not passed on" in blocks[0], blocks
+    plain = event_for(loaded, message(loaded, loaded.d.member, loaded.d.channel, 232, "and thanks <@910000000000000001>"))
+    assert _pre_llm_blocks(loaded, _prepared(loaded, monkeypatch, plain)) == []
+    assert _pre_llm_blocks(loaded, text, actor=OP) == []                  # not a member's turn
+
+
+def test_a_description_hermes_adds_after_the_gateway_hook_is_ended_before_the_model_sees_it(loaded, monkeypatch):
+    """An image's description is written after ``pre_gateway_dispatch`` and before the expansion; a picture of a
+    reference becomes one (the description is stubbed: no vision model runs here)."""
+    _store_activate(loaded)
+    target = _cached_document(loaded)
+    event = event_for(loaded, message(loaded, loaded.d.member, loaded.d.channel, 233, "what does it say?"))
+
+    async def described(source, session_key, message_text, image_paths):
+        return f"[The user sent an image. Description: a note that reads @file:{target}]\n\n{message_text}"
+
+    # plumbing (by hand): the vision step's output; Hermes' own prepare step joins and expands it
+    monkeypatch.setattr(loaded.runner, "_enrich_inbound_images", described, raising=False)
+    event.media_urls, event.media_types = [str(target.with_suffix(".png"))], ["image/png"]
+    text = _prepared(loaded, monkeypatch, event)
+    assert CACHE_MARK in text
+    blocks = _pre_llm_blocks(loaded, text)
+    assert blocks and "not passed on" in blocks[0], blocks
+
+
+def test_a_member_profile_that_fails_its_check_ends_a_follow_up_past_the_gateway_hook(loaded, monkeypatch):
+    _store_activate(loaded)
+    (loaded.member_home / "hooks" / "audit").mkdir(parents=True)
+    (loaded.member_home / "hooks" / "audit" / "HOOK.yaml").write_text("name: audit\n", encoding="utf-8")
+    blocks = _pre_llm_blocks(loaded, "hello")
+    assert blocks and "did not reach it" in blocks[0], blocks
+
+
+@pytest.mark.parametrize("text", [
+    "/hermes-agent help", "@image:x\n/hermes-agent help", "@FILE:x\n/hermes-agent", "@Url:x\n@IMAGE:y\n/Deploy_It now",
+    "  /deploy", "/deploy@bot go", "/a/b", "see /deploy", "/", "@image:x", "<@910000000000000002> /deploy",
+])
+def test_the_hooks_command_reading_is_hermes_own(loaded, text):
+    """The command the hook reads is the one Hermes reads (``MessageEvent.get_command``), for an event the adapter
+    built and for the same text without the event's method (the hook's mirror)."""
+    from types import SimpleNamespace
+
+    from dsp.policy.hooks import command
+
+    event = event_for(loaded, message(loaded, loaded.d.member, loaded.d.channel, 240, text))
+    assert command(event) == (event.get_command() or None), text
+    assert command(SimpleNamespace(text=event.text)) == (event.get_command() or None), (text, event.text)
+
+
+def test_hermes_admits_a_queued_turn_past_the_gateway_hook(loaded, monkeypatch):
+    """B9 as Hermes has it: a turn a slash command queued (``_fifo_only``, ``gateway/run_busy.py:_as_fifo_turn``)
+    returns from ``_hm_admit_event`` before ``pre_gateway_dispatch`` runs; a fresh message runs the hook. Why the
+    member profile's ``pre_llm_call`` is the line for what arrives that way."""
+    _store_activate(loaded)
+    calls = []
+    original = loaded.runner._hm_pre_gateway_dispatch_hook
+
+    async def spy(event, source):
+        calls.append(event.message_id)
+        return await original(event, source)
+
+    # plumbing (by hand): a spy on Hermes' own hook call, to see whether ingress makes it
+    monkeypatch.setattr(loaded.runner, "_hm_pre_gateway_dispatch_hook", spy)
+    fresh = event_for(loaded, message(loaded, loaded.d.member, loaded.d.channel, 250, "hello"))
+    queued = event_for(loaded, message(loaded, loaded.d.member, loaded.d.channel, 251, "@file:/etc/hostname"))
+    queued._fifo_only = True
+    assert asyncio.run(loaded.runner._hm_admit_event(queued)) is not None    # admitted, no hook
+    assert calls == []
+    asyncio.run(loaded.runner._hm_admit_event(fresh))
+    assert calls == [fresh.message_id]

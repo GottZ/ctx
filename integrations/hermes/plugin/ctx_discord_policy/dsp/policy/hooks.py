@@ -10,12 +10,19 @@ Hermes' configuration keeps members apart (``dsp.managed``). The hooks add, thro
   profile whose ``config.yaml`` went missing (Hermes would give that turn the platform's default tools). A
   failure inside the check, an unreadable policy store included, drops the message. A non-operator's message
   that would bring host content into the member's turn is dropped too, with a short reply where the gateway
-  is at hand: an ``@`` reference Hermes would expand (``@url:`` fetches a page from the host whatever the
-  configuration says; ``agent.context_references``), or ``/<skill>`` of a skill of the member profile (Hermes
-  loads its essential skill even when the profile disables it).
+  is at hand (at most one per member and chat a minute): an ``@`` reference Hermes would expand (``@url:``
+  fetches a page from the host whatever the configuration says, ``@file:``/``@folder:`` read the profile's
+  cache of members' attachments; ``agent.context_references``) in any text Hermes joins to the message before
+  it expands them (:func:`message_texts`), or a command Hermes reads as ``/<skill>`` or ``/<bundle>`` of the
+  member profile (:func:`command`, Hermes' own ``MessageEvent.get_command``).
 * ``pre_llm_call`` (every profile): the turn context of a configured server (``dsp.turn.context``); in an
   operators' profile, a non-operator's Discord turn in a configured server is ended before the model runs
   (a turn that reached that profile without passing the gateway, such as one Hermes resumes after a restart).
+  In a member profile, a non-operator's Discord turn is ended before the model runs when the profile fails its
+  check, or when its text carries an ``@`` reference or Hermes' marker of an expansion: text that never passed
+  ``pre_gateway_dispatch`` (a follow-up sent while the member's session runs a turn, which Hermes queues past
+  that hook) or that Hermes adds after it (an image's description, a voice message's transcript). Hermes has
+  read or fetched what those references name by then; the model and the member do not get it.
 * ``pre_tool_call`` (every profile): in a member profile only the plugin's own tools run (``dsp.tools``); in
   an operators' profile no tool runs for a non-operator's Discord turn once the plugin manages the
   configuration. Any failure blocks (Hermes treats a raising ``pre_tool_call`` as a block as well).
@@ -44,11 +51,22 @@ BLOCK_NOT_OPERATOR = ("BLOCKED by ctx_discord_policy: this Discord turn was writ
 BLOCK_INTERNAL = "BLOCKED by ctx_discord_policy: the policy check failed internally, so the tool call is refused."
 TURN_REFUSED = ("This server's members are answered in their own profile, and this message did not reach it. "
                 "Please try again later.")
-HOST_CONTENT_REFUSED = ("This message was not passed on: @file:, @folder:, @diff, @git: and @url: references and "
-                        "skill commands are not available here. Please write it without them.")
+# Worded so that Hermes' parser finds no reference in it: a member who replies to it quotes it into the turn.
+HOST_CONTENT_REFUSED = ("This message was not passed on: references that start with @ (file, folder, diff, git, url) "
+                        "and skill commands are not available here. Please write it without them.")
 # When Hermes' own parser cannot be asked: anything that looks like one of its references (fail closed).
 _REFERENCE_LIKE = re.compile(r"(?<![\w/])@(?:diff|staged)\b|(?<![\w/])@[A-Za-z][A-Za-z0-9_-]*:\S")
 CHECK_TTL = 10.0          # seconds a member profile's check result is reused by pre_gateway_dispatch
+DECLINE_WINDOW = 60.0     # seconds after a short reply before the same member gets another one in the same chat
+DECLINE_KEEP = 1024       # replies remembered for that window, per process
+# What Hermes appends to a message whose references it expanded (``agent/context_references.py``, the same on
+# main, 0.23.5 and 0.23.2); the contract suite checks that an expansion still carries one.
+EXPANSION_MARKERS = ("--- Attached Context ---", "--- Context Warnings ---")
+# Hermes' ``MessageEvent._command_text``: leading Desktop attachment lines are dropped, in any letter case, before
+# the command is read (``gateway/platforms/event.py``); used where the event has no ``get_command``.
+_ATTACHMENT_LINES = re.compile(r"^(?:@(?:image|file|url):[^\n]+\n?)+", re.IGNORECASE)
+# What Hermes neutralizes in a display name before it labels a shared session's message ``[name] text``.
+_NEUTRAL = re.compile(r"[\x00-\x1f\x7f\[\]|]+")
 
 
 # ── what the policy manages ──────────────────────────────────────────────────────────────────────────
@@ -112,42 +130,137 @@ def _slug(name: str) -> str:
     return re.sub(r"-{2,}", "-", text).strip("-")
 
 
-def host_content(text: str, home: Any) -> Optional[str]:
-    """Why a member's message would bring host content into the turn (an ``@`` reference Hermes expands, a skill
-    of the member profile typed as ``/<skill>``), or None."""
+def _kinds(text: str) -> list[str]:
+    """The reference kinds Hermes' own parser finds in ``text``; where it cannot be asked, anything that looks
+    like one (fail closed)."""
     from .. import hermes_api
 
-    text = str(text or "")
-    if "@" in text:
-        kinds = hermes_api.reference_kinds(text)
-        if kinds is None:
-            kinds = ["@"] if _REFERENCE_LIKE.search(text) else []
-        if kinds:
-            return "an @ reference Hermes would expand (" + ", ".join(sorted(set(kinds))) + ")"
-    stripped = text.lstrip()
-    if stripped.startswith("/") and home is not None:
-        word = _slug(stripped[1:].split(None, 1)[0].split("@", 1)[0]) if stripped[1:].strip() else ""
-        if word:
-            names = hermes_api.skill_names(home)
-            if names is None:
-                return "a command whose skills cannot be listed" if hermes_api.hermes_available() else None
-            if word in {_slug(n) for n in names}:
-                return f"the skill command /{word}"
+    kinds = hermes_api.reference_kinds(text)
+    if kinds is None:
+        kinds = ["@"] if _REFERENCE_LIKE.search(text) else []
+    return list(kinds)
+
+
+def references(texts: Any) -> list[str]:
+    """The kinds of the ``@`` references Hermes would expand in any of ``texts``, each read as written and with
+    control characters, brackets and bars blanked (how Hermes neutralizes a display name before it labels a
+    message with it)."""
+    found: set[str] = set()
+    for text in texts:
+        text = str(text or "")
+        if "@" in text:
+            found.update(_kinds(text))
+            found.update(_kinds(_NEUTRAL.sub(" ", text)))
+    return sorted(found)
+
+
+def message_texts(event: Any) -> list[str]:
+    """Every text of a message that Hermes joins to it before it expands ``@`` references
+    (``gateway/run_inbound.py:_prepare_inbound_message_text``): the message, with the text of documents the adapter
+    inlined; the channel history Hermes backfills (``channel_context``, which also brings the message replied to);
+    the sender's display name (the ``[name]`` label of a shared session, ``gateway/session.py:label_shared_sender``);
+    the text of the message replied to; and the attachments' original names and cached file names (the notes Hermes
+    writes for documents, audio and video files). What Hermes adds after this hook (an image's description, a
+    voice message's transcript) is :func:`member_turn_refusal`'s."""
+    source = getattr(event, "source", None)
+    texts = [getattr(event, "text", None), getattr(event, "channel_context", None), getattr(source, "user_name", None),
+             getattr(event, "reply_to_text", None)]
+    texts += list(getattr(event, "media_filenames", None) or [])
+    texts += [str(url).replace("\\", "/").rsplit("/", 1)[-1] for url in (getattr(event, "media_urls", None) or [])]
+    return [str(t) for t in texts if t]
+
+
+def command(event: Any) -> Optional[str]:
+    """The command Hermes reads in ``event`` (``MessageEvent.get_command``: leading attachment lines dropped, lower
+    case, ``@bot`` cut off), or None; mirrored for an event without that method."""
+    get = getattr(event, "get_command", None)
+    if callable(get):
+        return get() or None
+    text = _ATTACHMENT_LINES.sub("", str(getattr(event, "text", "") or "").lstrip()).lstrip()
+    if not text.startswith("/") or not text[1:].strip():
+        return None
+    raw = text.split(maxsplit=1)[0][1:].lower().split("@", 1)[0]
+    return None if not raw or "/" in raw else raw
+
+
+def host_content(event: Any, home: Any) -> Optional[str]:
+    """Why a member's message would bring host content into the turn, or None: an ``@`` reference Hermes would
+    expand in any of :func:`message_texts`, or a command Hermes reads as a skill or a skill bundle of the member
+    profile (``/<skill>``, ``/<bundle>``; Hermes matches ``_`` as ``-``)."""
+    from .. import hermes_api
+
+    kinds = references(message_texts(event))
+    if kinds:
+        return "an @ reference Hermes would expand (" + ", ".join(kinds) + ")"
+    word = command(event)
+    if word and home is not None:
+        names = hermes_api.skill_names(home)
+        bundles = hermes_api.bundle_names(home)
+        if names is None or bundles is None:
+            return "a command whose skills cannot be listed" if hermes_api.hermes_available() else None
+        if _slug(word) in {_slug(n) for n in names | bundles}:
+            return f"the skill command /{_slug(word)}"
     return None
 
 
+def _flat(message: Any) -> str:
+    """A turn's user message as text: a string, or the text parts of multimodal content."""
+    if isinstance(message, str):
+        return message
+    if isinstance(message, (list, tuple)):
+        return "\n".join(str(p.get("text") or "") if isinstance(p, dict) else str(p) for p in message)
+    return str(message or "")
+
+
+def member_turn_refusal(instance: Instance, user_message: Any) -> Optional[str]:
+    """Why a non-operator's Discord turn in member profile ``instance`` must end before the model runs, or None:
+    the profile fails its check now (a follow-up Hermes queued while the session ran reached the profile without
+    ``pre_gateway_dispatch``), or the turn's text (``user_message``, as ``pre_llm_call`` gets it: the message after
+    Hermes' inbound step, references expanded) carries an ``@`` reference Hermes would expand or Hermes' marker of
+    an expansion. Fails closed."""
+    try:
+        if not member_profile_ok(instance.profile, instance.root):
+            return TURN_REFUSED
+        text = _flat(user_message)
+        if any(marker in text for marker in EXPANSION_MARKERS) or references([text]):
+            return HOST_CONTENT_REFUSED
+        return None
+    except Exception:
+        logger.exception("ctx_discord_policy: checking a member's turn failed; the turn is ended")
+        return TURN_REFUSED
+
+
 _REPLIES: set = set()
+_DECLINED: dict[tuple[str, str], float] = {}
+
+
+def _may_decline(source: Any) -> bool:
+    """At most one short reply per member and chat within :data:`DECLINE_WINDOW`: a member who sends many dropped
+    messages does not get the bot to send as many (process memory only, bounded by :data:`DECLINE_KEEP`)."""
+    key = (str(getattr(source, "chat_id", "") or ""), str(getattr(source, "user_id", "") or ""))
+    now = time.monotonic()
+    last = _DECLINED.get(key)
+    if last is not None and now - last < DECLINE_WINDOW:
+        return False
+    if len(_DECLINED) >= DECLINE_KEEP:
+        for old in sorted(_DECLINED, key=_DECLINED.__getitem__)[:DECLINE_KEEP // 2]:
+            _DECLINED.pop(old, None)
+    _DECLINED[key] = now
+    return True
 
 
 def _decline(gateway: Any, event: Any, source: Any) -> None:
     """A short reply through the gateway's own adapter (``gateway.adapters[platform].send``, what Hermes' hook
-    documentation names for side-channel replies), scheduled on the gateway's loop; nothing without one."""
+    documentation names for side-channel replies), scheduled on the gateway's loop; nothing without one, nothing
+    when the member got one in this chat within :data:`DECLINE_WINDOW`. The reply is a fixed text."""
     try:
         adapter = (getattr(gateway, "adapters", None) or {}).get(getattr(source, "platform", None))
         chat_id = getattr(source, "chat_id", None)
         if adapter is None or not chat_id:
             return
         loop = asyncio.get_running_loop()
+        if not _may_decline(source):
+            return
         task = loop.create_task(adapter.send(str(chat_id), HOST_CONTENT_REFUSED,
                                              reply_to=getattr(event, "message_id", None)))
         _REPLIES.add(task)
@@ -190,7 +303,7 @@ def make_pre_gateway_dispatch(instance: Instance):
             if profile != "default" and member_profile_ok(profile, instance.root):
                 from .. import hermes_api
 
-                why = host_content(getattr(event, "text", ""), hermes_api.profile_home(profile, instance.root))
+                why = host_content(event, hermes_api.profile_home(profile, instance.root))
                 if why is None:
                     return None
                 logger.info("ctx_discord_policy: a non-operator's Discord message with %s was dropped", why)
@@ -207,11 +320,19 @@ def make_pre_gateway_dispatch(instance: Instance):
 
 
 def make_pre_llm_call(instance: Instance):
-    def on_pre_llm_call(*, platform: str = "", **_: Any) -> Optional[dict]:
+    def on_pre_llm_call(*, platform: str = "", user_message: Any = None, **_: Any) -> Optional[dict]:
         turn = identity.current(platform)
-        if not turn.is_discord or not turn.guild_id:
+        if not turn.is_discord:
             return None
         member = instance.is_member_profile()
+        if member and turn.actor_id and not _is_operator(instance.root, turn.actor_id):
+            refused = member_turn_refusal(instance, user_message)
+            if refused is not None:
+                logger.info("ctx_discord_policy: a non-operator's turn in member profile %r was ended",
+                            instance.profile)
+                return {"action": "block", "message": refused}
+        if not turn.guild_id:
+            return None
         try:
             guild = manage.configured_guilds(instance.root).get(turn.guild_id)
         except Exception:

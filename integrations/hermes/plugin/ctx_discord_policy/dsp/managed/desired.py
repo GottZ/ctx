@@ -165,14 +165,20 @@ def owner_wish(profile: str) -> FileWish:
 
 
 SKILLS_OFF_KEY = "skills.platform_disabled.discord"
+SKILLS_DISABLED_KEY = "skills.disabled"
 
 
 def member_wish(profile: str, home: Any, skills: Iterable[str] = ()) -> FileWish:
     """A member profile's file: the values the allowlist requires (``allowed.REQUIRED_VALUES``), its working
     directory being ``home``'s (``workspace.path``; the configuration manager creates the folder), and every
-    skill of the profile (``skills``) disabled for Discord: a member who types ``/<skill>`` would load it into
-    their turn, a path Hermes does not gate by admin rights (``gateway/run_inbound.py:_hm_skill_slash_rewrite``)."""
+    skill of the profile (``skills``) disabled, in Hermes' global list and in its list for Discord: a member who
+    types ``/<skill>`` or ``/<bundle>`` would load it into their turn, a path Hermes does not gate by admin rights
+    (``gateway/run_inbound.py:_hm_skill_slash_rewrite``, ``_hm_bundle_slash_rewrite``). Only the global list
+    reliably stops Hermes' essential skill (``hermes-agent``): the loader (``tools/skills_tool.py:
+    _is_skill_disabled``) reads it always, the per-platform list only for a platform bound at that point. The
+    Discord list stays as a second barrier for every other skill."""
     from . import allowed, workspace
 
-    return FileWish(profile, lists={SKILLS_OFF_KEY: {str(s) for s in skills if str(s).strip()}},
+    names = {str(s) for s in skills if str(s).strip()}
+    return FileWish(profile, lists={SKILLS_DISABLED_KEY: set(names), SKILLS_OFF_KEY: set(names)},
                     scalars=allowed.required_values(workspace.path(home)))

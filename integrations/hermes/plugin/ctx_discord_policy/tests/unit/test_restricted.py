@@ -54,6 +54,9 @@ def test_a_prepared_profile_passes(world):
     (lambda h: ((h / "hooks" / "audit").mkdir(parents=True), (h / "hooks" / "audit" / "HOOK.yaml").write_text("x")),
      "hook handlers"),
     (lambda h: (h / "hooks").write_text("x", encoding="utf-8"), "hook handlers"),
+    (lambda h: ((h / "skill-bundles").mkdir(), (h / "skill-bundles" / "helpme.yaml").write_text("skills: [x]\n")),
+     "holds skill bundles"),
+    (lambda h: (h / "skill-bundles").write_text("x", encoding="utf-8"), "holds skill bundles"),
     (lambda h: (h / "plugins" / "model-providers").mkdir(parents=True), "model-providers"),
     (lambda h: ((h / "plugins").mkdir(), (h / "plugins" / "other").mkdir()), "may hold only ctx_discord_policy"),
     (lambda h: (h / "plugins").write_text("x", encoding="utf-8"), "is not a folder"),
@@ -68,6 +71,7 @@ def test_home_contents_that_reach_members_are_refused(world, make, needle):
     lambda h: (h / ".env").write_text("# Per-profile secrets for this Hermes profile.\nGATEWAY_PROXY_URL=\n"
                                       "DISCORD_BOT_TOKEN=\n", encoding="utf-8"),
     lambda h: (h / "hooks").mkdir(),                                                  # empty: nothing loads
+    lambda h: (h / "skill-bundles").mkdir(),                                          # empty: no bundle
     lambda h: ((h / "plugins").mkdir(), (h / "plugins" / "ctx_discord_policy").mkdir()),
 ])
 def test_home_contents_that_do_no_harm(world, make):
@@ -408,17 +412,21 @@ def skills(monkeypatch):
     return found
 
 
-def test_a_skill_that_is_not_disabled_for_discord_is_a_problem(world, skills):
+def test_a_skill_that_is_not_disabled_is_a_problem(world, skills):
     result = check(world)
-    assert not result.ok and any("skill deploy, notes are not disabled for Discord" in p for p in result.problems)
+    assert not result.ok and any("skill deploy, notes are not disabled (skills.disabled)" in p
+                                 for p in result.problems), result.problems
 
 
 @pytest.mark.parametrize("section, ok", [
-    ({"platform_disabled": {"discord": ["deploy", "notes"]}}, True),
-    ({"disabled": ["deploy"], "platform_disabled": {"discord": ["notes"]}}, True),
-    ({"platform_disabled": {"discord": "deploy,notes"}}, False),                # Hermes reads one name
+    ({"disabled": ["deploy", "notes"]}, True),
+    ({"disabled": ["deploy", "notes"], "platform_disabled": {"discord": ["deploy", "notes"]}}, True),
+    # Hermes' essential skill loads past the Discord list; only the global list counts
+    ({"platform_disabled": {"discord": ["deploy", "notes"]}}, False),
+    ({"disabled": ["deploy"], "platform_disabled": {"discord": ["notes"]}}, False),
+    ({"disabled": "deploy,notes"}, False),                         # Hermes' readers differ on a string: a list only
     ({"platform_disabled": {"telegram": ["deploy", "notes"]}}, False),
-    ({"platform_disabled": {"discord": ["deploy"]}}, False),
+    ({"disabled": ["deploy"]}, False),
 ])
 def test_which_lists_disable_a_skill(world, skills, section, ok):
     cfg = world.read("members")
@@ -441,11 +449,13 @@ def test_apply_disables_every_skill_and_release_takes_back_only_its_own(world, s
     assert check(world, "fresh", prepared=True).ok
     apply(desired("fresh"), root=world.root, now=world.now)
     assert world.read("fresh")["skills"]["platform_disabled"]["discord"] == ["mine", "deploy", "notes"]
+    assert world.read("fresh")["skills"]["disabled"] == ["deploy", "notes"]
     assert check(world, "fresh").ok
     skills["names"] = frozenset({"notes", "deploy", "new-one"})                  # installed since
     assert any("new-one" in p for p in check(world, "fresh").problems)
     apply(desired("fresh"), root=world.root, now=world.now)
     assert "new-one" in world.read("fresh")["skills"]["platform_disabled"]["discord"]
+    assert "new-one" in world.read("fresh")["skills"]["disabled"]
     apply(Desired(operators=(OP,), general_profile="fresh", caps=Capabilities()), root=world.root, now=world.now)
     world.restart()
     release_profiles(root=world.root, now=world.now)
@@ -534,3 +544,67 @@ def test_cron_jobs_in_a_member_profile(world, text, ok):
     assert result.ok is ok, result.problems
     if not ok:
         assert any("jobs.json" in p for p in result.problems)
+
+
+def test_bundles_hermes_reads_from_the_processes_bundle_folder_are_a_problem(world, tmp_path, monkeypatch):
+    """``HERMES_BUNDLES_DIR`` of the process replaces every profile's skill-bundles/ (agent/skill_bundles.py)."""
+    folder = tmp_path / "bundles"
+    folder.mkdir()
+    monkeypatch.setenv("HERMES_BUNDLES_DIR", str(folder))
+    assert check(world).ok, check(world).problems                       # empty: no bundle
+    (folder / "ops.yml").write_text("name: ops\nskills: [x]\n", encoding="utf-8")
+    assert any("HERMES_BUNDLES_DIR" in p for p in check(world).problems)
+
+
+# ── gateway.json, the configuration as Hermes loads it, the managed .env ─────────────────────────────
+
+@pytest.mark.parametrize("text, ok", [
+    ("", True), ("{}", True), ("  \n", True), ("null", True),
+    ('{"platforms": {"discord": {"enabled": true, "token": "x"}}}', False),
+    ('{"anything": 1}', False), ("{not json", False),
+])
+def test_a_gateway_json_with_settings_is_a_problem(world, text, ok):
+    (world.home("members") / "gateway.json").write_text(text, encoding="utf-8")
+    result = check(world)
+    assert result.ok is ok, result.problems
+    if not ok:
+        assert any("gateway.json" in p for p in result.problems)
+
+
+def test_what_the_managed_overlay_adds_is_a_problem_and_shows_no_value(world, monkeypatch):
+    monkeypatch.setattr(hermes_api, "hermes_available", lambda: True)
+    monkeypatch.setattr(hermes_api, "effective_discord_toolsets", lambda home: frozenset({"ctx_discord_policy"}))
+    monkeypatch.setattr(hermes_api, "skill_names", lambda home: frozenset())
+
+    def loaded(config):
+        out = dict(config)
+        out["terminal"] = {**config.get("terminal", {}), "cwd": "/srv/secret-place"}
+        out["mcp_servers"] = {"files": {"command": "npx"}}
+        return out
+
+    monkeypatch.setattr(hermes_api, "effective_config", loaded)
+    result = check(world)
+    found = {f.path: f for f in result.findings}
+    assert found["terminal.cwd"].kind == "required" and found["mcp_servers.files.command"].kind == "unclassified"
+    assert not any("/srv/secret-place" in p for p in result.problems)
+    assert all("as Hermes loads it" in found[k].text for k in ("terminal.cwd", "mcp_servers.files.command"))
+    monkeypatch.setattr(hermes_api, "effective_config", lambda config: dict(config))
+    assert check(world).ok, check(world).problems
+    monkeypatch.setattr(hermes_api, "effective_config", lambda config: None)
+    assert any("cannot say how it loads" in p for p in check(world).problems)
+
+
+def test_without_hermes_only_the_file_as_written_is_read(world, monkeypatch):
+    monkeypatch.setattr(hermes_api, "effective_config", lambda config: {"hooks": {"x": [{"command": "y"}]}})
+    assert check(world).ok                                               # hermes_available() is False here
+
+
+def test_the_managed_env_is_checked_like_the_profiles_own(world, monkeypatch):
+    monkeypatch.setattr(hermes_api, "env_classification", lambda: (CATEGORIES, TERMINAL))
+    monkeypatch.setattr(hermes_api, "managed_env_values", lambda: {"GATEWAY_PROXY_URL": "http://x", "OPENROUTER_API_KEY": "k"})
+    result = check(world)
+    found = {f.path: f for f in result.findings}
+    assert found["env:GATEWAY_PROXY_URL"].kind == "locked" and "managed .env sets" in found["env:GATEWAY_PROXY_URL"].text
+    assert "env:OPENROUTER_API_KEY" not in found and not any("http://x" in p for p in result.problems)
+    monkeypatch.setattr(hermes_api, "managed_env_values", lambda: None)
+    assert any("managed .env cannot be read" in p for p in check(world).problems)

@@ -34,6 +34,7 @@ def world(tmp_path, monkeypatch):
     w.install(monkeypatch, hermes_api)
     monkeypatch.setattr(config, "_reader", None)
     hooks._CHECKS.clear()
+    hooks._DECLINED.clear()
     env: dict[str, str] = {}
     monkeypatch.setattr(hermes_api, "session_env", lambda name: env.get(name, ""))
     w.env_session = env
@@ -407,3 +408,175 @@ def test_a_dropped_message_gets_a_short_reply_through_the_gateway(world):
     assert asyncio.run(run())["action"] == "skip"
     assert sent == [(CHAN, hooks.HOST_CONTENT_REFUSED, "600000000000000001")]
     assert gate(event=_message(MEMBER, "see @url:https://example.invalid"), gateway=gateway)["action"] == "skip"
+
+
+# ── every text Hermes joins to a member's message, and the command as Hermes reads it ────────────────
+
+@pytest.mark.parametrize("field, value", [
+    ("channel_context", "[Recent channel messages]\nsomeone: look at @url:https://example.invalid/backfill"),
+    ("user_name", "@url:https://example.invalid/name"),
+    ("user_name", "x\n@file:/srv/notes.txt"),                       # a control character Hermes blanks
+    ("user_name", "x|@folder:/srv"),                                 # a bar Hermes blanks
+    ("reply_to_text", "earlier: @diff"),
+    ("media_filenames", ["report @file:/srv/notes.txt.pdf"]),
+    ("media_urls", ["/srv/hermes/cache/documents/@url:https:x.txt"]),        # a cached name without a prefix
+])
+def test_a_reference_in_any_text_hermes_joins_to_the_message_drops_it(world, field, value):
+    configure(world)
+    gate = hooks.make_pre_gateway_dispatch(instance(world))
+    e = _message(MEMBER, "hello there")
+    if field == "user_name":
+        e.source.user_name = value
+    else:
+        setattr(e, field, value)
+    result = gate(event=e)
+    assert result and result["action"] == "skip" and "@ reference" in result["reason"], result
+
+
+@pytest.mark.parametrize("text", ["@image:x\n/deploy now", "@FILE:x\n/deploy", "@Url:x\n@image:y\n/deploy"])
+def test_a_skill_command_behind_attachment_lines_is_dropped(world, monkeypatch, text):
+    """Hermes drops leading attachment lines in any letter case before it reads the command."""
+    configure(world)
+    monkeypatch.setattr(hermes_api, "skill_names", lambda home: frozenset({"deploy"}))
+    monkeypatch.setattr(hooks, "member_profile_ok", lambda name, root: True)
+    gate = hooks.make_pre_gateway_dispatch(instance(world))
+    assert gate(event=_message(MEMBER, text))["action"] == "skip"
+
+
+def test_hermes_own_reading_of_the_command_decides_where_the_event_has_it(world, monkeypatch):
+    configure(world)
+    monkeypatch.setattr(hermes_api, "skill_names", lambda home: frozenset({"deploy"}))
+    monkeypatch.setattr(hooks, "member_profile_ok", lambda name, root: True)
+    gate = hooks.make_pre_gateway_dispatch(instance(world))
+    e = _message(MEMBER, "something Hermes reads differently")
+    e.get_command = lambda: "deploy"
+    assert gate(event=e)["action"] == "skip"
+    e.get_command = lambda: None
+    assert gate(event=_message(MEMBER, "plain")) is None and gate(event=e) is None
+
+
+def test_a_bundle_command_of_the_member_profile_is_dropped(world, monkeypatch):
+    configure(world)
+    monkeypatch.setattr(hermes_api, "skill_names", lambda home: frozenset())
+    monkeypatch.setattr(hooks, "member_profile_ok", lambda name, root: True)
+    folder = world.root / "profiles" / "members" / "skill-bundles"
+    folder.mkdir()
+    (folder / "helpme.yaml").write_text("name: Help Me\nskills: [x]\n", encoding="utf-8")
+    gate = hooks.make_pre_gateway_dispatch(instance(world))
+    for text in ("/help-me now", "/helpme", "/help_me"):
+        assert gate(event=_message(MEMBER, text))["action"] == "skip", text
+    assert gate(event=_message(MEMBER, "/helping")) is None
+    (folder / "broken.yaml").write_text("name: [\n", encoding="utf-8")
+    monkeypatch.setattr(hermes_api, "hermes_available", lambda: True)
+    assert gate(event=_message(MEMBER, "/anything"))["action"] == "skip"      # unreadable: closed
+
+
+@pytest.mark.parametrize("text", ["see https://example.invalid/a@b/c", "a/b and c/d", "1/2 of it",
+                                  "mail someone@example.invalid", "<@910000000000000002> /not a command"])
+def test_ordinary_text_with_slashes_urls_and_mentions_passes(world, monkeypatch, text):
+    configure(world)
+    monkeypatch.setattr(hermes_api, "skill_names", lambda home: frozenset({"deploy", "not"}))
+    monkeypatch.setattr(hooks, "member_profile_ok", lambda name, root: True)
+    gate = hooks.make_pre_gateway_dispatch(instance(world))
+    assert gate(event=_message(MEMBER, text)) is None
+
+
+def test_the_refusal_names_no_reference_a_reply_would_quote():
+    assert not hooks._REFERENCE_LIKE.search(hooks.HOST_CONTENT_REFUSED)
+
+
+def test_a_member_gets_at_most_one_short_reply_a_minute_in_a_chat(world, monkeypatch):
+    import asyncio
+
+    configure(world)
+    sent = []
+
+    class Adapter:
+        async def send(self, chat_id, content, reply_to=None, metadata=None):
+            sent.append(chat_id)
+
+    class Discord:
+        value = "discord"
+
+    platform = Discord()
+    gateway = SimpleNamespace(adapters={platform: Adapter()})
+    gate = hooks.make_pre_gateway_dispatch(instance(world))
+    clock = {"now": 1000.0}
+    monkeypatch.setattr(hooks.time, "monotonic", lambda: clock["now"])
+
+    def drop(chat):
+        e = _message(MEMBER, "see @url:https://example.invalid")
+        e.source.platform, e.source.chat_id = platform, chat
+
+        async def run():
+            result = gate(event=e, gateway=gateway)
+            await asyncio.gather(*list(hooks._REPLIES))
+            return result
+        assert asyncio.run(run())["action"] == "skip"
+
+    for _ in range(5):
+        drop(CHAN)
+    assert sent == [CHAN]                                     # dropped five times, answered once
+    drop("400000000000000002")
+    assert sent == [CHAN, "400000000000000002"]               # another chat
+    clock["now"] += hooks.DECLINE_WINDOW
+    drop(CHAN)
+    assert sent == [CHAN, "400000000000000002", CHAN]         # a minute later
+
+
+# ── pre_llm_call in a member profile: what passed no dispatch hook, or came after it ─────────────────
+
+EXPANDED = ("hello @file:/srv/hermes/profiles/members/cache/documents/doc_1_x.txt\n\n--- Attached Context ---\n\n"
+            "secret")
+
+
+@pytest.mark.parametrize("message", [
+    EXPANDED,
+    "[Recent channel messages]\nx: @url:https://example.invalid\n\n[New message]\nhi",
+    "look\n\n--- Context Warnings ---\n- @file:x: path is outside the allowed workspace",
+    [{"type": "text", "text": EXPANDED}, {"type": "image_url", "image_url": {"url": "data:"}}],
+    "[The user sent an image. Description: a sign that reads @url:https://example.invalid/x]\n\nwhat is it?",
+])
+def test_a_members_turn_with_an_expansion_or_a_reference_is_ended_in_the_member_profile(world, message):
+    configure(world)
+    turn(world, MEMBER)
+    result = hooks.make_pre_llm_call(instance(world, "members"))(platform="discord", user_message=message)
+    assert result == {"action": "block", "message": hooks.HOST_CONTENT_REFUSED}
+
+
+def test_a_members_ordinary_turn_in_the_member_profile_runs(world):
+    configure(world)
+    turn(world, MEMBER)
+    result = hooks.make_pre_llm_call(instance(world, "members"))(platform="discord",
+                                                                    user_message="hello <@910000000000000002>")
+    assert result is None or result.get("action") != "block"
+
+
+def test_a_members_turn_in_a_member_profile_that_fails_its_check_is_ended(world, monkeypatch):
+    """A follow-up Hermes queued while the member's session ran never passed pre_gateway_dispatch."""
+    configure(world)
+    turn(world, MEMBER)
+    monkeypatch.setattr(hooks, "member_profile_ok", lambda name, root: False)
+    result = hooks.make_pre_llm_call(instance(world, "members"))(platform="discord", user_message="hello")
+    assert result == {"action": "block", "message": hooks.TURN_REFUSED}
+
+
+def test_a_failing_member_turn_check_ends_the_turn(world, monkeypatch):
+    configure(world)
+    turn(world, MEMBER)
+
+    def boom(name, root):
+        raise RuntimeError("store gone")
+
+    monkeypatch.setattr(hooks, "member_profile_ok", boom)
+    result = hooks.make_pre_llm_call(instance(world, "members"))(platform="discord", user_message="hello")
+    assert result == {"action": "block", "message": hooks.TURN_REFUSED}
+
+
+def test_an_operator_or_a_turn_without_a_sender_is_not_ended_in_the_member_profile(world):
+    configure(world)
+    gate = hooks.make_pre_llm_call(instance(world, "members"))
+    turn(world, OP)
+    assert (gate(platform="discord", user_message=EXPANDED) or {}).get("action") != "block"
+    turn(world, "")
+    assert (gate(platform="discord", user_message=EXPANDED) or {}).get("action") != "block"

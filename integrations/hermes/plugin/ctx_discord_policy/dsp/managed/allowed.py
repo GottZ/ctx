@@ -25,6 +25,7 @@ the tested Hermes' ``DEFAULT_CONFIG`` (and every subkey of a mixed block) is cla
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable, Mapping, Optional
 
@@ -351,10 +352,16 @@ RULES += _rules(LOCKED, "secrets", "runs a secret manager's command on the host 
                 "agent/runtime_scope.py:120-127; agent/secret_sources/onepassword.py:115-120,187")
 
 # security
-RULES += _rules(ALLOWED, _under("security", "website_blocklist approval protected_instruction_files "
+RULES += _rules(ALLOWED, _under("security", "approval protected_instruction_files "
                                             "protected_instruction_extra_patterns acked_advisories "
                                             "allow_data_training_tiers_noninteractive"),
                 f"{_N}: only with a tool, or startup notices", "hermes_cli/config_defaults.py:1721-1730")
+# The blocklist itself narrows what @url: and the web tools fetch; its shared_files are read from host paths, and a
+# refusal names the matching rule and its file (tools/website_policy.py:120-135): not classified.
+RULES += [Rule(("security", "website_blocklist"), ALLOWED, f"{_N}: narrows what is fetched", "tools/website_policy.py",
+               exact=True)]
+RULES += _rules(ALLOWED, _under("security.website_blocklist", "enabled domains"), f"{_N}: narrows what is fetched",
+                "tools/website_policy.py:120-135")
 RULES += _rules(ALLOWED, "security.allow_lazy_installs",
                 f"{_N}: true is Hermes' default; it installs only packages Hermes names for a feature",
                 "pm/install.py:185-214")
@@ -523,6 +530,8 @@ UNCLASSIFIED_KNOWN: dict[str, str] = {
     "agent.reasoning_echo": "where Hermes reads it was not traced",
     "security.redact_secrets": "false stops redaction in the profile's own logs and state; answers to Discord "
                                "stay redacted",
+    "security.website_blocklist.shared_files": "rule files read from host paths; a refused fetch names the matching "
+                                               "rule and its file (tools/website_policy.py:120-135)",
     "plugins.auto_apply": "updates the code of the profile's plugins in the background",
     "plugins.auto_update_check_hours": "updates the code of the profile's plugins in the background",
     **{f"gateway.{name}": "process and adapter settings, read from the launch profile; not examined one by one"
@@ -700,6 +709,56 @@ def env_findings(values: Mapping[str, str], *, context: EnvContext = EnvContext(
     return sorted(f for f in found if f is not None)
 
 
+# ── ${VAR} references in values ──────────────────────────────────────────────────────────────────────
+
+# Hermes replaces ``${VAR}`` and ``${env:VAR}`` in every string value of config.yaml when it loads the file, from the
+# profile's .env in a routed turn (``hermes_cli/config.py:_expand_env_vars``, ``_env_ref_lookup``). A value the check
+# reads as written is then not the value Hermes uses: a refused setting can hide behind one, and free text (a system
+# prompt, a personality) can carry a credential of the .env to the model, which may repeat it to a member.
+ENV_REF = re.compile(r"\$\{[^}]+\}")
+# Where a reference is what operators write and its value never reaches a turn's text: the whole value of a
+# provider's key or address, and any header sent to a provider.
+ENV_REF_FIELDS = frozenset({"api_key", "base_url"})
+ENV_REF_SECTIONS = frozenset({"extra_headers"})
+
+
+def env_ref_findings(config: Any) -> list[Finding]:
+    """A finding for every string value of ``config`` that holds a ``${...}`` reference outside a provider's key or
+    address (the whole value of an ``api_key``/``base_url``) and outside ``extra_headers``. Never shows the value."""
+    out: list[Finding] = []
+
+    def walk(path: Path_, value: Any, headers: bool) -> None:
+        if isinstance(value, dict):
+            for key, item in value.items():
+                walk(path + (str(key),), item, headers or str(key) in ENV_REF_SECTIONS)
+        elif isinstance(value, list):
+            for index, item in enumerate(value):
+                walk(path + (str(index),), item, headers)
+        elif isinstance(value, str) and ENV_REF.search(value) and not headers \
+                and not (path and path[-1] in ENV_REF_FIELDS and ENV_REF.fullmatch(value.strip())):
+            out.append(Finding(dotted(path), LOCKED,
+                               f"{dotted(path)} holds a ${{...}} reference: Hermes replaces it with a value of the "
+                               "profile's .env or environment when it loads the file, so the check cannot see the "
+                               "value it uses, and text that reaches a member's turn could carry a credential (only "
+                               "a provider's api_key or base_url may be one reference as a whole)"))
+
+    walk((), config, False)
+    return out
+
+
+def why(path: str, kind: str, *, platforms: Iterable[str] = ()) -> str:
+    """The reason for a finding at ``path`` from the rules alone, without its value: for a view whose values must
+    not be shown (the configuration as Hermes loads it, ``${...}`` expanded)."""
+    parts = split(path)
+    if parts in REQUIRED_VALUES:
+        return f"{path} does not hold the value the plugin writes: {REQUIRED_VALUES[parts].why}"
+    if kind == UNCLASSIFIED:
+        return f"{path} is not on the list of settings a member profile may carry"
+    rule = rules_for(platforms).best(parts)
+    return f"{path} is set to a value the check refuses: {rule.why}" if rule is not None \
+        else f"{path} holds a value the check refuses"
+
+
 # ── findings ─────────────────────────────────────────────────────────────────────────────────────────
 
 @dataclass(frozen=True, order=True)
@@ -743,7 +802,8 @@ def findings(config: Mapping[str, Any], *, context: Context = Context(),
     """Every way ``config`` (plain data) is not a member profile's configuration, sorted by path.
 
     ``unlocked``: the operator's additional paths (``member_profile_keys``); each lets the paths at and below it
-    that are not classified through, never a locked or required one, nor a value a rule refuses."""
+    that are not classified through, never a locked or required one, nor a value a rule refuses. A ``${...}``
+    reference outside a provider's key or address is a finding too (:func:`env_ref_findings`)."""
     rules = rules_for(context.platforms)
     entries = [split(e) for e in unlocked
                if not str(e).startswith(ENV_PREFIX) and unlock_problem(e, platforms=context.platforms) is None]
@@ -785,6 +845,8 @@ def findings(config: Mapping[str, Any], *, context: Context = Context(),
         return [Finding("", REQUIRED, "the configuration is not a mapping")]
     for key, item in config.items():
         visit((str(key),), item)
+    seen = {f.path for f in out}
+    out += [f for f in env_ref_findings(config) if f.path not in seen]
     for path, spec in REQUIRED_VALUES.items():
         if path not in seen_required:
             wanted = context.workspace if spec.value is WORKSPACE else spec.value
