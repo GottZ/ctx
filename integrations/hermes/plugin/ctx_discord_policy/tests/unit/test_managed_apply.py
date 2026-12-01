@@ -574,3 +574,17 @@ def test_every_admission_needs_the_general_member_profile_to_pass_its_check(worl
     report = run(world, desired(server(member_profile="members2")))
     assert report.admitted == [] and "'members'" in report.pending[GUILD] and "other_plugin" in report.pending[GUILD]
     assert ROLE not in _roles(world)
+
+
+@pytest.mark.parametrize("bot_profile", [" default", "default ", "", None])
+def test_a_foreign_route_of_the_default_bot_is_recognised_as_hermes_normalises_its_bot_profile(world, bot_profile):
+    """Hermes strips ``bot_profile`` and reads an empty one and ``default`` as the default profile's bot
+    (``gateway/profile_routing.py:_bot_profile_key``): such a route into a full profile keeps members out."""
+    cfg = world.read("default")
+    cfg["profile_routes"].append({"name": "spaced", "platform": "discord", "chat_id": "600000000000000001",
+                                  "profile": "tg", "bot_profile": bot_profile})
+    world.write("default", cfg)
+    run(world, desired(server()))
+    world.restart()
+    report = run(world, desired(server()))
+    assert report.admitted == [] and "spaced" in report.pending[GUILD]

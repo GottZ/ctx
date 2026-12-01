@@ -170,8 +170,8 @@ def _foreign_route_problems(doc: Any, guild_id: str, checks: dict[str, ProfileCh
             continue
         if str(entry.get("platform") or "") != "discord" or entry.get("enabled", True) is False:
             continue
-        if str(entry.get("bot_profile") or "default") not in ("", "default"):
-            continue
+        if str(entry.get("bot_profile") or "").strip() not in ("", "default"):
+            continue          # another bot's route (Hermes strips the name; empty and "default" are the default's)
         if entry.get("user_id") is not None and str(entry.get("user_id")) in operators:
             continue
         route_guild = entry.get("guild_id")
