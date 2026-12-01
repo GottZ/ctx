@@ -1038,3 +1038,141 @@ def test_a_profile_offered_for_members_passes_once_prepared_and_one_refused_stil
     if not eligible:
         assert set(dry.problems) <= set(real.problems) | {p for p in dry.problems if "working directory" in p}, (
             dry.problems, real.problems)
+
+
+# ── a member session that runs across the upgrade: its stored system prompt ───────────────────────
+
+SESSION = "contract-member-session"
+
+
+def _fake_llm(hermes, monkeypatch):
+    """Hermes' own recording loopback provider (``tests/fakes/fake_llm_provider.py`` of the tested checkout, loaded
+    by path under a name of this test, for the test's duration): the request bodies are what the model was sent."""
+    import importlib.util
+    import sys
+
+    name = "hermes_contract_fake_llm_provider"
+    spec = importlib.util.spec_from_file_location(name, hermes.src / "tests" / "fakes" / "fake_llm_provider.py")
+    module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, name, module)          # its dataclasses look their module up there
+    spec.loader.exec_module(module)
+    return module
+
+
+def _session_store(home: Path, *, create: bool):
+    """The member profile's session store (``state.db``), as each Hermes opens it, with the session's row created
+    first where ``create`` (the gateway opens the row before the turn): ``persistence_assembly`` where Hermes has it
+    (main, 0.23.5), else ``hermes_state.SessionDB`` (0.23.2), as Hermes' own prompt-refresh test does on each.
+    ``(store, the AIAgent keywords for it)``."""
+    try:
+        from persistence.conversation.sessions import NewSession
+        from persistence_assembly import open_persistence, profile_scope
+    except ImportError:
+        from hermes_state import SessionDB
+
+        db = SessionDB(db_path=home / "state.db")
+        if create:
+            db.ensure_session(SESSION, source="discord")
+        return db, {"session_db": db}
+    store = open_persistence(profile_scope(home=home))
+    if create:
+        store.sessions.create(NewSession(session_id=SESSION, source="discord"))
+    return store, {"session_db": store, "persistence": store}
+
+
+def _session_agent(home: Path, srv, store_kwargs: dict):
+    """A real ``AIAgent`` for the member's session, built in the routed profile's scope (as the gateway builds it)
+    on the loopback provider."""
+    from gateway.run import _profile_runtime_scope
+    from run_agent import AIAgent
+
+    with _profile_runtime_scope(home):
+        return AIAgent(provider="custom", base_url=srv.base_url, api_key="sk-fake-e2e", model="fake-model",
+                       session_id=SESSION, quiet_mode=True, platform="discord", **store_kwargs)
+
+
+def _session_turn(home: Path, srv, agent, text: str, history: list) -> tuple[list, str]:
+    """One turn of the member's session in the routed profile's scope: ``(history, the system prompt the model was
+    sent)``."""
+    from gateway.run import _profile_runtime_scope
+
+    start = len(srv.requests)
+    with _profile_runtime_scope(home):
+        messages = agent.run_conversation(text, conversation_history=history, task_id="contract")["messages"]
+    # The turn's own request comes first; auxiliary ones (a session title) may follow and quote the text.
+    for record in srv.requests[start:]:
+        sent = record["body"].get("messages") or []
+        if sent and sent[-1].get("role") == "user" and text in str(sent[-1].get("content")) \
+                and len(sent) == len(history) + 2:
+            content = sent[0]["content"]
+            system = "".join(b.get("text", "") for b in content) if isinstance(content, list) else content
+            assert sent[0]["role"] == "system" and system == agent._cached_system_prompt
+            return messages, system
+    raise AssertionError("the model was sent no request with the turn's text")
+
+
+def _cache_keys(home: Path) -> dict:
+    """What the gateway compares to keep a session's agent warm across turns (``_extract_cache_busting_config`` of
+    the member profile's raw config; the model, the provider and the toolsets stay the same here)."""
+    from gateway.run import GatewayRunner
+    from hermes_cli.config import read_user_config_raw
+
+    return GatewayRunner._extract_cache_busting_config(read_user_config_raw(home / "config.yaml"))
+
+
+def _refresh_prompts(hermes, root: Path) -> str:
+    """The operator's ``hermes -p members sessions refresh-prompts``: Hermes' CLI in a process of its own (the
+    profile flag is read when the CLI starts), on this test's Hermes root."""
+    import subprocess
+    import sys
+
+    env = {**os.environ, "HERMES_HOME": str(root)}
+    done = subprocess.run([sys.executable, "-m", "hermes_cli.main", "-p", "members", "sessions", "refresh-prompts"],
+                          cwd=str(hermes.src), env=env, capture_output=True, text=True, timeout=120)
+    assert done.returncode == 0, (done.stdout[-2000:], done.stderr[-2000:])
+    return done.stdout
+
+
+@pytest.mark.parametrize("next_turn", ["the same warm agent", "a new runner", "the warm agent after refresh-prompts"])
+def test_a_member_session_that_runs_across_the_upgrade(hermes, tmp_path, monkeypatch, next_turn):
+    """Facts for the documentation of the upgrade (this test turns red when Hermes changes them). A member's session
+    started on a profile as 4.0.0 prepared it (no terminal.cwd, memory on): its system prompt holds the gateway
+    home's context file and the profile's memory files. The plugin prepares the profile (an upgrade's Apply); the
+    gateway keeps the session's agent warm (the keys it compares did not change). What the next turn of that
+    session sends the model:
+
+    * the same warm agent (no restart): the old prompt, the context file and the memory files included;
+    * a new runner (a restart; Hermes restores a stored prompt only while the working directory it names is the
+      current one, ``_stored_prompt_matches_runtime``): a rebuilt prompt, without any of them;
+    * the warm agent after ``hermes -p members sessions refresh-prompts``: a rebuilt prompt without the context
+      file, but with the memory files (the agent read the memory switches when it was built)."""
+    _test_home(tmp_path, monkeypatch)
+    w = build_world(hermes, tmp_path, monkeypatch)
+    home = w.root / "profiles" / "members"
+    _member_memories(w)
+    _edit_member_config(w, _without("terminal.cwd", "memory.memory_enabled", "memory.user_profile_enabled"))
+    fake = _fake_llm(hermes, monkeypatch)
+    with fake.FakeLLMServer() as srv:
+        store, kwargs = _session_store(home, create=True)
+        agent = _session_agent(home, srv, kwargs)
+        history, before = _session_turn(home, srv, agent, "hello there", [])
+        keys_before = _cache_keys(home)
+        _apply_again(w, monkeypatch)
+        assert _cache_keys(home) == keys_before                    # the gateway reuses the warm agent
+        if next_turn == "a new runner":
+            agent.close()
+            store.close()
+            store, kwargs = _session_store(home, create=False)
+            agent = _session_agent(home, srv, kwargs)
+        elif next_turn == "the warm agent after refresh-prompts":
+            _refresh_prompts(hermes, w.root)
+        history, after = _session_turn(home, srv, agent, "and again", history)
+        agent.close()
+        store.close()
+    hermes.write_report(f"session-prompt-{next_turn.replace(' ', '-')}", {
+        "before": {m: m in before for m in (AGENTS_MARK, CLAUDE_MARK, MEMORY_MARK, USER_MARK)},
+        "after": {m: m in after for m in (AGENTS_MARK, CLAUDE_MARK, MEMORY_MARK, USER_MARK)}})
+    assert AGENTS_MARK in before and MEMORY_MARK in before and USER_MARK in before
+    kept = {"the same warm agent": {AGENTS_MARK, MEMORY_MARK, USER_MARK}, "a new runner": set(),
+            "the warm agent after refresh-prompts": {MEMORY_MARK, USER_MARK}}[next_turn]
+    assert {m for m in (AGENTS_MARK, CLAUDE_MARK, MEMORY_MARK, USER_MARK) if m in after} == kept, next_turn

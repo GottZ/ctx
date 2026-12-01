@@ -52,9 +52,12 @@ ENV_KEYS = ("DISCORD_ALLOWED_ROLES", BACKFILL_ENV, "GATEWAY_MULTIPLEX_PROFILES",
             "DISCORD_FREE_RESPONSE_CHANNELS", "DISCORD_ALLOW_BOTS")
 _FALSE = ("0", "false", "no", "off")
 # Keys a running gateway does not pick up for what is already running: the routes and admin lists, the member
-# profile's values a member session's system prompt was built from (a warm session keeps its prompt,
-# ``agent/turn_context.py:1327-1331``, until the gateway restarts or ``hermes sessions refresh-prompts`` runs), and
-# what an agent reads once and keeps (``display.credits_notices``, ``agent/rate_limit_credits.py``).
+# profile's values a member session's system prompt was built from, and what an agent reads once and keeps
+# (``display.credits_notices``, ``agent/rate_limit_credits.py``). Executed on Hermes main, 0.23.5 and 0.23.2
+# (tests/contract/test_member_profile.py, a member session across the upgrade): the gateway keeps a session's agent
+# warm across the change, with its prompt (``agent/turn_context.py:1327-1331``); after a restart the session's next
+# turn rebuilds it, as the working directory it names changed; ``hermes sessions refresh-prompts`` rebuilds a warm
+# agent's prompt without the old context files but with the memory files the agent was built with.
 RESTART_KEYS = ("profile_routes", "multiplex_profiles", "discord.group_allow_admin_from",
                 "discord.allow_admin_from", "discord.history_backfill", "terminal.cwd", "memory.memory_enabled",
                 "memory.user_profile_enabled", "display.credits_notices")
