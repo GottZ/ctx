@@ -3,8 +3,8 @@
 Order of one :func:`apply`:
 
 1. member profiles (the values the allowlist requires, ``allowed.REQUIRED_VALUES``, its skills disabled for
-   Discord, and the profile's empty working directory, created before the file that names it): inert until a
-   route points there;
+   Discord, and the profile's empty working directory, created when the run prepares the profile, before the file
+   that names it is written and before anything is decided): inert until a route points there;
 2. the operators' profiles (``approvals.approvers: []``): only narrows who answers cards;
 3. the default profile: routes, ``multiplex_profiles``, admin lists, ``approvals.approvers``,
    ``history_backfill``, excluded channels, and the admission entries (member roles, conversation channels) of
@@ -12,9 +12,10 @@ Order of one :func:`apply`:
    :mod:`.restricted`, as does the general member profile (the catch-all route's target). A server whose route
    is new waits for a gateway restart ("pending").
 
-A member or operators' profile that cannot be prepared (its file unreadable, or a value the plugin cannot write
-around, such as ``approvals: off``) is not written: the servers that use it are not let in and no new route
-leads there, while the run goes on, so the default profile's file can always take members out.
+A member or operators' profile that cannot be prepared (its file unreadable, a value the plugin cannot write
+around, such as ``approvals: off``, or a member profile's working directory that cannot be created) is not
+written: the servers that use it are not let in and no new route leads there, while the run goes on, so the
+default profile's file can always take members out.
 
 Each file is read, changed in memory, written atomically by Hermes (``atomic_config_replace``) and read back;
 a file that does not read back as written stops the run with an error. Nothing is written when Hermes is
@@ -269,25 +270,39 @@ def apply(desired: Desired, *, root: Optional[Path] = None, dry_run: bool = Fals
                 if is_member:
                     checks[profile] = ProfileCheck(profile, (why,))
                 continue
+            if is_member and workspace.inspect(home)[0] == workspace.MISSING:
+                # The working directory comes before the file that names it and before anything is decided: a run
+                # that writes creates it now, claimed in the ledger first. One that cannot be created leaves the
+                # profile unprepared like an unreadable file, and the run goes on, so the default profile's file can
+                # still take members out (a pause, a removal).
+                if dry_run:
+                    workspaces.add(profile)
+                    _claim_workspace(entry, home)
+                else:
+                    why = _create_workspace(data_dir, led, work, profile, home)
+                    if why:
+                        unprepared[profile] = why
+                        report.problems.append(f"profile {profile!r}: {why}; nothing written there, the servers "
+                                               "that use it are not let in and no new route leads there")
+                        checks[profile] = ProfileCheck(profile, (why,))
+                        continue
+                    entry["workspace"] = copy.deepcopy(ledger_mod.file_entry(work, profile)["workspace"])
+                changes.append(Change(profile, "workspace", "mkdir", after=workspace.path(home)))
             work["files"][profile] = entry
             if is_member:
-                state, _why = workspace.inspect(home)
-                if state == workspace.MISSING:
-                    # created before the file that names it (step 5); claimed in the ledger's intent first
-                    workspaces.add(profile)
-                    record = entry.setdefault("workspace", {"path": workspace.path(home), "created": []})
-                    record["created"] = sorted(set(record.get("created") or ()) | set(_to_create(home)))
-                    changes.append(Change(profile, "workspace", "mkdir", after=workspace.path(home)))
                 prepared = hermes_api.to_plain(doc) if (path_exists or changes) else None
                 # The same composition as the check everywhere else (the file as written and as Hermes loads it,
                 # the .env, the home), of the file this run writes: Hermes' resolver is asked about the prepared
                 # data (pending), not the old file on disk, so a server is let in (step 2) and a route written (step
-                # 3) only where Hermes resolves the profile narrowly as it will be; a working directory this run
-                # creates is not there yet.
+                # 3) only where Hermes resolves the profile narrowly as it will be; a dry run creates no working
+                # directory and counts a missing one as created.
                 written = any(c.key != "workspace" for c in changes)
-                checks[profile] = check_with_config(profile, home, prepared, unlocked=desired.unlocked,
-                                                    platform_plugins=platform_plugins, pending=written,
-                                                    workspace_pending=profile in workspaces)
+                try:
+                    checks[profile] = check_with_config(profile, home, prepared, unlocked=desired.unlocked,
+                                                        platform_plugins=platform_plugins, pending=written,
+                                                        workspace_pending=profile in workspaces)
+                except Exception as exc:  # noqa: BLE001 -- fail closed for the profile, not for the whole run
+                    checks[profile] = _failed_check(profile, exc)
             if changes:
                 planned.append((profile, doc, wish, changes))
                 report.changes += changes
@@ -295,7 +310,10 @@ def apply(desired: Desired, *, root: Optional[Path] = None, dry_run: bool = Fals
 
         def check_of(name: str) -> ProfileCheck:
             if name not in checks:
-                checks[name] = check(name) if check else check_profile(name, root, unlocked=desired.unlocked)
+                try:
+                    checks[name] = check(name) if check else check_profile(name, root, unlocked=desired.unlocked)
+                except Exception as exc:  # noqa: BLE001 -- fail closed for the profile, not for the whole run
+                    checks[name] = _failed_check(name, exc)
             return checks[name]
 
         # 2. admission: which servers' members may be let in now
@@ -428,11 +446,6 @@ def apply(desired: Desired, *, root: Optional[Path] = None, dry_run: bool = Fals
         try:
             for profile, doc, wish, changes in planned:
                 home = hermes_api.profile_home(profile, root)
-                if profile in workspaces:
-                    try:
-                        workspace.create(home)
-                    except OSError as exc:
-                        raise Refused([f"{profile}: its working directory cannot be created: {exc}"]) from exc
                 if not any(c.key != "workspace" for c in changes):
                     continue
                 hermes_api.write_config_raw(home, doc)
@@ -598,10 +611,39 @@ def _name_allowlisted(report: Report, desired: Desired, outside: dict[str, str],
                                    "cannot take it out. Remove it there by hand, then apply again")
 
 
+def _failed_check(name: str, exc: Exception) -> ProfileCheck:
+    """A member-profile check that ended in an error (a folder of the profile's home that cannot be read, say)
+    counts as failed for that profile: its servers stay out and no new route leads there, while the run goes on, so
+    the default profile's file can still take members out."""
+    return ProfileCheck(name, (f"the check could not be completed ({type(exc).__name__}: {exc})",))
+
+
 def _to_create(home: Path) -> list[str]:
     """The folders :func:`workspace.create` makes for ``home`` now (outermost first)."""
     parent = Path(home) / workspace.DIRNAME
     return ([] if parent.exists() or parent.is_symlink() else [str(parent)]) + [str(parent / workspace.NAME)]
+
+
+def _claim_workspace(entry: dict, home: Path) -> None:
+    """Claim in a profile's ledger ``entry`` the folders :func:`workspace.create` is about to make for ``home``."""
+    record = entry.setdefault("workspace", {"path": workspace.path(home), "created": []})
+    record["created"] = sorted(set(record.get("created") or ()) | set(_to_create(home)))
+
+
+def _create_workspace(data_dir: Path, led: dict, work: dict, profile: str, home: Path) -> Optional[str]:
+    """Create the working directory of member profile ``profile`` now, claimed first in the ledger on disk (``led``,
+    what it held before this run, and ``work`` carry the claim): a crash leaves a claim the next run or ``release``
+    checks, never a folder the plugin would not know as its own. Returns why it cannot be created, or None."""
+    for ledger in (led, work):
+        _claim_workspace(ledger_mod.file_entry(ledger, profile), home)
+    saved = ledger_mod.clone(led)
+    ledger_mod.prune(saved)
+    ledger_mod.save(data_dir, saved)
+    try:
+        workspace.create(home)
+    except OSError as exc:
+        return f"its working directory cannot be created: {exc}"
+    return None
 
 
 def _entry_of(wish: FileWish, name: str) -> dict:

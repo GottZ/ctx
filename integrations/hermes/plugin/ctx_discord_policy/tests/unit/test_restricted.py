@@ -466,23 +466,74 @@ def test_a_bad_working_directory_is_left_alone_and_keeps_members_out(world):
     assert (world.home("members") / workspace.DIRNAME / workspace.NAME / "notes.md").exists()
 
 
-def test_a_working_directory_that_cannot_be_created_stops_the_run_before_the_file(world, monkeypatch):
+def test_a_working_directory_that_cannot_be_created_leaves_the_profile_unprepared_and_the_run_goes_on(
+        world, monkeypatch):
     world.make_profile("fresh", {"model": {"default": "m"}})
     before = world.text("fresh")
 
-    def fail(home):
+    def fail(home, *args):
         raise OSError("read-only file system")
 
     monkeypatch.setattr(workspace, "create", fail)
-    with pytest.raises(Refused, match="cannot be created"):
-        apply(desired("fresh"), root=world.root, now=world.now)
+    report = apply(desired("fresh"), root=world.root, now=world.now)
     assert world.text("fresh") == before                               # the file naming it was not written
+    assert any("fresh" in p and "cannot be created" in p for p in report.problems), report.problems
+    assert GUILD in report.pending and report.admitted == []
+    routes = world.read("default").get("profile_routes") or []
+    assert not [r for r in routes if r.get("profile") == "fresh"]      # no route leads there
     led = ledger_mod.load(hermes_api.plugin_data_dir(world.root))
     assert led["files"]["fresh"]["workspace"]["created"]               # claimed before the attempt
     monkeypatch.undo()
     world.install(monkeypatch, hermes_api)
     apply(desired("fresh"), root=world.root, now=world.now)
     assert workspace.inspect(world.home("fresh"))[0] == workspace.OK
+
+
+@pytest.mark.parametrize("state", ["paused", "unbound"])
+def test_a_working_directory_that_cannot_be_created_again_does_not_keep_members_of_a_server_taken_out_in(
+        world, monkeypatch, state):
+    """A server let in, its member profile's working directory gone and not creatable now (a read-only file
+    system): pausing or removing the server still takes its member role out of Hermes' allowlist, which holds
+    without the plugin (red before: the run stopped at the working directory, before the default profile's write)."""
+    import shutil
+
+    apply(desired(), root=world.root, now=world.now)
+    world.restart()
+    assert apply(desired(), root=world.root, now=world.now).admitted == [GUILD]
+    assert ROLE in world.read("default")["discord"]["allowed_roles"]
+    shutil.rmtree(world.home("members") / workspace.DIRNAME)
+
+    def fail(home, *args):
+        raise OSError("read-only file system")
+
+    monkeypatch.setattr(workspace, "create", fail)
+    taken_out = Desired(operators=(OP,), general_profile="members", caps=Capabilities(),
+                        servers=(Server(GUILD, state, "members", member_roles=(ROLE,)),) if state == "paused" else ())
+    world.writes.clear()
+    report = apply(taken_out, root=world.root, now=world.now)
+    assert ROLE not in (world.read("default").get("discord") or {}).get("allowed_roles", [])
+    assert report.admitted == [] and any("cannot be created" in p for p in report.problems), report.problems
+    assert world.writes == ["default"]                                  # the member profile is not written
+
+
+def test_a_member_profile_check_that_ends_in_an_error_keeps_its_servers_out_and_the_run_goes_on(world, monkeypatch):
+    """The same class: a part of the check that cannot read the profile's home (here its cron folder) fails that
+    profile's check, so a pause is still written and an active server stays out (red before: the error ended the
+    run before the default profile's write)."""
+    apply(desired(), root=world.root, now=world.now)
+    world.restart()
+    assert apply(desired(), root=world.root, now=world.now).admitted == [GUILD]
+
+    def unreadable(home):
+        raise PermissionError(13, "Permission denied", str(home / "cron"))
+
+    monkeypatch.setattr(restricted, "_cron_problems", unreadable)
+    report = apply(desired(), root=world.root, now=world.now)
+    assert report.admitted == [] and "the check could not be completed (PermissionError" in report.pending[GUILD]
+    assert ROLE not in (world.read("default").get("discord") or {}).get("allowed_roles", [])
+    paused = Desired(operators=(OP,), general_profile="members", caps=Capabilities(),
+                     servers=(Server(GUILD, "paused", "members", member_roles=(ROLE,)),))
+    assert apply(paused, root=world.root, now=world.now).admitted == []
 
 
 def test_release_gives_back_the_values_and_the_working_directory(world):
