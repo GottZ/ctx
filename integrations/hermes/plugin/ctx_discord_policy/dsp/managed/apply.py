@@ -8,7 +8,12 @@ Order of one :func:`apply`:
 3. the default profile: routes, ``multiplex_profiles``, admin lists, ``approvals.approvers``,
    ``history_backfill``, excluded channels, and the admission entries (member roles, conversation channels) of
    the servers whose members route is in force (:mod:`.liveness`) and whose member profile passes
-   :mod:`.restricted`. A server whose route is new waits for a gateway restart ("pending").
+   :mod:`.restricted`, as does the general member profile (the catch-all route's target). A server whose route
+   is new waits for a gateway restart ("pending").
+
+A member or operators' profile that cannot be prepared (its file unreadable, or a value the plugin cannot write
+around, such as ``approvals: off``) is not written: the servers that use it are not let in and no new route
+leads there, while the run goes on, so the default profile's file can always take members out.
 
 Each file is read, changed in memory, written atomically by Hermes (``atomic_config_replace``) and read back;
 a file that does not read back as written stops the run with an error. Nothing is written when Hermes is
@@ -20,6 +25,7 @@ the next restart.
 from __future__ import annotations
 
 import contextlib
+import copy
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -182,9 +188,13 @@ def apply(desired: Desired, *, root: Optional[Path] = None, dry_run: bool = Fals
         work = ledger_mod.clone(led)
         planned: list[tuple[str, Any, FileWish, list[Change]]] = []
 
-        # 1. member and operator profiles, prepared in memory; members' profiles checked as prepared
+        # 1. member and operator profiles, prepared in memory; members' profiles checked as prepared. A profile
+        # that cannot be prepared (unreadable, or a value the plugin cannot write around) is not written; the
+        # servers that use it are not let in and no new route leads there, but the run goes on, so the default
+        # profile's file can always take members out.
         platform_plugins = bundled_platform_plugins()
         checks: dict[str, ProfileCheck] = {}
+        unprepared: dict[str, str] = {}      # profile -> why it could not be prepared
         member_wishes = _merge([member_wish(p) for p in desired.member_profiles()])
         owner_wishes = _merge([owner_wish(p) for p in desired.owner_profiles() if p != "default"])
         for profile, wish in [(p, member_wishes[p]) for p in sorted(member_wishes)] + \
@@ -199,15 +209,17 @@ def apply(desired: Desired, *, root: Optional[Path] = None, dry_run: bool = Fals
             path_exists = hermes_api.config_path(home).is_file()
             try:
                 doc = hermes_api.read_config_raw(home)
-            except hermes_api.ConfigNotWritable as exc:
-                report.problems.append(f"profile {profile!r}: {exc}")
+                entry = copy.deepcopy(ledger_mod.file_entry(work, profile))
+                changes = reconcile(doc, entry, wish)
+            except (hermes_api.ConfigNotWritable, ValueError) as exc:     # docpath.Conflict is a ValueError
+                why = f"config.yaml cannot be prepared: {exc}"
+                unprepared[profile] = why
+                report.problems.append(f"profile {profile!r}: {why}; nothing written there, the servers that use "
+                                       "it are not let in and no new route leads there")
                 if is_member:
-                    checks[profile] = ProfileCheck(profile, (f"config.yaml cannot be read: {exc}",))
+                    checks[profile] = ProfileCheck(profile, (why,))
                 continue
-            try:
-                changes = reconcile(doc, ledger_mod.file_entry(work, profile), wish)
-            except docpath.Conflict as exc:
-                raise Refused([f"profile {profile!r}: {exc}"]) from exc
+            work["files"][profile] = entry
             if is_member:
                 prepared = hermes_api.to_plain(doc) if (path_exists or changes) else None
                 result = check_config(profile, prepared, platform_plugins=platform_plugins)
@@ -254,6 +266,15 @@ def apply(desired: Desired, *, root: Optional[Path] = None, dry_run: bool = Fals
             member_check = check_of(server.member_profile)
             if not member_check.ok:
                 why.append(f"member profile {server.member_profile!r}: " + "; ".join(member_check.problems))
+            general = desired.general_profile
+            if general and general != server.member_profile:
+                # Everyone the bot admits without a server route of their own runs there (the catch-all route).
+                general_check = check_of(general)
+                if not general_check.ok:
+                    why.append(f"general member profile {general!r} (the catch-all route's target): "
+                               + "; ".join(general_check.problems))
+            if server.owner_profile in unprepared:
+                why.append(f"operators' profile {server.owner_profile!r}: {unprepared[server.owner_profile]}")
             why += env_blocks
             why += _foreign_route_problems(default_doc, server.guild_id, checks, check_of, set(desired.operators))
             if not server.member_roles:
@@ -281,8 +302,20 @@ def apply(desired: Desired, *, root: Optional[Path] = None, dry_run: bool = Fals
             else:
                 admitted.add(server.guild_id)
 
-        # 3. the default profile; refuse a new or changed route into a profile that is not narrow
+        # 3. the default profile; no new or changed route into a profile that could not be prepared (the route
+        # in the file stays as it is); refuse a new or changed route into a profile that is not narrow
         default = default_wish(desired, admitted)
+        if unprepared and default.routes:
+            kept = []
+            for entry in default.routes:
+                if entry["profile"] not in unprepared or current_routes.get(entry["name"]) == entry:
+                    kept.append(entry)
+                    continue
+                if entry["name"] in current_routes:
+                    kept.append(dict(current_routes[entry["name"]]))
+                report.problems.append(f"route {entry['name']} into profile {entry['profile']!r} is not written: "
+                                       "that profile could not be prepared")
+            default.routes = kept
         refusals = []
         for entry in default.routes or []:
             target = entry["profile"]

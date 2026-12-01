@@ -507,3 +507,70 @@ def test_a_conflict_that_appears_later_never_blocks_taking_members_out(world):
         run(world, desired(server(member_roles=(ROLE, "300000000000000003"))))   # adding: refused
     run(world, desired(server(state="paused")))                               # taking out: still works
     assert ROLE not in world.read("default")["discord"]["allowed_roles"]
+
+
+def _roles(world) -> list:
+    return list((world.read("default").get("discord") or {}).get("allowed_roles") or [])
+
+
+def _route_names(world) -> list:
+    return [r["name"] for r in world.read("default").get("profile_routes") or []]
+
+
+@pytest.mark.parametrize("where", ["members", "owner"])
+def test_a_profile_that_cannot_be_prepared_keeps_its_servers_out_and_never_blocks_taking_members_out(world, where):
+    """Drift the plugin cannot write around (a parent that is no mapping any more) in a member or an operators'
+    profile: nothing is written there, the servers that use it are not let in, and the run goes on, so the
+    default profile's file still takes members out (a pause, a deactivation)."""
+    world.make_profile("owner", {"model": {"default": "m"}})
+    run(world, desired(server(owner_profile="owner")))
+    world.restart()
+    assert run(world, desired(server(owner_profile="owner"))).admitted == [GUILD]
+    cfg = world.read(where)
+    if where == "owner":
+        cfg["approvals"] = "off"
+    else:
+        cfg["gateway"] = "strict"
+    world.write(where, cfg)
+    before = world.text(where)
+    report = run(world, desired(server(owner_profile="owner")))
+    assert report.admitted == [] and f"{where!r}" in report.pending[GUILD], report.pending
+    assert any(f"{where!r}" in p for p in report.problems) and ROLE not in _roles(world)
+    assert world.text(where) == before
+    report = run(world, desired(server(state="paused", owner_profile="owner")))
+    assert report.admitted == [] and ROLE not in _roles(world)
+    run(world, desired())
+    assert not [n for n in _route_names(world) if n.startswith("ctx_discord_policy:")]
+    assert world.text(where) == before
+
+
+def test_no_new_route_leads_into_a_profile_that_cannot_be_prepared(world):
+    """A new route into a profile the plugin could not prepare is not written (``approvals.approvers: []`` comes
+    before an operators' route, the member profile's narrowing before a members' route); the rest is."""
+    world.make_profile("owner", {"approvals": "off"})
+    world.make_profile("members2", member_profile_config(gateway="strict"))
+    report = run(world, desired(server(owner_profile="owner"),
+                                server(guild_id=GUILD2, member_profile="members2",
+                                       member_roles=("300000000000000009",))))
+    names = _route_names(world)
+    assert f"ctx_discord_policy:server:{GUILD}:members" in names and "ctx_discord_policy:catch-all" in names
+    assert f"ctx_discord_policy:server:{GUILD}:operator:{OP}" not in names
+    assert f"ctx_discord_policy:server:{GUILD2}:members" not in names
+    assert any("'owner'" in p for p in report.problems) and any("'members2'" in p for p in report.problems)
+    assert world.read("owner") == {"approvals": "off"} and world.read("members2")["gateway"] == "strict"
+    assert {GUILD, GUILD2} <= set(report.pending)
+
+
+def test_every_admission_needs_the_general_member_profile_to_pass_its_check(world):
+    """The catch-all route leads everyone the bot admits without a server route into the general member profile:
+    no server's members are let in while that profile fails its check, even when their own profile passes."""
+    world.make_profile("members2", member_profile_config())
+    run(world, desired(server(member_profile="members2")))
+    world.restart()
+    assert run(world, desired(server(member_profile="members2"))).admitted == [GUILD]
+    cfg = world.read("members")
+    cfg["plugins"]["enabled"].append("other_plugin")
+    world.write("members", cfg)
+    report = run(world, desired(server(member_profile="members2")))
+    assert report.admitted == [] and "'members'" in report.pending[GUILD] and "other_plugin" in report.pending[GUILD]
+    assert ROLE not in _roles(world)

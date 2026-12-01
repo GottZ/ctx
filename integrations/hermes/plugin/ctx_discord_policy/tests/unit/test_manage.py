@@ -432,3 +432,20 @@ def test_a_run_that_read_the_store_before_a_pause_cannot_undo_the_pause(world, m
     assert not first.is_alive() and not pause.is_alive() and "pause" in out
     assert guild(world)["state"] == "paused"
     assert ROLE not in roles(world)
+
+
+@pytest.mark.parametrize("where", ["owner", "members"])
+def test_a_pause_takes_members_out_while_a_profile_of_the_server_cannot_be_prepared(world, where):
+    """Drift in the operators' or the member profile that the plugin cannot write around does not stop a pause
+    or a deactivation: the default profile's file is still written."""
+    world.make_profile("owner", {"approvals": {"approvers": []}})
+    admitted(world)
+    manage.set_profiles(BOT, GUILD, by=OP, operators="owner", root=world.root)
+    cfg = world.read(where)
+    cfg["approvals" if where == "owner" else "gateway"] = "off" if where == "owner" else "strict"
+    world.write(where, cfg)
+    report = manage.pause(BOT, GUILD, by=OP, root=world.root)
+    assert guild(world)["state"] == "paused" and ROLE not in roles(world)
+    assert any(f"{where!r}" in p for p in report.problems)
+    manage.deactivate(BOT, GUILD, by=OP, root=world.root)
+    assert ROLE not in roles(world)
