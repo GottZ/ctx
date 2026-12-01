@@ -108,7 +108,8 @@ export function schema() {
         { path: 'prompts.template_overrides', label: 'Template overrides', help: '', kind: 'templates', default: {} }
       ] }
     ],
-    readonly: readonlySchema(),
+    readonly: readonlySchema().filter((r) => !r.path.startsWith('profiles.')),     // 4.1.0: profiles are store-only
+    store_only: readonlySchema().filter((r) => r.path.startsWith('profiles.')),
     readonly_note: 'Set by an operator in Discord (/policy) or on the host (hermes ctx-discord-policy): these change Hermes\' configuration.',
     states: ['unbound', 'pending', 'active', 'paused'], manager_modes: ['discord_admins', 'role', 'operators_only'],
     placeholders: ['bot_name', 'server_name', 'channel_name', 'channel', 'language', 'operator_label'],
@@ -137,7 +138,7 @@ export function guildSettings(extra = {}) {
 export function policy(extra = {}) {
   return {
     state: 'active', member_role: ROLE_MEMBERS, member_role_name: 'Members',
-    profiles: { members: null, operators: null, members_effective: 'members', operators_effective: 'default' },
+    profiles: { members: null, operators: null, general: 'members', members_effective: 'members', operators_effective: 'default' },
     member_check: { profile: 'members', ok: true, problems: [] },
     admission: { admitted: true, pending: null },
     how: HOW,
@@ -257,6 +258,16 @@ export function previewBody(draft = '', extra = {}) {
   }
 }
 
+// GET /v1/profiles: the profiles that can be chosen for members, the others with their first finding, every profile.
+export function profileChoices(extra = {}) {
+  return {
+    eligible: [{ name: 'fresh', ready: false }, { name: 'members', ready: true }, { name: 'members2', ready: true }],
+    others: [{ name: 'wide', first: 'memory.provider is \'honcho\': an external memory provider reaches members’ turns', count: 2 }],
+    profiles: ['default', 'fresh', 'members', 'members2', 'wide'],
+    ...extra
+  }
+}
+
 // GET /v1/member-profile-keys: what the operator may additionally allow member profiles to carry.
 export function keySuggestions(extra = {}) {
   return {
@@ -284,6 +295,7 @@ export function routes(over = {}) {
     'POST /v1/preview': (req) => previewBody(req.body.draft || ''),
     'GET /v1/settings': settingsBody(),
     'GET /v1/member-profile-keys': keySuggestions(),
+    'GET /v1/profiles': profileChoices(),
     ...over
   }
 }

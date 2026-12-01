@@ -185,8 +185,8 @@ def test_overview_shows_each_servers_state_role_profiles_check_and_admission(web
     first, second = bot["guilds"]
     assert first["id"] == GUILD and first["state"] == "pending" and first["configured"] is True
     assert first["member_role"] == ROLE and first["member_role_name"] == "Members"
-    assert first["profiles"] == {"members": "members", "operators": None, "members_effective": "members",
-                                 "operators_effective": "default"}
+    assert first["profiles"] == {"members": "members", "operators": None, "general": "members",
+                                 "members_effective": "members", "operators_effective": "default"}
     assert first["member_check"] == {"profile": "members", "ok": False, "problems": ["gateway.strict is not on"]}
     assert first["admission"] == {"admitted": False, "pending": web.backend.report.pending[GUILD]}
     assert second == {**second, "state": "unbound", "configured": False, "member_role": None, "member_check": None,

@@ -96,7 +96,7 @@ def guild_policy(snap: Snapshot, bot: str, guild_id: str, *, probe: Any, root: P
     else:
         admission = {"admitted": False if not configured else None, "pending": None}
     return {"state": state, "member_role": role, "member_role_name": role_name if role else None,
-            "profiles": {"members": profiles.get("members"), "operators": profiles.get("operators"),
+            "profiles": {"members": profiles.get("members"), "operators": profiles.get("operators"), "general": general,
                          "members_effective": members,
                          "operators_effective": (profiles.get("operators") or "default") if configured else None},
             "member_check": check_of(probe, root, members, report, cache) if configured else None,

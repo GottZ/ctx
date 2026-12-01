@@ -3,8 +3,10 @@
 // entry that cannot be allowed (settings_io.validate), with the reason shown at the field.
 import { afterEach, test } from 'node:test'
 
-import { keySuggestions, routes, settingsBody } from './fixtures.mjs'
-import { $, $$, assert, button, cleanup, click, consoleErrors, document, focus, httpError, keydown, mount, text, type } from './harness.mjs'
+import { BOT, GUILD, guildDetail, keySuggestions, policy, profileChoices, routes, settingsBody } from './fixtures.mjs'
+import {
+  $, $$, assert, button, cleanup, click, consoleErrors, document, focus, httpError, keydown, memoryStorage, mount, text, type
+} from './harness.mjs'
 
 afterEach(cleanup)
 
@@ -80,6 +82,87 @@ test('without Hermes’ list or without the suggestion route a key path can stil
   await focus(input)
   await type(input, 'cron')
   assert.equal(optionsOf(container)[0], 'Allow cron')
+})
+
+// ── choosing profiles on the server page (the policy store only) ─────────────────────────────────────
+
+const GPATH = `/v1/guilds/${BOT}/${GUILD}`
+const picked = () => memoryStorage({ server: { bot: BOT, guild: GUILD } })
+const optionsIn = (container, id) => $$(container, `#${id}-listbox [role="option"]`)
+
+async function openChooser(container, id) {
+  const input = $(container, '#' + id)
+  await focus(input)
+  await click(input)
+  return input
+}
+
+test('the members’ chooser offers the profiles that pass once prepared and shows the others as not offered', async () => {
+  const { container } = await mount('Servers', { routes: routes(), storage: picked() })
+  assert.ok($(container, '#dsp-profiles'), 'the chooser is rendered')
+  await openChooser(container, 'dsp-pf-members')
+  const options = optionsIn(container, 'dsp-pf-members')
+  assert.deepEqual(options.map(text), ['fresh · passes once the plugin prepares it', 'members · passes the member-profile check',
+    'members2 · passes the member-profile check',
+    'wide · memory.provider is \'honcho\': an external memory provider reaches members’ turns (2 findings)'])
+  assert.deepEqual(options.map((o) => o.getAttribute('aria-disabled')), [null, null, null, 'true'])
+})
+
+test('choosing a profile saves it to the policy store at once and says that an apply and a restart follow', async () => {
+  const saved = guildDetail({ policy: policy({ profiles: { members: 'members2', operators: null, general: 'members',
+    members_effective: 'members2', operators_effective: 'default' } }) })
+  const r = routes({ [`PUT ${GPATH}/profiles`]: () => ({ guild: saved, apply_needed: true }) })
+  const { container, api } = await mount('Servers', { routes: r, storage: picked() })
+  const input = await openChooser(container, 'dsp-pf-members')
+  await type(input, 'members2')
+  await keydown(input, 'ArrowDown')
+  await keydown(input, 'Enter')
+  const put = api.find('PUT', `${GPATH}/profiles`)
+  assert.equal(put.length, 1)
+  assert.deepEqual(put[0].body, { expected_rev: guildDetail().rev, members: 'members2' })
+  assert.match(text(document.getElementById('dsp-pf-status')), /^✓ Saved: members’ turns here run in members2\. Hermes’ configuration follows when an operator applies it/)
+  assert.match(text(document.getElementById('dsp-pf-apply')), /only after an operator runs hermes ctx-discord-policy apply/)
+  assert.ok($$(container, 'button[aria-label="Remove members2"]').length, 'the saved choice is shown')
+})
+
+test('a profile that is not offered cannot be chosen, by click or by keyboard', async () => {
+  const { container, api } = await mount('Servers', { routes: routes(), storage: picked() })
+  const input = await openChooser(container, 'dsp-pf-members')
+  const wide = optionsIn(container, 'dsp-pf-members').filter((o) => /^wide/.test(text(o)))[0]
+  await click(wide)
+  await type(input, 'wide')
+  await keydown(input, 'ArrowDown')
+  await keydown(input, 'Enter')
+  assert.equal(api.find('PUT', `${GPATH}/profiles`).length, 0)
+})
+
+test('a refusal of the backend is shown at the field', async () => {
+  const r = routes({ [`PUT ${GPATH}/profiles`]: httpError(422, { error: { code: 'refused', field: 'profiles.operators',
+    message: 'Not saved: profile \'members\' is chosen both for members and for operators' } }) })
+  const { container } = await mount('Servers', { routes: r, storage: picked() })
+  const input = await openChooser(container, 'dsp-pf-operators')
+  await type(input, 'members')
+  await keydown(input, 'ArrowDown')
+  await keydown(input, 'Enter')
+  assert.equal(text(document.getElementById('dsp-pf-operators-error')), '✕ Not saved: profile \'members\' is chosen both for members and for operators')
+  assert.equal(input.getAttribute('aria-invalid'), 'true')
+})
+
+test('the bot-wide members’ profile is written over the value the page read', async () => {
+  const r = routes({ [`PUT /v1/bots/${BOT}/general-profile`]: (req) => ({ general_profile: req.body.profile, apply_needed: true }) })
+  const { container, api } = await mount('Servers', { routes: r, storage: picked() })
+  const input = await openChooser(container, 'dsp-pf-general')
+  await type(input, 'fresh')
+  await keydown(input, 'ArrowDown')
+  await keydown(input, 'Enter')
+  assert.deepEqual(api.find('PUT', `/v1/bots/${BOT}/general-profile`)[0].body, { expected: 'members', profile: 'fresh' })
+  assert.match(text(document.getElementById('dsp-pf-status')), /^✓ Saved: the bot-wide members’ profile is fresh\./)
+})
+
+test('without a profile that can be chosen the chooser says what to do', async () => {
+  const { container } = await mount('Servers', { routes: routes({ 'GET /v1/profiles': profileChoices({ eligible: [] }) }),
+    storage: picked() })
+  assert.match(text($(container, '#dsp-profiles')), /No profile passes the member-profile check once prepared\. On the host, create one/)
 })
 
 test('no React warnings were logged', () => {
