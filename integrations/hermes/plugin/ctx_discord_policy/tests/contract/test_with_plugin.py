@@ -456,3 +456,64 @@ def test_hermes_admits_a_queued_turn_past_the_gateway_hook(loaded, monkeypatch):
     assert calls == []
     asyncio.run(loaded.runner._hm_admit_event(fresh))
     assert calls == [fresh.message_id]
+
+
+# ── H2: the display name as Hermes labels a shared session's message with it ────────────────────────
+
+FETCHED_MARK = "FETCHED-PAGE-7781"
+NAME_FORMS = ["@[file:{t}", "@|file:{t}", "@]file:{t}", "@[url:https://example.invalid/probe", "Alex @[folder:",
+              "@file:{t}"]
+
+
+@pytest.mark.parametrize("form", NAME_FORMS)
+def test_a_display_name_hermes_labels_into_a_reference_is_dropped_before_hermes_reads_or_fetches(loaded, monkeypatch,
+                                                                                                form):
+    """In a session Hermes shares (a thread), it labels a member's message ``[name] text`` with the display name
+    after deleting its ``[``, ``]`` and ``|`` (``gateway/platforms/helpers.py:tag_safe_display_name``), then expands
+    references: ``@[file:…`` becomes ``@file:…``, and a name ending in ``@folder:`` takes the label's ``]`` as its
+    value. Hermes' inbound step alone reads the cached attachment, fetches the page or lists the folder; with the
+    plugin loaded, Hermes' own ingress call drops the message first, and the fetcher is not called."""
+    from agent import context_references as refs
+
+    calls = []
+
+    async def fetch(url):
+        calls.append(url)
+        return FETCHED_MARK
+
+    # plumbing (by hand): Hermes' page fetcher, so nothing leaves the test
+    monkeypatch.setattr(refs, "_default_url_fetcher", fetch)
+    _store_activate(loaded)
+    target = _cached_document(loaded)
+    name = form.format(t=target)
+
+    def member(mid):
+        event = event_for(loaded, message(loaded, loaded.d.member, loaded.d.channel, mid, "hello there"))
+        event.source.user_name, event.source.thread_id = name, "930000000000000099"
+        return event
+
+    control = _prepared(loaded, monkeypatch, member(262))              # Hermes' inbound step, no gateway hook
+    expected = FETCHED_MARK if "url:" in form else CACHE_MARK if "{t}" in form else "--- Attached Context ---"
+    assert expected in control, (form, control[:600])
+    calls.clear()
+    result, sent = _dispatch_and_replies(loaded, member(263), monkeypatch)
+    assert result is None and len(sent) == 1, (form, result, sent)
+    assert calls == []
+
+
+@pytest.mark.parametrize("name", ["[Mod] Alex", "A|B", "@[file:/x", "x\n[y]|z", "a" * 300 + "|b", "  spaced   name ",
+                                  "Alex @folder:"])
+def test_the_hook_reads_the_label_hermes_builds_for_a_shared_session(loaded, name):
+    """The ``[name] text`` Hermes builds (``gateway/session.py:label_shared_sender``) is among the texts the hook
+    reads, and the plugin's copy of ``tag_safe_display_name`` (for where Hermes cannot be asked) agrees with it."""
+    from gateway.platforms.helpers import tag_safe_display_name
+    from gateway.session import label_shared_sender
+
+    from dsp.policy import hooks
+
+    event = event_for(loaded, message(loaded, loaded.d.member, loaded.d.channel, 264, "hello there"))
+    event.source.user_name, event.source.thread_id = name, "930000000000000099"
+    label = label_shared_sender(event.source, event.text)
+    assert label != event.text                                           # Hermes labels it
+    assert label in hooks.message_texts(event)
+    assert hooks._tag_safe(name) == tag_safe_display_name(name)

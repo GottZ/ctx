@@ -8,7 +8,8 @@ API (``hermes_cli/data/plugin_api.json``): ``hermes_constants``, ``hermes_cli.co
 ``hermes_cli.plugin_events`` (the settings page's change event), ``tools.skills_tool:find_all_skills``,
 ``tools.skills_tool:skill_search_dirs`` and ``tools.skill_usage:read_skill_name`` (the skills of a member
 profile), ``agent.context_references`` (the ``@`` references Hermes would expand in a
-message), ``hermes_yaml:safe_load`` (skill bundles); ``psutil`` is a library Hermes depends on,
+message), ``gateway.platforms.helpers:tag_safe_display_name`` (a display name as Hermes labels a message with it),
+``hermes_yaml:safe_load`` (skill bundles); ``psutil`` is a library Hermes depends on,
 not Hermes. Some names are not on that API, each imported read-only where it is used and explained there:
 ``hermes_cli.config_effective.load_user_config_effective`` and ``hermes_cli.tools_config._get_platform_tools``
 (:func:`effective_discord_toolsets`: what a member profile's turn really gets),
@@ -561,6 +562,20 @@ def reference_kinds(text: str) -> Optional[list[str]]:
         return None
     try:
         return [str(ref.kind) for ref in parse_context_references(str(text or ""))]
+    except Exception:
+        return None
+
+
+def tag_safe_display_name(name: Any) -> Optional[str]:
+    """``name`` as Hermes puts a sender's display name into a shared session's ``[name]`` label
+    (``gateway.platforms.helpers.tag_safe_display_name``, on the published plugin API: one line, shortened, ``[``,
+    ``]`` and ``|`` dropped); None when it cannot be asked."""
+    try:
+        from gateway.platforms.helpers import tag_safe_display_name as _tag_safe
+    except ImportError:
+        return None
+    try:
+        return str(_tag_safe(name))
     except Exception:
         return None
 

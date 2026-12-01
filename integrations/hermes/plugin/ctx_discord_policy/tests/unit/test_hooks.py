@@ -416,7 +416,7 @@ def test_a_dropped_message_gets_a_short_reply_through_the_gateway(world):
     ("channel_context", "[Recent channel messages]\nsomeone: look at @url:https://example.invalid/backfill"),
     ("user_name", "@url:https://example.invalid/name"),
     ("user_name", "x\n@file:/srv/notes.txt"),                       # a control character Hermes blanks
-    ("user_name", "x|@folder:/srv"),                                 # a bar Hermes blanks
+    ("user_name", "x|@folder:/srv"),                                 # a bar (Hermes deletes it): closed anyway
     ("reply_to_text", "earlier: @diff"),
     ("media_filenames", ["report @file:/srv/notes.txt.pdf"]),
     ("media_urls", ["/srv/hermes/cache/documents/@url:https:x.txt"]),        # a cached name without a prefix
@@ -431,6 +431,59 @@ def test_a_reference_in_any_text_hermes_joins_to_the_message_drops_it(world, fie
         setattr(e, field, value)
     result = gate(event=e)
     assert result and result["action"] == "skip" and "@ reference" in result["reason"], result
+
+
+CACHED = "/srv/hermes/profiles/members/cache/documents/doc_0a1b2c_report.txt"
+
+
+def _named(name, text="hello there"):
+    """A member's message in a thread (a session Hermes shares, so it labels the message ``[name] text``)."""
+    e = _message(MEMBER, text)
+    e.source.user_name, e.source.thread_id = name, "400000000000000099"
+    return e
+
+
+@pytest.mark.parametrize("name", [
+    f"@[file:{CACHED}", f"@|file:{CACHED}", f"@]file:{CACHED}",     # Hermes deletes [ ] | from the name
+    "@[url:https://example.invalid/probe",
+    f"@file:{CACHED}",
+    "Alex @folder:", "Alex @git:", "Alex @[folder:",                  # the label's closing ] gives the value
+    "x" * 228 + " @folder: " + "y" * 20,                              # Hermes cuts the name to 237 characters + "..."
+])
+def test_a_display_name_hermes_labels_into_a_reference_drops_the_message(world, name):
+    configure(world)
+    gate = hooks.make_pre_gateway_dispatch(instance(world))
+    result = gate(event=_named(name))
+    assert result and result["action"] == "skip" and "@ reference" in result["reason"], (name, result)
+
+
+@pytest.mark.parametrize("name", ["[Mod] Alex", "A|B", "Alex [away]", "Bob | team", "[@] fan", "Alex @", "Alex @home",
+                                  "mail me@example.invalid"])
+def test_a_display_name_with_brackets_or_bars_and_no_reference_passes(world, name):
+    configure(world)
+    gate = hooks.make_pre_gateway_dispatch(instance(world))
+    assert gate(event=_named(name)) is None
+
+
+def test_the_display_name_is_read_as_hermes_own_function_makes_it_and_both_ways_besides(world, monkeypatch):
+    """Hermes' ``tag_safe_display_name`` where it can be asked; the name with ``[``, ``]`` and ``|`` deleted and
+    blanked besides, so a Hermes that treats them otherwise opens nothing."""
+    configure(world)
+    gate = hooks.make_pre_gateway_dispatch(instance(world))
+    monkeypatch.setattr(hermes_api, "tag_safe_display_name", lambda name: "@url:https://example.invalid/hermes")
+    assert gate(event=_named("Alex"))["action"] == "skip"
+    for other in (lambda name: str(name), lambda name: str(name).replace("[", " ")):    # one that keeps or blanks them
+        monkeypatch.setattr(hermes_api, "tag_safe_display_name", other)
+        assert gate(event=_named(f"@[file:{CACHED}"))["action"] == "skip"
+        assert gate(event=_named("[Mod] Alex")) is None
+
+
+def test_the_texts_include_the_message_as_hermes_joins_it_in_a_shared_session(world):
+    e = _named("Alex @[folder:", "hello")
+    e.channel_context = "[Recent channel messages]\nsomeone: hi"
+    texts = hooks.message_texts(e)
+    assert "[Recent channel messages]\nsomeone: hi\n\n[New message]\n[Alex @folder:] hello" in texts
+    assert "Alex @[folder:" in texts and "Alex @folder:" in texts
 
 
 @pytest.mark.parametrize("text", ["@image:x\n/deploy now", "@FILE:x\n/deploy", "@Url:x\n@image:y\n/deploy"])

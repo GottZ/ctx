@@ -65,8 +65,14 @@ EXPANSION_MARKERS = ("--- Attached Context ---", "--- Context Warnings ---")
 # Hermes' ``MessageEvent._command_text``: leading Desktop attachment lines are dropped, in any letter case, before
 # the command is read (``gateway/platforms/event.py``); used where the event has no ``get_command``.
 _ATTACHMENT_LINES = re.compile(r"^(?:@(?:image|file|url):[^\n]+\n?)+", re.IGNORECASE)
-# What Hermes neutralizes in a display name before it labels a shared session's message ``[name] text``.
-_NEUTRAL = re.compile(r"[\x00-\x1f\x7f\[\]|]+")
+# A shared session's message is labelled ``[name] text`` (``gateway/session.py:label_shared_sender``) with the name
+# through ``tag_safe_display_name`` (``gateway/platforms/helpers.py``, the same on main, 0.23.5 and 0.23.2): control
+# characters blanked, whitespace collapsed, cut to 240 characters with "...", then ``[``, ``]`` and ``|`` deleted.
+_CONTROL = re.compile(r"[\x00-\x1f\x7f]+")
+_TAG_DELIMITERS = re.compile(r"[\[\]|]+")
+_NAME_MAX = 240
+# A reference kind the name leaves without a value; in the label, the closing "]" or the "..." gives it one.
+_OPEN_KIND = re.compile(r"(?<![\w/])(@[A-Za-z][A-Za-z0-9_-]*:)(?=\s|$)")
 
 
 # ── what the policy manages ──────────────────────────────────────────────────────────────────────────
@@ -142,32 +148,68 @@ def _kinds(text: str) -> list[str]:
 
 
 def references(texts: Any) -> list[str]:
-    """The kinds of the ``@`` references Hermes would expand in any of ``texts``, each read as written and with
-    control characters, brackets and bars blanked (how Hermes neutralizes a display name before it labels a
-    message with it)."""
+    """The kinds of the ``@`` references Hermes would expand in any of ``texts``, each read as written, and with
+    control characters blanked and ``[``, ``]`` and ``|`` both deleted (what Hermes does to a display name before
+    it labels a message with it, :func:`display_names`) and blanked: whichever way a text's brackets and bars end
+    up, a reference they hide is found (fail closed)."""
     found: set[str] = set()
     for text in texts:
         text = str(text or "")
         if "@" in text:
-            found.update(_kinds(text))
-            found.update(_kinds(_NEUTRAL.sub(" ", text)))
+            blank = _CONTROL.sub(" ", text)
+            for variant in dict.fromkeys((text, _TAG_DELIMITERS.sub(" ", blank), _TAG_DELIMITERS.sub("", blank))):
+                found.update(_kinds(variant))
     return sorted(found)
+
+
+def _tag_safe(name: Any) -> str:
+    """Hermes' ``tag_safe_display_name`` as of main, 0.23.5 and 0.23.2, for where it cannot be asked (the contract
+    suite checks that the two agree)."""
+    text = str(name).replace("\r\n", "\n").replace("\r", "\n").replace("\n", " ")
+    text = " ".join("".join(ch if ch >= " " or ch == "\t" else " " for ch in text).split())
+    if len(text) > _NAME_MAX:
+        text = text[:_NAME_MAX - 3] + "..."
+    return " ".join(_TAG_DELIMITERS.sub("", text).split())
+
+
+def display_names(name: Any) -> list[str]:
+    """A sender's display name as Hermes puts it into a shared session's ``[name]`` label: through Hermes' own
+    ``tag_safe_display_name`` where it can be asked, and through the plugin's copy of it; each also with a
+    reference kind the name leaves without a value (``@folder:`` at its end or before a space) given one, as the
+    label's closing ``]`` or the ``...`` of a shortened name give it (fail closed against a change of either)."""
+    from .. import hermes_api
+
+    out: dict[str, None] = {}
+    for form in (hermes_api.tag_safe_display_name(name), _tag_safe(name)):
+        if form is not None:
+            out[form] = None
+            out[_OPEN_KIND.sub(r"\1_", form)] = None
+    return list(out)
 
 
 def message_texts(event: Any) -> list[str]:
     """Every text of a message that Hermes joins to it before it expands ``@`` references
     (``gateway/run_inbound.py:_prepare_inbound_message_text``): the message, with the text of documents the adapter
-    inlined; the channel history Hermes backfills (``channel_context``, which also brings the message replied to);
-    the sender's display name (the ``[name]`` label of a shared session, ``gateway/session.py:label_shared_sender``);
-    the text of the message replied to; and the attachments' original names and cached file names (the notes Hermes
-    writes for documents, audio and video files). What Hermes adds after this hook (an image's description, a
-    voice message's transcript) is :func:`member_turn_refusal`'s."""
+    inlined (the message replied to's text attachments among them); the channel history Hermes backfills
+    (``channel_context``); the sender's display name as written and as Hermes labels it (:func:`display_names`);
+    the text of the message replied to (Hermes adds it after the expansion: read anyway, fail closed); and the
+    attachments' original names and cached file names (the notes Hermes writes for documents, audio and video
+    files). Besides, the message as Hermes joins it in a shared session before the expansion
+    (``_prefix_inbound_sender_context``): ``[name] text``, after the channel history and ``[New message]``, once
+    per form of the name, so a reference that only the joining makes (a name ending in ``@folder:`` before the
+    label's ``]``) is read too. What Hermes adds after this hook (an image's description, a voice message's
+    transcript) is :func:`member_turn_refusal`'s."""
     source = getattr(event, "source", None)
-    texts = [getattr(event, "text", None), getattr(event, "channel_context", None), getattr(source, "user_name", None),
-             getattr(event, "reply_to_text", None)]
+    text = str(getattr(event, "text", None) or "")
+    context = getattr(event, "channel_context", None)
+    name = getattr(source, "user_name", None)
+    texts = [text, context, name, getattr(event, "reply_to_text", None)]
     texts += list(getattr(event, "media_filenames", None) or [])
     texts += [str(url).replace("\\", "/").rsplit("/", 1)[-1] for url in (getattr(event, "media_urls", None) or [])]
-    return [str(t) for t in texts if t]
+    for form in display_names(name) if name else ():
+        labelled = f"[{form}] {text}"
+        texts += [form, f"{context}\n\n[New message]\n{labelled}" if context else labelled]
+    return list(dict.fromkeys(str(t) for t in texts if t))
 
 
 def command(event: Any) -> Optional[str]:
