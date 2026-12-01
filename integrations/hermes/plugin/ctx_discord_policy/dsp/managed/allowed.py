@@ -1,0 +1,704 @@
+"""What a member profile's ``config.yaml`` may carry: an allowlist of key paths. Pure data and pure functions.
+
+A member's turn runs with the routed profile's configuration (``gateway/run_turn.py:805-826``), so every key
+in it either reaches that turn or does not. Each dotted key path is in one of four classes:
+
+* **required**: the plugin writes the value when it prepares the profile (``desired.member_wish``) and the
+  path must hold exactly that value;
+* **allowed**: may be there; some rules refuse particular values (``context.engine`` other than Hermes'
+  compressor, a Codex app-server runtime, a provider command);
+* **locked**: never allowed, not even by the operator (``member_profile_keys``): it runs host commands, sends
+  members' text elsewhere, adds tools, or puts host content into members' turns;
+* **not classified**: everything else, including every key a newer Hermes adds. Each one is a finding until
+  someone classifies it here, or the operator allows it for their installation.
+
+Paths are dotted, ``*`` stands for one key. A rule covers the node it names and everything below it; the most
+specific rule wins (more segments, then fewer ``*``, then *locked* over *allowed*), so ``hooks`` can be locked
+while ``hooks.output_spill.enabled`` is allowed. A list is one value, read whole by its rule. Values that are
+empty (``null``, ``""``, ``[]``, ``{}``) are what Hermes does without the key and are not findings, except where
+a required value is missing.
+
+The source references (``file:line``) are to Hermes main ``1c995639``; the per-key reasoning is in the four
+classification reports of the 4.1.0 design. ``tests/contract/test_config_keys.py`` checks that every key of
+the tested Hermes' ``DEFAULT_CONFIG`` (and every subkey of a mixed block) is classified here.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any, Callable, Iterable, Mapping, Optional
+
+from .desired import MEMBER_TOOLSETS, PLUGIN
+
+LOCKED = "locked"
+REQUIRED = "required"
+ALLOWED = "allowed"
+UNCLASSIFIED = "unclassified"
+
+Path_ = tuple[str, ...]
+
+
+def split(path: str) -> Path_:
+    return tuple(str(path).split("."))
+
+
+def dotted(path: Iterable[str]) -> str:
+    return ".".join(path)
+
+
+# ── context a few rules need ─────────────────────────────────────────────────────────────────────────
+
+@dataclass(frozen=True)
+class Context:
+    """What the rules need to know besides the file: the profile's working directory (``terminal.cwd``), the
+    plugins that may be enabled (the plugin and Hermes' bundled platform adapters), Hermes' platform names."""
+    workspace: Optional[str] = None
+    platform_plugins: frozenset[str] = frozenset()
+    platforms: frozenset[str] = frozenset()
+
+
+# ── value tests ──────────────────────────────────────────────────────────────────────────────────────
+
+def empty(value: Any) -> bool:
+    return value is None or value == "" or (isinstance(value, (list, tuple, dict)) and not value)
+
+
+def _text(value: Any) -> str:
+    return str(value).strip().lower()
+
+
+def _is_false(value: Any) -> bool:
+    return value is None or value is False
+
+
+CODEX_RUNTIME = "codex_app_server"
+_PROVIDER_COMMAND_FIELDS = frozenset({"key_cmd"})
+_PROVIDER_RUNTIME_FIELDS = frozenset({"api_mode", "transport", "openai_runtime"})
+
+
+def _provider_entry(path: Path_, value: Any, _ctx: Context) -> Optional[str]:
+    """A provider entry (``providers.<n>``, ``custom_providers[]``, ``fallback_providers[]``, ``fallback_model``):
+    no command that mints its key, no Codex app-server runtime."""
+    entries = value if isinstance(value, list) else [{path[-1]: value}] if len(path) > 1 else [value]
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        for key, item in entry.items():
+            if key in _PROVIDER_COMMAND_FIELDS and not empty(item):
+                # agent/command_token_source.py:1-10, hermes_cli/runtime_provider_custom.py:283-285
+                return f"has {key}: a command that runs on the host for every request of the member's turn"
+            if key in _PROVIDER_RUNTIME_FIELDS and _text(item) == CODEX_RUNTIME:
+                # agent/codex_runtime.py:631-695
+                return (f"has {key}: {CODEX_RUNTIME}, which hands the member's turn to a codex app-server process "
+                        "with tools of its own, past the profile's toolsets")
+    return None
+
+
+def _runtime(path: Path_, value: Any, _ctx: Context) -> Optional[str]:
+    # agent/codex_runtime.py:631-695, hermes_cli/runtime_provider.py:340-350
+    return (f"hands the member's turn to a codex app-server process with tools of its own, past the profile's "
+            "toolsets") if _text(value) == CODEX_RUNTIME else None
+
+
+def _engine(path: Path_, value: Any, _ctx: Context) -> Optional[str]:
+    # agent/agent_init.py:1735-1784
+    return None if _text(value) in ("", "compressor") else \
+        "a context engine other than Hermes' compressor runs plugin code in every turn and adds its own tools"
+
+
+def _memory_provider(path: Path_, value: Any, _ctx: Context) -> Optional[str]:
+    # agent/agent_init.py:1187-1214
+    return None if empty(value) or _text(value) == "" else \
+        "an external memory provider reaches members' turns and stores what they write"
+
+
+_FORCING_CODING = frozenset({"on", "true", "yes", "1", "always"})
+
+
+def _coding_context(path: Path_, value: Any, _ctx: Context) -> Optional[str]:
+    # agent/coding_context.py:140-147,262-277
+    return ("forces the coding posture on Discord: the system prompt gets a snapshot of the working directory"
+            ) if _text(value) in _FORCING_CODING else None
+
+
+def _phone_numbers(path: Path_, value: Any, _ctx: Context) -> Optional[str]:
+    # agent/redact_phone_policy.py:20-45
+    return None if value is None or value is True else \
+        "phone numbers in answers to members would no longer be masked"
+
+
+def _backend(path: Path_, value: Any, _ctx: Context) -> Optional[str]:
+    # gateway/cwd_placeholder.py:15-37
+    return None if value is None or _text(value) == "local" else \
+        "the member profile's terminal backend must be local, so that its working directory is the one the " \
+        "plugin prepared"
+
+
+def _isolation(path: Path_, value: Any, _ctx: Context) -> Optional[str]:
+    # hermes_cli/plugin_isolation.py:105-142
+    return None if value is None or _text(value).replace("-", "_") in ("", "in_process") else \
+        "runs the profile's plugins in a host process under a launcher the profile names"
+
+
+def _enabled_plugins(path: Path_, value: Any, ctx: Context) -> Optional[str]:
+    if not isinstance(value, list):
+        return "is not a list"
+    allowed = {PLUGIN} | set(ctx.platform_plugins)
+    others = [str(p).strip() for p in value if str(p).strip() not in allowed]
+    # hermes_cli/plugins.py:801-916 (the plugin manager reads the routed home's list)
+    return (f"has {', '.join(others)}: another plugin's tools would reach members (disable it in this profile)"
+            ) if others else None
+
+
+# Hermes' own speech providers (``speech/transcription/settings.py:65-66``, ``speech/command_provider.py:339-341``,
+# the same on 0.23.2 and 0.23.5). ``local_command`` is a command and stays out.
+STT_PROVIDERS = frozenset({"local", "groq", "openai", "mistral", "xai", "elevenlabs", "deepinfra"})
+TTS_PROVIDERS = frozenset({"edge", "elevenlabs", "openai", "minimax", "xai", "mistral", "gemini", "neutts",
+                           "kittentts", "piper", "deepinfra"})
+
+
+def _speech_provider(names: frozenset[str]) -> Callable[[Path_, Any, Context], Optional[str]]:
+    def rule(path: Path_, value: Any, _ctx: Context) -> Optional[str]:
+        # speech/command_provider.py:284-316
+        return None if empty(value) or _text(value) in names else \
+            (f"names {str(value)[:40]!r}, which is not one of Hermes' own providers: a provider of the profile's own "
+             "can be a command that runs on the host with the member's audio or text")
+    return rule
+
+
+# ── the rules ────────────────────────────────────────────────────────────────────────────────────────
+
+Check = Callable[[Path_, Any, Context], Optional[str]]
+
+
+@dataclass(frozen=True)
+class Rule:
+    pattern: Path_
+    cls: str                                  # allowed | locked
+    why: str
+    where: str = ""
+    refuse: Optional[Check] = None            # allowed: a value it refuses (then a locked finding), with why
+    ok: Callable[[Any], bool] = empty         # locked: a value that does no harm (what Hermes does without it)
+    exact: bool = False                       # the node itself only, not what is below it
+
+
+def _rules(cls: str, paths: str, why: str, where: str = "", **kw: Any) -> list[Rule]:
+    return [Rule(split(p), cls, why, where, **kw) for p in paths.split()]
+
+
+def _under(prefix: str, names: str) -> str:
+    return " ".join(f"{prefix}.{n}" for n in names.split())
+
+
+# Hermes' platform names (``gateway.config.Platform`` on main, 0.23.5 and 0.23.2); the running Hermes' list is
+# added at check time (``Context.platforms``), the contract suite checks this one is not behind.
+PLATFORMS = frozenset({
+    "api_server", "bluebubbles", "dingtalk", "discord", "email", "feishu", "local", "matrix", "mattermost",
+    "msgraph_webhook", "qqbot", "relay", "signal", "slack", "sms", "telegram", "webhook", "wecom", "wecom_callback",
+    "weixin", "whatsapp", "whatsapp_cloud"})
+
+_N = "N"     # short marker in the reasons below: no effect on what a member's turn can reach
+
+RULES: list[Rule] = []
+
+# Written by Hermes itself into every profile: a profile Hermes creates must pass.
+RULES += _rules(ALLOWED, "_config_version", "Hermes' schema stamp", "hermes_cli/config_version_stamp.py:1-15")
+RULES += _rules(ALLOWED, "_default_plugins_installed", "Hermes' record of the catalog defaults it installed once",
+                "hermes_cli/default_plugins.py:1-23,51")
+RULES += _rules(ALLOWED, "onboarding", "hint flags Hermes writes itself", "gateway/run_turn_prepare.py:673-693")
+RULES += _rules(ALLOWED, "telemetry.shared_metrics", "consent record Hermes writes itself; counters without prompts",
+                "hermes_cli/observability/shared_metrics_consent.py:1-15,93-100")
+RULES += _rules(ALLOWED, "known_plugin_toolsets known_builtin_toolsets",
+                "Hermes' memory of offered toolsets; no toolset is turned on by it",
+                "hermes_cli/tools_config.py:455-470,562-570")
+
+# Blocks whose every key only shapes model choice, provider access, display, timing, cost or compaction, is not
+# read in a routed turn, or works only with a tool the member's turn does not have.
+RULES += _rules(ALLOWED, "approvals", f"{_N}: approvals arise only from command tools and admin slash commands",
+                "tools/approval_context.py:162-172,296-386")
+RULES += _rules(ALLOWED, "attachments desktop dashboard bot_desktop bot_mode max_live_sessions",
+                f"{_N}: TUI, desktop or dashboard only", "tui_gateway/prompt_attachments.py:108-140")
+RULES += _rules(ALLOWED, "auth", f"{_N}: provider access", "agent/credential_sources.py:30-47")
+RULES += _rules(ALLOWED, "auxiliary", f"{_N}: model and provider of side tasks", "agent/auxiliary_client.py:2420-2428")
+RULES += _rules(ALLOWED, "bedrock vertex nous openrouter prompt_caching credential_pool_strategies model_catalog "
+                         "model_overrides models_dev fallback",
+                f"{_N}: provider access, model metadata, cost",
+                "agent/bedrock_adapter.py:438; agent/models_dev.py:668-732")
+RULES += _rules(ALLOWED, "browser code_execution command_allowlist computer_use file_read_max_chars lsp delegation "
+                         "vault web x_search checkpoints proxy",
+                f"{_N}: only with a tool the member's turn does not have",
+                "tools/browser_url_policy.py:123-150; tools/code_execution_tool.py:703; tools/file_tools.py:63")
+RULES += _rules(ALLOWED, "compression tool_loop_guardrails tool_output database sessions session human_delay "
+                         "streaming timezone context_file_max_chars context_file_read_timeout tools toolsets vision",
+                f"{_N}: compaction, limits, timing, display",
+                "agent/agent_init.py:1128-1133,1331-1429; tools/results.py:184-200")
+RULES += _rules(ALLOWED, "doctor goals hosted_rooms kanban logging loops max_concurrent_sessions mcp "
+                         "mcp_discovery_timeout mcp_single_query_discovery_timeout monitoring network "
+                         "paste_collapse_char_threshold paste_collapse_threshold paste_collapse_threshold_fallback "
+                         "prefill_messages_file privacy runtime updates voice wake_word webapp worktrees",
+                f"{_N}: read by the launch profile, CLI or a slash command, not in a routed member turn",
+                "gateway/run_runtime_init.py:9-34; gateway/run_startup.py:964-969")
+RULES += _rules(ALLOWED, "personalities platform_hints", "the operator's text for the member's system prompt",
+                "hermes_cli/personality.py:58-124; agent/agent_init.py:1270-1271")
+RULES += _rules(ALLOWED, "profile_routes multiplex_profiles stt_enabled stt_echo_transcripts group_sessions_per_user "
+                         "thread_sessions_per_user allow_all_users require_mention max_turns",
+                f"{_N}: read from the launch profile's gateway configuration",
+                "gateway/config_loader.py:95-114,440-470")
+RULES += _rules(ALLOWED, "custom_providers fallback_providers fallback_model",
+                f"{_N}: provider access", "gateway/run.py:2353; hermes_cli/config.py:1063-1064", refuse=_provider_entry)
+
+# agent
+RULES += _rules(ALLOWED, _under("agent", "agent_cache api_max_retries auto_recovery_cycles bot_mode_protocol "
+                                         "budget_warning_ratio build_wait_timeout clarify_timeout "
+                                         "codex_request_compression "
+                                         "cron_drain_timeout daybreak disabled_toolsets empty_response_guard "
+                                         "environment_probe execution_guidance fast_auto_seconds "
+                                         "gateway_auto_continue_freshness gateway_notify_interval "
+                                         "gateway_startup_restore_drain_timeout gateway_startup_warmup_timeout "
+                                         "gateway_timeout gateway_timeout_warning gateway_turn_lease_timeout "
+                                         "image_input_mode intent_ack_continuation local_stream_stale_timeout "
+                                         "max_turns "
+                                         "max_verify_nudges parallel_tool_call_guidance reasoning_overrides "
+                                         "reconnect_attention_after restart_after_turn_timeout restart_drain_timeout "
+                                         "run_budget_seconds sanitizer_heal_escalation_threshold service_tier "
+                                         "session_stall_timeout stall_guards stream_drain_timeout stream_max_lifetime "
+                                         "task_completion_guidance text_verbosity tool_use_enforcement turn_liveness "
+                                         "verify_guidance verify_on_stop prefill_messages_file"),
+                f"{_N}: timing, retries, prompt guidance, cost; disabled_toolsets only narrows",
+                "agent/agent_init.py:1105-1284; gateway/run_turn.py:425-430")
+RULES += _rules(ALLOWED, "agent.system_prompt", "the operator's text for the member's system prompt",
+                "gateway/run_config_loaders.py:183-191,307-326")
+RULES += _rules(ALLOWED, "agent.coding_context", f"{_N} for auto, focus and off: Discord is no coding surface",
+                "agent/coding_context.py:30,140-147,262-277", refuse=_coding_context)
+
+# context, memory
+RULES += _rules(ALLOWED, "context.engine", "Hermes' own compressor", "agent/agent_init.py:1735-1784", refuse=_engine)
+RULES += _rules(ALLOWED, "context.memory_trim", f"{_N}: memory housekeeping", "hermes_cli/mem_trim.py:40-60")
+RULES += _rules(ALLOWED, "memory.provider", "no external memory provider", "agent/agent_init.py:1187-1214",
+                refuse=_memory_provider)
+RULES += _rules(ALLOWED, _under("memory", "nudge_interval write_approval prefetch_spill_enabled memory_char_limit "
+                                          "user_char_limit"),
+                f"{_N}: only with the memory tool or a provider, or sizes", "agent/turn_context.py:818-827")
+
+# model and providers
+RULES += [Rule(("model",), ALLOWED, "the model's name", "gateway/run.py:2844-2852", exact=True)]
+RULES += _rules(ALLOWED, _under("model", "default model name provider base_url api_key key_env api_key_env api "
+                                         "context_length extra_headers extra_body supports_vision ollama_num_ctx "
+                                         "switch_context_confirm_tokens persist_switch_by_default"),
+                f"{_N}: model and provider choice",
+                "gateway/run_config_loaders.py:288-305; hermes_cli/runtime_provider.py:133-178")
+RULES += _rules(ALLOWED, _under("model", "api_mode transport openai_runtime"), f"{_N} unless {CODEX_RUNTIME}",
+                "hermes_cli/runtime_provider.py:340-350", refuse=_runtime)
+RULES += _rules(LOCKED, "model.codex_bin", "names the binary a codex app-server turn runs",
+                "hermes_cli/codex_runtime_switch.py:78-85; agent/codex_runtime.py:689-690")
+RULES += _rules(ALLOWED, _under("providers.*", "name base_url api_key key_env api_key_env api models default_model "
+                                               "default model context_length extra_headers extra_body provider "
+                                               "provider_key enabled capabilities models_discovered "
+                                               "session_affinity_header"),
+                f"{_N}: provider access", "hermes_cli/config_providers.py:194-290")
+RULES += _rules(ALLOWED, _under("providers.*", "api_mode transport openai_runtime"), f"{_N} unless {CODEX_RUNTIME}",
+                "hermes_cli/runtime_provider.py:169-178,340-350", refuse=_runtime)
+RULES += _rules(LOCKED, "providers.*.key_cmd", "runs a command on the host for every request of the member's turn",
+                "agent/command_token_source.py:1-10,162-165; hermes_cli/runtime_provider_custom.py:283-285")
+
+# gateway
+RULES += _rules(ALLOWED, _under("gateway", "trust_recent_files_seconds message_timestamps quick_commands "
+                                           "allow_all_users profile_routes multiplex_profiles auto_multiplex_migration "
+                                           "standalone parked telemetry relay_url"),
+                f"{_N}: zero while trust_recent_files is false, or read from the launch profile only",
+                "gateway/platforms/base.py:835-842; gateway/config_loader.py:446-454; gateway/run.py:1810-1839")
+RULES += _rules(LOCKED, "gateway.media_delivery_allow_dirs",
+                "answers could attach files from those folders", "gateway/media_policy.py:65-114,141-152")
+RULES += _rules(LOCKED, "gateway.proxy_url",
+                "sends the member's turn with its history to another Hermes server, where the toolsets do not apply",
+                "gateway/run_turn.py:536-549")
+RULES += _rules(LOCKED, "gateway.platforms platforms",
+                "a platform block of the profile can start a bot of its own with this profile's command rules",
+                "gateway/config_loader.py:148-181; gateway/run_adapters.py:1383-1411")
+
+# hooks
+RULES += _rules(LOCKED, "hooks",
+                "hooks of the profile run commands or post members' text to URLs in members' turns",
+                "agent/shell_hooks.py:87-107,484-540; agent/outbound_webhooks.py:72-108")
+RULES += _rules(ALLOWED, _under("hooks.output_spill", "enabled max_chars preview_head preview_tail"),
+                f"{_N}: size of a hook's context in the prompt", "tools/hook_output_spill.py:30-61")
+RULES += _rules(LOCKED, "hooks_auto_accept", "accepts every hook of the profile without asking",
+                "agent/shell_hooks.py:171,207,821-828", ok=_is_false)
+
+# plugins
+RULES += _rules(ALLOWED, "plugins.enabled", "the plugin and Hermes' bundled platform adapters only",
+                "hermes_cli/plugins.py:801-916", refuse=_enabled_plugins)
+RULES += _rules(ALLOWED, "plugins.disabled", f"{_N}: only narrows", "hermes_cli/plugins_discovery.py:255-319")
+RULES += _rules(ALLOWED, _under("plugins", "hook_callback_timeout load_timeout_seconds clone_timeout_seconds"),
+                f"{_N}: timeouts", "hermes_cli/config_defaults.py (plugins)")
+RULES += _rules(ALLOWED, f"plugins.entries.{PLUGIN}.settings", "the plugin's own settings; it reads them from the "
+                "default profile only", "dsp/config.py")
+RULES += _rules(ALLOWED, "plugins.isolation", f"{_N} in process", "hermes_cli/plugin_isolation.py:105-115",
+                refuse=_isolation)
+RULES += _rules(LOCKED, "plugins.host", "an argv prefix the plugin host process runs under",
+                "hermes_cli/plugin_isolation.py:118-142")
+RULES += _rules(LOCKED, _under("plugins.entries.*", "allow_tool_override granted_capabilities fork_tools "
+                                                    "mcp_allowlist llm allow_gateway_injection allow_platform_actions"),
+                "widens what a loaded plugin may do", "hermes_cli/plugins.py:82; hermes_cli/plugins_injection.py:38")
+
+# secrets
+RULES += _rules(LOCKED, "secrets", "runs a secret manager's command on the host when the profile is entered",
+                "agent/runtime_scope.py:120-127; agent/secret_sources/onepassword.py:115-120,187")
+
+# security
+RULES += _rules(ALLOWED, _under("security", "website_blocklist approval protected_instruction_files "
+                                            "protected_instruction_extra_patterns acked_advisories "
+                                            "allow_data_training_tiers_noninteractive"),
+                f"{_N}: only with a tool, or startup notices", "hermes_cli/config_defaults.py:1721-1730")
+RULES += _rules(ALLOWED, "security.allow_lazy_installs",
+                f"{_N}: true is Hermes' default; it installs only packages Hermes names for a feature",
+                "pm/install.py:185-214")
+RULES += _rules(ALLOWED, "security.redact_phone_numbers", "phone numbers stay masked",
+                "agent/redact_phone_policy.py:20-45", refuse=_phone_numbers)
+RULES += _rules(LOCKED, "security.allow_private_urls security.fake_ip_ranges",
+                "lets the gateway fetch private addresses for the profile", "utils/url_safety.py:128-164",
+                ok=lambda v: empty(v) or v is False)
+
+# skills
+RULES += _rules(ALLOWED, _under("skills", "inline_shell_timeout auto_load index_desc_limit guard_agent_created "
+                                          "write_approval ledger ledger_max_bytes tier1_advisory template_vars "
+                                          "disabled platform_disabled"),
+                f"{_N}: only with a skills tool, or only narrows", "agent/skill_utils.py:279-293")
+RULES += _rules(ALLOWED, "skills.project_discovery",
+                f"{_N}: the working directory is the plugin's empty folder, and trusting a project is locked",
+                "agent/skill_utils.py:597-612")
+RULES += _rules(LOCKED, "skills.inline_shell", "runs the shell lines of a skill a member loads with /<skill>",
+                "agent/skill_preprocessing.py:47-75,145-159", ok=_is_false)
+RULES += _rules(LOCKED, _under("skills", "external_dirs create_dir trusted_project_dirs config"),
+                "more skill sources, or host paths and values put into a member's turn",
+                "agent/skill_utils.py:402-428,513-591,828-840; agent/skill_commands.py:218-233")
+
+# speech
+RULES += _rules(ALLOWED, _under("stt", "enabled echo_transcripts language streaming cloud_trim_silence "
+                                       "cloud_trim_threshold_db cloud_trim_keep_ms local groq openai mistral xai "
+                                       "elevenlabs deepinfra"),
+                f"{_N}: settings of Hermes' own speech-to-text providers", "speech/transcription/transcriber.py:86-98")
+RULES += _rules(ALLOWED, "stt.provider", "one of Hermes' own providers", "speech/transcription/settings.py:65-66",
+                refuse=_speech_provider(STT_PROVIDERS))
+RULES += _rules(ALLOWED, _under("tts", "keep_warm_seconds streaming edge elevenlabs openai gemini xai mistral "
+                                       "minimax kittentts neutts piper deepinfra"),
+                f"{_N}: settings of Hermes' own text-to-speech providers", "tools/tts_tool.py:123-127")
+RULES += _rules(ALLOWED, "tts.provider", "one of Hermes' own providers", "speech/command_provider.py:339-341",
+                refuse=_speech_provider(TTS_PROVIDERS))
+RULES += _rules(LOCKED, "stt.providers tts.providers",
+                "a provider of the profile's own can be a command run on the host with the member's audio or text",
+                "speech/command_provider.py:284-316,336-386")
+
+# terminal
+RULES += _rules(ALLOWED, "terminal.backend", "local", "gateway/cwd_placeholder.py:15-37", refuse=_backend)
+RULES += _rules(ALLOWED, _under("terminal", "auto_source_bashrc client_env_passthrough container_cpu container_disk "
+                                            "container_memory container_persistent daemon_term_grace_seconds "
+                                            "daytona_image degraded_mode docker_env docker_extra_args "
+                                            "docker_forward_env docker_image docker_mount_cwd_to_workspace "
+                                            "docker_network docker_run_as_host_user docker_shared_container_key "
+                                            "docker_shm_size docker_snap_compat docker_volumes env_passthrough "
+                                            "font_family home_mode modal_image modal_mode "
+                                            "oneshot_completion_wait_seconds persistent_shell "
+                                            "process_wait_auto_notify shell_init_files sync_back_max_bytes temp_dir "
+                                            "timeout vercel_image vercel_runtime"),
+                f"{_N}: only with the terminal, process or code tools", "tools/terminal_scope.py:169-271")
+
+# display
+RULES += _rules(ALLOWED, _under("display", "background_process_notifications battery bell_on_complete bell_on_prompt "
+                                           "busy_input_mode busy_steer_ack_enabled cli_layout cli_multiline_shortcuts "
+                                           "cli_rebuild_scrollback_on_redraw cli_refresh_interval compact "
+                                           "credits_notices ephemeral_system_ttl file_mutation_verifier "
+                                           "final_response_markdown focus_saved_tool_progress focus_view "
+                                           "friendly_tool_labels inline_diffs inline_images interface "
+                                           "interim_assistant_messages language memory_notifications persist_prompts "
+                                           "persistent_output persistent_output_max_lines personality pet platforms "
+                                           "program_resume program_status reasoning_full reasoning_style "
+                                           "resume_display resume_exchanges resume_last_session "
+                                           "resume_max_assistant_chars resume_max_assistant_lines "
+                                           "resume_max_user_chars resume_skip_tool_only show_commentary show_cost "
+                                           "show_reasoning skin spinner_token_flow status_bar status_phrases streaming "
+                                           "suppress_warning_notifications timestamp_format timestamps "
+                                           "tool_preview_length tool_progress tool_progress_command "
+                                           "tool_progress_grouping tui_agents_nudge tui_auto_resume_recent tui_native "
+                                           "tui_status_indicator turn_completion_explainer turn_summary "
+                                           "user_message_preview vim_mode"),
+                f"{_N}: display only, no file or host access", "gateway/display_config.py:3-38,100-120")
+
+# platform_toolsets of other platforms: only with that platform's own adapter, whose enabling is locked
+RULES += _rules(ALLOWED, "platform_toolsets.*", f"{_N}: only for a platform adapter of the profile's own",
+                "hermes_cli/tools_config.py:611-618")
+
+# Top-level platform blocks: settings of an adapter of the profile's own; enabling one, or a token, is locked.
+_DISCORD_KEYS = ("allow_any_attachment allowed_channels approval_mentions auto_thread bots_require_inline_mention "
+                 "channel_prompts dm_role_auth_guild free_response_auto_thread free_response_channels history_backfill "
+                 "history_backfill_limit max_attachment_bytes missed_message_backfill reactions require_mention "
+                 "server_actions thread_require_mention voice_channel_inactivity_timeout_seconds voice_fx "
+                 "voice_playback_timeout_seconds websocket_event_max_silence_seconds "
+                 "websocket_heartbeat_ack_max_age_seconds websocket_liveness_failure_threshold "
+                 "websocket_liveness_interval_seconds websocket_max_latency_seconds")
+RULES += _rules(ALLOWED, _under("discord", _DISCORD_KEYS),
+                f"{_N}: settings of the Discord adapter, which for routed members is the default profile's",
+                "gateway/run.py:1808-1849; plugins/platforms/discord/adapter.py:4669-4672")
+RULES += _rules(ALLOWED, _under("slack", "allowed_channels channel_prompts free_response_channels "
+                                         "ignore_other_user_mentions require_mention require_mention_channels "
+                                         "thread_require_mention")
+                + " " + _under("telegram", "allowed_chats channel_prompts extra reactions")
+                + " " + _under("matrix", "allowed_rooms free_response_rooms require_mention")
+                + " " + _under("mattermost", "allowed_channels channel_prompts free_response_channels require_mention"),
+                f"{_N} for Discord turns: settings of another platform's adapter", "gateway/config_loader.py:193-205")
+
+
+def _platform_rules(names: Iterable[str]) -> list[Rule]:
+    out: list[Rule] = []
+    for name in sorted(set(names)):
+        out += [Rule((name, "enabled"), LOCKED, f"{'Discord' if name == 'discord' else name} is enabled in this "
+                     "profile: a bot of its own would follow this profile's command rules, which have no admin list",
+                     "gateway/config_loader.py:362-389; gateway/run_adapters.py:1383-1411", ok=_is_false),
+                Rule((name, "token"), LOCKED, "a bot token of the profile's own", "gateway/config.py:576"),
+                Rule((name, "channel_overrides"), ALLOWED, f"{_N}: model, provider and the operator's prompt per "
+                     "channel", "gateway/run_config_loaders.py:42-71,224-232"),
+                Rule(("gateway", name), LOCKED, "a platform block of the profile can start a bot of its own",
+                     "gateway/config_loader.py:148-181")]
+    return out
+
+
+# ── required values ──────────────────────────────────────────────────────────────────────────────────
+
+@dataclass(frozen=True)
+class Required:
+    value: Any
+    why: str
+    where: str = ""
+    as_set: bool = False
+
+
+WORKSPACE = object()       # the profile's workspace path (Context.workspace)
+
+REQUIRED_VALUES: dict[Path_, Required] = {
+    ("platform_toolsets", "discord"): Required(
+        list(MEMBER_TOOLSETS), "members' turns get the plugin's tools and no MCP server of the profile",
+        "hermes_cli/tools_config.py:611-618,660-692", as_set=True),
+    ("gateway", "strict"): Required(True, "answers attach files only from Hermes' trusted folders",
+                                    "gateway/media_policy.py:65-114"),
+    ("gateway", "trust_recent_files"): Required(False, "recently written files do not count as trusted",
+                                                "gateway/platforms/base.py:824-842"),
+    ("terminal", "cwd"): Required(
+        WORKSPACE, "@file:, @folder:, @diff and @git: in a member's message and the context files of the system "
+        "prompt resolve in the profile's own empty folder instead of the gateway's home",
+        "gateway/session_context_refs.py:34-44; agent/prompt_builder.py:1622-1631"),
+    ("memory", "memory_enabled"): Required(False, "the profile's MEMORY.md stays out of members' system prompt",
+                                           "agent/agent_init.py:1162-1185; tools/memory_tool.py:306-309"),
+    ("memory", "user_profile_enabled"): Required(False, "the profile's USER.md stays out of members' system prompt",
+                                                 "agent/agent_init.py:1162-1185; tools/memory_tool.py:306-309"),
+}
+
+
+def required_values(workspace: str) -> dict[str, Any]:
+    """The values :data:`REQUIRED_VALUES` asks for, as dotted key -> value (what ``member_wish`` writes)."""
+    return {dotted(path): (workspace if spec.value is WORKSPACE else _copy(spec.value))
+            for path, spec in REQUIRED_VALUES.items()}
+
+
+def _copy(value: Any) -> Any:
+    return list(value) if isinstance(value, list) else value
+
+
+# ── known, deliberately not classified (the operator may allow them) ───────────────────────────────
+
+UNCLASSIFIED_KNOWN: dict[str, str] = {
+    "cron": "jobs in the profile's cron/jobs.json run as the profile; what a cron agent of a member profile can do "
+            "was not examined",
+    "curator": "a background fork over the profile's skills; runs per served profile, not per turn",
+    "moa": "with a mixture-of-agents model, save_traces writes the full prompts to a folder of the profile's choice",
+    "local_runtime": "can start Hermes' local model server",
+    "mcp_servers": "no MCP tool reaches a member's turn (no_mcp), but serving the profile starts stdio servers",
+    "quick_commands": "read from the launch profile; not examined for the member profile",
+    "display.runtime_footer": "the footer field cwd shows a host path in members' answers",
+    "agent.environment_hint": "the operator's text in the system prompt; HERMES_ENVIRONMENT_HINT wins over it",
+    "agent.coding_instructions": "the operator's text; takes effect only with coding_context on, which is refused",
+    "agent.reasoning_echo": "where Hermes reads it was not traced",
+    "security.redact_secrets": "false stops redaction in the profile's own logs and state; answers to Discord "
+                               "stay redacted",
+    "plugins.auto_apply": "updates the code of the profile's plugins in the background",
+    "plugins.auto_update_check_hours": "updates the code of the profile's plugins in the background",
+    **{f"gateway.{name}": "process and adapter settings, read from the launch profile; not examined one by one"
+       for name in ("bot_loop_guard delivery_ledger loop_watchdog loop_watchdog_max_strikes "
+                    "loop_watchdog_probe_interval_s loop_watchdog_probe_timeout_s max_inbound_media_bytes "
+                    "platform_connect_timeout respawn_storm restart_loop_guard scale_to_zero service_install_choice "
+                    "sessiondb_loop_guard signal_interrupt_grace_timeout startup_watchdog "
+                    "startup_watchdog_timeout_seconds trust_env unmanaged_idle_exit_seconds write_sessions_json"
+                    ).split()},
+    **{name: "a gateway setting read from the launch profile; not examined one by one"
+       for name in ("reset_triggers always_log_local write_sessions_json filter_silence_narration room_link_url "
+                    "unauthorized_dm_behavior unauthorized_dm_decline_message systemd_watchdog_seconds "
+                    "on_all_adapters_down sessions_dir session_store_max_age_days").split()},
+    "honcho": "no reader found",
+    "session_reset": "no reader found",
+}
+
+
+# ── matching ─────────────────────────────────────────────────────────────────────────────────────────
+
+def _matches(pattern: Path_, path: Path_, exact: bool) -> bool:
+    if len(path) < len(pattern) or (exact and len(path) != len(pattern)):
+        return False
+    return all(p == "*" or p == s for p, s in zip(pattern, path))
+
+
+def _rank(rule: Rule) -> tuple[int, int, int]:
+    return (len(rule.pattern), -sum(1 for p in rule.pattern if p == "*"), 1 if rule.cls == LOCKED else 0)
+
+
+class Rules:
+    """The rules for one set of platform names, indexed by first segment."""
+
+    def __init__(self, platforms: Iterable[str] = ()) -> None:
+        self.platforms = frozenset(PLATFORMS) | frozenset(platforms)
+        self.by_head: dict[str, list[Rule]] = {}
+        for rule in RULES + _platform_rules(self.platforms):
+            self.by_head.setdefault(rule.pattern[0], []).append(rule)
+
+    def best(self, path: Path_) -> Optional[Rule]:
+        found = [r for r in self.by_head.get(path[0], ()) if _matches(r.pattern, path, r.exact)] if path else []
+        return max(found, key=_rank) if found else None
+
+
+_RULES_CACHE: dict[frozenset[str], Rules] = {}
+
+
+def rules_for(platforms: Iterable[str] = ()) -> Rules:
+    key = frozenset(PLATFORMS) | frozenset(platforms)
+    if key not in _RULES_CACHE:
+        _RULES_CACHE[key] = Rules(key)
+    return _RULES_CACHE[key]
+
+
+def _known(path: Path_) -> Optional[str]:
+    for size in range(len(path), 0, -1):
+        why = UNCLASSIFIED_KNOWN.get(dotted(path[:size]))
+        if why is not None:
+            return why
+    return None
+
+
+def classify(path: str, *, platforms: Iterable[str] = ()) -> str:
+    """``locked`` | ``required`` | ``allowed`` | ``unclassified`` for a dotted key path, whatever its value. A
+    path whose rule refuses certain values (``context.engine``) is ``allowed``: the operator cannot allow those
+    values, and the path itself needs nothing from them."""
+    parts = split(path)
+    if parts in REQUIRED_VALUES:
+        return REQUIRED
+    rule = rules_for(platforms).best(parts)
+    return rule.cls if rule is not None else UNCLASSIFIED
+
+
+def is_known_unclassified(path: str) -> bool:
+    """Whether ``path`` is deliberately not classified (:data:`UNCLASSIFIED_KNOWN`, or below such a path)."""
+    return _known(split(path)) is not None
+
+
+def unlock_problem(entry: str, *, platforms: Iterable[str] = ()) -> Optional[str]:
+    """Why an entry of the operator's ``member_profile_keys`` allows nothing, or None when it allows the paths
+    at and below it that are not classified (never a locked or required path, nor a refused value)."""
+    text = str(entry or "").strip()
+    parts = split(text)
+    if not text or any(not p or p != p.strip() or p == "*" for p in parts):
+        return f"{text!r} is not a dotted key path"
+    cls = classify(text, platforms=platforms)
+    if cls == LOCKED:
+        return f"{text} is locked: {rules_for(platforms).best(parts).why}"
+    if cls == REQUIRED:
+        return f"{text} is set by the plugin"
+    return None
+
+
+# ── findings ─────────────────────────────────────────────────────────────────────────────────────────
+
+@dataclass(frozen=True, order=True)
+class Finding:
+    path: str
+    kind: str              # locked | required | unclassified
+    text: str = field(compare=False)
+
+    @property
+    def unlockable(self) -> bool:
+        return self.kind == UNCLASSIFIED
+
+
+def _shown(value: Any) -> str:
+    """A value in a finding: short scalars and lists of names as they are; anything else only by its kind (a
+    provider entry can hold a key)."""
+    if isinstance(value, list) and all(isinstance(v, (str, int, bool)) for v in value) and len(str(value)) <= 120:
+        return "[" + ", ".join(map(str, value)) + "]"
+    if isinstance(value, (bool, int, float)) or value is None:
+        return repr(value)
+    if isinstance(value, str):
+        return repr(value) if len(value) <= 120 else repr(value[:117] + "...")
+    return f"a {type(value).__name__}"
+
+
+def _unlocked(path: Path_, entries: list[Path_]) -> bool:
+    return any(path[:len(e)] == e for e in entries)
+
+
+def _same(value: Any, wanted: Any, as_set: bool) -> bool:
+    if as_set:
+        return isinstance(value, list) and sorted(str(v) for v in value) == sorted(str(v) for v in wanted) \
+            and len(set(map(str, value))) == len(value)
+    if isinstance(wanted, bool) or isinstance(value, bool):
+        return value is wanted
+    return value == wanted
+
+
+def findings(config: Mapping[str, Any], *, context: Context = Context(),
+             unlocked: Iterable[str] = ()) -> list[Finding]:
+    """Every way ``config`` (plain data) is not a member profile's configuration, sorted by path.
+
+    ``unlocked``: the operator's additional paths (``member_profile_keys``); each lets the paths at and below it
+    that are not classified through, never a locked or required one, nor a value a rule refuses."""
+    rules = rules_for(context.platforms)
+    entries = [split(e) for e in unlocked if unlock_problem(e, platforms=context.platforms) is None]
+    out: list[Finding] = []
+    seen_required: set[Path_] = set()
+
+    def visit(path: Path_, value: Any) -> None:
+        if path in REQUIRED_VALUES:
+            seen_required.add(path)
+            spec = REQUIRED_VALUES[path]
+            wanted = context.workspace if spec.value is WORKSPACE else spec.value
+            if wanted is None or not _same(value, wanted, spec.as_set):
+                out.append(Finding(dotted(path), REQUIRED,
+                                   f"{dotted(path)} is {_shown(value)}, not {_shown(wanted)}: {spec.why}"))
+            return
+        if isinstance(value, dict) and value:
+            for key, item in value.items():
+                visit(path + (str(key),), item)
+            return
+        rule = rules.best(path)
+        if rule is None:
+            if empty(value) or _unlocked(path, entries):
+                return
+            out.append(Finding(dotted(path), UNCLASSIFIED,
+                               f"{dotted(path)} is not on the list of settings a member profile may carry"))
+            return
+        if rule.cls == LOCKED:
+            if not rule.ok(value):
+                out.append(Finding(dotted(path), LOCKED, f"{dotted(path)} is set: {rule.why}"))
+            return
+        if rule.refuse is not None and not empty(value):
+            why = rule.refuse(path, value, context)
+            if why:
+                text = f"{dotted(path)} {why}" if why.startswith(("is ", "has ", "names ")) \
+                    else f"{dotted(path)} is {_shown(value)}: {why}"
+                out.append(Finding(dotted(path), LOCKED, text))
+
+    if not isinstance(config, Mapping):
+        return [Finding("", REQUIRED, "the configuration is not a mapping")]
+    for key, item in config.items():
+        visit((str(key),), item)
+    for path, spec in REQUIRED_VALUES.items():
+        if path not in seen_required:
+            wanted = context.workspace if spec.value is WORKSPACE else spec.value
+            out.append(Finding(dotted(path), REQUIRED,
+                               f"{dotted(path)} is not set (the plugin sets it to {_shown(wanted)}): {spec.why}"))
+    return sorted(out)
