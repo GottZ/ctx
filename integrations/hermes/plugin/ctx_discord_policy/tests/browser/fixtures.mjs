@@ -20,7 +20,7 @@ export const HOW = 'Activate, finish, pause or deactivate this server, and choos
   'with /policy or on the host with hermes ctx-discord-policy. This page never changes Hermes\' configuration.'
 
 export function meta(extra = {}) {
-  return { plugin_version: '4.0.0', api: 2, profile: 'default', mode: 'snapshot',
+  return { plugin_version: '4.1.0', api: 2, profile: 'default', mode: 'snapshot',
     features: { guidance_ops: true, member_search: true,
       rpc_methods: ['directory.guilds', 'directory.guild', 'members.search', 'users.resolve'],
       rpc_prefix: 'plugin.ctx_discord_policy.' },

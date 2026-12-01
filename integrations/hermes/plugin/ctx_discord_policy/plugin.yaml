@@ -1,6 +1,6 @@
 manifest_version: 2
 name: ctx_discord_policy
-version: 4.0.0
+version: 4.1.0
 description: "Let the members of your Discord servers talk to your Hermes bot in a restricted Hermes profile, while your own messages keep running in yours. The plugin sets this up in Hermes' own configuration, in the routing pattern Hermes documents: a route for your user id into your profile, a catch-all route into a restricted profile with no tools but the plugin's own, a member role per server in Discord's allowlist, your ids as the only admins of commands, and approval and question cards that only the person who started the turn and the admins may answer (approvals.approvers: [], which holds for every platform of your profiles). It writes that configuration only when you act, in /policy or with hermes ctx-discord-policy, and the protection holds without the plugin. While loaded, the plugin adds each server's guidance, name and language and quoted linked messages to the turns, gives members a tool for the channel's recent messages, drops messages Hermes would route anywhere but a checked member profile, and keeps paths and pings out of members' answers. Needs Hermes with multi-profile routing; works without ctx."
 author: Jan-Stefan Janetzky
 license: MPL-2.0
