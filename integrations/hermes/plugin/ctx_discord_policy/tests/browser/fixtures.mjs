@@ -73,7 +73,7 @@ export function readonlySchema() {
     { path: 'profiles.members', label: 'Members’ profile', kind: 'profile', help: 'The restricted profile members talk to.' },
     { path: 'profiles.operators', label: 'Operators’ profile', kind: 'profile', help: 'The profile operators talk to.' },
     { path: 'conversation.ambient_channels', label: 'Conversation channels', kind: 'channel_list', help: '' },
-    { path: 'conversation.excluded_channels', label: 'Never respond in', kind: 'channel_list', help: '' },
+    { path: 'conversation.excluded_channels', label: 'Excluded channels', kind: 'channel_list', help: '' },
     { path: 'identity.wake_names', label: 'Names that wake it', kind: 'text_list', help: '' }
   ]
 }

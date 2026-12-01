@@ -1777,7 +1777,7 @@ function createPolicyUI(deps) {
     { path: 'profiles.members', label: 'Members’ profile', kind: 'profile' },
     { path: 'profiles.operators', label: 'Operators’ profile', kind: 'profile' },
     { path: 'conversation.ambient_channels', label: 'Conversation channels', kind: 'channel_list' },
-    { path: 'conversation.excluded_channels', label: 'Never respond in', kind: 'channel_list' },
+    { path: 'conversation.excluded_channels', label: 'Excluded channels', kind: 'channel_list' },
     { path: 'identity.wake_names', label: 'Names that wake it', kind: 'text_list' }
   ]
   const READONLY_NOTE = 'Set by an operator in Discord (/policy) or on the host (hermes ctx-discord-policy): these change ' +

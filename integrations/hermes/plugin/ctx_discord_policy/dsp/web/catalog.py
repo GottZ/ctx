@@ -66,7 +66,7 @@ READONLY: tuple[dict[str, Any], ...] = (
      "help": "Where the operators' turns in this server run. Empty: the default profile."},
     {"path": "conversation.ambient_channels", "label": "Conversation channels", "kind": "channel_list",
      "help": "Channels where the bot answers without being addressed."},
-    {"path": "conversation.excluded_channels", "label": "Never respond in", "kind": "channel_list",
+    {"path": "conversation.excluded_channels", "label": "Excluded channels", "kind": "channel_list",
      "help": "Channels the bot never answers in."},
     {"path": "identity.wake_names", "label": "Names that wake it", "kind": "text_list",
      "help": "Messages that start with one of these names address the bot (where Hermes supports it)."},
@@ -94,9 +94,15 @@ FIELDS: dict[str, dict[str, Any]] = {
     "lanes.channel_history.max_limit": {"label": "Messages at most", "kind": "int", "min": 1, "max": 100,
                                         "help": "Upper bound for one history read (1–100)."},
     "lanes.permalink_hydration": {"label": "Follow message links", "kind": "bool",
-                                  "help": "Links to messages of this server are shown to the model."},
-    "operator_lane.channel_hydration": {"label": "Read the channel around the operator's message", "kind": "bool",
-                                        "help": "Operator turns see the recent conversation of the channel."},
+                                  "help": "Members' turns get linked messages of this server, the recent messages of "
+                                          "up to two mentioned channels and an earlier media message pointed at "
+                                          "(^), read with the author's rights and only where everyone who sees "
+                                          "the answer may read it."},
+    "operator_lane.channel_hydration": {"label": "Message links in operator turns", "kind": "bool",
+                                        "help": "Operator turns get linked messages of this server, the recent "
+                                                "messages of up to two mentioned channels and an earlier media "
+                                                "message pointed at (^), read with the operator's rights. That is "
+                                                "other people's text, in a turn that can use every tool."},
     "managers.mode": {"label": "Who may change settings in Discord", "kind": "choice",
                       "choices": [{"value": v, "label": _MANAGER_LABELS[v]} for v in schema.MANAGER_MODES],
                       "help": "Operators always may. This decides who else may use /policy in this server."},

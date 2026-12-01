@@ -42,7 +42,7 @@ test('the panel shows state, member role, profiles, the check and admission with
   assert.match(text($(panel, '#dsp-policy-how')), /in Discord with \/policy or on the host with hermes ctx-discord-policy\. This page never changes Hermes' configuration\./)
   const labels = $$(panel, 'dt').map(text)
   assert.deepEqual(labels, ['State', 'Member role', 'Members’ profile', 'Member-profile check', 'Operators’ profile',
-    'Members let in', 'Conversation channels', 'Never respond in', 'Names that wake it'])
+    'Members let in', 'Conversation channels', 'Excluded channels', 'Names that wake it'])
 })
 
 test('a pending server says what pending means and why its members are not let in yet', async () => {
