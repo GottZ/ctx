@@ -27,13 +27,15 @@ def _covered(path: str) -> bool:
 
 
 def unclassified_defaults(defaults: Mapping[str, Any]) -> list[str]:
-    """The keys of ``defaults`` the allowlist does not classify, sorted."""
+    """The keys of ``defaults`` the allowlist does not classify, sorted. A mixed block given as a mapping is looked
+    at key by key also where a rule covers the block's own path: ``model`` is allowed as a plain name
+    (``model: <name>``, an exact rule), which says nothing about a key Hermes adds below it."""
     missing = []
     for key, value in defaults.items():
-        if _covered(key):
-            continue
         if _mixed(key) and isinstance(value, dict):
             missing += [f"{key}.{sub}" for sub in value if not _covered(f"{key}.{sub}")]
+        elif _covered(key):
+            continue
         elif not (_mixed(key) and value in (None, "", {}, [])):
             missing.append(key)
     return sorted(missing)
@@ -52,8 +54,27 @@ def test_red_a_new_key_is_reported():
     from hermes_cli.config import DEFAULT_CONFIG
 
     widened = {**DEFAULT_CONFIG, "brand_new_feature": {"command": "x"},
-               "agent": {**DEFAULT_CONFIG["agent"], "brand_new_knob": 1}}
-    assert unclassified_defaults(widened) == ["agent.brand_new_knob", "brand_new_feature"]
+               "agent": {**DEFAULT_CONFIG["agent"], "brand_new_knob": 1},
+               # a block whose own path a rule covers (model: <name>), given as a mapping with a key nobody classified
+               "model": {"default": "m", "provider": "p", "brand_new_knob": 1}}
+    assert unclassified_defaults(widened) == ["agent.brand_new_knob", "brand_new_feature", "model.brand_new_knob"]
+
+
+def test_every_block_with_a_rule_on_its_own_path_and_rules_below_it_is_looked_at_key_by_key():
+    """The same class as ``model``: each block the allowlist covers at its own path and has rules below has its
+    keys looked at one by one when Hermes gives it as a mapping (a locked block reports none: its rule covers every
+    key below it)."""
+    from dsp.managed import allowed
+
+    for rule in allowed.RULES:
+        top = rule.pattern[0]
+        if len(rule.pattern) != 1 or not _mixed(top) or top == "*":
+            continue
+        found = unclassified_defaults({top: {"brand_new_knob": 1}})
+        if rule.cls == allowed.LOCKED and not rule.exact:
+            assert found == [], (top, found)
+        else:
+            assert found == [f"{top}.brand_new_knob"], (top, found)
 
 
 def test_every_platform_hermes_names_is_known_to_the_allowlist():
