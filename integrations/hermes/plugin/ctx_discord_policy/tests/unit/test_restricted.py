@@ -245,6 +245,67 @@ def test_create_is_atomic_and_reads_back(world, tmp_path):
         workspace.create(home)                                                # never overwrites
 
 
+def _made_in_between(monkeypatch, make):
+    """Someone makes the working directory after ``create`` saw it missing and before it publishes its own (while
+    it builds the empty repository under a temporary name)."""
+    real = workspace.tempfile.mkdtemp
+
+    def raced(*args, **kwargs):
+        staging = real(*args, **kwargs)
+        make(Path(staging).parent / workspace.NAME)
+        return staging
+
+    monkeypatch.setattr(workspace.tempfile, "mkdtemp", raced)
+
+
+def test_an_empty_folder_made_in_between_is_neither_replaced_nor_claimed(world, tmp_path, monkeypatch):
+    """Red before: ``os.rename`` replaced the empty folder (Unix renames over an empty directory) and ``create``
+    reported it as its own, so the ledger claimed it and a release would take it away."""
+    home = tmp_path / "h"
+    home.mkdir()
+    folder = home / workspace.DIRNAME / workspace.NAME
+    seen = {}
+
+    def make(path):
+        path.mkdir()
+        seen["inode"] = path.stat().st_ino
+
+    _made_in_between(monkeypatch, make)
+    created = []
+    with pytest.raises(OSError, match="lacks its empty git repository"):
+        workspace.create(home, created)
+    assert created == [str(home / workspace.DIRNAME)]                         # the folder in between is not claimed
+    assert folder.stat().st_ino == seen["inode"] and os.listdir(folder) == []  # left as it was made
+    assert sorted(os.listdir(home / workspace.DIRNAME)) == [workspace.NAME]   # no staging folder left
+
+
+def test_a_working_directory_made_in_between_is_taken_as_it_is_without_a_claim(world, tmp_path, monkeypatch):
+    """Someone makes the plugin's empty working directory in between: ``create`` takes it, claims nothing of it and
+    leaves no staging folder (red before: renaming the staged folder onto it failed, as it is not empty)."""
+    home = tmp_path / "h"
+    home.mkdir()
+    other = tmp_path / "other"
+    other.mkdir()
+    workspace.create(other)
+    _made_in_between(monkeypatch, lambda path: os.rename(other / workspace.DIRNAME / workspace.NAME, path))
+    assert workspace.create(home) == [str(home / workspace.DIRNAME)]
+    assert workspace.inspect(home) == (workspace.OK, None)
+    assert sorted(os.listdir(home / workspace.DIRNAME)) == [workspace.NAME]
+
+
+def test_an_apply_reports_a_folder_made_in_between_and_its_ledger_does_not_claim_it(world, monkeypatch):
+    world.make_profile("fresh", {"model": {"default": "m"}})
+    before = world.text("fresh")
+    _made_in_between(monkeypatch, lambda path: path.mkdir())
+    report = apply(desired("fresh"), root=world.root, now=world.now)
+    assert any("fresh" in p and "cannot be created" in p and "lacks its empty git repository" in p
+               for p in report.problems), report.problems
+    assert report.admitted == [] and world.text("fresh") == before
+    led = ledger_mod.load(hermes_api.plugin_data_dir(world.root))
+    claimed = led["files"]["fresh"]["workspace"]["created"]
+    assert claimed == [str(world.home("fresh") / workspace.DIRNAME)], claimed
+
+
 def test_remove_takes_back_only_what_is_unchanged(world, tmp_path):
     home = tmp_path / "h"
     home.mkdir()

@@ -14,9 +14,9 @@ the same way. The empty repository is that root, so a repository the Hermes home
 checkout, a versioned ``~/.hermes``) stays out of members' turns: ``@diff`` shows nothing, ``@git:`` finds no
 commit, no parent folder's context file is read.
 
-:func:`inspect` says whether the folder is exactly that; :func:`create` makes it (atomically: built under a
-temporary name, then renamed into place) and reads it back; :func:`remove` takes away what :func:`create` made,
-while it is still exactly that.
+:func:`inspect` says whether the folder is exactly that; :func:`create` makes it (the folder claimed by ``mkdir``,
+which never takes over one that is there, then its repository, built under a temporary name, renamed into it) and
+reads it back; :func:`remove` takes away what :func:`create` made, while it is still exactly that.
 """
 
 from __future__ import annotations
@@ -109,7 +109,8 @@ def create(home: os.PathLike | str, created: Optional[list[str]] = None) -> list
     """Create the workspace (and ``ctx_discord_policy/`` when missing); returns the folders created, outermost
     first, nothing when the workspace is there already. Raises ``OSError`` when it cannot, or when what is there
     afterwards is not the workspace. ``created``: a list each folder is added to as it is made, so a caller knows
-    what an attempt that fails has made."""
+    what an attempt that fails has made. A folder someone else makes in between is never replaced or listed: it is
+    taken as it is when it is the workspace, and left in place (``OSError``) when it is not."""
     home = Path(home)
     parent = home / DIRNAME
     created = [] if created is None else created
@@ -130,12 +131,19 @@ def create(home: os.PathLike | str, created: Optional[list[str]] = None) -> list
             (git / "objects").mkdir(mode=0o700)
             (git / "refs").mkdir(mode=0o700)
             (git / "HEAD").write_text(HEAD, encoding="utf-8")
-            os.chmod(staging, 0o700)
-            os.rename(staging, folder)
+            # Publish without replacing: os.rename would take over an empty folder made since the check (Unix renames
+            # a directory over an empty one). mkdir claims the folder or fails because something is there; the
+            # repository then moves into the plugin's own folder in one rename.
+            try:
+                os.mkdir(folder, 0o700)
+            except FileExistsError:
+                pass                      # made by someone else in between: inspected below, never claimed
+            else:
+                created.append(str(folder))
+                os.rename(git, folder / ".git")
         finally:
             if staging.exists():
                 shutil.rmtree(staging, ignore_errors=True)
-        created.append(str(folder))
     state, problem = inspect(home)
     if state != OK:
         raise OSError(problem or f"{folder} could not be created")
