@@ -28,6 +28,7 @@ EXPECTED = {
     "general_profile": {O},
     "config.apply": {O},
     "identity": {O, M},
+    "wake_names": {O},                  # 4.0: written into Hermes' discord.mention_patterns where Hermes has them
     "guidance": {O, M},
     "public_lanes": {O},
     "operator_lane": {O},
@@ -38,7 +39,7 @@ EXPECTED = {
     "status.summary": {O, M},
 }
 CONFIG = {"guild.activate", "guild.pause", "guild.unbind", "channels", "member_role", "profile", "general_profile",
-          "config.apply"}
+          "config.apply", "wake_names"}
 
 
 @pytest.fixture
@@ -89,7 +90,8 @@ def test_every_setting_that_changes_hermes_configuration_is_operator_only(perms)
 def test_config_paths_are_the_ones_hermes_configuration_carries(perms):
     paths = {f for key in CONFIG for f in perms.SETTINGS[key].fields}
     assert paths == {"conversation.ambient_channels", "conversation.excluded_channels", "admission.member_role",
-                     "profiles.members", "profiles.operators", "profiles.set_by", "profiles.set_at"}
+                     "profiles.members", "profiles.operators", "profiles.set_by", "profiles.set_at",
+                     "identity.wake_names"}
 
 
 def test_every_schema_field_belongs_to_exactly_one_setting(perms, anchor):
@@ -189,6 +191,16 @@ def test_manager_refusals_point_to_the_operator(perms):
         assert "Hermes'" in refusal and "configuration" in refusal
     assert "Hermes configuration" in perms.refusal(manager, "operators")
     assert "activate the policy directly" in perms.refusal(actor(perms, "operator"), "guild.request")
+
+
+def test_wake_names_reach_hermes_configuration_so_only_operators_set_them(perms):
+    """Wake names become Hermes' ``discord.mention_patterns`` at the next apply (where Hermes has the key): a
+    server manager may not set them, through the identity form or otherwise."""
+    manager = actor(perms, "manager")
+    with pytest.raises(perms.Refused):
+        perms.check_write(manager, "identity", ["identity.wake_names"])
+    assert perms.owners_of("identity.wake_names") == ["wake_names"]
+    assert not perms.may(manager, "wake_names") and perms.may(actor(perms, "operator"), "wake_names")
 
 
 def test_check_write_refuses_paths_outside_the_setting(perms):

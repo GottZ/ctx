@@ -121,7 +121,11 @@ async def test_members_cannot_change_manager_settings(ui, action, arg):
 
 
 async def test_identity_form_saves_the_policy_file_only(ui):
+    """A server manager sets the bot's name and reply language (policy file only). Wake words become Hermes'
+    mention patterns, so they are not in the manager's form, and a forged click on the operator's control is
+    refused."""
     ui.activate_directly()
+    ui.ops.update_fields(ui.store, BOT, GUILD, {"identity.wake_names": ["lamp"]}, by="cli")
     h = await harness(ui)
     try:
         page = await open_panel(h, "identity", user=ADMIN_USER_ID, perms=MANAGE)
@@ -129,25 +133,49 @@ async def test_identity_form_saves_the_policy_file_only(ui):
         assert labels(page) == ["Edit…", "Reset to defaults", "Back"]
         opened = await click(h, page, custom_id(page, "id_edit"), user=ADMIN_USER_ID, perms=MANAGE)
         assert kinds(opened) == [9] and len(opened[0].data["title"]) <= 45
-        assert [row["component"]["custom_id"] for row in opened[0].data["components"]] == [
-            "bot_name", "wake_names", "language"]
+        assert [row["component"]["custom_id"] for row in opened[0].data["components"]] == ["bot_name", "language"]
         configs = ui.snapshot()[1:]
-        values = {"bot_name": "Nova", "wake_names": "nova, nov, nova", "language": "German"}
+        values = {"bot_name": "Nova", "language": "German"}
         saved = await h.replay(modal_submit(opened[0], values, page=page, user=ADMIN_USER_ID, perms=MANAGE))
         assert kinds(saved) == [7]
         guild = ui.guild()
-        assert guild["identity"] == {"bot_name": "Nova", "wake_names": ["nova", "nov"]}
+        assert guild["identity"] == {"bot_name": "Nova", "wake_names": ["lamp"]}
         assert guild["conversation"]["language"] == "German"
         assert ui.snapshot()[1:] == configs                                   # Hermes' configuration untouched
 
-        opened = await click(h, panel(saved), custom_id(panel(saved), "id_edit"), user=ADMIN_USER_ID, perms=MANAGE)
         before = ui.raw()
-        too_many = await h.replay(modal_submit(opened[0], dict(values, wake_names="a,b,c,d,e,f"), page=panel(saved),
-                                               user=ADMIN_USER_ID, perms=MANAGE))
-        assert "at most 5" in text(too_many) and ui.raw() == before
+        cid = ui.items.encode(GUILD, "id_wake", "", ui.guild()["rev"])
+        forged_wake = await click(h, forged(cid), cid, user=ADMIN_USER_ID, perms=MANAGE)
+        assert "Only the bot's operator" in text(forged_wake) and ui.raw() == before
         reset = await click(h, panel(saved), custom_id(panel(saved), "id_reset"), user=ADMIN_USER_ID, perms=MANAGE)
-        assert ui.guild()["identity"] == {"bot_name": "", "wake_names": []}
-        assert_all_ephemeral(saved + too_many + reset)
+        assert ui.guild()["identity"] == {"bot_name": "", "wake_names": ["lamp"]}   # the operator's words stay
+        assert_all_ephemeral(saved + forged_wake + reset)
+    finally:
+        await h.close()
+
+
+async def test_wake_words_are_an_operators_action_through_dsp_manage(ui):
+    ui.activate_directly()
+    h = await harness(ui)
+    try:
+        page = await open_panel(h, "identity")
+        assert labels(page) == ["Edit…", "Wake words…", "Reset to defaults", "Back"]
+        opened = await click(h, page, custom_id(page, "id_wake"), user=OP_ID, perms=PLAIN)
+        assert kinds(opened) == [9] and len(opened[0].data["title"]) <= 45
+        assert [row["component"]["custom_id"] for row in opened[0].data["components"]] == ["wake_names"]
+        saved = await h.replay(modal_submit(opened[0], {"wake_names": "nova, nov, nova"}, page=page, user=OP_ID,
+                                            perms=PLAIN))
+        assert kinds(saved) == [7] and description(panel(saved)).startswith("✅ Wake words saved.")
+        assert ui.guild()["identity"]["wake_names"] == ["nova", "nov"]
+
+        opened = await click(h, panel(saved), custom_id(panel(saved), "id_wake"), user=OP_ID, perms=PLAIN)
+        before = ui.raw()
+        too_many = await h.replay(modal_submit(opened[0], {"wake_names": "a,b,c,d,e,f"}, page=panel(saved),
+                                               user=OP_ID, perms=PLAIN))
+        assert kinds(too_many) == [7] and "Nothing was changed" in description(panel(too_many))
+        assert "at most 5" in description(panel(too_many)) and ui.raw() == before
+        assert_all_ephemeral(saved + too_many)
+        assert h.task_errors == []
     finally:
         await h.close()
 
@@ -160,7 +188,7 @@ async def test_wake_word_note_follows_hermes(ui):
 
         ui.binding.hermes_caps = dataclasses.replace(ui.binding.hermes_caps, mention_patterns=True)
         page = await open_panel(h, "identity", user=ADMIN_USER_ID, perms=MANAGE)
-        assert "written into its configuration the next time an operator applies it" in field(page, "Wake words")
+        assert "written into its configuration when an operator sets them" in field(page, "Wake words")
     finally:
         await h.close()
 

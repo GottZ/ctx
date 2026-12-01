@@ -261,6 +261,16 @@ def set_channels(bot_id: str, guild_id: str, *, by: str, conversation: Any = ops
     return reconcile(bot_id, root=root)
 
 
+def set_wake_names(bot_id: str, guild_id: str, names: Any, *, by: str, root: Optional[Path] = None,
+                   expected_rev: Optional[int] = None, via: str = "cli") -> Report:
+    """The words that wake the bot in this server: Hermes' ``discord.mention_patterns`` where Hermes has the key,
+    so an operator's action like the channels."""
+    with ops.origin(via):
+        ops.update_fields(store(root), bot_id, guild_id, {"identity.wake_names": list(names or ())}, by=by,
+                          expected_rev=expected_rev)
+    return reconcile(bot_id, root=root)
+
+
 def set_member_role(bot_id: str, guild_id: str, role_id: Optional[str], *, by: str,
                     root: Optional[Path] = None, expected_rev: Optional[int] = None, via: str = "cli") -> Report:
     with ops.origin(via):

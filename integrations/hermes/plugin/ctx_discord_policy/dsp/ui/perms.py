@@ -71,9 +71,10 @@ TABLE: tuple = (
     Setting("general_profile", "the bot's general member profile", _O, config=True,
             note="Everyone the bot admits who is no operator and has no server route runs there."),
     Setting("config.apply", "writing Hermes' configuration", _O, config=True, note=CONFIG_NOTE),
+    Setting("wake_names", "the words that wake the bot here", _O, ("identity.wake_names",), config=True,
+            note="They are written into Hermes' Discord configuration (its mention patterns)."),
     # Settings of the policy file only (server managers and operators).
-    Setting("identity", "the bot's name, wake words and reply language", _OM,
-            ("identity.bot_name", "identity.wake_names", "conversation.language")),
+    Setting("identity", "the bot's name and reply language", _OM, ("identity.bot_name", "conversation.language")),
     Setting("guidance", "server guidance", _OM, ("prompts.guild", "prompts.history")),
     # Settings of the policy file only (operators).
     Setting("public_lanes", "what members' turns may read in this server", _O,

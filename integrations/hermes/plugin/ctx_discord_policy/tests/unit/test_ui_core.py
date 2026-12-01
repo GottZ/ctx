@@ -196,7 +196,9 @@ def test_ui_package_imports_without_discord_and_hermes(anchor, monkeypatch):
         assert callable(act.setting) or act.setting in perms.SETTINGS
     for act in panels.MODAL_ACTIONS.values():
         assert act.setting in perms.SETTINGS
-        assert act.setting not in perms.CONFIG_SETTINGS                       # forms never change Hermes' config
+        # Forms do not change Hermes' configuration, with one exception: wake words are free text that becomes
+        # Hermes' mention patterns, so their form is the operators' and writes through dsp.manage (config_write).
+        assert act.setting not in perms.CONFIG_SETTINGS or (act.name, act.setting) == ("m_id_wake", "wake_names")
     removed = {"prog_edit", "prog_set", "wl_channel", "wl_final", "wl_archive", "ln_skills", "ln_knowledge",
                "id_emoji", "id_emoji_std", "id_emoji_off", "id_page", "prof_apply", "prof_adopt", "md_set",
                "activate_ok", "unbind", "unbind_ok", "purge_ok"}
