@@ -288,7 +288,7 @@ afterwards. For the settings page, turn on the plugin's desktop half in Hermes D
 | See what `apply` would change | `/policy` → Status (entries that differ) | `hermes ctx-discord-policy plan` |
 | Bring Hermes' configuration to the plugin's state (after a hand edit, a changed operator list, a failed write) | `/policy` → Status → Apply configuration | `hermes ctx-discord-policy apply` |
 | Check a profile for members | `/policy` → Profiles (only profiles that pass once prepared are offered; the others are listed with their first finding) | `hermes ctx-discord-policy check-profile <profile>` |
-| Allow a setting the plugin's list does not classify in member profiles | the settings page → Operators → Member profiles | `hermes config set plugins.entries.ctx_discord_policy.settings.member_profile_keys "cron, env:<NAME>"` |
+| Allow a setting the plugin's list does not classify in member profiles | the settings page → Operators → Member profiles | `hermes config set plugins.entries.ctx_discord_policy.settings.member_profile_keys "cron, env:MY_PROVIDER_REGION"` |
 | Change a server's member role | `/policy` → Member role | `hermes ctx-discord-policy role <server id> everyone` |
 | Run a server's members or your own turns there in another profile | `/policy` → Profiles, or the settings page → the server → Choose profiles (then Apply configuration) | `hermes ctx-discord-policy profiles <server id> --members <profile> --operators <profile>` |
 | The member profile of the catch-all route | `/policy` → Profiles → General member profile…, or the settings page (then Apply configuration) | `hermes ctx-discord-policy general-profile <profile>` |
