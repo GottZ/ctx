@@ -286,7 +286,11 @@ def apply(desired: Desired, *, root: Optional[Path] = None, dry_run: bool = Fals
                                                "that use it are not let in and no new route leads there")
                         checks[profile] = ProfileCheck(profile, (why,))
                         continue
-                    entry["workspace"] = copy.deepcopy(ledger_mod.file_entry(work, profile)["workspace"])
+                    owned = ledger_mod.file_entry(work, profile).get("workspace")
+                    if owned:
+                        entry["workspace"] = copy.deepcopy(owned)
+                    else:
+                        entry.pop("workspace", None)
                 changes.append(Change(profile, "workspace", "mkdir", after=workspace.path(home)))
             work["files"][profile] = entry
             if is_member:
@@ -631,19 +635,36 @@ def _claim_workspace(entry: dict, home: Path) -> None:
 
 
 def _create_workspace(data_dir: Path, led: dict, work: dict, profile: str, home: Path) -> Optional[str]:
-    """Create the working directory of member profile ``profile`` now, claimed first in the ledger on disk (``led``,
-    what it held before this run, and ``work`` carry the claim): a crash leaves a claim the next run or ``release``
-    checks, never a folder the plugin would not know as its own. Returns why it cannot be created, or None."""
+    """Create the working directory of member profile ``profile`` now. Claimed first in the ledger on disk (a crash
+    leaves a claim the next run or ``release`` checks, never a folder the plugin would not know as its own), then
+    owned as what the ledger claimed before (``led``) and what this attempt made, also when it fails: a folder made by
+    someone else in between is not claimed, so ``release`` never takes it away. ``led`` and ``work`` carry the
+    ownership on. Returns why it cannot be created, or None."""
+    prior = set((ledger_mod.file_entry(led, profile).get("workspace") or {}).get("created") or ())
+    claim = ledger_mod.clone(led)
+    _claim_workspace(ledger_mod.file_entry(claim, profile), home)
+    _save_pruned(data_dir, claim)
+    made: list[str] = []
+    why = None
+    try:
+        workspace.create(home, made)
+    except OSError as exc:
+        why = f"its working directory cannot be created: {exc}"
+    owned = sorted(prior | set(made))
     for ledger in (led, work):
-        _claim_workspace(ledger_mod.file_entry(ledger, profile), home)
-    saved = ledger_mod.clone(led)
+        entry = ledger_mod.file_entry(ledger, profile)
+        if owned:
+            entry["workspace"] = {"path": workspace.path(home), "created": owned}
+        else:
+            entry.pop("workspace", None)
+    _save_pruned(data_dir, led)
+    return why
+
+
+def _save_pruned(data_dir: Path, ledger: dict) -> None:
+    saved = ledger_mod.clone(ledger)
     ledger_mod.prune(saved)
     ledger_mod.save(data_dir, saved)
-    try:
-        workspace.create(home)
-    except OSError as exc:
-        return f"its working directory cannot be created: {exc}"
-    return None
 
 
 def _entry_of(wish: FileWish, name: str) -> dict:

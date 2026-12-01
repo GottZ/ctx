@@ -93,12 +93,14 @@ def inspect(home: os.PathLike | str) -> tuple[str, Optional[str]]:
     return OK, None
 
 
-def create(home: os.PathLike | str) -> list[str]:
+def create(home: os.PathLike | str, created: Optional[list[str]] = None) -> list[str]:
     """Create the workspace (and ``ctx_discord_policy/`` when missing); returns the folders created, outermost
-    first. Raises ``OSError`` when it cannot, or when what is there afterwards is not the workspace."""
+    first, nothing when the workspace is there already. Raises ``OSError`` when it cannot, or when what is there
+    afterwards is not the workspace. ``created``: a list each folder is added to as it is made, so a caller knows
+    what an attempt that fails has made."""
     home = Path(home)
     parent = home / DIRNAME
-    created: list[str] = []
+    created = [] if created is None else created
     state, problem = inspect(home)
     if state == OK:
         return created

@@ -403,9 +403,9 @@ def test_apply_creates_the_working_directory_before_the_file_that_names_it(world
     real_create = workspace.create
     real_write = hermes_api.write_config_raw
 
-    def create(home):
+    def create(home, *args):
         order.append(("mkdir", os.path.basename(home)))
-        return real_create(home)
+        return real_create(home, *args)
 
     def write(home, doc):
         order.append(("write", os.path.basename(home) if str(home) != str(world.root) else "default"))
@@ -482,11 +482,57 @@ def test_a_working_directory_that_cannot_be_created_leaves_the_profile_unprepare
     routes = world.read("default").get("profile_routes") or []
     assert not [r for r in routes if r.get("profile") == "fresh"]      # no route leads there
     led = ledger_mod.load(hermes_api.plugin_data_dir(world.root))
-    assert led["files"]["fresh"]["workspace"]["created"]               # claimed before the attempt
+    assert "workspace" not in led.get("files", {}).get("fresh", {})   # the attempt made nothing: nothing claimed
     monkeypatch.undo()
     world.install(monkeypatch, hermes_api)
     apply(desired("fresh"), root=world.root, now=world.now)
     assert workspace.inspect(world.home("fresh"))[0] == workspace.OK
+
+
+def _release(world) -> None:
+    apply(Desired(operators=(OP,), general_profile=None, caps=Capabilities()), root=world.root, now=world.now)
+    world.restart()
+    release_profiles(root=world.root, now=world.now)
+
+
+def test_a_working_directory_someone_else_made_in_between_is_not_claimed_and_release_keeps_it(world, monkeypatch):
+    """Someone makes the working directory after the run saw it missing and before it creates it: ``create`` makes
+    nothing, so the ledger claims nothing, and a later release leaves the folder (red before: the folders missing
+    when the run looked were claimed, and release took away one the plugin had not made)."""
+    world.make_profile("fresh", {"model": {"default": "m"}})
+    real_create = workspace.create
+
+    def raced(home, *args):
+        real_create(home)                                                  # the operator, in between
+        return real_create(home, *args)
+
+    monkeypatch.setattr(workspace, "create", raced)
+    apply(desired("fresh"), root=world.root, now=world.now)
+    led = ledger_mod.load(hermes_api.plugin_data_dir(world.root))
+    assert "workspace" not in led["files"]["fresh"], led["files"]["fresh"]
+    monkeypatch.setattr(workspace, "create", real_create)
+    _release(world)
+    assert workspace.inspect(world.home("fresh"))[0] == workspace.OK
+
+
+def test_a_failed_attempt_claims_what_it_made_and_release_takes_back_only_that(world, monkeypatch):
+    """The attempt makes ``ctx_discord_policy/`` and fails on the workspace inside: the ledger claims that folder (and
+    only it), and release takes it back (red before: both folders were claimed)."""
+    world.make_profile("fresh", {"model": {"default": "m"}})
+
+    def no_space(*args, **kwargs):
+        raise OSError("no space left on device")
+
+    monkeypatch.setattr(workspace.tempfile, "mkdtemp", no_space)
+    report = apply(desired("fresh"), root=world.root, now=world.now)
+    assert any("cannot be created" in p for p in report.problems), report.problems
+    parent = world.home("fresh") / workspace.DIRNAME
+    led = ledger_mod.load(hermes_api.plugin_data_dir(world.root))
+    assert led["files"]["fresh"]["workspace"]["created"] == [str(parent)]
+    monkeypatch.undo()
+    world.install(monkeypatch, hermes_api)
+    _release(world)
+    assert not parent.exists()
 
 
 @pytest.mark.parametrize("state", ["paused", "unbound"])
