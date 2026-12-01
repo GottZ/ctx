@@ -67,6 +67,9 @@ class Report:
     # servers whose admission Hermes' configuration may hold now: before a dry run (the ledger), after a run
     let_in: list[str] = field(default_factory=list)
     pending: dict[str, str] = field(default_factory=dict)  # server -> why its members are not let in yet
+    # servers the plugin does not let in whose member role Hermes' Discord allowlist holds all the same (an entry
+    # the plugin did not write, or DISCORD_ALLOWED_ROLES): server -> those roles. From the file, not the ledger.
+    allowlisted: dict[str, list[str]] = field(default_factory=dict)
     written: list[str] = field(default_factory=list)       # profiles whose config.yaml was written
     restart_needed: bool = False
     dry_run: bool = False
@@ -129,6 +132,32 @@ def env_problems(env: dict[str, str], caps: Any) -> tuple[list[str], list[str]]:
     return problems, notes
 
 
+ROLES_KEY = "discord.allowed_roles"
+
+
+def allowlist_roles(doc: Any) -> set[str]:
+    """Every entry of ``discord.allowed_roles`` in ``doc``, in each place Hermes reads it from."""
+    out: set[str] = set()
+    for path in docpath.discord_places(doc, ROLES_KEY[len(docpath.DISCORD_PREFIX):]):
+        out |= set(docpath.read_list(docpath.get(doc, path)[1])[0])
+    return out
+
+
+def owned_roles(led: dict) -> set[str]:
+    """The member roles the ledger says the plugin added to the default profile's allowlist."""
+    record = (((led.get("files") or {}).get("default") or {}).get("lists") or {}).get(ROLES_KEY) or {}
+    return set(record.get("added") or ())
+
+
+def _outside_roles(default_doc: Any, led: dict, env: dict[str, str]) -> dict[str, str]:
+    """Roles in Hermes' Discord allowlist the plugin cannot take out -> where they are: entries of the file it did
+    not write, and ``DISCORD_ALLOWED_ROLES``."""
+    out = {role: "discord.allowed_roles" for role in allowlist_roles(default_doc) - owned_roles(led)}
+    for role in docpath.read_list(env.get("DISCORD_ALLOWED_ROLES"))[0]:
+        out.setdefault(role, "DISCORD_ALLOWED_ROLES in the environment")
+    return out
+
+
 def _foreign_route_problems(doc: Any, guild_id: str, checks: dict[str, ProfileCheck],
                             check: Callable[[str], ProfileCheck], operators: set[str]) -> list[str]:
     """Foreign Discord routes of the default bot that could take a member of ``guild_id`` somewhere other
@@ -188,6 +217,11 @@ def apply(desired: Desired, *, root: Optional[Path] = None, dry_run: bool = Fals
         work = ledger_mod.clone(led)
         planned: list[tuple[str, Any, FileWish, list[Change]]] = []
 
+        start = start if start is not None else gateway_start(root)
+        default_doc = hermes_api.read_config_raw(root)
+        env = environment(root, start)
+        outside = _outside_roles(default_doc, led, env)
+
         # 1. member and operator profiles, prepared in memory; members' profiles checked as prepared. A profile
         # that cannot be prepared (unreadable, or a value the plugin cannot write around) is not written; the
         # servers that use it are not let in and no new route leads there, but the run goes on, so the default
@@ -238,9 +272,7 @@ def apply(desired: Desired, *, root: Optional[Path] = None, dry_run: bool = Fals
             return checks[name]
 
         # 2. admission: which servers' members may be let in now
-        start = start if start is not None else gateway_start(root)
-        default_doc = hermes_api.read_config_raw(root)
-        env_blocks, env_notes = env_problems(environment(root, start), desired.caps)
+        env_blocks, env_notes = env_problems(env, desired.caps)
         report.notes += env_notes
         for name in ("group_user_allowed_commands", "user_allowed_commands"):
             for path in docpath.discord_places(default_doc, name):
@@ -279,6 +311,12 @@ def apply(desired: Desired, *, root: Optional[Path] = None, dry_run: bool = Fals
             why += _foreign_route_problems(default_doc, server.guild_id, checks, check_of, set(desired.operators))
             if not server.member_roles:
                 why.append("no member role chosen")
+            for role in server.member_roles:
+                if outside.get(role) == "discord.allowed_roles":
+                    # Members would be let in by that entry, not by the plugin's: pausing could not take them out.
+                    why.append(f"role {role} is already in discord.allowed_roles and was not written by the plugin: "
+                               "its members are let in by that entry, and pausing could not take them out; remove "
+                               "it there, then finish")
             if not why and server.guild_id not in previously_admitted:
                 name = members_route_name(server.guild_id)
                 record = route_times.get(name) or {}
@@ -335,6 +373,7 @@ def apply(desired: Desired, *, root: Optional[Path] = None, dry_run: bool = Fals
             planned.append(("default", default_doc, default, changes))
             report.changes += changes
         report.admitted = sorted(admitted)
+        _name_allowlisted(report, desired, outside, admitted)
         report.restart_needed = any(c.key in RESTART_KEYS for c in report.changes)
         if dry_run:
             return report
@@ -382,6 +421,22 @@ def apply(desired: Desired, *, root: Optional[Path] = None, dry_run: bool = Fals
         ledger_mod.save(data_dir, work)
         report.let_in = sorted(admitted)
     return report
+
+
+def _name_allowlisted(report: Report, desired: Desired, outside: dict[str, str], admitted: set[str]) -> None:
+    """Fill ``report.allowlisted`` and say, for a server the policy does not let in, that Hermes does."""
+    for server in desired.servers:
+        if server.guild_id in admitted:
+            continue
+        hit = sorted(r for r in server.member_roles if r in outside)
+        if not hit:
+            continue
+        report.allowlisted[server.guild_id] = hit
+        if server.state != "active":     # an active server's pending reason says it already
+            where = "; ".join(f"{r} in {outside[r]}" for r in hit)
+            report.problems.append(f"server {server.guild_id} is {server.state}, but Hermes lets the holders of its "
+                                   f"member role in all the same ({where}): the plugin did not write that entry and "
+                                   "cannot take it out. Remove it there by hand, then apply again")
 
 
 def _entry_of(wish: FileWish, name: str) -> dict:

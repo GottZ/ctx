@@ -703,6 +703,9 @@ def _member_profile(ctx: Ctx) -> Optional[str]:
 
 def _members_word(ctx: Ctx) -> str:
     """Whether members are let in, without the host's details (for server managers)."""
+    if ctx.report is not None and ctx.guild_id in (ctx.report.allowlisted or {}) \
+            and ctx.guild_id not in ctx.report.admitted:
+        return "let in by a setting on the host that the policy does not control (the operator can change it)"
     if ctx.state == "paused":
         return "not let in: the policy is paused here"
     if ctx.report is None:
@@ -1135,8 +1138,7 @@ async def _pause(ctx: Ctx) -> None:
                              expected_rev=rev, via="discord"),
         precheck=lambda: managed_view.preview(binding, managed_view.nothing), page="home", paths=["state"])
     if report is not None:
-        await ctx.show_page("home", notice="⏸️ Paused. The member role left Hermes' allowlist; the routes and "
-                                           "settings are kept.")
+        await ctx.show_page("home", notice=managed_view.pause_notice(report, ctx.guild_id))
 
 
 @action("resume", "guild.pause", mutates=True)
@@ -1192,8 +1194,10 @@ async def _remove(ctx: Ctx, *, purge: bool) -> None:
         return
     if purge:
         binding.notify.forget_guild(ctx.guild_id)        # no held copy of a deleted server's guidance
-    await ctx.show_page("home", notice=("Removed and settings deleted." if purge else
-                                        "Removed. The settings are kept; activating again restores them."))
+    notice = ("Removed and settings deleted." if purge else
+              "Removed. The settings are kept; activating again restores them.")
+    warning = managed_view.allowlist_warning(report, ctx.guild_id)
+    await ctx.show_page("home", notice=notice + ("\n" + warning if warning else ""))
 
 
 @action("rm_ok", "guild.unbind", mutates=True)

@@ -82,12 +82,14 @@ def guild_policy(snap: Snapshot, bot: str, guild_id: str, *, probe: Any, root: P
     if report_ok and configured:
         # What Hermes' configuration holds now (the ledger), not what the policy wants: a pause whose write
         # failed still shows its members let in, and "the apply would change" names the difference.
-        held = guild_id in (getattr(report, "let_in", None) or [])
+        held = guild_id in (getattr(report, "let_in", None) or []) or (
+            guild_id in (getattr(report, "allowlisted", None) or {}) and guild_id not in (report.admitted or []))
         pending = redact_paths((report.pending or {}).get(guild_id))
         if not held and guild_id in (report.admitted or []):
             pending = "Hermes' configuration does not hold it yet; an operator's apply writes it"
         admission = {"admitted": held, "pending": None if held else pending}
-    elif report_ok and guild_id in (getattr(report, "let_in", None) or []):
+    elif report_ok and (guild_id in (getattr(report, "let_in", None) or [])
+                        or guild_id in (getattr(report, "allowlisted", None) or {})):
         admission = {"admitted": True, "pending": None}      # settings deleted, admission still in Hermes
     else:
         admission = {"admitted": False if not configured else None, "pending": None}

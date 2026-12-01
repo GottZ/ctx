@@ -449,3 +449,43 @@ def test_a_pause_takes_members_out_while_a_profile_of_the_server_cannot_be_prepa
     assert any(f"{where!r}" in p for p in report.problems)
     manage.deactivate(BOT, GUILD, by=OP, root=world.root)
     assert ROLE not in roles(world)
+
+
+# ── a member role in Hermes' allowlist that the plugin did not write ─────────────────────────────────
+
+
+def _role_by_hand(world, present: bool) -> None:
+    cfg = world.read("default")
+    cfg["discord"]["allowed_roles"] = ["999", ROLE] if present else ["999"]
+    world.write("default", cfg)
+
+
+def test_a_member_role_already_in_the_allowlist_keeps_the_server_pending_and_is_named_everywhere(world):
+    """The member role was in ``discord.allowed_roles`` before the plugin (written by hand): the plugin never owns
+    that entry and a pause could not take it out. The finish stays pending and says so; the status, the pause
+    notice and the members line say from the file that Hermes lets the members in, not from the ledger that it
+    does not."""
+    from dsp.ui import managed_view
+
+    _role_by_hand(world, True)
+    activate(world)
+    world.restart()
+    report = manage.finish(BOT, GUILD, by=OP, root=world.root)
+    assert report.admitted == [] and report.allowlisted == {GUILD: [ROLE]}
+    assert "already in discord.allowed_roles and was not written by the plugin" in report.pending[GUILD]
+    status = manage.reconcile(BOT, root=world.root, dry_run=True)
+    line = managed_view.members_line(status, GUILD, "active")
+    assert line.startswith("⚠️ Hermes lets the members in") and ROLE in line
+    paused = manage.pause(BOT, GUILD, by=OP, root=world.root)
+    assert ROLE in roles(world) and paused.allowlisted == {GUILD: [ROLE]}
+    assert any(ROLE in p and "by hand" in p for p in paused.problems)
+    notice = managed_view.pause_notice(paused, GUILD)
+    assert "left Hermes' allowlist" not in notice and ROLE in notice
+    assert managed_view.members_line(paused, GUILD, "paused").startswith("⚠️ Hermes lets the members in")
+
+    _role_by_hand(world, False)                       # the operator takes it out by hand, then resumes
+    assert manage.finish(BOT, GUILD, by=OP, root=world.root).admitted == [GUILD] and ROLE in roles(world)
+    paused = manage.pause(BOT, GUILD, by=OP, root=world.root)
+    assert ROLE not in roles(world) and paused.allowlisted == {}
+    assert managed_view.pause_notice(paused, GUILD).startswith("⏸️ Paused. The member role left Hermes' allowlist")
+    assert managed_view.members_line(paused, GUILD, "paused") == "not let in: the policy is paused here"

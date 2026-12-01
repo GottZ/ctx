@@ -128,13 +128,35 @@ def check_line(result: Optional[ProfileCheck], limit: int = 100) -> str:
 # ── one server in a report ───────────────────────────────────────────────────────────────────────────────
 
 
+def allowlist_warning(report: Optional[Report], guild_id: str) -> str:
+    """A warning when Hermes' Discord allowlist lets the server's members in by an entry the plugin did not write
+    and cannot take out (``report.allowlisted``, read from the file); empty otherwise."""
+    roles = (getattr(report, "allowlisted", None) or {}).get(guild_id) if report is not None else None
+    if not roles:
+        return ""
+    return (f"⚠️ Hermes lets the members in all the same: its Discord allowlist holds {', '.join(roles)}, an entry "
+            "the plugin did not write and cannot take out. Next step: remove it from discord.allowed_roles (or "
+            "DISCORD_ALLOWED_ROLES) on the host, then **Apply configuration**.")
+
+
+def pause_notice(report: Optional[Report], guild_id: str) -> str:
+    """What ``/policy`` says after a pause: the member role left Hermes' allowlist only where it did."""
+    warning = allowlist_warning(report, guild_id)
+    if warning:
+        return "⏸️ Paused in the policy; the routes and settings are kept.\n" + warning
+    return "⏸️ Paused. The member role left Hermes' allowlist; the routes and settings are kept."
+
+
 def members_line(report: Optional[Report], guild_id: str, state: str) -> str:
     """Whether the server's members are let in: what Hermes' configuration holds now (``report.let_in``, from
-    the configuration ledger), not what the policy file wants; a difference names **Apply configuration**."""
+    the configuration ledger, and ``report.allowlisted``, from the file), not what the policy file wants; a
+    difference names **Apply configuration**."""
     if report is None:
         return "unknown: Hermes' configuration could not be checked"
     held = guild_id in report.let_in
     wanted = guild_id in report.admitted
+    if not wanted and allowlist_warning(report, guild_id):
+        return allowlist_warning(report, guild_id)
     if held and not wanted:
         why = {"unbound": "the policy is not active here", "paused": "the policy is paused here"}.get(state) or \
             report.pending.get(guild_id) or "the policy does not let them in"
