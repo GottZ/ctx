@@ -396,3 +396,56 @@ def test_the_ledger_keeps_a_working_directory_claim_through_intent_and_prune():
                         "n": {"lists": {}, "scalars": {}}}}
     ledger_mod.prune(pruned)
     assert list(pruned["files"]) == ["m"]
+
+
+# ── skills (a member's /<skill>) ─────────────────────────────────────────────────────────────────────
+
+@pytest.fixture
+def skills(monkeypatch):
+    found = {"names": frozenset({"notes", "deploy"})}
+    monkeypatch.setattr(hermes_api, "skill_names", lambda home: found["names"])
+    return found
+
+
+def test_a_skill_that_is_not_disabled_for_discord_is_a_problem(world, skills):
+    result = check(world)
+    assert not result.ok and any("skill deploy, notes are not disabled for Discord" in p for p in result.problems)
+
+
+@pytest.mark.parametrize("section, ok", [
+    ({"platform_disabled": {"discord": ["deploy", "notes"]}}, True),
+    ({"disabled": ["deploy"], "platform_disabled": {"discord": ["notes"]}}, True),
+    ({"platform_disabled": {"discord": "deploy,notes"}}, False),                # Hermes reads one name
+    ({"platform_disabled": {"telegram": ["deploy", "notes"]}}, False),
+    ({"platform_disabled": {"discord": ["deploy"]}}, False),
+])
+def test_which_lists_disable_a_skill(world, skills, section, ok):
+    cfg = world.read("members")
+    cfg["skills"] = section
+    world.write("members", cfg)
+    assert check(world).ok is ok, check(world).problems
+
+
+def test_skills_that_cannot_be_listed_are_a_problem_where_hermes_is_there(world, monkeypatch):
+    monkeypatch.setattr(hermes_api, "skill_names", lambda home: None)
+    assert check(world).ok
+    monkeypatch.setattr(hermes_api, "hermes_available", lambda: True)
+    monkeypatch.setattr(hermes_api, "effective_discord_toolsets", lambda home: frozenset({"ctx_discord_policy"}))
+    result = check(world)
+    assert any("cannot list the profile's skills" in p for p in result.problems), result.problems
+
+
+def test_apply_disables_every_skill_and_release_takes_back_only_its_own(world, skills):
+    world.make_profile("fresh", {"model": {"default": "m"}, "skills": {"platform_disabled": {"discord": ["mine"]}}})
+    assert check(world, "fresh", prepared=True).ok
+    apply(desired("fresh"), root=world.root, now=world.now)
+    assert world.read("fresh")["skills"]["platform_disabled"]["discord"] == ["mine", "deploy", "notes"]
+    assert check(world, "fresh").ok
+    skills["names"] = frozenset({"notes", "deploy", "new-one"})                  # installed since
+    assert any("new-one" in p for p in check(world, "fresh").problems)
+    apply(desired("fresh"), root=world.root, now=world.now)
+    assert "new-one" in world.read("fresh")["skills"]["platform_disabled"]["discord"]
+    apply(Desired(operators=(OP,), general_profile="fresh", caps=Capabilities()), root=world.root, now=world.now)
+    world.restart()
+    release_profiles(root=world.root, now=world.now)
+    assert world.read("fresh") == {"model": {"default": "m"}, "skills": {"platform_disabled": {"discord": ["mine"]}}}

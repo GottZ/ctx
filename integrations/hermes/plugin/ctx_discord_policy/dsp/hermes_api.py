@@ -5,8 +5,9 @@ a missing or renamed name fails one call (``HermesUnavailable``) instead of the 
 (c) the list of what the plugin touches is one file long. Imported names are on Hermes' published plugin
 API (``hermes_cli/data/plugin_api.json``): ``hermes_constants``, ``hermes_cli.config``, ``hermes_yaml``,
 ``gateway.config``, ``gateway.status``, ``gateway.session_context:get_session_env``, ``agent.secret_scope``,
-``hermes_cli.plugin_events`` (the settings page's change event), ``tools.skills_tool:find_all_skills`` (the
-skills of a member profile), ``agent.context_references`` (the ``@`` references Hermes would expand in a
+``hermes_cli.plugin_events`` (the settings page's change event), ``tools.skills_tool:find_all_skills``,
+``tools.skills_tool:skill_search_dirs`` and ``tools.skill_usage:read_skill_name`` (the skills of a member
+profile), ``agent.context_references`` (the ``@`` references Hermes would expand in a
 message); ``psutil`` is a library Hermes depends on,
 not Hermes. Three names are not on that API, each imported read-only where it is used and explained there:
 ``hermes_cli.config_effective.load_user_config_effective`` and ``hermes_cli.tools_config._get_platform_tools``
@@ -439,16 +440,25 @@ def effective_discord_toolsets(home: os.PathLike | str) -> Optional[frozenset[st
 
 
 def skill_names(home: os.PathLike | str) -> Optional[frozenset[str]]:
-    """Every skill Hermes finds for the profile whose home is ``home``, disabled ones included
-    (``tools.skills_tool.find_all_skills(skip_disabled=True)``, on the published plugin API): what a member could
-    load by typing ``/<skill>`` unless the profile disables it for Discord. None when it cannot be asked."""
+    """The names of every skill Hermes finds for the profile whose home is ``home``, disabled ones included: what a
+    member could load by typing ``/<skill>`` unless the profile disables it for Discord. The names Hermes' catalog
+    loads them by (``tools.skills_tool.find_all_skills(skip_disabled=True)``) and the ``name:`` of every
+    ``SKILL.md`` under its skill folders (``skill_search_dirs``, ``tools.skill_usage.read_skill_name``: the name
+    the gateway's disabled check compares, also for a duplicate the catalog names by path); all on the published
+    plugin API. None when it cannot be asked."""
     try:
-        from tools.skills_tool import find_all_skills
+        from tools.skill_usage import read_skill_name
+        from tools.skills_tool import find_all_skills, skill_search_dirs
     except ImportError:
         return None
     try:
         with home_override(home):
-            return frozenset(str(s["name"]) for s in find_all_skills(skip_disabled=True) if s.get("name"))
+            names = {str(s["name"]) for s in find_all_skills(skip_disabled=True) if s.get("name")}
+            roots, _active = skill_search_dirs()
+            for _tier, folder in roots:
+                for skill_md in sorted(Path(folder).rglob("SKILL.md")):
+                    names.add(str(read_skill_name(skill_md, skill_md.parent.name)))
+        return frozenset(n for n in names if n)
     except Exception:
         return None
 

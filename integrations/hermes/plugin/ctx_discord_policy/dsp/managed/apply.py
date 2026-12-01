@@ -2,8 +2,9 @@
 
 Order of one :func:`apply`:
 
-1. member profiles (the values the allowlist requires, ``allowed.REQUIRED_VALUES``, and the profile's empty
-   working directory, created before the file that names it): inert until a route points there;
+1. member profiles (the values the allowlist requires, ``allowed.REQUIRED_VALUES``, its skills disabled for
+   Discord, and the profile's empty working directory, created before the file that names it): inert until a
+   route points there;
 2. the operators' profiles (``approvals.approvers: []``): only narrows who answers cards;
 3. the default profile: routes, ``multiplex_profiles``, admin lists, ``approvals.approvers``,
    ``history_backfill``, excluded channels, and the admission entries (member roles, conversation channels) of
@@ -248,7 +249,8 @@ def apply(desired: Desired, *, root: Optional[Path] = None, dry_run: bool = Fals
                     checks[profile] = ProfileCheck(profile, ("the profile does not exist",))
                 continue
             home = hermes_api.profile_home(profile, root)
-            wish = member_wish(profile, home) if is_member else owner_wishes[profile]
+            wish = member_wish(profile, home, hermes_api.skill_names(home) or ()) if is_member \
+                else owner_wishes[profile]
             path_exists = hermes_api.config_path(home).is_file()
             try:
                 doc = hermes_api.read_config_raw(home)
@@ -277,7 +279,8 @@ def apply(desired: Desired, *, root: Optional[Path] = None, dry_run: bool = Fals
                 # count once the file is prepared: before this run's write the resolver sees the old file, and
                 # a working directory this run creates is not there yet.
                 written = any(c.key != "workspace" for c in changes)
-                extra = home_problems(profile, home, pending=written, workspace_pending=profile in workspaces)
+                extra = home_problems(profile, home, pending=written, workspace_pending=profile in workspaces,
+                                      config=prepared)
                 checks[profile] = ProfileCheck(profile, result.problems + tuple(extra), result.findings)
             if changes:
                 planned.append((profile, doc, wish, changes))

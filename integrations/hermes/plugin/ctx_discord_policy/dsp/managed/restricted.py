@@ -26,6 +26,10 @@ A member's turn runs in the routed profile's home with that profile's configurat
 * its working directory (:mod:`.workspace`) exists, is a real folder and is empty but for its empty git
   repository: members' ``@file:``/``@folder:``/``@diff``/``@git:`` references and the system prompt's context
   files resolve there;
+* every skill Hermes finds for it is disabled for Discord (``skills.platform_disabled.discord`` or
+  ``skills.disabled``, as YAML lists): a member who types ``/<skill>`` loads it into the turn, and Hermes asks no
+  admin right for that (``gateway/run_inbound.py:_hm_skill_slash_rewrite``). Hermes ignores the list for its
+  essential skill (``hermes-agent``, ``agent/skill_utils.py:278,293``): that one stays loadable;
 * where Hermes can be asked (``hermes_api.effective_discord_toolsets``), what it resolves for Discord is nothing
   but the plugin's toolset; where Hermes is there and cannot answer, that is a problem too.
 """
@@ -114,7 +118,7 @@ def check(name: str, root: Optional[Path] = None, *, unlocked: Iterable[str] = (
     result = check_config(name, config, home=home, unlocked=unlocked)
     state = workspace.inspect(home)[0]
     extra = home_problems(name, home, pending=prepared and changed,
-                          workspace_pending=prepared and state == workspace.MISSING)
+                          workspace_pending=prepared and state == workspace.MISSING, config=config)
     return ProfileCheck(name, result.problems + tuple(extra), result.findings)
 
 
@@ -125,17 +129,19 @@ def _as_prepared(name: str, home: Path) -> tuple[Optional[dict[str, Any]], bool,
 
     try:
         doc = hermes_api.read_config_raw(home)
-        changes = reconcile(doc, {"lists": {}, "scalars": {}}, member_wish(name, home))
+        wish = member_wish(name, home, hermes_api.skill_names(home) or ())
+        changes = reconcile(doc, {"lists": {}, "scalars": {}}, wish)
     except (hermes_api.ConfigNotWritable, ValueError) as exc:     # docpath.Conflict is a ValueError
         return None, False, f"config.yaml cannot be prepared: {exc}"
     return hermes_api.to_plain(doc), bool(changes), None
 
 
-def home_problems(name: str, home: Path, *, pending: bool = False, workspace_pending: bool = False) -> list[str]:
+def home_problems(name: str, home: Path, *, pending: bool = False, workspace_pending: bool = False,
+                  config: Optional[dict[str, Any]] = None) -> list[str]:
     """What the profile's home adds to its configuration: its ``.env``, its hook handlers and plugin folders,
-    its working directory, and Hermes' own toolset resolution. ``pending``: the file is about to be written (the
-    resolver still reads the old one); ``workspace_pending``: a missing working directory is about to be
-    created."""
+    its working directory, its skills (against ``config``, plain data; not looked at without it), and Hermes'
+    own toolset resolution. ``pending``: the file is about to be written (the resolver still reads the old one);
+    ``workspace_pending``: a missing working directory is about to be created."""
     problems = []
     if hermes_api.dotenv_has_value(home, "DISCORD_BOT_TOKEN"):
         problems.append("its .env has a DISCORD_BOT_TOKEN: Hermes would run a bot of its own for it, with this "
@@ -150,6 +156,8 @@ def home_problems(name: str, home: Path, *, pending: bool = False, workspace_pen
     elif state == workspace.MISSING and not workspace_pending:
         problems.append(f"its working directory {workspace.path(home)} does not exist (apply creates it): Hermes "
                         "would resolve members' @file: references and context files in the gateway's own folder")
+    if config is not None:
+        problems += _skill_problems(home, config)
     if name != "default" and hermes_api.config_path(home).is_file() and not pending:
         resolved = hermes_api.effective_discord_toolsets(home)
         if resolved is None:
@@ -160,6 +168,27 @@ def home_problems(name: str, home: Path, *, pending: bool = False, workspace_pen
             problems.append("Hermes resolves these Discord toolsets for the profile: "
                             + ", ".join(sorted(resolved - {MEMBER_TOOLSET})))
     return problems
+
+
+def _listed(value: Any) -> set[str]:
+    """A YAML list of names; anything else names nothing (Hermes reads a plain string as one name)."""
+    return {str(v).strip() for v in value if str(v).strip()} if isinstance(value, list) else set()
+
+
+def _skill_problems(home: Path, config: dict[str, Any]) -> list[str]:
+    skills = hermes_api.skill_names(home)
+    if skills is None:
+        return ["Hermes cannot list the profile's skills: whether a member could load one by typing /<skill> "
+                "cannot be known"] if hermes_api.hermes_available() else []
+    section = config.get("skills") if isinstance(config.get("skills"), dict) else {}
+    per_platform = section.get("platform_disabled") if isinstance(section.get("platform_disabled"), dict) else {}
+    off = _listed(section.get("disabled")) | _listed(per_platform.get("discord"))
+    missing = sorted(skills - off)
+    if not missing:
+        return []
+    shown = ", ".join(missing[:5]) + (f" and {len(missing) - 5} more" if len(missing) > 5 else "")
+    return [f"skill {shown} {'is' if len(missing) == 1 else 'are'} not disabled for Discord "
+            "(skills.platform_disabled.discord): a member could load it by typing /<skill>; apply adds it"]
 
 
 def _folder_problems(home: Path) -> list[str]:

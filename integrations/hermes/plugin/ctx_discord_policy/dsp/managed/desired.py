@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from typing import Any, Optional
+from typing import Any, Iterable, Optional
 
 from ..capabilities import Capabilities
 
@@ -161,9 +161,15 @@ def owner_wish(profile: str) -> FileWish:
     return FileWish(profile, scalars={"approvals.approvers": []})
 
 
-def member_wish(profile: str, home: Any) -> FileWish:
+SKILLS_OFF_KEY = "skills.platform_disabled.discord"
+
+
+def member_wish(profile: str, home: Any, skills: Iterable[str] = ()) -> FileWish:
     """A member profile's file: the values the allowlist requires (``allowed.REQUIRED_VALUES``), its working
-    directory being ``home``'s (``workspace.path``; the configuration manager creates the folder)."""
+    directory being ``home``'s (``workspace.path``; the configuration manager creates the folder), and every
+    skill of the profile (``skills``) disabled for Discord: a member who types ``/<skill>`` would load it into
+    their turn, a path Hermes does not gate by admin rights (``gateway/run_inbound.py:_hm_skill_slash_rewrite``)."""
     from . import allowed, workspace
 
-    return FileWish(profile, scalars=allowed.required_values(workspace.path(home)))
+    return FileWish(profile, lists={SKILLS_OFF_KEY: {str(s) for s in skills if str(s).strip()}},
+                    scalars=allowed.required_values(workspace.path(home)))

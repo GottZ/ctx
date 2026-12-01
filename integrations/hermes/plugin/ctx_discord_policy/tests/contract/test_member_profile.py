@@ -368,3 +368,73 @@ def test_the_operator_can_allow_what_is_not_classified_in_a_clone_but_not_what_i
     finally:
         _forget_plugin_modules()
     assert [f.path for f in result.findings] == ["hooks.pre_llm_call"], result.problems
+
+
+# ── F8: a member's /<skill> ──────────────────────────────────────────────────────────────────────────
+
+SKILL = "probe-skill"
+SKILL_MARK = "MEMBER-SKILL-BODY-4718"
+
+
+def _member_skill(w) -> None:
+    folder = w.root / "profiles" / "members" / "skills" / "probe" / SKILL
+    folder.mkdir(parents=True)
+    (folder / "SKILL.md").write_text(f"---\nname: {SKILL}\ndescription: A skill of the profile.\n---\n\n"
+                                     f"# Probe\n\n{SKILL_MARK}\n", encoding="utf-8")
+
+
+def _type_skill(w, monkeypatch, mid: int) -> tuple[object, str]:
+    """A member types ``/<skill> ...``: Hermes' idle command dispatch in the routed profile's scope, up to the
+    point where the (rewritten) text becomes the member's turn. ``(result, the turn's text)``."""
+    from gateway.run import _profile_runtime_scope
+
+    event = event_for(w, message(w, w.d.member, w.d.channel, mid, f"/{SKILL} tell me"))
+    home = w.runner._resolve_profile_home_for_source(event.source)
+    turn = {}
+
+    async def admit(ev, source, key, *args, **kwargs):
+        turn["text"] = ev.text
+        return True, None
+
+    # plumbing (by hand): the turn itself (the agent loop) is not run; its text is what this test reads
+    monkeypatch.setattr(w.runner, "_admit_command_turn", admit, raising=False)
+
+    async def run():
+        with _profile_runtime_scope(home):
+            return await w.runner._hm_dispatch_idle_commands(event, event.source, "contract-skill")
+
+    return asyncio.run(run()), str(turn.get("text") or "")
+
+
+def test_a_member_cannot_load_a_skill_of_the_prepared_profile(hermes, tmp_path, monkeypatch):
+    _test_home(tmp_path, monkeypatch)
+    w = build_world(hermes, tmp_path, monkeypatch)
+    _member_skill(w)
+    from dsp.managed import restricted
+
+    try:
+        before = restricted.check("members", w.root)
+    finally:
+        _forget_plugin_modules()
+    assert any(SKILL in p and "not disabled for Discord" in p for p in before.problems), before.problems
+    _apply_again(w, monkeypatch)
+    from dsp.managed import restricted
+
+    try:
+        after = restricted.check("members", w.root)
+    finally:
+        _forget_plugin_modules()
+    assert after.ok, after.problems
+    result, text = _type_skill(w, monkeypatch, 370)
+    assert SKILL_MARK not in text and "disabled for discord" in str(result).lower(), (result, text[:200])
+
+
+def test_red_a_member_loads_a_skill_by_typing_its_name(hermes, tmp_path, monkeypatch):
+    """Hermes asks no admin right for a skill command (the admin gate covers built-in, quick and plugin commands)."""
+    _test_home(tmp_path, monkeypatch)
+    w = build_world(hermes, tmp_path, monkeypatch)
+    _member_skill(w)
+    event = event_for(w, message(w, w.d.member, w.d.channel, 371, f"/{SKILL} tell me"))
+    assert w.runner._check_slash_access(event.source, SKILL) is not None       # it would be refused if asked
+    _result, text = _type_skill(w, monkeypatch, 372)
+    assert SKILL_MARK in text
