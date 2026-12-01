@@ -277,10 +277,15 @@ Desktop pastes in the Hermes root's `composer-pastes` folder** with `@file:` or 
 **and have the host fetch an address** with `@url:`. The absolute path is no hurdle: the system prompt names the
 working directory `<profile home>/ctx_discord_policy/workspace`.
 Separate member profiles per server limit what a member reaches of members' attachments to those of that server's
-members; the default profile's and other profiles' attachments are out of reach. They do not close the
-`composer-pastes` folder of the Hermes root, where Hermes Desktop keeps the large text pastes of the default
-profile's sessions: every member profile reaches it. No setting of the profile moves or closes these folders
-(read: Hermes fixes their paths), and the plugin does not shorten how long Hermes keeps attachments there.
+members, as long as a server's member profile is not the general member profile (nor another server's): the catch-all
+route takes everyone else Hermes lets in (other users on Hermes' allowlist, pairing, allowed bots) into the general
+member profile, in every server and in direct messages, so the members of a server that runs there share their
+attachments with all of them. `activate` makes the first server's member profile the general one when none is set;
+choose another for the server or for the bot (`/policy`, the settings page, or `hermes ctx-discord-policy profiles`
+and `general-profile`). The default profile's and other profiles' attachments are out of reach. They do not close the
+`composer-pastes` folder of the Hermes root, where Hermes Desktop keeps the large text pastes of the default profile's
+sessions: every member profile reaches it. No setting of the profile moves or closes these folders (read: Hermes fixes
+their paths), and the plugin does not shorten how long Hermes keeps attachments there.
 
 How the loaded plugin holds them back: `pre_gateway_dispatch` drops a non-operator's message when its text, any
 text Hermes joins to it before it expands references (the channel history it backfills, the text attachments it
@@ -501,8 +506,10 @@ loaded plugin holds those references back ("Without the plugin").
   members the bot admits are inside Hermes' trust envelope (`SECURITY.md` of Hermes) and get what the member
   profile gives them. Give it nothing you would not give them. Members' `@` references to the attachments in the
   member profile's cache and to the Desktop pastes in the Hermes root's `composer-pastes` folder, and `@url:`, only
-  the loaded plugin holds back ("Without the plugin"); one member profile per server keeps members of different
-  servers from each other's attachments either way, but not from those pastes, which every member profile reaches.
+  the loaded plugin holds back ("Without the plugin"); one member profile per server, other than the general member
+  profile, keeps members of different servers from each other's attachments either way (a server whose members run
+  in the general member profile shares them with everyone the catch-all route takes), but not from those pastes,
+  which every member profile reaches.
 - **Authority lives on the host.** Operators come from the Hermes configuration only; the plugin's own files
   hold server settings, never authority. The member role says who may talk; it never grants tools.
 - **No Hermes code is changed.** The plugin wraps no Hermes function, assigns nothing to a Hermes class or

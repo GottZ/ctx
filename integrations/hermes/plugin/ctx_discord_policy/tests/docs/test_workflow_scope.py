@@ -135,6 +135,22 @@ def test_the_claims_about_separate_member_profiles_name_the_roots_desktop_pastes
     assert "Desktop pastes of the Hermes root" in manifest
 
 
+def test_the_per_server_limit_holds_only_for_a_member_profile_that_is_not_the_general_one():
+    """A server's member profile may be the general member profile (``activate`` makes the first server's the general
+    one when none is set, and no setter refuses the same name for both: ``tests/unit/test_profile_choice.py`` lets
+    servers in that way). The catch-all route takes everyone the bot admits without a server route of their own into
+    the general member profile, so such a server's members share their attachments with all of them, and without the
+    plugin those reach them. Every place that states the limit per server says so."""
+    readme = " ".join(_readme().split())
+    separate = readme.split("Separate member profiles per server", 1)[1].split("How the loaded plugin", 1)[0]
+    assert "not the general member profile" in separate and "catch-all route" in separate, separate
+    assert "`activate`" in separate, separate
+    safety = readme.split("## Safety in short", 1)[1].split("- **Authority lives on the host.**", 1)[0]
+    assert "other than the general member profile" in safety and "catch-all route" in safety, safety
+    manifest = " ".join(_manifest()["description"].split())
+    assert "per server" not in manifest.replace("a member role per server", ""), manifest
+
+
 def test_the_readme_claims_for_the_history_backfill_only_what_it_keeps_out():
     """``history_backfill: false`` keeps the channel history out of members' turns, not the message a member replies
     to and its text attachments (``tests/contract/test_member_profile.py``); a reply to Hermes' expansion marks is
