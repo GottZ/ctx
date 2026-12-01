@@ -16,6 +16,7 @@ from typing import Any, Callable, Optional
 
 from .. import hermes_api, manage
 from ..managed.apply import Refused, Report
+from ..managed.ledger import LedgerError
 from ..managed.restricted import ProfileCheck
 from ..managed.restricted import check as check_profile
 from ..store.file import StoreError
@@ -25,8 +26,8 @@ logger = logging.getLogger("ctx_discord_policy")
 
 # Failures of a dry run or an operator action that are answered with their text (anything else is logged and
 # answered as an unexpected error).
-EXPECTED = (Refused, hermes_api.ConfigNotWritable, hermes_api.HermesUnavailable, StoreError, SchemaError, OSError,
-            ValueError)
+EXPECTED = (Refused, hermes_api.ConfigNotWritable, hermes_api.HermesUnavailable, StoreError, SchemaError, LedgerError,
+            OSError, ValueError)
 TEXT_MAX = 900
 # What the configuration manager writes into a member profile (``managed.desired.member_wish``), in words.
 MEMBER_PROFILE_ENTRIES = ("platform_toolsets.discord: [ctx_discord_policy, no_mcp]", "gateway.strict: true",
@@ -43,6 +44,10 @@ def problem_text(exc: BaseException) -> str:
         text = f"Hermes' configuration can't be read or written: {exc}"
     elif isinstance(exc, StoreError):
         text = f"the policy file can't be written: {exc}"
+    elif isinstance(exc, LedgerError):
+        text = (f"the plugin's record of what it wrote into Hermes' configuration (managed.json in its plugin-data "
+                f"directory on the host) {exc.reason}, so nothing is changed. Next step: the operator restores it "
+                "from a backup or repairs its JSON; deleting it would make the plugin lose what it wrote")
     else:
         text = str(exc) or type(exc).__name__
     text = " ".join(text.split())

@@ -308,6 +308,19 @@ def test_members_line_and_check_line(anchor):
     assert view.problem_text(apply.Refused(["one", "two"])) == "one; two"
 
 
+def test_a_damaged_ledger_is_answered_with_what_to_do_not_as_an_unexpected_error(anchor, tmp_path):
+    """A damaged ``managed.json`` stops every write of Hermes' configuration: ``/policy`` answers that with the
+    reason and the next step (restore it), like any other expected refusal, without the host's path."""
+    view = anchor.mod("ui.managed_view")
+    ledger = anchor.mod("managed.ledger")
+    (tmp_path / ledger.FILENAME).write_text("{", encoding="utf-8")
+    with pytest.raises(view.EXPECTED) as caught:
+        ledger.load(tmp_path)
+    text = view.problem_text(caught.value)
+    assert "managed.json" in text and "restore" in text and str(tmp_path) not in text
+    assert "nothing" in text
+
+
 # ── activation request throttle ──────────────────────────────────────────────────────────────────────
 
 

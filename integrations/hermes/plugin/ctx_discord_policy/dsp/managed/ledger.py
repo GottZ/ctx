@@ -46,9 +46,11 @@ def load(directory: Path) -> dict[str, Any]:
     except (OSError, ValueError) as exc:
         raise LedgerError(f"{path} cannot be read ({exc}); nothing is changed until it is restored (from a backup, "
                           "or by repairing its JSON). Do not delete it: without it the plugin no longer owns what it "
-                          "wrote, and cannot take its member roles out of Hermes' allowlist") from exc
+                          "wrote, and cannot take its member roles out of Hermes' allowlist",
+                          reason=f"cannot be read ({exc})") from exc
     if not isinstance(data, dict) or data.get("schema") != SCHEMA:
-        raise LedgerError(f"{path} has an unknown format; nothing is changed")
+        raise LedgerError(f"{path} has an unknown format; nothing is changed until it is restored (from a backup)",
+                          reason="has an unknown format")
     data.setdefault("files", {})
     data.setdefault("routes", {})
     return data
@@ -59,7 +61,11 @@ def save(directory: Path, data: dict[str, Any]) -> None:
 
 
 class LedgerError(RuntimeError):
-    pass
+    """The ledger cannot be used; ``reason`` says why without the file's path (for Discord)."""
+
+    def __init__(self, message: str, *, reason: str = "") -> None:
+        super().__init__(message)
+        self.reason = reason or message
 
 
 def file_entry(ledger: dict[str, Any], profile: str) -> dict[str, Any]:
