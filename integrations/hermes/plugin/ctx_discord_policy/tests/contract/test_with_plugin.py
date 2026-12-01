@@ -46,6 +46,7 @@ def loaded(hermes, tmp_path, monkeypatch):
     w.root_manager = load_in(w.root)
     w.member_manager = load_in(member_home)
     w.member_home = member_home
+    w.src_skills = hermes.src / "skills"
     return w
 
 
@@ -175,3 +176,87 @@ def test_hermes_filters_a_members_answer_through_the_plugins_hook(loaded):
         reset_hermes_home_override(token)
     text = next(r for r in results if isinstance(r, str))
     assert "MEDIA:" not in text and "/etc" not in text and "@everyone" not in text
+
+
+# ── host content in a member's message: @ references and /<skill> ───────────────────────────────────
+
+def _dispatch_and_replies(loaded, event, monkeypatch):
+    """The gateway's own ingress call, then one turn of its loop for the reply the plugin schedules."""
+    sent = []
+    adapter = loaded.runner.adapters[loaded.Platform.DISCORD]
+
+    async def send(chat_id, content, reply_to=None, metadata=None):
+        sent.append((str(chat_id), content, reply_to))
+
+    monkeypatch.setattr(adapter, "send", send)                           # plumbing: no Discord connection
+
+    async def run():
+        result = await loaded.runner._hm_pre_gateway_dispatch_hook(event, event.source)
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        return result
+
+    return asyncio.run(run()), sent
+
+
+@pytest.mark.parametrize("text", ["what is on @url:https://example.invalid/page", "show @diff", "read @file:notes.md"])
+def test_the_gateway_drops_a_members_message_with_a_reference_and_says_so(loaded, monkeypatch, text):
+    _store_activate(loaded)
+    member = event_for(loaded, message(loaded, loaded.d.member, loaded.d.channel, 210, text))
+    assert member.source.profile == "members"
+    result, sent = _dispatch_and_replies(loaded, member, monkeypatch)
+    assert result is None
+    assert len(sent) == 1 and "not passed on" in sent[0][1] and sent[0][0] == str(member.source.chat_id)
+    operator = event_for(loaded, message(loaded, loaded.d.operator, loaded.d.channel, 211, text))
+    assert _dispatch_and_replies(loaded, operator, monkeypatch) == (operator, [])     # the operator's own profile
+
+
+def test_the_gateway_drops_a_members_command_of_hermes_essential_skill(loaded, monkeypatch):
+    """Hermes loads its essential skill (hermes-agent) for a member even when the profile disables it for Discord;
+    with the plugin loaded, the member's message does not get that far."""
+    import shutil
+
+    _store_activate(loaded)
+    target = loaded.member_home / "skills" / "autonomous-ai-agents" / "hermes-agent"
+    shutil.copytree(loaded.src_skills / "autonomous-ai-agents" / "hermes-agent", target)
+    from dsp.managed.desired import SKILLS_OFF_KEY
+
+    _enable_skills_off(loaded.member_home, ["hermes-agent"], SKILLS_OFF_KEY)
+    member = event_for(loaded, message(loaded, loaded.d.member, loaded.d.channel, 212, "/hermes-agent help"))
+    result, sent = _dispatch_and_replies(loaded, member, monkeypatch)
+    assert result is None and len(sent) == 1
+    plain = event_for(loaded, message(loaded, loaded.d.member, loaded.d.channel, 213, "/hermes agents are fun"))
+    assert _dispatch_and_replies(loaded, plain, monkeypatch)[0] is plain
+
+
+def _enable_skills_off(home, names, key):
+    from hermes_cli.config import atomic_config_replace, read_user_config_raw
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+
+    path = home / "config.yaml"
+    token = set_hermes_home_override(str(home))
+    try:
+        doc = read_user_config_raw(path)
+        node = doc
+        for part in key.split(".")[:-1]:
+            node = node.setdefault(part, {})
+        node[key.split(".")[-1]] = list(names)
+        atomic_config_replace(path, doc)
+    finally:
+        reset_hermes_home_override(token)
+
+
+@pytest.mark.parametrize("text", [
+    "@file:a.txt", "x @folder:src y", "@diff", "@staged now", "@git:3", "@url:https://example.invalid",
+    "@file:`with space.txt`", "(@url:https://example.invalid)", "mail a@b.example", "a/@file:x", "@unknown:thing",
+    "plain text", "@ alone", "email@file:x",
+])
+def test_the_plugins_own_pattern_sees_at_least_what_hermes_parser_expands(text):
+    """The pattern the hook falls back to when Hermes' parser cannot be asked flags every reference the parser
+    finds (it may flag more: fail closed)."""
+    from agent.context_references import parse_context_references
+
+    from dsp.policy.hooks import _REFERENCE_LIKE
+
+    if parse_context_references(text):
+        assert _REFERENCE_LIKE.search(text), text

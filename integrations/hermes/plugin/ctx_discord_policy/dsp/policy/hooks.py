@@ -8,7 +8,11 @@ Hermes' configuration keeps members apart (``dsp.managed``). The hooks add, thro
   that passes its check. That covers what the configuration alone cannot: a pause or deactivation whose
   configuration write failed, a route table not yet in force or changed by hand, multiplexing off, a member
   profile whose ``config.yaml`` went missing (Hermes would give that turn the platform's default tools). A
-  failure inside the check, an unreadable policy store included, drops the message.
+  failure inside the check, an unreadable policy store included, drops the message. A non-operator's message
+  that would bring host content into the member's turn is dropped too, with a short reply where the gateway
+  is at hand: an ``@`` reference Hermes would expand (``@url:`` fetches a page from the host whatever the
+  configuration says; ``agent.context_references``), or ``/<skill>`` of a skill of the member profile (Hermes
+  loads its essential skill even when the profile disables it).
 * ``pre_llm_call`` (every profile): the turn context of a configured server (``dsp.turn.context``); in an
   operators' profile, a non-operator's Discord turn in a configured server is ended before the model runs
   (a turn that reached that profile without passing the gateway, such as one Hermes resumes after a restart).
@@ -21,7 +25,9 @@ Hermes' configuration keeps members apart (``dsp.managed``). The hooks add, thro
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import re
 import time
 from typing import Any, Optional
 
@@ -38,6 +44,10 @@ BLOCK_NOT_OPERATOR = ("BLOCKED by ctx_discord_policy: this Discord turn was writ
 BLOCK_INTERNAL = "BLOCKED by ctx_discord_policy: the policy check failed internally, so the tool call is refused."
 TURN_REFUSED = ("This server's members are answered in their own profile, and this message did not reach it. "
                 "Please try again later.")
+HOST_CONTENT_REFUSED = ("This message was not passed on: @file:, @folder:, @diff, @git: and @url: references and "
+                        "skill commands are not available here. Please write it without them.")
+# When Hermes' own parser cannot be asked: anything that looks like one of its references (fail closed).
+_REFERENCE_LIKE = re.compile(r"(?<![\w/])@(?:diff|staged)\b|(?<![\w/])@[A-Za-z][A-Za-z0-9_-]*:\S")
 CHECK_TTL = 10.0          # seconds a member profile's check result is reused by pre_gateway_dispatch
 
 
@@ -96,6 +106,58 @@ def member_profile_ok(name: str, root: Any) -> bool:
     return ok
 
 
+def _slug(name: str) -> str:
+    """A skill name as a command (Hermes' ``slugify_skill_name``: lower case, ``_`` and spaces as ``-``)."""
+    text = re.sub(r"[^a-z0-9-]", "", str(name).lower().replace(" ", "-").replace("_", "-"))
+    return re.sub(r"-{2,}", "-", text).strip("-")
+
+
+def host_content(text: str, home: Any) -> Optional[str]:
+    """Why a member's message would bring host content into the turn (an ``@`` reference Hermes expands, a skill
+    of the member profile typed as ``/<skill>``), or None."""
+    from .. import hermes_api
+
+    text = str(text or "")
+    if "@" in text:
+        kinds = hermes_api.reference_kinds(text)
+        if kinds is None:
+            kinds = ["@"] if _REFERENCE_LIKE.search(text) else []
+        if kinds:
+            return "an @ reference Hermes would expand (" + ", ".join(sorted(set(kinds))) + ")"
+    stripped = text.lstrip()
+    if stripped.startswith("/") and home is not None:
+        word = _slug(stripped[1:].split(None, 1)[0].split("@", 1)[0]) if stripped[1:].strip() else ""
+        if word:
+            names = hermes_api.skill_names(home)
+            if names is None:
+                return "a command whose skills cannot be listed" if hermes_api.hermes_available() else None
+            if word in {_slug(n) for n in names}:
+                return f"the skill command /{word}"
+    return None
+
+
+_REPLIES: set = set()
+
+
+def _decline(gateway: Any, event: Any, source: Any) -> None:
+    """A short reply through the gateway's own adapter (``gateway.adapters[platform].send``, what Hermes' hook
+    documentation names for side-channel replies), scheduled on the gateway's loop; nothing without one."""
+    try:
+        adapter = (getattr(gateway, "adapters", None) or {}).get(getattr(source, "platform", None))
+        chat_id = getattr(source, "chat_id", None)
+        if adapter is None or not chat_id:
+            return
+        loop = asyncio.get_running_loop()
+        task = loop.create_task(adapter.send(str(chat_id), HOST_CONTENT_REFUSED,
+                                             reply_to=getattr(event, "message_id", None)))
+        _REPLIES.add(task)
+        task.add_done_callback(_REPLIES.discard)
+    except RuntimeError:
+        return                                     # no running loop (a synchronous caller): drop silently
+    except Exception:
+        logger.exception("ctx_discord_policy: the reply to a dropped message could not be sent")
+
+
 def _is_operator(root: Any, user_id: Any) -> bool:
     uid = str(user_id or "").strip()
     return bool(uid) and uid in config.operators(root)
@@ -104,7 +166,7 @@ def _is_operator(root: Any, user_id: Any) -> bool:
 # ── hooks ────────────────────────────────────────────────────────────────────────────────────────────
 
 def make_pre_gateway_dispatch(instance: Instance):
-    def on_pre_gateway_dispatch(event: Any = None, **_: Any) -> Optional[dict]:
+    def on_pre_gateway_dispatch(event: Any = None, gateway: Any = None, **_: Any) -> Optional[dict]:
         try:
             source = getattr(event, "source", None)
             if source is None or getattr(event, "internal", False):
@@ -126,7 +188,14 @@ def make_pre_gateway_dispatch(instance: Instance):
                                   "in the policy"}
             profile = str(getattr(source, "profile", None) or "default")
             if profile != "default" and member_profile_ok(profile, instance.root):
-                return None
+                from .. import hermes_api
+
+                why = host_content(getattr(event, "text", ""), hermes_api.profile_home(profile, instance.root))
+                if why is None:
+                    return None
+                logger.info("ctx_discord_policy: a non-operator's Discord message with %s was dropped", why)
+                _decline(gateway, event, source)
+                return {"action": "skip", "reason": f"ctx_discord_policy: a non-operator's Discord message with {why}"}
             return {"action": "skip",
                     "reason": f"ctx_discord_policy: a non-operator's Discord message routed to profile {profile!r}, "
                               "which is not a member profile that passes its check"}

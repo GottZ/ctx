@@ -313,3 +313,96 @@ def test_register_passes_hold_stream_for_the_answer_filter(world):
 
     hooks.register(Ctx(), instance(world, "members"))
     assert ("transform_llm_output", {"hold_stream": True}) in calls
+
+
+# ── host content in a member's message (@ references, /<skill>) ─────────────────────────────────────
+
+def _message(user, text, profile="members"):
+    e = event(user, profile, guild=GUILD)
+    e.text = text
+    e.message_id = "600000000000000001"
+    e.source.chat_id = CHAN
+    return e
+
+
+@pytest.mark.parametrize("text", ["see @url:https://example.invalid/x", "what changed? @diff",
+                                  "read @file:notes.md", "@folder:. please", "history @git:3"])
+def test_a_members_message_with_an_at_reference_is_dropped(world, text):
+    configure(world)
+    gate = hooks.make_pre_gateway_dispatch(instance(world))
+    result = gate(event=_message(MEMBER, text))
+    assert result and result["action"] == "skip" and "@ reference" in result["reason"], result
+
+
+@pytest.mark.parametrize("text", ["mail me at someone@example.invalid", "hello there", "price is 5 @ 3",
+                                  "a/@url:x is a path"])
+def test_a_members_message_without_a_reference_passes(world, text):
+    configure(world)
+    gate = hooks.make_pre_gateway_dispatch(instance(world))
+    assert gate(event=_message(MEMBER, text)) is None
+
+
+def test_hermes_parser_decides_where_it_can_be_asked(world, monkeypatch):
+    configure(world)
+    gate = hooks.make_pre_gateway_dispatch(instance(world))
+    monkeypatch.setattr(hermes_api, "reference_kinds", lambda text: ["url"] if "@url:" in text else [])
+    assert gate(event=_message(MEMBER, "see @url:https://example.invalid"))["action"] == "skip"
+    assert gate(event=_message(MEMBER, "plugin @ticket:42")) is None                 # Hermes would not expand it
+
+
+def test_an_operator_may_use_references_and_skills(world, monkeypatch):
+    configure(world)
+    monkeypatch.setattr(hermes_api, "skill_names", lambda home: frozenset({"deploy"}))
+    gate = hooks.make_pre_gateway_dispatch(instance(world))
+    assert gate(event=_message(OP, "see @url:https://example.invalid", profile=None)) is None
+    assert gate(event=_message(OP, "/deploy now", profile=None)) is None
+
+
+@pytest.mark.parametrize("text, dropped", [("/deploy now", True), ("/Deploy", True), ("  /deploy_it", False),
+                                           ("/deploy-it x", False), ("/notes_app", True), ("/help", False),
+                                           ("deploy /deploy", False), ("/", False)])
+def test_a_members_skill_command_is_dropped(world, monkeypatch, text, dropped):
+    configure(world)
+    monkeypatch.setattr(hermes_api, "skill_names", lambda home: frozenset({"deploy", "notes-app"}))
+    monkeypatch.setattr(hooks, "member_profile_ok", lambda name, root: True)   # the profile disables them
+    gate = hooks.make_pre_gateway_dispatch(instance(world))
+    result = gate(event=_message(MEMBER, text))
+    assert (result is not None and result["action"] == "skip") is dropped, result
+
+
+def test_skills_that_cannot_be_listed_drop_a_command_where_hermes_is_there(world, monkeypatch):
+    configure(world)
+    monkeypatch.setattr(hermes_api, "skill_names", lambda home: None)
+    gate = hooks.make_pre_gateway_dispatch(instance(world))
+    assert gate(event=_message(MEMBER, "/anything")) is None
+    monkeypatch.setattr(hermes_api, "hermes_available", lambda: True)
+    monkeypatch.setattr(hooks, "member_profile_ok", lambda name, root: True)
+    assert gate(event=_message(MEMBER, "/anything"))["action"] == "skip"
+
+
+def test_a_dropped_message_gets_a_short_reply_through_the_gateway(world):
+    import asyncio
+
+    configure(world)
+    sent = []
+
+    class Adapter:
+        async def send(self, chat_id, content, reply_to=None, metadata=None):
+            sent.append((chat_id, content, reply_to))
+
+    class Discord:                                   # hashable, as Hermes' Platform member is
+        value = "discord"
+
+    message_event = _message(MEMBER, "see @url:https://example.invalid")
+    message_event.source.platform = Discord()
+    gateway = SimpleNamespace(adapters={message_event.source.platform: Adapter()})
+    gate = hooks.make_pre_gateway_dispatch(instance(world))
+
+    async def run():
+        result = gate(event=message_event, gateway=gateway)
+        await asyncio.gather(*list(hooks._REPLIES))
+        return result
+
+    assert asyncio.run(run())["action"] == "skip"
+    assert sent == [(CHAN, hooks.HOST_CONTENT_REFUSED, "600000000000000001")]
+    assert gate(event=_message(MEMBER, "see @url:https://example.invalid"), gateway=gateway)["action"] == "skip"
