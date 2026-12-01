@@ -321,3 +321,16 @@ def test_no_foreign_comment_can_make_the_issue_step_fail(report, tmp_path, monke
     monkeypatch.setattr(report, "_gh", _hostile_gh(title, ["an", "array"], hostile, []))
     assert report.main(["issues", str(path), "--repo", "o/r", "--label", "ctx_discord_policy",
                         "--title-prefix", "ctx_discord_policy: "]) == 0
+
+
+def test_an_unclassified_hermes_key_is_a_security_finding(report, tmp_path):
+    """tests/contract/test_config_keys.py fails when Hermes adds a configuration key the member-profile allowlist
+    does not classify: always a security finding, whatever the test's name."""
+    assert report.test_category("contract.test_config_keys", "test_every_key_of_hermes_defaults_is_classified") \
+        == "security"
+    assert report.test_category("tests.contract.test_config_keys", "test_x_comfort") == "security"
+    assert report.test_category("contract.test_ui_contract", "test_x") == "comfort"
+    _junit(tmp_path / "compat-main", [("contract.test_config_keys", "test_every_key_of_hermes_defaults_is_classified",
+                                       "failed")])
+    rep = report.summarize(tmp_path, ["main"])
+    assert [(f["category"], f["ref"]) for f in rep["findings"]] == [("security", "main")]
