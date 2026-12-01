@@ -15,8 +15,8 @@ in it either reaches that turn or does not. Each dotted key path is in one of fo
 Paths are dotted, ``*`` stands for one key. A rule covers the node it names and everything below it; the most
 specific rule wins (more segments, then fewer ``*``, then *locked* over *allowed*), so ``hooks`` can be locked
 while ``hooks.output_spill.enabled`` is allowed. A list is one value, read whole by its rule. Values that are
-empty (``null``, ``""``, ``[]``, ``{}``) are what Hermes does without the key and are not findings, except where
-a required value is missing.
+empty (``null``, ``""``, ``[]``, ``{}``) are what Hermes does without the key and are not findings, nor is
+``false`` under a locked key, except where a required value is missing.
 
 The source references (``file:line``) are to Hermes main ``1c995639``; the per-key reasoning is in the four
 classification reports of the 4.1.0 design. ``tests/contract/test_config_keys.py`` checks that every key of
@@ -61,6 +61,11 @@ class Context:
 
 def empty(value: Any) -> bool:
     return value is None or value == "" or (isinstance(value, (list, tuple, dict)) and not value)
+
+
+def off(value: Any) -> bool:
+    """Empty, or ``false``: what a locked key does no harm with (it enables, names a command or a path)."""
+    return empty(value) or value is False
 
 
 def _text(value: Any) -> str:
@@ -178,7 +183,7 @@ class Rule:
     why: str
     where: str = ""
     refuse: Optional[Check] = None            # allowed: a value it refuses (then a locked finding), with why
-    ok: Callable[[Any], bool] = empty         # locked: a value that does no harm (what Hermes does without it)
+    ok: Callable[[Any], bool] = off           # locked: a value that does no harm (what Hermes does without it)
     exact: bool = False                       # the node itself only, not what is below it
 
 
@@ -356,8 +361,7 @@ RULES += _rules(ALLOWED, "security.allow_lazy_installs",
 RULES += _rules(ALLOWED, "security.redact_phone_numbers", "phone numbers stay masked",
                 "agent/redact_phone_policy.py:20-45", refuse=_phone_numbers)
 RULES += _rules(LOCKED, "security.allow_private_urls security.fake_ip_ranges",
-                "lets the gateway fetch private addresses for the profile", "utils/url_safety.py:128-164",
-                ok=lambda v: empty(v) or v is False)
+                "lets the gateway fetch private addresses for the profile", "utils/url_safety.py:128-164")
 
 # skills
 RULES += _rules(ALLOWED, _under("skills", "inline_shell_timeout auto_load index_desc_limit guard_agent_created "

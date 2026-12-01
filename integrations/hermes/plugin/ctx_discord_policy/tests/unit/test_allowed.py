@@ -144,6 +144,8 @@ def test_locked_paths_and_refused_values(extra, path, needle):
     {"_config_version": 22, "onboarding": {"seen": {"x": True}}, "telemetry": {"shared_metrics": {"enabled": False}},
      "known_plugin_toolsets": {"discord": []}, "_default_plugins_installed": []},
     {"cron": None, "unknown_empty": {}},                                                  # empty: nothing set
+    {"secrets": {"onepassword": {"enabled": False}}, "model": {"codex_bin": ""},
+     "hooks": {"pre_llm_call": []}, "telegram": {"enabled": False, "token": ""}},       # locked, but off
 ])
 def test_values_that_do_no_harm(extra):
     assert findings(base(**extra), context=CTX) == []
