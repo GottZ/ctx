@@ -5,7 +5,8 @@ import { afterEach, test } from 'node:test'
 
 import { BOT, GUILD, guildDetail, keySuggestions, policy, profileChoices, routes, settingsBody } from './fixtures.mjs'
 import {
-  $, $$, assert, button, cleanup, click, consoleErrors, document, focus, httpError, keydown, memoryStorage, mount, text, type
+  $, $$, assert, button, byText, cleanup, click, consoleErrors, document, focus, httpError, keydown, memoryStorage, mount,
+  settle, text, type
 } from './harness.mjs'
 
 afterEach(cleanup)
@@ -90,6 +91,19 @@ const GPATH = `/v1/guilds/${BOT}/${GUILD}`
 const picked = () => memoryStorage({ server: { bot: BOT, guild: GUILD } })
 const optionsIn = (container, id) => $$(container, `#${id}-listbox [role="option"]`)
 
+async function addRole(container, name) {
+  const input = $(container, '#dsp-field-managers-role_ids')
+  await focus(input)
+  await type(input, name)
+  await keydown(input, 'ArrowDown')
+  await keydown(input, 'Enter')
+}
+
+const sectionSave = (container, key) => {
+  const section = document.getElementById(`dsp-section-${key}`).closest('section')
+  return $$(section, 'button').find((b) => text(b) === 'Save')
+}
+
 async function openChooser(container, id) {
   const input = $(container, '#' + id)
   await focus(input)
@@ -157,6 +171,44 @@ test('the bot-wide members’ profile is written over the value the page read', 
   await keydown(input, 'Enter')
   assert.deepEqual(api.find('PUT', `/v1/bots/${BOT}/general-profile`)[0].body, { expected: 'members', profile: 'fresh' })
   assert.match(text(document.getElementById('dsp-pf-status')), /^✓ Saved: the bot-wide members’ profile is fresh\./)
+})
+
+test('saving the bot-wide members’ profile keeps a section saved while it was under way', async () => {
+  // The bot-wide save starts, a section's save completes (rev 8), then the bot-wide save completes: the page keeps
+  // the section's revision and value, and the next save is sent over rev 8 (red before: the bot-wide save put back
+  // the detail it started from, rev 7, and the next save conflicted).
+  let release
+  const held = new Promise((resolve) => { release = resolve })
+  const r = routes({
+    [`PUT /v1/bots/${BOT}/general-profile`]: async (req) => {
+      await held
+      return { general_profile: req.body.profile, apply_needed: true }
+    },
+    [`PATCH ${GPATH}`]: (req) => ({ guild: guildDetail({ rev: 8, settings: { rev: 8,
+      managers: { mode: 'discord_admins', role_ids: req.body.changes['managers.role_ids'] } } }), warnings: [] })
+  })
+  const { container, api } = await mount('Servers', { routes: r, storage: picked() })
+  const input = await openChooser(container, 'dsp-pf-general')
+  await type(input, 'fresh')
+  await keydown(input, 'ArrowDown')
+  await keydown(input, 'Enter')
+  assert.equal(api.find('PUT', `/v1/bots/${BOT}/general-profile`).length, 1)
+  await addRole(container, 'Help')
+  await click(sectionSave(container, 'managers'))
+  assert.equal(text(document.getElementById('dsp-section-managers-status')), '✓ Saved (rev 8).')
+  release()
+  await settle()
+  assert.match(text(document.getElementById('dsp-pf-status')), /^✓ Saved: the bot-wide members’ profile is fresh\./)
+  assert.ok(byText(container, 'span', '● active · rev 8'), 'the section’s revision stays')
+  assert.ok($$(container, 'button[aria-label="Remove fresh"]').length, 'the bot-wide choice is shown')
+  const managers = document.getElementById('dsp-section-managers').closest('section')
+  assert.ok($$(managers, 'button').some((b) => /^Remove .*Helpers/.test(b.getAttribute('aria-label') || '')),
+    'the section’s saved value stays')
+  await addRole(container, 'Moder')
+  await click(sectionSave(container, 'managers'))
+  const patches = api.find('PATCH', GPATH)
+  assert.equal(patches.length, 2)
+  assert.equal(patches[1].body.expected_rev, 8)
 })
 
 test('without a profile that can be chosen the chooser says what to do', async () => {

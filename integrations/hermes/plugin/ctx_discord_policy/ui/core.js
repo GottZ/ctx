@@ -1778,10 +1778,23 @@ function createPolicyUI(deps) {
       h('p', { id: 'dsp-policy-how', style: S.p }, 'ⓘ ' + how))
   }
 
+  // The server detail ``current`` with the bot-wide members' profile ``value``: its policy's ``general`` and, where
+  // the server has no members' profile of its own, ``members_effective``; everything else of ``current`` as it is.
+  function withGeneral(current, value) {
+    if (!current) return current
+    const next = clone(current)
+    const profiles = (next.policy && next.policy.profiles) || {}
+    next.policy = Object.assign({}, next.policy, { profiles: Object.assign({}, profiles, { general: value,
+      members_effective: profiles.members || value }) })
+    return next
+  }
+
   // Choosing this server's profiles and the bot-wide members' profile (4.1.0): only profiles that pass the
   // member-profile check once prepared can be chosen for members (GET /v1/profiles; the others are shown with their
   // first finding and cannot be chosen); a choice is saved at once to the policy store only, and Hermes'
   // configuration follows when an operator applies it. The backend checks again and refuses what an apply would.
+  // props.onSaved gets the server's detail as the backend returned it, or (the bot-wide profile, which has no detail
+  // of its own) a function of the current detail that sets only the bot-wide fields.
   function ProfileChooser(props) {
     const d = props.detail
     const p = (d.policy && d.policy.profiles) || {}
@@ -1847,10 +1860,9 @@ function createPolicyUI(deps) {
       return call('/v1/bots/' + enc(props.bot) + '/general-profile', { method: 'PUT',
         body: { expected: general, profile: value } }).then(function (r) {
         if (done(r, 'general', 'the bot-wide members’ profile is ' + value) && props.onSaved) {
-          const next = clone(d)
-          next.policy = Object.assign({}, next.policy, { profiles: Object.assign({}, p, { general: value,
-            members_effective: p.members || value }) })
-          props.onSaved(next)
+          // only the bot-wide fields, over the detail as it is when the answer comes: a section saved meanwhile
+          // keeps its newer revision and values (the detail this save started from may be older by then)
+          props.onSaved(function (current) { return withGeneral(current, value) })
         }
       })
     }
@@ -2224,7 +2236,8 @@ function createPolicyUI(deps) {
     return h('div', { style: { display: 'grid', gap: '12px' } }, top,
       h(PolicyPanel, { key: 'policy', detail: base, schema: schema, directory: directory, act: act }),
       base.configured === false ? null : h(ProfileChooser, { key: 'profiles', bot: bot, guild: guild, detail: base,
-        readOnly: readOnly, act: act, onSaved: function (next) { if (next) setBase(next) },
+        readOnly: readOnly, act: act,
+        onSaved: function (next) { if (next) setBase(next) },          // a detail, or a function of the current one
         onConflict: function (c) { setConflict(c || {}) } }),
       h(SettingsTransfer, { key: 'transfer', detail: base, ctx: ctx }),
       body)
