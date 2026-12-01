@@ -384,6 +384,57 @@ def test_members_stay_let_in_across_a_profile_switch_while_both_profiles_pass(wo
     assert GUILD in report.admitted and ROLE in _roles(world), report.pending
 
 
+def _rewrite_routes_to_the_same_profile(world, monkeypatch):
+    """Hermes learns ``history_backfill`` on a route: the next apply writes the members' routes anew with
+    ``history_backfill: false``, to the profile they already lead to; the running gateway keeps the routes it read."""
+    monkeypatch.setattr(hermes_api, "route_capabilities", lambda: (frozenset({"history_backfill"}), False))
+    manage.reconcile(BOT, root=world.root)
+    ours = [r for r in world.read("default")["profile_routes"] if "user_id" not in r]
+    assert ours and all(r["profile"] == "members" and r["history_backfill"] is False for r in ours), ours
+
+
+def test_a_route_written_anew_to_the_same_profile_keeps_that_profile_routed_until_the_restart(world, monkeypatch):
+    """After a same-target rewrite the store names another profile and the former one fails its check: the running
+    gateway still routes members to it, so the hooks still count it as a member profile and the apply takes the
+    server's members out until the restart (red before: the rewrite refreshed the route's write time without a retired
+    record, so the former profile dropped out of the routed set; the hooks no longer served it and the apply kept the
+    member role in Hermes' allowlist)."""
+    admitted(world)
+    _rewrite_routes_to_the_same_profile(world, monkeypatch)
+    assert "members" in manage.routed_member_profiles(world.root)
+    _choose(world, "page", "members2")
+    assert member_ok(world, "members") and instance(world, "members").is_member_profile()
+    _widen(world, "members")
+    report = manage.reconcile(BOT, root=world.root)
+    assert GUILD not in report.admitted and ROLE not in _roles(world), report.pending
+    assert "the running gateway routes members to profile 'members' until it restarts" in report.pending[GUILD]
+    world.restart()
+    assert "members" not in manage.routed_member_profiles(world.root)
+    report = manage.finish(BOT, GUILD, by=OP, root=world.root)
+    assert GUILD in report.admitted and ROLE in _roles(world), report.pending
+
+
+def test_a_same_profile_rewrite_lets_no_one_in_before_the_restart_and_keeps_members_in_while_it_passes(
+        world, monkeypatch):
+    """The normal case: the former profile passes, so members stay let in across the rewrite and the switch. The
+    rewrite changes no write time the route gate reads: a server not let in yet still waits for the restart."""
+    from dsp.managed import ledger
+
+    admitted(world)
+    _rewrite_routes_to_the_same_profile(world, monkeypatch)
+    led = ledger.load(hermes_api.plugin_data_dir(world.root))
+    name = f"ctx_discord_policy:server:{GUILD}:members"
+    assert led["routes"][name]["written_at"] > world.started_at                     # not in force before the restart
+    _choose(world, "page", "members2")
+    report = manage.reconcile(BOT, root=world.root)
+    assert GUILD in report.admitted and ROLE in _roles(world), report.pending
+    manage.pause(BOT, GUILD, by=OP, root=world.root)
+    report = manage.finish(BOT, GUILD, by=OP, root=world.root)                       # a route gate decides again
+    assert GUILD not in report.admitted and "restart the gateway, then finish" in report.pending[GUILD]
+    world.restart()
+    assert GUILD in manage.finish(BOT, GUILD, by=OP, root=world.root).admitted
+
+
 def test_the_discord_pages_name_every_key_the_plugin_writes_into_a_member_profile(tmp_path):
     """``/policy`` shows what the plugin sets in a member profile (``MEMBER_PROFILE_ENTRIES``): every key of the
     configuration manager's wish for it, no other."""

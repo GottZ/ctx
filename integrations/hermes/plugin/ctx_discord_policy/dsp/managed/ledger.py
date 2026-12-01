@@ -6,9 +6,9 @@ values, the value before the plugin's first write (or that there was none) and t
 mappings it created; for a member profile, the folders of its working directory the plugin created
 (``workspace``: ``path`` and ``created``). Routes carry their own mark (the ``ctx_discord_policy:`` name
 prefix); the ledger keeps when each route was last written, which decides when it is in force (``liveness``),
-and, for a members' route a run replaced or took out, the profile it led to and when (``retired``; without a time in
-the intent, until the write is done): the running gateway keeps routing members there until it restarts
-(``manage.routed_member_profiles``).
+and, for a members' route a run wrote anew (to another profile, or to the same one with other fields) or took out,
+the profile it led to and when (``retired``; without a time in the intent, until the write is done): the running
+gateway keeps routing members there until it restarts (``manage.routed_member_profiles``).
 
 The ledger is written before the configuration it describes (an intent record, :func:`intent`) and again
 after it: a write that fails or a crash between the two leaves the ledger claiming an entry the file lacks,

@@ -83,17 +83,19 @@ def in_force(written_at: Optional[float], start: GatewayStart, *, follows_config
 
 def retired_targets(ledger: dict, routes: Optional[list[dict]], stamp: Optional[float]) -> list[dict]:
     """The member profiles the plugin's members' routes (no ``user_id``) led to before a run wrote ``routes``, where
-    a route now leads elsewhere or is gone, as ``{profile, route: its name, until: stamp}``: a gateway that started
-    before ``stamp`` still routes members there, which :func:`routed_profiles` counts until it restarts. ``stamp``
-    None: the write has not happened yet (the run's intent), so any gateway may route there."""
+    a route is written anew (it leads elsewhere, or to the same profile with other fields, such as
+    ``history_backfill``) or is gone, as ``{profile, route: its name, until: stamp}``: a gateway that started before
+    ``stamp`` still routes members there by the former route, which :func:`routed_profiles` counts until it restarts.
+    A route written anew to the same profile counts too: its new write time is not in force for that gateway, so
+    without the record the profile would drop out of the routed set while members still run there. ``stamp`` None:
+    the write has not happened yet (the run's intent), so any gateway may route there."""
     wanted = {e["name"]: e for e in routes or []}
     out = []
     for name, record in (ledger.get("routes") or {}).items():
         old = record.get("entry") if isinstance(record, dict) else None
         if not isinstance(old, dict) or old.get("user_id") is not None or not old.get("profile"):
             continue
-        new = wanted.get(name)
-        if new is None or new.get("profile") != old.get("profile"):
+        if wanted.get(name) != old:
             out.append({"profile": str(old["profile"]), "route": str(name), "until": stamp})
     return out
 
