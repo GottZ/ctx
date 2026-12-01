@@ -151,11 +151,18 @@ def _foreign_route_problems(doc: Any, guild_id: str, checks: dict[str, ProfileCh
     return problems
 
 
+def configuration_lock(root: Optional[Path] = None):
+    """The plugin's configuration lock (threads and processes): held by every run that writes Hermes'
+    configuration or the ledger, and by the settings writer. Not reentrant."""
+    return _file_lock(hermes_api.plugin_data_dir(root) / ledger_mod.LOCKNAME)
+
+
 def apply(desired: Desired, *, root: Optional[Path] = None, dry_run: bool = False,
           start: Optional[GatewayStart] = None, now: Optional[Callable[[], float]] = None,
-          check: Optional[Callable[[str], ProfileCheck]] = None) -> Report:
+          check: Optional[Callable[[str], ProfileCheck]] = None, lock_held: bool = False) -> Report:
     """Bring Hermes' configuration to ``desired``. ``check`` overrides the member-profile check of a profile
-    that is not prepared in this run (tests); a prepared profile is checked as it will be written."""
+    that is not prepared in this run (tests); a prepared profile is checked as it will be written.
+    ``lock_held``: the caller holds :func:`configuration_lock` (it read what ``desired`` comes from under it)."""
     root = Path(root) if root is not None else hermes_api.default_root()
     now = now or hermes_api.now
     report = Report(dry_run=dry_run)
@@ -168,7 +175,7 @@ def apply(desired: Desired, *, root: Optional[Path] = None, dry_run: bool = Fals
     if conflicts:
         raise Refused([f"profile {name!r} is chosen both for members and for operators" for name in conflicts])
     data_dir = hermes_api.plugin_data_dir(root)
-    lock = _file_lock(data_dir / ledger_mod.LOCKNAME) if not dry_run else contextlib.nullcontext()
+    lock = configuration_lock(root) if not (dry_run or lock_held) else contextlib.nullcontext()
     with lock:
         led = ledger_mod.load(data_dir)
         report.let_in = sorted(ledger_mod.let_in(led))
@@ -368,7 +375,7 @@ def release_profiles(*, root: Optional[Path] = None, start: Optional[GatewayStar
     now = now or hermes_api.now
     report = Report(dry_run=dry_run)
     data_dir = hermes_api.plugin_data_dir(root)
-    with (_file_lock(data_dir / ledger_mod.LOCKNAME) if not dry_run else contextlib.nullcontext()):
+    with (configuration_lock(root) if not dry_run else contextlib.nullcontext()):
         work = ledger_mod.load(data_dir)
         if own_routes(hermes_api.read_config_raw(root)):
             raise Refused(["the plugin still has routes in config.yaml; deactivate every server first"])

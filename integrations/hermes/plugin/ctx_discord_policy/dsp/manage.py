@@ -9,6 +9,7 @@ that fails). Callers must have checked that ``by`` is an operator; nothing here 
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import json
 import time
@@ -17,7 +18,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from . import capabilities, config, hermes_api
-from .managed.apply import Refused, Report, apply, release_profiles
+from .managed.apply import Refused, Report, apply, configuration_lock, release_profiles
 from .managed.desired import Desired, Server
 from .store import ops
 from .store.file import OK, PolicyStore, Snapshot, StoreError, _write_atomic
@@ -111,12 +112,17 @@ def plan_for(snapshot: Snapshot, bot_id: str, *, root: Optional[Path] = None,
 
 
 def reconcile(bot_id: str, *, root: Optional[Path] = None, dry_run: bool = False, **kwargs: Any) -> Report:
-    """Bring Hermes' configuration to what the store says, for ``bot_id``."""
-    snapshot = store(root).read()
-    if not snapshot.writable and snapshot.state != "missing":
-        raise Refused([f"the policy store is {snapshot.state} ({snapshot.error}); nothing is written until it "
-                       "is repaired"])
-    return _planned(snapshot, bot_id, root=root, dry_run=dry_run, **kwargs)
+    """Bring Hermes' configuration to what the store says, for ``bot_id``.
+
+    A run that writes reads the store and the operators under the configuration lock and writes under the same
+    hold: of two runs at once (the CLI and ``/policy``, or two operators), the one that writes last read the
+    store last, so a run that read the store before a pause cannot let the paused server's members back in."""
+    with (configuration_lock(root) if not dry_run else contextlib.nullcontext()):
+        snapshot = store(root).read()
+        if not snapshot.writable and snapshot.state != "missing":
+            raise Refused([f"the policy store is {snapshot.state} ({snapshot.error}); nothing is written until it "
+                           "is repaired"])
+        return _planned(snapshot, bot_id, root=root, dry_run=dry_run, lock_held=not dry_run, **kwargs)
 
 
 def _planned(snapshot: Snapshot, bot_id: str, *, root: Optional[Path], dry_run: bool, **kwargs: Any) -> Report:

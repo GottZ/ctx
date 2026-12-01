@@ -394,3 +394,41 @@ def test_server_state_reads_the_store_and_fails_closed(world):
     manage.store_path(world.root).write_text("{damaged", encoding="utf-8")
     with pytest.raises(Exception):
         manage.server_state(GUILD, world.root)
+
+
+# ── two operator actions at once ─────────────────────────────────────────────────────────────────────
+
+
+def test_a_run_that_read_the_store_before_a_pause_cannot_undo_the_pause(world, monkeypatch):
+    """Two operator actions at once (the CLI and ``/policy``, or two operators), on real threads: a run that
+    reads the store and then waits, and a pause that completes meanwhile. The store and the operators are read
+    under the configuration lock, so the pause's run waits for the first one and writes last: the paused
+    server's members stay out."""
+    import threading
+
+    admitted(world)
+    read_done, go = threading.Event(), threading.Event()
+    real_plan_for = manage.plan_for
+
+    def slow_plan_for(snapshot, bot_id, **kw):
+        if threading.current_thread().name == "first":
+            read_done.set()
+            go.wait(10)
+        return real_plan_for(snapshot, bot_id, **kw)
+
+    monkeypatch.setattr(manage, "plan_for", slow_plan_for)
+    out: dict = {}
+    first = threading.Thread(target=lambda: out.setdefault("first", manage.reconcile(BOT, root=world.root)),
+                             name="first")
+    first.start()
+    assert read_done.wait(10)
+    pause = threading.Thread(target=lambda: out.setdefault("pause", manage.pause(BOT, GUILD, by=OP,
+                                                                                 root=world.root)), name="pause")
+    pause.start()
+    pause.join(2.0)                          # either done (no lock around the first run's read) or waiting for it
+    go.set()
+    first.join(10)
+    pause.join(10)
+    assert not first.is_alive() and not pause.is_alive() and "pause" in out
+    assert guild(world)["state"] == "paused"
+    assert ROLE not in roles(world)
