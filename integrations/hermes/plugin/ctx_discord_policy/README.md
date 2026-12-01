@@ -97,6 +97,17 @@ managed only where it is set; set in two places, the plugin refuses until you ke
 Hermes (`hermes_cli.config.is_managed()`) gets nothing written: the plugin says so and shows the entries
 (`plan`).
 
+A member role that is already in `discord.allowed_roles` (or `DISCORD_ALLOWED_ROLES`) without the plugin having
+written it keeps its server pending: remove it there, then finish. While Hermes' allowlist holds a member role of
+a known server that the plugin did not write or no longer owns, deactivating or `uninstall` keeps that server's
+routes, the catch-all route and `multiplex_profiles`; the report names the role. Remove it by hand, then `apply`.
+Never delete `managed.json`: if it is damaged, restore it from a backup or repair its JSON.
+
+A member or operators' profile whose `config.yaml` cannot be prepared (unreadable, or a value such as
+`approvals: off`) is left as it is: the servers that use it stay pending and no new route leads there, while a
+pause or a removal still takes members out. Every admission also needs the general member profile (the catch-all
+route's target) to pass its check.
+
 Every action first records the change in the plugin's store (`policy.json`), then writes Hermes'
 configuration. When that write fails or is refused (a file that does not parse, a package-managed Hermes, a key
 set in two places, a new route into a member profile that fails its check), the change stays recorded as
@@ -222,7 +233,8 @@ afterwards. For the settings page, turn on the plugin's desktop half in Hermes D
 needs the Manage Server permission by default; server admins can open it to other members or roles under Server
 Settings → Integrations. Whatever changes Hermes' configuration (Activate…, Finish activation, Pause, Resume,
 Remove…, Member role, Profiles, Channels, Apply configuration) is for operators; server managers can change the
-bot's name, wake names, reply language and guidance (Identity, Guidance) and ask for activation. A changed
+bot's name, reply language and guidance (Identity, Guidance) and ask for activation; wake names reach Hermes'
+mention patterns, so operators set them (Identity → Wake words…). A changed
 profile or operator list reaches the routes after the next gateway restart.
 
 The settings page (Hermes Desktop: Settings → Plugins → ctx_discord_policy) is behind Hermes' own dashboard

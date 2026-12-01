@@ -16,7 +16,7 @@ public hooks; the protection holds without it. See the README, "How it works" an
   in the operators' profiles, Discord's history backfill off, excluded channels, and, after a gateway restart,
   the server's member role (`@everyone` or a role) and conversation channels. Only the plugin's own entries
   change (a ledger records them), each write is atomic and read back, `plan` shows it first, `uninstall` and
-  `release` give it back.
+  `release` give it back; two operator actions at once write in the order they read the policy store.
 - A check of member profiles: Discord toolsets `[ctx_discord_policy, no_mcp]`, strict file delivery, no other
   plugin, memory provider, context engine, extra media folder or Discord bot of their own, a readable
   `config.yaml`, and Hermes' own resolver agreeing. Members are let in only to profiles that pass, and only
@@ -89,8 +89,8 @@ public hooks; the protection holds without it. See the README, "How it works" an
 - Several bots: the plugin manages the default profile's bot.
 - The settings `bot_messages` (Hermes' `allow_bots` decides; bots it admits run in the general member profile)
   and `locked_profiles` (members are routed only to profiles that pass the member-profile check).
-- Pausing, resuming and changing channels by server managers who are not operators (changes to Hermes'
-  configuration are for operators).
+- Pausing, resuming, changing channels and changing wake names by server managers who are not operators
+  (changes to Hermes' configuration are for operators).
 - Direct messages about a server manager's pause, a worse protection status, a policy file that cannot be used
   and a server model that cannot be used; activation requests and guidance changes remain.
 - In `/policy`: the pages Worklog, Progress and Models; on the profile page Take over, Apply again, Use

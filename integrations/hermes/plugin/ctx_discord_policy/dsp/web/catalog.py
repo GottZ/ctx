@@ -69,7 +69,8 @@ READONLY: tuple[dict[str, Any], ...] = (
     {"path": "conversation.excluded_channels", "label": "Excluded channels", "kind": "channel_list",
      "help": "Channels the bot never answers in."},
     {"path": "identity.wake_names", "label": "Names that wake it", "kind": "text_list",
-     "help": "Messages that start with one of these names address the bot (where Hermes supports it)."},
+     "help": "Messages that start with one of these names address the bot (where Hermes supports it). "
+             "Operators set them in /policy (Identity → Wake words…)."},
 )
 READONLY_PATHS: frozenset[str] = frozenset(r["path"] for r in READONLY) | frozenset(
     {"profiles.set_by", "profiles.set_at"})
