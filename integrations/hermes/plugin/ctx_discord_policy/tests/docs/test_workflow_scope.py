@@ -120,6 +120,17 @@ def test_the_protection_claims_say_where_the_protection_is():
         in text
 
 
+def test_the_readme_claims_for_the_history_backfill_only_what_it_keeps_out():
+    """``history_backfill: false`` keeps the channel history out of members' turns, not the message a member replies
+    to and its text attachments (``tests/contract/test_member_profile.py``); a reply to Hermes' expansion marks is
+    ended, and Hermes keeps an ended turn's prepared text: the README says so where it says what holds."""
+    section = " ".join(_readme().split("## Without the plugin", 1)[1].split("\n## ", 1)[0].split())
+    assert "no text of other people" not in section
+    assert "no channel history joins a member's turn" in section
+    assert "The message a member replies to does" in section and "text attachments" in section
+    assert "`--- Attached Context ---`" in section and "`withheld_prompt`" in section
+
+
 def test_setting_descriptions_name_what_else_acts_on_them():
     schema = _manifest()["config_schema"]
     assert "template" in schema["frame_prompt"]["description"]          # a server's frame template replaces it

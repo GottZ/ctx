@@ -38,15 +38,18 @@ that pass. See the README, "The member-profile check", "Without the plugin" and 
   runs), no account notice is emitted.
 - **What only the loaded plugin closes (the second line).** `@url:`, and `@file:`/`@folder:` with an absolute path
   into the member profile's staging folders and the Hermes root's Desktop pastes: no setting of a profile closes
-  them. `pre_gateway_dispatch` drops a member's message when its text or any text Hermes joins to it before it
-  expands references (the channel history, the message replied to, the sender's display name, the names of
-  attachments) carries an `@` reference Hermes' own parser would expand, or when Hermes reads its command
+  them. `pre_gateway_dispatch` drops a member's message when its text, any text Hermes joins to it before it
+  expands references (the channel history, inlined text attachments, those of the message replied to included,
+  the sender's display name as Hermes labels the message with it), the text of the message replied to or the names
+  of attachments carries an `@` reference Hermes' own parser would expand, or when Hermes reads its command
   (`MessageEvent.get_command`) as a skill or skill bundle of the member profile; the member gets a short reply, at
   most one a minute per member and chat. `pre_llm_call` in a member profile ends a member's turn whose text carries
   a reference or Hermes' marker of an expansion, or while the profile fails its check: a follow-up Hermes queues
   past `pre_gateway_dispatch` while the session runs a turn, an image's description, a voice message's
   transcript. For those, Hermes has fetched or read the content before the plugin ends the turn; the model and the
-  member do not get it.
+  member do not get it (Hermes keeps the prepared text in the member profile's session database, shown in the
+  transcript view). `discord.history_backfill: false` keeps the channel history out of members' turns, not the
+  message a member replies to: Hermes quotes it, and the text of its text attachments, into the turn.
 - **What 4.1.0 checks.** Every key path of a member profile's `config.yaml` is allowed (harmless, or allowed by the
   operator), locked keys are absent, the values the plugin writes are there, and a `${VAR}` reference stands only
   as a provider's whole `api_key` or `base_url` or in `extra_headers`; the same for the configuration as Hermes

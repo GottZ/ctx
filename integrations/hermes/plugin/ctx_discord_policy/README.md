@@ -233,7 +233,8 @@ pings), and the second line of checks. What a member can reach then, in three li
   bundle or while a turn of the session runs. Condition: an Apply after every change of the profile's skills; a
   skill added later can be loaded until then (and makes the check fail, so with the plugin loaded it is closed).
 - **The channel history.** With `discord.history_backfill: false`, which the plugin writes for the whole bot,
-  no text of other people in the channel reaches a member's turn.
+  no channel history joins a member's turn. The message a member replies to does, whoever wrote it: Hermes quotes
+  its text into the turn, and the text of its text attachments (`.txt`, `.md` and the like) as well.
 - **A broken `config.yaml`.** Hermes serves the last good copy it kept, and the plugin's check during an Apply
   makes that the prepared file, unless a wider version of the file is loaded later.
 
@@ -271,10 +272,12 @@ the default profile's and other profiles' attachments are out of reach. No setti
 these folders (read: Hermes fixes their paths), and the plugin does not shorten how long Hermes keeps attachments
 there.
 
-How the loaded plugin holds them back: `pre_gateway_dispatch` drops a non-operator's message when its text, or
-any text Hermes joins to it before it expands references (the channel history it backfills, the message replied
-to, the sender's display name, the names of attachments), carries an `@` reference Hermes' own parser would
-expand, or when Hermes reads its command as a skill or skill bundle of the member profile; the member gets a short
+How the loaded plugin holds them back: `pre_gateway_dispatch` drops a non-operator's message when its text, any
+text Hermes joins to it before it expands references (the channel history it backfills, the text attachments it
+inlines, those of the message replied to included, and the sender's display name as Hermes labels the message
+with it in a shared session, `[`, `]` and `|` dropped), the text of the message replied to or the names of
+attachments carries an `@` reference Hermes' own parser would expand, or when Hermes reads its command as a skill
+or skill bundle of the member profile; the member gets a short
 reply, at most one a minute per member and chat. `pre_llm_call` in a member profile ends a member's turn whose text carries
 such a reference or Hermes' marker of an expansion, and every member turn there while the profile fails its
 check: that covers text that never passed `pre_gateway_dispatch` (a follow-up sent while the session runs a turn,
@@ -288,7 +291,14 @@ transcript).
   check against private addresses) and read the file by the time the plugin ends the turn; the model and the
   member do not get the content, the refusal is the answer.
 - **A reply that quotes a message with `@` reference text** is dropped as well (closed on purpose; a false alarm
-  is possible).
+  is possible). A reply to a message that contains `--- Attached Context ---` or `--- Context Warnings ---`
+  (Hermes' marks of an expansion) is ended by `pre_llm_call`: anyone can have members' replies to their message
+  refused by writing one of them into it.
+- **What Hermes keeps of an ended turn** (read): when `pre_llm_call` ends a member's turn, Hermes stores the text it
+  had prepared, expanded content included (another member's attachment, a fetched page), in the member profile's
+  session database as what the member typed (`state.db`, `display_metadata`, `withheld_prompt`). It does not reach
+  the model, in that turn or a later one; your transcript view shows it, and it stays as long as the session does,
+  whatever Hermes clears from its attachment cache.
 - **A member session that runs across a change** of `terminal.cwd`, the memory settings or
   `display.credits_notices` (the upgrade to 4.1.0 is one) keeps the agent the gateway holds for it, with the
   system prompt it was built with, until the gateway restarts ("Upgrading from 4.0.0").

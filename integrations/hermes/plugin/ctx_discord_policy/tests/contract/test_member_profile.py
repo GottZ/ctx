@@ -636,8 +636,8 @@ def _backfilling(w, monkeypatch) -> list:
 
 def test_the_plugins_configuration_keeps_the_channel_history_out_of_members_turns(hermes, tmp_path, monkeypatch):
     """Without the plugin: with discord.history_backfill: false (written by the plugin), Hermes' adapter fetches
-    no channel history for a member's message, so no text of another message joins the member's turn before
-    Hermes expands references: not on a mention gap, not on a reply."""
+    no channel history for a member's message: not on a mention gap, not on a reply. (The message replied to
+    itself does reach the turn: the next test.)"""
     _test_home(tmp_path, monkeypatch)
     w = build_world(hermes, tmp_path, monkeypatch)
     calls = _backfilling(w, monkeypatch)
@@ -647,6 +647,49 @@ def test_the_plugins_configuration_keeps_the_channel_history_out_of_members_turn
                                       resolved=None, cached_message=None, fail_if_not_exists=False)
     replied = event_for(w, reply)
     assert calls == [] and not getattr(event, "channel_context", None) and not getattr(replied, "channel_context", None)
+
+
+REPLIED_MARK = "SOMEONE-ELSES-MESSAGE-4726"
+REPLIED_FILE_MARK = "SOMEONE-ELSES-TEXT-ATTACHMENT-4727"
+
+
+def test_the_message_a_member_replies_to_and_its_text_attachments_reach_the_turn_without_channel_history(
+        hermes, tmp_path, monkeypatch):
+    """Without the plugin, facts for the documentation: what ``history_backfill: false`` does not keep out. A
+    member's reply brings the text of the message replied to (Hermes' reply pointer, added after the expansion)
+    and the text of that message's text attachments (the adapter inlines them into the member's message, before
+    the expansion) into the member's turn, also when someone else wrote it; no channel history joins it."""
+    _test_home(tmp_path, monkeypatch)
+    w = build_world(hermes, tmp_path, monkeypatch)
+    calls = _backfilling(w, monkeypatch)
+
+    async def read():
+        return f"{REPLIED_FILE_MARK}\n".encode()
+
+    # plumbing (by hand): the adapter's own attachment step instead of the world's stand-in, and an attachment
+    # whose bytes discord.py's Attachment.read would return (no Discord connection)
+    monkeypatch.delattr(w.adapter, "_collect_attachment_media")
+    attachment = SimpleNamespace(id=940000000000000077, filename="notes.txt", content_type="text/plain",
+                                 size=len(REPLIED_FILE_MARK) + 1, url="https://cdn.example.invalid/notes.txt",
+                                 read=read)
+    other = message(w, w.d.role_holder, w.d.channel, 393, REPLIED_MARK, mention=False)
+    other.attachments = [attachment]
+    reply = message(w, w.d.member, w.d.channel, 394, "what does this say?")
+    reply.reference = SimpleNamespace(message_id=393, channel_id=int(w.d.channel.id), guild_id=int(w.d.guild.id),
+                                      resolved=other, cached_message=other, fail_if_not_exists=False)
+    event = event_for(w, reply)
+    assert event.reply_to_text and REPLIED_MARK in event.reply_to_text
+    assert REPLIED_FILE_MARK in event.text                                # inlined before the expansion
+
+    async def context_length(source, session_key):
+        return 100000
+
+    # plumbing (by hand): the model's context length, which the runner asks its model metadata for
+    monkeypatch.setattr(w.runner, "_inbound_model_context_length", context_length, raising=False)
+    turn = str(asyncio.run(w.runner._prepare_profile_scoped_inbound_message_text(
+        event=event, source=event.source, history=[])) or "")
+    assert REPLIED_MARK in turn and REPLIED_FILE_MARK in turn
+    assert calls == [] and not getattr(event, "channel_context", None) and BACKFILL_MARK not in turn
 
 
 def test_red_with_history_backfill_on_the_channel_history_joins_a_members_turn(hermes, tmp_path, monkeypatch):
