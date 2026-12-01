@@ -321,14 +321,32 @@ def test_an_apply_takes_effect_in_the_next_turn_without_a_restart(hermes, tmp_pa
 
 # ── Hermes' resolver on the file an Apply writes ───────────────────────────────────────────────────
 
+def _resolver_module(name: str):
+    """The Hermes module that holds the resolver's name ``name`` (the seam for a gateway's plugin toolsets, the set of
+    newly shipped toolsets): ``tools.toolsets`` since Hermes moved the resolver there, ``hermes_cli.tools_config``
+    before. The tests set such a name where Hermes reads it."""
+    import importlib
+
+    for module_name in ("tools.toolsets", "hermes_cli.tools_config"):
+        try:
+            module = importlib.import_module(module_name)
+        except ImportError:
+            continue
+        if hasattr(module, name):
+            return module
+    raise AssertionError(f"Hermes' resolver has no {name} any more")
+
+
+def _plugin_toolsets_seam():
+    return _resolver_module("_gateway_plugin_toolsets")
+
+
 def _operator_toolset(monkeypatch) -> None:
     """A plugin toolset Hermes knows, such as an operator's tool plugin: Hermes turns it on for a profile's Discord
     turns unless the profile's ``known_plugin_toolsets.discord`` names it (``tools_config._enabled_plugin_toolsets``).
     plumbing (by hand): the toolset comes through Hermes' own seam for the gateway's plugin toolsets
-    (``tools_config._gateway_plugin_toolsets``, which a CLI attached to a gateway reads) instead of a loaded plugin."""
-    from hermes_cli import tools_config
-
-    monkeypatch.setattr(tools_config, "_gateway_plugin_toolsets",
+    (``_gateway_plugin_toolsets``, which a CLI attached to a gateway reads) instead of a loaded plugin."""
+    monkeypatch.setattr(_plugin_toolsets_seam(), "_gateway_plugin_toolsets",
                         lambda: ([("operator_tools", "Operator tools", "Tools of the operator")], {}))
 
 
@@ -518,10 +536,8 @@ def _plugin_toolset_known(monkeypatch, extra: tuple = ()) -> None:
     """The plugin's toolset as a process knows it where the plugin is loaded: the Discord list is then an explicit
     choice (``_explicit_toolsets``), the path on which Hermes adds a newly shipped toolset. plumbing (by hand): through
     Hermes' seam for a gateway's plugin toolsets, as :func:`_operator_toolset`."""
-    from hermes_cli import tools_config
-
     entries = [("ctx_discord_policy", "Ctx Discord Policy", "The plugin's tool")] + list(extra)
-    monkeypatch.setattr(tools_config, "_gateway_plugin_toolsets", lambda: (entries, {}))
+    monkeypatch.setattr(_plugin_toolsets_seam(), "_gateway_plugin_toolsets", lambda: (entries, {}))
 
 
 NEW_TOOL = "fresh_probe"
@@ -534,14 +550,14 @@ def _newly_shipped(monkeypatch, request) -> None:
     Discord turn on either path (``_enable_recently_shipped_toolsets``, ``_recover_platform_native_toolsets``).
     plumbing (by hand): set on Hermes' modules and registry, taken back at the end of the test."""
     import toolsets
-    from hermes_cli import tools_config
     from tools.registry import registry
 
     monkeypatch.setitem(toolsets.TOOLSETS, "fresh_toolset", {"description": "newly shipped", "tools": [NEW_TOOL],
                                                              "includes": []})
     bundle = toolsets.TOOLSETS["hermes-discord"]
     monkeypatch.setitem(bundle, "tools", list(bundle["tools"]) + [NEW_TOOL])
-    monkeypatch.setattr(tools_config, "_RECENTLY_SHIPPED_TOOLSETS", frozenset({"fresh_toolset"}))
+    monkeypatch.setattr(_resolver_module("_RECENTLY_SHIPPED_TOOLSETS"), "_RECENTLY_SHIPPED_TOOLSETS",
+                        frozenset({"fresh_toolset"}))
     schema = {"name": NEW_TOOL, "description": "A tool a Hermes update ships.",
               "parameters": {"type": "object", "properties": {}}}
     registry.register(name=NEW_TOOL, toolset="fresh_toolset", schema=schema, handler=lambda args, **kw: "{}")
