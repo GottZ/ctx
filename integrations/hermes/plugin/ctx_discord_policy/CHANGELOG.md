@@ -2,6 +2,80 @@
 
 Changes of the plugin from 3.0.3 on. Earlier versions are described in the commit history of this directory.
 
+## 4.1.0
+
+The member-profile check becomes an allowlist: of the keys of a member profile's `config.yaml`, of the names its
+`.env` sets and of what its home adds. The plugin writes three more values into member profiles and disables
+their skills for Discord. An operator may allow settings the list does not classify, and chooses member profiles
+only among those that pass. See the README, "The member-profile check" and "Upgrading from 4.0.0".
+
+### Security
+
+- **What a member could reach under 4.0.0.** Hermes expands `@file:`, `@folder:`, `@diff` and `@git:` in a
+  member's message before the turn, whatever the profile's toolsets and admin rights, relative to the member
+  profile's working directory; a member profile without `terminal.cwd` resolved them in the home directory of the
+  user the gateway runs as (executed on Hermes 0.23.2, 0.23.5 and main: a file there reached the turn). `@url:`
+  fetched a page from the host. The context files of that directory (`AGENTS.md`, `CLAUDE.md`, `.hermes.md`,
+  `.cursorrules`) and the profile's `MEMORY.md` and `USER.md` (which a clone of the operator's profile copies)
+  were in members' system prompt. A member who typed `/<skill>` loaded a skill of the member profile into the turn;
+  Hermes asks no admin right for that. The check looked for five known dangers and passed everything else in the
+  profile: hooks, a proxy to another Hermes server, secret-manager and provider commands, a Codex app-server
+  runtime, further skill sources, cron jobs.
+- **What 4.1.0 sets.** In every member profile: `terminal.cwd` on an empty folder of the profile's own (with an
+  empty git repository, so Hermes' search for a repository ends there), `memory.memory_enabled: false`,
+  `memory.user_profile_enabled: false`, and every skill Hermes finds for the profile in
+  `skills.platform_disabled.discord`. With the plugin loaded, `pre_gateway_dispatch` drops a member's message that
+  carries an `@` reference Hermes would expand (Hermes' own parser decides) or a skill command of the member
+  profile, with a short reply.
+- **What 4.1.0 checks.** Every key path of a member profile's `config.yaml` is allowed (harmless, or allowed by the
+  operator), locked keys are absent, the values the plugin writes are there; the `.env` sets only names that may
+  reach members' turns; the home holds no cron jobs, gateway hook handlers or plugin folder but this plugin's; the
+  working directory is the plugin's empty folder; every skill is disabled for Discord; Hermes' own resolver agrees.
+  A key no one classified, a key a newer Hermes adds included, is a finding. A contract test checks every key of
+  the tested Hermes' `DEFAULT_CONFIG` against the list, and the daily run reports a new one as a security finding.
+
+### Added
+
+- The setting `member_profile_keys`: key paths (a path covers what is below it) and `env:<NAME>` names a member
+  profile may carry besides the list; never a locked path or a value the plugin writes, and such an entry counts
+  for nothing (`status` and the settings page name it). The settings page edits it (Operators → Member profiles)
+  with suggestions: the running Hermes' keys the list does not classify, those the plugin leaves to the operator
+  on purpose with the reason, and what the member profiles carry first.
+- The settings page chooses a server's members' and operators' profile and the general member profile, from the
+  profiles that can be chosen, and records the choice in the policy store only; Hermes' configuration follows
+  when an operator applies it.
+- `/policy` names the profiles it does not offer with their first finding ("Not offered") and says what to do when
+  none can be chosen.
+
+### Changed
+
+- A member profile can be chosen only when it passes the check once the plugin has prepared it: `/policy` and the
+  settings page offer only those, and `activate`, `profiles`, `general-profile` and `migrate` refuse another one
+  before anything is written, naming the profiles that can be chosen (4.0.0 recorded a refused profile in the
+  policy store and refused only the route).
+- `terminal.cwd`, `memory.memory_enabled` and `memory.user_profile_enabled` ask for a gateway restart in the
+  report, as routes do: a continuing session keeps the system prompt it was built with (README, "What does not
+  work, or only partly": `hermes -p <member profile> sessions refresh-prompts`).
+- The settings page's schema lists the profiles under `store_only` instead of `readonly`; forms, resets and
+  imports still never write them.
+
+### Fixed
+
+- After a change of a server's member profile or of the general member profile, the plugin dropped the messages
+  of members whom the running gateway still routed to the former profile, until the gateway restarted: its
+  checks asked the policy store which profiles are member profiles, while Hermes reads routes at its start. They
+  now also count the profiles the plugin's routes in force lead to and, until the restart, the former targets of
+  routes it replaced (recorded in `managed.json`); such a profile still has to pass its check. A choice made in
+  `/policy`, on the CLI or on the settings page reaches running members the same way.
+
+### Upgrading from 4.0.0
+
+Members get no answer until an operator runs **Apply configuration** (`/policy` → Status) or
+`hermes ctx-discord-policy apply`, which writes the new values, and the member profile passes the stricter check;
+`hermes ctx-discord-policy status` names what fails, to be removed or, where not locked, allowed with
+`member_profile_keys`. No restart is needed for the values themselves; run `hermes -p <member profile> sessions
+refresh-prompts` so that continuing sessions rebuild their system prompt. README, "Upgrading from 4.0.0".
+
 ## 4.0.0
 
 Members are kept apart by Hermes' own configuration, in the routing pattern Hermes documents, instead of by
