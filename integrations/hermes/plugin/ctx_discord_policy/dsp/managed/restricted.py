@@ -204,10 +204,11 @@ def toolsets_off_form_problem(config: Any) -> Optional[str]:
     """Why the plugin cannot write its entries into the profile's ``agent.disabled_toolsets``, or None: a value that
     is not a YAML list. Hermes reads a text as a single name, or as a list when it is a list literal (``hermes
     config set`` stores one that way); the plugin's list writer would join its entries into the text, which Hermes
-    then reads as one name."""
+    then reads as one name. An empty text counts too: the list writer keeps the text form for it, and the check
+    would refuse what the apply wrote."""
     agent = config.get("agent") if isinstance(config, dict) else None
     value = agent.get(TOOLSETS_OFF_KEY.split(".", 1)[1]) if isinstance(agent, dict) else None
-    if allowed.empty(value) or isinstance(value, list):
+    if value is None or isinstance(value, list):
         return None
     return (f"{TOOLSETS_OFF_KEY} is not a YAML list (Hermes reads a text as one name; `hermes config set` stores a "
             "list as text): write it as a list in config.yaml, then apply")

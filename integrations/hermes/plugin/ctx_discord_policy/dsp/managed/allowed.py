@@ -822,7 +822,7 @@ def _at_least(path: Path_, value: Any, spec: Required, context: Context, present
     if wanted is None:
         return Finding(name, REQUIRED, f"{name} cannot be checked: which toolsets Hermes could give a member's "
                                        "Discord turn cannot be known")
-    if present and not empty(value) and not isinstance(value, list):
+    if present and value is not None and not isinstance(value, list):
         return Finding(name, REQUIRED, f"{name} is {_shown(value)}, not a YAML list: Hermes reads a text as one name; "
                                        "write it as a list in config.yaml, then apply")
     have = {str(v).strip() for v in value} if isinstance(value, list) else set()

@@ -870,7 +870,7 @@ def test_the_operators_entries_stay_and_release_gives_back_only_the_plugins(worl
     assert world.read("fresh")["agent"] == {"disabled_toolsets": ["x_search", "memory"]}
 
 
-@pytest.mark.parametrize("value", ["x_search", "['x_search']"])
+@pytest.mark.parametrize("value", ["x_search", "['x_search']", ""])
 def test_a_list_written_as_text_is_not_added_to_and_keeps_members_out(world, monkeypatch, value):
     """``hermes config set`` stores a list as text, which Hermes reads as one name or as a list literal; the plugin's
     list writer would join its entries into that text. The profile is not prepared, and the check says why."""
