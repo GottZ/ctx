@@ -23,6 +23,7 @@ Nothing here assigns to a Hermes object, wraps a Hermes function or reads a priv
 from __future__ import annotations
 
 import contextlib
+import copy
 import os
 import re
 import time
@@ -440,13 +441,16 @@ def secret(name: str) -> Optional[str]:
 
 # ── what Hermes will give a member turn (read-only; not on the published API, see the module) ─────
 
-def effective_discord_toolsets(home: os.PathLike | str) -> Optional[frozenset[str]]:
+def effective_discord_toolsets(home: os.PathLike | str,
+                               config: Optional[dict[str, Any]] = None) -> Optional[frozenset[str]]:
     """The Discord toolsets Hermes resolves for a turn routed to ``home``: its effective user config (managed
     overlay included, ``hermes_cli.config_effective.load_user_config_effective``, what the gateway reads for
-    a routed turn) through Hermes' own resolver (``hermes_cli.tools_config._get_platform_tools``). Neither is
-    on the published plugin API; there is no public way to ask "what would this profile's turn get", and the
-    member-profile check must not guess it. Read-only; None when either is missing or fails (the check then
-    relies on its own rules)."""
+    a routed turn) through Hermes' own resolver (``hermes_cli.tools_config._get_platform_tools``). ``config``: the
+    profile's ``config.yaml`` as it is about to be written (plain data), taken the way Hermes loads the file
+    (:func:`effective_config`) instead of the file on disk, so the configuration manager asks about what it writes
+    before it lets anyone in. Neither name is on the published plugin API; there is no public way to ask "what would
+    this profile's turn get", and the member-profile check must not guess it. Read-only; None when either is missing
+    or fails (the check then relies on its own rules)."""
     try:
         from hermes_cli.config_effective import load_user_config_effective
         from hermes_cli.tools_config import _get_platform_tools
@@ -454,8 +458,11 @@ def effective_discord_toolsets(home: os.PathLike | str) -> Optional[frozenset[st
         return None
     try:
         with home_override(home):
-            config = load_user_config_effective(config_path(home))
-            return frozenset(str(t) for t in _get_platform_tools(config, "discord"))
+            loaded = load_user_config_effective(config_path(home)) if config is None \
+                else effective_config(copy.deepcopy(config))
+            if loaded is None:
+                return None
+            return frozenset(str(t) for t in _get_platform_tools(loaded, "discord"))
     except Exception:
         return None
 

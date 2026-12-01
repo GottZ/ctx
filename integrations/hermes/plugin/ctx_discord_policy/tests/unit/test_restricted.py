@@ -278,6 +278,58 @@ def test_a_resolver_that_gives_more_is_a_problem(world, monkeypatch):
     assert any("terminal" in p and "Hermes resolves" in p for p in result.problems), result.problems
 
 
+def _resolver(monkeypatch, asked: list) -> None:
+    """Hermes' resolver as it treats a plugin toolset a profile has not seen (``hermes_cli/tools_config.py:
+    _enabled_plugin_toolsets``): on for Discord unless the profile's ``known_plugin_toolsets.discord`` names it. It
+    reads the file on disk, or the data the configuration manager is about to write (``config``)."""
+    def resolve(home, config=None):
+        asked.append("memory" if config is not None else "file")
+        data = config if config is not None else (hermes_api.read_config_plain(home) or {})
+        known = ((data.get("known_plugin_toolsets") or {}).get("discord") or [])
+        return frozenset({"ctx_discord_policy"} | (set() if "operator_tools" in known else {"operator_tools"}))
+    monkeypatch.setattr(hermes_api, "effective_discord_toolsets", resolve)
+
+
+def test_a_run_that_rewrites_a_member_profile_lets_members_in_only_if_hermes_resolver_passes_what_it_writes(
+        world, monkeypatch):
+    """The admitting run (after the restart) also rewrites the member profile, here for a skill installed since:
+    Hermes' resolver is asked about the file as it will be written, so a profile it widens is not let in (red before:
+    the resolver was skipped for a profile the run writes, and the default profile's write admitted the server)."""
+    skills = {"names": frozenset()}
+    monkeypatch.setattr(hermes_api, "skill_names", lambda home: skills["names"])
+    apply(desired(), root=world.root, now=world.now)
+    world.restart()
+    assert apply(desired(), root=world.root, now=world.now).admitted == [GUILD]
+    asked: list = []
+    _resolver(monkeypatch, asked)            # from now on Hermes gives a member's Discord turn the operator's toolset
+    skills["names"] = frozenset({"notes"})
+    preview = apply(desired(), root=world.root, now=world.now, dry_run=True)
+    report = apply(desired(), root=world.root, now=world.now)
+    for result in (preview, report):
+        assert result.admitted == [] and "Hermes resolves these Discord toolsets" in result.pending.get(GUILD, ""), \
+            (result.admitted, result.pending)
+    assert "members" in report.written and "memory" in asked
+    assert ROLE not in (world.read("default").get("discord") or {}).get("allowed_roles", [])
+    assert any("operator_tools" in p for p in check(world).problems)        # the file as written: the same finding
+
+
+def test_a_route_into_a_profile_hermes_resolver_widens_once_prepared_is_refused_in_the_run_that_prepares_it(
+        world, monkeypatch):
+    """Phase A writes routes: a new route into a profile whose prepared file Hermes' resolver widens is refused
+    before anything is written (red before: the route was written; with Hermes admitting everyone, members would run
+    there through the catch-all route without a role)."""
+    world.make_profile("fresh", {"model": {"default": "m"}})
+    _resolver(monkeypatch, [])
+    before = world.text("default")
+    with pytest.raises(Refused) as caught:
+        apply(desired("fresh"), root=world.root, now=world.now)
+    assert any("operator_tools" in p and "would send members to profile 'fresh'" in p for p in caught.value.problems)
+    assert world.text("default") == before
+    world.make_profile("known", {"model": {"default": "m"}, "known_plugin_toolsets": {"discord": ["operator_tools"]}})
+    world.served = world.served + ("known",)
+    apply(desired("known"), root=world.root, now=world.now)                # a profile Hermes keeps narrow passes
+
+
 # ── the configuration, through the allowlist ─────────────────────────────────────────────────────────
 
 @pytest.mark.parametrize("extra, needle", [

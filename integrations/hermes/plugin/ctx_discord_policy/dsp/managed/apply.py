@@ -280,9 +280,10 @@ def apply(desired: Desired, *, root: Optional[Path] = None, dry_run: bool = Fals
                     changes.append(Change(profile, "workspace", "mkdir", after=workspace.path(home)))
                 prepared = hermes_api.to_plain(doc) if (path_exists or changes) else None
                 # The same composition as the check everywhere else (the file as written and as Hermes loads it,
-                # the .env, the home). The home's own findings (Hermes' resolver, which reads the file as it is
-                # now) count once the file is prepared: before this run's write the resolver sees the old file,
-                # and a working directory this run creates is not there yet.
+                # the .env, the home), of the file this run writes: Hermes' resolver is asked about the prepared
+                # data (pending), not the old file on disk, so a server is let in (step 2) and a route written (step
+                # 3) only where Hermes resolves the profile narrowly as it will be; a working directory this run
+                # creates is not there yet.
                 written = any(c.key != "workspace" for c in changes)
                 checks[profile] = check_with_config(profile, home, prepared, unlocked=desired.unlocked,
                                                     platform_plugins=platform_plugins, pending=written,

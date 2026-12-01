@@ -26,7 +26,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from contract.test_without_plugin import GUILD, OP, _forget_plugin_modules, build_world, event_for, message
+from contract.test_without_plugin import (GUILD, OP, _forget_plugin_modules, build_world, event_for, message,
+                                          turn_toolsets)
 
 HOME_MARK = "HOST-HOME-NOTES-4711"
 AGENTS_MARK = "HOST-AGENTS-MD-4712"
@@ -316,6 +317,51 @@ def test_an_apply_takes_effect_in_the_next_turn_without_a_restart(hermes, tmp_pa
     assert HOME_MARK not in out and "outside the allowed workspace" in out
     memory, context = _prompt_parts(w, 363)
     assert MEMORY_MARK not in memory and AGENTS_MARK not in context
+
+
+# ── Hermes' resolver on the file an Apply writes ───────────────────────────────────────────────────
+
+def _operator_toolset(monkeypatch) -> None:
+    """A plugin toolset Hermes knows, such as an operator's tool plugin: Hermes turns it on for a profile's Discord
+    turns unless the profile's ``known_plugin_toolsets.discord`` names it (``tools_config._enabled_plugin_toolsets``).
+    plumbing (by hand): the toolset comes through Hermes' own seam for the gateway's plugin toolsets
+    (``tools_config._gateway_plugin_toolsets``, which a CLI attached to a gateway reads) instead of a loaded plugin."""
+    from hermes_cli import tools_config
+
+    monkeypatch.setattr(tools_config, "_gateway_plugin_toolsets",
+                        lambda: ([("operator_tools", "Operator tools", "Tools of the operator")], {}))
+
+
+def test_an_apply_that_rewrites_the_member_profile_lets_members_in_only_if_hermes_resolver_passes_it(
+        hermes, tmp_path, monkeypatch):
+    """The server is let in and its member profile prepared. Hermes now gives a member's Discord turn a toolset
+    beyond the plugin's, and the next Apply rewrites the member profile as well (a skill installed since): that run
+    asks Hermes' resolver about the file it writes, and takes the members out instead of keeping them in (red before:
+    the resolver was skipped for a profile the run writes, and the run kept the admission)."""
+    _test_home(tmp_path, monkeypatch)
+    w = build_world(hermes, tmp_path, monkeypatch)
+    _member_skill(w)
+    _operator_toolset(monkeypatch)
+    enabled, _tools = turn_toolsets(w, event_for(w, message(w, w.d.member, w.d.channel, 403, "hello")).source)
+    assert "operator_tools" in enabled                                  # what a member's turn gets from Hermes now
+    from dsp.capabilities import Capabilities
+    from dsp.managed import restricted
+    from dsp.managed.apply import apply
+    from dsp.managed.desired import Desired, Server
+    from dsp.managed.liveness import GatewayStart
+
+    desired = Desired(operators=(OP,), general_profile="members", caps=Capabilities(),
+                      servers=(Server(GUILD, "active", "members", member_roles=(GUILD,), conversation_channels=()),))
+    _clear_bridged_env(monkeypatch)
+    try:
+        report = apply(desired, root=w.root, start=GatewayStart(2, time.time() + 60, ("default", "members")))
+        after = restricted.check("members", w.root)
+    finally:
+        _forget_plugin_modules()
+    assert "members" in report.written
+    assert report.admitted == [] and "operator_tools" in report.pending.get(GUILD, ""), (report.admitted,
+                                                                                         report.pending)
+    assert any("Hermes resolves these Discord toolsets" in p and "operator_tools" in p for p in after.problems)
 
 
 # ── profiles Hermes makes ───────────────────────────────────────────────────────────────────────────

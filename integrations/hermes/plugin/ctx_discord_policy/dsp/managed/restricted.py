@@ -166,8 +166,9 @@ def check_config(name: str, config: Optional[dict[str, Any]], *, home: Optional[
 def check(name: str, root: Optional[Path] = None, *, unlocked: Iterable[str] = (),
           prepared: bool = False) -> ProfileCheck:
     """The rules above for profile ``name`` as it is now; with ``prepared``, as it would be once the plugin has
-    prepared it (its values written in a copy of the file, a missing working directory counted as created):
-    whether it can be a member profile at all. Nothing is written either way."""
+    prepared it (its values written in a copy of the file, which Hermes' resolver is asked about too, a missing
+    working directory counted as created): whether it can be a member profile at all. Nothing is written either
+    way."""
     if not hermes_api.valid_profile_name(name):
         return ProfileCheck(str(name), ("not a Hermes profile name",))
     if name != "default" and not hermes_api.profile_exists(name, root):
@@ -269,7 +270,9 @@ def home_problems(name: str, home: Path, *, pending: bool = False, workspace_pen
                   config: Optional[dict[str, Any]] = None) -> list[str]:
     """What the profile's home adds to its configuration: its ``.env``, its hook handlers and plugin folders,
     its working directory, its skills (against ``config``, plain data; not looked at without it), and Hermes'
-    own toolset resolution. ``pending``: the file is about to be written (the resolver still reads the old one);
+    own toolset resolution. ``pending``: ``config`` is the file as it is about to be written, and Hermes' resolver is
+    asked about it (in memory) instead of the file on disk, which still holds the old one: the configuration manager
+    lets members in, and writes routes, only into a profile Hermes resolves narrowly as it will be written;
     ``workspace_pending``: a missing working directory is about to be created."""
     problems = _folder_problems(home) + _cron_problems(home) + _gateway_json_problems(home)
     state, why = workspace.inspect(home)
@@ -280,8 +283,10 @@ def home_problems(name: str, home: Path, *, pending: bool = False, workspace_pen
                         "would resolve members' @file: references and context files in the gateway's own folder")
     if config is not None:
         problems += _skill_problems(home, config)
-    if name != "default" and hermes_api.config_path(home).is_file() and not pending:
-        resolved = hermes_api.effective_discord_toolsets(home)
+    written = pending and config is not None
+    if name != "default" and (written or hermes_api.config_path(home).is_file()):
+        resolved = hermes_api.effective_discord_toolsets(home, config) if written \
+            else hermes_api.effective_discord_toolsets(home)
         if resolved is None:
             if hermes_api.hermes_available():
                 problems.append("Hermes resolves no Discord toolsets for the profile (its resolver failed): what a "
