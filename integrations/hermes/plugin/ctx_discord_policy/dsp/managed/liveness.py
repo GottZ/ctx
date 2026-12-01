@@ -81,10 +81,11 @@ def in_force(written_at: Optional[float], start: GatewayStart, *, follows_config
     return False, "the running gateway started before the route was written; restart the gateway, then finish"
 
 
-def retired_targets(ledger: dict, routes: Optional[list[dict]], stamp: float) -> list[dict]:
+def retired_targets(ledger: dict, routes: Optional[list[dict]], stamp: Optional[float]) -> list[dict]:
     """The member profiles the plugin's members' routes (no ``user_id``) led to before a run wrote ``routes``, where
     a route now leads elsewhere or is gone, as ``{profile, until: stamp}``: a gateway that started before ``stamp``
-    still routes members there, which ``manage.routed_member_profiles`` counts until it restarts."""
+    still routes members there, which ``manage.routed_member_profiles`` counts until it restarts. ``stamp`` None: the
+    write has not happened yet (the run's intent), so any gateway may route there."""
     wanted = {e["name"]: e for e in routes or []}
     out = []
     for name, record in (ledger.get("routes") or {}).items():

@@ -441,6 +441,11 @@ def apply(desired: Desired, *, root: Optional[Path] = None, dry_run: bool = Fals
         if not wanted_names and current_routes:
             work["routes_removed_at"] = None
         work["admitted"] = sorted(admitted)
+        if any(profile == "default" for profile, *_rest in planned):
+            # Members' routes this write replaces or takes out: their former targets count as routed
+            # (manage.serves_members) from now on, without a time while the route may still stand in the file (the
+            # write fails, or the process ends before it is done), through a retry, until a run's write is done.
+            work["retired"] = list(work.get("retired") or ()) + retired_targets(led, default.routes, None)
         ledger_mod.prune(work)
         intent = ledger_mod.intent(led, work)
         ledger_mod.save(data_dir, intent)
@@ -467,11 +472,13 @@ def apply(desired: Desired, *, root: Optional[Path] = None, dry_run: bool = Fals
                     ledger_mod.save(data_dir, intent)
             raise
         stamp = now()
-        if "default" in replaced:
-            retired = still_routed(retired_targets(led, default.routes, stamp) + list(work.pop("retired", None) or ()),
-                                   start, follows_config=desired.caps.routes_follow_config, now=now)
-            if retired:
-                work["retired"] = retired      # members' routes the running gateway still has (manage.serves_members)
+        # The routes stand in the file as this run wants them: a former target without a time gets this write's (a
+        # gateway started after it no longer has the route); those the running gateway may still have stay.
+        former = [dict(r, until=stamp) if isinstance(r, dict) and r.get("until") is None else r
+                  for r in work.pop("retired", None) or ()]
+        retired = still_routed(former, start, follows_config=desired.caps.routes_follow_config, now=now)
+        if retired:
+            work["retired"] = retired          # members' routes the running gateway still has (manage.serves_members)
         for name in changed_routes:
             route_times[name] = {"written_at": stamp, "entry": _entry_of(default, name)}
         if "routes_removed_at" in work and work["routes_removed_at"] is None:

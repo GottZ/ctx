@@ -254,6 +254,43 @@ def test_a_paused_server_is_not_let_back_in_through_its_former_profile(world):
     assert gate(event=event)["action"] == "skip"
 
 
+class _Stopped(BaseException):
+    """The process ends inside the write (a kill): nothing after it runs, no clean-up either."""
+
+
+@pytest.mark.parametrize("stop", ["fails", "process ends"])
+def test_a_profile_switch_whose_default_write_does_not_happen_keeps_the_former_profile_until_a_run_succeeds(
+        world, monkeypatch, stop):
+    """The default profile's write that replaces the members' routes fails, or the process ends in it: config.yaml
+    still routes members to the former profile, and the ledger already holds the new routes. The former profile stays
+    a member profile through that and through a retry that fails again; once a run writes the routes, until the
+    gateway restarts (red before: the ledger's intent replaced the route records without the former target, and both
+    hooks dropped the members Hermes still routes there)."""
+    admitted(world)
+    _choose(world, "page", "members2")
+    real_write = hermes_api.write_config_raw
+
+    def write(home, document):
+        if str(home) == str(world.root):
+            if stop == "fails":
+                raise hermes_api.ConfigNotWritable("simulated failure")
+            raise _Stopped()
+        return real_write(home, document)
+
+    for _attempt in range(2):                                        # the run, and a retry the same way
+        monkeypatch.setattr(hermes_api, "write_config_raw", write)
+        with pytest.raises((hermes_api.ConfigNotWritable, _Stopped)):
+            manage.reconcile(BOT, root=world.root)
+        assert [r["profile"] for r in world.read("default")["profile_routes"]
+                if str(r.get("name")).endswith(f"{GUILD}:members")] == ["members"]
+        assert member_ok(world, "members") and instance(world, "members").is_member_profile()
+    monkeypatch.setattr(hermes_api, "write_config_raw", real_write)
+    manage.reconcile(BOT, root=world.root)
+    assert member_ok(world, "members") and member_ok(world, "members2")    # the running gateway has the old routes
+    world.restart()
+    assert not member_ok(world, "members") and member_ok(world, "members2")
+
+
 def test_the_ledger_forgets_a_former_profile_once_the_gateway_restarted(world):
     admitted(world)
     _choose(world, "discord", "members2")
