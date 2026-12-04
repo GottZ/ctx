@@ -178,10 +178,11 @@ def test_members_keep_running_in_their_profile_until_the_gateway_restarts_whiche
 
 
 def _dispatch(world, text):
-    """``pre_gateway_dispatch`` in the bot's profile for a member's message the gateway routes to ``members``."""
+    """``pre_gateway_dispatch`` for a member's message the gateway routes to ``members``, in that profile's copy
+    (Hermes asks the plugins of the profile a message is routed to)."""
     from types import SimpleNamespace
 
-    gate = hooks.make_pre_gateway_dispatch(instance(world, "default"))
+    gate = hooks.make_pre_gateway_dispatch(instance(world, "members"))
     event = SimpleNamespace(internal=False, text=text, source=SimpleNamespace(
         platform=SimpleNamespace(value="discord"), user_id="100000000000000009", profile="members",
         scope_id=GUILD, guild_id=GUILD))

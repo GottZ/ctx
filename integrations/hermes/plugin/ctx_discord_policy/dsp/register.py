@@ -1,9 +1,10 @@
 """What one profile's copy of the plugin registers with Hermes, all through ``PluginContext``.
 
-* every profile: the CLI (``hermes ctx-discord-policy``), the hooks ``pre_llm_call``, ``pre_tool_call`` and
-  ``transform_llm_output`` (``dsp.policy.hooks``), the members' channel-history tool (``dsp.tools``);
-* the default profile (the bot's) also: ``pre_gateway_dispatch``, the Discord platform handler (``/policy``
-  and the listener that prepares each message's facts) and the read-only RPC methods of the settings page.
+* every profile: the CLI (``hermes ctx-discord-policy``), the hooks ``pre_gateway_dispatch``, ``pre_llm_call``,
+  ``pre_tool_call`` and ``transform_llm_output`` (``dsp.policy.hooks``; Hermes runs ``pre_gateway_dispatch`` with
+  the plugins of the profile a message is routed to), the members' channel-history tool (``dsp.tools``);
+* the default profile (the bot's) also: the Discord platform handler (``/policy`` and the listener that prepares
+  each message's facts) and the read-only RPC methods of the settings page.
 
 Each part registers on its own; a part that fails is logged and the others still register. Nothing here
 protects members' access: that is Hermes' configuration (``dsp.managed``).

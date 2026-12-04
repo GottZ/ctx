@@ -292,7 +292,7 @@ def test_registered_hook_names_match_the_manifest(world):
     manifest = yaml.safe_load((Path(__file__).resolve().parents[2] / "plugin.yaml").read_text(encoding="utf-8"))
     names = set(hooks.hook_names(instance(world)))
     assert names == set(manifest["provides_hooks"])
-    assert set(hooks.hook_names(instance(world, "members"))) == names - {"pre_gateway_dispatch"}
+    assert set(hooks.hook_names(instance(world, "members"))) == names    # Hermes asks the routed profile's plugins
 
 
 def test_member_profiles_hold_the_stream_and_operators_profiles_keep_it(world):

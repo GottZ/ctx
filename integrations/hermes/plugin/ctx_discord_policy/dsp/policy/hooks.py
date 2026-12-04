@@ -2,7 +2,9 @@
 
 Hermes' configuration keeps members apart (``dsp.managed``). The hooks add, through public hook names only:
 
-* ``pre_gateway_dispatch`` (the bot's profile, before Hermes' own authorization): once the plugin manages the
+* ``pre_gateway_dispatch`` (every profile, before Hermes' own authorization; Hermes asks the plugins of the profile
+  the message is routed to, so a member's message reaches the member profile's copy and nothing reaches the
+  default profile's unless it lands there): once the plugin manages the
   configuration, a non-operator's Discord message is dropped when it comes from a server the policy knows but
   does not let in (pending, paused, unbound, deleted), or when its route leads anywhere but a member profile
   that passes its check. That covers what the configuration alone cannot: a pause or deactivation whose
@@ -20,9 +22,10 @@ Hermes' configuration keeps members apart (``dsp.managed``). The hooks add, thro
   (a turn that reached that profile without passing the gateway, such as one Hermes resumes after a restart).
   In a member profile, a non-operator's Discord turn is ended before the model runs when the profile fails its
   check, or when its text carries an ``@`` reference or Hermes' marker of an expansion: text that never passed
-  ``pre_gateway_dispatch`` (a follow-up sent while the member's session runs a turn, which Hermes queues past
-  that hook) or that Hermes adds after it (an image's description, a voice message's transcript). Hermes has
-  read or fetched what those references name by then; the model and the member do not get it.
+  ``pre_gateway_dispatch`` (a command sent while the member's session runs a turn, which Hermes handles past that
+  hook; a turn Hermes takes from its queue of a command) or that Hermes adds after it (an image's description, a
+  voice message's transcript). Hermes has read or fetched what those references name by then; the model and the
+  member do not get it.
 * ``pre_tool_call`` (every profile): in a member profile only the plugin's own tools run (``dsp.tools``); in
   an operators' profile no tool runs for a non-operator's Discord turn once the plugin manages the
   configuration. Any failure blocks (Hermes treats a raising ``pre_tool_call`` as a block as well).
@@ -256,8 +259,8 @@ def _flat(message: Any) -> str:
 
 def member_turn_refusal(instance: Instance, user_message: Any) -> Optional[str]:
     """Why a non-operator's Discord turn in member profile ``instance`` must end before the model runs, or None:
-    the profile fails its check now (a follow-up Hermes queued while the session ran reached the profile without
-    ``pre_gateway_dispatch``), or the turn's text (``user_message``, as ``pre_llm_call`` gets it: the message after
+    the profile fails its check now (a turn can reach the profile without ``pre_gateway_dispatch``: a command sent
+    while the session ran a turn), or the turn's text (``user_message``, as ``pre_llm_call`` gets it: the message after
     Hermes' inbound step, references expanded) carries an ``@`` reference Hermes would expand or Hermes' marker of
     an expansion. Fails closed."""
     try:
@@ -278,7 +281,8 @@ _DECLINED: dict[tuple[str, str], float] = {}
 
 def _may_decline(source: Any) -> bool:
     """At most one short reply per member and chat within :data:`DECLINE_WINDOW`: a member who sends many dropped
-    messages does not get the bot to send as many (process memory only, bounded by :data:`DECLINE_KEEP`)."""
+    messages does not get the bot to send as many (process memory of this profile's copy only, bounded by
+    :data:`DECLINE_KEEP`; a member's messages in one chat are routed to one profile)."""
     key = (str(getattr(source, "chat_id", "") or ""), str(getattr(source, "user_id", "") or ""))
     now = time.monotonic()
     last = _DECLINED.get(key)
@@ -438,8 +442,8 @@ def make_transform_llm_output(instance: Instance):
 
 
 def hook_names(instance: Instance) -> list[str]:
-    names = ["pre_llm_call", "pre_tool_call", "transform_llm_output"]
-    return names + (["pre_gateway_dispatch"] if instance.is_bot_profile else [])
+    """The hooks every profile's copy registers (:func:`register`)."""
+    return ["pre_llm_call", "pre_tool_call", "transform_llm_output", "pre_gateway_dispatch"]
 
 
 def holds_stream(instance: Instance) -> bool:
@@ -459,9 +463,12 @@ def holds_stream(instance: Instance) -> bool:
 
 
 def register(ctx: Any, instance: Instance) -> None:
+    """Every hook in every profile. ``pre_gateway_dispatch`` too: Hermes asks the plugins of the profile a message
+    is routed to (the gateway runs it in that profile's runtime scope, ``get_plugin_manager`` answers for the
+    scope's home), so a member's message routed to a member profile reaches only that profile's copy. Hermes asks
+    one profile's plugins once per message, so the hook acts once."""
     ctx.register_hook("pre_llm_call", make_pre_llm_call(instance))
     ctx.register_hook("pre_tool_call", make_pre_tool_call(instance))
     ctx.register_hook("transform_llm_output", make_transform_llm_output(instance),
                       hold_stream=holds_stream(instance))
-    if instance.is_bot_profile:
-        ctx.register_hook("pre_gateway_dispatch", make_pre_gateway_dispatch(instance))
+    ctx.register_hook("pre_gateway_dispatch", make_pre_gateway_dispatch(instance))

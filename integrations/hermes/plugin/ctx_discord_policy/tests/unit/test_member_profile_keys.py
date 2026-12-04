@@ -222,7 +222,7 @@ def _member_turn_passes(world, monkeypatch) -> bool:
 
 
 def test_the_member_turn_check_in_the_member_profile_takes_the_setting(world, monkeypatch):
-    """``pre_llm_call`` in a member profile asks the same check (a follow-up Hermes queued past the dispatch hook)."""
+    """``pre_llm_call`` in a member profile asks the same check (a turn that never passed the dispatch hook)."""
     _passes_only_with_the_setting(world, lambda: _member_turn_passes(world, monkeypatch))
 
 
