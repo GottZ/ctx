@@ -656,7 +656,12 @@ def dotenv_values(home: os.PathLike | str) -> Optional[dict[str, str]]:
     the plugin looks at nothing but its type, size and access (``os.stat``, ``os.access``). ``{}`` without the file;
     None when it exists but cannot be read: no regular file (a folder, a FIFO), larger than
     :data:`SMALL_FILE_LIMIT`, not readable by this process, or Hermes' reader missing or failing (a check then
-    fails, as for any file of the home it cannot read). Values stay in memory: callers show names only."""
+    fails, as for any file of the home it cannot read). Values stay in memory: callers show names only.
+
+    Hermes' reader answers ``{}`` when its own read fails, as for a file without assignments (the header of
+    comments Hermes writes into a new profile's ``.env`` is one). That answer is taken as it is: it is what Hermes
+    loads into the profile's scope from this file at that moment, which is what the check asks. A read that fails
+    once after ``os.access`` passed is seen by the next check."""
     path = Path(home) / ".env"
     try:
         info = os.stat(path)               # a symbolic link to a file is followed, as Hermes' reader does

@@ -16,7 +16,8 @@ README says what holds on the paths no Discord message takes (GitHub issue #591)
   servers in each served profile's MCP discovery). 4.1.1 did not classify the key: a member profile that carried it
   failed the check, but `member_profile_keys` could allow it. Executed on Hermes main: in a prepared member profile
   the widest value starts no MCP server (no plugin a member profile may enable brings one). The key is locked anyway,
-  as it switches plugins' MCP servers and chooses their tools; `false` (a server turned off) passes.
+  as it switches plugins' MCP servers and chooses their tools; `false` (a server turned off) and empty values
+  pass.
 - **Correction: file delivery to members does not hold without the plugin**, as the README and the manifest of
   4.0.0 to 4.1.1 said. With the member profile's `gateway.strict: true` and `gateway.trust_recent_files: false`,
   Hermes attaches no file outside its media caches to a member's answer, but it trusts the caches of every profile
@@ -62,8 +63,9 @@ README says what holds on the paths no Discord message takes (GitHub issue #591)
 
 ### Upgrading from 4.1.1
 
-Nothing to do. A member profile that carries `plugins.mcp_tools` with anything but `false`, allowed by an entry
-of `member_profile_keys`, fails its check from now on: remove the key from that profile.
+Nothing to do. A member profile that carries `plugins.mcp_tools` with a value other than `false` or an empty one
+(`enabled: true`, a non-empty `include` or `exclude`), allowed by an entry of `member_profile_keys`, fails its check
+from now on: remove the key from that profile.
 
 ## 4.1.1
 
