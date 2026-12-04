@@ -2,6 +2,90 @@
 
 Changes of the plugin from 3.0.3 on. Earlier versions are described in the commit history of this directory.
 
+## 4.1.2
+
+Ready for Hermes' plugin catalog: a key Hermes main added is classified, the daily compatibility run no longer
+reports tests that have nothing to test on a Hermes release as findings, a banner in the catalog's format, and the
+README says what holds on the paths no Discord message takes (GitHub issue #591). It corrects two claims of 4.0.0
+to 4.1.1: file delivery to members does not hold without the plugin, and `pre_gateway_dispatch` did not run for a
+member's message routed to a member profile (it does now).
+
+### Security
+
+- **`plugins.mcp_tools` is locked in member profiles.** Hermes main reads `enabled`, `include` and `exclude` per MCP
+  server of a profile's plugins there (`hermes_cli/mcp_config.py:apply_portable_server_overrides`, laid over the
+  servers in each served profile's MCP discovery). 4.1.1 did not classify the key: a member profile that carried it
+  failed the check, but `member_profile_keys` could allow it. Executed on Hermes main: in a prepared member profile
+  the widest value starts no MCP server (no plugin a member profile may enable brings one). The key is locked anyway,
+  as it switches plugins' MCP servers and chooses their tools; `false` (a server turned off) and empty values
+  pass.
+- **Correction: file delivery to members does not hold without the plugin**, as the README and the manifest of
+  4.0.0 to 4.1.1 said. With the member profile's `gateway.strict: true` and `gateway.trust_recent_files: false`,
+  Hermes attaches no file outside its media caches to a member's answer, but it trusts the caches of every profile
+  of the Hermes root whatever `gateway.strict` says (`gateway/platforms/base.py:validate_media_delivery_path`): a
+  `MEDIA:` line in a member's answer attaches a document of the member profile's cache, the default profile's or
+  any other profile's (executed on Hermes 0.23.2 and main in a process started on the test's Hermes root, as a
+  gateway is). A member lists the member profile's cache with `@folder:`; the other profiles' caches only by a path
+  they know from elsewhere. With the plugin loaded, the member's answer loses its `MEDIA:` lines and host paths
+  before Hermes reads it, and Hermes holds the answer until then (`hold_stream`). No setting of a profile closes
+  the caches; the README lists it under "Waiting on Hermes". The contract test that claimed the opposite read
+  Hermes' delivery check in the test process, whose Hermes root was fixed at its first import, and passed for that
+  reason; it is replaced by one that runs the check in a process of its own, and a test of the plugin's filter
+  follows a member's answer through Hermes' held transform to Hermes' extraction of attachments.
+- **Correction: `pre_gateway_dispatch` did not run for a member's message routed to a member profile** (4.0.0 to
+  4.1.1). Hermes runs the hook with the plugins of the profile a message is routed to; the plugin registered it in
+  the default profile only. Executed on Hermes main, 0.23.6, 0.23.5, 0.23.4 and 0.23.2 through the handler Hermes
+  installs on the bot's adapter: a member's message routed to the member profile, also one sent while their
+  session runs a turn (Hermes' session authority takes it through the same handler), is asked in the member
+  profile; only a message that lands in the default profile (the plugin's routes not in force, an operator's)
+  reached the plugin's hook. What that meant for members routed to a member profile: Hermes read the file, listed
+  the folder or fetched the page an `@` reference names before the member profile's `pre_llm_call` ended the turn
+  (the content reached neither the model nor the member; read: Hermes keeps the prepared text with the ended
+  turn, "What Hermes keeps of an ended turn"); a skill command went on to Hermes, whose `skills.disabled` refuses
+  the skills the plugin disabled; and a pause or removal whose write failed did not keep members out: Hermes still
+  admitted them and routed them to the member profile. Every profile's copy now registers the hook, and Hermes
+  asks the member profile's copy, which drops such a message before Hermes reads anything, with one short reply.
+  The plugin must be installed in the member profile for that (Install). A member profile whose `config.yaml` is
+  lost has no copy of the plugin once Hermes loads that profile's plugins again (a gateway restart): the file
+  enabled it there, so its members' messages are no longer dropped then. The contract tests called the runner's
+  hook method outside any profile scope, where the default profile's plugins answer, and passed for that reason;
+  they now send each message through Hermes' own ingress.
+
+### Fixed
+
+- **The daily compatibility run reported eight security findings for Hermes 0.23.4 and 0.23.5** that were none:
+  four tests of the platform plugins Hermes 0.24.0 installs into every profile skipped themselves there, and the run
+  counts every skipped contract test as a finding. Where the tested Hermes still ships QQ Bot and Weixin in its
+  core and installs neither as a plugin, the tests now assert that and pass; a Hermes whose catalog does not name
+  the plugins while its core no longer ships the platforms fails them, and every other skip stays a finding.
+- **A key Hermes adds counted twice in the daily run**: the red test of the key check compared its whole result with
+  its own made-up keys, so it failed beside the test that names the new key. It compares only what it adds.
+
+### Added
+
+- `integrations/hermes/assets/ctx_discord_policy_card.webp`: the banner in the catalog's 2:1 format, 1200 by 600.
+
+### Changed
+
+- The plugin's workflow tests Hermes v0.23.6, the latest release, on every change instead of v0.23.5; the README's
+  compatibility table says so.
+- The README's "Safety in short" says what holds for sessions no Discord message starts (the API server, cron jobs,
+  local CLI, TUI and Desktop sessions): the plugin's hooks act on Discord turns only, so there Hermes' own rules apply.
+- **A profile's `.env` is read by Hermes' reader only** (`agent.secret_scope.load_env_file`), as the catalog's rule
+  for credential stores asks. The plugin looks at the file's type, size and access, never at its content, and has
+  no reader of its own any more: where Hermes' reader cannot be imported, a member profile's `.env` counts as
+  unreadable and the profile fails its check, as for any file of its home the check cannot read. An unused helper
+  that read the file directly (`dotenv_has_value`) is gone.
+- The README and the check's messages no longer say that Hermes reads `agent.disabled_toolsets` written as text as
+  one name: Hermes reads a text that holds a list literal (what `hermes config set` writes) as that list. The
+  check still asks for a YAML list, the only form the plugin adds its entries to.
+
+### Upgrading from 4.1.1
+
+Nothing to do. A member profile that carries `plugins.mcp_tools` with a value other than `false` or an empty one
+(`enabled: true`, a non-empty `include` or `exclude`), allowed by an entry of `member_profile_keys`, fails its check
+from now on: remove the key from that profile.
+
 ## 4.1.1
 
 Two fixes found while taking 4.1.0 into use (GitHub issue #589). The toolsets of a member profile become an

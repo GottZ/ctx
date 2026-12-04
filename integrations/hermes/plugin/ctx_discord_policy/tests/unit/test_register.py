@@ -52,13 +52,14 @@ def test_the_default_profile_registers_the_platform_handler_and_the_four_read_me
 
 
 def test_a_member_profile_registers_neither_the_platform_handler_nor_rpc(reg, anchor, monkeypatch):
+    """Every hook, ``pre_gateway_dispatch`` too: Hermes asks the plugins of the profile a message is routed to."""
     member_home = anchor.home / "profiles" / "members"
     member_home.mkdir(parents=True)
     monkeypatch.setattr(anchor.mod("hermes_api"), "current_home", lambda: member_home)
     ctx = FakeCtx("members")
     reg.register(ctx)
-    assert ctx.rpc == {} and ctx.platforms == {} and "pre_gateway_dispatch" not in ctx.hooks
-    assert {"pre_llm_call", "pre_tool_call", "transform_llm_output"} <= set(ctx.hooks)
+    assert ctx.rpc == {} and ctx.platforms == {}
+    assert {"pre_llm_call", "pre_tool_call", "transform_llm_output", "pre_gateway_dispatch"} <= set(ctx.hooks)
 
 
 def test_the_platform_handler_installs_every_part_with_the_bot_id_and_one_failure_spares_the_rest(reg, anchor,

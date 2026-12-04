@@ -1,16 +1,42 @@
 """A Hermes-shaped file world for the configuration manager's unit tests (no Hermes needed).
 
-Profiles are directories under ``root``; ``config.yaml`` is read and written with PyYAML. The suite in
-``tests/contract`` repeats the decisive cases against Hermes' real reader, writer and loader.
+Profiles are directories under ``root``; ``config.yaml`` is read and written with PyYAML, a profile's ``.env`` with
+:func:`load_env_file` in the place of Hermes' reader. The suite in ``tests/contract`` repeats the decisive cases
+against Hermes' real reader, writer and loader.
 """
 
 from __future__ import annotations
 
+import sys
+import types
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
 
 import yaml
+
+
+def load_env_file(env_path: Path) -> dict[str, str]:
+    """In the place of Hermes' ``.env`` reader (``agent.secret_scope.load_env_file``, the only code that opens a
+    profile's ``.env`` for the plugin): ``NAME=value`` lines, an ``export`` prefix, ``#`` comments, quotes around a
+    value; invalid UTF-8 read as latin-1; ``{}`` for a file it cannot open, as Hermes answers."""
+    try:
+        raw = Path(env_path).read_bytes()
+    except OSError:
+        return {}
+    try:
+        text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        text = raw.decode("latin-1")
+    out: dict[str, str] = {}
+    for line in text.splitlines():
+        line = line.strip()
+        if line.startswith("export "):
+            line = line[len("export "):].lstrip()
+        name, sep, value = line.partition("=")
+        if sep and name.strip() and not name.startswith("#"):
+            out[name.strip()] = value.strip().strip("\"'")
+    return out
 
 
 @dataclass
@@ -108,6 +134,11 @@ class World:
         # Asked only where a test makes Hermes available: a Hermes that knows no toolset beside the plugin's
         # (its resolver, where a test stubs it, says what it turns on).
         monkeypatch.setattr(api, "toolset_names", lambda: frozenset())
+        # Hermes' .env reader where the plugin imports it (dsp.hermes_api.dotenv_values); only that module is put in
+        # place, so every other Hermes import still finds no Hermes.
+        reader = types.ModuleType("agent.secret_scope")
+        reader.load_env_file = load_env_file
+        monkeypatch.setitem(sys.modules, "agent.secret_scope", reader)
 
     def now(self) -> float:
         return self.clock

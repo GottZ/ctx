@@ -1,8 +1,9 @@
 """The plugin's workflows, and what the README and the manifest say about what they test.
 
-Three files of the plugin live outside its directory: the two workflow files and the banner. The workflow has
-to run when any of them changes (a test of the plugin guards the upstream workflow file), the private-value
-scan has to cover each of them, and the scan has to run again when a pull request's text is edited. Where the
+Four files of the plugin live outside its directory: the two workflow files and the banner, also in the 2:1 format
+of Hermes' plugin catalog. The workflow has to run when any of them changes (a test of the plugin guards the
+upstream workflow file), the private-value scan has to cover each of them, and the scan has to run again when a
+pull request's text is edited. Where the
 README or the manifest describes testing (main does not block, Linux only, when the self-check runs), it says
 what the code and the workflows do.
 """
@@ -18,6 +19,7 @@ OUTSIDE = {
     ".github/workflows/hermes-ctx-discord-policy.yml",
     ".github/workflows/hermes-ctx-discord-policy-upstream.yml",
     "integrations/hermes/assets/ctx_discord_policy.webp",
+    "integrations/hermes/assets/ctx_discord_policy_card.webp",
 }
 
 

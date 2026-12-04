@@ -352,6 +352,12 @@ RULES += _rules(LOCKED, "plugins.host", "an argv prefix the plugin host process 
 RULES += _rules(LOCKED, _under("plugins.entries.*", "allow_tool_override granted_capabilities fork_tools "
                                                     "mcp_allowlist llm allow_gateway_injection allow_platform_actions"),
                 "widens what a loaded plugin may do", "hermes_cli/plugins.py:82; hermes_cli/plugins_injection.py:38")
+# enabled, include and exclude per MCP server of the profile's plugins, laid over them in each served profile's MCP
+# discovery. A member profile enables no plugin that brings a server; false (a server turned off) does no harm.
+RULES += _rules(LOCKED, "plugins.mcp_tools",
+                "switches the MCP servers of the profile's plugins on and chooses which of their tools Hermes registers",
+                "hermes_cli/mcp_config.py:apply_portable_server_overrides; tools/mcp/transport.py:_portable_mcp_servers; "
+                "gateway/run.py:_discover_gateway_mcp_tools")
 
 # secrets
 RULES += _rules(LOCKED, "secrets", "runs a secret manager's command on the host when the profile is entered",
@@ -815,16 +821,17 @@ def _names(names: list[str]) -> str:
 
 def _at_least(path: Path_, value: Any, spec: Required, context: Context, present: bool) -> Optional[Finding]:
     """The finding for a list that must hold at least the names ``context`` gives (``agent.disabled_toolsets``),
-    or None. A YAML list only: Hermes reads a text as a single name (``agent/skill_utils.py:
-    parse_config_string_list``; ``hermes config set`` stores a list as text), and the plugin does not rewrite one."""
+    or None. A YAML list only: the plugin adds its entries to nothing else and does not rewrite a text (Hermes reads
+    a text as a single name, or as a list when it holds a list literal, ``agent/skill_utils.py:
+    parse_config_string_list``; ``hermes config set`` stores a list that way)."""
     name = dotted(path)
     wanted = context.toolsets_off if spec.value is TOOLSETS_OFF else spec.value
     if wanted is None:
         return Finding(name, REQUIRED, f"{name} cannot be checked: which toolsets Hermes could give a member's "
                                        "Discord turn cannot be known")
     if present and value is not None and not isinstance(value, list):
-        return Finding(name, REQUIRED, f"{name} is {_shown(value)}, not a YAML list: Hermes reads a text as one name; "
-                                       "write it as a list in config.yaml, then apply")
+        return Finding(name, REQUIRED, f"{name} is {_shown(value)}, not a YAML list: the plugin adds its entries to a "
+                                       "YAML list only; write it as a list in config.yaml, then apply")
     have = {str(v).strip() for v in value} if isinstance(value, list) else set()
     missing = sorted(set(wanted) - have)
     if not missing:

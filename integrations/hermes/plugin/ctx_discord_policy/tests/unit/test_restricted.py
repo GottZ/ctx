@@ -3,7 +3,10 @@ resolver, and the check of a profile as the plugin would prepare it (no Hermes n
 
 from __future__ import annotations
 
+import builtins
 import os
+import sys
+import types
 from pathlib import Path
 
 import pytest
@@ -952,6 +955,59 @@ def test_an_unreadable_env_is_a_problem(world):
     (world.home("members") / ".env").mkdir()
     result = check(world)
     assert any(".env cannot be read" in p for p in result.problems), result.problems
+
+
+def test_without_hermes_reader_an_env_cannot_be_read_and_the_profile_fails(world, monkeypatch):
+    """Only Hermes' reader (``agent.secret_scope.load_env_file``) reads a profile's ``.env``. Where it cannot be
+    imported, the file counts as unreadable and the member profile fails, as for any file of the home the check
+    cannot read; a profile without a ``.env`` still passes."""
+    monkeypatch.setitem(sys.modules, "agent.secret_scope", None)          # importing it raises ImportError
+    home = world.home("members")
+    (home / ".env").write_text("OPENROUTER_API_KEY=k\n", encoding="utf-8")
+    assert hermes_api.dotenv_values(home) is None
+    result = check(world)
+    assert not result.ok and any(".env cannot be read" in p for p in result.problems), result.problems
+    (home / ".env").unlink()
+    assert hermes_api.dotenv_values(home) == {} and check(world).ok
+
+
+def test_only_hermes_reader_opens_the_env(world, monkeypatch):
+    """The plugin looks at the ``.env``'s type, size and access only; its content comes from Hermes' reader."""
+    home = world.home("members")
+    path = home / ".env"
+    path.write_text("OPENROUTER_API_KEY=k\n", encoding="utf-8")
+    opened = []
+    real_open, real_os_open = builtins.open, os.open
+
+    def spy_open(file, *args, **kwargs):
+        opened.append(os.fspath(file) if not isinstance(file, int) else file)
+        return real_open(file, *args, **kwargs)
+
+    def spy_os_open(file, *args, **kwargs):
+        opened.append(os.fspath(file))
+        return real_os_open(file, *args, **kwargs)
+
+    reader = types.ModuleType("agent.secret_scope")
+    reader.load_env_file = lambda env_path: {"OPENROUTER_API_KEY": "from Hermes"}       # opens nothing itself
+    monkeypatch.setitem(sys.modules, "agent.secret_scope", reader)
+    with monkeypatch.context() as spied:
+        spied.setattr(builtins, "open", spy_open)
+        spied.setattr(os, "open", spy_os_open)
+        values = hermes_api.dotenv_values(home)
+    assert values == {"OPENROUTER_API_KEY": "from Hermes"}
+    assert os.fspath(path) not in opened, opened
+
+
+def test_an_env_this_process_may_not_read_is_unreadable(world, monkeypatch):
+    """Hermes' reader answers ``{}`` for a file it cannot open; the check must not read that as "sets nothing"."""
+    home = world.home("members")
+    path = home / ".env"
+    path.write_text("OPENROUTER_API_KEY=k\n", encoding="utf-8")
+    real_access = os.access
+    monkeypatch.setattr(os, "access", lambda p, mode, *a, **k: False if os.fspath(p) == os.fspath(path)
+                        else real_access(p, mode, *a, **k))
+    assert hermes_api.dotenv_values(home) is None
+    assert any(".env cannot be read" in p for p in check(world).problems)
 
 
 def test_without_hermes_only_the_names_the_plugin_knows_are_decided(world):

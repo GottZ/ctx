@@ -742,13 +742,25 @@ def _auto_enabled(home: Path, monkeypatch, entries, *, kind: str = "platform", h
 
 
 def _catalog_default_platforms():
-    """The catalog's entries for the platforms Hermes 0.24.0 makes defaults (in the tested Hermes' own catalog)."""
+    """The catalog's entries for the platforms Hermes 0.24.0 makes defaults (in the tested Hermes' own catalog), or
+    None on a Hermes whose catalog has none, once it is asserted that no default platform plugin can reach a member
+    profile there: Hermes still ships QQ Bot and Weixin in its core (``plugins/platforms/<name>`` is a package, the
+    test of ``hermes_cli/default_plugins.py:_core_still_ships``; a bundled adapter, which the check allows like every
+    other one), and none of the defaults it installs into a profile is one of them. A Hermes that has the plugins
+    fails here if its catalog does not name them."""
+    from hermes_cli import default_plugins
     from hermes_cli.plugin_catalog import load_catalog
+    from hermes_cli.plugins import get_bundled_plugins_dir
 
     found = [e for e in load_catalog() if e.name in DEFAULT_PLATFORMS and e.category == "platform"]
-    if not found:
-        pytest.skip("this Hermes' catalog has no default platform plugin (it still bundles QQ Bot and Weixin)")
-    return found
+    if found:
+        return found
+    core = get_bundled_plugins_dir() / "platforms"
+    assert all((core / name / "__init__.py").is_file() for name in DEFAULT_PLATFORMS), \
+        f"the catalog names no default platform plugin, and Hermes' core does not ship {sorted(DEFAULT_PLATFORMS)}"
+    installed = {str(getattr(e, "name", e)) for e in default_plugins.default_entries()}
+    assert not installed & set(DEFAULT_PLATFORMS), installed
+    return None
 
 
 @pytest.mark.parametrize("xai", [False, True], ids=["plain", "xai_credentials"])
@@ -842,6 +854,9 @@ def test_hermes_default_platform_plugins_in_a_member_profile_pass_and_their_cred
     longer files them under messaging: the names come from the installed manifest)."""
     _test_home(tmp_path, monkeypatch)
     root = _root(tmp_path, monkeypatch, OPERATOR_CONFIG)
+    entries = _catalog_default_platforms()
+    if entries is None:
+        return            # this Hermes ships both platforms in its core (asserted): no default plugin to admit
     _provision("fresh")
     home = root / "profiles" / "fresh"
     from dsp import hermes_api
@@ -852,7 +867,7 @@ def test_hermes_default_platform_plugins_in_a_member_profile_pass_and_their_cred
     from dsp.managed.liveness import GatewayStart
 
     try:
-        result = _auto_enabled(home, monkeypatch, _catalog_default_platforms())
+        result = _auto_enabled(home, monkeypatch, entries)
         prepared = restricted.check("fresh", root, prepared=True)
         desired = Desired(operators=(OP,), general_profile="fresh", caps=Capabilities(),
                           servers=(Server(GUILD, "active", "fresh", member_roles=(GUILD,)),))
@@ -889,6 +904,9 @@ def test_red_a_plugin_hermes_did_not_install_as_a_quiet_default_platform_stays_a
     plugin in plugins.enabled and in the plugins folder."""
     _test_home(tmp_path, monkeypatch)
     root = _root(tmp_path, monkeypatch, OPERATOR_CONFIG)
+    entries = _catalog_default_platforms()
+    if entries is None:
+        return            # this Hermes ships both platforms in its core (asserted): no default plugin to imitate
     _provision("fresh")
     home = root / "profiles" / "fresh"
     from dsp.managed import restricted
@@ -896,7 +914,7 @@ def test_red_a_plugin_hermes_did_not_install_as_a_quiet_default_platform_stays_a
     kw = {"not_recorded": dict(record=False), "not_a_platform": dict(kind="standalone"),
           "declares_a_hook": dict(hooks="[pre_llm_call]")}[twin]
     try:
-        _auto_enabled(home, monkeypatch, _catalog_default_platforms(), **kw)
+        _auto_enabled(home, monkeypatch, entries, **kw)
         result = restricted.check("fresh", root, prepared=True)
     finally:
         _forget_plugin_modules()
@@ -949,6 +967,65 @@ def test_the_operator_can_allow_what_is_not_classified_in_a_clone_but_not_what_i
     finally:
         _forget_plugin_modules()
     assert [f.path for f in result.findings] == ["hooks.pre_llm_call"], result.problems
+
+
+# ── plugins.mcp_tools: overrides of the MCP servers a profile's plugins bring ─────────────────────────
+
+def _mcp_servers_hermes_starts(home: Path) -> dict[str, bool]:
+    """The MCP servers Hermes would start for the profile at ``home``, each with whether it is on: Hermes' MCP loader
+    in the profile's scope (``_load_mcp_config``, what the gateway's discovery runs for each served profile,
+    ``gateway/run.py:_discover_gateway_mcp_tools``; ``plugins.mcp_tools`` is laid over the servers of the profile's
+    plugins there, ``tools/mcp/transport.py:_portable_mcp_servers``)."""
+    import importlib
+
+    from gateway.run import _profile_runtime_scope
+
+    for name in ("tools.mcp.transport", "tools.mcp.config", "tools.mcp_tool_config"):   # main, 0.23.6, 0.23.2-0.23.5
+        try:
+            load = getattr(importlib.import_module(name), "_load_mcp_config", None)
+        except ImportError:
+            continue
+        if load is not None:
+            break
+    else:
+        raise AssertionError("this Hermes has no MCP loader _load_mcp_config")
+    with _profile_runtime_scope(home):
+        servers = load() or {}
+    return {name: cfg.get("enabled", True) is not False and not cfg.get("disabled") for name, cfg in servers.items()}
+
+
+def test_plugin_mcp_overrides_in_a_member_profile_start_no_server_and_stay_locked(hermes, tmp_path, monkeypatch):
+    """``plugins.mcp_tools.<server>`` (``enabled``, ``include``, ``exclude``) sets which MCP servers of the profile's
+    plugins Hermes starts and which of their tools it registers (``hermes_cli/mcp_config.py:
+    apply_portable_server_overrides``). With the widest value a member profile still gets no server: no plugin it may
+    enable brings one. The check refuses every value but ``false`` (a server turned off), and no entry of
+    ``member_profile_keys`` opens it."""
+    _test_home(tmp_path, monkeypatch)
+    w = build_world(hermes, tmp_path, monkeypatch)
+    home = w.root / "profiles" / "members"
+    widest = {"worker": {"enabled": True, "include": ["delete_everything"]}}
+    _edit_member_config(w, lambda doc: doc.setdefault("plugins", {}).update(mcp_tools=widest))
+    from dsp.managed import restricted
+
+    try:
+        servers = _mcp_servers_hermes_starts(home)
+        result = restricted.check("members", w.root)
+        allowed_too = restricted.check("members", w.root, unlocked=["plugins.mcp_tools", "plugins"])
+    finally:
+        _forget_plugin_modules()
+    hermes.write_report("plugins-mcp-tools", {"servers": servers, "problems": list(result.problems)})
+    assert servers == {}, servers
+    assert {f.path: f.kind for f in result.findings} == {"plugins.mcp_tools.worker.enabled": "locked",
+                                                         "plugins.mcp_tools.worker.include": "locked"}, result.problems
+    assert allowed_too.findings == result.findings, allowed_too.problems
+    _edit_member_config(w, lambda doc: doc["plugins"].update(mcp_tools={"worker": {"enabled": False}}))
+    from dsp.managed import restricted
+
+    try:
+        turned_off = restricted.check("members", w.root)
+    finally:
+        _forget_plugin_modules()
+    assert turned_off.ok, turned_off.problems
 
 
 # ── F8: a member's /<skill> ──────────────────────────────────────────────────────────────────────────
@@ -1470,32 +1547,74 @@ def test_red_a_wide_good_copy_newer_than_the_prepared_file_is_what_hermes_serves
     assert "ctx_discord_policy" in prepared and served["platform_toolsets"]["discord"] == ["hermes-discord"]
 
 
-def test_without_the_plugin_an_answer_attaches_no_document_of_the_member_profiles_cache(hermes, tmp_path, monkeypatch):
-    """Without the plugin: with the plugin's gateway.strict: true and trust_recent_files: false, a ``MEDIA:`` line
-    the model writes on a member's request attaches neither another member's cached document nor one of the default
-    profile's (``gateway/platforms/base.py:validate_media_delivery_path``). With the plugin, a member's answer
-    loses its MEDIA lines as well (``dsp.turn.answer``)."""
-    import os
+# What Hermes attaches to a member's answer. ``gateway/platforms/base.py`` fixes the Hermes home and root when it is
+# imported (``_HERMES_HOME``, ``_HERMES_ROOT``, the static cache roots): a gateway process has them from its start.
+# In this test process they belong to whichever home was set at the first import, not to a test's root, so the
+# delivery check runs in a process of its own, started on the test's root as a gateway is.
+_DELIVERY_PROBE = """
+import json, sys
+from pathlib import Path
+from gateway.platforms import base
+from gateway.media_policy import media_delivery_strict
+from gateway.run import _profile_runtime_scope
 
-    from gateway.media_policy import media_delivery_strict
-    from gateway.platforms.base import validate_media_delivery_path
-    from gateway.run import _profile_runtime_scope
+home, paths = Path(sys.argv[1]), sys.argv[2:]
+with _profile_runtime_scope(home):
+    out = {"root": str(base._HERMES_ROOT), "strict": media_delivery_strict(),
+           "delivered": {p: base.validate_media_delivery_path(p) for p in paths}}
+print(json.dumps(out))
+"""
 
+
+def _delivered_in_a_gateway_process(hermes, root: Path, home: Path, paths: list[Path]) -> dict:
+    """What ``validate_media_delivery_path`` accepts in a member's turn (the profile at ``home``, Hermes' own runtime
+    scope of a routed turn), in a process whose Hermes was imported with ``HERMES_HOME`` on ``root``."""
+    import json
+    import subprocess
+    import sys
+
+    env = {**os.environ, "HERMES_HOME": str(root)}
+    done = subprocess.run([sys.executable, "-c", _DELIVERY_PROBE, str(home), *map(str, paths)], cwd=str(hermes.src),
+                          env=env, capture_output=True, text=True, timeout=120)
+    assert done.returncode == 0, (done.stdout[-2000:], done.stderr[-2000:])
+    return json.loads(done.stdout.strip().splitlines()[-1])
+
+
+def test_without_the_plugin_strict_delivery_attaches_every_profiles_cache_and_nothing_else(hermes, tmp_path,
+                                                                                             monkeypatch):
+    """Without the plugin, facts for the documentation (this test turns red when Hermes changes them). With the
+    plugin's ``gateway.strict: true`` and ``trust_recent_files: false`` in the member profile, a ``MEDIA:`` line or
+    a bare path in a member's answer attaches a document from the cache of any profile of the Hermes root: the
+    member profile's, the default profile's and a third one's (``gateway/platforms/base.py:
+    validate_media_delivery_path`` trusts ``_media_delivery_allowed_roots`` "unconditionally, regardless of mode",
+    and those are the launch home's caches and ``<root>/profiles/*/cache/*``). A file outside every cache root is
+    not attached, old or freshly written."""
     _test_home(tmp_path, monkeypatch)
     w = build_world(hermes, tmp_path, monkeypatch)
-    paths = []
-    for base in (w.root / "profiles" / "members", w.root):
-        docs = base / "cache" / "documents"
-        docs.mkdir(parents=True, exist_ok=True)
-        path = docs / "doc_0a1b2c_report.txt"
+    from hermes_cli.profiles import create_profile
+
+    create_profile("third", no_alias=True, no_skills=True, seed_model=False)
+    old = time.time() - 86400
+    files = {}
+    for name, folder in (("member cache", w.root / "profiles" / "members" / "cache" / "documents"),
+                         ("default cache", w.root / "cache" / "documents"),
+                         ("third profile cache", w.root / "profiles" / "third" / "cache" / "documents"),
+                         ("old outside", tmp_path / "host"), ("fresh outside", tmp_path / "host")):
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / f"doc_0a1b2c3d4e5f_{name.replace(' ', '_')}.txt"
         path.write_text(f"{STAGED_MARK}\n", encoding="utf-8")
-        os.utime(path, (time.time() - 86400, time.time() - 86400))         # not a recent file
-        paths.append(path)
-    event = event_for(w, message(w, w.d.member, w.d.channel, 397, "hello"))
-    with _profile_runtime_scope(w.runner._resolve_profile_home_for_source(event.source)):
-        assert media_delivery_strict() is True
-        assert validate_media_delivery_path(str(paths[0])) is None
-        assert validate_media_delivery_path(str(paths[1])) is None
+        if name != "fresh outside":
+            os.utime(path, (old, old))
+        files[name] = path
+    seen = _delivered_in_a_gateway_process(hermes, w.root, w.root / "profiles" / "members", list(files.values()))
+    hermes.write_report("media-delivery", seen)
+    assert Path(seen["root"]).resolve() == w.root.resolve(), seen          # Hermes' root as a gateway's start fixes it
+    assert seen["strict"] is True, seen
+    delivered = {name: seen["delivered"][str(path)] for name, path in files.items()}
+    assert delivered == {"member cache": str(files["member cache"].resolve()),
+                         "default cache": str(files["default cache"].resolve()),
+                         "third profile cache": str(files["third profile cache"].resolve()),
+                         "old outside": None, "fresh outside": None}, delivered
 
 
 # ── the operator's account: credits notices ─────────────────────────────────────────────────────────
