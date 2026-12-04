@@ -1,8 +1,16 @@
-"""Pages of ``/policy``: the page model, the panel registry, the start/status/confirmation pages, the
-lifecycle actions (activate, request, pause/resume, unbind) and the dispatcher.
+"""Pages of ``/policy``: the page model, the panel registry, the start and status pages, the operator's
+lifecycle actions (activate, finish, pause, resume, remove) and the dispatcher.
 
-Settings panels live in :mod:`.pages`, one module each; :mod:`.pages.progress` is the complete example.
-How a panel is added (the pattern S9 follows):
+Two write paths, chosen by the setting a control names (:mod:`.perms`):
+
+* settings of the policy file only (name, wake words, guidance, …): :meth:`Ctx.write` and friends, through
+  ``dsp.store.ops``; they refuse every setting that changes Hermes' configuration;
+* everything that changes Hermes' configuration (activation, pause, channels, member role, profiles): only an
+  operator, only through :mod:`dsp.manage` (:meth:`Ctx.run_config`). The change is first previewed on a copy of
+  the policy file (:func:`.managed_view.preview`); a change Hermes' configuration would refuse is refused
+  before anything is written.
+
+Settings panels live in :mod:`.pages`, one module each. How a panel is added:
 
 1. a page builder ``def my_page(ctx: Ctx) -> Page`` that lists fields and :class:`Control` s; every control
    names the :mod:`.perms` setting that governs it, so a caller only sees what :data:`perms.TABLE` allows;
@@ -10,13 +18,13 @@ How a panel is added (the pattern S9 follows):
    and the summary row on the start page (only for callers who may use ``setting``) and the
    ``/policy page:`` choice;
 3. one ``@action(name, setting, mutates=True, page=key)`` handler per control and, for forms,
-   :meth:`Ctx.open_modal` plus one ``@modal_action(name, setting, page=key)`` handler; handlers write
-   through :meth:`Ctx.write`, which re-checks the caller's rights for exactly the written schema paths, the
-   server's state and the panel's ``rev``;
+   :meth:`Ctx.open_modal` plus one ``@modal_action(name, setting, page=key)`` handler;
 4. import the module in :mod:`.pages` (``pages/__init__.py``).
 
 The dispatcher (:func:`handle_component`, :func:`handle_modal`) re-resolves the caller's role on every
-interaction; the server always comes from the interaction, never from the ``custom_id``.
+interaction (the operator list is read from Hermes' configuration each time), refuses a control whose
+settings revision is not the server's current one, and takes the server from the interaction, never from the
+``custom_id``.
 """
 
 from __future__ import annotations
@@ -25,23 +33,27 @@ import asyncio
 import io
 import logging
 import re
+import time
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Awaitable, Callable, Optional
 
-from .. import config
-from ..policy.routes import snowflake
+from .. import config, manage
 from ..store import ops
 from ..store.file import CORRUPT, DOWNGRADE, ConflictError, Snapshot, StoreError
-from ..store.schema import HARD_PROMPT_LIMIT, SchemaError
-from . import items, modals, perms
+from ..store.schema import HARD_PROMPT_LIMIT, SchemaError, snowflake
+from . import items, managed_view, modals, perms
 
 logger = logging.getLogger("ctx_discord_policy")
 
 VIEW_TIMEOUT = 840.0           # non-persistent fallback: just under Discord's 15-minute interaction token
-DEFER_AFTER = 1.5              # seconds a write may take before the answer is deferred (Discord allows 3)
-_CONTROL = re.compile(r"[\x00-\x1f\x7f\x85\u2028\u2029]+")
-_TONES = {"active": 0x2ECC71, "paused": 0xF1C40F, "inactive": 0x95A5A6, "error": 0xE74C3C, "neutral": 0x5865F2}
+DEFER_AFTER = 1.5              # seconds a slow step may take before the answer is deferred (Discord allows 3)
+DRAFT_TTL = 1800.0             # an activation being prepared is kept this long (process memory only)
+DRAFT_MAX = 256
+PER_PAGE = 25
+_CONTROL = re.compile(r"[\x00-\x1f\x7f\x85  ]+")
+_TONES = {"active": 0x2ECC71, "pending": 0x3498DB, "paused": 0xF1C40F, "inactive": 0x95A5A6, "error": 0xE74C3C,
+          "neutral": 0x5865F2}
 _STYLES = ("primary", "secondary", "success", "danger")
 
 
@@ -59,7 +71,7 @@ class Control:
     emoji: Optional[Any] = None
     options: tuple = ()            # select: (label, value, description, default[, emoji]) tuples
     placeholder: Optional[str] = None
-    mutates: bool = False          # hidden while the store is read-only (damaged or newer schema)
+    mutates: bool = False          # hidden while the store is read-only; refused when the revision changed
     min_values: int = 1
     max_values: int = 1
     defaults: tuple = ()           # channel/role select: preselected ids
@@ -87,6 +99,7 @@ class Panel:
     build: Callable[["Ctx"], Page]
     emoji: Optional[str] = None
     summary: Optional[Callable[[dict, "Ctx"], str]] = None   # one line on the start page
+    needs_report: bool = False     # the page shows the configuration manager's dry run
 
 
 @dataclass(frozen=True)
@@ -136,7 +149,7 @@ def modal_action(name: str, setting: str, *, page: str = "home"):
     return decorate
 
 
-# ── interaction context ──────────────────────────────────────────────────────────────────────────────
+# ── text helpers ─────────────────────────────────────────────────────────────────────────────────────
 
 
 def clean(value: Any, limit: int = 100, *, escape: bool = True) -> str:
@@ -165,6 +178,82 @@ def who(by: Any) -> str:
     return f"<@{text}>" if snowflake(text) else ("the host command line" if text == "cli" else "someone")
 
 
+def code(value: Any, limit: int = 64) -> str:
+    return f"`{clean(value, limit, escape=False)}`"
+
+
+def role_text(role: Optional[str], guild_id: str) -> str:
+    if not role:
+        return "not chosen"
+    return "@everyone (everyone in the server)" if str(role) == str(guild_id) else f"<@&{role}>"
+
+
+def lines_block(lines: list, limit: int = 1000) -> str:
+    text = "\n".join(str(line) for line in lines)
+    if len(text) > limit - 8:
+        text = text[: limit - 12] + "\n…"
+    return f"```\n{text}\n```"
+
+
+_STATE_WORD = {"unbound": "not active", "pending": "activation started", "active": "active", "paused": "paused"}
+
+
+# ── activation drafts (the operator's choices before anything is written) ────────────────────────────
+
+
+@dataclass
+class Draft:
+    token: str
+    guild_id: str
+    user_id: str
+    role: Optional[str] = None
+    members: Optional[str] = None      # chosen member profile; None: the stored one or the general profile
+    created: float = field(default_factory=time.monotonic)
+
+
+class Drafts:
+    """Activations being prepared, per binding, in process memory (a restart drops them: start again)."""
+
+    def __init__(self) -> None:
+        self._drafts: dict[str, Draft] = {}
+
+    def new(self, guild_id: str, user_id: str, **values: Any) -> Draft:
+        self._prune()
+        token = items.token()
+        draft = Draft(token, str(guild_id), str(user_id), **values)
+        self._drafts[token] = draft
+        return draft
+
+    def get(self, token: str, guild_id: str, user_id: str) -> Optional[Draft]:
+        self._prune()
+        draft = self._drafts.get(str(token))
+        if draft is None or draft.guild_id != str(guild_id) or draft.user_id != str(user_id):
+            return None
+        return draft
+
+    def drop(self, token: str) -> None:
+        self._drafts.pop(str(token), None)
+
+    def _prune(self) -> None:
+        now = time.monotonic()
+        for key, draft in list(self._drafts.items()):
+            if now - draft.created > DRAFT_TTL:
+                self._drafts.pop(key, None)
+        while len(self._drafts) >= DRAFT_MAX:
+            self._drafts.pop(next(iter(self._drafts)))
+
+
+# ── interaction context ──────────────────────────────────────────────────────────────────────────────
+
+
+class _NotStarted(Exception):
+    """The preview refused a configuration change: nothing was written."""
+
+    def __init__(self, cause: BaseException) -> None:
+        super().__init__(str(cause))
+        self.cause = cause
+
+
 @dataclass
 class Ctx:
     binding: Any
@@ -175,8 +264,11 @@ class Ctx:
     ref: Optional[items.Ref] = None
     item: Any = None
     origin_view: Any = None        # non-persistent strategy: the view this interaction came from
-    deferred_update: bool = False  # a slow write deferred the in-place update
+    deferred_update: bool = False  # a slow step deferred the in-place update
     page_arg: str = ""             # page-local state for the next render (e.g. a list page number)
+    report: Any = None             # the configuration manager's dry run (loaded for pages that show it)
+    report_error: str = ""
+    report_loaded: bool = False
 
     @property
     def discord(self) -> Any:
@@ -199,6 +291,11 @@ class Ctx:
         return self.snapshot.guild_rev(self.bot_id, self.guild_id)  # never repeats across a purge
 
     @property
+    def general_profile(self) -> Optional[str]:
+        bot = (self.snapshot.data.get("bots") or {}).get(self.bot_id) or {}
+        return bot.get("general_profile")
+
+    @property
     def guild_name(self) -> str:
         """Server name for embed titles (titles render no mentions; cleaned, not escaped)."""
         guild = getattr(self.interaction, "guild", None)
@@ -209,16 +306,16 @@ class Ctx:
         return perms.may(self.actor, key)
 
     def settings(self) -> dict:
-        """The operator's global settings (DESIGN §5.1) as the prompt engine reads them."""
-        home = self.binding.owner_home
-        return {key: config.setting(home, key) for key in ("frame_prompt", "operator_label",
+        """The operator's global settings as the prompt engine reads them."""
+        root = self.binding.root
+        return {key: config.setting(root, key) for key in ("frame_prompt", "operator_label",
                                                            "guild_prompt_max_chars", "notify_operators")}
 
     def refresh(self) -> None:
         """Re-read the store and the caller's role (after a write or a conflict)."""
         self.snapshot = self.binding.store.read()
-        self.actor = perms.from_interaction(self.interaction, owner_home=self.binding.owner_home,
-                                            guild_config=self.guild)
+        self.actor = perms.from_interaction(self.interaction, owner_home=self.binding.root, guild_config=self.guild)
+        self.report, self.report_error, self.report_loaded = None, "", False
 
     # ── responding ──
 
@@ -266,7 +363,7 @@ class Ctx:
         await self.interaction.response.send_modal(modal)
 
     async def acknowledge(self) -> None:
-        """Answer now, update later (slow work: store lock, downloads): edits in place where possible."""
+        """Answer now, update later (slow work: store lock, Hermes' configuration, downloads)."""
         if self.interaction.response.is_done():
             return
         if self._in_place():
@@ -283,16 +380,49 @@ class Ctx:
         else:
             await self.interaction.response.send_message(text, file=file, ephemeral=True)
 
-    async def show_page(self, key: str, *, notice: str = "") -> None:
-        await self.show(build_page(self, key), notice=notice)
+    async def slow(self, fn: Callable[[], Any]) -> Any:
+        """Run blocking work off the event loop; acknowledge first when it takes longer than :data:`DEFER_AFTER`."""
+        task = asyncio.ensure_future(asyncio.to_thread(fn))
+        done, _ = await asyncio.wait({task}, timeout=DEFER_AFTER)
+        if not done:
+            await self.acknowledge()
+        return await task
 
-    # ── writing ──
+    async def load_report(self) -> None:
+        """The configuration manager's dry run for the pages that show it (once per interaction)."""
+        if self.report_loaded:
+            return
+        self.report_loaded = True
+        try:
+            self.report = await self.slow(lambda: managed_view.dry_run(self.binding))
+            self.report_error = ""
+        except managed_view.EXPECTED as exc:
+            self.report, self.report_error = None, managed_view.problem_text(exc)
+        except Exception:
+            logger.exception("ctx_discord_policy: the dry run for /policy failed")
+            self.report, self.report_error = None, "an unexpected error (details in the host log)"
+
+    async def page(self, key: str) -> Page:
+        key = shown_page(self, key)
+        panel = PANELS.get(key)
+        if key in REPORT_PAGES or (panel is not None and panel.needs_report):
+            await self.load_report()
+        return build_page(self, key)
+
+    async def show_page(self, key: str, *, notice: str = "") -> None:
+        await self.show(await self.page(key), notice=notice)
+
+    # ── writing the policy file (settings without effect on Hermes' configuration) ──
 
     async def _guard(self, setting: str, paths: Any) -> bool:
         try:
             perms.check_write(self.actor, setting, paths)
         except perms.Refused as exc:
             await self.refuse(str(exc))
+            return False
+        if setting in perms.CONFIG_SETTINGS:
+            await self.refuse(f"Internal error: {setting} changes Hermes' configuration and is not saved this way; "
+                              "nothing was saved.")
             return False
         if self.state == "unbound":
             await self.refuse("Nothing was saved: the policy is not active in this server, so its settings can't "
@@ -305,7 +435,7 @@ class Ctx:
         if not await self._guard(setting, changes):
             return False
         # The operator's guidance cap binds guidance writes; a guidance that predates a lowered cap must not
-        # block every other setting of the server (the runtime shortens it to the cap).
+        # block every other setting of the server (the turn context shortens it to the cap).
         cap = self.binding.prompt_cap() if "prompts.guild" in changes else HARD_PROMPT_LIMIT
         return await self._commit(lambda: ops.update_fields(self.binding.store, self.bot_id, self.guild_id, changes,
                                                             by=self.actor.user_id, expected_rev=expected_rev,
@@ -338,36 +468,10 @@ class Ctx:
                                            expected_rev=expected_rev, prompt_cap=cap)
         return await self._commit(run, page, setting="guidance", paths=["prompts.guild"])
 
-    async def transition(self, new_state: str, *, expected_rev: int, purge: bool = False) -> bool:
-        """Change the server's state; the (old, new) pair decides which setting the caller needs."""
-        old = self.state
-        key = perms.PURGE if purge else perms.transition_setting(old, new_state)
-        if key is None:
-            await self.show_page("home", notice=f"Nothing changed: the policy is already {_STATE_WORD[old]}.")
-            return False
-        try:
-            perms.require(self.actor, key)
-        except perms.Refused as exc:
-            await self.refuse(str(exc))
-            return False
-        store, bot, guild, by = self.binding.store, self.bot_id, self.guild_id, self.actor.user_id
-        if purge:
-            run = lambda: ops.purge_checked(store, bot, guild, by=by, expected_rev=expected_rev)  # noqa: E731
-        elif new_state == "active" and old == "unbound":
-            run = lambda: ops.activate(store, bot, guild, by=by, expected_rev=expected_rev)  # noqa: E731
-        else:
-            run = lambda: ops.set_state(store, bot, guild, new_state, by=by, expected_rev=expected_rev)  # noqa: E731
-        return await self._commit(run, "home", setting=key, paths=["state"])
-
     async def _commit(self, run: Callable[[], Snapshot], page: str, *, setting: str = "", paths: Any = ()) -> bool:
         before = self.guild
-        task = asyncio.ensure_future(asyncio.to_thread(_from_discord, run))
         try:
-            done, _ = await asyncio.wait({task}, timeout=DEFER_AFTER)
-            if not done and not self.interaction.response.is_done():
-                # The store lock can wait longer than Discord's 3-second answer window: acknowledge first.
-                await self.acknowledge()
-            await task
+            await self.slow(lambda: _from_discord(run))
         except ConflictError:
             await self.conflict(page)
             return False
@@ -381,24 +485,80 @@ class Ctx:
                               "Next step: try again in a moment; if this keeps happening, tell the bot's operator.")
             return False
         self.refresh()
+        self._changed(setting, paths, before)
+        return True
+
+    def _changed(self, setting: str, paths: Any, before: Optional[dict]) -> None:
         try:
             self.binding.changed(self, setting, list(paths), before, self.guild)
         except Exception:  # audit and operator messages must never undo or hide a saved change
             logger.warning("ctx_discord_policy: change notification failed", exc_info=True)
-        return True
+
+    # ── changing Hermes' configuration (operators only, through dsp.manage) ──
+
+    async def run_config(self, setting: str, job: Callable[[], Any], *, page: str, paths: Any = (),
+                         precheck: Optional[Callable[[], Any]] = None, fail_page: Optional[str] = None) -> Any:
+        """Run one operator action of :mod:`dsp.manage` and answer every failure. Returns its report, or None
+        when it was refused or failed (the caller has nothing more to say then).
+
+        ``precheck`` (usually :func:`.managed_view.preview` of the change) runs first in the same worker; when it
+        refuses, nothing is written and the panel ``fail_page`` (default ``page``) says why. A failure of the
+        action itself shows the start page with the state the policy file and Hermes' configuration hold
+        after it, never a page that pretends the action happened."""
+        try:
+            perms.require_config(self.actor, setting)
+        except perms.Refused as exc:
+            await self.refuse(str(exc))
+            return None
+        before = self.guild
+
+        def work() -> Any:
+            if precheck is not None:
+                try:
+                    precheck()
+                except managed_view.EXPECTED as exc:
+                    raise _NotStarted(exc) from exc
+            with ops.origin("discord"):
+                return job()
+
+        try:
+            report = await self.slow(work)
+        except ConflictError:
+            await self.conflict(page)
+            return None
+        except _NotStarted as exc:
+            self.refresh()
+            await self.show_page(fail_page or page, notice=f"⚠️ Nothing was changed: "
+                                                           f"{managed_view.problem_text(exc.cause)}")
+            return None
+        except managed_view.EXPECTED as exc:
+            self.refresh()
+            await self.show_page("home", notice=(f"⚠️ Not done: {managed_view.problem_text(exc)}\nThe page below "
+                                                 "shows what the policy file and Hermes' configuration hold now."))
+            return None
+        except Exception:
+            logger.exception("ctx_discord_policy: /policy action %s failed", setting)
+            self.refresh()
+            await self.show_page("home", notice=("⚠️ Not done: an unexpected error (details in the host log). The "
+                                                 "page below shows what the policy file and Hermes' configuration "
+                                                 "hold now."))
+            return None
+        self.refresh()
+        self._changed(setting, paths, before)
+        return report
 
     async def conflict(self, page: str) -> None:
         self.refresh()
         guild = self.guild or {}
         by = who(guild.get("updated_by"))
         stamp = when(guild.get("updated_at"))
-        await self.show(build_page(self, page), notice=(
+        await self.show(await self.page(page), notice=(
             f"⚠️ Not saved: {by} changed this server's settings {stamp} after this panel was opened. "
             "The panel now shows the current settings; review them and try again."))
 
 
 def _from_discord(run: Callable[[], Snapshot]) -> Snapshot:
-    """Run one store write with the audit origin ``discord`` (lifecycle and settings writes alike)."""
+    """Run one store write with the audit origin ``discord``."""
     with ops.origin("discord"):
         return run()
 
@@ -443,7 +603,8 @@ def _item(ctx: Ctx, control: Control) -> Any:
     discord = ctx.discord
     custom_id = items.encode(ctx.guild_id, control.action, control.arg, ctx.rev)
     if control.kind == "select":
-        options = [discord.SelectOption(label=str(opt[0])[:100], value=str(opt[1]), description=(opt[2] or None),
+        options = [discord.SelectOption(label=str(opt[0])[:100], value=str(opt[1]),
+                                        description=(str(opt[2])[:100] if opt[2] else None),
                                         default=bool(opt[3]), emoji=(opt[4] if len(opt) > 4 else None))
                    for opt in control.options]
         item = discord.ui.Select(custom_id=custom_id, options=options, placeholder=control.placeholder,
@@ -494,82 +655,75 @@ def render(ctx: Ctx, page: Page, *, notice: str = "") -> dict:
     return {"embed": embed, "view": view}
 
 
-# ── protection status (adaptation layer) ─────────────────────────────────────────────────────────────
-
-
-OUTCOME_WORDS = {"ok": "ok", "armed": "armed", "native": "built into Hermes", "wrapped": "provided by this plugin",
-                  "injected": "provided by this plugin", "fallback": "Hermes' own behaviour", "off": "unavailable"}
-
-
-def _interventions(ctx: Ctx) -> dict:
-    return ctx.binding.runtime.status.snapshot().get("interventions") or {}
-
-
-def protection_summary(ctx: Ctx) -> str:
-    rows = _interventions(ctx)
-    if not rows:
-        return "Not reported yet."
-    # Per-context notices (A9[bot/guild/lane/mode]: guidance shortened) close nothing; the operator sees them in full.
-    security_down = sorted(n for n, r in rows.items() if r.get("klass") == "S" and r.get("outcome") in ("fallback", "off")
-                           and not n.startswith("A9["))
-    comfort_down = sorted(n for n, r in rows.items() if r.get("klass") == "K" and r.get("outcome") in ("fallback", "off"))
-    armed = ctx.binding.runtime.armed.snapshot()
-    if security_down or not armed:
-        head = ("⚠️ Reduced: members' messages are not admitted where a safety check failed "
-                "(the bot stays closed, not open). The operator can see the details.")
-    else:
-        head = f"✓ Active in {len(armed)} profile{'s' if len(armed) != 1 else ''}."
-    if comfort_down:
-        head += f" Comfort: {len(comfort_down)} feature{'s' if len(comfort_down) != 1 else ''} use Hermes' own behaviour."
-    return head
-
-
-def protection_lines(ctx: Ctx, *, reasons: bool) -> str:
-    rows = _interventions(ctx)
-    if not rows:
-        return "Not reported yet."
-    lines = []
-    for name, result in sorted(rows.items()):
-        line = f"{result.get('klass', '?')} {name:<14} {result.get('outcome', '?')}"
-        if reasons and result.get("reason"):
-            line += f"  {str(result['reason'])[:60]}"
-        lines.append(line)
-    text = "\n".join(lines)
-    if len(text) > 990:
-        text = text[:980] + "\n…"
-    return f"```\n{text}\n```"
-
-
 # ── summaries on the start page (each row governed by one perms setting) ─────────────────────────────
-
-
-# Start-page rows for settings without a panel of their own: (order, setting, label, summary(guild, ctx)).
-# Every setting group has its panel now (``pages``), and each panel brings its row (``Panel.summary``).
-SUMMARIES: tuple = ()
 
 
 def summary_rows(ctx: "Ctx") -> list:
     guild = ctx.guild
     if not guild:
         return []
-    rows = [(order, key, label, fn) for order, key, label, fn in SUMMARIES]
-    rows += [(p.order, p.setting, p.title, p.summary) for p in registered_panels() if p.summary is not None]
     out = []
-    for _, key, label, fn in sorted(rows, key=lambda r: r[0]):
-        if ctx.may(key):
-            out.append((("🔒 " if _locked(key) else "") + label, fn(guild, ctx)))
+    for panel in registered_panels():
+        if panel.summary is not None and ctx.may(panel.setting):
+            out.append((("🔒 " if _locked(panel.setting) else "") + panel.title, panel.summary(guild, ctx)))
     return out
 
 
 def operators_readable(ctx: Ctx) -> bool:
-    return bool(perms.operator_list(ctx.binding.owner_home)[1])
+    return bool(perms.operator_list(ctx.binding.root)[1])
 
 
 def _locked(key: str) -> bool:
     return perms.SETTINGS[key].roles == frozenset({perms.OPERATOR})
 
 
-_STATE_WORD = {"unbound": "not active", "active": "active", "paused": "paused"}
+def _operators_line(ctx: Ctx) -> str:
+    found, readable = perms.operator_list(ctx.binding.root)
+    if not readable:
+        return ("can't be read: the bot's Hermes configuration on the host is damaged; nobody is operator until "
+                "it is repaired")
+    if not found:
+        return "none configured: nobody can activate the policy (set in the Hermes configuration on the host)"
+    return f"{len(found)} configured (in the Hermes configuration on the host)"
+
+
+def _profiles_line(ctx: Ctx) -> str:
+    guild = ctx.guild or {}
+    profiles = guild.get("profiles") or {}
+    members = profiles.get("members")
+    general = ctx.general_profile
+    member_text = code(members) if members else (f"{code(general)} (the general member profile)" if general
+                                                 else "not chosen")
+    return f"members: {member_text} · operators: {code(profiles.get('operators') or 'default')}"
+
+
+def _member_profile(ctx: Ctx) -> Optional[str]:
+    return ((ctx.guild or {}).get("profiles") or {}).get("members") or ctx.general_profile
+
+
+def _members_word(ctx: Ctx) -> str:
+    """Whether members are let in, without the host's details (for server managers)."""
+    if ctx.report is not None and ctx.guild_id in (ctx.report.allowlisted or {}) \
+            and ctx.guild_id not in ctx.report.admitted:
+        return "let in by a setting on the host that the policy does not control (the operator can change it)"
+    if ctx.state == "paused":
+        return "not let in: the policy is paused here"
+    if ctx.report is None:
+        return "unknown right now"
+    return "let in" if ctx.guild_id in ctx.report.admitted else "not let in yet"
+
+
+def _config_line(ctx: Ctx) -> str:
+    if ctx.report is None:
+        return f"could not be checked: {ctx.report_error or 'unknown'}"
+    if not ctx.report.changes:
+        return "matches the policy"
+    count = len(ctx.report.changes)
+    text = (f"{count} entr{'ies differ' if count != 1 else 'y differs'} from the policy; they are written by the "
+            "next operator action (or **Apply configuration** on the status page)")
+    if ctx.report.restart_needed:
+        text += "; some take effect only after a gateway restart"
+    return text
 
 
 # ── pages ────────────────────────────────────────────────────────────────────────────────────────────
@@ -580,111 +734,117 @@ def _nav(panel: Panel) -> Control:
     return Control(panel.setting, "nav", label, arg=panel.key, emoji=panel.emoji)
 
 
+def _head(ctx: Ctx) -> str:
+    state = ctx.state
+    if state == "unbound":
+        if ctx.actor.is_operator:
+            return ("**Not active.** The bot treats this server as Hermes' configuration says, without this policy. "
+                    "Activating chooses who the bot answers here (a role) and the restricted Hermes profile their "
+                    "turns run in, and writes that into Hermes' configuration.")
+        return "**Not active.** Only the bot's operator can activate it here."
+    if state == "pending":
+        return ("**Activation started.** Hermes' configuration has this server's routes; members are let in once "
+                "the gateway has restarted and an operator finishes the activation.")
+    if state == "paused":
+        return "**Paused.** Members are not let in; the settings and the routes are kept."
+    return "**Active.**"
+
+
 def home_page(ctx: Ctx) -> Page:
     title = f"Server policy — {ctx.guild_name}"
     snap = ctx.snapshot
-    protection = ("Protection", protection_lines(ctx, reasons=False) if ctx.may("status.full")
-                  else protection_summary(ctx))
     status_button = Control("status.summary", "nav", "Status", arg="status")
     if snap.state == CORRUPT:
-        return Page(title, ("**The policy file on the host is damaged.** Members get no answer in any server and "
-                            "nothing can be changed here until the operator repairs it (`hermes ctx-discord-policy "
-                            "status` on the host shows the details)."), [protection], [status_button], tone="error")
+        return Page(title, ("**The policy file on the host is damaged.** Nothing can be changed here until the "
+                            "operator repairs it (`hermes ctx-discord-policy status` on the host shows the "
+                            "details). Hermes' configuration is not changed by this plugin meanwhile."), [],
+                    [status_button], tone="error")
     if snap.state == DOWNGRADE:
-        return Page(title, ("**Paused in every server: members get no answer.** The policy file was written by a "
-                            "newer version of this "
-                            "plugin, so this version only reads it and changes nothing. The operator can restore "
-                            "the newer version or repair the file on the host."), [protection], [status_button],
-                    tone="error")
+        return Page(title, ("**The policy file was written by a newer version of this plugin.** This version only "
+                            "reads it and changes nothing; the operator can restore the newer version or repair the "
+                            "file on the host."), [], [status_button], tone="error")
     state, guild = ctx.state, ctx.guild
-    readonly = ""
+    description = _head(ctx)
+    if guild and guild.get("updated_at") and state != "unbound":
+        description += f"\nLast change by {who(guild.get('updated_by'))} {when(guild.get('updated_at'))}."
     if not operators_readable(ctx):
-        readonly = ("\n\n⚠️ The bot's operator list can't be read right now (its Hermes configuration on the "
-                    "host is damaged), so nobody is treated as operator until it is repaired.")
+        description += ("\n\n⚠️ The bot's operator list can't be read right now (its Hermes configuration on the "
+                        "host is damaged), so nobody is treated as operator until it is repaired.")
+    fields: list = []
+    if ctx.actor.is_operator:
+        fields.append(("Members", managed_view.members_line(ctx.report, ctx.guild_id, state)))
+    elif state != "unbound":
+        fields.append(("Members", _members_word(ctx)))
+    if ctx.actor.is_operator and guild:
+        role = (guild.get("admission") or {}).get("member_role")
+        fields.append(("Member role", role_text(role, ctx.guild_id)))
+        fields.append(("Profiles", _profiles_line(ctx)))
+    if ctx.actor.is_operator:
+        fields.append(("Hermes' configuration", _config_line(ctx)))
+    controls: list = []
     if state == "unbound":
-        if ctx.actor.is_operator:
-            text = ("**Not active.** The bot behaves here as if this plugin were not installed.\n"
-                    "Activating applies safe defaults that you and the server's managers can change afterwards.")
-        else:
-            text = "**Not active.** Only the bot's operator can activate it here."
-        return Page(title, text + readonly, [protection], [
-            Control("guild.activate", "activate", "Activate in this server", style="primary", mutates=True),
-            Control("guild.request", "request", "Ask the operator to activate", style="primary"),
-            status_button,
-        ], tone="inactive")
-    head = {"active": "**Active**", "paused": "**Paused.** Members get no answer here until someone resumes it; "
-                                              "the operators' own turns run as Hermes runs them. Settings are "
-                                              "kept."}[state]
-    changed = ""
-    if guild and guild.get("updated_at"):
-        changed = f"\nLast change by {who(guild.get('updated_by'))} {when(guild.get('updated_at'))}."
-    description = f"{head}{changed}{readonly}"
-    fields = summary_rows(ctx)
-    fields.append(protection)
-    controls = [_nav(p) for p in registered_panels()]
+        controls += [Control("guild.activate", "act", "Activate…", style="primary", mutates=True),
+                     Control("guild.request", "request", "Ask the operator to activate", style="primary")]
+        if guild is not None:
+            controls.append(Control("guild.unbind", "rm", "Delete settings…", mutates=True))
+        controls.append(status_button)
+        return Page(title, description, fields, controls, tone="inactive",
+                    footer=f"Settings revision {ctx.rev}" if guild else "")
+    fields += summary_rows(ctx)
+    controls += [_nav(p) for p in registered_panels()]
     controls.append(status_button)
+    admitted = ctx.report is not None and ctx.guild_id in ctx.report.admitted
+    if state == "pending" or (state == "active" and not admitted):
+        controls.append(Control("guild.activate", "fin", "Finish activation", style="success", mutates=True))
     if state == "active":
         controls.append(Control("guild.pause", "pause", "Pause", style="danger", mutates=True))
-    else:
+    if state == "paused":
         controls.append(Control("guild.pause", "resume", "Resume", style="success", mutates=True))
-    controls.append(Control("guild.unbind", "unbind", "Unbind…", mutates=True))
+    controls.append(Control("guild.unbind", "rm", "Remove…", mutates=True))
     return Page(title, description, fields, controls, tone=state, footer=f"Settings revision {ctx.rev}")
 
 
-def _operators_line(ctx: Ctx) -> str:
-    found, readable = perms.operator_list(ctx.binding.owner_home)
-    if not readable:
-        return "can't be read: the bot's Hermes configuration on the host is damaged; nobody is operator until it is repaired"
-    if not found:
-        return "none configured: nobody can activate the policy (set in the Hermes configuration on the host)"
-    return f"{len(found)} configured (in the Hermes configuration on the host)"
-
-
 def status_page(ctx: Ctx) -> Page:
-    fields = [("Operators", _operators_line(ctx))]
+    state = ctx.state
+    fields = [("Policy in this server", _STATE_WORD.get(state, state))]
+    controls = []
     if ctx.may("status.full"):
-        fields.append(("Interventions", protection_lines(ctx, reasons=True)))
-        armed = ctx.binding.runtime.armed.snapshot()
-        fields.append(("Armed profiles", ", ".join(sorted(clean(v.get("profile"), 40) for v in armed.values()))
-                       or "none — public messages are not admitted anywhere"))
+        report = ctx.report
+        guild = ctx.guild or {}
+        fields.append(("Members", managed_view.members_line(report, ctx.guild_id, state)))
+        if guild:
+            fields.append(("Member role", role_text((guild.get("admission") or {}).get("member_role"), ctx.guild_id)))
+            fields.append(("Profiles", _profiles_line(ctx)))
+        member_profile = _member_profile(ctx)
+        if report is not None and member_profile:
+            fields.append((f"Member profile {code(member_profile)}",
+                           managed_view.check_line(report.checks.get(member_profile), 1000)))
+        fields.append(("Hermes' configuration", _config_line(ctx)))
+        if report is not None and report.changes:
+            fields.append(("Entries that differ", lines_block(report.lines())))
+        if report is not None and report.problems:
+            fields.append(("Problems", "\n".join(f"• {clean(p, 300, escape=False)}" for p in report.problems)[:1024]))
+        if report is not None and report.notes:
+            fields.append(("Notes", "\n".join(f"• {clean(n, 300, escape=False)}" for n in report.notes)[:1024]))
+        fields.append(("Operators", _operators_line(ctx)))
         fields.append(("This interface", ctx.binding.caps.reason))
         fields.append(("Policy file", ctx.snapshot.state + (f": {clean(ctx.snapshot.error, 200)}"
                                                             if ctx.snapshot.error else "")))
-        description = ("S = safety (fails closed: members get no access), K = comfort (falls back to Hermes' own "
-                       "behaviour).")
+        if report is not None and report.changes:
+            controls.append(Control("config.apply", "cfg_apply", "Apply configuration", style="primary",
+                                    mutates=True))
+        description = ("What the policy wants and what Hermes' configuration holds, as the configuration manager "
+                       "checks it now (nothing is written by this page).")
     else:
-        fields.append(("Protection", protection_summary(ctx)))
-        description = ("This is how well the plugin's safeguards fit the Hermes version the bot runs. "
-                       "The operator sees the details.")
-    return Page("Policy status", description, fields,
-                [Control("panel.open", "nav", "Back", arg="home")], footer=f"plugin {ctx.binding.runtime.version}")
-
-
-def activate_page(ctx: Ctx) -> Page:
-    return Page(f"Activate the policy in {ctx.guild_name}?", (
-        "These defaults apply until you or the server's managers change them:\n"
-        "• the bot answers only when addressed (mention, reply, reaction, its name)\n"
-        "• it reads along in no channel\n"
-        "• members may let it read the current channel's history, nothing else\n"
-        "• no worklog channel\n"
-        "Tools stay with the operator; members never get them."), [], [
-        Control("guild.activate", "activate_ok", "Activate", style="primary", mutates=True),
-        Control("panel.open", "nav", "Cancel", arg="home"),
-    ], tone="inactive")
-
-
-def unbind_page(ctx: Ctx) -> Page:
-    return Page(f"Unbind {ctx.guild_name}?", (
-        "The bot goes back to behaving as if this plugin were not installed here.\n"
-        "**Unbind** keeps the settings, so activating again restores them. "
-        "**Unbind and delete settings** removes them for good."), [], [
-        Control("guild.unbind", "unbind_ok", "Unbind", style="danger", mutates=True),
-        Control("guild.unbind", "purge_ok", "Unbind and delete settings", style="danger", mutates=True),
-        Control("panel.open", "nav", "Cancel", arg="home"),
-    ], tone="paused")
+        if state != "unbound":
+            fields.append(("Members", _members_word(ctx)))
+        description = "The operator sees the details."
+    controls.append(Control("panel.open", "nav", "Back", arg="home"))
+    return Page("Policy status", description, fields, controls)
 
 
 SPECIAL_PAGES = {"home": ("panel.open", home_page), "status": ("status.summary", status_page)}
+REPORT_PAGES = frozenset(SPECIAL_PAGES)
 
 
 def page_setting(key: str) -> Optional[str]:
@@ -694,71 +854,385 @@ def page_setting(key: str) -> Optional[str]:
     return panel.setting if panel else None
 
 
+def shown_page(ctx: Ctx, key: str) -> str:
+    """The page ``key`` shows: a settings panel of a server without active settings shows the start page."""
+    if key in SPECIAL_PAGES:
+        return key
+    if key not in PANELS or not ctx.guild or ctx.state == "unbound":
+        return "home"
+    return key
+
+
 def build_page(ctx: Ctx, key: str) -> Page:
+    key = shown_page(ctx, key)
     if key in SPECIAL_PAGES:
         return SPECIAL_PAGES[key][1](ctx)
-    panel = PANELS.get(key)
-    if panel is None or not ctx.guild:
-        return home_page(ctx)
-    return panel.build(ctx)
+    return PANELS[key].build(ctx)
 
 
-# ── lifecycle actions ────────────────────────────────────────────────────────────────────────────────
+# ── activation (operator): choose role and member profile, preview, activate, finish ─────────────────
 
 
-@action("nav", lambda ref: page_setting(ref.arg))
-async def _nav_action(ctx: Ctx) -> None:
-    await ctx.show_page(ctx.ref.arg)
+def _draft_for(ctx: Ctx) -> Optional[Draft]:
+    return ctx.binding.drafts.get(ctx.ref.arg.split(".")[0], ctx.guild_id, ctx.actor.user_id)
 
 
-@action("activate", "guild.activate")
-async def _activate(ctx: Ctx) -> None:
-    if ctx.state != "unbound":
-        await ctx.show_page("home", notice="The policy is already active in this server.")
+async def _expired(ctx: Ctx) -> None:
+    await ctx.show_page("home", notice="This activation was started too long ago or by someone else. Nothing was "
+                                       "changed. Next step: press **Activate…** again.")
+
+
+def role_page(ctx: Ctx, draft: Draft) -> Page:
+    return Page(f"Activate in {ctx.guild_name}: member role", (
+        "Who should the bot answer in this server? Members with this role are let in through Hermes' Discord "
+        "allowlist once the activation is finished; their turns run in a restricted Hermes profile. "
+        "**@everyone** lets in everyone in the server."), [], [
+        Control("guild.activate", "act_role", kind="role_select", arg=draft.token, mutates=True, row=0,
+                placeholder="Choose the member role"),
+        Control("guild.activate", "act_all", "@everyone", arg=draft.token, mutates=True, row=1),
+        Control("panel.open", "nav", "Cancel", arg="home", row=1),
+    ], tone="inactive")
+
+
+def profile_options(choice: Any, index: int, current: Optional[str]) -> tuple[tuple, int, int]:
+    """The select options of one page of the profiles that can be chosen (``managed_view.eligible``)."""
+    names = list(choice.eligible)
+    pages = max(1, -(-len(names) // PER_PAGE))
+    index = max(0, min(index, pages - 1))
+    chunk = names[index * PER_PAGE:(index + 1) * PER_PAGE]
+    options = tuple((name[:100], name, managed_view.eligible_text(name, choice), name == current) for name in chunk)
+    return options, index, pages
+
+
+def profile_page(ctx: Ctx, draft: Draft, choice: Any, index: int = 0) -> Page:
+    options, index, pages = profile_options(choice, index, draft.members)
+    fields = [("What the plugin sets in the profile you choose",
+               "\n".join(f"• {entry}" for entry in managed_view.MEMBER_PROFILE_ENTRIES)
+               + "\nOnly profiles that pass the check once prepared are offered; other findings must be fixed on the "
+                 "host.")]
+    controls = []
+    if options:
+        controls.append(Control("guild.activate", "act_prof", kind="select", arg=draft.token, mutates=True, row=0,
+                                placeholder="Choose the member profile", options=options))
+    elif choice.others:
+        fields.insert(0, ("No profile to choose", managed_view.NONE_ELIGIBLE + " Then press **Activate…** again."))
+    else:
+        fields.insert(0, ("No profile to choose", "There is no Hermes profile besides `default`. Next step: create "
+                                                  "one on the host (`hermes profile create <name>`), then press "
+                                                  "**Activate…** again."))
+    if choice.others:
+        fields.append(("Not offered", managed_view.not_offered(choice)))
+    if pages > 1:
+        controls.append(Control("guild.activate", "act_pp", "Previous", arg=f"{draft.token}.{(index - 1) % pages}",
+                                mutates=True, row=1))
+        controls.append(Control("guild.activate", "act_pp", "Next", arg=f"{draft.token}.{(index + 1) % pages}",
+                                mutates=True, row=1))
+    controls.append(Control("panel.open", "nav", "Cancel", arg="home", row=2))
+    text = ("Members' turns in this server run in this Hermes profile: its tools, model and memory. It must be a "
+            "restricted profile (never `default`).")
+    if pages > 1:
+        text += f" Page {index + 1} of {pages}."
+    return Page(f"Activate in {ctx.guild_name}: member profile", text, fields, controls, tone="inactive")
+
+
+def preview_page(ctx: Ctx, draft: Draft, members: str, report: Any, error: str) -> Page:
+    guild = ctx.guild or {}
+    owner = (guild.get("profiles") or {}).get("operators") or "default"
+    fields = [("Member role", role_text(draft.role, ctx.guild_id)),
+              ("Member profile", code(members) + ("" if report is None else
+                                                  " — " + managed_view.check_line(report.checks.get(members), 900))),
+              ("Operators' turns here run in", code(owner))]
+    controls = []
+    if error:
+        fields.append(("Can't activate", clean(error, 1000, escape=False)))
+    else:
+        if report.changes:
+            fields.append(("Hermes' configuration that is written now", lines_block(report.lines())))
+        if report.problems:
+            fields.append(("Problems", "\n".join(f"• {clean(p, 300, escape=False)}" for p in report.problems)[:1024]))
+        if report.notes:
+            fields.append(("Notes", "\n".join(f"• {clean(n, 300, escape=False)}" for n in report.notes)[:1024]))
+        controls.append(Control("guild.activate", "act_ok", "Activate", arg=draft.token, style="primary",
+                                mutates=True, row=0))
+    controls += [Control("guild.activate", "act_chrole", "Change role…", arg=draft.token, mutates=True, row=1),
+                 Control("guild.activate", "act_chprof", "Change profile…", arg=draft.token, mutates=True, row=1),
+                 Control("panel.open", "nav", "Cancel", arg="home", row=1)]
+    return Page(f"Activate the policy in {ctx.guild_name}?", (
+        "**Activate** writes the routes of this server and the operators' admin lists into Hermes' configuration. "
+        "Members are not let in yet: restart the gateway, then press **Finish activation**."), fields, controls,
+        tone="error" if error else "pending")
+
+
+async def _activation_step(ctx: Ctx, draft: Draft, *, profile_index: int = 0) -> None:
+    if not draft.role:
+        await ctx.show(role_page(ctx, draft))
         return
-    await ctx.show(activate_page(ctx))
+    members = draft.members or _member_profile(ctx)
+    if not members:
+        try:
+            choice = await ctx.slow(lambda: managed_view.eligible(ctx.binding.root))
+        except managed_view.EXPECTED as exc:
+            await ctx.show_page("home", notice=f"⚠️ The Hermes profiles can't be listed: "
+                                               f"{managed_view.problem_text(exc)}")
+            return
+        await ctx.show(profile_page(ctx, draft, choice, profile_index))
+        return
+    change = managed_view.activation(ctx.bot_id, ctx.guild_id, role=draft.role, members=members)
+    try:
+        report, error = await ctx.slow(lambda: managed_view.preview(ctx.binding, change)), ""
+    except managed_view.EXPECTED as exc:
+        report, error = None, managed_view.problem_text(exc)
+    await ctx.show(preview_page(ctx, draft, members, report, error))
 
 
-@action("activate_ok", "guild.activate", mutates=True)
-async def _activate_ok(ctx: Ctx) -> None:
-    if await ctx.transition("active", expected_rev=ctx.ref.rev):
-        await ctx.show_page("home", notice="✅ Activated. Open a panel below to adjust the defaults.")
+@action("act", "guild.activate", mutates=True)
+async def _act(ctx: Ctx) -> None:
+    if ctx.state != "unbound":
+        await ctx.show_page("home", notice=f"Nothing to activate: the policy is {_STATE_WORD[ctx.state]} here.")
+        return
+    guild = ctx.guild or {}
+    draft = ctx.binding.drafts.new(ctx.guild_id, ctx.actor.user_id,
+                                   role=(guild.get("admission") or {}).get("member_role"),
+                                   members=(guild.get("profiles") or {}).get("members"))
+    await _activation_step(ctx, draft)
+
+
+@action("act_role", "guild.activate", mutates=True)
+async def _act_role(ctx: Ctx) -> None:
+    from .pages.common import foreign, guild_role_ids, selected_ids
+
+    draft = _draft_for(ctx)
+    if draft is None:
+        await _expired(ctx)
+        return
+    chosen = selected_ids(ctx.item)[:1]
+    if not chosen or foreign(chosen, guild_role_ids(ctx)):
+        await ctx.say("That role is not a role of this server. Nothing was changed. Next step: choose a role of "
+                      "this server.")
+        return
+    draft.role = chosen[0]
+    await _activation_step(ctx, draft)
+
+
+@action("act_all", "guild.activate", mutates=True)
+async def _act_all(ctx: Ctx) -> None:
+    draft = _draft_for(ctx)
+    if draft is None:
+        await _expired(ctx)
+        return
+    draft.role = ctx.guild_id                     # the @everyone role has the server's id
+    await _activation_step(ctx, draft)
+
+
+@action("act_prof", "guild.activate", mutates=True)
+async def _act_prof(ctx: Ctx) -> None:
+    draft = _draft_for(ctx)
+    if draft is None:
+        await _expired(ctx)
+        return
+    values = list(getattr(ctx.item, "values", None) or [])
+    name = str(values[0]) if values else ""
+    known = await ctx.slow(lambda: managed_view.profiles(ctx.binding.root))
+    if name not in known:
+        await ctx.say("That profile does not exist (any more). Nothing was changed. Next step: choose one from "
+                      "the list.")
+        return
+    draft.members = name
+    await _activation_step(ctx, draft)
+
+
+@action("act_pp", "guild.activate", mutates=True)
+async def _act_pp(ctx: Ctx) -> None:
+    draft = _draft_for(ctx)
+    if draft is None:
+        await _expired(ctx)
+        return
+    try:
+        index = int(ctx.ref.arg.split(".")[1])
+    except (IndexError, ValueError):
+        index = 0
+    await _activation_step(ctx, draft, profile_index=index)
+
+
+@action("act_chrole", "guild.activate", mutates=True)
+async def _act_chrole(ctx: Ctx) -> None:
+    draft = _draft_for(ctx)
+    if draft is None:
+        await _expired(ctx)
+        return
+    draft.role = None
+    await _activation_step(ctx, draft)
+
+
+@action("act_chprof", "guild.activate", mutates=True)
+async def _act_chprof(ctx: Ctx) -> None:
+    draft = _draft_for(ctx)
+    if draft is None:
+        await _expired(ctx)
+        return
+    try:
+        choice = await ctx.slow(lambda: managed_view.eligible(ctx.binding.root))
+    except managed_view.EXPECTED as exc:
+        await ctx.show_page("home", notice=f"⚠️ The Hermes profiles can't be listed: {managed_view.problem_text(exc)}")
+        return
+    await ctx.show(profile_page(ctx, draft, choice))
+
+
+@action("act_ok", "guild.activate", mutates=True)
+async def _act_ok(ctx: Ctx) -> None:
+    draft = _draft_for(ctx)
+    if draft is None or not draft.role:
+        await _expired(ctx)
+        return
+    if ctx.state != "unbound":
+        await ctx.show_page("home", notice=f"Nothing to activate: the policy is {_STATE_WORD[ctx.state]} here.")
+        return
+    members = draft.members or _member_profile(ctx)
+    if not members:
+        await _expired(ctx)
+        return
+    binding, rev, role = ctx.binding, ctx.ref.rev, draft.role
+    report = await ctx.run_config(
+        "guild.activate",
+        lambda: manage.activate(binding.bot_id, ctx.guild_id, by=ctx.actor.user_id, member_role=role,
+                                members_profile=draft.members, root=binding.root, expected_rev=rev, via="discord"),
+        precheck=lambda: managed_view.preview(binding, managed_view.activation(binding.bot_id, ctx.guild_id,
+                                                                               role=role, members=members)),
+        page="home", paths=["state", "admission.member_role", "profiles.members"])
+    if report is None:
+        return
+    binding.drafts.drop(draft.token)
+    notice = ("✅ Hermes' configuration has the routes of this server and the operators' admin lists. Next step: "
+              "restart the gateway, then press **Finish activation**.")
+    if report.problems:
+        notice += "\n⚠️ " + "; ".join(clean(p, 200, escape=False) for p in report.problems)
+    await ctx.show_page("home", notice=notice)
+
+
+def _admission_notice(ctx: Ctx, report: Any) -> str:
+    role = role_text(((ctx.guild or {}).get("admission") or {}).get("member_role"), ctx.guild_id)
+    if ctx.guild_id in report.admitted:
+        return f"✅ Members with {role} are let in."
+    reason = report.pending.get(ctx.guild_id) or "the configuration manager did not let them in"
+    return f"⚠️ Members are not let in yet: {clean(reason, 600, escape=False)}"
+
+
+@action("fin", "guild.activate", mutates=True)
+async def _fin(ctx: Ctx) -> None:
+    if ctx.state not in ("pending", "active"):
+        await ctx.show_page("home", notice=f"Nothing to finish: the policy is {_STATE_WORD[ctx.state]} here.")
+        return
+    binding, rev = ctx.binding, ctx.ref.rev
+    report = await ctx.run_config(
+        "guild.activate",
+        lambda: manage.finish(binding.bot_id, ctx.guild_id, by=ctx.actor.user_id, root=binding.root,
+                              expected_rev=rev, via="discord"),
+        precheck=lambda: managed_view.preview(binding, managed_view.nothing), page="home", paths=["state"])
+    if report is not None:
+        await ctx.show_page("home", notice=_admission_notice(ctx, report))
 
 
 @action("pause", "guild.pause", mutates=True)
 async def _pause(ctx: Ctx) -> None:
-    if await ctx.transition("paused", expected_rev=ctx.ref.rev):
-        await ctx.show_page("home", notice="⏸️ Paused. Members get no answer here until someone resumes it; the "
-                                           "operators' own turns run as Hermes runs them.")
+    if ctx.state != "active":
+        await ctx.show_page("home", notice=f"Nothing to pause: the policy is {_STATE_WORD[ctx.state]} here.")
+        return
+    binding, rev = ctx.binding, ctx.ref.rev
+    report = await ctx.run_config(
+        "guild.pause",
+        lambda: manage.pause(binding.bot_id, ctx.guild_id, by=ctx.actor.user_id, root=binding.root,
+                             expected_rev=rev, via="discord"),
+        precheck=lambda: managed_view.preview(binding, managed_view.nothing), page="home", paths=["state"])
+    if report is not None:
+        await ctx.show_page("home", notice=managed_view.pause_notice(report, ctx.guild_id))
 
 
 @action("resume", "guild.pause", mutates=True)
 async def _resume(ctx: Ctx) -> None:
     if ctx.state != "paused":
-        await ctx.show_page("home", notice=f"Nothing changed: the policy is {_STATE_WORD[ctx.state]}.")
+        await ctx.show_page("home", notice=f"Nothing to resume: the policy is {_STATE_WORD[ctx.state]} here.")
         return
-    if await ctx.transition("active", expected_rev=ctx.ref.rev):
-        await ctx.show_page("home", notice="▶️ Resumed.")
+    binding, rev = ctx.binding, ctx.ref.rev
+    report = await ctx.run_config(
+        "guild.pause",
+        lambda: manage.finish(binding.bot_id, ctx.guild_id, by=ctx.actor.user_id, root=binding.root,
+                              expected_rev=rev, via="discord"),
+        precheck=lambda: managed_view.preview(binding, managed_view.nothing), page="home", paths=["state"])
+    if report is not None:
+        await ctx.show_page("home", notice="▶️ Resumed. " + _admission_notice(ctx, report))
 
 
-@action("unbind", "guild.unbind")
-async def _unbind(ctx: Ctx) -> None:
-    if ctx.state == "unbound" and ctx.guild is None:
+def remove_page(ctx: Ctx) -> Page:
+    configured = ctx.state != "unbound"
+    text = ("**Remove** takes the member role out of Hermes' allowlist at once and this server's routes out of "
+            "Hermes' configuration; the running gateway keeps those routes until it restarts (they only narrow). "
+            "The settings are kept, so activating again restores them. **Remove and delete settings** also "
+            "deletes them." if configured else
+            "The policy is not active here; **Delete settings** removes the settings it kept for this server.")
+    controls = []
+    if configured:
+        controls.append(Control("guild.unbind", "rm_ok", "Remove", style="danger", mutates=True))
+    controls += [Control("guild.unbind", "rm_purge", "Remove and delete settings" if configured else "Delete settings",
+                         style="danger", mutates=True),
+                 Control("panel.open", "nav", "Cancel", arg="home")]
+    return Page(f"Remove the policy from {ctx.guild_name}?", text, [], controls, tone="paused")
+
+
+@action("rm", "guild.unbind", mutates=True)
+async def _rm(ctx: Ctx) -> None:
+    if ctx.guild is None:
         await ctx.show_page("home", notice="This server has no policy settings.")
         return
-    await ctx.show(unbind_page(ctx))
+    await ctx.show(remove_page(ctx))
 
 
-@action("unbind_ok", "guild.unbind", mutates=True)
-async def _unbind_ok(ctx: Ctx) -> None:
-    if await ctx.transition("unbound", expected_rev=ctx.ref.rev):
-        await ctx.show_page("home", notice="Unbound. The settings are kept; activating again restores them.")
+async def _remove(ctx: Ctx, *, purge: bool) -> None:
+    if ctx.guild is None:
+        await ctx.show_page("home", notice="This server has no policy settings.")
+        return
+    binding, rev = ctx.binding, ctx.ref.rev
+    report = await ctx.run_config(
+        "guild.unbind",
+        lambda: manage.deactivate(binding.bot_id, ctx.guild_id, by=ctx.actor.user_id, purge=purge, root=binding.root,
+                                  expected_rev=rev, via="discord"),
+        precheck=lambda: managed_view.preview(binding, managed_view.nothing), page="home", paths=["state"])
+    if report is None:
+        return
+    if purge:
+        binding.notify.forget_guild(ctx.guild_id)        # no held copy of a deleted server's guidance
+    notice = ("Removed and settings deleted." if purge else
+              "Removed. The settings are kept; activating again restores them.")
+    warning = managed_view.allowlist_warning(report, ctx.guild_id)
+    await ctx.show_page("home", notice=notice + ("\n" + warning if warning else ""))
 
 
-@action("purge_ok", "guild.unbind", mutates=True)
-async def _purge_ok(ctx: Ctx) -> None:
-    if await ctx.transition("unbound", expected_rev=ctx.ref.rev, purge=True):
-        await ctx.show_page("home", notice="Unbound and settings deleted.")
+@action("rm_ok", "guild.unbind", mutates=True)
+async def _rm_ok(ctx: Ctx) -> None:
+    await _remove(ctx, purge=False)
+
+
+@action("rm_purge", "guild.unbind", mutates=True)
+async def _rm_purge(ctx: Ctx) -> None:
+    await _remove(ctx, purge=True)
+
+
+@action("cfg_apply", "config.apply", mutates=True, page="status")
+async def _cfg_apply(ctx: Ctx) -> None:
+    binding = ctx.binding
+    report = await ctx.run_config(
+        "config.apply", lambda: manage.reconcile(binding.bot_id, root=binding.root),
+        precheck=lambda: managed_view.preview(binding, managed_view.nothing), page="status")
+    if report is not None:
+        written = len(report.changes)
+        notice = f"✅ Hermes' configuration written ({written} entr{'ies' if written != 1 else 'y'})."
+        if report.restart_needed:
+            notice += " Some of them take effect after the next gateway restart."
+        await ctx.show_page("status", notice=notice)
+
+
+@action("nav", lambda ref: page_setting(ref.arg))
+async def _nav_action(ctx: Ctx) -> None:
+    await ctx.show_page(ctx.ref.arg)
 
 
 @action("request", "guild.request")
@@ -777,7 +1251,7 @@ def make_ctx(binding: Any, interaction: Any, *, ref: Optional[items.Ref] = None,
     if guild_id is None:
         return None
     snapshot = binding.store.read()
-    actor = perms.from_interaction(interaction, owner_home=binding.owner_home,
+    actor = perms.from_interaction(interaction, owner_home=binding.root,
                                    guild_config=snapshot.guild(binding.bot_id, guild_id))
     return Ctx(binding, interaction, guild_id, actor, snapshot, ref, item)
 
@@ -803,7 +1277,7 @@ async def open_from_command(binding: Any, interaction: Any, page: str) -> None:
     if not ctx.may(setting):
         await ctx.refuse(perms.refusal(ctx.actor, setting))
         return
-    await ctx.show(build_page(ctx, page), new_message=True)
+    await ctx.show(await ctx.page(page), new_message=True)
 
 
 async def handle_component(binding: Any, interaction: Any, item: Any) -> None:

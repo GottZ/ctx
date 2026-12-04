@@ -329,12 +329,14 @@ class BundleTarget:
     of DESIGN §8.6: ``plan.plan_id(plan.final_doc(final))`` (the FinalPlan document without ``plan_id``), so the
     pack's ``final_plan_id`` and the bundle's FinalPlan agree. ``retire`` False marks the bundle as a copy
     (``--keep``, O3): the manifest says ``"retire": false`` and ``BundleSource.is_copy`` is True on import.
+    ``identity`` None (a profile without a key: ``export --dry-run`` before any pairing or export) plans; the commit,
+    which signs the manifest, then refuses (``/handover export`` creates the key before a real export).
     """
 
     def __init__(
         self,
         out: Path,
-        identity: Identity,
+        identity: Identity | None,
         *,
         as_dir: bool,
         declared_facts: EnvFacts | None,
@@ -375,12 +377,13 @@ class BundleTarget:
 
     # -- TargetAPI -------------------------------------------------------------------------------------------
     def hello(self) -> Hello:
+        ident = self._identity
         return Hello(
             protocol=PROTOCOL,
             majors=(WIRE_MAJOR,),
             minor=WIRE_MINOR,
-            instance_id=self._identity.instance_id,
-            listener_pubkey=self._identity.public_b64(),
+            instance_id=ident.instance_id if ident is not None else self._ledger.instance_id(),
+            listener_pubkey=ident.public_b64() if ident is not None else "",
             plugin_version=self._plugin_version,
             hermes_version=self._hermes_version,
             name=self._name,
@@ -741,6 +744,8 @@ class BundleTarget:
     def _committed(self, job: JobContext) -> CommitAck | None:
         """The ack of a bundle at ``out`` this identity signed for ``job`` (a commit that finished before this
         instance existed), else None."""
+        if self._identity is None:
+            return None
         try:
             manifest, verified = read_manifest(self.out, trusted_pubkeys={self._identity.public_b64()})
         except (HandoverError, OSError):
@@ -775,6 +780,12 @@ class BundleTarget:
         if self._capsule is None or self._pack is None or self._final is None or self._request is None:
             # a commit without the prepared staging cannot succeed by repeating it (contract V24)
             raise InvalidState("bundle commit before prepare", state=self._state, reason="not_prepared")
+        if self._identity is None:
+            raise Unauthorized(
+                "this Hermes profile has no handover key to sign the handover file with; run /handover export "
+                "again (it creates the key) or /handover identity rotate",
+                reason="no_identity",
+            )
         final_obj = self._sink.put_bytes(canonical_bytes(to_wire(self._final)), MEDIA_JSON)
         facts_obj = self._sink.put_bytes(canonical_bytes(to_wire(self._request.source_facts)), MEDIA_JSON)
         objects = self._sink.all_manifests()
@@ -1167,6 +1178,7 @@ class BundleSource:
                     "the handover file is not signed by a paired device (or that pairing was revoked); import it with "
                     "--trust-unsigned only if you know where it comes from",
                     exporter=str(self.manifest["exporter"].get("name", ""))[:64],
+                    reason="unsigned_bundle",
                 )
             seen = ledger.bundle_import_seen(self.manifest["job_id"])
             if seen and not again:

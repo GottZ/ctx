@@ -1,16 +1,17 @@
-// Settings file of one server: download (export) and import (SETTINGS-PAGE §3.3, §3.4). An import sends the
-// revision the page shows; importing exactly the settings in effect is reported as no change.
+// Settings file of one server: download (export) and import (SETTINGS-PAGE §3.3, §3.4; API 2). An import sends
+// the revision the page shows; importing exactly the settings in effect is reported as no change; values an
+// operator sets (they change Hermes' configuration) are left out and named.
 import { afterEach, test } from 'node:test'
 
 import { BOT, GUILD, guildDetail, routes } from './fixtures.mjs'
 import {
-  $, assert, button, byText, cleanup, click, consoleErrors, document, httpError, memoryStorage, mount, settle, text,
+  $, $$, assert, button, byText, cleanup, click, consoleErrors, document, httpError, memoryStorage, mount, settle, text,
   type, window
 } from './harness.mjs'
 
 const GUILD_PATH = `/v1/guilds/${BOT}/${GUILD}`
 const picked = () => memoryStorage({ server: { bot: BOT, guild: GUILD } })
-const EXPORT = { schema: 1, bots: { [BOT]: { guilds: { [GUILD]: guildDetail().settings } } } }
+const EXPORT = { schema: 2, bots: { [BOT]: { guilds: { [GUILD]: guildDetail().settings } } } }
 const status = () => document.getElementById('dsp-transfer-status')
 
 afterEach(cleanup)
@@ -92,6 +93,40 @@ test('an import that lost a race shows the conflict notice', async () => {
   assert.match(text(status()), /^✕ Not imported: this server's settings changed elsewhere/)
   assert.ok(byText(container, '[role="alert"]', /^⚠ Not saved: the Hermes settings page changed this server's settings/),
     'the conflict notice is shown')
+})
+
+test('values an operator sets are named as not imported, with the way to change them', async () => {
+  const next = guildDetail({ rev: 8, settings: { rev: 8, identity: { bot_name: 'Imported', wake_names: ['lamp'] } } })
+  const r = routes({ [`POST ${GUILD_PATH}/import`]: () => ({ guild: next, warnings: [], changed: true,
+    ignored: ['state', 'admission.member_role', 'conversation.ambient_channels'] }) })
+  const { container } = await mount('Servers', { routes: r, storage: picked() })
+  await choose(container, 'other.json', JSON.stringify(EXPORT))
+  assert.equal(text(status()), '✓ Imported (rev 8).')
+  const ignored = document.getElementById('dsp-transfer-ignored')
+  assert.ok(ignored, 'the left-out values are listed')
+  assert.match(text(ignored), /^ⓘ Not imported: these change Hermes’ configuration, so the file’s values were left out and the server keeps its own\. An operator sets them in Discord with \/policy or on the host with hermes ctx-discord-policy\./)
+  assert.deepEqual($$(ignored, 'li').map(text), ['• State (state)', '• Member role (admission.member_role)',
+    '• Conversation channels (conversation.ambient_channels)'])
+})
+
+test('an import that changes nothing still names what was left out', async () => {
+  const r = routes({ [`POST ${GUILD_PATH}/import`]: () => ({ guild: guildDetail(), warnings: [], changed: false,
+    ignored: ['identity.wake_names'] }) })
+  const { container } = await mount('Servers', { routes: r, storage: picked() })
+  await choose(container, 'same.json', JSON.stringify(EXPORT))
+  assert.match(text(status()), /^ⓘ Nothing imported/)
+  assert.deepEqual($$(document.getElementById('dsp-transfer-ignored'), 'li').map(text), ['• Names that wake it (identity.wake_names)'])
+})
+
+test('a server without settings offers no import: activation is an operator action', async () => {
+  const r = routes({ [`GET ${GUILD_PATH}`]: guildDetail({ configured: false, state: 'unbound', rev: 0,
+    policy: { state: 'unbound', member_role: null, member_role_name: null,
+      profiles: { members: null, operators: null, members_effective: null, operators_effective: null },
+      member_check: null, admission: { admitted: false, pending: null } } }) })
+  const { container } = await mount('Servers', { routes: r, storage: picked() })
+  assert.equal(button(container, 'Import settings…'), null)
+  assert.equal(button(container, 'Download settings (.json)'), null)
+  assert.match(text(container), /This server has no settings yet\. An operator activates it in Discord with \/policy or on the host with hermes ctx-discord-policy activate/)
 })
 
 test('with unsaved edits the import waits for them', async () => {

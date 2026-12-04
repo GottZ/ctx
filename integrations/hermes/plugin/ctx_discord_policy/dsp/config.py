@@ -1,9 +1,14 @@
-"""Operator-level settings from the Hermes configuration (DESIGN §5.1).
+"""Operator-level settings from the Hermes configuration of the default profile.
 
-The operator list is the single source of tool authority. It is read from the Hermes configuration of the
-bot owner's home on every decision (Hermes caches the parsed file by its signature, so an edit through the
-dashboard or ``hermes config set`` applies to the next turn without a restart). Nothing in Discord and
-nothing in the plugin's own state can add an operator.
+The operator list is the single source of tool authority. It is read from the default profile's
+``config.yaml`` (``plugins.entries.ctx_discord_policy.settings``) on every decision; the parsed file is cached by
+its signature, so an edit applies to the next turn without a restart. Every profile instance of the plugin
+(the bot's, a member profile's) reads the same file. Nothing in Discord and nothing in the plugin's own state
+can add an operator.
+
+``member_profile_keys`` is read the same way: the key paths (and ``env:<NAME>`` names) the operator allows a
+member profile to carry besides the plugin's allowlist (:func:`member_profile_key_list`). Every check of a member
+profile takes it through one door, :func:`dsp.manage.check_member_profile`.
 """
 
 from __future__ import annotations
@@ -11,6 +16,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+from dataclasses import dataclass
 from typing import Any, Callable, Optional
 
 from .store.schema import HARD_PROMPT_LIMIT, is_snowflake
@@ -21,17 +27,25 @@ Reader = Callable[[os.PathLike, str, Any], Any]
 
 DEFAULTS: dict[str, Any] = {
     "operators": [],
+    "member_profile_keys": [],
     "frame_prompt": "",
     "operator_label": "the operator",
     "guild_prompt_max_chars": 6000,
     "notify_operators": True,
-    "bot_messages": "closed",
+    "member_search": "auto",
 }
-
-BOT_MESSAGES = ("closed", "member")
 
 _reader: Optional[Reader] = None
 _warned: set[tuple[str, str]] = set()
+
+
+def _default_reader(home: os.PathLike, key: str, default: Any) -> Any:
+    from . import hermes_api
+
+    settings = hermes_api.plugin_settings(hermes_api.default_root())
+    if settings is None:
+        raise RuntimeError("the default profile's config.yaml cannot be read")
+    return settings.get(key, default)
 
 
 def set_reader(reader: Optional[Reader]) -> None:
@@ -41,9 +55,7 @@ def set_reader(reader: Optional[Reader]) -> None:
 
 
 def _raw(home: os.PathLike, key: str) -> Any:
-    if _reader is None:
-        return DEFAULTS[key]
-    return _reader(home, key, DEFAULTS[key])
+    return (_reader or _default_reader)(home, key, DEFAULTS[key])
 
 
 def _warn_once(home: os.PathLike, message: str) -> None:
@@ -79,7 +91,7 @@ class UnreadableList(ValueError):
 
 
 def list_entries(raw: Any) -> tuple[list[Any], bool]:
-    """``(entries, as_text)`` of a list setting (``operators``, ``locked_profiles``), for every reader of them.
+    """``(entries, as_text)`` of a list setting (``operators``), for every reader of it.
 
     * a YAML list: its items (what ``hermes config set … '["<id>"]'`` and earlier versions write);
     * text, the form Hermes' settings form saves: the parts between commas, whitespace around each removed,
@@ -110,6 +122,24 @@ def list_entries(raw: Any) -> tuple[list[Any], bool]:
     return [part.strip() for part in text.split(",") if part.strip()], True
 
 
+def entries_text(entries: list[str]) -> str:
+    """The text form the settings page stores a list setting in (what Hermes' settings form edits): ``entries``
+    joined by ", ", such that :func:`list_entries` reads it back as exactly ``entries``. Raises ``ValueError``
+    naming the first entry it would not keep: one with a comma (read as two) or one starting with ``[`` (as the
+    first entry, the whole text would be read as JSON; refused anywhere, so removing an entry before it cannot make
+    it first)."""
+    for entry in entries:
+        if "," in entry:
+            raise ValueError(f"{entry} contains a comma, which separates entries (add each one on its own)")
+        if entry.strip().startswith("["):
+            raise ValueError(f"{entry} starts with [, which would make the list read as JSON (no key path or id "
+                             "starts with it)")
+    text = ", ".join(entry.strip() for entry in entries)
+    if list_entries(text)[0] != [entry.strip() for entry in entries if entry.strip()]:
+        raise ValueError("the entries would not read back as written")
+    return text
+
+
 def operator_ids(home: Any, raw: Any) -> list[str]:
     """The Discord user ids of a raw ``settings.operators`` value, in order, each once (fails closed: an
     entry that is no user id counts for nobody, an unreadable value means no operator; both are logged)."""
@@ -127,6 +157,76 @@ def operator_ids(home: Any, raw: Any) -> list[str]:
         else:
             _warn_once(home, f"settings.operators: ignoring {entry!r} (not a Discord user id)")
     return list(out)
+
+
+@dataclass(frozen=True)
+class KeyList:
+    """The operator's ``member_profile_keys``: ``entries`` in effect (dotted key paths or prefixes the allowlist
+    does not classify, ``env:<NAME>`` names), ``ignored`` as ``(entry, why it allows nothing)``, ``readable``
+    False when the setting could not be read (then nothing is allowed)."""
+    entries: tuple[str, ...] = ()
+    ignored: tuple[tuple[str, str], ...] = ()
+    readable: bool = True
+
+
+def member_profile_key_list(home: os.PathLike) -> KeyList:
+    """``member_profile_keys`` of the bot owned by ``home``: what the operator additionally allows a member
+    profile to carry (:mod:`dsp.managed.allowed`). Fails closed: a value that cannot be read allows nothing."""
+    try:
+        raw = _raw(home, "member_profile_keys")
+    except Exception:
+        logger.exception("ctx_discord_policy: reading settings.member_profile_keys failed; no additional key this "
+                         "turn")
+        return KeyList(readable=False)
+    return key_list(home, raw)
+
+
+def key_list(home: Any, raw: Any) -> KeyList:
+    """The :class:`KeyList` of a raw ``settings.member_profile_keys`` value (every form :func:`list_entries`
+    reads); each entry that allows nothing is logged once."""
+    try:
+        values, _ = list_entries(raw)
+    except UnreadableList as exc:
+        _warn_once(home, f"settings.member_profile_keys: {exc}; no additional key until it is fixed (dotted key "
+                         "paths or env:<NAME>, separated by commas)")
+        return KeyList(ignored=((str(raw)[:80], f"unreadable: {exc}"),), readable=False)
+    result = split_keys(values)
+    for entry, why in result.ignored:
+        _warn_once(home, f"settings.member_profile_keys: ignoring {entry!r} ({why})")
+    return result
+
+
+def split_keys(values: list[Any]) -> KeyList:
+    """The entries of a ``member_profile_keys`` list that allow something, in order and each once, and the others
+    with why (:func:`dsp.managed.allowed.unlock_problem`, and the ``.env`` names the allowlist locks before it
+    looks at the operator's list). No logging: the settings page validates input with it."""
+    from . import hermes_api
+    from .managed import allowed
+
+    platforms = hermes_api.platform_names()
+    categories, terminal = hermes_api.env_classification()
+    entries: dict[str, None] = {}      # insertion-ordered set
+    ignored: list[tuple[str, str]] = []
+    for value in values:
+        text = value.strip() if isinstance(value, str) else ""
+        why = allowed.unlock_problem(text, platforms=platforms) if text else \
+            f"{value!r} is not a dotted key path or env:<NAME>"
+        name = text[len(allowed.ENV_PREFIX):] if text.startswith(allowed.ENV_PREFIX) else ""
+        if not why and name and categories.get(name) == allowed.ENV_MESSAGING:
+            # allowed.env_finding locks these before it looks at the list: say so instead of counting it
+            why = f"{name} is locked: a platform adapter's setting or credential (a bot of the profile's own)"
+        elif not why and name and (name == "TERMINAL_ENV" or terminal.get(name) == "backend"):
+            why = f"{name} is decided by its value: only local is allowed"
+        if why:
+            ignored.append((str(value), why))
+        else:
+            entries[text] = None
+    return KeyList(tuple(entries), tuple(ignored))
+
+
+def member_profile_keys(home: os.PathLike) -> tuple[str, ...]:
+    """The entries of ``member_profile_keys`` in effect (none when the setting cannot be read)."""
+    return member_profile_key_list(home).entries
 
 
 def is_operator(home: os.PathLike, user_id: Any) -> bool:
@@ -153,61 +253,4 @@ def setting(home: os.PathLike, key: str) -> Any:
         return default
     if key == "guild_prompt_max_chars":
         return max(0, min(value, HARD_PROMPT_LIMIT))
-    if key == "bot_messages" and value not in BOT_MESSAGES:
-        _warn_once(home, f"settings.bot_messages must be one of {', '.join(BOT_MESSAGES)}; using closed")
-        return default
     return value
-
-
-def bot_messages_as_members(home: os.PathLike) -> bool:
-    """``settings.bot_messages: member``: messages of other bots and webhooks that Hermes' own ``allow_bots``
-    lets in run as members' turns. Default and every reading problem: closed (they get no turn at all)."""
-    return setting(home, "bot_messages") == "member"
-
-
-# --- S12/S13 --- profiles the policy never opens to members (PROFILE-PER-GUILD §4.3) ------------------
-
-import re  # noqa: E402  (kept inside this block)
-
-DEFAULTS["locked_profiles"] = []
-
-_PROFILE_ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
-
-
-def locked_profiles(root: os.PathLike) -> Optional[frozenset[str]]:
-    """``settings.locked_profiles`` of the default root (the owner of ``profile_routes``).
-
-    A locked profile is never offered and never opened to public messages, whatever routes there.
-    ``None`` means the list could not be read: callers treat every profile as locked (closed).
-
-    Read with :func:`list_entries`. In the text forms an entry that is no profile name makes the whole value
-    unreadable: before the text form existed every text value locked every profile, and a mistyped list
-    (``a; b``) must not unlock one. A YAML list keeps ignoring such an entry (it can name no profile: Hermes
-    allows the same pattern)."""
-    try:
-        raw = _raw(root, "locked_profiles")
-    except Exception:
-        logger.exception("ctx_discord_policy: reading settings.locked_profiles failed; treating every "
-                         "profile as locked")
-        return None
-    try:
-        entries, as_text = list_entries(raw)
-    except UnreadableList as exc:
-        _warn_once(root, f"settings.locked_profiles: {exc}; treating every profile as locked until it is "
-                         "fixed (profile names, separated by commas)")
-        return None
-    out = set()
-    for entry in entries:
-        name = entry.strip().lower() if isinstance(entry, str) else ""
-        if _PROFILE_ID.fullmatch(name):
-            out.add(name)
-        elif as_text:
-            _warn_once(root, f"settings.locked_profiles: {entry!r} is not a profile name; treating every "
-                             "profile as locked until it is fixed")
-            return None
-        else:
-            _warn_once(root, f"settings.locked_profiles: ignoring {entry!r} (not a profile name)")
-    return frozenset(out)
-
-
-# --- end S12/S13 -------------------------------------------------------------------------------------

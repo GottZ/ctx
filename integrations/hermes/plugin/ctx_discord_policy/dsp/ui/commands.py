@@ -1,21 +1,23 @@
-"""``/policy`` registration, the K6 capability probe and the per-bot UI binding.
+"""``/policy``: registration on the default profile's Discord bot, the interface capability probe and the
+binding of one connected client.
 
-Seam for the integrator: in the Discord platform-handler factory (``ctx.register_platform_handler``;
-Hermes calls it after ``ready`` in the profile scope of the bot owner, ``gateway/platforms/base.py``
-``_wire_plugin_handlers``) call::
+``dsp.register`` calls :func:`install` from the Discord platform-handler factory (Hermes calls the factory with
+``(native, adapter)`` once the bot is ready, ``gateway/platforms/base.py`` ``_wire_plugin_handlers``)::
 
-    from .ui import commands as ui_commands
-    ui_commands.install(native, adapter, bot_id=binding.bot_id, owner_home=binding.owner_home,
-                        store=binding.store)
+    ui_commands.install(native, bot_id, instance.root)
 
-``install`` never raises; its outcome is recorded as intervention ``K6`` in the status register.
+``native`` is the discord.py ``commands.Bot`` Hermes runs (not Hermes code). ``install`` never raises; a second
+call for the same client replaces the first binding (no doubled listeners or commands), so a rewire or a
+plugin reload is harmless.
 
-Registration (DESIGN §8.1, OPEN L1): ``/policy`` is a **guild** command in every server the bot is in,
-``default_member_permissions = Manage Server``; never a global command (Hermes' own ``safe`` sync deletes
-global commands it did not create). It is synced when the binding is installed (the bot is ready then),
-on every later ``ready`` and when the bot joins a server, and only when the command's signature for that
-server changed since the last successful sync (fingerprints in ``command-sync.json`` next to the policy
-store). A join always syncs.
+Registration: ``/policy`` is a **guild** command in every server the bot is in, ``default_member_permissions =
+Manage Server``; never a global command (Hermes' own ``safe`` sync deletes global commands it did not create).
+It is synced when the binding is installed, on every later ``ready`` and when the bot joins a server, and only
+when the command's signature for that server changed since the last successful sync (fingerprints in
+``command-sync.json`` next to the policy store). A join always syncs.
+
+Every interaction reads the policy store (``dsp.manage.store``) and the operator list (``dsp.config.operators``
+of the default profile) again; nothing about rights is cached here.
 """
 
 from __future__ import annotations
@@ -30,12 +32,10 @@ import logging
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
-from .. import config, hermes
-from ..adapt.status import COMFORT, Outcome, Result, write_json_atomic
-from ..adapt.strategies import run_intervention
-from ..store.file import PolicyStore, _file_lock  # the store's thread+process lock, reused
+from .. import capabilities, config, hermes_api, manage
+from ..store.file import _file_lock, _write_atomic  # the store's thread+process lock and writer, reused
 from . import items, pages, panels, perms  # noqa: F401  (pages: importing registers the settings panels)
 
 logger = logging.getLogger("ctx_discord_policy")
@@ -43,11 +43,10 @@ logger = logging.getLogger("ctx_discord_policy")
 COMMAND_NAME = "policy"
 COMMAND_DESCRIPTION = "Set up how the bot behaves in this server"
 REQUEST_WINDOW = 24 * 3600
-MEMBER_PROBE_ID = "1"          # a user id no Discord account has (snowflakes are far larger)
 MODERN_PARTS = ("Label", "FileUpload", "RadioGroup", "Checkbox")
 
 
-# ── K6: capability probe and strategy ────────────────────────────────────────────────────────────────
+# ── capability probe and strategy ────────────────────────────────────────────────────────────────────
 
 
 @dataclass(frozen=True)
@@ -57,13 +56,9 @@ class Caps:
     persistent: bool           # DynamicItems: controls survive a restart
     reason: str
 
-    @property
-    def outcome(self) -> Outcome:
-        return {"full": Outcome.OK, "off": Outcome.OFF}.get(self.mode, Outcome.FALLBACK)
-
 
 def probe(discord: Any, native: Any) -> Caps:
-    """Shape checks (DESIGN §6.2 K6): command tree with guild sync, DynamicItems, modern modal parts."""
+    """Shape checks: command tree with guild sync, DynamicItems, modern modal parts."""
     if discord is None:
         return Caps("off", False, False, "off: discord.py is not importable; configure with the CLI")
     app_commands = getattr(discord, "app_commands", None)
@@ -110,34 +105,24 @@ def _downgrade(caps: Caps, mode: Optional[str]) -> Caps:
     return caps
 
 
-# ── Hermes data through dsp.hermes (optional functions; absent ⇒ unknown, which fails closed) ──────────
+# ── Hermes data the pages need (read through dsp.hermes_api only) ───────────────────────────────────
 
 
-def _default_skills_provider(ctx: Any) -> Optional[list]:
-    """Skills installed in every profile members' turns of this server run in (a skill must exist wherever
-    it is released; ``hermes.installed_skills``, enabled skills only), or None when Hermes can't tell us."""
-    homes = ctx.binding.target_homes(ctx)
-    if not homes:
-        return None
-    common: Optional[set] = None
-    for home in sorted(homes):
-        try:
-            names = set(hermes.installed_skills(home))
-        except Exception:
-            logger.warning("ctx_discord_policy: listing the skills of %s failed", home, exc_info=True)
-            return None
-        common = names if common is None else common & names
-    return sorted(common or ())
+def spill_section(home: Path) -> Optional[dict]:
+    """``hooks.output_spill`` of the profile ``home`` (Hermes spills hook context above its ``max_chars``), or
+    None when unset or unreadable (the prompt engine then assumes Hermes' default limit)."""
+    data = hermes_api.read_yaml_cached(hermes_api.config_path(home))
+    hooks = data.get("hooks") if isinstance(data, dict) else None
+    section = hooks.get("output_spill") if isinstance(hooks, dict) else None
+    return section if isinstance(section, dict) else None
 
 
-def _default_spill_provider() -> Any:
-    reader = getattr(hermes, "spill_config", None)
-    if not callable(reader):
-        return None
+def _hermes_capabilities() -> capabilities.Capabilities:
     try:
-        return reader()
+        return capabilities.probe()
     except Exception:
-        return None
+        logger.warning("ctx_discord_policy: probing Hermes' capabilities failed", exc_info=True)
+        return capabilities.Capabilities()
 
 
 async def _read_attachment(attachment: Any) -> bytes:
@@ -171,48 +156,45 @@ class ActivationRequests:
                 return False, float(last)
             data = {k: v for k, v in data.items() if isinstance(v, (int, float)) and now - v < self.window}
             data[key] = now
-            write_json_atomic(self.path, data)
+            _write_atomic(self.path, data)
         return True, None
 
     def release(self, bot_id: str, guild_id: str) -> None:
         with _file_lock(self.lock_path):
             data = self._read()
             if data.pop(f"{bot_id}:{guild_id}", None) is not None:
-                write_json_atomic(self.path, data)
+                _write_atomic(self.path, data)
 
 
-# ── the binding of one bot ───────────────────────────────────────────────────────────────────────────
+# ── the binding of one client ────────────────────────────────────────────────────────────────────────
 
 
 class UiBinding:
     """Everything the interface needs for one connected bot (one discord.py client)."""
 
-    def __init__(self, *, client: Any, discord: Any, bot_id: str, owner_home: Path, store: PolicyStore,
-                 caps: Caps, runtime: Any, adapter: Any = None) -> None:
+    def __init__(self, *, client: Any, discord: Any, bot_id: str, root: Path, caps: Caps) -> None:
         self.client = client
         self.discord = discord
         self.tree = client.tree
         self.bot_id = str(bot_id)
-        self.owner_home = Path(owner_home)
-        self.store = store
+        self.root = Path(root)
+        self.store = manage.store(self.root)
         self.caps = caps
-        self.runtime = runtime
-        self.adapter = adapter
+        self.hermes_caps = _hermes_capabilities()
         self.command: Any = None
-        data_dir = hermes.plugin_data_dir(self.owner_home)
+        data_dir = hermes_api.plugin_data_dir(self.root)
         self.sync_path = data_dir / "command-sync.json"
         self.requests = ActivationRequests(data_dir / "activation-requests.json")
         self.notifier: Any = None        # async (user_id, text, file=None) -> None; default: a direct message
         self.channel_sink: Any = None    # async (channel_id, text) -> None; default: post in the channel
-        # Hermes data the interface needs but may not import itself (DESIGN: Hermes only via dsp.hermes):
-        # skills_provider(ctx) -> iterable of skill names installed in the profile this server's turns run in,
-        # or None when unknown; spill_provider() -> Hermes' spill config (prompt budget), or None.
-        self.skills_provider: Any = _default_skills_provider
-        self.spill_provider: Any = _default_spill_provider
         self.read_attachment: Any = _read_attachment
+        self.spill: Callable[[Path], Optional[dict]] = spill_section
+        self.drafts = panels.Drafts()
         self.sync_results: dict = {}
         self._sync_lock = asyncio.Lock()
         self._tasks: set = set()
+        self._listeners: list = []
+        self._dynamic: Any = None
         from .notify import Notifier
 
         self.notify = Notifier(self)
@@ -226,35 +208,7 @@ class UiBinding:
         return self.caps.persistent
 
     def prompt_cap(self) -> int:
-        return int(config.setting(self.owner_home, "guild_prompt_max_chars"))
-
-    def target_homes(self, ctx: Any) -> Optional[set]:
-        """Homes of the profiles a member's message in this server runs in (A4), for every text channel the
-        client knows; only profiles where the policy is armed (elsewhere public admission stays closed).
-        ``None`` when none is known — callers then fail closed."""
-        from ..ingress import admission
-        from ..policy import hooks
-        from ..runtime import RUNTIME
-
-        guild = getattr(ctx.interaction, "guild", None)
-        channels = [str(c.id) for c in (getattr(guild, "text_channels", None) or [])]
-        if not channels:
-            channels = [str(getattr(ctx.interaction, "channel_id", None) or ctx.guild_id)]
-        homes: set = set()
-        for channel in channels:
-            try:
-                # A neutral author: what a member gets, never a route that matches the caller's own user id.
-                key = admission.target_home_key(self.adapter, None, guild_id=ctx.guild_id, channel_id=channel,
-                                                author_id=MEMBER_PROBE_ID, thread_id=None, parent_id=None)
-            except Exception:
-                logger.warning("ctx_discord_policy: resolving the target profile failed", exc_info=True)
-                return None
-            if key is None or not hooks.armed_live(key):
-                continue
-            instance = RUNTIME.armed.instance(key)
-            if instance is not None and getattr(instance, "home", ""):
-                homes.add(Path(instance.home))
-        return homes or None
+        return int(config.setting(self.root, "guild_prompt_max_chars"))
 
     # ── interface entry points ──
 
@@ -330,7 +284,7 @@ class UiBinding:
                     result = f"failed: {type(exc).__name__}"
                 else:
                     state.setdefault(self.bot_id, {})[gid] = {"fingerprint": fp, "at": time.time()}
-                    write_json_atomic(self.sync_path, state)
+                    _write_atomic(self.sync_path, state)
                     result = "synced"
         self.sync_results[gid] = result
         return result
@@ -350,16 +304,15 @@ class UiBinding:
         self.sync_results.pop(gid, None)
         state = self._read_sync()
         if (state.get(self.bot_id) or {}).pop(gid, None) is not None:
-            write_json_atomic(self.sync_path, state)
+            _write_atomic(self.sync_path, state)
 
     async def _on_ready(self) -> None:
         await self.startup()
 
     async def startup(self) -> None:
-        """After connecting: sync the command, report a worse protection status, send coalesced messages."""
+        """After connecting: sync the command, send guidance messages held back over a restart."""
         await self.sync_all()
         try:
-            await self.notify.check_status()
             await self.notify.flush_all_pending()
         except Exception:
             logger.warning("ctx_discord_policy: operator notifications at startup failed", exc_info=True)
@@ -376,10 +329,12 @@ class UiBinding:
         for guild in list(getattr(self.client, "guilds", None) or []):
             self.ensure_command(guild.id)
         if self.persistent:
-            self.client.add_dynamic_items(items.component_class(self.discord))
-        self.client.add_listener(self._on_ready, "on_ready")
-        self.client.add_listener(self._on_guild_join, "on_guild_join")
-        self.client.add_listener(self._on_guild_remove, "on_guild_remove")
+            self._dynamic = items.component_class(self.discord)
+            self.client.add_dynamic_items(self._dynamic)
+        for listener, name in ((self._on_ready, "on_ready"), (self._on_guild_join, "on_guild_join"),
+                               (self._on_guild_remove, "on_guild_remove")):
+            self.client.add_listener(listener, name)
+            self._listeners.append((listener, name))
         if schedule:
             try:
                 loop = asyncio.get_running_loop()
@@ -390,15 +345,26 @@ class UiBinding:
             task.add_done_callback(self._tasks.discard)
 
     def detach(self) -> None:
-        """Undo a partial :meth:`attach` (best effort): no binding, no command, no listeners, no timers."""
-        items.unbind_client(self.client)
+        """Undo :meth:`attach` (also a partial one, best effort): no binding, command, listeners, timers or tasks."""
+        if items.binding_for(self.client) is self:
+            items.unbind_client(self.client)
         self.notify.cancel_timers()
-        for name, listener in (("on_ready", self._on_ready), ("on_guild_join", self._on_guild_join),
-                               ("on_guild_remove", self._on_guild_remove)):
+        for task in list(self._tasks):
+            task.cancel()
+        for listener, name in self._listeners:
             try:
                 self.client.remove_listener(listener, name)
             except Exception:
                 pass
+        self._listeners.clear()
+        if self._dynamic is not None:
+            remove = getattr(self.client, "remove_dynamic_items", None)
+            if callable(remove):
+                try:
+                    remove(self._dynamic)
+                except Exception:
+                    pass
+            self._dynamic = None
         if self.command is not None:
             for guild in list(getattr(self.client, "guilds", None) or []):
                 try:
@@ -416,7 +382,7 @@ class UiBinding:
                 f"(id {ctx.guild_id}).\n"
                 "Activate it with /policy in that server. If /policy is not offered to you there (it needs Manage "
                 "Server unless the server's admins allow it for you under Server Settings → Integrations), "
-                f"activate it on the host instead: `hermes ctx-discord-policy bind {ctx.guild_id} --bot {self.bot_id}`.\n"
+                f"activate it on the host with `hermes ctx-discord-policy activate` for server {ctx.guild_id}.\n"
                 "(You get at most one request per server per day.)")
 
     async def _send_dm(self, user_id: str, text: str, file: Optional[tuple] = None) -> None:
@@ -452,13 +418,10 @@ class UiBinding:
             new = ((after or {}).get("prompts") or {}).get("guild") or ""
             if old != new:
                 self.notify.guidance_changed(ctx, old, new)
-        if setting == "guild.pause" and not ctx.actor.is_operator:
-            # A manager closed the server for members (or opened it again): the operators hear about it.
-            self.notify.state_changed(ctx, str((before or {}).get("state") or ""), str((after or {}).get("state") or ""))
 
     async def request_activation(self, ctx: Any) -> None:
         await ctx.interaction.response.defer(ephemeral=True, thinking=True)
-        found, readable = perms.operator_list(self.owner_home)
+        found, readable = perms.operator_list(self.root)
         operators = sorted(found)
         if not readable:
             await ctx.say("The bot's operator list can't be read right now (its Hermes configuration on the host "
@@ -468,7 +431,7 @@ class UiBinding:
             await ctx.say("This bot has no operator yet, so nobody can activate the policy here. Next step: tell "
                           "the person who runs the bot; operators are set in its Hermes configuration.")
             return
-        if not config.setting(self.owner_home, "notify_operators"):
+        if not config.setting(self.root, "notify_operators"):
             await ctx.say("The bot's operator does not take activation requests through Discord. Next step: "
                           "contact them directly.")
             return
@@ -495,37 +458,33 @@ class UiBinding:
                       "Server Settings → Integrations, or they activate it on the host.")
 
 
-def install(native: Any, adapter: Any = None, *, bot_id: Any, owner_home: Any, store: Optional[PolicyStore] = None,
-            runtime: Any = None, mode: Optional[str] = None, discord_module: Any = None,
+def install(native: Any, bot_id: str, root: Path, *, mode: Optional[str] = None, discord_module: Any = None,
             schedule: bool = True) -> Optional[UiBinding]:
-    """Install ``/policy`` on one connected bot. Returns the binding, or None when the UI is off (K6)."""
-    if runtime is None:
-        from ..runtime import RUNTIME as runtime  # noqa: N811
-    if discord_module is None:
-        try:
-            discord_module = importlib.import_module("discord")
-        except ImportError:
-            discord_module = None
-    holder: dict = {}
-
-    def body() -> Result:
-        caps = _downgrade(probe(discord_module, native), mode)
-        holder["caps"] = caps
-        if caps.mode != "off":
-            binding = UiBinding(client=native, discord=discord_module, bot_id=str(bot_id),
-                                owner_home=Path(owner_home),
-                                store=store or PolicyStore(hermes.plugin_data_dir(owner_home) / "policy.json"),
-                                caps=caps, runtime=runtime, adapter=adapter)
+    """Install ``/policy`` on one connected client. Returns the binding, or None when the interface is off
+    (no usable discord.py) or installing failed; never raises. A binding installed earlier on the same client
+    is detached first."""
+    try:
+        if discord_module is None:
             try:
-                binding.attach(schedule=schedule)
-            except Exception as exc:
-                logger.exception("ctx_discord_policy: installing /policy failed")
-                binding.detach()
-                return Result("K6", COMFORT, Outcome.OFF, f"off: installing the interface failed "
-                              f"({type(exc).__name__}: {exc}); configure with the CLI", "UiBinding.attach")
-            holder["binding"] = binding
-        return Result("K6", COMFORT, caps.outcome, caps.reason, "discord.ui, CommandTree.sync(guild=), "
-                                                                "Client.add_dynamic_items")
-
-    run_intervention(runtime.status, "K6", COMFORT, body)
-    return holder.get("binding")
+                discord_module = importlib.import_module("discord")
+            except ImportError:
+                discord_module = None
+        previous = items.binding_for(native)
+        if previous is not None:
+            previous.detach()
+        caps = _downgrade(probe(discord_module, native), mode)
+        if caps.mode == "off":
+            logger.warning("ctx_discord_policy: /policy is off: %s", caps.reason)
+            return None
+        binding = UiBinding(client=native, discord=discord_module, bot_id=str(bot_id), root=Path(root), caps=caps)
+    except Exception:
+        logger.exception("ctx_discord_policy: /policy could not be prepared; configure with the CLI")
+        return None
+    try:
+        binding.attach(schedule=schedule)
+    except Exception:
+        logger.exception("ctx_discord_policy: installing /policy failed; configure with the CLI")
+        binding.detach()
+        return None
+    logger.info("ctx_discord_policy: /policy installed (%s)", caps.reason)
+    return binding

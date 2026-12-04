@@ -151,7 +151,24 @@ type providerErrorTyper interface {
 	ProviderErrorType() string
 }
 
+// classCarrier is an error that names its own failover class: the sealed
+// wire error of internal/llm, classified once from the original error.
+type classCarrier interface {
+	FailoverClass() ErrClass
+}
+
 func Classify(err error, providerClass string) ErrClass {
+	// A sealed error (llm.ChainCall.SealErrors) keeps nothing of the
+	// backend's answer that the rules of classify read; it carries the class
+	// classify gave its original (context errors first included).
+	var cc classCarrier
+	if errors.As(err, &cc) {
+		return cc.FailoverClass()
+	}
+	return classify(err, providerClass)
+}
+
+func classify(err error, providerClass string) ErrClass {
 	if err == nil {
 		return ClassOK
 	}
@@ -271,6 +288,8 @@ var gatewayCodeClasses = map[string]ErrClass{
 	"proxy_misconfigured": ClassGateway,
 	"auth_overloaded":     ClassGateway,
 	"auth_unavailable":    ClassGateway,
+	// a recording consumer's request whose recording failed (issue #571)
+	"recording_unavailable": ClassGateway,
 	// 500 — the one STOP code: the upstream ran the request
 	"upstream_error": ClassServerFault,
 	// 401, 403

@@ -1,0 +1,88 @@
+"""What one profile's copy of the plugin registers with Hermes, all through ``PluginContext``.
+
+* every profile: the CLI (``hermes ctx-discord-policy``), the hooks ``pre_gateway_dispatch``, ``pre_llm_call``,
+  ``pre_tool_call`` and ``transform_llm_output`` (``dsp.policy.hooks``; Hermes runs ``pre_gateway_dispatch`` with
+  the plugins of the profile a message is routed to), the members' channel-history tool (``dsp.tools``);
+* the default profile (the bot's) also: the Discord platform handler (``/policy`` and the listener that prepares
+  each message's facts) and the read-only RPC methods of the settings page.
+
+Each part registers on its own; a part that fails is logged and the others still register. Nothing here
+protects members' access: that is Hermes' configuration (``dsp.managed``).
+"""
+
+from __future__ import annotations
+
+import logging
+from typing import Any
+
+from .instance import Instance
+
+logger = logging.getLogger("ctx_discord_policy")
+
+
+def _step(name: str, fn: Any, *args: Any) -> None:
+    try:
+        fn(*args)
+    except Exception:
+        logger.exception("ctx_discord_policy: registering %s failed", name)
+
+
+def register(ctx: Any) -> None:
+    instance = Instance.from_ctx(ctx)
+    # Static imports (Hermes' admission lints follow them), each in its own try: a part that fails to import
+    # or to register leaves the others registered.
+    try:
+        from . import cli
+        _step("the CLI", cli.register, ctx)
+    except Exception:
+        logger.exception("ctx_discord_policy: loading the CLI failed")
+    try:
+        from .policy import hooks
+        _step("the hooks", hooks.register, ctx, instance)
+    except Exception:
+        logger.exception("ctx_discord_policy: loading the hooks failed")
+    try:
+        from . import tools
+        _step("the channel-history tool", tools.register, ctx, instance)
+    except Exception:
+        logger.exception("ctx_discord_policy: loading the channel-history tool failed")
+    if instance.is_bot_profile:
+        _step("the Discord platform handler", ctx.register_platform_handler, "discord", platform_handler(instance))
+        try:
+            from . import rpc
+            _step("the RPC methods", rpc.register, ctx, instance)
+        except Exception:
+            logger.exception("ctx_discord_policy: loading the RPC methods failed")
+    logger.info("ctx_discord_policy loaded in profile %s", instance.profile)
+
+
+def platform_handler(instance: Instance) -> Any:
+    """``factory(native, adapter)``: Hermes calls it when the default profile's Discord bot connects."""
+
+    def discord_platform_handler(native: Any, adapter: Any) -> None:
+        from . import manage
+        from .store.schema import snowflake
+
+        bot_id = snowflake(getattr(native, "application_id", None)) or \
+            snowflake(getattr(getattr(native, "user", None), "id", None))
+        if not bot_id:
+            logger.warning("ctx_discord_policy: the connected Discord bot has no application id yet")
+            return
+        _step("the bot id", manage.record_bot, bot_id, instance.root)
+        try:
+            from .discord_side import listener
+            _step("the message listener", listener.install, native, bot_id, instance.root)
+        except Exception:
+            logger.exception("ctx_discord_policy: loading the message listener failed")
+        try:
+            from . import snapshot
+            _step("the server directory", snapshot.install, native, bot_id, instance.root)
+        except Exception:
+            logger.exception("ctx_discord_policy: loading the server directory failed")
+        try:
+            from .ui import commands as ui_commands
+            _step("/policy", ui_commands.install, native, bot_id, instance.root)
+        except Exception:
+            logger.exception("ctx_discord_policy: loading /policy failed")
+
+    return discord_platform_handler

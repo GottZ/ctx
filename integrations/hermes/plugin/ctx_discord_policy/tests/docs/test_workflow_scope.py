@@ -1,8 +1,9 @@
 """The plugin's workflows, and what the README and the manifest say about what they test.
 
-Three files of the plugin live outside its directory: the two workflow files and the banner. The workflow has
-to run when any of them changes (a test of the plugin guards the upstream workflow file), the private-value
-scan has to cover each of them, and the scan has to run again when a pull request's text is edited. Where the
+Four files of the plugin live outside its directory: the two workflow files and the banner, also in the 2:1 format
+of Hermes' plugin catalog. The workflow has to run when any of them changes (a test of the plugin guards the
+upstream workflow file), the private-value scan has to cover each of them, and the scan has to run again when a
+pull request's text is edited. Where the
 README or the manifest describes testing (main does not block, Linux only, when the self-check runs), it says
 what the code and the workflows do.
 """
@@ -18,6 +19,7 @@ OUTSIDE = {
     ".github/workflows/hermes-ctx-discord-policy.yml",
     ".github/workflows/hermes-ctx-discord-policy-upstream.yml",
     "integrations/hermes/assets/ctx_discord_policy.webp",
+    "integrations/hermes/assets/ctx_discord_policy_card.webp",
 }
 
 
@@ -91,23 +93,92 @@ def test_platforms_without_a_test_run_are_named_in_the_readme():
     assert runners == {"ubuntu-latest"}, runners
     untested = {"macos": "macOS", "windows": "Windows"}
     listed = [untested[p] for p in _manifest()["platforms"] if p in untested]
-    limits = _readme().split("What does not work, or only partly:", 1)[1].split("\n## ", 1)[0]
+    limits = _readme().split("## What does not work, or only partly", 1)[1].split("\n## ", 1)[0]
     assert listed and all(name in limits for name in listed), listed
 
 
-def test_the_self_check_and_the_fail_closed_claims_say_when_they_hold():
-    """The form of each attachment point is probed when Hermes loads the plugin and when the bot connects (not
-    "at start"); nothing of the plugin runs under host isolation, so nothing fails closed there."""
-    manifest = _manifest()["description"]
-    for text in (" ".join(_readme().split()), manifest):     # README lines wrap anywhere
-        assert "when it starts" not in text and "checked at start" not in text
-        assert "when the Discord bot connects" in text
-    assert "while it runs, protection fails closed" in manifest
-    how = _readme().split("## How it works", 1)[1].split("\n## ", 1)[0]
-    assert "Under `plugins.isolation: host` none of this applies" in how
+def test_the_protection_claims_say_where_the_protection_is():
+    """The boundary is Hermes' configuration: the manifest says so, and the README says what holds without the
+    plugin and what goes with it (a claim about checks "at start" or "fail closed while it runs" belongs to 3.x).
+    Since 4.1.0 neither claims that all of it holds without the plugin: members' @ references to the member
+    profile's cache and @url: only the loaded plugin holds back (tests/contract/test_member_profile.py), and both
+    say so where they say what holds."""
+    manifest = " ".join(_manifest()["description"].split())
+    text = " ".join(_readme().split())
+    for claim in (manifest, text):
+        assert "the protection holds without the plugin" not in claim
+    assert "hold through that configuration without the plugin" in manifest
+    assert "@url: only the loaded plugin holds back" in manifest
+    intro = " ".join(_readme().split("## How it works", 1)[0].split())
+    assert "through Hermes' configuration alone" in intro and "only the loaded plugin holds back" in intro
+    section = _readme().split("## Without the plugin", 1)[1].split("\n## ", 1)[0]
+    for heading in ("**Holds without the plugin**", "**Holds only while the plugin is loaded**",
+                    "**Does not hold, even with the plugin loaded:**"):
+        assert heading in section, heading
+    assert "## Without the plugin" in _readme()
+    for old in ("while it runs, protection fails closed", "when the Discord bot connects, the plugin checks"):
+        assert old not in text and old not in manifest
+    assert "Under `plugins.isolation: host`" in text and "The configuration the plugin wrote earlier keeps protecting" \
+        in text
+
+
+def test_the_claims_about_separate_member_profiles_name_the_roots_desktop_pastes():
+    """Without the plugin, a member of any member profile reaches the ``composer-pastes`` folder of the Hermes root
+    (``tests/contract/test_member_profile.py``, the gap test): separate member profiles per server do not close it.
+    Every place that says what separate profiles or the loaded plugin keep out names it."""
+    readme = " ".join(_readme().split())
+    separate = readme.split("Separate member profiles per server", 1)[1].split("How the loaded plugin", 1)[0]
+    assert "`composer-pastes`" in separate and "every member profile" in separate, separate
+    safety = readme.split("## Safety in short", 1)[1].split("- **Authority lives on the host.**", 1)[0]
+    assert "`composer-pastes`" in safety and "either way" in safety, safety
+    intro = readme.split("## How it works", 1)[0]
+    assert "`composer-pastes`" in intro
+    manifest = " ".join(_manifest()["description"].split())
+    assert "Desktop pastes of the Hermes root" in manifest
+
+
+def test_the_per_server_limit_holds_only_for_a_member_profile_that_is_not_the_general_one():
+    """A server's member profile may be the general member profile (``activate`` makes the first server's the general
+    one when none is set, and no setter refuses the same name for both: ``tests/unit/test_profile_choice.py`` lets
+    servers in that way). The catch-all route takes everyone the bot admits without a server route of their own into
+    the general member profile, so such a server's members share their attachments with all of them, and without the
+    plugin those reach them. Every place that states the limit per server says so."""
+    readme = " ".join(_readme().split())
+    separate = readme.split("Separate member profiles per server", 1)[1].split("How the loaded plugin", 1)[0]
+    assert "not the general member profile" in separate and "catch-all route" in separate, separate
+    assert "`activate`" in separate, separate
+    safety = readme.split("## Safety in short", 1)[1].split("- **Authority lives on the host.**", 1)[0]
+    assert "other than the general member profile" in safety and "catch-all route" in safety, safety
+    manifest = " ".join(_manifest()["description"].split())
+    assert "per server" not in manifest.replace("a member role per server", ""), manifest
+
+
+def test_a_failing_former_profile_keeps_members_out_only_while_it_fails():
+    """An Apply checks the profiles the running gateway still routes members to on every run
+    (``dsp/managed/apply.py``): a former profile that fails keeps the server's members out while it fails, until the
+    gateway restarts or a later Apply finds it passing, and the other conditions for letting members in still apply.
+    The README and the changelog say so, and promise no admission before the restart."""
+    readme = " ".join(_readme().split())
+    changelog = " ".join((ROOT / "CHANGELOG.md").read_text(encoding="utf-8").split())
+    for name, text in (("README", readme), ("CHANGELOG", changelog)):
+        assert "keeps the server's members out of Hermes' allowlist until the restart)" not in text, name
+        assert "allowlist until the gateway restarts, as it does" not in text, name
+        assert "or when a later Apply finds the former profile passing" in text, name
+        assert "the other conditions for letting members in" in text, name
+
+
+def test_the_readme_claims_for_the_history_backfill_only_what_it_keeps_out():
+    """``history_backfill: false`` keeps the channel history out of members' turns, not the message a member replies
+    to and its text attachments (``tests/contract/test_member_profile.py``); a reply to Hermes' expansion marks is
+    ended, and Hermes keeps an ended turn's prepared text: the README says so where it says what holds."""
+    section = " ".join(_readme().split("## Without the plugin", 1)[1].split("\n## ", 1)[0].split())
+    assert "no text of other people" not in section
+    assert "no channel history joins a member's turn" in section
+    assert "The message a member replies to does" in section and "text attachments" in section
+    assert "`--- Attached Context ---`" in section and "`withheld_prompt`" in section
 
 
 def test_setting_descriptions_name_what_else_acts_on_them():
     schema = _manifest()["config_schema"]
     assert "template" in schema["frame_prompt"]["description"]          # a server's frame template replaces it
-    assert "model" in schema["notify_operators"]["description"]         # the model notice is a direct message too
+    assert "activation request" in schema["notify_operators"]["description"]

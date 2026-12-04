@@ -1060,6 +1060,16 @@ class Plugin:
         sid = self._need_session(parsed, call)
         peer = self._peer(parsed.args["for_peer"]) if parsed.args.get("for_peer") else None
         path = parsed.args.get("path")
+        if not parsed.args.get("dry_run") and not self.backend.identity(create=False):
+            # A handover file is signed with this profile's key (``bundle``: manifest.sig, read back by the resumed
+            # commit and trusted on import on this profile and by a device paired later). A profile that never paired
+            # has none yet: the export, an operator verb like ``identity rotate`` (R16), creates it before the job
+            # starts, so an export that stops later keeps the key. A dry run writes no file and creates no key.
+            ident = self.backend.identity(create=True)  # creates the key or raises (EnvNotWritable …)
+            call.say(
+                f"This machine had no handover key yet; the export created one ({ident['fingerprint']}) to sign "
+                "the handover file. /handover identity shows it."
+            )
         self._start(
             call,
             Mode.EXPORT,
@@ -1360,8 +1370,8 @@ class Plugin:
         ident = self.backend.identity(create=False)
         if not ident:
             call.say(
-                "This machine has no handover key yet (the key paired devices use to recognise it). Pairing creates "
-                "it (/handover pair)."
+                "This machine has no handover key yet (the key paired devices use to recognise it). Pairing "
+                "(/handover pair) or the first /handover export creates it."
             )
             return
         call.say(f"This machine: instance {ident.get('instance_id')}, handover key {ident.get('fingerprint')}.")
@@ -1494,10 +1504,16 @@ def local_checks(ctx: Any, backend: Backend) -> list[dict]:
             {
                 "name": "Hermes session store",
                 "ok": feats.session_db_ok,
-                "detail": "Hermes offers everything the plugin needs to read and write sessions (SessionDB)"
+                "detail": (
+                    "Hermes offers everything the plugin needs to read and write sessions (storage interface)"
+                    if feats.session_store == hostcompat.SESSION_STORE_PERSISTENCE
+                    else "Hermes offers everything the plugin needs to read and write sessions (SessionDB)"
+                )
                 if feats.session_db_ok
                 else "this Hermes version lacks parts the plugin needs; missing: " + ", ".join(feats.missing),
-                "remedy": "update Hermes to 0.22.6 or newer",
+                "remedy": "update Hermes to the newest release"
+                if feats.session_store == hostcompat.SESSION_STORE_PERSISTENCE
+                else "update Hermes to 0.22.6 or newer",
             }
         )
         checks.append(
@@ -2700,7 +2716,7 @@ class EngineBackend:
                     "ok": True if ident is not None else None,
                     "detail": f"handover key {ident.fingerprint()}"
                     if ident is not None
-                    else "no handover key yet (pairing creates it)",
+                    else "no handover key yet (pairing or the first export creates it)",
                 }
             )
         except HandoverError as err:

@@ -41,12 +41,14 @@ def test_manifest_fields():
     assert manifest["license"] == "MPL-2.0"
     assert manifest["author"] == "Jan-Stefan Janetzky"
     assert manifest["requires_hermes"].startswith(">=")
-    assert set(manifest["provides_hooks"]) >= {"pre_llm_call", "pre_tool_call"}
+    assert set(manifest["provides_hooks"]) == {"pre_llm_call", "pre_tool_call", "transform_llm_output",
+                                               "pre_gateway_dispatch"}
+    assert manifest["provides_tools"] == ["policy_channel_history"]
     schema = manifest["config_schema"]
-    # #268: Hermes' form edits a ``list`` field as JSON; without a type the two list settings are text fields
+    # #268: Hermes' form edits a ``list`` field as JSON; without a type the list setting is a text field
     # (Hermes' default type) and Hermes does not type-check the stored value, so YAML lists stay valid.
-    for key in ("operators", "locked_profiles"):
-        assert "type" not in schema[key] and schema[key]["default"] == "", key
+    assert "type" not in schema["operators"] and schema["operators"]["default"] == ""
+    assert "locked_profiles" not in schema and "bot_messages" not in schema
     assert "123456789012345678, 234567890123456789" in schema["operators"]["description"]
     assert "Operators page" in schema["frame_prompt"]["description"]      # where the multi-line editor is
 
@@ -56,9 +58,6 @@ def test_versions_agree():
     shim = _module_constant(ROOT / "__init__.py", "PLUGIN_VERSION")
     package = _module_constant(ROOT / "dsp" / "__init__.py", "__version__")
     assert str(manifest["version"]) == shim == package
-    assert _module_constant(ROOT / "__init__.py", "RUNTIME_API") == _module_constant(
-        ROOT / "dsp" / "__init__.py", "RUNTIME_API"
-    )
 
 
 def test_license_is_mpl_2_0():
@@ -141,6 +140,90 @@ def test_readme_says_what_host_isolation_leaves():
     # The settings page backend is mounted in the plugin host (hermes_cli/web_server_dashboard.py) and says so.
     assert "the settings page still opens" in section and "not active" in section
     assert "does not run at all" not in " ".join((ROOT / "README.md").read_text(encoding="utf-8").split())
+
+
+def _runtime_sources() -> str:
+    return "\n".join(p.read_text(encoding="utf-8") for p in sorted((ROOT / "dsp").rglob("*.py")))
+
+
+def test_readme_names_every_public_registration_and_no_change_to_hermes():
+    """What the plugin registers (from the code) is named; the code assigns nothing to Hermes and touches no
+    sys.modules (the admission lint runs in tests/contract/test_lint.py as well)."""
+    sys.path.insert(0, str(ROOT))
+    try:
+        from dsp.instance import Instance
+        from dsp.policy.hooks import hook_names
+    finally:
+        sys.path.remove(str(ROOT))
+    bot = Instance(plugin_id="ctx_discord_policy", profile="default", home=ROOT, root=ROOT)
+    section = " ".join(_readme_section("Safety in short").split())
+    for name in hook_names(bot):
+        assert f"`{name}`" in section, name
+    assert "`policy_channel_history`" in section and "No Hermes code is changed" in section
+    assert "sys.modules" not in _runtime_sources()      # Hermes' own core-override lint: tests/contract/test_lint.py
+
+
+def test_readme_names_the_reads_outside_the_published_api():
+    """Each read of a Hermes module outside its published plugin API is named in the disclosure, and the code
+    has no other: a new one fails here until the README names it."""
+    section = " ".join(_readme_section("Safety in short").split())
+    sources = _runtime_sources()
+    private = {"from gateway import profile_routing": "`gateway.profile_routing`",
+               "from hermes_cli.config_effective import load_user_config_effective":
+                   "`hermes_cli.config_effective.load_user_config_effective`",
+               "from hermes_cli.tools_config import _get_platform_tools": "`hermes_cli.tools_config._get_platform_tools`",
+               "from hermes_cli.config_effective import _effective": "`hermes_cli.config_effective._effective`",
+               "from hermes_cli.managed_scope import load_managed_env": "`hermes_cli.managed_scope.load_managed_env`",
+               "from hermes_cli.tools_config import _get_plugin_toolset_keys":
+                   "`hermes_cli.tools_config._get_plugin_toolset_keys`",
+               "from toolsets import TOOLSETS": "`toolsets.TOOLSETS`"}
+    for statement, named in private.items():
+        assert statement in sources, statement
+        assert named in section, named
+    # the count the README gives is the number of names (the install contract test pins the same seven)
+    assert "Seven reads outside Hermes' published plugin API" in section
+
+
+def test_readme_names_every_environment_key_the_plugin_reads():
+    section = " ".join(_readme_section("Safety in short").split())
+    sys.path.insert(0, str(ROOT))
+    try:
+        from dsp.managed.apply import ENV_KEYS
+    finally:
+        sys.path.remove(str(ROOT))
+    for key in ENV_KEYS:
+        assert f"`{key}`" in section, key
+
+
+def test_readme_names_every_key_the_plugin_writes():
+    sys.path.insert(0, str(ROOT))
+    try:
+        from dsp.capabilities import Capabilities
+        from dsp.managed.desired import Desired, Server, default_wish, member_wish, owner_wish
+    finally:
+        sys.path.remove(str(ROOT))
+    desired = Desired(operators=("1" * 18,), general_profile="members", caps=Capabilities(),
+                      servers=(Server("2" * 18, "active", "members", member_roles=("3" * 18,)),))
+    keys = set(default_wish(desired, {"2" * 18}).lists) | set(default_wish(desired, {"2" * 18}).scalars)
+    member = member_wish("members", "/srv/hermes/profiles/members", ["a-skill"])
+    keys |= set(member.scalars) | set(member.lists) | set(owner_wish("owner").scalars) | {"profile_routes"}
+    section = _readme_section("What the plugin writes into Hermes' configuration")
+    for key in keys:
+        assert f"`{key}" in section, key
+
+
+def test_readme_discloses_cost_memory_and_member_text():
+    section = " ".join(_readme_section("Safety in short").split())
+    assert "member profile's provider and bill" in section and "no rate limit of its own" in section
+    assert "member profile's memory" in section and "external memory provider is refused" in section
+    assert "the message you reply to" in section and "linked messages" in section
+    assert "not a tenant boundary" in section
+
+
+def test_readme_says_each_member_has_an_own_session_until_hermes_shares_one():
+    text = " ".join((ROOT / "README.md").read_text(encoding="utf-8").split())
+    assert "runs each member of a conversation channel in their own session" in text
+    assert "`discord.shared_session_channels`" in text
 
 
 def test_readme_links_nothing_above_the_plugin_directory():

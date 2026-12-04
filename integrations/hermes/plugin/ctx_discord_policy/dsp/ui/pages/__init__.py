@@ -1,7 +1,7 @@
 """Settings panels of ``/policy``, one module each. Importing this package registers them.
 
-Add a panel: create ``pages/<name>.py`` following :mod:`.progress` and import it below.
+Add a panel: create ``pages/<name>.py`` following :mod:`.identity` (a policy-file setting) or :mod:`.channels`
+(a setting that changes Hermes' configuration) and import it below.
 """
 
-from . import channels, guidance, identity, lanes, managers, operator_lane, progress, worklog  # noqa: F401
-from . import model, profile  # noqa: F401  (S12/S13: Hermes profile and models of the server)
+from . import channels, guidance, identity, lanes, managers, operator_lane, profile, role  # noqa: F401

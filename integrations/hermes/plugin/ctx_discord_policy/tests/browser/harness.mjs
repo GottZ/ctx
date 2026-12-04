@@ -237,13 +237,15 @@ export async function cleanup() {
   for (const m of all) await m.unmount()
 }
 
-// One page of the core with fresh fakes; returns everything a test needs.
-export async function mount(page, { routes, kit = fakeKit(), storage = memoryStorage(), now = NOW } = {}) {
+// One page of the core with fresh fakes; returns everything a test needs. rpc: the optional deps.rpc (see
+// fixtures.fakeRpc); left out, the core gets no rpc at all, like a host without SDK.host.request.
+export async function mount(page, { routes, kit = fakeKit(), storage = memoryStorage(), now = NOW, rpc } = {}) {
   const api = fakeRest(routes)
   const timers = fakeTimers()
   const navigated = []
-  const ui = createPolicyUI({ React, kit, rest: api.rest, storage, timers, now: () => now,
-    nav: { go: (p) => navigated.push(p) } })
+  const deps = { React, kit, rest: api.rest, storage, timers, now: () => now, nav: { go: (p) => navigated.push(p) } }
+  if (rpc) deps.rpc = rpc
+  const ui = createPolicyUI(deps)
   const view = await render(h(ui[page]))
   return { ui, api, timers, storage, navigated, ...view }
 }

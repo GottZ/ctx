@@ -13,14 +13,21 @@
  *   rest     (path, {method, body, timeoutMs}) => Promise of the JSON body; failures are thrown as an
  *            Error whose message ends in "<status>: <json body>" (ctx.rest of Hermes Desktop)
  *   storage  {get(key, fallback), set(key, value), remove(key)}
- *   nav      {go(page)} with page one of overview, servers, operators, status, activity
+ *   nav      {go(page)} with page one of overview, servers, operators, activity
  *   timers   {setTimeout(fn, ms), setInterval(fn, ms), addEventListener(target, type, fn)}, each
  *            returning a disposer (ctx.setTimeout, ctx.setInterval, ctx.addEventListener)
+ *   rpc      optional (method, params) => Promise of the result of the gateway's read-only plugin RPC
+ *            method "plugin.ctx_discord_policy.<method>" (SDK.host.request); used only as a fallback for
+ *            live data the backend could not give (member search, user names, the channel/role directory),
+ *            and only for the four read methods in RPC_METHODS
  *   now      optional () => epoch milliseconds (tests)
  * }
  *
- * Suggestions are comfort, never authority: every list field takes a typed or pasted ID, and the backend
- * validates everything again. Colour is never the only signal: every state has a word or a symbol.
+ * The page never changes Hermes' configuration: a server's state, member role, profiles, conversation and
+ * excluded channels and wake names are shown read-only with where an operator changes them (in Discord with
+ * /policy, on the host with hermes ctx-discord-policy). Suggestions are comfort, never authority: every list
+ * field takes a typed or pasted ID, and the backend validates everything again. Colour is never the only
+ * signal: every state has a word or a symbol.
  */
 function createPolicyUI(deps) {
   const React = deps.React
@@ -35,11 +42,13 @@ function createPolicyUI(deps) {
   const nav = deps.nav || { go: function () {} }
   const timers = deps.timers || fallbackTimers()
   const now = typeof deps.now === 'function' ? deps.now : function () { return Date.now() }
+  const rpc = typeof deps.rpc === 'function' ? deps.rpc : null
 
   const POLL_MS = 30000
   const FOCUS_GAP_MS = 2000
   const PREVIEW_DEBOUNCE_MS = 400
   const MEMBER_DEBOUNCE_MS = 300
+  const RPC_TIMEOUT_MS = 10000
   const MAX_SHOWN = 50
   const UPLOAD_LIMIT = 64 * 1024
   const IMPORT_LIMIT = 1024 * 1024
@@ -47,16 +56,15 @@ function createPolicyUI(deps) {
   const PENDING = {}
   const ID_RE = /^[0-9]{17,20}$/
   const SNOWFLAKE_RE = /^[1-9][0-9]{5,19}$/
-  const TOOL_RE = /^mcp__[A-Za-z0-9_-]{1,64}__(?:get|read|fetch|lookup|view|show)[A-Za-z0-9_]{0,48}$/
-  const SKILL_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/
   const PLACEHOLDER_RE = /\{([^{}\s]{1,64})\}/g
-  const DEFAULT_TEMPLATES = ['frame', 'ambient', 'direct', 'worklog', 'reaction_wakeup']
-  const DEFAULT_PLACEHOLDERS = ['bot_name', 'server_name', 'channel_name', 'channel', 'language',
-    'worklog_channel', 'operator_label']
+  // The gateway's read-only plugin RPC methods; the page never asks for anything else.
+  const RPC_METHODS = ['directory.guilds', 'directory.guild', 'members.search', 'users.resolve']
+  const ACT = { discord: '/policy', cli: 'hermes ctx-discord-policy' }
+  const DEFAULT_TEMPLATES = ['frame', 'ambient', 'direct']
+  const DEFAULT_PLACEHOLDERS = ['bot_name', 'server_name', 'channel_name', 'channel', 'language', 'operator_label']
   const PREVIEW_CHOICES = [
     { id: 'public:ambient', label: 'public · ambient' },
     { id: 'public:direct', label: 'public · direct' },
-    { id: 'public:worklog', label: 'public · worklog' },
     { id: 'operator:direct', label: 'operator · direct' }
   ]
   const SECTION_TITLES = { frame: 'Operator frame', capability: 'Capability lane',
@@ -67,7 +75,6 @@ function createPolicyUI(deps) {
   const PAGES = [
     { id: 'servers', title: 'Servers' },
     { id: 'operators', title: 'Operators' },
-    { id: 'status', title: 'Status' },
     { id: 'activity', title: 'Activity' }
   ]
 
@@ -126,7 +133,10 @@ function createPolicyUI(deps) {
       borderRadius: '3px', border: '1px solid ' + V.stroke, background: V.fill, color: V.text, font: 'inherit',
       fontSize: V.small, cursor: 'pointer' },
     details: { border: '1px solid ' + V.stroke, borderRadius: '6px', padding: '8px 14px' },
-    summary: { cursor: 'pointer', fontWeight: 600 }
+    summary: { cursor: 'pointer', fontWeight: 600 },
+    dl: { display: 'grid', gridTemplateColumns: 'minmax(9em, max-content) minmax(0, 1fr)', gap: '6px 16px', margin: 0 },
+    dt: { fontWeight: 500, color: V.text2 },
+    dd: { margin: 0, minWidth: 0, overflowWrap: 'anywhere' }
   }
 
   function boxStyle(focused, invalid, disabled) {
@@ -426,6 +436,36 @@ function createPolicyUI(deps) {
     return r.message || 'HTTP ' + r.status
   }
 
+  // One read-only plugin RPC call to the gateway (deps.rpc). Resolves to its result, or to null when there is
+  // no rpc, the method is not one of the four read methods, the call fails or it takes longer than
+  // RPC_TIMEOUT_MS: the page then keeps what the backend gave, without a message.
+  function askRpc(method, params) {
+    if (!rpc || RPC_METHODS.indexOf(method) < 0) return Promise.resolve(null)
+    return new Promise(function (resolve) {
+      let done = false
+      const finish = function (value) {
+        if (done) return
+        done = true
+        stop()
+        resolve(value === undefined ? null : value)
+      }
+      const stop = later(function () { finish(null) }, RPC_TIMEOUT_MS)
+      let pending
+      try {
+        pending = Promise.resolve(rpc(method, params || {}))
+      } catch (e) {
+        pending = Promise.reject(e)
+      }
+      pending.then(function (value) { finish(value && typeof value === 'object' ? value : null) },
+        function () { finish(null) })
+    })
+  }
+
+  function actText(act) {
+    const a = act && typeof act === 'object' ? act : {}
+    return 'in Discord with ' + (a.discord || ACT.discord) + ' or on the host with ' + (a.cli || ACT.cli)
+  }
+
   const cache = new Map()
 
   function useLoad(path, opts) {
@@ -483,7 +523,8 @@ function createPolicyUI(deps) {
   function useUserNames(bot, ids) {
     const [, redraw] = useState(0)
     const [round, nextRound] = useState(0)        // bumped only by the retry timer: a new request round
-    const key = (ids || []).filter(function (id) { return SNOWFLAKE_RE.test(String(id)) }).map(String).sort().join(',')
+    const key = (ids || []).map(String).filter(function (id, i, all) { return SNOWFLAKE_RE.test(id) && all.indexOf(id) === i })
+      .sort().join(',')
     useEffect(function () {
       if (!bot || !key) return undefined
       const missing = key.split(',').filter(function (id) { return !userNames.has(bot + ':' + id) })
@@ -494,18 +535,30 @@ function createPolicyUI(deps) {
       const forget = function () {          // unresolved names may be asked for again by the next request
         missing.forEach(function (id) { if (userNames.get(bot + ':' + id) === PENDING) userNames.delete(bot + ':' + id) })
       }
-      call('/v1/users/' + enc(bot) + '?ids=' + missing.join(',')).then(function (r) {
-        const users = r.ok && r.data && r.data.users ? r.data.users : {}
-        Object.keys(users).forEach(function (id) {
+      const take = function (users) {
+        Object.keys(users && typeof users === 'object' ? users : {}).forEach(function (id) {
           const u = users[id] || {}
-          if (u.display_name || u.name) userNames.set(bot + ':' + id, u.display_name || u.name)
+          if (missing.indexOf(String(id)) >= 0 && (u.display_name || u.name)) {
+            userNames.set(bot + ':' + id, String(u.display_name || u.name))
+          }
         })
+      }
+      const unresolved = function () {
+        return missing.filter(function (id) { return userNames.get(bot + ':' + id) === PENDING })
+      }
+      call('/v1/users/' + enc(bot) + '?ids=' + missing.join(',')).then(function (r) {
+        take(r.ok && r.data ? r.data.users : null)
+        const left = unresolved()
+        // Names the backend could not give: the gateway may know them (live data over plugin RPC).
+        if (!left.length || !rpc) return null
+        return askRpc('users.resolve', { bot: bot, ids: left }).then(function (res) { take(res && res.users) })
+      }).then(function () {
         if (!alive) {
           forget()
           return
         }
         redraw(function (x) { return x + 1 })
-        if (missing.some(function (id) { return userNames.get(bot + ':' + id) === PENDING })) {
+        if (unresolved().length) {
           stopRetry = later(function () {
             stopRetry = null
             forget()
@@ -635,8 +688,10 @@ function createPolicyUI(deps) {
 
   /*
    * props: id (of the input), labelledBy, selected [{key, label}], options [{key, label, hint?, group?,
-   * terms?}], onAdd(option), onRemove(key), single, limit, noun [singular, plural], placeholder,
-   * freeOptions(query, chosenKeys) => [option], filter (false = options are already search results),
+   * terms?, disabled? (shown, never chosen)}], onAdd(option), onRemove(key), single, limit, noun [singular, plural],
+   * placeholder,
+   * freeOptions(query, chosenKeys) => [option], freeLast (free options after the matches: typing searches first),
+   * filter (false = options are already search results),
    * onQueryChange(query), liveText (overrides the count), describedBy, invalid, disabled.
    */
   function Combobox(props) {
@@ -662,7 +717,8 @@ function createPolicyUI(deps) {
         (o.terms ? String(o.terms).toLowerCase().indexOf(q) >= 0 : false)
     })
     const free = props.freeOptions && query.trim() ? props.freeOptions(query.trim(), chosen) || [] : []
-    const shown = full ? [] : free.concat(matches.slice(0, MAX_SHOWN))
+    const listed = matches.slice(0, MAX_SHOWN)
+    const shown = full ? [] : (props.freeLast ? listed.concat(free) : free.concat(listed))
     const expanded = open && shown.length > 0
     const act = active >= 0 && active < shown.length ? active : -1
     const optId = function (i) { return id + '-option-' + i }
@@ -690,6 +746,7 @@ function createPolicyUI(deps) {
     }
 
     function accept(option) {
+      if (option.disabled) return
       props.onAdd(option)
       setQ('')
       setOpen(false)
@@ -768,7 +825,8 @@ function createPolicyUI(deps) {
     function optionEl(o, i) {
       return h('div', {
         key: 'o' + i + '-' + o.key, id: optId(i), role: 'option', 'aria-selected': i === act ? 'true' : 'false',
-        style: optionStyle(i === act),
+        'aria-disabled': o.disabled ? 'true' : undefined,
+        style: o.disabled ? Object.assign({}, optionStyle(i === act), { opacity: 0.6, cursor: 'default' }) : optionStyle(i === act),
         onMouseDown: function (e) { e.preventDefault() },
         onMouseMove: function () { if (i !== act) setActive(i) },
         onClick: function () { accept(o) }
@@ -863,11 +921,33 @@ function createPolicyUI(deps) {
 
   // ── suggestion sources ────────────────────────────────────────────────────────────────────────────
 
+  // dir.source: 'snapshot' (the directory file the bot side writes), 'none', or 'gateway' (asked live over
+  // plugin RPC by this page when the backend had none or an old one).
   function directorySource(dir) {
     if (!dir) return 'IDs only'
-    if (dir.source === 'live' || dir.source === 'rpc') return 'live'
+    if (dir.source === 'gateway') return 'live from the gateway'
     if (dir.source === 'snapshot') return 'directory of ' + fmtShort(dir.at) + (dir.stale ? ' (old)' : '')
     return 'IDs only'
+  }
+
+  // The backend's directory, or the gateway's live one over plugin RPC when the backend has none or an old one.
+  function useDirectory(bot, guild) {
+    const dirL = useLoad(bot && guild ? '/v1/directory/' + enc(bot) + '/' + enc(guild) : null)
+    const [live, setLive] = useState(null)
+    const source = dirL.data ? dirL.data.source : null
+    const stale = !!(dirL.data && dirL.data.stale)
+    const wanted = !!rpc && !!dirL.data && (source === 'none' || stale || (source !== 'snapshot' && source !== 'gateway'))
+    useEffect(function () {
+      if (!wanted) return undefined
+      let alive = true
+      askRpc('directory.guild', { bot: bot, guild: guild }).then(function (res) {
+        if (!alive || !res || (!Array.isArray(res.channels) && !Array.isArray(res.roles))) return
+        setLive(Object.assign({}, res, { source: 'gateway', stale: false,
+          at: res.at != null ? res.at : now() / 1000 }))
+      })
+      return function () { alive = false }
+    }, [bot, guild, wanted, dirL.data && dirL.data.at])
+    return { data: wanted && live ? live : dirL.data, backend: dirL.data }
   }
 
   function channelOptions(dir) {
@@ -902,28 +982,6 @@ function createPolicyUI(deps) {
       })
   }
 
-  function emojiOptions(dir) {
-    const emojis = (dir && Array.isArray(dir.emojis)) ? dir.emojis : []
-    return emojis.map(function (e) {
-      const hints = []
-      if (e.animated) hints.push('animated')
-      if (e.available === false) hints.push('not available')
-      return { key: String(e.id), label: ':' + (e.name || e.id) + ':', value: { id: String(e.id), name: e.name },
-        hint: hints.join(' · ') }
-    })
-  }
-
-  function skillOptions(skills) {
-    const list = (skills && Array.isArray(skills.skills)) ? skills.skills : []
-    return list.map(function (s) {
-      const description = s.description ? String(s.description) : ''
-      return { key: String(s.name), label: String(s.name), terms: description,
-        hint: description.length > 80 ? description.slice(0, 79) + '…' : description, group: s.category || undefined }
-    }).sort(function (a, b) {
-      return String(a.group || '').localeCompare(String(b.group || '')) || a.label.localeCompare(b.label)
-    })
-  }
-
   function labelFrom(options, key, fallback) {
     for (let i = 0; i < options.length; i++) if (String(options[i].key) === String(key)) return options[i].label
     return fallback == null ? String(key) : fallback
@@ -931,9 +989,9 @@ function createPolicyUI(deps) {
 
   // ── page chrome ───────────────────────────────────────────────────────────────────────────────────
 
+  // meta.mode: 'snapshot' (normal: the page reads the files Hermes and the bot side write) or 'read-only'.
   function modeBadge(meta, directoryAt, readOnly) {
     const mode = readOnly ? 'read-only' : meta && meta.mode
-    if (mode === 'live') return '● live'
     if (mode === 'snapshot') return 'ⓘ ' + (directoryAt != null ? 'directory of ' + fmtShort(directoryAt) : 'directory')
     if (mode === 'read-only') return '⚠ read-only'
     return 'mode unknown'
@@ -998,7 +1056,7 @@ function createPolicyUI(deps) {
     const nameOf = useUserNames(props.bot, c.by ? [c.by] : [])
     const via = viaText(c.via)
     const text = '⚠ Not saved: ' + whoText({ by: c.by, label: c.label }, nameOf) + ' changed ' +
-      (props.subject || "this server's settings") + ' ' + (c.at != null ? relTime(c.at) : 'recently') +
+      (props.subject || c.subject || "this server's settings") + ' ' + (c.at != null ? relTime(c.at) : 'recently') +
       (via ? ' (' + via + ')' : '') + ', after you opened this page.'
     return h('div', { role: 'alert', style: S.banner },
       h('span', null, text + ' '),
@@ -1027,11 +1085,13 @@ function createPolicyUI(deps) {
 
   // ── Overview ──────────────────────────────────────────────────────────────────────────────────────
 
-  function stateLabel(row) {
-    if (row.state === 'active') return '● active'
-    if (row.state === 'paused') return '◐ paused'
-    return '○ not active'
-  }
+  const STATE_WORDS = { active: '● active', pending: '◔ pending', paused: '◐ paused' }
+  const PENDING_MEANS = 'its routes are written, but its members are not let in until an operator finishes the ' +
+    'activation after a gateway restart'
+
+  function stateLabel(row) { return STATE_WORDS[row && row.state] || '○ not active' }
+
+  function asList(value) { return Array.isArray(value) ? value : [] }
 
   function guildSummary(row, nameOf) {
     const s = row.summary || {}
@@ -1039,18 +1099,69 @@ function createPolicyUI(deps) {
       const who = row.updated ? whoText(row.updated, nameOf) : 'someone'
       return 'paused by ' + who + (row.updated && row.updated.at != null ? ' · ' + relTime(row.updated.at) : '')
     }
-    if (row.state !== 'active') return row.configured ? 'unbound · settings kept' : 'the bot is in this server · not set up'
+    if (row.state !== 'active' && row.state !== 'pending') {
+      return row.configured ? 'unbound · settings kept' : 'the bot is in this server · not set up'
+    }
     const parts = ['ambient in ' + fmtN(s.ambient || 0)]
     if (s.excluded) parts.push(fmtN(s.excluded) + ' excluded')
     parts.push('guidance ' + fmtN(s.guidance_chars || 0) + '/' + fmtN(s.guidance_max || 0))
-    if (s.worklog) parts.push('worklog')
     return parts.join(' · ')
+  }
+
+  // ── what an operator set (read-only on this page) ──
+
+  function roleText(id, name) {
+    if (name) return '@' + String(name).replace(/^@/, '')
+    return id ? 'role ' + String(id) : null
+  }
+
+  // The result of the member-profile check in words: never colour alone.
+  function checkText(check) {
+    if (!check) return null
+    if (check.ok) return '✓ check ok'
+    const problems = asList(check.problems)
+    return '⚠ check found ' + (problems.length ? plural(problems.length, 'problem', 'problems') + ': ' + problems.join('; ')
+      : 'a problem')
+  }
+
+  function memberProfileText(profiles) {
+    const p = profiles || {}
+    if (!p.members_effective) return null
+    return String(p.members_effective) + (p.members ? '' : ' (bot-wide default)')
+  }
+
+  function operatorProfileText(profiles) {
+    const p = profiles || {}
+    const effective = p.operators_effective || p.operators
+    if (!effective) return null
+    return String(effective) + (p.operators ? '' : ' (bot-wide default)')
+  }
+
+  function admissionText(state, admission, fallbackReason) {
+    const a = admission || {}
+    if (a.admitted) return '✓ members are let in'
+    const reason = a.pending || fallbackReason || (state === 'pending' ? 'waiting for an operator to finish the activation' : null)
+    if (reason) return '◔ members are not let in yet: ' + reason
+    if (state === 'paused') return '◐ members are not let in: the server is paused'
+    return '○ members are not let in: the server is not active'
+  }
+
+  // One line per server on the overview: member role, member profile and its check, admission.
+  function policyLine(row, fallbackReason) {
+    const unset = !row.configured && !row.member_role && !(row.profiles && row.profiles.members_effective) &&
+      !(row.admission && (row.admission.admitted || row.admission.pending)) && !fallbackReason
+    if (unset) return []
+    const parts = []
+    parts.push('member role ' + (roleText(row.member_role, row.member_role_name) || 'not chosen'))
+    const profile = memberProfileText(row.profiles)
+    const check = checkText(row.member_check)
+    parts.push("members' profile " + (profile || 'not chosen') + (check ? ' ' + check : ''))
+    parts.push(admissionText(row.state, row.admission, fallbackReason))
+    return parts
   }
 
   function directoryText(dir) {
     if (!dir || dir.source === 'none') return 'no directory yet'
-    if (dir.source === 'live') return 'directory live'
-    if (dir.source === 'rpc') return 'directory live (through the gateway)'
     return 'directory of ' + fmtShort(dir.at) + (dir.stale ? ' (old)' : '')
   }
 
@@ -1063,52 +1174,52 @@ function createPolicyUI(deps) {
     return best
   }
 
+  // A dry run of the operator's "apply" (nothing written): whether Hermes' configuration still matches the policy.
+  function ConfigurationNotice(props) {
+    const c = props.configuration
+    if (!c || typeof c !== 'object') return null
+    const cli = (props.act && props.act.cli) || ACT.cli
+    const discord = (props.act && props.act.discord) || ACT.discord
+    if (c.available === false) {
+      return h('p', { role: 'status', style: S.warning }, '⚠ Whether Hermes’ configuration matches the policy could not ' +
+        'be checked' + (c.error ? ': ' + c.error : '.'))
+    }
+    const changes = asList(c.changes)
+    const problems = asList(c.problems)
+    const notes = asList(c.notes)
+    const out = []
+    if (changes.length) {
+      out.push(h('div', { key: 'changes', role: 'status', style: Object.assign({}, S.banner, { display: 'grid' }) },
+        h('p', { style: S.p }, '⚠ Hermes’ configuration differs from the policy (' +
+          plural(changes.length, 'change', 'changes') + '). Next step: an operator runs ' + cli + ' apply on the host, ' +
+          'or acts in Discord with ' + discord + '. This page does not change it.'),
+        h('ul', { style: S.list }, changes.map(function (line, i) {
+          return h('li', { key: i, style: Object.assign({}, S.pre, { display: 'block' }) }, String(line))
+        }))))
+    }
+    if (c.restart_needed) {
+      out.push(h('p', { key: 'restart', role: 'status', style: S.warning }, '⚠ The gateway needs a restart before Hermes ' +
+        'uses the written configuration.'))
+    }
+    problems.forEach(function (p, i) { out.push(h('p', { key: 'p' + i, style: S.warning }, '⚠ ' + p)) })
+    notes.forEach(function (n, i) { out.push(h('p', { key: 'n' + i, style: S.small }, 'ⓘ ' + n)) })
+    if (!out.length) out.push(h('p', { key: 'ok', style: S.small }, '✓ Hermes’ configuration matches the policy.'))
+    return h('div', { style: { display: 'grid', gap: '4px' } }, out)
+  }
+
   function BotRow(props) {
     const b = props.bot
-    const foreign = b.owner_profile && props.profile && b.owner_profile !== props.profile
-    return h('li', { style: { padding: '4px 0' } },
+    const general = b.general_profile
+      ? "Bot-wide members' profile: " + b.general_profile + (b.general_check ? ' · ' + checkText(b.general_check) : '')
+      : "Bot-wide members' profile: not chosen."
+    return h('li', { style: { padding: '4px 0', display: 'grid', gap: '4px' } },
       h('div', { style: S.row },
         h('strong', null, b.name || 'Bot ' + shortId(b.id)),
         h('span', { style: S.small }, '(application ' + shortId(b.id) + ')'),
         h('span', null, b.online ? '● online' : '○ offline'),
         h('span', { style: S.secondary }, '· ' + directoryText(b.directory))),
-      foreign ? h('p', { style: S.small }, 'This bot belongs to profile ' + b.owner_profile + '. Next step: switch the ' +
-        'active profile to ' + b.owner_profile + ' to configure it.') : null)
-  }
-
-  // Whether the status shown is current: the profile's plugins.isolation lets the plugin run, and the gateway that
-  // wrote the status still runs (the backend asks both; see dsp/status_lock.py).
-  function isolationNotice(isolation) {
-    return isolation && isolation.allows_plugin === false && isolation.mode !== 'unknown'
-      ? '⚠ Not active in this profile: plugins.isolation is ' + isolation.mode + ', and the plugin runs only inside ' +
-        'the gateway process. Hermes handles Discord here without it.'
-      : null
-  }
-  const stopped = (writer) => !!writer && writer.state === 'stopped'
-
-  function Protection(props) {
-    const p = props.protection || {}
-    const armed = Array.isArray(p.armed_profiles) ? p.armed_profiles : []
-    const degraded = Array.isArray(p.security_degraded) ? p.security_degraded : []
-    const lines = []
-    const inactive = isolationNotice(p.isolation)
-    if (inactive) lines.push(inactive)
-    if (p.status_at == null) {
-      lines.push('ⓘ No protection status yet: the gateway writes it when it starts with this plugin enabled.')
-    } else {
-      lines.push((stopped(p.writer) ? '⚠ Stale: the gateway that wrote this status has stopped. At its last run: ' : '') +
-        (armed.length ? '✓ armed in ' + plural(armed.length, 'profile', 'profiles') + ' (' + armed.join(', ') + ')'
-        : '⚠ not armed in any profile') + ' · comfort: ' + plural(p.comfort_fallbacks || 0, 'fallback', 'fallbacks'))
-      if (degraded.length) {
-        lines.push('⚠ ' + plural(degraded.length, 'security item', 'security items') + ' degraded: ' +
-          degraded.map(function (d) { return d.id + ' (' + d.outcome + (d.reason ? ': ' + d.reason : '') + ')' }).join(', '))
-      }
-    }
-    return h(K.ListRow, {
-      title: 'Protection',
-      description: h('span', null, lines.map(function (l, i) { return h('span', { key: i, style: { display: 'block' } }, l) })),
-      action: h(Btn, { onClick: function () { nav.go('status') } }, 'View status')
-    })
+      h('p', { style: S.small }, general),
+      h(ConfigurationNotice, { configuration: b.configuration, act: props.act }))
   }
 
   function OperatorsSummary(props) {
@@ -1116,48 +1227,23 @@ function createPolicyUI(deps) {
     const text = o.readable === false
       ? '⚠ The Hermes configuration could not be read; nobody counts as an operator until it is fixed.'
       : (o.count ? plural(o.count, 'operator', 'operators') + ' configured'
-        : 'No operator configured: only public lanes; activation only from this page or the CLI.')
+        : 'No operator configured: nobody has tool authority in Discord, and servers are activated only on the host.')
     return h(K.ListRow, { title: 'Operators', description: text,
       action: h(Btn, { onClick: function () { nav.go('operators') } }, 'Edit') })
   }
 
   function ServerRow(props) {
     const row = props.row
-    const [confirm, setConfirm] = useState(false)
-    const [busy, setBusy] = useState(false)
-    const [status, setStatus] = useState(null)
-    const canActivate = !props.readOnly && row.state !== 'active' && row.state !== 'paused'
     const name = row.name || 'Server ' + row.id
-    function activate() {
-      setBusy(true)
-      call(gpath(row.bot, row.id) + '/state', { method: 'POST', body: { expected_rev: row.rev || 0, state: 'active' } })
-        .then(function (r) {
-          setBusy(false)
-          setConfirm(false)
-          if (r.ok) {
-            setStatus('✓ Activated in ' + name + '.')
-            props.onChanged()
-          } else {
-            setStatus('✕ Not activated: ' + errorText(r))
-          }
-        })
-    }
-    return h('li', { style: { padding: '6px 0', borderBottom: '1px solid ' + V.stroke } },
+    const policy = policyLine(row, props.pendingReason)
+    return h('li', { style: { padding: '6px 0', borderBottom: '1px solid ' + V.stroke, display: 'grid', gap: '2px' } },
       h('div', { style: S.row },
         h('span', { style: { minWidth: '7em' } }, stateLabel(row)),
         h('button', { type: 'button', style: Object.assign({}, S.linkButton, { fontWeight: 600 }),
           onClick: function () { openServer(row.bot, row.id) } }, name),
         row.configured ? h('span', { style: S.small }, 'rev ' + fmtN(row.rev || 0)) : null,
-        h('span', { style: S.secondary }, guildSummary(row, props.nameOf)),
-        canActivate && !confirm ? h(Btn, { onClick: function () { setConfirm(true) } }, 'Activate…') : null),
-      confirm ? h('div', { role: 'group', 'aria-label': 'Confirm activation', style: Object.assign({}, S.banner, { marginTop: '6px' }) },
-        h('span', null, 'Activate the policy in ' + name + '? With the defaults the bot answers only when addressed ' +
-          'and listens in no channel; you can change that afterwards.'),
-        h(Btn, { variant: 'default', disabled: busy, onClick: activate }, 'Activate'),
-        h(Btn, { variant: 'text', onClick: function () { setConfirm(false) } }, 'Cancel')) : null,
-      status ? h('p', { role: 'status', style: S.small }, status,
-        status.charAt(0) === '✓' ? h('span', null, ' ', h('button', { type: 'button', style: S.linkButton,
-          onClick: function () { openServer(row.bot, row.id) } }, 'Open its settings')) : null) : null)
+        h('span', { style: S.secondary }, guildSummary(row, props.nameOf))),
+      policy.length ? h('p', { style: S.small }, policy.join(' · ')) : null)
   }
 
   function Overview() {
@@ -1168,12 +1254,16 @@ function createPolicyUI(deps) {
     const bots = (data && data.bots) || []
     const rows = []
     bots.forEach(function (b) {
-      ;(b.guilds || []).forEach(function (g) { rows.push(Object.assign({ bot: String(b.id), botName: b.name }, g)) })
+      const pending = (b.configuration && b.configuration.pending) || {}
+      ;(b.guilds || []).forEach(function (g) {
+        rows.push(Object.assign({ bot: String(b.id), botName: b.name, pendingReason: pending[g.id] || null }, g))
+      })
     })
     const nameIds = rows.map(function (r) { return r.updated && r.updated.by }).filter(Boolean)
     const nameOf = useUserNames(bots.length ? String(bots[0].id) : null, nameIds)
     const broken = storeBroken(data)
     const readOnly = broken || (meta.data && meta.data.mode === 'read-only') || (data && data.mode === 'read-only')
+    const act = (data && data.act) || (meta.data && meta.data.act) || ACT
     const q = search.trim().toLowerCase()
     const visible = rows.filter(function (r) {
       return !q || String(r.name || '').toLowerCase().indexOf(q) >= 0 || String(r.id).indexOf(q) >= 0
@@ -1187,7 +1277,6 @@ function createPolicyUI(deps) {
     if (!data) return h(Page, header, h(Loading))
 
     const parts = []
-    if (meta.data && meta.data.conflict) parts.push(h(Banner, { key: 'conflict', role: 'alert' }, '⚠ ' + meta.data.conflict))
     if (broken) parts.push(h(StoreProblem, { key: 'store', store: data.store }))
 
     if (!bots.length) {
@@ -1201,19 +1290,13 @@ function createPolicyUI(deps) {
     } else {
       parts.push(h('section', { key: 'bots', 'aria-labelledby': 'dsp-ov-bots', style: S.card },
         h('h3', { id: 'dsp-ov-bots', style: S.h3 }, bots.length === 1 ? 'Bot' : 'Bots'),
-        h('ul', { style: S.list }, bots.map(function (b) { return h(BotRow, { key: b.id, bot: b, profile: data.profile }) }))))
+        h('ul', { style: S.list }, bots.map(function (b) { return h(BotRow, { key: b.id, bot: b, act: act }) })),
+        data.next_step ? h('p', { style: S.small }, 'Next step: ' + data.next_step) : null))
     }
-    ;(data.other_profiles || []).forEach(function (o) {
-      parts.push(h('p', { key: 'other-' + o.profile, style: S.small }, 'ⓘ Profile ' + o.profile + ' has ' +
-        plural((o.bots || []).length, 'bot', 'bots') + '. Next step: switch the active profile to ' + o.profile +
-        ' to configure ' + ((o.bots || []).length === 1 ? 'it.' : 'them.')))
-    })
     bots.forEach(function (b) {
       if (b.online === false) parts.push(h(OfflineBanner, { key: 'off-' + b.id, online: false, directory: b.directory }))
     })
-    parts.push(h('div', { key: 'summary', style: S.card },
-      h(Protection, { protection: data.protection }),
-      h(OperatorsSummary, { operators: data.operators })))
+    parts.push(h('div', { key: 'summary', style: S.card }, h(OperatorsSummary, { operators: data.operators })))
 
     if (bots.length) {
       parts.push(h('section', { key: 'servers', 'aria-labelledby': 'dsp-ov-servers', style: S.card },
@@ -1221,12 +1304,13 @@ function createPolicyUI(deps) {
           h('h3', { id: 'dsp-ov-servers', style: S.h3 }, 'Servers (' + rows.length + ')'),
           h('div', { style: { flex: '0 1 18em' } }, h(TextInput, { type: 'search', 'aria-label': 'Search servers',
             placeholder: 'Search servers…', value: search, onChange: function (e) { setSearch(e.target.value) } }))),
+        h('p', { style: S.small }, 'ⓘ A server’s state, member role and profiles are set by an operator ' + actText(act) +
+          '; this page shows them. Pending: ' + PENDING_MEANS + '.'),
         rows.length === 0
           ? h('p', { style: S.small }, 'The bot is in no server yet. Invite it to a server; it appears here once ' +
             'Discord reports it.')
           : h('ul', { style: S.list }, visible.map(function (r) {
-            return h(ServerRow, { key: r.bot + '/' + r.id, row: r, readOnly: readOnly, nameOf: nameOf,
-              onChanged: function () { ov.reload() } })
+            return h(ServerRow, { key: r.bot + '/' + r.id, row: r, nameOf: nameOf, pendingReason: r.pendingReason })
           })),
         rows.length && !visible.length ? h('p', { role: 'status', style: S.small }, 'No server matches “' + search + '”.') : null))
     }
@@ -1236,25 +1320,6 @@ function createPolicyUI(deps) {
   // ── Servers: field controls ───────────────────────────────────────────────────────────────────────
 
   function isPatchable(field) { return field.kind !== 'guidance' && field.kind !== 'readonly' }
-  function isRoutingSection(section) {
-    return section.key === 'profile' || section.key === 'model' || section.key === 'routing' ||
-      (section.fields || []).some(function (f) { return /^(routing|models)\./.test(String(f.path)) })
-  }
-
-  // What a read-only profile or model section says about the current choice.
-  function routingSummary(section, settings) {
-    const routing = (settings && settings.routing) || {}
-    const models = (settings && settings.models) || {}
-    const modelText = function (m) { return m && m.model ? (m.provider ? m.provider + ' · ' : '') + m.model : null }
-    if ((section.fields || []).some(function (f) { return String(f.path).indexOf('routing.') === 0 })) {
-      return routing.profile ? 'Runs in the Hermes profile ' + routing.profile + '.' : 'Runs in the bot’s own profile.'
-    }
-    const parts = []
-    if (modelText(models.public)) parts.push('Public lanes: ' + modelText(models.public) + '.')
-    if (modelText(models.operator)) parts.push('Operator turns: ' + modelText(models.operator) + '.')
-    if (models.manager_pick && modelText(models.manager_pick)) parts.push('Picked by the managers: ' + modelText(models.manager_pick) + '.')
-    return parts.length ? parts.join(' ') : 'The profile’s own model.'
-  }
 
   function FieldMessages(props) {
     const out = []
@@ -1297,102 +1362,10 @@ function createPolicyUI(deps) {
       id: props.fid, labelledBy: props.labelId, selected: selected, options: opts, single: single,
       limit: f.max_items, noun: props.noun, placeholder: props.placeholder, describedBy: props.describedBy,
       invalid: props.invalid, disabled: props.disabled,
-      freeOptions: function (text, chosen) {
-        if (props.freeSkill) {
-          if (!SKILL_RE.test(text) || chosen.has(text) || known.has(text)) return []
-          return [{ key: text, label: 'Use skill “' + text + '”', free: true }]
-        }
-        return idOption(text, chosen, known)
-      },
+      freeOptions: function (text, chosen) { return idOption(text, chosen, known) },
       onAdd: function (o) { props.onChange(single ? String(o.key) : keys.concat([String(o.key)])) },
       onRemove: function (k) { props.onChange(single ? null : keys.filter(function (x) { return x !== String(k) })) }
     })
-  }
-
-  function EmojiField(props) {
-    const opts = props.options
-    const v = props.value
-    const selected = v == null ? [] : [typeof v === 'string' ? { key: 'u:' + v, label: v }
-      : { key: String(v.id), label: ':' + (v.name || v.id) + ':' }]
-    return h(Combobox, {
-      id: props.fid, labelledBy: props.labelId, selected: selected, options: opts, single: true,
-      noun: ['emoji', 'emojis'], placeholder: 'search server emojis or type a unicode emoji…',
-      describedBy: props.describedBy, invalid: props.invalid, disabled: props.disabled,
-      freeOptions: function (text) {
-        if (/^[\x20-\x7e]*$/.test(text) || text.length > 32) return []
-        return [{ key: 'u:' + text, label: 'Use ' + text, value: text, free: true }]
-      },
-      onAdd: function (o) { props.onChange(o.value !== undefined ? o.value : String(o.key)) },
-      onRemove: function () { props.onChange(null) }
-    })
-  }
-
-  function TextListField(props) {
-    const f = props.field
-    const items = Array.isArray(props.value) ? props.value.map(String) : []
-    const max = f.max_length
-    return h(Combobox, {
-      id: props.fid, labelledBy: props.labelId, selected: items.map(function (t) { return { key: t, label: t } }),
-      options: [], limit: f.max_items, noun: ['entry', 'entries'], placeholder: 'add…',
-      describedBy: props.describedBy, invalid: props.invalid, disabled: props.disabled,
-      liveText: ' ',
-      freeOptions: function (text, chosen) {
-        if (chosen.has(text) || (max && text.length > max)) return []
-        return [{ key: text, label: 'Add “' + text + '”', free: true }]
-      },
-      onAdd: function (o) { props.onChange(items.concat([String(o.key)])) },
-      onRemove: function (k) { props.onChange(items.filter(function (x) { return x !== String(k) })) }
-    })
-  }
-
-  function KnowledgeField(props) {
-    const f = props.field
-    const items = Array.isArray(props.value) ? props.value : []
-    const [tool, setTool] = useState('')
-    const [ident, setIdent] = useState('')
-    const [problem, setProblem] = useState(null)
-    const full = f.max_items != null && items.length >= f.max_items
-    const addErrId = props.fid + '-add-error'
-    function add() {
-      const t = tool.trim()
-      const i = ident.trim()
-      if (!TOOL_RE.test(t)) {
-        setProblem('The tool must be an MCP read tool, for example mcp__server__get_page.')
-        return
-      }
-      if (!i || i.length > 200) {
-        setProblem('Enter an id of at most 200 characters.')
-        return
-      }
-      if (items.some(function (x) { return x.tool === t && x.id === i })) {
-        setProblem('This reference is already in the list.')
-        return
-      }
-      setProblem(null)
-      setTool('')
-      setIdent('')
-      props.onChange(items.concat([{ tool: t, id: i }]))
-    }
-    return h('div', { style: { display: 'grid', gap: '6px' } },
-      items.length ? h('ul', { style: S.list }, items.map(function (x, n) {
-        return h('li', { key: n + ':' + x.tool + ':' + x.id, style: S.row },
-          h('code', { style: { fontFamily: V.mono, fontSize: V.small } }, x.tool),
-          h('span', null, x.id),
-          h(Btn, { variant: 'text', disabled: props.disabled, 'aria-label': 'Remove ' + x.tool + ' ' + x.id,
-            onClick: function () { props.onChange(items.filter(function (_, k) { return k !== n })) } }, 'Remove'))
-      })) : h('p', { style: S.small }, 'No knowledge references.'),
-      h('div', { role: 'group', 'aria-label': 'Add a knowledge reference', style: S.row },
-        h(TextInput, { 'aria-label': 'Tool', placeholder: 'tool, e.g. mcp__server__get_page', value: tool,
-          disabled: props.disabled || full, style: { flex: '2 1 14em', width: 'auto', fontFamily: V.mono },
-          'aria-describedby': problem ? addErrId : undefined, 'aria-invalid': problem ? 'true' : undefined,
-          onChange: function (e) { setTool(e.target.value) } }),
-        h(TextInput, { 'aria-label': 'Id', placeholder: 'id', value: ident, disabled: props.disabled || full,
-          style: { flex: '1 1 8em', width: 'auto' }, 'aria-describedby': problem ? addErrId : undefined,
-          onChange: function (e) { setIdent(e.target.value) },
-          onKeyDown: function (e) { if (e.key === 'Enter') { e.preventDefault(); add() } } }),
-        h(Btn, { disabled: props.disabled || full, onClick: add, 'aria-label': 'Add knowledge reference' }, '+ Add')),
-      problem ? h('p', { id: addErrId, style: S.error }, '✕ ' + problem) : null,
-      full ? h('p', { style: S.small }, 'Limit of ' + f.max_items + ' reached.') : null)
   }
 
   function TemplatesField(props) {
@@ -1444,17 +1417,14 @@ function createPolicyUI(deps) {
     let options
 
     switch (f.kind) {
-      case 'channel_list':
       case 'channel': {
         options = channelOptions(dir)
-        const keys = f.kind === 'channel' ? (value == null ? [] : [value]) : (value || [])
+        const keys = value == null ? [] : [value]
         return h(FieldRow, Object.assign({}, base, {
-          wide: true, counter: f.kind === 'channel_list' && f.max_items ? keys.length + '/' + f.max_items : null,
-          counterId: fid + '-count',
-          warnings: warnings.concat(unknownIdsNote(keys.map(String), options, 'channel')),
-          control: h(ListField, { field: f, fid: fid, labelId: labelId, value: value, options: options,
-            single: f.kind === 'channel', noun: ['channel', 'channels'], placeholder: 'search channels or paste an ID…',
-            describedBy: joinIds(errorId, fid + '-count'), invalid: !!error, disabled: disabled, onChange: set })
+          wide: true, warnings: warnings.concat(unknownIdsNote(keys.map(String), options, 'channel')),
+          control: h(ListField, { field: f, fid: fid, labelId: labelId, value: value, options: options, single: true,
+            noun: ['channel', 'channels'], placeholder: 'search channels or paste an ID…', describedBy: errorId,
+            invalid: !!error, disabled: disabled, onChange: set })
         }))
       }
       case 'role_list':
@@ -1463,30 +1433,8 @@ function createPolicyUI(deps) {
           wide: true, counter: f.max_items ? (value || []).length + '/' + f.max_items : null, counterId: fid + '-count',
           warnings: warnings.concat(unknownIdsNote((value || []).map(String), options, 'role')),
           control: h(ListField, { field: f, fid: fid, labelId: labelId, value: value, options: options,
-            noun: ['role', 'roles'], placeholder: 'search roles or paste an ID…', describedBy: joinIds(errorId, fid + '-count'),
-            invalid: !!error, disabled: disabled, onChange: set })
-        }))
-      case 'skill_list':
-        options = skillOptions(ctx.skills)
-        return h(FieldRow, Object.assign({}, base, {
-          wide: true, counter: f.max_items ? (value || []).length + '/' + f.max_items : null, counterId: fid + '-count',
-          warnings: warnings,
-          control: h(ListField, { field: f, fid: fid, labelId: labelId, value: value, options: options, freeSkill: true,
-            noun: ['skill', 'skills'], placeholder: 'search skills…', describedBy: joinIds(errorId, fid + '-count'),
-            invalid: !!error, disabled: disabled, onChange: set })
-        }))
-      case 'emoji':
-        return h(FieldRow, Object.assign({}, base, {
-          wide: true, warnings: warnings,
-          control: h(EmojiField, { fid: fid, labelId: labelId, value: value, options: emojiOptions(dir),
-            describedBy: errorId, invalid: !!error, disabled: disabled, onChange: set })
-        }))
-      case 'text_list':
-        return h(FieldRow, Object.assign({}, base, {
-          wide: true, counter: f.max_items ? (value || []).length + '/' + f.max_items : null, counterId: fid + '-count',
-          warnings: warnings,
-          control: h(TextListField, { field: f, fid: fid, labelId: labelId, value: value,
-            describedBy: joinIds(errorId, fid + '-count'), invalid: !!error, disabled: disabled, onChange: set })
+            noun: ['role', 'roles'], placeholder: 'search roles or paste an ID…',
+            describedBy: joinIds(errorId, f.max_items ? fid + '-count' : null), invalid: !!error, disabled: disabled, onChange: set })
         }))
       case 'text': {
         const text = value == null ? '' : String(value)
@@ -1543,13 +1491,6 @@ function createPolicyUI(deps) {
             }))
         }))
       }
-      case 'knowledge_list':
-        return h(FieldRow, Object.assign({}, base, {
-          wide: true, warnings: warnings, counter: f.max_items ? (value || []).length + '/' + f.max_items : null,
-          counterId: fid + '-count',
-          control: h('div', { id: fid, role: 'group', 'aria-labelledby': labelId, 'aria-describedby': joinIds(errorId, fid + '-count') },
-            h(KnowledgeField, { field: f, fid: fid, value: value, disabled: disabled, onChange: set }))
-        }))
       case 'templates':
         return h(FieldRow, Object.assign({}, base, {
           wide: true, warnings: warnings,
@@ -1687,21 +1628,15 @@ function createPolicyUI(deps) {
     const patchable = (section.fields || []).filter(isPatchable)
     const dirty = patchable.some(function (f) { return ctx.isDirty(f.path) })
     const busy = ctx.busy === section.key
-    const routing = isRoutingSection(section)
-    const routingOff = routing && (!(ctx.features && ctx.features.routing_ops) || ctx.routingUnavailable)
     let statusText = ''
     if (st.status && st.status.error) statusText = st.status.text
     else if (dirty) statusText = '● Unsaved changes'
     else if (st.status) statusText = st.status.text
-    const body = routingOff
-      ? [h('p', { key: 'na', style: S.secondary }, (section.fields || []).length
-          ? routingSummary(section, ctx.base && ctx.base.settings) + ' Chosen in Discord for now: /policy, Profile and Model.'
-          : 'ⓘ Not available in this version: choosing a profile per server needs a later version of the plugin.')]
-      : (section.fields || []).map(function (f) { return h(FieldControl, { key: f.path, field: f, ctx: ctx }) })
+    const body = (section.fields || []).map(function (f) { return h(FieldControl, { key: f.path, field: f, ctx: ctx }) })
     const footer = h('div', { key: 'footer', style: Object.assign({}, S.row, { justifyContent: 'space-between', marginTop: '4px' }) },
       h('p', { id: statusId, role: 'status', tabIndex: -1, ref: function (el) { ctx.statusRefs.current[section.key] = el },
         style: Object.assign({}, S.small, { outline: 'none' }) }, statusText),
-      routingOff || ctx.readOnly ? null : h('div', { style: S.rowEnd },
+      ctx.readOnly ? null : h('div', { style: S.rowEnd },
         resetUnavailable ? h('span', { style: S.small }, 'Reset is not available in this version.') : null,
         confirmReset ? h('span', { role: 'group', 'aria-label': 'Confirm reset', style: S.row },
           h('span', null, 'Reset ' + section.label + ' to the defaults?'),
@@ -1711,7 +1646,7 @@ function createPolicyUI(deps) {
             title: resetUnavailable ? 'Resetting a section is not available in this version.' : undefined,
             onClick: function () { setConfirmReset(true) } }, 'Reset section'),
         patchable.length ? h(Btn, { variant: 'default', disabled: !dirty || busy, 'aria-describedby': statusId,
-          onClick: function () { routing ? ctx.saveRouting(section) : ctx.saveSection(section) } }, busy ? 'Saving…' : 'Save') : null))
+          onClick: function () { ctx.saveSection(section) } }, busy ? 'Saving…' : 'Save') : null))
     const content = [
       section.note ? h('p', { key: 'note', style: S.small }, section.note) : null,
       h('div', { key: 'body' }, body),
@@ -1728,50 +1663,263 @@ function createPolicyUI(deps) {
     return h('section', { 'aria-labelledby': headId, style: S.card }, h('h3', { id: headId, style: S.h3 }, section.label), content)
   }
 
-  function Lifecycle(props) {
+  function ChangedLine(props) {
     const d = props.detail
-    const ctx = props.ctx
-    const [confirm, setConfirm] = useState(null)
-    const [typed, setTyped] = useState('')
-    const name = d.name || d.guild
-    const busy = ctx.busy === 'lifecycle'
-    const ro = ctx.readOnly
-    const confirmName = d.name || String(d.guild)
     const updated = d.updated || {}
-    const nameOf = ctx.nameOf
-    const actions = []
-    if (!ro) {
-      if (d.state === 'active') actions.push(h(Btn, { key: 'pause', disabled: busy, onClick: function () { ctx.changeState('paused') } }, 'Pause'))
-      else if (d.state === 'paused') actions.push(h(Btn, { key: 'resume', variant: 'default', disabled: busy, onClick: function () { ctx.changeState('active') } }, 'Resume'))
-      else actions.push(h(Btn, { key: 'activate', variant: 'default', disabled: busy, onClick: function () { ctx.changeState('active') } }, 'Activate'))
+    const text = d.configured && updated.at != null
+      ? 'Changed by ' + whoText(updated, props.nameOf) + ' ' + relTime(updated.at) + (updated.via ? ' (' + viaText(updated.via) + ')' : '')
+      : (d.configured ? 'No changes recorded.' : 'No settings yet: the bot is in this server, but no operator has activated it.')
+    return h('p', { style: S.secondary }, text)
+  }
+
+  // ── Servers: what an operator set (read-only) ──
+
+  // Used when an older backend sends no schema.readonly; the backend's labels and help win.
+  const READONLY_FALLBACK = [
+    { path: 'state', label: 'State', kind: 'state' },
+    { path: 'admission.member_role', label: 'Member role', kind: 'role' },
+    { path: 'profiles.members', label: 'Members’ profile', kind: 'profile' },
+    { path: 'profiles.operators', label: 'Operators’ profile', kind: 'profile' },
+    { path: 'conversation.ambient_channels', label: 'Conversation channels', kind: 'channel_list' },
+    { path: 'conversation.excluded_channels', label: 'Excluded channels', kind: 'channel_list' },
+    { path: 'identity.wake_names', label: 'Names that wake it', kind: 'text_list' }
+  ]
+  const READONLY_NOTE = 'Set by an operator in Discord (/policy) or on the host (hermes ctx-discord-policy): these change ' +
+    'Hermes’ configuration.'
+
+  const OPERATOR_ORDER = READONLY_FALLBACK.map(function (e) { return e.path })
+
+  // What an operator sets, in page order: schema.readonly and, from 4.1.0, schema.store_only (the profiles, which
+  // the page can choose too, see ProfileChooser).
+  function readonlyEntries(schema) {
+    if (!(schema && Array.isArray(schema.readonly) && schema.readonly.length)) return READONLY_FALLBACK
+    const rank = function (e) { const i = OPERATOR_ORDER.indexOf(String(e.path)); return i < 0 ? OPERATOR_ORDER.length : i }
+    return schema.readonly.concat(asList(schema.store_only)).map(function (e, i) { return { e: e, i: i } })
+      .sort(function (a, b) { return (rank(a.e) - rank(b.e)) || (a.i - b.i) })
+      .map(function (x) { return x.e })
+  }
+
+  function readonlyLabel(schema, path) {
+    const hit = readonlyEntries(schema).filter(function (e) { return String(e.path) === String(path) })[0]
+    return hit && hit.label ? String(hit.label) : String(path)
+  }
+
+  function channelNames(ids, dir) {
+    const known = new Map()
+    ;((dir && Array.isArray(dir.channels)) ? dir.channels : []).forEach(function (c) { if (c && c.name) known.set(String(c.id), c.name) })
+    return ids.map(function (id) { return known.has(String(id)) ? '#' + known.get(String(id)) : String(id) })
+  }
+
+  function stateText(state) {
+    if (state === 'pending') return STATE_WORDS.pending + ': ' + PENDING_MEANS + '.'
+    return stateLabel({ state: state })
+  }
+
+  // guild.policy and the read-only paths of schema.readonly, shown as text: nothing here writes.
+  function PolicyPanel(props) {
+    const d = props.detail
+    const p = d.policy && typeof d.policy === 'object' ? d.policy : {}
+    const settings = d.settings || {}
+    const profiles = p.profiles || settings.profiles || {}
+    const state = p.state || d.state
+    const memberRole = hasOwn(p, 'member_role') ? p.member_role : getPath(settings, 'admission.member_role')
+    const rows = []
+    let profileAt = -1
+    readonlyEntries(props.schema).forEach(function (e) {
+      const path = String(e.path)
+      let value
+      switch (e.kind) {
+        case 'state':
+          value = stateText(state)
+          break
+        case 'role':
+          value = roleText(memberRole, p.member_role_name) || 'not chosen'
+          break
+        case 'profile':
+          value = (path === 'profiles.operators' ? operatorProfileText(profiles) : memberProfileText(profiles)) || 'not chosen'
+          break
+        case 'channel_list': {
+          const ids = asList(getPath(settings, path))
+          value = ids.length ? channelNames(ids, props.directory).join(', ') : 'none'
+          break
+        }
+        case 'text_list': {
+          const items = asList(getPath(settings, path))
+          value = items.length ? items.map(String).join(', ') : 'none'
+          break
+        }
+        default: {
+          const v = getPath(settings, path)
+          value = v == null || v === '' ? '—' : (typeof v === 'object' ? JSON.stringify(v) : String(v))
+        }
+      }
+      rows.push({ key: path, label: e.label || path, value: value, help: e.help })
+      if (e.kind === 'profile') profileAt = rows.length
+      if (path === 'profiles.members') {
+        rows.push({ key: 'member_check', label: 'Member-profile check', value: checkText(p.member_check) || 'no member profile to check' })
+        profileAt = rows.length
+      }
+    })
+    const admission = { key: 'admission', label: 'Members let in', value: admissionText(state, p.admission) }
+    rows.splice(profileAt >= 0 ? profileAt : Math.min(1, rows.length), 0, admission)
+    const how = p.how || 'Activate, finish, pause or deactivate this server, and choose its member role and profiles, ' +
+      actText(props.act) + '. This page never changes Hermes’ configuration.'
+    const items = []
+    rows.forEach(function (r) {
+      const id = domId('dsp-ro', r.key)
+      items.push(h('dt', { key: r.key + '-t', id: id + '-label', style: S.dt }, r.label))
+      items.push(h('dd', { key: r.key + '-d', id: id, 'aria-labelledby': id + '-label', style: S.dd }, r.value,
+        r.help ? h('span', { style: Object.assign({}, S.small, { display: 'block' }) }, r.help) : null))
+    })
+    return h('section', { id: 'dsp-policy', 'aria-labelledby': 'dsp-policy-title', style: S.card },
+      h('h3', { id: 'dsp-policy-title', style: S.h3 }, 'Set by an operator'),
+      h('p', { style: S.small }, (props.schema && props.schema.readonly_note) || READONLY_NOTE),
+      h('dl', { style: S.dl }, items),
+      h('p', { id: 'dsp-policy-how', style: S.p }, 'ⓘ ' + how))
+  }
+
+  // The server detail ``current`` with the bot-wide members' profile ``value``: its policy's ``general`` and, where
+  // the server has no members' profile of its own, ``members_effective``; everything else of ``current`` as it is.
+  function withGeneral(current, value) {
+    if (!current) return current
+    const next = clone(current)
+    const profiles = (next.policy && next.policy.profiles) || {}
+    next.policy = Object.assign({}, next.policy, { profiles: Object.assign({}, profiles, { general: value,
+      members_effective: profiles.members || value }) })
+    return next
+  }
+
+  // Choosing this server's profiles and the bot-wide members' profile (4.1.0): only profiles that pass the
+  // member-profile check once prepared can be chosen for members (GET /v1/profiles; the others are shown with their
+  // first finding and cannot be chosen); a choice is saved at once to the policy store only, and Hermes'
+  // configuration follows when an operator applies it. The backend checks again and refuses what an apply would.
+  // props.onSaved gets the server's detail as the backend returned it, or (the bot-wide profile, which has no detail
+  // of its own) a function of the current detail that sets only the bot-wide fields.
+  function ProfileChooser(props) {
+    const d = props.detail
+    const p = (d.policy && d.policy.profiles) || {}
+    const choices = useLoad('/v1/profiles', { poll: false })
+    const [status, setStatus] = useState(null)
+    const [errors, setErrors] = useState({})
+    const [busy, setBusy] = useState(false)
+    const [applyNeeded, setApplyNeeded] = useState(false)
+    const act = props.act || ACT
+    const data = choices.data || {}
+    const eligible = asList(data.eligible)
+    const others = asList(data.others)
+    const general = p.general || null
+    const ro = !!props.readOnly || busy
+    function memberOptions(extra) {
+      return extra.concat(eligible.map(function (e) {
+        return { key: String(e.name), label: String(e.name), group: 'Can be chosen',
+          hint: e.ready ? 'passes the member-profile check' : 'passes once the plugin prepares it' }
+      })).concat(others.map(function (o) {
+        return { key: String(o.name), label: String(o.name), group: 'Not offered', disabled: true,
+          hint: String(o.first) + (o.count > 1 ? ' (' + plural(o.count, 'finding', 'findings') + ')' : '') }
+      }))
     }
-    const changed = d.configured && updated.at != null
-      ? 'Changed by ' + whoText(updated, nameOf) + ' ' + relTime(updated.at) + (updated.via ? ' (' + viaText(updated.via) + ')' : '')
-      : (d.configured ? 'No changes recorded.' : 'Not active: the bot is in this server, but the policy is not switched on.')
-    return h('div', { style: { display: 'grid', gap: '8px' } },
-      h('div', { style: Object.assign({}, S.row, { justifyContent: 'space-between' }) },
-        h('span', { style: S.secondary }, changed), h('div', { style: S.rowEnd }, actions)),
-      h('p', { id: 'dsp-lifecycle-status', role: 'status', tabIndex: -1, ref: function (el) { ctx.statusRefs.current.lifecycle = el },
-        style: Object.assign({}, S.small, { outline: 'none' }) }, ctx.lifecycleStatus || ''),
-      d.configured && !ro ? h('details', { style: S.details },
-        h('summary', { style: S.summary }, 'Danger zone: unbind, delete settings'),
-        h('div', { style: { display: 'grid', gap: '8px', marginTop: '8px' } },
-          confirm === 'unbind' ? h('div', { role: 'group', 'aria-label': 'Confirm unbinding', style: S.banner },
-            h('span', null, 'Unbind ' + name + '? The policy stops applying there; the settings are kept and the server can ' +
-              'be activated again.'),
-            h(Btn, { variant: 'destructive', disabled: busy, onClick: function () { setConfirm(null); ctx.changeState('unbound') } }, 'Unbind'),
-            h(Btn, { variant: 'text', onClick: function () { setConfirm(null) } }, 'Cancel')) : null,
-          confirm === 'purge' ? h('div', { role: 'group', 'aria-label': 'Confirm deleting the settings', style: Object.assign({}, S.banner, { display: 'grid' }) },
-            h('label', { htmlFor: 'dsp-purge-name' }, 'This removes every setting of ' + name + ' and unbinds the bot there. ' +
-              'Type the server name (' + confirmName + ') to confirm:'),
-            h(TextInput, { id: 'dsp-purge-name', value: typed, onChange: function (e) { setTyped(e.target.value) } }),
-            h('div', { style: S.row },
-              h(Btn, { variant: 'destructive', disabled: busy || typed.trim() !== confirmName,
-                onClick: function () { setConfirm(null); setTyped(''); ctx.changeState('unbound', true) } }, 'Delete settings'),
-              h(Btn, { variant: 'text', onClick: function () { setConfirm(null); setTyped('') } }, 'Cancel'))) : null,
-          confirm ? null : h('div', { style: S.row },
-            d.state !== 'unbound' ? h(Btn, { onClick: function () { setConfirm('unbind') } }, 'Unbind…') : null,
-            h(Btn, { variant: 'destructive', onClick: function () { setConfirm('purge') } }, 'Delete settings…')))) : null)
+    const operatorOptions = [{ key: 'default', label: 'default', hint: 'the bot’s own profile' }].concat(
+      asList(data.profiles).filter(function (n) { return n !== 'default' }).map(function (n) {
+        return { key: String(n), label: String(n), hint: 'gets approvals.approvers: []' }
+      }))
+    function done(r, field, what) {
+      setBusy(false)
+      if (r.ok) {
+        setErrors({})
+        if (r.data.apply_needed) setApplyNeeded(true)
+        setStatus('✓ Saved: ' + what + '. Hermes’ configuration follows when an operator applies it (' +
+          (act.discord || ACT.discord) + ' → Apply configuration, or ' + (act.cli || ACT.cli) + ' apply); until the ' +
+          'gateway restarts, members keep running in the profile they are routed to now.')
+        return true
+      }
+      if (r.status === 409) {
+        // the page's conflict notice, as for a section: its Reload drops the page's unsaved edits, the operator's choice
+        const subject = field === 'general' ? 'the bot-wide members’ profile' : 'this server’s profiles'
+        setStatus('✕ Not saved: ' + subject + ' changed elsewhere; see the notice at the top.')
+        if (props.onConflict) {
+          props.onConflict(Object.assign({}, r.conflict || {}, field === 'general' ? { subject: subject } : {}))
+        }
+      } else {
+        const errs = {}
+        errs[field] = r.message
+        setErrors(errs)
+        setStatus('✕ Not saved: ' + plural(1, 'problem', 'problems') + ', shown at the field.')
+      }
+      return false
+    }
+    function saveServer(field, value, what) {
+      setBusy(true)
+      const body = { expected_rev: d.rev }
+      body[field] = value
+      return call(gpath(props.bot, props.guild) + '/profiles', { method: 'PUT', body: body }).then(function (r) {
+        if (done(r, field, what) && r.data.guild) props.onSaved(r.data.guild)
+      })
+    }
+    function saveGeneral(value) {
+      setBusy(true)
+      return call('/v1/bots/' + enc(props.bot) + '/general-profile', { method: 'PUT',
+        body: { expected: general, profile: value } }).then(function (r) {
+        if (done(r, 'general', 'the bot-wide members’ profile is ' + value) && props.onSaved) {
+          // only the bot-wide fields, over the detail as it is when the answer comes: a section saved meanwhile
+          // keeps its newer revision and values (the detail this save started from may be older by then)
+          props.onSaved(function (current) { return withGeneral(current, value) })
+        }
+      })
+    }
+    function row(id, label, help, combo, field) {
+      return h('div', { key: id, style: { display: 'grid', gap: '4px' } },
+        h('span', { id: id + '-label', style: { fontWeight: 500 } }, label),
+        h('p', { style: S.small }, help),
+        combo,
+        errors[field] ? h('p', { id: id + '-error', style: S.error }, '✕ ' + errors[field]) : null)
+    }
+    const membersId = 'dsp-pf-members'
+    const operatorsId = 'dsp-pf-operators'
+    const generalId = 'dsp-pf-general'
+    const useGeneral = general ? [{ key: '', label: 'the bot-wide members’ profile (' + general + ')', group: 'Can be chosen' }] : []
+    const memberSelected = p.members ? [{ key: String(p.members), label: String(p.members) }]
+      : (general ? [{ key: '', label: 'the bot-wide members’ profile (' + general + ')' }] : [])
+    const note = choices.error ? 'The profiles cannot be listed (' + errorText(choices.error) + ').'
+      : (choices.data && !eligible.length ? 'No profile passes the member-profile check once prepared. On the host, ' +
+        'create one (hermes profile create <name>) or fix one (' + (act.cli || ACT.cli) + ' check-profile <name> lists ' +
+        'its findings); a setting the plugin does not classify can be allowed under Operators → Member profiles.' : null)
+    return h('section', { id: 'dsp-profiles', 'aria-labelledby': 'dsp-profiles-title', style: S.card },
+      h('h3', { id: 'dsp-profiles-title', style: S.h3 }, 'Choose profiles'),
+      h('p', { style: S.small }, 'Only profiles that pass the member-profile check once the plugin prepares them can be ' +
+        'chosen for members. A choice is saved at once to the policy file; Hermes’ configuration follows when an ' +
+        'operator applies it, and this page never writes it.'),
+      row(membersId, 'Members’ profile of this server', 'Members’ turns in this server run here. Empty: the ' +
+        'bot-wide members’ profile.', h(Combobox, {
+        id: membersId, labelledBy: membersId + '-label', single: true, options: memberOptions(p.members ? useGeneral : []),
+        selected: memberSelected, noun: ['profile', 'profiles'], placeholder: 'choose a profile…', disabled: ro,
+        invalid: !!errors.members, describedBy: errors.members ? membersId + '-error' : undefined,
+        onAdd: function (o) { saveServer('members', o.key === '' ? null : String(o.key), 'members’ turns here run in ' +
+          (o.key === '' ? 'the bot-wide members’ profile' : String(o.key))) },
+        onRemove: function () { if (p.members && general) saveServer('members', null, 'members’ turns here run in the bot-wide members’ profile') }
+      }), 'members'),
+      row(operatorsId, 'Operators’ profile of this server', 'Operators’ turns in this server run here. Empty: the ' +
+        'default profile.', h(Combobox, {
+        id: operatorsId, labelledBy: operatorsId + '-label', single: true, options: operatorOptions,
+        selected: [{ key: String(p.operators || 'default'), label: String(p.operators || 'default') }],
+        noun: ['profile', 'profiles'], placeholder: 'choose a profile…', disabled: ro,
+        invalid: !!errors.operators, describedBy: errors.operators ? operatorsId + '-error' : undefined,
+        onAdd: function (o) { saveServer('operators', o.key === 'default' ? null : String(o.key), 'operators’ turns here run in ' + o.key) },
+        onRemove: function () { if (p.operators) saveServer('operators', null, 'operators’ turns here run in default') }
+      }), 'operators'),
+      row(generalId, 'Bot-wide members’ profile (all servers)', 'Everyone the bot lets in without a profile of their ' +
+        'server’s own runs here (the catch-all route).', h(Combobox, {
+        id: generalId, labelledBy: generalId + '-label', single: true, options: memberOptions([]),
+        selected: general ? [{ key: String(general), label: String(general) }] : [], noun: ['profile', 'profiles'],
+        placeholder: 'choose a profile…', disabled: ro, invalid: !!errors.general,
+        describedBy: errors.general ? generalId + '-error' : undefined,
+        onAdd: function (o) { saveGeneral(String(o.key)) },
+        onRemove: function () { setStatus('ⓘ Choose another profile instead; clearing it is done on the host (' + (act.cli || ACT.cli) + ' general-profile none).') }
+      }), 'general'),
+      note ? h('p', { style: S.warning }, 'ⓘ ' + note) : null,
+      applyNeeded ? h(Banner, { key: 'apply' }, h('span', { id: 'dsp-pf-apply' }, '⚠ The choice is saved in the policy ' +
+        'file, but Hermes’ routes follow it only after an operator runs ' + (act.cli || ACT.cli) + ' apply on the host (or ' +
+        'Apply configuration in ' + (act.discord || ACT.discord) + ') and the gateway restarts.')) : null,
+      h('p', { id: 'dsp-pf-status', role: 'status', style: S.small }, status || ''))
   }
 
   function SettingsTransfer(props) {
@@ -1779,12 +1927,14 @@ function createPolicyUI(deps) {
     const d = props.detail
     const input = useRef(null)
     const busy = ctx.busy === 'transfer'
-    const canImport = !ctx.readOnly
+    const canImport = !ctx.readOnly && d.configured !== false
+    const ignored = ctx.transferIgnored || []
     return h('details', { style: S.details },
       h('summary', { style: S.summary }, 'Settings file: download or import'),
       h('div', { style: { display: 'grid', gap: '8px', marginTop: '8px' } },
         h('p', { style: S.small }, 'The file holds this server’s settings and guidance text (no members, no tokens). ' +
-          'Importing replaces the settings; whether the policy is active and the guidance history stay as they are.'),
+          'Importing replaces the settings this page edits; what an operator set (state, member role, profiles, ' +
+          'conversation and excluded channels, wake names) and the guidance history stay as they are.'),
         h('div', { style: S.row },
           d.configured ? h(Btn, { disabled: busy, onClick: ctx.exportSettings }, 'Download settings (.json)') : null,
           canImport ? h('input', { ref: input, type: 'file', accept: '.json,application/json', hidden: true,
@@ -1798,7 +1948,13 @@ function createPolicyUI(deps) {
         canImport && ctx.dirty ? h('p', { style: S.small }, 'Save or discard your unsaved changes before importing.') : null,
         h('p', { id: 'dsp-transfer-status', role: 'status', tabIndex: -1,
           ref: function (el) { ctx.statusRefs.current.transfer = el },
-          style: Object.assign({}, S.small, { outline: 'none' }) }, ctx.transferStatus || '')))
+          style: Object.assign({}, S.small, { outline: 'none' }) }, ctx.transferStatus || ''),
+        ignored.length ? h('div', { id: 'dsp-transfer-ignored', role: 'status', style: { display: 'grid', gap: '2px' } },
+          h('p', { style: S.small }, 'ⓘ Not imported: these change Hermes’ configuration, so the file’s values were left ' +
+            'out and the server keeps its own. An operator sets them ' + actText(ctx.act) + '.'),
+          h('ul', { style: S.list }, ignored.map(function (path) {
+            return h('li', { key: path, style: S.small }, '• ' + readonlyLabel(ctx.schema, path) + ' (' + path + ')')
+          }))) : null))
   }
 
   function ServerDetail(props) {
@@ -1806,7 +1962,7 @@ function createPolicyUI(deps) {
     const guild = props.guild
     const path = gpath(bot, guild)
     const g = useLoad(path)
-    const dirL = useLoad('/v1/directory/' + enc(bot) + '/' + enc(guild))
+    const dirL = useDirectory(bot, guild)
     const schemaL = useLoad('/v1/schema', { poll: false })
     const [base, setBase] = useState(null)
     const [edits, setEdits] = useState({})
@@ -1814,11 +1970,9 @@ function createPolicyUI(deps) {
     const [sectionState, setSectionState] = useState({})
     const [busy, setBusy] = useState(null)
     const [view, setView] = useState(null)
-    const [lifecycleStatus, setLifecycleStatus] = useState(null)
     const [transferStatus, setTransferStatus] = useState(null)
-    const [gone, setGone] = useState(false)
+    const [transferIgnored, setTransferIgnored] = useState([])
     const [locked, setLocked] = useState(null)
-    const [routingUnavailable, setRoutingUnavailable] = useState(false)
     const [lastCheck, setLastCheck] = useState(null)
     const [focusTarget, setFocusTarget] = useState(null)
     const statusRefs = useRef({})
@@ -1827,10 +1981,8 @@ function createPolicyUI(deps) {
     const sections = (schema && schema.sections) || []
     const meta = props.meta || {}
     const features = meta.features || {}
+    const act = meta.act || ACT
     const settings = (base && base.settings) || {}
-    const profile = (settings.routing && settings.routing.profile) || meta.profile || ''
-    const needSkills = sections.some(function (s) { return (s.fields || []).some(function (f) { return f.kind === 'skill_list' }) })
-    const skillsL = useLoad(needSkills && profile ? '/v1/hermes/skills?profile=' + enc(profile) : null, { poll: false })
     const nameOf = useUserNames(bot, base && base.updated && base.updated.by ? [base.updated.by] : [])
 
     useEffect(function () {
@@ -1947,24 +2099,6 @@ function createPolicyUI(deps) {
         })
     }
 
-    function saveRouting(section) {
-      const f = (section.fields || []).filter(isPatchable)[0]
-      if (!f) return Promise.resolve()
-      setBusy(section.key)
-      return call(path + '/routing', { method: 'POST', body: { expected_rev: base.rev, profile: hasOwn(edits, f.path) ? edits[f.path] : null } })
-        .then(function (r) {
-          setBusy(null)
-          if (r.ok) {
-            applySaved(r.data && r.data.guild, [f.path])
-            setSec(section.key, { status: { text: '✓ Saved.' } })
-          } else {
-            if (r.status === 501) setRoutingUnavailable(true)
-            setSec(section.key, failed(section.key, r))
-          }
-          setFocusTarget(section.key)
-        })
-    }
-
     function resetSection(section) {
       setBusy(section.key)
       return call(path + '/reset', { method: 'POST', body: { expected_rev: base.rev, section: section.key } })
@@ -1983,33 +2117,9 @@ function createPolicyUI(deps) {
         })
     }
 
-    function changeState(state, purge) {
-      setBusy('lifecycle')
-      const body = { expected_rev: base.rev || 0, state: state }
-      if (purge) body.purge = true
-      return call(path + '/state', { method: 'POST', body: body }).then(function (r) {
-        setBusy(null)
-        if (r.ok) {
-          if (r.data && r.data.purged) {
-            setLifecycleStatus('✓ Settings deleted.')
-            setEdits({})
-            g.reload().then(function (rr) {
-              if (rr && rr.ok) setBase(rr.data)
-              else if (rr && rr.status === 404) setGone(true)     // the bot has left: nothing is left to show
-            })
-          } else {
-            applySaved(r.data && r.data.guild)
-            setLifecycleStatus('✓ ' + ({ active: 'Active.', paused: 'Paused.', unbound: 'Unbound; the settings are kept.' }[state] || 'Done.'))
-          }
-        } else {
-          setLifecycleStatus(failed('lifecycle', r).status.text)
-        }
-        setFocusTarget('lifecycle')
-      })
-    }
-
     function exportSettings() {
       setBusy('transfer')
+      setTransferIgnored([])
       return call(path + '/export').then(function (r) {
         setBusy(null)
         const name = 'ctx_discord_policy-' + guild + '.json'
@@ -2022,6 +2132,7 @@ function createPolicyUI(deps) {
 
     function importSettings(file) {
       return readJsonFile(file).then(function (read) {
+        setTransferIgnored([])
         if (read.error) {
           setTransferStatus('✕ Not imported: ' + read.error)
           setFocusTarget('transfer')
@@ -2033,6 +2144,7 @@ function createPolicyUI(deps) {
             setBusy(null)
             const next = r.ok && r.data ? r.data.guild : null
             const warnings = (r.ok && r.data && r.data.warnings) || []
+            if (r.ok) setTransferIgnored(asList(r.data && r.data.ignored).map(String))
             if (r.ok && r.data && r.data.changed === false) {
               setTransferStatus('ⓘ Nothing imported: the file holds exactly the settings in effect (rev ' + fmtN(base.rev) + ').')
             } else if (r.ok) {
@@ -2045,6 +2157,9 @@ function createPolicyUI(deps) {
             } else if (r.status === 409) {
               setConflict(r.conflict || {})
               setTransferStatus("✕ Not imported: this server's settings changed elsewhere; see the notice at the top.")
+            } else if (r.status === 404 && r.code === 'not_configured') {
+              setTransferStatus('✕ Not imported: this server has no settings yet. An operator activates it ' + actText(act) +
+                '; then a settings file can be imported.')
             } else if (r.status === 422) {
               setTransferStatus('✕ Not imported: ' + errorText(r))
             } else {
@@ -2068,11 +2183,6 @@ function createPolicyUI(deps) {
       })
     }
 
-    if (gone) {
-      return h('div', { role: 'status', style: Object.assign({}, S.card, { display: 'grid', gap: '8px' }) },
-        h('p', null, '✓ Settings deleted. The bot is no longer in this server, so nothing is left to configure here.'),
-        h('div', null, h(Btn, { variant: 'default', onClick: function () { writeSelection(null) } }, 'Choose another server')))
-    }
     if (!base && g.error) {
       return h(LoadError, { error: g.error, title: g.error.status === 404 ? 'This server is not known to this profile.' : null,
         notFoundStep: 'choose another server above; a server appears once the bot is in it or it has settings here.',
@@ -2082,26 +2192,25 @@ function createPolicyUI(deps) {
 
     const directory = dirL.data || base.directory || null
     const ctx = {
-      base: base, guild: guild, bot: bot, sections: sections, directory: directory, skills: skillsL.data,
+      base: base, guild: guild, bot: bot, sections: sections, schema: schema, directory: directory, act: act,
       readOnly: readOnly, features: features, busy: busy, sectionState: sectionState, statusRefs: statusRefs,
-      lifecycleStatus: lifecycleStatus, routingUnavailable: routingUnavailable, nameOf: nameOf, lastCheck: lastCheck,
+      nameOf: nameOf, lastCheck: lastCheck,
       valueOf: valueOf, setValue: setValue, isDirty: isDirty, errorFor: errorFor, warningsFor: warningsFor,
-      saveSection: saveSection, saveRouting: saveRouting, resetSection: resetSection, changeState: changeState,
+      saveSection: saveSection, resetSection: resetSection,
       openGuidance: function (panel) { setView({ name: 'guidance', panel: panel }) },
-      dirty: dirty, transferStatus: transferStatus, exportSettings: exportSettings, importSettings: importSettings
+      dirty: dirty, transferStatus: transferStatus, transferIgnored: transferIgnored, exportSettings: exportSettings,
+      importSettings: importSettings
     }
     const title = (base.name || 'Server ' + guild)
-    const stateWord = base.state === 'active' ? '● active' : base.state === 'paused' ? '◐ paused' : '○ not active'
     const top = [
       h('div', { key: 'title', style: Object.assign({}, S.row, { justifyContent: 'space-between' }) },
         h('h3', { style: Object.assign({}, S.h3, { fontSize: '0.95rem' }) }, title),
-        h('span', { style: S.secondary }, stateWord + (base.configured ? ' · rev ' + fmtN(base.rev) : ''))),
+        h('span', { style: S.secondary }, stateLabel(base) + (base.configured ? ' · rev ' + fmtN(base.rev) : ''))),
       conflict ? h(ConflictBanner, { key: 'conflict', conflict: conflict, bot: bot, onReload: reloadAll }) : null,
       locked ? h(Banner, { key: 'locked', role: 'alert' }, '⚠ Read-only: ' + locked) : null,
       h(OfflineBanner, { key: 'offline', online: props.online, directory: directory }),
       h('p', { key: 'source', style: S.small }, 'Suggestions: ' + directorySource(directory)),
-      h(Lifecycle, { key: 'life', detail: base, ctx: ctx }),
-      h(SettingsTransfer, { key: 'transfer', detail: base, ctx: ctx })
+      h(ChangedLine, { key: 'changed', detail: base, nameOf: nameOf })
     ]
     if (view && view.name === 'guidance') {
       return h('div', { style: { display: 'grid', gap: '12px' } }, top,
@@ -2120,18 +2229,18 @@ function createPolicyUI(deps) {
           },
           onClose: function () { setView(null) } }))
     }
-    const list = sections.slice()
-    if (!features.routing_ops && !list.some(isRoutingSection)) {
-      const at = list.findIndex(function (s) { return s.key === 'templates' })
-      const reserved = { key: 'routing', label: 'Routing', note: 'Which Hermes profile answers in this server, and with which model.', fields: [] }
-      if (at >= 0) list.splice(at, 0, reserved)
-      else list.push(reserved)
-    }
     const body = base.configured === false
-      ? [h('p', { key: 'na', style: S.card }, 'ⓘ Activate the policy to configure this server. With the defaults the bot ' +
-        'answers only when addressed, listens in no channel and reads only the current channel’s history.')]
-      : list.map(function (s) { return h(SectionView, { key: s.key, section: s, ctx: ctx }) })
-    return h('div', { style: { display: 'grid', gap: '12px' } }, top, body)
+      ? [h('p', { key: 'na', style: S.card }, 'ⓘ This server has no settings yet. An operator activates it ' + actText(act) +
+        ' activate; its settings appear here afterwards.')]
+      : sections.map(function (s) { return h(SectionView, { key: s.key, section: s, ctx: ctx }) })
+    return h('div', { style: { display: 'grid', gap: '12px' } }, top,
+      h(PolicyPanel, { key: 'policy', detail: base, schema: schema, directory: directory, act: act }),
+      base.configured === false ? null : h(ProfileChooser, { key: 'profiles', bot: bot, guild: guild, detail: base,
+        readOnly: readOnly, act: act,
+        onSaved: function (next) { if (next) setBase(next) },          // a detail, or a function of the current one
+        onConflict: function (c) { setConflict(c || {}) } }),
+      h(SettingsTransfer, { key: 'transfer', detail: base, ctx: ctx }),
+      body)
   }
 
   // ── guidance editor ───────────────────────────────────────────────────────────────────────────────
@@ -2220,14 +2329,21 @@ function createPolicyUI(deps) {
       return t === 'max_chars' ? 'the operator’s guidance limit' : t === 'budget' ? 'the context budget' : String(t)
     })
     const placeholders = p.placeholders && typeof p.placeholders === 'object' ? Object.keys(p.placeholders) : []
+    // "approximate": the capability lane was rebuilt from the policy here, not taken from the running gateway.
+    const approximate = p.capability_source === 'approximate'
     return h('div', { style: { display: 'grid', gap: '8px' } },
       h('p', { style: S.p }, 'Guidance: ' + (GUIDANCE_STATE[p.guidance] || p.guidance || 'unknown') +
         (truncated.length ? ' · shortened by ' + truncated.join(' and ') : '') +
         ' · ' + fmtN(p.length) + ' characters in total'),
       (p.sections || []).map(function (s, i) {
-        return h('section', { key: i, 'aria-label': SECTION_TITLES[s.kind] || s.title || s.kind,
+        const title = (SECTION_TITLES[s.kind] || s.title || s.kind) + (approximate && s.kind === 'capability' ? ' (approximate)' : '')
+        return h('section', { key: i, 'aria-label': title,
           style: { borderLeft: '3px solid ' + (s.kind === 'guidance' ? V.accent : V.stroke), paddingLeft: '10px' } },
-        h('h5', { style: S.h4 }, (i + 1) + '. ' + (SECTION_TITLES[s.kind] || s.title || s.kind)),
+        h('h5', { style: S.h4 }, (i + 1) + '. ' + title),
+        approximate && s.kind === 'capability'
+          ? h('p', { style: S.small }, 'ⓘ Approximate: the gateway was not asked, so this lane is put together from the ' +
+            'policy alone and may differ from what the bot gets in a turn.')
+          : null,
         h('pre', { style: S.pre }, s.text || '(empty)'))
       }),
       placeholders.length ? h('details', null, h('summary', { style: S.summary }, 'Placeholder values'),
@@ -2490,11 +2606,33 @@ function createPolicyUI(deps) {
       '(hermes config set …), never from Discord.' },
     operator_label: { label: 'Operator label', help: 'How public texts refer to the operator ({operator_label}).' },
     guild_prompt_max_chars: { label: 'Guidance limit', help: 'Upper bound for every server’s guidance, in characters.' },
-    notify_operators: { label: 'Direct-message operators about requests, guidance changes, protection',
-      help: 'Operators get a direct message from the bot when a server asks for activation, guidance changes, or ' +
-        'protection degrades.' },
+    notify_operators: { label: 'Direct-message operators about requests and guidance changes',
+      help: 'Operators get a direct message from the bot when a server asks for activation or its guidance changes.' },
     frame_prompt: { label: 'Operator frame', help: 'Placed before every server’s guidance; servers cannot change it. ' +
-      'Empty = built-in neutral frame.' }
+      'Empty = built-in neutral frame.' },
+    member_search: { label: 'Member search', help: 'Whether this page may search a server’s members by name.' },
+    member_profile_keys: { label: 'Additional settings a member profile may carry',
+      help: 'Key paths of a member profile’s config.yaml, and env:<NAME> for its .env, that the plugin’s list does not ' +
+        'classify. Locked settings and the ones the plugin sets cannot be allowed.' }
+  }
+
+  // Suggestions for member_profile_keys (GET /v1/member-profile-keys) as combobox options: what the policy's
+  // member profiles carry first, then what the plugin leaves to the operator on purpose, then the rest.
+  function keyOptions(body) {
+    const rows = body && Array.isArray(body.suggestions) ? body.suggestions : []
+    return rows.map(function (r) {
+      const carried = Array.isArray(r.carried_by) && r.carried_by.length
+      const hint = [carried ? 'carried by ' + r.carried_by.join(', ') : '', r.why || ''].filter(Boolean).join(' · ')
+      const group = carried ? 'Carried by your member profiles' : (r.kind === 'env' ? '.env names'
+        : (r.why ? 'Left to you by the plugin' : 'Other settings of this Hermes'))
+      return { key: String(r.key), label: String(r.key), hint: hint || undefined, group: group, terms: r.why || '' }
+    })
+  }
+
+  function keyFreeOption(text, chosen, known) {
+    const t = String(text).trim()
+    if (!t || chosen.has(t) || (known && known.has(t))) return []
+    return [{ key: t, label: 'Allow ' + t, free: true }]
   }
 
   function useMemberSearch(bot, guild, query, enabled) {
@@ -2511,10 +2649,27 @@ function createPolicyUI(deps) {
       setState(function (prev) { return { results: prev.results, busy: true, unavailable: prev.unavailable } })
       return later(function () {
         call('/v1/members/' + enc(bot) + '/' + enc(guild) + '?q=' + enc(q)).then(function (r) {
-          if (n !== seq.current) return
-          if (r.ok) setState({ results: (r.data && r.data.results) || [], busy: false, unavailable: null, note: r.data && r.data.note })
-          else setState({ results: [], busy: false, unavailable: r.status === 503 ? (r.message || 'unavailable') : null,
-            failed: r.status === 503 ? null : errorText(r) })
+          if (n !== seq.current) return null
+          if (r.ok) {
+            setState({ results: (r.data && r.data.results) || [], busy: false, unavailable: null, note: r.data && r.data.note })
+            return null
+          }
+          const off = r.status === 503 && /switched off/i.test(r.message || '')
+          const fallback = { results: [], busy: false, unavailable: r.status === 503 ? (r.message || 'unavailable') : null,
+            failed: r.status === 503 ? null : errorText(r) }
+          if (r.status !== 503 || off || !rpc) {
+            setState(fallback)
+            return null
+          }
+          // The backend cannot ask Discord from here; the gateway can (read-only plugin RPC). null = the bot does not
+          // run in that gateway, an error = keep the backend's answer: both leave ID entry.
+          return askRpc('members.search', { bot: bot, guild: guild, q: q }).then(function (res) {
+            if (n !== seq.current) return
+            if (res && res.off) setState({ results: [], busy: false, unavailable: 'member search is switched off' })
+            else if (res && res.busy) setState({ results: [], busy: false, unavailable: null, tooFast: true })
+            else if (res && Array.isArray(res.results)) setState({ results: res.results, busy: false, unavailable: null })
+            else setState(fallback)
+          })
         })
       }, MEMBER_DEBOUNCE_MS)
     }, [bot, guild, query, enabled])
@@ -2526,6 +2681,7 @@ function createPolicyUI(deps) {
     const ov = useLoad('/v1/overview')
     const st = useLoad('/v1/settings')
     const schemaL = useLoad('/v1/schema', { poll: false })
+    const keysL = useLoad('/v1/member-profile-keys', { poll: false })
     const [loaded, setLoaded] = useState(null)
     const [draft, setDraft] = useState(null)
     const [conflict, setConflict] = useState(false)
@@ -2534,6 +2690,7 @@ function createPolicyUI(deps) {
     const [status, setStatus] = useState(null)
     const [busy, setBusy] = useState(false)
     const [locked, setLocked] = useState(null)
+    const [applyNeeded, setApplyNeeded] = useState(false)
     const [frameOpen, setFrameOpen] = useState(false)
     const [query, setQuery] = useState('')
     const [searchIn, setSearchIn] = useState(function () { return sget('searchIn', null) })
@@ -2577,6 +2734,7 @@ function createPolicyUI(deps) {
       return (keyInfo[key] && keyInfo[key][what]) || (SETTING_TEXT[key] && SETTING_TEXT[key][what]) || (what === 'label' ? key : '')
     }
 
+    const act = (meta.data && meta.data.act) || (data && data.act) || ACT
     const header = { title: 'Operators and operator frame', meta: meta.data }
     if (!loaded && st.error) return h(Page, header, h(LoadError, { error: st.error, onRetry: st.reload }))
     if (!loaded || !draft) return h(Page, header, h(Loading))
@@ -2614,13 +2772,22 @@ function createPolicyUI(deps) {
       return call('/v1/settings', { method: 'PUT', body: { expected_digest: loaded.digest, values: values } }).then(function (r) {
         setBusy(false)
         if (r.ok) {
-          const next = Object.assign({}, loaded, { values: r.data.values || loaded.values, digest: r.data.digest })
+          const next = Object.assign({}, loaded, { values: r.data.values || loaded.values, digest: r.data.digest,
+            ineffective: r.data.ineffective || loaded.ineffective })
           setLoaded(next)
           setDraft(clone(next.values))
           setErrors({})
           setSummary([])
-          const written = (r.data.written || Object.keys(values)).map(function (k) { return textOf(k, 'label') })
-          setStatus('✓ Saved' + (written.length ? ': ' + written.join(', ') : '') + '. Takes effect on the next turn.')
+          const writtenKeys = r.data.written || Object.keys(values)
+          const written = writtenKeys.map(function (k) { return textOf(k, 'label') })
+          const apply = !!r.data.apply_needed
+          if (apply) setApplyNeeded(true)
+          const keysNote = writtenKeys.indexOf('member_profile_keys') >= 0
+            ? ' Member profiles are checked with the new list from their next check on; members of a server that is ' +
+              'not let in yet are let in by an operator’s apply.' : ''
+          setStatus('✓ Saved' + (written.length ? ': ' + written.join(', ') : '') + '.' + (apply
+            ? ' Hermes’ routes and admin lists do not follow yet; see the notice at the top.' : ' Takes effect on the next turn.') +
+            keysNote)
         } else if (r.status === 409) {
           setConflict(true)
           setStatus('✕ Not saved: the operator settings changed elsewhere; see the notice at the top.')
@@ -2670,6 +2837,12 @@ function createPolicyUI(deps) {
         'cannot save meanwhile.'))
     }
     if (locked) parts.push(h(Banner, { key: 'locked', role: 'alert' }, '⚠ Read-only: ' + locked))
+    if (applyNeeded) {
+      parts.push(h(Banner, { key: 'apply' }, h('span', { id: 'dsp-op-apply' }, '⚠ The operator list is saved, but Hermes’ ' +
+        'routes and admin lists follow it only after an operator runs ' + (act.cli || ACT.cli) + ' apply on the host (or ' +
+        'acts in Discord with ' + (act.discord || ACT.discord) + ') and the gateway restarts. Until then Hermes routes ' +
+        'and admits by the previous list.')))
+    }
 
     const memberOptions = (search.results || []).map(function (m) {
       return { key: String(m.id), label: m.display_name || m.name || String(m.id),
@@ -2680,6 +2853,7 @@ function createPolicyUI(deps) {
     else if (!pick) live = 'No server to search in; paste a user ID.'
     else if (query.trim().length < 2) live = 'Type 2 or more characters to search members of ' + pick.label + ', or paste a user ID.'
     else if (search.busy) live = 'Searching…'
+    else if (search.tooFast) live = 'Too many searches at once; wait a moment, then type again.'
     else if (search.failed) live = 'Search failed: ' + search.failed
     const opsFid = 'dsp-op-operators'
     parts.push(h('section', { key: 'ops', 'aria-labelledby': 'dsp-op-title', style: S.card },
@@ -2706,15 +2880,49 @@ function createPolicyUI(deps) {
           onRemove: function () { setSearchIn(null); sremove('searchIn') } })) : null,
       search.unavailable ? h('p', { style: S.small }, 'ⓘ Member search is not available (' + search.unavailable +
         '). Paste a user ID instead; the name appears once the bot can resolve it.') : null,
-      ops.length === 0 ? h('p', { style: S.warning }, 'ⓘ No operator: only public lanes; activation only from this page or the CLI.') : null,
+      ops.length === 0 ? h('p', { style: S.warning }, 'ⓘ No operator: nobody has tool authority in Discord, and servers are ' +
+        'activated only on the host (' + (act.cli || ACT.cli) + ').') : null,
       removed.length ? h('p', { role: 'status', style: S.warning }, '⚠ You are removing ' + removed.map(opLabel).join(', ') +
         '. Removing yourself: you keep host access, but lose tool authority in Discord on the next turn.') : null))
+
+    const keysFid = 'dsp-op-keys'
+    const keys = draft && Array.isArray(draft.member_profile_keys) ? draft.member_profile_keys.map(String) : []
+    const keysErr = errors.member_profile_keys
+    const noEffect = {}
+    ;(((loaded && loaded.ineffective) || {}).member_profile_keys || []).forEach(function (x) { noEffect[String(x.entry)] = x.why })
+    const keyOpts = keyOptions(keysL.data)
+    const knownKeys = new Set(keyOpts.map(function (o) { return o.key }))
+    const keysNote = keysL.data && keysL.data.note ? keysL.data.note
+      : (keysL.error ? 'Suggestions cannot be loaded (' + errorText(keysL.error) + '). Any key path can be typed.' : null)
+    const shownNoEffect = keys.filter(function (k) { return hasOwn(noEffect, k) })
+    parts.push(h('section', { key: 'keys', 'aria-labelledby': 'dsp-op-keys-title', style: S.card },
+      h('h3', { id: 'dsp-op-keys-title', style: S.h3 }, 'Member profiles'),
+      h('p', { style: S.small }, textOf('member_profile_keys', 'help')),
+      h('span', { id: keysFid + '-label', style: { fontWeight: 500 } }, textOf('member_profile_keys', 'label')),
+      h(Combobox, {
+        id: keysFid, labelledBy: keysFid + '-label', options: keyOpts, noun: ['setting', 'settings'], freeLast: true,
+        selected: keys.map(function (k) {
+          return hasOwn(noEffect, k) ? { key: k, label: k + ' (no effect)', title: noEffect[k] } : { key: k, label: k }
+        }),
+        placeholder: 'search a setting or type a key path or env:NAME…',
+        describedBy: joinIds(keysErr ? keysFid + '-error' : null, shownNoEffect.length ? keysFid + '-noeffect' : null),
+        invalid: !!keysErr, disabled: ro,
+        freeOptions: function (text, chosen) { return keyFreeOption(text, chosen, knownKeys) },
+        onAdd: function (o) { setKey('member_profile_keys', keys.concat([String(o.key)])) },
+        onRemove: function (k) { setKey('member_profile_keys', keys.filter(function (x) { return x !== String(k) })) }
+      }),
+      keysErr ? h('p', { id: keysFid + '-error', style: S.error }, '✕ ' + keysErr) : null,
+      shownNoEffect.length ? h('ul', { id: keysFid + '-noeffect', style: S.list }, shownNoEffect.map(function (k) {
+        return h('li', { key: k, style: S.warning }, '⚠ ' + k + ' has no effect: ' + noEffect[k])
+      })) : null,
+      keysNote ? h('p', { style: S.small }, 'ⓘ ' + keysNote) : null))
 
     const labelErr = errors.operator_label
     const maxErr = errors.guild_prompt_max_chars
     const frame = String(draft.frame_prompt || '')
     const extraKeys = Object.keys(draft).filter(function (k) {
-      return ['operators', 'operator_label', 'guild_prompt_max_chars', 'notify_operators', 'frame_prompt'].indexOf(k) < 0
+      return ['operators', 'member_profile_keys', 'operator_label', 'guild_prompt_max_chars', 'notify_operators',
+        'frame_prompt'].indexOf(k) < 0
     })
     parts.push(h('section', { key: 'settings', 'aria-label': 'Operator settings', style: S.card },
       h(K.ListRow, {
@@ -2790,69 +2998,6 @@ function createPolicyUI(deps) {
       h('p', { ref: statusRef, role: 'status', tabIndex: -1, style: Object.assign({}, S.small, { outline: 'none' }) },
         status || (dirty ? '● Unsaved changes' : '')),
       ro ? null : h(Btn, { variant: 'default', disabled: !dirty || busy, onClick: save }, busy ? 'Saving…' : 'Save')))
-    return h(Page, header, parts)
-  }
-
-  // ── Status page ───────────────────────────────────────────────────────────────────────────────────
-
-  function Status() {
-    const meta = useLoad('/v1/meta')
-    const st = useLoad('/v1/status')
-    const hist = useLoad('/v1/status/history')
-    const header = { title: 'Protection status', meta: meta.data }
-    if (!st.data && st.error) return h(Page, header, h(LoadError, { error: st.error, onRetry: st.reload }))
-    if (!st.data) return h(Page, header, h(Loading))
-    const d = st.data
-    const entries = (hist.data && hist.data.entries) || []
-    const parts = []
-    const line = []
-    if (d.plugin_version) line.push('plugin ' + d.plugin_version)
-    if (d.hermes_version) line.push('Hermes ' + d.hermes_version)
-    if (d.pid != null) line.push('gateway pid ' + d.pid)
-    if (d.at != null) line.push(relTime(d.at))
-    parts.push(h('p', { key: 'line', style: S.secondary }, line.join(' · ') || 'No version information.'))
-    const inactive = isolationNotice(d.isolation)
-    if (inactive) parts.push(h('p', { key: 'isolation', role: 'alert', style: S.p }, inactive))
-    if (stopped(d.writer)) {
-      parts.push(h('p', { key: 'stale', role: 'alert', style: S.p }, '⚠ Stale: the gateway that wrote this status' +
-        (d.pid != null ? ' (pid ' + d.pid + ')' : '') + ' has stopped; this is its last state.'))
-    }
-    if (!d.status && !(d.interventions || []).length) {
-      parts.push(h('div', { key: 'empty', style: S.card }, h(K.EmptyState, { title: 'No status yet',
-        description: 'The gateway writes the protection status when it starts with this plugin enabled. Start or restart ' +
-          'the gateway, then come back.' })))
-    } else {
-      const armed = d.armed_profiles || []
-      parts.push(h('p', { key: 'armed', style: S.p }, (stopped(d.writer) ? 'At its last run: ' : '') +
-        (armed.length ? '✓ Armed in ' + armed.join(', ') + '.' : '⚠ Not armed in any profile.')))
-      parts.push(h('div', { key: 'table', style: { overflowX: 'auto' } }, h('table', { style: S.table },
-        h('caption', { style: Object.assign({}, S.small, { textAlign: 'left', paddingBottom: '4px' }) },
-          'Interventions. Class S = security (fails closed), K = comfort (falls back to Hermes’ own behaviour).'),
-        h('thead', null, h('tr', null, ['Class', 'Intervention', 'Outcome', 'Reason', 'Since'].map(function (t) {
-          return h('th', { key: t, scope: 'col', style: S.th }, t)
-        }))),
-        h('tbody', null, (d.interventions || []).map(function (iv) {
-          return h('tr', { key: iv.id },
-            h('td', { style: S.td }, h('abbr', { title: iv.klass === 'S' ? 'security' : 'comfort' }, iv.klass)),
-            h('td', { style: Object.assign({}, S.td, { fontFamily: V.mono }) }, iv.id),
-            h('td', { style: S.td }, iv.outcome),
-            h('td', { style: S.td }, iv.reason || '—'),
-            h('td', { style: S.td }, iv.at != null ? fmtUTC(iv.at) : '—'))
-        })))))
-    }
-    if (d.page) {
-      parts.push(h('p', { key: 'page', style: S.small }, 'Settings page backend: ' + (d.page.process || 'unknown process') +
-        (d.page.at != null ? ' · ' + relTime(d.page.at) : '')))
-    }
-    parts.push(h('section', { key: 'history', 'aria-labelledby': 'dsp-status-history', style: S.card },
-      h('h3', { id: 'dsp-status-history', style: S.h3 }, 'History'),
-      entries.length ? h('ul', { style: S.list }, entries.map(function (e, i) {
-        return h('li', { key: i, style: S.small }, fmtUTC(e.at) + ' · ' + e.id + ' · ' + (e.from || '—') + ' → ' + (e.to || '—') +
-          (e.reason ? ' · ' + e.reason : '') + (e.hermes_version ? ' · Hermes ' + e.hermes_version : ''))
-      })) : h('p', { style: S.small }, 'No changes recorded yet.')))
-    parts.push(h('div', { key: 'dl' }, h(Btn, { onClick: function () {
-      download('status.json', JSON.stringify(d.status != null ? d.status : d, null, 2) + '\n', 'application/json')
-    } }, 'Download status.json')))
     return h(Page, header, parts)
   }
 
@@ -2948,13 +3093,13 @@ function createPolicyUI(deps) {
     Overview: Overview,
     Servers: Servers,
     Operators: Operators,
-    Status: Status,
     Activity: Activity,
     pages: PAGES.map(function (p) {
-      return { id: p.id, title: p.title, component: { servers: Servers, operators: Operators, status: Status, activity: Activity }[p.id] }
+      return { id: p.id, title: p.title, component: { servers: Servers, operators: Operators, activity: Activity }[p.id] }
     }),
-    components: { Combobox: Combobox, ConflictBanner: ConflictBanner, OfflineBanner: OfflineBanner, GuidanceEditor: GuidanceEditor },
-    util: { parseRestError: parseRestError, call: call, fmtUTC: fmtUTC, relTime: relTime },
+    components: { Combobox: Combobox, ConflictBanner: ConflictBanner, OfflineBanner: OfflineBanner, GuidanceEditor: GuidanceEditor,
+      PolicyPanel: PolicyPanel },
+    util: { parseRestError: parseRestError, call: call, askRpc: askRpc, fmtUTC: fmtUTC, relTime: relTime },
     dispose: function () {
       cache.clear()
       userNames.clear()

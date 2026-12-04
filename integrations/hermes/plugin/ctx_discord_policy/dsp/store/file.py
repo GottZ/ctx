@@ -76,6 +76,7 @@ class Snapshot:
     problems: tuple[str, ...] = ()
     error: str = ""
     signature: Any = None
+    migrated_from: Optional[int] = None    # schema of the file when it was migrated in memory on read
 
     @property
     def writable(self) -> bool:
@@ -247,17 +248,20 @@ class PolicyStore:
                 return self._corrupt(signature, f"newer schema {version} and unreadable as v1: {exc}")
             return Snapshot(DOWNGRADE, data, tuple(problems), f"schema {version} is newer than {SCHEMA_VERSION}; "
                             "read-only and every guild paused until the newer plugin is restored", signature)
+        migrated_from = None
         if version < SCHEMA_VERSION:
             try:
-                raw = migrate.upgrade(raw, version, backup=self._backup)
+                raw = migrate.upgrade(raw, version, backup=lambda _version: None)
             except Exception as exc:
                 return self._corrupt(signature, f"migration from schema {version} failed: {exc}")
+            migrated_from = version
         try:
             data, problems = validate_document(raw)
         except SchemaError as exc:
             return self._corrupt(signature, str(exc))
-        # A migrated document lives in memory; the next update() (under the lock) persists it.
-        return Snapshot(OK, data, tuple(problems), signature=signature)
+        # A migrated document lives in memory; the next update() (under the lock) keeps a copy of the old file
+        # and persists the new one.
+        return Snapshot(OK, data, tuple(problems), signature=signature, migrated_from=migrated_from)
 
     def _backup(self, version: int) -> Path:
         target = self.path.with_name(f"{self.path.name}.bak-{version}-{int(time.time())}")
@@ -295,11 +299,21 @@ class PolicyStore:
             current = self._load(self._signature())
             if not current.writable:
                 raise StoreError(f"policy store is {current.state}: {current.error}")
+            if current.migrated_from is not None:
+                self._backup(current.migrated_from)
             document = copy.deepcopy(current.data)
             changes = mutate(document) or []
             now = utc_now()
             touched: dict[tuple[str, str], int] = {}
             for change in changes:
+                if change.get("bot_level"):
+                    entry = {"at": now, "bot": str(change["bot"]), "guild": "", "by": by, "field": change["field"],
+                             "old_sha256": value_digest(change.get("old")),
+                             "new_sha256": value_digest(change.get("new"))}
+                    if via is not None:
+                        entry["via"] = via
+                    document["audit"].append(entry)
+                    continue
                 key = (str(change["bot"]), str(change["guild"]))
                 expected = change.get("expected_rev")
                 base_rev = current.guild_rev(*key)

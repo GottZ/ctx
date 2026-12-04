@@ -29,11 +29,18 @@ function settingsHref(page) {
   return '/settings?tab=plugins&plugin=' + PLUGIN_ID + (sub ? '&ppage=' + sub : '')
 }
 
+// The gateway's read-only plugin RPC (live directory, member search, user names) when the host offers it; the
+// core asks it only for data the backend could not give, and only through its four read methods.
+function hostRpc() {
+  if (!SDK.host || typeof SDK.host.request !== 'function') return undefined
+  return function (method, params) { return SDK.host.request('plugin.' + PLUGIN_ID + '.' + method, params || {}) }
+}
+
 export default {
   id: PLUGIN_ID,
   name: 'ctx_discord_policy',
   register(ctx) {
-    const ui = createPolicyUI({
+    const deps = {
       React: React,
       kit: hostKit(),
       rest: function (path, opts) { return ctx.rest(path, opts) },
@@ -52,7 +59,10 @@ export default {
         setInterval: function (fn, ms) { return ctx.setInterval(fn, ms) },
         addEventListener: function (target, type, fn, options) { return ctx.addEventListener(target, type, fn, options) }
       }
-    })
+    }
+    const rpc = hostRpc()
+    if (rpc) deps.rpc = rpc
+    const ui = createPolicyUI(deps)
     const page = {
       id: 'settings',
       title: 'ctx_discord_policy',

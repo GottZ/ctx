@@ -5,14 +5,18 @@ import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, test } from 'node:test'
 
-import { routes } from './fixtures.mjs'
-import { React, cleanup, consoleErrors, fakeKit, fakeRest, fakeTimers, h, render, repoRoot, text } from './harness.mjs'
+import { BOT, GUILD, routes } from './fixtures.mjs'
+import {
+  $, React, cleanup, consoleErrors, fakeKit, fakeRest, fakeTimers, focus, h, httpError, render, repoRoot, text, type
+} from './harness.mjs'
 
 afterEach(cleanup)
 
+// Each load gets its own shim module: equal data: URLs would share one module instance (and its SDK) across tests.
+let loads = 0
 function shim(globalKey, names) {
   const source = `const m = globalThis.${globalKey};\nexport default m.default ?? m;\n` +
-    (names.length ? `export const { ${names.join(', ')} } = m;\n` : '')
+    (names.length ? `export const { ${names.join(', ')} } = m;\n` : '') + `// load ${++loads}\n`
   return 'data:text/javascript;base64,' + Buffer.from(source).toString('base64')
 }
 
@@ -32,8 +36,8 @@ async function loadBundle(sdk) {
   return mod.default
 }
 
-function fakeCtx(extra = {}) {
-  const api = fakeRest(routes())
+function fakeCtx(extra = {}, over = {}) {
+  const api = fakeRest(routes(over))
   const timers = fakeTimers()
   const registered = []
   const store = {}
@@ -65,7 +69,7 @@ test('the bundle default-exports the plugin and registers one settings entry wit
   assert.equal(page.title, 'ctx_discord_policy')
   assert.equal(typeof page.render, 'function')
   assert.deepEqual(page.children.map((c) => [c.id, c.title]),
-    [['servers', 'Servers'], ['operators', 'Operators'], ['status', 'Status'], ['activity', 'Activity']])
+    [['servers', 'Servers'], ['operators', 'Operators'], ['activity', 'Activity']])
   assert.ok(page.children.every((c) => typeof c.render === 'function'))
   const view = await render(h(() => page.render()))
   assert.match(text(view.container), /ctx_discord_policy/)
@@ -84,7 +88,7 @@ test('without registerSettingsPage the bundle falls back to ctx.register in the 
   assert.equal(c.area, 'settings.plugins')
   assert.equal(c.title, 'ctx_discord_policy')
   assert.equal(c.data.icon, 'shield')
-  assert.deepEqual(c.data.children.map((x) => x.id), ['servers', 'operators', 'status', 'activity'])
+  assert.deepEqual(c.data.children.map((x) => x.id), ['servers', 'operators', 'activity'])
 })
 
 test('a host without some kit components still renders (plain fallbacks)', async () => {
@@ -92,7 +96,39 @@ test('a host without some kit components still renders (plain fallbacks)', async
   const { ctx, registered } = fakeCtx()
   plugin.register(ctx)
   const view = await render(h(() => registered[0].children[2].render()))
-  assert.match(text(view.container), /Protection status/)
+  assert.match(text(view.container), /Activity/)
+})
+
+// Member search on the Operators page with a backend that cannot ask Discord (503): the head hands the core the
+// gateway's plugin RPC only when the SDK has host.request.
+async function searchOperators(sdk) {
+  const plugin = await loadBundle(sdk)
+  const { ctx, registered, api, timers } = fakeCtx({}, { [`GET /v1/members/${BOT}/${GUILD}`]: httpError(503,
+    { error: { code: 'unavailable', message: 'Discord cannot be asked from here' } }) })
+  plugin.register(ctx)
+  const view = await render(h(() => registered[0].children[1].render()))
+  const input = $(view.container, '#dsp-op-operators')
+  await focus(input)
+  await type(input, 'ali')
+  await timers.advance(300)
+  return { view, api }
+}
+
+test('with SDK.host.request the head passes rpc, which asks plugin.ctx_discord_policy.<method>', async () => {
+  const requests = []
+  const sdk = { ...fakeKit(), host: { request: async (method, params) => {
+    requests.push([method, params])
+    return { results: [{ id: '500000000000000001', name: 'alice', display_name: 'Alice A.', avatar: null }] }
+  } } }
+  const { view } = await searchOperators(sdk)
+  assert.deepEqual(requests, [['plugin.ctx_discord_policy.members.search', { bot: BOT, guild: GUILD, q: 'ali' }]])
+  const list = view.container.querySelector('#dsp-op-operators-listbox')
+  assert.match(text(list), /Alice A\./)
+})
+
+test('without SDK.host.request the head passes no rpc and the page falls back to ID entry', async () => {
+  const { view } = await searchOperators({ ...fakeKit(), host: { navigate() {} } })
+  assert.match(text(view.container), /Member search is not available \(Discord cannot be asked from here\)\. Paste a user ID instead/)
 })
 
 test('no React warnings were logged', () => {

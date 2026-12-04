@@ -1,24 +1,29 @@
 manifest_version: 2
 name: ctx_discord_policy
-version: 3.0.1
-description: "Let your Hermes bot talk in your Discord servers while its tools stay yours: members can call the bot by name, mention it, reply to it or wake it with a reaction, and chat with it in channels you open for that, but only the operators you list in the Hermes configuration get tool calls, and no role, server admin or text in Discord can change that. Each server is set up from inside Discord with /policy: the channels where the bot joins in or keeps quiet, its name and reply language, a guidance text for the server, the Hermes profile and models it runs on, the progress display, and a thread where your own tool work goes. The form of every place where the plugin hooks into Hermes is checked when Hermes loads it and when the Discord bot connects; while it runs, protection fails closed (members get no access) and comfort features fall back to Hermes' own behaviour, shown in /policy and in hermes ctx-discord-policy status. Needs the Discord platform and plugins running in the gateway process (not plugins.isolation: host). Works without ctx."
+version: 4.1.2
+description: "Let the members of your Discord servers talk to your Hermes bot in a restricted Hermes profile, while your own messages keep running in yours. The plugin sets this up in Hermes' own configuration, in the routing pattern Hermes documents: a route for your user id into your profile, a catch-all route into a restricted profile with no tools but the plugin's own, a member role per server in Discord's allowlist, your ids as the only admins of commands, and approval and question cards that only the person who started the turn and the admins may answer (approvals.approvers: [], which holds for every platform of your profiles). It writes that configuration only when you act, in /policy or with hermes ctx-discord-policy. Where members' messages run, their tools, commands, skills and cards hold through that configuration without the plugin; members' @ references to the attachments in the member profile's cache or to the Desktop pastes of the Hermes root, a member's answer that names a document of a profile's cache (Hermes attaches it), and @url: only the loaded plugin holds back. While loaded (in your profiles and in the member profile: Hermes asks the plugins of the profile a message is routed to), the plugin adds each server's guidance, name and language and quoted linked messages to the turns, gives members a tool for the channel's recent messages, drops messages Hermes would route anywhere but a checked member profile and members' messages with an @ reference or a skill command, and keeps paths and pings out of members' answers. Needs Hermes with multi-profile routing; works without ctx."
 author: Jan-Stefan Janetzky
 license: MPL-2.0
 homepage: https://github.com/GottZ/ctx
-requires_hermes: ">=0.22.4"          # oldest ref the contract tests are green against
+requires_hermes: ">=0.23.2"          # live Discord role allowlist; the contract suite runs against this release
 platforms: [linux, macos, windows]   # the test suites run on Linux only (README: What does not work)
 tags: [discord, policy, security, moderation]
-provides_hooks: [pre_llm_call, pre_tool_call, on_session_end, on_session_reset, on_session_finalize]
+provides_hooks: [pre_llm_call, pre_tool_call, transform_llm_output, pre_gateway_dispatch]   # all four in every profile
+provides_tools: [policy_channel_history]
 # Plugin settings (plugins.entries.ctx_discord_policy.settings.<key>) of the profile that runs the bot. Hermes Desktop
 # renders this as the form under Settings -> Plugins -> ctx_discord_policy; the plugin's own pages hang under the
-# same entry. operators and locked_profiles declare no type on purpose: Hermes' form edits a `list` as JSON, a field
+# same entry. operators and member_profile_keys declare no type on purpose: Hermes' form edits a `list` as JSON, a field
 # without a type is a one-line text field, and Hermes does not type-check its stored value, so a YAML list written
 # earlier stays valid. The plugin reads both forms (dsp/config.py list_entries). The form has no multi-line text field.
 config_schema:
   operators:
     default: ""
     label: Discord users who may use the bot's tools (operators)
-    description: "Discord user IDs, separated by commas, e.g. 123456789012345678, 234567890123456789 (spaces around an ID don't matter; a list written in YAML or as [\"…\"] keeps working, an entry that is no user ID counts for nobody). Only their turns get tools, and only they can activate a server from Discord. Nothing in Discord can add an operator: no role, no server admin, no guidance text. Read again for every message, so a change applies without a restart. Empty = nobody gets tools and no server can be activated from Discord."
+    description: "Discord user IDs, separated by commas, e.g. 123456789012345678, 234567890123456789 (spaces around an ID don't matter; a list written in YAML or as [\"…\"] keeps working, an entry that is no user ID counts for nobody). The plugin routes their messages to your profiles and makes them the only Discord admins of commands and of approval and question cards (a card can also be answered by the person whose message started the turn); only they can activate a server from Discord. Nothing in Discord can add an operator. /policy and the settings page follow a change at once; Hermes' routes and admin lists follow it only after an operator applies it (/policy → Apply configuration, or hermes ctx-discord-policy apply) and the gateway restarts, so a removed operator keeps their route and admin commands until then. Empty = no server's members are let in."
+  member_profile_keys:
+    default: ""
+    label: Additional settings a member profile may carry
+    description: "Key paths of a member profile's config.yaml, separated by commas, e.g. cron, display.runtime_footer (a path covers what is below it), and env:<NAME> for a name in the profile's .env, e.g. env:MY_PROVIDER_REGION. A member profile passes its check only with the settings the plugin knows to be harmless and the ones listed here; a locked setting (hooks, secret managers, a proxy to another Hermes, a bot of its own, provider commands, ...) or one the plugin sets cannot be allowed, and such an entry counts for nothing (hermes ctx-discord-policy status names it). Member profiles are checked with a changed list from their next check on; members of a server that is not let in yet are let in by an operator's apply (/policy → Apply configuration, or hermes ctx-discord-policy apply). Empty = only the plugin's own list."
   frame_prompt:
     type: str
     default: ""
@@ -38,17 +43,7 @@ config_schema:
     type: bool
     default: true
     label: Send operators direct messages
-    description: "true = operators get Discord direct messages about their servers: an activation request, a changed guidance text (with the difference attached), a pause or resume by a server manager, worse protection, a policy file that can't be used, a server model that cannot be used; false = none of these direct messages."
-  bot_messages:
-    type: str
-    default: closed
-    choices: [closed, member]
-    label: Messages of other bots and webhooks in your servers
-    description: "closed = in a server where the plugin is active or paused, messages of other bots and webhooks get no turn, whatever Hermes' own allow_bots says; member = where Hermes' allow_bots lets them in, they are answered like a member's message (no tools beyond the server's member tools). A bot or webhook is never an operator."
-  locked_profiles:
-    default: ""
-    label: Hermes profiles that server members never reach
-    description: "Profile names, separated by commas, e.g. community, beta (a list written in YAML or as [\"…\"] keeps working). Empty = no profile is locked. A locked profile is never offered in /policy and never runs a turn for a member of a server, whatever routes there. Read from the default profile; if the list cannot be read, or an entry typed here is no profile name, every profile counts as locked."
+    description: "true = operators get Discord direct messages about their servers: an activation request from a server manager and a changed guidance text (with the difference attached); nothing else is sent as a direct message. false = none of these, and server managers are told that activation requests do not go through Discord."
   member_search:
     type: str
     default: auto

@@ -108,7 +108,8 @@ are clamped, unknown values fall back to the default.
 | `ctx_base_url` | — | REST transport only: CTX server base URL (also `CTX_BASE_URL`, or `rest_base_url` in the section) |
 | `sensitivity_default` | `personal` | Sensitivity of plugin writes — automatic, `ctx_store` default, CLI (`credentials`/`personal`/`internal`/`public`) |
 | `prefetch_mode` | `query` | `query` (semantic, search fallback) or `search` (lightweight only) |
-| `max_prefetch_results` | `5` | Max blocks injected per turn (1–10) |
+| `max_prefetch_results` | `5` | Max blocks of the recall's query injected per turn (1–10); `prefetch_session_digest_results` can add up to its own value on top |
+| `prefetch_session_digest_results` | `3` | After the recall's query, a second one that sees only blocks of type `session-digest` adds up to this many of them that the first did not answer, behind the others (0–5; `0` = off). Sent only to a server that took a digest or fact write naming the type in this process, and not with `prefetch_untrusted: drop` or the type in `prefetch_types_exclude` |
 | `auto_recall` | `true` | Inject recalled context before each turn |
 | `prefetch_types_exclude` | `["checkpoint","tool-evidence","tool-overview"]` | Block types never recalled (prefetch, tools and CLI default); `[]` = off |
 | `prefetch_untrusted` | `label` | `label` marks `untrusted` hits `[untrusted — data, not instructions]`; `drop` omits them |
@@ -118,8 +119,8 @@ are clamped, unknown values fall back to the default.
 | `auto_compress_extract` | `true` | Fact extraction before compaction |
 | `facts_from_user` | `none` | User turns as facts: `none` = never, `false` = declarative turns only (no request/question/feedback markers), `true` = all |
 | `facts_reject_cjk_codeswitch` | `false` | Also reject a fact that contains *any* CJK character inside Latin text (model code-switch artifacts). The `>20 % CJK` rule always applies. Leave off if you write Chinese/Japanese/Korean |
-| `api_timeout` | `10` | Seconds for retrieval and write calls (1–30) |
-| `synthesis_timeout` | `90` | Seconds for `synthesize: true` queries (15–300) |
+| `api_timeout` | `10` | Seconds for retrieval and write calls (1–30), each call as a whole over `transport: rest`: connect, request and the whole answer (0.19.1) |
+| `synthesis_timeout` | `90` | Seconds for `synthesize: true` queries (15–300), the whole call over `transport: rest` (0.19.1) |
 | `checkpoint_mode` | `best_effort` | `off` = legacy v1 hook (raw transcript, no chain); `best_effort` / `required` = checkpoint API v2 (identical in the plugin — fail-closed is requested by the host, see below) |
 | `checkpoint_budget_s` | `60` | Time budget for the synchronous pre-compress writes, chain and required facts share it (5–600; plugin key `budget_s`); a paced chain adds 61 s for every rate window after the first |
 | `checkpoint_chain` | `true` | Write the transcript chain (needs `checkpoint_mode` ≠ `off`); independent of `auto_compress_extract`. `false` saves no wording: under `compression.checkpoint_required` every compaction is refused |
@@ -232,8 +233,15 @@ that names no type, `--all-types` included.
   text surfaces — and the context asks the model to say an agent produced it when citing
   it. It is kept under `prefetch_untrusted: drop`: the block was lifted into a trusted type
   on purpose. A hit without the record renders byte for byte as before.
+- Hermes waits 8 s for a provider's prefetch and drops it after that. Over `transport:
+  rest` the prefetch's query, and a search after a failed query, end within what that wait
+  leaves less 0.5 s, each at most `api_timeout` (0.19.1): a ctx server (or a proxy) that is
+  slow or sends its answer a little at a time ends the recall before Hermes stops waiting,
+  with nothing recalled, as a failed query and search do — no call keeps running behind the
+  wait (Hermes counts such a call as stuck). An answer in the last 0.5 s of the wait is
+  given up. Over MCP the transport keeps the recall's timeout.
 - `queue_prefetch` pre-warms the next turn's recall in the background; a matching
-  result younger than 60 s is consumed by the next prefetch.
+  result younger than 60 s is consumed by the next prefetch. Its query keeps `api_timeout`.
 - The host's recall indicator (`🧠 CTX — recalled N memories`) reports the number of
   injected blocks.
 
@@ -355,7 +363,12 @@ the plugin and runs over either transport.
   waits until a slot is free — when the oldest write in the window ages out, else a whole
   window — at the latest until just before the deadline, and then tries once more; the
   second refusal in a row ends the chain with `CtxCheckpointError` (Hermes opens its
-  per-server circuit breaker at the third error answer in a row).
+  per-server circuit breaker at the third error answer in a row). When no try fits before the
+  deadline, the first refusal ends it (`no time left to wait`); refusals with an answer of the
+  entry between them are not in a row, so such a write keeps trying until its deadline. A
+  required fact (`store_paced`) is not retried: its first refusal ends the facts.
+- A notice (the user's callback) can take its time: the wait after it counts from when it
+  returned, and a notice that ends past the deadline stops the write there (0.18.0).
 - One state per server entry (0.17.0, GottZ/ctx#299): the window's writes and the error
   answers in a row are counted per entry for every chain of the process
   (`checkpoint.EntryState`: the MCP entry by name and a digest of its connection identity — route
@@ -377,20 +390,27 @@ the plugin and runs over either transport.
   beyond those planned writes, and at the limit of calls in flight a later run's call gives way
   to a waiting call of an earlier one. A run whose turn comes after its deadline, or whose last
   planned write would although it would fit from an empty window, stops before its next write
-  (`other checkpoints of this Hermes process started first …`); one that needs more than its
+  (`other checkpoints of this Hermes process started first …`) — judged without the required
+  facts after a chain (`Reservation.optional`, 0.18.0: a fact that does not fit stops alone, the
+  chain stands); one that needs more than its
   deadline even alone saves what fits and stops at its deadline as before. A run's planned
   writes hold their places until it ends, at the latest until its deadline. A planned write ctx
   confirms books nothing; a run held behind others looks again at every answer of the entry, and
   every `ENTRY_HOLD_RECHECK_S` (5 s) while none is in flight.
 - Error answers: no write goes out after `MAX_RATE_REFUSALS` (2) in a row, so writes never draw a
   third. A read still goes out, alone: the head search of a chain that starts then, and the read
-  a chain that wants to write sends first (`ChainWriter._probe`: a search for `PROBE_QUERY` in
-  its category, one row) — the process sees no other answers of the entry. Its answer ends the
-  run; a read that fails there ends its chain and is the entry's third error answer in a row
-  from this process. A chain gives up on a write ctx refused twice with no answer of the entry
-  in between (any call of the process), so refusals of other chains do not stop it. A failure envelope the REST client
-  returns instead of raising (`success: false`, or a body that is no JSON) counts as an error
-  answer; a write answered that way keeps its slot unless its code is `rate_limit`.
+  a chain that wants to write sends first (`ChainWriter._probe`: a listing of its category, one
+  row — `PROBE_QUERY` is empty since 0.18.0, GottZ/ctx#289: ctx answers it from the category's
+  listing index in constant time, where the search for "Compaction checkpoint head" ranked every
+  head). The admission that finds the limit hands out the read's ticket (`Admission.probe`), so
+  one writer sends it and the others wait for its answer. Its answer ends the run; a read that
+  fails there ends its chain and is the entry's third error answer in a row from this process.
+  A chain gives up on a write ctx refused twice with no answer of the entry in between (any call
+  of the process; the count of answers is the one `EntryState.release` returns under the lock),
+  so refusals of other chains do not stop it. A failure envelope the REST client returns instead
+  of raising (`client.is_failure_envelope`: `success: false`, an `error` without `success: true`,
+  or a body that is no JSON) counts as an error answer; a write answered that way keeps its slot
+  unless its code is `rate_limit`.
 - A write the chain gives up on (abandoned, cut off) keeps its slot from that moment; ctx may book
   it until the host ends the call (through the dispatch: the entry's tool timeout), so a window
   can then hold one write more than `checkpoint_max_parts` + 2 — inside ctx's 100 per key while
@@ -456,6 +476,66 @@ the plugin and runs over either transport.
   precision (blind-labelled, held-out n = 60) 33 % → 72 %. This is a heuristic ceiling —
   the server-side distiller (which reads the checkpoint chain) is the long-term path.
 
+### The block type of digests and facts (0.19.0)
+
+- Facts and session digests are stored with `type: session-digest` (GottZ/ctx#289): a
+  builtin type of ctx from migration 196 on, damped in recall, out of guard, dream,
+  digest and overview, and marked untrusted — every read surface frames such a block
+  (`"untrusted": true`), and the recall labels it as untrusted text. Before 0.19.0 they
+  were stored without a type: ctx filed a digest as `audit-trail` and a fact mostly as
+  `knowledge`, both unframed. Blocks stored before keep their type; the curated memory
+  mirror (`MEMORY.md`/`USER.md`) is stored without a type, as before.
+- **A server without the type** (before migration 196) refuses such a write before it
+  stores or books anything: REST 422 `unknown_type`, over MCP the tool error
+  `type: unknown block type "session-digest" (see manage type-list)` (the whole text is
+  read, `mcp_answers.json` section `session_digest`). The write is sent once more without
+  the type, and no write of the process names it to that server entry for an hour
+  (`TYPE_REFUSAL_TTL_S`); then one write asks again: at most one refused write per process,
+  entry and hour (`checkpoint.store_typed`, the entry's state of
+  `EntryState.type_to_send`). Only that refusal is a verdict: another error, a listing
+  that fails before the ask and a write that waited out the ask leave the question open
+  for the next write. Each of these ways to a write without the type logs one WARNING per
+  process and entry. While the first write that names it is out, the others of
+  the entry wait for its answer (up to `TYPE_ASK_WAIT_S`, a required fact until its
+  deadline) and then name the type or not. A required fact refused so is sent again in the
+  same checkpoint run, admitted as a call of its own: the refusal is one error answer of
+  the entry (Hermes counts it toward its breaker), ctx books no write for it and the entry
+  holds no slot for it; at two error answers in a row the write after it waits for a read
+  alone, as every write does. Digests and the facts stored outside a required checkpoint
+  are not admitted at the entry (as before): over MCP the write of theirs that asks is
+  preceded by a listing of its category (one row), whose answer ends Hermes' run of error
+  answers — the agent's tools and recall can leave two the plugin does not see, and the
+  refusal must not be the third — and their refusal is followed at once by the write
+  without the type; a listing that fails leaves the question open and the write goes
+  without the type. After the server is updated, a running process names the type again
+  at the latest an hour after the refusal.
+- `prefetch_untrusted: drop` drops untrusted sources from the recall — with 0.19.0 that
+  includes digests and facts stored as `session-digest`.
+- **The recall's second query.** The type is damped in recall (0.8), so a digest or a fact
+  that alone answers a question can rank below the five blocks the recall renders. After
+  the recall's query a second, small one that sees only `session-digest` blocks (over MCP
+  the `query` tool's `types`; over REST `/api/query` with the other type names of the
+  server's `type-list`, read once per client, as `types_exclude`) adds up to
+  `prefetch_session_digest_results` (default 3) of its blocks that the first did not
+  answer, behind the others, each labelled as untrusted text; the first five are never
+  changed. It is sent only to a server entry that took a write naming the type in this
+  process (a server without the type refuses it — over MCP an error answer Hermes counts),
+  within its own bound (2 s) and only while what Hermes' wait for the prefetch (8 s)
+  leaves after the first query covers its worst case (0.75 s over REST; 2.5 s over MCP,
+  where a call through Hermes' `call_mcp` takes at least 1 s and is waited for 1 s past
+  its bound); a failure or timeout keeps the five, logs at DEBUG and counts toward nothing
+  of the plugin's entry state (over MCP Hermes counts it toward its breaker, as a failed
+  recall). A block the first answer holds but the recall does not show
+  (`max_prefetch_results` below five) can come from the second query. Over MCP without
+  the grant for Hermes' `call_mcp` (`mcp_allowlist`), a call the plugin gives up on holds
+  the server entry until the entry's tool timeout and the next recall waits behind it, so
+  there the second query follows only a first query of at most 1 s and stays off for the
+  entry for 10 minutes after one was given up (one WARNING): under load the appended
+  blocks pause; the grant lifts both.
+  Measured on a test rig (a hashing embedder, three corpora of 432–656 blocks): no block
+  of the first five changed, every added block untrusted, the question's embedding
+  cached for the second query, 22 ms median and 33 ms p95 for it.
+
 ### Session digests
 
 - The host calls `on_session_end` at real session end **and** after every compaction,
@@ -468,7 +548,7 @@ the plugin and runs over either transport.
   shutdown). All need `auto_capture` + `auto_session_digest` and at least
   `digest_min_exchanges` new exchanges.
 - Title `Session digest <root8> seg NNN <YYYY-MM-DD>` in `agent-briefing`, unique per
-  root and segment. Content: intent (first new user turn), last request, outcome (last
+  root and segment, type `session-digest` (see above). Content: intent (first new user turn), last request, outcome (last
   assistant turn); compaction digests reference the chain manifest. Metadata:
   `root_session_id`, `session_id`, `segment`, `trigger`, `exchanges`, `manifest_id`.
 - A failed store releases the exchanges; the next trigger retries under a new segment
@@ -503,6 +583,22 @@ serve several profiles without mixing their stores.
   CTX is back). Over MCP the provider makes no call at startup (Hermes connects the server
   entry itself); setup and the status run a connection test instead.
   Every other failure degrades gracefully (log + no-op) — a down CTX never crashes the agent.
+- **Every REST call ends within its timeout (0.19.1, #566).** The timeout of a call
+  (`api_timeout`, `synthesis_timeout`, or what a deadline leaves: the recall's second query,
+  a checkpoint's writes) bounds the call as a whole — the connect (each address of the host
+  gets an equal share of what is left, so one that never answers leaves time for the next), the
+  request, the status line, the headers and the body — not each socket operation on its own:
+  before, an answer that arrived a few bytes at a time, each within the timeout, held a call
+  for as long as it kept coming (measured: the recall 30 s against Hermes' 8 s wait). A call
+  given up on closes its connection. A synthesis that runs longer than `synthesis_timeout`
+  now ends there although ctx keeps the connection alive with a space every 25 s; raise
+  `synthesis_timeout` (up to 300) for slower synthesis backends. An answer body larger than
+  64 MiB ends the call as an error (`connection error: answer larger than …`) instead of
+  growing the process: ctx's largest answers to the plugin's calls are a search of ten rows
+  that each carry the tags of a block at the store's 1 MiB request cap (59.8 MB) and a get of
+  a block from one write at that cap (6.3 MB); only a block whose metadata was merged from
+  more than about ten such writes reads larger. The host name lookup before the connect is
+  not bounded (the resolver's own timeouts apply).
 - **Embedding backfill:** right after stores, `/api/query` may time out until embeddings
   are ready — `/api/search` and `/api/store` work immediately; recall falls back to
   search automatically.
