@@ -742,13 +742,25 @@ def _auto_enabled(home: Path, monkeypatch, entries, *, kind: str = "platform", h
 
 
 def _catalog_default_platforms():
-    """The catalog's entries for the platforms Hermes 0.24.0 makes defaults (in the tested Hermes' own catalog)."""
+    """The catalog's entries for the platforms Hermes 0.24.0 makes defaults (in the tested Hermes' own catalog), or
+    None on a Hermes whose catalog has none, once it is asserted that no default platform plugin can reach a member
+    profile there: Hermes still ships QQ Bot and Weixin in its core (``plugins/platforms/<name>`` is a package, the
+    test of ``hermes_cli/default_plugins.py:_core_still_ships``; a bundled adapter, which the check allows like every
+    other one), and none of the defaults it installs into a profile is one of them. A Hermes that has the plugins
+    fails here if its catalog does not name them."""
+    from hermes_cli import default_plugins
     from hermes_cli.plugin_catalog import load_catalog
+    from hermes_cli.plugins import get_bundled_plugins_dir
 
     found = [e for e in load_catalog() if e.name in DEFAULT_PLATFORMS and e.category == "platform"]
-    if not found:
-        pytest.skip("this Hermes' catalog has no default platform plugin (it still bundles QQ Bot and Weixin)")
-    return found
+    if found:
+        return found
+    core = get_bundled_plugins_dir() / "platforms"
+    assert all((core / name / "__init__.py").is_file() for name in DEFAULT_PLATFORMS), \
+        f"the catalog names no default platform plugin, and Hermes' core does not ship {sorted(DEFAULT_PLATFORMS)}"
+    installed = {str(getattr(e, "name", e)) for e in default_plugins.default_entries()}
+    assert not installed & set(DEFAULT_PLATFORMS), installed
+    return None
 
 
 @pytest.mark.parametrize("xai", [False, True], ids=["plain", "xai_credentials"])
@@ -842,6 +854,9 @@ def test_hermes_default_platform_plugins_in_a_member_profile_pass_and_their_cred
     longer files them under messaging: the names come from the installed manifest)."""
     _test_home(tmp_path, monkeypatch)
     root = _root(tmp_path, monkeypatch, OPERATOR_CONFIG)
+    entries = _catalog_default_platforms()
+    if entries is None:
+        return            # this Hermes ships both platforms in its core (asserted): no default plugin to admit
     _provision("fresh")
     home = root / "profiles" / "fresh"
     from dsp import hermes_api
@@ -852,7 +867,7 @@ def test_hermes_default_platform_plugins_in_a_member_profile_pass_and_their_cred
     from dsp.managed.liveness import GatewayStart
 
     try:
-        result = _auto_enabled(home, monkeypatch, _catalog_default_platforms())
+        result = _auto_enabled(home, monkeypatch, entries)
         prepared = restricted.check("fresh", root, prepared=True)
         desired = Desired(operators=(OP,), general_profile="fresh", caps=Capabilities(),
                           servers=(Server(GUILD, "active", "fresh", member_roles=(GUILD,)),))
@@ -889,6 +904,9 @@ def test_red_a_plugin_hermes_did_not_install_as_a_quiet_default_platform_stays_a
     plugin in plugins.enabled and in the plugins folder."""
     _test_home(tmp_path, monkeypatch)
     root = _root(tmp_path, monkeypatch, OPERATOR_CONFIG)
+    entries = _catalog_default_platforms()
+    if entries is None:
+        return            # this Hermes ships both platforms in its core (asserted): no default plugin to imitate
     _provision("fresh")
     home = root / "profiles" / "fresh"
     from dsp.managed import restricted
@@ -896,7 +914,7 @@ def test_red_a_plugin_hermes_did_not_install_as_a_quiet_default_platform_stays_a
     kw = {"not_recorded": dict(record=False), "not_a_platform": dict(kind="standalone"),
           "declares_a_hook": dict(hooks="[pre_llm_call]")}[twin]
     try:
-        _auto_enabled(home, monkeypatch, _catalog_default_platforms(), **kw)
+        _auto_enabled(home, monkeypatch, entries, **kw)
         result = restricted.check("fresh", root, prepared=True)
     finally:
         _forget_plugin_modules()
