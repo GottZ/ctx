@@ -619,10 +619,11 @@ loaded plugin holds those references back ("Without the plugin").
   the keys that win over what the plugin writes: `DISCORD_ALLOWED_ROLES`, `DISCORD_HISTORY_BACKFILL`,
   `GATEWAY_MULTIPLEX_PROFILES`, `DISCORD_ALLOWED_USERS`, `DISCORD_ALLOW_ALL_USERS`, `GATEWAY_ALLOW_ALL_USERS`,
   `DISCORD_IGNORED_CHANNELS`, `DISCORD_FREE_RESPONSE_CHANNELS`, `DISCORD_ALLOW_BOTS`); the same keys from the
-  environment of the running gateway process (`psutil`); the gateway's own record `gateway_state.json`
-  (`gateway.status`); the `config.yaml` of member and operators' profiles; the names a member profile's `.env`
-  sets (Hermes' `agent.secret_scope.load_env_file`; the values stay in memory, only names are shown), the same
-  of the administrator's managed `.env`, the member profile's configuration as Hermes loads it (the managed
+  environment of the running gateway process (`psutil` returns all of it; the plugin keeps these keys only); the
+  gateway's own record `gateway_state.json` (`gateway.status`); the `config.yaml` of member and operators' profiles;
+  the names a member profile's `.env` sets (Hermes' `agent.secret_scope.load_env_file`, the only reader that opens
+  the file: the plugin itself looks at its type, size and access only; the values stay in memory, only names are
+  shown), the same of the administrator's managed `.env`, the member profile's configuration as Hermes loads it (the managed
   overlay, `${VAR}` expanded; values stay in memory, only paths are shown), its `cron/jobs.json`, its
   `gateway.json`, the entries of its `hooks/`, `plugins/` and `skill-bundles/` folders (bundle names) and of its
   working directory, and its skills (Hermes' skill finder); the toolsets Hermes knows (below); Hermes' own

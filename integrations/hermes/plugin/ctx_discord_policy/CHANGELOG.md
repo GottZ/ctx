@@ -37,6 +37,11 @@ README says what holds on the paths no Discord message takes (GitHub issue #591)
   compatibility table says so.
 - The README's "Safety in short" says what holds for sessions no Discord message starts (the API server, cron jobs,
   local CLI, TUI and Desktop sessions): the plugin's hooks act on Discord turns only, so there Hermes' own rules apply.
+- **A profile's `.env` is read by Hermes' reader only** (`agent.secret_scope.load_env_file`), as the catalog's rule
+  for credential stores asks. The plugin looks at the file's type, size and access, never at its content, and has
+  no reader of its own any more: where Hermes' reader cannot be imported, a member profile's `.env` counts as
+  unreadable and the profile fails its check, as for any file of its home the check cannot read. An unused helper
+  that read the file directly (`dotenv_has_value`) is gone.
 
 ### Upgrading from 4.1.1
 

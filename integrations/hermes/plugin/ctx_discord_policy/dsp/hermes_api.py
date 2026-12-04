@@ -652,40 +652,33 @@ def tag_safe_display_name(name: Any) -> Optional[str]:
 
 def dotenv_values(home: os.PathLike | str) -> Optional[dict[str, str]]:
     """The names ``<home>/.env`` assigns, with their values, as Hermes reads the file into the profile's secret
-    scope (``agent.secret_scope.load_env_file``, on the published plugin API; a plain ``NAME=value`` reading
-    without Hermes). ``{}`` without the file; None when it exists but cannot be read (:func:`read_small`: no regular
-    file, or larger than the plugin reads). Values stay in memory: callers show names only."""
+    scope (``agent.secret_scope.load_env_file``, on the published plugin API). Only Hermes' reader opens the file;
+    the plugin looks at nothing but its type, size and access (``os.stat``, ``os.access``). ``{}`` without the file;
+    None when it exists but cannot be read: no regular file (a folder, a FIFO), larger than
+    :data:`SMALL_FILE_LIMIT`, not readable by this process, or Hermes' reader missing or failing (a check then
+    fails, as for any file of the home it cannot read). Values stay in memory: callers show names only."""
     path = Path(home) / ".env"
     try:
-        raw = read_small(path)
+        info = os.stat(path)               # a symbolic link to a file is followed, as Hermes' reader does
     except (FileNotFoundError, NotADirectoryError):
         return {}
-    except (OSError, ValueError):         # no regular file, unreadable, or larger than the plugin reads
+    except OSError:                        # a folder above it this process may not search
         return None
+    if not stat.S_ISREG(info.st_mode) or info.st_size > SMALL_FILE_LIMIT or not os.access(path, os.R_OK):
+        return None                        # Hermes' reader answers {} for a file it cannot open: not "nothing set"
     try:
         from agent.secret_scope import load_env_file
     except ImportError:
-        load_env_file = None
-    if load_env_file is not None:
-        try:
-            return {str(k): str(v) for k, v in (load_env_file(path) or {}).items()}
-        except Exception:
-            return None
-    out: dict[str, str] = {}
-    for line in raw.decode("utf-8", errors="replace").splitlines():
-        text = line.strip()
-        if not text or text.startswith("#"):
-            continue
-        if text.startswith("export "):
-            text = text[len("export "):].lstrip()
-        name, sep, value = text.partition("=")
-        if sep and name.strip():
-            out[name.strip()] = value.strip().strip("\"'")
-    return out
+        return None
+    try:
+        return {str(k): str(v) for k, v in (load_env_file(path) or {}).items()}
+    except Exception:
+        return None
 
 
 # The most a check reads of one small file of a profile's home (the working directory's HEAD, gateway.json,
-# cron/jobs.json, .env, a platform plugin's manifest, a skill bundle): a larger one counts as unreadable.
+# cron/jobs.json, a platform plugin's manifest, a skill bundle), and the largest .env it lets Hermes' reader read: a
+# larger one counts as unreadable.
 SMALL_FILE_LIMIT = 1 << 20
 
 
@@ -730,23 +723,6 @@ def env_classification() -> tuple[dict[str, str], dict[str, str]]:
         return categories, terminal
     except Exception:
         return {}, {}
-
-
-def dotenv_has_value(home: os.PathLike | str, key: str) -> bool:
-    """Whether ``<home>/.env`` assigns ``key`` a non-empty value (only emptiness is looked at)."""
-    path = Path(home) / ".env"
-    try:
-        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
-    except OSError:
-        return False
-    for line in lines:
-        text = line.strip()
-        if text.startswith("export "):
-            text = text[len("export "):].lstrip()
-        name, sep, value = text.partition("=")
-        if sep and name.strip() == key and value.strip().strip("\"'"):
-            return True
-    return False
 
 
 # ── read-only capability probe (not on the published API, see the module) ──────────────────────────
