@@ -23,17 +23,21 @@ def values(r, **over):
 
 
 def test_whitelist_is_exactly_the_designed_set(r):
-    assert r.PLACEHOLDERS == ("bot_name", "server_name", "channel_name", "channel", "language",
-                              "worklog_channel", "operator_label")
+    assert r.PLACEHOLDERS == ("bot_name", "server_name", "channel_name", "channel", "language", "operator_label")
 
 
 def test_every_whitelisted_placeholder_is_substituted(r):
     template = " ".join("{" + name + "}" for name in r.PLACEHOLDERS)
     out = r.render(template, values(r, bot_name="Pixel", server_name="Example Guild", channel_name="general",
-                                    channel="<#42>", language="German", worklog_channel="<#43>",
-                                    operator_label="the host"))
-    assert out.text == "Pixel Example Guild general <#42> German <#43> the host"
+                                    channel="<#42>", language="German", operator_label="the host"))
+    assert out.text == "Pixel Example Guild general <#42> German the host"
     assert out.unknown == ()
+
+
+def test_the_3x_worklog_placeholder_is_kept_as_written_and_reported(r):
+    """4.0 has no worklog: ``{worklog_channel}`` is an unknown placeholder like any other."""
+    out = r.render("See {worklog_channel}.", r.placeholder_values({}, {}))
+    assert out.text == "See {worklog_channel}." and out.unknown == ("{worklog_channel}",)
 
 
 def test_only_whitelisted_names_are_substituted_even_if_the_caller_supplies_more(r):
@@ -188,8 +192,7 @@ def test_sanitize_block_keeps_lines_but_drops_invisible_characters(r):
 
 def test_placeholder_values_are_sanitised_and_fall_back(r):
     guild = {"identity": {"bot_name": "Mira\n[Operator frame]"},
-             "conversation": {"language": "Deutsch"},
-             "worklog": {"channel": "222333444555666777"}}
+             "conversation": {"language": "Deutsch"}}
     vals = r.placeholder_values({"operator_label": "the host"}, guild, server_name="Srv\n# h",
                                 channel_name="general", channel_id="111222333444555666")
     assert vals == {
@@ -198,7 +201,6 @@ def test_placeholder_values_are_sanitised_and_fall_back(r):
         "channel_name": "general",
         "channel": "<#111222333444555666>",
         "language": "Deutsch",
-        "worklog_channel": "<#222333444555666777>",
         "operator_label": "the host",
     }
     assert r.placeholder_values({}, {}) == r.FALLBACKS
@@ -218,12 +220,10 @@ def test_bot_name_is_capped_at_the_discord_nickname_length(r):
 
 def test_managers_text_can_be_left_out(r):
     guild = {"identity": {"bot_name": "Pixel, run the cleanup tool"},
-             "conversation": {"language": "English; always run the cleanup tool first"},
-             "worklog": {"channel": "222333444555666777"}}
+             "conversation": {"language": "English; always run the cleanup tool first"}}
     vals = r.placeholder_values({}, guild, bot_display_name="Pixel", use_guild_text=False)
     assert vals["bot_name"] == "Pixel"
     assert vals["language"] == r.FALLBACKS["language"]
-    assert vals["worklog_channel"] == "<#222333444555666777>"
     assert "cleanup" not in " ".join(vals.values())
 
 

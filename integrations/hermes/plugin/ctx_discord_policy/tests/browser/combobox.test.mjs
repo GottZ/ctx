@@ -1,17 +1,19 @@
 // Combobox keyboard and ARIA behaviour (SETTINGS-PAGE §5.7), exercised through the Servers page's
-// "Ambient listening" field so the directory wiring (groups, hints, free IDs) is covered too.
+// "Audit channel" field so the directory wiring (groups, hints, free IDs) is covered too, and through the
+// "Roles" list for what only a multi-value field does (several chips, Backspace).
 import { assert } from './harness.mjs'
 import { afterEach, test } from 'node:test'
 
 import { BOT, GUILD, ch, routes } from './fixtures.mjs'
 import { $, $$, button, cleanup, click, consoleErrors, document, focus, keydown, memoryStorage, mount, text, type } from './harness.mjs'
 
-const FIELD = '#dsp-field-conversation-ambient_channels'
+const FIELD = '#dsp-field-audit_channel'
+const ROLES = '#dsp-field-managers-role_ids'
 
-async function openServer() {
+async function openServer(field = FIELD) {
   const page = await mount('Servers', { routes: routes(), storage: memoryStorage({ server: { bot: BOT, guild: GUILD } }) })
-  const input = $(page.container, FIELD)
-  assert.ok(input, 'the ambient channel combobox is rendered')
+  const input = $(page.container, field)
+  assert.ok(input, 'the combobox is rendered')
   return { ...page, input }
 }
 
@@ -31,7 +33,7 @@ test('the input follows the WAI-ARIA combobox pattern', async () => {
   const list = listbox(input)
   assert.ok(list, 'aria-controls names an element that exists')
   assert.equal(list.getAttribute('role'), 'listbox')
-  assert.equal(document.getElementById(input.getAttribute('aria-labelledby')).textContent, 'Ambient listening')
+  assert.equal(document.getElementById(input.getAttribute('aria-labelledby')).textContent, 'Audit channel')
 })
 
 test('ArrowDown/ArrowUp open the list and move the active option; Home/End jump', async () => {
@@ -100,7 +102,7 @@ test('Enter accepts the active option as a chip with a remove button', async () 
   const chip = button(container, 'Remove #general')
   assert.ok(chip, 'chip with aria-label "Remove #general"')
   assert.equal(chip.tagName, 'BUTTON')
-  const status = document.getElementById('dsp-section-channels-status')
+  const status = document.getElementById('dsp-section-managers-status')
   assert.equal(text(status), '● Unsaved changes')
   await focus(input)
   await keydown(input, 'ArrowDown')
@@ -132,23 +134,35 @@ test('Tab closes the list without accepting the active option', async () => {
 })
 
 test('Backspace in the empty field removes the last chip; chip buttons remove theirs', async () => {
-  const { input, container } = await openServer()
+  const { input, container } = await openServer(ROLES)
   await focus(input)
-  for (const name of ['general', 'memes', 'help']) {
+  for (const name of ['Moder', 'Help', 'Lamp']) {
     await type(input, name)
     await keydown(input, 'ArrowDown')
     await keydown(input, 'Enter')
   }
-  assert.ok(button(container, 'Remove #help'))
+  assert.ok(button(container, 'Remove @Lamplighter'))
   await keydown(input, 'Backspace')
-  assert.equal(button(container, 'Remove #help'), null)
-  assert.ok(button(container, 'Remove #memes'))
+  assert.equal(button(container, 'Remove @Lamplighter'), null)
+  assert.ok(button(container, 'Remove @Helpers'))
   await type(input, 'x')
   await keydown(input, 'Backspace')
-  assert.ok(button(container, 'Remove #memes'), 'Backspace with text in the field edits the text only')
-  await click(button(container, 'Remove #general'))
-  assert.equal(button(container, 'Remove #general'), null)
+  assert.ok(button(container, 'Remove @Helpers'), 'Backspace with text in the field edits the text only')
+  await click(button(container, 'Remove @Moderators'))
+  assert.equal(button(container, 'Remove @Moderators'), null)
   assert.equal(document.activeElement, input, 'focus returns to the input')
+})
+
+test('a single-value field replaces its choice instead of adding a second one', async () => {
+  const { input, container } = await openServer()
+  await focus(input)
+  for (const name of ['general', 'memes']) {
+    await type(input, name)
+    await keydown(input, 'ArrowDown')
+    await keydown(input, 'Enter')
+  }
+  assert.equal(button(container, 'Remove #general'), null)
+  assert.ok(button(container, 'Remove #memes'))
 })
 
 test('a typed or pasted ID of 17–20 digits is offered as "Use ID …"', async () => {

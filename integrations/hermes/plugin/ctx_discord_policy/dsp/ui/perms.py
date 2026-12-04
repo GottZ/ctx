@@ -1,10 +1,10 @@
-"""Who may do what in ``/policy`` (DESIGN §4), evaluated afresh on every interaction.
+"""Who may do what in ``/policy``, evaluated afresh on every interaction.
 
 Three roles:
 
 * **operator** — the caller's user id is in ``settings.operators`` of the Hermes configuration of the
-  bot owner's home (:func:`dsp.config.is_operator`). Nothing in Discord (roles, Administrator, server
-  ownership) and nothing in the plugin's own state can make anyone an operator.
+  default profile (:func:`dsp.config.is_operator`, read on every interaction). Nothing in Discord (roles,
+  Administrator, server ownership) and nothing in the plugin's own state can make anyone an operator.
 * **manager** — Discord says the caller has *Manage Server* (or *Administrator*) in this interaction, and
   the server's ``managers`` setting (operator-only) allows it: ``discord_admins`` (default), ``role``
   (Manage Server **and** one of the listed roles) or ``operators_only`` (nobody).
@@ -13,6 +13,10 @@ Three roles:
 :data:`TABLE` is the one place that says which role may change which setting. Enforcement
 (:func:`require`, :func:`check_write`) and display (:func:`may`, used by the panels to decide which
 controls a caller sees) both read it; there is no second list.
+
+A setting marked ``config`` changes Hermes' configuration (routes, the Discord allowlist, channel lists,
+profiles). Such a setting is for operators only (checked when this module is imported) and is written only
+through :mod:`dsp.manage`; the plain settings path (``Ctx.write``) refuses it.
 """
 
 from __future__ import annotations
@@ -33,6 +37,8 @@ _OM = frozenset({OPERATOR, MANAGER})
 _M = frozenset({MANAGER})
 _NOBODY: frozenset = frozenset()
 
+CONFIG_NOTE = "It changes Hermes' configuration, which only an operator does."
+
 
 @dataclass(frozen=True)
 class Setting:
@@ -41,60 +47,67 @@ class Setting:
     roles: frozenset
     fields: tuple = ()      # schema leaf paths this setting writes (``state`` is governed by TRANSITIONS)
     note: str = ""          # why it is restricted, shown in refusals
+    config: bool = False    # changes Hermes' configuration: operators only, through dsp.manage
 
 
 TABLE: tuple = (
-    # Opening /policy at all (members see nothing; DESIGN §4.1).
+    # Opening /policy at all (members see nothing).
     Setting("panel.open", "the policy panel", _OM),
-    # Lifecycle of the server's policy.
-    Setting("guild.activate", "activating the policy in this server", _O),
-    Setting("guild.unbind", "unbinding this server or deleting its settings", _O),
+    # Lifecycle of the server's policy: each of these writes Hermes' configuration.
+    Setting("guild.activate", "activating the policy in this server", _O, config=True, note=CONFIG_NOTE),
+    Setting("guild.pause", "pausing or resuming the policy in this server", _O, config=True, note=CONFIG_NOTE),
+    Setting("guild.unbind", "removing the policy from this server or deleting its settings", _O, config=True,
+            note=CONFIG_NOTE),
     Setting("guild.request", "asking the operator to activate", _M),
-    Setting("guild.pause", "pausing or resuming the policy in this server", _OM),
-    # Conversation settings (server managers and operators).
-    Setting("channels", "channels", _OM, ("conversation.ambient_channels", "conversation.excluded_channels")),
-    Setting("identity", "name, wake words, greetings, reaction and language", _OM,
-            ("identity.bot_name", "identity.wake_names", "identity.greetings", "identity.reaction_emoji",
-             "conversation.language")),
+    # Hermes' configuration of this server.
+    Setting("channels", "the conversation and excluded channels", _O,
+            ("conversation.ambient_channels", "conversation.excluded_channels"), config=True,
+            note="They are written into Hermes' Discord configuration."),
+    Setting("member_role", "the role whose members the bot answers here", _O, ("admission.member_role",),
+            config=True, note="The role is written into Hermes' configuration (its Discord allowlist)."),
+    Setting("profile", "the Hermes profiles of this server", _O,
+            ("profiles.members", "profiles.operators", "profiles.set_by", "profiles.set_at"), config=True,
+            note="A profile decides the tools, credentials and memory the turns here can reach."),
+    Setting("general_profile", "the bot's general member profile", _O, config=True,
+            note="Everyone the bot admits who is no operator and has no server route runs there."),
+    Setting("config.apply", "writing Hermes' configuration", _O, config=True, note=CONFIG_NOTE),
+    Setting("wake_names", "the words that wake the bot here", _O, ("identity.wake_names",), config=True,
+            note="They are written into Hermes' Discord configuration (its mention patterns)."),
+    # Settings of the policy file only (server managers and operators).
+    Setting("identity", "the bot's name and reply language", _OM, ("identity.bot_name", "conversation.language")),
     Setting("guidance", "server guidance", _OM, ("prompts.guild", "prompts.history")),
-    Setting("progress", "progress display", _OM, ("progress.grouping",)),
-    # Operator-only settings.
-    Setting("worklog", "the worklog", _O, ("worklog.channel", "worklog.archive_minutes", "worklog.final_to_origin"),
-            note="Worklogs carry the output of the operator's tools."),
-    Setting("public_lanes", "what members may let the bot do", _O,
-            ("lanes.channel_history.enabled", "lanes.channel_history.max_limit", "lanes.permalink_hydration",
-             "lanes.skills", "lanes.knowledge"),
-            note="These settings release the operator's data and tools to members."),
+    # Settings of the policy file only (operators).
+    Setting("public_lanes", "what members' turns may read in this server", _O,
+            ("lanes.channel_history.enabled", "lanes.channel_history.max_limit", "lanes.permalink_hydration"),
+            note="These settings decide which messages of this server members' turns can read."),
     Setting("operator_lane", "how the bot treats the operator's own messages", _O,
             ("operator_lane.channel_hydration", "prompts.guild_in_operator_lane"),
-            note="Server guidance in operator turns could steer the operator's tools."),
+            note="Server guidance and linked messages are other people's text in turns that can use every tool."),
     Setting("managers", "who may manage this server's policy, and the audit channel", _O,
             ("managers.mode", "managers.role_ids", "audit_channel")),
     Setting("templates", "the operator frame and prompt templates", _O, ("prompts.template_overrides",)),
     Setting("operators", "the operator list", _NOBODY,
             note="Operators are set only in the Hermes configuration on the host, never in Discord."),
-    # Reading the adaptation layer's status.
-    Setting("status.full", "the full protection status", _O),
-    Setting("status.summary", "the protection summary", _OM),
-    # --- S12/S13 --- Hermes profile and models of the server (PROFILE-PER-GUILD §4.1, §B6)
-    Setting("profile", "the Hermes profile this server runs in", _O,
-            ("routing.profile", "routing.set_by", "routing.set_at"),
-            note="The profile decides the tools, credentials and memory every turn here can reach."),
-    Setting("model", "the models this server uses", _O,
-            ("models.public", "models.operator", "models.public_choices", "models.on_unavailable"),
-            note="Models run on the operator's credentials and cost."),
-    Setting("model.pick", "the members' model from the list the operator released", _OM,
-            ("models.manager_pick",)),
-    # --- end S12/S13 ---
+    # Reading the status.
+    Setting("status.full", "the full status", _O),
+    Setting("status.summary", "the status summary", _OM),
 )
 
 SETTINGS: dict = {s.key: s for s in TABLE}
+CONFIG_SETTINGS: frozenset = frozenset(s.key for s in TABLE if s.config)
+
+# The invariant of 4.0: nothing that changes Hermes' configuration is open to anyone but an operator.
+_WIDER = sorted(s.key for s in TABLE if s.config and not s.roles <= _O)
+if _WIDER:  # pragma: no cover - a broken table must not load
+    raise RuntimeError(f"settings that change Hermes' configuration must be operator-only: {', '.join(_WIDER)}")
 
 # Every change of ``state`` maps to exactly one setting; anything not listed is refused.
 TRANSITIONS: dict = {
-    ("unbound", "active"): "guild.activate",
+    ("unbound", "pending"): "guild.activate",
+    ("pending", "active"): "guild.activate",
     ("active", "paused"): "guild.pause",
     ("paused", "active"): "guild.pause",
+    ("pending", "unbound"): "guild.unbind",
     ("active", "unbound"): "guild.unbind",
     ("paused", "unbound"): "guild.unbind",
 }
@@ -131,7 +144,8 @@ def _manager_rule(guild_config: Optional[dict]) -> tuple[str, tuple]:
 def resolve(*, user_id: Any, manage_guild: bool, role_ids: Iterable[Any], owner_home: Any,
             guild_config: Optional[dict]) -> Actor:
     """The caller's role for one interaction. ``manage_guild`` and ``role_ids`` come from the interaction
-    (set by Discord); the operator decision comes only from the Hermes configuration."""
+    (set by Discord); the operator decision comes only from the Hermes configuration of ``owner_home``
+    (the default profile's home), read again for this call."""
     uid = str(user_id or "").strip()
     roles = tuple(str(r) for r in role_ids or ())
     if uid and config.is_operator(owner_home, uid):
@@ -203,7 +217,7 @@ def refusal(actor: Actor, key: str) -> str:
         return ("Only the bot's operator can activate the policy in a server. "
                 "Next step: use **Ask the operator to activate**.")
     if key == "guild.request" and actor.role == OPERATOR:
-        return "You are an operator of this bot: activate the policy directly with **Activate in this server**."
+        return "You are an operator of this bot: activate the policy directly with **Activate…**."
     if setting.roles == _O:
         note = f" {setting.note}" if setting.note else ""
         return (f"Only the bot's operator can change {setting.label}.{note} "
@@ -214,6 +228,13 @@ def refusal(actor: Actor, key: str) -> str:
 def require(actor: Actor, key: str) -> None:
     if not may(actor, key):
         raise Refused(refusal(actor, key))
+
+
+def require_config(actor: Actor, key: str) -> None:
+    """:func:`require` for a setting that changes Hermes' configuration (and only for such a setting)."""
+    require(actor, key)
+    if key not in CONFIG_SETTINGS or not actor.is_operator:
+        raise Refused(f"Internal error: {key} is not a configuration action; nothing was changed.")
 
 
 def check_write(actor: Actor, key: str, paths: Iterable[str]) -> None:
@@ -237,32 +258,3 @@ def visible(actor: Actor) -> list:
 def owners_of(path: str) -> list:
     """Settings that write ``path`` (exactly one for every non-bookkeeping schema field)."""
     return [s.key for s in TABLE if path in s.fields]
-
-
-# --- SP --- settings page: the host role (SETTINGS-PAGE §2.2, F7) -----------------------------------------
-#
-# **host** — the Hermes settings page. Every credential that reaches its routes already opens the whole Hermes
-# configuration (``PUT /api/config``), the operator list included, so the page acts with host authority: it
-# may use every setting of :data:`TABLE` — the ``operators`` row too, which no Discord role may — and still
-# writes only the schema paths of the setting it names (:func:`check_write`). The role is a rule over the
-# table rather than a column in it, so settings appended later are covered without editing their rows.
-#
-# Discord never reaches it: :func:`resolve` / :func:`from_interaction` return only :data:`ROLES`, and the
-# only place that builds a host actor is the settings page's request guard (``dsp/web/guard.py``).
-
-HOST = "host"
-
-_may_by_table = may
-_visible_by_table = visible
-
-
-def may(actor: Actor, key: str) -> bool:  # noqa: F811 - extends the table lookup above by the host role
-    if actor.role == HOST:
-        return key in SETTINGS
-    return _may_by_table(actor, key)
-
-
-def visible(actor: Actor) -> list:  # noqa: F811
-    if actor.role == HOST:
-        return [s.key for s in TABLE]
-    return _visible_by_table(actor)

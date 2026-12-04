@@ -31,11 +31,13 @@ What a paired device may do, what leaves this machine, and the exact list of wha
   status or hand over. Each handover tells the other machine facts about this one (system, host and user name, folders,
   versions, free disk space — never the values of environment variables). No other services, no telemetry, no update
   checks.
-- **Your AI model is asked once per handover.** By default the plugin asks a model you already use which files the work
-  needs. Either it asks the session's own model, which then reads the whole conversation once, as the session does
-  anyway; or it sends up to 60,000 characters of the recent conversation, with secrets blacked out, to your main model.
-  You pay for that call like for any other model call. Setting `refine` to `off` (Settings → Plugins → ctx_handover,
-  *Ask a model what else the work needs (files, tools)*) stops it.
+- **Your AI model is asked which files the work needs.** By default the plugin asks a model you already use: where you
+  allowed that, the session's own model, which then reads the whole conversation once, as the session does anyway; where
+  that is not possible or its answer is missing, fails, times out or does not parse as a valid reply, your main model,
+  to which it sends up to 60,000 characters of the recent conversation, with secrets blacked out — one or two calls each
+  time it asks. For an offer that has no stored answer, it asks again when the offer is taken. You pay for these calls
+  like for any other model call. Setting `refine` to `off` (Settings → Plugins → ctx_handover, *Ask a model what else
+  the work needs (files, tools)*) stops it.
 
 The exact list of what the plugin reads, writes, runs and sends is under [Disclosure](#disclosure) below.
 
@@ -77,8 +79,10 @@ no telemetry, no update checks.
 profile's sessions with their working files; a peer with the push right can create sessions and write workspace
 copies here, and — only if you enable `allow_remote_continue` — start one continuation turn.
 
-**Reads:** the handed-over session through Hermes' session store, plus read-only SQL on `session_admissions` and
-`async_delegations` to detect pending work; the session's working directory including uncommitted git state;
+**Reads:** the handed-over session through Hermes' session store, plus — to detect pending work — the queued prompts
+and running delegated tasks of the session: on Hermes before v0.23.3 by read-only SQL on `session_admissions` and
+`async_delegations`, from v0.23.3 on through the storage interface's own reads (no connection of the plugin's own on
+`state.db`); the session's working directory including uncommitted git state;
 files under your home that the transcript references (asked before inclusion unless `extra_paths: auto`);
 `cache/spillover`, `hook_outputs`, `native-inputs` and `cache/terminal-output` files of that session;
 `processes.json` and `cron/jobs.json` (named in the note, never moved); the peer credentials through Hermes'
@@ -106,7 +110,8 @@ and a folder the same peer delivered into here before (a later handover from tha
 over uncommitted local work except an unchanged copy this plugin handed away earlier, and the session's cache files
 under HERMES_HOME; on the source — ends, archives, hides and renames the handed-over session, pauses its
 goal/heartbeat/loop and blocks new turns on it (each blocked message leaves a placeholder that `/handover reclaim`
-rewinds; reclaim restores everything else too); `.env` gets `CTX_HANDOVER_IDENTITY_KEY`, the peer token/password you
+rewinds; reclaim restores everything else too); `.env` gets `CTX_HANDOVER_IDENTITY_KEY` (at the first pairing or,
+since 0.1.5, the first export that is not a dry run, or with `/handover identity rotate`), the peer token/password you
 enter in the plugin settings form and, at each pairing, a copy of that credential and of the proxy header values for
 that peer alone (`CTX_HANDOVER_PEER_TOKEN_<peer id>`, `CTX_HANDOVER_PEER_PASSWORD_<peer id>`,
 `CTX_HANDOVER_PEER_HEADER<n>_<peer id>`, through Hermes' own `.env` writer and read back; `/handover peers remove`
@@ -145,8 +150,9 @@ the turn veto (`ctx_handover-veto`); the hooks' start, which opens the ledger an
 (`ctx_handover-notes`); the notice to the other gateway after a reclaim (`ctxh-reclaimed-<job>`); a watcher per
 continuation run that records its exit (`ctx_handover-continue-<job>`); a handover the agent asked for
 (`ctx_handover-agent-request`); the `refine` model call under its time limit (`ctx_handover-refine`); the tool version
-probes (`ctxh-probe`); a timer per git call that ends a hung git; and, with ctx, a `ctxh-outbox` thread that sends the
-ctx records. Staging and a block cache in the plugin data folder (default up to 5 GiB, 3 days; `/handover gc`). **Retention:** a source's staging goes
+probes (`ctxh-probe`); a timer per git call that ends a hung git; on Hermes v0.23.3 and later one thread per process
+that gives back the session-store handles of finished worker threads (`ctx-handover-store-reaper`); and, with ctx, a
+`ctxh-outbox` thread that sends the ctx records. Staging and a block cache in the plugin data folder (default up to 5 GiB, 3 days; `/handover gc`). **Retention:** a source's staging goes
 when its handover ends (leftovers with the janitor or `/handover gc`); reports, offers 30 days after they expired, sent
 ctx records and the backups of sessions taken back here go after 30 days (a session still handed over keeps its backup
 for `/handover reclaim`); `/handover gc --job` removes everything of one finished job. While a handover runs, the cache
@@ -157,11 +163,14 @@ running handover may still need; the first GC after the handover ends brings it 
 (≤ 10 min by default, at most 60) in the plugin data folder (0700/0600). Bundles contain the raw transcript and
 workspace unencrypted (0600).
 
-**Model use (on by default, `refine: off` disables it):** once per handover the plugin asks for resources the file
-scan missed — as a side question to the session's own model (with the `llm.side_question` grant; this sends the
-whole session context once, so it is skipped above 200 000 tokens) or as up to 60,000 characters of redacted
-recent transcript to your main model. Inference costs are yours. `refine: off` stops these calls; an offer made
-in a gateway (`/handover to <peer>`) keeps the answer it already got and passes it on.
+**Model use (on by default, `refine: off` disables it):** the plugin asks for resources the file scan missed when it
+plans a handover — as a side question to the session's own model (with the `llm.side_question` grant; this sends the
+whole session context once, so it is skipped above 200 000 tokens) and, when there is no side question or its answer is
+missing, fails, times out or does not parse as a valid reply, as up to 60,000 characters of redacted recent transcript
+to your main model (`refine_history_chars`): one or two calls each time it asks (`engine/refine.py`). Inference costs
+are yours. `refine: off` stops these calls; an offer made in a gateway (`/handover to <peer>`) keeps the answer it
+already got and passes it on, and for an offer without one the plugin asks again when the offer is taken, unless
+`refine` is `off`. A re-plan before the lock asks no model.
 
 **ctx (optional):** with ctx_checkpoint as memory provider and your consent in `/handover setup`, one redacted
 record per side of each handover through Hermes' MCP dispatch, with a `search` for the checkpoint head before each
@@ -181,8 +190,11 @@ go out on a thread of their own).
 
 **Core modules used:** `hermes_state`, `hermes_constants`, `hermes_cli.config`, `agent.secret_scope`,
 `agent.plugin_llm`, `agent.redact`, `plugins.plugin_storage`, `gateway.platforms.base`, `gateway.status`,
-`providers`, and the
-`PluginContext` Hermes hands to `register()`. No runtime overrides, no self-updater.
+`providers`; on Hermes v0.23.3 and later also `persistence_assembly`, `persistence`,
+`persistence.conversation.messages`, `persistence.conversation.sessions` and `storage_limits` (the storage
+interface), all of them only in `engine/hostcompat.py` and imported when used; `fastapi` and `starlette` as Hermes
+ships them, in the dashboard routes; and the `PluginContext` Hermes hands to `register()`. No runtime overrides, no
+self-updater.
 
 **What the peer credential means:** the dashboard token or Basic login you store for a peer opens that peer's
 whole dashboard (configuration, secrets, terminal) — not only this plugin; a stolen `.env` gives full access there.

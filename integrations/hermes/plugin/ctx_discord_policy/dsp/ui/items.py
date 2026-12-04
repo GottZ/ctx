@@ -2,7 +2,8 @@
 
 ``custom_id`` = ``dsp:<version>:<guild>:<action>:<arg>:<rev>`` (at most 100 characters):
 
-* ``version`` — layout of this id (:data:`VERSION`); other versions get "run /policy again";
+* ``version`` — layout of this id (:data:`VERSION`); other versions get "run /policy again". Version 2 is
+  the 4.0 interface: a control of a 3.x panel still in a Discord message never reaches a 4.0 action;
 * ``guild`` — the server the panel was opened in. It is only *compared* with the interaction's server;
   every action acts on the server Discord reports for the interaction, never on this field;
 * ``action``/``arg`` — what the control does (looked up in the panel action table);
@@ -15,13 +16,14 @@ The id never carries rights: every click is checked again through :mod:`.perms`.
 
 from __future__ import annotations
 
+import os
 import re
 import weakref
 from dataclasses import dataclass
 from typing import Any, Optional
 
 PREFIX = "dsp"
-VERSION = 1
+VERSION = 2
 MAX_LEN = 100
 TEMPLATE = r"dsp:[!-~]{1,96}"
 
@@ -58,6 +60,11 @@ def encode(guild_id: Any, action: str, arg: str = "", rev: int = 0) -> str:
     if len(custom_id) > MAX_LEN:  # pragma: no cover - bounded by the patterns above (max 87)
         raise ValueError("custom_id longer than 100 characters")
     return custom_id
+
+
+def token() -> str:
+    """A short random argument (10 hex characters) naming process-local state, e.g. an activation draft."""
+    return os.urandom(5).hex()
 
 
 def parse(custom_id: Any) -> Ref:

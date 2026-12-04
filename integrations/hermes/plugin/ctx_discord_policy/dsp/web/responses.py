@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
@@ -26,3 +27,20 @@ def error(status: int, code: str, message: str, *, field_name: Optional[str] = N
     if findings is not None:
         detail["findings"] = findings
     return WebResponse(status, {"error": detail, **extra})
+
+
+_PATH_KEYS = frozenset({"owner_home", "store", "plugin_dir", "home", "path"})
+_ABS_PATH = re.compile(r"(?:[A-Za-z]:)?(?:[\\/][^\s\\/:'\"]+){2,}")
+
+
+def redact_paths(value: Any) -> Any:
+    """Host paths left out of texts the host produced (errors, check results): the page needs none. Known path
+    keys and absolute paths in text. Never applied to settings people wrote (a guidance may contain slashes)."""
+    if isinstance(value, dict):
+        return {k: ("(host path)" if k in _PATH_KEYS and isinstance(v, str) else redact_paths(v))
+                for k, v in value.items()}
+    if isinstance(value, list):
+        return [redact_paths(v) for v in value]
+    if isinstance(value, str):
+        return _ABS_PATH.sub(lambda m: "…/" + re.split(r"[\\/]", m.group(0))[-1], value)
+    return value

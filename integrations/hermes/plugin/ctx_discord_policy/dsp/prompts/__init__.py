@@ -12,12 +12,11 @@ from .assemble import (
     assemble,
     budget_from_spill,
     check_guidance,
-    reaction_wakeup_text,
 )
 from .render import PLACEHOLDERS, TEMPLATES, Rendered, placeholder_values, render, sanitize_value
 
 __all__ = [
     "Assembled", "GuidanceCheck", "LANES", "MODES", "PLACEHOLDERS", "Rendered", "TEMPLATES", "assemble",
-    "budget_from_spill", "check_guidance", "placeholder_values", "reaction_wakeup_text", "render",
+    "budget_from_spill", "check_guidance", "placeholder_values", "render",
     "sanitize_value",
 ]

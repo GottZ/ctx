@@ -1,4 +1,4 @@
-"""S9: the shared guidance operations (set, restore, reset) and the coalescing of operator messages."""
+"""The shared guidance operations (set, restore, reset) and the coalescing of operator messages."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ MGR = "900000000000000021"
 
 @pytest.fixture
 def env(anchor):
-    store = anchor.mod("cli").store_for(anchor.home)
+    store = anchor.mod("manage").store(anchor.home)
     ops = anchor.mod("store.ops")
     ops.bind(store, BOT, GUILD, by="cli")
     return SimpleNamespace(store=store, ops=ops, file=anchor.mod("store.file"), schema=anchor.mod("store.schema"),
@@ -79,13 +79,15 @@ def test_restore_refuses_a_version_over_a_lowered_cap(env):
 
 
 def test_reset_fields_to_defaults_and_guidance_to_an_empty_version(env):
-    env.ops.update_fields(env.store, BOT, GUILD, {"identity.bot_name": "Nova", "progress.grouping": "rotate"}, by=MGR)
+    env.ops.update_fields(env.store, BOT, GUILD, {"identity.bot_name": "Nova", "conversation.language": "German"},
+                          by=MGR)
     env.ops.set_guidance(env.store, BOT, GUILD, "keep me", by=MGR)
     env.ops.reset_fields(env.store, BOT, GUILD, ["identity.bot_name", "prompts.guild"], by=OP, via="discord")
     guild = env.store.read().guild(BOT, GUILD)
-    assert guild["identity"]["bot_name"] == "" and guild["progress"]["grouping"] == "rotate"
+    assert guild["identity"]["bot_name"] == "" and guild["conversation"]["language"] == "German"
     assert guild["prompts"]["guild"] == "" and guild["prompts"]["history"][-2]["text"] == "keep me"
-    for path in ("state", "rev", "prompts.history", "operators", "identity"):
+    for path in ("state", "rev", "prompts.history", "operators", "identity", "admission.member_role",
+                 "profiles.members"):
         with pytest.raises(env.schema.SchemaError):
             env.ops.reset_fields(env.store, BOT, GUILD, [path], by=OP)
     with pytest.raises(env.schema.SchemaError):
@@ -111,10 +113,9 @@ def test_guidance_operations_record_their_origin_in_the_audit(env):
 class _Binding:
     def __init__(self, anchor, store):
         self.bot_id = BOT
-        self.owner_home = anchor.home
+        self.root = anchor.home
         self.store = store
         self.sync_path = anchor.home / "command-sync.json"
-        self.runtime = anchor.RUNTIME
         self._tasks = set()
         self.sent = []
 
@@ -200,3 +201,27 @@ def test_a_held_back_diff_is_not_stuck_after_a_restart_or_during_a_flush(env, mo
     finally:
         config.set_reader(None)
 
+
+
+@pytest.mark.parametrize("silence", [True, False])
+def test_the_guidance_page_checks_and_previews_with_the_turns_capability_text_and_template(anchor, silence):
+    """``/policy`` → Guidance measures a text the way a turn of this Hermes gets it: the capability section of
+    ``dsp.turn.context.capability_text`` and the ambient template that Hermes' silence capability selects."""
+    guidance = anchor.mod("ui.pages.guidance")
+    context, prompts_mod, schema = anchor.mod("turn.context"), anchor.mod("prompts"), anchor.mod("store.schema")
+    guild = schema.guild_defaults()
+    guild["lanes"]["channel_history"]["max_limit"] = 37
+    guild["prompts"]["template_overrides"] = {"ambient_answer": "Keep to the topic of the channel. " * 60}
+    settings = {"guild_prompt_max_chars": 6000}
+    binding = SimpleNamespace(root=anchor.home, spill=lambda home: None,
+                              hermes_caps=SimpleNamespace(ambient_silence=silence))
+    ctx = SimpleNamespace(guild=guild, binding=binding, general_profile="members", settings=lambda: settings)
+    assert guidance.capability_sections(guild) == {lane: context.capability_text(lane, guild)
+                                                   for lane in ("public", "operator")}
+    expected = prompts_mod.check_guidance("hi", settings, guild, budget=9500, silence=silence,
+                                          capabilities={lane: context.capability_text(lane, guild)
+                                                        for lane in ("public", "operator")})
+    assert guidance.check(ctx, "hi") == expected
+    other = prompts_mod.check_guidance("hi", settings, guild, budget=9500, silence=not silence,
+                                       capabilities=guidance.capability_sections(guild))
+    assert other.room != expected.room

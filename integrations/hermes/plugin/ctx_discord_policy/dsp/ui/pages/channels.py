@@ -1,21 +1,25 @@
-"""Channels: where the bot reads along (ambient) and where it never answers (server managers and operators;
-setting ``channels``). Everywhere else it answers only when addressed.
+"""Channels: conversation channels and excluded channels of this server (operators only; setting ``channels``).
 
-Each list is a channel select of this server; a choice is saved at once. Discord shows at most 25 chosen
-channels in one select, so a longer list (for example from an import) is shown but not edited here.
+Both lists end up in Hermes' configuration: conversation channels in ``discord.free_response_channels`` (while
+the server's members are let in), excluded channels in ``discord.ignored_channels``. A choice is previewed on a
+copy of the policy file, then saved and written into Hermes' configuration through ``dsp.manage.set_channels``.
+
+Each list is a channel select of this server. Discord shows at most 25 chosen channels in one select, so a
+longer list (for example from an import) is shown but not edited here.
 """
 
 from __future__ import annotations
 
+from ... import manage
 from ..panels import Control, Ctx, Page, Panel, action, register_panel
-from .common import foreign, guild_channel_ids, mentions, selected_ids
+from .common import config_write, foreign, guild_channel_ids, mentions, report_notice, selected_ids
 
 KEY = "channels"
 SETTING = "channels"
 SELECT_MAX = 25
 LISTS = {
-    "ambient": ("conversation.ambient_channels", "Reads along in (it sees every message there)"),
-    "excluded": ("conversation.excluded_channels", "Never responds in"),
+    "ambient": ("conversation.ambient_channels", "Conversation channels"),
+    "excluded": ("conversation.excluded_channels", "Excluded channels"),
 }
 
 
@@ -23,10 +27,18 @@ def _conversation(guild: dict) -> dict:
     return guild.get("conversation") or {}
 
 
+def _conversation_text(ctx: Ctx) -> str:
+    if ctx.binding.hermes_caps.ambient_silence:
+        return ("Hermes reads every message there; the bot answers without being addressed when it has something "
+                "to add (Hermes' free-response channels).")
+    return ("Hermes answers every message there, also without being addressed (Hermes' free-response channels; "
+            "this Hermes has no silence for such messages yet).")
+
+
 def summary(guild: dict, ctx: Ctx) -> str:
     conv = _conversation(guild)
     ambient = conv.get("ambient_channels") or []
-    text = f"reads along in {mentions(ambient)}" if ambient else "only when addressed (mention, reply, reaction, name)"
+    text = f"conversation in {mentions(ambient)}" if ambient else "only when addressed"
     excluded = conv.get("excluded_channels") or []
     return text + (f" · never in {mentions(excluded)}" if excluded else "")
 
@@ -41,15 +53,18 @@ def page(ctx: Ctx) -> Page:
         if len(current) > SELECT_MAX:
             fields.append((f"{label}: too long for a menu",
                            f"This list has {len(current)} channels; a Discord menu holds {SELECT_MAX}. Change it "
-                           "with `hermes ctx-discord-policy import` on the host, or ask the operator."))
+                           "on the host (`hermes ctx-discord-policy import`)."))
             continue
         controls.append(Control(SETTING, "ch_set", kind="channel_select", arg=which, mutates=True, min_values=0,
                                 max_values=SELECT_MAX, defaults=tuple(current),
                                 placeholder=label if current else f"{label}: none chosen"))
-    fields.append(("Everywhere else", "The bot answers only when addressed: a mention, a reply to it, a reaction "
-                                      "with its emoji, or its name at the start of a message."))
+    fields += [("In a conversation channel", _conversation_text(ctx) + " The list takes effect while the server's "
+                                                                        "members are let in."),
+               ("In an excluded channel", "The bot never answers there (Hermes' ignored channels)."),
+               ("Everywhere else", "Hermes' own rules for addressing the bot apply (for example a mention).")]
     controls.append(Control("panel.open", "nav", "Back", arg="home"))
-    return Page("Channels", "Choose where the bot reads along and where it stays silent.", fields, controls)
+    return Page("Channels", "Where the bot joins every conversation and where it stays silent. Both lists are "
+                "written into Hermes' configuration.", fields, controls)
 
 
 @action("ch_set", SETTING, mutates=True, page=KEY)
@@ -62,18 +77,28 @@ async def _set(ctx: Ctx) -> None:
     chosen = selected_ids(ctx.item)
     stray = foreign(chosen, guild_channel_ids(ctx))
     if stray:
-        await ctx.say("Nothing was saved: some chosen channels are not part of this server. Next step: choose "
+        await ctx.say("Nothing was changed: some chosen channels are not part of this server. Next step: choose "
                       "channels of this server.")
         return
     other_path = LISTS["excluded" if ctx.ref.arg == "ambient" else "ambient"][0]
     other = set(_conversation(ctx.guild or {}).get(other_path.split(".")[-1]) or [])
     both = [c for c in chosen if c in other]
     if both:
-        await ctx.say(f"Nothing was saved: {mentions(both)} can't be in both lists. Next step: remove it from the "
+        await ctx.say(f"Nothing was changed: {mentions(both)} can't be in both lists. Next step: remove it from the "
                       "other list first.")
         return
-    if await ctx.write(SETTING, {path: chosen}, expected_rev=ctx.ref.rev, page=KEY):
-        await ctx.show_page(KEY, notice=f"✅ Saved: {label.split(' (')[0].lower()} {mentions(chosen)}.")
+    binding, guild_id, rev, by = ctx.binding, ctx.guild_id, ctx.ref.rev, ctx.actor.user_id
+    which = {"conversation" if ctx.ref.arg == "ambient" else "excluded": chosen}
+
+    def job():
+        return manage.set_channels(binding.bot_id, guild_id, by=by, root=binding.root, expected_rev=rev,
+                                   via="discord", **which)
+
+    report = await config_write(ctx, SETTING, {path: chosen}, job, page=KEY)
+    if report is not None:
+        notice = f"✅ {label}: {mentions(chosen)}."
+        extra = report_notice(report, guild_id)
+        await ctx.show_page(KEY, notice=notice + (f"\n{extra}" if extra else ""))
 
 
-register_panel(Panel(KEY, "Channels", SETTING, 20, page, summary=summary))
+register_panel(Panel(KEY, "Channels", SETTING, 30, page, summary=summary))

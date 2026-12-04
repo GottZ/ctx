@@ -1,10 +1,9 @@
 // Behaviour the review of the desktop half found unpinned: polling never replaces what the operator is editing,
 // timers end with the page, every write names its revision, read-only after a 423, full lists take no more
-// entries, names are asked for again, a deleted server that the bot left, field errors of every kind, and the
-// next step after a 404.
+// entries, names are asked for again, field errors of every kind, and the next step after a 404.
 import { afterEach, test } from 'node:test'
 
-import { ALICE, BOT, GUILD, guildDetail, routes, settingsBody } from './fixtures.mjs'
+import { ALICE, BOT, GUILD, guildDetail, routes, schema, settingsBody } from './fixtures.mjs'
 import {
   $, $$, assert, button, byText, cleanup, click, consoleErrors, document, focus, httpError, keydown, memoryStorage,
   mount, text, type
@@ -80,16 +79,20 @@ test('a 423 makes the server read-only', async () => {
 })
 
 test('a full list takes no further entry, also not a typed one', async () => {
-  const { container } = await mount('Servers', { routes: routes(), storage: picked() })
-  const input = $(container, '#dsp-field-identity-wake_names')
+  // The schema's limit for the role list, made small: the limit, not the number, is the subject.
+  const base = schema()
+  const limited = { ...base, sections: base.sections.map((s) => s.key !== 'managers' ? s : { ...s, fields: s.fields.map((f) =>
+    f.path === 'managers.role_ids' ? { ...f, max_items: 3 } : f) }) }
+  const { container } = await mount('Servers', { routes: routes({ 'GET /v1/schema': limited }), storage: picked() })
+  const input = $(container, '#dsp-field-managers-role_ids')
   await focus(input)
-  for (const name of ['two', 'three', 'four', 'five', 'six']) {
-    await type(input, name)
+  for (const id of ['400000000000000011', '400000000000000012', '400000000000000013', '400000000000000014']) {
+    await type(input, id)
     await keydown(input, 'Enter')
   }
-  assert.ok(button(container, 'Remove five'))
-  assert.equal(button(container, 'Remove six'), null)
-  assert.match(text(container), /5\/5/)
+  assert.ok(button(container, 'Remove 400000000000000013'))
+  assert.equal(button(container, 'Remove 400000000000000014'), null)
+  assert.match(text(container), /3\/3/)
 })
 
 test('a name the backend could not give is asked for again a minute later', async () => {
@@ -106,33 +109,17 @@ test('a name the backend could not give is asked for again a minute later', asyn
     'the chip shows the name now')
 })
 
-test('deleting the settings of a server the bot has left says so and offers the way back', async () => {
-  let gone = false
-  const r = routes({
-    [`GET ${GUILD_PATH}`]: () => (gone ? httpError(404, { error: { code: 'not_found', message: 'This server is not known for this bot.' } }) : guildDetail()),
-    [`POST ${GUILD_PATH}/state`]: () => { gone = true; return { guild: null, purged: true } }
-  })
-  const { container, storage } = await mount('Servers', { routes: r, storage: picked() })
-  await click(button(container, 'Delete settings…'))
-  await type($(container, '#dsp-purge-name'), 'Example Guild')
-  await click(button(container, 'Delete settings'))
-  assert.match(text(container), /✓ Settings deleted\. The bot is no longer in this server/)
-  assert.equal($(container, '#dsp-field-identity-bot_name'), null, 'no form with the deleted values')
-  await click(button(container, 'Choose another server'))
-  assert.equal('server' in storage.data, false, 'the pick is cleared')
-})
-
 test('a 422 on a choice field is described at the field and its summary link focuses it', async () => {
-  const r = routes({ [`PATCH ${GUILD_PATH}`]: httpError(422, { error: { code: 'invalid', field: 'worklog.archive_minutes',
-    message: 'worklog.archive_minutes: not a supported value' } }) })
+  const r = routes({ [`PATCH ${GUILD_PATH}`]: httpError(422, { error: { code: 'invalid', field: 'managers.mode',
+    message: 'managers.mode: not a supported value' } }) })
   const { container } = await mount('Servers', { routes: r, storage: picked() })
-  await click(button(container, '1 hour'))
-  await click(sectionButton('worklog', 'Save'))
-  const group = document.getElementById('dsp-field-worklog-archive_minutes')
+  await click(button(container, 'Operators only'))
+  await click(sectionButton('managers', 'Save'))
+  const group = document.getElementById('dsp-field-managers-mode')
   assert.ok(group, 'the control carries the field id')
   const described = document.getElementById(group.getAttribute('aria-describedby'))
   assert.match(text(described), /not a supported value/)
-  const link = $$(byText(container, '[role="alert"]', /Not saved —/), 'button').find((b) => text(b) === 'Archive after')
+  const link = $$(byText(container, '[role="alert"]', /Not saved —/), 'button').find((b) => text(b) === 'Who may change settings')
   await click(link)
   assert.ok(group.contains(document.activeElement), 'focus is in the field')
 })
@@ -144,30 +131,6 @@ test('a 404 of a server says what to do, not "enable the plugin"', async () => {
   assert.match(all, /This server is not known to this profile\./)
   assert.doesNotMatch(all, /enable the plugin/)
   assert.match(all, /Next step: choose another server/)
-})
-
-
-test('profile and model sections of the catalogue are shown read-only with the way to change them', async () => {
-  const { schema } = await import('./fixtures.mjs')
-  const base = schema()
-  const extra = [
-    { key: 'profile', label: 'Hermes profile', note: '', fields: [
-      { path: 'routing.profile', label: 'Profile', help: '', kind: 'readonly', default: null }] },
-    { key: 'model', label: 'Models', note: '', fields: [
-      { path: 'models.public', label: 'Public model', help: '', kind: 'readonly', default: null }] },
-    { key: 'model.pick', label: 'Model pick', note: '', fields: [
-      { path: 'models.manager_pick', label: 'Manager pick', help: '', kind: 'readonly', default: null }] }
-  ]
-  const detail = guildDetail({ settings: { routing: { profile: 'work', set_by: 'dashboard', set_at: null },
-    models: { public: { provider: 'openai', model: 'gpt-x' }, operator: null, public_choices: [], on_unavailable: 'fallback', manager_pick: null } } })
-  const r = routes({ 'GET /v1/schema': { ...base, sections: [...base.sections, ...extra] }, [`GET ${GUILD_PATH}`]: detail })
-  const { container } = await mount('Servers', { routes: r, storage: picked() })
-  for (const key of ['profile', 'model', 'model.pick']) {
-    const section = document.getElementById(`dsp-section-${key.replace('.', '-')}`).closest('section')
-    assert.match(text(section), /Chosen in Discord for now: \/policy/, key)
-    assert.equal($$(section, 'button').filter((b) => /^(Save|Reset section)$/.test(text(b))).length, 0, key)
-  }
-  assert.match(text(document.getElementById('dsp-section-profile').closest('section')), /Runs in the Hermes profile work\./)
 })
 
 test('no React warnings were logged', () => {
