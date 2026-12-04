@@ -2,7 +2,7 @@
 #
 # The plugin under integrations/hermes/plugin/ctx_discord_policy is Python plus a settings page for Hermes
 # Desktop; none of the Go/web jobs of ci.yml touch it. This workflow runs only when a file of the plugin
-# changes: its directory, this file, the daily upstream workflow (a test of the plugin guards it) or its banner
+# changes: its directory, this file, the daily upstream workflow (a test of the plugin guards it) or its banners
 # in integrations/hermes/assets; and for a pull request also when its title or body is edited:
 #   - unit, replay and docs tests on Python 3.11 and 3.14 (a missing discord.py fails the job instead of
 #     skipping the replay tests); the test dependencies are pinned here, the plugin declares none to Hermes;
@@ -30,6 +30,7 @@ on:
       - ".github/workflows/hermes-ctx-discord-policy.yml"
       - ".github/workflows/hermes-ctx-discord-policy-upstream.yml"
       - "integrations/hermes/assets/ctx_discord_policy.webp"
+      - "integrations/hermes/assets/ctx_discord_policy_card.webp"
   pull_request:
     branches: [root]
     # edited: a title or body changed after the last run is scanned again (all jobs run, so no earlier result
@@ -40,6 +41,7 @@ on:
       - ".github/workflows/hermes-ctx-discord-policy.yml"
       - ".github/workflows/hermes-ctx-discord-policy-upstream.yml"
       - "integrations/hermes/assets/ctx_discord_policy.webp"
+      - "integrations/hermes/assets/ctx_discord_policy_card.webp"
   workflow_dispatch:
 
 permissions: {}
@@ -115,6 +117,7 @@ jobs:
           --also .github/workflows/hermes-ctx-discord-policy.yml
           --also .github/workflows/hermes-ctx-discord-policy-upstream.yml
           --also integrations/hermes/assets/ctx_discord_policy.webp
+          --also integrations/hermes/assets/ctx_discord_policy_card.webp
 
   contract:
     name: ctx_discord_policy · contract hermes@${{ matrix.ref }}
