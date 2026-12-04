@@ -6,8 +6,9 @@ Changes of the plugin from 3.0.3 on. Earlier versions are described in the commi
 
 Ready for Hermes' plugin catalog: a key Hermes main added is classified, the daily compatibility run no longer
 reports tests that have nothing to test on a Hermes release as findings, a banner in the catalog's format, and the
-README says what holds on the paths no Discord message takes (GitHub issue #591). It corrects a claim of 4.0.0 to
-4.1.1: file delivery to members does not hold without the plugin.
+README says what holds on the paths no Discord message takes (GitHub issue #591). It corrects two claims of 4.0.0
+to 4.1.1: file delivery to members does not hold without the plugin, and `pre_gateway_dispatch` did not run for a
+member's message routed to a member profile (it does now).
 
 ### Security
 
@@ -31,6 +32,24 @@ README says what holds on the paths no Discord message takes (GitHub issue #591)
   Hermes' delivery check in the test process, whose Hermes root was fixed at its first import, and passed for that
   reason; it is replaced by one that runs the check in a process of its own, and a test of the plugin's filter
   follows a member's answer through Hermes' held transform to Hermes' extraction of attachments.
+- **Correction: `pre_gateway_dispatch` did not run for a member's message routed to a member profile** (4.0.0 to
+  4.1.1). Hermes runs the hook with the plugins of the profile a message is routed to; the plugin registered it in
+  the default profile only. Executed on Hermes main, 0.23.6, 0.23.5, 0.23.4 and 0.23.2 through the handler Hermes
+  installs on the bot's adapter: a member's message routed to the member profile, also one sent while their
+  session runs a turn (Hermes' session authority takes it through the same handler), is asked in the member
+  profile; only a message that lands in the default profile (the plugin's routes not in force, an operator's)
+  reached the plugin's hook. What that meant for members routed to a member profile: Hermes read the file, listed
+  the folder or fetched the page an `@` reference names before the member profile's `pre_llm_call` ended the turn
+  (the content reached neither the model nor the member; read: Hermes keeps the prepared text with the ended
+  turn, "What Hermes keeps of an ended turn"); a skill command went on to Hermes, whose `skills.disabled` refuses
+  the skills the plugin disabled; and a pause or removal whose write failed did not keep members out: Hermes still
+  admitted them and routed them to the member profile. Every profile's copy now registers the hook, and Hermes
+  asks the member profile's copy, which drops such a message before Hermes reads anything, with one short reply.
+  The plugin must be installed in the member profile for that (Install). A member profile whose `config.yaml` is
+  lost has no copy of the plugin once Hermes loads that profile's plugins again (a gateway restart): the file
+  enabled it there, so its members' messages are no longer dropped then. The contract tests called the runner's
+  hook method outside any profile scope, where the default profile's plugins answer, and passed for that reason;
+  they now send each message through Hermes' own ingress.
 
 ### Fixed
 
