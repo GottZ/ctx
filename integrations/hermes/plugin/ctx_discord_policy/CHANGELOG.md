@@ -6,7 +6,8 @@ Changes of the plugin from 3.0.3 on. Earlier versions are described in the commi
 
 Ready for Hermes' plugin catalog: a key Hermes main added is classified, the daily compatibility run no longer
 reports tests that have nothing to test on a Hermes release as findings, a banner in the catalog's format, and the
-README says what holds on the paths no Discord message takes (GitHub issue #591).
+README says what holds on the paths no Discord message takes (GitHub issue #591). It corrects a claim of 4.0.0 to
+4.1.1: file delivery to members does not hold without the plugin.
 
 ### Security
 
@@ -16,6 +17,19 @@ README says what holds on the paths no Discord message takes (GitHub issue #591)
   failed the check, but `member_profile_keys` could allow it. Executed on Hermes main: in a prepared member profile
   the widest value starts no MCP server (no plugin a member profile may enable brings one). The key is locked anyway,
   as it switches plugins' MCP servers and chooses their tools; `false` (a server turned off) passes.
+- **Correction: file delivery to members does not hold without the plugin**, as the README and the manifest of
+  4.0.0 to 4.1.1 said. With the member profile's `gateway.strict: true` and `gateway.trust_recent_files: false`,
+  Hermes attaches no file outside its media caches to a member's answer, but it trusts the caches of every profile
+  of the Hermes root whatever `gateway.strict` says (`gateway/platforms/base.py:validate_media_delivery_path`): a
+  `MEDIA:` line in a member's answer attaches a document of the member profile's cache, the default profile's or
+  any other profile's (executed on Hermes 0.23.2 and main in a process started on the test's Hermes root, as a
+  gateway is). A member lists the member profile's cache with `@folder:`; the other profiles' caches only by a path
+  they know from elsewhere. With the plugin loaded, the member's answer loses its `MEDIA:` lines and host paths
+  before Hermes reads it, and Hermes holds the answer until then (`hold_stream`). No setting of a profile closes
+  the caches; the README lists it under "Waiting on Hermes". The contract test that claimed the opposite read
+  Hermes' delivery check in the test process, whose Hermes root was fixed at its first import, and passed for that
+  reason; it is replaced by one that runs the check in a process of its own, and a test of the plugin's filter
+  follows a member's answer through Hermes' held transform to Hermes' extraction of attachments.
 
 ### Fixed
 
@@ -42,6 +56,9 @@ README says what holds on the paths no Discord message takes (GitHub issue #591)
   no reader of its own any more: where Hermes' reader cannot be imported, a member profile's `.env` counts as
   unreadable and the profile fails its check, as for any file of its home the check cannot read. An unused helper
   that read the file directly (`dotenv_has_value`) is gone.
+- The README and the check's messages no longer say that Hermes reads `agent.disabled_toolsets` written as text as
+  one name: Hermes reads a text that holds a list literal (what `hermes config set` writes) as that list. The
+  check still asks for a YAML list, the only form the plugin adds its entries to.
 
 ### Upgrading from 4.1.1
 

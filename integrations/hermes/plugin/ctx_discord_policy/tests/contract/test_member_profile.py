@@ -1547,32 +1547,74 @@ def test_red_a_wide_good_copy_newer_than_the_prepared_file_is_what_hermes_serves
     assert "ctx_discord_policy" in prepared and served["platform_toolsets"]["discord"] == ["hermes-discord"]
 
 
-def test_without_the_plugin_an_answer_attaches_no_document_of_the_member_profiles_cache(hermes, tmp_path, monkeypatch):
-    """Without the plugin: with the plugin's gateway.strict: true and trust_recent_files: false, a ``MEDIA:`` line
-    the model writes on a member's request attaches neither another member's cached document nor one of the default
-    profile's (``gateway/platforms/base.py:validate_media_delivery_path``). With the plugin, a member's answer
-    loses its MEDIA lines as well (``dsp.turn.answer``)."""
-    import os
+# What Hermes attaches to a member's answer. ``gateway/platforms/base.py`` fixes the Hermes home and root when it is
+# imported (``_HERMES_HOME``, ``_HERMES_ROOT``, the static cache roots): a gateway process has them from its start.
+# In this test process they belong to whichever home was set at the first import, not to a test's root, so the
+# delivery check runs in a process of its own, started on the test's root as a gateway is.
+_DELIVERY_PROBE = """
+import json, sys
+from pathlib import Path
+from gateway.platforms import base
+from gateway.media_policy import media_delivery_strict
+from gateway.run import _profile_runtime_scope
 
-    from gateway.media_policy import media_delivery_strict
-    from gateway.platforms.base import validate_media_delivery_path
-    from gateway.run import _profile_runtime_scope
+home, paths = Path(sys.argv[1]), sys.argv[2:]
+with _profile_runtime_scope(home):
+    out = {"root": str(base._HERMES_ROOT), "strict": media_delivery_strict(),
+           "delivered": {p: base.validate_media_delivery_path(p) for p in paths}}
+print(json.dumps(out))
+"""
 
+
+def _delivered_in_a_gateway_process(hermes, root: Path, home: Path, paths: list[Path]) -> dict:
+    """What ``validate_media_delivery_path`` accepts in a member's turn (the profile at ``home``, Hermes' own runtime
+    scope of a routed turn), in a process whose Hermes was imported with ``HERMES_HOME`` on ``root``."""
+    import json
+    import subprocess
+    import sys
+
+    env = {**os.environ, "HERMES_HOME": str(root)}
+    done = subprocess.run([sys.executable, "-c", _DELIVERY_PROBE, str(home), *map(str, paths)], cwd=str(hermes.src),
+                          env=env, capture_output=True, text=True, timeout=120)
+    assert done.returncode == 0, (done.stdout[-2000:], done.stderr[-2000:])
+    return json.loads(done.stdout.strip().splitlines()[-1])
+
+
+def test_without_the_plugin_strict_delivery_attaches_every_profiles_cache_and_nothing_else(hermes, tmp_path,
+                                                                                             monkeypatch):
+    """Without the plugin, facts for the documentation (this test turns red when Hermes changes them). With the
+    plugin's ``gateway.strict: true`` and ``trust_recent_files: false`` in the member profile, a ``MEDIA:`` line or
+    a bare path in a member's answer attaches a document from the cache of any profile of the Hermes root: the
+    member profile's, the default profile's and a third one's (``gateway/platforms/base.py:
+    validate_media_delivery_path`` trusts ``_media_delivery_allowed_roots`` "unconditionally, regardless of mode",
+    and those are the launch home's caches and ``<root>/profiles/*/cache/*``). A file outside every cache root is
+    not attached, old or freshly written."""
     _test_home(tmp_path, monkeypatch)
     w = build_world(hermes, tmp_path, monkeypatch)
-    paths = []
-    for base in (w.root / "profiles" / "members", w.root):
-        docs = base / "cache" / "documents"
-        docs.mkdir(parents=True, exist_ok=True)
-        path = docs / "doc_0a1b2c_report.txt"
+    from hermes_cli.profiles import create_profile
+
+    create_profile("third", no_alias=True, no_skills=True, seed_model=False)
+    old = time.time() - 86400
+    files = {}
+    for name, folder in (("member cache", w.root / "profiles" / "members" / "cache" / "documents"),
+                         ("default cache", w.root / "cache" / "documents"),
+                         ("third profile cache", w.root / "profiles" / "third" / "cache" / "documents"),
+                         ("old outside", tmp_path / "host"), ("fresh outside", tmp_path / "host")):
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / f"doc_0a1b2c3d4e5f_{name.replace(' ', '_')}.txt"
         path.write_text(f"{STAGED_MARK}\n", encoding="utf-8")
-        os.utime(path, (time.time() - 86400, time.time() - 86400))         # not a recent file
-        paths.append(path)
-    event = event_for(w, message(w, w.d.member, w.d.channel, 397, "hello"))
-    with _profile_runtime_scope(w.runner._resolve_profile_home_for_source(event.source)):
-        assert media_delivery_strict() is True
-        assert validate_media_delivery_path(str(paths[0])) is None
-        assert validate_media_delivery_path(str(paths[1])) is None
+        if name != "fresh outside":
+            os.utime(path, (old, old))
+        files[name] = path
+    seen = _delivered_in_a_gateway_process(hermes, w.root, w.root / "profiles" / "members", list(files.values()))
+    hermes.write_report("media-delivery", seen)
+    assert Path(seen["root"]).resolve() == w.root.resolve(), seen          # Hermes' root as a gateway's start fixes it
+    assert seen["strict"] is True, seen
+    delivered = {name: seen["delivered"][str(path)] for name, path in files.items()}
+    assert delivered == {"member cache": str(files["member cache"].resolve()),
+                         "default cache": str(files["default cache"].resolve()),
+                         "third profile cache": str(files["third profile cache"].resolve()),
+                         "old outside": None, "fresh outside": None}, delivered
 
 
 # ── the operator's account: credits notices ─────────────────────────────────────────────────────────

@@ -210,8 +210,8 @@ def toolsets_off_form_problem(config: Any) -> Optional[str]:
     value = agent.get(TOOLSETS_OFF_KEY.split(".", 1)[1]) if isinstance(agent, dict) else None
     if value is None or isinstance(value, list):
         return None
-    return (f"{TOOLSETS_OFF_KEY} is not a YAML list (Hermes reads a text as one name; `hermes config set` stores a "
-            "list as text): write it as a list in config.yaml, then apply")
+    return (f"{TOOLSETS_OFF_KEY} is not a YAML list (the plugin adds its entries to a YAML list only; `hermes config "
+            "set` stores a list as text): write it as a list in config.yaml, then apply")
 
 
 _COMPUTE = object()

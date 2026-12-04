@@ -236,7 +236,8 @@ def test_the_operator_may_turn_off_more_toolsets():
 
 
 def test_a_text_is_no_list_of_toolsets():
-    """Hermes reads a text as one name (``parse_config_string_list``); ``hermes config set`` writes lists as text."""
+    """A text is no YAML list, whatever Hermes makes of it (``parse_config_string_list``: one name, or a list literal
+    as ``hermes config set`` writes lists): the plugin adds its entries to a YAML list only."""
     for value in ("x_search,terminal,operator_tools", "['x_search', 'terminal', 'operator_tools']", ""):
         found = findings(_off(value), context=OFF_CTX)
         assert paths(found) == [("agent.disabled_toolsets", REQUIRED)] and "not a YAML list" in found[0].text, value

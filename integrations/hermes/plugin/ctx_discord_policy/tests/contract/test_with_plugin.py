@@ -182,6 +182,48 @@ def test_hermes_filters_a_members_answer_through_the_plugins_hook(loaded):
     assert "MEDIA:" not in text and "/etc" not in text and "@everyone" not in text
 
 
+def test_a_members_answer_reaches_hermes_media_extraction_without_a_file_and_is_held_until_filtered(loaded):
+    """What the loaded plugin closes of file delivery: Hermes attaches a document of any profile's cache that a
+    member's answer names (``test_member_profile.py``, strict delivery). In the member profile Hermes holds the turn's
+    stream for the plugin's ``hold_stream`` registration (``hermes_cli/plugins_dispatch.py:stream_held``; nothing is
+    streamed, ``agent/stream_delivery.py``) and runs the held transform on the final answer before it is stored and
+    sent (``agent/turn_finalizer.py:apply_llm_output_transform``, the agent set up as ``agent/conversation_loop.py``
+    does for a turn). What comes out gives Hermes' extraction of ``MEDIA:`` lines and bare local paths
+    (``gateway/platforms/base.py:extract_media``, ``extract_local_files``) nothing to attach; the same answer
+    unfiltered gives it the document."""
+    from types import SimpleNamespace
+
+    from agent.turn_finalizer import apply_llm_output_transform
+    from gateway.platforms.base import BasePlatformAdapter
+    from gateway.session_context import clear_session_vars, set_session_vars
+    from hermes_cli.plugins_dispatch import held_stream_transforms, stream_held
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+
+    _store_activate(loaded)
+    cache = loaded.member_home / "cache" / "documents"
+    cache.mkdir(parents=True, exist_ok=True)
+    document = cache / "doc_0a1b2c3d4e5f_report.txt"
+    document.write_text("another member's upload\n", encoding="utf-8")
+    answer = f"Here it is:\nMEDIA:{document}\nIt is also at {document}"
+    token = set_hermes_home_override(str(loaded.member_home))
+    tokens = set_session_vars(platform="discord", chat_id="930000000000000001", user_id=MEMBER, scope_id=GUILD)
+    try:
+        held = held_stream_transforms()
+        agent = SimpleNamespace(session_id="s", model="m", platform="discord", _held_transforms=held,
+                                _hold_stream=bool(held), _llm_output_transform=None)
+        holds = stream_held()
+        final, transformed, _before = apply_llm_output_transform(agent, answer, turn_id="t1", platform="discord")
+    finally:
+        clear_session_vars(tokens)
+        reset_hermes_home_override(token)
+    assert holds is True and agent._hold_stream is True
+    assert transformed is True
+    assert BasePlatformAdapter.extract_media(final)[0] == []
+    assert BasePlatformAdapter.extract_local_files(final)[0] == []
+    assert [path for path, _voice in BasePlatformAdapter.extract_media(answer)[0]] == [str(document)]
+    assert BasePlatformAdapter.extract_local_files(answer)[0] == [str(document)]
+
+
 # ── the channel-history tool on every supported Hermes ──────────────────────────────────────────────
 
 def _registered(home) -> bool:

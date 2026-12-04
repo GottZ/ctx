@@ -821,16 +821,17 @@ def _names(names: list[str]) -> str:
 
 def _at_least(path: Path_, value: Any, spec: Required, context: Context, present: bool) -> Optional[Finding]:
     """The finding for a list that must hold at least the names ``context`` gives (``agent.disabled_toolsets``),
-    or None. A YAML list only: Hermes reads a text as a single name (``agent/skill_utils.py:
-    parse_config_string_list``; ``hermes config set`` stores a list as text), and the plugin does not rewrite one."""
+    or None. A YAML list only: the plugin adds its entries to nothing else and does not rewrite a text (Hermes reads
+    a text as a single name, or as a list when it holds a list literal, ``agent/skill_utils.py:
+    parse_config_string_list``; ``hermes config set`` stores a list that way)."""
     name = dotted(path)
     wanted = context.toolsets_off if spec.value is TOOLSETS_OFF else spec.value
     if wanted is None:
         return Finding(name, REQUIRED, f"{name} cannot be checked: which toolsets Hermes could give a member's "
                                        "Discord turn cannot be known")
     if present and value is not None and not isinstance(value, list):
-        return Finding(name, REQUIRED, f"{name} is {_shown(value)}, not a YAML list: Hermes reads a text as one name; "
-                                       "write it as a list in config.yaml, then apply")
+        return Finding(name, REQUIRED, f"{name} is {_shown(value)}, not a YAML list: the plugin adds its entries to a "
+                                       "YAML list only; write it as a list in config.yaml, then apply")
     have = {str(v).strip() for v in value} if isinstance(value, list) else set()
     missing = sorted(set(wanted) - have)
     if not missing:
