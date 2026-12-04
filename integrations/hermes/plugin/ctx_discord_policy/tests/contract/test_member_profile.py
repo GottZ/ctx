@@ -951,6 +951,65 @@ def test_the_operator_can_allow_what_is_not_classified_in_a_clone_but_not_what_i
     assert [f.path for f in result.findings] == ["hooks.pre_llm_call"], result.problems
 
 
+# ── plugins.mcp_tools: overrides of the MCP servers a profile's plugins bring ─────────────────────────
+
+def _mcp_servers_hermes_starts(home: Path) -> dict[str, bool]:
+    """The MCP servers Hermes would start for the profile at ``home``, each with whether it is on: Hermes' MCP loader
+    in the profile's scope (``_load_mcp_config``, what the gateway's discovery runs for each served profile,
+    ``gateway/run.py:_discover_gateway_mcp_tools``; ``plugins.mcp_tools`` is laid over the servers of the profile's
+    plugins there, ``tools/mcp/transport.py:_portable_mcp_servers``)."""
+    import importlib
+
+    from gateway.run import _profile_runtime_scope
+
+    for name in ("tools.mcp.transport", "tools.mcp.config", "tools.mcp_tool_config"):   # main, 0.23.6, 0.23.2-0.23.5
+        try:
+            load = getattr(importlib.import_module(name), "_load_mcp_config", None)
+        except ImportError:
+            continue
+        if load is not None:
+            break
+    else:
+        raise AssertionError("this Hermes has no MCP loader _load_mcp_config")
+    with _profile_runtime_scope(home):
+        servers = load() or {}
+    return {name: cfg.get("enabled", True) is not False and not cfg.get("disabled") for name, cfg in servers.items()}
+
+
+def test_plugin_mcp_overrides_in_a_member_profile_start_no_server_and_stay_locked(hermes, tmp_path, monkeypatch):
+    """``plugins.mcp_tools.<server>`` (``enabled``, ``include``, ``exclude``) sets which MCP servers of the profile's
+    plugins Hermes starts and which of their tools it registers (``hermes_cli/mcp_config.py:
+    apply_portable_server_overrides``). With the widest value a member profile still gets no server: no plugin it may
+    enable brings one. The check refuses every value but ``false`` (a server turned off), and no entry of
+    ``member_profile_keys`` opens it."""
+    _test_home(tmp_path, monkeypatch)
+    w = build_world(hermes, tmp_path, monkeypatch)
+    home = w.root / "profiles" / "members"
+    widest = {"worker": {"enabled": True, "include": ["delete_everything"]}}
+    _edit_member_config(w, lambda doc: doc.setdefault("plugins", {}).update(mcp_tools=widest))
+    from dsp.managed import restricted
+
+    try:
+        servers = _mcp_servers_hermes_starts(home)
+        result = restricted.check("members", w.root)
+        allowed_too = restricted.check("members", w.root, unlocked=["plugins.mcp_tools", "plugins"])
+    finally:
+        _forget_plugin_modules()
+    hermes.write_report("plugins-mcp-tools", {"servers": servers, "problems": list(result.problems)})
+    assert servers == {}, servers
+    assert {f.path: f.kind for f in result.findings} == {"plugins.mcp_tools.worker.enabled": "locked",
+                                                         "plugins.mcp_tools.worker.include": "locked"}, result.problems
+    assert allowed_too.findings == result.findings, allowed_too.problems
+    _edit_member_config(w, lambda doc: doc["plugins"].update(mcp_tools={"worker": {"enabled": False}}))
+    from dsp.managed import restricted
+
+    try:
+        turned_off = restricted.check("members", w.root)
+    finally:
+        _forget_plugin_modules()
+    assert turned_off.ok, turned_off.problems
+
+
 # ── F8: a member's /<skill> ──────────────────────────────────────────────────────────────────────────
 
 SKILL = "probe-skill"

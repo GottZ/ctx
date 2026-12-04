@@ -57,7 +57,10 @@ def test_red_a_new_key_is_reported():
                "agent": {**DEFAULT_CONFIG["agent"], "brand_new_knob": 1},
                # a block whose own path a rule covers (model: <name>), given as a mapping with a key nobody classified
                "model": {"default": "m", "provider": "p", "brand_new_knob": 1}}
-    assert unclassified_defaults(widened) == ["agent.brand_new_knob", "brand_new_feature", "model.brand_new_knob"]
+    # A key of the tested Hermes that is not classified yet is the test above's finding, not this one's.
+    known = set(unclassified_defaults(DEFAULT_CONFIG))
+    added = [key for key in unclassified_defaults(widened) if key not in known]
+    assert added == ["agent.brand_new_knob", "brand_new_feature", "model.brand_new_knob"]
 
 
 def test_every_block_with_a_rule_on_its_own_path_and_rules_below_it_is_looked_at_key_by_key():

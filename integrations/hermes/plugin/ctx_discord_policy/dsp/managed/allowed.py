@@ -352,6 +352,12 @@ RULES += _rules(LOCKED, "plugins.host", "an argv prefix the plugin host process 
 RULES += _rules(LOCKED, _under("plugins.entries.*", "allow_tool_override granted_capabilities fork_tools "
                                                     "mcp_allowlist llm allow_gateway_injection allow_platform_actions"),
                 "widens what a loaded plugin may do", "hermes_cli/plugins.py:82; hermes_cli/plugins_injection.py:38")
+# enabled, include and exclude per MCP server of the profile's plugins, laid over them in each served profile's MCP
+# discovery. A member profile enables no plugin that brings a server; false (a server turned off) does no harm.
+RULES += _rules(LOCKED, "plugins.mcp_tools",
+                "switches the MCP servers of the profile's plugins on and chooses which of their tools Hermes registers",
+                "hermes_cli/mcp_config.py:apply_portable_server_overrides; tools/mcp/transport.py:_portable_mcp_servers; "
+                "gateway/run.py:_discover_gateway_mcp_tools")
 
 # secrets
 RULES += _rules(LOCKED, "secrets", "runs a secret manager's command on the host when the profile is entered",

@@ -76,8 +76,8 @@ adds keeps member profiles closed until it is classified. A profile passes only 
   `hooks_auto_accept`, secret managers (`secrets`), `gateway.proxy_url`, `gateway.media_delivery_allow_dirs`, a
   platform block and any platform's `enabled` or `token` (a bot of the profile's own), `model.codex_bin`,
   `providers.*.key_cmd`, `plugins.host`, the keys under `plugins.entries.*` that widen what a plugin may do,
-  `security.allow_private_urls`, `security.fake_ip_ranges`, `skills.inline_shell`, further skill sources, and
-  speech command providers;
+  the switches and tool filters of plugins' MCP servers (`plugins.mcp_tools`), `security.allow_private_urls`,
+  `security.fake_ip_ranges`, `skills.inline_shell`, further skill sources, and speech command providers;
 - **the values the plugin writes are there** (above), and nothing allows them away;
 - **every other key is one you allowed** in the setting `member_profile_keys` (below). Everything else, a key no
   one classified included, is a finding: `hermes ctx-discord-policy check-profile <profile>` names each;
