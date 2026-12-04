@@ -570,6 +570,15 @@ loaded plugin holds those references back ("Without the plugin").
   profile, keeps members of different servers from each other's attachments either way (a server whose members run
   in the general member profile shares them with everyone the catch-all route takes), but not from those pastes,
   which every member profile reaches.
+- **Sessions that no Discord message starts.** `pre_gateway_dispatch` sees what Hermes' platform adapters hand the
+  gateway. The API server's sessions, cron jobs and local CLI, TUI and Desktop sessions take their input from the
+  API client, the job's own prompt or the person at the host, in the profile the request names (`/p/<profile>/`),
+  the job belongs to (a member profile that passes its check has no cron jobs) or that person starts. A member's text
+  reaches such a turn when someone continues a member's session there, as its
+  history (on the API server only with its key, `X-Hermes-Session-Id`). The plugin's hooks act on Discord turns only:
+  on these paths Hermes' own rules apply, and the plugin does nothing. A follow-up a member sends while their
+  session runs a turn, which Hermes queues past `pre_gateway_dispatch`, and what holds while the plugin is not
+  loaded: "Without the plugin".
 - **Authority lives on the host.** Operators come from the Hermes configuration only; the plugin's own files
   hold server settings, never authority. The member role says who may talk; it never grants tools.
 - **No Hermes code is changed.** The plugin wraps no Hermes function, assigns nothing to a Hermes class or module,
@@ -706,7 +715,7 @@ loaded plugin holds those references back ("Without the plugin").
 |---|---|---|
 | `main` | daily, and on every change (reported there, it does not block) | the daily run reports drift as an issue in [GottZ/ctx](https://github.com/GottZ/ctx/issues?q=label%3Actx_discord_policy) with the label `ctx_discord_policy` |
 | latest three releases | daily | a security or infrastructure finding turns the run red |
-| v0.23.5 | on every change | |
+| v0.23.6 | on every change | the latest release |
 | v0.23.2 | on every change | oldest supported version |
 
 ## License

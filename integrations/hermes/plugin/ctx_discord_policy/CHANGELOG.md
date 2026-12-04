@@ -2,6 +2,47 @@
 
 Changes of the plugin from 3.0.3 on. Earlier versions are described in the commit history of this directory.
 
+## 4.1.2
+
+Ready for Hermes' plugin catalog: a key Hermes main added is classified, the daily compatibility run no longer
+reports tests that have nothing to test on a Hermes release as findings, a banner in the catalog's format, and the
+README says what holds on the paths no Discord message takes (GitHub issue #591).
+
+### Security
+
+- **`plugins.mcp_tools` is locked in member profiles.** Hermes main reads `enabled`, `include` and `exclude` per MCP
+  server of a profile's plugins there (`hermes_cli/mcp_config.py:apply_portable_server_overrides`, laid over the
+  servers in each served profile's MCP discovery). 4.1.1 did not classify the key: a member profile that carried it
+  failed the check, but `member_profile_keys` could allow it. Executed on Hermes main: in a prepared member profile
+  the widest value starts no MCP server (no plugin a member profile may enable brings one). The key is locked anyway,
+  as it switches plugins' MCP servers and chooses their tools; `false` (a server turned off) passes.
+
+### Fixed
+
+- **The daily compatibility run reported eight security findings for Hermes 0.23.4 and 0.23.5** that were none:
+  four tests of the platform plugins Hermes 0.24.0 installs into every profile skipped themselves there, and the run
+  counts every skipped contract test as a finding. Where the tested Hermes still ships QQ Bot and Weixin in its
+  core and installs neither as a plugin, the tests now assert that and pass; a Hermes whose catalog does not name
+  the plugins while its core no longer ships the platforms fails them, and every other skip stays a finding.
+- **A key Hermes adds counted twice in the daily run**: the red test of the key check compared its whole result with
+  its own made-up keys, so it failed beside the test that names the new key. It compares only what it adds.
+
+### Added
+
+- `integrations/hermes/assets/ctx_discord_policy_card.webp`: the banner in the catalog's 2:1 format, 1200 by 600.
+
+### Changed
+
+- The plugin's workflow tests Hermes v0.23.6, the latest release, on every change instead of v0.23.5; the README's
+  compatibility table says so.
+- The README's "Safety in short" says what holds for sessions no Discord message starts (the API server, cron jobs,
+  local CLI, TUI and Desktop sessions): the plugin's hooks act on Discord turns only, so there Hermes' own rules apply.
+
+### Upgrading from 4.1.1
+
+Nothing to do. A member profile that carries `plugins.mcp_tools` with anything but `false`, allowed by an entry
+of `member_profile_keys`, fails its check from now on: remove the key from that profile.
+
 ## 4.1.1
 
 Two fixes found while taking 4.1.0 into use (GitHub issue #589). The toolsets of a member profile become an
