@@ -10,6 +10,8 @@ dispatch and ``invoke_hook("transform_llm_output")``.
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from fakes.hermes_homes import PLUGIN, install_plugin, link_plugin, load_in
@@ -96,6 +98,163 @@ def _store_activate(loaded):
     ops.set_member_role(store, "910000000000000009", GUILD, GUILD, by="cli")
     ops.set_general_profile(store, "910000000000000009", "members", by="cli")
     ops.finish(store, "910000000000000009", GUILD, by="cli")
+
+
+class _Ingress:
+    """A Discord message through Hermes' own ingress: the handler Hermes installs on the bot's adapter
+    (``GatewayRunner._primary_message_handler``; with profiles multiplexed ``_make_default_profile_message_handler``,
+    which runs ``_handle_message`` in the runtime scope of the profile the message is routed to), or, while the
+    message's session runs a turn, the adapter's own entry (``BasePlatformAdapter.handle_message``) with the runner's
+    handlers installed as ``_wire_adapter_handlers`` installs them. Hermes' ingress gates run (``_hm_admit_event``:
+    ``pre_gateway_dispatch`` through ``hermes_cli.lifecycle.ainvoke_hook``, then authorization); a message they admit
+    goes on to Hermes' inbound step in the same scope (``_prepare_profile_scoped_inbound_message_text``: references
+    expanded), as the turn's preparation does; the agent loop does not run.
+
+    Recorded: the home and the plugin manager of each ``pre_gateway_dispatch`` call, the files and folders Hermes'
+    reference expansion reads, the pages it fetches (the fetcher answers :data:`FETCHED_MARK`; nothing leaves the
+    test), the replies sent through the adapter."""
+
+    def __init__(self, loaded, monkeypatch):
+        from agent import context_references as refs
+        from hermes_cli import lifecycle, plugins
+        from hermes_constants import get_hermes_home
+
+        self.loaded = loaded
+        self.calls: list = []
+        self.reads: list = []
+        self.fetches: list = []
+        self.sent: list = []
+        self.texts: list = []
+        self.admitted: list = []
+        runner, adapter = loaded.runner, loaded.adapter
+        invoke, admit = lifecycle.ainvoke_hook, runner._hm_admit_event
+        read, listing = refs._read_file_reference, refs._build_folder_listing
+
+        async def spy_invoke(hook_name, **kwargs):
+            if hook_name == "pre_gateway_dispatch":
+                self.calls.append((self.home(get_hermes_home()), self.manager(plugins.get_plugin_manager())))
+            return await invoke(hook_name, **kwargs)
+
+        async def spy_admit(event):
+            admitted = await admit(event)
+            self.admitted.append(None if admitted is None else admitted[0])
+            if admitted is not None:
+                self.texts.append(await self._prepare(admitted[0]))
+            return None                                                   # the turn after the gates: not here
+
+        def spy_read(ref, path, *args, **kwargs):
+            self.reads.append(str(path))
+            return read(ref, path, *args, **kwargs)
+
+        def spy_listing(path, *args, **kwargs):
+            self.reads.append(str(path))
+            return listing(path, *args, **kwargs)
+
+        async def fetch(url):
+            self.fetches.append(url)
+            return FETCHED_MARK
+
+        async def send(chat_id, content, reply_to=None, metadata=None):
+            self.sent.append((str(chat_id), content, reply_to))
+
+        async def context_length(source, session_key):
+            return 100000
+
+        # plumbing (by hand): spies that record and call through, the turn stopped after Hermes' gates, the page
+        # fetcher and the adapter's send (no network, no Discord connection), the model's context length the
+        # runner asks its model metadata for, a session authority (every gateway start creates one,
+        # gateway/run_runtime.py:initialize_gateway_runtime) and the runner's flag GatewayRunner.__init__ sets
+        monkeypatch.setattr(lifecycle, "ainvoke_hook", spy_invoke)
+        monkeypatch.setattr(runner, "_hm_admit_event", spy_admit)
+        monkeypatch.setattr(refs, "_read_file_reference", spy_read)
+        monkeypatch.setattr(refs, "_build_folder_listing", spy_listing)
+        monkeypatch.setattr(refs, "_default_url_fetcher", fetch)
+        monkeypatch.setattr(adapter, "send", send)
+        monkeypatch.setattr(runner, "_inbound_model_context_length", context_length, raising=False)
+        monkeypatch.setattr(runner, "session_authority", SimpleNamespace(stand_in=True), raising=False)
+        if not hasattr(runner, "_draining"):
+            monkeypatch.setattr(runner, "_draining", False, raising=False)
+        adapter.set_message_handler(runner._primary_message_handler())
+        adapter.set_busy_session_handler(runner._primary_busy_session_handler())
+
+    def home(self, path) -> str:
+        resolved = Path(str(path)).resolve()
+        return {self.loaded.root.resolve(): "default", self.loaded.member_home.resolve(): "members"}.get(
+            resolved, str(resolved))
+
+    def manager(self, manager) -> str:
+        return {id(self.loaded.root_manager): "default", id(self.loaded.member_manager): "members"}.get(
+            id(manager), "another")
+
+    async def _prepare(self, event) -> str:
+        return str(await self.loaded.runner._prepare_profile_scoped_inbound_message_text(
+            event=event, source=event.source, history=[]) or "")
+
+    def deliver(self, event, *, busy: bool = False):
+        """``(the event Hermes admitted or None, the replies sent, the text of its turn or None)`` for ``event``."""
+        from gateway.platforms.base import BasePlatformAdapter
+
+        adapter = self.loaded.adapter
+        before_sent, before_admitted, before_texts = len(self.sent), len(self.admitted), len(self.texts)
+
+        async def run():
+            if busy:
+                adapter._active_sessions[adapter._event_session_key(event)] = asyncio.Event()
+                await BasePlatformAdapter.handle_message(adapter, event)
+                for _ in range(100):
+                    pending = [task for task in list(adapter._background_tasks) if not task.done()]
+                    if not pending:
+                        break
+                    await asyncio.wait(pending, timeout=0.1)
+            else:
+                await adapter._message_handler(event)
+            for _ in range(3):
+                await asyncio.sleep(0)                                    # the reply the plugin schedules
+
+        asyncio.run(run())
+        admitted = self.admitted[before_admitted:]
+        texts = self.texts[before_texts:]
+        return (admitted[-1] if admitted else None), self.sent[before_sent:], (texts[-1] if texts else None)
+
+
+def _ingress(loaded, monkeypatch) -> _Ingress:
+    if getattr(loaded, "ingress", None) is None:
+        loaded.ingress = _Ingress(loaded, monkeypatch)
+    return loaded.ingress
+
+
+def test_hermes_runs_pre_gateway_dispatch_in_the_profile_a_message_is_routed_to(loaded, monkeypatch):
+    """Where Hermes asks plugins about a Discord message: in the runtime scope of the profile its route leads to,
+    with that profile's plugin manager (``hermes_cli/plugins.py:get_plugin_manager``, one per home). A member's
+    message, also one sent while their session runs a turn (Hermes' session authority takes it through the same
+    handler), is asked in the member profile; an operator's in the default profile. A command sent while a turn
+    runs, a skill's among them, is not asked at all (``gateway/run_busy.py:_handle_active_session_busy_message``):
+    it reaches Hermes' skill handling in the member profile's scope."""
+    from hermes_constants import get_hermes_home
+
+    _store_activate(loaded)
+    ingress = _ingress(loaded, monkeypatch)
+    member = event_for(loaded, message(loaded, loaded.d.member, loaded.d.channel, 280, "hello"))
+    operator = event_for(loaded, message(loaded, loaded.d.operator, loaded.d.channel, 281, "hello"))
+    assert (member.source.profile, operator.source.profile) == ("members", "default")
+    ingress.deliver(member)
+    assert ingress.calls == [("members", "members")]
+    ingress.deliver(operator)
+    assert ingress.calls[1:] == [("default", "default")]
+    follow_up = event_for(loaded, message(loaded, loaded.d.member, loaded.d.channel, 282, "and more"))
+    ingress.deliver(follow_up, busy=True)
+    assert ingress.calls[2:] == [("members", "members")]
+    skills = []
+
+    async def busy_skill(event, source, session_key, adapter=None):
+        skills.append((event.get_command(), ingress.home(get_hermes_home())))
+        return True, None
+
+    # plumbing (by hand): Hermes' mid-turn skill handling, recorded and stopped there
+    monkeypatch.setattr(loaded.runner, "_busy_skill_turn", busy_skill)
+    command = event_for(loaded, message(loaded, loaded.d.member, loaded.d.channel, 283, "/hermes-agent help"))
+    ingress.deliver(command, busy=True)
+    assert ingress.calls[3:] == [] and skills == [("hermes-agent", "members")]
 
 
 def _dispatch(loaded, event):
