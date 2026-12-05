@@ -257,12 +257,14 @@ def _flat(message: Any) -> str:
     return str(message or "")
 
 
-def member_turn_refusal(instance: Instance, user_message: Any) -> Optional[str]:
+def member_turn_refusal(instance: Instance, user_message: Any, guild_id: Optional[str] = None) -> Optional[str]:
     """Why a non-operator's Discord turn in member profile ``instance`` must end before the model runs, or None:
     the profile fails its check now (a turn can reach the profile without ``pre_gateway_dispatch``: a command sent
     while the session ran a turn), or the turn's text (``user_message``, as ``pre_llm_call`` gets it: the message after
     Hermes' inbound step, references expanded) carries an ``@`` reference Hermes would expand or Hermes' marker of
-    an expansion. Fails closed."""
+    an expansion. Fails closed. ``guild_id``: the turn's server (``identity.current().guild_id``; None in a direct
+    message), the contract of wave DP-06 (a server the policy knows but does not let in ends the turn), unused
+    until it is built."""
     try:
         if not member_profile_ok(instance.profile, instance.root):
             return TURN_REFUSED
@@ -372,7 +374,7 @@ def make_pre_llm_call(instance: Instance):
             return None
         member = instance.is_member_profile()
         if member and turn.actor_id and not _is_operator(instance.root, turn.actor_id):
-            refused = member_turn_refusal(instance, user_message)
+            refused = member_turn_refusal(instance, user_message, guild_id=turn.guild_id or None)
             if refused is not None:
                 logger.info("ctx_discord_policy: a non-operator's turn in member profile %r was ended",
                             instance.profile)

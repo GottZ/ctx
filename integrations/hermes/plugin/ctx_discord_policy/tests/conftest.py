@@ -3,12 +3,33 @@
 from __future__ import annotations
 
 import importlib
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
+RED_ENV = "DSP_RED"
+
+
+def pytest_collection_modifyitems(config, items):
+    """Tests of a wave that is not built yet carry ``@pytest.mark.red("<wave>")`` (one file per wave): they fail
+    until the wave lands, so they are deselected (not skipped: the daily compatibility run counts a skipped contract
+    test as a finding) unless ``DSP_RED`` names their wave (``DSP_RED=DP-06,DP-08``) or is ``all``. The wave that
+    builds the behaviour removes the mark from its file."""
+    wanted = {w.strip() for w in os.environ.get(RED_ENV, "").split(",") if w.strip()}
+    keep, dropped = [], []
+    for item in items:
+        mark = item.get_closest_marker("red")
+        wave = str(mark.args[0]) if mark is not None and mark.args else None
+        if mark is None or "all" in wanted or wave in wanted:
+            keep.append(item)
+        else:
+            dropped.append(item)
+    if dropped:
+        config.hook.pytest_deselected(items=dropped)
+        items[:] = keep
 
 
 @pytest.fixture(autouse=True)

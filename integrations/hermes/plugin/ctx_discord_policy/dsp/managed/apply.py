@@ -223,6 +223,34 @@ def configuration_lock(root: Optional[Path] = None):
     return _file_lock(hermes_api.plugin_data_dir(root) / ledger_mod.LOCKNAME)
 
 
+@dataclass
+class DefaultWrite:
+    changes: list[Change] = field(default_factory=list)   # what ``edit`` changed in the file that was written
+    written: bool = False                                  # False: ``edit`` changed nothing, nothing was written
+    attempts: int = 0                                      # reads of the file (more than one: someone wrote between)
+
+
+def write_default(root: Optional[Path], edit: Callable[[Any], list[Change]], *, attempts: int = 3) -> DefaultWrite:
+    """The one writer of the default profile's ``config.yaml`` outside a full :func:`apply` (DP-05; later the
+    native migration's steps): read the file fresh, let ``edit`` change the document in place (it returns its
+    changes; none = nothing to write), and compare the file's signature immediately before Hermes'
+    ``atomic_config_replace``; when someone else wrote it since the read (``hermes config set``, the dashboard,
+    Hermes' own writers), read again and let ``edit`` decide anew, at most ``attempts`` reads, so their change is
+    never written back over. The caller holds :func:`configuration_lock` (other writers of the plugin wait on it;
+    Hermes' writers do not, hence the comparison).
+
+    Stub until wave DP-05: one read, ``edit``, one write, no signature comparison; nothing calls it yet. In a
+    package-managed Hermes nothing is written either way (``hermes_api.write_config_raw`` raises
+    ``ConfigNotWritable``)."""
+    base = Path(root) if root is not None else hermes_api.default_root()
+    doc = hermes_api.read_config_raw(base)
+    changes = edit(doc)
+    if not changes:
+        return DefaultWrite(attempts=1)
+    hermes_api.write_config_raw(base, doc)
+    return DefaultWrite(changes=list(changes), written=True, attempts=1)
+
+
 def apply(desired: Desired, *, root: Optional[Path] = None, dry_run: bool = False,
           start: Optional[GatewayStart] = None, now: Optional[Callable[[], float]] = None,
           check: Optional[Callable[[str], ProfileCheck]] = None, lock_held: bool = False) -> Report:

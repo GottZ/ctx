@@ -35,6 +35,17 @@ from ..store.file import _write_atomic
 SCHEMA = 1
 FILENAME = "managed.json"
 LOCKNAME = "managed.lock"
+# Top-level keys of the ledger beside ``files`` and ``routes``; :func:`load` checks only ``schema``, so a plugin
+# version that does not know a key keeps it (``intent`` and ``prune`` leave it as it is).
+# ``withdrawn``: ``{guild id: {"at": float, "reason": str, "profile": str, "roles": [str], "channels": [str]}}``,
+# the servers whose admission the plugin took out by itself because their member profile lost the second line
+# (``dsp.managed.withdraw``); the next apply lets them in again once the profile passes its check.
+WITHDRAWN = "withdrawn"
+# ``armed_after``: ``{"version": str, "at": float}``, the plugin version whose apply (not a dry run) last ran to
+# its end, whether or not it changed a file, and when: ``dsp.managed.withdraw`` acts only once an apply of the
+# running version has completed (an update of the plugin does not withdraw servers whose member profiles do not
+# carry the new version yet).
+ARMED_AFTER = "armed_after"
 
 
 def empty() -> dict[str, Any]:
@@ -96,6 +107,19 @@ def let_in(ledger: dict[str, Any]) -> set[str]:
     """The servers whose admission Hermes' configuration may hold (a ledger from before ``let_in`` existed:
     ``admitted``)."""
     return set(ledger.get("let_in", ledger.get("admitted")) or ())
+
+
+def withdrawn(ledger: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """The servers the plugin withdrew by itself (:data:`WITHDRAWN`); ``{}`` when there are none."""
+    value = ledger.get(WITHDRAWN)
+    return {str(k): dict(v) for k, v in value.items() if isinstance(v, dict)} if isinstance(value, dict) else {}
+
+
+def armed(ledger: dict[str, Any], version: str) -> bool:
+    """Whether an apply of plugin ``version`` has completed a write (:data:`ARMED_AFTER`)."""
+    value = ledger.get(ARMED_AFTER)
+    return isinstance(value, dict) and str(value.get("version") or "") == str(version) \
+        and isinstance(value.get("at"), (int, float)) and not isinstance(value.get("at"), bool)
 
 
 def intent(before: dict[str, Any], after: dict[str, Any]) -> dict[str, Any]:

@@ -372,6 +372,15 @@ def home_problems(name: str, home: Path, *, pending: bool = False, workspace_pen
     return problems
 
 
+def second_line_problems(home: Path, config: Optional[dict[str, Any]]) -> list[str]:
+    """Why the plugin's own copy would not run in the member profile whose home is ``home`` (``config``: its
+    ``config.yaml`` as plain data, None = missing or unreadable): the plugin is not installed in ``home``'s plugins
+    folder, or not in ``plugins.enabled``. Without that copy nothing of the plugin checks members' turns there.
+    One rule for the member-profile check (DP-04) and for the withdrawal (``withdraw.lost_second_line``, DP-05).
+    Stub until wave DP-04: no problem, and not part of the check yet."""
+    return []
+
+
 UNREGISTERED_TEXT = ("where the plugin's toolset is not registered (the plugin not loaded for the profile, or its tool "
                      "not registered), Hermes resolves these Discord toolsets for the profile: ")
 

@@ -394,11 +394,14 @@ def choose_general_profile(bot_id: str, profile: Optional[str], *, by: str, root
         ops.set_general_profile(store(root), bot_id, profile, by=by, expected=expected)
 
 
-def uninstall(bot_id: str, *, by: str, root: Optional[Path] = None, dry_run: bool = False) -> Report:
+def uninstall(bot_id: str, *, by: str, root: Optional[Path] = None, dry_run: bool = False,
+              force: bool = False) -> Report:
     """Every server out (unbound), then the plugin's entries out of the default profile; the entries in
     member and operator profiles go once no route of the plugin can be in force (:func:`release`). A server whose
     member role Hermes' allowlist holds by an entry the plugin cannot take out keeps its routes (see
-    :func:`deactivate`)."""
+    :func:`deactivate`). ``force`` (the CLI's ``--yes``): the contract of wave DP-33a, without effect until it is built
+    (uninstall refuses, before anything is written, what would leave Hermes admitting someone without a route or
+    with an empty admin list; ``force`` goes ahead and names the consequence)."""
     s = store(root)
     if not dry_run:
         snapshot = s.read()
