@@ -17,7 +17,7 @@ import re
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -749,3 +749,22 @@ def mcp_report(hermes_home: str) -> dict[str, Any]:
         secrets=profile_ctx_keys(name),
         servers=servers if isinstance(servers, dict) else {},
     )
+
+
+# -- access groups (contract, S1) ---------------------------------------------------------------
+# One small file per binding under <home>/ctx_state/access/<platform>-<scope_id>-<profile>.json,
+# written atomically and only when the state changes: ``bound`` or ``off: <reason>``, the rules
+# checked (E1-E7), the key digest (16 hex), tenant slug, read, write, time, base blocks loaded and
+# skipped with reason. Display only (``hermes memory status``, ``access status``): never read to
+# bind, never a key value. The binding cluster (P-C) writes through ``record_access``; the tools
+# cluster (P-E) owns the rest.
+
+
+def record_access(hermes_home: str, platform: str, scope_id: str, profile: str, result: Mapping[str, Any]) -> None:
+    """Record the state of one binding (see above). S1 stub: no-op."""
+    return None
+
+
+def read_access(hermes_home: str) -> list[Mapping[str, Any]]:
+    """Every recorded binding of the home, sorted by platform, server and profile. S1 stub: none."""
+    return []
