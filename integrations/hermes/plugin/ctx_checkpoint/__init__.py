@@ -1017,6 +1017,8 @@ class CtxCheckpointMemoryProvider(CtxMemoryProvider):
                 root=root,
                 head_id=str(receipt.head_id or "") if receipt is not None else "",
                 binding=self._pointer_binding(lease),
+                # When ctx confirmed the head: a checkpoint recorded late never replaces a later head.
+                published_at=getattr(receipt, "published_at", None) or None,
             )
             if outcome["error"]:
                 self._notify_user(_st.failure_warning(outcome, self._server_name()))

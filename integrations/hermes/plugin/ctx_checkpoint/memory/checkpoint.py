@@ -1475,6 +1475,9 @@ class ChainReceipt:
     # The chain's run, which the required facts after it continue (#299: its windows, deadline and
     # notice, against the same entry); None when nothing was written.
     run: _ChainRun | None = field(default=None, repr=False, compare=False)
+    # When ctx confirmed the head (wall clock, ``time.time()``; 0.0: no head): the outcome file keeps
+    # the head published last for a root and binding, also when an earlier one is recorded after it.
+    published_at: float = 0.0
 
     def frame(self, read_path: str = "") -> str:
         """Upstream receipt text (< 1000 chars; part IDs deliberately omitted), plus ``read_path``
@@ -2544,4 +2547,5 @@ class ChainWriter:
             windows=run.windows,
             deadline=run.deadline,
             run=run,
+            published_at=time.time(),
         )

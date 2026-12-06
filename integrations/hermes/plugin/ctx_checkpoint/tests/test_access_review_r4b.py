@@ -189,3 +189,56 @@ def test_a_checkpoint_writes_and_names_the_category_of_the_session_it_ran_for(wo
     assert _new_categories(fake, before) == {"archive-a"}, "the chain went into the category of the next session"
     assert 'category="archive-a"' in receipt and "archive-b" not in receipt, receipt
     assert _st.known_head(str(home), "s-1", binding=binding_a) == head, _st.read_state(str(home)).get("heads")
+
+
+# -- an older head recorded after a newer one does not replace it (#4816707253) --------------------
+# ctx keeps one head block per root, category and scope (an upsert keeps its id), so two checkpoints of
+# one root and binding normally publish the same head. Its id changes when the head block was archived
+# in between (the next publish creates a new one), or when the profile's key, which the digest of the
+# profile connection does not name, moved to another scope.
+
+
+def test_an_older_checkpoint_recorded_late_does_not_replace_the_newer_head(world, monkeypatch):
+    """Checkpoint A (one instance) has published head H1 and stops before it records it; the head
+    block is archived; checkpoint B (another instance of the same session) publishes H2 and records it.
+    A's late record must leave H2 as the head the next prompt names."""
+    fake, _host, home = world
+    monkeypatch.setattr(pc._PKG, "_host_compaction_wait_s", lambda: None, raising=False)
+    first, second = _profile_session(home), _profile_session(home)
+    binding = first._pointer_binding()
+    assert second._pointer_binding() == binding, "guard: one root, one binding"
+    arrived, go = r3._outcome_barrier(first)
+    t1, box = _run(lambda: first.on_pre_compress(pc._messages(tag="a"), require_checkpoint=True))
+    assert arrived.wait(WAIT_S)
+    old = next(block for block in fake.blocks.values() if block["title"].startswith("Compaction checkpoint head"))
+    old["archived"] = True  # an operator archived the head: the next publish creates a new head block
+    new = second.on_pre_compress(pc._messages(tag="b"), require_checkpoint=True).split("`")[1]
+    assert new != old["id"] and _st.known_head(str(home), "s-1", binding=binding) == new
+    go.set()
+    assert _joined(t1, box).split("`")[1] == old["id"]
+    assert _st.known_head(str(home), "s-1", binding=binding) == new, _st.read_state(str(home)).get("heads")
+    assert new in second.system_prompt_block() and old["id"] not in second.system_prompt_block()
+
+
+def _outcome(head: str) -> dict:
+    return {"at": "2026-12-07T00:00:00Z", "mode": "required", "context": "cli/?", "ok": True, "head_id": head}
+
+
+def test_the_head_record_follows_publication_order_per_root_and_binding(tmp_path):
+    """Under the status lock: a head published earlier than the one held for the same root and binding
+    is not taken; a later one is; another root, another binding, or a held head without a publication
+    time (written before) are replaced as before."""
+    home = str(tmp_path)
+    h1, h2, h3, h4 = (f"019f7000-0000-7000-8000-00000000000{n}" for n in range(1, 5))
+    _st.record_checkpoint(home, _outcome(h2), root="r", head_id=h2, binding="b", published_at=2.0)
+    _st.record_checkpoint(home, _outcome(h1), root="r", head_id=h1, binding="b", published_at=1.0)
+    assert _st.known_head(home, "r", binding="b") == h2, "an older publication replaced the newer head"
+    assert _st.read_state(home)["last_checkpoint"]["head_id"] == h1, "the outcome itself is still recorded"
+    _st.record_checkpoint(home, _outcome(h3), root="r", head_id=h3, binding="b", published_at=3.0)
+    assert _st.known_head(home, "r", binding="b") == h3
+    _st.record_checkpoint(home, _outcome(h1), root="other", head_id=h1, binding="b", published_at=1.0)
+    assert _st.known_head(home, "other", binding="b") == h1 and _st.known_head(home, "r", binding="b") == h3
+    _st.record_checkpoint(home, _outcome(h4), root="r", head_id=h4, binding="c", published_at=0.5)
+    assert _st.known_head(home, "r", binding="c") == h4, "another binding's head is replaced as before"
+    _st.record_checkpoint(home, _outcome(h2), root="r", head_id=h2, binding="c")
+    assert _st.known_head(home, "r", binding="c") == h2, "a head without a publication time is taken as before"

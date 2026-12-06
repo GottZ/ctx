@@ -539,13 +539,20 @@ def _state_lock(directory: Path, lock_file: str = STATE_LOCK_FILE) -> Iterator[N
 
 
 def record_checkpoint(
-    hermes_home: str, outcome: dict[str, Any], *, root: str = "", head_id: str = "", binding: str = ""
+    hermes_home: str,
+    outcome: dict[str, Any],
+    *,
+    root: str = "",
+    head_id: str = "",
+    binding: str = "",
+    published_at: float | None = None,
 ) -> None:
     """Replace the outcome file atomically (mode 0600): ``last_checkpoint`` is this outcome,
     ``last_failure`` the latest outcome with an error (kept when this one succeeded, so a session
     that keeps failing stays visible next to others that succeed), ``heads`` the checkpoint head
     of each root session (``head_id`` of this attempt's chain under ``root``, when it wrote one,
-    with the ``binding`` it was written through).
+    with the ``binding`` it was written through and when ctx confirmed it, ``published_at``: a head
+    published before the one held for the same root and binding is not taken).
     Reading the previous state and the replacement run under :func:`_state_lock`. Never raises:
     the checkpoint path must not depend on a writable state directory."""
     if not hermes_home:
@@ -553,22 +560,41 @@ def record_checkpoint(
     path = status_path(hermes_home)
     try:
         with _state_lock(path.parent):
-            _replace_state(hermes_home, path, outcome, root=root, head_id=head_id, binding=binding)
+            _replace_state(
+                hermes_home, path, outcome, root=root, head_id=head_id, binding=binding, published_at=published_at
+            )
     except Exception:
         logger.debug("ctx_checkpoint: outcome file not written: %s", path, exc_info=True)
 
 
-def _known_heads(state: dict[str, Any], root: str, head_id: str, binding: str) -> dict[str, Any]:
-    """``heads`` of the previous state with ``root`` → ``head_id`` (and ``binding``) set when given,
-    the :data:`KNOWN_HEADS_MAX` roots checkpointed last."""
+def _published_before(held: Any, binding: str, published_at: float | None) -> bool:
+    """Whether a head of ``binding`` published at ``published_at`` is older than the ``held`` record of
+    its root: same binding, both times known, and this one earlier."""
+    return (
+        isinstance(held, dict)
+        and str(held.get("binding") or "") == binding
+        and published_at is not None
+        and isinstance(held.get("published_at"), (int, float))
+        and published_at < held["published_at"]
+    )
+
+
+def _known_heads(
+    state: dict[str, Any], root: str, head_id: str, binding: str, published_at: float | None = None
+) -> dict[str, Any]:
+    """``heads`` of the previous state with ``root`` → ``head_id`` (and ``binding``, ``published_at``)
+    set when given, unless the record of ``root`` holds a later head of the same binding; the
+    :data:`KNOWN_HEADS_MAX` roots checkpointed last."""
     raw = state.get("heads")
     heads = {
         key: value
         for key, value in (raw.items() if isinstance(raw, dict) else ())
         if isinstance(value, dict) and isinstance(value.get("at"), (int, float))
     }
-    if root and head_id:
+    if root and head_id and not _published_before(heads.get(root), binding, published_at):
         heads[root] = {"head_id": head_id, "binding": binding, "at": time.time()}
+        if published_at is not None:
+            heads[root]["published_at"] = published_at
     if len(heads) > KNOWN_HEADS_MAX:
         keep = set(sorted(heads, key=lambda key: heads[key]["at"], reverse=True)[:KNOWN_HEADS_MAX])
         heads = {key: value for key, value in heads.items() if key in keep}
@@ -589,14 +615,21 @@ def known_head(hermes_home: str, root: str, *, binding: str = "") -> str:
 
 
 def _replace_state(
-    hermes_home: str, path: Path, outcome: dict[str, Any], *, root: str = "", head_id: str = "", binding: str = ""
+    hermes_home: str,
+    path: Path,
+    outcome: dict[str, Any],
+    *,
+    root: str = "",
+    head_id: str = "",
+    binding: str = "",
+    published_at: float | None = None,
 ) -> None:
     previous = read_state(hermes_home)
     state: dict[str, Any] = {"last_checkpoint": outcome}
     failure = outcome if outcome.get("error") else previous.get("last_failure")
     if isinstance(failure, dict):
         state["last_failure"] = failure
-    heads = _known_heads(previous, root, head_id, binding)
+    heads = _known_heads(previous, root, head_id, binding, published_at)
     if heads:
         state["heads"] = heads
     state["updated"] = time.time()
