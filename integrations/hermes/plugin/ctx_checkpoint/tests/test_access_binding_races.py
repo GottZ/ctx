@@ -1,0 +1,316 @@
+"""The group binding under concurrency and failure (GottZ/ctx#596 review): every path that sends for
+a group works on one snapshot of the binding the gate checked, and a stale snapshot sends nothing;
+a governed session is served only once its markers are on disk; a proof that ran out of a short
+caller budget is no answer for a caller with time left.
+
+The interleavings are made with event barriers at the named points (a blocked call, a lock that
+signals when a second thread has to wait for it), never by guessing with sleeps."""
+
+from __future__ import annotations
+
+import errno
+import threading
+
+import pytest
+import test_access_pc_binding as pc
+from fakes import access_host as ah
+from fakes.ctx_server import digest
+
+pytestmark = pytest.mark.access_cluster("P-C")
+
+world = pc.world  # the P-C world: fake ctx, host with the core PR's surface, a profile home
+_acc = ah.plugin_module(pc._PKG, "memory.access")
+_nar = ah.plugin_module(pc._PKG, "memory.narrowing")
+_client = ah.plugin_module(pc._PKG, "memory.client")
+
+A_MODS = "t:d111-mods"
+MODS_KEY = "ctx_mods_a"
+MODS_FIELDS = {"key": "CTX_KEY_111_MODS", "read": [pc.B_K], "write": A_MODS}
+WAIT_S = 20.0  # a barrier that is not reached within this fails the test (no hang)
+
+
+def _add_mods(fake, host):
+    """A second unrestricted group of server 111 with its own key, reading server B's knowledge."""
+    fake.add_key(secret=MODS_KEY, tenant="t", home=A_MODS, allowed=(pc.B_K,))
+    host.secrets.set_base({**host.secrets.var.get(), "CTX_KEY_111_MODS": MODS_KEY})
+
+
+def _ops(home):
+    return pc._provider(home, **ah.v5_kwargs(scope_id="111", group="ops", group_restricted=False, fields=pc.OPS_FIELDS))
+
+
+def _reinit_mods(provider, home):
+    provider.initialize(
+        "s-1",
+        hermes_home=str(home),
+        platform="discord",
+        agent_context="primary",
+        **ah.v5_kwargs(scope_id="111", group="mods", group_restricted=False, fields=MODS_FIELDS),
+    )
+
+
+def _run(target):
+    """``target`` on a thread of its own; returns (thread, box) with the result or the error in ``box``."""
+    box: dict = {}
+
+    def body():
+        try:
+            box["result"] = target()
+        except BaseException as exc:  # reported to the test
+            box["error"] = exc
+
+    thread = threading.Thread(target=body, name="race-t1", daemon=True)
+    thread.start()
+    return thread, box
+
+
+def _joined(thread, box):
+    thread.join(WAIT_S)
+    assert not thread.is_alive(), "the first thread did not finish"
+    if "error" in box:
+        raise box["error"]
+    return box.get("result")
+
+
+class _SignallingLock:
+    """A lock that sets ``waiting`` when a caller has to wait for it (another thread holds it)."""
+
+    def __init__(self, inner, waiting: threading.Event) -> None:
+        self._inner = inner
+        self._waiting = waiting
+
+    def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
+        if self._inner.acquire(False):
+            return True
+        if not blocking:
+            return False
+        self._waiting.set()
+        return self._inner.acquire(True, timeout)
+
+    def release(self) -> None:
+        self._inner.release()
+
+    def __enter__(self):
+        self.acquire()
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.release()
+
+
+# -- markers: a governed session is served only once its markers are on disk (#4815624943, #4815624958)
+
+
+def _disk(monkeypatch, *, another_writer_first: bool = False) -> dict:
+    """``ctx_state`` cannot be written (no space left) while ``state["full"]``; with
+    ``another_writer_first`` another process writes the same markers just before our write fails."""
+    state = {"full": True}
+    real = _acc._write_markers
+
+    def write(path, markers):
+        if not state["full"]:
+            return real(path, markers)
+        if another_writer_first:
+            real(path, markers)
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(_acc, "_write_markers", write)
+    return state
+
+
+def test_a_governed_group_is_not_served_while_its_markers_cannot_be_written(world, monkeypatch):
+    fake, _host, home = world
+    disk = _disk(monkeypatch)
+    provider = _ops(home)
+    assert provider.prefetch("plans?") == "" and provider.get_tool_schemas() == []
+    assert '"error"' in provider.handle_tool_call("ctx_query", {"text": "plans?"})
+    assert fake.count() == 0 and _acc.read_markers(str(home)) == _acc.Markers(False, False)
+    disk["full"] = False  # the next initialize tries again
+    again = _ops(home)
+    assert "alpha knowledge" in again.prefetch("plans?")
+    assert _acc.read_markers(str(home)).governed_seen is True
+
+
+def test_a_restricted_group_is_not_served_while_its_markers_cannot_be_written(world, monkeypatch):
+    fake, _host, home = world
+    pc._config(home, settings="    restricted_allow: [recall]\n")
+    _disk(monkeypatch)
+    provider = pc._member(home, {**pc.MEMBER_FIELDS, "recall": True})
+    assert provider.prefetch("rules?") == "" and fake.count() == 0
+
+
+def test_markers_another_writer_raised_meanwhile_count(world, monkeypatch):
+    """Guard: our write fails, but a re-read finds the markers another process wrote just before."""
+    _fake, _host, home = world
+    _disk(monkeypatch, another_writer_first=True)
+    assert "alpha knowledge" in _ops(home).prefetch("plans?")
+
+
+@pytest.mark.parametrize("v8", [False, True], ids=["hermes-without-access-groups", "no-group-session"])
+def test_a_full_disk_changes_nothing_without_access_groups(world, monkeypatch, v8):
+    """Guard: with no access group in play no marker is needed; the profile's connection is 0.19.1's."""
+    fake, _host, home = world
+    ah.install(monkeypatch, v8=v8, secrets={"CTX_KEY": pc.PROFILE_KEY, "CTX_BASE_URL": fake.url})
+    _disk(monkeypatch)
+    provider = pc.Provider(config={"transport": "rest", "memory": True})
+    kwargs = ah.v5_kwargs() if v8 else {}
+    provider.initialize("s-1", hermes_home=str(home), platform="cli", agent_context="primary", **kwargs)
+    text = provider.prefetch("plans?")
+    assert "alpha knowledge" in text and "bravo knowledge" in text
+    assert {r.key_digest for r in fake.requests()} == {digest(pc.PROFILE_KEY)}
+
+
+# -- a proof that ran out of a short caller budget (#4815624953) ------------------------------------
+
+
+def test_a_proof_that_ran_out_of_a_short_budget_is_no_answer_for_a_caller_with_time(fake_ctx):
+    _nar.reset_proofs()
+    fake_ctx.add_key(secret=pc.OPS_A_KEY, tenant="t", home=pc.A_OPS, allowed=(pc.A_K,))
+    client = _client.CtxClient(fake_ctx.url, pc.OPS_A_KEY, narrowing=_nar.Narrowing(read=(pc.A_K,)))
+    fake_ctx.latency["/api/whoami"] = 0.5
+    with pytest.raises(_client.CtxApiError):
+        _nar.whoami_raw(client, narrowed=True, budget_s=0.05)
+    answer = _nar.whoami_raw(client, narrowed=True, budget_s=5.0)
+    assert answer["narrowed"]["read"] == [pc.A_K]
+
+
+def test_an_http_refusal_is_remembered_for_every_caller(fake_ctx):
+    """Guard: a refusal the server answered is a state of the key, whatever the caller's budget."""
+    _nar.reset_proofs()
+    key = fake_ctx.add_key(secret=pc.OPS_A_KEY, tenant="t", home=pc.A_OPS, allowed=(pc.A_K,))
+    client = _client.CtxClient(fake_ctx.url, pc.OPS_A_KEY, narrowing=_nar.Narrowing(read=(pc.A_K,)))
+    key.active = False
+    with pytest.raises(_client.CtxApiError):
+        _nar.whoami_raw(client, narrowed=True, budget_s=0.5)
+    key.active = True
+    fake_ctx.reset_counters()
+    with pytest.raises(_client.CtxApiError):
+        _nar.whoami_raw(client, narrowed=True, budget_s=5.0)
+    assert fake_ctx.count() == 0
+
+
+# -- one snapshot of the binding per call (#4815624950, #4815624963, #4815624964, #4815624967) ------
+
+
+def test_a_binding_published_while_it_is_turned_off_stays_off(world, monkeypatch):
+    """The proof publishes the binding; a turn-off between its check and its publication must win."""
+    fake, _host, home = world
+    fake.throttle["/api/whoami"] = 4  # the first proof gets no answer: the binding stays pending
+    provider = _ops(home)
+    assert not provider._active and provider._group is not None
+    fake.throttle.clear()
+    _nar.reset_proofs()
+    group = provider._group
+    arrived = threading.Event()
+    # Set when the turn-off has run, or when it has to wait for a lock the publication holds.
+    turned_off_or_waiting = threading.Event()
+
+    class _Proven(set):
+        def add(self, item):
+            if item == "group":
+                arrived.set()
+                assert turned_off_or_waiting.wait(WAIT_S)
+            super().add(item)
+
+    group.proven = _Proven(group.proven)
+    for name in ("_off_lock", "_binding_lock"):
+        if hasattr(provider, name):
+            setattr(provider, name, _SignallingLock(getattr(provider, name), turned_off_or_waiting))
+    t1, box = _run(lambda: provider._prove_group(group))
+    assert arrived.wait(WAIT_S)
+
+    def turn_off():
+        provider._turn_off("trip wire: a turn of another group")
+        turned_off_or_waiting.set()
+
+    t2 = threading.Thread(target=turn_off, daemon=True)
+    t2.start()
+    _joined(t1, box)
+    t2.join(WAIT_S)
+    assert not t2.is_alive()
+    assert provider._access_off and not provider._active and provider._client is None
+    fake.reset_counters()
+    assert provider.prefetch("plans?") == "" and fake.count() == 0
+
+
+def test_a_store_proof_that_ends_after_a_turn_off_sends_nothing(world, monkeypatch):
+    fake, _host, home = world
+    fields = {**pc.OPS_FIELDS, "store": pc.A_K}
+    provider = pc._provider(home, **ah.v5_kwargs(scope_id="111", group="ops", group_restricted=False, fields=fields))
+    arrived, go = threading.Event(), threading.Event()
+    real = _nar.whoami_raw
+
+    def whoami_raw(client, *, narrowed, budget_s):
+        narrowing = getattr(client, "narrowing", None)
+        if narrowed and narrowing is not None and narrowing.write == pc.A_K:  # the store client's proof
+            arrived.set()
+            assert go.wait(WAIT_S)
+        return real(client, narrowed=narrowed, budget_s=budget_s)
+
+    monkeypatch.setattr(_nar, "whoami_raw", whoami_raw)
+    fake.reset_counters()
+    t1, box = _run(lambda: provider.handle_tool_call("ctx_store", {"category": "c", "title": "t", "content": "x"}))
+    assert arrived.wait(WAIT_S)
+    provider._turn_off("narrowing_lost: an answer without the echo")
+    go.set()
+    result = _joined(t1, box)
+    assert '"error"' in result
+    assert fake.count("/api/store") == 0
+
+
+def test_a_read_tool_never_answers_from_the_binding_a_reinitialize_put_in_place(world, monkeypatch):
+    """A tool call passes the gate under group ops, the instance is built again for group mods: the
+    call must not query with the mods binding (whose key reads server B) for the ops caller."""
+    fake, host, home = world
+    _add_mods(fake, host)
+    provider = _ops(home)
+    arrived, go = threading.Event(), threading.Event()
+    real = _acc.current_access
+
+    def current_access():
+        if threading.current_thread().name == "race-t1" and not arrived.is_set():
+            arrived.set()
+            assert go.wait(WAIT_S)
+        return real()
+
+    monkeypatch.setattr(_acc, "current_access", current_access)
+    t1, box = _run(lambda: provider.handle_tool_call("ctx_search", {"query": "plans"}))
+    assert arrived.wait(WAIT_S)
+    _reinit_mods(provider, home)
+    assert provider._active, "mods is bound"
+    fake.reset_counters()
+    go.set()
+    result = _joined(t1, box)
+    assert "bravo knowledge" not in result and '"error"' in result
+    assert fake.count("/api/search") == 0
+
+
+def test_an_idle_digest_writes_only_through_the_binding_it_was_armed_under(world):
+    """The idle timer passes its generation check under group ops, the instance is built again for
+    group mods with the same session: the ops exchanges must not be stored through the mods writer."""
+    fake, host, home = world
+    _add_mods(fake, host)
+    provider = _ops(home)
+    provider.sync_turn("q", "a", messages=pc._messages(12, tag="opsx"))
+    timer = provider._idle_timer
+    assert timer is not None, "the idle timer is armed"
+    timer.cancel()
+    arrived, go = threading.Event(), threading.Event()
+    real = provider._digest_state
+
+    def digest_state(root):
+        if not arrived.is_set():
+            arrived.set()
+            assert go.wait(WAIT_S)
+        return real(root)
+
+    provider._digest_state = digest_state
+    t1, box = _run(lambda: provider._on_idle(*timer.args))
+    assert arrived.wait(WAIT_S)
+    _reinit_mods(provider, home)
+    fake.reset_counters()
+    go.set()
+    _joined(t1, box)
+    pc._settle(provider)
+    assert fake.count("/api/store") == 0
+    assert all(block["scope"] != A_MODS for block in fake.blocks.values())
