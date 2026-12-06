@@ -609,12 +609,19 @@ takes `-p`/`--profile` before the plugin sees it). The plugin never reads the co
   Nothing is written when ctx refuses (a 4xx answer; a reached `max_keys` or `max_scopes` answers 429).
   Without a clear answer (no answer in time, a 5xx or a proxy error) the set may have been created (with
   `--replace`, the earlier key of the label may already be inactive): run the same command again — it
-  deactivates the key the earlier run made, by its id, so one key per label stays active and lands in
-  the `.env`. ctx itself makes a second active key of a label when `replace_label` is not sent, so two
-  machines that provision one server with a profile of the same name at the same moment can both end
-  with a key. The `.env` is read again just before the write, so a line another writer added
-  meanwhile stays. Sessions bound with an earlier key lose ctx until their agent is rebuilt; raising
-  `ctx_checkpoint.base_rev` of the group rebuilds them at once. Refused before any request: a server id
+  deactivates, by id, the member keys of the label in the group's scope that the `.env` does not hold
+  (the earlier run's), so one key per label stays active and lands in the `.env`. Runs in one profile
+  home take turns under `ctx_state/access-provision.lock`, held from the check to the `.env` line: a
+  second run sees what the first committed, and the `.env` ends with the key ctx committed last. A run
+  that cannot have the lock within 5 s, or on a platform or file system without file locks, sends
+  nothing. Two machines share no lock: ctx itself makes a second active key of a label when
+  `replace_label` is not sent, so two machines that provision one server with a profile of the same
+  name at the same moment can both end with a key; two rotations there leave one machine with a
+  deactivated key; and a key the other machine makes for the label after a run here stopped is taken
+  for that run's key when the run is repeated here (the note does not expire). The `.env` is read again
+  just before the write, so a line another writer added meanwhile stays. Sessions bound with an earlier
+  key lose ctx until their agent is rebuilt; raising `ctx_checkpoint.base_rev` of the group rebuilds
+  them at once. Refused before any request: a server id
   or group name no scope or variable name can hold, a `--profile` other than the profile the command
   runs in where the home's profile name is known (`…/profiles/<name>` or the account's default home; run
   it with `hermes -p <profile>`), a URL that is no http(s) URL, a profile URL of plain `http://` to a
@@ -937,7 +944,7 @@ entry did not connect when Hermes started (wrong key, server down, URL wrong).
   base blocks, mode 0600, written only on a change) with the lock `access.lock`, and
   `ctx_state/access-sessions.state` (once per platform and connection: messaging sessions that ran
   without an access group, also on a Hermes without access groups). `access provision` writes one
-  line into the profile's `.env` (under `ctx_state/env-provision.lock`),
+  line into the profile's `.env` (under `ctx_state/access-provision.lock`),
   `ctx_state/access-provision.pending` (the labels it sent a set for and wrote no line for yet) and
   `memory.ctx_checkpoint.ungoverned` into `config.yaml`; `access reset-marker` writes the markers.
 - **No** shell commands, background network beyond the above, stored credentials (but the key

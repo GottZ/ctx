@@ -3,15 +3,21 @@ are made with event barriers around the manage call that changes ctx, never by g
 
 A first run never deactivates a key: only ``--replace`` sends ``replace_label``. A run that stopped
 between ctx and its ``.env`` line is repeated without a switch: the profile home recorded that it sent
-the set, and the repeat deactivates exactly the keys of that run (by id, ``api-key-update``), never a
-key of the label another machine made. ctx itself mints a key of a label that an active key already
+the set, and the repeat deactivates, by id (``api-key-update``), the member keys of the label in the
+group's scope that the ``.env`` does not hold — never a key of another group, nor one of the label this
+home sent no set for. ctx itself mints a key of a label that an active key already
 carries when ``replace_label`` is not sent (go:internal/store/keyset.go ``keysetReplaceTx`` returns
 before any check without it; ``context_api_keys.label`` is not unique, go:migrations/113_baseline.sql
 around line 5221), so two machines that serve one server with a profile of the same name can end with
-two active keys of that label; neither run deactivates the other's."""
+two active keys of that label; neither run deactivates the other's.
+
+In one profile home, runs take turns under a lock that fails closed, held from the key check through
+the requests that change ctx to the ``.env`` line: a second run sees what the first committed, and the
+``.env`` ends with the key ctx committed last. A run that cannot have the lock sends nothing."""
 
 from __future__ import annotations
 
+import errno
 import threading
 
 import pytest
@@ -244,3 +250,150 @@ def test_the_fake_deactivates_a_key_by_id_as_ctx_does(ctx):
     status, body = update({"id": member.id, "active": False})
     assert status == 200 and body["success"] is True and body["key"]["id"] == member.id
     assert body["key"]["active"] is False and not member.active
+
+
+# -- finding 4815624942: one provision at a time per profile home, check to .env line ------------
+# A run that cannot have the profile's lock within its wait (shortened here: the held run holds it until
+# the test releases it, so the wait only bounds the test) returns before it sends anything.
+
+LOCK_WAIT_S = 0.2
+
+
+def test_two_rotations_in_one_profile_home_leave_the_active_key_in_the_env(ctx, tmp_path, monkeypatch, capsys):
+    """Rotation A committed K1 at ctx and its answer is held; rotation B runs meanwhile. Without a lock
+    around request and line, B would commit K2 (deactivating K1) and save it first, then A would save
+    the inactive K1."""
+    monkeypatch.setattr(cli, "PROVISION_LOCK_WAIT_S", LOCK_WAIT_S)
+    home = _home(tmp_path)
+    assert _provision(home, "members") == 0
+    gate = _Gate(monkeypatch, "after")
+    result = gate.start(lambda: _provision(home, "members", "--replace"))
+    sent = ctx.count()
+    capsys.readouterr()
+    assert _provision(home, "members", "--replace") == 1
+    out = capsys.readouterr().out
+    assert "another provision runs in this profile" in out and "nothing was sent" in out, out
+    assert ctx.count() == sent, "the run without the lock sent a request"
+    gate.finish()
+    assert result == [0]
+    (active,) = [key for key in _labelled(ctx) if key.active]
+    assert _env(home) == f"CTX_KEY_111_MEMBERS={active.secret}\n"
+
+
+def test_two_first_runs_in_one_profile_home_do_not_share_the_variable(ctx, tmp_path, monkeypatch, capsys):
+    """Run A (group members) passed its key check and is about to send its set; run B (group mods) runs in
+    the same profile home meanwhile. Both would pass the check and write the one variable of the server and
+    profile, the later line naming the other group's key."""
+    monkeypatch.setattr(cli, "PROVISION_LOCK_WAIT_S", LOCK_WAIT_S)
+    home = _home(tmp_path)
+    gate = _Gate(monkeypatch, "before")
+    result = gate.start(lambda: _provision(home, "members"))
+    sent = ctx.count()
+    capsys.readouterr()
+    assert _provision(home, "mods") == 1
+    assert "another provision runs in this profile" in capsys.readouterr().out
+    assert ctx.count() == sent
+    gate.finish()
+    assert result == [0]
+    (key,) = _labelled(ctx)
+    assert key.active and key.home.endswith("-members") and _env(home) == f"CTX_KEY_111_MEMBERS={key.secret}\n"
+
+
+def test_the_lock_is_held_until_the_env_line_is_written(ctx, tmp_path, monkeypatch, capsys):
+    """Rotation A has its answer and is about to write its ``.env`` line (held at the write); rotation B
+    runs meanwhile. A lock released with the answer would let B commit and save its key, and A would
+    then save its own, deactivated one."""
+    monkeypatch.setattr(cli, "PROVISION_LOCK_WAIT_S", LOCK_WAIT_S)
+    home = _home(tmp_path)
+    assert _provision(home, "members") == 0
+    reached, release, held = threading.Event(), threading.Event(), {}
+    real = cli._atomic_write
+
+    def writing(path, data):
+        if threading.current_thread() is held.get("thread"):
+            reached.set()
+            assert release.wait(WAIT_S), "the write was never released"
+        return real(path, data)
+
+    monkeypatch.setattr(cli, "_atomic_write", writing)
+    result: list = []
+    run_a = threading.Thread(target=lambda: result.append(_provision(home, "members", "--replace")), daemon=True)
+    held["thread"] = run_a
+    run_a.start()
+    try:
+        assert reached.wait(WAIT_S), "rotation A never reached its .env line"
+        sent = ctx.count()
+        capsys.readouterr()
+        rc_b = _provision(home, "members", "--replace")
+        out_b = capsys.readouterr().out
+    finally:
+        release.set()
+        run_a.join(WAIT_S)
+    assert rc_b == 1 and "another provision runs in this profile" in out_b, out_b
+    assert ctx.count() == sent and result == [0]
+    (active,) = [key for key in _labelled(ctx) if key.active]
+    assert _env(home) == f"CTX_KEY_111_MEMBERS={active.secret}\n"
+
+
+def test_a_second_run_that_gets_the_lock_within_its_wait_goes_on(ctx, tmp_path, monkeypatch):
+    """The lock is held elsewhere when the run starts and freed while it waits (the barrier: its first
+    wait step); the run then takes it and provisions."""
+    fcntl = pytest.importorskip("fcntl")
+    home = _home(tmp_path)
+    (home / "ctx_state").mkdir()
+    waiting, runner = threading.Event(), {}
+    real_sleep = cli.time.sleep
+
+    def sleep(seconds):
+        if threading.current_thread() is runner.get("thread"):
+            waiting.set()
+        real_sleep(seconds)
+
+    monkeypatch.setattr(cli.time, "sleep", sleep)
+    result: list = []
+    with open(home / "ctx_state" / "access-provision.lock", "w") as other:
+        fcntl.flock(other, fcntl.LOCK_EX)
+        runner["thread"] = threading.Thread(target=lambda: result.append(_provision(home, "members")), daemon=True)
+        runner["thread"].start()
+        assert waiting.wait(WAIT_S), "the run never waited for the lock"
+        assert ctx.count() == 0
+    runner["thread"].join(WAIT_S)
+    assert result == [0] and len(_sent(ctx, "keyset-provision")) == 1
+
+
+def test_a_provision_lock_another_process_holds_changes_nothing_at_ctx(ctx, tmp_path, monkeypatch, capsys):
+    fcntl = pytest.importorskip("fcntl")
+    monkeypatch.setattr(cli, "PROVISION_LOCK_WAIT_S", LOCK_WAIT_S)
+    home = _home(tmp_path)
+    (home / "ctx_state").mkdir()
+    with open(home / "ctx_state" / "access-provision.lock", "w") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        assert _provision(home, "members") == 1
+        assert "another provision runs in this profile" in capsys.readouterr().out
+        assert ctx.count() == 0 and not (home / ".env").exists()
+    assert _provision(home, "members") == 0
+
+
+def test_a_file_system_that_refuses_the_lock_lets_provision_send_nothing(ctx, tmp_path, monkeypatch, capsys):
+    real = pytest.importorskip("fcntl")
+
+    class NoLocks:
+        LOCK_EX, LOCK_NB = real.LOCK_EX, real.LOCK_NB
+
+        @staticmethod
+        def flock(fd, operation):
+            raise OSError(errno.ENOLCK, "No locks available")
+
+    monkeypatch.setattr(cli, "fcntl", NoLocks)
+    home = _home(tmp_path)
+    assert _provision(home, "members") == 1
+    assert "cannot be locked" in capsys.readouterr().out
+    assert ctx.count() == 0 and not (home / ".env").exists()
+
+
+def test_without_a_file_lock_provision_sends_nothing(ctx, tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(cli, "fcntl", None)
+    home = _home(tmp_path)
+    assert _provision(home, "members") == 1
+    assert "no file lock" in capsys.readouterr().out
+    assert ctx.count() == 0 and not (home / ".env").exists()

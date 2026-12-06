@@ -5,8 +5,8 @@ files without network; ``check`` proves a group's fields (E1 to E7) and names ev
 the expected value, then the configuration warnings; ``provision`` computes scope names and the
 label, checks ctx's list of the tenant's keys, calls ``keyset-provision`` (``replace_label`` only with
 ``--replace``) with a tenant-admin key read from a named variable (never stored), adds the new key to
-the profile's ``.env`` and prints the ``/policy`` lines (``--emit-yaml``: the whole group entry);
-``reset-marker`` lowers the profile's markers.
+the profile's ``.env`` — check, requests and line under the profile's provision lock — and prints the
+``/policy`` lines (``--emit-yaml``: the whole group entry); ``reset-marker`` lowers the profile's markers.
 
 Every command works on the home it is given (the CLI's: the profile ``hermes -p <profile>`` runs in).
 The plugin never reads the core's ``gateway.access_groups`` (design 02 A02-L9): ``check`` takes the
@@ -34,9 +34,10 @@ import json
 import os
 import re
 import tempfile
+import time
 import urllib.error
 import urllib.request
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -45,6 +46,11 @@ from . import client as _client
 from . import config as _config
 from . import status as _status
 from .config import FACT_STATE_DIR, derive_profile_name, env_secret, umbrella_section
+
+try:
+    import fcntl
+except ImportError:  # no file lock on this platform: provision refuses (its lock fails closed)
+    fcntl = None  # type: ignore[assignment]
 
 # ctx: go/internal/handler/tenant_manage.go scopeNamePattern (name part of <slug>:<name>).
 SCOPE_NAME = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,22}[a-z0-9])?$")
@@ -69,8 +75,13 @@ KEY_VALUE = re.compile(r"^[A-Za-z0-9_.~-]{16,512}$")
 # Bound of one operator request (keyset-provision runs one transaction under the tenant's lock).
 REQUEST_TIMEOUT_S = 30.0
 _BASE_URL_ENV = re.compile(r"^(?:CTX_BASE_URL|CTX_BASE_URL_[A-Z0-9_]+)$")
-# Serializes this tool's writes of a profile's .env (in ctx_state/; Hermes' own writers take none).
-ENV_LOCK_FILE = "env-provision.lock"
+# One provision at a time per profile home (in ctx_state/): its key check, the requests that change ctx,
+# its .env line and its record run under this lock, which fails closed — a run that cannot have it
+# within PROVISION_LOCK_WAIT_S sends nothing. Hermes' own .env writers take no lock. It binds the runs of
+# one machine; runs on two machines share none.
+PROVISION_LOCK_FILE = "access-provision.lock"
+PROVISION_LOCK_WAIT_S = 5.0
+PROVISION_LOCK_POLL_S = 0.05
 # The labels this profile home sent a keyset-provision for and wrote no .env line for yet (in ctx_state/,
 # a JSON object label -> time; no .json name, so the state pruning keeps it). Only a key of such a run is
 # retired without --replace; a key of the label this home never sent a set for is another machine's.
@@ -683,13 +694,48 @@ def _env_with(text: str, name: str, value: str) -> str:
     return "".join(out)
 
 
-def _write_env_line(home: str, env_path: Path, name: str, value: str) -> None:
-    """``name=value`` into the profile's ``.env``: read again and replaced under a lock just before the
-    write, so a line another writer added while ctx answered stays (the first read only proved the file
-    readable). Raises ``OSError``/``ValueError`` when it cannot be read or written."""
-    with _status._state_lock(Path(home) / FACT_STATE_DIR, ENV_LOCK_FILE):
-        current = env_path.read_text(encoding="utf-8") if env_path.exists() else ""
-        _atomic_write(env_path, _env_with(current, name, value))
+def _write_env_line(env_path: Path, name: str, value: str) -> None:
+    """``name=value`` into the profile's ``.env`` (the caller holds the provision lock): read again just
+    before the write, so a line another writer added while ctx answered stays (the first read only proved
+    the file readable). Raises ``OSError``/``ValueError`` when it cannot be read or written."""
+    current = env_path.read_text(encoding="utf-8") if env_path.exists() else ""
+    _atomic_write(env_path, _env_with(current, name, value))
+
+
+class _Busy(Exception):
+    """The provision lock of the profile home cannot be had: nothing was sent."""
+
+
+@contextlib.contextmanager
+def _provision_lock(home: str) -> Iterator[None]:
+    """The provision lock of *home* (:data:`PROVISION_LOCK_FILE`), held for the key check, the requests
+    that change ctx and the ``.env`` line. Fails closed: without a file lock on this platform, with a lock
+    file that cannot be opened, or while another run holds it past :data:`PROVISION_LOCK_WAIT_S`,
+    ``_Busy`` — before anything is sent. A ``flock`` binds the runs of one machine (and of one file
+    system that passes it on); runs on two machines share none."""
+    if fcntl is None:
+        raise _Busy("this platform offers no file lock (fcntl), and provision runs only under one")
+    directory = Path(home) / FACT_STATE_DIR
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+        fd = os.open(str(directory / PROVISION_LOCK_FILE), os.O_RDWR | os.O_CREAT, 0o600)
+    except OSError as exc:
+        raise _Busy(f"the lock file in {directory} cannot be opened ({type(exc).__name__})") from None
+    try:
+        deadline = time.monotonic() + PROVISION_LOCK_WAIT_S
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise _Busy("another provision runs in this profile") from None
+                time.sleep(PROVISION_LOCK_POLL_S)
+            except OSError as exc:  # a file system without flock (ENOLCK, EINVAL): no lock, no run
+                raise _Busy(f"the lock file in {directory} cannot be locked ({type(exc).__name__})") from None
+        yield
+    finally:
+        os.close(fd)  # releases the lock
 
 
 def _stopped_runs(home: str) -> dict[str, Any]:
@@ -810,6 +856,54 @@ def _cmd_provision(args: argparse.Namespace, home: str) -> int:
         print(f"  ✗ {missing} is not set; nothing was sent")
         return 1
     try:
+        with _provision_lock(home):
+            return _provision_locked(
+                args,
+                home,
+                platform=platform,
+                scope_id=scope_id,
+                profile=profile,
+                group=group,
+                roles=roles,
+                users=users,
+                knowledge=knowledge,
+                own=own,
+                extra=extra,
+                variable=variable,
+                label=label,
+                env_path=env_path,
+                url=url,
+                admin_key=admin_key,
+            )
+    except _Busy as exc:
+        print(f"  ✗ {exc}; nothing was sent")
+        return 1
+
+
+def _provision_locked(
+    args: argparse.Namespace,
+    home: str,
+    *,
+    platform: str,
+    scope_id: str,
+    profile: str,
+    group: str,
+    roles: list[str],
+    users: list[str],
+    knowledge: str,
+    own: str,
+    extra: list[str],
+    variable: str,
+    label: str,
+    env_path: Path,
+    url: str,
+    admin_key: str,
+) -> int:
+    """The part of ``provision`` under the profile's provision lock (:func:`_provision_lock`): the key
+    check, the retired keys of a stopped run, the set at ctx, the ``.env`` line and the record of the run
+    — so a second run in this home sees what the first committed, and the ``.env`` ends with the key ctx
+    committed last. Then the fields."""
+    try:
         conflict, stopped_keys = _key_conflict(
             url,
             admin_key,
@@ -892,7 +986,7 @@ def _cmd_provision(args: argparse.Namespace, home: str) -> int:
         return 1
     secret, slug, scopes = made
     try:
-        _write_env_line(home, env_path, variable, secret)
+        _write_env_line(env_path, variable, secret)
     except (OSError, ValueError) as exc:
         print(
             f"  ✗ the key was created at ctx but {env_path} could not be written ({type(exc).__name__}); run the same "
