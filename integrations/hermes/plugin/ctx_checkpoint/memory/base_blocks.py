@@ -39,6 +39,7 @@ import asyncio
 import concurrent.futures
 import contextvars
 import hashlib
+import itertools
 import json
 import logging
 import threading
@@ -153,11 +154,15 @@ class _Plan:
 _LOCK = threading.RLock()
 _POOL: concurrent.futures.ThreadPoolExecutor | None = None
 _POOL_SIZE = 0
-# Render cache: full key -> (expiry on ``_now()``, text); least recently used first.
-_CACHE: OrderedDict[tuple[Any, ...], tuple[float, str]] = OrderedDict()
+# Render cache: full key -> (expiry on ``_now()``, text, the number of the fetch that read it); least
+# recently used first.
+_CACHE: OrderedDict[tuple[Any, ...], tuple[float, str, int]] = OrderedDict()
 _CACHE_LIMIT = 0
-# Fetches on their way: full key -> (future, the deadline of the call that started it).
-_INFLIGHT: dict[tuple[Any, ...], tuple[concurrent.futures.Future, float]] = {}
+# Fetches on their way: full key -> (future, the deadline of the call that started it, its number).
+_INFLIGHT: dict[tuple[Any, ...], tuple[concurrent.futures.Future, float, int]] = {}
+# Every fetch is numbered when it starts: a text is kept only while no fetch of its key that started
+# later has kept its own or is on its way (a late fetch never replaces a newer text).
+_FETCHES = itertools.count(1)
 _WARNED: set[tuple[str, ...]] = set()
 # The render cache's clock (a seam: the loop's own clock must stay the real one).
 _now = time.monotonic
@@ -238,16 +243,22 @@ def _cached(key: tuple[Any, ...]) -> str | None:
         return entry[1]
 
 
-def _remember(plan: _Plan, text: str) -> None:
-    """Keep *text* for ``base_cache_s``; the cache holds the largest ``base_cache_entries`` a serving
-    profile set, least recently used out first."""
+def _remember(plan: _Plan, text: str, number: int) -> bool:
+    """Keep *text*, read by fetch *number*, for ``base_cache_s``, unless a fetch of the same key that
+    started later kept its text or is on its way (False: superseded, nothing kept); the cache holds the
+    largest ``base_cache_entries`` a serving profile set, least recently used out first."""
     global _CACHE_LIMIT
     with _LOCK:
+        newer = _INFLIGHT.get(plan.key)
+        kept = _CACHE.get(plan.key)
+        if (newer is not None and newer[2] > number) or (kept is not None and kept[2] > number):
+            return False
         _CACHE_LIMIT = max(_CACHE_LIMIT, plan.cache_entries)
-        _CACHE[plan.key] = (_now() + plan.cache_s, text)
+        _CACHE[plan.key] = (_now() + plan.cache_s, text, number)
         _CACHE.move_to_end(plan.key)
         while len(_CACHE) > _CACHE_LIMIT:
             _CACHE.popitem(last=False)
+        return True
 
 
 def reset_state() -> None:
@@ -652,10 +663,11 @@ def _prove(request: _Request, expected: _Expectation, settings: Mapping[str, Any
 # -- step 4: fetch, E6, render -------------------------------------------------------------------------------
 
 
-def _fetch(plan: _Plan, deadline: float, request: _Request) -> str:
-    """One fetch of the plan's blocks through the read narrowing, E6 per block, the text rendered and
-    kept in the render cache, its outcome recorded for the request's group. A transient failure or an
-    entry that is no answer raises: never a partial text."""
+def _fetch(plan: _Plan, deadline: float, request: _Request, number: int) -> str:
+    """One fetch (*number*) of the plan's blocks through the read narrowing, E6 per block, the text
+    rendered and kept in the render cache, its outcome recorded for the request's group; a fetch a later
+    one superseded keeps and records nothing (its callers still get its text). A transient failure or
+    an entry that is no answer raises: never a partial text."""
     try:
         entries = plan.client.get_blocks(plan.ids, timeout=_left(deadline))
     except CtxApiError as exc:
@@ -698,7 +710,8 @@ def _fetch(plan: _Plan, deadline: float, request: _Request) -> str:
             ", ".join(f"{block_id} ({reason})" for block_id, reason in sorted(skipped.items())),
         )
     # A whole text that arrives after its waiter's budget is still kept: the next call is a hit.
-    _remember(plan, text)
+    if not _remember(plan, text, number):
+        return text
     if text:
         outcome = {"state": "delivered", "loaded": len(blocks), "skipped": skipped}
         _report(request, {**outcome, "cut": text.endswith(TRUNCATED_MARK)})
@@ -746,11 +759,12 @@ def _answer(
         else:
             joined = None
             own: concurrent.futures.Future = concurrent.futures.Future()
-            _INFLIGHT[plan.key] = (own, deadline)
+            number = next(_FETCHES)
+            _INFLIGHT[plan.key] = (own, deadline, number)
     if joined is not None:
         return joined
     try:
-        text = _fetch(plan, deadline, request)
+        text = _fetch(plan, deadline, request, number)
     except BaseException as exc:
         own.set_exception(exc)
         raise

@@ -303,6 +303,65 @@ def test_the_base_block_hook_reads_no_block_of_the_keys_home_scope_for_a_group_w
     _bb.reset_state()
 
 
+# -- a superseded base-block fetch never replaces the text of a newer one (#4816373547) -------------
+
+
+def test_a_late_base_block_fetch_does_not_replace_the_text_of_the_fetch_that_superseded_it(world, monkeypatch):
+    """Fetch A reads the block and stops before it publishes; its call's budget ends, so the next call
+    for the same key fetches anew (B) and reads the edited block. When A goes on, its older text must
+    not replace B's in the render cache."""
+    import asyncio
+    import threading
+
+    fake, _host, _home = world
+    _bb.reset_state()
+    (ah_home() / "config.yaml").write_text("memory:\n  ctx_checkpoint:\n    base_timeout_s: 1\n", encoding="utf-8")
+    block = fake.add_block(K, "House rules", "the old rules")
+    fields = {"ctx_checkpoint": {**pc.OPS_FIELDS, "base_blocks": [block]}}
+    kwargs = ah.hook_kwargs(fields=fields, restricted=False, scope_id="111", group="ops")
+    rendered, go = threading.Event(), threading.Event()
+    real = _bb.render
+
+    def render(blocks, max_chars, *, redact=()):
+        text = real(blocks, max_chars, redact=redact)
+        if not rendered.is_set():  # fetch A: stop between reading the blocks and publishing them
+            rendered.set()
+            assert go.wait(WAIT_S)
+        return text
+
+    monkeypatch.setattr(_bb, "render", render)
+    ended: list = []
+    both_ended = threading.Event()
+    real_done = _bb._done
+
+    def done(key, future):
+        real_done(key, future)
+        ended.append(future)
+        if len(ended) == 2:
+            both_ended.set()
+
+    monkeypatch.setattr(_bb, "_done", done)
+    box: dict = {}
+    first = threading.Thread(
+        target=lambda: box.setdefault("a", asyncio.run(ah.ainvoke_hook_callback(_bb.on_access_group_fields, **kwargs))),
+        daemon=True,
+    )
+    first.start()
+    assert rendered.wait(WAIT_S)
+    first.join(WAIT_S)  # A's call gives up at its budget; its fetch still waits in render
+    assert not first.is_alive() and not box["a"].answered, box
+    fake.blocks[block]["content"] = "the new rules"
+    second = asyncio.run(ah.ainvoke_hook_callback(_bb.on_access_group_fields, **kwargs))
+    assert second.answered and "the new rules" in second.result["prompt"], second
+    go.set()
+    assert both_ended.wait(WAIT_S), "fetch A has ended (B ended before it)"
+    fake.reset_counters()
+    third = asyncio.run(ah.ainvoke_hook_callback(_bb.on_access_group_fields, **kwargs))
+    assert third.answered and "the new rules" in third.result["prompt"], third
+    assert fake.count("/api/manage", "get") == 0, "a cache hit"
+    _bb.reset_state()
+
+
 def ah_home():
     """The serving profile's home the base-block hook reads (``get_hermes_home``: the test's HERMES_HOME)."""
     import os
