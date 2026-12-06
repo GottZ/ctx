@@ -457,3 +457,118 @@ def test_a_checkpoint_records_its_head_under_the_binding_it_started_under(world,
     go.set()
     head = _joined(t1, box).split("`")[1]
     assert provider._active and head not in provider.system_prompt_block()
+
+
+# -- every HTTP attempt of a group client checks its binding, not only the first (#4816055502) -----
+
+
+def _end_binding(how, provider, home):
+    if how == "turned-off":
+        provider._turn_off("trip wire: a turn of another group")
+    else:
+        _reinit_mods(provider, home)
+        assert provider._active, "mods is bound"
+
+
+@pytest.mark.parametrize("how", ["turned-off", "replaced"])
+@pytest.mark.parametrize(
+    ("tool", "args", "path"),
+    [
+        ("ctx_search", {"query": "plans"}, "/api/search"),
+        ("ctx_store", {"category": "c", "title": "t", "content": "x"}, "/api/store"),
+    ],
+    ids=["read", "store"],
+)
+def test_the_retry_after_a_429_is_not_sent_once_the_binding_ended_in_the_wait(
+    world, monkeypatch, how, tool, args, path
+):
+    """``CtxClient`` sends a call again once after a 429 (or a write_conflict), after a wait. The binding
+    ends in that wait (turned off, or replaced by a re-initialization): the second attempt is not sent."""
+    fake, host, home = world
+    _add_mods(fake, host)
+    fields = {**pc.OPS_FIELDS, "store": pc.A_K}
+    provider = pc._provider(home, **ah.v5_kwargs(scope_id="111", group="ops", group_restricted=False, fields=fields))
+    waiting, go = threading.Event(), threading.Event()
+
+    def sleep(seconds):
+        waiting.set()
+        assert go.wait(WAIT_S)
+
+    monkeypatch.setattr(_client, "_sleep", sleep)
+    fake.reset_counters()
+    fake.throttle[path] = 1
+    t1, box = _run(lambda: provider.handle_tool_call(tool, args))
+    assert waiting.wait(WAIT_S), "the client waits before its retry"
+    _end_binding(how, provider, home)
+    go.set()
+    result = _joined(t1, box)
+    assert '"error"' in result and "bravo knowledge" not in result
+    assert fake.count(path) == 1, "only the attempt that met the 429"
+
+
+def test_a_call_of_several_requests_sends_none_after_its_binding_ended(world, monkeypatch):
+    """A call that sends more than one request (``query_types``: the type list, then the query; also the
+    single-id ``get`` forms): the binding ends between them, the next request is not sent."""
+    fake, _host, home = world
+    provider = _ops(home)
+    client = provider._group.read_client
+    arrived, go = threading.Event(), threading.Event()
+    sent: list[str] = []
+    real = _client._urlopen
+
+    def urlopen(req, *, timeout):
+        sent.append(req.full_url)
+        answer = real(req, timeout=timeout)
+        if len(sent) == 1:
+            arrived.set()
+            assert go.wait(WAIT_S)
+        return answer
+
+    monkeypatch.setattr(_client, "_urlopen", urlopen)
+    fake.reset_counters()
+    t1, box = _run(lambda: client.query_types("plans", ["session-digest"], limit=3))
+    assert arrived.wait(WAIT_S)
+    provider._turn_off("trip wire: a turn of another group")
+    go.set()
+    with pytest.raises(_client.CtxApiError) as refused:
+        _joined(t1, box)
+    assert refused.value.code == "binding_stale"
+    assert fake.count("/api/manage", "type-list") == 1 and fake.count("/api/query") == 0
+
+
+def test_a_proof_whose_retry_the_turn_off_stopped_keeps_the_turn_off_reason(world, monkeypatch):
+    """The group proof's ``whoami`` meets a 429; the binding is turned off in the wait, so the retry is
+    not sent (``binding_stale``). That is no refusal of the proof by ctx: the reason stays the turn-off's."""
+    fake, _host, home = world
+    provider = _ops(home)
+    group = provider._group
+    _nar.reset_proofs()
+    waiting, go = threading.Event(), threading.Event()
+
+    def sleep(seconds):
+        waiting.set()
+        assert go.wait(WAIT_S)
+
+    monkeypatch.setattr(_client, "_sleep", sleep)
+    fake.reset_counters()
+    fake.throttle["/api/whoami"] = 1
+    t1, box = _run(lambda: provider._prove_group(group))
+    assert waiting.wait(WAIT_S), "the proof's client waits before its retry"
+    provider._turn_off("trip wire: a turn of another group")
+    go.set()
+    _joined(t1, box)
+    assert provider._access_off == "trip wire: a turn of another group"
+    assert fake.count("/api/whoami") == 1
+
+
+def test_the_profile_connection_retries_after_a_429_as_before(world, monkeypatch):
+    """Guard: a client without a binding (the profile's connection) is 0.19.1's: one retry after a 429."""
+    fake, _host, home = world
+    slept: list[float] = []
+    monkeypatch.setattr(_client, "_sleep", slept.append)
+    provider = pc._provider(home, platform="cli", **ah.v5_kwargs())
+    assert provider._decision.kind == "profile" and provider._group is None
+    fake.reset_counters()
+    fake.throttle["/api/search"] = 1
+    assert "alpha knowledge" in provider.handle_tool_call("ctx_search", {"query": "plans"})
+    assert fake.count("/api/search") == 2 and slept == [_client.RATE_RETRY_WAIT_S]

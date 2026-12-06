@@ -39,7 +39,7 @@ import types
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 from .narrowing import HEADER_NARROWED, Narrowing, key_digest
@@ -427,7 +427,11 @@ class CtxClient:
         timeout: float = 10.0,
         synthesis_timeout: float = 90.0,
         narrowing: Narrowing | None = None,
+        before_send: Callable[[], None] | None = None,
     ):
+        """``before_send``: called before every HTTP request this client sends (each attempt, the retry
+        after a 429 or a write_conflict included); whatever it raises ends the call before that request
+        goes out. ``None`` (the default): no call."""
         parsed = urllib.parse.urlsplit(str(base_url or "").strip())
         if parsed.scheme not in ("http", "https") or not parsed.netloc:
             # urllib would happily open file:// or other schemes; the store is an http(s) API.
@@ -447,6 +451,7 @@ class CtxClient:
         # an answer lacks the right echo the client is off for good (``narrowing_lost``).
         self._narrowing = narrowing
         self._narrowing_lost = False
+        self._before_send = before_send
         # The server registry's type names (``query_types``), read once per client.
         self._type_names: frozenset[str] | None = None
 
@@ -540,6 +545,8 @@ class CtxClient:
 
         for attempt in (0, 1):  # one retry on 429 (per-key write rate limit) or 409 write_conflict
             failure: CtxApiError | None = None
+            if self._before_send is not None:
+                self._before_send()  # before every attempt; what it raises leaves this request unsent
             try:
                 with _urlopen(req, timeout=t) as resp:
                     if narrowing is not None and not _echo_matches(resp, narrowing):

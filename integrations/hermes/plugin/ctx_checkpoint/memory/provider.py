@@ -159,7 +159,9 @@ class _BindingClient:
     """A group client tied to the binding it was built for: before every call it checks that this
     binding is still the provider's current one and not off, and refuses otherwise
     (``CtxApiError(code=BINDING_STALE)``) — a client of a stale binding sends nothing, however a
-    call got hold of it. Attributes pass through unchanged."""
+    call got hold of it; the inner client checks the same before each request of a call
+    (``CtxClient(before_send=...)``, :meth:`CtxMemoryProvider._group_client`). Attributes
+    pass through unchanged."""
 
     __slots__ = ("_current", "_inner")
 
@@ -914,15 +916,26 @@ class CtxMemoryProvider(MemoryProvider):
         self._prove_group(self._group)
 
     def _group_client(self, narrowing: Any, group: _GroupBinding) -> Any:
-        """A client of ``group``'s binding: it sends only while that binding is current."""
+        """A client of ``group``'s binding: it sends only while that binding is current — checked before
+        each call and before each HTTP request of a call (a retry after a 429 or a write_conflict, the
+        second request of ``query_types`` or of a ``get`` fallback)."""
+
+        def current() -> bool:
+            return self._group_current(group)
+
+        def before_send() -> None:
+            if not current():
+                raise CtxApiError(BINDING_STALE_TEXT, code=BINDING_STALE)
+
         inner = CtxClient(
             self._base_url,
             self._api_key,
             timeout=float(self._config.get("api_timeout") or 10.0),
             synthesis_timeout=float(self._config.get("synthesis_timeout") or 90.0),
             narrowing=narrowing,
+            before_send=before_send,
         )
-        return _BindingClient(inner, lambda: self._group_current(group))
+        return _BindingClient(inner, current)
 
     def _resolve_group(self, group: _GroupBinding, budget: float) -> str:
         """The group's read set, write and store scope and its clients (``""``), or why it cannot
@@ -1000,6 +1013,8 @@ class CtxMemoryProvider(MemoryProvider):
                 group.label = str(answer.get("label") or "")
                 group.tenant_seen = str(narrowed.get("tenant_slug") or "")
         except CtxApiError as exc:
+            if exc.code == BINDING_STALE:
+                return  # turned off or re-initialized while the proof waited: no refusal by ctx
             if _proof_transient(exc):
                 group.retry_at["group"] = self._now() + PROOF_RETRY_S
                 if self._group is not group:
