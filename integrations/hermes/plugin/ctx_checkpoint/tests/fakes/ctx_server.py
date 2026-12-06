@@ -52,7 +52,7 @@ NARROWED_ROUTES = frozenset(
 )
 NARROWED_ACTIONS = frozenset({"get", "type-list"})
 # The actions of /api/manage the fake answers; ctx knows more, the plugin sends no other.
-MANAGE_ACTIONS = frozenset({"get", "type-list", "keyset-provision", "api-key-list"})
+MANAGE_ACTIONS = frozenset({"get", "type-list", "keyset-provision", "api-key-list", "api-key-update"})
 MAX_READ_SCOPES = 8
 MAX_IDS = 16
 MIN_ID_PREFIX = 8  # store.MinIDPrefixLen
@@ -475,8 +475,49 @@ class FakeCtx:
             return 403, {"success": False, "error": "admin key required"}, echo
         if action == "api-key-list":
             return 200, self._api_key_list(key, body), echo
+        if action == "api-key-update":
+            status, payload = self._api_key_update(key, body)
+            return status, payload, echo
         status, payload = self._keyset_provision(key, body)
         return status, payload, echo
+
+    def _api_key_update(self, caller: FakeKey, body: Mapping[str, Any]) -> tuple[int, dict[str, Any]]:
+        """``api-key-update`` with ``active`` only, the one field the plugin sends
+        (go:context_manage.go handleApiKeyUpdate, store.UpdateApiKey): ``id`` required (400), something
+        to change (400); the caller's tenant (a ctx server admin: any) — another tenant's key, no key or
+        a malformed id answer 200 ``key not found``; a server-admin key only a server admin changes, an
+        owner key only an owner (403). The answer carries the changed key."""
+        data = body.get("data") if isinstance(body.get("data"), dict) else {}
+        active = data.get("active")
+        if active is not None and not isinstance(active, bool):  # the decode fails first
+            return _plain(400, "Invalid data: expected {id, tenant_role?, active?}")
+        key_id = str(data.get("id") or "")
+        if not key_id:
+            return _plain(400, "id is required")
+        if active is None:
+            text = "nothing to update (provide tenant_role, active, write_scopes and/or scope_narrowing)"
+            return _plain(400, text)
+        with self.lock:
+            target = next((k for k in self.keys.values() if k.id == key_id), None)
+            if target is None or not (caller.admin or target.tenant == caller.tenant):
+                return 200, {"success": False, "error": "key not found"}
+            if target.admin and not caller.admin:
+                return _plain(403, "server-admin key may only be managed by a server-admin")
+            if target.role == "owner" and not (caller.admin or caller.role == "owner"):
+                return _plain(403, "owner key may only be managed by an owner or server-admin")
+            target.active = active
+        shown = {
+            "id": target.id,
+            "label": target.label,
+            "home_scope": target.home,
+            "allowed_scopes": list(target.allowed),
+            "tenant_role": target.role,
+            "write_scopes": list(target.write_scopes),
+            "scope_narrowing": target.scope_narrowing,
+            "active": target.active,
+            "created_at": NOW,
+        }
+        return 200, {"success": True, "key": shown}
 
     def _api_key_list(self, caller: FakeKey, body: Mapping[str, Any]) -> dict[str, Any]:
         """``api-key-list`` (go:context_manage.go handleApiKeyList, store.ListApiKeys): the caller's

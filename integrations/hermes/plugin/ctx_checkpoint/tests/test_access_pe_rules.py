@@ -492,7 +492,7 @@ def test_provision_sends_only_what_ctx_decodes(admin):
     (spec,) = call["data"]["keys"]
     assert set(spec) == {"label", "home_scope", "allowed_scopes", "write_scopes", "scope_narrowing", "replace_label"}
     assert spec["label"] == LABEL and spec["scope_narrowing"] == "required" and spec["write_scopes"] == []
-    assert spec["replace_label"] is True and spec["home_scope"] in call["data"]["scopes"]
+    assert spec["replace_label"] is False and spec["home_scope"] in call["data"]["scopes"]  # a first run
     assert spec["allowed_scopes"][1:] == ["t:d111-extra"]
     assert all(cli.SCOPE_NAME.match(name) for name in call["data"]["scopes"])
 

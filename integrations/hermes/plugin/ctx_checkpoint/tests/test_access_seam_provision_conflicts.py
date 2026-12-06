@@ -8,8 +8,9 @@ set is made (``api-key-list`` with the tenant-admin key), across runs and hosts:
 - the same group again is refused while its key is in the profile's ``.env``; ``--replace`` rotates it.
 
 A run that stopped before it wrote the ``.env`` line repeats without ``--replace``: ctx holds the key of
-the same label in the same scope, the ``.env`` holds none, and ``replace_label`` deactivates it. The
-one-call collision of ``a_b``/``a-b`` (S1, L-PE-3) is unchanged and tested where it was."""
+the same label in the same scope, the ``.env`` holds none, the home recorded the run, and the repeat
+deactivates that key by id (``test_access_seam_provision_race.py``). The one-call collision of
+``a_b``/``a-b`` (S1, L-PE-3) is unchanged and tested where it was."""
 
 from __future__ import annotations
 
