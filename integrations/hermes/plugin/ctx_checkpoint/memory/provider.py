@@ -1050,7 +1050,10 @@ class CtxMemoryProvider(MemoryProvider):
         active, stays pending (no answer in time: asked again in the background) or goes off (a rule,
         a refusal: until the next agent build). A group that reads nothing (no read set) is proven by the
         narrowed ``whoami`` of the client it writes with (the write client, else the store client), judged
-        as that client's own proof (:meth:`_client_proven`), which then holds too."""
+        as that client's own proof (:meth:`_client_proven`), which then holds too; when ctx refuses the
+        write client (a rule or a refusal, not a failure of the network, the time or the server), the
+        store client's own proof follows within what is left of the budget, as for a group that reads:
+        capture is off and the group binds on the store client, or on neither."""
         context = group.context
         deadline = self._now() + float(self._access_settings.get("verify_timeout_s") or 3)
 
@@ -1067,17 +1070,32 @@ class CtxMemoryProvider(MemoryProvider):
                     self._group_refused(context, why, group=group)
                     return
             if group.read_client is None:
-                kind = "write" if group.write_client is not None else "store"
-                client = group.write_client or group.store_client
-                if client is None or group.strict:
+                candidates = [
+                    (kind, client)
+                    for kind, client in (("write", group.write_client), ("store", group.store_client))
+                    if client is not None and kind not in group.refused
+                ]
+                if not candidates or group.strict:
                     self._group_refused(context, "the group reads nothing and has no client to prove", group=group)
                     return
-                narrowed = _narrowing.whoami_raw(client, narrowed=True, budget_s=left())
-                result = _narrowing.evaluate(narrowed, None, self._client_expect(kind, client, group))
-                failed, detail = list(result.failed), dict(result.detail)
-                group.label = str(narrowed.get("label") or "")
-                group.tenant_seen = str(narrowed.get("tenant_slug") or "")
-                own = (kind, narrowed)
+                for kind, client in candidates:
+                    narrowed, failed, detail = self._writing_proof(kind, client, group, left(), len(candidates) > 1)
+                    if not failed or kind == candidates[-1][0]:
+                        break
+                    # ctx refused the write client: capture is off, the store client may still prove the group
+                    group.refused[kind] = ", ".join(failed)
+                    group.refused_rules.update({f"{kind} client {rule}": text for rule, text in detail.items()})
+                    logger.warning("CTX %s client off (profile=%s): %s", kind, self._profile, group.refused[kind])
+                if narrowed is not None:
+                    group.label = str(narrowed.get("label") or "")
+                    group.tenant_seen = str(narrowed.get("tenant_slug") or "")
+                if not failed:
+                    own = (kind, narrowed)
+                elif group.refused:  # neither client proved itself: both refusals are named
+                    failed = [f"{k} client: {why}" for k, why in group.refused.items()] + [
+                        f"{kind} client: {', '.join(failed)}"
+                    ]
+                    detail = {**group.refused_rules, **{f"{kind} client {rule}": t for rule, t in detail.items()}}
             else:
                 narrowed = _narrowing.whoami_raw(group.read_client, narrowed=True, budget_s=left())
                 key_answer = (
@@ -1147,7 +1165,26 @@ class CtxMemoryProvider(MemoryProvider):
             group.recall,
             group.capture,
         )
-        self._record_access_state(context, "bound")
+        if group.refused:  # bound on the store client: the write client ctx refused shows as off
+            self._record_clients_refused(group)
+        else:
+            self._record_access_state(context, "bound")
+
+    def _writing_proof(
+        self, kind: str, client: Any, group: _GroupBinding, budget: float, refusable: bool
+    ) -> tuple[Any, list[str], dict[str, str]]:
+        """(answer, failed rules, their expected values) of ``client``'s narrowed ``whoami``, judged as its
+        own proof (:meth:`_client_expect`), for a group that reads nothing. ``refusable``: a refusal by ctx
+        (not of the network, the time or the server) comes back as a failure (no answer) instead of
+        raising, so the next client can be proven."""
+        try:
+            narrowed = _narrowing.whoami_raw(client, narrowed=True, budget_s=budget)
+        except CtxApiError as exc:
+            if not refusable or exc.code == BINDING_STALE or _proof_transient(exc):
+                raise
+            return None, [f"the ctx server refused the proof ({_proof_cause(exc)})"], {}
+        result = _narrowing.evaluate(narrowed, None, self._client_expect(kind, client, group))
+        return narrowed, list(result.failed), dict(result.detail)
 
     def _group_refused(
         self,

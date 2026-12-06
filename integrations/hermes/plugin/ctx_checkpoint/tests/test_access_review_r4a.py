@@ -259,3 +259,94 @@ def test_a_call_through_a_client_of_a_binding_that_lost_its_narrowing_sends_noth
         writer.store(category="c", title="held", content="sent after the loss")
     assert fake.count() == 0, [(r.path, r.action) for r in fake.requests()]
     assert not provider._client_proven("write", writer, provider._group) and fake.count() == 0
+
+
+# -- a group that reads nothing keeps its store client when its write client is refused ----------
+# (#4816707283)
+
+_st = ah.plugin_module(pc._PKG, "memory.status")
+_nar = ah.plugin_module(pc._PKG, "memory.narrowing")
+_prov = ah.plugin_module(pc._PKG, "memory.provider")
+PRIV, ARCH = "t:d111-priv", "t:d111-arch"
+ARCH_KEY = "ctx_arch_r4a"
+
+
+def _archive_group(fake, host, **fields):
+    """The fields of an unrestricted group without read whose key is homed in PRIV and reads and writes
+    ARCH: its write scope ARCH is not the key's home (its write client fails E3), its store scope PRIV
+    is, and with the home left out its read set is empty."""
+    fake.add_key(secret=ARCH_KEY, tenant="t", home=PRIV, allowed=(ARCH,), write_scopes=(ARCH,))
+    host.secrets.set_base({**host.secrets.var.get(), "CTX_KEY_111_ARCH": ARCH_KEY})
+    return {"key": "CTX_KEY_111_ARCH", "write": ARCH, "store": PRIV, **fields}
+
+
+def _status_row(home):
+    (row,) = [r for r in _st.read_access(str(home)) if (r["platform"], r["scope_id"]) == ("discord", "111")]
+    return row
+
+
+def test_a_group_that_reads_nothing_keeps_its_store_client_when_ctx_refuses_its_write_client(world):
+    """As for a group that reads: a refused write client turns capture off, and the group stays bound on
+    the store client's own proof, with ``ctx_store`` into its store scope."""
+    fake, host, home = world
+    provider = _ops(home, _archive_group(fake, host))
+    assert provider._active, provider._access_off
+    group = provider._group
+    assert group.read == () and group.read_client is None
+    assert "E3" in group.refused.get("write", ""), group.refused
+    assert "store" in group.proven and "write" not in group.proven
+    assert [s["name"] for s in provider.get_tool_schemas()] == ["ctx_store"]
+    row = _status_row(home)
+    assert row["state"].startswith("bound; write client off: E3"), row
+    assert "write client E3" in row["rules"], row
+    out = provider.handle_tool_call("ctx_store", {"category": "c", "title": "stored note", "content": "x"})
+    assert '"error"' not in out, out
+    assert [b["scope"] for b in fake.blocks.values() if b["title"] == "stored note"] == [PRIV]
+    with pytest.raises(CtxCheckpointError, match="write client"):
+        provider.on_pre_compress(pc._messages(tag="w"), require_checkpoint=True)
+    provider.on_memory_write("add", "memory", "a mirrored fact w")
+    pc._settle(provider)
+    assert _blocks_with(fake, "w line") == [] and _blocks_with(fake, "mirrored fact w") == [], "capture is off"
+
+
+def test_a_group_that_reads_nothing_is_off_when_neither_its_write_nor_its_store_client_proves_itself(world):
+    """The store scope is one the key may not write: its narrowing is refused too, and the group binds on
+    no proof (both refusals named)."""
+    fake, host, home = world
+    provider = _ops(home, _archive_group(fake, host, store="t:d111-nowhere"))
+    assert not provider._active
+    assert provider._access_off.startswith("group binding refused"), provider._access_off
+    assert "write client" in provider._access_off and "store client" in provider._access_off, provider._access_off
+    assert provider.get_tool_schemas() == [] and provider.system_prompt_block() == ""
+
+
+def test_a_write_client_proof_that_meets_a_server_failure_leaves_a_group_that_reads_nothing_pending(world, monkeypatch):
+    """Guard: only a refusal of the write client moves the proof on to the store client. A 5xx of the write
+    client's narrowed whoami keeps the group pending (asked again later, no client refused); the retry
+    then meets the refusal and binds on the store client."""
+    fake, host, home = world
+    clock = [1000.0]
+    monkeypatch.setattr(pc._PKG, "_monotonic", lambda: clock[0])
+    fields = _archive_group(fake, host)
+    _nar.reset_proofs()
+    seen = {"whoami": 0}
+    real = fake._answer
+
+    def answer(method, path, action, body, secret, read_values, write_values):
+        if path == "/api/whoami":
+            seen["whoami"] += 1
+            if seen["whoami"] == 2:  # the first is the key's unnarrowed one, the second the write client's
+                return 500, {"success": False, "error": "internal error", "code": "internal"}, None
+        return real(method, path, action, body, secret, read_values, write_values)
+
+    monkeypatch.setattr(fake, "_answer", answer)
+    provider = _ops(home, fields)
+    group = provider._group
+    assert provider._access_off == "" and not provider._active, provider._access_off
+    assert "group" not in group.proven and group.refused == {}, (group.proven, group.refused)
+    assert seen["whoami"] == 2, "the store client was asked after a server failure of the write client"
+    _nar.reset_proofs()
+    clock[0] += _prov.PROOF_RETRY_S + 1
+    provider.queue_prefetch("plans?")
+    pc._settle(provider)
+    assert provider._active and "E3" in group.refused.get("write", "") and "store" in group.proven
