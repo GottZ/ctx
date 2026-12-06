@@ -392,7 +392,8 @@ def test_members_stay_let_in_across_a_profile_switch_while_both_profiles_pass(wo
 
 def test_a_former_profile_that_passes_again_no_longer_keeps_the_server_out(world):
     """Every apply checks the former profile again: once it passes, that reason is gone, and the other conditions
-    decide (here the server's own route, unchanged and in force, so its members are let in before the restart)."""
+    decide: here the route that takes the server's members, which the switch moved from the server's own route to
+    the catch-all route (the server's member profile is the general one now), so its members wait for the restart."""
     admitted(world)
     _choose_route(world, "server", "members2")
     manage.reconcile(BOT, root=world.root)

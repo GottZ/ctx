@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import time
 
 import pytest
 from fakes.managed_world import World, member_profile_config
@@ -138,11 +140,16 @@ def test_migrate_dry_run_reports_and_writes_nothing(world, capsys):
                               "guild_id": GUILD, "profile": "members"}]
     world.write("default", cfg)
     before = (world.text("default"), path.read_text(encoding="utf-8"))
-    assert run("migrate", "--dry-run") in (0, 1)
+    past = time.time() - 60
+    os.utime(path, (past, past))                     # old enough for the store's snapshot to be cached and shared
+    assert run("migrate", "--dry-run", "--members-profile", "members", "--role", "everyone") in (0, 1)
     out = capsys.readouterr().out
     assert "worklog thread" in out and "active becomes pending" in out
     assert f"the 3.x route ctx_discord_policy:{BOT}:{GUILD}" in out
     assert (world.text("default"), path.read_text(encoding="utf-8")) == before
+    # the plan's edits stay off the snapshot every other reader of this process shares (manage.store)
+    bot = manage.store(world.root).read().data["bots"][BOT]
+    assert "general_profile" not in bot and bot["guilds"][GUILD]["admission"] == {"member_role": None}
 
 
 def test_import_keeps_state_role_and_profiles(world, tmp_path, capsys):

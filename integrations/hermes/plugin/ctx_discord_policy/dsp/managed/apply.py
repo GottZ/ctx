@@ -670,10 +670,14 @@ def _name_orphans(report: Report, hold: _Hold, outside: dict[str, str]) -> None:
                                "multiplex_profiles, while it holds any such entry, as each may be a member role whose "
                                "holders the catch-all route takes to a member profile and who would run in the "
                                f"default profile without it. Take the member roles out of {places} by hand {restore}")
-    if hold.orphans_lost or hold.base_lost:
+    if hold.orphans_lost:
         report.problems.append(f"{head(hold.orphans_lost)}, and there is no catch-all route or general member "
                                "profile to keep those servers routed: the holders of a member role among them run "
                                f"in the default profile. Take the member roles out of {places} by hand now {restore}")
+    if hold.base_lost:
+        report.problems.append(f"{head([])}, and the catch-all route leads to a profile chosen for operators, so it "
+                               "cannot be kept: the holders of a member role among them run in the default profile. "
+                               f"Take the member roles out of {places} by hand now {restore}")
 
 
 def _name_allowlisted(report: Report, desired: Desired, outside: dict[str, str], admitted: set[str],

@@ -8,6 +8,8 @@ show the change without writing. After a write the CLI reads the configuration b
 from __future__ import annotations
 
 import argparse
+import copy
+import dataclasses
 import json
 import sys
 import time
@@ -192,6 +194,8 @@ def _migrate(args: argparse.Namespace) -> int:
     if args.dry_run:
         print("the store would be written as schema 2 (a copy of the 3.x file is kept); then:")
         snapshot = manage.store(root).read()           # read() migrates in memory
+        # the plan's edits go into a copy: the snapshot is the one every reader of this process shares
+        snapshot = dataclasses.replace(snapshot, data=copy.deepcopy(snapshot.data))
         bot = (snapshot.data.get("bots") or {}).get(bot_id) or {}
         if args.members_profile:
             bot["general_profile"] = args.members_profile
