@@ -816,7 +816,8 @@ class CtxCheckpointMemoryProvider(CtxMemoryProvider):
         reconnects. An OAuth entry is never adopted across profiles: it is keyed by the profile as
         well. Only compared, never logged; the digest is no copy of the key the entry carries. A
         group binding writes over REST whatever the transport: its entry is the REST one. ``lease``: the
-        call's snapshot (None: the binding now)."""
+        call's snapshot (None: the binding now); an OAuth entry is that of the snapshot's profile home,
+        whose client the call writes through, also after the instance was built for another profile."""
         group = lease.group if lease is not None else self._group
         if self.transport == "rest" or group is not None:
             return super()._entry_key_of(lease)
@@ -825,7 +826,8 @@ class CtxCheckpointMemoryProvider(CtxMemoryProvider):
         canonical = json.dumps(_connection_identity_of(entry), sort_keys=True, ensure_ascii=False, default=str)
         fingerprint = hashlib.sha256(canonical.encode("utf-8", "surrogatepass")).hexdigest()[:32] if entry else ""
         oauth = str(entry.get("auth") or "").strip().lower() == "oauth"
-        return ("mcp", name, fingerprint, str(self._hermes_home) if oauth else "")
+        home = lease.home if lease is not None else self._hermes_home
+        return ("mcp", name, fingerprint, str(home) if oauth else "")
 
     def _profile_secrets(self) -> tuple[str, ...]:
         """The ctx keys of this profile for the configured server entry (``status.profile_ctx_keys``):
@@ -990,13 +992,16 @@ class CtxCheckpointMemoryProvider(CtxMemoryProvider):
             receipt = call.receipt if call is not None else self._last_chain_receipt
             skipped = "" if (error is not None or receipt is not None) else self._skip_reason(lease)
             secrets = self._bound_secrets() if error is not None else ()
+            # The session kind of the call's snapshot, not of a session the instance was built for since.
+            platform = lease.platform if lease is not None else self._platform
+            agent_context = lease.agent_context if lease is not None else self._agent_context
             outcome = _st.checkpoint_outcome(
                 required=required,
                 receipt=receipt,
                 error=error,
                 skipped=skipped,
                 secrets=secrets,
-                context=f"{self._platform or '?'}/{self._agent_context or '?'}",
+                context=f"{platform or '?'}/{agent_context or '?'}",
             )
             # The chain's head is kept even when a later step of the same call failed (required
             # facts): it is durable in ctx and the read entry of this root session.
