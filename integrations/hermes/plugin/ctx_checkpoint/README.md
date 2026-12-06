@@ -579,8 +579,9 @@ takes `-p`/`--profile` before the plugin sees it). The plugin never reads the co
   expected; tenant, read and write scopes, the key's digest (never the key), the time of the last
   change; per group whether the base-block hook delivered its text and, if not, why; the markers
   `restricted_seen` and `governed_seen`; messaging sessions without an access group that ran on the
-  profile's own connection; and the way to cut a group off at once (deactivate its key with `ctx manage
-  api-key-update` and `active=false`; ctx checks the key on every request, without a cache). A status
+  profile's own connection; and the way to cut a group off (deactivate its key with `ctx manage
+  api-key-update` and `active=false`; ctx checks the key on every request, without a cache; a base-block
+  text already rendered stays in the hook's cache until it expires, `base_cache_s`). A status
   file of a group you removed stays until you delete it.
 - - `access check --server <platform>:<id> --group <name> [--profile <p>] [--restricted |
   --unrestricted] --field <name>=<value> …` — proves a group's fields the way the provider binds them

@@ -429,6 +429,26 @@ def test_check_of_an_unrestricted_group_in_an_open_profile_warns_of_no_standard_
     assert "⚠" not in capsys.readouterr().out
 
 
+def test_check_of_a_group_without_read_never_narrows_to_the_keys_home_scope(fake_ctx, monkeypatch, tmp_path, capsys):
+    """The provider's rule (test_access_review_r3): a group without ``read`` reads the key's read set
+    without its home scope and without the group's write scope, also when ``write`` names another scope
+    than the home. ``check`` proves the same read set: its narrowed ``whoami`` names neither."""
+    write = "t:d111-ops"
+    fake_ctx.add_key(secret=PROFILE_KEY, tenant="t", home="t:private", allowed=(write, A_K))
+    ah.install(monkeypatch, v8=True, secrets={"CTX_BASE_URL": fake_ctx.url, "CTX_KEY_111_OPS": PROFILE_KEY})
+    home = _home(tmp_path, "ops")
+    (home / ".env").write_text(f"CTX_KEY_111_OPS={PROFILE_KEY}\n", encoding="utf-8")
+    nar.reset_proofs()
+    argv = ["--server", "discord:111", "--profile", "ops", "--group", "ops", "--unrestricted"]
+    fields = ["--field", "key=CTX_KEY_111_OPS", "--field", f"write={write}", "--field", "capture=false"]
+    assert _run(home, "check", *argv, *fields) == 1  # E3: the write scope is not the key's home
+    narrowed = [row.read_header for row in fake_ctx.requests("/api/whoami") if row.read_header is not None]
+    assert narrowed == [A_K], narrowed
+    out = capsys.readouterr().out
+    assert "✗ E3: expected home scope t:d111-ops" in out, out
+    assert "✗ read" not in out and PROFILE_KEY not in out
+
+
 # -- access provision -------------------------------------------------------------------------------------
 
 

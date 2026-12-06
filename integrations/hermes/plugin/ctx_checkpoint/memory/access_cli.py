@@ -105,8 +105,9 @@ STOPPED_RUN_SLACK_S = 300.0
 _STANDARD_KEYS = ("CTX_KEY", "CTX_API_KEY")
 _BASE36 = "0123456789abcdefghijklmnopqrstuvwxyz"
 _REVOKE = (
-    "To cut a group off at once: deactivate its key (ctx manage api-key-update with active=false); ctx checks the "
-    "key on every request, without a cache."
+    "To cut a group off: deactivate its key (ctx manage api-key-update with active=false); ctx checks the key on "
+    "every request, without a cache. A base-block text already rendered stays in the hook's cache until it "
+    "expires (base_cache_s)."
 )
 
 
@@ -536,7 +537,9 @@ def _prove(
             home_scope = unnarrowed.get("home_scope")
             write = write or (home_scope if isinstance(home_scope, str) else "")
             known = unnarrowed.get("read_scopes")
-            read = read or tuple(str(s) for s in (known if isinstance(known, list) else ()) if s != write)
+            read = read or tuple(
+                str(s) for s in (known if isinstance(known, list) else ()) if s not in (home_scope, write)
+            )
             if not read or len(read) > access.READ_MAX:
                 print(f"  ✗ read: expected 1 to {access.READ_MAX} scopes; the key reads {len(read)} besides {write}")
                 return 1, {"unnarrowed": unnarrowed}
