@@ -966,19 +966,23 @@ class CtxCheckpointMemoryProvider(CtxMemoryProvider):
         forget = getattr(self._client, "forget_host_refusal", None)
         if callable(forget):
             forget()
+        # The head this checkpoint records belongs to the binding it started under, even when the
+        # instance is built again before it ends: never named to the next binding.
+        binding = self._pointer_binding()
         try:
             receipt_text = super().on_pre_compress(
                 messages, require_checkpoint=require_checkpoint, tool_evidence=tool_evidence, **kwargs
             )
         except Exception as exc:
-            self._record_outcome(bool(require_checkpoint), exc)
+            self._record_outcome(bool(require_checkpoint), exc, binding)
             raise
-        self._record_outcome(bool(require_checkpoint), self._last_chain_error)
+        self._record_outcome(bool(require_checkpoint), self._last_chain_error, binding)
         return receipt_text
 
-    def _record_outcome(self, required: bool, error: Exception | None) -> None:
+    def _record_outcome(self, required: bool, error: Exception | None, binding: str | None = None) -> None:
         """Outcome file + user notice. Never raises: it must not turn a checkpoint into a failure,
-        nor replace the exception a failed one raises."""
+        nor replace the exception a failed one raises. ``binding``: the pointer binding the
+        checkpoint started under (default: the binding now)."""
         try:
             receipt = self._last_chain_receipt
             skipped = "" if (error is not None or receipt is not None) else self._skip_reason()
@@ -998,7 +1002,7 @@ class CtxCheckpointMemoryProvider(CtxMemoryProvider):
                 outcome,
                 root=self._checkpoint_root(),
                 head_id=str(receipt.head_id or "") if receipt is not None else "",
-                binding=self._pointer_binding(),
+                binding=binding if binding is not None else self._pointer_binding(),
             )
             if outcome["error"]:
                 self._notify_user(_st.failure_warning(outcome, self._server_name()))
@@ -1053,17 +1057,19 @@ class CtxCheckpointMemoryProvider(CtxMemoryProvider):
         for the session root — in both modes. Without either it is empty, as before 0.9.0. A group
         binding names the pointer only where its read tools read its write scope; a session the
         access decision turned off gets nothing."""
-        if not self._active or not self._access_gate():
+        lease = self._lease()
+        if lease is None or not lease.active:
             return ""
         blocks = []
         if self.memory_enabled:
             block = super().system_prompt_block()
             if block:
                 blocks.append(f"{block}\nSkill: {self.name}:{SKILL_NAME} explains how to use the store well.")
-        pointer = self._checkpoint_pointer() if self._chain_readable() else ""
+        pointer = self._checkpoint_pointer() if self._chain_readable(lease) else ""
         if pointer:
             blocks.append(pointer)
-        return "\n\n".join(blocks)
+        # Built from one snapshot: a binding replaced or turned off meanwhile shows nothing.
+        return "\n\n".join(blocks) if self._lease_current(lease) else ""
 
     # -- checkpoint read path (system prompt block, receipt) -----------------------
 
@@ -1081,11 +1087,12 @@ class CtxCheckpointMemoryProvider(CtxMemoryProvider):
             raw += f"\0{key}\0{context.platform}\0{context.scope_id}\0{context.group}"
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
-    def _chain_readable(self) -> bool:
+    def _chain_readable(self, lease: Any = None) -> bool:
         """Whether the session's model can read the chain it writes: always on the profile's
         connection; a group binding only through its own read tools, and only when its read set
-        holds its write scope (the receipt and the pointer name a head only then)."""
-        group = self._group
+        holds its write scope (the receipt and the pointer name a head only then). ``lease``: the
+        call's snapshot (default: the binding now)."""
+        group = lease.group if lease is not None else self._group
         return group is None or (self.memory_enabled and group.read_client is not None and group.write in group.read)
 
     def _read_tools(self) -> _cp.ReadTools:

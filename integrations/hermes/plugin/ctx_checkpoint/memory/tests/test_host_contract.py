@@ -87,7 +87,7 @@ def test_write_threads_inherit_the_callers_context(make_provider, monkeypatch):
 def test_idle_timer_runs_in_the_callers_context(make_provider, monkeypatch):
     p, _ = make_provider(config={"idle_digest_minutes": 0.005, "digest_every_exchanges": 0})
     seen = []
-    monkeypatch.setattr(p, "_digest", lambda messages, trigger, *, hook: seen.append(PROFILE_VAR.get()))
+    monkeypatch.setattr(p, "_digest", lambda messages, trigger, *, hook, **_lease: seen.append(PROFILE_VAR.get()))
     token = PROFILE_VAR.set("profile-b")
     try:
         p.sync_turn("u", "a", messages=[{"role": "user", "content": "x"}])

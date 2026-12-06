@@ -314,3 +314,53 @@ def test_an_idle_digest_writes_only_through_the_binding_it_was_armed_under(world
     pc._settle(provider)
     assert fake.count("/api/store") == 0
     assert all(block["scope"] != A_MODS for block in fake.blocks.values())
+
+
+def test_a_store_proof_answered_after_a_turn_off_counts_for_nothing(world, monkeypatch):
+    """The whoami is sent and answered, the turn-off comes before the proof is entered: the store
+    client stays unproven and nothing is stored."""
+    fake, _host, home = world
+    fields = {**pc.OPS_FIELDS, "store": pc.A_K}
+    provider = pc._provider(home, **ah.v5_kwargs(scope_id="111", group="ops", group_restricted=False, fields=fields))
+    group = provider._group
+    answered, go = threading.Event(), threading.Event()
+    real = _nar.whoami_raw
+
+    def whoami_raw(client, *, narrowed, budget_s):
+        answer = real(client, narrowed=narrowed, budget_s=budget_s)
+        narrowing = getattr(client, "narrowing", None)
+        if narrowed and narrowing is not None and narrowing.write == pc.A_K:
+            answered.set()
+            assert go.wait(WAIT_S)
+        return answer
+
+    monkeypatch.setattr(_nar, "whoami_raw", whoami_raw)
+    fake.reset_counters()
+    t1, box = _run(lambda: provider.handle_tool_call("ctx_store", {"category": "c", "title": "t", "content": "x"}))
+    assert answered.wait(WAIT_S)
+    provider._turn_off("trip wire: a turn of another group")
+    go.set()
+    assert '"error"' in _joined(t1, box)
+    assert "store" not in group.proven and fake.count("/api/store") == 0
+
+
+def test_a_client_that_refused_itself_leaves_the_proof_store_alone(world):
+    """A group client of a binding no longer current refuses before it sends; that refusal is the
+    caller's and never answers the next binding's proof with the same key and narrowing."""
+    fake, _host, home = world
+    provider = _ops(home)
+    stale = provider._group.read_client
+    _nar.reset_proofs()
+    provider.initialize(
+        "s-2",
+        hermes_home=str(home),
+        platform="discord",
+        **ah.v5_kwargs(scope_id="111", group="ops", group_restricted=False, fields=pc.OPS_FIELDS),
+    )
+    _nar.reset_proofs()
+    with pytest.raises(_client.CtxApiError) as refused:
+        _nar.whoami_raw(stale, narrowed=True, budget_s=3.0)
+    assert refused.value.code == "binding_stale"
+    fake.reset_counters()
+    assert _nar.whoami_raw(provider._group.read_client, narrowed=True, budget_s=3.0)["narrowed"]["read"] == [pc.A_K]
+    assert fake.count("/api/whoami") == 1

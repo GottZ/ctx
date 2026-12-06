@@ -395,7 +395,7 @@ def test_digest_debug_lines_carry_no_key(home, caplog, monkeypatch):
     def boom(*args, **kwargs):
         raise CtxApiError(f"digest refused for key {CTX_KEY}")
 
-    monkeypatch.setattr(provider, "_digest_enabled", lambda: True)
+    monkeypatch.setattr(provider, "_digest_enabled", lambda *_lease: True)
     monkeypatch.setattr(provider, "_digest_state", boom)
     monkeypatch.setattr(provider, "_digest", boom)
     with caplog.at_level(logging.DEBUG):

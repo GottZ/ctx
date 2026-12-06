@@ -588,7 +588,8 @@ def redact_text(text: str, secret: str | Iterable[str] = ()) -> str:
 
 # Codes the plugin's clients set themselves (``mcp_client``: staged write, abandoned call; ``client``:
 # an answer without the echo of the client's narrowing, after which the client sends nothing more).
-_CLIENT_CODES = frozenset({"confirm_writes", "timeout", "narrowing_lost"})
+# ``binding_stale``: a group client whose binding is no longer the provider's current one sends nothing.
+_CLIENT_CODES = frozenset({"confirm_writes", "timeout", "narrowing_lost", "binding_stale"})
 # What an error text says when its redaction failed (it is withheld, never passed on raw).
 ERROR_WITHHELD = "(details withheld: redaction failed)"
 # A URL in an error text (``_shown_urls``): ``scheme://`` up to white space, a quote or an angle bracket.

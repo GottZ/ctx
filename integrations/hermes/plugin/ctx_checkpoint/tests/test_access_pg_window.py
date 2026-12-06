@@ -216,10 +216,10 @@ def _checkpoint(
     provider.initialize(session, platform="cli", warning_callback=notices.append)
     chain = provider._chain
 
-    def bound_chain():
+    def bound_chain(*args, **kwargs):
         # The binding sets the limit on the writer each checkpoint uses; so does the test, whatever
-        # builds or rebinds the writer in between.
-        writer = chain()
+        # builds or rebinds the writer in between (the checkpoint passes its snapshot's client).
+        writer = chain(*args, **kwargs)
         writer.rate_limit_write = reported
         return writer
 
