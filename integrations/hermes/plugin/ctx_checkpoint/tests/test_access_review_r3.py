@@ -697,6 +697,58 @@ def test_a_writer_does_not_report_a_limit_older_than_the_one_its_entry_holds(wor
     assert entry.capped(97) == 7, "a writer reported the older limit 40 over the newer 10"
 
 
+_st = ah.plugin_module(pc._PKG, "memory.status")
+
+
+def _outcome_barrier(monkeypatch):
+    """Stop the first outcome a checkpoint records, before it is written. Returns (arrived, go)."""
+    import threading
+
+    arrived, go = threading.Event(), threading.Event()
+    real = _st.checkpoint_outcome
+
+    def checkpoint_outcome(**kwargs):
+        if threading.current_thread().name == "race-t1" and not arrived.is_set():
+            arrived.set()
+            assert go.wait(WAIT_S)
+        return real(**kwargs)
+
+    monkeypatch.setattr(_st, "checkpoint_outcome", checkpoint_outcome)
+    return arrived, go
+
+
+@pytest.mark.parametrize("change", ["root", "home"])
+def test_a_checkpoint_records_its_head_under_its_own_root_and_home(world, monkeypatch, tmp_path, change):
+    """The ops checkpoint of session s-1 has written its head and stops before it records it; the
+    instance is built again for session s-2 (``root``) or in another profile home (``home``), and that
+    session checkpoints too. The first head is recorded under s-1 in the first home, the receipt the
+    first call wrote, never the second call's."""
+    _fake, _host, home = world
+    monkeypatch.setattr(pc._PKG, "_host_compaction_wait_s", lambda: None, raising=False)
+    provider = _ops(home)
+    binding = provider._pointer_binding()
+    arrived, go = _outcome_barrier(monkeypatch)
+    t1, box = _run(lambda: provider.on_pre_compress(pc._messages(tag="o"), require_checkpoint=True))
+    assert arrived.wait(WAIT_S)
+    other = home if change == "root" else tmp_path / "profiles" / "other"
+    other.mkdir(parents=True, exist_ok=True)
+    provider.initialize(
+        "s-2",
+        hermes_home=str(other),
+        platform="discord",
+        agent_context="primary",
+        **ah.v5_kwargs(scope_id="111", group="ops", group_restricted=False, fields=pc.OPS_FIELDS),
+    )
+    assert provider._active, provider._access_off
+    second = provider.on_pre_compress(pc._messages(tag="n"), require_checkpoint=True).split("`")[1]
+    go.set()
+    first = _joined(t1, box).split("`")[1]
+    assert first != second
+    assert _st.known_head(str(home), "s-1", binding=binding) == first, _st.read_state(str(home)).get("heads")
+    heads = _st.read_state(str(other)).get("heads") or {}
+    assert {root: entry["head_id"] for root, entry in heads.items()}.get("s-2") == second, heads
+
+
 def ah_home():
     """The serving profile's home the base-block hook reads (``get_hermes_home``: the test's HERMES_HOME)."""
     import os

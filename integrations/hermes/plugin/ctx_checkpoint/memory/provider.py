@@ -244,6 +244,29 @@ class _Lease:
     key_digest: str = ""
     rate_limit_write: int | None = None
     rate_limit_seen_at: float | None = None
+    # The session the binding serves, as ``initialize`` (and a session switch) set it: the profile
+    # home, the session and its root, the platform and agent context, and whether facts and digests
+    # are written in that context.
+    home: str = ""
+    root: str = ""
+    session_id: str = ""
+    platform: str = ""
+    agent_context: str = ""
+    write_enabled: bool = True
+
+
+@dataclass
+class _CheckpointCall:
+    """One pre-compress checkpoint: the snapshot it ran on (None: no binding at its gate), the
+    receipt of the chain it wrote and why the chain failed, and the home and root at its start (for an
+    outcome without a snapshot). The outcome is recorded from these, never from what a later call or
+    a re-initialization left on the instance."""
+
+    home: str = ""
+    root: str = ""
+    lease: _Lease | None = None
+    receipt: Any = None
+    error: Exception | None = None
 
 
 def _plain(value: Any) -> Any:
@@ -520,9 +543,9 @@ class CtxMemoryProvider(MemoryProvider):
         The umbrella reads it through a module function its tests replace."""
         return _cp.host_compaction_wait_s()
 
-    def _receipt_read_path(self, head_id: str, root: str) -> str:
+    def _receipt_read_path(self, head_id: str, root: str, lease: Any = None) -> str:
         """Last line of the chain receipt: how to read the checkpoint (the umbrella names the
-        tools of the session). Default: none."""
+        tools of the session of ``lease``, the call's snapshot). Default: none."""
         return ""
 
     def _checkpoint_category(self) -> str:
@@ -1275,6 +1298,12 @@ class CtxMemoryProvider(MemoryProvider):
                 key_digest=self._key_digest(),
                 rate_limit_write=self._rate_limit_write,
                 rate_limit_seen_at=self._rate_limit_seen_at,
+                home=self._hermes_home,
+                root=self._checkpoint_root(),
+                session_id=self._session_id,
+                platform=self._platform,
+                agent_context=self._agent_context,
+                write_enabled=self._write_enabled,
             )
 
     def _lease(self) -> _Lease | None:
@@ -2154,10 +2183,25 @@ class CtxMemoryProvider(MemoryProvider):
         facts continue, or one for the facts alone) end with this call, whichever way it ends
         (GottZ/ctx#299): their planned writes never hold the entry's windows after it.
         """
+        call = _CheckpointCall(home=self._hermes_home, root=self._checkpoint_root())
+        return self._run_checkpoint(
+            call, messages, require_checkpoint=require_checkpoint, tool_evidence=tool_evidence, **kwargs
+        )
+
+    def _run_checkpoint(
+        self,
+        call: _CheckpointCall,
+        messages: list[dict[str, Any]],
+        *,
+        require_checkpoint: bool = False,
+        tool_evidence: list[dict[str, Any]] | None = None,
+        **kwargs,
+    ) -> str:
+        """:meth:`on_pre_compress` for ``call``, which holds its snapshot, receipt and chain error."""
         runs: list[Any] = []
         try:
             return self._pre_compress(
-                messages, runs, require_checkpoint=require_checkpoint, tool_evidence=tool_evidence, **kwargs
+                messages, runs, call=call, require_checkpoint=require_checkpoint, tool_evidence=tool_evidence, **kwargs
             )
         finally:
             for run in runs:
@@ -2168,11 +2212,14 @@ class CtxMemoryProvider(MemoryProvider):
         messages: list[dict[str, Any]],
         runs: list[Any],
         *,
+        call: _CheckpointCall | None = None,
         require_checkpoint: bool = False,
         tool_evidence: list[dict[str, Any]] | None = None,
         **kwargs,
     ) -> str:
-        """:meth:`on_pre_compress`; every run it registers at the entry is appended to ``runs``."""
+        """:meth:`on_pre_compress`; every run it registers at the entry is appended to ``runs``. The
+        call works on one snapshot (its session, root and binding), kept in ``call`` with its outcome."""
+        call = call if call is not None else _CheckpointCall(home=self._hermes_home, root=self._checkpoint_root())
         # P5: the host calls on_session_end right after a compaction (commit_memory_session,
         # conversation_compression.py:3733) → that digest is the compaction segment digest.
         self._compaction_pending = True
@@ -2194,14 +2241,15 @@ class CtxMemoryProvider(MemoryProvider):
         api_version = self.pre_compress_checkpoint_api_version
         # A group binding writes through its write client (``capture``), proven before its first
         # write; a session the access decision or the trip wire turned off writes nothing.
-        lease = self._lease()
+        lease = call.lease = self._lease()
         client = self._ready_writer(lease) if lease is not None else None
         connected = bool(lease is not None and lease.active and client)
+        write_enabled = lease.write_enabled if lease is not None else self._write_enabled
         # The chain archives evidence in every agent context (labelled, never dropped);
         # facts stay behind the cron/flush/subagent write gate.
         chain_set = bool(self._config.get("checkpoint_chain", True))
         chain_on = connected and chain_set and api_version >= 2
-        facts_on = connected and self._write_enabled and bool(self._config.get("auto_compress_extract", True))
+        facts_on = connected and write_enabled and bool(self._config.get("auto_compress_extract", True))
         if require_checkpoint and connected and not chain_set:
             # Facts are not a transcript checkpoint (#289): without the chain no word of the
             # conversation would be in ctx, so a required checkpoint must not pass on them.
@@ -2213,7 +2261,7 @@ class CtxMemoryProvider(MemoryProvider):
                     if not connected
                     else (
                         "checkpoint_chain disabled and facts write-gated for this agent context"
-                        if not self._write_enabled
+                        if not write_enabled
                         else "checkpoint_chain and auto_compress_extract disabled"
                     )
                 )
@@ -2231,7 +2279,7 @@ class CtxMemoryProvider(MemoryProvider):
         new_keys: list[str] | None = None
         ledger = None
         if facts_on:
-            ledger = self._fact_ledger()
+            ledger = self._fact_ledger(lease)
             known_keys = ledger.keys()
             facts = extract_salient_facts(
                 source,
@@ -2257,9 +2305,10 @@ class CtxMemoryProvider(MemoryProvider):
                     extra_writes=len(facts) if require_checkpoint else 0,
                     runs=runs,
                     chain=chain,
+                    call=call,
                 )
             except CtxCheckpointError as exc:
-                self._last_chain_error = exc
+                self._last_chain_error = call.error = exc
                 if require_checkpoint:
                     logger.warning(
                         "CTX checkpoint chain failed (profile=%s, required): %s", self._profile, self._error_text(exc)
@@ -2271,7 +2320,7 @@ class CtxMemoryProvider(MemoryProvider):
                     self._error_text(exc),
                 )
             except Exception as exc:  # defensive: never let an unexpected bug escape best effort
-                self._last_chain_error = exc
+                self._last_chain_error = call.error = exc
                 mode = "required" if require_checkpoint else "best_effort"
                 logger.warning(
                     "CTX checkpoint chain crashed (profile=%s, %s): %s", self._profile, mode, self._error_text(exc)
@@ -2295,7 +2344,7 @@ class CtxMemoryProvider(MemoryProvider):
             return chain_text
         # P4: drop facts the server-side chain head already lists (ledger lost/other host) — except
         # those whose store failed after the head named them (pending in the ledger, #302).
-        receipt = self._last_chain_receipt if chain_text else None
+        receipt = call.receipt if chain_text else None
         server_known = set(getattr(receipt, "previous_fact_hashes", None) or []) - set(ledger.pending())
         dropped_server = 0
         if server_known:
@@ -2429,12 +2478,14 @@ class CtxMemoryProvider(MemoryProvider):
         """A notice of the chain writer while it runs (a paced chain: the compaction waits for
         it). Logged by the writer; the umbrella passes it on to the user."""
 
-    def _fact_ledger(self) -> FactLedger:
-        root = self._root_session_id or self._session_id or "unknown"
-        ledger = self._fact_ledgers.get(root)
+    def _fact_ledger(self, lease: _Lease | None = None) -> FactLedger:
+        """The fact ledger of the session root of ``lease`` (the call's snapshot; default: now)."""
+        home = lease.home if lease is not None else self._hermes_home
+        root = lease.root if lease is not None else self._checkpoint_root()
+        ledger = self._fact_ledgers.get((home, root))
         if ledger is None:
-            ledger = FactLedger(self._hermes_home or ".", root)
-            self._fact_ledgers[root] = ledger
+            ledger = FactLedger(home or ".", root)
+            self._fact_ledgers[(home, root)] = ledger
         return ledger
 
     def _write_chain(
@@ -2449,19 +2500,22 @@ class CtxMemoryProvider(MemoryProvider):
         extra_writes: int = 0,
         runs: list[Any] | None = None,
         chain: ChainWriter | None = None,
+        call: _CheckpointCall | None = None,
     ) -> str:
         """Synchronous chain write; raises ``CtxCheckpointError``. Returns the upstream receipt frame.
-        A run the chain leaves open for the required facts (``extra_writes``) goes to ``runs``."""
-        root = self._checkpoint_root()
+        A run the chain leaves open for the required facts (``extra_writes``) goes to ``runs``. The
+        session, root and binding are those of ``call``'s snapshot (default: now), and so is its receipt."""
+        lease = call.lease if call is not None else self._snapshot()
+        root = lease.root if lease is not None else self._checkpoint_root()
         host_api = self._probe_host_api()
-        receipt = (chain or self._chain()).write(
+        receipt = (chain or self._chain(lease=lease)).write(
             source,
             host_api=host_api,
             negotiated_api=self._negotiate(host_api),
             root_session_id=root,
-            session_id=self._session_id,
-            platform=self._platform,
-            agent_context=self._agent_context,
+            session_id=lease.session_id if lease is not None else self._session_id,
+            platform=lease.platform if lease is not None else self._platform,
+            agent_context=lease.agent_context if lease is not None else self._agent_context,
             budget_s=budget,
             deadline=deadline,
             tool_evidence=tool_evidence,
@@ -2475,6 +2529,8 @@ class CtxMemoryProvider(MemoryProvider):
             runs.append(receipt.run)
         self._last_manifest_by_root[root] = receipt.manifest_id
         self._last_chain_receipt = receipt
+        if call is not None:
+            call.receipt = receipt
         logger.info(
             "CTX checkpoint chain stored (profile=%s, root=%s): head=%s manifest=%s parent=%s parts=%d writes=%d "
             "reused=%d windows=%d sha=%s lookup=%s rate_limited=%d %.2fs",
@@ -2492,7 +2548,7 @@ class CtxMemoryProvider(MemoryProvider):
             receipt.rate_limited,
             receipt.duration_s,
         )
-        return receipt.frame(self._receipt_read_path(receipt.head_id, root) if receipt.head_id else "")
+        return receipt.frame(self._receipt_read_path(receipt.head_id, root, lease) if receipt.head_id else "")
 
     def _checkpoint_facts_sync(
         self,
@@ -2654,18 +2710,20 @@ class CtxMemoryProvider(MemoryProvider):
         return bool(
             lease is not None
             and lease.active
-            and self._write_enabled
+            and lease.write_enabled
             and self._writer_client(lease)
             and self._config.get("auto_capture", True)
             and self._config.get("auto_session_digest", True)
         )
 
-    def _digest_state(self, root: str) -> _dg.DigestState:
+    def _digest_state(self, root: str, home: str | None = None) -> _dg.DigestState:
+        """The digest state of ``root`` in ``home`` (default: the profile home now)."""
+        home = self._hermes_home if home is None else home
         with self._digest_states_lock:
-            state = self._digest_states.get(root)
+            state = self._digest_states.get((home, root))
             if state is None:
-                state = _dg.DigestState(self._hermes_home or ".", root)
-                self._digest_states[root] = state
+                state = _dg.DigestState(home or ".", root)
+                self._digest_states[(home, root)] = state
             return state
 
     def on_session_end(self, messages: list[dict[str, Any]]) -> None:
@@ -2691,8 +2749,8 @@ class CtxMemoryProvider(MemoryProvider):
                     "CTX session_end digest skipped (profile=%s, trigger=%s): %s",
                     self._profile,
                     trigger,
-                    "writes disabled for agent_context=%s" % (self._agent_context or "?")
-                    if not self._write_enabled
+                    "writes disabled for agent_context=%s" % (lease.agent_context or "?")
+                    if not lease.write_enabled
                     else "auto_capture/auto_session_digest off",
                 )
             return
@@ -2721,8 +2779,7 @@ class CtxMemoryProvider(MemoryProvider):
         if lease is None or not self._same_binding(first, lease) or not self._digest_enabled(lease) or messages is None:
             return
         try:
-            root = self._root_session_id or self._session_id or "unknown"
-            state = self._digest_state(root)
+            state = self._digest_state(lease.root, lease.home)
             pending = len(state.new_exchanges(messages))
             every_n = int(self._config.get("digest_every_exchanges") or 0)
             every_h = float(self._config.get("digest_every_hours") or 0.0)
@@ -2731,16 +2788,18 @@ class CtxMemoryProvider(MemoryProvider):
                 every_h > 0 and pending >= min_n and (time.time() - state.since_ts) >= every_h * 3600.0
             ):
                 self._digest(messages, "rolling", hook="digest_rolling", lease=lease)
-            self._arm_idle_timer(messages, lease.generation)
+            self._arm_idle_timer(messages, lease.generation, lease.root)
         except Exception as exc:  # never break the host worker
             logger.debug("CTX sync_turn digest check failed: %s", _cp.redacted_traceback(exc, self._bound_secrets()))
 
-    def _arm_idle_timer(self, messages: list[dict[str, Any]], generation: int | None = None) -> None:
+    def _arm_idle_timer(
+        self, messages: list[dict[str, Any]], generation: int | None = None, root: str | None = None
+    ) -> None:
         minutes = float(self._config.get("idle_digest_minutes") or 0.0)
         if minutes <= 0:
             return
         snapshot = list(messages)
-        root = self._root_session_id or self._session_id or "unknown"
+        root = root or self._checkpoint_root()
         with self._idle_lock:
             if self._idle_timer is not None:
                 self._idle_timer.cancel()
@@ -2783,8 +2842,10 @@ class CtxMemoryProvider(MemoryProvider):
         nothing and releases the exchanges. Returns True when a store was scheduled."""
         if lease is _CURRENT:
             lease = self._snapshot()
-        root = self._root_session_id or self._session_id or "unknown"
-        state = self._digest_state(root)
+        if lease is None:
+            return False  # off: nothing is digested, nothing is claimed
+        root = lease.root
+        state = self._digest_state(root, lease.home)
         min_n = int(self._config.get("digest_min_exchanges") or 4)
         with state.lock:
             new = state.new_exchanges(messages)
@@ -2806,7 +2867,7 @@ class CtxMemoryProvider(MemoryProvider):
         now = datetime.now(timezone.utc).strftime("%Y-%m-%d")
         manifest_id = self._last_manifest_by_root.get(root, "") if trigger == "compaction" else ""
         digest = (
-            f"Session {self._session_id or '?'} · root {root} · segment {segment} · trigger {trigger} "
+            f"Session {lease.session_id or '?'} · root {root} · segment {segment} · trigger {trigger} "
             f"(digest {now}, {len(new)} exchanges)\n\n"
             f"Intent: {shorten(first_user, 400)}\n\n"
             f"Last request: {shorten(last_user, 400)}\n\n"
@@ -2817,7 +2878,7 @@ class CtxMemoryProvider(MemoryProvider):
         title = f"Session digest {root[-8:]} seg {segment:03d} {now}"
         metadata: dict[str, Any] = {
             "root_session_id": root,
-            "session_id": self._session_id or "",
+            "session_id": lease.session_id or "",
             "segment": segment,
             "trigger": trigger,
             "exchanges": len(new),
@@ -2826,8 +2887,8 @@ class CtxMemoryProvider(MemoryProvider):
             metadata["manifest_id"] = manifest_id
         sensitivity = self._config.get("sensitivity_default")
         client = self._writer_client(lease)
-        group = lease.group if lease is not None else None
-        context = lease.context if lease is not None else None
+        group = lease.group
+        context = lease.context
         entry = _cp.entry_state(self._entry_key_of(lease))
         logger.info(
             "CTX %s digest scheduled (profile=%s, trigger=%s, root=%s, seg=%d, exchanges=%d)",
