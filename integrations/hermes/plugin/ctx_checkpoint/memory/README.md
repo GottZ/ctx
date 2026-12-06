@@ -249,8 +249,10 @@ that names no type, `--all-types` included.
 
 - Every write carries `source:hermes`, `profile:<name>` (`…/profiles/<name>` → `<name>`,
   otherwise `default`) and `hook:<origin>`: `memory_write`, `pre_compress`, `checkpoint`,
-  `session_end`, `digest_rolling`, `digest_idle`, `tool`, `cli`. Agent tags using the
-  reserved `source:`/`profile:`/`hook:` prefixes are dropped.
+  `session_end`, `digest_rolling`, `digest_idle`, `tool`, `cli`. A session of an access group
+  (0.20.0, [Access groups](../README.md#access-groups)) adds `server:<platform>:<server id>` and
+  `group:<group>`. Agent and CLI tags using the reserved `source:`/`profile:`/`hook:`/`server:`/
+  `group:` prefixes are dropped, and `ctx_store` refuses metadata under the key `ctx_plugin`.
 - A CTX upsert without `tags` resets a block's tags to `[]`, so tags are sent on every
   store. A `noop` (identical content) leaves existing tags unchanged.
 - Memory mirror: `add`/`replace` upsert one block — `agent-briefing` with title
