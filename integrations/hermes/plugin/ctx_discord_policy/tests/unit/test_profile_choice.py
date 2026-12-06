@@ -11,6 +11,7 @@ them to, whichever way the choice was made (``manage.serves_members``). Hermes i
 from __future__ import annotations
 
 import argparse
+import asyncio
 
 import pytest
 from fakes.managed_world import World, member_profile_config
@@ -187,7 +188,7 @@ def _dispatch(world, text):
         platform=SimpleNamespace(value="discord"), user_id="100000000000000009", profile="members",
         scope_id=GUILD, guild_id=GUILD))
     hooks._CHECKS.clear()
-    return gate(event=event)
+    return asyncio.run(gate(event=event))
 
 
 def _member_turn(world, monkeypatch, text):
@@ -252,7 +253,7 @@ def test_a_paused_server_is_not_let_back_in_through_its_former_profile(world):
         platform=SimpleNamespace(value="discord"), user_id="100000000000000009", profile="members",
         scope_id=GUILD, guild_id=GUILD))
     hooks._CHECKS.clear()
-    assert gate(event=event)["action"] == "skip"
+    assert asyncio.run(gate(event=event))["action"] == "skip"
 
 
 class _Stopped(BaseException):
@@ -387,7 +388,8 @@ def test_members_stay_let_in_across_a_profile_switch_while_both_profiles_pass(wo
 
 def test_a_former_profile_that_passes_again_no_longer_keeps_the_server_out(world):
     """Every apply checks the former profile again: once it passes, that reason is gone, and the other conditions
-    decide (here the server's own route, unchanged and in force, so its members are let in before the restart)."""
+    decide: here the route that takes the server's members, which the switch moved from the server's own route to
+    the catch-all route (the server's member profile is the general one now), so its members wait for the restart."""
     admitted(world)
     _choose_route(world, "server", "members2")
     manage.reconcile(BOT, root=world.root)
@@ -399,6 +401,13 @@ def test_a_former_profile_that_passes_again_no_longer_keeps_the_server_out(world
     assert GUILD not in manage.reconcile(BOT, root=world.root).admitted and ROLE not in _roles(world)
     world.write("members", before)
     report = manage.reconcile(BOT, root=world.root)
+    # The server's member profile is the general one now: its own route is gone and the catch-all route, written
+    # anew, takes its members. The former profile's reason is gone; that route decides until the restart.
+    why = report.pending.get(GUILD, "")
+    assert GUILD not in report.admitted and "routes members to profile 'members'" not in why, why
+    assert "restart the gateway, then finish" in why
+    world.restart()
+    report = manage.finish(BOT, GUILD, by=OP, root=world.root)
     assert GUILD in report.admitted and ROLE in _roles(world), report.pending
 
 

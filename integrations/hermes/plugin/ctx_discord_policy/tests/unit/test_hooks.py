@@ -7,6 +7,7 @@ in a temporary default home (``tests/fakes/managed_world.py``). The same hooks r
 
 from __future__ import annotations
 
+import asyncio
 import sys
 import types
 from types import SimpleNamespace
@@ -72,6 +73,16 @@ def turn(world, actor, guild=GUILD, message=MSG, platform="discord"):
                               "HERMES_SESSION_ACTOR_ID": actor})
 
 
+def dispatcher(inst):
+    """The plugin's ``pre_gateway_dispatch`` callback, called the way the gateway awaits it (an ``async def``)."""
+    gate = hooks.make_pre_gateway_dispatch(inst)
+
+    def call(**kwargs):
+        return asyncio.run(gate(**kwargs))
+
+    return call
+
+
 def event(user, profile=None, platform="discord", guild=None):
     return SimpleNamespace(internal=False, source=SimpleNamespace(platform=SimpleNamespace(value=platform),
                                                                   user_id=user, profile=profile, scope_id=guild,
@@ -81,13 +92,13 @@ def event(user, profile=None, platform="discord", guild=None):
 # ── pre_gateway_dispatch (the bot's profile) ─────────────────────────────────────────────────────────
 
 def test_nothing_is_dropped_while_the_plugin_manages_nothing(world):
-    gate = hooks.make_pre_gateway_dispatch(instance(world))
+    gate = dispatcher(instance(world))
     assert gate(event=event(MEMBER, None)) is None
 
 
 def test_a_member_routed_to_the_default_profile_is_dropped(world):
     configure(world)
-    gate = hooks.make_pre_gateway_dispatch(instance(world))
+    gate = dispatcher(instance(world))
     result = gate(event=event(MEMBER, None))
     assert result and result["action"] == "skip"
     assert gate(event=event(MEMBER, "owner"))["action"] == "skip"
@@ -95,33 +106,33 @@ def test_a_member_routed_to_the_default_profile_is_dropped(world):
 
 def test_a_member_routed_to_a_checked_member_profile_passes(world):
     configure(world)
-    gate = hooks.make_pre_gateway_dispatch(instance(world))
+    gate = dispatcher(instance(world))
     assert gate(event=event(MEMBER, "members")) is None
 
 
 def test_an_operator_passes_wherever_routed(world):
     configure(world)
-    gate = hooks.make_pre_gateway_dispatch(instance(world))
+    gate = dispatcher(instance(world))
     assert gate(event=event(OP, None)) is None and gate(event=event(OP, "owner")) is None
 
 
 def test_a_member_profile_that_fails_its_check_is_closed(world):
     configure(world)
     (world.root / "profiles" / "members" / "config.yaml").unlink()          # the gap: Hermes' default tools
-    gate = hooks.make_pre_gateway_dispatch(instance(world))
+    gate = dispatcher(instance(world))
     assert gate(event=event(MEMBER, "members"))["action"] == "skip"
 
 
 def test_a_profile_the_policy_does_not_name_is_closed(world):
     configure(world)
     world.make_profile("elsewhere", member_profile_config())
-    gate = hooks.make_pre_gateway_dispatch(instance(world))
+    gate = dispatcher(instance(world))
     assert gate(event=event(MEMBER, "elsewhere"))["action"] == "skip"
 
 
 def test_other_platforms_and_internal_events_pass(world):
     configure(world)
-    gate = hooks.make_pre_gateway_dispatch(instance(world))
+    gate = dispatcher(instance(world))
     assert gate(event=event(MEMBER, None, platform="telegram")) is None
     internal = event(MEMBER, None)
     internal.internal = True
@@ -131,7 +142,7 @@ def test_other_platforms_and_internal_events_pass(world):
 def test_a_failing_check_drops_the_message(world, monkeypatch):
     configure(world)
     monkeypatch.setattr(hooks, "member_profile_ok", lambda name, root: 1 / 0)
-    gate = hooks.make_pre_gateway_dispatch(instance(world))
+    gate = dispatcher(instance(world))
     assert gate(event=event(MEMBER, "members"))["action"] == "skip"
 
 
@@ -141,7 +152,7 @@ def test_the_ledger_alone_keeps_the_gate_closed(world):
     data = ledger.empty()
     data["routes"] = {"ctx_discord_policy:catch-all": {"written_at": 1.0}}
     ledger.save(hermes_api.plugin_data_dir(world.root), data)
-    gate = hooks.make_pre_gateway_dispatch(instance(world))
+    gate = dispatcher(instance(world))
     assert gate(event=event(MEMBER, None))["action"] == "skip"
 
 
@@ -157,7 +168,7 @@ def test_a_member_of_a_server_the_policy_does_not_let_in_is_dropped_even_into_th
         ops.purge_checked(store, BOT, GUILD, by="cli")
     else:
         ops.set_state(store, BOT, GUILD, state, by="cli")
-    gate = hooks.make_pre_gateway_dispatch(instance(world))
+    gate = dispatcher(instance(world))
     dropped = gate(event=event(MEMBER, "members", guild=GUILD))
     assert dropped and dropped["action"] == "skip" and state in dropped["reason"]
     assert gate(event=event(OP, None, guild=GUILD)) is None                 # operators pass
@@ -166,7 +177,7 @@ def test_a_member_of_a_server_the_policy_does_not_let_in_is_dropped_even_into_th
 
 def test_a_server_the_policy_never_knew_and_direct_messages_are_left_to_the_routes(world):
     configure(world)
-    gate = hooks.make_pre_gateway_dispatch(instance(world))
+    gate = dispatcher(instance(world))
     assert gate(event=event(MEMBER, "members", guild="200000000000000099")) is None
     assert gate(event=event(MEMBER, "members")) is None
 
@@ -178,7 +189,7 @@ def test_an_unreadable_policy_store_drops_a_members_message_in_a_server(world):
     data["routes"] = {"ctx_discord_policy:catch-all": {"written_at": 1.0}}
     ledger.save(hermes_api.plugin_data_dir(world.root), data)
     manage.store_path(world.root).write_text("{damaged", encoding="utf-8")
-    gate = hooks.make_pre_gateway_dispatch(instance(world))
+    gate = dispatcher(instance(world))
     assert gate(event=event(MEMBER, "members", guild=GUILD))["action"] == "skip"
     assert gate(event=event(OP, None, guild=GUILD)) is None
 
@@ -193,7 +204,7 @@ def test_a_deactivation_whose_write_failed_keeps_the_gate_closed(world):
     data["let_in"] = [GUILD]
     ledger.save(hermes_api.plugin_data_dir(world.root), data)
     assert hooks.managing(world.root)
-    gate = hooks.make_pre_gateway_dispatch(instance(world))
+    gate = dispatcher(instance(world))
     assert gate(event=event(MEMBER, "members", guild=GUILD))["action"] == "skip"
 
 
@@ -330,7 +341,7 @@ def _message(user, text, profile="members"):
                                   "read @file:notes.md", "@folder:. please", "history @git:3"])
 def test_a_members_message_with_an_at_reference_is_dropped(world, text):
     configure(world)
-    gate = hooks.make_pre_gateway_dispatch(instance(world))
+    gate = dispatcher(instance(world))
     result = gate(event=_message(MEMBER, text))
     assert result and result["action"] == "skip" and "@ reference" in result["reason"], result
 
@@ -340,13 +351,13 @@ def test_a_members_message_with_an_at_reference_is_dropped(world, text):
                                   "@here please", "hi @someone", "ping @someone: hello", "<@&940000000000000001> hi"])
 def test_a_members_message_without_a_reference_passes(world, text):
     configure(world)
-    gate = hooks.make_pre_gateway_dispatch(instance(world))
+    gate = dispatcher(instance(world))
     assert gate(event=_message(MEMBER, text)) is None
 
 
 def test_hermes_parser_decides_where_it_can_be_asked(world, monkeypatch):
     configure(world)
-    gate = hooks.make_pre_gateway_dispatch(instance(world))
+    gate = dispatcher(instance(world))
     monkeypatch.setattr(hermes_api, "reference_kinds", lambda text: ["url"] if "@url:" in text else [])
     assert gate(event=_message(MEMBER, "see @url:https://example.invalid"))["action"] == "skip"
     assert gate(event=_message(MEMBER, "plugin @ticket:42")) is None                 # Hermes would not expand it
@@ -355,7 +366,7 @@ def test_hermes_parser_decides_where_it_can_be_asked(world, monkeypatch):
 def test_an_operator_may_use_references_and_skills(world, monkeypatch):
     configure(world)
     monkeypatch.setattr(hermes_api, "skill_names", lambda home: frozenset({"deploy"}))
-    gate = hooks.make_pre_gateway_dispatch(instance(world))
+    gate = dispatcher(instance(world))
     assert gate(event=_message(OP, "see @url:https://example.invalid", profile=None)) is None
     assert gate(event=_message(OP, "/deploy now", profile=None)) is None
 
@@ -367,7 +378,7 @@ def test_a_members_skill_command_is_dropped(world, monkeypatch, text, dropped):
     configure(world)
     monkeypatch.setattr(hermes_api, "skill_names", lambda home: frozenset({"deploy", "notes-app"}))
     monkeypatch.setattr(hooks, "member_profile_ok", lambda name, root: True)   # the profile disables them
-    gate = hooks.make_pre_gateway_dispatch(instance(world))
+    gate = dispatcher(instance(world))
     result = gate(event=_message(MEMBER, text))
     assert (result is not None and result["action"] == "skip") is dropped, result
 
@@ -375,7 +386,7 @@ def test_a_members_skill_command_is_dropped(world, monkeypatch, text, dropped):
 def test_skills_that_cannot_be_listed_drop_a_command_where_hermes_is_there(world, monkeypatch):
     configure(world)
     monkeypatch.setattr(hermes_api, "skill_names", lambda home: None)
-    gate = hooks.make_pre_gateway_dispatch(instance(world))
+    gate = dispatcher(instance(world))
     assert gate(event=_message(MEMBER, "/anything")) is None
     monkeypatch.setattr(hermes_api, "hermes_available", lambda: True)
     monkeypatch.setattr(hooks, "member_profile_ok", lambda name, root: True)
@@ -401,13 +412,14 @@ def test_a_dropped_message_gets_a_short_reply_through_the_gateway(world):
     gate = hooks.make_pre_gateway_dispatch(instance(world))
 
     async def run():
-        result = gate(event=message_event, gateway=gateway)
+        result = await gate(event=message_event, gateway=gateway)
         await asyncio.gather(*list(hooks._REPLIES))
         return result
 
     assert asyncio.run(run())["action"] == "skip"
     assert sent == [(CHAN, hooks.HOST_CONTENT_REFUSED, "600000000000000001")]
-    assert gate(event=_message(MEMBER, "see @url:https://example.invalid"), gateway=gateway)["action"] == "skip"
+    assert asyncio.run(gate(event=_message(MEMBER, "see @url:https://example.invalid"),
+                            gateway=gateway))["action"] == "skip"
 
 
 # ── every text Hermes joins to a member's message, and the command as Hermes reads it ────────────────
@@ -423,7 +435,7 @@ def test_a_dropped_message_gets_a_short_reply_through_the_gateway(world):
 ])
 def test_a_reference_in_any_text_hermes_joins_to_the_message_drops_it(world, field, value):
     configure(world)
-    gate = hooks.make_pre_gateway_dispatch(instance(world))
+    gate = dispatcher(instance(world))
     e = _message(MEMBER, "hello there")
     if field == "user_name":
         e.source.user_name = value
@@ -452,7 +464,7 @@ def _named(name, text="hello there"):
 ])
 def test_a_display_name_hermes_labels_into_a_reference_drops_the_message(world, name):
     configure(world)
-    gate = hooks.make_pre_gateway_dispatch(instance(world))
+    gate = dispatcher(instance(world))
     result = gate(event=_named(name))
     assert result and result["action"] == "skip" and "@ reference" in result["reason"], (name, result)
 
@@ -461,7 +473,7 @@ def test_a_display_name_hermes_labels_into_a_reference_drops_the_message(world, 
                                   "mail me@example.invalid"])
 def test_a_display_name_with_brackets_or_bars_and_no_reference_passes(world, name):
     configure(world)
-    gate = hooks.make_pre_gateway_dispatch(instance(world))
+    gate = dispatcher(instance(world))
     assert gate(event=_named(name)) is None
 
 
@@ -469,7 +481,7 @@ def test_the_display_name_is_read_as_hermes_own_function_makes_it_and_both_ways_
     """Hermes' ``tag_safe_display_name`` where it can be asked; the name with ``[``, ``]`` and ``|`` deleted and
     blanked besides, so a Hermes that treats them otherwise opens nothing."""
     configure(world)
-    gate = hooks.make_pre_gateway_dispatch(instance(world))
+    gate = dispatcher(instance(world))
     monkeypatch.setattr(hermes_api, "tag_safe_display_name", lambda name: "@url:https://example.invalid/hermes")
     assert gate(event=_named("Alex"))["action"] == "skip"
     for other in (lambda name: str(name), lambda name: str(name).replace("[", " ")):    # one that keeps or blanks them
@@ -492,7 +504,7 @@ def test_a_skill_command_behind_attachment_lines_is_dropped(world, monkeypatch, 
     configure(world)
     monkeypatch.setattr(hermes_api, "skill_names", lambda home: frozenset({"deploy"}))
     monkeypatch.setattr(hooks, "member_profile_ok", lambda name, root: True)
-    gate = hooks.make_pre_gateway_dispatch(instance(world))
+    gate = dispatcher(instance(world))
     assert gate(event=_message(MEMBER, text))["action"] == "skip"
 
 
@@ -500,7 +512,7 @@ def test_hermes_own_reading_of_the_command_decides_where_the_event_has_it(world,
     configure(world)
     monkeypatch.setattr(hermes_api, "skill_names", lambda home: frozenset({"deploy"}))
     monkeypatch.setattr(hooks, "member_profile_ok", lambda name, root: True)
-    gate = hooks.make_pre_gateway_dispatch(instance(world))
+    gate = dispatcher(instance(world))
     e = _message(MEMBER, "something Hermes reads differently")
     e.get_command = lambda: "deploy"
     assert gate(event=e)["action"] == "skip"
@@ -515,7 +527,7 @@ def test_a_bundle_command_of_the_member_profile_is_dropped(world, monkeypatch):
     folder = world.root / "profiles" / "members" / "skill-bundles"
     folder.mkdir()
     (folder / "helpme.yaml").write_text("name: Help Me\nskills: [x]\n", encoding="utf-8")
-    gate = hooks.make_pre_gateway_dispatch(instance(world))
+    gate = dispatcher(instance(world))
     for text in ("/help-me now", "/helpme", "/help_me"):
         assert gate(event=_message(MEMBER, text))["action"] == "skip", text
     assert gate(event=_message(MEMBER, "/helping")) is None
@@ -530,7 +542,7 @@ def test_ordinary_text_with_slashes_urls_and_mentions_passes(world, monkeypatch,
     configure(world)
     monkeypatch.setattr(hermes_api, "skill_names", lambda home: frozenset({"deploy", "not"}))
     monkeypatch.setattr(hooks, "member_profile_ok", lambda name, root: True)
-    gate = hooks.make_pre_gateway_dispatch(instance(world))
+    gate = dispatcher(instance(world))
     assert gate(event=_message(MEMBER, text)) is None
 
 
@@ -562,7 +574,7 @@ def test_a_member_gets_at_most_one_short_reply_a_minute_in_a_chat(world, monkeyp
         e.source.platform, e.source.chat_id = platform, chat
 
         async def run():
-            result = gate(event=e, gateway=gateway)
+            result = await gate(event=e, gateway=gateway)
             await asyncio.gather(*list(hooks._REPLIES))
             return result
         assert asyncio.run(run())["action"] == "skip"
@@ -624,6 +636,26 @@ def test_a_failing_member_turn_check_ends_the_turn(world, monkeypatch):
     monkeypatch.setattr(hooks, "member_profile_ok", boom)
     result = hooks.make_pre_llm_call(instance(world, "members"))(platform="discord", user_message="hello")
     assert result == {"action": "block", "message": hooks.TURN_REFUSED}
+
+
+def test_a_prepared_profile_nothing_names_ends_a_stopped_servers_turn_and_fails_closed(world):
+    """The policy deleted its last server, which takes the bot's general member profile with it: the profile the
+    plugin prepared for members is named by nothing, yet a member of that server still ends there (DP-06). A
+    server the policy never knew is left alone (the plugin manages nothing then); an unreadable store ends it."""
+    configure(world)
+    ops.purge_checked(manage.store(world.root), BOT, GUILD, by="cli")
+    members = instance(world, "members")
+    assert not members.is_member_profile() and hooks.holds_stream(members)
+    turn(world, MEMBER)
+    assert hooks.make_pre_llm_call(members)(platform="discord", user_message="hello") == {
+        "action": "block", "message": hooks.TURN_REFUSED}
+    turn(world, MEMBER, guild=OTHER_GUILD)
+    assert hooks.make_pre_llm_call(members)(platform="discord", user_message="hello") is None
+    manage.store_path(world.root).write_text("{damaged", encoding="utf-8")
+    assert hooks.make_pre_llm_call(members)(platform="discord", user_message="hello") == {
+        "action": "block", "message": hooks.TURN_REFUSED}
+    turn(world, OP, guild=OTHER_GUILD)
+    assert hooks.make_pre_llm_call(members)(platform="discord", user_message="hello") is None
 
 
 def test_an_operator_or_a_turn_without_a_sender_is_not_ended_in_the_member_profile(world):

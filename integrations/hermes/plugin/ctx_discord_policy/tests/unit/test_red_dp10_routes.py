@@ -3,10 +3,12 @@
 Today every configured server gets a members' route and one route per operator (``desired.routes``): the route
 table grows with 1 + O + S·(1 + O) entries, 4 004 at 1 000 servers and three operators, searched linearly per
 message. The catch-all route already takes a server's members to the general member profile and the
-global operator routes take the operators to ``default``. Contract: ``desired.routes(desired)`` writes a server's
-members' route only when its member profile is not the general one, and its operator routes only when its
-operators' profile is not ``default``; the finish condition (``apply`` step 2) then asks about the route that
-actually carries the server: its own, or the catch-all (members) and the global operator routes.
+global operator routes take the operators to ``default``. Contract: ``desired.routes(desired, let_in)`` writes a
+server's members' route only when its member profile is not the general one or its members are let in (``let_in``:
+its member role stands in Hermes' allowlist by the plugin; that route is the trace by which a run with a lost or
+restored ledger keeps their routes, ``apply._hold``), and its operator routes only when its operators' profile is not
+``default``; the finish condition (``apply`` step 2) then asks about the route that actually carries the server: its
+own, or the catch-all (members) and the global operator routes.
 """
 
 from __future__ import annotations
@@ -18,7 +20,6 @@ from dsp import manage
 from dsp.capabilities import Capabilities
 from dsp.managed.desired import Desired, Server, routes
 
-pytestmark = pytest.mark.red("DP-10")
 OTHER = "200000000000000002"
 
 
@@ -36,6 +37,10 @@ def test_a_server_on_the_general_member_profile_and_default_operators_gets_no_ro
     assert f"ctx_discord_policy:server:{OTHER}:members" in names
     assert f"ctx_discord_policy:server:{OTHER}:operator:{OP}" in names
     assert "ctx_discord_policy:catch-all" in names and f"ctx_discord_policy:operator:{OP}" in names
+    # once its members are let in, a server on the fallback gets its members' route (the trace), and only that
+    names = _names(routes(desired, let_in={GUILD}))
+    assert [n for n in names if n.startswith(f"ctx_discord_policy:server:{GUILD}:")] == [
+        f"ctx_discord_policy:server:{GUILD}:members"], names
 
 
 def test_finish_lets_members_in_through_the_catch_all_route_once_it_is_in_force(world):
@@ -50,3 +55,7 @@ def test_finish_lets_members_in_through_the_catch_all_route_once_it_is_in_force(
     world.restart()
     report = manage.finish(BOT, GUILD, by=OP, root=world.root)
     assert report.admitted == [GUILD] and ROLE in roles(world), report.pending
+    # letting them in writes the server's members' route to the same profile: the trace of the member role
+    own = {r["name"]: r["profile"] for r in world.read("default").get("profile_routes") or []
+           if r["name"].startswith(f"ctx_discord_policy:server:{GUILD}:")}
+    assert own == {f"ctx_discord_policy:server:{GUILD}:members": "members"}, own

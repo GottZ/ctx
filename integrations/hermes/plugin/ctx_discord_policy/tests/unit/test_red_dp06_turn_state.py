@@ -18,7 +18,6 @@ from dsp import manage
 from dsp.policy import hooks
 from dsp.store import ops
 
-pytestmark = pytest.mark.red("DP-06")
 BOT = "300000000000000001"
 
 

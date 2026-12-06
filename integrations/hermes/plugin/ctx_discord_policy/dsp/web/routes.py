@@ -23,7 +23,6 @@ import difflib
 import inspect
 import logging
 import re
-import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Mapping, Optional
@@ -88,14 +87,11 @@ def refuse(status: int, code: str, message: str, **extra: Any) -> Refusal:
 
 # ── small helpers ────────────────────────────────────────────────────────────────────────────────
 
-_STORES: dict[str, PolicyStore] = {}
-_STORES_LOCK = threading.Lock()
-
-
 def store_for(root: Path) -> PolicyStore:
-    path = hermes_api.plugin_data_dir(root) / "policy.json"
-    with _STORES_LOCK:
-        return _STORES.setdefault(str(path), PolicyStore(path))
+    """The policy store every other reader shares (``manage.store``)."""
+    from .. import manage
+
+    return manage.store(root)
 
 
 def who(by: Any, via: Any = None) -> dict[str, Any]:

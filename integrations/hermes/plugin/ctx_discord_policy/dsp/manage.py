@@ -12,6 +12,8 @@ from __future__ import annotations
 import contextlib
 import copy
 import json
+import os
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -35,8 +37,21 @@ def store_path(root: Optional[Path] = None) -> Path:
     return hermes_api.plugin_data_dir(root) / STORE_NAME
 
 
+_STORES: dict[str, PolicyStore] = {}
+_STORES_LOCK = threading.Lock()
+
+
 def store(root: Optional[Path] = None) -> PolicyStore:
-    return PolicyStore(store_path(root))
+    """The policy store of ``root``: one object per resolved store path and process, so every reader (the hooks,
+    the listener, the CLI, ``/policy``, the settings page) shares its snapshot cache, which follows the file
+    (:meth:`PolicyStore.read`: parsed again whenever the file's signature changes)."""
+    path = store_path(root)
+    key = os.path.realpath(path)
+    with _STORES_LOCK:
+        found = _STORES.get(key)
+        if found is None:
+            found = _STORES[key] = PolicyStore(path)
+        return found
 
 
 # ── which bot ────────────────────────────────────────────────────────────────────────────────────────

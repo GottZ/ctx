@@ -11,7 +11,6 @@ import pytest
 from contract.test_with_plugin import _pre_llm_blocks, _store_activate, loaded  # noqa: F401  (fixture)
 from contract.test_without_plugin import GUILD, OP
 
-pytestmark = pytest.mark.red("DP-06")
 BOT = "910000000000000009"
 
 

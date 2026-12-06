@@ -25,7 +25,6 @@ from unit.test_hooks import GUILD, MEMBER, configure, event, instance, world  # 
 from dsp import manage
 from dsp.policy import hooks
 
-pytestmark = pytest.mark.red("DP-08")
 SLOW = 0.5
 
 

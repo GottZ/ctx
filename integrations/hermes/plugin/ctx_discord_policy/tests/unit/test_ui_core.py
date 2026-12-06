@@ -265,7 +265,7 @@ def test_preview_of_an_activation_writes_nothing_and_reports_phase_a(anchor, wor
     binding = _binding(anchor, world)
     before = (world.text("default"), world.text("members"))
     report = view.preview(binding, view.activation(BOT, GUILD, role=ROLE, members="members"))
-    assert any(f"ctx_discord_policy:server:{GUILD}:members" in line for line in report.lines())
+    assert any("ctx_discord_policy:catch-all" in line for line in report.lines())
     assert report.pending[GUILD] == "waiting for an operator to finish the activation"
     assert report.checks["members"].ok
     assert (world.text("default"), world.text("members")) == before
