@@ -55,8 +55,9 @@ older server a group binding is off and the profile's own connection works as be
   check | provision | reset-marker`; a status file per binding (`ctx_state/access/`) with the outcome of
   its base blocks and the write or store client ctx refused (`bound; write client off: …`);
   `hermes memory status` is not ok while a binding, or one of its clients, is off for another reason
-  than its group's own fields. `provision` replaces no key silently: it asks ctx for the tenant's keys first
-  and refuses a second group of a server and profile and a scope another key homes; the same group
+  than its group's own fields. `provision` checks the fields it will print, with every `--read` scope
+  qualified, the way the binding parses them before it sends the set. It replaces no key silently: it
+  asks ctx for the tenant's keys first and refuses a second group of a server and profile and a scope another key homes; the same group
   again needs `--replace` while its key is in the `.env`. Only `--replace` sends `replace_label`, and
   ctx's refusal of a set whose label an active key carries (409 with `labels`) is named with what to do:
   the repeat of a run that stopped before its `.env` line deactivates by id the key the run's note

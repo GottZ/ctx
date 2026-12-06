@@ -602,7 +602,11 @@ takes `-p`/`--profile` before the plugin sees it). The plugin never reads the co
   kept), sets `memory.ctx_checkpoint.ungoverned: local` (an `off` stays), and prints the `/policy field`
   line for an existing group and the `/policy group` line for a new one; `--emit-yaml` adds the whole
   group entry with its fields for `gateway.access_groups` (one write, so the group never exists without
-  its fields). A `--read` scope must already be a scope of the tenant. It replaces nothing silently:
+  its fields). A `--read` scope must already be a scope of the tenant, named `<name>` or
+  `<tenant>:<name>`; once `whoami` names the tenant, every scope is qualified and the fields the
+  command prints are checked the way the binding parses them, so a scope named twice (in either form),
+  the group's own or the knowledge scope, or a scope of another tenant is refused before anything is
+  created. It replaces nothing silently:
   before the set is made it asks ctx for the tenant's active keys (`api-key-list`) and refuses, naming
   what is there, a second group for a server and profile whose key another group's scope homes (one key
   per server and profile: give the second group a profile of its own) and a group whose scope is the

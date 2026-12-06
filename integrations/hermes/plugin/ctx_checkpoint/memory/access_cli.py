@@ -969,9 +969,29 @@ def _provision_locked(
     — so a second run in this home sees what the first committed, and the ``.env`` ends with the key ctx
     committed last. Then the fields."""
     try:
+        slug = _tenant_slug(url, admin_key)
+    except ValueError:  # a URL CtxClient does not take (no http(s), no host)
+        print(f"  ✗ {_status.display_url(url) or url!r} is no http(s) URL of a ctx server; nothing was sent")
+        return 1
+    except _client.CtxApiError as exc:
+        cause = _status.redact_error(exc, (admin_key,))
+        print(f"  ✗ ctx did not list the tenant's keys ({cause}); nothing was created")
+        return 1
+    extra = [_full(scope, slug) for scope in extra]
+    fields, problem = _bound_fields(
+        slug, scope_id=scope_id, knowledge=knowledge, own=own, extra=extra, base_url_env=args.base_url_env, key=variable
+    )
+    if problem:  # every scope qualified now: the fields the binding parses, before anything changes at ctx
+        print(
+            f"  ✗ the group's fields would not bind ({problem}): name each --read scope once, neither the group's "
+            f"own nor the knowledge scope, and only scopes of tenant {slug}; nothing was created"
+        )
+        return 1
+    try:
         conflict, stopped_keys = _key_conflict(
             url,
             admin_key,
+            slug=slug,
             label=label,
             own=own,
             variable=variable,
@@ -1063,7 +1083,7 @@ def _provision_locked(
             "that key, so one key stays active"
         )
         return 1
-    secret, slug, scopes = made
+    secret, _slug, scopes = made
     try:
         _write_env_line(env_path, variable, secret)
     except (OSError, ValueError) as exc:
@@ -1085,11 +1105,6 @@ def _provision_locked(
         f"/policy field {group} server={scope_id} {access.NAMESPACE}.base_rev=<n+1> rebuilds them at once"
     )
     rc = _ungoverned_local(home)
-    fields: dict[str, Any] = {"key": variable, "tenant": slug, "read": [_full(knowledge, slug)]}
-    fields["read"] += [_full(scope, slug) for scope in extra]
-    fields["write"] = _full(own, slug)
-    if args.base_url_env:
-        fields["base_url"] = args.base_url_env
     print(f"  {_REVOKE}")
     _print_fields(platform, scope_id, profile, group, fields, roles, users, emit_yaml=args.emit_yaml)
     return rc
@@ -1108,10 +1123,34 @@ def _env_values(home: str) -> dict[str, str]:
         return {}
 
 
+def _tenant_slug(url: str, admin_key: str) -> str:
+    """The tenant slug ``whoami`` of the tenant-admin key names; ``CtxApiError`` when it names none."""
+    who = _client.CtxClient(url, admin_key, timeout=REQUEST_TIMEOUT_S).whoami()
+    slug = who.get("tenant_slug") if isinstance(who, Mapping) and who.get("success") is not False else None
+    if not isinstance(slug, str) or not access.SLUG_PATTERN.match(slug):
+        raise _client.CtxApiError("whoami of the tenant-admin key names no tenant")
+    return slug
+
+
+def _bound_fields(
+    slug: str, *, scope_id: str, knowledge: str, own: str, extra: Sequence[str], base_url_env: str | None, key: str
+) -> tuple[dict[str, Any], str]:
+    """The group's fields as ``provision`` prints them (every scope ``<slug>:<name>``), and why the binding
+    would refuse them (``access.parse_fields``, strict: a scope named twice, ``write`` within ``read``, a
+    scope of another tenant); ``""`` when they bind."""
+    fields: dict[str, Any] = {"key": key, "tenant": slug, "read": [_full(knowledge, slug), *extra]}
+    fields["write"] = _full(own, slug)
+    if base_url_env:
+        fields["base_url"] = base_url_env
+    parsed = access.parse_fields(fields, scope_id=scope_id, strict=True)
+    return fields, (f"{parsed.field}: {parsed.reason}" if isinstance(parsed, access.FieldError) else "")
+
+
 def _key_conflict(
     url: str,
     admin_key: str,
     *,
+    slug: str,
     label: str,
     own: str,
     variable: str,
@@ -1131,10 +1170,6 @@ def _key_conflict(
     The key the note explains is the stopped run's: the repeat retires it by id, without
     ``replace_label`` (only *replace* sends it), so it never deactivates another group's key, and ctx
     takes the new set (a deactivated key does not hold the label)."""
-    who = _client.CtxClient(url, admin_key, timeout=REQUEST_TIMEOUT_S).whoami()
-    slug = who.get("tenant_slug") if isinstance(who, Mapping) and who.get("success") is not False else None
-    if not isinstance(slug, str) or not access.SLUG_PATTERN.match(slug):
-        raise _client.CtxApiError("whoami of the tenant-admin key names no tenant")
     listed = _manage_once(url, admin_key, {"action": "api-key-list", "data": {"active_only": True}})
     keys = listed.get("keys")
     if listed.get("success") is not True or not isinstance(keys, list):
