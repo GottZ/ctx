@@ -369,7 +369,8 @@ class CtxMemoryProvider(MemoryProvider):
         self._whoami_label = ""
         self._active = False
         self._write_enabled = True
-        # prefetch pre-warm cache: (query, context, hit count, monotonic_ts)
+        # prefetch pre-warm cache: (query, context, hit count, monotonic_ts, the binding generation it
+        # was warmed under); served only to a call whose snapshot has that generation and is current.
         self._prefetch_cache: tuple | None = None
         self._prefetch_lock = threading.Lock()
         # Bumped whenever the cache is invalidated; a warm-up publishes only into the
@@ -1132,6 +1133,12 @@ class CtxMemoryProvider(MemoryProvider):
         """Whether the binding ``lease`` was taken from is still the current one and not off."""
         return not self._access_off and self._binding_generation == lease.generation and self._group is lease.group
 
+    @staticmethod
+    def _same_binding(first: _Lease, then: _Lease) -> bool:
+        """Whether two snapshots of one call are of the same binding (a later snapshot may see what a
+        proof published meanwhile, never a binding a re-initialization put in place)."""
+        return then.generation == first.generation and then.group is first.group
+
     def _client_proven(self, kind: str, client: Any, group: Any = _CURRENT) -> bool:
         """The write (``"write"``) or the store client's (``"store"``) own proof before its first
         write (design 02 §4.2 step 5): its narrowed ``whoami`` reports its narrowing (E5), names the
@@ -1219,10 +1226,6 @@ class CtxMemoryProvider(MemoryProvider):
             return
         reasons = "; ".join(f"{kind} client off: {why}" for kind, why in sorted(group.refused.items()))
         self._record_access_state(group.context, f"bound; {reasons}", rules=group.refused_rules)
-
-    def _access_gate(self) -> bool:
-        """Whether this instance may reach ctx now (:meth:`_lease`)."""
-        return self._lease() is not None
 
     def _snapshot(self) -> _Lease | None:
         """The binding as it is now, taken under the binding lock; None while the instance is off."""
@@ -1544,10 +1547,10 @@ class CtxMemoryProvider(MemoryProvider):
         Runs inside the MemoryManager's daemon thread (8s budget). Consumes a
         fresh pre-warmed cache entry when available, otherwise queries now.
         """
-        self._last_recall_count = 0
         # One snapshot: the gate and the recall see the same binding (a re-init after the gate
         # neither redirects this turn's query nor leaves a None for _recall to resolve).
         lease = self._lease()
+        self._note_recall(0, lease)
         if lease is None or not self._recall_allowed(lease):
             return ""
         client = lease.client
@@ -1559,16 +1562,30 @@ class CtxMemoryProvider(MemoryProvider):
             return ""
         with self._prefetch_lock:
             cached = self._prefetch_cache
-            if cached and cached[0] == q and (self._now() - cached[3]) < _PREFETCH_CACHE_TTL_S:
+            if (
+                cached
+                and len(cached) > 4
+                and cached[4] == lease.generation  # warmed under this call's binding, never another's
+                and cached[0] == q
+                and (self._now() - cached[3]) < _PREFETCH_CACHE_TTL_S
+                and self._lease_current(lease)
+            ):
                 self._prefetch_cache = None
-                self._last_recall_count = cached[2]
+                self._note_recall(cached[2], lease)
                 return cached[1]
         try:
-            context, self._last_recall_count = self._recall(q, client, entry, within_host_wait=True)
+            context, count = self._recall(q, client, entry, within_host_wait=True)
+            self._note_recall(count, lease)
             return context
         except Exception as exc:
             logger.debug("CTX prefetch failed (non-fatal): %s", self._error_text(exc))
             return ""
+
+    def _note_recall(self, count: int, lease: _Lease | None) -> None:
+        """What a prefetch recalled, for :meth:`recall_status`: only from a call whose binding is still
+        the current one (a call of a replaced binding that ends late changes nothing)."""
+        if lease is None or self._lease_current(lease):
+            self._last_recall_count = count
 
     def recall_status(self):
         """What the most recent :meth:`prefetch` injected (host recall indicator); None = nothing."""
@@ -1579,7 +1596,8 @@ class CtxMemoryProvider(MemoryProvider):
     def queue_prefetch(self, query: str, *, session_id: str = "") -> None:
         """Pre-warm the recall cache for the next turn (background worker). A group proof the network
         failed is asked again here first (at most every :data:`PROOF_RETRY_S`)."""
-        if not self._access_gate():
+        first = self._lease()
+        if first is None:
             return
         self._retry_group_proof()
         q = (query or "").strip()
@@ -1590,9 +1608,12 @@ class CtxMemoryProvider(MemoryProvider):
         with self._prefetch_lock:
             generation = self._prefetch_generation
         # Pin the warm-up to the binding it was queued under: a re-init replaces
-        # ``_client``, and the query must not reach the next binding's server.
+        # ``_client``, and the query must not reach the next binding's server. The snapshot after the
+        # proof retry sees what the retry published, and only for the binding the call started under.
         lease = self._lease()
-        if lease is None or not lease.active or not self._config.get("auto_recall", True) or not lease.client:
+        if lease is None or not self._same_binding(first, lease):
+            return
+        if not lease.active or not self._config.get("auto_recall", True) or not lease.client:
             return
         if not self._recall_allowed(lease):
             return
@@ -1603,9 +1624,10 @@ class CtxMemoryProvider(MemoryProvider):
             try:
                 context, count = self._recall(q, client, entry)
                 with self._prefetch_lock:
-                    # A re-init or session switch since the start invalidated this warm-up.
-                    if generation == self._prefetch_generation:
-                        self._prefetch_cache = (q, context, count, self._now())
+                    # A re-init or session switch since the start invalidated this warm-up; the entry
+                    # carries the binding it was warmed under.
+                    if generation == self._prefetch_generation and self._lease_current(lease):
+                        self._prefetch_cache = (q, context, count, self._now(), lease.generation)
             except Exception as exc:
                 logger.debug("CTX prefetch warm-up failed (non-fatal): %s", self._error_text(exc))
 
@@ -2637,11 +2659,14 @@ class CtxMemoryProvider(MemoryProvider):
         rolling digest at ``digest_every_exchanges`` / ``digest_every_hours``, and (re)arms the
         idle timer (``idle_digest_minutes``) on the host's background worker. A group proof the
         network failed is asked again here first (at most every :data:`PROOF_RETRY_S`)."""
-        if not self._access_gate():
+        first = self._lease()
+        if first is None:
             return
         self._retry_group_proof()
+        # The snapshot after the retry sees what it published, and only for the binding this call
+        # started under: a re-initialization in between gets nothing of this turn.
         lease = self._lease()
-        if lease is None or not self._digest_enabled(lease) or messages is None:
+        if lease is None or not self._same_binding(first, lease) or not self._digest_enabled(lease) or messages is None:
             return
         try:
             root = self._root_session_id or self._session_id or "unknown"

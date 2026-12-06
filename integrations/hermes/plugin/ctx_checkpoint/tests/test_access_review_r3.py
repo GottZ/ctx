@@ -442,6 +442,152 @@ def test_a_group_that_reads_nothing_is_bound_on_the_proof_of_its_write_or_store_
     assert [s["name"] for s in provider.get_tool_schemas()] == ["ctx_store"]
 
 
+# -- one snapshot per call: caches and writers carry the binding they came from (#4816373569,
+# #4816373573, #4816373577, #4816373521) -----------------------------------------------------------
+
+A_MODS = "t:d111-mods"
+MODS_KEY = "ctx_mods_a"
+MODS_FIELDS = {"key": "CTX_KEY_111_MODS", "read": [pc.B_K], "write": A_MODS}
+
+
+def _add_mods(fake, host):
+    """A second unrestricted group of server 111 with its own key, reading server B's knowledge."""
+    fake.add_key(secret=MODS_KEY, tenant="t", home=A_MODS, allowed=(pc.B_K,))
+    host.secrets.set_base({**host.secrets.var.get(), "CTX_KEY_111_MODS": MODS_KEY})
+
+
+def _reinit_mods(provider, home, session="s-1", fields=None):
+    provider.initialize(
+        session,
+        hermes_home=str(home),
+        platform="discord",
+        agent_context="primary",
+        **ah.v5_kwargs(scope_id="111", group="mods", group_restricted=False, fields=fields or MODS_FIELDS),
+    )
+    assert provider._active, provider._access_off
+
+
+def _run(target, name="race-t1"):
+    import threading
+
+    box: dict = {}
+
+    def body():
+        try:
+            box["result"] = target()
+        except BaseException as exc:  # reported to the test
+            box["error"] = exc
+
+    thread = threading.Thread(target=body, name=name, daemon=True)
+    thread.start()
+    return thread, box
+
+
+def _joined(thread, box):
+    thread.join(WAIT_S)
+    assert not thread.is_alive(), "the first thread did not finish"
+    if "error" in box:
+        raise box["error"]
+    return box.get("result")
+
+
+def _gate_barrier(monkeypatch):
+    """Stop the first gate of thread ``race-t1`` right after it took its snapshot (in the trip-wire
+    read of the turn's access group). Returns (arrived, go)."""
+    import threading
+
+    arrived, go = threading.Event(), threading.Event()
+    real = _acc.current_access
+
+    def current_access():
+        if threading.current_thread().name == "race-t1" and not arrived.is_set():
+            arrived.set()
+            assert go.wait(WAIT_S)
+        return real()
+
+    monkeypatch.setattr(_acc, "current_access", current_access)
+    return arrived, go
+
+
+def test_a_recall_never_takes_the_warmed_text_of_the_binding_a_reinitialize_put_in_place(world, monkeypatch):
+    """Group ops' recall passes its gate and stops before it reads the warm cache; the instance is
+    built again for group mods, which warms the same question with its key (server B's knowledge).
+    The ops call must not return the mods text."""
+    fake, host, home = world
+    _add_mods(fake, host)
+    provider = _ops(home)
+    arrived, go = _gate_barrier(monkeypatch)
+    t1, box = _run(lambda: provider.prefetch("plans?"))
+    assert arrived.wait(WAIT_S)
+    _reinit_mods(provider, home)
+    provider.queue_prefetch("plans?")
+    pc._settle(provider)
+    assert provider._prefetch_cache is not None and "bravo knowledge" in provider._prefetch_cache[1]
+    go.set()
+    text = _joined(t1, box)
+    assert "bravo knowledge" not in text, "the ops call got the mods binding's recall"
+    assert "bravo knowledge" in provider.prefetch("plans?"), "the mods binding keeps its own recall"
+
+
+def _retry_barrier(provider):
+    """Stop the proof retry of thread ``race-t1`` (between the gate and the call's work). Returns
+    (arrived, go)."""
+    import threading
+
+    arrived, go = threading.Event(), threading.Event()
+    real = provider._retry_group_proof
+
+    def retry():
+        if threading.current_thread().name == "race-t1" and not arrived.is_set():
+            arrived.set()
+            assert go.wait(WAIT_S)
+        return real()
+
+    provider._retry_group_proof = retry
+    return arrived, go
+
+
+def test_a_turn_counted_under_one_binding_never_arms_the_idle_digest_of_the_next(world):
+    """``sync_turn`` of group ops passes its gate; while it asks a pending proof again, the instance is
+    built again for group mods. The ops exchanges must not be digested through the mods writer (here:
+    the idle digest it arms)."""
+    fake, host, home = world
+    _add_mods(fake, host)
+    provider = _ops(home)
+    arrived, go = _retry_barrier(provider)
+    t1, box = _run(lambda: provider.sync_turn("q", "a", messages=pc._messages(12, tag="opsx")))
+    assert arrived.wait(WAIT_S)
+    _reinit_mods(provider, home)
+    generation = provider._binding_generation
+    go.set()
+    _joined(t1, box)
+    timer = provider._idle_timer
+    if timer is not None:
+        timer.cancel()
+        assert timer.args[2] != generation, "the ops turn armed the mods binding's idle digest"
+        fake.reset_counters()
+        provider._on_idle(*timer.args)
+        pc._settle(provider)
+        assert fake.count("/api/store") == 0
+    assert all("opsx" not in block["content"] for block in fake.blocks.values() if block["scope"] == A_MODS)
+
+
+def test_a_warm_up_queued_under_one_binding_never_queries_through_the_next(world):
+    fake, host, home = world
+    _add_mods(fake, host)
+    provider = _ops(home)
+    arrived, go = _retry_barrier(provider)
+    t1, box = _run(lambda: provider.queue_prefetch("the ops question"))
+    assert arrived.wait(WAIT_S)
+    _reinit_mods(provider, home)
+    fake.reset_counters()
+    go.set()
+    _joined(t1, box)
+    pc._settle(provider)
+    assert fake.count("/api/query") == 0 and fake.count("/api/search") == 0, "the ops question went to mods"
+    assert provider._prefetch_cache is None
+
+
 def ah_home():
     """The serving profile's home the base-block hook reads (``get_hermes_home``: the test's HERMES_HOME)."""
     import os
