@@ -256,6 +256,7 @@ def test_a_store_proof_that_ends_after_a_turn_off_sends_nothing(world, monkeypat
     result = _joined(t1, box)
     assert '"error"' in result
     assert fake.count("/api/store") == 0
+    assert "store" not in provider._group.refused, "a proof the turn-off cut short is no refusal of the client"
 
 
 def test_a_read_tool_never_answers_from_the_binding_a_reinitialize_put_in_place(world, monkeypatch):
@@ -362,5 +363,72 @@ def test_a_client_that_refused_itself_leaves_the_proof_store_alone(world):
         _nar.whoami_raw(stale, narrowed=True, budget_s=3.0)
     assert refused.value.code == "binding_stale"
     fake.reset_counters()
-    assert _nar.whoami_raw(provider._group.read_client, narrowed=True, budget_s=3.0)["narrowed"]["read"] == [pc.A_K]
+    # A caller with less time than the refused one had: a remembered refusal would answer it.
+    assert _nar.whoami_raw(provider._group.read_client, narrowed=True, budget_s=1.0)["narrowed"]["read"] == [pc.A_K]
     assert fake.count("/api/whoami") == 1
+
+
+def test_a_trip_found_on_an_old_snapshot_never_turns_off_the_binding_built_since(world, monkeypatch):
+    """A call of group ops runs in a turn of group mods: its gate finds the mismatch only after the
+    instance was built again for mods — the old snapshot is refused, the mods binding stays."""
+    fake, host, home = world
+    _add_mods(fake, host)
+    provider = _ops(home)
+    arrived, go = threading.Event(), threading.Event()
+    real = _acc.current_access
+
+    def current_access():
+        if threading.current_thread().name == "race-t1" and not arrived.is_set():
+            arrived.set()
+            assert go.wait(WAIT_S)
+        return real()
+
+    monkeypatch.setattr(_acc, "current_access", current_access)
+    mods_turn = ah.make_access(group="mods", profile="members", restricted=False, fields=MODS_FIELDS)
+
+    def call_in_a_mods_turn():
+        with ah.turn(mods_turn):
+            return provider.handle_tool_call("ctx_search", {"query": "plans"})
+
+    t1, box = _run(call_in_a_mods_turn)
+    assert arrived.wait(WAIT_S)
+    _reinit_mods(provider, home)
+    go.set()
+    assert '"error"' in _joined(t1, box)
+    assert provider._active and not provider._access_off, "the mods binding stands"
+    with ah.turn(mods_turn):
+        assert "bravo knowledge" in provider.handle_tool_call("ctx_search", {"query": "plans"})
+
+
+def test_a_checkpoint_records_its_head_under_the_binding_it_started_under(world, monkeypatch):
+    """The instance is built again for group mods while an ops checkpoint ends: the ops head is never
+    named to mods (whose read tools read its own chain)."""
+    fake, host, home = world
+    _add_mods(fake, host)
+    provider = _ops(home)
+    status = ah.plugin_module(pc._PKG, "memory.status")
+    arrived, go = threading.Event(), threading.Event()
+    real = status.checkpoint_outcome
+
+    def checkpoint_outcome(**kwargs):
+        if not arrived.is_set():
+            arrived.set()
+            assert go.wait(WAIT_S)
+        return real(**kwargs)
+
+    monkeypatch.setattr(status, "checkpoint_outcome", checkpoint_outcome)
+    monkeypatch.setattr(pc._PKG, "_host_compaction_wait_s", lambda: None, raising=False)
+    t1, box = _run(lambda: provider.on_pre_compress(pc._messages(tag="o"), require_checkpoint=True))
+    assert arrived.wait(WAIT_S)
+    provider.initialize(
+        "s-1",
+        hermes_home=str(home),
+        platform="discord",
+        agent_context="primary",
+        **ah.v5_kwargs(
+            scope_id="111", group="mods", group_restricted=False, fields={**MODS_FIELDS, "read": [pc.B_K, A_MODS]}
+        ),
+    )
+    go.set()
+    head = _joined(t1, box).split("`")[1]
+    assert provider._active and head not in provider.system_prompt_block()
