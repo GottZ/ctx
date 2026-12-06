@@ -665,15 +665,22 @@ def _checkpoint(provider, tag):
 
 
 def test_a_checkpoint_reports_its_write_limit_to_its_own_server_entry_only(world, monkeypatch):
-    """The ops checkpoint (its key reported 40) stops after it built its writer; the instance is built
-    again for group mods (another key, which reported 10). The ops run must not report its limit to
-    the mods key's entry, whose windows would then plan 37 writes against a limit of 10."""
+    """The ops checkpoint (its key reports 40) stops after it built its writer; the instance is built
+    again for group mods (another key, which reports 10). The ops run must not report its limit to
+    the mods key's entry, whose windows would then plan 37 writes against a limit of 10.
+
+    Each key has its own limit, as in ctx (the setting of its home scope): every proof reports its
+    key's limit to that key's entry, so a limit changed for all keys between the two bindings would
+    reach the mods entry through the mods proof itself. The ops write client's proof is the newest
+    answer (its first); the mods binding built again takes its remembered proof, older than that, so
+    a report of the ops run to the mods entry would be taken there."""
     fake, host, home = world
     _add_mods(fake, host)
+    fake.keys[pc.OPS_A_KEY].rate_limit_write = 40
+    fake.keys[MODS_KEY].rate_limit_write = 10
     monkeypatch.setattr(pc._PKG, "_host_compaction_wait_s", lambda: None, raising=False)
     provider = _ops(home)
     _reinit_mods(provider, home)
-    fake.rate_limit_write = 10
     assert _checkpoint(provider, "m"), "mods checkpoints"
     mods_entry = _cp.entry_state(provider._entry_key())
     assert mods_entry.capped(97) == 7
@@ -685,12 +692,12 @@ def test_a_checkpoint_reports_its_write_limit_to_its_own_server_entry_only(world
         agent_context="primary",
         **ah.v5_kwargs(scope_id="111", group="ops", group_restricted=False, fields=pc.OPS_FIELDS),
     )
-    fake.rate_limit_write = 40
-    _nar.reset_proofs()
     arrived, go = _writer_barrier(monkeypatch)
     t1, box = _run(lambda: _checkpoint(provider, "o"))
     assert arrived.wait(WAIT_S)
+    asked = fake.count("/api/whoami")
     _reinit_mods(provider, home)
+    assert fake.count("/api/whoami") == asked, "guard: the mods binding takes its remembered proof"
     go.set()
     _joined(t1, box)
     pc._settle(provider)

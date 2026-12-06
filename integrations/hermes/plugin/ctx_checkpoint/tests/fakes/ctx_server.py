@@ -97,6 +97,9 @@ class FakeKey:
     active: bool = True
     created_at: str = NOW  # keyset-provision stamps the time it made the key
     request_id: str = ""  # the X-Request-ID of the request that made it (a random one when none is given)
+    # The key's write limit per 60 s (ctx: query.rate_limit_write of the key's home scope,
+    # go:whoami.go:86-90); None: the server's one limit (``FakeCtx.rate_limit_write``).
+    rate_limit_write: int | None = None
 
     @property
     def id(self) -> str:
@@ -361,7 +364,7 @@ class FakeCtx:
             left = self.throttle.get(route, self.throttle.get(path, 0))
             if left > 0:
                 self.throttle[route if route in self.throttle else path] = left - 1
-                return 429, _rate_limited(path, self.rate_limit_write), echo
+                return 429, _rate_limited(path, self.write_limit(key)), echo
         read_set = narrowed[0] if narrowed else key.read_scopes
         if (method, path) == ("GET", "/api/whoami"):
             return 200, self._whoami(key, narrowed), echo
@@ -419,6 +422,10 @@ class FakeCtx:
             return (403, _err("this route is not available to a narrowed request", "scope_narrowing_route")), None
         return None, (read, write)
 
+    def write_limit(self, key: FakeKey) -> int:
+        """The write limit ``key``'s answers report: its own, else the server's one limit."""
+        return self.rate_limit_write if key.rate_limit_write is None else key.rate_limit_write
+
     def whoami_answer(self, secret: str, read: Iterable[str] | None = None, write: str = "") -> dict[str, Any]:
         """The ``whoami`` body this server gives *secret* (narrowed to *read*/*write* when given),
         without a request: raw answers for the pure rule checks."""
@@ -457,7 +464,7 @@ class FakeCtx:
                 "confirm_writes": key.confirm_writes,
                 # A pointer without omitempty: "narrowed": null is sent (go:whoami.go:85).
                 "narrowed": {"read": list(narrowed[0]), "write": narrowed[1]} if narrowed else None,
-                "rate_limit_write": self.rate_limit_write,
+                "rate_limit_write": self.write_limit(key),
                 "scope_narrowing": key.scope_narrowing,
             }
         )
