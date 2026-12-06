@@ -78,7 +78,7 @@ var auditClassification = []auditedTable{
 		stateFn: "audit_state_api_key",
 		audited: []string{
 			"label", "home_scope", "allowed_scopes", "write_scopes", "active", "is_admin",
-			"tenant_id", "tenant_role", "confirm_writes", "principal_id",
+			"tenant_id", "tenant_role", "confirm_writes", "principal_id", "scope_narrowing",
 		},
 		excluded: map[string]string{
 			"id":           "identity of the row, written as entity_key",
@@ -446,16 +446,17 @@ func (p auditProbeSet) rowKey() (col, typ string) {
 var auditColumnProbes = map[string]auditProbeSet{
 	"context_api_keys": {
 		audited: map[string]string{
-			"label":          "label || '-p'",
-			"home_scope":     "home_scope || 'p'",
-			"allowed_scopes": "allowed_scopes || '{pinprobe}'::text[]",
-			"write_scopes":   "write_scopes || '{pinprobe}'::text[]",
-			"active":         "NOT active",
-			"is_admin":       "NOT is_admin",
-			"tenant_id":      "'%[1]s'::uuid",
-			"tenant_role":    "CASE WHEN tenant_role = 'member' THEN 'admin' ELSE 'member' END",
-			"confirm_writes": "NOT confirm_writes",
-			"principal_id":   "'%[2]s'::uuid",
+			"label":           "label || '-p'",
+			"home_scope":      "home_scope || 'p'",
+			"allowed_scopes":  "allowed_scopes || '{pinprobe}'::text[]",
+			"write_scopes":    "write_scopes || '{pinprobe}'::text[]",
+			"active":          "NOT active",
+			"is_admin":        "NOT is_admin",
+			"tenant_id":       "'%[1]s'::uuid",
+			"tenant_role":     "CASE WHEN tenant_role = 'member' THEN 'admin' ELSE 'member' END",
+			"confirm_writes":  "NOT confirm_writes",
+			"principal_id":    "'%[2]s'::uuid",
+			"scope_narrowing": "CASE WHEN scope_narrowing = 'optional' THEN 'required' ELSE 'optional' END",
 		},
 		excluded: map[string]string{
 			"key_hash":     "key_hash || 'p'",
@@ -660,6 +661,13 @@ func TestAuditClassificationPerColumn(t *testing.T) {
 		t.Fatalf("read 197: %v", err)
 	}
 	kaExecInTx(ctx, t, pool, string(m197Body))
+	// 198 (Achse 02 C-2) adds scope_narrowing to the key and its audit; it
+	// needs only 160's objects and the 095 auth functions it replaces.
+	m198Body, err := migrations.FS.ReadFile("198_api_key_scope_narrowing.sql")
+	if err != nil {
+		t.Fatalf("read 198: %v", err)
+	}
+	kaExecInTx(ctx, t, pool, string(m198Body))
 
 	otherTenant := freshTenant(t, ctx, pool, "ka-pin-other")
 	var otherPrincipal string

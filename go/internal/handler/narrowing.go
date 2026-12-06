@@ -11,6 +11,10 @@
 // their scopes from it as they always do; three places read the narrowing
 // itself — writableBlockScopes and resolveWriteScope (context_store.go) and
 // resolveGrants (mcp.go) — and handleManage checks the one decoded action.
+//
+// A key whose scope_narrowing is required (cluster C-2, migration 198)
+// answers every request without a narrowing with scope_narrowing_required,
+// GET /api/whoami excepted; that check lives here too, never in Auth.
 package handler
 
 import (
@@ -74,6 +78,9 @@ func narrowAuth(r *http.Request, ar *auth.AuthResult) (*auth.AuthResult, *writeR
 		if len(writes) > 0 {
 			return nil, classScopeNarrowingInvalid.reject(HeaderWriteScope + " needs " + HeaderReadScopes)
 		}
+		if ar.ScopeNarrowing == auth.ScopeNarrowingRequired && !unnarrowedAllowedForRequired(r) {
+			return nil, classScopeNarrowingRequired.reject("this key answers narrowed requests only: name the scopes in " + HeaderReadScopes)
+		}
 		return ar, nil
 	}
 	n, rej := parseNarrowing(reads, writes)
@@ -134,6 +141,14 @@ func parseNarrowing(reads, writes []string) (*auth.Narrowing, *writeReject) {
 		}
 	}
 	return n, nil
+}
+
+// unnarrowedAllowedForRequired reports whether r is the one request a key
+// with required narrowing (Achse 02 C-2) may send without a narrowing: GET
+// /api/whoami, so a client can read the key's identity and requirement before
+// it narrows. Same comparison as narrowedRouteAllowed.
+func unnarrowedAllowedForRequired(r *http.Request) bool {
+	return r.Method == http.MethodGet && r.URL.Path == "/api/whoami" && r.URL.RawPath == ""
 }
 
 // narrowedRouteAllowed reports whether r's method and path are on

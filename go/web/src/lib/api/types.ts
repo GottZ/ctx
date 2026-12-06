@@ -79,6 +79,8 @@ export interface WhoamiResponse {
   narrowed?: { read: string[]; write: string } | null
   /** query.rate_limit_write after the key's tenant overlay; 0 = unlimited. */
   rate_limit_write?: number
+  /** The key's scope_narrowing (migration 198): 'optional' | 'required'. Bare string for forward-compat. */
+  scope_narrowing?: string
 }
 
 /** Effective-value provenance (handler/settings.go apiSource). `install`: the

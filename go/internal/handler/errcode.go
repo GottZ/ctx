@@ -136,6 +136,10 @@ var (
 	// A separate code from scope_denied: the scopes are fine, the route is
 	// not one a narrowed request may take.
 	classScopeNarrowingRoute = rejectClass{http.StatusForbidden, "scope_narrowing_route"}
+	// classScopeNarrowingRequired — a request without a narrowing by a key
+	// whose scope_narrowing is required (Achse 02 C-2, migration 198): such a
+	// key answers nothing unnarrowed but GET /api/whoami.
+	classScopeNarrowingRequired = rejectClass{http.StatusForbidden, "scope_narrowing_required"}
 	// classEditMismatch — an edit of an update (issue #406) does not match the
 	// block's content: its old occurs zero times, or more than once without
 	// replace_all. 409 like supersedes_conflict: the payload is well-formed, the

@@ -88,6 +88,10 @@ type whoamiResponse struct {
 	// (0 = unlimited). A client that paces its writes reads it here instead
 	// of planning with the default.
 	RateLimitWrite int `json:"rate_limit_write"`
+	// ScopeNarrowing is the key's scope_narrowing (Achse 02 C-2, migration
+	// 198): "optional" or "required". A required key answers nothing
+	// unnarrowed but this route, so a client learns the requirement here.
+	ScopeNarrowing string `json:"scope_narrowing"`
 }
 
 // whoamiNarrowed is the narrowed field of whoami (Achse 02 C-1).
@@ -192,6 +196,15 @@ func whoamiNarrowing(ar *auth.AuthResult) *whoamiNarrowed {
 	return &whoamiNarrowed{Read: ar.Narrowed.Read, Write: ar.Narrowed.Write}
 }
 
+// whoamiScopeNarrowing is the key's scope_narrowing as whoami reports it:
+// "" (an AuthResult that did not read the column) reads as optional.
+func whoamiScopeNarrowing(ar *auth.AuthResult) string {
+	if ar.ScopeNarrowing == "" {
+		return auth.ScopeNarrowingOptional
+	}
+	return ar.ScopeNarrowing
+}
+
 // modelAPIPolicy is the model_api bag of this request: the getter's answer,
 // or the fail-closed zero value when none is wired.
 func (h *WhoamiHandler) modelAPIPolicy() WhoamiModelAPI {
@@ -275,5 +288,6 @@ func (h *WhoamiHandler) HandleWhoami(w http.ResponseWriter, r *http.Request) {
 		ConfirmWrites:     ar.ConfirmWrites,
 		Narrowed:          whoamiNarrowing(ar),
 		RateLimitWrite:    h.rateLimitWrite(r),
+		ScopeNarrowing:    whoamiScopeNarrowing(ar),
 	})
 }

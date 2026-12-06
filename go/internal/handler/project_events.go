@@ -126,6 +126,15 @@ func reauthTags(fresh *auth.AuthResult, filterScope string) []string {
 	return nil // grant to the filtered scope revoked → no frames (stream lives on)
 }
 
+// projectStreamKeyGone reports whether the re-auth of a running project event
+// stream ends it: revocation, an invalid key or a TENANT change (a re-pointed
+// key must not keep the old tenant's domain events), and a key switched to
+// required narrowing (Achse 02 C-2) — this route is never narrowed.
+func projectStreamKeyGone(fresh *auth.AuthResult, err error, tenantID string) bool {
+	return err != nil || fresh == nil || !fresh.IsValid || fresh.TenantID != tenantID ||
+		fresh.ScopeNarrowing == auth.ScopeNarrowingRequired
+}
+
 // HandleProjectEvents serves the member SSE domain-event stream. Flow: identity +
 // optional project filter → per-tenant cap-check → commit stream header → fan-out
 // frames / pings / periodic re-auth until the client disconnects, the server
@@ -209,9 +218,7 @@ func (h *ProjectEventsHandler) HandleProjectEvents(w http.ResponseWriter, r *htt
 			}
 		case <-reauthT.C:
 			fresh, err := h.authenticate(r.Context(), key, keyIsSession)
-			// Revocation / invalid / TENANT change ends the stream outright (a
-			// re-pointed key must not keep the old tenant's domain events).
-			if err != nil || fresh == nil || !fresh.IsValid || fresh.TenantID != ar.TenantID {
+			if projectStreamKeyGone(fresh, err, ar.TenantID) {
 				_ = sw.event("error", "", []byte(`{"error":"session revoked"}`))
 				return
 			}

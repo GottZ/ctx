@@ -41,10 +41,14 @@ type ApiKey struct {
 	// (column DEFAULT '{}'). The invariant write_scopes ⊆ allowed_scopes ∪
 	// {home_scope} is enforced at mint/update (validateWriteScopes) AND at the
 	// read-time write gate (handler.writableBlockScopes) — double, fail-closed.
-	WriteScopes []string   `json:"write_scopes"`
-	Active      bool       `json:"active"`
-	LastUsedAt  *time.Time `json:"last_used_at,omitempty"`
-	CreatedAt   time.Time  `json:"created_at"`
+	WriteScopes []string `json:"write_scopes"`
+	// ScopeNarrowing is the key's scope_narrowing (migration 198, Achse 02
+	// C-2): "optional" (every existing key) or "required" — a required key
+	// answers nothing without a per-request narrowing but GET /api/whoami.
+	ScopeNarrowing string     `json:"scope_narrowing"`
+	Active         bool       `json:"active"`
+	LastUsedAt     *time.Time `json:"last_used_at,omitempty"`
+	CreatedAt      time.Time  `json:"created_at"`
 }
 
 // ErrWriteScopeNotAllowed is returned by the mint/update paths when a requested
@@ -55,6 +59,12 @@ type ApiKey struct {
 // independent enforcement (path (b)) that also neutralises entries left stale by a
 // later allowed_scopes shrink.
 var ErrWriteScopeNotAllowed = errors.New("store: write_scope not in allowed_scopes ∪ home_scope")
+
+// ErrScopeNarrowingInvalid is returned by the mint/update paths for a
+// scope_narrowing other than optional and required (migration 198). The
+// handler checks the value first and answers 400; the store refuses it as the
+// last line before the row, as the column's CHECK does after it.
+var ErrScopeNarrowingInvalid = errors.New("store: scope_narrowing must be optional or required")
 
 // validateWriteScopes enforces write_scopes ⊆ allowed_scopes ∪ {home_scope} and the
 // '_'-reserved namespace, the mint/update-time half of the 078 double invariant. A
@@ -94,11 +104,11 @@ func validateWriteScopes(homeScope string, allowedScopes, writeScopes []string) 
 // 059, so this is SQL-only, NO migration.
 //
 // scopeNarrowing is the key's scope_narrowing (auth.ScopeNarrowingOptional or
-// auth.ScopeNarrowingRequired, Achse 02). The S1 contract fixes the parameter
-// so the keyset mint (C-3) can be built against it; the column arrives with
-// migration 198 (C-2), and until then the value is not stored — every caller
-// passes auth.ScopeNarrowingOptional, which is what the column's default will
-// be.
+// auth.ScopeNarrowingRequired, Achse 02 C-2, migration 198); any other value
+// is refused before the INSERT. The INSERT names the column only for a
+// required key: an optional one gets the column default, so the mint paths
+// keep working on a database before 198 (the migration tests mint keys on
+// older schemas).
 func insertApiKeyTx(ctx context.Context, q pgxdb.Rower, label, homeScope string, allowedScopes, writeScopes []string, tenantID, role, scopeNarrowing string) (ApiKey, string, error) {
 	if label == "" {
 		return ApiKey{}, "", fmt.Errorf("api_keys: label is required")
@@ -142,6 +152,9 @@ func insertApiKeyTx(ctx context.Context, q pgxdb.Rower, label, homeScope string,
 	if err := validateWriteScopes(homeScope, allowedScopes, writeScopes); err != nil {
 		return ApiKey{}, "", err
 	}
+	if scopeNarrowing != auth.ScopeNarrowingOptional && scopeNarrowing != auth.ScopeNarrowingRequired {
+		return ApiKey{}, "", fmt.Errorf("%w: %q", ErrScopeNarrowingInvalid, scopeNarrowing)
+	}
 
 	keyBytes := make([]byte, 32)
 	if _, err := rand.Read(keyBytes); err != nil {
@@ -163,19 +176,27 @@ func insertApiKeyTx(ctx context.Context, q pgxdb.Rower, label, homeScope string,
 	// principal back with it, no rights-less orphan row. Linking a new key to
 	// an EXISTING principal (second key of a person) is a later, explicit flow
 	// (Achse 05 key selector / 04 SSO onboarding) — never an implicit default.
+	// scope_narrowing (198): named only for a required key (see above).
+	cols, vals := "", ""
+	args := []any{label, keyHash, homeScope, allowedScopes, writeScopes, tenantID, role}
+	if scopeNarrowing == auth.ScopeNarrowingRequired {
+		cols, vals = ", scope_narrowing", ", $8"
+		args = append(args, scopeNarrowing)
+	}
 	var row ApiKey
 	err := q.QueryRow(ctx,
 		`WITH p AS (
 		     INSERT INTO context_principals (display_name) VALUES ($1) RETURNING id
 		 )
-		 INSERT INTO context_api_keys (label, key_hash, home_scope, allowed_scopes, write_scopes, active, tenant_id, tenant_role, principal_id)
-		 SELECT $1, $2, $3, COALESCE($4::text[], '{shared}'::text[]), COALESCE($5::text[], '{}'::text[]), true, $6::uuid, $7, p.id FROM p
+		 INSERT INTO context_api_keys (label, key_hash, home_scope, allowed_scopes, write_scopes, active, tenant_id, tenant_role, principal_id`+cols+`)
+		 SELECT $1, $2, $3, COALESCE($4::text[], '{shared}'::text[]), COALESCE($5::text[], '{}'::text[]), true, $6::uuid, $7, p.id`+vals+` FROM p
 		 RETURNING id, label, home_scope, allowed_scopes, write_scopes, tenant_role, active, last_used_at, created_at`,
-		label, keyHash, homeScope, allowedScopes, writeScopes, tenantID, role,
+		args...,
 	).Scan(&row.ID, &row.Label, &row.HomeScope, &row.AllowedScopes, &row.WriteScopes, &row.TenantRole, &row.Active, &row.LastUsedAt, &row.CreatedAt)
 	if err != nil {
 		return ApiKey{}, "", fmt.Errorf("api_keys: insert: %w", err)
 	}
+	row.ScopeNarrowing = scopeNarrowing
 
 	return row, plaintext, nil
 }
@@ -237,7 +258,11 @@ var ErrKeyQuotaExceeded = errors.New("store: tenant key quota exceeded")
 // stamp attributes the mint in the audit trail (migration 160): it is applied
 // to the transaction before the INSERT, so the create row names the acting key,
 // the request id and the channel (the handler passes APIStamp).
-func MintKeyWithQuota(ctx context.Context, pool *pgxpool.Pool, label, homeScope string, allowedScopes, writeScopes []string, tenantID, role string, maxKeys *int, stamp AuditStamp) (ApiKey, string, error) {
+//
+// scopeNarrowing is the new key's scope_narrowing (auth.ScopeNarrowingOptional
+// or auth.ScopeNarrowingRequired, migration 198); insertApiKeyTx refuses any
+// other value.
+func MintKeyWithQuota(ctx context.Context, pool *pgxpool.Pool, label, homeScope string, allowedScopes, writeScopes []string, tenantID, role, scopeNarrowing string, maxKeys *int, stamp AuditStamp) (ApiKey, string, error) {
 	var (
 		key       ApiKey
 		plaintext string
@@ -275,7 +300,7 @@ func MintKeyWithQuota(ctx context.Context, pool *pgxpool.Pool, label, homeScope 
 			}
 
 			var err error
-			key, plaintext, err = insertApiKeyTx(ctx, tx, label, homeScope, allowedScopes, writeScopes, tenantID, role, auth.ScopeNarrowingOptional)
+			key, plaintext, err = insertApiKeyTx(ctx, tx, label, homeScope, allowedScopes, writeScopes, tenantID, role, scopeNarrowing)
 			return err
 		}); err != nil {
 		return ApiKey{}, "", err
@@ -324,7 +349,7 @@ func ListApiKeys(ctx context.Context, pool *pgxpool.Pool, tenantFilter string, a
 		tenantArg = &tenantFilter
 	}
 	rows, err := pool.Query(ctx,
-		`SELECT id, label, home_scope, allowed_scopes, write_scopes, tenant_role, active, last_used_at, created_at
+		`SELECT id, label, home_scope, allowed_scopes, write_scopes, scope_narrowing, tenant_role, active, last_used_at, created_at
 		 FROM context_api_keys
 		 WHERE ($1::uuid IS NULL OR tenant_id = $1::uuid)
 		   AND (NOT $2::boolean OR active)
@@ -338,7 +363,7 @@ func ListApiKeys(ctx context.Context, pool *pgxpool.Pool, tenantFilter string, a
 	var keys []ApiKey
 	for rows.Next() {
 		var k ApiKey
-		if err := rows.Scan(&k.ID, &k.Label, &k.HomeScope, &k.AllowedScopes, &k.WriteScopes, &k.TenantRole, &k.Active, &k.LastUsedAt, &k.CreatedAt); err != nil {
+		if err := rows.Scan(&k.ID, &k.Label, &k.HomeScope, &k.AllowedScopes, &k.WriteScopes, &k.ScopeNarrowing, &k.TenantRole, &k.Active, &k.LastUsedAt, &k.CreatedAt); err != nil {
 			return nil, fmt.Errorf("api_keys: scan: %w", err)
 		}
 		keys = append(keys, k)
@@ -430,7 +455,7 @@ func DeleteApiKey(ctx context.Context, pool *pgxpool.Pool, id, callerTenant stri
 			if !found {
 				return pgxdb.ErrRollback // foreign / absent / malformed id — no oracle (L2)
 			}
-			targetTenant, curRole, curActive := rk.tenant, rk.role, rk.active
+			targetTenant, curActive := rk.tenant, rk.active
 
 			// (1b) Server-admin protection (§9i): only a server-admin revokes a
 			// server-admin key. is_admin is never written by any code path, so the
@@ -447,6 +472,18 @@ func DeleteApiKey(ctx context.Context, pool *pgxpool.Pool, id, callerTenant stri
 				`SELECT id FROM context_tenants WHERE id = $1::uuid FOR UPDATE`, targetTenant).Scan(&lockedTenant); err != nil {
 				return fmt.Errorf("api_keys: delete tenant lock: %w", err)
 			}
+			// The owner rules below decide on the target as it is UNDER the lock: the
+			// read in (1) ran before it, and a key write that held the lock meanwhile
+			// may have changed the target's role, active or scope_narrowing (every key
+			// write of this file takes the tenant lock first; Präambel 9a, case b).
+			if rk, found, err = resolveKeyForUpdate(ctx, tx, id, isServerAdmin, tenantArg); err != nil {
+				return err
+			}
+			if !found {
+				return pgxdb.ErrRollback // gone meanwhile — the same no-oracle miss as (1)
+			}
+			curRole := rk.role
+			curActive = rk.active
 
 			const ownerRole = "owner"
 			// A revoke removes owner power only when the target is currently active (active
@@ -465,12 +502,14 @@ func DeleteApiKey(ctx context.Context, pool *pgxpool.Pool, id, callerTenant stri
 			// the active-owner count below one. Count the OTHER active owners (id <> target)
 			// — "does >= 1 owner remain after the revoke". Read under the lock, a serialised
 			// concurrent revoke of a DIFFERENT owner key is already committed → the second
-			// call sees zero others → ErrLastOwner (the race riegel).
-			if curRole == ownerRole && curActive {
+			// call sees zero others → ErrLastOwner (the race riegel). An owner key that
+			// requires narrowing (198) administers nothing and counts on neither side.
+			if curRole == ownerRole && curActive && rk.narrowing != auth.ScopeNarrowingRequired {
 				var others int
 				if err = tx.QueryRow(ctx,
 					`SELECT count(*) FROM context_api_keys
-					  WHERE tenant_id = $1::uuid AND tenant_role = 'owner' AND active = true AND id <> $2::uuid`,
+					  WHERE tenant_id = $1::uuid AND tenant_role = 'owner' AND active = true
+					    AND scope_narrowing = 'optional' AND id <> $2::uuid`,
 					targetTenant, id).Scan(&others); err != nil {
 					return fmt.Errorf("api_keys: delete owner count: %w", err)
 				}
@@ -512,6 +551,10 @@ func DeleteApiKey(ctx context.Context, pool *pgxpool.Pool, id, callerTenant stri
 // tenant ALWAYS keeps >= 1 active owner key, so it can never lock itself out of
 // administration. Self-revoke of one's own key stays allowed UNLESS it is the
 // last owner. The handler maps this to 409.
+//
+// Since migration 198 an owner counts only while it can administer: active and
+// without required scope narrowing (a required key answers nothing unnarrowed
+// but whoami, and a narrowed request is never an administration request).
 var ErrLastOwner = errors.New("store: would remove the last active owner of the tenant")
 
 // ErrOwnerProtected is returned by UpdateApiKey when a caller that may NOT manage
@@ -533,8 +576,9 @@ var ErrServerAdminProtected = errors.New("store: server-admin key may only be ma
 
 // UpdateApiKey mutates the tenant_role and/or active flag of one api key,
 // tenant-isolated, owner-invariant-safe, and TOCTOU-free. role / active nil =
-// "leave unchanged" (COALESCE in the final UPDATE). It writes ONLY tenant_role +
-// active — never is_admin: the server-global admin tier has NO code path here, so
+// "leave unchanged" (COALESCE in the final UPDATE), as are writeScopes (078) and
+// scopeNarrowing (198). It writes ONLY tenant_role, active, write_scopes and
+// scope_narrowing — never is_admin: the server-global admin tier has NO code path here, so
 // this action cannot escalate a key to server-admin (design/04 §D-C, AM4).
 //
 // On success the final UPDATE RETURNs the patched row, so the caller gets it back
@@ -568,7 +612,7 @@ var ErrServerAdminProtected = errors.New("store: server-admin key may only be ma
 // stamp attributes the patch in the audit trail (migration 160: update, revoke
 // or reactivate); it is applied before the UPDATE.
 func UpdateApiKey(ctx context.Context, pool *pgxpool.Pool, id, callerTenant string,
-	isServerAdmin, callerMayManageOwner bool, role *string, active *bool, writeScopes *[]string, stamp AuditStamp) (updated ApiKey, changed bool, err error) {
+	isServerAdmin, callerMayManageOwner bool, role *string, active *bool, writeScopes *[]string, scopeNarrowing *string, stamp AuditStamp) (updated ApiKey, changed bool, err error) {
 
 	var row ApiKey
 	if err = pgxdb.Write(ctx, pool,
@@ -614,6 +658,10 @@ func UpdateApiKey(ctx context.Context, pool *pgxpool.Pool, id, callerTenant stri
 					return verr
 				}
 			}
+			// (2b) scope_narrowing (198): one of the two values; nil = unchanged.
+			if scopeNarrowing != nil && *scopeNarrowing != auth.ScopeNarrowingOptional && *scopeNarrowing != auth.ScopeNarrowingRequired {
+				return fmt.Errorf("%w: %q", ErrScopeNarrowingInvalid, *scopeNarrowing)
+			}
 
 			// (2) Serialisation point: lock the target key's TENANT row (see the lock-target
 			// rationale in the doc comment). tenant_id is a NOT NULL FK to context_tenants,
@@ -623,17 +671,28 @@ func UpdateApiKey(ctx context.Context, pool *pgxpool.Pool, id, callerTenant stri
 				`SELECT id FROM context_tenants WHERE id = $1::uuid FOR UPDATE`, targetTenant).Scan(&lockedTenant); err != nil {
 				return fmt.Errorf("api_keys: update tenant lock: %w", err)
 			}
+			// The owner guards below decide on the target as it is UNDER the lock: the
+			// read in (1) ran before it, and a key write that held the lock meanwhile
+			// may have changed the target's role, active or scope_narrowing (every key
+			// write of this file takes the tenant lock first; Präambel 9a, case b).
+			if rk, found, err = resolveKeyForUpdate(ctx, tx, id, isServerAdmin, tenantArg); err != nil {
+				return err
+			}
+			if !found {
+				return pgxdb.ErrRollback // gone meanwhile — the same no-oracle miss as (1)
+			}
 
 			// (3)+(4) AM6 owner guards under the tenant lock: Owner-Protection (an admin may
 			// not strip owner power) and Last-Owner (never drop the tenant's active-owner count
 			// below one). Extracted to keep this function under the cyclop ceiling.
-			if err = enforceOwnerInvariantsTx(ctx, tx, rk, id, role, active, callerMayManageOwner); err != nil {
+			if err = enforceOwnerInvariantsTx(ctx, tx, rk, id, role, active, scopeNarrowing, callerMayManageOwner); err != nil {
 				return err
 			}
 
 			// Apply. Tenant constraint repeated in the WHERE (no cross-tenant patch);
 			// COALESCE keeps the existing value for a nil patch field. Writes ONLY
-			// tenant_role + active — the SQL names neither is_admin nor any other column.
+			// tenant_role, active, write_scopes and scope_narrowing — the SQL names
+			// neither is_admin nor any other column.
 			// RETURNING hands the patched row straight back so the handler need not re-read
 			// it for the {success, key} response. The row was resolved (found) and its
 			// tenant locked above, so this UPDATE matches exactly one row; an ErrNoRows
@@ -652,14 +711,15 @@ func UpdateApiKey(ctx context.Context, pool *pgxpool.Pool, id, callerTenant stri
 			}
 			err = tx.QueryRow(ctx,
 				`UPDATE context_api_keys
-				    SET tenant_role  = COALESCE($2::text, tenant_role),
-				        active       = COALESCE($3::boolean, active),
-				        write_scopes = COALESCE($6::text[], write_scopes),
-				        updated_at   = now()
+				    SET tenant_role     = COALESCE($2::text, tenant_role),
+				        active          = COALESCE($3::boolean, active),
+				        write_scopes    = COALESCE($6::text[], write_scopes),
+				        scope_narrowing = COALESCE($7::text, scope_narrowing),
+				        updated_at      = now()
 				  WHERE id = $1::uuid AND ($4::boolean OR tenant_id = $5::uuid)
-				  RETURNING id, label, home_scope, allowed_scopes, write_scopes, tenant_role, active, last_used_at, created_at`,
-				id, role, active, isServerAdmin, tenantArg, wsArg,
-			).Scan(&row.ID, &row.Label, &row.HomeScope, &row.AllowedScopes, &row.WriteScopes, &row.TenantRole, &row.Active, &row.LastUsedAt, &row.CreatedAt)
+				  RETURNING id, label, home_scope, allowed_scopes, write_scopes, scope_narrowing, tenant_role, active, last_used_at, created_at`,
+				id, role, active, isServerAdmin, tenantArg, wsArg, scopeNarrowing,
+			).Scan(&row.ID, &row.Label, &row.HomeScope, &row.AllowedScopes, &row.WriteScopes, &row.ScopeNarrowing, &row.TenantRole, &row.Active, &row.LastUsedAt, &row.CreatedAt)
 			if err != nil {
 				if errors.Is(err, pgx.ErrNoRows) {
 					// The row vanished post-resolve (impossible under the lock):
@@ -687,8 +747,13 @@ func UpdateApiKey(ctx context.Context, pool *pgxpool.Pool, id, callerTenant stri
 // keep it under the cyclop ceiling; the owner-count read runs under the caller's lock,
 // so the last-owner race riegel is preserved (a serialised concurrent demotion is
 // already committed and no longer counts).
+//
+// scopeNarrowing (198) is owner power too: a key that requires narrowing answers
+// nothing unnarrowed but whoami, and a narrowed request is never an administration
+// request, so switching an owner key to required strips its administration like a
+// demotion. An owner counts as one that can administer — active and not required.
 func enforceOwnerInvariantsTx(ctx context.Context, tx pgx.Tx, rk resolvedKey, id string,
-	role *string, active *bool, callerMayManageOwner bool) error {
+	role *string, active *bool, scopeNarrowing *string, callerMayManageOwner bool) error {
 	const ownerRole = "owner"
 	effRole := rk.role
 	if role != nil {
@@ -698,23 +763,30 @@ func enforceOwnerInvariantsTx(ctx context.Context, tx pgx.Tx, rk resolvedKey, id
 	if active != nil {
 		effActive = *active
 	}
+	effNarrowing := rk.narrowing
+	if scopeNarrowing != nil {
+		effNarrowing = *scopeNarrowing
+	}
 	// (3) Owner-Protection (AM6(b)): fires only for a same-tenant owner target — a
 	// foreign target already collapsed to !found before the role was known (no oracle).
 	targetIsOwner := rk.role == ownerRole
-	removesOwnerPower := (role != nil && *role != ownerRole) || (active != nil && !*active && rk.active)
+	requiresNow := rk.narrowing != auth.ScopeNarrowingRequired && effNarrowing == auth.ScopeNarrowingRequired
+	removesOwnerPower := (role != nil && *role != ownerRole) || (active != nil && !*active && rk.active) || requiresNow
 	if targetIsOwner && removesOwnerPower && !callerMayManageOwner {
 		return ErrOwnerProtected
 	}
-	// (4) Last-Owner (AM6(a)): only the active-owner → not-active-owner transition can
-	// drop the count. Count the OTHER active owners (id <> target) — "does >= 1 owner
-	// remain after the patch". Excluding the target by id is robust to a stale self-read.
-	wasActiveOwner := rk.role == ownerRole && rk.active
-	willBeActiveOwner := effRole == ownerRole && effActive
+	// (4) Last-Owner (AM6(a)): only the administering-owner → not-administering-owner
+	// transition can drop the count. Count the OTHER administering owners (id <> target)
+	// — "does >= 1 owner remain after the patch". Excluding the target by id is robust
+	// to a stale self-read.
+	wasActiveOwner := rk.role == ownerRole && rk.active && rk.narrowing != auth.ScopeNarrowingRequired
+	willBeActiveOwner := effRole == ownerRole && effActive && effNarrowing != auth.ScopeNarrowingRequired
 	if wasActiveOwner && !willBeActiveOwner {
 		var others int
 		if err := tx.QueryRow(ctx,
 			`SELECT count(*) FROM context_api_keys
-			  WHERE tenant_id = $1::uuid AND tenant_role = 'owner' AND active = true AND id <> $2::uuid`,
+			  WHERE tenant_id = $1::uuid AND tenant_role = 'owner' AND active = true
+			    AND scope_narrowing = 'optional' AND id <> $2::uuid`,
 			rk.tenant, id).Scan(&others); err != nil {
 			return fmt.Errorf("api_keys: update owner count: %w", err)
 		}
@@ -732,11 +804,11 @@ func enforceOwnerInvariantsTx(ctx context.Context, tx pgx.Tx, rk resolvedKey, id
 // complexity under the cyclop limit.
 func resolveKeyForUpdate(ctx context.Context, q pgxdb.Rower, id string, isServerAdmin bool, tenantArg *string) (r resolvedKey, found bool, err error) {
 	err = q.QueryRow(ctx,
-		`SELECT tenant_id::text, tenant_role, active, is_admin, home_scope, allowed_scopes
+		`SELECT tenant_id::text, tenant_role, active, is_admin, home_scope, allowed_scopes, scope_narrowing
 		   FROM context_api_keys
 		  WHERE id = $1::uuid AND ($2::boolean OR tenant_id = $3::uuid)`,
 		id, isServerAdmin, tenantArg,
-	).Scan(&r.tenant, &r.role, &r.active, &r.isAdmin, &r.homeScope, &r.allowedScopes)
+	).Scan(&r.tenant, &r.role, &r.active, &r.isAdmin, &r.homeScope, &r.allowedScopes, &r.narrowing)
 	if err == nil {
 		return r, true, nil
 	}
@@ -759,4 +831,5 @@ type resolvedKey struct {
 	isAdmin       bool // server-global tier; gates ErrServerAdminProtected (§9i)
 	homeScope     string
 	allowedScopes []string
+	narrowing     string // scope_narrowing (198): a required owner key administers nothing
 }

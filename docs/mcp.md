@@ -110,8 +110,8 @@ The codes are the ones the HTTP API uses for the same class:
 `parent_required`, `unknown_parent`, `unknown_supersedes`, `unknown_block`,
 `supersedes_conflict`, `supersedes_not_allowed`, `reserved_category`, `provenance_protected`,
 `reserved_metadata`, `unknown_action`, `constraint`, `edit_mismatch`, `rate_limit`, `write_conflict`, `internal`;
-the HTTP answers `scope_narrowing_invalid` and `scope_narrowing_route` belong to a request's scope narrowing,
-which `/mcp` refuses as a whole ([api](api.md#scope-narrowing-per-request))
+the HTTP answers `scope_narrowing_invalid`, `scope_narrowing_route` and `scope_narrowing_required` belong to a request's
+scope narrowing, which `/mcp` refuses as a whole (and a key that requires one gets no `/mcp` at all) ([api](api.md#scope-narrowing-per-request))
 (`TestRejectClassesAreDocumented` holds this list and the one in [api](api.md) to the classes of the handler).
 Other errors (an unknown id, an invalid type filter) carry text only,
 so a client must not rely on a code being present. A fault of the database under a

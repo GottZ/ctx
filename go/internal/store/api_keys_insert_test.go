@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 
@@ -46,6 +47,19 @@ func TestInsertApiKeyTx_ValidationOwnedByPrimitive(t *testing.T) {
 			if !strings.Contains(err.Error(), c.wantErr) {
 				t.Errorf("role=%s %s: error = %q, want substring %q", role, c.name, err.Error(), c.wantErr)
 			}
+		}
+	}
+}
+
+// TestInsertApiKeyTx_ScopeNarrowingValue (migration 198): the primitive takes
+// exactly the two values of the column's CHECK and refuses any other before
+// the INSERT (nil querier: the refusal returns before q.QueryRow) — the last
+// line before the row, behind the handler's own 400.
+func TestInsertApiKeyTx_ScopeNarrowingValue(t *testing.T) {
+	for _, v := range []string{"", "sometimes", "Required", "required "} {
+		_, _, err := insertApiKeyTx(context.Background(), nil, "lbl", "private", nil, nil, "", "member", v)
+		if !errors.Is(err, ErrScopeNarrowingInvalid) {
+			t.Errorf("scope_narrowing %q: err = %v, want ErrScopeNarrowingInvalid", v, err)
 		}
 	}
 }

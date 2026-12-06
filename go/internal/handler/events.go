@@ -750,7 +750,9 @@ func (h *EventsHandler) HandleEvents(w http.ResponseWriter, r *http.Request) {
 			// !(server-admin || tenant-admin-of-own-tenant) AND on a tenant_id/role
 			// change mid-stream (a re-pointed key must not keep the old telemetry).
 			res, err := h.hub.authenticate(r.Context(), key, keyIsSession)
-			if err != nil || res == nil || !res.IsValid || !res.IsAdmin {
+			// So does a key switched to required narrowing (Achse 02 C-2):
+			// this route is never narrowed.
+			if err != nil || res == nil || !res.IsValid || !res.IsAdmin || res.ScopeNarrowing == auth.ScopeNarrowingRequired {
 				_ = sw.event("error", "", []byte(`{"error":"session revoked"}`))
 				return
 			}

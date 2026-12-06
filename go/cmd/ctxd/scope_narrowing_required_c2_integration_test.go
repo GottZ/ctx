@@ -1,4 +1,4 @@
-//go:build integration && s1red_c2
+//go:build integration
 
 // Achse 02, cluster C-2 (design2/02-ctx-checkpoint.md §3.5 C-2, §7.3): a key
 // can require narrowing (context_api_keys.scope_narrowing, migration 198). A

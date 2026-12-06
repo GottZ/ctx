@@ -113,32 +113,34 @@ func Authenticate(ctx context.Context, pool *pgxpool.Pool, apiKey string) (*Auth
 		readScopes    []string
 		isValid       bool
 		isAdmin       bool
-		tenantID      *string // nullable UUID (NULL in the miss/suspended sentinel paths)
-		tenantRole    string  // never NULL ('' in the sentinel paths)
+		tenantID      *string  // nullable UUID (NULL in the miss/suspended sentinel paths)
+		tenantRole    string   // never NULL ('' in the sentinel paths)
 		writeScopes   []string // 078 (E4b): RAW write-scope set; '{}' in the sentinel paths
 		confirmWrites bool     // 090 (D-W4): per-key confirm opt-in; false in the sentinel paths
 		principalID   *string  // 095 (F2): nullable UUID (NULL in the sentinel paths)
+		narrowing     string   // 198 (Achse 02 C-2): optional|required; 'required' in the sentinel paths
 	)
 
-	// principal_id is the LAST ctx_auth column (095, appended after
-	// confirm_writes so this named SELECT stays valid across the DROP+CREATE).
+	// scope_narrowing is the LAST ctx_auth column (198, appended after
+	// principal_id so this named SELECT stays valid across the DROP+CREATE).
 	err := pool.QueryRow(ctx,
-		`SELECT api_key_id, home_scope, allowed_scopes, read_scopes, is_valid, is_admin, tenant_id, tenant_role, write_scopes, confirm_writes, principal_id FROM ctx_auth($1)`,
+		`SELECT api_key_id, home_scope, allowed_scopes, read_scopes, is_valid, is_admin, tenant_id, tenant_role, write_scopes, confirm_writes, principal_id, scope_narrowing FROM ctx_auth($1)`,
 		apiKey,
-	).Scan(&apiKeyID, &homeScope, &allowedScopes, &readScopes, &isValid, &isAdmin, &tenantID, &tenantRole, &writeScopes, &confirmWrites, &principalID)
+	).Scan(&apiKeyID, &homeScope, &allowedScopes, &readScopes, &isValid, &isAdmin, &tenantID, &tenantRole, &writeScopes, &confirmWrites, &principalID, &narrowing)
 	if err != nil {
 		return nil, fmt.Errorf("auth: query ctx_auth: %w", err)
 	}
 
 	result := &AuthResult{
-		HomeScope:     homeScope,
-		AllowedScopes: allowedScopes,
-		ReadScopes:    readScopes,
-		IsValid:       isValid,
-		IsAdmin:       isAdmin,
-		TenantRole:    Role(tenantRole), // text column → named Role type (domain pinned to 059 CHECK, K4)
-		WriteScopes:   writeScopes,
-		ConfirmWrites: confirmWrites,
+		HomeScope:      homeScope,
+		AllowedScopes:  allowedScopes,
+		ReadScopes:     readScopes,
+		IsValid:        isValid,
+		IsAdmin:        isAdmin,
+		TenantRole:     Role(tenantRole), // text column → named Role type (domain pinned to 059 CHECK, K4)
+		WriteScopes:    writeScopes,
+		ConfirmWrites:  confirmWrites,
+		ScopeNarrowing: narrowing,
 	}
 
 	if apiKeyID != nil {
@@ -179,25 +181,27 @@ func AuthenticateByID(ctx context.Context, pool *pgxpool.Pool, apiKeyID string) 
 		writeScopes   []string
 		confirmWrites bool
 		principalID   *string
+		narrowing     string
 	)
 
 	err := pool.QueryRow(ctx,
-		`SELECT api_key_id, home_scope, allowed_scopes, read_scopes, is_valid, is_admin, tenant_id, tenant_role, write_scopes, confirm_writes, principal_id FROM ctx_auth_by_id($1::uuid)`,
+		`SELECT api_key_id, home_scope, allowed_scopes, read_scopes, is_valid, is_admin, tenant_id, tenant_role, write_scopes, confirm_writes, principal_id, scope_narrowing FROM ctx_auth_by_id($1::uuid)`,
 		apiKeyID,
-	).Scan(&keyID, &homeScope, &allowedScopes, &readScopes, &isValid, &isAdmin, &tenantID, &tenantRole, &writeScopes, &confirmWrites, &principalID)
+	).Scan(&keyID, &homeScope, &allowedScopes, &readScopes, &isValid, &isAdmin, &tenantID, &tenantRole, &writeScopes, &confirmWrites, &principalID, &narrowing)
 	if err != nil {
 		return nil, fmt.Errorf("auth: query ctx_auth_by_id: %w", err)
 	}
 
 	result := &AuthResult{
-		HomeScope:     homeScope,
-		AllowedScopes: allowedScopes,
-		ReadScopes:    readScopes,
-		IsValid:       isValid,
-		IsAdmin:       isAdmin,
-		TenantRole:    Role(tenantRole),
-		WriteScopes:   writeScopes,
-		ConfirmWrites: confirmWrites,
+		HomeScope:      homeScope,
+		AllowedScopes:  allowedScopes,
+		ReadScopes:     readScopes,
+		IsValid:        isValid,
+		IsAdmin:        isAdmin,
+		TenantRole:     Role(tenantRole),
+		WriteScopes:    writeScopes,
+		ConfirmWrites:  confirmWrites,
+		ScopeNarrowing: narrowing,
 	}
 
 	if keyID != nil {
