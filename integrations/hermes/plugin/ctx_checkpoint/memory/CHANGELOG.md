@@ -46,8 +46,9 @@ older server a group binding is off and the profile's own connection works as be
   and group bindings (the MCP transport reads no `whoami`).
 - **Operator tools and status** (`access_cli.py`, `status.py`): `hermes ctx_checkpoint access status |
   check | provision | reset-marker`; a status file per binding (`ctx_state/access/`) with the outcome of
-  its base blocks; `hermes memory status` is not ok while a binding is off for another reason than
-  its group's own fields. `provision` replaces no key silently: it asks ctx for the tenant's keys first
+  its base blocks and the write or store client ctx refused (`bound; write client off: …`);
+  `hermes memory status` is not ok while a binding, or one of its clients, is off for another reason
+  than its group's own fields. `provision` replaces no key silently: it asks ctx for the tenant's keys first
   and refuses a second group of a server and profile and a scope another key homes; the same group
   again needs `--replace` while its key is in the `.env`.
 - Fixed before release: the state pruning (`state_retention_days`) deleted the markers after 30 days

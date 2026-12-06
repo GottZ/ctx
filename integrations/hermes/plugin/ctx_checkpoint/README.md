@@ -562,16 +562,18 @@ Every command works on the profile it runs in: `hermes -p <profile> ctx_checkpoi
 takes `-p`/`--profile` before the plugin sees it). The plugin never reads the core's
 `gateway.access_groups`; `check` takes a group's fields on the command line, as `/policy field` does.
 
-- `access status [--server <platform>:<id>]` — no network. Lists every access-group binding of the
-  profile from its status files (`ctx_state/access/<platform>-<server>-<profile>.json`, one per server and
-  profile: two groups of one server served by one profile share it, the latest binding shows): `bound`,
-  `off: <reason>` or a group that gets no ctx by its own fields; for an `off` binding every broken
-  rule with the value it expected; tenant, read and write scopes, the key's digest (never the key),
-  the time of the last change; per group whether the base-block hook delivered its text and, if not,
-  why; the markers `restricted_seen` and `governed_seen`; messaging sessions without an access group
-  that ran on the profile's own connection; and the way to cut a group off at once (deactivate its key
-  with `ctx manage api-key-update` and `active=false`; ctx checks the key on every request, without a
-  cache). A status file of a group you removed stays until you delete it.
+- - `access status [--server <platform>:<id>]` — no network. Lists every access-group binding of the
+  profile from its status files (`ctx_state/access/<platform>-<server>-<profile>.json`, one per server
+  and profile: two groups of one server served by one profile share it, the latest binding shows):
+  `bound`, `bound; write client off: <reason>` (or `store client`: the group reads, but ctx refused the
+  client its chain, facts and digests or `ctx_store` write through — counted as off), `off: <reason>` or
+  a group that gets no ctx by its own fields; for an `off` binding every broken rule with the value it
+  expected; tenant, read and write scopes, the key's digest (never the key), the time of the last
+  change; per group whether the base-block hook delivered its text and, if not, why; the markers
+  `restricted_seen` and `governed_seen`; messaging sessions without an access group that ran on the
+  profile's own connection; and the way to cut a group off at once (deactivate its key with `ctx manage
+  api-key-update` and `active=false`; ctx checks the key on every request, without a cache). A status
+  file of a group you removed stays until you delete it.
 - `access check --server <platform>:<id> --group <name> [--profile <p>] [--restricted | --unrestricted]
   --field <name>=<value> …` — proves a group's fields the way the provider binds them (for an
   unrestricted group a little stricter: it checks `write` against the home scope also without `capture`;
@@ -645,7 +647,7 @@ Warnings of `access check`:
 **`hermes memory status`** with access groups adds `access_groups` (`N bound, M off, K without ctx
 by their fields`) and names up to five bindings that are off (`access_off`, `access_off_2`, …). While
 one binding is off for another reason than its group's own fields (`enabled: false`, no fields, no key
-with `governed_unbound: off`), the report is not ok and its summary starts with
+with `governed_unbound: off`), or ctx refused its write or store client, the report is not ok and its summary starts with
 `✗ M of N access-group bindings off`. A profile without a connection of its own (`ungoverned: local`
 or `off`, no `CTX_KEY`) is ok when all its groups are bound. Groups whose base blocks were not
 delivered are named in `access_base_blocks`; a status file that cannot be read makes the report not

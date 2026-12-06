@@ -177,6 +177,7 @@ class _GroupBinding:
     tenant_seen: str = ""
     proven: set[str] = field(default_factory=set)
     refused: dict[str, str] = field(default_factory=dict)
+    refused_rules: dict[str, str] = field(default_factory=dict)  # "<kind> client <rule>" -> expected value
     retry_at: dict[str, float] = field(default_factory=dict)
 
     def clients(self) -> tuple[CtxClient, ...]:
@@ -1041,10 +1042,12 @@ class CtxMemoryProvider(MemoryProvider):
                     return False
                 group.refused[kind] = f"the ctx server refused the proof ({_proof_cause(exc)})"
                 logger.warning("CTX %s client off (profile=%s): %s", kind, self._profile, group.refused[kind])
+                self._record_clients_refused(group)
                 return False
             except Exception as exc:
                 group.refused[kind] = f"the proof failed ({type(exc).__name__})"
                 logger.warning("CTX %s client off (profile=%s): %s", kind, self._profile, group.refused[kind])
+                self._record_clients_refused(group)
                 return False
             result = _narrowing.evaluate(
                 raw,
@@ -1062,17 +1065,28 @@ class CtxMemoryProvider(MemoryProvider):
             )
             if not result.ok:
                 group.refused[kind] = ", ".join(result.failed)
+                group.refused_rules.update({f"{kind} client {rule}": text for rule, text in result.detail.items()})
                 logger.warning(
                     "CTX %s client off (profile=%s): %s",
                     kind,
                     self._profile,
                     "; ".join(f"{rule}: expected {text}" for rule, text in result.detail.items()),
                 )
+                self._record_clients_refused(group)
                 return False
             group.proven.add(kind)
             if kind == "write" and self._group is group:
                 self._rate_limit_write = _write_limit(raw)
             return True
+
+    def _record_clients_refused(self, group: _GroupBinding) -> None:
+        """A write or store client ctx refused is part of the binding's state: the group reads, but
+        what that client writes is not written, so the status says ``bound; write client off: <why>``
+        (``access status``, ``hermes memory status`` counts it as off) instead of ``bound``."""
+        if self._group is not group or self._access_off or "group" not in group.proven:
+            return
+        reasons = "; ".join(f"{kind} client off: {why}" for kind, why in sorted(group.refused.items()))
+        self._record_access_state(group.context, f"bound; {reasons}", rules=group.refused_rules)
 
     def _access_gate(self) -> bool:
         """Whether this instance may reach ctx now (design 02 §4.3, §4.6): it is not off, the turn
