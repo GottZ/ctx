@@ -74,7 +74,8 @@ def test_activate_dry_run_plans_the_server_it_would_record_and_writes_nothing(wo
     before = world.text("default")
     assert run("activate", GUILD, "--role", ROLE, "--members-profile", "members", "--dry-run") == 0
     out = capsys.readouterr().out
-    assert f"ctx_discord_policy:server:{GUILD}:members" in out and "ctx_discord_policy:catch-all" in out
+    # the catch-all route takes the server's members to the general member profile: no route of the server's own
+    assert "ctx_discord_policy:catch-all" in out and f"ctx_discord_policy:server:{GUILD}:members" not in out
     assert f"server {GUILD}: members are not let in: waiting for an operator to finish" in out
     assert not store_path.exists() or manage.store(world.root).read().guild(BOT, GUILD) is None
     assert world.text("default") == before
@@ -183,7 +184,8 @@ def test_migrate_with_a_members_profile_writes_4_0_routes_in_one_step(world, cap
     assert run("migrate", "--members-profile", "members", "--role", "everyone") == 0
     routes = {r["name"]: r for r in world.read("default")["profile_routes"]}
     assert f"ctx_discord_policy:{BOT}:{GUILD}" not in routes                       # the 3.x route is gone
-    assert routes[f"ctx_discord_policy:server:{GUILD}:members"]["profile"] == "members"
+    assert routes["ctx_discord_policy:catch-all"]["profile"] == "members"            # takes the server's members
+    assert f"ctx_discord_policy:server:{GUILD}:members" not in routes
     assert routes[f"ctx_discord_policy:server:{GUILD}:operator:{OP}"]["profile"] == "owner"
     guild = manage.store(world.root).read().guild(BOT, GUILD)
     assert guild["state"] == "pending" and guild["admission"]["member_role"] == GUILD
@@ -223,7 +225,7 @@ def test_migrate_replaces_the_3x_route_while_the_allowlist_holds_entries_the_plu
     routes = [r["name"] for r in world.read("default").get("profile_routes") or []]
     assert f"ctx_discord_policy:{BOT}:{GUILD}" not in routes and "managed.json" not in out, (routes, out)
     if flags:
-        assert "ctx_discord_policy:catch-all" in routes and f"ctx_discord_policy:server:{GUILD}:members" in routes
+        assert "ctx_discord_policy:catch-all" in routes                         # takes the server's members
     else:
         assert routes == []
     assert world.read("default")["discord"]["allowed_roles"] == [ROLE]

@@ -426,11 +426,17 @@ def apply(desired: Desired, *, root: Optional[Path] = None, dry_run: bool = Fals
                                "its members are let in by that entry, and pausing could not take them out; remove "
                                "it there, then finish")
             if not why and server.guild_id not in previously_admitted:
+                # The route that takes the server's members to their profile: its own, or the catch-all route
+                # (desired.routes writes a server's own route only where it differs from the catch-all).
                 name = members_route_name(server.guild_id)
+                own = name in wanted_routes
+                name = name if own else route_name("catch-all")
                 record = route_times.get(name) or {}
                 if not (record.get("entry") == current_routes.get(name) == wanted_routes.get(name)):
-                    why.append("the server's route is new or changed and takes effect at the next gateway start; "
-                               "restart the gateway, then finish")
+                    why.append(("the server's route" if own else "the catch-all route, which takes the server's "
+                                "members to the general member profile,")
+                               + " is new or changed and takes effect at the next gateway start; restart the "
+                                 "gateway, then finish")
                 else:
                     ok, reason = in_force(record.get("written_at"), start,
                                           follows_config=desired.caps.routes_follow_config, now=now)
@@ -555,6 +561,8 @@ class _Hold:
     orphans: list[str] = field(default_factory=list)       # servers kept routed for their orphaned routes
     orphans_lost: list[str] = field(default_factory=list)  # servers with orphaned routes it could not keep routed
     unrecorded: set[str] = field(default_factory=set)      # route names kept only as orphans: no ledger record
+    base: bool = False             # the base held for an orphaned catch-all route alone (no server to keep it)
+    base_lost: bool = False        # an orphaned catch-all route alone it could not keep (no member profile for it)
 
 
 def _orphaned(default_doc: Any, led: dict) -> list[dict]:
@@ -593,17 +601,23 @@ def _hold(desired: Desired, default_doc: Any, outside: dict[str, str], led: dict
     * a server whose routes stand in the file without a record in the ledger (orphaned: the ledger was lost or
       replaced, with the store, so nobody knows the member role) while the allowlist (or
       ``DISCORD_ALLOWED_ROLES``) holds any entry the ledger does not own. Their routes get no ledger record, so
-      they stay held until no such entry is left.
+      they stay held until no such entry is left;
+    * with no such server, the plugin's catch-all route standing in the file without a record in the ledger while
+      the allowlist holds any entry the ledger does not own: a server whose members the catch-all route takes has
+      no route of its own (``desired.routes``), so that route is the only trace of it. The plugin's base is held
+      (``Desired.base_held``), unrecorded, until no such entry is left.
 
     A server it cannot route (no member profile and no general member profile, from the store or the catch-all
     route) is left out; the report says so."""
     held = [s for s in desired.dormant if any(r in outside for r in s.member_roles)]
     orphaned = _orphaned(default_doc, led) if outside else []
     lone = _orphaned_servers(orphaned, {s.guild_id for s in desired.servers + tuple(held)})
-    if not held and not lone:
+    catch_all = route_name("catch-all")
+    base = not desired.servers and any(e.get("name") == catch_all for e in orphaned)
+    if not held and not lone and not base:
         return _Hold(desired)
     general = desired.general_profile or next(
-        (str(e.get("profile")) for e in own_routes(default_doc) if e.get("name") == route_name("catch-all")
+        (str(e.get("profile")) for e in own_routes(default_doc) if e.get("name") == catch_all
          and e.get("profile")), None)
     owners = set(desired.owner_profiles()) | {"default"}
     promoted, unrouted = [], []
@@ -616,19 +630,23 @@ def _hold(desired: Desired, default_doc: Any, outside: dict[str, str], led: dict
         promoted.append(replace(server, state="paused", member_profile=member))
     members = {s.member_profile for s in list(desired.servers) + promoted} | {general}
     promoted = [replace(s, owner_profile="default") if s.owner_profile in members else s for s in promoted]
-    kept = replace(desired, general_profile=general, servers=desired.servers + tuple(promoted))
+    routable = bool(general) and general not in owners
+    kept = replace(desired, general_profile=general, servers=desired.servers + tuple(promoted),
+                   base_held=base and routable)
     lone_ids = {s.guild_id for s in lone}
-    without = replace(kept, servers=desired.servers + tuple(s for s in promoted if s.guild_id not in lone_ids))
+    without = replace(kept, servers=desired.servers + tuple(s for s in promoted if s.guild_id not in lone_ids),
+                      base_held=False)
     unrecorded = ({str(e.get("name")) for e in orphaned} & {e["name"] for e in routes(kept)}) \
         - {e["name"] for e in routes(without)}
     return _Hold(kept, unrouted=[s for s in unrouted if s.guild_id not in lone_ids],
                  orphans=sorted(s.guild_id for s in promoted if s.guild_id in lone_ids),
-                 orphans_lost=sorted(s.guild_id for s in unrouted if s.guild_id in lone_ids), unrecorded=unrecorded)
+                 orphans_lost=sorted(s.guild_id for s in unrouted if s.guild_id in lone_ids), unrecorded=unrecorded,
+                 base=base and routable and not promoted, base_lost=base and not routable and not promoted)
 
 
 def _name_orphans(report: Report, hold: _Hold, outside: dict[str, str]) -> None:
     """Say why orphaned routes stay (or why they could not)."""
-    if not (hold.orphans or hold.orphans_lost):
+    if not (hold.orphans or hold.orphans_lost or hold.base or hold.base_lost):
         return
     by_place: dict[str, list[str]] = {}
     for role, where in outside.items():
@@ -637,9 +655,9 @@ def _name_orphans(report: Report, hold: _Hold, outside: dict[str, str]) -> None:
     places = " and ".join(sorted(by_place))
 
     def head(servers: list[str]) -> str:
-        return (f"config.yaml holds routes of the plugin that its record (managed.json) does not know (server "
-                f"{', '.join(servers)}), and Hermes' Discord allowlist holds entries the plugin did not write "
-                f"({entries})")
+        which = f"server {', '.join(servers)}" if servers else "the catch-all route"
+        return (f"config.yaml holds routes of the plugin that its record (managed.json) does not know ({which}), "
+                f"and Hermes' Discord allowlist holds entries the plugin did not write ({entries})")
 
     restore = "(or restore plugin-data/ctx_discord_policy from a backup), then apply"
     if hold.orphans:
@@ -647,7 +665,12 @@ def _name_orphans(report: Report, hold: _Hold, outside: dict[str, str]) -> None:
                                "multiplex_profiles, while it holds any such entry, as each may be a member role whose "
                                "holders would run in the default profile without them. Take the member roles out of "
                                f"{places} by hand {restore}")
-    if hold.orphans_lost:
+    if hold.base:
+        report.problems.append(f"{head([])}: the catch-all route stays, with the operators' routes and "
+                               "multiplex_profiles, while it holds any such entry, as each may be a member role whose "
+                               "holders the catch-all route takes to a member profile and who would run in the "
+                               f"default profile without it. Take the member roles out of {places} by hand {restore}")
+    if hold.orphans_lost or hold.base_lost:
         report.problems.append(f"{head(hold.orphans_lost)}, and there is no catch-all route or general member "
                                "profile to keep those servers routed: the holders of a member role among them run "
                                f"in the default profile. Take the member roles out of {places} by hand now {restore}")

@@ -9,7 +9,6 @@ import pytest
 
 from contract.test_without_plugin import GUILD, build_world, event_for, message
 
-pytestmark = pytest.mark.red("DP-10")
 
 
 def test_hermes_routes_a_server_on_the_fallback_without_routes_of_its_own(hermes, tmp_path, monkeypatch):

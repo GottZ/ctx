@@ -106,7 +106,7 @@ def test_apply_is_idempotent(world):
 def test_pending_server_gets_routes_and_no_admission(world):
     report = run(world, desired(server(state="pending")))
     cfg = world.read("default")
-    assert any(r.get("guild_id") == GUILD for r in cfg["profile_routes"])
+    assert any(r.get("name") == "ctx_discord_policy:catch-all" for r in cfg["profile_routes"])
     assert cfg["discord"]["allowed_roles"] == ["999"]
     assert report.pending[GUILD].startswith("waiting")
 
@@ -119,7 +119,7 @@ def test_pause_removes_admission_and_keeps_routes(world):
     cfg = world.read("default")
     assert cfg["discord"]["allowed_roles"] == ["999"]
     assert "free_response_channels" not in cfg["discord"]
-    assert any(r.get("guild_id") == GUILD for r in cfg["profile_routes"])
+    assert any(r.get("name") == "ctx_discord_policy:catch-all" for r in cfg["profile_routes"])
     run(world, desired(server()))                                 # resume: the route is still in force
     assert ROLE in world.read("default")["discord"]["allowed_roles"]
 
@@ -349,7 +349,8 @@ def test_owner_profile_gets_approvers_before_its_route(world):
 
 
 def test_second_operator_gets_routes_everywhere(world):
-    run(world, desired(server(), operators=(OP, OP2)))
+    world.make_profile("owner", {"model": {"default": "m"}})
+    run(world, desired(server(owner_profile="owner"), operators=(OP, OP2)))
     names = {r["name"] for r in world.read("default")["profile_routes"]}
     assert f"ctx_discord_policy:operator:{OP2}" in names
     assert f"ctx_discord_policy:server:{GUILD}:operator:{OP2}" in names
@@ -387,17 +388,17 @@ def test_ledger_records_only_what_the_plugin_added(world):
     assert "discord.allowed_roles" not in lists                   # nothing added yet
     scalars = led["files"]["default"]["scalars"]
     assert scalars["multiplex_profiles"]["previous"] == {"present": False}
-    assert led["routes"][f"ctx_discord_policy:server:{GUILD}:members"]["written_at"] == world.clock
+    assert led["routes"]["ctx_discord_policy:catch-all"]["written_at"] == world.clock
 
 
 def test_routes_shape(world):
-    d = desired(server(owner_profile="owner"))
+    d = desired(server(owner_profile="owner", member_profile="members2"))   # both differ: routes of its own
     out = routes(d)
     catch_all, op, members, op_server = out
     assert catch_all == {"name": "ctx_discord_policy:catch-all", "platform": "discord", "profile": "members"}
     assert op == {"name": f"ctx_discord_policy:operator:{OP}", "platform": "discord", "user_id": OP,
                   "profile": "default"}
-    assert members["guild_id"] == GUILD and members["profile"] == "members" and "user_id" not in members
+    assert members["guild_id"] == GUILD and members["profile"] == "members2" and "user_id" not in members
     assert op_server == {"name": f"ctx_discord_policy:server:{GUILD}:operator:{OP}", "platform": "discord",
                          "guild_id": GUILD, "user_id": OP, "profile": "owner"}
     assert yaml.safe_dump(out)  # plain data
@@ -564,7 +565,8 @@ def test_no_new_route_leads_into_a_profile_that_cannot_be_prepared(world):
                                 server(guild_id=GUILD2, member_profile="members2",
                                        member_roles=("300000000000000009",))))
     names = _route_names(world)
-    assert f"ctx_discord_policy:server:{GUILD}:members" in names and "ctx_discord_policy:catch-all" in names
+    assert "ctx_discord_policy:catch-all" in names                     # it takes GUILD's members (the general profile)
+    assert f"ctx_discord_policy:server:{GUILD}:members" not in names
     assert f"ctx_discord_policy:server:{GUILD}:operator:{OP}" not in names
     assert f"ctx_discord_policy:server:{GUILD2}:members" not in names
     assert any("'owner'" in p for p in report.problems) and any("'members2'" in p for p in report.problems)

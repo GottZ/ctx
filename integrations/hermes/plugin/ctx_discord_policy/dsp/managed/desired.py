@@ -56,10 +56,14 @@ class Desired:
     # The operator's member_profile_keys in effect (dsp.config.member_profile_keys): what the member-profile check
     # additionally lets through (allowed.findings, allowed.env_findings).
     unlocked: tuple[str, ...] = ()
+    # The plugin's base (the catch-all and operator routes, multiplexing, the admin lists) held with no server:
+    # config.yaml holds the plugin's catch-all route without a record in the ledger while Hermes' allowlist holds
+    # entries the plugin did not write (``apply._hold``).
+    base_held: bool = False
 
     @property
     def configured(self) -> bool:
-        return bool(self.servers)
+        return bool(self.servers) or self.base_held
 
     def member_profiles(self) -> list[str]:
         names = {s.member_profile for s in self.servers}
@@ -80,7 +84,13 @@ def route_name(*parts: str) -> str:
 
 
 def routes(desired: Desired) -> list[dict]:
-    """The plugin's ``profile_routes`` entries, in a fixed order. Empty when nothing is configured."""
+    """The plugin's ``profile_routes`` entries, in a fixed order. Empty when nothing is configured.
+
+    The catch-all route takes everyone the bot admits to the general member profile, and one route per operator
+    takes them to ``default`` (Hermes weighs a ``user_id`` above a ``guild_id``, ``gateway/profile_routing.py``). A
+    server gets routes of its own only where they differ from those: its members' route when its member profile is
+    not the general one, its operator routes when its operators' profile is not ``default``. So the table holds
+    1 + O routes, plus the servers that differ, instead of 1 + O + S·(1 + O)."""
     if not desired.configured or not desired.general_profile:
         return []
     narrow = {"history_backfill": False} if desired.caps.route_history_backfill else {}
@@ -90,11 +100,13 @@ def routes(desired: Desired) -> list[dict]:
         out.append({"name": route_name("operator", uid), "platform": "discord", "user_id": uid,
                     "profile": "default"})
     for server in sorted(desired.servers, key=lambda s: s.guild_id):
-        out.append({"name": route_name("server", server.guild_id, "members"), "platform": "discord",
-                    "guild_id": server.guild_id, "profile": server.member_profile, **narrow})
-        for uid in desired.operators:
-            out.append({"name": route_name("server", server.guild_id, "operator", uid), "platform": "discord",
-                        "guild_id": server.guild_id, "user_id": uid, "profile": server.owner_profile})
+        if server.member_profile != desired.general_profile:
+            out.append({"name": members_route_name(server.guild_id), "platform": "discord",
+                        "guild_id": server.guild_id, "profile": server.member_profile, **narrow})
+        if server.owner_profile != "default":
+            for uid in desired.operators:
+                out.append({"name": route_name("server", server.guild_id, "operator", uid), "platform": "discord",
+                            "guild_id": server.guild_id, "user_id": uid, "profile": server.owner_profile})
     return out
 
 

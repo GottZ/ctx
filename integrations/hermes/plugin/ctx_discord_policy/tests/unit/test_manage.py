@@ -131,7 +131,7 @@ def test_preview_says_what_the_action_writes_and_writes_nothing(world):
 def test_the_preview_of_an_activation_is_what_the_activation_writes(world):
     change = manage.activation(BOT, GUILD, member_role=ROLE, members_profile="members")
     preview = manage.preview(BOT, change, root=world.root)
-    assert any(f"ctx_discord_policy:server:{GUILD}:members" in line for line in preview.lines())
+    assert any("ctx_discord_policy:catch-all" in line for line in preview.lines())
     assert manage.store(world.root).read().guild(BOT, GUILD) is None
     done = activate(world)
     assert done.lines() == preview.lines() and done.pending == preview.pending
@@ -241,7 +241,7 @@ def test_activation_and_finish_that_cannot_write_keep_the_intent_and_let_nobody_
 
     world.fail_write.clear()
     first = manage.reconcile(BOT, root=world.root)        # the routes are written now ...
-    assert any(r.get("guild_id") == GUILD for r in world.read("default")["profile_routes"])
+    assert any(r.get("name") == "ctx_discord_policy:catch-all" for r in world.read("default")["profile_routes"])
     assert first.admitted == [] and "restart" in first.pending[GUILD] and roles(world) == ["999"]
     world.tick()
     assert manage.reconcile(BOT, root=world.root).admitted == [] and roles(world) == ["999"]   # same gateway
@@ -514,7 +514,7 @@ def test_with_the_ledger_lost_the_routes_stay_while_a_member_role_the_store_know
         report = manage.uninstall(BOT, by=OP, root=world.root)
     assert guild(world)["state"] == "unbound" and ROLE in roles(world)
     own = _own_routes(world)
-    assert "ctx_discord_policy:catch-all" in own and f"ctx_discord_policy:server:{GUILD}:members" in own, own
+    assert "ctx_discord_policy:catch-all" in own, own              # it takes the role's holders to the member profile
     assert world.read("default")["multiplex_profiles"] is True
     assert any(ROLE in p and "by hand" in p for p in report.problems), report.problems
     assert report.allowlisted == {GUILD: [ROLE]}
@@ -572,7 +572,7 @@ def test_with_the_store_and_the_ledger_lost_the_routes_stay_while_the_allowlist_
             report = manage.reconcile(BOT, root=world.root)
         assert ROLE in (roles(world) if where == "file" else [world.env["DISCORD_ALLOWED_ROLES"]])
         own = _own_routes(world)
-        assert "ctx_discord_policy:catch-all" in own and f"ctx_discord_policy:server:{GUILD}:members" in own, own
+        assert "ctx_discord_policy:catch-all" in own and f"ctx_discord_policy:operator:{OP}" in own, own
         assert world.read("default")["multiplex_profiles"] is True
         assert any("managed.json" in p and "by hand" in p for p in report.problems), report.problems
         world.restart()

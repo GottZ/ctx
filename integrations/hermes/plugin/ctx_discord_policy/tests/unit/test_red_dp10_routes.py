@@ -18,7 +18,6 @@ from dsp import manage
 from dsp.capabilities import Capabilities
 from dsp.managed.desired import Desired, Server, routes
 
-pytestmark = pytest.mark.red("DP-10")
 OTHER = "200000000000000002"
 
 

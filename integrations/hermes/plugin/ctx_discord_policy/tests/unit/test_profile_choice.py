@@ -283,8 +283,8 @@ def test_a_profile_switch_whose_default_write_does_not_happen_keeps_the_former_p
         monkeypatch.setattr(hermes_api, "write_config_raw", write)
         with pytest.raises((hermes_api.ConfigNotWritable, _Stopped)):
             manage.reconcile(BOT, root=world.root)
-        assert [r["profile"] for r in world.read("default")["profile_routes"]
-                if str(r.get("name")).endswith(f"{GUILD}:members")] == ["members"]
+        assert [r["profile"] for r in world.read("default")["profile_routes"]     # the route of the server's members
+                if r.get("name") == "ctx_discord_policy:catch-all"] == ["members"]
         assert member_ok(world, "members") and instance(world, "members").is_member_profile()
     monkeypatch.setattr(hermes_api, "write_config_raw", real_write)
     manage.reconcile(BOT, root=world.root)
@@ -297,11 +297,15 @@ def test_the_ledger_forgets_a_former_profile_once_the_gateway_restarted(world):
     admitted(world)
     _choose(world, "discord", "members2")
     from dsp.managed import ledger
-    assert {r["profile"] for r in ledger.load(hermes_api.plugin_data_dir(world.root))["retired"]} == {"members"}
+    # the catch-all route's former target; and members2 of the server's own route the first of the two writes made
+    # (while the general profile was still "members") and the second took out again
+    assert {r["profile"] for r in ledger.load(hermes_api.plugin_data_dir(world.root))["retired"]} == {"members",
+                                                                                                      "members2"}
     world.restart()
     manage.set_profiles(BOT, GUILD, by=OP, members="fresh", root=world.root)
     retired = ledger.load(hermes_api.plugin_data_dir(world.root)).get("retired") or []
-    assert {r["profile"] for r in retired} == {"members2"}
+    assert not retired                                             # forgotten: the gateway started after the write
+    assert manage.routed_member_profiles(world.root) == {"members2"}   # the catch-all route, in force, still leads there
 
 
 # ── a server stays let in only while every profile the running gateway routes its members to passes ──────────
@@ -400,6 +404,13 @@ def test_a_former_profile_that_passes_again_no_longer_keeps_the_server_out(world
     assert GUILD not in manage.reconcile(BOT, root=world.root).admitted and ROLE not in _roles(world)
     world.write("members", before)
     report = manage.reconcile(BOT, root=world.root)
+    # The server's member profile is the general one now: its own route is gone and the catch-all route, written
+    # anew, takes its members. The former profile's reason is gone; that route decides until the restart.
+    why = report.pending.get(GUILD, "")
+    assert GUILD not in report.admitted and "routes members to profile 'members'" not in why, why
+    assert "restart the gateway, then finish" in why
+    world.restart()
+    report = manage.finish(BOT, GUILD, by=OP, root=world.root)
     assert GUILD in report.admitted and ROLE in _roles(world), report.pending
 
 
@@ -442,7 +453,7 @@ def test_a_same_profile_rewrite_lets_no_one_in_before_the_restart_and_keeps_memb
     admitted(world)
     _rewrite_routes_to_the_same_profile(world, monkeypatch)
     led = ledger.load(hermes_api.plugin_data_dir(world.root))
-    name = f"ctx_discord_policy:server:{GUILD}:members"
+    name = "ctx_discord_policy:catch-all"                      # the route of the server's members
     assert led["routes"][name]["written_at"] > world.started_at                     # not in force before the restart
     _choose(world, "page", "members2")
     report = manage.reconcile(BOT, root=world.root)
