@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
-from .config import FACT_STATE_DIR, _safe_root
+from .config import FACT_STATE_DIR, _safe_root, kept_state_file
 
 logger = logging.getLogger(__name__)
 
@@ -234,7 +234,9 @@ def resolve_lineage_root(hermes_home: str, session_id: str) -> str:
 
 def prune_state_dir(hermes_home: str, max_age_days: float, *, now: float | None = None) -> int:
     """Delete ``ctx_state`` files (ledgers, digest states, stale temp files) not modified for
-    ``max_age_days``. 0/negative = off. Returns the number of removed files. Never raises."""
+    ``max_age_days``. 0/negative = off. Returns the number of removed files. Never raises. The
+    access-group markers (``config.KEPT_STATE_FILES``) are no session's state and stay: set markers
+    are never written again, so their age says nothing."""
     if not hermes_home or not max_age_days or max_age_days <= 0:
         return 0
     base = Path(hermes_home) / FACT_STATE_DIR
@@ -248,7 +250,7 @@ def prune_state_dir(hermes_home: str, max_age_days: float, *, now: float | None 
         return 0
     for entry in entries:
         name = entry.name
-        if not (name.endswith(".json") or name.startswith((".ledger-", ".digest-"))):
+        if not (name.endswith(".json") or name.startswith((".ledger-", ".digest-"))) or kept_state_file(name):
             continue
         try:
             if entry.is_file() and entry.stat().st_mtime < cutoff:

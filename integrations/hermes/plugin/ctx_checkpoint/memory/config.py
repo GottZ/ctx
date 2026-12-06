@@ -126,6 +126,13 @@ SALIENT_MAX_FACTS = 5
 # cumulative ``fact_hashes`` list in chain head/manifest metadata lives in checkpoint.py.
 FACT_STATE_DIR = "ctx_state"
 FACT_LEDGER_MAX = 500  # keys per root (FIFO)
+# The access-group markers (``access.MARKERS_FILE``): they only rise, and only ``access reset-marker``
+# lowers them (design 02 §3.6). Files of ``ctx_state/`` that belong to no session: the state pruning
+# keeps them and no session's ledger takes their name (compared case-insensitively, as a
+# case-insensitive file system would).
+MARKERS_FILE_NAME = "access-mode.json"
+KEPT_STATE_FILES = frozenset({MARKERS_FILE_NAME})
+
 
 # P5: session digests per segment. Plan thresholds: ≥ 4 exchanges since the last digest,
 # rolling digest after 40 exchanges or 6 h; idle digest after 6 h without a turn.
@@ -834,10 +841,16 @@ def extract_salient_facts(
 # ---------------------------------------------------------------------------
 
 
+def kept_state_file(name: str) -> bool:
+    """Whether *name* (a file name under ``ctx_state/``) is one of :data:`KEPT_STATE_FILES`."""
+    folded = str(name).casefold()
+    return any(folded == kept.casefold() for kept in KEPT_STATE_FILES)
+
+
 def _safe_root(root: str) -> str:
     raw = str(root or "unknown")
     safe = re.sub(r"[^A-Za-z0-9_.-]", "_", raw)[:80]
-    if safe != raw:
+    if safe != raw or kept_state_file(f"{safe}.json"):  # a ledger never takes the markers' name
         safe += "-" + hashlib.sha256(raw.encode("utf-8")).hexdigest()[:8]
     return safe
 

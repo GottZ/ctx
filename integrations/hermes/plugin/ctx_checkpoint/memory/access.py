@@ -40,7 +40,7 @@ from types import MappingProxyType
 from typing import Any, Literal
 from urllib.parse import urlsplit
 
-from .config import derive_profile_name
+from .config import FACT_STATE_DIR, MARKERS_FILE_NAME, derive_profile_name
 
 try:
     import fcntl
@@ -54,8 +54,9 @@ NAMESPACE = "ctx_checkpoint"
 # The hook the core fires before a governed server's turn (gateway/access_prompt.py).
 HOOK_NAME = "access_group_fields"
 
-# The profile's markers (``read_markers``, ``raise_markers``, ``reset_markers``), under the home.
-MARKERS_FILE = "ctx_state/access-mode.json"
+# The profile's markers (``read_markers``, ``raise_markers``, ``reset_markers``), under the home
+# (``ctx_state/access-mode.json``; the state pruning keeps it, ``config.KEPT_STATE_FILES``).
+MARKERS_FILE = f"{FACT_STATE_DIR}/{MARKERS_FILE_NAME}"
 
 # Platforms of a local, interactive session (``ungoverned: local`` admits them; forks only when
 # their parent session was local).
