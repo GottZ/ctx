@@ -17,7 +17,6 @@ from unit.test_manage import BOT, GUILD, OP, ROLE, admitted, roles, world  # noq
 
 from dsp import manage
 
-pytestmark = pytest.mark.red("DP-02")
 
 
 def _routes(world) -> dict:

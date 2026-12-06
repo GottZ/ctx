@@ -18,7 +18,11 @@ Order of one :func:`apply`:
 A member or operators' profile that cannot be prepared (its file unreadable, a value the plugin cannot write
 around, such as ``approvals: off``, or a member profile's working directory that cannot be created) is not
 written: the servers that use it are not let in and no new route leads there, while the run goes on, so the
-default profile's file can always take members out.
+default profile's file can always take members out. Where the run cannot go on (a new or changed route into a
+member profile that fails its check is refused; a member or operators' profile's write fails or does not read
+back), the default profile is written with removals only before the run ends with the error: the plugin's own
+admission entries (:data:`ADMISSION_KEYS`) of every server the run does not let in go, nothing is added, no route
+and no other key changes (:func:`take_out`).
 
 Each file is read, changed in memory, written atomically by Hermes (``atomic_config_replace``) and read back;
 a file that does not read back as written stops the run with an error. Nothing is written when Hermes is
@@ -32,9 +36,10 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import hashlib
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Mapping, Optional
 
 from .. import hermes_api
 from ..store.file import _file_lock
@@ -44,7 +49,7 @@ from . import workspace
 from .desired import (TOOLSETS_OFF_KEY, Desired, FileWish, Server, default_wish, is_own_route, member_wish,
                       members_route_name, owner_wish, route_name, routes, scheme_parts)
 from .liveness import GatewayStart, gateway_start, in_force, retired_targets, routed_profiles, still_routed
-from .reconcile import Change, own_routes, reconcile, verify
+from .reconcile import Change, _lists, _record_path, own_routes, reconcile, verify
 from .restricted import (ProfileCheck, bundled_platform_plugins, check as check_profile, check_with_config,
                          toolsets_off_form_problem, toolsets_to_disable)
 
@@ -161,8 +166,54 @@ def allowlist_roles(doc: Any) -> set[str]:
 
 def owned_roles(led: dict) -> set[str]:
     """The member roles the ledger says the plugin added to the default profile's allowlist."""
-    record = (((led.get("files") or {}).get("default") or {}).get("lists") or {}).get(ROLES_KEY) or {}
+    return owned(led, ROLES_KEY)
+
+
+def owned(led: dict, key: str) -> set[str]:
+    """The entries of list ``key`` the ledger says the plugin added to the default profile's file."""
+    record = (((led.get("files") or {}).get("default") or {}).get("lists") or {}).get(key) or {}
     return set(record.get("added") or ())
+
+
+# The default profile's list keys whose entries the plugin writes only for a server whose members it lets in
+# (``desired.default_wish``): taking such an entry out never lets anyone in.
+FREE_KEY = "discord.free_response_channels"
+SHARED_KEY = "discord.shared_session_channels"
+ADMISSION_KEYS = (ROLES_KEY, FREE_KEY, SHARED_KEY, "discord.mention_patterns")
+
+
+def take_out(doc: Any, entry: dict, remove: Mapping[str, Any]) -> list[Change]:
+    """Take ``remove``'s entries out of the default profile's admission lists (:data:`ADMISSION_KEYS`) in ``doc``,
+    only where the default profile's ledger ``entry`` says the plugin added them (changed in place, as
+    ``reconcile`` changes it); nothing is added, no other key and no route changes. An entry the plugin owns that
+    the file no longer holds is not written back."""
+    records = entry.setdefault("lists", {})
+    keys = [key for key in ADMISSION_KEYS if key in records and remove.get(key)]
+    if not keys:
+        return []
+    part = {"lists": {key: records[key] for key in keys}}
+    wish = FileWish("default")
+    for key in keys:
+        ours = set(records[key].get("added") or ())
+        wish.lists[key] = (ours - set(remove[key])) & _held(doc, records[key], key)
+    changes: list[Change] = []
+    _lists(doc, part, wish, changes)
+    for key in keys:
+        if key in part["lists"]:
+            records[key] = part["lists"][key]
+        else:
+            records.pop(key, None)
+    return changes
+
+
+def _held(doc: Any, record: dict, key: str) -> set[str]:
+    """The entries of list ``key`` in ``doc`` where the plugin manages it (as ``reconcile`` finds the place)."""
+    try:
+        path = _record_path(record, doc, key)
+    except docpath.Conflict:
+        path = tuple(record.get("path") or ())     # set in two places by hand: where the plugin put it
+    exists, raw = docpath.get(doc, path) if path else (False, None)
+    return set(docpath.read_list(raw if exists else None)[0])
 
 
 def _outside_roles(default_doc: Any, led: dict, env: dict[str, str]) -> dict[str, str]:
@@ -231,24 +282,43 @@ class DefaultWrite:
 
 
 def write_default(root: Optional[Path], edit: Callable[[Any], list[Change]], *, attempts: int = 3) -> DefaultWrite:
-    """The one writer of the default profile's ``config.yaml`` outside a full :func:`apply` (DP-05; later the
-    native migration's steps): read the file fresh, let ``edit`` change the document in place (it returns its
-    changes; none = nothing to write), and compare the file's signature immediately before Hermes'
-    ``atomic_config_replace``; when someone else wrote it since the read (``hermes config set``, the dashboard,
-    Hermes' own writers), read again and let ``edit`` decide anew, at most ``attempts`` reads, so their change is
-    never written back over. The caller holds :func:`configuration_lock` (other writers of the plugin wait on it;
-    Hermes' writers do not, hence the comparison).
+    """The one writer of the default profile's ``config.yaml`` outside a full :func:`apply` (the withdrawal of
+    ``dsp.managed.withdraw``, the removals a refused or failed run still writes; later the native migration's
+    steps): read the file fresh, let ``edit`` change the document in place (it returns its changes; none = nothing
+    to write), and compare the file's signature (a hash of its bytes) immediately before Hermes'
+    ``atomic_config_replace`` with the one taken before the read; when someone else wrote it since (``hermes config
+    set``, the dashboard, Hermes' own writers), read again and let ``edit`` decide anew, at most ``attempts`` reads,
+    so their change is never written back over. ``edit`` is called once per read and must start from the document
+    it is given each time. The caller holds :func:`configuration_lock` (other writers of the plugin wait on it;
+    Hermes' writers do not, hence the comparison). The written file is read back.
 
-    Stub until wave DP-05: one read, ``edit``, one write, no signature comparison; nothing calls it yet. In a
-    package-managed Hermes nothing is written either way (``hermes_api.write_config_raw`` raises
-    ``ConfigNotWritable``)."""
+    Raises :class:`Refused` when the file changed during each of the ``attempts`` reads (nothing written) or does
+    not read back as written; ``hermes_api.ConfigNotWritable`` in a package-managed Hermes (nothing written). What
+    is left open: a write by someone else between the last comparison and the replace itself."""
     base = Path(root) if root is not None else hermes_api.default_root()
-    doc = hermes_api.read_config_raw(base)
-    changes = edit(doc)
-    if not changes:
-        return DefaultWrite(attempts=1)
-    hermes_api.write_config_raw(base, doc)
-    return DefaultWrite(changes=list(changes), written=True, attempts=1)
+    for attempt in range(1, max(1, attempts) + 1):
+        before = _signature(base)
+        doc = hermes_api.read_config_raw(base)
+        changes = edit(doc)
+        if not changes:
+            return DefaultWrite(attempts=attempt)
+        if _signature(base) != before:
+            continue                     # written by someone else since the read: read again, decide anew
+        hermes_api.write_config_raw(base, doc)
+        if hermes_api.to_plain(hermes_api.read_config_raw(base)) != hermes_api.to_plain(doc):
+            raise Refused(["default: config.yaml does not read back as written (changed by someone else at the "
+                           "same moment?); run the action again"])
+        return DefaultWrite(changes=list(changes), written=True, attempts=attempt)
+    raise Refused([f"default: config.yaml changed while the plugin was writing it, {attempts} times in a row; "
+                   "nothing written. Run the action again once the other writer is done"])
+
+
+def _signature(root: Path) -> Optional[str]:
+    """A hash of the default profile's ``config.yaml`` as it is now; None when it is missing or unreadable."""
+    try:
+        return hashlib.sha256(hermes_api.config_path(root).read_bytes()).hexdigest()
+    except OSError:
+        return None
 
 
 def apply(desired: Desired, *, root: Optional[Path] = None, dry_run: bool = False,
@@ -380,6 +450,7 @@ def apply(desired: Desired, *, root: Optional[Path] = None, dry_run: bool = Fals
         current_routes = {e.get("name"): e for e in own_routes(default_doc)}
         wanted_routes = {e["name"]: e for e in routes(desired)}
         admitted: set[str] = set()
+        depends: dict[str, set[str]] = {}    # server -> the profiles its admission was decided on
         for server in desired.servers:
             if not server.wants_admission:
                 if server.state == "pending":
@@ -407,6 +478,7 @@ def apply(desired: Desired, *, root: Optional[Path] = None, dry_run: bool = Fals
             # whose route's start time then decides again, as for a new route.
             running = routed_profiles(led, start, routes={members_route_name(server.guild_id), route_name("catch-all")},
                                       follows_config=desired.caps.routes_follow_config, now=now)
+            depends[server.guild_id] = {server.member_profile, server.owner_profile, *running} | ({general} - {None})
             for former in sorted(running - {server.member_profile, general}):
                 former_check = check_of(former)
                 if not former_check.ok:
@@ -472,6 +544,10 @@ def apply(desired: Desired, *, root: Optional[Path] = None, dry_run: bool = Fals
                 refusals.append(f"route {entry['name']} would send members to profile {target!r}: "
                                 + "; ".join(result.problems))
         if refusals:
+            if not dry_run:
+                # Taking members out always works: the removals of the default profile's admission entries are
+                # written before the run is refused (nothing else is: no member profile, no route).
+                refusals += _removals_only(root, data_dir, led, led, default, admitted)
             raise Refused(refusals)
         try:
             changes = reconcile(default_doc, ledger_mod.file_entry(work, "default"), default)
@@ -511,24 +587,40 @@ def apply(desired: Desired, *, root: Optional[Path] = None, dry_run: bool = Fals
 
         # 5. write in order (member profiles, operator profiles, default), read each back
         replaced: set[str] = set()
+        writing = ""
         try:
             for profile, doc, wish, changes in planned:
                 home = hermes_api.profile_home(profile, root)
                 if not any(c.key != "workspace" for c in changes):
                     continue
+                writing = profile
                 hermes_api.write_config_raw(home, doc)
                 replaced.add(profile)
                 problems = verify(hermes_api.read_config_raw(home), wish)
                 if problems:
                     raise Refused([f"{profile}: config.yaml does not read back as written: {'; '.join(problems)}"])
                 report.written.append(profile)
-        except Exception:
+        except Exception as failure:
             if "default" not in replaced:
                 # Admission lives in the default profile's file only, and that file is as it was (one atomic
                 # replace): so is which servers' members it lets in.
                 intent["let_in"] = sorted(ledger_mod.let_in(led))
                 with contextlib.suppress(Exception):
                     ledger_mod.save(data_dir, intent)
+            if writing in ("", "default"):
+                raise
+            # A member or operators' profile was not written as planned: the planned default file is not written
+            # (it may let in members of servers that use that profile), its removals are, without the servers that
+            # depend on that profile: taking members out always works.
+            kept = {g for g in admitted if writing not in depends.get(g, set())}
+            try:
+                notes = _removals_only(root, data_dir, intent, led, default_wish(desired, kept), kept)
+            except Exception as again:  # noqa: BLE001 -- both failures reach the operator
+                notes = [f"default: the removals could not be written either ({_problem_text(again)})"]
+            if notes and isinstance(failure, Refused):
+                raise Refused(failure.problems + notes) from failure
+            if notes and isinstance(failure, hermes_api.ConfigNotWritable):
+                raise hermes_api.ConfigNotWritable("; ".join([str(failure)] + notes)) from failure
             raise
         stamp = now()
         # The routes stand in the file as this run wants them: a former target without a time gets this write's (a
@@ -546,6 +638,41 @@ def apply(desired: Desired, *, root: Optional[Path] = None, dry_run: bool = Fals
         ledger_mod.save(data_dir, work)
         report.let_in = sorted(admitted)
     return report
+
+
+def _removals_only(root: Path, data_dir: Path, saved: dict, led: dict, wish: FileWish,
+                   admitted: set[str]) -> list[str]:
+    """Write the default profile with only the removals ``wish`` asks for in its admission lists
+    (:func:`take_out` of every entry the plugin owns there that ``wish`` no longer names), from a fresh read
+    (:func:`write_default`); then save the ledger ``saved`` (what is on disk now: ``led`` or the run's intent) with
+    the default profile's record as ``led`` (the ledger before the run: that file is as it was) has it after the
+    removals, and only the servers in ``admitted`` as let in. Returns what to tell the operator."""
+    remove = {key: owned(led, key) - set(wish.lists.get(key) or ()) for key in ADMISSION_KEYS}
+    base = ledger_mod.file_entry(ledger_mod.clone(led), "default")
+    result: dict[str, dict] = {}
+
+    def edit(doc: Any) -> list[Change]:
+        entry = copy.deepcopy(base)
+        changes = take_out(doc, entry, remove)
+        result["entry"] = entry
+        return changes
+
+    done = write_default(root, edit)
+    final = ledger_mod.clone(saved)
+    final.setdefault("files", {})["default"] = result.get("entry", base)
+    final["let_in"] = sorted(ledger_mod.let_in(led) & admitted)
+    final["admitted"] = sorted(set(led.get("admitted") or ()) & admitted)
+    ledger_mod.prune(final)
+    if final != saved:
+        ledger_mod.save(data_dir, final)
+    if not done.written:
+        return []
+    return ["default: written with removals only, so members of the servers this run does not let in are out of "
+            "Hermes' allowlist all the same: " + "; ".join(c.line() for c in done.changes)]
+
+
+def _problem_text(exc: BaseException) -> str:
+    return "; ".join(exc.problems) if isinstance(exc, Refused) else str(exc)
 
 
 @dataclass
