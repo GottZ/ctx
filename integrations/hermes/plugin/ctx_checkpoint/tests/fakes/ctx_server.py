@@ -113,7 +113,7 @@ class FakeCtx:
         self.leak_on_get = False  # get answers blocks outside the request's read set (E6 is the client's too)
         self.latency: dict[str, float] = {}  # route key ("/api/whoami", "manage:get", ...) -> seconds
         self.throttle: dict[str, int] = {}  # route key -> number of 429 answers still to give
-        self.rate_limit_write = 97
+        self.rate_limit_write = 100  # ctx's default (query.rate_limit_write)
         self.max_keys = 50
         self._server: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None

@@ -224,10 +224,12 @@ def _proof_cause(exc: CtxApiError) -> str:
 
 
 def _write_limit(info: Any) -> int | None:
-    """``whoami.rate_limit_write`` (writes per 60 s for this key, ctx with per-request narrowing):
-    a positive int, else None (an older server reports none)."""
+    """``whoami.rate_limit_write`` (writes per 60 s for this key, ctx with per-request narrowing) as
+    reported: any int, ``0`` or less included (ctx: unlimited, which lifts a limit reported before);
+    None when the answer has no int there (an older server reports none). What counts as a limit is
+    judged in one place, ``checkpoint.window_writes`` and ``EntryState.report_write_limit``."""
     value = info.get("rate_limit_write") if isinstance(info, Mapping) else None
-    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else None
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
 
 
 class _PacedFactStore:
