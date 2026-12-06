@@ -11,10 +11,7 @@ repository, point 1, and DP-26).
 
 from __future__ import annotations
 
-import pytest
 from docs.test_docs import ROOT, _readme_section
-
-pytestmark = pytest.mark.red("DP-01")
 
 
 def test_the_readme_does_not_say_hermes_ignores_every_route_without_multiplex_profiles():

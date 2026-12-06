@@ -38,7 +38,8 @@ KEYS: dict[str, dict[str, Any]] = {
     "guild_prompt_max_chars": {"label": "Guidance limit", "kind": "int", "min": 0, "max": HARD_PROMPT_LIMIT,
                                "help": f"Upper bound for each server's guidance (hard ceiling {HARD_PROMPT_LIMIT})."},
     "notify_operators": {"label": "Direct-message operators", "kind": "bool",
-                         "help": "About activation requests and guidance changes (with the difference)."},
+                         "help": "About activation requests, guidance changes (with the difference) and servers "
+                                 "whose members the bot took out by itself (the setting below)."},
     "withdraw_on_lost_second_line": {
         "label": "Take members out when their member profile loses the plugin", "kind": "bool",
         "help": "On: when a member profile loses its config.yaml or the plugin's copy (not installed or not enabled "

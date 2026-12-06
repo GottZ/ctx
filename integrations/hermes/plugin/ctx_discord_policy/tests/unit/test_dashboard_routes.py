@@ -155,7 +155,7 @@ def test_the_page_reads_no_private_hermes_module():
 
 def test_meta_names_version_api_and_the_rpc_methods(web):
     body = web.call("GET", "/meta").body
-    assert body["plugin_version"] == "4.1.2" and body["api"] == 2 and body["mode"] == "snapshot"
+    assert body["plugin_version"] == "4.2.0" and body["api"] == 2 and body["mode"] == "snapshot"
     assert body["features"]["rpc_methods"] == ["directory.guilds", "directory.guild", "members.search",
                                                "users.resolve"]
     assert body["act"] == {"discord": "/policy", "cli": "hermes ctx-discord-policy"}
