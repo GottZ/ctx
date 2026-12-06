@@ -257,11 +257,12 @@ def evaluate(raw_narrowed: Mapping[str, Any], raw_unnarrowed: Mapping[str, Any] 
     """E2 to E5 and E7 over raw answers, pure, without network (design 02 §3.3).
 
     E5 (every binding): the narrowed answer reports exactly the narrowing sent. E2: the tenant, when
-    expected, in every answer; restricted (``strict``) also ``admin: false``, ``role: member`` and
-    ``scope_narrowing: required`` in the unnarrowed answer (a narrowed answer always reports member and
-    no admin). E3: the group's write scope is the key's home; restricted also the key's write set
-    exactly ``{write}``, its unnarrowed read set exactly ``read ∪ {write}`` and ``confirm_writes``
-    off; unrestricted the read set within the key's. E4: the label, when expected, and always for
+    expected, in every answer; restricted (``strict``) also ``admin: false`` and ``role: member`` in the
+    unnarrowed answer (a narrowed answer always reports member and no admin) and ``scope_narrowing:
+    required`` in both (each answer comes from its own slot of the proof store). E3: the group's write
+    scope is the key's home; restricted also the key's write set exactly ``{write}``, its unnarrowed
+    read set exactly ``read ∪ {write}`` and ``confirm_writes`` off; unrestricted the read set within
+    the key's. E4: the label, when expected, and always for
     restricted groups. E7 (restricted): no foreign ctx key in the ``.env`` while the platform's
     toolsets read files or run commands. Restricted groups need an unnarrowed answer that reports no
     narrowing (and is of the same key, when both answers name it); without one E2 to E4 fail. A
@@ -318,8 +319,11 @@ def evaluate(raw_narrowed: Mapping[str, Any], raw_unnarrowed: Mapping[str, Any] 
             fail("E2", "admin false")
         if key_answer.get("role") != "member":
             fail("E2", "role member")
-        if key_answer.get("scope_narrowing") != "required":
-            fail("E2", "scope_narrowing required")
+    # Both answers report the key's scope_narrowing, and each comes from its own slot of the proof store
+    # (one can be remembered from before the key changed): a restricted proof needs both to say it.
+    judged = [answer for answer in (narrowed, key_answer) if answer is not None]
+    if expect.strict and any(answer.get("scope_narrowing") != "required" for answer in judged):
+        fail("E2", "scope_narrowing required")
 
     # E3: the write scope is the key's home; restricted: the key's sets exactly the group's.
     if write is None:
