@@ -213,6 +213,10 @@ class _GroupBinding:
     refused: dict[str, str] = field(default_factory=dict)
     refused_rules: dict[str, str] = field(default_factory=dict)  # "<kind> client <rule>" -> expected value
     retry_at: dict[str, float] = field(default_factory=dict)
+    # The write limit its write client's proof read (``whoami.rate_limit_write``; None: none reported)
+    # and when the server gave that answer (time.monotonic()).
+    rate_limit_write: int | None = None
+    rate_limit_seen_at: float | None = None
 
     def clients(self) -> tuple[CtxClient, ...]:
         return tuple(c for c in (self.read_client, self.write_client, self.store_client) if c is not None)
@@ -223,7 +227,10 @@ class _Lease:
     """One snapshot of the binding, taken under the binding lock by the gate (:meth:`_lease`): a call
     selects its group, clients and access context from it alone, never from what a
     re-initialization put in place meanwhile, and a group's clients refuse to send once it is stale.
-    ``generation`` counts the ``initialize`` calls; ``decided``: an access decision was taken."""
+    ``generation`` counts the ``initialize`` calls; ``decided``: an access decision was taken;
+    ``key_digest``: the SHA-256 of the bound key (``""`` without one), which names the server entry;
+    ``rate_limit_write``/``rate_limit_seen_at``: the write limit the profile connection's ``whoami``
+    reported and when (a group's is on the group, read by its write client's proof)."""
 
     generation: int
     group: _GroupBinding | None
@@ -234,6 +241,9 @@ class _Lease:
     home_scope: str
     bound_turn: tuple[str, ...] | None
     decided: bool
+    key_digest: str = ""
+    rate_limit_write: int | None = None
+    rate_limit_seen_at: float | None = None
 
 
 def _plain(value: Any) -> Any:
@@ -402,8 +412,9 @@ class CtxMemoryProvider(MemoryProvider):
         self._access_lock = threading.RLock()
         self._binding_lock = threading.RLock()
         # The write limit per 60 s the ctx server reports for the writing key (whoami
-        # ``rate_limit_write``); the chain writer follows it (P-G).
+        # ``rate_limit_write``) and when it answered (time.monotonic()); the chain writer follows it (P-G).
         self._rate_limit_write: int | None = None
+        self._rate_limit_seen_at: float | None = None
         self._last_chain_receipt = None
         # Why the latest chain write failed (None after a success or when no chain ran); the
         # umbrella records it with the outcome of each checkpoint.
@@ -537,6 +548,7 @@ class CtxMemoryProvider(MemoryProvider):
             self._home_scope = ""
             self._whoami_label = ""
             self._rate_limit_write = None
+            self._rate_limit_seen_at = None
 
     def _connect(self) -> None:
         """Bind credentials and the client; sets ``_active``/``_client``. Default: REST. The access
@@ -573,6 +585,7 @@ class CtxMemoryProvider(MemoryProvider):
             self._home_scope = str(info.get("home_scope") or "")
             self._whoami_label = str(info.get("label") or "")
             self._rate_limit_write = _write_limit(info)
+            self._rate_limit_seen_at = time.monotonic()
             logger.info(
                 "CTX memory provider connected (scope=%s, label=%s, profile=%s)",
                 self._home_scope or "?",
@@ -792,12 +805,22 @@ class CtxMemoryProvider(MemoryProvider):
             access = (str(group.context.platform), str(group.context.scope_id), str(group.context.group), writer)
         return (self._hermes_home, self._base_url, key_digest, self._whoami_label, *access)
 
+    def _key_digest(self) -> str:
+        """The SHA-256 of the bound key, ``""`` without one (compared, never logged)."""
+        return hashlib.sha256(self._api_key.encode("utf-8")).hexdigest() if self._api_key else ""
+
     def _entry_key(self) -> tuple[str, ...]:
         """The server entry the checkpoint writes to (``checkpoint.entry_state``, GottZ/ctx#299): on
         REST the base URL and the key's digest — ctx counts writes per key, so every binding of the
-        process to that key shares one window (the umbrella keys an MCP entry by profile and name)."""
-        key_digest = hashlib.sha256(self._api_key.encode("utf-8")).hexdigest() if self._api_key else ""
-        return ("rest", self._base_url, key_digest)
+        process to that key shares one window (the umbrella keys an MCP entry by profile and name).
+        The binding now; a call takes its snapshot's (:meth:`_entry_key_of`)."""
+        return self._entry_key_of(None)
+
+    def _entry_key_of(self, lease: _Lease | None) -> tuple[str, ...]:
+        """:meth:`_entry_key` of the binding ``lease`` was taken from (None: the binding now)."""
+        if lease is None:
+            return ("rest", self._base_url, self._key_digest())
+        return ("rest", lease.base_url, lease.key_digest)
 
     # -- Access groups (design 02 §4.2 to §4.6) ---------------------------------------------
 
@@ -1056,7 +1079,7 @@ class CtxMemoryProvider(MemoryProvider):
             if own is not None:  # the client's own proof (``_client_proven``) is part of this one
                 group.proven.add(own[0])
                 if own[0] == "write":
-                    self._rate_limit_write = _write_limit(own[1])
+                    self._note_write_limit(group, own[1])
             group.proven.add("group")
             self._client = group.read_client
             self._home_scope = group.write
@@ -1199,8 +1222,15 @@ class CtxMemoryProvider(MemoryProvider):
                     return False  # turned off or re-initialized while the whoami was on its way
                 group.proven.add(kind)
                 if kind == "write":
-                    self._rate_limit_write = _write_limit(raw)
+                    self._note_write_limit(group, raw)
             return True
+
+    def _note_write_limit(self, group: _GroupBinding, raw: Mapping[str, Any]) -> None:
+        """The write limit the write client's proof read, and when ctx gave that answer (a remembered
+        answer keeps its own time), on the group (under the binding lock)."""
+        seen_at = _narrowing.answered_at(raw)
+        group.rate_limit_write = self._rate_limit_write = _write_limit(raw)
+        group.rate_limit_seen_at = self._rate_limit_seen_at = time.monotonic() if seen_at is None else seen_at
 
     @staticmethod
     def _client_expect(kind: str, client: Any, group: _GroupBinding) -> Any:
@@ -1242,6 +1272,9 @@ class CtxMemoryProvider(MemoryProvider):
                 home_scope=self._home_scope,
                 bound_turn=self._bound_turn,
                 decided=self._decision is not None,
+                key_digest=self._key_digest(),
+                rate_limit_write=self._rate_limit_write,
+                rate_limit_seen_at=self._rate_limit_seen_at,
             )
 
     def _lease(self) -> _Lease | None:
@@ -1556,7 +1589,7 @@ class CtxMemoryProvider(MemoryProvider):
         client = lease.client
         if not lease.active or not self._config.get("auto_recall", True) or not client:
             return ""
-        entry = self._recall_entry()
+        entry = self._recall_entry(lease)
         q = (query or "").strip()
         if not q:
             return ""
@@ -1618,7 +1651,7 @@ class CtxMemoryProvider(MemoryProvider):
         if not self._recall_allowed(lease):
             return
         client = lease.client
-        entry = self._recall_entry()
+        entry = self._recall_entry(lease)
 
         def _warm() -> None:
             try:
@@ -1705,10 +1738,10 @@ class CtxMemoryProvider(MemoryProvider):
             return 0
         return int(self._config.get("prefetch_session_digest_results") or 0)
 
-    def _recall_entry(self) -> _cp.EntryState | None:
-        """The current binding's server entry for the recall's second query, taken with its client;
-        None while that query is off (no lookup of the entry then)."""
-        return _cp.entry_state(self._entry_key()) if self._session_digest_recall_results() > 0 else None
+    def _recall_entry(self, lease: _Lease | None) -> _cp.EntryState | None:
+        """The server entry of the binding ``lease`` was taken from, for the recall's second query,
+        taken with its client; None while that query is off (no lookup of the entry then)."""
+        return _cp.entry_state(self._entry_key_of(lease)) if self._session_digest_recall_results() > 0 else None
 
     def _session_digest_sources(
         self,
@@ -2189,7 +2222,7 @@ class CtxMemoryProvider(MemoryProvider):
         # #299: the chain and the required facts after it write against the process-wide state of
         # this server entry (its error answers in a row, its booked writes of the window).
         chain = self._chain(client, lease)
-        entry = chain.entry = _cp.entry_state(self._entry_key())
+        entry = chain.entry = _cp.entry_state(self._entry_key_of(lease))
 
         # P4: select facts BEFORE the chain write so their dedupe keys ride in the head/
         # manifest metadata (``fact_hashes``); keys already stored for this root are skipped.
@@ -2343,19 +2376,24 @@ class CtxMemoryProvider(MemoryProvider):
         return f"{chain_text}\n\n{facts_text}" if facts_text else chain_text
 
     def _chain(self, client: Any = _CURRENT, lease: Any = _CURRENT) -> ChainWriter:
-        """The chain writer of ``client`` (default: the current write client, :meth:`_writer_client`),
-        with the tags and the ``ctx_plugin.access`` provenance of the access group of ``lease`` (the
-        call's snapshot; default: the binding now)."""
+        """The chain writer of ``client`` (default: the write client, :meth:`_writer_client`) for the
+        binding of ``lease`` (the call's snapshot; default: the binding now): the tags and the
+        ``ctx_plugin.access`` provenance of its access group and the write limit its key reported. The
+        writer is the call's own; the one kept for the next call is reused only for the same client and
+        replaced only while ``lease`` is the current binding."""
+        if lease is _CURRENT:
+            lease = self._snapshot()
         if client is _CURRENT:
-            client = self._writer_client()
-        context = self._access_context() if lease is _CURRENT else (lease.context if lease is not None else None)
-        if self._chain_writer is None or self._chain_writer.client is not client:
+            client = self._writer_client(lease)
+        context = lease.context if lease is not None else None
+        writer = self._chain_writer
+        if writer is None or writer.client is not client:
             write_tags = self._write_tags
 
             def _tags(base: list[str]) -> list[str]:
                 return write_tags(list(base), "checkpoint", context)
 
-            self._chain_writer = ChainWriter(
+            writer = ChainWriter(
                 client=client,
                 category=self._checkpoint_category(),
                 sensitivity=str(self._config.get("checkpoint_sensitivity") or "personal"),
@@ -2369,9 +2407,23 @@ class CtxMemoryProvider(MemoryProvider):
                 access=self._access_metadata(context),
                 **self._chain_writer_seams(),
             )
-        # The write limit the writing key's whoami reported (P-G follows it; None: not reported).
-        self._chain_writer.rate_limit_write = self._rate_limit_write
-        return self._chain_writer
+            with self._binding_lock:
+                if lease is None or self._lease_current(lease):
+                    self._chain_writer = writer
+        # The write limit the writing key's whoami reported for this binding, and when (P-G follows it;
+        # None: not reported).
+        writer.rate_limit_seen_at, writer.rate_limit_write = self._write_limit_of(lease)
+        return writer
+
+    @staticmethod
+    def _write_limit_of(lease: _Lease | None) -> tuple[float | None, int | None]:
+        """(when ctx gave it, the write limit) of the binding ``lease`` was taken from: its group's
+        (read by the write client's proof) or the profile connection's."""
+        if lease is None:
+            return None, None
+        if lease.group is not None:
+            return lease.group.rate_limit_seen_at, lease.group.rate_limit_write
+        return lease.rate_limit_seen_at, lease.rate_limit_write
 
     def _checkpoint_notice(self, message: str) -> None:
         """A notice of the chain writer while it runs (a paced chain: the compaction waits for
@@ -2776,7 +2828,7 @@ class CtxMemoryProvider(MemoryProvider):
         client = self._writer_client(lease)
         group = lease.group if lease is not None else None
         context = lease.context if lease is not None else None
-        entry = _cp.entry_state(self._entry_key())
+        entry = _cp.entry_state(self._entry_key_of(lease))
         logger.info(
             "CTX %s digest scheduled (profile=%s, trigger=%s, root=%s, seg=%d, exchanges=%d)",
             hook,

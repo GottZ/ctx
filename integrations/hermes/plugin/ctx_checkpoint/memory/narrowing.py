@@ -126,10 +126,29 @@ class _Proof:
     answer: Mapping[str, Any] | None = None
     failure: tuple[str, int | None, str] | None = None
     budget: float | None = None
+    answered_at: float = 0.0  # time.monotonic() when the server gave the answer
 
     def serves(self, now: float, left: float) -> bool:
         """Whether this proof answers a caller with ``left`` seconds of budget at ``now``."""
         return self.expires > now and (self.budget is None or left <= self.budget)
+
+
+class _Answer(dict):
+    """A raw ``whoami`` answer as :func:`whoami_raw` returns it: a plain mapping, which also knows when
+    the server gave it (``answered_at``, ``time.monotonic()``) — a remembered answer keeps the time of
+    its request (:func:`answered_at`)."""
+
+    __slots__ = ("answered_at",)
+
+    def __init__(self, answer: Mapping[str, Any], at: float) -> None:
+        super().__init__(answer)
+        self.answered_at = at
+
+
+def answered_at(answer: Any) -> float | None:
+    """When the server gave a raw answer of :func:`whoami_raw` (``time.monotonic()``); None for any
+    other mapping."""
+    return answer.answered_at if isinstance(answer, _Answer) else None
 
 
 _PROOFS: dict[tuple[str, str, str], _Proof] = {}
@@ -186,7 +205,7 @@ def whoami_raw(client: CtxClient, *, narrowed: bool, budget_s: float) -> Mapping
             if proof.failure is not None:
                 message, status, code = proof.failure
                 raise CtxApiError(message, status=status, code=code)
-            return copy.deepcopy(dict(proof.answer or {}))
+            return _Answer(copy.deepcopy(dict(proof.answer or {})), proof.answered_at)
         left = deadline - time.monotonic()
         if left <= 0 or not asking.wait(left):
             raise CtxApiError("connection error: timed out")  # this caller's budget, not the server's answer
@@ -215,8 +234,9 @@ def whoami_raw(client: CtxClient, *, narrowed: bool, budget_s: float) -> Mapping
             elif not exc.code:
                 _remember(slot, _Proof(expires=expires, failure=failure, budget=budget))
             raise
-        _remember(slot, _Proof(expires=time.monotonic() + PROOF_TTL_OK_S, answer=copy.deepcopy(dict(answer))))
-        return copy.deepcopy(dict(answer))
+        at = time.monotonic()
+        _remember(slot, _Proof(expires=at + PROOF_TTL_OK_S, answer=copy.deepcopy(dict(answer)), answered_at=at))
+        return _Answer(copy.deepcopy(dict(answer)), at)
     finally:
         with _PROOFS_LOCK:
             _ASKING.pop(slot, None)
@@ -391,6 +411,7 @@ __all__ = [
     "Expect",
     "Narrowing",
     "VerifyResult",
+    "answered_at",
     "evaluate",
     "expected_label",
     "key_digest",

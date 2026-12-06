@@ -1013,17 +1013,26 @@ class EntryState:
         self._recall_extra_off_until = 0.0
         # The write limit the server last reported for the entry's key (whoami.rate_limit_write,
         # :meth:`report_write_limit`): ctx counts writes per key, so every window planned on the entry
-        # stays below it, also one a writer planned without knowing it. None: none reported.
+        # stays below it, also one a writer planned without knowing it. None: none reported. With it,
+        # when the server gave that answer (time.monotonic()).
         self._write_limit: int | None = None
+        self._write_limit_at = float("-inf")
 
-    def report_write_limit(self, rate_limit_write: Any) -> None:
-        """The write limit the server reported for the key; the latest report holds (a tenant's
-        limit can go up as well as down, and 0 or less is none). A value that is not an int (None: the
-        writer knows none) is no report and changes nothing."""
+    def report_write_limit(self, rate_limit_write: Any, seen_at: float | None = None) -> None:
+        """The write limit the server reported for the key in an answer given at ``seen_at``
+        (``time.monotonic()``; None: now). The latest answer holds, whichever writer reports it (a
+        tenant's limit can go up as well as down, and 0 or less is none): a report of an answer older
+        than the one the entry holds changes nothing, so a writer that keeps the limit of its own
+        older answer never lifts the plan above a lower limit another writer saw since. A value that
+        is not an int (None: the writer knows none) is no report and changes nothing."""
         if isinstance(rate_limit_write, bool) or not isinstance(rate_limit_write, int):
             return
+        at = time.monotonic() if seen_at is None else float(seen_at)
         with self._cond:
+            if at < self._write_limit_at:
+                return
             self._write_limit = rate_limit_write
+            self._write_limit_at = at
 
     def capped(self, window_writes: int) -> int:
         """``window_writes`` below the write limit last reported for the key (unchanged without one)."""
@@ -1681,6 +1690,9 @@ class ChainWriter:
     # the binding sets it, ``window_writes`` follows it; each run reports it to ``entry``, whose
     # other writers then plan below it too). None: the window of a server without it.
     rate_limit_write: int | None = None
+    # When the server gave the answer that reported it (time.monotonic(); None: now): the entry
+    # takes no report of an answer older than the one it holds (EntryState.report_write_limit).
+    rate_limit_seen_at: float | None = None
     _tool_evidence_warned: bool = field(default=False, init=False)
 
     def _notify(self, message: str) -> None:
@@ -2200,10 +2212,11 @@ class ChainWriter:
         entry that started before, so the plan holds the windows all of those need together. The
         caller ends the run with :meth:`_ChainRun.close` (``write`` does for its own run).
 
-        The writer's ``rate_limit_write`` is reported to the entry, and the run plans below the limit
-        last reported for the key, whichever writer of the key reported it."""
+        The writer's ``rate_limit_write`` is reported to the entry with the time of its answer
+        (``rate_limit_seen_at``), and the run plans below the limit of the latest answer the key's
+        writers reported."""
         entry = self.entry if self.entry is not None else EntryState()
-        entry.report_write_limit(self.rate_limit_write)
+        entry.report_write_limit(self.rate_limit_write, self.rate_limit_seen_at)
         window_writes = entry.capped(self._window_writes())
         # budget_s in the run is the effective one (messages name what the chain really had).
         run = _ChainRun(

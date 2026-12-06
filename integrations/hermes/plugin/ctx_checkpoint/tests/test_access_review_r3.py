@@ -588,6 +588,115 @@ def test_a_warm_up_queued_under_one_binding_never_queries_through_the_next(world
     assert provider._prefetch_cache is None
 
 
+_cp = ah.plugin_module(pc._PKG, "memory.checkpoint")
+
+
+def _writer_barrier(monkeypatch):
+    """Chain writers whose write limit, set by the provider after it built (and published) one, stops
+    the first such set on thread ``race-t1``. Returns (arrived, go)."""
+    import threading
+
+    arrived, go = threading.Event(), threading.Event()
+
+    class _StoppingWriter(_cp.ChainWriter):
+        @property
+        def rate_limit_write(self):
+            return self.__dict__.get("_limit")
+
+        @rate_limit_write.setter
+        def rate_limit_write(self, value):
+            again = "_limit" in self.__dict__  # the dataclass __init__ sets it first
+            self.__dict__["_limit"] = value
+            if again and threading.current_thread().name == "race-t1" and not arrived.is_set():
+                arrived.set()
+                assert go.wait(WAIT_S)
+
+    monkeypatch.setattr(_prov, "ChainWriter", _StoppingWriter)
+    return arrived, go
+
+
+def _mods_blocks_with(fake, text: str) -> list[str]:
+    return [b["title"] for b in fake.blocks.values() if b["scope"] == A_MODS and text in str(b["content"])]
+
+
+def test_a_checkpoint_writes_only_through_the_chain_writer_it_built_for_its_binding(world, monkeypatch):
+    """The ops checkpoint builds its writer and stops before it returns it; the instance is built again
+    for group mods, whose checkpoint puts the mods writer in place. The ops transcript must not go
+    through the mods writer into the mods scope."""
+    fake, host, home = world
+    _add_mods(fake, host)
+    monkeypatch.setattr(pc._PKG, "_host_compaction_wait_s", lambda: None, raising=False)
+    provider = _ops(home)
+    arrived, go = _writer_barrier(monkeypatch)
+    t1, box = _run(lambda: provider.on_pre_compress(pc._messages(tag="o"), require_checkpoint=False))
+    assert arrived.wait(WAIT_S)
+    _reinit_mods(provider, home)
+    assert provider.on_pre_compress(pc._messages(tag="m"), require_checkpoint=True), "mods checkpoints"
+    mods_writer = provider._chain_writer
+    go.set()
+    _joined(t1, box)
+    pc._settle(provider)
+    assert _mods_blocks_with(fake, "o line") == [], "the ops transcript went into the mods scope"
+    assert provider._chain_writer is mods_writer, "a stale call never puts its writer in place"
+
+
+def _checkpoint(provider, tag):
+    return provider.on_pre_compress(pc._messages(tag=tag), require_checkpoint=False)
+
+
+def test_a_checkpoint_reports_its_write_limit_to_its_own_server_entry_only(world, monkeypatch):
+    """The ops checkpoint (its key reported 40) stops after it built its writer; the instance is built
+    again for group mods (another key, which reported 10). The ops run must not report its limit to
+    the mods key's entry, whose windows would then plan 37 writes against a limit of 10."""
+    fake, host, home = world
+    _add_mods(fake, host)
+    monkeypatch.setattr(pc._PKG, "_host_compaction_wait_s", lambda: None, raising=False)
+    provider = _ops(home)
+    _reinit_mods(provider, home)
+    fake.rate_limit_write = 10
+    assert _checkpoint(provider, "m"), "mods checkpoints"
+    mods_entry = _cp.entry_state(provider._entry_key())
+    assert mods_entry.capped(97) == 7
+    pc._settle(provider)
+    provider.initialize(
+        "s-1",
+        hermes_home=str(home),
+        platform="discord",
+        agent_context="primary",
+        **ah.v5_kwargs(scope_id="111", group="ops", group_restricted=False, fields=pc.OPS_FIELDS),
+    )
+    fake.rate_limit_write = 40
+    _nar.reset_proofs()
+    arrived, go = _writer_barrier(monkeypatch)
+    t1, box = _run(lambda: _checkpoint(provider, "o"))
+    assert arrived.wait(WAIT_S)
+    _reinit_mods(provider, home)
+    go.set()
+    _joined(t1, box)
+    pc._settle(provider)
+    assert mods_entry.capped(97) == 7, "another key's limit was reported to the mods entry"
+
+
+def test_a_writer_does_not_report_a_limit_older_than_the_one_its_entry_holds(world, monkeypatch):
+    """Two sessions of one group key: the first proved its write client while the key's limit was 40,
+    the second after it went down to 10. The first session's next checkpoint must not lift the entry's
+    plan back to 37 writes a window."""
+    fake, _host, home = world
+    monkeypatch.setattr(pc._PKG, "_host_compaction_wait_s", lambda: None, raising=False)
+    fake.rate_limit_write = 40
+    first = _ops(home)
+    assert _checkpoint(first, "a")
+    entry = _cp.entry_state(first._entry_key())
+    assert entry.capped(97) == 37
+    fake.rate_limit_write = 10
+    _nar.reset_proofs()
+    second = _ops(home)
+    assert _checkpoint(second, "b")
+    assert _cp.entry_state(second._entry_key()) is entry and entry.capped(97) == 7
+    assert _checkpoint(first, "c")
+    assert entry.capped(97) == 7, "a writer reported the older limit 40 over the newer 10"
+
+
 def ah_home():
     """The serving profile's home the base-block hook reads (``get_hermes_home``: the test's HERMES_HOME)."""
     import os

@@ -806,7 +806,7 @@ class CtxCheckpointMemoryProvider(CtxMemoryProvider):
     def _current_secrets(self) -> tuple[str, ...]:
         return (self._api_key, *self._profile_keys)
 
-    def _entry_key(self) -> tuple[str, ...]:
+    def _entry_key_of(self, lease: Any) -> tuple[str, ...]:
         """The MCP server entry the checkpoint writes to (GottZ/ctx#299): its name and a digest of
         what makes it one connection in Hermes — route and credentials, the fields Hermes compares
         before one profile adopts another profile's live connection of the same name
@@ -815,9 +815,11 @@ class CtxCheckpointMemoryProvider(CtxMemoryProvider):
         timeout) keeps the state; a changed route or key is another connection once Hermes
         reconnects. An OAuth entry is never adopted across profiles: it is keyed by the profile as
         well. Only compared, never logged; the digest is no copy of the key the entry carries. A
-        group binding writes over REST whatever the transport: its entry is the REST one."""
-        if self.transport == "rest" or self._group is not None:
-            return super()._entry_key()
+        group binding writes over REST whatever the transport: its entry is the REST one. ``lease``: the
+        call's snapshot (None: the binding now)."""
+        group = lease.group if lease is not None else self._group
+        if self.transport == "rest" or group is not None:
+            return super()._entry_key_of(lease)
         name = self._server_name()
         entry = _configured_server(_effective_config(), name)
         canonical = json.dumps(_connection_identity_of(entry), sort_keys=True, ensure_ascii=False, default=str)
