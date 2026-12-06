@@ -6,7 +6,5 @@ S1_PENDING = frozenset(
     {
         "P-E",
         "P-F",
-        "P-E",
-        "P-F",
     }
 )
