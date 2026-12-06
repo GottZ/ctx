@@ -26,12 +26,16 @@ _nar = ah.plugin_module(_PKG, "memory.narrowing")
 K, M, B = "t:d111-k", "t:d111-members", "t:d222-k"
 MEMBER_KEY = "ctx_member_111_secret_value"
 LABEL = "hermes:discord:111:members"
+# A restricted profile has a saved toolset list for its platform: the core admits no restricted group
+# without one (R2, gateway/access_check.py), and E7 is judged on it (access.e7_inputs).
+TOOLSETS = "platform_toolsets:\n  discord: [web]\n"
 
 
 @pytest.fixture
 def world(fake_ctx, monkeypatch, _isolated_hermes_home):
     bb.reset_state()
     _nar.reset_proofs()
+    (_isolated_hermes_home / "config.yaml").write_text(TOOLSETS, encoding="utf-8")
     fake_ctx.add_key(
         secret=MEMBER_KEY, tenant="t", home=M, allowed=(K,), scope_narrowing="required", label=LABEL, role="member"
     )
@@ -184,7 +188,8 @@ def test_loop_stays_free_while_a_fetch_hangs(world):
 
 def test_budget_ends_in_unavailable_never_a_partial_text(world):
     fake, _host, ids, home = world
-    (home / "config.yaml").write_text("memory:\n  ctx_checkpoint:\n    base_timeout_s: 1\n", encoding="utf-8")
+    budget = "memory:\n  ctx_checkpoint:\n    base_timeout_s: 1\n"
+    (home / "config.yaml").write_text(TOOLSETS + budget, encoding="utf-8")
     fake.latency["manage:get"] = 5.0
     started = time.monotonic()
     outcome = _call(_fields(ids, "one", "two"))

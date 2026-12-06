@@ -48,6 +48,7 @@ from typing import Any
 
 from .config_schema import FIELDS as _FORM_FIELDS
 from .memory import access as _access
+from .memory import base_blocks as _base_blocks
 from .memory import checkpoint as _cp
 from .memory import status as _st
 from .memory.client import CtxApiError
@@ -1424,6 +1425,13 @@ def register(ctx) -> None:
             ctx.register_access_fields({name: dict(spec) for name, spec in _access.SCHEMA.items()})
         except Exception as exc:
             logger.warning("ctx_checkpoint: access-group fields not registered: %s", exc)
+    # Base blocks: the hook that puts a group's base blocks into its prompt (an ``async def``; its
+    # blocking work runs on its own pool). Same detection; a failure costs neither provider nor skill.
+    if _access.access_supported():
+        try:
+            ctx.register_hook(_access.HOOK_NAME, _base_blocks.on_access_group_fields)
+        except Exception as exc:
+            logger.warning("ctx_checkpoint: base-block hook not registered: %s", exc)
     register_skill = getattr(ctx, "register_skill", None)
     if callable(register_skill) and _SKILL_PATH.is_file():
         try:
