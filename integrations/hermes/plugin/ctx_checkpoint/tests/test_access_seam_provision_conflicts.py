@@ -143,3 +143,23 @@ def test_another_server_of_the_same_profile_is_its_own_key(ctx, tmp_path):
     assert _provision(home, "members", "members") == 0
     assert _provision(home, "members", "members", server="222") == 0
     assert len(_active(ctx)) == 2
+
+
+def test_a_ctx_server_admin_key_weighs_only_the_keys_of_its_own_tenant(fake_ctx, monkeypatch, tmp_path):
+    """A ctx server admin's ``api-key-list`` names every tenant's keys; a key of the same label in another
+    tenant (another operator's bot in the same Discord server) is not this tenant's group."""
+    server_admin = "ctx_server_admin_MARKED_FAKE_KEY"
+    fake_ctx.add_key(secret=server_admin, tenant="t", home="t:main", role="owner", admin=True)
+    fake_ctx.add_key(
+        secret="ctx_other_operator_key_00001",
+        tenant="u",
+        home="u:d2ix-mods",
+        label="hermes:discord:111:members",
+        scope_narrowing="required",
+    )
+    ah.install(monkeypatch, v8=True, secrets={"CTX_BASE_URL": fake_ctx.url, "CTX_ADMIN": server_admin})
+    monkeypatch.setenv("CTX_ADMIN", server_admin)
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "process-home"))
+    home = _home(tmp_path, "members")
+    assert _provision(home, "members", "members") == 0
+    assert _sets(fake_ctx) == 1
