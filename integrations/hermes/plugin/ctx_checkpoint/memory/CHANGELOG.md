@@ -58,8 +58,11 @@ older server a group binding is off and the profile's own connection works as be
   than its group's own fields. `provision` checks the fields it will print, with every `--read` scope
   qualified, the way the binding parses them before it sends the set, and reads `--base-url-env` from
   the profile's `.env` and secret sources only, as the binding does. It replaces no key silently: it
-  asks ctx for the tenant's keys first and refuses a second group of a server and profile and a scope another key homes; the same group
-  again needs `--replace` while its key is in the `.env`. Only `--replace` sends `replace_label`, and
+  asks ctx for the tenant's keys first and refuses a second group of a server and profile and a scope
+  another key homes; the same group again needs `--replace` while its key is in the `.env`, and
+  `--replace` rotates only keys the profile recorded making for this platform, server and group name
+  (`ctx_state/access-provision.keys`; `a_b` and `a-b` share scope and label) or this group's own stopped
+  run left — any other key is refused with the way to replace it by hand. Only `--replace` sends `replace_label`, and
   ctx's refusal of a set whose label an active key carries (409 with `labels`) is named with what to do:
   the repeat of a run that stopped before its `.env` line deactivates by id the key the run's note
   explains (the id ctx answered, or a key made within 5 minutes of the note), and a key

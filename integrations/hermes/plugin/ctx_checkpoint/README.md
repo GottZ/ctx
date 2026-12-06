@@ -617,7 +617,15 @@ takes `-p`/`--profile` before the plugin sees it). The plugin never reads the co
   per server and profile: give the second group a profile of its own) and a group whose scope is the
   home of another key (another group of the server whose name maps to the same scope); the same group
   again is refused while its key is in the profile's `.env`, and `--replace` rotates it (a new key, the
-  earlier one deactivated); only `--replace` sends `replace_label`, so a first run deactivates no key,
+  earlier one deactivated). What ctx stores of a key cannot tell its group (the label names server and
+  profile, the scope name turns `_` into `-`), so the profile records, when ctx answers a set, the
+  platform, server and group name (as given) each key was made for, with the key's digest and never the
+  key (`ctx_state/access-provision.keys`): `--replace` rotates only keys recorded there for this group or
+  left by this group's own stopped run, and a key recorded for another group of the same scope is refused
+  with and without it. A key without such a record (another machine, a key made by hand) is refused with
+  the way to replace it by hand: check it with `ctx manage api-key-list`, deactivate it with `ctx manage
+  api-key-update` and `active=false`, remove the line from the `.env`, and run `provision` again without
+  `--replace`. Only `--replace` sends `replace_label`, so a first run deactivates no key,
   and ctx refuses its set while an active key carries the label (409 naming the labels; the command
   then says to use `--replace` for the same group, or a profile of its own when another group or
   machine holds the label). A key of the label that the `.env` does not hold is refused as well
@@ -655,7 +663,8 @@ takes `-p`/`--profile` before the plugin sees it). The plugin never reads the co
 Scope names (one tenant per operator, the default): `d<server id in base 36>-k` for the server's
 knowledge and `d<server id in base 36>-<group>` for the group, at most 24 characters; `_` in a group
 name becomes `-`, so `a_b` and `a-b` get the same scope name (refused within one command, and across
-runs because `provision` asks ctx which key homes that scope: give one of them another name); a group
+runs because `provision` asks ctx which key homes that scope and the profile records which group it made
+a key for: give one of them another name); a group
 part longer than 9 characters is cut and ends in a 4-character hash. With `--per-community` (a tenant of
 this server alone): `k` and `<group>`. The key's label and variable name the server and the profile, not
 the group: one key per server and profile, so `provision` refuses a second group served by the same
@@ -969,7 +978,9 @@ entry did not connect when Hermes started (wrong key, server down, URL wrong).
   `ctx_state/access-sessions.state` (once per platform and connection: messaging sessions that ran
   without an access group, also on a Hermes without access groups). `access provision` writes one
   line into the profile's `.env` (under `ctx_state/access-provision.lock`, through Hermes' `.env` writer),
-  `ctx_state/access-provision.pending` (the labels it sent a set for and wrote no line for yet) and
+  `ctx_state/access-provision.pending` (the labels it sent a set for and wrote no line for yet),
+  `ctx_state/access-provision.keys` (the platform, server and group each key it made is for, with the
+  key's digest) and
   `memory.ctx_checkpoint.ungoverned` into `config.yaml`; `access reset-marker` writes the markers.
 - **No** shell commands, background network beyond the above, stored credentials (but the key
   `access provision` writes into the profile's `.env` when you run it) or self-updating code.

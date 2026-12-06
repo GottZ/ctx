@@ -83,11 +83,19 @@ PROVISION_LOCK_FILE = "access-provision.lock"
 PROVISION_LOCK_WAIT_S = 5.0
 PROVISION_LOCK_POLL_S = 0.05
 # The labels this profile home sent a keyset-provision for and wrote no .env line for yet (in ctx_state/,
-# a JSON object label -> {"sent": time, "id": the key's id once ctx answered}; no .json name, so the
-# state pruning keeps it). Only the key such a note explains is retired without --replace: the noted id,
-# or without one a key ctx made within STOPPED_RUN_SLACK_S of the noted time; every other key of the
-# label is another machine's.
+# a JSON object label -> {"sent": time, "group": the group's name, "id": the key's id once ctx answered};
+# no .json name, so the state pruning keeps it). Only the key such a note of the same group explains is
+# retired without --replace: the noted id, or without one a key ctx made within STOPPED_RUN_SLACK_S of the
+# noted time; every other key of the label is another machine's.
 PENDING_FILE = "access-provision.pending"
+# The keys this profile home made (in ctx_state/, a JSON object key id -> {"label", "platform", "server",
+# "group", "variable", "digest"}, the digest of the key as narrowing.key_digest gives it, never the key; no
+# .json name, so the state pruning keeps it), written when ctx answers the set. What ctx stores of a key
+# cannot tell its group: the label names server and profile, the home scope the group's name with "_" as
+# "-". --replace rotates only keys recorded here for the same platform, server and group (or explained by
+# that group's own stopped run); a run that wrote its .env line keeps only its key's record of the label.
+KEYS_FILE = "access-provision.keys"
+_KEY_RECORD = ("label", "platform", "server", "group", "variable", "digest")
 # How far ctx's created_at of a stopped run's key may lie from the time the run noted before it sent:
 # the request's own bound (REQUEST_TIMEOUT_S per step) and the difference of this computer's clock and
 # ctx's. A key outside it is not taken for the stopped run's; a clock further off makes the repeat ask
@@ -733,28 +741,55 @@ def _provision_lock(home: str) -> Iterator[None]:
         os.close(fd)  # releases the lock
 
 
-def _stopped_runs(home: str) -> dict[str, dict[str, str]]:
-    """The notes of :data:`PENDING_FILE` by label, ``{"sent": time[, "id": key id]}`` (a missing or
+def _state_records(home: str, name: str, fields: Sequence[str]) -> dict[str, dict[str, str]]:
+    """The entries of the JSON object in ``ctx_state/<name>`` with their string *fields* (a missing or
     unreadable file: none)."""
-    notes: dict[str, dict[str, str]] = {}
-    for label, note in (_status._read_json_file(Path(home) / FACT_STATE_DIR / PENDING_FILE) or {}).items():
-        if isinstance(note, Mapping):
-            kept = {name: note.get(name) for name in ("sent", "id")}
-            notes[str(label)] = {name: value for name, value in kept.items() if isinstance(value, str)}
-    return notes
+    data = _status._read_json_file(Path(home) / FACT_STATE_DIR / name)
+    entries: dict[str, dict[str, str]] = {}
+    for item, entry in (data if isinstance(data, Mapping) else {}).items():
+        if isinstance(entry, Mapping):
+            entries[str(item)] = {field: entry[field] for field in fields if isinstance(entry.get(field), str)}
+    return entries
 
 
-def _record_run(home: str, label: str, *, sent: bool, key_id: str = "") -> None:
-    """Note in :data:`PENDING_FILE` that this home sends a set for *label* (``sent``; with *key_id*: the
-    id ctx answered for it, the time of the note kept) or that the run is over (its ``.env`` line is
-    written, or ctx refused the set). Raises ``OSError`` on a failed write."""
+def _stopped_runs(home: str) -> dict[str, dict[str, str]]:
+    """The notes of :data:`PENDING_FILE` by label, ``{"sent": time, "group": name[, "id": key id]}``."""
+    return _state_records(home, PENDING_FILE, ("sent", "group", "id"))
+
+
+def _record_run(home: str, label: str, *, sent: bool, group: str = "", key_id: str = "") -> None:
+    """Note in :data:`PENDING_FILE` that this home sends a set for *label* of *group* (``sent``; with
+    *key_id*: the id ctx answered for it, the note's time and group kept) or that the run is over (its
+    ``.env`` line is written, or ctx refused the set). Raises ``OSError`` on a failed write."""
     runs = _stopped_runs(home)
     note = runs.pop(label, {})
     if sent and key_id:
-        runs[label] = {"sent": note.get("sent") or _status._now_text(), "id": key_id}
+        runs[label] = {"sent": note.get("sent") or _status._now_text(), "group": note.get("group") or group}
+        runs[label]["id"] = key_id
     elif sent:
-        runs[label] = {"sent": _status._now_text()}
+        runs[label] = {"sent": _status._now_text(), "group": group}
     _status._write_json_file(Path(home) / FACT_STATE_DIR / PENDING_FILE, runs)
+
+
+def _made_keys(home: str) -> dict[str, dict[str, str]]:
+    """The records of :data:`KEYS_FILE` by key id."""
+    return _state_records(home, KEYS_FILE, _KEY_RECORD)
+
+
+def _record_key(home: str, key_id: str, record: Mapping[str, str], *, last: bool) -> None:
+    """Record that this home made *key_id* for *record*'s group; *last* (its ``.env`` line is written):
+    the other records of its label go, since ctx keeps no other active key of a label after a set.
+    Raises ``OSError`` on a failed write."""
+    records = _made_keys(home)
+    if last:
+        records = {item: entry for item, entry in records.items() if entry.get("label") != record.get("label")}
+    records[key_id] = {field: str(record[field]) for field in _KEY_RECORD}
+    _status._write_json_file(Path(home) / FACT_STATE_DIR / KEYS_FILE, records)
+
+
+def _of_group(entry: Mapping[str, str] | None, group: tuple[str, str, str]) -> bool:
+    """Whether a record names the group ``(platform, server id, group name as given)``."""
+    return entry is not None and (entry.get("platform"), entry.get("server"), entry.get("group")) == group
 
 
 def _instant(text: Any) -> datetime | None:
@@ -1000,6 +1035,8 @@ def _provision_locked(
             env_value=_env_values(home).get(variable, ""),
             replace=args.replace,
             stopped=_stopped_runs(home).get(label),
+            made=_made_keys(home),
+            group=(platform, scope_id, group),
         )
     except ValueError:  # a URL CtxClient does not take (no http(s), no host)
         print(f"  ✗ {_status.display_url(url) or url!r} is no http(s) URL of a ctx server; nothing was sent")
@@ -1025,7 +1062,7 @@ def _provision_locked(
             return 1
         print(f"  key {key_id} of a run that stopped before its .env line: deactivated")
     try:  # before the set is sent (a failed retire above keeps the earlier note): the repeat finds this run
-        _record_run(home, label, sent=True)
+        _record_run(home, label, sent=True, group=group)
     except OSError as exc:
         record = Path(home) / FACT_STATE_DIR / PENDING_FILE
         print(f"  ✗ {record} cannot be written ({type(exc).__name__}); no key set was sent")
@@ -1086,6 +1123,11 @@ def _provision_locked(
         )
         return 1
     secret, _slug, scopes = made
+    record = {"label": label, "platform": platform, "server": scope_id, "group": group, "variable": variable}
+    record["digest"] = narrowing.key_digest(secret)
+    if isinstance(key_id, str) and key_id:  # before the line: a stopped run's key is tied to its group too
+        with contextlib.suppress(OSError):
+            _record_key(home, key_id, record, last=False)
     try:
         _write_env_line(home, variable, secret)
     except (OSError, ValueError) as exc:
@@ -1097,6 +1139,9 @@ def _provision_locked(
         return 1
     with contextlib.suppress(OSError):  # the run is over; a record that stays only allows its own repeat
         _record_run(home, label, sent=False)
+    if isinstance(key_id, str) and key_id:
+        with contextlib.suppress(OSError):
+            _record_key(home, key_id, record, last=True)
     for entry in scopes:
         print(f"  ctx scope {entry.get('scope')} ({'created' if entry.get('created') else 'there already'})")
     print(
@@ -1160,16 +1205,21 @@ def _key_conflict(
     env_value: str,
     replace: bool,
     stopped: Mapping[str, str] | None,
+    made: Mapping[str, Mapping[str, str]],
+    group: tuple[str, str, str],
 ) -> tuple[str, list[str]]:
     """Why this set would replace something it must not, from ctx's own list of the tenant's active keys
     (``api-key-list`` with the tenant-admin key; ``""``: nothing), and the id of the key a stopped run
     of this home left (to retire before the set). A key serves one group per server and profile: its
-    label names them, its home is the group's scope. Refused: (1) the label's key homed in another
-    group's scope; (2) the group's scope homing a key of another label (another server, profile or group
-    whose name maps to the same scope); (3) without *replace*, a key of this group in the ``.env``
-    already (rotation is asked for, not done by a repeat); (4) without *replace*, a key of the label at
-    ctx that the ``.env`` does not hold and the note of a stopped run of this home (*stopped*, see
-    :func:`_left_by`) does not explain — another machine's key; (5) such a key that is no member key.
+    label names them, its home is the group's scope; which group (*group*: platform, server id, name as
+    given) only this home's records tell (*made*, :data:`KEYS_FILE`). Refused: (1) the label's key homed
+    in another group's scope; (2) the group's scope homing a key of another label (another server, profile
+    or group whose name maps to the same scope); (3) a key of the label recorded here for another group
+    (``a_b`` and ``a-b`` share scope and label); with *replace*, (4) a key of the label neither recorded
+    here for this group nor left by this group's stopped run — the way by hand is named; without
+    *replace*, (5) a key of this group in the ``.env`` already (rotation is asked for, not done by a
+    repeat), (6) a key of the label that is no member key, (7) a key of the label that the ``.env`` does
+    not hold and the note of this group's stopped run (*stopped*, see :func:`_left_by`) does not explain.
     The key the note explains is the stopped run's: the repeat retires it by id, without
     ``replace_label`` (only *replace* sends it), so it never deactivates another group's key, and ctx
     takes the new set (a deactivated key does not hold the label)."""
@@ -1199,7 +1249,24 @@ def _key_conflict(
                 f"uses that scope (group names that differ only in _ and - share it); give this group another name"
             ), []
     held = [key for key in mine if key.get("label") == label]
+    for key in held:
+        entry = made.get(str(key.get("id") or ""))
+        if entry is not None and not _of_group(entry, group):
+            return (
+                f"the key {key.get('id')} {label} was made in this profile for group {entry.get('group')} of "
+                f"{entry.get('platform')}:{entry.get('server')}, and the name {group[2]} gives the same scope "
+                f"{target} (_ and - give the same scope name): give this group another name"
+            ), []
+    ours = stopped is not None and stopped.get("group") == group[2]  # a stopped run of this very group
     if replace:
+        for key in held:
+            if not (_of_group(made.get(str(key.get("id") or "")), group) or (ours and _left_by(key, stopped))):
+                return _by_hand(
+                    f"ctx has an active key {label} ({key.get('id')}) that this profile has no record of making for "
+                    f"group {group[2]} of {group[0]}:{group[1]}, and no run of this profile left it (another machine "
+                    f"with a profile of this name, a key made by hand, or a group whose name gives the same scope)",
+                    variable,
+                ), []
         return "", []
     if env_value:
         where = f"its key {label} is active at ctx" if held else f"ctx has no active key {label}"
@@ -1213,14 +1280,29 @@ def _key_conflict(
                 f"the key {key.get('id')} labelled {label} is a {key.get('tenant_role') or 'non-member'} key, not "
                 f"one provision made; revoke it with api-key-delete"
             ), []
-    foreign = [key for key in held if stopped is None or not _left_by(key, stopped)]
-    if foreign:
+    foreign = [key for key in held if not (ours and _left_by(key, stopped))]
+    if foreign and _of_group(made.get(str(foreign[0].get("id") or "")), group):
         return (
-            f"ctx has an active key {label} of this group ({foreign[0].get('id')}) that the profile's .env does "
-            f"not hold, and no run of this profile left it (another machine with a profile of this name, or a "
-            f"line removed from the .env); --replace makes a new key for this group and deactivates that one"
+            f"ctx has an active key {label} of this group ({foreign[0].get('id')}) that this profile made and its "
+            f".env does not hold (a line removed from the .env); --replace makes a new key for this group and "
+            f"deactivates that one"
+        ), []
+    if foreign:
+        return _by_hand(
+            f"ctx has an active key {label} ({foreign[0].get('id')}) that the profile's .env does not hold, and no "
+            f"run of this profile left it (another machine with a profile of this name, or a key made by hand)",
+            variable,
         ), []
     return "", [str(key.get("id") or "") for key in held]
+
+
+def _by_hand(what: str, variable: str) -> str:
+    """*what* with the way to check and replace that key by hand (nothing here ties it to the group)."""
+    return (
+        f"{what}; check it at ctx (ctx manage api-key-list) and, if it is this group's key, deactivate it (ctx "
+        f"manage api-key-update with its id and active=false), remove {variable} from the profile's .env and run "
+        f"provision again without --replace"
+    )
 
 
 def _full_name(scope: str) -> str:

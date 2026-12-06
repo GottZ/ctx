@@ -147,7 +147,8 @@ def test_two_first_runs_on_two_machines_end_with_one_key_and_ctx_s_refusal(ctx, 
 
 def test_a_key_of_this_group_that_another_machine_holds_is_not_replaced_without_replace(ctx, tmp_path, capsys):
     """ctx holds an active key of the label in the group's own scope and this profile's ``.env`` none,
-    but this home never sent a set for it: another machine's key, not a stopped run of this one."""
+    but this home never sent a set for it: another machine's key, not a stopped run of this one. Nothing
+    here ties it to this group either, so ``--replace`` is refused as well (test_access_seam_provision_identity)."""
     host_a, host_b = _home(tmp_path / "host-a"), _home(tmp_path / "host-b")
     assert _provision(host_b, "members") == 0
     (b_key,) = _labelled(ctx)
@@ -157,8 +158,8 @@ def test_a_key_of_this_group_that_another_machine_holds_is_not_replaced_without_
     assert "--replace" in out and LABEL in out, out
     assert b_key.active and len(_sent(ctx, "keyset-provision")) == 1 and not _sent(ctx, "api-key-update")
     assert not (host_a / ".env").exists()
-    assert _provision(host_a, "members", "--replace") == 0  # asked for: replaced
-    assert not b_key.active
+    assert _provision(host_a, "members", "--replace") == 1  # no record ties B's key to this group here
+    assert b_key.active and len(_sent(ctx, "keyset-provision")) == 1
 
 
 def test_a_stopped_run_is_repeated_without_a_switch_and_retires_only_its_own_key(ctx, tmp_path, monkeypatch):
