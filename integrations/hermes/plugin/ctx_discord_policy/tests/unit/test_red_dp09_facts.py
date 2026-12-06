@@ -14,7 +14,6 @@ from unit.test_listener import CHANNEL, handle, policy, s, say  # noqa: F401  (f
 
 from dsp.turn import facts
 
-pytestmark = pytest.mark.red("DP-09")
 
 
 async def test_an_unaddressed_message_outside_a_conversation_channel_gets_no_facts(s):
