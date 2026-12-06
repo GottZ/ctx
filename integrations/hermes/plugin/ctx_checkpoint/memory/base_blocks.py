@@ -77,9 +77,11 @@ SETTINGS_WORKERS = 4
 # (``checkpoint.MAX_VALUE_CHARS``): a value that starts inside the text that is kept is judged whole.
 REDACT_SLACK = _cp.MAX_VALUE_CHARS
 # Entry codes of a multi-id get that are no answer about the block (try again later). Every other
-# code of ctx's closed vocabulary, and ``not_found``/``invalid_id``, says the block cannot be had.
+# code of ctx's closed vocabulary, and the miss codes of the multi-id get (``not_found``, ``invalid_id``
+# for a prefix under 8 characters, ``ambiguous_id`` for a prefix of several blocks; ctx
+# go/internal/handler/get_ids.go), says the block cannot be had.
 _TRANSIENT_ENTRY_CODES = frozenset({"rate_limit", "write_conflict", "internal", "timeout"})
-_GONE_ENTRY_CODES = (frozenset(REJECT_CODES) | {"not_found", "invalid_id"}) - _TRANSIENT_ENTRY_CODES
+_GONE_ENTRY_CODES = (frozenset(REJECT_CODES) | {"not_found", "invalid_id", "ambiguous_id"}) - _TRANSIENT_ENTRY_CODES
 # How many distinct refusals are named in a WARNING per process (a misconfigured group is named once,
 # not on every session).
 _WARNED_MAX = 256

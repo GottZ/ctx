@@ -568,7 +568,7 @@ def test_get_blocks_redacts_the_key_in_the_entries_of_blocks_it_cannot_have(fake
     _keys(fake_ctx)
     monkeypatch.setattr(
         fake_ctx,
-        "_get_one",
+        "_entry",
         lambda block_id, read_set: {"id": block_id, "code": "not_found", "error": f"no block for {MEMBER_KEY}"},
     )
     client = CtxClient(fake_ctx.url, MEMBER_KEY, timeout=5, narrowing=Narrowing(read=(K,)))

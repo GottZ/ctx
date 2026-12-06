@@ -482,6 +482,7 @@ def test_provision_after_an_abort_between_ctx_and_the_env_is_repeatable(admin, m
 
 def test_provision_sends_only_what_ctx_decodes(admin):
     fake, home = admin
+    fake.add_scope("t:d111-extra")  # ctx refuses a scope its tenant does not have (403)
     assert _provision(home, "--read", "t:d111-extra") == 0
     (call,) = [r.body for r in fake.requests("/api/manage") if r.action == "keyset-provision"]
     assert set(call) == {"action", "data"} and set(call["data"]) == {"scopes", "keys"}

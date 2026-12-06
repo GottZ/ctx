@@ -514,7 +514,8 @@ class CtxClient:
     ) -> dict[str, Any]:
         """One call. A narrowed client sends its narrowing headers (``unnarrowed``: not, for the
         unnarrowed ``whoami`` of a proof) and takes a successful answer only with the matching
-        ``X-Context-Narrowed`` echo; answers outside 2xx carry none and keep their own error."""
+        ``X-Context-Narrowed`` echo; an answer outside 2xx keeps its own error (ctx echoes a handler's
+        refusal of an accepted narrowing too, the refusals of the narrowing itself not; neither is read)."""
         if self._url_refused:
             raise CtxApiError(BASE_URL_REFUSED)
         if self._narrowing_lost:
