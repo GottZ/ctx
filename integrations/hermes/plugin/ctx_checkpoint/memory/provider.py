@@ -2844,7 +2844,7 @@ class CtxMemoryProvider(MemoryProvider):
         # The snapshot first: the messages are digested through the binding they were handed under,
         # never one built while the idle lock below is waited for.
         lease = self._lease()
-        self._cancel_idle_timer()
+        self._cancel_idle_timer(lease.generation if lease is not None else None)
         if lease is None:
             return
         trigger = "compaction" if pending is not None and pending == lease.generation else "end"
@@ -2900,12 +2900,17 @@ class CtxMemoryProvider(MemoryProvider):
     def _arm_idle_timer(
         self, messages: list[dict[str, Any]], generation: int | None = None, root: str | None = None
     ) -> None:
+        """(Re)arm the idle digest for the binding of ``generation`` (the call's snapshot; None: the binding
+        now). Checked under the idle lock, which ``initialize`` takes after it counts the generation up: a
+        call of a replaced binding leaves the next binding's timer in place."""
         minutes = float(self._config.get("idle_digest_minutes") or 0.0)
         if minutes <= 0:
             return
         snapshot = list(messages)
         root = root or self._checkpoint_root()
         with self._idle_lock:
+            if generation is not None and generation != self._binding_generation:
+                return
             if self._idle_timer is not None:
                 self._idle_timer.cancel()
             timer = threading.Timer(
@@ -2918,8 +2923,12 @@ class CtxMemoryProvider(MemoryProvider):
             self._idle_timer = timer
             timer.start()
 
-    def _cancel_idle_timer(self) -> None:
+    def _cancel_idle_timer(self, generation: int | None = None) -> None:
+        """Cancel the idle digest; ``generation``: the binding of the call that cancels (None: whatever is
+        armed) — a call of a replaced binding leaves the next binding's timer armed."""
         with self._idle_lock:
+            if generation is not None and generation != self._binding_generation:
+                return
             if self._idle_timer is not None:
                 self._idle_timer.cancel()
                 self._idle_timer = None
@@ -2930,7 +2939,8 @@ class CtxMemoryProvider(MemoryProvider):
         snapshot's writer only; after a re-initialization it writes nothing, even for the same
         session root."""
         with self._idle_lock:
-            self._idle_timer = None
+            if generation is None or generation == self._binding_generation:
+                self._idle_timer = None  # a timer of a replaced binding leaves the next binding's slot alone
         lease = self._lease()
         if lease is None or (generation is not None and generation != lease.generation):
             return

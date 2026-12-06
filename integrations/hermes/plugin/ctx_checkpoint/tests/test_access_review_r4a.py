@@ -350,3 +350,111 @@ def test_a_write_client_proof_that_meets_a_server_failure_leaves_a_group_that_re
     provider.queue_prefetch("plans?")
     pc._settle(provider)
     assert provider._active and "E3" in group.refused.get("write", "") and "store" in group.proven
+
+
+# -- a call of a replaced binding leaves the idle digest of the next one alone (#4816707300) -------
+
+
+def _paused_method(provider, name):
+    """Stop the first call of ``provider.<name>`` on thread ``race-t1`` before it runs. Returns (arrived, go)."""
+    arrived, go, pause = _pause_once()
+    real = getattr(provider, name)
+
+    def paused(*args, **kwargs):
+        pause()
+        return real(*args, **kwargs)
+
+    setattr(provider, name, paused)
+    return arrived, go
+
+
+def _mods_turn_arms_its_idle_digest(provider, home):
+    """Build the instance again for group mods and let a mods turn arm its idle digest; returns its timer."""
+    _reinit_mods(provider, home)
+    provider.sync_turn("q", "a", messages=pc._messages(12, tag="mm"))
+    timer = provider._idle_timer
+    assert timer is not None and timer.args[2] == provider._binding_generation, "the mods turn armed its idle digest"
+    return timer
+
+
+def _cancel_timers(*timers):
+    for timer in timers:
+        if timer is not None:
+            timer.cancel()
+
+
+def test_a_turn_of_a_replaced_binding_never_replaces_the_idle_digest_of_the_next(world):
+    """``sync_turn`` of group ops passes its second gate and stops before it arms the idle digest; the
+    instance is built again for group mods, and a mods turn arms its own. The ops turn must leave the mods
+    timer in place: one the ops call put there would be thrown away when it fires (another generation)."""
+    fake, host, home = world
+    _add_mods(fake, host)
+    provider = _ops(home)
+    arrived, go = _paused_method(provider, "_arm_idle_timer")
+    t1, box = _run(lambda: provider.sync_turn("q", "a", messages=pc._messages(12, tag="opsx")))
+    assert arrived.wait(WAIT_S)
+    mods_timer = _mods_turn_arms_its_idle_digest(provider, home)
+    go.set()
+    try:
+        _joined(t1, box)
+        assert provider._idle_timer is mods_timer, "the ops turn replaced the mods binding's idle digest"
+        assert not mods_timer.finished.is_set(), "the ops turn cancelled the mods binding's idle digest"
+    finally:
+        _cancel_timers(mods_timer, provider._idle_timer)
+
+
+def test_a_session_end_of_a_replaced_binding_never_cancels_the_idle_digest_of_the_next(world):
+    """``on_session_end`` of group ops took its snapshot and stops before it cancels the idle digest; the
+    instance is built again for group mods, and a mods turn arms its own. The ops session end must leave
+    the mods timer armed."""
+    fake, host, home = world
+    _add_mods(fake, host)
+    provider = _ops(home)
+    arrived, go = _paused_method(provider, "_cancel_idle_timer")
+    t1, box = _run(lambda: provider.on_session_end(pc._messages(12, tag="opsx")))
+    assert arrived.wait(WAIT_S)
+    mods_timer = _mods_turn_arms_its_idle_digest(provider, home)
+    go.set()
+    try:
+        _joined(t1, box)
+        assert provider._idle_timer is mods_timer and not mods_timer.finished.is_set(), "the ops end cancelled it"
+    finally:
+        _cancel_timers(mods_timer, provider._idle_timer)
+
+
+class _PausingLock:
+    """The idle lock, with the first acquisition on thread ``race-t1`` stopped before it waits for it."""
+
+    def __init__(self, inner, pause):
+        self._inner, self._pause = inner, pause
+
+    def __enter__(self):
+        self._pause()
+        return self._inner.__enter__()
+
+    def __exit__(self, *exc):
+        return self._inner.__exit__(*exc)
+
+
+def test_an_idle_digest_of_a_replaced_binding_that_fires_never_forgets_the_timer_of_the_next(world):
+    """The ops idle digest fires and stops before it takes the idle lock; the instance is built again for
+    group mods, and a mods turn arms its own. The fired ops timer must not clear the slot that now holds
+    the mods timer (a re-initialization, session switch or session end could no longer cancel it)."""
+    fake, host, home = world
+    _add_mods(fake, host)
+    provider = _ops(home)
+    provider.sync_turn("q", "a", messages=pc._messages(12, tag="opsx"))
+    ops_timer = provider._idle_timer
+    assert ops_timer is not None
+    ops_timer.cancel()  # fired by hand below, on the barrier's thread
+    arrived, go, pause = _pause_once()
+    provider._idle_lock = _PausingLock(provider._idle_lock, pause)
+    t1, box = _run(lambda: provider._on_idle(*ops_timer.args))
+    assert arrived.wait(WAIT_S)
+    mods_timer = _mods_turn_arms_its_idle_digest(provider, home)
+    go.set()
+    try:
+        _joined(t1, box)
+        assert provider._idle_timer is mods_timer, "the fired ops timer cleared the mods binding's timer"
+    finally:
+        _cancel_timers(mods_timer, provider._idle_timer)
