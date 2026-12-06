@@ -118,11 +118,18 @@ def expected_label(platform: str, scope_id: str, profile: str) -> str:
 
 @dataclass(frozen=True)
 class _Proof:
-    """One remembered ``whoami``: the raw answer, or the failure as (message, status, code)."""
+    """One remembered ``whoami``: the raw answer, or the failure as (message, status, code).
+    ``budget``: for a failure without an answer from the server (connection error, time out), the
+    budget it had — it is no answer for a caller with more time left; ``None`` for answers."""
 
     expires: float
     answer: Mapping[str, Any] | None = None
     failure: tuple[str, int | None, str] | None = None
+    budget: float | None = None
+
+    def serves(self, now: float, left: float) -> bool:
+        """Whether this proof answers a caller with ``left`` seconds of budget at ``now``."""
+        return self.expires > now and (self.budget is None or left <= self.budget)
 
 
 _PROOFS: dict[tuple[str, str, str], _Proof] = {}
@@ -151,11 +158,13 @@ def whoami_raw(client: CtxClient, *, narrowed: bool, budget_s: float) -> Mapping
     The store is a state of the credentials, not of a binding: its slot is (base URL, key digest,
     header set), so every binding with the same key and narrowing reads the same raw answer and
     judges it itself (:func:`evaluate`). Callers that miss the store together ask once: the others
-    wait for that answer within their own budget. Only answers of the server are remembered: a client
-    that is off after a lost narrowing refuses without asking, and a budget used up before the call
-    is the caller's; neither touches the store. ``ValueError`` for a narrowed proof of a client
-    without a narrowing."""
-    from .client import NARROWING_LOST, CtxApiError, is_failure_envelope, response_code
+    wait for that answer within their own budget. What the server answered (an identity, a refusal,
+    a failure envelope) is remembered for every caller; a call that got no answer (connection error,
+    time out) only for callers with no more time than it had, so a caller with a short budget never
+    takes the proof from one with time left; a refusal of the client itself (off after a lost
+    narrowing, a binding no longer current) and a budget used up before the call are the caller's
+    and never touch the store. ``ValueError`` for a narrowed proof of a client without a narrowing."""
+    from .client import CtxApiError, is_failure_envelope, response_code
 
     narrowing = client.narrowing
     if narrowed and narrowing is None:
@@ -167,7 +176,8 @@ def whoami_raw(client: CtxClient, *, narrowed: bool, budget_s: float) -> Mapping
     while True:
         with _PROOFS_LOCK:
             proof = _PROOFS.get(slot)
-            fresh = proof is not None and proof.expires > time.monotonic()
+            now = time.monotonic()
+            fresh = proof is not None and proof.serves(now, deadline - now)
             asking = None if fresh else _ASKING.get(slot)
             if not fresh and asking is None:
                 asking = _ASKING[slot] = threading.Event()
@@ -181,21 +191,29 @@ def whoami_raw(client: CtxClient, *, narrowed: bool, budget_s: float) -> Mapping
         if left <= 0 or not asking.wait(left):
             raise CtxApiError("connection error: timed out")  # this caller's budget, not the server's answer
     try:
-        if budget_s <= 0:
+        budget = deadline - time.monotonic()
+        if budget <= 0:
             raise CtxApiError("connection error: timed out")  # nothing sent, nothing remembered
+        answered = False
         try:
-            answer = client.whoami(timeout=budget_s, unnarrowed=not narrowed)
+            answer = client.whoami(timeout=budget, unnarrowed=not narrowed)
+            answered = True
             if is_failure_envelope(answer):
                 error = answer.get("error") if isinstance(answer, dict) else None
                 raise CtxApiError(
                     f"whoami answered no identity: {str(error or 'no answer')[:300]}", code=response_code(answer)
                 )
         except CtxApiError as exc:
-            # A refusal of the client itself (another thread lost the narrowing meanwhile) carries no
-            # status; an answer without the echo carries the answer's status and is remembered.
-            if not (exc.code == NARROWING_LOST and exc.status is None):
-                failure = (str(exc), exc.status, exc.code)
-                _remember(slot, _Proof(expires=time.monotonic() + PROOF_TTL_FAILED_S, failure=failure))
+            # An answer of the server (a refusal, an answer without the echo: they carry the answer's
+            # status; a failure envelope) holds for every caller. No answer within this caller's
+            # budget holds for callers with no more time. A refusal of the client itself carries a
+            # code and no status (off after a lost narrowing, a binding no longer current): never.
+            failure = (str(exc), exc.status, exc.code)
+            expires = time.monotonic() + PROOF_TTL_FAILED_S
+            if answered or exc.status is not None:
+                _remember(slot, _Proof(expires=expires, failure=failure))
+            elif not exc.code:
+                _remember(slot, _Proof(expires=expires, failure=failure, budget=budget))
             raise
         _remember(slot, _Proof(expires=time.monotonic() + PROOF_TTL_OK_S, answer=copy.deepcopy(dict(answer))))
         return copy.deepcopy(dict(answer))
