@@ -324,11 +324,11 @@ def test_an_idle_digest_writes_only_through_the_binding_it_was_armed_under(world
     arrived, go = threading.Event(), threading.Event()
     real = provider._digest_state
 
-    def digest_state(root):
+    def digest_state(root, *home):
         if not arrived.is_set():
             arrived.set()
             assert go.wait(WAIT_S)
-        return real(root)
+        return real(root, *home)
 
     provider._digest_state = digest_state
     t1, box = _run(lambda: provider._on_idle(*timer.args))

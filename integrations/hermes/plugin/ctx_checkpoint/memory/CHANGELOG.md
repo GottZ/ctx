@@ -35,9 +35,10 @@ older server a group binding is off and the profile's own connection works as be
   required narrowing, exact read and write sets, label `hermes:<platform>:<server>:<profile>`, the
   narrowing echoed, no foreign key with file tools in the profile). A lost echo, a group change within
   a turn or a failed proof turns the agent off. Blocks a group writes carry `server:`/`group:` tags
-  and the chain `ctx_plugin.access`. A governed session is served only once its markers are on disk
-  (a full disk, a busy lock or an unreadable `ctx_state` leaves it off until a later `initialize`);
-  the base-block hook checks its group's markers the same way before it gives a text. Every call
+  and the chain `ctx_plugin.access`. A governed session is served only once its markers are on disk,
+  each an explicit `true` in the file (a full disk, a busy lock or an unreadable `ctx_state` leaves it
+  off until a later `initialize`); the base-block hook checks its group's markers the same way, and
+  reads them back on every call, before it gives a text. Every call
   works on one snapshot of the binding: a client of a binding that was replaced or turned off since
   sends nothing (client code `binding_stale`), a proof that completes after that counts for nothing,
   and a turn-off is never overwritten by a proof's publication. A `whoami` that got no answer within one caller's
@@ -50,7 +51,8 @@ older server a group binding is off and the profile's own connection works as be
   `base_cache_entries`); `base_rev` reloads.
 - **The chain follows the write limit** of its key (`whoami.rate_limit_write`, minus 3 writes for the
   key's other writes; `0` is no limit) for every chain of the key in the process, on REST connections
-  and group bindings (the MCP transport reads no `whoami`).
+  and group bindings (the MCP transport reads no `whoami`); the latest answer holds, an older one a
+  writer still keeps never lifts it.
 - **Operator tools and status** (`access_cli.py`, `status.py`): `hermes ctx_checkpoint access status |
   check | provision | reset-marker`; a status file per binding (`ctx_state/access/`) with the outcome of
   its base blocks and the write or store client ctx refused (`bound; write client off: …`);

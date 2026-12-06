@@ -60,7 +60,7 @@ from .memory.config import (
     umbrella_transport,
 )
 from .memory.mcp_client import McpClient, colliding_servers, collision_text, mcp_tool_name
-from .memory.provider import CtxMemoryProvider
+from .memory.provider import CtxMemoryProvider, _CheckpointCall
 
 logger = logging.getLogger(__name__)
 
@@ -806,7 +806,7 @@ class CtxCheckpointMemoryProvider(CtxMemoryProvider):
     def _current_secrets(self) -> tuple[str, ...]:
         return (self._api_key, *self._profile_keys)
 
-    def _entry_key(self) -> tuple[str, ...]:
+    def _entry_key_of(self, lease: Any) -> tuple[str, ...]:
         """The MCP server entry the checkpoint writes to (GottZ/ctx#299): its name and a digest of
         what makes it one connection in Hermes — route and credentials, the fields Hermes compares
         before one profile adopts another profile's live connection of the same name
@@ -815,9 +815,11 @@ class CtxCheckpointMemoryProvider(CtxMemoryProvider):
         timeout) keeps the state; a changed route or key is another connection once Hermes
         reconnects. An OAuth entry is never adopted across profiles: it is keyed by the profile as
         well. Only compared, never logged; the digest is no copy of the key the entry carries. A
-        group binding writes over REST whatever the transport: its entry is the REST one."""
-        if self.transport == "rest" or self._group is not None:
-            return super()._entry_key()
+        group binding writes over REST whatever the transport: its entry is the REST one. ``lease``: the
+        call's snapshot (None: the binding now)."""
+        group = lease.group if lease is not None else self._group
+        if self.transport == "rest" or group is not None:
+            return super()._entry_key_of(lease)
         name = self._server_name()
         entry = _configured_server(_effective_config(), name)
         canonical = json.dumps(_connection_identity_of(entry), sort_keys=True, ensure_ascii=False, default=str)
@@ -966,26 +968,27 @@ class CtxCheckpointMemoryProvider(CtxMemoryProvider):
         forget = getattr(self._client, "forget_host_refusal", None)
         if callable(forget):
             forget()
-        # The head this checkpoint records belongs to the binding it started under, even when the
-        # instance is built again before it ends: never named to the next binding.
-        binding = self._pointer_binding()
+        # The head this checkpoint records belongs to the snapshot it ran on (binding, home, session
+        # root) and is the one it wrote, even when the instance is built again before it ends.
+        call = _CheckpointCall(home=self._hermes_home, root=self._checkpoint_root())
         try:
-            receipt_text = super().on_pre_compress(
-                messages, require_checkpoint=require_checkpoint, tool_evidence=tool_evidence, **kwargs
+            receipt_text = self._run_checkpoint(
+                call, messages, require_checkpoint=require_checkpoint, tool_evidence=tool_evidence, **kwargs
             )
         except Exception as exc:
-            self._record_outcome(bool(require_checkpoint), exc, binding)
+            self._record_outcome(bool(require_checkpoint), exc, call)
             raise
-        self._record_outcome(bool(require_checkpoint), self._last_chain_error, binding)
+        self._record_outcome(bool(require_checkpoint), call.error, call)
         return receipt_text
 
-    def _record_outcome(self, required: bool, error: Exception | None, binding: str | None = None) -> None:
+    def _record_outcome(self, required: bool, error: Exception | None, call: Any = None) -> None:
         """Outcome file + user notice. Never raises: it must not turn a checkpoint into a failure,
-        nor replace the exception a failed one raises. ``binding``: the pointer binding the
-        checkpoint started under (default: the binding now)."""
+        nor replace the exception a failed one raises. ``call``: the checkpoint (its snapshot, the
+        receipt it wrote; default: what the instance holds now)."""
         try:
-            receipt = self._last_chain_receipt
-            skipped = "" if (error is not None or receipt is not None) else self._skip_reason()
+            lease = call.lease if call is not None else None
+            receipt = call.receipt if call is not None else self._last_chain_receipt
+            skipped = "" if (error is not None or receipt is not None) else self._skip_reason(lease)
             secrets = self._bound_secrets() if error is not None else ()
             outcome = _st.checkpoint_outcome(
                 required=required,
@@ -997,12 +1000,18 @@ class CtxCheckpointMemoryProvider(CtxMemoryProvider):
             )
             # The chain's head is kept even when a later step of the same call failed (required
             # facts): it is durable in ctx and the read entry of this root session.
+            if lease is not None:
+                home, root = lease.home, lease.root
+            elif call is not None:
+                home, root = call.home, call.root
+            else:
+                home, root = self._hermes_home, self._checkpoint_root()
             _st.record_checkpoint(
-                self._hermes_home,
+                home,
                 outcome,
-                root=self._checkpoint_root(),
+                root=root,
                 head_id=str(receipt.head_id or "") if receipt is not None else "",
-                binding=binding if binding is not None else self._pointer_binding(),
+                binding=self._pointer_binding(lease),
             )
             if outcome["error"]:
                 self._notify_user(_st.failure_warning(outcome, self._server_name()))
@@ -1013,8 +1022,10 @@ class CtxCheckpointMemoryProvider(CtxMemoryProvider):
         except Exception:
             logger.debug("ctx_checkpoint: checkpoint outcome not recorded", exc_info=True)
 
-    def _skip_reason(self) -> str:
-        if not (self._active and self._client):
+    def _skip_reason(self, lease: Any = None) -> str:
+        """Why a checkpoint wrote no chain, for the binding of ``lease`` (the call's snapshot; None:
+        it had none)."""
+        if lease is None or not (lease.active and lease.client):
             return "the provider is not connected"
         if self.pre_compress_checkpoint_api_version < 2:
             return "checkpoint_mode: off"
@@ -1073,17 +1084,19 @@ class CtxCheckpointMemoryProvider(CtxMemoryProvider):
 
     # -- checkpoint read path (system prompt block, receipt) -----------------------
 
-    def _pointer_binding(self) -> str:
+    def _pointer_binding(self, lease: Any = None) -> str:
         """What a recorded head belongs to: transport, ctx server (MCP entry name or REST base
         URL) and chain category, as a digest. A head written through another binding is not
-        named — its id would not resolve there, or the search would run in another category."""
-        group = self._group
+        named — its id would not resolve there, or the search would run in another category.
+        ``lease``: the call's snapshot (None: the binding now)."""
+        group = lease.group if lease is not None else self._group
         rest = self.transport == "rest" or group is not None
-        server = self._base_url if rest else self._server_name()
+        base_url = lease.base_url if lease is not None else self._base_url
+        server = base_url if rest else self._server_name()
         raw = f"{'rest' if rest else self.transport}\0{server}\0{self._checkpoint_category()}"
         if group is not None:  # a group's head is its own: key, platform, server and group
             context = group.context
-            key = hashlib.sha256(self._api_key.encode("utf-8")).hexdigest()
+            key = lease.key_digest if lease is not None else hashlib.sha256(self._api_key.encode("utf-8")).hexdigest()
             raw += f"\0{key}\0{context.platform}\0{context.scope_id}\0{context.group}"
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
@@ -1107,8 +1120,8 @@ class CtxCheckpointMemoryProvider(CtxMemoryProvider):
         server = self._server_name()
         return _cp.mcp_read_tools(mcp_tool_name(server, "get"), mcp_tool_name(server, "search"))
 
-    def _receipt_read_path(self, head_id: str, root: str) -> str:
-        if not self._chain_readable():
+    def _receipt_read_path(self, head_id: str, root: str, lease: Any = None) -> str:
+        if not self._chain_readable(lease):
             return ""
         return _cp.read_path(self._read_tools(), head_id=head_id, category=self._checkpoint_category())
 

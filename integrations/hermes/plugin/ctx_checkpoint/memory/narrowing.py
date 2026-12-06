@@ -126,10 +126,29 @@ class _Proof:
     answer: Mapping[str, Any] | None = None
     failure: tuple[str, int | None, str] | None = None
     budget: float | None = None
+    answered_at: float = 0.0  # time.monotonic() when the server gave the answer
 
     def serves(self, now: float, left: float) -> bool:
         """Whether this proof answers a caller with ``left`` seconds of budget at ``now``."""
         return self.expires > now and (self.budget is None or left <= self.budget)
+
+
+class _Answer(dict):
+    """A raw ``whoami`` answer as :func:`whoami_raw` returns it: a plain mapping, which also knows when
+    the server gave it (``answered_at``, ``time.monotonic()``) — a remembered answer keeps the time of
+    its request (:func:`answered_at`)."""
+
+    __slots__ = ("answered_at",)
+
+    def __init__(self, answer: Mapping[str, Any], at: float) -> None:
+        super().__init__(answer)
+        self.answered_at = at
+
+
+def answered_at(answer: Any) -> float | None:
+    """When the server gave a raw answer of :func:`whoami_raw` (``time.monotonic()``); None for any
+    other mapping."""
+    return answer.answered_at if isinstance(answer, _Answer) else None
 
 
 _PROOFS: dict[tuple[str, str, str], _Proof] = {}
@@ -186,7 +205,7 @@ def whoami_raw(client: CtxClient, *, narrowed: bool, budget_s: float) -> Mapping
             if proof.failure is not None:
                 message, status, code = proof.failure
                 raise CtxApiError(message, status=status, code=code)
-            return copy.deepcopy(dict(proof.answer or {}))
+            return _Answer(copy.deepcopy(dict(proof.answer or {})), proof.answered_at)
         left = deadline - time.monotonic()
         if left <= 0 or not asking.wait(left):
             raise CtxApiError("connection error: timed out")  # this caller's budget, not the server's answer
@@ -215,8 +234,9 @@ def whoami_raw(client: CtxClient, *, narrowed: bool, budget_s: float) -> Mapping
             elif not exc.code:
                 _remember(slot, _Proof(expires=expires, failure=failure, budget=budget))
             raise
-        _remember(slot, _Proof(expires=time.monotonic() + PROOF_TTL_OK_S, answer=copy.deepcopy(dict(answer))))
-        return copy.deepcopy(dict(answer))
+        at = time.monotonic()
+        _remember(slot, _Proof(expires=at + PROOF_TTL_OK_S, answer=copy.deepcopy(dict(answer)), answered_at=at))
+        return _Answer(copy.deepcopy(dict(answer)), at)
     finally:
         with _PROOFS_LOCK:
             _ASKING.pop(slot, None)
@@ -257,11 +277,12 @@ def evaluate(raw_narrowed: Mapping[str, Any], raw_unnarrowed: Mapping[str, Any] 
     """E2 to E5 and E7 over raw answers, pure, without network (design 02 §3.3).
 
     E5 (every binding): the narrowed answer reports exactly the narrowing sent. E2: the tenant, when
-    expected, in every answer; restricted (``strict``) also ``admin: false``, ``role: member`` and
-    ``scope_narrowing: required`` in the unnarrowed answer (a narrowed answer always reports member and
-    no admin). E3: the group's write scope is the key's home; restricted also the key's write set
-    exactly ``{write}``, its unnarrowed read set exactly ``read ∪ {write}`` and ``confirm_writes``
-    off; unrestricted the read set within the key's. E4: the label, when expected, and always for
+    expected, in every answer; restricted (``strict``) also ``admin: false`` and ``role: member`` in the
+    unnarrowed answer (a narrowed answer always reports member and no admin) and ``scope_narrowing:
+    required`` in both (each answer comes from its own slot of the proof store). E3: the group's write
+    scope is the key's home; restricted also the key's write set exactly ``{write}``, its unnarrowed
+    read set exactly ``read ∪ {write}`` and ``confirm_writes`` off; unrestricted the read set within
+    the key's. E4: the label, when expected, and always for
     restricted groups. E7 (restricted): no foreign ctx key in the ``.env`` while the platform's
     toolsets read files or run commands. Restricted groups need an unnarrowed answer that reports no
     narrowing (and is of the same key, when both answers name it); without one E2 to E4 fail. A
@@ -318,8 +339,11 @@ def evaluate(raw_narrowed: Mapping[str, Any], raw_unnarrowed: Mapping[str, Any] 
             fail("E2", "admin false")
         if key_answer.get("role") != "member":
             fail("E2", "role member")
-        if key_answer.get("scope_narrowing") != "required":
-            fail("E2", "scope_narrowing required")
+    # Both answers report the key's scope_narrowing, and each comes from its own slot of the proof store
+    # (one can be remembered from before the key changed): a restricted proof needs both to say it.
+    judged = [answer for answer in (narrowed, key_answer) if answer is not None]
+    if expect.strict and any(answer.get("scope_narrowing") != "required" for answer in judged):
+        fail("E2", "scope_narrowing required")
 
     # E3: the write scope is the key's home; restricted: the key's sets exactly the group's.
     if write is None:
@@ -387,6 +411,7 @@ __all__ = [
     "Expect",
     "Narrowing",
     "VerifyResult",
+    "answered_at",
     "evaluate",
     "expected_label",
     "key_digest",

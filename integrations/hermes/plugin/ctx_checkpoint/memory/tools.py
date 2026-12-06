@@ -199,22 +199,31 @@ def _safe(provider, text: Any) -> str:
     return redact_error_text(text, _bound_secrets(provider))
 
 
-def _tool_client(provider, tool_name: str) -> tuple[Any, str]:
-    """The client the tool goes through and, without one, why not (``""``: not active). The
-    provider picks it (``_tool_client``: a group binding reads through its read client and stores
-    through its store client); a provider without that pick has its one client."""
-    pick = getattr(provider, "_tool_client", None)
+# A provider that names no access context for its tool client: its writes take the provider's tags now.
+_TAGS_NOW: Any = object()
+
+
+def _tool_client(provider, tool_name: str) -> tuple[Any, str, Any]:
+    """The client the tool goes through and, without one, why not (``""``: not active), and the access
+    context of the snapshot the client came from (its writes are tagged with it). The provider picks
+    them (``_tool_binding``: a group binding reads through its read client and stores through its store
+    client; ``_tool_client`` without a context); a provider without that pick has its one client."""
+    pick = getattr(provider, "_tool_binding", None)
     if callable(pick):
         return pick(tool_name)
-    return (provider._client, "") if provider._active and provider._client else (None, "")
+    pick = getattr(provider, "_tool_client", None)
+    if callable(pick):
+        return (*pick(tool_name), _TAGS_NOW)
+    client = provider._client if provider._active and provider._client else None
+    return client, "", _TAGS_NOW
 
 
-def _write_tags(provider, agent_tags: Any, hook: str) -> list[str]:
-    """The tags of a write: the provider's (with the access group's ``server:``/``group:``) or the
-    origin tags alone."""
+def _write_tags(provider, agent_tags: Any, hook: str, context: Any = _TAGS_NOW) -> list[str]:
+    """The tags of a write: the provider's (with the ``server:``/``group:`` of ``context``, the access
+    group of the call's snapshot) or the origin tags alone."""
     tags_of = getattr(provider, "_write_tags", None)
     if callable(tags_of):
-        return tags_of(agent_tags, hook)
+        return tags_of(agent_tags, hook) if context is _TAGS_NOW else tags_of(agent_tags, hook, context)
     return merge_tags(agent_tags, getattr(provider, "_profile", "default"), hook)
 
 
@@ -222,14 +231,14 @@ def handle_tool_call(provider, tool_name: str, args: dict[str, Any], **kwargs) -
     """Dispatch a tool call on behalf of the provider instance. Every error text in the result
     and in the log is redacted (:func:`_safe`); a DEBUG line carries the redacted traceback
     instead of ``exc_info``, whose rendering would chain the raw texts."""
-    client, refusal = _tool_client(provider, tool_name)
+    client, refusal, context = _tool_client(provider, tool_name)
     if client is None:
         return tool_error(refusal or "CTX provider is not active (check CTX_BASE_URL/CTX_KEY and server reachability)")
     try:
         if tool_name == "ctx_query":
             return _tool_query(provider, client, args)
         if tool_name == "ctx_store":
-            return _tool_store(provider, client, args)
+            return _tool_store(provider, client, args, context)
         if tool_name == "ctx_search":
             return _tool_search(provider, client, args)
         if tool_name == "ctx_get":
@@ -321,7 +330,7 @@ def _tool_query(provider, client, args: dict[str, Any]) -> str:
     return json.dumps(result, ensure_ascii=False)
 
 
-def _tool_store(provider, client, args: dict[str, Any]) -> str:
+def _tool_store(provider, client, args: dict[str, Any], context: Any = _TAGS_NOW) -> str:
     category = str(args.get("category") or "").strip()
     title = str(args.get("title") or "").strip()
     content = str(args.get("content") or "").strip()
@@ -362,7 +371,7 @@ def _tool_store(provider, client, args: dict[str, Any]) -> str:
         title,
         content,
         sensitivity=sensitivity or provider._config.get("sensitivity_default"),
-        tags=_write_tags(provider, args.get("tags"), "tool"),
+        tags=_write_tags(provider, args.get("tags"), "tool", context),
         **extra,
     )
     if not data.get("success"):

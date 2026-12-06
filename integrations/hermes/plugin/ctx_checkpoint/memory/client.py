@@ -523,8 +523,6 @@ class CtxClient:
         refusal of an accepted narrowing too, the refusals of the narrowing itself not; neither is read)."""
         if self._url_refused:
             raise CtxApiError(BASE_URL_REFUSED)
-        if self._narrowing_lost:
-            raise self.narrowing_lost_error()
         narrowing = None if unnarrowed else self._narrowing
         url = f"{self._base}{path}"
         headers = {
@@ -545,6 +543,8 @@ class CtxClient:
 
         for attempt in (0, 1):  # one retry on 429 (per-key write rate limit) or 409 write_conflict
             failure: CtxApiError | None = None
+            if self._narrowing_lost:  # before every attempt: another call of this client may have lost it
+                raise self.narrowing_lost_error()
             if self._before_send is not None:
                 self._before_send()  # before every attempt; what it raises leaves this request unsent
             try:

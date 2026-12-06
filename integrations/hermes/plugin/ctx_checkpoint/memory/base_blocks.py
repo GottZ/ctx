@@ -20,8 +20,8 @@ Order of a call, each step before the next touches a secret or the network:
 3. the markers this group's session raises, raised and read back on disk (``access.markers_held``, the
    rule of the provider's ``initialize``; their lock waited for within the call's budget), before the
    render cache is asked: not on disk (a full disk, a busy lock, an unreadable ``ctx_state``) means no
-   text and no request (``BaseBlocksUnavailable``), and a check that found them is reused for
-   ``MARKERS_HELD_S`` (markers only rise). Then the URL (a ``base_url`` field names an ``https``
+   text and no request (``BaseBlocksUnavailable``); within ``MARKERS_HELD_S`` of a check that found
+   them a call only reads them back, without their lock. Then the URL (a ``base_url`` field names an ``https``
    value), then the key, then the E7 inputs of the
    profile: the expectation the binding is judged by. The render cache key is that whole expectation
    (URL, key digest, fields, strictness, tenant, label, server, E7 inputs), so a cached text is only
@@ -39,6 +39,7 @@ import asyncio
 import concurrent.futures
 import contextvars
 import hashlib
+import itertools
 import json
 import logging
 import threading
@@ -153,11 +154,15 @@ class _Plan:
 _LOCK = threading.RLock()
 _POOL: concurrent.futures.ThreadPoolExecutor | None = None
 _POOL_SIZE = 0
-# Render cache: full key -> (expiry on ``_now()``, text); least recently used first.
-_CACHE: OrderedDict[tuple[Any, ...], tuple[float, str]] = OrderedDict()
+# Render cache: full key -> (expiry on ``_now()``, text, the number of the fetch that read it); least
+# recently used first.
+_CACHE: OrderedDict[tuple[Any, ...], tuple[float, str, int]] = OrderedDict()
 _CACHE_LIMIT = 0
-# Fetches on their way: full key -> (future, the deadline of the call that started it).
-_INFLIGHT: dict[tuple[Any, ...], tuple[concurrent.futures.Future, float]] = {}
+# Fetches on their way: full key -> (future, the deadline of the call that started it, its number).
+_INFLIGHT: dict[tuple[Any, ...], tuple[concurrent.futures.Future, float, int]] = {}
+# Every fetch is numbered when it starts: a text is kept only while no fetch of its key that started
+# later has kept its own or is on its way (a late fetch never replaces a newer text).
+_FETCHES = itertools.count(1)
 _WARNED: set[tuple[str, ...]] = set()
 # The render cache's clock (a seam: the loop's own clock must stay the real one).
 _now = time.monotonic
@@ -170,11 +175,11 @@ REPORTS_WAITING_MAX = 4096
 # group without base blocks reports only when it differs (the hot paths stay one dict lookup).
 _REPORTED: dict[tuple[str, str, str, str], str | None] = {}
 REPORTED_MAX = 65_536
-# A check that found a home's markers on disk (``access.markers_held``) is reused this long, on the
-# render cache's clock: markers only rise, so a reuse misses nothing but a lowering within it (``access
-# reset-marker``, the file or ``ctx_state`` removed; the provider's ``initialize`` reads them anew for
-# every session). The slots (home and the markers checked) are cleared whole when there are more than
-# ``MARKERS_HELD_MAX``.
+# A check that raised and found a home's markers on disk (``access.markers_held``) spares the next calls
+# its lock and write this long, on the render cache's clock: they only read the markers back
+# (``access.markers_on_disk``), so a lowering within it (``access reset-marker``, the file or
+# ``ctx_state`` removed or unreadable) is seen by the next call, which then checks in full. The slots
+# (home and the markers checked) are cleared whole when there are more than ``MARKERS_HELD_MAX``.
 MARKERS_HELD_S = 5.0
 MARKERS_HELD_MAX = 65_536
 _MARKERS_HELD: dict[tuple[str, tuple[str, ...]], float] = {}
@@ -238,16 +243,22 @@ def _cached(key: tuple[Any, ...]) -> str | None:
         return entry[1]
 
 
-def _remember(plan: _Plan, text: str) -> None:
-    """Keep *text* for ``base_cache_s``; the cache holds the largest ``base_cache_entries`` a serving
-    profile set, least recently used out first."""
+def _remember(plan: _Plan, text: str, number: int) -> bool:
+    """Keep *text*, read by fetch *number*, for ``base_cache_s``, unless a fetch of the same key that
+    started later kept its text or is on its way (False: superseded, nothing kept); the cache holds the
+    largest ``base_cache_entries`` a serving profile set, least recently used out first."""
     global _CACHE_LIMIT
     with _LOCK:
+        newer = _INFLIGHT.get(plan.key)
+        kept = _CACHE.get(plan.key)
+        if (newer is not None and newer[2] > number) or (kept is not None and kept[2] > number):
+            return False
         _CACHE_LIMIT = max(_CACHE_LIMIT, plan.cache_entries)
-        _CACHE[plan.key] = (_now() + plan.cache_s, text)
+        _CACHE[plan.key] = (_now() + plan.cache_s, text, number)
         _CACHE.move_to_end(plan.key)
         while len(_CACHE) > _CACHE_LIMIT:
             _CACHE.popitem(last=False)
+        return True
 
 
 def reset_state() -> None:
@@ -442,7 +453,10 @@ def _profile_base_url(home: str) -> str:
 
 def _refused(error: CtxApiError) -> bool:
     """A failure that says this binding gets no text (a key or narrowing the server refuses, a lost
-    narrowing), as against one to try again later (network, time, 429, 5xx)."""
+    narrowing), as against one to try again later (network, time, 429, 5xx: a 5xx is the server's
+    failure whatever code it carries, ctx answers one with ``internal``)."""
+    if error.status is not None and error.status >= 500:
+        return False
     if error.code == "narrowing_lost" or error.status in (401, 403):
         return True
     return bool(error.code) and error.permanent
@@ -465,7 +479,8 @@ def _markers_held(request: _Request, home: str, deadline: float) -> bool:
     """Step 3's markers on the pool: whether the markers this group's session raises are on disk in the
     serving profile's home (``access.markers_held`` with ``access.seen_markers``, as the provider's
     ``initialize`` decides it), raised now when they are not, their lock waited for at most until
-    ``deadline``. A check that found them is reused for :data:`MARKERS_HELD_S`.
+    ``deadline``. Within :data:`MARKERS_HELD_S` of a check that found them, a call only reads them back
+    (``access.markers_on_disk``); one that no longer finds them checks in full.
 
     The hook knows the group's restriction, not the profile's: ``restricted_seen`` only for a group the
     core told is restricted (``initialize`` gets that as a bool; a restriction not told never raises the
@@ -483,8 +498,9 @@ def _markers_held(request: _Request, home: str, deadline: float) -> bool:
     needed = access.seen_markers({}, access.Decision("group", "base blocks", context=context, strict=known))
     slot = (home, tuple(sorted(name for name, wanted in needed.items() if wanted)))
     with _LOCK:
-        if _MARKERS_HELD.get(slot, 0.0) > _now():
-            return True
+        reused = _MARKERS_HELD.get(slot, 0.0) > _now()
+    if reused and access.markers_on_disk(home, needed):
+        return True  # raised within the reuse and still on disk now: no lock, no write
     if not access.markers_held(home, needed, wait_s=_left(deadline)):
         return False
     with _LOCK:
@@ -647,10 +663,11 @@ def _prove(request: _Request, expected: _Expectation, settings: Mapping[str, Any
 # -- step 4: fetch, E6, render -------------------------------------------------------------------------------
 
 
-def _fetch(plan: _Plan, deadline: float, request: _Request) -> str:
-    """One fetch of the plan's blocks through the read narrowing, E6 per block, the text rendered and
-    kept in the render cache, its outcome recorded for the request's group. A transient failure or an
-    entry that is no answer raises: never a partial text."""
+def _fetch(plan: _Plan, deadline: float, request: _Request, number: int) -> str:
+    """One fetch (*number*) of the plan's blocks through the read narrowing, E6 per block, the text
+    rendered and kept in the render cache, its outcome recorded for the request's group; a fetch a later
+    one superseded keeps and records nothing (its callers still get its text). A transient failure or
+    an entry that is no answer raises: never a partial text."""
     try:
         entries = plan.client.get_blocks(plan.ids, timeout=_left(deadline))
     except CtxApiError as exc:
@@ -693,7 +710,8 @@ def _fetch(plan: _Plan, deadline: float, request: _Request) -> str:
             ", ".join(f"{block_id} ({reason})" for block_id, reason in sorted(skipped.items())),
         )
     # A whole text that arrives after its waiter's budget is still kept: the next call is a hit.
-    _remember(plan, text)
+    if not _remember(plan, text, number):
+        return text
     if text:
         outcome = {"state": "delivered", "loaded": len(blocks), "skipped": skipped}
         _report(request, {**outcome, "cut": text.endswith(TRUNCATED_MARK)})
@@ -741,11 +759,12 @@ def _answer(
         else:
             joined = None
             own: concurrent.futures.Future = concurrent.futures.Future()
-            _INFLIGHT[plan.key] = (own, deadline)
+            number = next(_FETCHES)
+            _INFLIGHT[plan.key] = (own, deadline, number)
     if joined is not None:
         return joined
     try:
-        text = _fetch(plan, deadline, request)
+        text = _fetch(plan, deadline, request, number)
     except BaseException as exc:
         own.set_exception(exc)
         raise

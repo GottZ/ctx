@@ -434,7 +434,7 @@ What fails is named with the value it expected (`access status`, `access check`)
 | Rule | Holds when | For |
 |---|---|---|
 | E1 | the fields above are set and well formed; `write` not in `read`; `key` is `CTX_KEY_<server id>_…` | restricted |
-| E2 | the key's tenant is `tenant`; it is no ctx server admin, its role is `member`, and it requires narrowing (`scope_narrowing: required`) | restricted (tenant: every group that sets it) |
+| E2 | the key's tenant is `tenant`; it is no ctx server admin, its role is `member`, and it requires narrowing (`scope_narrowing: required`, in the narrowed and the unnarrowed answer) | restricted (tenant: every group that sets it) |
 | E3 | `write` is the key's home scope; the key writes exactly `write`, reads exactly `read` plus `write` (an incoming tenant grant fails this) and does not stage its writes (`confirm_writes`) | restricted; for an unrestricted group the write client checks the home scope before its first write, and ctx refuses a `read` outside the key |
 | E4 | the key's label is `hermes:<platform>:<server id>:<profile>` (a profile name that makes it longer than 100 characters is replaced by `#` and 16 hex digits of its SHA-256) | restricted |
 | E5 | the narrowed `whoami` reports exactly the narrowing sent, and every answer echoes it | every group |
@@ -459,9 +459,11 @@ agent before a turn). A profile that has served a
 restricted group gets no ctx for any session without its group, on any Hermes. Both are markers in
 `ctx_state/access-mode.json` (`governed_seen`, `restricted_seen`): they only rise, survive the state
 pruning, and only `hermes ctx_checkpoint access reset-marker` lowers them. A session of a governed group
-is served only once the markers it raises are on disk: while `ctx_state` cannot be written (a full disk,
-a lock another process holds, a file where the directory belongs), that session gets no ctx, its base
-blocks included, and the next `initialize` tries again (the base-block hook on a later turn). The hook
+is served only once the markers it raises are on disk, each an explicit `true` in the file (a file that
+is empty, broken or names no `true` for it is rewritten first): while `ctx_state` cannot be written (a
+full disk, a lock another process holds, a file where the directory belongs), that session gets no ctx,
+its base blocks included (the hook reads the markers back on every call), and the next `initialize`
+tries again (the base-block hook on a later turn). The hook
 knows the group's restriction, not the profile's: a session of an unrestricted group in a profile that
 also serves a restricted group can get its base blocks while `governed_seen` is on disk and
 `restricted_seen` cannot be written.
@@ -681,8 +683,11 @@ ok as well (`access_unreadable`). Without access groups the report is as before.
 checkpoint chain plans its writes per minute below the write limit its key's `whoami` reports
 (`rate_limit_write`, ctx 5.95.0 or later), keeping 3 writes of the window for other writes of the key:
 the window shrinks when the limit minus 3 is below what the chain plans (`max_parts` + 2, so below 85
-with the default 80); `0` is no limit, and a server without the field leaves the window as in 0.19.1. ctx keys that limit by the key's home scope: a group key gets a lower limit through a
-settings write with a tenant-admin key of the group's home scope, or ctx's global setting.
+with the default 80); `0` is no limit, and a server without the field leaves the window as in 0.19.1.
+Every chain of the key in the process plans below the limit of the latest `whoami` answer any of them
+saw (a session bound before a change keeps no older limit). ctx keys that limit by the key's home
+scope: a group key gets a lower limit through a settings write with a tenant-admin key of the group's
+home scope, or ctx's global setting.
 
 ### What this does not promise
 
