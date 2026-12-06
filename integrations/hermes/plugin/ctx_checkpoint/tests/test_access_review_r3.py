@@ -675,6 +675,8 @@ def test_a_checkpoint_reports_its_write_limit_to_its_own_server_entry_only(world
     _joined(t1, box)
     pc._settle(provider)
     assert mods_entry.capped(97) == 7, "another key's limit was reported to the mods entry"
+    ops_entry = _cp.entry_state(("rest", fake.url, _sha(pc.OPS_A_KEY)))
+    assert ops_entry is not mods_entry and ops_entry.capped(97) == 37, "the ops run reports the ops key's limit"
 
 
 def test_a_writer_does_not_report_a_limit_older_than_the_one_its_entry_holds(world, monkeypatch):
@@ -829,6 +831,47 @@ def test_a_compaction_of_one_binding_never_names_the_next_bindings_session_end_a
     digests = [b for b in fake.blocks.values() if b["scope"] == A_MODS and "mm line" in str(b["content"])]
     assert digests, "the mods session's end digest is stored"
     assert [d["metadata"].get("trigger") for d in digests] == ["end"], [d["metadata"] for d in digests]
+
+
+def _sha(key: str) -> str:
+    import hashlib
+
+    return hashlib.sha256(key.encode("utf-8")).hexdigest()
+
+
+def test_a_remembered_proof_answer_keeps_the_time_of_its_request_for_the_write_limit(world, monkeypatch):
+    """A second session's write client proof takes the answer the proof store remembers from the
+    first session's (limit 40); another writer of the key has seen 10 since. The remembered answer is
+    older than that, so it must not lift the entry's plan."""
+    import time
+
+    fake, _host, home = world
+    monkeypatch.setattr(pc._PKG, "_host_compaction_wait_s", lambda: None, raising=False)
+    fake.rate_limit_write = 40
+    first = _ops(home)
+    assert _checkpoint(first, "a")
+    entry = _cp.entry_state(first._entry_key())
+    assert entry.capped(97) == 37
+    entry.report_write_limit(10, time.monotonic())  # another writer of the key saw 10 since
+    second = _ops(home)
+    assert _checkpoint(second, "b")
+    assert entry.capped(97) == 7, "the remembered answer of 40 counted as a new one"
+
+
+def test_a_recall_of_a_replaced_binding_leaves_the_recall_indicator_of_the_current_one(world, monkeypatch):
+    fake, host, home = world
+    _add_mods(fake, host)
+    provider = _ops(home)
+    arrived, go = _gate_barrier(monkeypatch)
+    t1, box = _run(lambda: provider.prefetch("plans?"))
+    assert arrived.wait(WAIT_S)
+    _reinit_mods(provider, home)
+    assert "bravo knowledge" in provider.prefetch("plans?")
+    shown = provider.recall_status()
+    assert shown is not None and shown.count >= 1
+    go.set()
+    assert _joined(t1, box) == ""
+    assert provider.recall_status() == shown, "the ops call reset the mods turn's recall indicator"
 
 
 def ah_home():
