@@ -4,8 +4,10 @@ and the proof that ties a key whose answer was lost to the run that made it."""
 
 from __future__ import annotations
 
+import json
 import urllib.error
 import urllib.request
+import uuid
 
 import pytest
 from fakes import access_host as ah
@@ -240,3 +242,123 @@ def test_a_variable_one_line_sets_is_no_duplicate(ctx, tmp_path):
     assert _provision(home) == 0
     (key,) = _active(ctx)
     assert cli._env_values(str(home)) == {f"{VAR}_OLD": "1", VAR: key.secret}
+
+
+# -- finding 4816707266: the records of the profile home at the target's size, never overwritten -------
+# ctx_state/access-provision.keys holds one record per key the home made (about 250 bytes; 261 fit in
+# the 64 KiB the status files are read with, 157 of the longest form). Read through the status reader, a
+# larger file read as empty, and the next write replaced it with one record: every other group lost the
+# record that ties its key to it. A file that cannot be read was overwritten the same way.
+
+OTHER_CTX = "https://another-ctx.example"
+
+
+def _records(home):
+    return json.loads((home / "ctx_state" / cli.KEYS_FILE).read_text(encoding="utf-8"))
+
+
+def _seed(home, count, *, url=OTHER_CTX):
+    """*count* records of the longest form for keys of another ctx server, written as the home writes
+    them (the status writer: one JSON object, keys sorted)."""
+    records = {
+        str(uuid.UUID(int=index + 1)): {
+            "label": f"hermes:{'x' * 32}:{10**19 + index}:{'p' * 64}",
+            "platform": "x" * 32,
+            "server": str(10**19 + index),
+            "group": "g" * 32,
+            "variable": f"CTX_KEY_{10**19 + index}_{'P' * 34}"[:64],
+            "digest": "0123456789abcdef",
+            "url": url,
+            "tenant": "t",
+        }
+        for index in range(count)
+    }
+    path = home / "ctx_state" / cli.KEYS_FILE
+    path.parent.mkdir(parents=True, exist_ok=True)
+    cli._status._write_json_file(
+        path, {**json.loads(path.read_text(encoding="utf-8")), **records} if path.exists() else records
+    )
+    return set(records)
+
+
+def test_records_of_the_target_size_are_kept_and_still_rotate(ctx, tmp_path):
+    """2 000 groups of other servers recorded in one profile home (the target: 1 000 servers, 2 000
+    groups): a run for another server keeps every record, and the first group still rotates with
+    --replace, which only its record allows."""
+    home = _home(tmp_path)
+    assert _provision(home, server="discord:1") == 0
+    seeded = _seed(home, 2000)
+    assert (home / "ctx_state" / cli.KEYS_FILE).stat().st_size > 64 * 1024
+    assert _provision(home) == 0
+    records = _records(home)
+    assert seeded <= set(records) and len(records) == 2002, len(records)
+    assert _provision(home, "members", "--replace", server="discord:1") == 0
+    assert seeded <= set(_records(home))
+
+
+@pytest.mark.parametrize("name", [cli.KEYS_FILE, cli.PENDING_FILE])
+@pytest.mark.parametrize("damage", ["cut-off", "too-large", "a-directory"])
+def test_a_record_file_that_cannot_be_read_is_not_replaced_and_nothing_is_sent(ctx, tmp_path, capsys, name, damage):
+    home = _home(tmp_path)
+    path = home / "ctx_state" / name
+    path.parent.mkdir(parents=True)
+    if damage == "a-directory":
+        path.mkdir()
+    else:
+        text = '{"0190-cut-off": {"label": "hermes:disc' if damage == "cut-off" else "{" + " " * (8 << 20) + "}"
+        path.write_text(text, encoding="utf-8")
+    before = None if path.is_dir() else path.read_bytes()
+    capsys.readouterr()
+    assert _provision(home) == 1
+    out = capsys.readouterr().out
+    assert name in out and "cannot be read" in out and "nothing was sent" in out, out
+    assert ctx.count() == 0 and (path.is_dir() if before is None else path.read_bytes() == before)
+
+
+def test_a_write_beyond_the_bound_leaves_the_records_readable(ctx, tmp_path, monkeypatch, capsys):
+    """The writer never writes what the reader would refuse: a run whose record would pass the bound
+    keeps the records as they were and names the key it could not record."""
+    home = _home(tmp_path)
+    seeded = _seed(home, 3)
+    before = (home / "ctx_state" / cli.KEYS_FILE).read_text(encoding="utf-8")
+    monkeypatch.setattr(cli, "PROVISION_STATE_MAX_BYTES", len(before.encode("utf-8")) + 64)
+    capsys.readouterr()
+    assert _provision(home) == 0
+    assert f"{cli.KEYS_FILE} does not record this key" in capsys.readouterr().out
+    assert set(_records(home)) == seeded
+
+
+def test_records_of_keys_ctx_no_longer_has_active_go_once_their_line_is_gone(ctx, tmp_path):
+    """Records of deactivated keys do not pile up: a run drops the record of a key of the same ctx and
+    tenant that its check did not find active, unless the key is still in its variable's line (a group
+    cut off at ctx rotates with --replace later). Records of another ctx stay."""
+    home = _home(tmp_path)
+    for server in ("1", "2", "3"):
+        assert _provision(home, server=f"discord:{server}") == 0
+    gone, cut = (_active(ctx, f"hermes:discord:{server}:members")[0] for server in ("2", "3"))
+    gone.active = cut.active = False  # deactivated by hand; server 2's line removed as well
+    (home / ".env").write_text(
+        "".join(line for line in _env(home).splitlines(keepends=True) if not line.startswith("CTX_KEY_2_")),
+        encoding="utf-8",
+    )
+    elsewhere = _seed(home, 1)
+    assert _provision(home, server="discord:4") == 0
+    records = _records(home)
+    assert gone.id not in records and cut.id in records and elsewhere <= set(records), records
+    assert len(records) == 4
+    assert _provision(home, "members", "--replace", server="discord:3") == 0
+
+
+def test_the_record_of_an_active_key_whose_line_is_gone_stays(ctx, tmp_path, capsys):
+    """Guard of the pruning: a key ctx still has active keeps its record although its line was removed
+    (by hand, or a run that stopped before its line), so the group is still told it can rotate it."""
+    home = _home(tmp_path)
+    assert _provision(home, server="discord:1") == 0
+    (first,) = _active(ctx, "hermes:discord:1:members")
+    (home / ".env").write_text("", encoding="utf-8")
+    assert _provision(home, server="discord:2") == 0
+    assert first.id in _records(home)
+    capsys.readouterr()
+    assert _provision(home, server="discord:1") == 1
+    out = capsys.readouterr().out
+    assert first.id in out and "of this group" in out and "--replace makes a new key" in out, out

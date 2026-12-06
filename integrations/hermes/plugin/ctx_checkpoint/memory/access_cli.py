@@ -40,7 +40,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Collection, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -102,13 +102,21 @@ REQUEST_ID = re.compile(r"^[0-9a-f]{32}$")
 _REQUEST_ID_BYTES = 16
 _SET_REQUEST_ID: contextvars.ContextVar[str] = contextvars.ContextVar("ctx_checkpoint_set_request_id", default="")
 # The keys this profile home made (in ctx_state/, a JSON object key id -> {"label", "platform", "server",
-# "group", "variable", "digest"}, the digest of the key as narrowing.key_digest gives it, never the key; no
-# .json name, so the state pruning keeps it), written when ctx answers the set. What ctx stores of a key
-# cannot tell its group: the label names server and profile, the home scope the group's name with "_" as
-# "-". --replace rotates only keys recorded here for the same platform, server and group (or explained by
-# that group's own stopped run); a run that wrote its .env line keeps only its key's record of the label.
+# "group", "variable", "digest", "url", "tenant"}, the digest of the key as narrowing.key_digest gives it,
+# never the key, and the ctx server URL and tenant slug the key was made at; no .json name, so the state
+# pruning keeps it), written when ctx answers the set. What ctx stores of a key cannot tell its group: the
+# label names server and profile, the home scope the group's name with "_" as "-". --replace rotates only
+# keys recorded here for the same platform, server and group (or explained by that group's own stopped
+# run). A run that wrote its .env line keeps only its key's record of the label, and drops the records of
+# keys of its ctx and tenant that its check did not find active and that no .env line holds any more.
 KEYS_FILE = "access-provision.keys"
-_KEY_RECORD = ("label", "platform", "server", "group", "variable", "digest")
+_KEY_RECORD = ("label", "platform", "server", "group", "variable", "digest", "url", "tenant")
+# The most bytes PENDING_FILE and KEYS_FILE may hold: a record of the longest form is about 600 bytes
+# (measured: 251 for a Discord server, a group and a profile of seven letters), so 8 MiB hold some 14 000
+# records, seven times the target of 2 000 groups in one profile home. A file that is larger, or that
+# cannot be read, is never taken for an empty one: provision refuses to run on it, and a write that would
+# pass the bound fails (the records stay as they were).
+PROVISION_STATE_MAX_BYTES = 8 * 1024 * 1024
 _STANDARD_KEYS = ("CTX_KEY", "CTX_API_KEY")
 _BASE36 = "0123456789abcdefghijklmnopqrstuvwxyz"
 _REVOKE = (
@@ -752,15 +760,45 @@ def _provision_lock(home: str) -> Iterator[None]:
         os.close(fd)  # releases the lock
 
 
+class _Unreadable(OSError):
+    """A file of :data:`PENDING_FILE` or :data:`KEYS_FILE` that exists and cannot be read."""
+
+
 def _state_records(home: str, name: str, fields: Sequence[str]) -> dict[str, dict[str, str]]:
-    """The entries of the JSON object in ``ctx_state/<name>`` with their string *fields* (a missing or
-    unreadable file: none)."""
-    data = _status._read_json_file(Path(home) / FACT_STATE_DIR / name)
+    """The entries of the JSON object in ``ctx_state/<name>`` with their string *fields* (a missing file:
+    none). :class:`_Unreadable` when the file exists but cannot be read, is larger than
+    :data:`PROVISION_STATE_MAX_BYTES` or holds no JSON object: it is never read as empty, so no write
+    replaces what it holds."""
+    path = Path(home) / FACT_STATE_DIR / name
+    try:
+        with path.open("rb") as handle:
+            raw = handle.read(PROVISION_STATE_MAX_BYTES + 1)
+    except FileNotFoundError:
+        return {}
+    except OSError as exc:
+        raise _Unreadable(f"{path} cannot be read ({type(exc).__name__})") from None
+    if len(raw) > PROVISION_STATE_MAX_BYTES:
+        raise _Unreadable(f"{path} cannot be read (more than {PROVISION_STATE_MAX_BYTES} bytes)")
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        data = None
+    if not isinstance(data, dict):
+        raise _Unreadable(f"{path} cannot be read (no JSON object)")
     entries: dict[str, dict[str, str]] = {}
-    for item, entry in (data if isinstance(data, Mapping) else {}).items():
+    for item, entry in data.items():
         if isinstance(entry, Mapping):
             entries[str(item)] = {field: entry[field] for field in fields if isinstance(entry.get(field), str)}
     return entries
+
+
+def _write_state(home: str, name: str, data: Mapping[str, Any]) -> None:
+    """*data* into ``ctx_state/<name>`` through the status writer (atomic, mode 0600); ``OSError`` without
+    a write when it would pass :data:`PROVISION_STATE_MAX_BYTES`, so the file stays one the reader takes."""
+    size = len(json.dumps(data, ensure_ascii=False, sort_keys=True).encode("utf-8"))  # as the writer dumps it
+    if size > PROVISION_STATE_MAX_BYTES:
+        raise OSError(f"{FACT_STATE_DIR}/{name} would hold {size} bytes, more than {PROVISION_STATE_MAX_BYTES}")
+    _status._write_json_file(Path(home) / FACT_STATE_DIR / name, data)
 
 
 def _stopped_runs(home: str) -> dict[str, dict[str, str]]:
@@ -782,7 +820,7 @@ def _record_run(home: str, label: str, *, sent: bool, group: str = "", request: 
         runs[label]["id"] = key_id
     elif sent:
         runs[label] = {"sent": _status._now_text(), "group": group, "request": request}
-    _status._write_json_file(Path(home) / FACT_STATE_DIR / PENDING_FILE, runs)
+    _write_state(home, PENDING_FILE, runs)
 
 
 def _made_keys(home: str) -> dict[str, dict[str, str]]:
@@ -790,15 +828,30 @@ def _made_keys(home: str) -> dict[str, dict[str, str]]:
     return _state_records(home, KEYS_FILE, _KEY_RECORD)
 
 
-def _record_key(home: str, key_id: str, record: Mapping[str, str], *, last: bool) -> None:
+def _record_key(
+    home: str, key_id: str, record: Mapping[str, str], *, last: bool, live: Collection[str] | None = None
+) -> None:
     """Record that this home made *key_id* for *record*'s group; *last* (its ``.env`` line is written):
-    the other records of its label go, since ctx keeps no other active key of a label after a set.
-    Raises ``OSError`` on a failed write."""
+    the other records of its label go, since ctx keeps no other active key of a label after a set, and
+    with *live* (the ids of the active keys the run's check listed) so do the records of keys of the same
+    ctx and tenant that are not among them and that no ``.env`` line holds: they tie no key to a group any
+    more. Raises ``OSError`` on a failed write (:class:`_Unreadable`: the file is not replaced)."""
     records = _made_keys(home)
     if last:
-        records = {item: entry for item, entry in records.items() if entry.get("label") != record.get("label")}
+        lines = {(name, narrowing.key_digest(value)) for name, value in _env_values(home).items() if value}
+        records = {
+            item: entry
+            for item, entry in records.items()
+            if entry.get("label") != record.get("label")
+            and not (
+                live is not None
+                and (entry.get("url"), entry.get("tenant")) == (record["url"], record["tenant"])
+                and item not in live
+                and (entry.get("variable"), entry.get("digest")) not in lines
+            )
+        }
     records[key_id] = {field: str(record[field]) for field in _KEY_RECORD}
-    _status._write_json_file(Path(home) / FACT_STATE_DIR / KEYS_FILE, records)
+    _write_state(home, KEYS_FILE, records)
 
 
 def _of_group(entry: Mapping[str, str] | None, group: tuple[str, str, str]) -> bool:
@@ -1054,6 +1107,15 @@ def _provision_locked(
     check, the retired keys of a stopped run, the set at ctx, the ``.env`` line and the record of the run
     — so a second run in this home sees what the first committed, and the ``.env`` ends with the key ctx
     committed last. Then the fields."""
+    try:  # before anything is sent: a record file that cannot be read is never replaced as an empty one
+        stopped, made = _stopped_runs(home).get(label), _made_keys(home)
+    except _Unreadable as exc:
+        print(
+            f"  ✗ {exc}: it holds what this profile recorded of its runs and of the keys it made, and is not "
+            "replaced while it cannot be read; repair it, or move it aside (a key only it tied to its group is "
+            "then replaced by hand); nothing was sent"
+        )
+        return 1
     try:
         slug = _tenant_slug(url, admin_key)
     except ValueError:  # a URL CtxClient does not take (no http(s), no host)
@@ -1073,6 +1135,7 @@ def _provision_locked(
             f"own nor the knowledge scope, and only scopes of tenant {slug}; nothing was created"
         )
         return 1
+    live: set[str] = set()  # the ids of the active keys the check lists
     try:
         conflict, found = _key_conflict(
             url,
@@ -1083,9 +1146,10 @@ def _provision_locked(
             variable=variable,
             env_value=_env_values(home).get(variable, ""),
             replace=args.replace,
-            stopped=_stopped_runs(home).get(label),
-            made=_made_keys(home),
+            stopped=stopped,
+            made=made,
             group=(platform, scope_id, group),
+            live=live,
         )
     except ValueError:  # a URL CtxClient does not take (no http(s), no host)
         print(f"  ✗ {_status.display_url(url) or url!r} is no http(s) URL of a ctx server; nothing was sent")
@@ -1101,10 +1165,10 @@ def _provision_locked(
     # replace_label, so a key made since by anyone is ctx's 409, not deactivated); else the stopped run's
     replace_label, stopped_keys = (bool(found), []) if args.replace else (False, found)
     identity = {"label": label, "platform": platform, "server": scope_id, "group": group, "variable": variable}
+    identity.update(url=url, tenant=slug)  # where the key lives: a later run prunes only its own ctx's records
     if replace_label:  # a key only the stopped run's note proved (its answer was lost): recorded before the set,
-        recorded = _made_keys(home)  # so a set that fails now does not lose the proof with the note
-        for key_id in found:
-            if key_id not in recorded:
+        for key_id in found:  # so a set that fails now does not lose the proof with the note
+            if key_id not in made:
                 with contextlib.suppress(OSError):
                     _record_key(home, key_id, {**identity, "digest": ""}, last=False)
     for key_id in stopped_keys:  # the key a stopped run of this home made, by id (never the label's others)
@@ -1203,8 +1267,12 @@ def _provision_locked(
         _record_run(home, label, sent=False)
     if isinstance(key_id, str) and key_id:
         with contextlib.suppress(OSError):
-            _record_key(home, key_id, record, last=True)
-    if not (isinstance(key_id, str) and key_id in _made_keys(home)):
+            _record_key(home, key_id, record, last=True, live=live)
+    try:
+        recorded = isinstance(key_id, str) and key_id in _made_keys(home)
+    except OSError:
+        recorded = False
+    if not recorded:
         print(
             f"  ⚠ {FACT_STATE_DIR}/{KEYS_FILE} does not record this key: a later --replace of this group cannot tie "
             "it to the group and is refused (the way by hand still works)"
@@ -1294,6 +1362,7 @@ def _key_conflict(
     stopped: Mapping[str, str] | None,
     made: Mapping[str, Mapping[str, str]],
     group: tuple[str, str, str],
+    live: set[str] | None = None,
 ) -> tuple[str, list[str]]:
     """Why this set would replace something it must not, from ctx's own list of the tenant's active keys
     (``api-key-list`` with the tenant-admin key; ``""``: nothing), and the ids of the keys the set
@@ -1312,11 +1381,14 @@ def _key_conflict(
     note of this group's stopped run (*stopped*, see :func:`_left_by`) does not explain.
     The key the note explains is the stopped run's: the repeat retires it by id, without
     ``replace_label`` (only *replace* sends it), so it never deactivates another group's key, and ctx
-    takes the new set (a deactivated key does not hold the label)."""
+    takes the new set (a deactivated key does not hold the label). *live* gets the ids of every key the
+    list names (the run's last record keeps the records of these)."""
     listed = _manage_once(url, admin_key, {"action": "api-key-list", "data": {"active_only": True}})
     keys = listed.get("keys")
     if listed.get("success") is not True or not isinstance(keys, list):
         raise _client.CtxApiError(f"api-key-list answered no list ({str(listed.get('error') or '')[:120]})")
+    if live is not None:
+        live.update(str(key.get("id") or "") for key in keys if isinstance(key, Mapping))
     mine = [
         key
         for key in keys
