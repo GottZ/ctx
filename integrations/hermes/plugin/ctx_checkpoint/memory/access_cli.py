@@ -43,7 +43,7 @@ from . import access, narrowing
 from . import client as _client
 from . import config as _config
 from . import status as _status
-from .config import derive_profile_name, env_secret, umbrella_section
+from .config import FACT_STATE_DIR, derive_profile_name, env_secret, umbrella_section
 
 # ctx: go/internal/handler/tenant_manage.go scopeNamePattern (name part of <slug>:<name>).
 SCOPE_NAME = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,22}[a-z0-9])?$")
@@ -68,6 +68,8 @@ KEY_VALUE = re.compile(r"^[A-Za-z0-9_.~-]{16,512}$")
 # Bound of one operator request (keyset-provision runs one transaction under the tenant's lock).
 REQUEST_TIMEOUT_S = 30.0
 _BASE_URL_ENV = re.compile(r"^(?:CTX_BASE_URL|CTX_BASE_URL_[A-Z0-9_]+)$")
+# Serializes this tool's writes of a profile's .env (in ctx_state/; Hermes' own writers take none).
+ENV_LOCK_FILE = "env-provision.lock"
 _STANDARD_KEYS = ("CTX_KEY", "CTX_API_KEY")
 _BASE36 = "0123456789abcdefghijklmnopqrstuvwxyz"
 _REVOKE = (
@@ -243,6 +245,34 @@ def _profile(args: argparse.Namespace, home: str) -> str:
     return profile
 
 
+def _known_profile(home: str) -> str | None:
+    """The name of the profile at *home* where it is certain: a home ``…/profiles/<name>`` or the
+    account's default home (``default``); ``None`` for any other home."""
+    parts = Path(home).expanduser().parts
+    if len(parts) >= 2 and parts[-2] == "profiles" and parts[-1]:
+        return parts[-1]
+    try:
+        from hermes_constants import account_default_hermes_home
+
+        if os.path.realpath(home) == os.path.realpath(str(account_default_hermes_home())):
+            return "default"
+    except Exception:
+        return None
+    return None
+
+
+def _own_profile_only(args: argparse.Namespace, home: str, command: str) -> None:
+    """A command that writes into the profile's files refuses to name another profile than the one it
+    runs in: the key, its label and ``ungoverned`` would land in the wrong profile."""
+    known = _known_profile(home)
+    wanted = getattr(args, "profile", None)
+    if wanted and known and wanted != known:
+        raise _Usage(
+            f"this runs in profile {known} ({home}), not {wanted}: run it there, "
+            f"hermes -p {wanted} ctx_checkpoint access {command} …"
+        )
+
+
 def _ids(text: str, option: str) -> list[str]:
     items = [item.strip() for item in str(text or "").split(",") if item.strip()]
     if not all(NUMERIC_ID.match(item) for item in items):
@@ -388,6 +418,13 @@ def _cmd_check(args: argparse.Namespace, home: str) -> int:
         broken = 0
     else:
         broken, proof = _prove(home, platform, scope_id, profile, strict, parsed)
+        unchecked = []
+        if parsed.base_blocks:
+            unchecked.append("the base blocks (E6; `access status` shows what the hook did with them)")
+        if not strict and parsed.store and parsed.store != parsed.write:
+            unchecked.append("the store client of field store")
+        if unchecked:
+            print(f"  · not checked here: {'; '.join(unchecked)}")
     warnings = _warnings(home, platform, strict, proof)
     for warning in warnings:
         print(f"  ⚠ {warning}")
@@ -605,6 +642,15 @@ def _env_with(text: str, name: str, value: str) -> str:
     return "".join(out)
 
 
+def _write_env_line(home: str, env_path: Path, name: str, value: str) -> None:
+    """``name=value`` into the profile's ``.env``: read again and replaced under a lock just before the
+    write, so a line another writer added while ctx answered stays (the first read only proved the file
+    readable). Raises ``OSError``/``ValueError`` when it cannot be read or written."""
+    with _status._state_lock(Path(home) / FACT_STATE_DIR, ENV_LOCK_FILE):
+        current = env_path.read_text(encoding="utf-8") if env_path.exists() else ""
+        _atomic_write(env_path, _env_with(current, name, value))
+
+
 def _manage_once(url: str, key: str, payload: Mapping[str, Any]) -> dict[str, Any]:
     """One ``POST /api/manage`` with *key*, without the client's 429 retry (a refused set wrote nothing;
     asking again changes nothing). Errors are ``CtxApiError`` with the key redacted."""
@@ -654,6 +700,7 @@ def _yaml(value: Any) -> str:
 
 def _cmd_provision(args: argparse.Namespace, home: str) -> int:
     platform, scope_id = _server(args.server)
+    _own_profile_only(args, home, "provision")
     profile = _profile(args, home)
     group = str(args.group)
     if not GROUP_NAME.match(group):
@@ -679,10 +726,16 @@ def _cmd_provision(args: argparse.Namespace, home: str) -> int:
     print(f"access provision — {platform}:{scope_id} · group {group} · profile {profile}")
     env_path = Path(home) / ".env"
     try:  # the .env is read before ctx is asked: a key nobody can store is not created
-        before = env_path.read_text(encoding="utf-8") if env_path.exists() else ""
+        if env_path.exists():
+            env_path.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError) as exc:
         print(f"  ✗ {env_path} cannot be read ({type(exc).__name__}); nothing was sent")
         return 1
+    if args.admin_key_env in _env_names(home):
+        print(
+            f"  ⚠ {args.admin_key_env} is in this profile's .env: a tenant-admin key in a profile that serves "
+            "groups is within reach of its tools; keep it in the shell's environment for this command only"
+        )
     if args.base_url_env:
         url = _secret(args.base_url_env)
         if not access.valid_base_url(url):
@@ -719,10 +772,21 @@ def _cmd_provision(args: argparse.Namespace, home: str) -> int:
     }
     try:
         answer = _manage_once(url, admin_key, request)
-    except _client.CtxApiError as exc:
-        print(f"  ✗ ctx refused the key set, nothing was created: {_status.redact_error(exc, (admin_key,))}")
+    except ValueError:  # a URL CtxClient does not take (no http(s), no host)
+        print(f"  ✗ {_status.display_url(url) or url!r} is no http(s) URL of a ctx server; nothing was sent")
         return 1
-    made = _made_key(answer, label, own)
+    except _client.CtxApiError as exc:
+        cause = _status.redact_error(exc, (admin_key,))
+        if exc.status is not None and 400 <= exc.status < 500:
+            print(f"  ✗ ctx refused the key set, nothing was created: {cause}")
+        else:  # no answer, or a server or proxy error: ctx may have committed the set
+            print(
+                f"  ✗ no clear answer from ctx ({cause}): whether the key set was created is unknown, and the key "
+                "of an earlier run of this label may be inactive now. Run the same command again: it replaces "
+                "any key of this label (replace_label), so one key stays active and lands in the .env"
+            )
+        return 1
+    made = _made_key(answer, label, own, [_full_name(scope) for scope in (knowledge, *extra)])
     if isinstance(made, str):
         print(
             f"  ✗ {made}. A key may have been created at ctx; run the same command again: it replaces it "
@@ -731,8 +795,8 @@ def _cmd_provision(args: argparse.Namespace, home: str) -> int:
         return 1
     secret, slug, scopes = made
     try:
-        _atomic_write(env_path, _env_with(before, variable, secret))
-    except OSError as exc:
+        _write_env_line(home, env_path, variable, secret)
+    except (OSError, ValueError) as exc:
         print(
             f"  ✗ the key was created at ctx but {env_path} could not be written ({type(exc).__name__}); run the same "
             "command again: it replaces the key (replace_label), so one key stays active"
@@ -743,6 +807,10 @@ def _cmd_provision(args: argparse.Namespace, home: str) -> int:
     print(
         f"  key: {variable} in {env_path} (label {label}, key digest {narrowing.key_digest(secret)}); "
         "an earlier key of this label is inactive now"
+    )
+    print(
+        f"  sessions bound with an earlier key of this label lose ctx until their agent is rebuilt; "
+        f"/policy field {group} server={scope_id} {access.NAMESPACE}.base_rev=<n+1> rebuilds them at once"
     )
     rc = _ungoverned_local(home)
     fields: dict[str, Any] = {"key": variable, "tenant": slug, "read": [_full(knowledge, slug)]}
@@ -755,9 +823,17 @@ def _cmd_provision(args: argparse.Namespace, home: str) -> int:
     return rc
 
 
-def _made_key(answer: Mapping[str, Any], label: str, own: str) -> tuple[str, str, list[Mapping[str, Any]]] | str:
+def _full_name(scope: str) -> str:
+    """A scope of the request as the answer names it, the slug left open (``*:<name>`` for a bare name)."""
+    return scope if ":" in scope else f"*:{scope}"
+
+
+def _made_key(
+    answer: Mapping[str, Any], label: str, own: str, allowed: Sequence[str]
+) -> tuple[str, str, list[Mapping[str, Any]]] | str:
     """The new key's plaintext, the tenant slug and the scopes of a ``keyset-provision`` answer, or
-    what is wrong with it."""
+    what is wrong with it: one key, of the label, homed in the group's scope, with exactly the rights
+    asked for (*allowed* as :func:`_full_name` gives them, no write scope, narrowing required)."""
     keys, scopes = answer.get("keys"), answer.get("scopes")
     if answer.get("success") is not True or not isinstance(keys, list) or len(keys) != 1:
         return "ctx answered no key set"
@@ -767,6 +843,13 @@ def _made_key(answer: Mapping[str, Any], label: str, own: str) -> tuple[str, str
     secret = entry.get("api_key")
     if entry.get("label") != label or name != own or not access.SLUG_PATTERN.match(slug):
         return "ctx answered a key of another label or scope"
+    asked = [name if not name.startswith("*:") else f"{slug}:{name[2:]}" for name in allowed]
+    if (
+        entry.get("scope_narrowing") != "required"
+        or entry.get("write_scopes") != []
+        or [str(scope) for scope in entry.get("allowed_scopes") or []] != asked
+    ):
+        return "ctx answered a key of other rights than asked for"
     if not isinstance(secret, str) or not KEY_VALUE.match(secret):
         return "ctx answered a key the .env cannot hold"
     return secret, slug, [s for s in (scopes if isinstance(scopes, list) else []) if isinstance(s, Mapping)]
@@ -850,6 +933,7 @@ def _print_fields(
 def _cmd_reset(args: argparse.Namespace, home: str) -> int:
     if not (args.restricted or args.governed):
         raise _Usage("name the marker to lower: --restricted, --governed or both")
+    _own_profile_only(args, home, "reset-marker")
     _profile(args, home)
     try:
         access.reset_markers(home, restricted=args.restricted, governed=args.governed)

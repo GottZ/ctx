@@ -68,8 +68,10 @@ CORE_TIMEOUT_MAX_S = 600.0
 # The settings are read before the call's budget is known; they get the shortest budget a profile
 # can set (``base_timeout_s`` from 1 s).
 SETTINGS_BUDGET_S = 1.0
-# The pool size before any profile's ``base_workers`` was read.
-DEFAULT_WORKERS = int(access.SETTINGS_DEFAULTS["base_workers"])
+# The pool size before any profile's ``base_workers`` was read (the settings stage runs on it); the pool
+# then grows to the largest ``base_workers`` a serving profile set (default 32), so a profile that sets
+# fewer gets fewer.
+SETTINGS_WORKERS = 4
 # A block's title and content (the bound keys already replaced over the whole text) pass the chain's
 # redaction cut to ``max_chars`` plus this many characters, the longest named value its rules judge
 # (``checkpoint.MAX_VALUE_CHARS``): a value that starts inside the text that is kept is judged whole.
@@ -156,6 +158,10 @@ _now = time.monotonic
 _REPORTS: concurrent.futures.ThreadPoolExecutor | None = None
 _REPORTS_WAITING = 0
 REPORTS_WAITING_MAX = 4096
+# The state last handed to the reports thread per (platform, server, profile, group): a cache hit or a
+# group without base blocks reports only when it differs (the hot paths stay one dict lookup).
+_REPORTED: dict[tuple[str, str, str, str], str | None] = {}
+REPORTED_MAX = 65_536
 
 
 def _submit(workers: int, fn: Callable[..., Any], *args: Any) -> concurrent.futures.Future:
@@ -234,6 +240,7 @@ def reset_state() -> None:
     with _LOCK:
         pool, _POOL, _POOL_SIZE = _POOL, None, 0
         reports, _REPORTS = _REPORTS, None
+        _REPORTED.clear()
         _CACHE.clear()
         _CACHE_LIMIT = 0
         _INFLIGHT.clear()
@@ -244,27 +251,35 @@ def reset_state() -> None:
         reports.shutdown(wait=False)
 
 
-def _report(request: _Request, outcome: Mapping[str, Any]) -> None:
-    """Record *outcome* (``status.record_base_blocks``) for the request's group on the reports thread,
-    in a copy of the caller's context (the serving profile's home). Never blocks, never raises; an
-    outcome is dropped while :data:`REPORTS_WAITING_MAX` others wait."""
+def _report(request: _Request, outcome: Mapping[str, Any] | None, *, changed_only: bool = False) -> None:
+    """Record *outcome* (``status.record_base_blocks``; ``None``: the group has no base blocks) for the
+    request's group on the reports thread, in a copy of the caller's context (the serving profile's
+    home). *changed_only*: only when the state differs from the one reported last in this process.
+    Never blocks, never raises; an outcome is dropped while :data:`REPORTS_WAITING_MAX` others wait."""
     global _REPORTS, _REPORTS_WAITING
     run = contextvars.copy_context().run
+    slot = (request.platform, request.scope_id, request.profile, request.group)
+    state = None if outcome is None else str(outcome.get("state"))
     with _LOCK:
+        if changed_only and slot in _REPORTED and _REPORTED[slot] == state:
+            return
         if _REPORTS_WAITING >= REPORTS_WAITING_MAX:
             return
+        if len(_REPORTED) >= REPORTED_MAX:
+            _REPORTED.clear()
+        _REPORTED[slot] = state
         if _REPORTS is None:
             _REPORTS = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="ctx-base-status")
         _REPORTS_WAITING += 1
         reports = _REPORTS
     try:
-        reports.submit(run, _write_report, request, dict(outcome))
+        reports.submit(run, _write_report, request, None if outcome is None else dict(outcome))
     except RuntimeError:  # shut down meanwhile
         with _LOCK:
             _REPORTS_WAITING -= 1
 
 
-def _write_report(request: _Request, outcome: dict[str, Any]) -> None:
+def _write_report(request: _Request, outcome: dict[str, Any] | None) -> None:
     global _REPORTS_WAITING
     try:
         from hermes_constants import get_hermes_home
@@ -301,6 +316,9 @@ def _request_of(
     base blocks or a key, or when a form (for a restricted group also E1) is broken."""
     own = fields.get(access.NAMESPACE) if isinstance(fields, Mapping) else None
     if not isinstance(own, Mapping) or own.get("enabled") is False or not own.get("base_blocks"):
+        # No base blocks for this group (any more): an entry an earlier outcome left is removed.
+        plain = _Request(str(platform or ""), str(scope_id or ""), str(group or ""), str(profile or ""), True, None)
+        _report(plain, None, changed_only=True)
         return None
     context = access.AccessContext(
         platform=str(platform or ""),
@@ -327,6 +345,7 @@ def _request_of(
         )
         return None
     if not parsed.enabled or not parsed.base_blocks:
+        _report(shown, None, changed_only=True)
         return None
     if not parsed.key:
         _not_delivered(shown, "the group names no key (field key)")
@@ -699,15 +718,17 @@ async def on_access_group_fields(
     if request is None:
         return None
     try:
-        home, settings, core_timeout = await _wait(_submit(DEFAULT_WORKERS, _settings), SETTINGS_BUDGET_S)
+        home, settings, core_timeout = await _wait(_submit(SETTINGS_WORKERS, _settings), SETTINGS_BUDGET_S)
         workers = int(settings["base_workers"])
         deadline = started + _budget_s(settings, core_timeout)
         answer = await _wait(_submit(workers, _answer, request, home, settings, deadline), deadline - time.monotonic())
         if isinstance(answer, concurrent.futures.Future):
             answer = await _wait(answer, deadline - time.monotonic())
     except BaseBlocksUnavailable as exc:
-        _report(request, {"state": f"unavailable: {exc}; the core asks again on a later turn"})
+        _report(request, {"state": f"unavailable: {exc}; the core asks again on a later turn"}, changed_only=True)
         raise
+    if answer:  # a cache hit or another call's fetch of the same text: this group has it too
+        _report(request, {"state": "delivered"}, changed_only=True)
     return {"prompt": answer} if answer else None
 
 

@@ -347,15 +347,15 @@ def profile_base_url(hermes_home: str, section: Any = None, servers: Any = None)
     """The profile's ctx server, for an access group that names no ``base_url`` (design 02 §3.1): the
     one resolution the group binding and the base-block hook share. The URL the profile's own REST
     connection takes (``resolve_base_url``: ``CTX_BASE_URL``, then ``ctx_base_url`` of ``ctx.json``
-    under the ``memory.ctx_checkpoint`` overlay, whose ``rest_base_url`` covers it as soon as it is
-    set, as in :func:`overlay_from_umbrella`), then the origin of the MCP server entry
+    under the ``memory.ctx_checkpoint`` overlay of :func:`overlay_from_umbrella`, where the section's
+    ``ctx_base_url`` and, as soon as it is set, ``rest_base_url`` cover it), then the origin of the MCP
+    server entry
     ``servers[section.mcp_server or "ctx"]``. *section*: ``memory.ctx_checkpoint`` as the caller read
     it (``None``: the engine without the umbrella, which reads no config.yaml); *servers*: the
     profile's ``mcp_servers``. ``""`` when none names one. Raises what ``env_secret`` raises."""
     section = section if isinstance(section, Mapping) else {}
-    rest = section.get("rest_base_url")
-    configured = str(rest).strip() if rest else str(load_ctx_config(hermes_home).get("ctx_base_url") or "")
-    url = resolve_base_url(configured)
+    configured = load_ctx_config(hermes_home, overlay=overlay_from_umbrella(dict(section))).get("ctx_base_url")
+    url = resolve_base_url(str(configured or ""))
     if url:
         return url
     entry = servers.get(str(section.get("mcp_server") or "ctx")) if isinstance(servers, Mapping) else None

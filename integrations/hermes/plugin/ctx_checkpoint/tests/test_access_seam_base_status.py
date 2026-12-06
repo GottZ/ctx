@@ -90,7 +90,8 @@ def test_a_broken_rule_is_named_as_the_reason(world):
     outcome = _call(_fields(ids, "one"))
     assert outcome.answered and outcome.result is None
     entry = _base(home)
-    assert entry.get("state", "").startswith("not delivered:") and "E4" in entry["state"], entry
+    assert entry.get("state", "").startswith("not delivered:"), entry
+    assert f"E4: expected label {LABEL}" in entry["state"], "the rule with the value it expected"
 
 
 def test_a_broken_field_is_named_without_a_request(world):
@@ -130,3 +131,41 @@ def test_the_binding_s_state_and_the_base_blocks_keep_each_other(world):
     st.record_access(str(home), "discord", "111", "members", {**bound, "state": "off: E4"})
     (row,) = st.read_access(str(home))
     assert row["state"] == "off: E4" and row["base_blocks"]["members"]["state"] == "delivered"
+
+
+def _until(predicate, timeout=5.0):
+    deadline = time.monotonic() + timeout
+    while not predicate() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    return predicate()
+
+
+def _groups(home):
+    rows = [
+        r
+        for r in st.read_access(str(home))
+        if (r["platform"], r["scope_id"], r["profile"]) == ("discord", "111", "members")
+    ]
+    return dict(rows[0].get("base_blocks") or {}) if rows else {}
+
+
+def test_a_group_whose_base_blocks_were_taken_away_keeps_no_stale_entry(world):
+    _fake, _host, ids, home = world
+    _call(_fields(ids, "one"))
+    assert _base(home).get("state") == "delivered"
+    assert _call(_fields(ids, "one", enabled=False)).result is None
+    assert _until(lambda: "members" not in _groups(home)), _groups(home)
+    _call(_fields(ids, "one"))
+    assert _until(lambda: "members" in _groups(home))
+    assert _call(_fields(ids)).result is None  # no base blocks any more
+    assert _until(lambda: "members" not in _groups(home)), _groups(home)
+
+
+def test_a_second_group_with_the_same_fields_is_recorded_from_the_cache(world):
+    fake, _host, ids, home = world
+    assert _call(_fields(ids, "one")).answered
+    assert _base(home).get("state") == "delivered"
+    fake.reset_counters()
+    outcome = _call(_fields(ids, "one"), group="helpers")
+    assert outcome.answered and outcome.result and fake.count() == 0, "a cache hit"
+    assert _until(lambda: (_groups(home).get("helpers") or {}).get("state") == "delivered"), _groups(home)

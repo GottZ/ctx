@@ -72,6 +72,13 @@ CASES = [
         "https://mcp.example:8443",
         id="rest_base_url of blanks covers ctx.json as for the profile's own connection",
     ),
+    pytest.param(
+        "memory:\n  ctx_checkpoint:\n    ctx_base_url: https://section.example/\n" + MCP,
+        "https://json.example",
+        {},
+        "https://section.example",
+        id="the section's ctx_base_url over ctx.json as for the profile's own connection",
+    ),
     pytest.param("mcp_servers:\n  ctx:\n    command: ctx-mcp\n", None, {}, "", id="no URL anywhere"),
 ]
 

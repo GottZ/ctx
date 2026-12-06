@@ -884,13 +884,24 @@ def _update_access(
     hermes_home: str, platform: str, scope_id: str, profile: str, change: Callable[[dict[str, Any]], dict[str, Any]]
 ) -> None:
     """Read a binding's record, apply *change*, write it back only when it changed (stamped ``since``),
-    under the lock of the access folder."""
+    under the lock of the access folder. A record *change* leaves as it is takes no lock (every agent
+    build of a governed session records its binding; most of them change nothing)."""
     path = access_file(hermes_home, platform, scope_id, profile)
-    with _state_lock(path.parent, ACCESS_LOCK_FILE):
-        current = _read_json_file(path) or {}
-        record = change({key: value for key, value in current.items() if key != "since"})
+
+    def changed() -> dict[str, Any] | None:
+        current = {key: value for key, value in (_read_json_file(path) or {}).items() if key != "since"}
+        record = change(dict(current))
         record.update(platform=str(platform), scope_id=str(scope_id), profile=str(profile))
-        if record == {key: value for key, value in current.items() if key != "since"}:
+        return None if record == current else record
+
+    if changed() is None:
+        return
+    with _state_lock(path.parent, ACCESS_LOCK_FILE):
+        record = changed()
+        if record is None:
+            return
+        if set(record) <= {"platform", "scope_id", "profile"}:  # nothing left to show
+            path.unlink(missing_ok=True)
             return
         record["since"] = _now_text()
         _write_json_file(path, record)
@@ -917,30 +928,44 @@ def record_base_blocks(
     (``record_access`` keeps it): ``state`` (``delivered``: the text is built and cached — a call that
     ran out of time meanwhile gets it on its next turn; ``not delivered: <reason>``; ``unavailable:
     <reason>``, asked again later), ``loaded`` (blocks fetched for the text), ``cut`` (the text reached
-    ``base_max_chars``) and ``skipped`` (block id → why it is not in the text). Never a block's content
-    or title, never a key. Written only when it changes (stamped ``at``); at most
+    ``base_max_chars``) and ``skipped`` (block id → why it is not in the text); *outcome* ``None`` removes
+    the group's entry (it has no base blocks any more). ``delivered`` says the text went to the core,
+    which drops a contribution that would take the group's prompt past 8 000 characters. Never a block's
+    content or title, never a key. Written only when it changes (stamped ``at``); at most
     :data:`ACCESS_BASE_GROUPS_MAX` groups per binding. Never raises."""
-    if not hermes_home or not isinstance(outcome, Mapping) or not isinstance(group, str) or not group:
+    if not hermes_home or not isinstance(group, str) or not group:
         return
-    skipped = outcome.get("skipped")
-    entry = {
-        "state": _display_text(outcome.get("state")),
-        "loaded": outcome.get("loaded") if isinstance(outcome.get("loaded"), int) else 0,
-        "cut": outcome.get("cut") is True,
-        "skipped": {
-            str(block): _display_text(reason)
-            for block, reason in list(skipped.items() if isinstance(skipped, Mapping) else ())[:ACCESS_LIST_MAX]
-            if _SCOPE_TEXT_RE.match(str(block))
-        },
-    }
     name = group[:64]
+    entry: dict[str, Any] | None = None
+    if isinstance(outcome, Mapping):
+        entry = {"state": _display_text(outcome.get("state"))}
+        if isinstance(outcome.get("loaded"), int) and not isinstance(outcome.get("loaded"), bool):
+            entry["loaded"] = outcome["loaded"]
+        if outcome.get("cut") is True:
+            entry["cut"] = True
+        skipped = outcome.get("skipped")
+        if isinstance(skipped, Mapping) and skipped:
+            entry["skipped"] = {
+                str(block): _display_text(reason)
+                for block, reason in list(skipped.items())[:ACCESS_LIST_MAX]
+                if _SCOPE_TEXT_RE.match(str(block))
+            }
 
     def change(record: dict[str, Any]) -> dict[str, Any]:
         groups = record.get("base_blocks")
         groups = dict(groups) if isinstance(groups, Mapping) else {}
         previous = groups.get(name)
-        if isinstance(previous, Mapping) and {k: v for k, v in previous.items() if k != "at"} == entry:
-            return record
+        if entry is None:  # the group has no base blocks (any more): no entry
+            if name not in groups:
+                return record
+            groups.pop(name)
+            out = {key: value for key, value in record.items() if key != "base_blocks"}
+            return {**out, "base_blocks": groups} if groups else out
+        if isinstance(previous, Mapping):
+            kept = {k: v for k, v in previous.items() if k != "at"}
+            # The same state without the counts (a cache hit) keeps the counts the fetch recorded.
+            if kept == entry or ("loaded" not in entry and kept.get("state") == entry["state"]):
+                return record
         if name not in groups and len(groups) >= ACCESS_BASE_GROUPS_MAX:
             return record
         groups[name] = {**entry, "at": _now_text()}
@@ -954,24 +979,38 @@ def record_base_blocks(
 
 def read_access(hermes_home: str) -> list[Mapping[str, Any]]:
     """Every recorded binding of the home, sorted by platform, server and profile, each with ``file``
-    (its path below the home). A file that is unreadable, too large or not a record is skipped."""
+    (its path below the home). A file that is unreadable, too large or not a record is skipped
+    (:func:`unreadable_access` names those)."""
+    return _scan_access(hermes_home)[0]
+
+
+def unreadable_access(hermes_home: str) -> list[str]:
+    """The status files of the home that :func:`read_access` skips (unreadable, too large, no record)."""
+    return _scan_access(hermes_home)[1]
+
+
+def _scan_access(hermes_home: str) -> tuple[list[dict[str, Any]], list[str]]:
     folder = Path(hermes_home) / FACT_STATE_DIR / ACCESS_DIR
     try:
-        paths = [path for path in folder.iterdir() if path.suffix == ".json" and path.is_file()]
+        paths = sorted(path for path in folder.iterdir() if path.suffix == ".json" and path.is_file())
     except OSError:
-        return []
+        return [], []
     rows: list[dict[str, Any]] = []
+    unreadable: list[str] = []
     for path in paths:
         record = _read_json_file(path)
-        if record is None or not all(isinstance(record.get(key), str) for key in ("platform", "scope_id", "profile")):
-            continue
-        if not isinstance(record.get("state", ""), str):
+        if (
+            record is None
+            or not all(isinstance(record.get(key), str) for key in ("platform", "scope_id", "profile"))
+            or not isinstance(record.get("state", ""), str)
+        ):
+            unreadable.append(f"{FACT_STATE_DIR}/{ACCESS_DIR}/{path.name}")
             continue
         record.setdefault("state", "")  # only base blocks recorded so far
         record["file"] = f"{FACT_STATE_DIR}/{ACCESS_DIR}/{path.name}"
         rows.append(record)
     rows.sort(key=lambda row: (row["platform"], row["scope_id"], row["profile"]))
-    return rows
+    return rows, unreadable
 
 
 def access_class(row: Mapping[str, Any]) -> str:
@@ -997,8 +1036,10 @@ def base_block_groups(row: Mapping[str, Any]) -> dict[str, Mapping[str, Any]]:
 def base_block_line(group: str, entry: Mapping[str, Any]) -> str:
     """One group's base blocks as ``access status`` names them."""
     state = str(entry.get("state") or "?")
-    if state == "delivered":
-        state = f"delivered, {entry.get('loaded', 0)} loaded" + (", cut to base_max_chars" if entry.get("cut") else "")
+    if state == "delivered" and isinstance(entry.get("loaded"), int):
+        state += f", {entry['loaded']} loaded"
+    if entry.get("cut"):
+        state += ", cut to base_max_chars"
     skipped = entry.get("skipped")
     if isinstance(skipped, Mapping) and skipped:
         state += "; skipped: " + ", ".join(f"{block} ({why})" for block, why in sorted(skipped.items()))
@@ -1019,15 +1060,21 @@ def access_status(status: dict[str, Any], hermes_home: str, *, own_expected: boo
     ``local`` and no standard key is configured, so with every group bound the report is ok). Never
     raises."""
     try:
-        rows = read_access(hermes_home)
+        rows, unreadable = _scan_access(hermes_home)
     except Exception:
         return status
-    if not rows:
+    if not rows and not unreadable:
         return status
     classes = [access_class(row) for row in rows]
     bound, unset = classes.count("bound"), classes.count("unset")
     off = [row for row, kind in zip(rows, classes, strict=True) if kind == "off"]
     out = dict(status)
+    if unreadable:  # a binding that cannot be read may be one that is off
+        out["ok"] = False
+        out["summary"] = (
+            f"✗ {len(unreadable)} access-group status files unreadable · own connection: {status.get('summary') or ''}"
+        )
+        out["access_unreadable"] = f"✗ status files that cannot be read: {', '.join(unreadable[:ACCESS_STATUS_LINES])}"
     missing = [
         f"{row['platform']}:{row['scope_id']} {group}"
         for row in rows
@@ -1056,7 +1103,7 @@ def access_status(status: dict[str, Any], hermes_home: str, *, own_expected: boo
         out["summary"] = (
             f"✗ {len(off)} of {len(rows)} access-group bindings off · the profile's own connection: {previous}"
         )
-    elif bound and not own_expected:
+    elif bound and not own_expected and not unreadable:
         out["ok"] = True
         out["summary"] = (
             f"✓ access groups: {bound} bound · no connection of the profile's own (ungoverned: off or local)"

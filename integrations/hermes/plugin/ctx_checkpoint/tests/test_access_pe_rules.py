@@ -9,6 +9,7 @@ import json
 import os
 import re
 import stat
+import time
 
 import hermes_yaml
 import pytest
@@ -565,3 +566,96 @@ def test_provision_sends_no_admin_key_over_plain_http_to_another_host(admin, mon
     assert _provision(home) == 1
     out = capsys.readouterr().out
     assert "https" in out and "nothing was sent" in out
+
+
+# -- fresh review --------------------------------------------------------------------------------------------
+
+
+def test_provision_without_an_answer_says_the_set_may_exist_and_a_rerun_heals(admin, monkeypatch, capsys):
+    """No answer in time (the set may be committed, the earlier key of the label already inactive): the
+    output must not claim nothing was created, and the same command heals it."""
+    fake, home = admin
+    fake.latency["manage:keyset-provision"] = 1.5
+    monkeypatch.setattr(cli, "REQUEST_TIMEOUT_S", 0.5)
+    assert _provision(home) == 1
+    out = capsys.readouterr().out
+    assert "nothing was created" not in out and "unknown" in out and "again" in out
+    time.sleep(1.3)  # the fake's answer to the first call is on its way
+    fake.latency.clear()
+    monkeypatch.setattr(cli, "REQUEST_TIMEOUT_S", 30.0)
+    assert _provision(home) == 0
+    (key,) = [k for k in _new_keys(fake) if k.active]
+    assert (home / ".env").read_text(encoding="utf-8") == f"CTX_KEY_111_MEMBERS={key.secret}\n"
+
+
+def test_provision_keeps_a_line_another_writer_added_while_ctx_answered(admin, monkeypatch):
+    _fake, home = admin
+    (home / ".env").write_text("FIRST=1\n", encoding="utf-8")
+    real = cli._manage_once
+
+    def answer_while_another_writes(url, key, payload):
+        answer = real(url, key, payload)
+        with open(home / ".env", "a", encoding="utf-8") as handle:
+            handle.write("WRITTEN_MEANWHILE=1\n")
+        return answer
+
+    monkeypatch.setattr(cli, "_manage_once", answer_while_another_writes)
+    assert _provision(home) == 0
+    text = (home / ".env").read_text(encoding="utf-8")
+    assert text.startswith("FIRST=1\nWRITTEN_MEANWHILE=1\nCTX_KEY_111_MEMBERS="), text
+
+
+def test_provision_refuses_another_profile_than_the_one_it_runs_in(fake_ctx, monkeypatch, tmp_path, capsys):
+    fake_ctx.add_key(secret=ADMIN_KEY, tenant="t", home="t:main", role="admin")
+    ah.install(monkeypatch, v8=True, secrets={"CTX_BASE_URL": fake_ctx.url, "CTX_ADMIN": ADMIN_KEY})
+    home = _home(tmp_path, "operator", config="memory:\n  ctx_checkpoint:\n    ungoverned: profile\n")
+    argv = ["provision", "--server", "discord:111", "--profile", "members", "--group", "members"]
+    assert _run(home, *argv, "--admin-key-env", "CTX_ADMIN") == 2
+    assert "hermes -p members" in capsys.readouterr().out
+    assert fake_ctx.count() == 0 and not (home / ".env").exists()
+    assert acc.load_settings(str(home))["ungoverned"] == "profile"
+
+
+def test_provision_of_a_url_the_client_does_not_take_sends_nothing(admin, monkeypatch, capsys):
+    _fake, home = admin
+    ah.install(monkeypatch, v8=True, secrets={"CTX_BASE_URL": "ctx.example.com", "CTX_ADMIN": ADMIN_KEY})
+    assert _provision(home) == 1
+    assert "nothing was sent" in capsys.readouterr().out and not (home / ".env").exists()
+
+
+def test_provision_takes_only_the_key_it_asked_for(admin, monkeypatch, capsys):
+    _fake, home = admin
+    real = cli._manage_once
+
+    def loose(url, key, payload):
+        answer = real(url, key, payload)
+        answer["keys"][0]["scope_narrowing"] = "optional"
+        return answer
+
+    monkeypatch.setattr(cli, "_manage_once", loose)
+    assert _provision(home) == 1
+    assert "again" in capsys.readouterr().out and not (home / ".env").exists()
+
+
+def test_provision_warns_of_the_admin_key_in_the_profile_s_env_and_of_running_sessions(admin, capsys):
+    _fake, home = admin
+    (home / ".env").write_text(f"CTX_ADMIN={ADMIN_KEY}\n", encoding="utf-8")
+    assert _provision(home) == 0
+    out = capsys.readouterr().out
+    assert re.search(r"⚠ .*CTX_ADMIN", out) and ADMIN_KEY not in out
+    assert "base_rev" in out
+
+
+def test_memory_status_is_not_ok_with_a_status_file_it_cannot_read(operator):
+    _fake, home = operator
+    st.record_access(str(home), "discord", "111", "members", BOUND)
+    (home / "ctx_state" / "access" / "discord-222-members.json").write_text("{broken", encoding="utf-8")
+    status = Provider(config={"transport": "rest"}).get_status_config({})
+    assert status["ok"] is False and "discord-222-members.json" in status["access_unreadable"]
+
+
+def test_check_names_what_it_does_not_prove(member, capsys):
+    build, _host, home = member
+    build()
+    assert _run(home, "check", *MEMBER, *FIELDS, "--field", "base_blocks=abc") == 0
+    assert "not checked here" in capsys.readouterr().out
