@@ -26,7 +26,6 @@ from dsp.managed import apply as apply_mod
 from dsp.managed import ledger, withdraw
 from dsp.managed.reconcile import Change
 
-pytestmark = pytest.mark.red("DP-05")
 
 
 @pytest.fixture

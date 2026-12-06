@@ -12,7 +12,6 @@ import pytest
 
 from contract.test_without_plugin import GUILD, _hermes_objects, admit, build_world, message
 
-pytestmark = pytest.mark.red("DP-02")
 
 
 def test_a_pause_reaches_hermes_admission_although_the_member_profiles_write_fails(hermes, tmp_path, monkeypatch):

@@ -13,7 +13,6 @@ from fakes.hermes_homes import install_plugin
 from contract.test_with_plugin import _enable, _store_activate
 from contract.test_without_plugin import _hermes_objects, admit, build_world, message
 
-pytestmark = pytest.mark.red("DP-05")
 
 
 def test_a_lost_member_profile_config_takes_the_members_out_at_hermes_admission(hermes, tmp_path, monkeypatch):

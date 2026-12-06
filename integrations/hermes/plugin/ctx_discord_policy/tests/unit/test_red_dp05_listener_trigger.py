@@ -12,7 +12,6 @@ from unit.test_listener import handle, policy, s, say  # noqa: F401  (fixture)
 
 from dsp.managed import withdraw
 
-pytestmark = pytest.mark.red("DP-05")
 
 
 async def test_a_non_operators_message_asks_for_a_check_and_an_operators_does_not(s, monkeypatch):
