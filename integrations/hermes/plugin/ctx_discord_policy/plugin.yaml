@@ -48,7 +48,7 @@ config_schema:
     type: bool
     default: true
     label: Take members out when their member profile loses the plugin
-    description: "true = when a member profile loses its config.yaml (missing or unreadable) or the plugin's copy (not installed, or not in its plugins.enabled), the gateway takes that server's member role and conversation channels out of Hermes' Discord allowlist by itself within about 30 seconds (sooner after a member's message) and sends the operators one direct message (with notify_operators on); an apply lets the members in again once the profile passes its check. Nothing happens before an apply of the installed plugin version has run once, in a package-managed Hermes, or under plugins.isolation: host. false = nothing is taken out by itself: such a profile's members stay let in until an operator acts."
+    description: "true = when a member profile loses its config.yaml (missing or unreadable) or the plugin's copy (not installed, or not in its plugins.enabled), the gateway takes that server's member role and conversation channels out of Hermes' Discord allowlist by itself within about 30 seconds (sooner after a member's message) and sends the operators one direct message (with notify_operators on); an apply lets the members in again once the profile passes its check. Nothing happens before an apply of the installed plugin version has run once and the gateway restarted with it, in a package-managed Hermes, or under plugins.isolation: host. false = nothing is taken out by itself: such a profile's members stay let in until an operator acts."
   member_search:
     type: str
     default: auto
