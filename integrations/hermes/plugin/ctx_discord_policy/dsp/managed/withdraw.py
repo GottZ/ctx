@@ -138,7 +138,7 @@ def _lost(base: Path, led: dict, report: WithdrawReport) -> list[tuple[str, str,
     """``(server, member profile, why, store record)`` of every server whose members Hermes' configuration may let
     in (``ledger.let_in``) and one of whose member profiles has lost the second line: the one the policy store names
     and the ones the running gateway still routes its members to (its members' route, or the catch-all route where
-    the server has none of its own). Fills ``report.armed`` and ``report.skipped``."""
+    the running gateway has none of the server's own). Fills ``report.armed`` and ``report.skipped``."""
     from .. import __version__, capabilities
     from . import ledger
     from .desired import members_route_name, route_name
@@ -162,8 +162,13 @@ def _lost(base: Path, led: dict, report: WithdrawReport) -> list[tuple[str, str,
     out = []
     for guild_id in guilds:
         server = servers.get(guild_id, _Server(frozenset(), frozenset(), frozenset()))
-        names = {members_route_name(guild_id)}
-        if members_route_name(guild_id) not in records:
+        own = members_route_name(guild_id)
+        names = {own}
+        mine = {"routes": {own: records[own]} if own in records else {}, "retired": retired.get(own, [])}
+        if not routed_profiles(mine, start, routes=names, follows_config=follows):
+            # The running gateway has no members' route of the server's own: none written, or one written since it
+            # started (a server on the general member profile gets its members' route when it is let in, without a
+            # restart): the catch-all route takes its members until then.
             names.add(route_name("catch-all"))
         part = {"routes": {n: records[n] for n in names if n in records},
                 "retired": [r for n in [*sorted(names), None] for r in retired.get(n, ())]}

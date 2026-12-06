@@ -429,6 +429,25 @@ async def test_snapshot_messages_are_bounded_text(s):
     assert len(got["history"]["messages"][0]["text"]) <= listener.SNAPSHOT_TEXT_CHARS
 
 
+async def test_a_message_whose_facts_cannot_be_written_still_asks_for_a_withdrawal_check(s, monkeypatch):
+    """A non-operator's message asks the bot profile to check the member profiles' second line
+    (``withdraw.nudge``) before its facts are worked out and written: a message whose facts fail (the listener
+    logs the error and goes on) asks all the same, as one that gets no facts does."""
+    from dsp.managed import withdraw
+
+    asked = []
+    monkeypatch.setattr(withdraw, "nudge", lambda root=None, guild_id=None: asked.append(guild_id))
+
+    def full(root, message_id, payload):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(facts, "write", full)
+    policy(s)
+    with pytest.raises(OSError):
+        await handle(s, say(s, s.w.member, f"<@{BOT}> hello", mentions=[s.bot.user]))
+    assert asked == [GUILD], asked
+
+
 def test_history_settings_are_read_closed():
     assert listener.history_settings(guild_defaults()) == (True, 100)
     assert listener.history_settings({"lanes": {"channel_history": {"enabled": "yes", "max_limit": 500}}}) \

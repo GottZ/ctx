@@ -1,8 +1,8 @@
 """DP-05 (red until the wave lands), the listener's trigger: a non-operator's message in a configured server asks
 for a check of the withdrawal (``withdraw.nudge``, called through the module), an operator's does not. In its own
 file because the listener suite needs discord.py; the rest of DP-05 is ``test_red_dp05_withdraw.py``. The call goes
-into ``listener.handle`` after the facts decision of DP-09 (which lands first in ``listener.py``), also for a
-message that gets no facts.
+into ``listener.handle`` before the facts are worked out (DP-09 decides in their write whether a message gets
+facts), so it runs also for a message that gets no facts.
 """
 
 from __future__ import annotations

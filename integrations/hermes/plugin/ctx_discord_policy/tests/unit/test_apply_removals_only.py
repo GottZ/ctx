@@ -69,6 +69,30 @@ def test_the_write_of_a_failed_run_adds_nothing_back(world):
     assert world.text("default") == before
 
 
+def test_the_write_of_a_failed_run_changes_no_route(world):
+    """The default wish a failed run hands its write (``default_wish(desired, kept)``) also names the members'
+    routes that trace the servers on the general member profile it keeps (``desired.routes``); that write takes only
+    admission entries out (``take_out``), so the routes in the file stay as they are until a run goes through."""
+    from dsp.managed.desired import members_route_name
+    from dsp.store import ops
+
+    _two_servers(world)
+    trace = members_route_name(GUILD)        # GUILD is let in on the general member profile: its route traces it
+    before = world.read("default")["profile_routes"]
+    assert trace in {r["name"] for r in before}, before
+    ops.set_state(manage.store(world.root), BOT, GUILD, "paused", by=OP)     # the store only: the run's wish drops it
+    _needs_a_write(world, "members2")
+    world.fail_write.add("members2")
+    with pytest.raises(hermes_api.ConfigNotWritable):
+        manage.reconcile(BOT, root=world.root)
+    assert ROLE not in roles(world) and ROLE2 not in roles(world), roles(world)
+    assert world.read("default")["profile_routes"] == before
+    world.fail_write.clear()                 # a run that goes through takes the trace out and lets GUILD2 in again
+    manage.reconcile(BOT, root=world.root)
+    assert trace not in {r["name"] for r in world.read("default")["profile_routes"]}
+    assert ROLE2 in roles(world) and ROLE not in roles(world), roles(world)
+
+
 def test_a_dry_run_that_is_refused_writes_nothing_and_the_real_run_takes_members_out(world):
     """The negative of the refusal's write: a dry run (``plan``, a preview) that refuses writes nothing."""
     from dsp.store import ops
