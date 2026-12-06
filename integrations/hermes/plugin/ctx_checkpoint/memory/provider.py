@@ -944,8 +944,8 @@ class CtxMemoryProvider(MemoryProvider):
     def _resolve_group(self, group: _GroupBinding, budget: float) -> str:
         """The group's read set, write and store scope and its clients (``""``), or why it cannot
         bind. An unrestricted group that names no ``read``/``write`` takes the key's: the key's home
-        scope is the write scope, the key's read set without it the read set (one unnarrowed
-        ``whoami``, raised as ``CtxApiError`` when it fails)."""
+        scope is the write scope, the key's read set without its home scope and without the group's
+        write scope the read set (one unnarrowed ``whoami``, raised as ``CtxApiError`` when it fails)."""
         read, write = group.fields_read, group.fields_write
         if not (read and write):
             raw = _narrowing.whoami_raw(self._group_client(None, group), narrowed=False, budget_s=budget)
@@ -953,7 +953,7 @@ class CtxMemoryProvider(MemoryProvider):
             if not isinstance(home, str) or not home or not isinstance(scopes, list):
                 return "the key's whoami names no home scope or read scopes"
             write = write or home
-            read = read or tuple(str(scope) for scope in scopes if scope != write)
+            read = read or tuple(str(scope) for scope in scopes if scope not in (home, write))
             if len(read) > _access.READ_MAX:
                 return f"the key reads more than {_access.READ_MAX} scopes; name the group's in field read"
         group.read, group.write = tuple(read), write

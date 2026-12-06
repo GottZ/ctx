@@ -247,6 +247,62 @@ def test_a_reused_markers_check_gives_no_text_once_ctx_state_became_unreadable(w
     _bb.reset_state()
 
 
+# -- a group without read reads the key's read set without its home scope and its write scope ------
+# (#4816373544, #4816373559)
+
+GH, GW, GO = "t:d111-gh", "t:d111-gw", "t:d111-go"
+GH_KEY = "ctx_gh_key"
+GH_FIELDS = {"key": "CTX_KEY_111_GH", "write": GW, "capture": False}
+
+
+def _home_layout(fake, host):
+    """A key homed in ``GH`` that also reads ``GW`` and ``GO``; a group of it names ``write: GW`` and no
+    ``read`` (capture off: its write scope is not checked against the home)."""
+    fake.add_key(secret=GH_KEY, tenant="t", home=GH, allowed=(GW, GO))
+    host.secrets.set_base({**host.secrets.var.get(), "CTX_KEY_111_GH": GH_KEY})
+    return {
+        "home": fake.add_block(GH, "home notes", "homed knowledge"),
+        "write": fake.add_block(GW, "written notes", "written knowledge"),
+        "other": fake.add_block(GO, "other notes", "other knowledge"),
+    }
+
+
+def test_a_group_without_read_never_reads_the_keys_home_scope(world):
+    fake, host, home = world
+    _home_layout(fake, host)
+    provider = _ops(home, GH_FIELDS)
+    assert provider._active, provider._access_off
+    assert provider._group.read == (GO,), provider._group.read
+    text = provider.prefetch("notes?")
+    assert "other knowledge" in text
+    assert "homed knowledge" not in text and "written knowledge" not in text
+
+
+def test_the_base_block_hook_reads_no_block_of_the_keys_home_scope_for_a_group_without_read(world):
+    """Guard (the hook's side of the same layout): its proof checks ``write`` against the key's home
+    for every group that names one (E3), so a group whose ``write`` is not the home gets no text and no
+    block is fetched; without ``write`` the home is the write scope and is left out of the read set."""
+    import asyncio
+
+    fake, host, _home = world
+    _bb.reset_state()
+    _nar.reset_proofs()
+    ids = _home_layout(fake, host)
+    fields = {"ctx_checkpoint": {**GH_FIELDS, "base_blocks": [ids["home"], ids["other"]]}}
+    kwargs = ah.hook_kwargs(fields=fields, restricted=False, scope_id="111", group="ops")
+    fake.reset_counters()
+    outcome = asyncio.run(ah.ainvoke_hook_callback(_bb.on_access_group_fields, **kwargs))
+    assert outcome.answered and outcome.result is None, outcome
+    assert fake.count("/api/manage", "get") == 0
+    _bb.reset_state()
+    without_write = {"ctx_checkpoint": {"key": GH_FIELDS["key"], "base_blocks": [ids["home"], ids["other"]]}}
+    kwargs = ah.hook_kwargs(fields=without_write, restricted=False, scope_id="111", group="ops")
+    outcome = asyncio.run(ah.ainvoke_hook_callback(_bb.on_access_group_fields, **kwargs))
+    assert outcome.answered and "other notes" in outcome.result["prompt"], outcome
+    assert "home notes" not in outcome.result["prompt"]
+    _bb.reset_state()
+
+
 def ah_home():
     """The serving profile's home the base-block hook reads (``get_hermes_home``: the test's HERMES_HOME)."""
     import os
