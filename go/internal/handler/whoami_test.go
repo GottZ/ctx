@@ -177,13 +177,25 @@ func TestWhoamiGoldenShape(t *testing.T) {
 			RotationGraceSeconds:  86400,
 			ExpiryWarnSeconds:     1209600,
 		}},
+		WriteScopes:    []string{"private", "shared"},
+		ConfirmWrites:  false,
+		RateLimitWrite: 100,
+		ScopeNarrowing: "optional",
 	})
 	if err != nil {
 		t.Fatalf("marshal: %v", err)
 	}
-	want := `{"success":true,"label":"example-key","home_scope":"private","read_scopes":["private","shared"],"admin":true,"tenant_id":"00000000-0000-0000-0000-0000000d3fa0","role":"member","api_key_id":"11111111-1111-1111-1111-111111111111","principal_id":"22222222-2222-2222-2222-222222222222","tenant_slug":"default","tenant_display_name":"Default Tenant","capabilities":{"workflow":true,"model_api":{"enabled":true,"self_service":false,"key_max_lifetime_s":31536000,"rotation_grace_s":86400,"expiry_warn_s":1209600}}}`
+	want := `{"success":true,"label":"example-key","home_scope":"private","read_scopes":["private","shared"],"admin":true,"tenant_id":"00000000-0000-0000-0000-0000000d3fa0","role":"member","api_key_id":"11111111-1111-1111-1111-111111111111","principal_id":"22222222-2222-2222-2222-222222222222","tenant_slug":"default","tenant_display_name":"Default Tenant","capabilities":{"workflow":true,"model_api":{"enabled":true,"self_service":false,"key_max_lifetime_s":31536000,"rotation_grace_s":86400,"expiry_warn_s":1209600}},"write_scopes":["private","shared"],"confirm_writes":false,"narrowed":null,"rate_limit_write":100,"scope_narrowing":"optional"}`
 	if string(got) != want {
 		t.Fatalf("golden shape drift:\n got: %s\nwant: %s", got, want)
+	}
+	// The narrowed field of a narrowed request (Achse 02 C-1).
+	got, err = json.Marshal(whoamiNarrowed{Read: []string{"shared", "private"}, Write: ""})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if want := `{"read":["shared","private"],"write":""}`; string(got) != want {
+		t.Fatalf("golden shape drift of narrowed:\n got: %s\nwant: %s", got, want)
 	}
 }
 

@@ -3,8 +3,10 @@
 // GHSA 2026-10-31 §2 — raw read paths redact the guard's matched-block key:
 // GetBlock and non-compact SearchBlocks drop metadata.guard_matched_id when
 // the matched block lies outside the caller's read scopes (the rule GuardList
-// applies to matched_id). The similarity and the cross-scope flag stay, as on
-// GuardList. §F-§2 extends the rule to the paths that still returned the key
+// applies to matched_id). Since review #595 L1 the two keys that describe the
+// match, guard_similarity and guard_is_cross_scope, go with it (no reader of
+// block metadata needs them for a match it cannot read; the guard list keeps
+// its own similarity field). §F-§2 extends the rule to the paths that still returned the key
 // verbatim: the UpdateBlock RETURNING (both execution paths) and the issue
 // projection (GetIssue, ListComments, the comment page, the UpdateIssueBlock
 // RETURNING).
@@ -54,8 +56,13 @@ func TestGuardMatchedIDRedacted_Integration(t *testing.T) {
 	if _, has := b.Metadata["guard_matched_id"]; has {
 		t.Errorf("guard_matched_id returned to a caller who cannot read the matched block: %v", b.Metadata)
 	}
-	if b.Metadata["other"] != "kept" || b.Metadata["guard_similarity"] == nil {
+	if b.Metadata["other"] != "kept" {
 		t.Errorf("unrelated metadata keys were disturbed: %v", b.Metadata)
+	}
+	for _, k := range []string{"guard_similarity", "guard_is_cross_scope"} {
+		if _, has := b.Metadata[k]; has {
+			t.Errorf("%s returned to a caller who cannot read the matched block: %v", k, b.Metadata)
+		}
 	}
 
 	// Caller can read work too → the key is returned verbatim.
@@ -141,8 +148,12 @@ func TestGuardMatchedIDRedacted_WritePathsAndIssues_Integration(t *testing.T) {
 		case !want && has:
 			t.Errorf("%s: guard_matched_id %v returned to a caller who cannot reach the matched block", label, v)
 		}
-		if meta["other"] != "kept" || meta["guard_similarity"] == nil {
+		if meta["other"] != "kept" {
 			t.Errorf("%s: unrelated metadata keys were disturbed: %v", label, meta)
+		}
+		// The similarity goes and comes with the id (review #595 L1).
+		if _, has := meta["guard_similarity"]; has != want {
+			t.Errorf("%s: guard_similarity present %v, want %v", label, has, want)
 		}
 	}
 

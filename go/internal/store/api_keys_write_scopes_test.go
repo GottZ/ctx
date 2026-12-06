@@ -5,6 +5,8 @@ import (
 	"errors"
 	"strings"
 	"testing"
+
+	"github.com/GottZ/ctx/internal/auth"
 )
 
 // validateWriteScopes is the mint/update-time half of the 078 write_scopes invariant
@@ -56,7 +58,7 @@ func TestValidateWriteScopes(t *testing.T) {
 // would fall through to q.QueryRow(nil) and panic.
 func TestInsertApiKeyTx_RejectsBlindWriterBeforeDB(t *testing.T) {
 	ctx := context.Background()
-	_, _, err := insertApiKeyTx(ctx, nil, "lbl", "private", []string{"shared"}, []string{"work"}, "", "member")
+	_, _, err := insertApiKeyTx(ctx, nil, "lbl", "private", []string{"shared"}, []string{"work"}, "", "member", auth.ScopeNarrowingOptional)
 	if !errors.Is(err, ErrWriteScopeNotAllowed) {
 		t.Fatalf("insertApiKeyTx blind-writer err = %v, want ErrWriteScopeNotAllowed", err)
 	}

@@ -1,9 +1,9 @@
 {
   "manifest_version": 1,
   "generated_against": {
-    "migration_max": 197,
-    "migration_count": 85,
-    "migration_chain_sha256": "ba7bd47e98be4683d68c4aca1ffbb681202a8d05876067a372a500ca87f20eeb",
+    "migration_max": 198,
+    "migration_count": 86,
+    "migration_chain_sha256": "26d1e2575ae5ceb0bc68e7f9e0f56045699a87079a08de3f7ecd55d89afdd33b",
     "pg_major": 18,
     "image": "pgvector-timescaledb:pg18"
   },
@@ -293,6 +293,12 @@
           "type": "uuid",
           "not_null": true,
           "storage": "p"
+        },
+        {
+          "name": "scope_narrowing",
+          "type": "text",
+          "not_null": true,
+          "storage": "x"
         }
       ],
       "row_security": false
@@ -6248,7 +6254,7 @@
       "src_hash": "f9d742798eb0ba9e10cd4522c2c723a68ef67971314d4c1e485f884846549f95"
     },
     "audit_state_api_key(k context_api_keys)": {
-      "src_hash": "b864dab1db4ba08570476b70f13d2b396caab4afd119fd49f9c0c7e7001c6981"
+      "src_hash": "11c4bfbd20ee9590b2afcfd2427108f7887a44a2902a164a9429538005a2eece"
     },
     "audit_state_gateway_limit(l context_gateway_limits)": {
       "src_hash": "86cdba908391601ddab93ccfc6e1cef1e390df95ec627a8ba36bdffa3056de8d"
@@ -6302,10 +6308,10 @@
       "src_hash": "be4660e871031a914ac9a9d689a476508dcfaac1f9c5fdba260584127010e7a5"
     },
     "ctx_auth(p_api_key text)": {
-      "src_hash": "a5b51033a10c0016c1e560c15721d218bad483757fc31e49706ce5c660c01d58"
+      "src_hash": "762372a1a084cd71f9b5ea542e6940bdc79c06cf55f00a37728ab8e354d987b3"
     },
     "ctx_auth_by_id(p_api_key_id uuid)": {
-      "src_hash": "4b5add16d06a48cb0783435e48748263c962ed6c33c9f7bb1e7fb270a4deff4e"
+      "src_hash": "12fe6aaef512e4d39263153852942706e15bf6356a614f916716beb02a235309"
     },
     "ctx_block_type_never_embedded(p_name text)": {
       "src_hash": "c49f0fca7880acce18b8efeab59f12ef400179fcd83b6c90a637c4f2d12abf63"
@@ -6397,7 +6403,7 @@
       "def_hash": "d63cf34e4548f6abd3651b023a18aaacd69a4736d1f2efe3f8905d512fafbea0"
     },
     "context_api_keys.trg_api_keys_audit_upd": {
-      "def_hash": "7854aa4fd01b4ff2fceb3be4cac5778b7ee864adff461b9743507676ce5661d7"
+      "def_hash": "8dc5a71a00fb52e591c0453a63b8cbb1b08a05e361bd9bac8ebba5b349f8b467"
     },
     "context_backends.trg_backends_audit": {
       "def_hash": "fd75674ba3bbb9cb40428f944ccf4b72789f81f0e1bc57ca9907bf821a60d3d2"

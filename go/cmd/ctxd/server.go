@@ -249,7 +249,8 @@ func buildRouter(ctx context.Context, pool *pgxpool.Pool, cfgStore *config.Store
 		return err
 	})
 	// W05-01: capabilities.model_api reads the _global gateway policy per request.
-	whoamiH := handler.NewWhoamiHandler(pool, whoamiModelAPIGetter(cfgStore))
+	// Achse 02 C-1: rate_limit_write reads the request's tenant-resolved snapshot.
+	whoamiH := handler.NewWhoamiHandler(pool, whoamiModelAPIGetter(cfgStore)).WithConfig(cfgStore)
 	// Camo image proxy service (design 07-camo). Fail-closed: disabled unless
 	// CTX_CAMO_ENABLED is set AND the sealbox master key is present; a misconfig
 	// logs and disables rather than crashing boot. Shared by both /api/img routes.

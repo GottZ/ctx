@@ -42,7 +42,6 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/GottZ/ctx/internal/auth"
 	"github.com/GottZ/ctx/internal/store"
 	"github.com/GottZ/ctx/internal/testdb"
 	"github.com/GottZ/ctx/migrations"
@@ -244,13 +243,15 @@ func TestKeyAuditAuthWritesNoRow(t *testing.T) {
 	}
 	before := kaCount(ctx, t, pool, `entity_type = 'api_key'`)
 
+	// The SQL functions themselves, not auth.Authenticate: this database stands
+	// at 160, and the Go side reads the columns of the newest ctx_auth (198).
 	for i := 0; i < 3; i++ {
-		ar, err := auth.Authenticate(ctx, pool, plain)
-		if err != nil || ar == nil || !ar.IsValid {
-			t.Fatalf("authenticate #%d: ar=%v err=%v", i, ar, err)
+		var valid bool
+		if err := pool.QueryRow(ctx, `SELECT is_valid FROM ctx_auth($1)`, plain).Scan(&valid); err != nil || !valid {
+			t.Fatalf("authenticate #%d: valid=%v err=%v", i, valid, err)
 		}
-		if ar, err = auth.AuthenticateByID(ctx, pool, key.ID); err != nil || ar == nil || !ar.IsValid {
-			t.Fatalf("authenticate by id #%d: ar=%v err=%v", i, ar, err)
+		if err := pool.QueryRow(ctx, `SELECT is_valid FROM ctx_auth_by_id($1::uuid)`, key.ID).Scan(&valid); err != nil || !valid {
+			t.Fatalf("authenticate by id #%d: valid=%v err=%v", i, valid, err)
 		}
 	}
 	var used bool
@@ -280,8 +281,10 @@ func TestKeyAuditStateWhitelist(t *testing.T) {
 	if err != nil {
 		t.Fatalf("mint: %v", err)
 	}
-	if _, err := auth.Authenticate(ctx, pool, plain); err != nil {
-		t.Fatalf("authenticate: %v", err)
+	// ctx_auth itself (the database stands at 160, see TestKeyAuditAuthWritesNoRow).
+	var valid bool
+	if err := pool.QueryRow(ctx, `SELECT is_valid FROM ctx_auth($1)`, plain).Scan(&valid); err != nil || !valid {
+		t.Fatalf("authenticate: valid=%v err=%v", valid, err)
 	}
 	var keyHash string
 	if err := pool.QueryRow(ctx, `SELECT key_hash FROM context_api_keys WHERE id = $1::uuid`, key.ID).Scan(&keyHash); err != nil {

@@ -41,7 +41,7 @@ import (
 func tsKey(t *testing.T, pool *pgxpool.Pool, label, home string, allowed, write []string, tenantID string) *auth.AuthResult {
 	t.Helper()
 	ctx := context.Background()
-	_, plain, err := store.MintKeyWithQuota(ctx, pool, label, home, allowed, write, tenantID, "member", nil, store.AuditStamp{})
+	_, plain, err := store.MintKeyWithQuota(ctx, pool, label, home, allowed, write, tenantID, "member", "optional", nil, store.AuditStamp{})
 	if err != nil {
 		t.Fatalf("mint key %s: %v", label, err)
 	}

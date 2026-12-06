@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/GottZ/ctx/internal/auth"
 	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/pgxdb"
 	"github.com/jackc/pgx/v5"
@@ -184,7 +185,7 @@ func ProvisionProject(ctx context.Context, pool *pgxpool.Pool, p ProvisionParams
 			// (NON-NIL empty: no '{shared}' inheritance), write = [] (NON-NIL empty). The
 			// role is 'member' (agents never own). This is the verbindlicher Vertrag §5.5.
 			agentKey, agentPlain, err := insertApiKeyTx(ctx, tx,
-				p.Slug+agentKeyLabelSuffix, p.Scope, []string{}, []string{}, tn.ID, "member")
+				p.Slug+agentKeyLabelSuffix, p.Scope, []string{}, []string{}, tn.ID, "member", auth.ScopeNarrowingOptional)
 			if err != nil {
 				return err
 			}

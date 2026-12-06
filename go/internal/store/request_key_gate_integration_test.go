@@ -397,7 +397,7 @@ func TestTenantDeleteTakesItsScopesFromOtherKeys(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, rawList, err := store.MintKeyWithQuota(ctx, f.pool, "bridge list", "private", []string{"private", scopes[1]}, []string{scopes[1]}, store.DefaultTenantID, "member", nil, store.AuditStamp{})
+	_, rawList, err := store.MintKeyWithQuota(ctx, f.pool, "bridge list", "private", []string{"private", scopes[1]}, []string{scopes[1]}, store.DefaultTenantID, "member", "optional", nil, store.AuditStamp{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -738,7 +738,7 @@ func TestKeyStepHoldsNoGateOfAKeyItKeeps(t *testing.T) {
 	f := newP547Fixture(t)
 	ctx := context.Background()
 	tenantID, scopes, _ := pruneWritersTenant(t, f, "gkk", 1)
-	_, raw, err := store.MintKeyWithQuota(ctx, f.pool, "keeps", "private", []string{"private", scopes[0]}, []string{scopes[0]}, store.DefaultTenantID, "member", nil, store.AuditStamp{})
+	_, raw, err := store.MintKeyWithQuota(ctx, f.pool, "keeps", "private", []string{"private", scopes[0]}, []string{scopes[0]}, store.DefaultTenantID, "member", "optional", nil, store.AuditStamp{})
 	if err != nil {
 		t.Fatal(err)
 	}

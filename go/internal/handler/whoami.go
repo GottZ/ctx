@@ -13,6 +13,8 @@ import (
 	"net/http"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/GottZ/ctx/internal/auth"
 )
 
 // whoamiResponse is the GET /api/whoami wire envelope (design 04-§3.2).
@@ -68,6 +70,34 @@ type whoamiResponse struct {
 	// model_api (W05-01) carries the gateway policy the same way: data the
 	// SPA derives its model-API caps from, never an authorisation input.
 	Capabilities whoamiCapabilities `json:"capabilities"`
+	// WriteScopes is the request's effective write set (writableBlockScopes):
+	// home scope first, then shared and the write_scopes the key may also
+	// read; under a narrowing (Achse 02 C-1) its write scope alone, or none.
+	// Additive read, appended after capabilities like the fields below.
+	WriteScopes []string `json:"write_scopes"`
+	// ConfirmWrites is the key's stage-then-confirm opt-in (090).
+	ConfirmWrites bool `json:"confirm_writes"`
+	// Narrowed is the request's narrowing (X-Context-Read-Scopes /
+	// X-Context-Write-Scope): the read set in header order and the write
+	// scope ("" when none), or null for an unnarrowed request. Under a
+	// narrowing read_scopes is that read set too, admin is false and role is
+	// member — a client binding a group reads both answers, narrowed and not.
+	Narrowed *whoamiNarrowed `json:"narrowed"`
+	// RateLimitWrite is the write budget per key and 60 s that applies to
+	// this key: query.rate_limit_write after the settings overlay of the key's home scope
+	// (0 = unlimited). A client that paces its writes reads it here instead
+	// of planning with the default.
+	RateLimitWrite int `json:"rate_limit_write"`
+	// ScopeNarrowing is the key's scope_narrowing (Achse 02 C-2, migration
+	// 198): "optional" or "required". A required key answers nothing
+	// unnarrowed but this route, so a client learns the requirement here.
+	ScopeNarrowing string `json:"scope_narrowing"`
+}
+
+// whoamiNarrowed is the narrowed field of whoami (Achse 02 C-1).
+type whoamiNarrowed struct {
+	Read  []string `json:"read"`
+	Write string   `json:"write"`
 }
 
 // whoamiCapabilities is the whoami feature-flag bag (design 04-§3.2 B9).
@@ -126,6 +156,10 @@ type WhoamiHandler struct {
 	// request (the gateway.* keys are hot). cmd/ctxd builds it from the
 	// _global snapshot; nil leaves the bag at its zero value.
 	modelAPI func() WhoamiModelAPI
+	// cfg is the source of rate_limit_write (the request's tenant-resolved
+	// snapshot). cmd/ctxd wires it (WithConfig); nil answers 0 — test wiring
+	// only.
+	cfg ConfigStore
 }
 
 // NewWhoamiHandler creates a new WhoamiHandler. modelAPI is the source of
@@ -134,6 +168,41 @@ func NewWhoamiHandler(pool *pgxpool.Pool, modelAPI func() WhoamiModelAPI) *Whoam
 	h := &WhoamiHandler{pool: pool, modelAPI: modelAPI}
 	h.identityByKeyID = h.identityFromDB
 	return h
+}
+
+// WithConfig attaches the runtime config store rate_limit_write is read
+// from and returns the handler for chaining.
+func (h *WhoamiHandler) WithConfig(cfg ConfigStore) *WhoamiHandler {
+	h.cfg = cfg
+	return h
+}
+
+// rateLimitWrite is query.rate_limit_write of the request's tenant-resolved
+// snapshot (handler.RequestTenantScope: the key's home scope, which a
+// narrowing never rewrites), or 0 without a config store.
+func (h *WhoamiHandler) rateLimitWrite(r *http.Request) int {
+	if h.cfg == nil {
+		return 0
+	}
+	return h.cfg.SnapshotForRequest(r.Context()).Query.RateLimitWrite
+}
+
+// whoamiNarrowing is the narrowed field for ar: nil when the request is not
+// narrowed.
+func whoamiNarrowing(ar *auth.AuthResult) *whoamiNarrowed {
+	if ar.Narrowed == nil {
+		return nil
+	}
+	return &whoamiNarrowed{Read: ar.Narrowed.Read, Write: ar.Narrowed.Write}
+}
+
+// whoamiScopeNarrowing is the key's scope_narrowing as whoami reports it:
+// "" (an AuthResult that did not read the column) reads as optional.
+func whoamiScopeNarrowing(ar *auth.AuthResult) string {
+	if ar.ScopeNarrowing == "" {
+		return auth.ScopeNarrowingOptional
+	}
+	return ar.ScopeNarrowing
 }
 
 // modelAPIPolicy is the model_api bag of this request: the getter's answer,
@@ -215,5 +284,10 @@ func (h *WhoamiHandler) HandleWhoami(w http.ResponseWriter, r *http.Request) {
 		TenantDisplayName: id.tenantDisplayName,
 		CSRFToken:         CSRFTokenFromContext(r.Context()),
 		Capabilities:      whoamiCapabilities{Workflow: true, ModelAPI: h.modelAPIPolicy()},
+		WriteScopes:       writableBlockScopes(ar),
+		ConfirmWrites:     ar.ConfirmWrites,
+		Narrowed:          whoamiNarrowing(ar),
+		RateLimitWrite:    h.rateLimitWrite(r),
+		ScopeNarrowing:    whoamiScopeNarrowing(ar),
 	})
 }
