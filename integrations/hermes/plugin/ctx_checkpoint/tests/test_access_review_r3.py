@@ -815,6 +815,22 @@ def test_a_tool_store_carries_the_tags_of_the_binding_its_client_came_from(world
     assert not [t for t in stored[0]["tags"] if t.startswith(("server:", "group:"))], stored[0]["tags"]
 
 
+def test_a_compaction_of_one_binding_never_names_the_next_bindings_session_end_a_compaction(world, monkeypatch):
+    """The ops session compacts; the instance is built again for group mods before Hermes ends that
+    session. The mods session's end digest is no compaction segment of the ops chain."""
+    fake, host, home = world
+    _add_mods(fake, host)
+    monkeypatch.setattr(pc._PKG, "_host_compaction_wait_s", lambda: None, raising=False)
+    provider = _ops(home)
+    assert _checkpoint(provider, "o")
+    _reinit_mods(provider, home, session="s-2")
+    provider.on_session_end(pc._messages(12, tag="mm"))
+    pc._settle(provider)
+    digests = [b for b in fake.blocks.values() if b["scope"] == A_MODS and "mm line" in str(b["content"])]
+    assert digests, "the mods session's end digest is stored"
+    assert [d["metadata"].get("trigger") for d in digests] == ["end"], [d["metadata"] for d in digests]
+
+
 def ah_home():
     """The serving profile's home the base-block hook reads (``get_hermes_home``: the test's HERMES_HOME)."""
     import os

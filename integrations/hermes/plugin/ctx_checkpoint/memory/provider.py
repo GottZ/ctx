@@ -449,7 +449,9 @@ class CtxMemoryProvider(MemoryProvider):
         # P5 digests per segment (compaction / rolling / idle / end)
         self._digest_states: dict[str, _dg.DigestState] = {}
         self._digest_states_lock = threading.Lock()
-        self._compaction_pending = False
+        # The binding generation a compaction ran under, until the session end Hermes calls after it
+        # (None: none pending); a session end of another binding is no compaction segment.
+        self._compaction_pending: int | None = None
         self._idle_timer: threading.Timer | None = None
         self._idle_lock = threading.Lock()
         # Counted up by every initialize: an idle timer armed under one binding never digests through
@@ -2247,7 +2249,7 @@ class CtxMemoryProvider(MemoryProvider):
         call = call if call is not None else _CheckpointCall(home=self._hermes_home, root=self._checkpoint_root())
         # P5: the host calls on_session_end right after a compaction (commit_memory_session,
         # conversation_compression.py:3733) → that digest is the compaction segment digest.
-        self._compaction_pending = True
+        self._compaction_pending = self._binding_generation
         # Outcome of THIS call only: an early return below must not leave the previous receipt.
         self._last_chain_receipt = None
         self._last_chain_error = None
@@ -2762,12 +2764,12 @@ class CtxMemoryProvider(MemoryProvider):
         Heuristic, not an LLM summary: /api/query synthesizes over stored blocks, it does not
         accept a document to summarize.
         """
-        trigger = "compaction" if self._compaction_pending else "end"
-        self._compaction_pending = False
+        pending, self._compaction_pending = self._compaction_pending, None
         self._cancel_idle_timer()
         lease = self._lease()
         if lease is None:
             return
+        trigger = "compaction" if pending is not None and pending == lease.generation else "end"
         if not self._digest_enabled(lease):
             if lease.active:
                 logger.info(
