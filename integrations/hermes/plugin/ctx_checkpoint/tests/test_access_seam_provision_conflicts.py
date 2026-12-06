@@ -127,14 +127,14 @@ def test_a_key_in_the_env_without_its_key_at_ctx_needs_replace(ctx, tmp_path, ca
 
 def test_a_run_that_stopped_before_its_env_line_repeats_without_replace(ctx, tmp_path, monkeypatch):
     home = _home(tmp_path, "members")
-    real = cli._atomic_write
+    real = cli._write_env_line
 
-    def broken(path, data):
+    def broken(home, name, value):
         raise OSError("disk full")
 
-    monkeypatch.setattr(cli, "_atomic_write", broken)
+    monkeypatch.setattr(cli, "_write_env_line", broken)
     assert _provision(home, "members", "members") == 1
-    monkeypatch.setattr(cli, "_atomic_write", real)
+    monkeypatch.setattr(cli, "_write_env_line", real)
     assert _provision(home, "members", "members") == 0
     assert _sets(ctx) == 2 and len(_active(ctx)) == 1
 

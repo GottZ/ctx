@@ -598,8 +598,11 @@ takes `-p`/`--profile` before the plugin sees it). The plugin never reads the co
   key's label (`hermes:<platform>:<server>:<profile>`), creates the scopes and a member key that
   requires narrowing in one `keyset-provision` call with the tenant-admin key from `<VAR>` (read, sent
   once, never stored or printed; a key that requires narrowing cannot be that admin key), writes the new
-  key as one line `CTX_KEY_<server>_<PROFILE>=…` into the profile's `.env` (mode 0600, every other line
-  kept), sets `memory.ctx_checkpoint.ungoverned: local` (an `off` stays), and prints the `/policy field`
+  key as one line `CTX_KEY_<server>_<PROFILE>=…` into the profile's `.env` through Hermes' own `.env`
+  writer (`save_env_value`: under Hermes' `.env` lock, so a variable Hermes saves meanwhile is neither
+  lost nor overwrites the line; every other line kept; a new file gets mode 0600 outside a container, an
+  existing one keeps its mode; a variable that a later line sets again is named and the run counts as
+  stopped), sets `memory.ctx_checkpoint.ungoverned: local` (an `off` stays), and prints the `/policy field`
   line for an existing group and the `/policy group` line for a new one; `--emit-yaml` adds the whole
   group entry with its fields for `gateway.access_groups` (one write, so the group never exists without
   its fields). A `--read` scope must already be a scope of the tenant, named `<name>` or
@@ -634,8 +637,7 @@ takes `-p`/`--profile` before the plugin sees it). The plugin never reads the co
   its tenant lock: of two first runs at the same moment one gets the key and the other the refusal.
   Still open across machines: two rotations with `--replace` leave one machine with a deactivated key;
   and a key of the label the other machine made within those 5 minutes of a run here whose answer was
-  lost is taken for that run's key when the run is repeated here. The `.env` is read again
-  just before the write, so a line another writer added meanwhile stays. Sessions bound with an earlier
+  lost is taken for that run's key when the run is repeated here. Sessions bound with an earlier
   key lose ctx until their agent is rebuilt; raising `ctx_checkpoint.base_rev` of the group rebuilds
   them at once. Refused before any request: a server id
   or group name no scope or variable name can hold, a `--profile` other than the profile the command
@@ -966,7 +968,7 @@ entry did not connect when Hermes started (wrong key, server down, URL wrong).
   base blocks, mode 0600, written only on a change) with the lock `access.lock`, and
   `ctx_state/access-sessions.state` (once per platform and connection: messaging sessions that ran
   without an access group, also on a Hermes without access groups). `access provision` writes one
-  line into the profile's `.env` (under `ctx_state/access-provision.lock`),
+  line into the profile's `.env` (under `ctx_state/access-provision.lock`, through Hermes' `.env` writer),
   `ctx_state/access-provision.pending` (the labels it sent a set for and wrote no line for yet) and
   `memory.ctx_checkpoint.ungoverned` into `config.yaml`; `access reset-marker` writes the markers.
 - **No** shell commands, background network beyond the above, stored credentials (but the key

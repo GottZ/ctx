@@ -11,7 +11,7 @@ the profile's ``.env`` — check, requests and line under the profile's provisio
 Every command works on the home it is given (the CLI's: the profile ``hermes -p <profile>`` runs in).
 The plugin never reads the core's ``gateway.access_groups`` (design 02 A02-L9): ``check`` takes the
 group's fields as ``--field name=value``, as ``/policy field`` takes them. No key value is printed,
-logged or written anywhere but the one ``.env`` line ``provision`` adds (mode 0600).
+logged or written anywhere but the one ``.env`` line ``provision`` adds (through Hermes' ``.env`` writer).
 
 Naming (design 02 §3.4): a ctx scope name is 1 to 24 characters of lowercase letters, digits and
 inner hyphens (ctx ``scopeNamePattern``). Group names may hold ``_``, ``-`` and 32 characters: ``_``
@@ -33,7 +33,6 @@ import io
 import json
 import os
 import re
-import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -78,8 +77,8 @@ REQUEST_TIMEOUT_S = 30.0
 _BASE_URL_ENV = re.compile(r"^(?:CTX_BASE_URL|CTX_BASE_URL_[A-Z0-9_]+)$")
 # One provision at a time per profile home (in ctx_state/): its key check, the requests that change ctx,
 # its .env line and its record run under this lock, which fails closed — a run that cannot have it
-# within PROVISION_LOCK_WAIT_S sends nothing. Hermes' own .env writers take no lock. It binds the runs of
-# one machine; runs on two machines share none.
+# within PROVISION_LOCK_WAIT_S sends nothing. The .env line itself is written through Hermes' own .env
+# writer, under Hermes' .env lock. It binds the runs of one machine; runs on two machines share none.
 PROVISION_LOCK_FILE = "access-provision.lock"
 PROVISION_LOCK_WAIT_S = 5.0
 PROVISION_LOCK_POLL_S = 0.05
@@ -667,47 +666,35 @@ def _warnings(home: str, platform: str, strict: bool, proof: Mapping[str, Any]) 
 # -- provision -----------------------------------------------------------------------------------
 
 
-def _atomic_write(path: Path, data: str) -> None:
-    """Replace *path* with *data* atomically, mode 0600 (the test seam of an abort)."""
-    target = Path(os.path.realpath(path))
-    fd, tmp = tempfile.mkstemp(prefix=".env-", dir=str(target.parent))
+def _env_writable(name: str) -> None:
+    """``ValueError`` when Hermes' ``.env`` writer refuses *name* (a managed install, a variable the
+    administrator pins): asked before ctx is, since ``save_env_value`` refuses by returning."""
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(data)
-        os.chmod(tmp, 0o600)
-        os.replace(tmp, target)
-    except BaseException:
-        with contextlib.suppress(OSError):
-            os.unlink(tmp)
-        raise
+        from hermes_cli.config import require_env_writable
+    except ImportError as exc:
+        raise ValueError("this Hermes offers no .env writer to plugins (hermes_cli.config)") from exc
+    require_env_writable(name, "set")
 
 
-def _env_with(text: str, name: str, value: str) -> str:
-    """*text* (a ``.env``) with ``name=value``: the first line that sets *name* replaced, later ones
-    dropped, every other line as it was; appended when none sets it."""
-    setter = re.compile(rf"^\s*(?:export\s+)?{re.escape(name)}\s*=")
-    out: list[str] = []
-    done = False
-    for line in text.splitlines(keepends=True):
-        if setter.match(line):
-            if not done:
-                out.append(f"{name}={value}\n")
-                done = True
-            continue
-        out.append(line)
-    if not done:
-        if out and not out[-1].endswith("\n"):
-            out[-1] += "\n"
-        out.append(f"{name}={value}\n")
-    return "".join(out)
+def _write_env_line(home: str, name: str, value: str) -> None:
+    """``name=value`` into the profile's ``.env`` through Hermes' own writer (``hermes_cli.config
+    .save_env_value``, pointed at *home*): it reads the file, replaces the first line that sets *name* (or
+    appends one) and replaces the file under Hermes' ``.env`` lock, so a variable Hermes saves meanwhile is
+    neither lost nor overwrites this line; a new file gets Hermes' mode (0600 outside a container), an
+    existing one keeps its mode. The caller holds the provision lock. Read back through Hermes' tokenizer:
+    raises ``OSError`` when the profile then gives *name* another value (a later line that sets it too),
+    ``OSError``/``ValueError`` when it cannot be written."""
+    _env_writable(name)
+    from hermes_cli.config import save_env_value
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
 
-
-def _write_env_line(env_path: Path, name: str, value: str) -> None:
-    """``name=value`` into the profile's ``.env`` (the caller holds the provision lock): read again just
-    before the write, so a line another writer added while ctx answered stays (the first read only proved
-    the file readable). Raises ``OSError``/``ValueError`` when it cannot be read or written."""
-    current = env_path.read_text(encoding="utf-8") if env_path.exists() else ""
-    _atomic_write(env_path, _env_with(current, name, value))
+    token = set_hermes_home_override(home)  # Hermes' writer, pointed at this home for this call
+    try:
+        save_env_value(name, value)
+    finally:
+        reset_hermes_home_override(token)
+    if _env_values(home).get(name) != value:
+        raise OSError(f"{name} is set by more than one line of the profile's .env, and a later one wins")
 
 
 class _Busy(Exception):
@@ -896,6 +883,11 @@ def _cmd_provision(args: argparse.Namespace, home: str) -> int:
             env_path.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError) as exc:
         print(f"  ✗ {env_path} cannot be read ({type(exc).__name__}); nothing was sent")
+        return 1
+    try:
+        _env_writable(variable)
+    except ValueError as exc:
+        print(f"  ✗ Hermes' .env writer does not set {variable} here ({str(exc)[:200]}); nothing was sent")
         return 1
     if args.admin_key_env in _env_names(home):
         print(
@@ -1095,11 +1087,12 @@ def _provision_locked(
         return 1
     secret, _slug, scopes = made
     try:
-        _write_env_line(env_path, variable, secret)
+        _write_env_line(home, variable, secret)
     except (OSError, ValueError) as exc:
+        cause = _status.redact_error(exc, (secret, admin_key))
         print(
-            f"  ✗ the key was created at ctx but {env_path} could not be written ({type(exc).__name__}); run the same "
-            "command again: it deactivates that key, so one key stays active"
+            f"  ✗ the key was created at ctx but {env_path} could not be written ({type(exc).__name__}: {cause}); "
+            "run the same command again: it deactivates that key, so one key stays active"
         )
         return 1
     with contextlib.suppress(OSError):  # the run is over; a record that stays only allows its own repeat

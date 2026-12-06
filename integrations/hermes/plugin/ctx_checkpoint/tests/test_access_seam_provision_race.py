@@ -104,14 +104,14 @@ class _Gate:
 
 def _stop_before_the_env_line(monkeypatch, home, group="members"):
     """One run that made its key at ctx and stopped before its ``.env`` line (the disk refused it)."""
-    real = cli._atomic_write
+    real = cli._write_env_line
 
-    def broken(path, data):
+    def broken(home, name, value):
         raise OSError("disk full")
 
-    monkeypatch.setattr(cli, "_atomic_write", broken)
+    monkeypatch.setattr(cli, "_write_env_line", broken)
     assert _provision(home, group) == 1
-    monkeypatch.setattr(cli, "_atomic_write", real)
+    monkeypatch.setattr(cli, "_write_env_line", real)
 
 
 # -- finding 4815624939: a first run deactivates no key -------------------------------------------
@@ -439,15 +439,15 @@ def test_the_lock_is_held_until_the_env_line_is_written(ctx, tmp_path, monkeypat
     home = _home(tmp_path)
     assert _provision(home, "members") == 0
     reached, release, held = threading.Event(), threading.Event(), {}
-    real = cli._atomic_write
+    real = cli._write_env_line
 
-    def writing(path, data):
+    def writing(home, name, value):
         if threading.current_thread() is held.get("thread"):
             reached.set()
             assert release.wait(WAIT_S), "the write was never released"
-        return real(path, data)
+        return real(home, name, value)
 
-    monkeypatch.setattr(cli, "_atomic_write", writing)
+    monkeypatch.setattr(cli, "_write_env_line", writing)
     result: list = []
     run_a = threading.Thread(target=lambda: result.append(_provision(home, "members", "--replace")), daemon=True)
     held["thread"] = run_a
