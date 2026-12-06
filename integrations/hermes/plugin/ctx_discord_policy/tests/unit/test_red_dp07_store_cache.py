@@ -22,7 +22,6 @@ from dsp import manage
 from dsp.policy import hooks
 from dsp.store.file import PolicyStore
 
-pytestmark = pytest.mark.red("DP-07")
 
 
 def _age(world, seconds=10.0):
