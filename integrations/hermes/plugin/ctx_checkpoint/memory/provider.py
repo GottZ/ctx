@@ -344,8 +344,11 @@ class CtxMemoryProvider(MemoryProvider):
         self._group: _GroupBinding | None = None
         self._bound_turn: tuple[str, ...] | None = None
         self._access_off = ""
+        # ``_access_lock``: one proof at a time (held across its whoami). ``_binding_lock``: every
+        # change of the binding's state (Step 0, publication, refusal, turn-off) and every snapshot
+        # of it, never held across the network; taken after ``_access_lock`` where both are held.
         self._access_lock = threading.RLock()
-        self._off_lock = threading.Lock()
+        self._binding_lock = threading.RLock()
         # The write limit per 60 s the ctx server reports for the writing key (whoami
         # ``rate_limit_write``); the chain writer follows it (P-G).
         self._rate_limit_write: int | None = None
@@ -471,16 +474,17 @@ class CtxMemoryProvider(MemoryProvider):
     def _drop_binding(self) -> None:
         """Forget the current binding: no client, key, whoami identity or checkpoint writer stays,
         and no group binding; the keys stay known for redaction."""
-        self._remember_secrets()
-        self._active = False
-        self._client = None
-        self._chain_writer = None
-        self._group = None
-        self._api_key = ""
-        self._base_url = ""
-        self._home_scope = ""
-        self._whoami_label = ""
-        self._rate_limit_write = None
+        with self._binding_lock:
+            self._remember_secrets()
+            self._active = False
+            self._client = None
+            self._chain_writer = None
+            self._group = None
+            self._api_key = ""
+            self._base_url = ""
+            self._home_scope = ""
+            self._whoami_label = ""
+            self._rate_limit_write = None
 
     def _connect(self) -> None:
         """Bind credentials and the client; sets ``_active``/``_client``. Default: REST. The access
@@ -662,12 +666,13 @@ class CtxMemoryProvider(MemoryProvider):
 
         # Step 0 (design 02 §4.2): the previous binding goes before anything is checked. Hermes keeps
         # calling a provider whose initialize raised; nothing of the last binding may answer then.
-        self._drop_binding()
+        with self._binding_lock:
+            self._drop_binding()
+            self._binding_generation += 1
+            self._decision = None
+            self._bound_turn = None
+            self._access_off = "the latest initialize did not finish"
         self._cancel_idle_timer()
-        self._binding_generation += 1
-        self._decision = None
-        self._bound_turn = None
-        self._access_off = "the latest initialize did not finish"
         # A re-initialization starts a new binding: no recall cached (or still being warmed)
         # for the previous one is served under it.
         self._invalidate_prefetch()
@@ -962,7 +967,7 @@ class CtxMemoryProvider(MemoryProvider):
         if failed:
             self._group_refused(context, ", ".join(failed), rules=detail, group=group)
             return
-        with self._access_lock:
+        with self._access_lock, self._binding_lock:  # a turn-off waits for the publication, never lost
             if self._group is not group or self._access_off:
                 return  # re-initialized or turned off meanwhile
             group.proven.add("group")
@@ -995,11 +1000,13 @@ class CtxMemoryProvider(MemoryProvider):
         """A group that does not bind: off for the rest of this agent, with the reason (never a key
         value) in the log and the binding's status file. ``group``: the binding the proof was for; a
         proof that ends after a re-initialization changes nothing of the new binding."""
-        if group is not None and self._group is not group:
-            return
-        self._access_off = f"group binding refused: {reason}"
-        self._active = False
-        self._client = None
+        with self._binding_lock:
+            if group is not None and self._group is not group:
+                return
+            refused = self._group
+            self._access_off = f"group binding refused: {reason}"
+            self._active = False
+            self._client = None
         logger.warning(
             "CTX access group not bound (profile=%s, platform=%s, server=%s, group=%s): %s%s",
             self._profile,
@@ -1010,7 +1017,9 @@ class CtxMemoryProvider(MemoryProvider):
             "".join(f"; {rule}: expected {text}" for rule, text in (rules or {}).items()),
         )
         self._record_access_state(context, f"off: {reason}", rules=rules)
-        self._group = None
+        with self._binding_lock:
+            if self._group is refused:  # never the group of a binding built meanwhile
+                self._group = None
 
     def _retry_group_proof(self) -> None:
         """A group proof the network or the time failed, asked again at most every
@@ -1127,8 +1136,9 @@ class CtxMemoryProvider(MemoryProvider):
 
     def _turn_off(self, reason: str) -> None:
         """Off for the rest of this agent (trip wire, lost narrowing): no client, no recall, no write.
-        Its own lock: a proof in flight (which holds the access lock) does not delay it."""
-        with self._off_lock:
+        Under the binding lock, which a proof holds only to publish (never across its whoami): it
+        waits for a publication in progress and is never overwritten by it."""
+        with self._binding_lock:
             if self._access_off:
                 return
             self._access_off = reason
