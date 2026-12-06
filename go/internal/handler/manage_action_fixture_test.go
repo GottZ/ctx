@@ -110,6 +110,9 @@ var manageActionFixture = []manageActionFixtureRow{
 	{"issue-link-delete", "", tierOpen, "handleIssueLinkDelete"},
 	{"issue-list", "", tierOpen, "handleIssueList"},
 	{"issue-update", "", tierOpen, "handleIssueUpdate"},
+	// Achse 02 C-3: a set of scopes and keys in one transaction — NEW surface,
+	// tenant-admin with scope-create's and api-key-create's tenant gates.
+	{"keyset-provision", "", tierTenantAdmin, "handleKeysetProvision"},
 	{"list-categories", "", tierOpen, "handleListCategories"},
 	{"list-meta", "", tierOpen, "handleListMeta"},
 	{"mcp-client-create", "", tierServerAdmin, "handleMCPClientCreate"},
@@ -175,12 +178,13 @@ var manageActionFixture = []manageActionFixtureRow{
 	{"update", "", tierOpen, "handleUpdate"},
 }
 
-// fixtureActionNames is the deduplicated enumeration (116 names: the 89 of the
+// fixtureActionNames is the deduplicated enumeration (117 names: the 89 of the
 // pre-table tree plus the four model alias actions of W02-04, the eight model
 // consumer actions of W01-5, the three gateway limits actions of W06-15,
 // model-alias-preview of W05-04, purge of #202, stats-reconcile of #266, the
 // three forge conflict actions of #509, embed-backfill-release of #236 and
-// the five model-recording actions of #575, server-admin only; three actions
+// the five model-recording actions of #575, server-admin only, and
+// keyset-provision of Achse 02 C-3; three actions
 // carry two rows for their two data shapes).
 func fixtureActionNames() map[string]struct{} {
 	names := make(map[string]struct{}, len(manageActionFixture))
@@ -190,14 +194,14 @@ func fixtureActionNames() map[string]struct{} {
 	return names
 }
 
-// TestManageActionFixture_Shape guards the fixture itself: 116 distinct actions
-// in 119 rows, alphabetically ordered so a merge conflict is a real conflict.
+// TestManageActionFixture_Shape guards the fixture itself: 117 distinct actions
+// in 120 rows, alphabetically ordered so a merge conflict is a real conflict.
 func TestManageActionFixture_Shape(t *testing.T) {
-	if got := len(manageActionFixture); got != 119 {
-		t.Fatalf("fixture rows = %d, want 119 (116 actions, three of them twice)", got)
+	if got := len(manageActionFixture); got != 120 {
+		t.Fatalf("fixture rows = %d, want 120 (117 actions, three of them twice)", got)
 	}
-	if got := len(fixtureActionNames()); got != 116 {
-		t.Fatalf("fixture actions = %d, want 116", got)
+	if got := len(fixtureActionNames()); got != 117 {
+		t.Fatalf("fixture actions = %d, want 117", got)
 	}
 	for i := 1; i < len(manageActionFixture); i++ {
 		if manageActionFixture[i-1].action > manageActionFixture[i].action {
