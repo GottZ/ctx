@@ -199,7 +199,12 @@ that confines them is in force:
 Pausing a server takes its member role and conversation channels out of Hermes' configuration, and Hermes
 applies that at once; its routes stay, except the members' route of a server on the general member profile, which
 only traces its member role (it routes as the catch-all route does). Removing it takes them out in the same write
-that removes its routes; those (they only narrow) stay in force until the next restart.
+that removes its routes; those (they only narrow) stay in force until the next restart. No run takes the last member
+role out where Hermes would then let everyone in: Hermes reads `allow_all_users` (Discord's or the gateway's) and
+`allowed_channels` only while no user and no role allowlist is set, so with one of them set and no user allowlist
+(`discord.allow_from`) a pause or removal of the last server let in is refused, and so are the removals of a
+refused or failed run; the run says so, and with the plugin loaded the members of a server the policy does not let
+in are dropped meanwhile. Add a user allowlist or remove that setting, then apply.
 
 **When a member profile loses the plugin.** A member profile whose `config.yaml` is gone or unreadable runs
 members' turns with Hermes' default tools, and one without the plugin's copy (not installed, or not in its

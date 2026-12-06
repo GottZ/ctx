@@ -329,13 +329,16 @@ def _signature(root: Path) -> Optional[str]:
 def apply(desired: Desired, *, root: Optional[Path] = None, dry_run: bool = False,
           start: Optional[GatewayStart] = None, now: Optional[Callable[[], float]] = None,
           check: Optional[Callable[[str], ProfileCheck]] = None, lock_held: bool = False,
-          hand_over: tuple[str, ...] = ()) -> Report:
+          hand_over: tuple[str, ...] = (), open_admission: bool = False) -> Report:
     """Bring Hermes' configuration to ``desired``. ``check`` overrides the member-profile check of a profile
     that is not prepared in this run (tests); a prepared profile is checked as it will be written. Every check
     takes the operator's ``member_profile_keys`` from ``desired.unlocked``.
     ``lock_held``: the caller holds :func:`configuration_lock` (it read what ``desired`` comes from under it).
     ``hand_over``: single values of the default profile the plugin hands over to the operator instead of giving
-    them back (``uninstall``): they stay in the file as they are, and the ledger no longer claims them."""
+    them back (``uninstall``): they stay in the file as they are, and the ledger no longer claims them.
+    A run never leaves Hermes' Discord allowlist without users and roles while allow-all or allowed channels would
+    then let everyone in (:func:`_opening`): such a run is refused, and so is such a write of a failed run's
+    removals. ``open_admission``: the caller accepts that (``uninstall --yes``, which names it among its findings)."""
     root = Path(root) if root is not None else hermes_api.default_root()
     now = now or hermes_api.now
     report = Report(dry_run=dry_run)
@@ -570,10 +573,17 @@ def apply(desired: Desired, *, root: Optional[Path] = None, dry_run: bool = Fals
                 except Exception as exc:  # noqa: BLE001 -- the refusal and this failure both reach the operator
                     refusals.append(f"default: the removals could not be written either ({_problem_text(exc)})")
             raise Refused(refusals)
+        admission_env = None if open_admission else _admission_env(root)
+        open_before = None if open_admission else _opening(default_doc, admission_env)
         try:
             changes = reconcile(default_doc, ledger_mod.file_entry(work, "default"), default)
         except docpath.Conflict as exc:
             raise Refused([f"default profile: {exc}"]) from exc
+        opens = None if open_admission or open_before else _opening(default_doc, admission_env)
+        if opens:
+            raise Refused([_OPENS.format(why=opens) + "; nothing is written. Add a user allowlist "
+                           "(discord.allow_from) or remove that setting, then apply (with the plugin loaded, the "
+                           "members of a server the policy does not let in are dropped meanwhile)"])
         if changes:
             planned.append(("default", default_doc, default, changes))
             report.changes += changes
@@ -675,6 +685,25 @@ def apply(desired: Desired, *, root: Optional[Path] = None, dry_run: bool = Fals
     return report
 
 
+_OPENS = ("taking the member roles out would leave Hermes' Discord allowlist without users and roles, and Hermes "
+          "would then let everyone in by {why}")
+
+
+def _admission_env(root: Path) -> dict[str, str]:
+    """The environment through which Hermes admits on Discord (``manage.admission_env``)."""
+    from .. import manage
+
+    return manage.admission_env(root)
+
+
+def _opening(doc: Any, env: dict[str, str]) -> Optional[str]:
+    """Why Hermes would let everyone in by ``doc`` (the default profile's file) and ``env`` once neither a user nor a
+    role allowlist is left (``manage.opened_without_lists``), or None."""
+    from .. import manage
+
+    return manage.opened_without_lists(doc, env)
+
+
 def _removals_only(root: Path, data_dir: Path, saved: dict, led: dict, wish: FileWish,
                    admitted: set[str]) -> list[str]:
     """Write the default profile with only the removals ``wish`` asks for in its admission lists
@@ -686,13 +715,20 @@ def _removals_only(root: Path, data_dir: Path, saved: dict, led: dict, wish: Fil
     base = ledger_mod.file_entry(ledger_mod.clone(led), "default")
     result: dict[str, dict] = {}
 
+    env = _admission_env(root)
+
     def edit(doc: Any) -> list[Change]:
         entry = copy.deepcopy(base)
+        opened_before = _opening(doc, env)
         changes = take_out(doc, entry, remove)
-        result["entry"] = entry
-        return changes
+        opens = _opening(doc, env) if changes and not opened_before else None
+        result.update(entry=entry, opens=opens)
+        return [] if opens else changes
 
     done = write_default(root, edit)
+    if result.get("opens"):
+        # Not written: the ledger stays as it is on disk (``saved``), so the servers stay let in and are checked again.
+        return ["default: the removals are not written: " + _OPENS.format(why=result["opens"])]
     final = ledger_mod.clone(saved)
     final.setdefault("files", {})["default"] = result.get("entry", base)
     final["let_in"] = sorted(ledger_mod.let_in(led) & admitted)

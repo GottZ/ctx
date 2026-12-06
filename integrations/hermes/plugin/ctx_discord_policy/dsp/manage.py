@@ -454,7 +454,7 @@ def uninstall(bot_id: str, *, by: str, root: Optional[Path] = None, dry_run: boo
                 with ops.origin("cli"):
                     ops.set_state(s, bot_id, guild_id, "unbound", by=by)
         report = _planned(_writable(s), bot_id, root=root, dry_run=False, lock_held=True,
-                          hand_over=HANDED_OVER_ON_UNINSTALL)
+                          hand_over=HANDED_OVER_ON_UNINSTALL, open_admission=force)
     report.problems += [f"uninstalled with --yes: {p}" for p in found]
     return report
 
@@ -474,14 +474,17 @@ def _unbound_plan(s: PolicyStore, bot_id: str, root: Optional[Path]) -> Report:
     for guild in ((((data.get("bots") or {}).get(str(bot_id)) or {}).get("guilds")) or {}).values():
         if guild.get("state") in CONFIGURED:
             guild["state"] = "unbound"
-    return _planned(Snapshot(OK, data), bot_id, root=root, dry_run=True, hand_over=HANDED_OVER_ON_UNINSTALL)
+    return _planned(Snapshot(OK, data), bot_id, root=root, dry_run=True, hand_over=HANDED_OVER_ON_UNINSTALL,
+                    open_admission=True)
 
 
 def uninstall_problems(plan: Report, root: Optional[Path] = None) -> list[str]:
     """What the uninstall ``plan`` (its dry run) would leave more open than it is now: the catch-all route goes
     while Hermes lets in someone without a member role (after the next gateway restart they would run in the
     default profile, with its tools), or an admin list Hermes reads becomes empty, which turns its command gating
-    off, while Hermes lets in someone besides the operators (:func:`admitted_without_role`).
+    off, while Hermes lets in someone besides the operators (:func:`admitted_without_role`). Taking the member
+    roles out where allow-all or allowed channels then let everyone in is one of these: no user or role allowlist is
+    left, so the catch-all route goes too and ``admitted_without_role`` names everyone.
     ``gateway.require_profile_route`` does not count: no released Hermes reads it."""
     base = root or hermes_api.default_root()
     after = plan.default_doc

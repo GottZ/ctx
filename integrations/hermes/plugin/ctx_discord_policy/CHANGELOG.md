@@ -49,8 +49,12 @@ and "Upgrading from 4.1.x".
 - **A run that could not write a member or operators' profile, or refused a route into a member profile that fails
   its check, wrote nothing at all** (issue #588): a pause or a removal in the same run did not take members out. Such
   a run now writes the default profile's removals: the member roles, conversation channels and wake names of the
-  servers it does not let in, and of those that depend on a profile it did not write. Nothing is added and no route changes in that
-  write; the run's error names what it took out.
+  servers it does not let in, and of those that depend on a profile it did not write. Nothing is added and no route
+  changes in that write; the run's error names what it took out.
+- **A pause or removal could let everyone in** (also in 4.1.2): Hermes reads `allow_all_users` and
+  `allowed_channels` only while no user and no role allowlist is set, so taking the last member role out with one of
+  them set and no user allowlist opened the bot to everyone. Such a run is refused now, and so are such removals of
+  a refused or failed run; the ledger keeps the server let in and the run says why.
 - The texts about `GATEWAY_MULTIPLEX_PROFILES` no longer say it turns multiplexing off: on every supported Hermes it
   wins over the plugin's `multiplex_profiles: true` and is read like an unset key, so Hermes' boot checks decide
   again. The plugin still lets no members in while it is set to off (issue #584, point 1). The README no longer says
