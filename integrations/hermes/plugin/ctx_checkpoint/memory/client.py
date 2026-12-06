@@ -33,10 +33,7 @@ import types
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Mapping, Sequence
 from typing import Any
-
-from .narrowing import Narrowing
 
 logger = logging.getLogger(__name__)
 
@@ -381,7 +378,6 @@ class CtxClient:
         api_key: str,
         timeout: float = 10.0,
         synthesis_timeout: float = 90.0,
-        narrowing: Narrowing | None = None,
     ):
         parsed = urllib.parse.urlsplit(str(base_url or "").strip())
         if parsed.scheme not in ("http", "https") or not parsed.netloc:
@@ -397,9 +393,6 @@ class CtxClient:
         self._key = api_key
         self._timeout = timeout
         self._synthesis_timeout = synthesis_timeout
-        # Per-request scope narrowing (access groups): sent with every call and checked against the
-        # server's echo on every answer (CtxApiError code "narrowing_lost"). S1: kept, not yet sent.
-        self._narrowing = narrowing
         # The server registry's type names (``query_types``), read once per client.
         self._type_names: frozenset[str] | None = None
 
@@ -639,10 +632,3 @@ class CtxClient:
         if left <= 0:
             raise CtxApiError("connection error: timed out")  # what the bound ends a call with
         return self._request("POST", "/api/manage", {"action": "get", "data": {"id": block_id}}, timeout=left)
-
-    def get_blocks(self, ids: Sequence[str], timeout: float | None = None) -> list[Mapping[str, Any]]:
-        """The blocks *ids* (1 to 16), in order, with one ``get`` carrying ``ids`` (ctx with the
-        multi-id get); against a server that answers that with 400, one ``get`` per id within the
-        same bound. A block that cannot be had is an entry with ``error`` (and ``code``), never an
-        exception for the whole call; a transient failure raises. S1 stub: no blocks."""
-        return []

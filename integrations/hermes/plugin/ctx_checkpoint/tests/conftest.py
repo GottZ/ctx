@@ -7,11 +7,9 @@ writes the real profile (``ctx.json``, ``state.db``, ``ctx_state/``).
 
 from __future__ import annotations
 
-import os
 import sys
 
 import pytest
-from fakes.s1_pending import S1_PENDING
 
 
 @pytest.fixture(autouse=True)
@@ -37,48 +35,3 @@ def _fresh_entry_states():
     reset()
     yield
     reset()
-
-
-# -- access groups (S1): cluster shield and shared fakes -----------------------------------------
-# Red S1 tests carry ``pytestmark = pytest.mark.access_cluster("<P-x>")``. While their cluster is
-# listed in ``fakes/s1_pending.py`` each test gets a strict xfail that only an assertion about the
-# missing behaviour satisfies (a TypeError or an import error stays an error); ``s1_green`` marks a
-# guard that already holds on the stubs. ``CTX_S1_UNSHIELD=1`` lifts the shield (the red proof).
-
-
-def pytest_configure(config):
-    config.addinivalue_line("markers", "access_cluster(name): red S1 test of an access-group plugin cluster")
-    config.addinivalue_line("markers", "s1_green: S1 guard that already holds on the stubs")
-
-
-def pytest_collection_modifyitems(config, items):
-    if os.environ.get("CTX_S1_UNSHIELD") == "1":
-        return
-    for item in items:
-        marker = item.get_closest_marker("access_cluster")
-        if marker is None or item.get_closest_marker("s1_green") is not None:
-            continue
-        cluster = marker.args[0] if marker.args else ""
-        if cluster in S1_PENDING:
-            item.add_marker(
-                pytest.mark.xfail(
-                    strict=True,
-                    raises=(AssertionError, pytest.fail.Exception),
-                    reason=f"S1 red: {cluster} not built yet",
-                )
-            )
-
-
-@pytest.fixture
-def fake_ctx(monkeypatch):
-    """A running fake ctx server (``fakes/ctx_server.py``); requests to it on 127.0.0.1 never go
-    through a proxy of the environment."""
-    from fakes.ctx_server import FakeCtx
-
-    monkeypatch.setenv("no_proxy", "127.0.0.1,localhost")
-    monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
-    server = FakeCtx().start()
-    try:
-        yield server
-    finally:
-        server.stop()

@@ -102,17 +102,6 @@ RATE_WINDOW_MARGIN_S = 1.0
 # would cut recall, the agent's ctx tools and other sessions' checkpoints of the profile off for a
 # minute.
 MAX_RATE_REFUSALS = 2
-
-
-def window_writes(max_parts: int, rate_limit_write: int | None = None) -> int:
-    """Writes one chain plans inside one rate window: ``max_parts`` parts (at most
-    ``MAX_PARTS_CEILING``) plus manifest and head. ``rate_limit_write``: the write limit per 60 s the
-    server reports for the key (``whoami``; ctx with per-request narrowing), which the chain is to
-    follow (contract, S1: the chain cluster P-G makes it count and wires ``ChainWriter`` to it;
-    until then the reported limit is ignored)."""
-    return max(1, min(int(max_parts), MAX_PARTS_CEILING)) + 2
-
-
 # How long (real seconds) a call waits for the answer of another call of the same entry before it
 # looks at its deadline again (EntryState.admit: the answer in flight decides whether it may go).
 ENTRY_WAIT_POLL_S = 0.05
@@ -1630,9 +1619,6 @@ class ChainWriter:
     # The process-wide state of the server entry the client writes to (entry_state; the provider
     # binds it before each checkpoint). None: every chain keeps a state of its own (before 0.17.0).
     entry: EntryState | None = field(default=None, repr=False)
-    # The write limit per 60 s the server reports for the bound key (``whoami.rate_limit_write``;
-    # the binding sets it, ``window_writes`` follows it). S1 contract: kept, not yet read.
-    rate_limit_write: int | None = None
     _tool_evidence_warned: bool = field(default=False, init=False)
 
     def _notify(self, message: str) -> None:
