@@ -379,8 +379,9 @@ def _as_bool(value: Any, default: bool) -> bool:
 # CTX upsert without ``tags`` resets the block's tags to [].
 
 ORIGIN_SOURCE = "hermes"
-# Agent-supplied tags with these prefixes are dropped — provenance must not be spoofable.
-_RESERVED_TAG_PREFIXES = ("source:", "profile:", "hook:")
+# Agent-supplied tags with these prefixes are dropped — provenance must not be spoofable. ``server:`` and
+# ``group:`` name the access group a write came from (design 02 §4.2 step 6); only the plugin sets them.
+_RESERVED_TAG_PREFIXES = ("source:", "profile:", "hook:", "server:", "group:")
 _MAX_TAG_LEN = 64
 _MAX_AGENT_TAGS = 16
 

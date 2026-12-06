@@ -813,8 +813,9 @@ class CtxCheckpointMemoryProvider(CtxMemoryProvider):
         and one RPC lock, and with one ctx key one write window). A change of another field (a
         timeout) keeps the state; a changed route or key is another connection once Hermes
         reconnects. An OAuth entry is never adopted across profiles: it is keyed by the profile as
-        well. Only compared, never logged; the digest is no copy of the key the entry carries."""
-        if self.transport == "rest":
+        well. Only compared, never logged; the digest is no copy of the key the entry carries. A
+        group binding writes over REST whatever the transport: its entry is the REST one."""
+        if self.transport == "rest" or self._group is not None:
             return super()._entry_key()
         name = self._server_name()
         entry = _configured_server(_effective_config(), name)
@@ -830,8 +831,12 @@ class CtxCheckpointMemoryProvider(CtxMemoryProvider):
 
     def _connect(self) -> None:
         self._remember_secrets()
-        self._profile_keys = self._profile_secrets()
-        if self.transport == "rest":
+        # Access groups (design 02 §4.2 step 4): ``off`` binds and reads nothing (no key either); a
+        # group binding runs over REST whatever the transport (an MCP server entry carries fixed
+        # headers) and keeps the profile's keys for redaction; the engine does both.
+        kind = self._decision.kind if self._decision is not None else "profile"
+        self._profile_keys = () if kind == "off" else self._profile_secrets()
+        if self.transport == "rest" or kind != "profile":
             super()._connect()
             return
         name = self._server_name()
@@ -855,6 +860,22 @@ class CtxCheckpointMemoryProvider(CtxMemoryProvider):
             "on" if self.memory_enabled else "off",
         )
 
+    def _group_base_url(self) -> str:
+        """The profile's ctx server for a group without ``base_url``: ``CTX_BASE_URL``, then
+        ``rest_base_url`` of this section (``ctx_base_url`` of ctx.json), then the origin of the MCP
+        server entry's URL (design 02 §3.1)."""
+        url = super()._group_base_url()
+        if url:
+            return url
+        from urllib.parse import urlsplit
+
+        entry = _configured_server(_effective_config(), self._server_name())
+        try:
+            parts = urlsplit(str(entry.get("url") or ""))
+        except ValueError:
+            return ""
+        return f"{parts.scheme}://{parts.netloc}" if parts.scheme in ("http", "https") and parts.netloc else ""
+
     def _granted_call_mcp(self, tool: str) -> Callable[..., Any] | None:
         """Hermes' call_mcp for ``tool`` while the grant read before this checkpoint lists the entry
         and Hermes registered the tool (the entry's tool filter), else None."""
@@ -870,6 +891,9 @@ class CtxCheckpointMemoryProvider(CtxMemoryProvider):
     def is_available(self) -> bool:
         if self.transport == "rest":
             return super().is_available()
+        return self._mcp_available() or self._groups_available()
+
+    def _mcp_available(self) -> bool:
         try:
             from hermes_cli.config import load_config
 
@@ -1035,15 +1059,17 @@ class CtxCheckpointMemoryProvider(CtxMemoryProvider):
 
     def system_prompt_block(self) -> str:
         """The memory text (memory features on), then the checkpoint pointer once a head is known
-        for the session root — in both modes. Without either it is empty, as before 0.9.0."""
-        if not self._active:
+        for the session root — in both modes. Without either it is empty, as before 0.9.0. A group
+        binding names the pointer only where its read tools read its write scope; a session the
+        access decision turned off gets nothing."""
+        if not self._active or not self._access_gate():
             return ""
         blocks = []
         if self.memory_enabled:
             block = super().system_prompt_block()
             if block:
                 blocks.append(f"{block}\nSkill: {self.name}:{SKILL_NAME} explains how to use the store well.")
-        pointer = self._checkpoint_pointer()
+        pointer = self._checkpoint_pointer() if self._chain_readable() else ""
         if pointer:
             blocks.append(pointer)
         return "\n\n".join(blocks)
@@ -1054,9 +1080,22 @@ class CtxCheckpointMemoryProvider(CtxMemoryProvider):
         """What a recorded head belongs to: transport, ctx server (MCP entry name or REST base
         URL) and chain category, as a digest. A head written through another binding is not
         named — its id would not resolve there, or the search would run in another category."""
-        server = self._base_url if self.transport == "rest" else self._server_name()
-        raw = f"{self.transport}\0{server}\0{self._checkpoint_category()}"
+        group = self._group
+        rest = self.transport == "rest" or group is not None
+        server = self._base_url if rest else self._server_name()
+        raw = f"{'rest' if rest else self.transport}\0{server}\0{self._checkpoint_category()}"
+        if group is not None:  # a group's head is its own: key, platform, server and group
+            context = group.context
+            key = hashlib.sha256(self._api_key.encode("utf-8")).hexdigest()
+            raw += f"\0{key}\0{context.platform}\0{context.scope_id}\0{context.group}"
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+    def _chain_readable(self) -> bool:
+        """Whether the session's model can read the chain it writes: always on the profile's
+        connection; a group binding only through its own read tools, and only when its read set
+        holds its write scope (the receipt and the pointer name a head only then)."""
+        group = self._group
+        return group is None or (self.memory_enabled and group.read_client is not None and group.write in group.read)
 
     def _read_tools(self) -> _cp.ReadTools:
         """The read tools of this session, by the names the model sees: the plugin's own with
@@ -1071,6 +1110,8 @@ class CtxCheckpointMemoryProvider(CtxMemoryProvider):
         return _cp.mcp_read_tools(mcp_tool_name(server, "get"), mcp_tool_name(server, "search"))
 
     def _receipt_read_path(self, head_id: str, root: str) -> str:
+        if not self._chain_readable():
+            return ""
         return _cp.read_path(self._read_tools(), head_id=head_id, category=self._checkpoint_category())
 
     def _checkpoint_pointer(self) -> str:

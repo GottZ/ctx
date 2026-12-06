@@ -896,8 +896,9 @@ def test_inflight_prefetch_does_not_publish_after_reinitialize(tmp_path, ctx_env
 
 
 def test_prefetch_queued_during_reinitialize_does_not_publish(tmp_path, ctx_env, fake_client_cls):
-    """A warm-up queued between the start of initialize() and _connect() still sees the
-    previous client; its result must not survive the re-init."""
+    """A warm-up queued between the start of initialize() and _connect() finds no binding: the
+    previous one is dropped before anything else (access groups, design 02 §4.2 step 0), so nothing
+    is queued and no result survives the re-init."""
     p = _init(tmp_path)
     ctx_env.setattr(p, "_recall", lambda *_a: ("<recall of alpha>", 1))
     warm = []
@@ -906,14 +907,15 @@ def test_prefetch_queued_during_reinitialize_does_not_publish(tmp_path, ctx_env,
     def queue_mid_init():
         p.queue_prefetch("same query")
         warm.append(p._queue_thread)
-        warm[-1].join(5.0)
+        if warm[-1] is not None:
+            warm[-1].join(5.0)
         prune()
 
     ctx_env.setattr(p, "_prune_state_once", queue_mid_init)
     ctx_env.setenv("CTX_KEY", KEY_B)
     ctx_env.setenv("CTX_BASE_URL", URL_B)
     p.initialize("sess-next", hermes_home=str(tmp_path / "profiles" / "beta"), agent_context="primary")
-    assert warm and not warm[0].is_alive()
+    assert warm == [None]
     assert p._prefetch_cache is None
 
 
