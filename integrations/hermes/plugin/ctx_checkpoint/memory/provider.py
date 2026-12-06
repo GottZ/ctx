@@ -590,7 +590,26 @@ class CtxMemoryProvider(MemoryProvider):
 
     def get_status_config(self, provider_config: dict) -> dict:
         """Feeds ``hermes memory status``. Must not raise. Error texts are redacted with the keys
-        the provider binds (the REST key and :meth:`_profile_secrets`, #308)."""
+        the provider binds (the REST key and :meth:`_profile_secrets`, #308). The profile's
+        access-group bindings join the report (:meth:`_with_access_status`)."""
+        status, configured = self._own_status_config(provider_config)
+        return self._with_access_status(status, configured)
+
+    def _with_access_status(self, status: dict[str, Any], configured: bool) -> dict[str, Any]:
+        """*status* with the access-group bindings of the profile (``status.access_status``): not ok
+        while one is off. A profile that is meant to run without a connection of its own
+        (``ungoverned`` ``off`` or ``local``, none *configured*) is ok with every group bound."""
+        try:
+            from hermes_constants import get_hermes_home
+
+            home = self._hermes_home or str(get_hermes_home())
+            own_optional = not configured and _access.load_settings(home).get("ungoverned") in ("off", "local")
+            return _status.access_status(status, home, own_expected=not own_optional)
+        except Exception:
+            return status
+
+    def _own_status_config(self, provider_config: dict) -> tuple[dict[str, Any], bool]:
+        """The report of the profile's own connection, and whether one is configured."""
         status: dict[str, Any] = {"summary": "✗ CTX not configured (set CTX_BASE_URL and CTX_KEY)", "ok": False}
         api_key = ""
         try:
@@ -605,9 +624,9 @@ class CtxMemoryProvider(MemoryProvider):
         except Exception as exc:
             text = redact_error_text(exc, (api_key, *self._profile_secrets()))
             status["summary"] = f"✗ CTX config unreadable: {shorten(text, 140)}"
-            return status
+            return status, True
         if not (api_key and base):
-            return status
+            return status, False
         secrets = (api_key, *self._profile_secrets())
         try:
             client = CtxClient(base, api_key, timeout=8.0)
@@ -628,7 +647,7 @@ class CtxMemoryProvider(MemoryProvider):
                 status["summary"] = f"✗ whoami failed: {shorten(cause, 140)} · {shown}"
         except Exception as exc:
             status["summary"] = f"✗ {shorten(redact_error_text(exc, secrets), 140)} · {shown}"
-        return status
+        return status, True
 
     # -- Lifecycle ------------------------------------------------------------
 
@@ -744,6 +763,8 @@ class CtxMemoryProvider(MemoryProvider):
             decision = _access.Decision("off", f"the access decision failed ({type(exc).__name__})", strict=True)
         self._access_settings = settings
         self._decision = decision
+        if decision.context is None:  # display only (``access status``, ``access check``)
+            _status.record_session_without_access(home, self._platform, self._agent_context, decision.kind)
         context = self._access_context()
         self._bound_turn = _turn_key(context) if context is not None else None
         self._access_off = ""

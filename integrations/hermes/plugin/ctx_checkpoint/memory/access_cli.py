@@ -1,51 +1,867 @@
-"""``hermes ctx_checkpoint access <status|check|provision|reset-marker>`` (contract, S1).
+"""``hermes ctx_checkpoint access <status|check|provision|reset-marker>``.
 
 Operator tools for access-group bindings (design 02 §4.7): ``status`` reads the per-binding status
 files without network; ``check`` proves a group's fields (E1 to E7) and names every broken rule with
-the expected value; ``provision`` computes scope names and the label, calls ctx's
-``keyset-provision`` with ``replace_label`` and a tenant-admin key read from a named variable (never
-stored), adds the new key to the target profile's ``.env`` and prints the ``/policy field`` lines
+the expected value, then the configuration warnings; ``provision`` computes scope names and the
+label, calls ctx's ``keyset-provision`` with ``replace_label`` and a tenant-admin key read from a named
+variable (never stored), adds the new key to the profile's ``.env`` and prints the ``/policy`` lines
 (``--emit-yaml``: the whole group entry); ``reset-marker`` lowers the profile's markers.
 
-Naming (design 02 §3.4): a ctx scope name is 1 to 24 characters of lowercase letters, digits and
-inner hyphens (ctx ``scopeNamePattern``). Group names may hold ``_`` and 32 characters: ``_`` becomes
-``-``, the edges are cleaned, the text is cut; when the name was changed or cut, its last four
-characters are a hash of the original. Collisions are refused. One tenant per operator:
-``d<server id in base 36>-k`` and ``d<server id in base 36>-<group part of at most 9>``; one tenant
-per community: ``k`` and ``<group>``. The key variable is ``CTX_KEY_<server id>_<PROFILE>`` (profile
-upper-cased, ``-`` as ``_``), at most 64 characters (a hash suffix replaces the rest).
+Every command works on the home it is given (the CLI's: the profile ``hermes -p <profile>`` runs in).
+The plugin never reads the core's ``gateway.access_groups`` (design 02 A02-L9): ``check`` takes the
+group's fields as ``--field name=value``, as ``/policy field`` takes them. No key value is printed,
+logged or written anywhere but the one ``.env`` line ``provision`` adds (mode 0600).
 
-S1 state: the forms are final, the functions are inert stubs, and ``memory/cli.py`` does not offer
-``access`` yet. The tools cluster (P-E) fills them in and wires the subcommand.
+Naming (design 02 §3.4): a ctx scope name is 1 to 24 characters of lowercase letters, digits and
+inner hyphens (ctx ``scopeNamePattern``). Group names may hold ``_``, ``-`` and 32 characters: ``_``
+becomes ``-`` (so ``a_b`` and ``a-b`` are the same scope and refused as a collision), the edges are
+cleaned, the text is cut; when the edges were cleaned or the text cut, its last four characters are
+a hash of the original. One tenant per operator: ``d<server id in base 36>-k`` and
+``d<server id in base 36>-<group part of at most 9>``; one tenant per community: ``k`` and
+``<group>``. The key variable is ``CTX_KEY_<server id>_<PROFILE>`` (profile upper-cased, ``-`` as
+``_``), at most 64 characters (a hash suffix replaces the rest).
 """
 
 from __future__ import annotations
 
+import argparse
+import contextlib
+import hashlib
+import http.client
+import io
+import json
+import os
 import re
+import tempfile
+import urllib.error
+import urllib.request
 from collections.abc import Mapping, Sequence
+from pathlib import Path
+from typing import Any
+
+from . import access, narrowing
+from . import client as _client
+from . import config as _config
+from . import status as _status
+from .config import derive_profile_name, env_secret, umbrella_section
 
 # ctx: go/internal/handler/tenant_manage.go scopeNamePattern (name part of <slug>:<name>).
 SCOPE_NAME = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,22}[a-z0-9])?$")
 # Hermes: hermes_cli/access_fields.py ENV_NAME.
 ENV_NAME = re.compile(r"^[A-Z][A-Z0-9_]{0,63}$")
 KNOWLEDGE = "k"
+# Hermes: gateway/access_groups.py _GROUP_NAME and ID; a platform name; a profile name.
+GROUP_NAME = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+NUMERIC_ID = re.compile(r"^[0-9]{1,20}$")
+PLATFORM_NAME = re.compile(r"^[a-z0-9_]{1,32}$")
+SERVER_ID = re.compile(r"^[A-Za-z0-9]{1,32}$")
+PROFILE_NAME = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+# Characters of a group part per tenant layout (design 02 §3.4): one tenant per operator leaves 9 after
+# ``d<server id in base 36>-`` (a 64-bit id is at most 13 base-36 digits), one per community all 24.
+GROUP_PART_MAX = 9
+SCOPE_NAME_MAX = 24
+HASH_CHARS = 4
+# The server part of a scope name: ``d`` and the id in base 36 (14 characters at most).
+SERVER_PART_MAX = 14
+# A ctx key as ``.env`` holds it unquoted (ctx mints hex); anything else is not written.
+KEY_VALUE = re.compile(r"^[A-Za-z0-9_.~-]{16,512}$")
+# Bound of one operator request (keyset-provision runs one transaction under the tenant's lock).
+REQUEST_TIMEOUT_S = 30.0
+_BASE_URL_ENV = re.compile(r"^(?:CTX_BASE_URL|CTX_BASE_URL_[A-Z0-9_]+)$")
+_STANDARD_KEYS = ("CTX_KEY", "CTX_API_KEY")
+_BASE36 = "0123456789abcdefghijklmnopqrstuvwxyz"
+_REVOKE = (
+    "To cut a group off at once: deactivate its key (ctx manage api-key-update with active=false); ctx checks the "
+    "key on every request, without a cache."
+)
+
+
+# -- names ---------------------------------------------------------------------------------------
+
+
+def _base36(number: int) -> str:
+    out = ""
+    while True:
+        number, digit = divmod(number, 36)
+        out = _BASE36[digit] + out
+        if not number:
+            return out
+
+
+def _hash(text: str, chars: int) -> str:
+    return _base36(int(hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest(), 16))[-chars:]
+
+
+def _server_part(scope_id: str) -> str:
+    """``d`` and a numeric server id in base 36; another id lower-cased behind ``s``; a hash when
+    neither fits :data:`SERVER_PART_MAX`."""
+    text = str(scope_id)
+    part = "d" + _base36(int(text)) if text.isascii() and text.isdigit() else "s" + text.lower()
+    if len(part) <= SERVER_PART_MAX and SCOPE_NAME.match(part):
+        return part
+    return "h" + _hash(text, SERVER_PART_MAX - 1)
+
+
+def _group_part(group: str, budget: int) -> str:
+    """The scope-name part of a group: lower case, ``_`` as ``-``; when the edges had to be cleaned,
+    another character dropped or the text cut, the last four characters are a hash of the name."""
+    plain = str(group).lower().replace("_", "-")
+    if len(plain) <= budget and SCOPE_NAME.match(plain):
+        return plain
+    kept = re.sub(r"[^a-z0-9-]", "", plain).strip("-")[: budget - HASH_CHARS].rstrip("-")
+    return kept + _hash(str(group), HASH_CHARS)
 
 
 def scope_layout(scope_id: str, groups: Sequence[str], *, per_community: bool = False) -> Mapping[str, str]:
     """The ctx scope name (name part, no slug) for the server's knowledge scope (key ``"k"``) and for
-    each group in *groups*; ``ValueError`` when two map to the same name. S1 stub: ``{}``."""
-    return {}
+    each group in *groups*; ``ValueError`` when two map to the same name."""
+    if per_community:
+        prefix, budget = "", SCOPE_NAME_MAX
+    else:
+        prefix, budget = f"{_server_part(scope_id)}-", GROUP_PART_MAX
+    layout: dict[str, str] = {KNOWLEDGE: f"{prefix}{KNOWLEDGE}"}
+    owner: dict[str, str | None] = {layout[KNOWLEDGE]: None}  # None: the knowledge scope (a group may be "k")
+    for group in groups:
+        name = prefix + _group_part(str(group), budget)
+        if not SCOPE_NAME.match(name):
+            raise ValueError(f"group {group!r} gives no ctx scope name")
+        if name in owner and owner[name] != group:
+            other = "the knowledge scope" if owner[name] is None else f"group {owner[name]!r}"
+            raise ValueError(f"group {group!r} and {other} map to the same ctx scope {name}")
+        owner[name] = group
+        layout[str(group)] = name
+    return layout
 
 
 def key_env_name(scope_id: str, profile: str) -> str:
     """The ``.env`` variable holding a restricted group's key on server *scope_id* served by
-    *profile*. S1 stub: ``""``."""
-    return ""
+    *profile*: ``CTX_KEY_<SERVER>_<PROFILE>`` (the form rule E1 asks of a restricted group's ``key``,
+    ``access.restricted_key_prefix``), cut with a hash suffix to 64 characters. ``ValueError`` when the
+    server id cannot be part of a variable name."""
+    prefix = access.restricted_key_prefix(scope_id)
+    if prefix is None:
+        raise ValueError("the server id cannot be part of a variable name (letters and digits only)")
+    part = re.sub(r"[^A-Z0-9_]", "_", str(profile).upper())
+    name = prefix + part
+    if len(name) > 64:
+        digest = hashlib.sha256(str(profile).encode("utf-8", "surrogatepass")).hexdigest()[:8].upper()
+        keep = 64 - len(prefix) - 1 - len(digest)
+        if keep < 1:
+            raise ValueError("the server id leaves no room for the profile in a variable name")
+        name = f"{prefix}{part[:keep].rstrip('_') or 'P'}_{digest}"
+    if not ENV_NAME.match(name) or len(name) <= len(prefix):
+        raise ValueError("the profile gives no variable name")
+    return name
+
+
+# -- command line --------------------------------------------------------------------------------
+
+
+class _Usage(Exception):
+    """A wrong argument: printed with ``✗``, exit code 2, nothing sent or written."""
+
+
+def add_arguments(parser: argparse.ArgumentParser) -> None:
+    """The ``access`` subcommands on *parser* (``hermes ctx_checkpoint access`` and :func:`run_access`)."""
+    subs = parser.add_subparsers(dest="access_command")
+    status = subs.add_parser("status", help="Show every access-group binding of this profile (no network)")
+    status.add_argument("--server", help="Only this server, as <platform>:<server id>")
+    check = subs.add_parser("check", help="Prove a group's fields against ctx (E1 to E7) and warn of risky setups")
+    check.add_argument("--server", required=True, help="<platform>:<server id>")
+    check.add_argument("--profile", help="The profile serving the group (default: this profile)")
+    check.add_argument("--group", default="", help="The group's name (shown only)")
+    strictness = check.add_mutually_exclusive_group()
+    strictness.add_argument("--restricted", action="store_true", help="The group is restricted (default)")
+    strictness.add_argument("--unrestricted", action="store_true", help="The group is not restricted")
+    check.add_argument(
+        "--field",
+        action="append",
+        default=[],
+        metavar="NAME=VALUE",
+        help="A ctx_checkpoint field of the group as /policy field takes it (lists comma-separated); repeatable",
+    )
+    provision = subs.add_parser("provision", help="Create a restricted group's ctx scopes and key and add the key")
+    provision.add_argument("--server", required=True, help="<platform>:<server id>")
+    provision.add_argument("--profile", help="The profile serving the group (default: this profile)")
+    provision.add_argument("--group", required=True, help="The group's name in gateway.access_groups")
+    provision.add_argument(
+        "--read", action="extend", nargs="+", default=[], metavar="SCOPE", help="More scopes the group reads"
+    )
+    provision.add_argument("--admin-key-env", required=True, metavar="VAR", help="Variable holding a tenant-admin key")
+    provision.add_argument("--base-url-env", metavar="VAR", help="CTX_BASE_URL_<...>: another ctx server (https)")
+    provision.add_argument("--per-community", action="store_true", help="Scope names for a tenant of this server alone")
+    provision.add_argument("--roles", default="", help="Role ids of the group, for --emit-yaml and /policy group")
+    provision.add_argument("--users", default="", help="User ids of the group, for --emit-yaml and /policy group")
+    provision.add_argument("--emit-yaml", action="store_true", help="Also print the group entry with its fields")
+    reset = subs.add_parser("reset-marker", help="Lower this profile's markers (it served restricted/governed groups)")
+    reset.add_argument("--profile", help="The profile (shown; the markers are this profile's)")
+    reset.add_argument("--restricted", action="store_true", help="Lower restricted_seen")
+    reset.add_argument("--governed", action="store_true", help="Lower governed_seen")
 
 
 def run_access(argv: Sequence[str], *, hermes_home: str) -> int:
-    """Run ``access <argv...>`` for the home; the exit code. S1 stub: 2 (not available)."""
-    return 2
+    """Run ``access <argv...>`` for the home; the exit code (2: wrong arguments)."""
+    parser = argparse.ArgumentParser(prog="hermes ctx_checkpoint access")
+    add_arguments(parser)
+    usage = io.StringIO()
+    try:
+        with contextlib.redirect_stderr(usage):
+            args = parser.parse_args(list(argv))
+    except SystemExit as exit_:
+        print(usage.getvalue().strip())
+        return int(exit_.code or 0)
+    return run_parsed(args, hermes_home=hermes_home)
 
 
-__all__ = ["ENV_NAME", "KNOWLEDGE", "SCOPE_NAME", "key_env_name", "run_access", "scope_layout"]
+def run_parsed(args: argparse.Namespace, *, hermes_home: str) -> int:
+    """Run the parsed ``access`` command (``hermes ctx_checkpoint access …`` parses on its own tree)."""
+    commands = {"status": _cmd_status, "check": _cmd_check, "provision": _cmd_provision, "reset-marker": _cmd_reset}
+    command = commands.get(getattr(args, "access_command", None) or "")
+    if command is None:
+        print("Usage: hermes ctx_checkpoint access <status|check|provision|reset-marker>")
+        return 2
+    try:
+        return command(args, str(hermes_home))
+    except _Usage as exc:
+        print(f"✗ {exc}")
+        return 2
+
+
+def _server(value: str | None) -> tuple[str, str]:
+    platform, colon, scope_id = str(value or "").partition(":")
+    if not (colon and PLATFORM_NAME.match(platform) and SERVER_ID.match(scope_id)):
+        raise _Usage("--server takes <platform>:<server id> (for example discord:123456789012345678)")
+    return platform, scope_id
+
+
+def _profile(args: argparse.Namespace, home: str) -> str:
+    profile = getattr(args, "profile", None) or derive_profile_name(home)
+    if not PROFILE_NAME.match(profile):
+        raise _Usage("--profile takes a profile name")
+    if profile != derive_profile_name(home):
+        print(f"  note: this runs in profile {derive_profile_name(home)} ({home}); its files are the ones used")
+    return profile
+
+
+def _ids(text: str, option: str) -> list[str]:
+    items = [item.strip() for item in str(text or "").split(",") if item.strip()]
+    if not all(NUMERIC_ID.match(item) for item in items):
+        raise _Usage(f"{option} takes numeric ids, comma-separated")
+    return items
+
+
+def _secret(name: str) -> str:
+    """A variable of the profile (its secret scope, then the process environment); never printed."""
+    try:
+        value = env_secret(name)
+    except Exception:
+        value = ""
+    return value or os.environ.get(name, "").strip()
+
+
+def _user_config(home: str) -> dict[str, Any]:
+    """The home's config.yaml as written (``{}`` when missing or unreadable)."""
+    try:
+        from hermes_cli.config import read_user_config_raw
+
+        data = read_user_config_raw(Path(home) / "config.yaml")
+    except Exception:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _profile_url(home: str) -> str:
+    config = _user_config(home)
+    return _config.profile_base_url(home, umbrella_section(config), config.get("mcp_servers"))
+
+
+def _env_names(home: str) -> tuple[str, ...]:
+    """The variable names of the home's ``.env`` (values dropped at once; Hermes' tokenizer)."""
+    path = Path(home) / ".env"
+    if not path.is_file():
+        return ()
+    try:
+        from agent.secret_scope import load_env_file
+
+        return tuple(load_env_file(path))
+    except Exception:
+        return ()
+
+
+# -- status --------------------------------------------------------------------------------------
+
+
+def _yes(value: bool) -> str:
+    return "yes" if value else "no"
+
+
+def _cmd_status(args: argparse.Namespace, home: str) -> int:
+    server = _server(args.server) if args.server else None
+    markers = access.read_markers(home)
+    print(f"ctx_checkpoint access groups — profile {derive_profile_name(home)} ({home})")
+    print(f"  markers: restricted_seen {_yes(markers.restricted_seen)}, governed_seen {_yes(markers.governed_seen)}")
+    rows = [row for row in _status.read_access(home) if server is None or (row["platform"], row["scope_id"]) == server]
+    if not rows:
+        print("  no access-group binding recorded" + (" for that server" if server else ""))
+    for row in rows:
+        kind = _status.access_class(row)
+        mark = {"bound": "✓", "unset": "·", "off": "✗"}[kind]
+        print(f"  {mark} {row['platform']}:{row['scope_id']} · profile {row['profile']} · {row['state']}")
+        for rule, expected in (row.get("rules") or {}).items():
+            print(f"      {rule}: expected {expected}")
+        detail = [
+            f"tenant {row.get('tenant_slug') or '?'}",
+            f"read {','.join(row.get('read') or []) or '?'}",
+            f"write {row.get('write') or '?'}",
+            f"key digest {row.get('key_digest') or '?'}",
+            f"since {row.get('since') or '?'}",
+        ]
+        print(f"      {' · '.join(detail)}")
+        print(f"      status file: {row['file']}")
+    seen = _status.read_sessions_without_access(home)
+    on_profile = sorted((platform, kinds["profile"]) for platform, kinds in seen.items() if "profile" in kinds)
+    if on_profile and server is None:
+        names = ", ".join(f"{platform} (since {since})" for platform, since in on_profile)
+        print(
+            f"  ! messaging sessions without an access group ran on the profile's connection: {names}. They read "
+            "and write with the profile's own key; for a profile that serves Discord set "
+            "memory.ctx_checkpoint.ungoverned: local"
+        )
+    print(f"  {_REVOKE}")
+    return 0
+
+
+# -- check ---------------------------------------------------------------------------------------
+
+
+def _field_value(name: str, text: str) -> Any:
+    """A ``--field`` value as ``/policy field`` types it by the schema (lists comma-separated)."""
+    kind = access.SCHEMA[name]["type"]
+    if kind == "list":
+        return [item.strip() for item in text.split(",") if item.strip()]
+    if kind == "bool":
+        lowered = text.strip().lower()
+        if lowered not in ("true", "false", "yes", "no", "on", "off", "1", "0"):
+            raise _Usage(f"field {name} takes true or false")
+        return lowered in ("true", "yes", "on", "1")
+    if kind == "int":
+        try:
+            return int(text)
+        except ValueError:
+            raise _Usage(f"field {name} takes a whole number") from None
+    return text
+
+
+def _fields(items: Sequence[str]) -> dict[str, Any]:
+    fields: dict[str, Any] = {}
+    for item in items:
+        name, eq, value = str(item).partition("=")
+        name = name.strip().removeprefix(f"{access.NAMESPACE}.")
+        if not eq or name not in access.SCHEMA:
+            raise _Usage(f"--field takes <name>=<value> with a field of {access.NAMESPACE}: {', '.join(access.SCHEMA)}")
+        fields[name] = _field_value(name, value)
+    return fields
+
+
+def _cmd_check(args: argparse.Namespace, home: str) -> int:
+    platform, scope_id = _server(args.server)
+    profile = _profile(args, home)
+    strict = not args.unrestricted
+    raw = _fields(args.field)
+    print(
+        f"access check — {platform}:{scope_id} · group {args.group or '?'} · profile {profile} · "
+        f"{'restricted' if strict else 'not restricted'}"
+    )
+    parsed = access.parse_fields(raw, scope_id=scope_id, strict=strict)
+    proof: dict[str, Any] = {}
+    if isinstance(parsed, access.FieldError):
+        print(f"  ✗ E1 field {parsed.field}: expected {parsed.reason}")
+        broken = 1
+    elif not parsed.enabled:
+        print("  · enabled is false: this group gets no ctx, nothing to prove")
+        broken = 0
+    elif not parsed.key:
+        print("  · no key: this group gets no ctx of its own (memory.ctx_checkpoint.governed_unbound decides)")
+        broken = 0
+    else:
+        broken, proof = _prove(home, platform, scope_id, profile, strict, parsed)
+    warnings = _warnings(home, platform, strict, proof)
+    for warning in warnings:
+        print(f"  ⚠ {warning}")
+    print(
+        f"result: {broken} {'rule' if broken == 1 else 'rules'} broken, "
+        f"{len(warnings)} {'warning' if len(warnings) == 1 else 'warnings'}"
+    )
+    return 1 if broken else 0
+
+
+def _prove(
+    home: str, platform: str, scope_id: str, profile: str, strict: bool, fields: access.GroupFields
+) -> tuple[int, dict[str, Any]]:
+    """The proof of the binding as the provider makes it (design 02 §4.2 step 5): URL, key, E7 inputs,
+    the narrowed and the unnarrowed ``whoami`` judged by ``narrowing.evaluate``, and the write client's
+    own proof when the group writes. Prints a line per rule; the broken count and the raw answers."""
+    if fields.base_url:
+        url = _secret(fields.base_url)
+        if not access.valid_base_url(url):
+            print(f"  ✗ base_url: expected an https URL of a ctx server in {fields.base_url}")
+            return 1, {}
+    else:
+        url = _profile_url(home)
+        if not url:
+            print("  ✗ base_url: expected a ctx server URL of the profile (CTX_BASE_URL or rest_base_url)")
+            return 1, {}
+    print(f"  ctx server: {_status.display_url(url)}")
+    key = _secret(fields.key)
+    if not key:
+        print(f"  ✗ key: expected the ctx key in {fields.key} of the profile's .env")
+        return 1, {}
+    inputs = access.e7_inputs(home, platform) if strict else ((), ())
+    settings = access.load_settings(home)
+    budget = REQUEST_TIMEOUT_S
+    narrowing.reset_proofs()
+    try:
+        plain = _client.CtxClient(url, key, timeout=budget)
+        unnarrowed = narrowing.whoami_raw(plain, narrowed=False, budget_s=budget)
+        read, write = fields.read, fields.write
+        if not (read and write):  # an unrestricted group takes what it does not name from the key
+            home_scope = unnarrowed.get("home_scope")
+            write = write or (home_scope if isinstance(home_scope, str) else "")
+            known = unnarrowed.get("read_scopes")
+            read = read or tuple(str(s) for s in (known if isinstance(known, list) else ()) if s != write)
+            if not read or len(read) > access.READ_MAX:
+                print(f"  ✗ read: expected 1 to {access.READ_MAX} scopes; the key reads {len(read)} besides {write}")
+                return 1, {"unnarrowed": unnarrowed}
+        reader = _client.CtxClient(url, key, timeout=budget, narrowing=narrowing.Narrowing(read=tuple(read)))
+        narrowed = narrowing.whoami_raw(reader, narrowed=True, budget_s=budget)
+    except (_client.CtxApiError, ValueError) as exc:
+        print(f"  ✗ proof: ctx gave no identity of the key ({_status.redact_error(exc, (key,))})")
+        return 1, {}
+    expect = narrowing.Expect(
+        narrowing=narrowing.Narrowing(read=tuple(read)),
+        strict=strict,
+        tenant=fields.tenant or None,
+        label=narrowing.expected_label(platform, scope_id, profile) if strict else None,
+        env_names=tuple(inputs[0]) if inputs else (),
+        platform_toolsets=tuple(inputs[1]) if inputs else (),
+        scope_id=scope_id,
+        write=write or None,
+    )
+    verdict = narrowing.evaluate(narrowed, unnarrowed, expect)
+    failed = dict(verdict.detail)
+    if strict and inputs is None:
+        failed["E7"] = f"a readable .env and a saved toolset list platform_toolsets.{platform} in the profile"
+    for rule in ("E2", "E3", "E4", "E5", "E7"):
+        if rule in failed:
+            print(f"  ✗ {rule}: expected {failed[rule]}")
+    held = [rule for rule in ("E2", "E3", "E4", "E5", "E7") if rule not in failed and (strict or rule in ("E3", "E5"))]
+    if held:
+        print(f"  ✓ {' '.join(held)} hold")
+    broken = len(failed)
+    capture = fields.capture if fields.capture is not None else not strict
+    if capture and (not strict or "capture" in settings["restricted_allow"]):
+        broken += _prove_writer(url, key, write, fields.tenant, scope_id)
+    return broken, {"unnarrowed": unnarrowed, "tenant": fields.tenant, "read": read, "write": write}
+
+
+def _prove_writer(url: str, key: str, write: str, tenant: str, scope_id: str) -> int:
+    """The write client's own proof (E5, E3's home scope): a group that writes needs it."""
+    try:
+        writer = _client.CtxClient(
+            url, key, timeout=REQUEST_TIMEOUT_S, narrowing=narrowing.Narrowing(read=(write,), write=write)
+        )
+        raw = narrowing.whoami_raw(writer, narrowed=True, budget_s=REQUEST_TIMEOUT_S)
+    except (_client.CtxApiError, ValueError) as exc:
+        print(f"  ✗ write client: ctx refused the write narrowing ({_status.redact_error(exc, (key,))})")
+        return 1
+    verdict = narrowing.evaluate(
+        raw,
+        None,
+        narrowing.Expect(
+            narrowing=narrowing.Narrowing(read=(write,), write=write),
+            strict=False,
+            tenant=tenant or None,
+            label=None,
+            env_names=(),
+            platform_toolsets=(),
+            scope_id=scope_id,
+            write=write,
+        ),
+    )
+    for rule in verdict.failed:
+        print(f"  ✗ {rule} (write client): expected {verdict.detail.get(rule, '')}")
+    return len(verdict.failed)
+
+
+def _ctx_mcp_entries(config: Mapping[str, Any]) -> list[str]:
+    """``mcp_servers`` entries that reach ctx: the one ``memory.ctx_checkpoint.mcp_server`` names
+    (``ctx``) and every entry that signs in with a ctx key (``X-Context-Key``, a ``CTX_*`` variable)."""
+    servers = config.get("mcp_servers")
+    if not isinstance(servers, Mapping):
+        return []
+    named = str(umbrella_section(dict(config)).get("mcp_server") or "ctx")
+    found = []
+    for name, entry in servers.items():
+        if not isinstance(entry, Mapping) or entry.get("enabled") is False:
+            continue
+        headers = entry.get("headers")
+        signs = isinstance(headers, Mapping) and any(
+            str(header).strip().lower() == "x-context-key" or "${CTX_" in str(value) or "${env:CTX_" in str(value)
+            for header, value in headers.items()
+        )
+        if name == named or signs:
+            found.append(str(name))
+    return sorted(found)
+
+
+def _warnings(home: str, platform: str, strict: bool, proof: Mapping[str, Any]) -> list[str]:
+    """The setups design 02 §4.7 warns of (none of them is a rule a binding fails on)."""
+    markers = access.read_markers(home)
+    restricted = strict or markers.restricted_seen
+    config = _user_config(home)
+    out: list[str] = []
+    if restricted:
+        standard = [name for name in _STANDARD_KEYS if name in _env_names(home)]
+        if standard:
+            out.append(
+                f"the profile's .env holds the standard key {', '.join(standard)} while the profile serves restricted "
+                "groups: a session without its access group (a direct message, a route into this profile) or an "
+                "older ctx_checkpoint reaches ctx with it. A restricted profile carries no standard key"
+            )
+        for name in _ctx_mcp_entries(config):
+            out.append(
+                f"mcp_servers.{name} reaches ctx past the plugin while the profile serves restricted groups: the "
+                "model calls its tools with that entry's key, which no access group narrows. Remove it here"
+            )
+    unnarrowed = proof.get("unnarrowed")
+    tenant = proof.get("tenant") or (unnarrowed.get("tenant_slug") if isinstance(unnarrowed, Mapping) else "")
+    if isinstance(unnarrowed, Mapping) and tenant and unnarrowed.get("tenant_slug") == tenant:
+        known = unnarrowed.get("read_scopes")
+        granted = sorted(
+            str(s) for s in (known if isinstance(known, list) else ()) if not str(s).startswith(f"{tenant}:")
+        )
+        if granted:
+            out.append(
+                f"the key reads scopes of another tenant ({', '.join(granted)}): a tenant grant reaches every key of "
+                f"tenant {tenant}, so every restricted binding of the tenant fails E3 at once. Give tenants with "
+                "restricted groups no incoming grant"
+            )
+    if restricted:
+        seen = _status.read_sessions_without_access(home)
+        if seen:
+            names = ", ".join(sorted(seen))
+            out.append(
+                f"this profile also served messaging sessions without an access group ({names}): a profile of "
+                "restricted ctx groups is no catch-all route or member profile of a server that is not governed. "
+                "Give those sessions another profile"
+            )
+    if access.load_settings(home).get("ungoverned") == "profile" and markers.governed_seen:
+        out.append(
+            "memory.ctx_checkpoint.ungoverned: profile in a profile that serves governed servers: /background, cron "
+            "and sessions without their access group take the profile's own connection (private recall can reach a "
+            "public channel). Set it to local"
+        )
+    return out
+
+
+# -- provision -----------------------------------------------------------------------------------
+
+
+def _atomic_write(path: Path, data: str) -> None:
+    """Replace *path* with *data* atomically, mode 0600 (the test seam of an abort)."""
+    target = Path(os.path.realpath(path))
+    fd, tmp = tempfile.mkstemp(prefix=".env-", dir=str(target.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(data)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, target)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+
+
+def _env_with(text: str, name: str, value: str) -> str:
+    """*text* (a ``.env``) with ``name=value``: the first line that sets *name* replaced, later ones
+    dropped, every other line as it was; appended when none sets it."""
+    setter = re.compile(rf"^\s*(?:export\s+)?{re.escape(name)}\s*=")
+    out: list[str] = []
+    done = False
+    for line in text.splitlines(keepends=True):
+        if setter.match(line):
+            if not done:
+                out.append(f"{name}={value}\n")
+                done = True
+            continue
+        out.append(line)
+    if not done:
+        if out and not out[-1].endswith("\n"):
+            out[-1] += "\n"
+        out.append(f"{name}={value}\n")
+    return "".join(out)
+
+
+def _manage_once(url: str, key: str, payload: Mapping[str, Any]) -> dict[str, Any]:
+    """One ``POST /api/manage`` with *key*, without the client's 429 retry (a refused set wrote nothing;
+    asking again changes nothing). Errors are ``CtxApiError`` with the key redacted."""
+    client = _client.CtxClient(url, key, timeout=REQUEST_TIMEOUT_S)
+    if client._url_refused:
+        raise _client.CtxApiError(_client.BASE_URL_REFUSED)
+    request = urllib.request.Request(  # noqa: S310 — http(s) only (CtxClient checked the URL)
+        f"{client.base_url}/api/manage",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"X-Context-Key": key, "Content-Type": "application/json", "Accept": "application/json"},
+        method="POST",
+    )
+    failure: _client.CtxApiError | None = None
+    try:
+        with _client._urlopen(request, timeout=REQUEST_TIMEOUT_S) as answer:
+            raw = answer.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as exc:
+        failure = client._http_failure(exc)
+    except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as exc:
+        failure = _client.CtxApiError(f"connection error: {client._redact(exc)}")
+    except ValueError:
+        failure = _client.CtxApiError("invalid request: key or URL rejected before any connection")
+    if failure is not None:
+        raise failure
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return {"success": False, "error": "invalid JSON response from CTX"}
+    return data if isinstance(data, dict) else {"success": False, "error": "unexpected response shape from CTX"}
+
+
+def _full(scope: str, slug: str) -> str:
+    return scope if ":" in scope else f"{slug}:{scope}"
+
+
+def _policy_value(values: Any) -> str:
+    return ",".join(values) if isinstance(values, (list, tuple)) else str(values)
+
+
+def _yaml(value: Any) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, list):
+        return "[" + ", ".join(json.dumps(str(item)) for item in value) + "]"
+    return json.dumps(str(value))
+
+
+def _cmd_provision(args: argparse.Namespace, home: str) -> int:
+    platform, scope_id = _server(args.server)
+    profile = _profile(args, home)
+    group = str(args.group)
+    if not GROUP_NAME.match(group):
+        raise _Usage(f"--group takes a group name as gateway.access_groups names it ({GROUP_NAME.pattern})")
+    roles, users = _ids(args.roles, "--roles"), _ids(args.users, "--users")
+    try:
+        layout = scope_layout(scope_id, [group], per_community=args.per_community)
+        variable = key_env_name(scope_id, profile)
+    except ValueError as exc:
+        raise _Usage(str(exc)) from None
+    knowledge, own = layout[KNOWLEDGE], layout[group]
+    extra = [str(scope) for scope in args.read]
+    for scope in extra:
+        if not (SCOPE_NAME.match(scope) or access.SCOPE_PATTERN.match(scope)) or scope in (knowledge, own):
+            raise _Usage(f"--read takes other ctx scopes, <name> or <tenant>:<name> ({scope!r})")
+    if len(extra) + 1 > access.READ_MAX:
+        raise _Usage(f"a group reads at most {access.READ_MAX} scopes")
+    if not ENV_NAME.match(str(args.admin_key_env)):
+        raise _Usage("--admin-key-env takes a variable name")
+    if args.base_url_env is not None and not _BASE_URL_ENV.match(str(args.base_url_env)):
+        raise _Usage("--base-url-env takes CTX_BASE_URL or CTX_BASE_URL_<...>")
+    label = narrowing.expected_label(platform, scope_id, profile)
+    print(f"access provision — {platform}:{scope_id} · group {group} · profile {profile}")
+    env_path = Path(home) / ".env"
+    try:  # the .env is read before ctx is asked: a key nobody can store is not created
+        before = env_path.read_text(encoding="utf-8") if env_path.exists() else ""
+    except (OSError, UnicodeDecodeError) as exc:
+        print(f"  ✗ {env_path} cannot be read ({type(exc).__name__}); nothing was sent")
+        return 1
+    if args.base_url_env:
+        url = _secret(args.base_url_env)
+        if not access.valid_base_url(url):
+            print(f"  ✗ {args.base_url_env} holds no https URL of a ctx server; nothing was sent")
+            return 1
+    else:
+        url = _profile_url(home)
+    admin_key = _secret(args.admin_key_env)
+    if not url or not admin_key:
+        missing = "the ctx server URL (CTX_BASE_URL or rest_base_url)" if not url else args.admin_key_env
+        print(f"  ✗ {missing} is not set; nothing was sent")
+        return 1
+    request = {
+        "action": "keyset-provision",
+        "data": {
+            "scopes": [knowledge, own],
+            "keys": [
+                {
+                    "label": label,
+                    "home_scope": own,
+                    "allowed_scopes": [knowledge, *extra],
+                    "write_scopes": [],
+                    "scope_narrowing": "required",
+                    "replace_label": True,
+                }
+            ],
+        },
+    }
+    try:
+        answer = _manage_once(url, admin_key, request)
+    except _client.CtxApiError as exc:
+        print(f"  ✗ ctx refused the key set, nothing was created: {_status.redact_error(exc, (admin_key,))}")
+        return 1
+    made = _made_key(answer, label, own)
+    if isinstance(made, str):
+        print(
+            f"  ✗ {made}. A key may have been created at ctx; run the same command again: it replaces it "
+            "(replace_label), so one key stays active"
+        )
+        return 1
+    secret, slug, scopes = made
+    try:
+        _atomic_write(env_path, _env_with(before, variable, secret))
+    except OSError as exc:
+        print(
+            f"  ✗ the key was created at ctx but {env_path} could not be written ({type(exc).__name__}); run the same "
+            "command again: it replaces the key (replace_label), so one key stays active"
+        )
+        return 1
+    for entry in scopes:
+        print(f"  ctx scope {entry.get('scope')} ({'created' if entry.get('created') else 'there already'})")
+    print(
+        f"  key: {variable} in {env_path} (label {label}, key digest {narrowing.key_digest(secret)}); "
+        "an earlier key of this label is inactive now"
+    )
+    rc = _ungoverned_local(home)
+    fields: dict[str, Any] = {"key": variable, "tenant": slug, "read": [_full(knowledge, slug)]}
+    fields["read"] += [_full(scope, slug) for scope in extra]
+    fields["write"] = _full(own, slug)
+    if args.base_url_env:
+        fields["base_url"] = args.base_url_env
+    print(f"  {_REVOKE}")
+    _print_fields(platform, scope_id, profile, group, fields, roles, users, emit_yaml=args.emit_yaml)
+    return rc
+
+
+def _made_key(answer: Mapping[str, Any], label: str, own: str) -> tuple[str, str, list[Mapping[str, Any]]] | str:
+    """The new key's plaintext, the tenant slug and the scopes of a ``keyset-provision`` answer, or
+    what is wrong with it."""
+    keys, scopes = answer.get("keys"), answer.get("scopes")
+    if answer.get("success") is not True or not isinstance(keys, list) or len(keys) != 1:
+        return "ctx answered no key set"
+    entry = keys[0] if isinstance(keys[0], Mapping) else {}
+    home_scope = str(entry.get("home_scope") or "")
+    slug, _colon, name = home_scope.partition(":")
+    secret = entry.get("api_key")
+    if entry.get("label") != label or name != own or not access.SLUG_PATTERN.match(slug):
+        return "ctx answered a key of another label or scope"
+    if not isinstance(secret, str) or not KEY_VALUE.match(secret):
+        return "ctx answered a key the .env cannot hold"
+    return secret, slug, [s for s in (scopes if isinstance(scopes, list) else []) if isinstance(s, Mapping)]
+
+
+def _ungoverned_local(home: str) -> int:
+    """``memory.ctx_checkpoint.ungoverned: local`` in the profile (``off`` stays): a profile that serves
+    a restricted group gives sessions without their group no connection but a local one (design 02
+    §4.7, BP-14). Written into *home*'s config.yaml through Hermes' own config writer (comments and
+    every other key stay), then read back."""
+    current = access.load_settings(home).get("ungoverned")
+    if current in ("local", "off"):
+        print(f"  memory.ctx_checkpoint.ungoverned: {current} (kept)")
+        return 0
+    try:
+        from hermes_cli.config import save_config
+        from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+
+        token = set_hermes_home_override(home)  # Hermes' writer, pointed at this home for this call
+        try:
+            save_config({"memory": {access.NAMESPACE: {"ungoverned": "local"}}}, merge_existing=True)
+        finally:
+            reset_hermes_home_override(token)
+    except Exception as exc:
+        print(
+            f"  ✗ memory.ctx_checkpoint.ungoverned: local was not written ({type(exc).__name__}); set it in config.yaml"
+        )
+        return 1
+    if access.load_settings(home).get("ungoverned") != "local":
+        print("  ✗ memory.ctx_checkpoint.ungoverned: local did not take; set it in config.yaml")
+        return 1
+    print(f"  memory.ctx_checkpoint.ungoverned: local (was {current})")
+    return 0
+
+
+def _print_fields(
+    platform: str,
+    scope_id: str,
+    profile: str,
+    group: str,
+    fields: Mapping[str, Any],
+    roles: list[str],
+    users: list[str],
+    *,
+    emit_yaml: bool,
+) -> None:
+    pairs = " ".join(f"{access.NAMESPACE}.{name}={_policy_value(value)}" for name, value in fields.items())
+    members = (f" roles={','.join(roles)}" if roles else "") + (f" users={','.join(users)}" if users else "")
+    print("  the group's fields in one write (an existing group):")
+    print(f"    /policy field {group} server={scope_id} {pairs}")
+    print("  a new group with its fields in one write:")
+    print(
+        f"    /policy group {group} server={scope_id} profile={profile} restricted=true"
+        f"{members or ' roles=<role ids>'} {pairs}"
+    )
+    if not emit_yaml:
+        return
+    print("--- yaml")
+    print(
+        f'# one item of gateway.access_groups.{platform}."{scope_id}".groups (config.yaml): '
+        "group and fields in one write"
+    )
+    print(f"- name: {_yaml(group)}")
+    print(f"  profile: {_yaml(profile)}")
+    print("  restricted: true")
+    if roles:
+        print(f"  roles: {_yaml(roles)}")
+    if users:
+        print(f"  users: {_yaml(users)}")
+    if not (roles or users):
+        print('  # roles: ["<role id>"]   the group needs roles, users or users_from before it is saved')
+    print("  fields:")
+    print(f"    {access.NAMESPACE}:")
+    for name, value in fields.items():
+        print(f"      {name}: {_yaml(value)}")
+
+
+# -- reset-marker --------------------------------------------------------------------------------
+
+
+def _cmd_reset(args: argparse.Namespace, home: str) -> int:
+    if not (args.restricted or args.governed):
+        raise _Usage("name the marker to lower: --restricted, --governed or both")
+    _profile(args, home)
+    try:
+        access.reset_markers(home, restricted=args.restricted, governed=args.governed)
+    except OSError as exc:
+        print(f"✗ the markers of {home} were not written ({type(exc).__name__})")
+        return 1
+    markers = access.read_markers(home)
+    print(
+        f"markers of {home}: restricted_seen {_yes(markers.restricted_seen)}, "
+        f"governed_seen {_yes(markers.governed_seen)}"
+    )
+    return 0
+
+
+__all__ = [
+    "ENV_NAME",
+    "KNOWLEDGE",
+    "SCOPE_NAME",
+    "add_arguments",
+    "key_env_name",
+    "run_access",
+    "run_parsed",
+    "scope_layout",
+]

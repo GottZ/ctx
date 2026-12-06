@@ -1036,9 +1036,10 @@ class CtxCheckpointMemoryProvider(CtxMemoryProvider):
                 from hermes_constants import get_hermes_home
 
                 home = str(get_hermes_home())
-            return _st.mcp_report(home)
+            report = _st.mcp_report(home)
         except Exception as exc:
             return {"summary": f"✗ status unavailable: {_st.redact_error(exc, self._profile_secrets())}", "ok": False}
+        return self._with_access_status(report, bool(_configured_server(_effective_config(), self._server_name())))
 
     # -- memory-feature gates ------------------------------------------------------
 
