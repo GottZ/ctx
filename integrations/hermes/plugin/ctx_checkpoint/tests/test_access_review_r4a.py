@@ -202,3 +202,60 @@ def test_a_session_end_digests_its_messages_only_through_the_binding_it_was_hand
     _joined(t1, box)
     pc._settle(provider)
     assert _blocks_with(fake, "opsx", A_MODS) == [], "the ops exchanges were digested into the mods scope"
+
+
+# -- a request of a binding goes out only while no client of that binding lost its narrowing ------
+# (#4816707278)
+
+_client = ah.plugin_module(pc._PKG, "memory.client")
+
+
+def _lost_read_client_while_a_write_waits(fake, provider, monkeypatch, write):
+    """``write()`` starts a write of group ops through its write client; its store meets a 429 and waits
+    to send again. Meanwhile the group's read client gets an answer without the narrowing's echo (a
+    recall). Returns the pause's ``go`` once both happened."""
+    arrived, go, pause = _pause_once("ctx-write")
+    monkeypatch.setattr(_client, "_sleep", lambda seconds: pause())
+    fake.reset_counters()
+    fake.throttle["/api/store"] = 1
+    write()
+    assert arrived.wait(WAIT_S), "the write waits to send again"
+    fake.echo_missing = True
+    assert provider.prefetch("plans?") == ""
+    fake.echo_missing = False
+    assert provider._group.read_client.narrowing_lost and not provider._group.write_client.narrowing_lost
+    return go
+
+
+def test_a_write_retry_after_a_429_is_not_sent_once_another_client_of_its_binding_lost_its_narrowing(
+    world, monkeypatch
+):
+    """The memory mirror of group ops waits to send its store again after a 429; the group's read client
+    loses its narrowing meanwhile. The binding has lost its proof: the retry must not go out."""
+    fake, _host, home = world
+    provider = _ops(home)
+    go = _lost_read_client_while_a_write_waits(
+        fake, provider, monkeypatch, lambda: provider.on_memory_write("add", "memory", "a remembered fact rx")
+    )
+    go.set()
+    pc._settle(provider)
+    assert fake.count("/api/store") == 1, "the retry went out after the read client lost its narrowing"
+    assert _blocks_with(fake, "remembered fact rx") == []
+
+
+def test_a_call_through_a_client_of_a_binding_that_lost_its_narrowing_sends_nothing(world, monkeypatch):
+    """A client a call took before another client of its binding lost its narrowing (here the mirror's
+    write client, held across the loss) sends nothing more: neither a new call nor a proof."""
+    fake, _host, home = world
+    provider = _ops(home)
+    writer = provider._group.write_client
+    go = _lost_read_client_while_a_write_waits(
+        fake, provider, monkeypatch, lambda: provider.on_memory_write("add", "memory", "a first fact")
+    )
+    go.set()
+    pc._settle(provider)
+    fake.reset_counters()
+    with pytest.raises(_client.CtxApiError):
+        writer.store(category="c", title="held", content="sent after the loss")
+    assert fake.count() == 0, [(r.path, r.action) for r in fake.requests()]
+    assert not provider._client_proven("write", writer, provider._group) and fake.count() == 0

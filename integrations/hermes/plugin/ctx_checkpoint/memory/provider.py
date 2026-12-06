@@ -1198,9 +1198,16 @@ class CtxMemoryProvider(MemoryProvider):
         self._invalidate_prefetch()
 
     def _group_current(self, group: _GroupBinding | None) -> bool:
-        """Whether ``group`` is still the binding of this instance and the instance is not off (a
-        group object belongs to one ``initialize``)."""
-        return group is not None and not self._access_off and self._group is group
+        """Whether ``group`` is still the binding of this instance, the instance is not off (a group
+        object belongs to one ``initialize``) and none of the group's clients lost its narrowing: an
+        answer without the echo ends the proof of the whole binding at once, before the next gate turns
+        the instance off — no client of it sends another request, a retry after a 429 included."""
+        return (
+            group is not None
+            and not self._access_off
+            and self._group is group
+            and not any(client.narrowing_lost for client in group.clients())
+        )
 
     def _lease_current(self, lease: _Lease) -> bool:
         """Whether the binding ``lease`` was taken from is still the current one and not off."""
