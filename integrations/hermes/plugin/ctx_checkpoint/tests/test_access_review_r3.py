@@ -749,6 +749,72 @@ def test_a_checkpoint_records_its_head_under_its_own_root_and_home(world, monkey
     assert {root: entry["head_id"] for root, entry in heads.items()}.get("s-2") == second, heads
 
 
+# -- the sweep: the manifest cache belongs to one binding -----------------------------------------
+
+
+def test_a_chain_written_under_one_binding_is_never_the_cached_parent_of_the_next(world, monkeypatch):
+    """The ops chain is written and stops before the instance keeps its manifest in the process cache;
+    the instance is built again for group mods in the same session (the cache is emptied: another
+    binding). The ops manifest must not land in the cache the mods binding then reads: the first mods
+    chain, whose head search finds none, would take it as its parent."""
+    import threading
+
+    fake, host, home = world
+    _add_mods(fake, host)
+    monkeypatch.setattr(pc._PKG, "_host_compaction_wait_s", lambda: None, raising=False)
+    provider = _ops(home)
+    written, go = threading.Event(), threading.Event()
+    ops: list = []
+
+    class _PausingWriter(_cp.ChainWriter):
+        def write(self, *args, **kwargs):
+            receipt = super().write(*args, **kwargs)
+            if threading.current_thread().name == "race-t1" and not written.is_set():
+                ops.append(receipt.manifest_id)
+                written.set()
+                assert go.wait(WAIT_S)
+            return receipt
+
+    monkeypatch.setattr(_prov, "ChainWriter", _PausingWriter)
+    t1, box = _run(lambda: _checkpoint(provider, "o"))
+    assert written.wait(WAIT_S)
+    ops_manifest = ops[0]
+    _reinit_mods(provider, home, fields={**MODS_FIELDS, "read": [pc.B_K, A_MODS]})
+    go.set()
+    _joined(t1, box)
+    assert ops_manifest not in provider._last_manifest_by_root.values(), provider._last_manifest_by_root
+    assert _checkpoint(provider, "m")
+    receipt = provider._last_chain_receipt
+    assert receipt.parent_manifest_id != ops_manifest and receipt.lookup != "cache", receipt
+
+
+def test_a_tool_store_carries_the_tags_of_the_binding_its_client_came_from(world, monkeypatch):
+    """A ``ctx_store`` on the profile connection passes its gate; the instance is built again for
+    group ops. The profile client stores as 0.19.1 did, but the block must not carry the ops group's
+    ``server:``/``group:`` tags (the plugin's provenance of a group write)."""
+    fake, _host, home = world
+    provider = pc._provider(home, platform="cli", **ah.v5_kwargs())
+    assert provider._decision.kind == "profile" and provider._group is None
+    arrived, go = _gate_barrier(monkeypatch)
+    args = {"category": "c", "title": "profile note", "content": "x"}
+    t1, box = _run(lambda: provider.handle_tool_call("ctx_store", args))
+    assert arrived.wait(WAIT_S)
+    _ops(home)  # warm the proof store: the instance below binds ops at once
+    provider.initialize(
+        "s-1",
+        hermes_home=str(home),
+        platform="discord",
+        agent_context="primary",
+        **ah.v5_kwargs(scope_id="111", group="ops", group_restricted=False, fields=pc.OPS_FIELDS),
+    )
+    assert provider._active and provider._group is not None
+    go.set()
+    _joined(t1, box)
+    stored = [b for b in fake.blocks.values() if b["title"] == "profile note"]
+    assert stored and stored[0]["scope"] == "t:main", stored
+    assert not [t for t in stored[0]["tags"] if t.startswith(("server:", "group:"))], stored[0]["tags"]
+
+
 def ah_home():
     """The serving profile's home the base-block hook reads (``get_hermes_home``: the test's HERMES_HOME)."""
     import os

@@ -253,6 +253,8 @@ class _Lease:
     platform: str = ""
     agent_context: str = ""
     write_enabled: bool = True
+    # The binding identity (``_binding_identity``) the manifest cache is kept and read for.
+    identity: tuple[str, ...] = ()
 
 
 @dataclass
@@ -805,11 +807,27 @@ class CtxMemoryProvider(MemoryProvider):
         from another profile, backend, key or access group must never become a parent. Only verified
         bindings count: a failed re-init (inactive, no writes) keeps the cache for a later retry on
         the same binding."""
-        if self._active:
-            binding = self._binding_identity()
-            if binding != previous_binding:
-                self._last_manifest_by_root = {}
-            self._verified_binding = binding
+        with self._binding_lock:  # a call keeps or reads the cache only for its own binding
+            if self._active:
+                binding = self._binding_identity()
+                if binding != previous_binding:
+                    self._last_manifest_by_root = {}
+                self._verified_binding = binding
+
+    def _cached_manifest(self, lease: _Lease | None, root: str) -> str | None:
+        """The manifest this process last wrote for ``root``, for a call whose snapshot is of the binding
+        the cache belongs to (``_verified_binding``); None for any other (None: the binding now)."""
+        with self._binding_lock:
+            if lease is not None and lease.identity != self._verified_binding:
+                return None
+            return self._last_manifest_by_root.get(root)
+
+    def _keep_manifest(self, lease: _Lease | None, root: str, manifest_id: str) -> None:
+        """Keep ``manifest_id`` for ``root`` while the call's binding is the one the cache belongs to: a
+        chain that ends after a re-initialization for another binding never becomes its parent."""
+        with self._binding_lock:
+            if lease is None or lease.identity == self._verified_binding:
+                self._last_manifest_by_root[root] = manifest_id
 
     def _binding_identity(self) -> tuple[str, ...]:
         """Profile home, backend, credential, whoami identity and access group (platform, server,
@@ -1304,6 +1322,7 @@ class CtxMemoryProvider(MemoryProvider):
                 platform=self._platform,
                 agent_context=self._agent_context,
                 write_enabled=self._write_enabled,
+                identity=self._binding_identity(),
             )
 
     def _lease(self) -> _Lease | None:
@@ -1416,26 +1435,32 @@ class CtxMemoryProvider(MemoryProvider):
         return f"{NO_BINDING} (the write client is not proven yet)"
 
     def _tool_client(self, tool_name: str) -> tuple[Any, str]:
+        """The client an agent tool goes through, or None and why not (:meth:`_tool_binding`)."""
+        client, refusal, _context = self._tool_binding(tool_name)
+        return client, refusal
+
+    def _tool_binding(self, tool_name: str) -> tuple[Any, str, Any]:
         """The client an agent tool goes through, or None and why not (``""``: the provider is not
-        active), from the one snapshot the gate took: the profile's one client; a group's read client
-        for the read tools and its store client, once proven, for ``ctx_store`` (unrestricted groups
-        only). A group's client sends only while its binding is current."""
+        active), and the access context its writes are tagged with, all from the one snapshot the
+        gate took: the profile's one client; a group's read client for the read tools and its store
+        client, once proven, for ``ctx_store`` (unrestricted groups only). A group's client sends only
+        while its binding is current."""
         lease = self._lease()
         if lease is None:
-            return None, f"CTX is off for this session ({NO_BINDING})"
+            return None, f"CTX is off for this session ({NO_BINDING})", None
         if not lease.active:
-            return None, ""
+            return None, "", None
         group = lease.group
         if group is None:
-            return lease.client, ""
+            return lease.client, "", lease.context
         if tool_name == STORE_TOOL:
             client = group.store_client
             if client is not None and self._client_proven("store", client, group):
-                return client, ""
-            return None, f"CTX tool {STORE_TOOL} is not available for this access group"
+                return client, "", lease.context
+            return None, f"CTX tool {STORE_TOOL} is not available for this access group", None
         if tool_name in READ_TOOLS and lease.client is not None:
-            return lease.client, ""
-        return None, f"CTX tool {tool_name} is not available for this access group"
+            return lease.client, "", lease.context
+        return None, f"CTX tool {tool_name} is not available for this access group", None
 
     def _offered_tools(self, lease: Any = _CURRENT) -> tuple[str, ...] | None:
         """The agent tools a group binding offers (``None``: the profile's connection, all of them)."""
@@ -2519,7 +2544,7 @@ class CtxMemoryProvider(MemoryProvider):
             budget_s=budget,
             deadline=deadline,
             tool_evidence=tool_evidence,
-            cached_manifest_id=self._last_manifest_by_root.get(root),
+            cached_manifest_id=self._cached_manifest(lease, root),
             fact_hashes=fact_hashes,
             wait_limit=wait_limit,
             host_wait_s=host_wait_s,
@@ -2527,7 +2552,7 @@ class CtxMemoryProvider(MemoryProvider):
         )
         if runs is not None and getattr(receipt, "run", None) is not None:
             runs.append(receipt.run)
-        self._last_manifest_by_root[root] = receipt.manifest_id
+        self._keep_manifest(lease, root, receipt.manifest_id)
         self._last_chain_receipt = receipt
         if call is not None:
             call.receipt = receipt
@@ -2865,7 +2890,7 @@ class CtxMemoryProvider(MemoryProvider):
         last_user = next((str(m["content"]) for m in reversed(new) if m.get("role") == "user"), "")
         last_assistant = next((str(m["content"]) for m in reversed(new) if m.get("role") == "assistant"), "")
         now = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-        manifest_id = self._last_manifest_by_root.get(root, "") if trigger == "compaction" else ""
+        manifest_id = (self._cached_manifest(lease, root) or "") if trigger == "compaction" else ""
         digest = (
             f"Session {lease.session_id or '?'} · root {root} · segment {segment} · trigger {trigger} "
             f"(digest {now}, {len(new)} exchanges)\n\n"
