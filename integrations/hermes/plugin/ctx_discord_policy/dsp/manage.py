@@ -522,7 +522,9 @@ def admitted_without_role(root: Path, doc: Any) -> list[str]:
     if strangers:
         out.append(f"{len(strangers)} user{'s' if len(strangers) != 1 else ''} on the allowlist who "
                    f"{'are' if len(strangers) != 1 else 'is'} no operator")
-    if _allow_all(doc, env):
+    if _allow_all(doc, env) and not (_discord_users(doc, env) or _discord_roles(doc, env)):
+        # Hermes reads allow-all (Discord's or the gateway's) only while no user and no role allowlist is set
+        # (``plugins/platforms/discord/adapter.py:_is_allowed_user``), as :func:`opened_without_lists`.
         out.append("everyone: allow_all_users")
     bots = [str(v) for v in _discord_values(doc, "allow_bots")] + [env.get("DISCORD_ALLOW_BOTS", "")]
     if any(b.strip().lower() not in ("", "none") for b in bots):

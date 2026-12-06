@@ -68,11 +68,37 @@ def test_a_dry_run_names_what_uninstall_would_open_and_writes_nothing(world):
     assert any("profile_routes" in line for line in report.lines())            # the plan of the uninstall itself
 
 
-def test_allow_all_users_at_the_root_and_allowed_users_count(closed):
-    """Hermes bridges a root (or gateway:) allow_all_users to GATEWAY_ALLOW_ALL_USERS when the gateway starts, and
-    reads discord.allowed_users where allow_from is unset."""
+def test_allow_all_users_opens_nothing_while_a_user_allowlist_is_left(closed):
+    """Hermes reads allow-all (Discord's or the gateway's) only while no user and no role allowlist is set
+    (``plugins/platforms/discord/adapter.py:_is_allowed_user``, the same on v0.23.2, v0.23.6 and main): with the
+    operator on the user allowlist, an uninstall that takes the member roles out lets nobody else in."""
     cfg = closed.read("default")
     cfg["allow_all_users"] = True
+    closed.write("default", cfg)
+    manage.uninstall(BOT, by=OP, root=closed.root)
+    assert CATCH_ALL not in _own(closed) and guild(closed)["state"] == "unbound"
+
+
+def test_a_role_left_in_the_allowlist_keeps_allow_all_users_from_counting(closed):
+    """A role the plugin does not manage is a role allowlist of its own: Hermes then ignores allow-all, and uninstall
+    names the role's holders, not everyone."""
+    cfg = closed.read("default")
+    cfg["allow_all_users"] = True
+    cfg["discord"].pop("allow_from")
+    cfg["discord"]["allowed_roles"] = list(cfg["discord"]["allowed_roles"]) + ["999"]
+    closed.write("default", cfg)
+    report = manage.uninstall(BOT, by=OP, root=closed.root, dry_run=True)
+    assert any("role" in p and "does not manage" in p for p in report.problems), report.problems
+    assert not any("allow_all_users" in p for p in report.problems), report.problems
+
+
+def test_allow_all_users_at_the_root_and_allowed_users_count(closed):
+    """Hermes bridges a root (or gateway:) allow_all_users to GATEWAY_ALLOW_ALL_USERS when the gateway starts, and
+    reads discord.allowed_users where allow_from is unset. Allow-all counts once no user or role allowlist is
+    left."""
+    cfg = closed.read("default")
+    cfg["allow_all_users"] = True
+    cfg["discord"].pop("allow_from")                       # no user allowlist left: allow-all lets everyone in
     closed.write("default", cfg)
     with pytest.raises(Refused) as refused:
         manage.uninstall(BOT, by=OP, root=closed.root)
