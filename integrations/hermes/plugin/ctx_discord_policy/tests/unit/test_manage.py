@@ -586,6 +586,43 @@ def test_with_the_store_and_the_ledger_lost_the_routes_stay_while_the_allowlist_
     assert _own_routes(world) == [] and not any("managed.json" in p for p in report.problems)
 
 
+@pytest.mark.parametrize("loss", ["restored from an older backup", "lost, then a server came and went"])
+def test_a_forgotten_servers_member_role_keeps_its_holders_out_of_the_default_profile_when_the_last_known_server_goes(
+        world, tmp_path, loss):
+    """Server A's members are let in; then the plugin's data directory is lost, or restored from a backup that
+    predates A, so neither the store nor the ledger knows A, while A's member role stays in Hermes' allowlist (an
+    entry the plugin no longer owns). When the last server the store knows goes, the role's holders must not run in
+    the default profile after the next restart: the routes that take them to the member profile stay, the hooks count
+    the configuration as managed, and the report says to take the role out by hand."""
+    import shutil
+
+    from dsp.policy import hooks
+
+    guild_a, role_a = "200000000000000003", "300000000000000003"
+    data = hermes_api.plugin_data_dir(world.root)
+    if loss.startswith("restored"):
+        admitted(world)                                                # server GUILD, known to the backup
+        shutil.copytree(data, tmp_path / "backup")
+    manage.activate(BOT, guild_a, by=OP, member_role=role_a, members_profile="members", root=world.root)
+    world.restart()
+    assert guild_a in manage.finish(BOT, guild_a, by=OP, root=world.root).admitted and role_a in roles(world)
+    shutil.rmtree(data)
+    if loss.startswith("restored"):
+        shutil.copytree(tmp_path / "backup", data)
+    else:
+        manage.reconcile(BOT, root=world.root)
+        manage.activate(BOT, GUILD, by=OP, member_role=ROLE, members_profile="members", root=world.root)
+        world.restart()
+        assert GUILD in manage.finish(BOT, GUILD, by=OP, root=world.root).admitted
+    report = manage.deactivate(BOT, GUILD, by=OP, root=world.root)   # the last server the store knows goes
+    world.restart()
+    assert role_a in roles(world)
+    own = _own_routes(world)
+    assert "ctx_discord_policy:catch-all" in own and world.read("default").get("multiplex_profiles") is True, own
+    assert hooks.managing(world.root)
+    assert any("by hand" in p for p in report.problems), report.problems
+
+
 def test_a_damaged_ledger_is_to_be_restored_not_removed(world):
     from dsp.managed import ledger
 
