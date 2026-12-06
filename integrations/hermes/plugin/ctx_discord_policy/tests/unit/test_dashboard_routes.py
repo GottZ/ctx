@@ -155,7 +155,7 @@ def test_the_page_reads_no_private_hermes_module():
 
 def test_meta_names_version_api_and_the_rpc_methods(web):
     body = web.call("GET", "/meta").body
-    assert body["plugin_version"] == "4.1.2" and body["api"] == 2 and body["mode"] == "snapshot"
+    assert body["plugin_version"] == "4.2.0" and body["api"] == 2 and body["mode"] == "snapshot"
     assert body["features"]["rpc_methods"] == ["directory.guilds", "directory.guild", "members.search",
                                                "users.resolve"]
     assert body["act"] == {"discord": "/policy", "cli": "hermes ctx-discord-policy"}
@@ -670,7 +670,8 @@ def test_settings_round_trip_with_digest_and_the_apply_hint(web):
     got = web.call("GET", "/settings").body
     assert got["values"]["operators"] == [OP] and got["readable"] is True
     assert set(got["values"]) == {"operators", "frame_prompt", "operator_label", "guild_prompt_max_chars",
-                                  "notify_operators", "member_search", "member_profile_keys"}
+                                  "notify_operators", "member_search", "member_profile_keys",
+                                  "withdraw_on_lost_second_line"}
     assert {k["key"] for k in got["keys"]} == set(got["values"])
     response = web.call("PUT", "/settings", {"expected_digest": got["digest"],
                                              "values": {"operators": [OP, "900000000000000012"],

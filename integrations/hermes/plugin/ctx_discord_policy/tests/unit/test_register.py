@@ -77,12 +77,15 @@ def test_the_platform_handler_installs_every_part_with_the_bot_id_and_one_failur
     monkeypatch.setattr(anchor.mod("discord_side.listener"), "install", recorder("listener", fail=True))
     monkeypatch.setattr(anchor.mod("snapshot"), "install", recorder("snapshot"))
     monkeypatch.setattr(anchor.mod("ui.commands"), "install", recorder("policy"))
+    monkeypatch.setattr(anchor.mod("managed.withdraw"), "start", recorder("withdrawal timer"))
+    monkeypatch.setattr(anchor.mod("managed.withdraw"), "nudge", recorder("withdrawal check"))
     instance = anchor.mod("instance").Instance(plugin_id="ctx_discord_policy", profile="default",
                                                home=anchor.home, root=anchor.home)
     native = SimpleNamespace(application_id=int(BOT))
     reg.platform_handler(instance)(native, object())
     assert calls == [("bot", (BOT, anchor.home)), ("listener", (native, BOT, anchor.home)),
-                     ("snapshot", (native, BOT, anchor.home)), ("policy", (native, BOT, anchor.home))]
+                     ("snapshot", (native, BOT, anchor.home)), ("policy", (native, BOT, anchor.home)),
+                     ("withdrawal timer", (anchor.home,)), ("withdrawal check", (anchor.home,))]
 
 
 def test_the_platform_handler_installs_nothing_for_a_bot_without_an_id(reg, anchor, monkeypatch):

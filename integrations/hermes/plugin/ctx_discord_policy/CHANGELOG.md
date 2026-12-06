@@ -2,6 +2,114 @@
 
 Changes of the plugin from 3.0.3 on. Earlier versions are described in the commit history of this directory.
 
+## 4.2.0
+
+Taking members out always works, and the plugin does it by itself when a member profile loses what holds its
+members back: a run that cannot write a member profile still writes the removals (GitHub issue #588), the gateway
+takes a server's members out when their member profile loses its `config.yaml` or the plugin (new setting
+`withdraw_on_lost_second_line`, on by default), and `uninstall` no longer leaves the bot more open than it is. The
+member-profile check requires the plugin's own copy in the member profile and takes default platform plugins from
+Hermes' catalog only. At 1 000 servers `pre_gateway_dispatch` no longer holds the gateway's event loop, the policy
+store is parsed once per change, and the route table no longer grows with a route per server and operator. See the README, "When a member profile loses the plugin", "The member-profile check"
+and "Upgrading from 4.1.x".
+
+### Security
+
+- **The gateway takes a server's members out when their member profile loses the plugin's second line.** A member
+  profile whose `config.yaml` is gone or unreadable runs members' turns with Hermes' default tools, and one without
+  the plugin's copy runs them without any of the plugin's checks; until now that held until an operator acted. With
+  the plugin loaded in the bot's profile, a timer in the gateway process checks every 30 seconds (and soon after a
+  member's message) every member profile the members of a let-in server run in, the one the policy names and one the
+  running gateway still routes them to, and takes such a server's member role and conversation channels out of
+  Hermes' Discord allowlist in one write of the plugin's own entries, from a fresh read that is compared again right
+  before Hermes replaces the file: those an apply wrote for the server (recorded in `managed.json`) and those the
+  policy names now, which differ after a change whose apply failed. A server counts as taken out only once no member
+  role of the plugin's for it is left. The check reads its setting again under the configuration lock, so turning
+  it off on the settings page while a check waits stops that check. The operators get one direct message (with `notify_operators`), `status` names the
+  server, and an apply lets the members in again once the profile passes its check. It takes nothing out before an
+  apply of the installed version has run once and the gateway restarted with it, while the setting is off, in a package-managed Hermes, under
+  `plugins.isolation: host`, or where taking the last member role out would have Hermes let everyone in
+  (`allow_all_users` or allowed channels with no user allowlist).
+- **The member-profile check requires the plugin's own copy in the member profile**: installed in its home and
+  enabled there, in the file as written and as Hermes loads it (`plugins.disabled` naming it counts as not enabled).
+  Without it nothing of the plugin checked members' messages and turns there, and the check did not say so.
+- **A platform plugin in a member profile counts as one Hermes installed by default only when Hermes' shipped
+  catalog makes it a platform default** and Hermes' install record ties its folder to that entry, its repository and
+  a catalog pin; before, the name came from the checked profile's own `_default_plugins_installed`. On a Hermes
+  installed without its shipped catalog no default counts.
+- **`pre_llm_call` ends a member's turn in a server the policy does not let in** (pending, paused, removed), also a
+  turn that never passed `pre_gateway_dispatch`: a command sent while the session runs a turn, a turn Hermes takes
+  from its queue after a restart.
+- **`uninstall` refuses while it would leave the bot more open than it is**: when it would take the catch-all route
+  out while Hermes lets in people without a member role (users on its allowlist who are no operator, `*`, allow-all
+  or the members of allowed channels where no user or role allowlist is left, as Hermes reads them, other bots, roles
+  the plugin does not manage, pairing), or empty an admin list (Hermes
+  then treats everyone as an admin of the bot's commands) while Hermes lets in someone besides the operators. It
+  refuses before it writes anything; `uninstall --yes` goes ahead. It hands the bot-wide
+  `discord.history_backfill: false` over instead of giving it back.
+
+### Fixed
+
+- **A run that could not write a member or operators' profile, or refused a route into a member profile that fails
+  its check, wrote nothing at all** (issue #588): a pause or a removal in the same run did not take members out. Such
+  a run now writes the default profile's removals: the member roles, conversation channels and wake names of the
+  servers it does not let in, and of those that depend on a profile it did not write. Nothing is added and no route
+  changes in that write; the run's error names what it took out.
+- **A pause or removal could let everyone in** (also in 4.1.2): Hermes reads `allow_all_users` and
+  `allowed_channels` only while no user and no role allowlist is set, so taking the last member role out with one of
+  them set and no user allowlist opened the bot to everyone. Such a run is refused now, and so are such removals of
+  a refused or failed run; the ledger keeps the server let in and the run says why.
+- The texts about `GATEWAY_MULTIPLEX_PROFILES` no longer say it turns multiplexing off: on every supported Hermes it
+  wins over the plugin's `multiplex_profiles: true` and is read like an unset key, so Hermes' boot checks decide
+  again. The plugin still lets no members in while it is set to off (issue #584, point 1). The README no longer says
+  Hermes ignores every route without `multiplex_profiles`.
+- The settings page no longer carries a branch for an "approximate" capability lane, which the backend never sends
+  (issue #584, point 3).
+- "Waiting on Hermes" names hermes-agent#151983, the open request for shared sessions in conversation channels,
+  instead of the closed #151982.
+
+### Changed
+
+- **`pre_gateway_dispatch` decides in a worker thread**; the gateway's event loop goes on meanwhile. A member
+  profile's check result is reused while nothing the check reads changed, and for at most 10 seconds as before for
+  what that does not show (Hermes' resolver, the managed overlay, a skill's text): a widening the check can see is
+  checked again by the next message. Of the running gateway's record `gateway_state.json` only the fields the check
+  reads count (the process it names, the profiles it serves): Hermes rewrites the file whenever a turn starts or ends,
+  and that alone runs no check again. A warm call reads and parses the record (about 0.2 ms measured, 0.13 ms
+  before).
+- **The policy store is parsed once per change of its file and process**, not on every read. With the worker thread
+  above, a member's message at 1 000 servers took 257 to 287 ms in `pre_gateway_dispatch` before (the event loop
+  held all that time) and 1.4 to 1.6 ms now (measured against the test fakes of Hermes, the profile's check
+  cached).
+- **Facts files only for messages that can become a turn**: addressed to the bot, in a conversation channel or a
+  thread, or where Hermes answers without a mention (`require_mention` off, a free-response channel named by its id
+  or name or its thread's parent). A turn Hermes answers unaddressed for another reason (a free-response category,
+  a text channel linked to active voice, another bot's continuation) waits up to 2 seconds and runs without facts.
+- **A server gets routes of its own only where they differ**: a server whose operators run in `default` gets no
+  operator routes of its own, and a server on the general member profile a members' route only while its members are
+  let in (it traces their member role and routes as the catch-all route does, so adding or removing it needs no
+  restart). At 1 000 servers and three operators that is 1 004 routes instead of 4 004. A further server on the
+  general member profile is let in by Finish without a gateway restart once the catch-all route is in force.
+- `uninstall --dry-run` shows what `uninstall` would write, with its findings (before, the plan of the store as it
+  is).
+
+### Added
+
+- Setting `withdraw_on_lost_second_line` (default `true`), in the plugin's settings form and on the settings page.
+- `uninstall --yes`.
+- `status` says whether the withdrawal is on, whether the running gateway runs this version's check or still an
+  older one's (then: on after the next gateway restart), and names each server it took out. The check's timer
+  records its version and process in `managed.json` (`running_check`).
+
+### Upgrading from 4.1.2
+
+Install or update the plugin in every member profile first (a member profile without the plugin's copy fails its
+check from now on), then update the default profile, apply and restart the gateway: the withdrawal runs once an
+apply of this version has run and the gateway restarted with it (its timer belongs to the bot's platform handler,
+which Hermes wires once per connection), and the apply takes out the routes that only repeat what the catch-all and
+the operators' routes do. Restart the gateway after every later update of the plugin in the default profile too.
+README, "Upgrading from 4.1.x".
+
 ## 4.1.2
 
 Ready for Hermes' plugin catalog: a key Hermes main added is classified, the daily compatibility run no longer

@@ -12,7 +12,10 @@ profile reads them.
 Work that costs Discord requests (hydration, the history snapshot) is done only for a message that can become
 a turn: the bot is addressed, the channel is a conversation channel, or the message is in a thread (Hermes
 answers in its own threads without a mention). Everything else gets the cheap facts only, so ordinary chatter
-does not spend the channel's request budget that Hermes' own reads share. The slow parts together get
+does not spend the channel's request budget that Hermes' own reads share, and they are written only where Hermes
+answers without a mention (its ``require_mention`` off, or a free-response channel the operator set outside the
+policy): no turn reads the facts of a message that cannot become one, so the files follow the turns, not the
+channel traffic. The slow parts together get
 :data:`BUDGET_SECONDS` (the turn waits about two seconds for the file); what is not done by then is left out.
 The listener never raises: a failure is logged and the turn runs without the facts.
 """
@@ -21,12 +24,15 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import re
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping, Optional
 
 from .. import config, manage
+from ..managed import withdraw
 from ..store.schema import snowflake
 from ..turn import facts as facts_mod
 from . import hydrate as hyd
@@ -196,21 +202,91 @@ async def _bounded(jobs: dict[str, Any]) -> tuple[dict[str, Any], set[str]]:
     return out, late
 
 
-async def compute(native: Any, bot_id: str, root: Path, message: Any, cfg: Mapping[str, Any]) -> dict[str, Any]:
-    """The facts of one message of a configured server (see ``dsp.turn.facts``)."""
+@dataclass(frozen=True)
+class Reach:
+    """Where a message stands for the policy: its channel (and a thread's parent), whether the bot is addressed,
+    whether the channel is excluded or a conversation channel of the server."""
+    channel_id: str
+    parent: Optional[str]
+    addressed: bool
+    excluded: bool
+    conversation_channel: bool
+
+    @property
+    def turn_like(self) -> bool:
+        """The message can become a turn by the policy's own settings: not excluded, and addressed, in a
+        conversation channel or in a thread (Hermes answers in its threads without a mention)."""
+        return not self.excluded and (self.addressed or self.conversation_channel or self.parent is not None)
+
+
+def reach(native: Any, bot_id: str, message: Any, cfg: Mapping[str, Any]) -> Reach:
     channel = getattr(message, "channel", None)
-    guild_id = snowflake(getattr(getattr(message, "guild", None), "id", None)) or ""
     channel_id = snowflake(getattr(channel, "id", None)) or ""
     parent = hyd.parent_id(channel)
-    author_id = snowflake(getattr(getattr(message, "author", None), "id", None)) or ""
-    is_operator = bool(author_id) and author_id in config.operators(root)
-    is_addressed = addressed(native, bot_id, message)
     conversation = _section(cfg, "conversation")
     scope = {i for i in (channel_id, parent) if i}
-    excluded = bool(scope & _ids(conversation.get("excluded_channels")))
-    conversation_channel = bool(scope & _ids(conversation.get("ambient_channels")))
-    ambient = conversation_channel and not is_addressed and not excluded
-    turn_like = not excluded and (is_addressed or conversation_channel or parent is not None)
+    return Reach(channel_id=channel_id, parent=parent, addressed=addressed(native, bot_id, message),
+                 excluded=bool(scope & _ids(conversation.get("excluded_channels"))),
+                 conversation_channel=bool(scope & _ids(conversation.get("ambient_channels"))))
+
+
+_OFF = frozenset({"false", "0", "no", "off"})
+
+
+def answers_unaddressed(root: Path, keys: set[str]) -> bool:
+    """Whether Hermes may answer a message in a channel known by ``keys`` (its id and name, a thread's parent)
+    without the bot being addressed: Hermes' Discord settings of the bot (``config.yaml``, either place Hermes reads
+    a Discord key from, and the process environment) turn ``require_mention`` off, or name one of ``keys`` or ``*``
+    among the free-response channels (``plugins/platforms/discord/adapter.py``: ``_discord_require_mention``,
+    ``_discord_free_response_channels``). A ``config.yaml`` that cannot be read counts as yes. Reads files: off the
+    gateway's loop."""
+    from .. import hermes_api
+    from ..managed import docpath
+
+    path = hermes_api.config_path(root)
+    doc = hermes_api.read_yaml_cached(path)
+    if doc is None:
+        if path.exists():
+            return True
+        doc = {}
+    flags = [os.environ.get("DISCORD_REQUIRE_MENTION")]
+    flags += [docpath.get(doc, place)[1] for place in docpath.discord_places(doc, "require_mention")]
+    for value in flags:
+        if value is not None and ((not value) if isinstance(value, bool) else str(value).strip().lower() in _OFF):
+            return True
+    free = set(docpath.read_list(os.environ.get("DISCORD_FREE_RESPONSE_CHANNELS"))[0])
+    for place in docpath.discord_places(doc, "free_response_channels"):
+        free |= set(docpath.read_list(docpath.get(doc, place)[1])[0])
+    return "*" in free or bool(free & keys)
+
+
+def _channel_keys(message: Any, where: Reach) -> set[str]:
+    """The keys Hermes knows a message's channel by in its channel lists: ids (with a thread's parent) and the
+    channel's name, bare and with ``#``."""
+    name = str(getattr(getattr(message, "channel", None), "name", "") or "").strip()
+    return {k for k in (where.channel_id, where.parent, name, f"#{name}" if name else "") if k}
+
+
+def _write_if_turn(root: Path, message_id: str, facts: dict[str, Any], turn_like: bool, keys: set[str]) -> bool:
+    """Write ``facts`` when the message can become a turn (``turn_like``, or Hermes answers there unaddressed:
+    :func:`answers_unaddressed`); whether it wrote them."""
+    if not (turn_like or answers_unaddressed(root, keys)):
+        return False
+    facts_mod.write(root, message_id, facts)
+    return True
+
+
+async def compute(native: Any, bot_id: str, root: Path, message: Any, cfg: Mapping[str, Any]) -> dict[str, Any]:
+    """The facts of one message of a configured server (see ``dsp.turn.facts``)."""
+    guild_id = snowflake(getattr(getattr(message, "guild", None), "id", None)) or ""
+    where = reach(native, bot_id, message, cfg)
+    channel_id, parent = where.channel_id, where.parent
+    author_id = snowflake(getattr(getattr(message, "author", None), "id", None)) or ""
+    is_operator = bool(author_id) and author_id in config.operators(root)
+    is_addressed = where.addressed
+    excluded = where.excluded
+    ambient = where.conversation_channel and not is_addressed and not excluded
+    turn_like = where.turn_like
     mode = hyd.AMBIENT if ambient else hyd.DIRECT
     member_turn = hyd.Turn(lane=hyd.MEMBER_LANE, guild_id=guild_id, channel_id=channel_id, author_id=author_id,
                            mode=mode, bot_id=bot_id)
@@ -262,8 +338,10 @@ async def compute(native: Any, bot_id: str, root: Path, message: Any, cfg: Mappi
 
 
 async def handle(native: Any, bot_id: str, root: Path, message: Any, *, store: Any = None) -> Optional[dict]:
-    """Work out and write the facts of ``message``; returns them, or None when the message is not one the
-    policy looks at (no server, a server that is not configured, the bot's own message)."""
+    """Work out the facts of ``message`` and write them when it can become a turn (:class:`Reach`, or Hermes answers
+    there unaddressed: :func:`answers_unaddressed`; a turn reads its message's facts, nothing reads the others);
+    returns them, or None when the message is not one the policy looks at (no server, a server that is not
+    configured, the bot's own message)."""
     guild_id = snowflake(getattr(getattr(message, "guild", None), "id", None))
     author_id = snowflake(getattr(getattr(message, "author", None), "id", None))
     message_id = snowflake(getattr(message, "id", None))
@@ -274,8 +352,14 @@ async def handle(native: Any, bot_id: str, root: Path, message: Any, *, store: A
     cfg = guild_settings(store if store is not None else manage.store(root), bot_id, guild_id)
     if cfg is None:
         return None
+    if author_id not in config.operators(root):
+        # A non-operator's message in a configured server: the bot profile checks soon whether a member profile
+        # lost the plugin's second line (dsp.managed.withdraw; wakes its timer at most once per interval).
+        withdraw.nudge(Path(root), guild_id)
     facts = await compute(native, str(bot_id), Path(root), message, cfg)
-    await asyncio.to_thread(facts_mod.write, Path(root), message_id, facts)
+    where = reach(native, str(bot_id), message, cfg)
+    await asyncio.to_thread(_write_if_turn, Path(root), message_id, facts, where.turn_like,
+                            _channel_keys(message, where))
     return facts
 
 

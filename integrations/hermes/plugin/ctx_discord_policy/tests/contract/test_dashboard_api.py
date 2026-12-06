@@ -154,7 +154,7 @@ def test_every_route_needs_a_hermes_sign_in(dash, bound, method, path):
 
 def test_meta_answers_behind_the_gate(dash, bound):
     body = dash.client.get(f"{BASE}/meta").json()
-    assert body["plugin_version"] == "4.1.2" and body["api"] == 2 and body["mode"] == "snapshot"
+    assert body["plugin_version"] == "4.2.0" and body["api"] == 2 and body["mode"] == "snapshot"
     _report(dash, "dashboard-meta", {"meta": body})
 
 

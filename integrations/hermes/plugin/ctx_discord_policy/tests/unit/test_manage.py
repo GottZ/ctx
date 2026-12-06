@@ -14,6 +14,7 @@ makes writing a profile's ``config.yaml`` fail; ``restart`` starts a new gateway
 from __future__ import annotations
 
 import ast
+import asyncio
 from pathlib import Path
 
 import pytest
@@ -130,7 +131,7 @@ def test_preview_says_what_the_action_writes_and_writes_nothing(world):
 def test_the_preview_of_an_activation_is_what_the_activation_writes(world):
     change = manage.activation(BOT, GUILD, member_role=ROLE, members_profile="members")
     preview = manage.preview(BOT, change, root=world.root)
-    assert any(f"ctx_discord_policy:server:{GUILD}:members" in line for line in preview.lines())
+    assert any("ctx_discord_policy:catch-all" in line for line in preview.lines())
     assert manage.store(world.root).read().guild(BOT, GUILD) is None
     done = activate(world)
     assert done.lines() == preview.lines() and done.pending == preview.pending
@@ -211,8 +212,9 @@ def _gate(world):
     from dsp.policy import hooks
 
     hooks._CHECKS.clear()
-    return hooks.make_pre_gateway_dispatch(Instance(plugin_id="ctx_discord_policy", profile="default",
+    gate = hooks.make_pre_gateway_dispatch(Instance(plugin_id="ctx_discord_policy", profile="default",
                                                     home=world.root, root=world.root))
+    return lambda **kwargs: asyncio.run(gate(**kwargs))       # awaited, as the gateway does
 
 
 def _member_event():
@@ -239,7 +241,7 @@ def test_activation_and_finish_that_cannot_write_keep_the_intent_and_let_nobody_
 
     world.fail_write.clear()
     first = manage.reconcile(BOT, root=world.root)        # the routes are written now ...
-    assert any(r.get("guild_id") == GUILD for r in world.read("default")["profile_routes"])
+    assert any(r.get("name") == "ctx_discord_policy:catch-all" for r in world.read("default")["profile_routes"])
     assert first.admitted == [] and "restart" in first.pending[GUILD] and roles(world) == ["999"]
     world.tick()
     assert manage.reconcile(BOT, root=world.root).admitted == [] and roles(world) == ["999"]   # same gateway
@@ -582,6 +584,69 @@ def test_with_the_store_and_the_ledger_lost_the_routes_stay_while_the_allowlist_
     world.env.pop("DISCORD_ALLOWED_ROLES", None)
     report = manage.reconcile(BOT, root=world.root)
     assert _own_routes(world) == [] and not any("managed.json" in p for p in report.problems)
+
+
+@pytest.mark.parametrize("loss", ["restored from an older backup", "lost, then a server came and went"])
+def test_a_forgotten_servers_member_role_keeps_its_holders_out_of_the_default_profile_when_the_last_known_server_goes(
+        world, tmp_path, loss):
+    """Server A's members are let in; then the plugin's data directory is lost, or restored from a backup that
+    predates A, so neither the store nor the ledger knows A, while A's member role stays in Hermes' allowlist (an
+    entry the plugin no longer owns). When the last server the store knows goes, the role's holders must not run in
+    the default profile after the next restart: the routes that take them to the member profile stay, the hooks count
+    the configuration as managed, and the report says to take the role out by hand."""
+    import shutil
+
+    from dsp.policy import hooks
+
+    guild_a, role_a = "200000000000000003", "300000000000000003"
+    data = hermes_api.plugin_data_dir(world.root)
+    if loss.startswith("restored"):
+        admitted(world)                                                # server GUILD, known to the backup
+        shutil.copytree(data, tmp_path / "backup")
+    manage.activate(BOT, guild_a, by=OP, member_role=role_a, members_profile="members", root=world.root)
+    world.restart()
+    assert guild_a in manage.finish(BOT, guild_a, by=OP, root=world.root).admitted and role_a in roles(world)
+    shutil.rmtree(data)
+    if loss.startswith("restored"):
+        shutil.copytree(tmp_path / "backup", data)
+    else:
+        manage.reconcile(BOT, root=world.root)
+        manage.activate(BOT, GUILD, by=OP, member_role=ROLE, members_profile="members", root=world.root)
+        world.restart()
+        assert GUILD in manage.finish(BOT, GUILD, by=OP, root=world.root).admitted
+    report = manage.deactivate(BOT, GUILD, by=OP, root=world.root)   # the last server the store knows goes
+    world.restart()
+    assert role_a in roles(world)
+    own = _own_routes(world)
+    assert "ctx_discord_policy:catch-all" in own and world.read("default").get("multiplex_profiles") is True, own
+    assert hooks.managing(world.root)
+    assert any("by hand" in p for p in report.problems), report.problems
+
+
+def test_with_the_data_lost_and_no_server_let_in_the_catch_all_route_stays_while_the_allowlist_holds_a_foreign_entry(
+        world):
+    """No server's members are let in yet (none has a route of its own), and the plugin's data directory is lost:
+    the catch-all route is the only trace of the plugin's routing. While Hermes' allowlist holds an entry the plugin
+    did not write (here "999"), it stays, with multiplexing and the operator routes, run after run, as that entry
+    may be a member role whose holders the catch-all route takes to the member profile; once none is left, it goes."""
+    import shutil
+
+    from dsp.policy import hooks
+
+    activate(world)                                                  # pending: no member role written
+    shutil.rmtree(hermes_api.plugin_data_dir(world.root))
+    for _ in range(2):
+        report = manage.reconcile(BOT, root=world.root)
+        own = _own_routes(world)
+        assert own == ["ctx_discord_policy:catch-all", f"ctx_discord_policy:operator:{OP}"], own
+        assert world.read("default")["multiplex_profiles"] is True and hooks.managing(world.root)
+        assert any("the catch-all route stays" in p and "by hand" in p for p in report.problems), report.problems
+        world.restart()
+    cfg = world.read("default")
+    cfg["discord"]["allowed_roles"] = []
+    world.write("default", cfg)
+    manage.reconcile(BOT, root=world.root)
+    assert _own_routes(world) == []
 
 
 def test_a_damaged_ledger_is_to_be_restored_not_removed(world):

@@ -56,10 +56,17 @@ class Desired:
     # The operator's member_profile_keys in effect (dsp.config.member_profile_keys): what the member-profile check
     # additionally lets through (allowed.findings, allowed.env_findings).
     unlocked: tuple[str, ...] = ()
+    # The plugin's base (the catch-all and operator routes, multiplexing, the admin lists) held with no server:
+    # config.yaml holds the plugin's catch-all route without a record in the ledger while Hermes' allowlist holds
+    # entries the plugin did not write (``apply._hold``).
+    base_held: bool = False
+    # Servers ``apply._hold`` keeps routed (as paused) while Hermes' allowlist may hold their member role by an entry
+    # the plugin cannot take out: their members' routes stay (``routes``).
+    held: frozenset[str] = frozenset()
 
     @property
     def configured(self) -> bool:
-        return bool(self.servers)
+        return bool(self.servers) or self.base_held
 
     def member_profiles(self) -> list[str]:
         names = {s.member_profile for s in self.servers}
@@ -79,10 +86,21 @@ def route_name(*parts: str) -> str:
     return ROUTE_PREFIX + ":".join(parts)
 
 
-def routes(desired: Desired) -> list[dict]:
-    """The plugin's ``profile_routes`` entries, in a fixed order. Empty when nothing is configured."""
+def routes(desired: Desired, let_in: Iterable[str] = ()) -> list[dict]:
+    """The plugin's ``profile_routes`` entries, in a fixed order. Empty when nothing is configured.
+
+    The catch-all route takes everyone the bot admits to the general member profile, and one route per operator
+    takes them to ``default`` (Hermes weighs a ``user_id`` above a ``guild_id``, ``gateway/profile_routing.py``). A
+    server gets routes of its own only where they differ from those, or where its member role stands in Hermes'
+    allowlist: its members' route when its member profile is not the general one, or when its members are let in
+    (``let_in``) or ``apply._hold`` keeps it (``desired.held``): that route, to the profile the catch-all route takes
+    them to anyway, is the trace by which a run whose ledger was lost or restored from an older backup still knows the
+    server and keeps its holders out of the default profile; its operator routes when its operators' profile is not
+    ``default``. So the table holds 1 + O routes, plus the servers let in and those that differ, instead of
+    1 + O + S·(1 + O)."""
     if not desired.configured or not desired.general_profile:
         return []
+    traced = set(let_in) | set(desired.held)
     narrow = {"history_backfill": False} if desired.caps.route_history_backfill else {}
     out: list[dict] = [{"name": route_name("catch-all"), "platform": "discord",
                         "profile": desired.general_profile, **narrow}]
@@ -90,11 +108,13 @@ def routes(desired: Desired) -> list[dict]:
         out.append({"name": route_name("operator", uid), "platform": "discord", "user_id": uid,
                     "profile": "default"})
     for server in sorted(desired.servers, key=lambda s: s.guild_id):
-        out.append({"name": route_name("server", server.guild_id, "members"), "platform": "discord",
-                    "guild_id": server.guild_id, "profile": server.member_profile, **narrow})
-        for uid in desired.operators:
-            out.append({"name": route_name("server", server.guild_id, "operator", uid), "platform": "discord",
-                        "guild_id": server.guild_id, "user_id": uid, "profile": server.owner_profile})
+        if server.member_profile != desired.general_profile or server.guild_id in traced:
+            out.append({"name": members_route_name(server.guild_id), "platform": "discord",
+                        "guild_id": server.guild_id, "profile": server.member_profile, **narrow})
+        if server.owner_profile != "default":
+            for uid in desired.operators:
+                out.append({"name": route_name("server", server.guild_id, "operator", uid), "platform": "discord",
+                            "guild_id": server.guild_id, "user_id": uid, "profile": server.owner_profile})
     return out
 
 
@@ -137,8 +157,9 @@ def _wake_pattern(name: str) -> str:
 
 
 def default_wish(desired: Desired, admitted: set[str]) -> FileWish:
-    """The default profile's file. ``admitted``: guild ids whose admission entries are included."""
-    wish = FileWish("default", routes=routes(desired))
+    """The default profile's file. ``admitted``: guild ids whose admission entries are included, with the members'
+    route that traces them (:func:`routes`)."""
+    wish = FileWish("default", routes=routes(desired, admitted))
     if not desired.configured:
         return wish
     ops = set(desired.operators)

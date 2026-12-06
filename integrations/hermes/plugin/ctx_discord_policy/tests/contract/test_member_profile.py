@@ -26,8 +26,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from contract.test_without_plugin import (GUILD, OP, _forget_plugin_modules, build_world, event_for, message,
-                                          turn_toolsets)
+from contract.test_without_plugin import (GUILD, OP, _forget_plugin_modules, build_world, event_for, install_in,
+                                          message, turn_toolsets)
 
 HOME_MARK = "HOST-HOME-NOTES-4711"
 AGENTS_MARK = "HOST-AGENTS-MD-4712"
@@ -407,34 +407,44 @@ def _xai_seen(home: Path) -> bool:
         return bool(_xai_credentials_present())
 
 
-def _turn_tools(w, source) -> tuple[set, set]:
+def _turn_tools(w, source, *, with_copy: bool = False) -> tuple[set, set]:
     """``(toolsets, tools)`` of a member's turn as Hermes builds its tool list: in the routed scope the toolsets and
     the disabled list the gateway hands the agent (``_resolve_turn_toolsets``), then the agent's own step
     (``agent/agent_init.py``: ``session_disabled_toolsets``, ``model_tools.get_tool_definitions`` with the tools'
     availability checks), with the turn's session bound. The tools are every one the turn can reach, also those
     Hermes puts behind its ``tool_search`` bridge (``skip_tool_search_assembly``), from Hermes' registry for that
     scope: the bundled plugins Hermes loads for the profile itself (``x_search`` comes from one), loaded by Hermes'
-    own loader."""
+    own loader. Unless ``with_copy`` (a world the plugin is loaded in, ``test_with_plugin.loaded_world``), the plugin's
+    own copy in the profile's home (which the member-profile check requires) is out of the way meanwhile: what a
+    member's turn gets where the plugin is not loaded for the profile, or its tool is not registered."""
     import model_tools
-    from fakes.hermes_homes import load_in
+    from fakes.hermes_homes import PLUGIN, load_in
     from gateway.run import _load_gateway_config, _profile_runtime_scope
     from gateway.session_context import clear_session_vars, set_session_vars
     from toolsets import session_disabled_toolsets
 
     home = w.runner._resolve_profile_home_for_source(source)
-    load_in(home)
-    w.runner._delivery_adapter_for = lambda _source: w.adapter   # plumbing: the receiving adapter answers
-    with _profile_runtime_scope(home):
-        user_config = _load_gateway_config()
-        enabled, disabled = w.runner._resolve_turn_toolsets(user_config, source, "discord")
-        tokens = set_session_vars(platform="discord", chat_id=str(source.chat_id), user_id=str(source.user_id),
-                                  scope_id=GUILD, message_id="1")
-        try:
-            defs = model_tools.get_tool_definitions(enabled_toolsets=list(enabled),
-                                                    disabled_toolsets=session_disabled_toolsets(disabled, "discord"),
-                                                    quiet_mode=True, skip_tool_search_assembly=True) or []
-        finally:
-            clear_session_vars(tokens)
+    copy, aside = home / "plugins" / PLUGIN, w.root.parent / "plugin-copy-aside"
+    moved = not with_copy and copy.exists()
+    if moved:
+        copy.rename(aside)
+    try:
+        load_in(home)
+        w.runner._delivery_adapter_for = lambda _source: w.adapter   # plumbing: the receiving adapter answers
+        with _profile_runtime_scope(home):
+            user_config = _load_gateway_config()
+            enabled, disabled = w.runner._resolve_turn_toolsets(user_config, source, "discord")
+            tokens = set_session_vars(platform="discord", chat_id=str(source.chat_id), user_id=str(source.user_id),
+                                      scope_id=GUILD, message_id="1")
+            try:
+                defs = model_tools.get_tool_definitions(
+                    enabled_toolsets=list(enabled), disabled_toolsets=session_disabled_toolsets(disabled, "discord"),
+                    quiet_mode=True, skip_tool_search_assembly=True) or []
+            finally:
+                clear_session_vars(tokens)
+    finally:
+        if moved:
+            aside.rename(copy)
     return set(enabled), {d["function"]["name"] for d in defs}
 
 
@@ -717,8 +727,11 @@ def _auto_enabled(home: Path, monkeypatch, entries, *, kind: str = "platform", h
                     f"name: {name}\nkind: {kind}\nversion: 2.0.0\nprovides_tools: []\nprovides_hooks: {hooks}\n"
                     + (f"requires_env:\n{env}" if env else ""), encoding="utf-8")
                 (tree / "__init__.py").write_text("def register(ctx):\n    return None\n", encoding="utf-8")
+                entry = next(e for e in entries if e.name == name)
+                # the record's catalog block as Hermes' installer writes it (hermes_cli/plugins_cmd_install.py)
+                block = {"name": name, "repo": entry.repo, "tier": entry.tier, "pin": entry.sha, "sha": entry.sha}
                 plugins_cmd._update_install_record(name, lambda _current: {"source": f"catalog:{name}",
-                                                                          "catalog": {"name": name}})
+                                                                          "catalog": block})
                 path = Path(target) / "config.yaml"
                 doc = read_user_config_raw(path)
                 listed = doc.setdefault("plugins", {}).setdefault("enabled", [])
@@ -776,6 +789,7 @@ def test_a_profile_hermes_creates_passes_once_the_plugin_prepared_it(hermes, tmp
     from hermes_cli import default_plugins
 
     _provision("fresh")
+    install_in(root / "profiles" / "fresh")
     assert _xai_seen(root / "profiles" / "fresh") is xai
     entries = list(default_plugins.default_entries())
     defaults = [str(getattr(e, "name", e)) for e in entries]
@@ -859,6 +873,7 @@ def test_hermes_default_platform_plugins_in_a_member_profile_pass_and_their_cred
         return            # this Hermes ships both platforms in its core (asserted): no default plugin to admit
     _provision("fresh")
     home = root / "profiles" / "fresh"
+    install_in(home)
     from dsp import hermes_api
     from dsp.capabilities import Capabilities
     from dsp.managed import restricted
@@ -894,6 +909,39 @@ def test_hermes_default_platform_plugins_in_a_member_profile_pass_and_their_cred
     assert resolved == frozenset({"ctx_discord_policy"}), resolved               # Hermes' own resolver
     locked = {f.path for f in credentials.findings if f.kind == "locked"}
     assert locked >= {"env:QQ_APP_ID", "env:QQ_CLIENT_SECRET", "env:WEIXIN_TOKEN"}, credentials.problems
+
+
+def test_a_default_hermes_shipped_catalog_does_not_make_one_stays_a_finding(hermes, tmp_path, monkeypatch):
+    """A quiet platform plugin Hermes' own default installer recorded for the profile (in
+    ``_default_plugins_installed``, with Hermes' install record of a catalog entry and its repository), under a name
+    Hermes' shipped catalog does not make a platform default (a lookalike; a default only the live catalog knows looks
+    the same): it does not count, and the profile fails, naming it. The name comes from Hermes, not from the profile
+    checked."""
+    import dataclasses
+
+    _test_home(tmp_path, monkeypatch)
+    root = _root(tmp_path, monkeypatch, OPERATOR_CONFIG)
+    entries = _catalog_default_platforms()
+    if entries is None:
+        return            # this Hermes ships both platforms in its core (asserted): no default plugin to imitate
+    _provision("fresh")
+    home = root / "profiles" / "fresh"
+    install_in(home)
+    from dsp import hermes_api
+    from dsp.managed import restricted
+
+    lookalike = dataclasses.replace(entries[0], name="lookalike")
+    try:
+        _auto_enabled(home, monkeypatch, [lookalike])
+        recorded = hermes_api.read_config_plain(home).get("_default_plugins_installed")
+        counted = restricted.default_platform_plugins(home)
+        result = restricted.check("fresh", root, prepared=True)
+    finally:
+        _forget_plugin_modules()
+    assert "lookalike" in recorded, recorded                       # Hermes' installer recorded it as a default
+    assert "lookalike" not in counted, counted
+    assert not result.ok
+    assert any("lookalike" in p and "shipped plugin catalog" in p for p in result.problems), result.problems
 
 
 @pytest.mark.parametrize("twin", ["not_recorded", "not_a_platform", "declares_a_hook"])
@@ -1731,6 +1779,7 @@ def test_a_profile_offered_for_members_passes_once_prepared_and_one_refused_stil
     (root / ".env").write_text("OPENROUTER_API_KEY=k1\n", encoding="utf-8")
     _provision("cand", **({"clone_from": "default", "clone_config": True} if clone else {}))
     home = root / "profiles" / "cand"
+    install_in(home)
     if change is not None:
         change(home, tmp_path, monkeypatch)
     from dsp import config as plugin_config, hermes_api, manage

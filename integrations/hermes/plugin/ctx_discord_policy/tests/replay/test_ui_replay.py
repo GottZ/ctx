@@ -58,7 +58,7 @@ pytestmark = [pytest.mark.asyncio, pytest.mark.replay]
 
 OTHER = str(OTHER_GUILD_ID)
 OP2_ID = 123456789012345679
-ROUTE = "ctx_discord_policy:server:" + GUILD + ":members"
+ROUTE = "ctx_discord_policy:catch-all"           # the server's member profile is the general one: no route of its own
 
 
 def route_names(ui) -> set:
