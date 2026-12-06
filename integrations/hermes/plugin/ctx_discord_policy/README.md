@@ -148,13 +148,12 @@ profile, on members' messages (`pre_gateway_dispatch`, in a worker thread beside
 turns (`pre_llm_call`) there. A result is reused while nothing the check reads changed (`check_inputs` in
 `dsp/policy/hooks.py`: the profile's home, its `config.yaml`, `.env`, `gateway.json`, `cron/jobs.json`, `hooks/`,
 its skill bundles, `plugins/` with each plugin's `plugin.yaml` and Hermes' install records, `skills/`, its working
-directory, the default profile's settings, the policy store, the ledger and the running gateway's record
-`gateway_state.json`), and for at most 10 seconds (`CHECK_TTL`) for what that does not show (Hermes' resolver, the
-administrator's managed overlay, a skill's text): a profile widened on the host is checked again by the next
-message, or counts as checked for up to 10 seconds where the change is one of those. Hermes rewrites
-`gateway_state.json` whenever a turn starts or ends, so in a gateway with traffic most members' messages and turns
-run the full check again (tens of milliseconds, measured on Hermes main for a small profile; for
-`pre_gateway_dispatch` off the event loop). Hermes' configuration, the first line, does not depend on that; but what the check finds
+directory, the default profile's settings, the policy store, the ledger, the gateway's pid file and the fields of
+the running gateway's record `gateway_state.json` the check reads: the process it names and the profiles it serves,
+not the counters Hermes rewrites the file for whenever a turn starts or ends), and for at most 10 seconds
+(`CHECK_TTL`) for what that does not show (Hermes' resolver, the administrator's managed overlay, a skill's text): a
+profile widened on the host is checked again by the next message, or counts as checked for up to 10 seconds where
+the change is one of those. Hermes' configuration, the first line, does not depend on that; but what the check finds
 after an Apply, without the plugin loaded, takes effect ("Without the plugin"). With the plugin loaded in the bot's
 profile, the gateway also checks every 30 seconds whether a member profile lost its `config.yaml` or the plugin
 ("When a member profile loses the plugin").

@@ -39,6 +39,7 @@ Hermes' configuration keeps members apart (``dsp.managed``). The hooks add, thro
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import re
@@ -134,6 +135,30 @@ def _stat(path: Any) -> Any:
     return st.st_mtime_ns, st.st_ctime_ns, st.st_size, st.st_ino
 
 
+# The fields of the running gateway's record (``gateway_state.json``) the check reads: ``manage.serves_members`` asks
+# ``liveness.gateway_start``, which takes the pid and served profiles from it (``hermes_api.gateway_record``) through
+# Hermes' liveness reader (``gateway/status.py``: ``live_gateway_pid_for_home``, ``runtime_status_pid_is_live``,
+# which read the pid, its start time, kind, command line, state and home). Hermes rewrites the file whenever a turn
+# starts or ends (``active_agents``, ``active_work``) and on every housekeeping tick (``updated_at``); those fields
+# are not read, so they are not signed.
+GATEWAY_RECORD_FIELDS = ("kind", "pid", "argv", "start_time", "gateway_state", "hermes_home", "served_profiles",
+                         "multiplex_standalone_reason")
+
+
+def _gateway_record(path: Any) -> Any:
+    """The signature of the running gateway's record: the fields the check reads (:data:`GATEWAY_RECORD_FIELDS`)
+    when the file is a JSON object, else the file's own signature (:func:`_stat`), as for any other input."""
+    from .. import hermes_api
+
+    try:
+        data = json.loads(hermes_api.read_small(path).decode("utf-8"))
+    except (OSError, ValueError, RecursionError):
+        return _stat(path)
+    if not isinstance(data, dict):
+        return _stat(path)
+    return tuple(json.dumps(data.get(key), sort_keys=True, default=str) for key in GATEWAY_RECORD_FIELDS)
+
+
 def _entries(folder: Any, *inner: str) -> tuple:
     """``(name, signature)`` of every entry of ``folder``, and of each entry's ``inner`` file or folder."""
     try:
@@ -151,7 +176,9 @@ def check_inputs(name: str, root: Any) -> Any:
     bundles' folder, every entry of its ``plugins/`` folder with its manifest (the install record among them), its
     skills' folders, its working directory; the default profile's ``config.yaml`` (the operators and
     ``member_profile_keys``), the policy store and the configuration ledger (whether the profile serves members),
-    and the running gateway's record. A change of any of them changes the signature; what it does not show
+    the gateway's pid file and the fields of the running gateway's record the check reads (:func:`_gateway_record`;
+    not the file itself, which Hermes rewrites at every turn boundary). A change of any of them changes the
+    signature; what it does not show
     (Hermes' resolver and toolsets, the administrator's managed overlay, a skill's text, a file rewritten in place
     within one tick of the clock) is bounded by :data:`CHECK_TTL`."""
     from .. import hermes_api
@@ -168,8 +195,9 @@ def check_inputs(name: str, root: Any) -> Any:
         tuple(_stat(p) for p in (home, home / "config.yaml", home / ".env", home / "gateway.json", home / "cron",
                                  home / "cron" / "jobs.json", home / "hooks", bundles, home / "plugins",
                                  home / "skills", work.parent, work, work / "HEAD", base / "config.yaml",
-                                 data / manage.STORE_NAME, data / ledger.FILENAME, base / "gateway_state.json")),
+                                 data / manage.STORE_NAME, data / ledger.FILENAME, base / "gateway.pid")),
         str(bundles), _entries(home / "plugins", "plugin.yaml"), _entries(home / "skills"),
+        _gateway_record(base / "gateway_state.json"),
     )
 
 

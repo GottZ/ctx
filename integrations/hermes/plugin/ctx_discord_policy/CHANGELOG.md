@@ -65,13 +65,14 @@ and "Upgrading from 4.1.x".
 - **`pre_gateway_dispatch` decides in a worker thread**; the gateway's event loop goes on meanwhile. A member
   profile's check result is reused while nothing the check reads changed, and for at most 10 seconds as before for
   what that does not show (Hermes' resolver, the managed overlay, a skill's text): a widening the check can see is
-  checked again by the next message. Among those inputs is the gateway's record `gateway_state.json`, which Hermes
-  rewrites whenever a turn starts or ends, so in a gateway with traffic most members' messages and turns run the full
-  check (tens of milliseconds); 4.1.2 reused a result for up to 10 seconds.
+  checked again by the next message. Of the running gateway's record `gateway_state.json` only the fields the check
+  reads count (the process it names, the profiles it serves): Hermes rewrites the file whenever a turn starts or ends,
+  and that alone runs no check again. A warm call reads and parses the record (about 0.2 ms measured, 0.13 ms
+  before).
 - **The policy store is parsed once per change of its file and process**, not on every read. With the worker thread
   above, a member's message at 1 000 servers took 257 to 287 ms in `pre_gateway_dispatch` before (the event loop
   held all that time) and 1.4 to 1.6 ms now (measured against the test fakes of Hermes, the profile's check
-  cached; with the check run again, the loop waits only for the hand-over to the worker thread).
+  cached).
 - **Facts files only for messages that can become a turn**: addressed to the bot, in a conversation channel or a
   thread, or where Hermes answers without a mention (`require_mention` off, a free-response channel named by its id
   or name or its thread's parent). A turn Hermes answers unaddressed for another reason (a free-response category,
