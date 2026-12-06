@@ -4,7 +4,8 @@ Hermes' configuration keeps members apart (``dsp.managed``). The hooks add, thro
 
 * ``pre_gateway_dispatch`` (every profile, before Hermes' own authorization; Hermes asks the plugins of the profile
   the message is routed to, so a member's message reaches the member profile's copy and nothing reaches the
-  default profile's unless it lands there): once the plugin manages the
+  default profile's unless it lands there; an ``async def`` callback whose decision runs off the gateway's loop,
+  :func:`dispatch_decision`): once the plugin manages the
   configuration, a non-operator's Discord message is dropped when it comes from a server the policy knows but
   does not let in (pending, paused, unbound, deleted), or when its route leads anywhere but a member profile
   that passes its check. That covers what the configuration alone cannot: a pause or deactivation whose
@@ -39,8 +40,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import re
 import time
+from pathlib import Path
 from typing import Any, Optional
 
 from .. import config, manage
@@ -61,7 +64,7 @@ HOST_CONTENT_REFUSED = ("This message was not passed on: references that start w
                         "and skill commands are not available here. Please write it without them.")
 # When Hermes' own parser cannot be asked: anything that looks like one of its references (fail closed).
 _REFERENCE_LIKE = re.compile(r"(?<![\w/])@(?:diff|staged)\b|(?<![\w/])@[A-Za-z][A-Za-z0-9_-]*:\S")
-CHECK_TTL = 10.0          # seconds a member profile's check result is reused by pre_gateway_dispatch
+CHECK_TTL = 10.0          # seconds a member profile's check result is reused at most (sooner: check_inputs changed)
 DECLINE_WINDOW = 60.0     # seconds after a short reply before the same member gets another one in the same chat
 DECLINE_KEEP = 1024       # replies remembered for that window, per process
 # What Hermes appends to a message whose references it expanded (``agent/context_references.py``, the same on
@@ -116,22 +119,75 @@ def managing(root: Any) -> bool:
         return True
 
 
-_CHECKS: dict[str, tuple[float, bool]] = {}
+_CHECKS: dict[str, tuple[float, Any, bool]] = {}     # profile -> (when, its inputs' signature, result)
+
+
+def _stat(path: Any) -> Any:
+    """A file's or folder's signature (modified, changed, size, inode), None when it is missing; a path that cannot
+    be looked at gets the error's name (it then counts as unchanged until :data:`CHECK_TTL` runs out)."""
+    try:
+        st = os.stat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    except OSError as exc:
+        return type(exc).__name__
+    return st.st_mtime_ns, st.st_ctime_ns, st.st_size, st.st_ino
+
+
+def _entries(folder: Any, *inner: str) -> tuple:
+    """``(name, signature)`` of every entry of ``folder``, and of each entry's ``inner`` file or folder."""
+    try:
+        with os.scandir(folder) as found:
+            names = sorted(entry.name for entry in found)
+    except OSError:
+        return ()
+    return tuple((name, _stat(os.path.join(folder, name)), *(_stat(os.path.join(folder, name, i)) for i in inner))
+                 for name in names)
+
+
+def check_inputs(name: str, root: Any) -> Any:
+    """A signature of everything the member-profile check of profile ``name`` reads that can be looked at cheaply:
+    the profile's home and its ``config.yaml``, ``.env``, ``gateway.json``, ``cron/jobs.json``, ``hooks/``, its skill
+    bundles' folder, every entry of its ``plugins/`` folder with its manifest (the install record among them), its
+    skills' folders, its working directory; the default profile's ``config.yaml`` (the operators and
+    ``member_profile_keys``), the policy store and the configuration ledger (whether the profile serves members),
+    and the running gateway's record. A change of any of them changes the signature; what it does not show
+    (Hermes' resolver and toolsets, the administrator's managed overlay, a skill's text, a file rewritten in place
+    within one tick of the clock) is bounded by :data:`CHECK_TTL`."""
+    from .. import hermes_api
+    from ..managed import ledger, workspace
+
+    if not hermes_api.valid_profile_name(name):
+        return None
+    base = Path(root) if root is not None else hermes_api.default_root()
+    home = hermes_api.profile_home(name, base)
+    data = base / "plugin-data" / hermes_api.PLUGIN
+    bundles = hermes_api.bundles_dir(home)
+    work = Path(workspace.path(home))
+    return (
+        tuple(_stat(p) for p in (home, home / "config.yaml", home / ".env", home / "gateway.json", home / "cron",
+                                 home / "cron" / "jobs.json", home / "hooks", bundles, home / "plugins",
+                                 home / "skills", work.parent, work, work / "HEAD", base / "config.yaml",
+                                 data / manage.STORE_NAME, data / ledger.FILENAME, base / "gateway_state.json")),
+        str(bundles), _entries(home / "plugins", "plugin.yaml"), _entries(home / "skills"),
+    )
 
 
 def member_profile_ok(name: str, root: Any) -> bool:
     """A member profile (the policy names it, or the running gateway still routes members there until it
-    restarts: ``manage.serves_members``) whose check passes now, with the operator's ``member_profile_keys``
-    (cached for a few seconds)."""
+    restarts: ``manage.serves_members``) whose check passes now, with the operator's ``member_profile_keys``.
+    The result is reused while :func:`check_inputs` is unchanged, for at most :data:`CHECK_TTL` seconds: a change of
+    the profile is seen by the next message."""
     now = time.monotonic()
+    inputs = check_inputs(name, root)
     cached = _CHECKS.get(name)
-    if cached is not None and now - cached[0] < CHECK_TTL:
-        return cached[1]
+    if cached is not None and now - cached[0] < CHECK_TTL and cached[1] == inputs:
+        return cached[2]
     ok = manage.serves_members(name, root) and manage.check_member_profile(name, root).ok
     if not ok:
         logger.warning("ctx_discord_policy: member profile %r fails its check or is not named by the policy",
                        name)
-    _CHECKS[name] = (now, ok)
+    _CHECKS[name] = (now, inputs, ok)
     return ok
 
 
@@ -350,8 +406,43 @@ def _is_operator(root: Any, user_id: Any) -> bool:
 
 # ── hooks ────────────────────────────────────────────────────────────────────────────────────────────
 
+def dispatch_decision(instance: Instance, event: Any, source: Any) -> tuple[Optional[dict], bool]:
+    """What ``pre_gateway_dispatch`` answers for a Discord message of ``source``, and whether the sender gets the
+    short reply: everything that reads files (the policy store, the ledger, the configuration, the member-profile
+    check, Hermes' parser and skill lists), so it runs off the gateway's loop. Raises on a failure (the caller drops
+    the message)."""
+    if not managing(instance.root):
+        return None, False
+    if _is_operator(instance.root, getattr(source, "user_id", None)):
+        return None, False
+    guild_id = str(getattr(source, "scope_id", None) or getattr(source, "guild_id", None) or "")
+    state = manage.server_state(guild_id, instance.root) if guild_id else None
+    if state is not None and state != "active":
+        # Members of a server the policy does not let in are dropped even while Hermes' configuration still admits
+        # them (a pause or deactivation whose write failed, or not yet applied).
+        return {"action": "skip",
+                "reason": f"ctx_discord_policy: a non-operator's Discord message in a server that is {state} "
+                          "in the policy"}, False
+    profile = str(getattr(source, "profile", None) or "default")
+    if profile != "default" and member_profile_ok(profile, instance.root):
+        from .. import hermes_api
+
+        why = host_content(event, hermes_api.profile_home(profile, instance.root))
+        if why is None:
+            return None, False
+        logger.info("ctx_discord_policy: a non-operator's Discord message with %s was dropped", why)
+        return {"action": "skip", "reason": f"ctx_discord_policy: a non-operator's Discord message with {why}"}, True
+    return {"action": "skip",
+            "reason": f"ctx_discord_policy: a non-operator's Discord message routed to profile {profile!r}, "
+                      "which is not a member profile that passes its check"}, False
+
+
 def make_pre_gateway_dispatch(instance: Instance):
-    def on_pre_gateway_dispatch(event: Any = None, gateway: Any = None, **_: Any) -> Optional[dict]:
+    """An ``async def`` callback: Hermes awaits it on the gateway's loop (``ainvoke_hook``) without a time limit,
+    and its decision (:func:`dispatch_decision`, which reads files and runs the member-profile check) runs in a
+    worker thread, so the loop and every other platform of the gateway go on meanwhile; the short reply is scheduled
+    on the loop. Any failure drops the message."""
+    async def on_pre_gateway_dispatch(event: Any = None, gateway: Any = None, **_: Any) -> Optional[dict]:
         try:
             source = getattr(event, "source", None)
             if source is None or getattr(event, "internal", False):
@@ -359,31 +450,10 @@ def make_pre_gateway_dispatch(instance: Instance):
             platform = getattr(getattr(source, "platform", None), "value", getattr(source, "platform", None))
             if str(platform or "").strip().lower() != "discord":
                 return None
-            if not managing(instance.root):
-                return None
-            if _is_operator(instance.root, getattr(source, "user_id", None)):
-                return None
-            guild_id = str(getattr(source, "scope_id", None) or getattr(source, "guild_id", None) or "")
-            state = manage.server_state(guild_id, instance.root) if guild_id else None
-            if state is not None and state != "active":
-                # Members of a server the policy does not let in are dropped even while Hermes' configuration
-                # still admits them (a pause or deactivation whose write failed, or not yet applied).
-                return {"action": "skip",
-                        "reason": f"ctx_discord_policy: a non-operator's Discord message in a server that is {state} "
-                                  "in the policy"}
-            profile = str(getattr(source, "profile", None) or "default")
-            if profile != "default" and member_profile_ok(profile, instance.root):
-                from .. import hermes_api
-
-                why = host_content(event, hermes_api.profile_home(profile, instance.root))
-                if why is None:
-                    return None
-                logger.info("ctx_discord_policy: a non-operator's Discord message with %s was dropped", why)
+            result, reply = await asyncio.to_thread(dispatch_decision, instance, event, source)
+            if reply:
                 _decline(gateway, event, source)
-                return {"action": "skip", "reason": f"ctx_discord_policy: a non-operator's Discord message with {why}"}
-            return {"action": "skip",
-                    "reason": f"ctx_discord_policy: a non-operator's Discord message routed to profile {profile!r}, "
-                              "which is not a member profile that passes its check"}
+            return result
         except Exception:
             logger.exception("ctx_discord_policy: pre_gateway_dispatch failed; the message is dropped")
             return {"action": "skip", "reason": "ctx_discord_policy: the policy check failed"}

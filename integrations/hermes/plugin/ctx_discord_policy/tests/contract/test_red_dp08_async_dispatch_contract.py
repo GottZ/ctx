@@ -15,7 +15,6 @@ import pytest
 from contract.test_with_plugin import _store_activate, loaded  # noqa: F401  (fixture)
 from contract.test_without_plugin import event_for, message
 
-pytestmark = pytest.mark.red("DP-08")
 SLOW = 0.5
 
 

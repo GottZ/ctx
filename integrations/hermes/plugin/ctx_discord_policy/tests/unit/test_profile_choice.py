@@ -11,6 +11,7 @@ them to, whichever way the choice was made (``manage.serves_members``). Hermes i
 from __future__ import annotations
 
 import argparse
+import asyncio
 
 import pytest
 from fakes.managed_world import World, member_profile_config
@@ -187,7 +188,7 @@ def _dispatch(world, text):
         platform=SimpleNamespace(value="discord"), user_id="100000000000000009", profile="members",
         scope_id=GUILD, guild_id=GUILD))
     hooks._CHECKS.clear()
-    return gate(event=event)
+    return asyncio.run(gate(event=event))
 
 
 def _member_turn(world, monkeypatch, text):
@@ -252,7 +253,7 @@ def test_a_paused_server_is_not_let_back_in_through_its_former_profile(world):
         platform=SimpleNamespace(value="discord"), user_id="100000000000000009", profile="members",
         scope_id=GUILD, guild_id=GUILD))
     hooks._CHECKS.clear()
-    assert gate(event=event)["action"] == "skip"
+    assert asyncio.run(gate(event=event))["action"] == "skip"
 
 
 class _Stopped(BaseException):

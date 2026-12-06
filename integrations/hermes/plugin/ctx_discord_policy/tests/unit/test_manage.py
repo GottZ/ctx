@@ -14,6 +14,7 @@ makes writing a profile's ``config.yaml`` fail; ``restart`` starts a new gateway
 from __future__ import annotations
 
 import ast
+import asyncio
 from pathlib import Path
 
 import pytest
@@ -211,8 +212,9 @@ def _gate(world):
     from dsp.policy import hooks
 
     hooks._CHECKS.clear()
-    return hooks.make_pre_gateway_dispatch(Instance(plugin_id="ctx_discord_policy", profile="default",
+    gate = hooks.make_pre_gateway_dispatch(Instance(plugin_id="ctx_discord_policy", profile="default",
                                                     home=world.root, root=world.root))
+    return lambda **kwargs: asyncio.run(gate(**kwargs))       # awaited, as the gateway does
 
 
 def _member_event():
