@@ -5,7 +5,9 @@ Aligned with the Go server of axis 02 (branch ``feat/access-binding-server``, ``
 ``go/internal/handler/`` each rule follows is named next to it (``go:<file>:<line>``). What the fake does
 not model: OAuth bearer keys and the key's reduction to hex characters (keys here are any string), the
 quota and busy answers of ``/api/query``, ``fields`` and the content window of ``get``, the actions the
-plugin does not send (answered ``400 Unknown action``), unknown and escaped paths.
+plugin does not send (answered ``400 Unknown action``), unknown and escaped paths. Of the audit trail it
+keeps the ``api_key`` rows with the request id (``X-Request-ID`` as ctx keeps it) and serves them on
+``GET /api/audit``.
 
 Keys carry tenant (slug), home, ``allowed_scopes``, tenant grants, ``write_scopes``,
 ``scope_narrowing``, label, role, admin and ``confirm_writes``. Narrowing headers follow C-1
@@ -31,6 +33,7 @@ import re
 import secrets
 import threading
 import time
+import urllib.parse
 import uuid
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
@@ -66,6 +69,10 @@ KEYSET_KEY_FIELDS = frozenset(
     {"label", "home_scope", "allowed_scopes", "write_scopes", "scope_narrowing", "replace_label"}
 )
 NOW = "2026-12-06T00:00:00Z"
+# The X-Request-ID ctx keeps from a client (go:middleware.go:186-212 isValidRequestID); any other is
+# replaced by a random one. The id of a request is in the audit rows of what it wrote (migration 160).
+REQUEST_ID = re.compile(r"^[0-9a-fA-F-]{1,64}$")
+AUDIT_MAX_LIMIT = 200  # audit.max_limit's default (go:handler/audit.go)
 
 
 def _uuid_of(*parts: str) -> str:
@@ -89,6 +96,7 @@ class FakeKey:
     confirm_writes: bool = False
     active: bool = True
     created_at: str = NOW  # keyset-provision stamps the time it made the key
+    request_id: str = ""  # the X-Request-ID of the request that made it (a random one when none is given)
 
     @property
     def id(self) -> str:
@@ -155,6 +163,8 @@ class FakeCtx:
         self.rate_limit_write = 100  # ctx's default (query.rate_limit_write)
         self.max_keys: int | None = 50  # a tenant's active keys (None: no limit)
         self.max_scopes: int | None = 1000  # a tenant's scopes (None: no limit)
+        self.keeps_request_ids = True  # False: a proxy in front sets its own X-Request-ID on every request
+        self.audit: list[dict[str, Any]] = []  # the api_key rows of context_settings_audit, oldest first
         self._server: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
 
@@ -162,8 +172,24 @@ class FakeCtx:
 
     def add_key(self, **kwargs: Any) -> FakeKey:
         key = FakeKey(**kwargs)
+        key.request_id = key.request_id or secrets.token_hex(8)
         self.keys[key.secret] = key
+        self._audit_row(key, "create", key.request_id)
         return key
+
+    def _audit_row(self, key: FakeKey, action: str, request_id: str) -> None:
+        """The row the api_key trigger writes (migration 160 audit_api_keys_write): the key id, its home
+        scope, the action, and in metadata the channel, the request id and the key's tenant."""
+        self.audit.append(
+            {
+                "id": str(uuid.uuid4()),
+                "entity_key": key.id,
+                "scope": key.home,
+                "action": action,
+                "metadata": {"via": "api", "request_id": request_id, "tenant_id": key.tenant},
+                "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            }
+        )
 
     def add_scope(self, scope: str) -> str:
         """A scope the tenant has (``<slug>:<name>``) without a key or a block in it."""
@@ -251,7 +277,7 @@ class FakeCtx:
     # -- request handling --------------------------------------------------------------------
 
     def _handle(self, h: BaseHTTPRequestHandler, method: str) -> None:
-        path = h.path.split("?", 1)[0]
+        path, _mark, query = h.path.partition("?")
         length = int(h.headers.get("Content-Length") or 0)
         raw = h.rfile.read(length) if length else b""
         try:
@@ -260,12 +286,18 @@ class FakeCtx:
             body = {}
         if not isinstance(body, dict):
             body = {}
+        if method == "GET" and query:  # a GET's parameters, seen as its body
+            body = dict(urllib.parse.parse_qsl(query))
         action = _action(body) if path == "/api/manage" else ""
         secret = h.headers.get("X-Context-Key") or ""
         read_values = h.headers.get_all(HEADER_READ) or []
         write_values = h.headers.get_all(HEADER_WRITE) or []
         route = f"manage:{action}" if action else path
-        status, payload, echo = self._answer(method, path, action, body, secret, read_values, write_values)
+        asked = h.headers.get("X-Request-ID") or ""
+        request_id = asked if REQUEST_ID.match(asked) and self.keeps_request_ids else secrets.token_hex(8)
+        status, payload, echo = self._answer(
+            method, path, action, body, secret, read_values, write_values, request_id=request_id
+        )
         with self.lock:
             self.seen.append(
                 Seen(
@@ -287,6 +319,7 @@ class FakeCtx:
             h.send_response(status)
             h.send_header("Content-Type", "application/json")
             h.send_header("Content-Length", str(len(data)))
+            h.send_header("X-Request-ID", request_id)
             if status == 401:  # go:middleware.go:504-512
                 h.send_header("WWW-Authenticate", 'Bearer scope="mcp"')
             if echo is not None and not self.echo_missing:
@@ -305,7 +338,10 @@ class FakeCtx:
         secret: str,
         read_values: list[str],
         write_values: list[str],
+        *,
+        request_id: str = "",
     ) -> tuple[int, dict[str, Any], str | None]:
+        request_id = request_id or secrets.token_hex(8)
         key = self.keys.get(secret)
         if key is None or not key.active:
             # go:middleware.go:683-697, :504-512: no success, no code, before the narrowing (no echo)
@@ -340,7 +376,10 @@ class FakeCtx:
                 return 403, _err("this route is not available to a narrowed request", "scope_narrowing_route"), echo
             if action not in MANAGE_ACTIONS:  # go:manage_table.go:452-459
                 return 400, {"success": False, "error": "Unknown action"}, echo
-            return self._manage(key, action, body, read_set, echo)
+            return self._manage(key, action, body, read_set, echo, request_id)
+        if (method, path) == ("GET", "/api/audit"):
+            status, payload = self._audit(key, body)
+            return status, payload, echo
         return 200, {"success": True}, echo
 
     def _narrow(
@@ -464,7 +503,13 @@ class FakeCtx:
         return 200, {"success": True, "block": _shown(self.blocks[block_id])}, echo
 
     def _manage(
-        self, key: FakeKey, action: str, body: Mapping[str, Any], read_set: list[str], echo: str | None
+        self,
+        key: FakeKey,
+        action: str,
+        body: Mapping[str, Any],
+        read_set: list[str],
+        echo: str | None,
+        request_id: str = "",
     ) -> tuple[int, dict[str, Any], str | None]:
         if action == "type-list":
             return 200, {"success": True, "types": [{"name": name} for name in TYPE_NAMES]}, echo
@@ -477,12 +522,39 @@ class FakeCtx:
         if action == "api-key-list":
             return 200, self._api_key_list(key, body), echo
         if action == "api-key-update":
-            status, payload = self._api_key_update(key, body)
+            status, payload = self._api_key_update(key, body, request_id)
             return status, payload, echo
-        status, payload = self._keyset_provision(key, body)
+        status, payload = self._keyset_provision(key, body, request_id)
         return status, payload, echo
 
-    def _api_key_update(self, caller: FakeKey, body: Mapping[str, Any]) -> tuple[int, dict[str, Any]]:
+    def _audit(self, caller: FakeKey, query: Mapping[str, str]) -> tuple[int, dict[str, Any]]:
+        """``GET /api/audit`` (go:handler/audit.go HandleAudit, behind RequireAdminOrTenantAdmin) for
+        ``entity=api_key``: a ctx server admin reads every row, a tenant-admin the rows of its own tenant
+        (another tenant's id reads as no rows), newest first, at most ``limit``. The actor fields are not
+        modelled (the redaction drops ``actor_*``; ``request_id`` passes)."""
+        if not (caller.admin or caller.role in ("owner", "admin")):
+            return 403, {"success": False, "error": "admin key required"}
+        entity = query.get("entity") or ""
+        if not entity:
+            return _plain(400, "entity is required")
+        if entity != "api_key":  # the plugin reads key rows only
+            return 200, {"success": True, "entity": entity, "rows": []}
+        limit = query.get("limit") or str(AUDIT_MAX_LIMIT)
+        if not limit.isdigit() or int(limit) < 1:
+            return _plain(400, "limit must be a positive integer")
+        wanted = query.get("id") or ""
+        with self.lock:
+            rows = [
+                dict(row)
+                for row in reversed(self.audit)
+                if (not wanted or row["entity_key"] == wanted)
+                and (caller.admin or row["metadata"].get("tenant_id") == caller.tenant)
+            ]
+        return 200, {"success": True, "entity": entity, "rows": rows[: min(int(limit), AUDIT_MAX_LIMIT)]}
+
+    def _api_key_update(
+        self, caller: FakeKey, body: Mapping[str, Any], request_id: str = ""
+    ) -> tuple[int, dict[str, Any]]:
         """``api-key-update`` with ``active`` only, the one field the plugin sends
         (go:context_manage.go handleApiKeyUpdate, store.UpdateApiKey): ``id`` required (400), something
         to change (400); the caller's tenant (a ctx server admin: any) — another tenant's key, no key or
@@ -506,6 +578,8 @@ class FakeCtx:
                 return _plain(403, "server-admin key may only be managed by a server-admin")
             if target.role == "owner" and not (caller.admin or caller.role == "owner"):
                 return _plain(403, "owner key may only be managed by an owner or server-admin")
+            if target.active != active:  # the trigger writes a row only for a change (revoke, reactivate)
+                self._audit_row(target, "reactivate" if active else "revoke", request_id)
             target.active = active
         shown = {
             "id": target.id,
@@ -606,7 +680,9 @@ class FakeCtx:
 
     # -- keyset-provision (C-3: go:keyset_provision.go, store/keyset.go) ---------------------------
 
-    def _keyset_provision(self, admin: FakeKey, body: Mapping[str, Any]) -> tuple[int, dict[str, Any]]:
+    def _keyset_provision(
+        self, admin: FakeKey, body: Mapping[str, Any], request_id: str = ""
+    ) -> tuple[int, dict[str, Any]]:
         """Checks in ctx's order, then one transaction (nothing is written unless all pass): the names
         and forms (400), the tenant's scopes (403) and their quota (429), the keys a ``replace_label``
         deactivates (409), the key quota (429), ``write_scopes`` within allowed or home (400). Every
@@ -715,6 +791,7 @@ class FakeCtx:
         self.scopes.update(wanted)
         for key in replaced:
             key.active = False
+            self._audit_row(key, "revoke", request_id)
         out = []
         for spec in made:
             secret = secrets.token_hex(32)  # 32 random bytes as hex, no prefix (go:store/api_keys.go:159-165)
@@ -727,6 +804,7 @@ class FakeCtx:
                 scope_narrowing=spec["scope_narrowing"],
                 label=spec["label"],
                 created_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),  # the database's now()
+                request_id=request_id,  # the transaction's stamp (go:store/keyset.go stampAudit)
             )
             out.append(
                 {

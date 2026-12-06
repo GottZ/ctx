@@ -6,10 +6,11 @@ without ``replace_label`` whose label an active key of the tenant carries (409 w
 tenant lock, nothing made; a deactivated key does not count — go:internal/store/keyset.go
 ``keysetLabelsTakenTx``), so of two machines that provision one label at once, one gets the key and the
 other the refusal. A run that stopped between ctx and its ``.env`` line is repeated without a switch:
-the profile home noted that it sent the set (and the key's id once ctx answered), and the repeat
-deactivates by id the key the note explains — the noted id, or without one a member key of the label in
-the group's scope made around the noted time — then sends without ``replace_label``; any other key of
-the label is another machine's and refused without ``--replace``.
+the profile home noted that it sent the set, with the X-Request-ID it sent it with (and the key's id
+once ctx answered), and the repeat deactivates by id the key the note explains — the noted id, or
+without one the key whose create row in ctx's audit trail carries the noted request id — then sends
+without ``replace_label``; any other key of the label is another machine's and refused without
+``--replace``.
 
 In one profile home, runs take turns under a lock that fails closed, held from the key check through
 the requests that change ctx to the ``.env`` line: a second run sees what the first committed, and the
@@ -297,7 +298,7 @@ def _lose_the_answer(monkeypatch):
     return real
 
 
-def test_a_run_whose_answer_was_lost_is_repeated_and_retires_the_key_made_at_its_time(ctx, tmp_path, monkeypatch):
+def test_a_run_whose_answer_was_lost_is_repeated_and_retires_the_key_its_request_made(ctx, tmp_path, monkeypatch):
     home = _home(tmp_path)
     real = _lose_the_answer(monkeypatch)
     assert _provision(home, "members") == 1
@@ -311,7 +312,7 @@ def test_a_run_whose_answer_was_lost_is_repeated_and_retires_the_key_made_at_its
 
 def test_a_note_without_a_key_id_retires_no_key_made_long_after_it(ctx, tmp_path, monkeypatch, capsys):
     """A run lost ctx's answer a day ago and was never repeated; its key was revoked by hand since, and
-    another machine has just provisioned the label. The note's time does not fit that key."""
+    another machine has just provisioned the label. That key's create row carries another request id."""
     host_a, host_b = _home(tmp_path / "host-a"), _home(tmp_path / "host-b")
     real = _lose_the_answer(monkeypatch)
     yesterday = (datetime.now(timezone.utc) - timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ")

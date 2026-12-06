@@ -1186,20 +1186,17 @@ def _stopped_by_a_lost_answer(world, monkeypatch, host, name: str) -> tuple[Path
     assert rc == 1 and "no clear answer from ctx" in out, out
     assert dropped and dropped[0][0] == 200, f"ctx committed the set: {dropped}"
     note = _pending(home).get(label) or {}
-    assert set(note) == {"sent", "group"}, f"a run whose answer was lost notes only the time and group: {note}"
+    assert set(note) == {"sent", "group", "request"}, f"a run whose answer was lost notes no key id: {note}"
     [orphan] = _label_keys(world, label)
     return home, label, orphan
 
 
-def test_a_run_that_lost_its_answer_is_repeated_by_its_note_and_ctxs_created_at(world, provisioning, monkeypatch):
+def test_a_run_that_lost_its_answer_is_repeated_by_its_note_and_ctx_s_audit_trail(world, provisioning, monkeypatch):
     home, label, orphan = _stopped_by_a_lost_answer(world, monkeypatch, provisioning, "lost")
     note = _pending(home)[label]
-    made, sent = cli._instant(orphan.get("created_at")), cli._instant(note["sent"])
-    _note(
-        "created_at_against_the_note",
-        {"created_at": orphan.get("created_at"), "note_sent": note["sent"], "seconds": (made - sent).total_seconds()},
-    )
-    assert made is not None and sent is not None, "the plugin parses ctx's created_at"
+    made_by = cli._made_by_request(URL, world["owner"], orphan["id"])
+    _note("request_id_against_the_note", {"audit_request_id": made_by, "note_request": note["request"]})
+    assert made_by == note["request"], "ctx keeps the set's X-Request-ID in the key's create row"
     with proxy() as fwd:
         _provision_via(provisioning, monkeypatch, fwd.url)
         rc, out = _provision(home, SERVER_A, "lost", "lost")
@@ -1219,12 +1216,10 @@ def test_a_run_that_lost_its_answer_is_repeated_by_its_note_and_ctxs_created_at(
     assert nar.evaluate(narrowed, plain, expect).ok
 
 
-def test_a_note_older_than_the_slack_explains_no_key_and_it_is_replaced_by_hand(world, provisioning, monkeypatch):
+def test_a_note_whose_request_made_no_key_explains_none_and_it_is_replaced_by_hand(world, provisioning, monkeypatch):
     home, label, orphan = _stopped_by_a_lost_answer(world, monkeypatch, provisioning, "stale")
     pending = _pending(home)
-    sent = cli._instant(pending[label]["sent"])
-    older = sent.timestamp() - (cli.STOPPED_RUN_SLACK_S + 60)
-    pending[label]["sent"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(older))
+    pending[label]["request"] = "0" * 32  # another request than the one that made the key
     (home / "ctx_state" / cli.PENDING_FILE).write_text(json.dumps(pending), encoding="utf-8")
     with proxy() as fwd:
         _provision_via(provisioning, monkeypatch, fwd.url)

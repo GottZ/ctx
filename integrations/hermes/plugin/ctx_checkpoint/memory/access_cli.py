@@ -27,18 +27,20 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import contextvars
 import hashlib
 import http.client
 import io
 import json
 import os
 import re
+import secrets
 import stat
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections.abc import Iterator, Mapping, Sequence
-from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -84,11 +86,21 @@ PROVISION_LOCK_FILE = "access-provision.lock"
 PROVISION_LOCK_WAIT_S = 5.0
 PROVISION_LOCK_POLL_S = 0.05
 # The labels this profile home sent a keyset-provision for and wrote no .env line for yet (in ctx_state/,
-# a JSON object label -> {"sent": time, "group": the group's name, "id": the key's id once ctx answered};
-# no .json name, so the state pruning keeps it). Only the key such a note of the same group explains is
-# retired without --replace: the noted id, or without one a key ctx made within STOPPED_RUN_SLACK_S of the
-# noted time; every other key of the label is another machine's.
+# a JSON object label -> {"sent": time, "group": the group's name, "request": the set's X-Request-ID, "id":
+# the key's id once ctx answered}; no .json name, so the state pruning keeps it). Only the key such a note
+# of the same group explains is retired without --replace: the noted id, or without one the key whose
+# create row in ctx's audit trail carries the noted request id; every other key of the label is another
+# machine's, or one made by hand.
 PENDING_FILE = "access-provision.pending"
+# The X-Request-ID a run sends its keyset-provision with, chosen and noted before it is sent: 32 random hex
+# digits (ctx keeps a client's id of 1 to 64 hex digits and "-", go:handler/middleware.go isValidRequestID).
+# ctx stamps the request id on the transaction of the set, and the audit row of every key the set makes
+# carries it (docs/security.md "Who and how": metadata.request_id; a tenant-admin reads its tenant's rows
+# with GET /api/audit). A proxy that sets its own id leaves no such proof: the repeat then names the key
+# with the way by hand instead of retiring it.
+REQUEST_ID = re.compile(r"^[0-9a-f]{32}$")
+_REQUEST_ID_BYTES = 16
+_SET_REQUEST_ID: contextvars.ContextVar[str] = contextvars.ContextVar("ctx_checkpoint_set_request_id", default="")
 # The keys this profile home made (in ctx_state/, a JSON object key id -> {"label", "platform", "server",
 # "group", "variable", "digest"}, the digest of the key as narrowing.key_digest gives it, never the key; no
 # .json name, so the state pruning keeps it), written when ctx answers the set. What ctx stores of a key
@@ -97,11 +109,6 @@ PENDING_FILE = "access-provision.pending"
 # that group's own stopped run); a run that wrote its .env line keeps only its key's record of the label.
 KEYS_FILE = "access-provision.keys"
 _KEY_RECORD = ("label", "platform", "server", "group", "variable", "digest")
-# How far ctx's created_at of a stopped run's key may lie from the time the run noted before it sent:
-# the request's own bound (REQUEST_TIMEOUT_S per step) and the difference of this computer's clock and
-# ctx's. A key outside it is not taken for the stopped run's; a clock further off makes the repeat ask
-# for --replace instead (it never retires a key it cannot place).
-STOPPED_RUN_SLACK_S = 300.0
 _STANDARD_KEYS = ("CTX_KEY", "CTX_API_KEY")
 _BASE36 = "0123456789abcdefghijklmnopqrstuvwxyz"
 _REVOKE = (
@@ -757,21 +764,24 @@ def _state_records(home: str, name: str, fields: Sequence[str]) -> dict[str, dic
 
 
 def _stopped_runs(home: str) -> dict[str, dict[str, str]]:
-    """The notes of :data:`PENDING_FILE` by label, ``{"sent": time, "group": name[, "id": key id]}``."""
-    return _state_records(home, PENDING_FILE, ("sent", "group", "id"))
+    """The notes of :data:`PENDING_FILE` by label, ``{"sent": time, "group": name, "request": the set's
+    X-Request-ID[, "id": key id]}``."""
+    return _state_records(home, PENDING_FILE, ("sent", "group", "request", "id"))
 
 
-def _record_run(home: str, label: str, *, sent: bool, group: str = "", key_id: str = "") -> None:
-    """Note in :data:`PENDING_FILE` that this home sends a set for *label* of *group* (``sent``; with
-    *key_id*: the id ctx answered for it, the note's time and group kept) or that the run is over (its
-    ``.env`` line is written, or ctx refused the set). Raises ``OSError`` on a failed write."""
+def _record_run(home: str, label: str, *, sent: bool, group: str = "", request: str = "", key_id: str = "") -> None:
+    """Note in :data:`PENDING_FILE` that this home sends a set for *label* of *group* with the
+    X-Request-ID *request* (``sent``; with *key_id*: the id ctx answered for it, the rest of the note kept)
+    or that the run is over (its ``.env`` line is written, or ctx refused the set). Raises ``OSError`` on a
+    failed write."""
     runs = _stopped_runs(home)
     note = runs.pop(label, {})
     if sent and key_id:
         runs[label] = {"sent": note.get("sent") or _status._now_text(), "group": note.get("group") or group}
+        runs[label].update({"request": note["request"]} if note.get("request") else {})
         runs[label]["id"] = key_id
     elif sent:
-        runs[label] = {"sent": _status._now_text(), "group": group}
+        runs[label] = {"sent": _status._now_text(), "group": group, "request": request}
     _status._write_json_file(Path(home) / FACT_STATE_DIR / PENDING_FILE, runs)
 
 
@@ -796,24 +806,51 @@ def _of_group(entry: Mapping[str, str] | None, group: tuple[str, str, str]) -> b
     return entry is not None and (entry.get("platform"), entry.get("server"), entry.get("group")) == group
 
 
-def _instant(text: Any) -> datetime | None:
-    """A time as ctx (``created_at``, RFC 3339) and :data:`PENDING_FILE` write it; ``None`` if it is none."""
-    if not isinstance(text, str):
-        return None
+@contextlib.contextmanager
+def _sent_as(request_id: str) -> Iterator[None]:
+    """The requests :func:`_manage_once` sends within carry ``X-Request-ID: request_id``."""
+    token = _SET_REQUEST_ID.set(request_id)
     try:
-        value = datetime.fromisoformat(text.replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    return value if value.tzinfo is not None else None
+        yield
+    finally:
+        _SET_REQUEST_ID.reset(token)
 
 
-def _left_by(key: Mapping[str, Any], note: Mapping[str, str]) -> bool:
+def _left_by(url: str, admin_key: str, key: Mapping[str, Any], note: Mapping[str, str]) -> bool:
     """Whether *key* is the one the stopped run of *note* made: the id ctx answered it, or — when the
-    answer never came — a creation time within :data:`STOPPED_RUN_SLACK_S` of the note's."""
+    answer never came — the key whose create row in ctx's audit trail carries the X-Request-ID the run
+    sent its set with (:data:`REQUEST_ID`). A key made by any other request (another machine's run, a key
+    made by hand) is not, however close its time; a note without either proves no key. ``CtxApiError``
+    when the audit trail does not answer."""
+    key_id = str(key.get("id") or "")
     if note.get("id"):
-        return str(key.get("id") or "") == note["id"]
-    sent, made = _instant(note.get("sent")), _instant(key.get("created_at"))
-    return sent is not None and made is not None and abs((made - sent).total_seconds()) <= STOPPED_RUN_SLACK_S
+        return key_id == note["id"]
+    request = note.get("request") or ""
+    if not key_id or not REQUEST_ID.match(request):
+        return False
+    return _made_by_request(url, admin_key, key_id) == request
+
+
+def _made_by_request(url: str, admin_key: str, key_id: str) -> str:
+    """The request id in the audit row of *key_id*'s creation (``GET /api/audit?entity=api_key&id=…``;
+    a tenant-admin reads the rows of its own tenant), ``""`` when there is none. ``CtxApiError`` when ctx
+    answers no rows."""
+    query = urllib.parse.urlencode({"entity": "api_key", "id": key_id})
+    try:
+        trail = _client.CtxClient(url, admin_key, timeout=REQUEST_TIMEOUT_S)._request("GET", f"/api/audit?{query}")
+    except _client.CtxApiError as exc:
+        raise _client.CtxApiError(f"the audit trail of the key {key_id} did not answer ({exc})") from None
+    rows = trail.get("rows") if trail.get("success") is True else None
+    if not isinstance(rows, list):
+        raise _client.CtxApiError(
+            f"the audit trail of the key {key_id} answered no rows ({str(trail.get('error') or '')[:120]})"
+        )
+    for row in rows:
+        if isinstance(row, Mapping) and row.get("entity_key") == key_id and row.get("action") == "create":
+            meta = row.get("metadata")
+            made_by = meta.get("request_id") if isinstance(meta, Mapping) else None
+            return made_by if isinstance(made_by, str) else ""
+    return ""
 
 
 class _LabelsTaken(_client.CtxApiError):
@@ -845,15 +882,16 @@ def _conflict(exc: urllib.error.HTTPError, client: _client.CtxClient) -> _client
 
 def _manage_once(url: str, key: str, payload: Mapping[str, Any]) -> dict[str, Any]:
     """One ``POST /api/manage`` with *key*, without the client's 429 retry (a refused set wrote nothing;
-    asking again changes nothing). Errors are ``CtxApiError`` with the key redacted."""
+    asking again changes nothing); within :func:`_sent_as`, with its ``X-Request-ID``. Errors are
+    ``CtxApiError`` with the key redacted."""
     client = _client.CtxClient(url, key, timeout=REQUEST_TIMEOUT_S)
     if client._url_refused:
         raise _client.CtxApiError(_client.BASE_URL_REFUSED)
+    headers = {"X-Context-Key": key, "Content-Type": "application/json", "Accept": "application/json"}
+    if _SET_REQUEST_ID.get():
+        headers["X-Request-ID"] = _SET_REQUEST_ID.get()
     request = urllib.request.Request(  # noqa: S310 — http(s) only (CtxClient checked the URL)
-        f"{client.base_url}/api/manage",
-        data=json.dumps(payload).encode("utf-8"),
-        headers={"X-Context-Key": key, "Content-Type": "application/json", "Accept": "application/json"},
-        method="POST",
+        f"{client.base_url}/api/manage", data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST"
     )
     failure: _client.CtxApiError | None = None
     try:
@@ -1052,9 +1090,9 @@ def _provision_locked(
     except ValueError:  # a URL CtxClient does not take (no http(s), no host)
         print(f"  ✗ {_status.display_url(url) or url!r} is no http(s) URL of a ctx server; nothing was sent")
         return 1
-    except _client.CtxApiError as exc:
+    except _client.CtxApiError as exc:  # the list of keys, or the audit row that ties a key to a stopped run
         cause = _status.redact_error(exc, (admin_key,))
-        print(f"  ✗ ctx did not list the tenant's keys ({cause}); nothing was created")
+        print(f"  ✗ ctx did not answer the key check ({cause}); nothing was created")
         return 1
     if conflict:
         print(f"  ✗ {conflict}. Nothing was created")
@@ -1082,8 +1120,9 @@ def _provision_locked(
             )
             return 1
         print(f"  key {key_id} of a run that stopped before its .env line: deactivated")
+    request_id = secrets.token_hex(_REQUEST_ID_BYTES)  # the set's X-Request-ID: in its keys' audit rows
     try:  # before the set is sent (a failed retire above keeps the earlier note): the repeat finds this run
-        _record_run(home, label, sent=True, group=group)
+        _record_run(home, label, sent=True, group=group, request=request_id)
     except OSError as exc:
         record = Path(home) / FACT_STATE_DIR / PENDING_FILE
         print(f"  ✗ {record} cannot be written ({type(exc).__name__}); no key set was sent")
@@ -1105,7 +1144,8 @@ def _provision_locked(
         },
     }
     try:
-        answer = _manage_once(url, admin_key, request)
+        with _sent_as(request_id):
+            answer = _manage_once(url, admin_key, request)
     except ValueError:  # a URL CtxClient does not take (no http(s), no host)
         print(f"  ✗ {_status.display_url(url) or url!r} is no http(s) URL of a ctx server; nothing was sent")
         return 1
@@ -1326,7 +1366,10 @@ def _key_conflict(
                 variable,
             ), []
         for key in held:
-            if not (_of_group(made.get(str(key.get("id") or "")), group) or (ours and _left_by(key, stopped))):
+            if not (
+                _of_group(made.get(str(key.get("id") or "")), group)
+                or (ours and _left_by(url, admin_key, key, stopped))
+            ):
                 return _by_hand(
                     f"ctx has an active key {label} ({key.get('id')}) that this profile has no record of making for "
                     f"group {group[2]} of {group[0]}:{group[1]}, and no run of this profile left it (another machine "
@@ -1353,7 +1396,7 @@ def _key_conflict(
                 f"the key {key.get('id')} labelled {label} is a {key.get('tenant_role') or 'non-member'} key, not "
                 f"one provision made; revoke it with api-key-delete"
             ), []
-    foreign = [key for key in held if not (ours and _left_by(key, stopped))]
+    foreign = [key for key in held if not (ours and _left_by(url, admin_key, key, stopped))]
     if foreign and _of_group(made.get(str(foreign[0].get("id") or "")), group):
         return (
             f"ctx has an active key {label} of this group ({foreign[0].get('id')}) that this profile made and its "
