@@ -316,8 +316,9 @@ non-empty `query` is an error: the full-text path answers its top matches and ha
 next page.
 
 **Content (`include_content`).** The rows are those of `POST /api/search` with
-`compact: false`: `content` and `metadata` (with the guard's `guard_matched_id` dropped
-when the block it names lies outside the key's read scopes, as on `get`) instead of `content_preview`
+`compact: false`: `content` and `metadata` (with the guard's verdict — `guard_matched_id`,
+`guard_similarity`, `guard_is_cross_scope` — dropped when the block it names lies outside the key's
+read scopes, as on `get`) instead of `content_preview`
 and `content_length`, through the same scope, grant and type rules, with `untrusted`
 on foreign-text rows. The rows of one answer are bounded at 64 KiB of JSON, content,
 metadata and escaping included: the page ends before the first row that would cross

@@ -1563,8 +1563,11 @@ func ResolveBlockID(ctx context.Context, pool *pgxpool.Pool, idOrPrefix string, 
 
 // guardRedactedMetadataSQL is the `metadata` select expression of the raw read
 // paths (GetBlock, non-compact SearchBlocks, the UpdateBlock RETURNING and the
-// issue projection issueScanColsRedacted): the guard's guard_matched_id is
-// dropped when the matched block does not lie in the caller's scopes —
+// issue projection issueScanColsRedacted): the guard verdict — guard_matched_id
+// and the two keys that describe the match, guard_similarity and
+// guard_is_cross_scope (guardVerdictKeys) — is dropped when the matched block
+// does not lie in the caller's scopes (guardMatchReadableSQL, the predicate the
+// write answers share through RedactGuardVerdicts) —
 // the rule GuardList applies to matched_id/matched_title, now on every path
 // that returns metadata verbatim (GHSA 2026-10-31 §2: the key named a block
 // the caller could not read, a UUIDv7 with its creation time). scopesParam is
@@ -1576,11 +1579,9 @@ func ResolveBlockID(ctx context.Context, pool *pgxpool.Pool, idOrPrefix string, 
 // matched-block lookup is a primary-key probe (one row per returned block;
 // guardMatchedIDSQL, which the guard list reads the key with as well).
 func guardRedactedMetadataSQL(scopesParam string) string {
-	return `CASE WHEN context_blocks.metadata ? 'guard_matched_id' AND NOT EXISTS (
-			SELECT 1 FROM context_blocks mb
-			WHERE mb.id = ` + guardMatchedIDSQL("context_blocks.metadata") + `
-			  AND mb.scope = ANY(` + scopesParam + `::text[]))
-		THEN context_blocks.metadata - 'guard_matched_id' ELSE context_blocks.metadata END AS metadata`
+	return `CASE WHEN context_blocks.metadata ? 'guard_matched_id' AND NOT ` +
+		guardMatchReadableSQL("context_blocks.metadata", scopesParam) + `
+		THEN context_blocks.metadata - ` + guardVerdictKeysSQL + ` ELSE context_blocks.metadata END AS metadata`
 }
 
 // GetBlock retrieves a single block by ID, filtered by allowed scopes plus the

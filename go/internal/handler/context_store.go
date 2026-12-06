@@ -261,6 +261,11 @@ func (h *StoreHandler) HandleStore(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 
+	// The answer shows the block's guard verdict as the read paths do: only
+	// when the matched block lies in the request's read scopes (an overwrite
+	// keeps the stored verdict, and the upsert RETURNING reads it raw).
+	redactWrittenGuardVerdicts(ctx, h.pool, authResult, block)
+
 	// Embedding generated async by scheduler backfill loop.
 	resp := map[string]any{
 		"success": true,
@@ -498,6 +503,17 @@ func resolveWriteScope(ar *auth.AuthResult, requested string) (scope string, exp
 		return "", false, classScopeDenied.reject("Cannot write to requested scope")
 	}
 	return requested, true, nil
+}
+
+// redactWrittenGuardVerdicts is the guard redaction of a write answer
+// (store.RedactGuardVerdicts) against the request's read scopes — under a
+// narrowing the named ones. A failure is logged; the redaction has then
+// dropped every verdict (fail-closed), and the committed write is answered.
+func redactWrittenGuardVerdicts(ctx context.Context, pool *pgxpool.Pool, ar *auth.AuthResult, blocks ...*store.Block) {
+	if err := store.RedactGuardVerdicts(ctx, pool, ar.ReadScopes, blocks...); err != nil {
+		logRequestError(ctx, "write answer: guard verdict redaction failed, verdicts dropped", "error", err,
+			"request_id", RequestIDFromContext(ctx))
+	}
 }
 
 // writeJSON writes a JSON response with the given status code.
