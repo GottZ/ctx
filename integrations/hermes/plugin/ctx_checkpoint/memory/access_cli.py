@@ -690,6 +690,12 @@ def _cmd_provision(args: argparse.Namespace, home: str) -> int:
             return 1
     else:
         url = _profile_url(home)
+    if _status.insecure_http(url):
+        print(
+            f"  ✗ {_status.display_url(url)} is http:// to a host outside this computer and the local network: "
+            "the tenant-admin key would travel unencrypted. Use https; nothing was sent"
+        )
+        return 1
     admin_key = _secret(args.admin_key_env)
     if not url or not admin_key:
         missing = "the ctx server URL (CTX_BASE_URL or rest_base_url)" if not url else args.admin_key_env

@@ -278,19 +278,6 @@ def _write_report(request: _Request, outcome: dict[str, Any]) -> None:
             _REPORTS_WAITING -= 1
 
 
-def wait_for_reports(timeout: float = 5.0) -> bool:
-    """Whether every outcome handed to the reports thread so far is recorded within *timeout* (tests)."""
-    with _LOCK:
-        reports = _REPORTS
-    if reports is None:
-        return True
-    try:
-        reports.submit(lambda: None).result(timeout)
-    except (concurrent.futures.TimeoutError, RuntimeError):
-        return False
-    return True
-
-
 def _not_delivered(request: _Request, reason: str) -> None:
     _report(request, {"state": f"not delivered: {reason}"})
 

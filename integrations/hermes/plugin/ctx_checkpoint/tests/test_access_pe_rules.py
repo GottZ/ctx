@@ -557,3 +557,11 @@ def test_reset_marker_needs_a_marker_named(tmp_path):
     assert acc.read_markers(str(tmp_path)) == acc.Markers(True, True)
     assert _run(tmp_path, "reset-marker", "--profile", "members", "--governed") == 0
     assert acc.read_markers(str(tmp_path)) == acc.Markers(True, False)
+
+
+def test_provision_sends_no_admin_key_over_plain_http_to_another_host(admin, monkeypatch, capsys):
+    _fake, home = admin
+    ah.install(monkeypatch, v8=True, secrets={"CTX_BASE_URL": "http://ctx.invalid", "CTX_ADMIN": ADMIN_KEY})
+    assert _provision(home) == 1
+    out = capsys.readouterr().out
+    assert "https" in out and "nothing was sent" in out
