@@ -442,7 +442,10 @@ def _profile_base_url(home: str) -> str:
 
 def _refused(error: CtxApiError) -> bool:
     """A failure that says this binding gets no text (a key or narrowing the server refuses, a lost
-    narrowing), as against one to try again later (network, time, 429, 5xx)."""
+    narrowing), as against one to try again later (network, time, 429, 5xx: a 5xx is the server's
+    failure whatever code it carries, ctx answers one with ``internal``)."""
+    if error.status is not None and error.status >= 500:
+        return False
     if error.code == "narrowing_lost" or error.status in (401, 403):
         return True
     return bool(error.code) and error.permanent

@@ -53,3 +53,81 @@ def test_a_restricted_proof_fails_when_the_narrowed_answer_reports_optional_narr
     assert "scope_narrowing required" in verdict.detail["E2"]
     unrestricted = _member_expect(strict=False, tenant=None, label=None, env_names=(), platform_toolsets=(), write=None)
     assert _nar.evaluate(fresh, None, unrestricted).ok, "an unrestricted proof does not ask for the field"
+
+
+# -- a 5xx with a code is a failure of the server, asked again, never a refusal (#4816373556) -------
+
+_prov = ah.plugin_module(pc._PKG, "memory.provider")
+_bb = ah.plugin_module(pc._PKG, "memory.base_blocks")
+
+
+def _ops(home, fields=None):
+    v5 = ah.v5_kwargs(scope_id="111", group="ops", group_restricted=False, fields=fields or pc.OPS_FIELDS)
+    return pc._provider(home, **v5)
+
+
+def _server_error(monkeypatch, fake, route: str, times: int) -> dict:
+    """The next ``times`` requests to ``route`` get ctx's answer to an internal failure: HTTP 500 with
+    ``{"success": false, "code": "internal"}`` (go:errcode.go ``classInternal``)."""
+    state = {"left": times}
+    real = fake._answer
+
+    def answer(method, path, action, body, secret, read_values, write_values):
+        if path == route and state["left"] > 0:
+            state["left"] -= 1
+            return 500, {"success": False, "error": "internal error", "code": "internal"}, None
+        return real(method, path, action, body, secret, read_values, write_values)
+
+    monkeypatch.setattr(fake, "_answer", answer)
+    return state
+
+
+def test_a_group_proof_that_meets_a_coded_5xx_stays_pending_and_binds_once_the_server_answers(world, monkeypatch):
+    fake, _host, home = world
+    clock = [1000.0]
+    monkeypatch.setattr(pc._PKG, "_monotonic", lambda: clock[0])
+    _nar.reset_proofs()
+    _server_error(monkeypatch, fake, "/api/whoami", 1)
+    provider = _ops(home)
+    assert provider._access_off == "", f"a server failure turned the group off: {provider._access_off}"
+    assert provider._group is not None and "group" not in provider._group.proven
+    _nar.reset_proofs()  # the failure the proof store keeps 15 s
+    clock[0] += _prov.PROOF_RETRY_S + 1
+    provider.queue_prefetch("plans?")
+    pc._settle(provider)
+    assert provider._active and "alpha knowledge" in provider.prefetch("plans?")
+
+
+def test_a_store_client_proof_that_meets_a_coded_5xx_is_asked_again(world, monkeypatch):
+    fake, _host, home = world
+    clock = [1000.0]
+    monkeypatch.setattr(pc._PKG, "_monotonic", lambda: clock[0])
+    fields = {**pc.OPS_FIELDS, "store": K}
+    provider = pc._provider(home, **ah.v5_kwargs(scope_id="111", group="ops", group_restricted=False, fields=fields))
+    assert provider._active
+    _nar.reset_proofs()
+    _server_error(monkeypatch, fake, "/api/whoami", 1)
+    assert '"error"' in provider.handle_tool_call("ctx_store", {"category": "c", "title": "t", "content": "x"})
+    assert "store" not in provider._group.refused, provider._group.refused
+    _nar.reset_proofs()
+    clock[0] += _prov.PROOF_RETRY_S + 1
+    assert '"error"' not in provider.handle_tool_call("ctx_store", {"category": "c", "title": "t", "content": "x"})
+
+
+def test_a_base_block_proof_that_meets_a_coded_5xx_is_unavailable_not_none(world, monkeypatch):
+    """``None`` is kept by the core for the whole session; a failure of the server must leave it asking."""
+    import asyncio
+
+    fake, _host, _home = world
+    _bb.reset_state()
+    _nar.reset_proofs()
+    block = fake.add_block(K, "House rules", "Be kind.")
+    fields = {"ctx_checkpoint": {**pc.OPS_FIELDS, "base_blocks": [block]}}
+    _server_error(monkeypatch, fake, "/api/whoami", 1)
+    kwargs = ah.hook_kwargs(fields=fields, restricted=False, scope_id="111", group="ops")
+    outcome = asyncio.run(ah.ainvoke_hook_callback(_bb.on_access_group_fields, **kwargs))
+    assert not outcome.answered and isinstance(outcome.error, _bb.BaseBlocksUnavailable), outcome
+    _nar.reset_proofs()
+    outcome = asyncio.run(ah.ainvoke_hook_callback(_bb.on_access_group_fields, **kwargs))
+    assert outcome.answered and "House rules" in outcome.result["prompt"], outcome
+    _bb.reset_state()

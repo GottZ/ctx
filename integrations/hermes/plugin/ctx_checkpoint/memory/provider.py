@@ -265,10 +265,14 @@ def _turn_key(context: Any) -> tuple[str, ...]:
 
 def _proof_transient(exc: CtxApiError) -> bool:
     """A proof that failed on the network, on time or on the server (no answer, 5xx, 429), not on a
-    refusal of the key or its narrowing; only such a proof is asked again."""
+    refusal of the key or its narrowing; only such a proof is asked again. A 5xx is the server's
+    failure whatever code it carries (ctx answers one with ``internal``); a refusal of the client itself
+    (a lost narrowing, a binding no longer current) carries no 5xx."""
+    if exc.status is not None and exc.status >= 500:
+        return True
     if exc.code and exc.code not in RETRYABLE_CODES:
         return False
-    return exc.status is None or exc.status == 429 or exc.status >= 500
+    return exc.status is None or exc.status == 429
 
 
 def _proof_cause(exc: CtxApiError) -> str:
