@@ -7,15 +7,21 @@ The interleavings are made with event barriers at the named points, never by gue
 
 from __future__ import annotations
 
+import json
 import threading
 
 import pytest
+import test_access_pc_binding as pc
+import test_access_review_r3 as r3
 import test_entry_state as es
+from fakes import access_host as ah
 
 pytestmark = pytest.mark.access_cluster("P-C")
 
 WAIT_S = 20.0  # a barrier that is not reached within this fails the test (no hang)
 clock = es.clock  # the shared virtual clock of the MCP entry tests (its chains never really sleep)
+world = pc.world  # the P-C world: fake ctx, host with the core PR's surface, a profile home
+_st = ah.plugin_module(pc._PKG, "memory.status")
 
 
 def _run(target, name="race-t1"):
@@ -110,3 +116,76 @@ def test_a_checkpoint_records_the_session_kind_it_ran_for(clock, _isolated_herme
     outcome = st.read_state(str(home_a)).get("last_checkpoint") or {}
     assert outcome.get("ok") is True, outcome
     assert outcome.get("context") == "cli/?", outcome
+
+
+# -- a checkpoint's head belongs to the category it was written in (#4816707256) ------------------
+
+
+def _category(home, name: str) -> None:
+    """The profile's ``ctx.json`` names ``name`` as the checkpoint category (read by ``initialize``)."""
+    (home / "ctx.json").write_text(json.dumps({"checkpoint_category": name}), encoding="utf-8")
+
+
+def _profile_session(home):
+    """A CLI session on the profile's own connection (REST, memory features on)."""
+    return pc._provider(home, platform="cli", **ah.v5_kwargs())
+
+
+def _rebuilt_for(provider, home, category: str) -> None:
+    """The same session's instance built again after the profile's category changed."""
+    _category(home, category)
+    provider.initialize("s-1", hermes_home=str(home), platform="cli", agent_context="primary", **ah.v5_kwargs())
+    assert provider._active and provider._checkpoint_category() == category
+
+
+def _new_categories(fake, before) -> set:
+    """The categories of the chain blocks (type ``checkpoint``) stored since ``before``."""
+    return {
+        block["category"]
+        for block_id, block in fake.blocks.items()
+        if block_id not in before and block["type"] == "checkpoint"
+    }
+
+
+def test_a_checkpoint_records_its_head_under_the_category_it_was_written_in(world, monkeypatch):
+    """The checkpoint wrote its chain in ``archive-a`` and stops before it records its head; the instance
+    is built again with ``archive-b``. The head is recorded for the binding with ``archive-a``, and the
+    ``archive-b`` session's prompt never points into ``archive-b`` for it."""
+    fake, _host, home = world
+    monkeypatch.setattr(pc._PKG, "_host_compaction_wait_s", lambda: None, raising=False)
+    _category(home, "archive-a")
+    provider = _profile_session(home)
+    binding_a = provider._pointer_binding()
+    before = set(fake.blocks)
+    arrived, go = r3._outcome_barrier(provider)
+    t1, box = _run(lambda: provider.on_pre_compress(pc._messages(tag="o"), require_checkpoint=True))
+    assert arrived.wait(WAIT_S)
+    _rebuilt_for(provider, home, "archive-b")
+    assert provider._pointer_binding() != binding_a, "guard: the category is part of the binding"
+    go.set()
+    head = _joined(t1, box).split("`")[1]
+    assert _new_categories(fake, before) == {"archive-a"}, "guard: the chain was written in archive-a"
+    assert _st.known_head(str(home), "s-1", binding=binding_a) == head, _st.read_state(str(home)).get("heads")
+    assert head not in provider.system_prompt_block(), "the archive-b session points to a head of archive-a"
+
+
+def test_a_checkpoint_writes_and_names_the_category_of_the_session_it_ran_for(world, monkeypatch):
+    """The checkpoint passes its gate and stops before it builds its chain writer; the instance is built
+    again with ``archive-b``. The chain is written in ``archive-a``, its receipt names ``archive-a`` to
+    search, and its head is recorded for that binding."""
+    fake, _host, home = world
+    monkeypatch.setattr(pc._PKG, "_host_compaction_wait_s", lambda: None, raising=False)
+    _category(home, "archive-a")
+    provider = _profile_session(home)
+    binding_a = provider._pointer_binding()
+    before = set(fake.blocks)
+    arrived, go = _ready_writer_barrier(provider)
+    t1, box = _run(lambda: provider.on_pre_compress(pc._messages(tag="o"), require_checkpoint=True))
+    assert arrived.wait(WAIT_S)
+    _rebuilt_for(provider, home, "archive-b")
+    go.set()
+    receipt = _joined(t1, box)
+    head = receipt.split("`")[1]
+    assert _new_categories(fake, before) == {"archive-a"}, "the chain went into the category of the next session"
+    assert 'category="archive-a"' in receipt and "archive-b" not in receipt, receipt
+    assert _st.known_head(str(home), "s-1", binding=binding_a) == head, _st.read_state(str(home)).get("heads")

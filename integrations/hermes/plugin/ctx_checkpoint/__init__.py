@@ -1093,12 +1093,12 @@ class CtxCheckpointMemoryProvider(CtxMemoryProvider):
         """What a recorded head belongs to: transport, ctx server (MCP entry name or REST base
         URL) and chain category, as a digest. A head written through another binding is not
         named — its id would not resolve there, or the search would run in another category.
-        ``lease``: the call's snapshot (None: the binding now)."""
+        ``lease``: the call's snapshot (None: the binding now), with the category its chain was written in."""
         group = lease.group if lease is not None else self._group
         rest = self.transport == "rest" or group is not None
         base_url = lease.base_url if lease is not None else self._base_url
         server = base_url if rest else self._server_name()
-        raw = f"{'rest' if rest else self.transport}\0{server}\0{self._checkpoint_category()}"
+        raw = f"{'rest' if rest else self.transport}\0{server}\0{self._category_of(lease)}"
         if group is not None:  # a group's head is its own: key, platform, server and group
             context = group.context
             key = lease.key_digest if lease is not None else hashlib.sha256(self._api_key.encode("utf-8")).hexdigest()
@@ -1128,7 +1128,7 @@ class CtxCheckpointMemoryProvider(CtxMemoryProvider):
     def _receipt_read_path(self, head_id: str, root: str, lease: Any = None) -> str:
         if not self._chain_readable(lease):
             return ""
-        return _cp.read_path(self._read_tools(), head_id=head_id, category=self._checkpoint_category())
+        return _cp.read_path(self._read_tools(), head_id=head_id, category=self._category_of(lease))
 
     def _checkpoint_pointer(self) -> str:
         """The pointer block for the session root, ``""`` while no head is known. The head comes

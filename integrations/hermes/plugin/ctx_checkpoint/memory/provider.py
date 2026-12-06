@@ -255,6 +255,9 @@ class _Lease:
     write_enabled: bool = True
     # The binding identity (``_binding_identity``) the manifest cache is kept and read for.
     identity: tuple[str, ...] = ()
+    # The chain category of the session's config (``_checkpoint_category``): the call's chain is written,
+    # named and recorded in it (``_category_of``).
+    category: str = ""
 
 
 @dataclass
@@ -555,6 +558,11 @@ class CtxMemoryProvider(MemoryProvider):
     def _checkpoint_category(self) -> str:
         """Category of the checkpoint chain (the writer's and the read path's)."""
         return str(self._config.get("checkpoint_category") or _cp.CATEGORY_CHECKPOINT)
+
+    def _category_of(self, lease: Any) -> str:
+        """:meth:`_checkpoint_category` of the session ``lease`` was taken for (None: now): a call writes,
+        names and records its chain there, also after the instance was built again with another one."""
+        return (lease.category if lease is not None else "") or self._checkpoint_category()
 
     def _checkpoint_root(self) -> str:
         """Root session the chain is written under and the read path names (it stays across the
@@ -1337,6 +1345,7 @@ class CtxMemoryProvider(MemoryProvider):
                 agent_context=self._agent_context,
                 write_enabled=self._write_enabled,
                 identity=self._binding_identity(),
+                category=self._checkpoint_category(),
             )
 
     def _lease(self) -> _Lease | None:
@@ -2483,7 +2492,7 @@ class CtxMemoryProvider(MemoryProvider):
 
             writer = ChainWriter(
                 client=client,
-                category=self._checkpoint_category(),
+                category=self._category_of(lease),
                 sensitivity=str(self._config.get("checkpoint_sensitivity") or "personal"),
                 chunk_chars=int(self._config.get("checkpoint_chunk_chars") or _cp.DEFAULT_CHUNK_CHARS),
                 max_parts=int(self._config.get("checkpoint_max_parts") or _cp.DEFAULT_MAX_PARTS),
