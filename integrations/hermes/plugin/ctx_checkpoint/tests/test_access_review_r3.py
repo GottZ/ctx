@@ -131,3 +131,96 @@ def test_a_base_block_proof_that_meets_a_coded_5xx_is_unavailable_not_none(world
     outcome = asyncio.run(ah.ainvoke_hook_callback(_bb.on_access_group_fields, **kwargs))
     assert outcome.answered and "House rules" in outcome.result["prompt"], outcome
     _bb.reset_state()
+
+
+# -- markers on disk: each marker a session needs is an explicit true in the file (#4816373536) -----
+
+_acc = ah.plugin_module(pc._PKG, "memory.access")
+NOT_EXPLICIT = {
+    "empty-object": "{}",
+    "malformed": "{not json",
+    "not-an-object": "[]",
+    "not-true": '{"restricted_seen": false, "governed_seen": "yes"}',
+}
+
+
+def _marker_file(home, text: str):
+    path = home / _acc.MARKERS_FILE
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def _full_disk(monkeypatch) -> dict:
+    state = {"full": True}
+    real = _acc._write_markers
+
+    def write(path, markers):
+        if state["full"]:
+            raise OSError(28, "No space left on device")
+        return real(path, markers)
+
+    monkeypatch.setattr(_acc, "_write_markers", write)
+    return state
+
+
+@pytest.mark.parametrize("text", NOT_EXPLICIT.values(), ids=NOT_EXPLICIT.keys())
+def test_a_group_is_not_served_on_a_marker_file_without_an_explicit_true_it_cannot_write(world, monkeypatch, text):
+    """Read for a decision, such a file counts as both markers set (the guard at the end); as proof that
+    a governed session's marker is on disk it holds none, and the marker cannot be written."""
+    fake, _host, home = world
+    _marker_file(home, text)
+    read = _acc.read_markers(str(home))
+    assert read.governed_seen, "guard: a decision reads the governed marker as set"
+    _full_disk(monkeypatch)
+    provider = _ops(home)
+    assert provider._decision.kind == "off", provider._decision
+    assert provider.prefetch("plans?") == "" and fake.count() == 0
+    assert _acc.read_markers(str(home)) == read, "the decisions' reading is unchanged"
+
+
+@pytest.mark.parametrize("text", NOT_EXPLICIT.values(), ids=NOT_EXPLICIT.keys())
+def test_a_marker_without_an_explicit_true_is_written_before_its_group_is_served(world, text):
+    import json
+
+    _fake, _host, home = world
+    path = _marker_file(home, text)
+    read = _acc.read_markers(str(home))
+    assert "alpha knowledge" in _ops(home).prefetch("plans?")
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except ValueError:
+        data = None
+    # Raised over what a decision read: every marker it read as set stays set, now explicitly.
+    explicit = (
+        isinstance(data, dict)
+        and data.get("governed_seen") is True
+        and data.get("restricted_seen") is read.restricted_seen
+    )
+    assert explicit, f"the marker file was served without an explicit true: {path.read_text(encoding='utf-8')!r}"
+
+
+def test_the_base_block_hook_gives_no_text_on_a_marker_file_without_an_explicit_true(world, monkeypatch):
+    import asyncio
+
+    fake, _host, _home = world
+    _bb.reset_state()
+    hook_home = ah_home()
+    _marker_file(hook_home, "{}")
+    _full_disk(monkeypatch)
+    block = fake.add_block(K, "House rules", "Be kind.")
+    fields = {"ctx_checkpoint": {**pc.OPS_FIELDS, "base_blocks": [block]}}
+    kwargs = ah.hook_kwargs(fields=fields, restricted=False, scope_id="111", group="ops")
+    fake.reset_counters()
+    outcome = asyncio.run(ah.ainvoke_hook_callback(_bb.on_access_group_fields, **kwargs))
+    assert not outcome.answered and isinstance(outcome.error, _bb.BaseBlocksUnavailable), outcome
+    assert fake.count() == 0
+    _bb.reset_state()
+
+
+def ah_home():
+    """The serving profile's home the base-block hook reads (``get_hermes_home``: the test's HERMES_HOME)."""
+    import os
+    from pathlib import Path
+
+    return Path(os.environ["HERMES_HOME"])

@@ -777,30 +777,48 @@ def read_markers(hermes_home: str) -> Markers:
     """The markers of ``<home>/ctx_state/access-mode.json``. A missing file is no marker; a file that
     cannot be read, does not parse, or holds anything but ``false`` for a marker counts as that
     marker set."""
-    return _read_markers(hermes_home, unreadable=Markers(restricted_seen=True, governed_seen=True))
-
-
-def _read_markers(hermes_home: str, *, unreadable: Markers) -> Markers:
-    """``read_markers`` with ``unreadable`` for a file that cannot be read (``ctx_state`` no directory,
-    no permission, an I/O error)."""
-    path = _markers_path(hermes_home)
-    try:
-        with path.open("rb") as handle:
-            raw = handle.read(_MARKERS_MAX_BYTES + 1)
-    except FileNotFoundError:
+    found, data = _markers_data(hermes_home)
+    if not found:
         return Markers()
-    except OSError:
-        return unreadable
-    try:
-        data = json.loads(raw.decode("utf-8")) if len(raw) <= _MARKERS_MAX_BYTES else None
-    except (UnicodeDecodeError, ValueError):
-        data = None
     if not isinstance(data, dict):
         return Markers(restricted_seen=True, governed_seen=True)
     return Markers(
         restricted_seen=data.get("restricted_seen") is not False,
         governed_seen=data.get("governed_seen") is not False,
     )
+
+
+def _markers_on_disk(hermes_home: str) -> Markers:
+    """The markers the file holds explicitly: a marker is set only where the file is a JSON object with
+    ``true`` for it. A missing, unreadable or unparsable file, or any other value, holds none."""
+    found, data = _markers_data(hermes_home)
+    if not found or not isinstance(data, dict):
+        return Markers()
+    return Markers(
+        restricted_seen=data.get("restricted_seen") is True,
+        governed_seen=data.get("governed_seen") is True,
+    )
+
+
+_UNREADABLE = object()
+
+
+def _markers_data(hermes_home: str) -> tuple[bool, Any]:
+    """(whether the marker file exists, its parsed JSON); a file that cannot be read (``ctx_state`` no
+    directory, no permission, an I/O error) or parsed, or is too large, exists with data that is no
+    object."""
+    path = _markers_path(hermes_home)
+    try:
+        with path.open("rb") as handle:
+            raw = handle.read(_MARKERS_MAX_BYTES + 1)
+    except FileNotFoundError:
+        return False, None
+    except OSError:
+        return True, _UNREADABLE
+    try:
+        return True, json.loads(raw.decode("utf-8")) if len(raw) <= _MARKERS_MAX_BYTES else None
+    except (UnicodeDecodeError, ValueError):
+        return True, None
 
 
 @contextmanager
@@ -874,19 +892,24 @@ def raise_markers(hermes_home: str, **flags: bool) -> None:
 
 def _raise_markers(hermes_home: str, wanted: set[str], wait_s: float | None) -> None:
     """``raise_markers`` for the marker names ``wanted``, waiting at most ``wait_s`` for their lock
-    (``_markers_lock``)."""
-    if not wanted or all(getattr(read_markers(hermes_home), name) for name in wanted):
-        return  # markers only rise: one already set needs no lock and no write
+    (``_markers_lock``). A marker counts as raised only where the file holds it explicitly
+    (``_markers_on_disk``); the file written keeps every marker a decision reads as set
+    (``read_markers``), now explicitly."""
+    if not wanted or all(getattr(_markers_on_disk(hermes_home), name) for name in wanted):
+        return  # markers only rise: one already on disk needs no lock and no write
     path = _markers_path(hermes_home)
     try:
         with _markers_lock(path.parent, wait_s):
+            if all(getattr(_markers_on_disk(hermes_home), name) for name in wanted):
+                return  # another writer raised them meanwhile
             current = read_markers(hermes_home)
-            raised = Markers(
-                restricted_seen=current.restricted_seen or "restricted_seen" in wanted,
-                governed_seen=current.governed_seen or "governed_seen" in wanted,
+            _write_markers(
+                path,
+                Markers(
+                    restricted_seen=current.restricted_seen or "restricted_seen" in wanted,
+                    governed_seen=current.governed_seen or "governed_seen" in wanted,
+                ),
             )
-            if raised != current:
-                _write_markers(path, raised)
     except Exception:
         logger.warning("ctx_checkpoint: the access-group marker file %s could not be written", path, exc_info=True)
 
@@ -895,15 +918,22 @@ def markers_held(hermes_home: str, needed: Mapping[str, bool], *, wait_s: float 
     """Whether a session of an access group may be served: the markers it raises (``needed``, from
     ``seen_markers``) are raised (``raise_markers``, waiting at most ``wait_s`` for their lock) and then
     read back from disk; a raise another process made meanwhile counts. The one rule of the provider's
-    ``initialize`` and the base-block hook. Unlike ``read_markers``, a file that cannot be read holds no
-    marker here: what a decision must read as set is not on disk, and a later reader that can read the
-    path again (``ctx_state`` replaced, permissions fixed) would not find it."""
+    ``initialize`` and the base-block hook. Unlike ``read_markers``, only an explicit ``true`` in the file
+    holds a marker here (``markers_on_disk``): a file that cannot be read, does not parse or names no
+    ``true`` for it is no proof that a later reader (another plugin version, the path readable again,
+    the file repaired by hand) finds it set."""
     wanted = {name for name, value in _marker_flags(needed).items() if value}
     if not wanted:
         return True
     _raise_markers(hermes_home, wanted, wait_s)
-    on_disk = _read_markers(hermes_home, unreadable=Markers())
-    return all(getattr(on_disk, name) for name in wanted)
+    return markers_on_disk(hermes_home, needed)
+
+
+def markers_on_disk(hermes_home: str, needed: Mapping[str, bool]) -> bool:
+    """Whether every marker ``needed`` names (from ``seen_markers``) is an explicit ``true`` in the
+    marker file now; read only, no lock, nothing raised."""
+    on_disk = _markers_on_disk(hermes_home)
+    return all(getattr(on_disk, name) for name, value in _marker_flags(needed).items() if value)
 
 
 def reset_markers(hermes_home: str, *, restricted: bool = False, governed: bool = False) -> None:
@@ -1155,6 +1185,7 @@ __all__ = [
     "is_strict",
     "load_settings",
     "markers_held",
+    "markers_on_disk",
     "parse_fields",
     "raise_markers",
     "read_markers",
