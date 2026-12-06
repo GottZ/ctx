@@ -16,7 +16,10 @@ hook's budget ends before the core's timeout and a failure is asked again (D2, D
 the memory manager's worker and a ``delegate_task`` child see the group (V6a, H-2, VB-3); a CLI
 session binds no ``HERMES_SESSION_PLATFORM``; R7 admits the restricted profile exactly when the group
 carries the fields; the provider is available without a default key under ``ungoverned: off|local``
-(H-1).
+(H-1); a group session is served only once its markers are on disk (a held marker lock keeps it off,
+the next session binds); the gateway's hygiene agent gets no profile connection under
+``ungoverned: local``. Two strict xfails name findings S3-B4 and S3-B5 (what the README promises for a
+session whose markers cannot be written).
 """
 
 from __future__ import annotations
@@ -243,3 +246,80 @@ def test_the_provider_is_available_without_a_default_key_under_off_and_local(tmp
         [init] = result[mode]["inits"]
         assert init["restricted_profile"] is True and init["decisions"][0]["kind"] == "off"  # row 5
     assert result["profile"]["provider_kept"] is False
+
+
+MARKERS_OFF = "the access-group markers could not be written to ctx_state"
+
+
+def test_a_group_session_is_served_only_once_its_markers_are_on_disk(tmp_path_factory):
+    """fba2ac70: the markers' lock is held by another holder (``flock``, root-proof), so the first member
+    session cannot write them: its binding is off, sends nothing and recalls nothing, and its status says
+    why; once the lock is free the next session writes the markers and binds (narrowed recall)."""
+    result, _ = _run("markers", tmp_path_factory)
+    assert result["admitted"] is True
+    locked, free = result["locked"], result["free"]
+    [init] = locked["inits"]
+    assert init["decisions"][0]["kind"] == "off" and init["decisions"][0]["reason"].startswith(MARKERS_OFF)
+    assert locked["build_requests"]["n"] == 0 and locked["prefetch"] == "" and locked["tools"] == []
+    assert locked["markers_file"] is False and locked["build_seconds"] >= 4.0  # waited for the lock, then gave up
+    assert locked["status"][0]["state"].startswith(f"off: {MARKERS_OFF}")
+    [init] = free["inits"]
+    assert (init["decisions"][0]["kind"], init["decisions"][0]["reason"]) == ("group", "row 2: group binding")
+    assert free["markers"]["restricted_seen"] is True and free["markers"]["governed_seen"] is True
+    assert free["status"][0]["state"] == "bound"
+    assert "<ctx-context>" in free["prefetch"] and free["tools"]
+    assert free["build_requests"]["keys"] == ["member"] and free["build_requests"]["narrowed"] == ["t:d1-k"]
+
+
+@pytest.mark.xfail(
+    strict=True,
+    raises=AssertionError,
+    reason="S3 finding S3-B4: the base-block hook still reads ctx and fills the group's prompt while the markers"
+    " cannot be written; the README says such a session gets no ctx",
+)
+def test_no_ctx_at_all_reaches_a_session_whose_markers_cannot_be_written(tmp_path_factory):
+    """README (access groups): "while ctx_state cannot be written (a full disk, a lock another process holds),
+    that session gets no ctx". The provider holds that (test above); the base-block hook does not look at
+    the markers."""
+    result, _ = _run("markers", tmp_path_factory)
+    locked = result["locked"]
+    assert locked["hook_requests"]["n"] == 0, locked["hook_requests"]
+    assert HEADING not in locked["pinned"][0]
+
+
+def test_an_unreadable_ctx_state_reads_as_both_markers_set(tmp_path_factory):
+    """``ctx_state`` is a file: the markers can be neither written nor read; ``read_markers`` counts that as
+    both set, so every later session without its group stays off (the purpose of the markers holds)."""
+    result, _ = _run("markers_file", tmp_path_factory)
+    assert result["read_markers"] == {"restricted_seen": True, "governed_seen": True}
+
+
+@pytest.mark.xfail(
+    strict=True,
+    raises=AssertionError,
+    reason="S3 finding S3-B5: with ctx_state a file the markers cannot be written, yet they read back as set and"
+    " the group session is served; the README says such a session gets no ctx",
+)
+def test_a_group_session_is_not_served_while_ctx_state_is_a_file(tmp_path_factory):
+    result, _ = _run("markers_file", tmp_path_factory)
+    [init] = result["turn"]["inits"]
+    assert init["decisions"][0]["kind"] == "off", init["decisions"][0]
+
+
+def test_the_gateways_hygiene_agent_gets_no_profile_connection_under_local(tmp_path_factory):
+    """5fc7db57: the hygiene agent before a turn is built without a platform (Hermes passes ``cli`` to
+    ``initialize``, stamps ``gateway_hygiene`` afterwards). For a direct message and for a server without
+    access groups, in a profile with ``ungoverned: local``, ``checkpoint_required`` and a default key, it is
+    off and sends nothing, because the gateway bound the session's platform before (``_hmwa_prepare_turn``).
+    The same build outside the turn's session variables (no real path builds it there) would be local."""
+    result, _ = _run("hygiene", tmp_path_factory)
+    for label in ("dm", "ungoverned_server"):
+        hygiene = result[label]
+        assert hygiene["agent_platform"] == "gateway_hygiene" and hygiene["provider_loaded"] is True
+        [init] = hygiene["inits"]
+        assert (init["platform"], init["access_group"], init["restricted_profile"]) == ("cli", None, False)
+        assert init["decisions"][0]["kind"] == "off", init["decisions"][0]
+        assert init["decisions"][0]["reason"] == "row 8: ungoverned local, not a local session"
+        assert hygiene["requests"]["n"] == 0
+    [unbound] = result["dm_unbound"]["inits"]
+    assert unbound["decisions"][0]["kind"] == "profile"  # the contrast: what the bound platform prevents

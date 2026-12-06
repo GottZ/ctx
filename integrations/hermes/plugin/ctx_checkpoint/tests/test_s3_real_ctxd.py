@@ -27,6 +27,7 @@ import math
 import os
 import re
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -65,6 +66,9 @@ SLUG = "s3t"
 SERVER_A, SERVER_B = "111", "222"
 TOOLSETS = "platform_toolsets:\n  discord: [web]\n"
 WRITE_BUDGET = 40  # the tenant overlay of query.rate_limit_write this module sets
+GUARD_TEXT = "The ferry to the north island leaves at seven and returns at five on weekdays only."
+GUARD_KEYS = ("guard_matched_id", "guard_similarity", "guard_is_cross_scope")
+GUARD_WAIT_S = 200.0  # the scheduler's guard ticker is 60 s; a tick may be deferred by interactive demand
 PROBE = "sthreeprobe"
 SEEN: dict[str, Any] = {"deviations": []}
 
@@ -224,16 +228,24 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 if not k.lower().startswith("x-context-") or k.lower() == "x-context-key"
             }
         action = ""
+        parsed: Any = None
         if data:
             with contextlib.suppress(ValueError, AttributeError):
                 parsed = json.loads(data)
                 action = str(parsed.get("action") or "") + ("+ids" if "ids" in parsed else "")
         owner.seen.append((self.command, self.path, action, self.headers.get(nar.HEADER_READ_SCOPES, "")))
+        owner.bodies.append(parsed)
         target = urllib.parse.urlsplit(owner.target)
         conn = http.client.HTTPConnection(target.hostname, target.port, timeout=60)
         conn.request(self.command, self.path, body=data, headers=headers)
         answer = conn.getresponse()
         raw = answer.read()
+        if action and action == owner.drop_answer_of:
+            # ctx has done the work; the client never hears of it (a connection lost after the commit)
+            owner.dropped.append((answer.status, raw.decode("utf-8", "replace")))
+            conn.close()
+            self.close_connection = True
+            return
         self.send_response(answer.status)
         for name, value in answer.getheaders():
             if name.lower() in ("connection", "transfer-encoding", "content-length"):
@@ -255,12 +267,17 @@ class Proxy(_Serve):
 
     handler = _ProxyHandler
 
-    def __init__(self, *, strip_response_echo: bool = False, strip_request_narrowing: bool = False) -> None:
+    def __init__(
+        self, *, strip_response_echo: bool = False, strip_request_narrowing: bool = False, drop_answer_of: str = ""
+    ) -> None:
         super().__init__()
         self.target = URL
         self.strip_response_echo = strip_response_echo
         self.strip_request_narrowing = strip_request_narrowing
+        self.drop_answer_of = drop_answer_of  # a /api/manage action whose answer is never passed on
         self.seen: list[tuple[str, str, str, str]] = []
+        self.bodies: list[Any] = []
+        self.dropped: list[tuple[int, str]] = []
 
 
 @contextlib.contextmanager
@@ -415,6 +432,34 @@ def world(tmp_path_factory):
         store("membersA", keys["w-membersA"], "Member chatter", "Something another member said.")
         store("kB", keys["w-kB"], "Server B plans", "Bravo plans of server B.")
         store("main", owner, "Owner notes", "The owner's own notes.")
+        # Guard twins (S3 final): a block in the mods scope and one in the members' write scope with the
+        # same text. ctxd's scheduler runs the duplicate guard every 60 s after a write
+        # (go/internal/events/scheduler.go); across scopes it flags the later block needs_review and names
+        # the earlier one in guard_matched_id. A key homed in the write scope that also reads the mods scope
+        # sees the verdict; the query embeds both blocks first (the query backfill), as the server's own
+        # test does (go/cmd/ctxd/guard_verdict_answers_integration_test.go).
+        keys["gw-ctl"] = str(
+            must(
+                manage(
+                    owner,
+                    {
+                        "action": "api-key-create",
+                        "data": {
+                            "label": "s3-guard-control",
+                            "home_scope": scopes["membersA"],
+                            "allowed_scopes": [scopes["modsA"]],
+                        },
+                    },
+                ),
+                "guard control key",
+            )["api_key"]
+        )
+        store("guardTwin", keys["w-modsA"], "Guard twin", GUARD_TEXT)
+        store("guardTarget", keys["w-membersA"], "Guard target", GUARD_TEXT)
+        must(
+            call("POST", "/api/query", keys["gw-ctl"], {"query": "guard twin text", "synthesize": False}),
+            "query backfill of the guard twins",
+        )
         yield {
             "owner": owner,
             "tenant_id": tenant_id,
@@ -512,7 +557,8 @@ def test_the_write_budget_a_group_key_reports_is_its_home_scopes(world):
             "query.rate_limit_write set by the tenant's owner does not reach keys homed in other scopes of the "
             "tenant (a group key from keyset-provision reports the _global value)",
             seen,
-            "design 02 §1.4 (CC-7) and §3.5 C-1: 'je Tenant überschreibbar', 'nach Tenant-Overlay'; "
+            "design 02 §1.4 (CC-7) and §3.5 C-1: 'je Tenant überschreibbar', 'nach Tenant-Overlay' "
+            "(docs/api.md names the home scope's overlay since the server's 6f5c0574); "
             "tests/fakes/ctx_server.py reports one value per key",
         )
 
@@ -855,16 +901,18 @@ def test_group_capture_writes_only_its_write_scope_and_follows_the_write_budget(
     monkeypatch.setattr(_PKG, "_host_compaction_wait_s", lambda: None, raising=False)
     provider = _member_provider(world, _member_fields(world, capture=True))
     assert provider._active, provider._access_off
-    writer = provider._group.write_client
+    # The group's clients are wrapped per binding (``_BindingClient``, no instance attributes): the
+    # answers of the write narrowing are recorded at the client class, the server's own answers.
     answers: list[Mapping[str, Any]] = []
-    inner = writer.store
+    inner = CtxClient.store
 
-    def recording_store(*args: Any, **kwargs: Any) -> Any:
-        answer = inner(*args, **kwargs)
-        answers.append(answer)
+    def recording_store(self: Any, *args: Any, **kwargs: Any) -> Any:
+        answer = inner(self, *args, **kwargs)
+        if self.narrowing is not None and self.narrowing.write == scopes["membersA"]:
+            answers.append(answer)
         return answer
 
-    monkeypatch.setattr(writer, "store", recording_store)
+    monkeypatch.setattr(CtxClient, "store", recording_store)
     receipt = provider.on_pre_compress(_messages(), require_checkpoint=True)
     assert receipt, "the chain was written"
     assert provider._rate_limit_write == WRITE_BUDGET, provider._rate_limit_write
@@ -985,6 +1033,280 @@ def test_an_incoming_tenant_grant_turns_every_restricted_binding_off(world, host
         if grant_id:
             must(manage(ADMIN, {"action": "tenant-grant-delete", "id": grant_id}), "grant delete")
         _note("tenant_grant_answer", grant)
+
+
+# -- S3 final: provision against the label rule of ctx (keyset-provision 409) and a stopped run -----
+
+
+class _PerThreadStdout:
+    """``sys.stdout`` for runs of ``provision`` on several threads at once: each thread writes into a
+    buffer of its own (``print`` reads ``sys.stdout`` at call time)."""
+
+    def __init__(self) -> None:
+        self.buffers: dict[int, io.StringIO] = {}
+        self._lock = threading.Lock()
+
+    def write(self, text: str) -> int:
+        with self._lock:
+            buffer = self.buffers.setdefault(threading.get_ident(), io.StringIO())
+        return buffer.write(text)
+
+    def flush(self) -> None:
+        return None
+
+    def text(self, ident: int) -> str:
+        buffer = self.buffers.get(ident)
+        return buffer.getvalue() if buffer else ""
+
+
+def _home(world, name: str, machine: str = "") -> Path:
+    home = world["homes"]["members"].parents[1] / (machine or "m0") / "profiles" / name
+    home.mkdir(parents=True, exist_ok=True)
+    if not (home / "config.yaml").exists():
+        (home / "config.yaml").write_text(TOOLSETS, encoding="utf-8")
+    return home
+
+
+def _label_keys(world, label: str) -> list[Mapping[str, Any]]:
+    body = must(manage(world["owner"], {"action": "api-key-list", "data": {"active_only": True}}), "api-key-list")
+    return [k for k in body.get("keys") or [] if k.get("label") == label and k.get("active") is not False]
+
+
+def _pending(home: Path) -> dict[str, Any]:
+    path = home / "ctx_state" / cli.PENDING_FILE
+    return json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+
+
+def _provision_via(host, monkeypatch, url: str) -> None:
+    """``provision`` of this thread reads the ctx URL *url* (the profile's CTX_BASE_URL)."""
+    host.secrets.set_base({"CTX_BASE_URL": url})
+    monkeypatch.setenv("CTX_BASE_URL", url)
+
+
+@pytest.fixture
+def provisioning(world, host, monkeypatch):
+    """The fake host with the tenant-admin key in the shell's environment, as an operator runs provision."""
+    monkeypatch.setenv("CTX_S3_TENANT_ADMIN", world["owner"])
+    _provision_via(host, monkeypatch, URL)
+    return host
+
+
+def test_two_first_runs_of_one_label_race_and_ctx_refuses_the_second(world, provisioning, monkeypatch):
+    """Two machines with a profile of the same name provision the same group at once: both list the
+    tenant's keys before either sends (a barrier after api-key-list), both send keyset-provision without
+    replace_label; ctx's tenant lock lets one through and answers the other 409 with the labels; that
+    run names them and writes no .env line."""
+    label = nar.expected_label("discord", SERVER_A, "racer")
+    homes = [_home(world, "racer", "m1"), _home(world, "racer", "m2")]
+    barrier = threading.Barrier(2, timeout=20)
+    real = cli._manage_once
+    sent: list[Mapping[str, Any]] = []
+
+    def gated(url: str, key: str, payload: Mapping[str, Any]) -> dict[str, Any]:
+        if payload.get("action") == "keyset-provision":
+            sent.append(dict(payload))  # before the call: ctx's 409 raises out of it
+        answer = real(url, key, payload)
+        if payload.get("action") == "api-key-list":
+            barrier.wait()
+        return answer
+
+    out = _PerThreadStdout()
+    results: dict[int, tuple[int, int]] = {}
+
+    def run(index: int) -> None:
+        argv = ["provision", "--server", f"discord:{SERVER_A}", "--profile", "racer", "--group", "racer"]
+        rc = cli.run_access([*argv, "--admin-key-env", "CTX_S3_TENANT_ADMIN"], hermes_home=str(homes[index]))
+        results[index] = (rc, threading.get_ident())
+
+    with monkeypatch.context() as mp:
+        mp.setattr(cli, "_manage_once", gated)
+        mp.setattr("sys.stdout", out)
+        threads = [threading.Thread(target=run, args=(i,)) for i in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(60)
+    texts = {i: out.text(ident) for i, (_rc, ident) in results.items()}
+    rcs = sorted(rc for rc, _ident in results.values())
+    assert rcs == [0, 1], (results, texts)
+    assert len(sent) == 2 and all(k.get("replace_label") is False for p in sent for k in p["data"]["keys"]), sent
+    loser = next(i for i, (rc, _ident) in results.items() if rc == 1)
+    winner = 1 - loser
+    assert f"an active key of the tenant already carries the label {label}" in texts[loser], texts[loser]
+    env = homes[loser] / ".env"
+    assert not env.exists() or "CTX_KEY_111_RACER" not in env.read_text(encoding="utf-8")
+    assert _env_value(homes[winner], "CTX_KEY_111_RACER")
+    assert _pending(homes[loser]) == {}, "a refused set leaves no note of a stopped run"
+    assert len(_label_keys(world, label)) == 1
+    raw = manage(
+        world["owner"],
+        {
+            "action": "keyset-provision",
+            "data": {
+                "scopes": [],
+                "keys": [
+                    {
+                        "label": label,
+                        "home_scope": cli.scope_layout(SERVER_A, ["racer"])["racer"],
+                        "allowed_scopes": [],
+                        "write_scopes": [],
+                    }
+                ],
+            },
+        },
+    )
+    _note("keyset_provision_label_taken", {"status": raw[0], "body": raw[1]})
+    assert raw[0] == 409 and raw[1].get("labels") == [label] and "code" not in raw[1], raw
+
+
+def test_a_later_first_run_on_a_third_machine_is_refused_before_it_sends(world, provisioning, monkeypatch):
+    """The same label provisioned before (previous test or not: a key of the label is made here if none):
+    a first run elsewhere sees the label's key at ctx, which its .env does not hold and no note of its own
+    explains, and refuses without sending a set."""
+    label = nar.expected_label("discord", SERVER_A, "racer")
+    if not _label_keys(world, label):
+        assert _provision(_home(world, "racer", "m1"), SERVER_A, "racer", "racer")[0] == 0
+    with proxy() as fwd:
+        _provision_via(provisioning, monkeypatch, fwd.url)
+        rc, out = _provision(_home(world, "racer", "m3"), SERVER_A, "racer", "racer")
+    assert rc == 1 and "that the profile's .env does not hold" in out, out
+    assert [row[2] for row in fwd.seen if row[2] == "keyset-provision"] == [], fwd.seen
+
+
+def _stopped_by_a_lost_answer(world, monkeypatch, host, name: str) -> tuple[Path, str, Mapping[str, Any]]:
+    """A provision whose keyset-provision ctx commits and whose answer never arrives: (home, label, the
+    orphan key as api-key-list names it)."""
+    home = _home(world, name)
+    label = nar.expected_label("discord", SERVER_A, name)
+    with proxy(drop_answer_of="keyset-provision") as fwd:
+        _provision_via(host, monkeypatch, fwd.url)
+        rc, out = _provision(home, SERVER_A, name, name)
+        dropped = list(fwd.dropped)
+    _provision_via(host, monkeypatch, URL)
+    assert rc == 1 and "no clear answer from ctx" in out, out
+    assert dropped and dropped[0][0] == 200, f"ctx committed the set: {dropped}"
+    note = _pending(home).get(label) or {}
+    assert set(note) == {"sent"}, f"a run whose answer was lost notes only the time: {note}"
+    [orphan] = _label_keys(world, label)
+    return home, label, orphan
+
+
+def test_a_run_that_lost_its_answer_is_repeated_by_its_note_and_ctxs_created_at(world, provisioning, monkeypatch):
+    home, label, orphan = _stopped_by_a_lost_answer(world, monkeypatch, provisioning, "lost")
+    note = _pending(home)[label]
+    made, sent = cli._instant(orphan.get("created_at")), cli._instant(note["sent"])
+    _note(
+        "created_at_against_the_note",
+        {"created_at": orphan.get("created_at"), "note_sent": note["sent"], "seconds": (made - sent).total_seconds()},
+    )
+    assert made is not None and sent is not None, "the plugin parses ctx's created_at"
+    with proxy() as fwd:
+        _provision_via(provisioning, monkeypatch, fwd.url)
+        rc, out = _provision(home, SERVER_A, "lost", "lost")
+        bodies = [
+            b for b in fwd.bodies if isinstance(b, dict) and b.get("action") in ("api-key-update", "keyset-provision")
+        ]
+    assert rc == 0, out
+    assert bodies[0] == {"action": "api-key-update", "data": {"id": orphan["id"], "active": False}}, bodies
+    assert bodies[1]["action"] == "keyset-provision" and bodies[1]["data"]["keys"][0]["replace_label"] is False
+    new_key = _env_value(home, "CTX_KEY_111_LOST")
+    assert new_key and _pending(home) == {}
+    [active] = _label_keys(world, label)
+    assert active["id"] != orphan["id"]
+    lost_scope = _full(cli.scope_layout(SERVER_A, ["lost"])["lost"])
+    narrowed, plain = _raws(new_key, (world["scopes"]["kA"],))
+    expect = _expect(world, label=label, write=lost_scope, env_names=("CTX_KEY_111_LOST",))
+    assert nar.evaluate(narrowed, plain, expect).ok
+
+
+def test_a_note_older_than_the_slack_explains_no_key_and_replace_rotates_it(world, provisioning, monkeypatch):
+    home, label, orphan = _stopped_by_a_lost_answer(world, monkeypatch, provisioning, "stale")
+    pending = _pending(home)
+    sent = cli._instant(pending[label]["sent"])
+    older = sent.timestamp() - (cli.STOPPED_RUN_SLACK_S + 60)
+    pending[label]["sent"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(older))
+    (home / "ctx_state" / cli.PENDING_FILE).write_text(json.dumps(pending), encoding="utf-8")
+    with proxy() as fwd:
+        _provision_via(provisioning, monkeypatch, fwd.url)
+        rc, out = _provision(home, SERVER_A, "stale", "stale")
+        sets = [row for row in fwd.seen if row[2] in ("keyset-provision", "api-key-update")]
+    assert rc == 1 and "no run of this profile left it" in out and sets == [], (out, sets)
+    _provision_via(provisioning, monkeypatch, URL)
+    rc, out = _provision(home, SERVER_A, "stale", "stale", "--replace")
+    assert rc == 0 and "an earlier key of this label is inactive now" in out, out
+    [active] = _label_keys(world, label)
+    assert active["id"] != orphan["id"]
+    new_key = _env_value(home, "CTX_KEY_111_STALE")
+    stale_scope = _full(cli.scope_layout(SERVER_A, ["stale"])["stale"])
+    narrowed, plain = _raws(new_key, (world["scopes"]["kA"],))
+    expect = _expect(world, label=label, write=stale_scope, env_names=("CTX_KEY_111_STALE",))
+    assert nar.evaluate(narrowed, plain, expect).ok
+
+
+def test_a_run_whose_env_line_failed_is_repeated_by_the_key_id_it_noted(world, provisioning, monkeypatch):
+    home = _home(world, "idnote")
+    label = nar.expected_label("discord", SERVER_A, "idnote")
+    real = cli._write_env_line
+
+    def fails_once(*args: Any, **kwargs: Any) -> None:
+        monkeypatch.setattr(cli, "_write_env_line", real)
+        raise OSError("disk full (S3 fault)")
+
+    monkeypatch.setattr(cli, "_write_env_line", fails_once)
+    rc, out = _provision(home, SERVER_A, "idnote", "idnote")
+    assert rc == 1 and "could not be written" in out, out
+    [orphan] = _label_keys(world, label)
+    assert _pending(home)[label].get("id") == orphan["id"]
+    rc, out = _provision(home, SERVER_A, "idnote", "idnote")
+    assert rc == 0 and f"key {orphan['id']} of a run that stopped before its .env line: deactivated" in out, out
+    [active] = _label_keys(world, label)
+    assert active["id"] != orphan["id"] and _env_value(home, "CTX_KEY_111_IDNOTE")
+
+
+# -- S3 final: the guard verdict in the answer of a narrowed write ------------------------------------
+
+
+def _guard_verdict(block: Mapping[str, Any]) -> dict[str, Any]:
+    metadata = block.get("metadata") if isinstance(block.get("metadata"), Mapping) else {}
+    return {key: metadata[key] for key in GUARD_KEYS if key in metadata}
+
+
+def test_a_narrowed_write_over_a_guarded_block_names_no_block_outside_its_read_set(world, host):
+    """The guard flagged the target (members' write scope) as a twin of a block in the mods scope. A
+    write of the members group (narrowed to its write scope) that overwrites the target gets the block
+    back without the verdict; the control key, which reads the mods scope, gets it with the verdict."""
+    blocks, scopes, keys = world["blocks"], world["scopes"], world["keys"]
+    deadline = time.monotonic() + GUARD_WAIT_S
+    seen: dict[str, Any] = {}
+    while time.monotonic() < deadline:
+        for name in ("guardTarget", "guardTwin"):
+            status, body, _ = manage(keys["gw-ctl"], {"action": "get", "id": blocks[name]})
+            block = body.get("block") or {}
+            seen[name] = {"guard_status": block.get("guard_status"), **_guard_verdict(block)}
+        if seen["guardTarget"].get("guard_matched_id") == blocks["guardTwin"]:
+            break
+        time.sleep(5)
+    _note("guard_fixture", {"waited_s": round(GUARD_WAIT_S - (deadline - time.monotonic()), 1), **seen})
+    assert seen["guardTarget"].get("guard_matched_id") == blocks["guardTwin"], (
+        f"no guard verdict on the target within {GUARD_WAIT_S} s: {seen}"
+    )
+    status, control, _ = call(
+        "POST",
+        "/api/store",
+        keys["gw-ctl"],
+        {"category": "learnings", "title": "Guard target", "content": GUARD_TEXT + " c"},
+    )
+    assert status == 200 and control["block"]["id"] == blocks["guardTarget"], control
+    assert set(_guard_verdict(control["block"])) == set(GUARD_KEYS), control["block"].get("metadata")
+    writer = CtxClient(
+        URL, keys["members"], timeout=30, narrowing=nar.Narrowing(read=(scopes["membersA"],), write=scopes["membersA"])
+    )
+    answer = writer.store(category="learnings", title="Guard target", content=GUARD_TEXT + " g")
+    block = answer.get("block") or {}
+    _note("guard_narrowed_write_answer", {"id": block.get("id"), "metadata": block.get("metadata")})
+    assert block.get("id") == blocks["guardTarget"], answer
+    assert _guard_verdict(block) == {}, block.get("metadata")
+    assert blocks["guardTwin"] not in json.dumps(answer), "no reference to the block outside the read set"
 
 
 # -- a server without C-1 (CTX_S3_SERVER=before-c1, v5.94.0): every group binding fails closed ------

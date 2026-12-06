@@ -41,6 +41,7 @@ K, M_SCOPE, B_SCOPE = "t:d1-k", "t:d1-members", "t:d2-k"
 KEY_VAR = f"CTX_KEY_{GUILD}_MEMBERS"
 MEMBER_KEY = "ctx_member_s3_secret_value_0001"
 DEFAULT_KEY = "ctx_default_s3_secret_value_0002"  # the same variable name in the default profile's .env
+PROFILE_KEY = "ctx_profile_s3_secret_value_0003"  # a default key (CTX_KEY) of the default profile
 LABEL = f"hermes:discord:{GUILD}:members"
 ACCESS_KEYS = ("scope_id", "access_group", "access_group_restricted", "access_fields", "restricted_profile")
 UNSET = "<absent>"
@@ -64,6 +65,9 @@ class World:
         latency: dict[str, float] | None = None,
         checkpoint_required: bool = False,
         members_extra: dict[str, Any] | None = None,
+        default_ungoverned: str = "off",
+        default_key: bool = False,
+        member_recall: bool = False,
     ) -> None:
         sys.path.insert(0, str(TESTS))
         from fakes.ctx_server import FakeCtx
@@ -109,6 +113,8 @@ class World:
                     "base_blocks": [self.ids["one"], self.ids["foreign"], self.ids["own"]],
                 }
             }
+            if member_recall:
+                fields["ctx_checkpoint"]["recall"] = True
         operators = {"name": "operators", "users": [OWNER], "profile": "default", "restricted": False, "admin": True}
         members = {"name": "members", "roles": [GUILD], "profile": "members", "prompt": "Be brief."}
         if fields is not None:
@@ -116,7 +122,7 @@ class World:
         self.groups = [operators, members]
         root_config = {
             "gateway": {"multiplex_profiles": True, "access_groups": {"discord": {GUILD: {"groups": self.groups}}}},
-            "memory": {"provider": "ctx_checkpoint", "ctx_checkpoint": {"ungoverned": "off"}},
+            "memory": {"provider": "ctx_checkpoint", "ctx_checkpoint": {"ungoverned": default_ungoverned}},
         }
         # The restricted profile of Hermes' documented recipe (tests/gateway/test_access_check.py ``_recipe``),
         # with ctx_checkpoint as its memory provider and no default key (``ungoverned: off``).
@@ -135,6 +141,11 @@ class World:
             },
             "approvals": {"mode": "manual"},
         }
+        if member_recall:
+            # Recall for the restricted group: its field, the profile's permission and the memory features.
+            members_config["memory"]["ctx_checkpoint"].update(
+                {"restricted_allow": ["recall"], "memory": True, "prefetch_mode": "search"}
+            )
         if hook_timeout is not None:
             members_config["plugins"] = {"hook_callback_timeout": hook_timeout}
         if checkpoint_required:
@@ -147,7 +158,12 @@ class World:
         (self.members / "workspace" / ".git").mkdir(parents=True, exist_ok=True)
         (self.home / "config.yaml").write_text(_yaml(root_config), encoding="utf-8")
         (self.members / "config.yaml").write_text(_yaml(members_config), encoding="utf-8")
-        (self.home / ".env").write_text(f"CTX_BASE_URL={self.fake.url}\n{KEY_VAR}={DEFAULT_KEY}\n", encoding="utf-8")
+        default_env = f"CTX_BASE_URL={self.fake.url}\n{KEY_VAR}={DEFAULT_KEY}\n"
+        if default_key:
+            # The profile's own connection: an unnarrowed key that ctx would answer.
+            self.fake.add_key(secret=PROFILE_KEY, tenant="t", home="t:ops", allowed=(K,), role="member")
+            default_env += f"CTX_KEY={PROFILE_KEY}\n"
+        (self.home / ".env").write_text(default_env, encoding="utf-8")
         (self.members / ".env").write_text(f"CTX_BASE_URL={self.fake.url}\n{KEY_VAR}={MEMBER_KEY}\n", encoding="utf-8")
         for home in (self.home, self.members):
             shutil.copytree(
@@ -311,7 +327,7 @@ class World:
         from fakes.ctx_server import digest
 
         seen = self.fake.requests()
-        names = {digest(MEMBER_KEY): "member", digest(DEFAULT_KEY): "default"}
+        names = {digest(MEMBER_KEY): "member", digest(DEFAULT_KEY): "default", digest(PROFILE_KEY): "profile"}
         return {
             "keys": sorted({names.get(s.key_digest, s.key_digest) for s in seen}),
             "routes": sorted({f"{s.method} {s.path}{':' + s.action if s.action else ''}" for s in seen}),
@@ -322,7 +338,9 @@ class World:
     def status(self, home: Path) -> list[dict[str, Any]]:
         path = home / "ctx_state" / "access"
         out = []
-        for file in sorted(path.glob("*.json")) if path.is_dir() else []:
+        if not path.is_dir():
+            return out
+        for file in sorted(path.glob("*.json")):
             data = json.loads(file.read_text(encoding="utf-8"))
             out.append({"file": file.name, "state": data.get("state"), "base": data.get("base_blocks")})
         return out
@@ -704,6 +722,157 @@ def scenario_available(world: World) -> dict[str, Any]:
     return out
 
 
+def _member_turn_markers(world: World, runner, source, key: str) -> dict[str, Any]:
+    """One member turn in two phases: setup (the base-block hook) and the agent build (``initialize``,
+    then a prefetch); ctx's requests are counted per phase."""
+    from gateway.run import _async_profile_runtime_scope
+
+    out: dict[str, Any] = {}
+
+    async def turn():
+        with patch("gateway.run._gateway_runner_ref", lambda: runner):
+            async with _async_profile_runtime_scope(world.members):
+                with _turn_env(runner, source, key):
+                    world.fake.reset_counters()
+                    out["pinned"] = await world.setup_prompt(runner, source, key)
+                    out["hook_requests"] = world.requests()
+                    world.fake.reset_counters()
+                    world.inits.clear()
+                    started = time.monotonic()
+                    agent = world.build_agent(
+                        "discord", session_id=key.rsplit(":", 1)[-1], gateway_session_key=key, user_id=MEMBER
+                    )
+                    out["build_seconds"] = round(time.monotonic() - started, 3)
+                    manager = agent._memory_manager
+                    out["prefetch"] = manager.prefetch_all("what are the house rules?") if manager else None
+                    out["tools"] = sorted(
+                        schema.get("name", "?")
+                        for provider in (manager.providers if manager else [])
+                        for schema in (provider.get_tool_schemas() or [])
+                    )
+                    out["inits"] = list(world.inits)
+                    out["build_requests"] = world.requests()
+                    with contextlib.suppress(Exception):
+                        agent.close()
+
+    asyncio.run(turn())
+    return out
+
+
+def scenario_markers(world: World) -> dict[str, Any]:
+    """New (fba2ac70): a session of a governed group is served only once its markers are on disk. The
+    write is made impossible for root by a lock another holder keeps (``flock`` on the markers' lock file,
+    the plugin's ``_markers_lock`` waits and gives up): the first member session is refused; once the
+    lock is free, the next session binds and the markers are on disk."""
+    import fcntl
+
+    state = world.members / "ctx_state"
+    state.mkdir(parents=True, exist_ok=True)
+    out: dict[str, Any] = {}
+    with _served(world):
+        world.discover()
+        access = _plugin_access_module()
+        markers = world.members / access.MARKERS_FILE
+        runner = world.runner()
+        source = world.inbound(runner, MEMBER, roles={GUILD})
+
+        async def admit():
+            with patch("gateway.run._gateway_runner_ref", lambda: runner):
+                return await world.admitted(runner, source)
+
+        out["admitted"] = asyncio.run(admit())
+        holder = os.open(str(state / access._MARKERS_LOCK_FILE), os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(holder, fcntl.LOCK_EX)
+            out["locked"] = _member_turn_markers(world, runner, source, "agent:members:discord:group:s-m1")
+            out["locked"]["markers_file"] = markers.exists()
+            out["locked"]["status"] = world.status(world.members)
+        finally:
+            os.close(holder)
+        out["free"] = _member_turn_markers(world, runner, source, "agent:members:discord:group:s-m2")
+        out["free"]["markers"] = json.loads(markers.read_text(encoding="utf-8")) if markers.exists() else None
+        out["free"]["status"] = world.status(world.members)
+    return out
+
+
+def scenario_markers_file(world: World) -> dict[str, Any]:
+    """The other root-proof way to make the markers unwritable: ``ctx_state`` is a file. The read-back
+    then fails as well and counts as both markers set (``read_markers``)."""
+    (world.members / "ctx_state").write_text("not a directory\n", encoding="utf-8")
+    out: dict[str, Any] = {}
+    with _served(world):
+        world.discover()
+        access = _plugin_access_module()
+        runner = world.runner()
+        source = world.inbound(runner, MEMBER, roles={GUILD})
+
+        async def admit():
+            with patch("gateway.run._gateway_runner_ref", lambda: runner):
+                return await world.admitted(runner, source)
+
+        out["admitted"] = asyncio.run(admit())
+        out["turn"] = _member_turn_markers(world, runner, source, "agent:members:discord:group:s-f1")
+        read = access.read_markers(str(world.members))
+        out["read_markers"] = {"restricted_seen": read.restricted_seen, "governed_seen": read.governed_seen}
+    return out
+
+
+def scenario_hygiene(world: World) -> dict[str, Any]:
+    """New (5fc7db57): the gateway's hygiene agent (``_hmwa_hygiene_build_agent``, built without a platform:
+    Hermes passes ``cli`` to ``initialize``) of a session without an access group, in a profile with
+    ``ungoverned: local``, ``compression.checkpoint_required`` and a default key: ``off``, no request. Built
+    inside the turn's session variables, as ``_hmwa_prepare_turn`` binds them before its hygiene (and, as a
+    contrast, outside them)."""
+    from gateway.config import Platform
+    from gateway.run import _async_profile_runtime_scope
+
+    out: dict[str, Any] = {}
+    with _served(world):
+        world.discover()
+        runner = world.runner()
+        runner.session_store = runner._session_db_pinned = None  # no store (persistence None): an empty prompt
+        adapter = world.inbound(runner, OWNER)  # registers the adapter; the source below is a direct message
+        del adapter
+        dm = runner.adapters[Platform.DISCORD].build_source(
+            chat_id="800000000000000008", chat_type="dm", user_id=OWNER, guild_id=None
+        )
+        other = runner.adapters[Platform.DISCORD].build_source(
+            chat_id=CHAT, chat_type="group", user_id=OWNER, guild_id="100000000000000009"
+        )
+        runtime = {"api_key": "test-key-1234567890", "base_url": "http://127.0.0.1:9/v1"}
+
+        async def hygiene(label, source, *, bound=True):
+            key = f"agent:main:discord:{source.chat_type}:{source.chat_id}"
+            entry = SimpleNamespace(session_id=f"s-hyg-{label}")
+            world.inits.clear()
+            world.fake.reset_counters()
+            with patch("gateway.run._gateway_runner_ref", lambda: runner):
+                async with _async_profile_runtime_scope(world.home):
+                    with _turn_env(runner, source, key) if bound else contextlib.nullcontext():
+                        with (
+                            patch("tools.schemas.get_tool_definitions", return_value=[]),
+                            patch("tools.schemas.check_toolset_requirements", return_value={}),
+                            patch("agent.process_bootstrap.OpenAI"),
+                        ):
+                            agent, _db = await runner._hmwa_hygiene_build_agent("m", dict(runtime), entry)
+            out[label] = {
+                "agent_platform": agent.platform,
+                "provider_loaded": agent._memory_manager is not None,
+                "inits": list(world.inits),
+                "requests": world.requests(),
+            }
+            with contextlib.suppress(Exception):
+                agent.close()
+
+        async def run():
+            await hygiene("dm", dm)
+            await hygiene("ungoverned_server", other)
+            await hygiene("dm_unbound", dm, bound=False)
+
+        asyncio.run(run())
+    return out
+
+
 SCENARIOS = {
     "load": (scenario_load, {}),
     "gateway": (scenario_gateway, {}),
@@ -712,6 +881,9 @@ SCENARIOS = {
     "delegate": (scenario_delegate, {"checkpoint_required": True}),
     "r7": (scenario_r7, {}),
     "available": (scenario_available, {}),
+    "markers": (scenario_markers, {"member_recall": True}),
+    "markers_file": (scenario_markers_file, {"member_recall": True}),
+    "hygiene": (scenario_hygiene, {"checkpoint_required": True, "default_ungoverned": "local", "default_key": True}),
 }
 
 
