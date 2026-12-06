@@ -706,7 +706,7 @@ def _write_env_line(home: str, name: str, value: str) -> None:
     finally:
         reset_hermes_home_override(token)
     if _env_values(home).get(name) != value:
-        raise OSError(f"{name} is set by more than one line of the profile's .env, and a later one wins")
+        raise OSError(f"{name} is set by more than one line of the profile's .env, and a later one wins: keep one")
 
 
 class _Busy(Exception):
@@ -918,10 +918,17 @@ def _cmd_provision(args: argparse.Namespace, home: str) -> int:
     print(f"access provision — {platform}:{scope_id} · group {group} · profile {profile}")
     env_path = Path(home) / ".env"
     try:  # the .env is read before ctx is asked: a key nobody can store is not created
-        if env_path.exists():
-            env_path.read_text(encoding="utf-8")
+        env_text = env_path.read_text(encoding="utf-8") if env_path.exists() else ""
     except (OSError, UnicodeDecodeError) as exc:
         print(f"  ✗ {env_path} cannot be read ({type(exc).__name__}); nothing was sent")
+        return 1
+    setters = _env_lines_setting(env_text, variable)
+    if setters > 1:  # Hermes' writer replaces the first of them, and the profile reads the last
+        print(
+            f"  ✗ {variable} is set by {setters} lines of {env_path}: Hermes' .env writer replaces the first, "
+            "the profile reads the last, so a new key would not take effect; keep at most one of these lines, "
+            "then run the command again; nothing was sent"
+        )
         return 1
     try:
         _env_writable(variable)
@@ -1193,6 +1200,22 @@ def _env_values(home: str) -> dict[str, str]:
         return {str(name): str(value) for name, value in load_env_file(path).items()}
     except Exception:
         return {}
+
+
+def _env_lines_setting(text: str, name: str) -> int:
+    """How many lines of a ``.env`` *text* set *name*, read the way Hermes' tokenizer reads them
+    (``agent.secret_scope._parse_env_text``: blank lines and ``#`` comments skipped, an ``export `` prefix
+    and the blanks around the name dropped; the last line wins)."""
+    count = 0
+    for raw in text.removeprefix("﻿").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[len("export ") :].lstrip()
+        key, sep, _value = line.partition("=")
+        count += bool(sep) and key.strip() == name
+    return count
 
 
 def _tenant_slug(url: str, admin_key: str) -> str:

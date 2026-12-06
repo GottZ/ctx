@@ -122,16 +122,31 @@ def test_a_new_env_is_0600_and_an_existing_one_keeps_its_lines_and_mode(ctx, tmp
     assert "readable beyond its owner (mode 640" in capsys.readouterr().out
 
 
-def test_a_variable_set_twice_in_the_env_is_named_and_the_run_can_be_repeated(ctx, tmp_path, capsys):
+def test_a_variable_set_twice_in_the_env_is_named_and_the_run_can_be_repeated(ctx, tmp_path, monkeypatch, capsys):
     """Hermes' writer replaces the first line that sets the variable; a later line would still win when the
-    profile reads the file. The run says so, writes no second key, and its repeat retires the key it made."""
+    profile reads the file. A second line that appears while ctx answers (one set twice beforehand sends
+    nothing, test_access_review_r4c) is named after the write, the run counts as stopped, its repeat sends
+    nothing while both lines stay, and once one is left the repeat retires the key the run made."""
     home = _home(tmp_path)
-    (home / ".env").write_text(f"{VAR}=\nKEEP=1\n{VAR}=\n", encoding="utf-8")
+    (home / ".env").write_text(f"{VAR}=\nKEEP=1\n", encoding="utf-8")
+    real = cli._manage_once
+
+    def edited_meanwhile(url, key, payload):
+        answer = real(url, key, payload)
+        if payload.get("action") == "keyset-provision":
+            with (home / ".env").open("a", encoding="utf-8") as handle:
+                handle.write(f"{VAR}=\n")
+        return answer
+
+    monkeypatch.setattr(cli, "_manage_once", edited_meanwhile)
     rc = _provision(home)
+    monkeypatch.setattr(cli, "_manage_once", real)
     out = capsys.readouterr().out
-    assert rc == 1 and VAR in out and "again" in out, out
+    assert rc == 1 and VAR in out and "keep one" in out and "again" in out, out
     (made,) = _active(ctx)
     assert cli._stopped_runs(str(home))[LABEL].get("id") == made.id
+    assert _provision(home) == 1 and "nothing was sent" in capsys.readouterr().out
+    assert made.active and len([key for key in ctx.keys.values() if key.label == LABEL]) == 1
     (home / ".env").write_text("KEEP=1\n", encoding="utf-8")
     assert _provision(home) == 0
     (active,) = _active(ctx)
