@@ -55,6 +55,10 @@ func TestC3ReplaceLabelNeverRevokesAnAdministrativeKey(t *testing.T) {
 		if r.status != http.StatusConflict {
 			t.Errorf("%s: HTTP %d %s, want 409", tc.what, r.status, r.raw)
 		}
+		// The same form as the refusal of a taken label: the labels named.
+		if got := fmt.Sprint(r.body["labels"]); got != "["+tc.label+"]" {
+			t.Errorf("%s: the refusal names labels %s, want [%s]", tc.what, got, tc.label)
+		}
 		w.wantUnchanged(t, tc.what, scopes, labels)
 	}
 	for key, name := range map[string]string{w.owner: "owner", tadmin: "admin"} {

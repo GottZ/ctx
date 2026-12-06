@@ -472,7 +472,7 @@ func TestKeysetSixtyFourCost(t *testing.T) {
 		t.Fatalf("the same 64 labels again: err %v, want ErrKeysetLabelTaken", err)
 	}
 	t.Logf("the same set again, refused by the label check (64 labels taken): %v", time.Since(t0))
-	rows, err = pool.Query(ctx, `EXPLAIN (ANALYZE, BUFFERS) SELECT array_agg(DISTINCT label ORDER BY label) FROM context_api_keys
+	rows, err = pool.Query(ctx, `EXPLAIN (ANALYZE, BUFFERS) SELECT array_agg(DISTINCT label::text COLLATE "C" ORDER BY label::text COLLATE "C") FROM context_api_keys
 		  WHERE tenant_id = $1::uuid AND active AND label = ANY($2::text[])`, tid, labels)
 	if err != nil {
 		t.Fatal(err)

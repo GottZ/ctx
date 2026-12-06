@@ -50,6 +50,17 @@ func TestC3ALabelAnActiveKeyCarriesRefusesTheSet(t *testing.T) {
 	}
 	w.wantUnchanged(t, "after the second refused set", scopes, labels)
 
+	// The label is checked before the set's scopes and limits: a set that
+	// would also fail on another tenant's scope gets the label's 409, not the
+	// scope's 403.
+	r = w.manage(t, c3AdminKey, map[string]any{"action": "tenant-create", "data": map[string]any{"slug": "c3l", "display_name": "C3 other"}}).must(t, "second tenant")
+	foreign, _ := r.body["scope"].(string)
+	r = w.provision(t, w.owner, nil, c3Key(label, "members", []string{foreign}, nil, "required"))
+	if got := fmt.Sprint(r.body["labels"]); r.status != http.StatusConflict || got != "["+label+"]" {
+		t.Errorf("a taken label and a foreign scope: HTTP %d labels %s, want 409 and [%s] (the label first)", r.status, got, label)
+	}
+	w.wantUnchanged(t, "after the label-and-scope refusal", scopes, labels)
+
 	// A deactivated key of the label does not count: after a revoke the set
 	// goes through without replace_label (the rerun after a rotation).
 	w.manage(t, w.owner, map[string]any{"action": "api-key-delete", "data": map[string]any{"id": ids[label]}}).must(t, "revoke the first key")

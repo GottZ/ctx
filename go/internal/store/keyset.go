@@ -335,9 +335,10 @@ func keysetScopesTx(ctx context.Context, tx pgx.Tx, tenantID string, scopes []st
 	return listed, nil
 }
 
-// keysetLabelsTakenSQL lists, sorted, the labels of a set that an active key
-// of the tenant already carries.
-const keysetLabelsTakenSQL = `SELECT coalesce(array_agg(DISTINCT label::text ORDER BY label::text), '{}'::text[])
+// keysetLabelsTakenSQL lists, sorted bytewise (COLLATE "C", the same order on
+// every database), the labels of a set that an active key of the tenant
+// already carries.
+const keysetLabelsTakenSQL = `SELECT coalesce(array_agg(DISTINCT label::text COLLATE "C" ORDER BY label::text COLLATE "C"), '{}'::text[])
   FROM context_api_keys
  WHERE tenant_id = $1::uuid AND active AND label = ANY($2::text[])`
 
