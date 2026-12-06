@@ -530,3 +530,49 @@ def test_without_a_file_lock_provision_sends_nothing(ctx, tmp_path, monkeypatch,
     assert _provision(home, "members") == 1
     assert "no file lock" in capsys.readouterr().out
     assert ctx.count() == 0 and not (home / ".env").exists()
+
+
+# -- finding 4816373581: a rotation's repeat deactivates no key it cannot place ------------------
+
+
+def test_a_rotation_s_repeat_does_not_deactivate_the_key_another_machine_made_since(ctx, tmp_path, monkeypatch, capsys):
+    """Machine A's rotation made key K and stopped before its line. On machine B the operator replaced
+    the group's key by hand since (K deactivated, a first run made K'). The same command again on A,
+    ``--replace`` included, must not deactivate K' by the label."""
+    host_a, host_b = _home(tmp_path / "host-a"), _home(tmp_path / "host-b")
+    assert _provision(host_a, "members") == 0
+    real = cli._write_env_line
+
+    def broken(home, name, value):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(cli, "_write_env_line", broken)
+    assert _provision(host_a, "members", "--replace") == 1
+    monkeypatch.setattr(cli, "_write_env_line", real)
+    (stopped,) = [key for key in _labelled(ctx) if key.active]
+    stopped.active = False  # by hand on machine B, then its first run
+    assert _provision(host_b, "members") == 0
+    (b_key,) = [key for key in _labelled(ctx) if key.active]
+    capsys.readouterr()
+    assert _provision(host_a, "members", "--replace") == 1
+    out = capsys.readouterr().out
+    assert b_key.id in out and "no record" in out, out
+    assert b_key.active and _env(host_b) == f"CTX_KEY_111_MEMBERS={b_key.secret}\n"
+
+
+def test_two_rotations_of_a_label_no_key_carries_are_decided_by_ctx(ctx, tmp_path, monkeypatch, capsys):
+    """Two machines rotate a label whose key is gone (no active key, nothing to prove). Rotation A passed
+    its check and is about to send; rotation B runs whole meanwhile. A found no key to replace, so it sends
+    no ``replace_label``: ctx refuses it (the label is taken now) instead of deactivating B's key."""
+    host_a, host_b = _home(tmp_path / "host-a"), _home(tmp_path / "host-b")
+    gate = _Gate(monkeypatch, "before")
+    result = gate.start(lambda: _provision(host_a, "members", "--replace"))
+    assert _provision(host_b, "members", "--replace") == 0
+    capsys.readouterr()
+    gate.finish()
+    assert result == [1]
+    out = capsys.readouterr().out
+    assert "nothing was created" in out and LABEL in out and "made after this run's check" in out, out
+    (b_key,) = [key for key in _labelled(ctx) if key.active]
+    assert _env(host_b) == f"CTX_KEY_111_MEMBERS={b_key.secret}\n" and not (host_a / ".env").exists()
+    assert [call["data"]["keys"][0]["replace_label"] for call in _sent(ctx, "keyset-provision")] == [False, False]

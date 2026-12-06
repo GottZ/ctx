@@ -1025,7 +1025,7 @@ def _provision_locked(
         )
         return 1
     try:
-        conflict, stopped_keys = _key_conflict(
+        conflict, found = _key_conflict(
             url,
             admin_key,
             slug=slug,
@@ -1048,6 +1048,9 @@ def _provision_locked(
     if conflict:
         print(f"  ✗ {conflict}. Nothing was created")
         return 1
+    # --replace: the keys the check proved this group's, which replace_label deactivates (none found: no
+    # replace_label, so a key made since by anyone is ctx's 409, not deactivated); else the stopped run's
+    replace_label, stopped_keys = (bool(found), []) if args.replace else (False, found)
     for key_id in stopped_keys:  # the key a stopped run of this home made, by id (never the label's others)
         retire = {"action": "api-key-update", "data": {"id": key_id, "active": False}}
         try:
@@ -1078,7 +1081,7 @@ def _provision_locked(
                     "allowed_scopes": [knowledge, *extra],
                     "write_scopes": [],
                     "scope_narrowing": "required",
-                    "replace_label": bool(args.replace),  # a first run or a repeat deactivates no key of the label
+                    "replace_label": replace_label,  # a first run or a repeat deactivates no key of the label
                 }
             ],
         },
@@ -1093,13 +1096,14 @@ def _provision_locked(
         if exc.status is not None and 400 <= exc.status < 500:
             with contextlib.suppress(OSError):  # nothing was made: no stopped run to repeat
                 _record_run(home, label, sent=False)
-            taken = exc.labels if isinstance(exc, _LabelsTaken) and not args.replace else []
+            taken = exc.labels if isinstance(exc, _LabelsTaken) and not replace_label else []
             if taken:  # without replace_label: an active key of the tenant carries the label (ctx's lock decided)
                 print(
                     f"  ✗ ctx refused the key set, nothing was created: an active key of the tenant already carries "
-                    f"the label {', '.join(taken)}. For a new key of this same group run it again with --replace (the "
-                    f"earlier key is deactivated); otherwise another group of this server and profile, or another "
-                    f"machine with a profile of this name, holds the label: give this group a profile of its own"
+                    f"the label {', '.join(taken)}, made after this run's check (another group of this server and "
+                    f"profile, or another machine with a profile of this name). Run it again to see that key: a key "
+                    f"this profile recorded for this group is rotated with --replace, any other is named with the way "
+                    f"to replace it by hand (or give this group a profile of its own)"
                 )
             else:
                 print(f"  ✗ ctx refused the key set, nothing was created: {cause}")
@@ -1107,7 +1111,8 @@ def _provision_locked(
             print(
                 f"  ✗ no clear answer from ctx ({cause}): whether the key set was created is unknown (with "
                 "--replace, the earlier key of this label may be inactive now). Run the same command again: it "
-                "deactivates the key this run may have made, so one key stays active and lands in the .env"
+                "deactivates the key this run may have made and no key it cannot tie to this group, so one key "
+                "stays active and lands in the .env"
             )
         return 1
     keys = answer.get("keys")
@@ -1146,7 +1151,7 @@ def _provision_locked(
         print(f"  ctx scope {entry.get('scope')} ({'created' if entry.get('created') else 'there already'})")
     print(
         f"  key: {variable} in {env_path} (label {label}, key digest {narrowing.key_digest(secret)})"
-        + ("; an earlier key of this label is inactive now" if args.replace else "")
+        + ("; an earlier key of this label is inactive now" if replace_label else "")
     )
     print(
         f"  sessions bound with an earlier key of this label lose ctx until their agent is rebuilt; "
@@ -1209,17 +1214,20 @@ def _key_conflict(
     group: tuple[str, str, str],
 ) -> tuple[str, list[str]]:
     """Why this set would replace something it must not, from ctx's own list of the tenant's active keys
-    (``api-key-list`` with the tenant-admin key; ``""``: nothing), and the id of the key a stopped run
-    of this home left (to retire before the set). A key serves one group per server and profile: its
-    label names them, its home is the group's scope; which group (*group*: platform, server id, name as
-    given) only this home's records tell (*made*, :data:`KEYS_FILE`). Refused: (1) the label's key homed
-    in another group's scope; (2) the group's scope homing a key of another label (another server, profile
-    or group whose name maps to the same scope); (3) a key of the label recorded here for another group
-    (``a_b`` and ``a-b`` share scope and label); with *replace*, (4) a key of the label neither recorded
-    here for this group nor left by this group's stopped run — the way by hand is named; without
-    *replace*, (5) a key of this group in the ``.env`` already (rotation is asked for, not done by a
-    repeat), (6) a key of the label that is no member key, (7) a key of the label that the ``.env`` does
-    not hold and the note of this group's stopped run (*stopped*, see :func:`_left_by`) does not explain.
+    (``api-key-list`` with the tenant-admin key; ``""``: nothing), and the ids of the keys the set
+    replaces: with *replace* the label's keys proven this group's (``replace_label`` deactivates them; none,
+    no ``replace_label``), without it the key a stopped run of this home left (to retire before the set).
+    A key serves one group per server and profile: its label names them, its home is the group's scope;
+    which group (*group*: platform, server id, name as given) only this home's records tell (*made*,
+    :data:`KEYS_FILE`). Refused: (1) the label's key homed in another group's scope; (2) the group's scope
+    homing a key of another label (another server, profile or group whose name maps to the same scope);
+    (3) a key of the label recorded here for another group (``a_b`` and ``a-b`` share scope and label);
+    (4) a ``.env`` variable that holds a key recorded for another group (it names the server id, not the
+    platform); with *replace*, (5) a variable holding a key without a record, or a key of the label neither
+    recorded here for this group nor left by this group's stopped run — the way by hand is named; without
+    *replace*, (6) a key in the variable already (rotation is asked for, not done by a repeat), (7) a key
+    of the label that is no member key, (8) a key of the label that the ``.env`` does not hold and the
+    note of this group's stopped run (*stopped*, see :func:`_left_by`) does not explain.
     The key the note explains is the stopped run's: the repeat retires it by id, without
     ``replace_label`` (only *replace* sends it), so it never deactivates another group's key, and ctx
     takes the new set (a deactivated key does not hold the label)."""
@@ -1281,7 +1289,7 @@ def _key_conflict(
                     f"with a profile of this name, a key made by hand, or a group whose name gives the same scope)",
                     variable,
                 ), []
-        return "", []
+        return "", [str(key.get("id") or "") for key in held]
     if env_value and owner is None:
         return _by_hand(
             f"{variable} in the profile's .env holds a key (digest {narrowing.key_digest(env_value)}) that this "

@@ -625,27 +625,28 @@ takes `-p`/`--profile` before the plugin sees it). The plugin never reads the co
   with and without it. A key without such a record (another machine, a key made by hand) is refused with
   the way to replace it by hand: check it with `ctx manage api-key-list`, deactivate it with `ctx manage
   api-key-update` and `active=false`, remove the line from the `.env`, and run `provision` again without
-  `--replace`. Only `--replace` sends `replace_label`, so a first run deactivates no key,
-  and ctx refuses its set while an active key carries the label (409 naming the labels; the command
-  then says to use `--replace` for the same group, or a profile of its own when another group or
-  machine holds the label). A key of the label that the `.env` does not hold is refused as well
+  `--replace`. Only `--replace` sends `replace_label`, and only when its check found this group's key, so
+  a first run deactivates no key, and ctx refuses a set without it while an active key carries the
+  label (409 naming the labels: a key made after the check; run the command again to see whose it is).
+  A key of the label that the `.env` does not hold is refused as well
   (another machine with a profile of this name), unless a run of this profile left it: the profile
   notes in `ctx_state/access-provision.pending` that it sent a set and, once ctx answered, the key's
   id, until the set's `.env` line is written. Nothing is written when ctx refuses (a 4xx answer; a
   reached `max_keys` or `max_scopes` answers 429). Without a clear answer (no answer in time, a 5xx or
   a proxy error) the set may have been created (with `--replace`, the earlier key of the label may
-  already be inactive): run the same command again — it deactivates by id the key the note explains
-  (the noted id, or without one a member key of the label in the group's scope that ctx made within
-  5 minutes of the noted time, by ctx's and this computer's clocks), then asks for a new key, so one
-  key per label stays active and lands in the `.env`; a key it cannot place that way is refused like
-  another machine's. Runs in one profile home take turns under `ctx_state/access-provision.lock`, held
+  already be inactive): run the same command again — without `--replace` it deactivates by id the key
+  the note explains (the noted id, or without one a member key of the label in the group's scope that
+  ctx made within 5 minutes of the noted time, by ctx's and this computer's clocks), then asks for a new
+  key; with `--replace` it rotates only keys recorded for this group or explained by that note. Either
+  way one key per label stays active and lands in the `.env`, and a key it cannot place (one another
+  machine made since, or one replaced by hand) is refused with the way to check it, never deactivated. Runs in one profile home take turns under `ctx_state/access-provision.lock`, held
   from the check to the `.env` line: a second run sees what the first committed, and the `.env` ends
   with the key ctx committed last. A run that cannot have the lock within 5 s, or on a platform or file
   system without file locks, sends nothing. Two machines share no lock, but ctx decides the label under
   its tenant lock: of two first runs at the same moment one gets the key and the other the refusal.
-  Still open across machines: two rotations with `--replace` leave one machine with a deactivated key;
-  and a key of the label the other machine made within those 5 minutes of a run here whose answer was
-  lost is taken for that run's key when the run is repeated here. Sessions bound with an earlier
+  Two rotations of a label no active key carries send no `replace_label` and are decided the same
+  way. Still open across machines: a key of the label the other machine made within those 5 minutes of
+  a run here whose answer was lost is taken for that run's key when the run is repeated here. Sessions bound with an earlier
   key lose ctx until their agent is rebuilt; raising `ctx_checkpoint.base_rev` of the group rebuilds
   them at once. Refused before any request: a server id
   or group name no scope or variable name can hold, a `--profile` other than the profile the command
