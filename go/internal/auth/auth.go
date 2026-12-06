@@ -47,7 +47,35 @@ type AuthResult struct {
 	// sole authorisation decision. Achse 03 (token) and 05 (session) resolve
 	// their AuthResult through the SAME ctx_auth_by_id(uuid) SQL sibling.
 	PrincipalID string
+	// Narrowed is the request's per-request narrowing (Achse 02 C-1): nil for an
+	// unnarrowed request. Only the Auth middleware sets it, and only on the
+	// AuthResult it hands to the handlers; the request key that store writes
+	// recheck (store.WithRequestKey) stays the unnarrowed key's.
+	Narrowed *Narrowing
+	// ScopeNarrowing is the key's scope_narrowing column (Achse 02 C-2):
+	// ScopeNarrowingOptional or ScopeNarrowingRequired. "" reads as optional.
+	ScopeNarrowing string
 }
+
+// Narrowing is a request's narrowing (Achse 02 C-1). Read is the read set of
+// this request, in header order; Write is its write scope ("" = the request
+// writes nothing); Writable is the write set handed to the block write gate
+// ([Write] when the request has a write scope, else empty). A write scope the
+// UNNARROWED key cannot write, or one outside Read, never gets here: the
+// narrowing is refused (403 scope_denied) before an AuthResult carries it.
+type Narrowing struct {
+	Read     []string
+	Write    string
+	Writable []string
+}
+
+// The values of a key's scope_narrowing (Achse 02 C-2): an optional key may
+// narrow a request, a required key answers nothing but GET /api/whoami
+// without a narrowing.
+const (
+	ScopeNarrowingOptional = "optional"
+	ScopeNarrowingRequired = "required"
+)
 
 // SanitizeKey strips all non-hex characters from an API key.
 func SanitizeKey(raw string) string {
@@ -85,32 +113,34 @@ func Authenticate(ctx context.Context, pool *pgxpool.Pool, apiKey string) (*Auth
 		readScopes    []string
 		isValid       bool
 		isAdmin       bool
-		tenantID      *string // nullable UUID (NULL in the miss/suspended sentinel paths)
-		tenantRole    string  // never NULL ('' in the sentinel paths)
+		tenantID      *string  // nullable UUID (NULL in the miss/suspended sentinel paths)
+		tenantRole    string   // never NULL ('' in the sentinel paths)
 		writeScopes   []string // 078 (E4b): RAW write-scope set; '{}' in the sentinel paths
 		confirmWrites bool     // 090 (D-W4): per-key confirm opt-in; false in the sentinel paths
 		principalID   *string  // 095 (F2): nullable UUID (NULL in the sentinel paths)
+		narrowing     string   // 198 (Achse 02 C-2): optional|required; 'required' in the sentinel paths
 	)
 
-	// principal_id is the LAST ctx_auth column (095, appended after
-	// confirm_writes so this named SELECT stays valid across the DROP+CREATE).
+	// scope_narrowing is the LAST ctx_auth column (198, appended after
+	// principal_id so this named SELECT stays valid across the DROP+CREATE).
 	err := pool.QueryRow(ctx,
-		`SELECT api_key_id, home_scope, allowed_scopes, read_scopes, is_valid, is_admin, tenant_id, tenant_role, write_scopes, confirm_writes, principal_id FROM ctx_auth($1)`,
+		`SELECT api_key_id, home_scope, allowed_scopes, read_scopes, is_valid, is_admin, tenant_id, tenant_role, write_scopes, confirm_writes, principal_id, scope_narrowing FROM ctx_auth($1)`,
 		apiKey,
-	).Scan(&apiKeyID, &homeScope, &allowedScopes, &readScopes, &isValid, &isAdmin, &tenantID, &tenantRole, &writeScopes, &confirmWrites, &principalID)
+	).Scan(&apiKeyID, &homeScope, &allowedScopes, &readScopes, &isValid, &isAdmin, &tenantID, &tenantRole, &writeScopes, &confirmWrites, &principalID, &narrowing)
 	if err != nil {
 		return nil, fmt.Errorf("auth: query ctx_auth: %w", err)
 	}
 
 	result := &AuthResult{
-		HomeScope:     homeScope,
-		AllowedScopes: allowedScopes,
-		ReadScopes:    readScopes,
-		IsValid:       isValid,
-		IsAdmin:       isAdmin,
-		TenantRole:    Role(tenantRole), // text column → named Role type (domain pinned to 059 CHECK, K4)
-		WriteScopes:   writeScopes,
-		ConfirmWrites: confirmWrites,
+		HomeScope:      homeScope,
+		AllowedScopes:  allowedScopes,
+		ReadScopes:     readScopes,
+		IsValid:        isValid,
+		IsAdmin:        isAdmin,
+		TenantRole:     Role(tenantRole), // text column → named Role type (domain pinned to 059 CHECK, K4)
+		WriteScopes:    writeScopes,
+		ConfirmWrites:  confirmWrites,
+		ScopeNarrowing: narrowing,
 	}
 
 	if apiKeyID != nil {
@@ -151,25 +181,27 @@ func AuthenticateByID(ctx context.Context, pool *pgxpool.Pool, apiKeyID string) 
 		writeScopes   []string
 		confirmWrites bool
 		principalID   *string
+		narrowing     string
 	)
 
 	err := pool.QueryRow(ctx,
-		`SELECT api_key_id, home_scope, allowed_scopes, read_scopes, is_valid, is_admin, tenant_id, tenant_role, write_scopes, confirm_writes, principal_id FROM ctx_auth_by_id($1::uuid)`,
+		`SELECT api_key_id, home_scope, allowed_scopes, read_scopes, is_valid, is_admin, tenant_id, tenant_role, write_scopes, confirm_writes, principal_id, scope_narrowing FROM ctx_auth_by_id($1::uuid)`,
 		apiKeyID,
-	).Scan(&keyID, &homeScope, &allowedScopes, &readScopes, &isValid, &isAdmin, &tenantID, &tenantRole, &writeScopes, &confirmWrites, &principalID)
+	).Scan(&keyID, &homeScope, &allowedScopes, &readScopes, &isValid, &isAdmin, &tenantID, &tenantRole, &writeScopes, &confirmWrites, &principalID, &narrowing)
 	if err != nil {
 		return nil, fmt.Errorf("auth: query ctx_auth_by_id: %w", err)
 	}
 
 	result := &AuthResult{
-		HomeScope:     homeScope,
-		AllowedScopes: allowedScopes,
-		ReadScopes:    readScopes,
-		IsValid:       isValid,
-		IsAdmin:       isAdmin,
-		TenantRole:    Role(tenantRole),
-		WriteScopes:   writeScopes,
-		ConfirmWrites: confirmWrites,
+		HomeScope:      homeScope,
+		AllowedScopes:  allowedScopes,
+		ReadScopes:     readScopes,
+		IsValid:        isValid,
+		IsAdmin:        isAdmin,
+		TenantRole:     Role(tenantRole),
+		WriteScopes:    writeScopes,
+		ConfirmWrites:  confirmWrites,
+		ScopeNarrowing: narrowing,
 	}
 
 	if keyID != nil {

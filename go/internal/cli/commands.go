@@ -1348,9 +1348,10 @@ func keysCmd(getClient func() (*Client, error)) *cobra.Command {
 
 func keysCreateCmd(getClient func() (*Client, error)) *cobra.Command {
 	var (
-		homeScope     string
-		allowedScopes []string
-		writeScopes   []string
+		homeScope        string
+		allowedScopes    []string
+		writeScopes      []string
+		requireNarrowing bool
 	)
 	cmd := &cobra.Command{
 		Use:   "create <label>",
@@ -1358,6 +1359,7 @@ func keysCreateCmd(getClient func() (*Client, error)) *cobra.Command {
 		Example: `  ctx keys create bench-crag --home crag
   ctx keys create work-key --home work --allowed shared,work
   ctx keys create writer --home private --allowed shared,work --write work
+  ctx keys create group-key --home members --allowed knowledge --require-narrowing
   ctx keys create temp --home private --allowed shared`,
 		Args: cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -1381,6 +1383,11 @@ func keysCreateCmd(getClient func() (*Client, error)) *cobra.Command {
 			if len(writeScopes) > 0 {
 				data["write_scopes"] = writeScopes
 			}
+			// scope_narrowing (198): the key answers only requests that name
+			// their scopes (X-Context-Read-Scopes), whoami excepted.
+			if requireNarrowing {
+				data["scope_narrowing"] = "required"
+			}
 			resp, err := c.Post("manage", map[string]any{
 				"action": "api-key-create",
 				"data":   data,
@@ -1389,12 +1396,13 @@ func keysCreateCmd(getClient func() (*Client, error)) *cobra.Command {
 				return err
 			}
 			var result struct {
-				ID            string   `json:"id"`
-				Label         string   `json:"label"`
-				HomeScope     string   `json:"home_scope"`
-				AllowedScopes []string `json:"allowed_scopes"`
-				WriteScopes   []string `json:"write_scopes"`
-				ApiKey        string   `json:"api_key"`
+				ID             string   `json:"id"`
+				Label          string   `json:"label"`
+				HomeScope      string   `json:"home_scope"`
+				AllowedScopes  []string `json:"allowed_scopes"`
+				WriteScopes    []string `json:"write_scopes"`
+				ScopeNarrowing string   `json:"scope_narrowing"`
+				ApiKey         string   `json:"api_key"`
 			}
 			if err := json.Unmarshal(resp, &result); err != nil {
 				PrintJSON(resp)
@@ -1408,6 +1416,9 @@ func keysCreateCmd(getClient func() (*Client, error)) *cobra.Command {
 			fmt.Printf("  home_scope:     %s\n", result.HomeScope)
 			fmt.Printf("  allowed_scopes: %v\n", result.AllowedScopes)
 			fmt.Printf("  write_scopes:   %v\n", result.WriteScopes)
+			if result.ScopeNarrowing != "" {
+				fmt.Printf("  scope_narrowing: %s\n", result.ScopeNarrowing)
+			}
 			fmt.Printf("  api_key:        %s\n", result.ApiKey)
 			fmt.Printf("\n  Save the key now — it cannot be retrieved later.\n")
 			return nil
@@ -1416,6 +1427,7 @@ func keysCreateCmd(getClient func() (*Client, error)) *cobra.Command {
 	cmd.Flags().StringVar(&homeScope, "home", "", "home_scope for the new key (REQUIRED, e.g. 'private', 'work', 'crag')")
 	cmd.Flags().StringSliceVar(&allowedScopes, "allowed", nil, "additional allowed read scopes (comma-separated, default: shared)")
 	cmd.Flags().StringSliceVar(&writeScopes, "write", nil, "additional write scopes (comma-separated; must be ⊆ home + allowed) [078]")
+	cmd.Flags().BoolVar(&requireNarrowing, "require-narrowing", false, "the key answers only requests that name their scopes (X-Context-Read-Scopes); whoami excepted [198]")
 	return cmd
 }
 
@@ -1446,13 +1458,14 @@ func keysListRun(getClient func() (*Client, error)) error {
 	}
 	var result struct {
 		Keys []struct {
-			ID            string   `json:"id"`
-			Label         string   `json:"label"`
-			HomeScope     string   `json:"home_scope"`
-			AllowedScopes []string `json:"allowed_scopes"`
-			WriteScopes   []string `json:"write_scopes"`
-			Active        bool     `json:"active"`
-			CreatedAt     string   `json:"created_at"`
+			ID             string   `json:"id"`
+			Label          string   `json:"label"`
+			HomeScope      string   `json:"home_scope"`
+			AllowedScopes  []string `json:"allowed_scopes"`
+			WriteScopes    []string `json:"write_scopes"`
+			ScopeNarrowing string   `json:"scope_narrowing"`
+			Active         bool     `json:"active"`
+			CreatedAt      string   `json:"created_at"`
 		} `json:"keys"`
 	}
 	if err := json.Unmarshal(resp, &result); err != nil {
@@ -1475,6 +1488,9 @@ func keysListRun(getClient func() (*Client, error)) error {
 		write := ""
 		if len(k.WriteScopes) > 0 {
 			write = fmt.Sprintf("  write=%v", k.WriteScopes)
+		}
+		if k.ScopeNarrowing == "required" {
+			write += "  narrowing=required"
 		}
 		fmt.Printf("  %s  %s  home=%s%s  [%s]  %s\n", k.ID, k.Label, k.HomeScope, write, status, created)
 	}

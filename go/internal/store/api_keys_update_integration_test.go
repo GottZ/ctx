@@ -96,7 +96,7 @@ func TestUpdateApiKey_Integration(t *testing.T) {
 		owner := seedKeyRole(t, pool, "be6w3-lastdemote-o1", tid, "owner", true)
 
 		_, changed, err := store.UpdateApiKey(ctx, pool, owner, tid,
-			false /*isServerAdmin*/, true /*callerMayManageOwner*/, rolePtr("member"), nil, nil, store.AuditStamp{})
+			false /*isServerAdmin*/, true /*callerMayManageOwner*/, rolePtr("member"), nil, nil, nil, store.AuditStamp{})
 		if !errors.Is(err, store.ErrLastOwner) {
 			t.Fatalf("demote last owner err = %v, want ErrLastOwner", err)
 		}
@@ -115,7 +115,7 @@ func TestUpdateApiKey_Integration(t *testing.T) {
 		owner := seedKeyRole(t, pool, "be6w3-lastdeact-o1", tid, "owner", true)
 
 		_, changed, err := store.UpdateApiKey(ctx, pool, owner, tid,
-			false, true, nil, activePtr(false), nil, store.AuditStamp{})
+			false, true, nil, activePtr(false), nil, nil, store.AuditStamp{})
 		if !errors.Is(err, store.ErrLastOwner) {
 			t.Fatalf("deactivate last owner err = %v, want ErrLastOwner", err)
 		}
@@ -149,7 +149,7 @@ func TestUpdateApiKey_Integration(t *testing.T) {
 				// server-admin caller (callerMayManageOwner=true) isolates the
 				// last-owner mechanic from owner-protection / tenant constraint.
 				_, changeds[i], errs[i] = store.UpdateApiKey(ctx, pool, owners[i], "",
-					true /*isServerAdmin*/, true, rolePtr("member"), nil, nil, store.AuditStamp{})
+					true /*isServerAdmin*/, true, rolePtr("member"), nil, nil, nil, store.AuditStamp{})
 			}(i)
 		}
 		wg.Wait()
@@ -181,7 +181,7 @@ func TestUpdateApiKey_Integration(t *testing.T) {
 		keyB := seedKeyRole(t, pool, "be6w3-foreign-bkey", tidB, "admin", true)
 
 		_, changed, err := store.UpdateApiKey(ctx, pool, keyB, tidA,
-			false /*isServerAdmin*/, false /*callerMayManageOwner*/, rolePtr("member"), activePtr(false), nil, store.AuditStamp{})
+			false /*isServerAdmin*/, false /*callerMayManageOwner*/, rolePtr("member"), activePtr(false), nil, nil, store.AuditStamp{})
 		if err != nil {
 			t.Fatalf("foreign-tenant patch err = %v, want nil (no oracle)", err)
 		}
@@ -202,7 +202,7 @@ func TestUpdateApiKey_Integration(t *testing.T) {
 		seedKeyRole(t, pool, "be6w3-ownerprot-o2", tid, "owner", true) // second owner → non-last
 
 		_, changed, err := store.UpdateApiKey(ctx, pool, o1, tid,
-			false /*isServerAdmin*/, false /*callerMayManageOwner = admin*/, nil, activePtr(false), nil, store.AuditStamp{})
+			false /*isServerAdmin*/, false /*callerMayManageOwner = admin*/, nil, activePtr(false), nil, nil, store.AuditStamp{})
 		if !errors.Is(err, store.ErrOwnerProtected) {
 			t.Fatalf("admin deactivate owner err = %v, want ErrOwnerProtected", err)
 		}
@@ -222,7 +222,7 @@ func TestUpdateApiKey_Integration(t *testing.T) {
 		member := seedKeyRole(t, pool, "be6w3-promote-m1", tid, "member", true)
 
 		updated, changed, err := store.UpdateApiKey(ctx, pool, member, tid,
-			false /*isServerAdmin*/, true /*owner caller*/, rolePtr("admin"), nil, nil, store.AuditStamp{})
+			false /*isServerAdmin*/, true /*owner caller*/, rolePtr("admin"), nil, nil, nil, store.AuditStamp{})
 		if err != nil || !changed {
 			t.Fatalf("promote member→admin = (changed=%v, err=%v), want (true, nil)", changed, err)
 		}
@@ -242,7 +242,7 @@ func TestUpdateApiKey_Integration(t *testing.T) {
 		member := seedKeyRole(t, pool, "be6w3-reactivate-m1", tid, "member", false)
 
 		updated, changed, err := store.UpdateApiKey(ctx, pool, member, "",
-			true /*isServerAdmin*/, true, nil, activePtr(true), nil, store.AuditStamp{})
+			true /*isServerAdmin*/, true, nil, activePtr(true), nil, nil, store.AuditStamp{})
 		if err != nil || !changed {
 			t.Fatalf("reactivate key = (changed=%v, err=%v), want (true, nil)", changed, err)
 		}
@@ -268,16 +268,19 @@ func TestUpdateApiKey_ServerAdminProtected(t *testing.T) {
 
 	empty := []string{}
 	patches := []struct {
-		name        string
-		role        *string
-		active      *bool
-		writeScopes *[]string
-		startActive bool
+		name           string
+		role           *string
+		active         *bool
+		writeScopes    *[]string
+		startActive    bool
+		scopeNarrowing *string
 	}{
-		{"deactivate", nil, activePtr(false), nil, true},
-		{"demote", rolePtr("member"), nil, nil, true},
-		{"write_scopes", nil, nil, &empty, true},
-		{"reactivate", nil, activePtr(true), nil, false},
+		{"deactivate", nil, activePtr(false), nil, true, nil},
+		{"demote", rolePtr("member"), nil, nil, true, nil},
+		{"write_scopes", nil, nil, &empty, true, nil},
+		{"reactivate", nil, activePtr(true), nil, false, nil},
+		// migration 198: requiring narrowing re-scopes the key too.
+		{"scope_narrowing", nil, nil, nil, true, rolePtr("required")},
 	}
 	for _, caller := range []struct {
 		name                 string
@@ -292,7 +295,7 @@ func TestUpdateApiKey_ServerAdminProtected(t *testing.T) {
 				markServerAdmin(t, pool, sa)
 
 				_, changed, err := store.UpdateApiKey(ctx, pool, sa, tid, false /*isServerAdmin*/,
-					caller.callerMayManageOwner, p.role, p.active, p.writeScopes, store.AuditStamp{})
+					caller.callerMayManageOwner, p.role, p.active, p.writeScopes, p.scopeNarrowing, store.AuditStamp{})
 				if !errors.Is(err, store.ErrServerAdminProtected) {
 					t.Fatalf("patch server-admin key err = %v, want ErrServerAdminProtected", err)
 				}
@@ -313,7 +316,7 @@ func TestUpdateApiKey_ServerAdminProtected(t *testing.T) {
 		sa := seedKeyRole(t, pool, "upd-s9i-sa-ok-sa", tid, "admin", true)
 		markServerAdmin(t, pool, sa)
 
-		_, changed, err := store.UpdateApiKey(ctx, pool, sa, "", true /*isServerAdmin*/, true, nil, activePtr(false), nil, store.AuditStamp{})
+		_, changed, err := store.UpdateApiKey(ctx, pool, sa, "", true /*isServerAdmin*/, true, nil, activePtr(false), nil, nil, store.AuditStamp{})
 		if err != nil || !changed {
 			t.Fatalf("server-admin patch = (changed=%v, err=%v), want (true, nil)", changed, err)
 		}

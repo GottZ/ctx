@@ -82,11 +82,12 @@ type tpsEntry struct {
 // the schema has and this map lacks fails the test.
 var tpsColumns = map[string]tpsEntry{
 	// Keys: the tenant's own, and keys of another tenant that name its scopes.
-	"context_api_keys.home_scope":     {tpsDrained, "a key homed in a scope of the tenant reads and writes the next owner of that name"},
-	"context_api_keys.allowed_scopes": {tpsDrained, "a key reading a scope of the tenant reads the next owner of that name"},
-	"context_api_keys.write_scopes":   {tpsDrained, "a key writing a scope of the tenant writes into the next owner of that name"},
-	"context_api_keys.tenant_id":      {tpsDrained, "the tenant's keys"},
-	"context_api_keys.tenant_role":    {tpsNotCtxScope, "a role name (owner/member), not a tenant"},
+	"context_api_keys.home_scope":      {tpsDrained, "a key homed in a scope of the tenant reads and writes the next owner of that name"},
+	"context_api_keys.allowed_scopes":  {tpsDrained, "a key reading a scope of the tenant reads the next owner of that name"},
+	"context_api_keys.write_scopes":    {tpsDrained, "a key writing a scope of the tenant writes into the next owner of that name"},
+	"context_api_keys.tenant_id":       {tpsDrained, "the tenant's keys"},
+	"context_api_keys.tenant_role":     {tpsNotCtxScope, "a role name (owner/member), not a tenant"},
+	"context_api_keys.scope_narrowing": {tpsNotCtxScope, "optional/required (migration 198), not a scope"},
 	// Scope-carried data.
 	"context_blocks.scope":              {tpsDrained, "block content of the tenant"},
 	"context_dream_links.scope":         {tpsDrained, "links between blocks of the tenant"},
@@ -558,7 +559,7 @@ func tpsFill(t *testing.T, f *p547Fixture, o *tpsOwner, defaultBlock string) {
 		t.Fatalf("foreign home key: %v", err)
 	}
 	o.foreignHomeKey = plainHome
-	dw, plainWrite, err := store.MintKeyWithQuota(ctx, pool, o.slug+" foreign write", "private", []string{s1}, []string{s1}, store.DefaultTenantID, "member", nil, store.AuditStamp{})
+	dw, plainWrite, err := store.MintKeyWithQuota(ctx, pool, o.slug+" foreign write", "private", []string{s1}, []string{s1}, store.DefaultTenantID, "member", "optional", nil, store.AuditStamp{})
 	if err != nil {
 		t.Fatalf("foreign write key: %v", err)
 	}

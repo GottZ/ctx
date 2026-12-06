@@ -99,6 +99,14 @@ func (h *OAuthHandler) Register(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
 			return
 		}
+		// /register resolves its key outside the Auth middleware, so it applies
+		// the narrowing rules itself (Achse 02, narrowing.go): it is no route a
+		// narrowed request may take, and a key that requires narrowing answers
+		// nothing unnarrowed.
+		if _, rej := narrowAuth(r, ar); rej != nil {
+			writeJSONReject(w, rej)
+			return
+		}
 		if !ar.IsAdmin {
 			writeJSON(w, http.StatusForbidden, map[string]string{"error": "admin key required"})
 			return

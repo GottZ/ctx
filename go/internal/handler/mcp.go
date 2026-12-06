@@ -1223,7 +1223,13 @@ const tooManyGrantsMsg = "too many block grants for this tenant: the row-level g
 // already short-circuits an empty/whitespace tenantID to []string{}, so passing
 // ar.TenantID directly preserves the intended semantics (empty tenant ⇒ '{}'
 // ⇒ no-op OR-arm) without a nil deref. design/07 §4.1.
+//
+// A narrowed request (Achse 02 C-1) reads its named scopes and nothing else:
+// it gets no block grants, without a lookup.
 func resolveGrants(ctx context.Context, pool *pgxpool.Pool, ar *auth.AuthResult) ([]string, error) {
+	if ar.Narrowed != nil {
+		return []string{}, nil
+	}
 	grants, err := store.GrantedBlockIDs(ctx, pool, ar.TenantID)
 	if err != nil {
 		if errors.Is(err, store.ErrTooManyBlockGrants) {

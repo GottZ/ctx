@@ -206,6 +206,9 @@ type manageRequest struct {
 	Fields        json.RawMessage `json:"fields"`
 	ContentOffset json.RawMessage `json:"content_offset"`
 	ContentLimit  json.RawMessage `json:"content_limit"`
+	// IDs (Achse 02 C-4) is get's list of block ids, decoded by get alone
+	// (decodeGetIDs) — raw for the reason After is.
+	IDs json.RawMessage `json:"ids"`
 }
 
 // handleOverviewRebuildStart kicks the cluster-overview rebuild ahead of its
@@ -436,6 +439,12 @@ func (h *ManageHandler) handleGet(w http.ResponseWriter, r *http.Request, ar *au
 	ctx := r.Context()
 	reqID := RequestIDFromContext(ctx)
 
+	// Achse 02 C-4: a body that carries ids reads several blocks (get_ids.go);
+	// without the key, or with it null, get reads one id exactly as before.
+	if ids, given, err := decodeGetIDs(req.IDs); given {
+		h.handleGetIDs(w, r, ar, req, ids, err)
+		return
+	}
 	if req.ID == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]any{
 			"success": false, "error": "Missing required field: id",
@@ -1595,6 +1604,25 @@ type apiKeyCreateRequest struct {
 	// default reproduces v4.2.x (home_scope ∪ shared-when-allowed) exactly.
 	WriteScopes []string `json:"write_scopes,omitempty"`
 	TenantID    string   `json:"tenant_id,omitempty"` // SERVER-ADMIN ONLY
+	// ScopeNarrowing (198, Achse 02 C-2): "required" makes the key answer
+	// nothing without a per-request narrowing but GET /api/whoami; "" or
+	// "optional" mints it as every key before 198.
+	ScopeNarrowing string `json:"scope_narrowing,omitempty"`
+}
+
+// scopeNarrowingValue validates the scope_narrowing of an api-key-create or
+// api-key-update: "" leaves the default (create) or the key's value (update),
+// anything but optional and required is refused with 400 before any lookup.
+// ok=false means the 400 has been written.
+func scopeNarrowingValue(w http.ResponseWriter, v string) (string, bool) {
+	switch v {
+	case "", auth.ScopeNarrowingOptional, auth.ScopeNarrowingRequired:
+		return v, true
+	}
+	writeJSON(w, http.StatusBadRequest, map[string]any{
+		"success": false, "error": "scope_narrowing must be optional or required",
+	})
+	return "", false
 }
 
 func (h *ManageHandler) handleApiKeyCreate(w http.ResponseWriter, r *http.Request, req manageRequest) {
@@ -1632,6 +1660,13 @@ func (h *ManageHandler) handleApiKeyCreate(w http.ResponseWriter, r *http.Reques
 			"error":   "scope names starting with '_' are reserved: " + reserved,
 		})
 		return
+	}
+	narrowing, ok := scopeNarrowingValue(w, data.ScopeNarrowing)
+	if !ok {
+		return
+	}
+	if narrowing == "" {
+		narrowing = auth.ScopeNarrowingOptional
 	}
 
 	ar := AuthResultFromContext(r.Context())
@@ -1675,7 +1710,7 @@ func (h *ManageHandler) handleApiKeyCreate(w http.ResponseWriter, r *http.Reques
 	// context_tenants-row lock (race-tight, active-only), the structural limit a
 	// self-service tenant cannot exceed.
 	key, plaintext, err := store.MintKeyWithQuota(r.Context(), h.pool,
-		data.Label, data.HomeScope, data.AllowedScopes, data.WriteScopes, bindingTenant, "member", maxKeys,
+		data.Label, data.HomeScope, data.AllowedScopes, data.WriteScopes, bindingTenant, "member", narrowing, maxKeys,
 		auditStamp(r, ar))
 	if err != nil {
 		switch {
@@ -1695,14 +1730,15 @@ func (h *ManageHandler) handleApiKeyCreate(w http.ResponseWriter, r *http.Reques
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"success":        true,
-		"id":             key.ID,
-		"label":          key.Label,
-		"home_scope":     key.HomeScope,
-		"allowed_scopes": key.AllowedScopes,
-		"write_scopes":   key.WriteScopes, // 078: echoed so the caller sees the effective set.
-		"tenant_role":    key.TenantRole,  // Always 'member' on create (AM3).
-		"api_key":        plaintext,       // Shown once.
+		"success":         true,
+		"id":              key.ID,
+		"label":           key.Label,
+		"home_scope":      key.HomeScope,
+		"allowed_scopes":  key.AllowedScopes,
+		"write_scopes":    key.WriteScopes,    // 078: echoed so the caller sees the effective set.
+		"scope_narrowing": key.ScopeNarrowing, // 198: echoed like write_scopes.
+		"tenant_role":     key.TenantRole,     // Always 'member' on create (AM3).
+		"api_key":         plaintext,          // Shown once.
 	})
 }
 
@@ -1885,6 +1921,9 @@ type apiKeyUpdateRequest struct {
 	// {home_scope} in the store (path (a) on update; home/allowed are not mutable
 	// here, so the persisted row is the authority).
 	WriteScopes *[]string `json:"write_scopes,omitempty"`
+	// ScopeNarrowing (198, Achse 02 C-2): "required" or "optional"; absent
+	// ("") leaves the key's value.
+	ScopeNarrowing string `json:"scope_narrowing,omitempty"`
 }
 
 // handleApiKeyUpdate mutates the tenant_role and/or active flag of one api key
@@ -1909,10 +1948,13 @@ func (h *ManageHandler) handleApiKeyUpdate(w http.ResponseWriter, r *http.Reques
 		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": "id is required"})
 		return
 	}
-	if data.TenantRole == "" && data.Active == nil && data.WriteScopes == nil {
+	if data.TenantRole == "" && data.Active == nil && data.WriteScopes == nil && data.ScopeNarrowing == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]any{
-			"success": false, "error": "nothing to update (provide tenant_role, active and/or write_scopes)",
+			"success": false, "error": "nothing to update (provide tenant_role, active, write_scopes and/or scope_narrowing)",
 		})
+		return
+	}
+	if _, ok := scopeNarrowingValue(w, data.ScopeNarrowing); !ok {
 		return
 	}
 
@@ -1939,9 +1981,13 @@ func (h *ManageHandler) handleApiKeyUpdate(w http.ResponseWriter, r *http.Reques
 	if data.TenantRole != "" {
 		rolePtr = &data.TenantRole
 	}
+	var narrowingPtr *string
+	if data.ScopeNarrowing != "" {
+		narrowingPtr = &data.ScopeNarrowing
+	}
 
 	updatedKey, changed, err := store.UpdateApiKey(r.Context(), h.pool, data.ID, ar.TenantID,
-		ar.IsServerAdmin(), callerMayManageOwner, rolePtr, data.Active, data.WriteScopes, auditStamp(r, ar))
+		ar.IsServerAdmin(), callerMayManageOwner, rolePtr, data.Active, data.WriteScopes, narrowingPtr, auditStamp(r, ar))
 	if err != nil {
 		switch {
 		case errors.Is(err, store.ErrOwnerProtected):

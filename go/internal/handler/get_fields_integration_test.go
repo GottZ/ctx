@@ -736,7 +736,9 @@ func TestGetOptionsLeaveColumnsUnread(t *testing.T) {
 			for _, s := range reads {
 				readsContent := strings.Contains(s, "title, content, ")
 				skipsContent := strings.Contains(s, "''::text AS content")
-				readsMetadata := strings.Contains(s, "context_blocks.metadata - 'guard_matched_id'")
+				// The guard redaction of the metadata column (guardRedactedMetadataSQL):
+				// since review #595 it drops the three verdict keys as one text[].
+				readsMetadata := strings.Contains(s, "context_blocks.metadata - '{guard_matched_id,")
 				skipsMetadata := strings.Contains(s, "NULL::jsonb AS metadata")
 				if readsContent != c.content || skipsContent == c.content || readsMetadata != c.metadata || skipsMetadata == c.metadata {
 					t.Errorf("statement reads content %t (skips %t), metadata %t (skips %t); want content %t, metadata %t:\n%s",

@@ -801,6 +801,13 @@ func (h *StoreHandler) HandleStoreBatch(w http.ResponseWriter, r *http.Request) 
 		writeJSONReject(w, rej)
 		return
 	}
+	// Each answered block shows its guard verdict as the read paths do (the
+	// /api/store rule; update items are redacted by their statement already).
+	written := make([]*store.Block, len(results))
+	for i := range results {
+		written[i] = results[i].Block
+	}
+	redactWrittenGuardVerdicts(ctx, h.pool, ar, written...)
 	answers := make([]map[string]any, len(results))
 	for i, it := range results {
 		answers[i] = storeBatchItemAnswer(it)

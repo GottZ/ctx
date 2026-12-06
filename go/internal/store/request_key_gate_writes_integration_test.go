@@ -28,7 +28,7 @@ func TestEveryGatedWriteRefusesAKeyThatLostItsScope(t *testing.T) {
 	ctx := context.Background()
 	tenantID, scopes, _ := pruneWritersTenant(t, f, "gaw", 1)
 	s := scopes[0]
-	_, raw, err := store.MintKeyWithQuota(ctx, f.pool, "listing", "private", []string{"private", s}, []string{s}, store.DefaultTenantID, "member", nil, store.AuditStamp{})
+	_, raw, err := store.MintKeyWithQuota(ctx, f.pool, "listing", "private", []string{"private", s}, []string{s}, store.DefaultTenantID, "member", "optional", nil, store.AuditStamp{})
 	if err != nil {
 		t.Fatal(err)
 	}

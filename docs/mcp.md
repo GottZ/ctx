@@ -109,7 +109,9 @@ The codes are the ones the HTTP API uses for the same class:
 `invalid_encoding`, `scope_denied`, `size_cap`, `unknown_type`, `reserved_type`,
 `parent_required`, `unknown_parent`, `unknown_supersedes`, `unknown_block`,
 `supersedes_conflict`, `supersedes_not_allowed`, `reserved_category`, `provenance_protected`,
-`reserved_metadata`, `unknown_action`, `constraint`, `edit_mismatch`, `rate_limit`, `write_conflict`, `internal`
+`reserved_metadata`, `unknown_action`, `constraint`, `edit_mismatch`, `rate_limit`, `write_conflict`, `internal`;
+the HTTP answers `scope_narrowing_invalid`, `scope_narrowing_route` and `scope_narrowing_required` belong to a request's
+scope narrowing, which `/mcp` refuses as a whole (and a key that requires one gets no `/mcp` at all) ([api](api.md#scope-narrowing-per-request))
 (`TestRejectClassesAreDocumented` holds this list and the one in [api](api.md) to the classes of the handler).
 Other errors (an unknown id, an invalid type filter) carry text only,
 so a client must not rely on a code being present. A fault of the database under a
@@ -314,8 +316,9 @@ non-empty `query` is an error: the full-text path answers its top matches and ha
 next page.
 
 **Content (`include_content`).** The rows are those of `POST /api/search` with
-`compact: false`: `content` and `metadata` (with the guard's `guard_matched_id` dropped
-when the block it names lies outside the key's read scopes, as on `get`) instead of `content_preview`
+`compact: false`: `content` and `metadata` (with the guard's verdict — `guard_matched_id`,
+`guard_similarity`, `guard_is_cross_scope` — dropped when the block it names lies outside the key's
+read scopes, as on `get`) instead of `content_preview`
 and `content_length`, through the same scope, grant and type rules, with `untrusted`
 on foreign-text rows. The rows of one answer are bounded at 64 KiB of JSON, content,
 metadata and escaping included: the page ends before the first row that would cross
