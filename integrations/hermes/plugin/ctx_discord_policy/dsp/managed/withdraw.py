@@ -225,6 +225,8 @@ def run(root: Optional[Path] = None, *, now: Optional[Callable[[], float]] = Non
         return report
     with (apply_mod.configuration_lock(base) if not lock_held else contextlib.nullcontext()):
         report = WithdrawReport()
+        if not _enabled(base):          # the settings page writes the setting under this lock: read it again
+            return report
         led = ledger.load(data_dir)
         found = _lost(base, led, report)                     # again under the lock: an apply may have run since
         system = hermes_api.managed_system() if found else None

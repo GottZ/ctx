@@ -152,3 +152,25 @@ def test_one_message_stays_within_discords_limit_and_counts_the_rest():
                                                 for i in range(100)])
     text = withdraw.notice(report)
     assert len(text) <= withdraw.NOTICE_LIMIT and "more" in text and "apply" in text, len(text)
+
+
+def test_a_setting_turned_off_while_the_check_waits_for_the_lock_takes_nobody_out(world, monkeypatch):
+    """The check looks without the configuration lock first; the settings page writes the setting under that lock.
+    A write that turns the setting off while the check waits for the lock is the last word: nothing is taken out."""
+    from dsp.managed import apply as apply_mod
+    from dsp.managed import ledger
+
+    _armed_one(world)
+    (world.home("members") / "config.yaml").unlink()
+    real = apply_mod.configuration_lock
+
+    def lock_after_the_settings_write(root=None):
+        cfg = world.read("default")
+        cfg["plugins"]["entries"]["ctx_discord_policy"]["settings"][withdraw.SETTING] = False
+        world.write("default", cfg)                      # the settings page's write, done while the check waited
+        return real(root)
+
+    monkeypatch.setattr(apply_mod, "configuration_lock", lock_after_the_settings_write)
+    report = withdraw.run(world.root)
+    assert report.withdrawn == [] and ROLE in roles(world), report
+    assert GUILD in ledger.let_in(ledger.load(manage.hermes_api.plugin_data_dir(world.root)))
