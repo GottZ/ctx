@@ -47,6 +47,7 @@ from pathlib import Path
 from typing import Any
 
 from .config_schema import FIELDS as _FORM_FIELDS
+from .memory import access as _access
 from .memory import checkpoint as _cp
 from .memory import status as _st
 from .memory.client import CtxApiError
@@ -1369,9 +1370,19 @@ class CtxCheckpointMemoryProvider(CtxMemoryProvider):
 
 
 def register(ctx) -> None:
-    """Memory plugin entry point: the provider plus the bundled ``ctx-memory`` skill."""
+    """Memory plugin entry point: the provider plus the bundled ``ctx-memory`` skill; on a Hermes
+    with access groups also the fields ctx_checkpoint adds to them."""
     call_mcp, plugin_id = _host_call_mcp(ctx)
     ctx.register_memory_provider(CtxCheckpointMemoryProvider(call_mcp=call_mcp, plugin_id=plugin_id or PLUGIN_ID))
+    # Access-group fields: detected on the public class (the collector answers every register_*);
+    # a host without them is asked nothing. The core keeps them only while this is the home's
+    # active provider. A failure here must never cost the provider; it is named, because without
+    # the fields the core refuses every restricted group whose profile carries this provider.
+    if _access.access_supported():
+        try:
+            ctx.register_access_fields({name: dict(spec) for name, spec in _access.SCHEMA.items()})
+        except Exception as exc:
+            logger.warning("ctx_checkpoint: access-group fields not registered: %s", exc)
     register_skill = getattr(ctx, "register_skill", None)
     if callable(register_skill) and _SKILL_PATH.is_file():
         try:

@@ -5,7 +5,6 @@ its line. ``CTX_S1_UNSHIELD=1`` lifts the shield for every cluster (the red proo
 S1_PENDING = frozenset(
     {
         "P-A",
-        "P-B",
         "P-C",
         "P-D",
         "P-E",
