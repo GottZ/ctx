@@ -602,11 +602,17 @@ takes `-p`/`--profile` before the plugin sees it). The plugin never reads the co
   per server and profile: give the second group a profile of its own) and a group whose scope is the
   home of another key (another group of the server whose name maps to the same scope); the same group
   again is refused while its key is in the profile's `.env`, and `--replace` rotates it (a new key, the
-  earlier one deactivated). Nothing is written when ctx refuses (a 4xx answer; a reached `max_keys` or
-  `max_scopes` answers 429). Without a clear answer (no answer in time, a 5xx or a proxy error) the set
-  may have been created and the earlier key of the label may already be inactive: run the same command
-  again — `replace_label` deactivates the key of the earlier run, so one key per label stays active and
-  lands in the `.env`. The `.env` is read again just before the write, so a line another writer added
+  earlier one deactivated); only `--replace` sends `replace_label`, so a first run deactivates no key. A
+  key of the label that the `.env` does not hold is refused as well (another machine with a profile of
+  this name), unless a run of this profile left it: the profile notes in
+  `ctx_state/access-provision.pending` that it sent a set, until the set's `.env` line is written.
+  Nothing is written when ctx refuses (a 4xx answer; a reached `max_keys` or `max_scopes` answers 429).
+  Without a clear answer (no answer in time, a 5xx or a proxy error) the set may have been created (with
+  `--replace`, the earlier key of the label may already be inactive): run the same command again — it
+  deactivates the key the earlier run made, by its id, so one key per label stays active and lands in
+  the `.env`. ctx itself makes a second active key of a label when `replace_label` is not sent, so two
+  machines that provision one server with a profile of the same name at the same moment can both end
+  with a key. The `.env` is read again just before the write, so a line another writer added
   meanwhile stays. Sessions bound with an earlier key lose ctx until their agent is rebuilt; raising
   `ctx_checkpoint.base_rev` of the group rebuilds them at once. Refused before any request: a server id
   or group name no scope or variable name can hold, a `--profile` other than the profile the command
@@ -858,7 +864,8 @@ entry did not connect when Hermes started (wrong key, server down, URL wrong).
   to the ctx server a group's fields name (else the profile's), with the group's key and the
   narrowing headers: `whoami` to prove a binding, the group's recall, tools and writes, and from
   the hook one `get` for the group's base blocks; `hermes ctx_checkpoint access check` and
-  `access provision` call `whoami` and `keyset-provision` when you run them. No third-party
+  `access provision` call `whoami` and `keyset-provision` (`provision` also `api-key-list`, and
+  `api-key-update` for the key of a run that stopped before its `.env` line) when you run them. No third-party
   services, no telemetry.
 - **Data sent:** direct user/assistant text of the turns about to be compacted;
   with memory features on also the mirrored `MEMORY.md`/`USER.md` entries, the
@@ -930,7 +937,8 @@ entry did not connect when Hermes started (wrong key, server down, URL wrong).
   base blocks, mode 0600, written only on a change) with the lock `access.lock`, and
   `ctx_state/access-sessions.state` (once per platform and connection: messaging sessions that ran
   without an access group, also on a Hermes without access groups). `access provision` writes one
-  line into the profile's `.env` (under `ctx_state/env-provision.lock`) and
+  line into the profile's `.env` (under `ctx_state/env-provision.lock`),
+  `ctx_state/access-provision.pending` (the labels it sent a set for and wrote no line for yet) and
   `memory.ctx_checkpoint.ungoverned` into `config.yaml`; `access reset-marker` writes the markers.
 - **No** shell commands, background network beyond the above, stored credentials (but the key
   `access provision` writes into the profile's `.env` when you run it) or self-updating code.
