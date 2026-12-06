@@ -727,8 +727,11 @@ def _auto_enabled(home: Path, monkeypatch, entries, *, kind: str = "platform", h
                     f"name: {name}\nkind: {kind}\nversion: 2.0.0\nprovides_tools: []\nprovides_hooks: {hooks}\n"
                     + (f"requires_env:\n{env}" if env else ""), encoding="utf-8")
                 (tree / "__init__.py").write_text("def register(ctx):\n    return None\n", encoding="utf-8")
+                entry = next(e for e in entries if e.name == name)
+                # the record's catalog block as Hermes' installer writes it (hermes_cli/plugins_cmd_install.py)
+                block = {"name": name, "repo": entry.repo, "tier": entry.tier, "pin": entry.sha, "sha": entry.sha}
                 plugins_cmd._update_install_record(name, lambda _current: {"source": f"catalog:{name}",
-                                                                          "catalog": {"name": name}})
+                                                                          "catalog": block})
                 path = Path(target) / "config.yaml"
                 doc = read_user_config_raw(path)
                 listed = doc.setdefault("plugins", {}).setdefault("enabled", [])
@@ -906,6 +909,39 @@ def test_hermes_default_platform_plugins_in_a_member_profile_pass_and_their_cred
     assert resolved == frozenset({"ctx_discord_policy"}), resolved               # Hermes' own resolver
     locked = {f.path for f in credentials.findings if f.kind == "locked"}
     assert locked >= {"env:QQ_APP_ID", "env:QQ_CLIENT_SECRET", "env:WEIXIN_TOKEN"}, credentials.problems
+
+
+def test_a_default_hermes_shipped_catalog_does_not_make_one_stays_a_finding(hermes, tmp_path, monkeypatch):
+    """A quiet platform plugin Hermes' own default installer recorded for the profile (in
+    ``_default_plugins_installed``, with Hermes' install record of a catalog entry and its repository), under a name
+    Hermes' shipped catalog does not make a platform default (a lookalike; a default only the live catalog knows looks
+    the same): it does not count, and the profile fails, naming it. The name comes from Hermes, not from the profile
+    checked."""
+    import dataclasses
+
+    _test_home(tmp_path, monkeypatch)
+    root = _root(tmp_path, monkeypatch, OPERATOR_CONFIG)
+    entries = _catalog_default_platforms()
+    if entries is None:
+        return            # this Hermes ships both platforms in its core (asserted): no default plugin to imitate
+    _provision("fresh")
+    home = root / "profiles" / "fresh"
+    install_in(home)
+    from dsp import hermes_api
+    from dsp.managed import restricted
+
+    lookalike = dataclasses.replace(entries[0], name="lookalike")
+    try:
+        _auto_enabled(home, monkeypatch, [lookalike])
+        recorded = hermes_api.read_config_plain(home).get("_default_plugins_installed")
+        counted = restricted.default_platform_plugins(home)
+        result = restricted.check("fresh", root, prepared=True)
+    finally:
+        _forget_plugin_modules()
+    assert "lookalike" in recorded, recorded                       # Hermes' installer recorded it as a default
+    assert "lookalike" not in counted, counted
+    assert not result.ok
+    assert any("lookalike" in p and "shipped plugin catalog" in p for p in result.problems), result.problems
 
 
 @pytest.mark.parametrize("twin", ["not_recorded", "not_a_platform", "declares_a_hook"])

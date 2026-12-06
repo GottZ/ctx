@@ -112,9 +112,12 @@ def bundled_platform_plugins() -> frozenset[str]:
 
 # Hermes' install records in a profile's plugins folder (``hermes_cli/plugins_cmd_git.py``: every install writes
 # one, ``hermes plugins install`` of this plugin included): files, which Hermes never loads as a plugin.
-INSTALL_RECORDS = frozenset({".install-metadata.json", ".install-metadata.json.lock"})
+INSTALL_RECORD = ".install-metadata.json"
+INSTALL_RECORDS = frozenset({INSTALL_RECORD, f"{INSTALL_RECORD}.lock"})
 _PLUGIN_NAME = re.compile(r"[a-z0-9_-]{1,64}")      # a catalog name (``hermes_cli/plugin_catalog.py:_NAME_RE``)
 _DECLARED = ("provides_tools", "provides_hooks", "provides_middleware")
+# The catalog tiers whose entries Hermes installs by default (``hermes_cli/plugin_catalog.py:DEFAULT_TIERS``).
+DEFAULT_TIERS = frozenset({"official", "verified"})
 
 
 def default_platform_plugins(home: Optional[Path]) -> dict[str, frozenset[str]]:
@@ -123,15 +126,22 @@ def default_platform_plugins(home: Optional[Path]) -> dict[str, frozenset[str]]:
     (``hermes_cli/default_plugins.py``: ``hermes profile create``, ``hermes update``, the first start); each registers
     a platform and nothing else and stays idle without its credentials, which are locked like every platform
     adapter's (:func:`env_check`). One counts when (a) the profile's ``_default_plugins_installed`` names it,
-    (b) ``plugins/<name>/plugin.yaml`` is a file in a real folder, names the plugin and has ``kind: platform`` (how
-    Hermes reads the kind, ``hermes_cli/plugins_manifest.py:_manifest_kind``), and (c) it declares no tools, hooks or
-    middleware. Hermes' resolver must still give a member's Discord turn nothing but the plugin's toolset
-    (:func:`home_problems`)."""
+    (b) Hermes' own shipped catalog makes it a platform default (:func:`catalog_platform_default`: the name comes
+    from Hermes, not from the profile checked), (c) Hermes' install record in the profile's plugins folder ties the
+    folder to that catalog entry and its repository (:func:`_installed_from`), (d) ``plugins/<name>/plugin.yaml`` is
+    a file in a real folder, names the plugin and has ``kind: platform`` (how Hermes reads the kind,
+    ``hermes_cli/plugins_manifest.py:_manifest_kind``), and (e) it declares no tools, hooks or middleware. A default
+    only Hermes' live catalog knows does not count (closed: the folder stays a finding). Whether the code in the
+    folder is the catalog's is not checked: whoever can write the profile's home can still place other code under
+    such a name; the check only no longer takes the name from the profile. Hermes' resolver must still give a
+    member's Discord turn nothing but the plugin's toolset (:func:`home_problems`)."""
     if home is None:
         return {}
     config = hermes_api.read_config_plain(home) or {}
     found: dict[str, frozenset[str]] = {}
-    for name in sorted(_listed(config.get("_default_plugins_installed"))):
+    listed = sorted(_listed(config.get("_default_plugins_installed")))
+    records = _install_records(home) if listed else {}
+    for name in listed:
         folder = Path(home) / "plugins" / name
         manifest = folder / "plugin.yaml"
         try:
@@ -140,6 +150,9 @@ def default_platform_plugins(home: Optional[Path]) -> dict[str, frozenset[str]]:
                 continue
         except OSError:
             continue          # cannot be looked at: not counted, so the plugins folder's rule names it
+        repo = catalog_platform_default(name)
+        if repo is None or not _installed_from(records.get(name), name, repo):
+            continue
         data = hermes_api.read_yaml_cached(manifest, limit=hermes_api.SMALL_FILE_LIMIT) or {}
         kind = data.get("kind")
         if str(data.get("name") or "").strip() != name or not isinstance(kind, str) \
@@ -153,6 +166,55 @@ def default_platform_plugins(home: Optional[Path]) -> dict[str, frozenset[str]]:
                     env.add(value.strip())
         found[name] = frozenset(env)
     return found
+
+
+def catalog_platform_default(name: str) -> Optional[str]:
+    """The repository Hermes' shipped plugin catalog names for ``name`` when its entry marks ``name`` a platform
+    default, else None. Read as a file (``<Hermes>/plugin-catalog/<name>.yaml``, what Hermes falls back to without
+    its live catalog): ``name`` as written there, ``category: platform``, ``default:`` set (``true`` or a version
+    range: whether this Hermes release installs it, and whether its core still ships the platform, is Hermes' to
+    judge when it installs, ``hermes_cli/default_plugins.py:_filter_defaults``; the check asks only whether Hermes'
+    catalog makes the name a default at all) and a tier Hermes installs by default (:data:`DEFAULT_TIERS`). None
+    without Hermes or without its shipped catalog (a Hermes installed without ``plugin-catalog/``: no default counts
+    then), for a name the catalog does not list so, and for an entry the plugin cannot read. ``name`` must be a
+    catalog name (:data:`_PLUGIN_NAME`)."""
+    root = hermes_api.project_root()
+    if root is None or not _PLUGIN_NAME.fullmatch(name):
+        return None
+    data = hermes_api.read_yaml_cached(root / "plugin-catalog" / f"{name}.yaml", limit=hermes_api.SMALL_FILE_LIMIT)
+    if not data or str(data.get("name") or "").strip() != name or data.get("category") != "platform" \
+            or str(data.get("tier") or "").strip() not in DEFAULT_TIERS:
+        return None
+    default = data.get("default")
+    if default is not True and not (isinstance(default, str) and default.strip()):
+        return None
+    repo = data.get("repo")
+    return repo.strip() if isinstance(repo, str) and repo.strip() else None
+
+
+def _install_records(home: Path) -> dict[str, Any]:
+    """Hermes' install records of ``home``'s plugins folder (:data:`INSTALL_RECORD`, one row per plugin folder,
+    ``hermes_cli/plugins_cmd_git.py``); {} when there is none, it is a link, or it cannot be read."""
+    path = Path(home) / "plugins" / INSTALL_RECORD
+    try:
+        if path.is_symlink():
+            return {}
+        data = json.loads(hermes_api.read_small(path).decode("utf-8-sig"))
+    except (OSError, ValueError, RecursionError):   # also no regular file, larger than the plugin reads, too deep
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _installed_from(row: Any, name: str, repo: str) -> bool:
+    """Whether install record ``row`` ties a folder to catalog entry ``name`` and its repository ``repo``, installed at
+    a reviewed pin of the catalog: its ``catalog`` block, as Hermes' installer writes it
+    (``hermes_cli/plugins_cmd_install.py``: ``name``, ``repo``, ``tier``, ``pin``, ``sha``; ``pin`` is empty for an
+    install off the catalog's pin with ``--ref``, which Hermes' default installer never makes). An older record
+    without that block does not."""
+    block = row.get("catalog") if isinstance(row, dict) else None
+    return isinstance(block, dict) and str(block.get("name") or "").strip() == name \
+        and isinstance(block.get("repo"), str) and block["repo"].strip() == repo \
+        and isinstance(block.get("pin"), str) and bool(block["pin"].strip())
 
 
 def context(home: Optional[Path], platform_plugins: Optional[Iterable[str]] = None, *,
@@ -599,8 +661,10 @@ def _folder_problems(home: Path) -> list[str]:
                 problems.append(f"{plugins} holds {', '.join(others[:5])}{', ...' if len(others) > 5 else ''}: "
                                 "Hermes loads model-provider plugins from there whatever plugins.enabled says; a "
                                 f"member profile's plugins folder may hold only {PLUGIN}, Hermes' install records "
-                                "and the platform plugins Hermes installed by default (hermes -p <profile> plugins "
-                                "remove <name> takes another one out)")
+                                "and the platform plugins Hermes installed by default (Hermes' shipped plugin "
+                                "catalog makes them platform defaults, and Hermes' install record names that entry "
+                                "and its repository; hermes -p <profile> plugins remove <name> takes another one "
+                                "out)")
     except OSError as exc:
         problems.append(f"{plugins} cannot be read ({exc})")
     return problems

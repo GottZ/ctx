@@ -15,13 +15,11 @@ from __future__ import annotations
 
 import json
 
-import pytest
 from unit.test_restricted import _default_platform, check, world  # noqa: F401  (fixture)
 
 from dsp import hermes_api
 from dsp.managed import restricted
 
-pytestmark = pytest.mark.red("DP-03")
 REPO = "https://github.com/NousResearch/hermes-official-plugins"
 SHA = "d491bd91ef74d7e8791b1dda7d9600ca1a26add5"
 

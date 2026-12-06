@@ -4,6 +4,7 @@ resolver, and the check of a profile as the plugin would prepare it (no Hermes n
 from __future__ import annotations
 
 import builtins
+import json
 import os
 import shutil
 import sys
@@ -163,11 +164,31 @@ def test_the_copy_counts_as_hermes_loads_the_profile(world, monkeypatch):
 
 # ── Hermes' catalog default platform plugins (from Hermes 0.24.0: qqbot, weixin) ───────────────────────
 
+CATALOG_REPO = "https://github.com/NousResearch/hermes-official-plugins"
+CATALOG_SHA = "d491bd91ef74d7e8791b1dda7d9600ca1a26add5"
+
+
+@pytest.fixture
+def catalog(world, tmp_path, monkeypatch):
+    """Hermes' shipped plugin catalog (``<Hermes>/plugin-catalog``) with QQ Bot and Weixin as platform defaults,
+    fields as in ``plugin-catalog/qqbot.yaml`` on Hermes main: what makes a name one of Hermes' default platform
+    plugins."""
+    project = tmp_path / "hermes-src"
+    (project / "plugin-catalog").mkdir(parents=True)
+    for name in ("qqbot", "weixin"):
+        (project / "plugin-catalog" / f"{name}.yaml").write_text(
+            f"name: {name}\nrepo: {CATALOG_REPO}\nsha: {CATALOG_SHA}\nsubdir: {name}\ntier: official\n"
+            'default: ">=0.24.0"\ncategory: platform\n', encoding="utf-8")
+    monkeypatch.setattr(hermes_api, "project_root", lambda: project)
+    return project
+
+
 def _default_platform(world, name="qqbot", *, record=True, kind="platform", hooks="[]", label=None,
                       env=("QQ_APP_ID", "QQ_CLIENT_SECRET")):
     """What Hermes' default-plugin installer leaves in a home (``hermes_cli/default_plugins.py:install_defaults``):
-    the plugin under ``plugins/<name>``, Hermes' install record beside it, the name in ``plugins.enabled`` and in
-    ``_default_plugins_installed``."""
+    the plugin under ``plugins/<name>``, Hermes' install record beside it (its ``catalog`` block as
+    ``hermes_cli/plugins_cmd_install.py`` writes it), the name in ``plugins.enabled`` and in
+    ``_default_plugins_installed``. ``record=False``: placed and enabled by hand, the user's own."""
     home = world.home("members")
     tree = home / "plugins" / name
     tree.mkdir(parents=True, exist_ok=True)
@@ -175,7 +196,12 @@ def _default_platform(world, name="qqbot", *, record=True, kind="platform", hook
         f"name: {label or name}\nkind: {kind}\nversion: 2.0.0\nprovides_tools: []\nprovides_hooks: {hooks}\n"
         "requires_env:\n" + "".join(f"  - name: {e}\n" for e in env), encoding="utf-8")
     (tree / "__init__.py").write_text("def register(ctx):\n    return None\n", encoding="utf-8")
-    (home / "plugins" / ".install-metadata.json").write_text("{}\n", encoding="utf-8")
+    records = home / "plugins" / ".install-metadata.json"
+    rows = json.loads(records.read_text(encoding="utf-8")) if records.is_file() else {}
+    if record:
+        rows[name] = {"source": CATALOG_REPO, "catalog": {"name": name, "repo": CATALOG_REPO, "tier": "official",
+                                                          "pin": CATALOG_SHA, "sha": CATALOG_SHA}}
+    records.write_text(json.dumps(rows) + "\n", encoding="utf-8")
     (home / "plugins" / ".install-metadata.json.lock").write_text("", encoding="utf-8")
     doc = world.read("members")
     doc.setdefault("plugins", {}).setdefault("enabled", []).append(name)
@@ -185,7 +211,7 @@ def _default_platform(world, name="qqbot", *, record=True, kind="platform", hook
     return home
 
 
-def test_platform_plugins_hermes_installed_by_default_pass(world):
+def test_platform_plugins_hermes_installed_by_default_pass(world, catalog):
     _default_platform(world, "qqbot")
     _default_platform(world, "weixin", env=("WEIXIN_ACCOUNT_ID", "WEIXIN_TOKEN"))
     result = check(world)
@@ -200,14 +226,14 @@ def test_platform_plugins_hermes_installed_by_default_pass(world):
     (dict(hooks="[pre_llm_call]"), "qqbot"),                # declares a hook
     (dict(label="other"), "qqbot"),                         # the manifest names another plugin
 ])
-def test_a_default_plugin_that_is_not_a_quiet_platform_stays_a_finding(world, spoil, needle):
+def test_a_default_plugin_that_is_not_a_quiet_platform_stays_a_finding(world, catalog, spoil, needle):
     _default_platform(world, "qqbot", **spoil)
     result = check(world)
     assert not result.ok and any(needle in p and "plugins.enabled" in p for p in result.problems), result.problems
     assert any("may hold only ctx_discord_policy" in p for p in result.problems), result.problems
 
 
-def test_a_default_plugin_folder_that_is_a_link_stays_a_finding(world, tmp_path):
+def test_a_default_plugin_folder_that_is_a_link_stays_a_finding(world, catalog, tmp_path):
     _default_platform(world, "qqbot")
     plugins = world.home("members") / "plugins"
     (plugins / "qqbot").rename(tmp_path / "elsewhere")
@@ -215,7 +241,7 @@ def test_a_default_plugin_folder_that_is_a_link_stays_a_finding(world, tmp_path)
     assert not check(world).ok
 
 
-def test_a_default_platforms_credentials_stay_locked_whatever_the_operator_allows(world):
+def test_a_default_platforms_credentials_stay_locked_whatever_the_operator_allows(world, catalog):
     """Its manifest's .env names are a platform adapter's credentials (a bot of the profile's own), even where the
     running Hermes no longer files them under messaging (the platform left Hermes' core)."""
     home = _default_platform(world, "qqbot")
@@ -223,6 +249,65 @@ def test_a_default_platforms_credentials_stay_locked_whatever_the_operator_allow
     result = check(world, unlocked=["env:QQ_APP_ID", "env:QQ_CLIENT_SECRET"])
     assert not result.ok
     assert {f.path for f in result.findings if f.kind == "locked"} >= {"env:QQ_APP_ID", "env:QQ_CLIENT_SECRET"}
+
+
+@pytest.mark.parametrize("entry", [
+    'category: tools\ndefault: ">=0.24.0"\ntier: official\n',            # not a platform
+    "category: platform\ntier: official\n",                               # no default
+    "category: platform\ndefault: false\ntier: official\n",
+    'category: platform\ndefault: ">=0.24.0"\ntier: community\n',         # a tier Hermes installs nothing of
+])
+def test_a_catalog_entry_that_makes_no_platform_default_counts_for_nothing(world, catalog, entry):
+    """Only Hermes' own catalog makes a name a default platform plugin (``hermes_cli/default_plugins.py``:
+    ``_filter_defaults``, ``plugin_catalog.DEFAULT_TIERS``); an entry that does not, or none, leaves the folder a
+    finding."""
+    (catalog / "plugin-catalog" / "qqbot.yaml").write_text(f"name: qqbot\nrepo: {CATALOG_REPO}\n{entry}",
+                                                           encoding="utf-8")
+    _default_platform(world, "qqbot")
+    assert "qqbot" not in restricted.default_platform_plugins(world.home("members"))
+    result = check(world)
+    assert not result.ok and any("qqbot" in p and "shipped plugin catalog" in p for p in result.problems), \
+        result.problems
+
+
+@pytest.mark.parametrize("row", [
+    None,                                                                  # no install record for the folder
+    {"source": "catalog:qqbot", "catalog_name": "qqbot"},                  # an older record without the block
+    {"catalog": {"name": "weixin", "repo": CATALOG_REPO, "pin": CATALOG_SHA}},   # another catalog entry
+    {"catalog": {"name": "qqbot", "repo": CATALOG_REPO + "-fork", "pin": CATALOG_SHA}},   # another repository
+    {"catalog": {"name": "qqbot", "repo": CATALOG_REPO, "pin": ""}},        # installed off the catalog's pin (--ref)
+    {"catalog": {"name": "qqbot", "repo": CATALOG_REPO}},                   # no pin at all
+])
+def test_an_install_record_that_does_not_tie_the_folder_to_the_catalog_entry_counts_for_nothing(world, catalog, row):
+    home = _default_platform(world, "qqbot")
+    records = home / "plugins" / ".install-metadata.json"
+    records.write_text(json.dumps({} if row is None else {"qqbot": row}) + "\n", encoding="utf-8")
+    assert "qqbot" not in restricted.default_platform_plugins(home)
+    assert not check(world).ok
+    # negative: Hermes' record of that catalog entry and its repository makes it count again
+    records.write_text(json.dumps({"qqbot": {"catalog": {"name": "qqbot", "repo": CATALOG_REPO, "pin": CATALOG_SHA}}})
+                       + "\n", encoding="utf-8")
+    assert "qqbot" in restricted.default_platform_plugins(home)
+    assert check(world).ok, check(world).problems
+
+
+@pytest.mark.parametrize("text", ["not json", "[" * 200_000 + "]" * 200_000])     # the second: too deep to parse
+def test_an_install_record_the_plugin_cannot_parse_counts_for_nothing_and_the_check_still_answers(world, catalog,
+                                                                                                    text):
+    home = _default_platform(world, "qqbot")
+    (home / "plugins" / ".install-metadata.json").write_text(text, encoding="utf-8")
+    assert "qqbot" not in restricted.default_platform_plugins(home)
+    result = check(world)
+    assert not result.ok and any("qqbot" in p for p in result.problems), result.problems
+
+
+def test_an_install_record_that_is_a_link_counts_for_nothing(world, catalog, tmp_path):
+    home = _default_platform(world, "qqbot")
+    records = home / "plugins" / ".install-metadata.json"
+    records.rename(tmp_path / "elsewhere.json")
+    records.symlink_to(tmp_path / "elsewhere.json")
+    assert "qqbot" not in restricted.default_platform_plugins(home)
+    assert not check(world).ok
 
 
 @pytest.mark.parametrize("files, ok", [
@@ -1291,7 +1376,8 @@ def test_a_platform_manifest_of_hermes_that_cannot_be_decoded_is_left_out(world,
 
 
 @pytest.mark.parametrize("how", ["too large", "unsearchable"])
-def test_a_default_platform_plugin_that_cannot_be_read_does_not_count_and_is_a_finding(world, monkeypatch, how):
+def test_a_default_platform_plugin_that_cannot_be_read_does_not_count_and_is_a_finding(world, catalog, monkeypatch,
+                                                                                          how):
     _default_platform(world, "qqbot")
     manifest = world.home("members") / "plugins" / "qqbot" / "plugin.yaml"
     if how == "too large":
