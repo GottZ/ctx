@@ -166,3 +166,54 @@ def test_a_lost_answer_of_another_group_of_the_scope_is_not_taken_for_this_one(
     assert "no run of this profile left it" in capsys.readouterr().out
     assert stopped.active and len(_sets(ctx)) == 1
     assert _provision(home, "a_b") == 0 and not stopped.active  # its own group repeats it
+
+
+# -- finding 4816377057: the variable belongs to one binding -------------------------------------
+# The variable names the server id and the profile, not the platform or the group: ``discord:111`` and
+# ``slack:111`` served by one profile both name ``CTX_KEY_111_MEMBERS``.
+
+
+@pytest.mark.parametrize("replace", [(), ("--replace",)])
+def test_the_variable_of_another_platform_s_group_is_not_overwritten(ctx, tmp_path, capsys, replace):
+    home = _home(tmp_path)
+    assert _provision(home, "members") == 0
+    (discord,) = _active(ctx)
+    before = _env(home)
+    capsys.readouterr()
+    assert _provision(home, "mods", *replace, server="slack:111") == 1
+    out = capsys.readouterr().out
+    assert VAR in out and "group members of discord:111" in out and "profile of its own" in out, out
+    assert _env(home) == before and discord.active
+    assert len(_sets(ctx)) == 1 and not _active(ctx, "hermes:slack:111:members")
+
+
+def test_replace_of_a_variable_this_home_has_no_record_of_is_refused_with_the_way_by_hand(ctx, tmp_path, capsys):
+    """A key set by hand: nothing here says which group it belongs to."""
+    home = _home(tmp_path)
+    (home / ".env").write_text(f"{VAR}=ctx_key_set_by_hand_0123456789\n", encoding="utf-8")
+    assert _provision(home, "members", "--replace") == 1
+    out = capsys.readouterr().out
+    assert VAR in out and "no record" in out and "without --replace" in out, out
+    assert _sets(ctx) == [] and _env(home) == f"{VAR}=ctx_key_set_by_hand_0123456789\n"
+    (home / ".env").write_text("", encoding="utf-8")  # the way by hand: the line removed
+    assert _provision(home, "members") == 0
+
+
+def test_a_variable_this_home_recorded_for_the_group_rotates(ctx, tmp_path):
+    home = _home(tmp_path)
+    assert _provision(home, "members") == 0
+    assert _provision(home, "members", "--replace") == 0
+    assert _provision(home, "members", "--replace") == 0
+    (active,) = _active(ctx)
+    assert _env(home) == f"{VAR}={active.secret}\n" and set(cli._made_keys(str(home))) == {active.id}
+
+
+def test_a_key_set_by_hand_over_this_group_s_line_is_not_taken_for_its_own(ctx, tmp_path, capsys):
+    """The record names this group for the variable, but the line holds another key now (by its digest)."""
+    home = _home(tmp_path)
+    assert _provision(home, "members") == 0
+    (home / ".env").write_text(f"{VAR}=ctx_key_set_by_hand_0123456789\n", encoding="utf-8")
+    capsys.readouterr()
+    assert _provision(home, "members", "--replace") == 1
+    assert "no record" in capsys.readouterr().out
+    assert len(_sets(ctx)) == 1 and _env(home) == f"{VAR}=ctx_key_set_by_hand_0123456789\n"

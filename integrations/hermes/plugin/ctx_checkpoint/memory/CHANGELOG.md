@@ -62,7 +62,9 @@ older server a group binding is off and the profile's own connection works as be
   another key homes; the same group again needs `--replace` while its key is in the `.env`, and
   `--replace` rotates only keys the profile recorded making for this platform, server and group name
   (`ctx_state/access-provision.keys`; `a_b` and `a-b` share scope and label) or this group's own stopped
-  run left — any other key is refused with the way to replace it by hand. Only `--replace` sends `replace_label`, and
+  run left — any other key is refused with the way to replace it by hand; the `.env` variable (it names
+  the server id, not the platform) is not overwritten while it holds another group's recorded key or,
+  with `--replace`, a key without a record. Only `--replace` sends `replace_label`, and
   ctx's refusal of a set whose label an active key carries (409 with `labels`) is named with what to do:
   the repeat of a run that stopped before its `.env` line deactivates by id the key the run's note
   explains (the id ctx answered, or a key made within 5 minutes of the note), and a key

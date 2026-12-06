@@ -1257,8 +1257,22 @@ def _key_conflict(
                 f"{entry.get('platform')}:{entry.get('server')}, and the name {group[2]} gives the same scope "
                 f"{target} (_ and - give the same scope name): give this group another name"
             ), []
+    owner = _env_owner(made, variable, env_value)
+    if owner is not None and not _of_group(owner, group):
+        return (
+            f"{variable} in the profile's .env holds the key of group {owner.get('group')} of "
+            f"{owner.get('platform')}:{owner.get('server')} ({owner.get('label')}): the variable names the server id "
+            f"and the profile, not the platform or the group, so give this group a profile of its own"
+        ), []
     ours = stopped is not None and stopped.get("group") == group[2]  # a stopped run of this very group
     if replace:
+        if env_value and owner is None:
+            return _by_hand(
+                f"{variable} in the profile's .env holds a key (digest {narrowing.key_digest(env_value)}) that this "
+                f"profile has no record of making for group {group[2]} of {group[0]}:{group[1]} (set by hand, or a "
+                f"key of another group)",
+                variable,
+            ), []
         for key in held:
             if not (_of_group(made.get(str(key.get("id") or "")), group) or (ours and _left_by(key, stopped))):
                 return _by_hand(
@@ -1268,11 +1282,18 @@ def _key_conflict(
                     variable,
                 ), []
         return "", []
+    if env_value and owner is None:
+        return _by_hand(
+            f"{variable} in the profile's .env holds a key (digest {narrowing.key_digest(env_value)}) that this "
+            f"profile has no record of making for group {group[2]} of {group[0]}:{group[1]} (set by hand, or a key "
+            f"of another group)",
+            variable,
+        ), []
     if env_value:
         where = f"its key {label} is active at ctx" if held else f"ctx has no active key {label}"
         return (
-            f"{variable} in the profile's .env holds a key for this server and profile already ({where}); "
-            f"--replace makes a new key for this same group and deactivates the earlier one"
+            f"{variable} in the profile's .env holds this group's key already ({where}); --replace makes a new "
+            f"key for this same group and deactivates the earlier one"
         ), []
     for key in held:  # provision makes member keys only; ctx's replace_label spares every other key too
         if key.get("tenant_role") != "member":
@@ -1294,6 +1315,16 @@ def _key_conflict(
             variable,
         ), []
     return "", [str(key.get("id") or "") for key in held]
+
+
+def _env_owner(made: Mapping[str, Mapping[str, str]], variable: str, value: str) -> Mapping[str, str] | None:
+    """The record of the key *variable* holds in the ``.env`` (by the key's digest; ``None``: none, or no
+    value): which binding owns the variable."""
+    if not value:
+        return None
+    digest = narrowing.key_digest(value)
+    found = [entry for entry in made.values() if entry.get("variable") == variable and entry.get("digest") == digest]
+    return found[0] if found else None
 
 
 def _by_hand(what: str, variable: str) -> str:

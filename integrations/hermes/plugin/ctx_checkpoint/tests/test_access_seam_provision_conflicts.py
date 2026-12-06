@@ -117,12 +117,16 @@ def test_the_same_group_again_needs_replace_while_its_key_is_in_the_env(ctx, tmp
     assert (home / ".env").read_text(encoding="utf-8") == f"CTX_KEY_111_MEMBERS={key.secret}\n"
 
 
-def test_a_key_in_the_env_without_its_key_at_ctx_needs_replace(ctx, tmp_path, capsys):
+def test_a_key_in_the_env_without_its_key_at_ctx_is_replaced_by_hand(ctx, tmp_path, capsys):
+    """A line this profile has no record of (set by hand): neither a run nor ``--replace`` overwrites it
+    (test_access_seam_provision_identity); removed by hand, the group is provisioned."""
     home = _home(tmp_path, "members")
     (home / ".env").write_text("CTX_KEY_111_MEMBERS=ctx_key_nobody_holds_any_more\n", encoding="utf-8")
     assert _provision(home, "members", "members") == 1
-    assert "--replace" in capsys.readouterr().out and _sets(ctx) == 0
-    assert _provision(home, "members", "members", "--replace") == 0
+    assert "without --replace" in capsys.readouterr().out and _sets(ctx) == 0
+    assert _provision(home, "members", "members", "--replace") == 1 and _sets(ctx) == 0
+    (home / ".env").write_text("", encoding="utf-8")
+    assert _provision(home, "members", "members") == 0
 
 
 def test_a_run_that_stopped_before_its_env_line_repeats_without_replace(ctx, tmp_path, monkeypatch):

@@ -668,7 +668,11 @@ a key for: give one of them another name); a group
 part longer than 9 characters is cut and ends in a 4-character hash. With `--per-community` (a tenant of
 this server alone): `k` and `<group>`. The key's label and variable name the server and the profile, not
 the group: one key per server and profile, so `provision` refuses a second group served by the same
-profile on that server and names the key of the first.
+profile on that server and names the key of the first. The variable names the server id, not the
+platform: `discord:111` and `slack:111` served by one profile share `CTX_KEY_111_<PROFILE>`, so
+`provision` never overwrites the variable while it holds the key the profile recorded for another
+group (with or without `--replace`; it names that group), and `--replace` does not overwrite a key the
+profile has no record of (set by hand: remove the line, then run without `--replace`).
 
 Warnings of `access check`:
 
