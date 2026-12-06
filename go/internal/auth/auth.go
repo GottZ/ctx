@@ -47,35 +47,7 @@ type AuthResult struct {
 	// sole authorisation decision. Achse 03 (token) and 05 (session) resolve
 	// their AuthResult through the SAME ctx_auth_by_id(uuid) SQL sibling.
 	PrincipalID string
-	// Narrowed is the request's per-request narrowing (Achse 02 C-1): nil for an
-	// unnarrowed request. Only the Auth middleware sets it, and only on the
-	// AuthResult it hands to the handlers; the request key that store writes
-	// recheck (store.WithRequestKey) stays the unnarrowed key's.
-	Narrowed *Narrowing
-	// ScopeNarrowing is the key's scope_narrowing column (Achse 02 C-2):
-	// ScopeNarrowingOptional or ScopeNarrowingRequired. "" reads as optional.
-	ScopeNarrowing string
 }
-
-// Narrowing is a request's narrowing (Achse 02 C-1). Read is the read set of
-// this request, in header order; Write is its write scope ("" = the request
-// writes nothing); Writable is the write set handed to the block write gate
-// ([Write] when the request has a write scope, else empty). A write scope the
-// UNNARROWED key cannot write, or one outside Read, never gets here: the
-// narrowing is refused (403 scope_denied) before an AuthResult carries it.
-type Narrowing struct {
-	Read     []string
-	Write    string
-	Writable []string
-}
-
-// The values of a key's scope_narrowing (Achse 02 C-2): an optional key may
-// narrow a request, a required key answers nothing but GET /api/whoami
-// without a narrowing.
-const (
-	ScopeNarrowingOptional = "optional"
-	ScopeNarrowingRequired = "required"
-)
 
 // SanitizeKey strips all non-hex characters from an API key.
 func SanitizeKey(raw string) string {

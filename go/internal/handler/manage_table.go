@@ -437,15 +437,6 @@ func (h *ManageHandler) handleManage(w http.ResponseWriter, r *http.Request, act
 		return
 	}
 
-	// Per-request narrowing (Achse 02 C-1, BP-25): the route rule lives in the
-	// Auth middleware, which must not read the body; the action rule is
-	// checked here, on the ONE decoded req.Action the dispatch below uses —
-	// never on a second reading of the body.
-	if authResult.Narrowed != nil && !manageActionAllowedNarrowed(req.Action) {
-		writeNarrowingRouteRefused(w)
-		return
-	}
-
 	action, known := actions[req.Action]
 	if !known {
 		writeJSON(w, http.StatusBadRequest, map[string]any{

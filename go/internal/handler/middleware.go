@@ -696,22 +696,11 @@ func Auth(pool *pgxpool.Pool) func(http.Handler) http.Handler {
 				return
 			}
 
-			// Per-request narrowing (Achse 02 C-1, narrowing.go): the handlers
-			// see the narrowed AuthResult; the request key below stays the
-			// key's own.
-			narrowed, rej := narrowAuth(r, result)
-			if rej != nil {
-				writeJSONReject(w, rej)
-				return
-			}
-
-			ctx := context.WithValue(r.Context(), authResultKey, narrowed)
+			ctx := context.WithValue(r.Context(), authResultKey, result)
 			// The request's key and the scopes it granted travel to every
 			// write the request makes (issue #555, store.WithRequestKey): a
 			// write whose key a tenant-delete removed, or took a scope from,
-			// while the request ran writes nothing. Fed from the UNNARROWED
-			// result: a narrowing shrinks what the request may do, never what
-			// the recheck holds the key to.
+			// while the request ran writes nothing.
 			ctx = store.WithRequestKey(ctx, store.RequestKey{
 				ID:            result.ApiKeyID,
 				HomeScope:     result.HomeScope,
