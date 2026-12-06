@@ -322,7 +322,7 @@ def test_a_cached_text_is_given_only_while_the_markers_are_on_disk(world, monkey
 
 def test_the_marker_check_runs_on_the_pool_and_a_warm_call_reuses_it(world, monkeypatch):
     """The check reads (and may wait for the markers' lock) off the gateway loop; a warm call within its
-    short reuse reads no marker file."""
+    short reuse only reads the markers back (no lock, no write)."""
     _fake, _host, ids, _home = world
     threads: list[str] = []
     real = getattr(_acc, "markers_held", None)

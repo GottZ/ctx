@@ -459,9 +459,11 @@ agent before a turn). A profile that has served a
 restricted group gets no ctx for any session without its group, on any Hermes. Both are markers in
 `ctx_state/access-mode.json` (`governed_seen`, `restricted_seen`): they only rise, survive the state
 pruning, and only `hermes ctx_checkpoint access reset-marker` lowers them. A session of a governed group
-is served only once the markers it raises are on disk: while `ctx_state` cannot be written (a full disk,
-a lock another process holds, a file where the directory belongs), that session gets no ctx, its base
-blocks included, and the next `initialize` tries again (the base-block hook on a later turn). The hook
+is served only once the markers it raises are on disk, each an explicit `true` in the file (a file that
+is empty, broken or names no `true` for it is rewritten first): while `ctx_state` cannot be written (a
+full disk, a lock another process holds, a file where the directory belongs), that session gets no ctx,
+its base blocks included (the hook reads the markers back on every call), and the next `initialize`
+tries again (the base-block hook on a later turn). The hook
 knows the group's restriction, not the profile's: a session of an unrestricted group in a profile that
 also serves a restricted group can get its base blocks while `governed_seen` is on disk and
 `restricted_seen` cannot be written.

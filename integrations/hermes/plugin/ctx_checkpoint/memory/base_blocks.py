@@ -20,8 +20,8 @@ Order of a call, each step before the next touches a secret or the network:
 3. the markers this group's session raises, raised and read back on disk (``access.markers_held``, the
    rule of the provider's ``initialize``; their lock waited for within the call's budget), before the
    render cache is asked: not on disk (a full disk, a busy lock, an unreadable ``ctx_state``) means no
-   text and no request (``BaseBlocksUnavailable``), and a check that found them is reused for
-   ``MARKERS_HELD_S`` (markers only rise). Then the URL (a ``base_url`` field names an ``https``
+   text and no request (``BaseBlocksUnavailable``); within ``MARKERS_HELD_S`` of a check that found
+   them a call only reads them back, without their lock. Then the URL (a ``base_url`` field names an ``https``
    value), then the key, then the E7 inputs of the
    profile: the expectation the binding is judged by. The render cache key is that whole expectation
    (URL, key digest, fields, strictness, tenant, label, server, E7 inputs), so a cached text is only
@@ -170,11 +170,11 @@ REPORTS_WAITING_MAX = 4096
 # group without base blocks reports only when it differs (the hot paths stay one dict lookup).
 _REPORTED: dict[tuple[str, str, str, str], str | None] = {}
 REPORTED_MAX = 65_536
-# A check that found a home's markers on disk (``access.markers_held``) is reused this long, on the
-# render cache's clock: markers only rise, so a reuse misses nothing but a lowering within it (``access
-# reset-marker``, the file or ``ctx_state`` removed; the provider's ``initialize`` reads them anew for
-# every session). The slots (home and the markers checked) are cleared whole when there are more than
-# ``MARKERS_HELD_MAX``.
+# A check that raised and found a home's markers on disk (``access.markers_held``) spares the next calls
+# its lock and write this long, on the render cache's clock: they only read the markers back
+# (``access.markers_on_disk``), so a lowering within it (``access reset-marker``, the file or
+# ``ctx_state`` removed or unreadable) is seen by the next call, which then checks in full. The slots
+# (home and the markers checked) are cleared whole when there are more than ``MARKERS_HELD_MAX``.
 MARKERS_HELD_S = 5.0
 MARKERS_HELD_MAX = 65_536
 _MARKERS_HELD: dict[tuple[str, tuple[str, ...]], float] = {}
@@ -468,7 +468,8 @@ def _markers_held(request: _Request, home: str, deadline: float) -> bool:
     """Step 3's markers on the pool: whether the markers this group's session raises are on disk in the
     serving profile's home (``access.markers_held`` with ``access.seen_markers``, as the provider's
     ``initialize`` decides it), raised now when they are not, their lock waited for at most until
-    ``deadline``. A check that found them is reused for :data:`MARKERS_HELD_S`.
+    ``deadline``. Within :data:`MARKERS_HELD_S` of a check that found them, a call only reads them back
+    (``access.markers_on_disk``); one that no longer finds them checks in full.
 
     The hook knows the group's restriction, not the profile's: ``restricted_seen`` only for a group the
     core told is restricted (``initialize`` gets that as a bool; a restriction not told never raises the
@@ -486,8 +487,9 @@ def _markers_held(request: _Request, home: str, deadline: float) -> bool:
     needed = access.seen_markers({}, access.Decision("group", "base blocks", context=context, strict=known))
     slot = (home, tuple(sorted(name for name, wanted in needed.items() if wanted)))
     with _LOCK:
-        if _MARKERS_HELD.get(slot, 0.0) > _now():
-            return True
+        reused = _MARKERS_HELD.get(slot, 0.0) > _now()
+    if reused and access.markers_on_disk(home, needed):
+        return True  # raised within the reuse and still on disk now: no lock, no write
     if not access.markers_held(home, needed, wait_s=_left(deadline)):
         return False
     with _LOCK:
