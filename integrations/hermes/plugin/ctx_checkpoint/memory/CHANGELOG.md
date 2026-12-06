@@ -50,7 +50,8 @@ older server a group binding is off and the profile's own connection works as be
   `hermes memory status` is not ok while a binding, or one of its clients, is off for another reason
   than its group's own fields. `provision` replaces no key silently: it asks ctx for the tenant's keys first
   and refuses a second group of a server and profile and a scope another key homes; the same group
-  again needs `--replace` while its key is in the `.env`.
+  again needs `--replace` while its key is in the `.env`. `access check` reads the group's key from the
+  profile's `.env` and secret sources only, never from the shell's environment.
 - Fixed before release: the state pruning (`state_retention_days`) deleted the markers after 30 days
   and a session whose root id was `access-mode` wrote its fact ledger over them (both kept now); a
   status write that failed could abort `initialize` (guarded); an id prefix of several blocks in

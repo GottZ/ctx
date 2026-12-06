@@ -574,18 +574,19 @@ takes `-p`/`--profile` before the plugin sees it). The plugin never reads the co
   profile's own connection; and the way to cut a group off at once (deactivate its key with `ctx manage
   api-key-update` and `active=false`; ctx checks the key on every request, without a cache). A status
   file of a group you removed stays until you delete it.
-- `access check --server <platform>:<id> --group <name> [--profile <p>] [--restricted | --unrestricted]
-  --field <name>=<value> …` — proves a group's fields the way the provider binds them (for an
-  unrestricted group a little stricter: it checks `write` against the home scope also without `capture`;
-  it reads the key variable from the shell's environment too, the binding only from the profile): their forms
-  (E1) before any secret is read, then the URL, the key, the narrowed and the unnarrowed `whoami` (E2
-  to E5, E7) and, for a group that writes, the write client's own narrowing. Every broken rule is named
-  with the value it expected (for example `✗ E4: expected label hermes:discord:123…:members`). Exit
-  code 1 when a rule is broken, 0 otherwise; warnings do not change it. It does not prove the base
-  blocks (E6) or the store client of `store`, and says so; `access status` shows what the hook did
-  with the base blocks. Lists take comma-separated values (`--field read=t:d…-k,t:d…-faq`);
-  `ctx_checkpoint.` before a field name is optional.
-- - `access provision --server <platform>:<id> --group <name> --admin-key-env <VAR> [--profile <p>]
+- - `access check --server <platform>:<id> --group <name> [--profile <p>] [--restricted |
+  --unrestricted] --field <name>=<value> …` — proves a group's fields the way the provider binds them
+  (for an unrestricted group a little stricter: it checks `write` against the home scope also without
+  `capture`; it reads the key and the `base_url` variable from the profile's own `.env` and secret
+  sources only, as the binding does; a key that only the shell's environment holds is reported as
+  missing): their forms (E1) before any secret is read, then the URL, the key, the narrowed and the
+  unnarrowed `whoami` (E2 to E5, E7) and, for a group that writes, the write client's own narrowing.
+  Every broken rule is named with the value it expected (for example `✗ E4: expected label
+  hermes:discord:123…:members`). Exit code 1 when a rule is broken, 0 otherwise; warnings do not change
+  it. It does not prove the base blocks (E6) or the store client of `store`, and says so; `access
+  status` shows what the hook did with the base blocks. Lists take comma-separated values (`--field
+  read=t:d…-k,t:d…-faq`); `ctx_checkpoint.` before a field name is optional. -
+- `access provision --server <platform>:<id> --group <name> --admin-key-env <VAR> [--profile <p>]
   [--read <scope> …] [--per-community] [--base-url-env CTX_BASE_URL_<…>] [--roles <ids>] [--users <ids>]
   [--emit-yaml] [--replace]` — sets up ctx for a restricted group: names the group's scopes and the
   key's label (`hermes:<platform>:<server>:<profile>`), creates the scopes and a member key that

@@ -312,6 +312,8 @@ def member(fake_ctx, monkeypatch, tmp_path):
 
     host = ah.install(monkeypatch, v8=True, secrets={"CTX_BASE_URL": fake_ctx.url, "CTX_KEY_111_MEMBERS": MEMBER_KEY})
     home = _home(tmp_path)
+    # check reads the group's key from the profile's own .env (fresh review, finding 16)
+    (home / ".env").write_text(f"CTX_KEY_111_MEMBERS={MEMBER_KEY}\n", encoding="utf-8")
     monkeypatch.setenv("HERMES_HOME", str(home))
     nar.reset_proofs()
     yield build, host, home
@@ -373,7 +375,8 @@ def test_check_refuses_a_broken_field_before_any_secret_or_request(member, capsy
 def test_check_warns_of_a_standard_key_in_a_restricted_profile(member, capsys):
     build, _host, home = member
     build()
-    (home / ".env").write_text("CTX_KEY=x\n", encoding="utf-8")
+    with open(home / ".env", "a", encoding="utf-8") as handle:
+        handle.write("CTX_KEY=x\n")
     assert _run(home, "check", *MEMBER, *FIELDS) == 0
     assert re.search(r"⚠ .*standard key CTX_KEY", capsys.readouterr().out)
 
@@ -419,7 +422,7 @@ def test_check_of_an_unrestricted_group_in_an_open_profile_warns_of_no_standard_
     fake_ctx.add_key(secret=PROFILE_KEY, tenant="t", home="t:d111-ops", allowed=(A_K,))
     ah.install(monkeypatch, v8=True, secrets={"CTX_BASE_URL": fake_ctx.url, "CTX_KEY_111_OPS": PROFILE_KEY})
     home = _home(tmp_path, "ops")
-    (home / ".env").write_text("CTX_KEY=x\n", encoding="utf-8")
+    (home / ".env").write_text(f"CTX_KEY=x\nCTX_KEY_111_OPS={PROFILE_KEY}\n", encoding="utf-8")
     nar.reset_proofs()
     argv = ["--server", "discord:111", "--profile", "ops", "--group", "ops", "--unrestricted"]
     assert _run(home, "check", *argv, "--field", "key=CTX_KEY_111_OPS", "--field", f"read={A_K}") == 0

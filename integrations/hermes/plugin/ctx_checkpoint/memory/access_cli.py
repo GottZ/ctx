@@ -286,12 +286,33 @@ def _ids(text: str, option: str) -> list[str]:
 
 
 def _secret(name: str) -> str:
-    """A variable of the profile (its secret scope, then the process environment); never printed."""
+    """A variable for ``provision`` (the tenant-admin key, which belongs in the shell's environment, and
+    ``--base-url-env``): the secret scope, then the process environment; never printed. ``check`` reads
+    the group's variables from the profile only (:func:`_profile_secrets`)."""
     try:
         value = env_secret(name)
     except Exception:
         value = ""
     return value or os.environ.get(name, "").strip()
+
+
+def _profile_secrets(home: str) -> dict[str, str] | None:
+    """The profile's own secrets — its ``.env`` and secret sources, the mapping Hermes binds for the
+    profile's turns (``agent.secret_scope.build_profile_secret_scope``) — never the environment of the
+    shell this runs in, which may carry another profile's values; ``None`` when they cannot be read."""
+    try:
+        from agent.secret_scope import build_profile_secret_scope
+
+        return {str(name): str(value) for name, value in build_profile_secret_scope(Path(home)).items()}
+    except Exception:
+        return None
+
+
+def _shell_has(name: str) -> str:
+    """A note when the shell's environment has *name* (never its value)."""
+    if not os.environ.get(name):
+        return ""
+    return " (this shell's environment has it, but that may be another profile's; the gateway reads the profile's)"
 
 
 def _user_config(home: str) -> dict[str, Any]:
@@ -446,8 +467,18 @@ def _prove(
     """The proof of the binding as the provider makes it (design 02 §4.2 step 5): URL, key, E7 inputs,
     the narrowed and the unnarrowed ``whoami`` judged by ``narrowing.evaluate``, and the write client's
     own proof when the group writes. Prints a line per rule; the broken count and the raw answers."""
+    secrets = _profile_secrets(home)
+    if secrets is None:
+        print("  ✗ the profile's secrets (its .env and secret sources) cannot be read")
+        return 1, {}
     if fields.base_url:
-        url = _secret(fields.base_url)
+        url = secrets.get(fields.base_url, "").strip()
+        if not url:
+            print(
+                f"  ✗ base_url: {fields.base_url} is not in the profile's .env or its secret sources"
+                f"{_shell_has(fields.base_url)}"
+            )
+            return 1, {}
         if not access.valid_base_url(url):
             print(f"  ✗ base_url: expected an https URL of a ctx server in {fields.base_url}")
             return 1, {}
@@ -457,9 +488,9 @@ def _prove(
             print("  ✗ base_url: expected a ctx server URL of the profile (CTX_BASE_URL or rest_base_url)")
             return 1, {}
     print(f"  ctx server: {_status.display_url(url)}")
-    key = _secret(fields.key)
+    key = secrets.get(fields.key, "").strip()
     if not key:
-        print(f"  ✗ key: expected the ctx key in {fields.key} of the profile's .env")
+        print(f"  ✗ key: {fields.key} is not in the profile's .env or its secret sources{_shell_has(fields.key)}")
         return 1, {}
     inputs = access.e7_inputs(home, platform) if strict else ((), ())
     settings = access.load_settings(home)
