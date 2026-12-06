@@ -262,10 +262,10 @@ class _Lease:
 
 @dataclass
 class _CheckpointCall:
-    """One pre-compress checkpoint: the snapshot it ran on (None: no binding at its gate), the
-    receipt of the chain it wrote and why the chain failed, and the home and root at its start (for an
-    outcome without a snapshot). The outcome is recorded from these, never from what a later call or
-    a re-initialization left on the instance."""
+    """One pre-compress checkpoint: the snapshot it ran on, taken when it was handed the transcript
+    (None: no binding at its gate), the receipt of the chain it wrote and why the chain failed, and the
+    home and root at its start (for an outcome without a snapshot). The outcome is recorded from these,
+    never from what a later call or a re-initialization left on the instance."""
 
     home: str = ""
     root: str = ""
@@ -1445,7 +1445,7 @@ class CtxMemoryProvider(MemoryProvider):
         if lease is _CURRENT:
             lease = self._snapshot()
         group = lease.group if lease is not None else None
-        if self._access_off or lease is None:
+        if self._access_off or lease is None or not self._lease_current(lease):
             return f"{NO_BINDING} ({self._access_off or 'the binding changed'})"
         if group is None:
             return "inactive"
@@ -2231,10 +2231,18 @@ class CtxMemoryProvider(MemoryProvider):
         facts continue, or one for the facts alone) end with this call, whichever way it ends
         (GottZ/ctx#299): their planned writes never hold the entry's windows after it.
         """
-        call = _CheckpointCall(home=self._hermes_home, root=self._checkpoint_root())
+        call = self._checkpoint_call()
         return self._run_checkpoint(
             call, messages, require_checkpoint=require_checkpoint, tool_evidence=tool_evidence, **kwargs
         )
+
+    def _checkpoint_call(self) -> _CheckpointCall:
+        """A checkpoint with its snapshot (:meth:`_lease`), taken when it is handed the transcript and
+        before anything that can wait (the reads of the operator's MCP grant, of Hermes' compaction wait
+        and checkpoint API): the transcript is written through the binding it was handed under or not at
+        all — a re-initialization meanwhile never lends it the next binding's client."""
+        home, root = self._hermes_home, self._checkpoint_root()
+        return _CheckpointCall(home=home, root=root, lease=self._lease())
 
     def _run_checkpoint(
         self,
@@ -2267,10 +2275,13 @@ class CtxMemoryProvider(MemoryProvider):
     ) -> str:
         """:meth:`on_pre_compress`; every run it registers at the entry is appended to ``runs``. The
         call works on one snapshot (its session, root and binding), kept in ``call`` with its outcome."""
-        call = call if call is not None else _CheckpointCall(home=self._hermes_home, root=self._checkpoint_root())
+        call = call if call is not None else self._checkpoint_call()
+        # The snapshot of the checkpoint's entry (:meth:`_checkpoint_call`), never one taken after a wait.
+        lease = call.lease
         # P5: the host calls on_session_end right after a compaction (commit_memory_session,
-        # conversation_compression.py:3733) → that digest is the compaction segment digest.
-        self._compaction_pending = self._binding_generation
+        # conversation_compression.py:3733) → that digest is the compaction segment digest, of this
+        # checkpoint's binding only.
+        self._compaction_pending = lease.generation if lease is not None else None
         # Outcome of THIS call only: an early return below must not leave the previous receipt.
         self._last_chain_receipt = None
         self._last_chain_error = None
@@ -2288,8 +2299,8 @@ class CtxMemoryProvider(MemoryProvider):
             deadline = min(deadline, wait_limit)
         api_version = self.pre_compress_checkpoint_api_version
         # A group binding writes through its write client (``capture``), proven before its first
-        # write; a session the access decision or the trip wire turned off writes nothing.
-        lease = call.lease = self._lease()
+        # write; a session the access decision or the trip wire turned off writes nothing, and nor does
+        # a binding replaced while the reads above waited (its clients send nothing more).
         client = self._ready_writer(lease) if lease is not None else None
         connected = bool(lease is not None and lease.active and client)
         write_enabled = lease.write_enabled if lease is not None else self._write_enabled
@@ -2786,8 +2797,10 @@ class CtxMemoryProvider(MemoryProvider):
         accept a document to summarize.
         """
         pending, self._compaction_pending = self._compaction_pending, None
-        self._cancel_idle_timer()
+        # The snapshot first: the messages are digested through the binding they were handed under,
+        # never one built while the idle lock below is waited for.
         lease = self._lease()
+        self._cancel_idle_timer()
         if lease is None:
             return
         trigger = "compaction" if pending is not None and pending == lease.generation else "end"

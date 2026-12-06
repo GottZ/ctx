@@ -1,0 +1,204 @@
+"""The fourth review round of the group binding (GottZ/ctx#596), binding and lease: each test builds the
+interleaving one finding names — a checkpoint that waits on Hermes before it takes its snapshot, a retry
+sent after another client of the binding lost its narrowing, a group that reads nothing whose write
+client is refused, a turn of a replaced binding that arms the idle digest — and shows that nothing of
+one binding is written, sent or armed through another.
+
+The interleavings are made with event barriers at the named points, never by guessing with sleeps."""
+
+from __future__ import annotations
+
+import threading
+
+import pytest
+import test_access_pc_binding as pc
+from fakes import access_host as ah
+
+pytestmark = pytest.mark.access_cluster("P-C")
+
+world = pc.world  # the P-C world: fake ctx, host with the core PR's surface, a profile home
+WAIT_S = 20.0  # a barrier that is not reached within this fails the test (no hang)
+CtxCheckpointError = pc.CtxCheckpointError
+
+A_MODS = "t:d111-mods"
+MODS_KEY = "ctx_mods_r4a"
+MODS_FIELDS = {"key": "CTX_KEY_111_MODS", "read": [pc.B_K], "write": A_MODS}
+
+
+def _ops(home, fields=None):
+    v5 = ah.v5_kwargs(scope_id="111", group="ops", group_restricted=False, fields=fields or pc.OPS_FIELDS)
+    return pc._provider(home, **v5)
+
+
+def _add_mods(fake, host):
+    """A second unrestricted group of server 111 with its own key, reading server B's knowledge."""
+    fake.add_key(secret=MODS_KEY, tenant="t", home=A_MODS, allowed=(pc.B_K,))
+    host.secrets.set_base({**host.secrets.var.get(), "CTX_KEY_111_MODS": MODS_KEY})
+
+
+def _reinit_mods(provider, home, session="s-1"):
+    provider.initialize(
+        session,
+        hermes_home=str(home),
+        platform="discord",
+        agent_context="primary",
+        **ah.v5_kwargs(scope_id="111", group="mods", group_restricted=False, fields=MODS_FIELDS),
+    )
+    assert provider._active, provider._access_off
+
+
+def _run(target, name="race-t1"):
+    box: dict = {}
+
+    def body():
+        try:
+            box["result"] = target()
+        except BaseException as exc:  # reported to the test
+            box["error"] = exc
+
+    thread = threading.Thread(target=body, name=name, daemon=True)
+    thread.start()
+    return thread, box
+
+
+def _joined(thread, box):
+    thread.join(WAIT_S)
+    assert not thread.is_alive(), "the first thread did not finish"
+    if "error" in box:
+        raise box["error"]
+    return box.get("result")
+
+
+def _pause_once(name="race-t1"):
+    """(arrived, go, pause): ``pause()`` stops the first call on thread ``name`` until ``go``."""
+    arrived, go = threading.Event(), threading.Event()
+
+    def pause():
+        if threading.current_thread().name == name and not arrived.is_set():
+            arrived.set()
+            assert go.wait(WAIT_S)
+
+    return arrived, go, pause
+
+
+def _blocks_with(fake, text: str, scope: str | None = None) -> list[str]:
+    return [
+        b["title"] for b in fake.blocks.values() if text in str(b["content"]) and (scope is None or b["scope"] == scope)
+    ]
+
+
+# -- a checkpoint takes its snapshot when it is handed the transcript (#4816707290) -----------------
+# Before it writes, a checkpoint reads the operator's MCP grant (umbrella), Hermes' wait for a
+# compaction and Hermes' checkpoint API (each loads Hermes' modules or config). A re-initialization
+# for another group while one of them waits must never lend the transcript that group's client.
+
+ENTRY_STEPS = ("grant", "host_wait", "host_api")
+
+
+def _entry_barrier(monkeypatch, provider, step):
+    """Stop thread ``race-t1``'s checkpoint in ``step``, one of the reads it makes before it writes.
+    Returns (arrived, go)."""
+    arrived, go, pause = _pause_once()
+    if step == "grant":
+        real_grant = provider._read_mcp_grant
+
+        def grant():
+            pause()
+            return real_grant()
+
+        provider._read_mcp_grant = grant
+    elif step == "host_wait":
+
+        def host_wait():
+            pause()
+
+        monkeypatch.setattr(pc._PKG, "_host_compaction_wait_s", host_wait, raising=False)
+    else:
+        real_probe = provider._probe_host_api
+
+        def probe():
+            pause()
+            return real_probe()
+
+        provider._probe_host_api = probe
+    return arrived, go
+
+
+@pytest.mark.parametrize("step", ENTRY_STEPS)
+def test_a_checkpoint_writes_its_transcript_only_through_the_binding_it_was_handed_it_under(world, monkeypatch, step):
+    """The ops checkpoint is handed the ops transcript and waits in ``step``; the instance is built again
+    for group mods (no ambient access context: the trip wire has nothing to compare). The ops transcript
+    must not go through the mods write client into the mods scope; the ops binding is gone, so the
+    checkpoint stops."""
+    fake, host, home = world
+    _add_mods(fake, host)
+    provider = _ops(home)
+    arrived, go = _entry_barrier(monkeypatch, provider, step)
+    t1, box = _run(lambda: provider.on_pre_compress(pc._messages(tag="o"), require_checkpoint=False))
+    assert arrived.wait(WAIT_S)
+    _reinit_mods(provider, home)
+    go.set()
+    receipt = _joined(t1, box)
+    pc._settle(provider)
+    assert _blocks_with(fake, "o line", A_MODS) == [], "the ops transcript went into the mods scope"
+    assert _blocks_with(fake, "o line") == [] and receipt == "", "the checkpoint of the replaced binding wrote on"
+
+
+def test_a_required_checkpoint_whose_binding_was_replaced_while_it_waited_fails_and_writes_nothing(world, monkeypatch):
+    fake, host, home = world
+    _add_mods(fake, host)
+    provider = _ops(home)
+    arrived, go = _entry_barrier(monkeypatch, provider, "host_wait")
+    t1, box = _run(lambda: provider.on_pre_compress(pc._messages(tag="o"), require_checkpoint=True))
+    assert arrived.wait(WAIT_S)
+    _reinit_mods(provider, home)
+    go.set()
+    with pytest.raises(CtxCheckpointError, match="the binding changed"):
+        _joined(t1, box)
+    pc._settle(provider)
+    assert _blocks_with(fake, "o line") == [], "the required checkpoint wrote through the mods binding"
+
+
+def test_a_checkpoint_that_waited_across_a_reinitialize_never_names_the_next_bindings_session_end_a_compaction(
+    world, monkeypatch
+):
+    """The compaction a checkpoint announces (the session end Hermes calls after it is its segment) is
+    the one of the binding it was handed the transcript under, never the binding built while it waited."""
+    fake, host, home = world
+    _add_mods(fake, host)
+    provider = _ops(home)
+    arrived, go = _entry_barrier(monkeypatch, provider, "grant")
+    t1, box = _run(lambda: provider.on_pre_compress(pc._messages(tag="o"), require_checkpoint=False))
+    assert arrived.wait(WAIT_S)
+    _reinit_mods(provider, home, session="s-2")
+    go.set()
+    _joined(t1, box)
+    provider.on_session_end(pc._messages(12, tag="mm"))
+    pc._settle(provider)
+    digests = [b for b in fake.blocks.values() if b["scope"] == A_MODS and "mm line" in str(b["content"])]
+    assert digests, "the mods session's end digest is stored"
+    assert [d["metadata"].get("trigger") for d in digests] == ["end"], [d["metadata"] for d in digests]
+
+
+def test_a_session_end_digests_its_messages_only_through_the_binding_it_was_handed_them_under(world):
+    """``on_session_end`` of group ops is handed the ops messages and waits for the idle lock before it
+    takes its snapshot; the instance is built again for group mods meanwhile. The ops exchanges must not
+    be digested through the mods write client."""
+    fake, host, home = world
+    _add_mods(fake, host)
+    provider = _ops(home)
+    arrived, go, pause = _pause_once()
+    real_cancel = provider._cancel_idle_timer
+
+    def cancel(*args, **kwargs):
+        pause()
+        return real_cancel(*args, **kwargs)
+
+    provider._cancel_idle_timer = cancel
+    t1, box = _run(lambda: provider.on_session_end(pc._messages(12, tag="opsx")))
+    assert arrived.wait(WAIT_S)
+    _reinit_mods(provider, home)
+    go.set()
+    _joined(t1, box)
+    pc._settle(provider)
+    assert _blocks_with(fake, "opsx", A_MODS) == [], "the ops exchanges were digested into the mods scope"

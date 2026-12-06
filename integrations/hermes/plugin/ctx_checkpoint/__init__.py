@@ -60,7 +60,7 @@ from .memory.config import (
     umbrella_transport,
 )
 from .memory.mcp_client import McpClient, colliding_servers, collision_text, mcp_tool_name
-from .memory.provider import CtxMemoryProvider, _CheckpointCall
+from .memory.provider import CtxMemoryProvider
 
 logger = logging.getLogger(__name__)
 
@@ -964,15 +964,17 @@ class CtxCheckpointMemoryProvider(CtxMemoryProvider):
         """The engine's checkpoint, plus its outcome in ``ctx_state/`` and, on a failure or a
         compaction without a checkpoint, the reason for the user (Hermes passes only a generic
         text up)."""
+        # The snapshot first, before the grant's config read can wait: the transcript is written through
+        # the binding it was handed under. The head this checkpoint records belongs to that snapshot
+        # (binding, home, session root) and is the one it wrote, even when the instance is built again
+        # before it ends.
+        call = self._checkpoint_call()
         # #299: the operator's grant as it stands now decides the path of this checkpoint's calls;
         # #289: so does Hermes' own reading of it — a refusal held for the checkpoint that got it.
         self._mcp_granted = self._read_mcp_grant()
         forget = getattr(self._client, "forget_host_refusal", None)
         if callable(forget):
             forget()
-        # The head this checkpoint records belongs to the snapshot it ran on (binding, home, session
-        # root) and is the one it wrote, even when the instance is built again before it ends.
-        call = _CheckpointCall(home=self._hermes_home, root=self._checkpoint_root())
         try:
             receipt_text = self._run_checkpoint(
                 call, messages, require_checkpoint=require_checkpoint, tool_evidence=tool_evidence, **kwargs
