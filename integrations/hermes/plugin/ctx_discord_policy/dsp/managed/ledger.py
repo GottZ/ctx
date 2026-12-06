@@ -53,6 +53,12 @@ ARMED_AFTER = "armed_after"
 # restarts, the timer that acts is the version the gateway started with. ``status`` compares this with the running
 # gateway (:func:`running_check`).
 RUNNING_CHECK = "running_check"
+# ``admission``: ``{guild: {"roles": [...], "channels": [...]}}``, the member roles and conversation channels an
+# apply wrote into Hermes' Discord allowlist for each server it let in (``apply``: the record of the run, widened by
+# the one before in the intent of a write). The policy store names what is wanted, this what was applied: they differ
+# after a change whose apply failed, and taking a server out (``dsp.managed.withdraw``) must take out what Hermes
+# admits.
+ADMISSION = "admission"
 START_TOLERANCE = 1.0     # seconds two readings of one process's start time may differ by
 
 
@@ -130,6 +136,18 @@ def armed(ledger: dict[str, Any], version: str) -> bool:
         and isinstance(value.get("at"), (int, float)) and not isinstance(value.get("at"), bool)
 
 
+def admission(ledger: dict[str, Any]) -> dict[str, dict[str, list[str]]]:
+    """The admission entries applied per server (:data:`ADMISSION`), ``{}`` where there is no record."""
+    value = ledger.get(ADMISSION)
+    if not isinstance(value, dict):
+        return {}
+    out: dict[str, dict[str, list[str]]] = {}
+    for guild_id, record in value.items():
+        if isinstance(record, dict):
+            out[str(guild_id)] = {key: [str(v) for v in record.get(key) or () if v] for key in ("roles", "channels")}
+    return out
+
+
 def running_check(ledger: dict[str, Any], version: str, pid: Optional[int], started_at: Optional[float]) -> bool:
     """Whether the timer of plugin ``version`` runs in the gateway process ``pid`` started at ``started_at``
     (:data:`RUNNING_CHECK`). A start time that cannot be read on either side matches only another that cannot."""
@@ -154,6 +172,13 @@ def intent(before: dict[str, Any], after: dict[str, Any]) -> dict[str, Any]:
     server is paused or its routes are gone. Without the narrowing, a write that lets members in and fails would
     count them as let in before their admission was ever written."""
     out = copy.deepcopy(after)
+    widened = admission(out)
+    for guild_id, record in admission(before).items():
+        have = widened.setdefault(guild_id, {"roles": [], "channels": []})
+        for key in ("roles", "channels"):
+            have[key] = sorted(set(have[key]) | set(record[key]))
+    if widened:
+        out[ADMISSION] = widened
     for profile, old in (before.get("files") or {}).items():
         new = file_entry(out, profile)
         for key, record in (old.get("lists") or {}).items():

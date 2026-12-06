@@ -12,9 +12,11 @@ from __future__ import annotations
 import threading
 import time
 
+import pytest
+
 from fakes.hermes_homes import install_plugin
 from fakes.managed_world import member_profile_config
-from unit.test_manage import BOT, GUILD, OP, ROLE, roles, world  # noqa: F401  (fixture)
+from unit.test_manage import BOT, GUILD, OP, ROLE, free, roles, world  # noqa: F401  (fixture)
 
 from dsp import manage
 from dsp.managed import withdraw
@@ -111,14 +113,30 @@ def test_the_last_member_role_is_not_taken_out_where_hermes_would_then_let_every
     assert [w.guild_id for w in withdraw.run(world.root).withdrawn] == [GUILD] and ROLE not in roles(world)
 
 
-def test_a_server_whose_member_role_the_store_cannot_name_is_left_and_checked_again(world):
+def test_a_server_whose_member_role_the_store_cannot_name_is_taken_out_by_what_was_applied(world):
     _armed_one(world)
     (world.home("members") / "config.yaml").unlink()
     manage.store_path(world.root).write_text("{", encoding="utf-8")            # the policy store is damaged
     report = withdraw.run(world.root)
-    assert report.withdrawn == [] and GUILD in report.skipped and ROLE in roles(world), report
+    assert [w.guild_id for w in report.withdrawn] == [GUILD] and ROLE not in roles(world), report
+
+
+def test_a_server_whose_member_role_nothing_names_is_left_and_checked_again(world):
+    """Neither the store nor the ledger's record of what was applied names the role (a ledger without the record):
+    nothing is taken out, the server stays let in and is checked again, and the report says why."""
+    import json
+
     from dsp.managed import ledger
 
+    _armed_one(world)
+    path = manage.hermes_api.plugin_data_dir(world.root) / ledger.FILENAME
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data.pop(ledger.ADMISSION, None)
+    path.write_text(json.dumps(data), encoding="utf-8")
+    (world.home("members") / "config.yaml").unlink()
+    manage.store_path(world.root).write_text("{", encoding="utf-8")            # the policy store is damaged
+    report = withdraw.run(world.root)
+    assert report.withdrawn == [] and GUILD in report.skipped and ROLE in roles(world), report
     assert GUILD in ledger.let_in(ledger.load(manage.hermes_api.plugin_data_dir(world.root)))
 
 
@@ -174,3 +192,41 @@ def test_a_setting_turned_off_while_the_check_waits_for_the_lock_takes_nobody_ou
     report = withdraw.run(world.root)
     assert report.withdrawn == [] and ROLE in roles(world), report
     assert GUILD in ledger.let_in(ledger.load(manage.hermes_api.plugin_data_dir(world.root)))
+
+
+def _changed_but_not_applied(world, change):
+    """``change`` is recorded in the policy store, and the apply that follows cannot write the default profile:
+    Hermes keeps admitting what the last apply wrote."""
+    world.fail_write.add("default")
+    with pytest.raises(manage.hermes_api.ConfigNotWritable):
+        change()
+    world.fail_write.clear()
+
+
+def test_the_role_hermes_admits_is_taken_out_when_the_store_names_another(world):
+    """The withdrawal takes out what an apply wrote for the server (the ledger's record), not only what the store
+    names now, and narrows let_in only once no entry of the plugin for the server is left."""
+    from dsp.managed import ledger
+
+    _armed_one(world)
+    _changed_but_not_applied(world, lambda: manage.set_member_role(BOT, GUILD, ROLE2, by=OP, root=world.root))
+    assert ROLE in roles(world) and ROLE2 not in roles(world)
+    (world.home("members") / "config.yaml").unlink()
+    report = withdraw.run(world.root)
+    assert ROLE not in roles(world), (report, roles(world))
+    assert [w.guild_id for w in report.withdrawn] == [GUILD] and ROLE in report.withdrawn[0].roles, report
+    led = ledger.load(manage.hermes_api.plugin_data_dir(world.root))
+    assert GUILD not in ledger.let_in(led) and GUILD not in ledger.admission(led)
+
+
+def test_the_conversation_channels_hermes_has_are_taken_out_when_the_store_names_others(world):
+    first, second = "500000000000000101", "500000000000000102"
+    _armed_one(world)
+    manage.set_channels(BOT, GUILD, by=OP, conversation=[first], root=world.root)
+    assert first in free(world)
+    _changed_but_not_applied(world, lambda: manage.set_channels(BOT, GUILD, by=OP, conversation=[second],
+                                                                root=world.root))
+    assert first in free(world) and second not in free(world)
+    (world.home("members") / "config.yaml").unlink()
+    withdraw.run(world.root)
+    assert first not in free(world) and ROLE not in roles(world), (free(world), roles(world))

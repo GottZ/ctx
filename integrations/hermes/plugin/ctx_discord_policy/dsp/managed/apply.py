@@ -610,6 +610,14 @@ def apply(desired: Desired, *, root: Optional[Path] = None, dry_run: bool = Fals
         if not wanted_names and current_routes:
             work["routes_removed_at"] = None
         work["admitted"] = sorted(admitted)
+        # What this run writes for each server it lets in (``ledger.ADMISSION``): the withdrawal takes that out, also
+        # after a later change the store records but no apply wrote.
+        applied = {s.guild_id: {"roles": sorted(set(s.member_roles)), "channels": sorted(set(s.conversation_channels))}
+                   for s in desired.servers if s.guild_id in admitted and s.wants_admission}
+        if applied:
+            work[ledger_mod.ADMISSION] = applied
+        else:
+            work.pop(ledger_mod.ADMISSION, None)
         if any(profile == "default" for profile, *_rest in planned):
             # Members' routes this write replaces or takes out: their former targets count as routed
             # (manage.serves_members) from now on, without a time while the route may still stand in the file (the
@@ -733,6 +741,11 @@ def _removals_only(root: Path, data_dir: Path, saved: dict, led: dict, wish: Fil
     final.setdefault("files", {})["default"] = result.get("entry", base)
     final["let_in"] = sorted(ledger_mod.let_in(led) & admitted)
     final["admitted"] = sorted(set(led.get("admitted") or ()) & admitted)
+    records = {g: r for g, r in ledger_mod.admission(final).items() if g in set(final["let_in"])}
+    if records:
+        final[ledger_mod.ADMISSION] = records
+    else:
+        final.pop(ledger_mod.ADMISSION, None)
     ledger_mod.prune(final)
     if final != saved:
         ledger_mod.save(data_dir, final)

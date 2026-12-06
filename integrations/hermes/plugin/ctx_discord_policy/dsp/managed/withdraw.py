@@ -229,6 +229,13 @@ def run(root: Optional[Path] = None, *, now: Optional[Callable[[], float]] = Non
             return report
         led = ledger.load(data_dir)
         found = _lost(base, led, report)                     # again under the lock: an apply may have run since
+        # What an apply wrote for the server (the ledger's record) besides what the store names now: they differ after
+        # a change the store recorded and no apply wrote, and Hermes admits what was written.
+        applied = ledger.admission(led)
+        found = [(guild_id, profile, why, _Server(server.profiles,
+                                                  server.roles | set(applied.get(guild_id, {}).get("roles", ())),
+                                                  server.channels | set(applied.get(guild_id, {}).get("channels", ()))))
+                 for guild_id, profile, why, server in found]
         system = hermes_api.managed_system() if found else None
         for guild_id, profile, why, server in found:
             if system:
@@ -296,6 +303,11 @@ def run(root: Optional[Path] = None, *, now: Optional[Callable[[], float]] = Non
             out.add(guild_id)
         if not final[ledger.WITHDRAWN]:
             final.pop(ledger.WITHDRAWN)
+        records = {g: r for g, r in ledger.admission(final).items() if g not in out}
+        if records:
+            final[ledger.ADMISSION] = records
+        else:
+            final.pop(ledger.ADMISSION, None)
         final["let_in"] = sorted(ledger.let_in(led) - out)
         final["admitted"] = sorted(set(led.get("admitted") or ()) - out)
         ledger.prune(final)

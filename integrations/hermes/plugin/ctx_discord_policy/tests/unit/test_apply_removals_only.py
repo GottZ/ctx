@@ -45,6 +45,10 @@ def test_a_server_whose_member_profile_cannot_be_written_is_taken_out_and_the_ot
     assert ROLE2 not in roles(world), "a server whose member profile was not prepared stays let in"
     assert ROLE in roles(world), "a server that does not use that profile lost its members"
     assert "members2" in str(failed.value) and "removals only" in str(failed.value), str(failed.value)
+    from dsp.managed import ledger
+
+    applied = ledger.admission(ledger.load(hermes_api.plugin_data_dir(world.root)))
+    assert GUILD in applied and GUILD2 not in applied, applied      # the record follows what Hermes admits
     # once the profile can be written again, the next run lets its members in again
     world.fail_write.clear()
     manage.reconcile(BOT, root=world.root)

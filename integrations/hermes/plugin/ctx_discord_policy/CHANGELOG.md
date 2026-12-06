@@ -22,7 +22,10 @@ and "Upgrading from 4.1.x".
   member's message) every member profile the members of a let-in server run in, the one the policy names and one the
   running gateway still routes them to, and takes such a server's member role and conversation channels out of
   Hermes' Discord allowlist in one write of the plugin's own entries, from a fresh read that is compared again right
-  before Hermes replaces the file. The operators get one direct message (with `notify_operators`), `status` names the
+  before Hermes replaces the file: those an apply wrote for the server (recorded in `managed.json`) and those the
+  policy names now, which differ after a change whose apply failed. A server counts as taken out only once no member
+  role of the plugin's for it is left. The check reads its setting again under the configuration lock, so turning
+  it off on the settings page while a check waits stops that check. The operators get one direct message (with `notify_operators`), `status` names the
   server, and an apply lets the members in again once the profile passes its check. It takes nothing out before an
   apply of the installed version has run once and the gateway restarted with it, while the setting is off, in a package-managed Hermes, under
   `plugins.isolation: host`, or where taking the last member role out would have Hermes let everyone in
@@ -38,8 +41,9 @@ and "Upgrading from 4.1.x".
   turn that never passed `pre_gateway_dispatch`: a command sent while the session runs a turn, a turn Hermes takes
   from its queue after a restart.
 - **`uninstall` refuses while it would leave the bot more open than it is**: when it would take the catch-all route
-  out while Hermes lets in people without a member role (users on its allowlist who are no operator, everyone, other
-  bots, roles the plugin does not manage, the members of allowed channels, pairing), or empty an admin list (Hermes
+  out while Hermes lets in people without a member role (users on its allowlist who are no operator, `*`, allow-all
+  or the members of allowed channels where no user or role allowlist is left, as Hermes reads them, other bots, roles
+  the plugin does not manage, pairing), or empty an admin list (Hermes
   then treats everyone as an admin of the bot's commands) while Hermes lets in someone besides the operators. It
   refuses before it writes anything; `uninstall --yes` goes ahead. It hands the bot-wide
   `discord.history_backfill: false` over instead of giving it back.

@@ -212,8 +212,10 @@ members' turns with Hermes' default tools, and one without the plugin's copy (no
 `withdraw_on_lost_second_line` on (the default), the gateway checks every 30 seconds (and soon after a member's
 message) every member profile the members of a let-in server run in — the one the policy names and one the running
 gateway still routes them to until it restarts — and takes such a server's member role and conversation channels
-out of Hermes' Discord allowlist in one write (only the plugin's own entries; a change someone else made to
-`config.yaml` in the meantime is read again, not written over). It tells the operators in one direct message (when
+out of Hermes' Discord allowlist in one write: those an apply wrote for it (the plugin's record in `managed.json`)
+and those the policy names now, which differ after a change whose apply failed (only the plugin's own entries; a
+change someone else made to `config.yaml` in the meantime is read again, not written over). The server counts as
+taken out only once no member role of the plugin's for it is left in the allowlist. It tells the operators in one direct message (when
 `notify_operators` is on), and `status` names the server. Restore the profile, then apply: the members are let in
 again once the profile passes its check. Any other finding of the check takes nobody out (the copy in the member
 profile refuses those turns itself). Nothing is taken out before an apply of the installed plugin version has run
@@ -230,7 +232,7 @@ profile's settings, and where the lost profile is the general member profile, so
 route takes there (users on Hermes' allowlist, pairing, allowed bots): no member role lets them in. The
 last member role is not taken out where Hermes would then let everyone in (`allow_all_users`, allowed channels,
 with no user allowlist): the gateway says so instead, and the same when the role stays in the allowlist by an entry
-the plugin did not write or when the policy store cannot name it.
+the plugin did not write or when neither the policy store nor the plugin's record names it.
 
 ## What the plugin writes into Hermes' configuration
 
@@ -316,8 +318,8 @@ configuration (`managed.json`), not from the store.
 after a gateway restart `hermes ctx-discord-policy release` gives back what it wrote into member and operator
 profiles (not earlier: a running gateway may still route there). `uninstall` refuses, before it writes anything,
 while it would leave the bot more open than it is: when it would take the catch-all route out while Hermes lets in
-people without a member role (users on its allowlist who are no operator, `*` or allow-all, other bots, roles the
-plugin does not manage, the members of allowed channels, pairing), or empty an admin list (Hermes then treats
+people without a member role (users on its allowlist who are no operator, `*`, allow-all or the members of allowed
+channels where no user or role allowlist is left, other bots, roles the plugin does not manage, pairing), or empty an admin list (Hermes then treats
 everyone as an admin of the bot's commands) while Hermes lets in someone besides the operators. Pairing counts
 unless no pairing approval is on file and `unauthorized_dm_behavior` is `ignore` or `decline`.
 `gateway.require_profile_route` does not count: no released Hermes reads it. `uninstall --yes` goes ahead all the
@@ -844,8 +846,8 @@ the plugin").
   schema migration a copy `policy.json.bak-<schema>-<time>`; a file that cannot be used is kept as
   `policy.json.corrupt-<hash>`) and its lock file `policy.json.lock`, `managed.json` (what the plugin wrote into
   `config.yaml`, the member profiles a replaced route led to until the gateway restarts, the servers it took out by
-  itself, the version whose apply turned that on, and the version and process of the gateway whose timer runs the
-  check) and its lock file,
+  itself, the member roles and conversation channels an apply wrote for each server, the version whose apply turned
+  that on, and the version and process of the gateway whose timer runs the check) and its lock file,
   `bot.json` (the bot's application id), `facts/` (one file per message that can become a turn in a server that is
   active, pending or paused: addressed to the bot, in a conversation channel or a thread, or where Hermes answers
   without a mention, `require_mention` off or a free-response channel named by its id or name or its thread's
