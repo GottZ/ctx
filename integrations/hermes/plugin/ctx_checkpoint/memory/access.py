@@ -776,10 +776,12 @@ def _markers_path(hermes_home: str) -> Path:
 def read_markers(hermes_home: str) -> Markers:
     """The markers of ``<home>/ctx_state/access-mode.json``. A missing file is no marker; a file that
     cannot be read, does not parse, or holds anything but ``false`` for a marker counts as that
-    marker set."""
+    marker set (a file that cannot be read: :data:`_UNREADABLE_MARKERS`)."""
     found, data = _markers_data(hermes_home)
     if not found:
         return Markers()
+    if data is _UNREADABLE:
+        return _UNREADABLE_MARKERS
     if not isinstance(data, dict):
         return Markers(restricted_seen=True, governed_seen=True)
     return Markers(
@@ -801,6 +803,10 @@ def _markers_on_disk(hermes_home: str) -> Markers:
 
 
 _UNREADABLE = object()
+# What ``read_markers`` gives for a file it cannot read (an I/O failure): both markers set for every
+# decision, and this one object, so a writer tells it from a file that holds both and writes nothing
+# from it (``_raise_markers``, ``reset_markers``).
+_UNREADABLE_MARKERS = Markers(restricted_seen=True, governed_seen=True)
 
 
 def _markers_data(hermes_home: str) -> tuple[bool, Any]:
@@ -894,7 +900,9 @@ def _raise_markers(hermes_home: str, wanted: set[str], wait_s: float | None) -> 
     """``raise_markers`` for the marker names ``wanted``, waiting at most ``wait_s`` for their lock
     (``_markers_lock``). A marker counts as raised only where the file holds it explicitly
     (``_markers_on_disk``); the file written keeps every marker a decision reads as set
-    (``read_markers``), now explicitly."""
+    (``read_markers``), now explicitly. A file that cannot be read is left as it is: what it holds is
+    unknown, and a marker written from the error would stay set (only ``reset_markers`` lowers one);
+    nothing is on disk for the read-back then, and the session waits for a later build."""
     if not wanted or all(getattr(_markers_on_disk(hermes_home), name) for name in wanted):
         return  # markers only rise: one already on disk needs no lock and no write
     path = _markers_path(hermes_home)
@@ -903,6 +911,9 @@ def _raise_markers(hermes_home: str, wanted: set[str], wait_s: float | None) -> 
             if all(getattr(_markers_on_disk(hermes_home), name) for name in wanted):
                 return  # another writer raised them meanwhile
             current = read_markers(hermes_home)
+            if current is _UNREADABLE_MARKERS:
+                logger.warning("ctx_checkpoint: the access-group marker file %s could not be read; left as it is", path)
+                return
             _write_markers(
                 path,
                 Markers(
@@ -938,15 +949,17 @@ def markers_on_disk(hermes_home: str, needed: Mapping[str, bool]) -> bool:
 
 def reset_markers(hermes_home: str, *, restricted: bool = False, governed: bool = False) -> None:
     """Lower the named markers (``access reset-marker``, the only way down), atomically; the other
-    marker stays as read (an unreadable file counts as both set). File: ``MARKERS_FILE`` under the
-    home, JSON ``{"restricted_seen": bool, "governed_seen": bool, "since": "<ISO 8601 UTC of the
-    last change>"}``. Raises ``OSError`` when the file cannot be written or its lock cannot be held
-    (an operator command)."""
+    marker stays as read (a file that does not parse counts as both set). File: ``MARKERS_FILE`` under
+    the home, JSON ``{"restricted_seen": bool, "governed_seen": bool, "since": "<ISO 8601 UTC of the
+    last change>"}``. Raises ``OSError`` when the file cannot be read (the other marker is unknown: it
+    is not written from the error), cannot be written or its lock cannot be held (an operator command)."""
     if not (restricted or governed):
         return
     path = _markers_path(hermes_home)
     with _markers_lock(path.parent):
         current = read_markers(hermes_home)
+        if current is _UNREADABLE_MARKERS:
+            raise OSError(f"the access-group marker file {path} cannot be read")
         _write_markers(
             path,
             Markers(

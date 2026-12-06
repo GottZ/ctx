@@ -242,3 +242,79 @@ def test_the_head_record_follows_publication_order_per_root_and_binding(tmp_path
     assert _st.known_head(home, "r", binding="c") == h4, "another binding's head is replaced as before"
     _st.record_checkpoint(home, _outcome(h2), root="r", head_id=h2, binding="c")
     assert _st.known_head(home, "r", binding="c") == h2, "a head without a publication time is taken as before"
+
+
+# -- a marker file that cannot be read is never written over from that read (#4816707270) ----------
+
+_acc = ah.plugin_module(pc._PKG, "memory.access")
+_bb = ah.plugin_module(pc._PKG, "memory.base_blocks")
+
+
+def _unreadable_markers(monkeypatch) -> dict:
+    """Every read of the marker file fails with an I/O error (EIO) while ``state["failing"]``; the
+    directory stays writable, so a new file could still replace it. Root reads past file modes, so the
+    failure is made at the file's ``open``."""
+    import errno
+    from pathlib import PosixPath
+
+    state = {"failing": True, "reads": 0}
+
+    class _FlakyPath(PosixPath):
+        def open(self, mode="r", *args, **kwargs):
+            if state["failing"] and self.name == "access-mode.json" and "r" in mode and "+" not in mode:
+                state["reads"] += 1
+                raise OSError(errno.EIO, "Input/output error")
+            return super().open(mode, *args, **kwargs)
+
+    monkeypatch.setattr(_acc, "_markers_path", lambda hermes_home: _FlakyPath(hermes_home) / _acc.MARKERS_FILE)
+    return state
+
+
+def test_a_group_build_that_cannot_read_the_markers_leaves_them_as_they_are(world, monkeypatch):
+    """A profile that served only an unrestricted group (``governed_seen``). A build of that group meets a
+    marker file it cannot read: it is not served (its marker cannot be confirmed), and the file keeps
+    what it holds — no ``restricted_seen`` inferred from the error turns the profile's local sessions off
+    once the file reads again."""
+    _fake, _host, home = world
+    r3._ops(home)
+    held = _acc.read_markers(str(home))
+    assert held == _acc.Markers(restricted_seen=False, governed_seen=True), "guard: only governed_seen"
+    reads = _unreadable_markers(monkeypatch)
+    during = r3._ops(home)
+    assert reads["reads"] > 0 and during._decision.kind == "off", during._decision
+    reads["failing"] = False
+    assert _acc.read_markers(str(home)) == held, "a marker inferred from a read error was written"
+    later = pc._provider(home, platform="cli", **ah.v5_kwargs())
+    assert later._decision is not None and later._decision.kind == "profile", later._decision
+
+
+def test_the_base_block_hook_does_not_write_markers_over_a_file_it_cannot_read(world, monkeypatch):
+    import asyncio
+
+    fake, _host, _home = world
+    _bb.reset_state()
+    hook_home = r3.ah_home()
+    _acc.raise_markers(str(hook_home), governed_seen=True)
+    held = _acc.read_markers(str(hook_home))
+    block = fake.add_block(pc.A_K, "House rules", "Be kind.")
+    fields = {"ctx_checkpoint": {**pc.OPS_FIELDS, "base_blocks": [block]}}
+    kwargs = ah.hook_kwargs(fields=fields, restricted=False, scope_id="111", group="ops")
+    reads = _unreadable_markers(monkeypatch)
+    outcome = asyncio.run(ah.ainvoke_hook_callback(_bb.on_access_group_fields, **kwargs))
+    assert not outcome.answered and isinstance(outcome.error, _bb.BaseBlocksUnavailable), outcome
+    reads["failing"] = False
+    assert _acc.read_markers(str(hook_home)) == held, "the hook wrote a marker inferred from a read error"
+    _bb.reset_state()
+
+
+def test_reset_marker_refuses_a_marker_file_it_cannot_read(world, monkeypatch):
+    """``access reset-marker --governed`` while the file cannot be read: the command fails (``OSError``,
+    which ``access reset-marker`` reports as not written) and the file keeps ``restricted_seen`` false —
+    it is not written with the other marker inferred from the error."""
+    _fake, _host, home = world
+    _acc.raise_markers(str(home), governed_seen=True)
+    reads = _unreadable_markers(monkeypatch)
+    with pytest.raises(OSError):
+        _acc.reset_markers(str(home), governed=True)
+    reads["failing"] = False
+    assert _acc.read_markers(str(home)) == _acc.Markers(restricted_seen=False, governed_seen=True)
