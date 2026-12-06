@@ -69,7 +69,7 @@ func TestKeysetNamesResolveToTheTenantsScopes(t *testing.T) {
 		t.Errorf("scopes %s", got)
 	}
 	got := fmt.Sprintf("%+v", keys)
-	want := "[{Label:m HomeScope:acme:members AllowedScopes:[acme:k acme:main] WriteScopes:[acme:k] ScopeNarrowing:optional ReplaceLabel:false} " +
+	want := "[{Label:m HomeScope:acme:members AllowedScopes:[acme:k acme:main] WriteScopes:[acme:k] ScopeNarrowing:required ReplaceLabel:false} " +
 		"{Label:o HomeScope:acme:mods AllowedScopes:[other:x] WriteScopes:[] ScopeNarrowing:required ReplaceLabel:true}]"
 	if got != want {
 		t.Errorf("keys\n got %s\nwant %s", got, want)

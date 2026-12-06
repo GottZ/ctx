@@ -48,7 +48,10 @@ type keysetProvisionSpec struct {
 }
 
 // keysetKeySpec is one key of the set as the call names it. scope_narrowing
-// empty means optional, as on api-key-create; the role is always member.
+// left out (absent or empty) means required — the action mints the keys of
+// restricted groups (design §7.3 C-3), so a key without per-request narrowing
+// is minted only when the call names optional; api-key-create keeps optional
+// as its default. The role is always member.
 type keysetKeySpec struct {
 	Label          string   `json:"label"`
 	HomeScope      string   `json:"home_scope"`
@@ -195,7 +198,7 @@ func resolveKeysetNames(slug string, spec keysetProvisionSpec) (scopes []string,
 		}
 		narrowing := k.ScopeNarrowing
 		if narrowing == "" {
-			narrowing = auth.ScopeNarrowingOptional
+			narrowing = auth.ScopeNarrowingRequired
 		}
 		nAllowed := len(k.AllowedScopes)
 		keys = append(keys, store.KeysetKey{

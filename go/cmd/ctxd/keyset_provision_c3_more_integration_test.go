@@ -253,13 +253,40 @@ func TestC3MalformedSetsCreateNothing(t *testing.T) {
 		}
 	}
 	w.wantUnchanged(t, "after the top-level id", scopes, labels)
-	r := w.provision(t, w.owner, []string{"members"}, c3Key(strings.Repeat("l", 100), "members", nil, nil, ""))
-	r.must(t, "control: a label of 100 characters, scope_narrowing left out")
-	if _, _, plains := c3KeysOf(r); len(plains) == 1 {
-		for _, p := range plains {
-			if b := w.whoami(t, p); b["scope_narrowing"] != "optional" {
-				t.Errorf("scope_narrowing left out: whoami %v, want optional (api-key-create's default)", b["scope_narrowing"])
-			}
+	w.provision(t, w.owner, []string{"members"}, c3Key(strings.Repeat("l", 100), "members", nil, nil, "required")).must(t, "control: a label of 100 characters")
+}
+
+// TestC3ScopeNarrowingDefaultsToRequired: the action exists for the keys of
+// restricted groups (design §7.3 C-3: keys "with required and label"), so a
+// key whose scope_narrowing the call leaves out — absent or empty — is minted
+// required: unnarrowed it answers nothing but whoami. optional is minted only
+// when the call names it; api-key-create keeps optional as its default.
+func TestC3ScopeNarrowingDefaultsToRequired(t *testing.T) {
+	w := c3Setup(t)
+	absent := c3Key("c3-default-absent", "members", nil, nil, "")
+	delete(absent, "scope_narrowing")
+	empty := c3Key("c3-default-empty", "members", nil, nil, "")
+	named := c3Key("c3-default-optional", "members", nil, nil, "optional")
+	r := w.provision(t, w.owner, []string{"members"}, absent, empty, named).must(t, "keyset-provision")
+	answered := map[string]any{}
+	list, _ := r.body["keys"].([]any)
+	for _, e := range list {
+		m, _ := e.(map[string]any)
+		l, _ := m["label"].(string)
+		answered[l] = m["scope_narrowing"]
+	}
+	_, _, plains := c3KeysOf(r)
+	for label, want := range map[string]string{"c3-default-absent": "required", "c3-default-empty": "required", "c3-default-optional": "optional"} {
+		if answered[label] != want {
+			t.Errorf("%s: the answer says scope_narrowing %v, want %s", label, answered[label], want)
+		}
+		if b := w.whoami(t, plains[label]); b["scope_narrowing"] != want {
+			t.Errorf("%s: whoami scope_narrowing %v, want %s", label, b["scope_narrowing"], want)
+		}
+		q := w.do(t, http.MethodPost, "/api/query", plains[label], map[string]any{"query": "c3 default narrowing"})
+		refused := q.status == http.StatusForbidden && q.body["code"] == "scope_narrowing_required"
+		if refused != (want == "required") {
+			t.Errorf("%s: an unnarrowed /api/query answers HTTP %d %s, want refused=%v (scope_narrowing_required)", label, q.status, q.raw, want == "required")
 		}
 	}
 }
