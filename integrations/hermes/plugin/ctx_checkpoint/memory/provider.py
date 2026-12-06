@@ -613,6 +613,8 @@ class CtxMemoryProvider(MemoryProvider):
             self._whoami_label = str(info.get("label") or "")
             self._rate_limit_write = _write_limit(info)
             self._rate_limit_seen_at = time.monotonic()
+            # Every writer of the key plans below it from now on, not once this binding checkpoints.
+            _cp.entry_state(self._entry_key()).report_write_limit(self._rate_limit_write, self._rate_limit_seen_at)
             logger.info(
                 "CTX memory provider connected (scope=%s, label=%s, profile=%s)",
                 self._home_scope or "?",
@@ -1270,10 +1272,13 @@ class CtxMemoryProvider(MemoryProvider):
 
     def _note_write_limit(self, group: _GroupBinding, raw: Mapping[str, Any]) -> None:
         """The write limit the write client's proof read, and when ctx gave that answer (a remembered
-        answer keeps its own time), on the group (under the binding lock)."""
+        answer keeps its own time), on the group (under the binding lock, ``group`` current), and reported
+        to the key's server entry at once: every writer of the key plans below it from then on, not once
+        this binding checkpoints (the entry takes no answer older than the one it holds)."""
         seen_at = _narrowing.answered_at(raw)
         group.rate_limit_write = self._rate_limit_write = _write_limit(raw)
         group.rate_limit_seen_at = self._rate_limit_seen_at = time.monotonic() if seen_at is None else seen_at
+        _cp.entry_state(self._entry_key()).report_write_limit(group.rate_limit_write, group.rate_limit_seen_at)
 
     @staticmethod
     def _client_expect(kind: str, client: Any, group: _GroupBinding) -> Any:
