@@ -626,6 +626,26 @@ def test_a_failing_member_turn_check_ends_the_turn(world, monkeypatch):
     assert result == {"action": "block", "message": hooks.TURN_REFUSED}
 
 
+def test_a_prepared_profile_nothing_names_ends_a_stopped_servers_turn_and_fails_closed(world):
+    """The policy deleted its last server, which takes the bot's general member profile with it: the profile the
+    plugin prepared for members is named by nothing, yet a member of that server still ends there (DP-06). A
+    server the policy never knew is left alone (the plugin manages nothing then); an unreadable store ends it."""
+    configure(world)
+    ops.purge_checked(manage.store(world.root), BOT, GUILD, by="cli")
+    members = instance(world, "members")
+    assert not members.is_member_profile() and hooks.holds_stream(members)
+    turn(world, MEMBER)
+    assert hooks.make_pre_llm_call(members)(platform="discord", user_message="hello") == {
+        "action": "block", "message": hooks.TURN_REFUSED}
+    turn(world, MEMBER, guild=OTHER_GUILD)
+    assert hooks.make_pre_llm_call(members)(platform="discord", user_message="hello") is None
+    manage.store_path(world.root).write_text("{damaged", encoding="utf-8")
+    assert hooks.make_pre_llm_call(members)(platform="discord", user_message="hello") == {
+        "action": "block", "message": hooks.TURN_REFUSED}
+    turn(world, OP, guild=OTHER_GUILD)
+    assert hooks.make_pre_llm_call(members)(platform="discord", user_message="hello") is None
+
+
 def test_an_operator_or_a_turn_without_a_sender_is_not_ended_in_the_member_profile(world):
     configure(world)
     gate = hooks.make_pre_llm_call(instance(world, "members"))

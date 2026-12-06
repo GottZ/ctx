@@ -21,11 +21,13 @@ Hermes' configuration keeps members apart (``dsp.managed``). The hooks add, thro
   operators' profile, a non-operator's Discord turn in a configured server is ended before the model runs
   (a turn that reached that profile without passing the gateway, such as one Hermes resumes after a restart).
   In a member profile, a non-operator's Discord turn is ended before the model runs when the profile fails its
-  check, or when its text carries an ``@`` reference or Hermes' marker of an expansion: text that never passed
+  check, when the policy knows the turn's server but does not let it in (as ``pre_gateway_dispatch`` decides), or
+  when its text carries an ``@`` reference or Hermes' marker of an expansion: text that never passed
   ``pre_gateway_dispatch`` (a command sent while the member's session runs a turn, which Hermes handles past that
-  hook; a turn Hermes takes from its queue of a command) or that Hermes adds after it (an image's description, a
-  voice message's transcript). Hermes has read or fetched what those references name by then; the model and the
-  member do not get it.
+  hook; a turn Hermes takes from its queue of a command or after a restart) or that Hermes adds after it (an
+  image's description, a voice message's transcript). Hermes has read or fetched what those references name by
+  then; the model and the member do not get it. A profile the plugin prepared for members that nothing names any
+  more ends such a turn of a server the policy stopped as well.
 * ``pre_tool_call`` (every profile): in a member profile only the plugin's own tools run (``dsp.tools``); in
   an operators' profile no tool runs for a non-operator's Discord turn once the plugin manages the
   configuration. Any failure blocks (Hermes treats a raising ``pre_tool_call`` as a block as well).
@@ -257,16 +259,28 @@ def _flat(message: Any) -> str:
     return str(message or "")
 
 
+def stopped_server(guild_id: Any, root: Any) -> bool:
+    """Whether the policy knows server ``guild_id`` but does not let it in (``pending``, ``paused``, ``unbound``,
+    ``purged``): the rule ``pre_gateway_dispatch`` drops a non-operator's message by. A server the policy has never
+    known is not stopped. Raises when the policy store cannot be read (callers fail closed)."""
+    state = manage.server_state(str(guild_id), root)
+    return state is not None and state != "active"
+
+
 def member_turn_refusal(instance: Instance, user_message: Any, guild_id: Optional[str] = None) -> Optional[str]:
     """Why a non-operator's Discord turn in member profile ``instance`` must end before the model runs, or None:
     the profile fails its check now (a turn can reach the profile without ``pre_gateway_dispatch``: a command sent
-    while the session ran a turn), or the turn's text (``user_message``, as ``pre_llm_call`` gets it: the message after
-    Hermes' inbound step, references expanded) carries an ``@`` reference Hermes would expand or Hermes' marker of
-    an expansion. Fails closed. ``guild_id``: the turn's server (``identity.current().guild_id``; None in a direct
-    message), the contract of wave DP-06 (a server the policy knows but does not let in ends the turn), unused
-    until it is built."""
+    while the session ran a turn, a turn Hermes takes from its queue after a restart); the policy knows the turn's
+    server (``guild_id``, ``identity.current().guild_id``; None in a direct message) but does not let it in
+    (pending, paused, unbound, deleted: a pause or deactivation whose configuration write failed leaves Hermes
+    admitting its members), as ``pre_gateway_dispatch`` decides for a message; or the turn's text (``user_message``,
+    as ``pre_llm_call`` gets it: the message after Hermes' inbound step, references expanded) carries an ``@``
+    reference Hermes would expand or Hermes' marker of an expansion. A server the policy has never known is left to
+    Hermes' routes, as in ``pre_gateway_dispatch``. Fails closed, an unreadable policy store included."""
     try:
         if not member_profile_ok(instance.profile, instance.root):
+            return TURN_REFUSED
+        if guild_id and stopped_server(guild_id, instance.root):
             return TURN_REFUSED
         text = _flat(user_message)
         if any(marker in text for marker in EXPANSION_MARKERS) or references([text]):
@@ -275,6 +289,16 @@ def member_turn_refusal(instance: Instance, user_message: Any, guild_id: Optiona
     except Exception:
         logger.exception("ctx_discord_policy: checking a member's turn failed; the turn is ended")
         return TURN_REFUSED
+
+
+def _prepared_stopped(instance: Instance, guild_id: Any) -> bool:
+    """Whether profile ``instance``, prepared by the plugin for members (:func:`holds_stream`) though no longer named
+    for them, gets a turn of server ``guild_id`` that the policy stopped (:func:`stopped_server`). Fails closed."""
+    try:
+        return holds_stream(instance) and stopped_server(guild_id, instance.root)
+    except Exception:
+        logger.exception("ctx_discord_policy: checking a turn's server failed; the turn is ended")
+        return True
 
 
 _REPLIES: set = set()
@@ -379,6 +403,14 @@ def make_pre_llm_call(instance: Instance):
                 logger.info("ctx_discord_policy: a non-operator's turn in member profile %r was ended",
                             instance.profile)
                 return {"action": "block", "message": refused}
+        elif not member and turn.actor_id and turn.guild_id and not _is_operator(instance.root, turn.actor_id) \
+                and _prepared_stopped(instance, turn.guild_id):
+            # A profile the plugin prepared for members that nothing names any more (the policy deleted its last
+            # server, which takes the bot's general member profile with it): a member of a server the policy
+            # stopped still ends here, as in a member profile.
+            logger.info("ctx_discord_policy: a non-operator's turn of a stopped server in profile %r was ended",
+                        instance.profile)
+            return {"action": "block", "message": TURN_REFUSED}
         if not turn.guild_id:
             return None
         try:
