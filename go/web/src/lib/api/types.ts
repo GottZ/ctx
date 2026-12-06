@@ -68,6 +68,17 @@ export interface WhoamiResponse {
   // Feld nie. OPTIONAL + additiv wie `capabilities`; der SPA hält den Wert
   // in-memory und sendet ihn als X-CSRF-Token bei Mutationen.
   csrf_token?: string
+  // The write side and the per-request scope narrowing (Achse 02 C-1,
+  // handler/whoami.go). OPTIONAL + additive: absent on an older server; the
+  // SPA reads none of them (it sends no narrowing).
+  /** Effective write set, home scope first; a narrowed request's write scope alone, or []. */
+  write_scopes?: string[]
+  /** The key's stage-then-confirm opt-in (migration 090). */
+  confirm_writes?: boolean
+  /** The request's narrowing (X-Context-Read-Scopes / X-Context-Write-Scope), null when unnarrowed. */
+  narrowed?: { read: string[]; write: string } | null
+  /** query.rate_limit_write after the key's tenant overlay; 0 = unlimited. */
+  rate_limit_write?: number
 }
 
 /** Effective-value provenance (handler/settings.go apiSource). `install`: the

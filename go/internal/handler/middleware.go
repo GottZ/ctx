@@ -698,12 +698,13 @@ func Auth(pool *pgxpool.Pool) func(http.Handler) http.Handler {
 
 			// Per-request narrowing (Achse 02 C-1, narrowing.go): the handlers
 			// see the narrowed AuthResult; the request key below stays the
-			// key's own.
+			// key's own. Every answer of an accepted narrowing carries its echo.
 			narrowed, rej := narrowAuth(r, result)
 			if rej != nil {
 				writeJSONReject(w, rej)
 				return
 			}
+			setNarrowingEcho(w, narrowed)
 
 			ctx := context.WithValue(r.Context(), authResultKey, narrowed)
 			// The request's key and the scopes it granted travel to every

@@ -22,7 +22,9 @@
 // the `confirm`/`update` tools keep their uncoded envelopes; coding them is a
 // separate sweep, not this one. Classes added to those surfaces later arrive
 // coded (provenance_protected; the issue #227 identity collision as
-// constraint).
+// constraint). The per-request narrowing (Achse 02, narrowing.go) answers
+// from the Auth middleware, on every route, with scope_denied and its own
+// classes; they are listed here so the vocabulary stays one table.
 package handler
 
 import (
@@ -123,6 +125,17 @@ var (
 	classReservedMetadata = rejectClass{http.StatusForbidden, "reserved_metadata"}
 	// classUnknownAction — the dispatcher has no handler for `action`.
 	classUnknownAction = rejectClass{http.StatusBadRequest, "unknown_action"}
+	// classScopeNarrowingInvalid — the narrowing headers of a request
+	// (X-Context-Read-Scopes, X-Context-Write-Scope; Achse 02 C-1) are
+	// malformed: a write scope without read scopes, a header sent twice, an
+	// empty header or list element, a scope named twice, more than eight read
+	// scopes. Decided in the Auth middleware, on every route.
+	classScopeNarrowingInvalid = rejectClass{http.StatusBadRequest, "scope_narrowing_invalid"}
+	// classScopeNarrowingRoute — a narrowed request on a route, or an
+	// /api/manage action, outside the narrowing's closed list (narrowing.go).
+	// A separate code from scope_denied: the scopes are fine, the route is
+	// not one a narrowed request may take.
+	classScopeNarrowingRoute = rejectClass{http.StatusForbidden, "scope_narrowing_route"}
 	// classEditMismatch — an edit of an update (issue #406) does not match the
 	// block's content: its old occurs zero times, or more than once without
 	// replace_all. 409 like supersedes_conflict: the payload is well-formed, the

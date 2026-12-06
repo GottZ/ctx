@@ -1,4 +1,4 @@
-//go:build integration && s1red_c1
+//go:build integration
 
 // Achse 02, cluster C-1 (design2/02-ctx-checkpoint.md §3.5 C-1, §7.3): a
 // request narrows its key's rights to the scopes it names — X-Context-Read-
@@ -116,8 +116,8 @@ func c1EmbedHost(t *testing.T) string {
 }
 
 // c1Router builds the production router on a fresh database, with an embed
-// backend, and the bootstrap admin key.
-func c1Router(t *testing.T) (*pgxpool.Pool, http.Handler) {
+// backend (plus extra, when given), and the bootstrap admin key.
+func c1Router(t *testing.T, extra ...backends.Backend) (*pgxpool.Pool, http.Handler) {
 	t.Helper()
 	pool := testdb.SetupTestDB(t)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -134,12 +134,12 @@ func c1Router(t *testing.T) (*pgxpool.Pool, http.Handler) {
 	cfgStore.SetOverlay(settings.TenantOverlay(pool))
 	backendPool := backends.NewPool(pool, nil)
 	host := c1EmbedHost(t)
-	backendPool.SeedSnapshotForTest([]backends.Backend{
+	backendPool.SeedSnapshotForTest(append([]backends.Backend{
 		{ID: "c1-embed", Name: "c1-embed", Scope: "_global", Host: host, Protocol: backends.ProtocolOllama,
 			Model: "test-embed", Trust: backends.TrustFull, Enabled: true, Priority: 1, Roles: []string{backends.RoleEmbed}},
 		{ID: "c1-chat", Name: "c1-chat", Scope: "_global", Host: host, Protocol: backends.ProtocolOllama,
 			Model: "test-chat", Trust: backends.TrustFull, Enabled: true, Priority: 1, Roles: []string{backends.RoleTranslate}},
-	})
+	}, extra...))
 	scheduler := events.NewScheduler(pool, cfgStore, backendPool, events.StartupConfig{})
 	projectHub := events.NewProjectHub(ctx, pool, cfgStore)
 	d := dispatch.New(nil, dispatch.DefaultSettings())
@@ -235,9 +235,9 @@ func (w *c1World) mintKey(t *testing.T, data map[string]any) string {
 	return k
 }
 
-func c1Setup(t *testing.T) *c1World {
+func c1Setup(t *testing.T, extra ...backends.Backend) *c1World {
 	t.Helper()
-	pool, router := c1Router(t)
+	pool, router := c1Router(t, extra...)
 	w := &c1World{pool: pool, router: router, keys: map[string]string{}, blocks: map[string]string{}}
 	for _, n := range []string{"k", "m"} {
 		w.manage(t, c1AdminKey, nil, map[string]any{"action": "scope-create", "data": map[string]any{"name": n}}).must(t, "scope-create "+n)

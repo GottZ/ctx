@@ -56,5 +56,12 @@ func readBlockForGet(ctx context.Context, pool *pgxpool.Pool, set *blocktype.Set
 	if err != nil || block != nil || !includeArchived {
 		return block, err
 	}
-	return store.GetArchivedBlock(ctx, pool, set, id, ownReadScopes(ar), omit)
+	// A narrowed request (Achse 02 C-1) may name only granted scopes; then it
+	// has no own scope to read archived rows of, and the block is not found —
+	// an empty set must not reach the store, whose scope guard refuses it.
+	own := ownReadScopes(ar)
+	if len(own) == 0 {
+		return nil, nil
+	}
+	return store.GetArchivedBlock(ctx, pool, set, id, own, omit)
 }

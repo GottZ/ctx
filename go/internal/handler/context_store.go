@@ -434,7 +434,15 @@ func contains(slice []string, val string) bool {
 //     write_scope left STALE by a later allowed_scopes shrink falls out of the
 //     intersection HERE — fail-closed at one eval point, not re-checked at N write
 //     sites. Other allowed_scopes with no matching write_scope stay read-only.
+//
+// A narrowed request (Achse 02 C-1) writes exactly its narrowing's write
+// scope and nothing else: its set is Narrowed.Writable ([Write], or empty
+// when the request names none). narrowAuth admitted that scope only if it
+// lies in this formula's set of the unnarrowed key.
 func writableBlockScopes(ar *auth.AuthResult) []string {
+	if ar.Narrowed != nil {
+		return ar.Narrowed.Writable
+	}
 	scopes := []string{ar.HomeScope}
 	if contains(ar.AllowedScopes, "shared") {
 		scopes = append(scopes, "shared")
@@ -472,8 +480,18 @@ func writableBlockScopes(ar *auth.AuthResult) []string {
 // that has to know the resolved scope before the gate chain runs (the MCP
 // store tool's scoped hash-NOOP check) may call it twice without risking a
 // second, disagreeing verdict.
+//
+// A narrowed request resolves an absent scope to its narrowing's write scope
+// instead of the home scope, and without one it writes nothing: the write is
+// refused with the same scope_denied verdict.
 func resolveWriteScope(ar *auth.AuthResult, requested string) (scope string, explicit bool, rej *writeReject) {
 	if requested == "" {
+		if ar.Narrowed != nil {
+			if ar.Narrowed.Write == "" {
+				return "", false, classScopeDenied.reject("This narrowed request names no write scope (" + HeaderWriteScope + ")")
+			}
+			return ar.Narrowed.Write, false, nil
+		}
 		return ar.HomeScope, false, nil
 	}
 	if !contains(writableBlockScopes(ar), requested) {
