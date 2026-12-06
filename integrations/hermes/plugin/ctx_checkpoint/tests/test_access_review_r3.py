@@ -843,11 +843,23 @@ def test_a_compaction_of_one_binding_never_names_the_next_bindings_session_end_a
 
 def test_a_checkpoint_of_a_replaced_profile_connection_keeps_its_own_writer_and_limit(world, monkeypatch):
     """A checkpoint on the profile connection (its key reported 40) passes its gate; the instance is
-    built again for group mods, which checkpoints. The profile client writes on as in 0.19.1, with its
-    own key's limit on its own entry, and its writer never replaces the one the mods binding keeps."""
+    built again for group mods, which checkpoints. The profile client writes on as in 0.19.1 — its chain
+    and head in the profile's home scope — with its own key's limit on its own entry and in its plan,
+    and its writer never replaces the one the mods binding keeps."""
+    import threading
+
     fake, host, home = world
     _add_mods(fake, host)
     monkeypatch.setattr(pc._PKG, "_host_compaction_wait_s", lambda: None, raising=False)
+    plans: list = []
+    real_new_run = _cp.ChainWriter.new_run
+
+    def new_run(self, **kwargs):
+        run = real_new_run(self, **kwargs)
+        plans.append((threading.current_thread().name, run.window_writes))
+        return run
+
+    monkeypatch.setattr(_cp.ChainWriter, "new_run", new_run)
     fake.rate_limit_write = 40
     provider = pc._provider(home, platform="cli", **ah.v5_kwargs())
     assert provider._decision.kind == "profile" and provider._group is None
@@ -859,10 +871,14 @@ def test_a_checkpoint_of_a_replaced_profile_connection_keeps_its_own_writer_and_
     assert _checkpoint(provider, "m")
     mods_writer = provider._chain_writer
     go.set()
-    _joined(t1, box)
+    receipt = _joined(t1, box)
+    assert receipt, "the resumed profile checkpoint wrote no chain"
+    head = receipt.split("`")[1]
+    assert head in fake.blocks and fake.blocks[head]["scope"] == "t:main", fake.blocks.get(head)
     assert provider._chain_writer is mods_writer, "a call of the replaced binding put its writer in place"
     profile_entry = _cp.entry_state(("rest", fake.url, _sha(pc.PROFILE_KEY)))
     assert profile_entry.capped(97) == 37, "the profile chain planned without its key's limit"
+    assert [window for thread, window in plans if thread == "race-t1"] == [37], plans
 
 
 def _sha(key: str) -> str:
