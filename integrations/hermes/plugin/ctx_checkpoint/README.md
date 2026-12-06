@@ -458,7 +458,9 @@ The platform of a session is the one the gateway bound for its turn, else the on
 agent before a turn). A profile that has served a
 restricted group gets no ctx for any session without its group, on any Hermes. Both are markers in
 `ctx_state/access-mode.json` (`governed_seen`, `restricted_seen`): they only rise, survive the state
-pruning, and only `hermes ctx_checkpoint access reset-marker` lowers them.
+pruning, and only `hermes ctx_checkpoint access reset-marker` lowers them. A session of a governed group
+is served only once the markers it raises are on disk: while `ctx_state` cannot be written (a full disk,
+a lock another process holds), that session gets no ctx, and the next `initialize` tries again.
 
 A fork (`delegate_task`, a checkpoint fork) counts as local when its parent session was: Hermes binds
 the platform of a gateway session to the session, and for a CLI or TUI session the plugin takes the
@@ -681,7 +683,10 @@ settings write with a tenant-admin key of the group's home scope, or ctx's globa
 - **Rights changed after a binding** are proven again at the next agent build; until then the reads
   stay within the narrowing. A deactivated key fails from its next request on; a base-block text
   already given to a session stays in its prompt until a new session or `base_rev`.
-- **Writes after a group change**: a worker of the old agent finishes in the old group's scope.
+- **Writes after a group change**: every call works on the binding the gate checked; a client of a
+  binding that was replaced or turned off since sends nothing, so a write the old binding scheduled and
+  had not sent is dropped (its exchanges count again for the next digest). A request already on its way
+  when the change happens finishes in the old group's scope.
 - **Without access groups in Hermes** the plugin cannot tell a member from an operator: `ungoverned:
   local` keeps Discord sessions out of an operator profile, and the member profiles of
   `ctx_discord_policy` carry no memory provider.
