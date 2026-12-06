@@ -261,6 +261,20 @@ def test_a_call_through_a_client_of_a_binding_that_lost_its_narrowing_sends_noth
     assert not provider._client_proven("write", writer, provider._group) and fake.count() == 0
 
 
+def test_a_write_retry_after_a_429_goes_out_while_every_client_of_its_binding_has_its_narrowing(world, monkeypatch):
+    """Guard: without a lost echo the group's write is sent again once after a 429, as before."""
+    fake, _host, home = world
+    provider = _ops(home)
+    slept: list[float] = []
+    monkeypatch.setattr(_client, "_sleep", slept.append)
+    fake.reset_counters()
+    fake.throttle["/api/store"] = 1
+    provider.on_memory_write("add", "memory", "a remembered fact ok")
+    pc._settle(provider)
+    assert fake.count("/api/store") == 2 and slept == [_client.RATE_RETRY_WAIT_S]
+    assert _blocks_with(fake, "remembered fact ok", pc.A_OPS)
+
+
 # -- a group that reads nothing keeps its store client when its write client is refused ----------
 # (#4816707283)
 
