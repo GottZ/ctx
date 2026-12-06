@@ -685,6 +685,13 @@ def test_a_writer_does_not_report_a_limit_older_than_the_one_its_entry_holds(wor
     plan back to 37 writes a window."""
     fake, _host, home = world
     monkeypatch.setattr(pc._PKG, "_host_compaction_wait_s", lambda: None, raising=False)
+    clock = [1000.0]  # the chains' pacing clock: a wait for the next rate window passes at once
+
+    def sleep(seconds):
+        clock[0] += seconds
+
+    monkeypatch.setattr(pc._PKG, "_monotonic", lambda: clock[0])
+    monkeypatch.setattr(pc._PKG, "_sleep", sleep)
     fake.rate_limit_write = 40
     first = _ops(home)
     assert _checkpoint(first, "a")
@@ -702,20 +709,21 @@ def test_a_writer_does_not_report_a_limit_older_than_the_one_its_entry_holds(wor
 _st = ah.plugin_module(pc._PKG, "memory.status")
 
 
-def _outcome_barrier(monkeypatch):
-    """Stop the first outcome a checkpoint records, before it is written. Returns (arrived, go)."""
+def _outcome_barrier(provider):
+    """Stop thread ``race-t1``'s checkpoint after it ended and before it records its outcome (the
+    umbrella's ``_record_outcome``). Returns (arrived, go)."""
     import threading
 
     arrived, go = threading.Event(), threading.Event()
-    real = _st.checkpoint_outcome
+    real = provider._record_outcome
 
-    def checkpoint_outcome(**kwargs):
+    def record_outcome(*args, **kwargs):
         if threading.current_thread().name == "race-t1" and not arrived.is_set():
             arrived.set()
             assert go.wait(WAIT_S)
-        return real(**kwargs)
+        return real(*args, **kwargs)
 
-    monkeypatch.setattr(_st, "checkpoint_outcome", checkpoint_outcome)
+    provider._record_outcome = record_outcome
     return arrived, go
 
 
@@ -729,7 +737,7 @@ def test_a_checkpoint_records_its_head_under_its_own_root_and_home(world, monkey
     monkeypatch.setattr(pc._PKG, "_host_compaction_wait_s", lambda: None, raising=False)
     provider = _ops(home)
     binding = provider._pointer_binding()
-    arrived, go = _outcome_barrier(monkeypatch)
+    arrived, go = _outcome_barrier(provider)
     t1, box = _run(lambda: provider.on_pre_compress(pc._messages(tag="o"), require_checkpoint=True))
     assert arrived.wait(WAIT_S)
     other = home if change == "root" else tmp_path / "profiles" / "other"
@@ -831,6 +839,30 @@ def test_a_compaction_of_one_binding_never_names_the_next_bindings_session_end_a
     digests = [b for b in fake.blocks.values() if b["scope"] == A_MODS and "mm line" in str(b["content"])]
     assert digests, "the mods session's end digest is stored"
     assert [d["metadata"].get("trigger") for d in digests] == ["end"], [d["metadata"] for d in digests]
+
+
+def test_a_checkpoint_of_a_replaced_profile_connection_keeps_its_own_writer_and_limit(world, monkeypatch):
+    """A checkpoint on the profile connection (its key reported 40) passes its gate; the instance is
+    built again for group mods, which checkpoints. The profile client writes on as in 0.19.1, with its
+    own key's limit on its own entry, and its writer never replaces the one the mods binding keeps."""
+    fake, host, home = world
+    _add_mods(fake, host)
+    monkeypatch.setattr(pc._PKG, "_host_compaction_wait_s", lambda: None, raising=False)
+    fake.rate_limit_write = 40
+    provider = pc._provider(home, platform="cli", **ah.v5_kwargs())
+    assert provider._decision.kind == "profile" and provider._group is None
+    arrived, go = _gate_barrier(monkeypatch)
+    t1, box = _run(lambda: _checkpoint(provider, "p"))
+    assert arrived.wait(WAIT_S)
+    fake.rate_limit_write = 10  # what the mods key's write client proof reads
+    _reinit_mods(provider, home)
+    assert _checkpoint(provider, "m")
+    mods_writer = provider._chain_writer
+    go.set()
+    _joined(t1, box)
+    assert provider._chain_writer is mods_writer, "a call of the replaced binding put its writer in place"
+    profile_entry = _cp.entry_state(("rest", fake.url, _sha(pc.PROFILE_KEY)))
+    assert profile_entry.capped(97) == 37, "the profile chain planned without its key's limit"
 
 
 def _sha(key: str) -> str:
