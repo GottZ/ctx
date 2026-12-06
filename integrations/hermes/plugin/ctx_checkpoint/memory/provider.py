@@ -764,7 +764,10 @@ class CtxMemoryProvider(MemoryProvider):
         self._access_settings = settings
         self._decision = decision
         if decision.context is None:  # display only (``access status``, ``access check``)
-            _status.record_session_without_access(home, self._platform, self._agent_context, decision.kind)
+            try:  # a display never breaks the build whose decision it shows
+                _status.record_session_without_access(home, self._platform, self._agent_context, decision.kind)
+            except Exception:
+                logger.debug("CTX session without an access group not recorded", exc_info=True)
         context = self._access_context()
         self._bound_turn = _turn_key(context) if context is not None else None
         self._access_off = ""
