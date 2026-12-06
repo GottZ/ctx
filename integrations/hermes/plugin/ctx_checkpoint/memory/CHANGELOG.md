@@ -56,9 +56,10 @@ older server a group binding is off and the profile's own connection works as be
   `hermes memory status` is not ok while a binding, or one of its clients, is off for another reason
   than its group's own fields. `provision` replaces no key silently: it asks ctx for the tenant's keys first
   and refuses a second group of a server and profile and a scope another key homes; the same group
-  again needs `--replace` while its key is in the `.env`. Only `--replace` sends `replace_label`: the
-  repeat of a run that stopped before its `.env` line deactivates, by id, the member keys of the label
-  in the group's scope that the `.env` does not hold, and a key
+  again needs `--replace` while its key is in the `.env`. Only `--replace` sends `replace_label`, and
+  ctx's refusal of a set whose label an active key carries (409 with `labels`) is named with what to do:
+  the repeat of a run that stopped before its `.env` line deactivates by id the key the run's note
+  explains (the id ctx answered, or a key made within 5 minutes of the note), and a key
   of the label no run of the profile left is refused. Runs in one profile home take turns under a lock
   that fails closed (`ctx_state/access-provision.lock`), from the check to the `.env` line, so the
   `.env` ends with the key ctx committed last. `access check` reads the group's key from the

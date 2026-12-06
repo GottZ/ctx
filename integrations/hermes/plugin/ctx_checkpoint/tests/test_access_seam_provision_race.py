@@ -1,15 +1,15 @@
 """``access provision`` against runs that interleave (PR review of the plugin layer). The interleavings
 are made with event barriers around the manage call that changes ctx, never by guessing with sleeps.
 
-A first run never deactivates a key: only ``--replace`` sends ``replace_label``. A run that stopped
-between ctx and its ``.env`` line is repeated without a switch: the profile home recorded that it sent
-the set, and the repeat deactivates, by id (``api-key-update``), the member keys of the label in the
-group's scope that the ``.env`` does not hold — never a key of another group, nor one of the label this
-home sent no set for. ctx itself mints a key of a label that an active key already
-carries when ``replace_label`` is not sent (go:internal/store/keyset.go ``keysetReplaceTx`` returns
-before any check without it; ``context_api_keys.label`` is not unique, go:migrations/113_baseline.sql
-around line 5221), so two machines that serve one server with a profile of the same name can end with
-two active keys of that label; neither run deactivates the other's.
+A first run never deactivates a key: only ``--replace`` sends ``replace_label``. ctx refuses a set
+without ``replace_label`` whose label an active key of the tenant carries (409 with ``labels``, under the
+tenant lock, nothing made; a deactivated key does not count — go:internal/store/keyset.go
+``keysetLabelsTakenTx``), so of two machines that provision one label at once, one gets the key and the
+other the refusal. A run that stopped between ctx and its ``.env`` line is repeated without a switch:
+the profile home noted that it sent the set (and the key's id once ctx answered), and the repeat
+deactivates by id the key the note explains — the noted id, or without one a member key of the label in
+the group's scope made around the noted time — then sends without ``replace_label``; any other key of
+the label is another machine's and refused without ``--replace``.
 
 In one profile home, runs take turns under a lock that fails closed, held from the key check through
 the requests that change ctx to the ``.env`` line: a second run sees what the first committed, and the
@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import errno
 import threading
+from datetime import datetime, timedelta, timezone
 
 import pytest
 from fakes import access_host as ah
@@ -124,21 +125,24 @@ def test_a_first_run_sends_no_replace_label_and_replace_sends_it(ctx, tmp_path):
     assert sent == [False, True]
 
 
-def test_two_first_runs_on_two_machines_deactivate_no_key(ctx, tmp_path, monkeypatch):
+def test_two_first_runs_on_two_machines_end_with_one_key_and_ctx_s_refusal(ctx, tmp_path, monkeypatch, capsys):
     """Two machines serve server 111 with a profile named ``members`` each (one label, no shared lock).
     Run A (group members) passed its key check and is about to send its set; run B (group mods) runs
-    whole meanwhile. A's commit must not deactivate B's key, which nobody asked to replace."""
+    whole meanwhile. A's set must neither deactivate B's key nor add a second active key of the label:
+    ctx refuses it (409, the label taken), and A says what to do and writes nothing."""
     host_a, host_b = _home(tmp_path / "host-a"), _home(tmp_path / "host-b")
     gate = _Gate(monkeypatch, "before")
     result = gate.start(lambda: _provision(host_a, "members"))
     assert _provision(host_b, "mods") == 0
+    capsys.readouterr()
     gate.finish()
-    assert result == [0]
-    (b_key,) = [key for key in _labelled(ctx) if key.home.endswith("-mods")]
-    assert b_key.active, "the first run of another machine deactivated a key nobody asked to replace"
-    assert _env(host_b) == f"CTX_KEY_111_MEMBERS={b_key.secret}\n"
-    # ctx refuses no second active key of a label without replace_label: both stay (the named gap).
-    assert sorted(key.home.rsplit("-", 1)[-1] for key in _labelled(ctx) if key.active) == ["members", "mods"]
+    assert result == [1]
+    out = capsys.readouterr().out
+    assert "nothing was created" in out and LABEL in out and "--replace" in out and "another machine" in out, out
+    (b_key,) = _labelled(ctx)
+    assert b_key.active and b_key.home.endswith("-mods"), "a key nobody asked to replace was deactivated"
+    assert _env(host_b) == f"CTX_KEY_111_MEMBERS={b_key.secret}\n" and not (host_a / ".env").exists()
+    assert LABEL not in cli._stopped_runs(str(host_a)), "a refused set leaves no stopped run to repeat"
 
 
 def test_a_key_of_this_group_that_another_machine_holds_is_not_replaced_without_replace(ctx, tmp_path, capsys):
@@ -231,6 +235,99 @@ def test_a_set_ctx_refused_leaves_no_stopped_run_behind(ctx, tmp_path, capsys):
     assert b_key.active and not _sent(ctx, "api-key-update")
 
 
+def test_a_repeat_whose_label_another_machine_takes_meanwhile_is_refused(ctx, tmp_path, monkeypatch, capsys):
+    """The repeat of a stopped run deactivated that run's key by id; before it sends its new set, another
+    machine (a profile of the same name, no shared lock) provisions the label. ctx refuses the repeat's
+    set (409: a deactivated key does not count, the other machine's does), so one key of the label stays
+    active. The repeat writes no line and forgets the stopped run, so a later repeat does not take the
+    other machine's key for it."""
+    host_a, host_b = _home(tmp_path / "host-a"), _home(tmp_path / "host-b")
+    _stop_before_the_env_line(monkeypatch, host_a)
+    (stopped,) = _labelled(ctx)
+    real, other = cli._manage_once, {}
+
+    def meanwhile(url, key, payload):
+        answer = real(url, key, payload)
+        if payload.get("action") == "api-key-update" and not other:
+            other["started"] = True
+            other["rc"] = _provision(host_b, "members")
+        return answer
+
+    monkeypatch.setattr(cli, "_manage_once", meanwhile)
+    capsys.readouterr()
+    assert _provision(host_a, "members") == 1
+    out = capsys.readouterr().out
+    assert other["rc"] == 0 and "nothing was created" in out and LABEL in out and "--replace" in out, out
+    (b_key,) = [key for key in _labelled(ctx) if key.active]
+    assert not stopped.active and b_key is not stopped and _env(host_b) == f"CTX_KEY_111_MEMBERS={b_key.secret}\n"
+    assert not (host_a / ".env").exists()
+    assert _provision(host_a, "members") == 1  # no stopped run any more: B's key is not retired
+    assert b_key.active and len(_sent(ctx, "api-key-update")) == 1
+
+
+def test_a_repeat_retires_only_the_key_ctx_named_to_its_stopped_run(ctx, tmp_path, monkeypatch, capsys):
+    """The stopped run got ctx's answer (its key's id) and failed at the ``.env`` line. Its key is revoked
+    by hand later and another machine provisions the label; the repeat here must not take that key for
+    the stopped run's."""
+    host_a, host_b = _home(tmp_path / "host-a"), _home(tmp_path / "host-b")
+    _stop_before_the_env_line(monkeypatch, host_a)
+    (stopped,) = _labelled(ctx)
+    stopped.active = False  # revoked by hand (api-key-update active=false)
+    assert _provision(host_b, "members") == 0
+    (b_key,) = [key for key in _labelled(ctx) if key.active]
+    capsys.readouterr()
+    assert _provision(host_a, "members") == 1
+    out = capsys.readouterr().out
+    assert LABEL in out and "--replace" in out, out
+    assert b_key.active and not _sent(ctx, "api-key-update") and not (host_a / ".env").exists()
+
+
+def _lose_the_answer(monkeypatch):
+    """ctx commits the set; its answer is lost on the way back (no key id reaches the run)."""
+    real = cli._manage_once
+
+    def lost(url, key, payload):
+        answer = real(url, key, payload)
+        if payload.get("action") == "keyset-provision":
+            raise cli._client.CtxApiError("connection error: reset by peer")
+        return answer
+
+    monkeypatch.setattr(cli, "_manage_once", lost)
+    return real
+
+
+def test_a_run_whose_answer_was_lost_is_repeated_and_retires_the_key_made_at_its_time(ctx, tmp_path, monkeypatch):
+    home = _home(tmp_path)
+    real = _lose_the_answer(monkeypatch)
+    assert _provision(home, "members") == 1
+    monkeypatch.setattr(cli, "_manage_once", real)
+    (stopped,) = _labelled(ctx)
+    assert _provision(home, "members") == 0
+    assert _sent(ctx, "api-key-update") == [{"action": "api-key-update", "data": {"id": stopped.id, "active": False}}]
+    (active,) = [key for key in _labelled(ctx) if key.active]
+    assert _env(home) == f"CTX_KEY_111_MEMBERS={active.secret}\n"
+
+
+def test_a_note_without_a_key_id_retires_no_key_made_long_after_it(ctx, tmp_path, monkeypatch, capsys):
+    """A run lost ctx's answer a day ago and was never repeated; its key was revoked by hand since, and
+    another machine has just provisioned the label. The note's time does not fit that key."""
+    host_a, host_b = _home(tmp_path / "host-a"), _home(tmp_path / "host-b")
+    real = _lose_the_answer(monkeypatch)
+    yesterday = (datetime.now(timezone.utc) - timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    with monkeypatch.context() as earlier:
+        earlier.setattr(cli._status, "_now_text", lambda: yesterday)
+        assert _provision(host_a, "members") == 1
+    monkeypatch.setattr(cli, "_manage_once", real)
+    (stopped,) = _labelled(ctx)
+    stopped.active = False
+    assert _provision(host_b, "members") == 0
+    (b_key,) = [key for key in _labelled(ctx) if key.active]
+    capsys.readouterr()
+    assert _provision(host_a, "members") == 1
+    assert "--replace" in capsys.readouterr().out
+    assert b_key.active and not _sent(ctx, "api-key-update")
+
+
 def test_the_fake_deactivates_a_key_by_id_as_ctx_does(ctx):
     """``api-key-update`` (go:internal/handler/context_manage.go handleApiKeyUpdate): ``{id, active}``,
     the caller's tenant only; another tenant's key or no key answers 200 ``key not found``."""
@@ -250,6 +347,41 @@ def test_the_fake_deactivates_a_key_by_id_as_ctx_does(ctx):
     status, body = update({"id": member.id, "active": False})
     assert status == 200 and body["success"] is True and body["key"]["id"] == member.id
     assert body["key"]["active"] is False and not member.active
+
+
+def test_the_fake_refuses_a_set_whose_label_an_active_key_carries_as_ctx_does(ctx):
+    """keyset-provision (go:internal/store/keyset.go ``keysetLabelsTakenTx``, handler ``writeKeysetError``):
+    a key without ``replace_label`` whose label an active key of the tenant carries refuses the whole set
+    with 409 ``{success, error, labels}`` (labels sorted bytewise, no ``code``), checked under the tenant
+    lock before the scopes (403) and the quotas (429); nothing is made, no scope either. A deactivated key
+    does not count, ``replace_label`` is not checked, another tenant's key does not count; the 409 of
+    ``replace_label`` at an administrative key carries ``labels`` too."""
+    ctx.add_key(secret="ctx_member_lab_b_000001", tenant="t", home="t:main", label="lab-b")
+    ctx.add_key(secret="ctx_member_lab_c_000001", tenant="t", home="t:main", label="Lab-c")
+    gone = ctx.add_key(secret="ctx_member_lab_d_000001", tenant="t", home="t:main", label="lab-d", active=False)
+    ctx.add_key(secret="ctx_foreign_lab_e_00001", tenant="u", home="u:main", label="lab-e")
+    ctx.add_key(secret="ctx_admin_lab_f_0000001", tenant="t", home="t:main", label="lab-f", role="admin")
+
+    def provision(*keys, scopes=("s1",)):
+        specs = [{"label": label, "home_scope": home, "replace_label": replace} for label, home, replace in keys]
+        body = {"action": "keyset-provision", "data": {"scopes": list(scopes), "keys": specs}}
+        status, answer, _echo = ctx._answer("POST", "/api/manage", "keyset-provision", body, ADMIN_KEY, [], [])
+        return status, answer
+
+    before = len(ctx.keys)
+    status, answer = provision(("lab-b", "s1", False), ("Lab-c", "s1", False), ("lab-new", "s1", False))
+    assert status == 409 and set(answer) == {"success", "error", "labels"} and answer["success"] is False
+    assert answer["labels"] == ["Lab-c", "lab-b"] and "lab-b" in answer["error"]
+    assert len(ctx.keys) == before and "t:s1" not in ctx.scopes
+    assert provision(("lab-b", "u:main", False))[0] == 409, "the label is checked before the scopes (403)"
+    ctx.max_scopes = 0
+    assert provision(("lab-b", "s1", False))[0] == 409, "the label is checked before the quotas (429)"
+    ctx.max_scopes = None
+    assert provision(("lab-d", "s1", False))[0] == 200 and not gone.active, "a deactivated key does not count"
+    assert provision(("lab-e", "s1", False))[0] == 200, "another tenant's key does not count"
+    assert provision(("lab-b", "s1", True))[0] == 200, "replace_label replaces, it is not refused"
+    status, answer = provision(("lab-f", "s1", True))
+    assert status == 409 and answer["labels"] == ["lab-f"] and "not a member key" in answer["error"]
 
 
 # -- finding 4815624942: one provision at a time per profile home, check to .env line ------------

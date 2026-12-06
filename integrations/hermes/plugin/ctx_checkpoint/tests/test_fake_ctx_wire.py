@@ -246,11 +246,14 @@ def test_keyset_for_a_member_key_is_403_admin_key_required(fake):
 
 
 def test_keyset_quota_is_429_with_limit_count_and_requested(fake):
-    """go:keyset_provision.go:250-262, go:store/keyset.go:344-360: count after the replacements."""
+    """go:keyset_provision.go:250-262, go:store/keyset.go:344-360: count after the replacements. A set
+    whose label an active key carries is refused before the quota (409, keysetLabelsTakenTx)."""
     fake.add_key(secret="ctx_old", tenant="t", home="t:d111-members", label="hermes:discord:111:members")
     fake.max_keys = 3  # member, admin, old
-    status, body = _keyset(fake, {"scopes": ["d111-k", "d111-members"], "keys": [_spec()]})
+    status, body = _keyset(fake, {"scopes": ["d111-k", "d111-members"], "keys": [_spec(label="hermes:discord:111:x")]})
     assert (status, body["limit"], body["count"], body["requested"]) == (429, 3, 3, 1) and "code" not in body
+    status, body = _keyset(fake, {"scopes": ["d111-k", "d111-members"], "keys": [_spec()]})
+    assert (status, body["labels"]) == (409, ["hermes:discord:111:members"]) and "code" not in body
     status, body = _keyset(fake, {"scopes": ["d111-k", "d111-members"], "keys": [_spec(replace_label=True)]})
     assert status == 200, "the replaced key does not count"
     assert not fake.keys["ctx_old"].active

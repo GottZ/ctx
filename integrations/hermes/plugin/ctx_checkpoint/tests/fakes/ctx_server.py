@@ -88,6 +88,7 @@ class FakeKey:
     admin: bool = False
     confirm_writes: bool = False
     active: bool = True
+    created_at: str = NOW  # keyset-provision stamps the time it made the key
 
     @property
     def id(self) -> str:
@@ -515,7 +516,7 @@ class FakeCtx:
             "write_scopes": list(target.write_scopes),
             "scope_narrowing": target.scope_narrowing,
             "active": target.active,
-            "created_at": NOW,
+            "created_at": target.created_at,
         }
         return 200, {"success": True, "key": shown}
 
@@ -537,7 +538,7 @@ class FakeCtx:
                 "write_scopes": list(key.write_scopes),
                 "scope_narrowing": key.scope_narrowing,
                 "active": key.active,
-                "created_at": NOW,
+                "created_at": key.created_at,
             }
             for key in reversed(keys)
             if (caller.admin or key.tenant == caller.tenant) and (key.active or not active_only)
@@ -673,7 +674,15 @@ class FakeCtx:
                 return _plain(400, "scope_narrowing must be optional or required")
             resolved["scope_narrowing"] = narrowing
             made.append(resolved)
-        # -- the transaction, under the tenant's lock
+        # -- the transaction, under the tenant's lock. First a label a key without replace_label would take
+        # from an active key of the tenant (a deactivated key does not count): 409 with the labels sorted
+        # bytewise, before the scopes and the quotas (go:store/keyset.go keysetLabelsTakenTx).
+        carried = {k.label for k in self.keys.values() if k.tenant == tenant and k.active}
+        taken = sorted({spec["label"] for spec in made if not spec["replace"]} & carried)
+        if taken:
+            quoted = ", ".join(json.dumps(label) for label in taken)
+            text = f"an active key of the tenant already carries the label {quoted}; name replace_label to replace it"
+            return 409, {"success": False, "error": text, "labels": taken}
         have = self.tenant_scopes(tenant)
         named = list(wanted) + [
             scope for spec in made for scope in (spec["home_scope"], *spec["allowed_scopes"], *spec["write_scopes"])
@@ -692,7 +701,7 @@ class FakeCtx:
                 f'replace_label: an active key labelled "{guarded[0]}" is not a member key; '
                 "revoke it with api-key-delete"
             )
-            return _plain(409, text)
+            return 409, {"success": False, "error": text, "labels": [guarded[0]]}
         count = len([k for k in active if k not in replaced])
         if self.max_keys is not None and count + len(made) > self.max_keys:
             return _quota("tenant key quota exceeded", self.max_keys, count, len(made))
@@ -717,6 +726,7 @@ class FakeCtx:
                 write_scopes=tuple(spec["write_scopes"]),
                 scope_narrowing=spec["scope_narrowing"],
                 label=spec["label"],
+                created_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),  # the database's now()
             )
             out.append(
                 {

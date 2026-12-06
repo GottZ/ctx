@@ -604,23 +604,27 @@ takes `-p`/`--profile` before the plugin sees it). The plugin never reads the co
   per server and profile: give the second group a profile of its own) and a group whose scope is the
   home of another key (another group of the server whose name maps to the same scope); the same group
   again is refused while its key is in the profile's `.env`, and `--replace` rotates it (a new key, the
-  earlier one deactivated); only `--replace` sends `replace_label`, so a first run deactivates no key. A
-  key of the label that the `.env` does not hold is refused as well (another machine with a profile of
-  this name), unless a run of this profile left it: the profile notes in
-  `ctx_state/access-provision.pending` that it sent a set, until the set's `.env` line is written.
-  Nothing is written when ctx refuses (a 4xx answer; a reached `max_keys` or `max_scopes` answers 429).
-  Without a clear answer (no answer in time, a 5xx or a proxy error) the set may have been created (with
-  `--replace`, the earlier key of the label may already be inactive): run the same command again — it
-  deactivates, by id, the member keys of the label in the group's scope that the `.env` does not hold
-  (the earlier run's), so one key per label stays active and lands in the `.env`. Runs in one profile
-  home take turns under `ctx_state/access-provision.lock`, held from the check to the `.env` line: a
-  second run sees what the first committed, and the `.env` ends with the key ctx committed last. A run
-  that cannot have the lock within 5 s, or on a platform or file system without file locks, sends
-  nothing. Two machines share no lock: ctx itself makes a second active key of a label when
-  `replace_label` is not sent, so two machines that provision one server with a profile of the same
-  name at the same moment can both end with a key; two rotations there leave one machine with a
-  deactivated key; and a key the other machine makes for the label after a run here stopped is taken
-  for that run's key when the run is repeated here (the note does not expire). The `.env` is read again
+  earlier one deactivated); only `--replace` sends `replace_label`, so a first run deactivates no key,
+  and ctx refuses its set while an active key carries the label (409 naming the labels; the command
+  then says to use `--replace` for the same group, or a profile of its own when another group or
+  machine holds the label). A key of the label that the `.env` does not hold is refused as well
+  (another machine with a profile of this name), unless a run of this profile left it: the profile
+  notes in `ctx_state/access-provision.pending` that it sent a set and, once ctx answered, the key's
+  id, until the set's `.env` line is written. Nothing is written when ctx refuses (a 4xx answer; a
+  reached `max_keys` or `max_scopes` answers 429). Without a clear answer (no answer in time, a 5xx or
+  a proxy error) the set may have been created (with `--replace`, the earlier key of the label may
+  already be inactive): run the same command again — it deactivates by id the key the note explains
+  (the noted id, or without one a member key of the label in the group's scope that ctx made within
+  5 minutes of the noted time, by ctx's and this computer's clocks), then asks for a new key, so one
+  key per label stays active and lands in the `.env`; a key it cannot place that way is refused like
+  another machine's. Runs in one profile home take turns under `ctx_state/access-provision.lock`, held
+  from the check to the `.env` line: a second run sees what the first committed, and the `.env` ends
+  with the key ctx committed last. A run that cannot have the lock within 5 s, or on a platform or file
+  system without file locks, sends nothing. Two machines share no lock, but ctx decides the label under
+  its tenant lock: of two first runs at the same moment one gets the key and the other the refusal.
+  Still open across machines: two rotations with `--replace` leave one machine with a deactivated key;
+  and a key of the label the other machine made within those 5 minutes of a run here whose answer was
+  lost is taken for that run's key when the run is repeated here. The `.env` is read again
   just before the write, so a line another writer added meanwhile stays. Sessions bound with an earlier
   key lose ctx until their agent is rebuilt; raising `ctx_checkpoint.base_rev` of the group rebuilds
   them at once. Refused before any request: a server id
