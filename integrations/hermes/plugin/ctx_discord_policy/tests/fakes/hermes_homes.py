@@ -10,13 +10,14 @@ PLUGIN = "ctx_discord_policy"
 
 
 def install_plugin(target: Path) -> Path:
-    """The plugin as ``hermes plugins install`` places it (runtime files; no tests)."""
+    """The plugin as ``hermes plugins install`` places it (runtime files; no tests); over a copy already there too."""
     target.mkdir(parents=True, exist_ok=True)
     for name in ("__init__.py", "plugin.yaml"):
         shutil.copy2(REPO / name, target / name)
     for folder in ("dsp", "dashboard"):
         if (REPO / folder).is_dir():
-            shutil.copytree(REPO / folder, target / folder, ignore=shutil.ignore_patterns("__pycache__"))
+            shutil.copytree(REPO / folder, target / folder, ignore=shutil.ignore_patterns("__pycache__"),
+                            dirs_exist_ok=True)
     return target
 
 

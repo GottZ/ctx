@@ -33,6 +33,7 @@ DEFAULTS: dict[str, Any] = {
     "guild_prompt_max_chars": 6000,
     "notify_operators": True,
     "member_search": "auto",
+    "withdraw_on_lost_second_line": True,      # dsp.managed.withdraw.SETTING
 }
 
 _reader: Optional[Reader] = None

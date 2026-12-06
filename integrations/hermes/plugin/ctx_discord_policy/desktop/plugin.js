@@ -2430,21 +2430,15 @@ function createPolicyUI(deps) {
       return t === 'max_chars' ? 'the operator’s guidance limit' : t === 'budget' ? 'the context budget' : String(t)
     })
     const placeholders = p.placeholders && typeof p.placeholders === 'object' ? Object.keys(p.placeholders) : []
-    // "approximate": the capability lane was rebuilt from the policy here, not taken from the running gateway.
-    const approximate = p.capability_source === 'approximate'
     return h('div', { style: { display: 'grid', gap: '8px' } },
       h('p', { style: S.p }, 'Guidance: ' + (GUIDANCE_STATE[p.guidance] || p.guidance || 'unknown') +
         (truncated.length ? ' · shortened by ' + truncated.join(' and ') : '') +
         ' · ' + fmtN(p.length) + ' characters in total'),
       (p.sections || []).map(function (s, i) {
-        const title = (SECTION_TITLES[s.kind] || s.title || s.kind) + (approximate && s.kind === 'capability' ? ' (approximate)' : '')
+        const title = SECTION_TITLES[s.kind] || s.title || s.kind
         return h('section', { key: i, 'aria-label': title,
           style: { borderLeft: '3px solid ' + (s.kind === 'guidance' ? V.accent : V.stroke), paddingLeft: '10px' } },
         h('h5', { style: S.h4 }, (i + 1) + '. ' + title),
-        approximate && s.kind === 'capability'
-          ? h('p', { style: S.small }, 'ⓘ Approximate: the gateway was not asked, so this lane is put together from the ' +
-            'policy alone and may differ from what the bot gets in a turn.')
-          : null,
         h('pre', { style: S.pre }, s.text || '(empty)'))
       }),
       placeholders.length ? h('details', null, h('summary', { style: S.summary }, 'Placeholder values'),

@@ -23,7 +23,6 @@ import difflib
 import inspect
 import logging
 import re
-import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Mapping, Optional
@@ -88,14 +87,11 @@ def refuse(status: int, code: str, message: str, **extra: Any) -> Refusal:
 
 # ── small helpers ────────────────────────────────────────────────────────────────────────────────
 
-_STORES: dict[str, PolicyStore] = {}
-_STORES_LOCK = threading.Lock()
-
-
 def store_for(root: Path) -> PolicyStore:
-    path = hermes_api.plugin_data_dir(root) / "policy.json"
-    with _STORES_LOCK:
-        return _STORES.setdefault(str(path), PolicyStore(path))
+    """The policy store every other reader shares (``manage.store``)."""
+    from .. import manage
+
+    return manage.store(root)
 
 
 def who(by: Any, via: Any = None) -> dict[str, Any]:
@@ -670,7 +666,7 @@ def post_preview(req: WebRequest) -> WebResponse:
     channel = str(body.get("channel") or "")
     channel_name = next((c.get("name") for c in found.channels if str(c.get("id")) == channel), "") if channel else ""
     # The capability section is the one a turn gets (``dsp.turn.context``); ``capability_source`` stays in the
-    # page API for the bundle, which marks anything but ``runtime`` as approximate.
+    # page API (always ``runtime``), which the bundle no longer reads.
     capabilities = {name: turn_context.capability_text(name, guild) for name in prompts.LANES}
     budget = prompts.budget_from_spill(req.backend.spill_config())
     silence = _silence()

@@ -11,37 +11,21 @@ plugins of the profile a message is routed to: :class:`_Ingress`), Hermes' ``pre
 from __future__ import annotations
 
 import asyncio
+import shutil
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 from fakes.hermes_homes import PLUGIN, install_plugin, link_plugin, load_in
 
-from contract.test_without_plugin import GUILD, MEMBER, OP, build_world, event_for, message
-
-
-def _enable(home, operators=()):
-    from hermes_cli.config import atomic_config_replace, read_user_config_raw
-    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
-
-    path = home / "config.yaml"
-    token = set_hermes_home_override(str(home))
-    try:
-        doc = read_user_config_raw(path) if path.is_file() else {}
-        plugins = doc.setdefault("plugins", {})
-        plugins["enabled"] = list(dict.fromkeys(list(plugins.get("enabled") or []) + [PLUGIN]))
-        if operators:
-            plugins.setdefault("entries", {}).setdefault(PLUGIN, {}).setdefault("settings", {})["operators"] = \
-                list(operators)
-        atomic_config_replace(path, doc)
-    finally:
-        reset_hermes_home_override(token)
+from contract.test_without_plugin import GUILD, MEMBER, OP, _enable, build_world, event_for, message
 
 
 def loaded_world(hermes, tmp_path, monkeypatch):
     w = build_world(hermes, tmp_path, monkeypatch)
     plugin_dir = install_plugin(w.root / "plugins" / PLUGIN)
     member_home = w.root / "profiles" / "members"
+    shutil.rmtree(member_home / "plugins" / PLUGIN)        # build_world's copy; the member profile loads a link here
     link_plugin(member_home, plugin_dir)
     _enable(w.root, operators=(OP,))
     _enable(member_home)
@@ -519,7 +503,7 @@ def test_the_history_tool_is_registered_and_reaches_a_members_turn(loaded):
     _store_activate(loaded)
     assert _registered(loaded.member_home)
     toolsets, tools = _turn_tools(loaded, event_for(loaded, message(loaded, loaded.d.member, loaded.d.channel, 270,
-                                                                    "hello")).source)
+                                                                    "hello")).source, with_copy=True)
     assert toolsets == {"ctx_discord_policy"} and tools == {"policy_channel_history"}, (toolsets, tools)
 
 
@@ -563,7 +547,8 @@ def test_a_failed_registration_of_the_tool_leaves_a_members_turn_without_tools(h
     _xai_credentials(w)
     _store_activate(w)
     assert not _registered(w.member_home)
-    toolsets, tools = _turn_tools(w, event_for(w, message(w, w.d.member, w.d.channel, 271, "hello")).source)
+    toolsets, tools = _turn_tools(w, event_for(w, message(w, w.d.member, w.d.channel, 271, "hello")).source,
+                                  with_copy=True)
     assert toolsets <= {"ctx_discord_policy"} and tools == set(), (toolsets, tools)
     assert _check(w).ok, _check(w).problems
     for tool in ("x_search", "terminal", "operator_probe"):

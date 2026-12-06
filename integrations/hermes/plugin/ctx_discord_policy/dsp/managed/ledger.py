@@ -28,13 +28,38 @@ from __future__ import annotations
 import copy
 import json
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
 from ..store.file import _write_atomic
 
 SCHEMA = 1
 FILENAME = "managed.json"
 LOCKNAME = "managed.lock"
+# Top-level keys of the ledger beside ``files`` and ``routes``; :func:`load` checks only ``schema``, so a plugin
+# version that does not know a key keeps it (``intent`` and ``prune`` leave it as it is).
+# ``withdrawn``: ``{guild id: {"at": float, "reason": str, "profile": str, "roles": [str], "channels": [str]}}``,
+# the servers whose admission the plugin took out by itself because their member profile lost the second line
+# (``dsp.managed.withdraw``); the next apply lets them in again once the profile passes its check.
+WITHDRAWN = "withdrawn"
+# ``armed_after``: ``{"version": str, "at": float}``, the plugin version whose apply (not a dry run) last ran to
+# its end, whether or not it changed a file, and when: ``dsp.managed.withdraw`` acts only once an apply of the
+# running version has completed (an update of the plugin does not withdraw servers whose member profiles do not
+# carry the new version yet).
+ARMED_AFTER = "armed_after"
+# ``running_check``: ``{"version": str, "pid": int, "started_at": float | None, "at": float}``, the plugin version
+# whose timer of ``dsp.managed.withdraw`` runs in the gateway process ``pid`` (``started_at``: that process's start
+# time, as ``liveness.gateway_start`` reads it), written by that timer only. Hermes reloads an updated plugin's hooks
+# at once but wires the bot's platform handler, which starts the timer, once per connection: until the gateway
+# restarts, the timer that acts is the version the gateway started with. ``status`` compares this with the running
+# gateway (:func:`running_check`).
+RUNNING_CHECK = "running_check"
+# ``admission``: ``{guild: {"roles": [...], "channels": [...]}}``, the member roles and conversation channels an
+# apply wrote into Hermes' Discord allowlist for each server it let in (``apply``: the record of the run, widened by
+# the one before in the intent of a write). The policy store names what is wanted, this what was applied: they differ
+# after a change whose apply failed, and taking a server out (``dsp.managed.withdraw``) must take out what Hermes
+# admits.
+ADMISSION = "admission"
+START_TOLERANCE = 1.0     # seconds two readings of one process's start time may differ by
 
 
 def empty() -> dict[str, Any]:
@@ -98,6 +123,46 @@ def let_in(ledger: dict[str, Any]) -> set[str]:
     return set(ledger.get("let_in", ledger.get("admitted")) or ())
 
 
+def withdrawn(ledger: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """The servers the plugin withdrew by itself (:data:`WITHDRAWN`); ``{}`` when there are none."""
+    value = ledger.get(WITHDRAWN)
+    return {str(k): dict(v) for k, v in value.items() if isinstance(v, dict)} if isinstance(value, dict) else {}
+
+
+def armed(ledger: dict[str, Any], version: str) -> bool:
+    """Whether an apply of plugin ``version`` has completed a write (:data:`ARMED_AFTER`)."""
+    value = ledger.get(ARMED_AFTER)
+    return isinstance(value, dict) and str(value.get("version") or "") == str(version) \
+        and isinstance(value.get("at"), (int, float)) and not isinstance(value.get("at"), bool)
+
+
+def admission(ledger: dict[str, Any]) -> dict[str, dict[str, list[str]]]:
+    """The admission entries applied per server (:data:`ADMISSION`), ``{}`` where there is no record."""
+    value = ledger.get(ADMISSION)
+    if not isinstance(value, dict):
+        return {}
+    out: dict[str, dict[str, list[str]]] = {}
+    for guild_id, record in value.items():
+        if isinstance(record, dict):
+            out[str(guild_id)] = {key: [str(v) for v in record.get(key) or () if v] for key in ("roles", "channels")}
+    return out
+
+
+def running_check(ledger: dict[str, Any], version: str, pid: Optional[int], started_at: Optional[float]) -> bool:
+    """Whether the timer of plugin ``version`` runs in the gateway process ``pid`` started at ``started_at``
+    (:data:`RUNNING_CHECK`). A start time that cannot be read on either side matches only another that cannot."""
+    value = ledger.get(RUNNING_CHECK)
+    if not isinstance(value, dict) or pid is None or str(value.get("version") or "") != str(version):
+        return False
+    stamped_pid, stamped_start = value.get("pid"), value.get("started_at")
+    if not isinstance(stamped_pid, int) or isinstance(stamped_pid, bool) or stamped_pid != int(pid):
+        return False
+    if stamped_start is None or started_at is None:
+        return stamped_start is None and started_at is None
+    return isinstance(stamped_start, (int, float)) and not isinstance(stamped_start, bool) \
+        and abs(float(stamped_start) - float(started_at)) < START_TOLERANCE
+
+
 def intent(before: dict[str, Any], after: dict[str, Any]) -> dict[str, Any]:
     """The ledger to save before a write: ``after`` (the ledger once the write is done), widened by every claim of
     ``before`` and narrowed to the servers both let in.
@@ -107,6 +172,13 @@ def intent(before: dict[str, Any], after: dict[str, Any]) -> dict[str, Any]:
     server is paused or its routes are gone. Without the narrowing, a write that lets members in and fails would
     count them as let in before their admission was ever written."""
     out = copy.deepcopy(after)
+    widened = admission(out)
+    for guild_id, record in admission(before).items():
+        have = widened.setdefault(guild_id, {"roles": [], "channels": []})
+        for key in ("roles", "channels"):
+            have[key] = sorted(set(have[key]) | set(record[key]))
+    if widened:
+        out[ADMISSION] = widened
     for profile, old in (before.get("files") or {}).items():
         new = file_entry(out, profile)
         for key, record in (old.get("lists") or {}).items():

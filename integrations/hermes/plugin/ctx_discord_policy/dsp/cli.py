@@ -8,6 +8,8 @@ show the change without writing. After a write the CLI reads the configuration b
 from __future__ import annotations
 
 import argparse
+import copy
+import dataclasses
 import json
 import sys
 import time
@@ -127,6 +129,8 @@ def _status(args: argparse.Namespace) -> int:
         served = ", ".join(start.served_profiles) if start.served_profiles is not None else "not published"
         print(f"gateway: pid {start.pid}, started {when}; serves: {served}"
               + (f"; standalone: {start.standalone_reason}" if start.standalone_reason else ""))
+    for line in _withdrawal_lines(root):
+        print(line)
     try:
         bot_id = _bot(args)
     except ValueError as exc:
@@ -150,6 +154,43 @@ def _status(args: argparse.Namespace) -> int:
         print(f"member profile {name}: " + ("ok" if result.ok else "; ".join(result.problems)))
     _print_report(report)
     return 0
+
+
+def _withdrawal_lines(root: Path) -> list[str]:
+    """Whether the gateway takes members out by itself when their member profile loses the plugin's second line
+    (``dsp.managed.withdraw``), and the servers it took out."""
+    from .managed import withdraw
+
+    try:
+        led = ledger.load(hermes_api.plugin_data_dir(root))
+    except ledger.LedgerError:
+        led = {}
+    # The check runs in the gateway: its timer records which version it is and in which process (it is the version
+    # the gateway started with: Hermes wires the bot's platform handler once per connection, not on a plugin update).
+    start = gateway_start(root)
+    running = ledger.running_check(led, __version__, start.pid, start.started_at)
+    restart = "after the next gateway restart" if start.pid is not None else "once the gateway starts"
+    if not config.setting(root, withdraw.SETTING):
+        state = f"off ({withdraw.SETTING})"
+    elif ledger.armed(led, __version__) and running:
+        state = (f"on (the gateway checks every {withdraw.INTERVAL:.0f} s and after members' messages; not under "
+                 "plugins.isolation: host)")
+    elif ledger.armed(led, __version__):
+        state = f"on {restart}: the running gateway has not started this version's check"
+    elif running:
+        state = "on from the next apply of this version"
+    else:
+        state = f"on from the next apply of this version, {restart}"
+    lines = [f"members out when their member profile loses the plugin: {state}"]
+    for guild_id, record in sorted(ledger.withdrawn(led).items()):
+        if guild_id in ledger.let_in(led):
+            continue                     # recorded before a write that did not happen (yet): not taken out
+        at = record.get("at")
+        when = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(at)) \
+            if isinstance(at, (int, float)) and not isinstance(at, bool) else "?"
+        lines.append(f"  server {guild_id}: taken out {when}: member profile {record.get('profile')}: "
+                     f"{record.get('reason')}; an apply lets its members in again once the profile passes its check")
+    return lines
 
 
 def _profile_check(args: argparse.Namespace) -> int:
@@ -192,6 +233,8 @@ def _migrate(args: argparse.Namespace) -> int:
     if args.dry_run:
         print("the store would be written as schema 2 (a copy of the 3.x file is kept); then:")
         snapshot = manage.store(root).read()           # read() migrates in memory
+        # the plan's edits go into a copy: the snapshot is the one every reader of this process shares
+        snapshot = dataclasses.replace(snapshot, data=copy.deepcopy(snapshot.data))
         bot = (snapshot.data.get("bots") or {}).get(bot_id) or {}
         if args.members_profile:
             bot["general_profile"] = args.members_profile
@@ -276,7 +319,8 @@ def _apply(args: argparse.Namespace) -> int:
 
 def _uninstall(args: argparse.Namespace) -> int:
     bot_id = _bot(args)
-    code = _run(lambda: manage.uninstall(bot_id, by="cli", root=_root(), dry_run=args.dry_run), bot_id)
+    code = _run(lambda: manage.uninstall(bot_id, by="cli", root=_root(), dry_run=args.dry_run,
+                                         force=getattr(args, "yes", False)), bot_id)
     if code == 0 and not args.dry_run:
         print("restart the gateway; then `hermes ctx-discord-policy release` gives back what the plugin wrote into "
               "member and operator profiles")
@@ -368,6 +412,9 @@ def setup(parser: argparse.ArgumentParser) -> None:
     p.set_defaults(fn=_migrate)
     p = sub.add_parser("uninstall", help="every server out, then the plugin's entries out of config.yaml")
     p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--yes", action="store_true",
+                   help="uninstall although it would leave the bot more open (the catch-all route gone while Hermes "
+                        "lets in people without a member role, or an admin list empty); it says what follows")
     p.set_defaults(fn=_uninstall)
     p = sub.add_parser("release", help="after uninstall and a restart: give back member and operator profiles")
     p.add_argument("--dry-run", action="store_true")

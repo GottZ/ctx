@@ -3,8 +3,9 @@
 * every profile: the CLI (``hermes ctx-discord-policy``), the hooks ``pre_gateway_dispatch``, ``pre_llm_call``,
   ``pre_tool_call`` and ``transform_llm_output`` (``dsp.policy.hooks``; Hermes runs ``pre_gateway_dispatch`` with
   the plugins of the profile a message is routed to), the members' channel-history tool (``dsp.tools``);
-* the default profile (the bot's) also: the Discord platform handler (``/policy`` and the listener that prepares
-  each message's facts) and the read-only RPC methods of the settings page.
+* the default profile (the bot's) also: the Discord platform handler (``/policy``, the listener that prepares
+  each message's facts, and the timer that withdraws a server whose member profile lost the plugin's second line,
+  ``dsp.managed.withdraw``) and the read-only RPC methods of the settings page.
 
 Each part registers on its own; a part that fails is logged and the others still register. Nothing here
 protects members' access: that is Hermes' configuration (``dsp.managed``).
@@ -84,5 +85,45 @@ def platform_handler(instance: Instance) -> Any:
             _step("/policy", ui_commands.install, native, bot_id, instance.root)
         except Exception:
             logger.exception("ctx_discord_policy: loading /policy failed")
+        try:
+            from .managed import withdraw
+            _step("the check of the member profiles' second line", _second_line_check, withdraw, native,
+                  instance.root)
+        except Exception:
+            logger.exception("ctx_discord_policy: loading the check of the member profiles' second line failed")
 
     return discord_platform_handler
+
+
+def _second_line_check(withdraw: Any, native: Any, root: Any) -> None:
+    """When the bot connects: how the check tells the operators, its timer (one per process and home), and one
+    check now. Called through the module (``withdraw.start``, ``withdraw.nudge``)."""
+    withdraw.set_messenger(root, _operator_messenger(native))
+    withdraw.start(root)
+    withdraw.nudge(root)
+
+
+def _operator_messenger(native: Any) -> Any:
+    """``send(text)`` from any thread: a direct message to every operator through ``/policy``'s notifier, on the event
+    loop of the connected client; None outside a running loop."""
+    import asyncio
+
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return None
+
+    def send(text: str) -> None:
+        async def deliver() -> None:
+            from .ui import items
+
+            binding = items.binding_for(native)
+            if binding is None:
+                logger.warning("ctx_discord_policy: /policy is not installed, so the operators were not told that "
+                               "members were taken out")
+                return
+            await binding.notify.dm_operators(text)
+
+        asyncio.run_coroutine_threadsafe(deliver(), loop)
+
+    return send

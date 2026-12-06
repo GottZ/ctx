@@ -129,7 +129,7 @@ def make_world(tmp_path) -> World:
     world.root.mkdir()
     world.write("default", {"model": {"default": "m"}, "discord": {"typing_indicator": True}})
     world.make_profile("members", member_profile_config())
-    world.make_profile("fresh", {"model": {"default": "m"}})                       # prepared on activation
+    world.make_profile("fresh", {"model": {"default": "m"}}, plugin=True)          # prepared on activation
     world.make_profile("wide", {"plugins": {"enabled": ["another_plugin"]}})       # never a member profile
     return world
 

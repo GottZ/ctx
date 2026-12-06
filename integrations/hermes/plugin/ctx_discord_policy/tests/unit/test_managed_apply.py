@@ -87,6 +87,21 @@ def test_members_are_admitted_only_after_a_restart(world):
     assert cfg["discord"]["free_response_channels"] == [CHAN]
 
 
+def test_letting_members_in_writes_the_servers_members_route_and_asks_for_no_restart(world):
+    """A server on the general member profile is let in through the catch-all route; the same write adds its own
+    members' route to that profile, the trace of its member role (``desired.routes``). It routes as the catch-all
+    route does, so it asks for no restart; taking the members out takes it out again, also without one."""
+    name = f"ctx_discord_policy:server:{GUILD}:members"
+    run(world, desired(server()))
+    assert name not in {r["name"] for r in world.read("default")["profile_routes"]}
+    world.restart()
+    report = run(world, desired(server()))
+    assert report.admitted == [GUILD] and not report.restart_needed, report.changes
+    assert {r["name"]: r["profile"] for r in world.read("default")["profile_routes"]}.get(name) == "members"
+    paused = run(world, desired(server(state="paused")))
+    assert name not in {r["name"] for r in world.read("default")["profile_routes"]} and not paused.restart_needed
+
+
 def test_no_gateway_running_is_not_in_force(world):
     run(world, desired(server()))
     world.pid = None
@@ -106,7 +121,7 @@ def test_apply_is_idempotent(world):
 def test_pending_server_gets_routes_and_no_admission(world):
     report = run(world, desired(server(state="pending")))
     cfg = world.read("default")
-    assert any(r.get("guild_id") == GUILD for r in cfg["profile_routes"])
+    assert any(r.get("name") == "ctx_discord_policy:catch-all" for r in cfg["profile_routes"])
     assert cfg["discord"]["allowed_roles"] == ["999"]
     assert report.pending[GUILD].startswith("waiting")
 
@@ -119,7 +134,7 @@ def test_pause_removes_admission_and_keeps_routes(world):
     cfg = world.read("default")
     assert cfg["discord"]["allowed_roles"] == ["999"]
     assert "free_response_channels" not in cfg["discord"]
-    assert any(r.get("guild_id") == GUILD for r in cfg["profile_routes"])
+    assert any(r.get("name") == "ctx_discord_policy:catch-all" for r in cfg["profile_routes"])
     run(world, desired(server()))                                 # resume: the route is still in force
     assert ROLE in world.read("default")["discord"]["allowed_roles"]
 
@@ -193,7 +208,8 @@ def test_routes_under_gateway_stay_there(world):
 
 
 def test_a_member_profile_is_prepared_before_any_route_points_there(world):
-    world.make_profile("fresh", {"model": {"default": "m"}, "platform_toolsets": {"discord": ["hermes-discord"]}})
+    world.make_profile("fresh", {"model": {"default": "m"}, "platform_toolsets": {"discord": ["hermes-discord"]}},
+                       plugin=True)
     run(world, desired(server(member_profile="fresh")))
     fresh = world.read("fresh")
     assert fresh["platform_toolsets"]["discord"] == ["ctx_discord_policy", "no_mcp"]
@@ -349,7 +365,8 @@ def test_owner_profile_gets_approvers_before_its_route(world):
 
 
 def test_second_operator_gets_routes_everywhere(world):
-    run(world, desired(server(), operators=(OP, OP2)))
+    world.make_profile("owner", {"model": {"default": "m"}})
+    run(world, desired(server(owner_profile="owner"), operators=(OP, OP2)))
     names = {r["name"] for r in world.read("default")["profile_routes"]}
     assert f"ctx_discord_policy:operator:{OP2}" in names
     assert f"ctx_discord_policy:server:{GUILD}:operator:{OP2}" in names
@@ -357,7 +374,8 @@ def test_second_operator_gets_routes_everywhere(world):
 
 
 def test_release_profiles_waits_until_no_route_can_be_in_force(world):
-    world.make_profile("fresh", {"model": {"default": "m"}})
+    world.make_profile("fresh", {"model": {"default": "m"}}, plugin=True)
+    original = world.read("fresh")
     run(world, desired(server(member_profile="fresh")))
     assert world.read("fresh")["gateway"]["strict"] is True
     with pytest.raises(Refused, match="still has routes"):
@@ -367,7 +385,7 @@ def test_release_profiles_waits_until_no_route_can_be_in_force(world):
         release_profiles(root=world.root, now=world.now)
     world.restart()
     release_profiles(root=world.root, now=world.now)
-    assert world.read("fresh") == {"model": {"default": "m"}}
+    assert world.read("fresh") == original
     ledger = ledger_mod.load(hermes_api.plugin_data_dir(world.root))
     assert "fresh" not in ledger["files"]
 
@@ -387,17 +405,17 @@ def test_ledger_records_only_what_the_plugin_added(world):
     assert "discord.allowed_roles" not in lists                   # nothing added yet
     scalars = led["files"]["default"]["scalars"]
     assert scalars["multiplex_profiles"]["previous"] == {"present": False}
-    assert led["routes"][f"ctx_discord_policy:server:{GUILD}:members"]["written_at"] == world.clock
+    assert led["routes"]["ctx_discord_policy:catch-all"]["written_at"] == world.clock
 
 
 def test_routes_shape(world):
-    d = desired(server(owner_profile="owner"))
+    d = desired(server(owner_profile="owner", member_profile="members2"))   # both differ: routes of its own
     out = routes(d)
     catch_all, op, members, op_server = out
     assert catch_all == {"name": "ctx_discord_policy:catch-all", "platform": "discord", "profile": "members"}
     assert op == {"name": f"ctx_discord_policy:operator:{OP}", "platform": "discord", "user_id": OP,
                   "profile": "default"}
-    assert members["guild_id"] == GUILD and members["profile"] == "members" and "user_id" not in members
+    assert members["guild_id"] == GUILD and members["profile"] == "members2" and "user_id" not in members
     assert op_server == {"name": f"ctx_discord_policy:server:{GUILD}:operator:{OP}", "platform": "discord",
                          "guild_id": GUILD, "user_id": OP, "profile": "owner"}
     assert yaml.safe_dump(out)  # plain data
@@ -456,6 +474,25 @@ def test_the_running_gateways_environment_counts(world):
     world.gateway_env["GATEWAY_MULTIPLEX_PROFILES"] = "false"
     report = run(world, desired(server()))
     assert report.admitted == [] and "GATEWAY_MULTIPLEX_PROFILES" in report.pending[GUILD]
+
+
+def test_the_read_back_says_what_hermes_does_with_multiplex_profiles_it_does_not_read_as_true(world, monkeypatch):
+    """The CLI's read-back through Hermes' loader (``effective.problems``): a ``multiplex_profiles`` Hermes does not
+    read as true (GATEWAY_MULTIPLEX_PROFILES in the environment wins over the plugin's value) hands the decision back
+    to Hermes' boot checks; it does not by itself make Hermes ignore the routes (issue #584 of this repository)."""
+    from types import SimpleNamespace
+
+    from dsp.managed import effective
+
+    loaded = SimpleNamespace(multiplex_profiles=False, profile_routes=[], platforms={})
+    monkeypatch.setattr(hermes_api, "effective_gateway_config", lambda root: loaded)
+    problems = effective.problems(desired(server()), set(), world.root)
+    text = " ".join(problems)
+    assert "multiplex_profiles" in text and "boot checks" in text, problems
+    assert "every route would be ignored" not in text, problems
+    # negative: read as true, the read-back names nothing about it
+    loaded.multiplex_profiles = True
+    assert not any("multiplex_profiles" in p for p in effective.problems(desired(server()), set(), world.root))
 
 
 def test_allow_all_is_a_note_not_a_refusal(world):
@@ -564,7 +601,8 @@ def test_no_new_route_leads_into_a_profile_that_cannot_be_prepared(world):
                                 server(guild_id=GUILD2, member_profile="members2",
                                        member_roles=("300000000000000009",))))
     names = _route_names(world)
-    assert f"ctx_discord_policy:server:{GUILD}:members" in names and "ctx_discord_policy:catch-all" in names
+    assert "ctx_discord_policy:catch-all" in names                     # it takes GUILD's members (the general profile)
+    assert f"ctx_discord_policy:server:{GUILD}:members" not in names
     assert f"ctx_discord_policy:server:{GUILD}:operator:{OP}" not in names
     assert f"ctx_discord_policy:server:{GUILD2}:members" not in names
     assert any("'owner'" in p for p in report.problems) and any("'members2'" in p for p in report.problems)

@@ -20,7 +20,7 @@ class Capabilities:
     routes_follow_config: bool = False
     # #66836: discord.mention_patterns (wake words without an @mention).
     mention_patterns: bool = False
-    # #151982: discord.shared_session_channels (one session for everyone in a listed channel).
+    # #151983: discord.shared_session_channels (one session for everyone in a listed channel).
     shared_session_channels: bool = False
     # #160365: unaddressed messages in free-response channels may end in silence.
     ambient_silence: bool = False

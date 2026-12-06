@@ -1,7 +1,8 @@
 """Protection without the plugin: Hermes' own gates, run on the configuration the plugin writes.
 
 The plugin's configuration manager writes a real Hermes home (``hermes_cli.config``), then the plugin is out
-of the picture: Hermes never loads it here (it is not installed in the home, no hook or tool of it exists).
+of the picture: Hermes never loads it here (it is not installed in the default profile; its copy in the member
+profile, which the member-profile check requires, no plugin manager loads; no hook or tool of it exists).
 Every assertion goes through Hermes' real code on that home:
 
 * admission: ``DiscordAdapter._discord_message_admission`` with the gates the adapter derives from the home
@@ -30,6 +31,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from fakes.hermes_homes import PLUGIN, install_plugin
 
 OP, MEMBER, STRANGER, ROLE_HOLDER = ("910000000000000001", "910000000000000002", "910000000000000003",
                                      "910000000000000004")
@@ -40,6 +42,49 @@ MEMBER_ROLE = "940000000000000001"
 ADMIN_COMMANDS = ("restart", "yolo", "approve", "deny", "update", "model", "reset", "sethome", "stop")
 OWNER_TOOLS = {"terminal", "write_file", "read_file", "execute_code", "delegate_task", "memory", "discord",
                "discord_admin", "cronjob_manage", "browser_exec"}
+
+
+def _enable(home, operators=()):
+    """``plugins.enabled`` of ``home`` names the plugin (and, with ``operators``, its operator setting), written
+    through Hermes' own writer."""
+    from hermes_cli.config import atomic_config_replace, read_user_config_raw
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+
+    path = home / "config.yaml"
+    token = set_hermes_home_override(str(home))
+    try:
+        doc = read_user_config_raw(path) if path.is_file() else {}
+        plugins = doc.setdefault("plugins", {})
+        plugins["enabled"] = list(dict.fromkeys(list(plugins.get("enabled") or []) + [PLUGIN]))
+        if operators:
+            plugins.setdefault("entries", {}).setdefault(PLUGIN, {}).setdefault("settings", {})["operators"] = \
+                list(operators)
+        atomic_config_replace(path, doc)
+    finally:
+        reset_hermes_home_override(token)
+
+
+def install_in(home: Path) -> None:
+    """The plugin's copy in profile ``home``, installed and enabled through Hermes' own writer, as ``hermes -p
+    <profile> plugins install … --enable`` leaves it: the member-profile check requires it. Nothing here loads it
+    (a test that asks Hermes' plugin loader about the profile says what it does with the copy).
+
+    Hermes keeps a copy of the file each time it reads it in the profile's own scope
+    (``backups/config/config.yaml.good.<time>``, named by the second; a copy whose name is taken, or that equals the
+    newest one, is skipped: ``hermes_cli/config_backups.py:backup_config``). An operator installs the plugin well
+    before the plugin prepares the profile: the copy of the file as this install leaves it is dated an hour back,
+    so that a read in the same second as the plugin's preparation cannot keep the prepared file from its copy."""
+    from hermes_cli.config_backups import backup_config, list_config_backups
+
+    path = home / "config.yaml"
+    before = set(list_config_backups(path))
+    install_plugin(home / "plugins" / PLUGIN)
+    _enable(home)
+    backup_config(path, "good")
+    for copy in set(list_config_backups(path)) - before:
+        stem, _, stamp = copy.name.rpartition(".")
+        earlier = time.localtime(time.mktime(time.strptime(stamp, "%Y%m%d-%H%M%S")) - 3600)
+        copy.rename(copy.with_name(f"{stem}.{time.strftime('%Y%m%d-%H%M%S', earlier)}"))
 
 
 def _forget_plugin_modules() -> None:
@@ -127,6 +172,7 @@ def build_world(hermes, tmp_path, monkeypatch, *, member_role: str = GUILD, extr
 
     create_profile("members", no_alias=True, no_skills=True, seed_model=False)
     if plugin_config:
+        install_in(root / "profiles" / "members")
         from dsp.capabilities import Capabilities
         from dsp.managed.apply import apply
         from dsp.managed.desired import Desired, Server
@@ -247,8 +293,9 @@ def test_hermes_reads_the_configuration_as_written(world):
     assert routes["ctx_discord_policy:catch-all"].profile == "members"
     assert routes["ctx_discord_policy:catch-all"].specificity == 0
     assert routes[f"ctx_discord_policy:operator:{OP}"].specificity == 16
-    assert routes[f"ctx_discord_policy:server:{GUILD}:members"].specificity == 2
-    assert routes[f"ctx_discord_policy:server:{GUILD}:operator:{OP}"].specificity == 18
+    assert routes[f"ctx_discord_policy:server:{GUILD}:members"].specificity == 2    # let in: the role's trace
+    # its operators run in default: no operator route of the server's own
+    assert not [name for name in routes if name.startswith(f"ctx_discord_policy:server:{GUILD}:operator:")]
     extra = world.config.platforms[world.Platform.DISCORD].extra
     assert str(extra["history_backfill"]).lower() == "false"
     assert world.adapter._allowed_role_ids == {int(GUILD)}
@@ -478,6 +525,7 @@ def test_each_layout_reads_back_through_hermes_loader(hermes, tmp_path, monkeypa
     from hermes_cli.profiles import create_profile
 
     create_profile("members", no_alias=True, no_skills=True, seed_model=False)
+    install_in(root / "profiles" / "members")
     from dsp.capabilities import Capabilities
     from dsp.managed.apply import apply
     from dsp.managed.desired import Desired, Server
@@ -508,8 +556,11 @@ def test_each_layout_reads_back_through_hermes_loader(hermes, tmp_path, monkeypa
 
 
 def test_red_multiplexing_turned_off_in_the_environment_ignores_every_route(hermes, tmp_path, monkeypatch):
-    """GATEWAY_MULTIPLEX_PROFILES=false wins over config.yaml: Hermes ignores the routes and the role member
-    runs as the operator. The manager reads that variable and admits nobody then."""
+    """GATEWAY_MULTIPLEX_PROFILES=false wins over the ``multiplex_profiles: true`` the plugin writes into config.yaml:
+    Hermes' boot reads that like an unset key and lets its boot checks decide
+    (:func:`test_multiplexing_off_in_the_environment_is_read_like_an_unset_key`); where one applies, the gateway
+    runs without multiplexing, and then (set here on the runner directly) Hermes ignores the routes and the role
+    member runs as the operator. The manager reads that variable and admits nobody then."""
     w = build_world(hermes, tmp_path, monkeypatch)
     monkeypatch.setenv("GATEWAY_MULTIPLEX_PROFILES", "false")
     from gateway.config import load_gateway_config
@@ -530,3 +581,29 @@ def test_red_multiplexing_turned_off_in_the_environment_ignores_every_route(herm
     finally:
         _forget_plugin_modules()
     assert any("GATEWAY_MULTIPLEX_PROFILES" in p for p in problems)
+
+
+@pytest.mark.parametrize("environ, blocker, multiplexes", [
+    (None, None, True),
+    (None, "a host blocker", True),           # the plugin's true is final: Hermes skips its boot checks
+    ("false", None, True),                    # the environment's false is read like an unset key ...
+    ("false", "a host blocker", False),       # ... so a boot check that applies starts the gateway standalone
+])
+def test_multiplexing_off_in_the_environment_is_read_like_an_unset_key(hermes, tmp_path, monkeypatch, environ, blocker,
+                                                                         multiplexes):
+    """What the plugin's texts on ``GATEWAY_MULTIPLEX_PROFILES`` say (issue #584 of this repository): the variable
+    wins over the plugin's ``multiplex_profiles: true`` in the configuration Hermes loads, and Hermes' boot
+    (``hermes_cli/gateway_multiplex_mode.py:resolve_multiplex_mode``) reads its ``false`` like an unset key: it does
+    not turn multiplexing off by itself, it hands the decision back to the boot checks
+    (``implicit_multiplex_blocker``, replaced here by a fixed answer), which the plugin's ``true`` skips."""
+    build_world(hermes, tmp_path, monkeypatch)
+    if environ is not None:
+        monkeypatch.setenv("GATEWAY_MULTIPLEX_PROFILES", environ)
+    from gateway.config import load_gateway_config
+    from hermes_cli import gateway_multiplex_mode
+
+    monkeypatch.setattr(gateway_multiplex_mode, "implicit_multiplex_blocker", lambda: blocker)
+    config = load_gateway_config()
+    assert config.multiplex_profiles is (environ is None)
+    decision = gateway_multiplex_mode.resolve_multiplex_mode(config)
+    assert decision.enabled is multiplexes, decision

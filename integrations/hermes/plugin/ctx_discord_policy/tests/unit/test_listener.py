@@ -64,6 +64,10 @@ async def s(tmp_path, monkeypatch):
     world.guild._add_channel(open_channel)
     root = tmp_path / "root"
     root.mkdir()
+    # Hermes' mention settings in the process environment win over config.yaml (listener.answers_unaddressed reads
+    # them): a value inherited from the shell must not decide which message gets facts.
+    monkeypatch.delenv("DISCORD_REQUIRE_MENTION", raising=False)
+    monkeypatch.delenv("DISCORD_FREE_RESPONSE_CHANNELS", raising=False)
     config.set_reader(lambda home, key, default: {"operators": [OPERATOR]}.get(key, default))
     monkeypatch.setattr(facts, "_last_prune", 0.0)
     hyd._UNREACHABLE.clear()
@@ -184,9 +188,46 @@ async def test_the_listener_never_raises(s, caplog):
                                             ("unbound", False)])
 async def test_only_configured_servers_get_facts(s, state, expected):
     policy(s, state=state)
-    message = say(s, s.w.member, "hello")
+    message = say(s, s.w.member, f"<@{BOT}> hello", mentions=[s.bot.user])        # one that can become a turn
     assert (await handle(s, message) is not None) is expected
     assert (facts.read(s.root, str(message.id)) is not None) is expected
+
+
+@pytest.mark.parametrize("hermes", [
+    {"discord": {"require_mention": False}},
+    {"discord": {"require_mention": "off"}},
+    {"platforms": {"discord": {"extra": {"require_mention": "false"}}}},
+    {"discord": {"free_response_channels": [CHANNEL]}},
+    {"discord": {"free_response_channels": "general"}},          # Hermes lists a channel by its name too
+    {"discord": {"free_response_channels": "*"}},
+    "unreadable: [",
+])
+async def test_an_unaddressed_message_gets_its_facts_where_hermes_answers_without_a_mention(s, hermes):
+    """Hermes answers an unaddressed message where the bot's own Discord settings say so (``require_mention`` off,
+    a free-response channel the operator set outside the policy): that turn reads its facts. A configuration that
+    cannot be read counts as such a place."""
+    import yaml
+
+    policy(s)
+    text = hermes if isinstance(hermes, str) else yaml.safe_dump(hermes)
+    (s.root / "config.yaml").write_text(text, encoding="utf-8")
+    plain = say(s, s.w.member, "just chatting")
+    assert await handle(s, plain) is not None and facts.read(s.root, str(plain.id)) is not None
+
+
+async def test_an_unaddressed_message_gets_no_facts_where_hermes_needs_a_mention(s, monkeypatch):
+    import yaml
+
+    policy(s)
+    (s.root / "config.yaml").write_text(yaml.safe_dump({"discord": {
+        "require_mention": True, "free_response_channels": [OTHER_GUILD, "elsewhere"]}}), encoding="utf-8")
+    plain = say(s, s.w.member, "just chatting")
+    await handle(s, plain)
+    assert facts.read(s.root, str(plain.id)) is None
+    monkeypatch.setenv("DISCORD_REQUIRE_MENTION", "0")              # the environment wins in Hermes; read too
+    again = say(s, s.w.member, "just chatting")
+    await handle(s, again)
+    assert facts.read(s.root, str(again.id)) is not None
 
 
 async def test_other_servers_direct_messages_and_a_broken_store_get_nothing(s):
@@ -390,6 +431,25 @@ async def test_snapshot_messages_are_bounded_text(s):
     s.w.message(s.w.general, s.w.mod, "x" * 3000, s.ids())
     got = await handle(s, say(s, s.w.member, f"<@{BOT}> recap", mentions=[s.bot.user]))
     assert len(got["history"]["messages"][0]["text"]) <= listener.SNAPSHOT_TEXT_CHARS
+
+
+async def test_a_message_whose_facts_cannot_be_written_still_asks_for_a_withdrawal_check(s, monkeypatch):
+    """A non-operator's message asks the bot profile to check the member profiles' second line
+    (``withdraw.nudge``) before its facts are worked out and written: a message whose facts fail (the listener
+    logs the error and goes on) asks all the same, as one that gets no facts does."""
+    from dsp.managed import withdraw
+
+    asked = []
+    monkeypatch.setattr(withdraw, "nudge", lambda root=None, guild_id=None: asked.append(guild_id))
+
+    def full(root, message_id, payload):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(facts, "write", full)
+    policy(s)
+    with pytest.raises(OSError):
+        await handle(s, say(s, s.w.member, f"<@{BOT}> hello", mentions=[s.bot.user]))
+    assert asked == [GUILD], asked
 
 
 def test_history_settings_are_read_closed():
