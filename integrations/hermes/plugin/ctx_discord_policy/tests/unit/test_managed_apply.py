@@ -208,7 +208,8 @@ def test_routes_under_gateway_stay_there(world):
 
 
 def test_a_member_profile_is_prepared_before_any_route_points_there(world):
-    world.make_profile("fresh", {"model": {"default": "m"}, "platform_toolsets": {"discord": ["hermes-discord"]}})
+    world.make_profile("fresh", {"model": {"default": "m"}, "platform_toolsets": {"discord": ["hermes-discord"]}},
+                       plugin=True)
     run(world, desired(server(member_profile="fresh")))
     fresh = world.read("fresh")
     assert fresh["platform_toolsets"]["discord"] == ["ctx_discord_policy", "no_mcp"]
@@ -373,7 +374,8 @@ def test_second_operator_gets_routes_everywhere(world):
 
 
 def test_release_profiles_waits_until_no_route_can_be_in_force(world):
-    world.make_profile("fresh", {"model": {"default": "m"}})
+    world.make_profile("fresh", {"model": {"default": "m"}}, plugin=True)
+    original = world.read("fresh")
     run(world, desired(server(member_profile="fresh")))
     assert world.read("fresh")["gateway"]["strict"] is True
     with pytest.raises(Refused, match="still has routes"):
@@ -383,7 +385,7 @@ def test_release_profiles_waits_until_no_route_can_be_in_force(world):
         release_profiles(root=world.root, now=world.now)
     world.restart()
     release_profiles(root=world.root, now=world.now)
-    assert world.read("fresh") == {"model": {"default": "m"}}
+    assert world.read("fresh") == original
     ledger = ledger_mod.load(hermes_api.plugin_data_dir(world.root))
     assert "fresh" not in ledger["files"]
 
@@ -472,6 +474,25 @@ def test_the_running_gateways_environment_counts(world):
     world.gateway_env["GATEWAY_MULTIPLEX_PROFILES"] = "false"
     report = run(world, desired(server()))
     assert report.admitted == [] and "GATEWAY_MULTIPLEX_PROFILES" in report.pending[GUILD]
+
+
+def test_the_read_back_says_what_hermes_does_with_multiplex_profiles_it_does_not_read_as_true(world, monkeypatch):
+    """The CLI's read-back through Hermes' loader (``effective.problems``): a ``multiplex_profiles`` Hermes does not
+    read as true (GATEWAY_MULTIPLEX_PROFILES in the environment wins over the plugin's value) hands the decision back
+    to Hermes' boot checks; it does not by itself make Hermes ignore the routes (issue #584 of this repository)."""
+    from types import SimpleNamespace
+
+    from dsp.managed import effective
+
+    loaded = SimpleNamespace(multiplex_profiles=False, profile_routes=[], platforms={})
+    monkeypatch.setattr(hermes_api, "effective_gateway_config", lambda root: loaded)
+    problems = effective.problems(desired(server()), set(), world.root)
+    text = " ".join(problems)
+    assert "multiplex_profiles" in text and "boot checks" in text, problems
+    assert "every route would be ignored" not in text, problems
+    # negative: read as true, the read-back names nothing about it
+    loaded.multiplex_profiles = True
+    assert not any("multiplex_profiles" in p for p in effective.problems(desired(server()), set(), world.root))
 
 
 def test_allow_all_is_a_note_not_a_refusal(world):

@@ -20,7 +20,6 @@ import pytest
 from dsp.capabilities import Capabilities
 from dsp.managed.apply import env_problems
 
-pytestmark = pytest.mark.red("DP-01")
 PLUGIN_DIR = Path(__file__).resolve().parents[2]
 
 

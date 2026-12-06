@@ -6,13 +6,10 @@ from __future__ import annotations
 
 import shutil
 
-import pytest
 from fakes.hermes_homes import install_plugin
 
 from contract.test_with_plugin import _enable
 from contract.test_without_plugin import build_world
-
-pytestmark = pytest.mark.red("DP-04")
 
 
 def test_hermes_member_profile_without_the_plugins_copy_fails_the_check(hermes, tmp_path, monkeypatch):
