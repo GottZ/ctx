@@ -362,6 +362,51 @@ def test_a_late_base_block_fetch_does_not_replace_the_text_of_the_fetch_that_sup
     _bb.reset_state()
 
 
+# -- a client that lost its narrowing sends no retry either (#4816373550) --------------------------
+
+_client = ah.plugin_module(pc._PKG, "memory.client")
+
+
+def test_the_retry_after_a_429_is_not_sent_once_another_call_of_the_client_lost_its_narrowing(world, monkeypatch):
+    """Call A meets a 429 and waits to send again; call B of the same client gets an answer without the
+    narrowing's echo (the client is off from then on). A's second attempt must not go out."""
+    import threading
+
+    fake, _host, _home = world
+    client = _client.CtxClient(fake.url, pc.OPS_A_KEY, narrowing=_nar.Narrowing(read=(K,)))
+    waiting, go = threading.Event(), threading.Event()
+
+    def sleep(seconds):
+        waiting.set()
+        assert go.wait(WAIT_S)
+
+    monkeypatch.setattr(_client, "_sleep", sleep)
+    fake.reset_counters()
+    fake.throttle["/api/search"] = 1
+    box: dict = {}
+
+    def call_a():
+        try:
+            box["result"] = client.search("plans")
+        except _client.CtxApiError as exc:
+            box["error"] = exc
+
+    first = threading.Thread(target=call_a, daemon=True)
+    first.start()
+    assert waiting.wait(WAIT_S), "A waits before its retry"
+    fake.echo_missing = True
+    with pytest.raises(_client.CtxApiError) as lost:
+        client.search("plans")
+    assert lost.value.code == "narrowing_lost" and client.narrowing_lost
+    fake.echo_missing = False
+    go.set()
+    first.join(WAIT_S)
+    assert not first.is_alive()
+    assert "result" not in box, f"A's retry was sent and answered: {box}"
+    assert box["error"].code == "narrowing_lost"
+    assert fake.count("/api/search") == 2, "A's first attempt and B's, no retry"
+
+
 def ah_home():
     """The serving profile's home the base-block hook reads (``get_hermes_home``: the test's HERMES_HOME)."""
     import os
