@@ -88,3 +88,22 @@ def test_a_dry_run_that_is_refused_writes_nothing_and_the_real_run_takes_members
         manage.reconcile(BOT, root=world.root)
     assert ROLE not in roles(world) and ROLE2 in roles(world)
     assert any("removals only" in p for p in refused.value.problems), refused.value.problems
+
+
+def test_a_profile_the_failed_run_did_not_get_to_keeps_its_servers_out_too(world):
+    """Member profiles are written in name order: when ``fresh`` fails, ``members2`` is not written either, so
+    GUILD2 (in members2) stays out too, while GUILD (in members, nothing to write there) keeps its members."""
+    _two_servers(world)
+    guild3, role3 = "200000000000000003", "300000000000000003"
+    world.make_profile("fresh", member_profile_config())
+    manage.activate(BOT, guild3, by=OP, member_role=role3, members_profile="fresh", root=world.root)
+    world.restart()
+    manage.finish(BOT, guild3, by=OP, root=world.root)
+    assert {ROLE, ROLE2, role3} <= set(roles(world))
+    _needs_a_write(world, "fresh")
+    _needs_a_write(world, "members2")
+    world.fail_write.add("fresh")
+    with pytest.raises(hermes_api.ConfigNotWritable):
+        manage.reconcile(BOT, root=world.root)
+    assert role3 not in roles(world) and ROLE2 not in roles(world), roles(world)
+    assert ROLE in roles(world)

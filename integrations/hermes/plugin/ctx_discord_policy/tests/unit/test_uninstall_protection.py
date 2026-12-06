@@ -66,3 +66,20 @@ def test_a_dry_run_names_what_uninstall_would_open_and_writes_nothing(world):
     assert any("admin list" in p for p in report.problems), report.problems
     assert world.text("default") == before and guild(world)["state"] == "active"
     assert any("profile_routes" in line for line in report.lines())            # the plan of the uninstall itself
+
+
+def test_allow_all_users_at_the_root_and_allowed_users_count(closed):
+    """Hermes bridges a root (or gateway:) allow_all_users to GATEWAY_ALLOW_ALL_USERS when the gateway starts, and
+    reads discord.allowed_users where allow_from is unset."""
+    cfg = closed.read("default")
+    cfg["allow_all_users"] = True
+    closed.write("default", cfg)
+    with pytest.raises(Refused) as refused:
+        manage.uninstall(BOT, by=OP, root=closed.root)
+    assert any("allow_all_users" in p for p in refused.value.problems), refused.value.problems
+    del cfg["allow_all_users"]
+    cfg["discord"]["allowed_users"] = ["100000000000000077"]
+    closed.write("default", cfg)
+    with pytest.raises(Refused) as refused:
+        manage.uninstall(BOT, by=OP, root=closed.root)
+    assert any("no operator" in p for p in refused.value.problems), refused.value.problems

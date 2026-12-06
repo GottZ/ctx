@@ -497,24 +497,22 @@ def admitted_without_role(root: Path, doc: Any) -> list[str]:
     the environment (the default home's and the running gateway's): users on its allowlist, everyone, other bots,
     roles in its allowlist, the members of allowed channels, pairing. Each reason as text; none: nobody but the
     operators and the plugin's member roles."""
-    env = environment(root, gateway_start(root), _ADMISSION_ENV)
+    env = admission_env(root)
     operators = set(config.operators(root)) | _written_operators(root)
     out = []
-    users = _discord_entries(doc, "allow_from") + _env_list(env, "DISCORD_ALLOWED_USERS") \
-        + _env_list(env, "GATEWAY_ALLOWED_USERS")
+    users = _discord_users(doc, env) + _env_list(env, "GATEWAY_ALLOWED_USERS")
     if "*" in users:
         out.append("everyone: '*' in the user allowlist")
     strangers = sorted(set(users) - operators - {"*"})
     if strangers:
         out.append(f"{len(strangers)} user{'s' if len(strangers) != 1 else ''} on the allowlist who "
                    f"{'are' if len(strangers) != 1 else 'is'} no operator")
-    if any(_on(v) for v in _discord_values(doc, "allow_all_users")) \
-            or _on(env.get("DISCORD_ALLOW_ALL_USERS")) or _on(env.get("GATEWAY_ALLOW_ALL_USERS")):
+    if _allow_all(doc, env):
         out.append("everyone: allow_all_users")
     bots = [str(v) for v in _discord_values(doc, "allow_bots")] + [env.get("DISCORD_ALLOW_BOTS", "")]
     if any(b.strip().lower() not in ("", "none") for b in bots):
         out.append("other bots: allow_bots")
-    roles = set(_discord_entries(doc, "allowed_roles")) | set(_env_list(env, "DISCORD_ALLOWED_ROLES"))
+    roles = _discord_roles(doc, env)
     if roles:
         out.append(f"the holders of {len(roles)} role{'s' if len(roles) != 1 else ''} in the allowlist that the plugin "
                    "does not manage")
@@ -525,6 +523,48 @@ def admitted_without_role(root: Path, doc: Any) -> list[str]:
     if pairing:
         out.append(pairing)
     return out
+
+
+def admission_env(root: Path) -> dict[str, str]:
+    """The environment through which Hermes admits on Discord, for the default home and the running gateway."""
+    return environment(root, gateway_start(root), _ADMISSION_ENV)
+
+
+def opened_without_lists(doc: Any, env: dict[str, str]) -> Optional[str]:
+    """Why Hermes would let everyone in (or everyone in some channels) by ``doc`` (the default profile's
+    config.yaml) and ``env`` (:func:`admission_env`), because neither a user nor a role allowlist is left for Discord
+    (``adapter.py:_discord_message_admission``: allow-all and allowed channels count only then); None when one is
+    left, or nothing would open. Taking the last member role out must not open the bot that way."""
+    if _discord_users(doc, env) or _discord_roles(doc, env):
+        return None
+    if _allow_all(doc, env):
+        return "allow_all_users (or GATEWAY_ALLOW_ALL_USERS / DISCORD_ALLOW_ALL_USERS)"
+    if _discord_entries(doc, "allowed_channels") or _env_list(env, "DISCORD_ALLOWED_CHANNELS"):
+        return "allowed_channels (or DISCORD_ALLOWED_CHANNELS)"
+    return None
+
+
+def _discord_users(doc: Any, env: dict[str, str]) -> list[str]:
+    """Hermes' Discord user allowlist: ``allow_from`` (or ``allowed_users`` where it has none) in every place, and
+    ``DISCORD_ALLOWED_USERS`` (``adapter_live_gates.py:_get_allowed_users``)."""
+    return _discord_entries(doc, "allow_from") + _discord_entries(doc, "allowed_users") \
+        + _env_list(env, "DISCORD_ALLOWED_USERS")
+
+
+def _discord_roles(doc: Any, env: dict[str, str]) -> set[str]:
+    return set(_discord_entries(doc, "allowed_roles")) | set(_env_list(env, "DISCORD_ALLOWED_ROLES"))
+
+
+def _allow_all(doc: Any, env: dict[str, str]) -> bool:
+    """Whether Hermes admits everyone once no allowlist is set: ``allow_all_users`` for Discord, or at the root or
+    under ``gateway:`` (``gateway/config_loader.py:bridge_core_env_settings`` bridges it to
+    ``GATEWAY_ALLOW_ALL_USERS`` when the gateway starts), or the environment."""
+    gateway = (doc or {}).get("gateway")
+    root_value = (doc or {}).get("allow_all_users")
+    if root_value is None and isinstance(gateway, dict):
+        root_value = gateway.get("allow_all_users")
+    return any(_on(v) for v in _discord_values(doc, "allow_all_users")) or _on(docpath.plain(root_value)) \
+        or _on(env.get("DISCORD_ALLOW_ALL_USERS")) or _on(env.get("GATEWAY_ALLOW_ALL_USERS"))
 
 
 def _written_operators(root: Path) -> set[str]:

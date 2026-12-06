@@ -556,7 +556,10 @@ def apply(desired: Desired, *, root: Optional[Path] = None, dry_run: bool = Fals
             if not dry_run:
                 # Taking members out always works: the removals of the default profile's admission entries are
                 # written before the run is refused (nothing else is: no member profile, no route).
-                refusals += _removals_only(root, data_dir, led, led, default, admitted)
+                try:
+                    refusals += _removals_only(root, data_dir, led, led, default, admitted)
+                except Exception as exc:  # noqa: BLE001 -- the refusal and this failure both reach the operator
+                    refusals.append(f"default: the removals could not be written either ({_problem_text(exc)})")
             raise Refused(refusals)
         try:
             changes = reconcile(default_doc, ledger_mod.file_entry(work, "default"), default)
@@ -622,17 +625,19 @@ def apply(desired: Desired, *, root: Optional[Path] = None, dry_run: bool = Fals
                 raise
             # A member or operators' profile was not written as planned: the planned default file is not written
             # (it may let in members of servers that use that profile), its removals are, without the servers that
-            # depend on that profile: taking members out always works.
-            kept = {g for g in admitted if writing not in depends.get(g, set())}
+            # depend on that profile or on one the run did not get to: taking members out always works.
+            unwritten = {writing} | {p for p, _doc, _wish, changes in planned if p != "default" and p not in replaced
+                                     and any(c.key != "workspace" for c in changes)}
+            kept = {g for g in admitted if not depends.get(g, set()) & unwritten}
             try:
                 notes = _removals_only(root, data_dir, intent, led, default_wish(desired, kept), kept)
             except Exception as again:  # noqa: BLE001 -- both failures reach the operator
                 notes = [f"default: the removals could not be written either ({_problem_text(again)})"]
-            if notes and isinstance(failure, Refused):
-                raise Refused(failure.problems + notes) from failure
-            if notes and isinstance(failure, hermes_api.ConfigNotWritable):
+            if not notes:
+                raise
+            if isinstance(failure, hermes_api.ConfigNotWritable):
                 raise hermes_api.ConfigNotWritable("; ".join([str(failure)] + notes)) from failure
-            raise
+            raise Refused([f"profile {writing!r}: {_problem_text(failure)}"] + notes) from failure
         stamp = now()
         # The routes stand in the file as this run wants them: a former target without a time gets this write's (a
         # gateway started after it no longer has the route); those the running gateway may still have stay.

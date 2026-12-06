@@ -172,6 +172,8 @@ def _withdrawal_lines(root: Path) -> list[str]:
         state = "on from the next apply of this version"
     lines = [f"members out when their member profile loses the plugin: {state}"]
     for guild_id, record in sorted(ledger.withdrawn(led).items()):
+        if guild_id in ledger.let_in(led):
+            continue                     # recorded before a write that did not happen (yet): not taken out
         at = record.get("at")
         when = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(at)) \
             if isinstance(at, (int, float)) and not isinstance(at, bool) else "?"

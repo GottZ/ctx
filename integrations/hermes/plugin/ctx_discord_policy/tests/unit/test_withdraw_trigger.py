@@ -79,3 +79,76 @@ def test_a_nudge_wakes_the_timer_once_per_interval_and_nothing_without_one(world
     finally:
         withdraw.stop(world.root)
     assert len(calls) == 1
+
+
+def _armed_one(world):
+    install_plugin(world.home("members") / "plugins" / "ctx_discord_policy")
+    manage.activate(BOT, GUILD, by=OP, member_role=ROLE, members_profile="members", root=world.root)
+    world.restart()
+    manage.finish(BOT, GUILD, by=OP, root=world.root)
+    assert ROLE in roles(world)
+
+
+def test_the_last_member_role_is_not_taken_out_where_hermes_would_then_let_everyone_in(world):
+    """Without a user and a role allowlist Hermes lets everyone in by allow_all_users (or allowed channels): taking
+    the only role out would open the bot to everyone, in the profile that lost the plugin. Nothing is written."""
+    cfg = world.read("default")
+    cfg["discord"] = {"allowed_roles": []}
+    cfg["allow_all_users"] = True
+    world.write("default", cfg)
+    _armed_one(world)
+    (world.home("members") / "config.yaml").unlink()
+    before = world.text("default")
+    report = withdraw.run(world.root)
+    assert report.withdrawn == [] and "allow_all_users" in report.skipped.get(GUILD, ""), report
+    assert world.text("default") == before
+    from dsp.managed import ledger
+
+    assert GUILD in ledger.let_in(ledger.load(manage.hermes_api.plugin_data_dir(world.root)))   # checked again
+    cfg = world.read("default")
+    cfg["discord"]["allow_from"] = [OP]                           # a user allowlist: the role can go
+    world.write("default", cfg)
+    assert [w.guild_id for w in withdraw.run(world.root).withdrawn] == [GUILD] and ROLE not in roles(world)
+
+
+def test_a_server_whose_member_role_the_store_cannot_name_is_left_and_checked_again(world):
+    _armed_one(world)
+    (world.home("members") / "config.yaml").unlink()
+    manage.store_path(world.root).write_text("{", encoding="utf-8")            # the policy store is damaged
+    report = withdraw.run(world.root)
+    assert report.withdrawn == [] and GUILD in report.skipped and ROLE in roles(world), report
+    from dsp.managed import ledger
+
+    assert GUILD in ledger.let_in(ledger.load(manage.hermes_api.plugin_data_dir(world.root)))
+
+
+def test_another_bots_stale_server_entry_withdraws_nothing(world):
+    from dsp.store import ops
+
+    _armed_one(world)
+    other = "400000000000000002"
+    store = manage.store(world.root)
+    ops.activate(store, other, GUILD, by=OP)
+    ops.set_profiles(store, other, GUILD, members="gone", by=OP)                 # a profile that does not exist
+    ops.set_state(store, other, GUILD, "unbound", by=OP)
+    assert withdraw.run(world.root).withdrawn == [] and ROLE in roles(world)
+
+
+def test_a_check_of_the_plugins_copy_that_fails_counts_as_lost(world, monkeypatch):
+    from dsp.managed import restricted
+
+    _armed_one(world)
+
+    def broken(home, config):
+        raise OSError("unreadable folder")
+
+    monkeypatch.setattr(restricted, "second_line_problems", broken)
+    assert "could not be completed" in (withdraw.lost_second_line("members", world.root) or "")
+
+
+def test_one_message_stays_within_discords_limit_and_counts_the_rest():
+    report = withdraw.WithdrawReport(withdrawn=[withdraw.Withdrawal(str(200000000000000000 + i), "members",
+                                                                    "its config.yaml is missing", ("3",), ())
+                                                for i in range(100)])
+    text = withdraw.notice(report)
+    assert len(text) <= withdraw.NOTICE_LIMIT and "more" in text and "apply" in text, len(text)

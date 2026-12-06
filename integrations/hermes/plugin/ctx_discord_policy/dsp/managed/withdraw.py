@@ -37,8 +37,9 @@ logger = logging.getLogger("ctx_discord_policy")
 SETTING = "withdraw_on_lost_second_line"   # plugins.entries.ctx_discord_policy.settings; default DEFAULT
 DEFAULT = True
 INTERVAL = 30.0                            # seconds between two checks of the bot profile's timer
-NOTICE_SERVERS = 20                        # servers named in one direct message (Discord cuts a message at 2000)
+NOTICE_LIMIT = 1900                        # characters of one direct message (Discord cuts a message at 2000)
 STOP_WAIT = 5.0                            # seconds :func:`stop` waits for a check in progress
+GOVERNED = "the running gateway governs this server itself"   # why :func:`skip` leaves a server: no one is told
 
 
 @dataclass(frozen=True)
@@ -88,7 +89,10 @@ def lost_second_line(profile: str, root: Optional[Path] = None) -> Optional[str]
         doc = hermes_api.read_config_raw(home)
     except (OSError, hermes_api.ConfigNotWritable) as exc:
         return f"its config.yaml cannot be read ({exc})"
-    problems = restricted.second_line_problems(home, hermes_api.to_plain(doc))
+    try:
+        problems = restricted.second_line_problems(home, hermes_api.to_plain(doc))
+    except Exception as exc:  # noqa: BLE001 -- a check that cannot be completed counts as failed (like _failed_check)
+        return f"the check of the plugin's copy there could not be completed ({type(exc).__name__}: {exc})"
     return "; ".join(problems) if problems else None
 
 
@@ -100,8 +104,9 @@ class _Server:
 
 
 def _servers(base: Path) -> dict[str, _Server]:
-    """Every server the policy store knows, of every bot, in any state: its member profile (its own, else the bot's
-    general one), member role and conversation channels. Empty when the store cannot be read faithfully."""
+    """Every configured server of the bot that last connected (of every bot while none did, as ``plan_for`` and
+    ``manage.server_state`` read it): its member profile (its own, else the bot's general one), member role and
+    conversation channels. Empty when the store cannot be read faithfully."""
     from .. import manage
     from ..store.file import MISSING, OK
     from ..store.schema import GENERAL_PROFILE_KEY
@@ -109,10 +114,16 @@ def _servers(base: Path) -> dict[str, _Server]:
     snapshot = manage.store(base).read()
     if snapshot.state not in (OK, MISSING):
         return {}
+    bots = snapshot.data.get("bots") or {}
+    seen = manage.known_bot(base)
     out: dict[str, _Server] = {}
-    for bot in (snapshot.data.get("bots") or {}).values():
+    for bot_id, bot in bots.items():
+        if seen and seen in bots and bot_id != seen:
+            continue
         general = bot.get(GENERAL_PROFILE_KEY)
         for guild_id, guild in (bot.get("guilds") or {}).items():
+            if guild.get("state") not in manage.CONFIGURED:
+                continue
             profile = (guild.get("profiles") or {}).get("members") or general
             role = (guild.get("admission") or {}).get("member_role")
             channels = (guild.get("conversation") or {}).get("ambient_channels") or ()
@@ -140,15 +151,23 @@ def _lost(base: Path, led: dict, report: WithdrawReport) -> list[tuple[str, str,
     servers = _servers(base)
     start = gateway_start(base)
     follows = capabilities.probe().routes_follow_config
-    own = set(led.get("routes") or {})
+    records = led.get("routes") or {}
+    # The retired targets by route, once: asking routed_profiles over the whole ledger for each server would cost
+    # servers x route records per check (about a second at 1 000 servers).
+    retired: dict[Optional[str], list] = {}
+    for record in led.get("retired") or ():
+        if isinstance(record, dict):
+            retired.setdefault(record.get("route") or None, []).append(record)
     seen: dict[str, Optional[str]] = {}
     out = []
     for guild_id in guilds:
         server = servers.get(guild_id, _Server(frozenset(), frozenset(), frozenset()))
         names = {members_route_name(guild_id)}
-        if members_route_name(guild_id) not in own:
+        if members_route_name(guild_id) not in records:
             names.add(route_name("catch-all"))
-        profiles = set(server.profiles) | routed_profiles(led, start, routes=names, follows_config=follows)
+        part = {"routes": {n: records[n] for n in names if n in records},
+                "retired": [r for n in [*sorted(names), None] for r in retired.get(n, ())]}
+        profiles = set(server.profiles) | routed_profiles(part, start, routes=names, follows_config=follows)
         profiles.discard("default")
         hits = []
         for profile in sorted(profiles):
@@ -159,7 +178,7 @@ def _lost(base: Path, led: dict, report: WithdrawReport) -> list[tuple[str, str,
         if not hits:
             continue
         if skip(guild_id, base):
-            report.skipped[guild_id] = "the running gateway governs this server itself"
+            report.skipped[guild_id] = GOVERNED
             continue
         out.append((guild_id, hits[0][0], hits[0][1], server))
     return out
@@ -178,10 +197,17 @@ def run(root: Optional[Path] = None, *, now: Optional[Callable[[], float]] = Non
     profile (``apply.write_default``, from a fresh read), and recorded under ``ledger.WITHDRAWN``. The ledger is
     written before (the record, nothing else) and after the write (the server's entries and its admission out).
     ``lock_held``: the caller holds ``apply.configuration_lock``. Raises what reading the ledger or writing the file
-    raises (``ledger.LedgerError``, ``apply.Refused``); the timer logs it and checks again."""
-    from .. import hermes_api
+    raises (``ledger.LedgerError``, ``apply.Refused``); the timer logs it and checks again.
+
+    Left as it is, with the reason in ``report.skipped`` (the server stays in ``let_in``, so the next check tries
+    again): a package-managed Hermes; a server whose member role the policy store does not name; a server whose
+    member role Hermes' allowlist still holds after the write (an entry the plugin did not write, or
+    ``DISCORD_ALLOWED_ROLES``); and every server of a check whose write would leave Hermes' Discord allowlist
+    without users and roles while Hermes then lets everyone in (``manage.opened_without_lists``): then nothing is
+    written."""
+    from .. import hermes_api, manage
     from . import apply as apply_mod
-    from . import ledger
+    from . import docpath, ledger
 
     base = _base(root)
     now = now or hermes_api.now
@@ -195,20 +221,25 @@ def run(root: Optional[Path] = None, *, now: Optional[Callable[[], float]] = Non
         report = WithdrawReport()
         led = ledger.load(data_dir)
         found = _lost(base, led, report)                     # again under the lock: an apply may have run since
-        if not found:
-            return report
-        system = hermes_api.managed_system()
-        if system:
-            for guild_id, profile, why, _server in found:
+        system = hermes_api.managed_system() if found else None
+        for guild_id, profile, why, server in found:
+            if system:
                 report.skipped[guild_id] = (f"member profile {profile!r}: {why}; but this Hermes is managed by "
                                             f"{system}, where the plugin writes no configuration: take the server's "
                                             "member role out of discord.allowed_roles through its configuration")
+            elif not server.roles:
+                report.skipped[guild_id] = (f"member profile {profile!r}: {why}; but the policy store names no "
+                                            "member role for the server (is it readable?): take its role out of "
+                                            "discord.allowed_roles by hand")
+        found = [item for item in found if item[0] not in report.skipped]
+        if not found:
             return report
+        env = manage.admission_env(base)
         stamp = now()
-        records = {guild_id: {"at": stamp, "reason": why, "profile": profile, "roles": [], "channels": []}
-                   for guild_id, profile, why, _server in found}
         intent = ledger.clone(led)
-        intent[ledger.WITHDRAWN] = {**ledger.withdrawn(led), **records}
+        intent[ledger.WITHDRAWN] = {**ledger.withdrawn(led),
+                                    **{guild_id: {"at": stamp, "reason": why, "profile": profile, "roles": [],
+                                                  "channels": []} for guild_id, profile, why, _server in found}}
         ledger.save(data_dir, intent)
         remove = {apply_mod.ROLES_KEY: set(), apply_mod.FREE_KEY: set(), apply_mod.SHARED_KEY: set()}
         for _guild_id, _profile, _why, server in found:
@@ -216,30 +247,49 @@ def run(root: Optional[Path] = None, *, now: Optional[Callable[[], float]] = Non
             remove[apply_mod.FREE_KEY] |= server.channels
             remove[apply_mod.SHARED_KEY] |= server.channels
         base_entry = ledger.file_entry(ledger.clone(led), "default")
+        held_by_env = set(docpath.read_list(env.get("DISCORD_ALLOWED_ROLES"))[0])
         result: dict[str, Any] = {}
 
         def edit(doc: Any) -> list:
             entry = copy.deepcopy(base_entry)
             changes = apply_mod.take_out(doc, entry, remove)
-            result["entry"] = entry
-            return changes
+            result.update(entry=entry, opens=manage.opened_without_lists(doc, env) if changes else None,
+                          held=apply_mod.allowlist_roles(doc) | held_by_env)
+            return [] if result["opens"] else changes
 
         done = apply_mod.write_default(base, edit)
+        if result.get("opens"):
+            for guild_id, profile, why, _server in found:
+                report.skipped[guild_id] = (f"member profile {profile!r}: {why}; but taking its member role out would "
+                                            "leave Hermes' Discord allowlist without users and roles, and Hermes then "
+                                            f"lets everyone in by {result['opens']}: nothing written; pause the server "
+                                            "or remove that setting")
+            ledger.save(data_dir, led)
+            return report
         removed: dict[str, set[str]] = {}
         for change in done.changes:
             if change.kind == "remove":
                 removed.setdefault(change.key, set()).update(change.before or ())
         final = ledger.clone(intent)
         final.setdefault("files", {})["default"] = result.get("entry", base_entry)
-        out = {g for g, *_rest in found}
-        final["let_in"] = sorted(ledger.let_in(led) - out)
-        final["admitted"] = sorted(set(led.get("admitted") or ()) - out)
+        out = set()
         for guild_id, profile, why, server in found:
+            if server.roles & result.get("held", set()):
+                report.skipped[guild_id] = (f"member profile {profile!r}: {why}; but its member role stays in Hermes' "
+                                            "allowlist by an entry the plugin did not write (discord.allowed_roles or "
+                                            "DISCORD_ALLOWED_ROLES): take it out there by hand")
+                final[ledger.WITHDRAWN].pop(guild_id, None)
+                continue
             roles = tuple(sorted(server.roles & removed.get(apply_mod.ROLES_KEY, set())))
             channels = tuple(sorted(server.channels & (removed.get(apply_mod.FREE_KEY, set())
                                                        | removed.get(apply_mod.SHARED_KEY, set()))))
             final[ledger.WITHDRAWN][guild_id].update(roles=list(roles), channels=list(channels))
             report.withdrawn.append(Withdrawal(guild_id, profile, why, roles, channels))
+            out.add(guild_id)
+        if not final[ledger.WITHDRAWN]:
+            final.pop(ledger.WITHDRAWN)
+        final["let_in"] = sorted(ledger.let_in(led) - out)
+        final["admitted"] = sorted(set(led.get("admitted") or ()) - out)
         ledger.prune(final)
         ledger.save(data_dir, final)
         report.written = done.written
@@ -248,26 +298,33 @@ def run(root: Optional[Path] = None, *, now: Optional[Callable[[], float]] = Non
 
 def notice(report: WithdrawReport) -> Optional[str]:
     """The one direct message to the operators for ``report`` (every server withdrawn in this check, with its
-    member profile and why, and what brings it back), or None when nothing was withdrawn. The caller in the
-    gateway process sends it when ``notify_operators`` is on."""
-    if not report.withdrawn:
+    member profile and why, and what brings it back; then the servers it could not take out, except those the
+    running gateway governs), or None when there is neither. The caller in the gateway process sends it when
+    ``notify_operators`` is on. At most :data:`NOTICE_LIMIT` characters: what does not fit is counted."""
+    stuck = {g: why for g, why in report.skipped.items() if why != GOVERNED}
+    if not report.withdrawn and not stuck:
         return None
     count = len(report.withdrawn)
-    lines = [f"I took the members of {count} server{'s' if count != 1 else ''} out of Hermes' Discord allowlist: "
-             "their member profile lost what keeps their turns narrow, so they would run unchecked."]
-    for item in report.withdrawn[:NOTICE_SERVERS]:
-        taken = ", ".join([f"member role {r}" for r in item.roles]
-                          + ([f"{len(item.channels)} conversation channel{'s' if len(item.channels) != 1 else ''}"]
-                             if item.channels else []))
-        lines.append(f"- server {item.guild_id}: member profile {item.profile}: {item.reason}"
-                     + (f" (taken out: {taken})" if taken else " (none of the plugin's entries was left to take out)"))
-    if count > NOTICE_SERVERS:
-        lines.append(f"- and {count - NOTICE_SERVERS} more (hermes ctx-discord-policy status names them)")
-    lines.append("To let them in again: restore the member profile (its config.yaml; the plugin installed and enabled "
-                 "there: hermes -p <profile> plugins install …, hermes -p <profile> plugins enable "
-                 "ctx_discord_policy), then apply (/policy → Apply configuration, or hermes ctx-discord-policy apply). "
-                 f"This check is the setting {SETTING}.")
-    return "\n".join(lines)
+    head = []
+    if count:
+        head.append(f"I took the members of {count} server{'s' if count != 1 else ''} out of Hermes' Discord "
+                    "allowlist: their member profile lost what keeps their turns narrow. To let them in again, restore "
+                    "the profile (its config.yaml; the plugin installed and enabled there), then apply (/policy → "
+                    "Apply configuration, or hermes ctx-discord-policy apply).")
+    if stuck:
+        head.append(f"{len(stuck)} server{'s' if len(stuck) != 1 else ''} I could not take out: their members still "
+                    "run in a member profile without the plugin's checks.")
+    rows = [f"- server {w.guild_id}: taken out ({w.profile}: {w.reason})" for w in report.withdrawn]
+    rows += [f"- server {g}: not taken out ({why})" for g, why in sorted(stuck.items())]
+    text = "\n".join(head)
+    for shown, row in enumerate(rows):
+        rest = len(rows) - shown
+        tail = f"\n- and {rest} more (hermes ctx-discord-policy status, and the gateway's log)"
+        if len(text) + 1 + len(row) + (len(tail) if rest > 1 else 0) > NOTICE_LIMIT:
+            return text + tail
+        text += "\n" + row
+    return text
+
 
 
 # ── the bot profile's timer ───────────────────────────────────────────────────────────────────────────
@@ -293,6 +350,7 @@ class _Timer:
 _GUARD = threading.Lock()
 _TIMERS: dict[str, _Timer] = {}
 _MESSENGERS: dict[str, Callable[[str], None]] = {}
+_TOLD: set[tuple[str, str, str]] = set()     # (home, server, why) of a server left as it is, told already
 
 
 def _check(base: Path) -> None:
@@ -306,7 +364,14 @@ def _check(base: Path) -> None:
     for item in report.withdrawn:
         logger.warning("ctx_discord_policy: took the members of server %s out of Hermes' Discord allowlist: member "
                        "profile %s: %s", item.guild_id, item.profile, item.reason)
-    text = notice(report)
+    # A server left as it is is told once per reason and process (it is checked again every interval).
+    with _GUARD:
+        fresh = {g: why for g, why in report.skipped.items()
+                 if why != GOVERNED and (str(base), g, why) not in _TOLD}
+        _TOLD.update((str(base), g, why) for g, why in fresh.items())
+    for guild_id, why in sorted(fresh.items()):
+        logger.warning("ctx_discord_policy: server %s is not taken out of Hermes' Discord allowlist: %s", guild_id, why)
+    text = notice(WithdrawReport(withdrawn=report.withdrawn, skipped=fresh))
     if not text:
         return
     from .. import config
