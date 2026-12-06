@@ -209,29 +209,33 @@ def test_the_fake_keeps_a_valid_request_id_and_serves_a_tenant_its_key_rows(ctx)
     and a member key nothing (go:middleware.go RequireAdminOrTenantAdmin)."""
     member = ctx.add_key(secret="ctx_member_key_r4c_fake_1", tenant="t", home="t:d2ix-members", label=LABEL)
     foreign = ctx.add_key(secret="ctx_foreign_key_r4c_fake_1", tenant="u", home="u:main", label=LABEL)
-    body = {
-        "action": "keyset-provision",
-        "data": {"scopes": ["d2ix-k"], "keys": [{"label": "x", "home_scope": "d2ix-k", "allowed_scopes": []}]},
-    }
-    _status, made, _echo = ctx._answer(
-        "POST", "/api/manage", "keyset-provision", body, ADMIN_KEY, [], [], request_id="0a1b-2c3d"
-    )
-    key_id = made["keys"][0]["id"]
 
-    def audit(secret, key_id):
-        return ctx._answer("GET", "/api/audit", "", {"entity": "api_key", "id": key_id}, secret, [], [])[:2]
+    def call(path, secret, request_id="", body=None):
+        headers = {"X-Context-Key": secret, "Content-Type": "application/json"}
+        headers.update({"X-Request-ID": request_id} if request_id else {})
+        data = json.dumps(body).encode("utf-8") if body is not None else None
+        request = urllib.request.Request(f"{ctx.url}{path}", data=data, headers=headers)  # noqa: S310
+        try:
+            with urllib.request.urlopen(request, timeout=5) as answer:  # noqa: S310 — the fake on 127.0.0.1
+                return answer.status, json.loads(answer.read()), answer.headers.get("X-Request-ID")
+        except urllib.error.HTTPError as answer:
+            return answer.code, json.loads(answer.read()), answer.headers.get("X-Request-ID")
 
-    status, trail = audit(ADMIN_KEY, key_id)
+    made = {"scopes": ["d2ix-k"], "keys": [{"label": "x", "home_scope": "d2ix-k", "allowed_scopes": []}]}
+    status, answer, echoed = call("/api/manage", ADMIN_KEY, "0a1b-2c3d", {"action": "keyset-provision", "data": made})
+    assert status == 200 and echoed == "0a1b-2c3d", answer
+    key_id = answer["keys"][0]["id"]
+    status, trail, _id = call(f"/api/audit?entity=api_key&id={key_id}", ADMIN_KEY)
     assert status == 200 and [(r["action"], r["metadata"]["request_id"]) for r in trail["rows"]] == [
         ("create", "0a1b-2c3d")
     ]
-    assert audit(ADMIN_KEY, foreign.id) == (200, {"success": True, "entity": "api_key", "rows": []})
-    assert audit(member.secret, key_id)[0] == 403
-    for sent, kept in (("0a1b-2c3d", True), ("not-hex", False), ("a" * 65, False)):
-        request = urllib.request.Request(f"{ctx.url}/api/whoami", headers={"X-Request-ID": sent})  # noqa: S310
-        with pytest.raises(urllib.error.HTTPError) as answer:  # no key: 401, with the request's id
-            urllib.request.urlopen(request, timeout=5)  # noqa: S310 — the fake on 127.0.0.1
-        assert (answer.value.headers.get("X-Request-ID") == sent) is kept
+    assert call(f"/api/audit?entity=api_key&id={foreign.id}", ADMIN_KEY)[:2] == (
+        200,
+        {"success": True, "entity": "api_key", "rows": []},
+    )
+    assert call(f"/api/audit?entity=api_key&id={key_id}", member.secret)[0] == 403
+    for sent, kept in (("not-hex", False), ("a" * 65, False), ("ABC-123", True)):
+        assert (call("/api/whoami", "no-such-key", sent)[2] == sent) is kept
 
 
 def test_a_variable_one_line_sets_is_no_duplicate(ctx, tmp_path):
