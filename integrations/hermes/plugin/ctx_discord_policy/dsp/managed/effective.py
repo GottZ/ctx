@@ -30,7 +30,9 @@ def problems(desired: Desired, admitted: set[str], root: Path) -> list[str]:
     out: list[str] = []
     if wish.routes:
         if getattr(config, "multiplex_profiles", None) is not True:
-            out.append("Hermes reads multiplex_profiles as off: every route would be ignored")
+            out.append("Hermes does not read multiplex_profiles as true (GATEWAY_MULTIPLEX_PROFILES in the "
+                       "environment, or another place, wins over the plugin's value): its boot checks decide whether "
+                       "the gateway multiplexes, and one that applies starts it standalone, without the routes")
         loaded = {getattr(r, "name", ""): r for r in getattr(config, "profile_routes", []) or []}
         for entry in wish.routes:
             route = loaded.get(entry["name"])

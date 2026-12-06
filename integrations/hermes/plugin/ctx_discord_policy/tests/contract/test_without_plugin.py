@@ -555,8 +555,11 @@ def test_each_layout_reads_back_through_hermes_loader(hermes, tmp_path, monkeypa
 
 
 def test_red_multiplexing_turned_off_in_the_environment_ignores_every_route(hermes, tmp_path, monkeypatch):
-    """GATEWAY_MULTIPLEX_PROFILES=false wins over config.yaml: Hermes ignores the routes and the role member
-    runs as the operator. The manager reads that variable and admits nobody then."""
+    """GATEWAY_MULTIPLEX_PROFILES=false wins over the ``multiplex_profiles: true`` the plugin writes into config.yaml:
+    Hermes' boot reads that like an unset key and lets its boot checks decide
+    (:func:`test_multiplexing_off_in_the_environment_is_read_like_an_unset_key`); where one applies, the gateway
+    runs without multiplexing, and then (set here on the runner directly) Hermes ignores the routes and the role
+    member runs as the operator. The manager reads that variable and admits nobody then."""
     w = build_world(hermes, tmp_path, monkeypatch)
     monkeypatch.setenv("GATEWAY_MULTIPLEX_PROFILES", "false")
     from gateway.config import load_gateway_config
@@ -577,3 +580,29 @@ def test_red_multiplexing_turned_off_in_the_environment_ignores_every_route(herm
     finally:
         _forget_plugin_modules()
     assert any("GATEWAY_MULTIPLEX_PROFILES" in p for p in problems)
+
+
+@pytest.mark.parametrize("environ, blocker, multiplexes", [
+    (None, None, True),
+    (None, "a host blocker", True),           # the plugin's true is final: Hermes skips its boot checks
+    ("false", None, True),                    # the environment's false is read like an unset key ...
+    ("false", "a host blocker", False),       # ... so a boot check that applies starts the gateway standalone
+])
+def test_multiplexing_off_in_the_environment_is_read_like_an_unset_key(hermes, tmp_path, monkeypatch, environ, blocker,
+                                                                         multiplexes):
+    """What the plugin's texts on ``GATEWAY_MULTIPLEX_PROFILES`` say (issue #584 of this repository): the variable
+    wins over the plugin's ``multiplex_profiles: true`` in the configuration Hermes loads, and Hermes' boot
+    (``hermes_cli/gateway_multiplex_mode.py:resolve_multiplex_mode``) reads its ``false`` like an unset key: it does
+    not turn multiplexing off by itself, it hands the decision back to the boot checks
+    (``implicit_multiplex_blocker``, replaced here by a fixed answer), which the plugin's ``true`` skips."""
+    build_world(hermes, tmp_path, monkeypatch)
+    if environ is not None:
+        monkeypatch.setenv("GATEWAY_MULTIPLEX_PROFILES", environ)
+    from gateway.config import load_gateway_config
+    from hermes_cli import gateway_multiplex_mode
+
+    monkeypatch.setattr(gateway_multiplex_mode, "implicit_multiplex_blocker", lambda: blocker)
+    config = load_gateway_config()
+    assert config.multiplex_profiles is (environ is None)
+    decision = gateway_multiplex_mode.resolve_multiplex_mode(config)
+    assert decision.enabled is multiplexes, decision

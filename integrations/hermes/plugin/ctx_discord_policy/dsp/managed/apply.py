@@ -135,7 +135,10 @@ def env_problems(env: dict[str, str], caps: Any) -> tuple[list[str], list[str]]:
         problems.append(f"{BACKFILL_ENV} is on in the environment: members' turns would get the channel's recent "
                         "messages, also ones they cannot read")
     if str(env.get("GATEWAY_MULTIPLEX_PROFILES", "")).strip().lower() in _FALSE:
-        problems.append("GATEWAY_MULTIPLEX_PROFILES turns multiplexing off: Hermes would ignore every route")
+        problems.append("GATEWAY_MULTIPLEX_PROFILES is set to off in the environment and wins over the "
+                        "multiplex_profiles: true the plugin writes: Hermes reads it like an unset key, so its boot "
+                        "checks decide again whether the gateway multiplexes, and one that applies starts it "
+                        "standalone, without the routes (remove the variable)")
     if "*" in str(env.get("DISCORD_ALLOWED_USERS", "")) or _truthy(env.get("DISCORD_ALLOW_ALL_USERS")) \
             or _truthy(env.get("GATEWAY_ALLOW_ALL_USERS")):
         notes.append("Hermes admits everyone on Discord (allow-all or '*'): all of them run in the member "

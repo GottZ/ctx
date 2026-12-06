@@ -7,7 +7,7 @@ import { afterEach, test } from 'node:test'
 
 import {
   ALICE, BOT, GUILD, GUILD2, GUILD3, OPAL, ROLE_MEMBERS, ch, configuration, directory, directoryChannels, directoryRoles,
-  fakeRpc, guildDetail, meta, noDirectory, overview, overviewGuild, policy, previewBody, routes, settingsBody, unboundGuild
+  fakeRpc, guildDetail, meta, noDirectory, overview, overviewGuild, policy, routes, settingsBody, unboundGuild
 } from './fixtures.mjs'
 import {
   $, $$, assert, button, byText, cleanup, click, consoleErrors, document, focus, httpError, keydown, memoryStorage, mount,
@@ -335,25 +335,16 @@ test('the page sends the gateway only its four read methods', async () => {
 
 // ── guidance preview and the operators page ───────────────────────────────────────────────────────────
 
-test('the preview marks an approximate capability lane and offers no worklog mode', async () => {
-  const r = routes({ 'POST /v1/preview': (req) => previewBody(req.body.draft || '', { capability_source: 'approximate' }) })
-  const { container, timers } = await mount('Servers', { routes: r, storage: picked() })
-  await click(button(container, 'Edit guidance'))
-  await timers.advance(400)
-  const headings = $$(container, '#dsp-guidance-preview h5').map(text)
-  assert.deepEqual(headings, ['1. Operator frame', '2. Capability lane (approximate)', '3. Conversation lane', '4. Server guidance'])
-  assert.match(text(container), /ⓘ Approximate: the gateway was not asked/)
-  assert.equal(button(container, 'public · worklog'), null)
-  assert.deepEqual($$($(container, '#dsp-guidance-preview [data-kit="segmented"]'), 'button').map(text),
-    ['public · ambient', 'public · direct', 'operator · direct'])
-})
-
-test('a runtime capability lane is not marked approximate', async () => {
+test('the preview shows the capability lane a turn gets and offers no worklog mode', async () => {
   const { container, timers } = await mount('Servers', { routes: routes(), storage: picked() })
   await click(button(container, 'Edit guidance'))
   await timers.advance(400)
-  assert.ok($$(container, '#dsp-guidance-preview h5').map(text).includes('2. Capability lane'))
+  const headings = $$(container, '#dsp-guidance-preview h5').map(text)
+  assert.deepEqual(headings, ['1. Operator frame', '2. Capability lane', '3. Conversation lane', '4. Server guidance'])
   assert.doesNotMatch(text(container), /Approximate/)
+  assert.equal(button(container, 'public · worklog'), null)
+  assert.deepEqual($$($(container, '#dsp-guidance-preview [data-kit="segmented"]'), 'button').map(text),
+    ['public · ambient', 'public · direct', 'operator · direct'])
 })
 
 test('the placeholder buttons and template list no longer offer worklog texts', async () => {
