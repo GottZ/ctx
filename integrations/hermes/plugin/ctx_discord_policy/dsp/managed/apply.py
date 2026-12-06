@@ -489,7 +489,8 @@ def apply(desired: Desired, *, root: Optional[Path] = None, dry_run: bool = Fals
         report.admitted = sorted(admitted)
         _name_allowlisted(report, desired, outside, admitted, unrouted)
         _name_orphans(report, hold, outside)
-        report.restart_needed = any(c.key in RESTART_KEYS for c in report.changes)
+        report.restart_needed = any(c.key in RESTART_KEYS for c in report.changes
+                                    if c.key != "profile_routes" or _routing_changed(current_routes, default))
         if dry_run:
             return report
 
@@ -603,8 +604,9 @@ def _hold(desired: Desired, default_doc: Any, outside: dict[str, str], led: dict
       ``DISCORD_ALLOWED_ROLES``) holds any entry the ledger does not own. Their routes get no ledger record, so
       they stay held until no such entry is left;
     * with no such server, the plugin's catch-all route standing in the file without a record in the ledger while
-      the allowlist holds any entry the ledger does not own: a server whose members the catch-all route takes has
-      no route of its own (``desired.routes``), so that route is the only trace of it. The plugin's base is held
+      the allowlist holds any entry the ledger does not own: a server on the general member profile whose members
+      are not let in has no route of its own (``desired.routes``; one let in has its members' route, the trace the
+      bullet above follows), so that route is the only trace of it. The plugin's base is held
       (``Desired.base_held``), unrecorded, until no such entry is left.
 
     A server it cannot route (no member profile and no general member profile, from the store or the catch-all
@@ -631,11 +633,11 @@ def _hold(desired: Desired, default_doc: Any, outside: dict[str, str], led: dict
     members = {s.member_profile for s in list(desired.servers) + promoted} | {general}
     promoted = [replace(s, owner_profile="default") if s.owner_profile in members else s for s in promoted]
     routable = bool(general) and general not in owners
-    kept = replace(desired, general_profile=general, servers=desired.servers + tuple(promoted),
-                   base_held=base and routable)
     lone_ids = {s.guild_id for s in lone}
+    kept = replace(desired, general_profile=general, servers=desired.servers + tuple(promoted),
+                   base_held=base and routable, held=frozenset(s.guild_id for s in promoted))
     without = replace(kept, servers=desired.servers + tuple(s for s in promoted if s.guild_id not in lone_ids),
-                      base_held=False)
+                      base_held=False, held=frozenset(s.guild_id for s in promoted if s.guild_id not in lone_ids))
     unrecorded = ({str(e.get("name")) for e in orphaned} & {e["name"] for e in routes(kept)}) \
         - {e["name"] for e in routes(without)}
     return _Hold(kept, unrouted=[s for s in unrouted if s.guild_id not in lone_ids],
@@ -758,6 +760,21 @@ def _save_pruned(data_dir: Path, ledger: dict) -> None:
     saved = ledger_mod.clone(ledger)
     ledger_mod.prune(saved)
     ledger_mod.save(data_dir, saved)
+
+
+def _routing_changed(current_routes: dict, default: FileWish) -> bool:
+    """Whether the plugin's routes this run writes route anyone differently from those in the file: a members' route
+    of a server on the general member profile only traces its member role (``desired.routes``) and routes as the
+    catch-all route does, so adding or removing one needs no gateway restart."""
+    def routing(entries: dict) -> dict:
+        general = (entries.get(route_name("catch-all")) or {}).get("profile")
+
+        def traces(name: Any, entry: dict) -> bool:
+            parts = scheme_parts(name) or ()
+            return parts[:1] == ("server",) and parts[2:] == ("members",) and entry.get("profile") == general
+        return {name: entry for name, entry in entries.items() if not traces(name, entry)}
+
+    return routing(current_routes) != routing({e["name"]: e for e in default.routes or []})
 
 
 def _entry_of(wish: FileWish, name: str) -> dict:

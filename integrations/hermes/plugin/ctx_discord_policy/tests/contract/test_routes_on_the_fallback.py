@@ -2,7 +2,8 @@
 (``desired.routes``), resolved by Hermes' own route parser and matcher (``gateway.profile_routing``): an operator
 runs in ``default`` also in a server whose members have a route of their own (Hermes weighs a ``user_id`` above a
 ``guild_id``), a server's operators run in its operators' profile where that differs, and the members of a server on
-the general member profile reach it through the catch-all route."""
+the general member profile reach it through the catch-all route, or, once they are let in, through the server's own
+members' route to the same profile (the trace of its member role)."""
 
 from __future__ import annotations
 
@@ -31,9 +32,12 @@ def test_hermes_routes_the_plugins_table_as_it_did_with_a_route_per_server(herme
     names = {entry["name"] for entry in table}
     assert not any(name.startswith(f"ctx_discord_policy:server:{ON_FALLBACK}:") for name in names), names
     assert len(table) == 1 + 1 + 1 + 1                     # catch-all, operator, one members', one operators' route
-    for guild, member_profile, operator_profile in ((ON_FALLBACK, "members", "default"),
-                                                    (OWN_MEMBERS, "members2", "default"),
-                                                    (OWN_OPERATORS, "members", "owner")):
-        assert _resolve(table, guild, MEMBER) == member_profile, guild
-        assert _resolve(table, guild, OP) == operator_profile, guild
-    assert _resolve(table, None, MEMBER) == "members" and _resolve(table, None, OP) == "default"   # direct messages
+    let_in = routes(desired, let_in={ON_FALLBACK, OWN_MEMBERS, OWN_OPERATORS})
+    assert len(let_in) == len(table) + 2                    # a members' route each for the two on the fallback
+    for current in (table, let_in):
+        for guild, member_profile, operator_profile in ((ON_FALLBACK, "members", "default"),
+                                                        (OWN_MEMBERS, "members2", "default"),
+                                                        (OWN_OPERATORS, "members", "owner")):
+            assert _resolve(current, guild, MEMBER) == member_profile, guild
+            assert _resolve(current, guild, OP) == operator_profile, guild
+        assert _resolve(current, None, MEMBER) == "members" and _resolve(current, None, OP) == "default"   # DMs

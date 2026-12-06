@@ -87,6 +87,21 @@ def test_members_are_admitted_only_after_a_restart(world):
     assert cfg["discord"]["free_response_channels"] == [CHAN]
 
 
+def test_letting_members_in_writes_the_servers_members_route_and_asks_for_no_restart(world):
+    """A server on the general member profile is let in through the catch-all route; the same write adds its own
+    members' route to that profile, the trace of its member role (``desired.routes``). It routes as the catch-all
+    route does, so it asks for no restart; taking the members out takes it out again, also without one."""
+    name = f"ctx_discord_policy:server:{GUILD}:members"
+    run(world, desired(server()))
+    assert name not in {r["name"] for r in world.read("default")["profile_routes"]}
+    world.restart()
+    report = run(world, desired(server()))
+    assert report.admitted == [GUILD] and not report.restart_needed, report.changes
+    assert {r["name"]: r["profile"] for r in world.read("default")["profile_routes"]}.get(name) == "members"
+    paused = run(world, desired(server(state="paused")))
+    assert name not in {r["name"] for r in world.read("default")["profile_routes"]} and not paused.restart_needed
+
+
 def test_no_gateway_running_is_not_in_force(world):
     run(world, desired(server()))
     world.pid = None

@@ -146,7 +146,7 @@ def test_with_the_ledger_lost_a_member_role_in_the_allowlist_keeps_the_routes_he
     assert any(ROLE in p and "by hand" in p for p in report.problems), report.problems
     cfg = hermes_api.effective_gateway_config(root)
     names = [r.name for r in cfg.profile_routes]
-    assert "ctx_discord_policy:catch-all" in names                     # it takes the role's holders to "members"
+    assert "ctx_discord_policy:catch-all" in names and f"ctx_discord_policy:server:{GUILD}:members" in names
     assert cfg.multiplex_profiles is True
     discord = next(pc for key, pc in cfg.platforms.items() if str(getattr(key, "value", key)) == "discord")
     assert ROLE in read_list((getattr(discord, "extra", None) or {}).get("allowed_roles"))[0]
@@ -175,8 +175,9 @@ def test_with_the_store_and_the_ledger_lost_the_routes_hermes_loads_stay_while_t
         assert any("managed.json" in p and "by hand" in p for p in report.problems), report.problems
     cfg = hermes_api.effective_gateway_config(root)
     routes = {r.name: r.profile for r in cfg.profile_routes}
-    assert routes.get("ctx_discord_policy:catch-all") == "members"         # takes the server's members
-    assert routes.get(f"ctx_discord_policy:operator:{OP}") == "default"
+    assert routes.get("ctx_discord_policy:catch-all") == "members"
+    assert routes.get(f"ctx_discord_policy:server:{GUILD}:members") == "members"     # the trace of the member role
+    assert routes.get(f"ctx_discord_policy:operator:{OP}") == "default"            # operators in default: no own route
     assert cfg.multiplex_profiles is True
     discord = next(pc for key, pc in cfg.platforms.items() if str(getattr(key, "value", key)) == "discord")
     assert ROLE in read_list((getattr(discord, "extra", None) or {}).get("allowed_roles"))[0]

@@ -247,8 +247,9 @@ def test_hermes_reads_the_configuration_as_written(world):
     assert routes["ctx_discord_policy:catch-all"].profile == "members"
     assert routes["ctx_discord_policy:catch-all"].specificity == 0
     assert routes[f"ctx_discord_policy:operator:{OP}"].specificity == 16
-    # the server's member profile is the general one and its operators run in default: no route of its own
-    assert not [name for name in routes if name.startswith(f"ctx_discord_policy:server:{GUILD}:")], list(routes)
+    assert routes[f"ctx_discord_policy:server:{GUILD}:members"].specificity == 2    # let in: the role's trace
+    # its operators run in default: no operator route of the server's own
+    assert not [name for name in routes if name.startswith(f"ctx_discord_policy:server:{GUILD}:operator:")]
     extra = world.config.platforms[world.Platform.DISCORD].extra
     assert str(extra["history_backfill"]).lower() == "false"
     assert world.adapter._allowed_role_ids == {int(GUILD)}
@@ -504,7 +505,7 @@ def test_each_layout_reads_back_through_hermes_loader(hermes, tmp_path, monkeypa
     assert str(extra.get("history_backfill")).lower() == "false"
     assert config.multiplex_profiles is True
     assert {r.name for r in config.profile_routes} >= {"ctx_discord_policy:catch-all",
-                                                       f"ctx_discord_policy:operator:{OP}"}
+                                                       f"ctx_discord_policy:server:{GUILD}:members"}
 
 
 def test_red_multiplexing_turned_off_in_the_environment_ignores_every_route(hermes, tmp_path, monkeypatch):

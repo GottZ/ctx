@@ -514,7 +514,7 @@ def test_with_the_ledger_lost_the_routes_stay_while_a_member_role_the_store_know
         report = manage.uninstall(BOT, by=OP, root=world.root)
     assert guild(world)["state"] == "unbound" and ROLE in roles(world)
     own = _own_routes(world)
-    assert "ctx_discord_policy:catch-all" in own, own              # it takes the role's holders to the member profile
+    assert "ctx_discord_policy:catch-all" in own and f"ctx_discord_policy:server:{GUILD}:members" in own, own
     assert world.read("default")["multiplex_profiles"] is True
     assert any(ROLE in p and "by hand" in p for p in report.problems), report.problems
     assert report.allowlisted == {GUILD: [ROLE]}
@@ -572,7 +572,7 @@ def test_with_the_store_and_the_ledger_lost_the_routes_stay_while_the_allowlist_
             report = manage.reconcile(BOT, root=world.root)
         assert ROLE in (roles(world) if where == "file" else [world.env["DISCORD_ALLOWED_ROLES"]])
         own = _own_routes(world)
-        assert "ctx_discord_policy:catch-all" in own and f"ctx_discord_policy:operator:{OP}" in own, own
+        assert "ctx_discord_policy:catch-all" in own and f"ctx_discord_policy:server:{GUILD}:members" in own, own
         assert world.read("default")["multiplex_profiles"] is True
         assert any("managed.json" in p and "by hand" in p for p in report.problems), report.problems
         world.restart()
@@ -621,6 +621,32 @@ def test_a_forgotten_servers_member_role_keeps_its_holders_out_of_the_default_pr
     assert "ctx_discord_policy:catch-all" in own and world.read("default").get("multiplex_profiles") is True, own
     assert hooks.managing(world.root)
     assert any("by hand" in p for p in report.problems), report.problems
+
+
+def test_with_the_data_lost_and_no_server_let_in_the_catch_all_route_stays_while_the_allowlist_holds_a_foreign_entry(
+        world):
+    """No server's members are let in yet (none has a route of its own), and the plugin's data directory is lost:
+    the catch-all route is the only trace of the plugin's routing. While Hermes' allowlist holds an entry the plugin
+    did not write (here "999"), it stays, with multiplexing and the operator routes, run after run, as that entry
+    may be a member role whose holders the catch-all route takes to the member profile; once none is left, it goes."""
+    import shutil
+
+    from dsp.policy import hooks
+
+    activate(world)                                                  # pending: no member role written
+    shutil.rmtree(hermes_api.plugin_data_dir(world.root))
+    for _ in range(2):
+        report = manage.reconcile(BOT, root=world.root)
+        own = _own_routes(world)
+        assert own == ["ctx_discord_policy:catch-all", f"ctx_discord_policy:operator:{OP}"], own
+        assert world.read("default")["multiplex_profiles"] is True and hooks.managing(world.root)
+        assert any("the catch-all route stays" in p and "by hand" in p for p in report.problems), report.problems
+        world.restart()
+    cfg = world.read("default")
+    cfg["discord"]["allowed_roles"] = []
+    world.write("default", cfg)
+    manage.reconcile(BOT, root=world.root)
+    assert _own_routes(world) == []
 
 
 def test_a_damaged_ledger_is_to_be_restored_not_removed(world):
