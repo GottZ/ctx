@@ -611,10 +611,7 @@ class CtxMemoryProvider(MemoryProvider):
                 raise CtxApiError(str(info.get("error") or "whoami failed"))
             self._home_scope = str(info.get("home_scope") or "")
             self._whoami_label = str(info.get("label") or "")
-            self._rate_limit_write = _write_limit(info)
-            self._rate_limit_seen_at = time.monotonic()
-            # Every writer of the key plans below it from now on, not once this binding checkpoints.
-            _cp.entry_state(self._entry_key()).report_write_limit(self._rate_limit_write, self._rate_limit_seen_at)
+            self._rate_limit_write, self._rate_limit_seen_at = self._report_write_limit(info)
             logger.info(
                 "CTX memory provider connected (scope=%s, label=%s, profile=%s)",
                 self._home_scope or "?",
@@ -1271,14 +1268,24 @@ class CtxMemoryProvider(MemoryProvider):
             return True
 
     def _note_write_limit(self, group: _GroupBinding, raw: Mapping[str, Any]) -> None:
-        """The write limit the write client's proof read, and when ctx gave that answer (a remembered
-        answer keeps its own time), on the group (under the binding lock, ``group`` current), and reported
-        to the key's server entry at once: every writer of the key plans below it from then on, not once
-        this binding checkpoints (the entry takes no answer older than the one it holds)."""
+        """The write limit the write client's proof read, and when ctx gave that answer, on the group
+        (under the binding lock, ``group`` current), reported to the key's entry
+        (:meth:`_report_write_limit`)."""
+        limit, seen_at = self._report_write_limit(raw)
+        group.rate_limit_write = self._rate_limit_write = limit
+        group.rate_limit_seen_at = self._rate_limit_seen_at = seen_at
+
+    def _report_write_limit(self, raw: Mapping[str, Any]) -> tuple[int | None, float]:
+        """The write limit a ``whoami`` answer of the bound key names, and when ctx gave the answer (a
+        remembered answer keeps its own time), reported to the key's server entry at once: every writer
+        of the key plans below it from then on, not once this binding checkpoints (the entry takes no
+        answer older than the one it holds). The answers a binding takes its limit from report it: the
+        profile connection's ``whoami`` on connect (for the binding it builds) and a group's write client
+        proof (:meth:`_note_write_limit`, under the binding lock with the binding current)."""
         seen_at = _narrowing.answered_at(raw)
-        group.rate_limit_write = self._rate_limit_write = _write_limit(raw)
-        group.rate_limit_seen_at = self._rate_limit_seen_at = time.monotonic() if seen_at is None else seen_at
-        _cp.entry_state(self._entry_key()).report_write_limit(group.rate_limit_write, group.rate_limit_seen_at)
+        limit, at = _write_limit(raw), time.monotonic() if seen_at is None else seen_at
+        _cp.entry_state(self._entry_key()).report_write_limit(limit, at)
+        return limit, at
 
     @staticmethod
     def _client_expect(kind: str, client: Any, group: _GroupBinding) -> Any:
