@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/GottZ/ctx/internal/auth"
 	"github.com/GottZ/ctx/internal/pgxdb"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -91,7 +92,14 @@ func validateWriteScopes(homeScope string, allowedScopes, writeScopes []string) 
 // RETURNING now carry tenant_role — additive vs v4.0.1 (whose create path
 // omitted the column and returned TenantRole==""); the column has existed since
 // 059, so this is SQL-only, NO migration.
-func insertApiKeyTx(ctx context.Context, q pgxdb.Rower, label, homeScope string, allowedScopes, writeScopes []string, tenantID, role string) (ApiKey, string, error) {
+//
+// scopeNarrowing is the key's scope_narrowing (auth.ScopeNarrowingOptional or
+// auth.ScopeNarrowingRequired, Achse 02). The S1 contract fixes the parameter
+// so the keyset mint (C-3) can be built against it; the column arrives with
+// migration 198 (C-2), and until then the value is not stored — every caller
+// passes auth.ScopeNarrowingOptional, which is what the column's default will
+// be.
+func insertApiKeyTx(ctx context.Context, q pgxdb.Rower, label, homeScope string, allowedScopes, writeScopes []string, tenantID, role, scopeNarrowing string) (ApiKey, string, error) {
 	if label == "" {
 		return ApiKey{}, "", fmt.Errorf("api_keys: label is required")
 	}
@@ -190,7 +198,7 @@ func insertApiKeyTx(ctx context.Context, q pgxdb.Rower, label, homeScope string,
 // it mints are exactly as before. Owner / quota-gated mints are separate paths
 // that pass their own role through the shared primitive.
 func CreateApiKey(ctx context.Context, pool *pgxpool.Pool, label, homeScope string, allowedScopes []string, tenantID string) (*ApiKey, string, error) {
-	key, plaintext, err := insertApiKeyTx(ctx, pool, label, homeScope, allowedScopes, nil, tenantID, "member")
+	key, plaintext, err := insertApiKeyTx(ctx, pool, label, homeScope, allowedScopes, nil, tenantID, "member", auth.ScopeNarrowingOptional)
 	if err != nil {
 		return nil, "", err
 	}
@@ -267,7 +275,7 @@ func MintKeyWithQuota(ctx context.Context, pool *pgxpool.Pool, label, homeScope 
 			}
 
 			var err error
-			key, plaintext, err = insertApiKeyTx(ctx, tx, label, homeScope, allowedScopes, writeScopes, tenantID, role)
+			key, plaintext, err = insertApiKeyTx(ctx, tx, label, homeScope, allowedScopes, writeScopes, tenantID, role, auth.ScopeNarrowingOptional)
 			return err
 		}); err != nil {
 		return ApiKey{}, "", err
@@ -301,7 +309,7 @@ func MintOwnerKey(ctx context.Context, q pgxdb.Rower, label, homeScope string, a
 	// Owner keys mint with empty write_scopes (nil): an owner's home_scope IS the
 	// tenant's first scope and covers the bootstrap corpus; explicit write_scopes
 	// are a later, per-key concern via api-key-update.
-	return insertApiKeyTx(ctx, q, label, homeScope, allowedScopes, nil, tenantID, "owner")
+	return insertApiKeyTx(ctx, q, label, homeScope, allowedScopes, nil, tenantID, "owner", auth.ScopeNarrowingOptional)
 }
 
 // ListApiKeys returns API key rows ordered by created_at desc, scoped to one

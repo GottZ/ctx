@@ -4,6 +4,8 @@ import (
 	"context"
 	"strings"
 	"testing"
+
+	"github.com/GottZ/ctx/internal/auth"
 )
 
 // insertApiKeyTx is the shared INSERT primitive behind CreateApiKey (and the
@@ -36,7 +38,7 @@ func TestInsertApiKeyTx_ValidationOwnedByPrimitive(t *testing.T) {
 			{"reserved allowed_scope", "lbl", "tenant-a", []string{"shared", "_x"}, "reserved"},
 		}
 		for _, c := range cases {
-			_, _, err := insertApiKeyTx(ctx, nil, c.label, c.homeScope, c.allowed, nil, "", role)
+			_, _, err := insertApiKeyTx(ctx, nil, c.label, c.homeScope, c.allowed, nil, "", role, auth.ScopeNarrowingOptional)
 			if err == nil {
 				t.Errorf("role=%s %s: expected error, got nil", role, c.name)
 				continue
