@@ -1186,7 +1186,7 @@ def _stopped_by_a_lost_answer(world, monkeypatch, host, name: str) -> tuple[Path
     assert rc == 1 and "no clear answer from ctx" in out, out
     assert dropped and dropped[0][0] == 200, f"ctx committed the set: {dropped}"
     note = _pending(home).get(label) or {}
-    assert set(note) == {"sent"}, f"a run whose answer was lost notes only the time: {note}"
+    assert set(note) == {"sent", "group"}, f"a run whose answer was lost notes only the time and group: {note}"
     [orphan] = _label_keys(world, label)
     return home, label, orphan
 
@@ -1219,7 +1219,7 @@ def test_a_run_that_lost_its_answer_is_repeated_by_its_note_and_ctxs_created_at(
     assert nar.evaluate(narrowed, plain, expect).ok
 
 
-def test_a_note_older_than_the_slack_explains_no_key_and_replace_rotates_it(world, provisioning, monkeypatch):
+def test_a_note_older_than_the_slack_explains_no_key_and_it_is_replaced_by_hand(world, provisioning, monkeypatch):
     home, label, orphan = _stopped_by_a_lost_answer(world, monkeypatch, provisioning, "stale")
     pending = _pending(home)
     sent = cli._instant(pending[label]["sent"])
@@ -1232,8 +1232,11 @@ def test_a_note_older_than_the_slack_explains_no_key_and_replace_rotates_it(worl
         sets = [row for row in fwd.seen if row[2] in ("keyset-provision", "api-key-update")]
     assert rc == 1 and "no run of this profile left it" in out and sets == [], (out, sets)
     _provision_via(provisioning, monkeypatch, URL)
-    rc, out = _provision(home, SERVER_A, "stale", "stale", "--replace")
-    assert rc == 0 and "an earlier key of this label is inactive now" in out, out
+    rc, out = _provision(home, SERVER_A, "stale", "stale", "--replace")  # nothing here ties the key to the group
+    assert rc == 1 and "no record" in out and "api-key-update" in out and len(_label_keys(world, label)) == 1, out
+    must(manage(world["owner"], {"action": "api-key-update", "data": {"id": orphan["id"], "active": False}}), "by hand")
+    rc, out = _provision(home, SERVER_A, "stale", "stale")
+    assert rc == 0, out
     [active] = _label_keys(world, label)
     assert active["id"] != orphan["id"]
     new_key = _env_value(home, "CTX_KEY_111_STALE")

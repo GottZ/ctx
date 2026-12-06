@@ -451,32 +451,34 @@ def _new_keys(fake):
     return [k for k in fake.keys.values() if k.label.startswith("hermes:")]
 
 
-def test_provision_writes_one_env_line_0600_and_keeps_every_other_line(admin, capsys):
+def test_provision_writes_one_env_line_and_keeps_every_other_line(admin, capsys):
+    """Through Hermes' own .env writer: the line that sets the variable is replaced in place (a variable
+    set twice is test_access_seam_provision_env's), every other line and the file's mode stay."""
     fake, home = admin
-    before = "FOO=bar\n# a comment\nCTX_KEY_111_MEMBERS=old-value\nexport OTHER='x y'\nCTX_KEY_111_MEMBERS=older\n"
+    before = "FOO=bar\n# a comment\nCTX_KEY_111_MEMBERS=\nexport OTHER='x y'\n"
     (home / ".env").write_text(before, encoding="utf-8")
-    os.chmod(home / ".env", 0o644)
-    assert _provision(home, "--replace") == 0
+    os.chmod(home / ".env", 0o640)
+    assert _provision(home) == 0
     (key,) = [k for k in _new_keys(fake) if k.active]
     after = (home / ".env").read_text(encoding="utf-8")
     assert after == f"FOO=bar\n# a comment\nCTX_KEY_111_MEMBERS={key.secret}\nexport OTHER='x y'\n"
-    assert stat.S_IMODE((home / ".env").stat().st_mode) == 0o600
+    assert stat.S_IMODE((home / ".env").stat().st_mode) == 0o640
     out = capsys.readouterr().out
     assert key.secret not in out and ADMIN_KEY not in out
 
 
 def test_provision_after_an_abort_between_ctx_and_the_env_is_repeatable(admin, monkeypatch, capsys):
     fake, home = admin
-    real = cli._atomic_write
+    real = cli._write_env_line
 
-    def broken(path, data):
+    def broken(home, name, value):
         raise OSError("disk full")
 
-    monkeypatch.setattr(cli, "_atomic_write", broken)
+    monkeypatch.setattr(cli, "_write_env_line", broken)
     assert _provision(home) == 1
     assert not (home / ".env").exists()
     assert "again" in capsys.readouterr().out
-    monkeypatch.setattr(cli, "_atomic_write", real)
+    monkeypatch.setattr(cli, "_write_env_line", real)
     assert _provision(home) == 0
     active = [k for k in _new_keys(fake) if k.active]
     assert len(active) == 1 and len(_new_keys(fake)) == 2

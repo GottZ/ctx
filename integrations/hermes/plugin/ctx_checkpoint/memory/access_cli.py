@@ -11,7 +11,7 @@ the profile's ``.env`` — check, requests and line under the profile's provisio
 Every command works on the home it is given (the CLI's: the profile ``hermes -p <profile>`` runs in).
 The plugin never reads the core's ``gateway.access_groups`` (design 02 A02-L9): ``check`` takes the
 group's fields as ``--field name=value``, as ``/policy field`` takes them. No key value is printed,
-logged or written anywhere but the one ``.env`` line ``provision`` adds (mode 0600).
+logged or written anywhere but the one ``.env`` line ``provision`` adds (through Hermes' ``.env`` writer).
 
 Naming (design 02 §3.4): a ctx scope name is 1 to 24 characters of lowercase letters, digits and
 inner hyphens (ctx ``scopeNamePattern``). Group names may hold ``_``, ``-`` and 32 characters: ``_``
@@ -33,7 +33,7 @@ import io
 import json
 import os
 import re
-import tempfile
+import stat
 import time
 import urllib.error
 import urllib.request
@@ -78,17 +78,25 @@ REQUEST_TIMEOUT_S = 30.0
 _BASE_URL_ENV = re.compile(r"^(?:CTX_BASE_URL|CTX_BASE_URL_[A-Z0-9_]+)$")
 # One provision at a time per profile home (in ctx_state/): its key check, the requests that change ctx,
 # its .env line and its record run under this lock, which fails closed — a run that cannot have it
-# within PROVISION_LOCK_WAIT_S sends nothing. Hermes' own .env writers take no lock. It binds the runs of
-# one machine; runs on two machines share none.
+# within PROVISION_LOCK_WAIT_S sends nothing. The .env line itself is written through Hermes' own .env
+# writer, under Hermes' .env lock. It binds the runs of one machine; runs on two machines share none.
 PROVISION_LOCK_FILE = "access-provision.lock"
 PROVISION_LOCK_WAIT_S = 5.0
 PROVISION_LOCK_POLL_S = 0.05
 # The labels this profile home sent a keyset-provision for and wrote no .env line for yet (in ctx_state/,
-# a JSON object label -> {"sent": time, "id": the key's id once ctx answered}; no .json name, so the
-# state pruning keeps it). Only the key such a note explains is retired without --replace: the noted id,
-# or without one a key ctx made within STOPPED_RUN_SLACK_S of the noted time; every other key of the
-# label is another machine's.
+# a JSON object label -> {"sent": time, "group": the group's name, "id": the key's id once ctx answered};
+# no .json name, so the state pruning keeps it). Only the key such a note of the same group explains is
+# retired without --replace: the noted id, or without one a key ctx made within STOPPED_RUN_SLACK_S of the
+# noted time; every other key of the label is another machine's.
 PENDING_FILE = "access-provision.pending"
+# The keys this profile home made (in ctx_state/, a JSON object key id -> {"label", "platform", "server",
+# "group", "variable", "digest"}, the digest of the key as narrowing.key_digest gives it, never the key; no
+# .json name, so the state pruning keeps it), written when ctx answers the set. What ctx stores of a key
+# cannot tell its group: the label names server and profile, the home scope the group's name with "_" as
+# "-". --replace rotates only keys recorded here for the same platform, server and group (or explained by
+# that group's own stopped run); a run that wrote its .env line keeps only its key's record of the label.
+KEYS_FILE = "access-provision.keys"
+_KEY_RECORD = ("label", "platform", "server", "group", "variable", "digest")
 # How far ctx's created_at of a stopped run's key may lie from the time the run noted before it sent:
 # the request's own bound (REQUEST_TIMEOUT_S per step) and the difference of this computer's clock and
 # ctx's. A key outside it is not taken for the stopped run's; a clock further off makes the repeat ask
@@ -310,9 +318,9 @@ def _ids(text: str, option: str) -> list[str]:
 
 
 def _secret(name: str) -> str:
-    """A variable for ``provision`` (the tenant-admin key, which belongs in the shell's environment, and
-    ``--base-url-env``): the secret scope, then the process environment; never printed. ``check`` reads
-    the group's variables from the profile only (:func:`_profile_secrets`)."""
+    """The tenant-admin key of ``provision``, which belongs in the shell's environment: the secret scope,
+    then the process environment; never printed. ``check`` and ``provision --base-url-env`` read the
+    group's variables from the profile only (:func:`_profile_secrets`), as the binding does."""
     try:
         value = env_secret(name)
     except Exception:
@@ -667,47 +675,35 @@ def _warnings(home: str, platform: str, strict: bool, proof: Mapping[str, Any]) 
 # -- provision -----------------------------------------------------------------------------------
 
 
-def _atomic_write(path: Path, data: str) -> None:
-    """Replace *path* with *data* atomically, mode 0600 (the test seam of an abort)."""
-    target = Path(os.path.realpath(path))
-    fd, tmp = tempfile.mkstemp(prefix=".env-", dir=str(target.parent))
+def _env_writable(name: str) -> None:
+    """``ValueError`` when Hermes' ``.env`` writer refuses *name* (a managed install, a variable the
+    administrator pins): asked before ctx is, since ``save_env_value`` refuses by returning."""
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(data)
-        os.chmod(tmp, 0o600)
-        os.replace(tmp, target)
-    except BaseException:
-        with contextlib.suppress(OSError):
-            os.unlink(tmp)
-        raise
+        from hermes_cli.config import require_env_writable
+    except ImportError as exc:
+        raise ValueError("this Hermes offers no .env writer to plugins (hermes_cli.config)") from exc
+    require_env_writable(name, "set")
 
 
-def _env_with(text: str, name: str, value: str) -> str:
-    """*text* (a ``.env``) with ``name=value``: the first line that sets *name* replaced, later ones
-    dropped, every other line as it was; appended when none sets it."""
-    setter = re.compile(rf"^\s*(?:export\s+)?{re.escape(name)}\s*=")
-    out: list[str] = []
-    done = False
-    for line in text.splitlines(keepends=True):
-        if setter.match(line):
-            if not done:
-                out.append(f"{name}={value}\n")
-                done = True
-            continue
-        out.append(line)
-    if not done:
-        if out and not out[-1].endswith("\n"):
-            out[-1] += "\n"
-        out.append(f"{name}={value}\n")
-    return "".join(out)
+def _write_env_line(home: str, name: str, value: str) -> None:
+    """``name=value`` into the profile's ``.env`` through Hermes' own writer (``hermes_cli.config
+    .save_env_value``, pointed at *home*): it reads the file, replaces the first line that sets *name* (or
+    appends one) and replaces the file under Hermes' ``.env`` lock, so a variable Hermes saves meanwhile is
+    neither lost nor overwrites this line; a new file gets Hermes' mode (0600 outside a container), an
+    existing one keeps its mode. The caller holds the provision lock. Read back through Hermes' tokenizer:
+    raises ``OSError`` when the profile then gives *name* another value (a later line that sets it too),
+    ``OSError``/``ValueError`` when it cannot be written."""
+    _env_writable(name)
+    from hermes_cli.config import save_env_value
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
 
-
-def _write_env_line(env_path: Path, name: str, value: str) -> None:
-    """``name=value`` into the profile's ``.env`` (the caller holds the provision lock): read again just
-    before the write, so a line another writer added while ctx answered stays (the first read only proved
-    the file readable). Raises ``OSError``/``ValueError`` when it cannot be read or written."""
-    current = env_path.read_text(encoding="utf-8") if env_path.exists() else ""
-    _atomic_write(env_path, _env_with(current, name, value))
+    token = set_hermes_home_override(home)  # Hermes' writer, pointed at this home for this call
+    try:
+        save_env_value(name, value)
+    finally:
+        reset_hermes_home_override(token)
+    if _env_values(home).get(name) != value:
+        raise OSError(f"{name} is set by more than one line of the profile's .env, and a later one wins")
 
 
 class _Busy(Exception):
@@ -746,28 +742,55 @@ def _provision_lock(home: str) -> Iterator[None]:
         os.close(fd)  # releases the lock
 
 
-def _stopped_runs(home: str) -> dict[str, dict[str, str]]:
-    """The notes of :data:`PENDING_FILE` by label, ``{"sent": time[, "id": key id]}`` (a missing or
+def _state_records(home: str, name: str, fields: Sequence[str]) -> dict[str, dict[str, str]]:
+    """The entries of the JSON object in ``ctx_state/<name>`` with their string *fields* (a missing or
     unreadable file: none)."""
-    notes: dict[str, dict[str, str]] = {}
-    for label, note in (_status._read_json_file(Path(home) / FACT_STATE_DIR / PENDING_FILE) or {}).items():
-        if isinstance(note, Mapping):
-            kept = {name: note.get(name) for name in ("sent", "id")}
-            notes[str(label)] = {name: value for name, value in kept.items() if isinstance(value, str)}
-    return notes
+    data = _status._read_json_file(Path(home) / FACT_STATE_DIR / name)
+    entries: dict[str, dict[str, str]] = {}
+    for item, entry in (data if isinstance(data, Mapping) else {}).items():
+        if isinstance(entry, Mapping):
+            entries[str(item)] = {field: entry[field] for field in fields if isinstance(entry.get(field), str)}
+    return entries
 
 
-def _record_run(home: str, label: str, *, sent: bool, key_id: str = "") -> None:
-    """Note in :data:`PENDING_FILE` that this home sends a set for *label* (``sent``; with *key_id*: the
-    id ctx answered for it, the time of the note kept) or that the run is over (its ``.env`` line is
-    written, or ctx refused the set). Raises ``OSError`` on a failed write."""
+def _stopped_runs(home: str) -> dict[str, dict[str, str]]:
+    """The notes of :data:`PENDING_FILE` by label, ``{"sent": time, "group": name[, "id": key id]}``."""
+    return _state_records(home, PENDING_FILE, ("sent", "group", "id"))
+
+
+def _record_run(home: str, label: str, *, sent: bool, group: str = "", key_id: str = "") -> None:
+    """Note in :data:`PENDING_FILE` that this home sends a set for *label* of *group* (``sent``; with
+    *key_id*: the id ctx answered for it, the note's time and group kept) or that the run is over (its
+    ``.env`` line is written, or ctx refused the set). Raises ``OSError`` on a failed write."""
     runs = _stopped_runs(home)
     note = runs.pop(label, {})
     if sent and key_id:
-        runs[label] = {"sent": note.get("sent") or _status._now_text(), "id": key_id}
+        runs[label] = {"sent": note.get("sent") or _status._now_text(), "group": note.get("group") or group}
+        runs[label]["id"] = key_id
     elif sent:
-        runs[label] = {"sent": _status._now_text()}
+        runs[label] = {"sent": _status._now_text(), "group": group}
     _status._write_json_file(Path(home) / FACT_STATE_DIR / PENDING_FILE, runs)
+
+
+def _made_keys(home: str) -> dict[str, dict[str, str]]:
+    """The records of :data:`KEYS_FILE` by key id."""
+    return _state_records(home, KEYS_FILE, _KEY_RECORD)
+
+
+def _record_key(home: str, key_id: str, record: Mapping[str, str], *, last: bool) -> None:
+    """Record that this home made *key_id* for *record*'s group; *last* (its ``.env`` line is written):
+    the other records of its label go, since ctx keeps no other active key of a label after a set.
+    Raises ``OSError`` on a failed write."""
+    records = _made_keys(home)
+    if last:
+        records = {item: entry for item, entry in records.items() if entry.get("label") != record.get("label")}
+    records[key_id] = {field: str(record[field]) for field in _KEY_RECORD}
+    _status._write_json_file(Path(home) / FACT_STATE_DIR / KEYS_FILE, records)
+
+
+def _of_group(entry: Mapping[str, str] | None, group: tuple[str, str, str]) -> bool:
+    """Whether a record names the group ``(platform, server id, group name as given)``."""
+    return entry is not None and (entry.get("platform"), entry.get("server"), entry.get("group")) == group
 
 
 def _instant(text: Any) -> datetime | None:
@@ -897,13 +920,28 @@ def _cmd_provision(args: argparse.Namespace, home: str) -> int:
     except (OSError, UnicodeDecodeError) as exc:
         print(f"  ✗ {env_path} cannot be read ({type(exc).__name__}); nothing was sent")
         return 1
+    try:
+        _env_writable(variable)
+    except ValueError as exc:
+        print(f"  ✗ Hermes' .env writer does not set {variable} here ({str(exc)[:200]}); nothing was sent")
+        return 1
     if args.admin_key_env in _env_names(home):
         print(
             f"  ⚠ {args.admin_key_env} is in this profile's .env: a tenant-admin key in a profile that serves "
             "groups is within reach of its tools; keep it in the shell's environment for this command only"
         )
-    if args.base_url_env:
-        url = _secret(args.base_url_env)
+    if args.base_url_env:  # read where the binding and access check read it: never the shell's environment
+        secrets = _profile_secrets(home)
+        if secrets is None:
+            print("  ✗ the profile's .env and secret sources cannot be read; nothing was sent")
+            return 1
+        url = secrets.get(args.base_url_env, "").strip()
+        if not url:
+            print(
+                f"  ✗ {args.base_url_env} is not in the profile's .env or its secret sources, where the gateway "
+                f"and access check read it{_shell_has(args.base_url_env)}; nothing was sent"
+            )
+            return 1
         if not access.valid_base_url(url):
             print(f"  ✗ {args.base_url_env} holds no https URL of a ctx server; nothing was sent")
             return 1
@@ -969,15 +1007,37 @@ def _provision_locked(
     — so a second run in this home sees what the first committed, and the ``.env`` ends with the key ctx
     committed last. Then the fields."""
     try:
-        conflict, stopped_keys = _key_conflict(
+        slug = _tenant_slug(url, admin_key)
+    except ValueError:  # a URL CtxClient does not take (no http(s), no host)
+        print(f"  ✗ {_status.display_url(url) or url!r} is no http(s) URL of a ctx server; nothing was sent")
+        return 1
+    except _client.CtxApiError as exc:
+        cause = _status.redact_error(exc, (admin_key,))
+        print(f"  ✗ ctx did not list the tenant's keys ({cause}); nothing was created")
+        return 1
+    extra = [_full(scope, slug) for scope in extra]
+    fields, problem = _bound_fields(
+        slug, scope_id=scope_id, knowledge=knowledge, own=own, extra=extra, base_url_env=args.base_url_env, key=variable
+    )
+    if problem:  # every scope qualified now: the fields the binding parses, before anything changes at ctx
+        print(
+            f"  ✗ the group's fields would not bind ({problem}): name each --read scope once, neither the group's "
+            f"own nor the knowledge scope, and only scopes of tenant {slug}; nothing was created"
+        )
+        return 1
+    try:
+        conflict, found = _key_conflict(
             url,
             admin_key,
+            slug=slug,
             label=label,
             own=own,
             variable=variable,
             env_value=_env_values(home).get(variable, ""),
             replace=args.replace,
             stopped=_stopped_runs(home).get(label),
+            made=_made_keys(home),
+            group=(platform, scope_id, group),
         )
     except ValueError:  # a URL CtxClient does not take (no http(s), no host)
         print(f"  ✗ {_status.display_url(url) or url!r} is no http(s) URL of a ctx server; nothing was sent")
@@ -989,6 +1049,16 @@ def _provision_locked(
     if conflict:
         print(f"  ✗ {conflict}. Nothing was created")
         return 1
+    # --replace: the keys the check proved this group's, which replace_label deactivates (none found: no
+    # replace_label, so a key made since by anyone is ctx's 409, not deactivated); else the stopped run's
+    replace_label, stopped_keys = (bool(found), []) if args.replace else (False, found)
+    identity = {"label": label, "platform": platform, "server": scope_id, "group": group, "variable": variable}
+    if replace_label:  # a key only the stopped run's note proved (its answer was lost): recorded before the set,
+        recorded = _made_keys(home)  # so a set that fails now does not lose the proof with the note
+        for key_id in found:
+            if key_id not in recorded:
+                with contextlib.suppress(OSError):
+                    _record_key(home, key_id, {**identity, "digest": ""}, last=False)
     for key_id in stopped_keys:  # the key a stopped run of this home made, by id (never the label's others)
         retire = {"action": "api-key-update", "data": {"id": key_id, "active": False}}
         try:
@@ -1003,7 +1073,7 @@ def _provision_locked(
             return 1
         print(f"  key {key_id} of a run that stopped before its .env line: deactivated")
     try:  # before the set is sent (a failed retire above keeps the earlier note): the repeat finds this run
-        _record_run(home, label, sent=True)
+        _record_run(home, label, sent=True, group=group)
     except OSError as exc:
         record = Path(home) / FACT_STATE_DIR / PENDING_FILE
         print(f"  ✗ {record} cannot be written ({type(exc).__name__}); no key set was sent")
@@ -1019,7 +1089,7 @@ def _provision_locked(
                     "allowed_scopes": [knowledge, *extra],
                     "write_scopes": [],
                     "scope_narrowing": "required",
-                    "replace_label": bool(args.replace),  # a first run or a repeat deactivates no key of the label
+                    "replace_label": replace_label,  # a first run or a repeat deactivates no key of the label
                 }
             ],
         },
@@ -1034,13 +1104,14 @@ def _provision_locked(
         if exc.status is not None and 400 <= exc.status < 500:
             with contextlib.suppress(OSError):  # nothing was made: no stopped run to repeat
                 _record_run(home, label, sent=False)
-            taken = exc.labels if isinstance(exc, _LabelsTaken) and not args.replace else []
+            taken = exc.labels if isinstance(exc, _LabelsTaken) and not replace_label else []
             if taken:  # without replace_label: an active key of the tenant carries the label (ctx's lock decided)
                 print(
                     f"  ✗ ctx refused the key set, nothing was created: an active key of the tenant already carries "
-                    f"the label {', '.join(taken)}. For a new key of this same group run it again with --replace (the "
-                    f"earlier key is deactivated); otherwise another group of this server and profile, or another "
-                    f"machine with a profile of this name, holds the label: give this group a profile of its own"
+                    f"the label {', '.join(taken)}, made after this run's check (another group of this server and "
+                    f"profile, or another machine with a profile of this name). Run it again to see that key: a key "
+                    f"this profile recorded for this group is rotated with --replace, any other is named with the way "
+                    f"to replace it by hand (or give this group a profile of its own)"
                 )
             else:
                 print(f"  ✗ ctx refused the key set, nothing was created: {cause}")
@@ -1048,7 +1119,8 @@ def _provision_locked(
             print(
                 f"  ✗ no clear answer from ctx ({cause}): whether the key set was created is unknown (with "
                 "--replace, the earlier key of this label may be inactive now). Run the same command again: it "
-                "deactivates the key this run may have made, so one key stays active and lands in the .env"
+                "deactivates the key this run may have made and no key it cannot tie to this group, so one key "
+                "stays active and lands in the .env"
             )
         return 1
     keys = answer.get("keys")
@@ -1063,33 +1135,45 @@ def _provision_locked(
             "that key, so one key stays active"
         )
         return 1
-    secret, slug, scopes = made
+    secret, _slug, scopes = made
+    record = {**identity, "digest": narrowing.key_digest(secret)}
+    if isinstance(key_id, str) and key_id:  # before the line: a stopped run's key is tied to its group too
+        with contextlib.suppress(OSError):
+            _record_key(home, key_id, record, last=False)
     try:
-        _write_env_line(env_path, variable, secret)
-    except (OSError, ValueError) as exc:
+        _write_env_line(home, variable, secret)
+    except Exception as exc:  # Hermes' writer: OSError, ValueError, or its own (a home it cannot set up)
+        cause = _status.redact_error(exc, (secret, admin_key))
         print(
-            f"  ✗ the key was created at ctx but {env_path} could not be written ({type(exc).__name__}); run the same "
-            "command again: it deactivates that key, so one key stays active"
+            f"  ✗ the key was created at ctx but {env_path} could not be written ({type(exc).__name__}: {cause}); "
+            "run the same command again: it deactivates that key, so one key stays active"
         )
         return 1
     with contextlib.suppress(OSError):  # the run is over; a record that stays only allows its own repeat
         _record_run(home, label, sent=False)
+    if isinstance(key_id, str) and key_id:
+        with contextlib.suppress(OSError):
+            _record_key(home, key_id, record, last=True)
+    if not (isinstance(key_id, str) and key_id in _made_keys(home)):
+        print(
+            f"  ⚠ {FACT_STATE_DIR}/{KEYS_FILE} does not record this key: a later --replace of this group cannot tie "
+            "it to the group and is refused (the way by hand still works)"
+        )
+    with contextlib.suppress(OSError):
+        mode = stat.S_IMODE(env_path.stat().st_mode)
+        if mode & 0o077:
+            print(f"  ⚠ {env_path} is readable beyond its owner (mode {mode:o}; Hermes keeps an existing file's mode)")
     for entry in scopes:
         print(f"  ctx scope {entry.get('scope')} ({'created' if entry.get('created') else 'there already'})")
     print(
         f"  key: {variable} in {env_path} (label {label}, key digest {narrowing.key_digest(secret)})"
-        + ("; an earlier key of this label is inactive now" if args.replace else "")
+        + ("; an earlier key of this label is inactive now" if replace_label else "")
     )
     print(
         f"  sessions bound with an earlier key of this label lose ctx until their agent is rebuilt; "
         f"/policy field {group} server={scope_id} {access.NAMESPACE}.base_rev=<n+1> rebuilds them at once"
     )
     rc = _ungoverned_local(home)
-    fields: dict[str, Any] = {"key": variable, "tenant": slug, "read": [_full(knowledge, slug)]}
-    fields["read"] += [_full(scope, slug) for scope in extra]
-    fields["write"] = _full(own, slug)
-    if args.base_url_env:
-        fields["base_url"] = args.base_url_env
     print(f"  {_REVOKE}")
     _print_fields(platform, scope_id, profile, group, fields, roles, users, emit_yaml=args.emit_yaml)
     return rc
@@ -1108,33 +1192,61 @@ def _env_values(home: str) -> dict[str, str]:
         return {}
 
 
+def _tenant_slug(url: str, admin_key: str) -> str:
+    """The tenant slug ``whoami`` of the tenant-admin key names; ``CtxApiError`` when it names none."""
+    who = _client.CtxClient(url, admin_key, timeout=REQUEST_TIMEOUT_S).whoami()
+    slug = who.get("tenant_slug") if isinstance(who, Mapping) and who.get("success") is not False else None
+    if not isinstance(slug, str) or not access.SLUG_PATTERN.match(slug):
+        raise _client.CtxApiError("whoami of the tenant-admin key names no tenant")
+    return slug
+
+
+def _bound_fields(
+    slug: str, *, scope_id: str, knowledge: str, own: str, extra: Sequence[str], base_url_env: str | None, key: str
+) -> tuple[dict[str, Any], str]:
+    """The group's fields as ``provision`` prints them (every scope ``<slug>:<name>``), and why the binding
+    would refuse them (``access.parse_fields``, strict: a scope named twice, ``write`` within ``read``, a
+    scope of another tenant); ``""`` when they bind."""
+    fields: dict[str, Any] = {"key": key, "tenant": slug, "read": [_full(knowledge, slug), *extra]}
+    fields["write"] = _full(own, slug)
+    if base_url_env:
+        fields["base_url"] = base_url_env
+    parsed = access.parse_fields(fields, scope_id=scope_id, strict=True)
+    return fields, (f"{parsed.field}: {parsed.reason}" if isinstance(parsed, access.FieldError) else "")
+
+
 def _key_conflict(
     url: str,
     admin_key: str,
     *,
+    slug: str,
     label: str,
     own: str,
     variable: str,
     env_value: str,
     replace: bool,
     stopped: Mapping[str, str] | None,
+    made: Mapping[str, Mapping[str, str]],
+    group: tuple[str, str, str],
 ) -> tuple[str, list[str]]:
     """Why this set would replace something it must not, from ctx's own list of the tenant's active keys
-    (``api-key-list`` with the tenant-admin key; ``""``: nothing), and the id of the key a stopped run
-    of this home left (to retire before the set). A key serves one group per server and profile: its
-    label names them, its home is the group's scope. Refused: (1) the label's key homed in another
-    group's scope; (2) the group's scope homing a key of another label (another server, profile or group
-    whose name maps to the same scope); (3) without *replace*, a key of this group in the ``.env``
-    already (rotation is asked for, not done by a repeat); (4) without *replace*, a key of the label at
-    ctx that the ``.env`` does not hold and the note of a stopped run of this home (*stopped*, see
-    :func:`_left_by`) does not explain — another machine's key; (5) such a key that is no member key.
+    (``api-key-list`` with the tenant-admin key; ``""``: nothing), and the ids of the keys the set
+    replaces: with *replace* the label's keys proven this group's (``replace_label`` deactivates them; none,
+    no ``replace_label``), without it the key a stopped run of this home left (to retire before the set).
+    A key serves one group per server and profile: its label names them, its home is the group's scope;
+    which group (*group*: platform, server id, name as given) only this home's records tell (*made*,
+    :data:`KEYS_FILE`). Refused: (1) the label's key homed in another group's scope; (2) the group's scope
+    homing a key of another label (another server, profile or group whose name maps to the same scope);
+    (3) a key of the label recorded here for another group (``a_b`` and ``a-b`` share scope and label);
+    (4) a ``.env`` variable that holds a key recorded for another group (it names the server id, not the
+    platform); with *replace*, (5) a variable holding a key without a record, or a key of the label neither
+    recorded here for this group nor left by this group's stopped run — the way by hand is named; without
+    *replace*, (6) a key in the variable already (rotation is asked for, not done by a repeat), (7) a key
+    of the label that is no member key, (8) a key of the label that the ``.env`` does not hold and the
+    note of this group's stopped run (*stopped*, see :func:`_left_by`) does not explain.
     The key the note explains is the stopped run's: the repeat retires it by id, without
     ``replace_label`` (only *replace* sends it), so it never deactivates another group's key, and ctx
     takes the new set (a deactivated key does not hold the label)."""
-    who = _client.CtxClient(url, admin_key, timeout=REQUEST_TIMEOUT_S).whoami()
-    slug = who.get("tenant_slug") if isinstance(who, Mapping) and who.get("success") is not False else None
-    if not isinstance(slug, str) or not access.SLUG_PATTERN.match(slug):
-        raise _client.CtxApiError("whoami of the tenant-admin key names no tenant")
     listed = _manage_once(url, admin_key, {"action": "api-key-list", "data": {"active_only": True}})
     keys = listed.get("keys")
     if listed.get("success") is not True or not isinstance(keys, list):
@@ -1161,13 +1273,53 @@ def _key_conflict(
                 f"uses that scope (group names that differ only in _ and - share it); give this group another name"
             ), []
     held = [key for key in mine if key.get("label") == label]
+    for key in held:
+        entry = made.get(str(key.get("id") or ""))
+        if entry is not None and not _of_group(entry, group):
+            return (
+                f"the key {key.get('id')} {label} was made in this profile for group {entry.get('group')} of "
+                f"{entry.get('platform')}:{entry.get('server')}, and the name {group[2]} gives the same scope "
+                f"{target} (_ and - give the same scope name): give this group another name"
+            ), []
+    owner = _env_owner(made, variable, env_value)
+    if owner is not None and not _of_group(owner[1], group):
+        return (
+            f"{variable} in the profile's .env holds the key {owner[0]} of group {owner[1].get('group')} of "
+            f"{owner[1].get('platform')}:{owner[1].get('server')} ({owner[1].get('label')}): the variable names the "
+            f"server id and the profile, not the platform or the group, so give this group a profile of its own; "
+            f"if group {owner[1].get('group')} is gone, deactivate that key (ctx manage api-key-update with its id "
+            f"and active=false) and remove {variable} from the profile's .env first"
+        ), []
+    ours = stopped is not None and stopped.get("group") == group[2]  # a stopped run of this very group
     if replace:
-        return "", []
+        if env_value and owner is None:
+            return _by_hand(
+                f"{variable} in the profile's .env holds a key (digest {narrowing.key_digest(env_value)}) that this "
+                f"profile has no record of making for group {group[2]} of {group[0]}:{group[1]} (set by hand, or a "
+                f"key of another group)",
+                variable,
+            ), []
+        for key in held:
+            if not (_of_group(made.get(str(key.get("id") or "")), group) or (ours and _left_by(key, stopped))):
+                return _by_hand(
+                    f"ctx has an active key {label} ({key.get('id')}) that this profile has no record of making for "
+                    f"group {group[2]} of {group[0]}:{group[1]}, and no run of this profile left it (another machine "
+                    f"with a profile of this name, a key made by hand, or a group whose name gives the same scope)",
+                    variable,
+                ), []
+        return "", [str(key.get("id") or "") for key in held]
+    if env_value and owner is None:
+        return _by_hand(
+            f"{variable} in the profile's .env holds a key (digest {narrowing.key_digest(env_value)}) that this "
+            f"profile has no record of making for group {group[2]} of {group[0]}:{group[1]} (set by hand, or a key "
+            f"of another group)",
+            variable,
+        ), []
     if env_value:
         where = f"its key {label} is active at ctx" if held else f"ctx has no active key {label}"
         return (
-            f"{variable} in the profile's .env holds a key for this server and profile already ({where}); "
-            f"--replace makes a new key for this same group and deactivates the earlier one"
+            f"{variable} in the profile's .env holds this group's key already ({where}); --replace makes a new "
+            f"key for this same group and deactivates the earlier one"
         ), []
     for key in held:  # provision makes member keys only; ctx's replace_label spares every other key too
         if key.get("tenant_role") != "member":
@@ -1175,14 +1327,45 @@ def _key_conflict(
                 f"the key {key.get('id')} labelled {label} is a {key.get('tenant_role') or 'non-member'} key, not "
                 f"one provision made; revoke it with api-key-delete"
             ), []
-    foreign = [key for key in held if stopped is None or not _left_by(key, stopped)]
-    if foreign:
+    foreign = [key for key in held if not (ours and _left_by(key, stopped))]
+    if foreign and _of_group(made.get(str(foreign[0].get("id") or "")), group):
         return (
-            f"ctx has an active key {label} of this group ({foreign[0].get('id')}) that the profile's .env does "
-            f"not hold, and no run of this profile left it (another machine with a profile of this name, or a "
-            f"line removed from the .env); --replace makes a new key for this group and deactivates that one"
+            f"ctx has an active key {label} of this group ({foreign[0].get('id')}) that this profile made and its "
+            f".env does not hold (a line removed from the .env); --replace makes a new key for this group and "
+            f"deactivates that one"
+        ), []
+    if foreign:
+        return _by_hand(
+            f"ctx has an active key {label} ({foreign[0].get('id')}) that the profile's .env does not hold, and no "
+            f"run of this profile left it (another machine with a profile of this name, or a key made by hand)",
+            variable,
         ), []
     return "", [str(key.get("id") or "") for key in held]
+
+
+def _env_owner(
+    made: Mapping[str, Mapping[str, str]], variable: str, value: str
+) -> tuple[str, Mapping[str, str]] | None:
+    """The id and record of the key *variable* holds in the ``.env`` (by the key's digest; ``None``: none,
+    or no value): which binding owns the variable."""
+    if not value:
+        return None
+    digest = narrowing.key_digest(value)
+    found = [
+        (key_id, entry)
+        for key_id, entry in made.items()
+        if entry.get("variable") == variable and entry.get("digest") == digest
+    ]
+    return found[0] if found else None
+
+
+def _by_hand(what: str, variable: str) -> str:
+    """*what* with the way to check and replace that key by hand (nothing here ties it to the group)."""
+    return (
+        f"{what}; check it at ctx (ctx manage api-key-list) and, if it is this group's key, deactivate it (ctx "
+        f"manage api-key-update with its id and active=false), remove {variable} from the profile's .env and run "
+        f"provision again without --replace"
+    )
 
 
 def _full_name(scope: str) -> str:

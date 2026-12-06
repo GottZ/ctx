@@ -600,38 +600,57 @@ takes `-p`/`--profile` before the plugin sees it). The plugin never reads the co
   key's label (`hermes:<platform>:<server>:<profile>`), creates the scopes and a member key that
   requires narrowing in one `keyset-provision` call with the tenant-admin key from `<VAR>` (read, sent
   once, never stored or printed; a key that requires narrowing cannot be that admin key), writes the new
-  key as one line `CTX_KEY_<server>_<PROFILE>=…` into the profile's `.env` (mode 0600, every other line
-  kept), sets `memory.ctx_checkpoint.ungoverned: local` (an `off` stays), and prints the `/policy field`
+  key as one line `CTX_KEY_<server>_<PROFILE>=…` into the profile's `.env` through Hermes' own `.env`
+  writer (`save_env_value`: under Hermes' `.env` lock, so a variable Hermes saves meanwhile is neither
+  lost nor overwrites the line; every other line kept; a new file gets mode 0600 outside a container, an
+  existing one keeps its mode and the command warns when others can read it; a variable that a later
+  line sets again is named and the run counts as stopped), sets `memory.ctx_checkpoint.ungoverned: local` (an `off` stays), and prints the `/policy field`
   line for an existing group and the `/policy group` line for a new one; `--emit-yaml` adds the whole
   group entry with its fields for `gateway.access_groups` (one write, so the group never exists without
-  its fields). A `--read` scope must already be a scope of the tenant. It replaces nothing silently:
+  its fields). A `--read` scope must already be a scope of the tenant, named `<name>` or
+  `<tenant>:<name>`; once `whoami` names the tenant, every scope is qualified and the fields the
+  command prints are checked the way the binding parses them, so a scope named twice (in either form),
+  the group's own or the knowledge scope, or a scope of another tenant is refused before anything is
+  created. `--base-url-env` names the variable of another ctx server, read from the profile's `.env`
+  and secret sources only, where the gateway and `access check` read the group's `base_url` (a value
+  only the shell's environment holds sends nothing). It replaces nothing silently:
   before the set is made it asks ctx for the tenant's active keys (`api-key-list`) and refuses, naming
   what is there, a second group for a server and profile whose key another group's scope homes (one key
   per server and profile: give the second group a profile of its own) and a group whose scope is the
   home of another key (another group of the server whose name maps to the same scope); the same group
   again is refused while its key is in the profile's `.env`, and `--replace` rotates it (a new key, the
-  earlier one deactivated); only `--replace` sends `replace_label`, so a first run deactivates no key,
-  and ctx refuses its set while an active key carries the label (409 naming the labels; the command
-  then says to use `--replace` for the same group, or a profile of its own when another group or
-  machine holds the label). A key of the label that the `.env` does not hold is refused as well
+  earlier one deactivated). What ctx stores of a key cannot tell its group (the label names server and
+  profile, the scope name turns `_` into `-`), so the profile records, when ctx answers a set, the
+  platform, server and group name (as given) each key was made for, with the key's digest and never the
+  key (`ctx_state/access-provision.keys`): `--replace` rotates only keys recorded there for this group or
+  left by this group's own stopped run, and a key recorded for another group of the same scope is refused
+  with and without it. A key without such a record (another machine, a key made by hand) is refused with
+  the way to replace it by hand: check it with `ctx manage api-key-list`, deactivate it with `ctx manage
+  api-key-update` and `active=false`, remove the line from the `.env`, and run `provision` again without
+  `--replace`. Only `--replace` sends `replace_label`, and only when its check found this group's key, so
+  a first run deactivates no key, and ctx refuses a set without it while an active key carries the
+  label (409 naming the labels: a key made after the check; run the command again to see whose it is).
+  A key of the label that the `.env` does not hold is refused as well
   (another machine with a profile of this name), unless a run of this profile left it: the profile
   notes in `ctx_state/access-provision.pending` that it sent a set and, once ctx answered, the key's
   id, until the set's `.env` line is written. Nothing is written when ctx refuses (a 4xx answer; a
   reached `max_keys` or `max_scopes` answers 429). Without a clear answer (no answer in time, a 5xx or
   a proxy error) the set may have been created (with `--replace`, the earlier key of the label may
-  already be inactive): run the same command again — it deactivates by id the key the note explains
-  (the noted id, or without one a member key of the label in the group's scope that ctx made within
-  5 minutes of the noted time, by ctx's and this computer's clocks), then asks for a new key, so one
-  key per label stays active and lands in the `.env`; a key it cannot place that way is refused like
-  another machine's. Runs in one profile home take turns under `ctx_state/access-provision.lock`, held
+  already be inactive): run the same command again — without `--replace` it deactivates by id the key
+  the note explains (the noted id, or without one a member key of the label in the group's scope that
+  ctx made within 5 minutes of the noted time, by ctx's and this computer's clocks), then asks for a new
+  key; with `--replace` it rotates only keys recorded for this group or explained by that note. Either
+  way one key per label stays active and lands in the `.env`, and a key it cannot place (one another
+  machine made since, or one replaced by hand) is refused with the way to check it, never deactivated. Runs in one profile home take turns under `ctx_state/access-provision.lock`, held
   from the check to the `.env` line: a second run sees what the first committed, and the `.env` ends
   with the key ctx committed last. A run that cannot have the lock within 5 s, or on a platform or file
   system without file locks, sends nothing. Two machines share no lock, but ctx decides the label under
   its tenant lock: of two first runs at the same moment one gets the key and the other the refusal.
-  Still open across machines: two rotations with `--replace` leave one machine with a deactivated key;
-  and a key of the label the other machine made within those 5 minutes of a run here whose answer was
-  lost is taken for that run's key when the run is repeated here. The `.env` is read again
-  just before the write, so a line another writer added meanwhile stays. Sessions bound with an earlier
+  Two rotations of a label no active key carries send no `replace_label` and are decided the same
+  way. Still open across machines: a key of the label the other machine made within those 5 minutes of
+  a run here whose answer was lost is taken for that run's key when the run is repeated here; and
+  `replace_label` deactivates every active key of the label when ctx commits, so a key made by hand on
+  another machine between a rotation's check and its set is deactivated as well. Sessions bound with an earlier
   key lose ctx until their agent is rebuilt; raising `ctx_checkpoint.base_rev` of the group rebuilds
   them at once. Refused before any request: a server id
   or group name no scope or variable name can hold, a `--profile` other than the profile the command
@@ -649,11 +668,16 @@ takes `-p`/`--profile` before the plugin sees it). The plugin never reads the co
 Scope names (one tenant per operator, the default): `d<server id in base 36>-k` for the server's
 knowledge and `d<server id in base 36>-<group>` for the group, at most 24 characters; `_` in a group
 name becomes `-`, so `a_b` and `a-b` get the same scope name (refused within one command, and across
-runs because `provision` asks ctx which key homes that scope: give one of them another name); a group
+runs because `provision` asks ctx which key homes that scope and the profile records which group it made
+a key for: give one of them another name); a group
 part longer than 9 characters is cut and ends in a 4-character hash. With `--per-community` (a tenant of
 this server alone): `k` and `<group>`. The key's label and variable name the server and the profile, not
 the group: one key per server and profile, so `provision` refuses a second group served by the same
-profile on that server and names the key of the first.
+profile on that server and names the key of the first. The variable names the server id, not the
+platform: `discord:111` and `slack:111` served by one profile share `CTX_KEY_111_<PROFILE>`, so
+`provision` never overwrites the variable while it holds the key the profile recorded for another
+group (with or without `--replace`; it names that group), and `--replace` does not overwrite a key the
+profile has no record of (set by hand: remove the line, then run without `--replace`).
 
 Warnings of `access check`:
 
@@ -707,8 +731,11 @@ home scope, or ctx's global setting.
   `scope_narrowing: required` refuses a client that leaves it out (E2 demands it of restricted
   groups, not of unrestricted ones).
 - **Rights changed after a binding** are proven again at the next agent build; until then the reads
-  stay within the narrowing. A deactivated key fails from its next request on; a base-block text
-  already given to a session stays in its prompt until a new session or `base_rev`.
+  stay within the narrowing. A deactivated key fails from its next request on, but the base blocks are
+  not a request when the render cache holds their text: a new session of the group can still get it
+  for up to `base_cache_s` (900 s by default) after the deactivation, until the entry expires or is
+  pushed out (raising the group's `base_rev` changes the cache key at once). A base-block text already
+  given to a session stays in its prompt until a new session or `base_rev`.
 - **Writes after a group change**: every call works on the binding the gate checked; a client of a
   binding that was replaced or turned off since sends nothing, so a write the old binding scheduled and
   had not sent is dropped (its exchanges count again for the next digest). A request already on its way
@@ -962,8 +989,10 @@ entry did not connect when Hermes started (wrong key, server down, URL wrong).
   base blocks, mode 0600, written only on a change) with the lock `access.lock`, and
   `ctx_state/access-sessions.state` (once per platform and connection: messaging sessions that ran
   without an access group, also on a Hermes without access groups). `access provision` writes one
-  line into the profile's `.env` (under `ctx_state/access-provision.lock`),
-  `ctx_state/access-provision.pending` (the labels it sent a set for and wrote no line for yet) and
+  line into the profile's `.env` (under `ctx_state/access-provision.lock`, through Hermes' `.env` writer),
+  `ctx_state/access-provision.pending` (the labels it sent a set for and wrote no line for yet),
+  `ctx_state/access-provision.keys` (the platform, server and group each key it made is for, with the
+  key's digest) and
   `memory.ctx_checkpoint.ungoverned` into `config.yaml`; `access reset-marker` writes the markers.
 - **No** shell commands, background network beyond the above, stored credentials (but the key
   `access provision` writes into the profile's `.env` when you run it) or self-updating code.

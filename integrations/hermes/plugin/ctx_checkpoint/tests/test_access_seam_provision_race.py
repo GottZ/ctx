@@ -104,14 +104,14 @@ class _Gate:
 
 def _stop_before_the_env_line(monkeypatch, home, group="members"):
     """One run that made its key at ctx and stopped before its ``.env`` line (the disk refused it)."""
-    real = cli._atomic_write
+    real = cli._write_env_line
 
-    def broken(path, data):
+    def broken(home, name, value):
         raise OSError("disk full")
 
-    monkeypatch.setattr(cli, "_atomic_write", broken)
+    monkeypatch.setattr(cli, "_write_env_line", broken)
     assert _provision(home, group) == 1
-    monkeypatch.setattr(cli, "_atomic_write", real)
+    monkeypatch.setattr(cli, "_write_env_line", real)
 
 
 # -- finding 4815624939: a first run deactivates no key -------------------------------------------
@@ -147,7 +147,8 @@ def test_two_first_runs_on_two_machines_end_with_one_key_and_ctx_s_refusal(ctx, 
 
 def test_a_key_of_this_group_that_another_machine_holds_is_not_replaced_without_replace(ctx, tmp_path, capsys):
     """ctx holds an active key of the label in the group's own scope and this profile's ``.env`` none,
-    but this home never sent a set for it: another machine's key, not a stopped run of this one."""
+    but this home never sent a set for it: another machine's key, not a stopped run of this one. Nothing
+    here ties it to this group either, so ``--replace`` is refused as well (test_access_seam_provision_identity)."""
     host_a, host_b = _home(tmp_path / "host-a"), _home(tmp_path / "host-b")
     assert _provision(host_b, "members") == 0
     (b_key,) = _labelled(ctx)
@@ -157,8 +158,8 @@ def test_a_key_of_this_group_that_another_machine_holds_is_not_replaced_without_
     assert "--replace" in out and LABEL in out, out
     assert b_key.active and len(_sent(ctx, "keyset-provision")) == 1 and not _sent(ctx, "api-key-update")
     assert not (host_a / ".env").exists()
-    assert _provision(host_a, "members", "--replace") == 0  # asked for: replaced
-    assert not b_key.active
+    assert _provision(host_a, "members", "--replace") == 1  # no record ties B's key to this group here
+    assert b_key.active and len(_sent(ctx, "keyset-provision")) == 1
 
 
 def test_a_stopped_run_is_repeated_without_a_switch_and_retires_only_its_own_key(ctx, tmp_path, monkeypatch):
@@ -439,15 +440,15 @@ def test_the_lock_is_held_until_the_env_line_is_written(ctx, tmp_path, monkeypat
     home = _home(tmp_path)
     assert _provision(home, "members") == 0
     reached, release, held = threading.Event(), threading.Event(), {}
-    real = cli._atomic_write
+    real = cli._write_env_line
 
-    def writing(path, data):
+    def writing(home, name, value):
         if threading.current_thread() is held.get("thread"):
             reached.set()
             assert release.wait(WAIT_S), "the write was never released"
-        return real(path, data)
+        return real(home, name, value)
 
-    monkeypatch.setattr(cli, "_atomic_write", writing)
+    monkeypatch.setattr(cli, "_write_env_line", writing)
     result: list = []
     run_a = threading.Thread(target=lambda: result.append(_provision(home, "members", "--replace")), daemon=True)
     held["thread"] = run_a
@@ -529,3 +530,49 @@ def test_without_a_file_lock_provision_sends_nothing(ctx, tmp_path, monkeypatch,
     assert _provision(home, "members") == 1
     assert "no file lock" in capsys.readouterr().out
     assert ctx.count() == 0 and not (home / ".env").exists()
+
+
+# -- finding 4816373581: a rotation's repeat deactivates no key it cannot place ------------------
+
+
+def test_a_rotation_s_repeat_does_not_deactivate_the_key_another_machine_made_since(ctx, tmp_path, monkeypatch, capsys):
+    """Machine A's rotation made key K and stopped before its line. On machine B the operator replaced
+    the group's key by hand since (K deactivated, a first run made K'). The same command again on A,
+    ``--replace`` included, must not deactivate K' by the label."""
+    host_a, host_b = _home(tmp_path / "host-a"), _home(tmp_path / "host-b")
+    assert _provision(host_a, "members") == 0
+    real = cli._write_env_line
+
+    def broken(home, name, value):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(cli, "_write_env_line", broken)
+    assert _provision(host_a, "members", "--replace") == 1
+    monkeypatch.setattr(cli, "_write_env_line", real)
+    (stopped,) = [key for key in _labelled(ctx) if key.active]
+    stopped.active = False  # by hand on machine B, then its first run
+    assert _provision(host_b, "members") == 0
+    (b_key,) = [key for key in _labelled(ctx) if key.active]
+    capsys.readouterr()
+    assert _provision(host_a, "members", "--replace") == 1
+    out = capsys.readouterr().out
+    assert b_key.id in out and "no record" in out, out
+    assert b_key.active and _env(host_b) == f"CTX_KEY_111_MEMBERS={b_key.secret}\n"
+
+
+def test_two_rotations_of_a_label_no_key_carries_are_decided_by_ctx(ctx, tmp_path, monkeypatch, capsys):
+    """Two machines rotate a label whose key is gone (no active key, nothing to prove). Rotation A passed
+    its check and is about to send; rotation B runs whole meanwhile. A found no key to replace, so it sends
+    no ``replace_label``: ctx refuses it (the label is taken now) instead of deactivating B's key."""
+    host_a, host_b = _home(tmp_path / "host-a"), _home(tmp_path / "host-b")
+    gate = _Gate(monkeypatch, "before")
+    result = gate.start(lambda: _provision(host_a, "members", "--replace"))
+    assert _provision(host_b, "members", "--replace") == 0
+    capsys.readouterr()
+    gate.finish()
+    assert result == [1]
+    out = capsys.readouterr().out
+    assert "nothing was created" in out and LABEL in out and "made after this run's check" in out, out
+    (b_key,) = [key for key in _labelled(ctx) if key.active]
+    assert _env(host_b) == f"CTX_KEY_111_MEMBERS={b_key.secret}\n" and not (host_a / ".env").exists()
+    assert [call["data"]["keys"][0]["replace_label"] for call in _sent(ctx, "keyset-provision")] == [False, False]

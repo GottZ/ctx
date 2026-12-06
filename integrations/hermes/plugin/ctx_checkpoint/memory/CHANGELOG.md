@@ -57,16 +57,26 @@ older server a group binding is off and the profile's own connection works as be
   check | provision | reset-marker`; a status file per binding (`ctx_state/access/`) with the outcome of
   its base blocks and the write or store client ctx refused (`bound; write client off: …`);
   `hermes memory status` is not ok while a binding, or one of its clients, is off for another reason
-  than its group's own fields. `provision` replaces no key silently: it asks ctx for the tenant's keys first
-  and refuses a second group of a server and profile and a scope another key homes; the same group
-  again needs `--replace` while its key is in the `.env`. Only `--replace` sends `replace_label`, and
-  ctx's refusal of a set whose label an active key carries (409 with `labels`) is named with what to do:
+  than its group's own fields. `provision` checks the fields it will print, with every `--read` scope
+  qualified, the way the binding parses them before it sends the set, and reads `--base-url-env` from
+  the profile's `.env` and secret sources only, as the binding does. It replaces no key silently: it
+  asks ctx for the tenant's keys first and refuses a second group of a server and profile and a scope
+  another key homes; the same group again needs `--replace` while its key is in the `.env`, and
+  `--replace` rotates only keys the profile recorded making for this platform, server and group name
+  (`ctx_state/access-provision.keys`; `a_b` and `a-b` share scope and label) or this group's own stopped
+  run left — any other key is refused with the way to replace it by hand; the `.env` variable (it names
+  the server id, not the platform) is not overwritten while it holds another group's recorded key or,
+  with `--replace`, a key without a record. Only `--replace` sends `replace_label`, only when its check
+  found this group's key, and ctx's refusal of a set whose label an active key carries (409 with
+  `labels`) is named with what to do:
   the repeat of a run that stopped before its `.env` line deactivates by id the key the run's note
   explains (the id ctx answered, or a key made within 5 minutes of the note), and a key
   of the label no run of the profile left is refused. Runs in one profile home take turns under a lock
   that fails closed (`ctx_state/access-provision.lock`), from the check to the `.env` line, so the
-  `.env` ends with the key ctx committed last. `access check` reads the group's key from the
-  profile's `.env` and secret sources only, never from the shell's environment.
+  `.env` ends with the key ctx committed last; the line is written through Hermes' own `.env` writer
+  (`save_env_value`, under Hermes' `.env` lock), so a variable Hermes saves meanwhile is kept. `access
+  check` reads the group's key from the profile's `.env` and secret sources only, never from the shell's
+  environment.
 - Fixed before release: the state pruning (`state_retention_days`) deleted the markers after 30 days
   and a session whose root id was `access-mode` wrote its fact ledger over them (both kept now); a
   status write that failed could abort `initialize` (guarded); an id prefix of several blocks in
