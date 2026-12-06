@@ -33,6 +33,7 @@ import io
 import json
 import os
 import re
+import stat
 import time
 import urllib.error
 import urllib.request
@@ -1051,6 +1052,13 @@ def _provision_locked(
     # --replace: the keys the check proved this group's, which replace_label deactivates (none found: no
     # replace_label, so a key made since by anyone is ctx's 409, not deactivated); else the stopped run's
     replace_label, stopped_keys = (bool(found), []) if args.replace else (False, found)
+    identity = {"label": label, "platform": platform, "server": scope_id, "group": group, "variable": variable}
+    if replace_label:  # a key only the stopped run's note proved (its answer was lost): recorded before the set,
+        recorded = _made_keys(home)  # so a set that fails now does not lose the proof with the note
+        for key_id in found:
+            if key_id not in recorded:
+                with contextlib.suppress(OSError):
+                    _record_key(home, key_id, {**identity, "digest": ""}, last=False)
     for key_id in stopped_keys:  # the key a stopped run of this home made, by id (never the label's others)
         retire = {"action": "api-key-update", "data": {"id": key_id, "active": False}}
         try:
@@ -1128,14 +1136,13 @@ def _provision_locked(
         )
         return 1
     secret, _slug, scopes = made
-    record = {"label": label, "platform": platform, "server": scope_id, "group": group, "variable": variable}
-    record["digest"] = narrowing.key_digest(secret)
+    record = {**identity, "digest": narrowing.key_digest(secret)}
     if isinstance(key_id, str) and key_id:  # before the line: a stopped run's key is tied to its group too
         with contextlib.suppress(OSError):
             _record_key(home, key_id, record, last=False)
     try:
         _write_env_line(home, variable, secret)
-    except (OSError, ValueError) as exc:
+    except Exception as exc:  # Hermes' writer: OSError, ValueError, or its own (a home it cannot set up)
         cause = _status.redact_error(exc, (secret, admin_key))
         print(
             f"  ✗ the key was created at ctx but {env_path} could not be written ({type(exc).__name__}: {cause}); "
@@ -1147,6 +1154,15 @@ def _provision_locked(
     if isinstance(key_id, str) and key_id:
         with contextlib.suppress(OSError):
             _record_key(home, key_id, record, last=True)
+    if not (isinstance(key_id, str) and key_id in _made_keys(home)):
+        print(
+            f"  ⚠ {FACT_STATE_DIR}/{KEYS_FILE} does not record this key: a later --replace of this group cannot tie "
+            "it to the group and is refused (the way by hand still works)"
+        )
+    with contextlib.suppress(OSError):
+        mode = stat.S_IMODE(env_path.stat().st_mode)
+        if mode & 0o077:
+            print(f"  ⚠ {env_path} is readable beyond its owner (mode {mode:o}; Hermes keeps an existing file's mode)")
     for entry in scopes:
         print(f"  ctx scope {entry.get('scope')} ({'created' if entry.get('created') else 'there already'})")
     print(
@@ -1266,11 +1282,13 @@ def _key_conflict(
                 f"{target} (_ and - give the same scope name): give this group another name"
             ), []
     owner = _env_owner(made, variable, env_value)
-    if owner is not None and not _of_group(owner, group):
+    if owner is not None and not _of_group(owner[1], group):
         return (
-            f"{variable} in the profile's .env holds the key of group {owner.get('group')} of "
-            f"{owner.get('platform')}:{owner.get('server')} ({owner.get('label')}): the variable names the server id "
-            f"and the profile, not the platform or the group, so give this group a profile of its own"
+            f"{variable} in the profile's .env holds the key {owner[0]} of group {owner[1].get('group')} of "
+            f"{owner[1].get('platform')}:{owner[1].get('server')} ({owner[1].get('label')}): the variable names the "
+            f"server id and the profile, not the platform or the group, so give this group a profile of its own; "
+            f"if group {owner[1].get('group')} is gone, deactivate that key (ctx manage api-key-update with its id "
+            f"and active=false) and remove {variable} from the profile's .env first"
         ), []
     ours = stopped is not None and stopped.get("group") == group[2]  # a stopped run of this very group
     if replace:
@@ -1325,13 +1343,19 @@ def _key_conflict(
     return "", [str(key.get("id") or "") for key in held]
 
 
-def _env_owner(made: Mapping[str, Mapping[str, str]], variable: str, value: str) -> Mapping[str, str] | None:
-    """The record of the key *variable* holds in the ``.env`` (by the key's digest; ``None``: none, or no
-    value): which binding owns the variable."""
+def _env_owner(
+    made: Mapping[str, Mapping[str, str]], variable: str, value: str
+) -> tuple[str, Mapping[str, str]] | None:
+    """The id and record of the key *variable* holds in the ``.env`` (by the key's digest; ``None``: none,
+    or no value): which binding owns the variable."""
     if not value:
         return None
     digest = narrowing.key_digest(value)
-    found = [entry for entry in made.values() if entry.get("variable") == variable and entry.get("digest") == digest]
+    found = [
+        (key_id, entry)
+        for key_id, entry in made.items()
+        if entry.get("variable") == variable and entry.get("digest") == digest
+    ]
     return found[0] if found else None
 
 

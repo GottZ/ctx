@@ -601,8 +601,8 @@ takes `-p`/`--profile` before the plugin sees it). The plugin never reads the co
   key as one line `CTX_KEY_<server>_<PROFILE>=…` into the profile's `.env` through Hermes' own `.env`
   writer (`save_env_value`: under Hermes' `.env` lock, so a variable Hermes saves meanwhile is neither
   lost nor overwrites the line; every other line kept; a new file gets mode 0600 outside a container, an
-  existing one keeps its mode; a variable that a later line sets again is named and the run counts as
-  stopped), sets `memory.ctx_checkpoint.ungoverned: local` (an `off` stays), and prints the `/policy field`
+  existing one keeps its mode and the command warns when others can read it; a variable that a later
+  line sets again is named and the run counts as stopped), sets `memory.ctx_checkpoint.ungoverned: local` (an `off` stays), and prints the `/policy field`
   line for an existing group and the `/policy group` line for a new one; `--emit-yaml` adds the whole
   group entry with its fields for `gateway.access_groups` (one write, so the group never exists without
   its fields). A `--read` scope must already be a scope of the tenant, named `<name>` or
@@ -646,7 +646,9 @@ takes `-p`/`--profile` before the plugin sees it). The plugin never reads the co
   its tenant lock: of two first runs at the same moment one gets the key and the other the refusal.
   Two rotations of a label no active key carries send no `replace_label` and are decided the same
   way. Still open across machines: a key of the label the other machine made within those 5 minutes of
-  a run here whose answer was lost is taken for that run's key when the run is repeated here. Sessions bound with an earlier
+  a run here whose answer was lost is taken for that run's key when the run is repeated here; and
+  `replace_label` deactivates every active key of the label when ctx commits, so a key made by hand on
+  another machine between a rotation's check and its set is deactivated as well. Sessions bound with an earlier
   key lose ctx until their agent is rebuilt; raising `ctx_checkpoint.base_rev` of the group rebuilds
   them at once. Refused before any request: a server id
   or group name no scope or variable name can hold, a `--profile` other than the profile the command

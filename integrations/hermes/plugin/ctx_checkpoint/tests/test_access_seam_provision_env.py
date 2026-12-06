@@ -104,7 +104,7 @@ def test_a_variable_hermes_saves_between_provision_s_read_and_replace_is_kept(ct
     assert values.get(VAR) == key.secret and values.get("FIRST") == "1"
 
 
-def test_a_new_env_is_0600_and_an_existing_one_keeps_its_lines_and_mode(ctx, tmp_path):
+def test_a_new_env_is_0600_and_an_existing_one_keeps_its_lines_and_mode(ctx, tmp_path, capsys):
     home = _home(tmp_path)
     assert _provision(home) == 0
     if not hermes_constants._container_or_chmod_skipped():  # Hermes' rule: no chmod inside a container
@@ -119,6 +119,7 @@ def test_a_new_env_is_0600_and_an_existing_one_keeps_its_lines_and_mode(ctx, tmp
     text = (other / ".env").read_text(encoding="utf-8")
     assert text == f"FOO=bar\n# a comment\nexport OTHER='x y'\n{VAR}={key.secret}\n"
     assert stat.S_IMODE((other / ".env").stat().st_mode) == 0o640, "Hermes' writer keeps an existing file's mode"
+    assert "readable beyond its owner (mode 640" in capsys.readouterr().out
 
 
 def test_a_variable_set_twice_in_the_env_is_named_and_the_run_can_be_repeated(ctx, tmp_path, capsys):
@@ -149,3 +150,19 @@ def test_a_variable_hermes_does_not_let_the_profile_set_creates_no_key(ctx, tmp_
     out = capsys.readouterr().out
     assert rc == 1 and "managed by your administrator" in out and "nothing was sent" in out, out
     assert ctx.count() == 0 and not (home / ".env").exists()
+
+
+def test_an_error_of_hermes_writer_of_its_own_counts_as_a_stopped_run(ctx, tmp_path, monkeypatch, capsys):
+    """Hermes' writer may raise its own errors (a home it cannot set up): the key exists at ctx, so the run
+    must end like any failed line, with its note, not with a traceback."""
+
+    def broken(name, value):
+        raise RuntimeError("the home cannot be set up")
+
+    monkeypatch.setattr(hermes_config, "save_env_value", broken)
+    home = _home(tmp_path)
+    assert _provision(home) == 1
+    out = capsys.readouterr().out
+    assert "RuntimeError" in out and "again" in out, out
+    (made,) = _active(ctx)
+    assert cli._stopped_runs(str(home))[LABEL].get("id") == made.id

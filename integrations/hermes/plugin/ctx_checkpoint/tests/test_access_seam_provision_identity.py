@@ -217,3 +217,57 @@ def test_a_key_set_by_hand_over_this_group_s_line_is_not_taken_for_its_own(ctx, 
     assert _provision(home, "members", "--replace") == 1
     assert "no record" in capsys.readouterr().out
     assert len(_sets(ctx)) == 1 and _env(home) == f"{VAR}=ctx_key_set_by_hand_0123456789\n"
+
+
+# -- a fresh review of the above ------------------------------------------------------------------
+
+
+def test_a_rotation_whose_answer_was_lost_and_whose_repeat_ctx_refused_is_repeated_again(ctx, tmp_path, monkeypatch):
+    """The rotation's key is proven by the note alone (its answer was lost); the repeat's set is refused
+    (nothing made, the note goes). The proof must survive for the next repeat."""
+    home = _home(tmp_path)
+    assert _provision(home, "members") == 0
+    real = cli._manage_once
+
+    def lost(url, key, payload):
+        answer = real(url, key, payload)
+        if payload.get("action") == "keyset-provision":
+            raise cli._client.CtxApiError("connection error: reset by peer")
+        return answer
+
+    def refused(url, key, payload):
+        if payload.get("action") == "keyset-provision":
+            raise cli._client.CtxApiError("HTTP 429: tenant key quota exceeded", status=429)
+        return real(url, key, payload)
+
+    monkeypatch.setattr(cli, "_manage_once", lost)
+    assert _provision(home, "members", "--replace") == 1
+    monkeypatch.setattr(cli, "_manage_once", refused)
+    assert _provision(home, "members", "--replace") == 1
+    monkeypatch.setattr(cli, "_manage_once", real)
+    assert _provision(home, "members", "--replace") == 0
+    (active,) = _active(ctx)
+    assert _env(home) == f"{VAR}={active.secret}\n"
+
+
+def test_a_group_that_follows_a_gone_one_is_told_to_remove_its_line(ctx, tmp_path, capsys):
+    home = _home(tmp_path)
+    assert _provision(home, "members") == 0
+    (gone,) = _active(ctx)
+    gone.active = False  # the group is gone: its key deactivated by hand
+    capsys.readouterr()
+    assert _provision(home, "users", "--replace") == 1
+    out = capsys.readouterr().out
+    assert "if group members is gone" in out and f"remove {VAR}" in out and gone.id in out, out
+    (home / ".env").write_text("", encoding="utf-8")
+    assert _provision(home, "users") == 0
+
+
+def test_a_key_the_record_misses_is_named(ctx, tmp_path, monkeypatch, capsys):
+    def unwritable(*args, **kwargs):
+        raise OSError("read-only file system")
+
+    monkeypatch.setattr(cli, "_record_key", unwritable)
+    home = _home(tmp_path)
+    assert _provision(home, "members") == 0
+    assert f"{cli.KEYS_FILE} does not record this key" in capsys.readouterr().out
