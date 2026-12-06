@@ -35,6 +35,7 @@ from agent.memory_provider import MemoryProvider
 
 from . import access as _access
 from . import checkpoint as _cp
+from . import config as _cfg
 from . import digest as _dg
 from . import narrowing as _narrowing
 from . import status as _status
@@ -767,9 +768,14 @@ class CtxMemoryProvider(MemoryProvider):
         return decision.context if decision is not None and decision.kind != "off" else None
 
     def _group_base_url(self) -> str:
-        """The ctx server of a group without ``base_url``: the profile's (``CTX_BASE_URL``, then the
-        settings' ``ctx_base_url``; the umbrella adds its MCP entry's origin)."""
-        return resolve_base_url(self._config.get("ctx_base_url"))
+        """The ctx server of a group without ``base_url``: the profile's, the one resolution the
+        base-block hook takes too (``config.profile_base_url``) from :meth:`_profile_url_sources`."""
+        return _cfg.profile_base_url(self._hermes_home, *self._profile_url_sources())
+
+    def _profile_url_sources(self) -> tuple[Any, Any]:
+        """``memory.ctx_checkpoint`` and ``mcp_servers`` of the profile for :meth:`_group_base_url`:
+        none for the engine, which reads no config.yaml (the umbrella passes its own)."""
+        return None, None
 
     def _bind_group(self, decision: Any) -> None:
         """Steps 4 and 5 of design 02 §4.2 for a ``group`` decision: the group's server (``https``

@@ -42,12 +42,12 @@ from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
-from urllib.parse import urlsplit
 
 from . import access, narrowing
 from . import checkpoint as _cp
+from . import config as _config
 from .client import REJECT_CODES, CtxApiError, CtxClient, redact_secret
-from .config import env_secret, load_ctx_config
+from .config import env_secret, umbrella_section
 
 logger = logging.getLogger(__name__)
 
@@ -332,38 +332,20 @@ def _secret(name: str) -> str:
 
 
 def _profile_base_url(home: str) -> str:
-    """The profile's ctx URL when a group names none (design 02 §3.1): ``CTX_BASE_URL``, then
-    ``memory.ctx_checkpoint.rest_base_url``, then ``ctx_base_url`` of ``ctx.json``, then the origin of
-    ``mcp_servers.<mcp_server>.url``."""
-    url = _secret("CTX_BASE_URL")
-    if url:
-        return url.rstrip("/")
+    """The profile's ctx URL when a group names none: the one resolution the group binding takes too
+    (``config.profile_base_url``), from the serving profile's config.yaml as Hermes reads it now. A
+    secret that cannot be read in this scope says nothing about the URL: ``BaseBlocksUnavailable``."""
     try:
         from hermes_cli.config import load_config_readonly
 
         config = load_config_readonly() or {}
     except Exception:
         config = {}
-    memory = config.get("memory") if isinstance(config, Mapping) else None
-    section = memory.get(access.NAMESPACE) if isinstance(memory, Mapping) else None
-    section = section if isinstance(section, Mapping) else {}
-    rest = str(section.get("rest_base_url") or "").strip()
-    if rest:
-        return rest.rstrip("/")
+    config = config if isinstance(config, Mapping) else {}
     try:
-        saved = str(load_ctx_config(home).get("ctx_base_url") or "").strip()
+        return _config.profile_base_url(home, umbrella_section(dict(config)), config.get("mcp_servers"))
     except Exception:
-        saved = ""
-    if saved:
-        return saved.rstrip("/")
-    servers = config.get("mcp_servers") if isinstance(config, Mapping) else None
-    entry = servers.get(str(section.get("mcp_server") or "ctx")) if isinstance(servers, Mapping) else None
-    raw = entry.get("url") if isinstance(entry, Mapping) else None
-    try:
-        parts = urlsplit(str(raw or ""))
-    except ValueError:
-        return ""
-    return f"{parts.scheme}://{parts.netloc}" if parts.scheme in ("http", "https") and parts.netloc else ""
+        raise BaseBlocksUnavailable("the serving profile's secrets cannot be read in this scope") from None
 
 
 def _refused(error: CtxApiError) -> bool:

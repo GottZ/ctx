@@ -861,21 +861,10 @@ class CtxCheckpointMemoryProvider(CtxMemoryProvider):
             "on" if self.memory_enabled else "off",
         )
 
-    def _group_base_url(self) -> str:
-        """The profile's ctx server for a group without ``base_url``: ``CTX_BASE_URL``, then
-        ``rest_base_url`` of this section (``ctx_base_url`` of ctx.json), then the origin of the MCP
-        server entry's URL (design 02 §3.1)."""
-        url = super()._group_base_url()
-        if url:
-            return url
-        from urllib.parse import urlsplit
-
-        entry = _configured_server(_effective_config(), self._server_name())
-        try:
-            parts = urlsplit(str(entry.get("url") or ""))
-        except ValueError:
-            return ""
-        return f"{parts.scheme}://{parts.netloc}" if parts.scheme in ("http", "https") and parts.netloc else ""
+    def _profile_url_sources(self) -> tuple[Any, Any]:
+        """This section (its ``rest_base_url`` and ``mcp_server``) and Hermes' loaded ``mcp_servers``:
+        the sources of the profile's ctx server for a group without ``base_url`` (design 02 §3.1)."""
+        return self._section, _effective_config().get("mcp_servers")
 
     def _granted_call_mcp(self, tool: str) -> Callable[..., Any] | None:
         """Hermes' call_mcp for ``tool`` while the grant read before this checkpoint lists the entry
