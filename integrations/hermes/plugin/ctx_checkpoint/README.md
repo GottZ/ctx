@@ -409,11 +409,11 @@ A value of the wrong type makes Hermes refuse the whole server entry. Only a bot
 | `base_url` | env name | the variable that holds the group's ctx server URL: `CTX_BASE_URL` or `CTX_BASE_URL_<…>`; its value must be `https://` with a host, without user info, query or fragment | the profile's URL (`CTX_BASE_URL`, `memory.ctx_checkpoint.rest_base_url`, `ctx_base_url` of `ctx.json`, the origin of the ctx `mcp_servers` entry), without the `https` rule |
 | `tenant` | str | the tenant slug the key must belong to | not checked; a restricted group needs it |
 | `read` | list | 1 to 8 ctx scopes (`<slug>:<name>`, none twice) that recall, the read tools and the base blocks read | the key's read set without its home scope (at most 8, else off); a restricted group needs it |
-| `write` | str | the scope the chain, facts, digests and the `MEMORY.md`/`USER.md` mirror write to; must be the key's home scope | the key's home scope; a restricted group needs it |
+| `write` | str | the scope the chain, facts, digests and the `MEMORY.md`/`USER.md` mirror write to; must be the key's home scope (a restricted group's proof checks it; for an unrestricted group the write client checks it before its first write, so only a group with `capture`) | the key's home scope; a restricted group needs it |
 | `store` | str | the scope `ctx_store` writes to, within the key's write scopes (unrestricted groups only; restricted groups never get `ctx_store`) | `write` |
 | `recall` | bool | recall before each turn | unrestricted on, restricted off; a restricted group's `true` counts only with `restricted_allow: [recall]` |
 | `capture` | bool | chain, facts, digests and mirror are written | unrestricted on, restricted off; a restricted group's `true` counts only with `restricted_allow: [capture]` |
-| `base_blocks` | list | up to 16 block ids (none twice) whose content joins the group's prompt ([Base blocks](#base-blocks)) | no base blocks |
+| `base_blocks` | list | up to 16 block ids (none twice; ctx resolves an id prefix of 8 or more lowercase hex characters) whose content joins the group's prompt ([Base blocks](#base-blocks)) | no base blocks |
 | `base_max_chars` | int | most characters the base blocks add, 256 to 8 000 | 4 000 |
 | `base_rev` | int | raise it to reload the base blocks in every session of the group | 0 |
 | `enabled` | bool | `false`: the group gets no ctx; counts as set for the core's profile check | `true` |
@@ -435,7 +435,7 @@ What fails is named with the value it expected (`access status`, `access check`)
 |---|---|---|
 | E1 | the fields above are set and well formed; `write` not in `read`; `key` is `CTX_KEY_<server id>_…` | restricted |
 | E2 | the key's tenant is `tenant`; it is no ctx server admin, its role is `member`, and it requires narrowing (`scope_narrowing: required`) | restricted (tenant: every group that sets it) |
-| E3 | `write` is the key's home scope; the key writes exactly `write`, reads exactly `read` plus `write` (an incoming tenant grant fails this) and does not stage its writes (`confirm_writes`) | restricted; home scope and `read` within the key for all |
+| E3 | `write` is the key's home scope; the key writes exactly `write`, reads exactly `read` plus `write` (an incoming tenant grant fails this) and does not stage its writes (`confirm_writes`) | restricted; for an unrestricted group the write client checks the home scope before its first write, and ctx refuses a `read` outside the key |
 | E4 | the key's label is `hermes:<platform>:<server id>:<profile>` (a profile name that makes it longer than 100 characters is replaced by `#` and 16 hex digits of its SHA-256) | restricted |
 | E5 | the narrowed `whoami` reports exactly the narrowing sent, and every answer echoes it | every group |
 | E6 | every base block lies in `read` and not in `write` | every group (base blocks) |
@@ -452,7 +452,10 @@ turn, or an answer without the echo, turns the agent off for the rest of its lif
 What a session that serves no access group gets (a direct message, a server that is not governed,
 `/background`, cron, the API server, a local CLI session) is the setting `ungoverned`; once a profile
 has served a governed session, messaging sessions without their group get no ctx whatever the setting
-says (the core passes no group also when it cannot read the turn's one). A profile that has served a
+says, on a Hermes with access groups (the core passes no group also when it cannot read the turn's one).
+The platform of a session is the one the gateway bound for its turn, else the one Hermes passes to
+`initialize` (Hermes passes `cli` for agents it builds without a platform, such as the gateway's hygiene
+agent before a turn). A profile that has served a
 restricted group gets no ctx for any session without its group, on any Hermes. Both are markers in
 `ctx_state/access-mode.json` (`governed_seen`, `restricted_seen`): they only rise, survive the state
 pruning, and only `hermes ctx_checkpoint access reset-marker` lowers them.
@@ -500,11 +503,13 @@ which Hermes adds to the group's prompt:
 ```
 
 - The text depends only on the blocks (same blocks, same text) and is cut at `base_max_chars`: the
-  block that overflows ends in `…[truncated]`, the rest is left out. Every bound key is replaced in it.
+  block that overflows ends in `…[truncated]`, the rest is left out. The group's key is replaced wherever it
+  stands, then the chain's redaction rules run over the text.
 - The hook reads with the group's key, narrowed to `read`, after the same proof as the binding (E1 to
   E5, E7), with one `get` for all ids (a server without the multi-id `get` is asked once per id). A
-  block outside `read`, in `write` (E6), not found, archived, an id prefix shorter than 8 characters or
-  one that names several blocks is left out and named in `access status`.
+  block outside `read`, in `write` (E6), not found, archived, an id prefix shorter than 8 characters, one
+  with other characters than lowercase hex and `-`, or one that names several blocks is left out and
+  named in `access status`.
 - Only whole answers: when ctx does not answer in time, answers 429 or 5xx, or the budget runs out,
   the hook gives no text and Hermes asks again on a later turn. The budget is `base_timeout_s`, at
   most half of `plugins.hook_callback_timeout` (a core timeout under 2 seconds leaves the hook too
@@ -558,7 +563,8 @@ takes `-p`/`--profile` before the plugin sees it). The plugin never reads the co
 `gateway.access_groups`; `check` takes a group's fields on the command line, as `/policy field` does.
 
 - `access status [--server <platform>:<id>]` — no network. Lists every access-group binding of the
-  profile from its status files (`ctx_state/access/<platform>-<server>-<profile>.json`): `bound`,
+  profile from its status files (`ctx_state/access/<platform>-<server>-<profile>.json`, one per server and
+  profile: two groups of one server served by one profile share it, the latest binding shows): `bound`,
   `off: <reason>` or a group that gets no ctx by its own fields; for an `off` binding every broken
   rule with the value it expected; tenant, read and write scopes, the key's digest (never the key),
   the time of the last change; per group whether the base-block hook delivered its text and, if not,
@@ -567,7 +573,9 @@ takes `-p`/`--profile` before the plugin sees it). The plugin never reads the co
   with `ctx manage api-key-update` and `active=false`; ctx checks the key on every request, without a
   cache). A status file of a group you removed stays until you delete it.
 - `access check --server <platform>:<id> --group <name> [--profile <p>] [--restricted | --unrestricted]
-  --field <name>=<value> …` — proves a group's fields the way the provider binds them: their forms
+  --field <name>=<value> …` — proves a group's fields the way the provider binds them (for an
+  unrestricted group a little stricter: it checks `write` against the home scope also without `capture`;
+  it reads the key variable from the shell's environment too, the binding only from the profile): their forms
   (E1) before any secret is read, then the URL, the key, the narrowed and the unnarrowed `whoami` (E2
   to E5, E7) and, for a group that writes, the write client's own narrowing. Every broken rule is named
   with the value it expected (for example `✗ E4: expected label hermes:discord:123…:members`). Exit
@@ -594,20 +602,24 @@ takes `-p`/`--profile` before the plugin sees it). The plugin never reads the co
   meanwhile stays. Sessions bound with an earlier key lose ctx until their agent is rebuilt; raising
   `ctx_checkpoint.base_rev` of the group rebuilds them at once. Refused before any request: a server id
   or group name no scope or variable name can hold, a `--profile` other than the profile the command
-  runs in (run it with `hermes -p <profile>`), a URL that is no http(s) URL, a profile URL of plain
+  runs in where the home's profile name is known (`…/profiles/<name>` or the account's default home; run
+  it with `hermes -p <profile>`), a URL that is no http(s) URL, a profile URL of plain
   `http://` to a host outside this computer and the local network (the admin key would travel
   unencrypted). Keep the tenant-admin key in the shell's environment for this one command; the command
   warns when it finds it in the profile's `.env`.
 - `access reset-marker --restricted | --governed [--profile <p>]` — lowers the named marker(s) of the
-  profile (they only rise by themselves); refuses a `--profile` other than the one it runs in. Do this
+  profile (they only rise by themselves); refuses a `--profile` other than the one it runs in (where the
+  home's profile name is known). Do this
   only for a profile that no longer serves restricted groups (`--restricted`) or governed servers
   (`--governed`).
 
 Scope names (one tenant per operator, the default): `d<server id in base 36>-k` for the server's
 knowledge and `d<server id in base 36>-<group>` for the group, at most 24 characters; `_` in a group
-name becomes `-` (so `a_b` and `a-b` collide and are refused); a group part longer than 9 characters
-is cut and ends in a 4-character hash. With `--per-community` (a tenant of this server alone): `k` and
-`<group>`.
+name becomes `-`, so `a_b` and `a-b` get the same scope name (refused only when one command names both:
+give one of them another name); a group part longer than 9 characters is cut and ends in a 4-character
+hash. With `--per-community` (a tenant of this server alone): `k` and `<group>`. The key's label and
+variable name the server and the profile, not the group: one key per server and profile, so `provision`
+for a second group served by the same profile replaces the key of the first.
 
 Warnings of `access check`:
 
@@ -633,10 +645,11 @@ or `off`, no `CTX_KEY`) is ok when all its groups are bound. Groups whose base b
 delivered are named in `access_base_blocks`; a status file that cannot be read makes the report not
 ok as well (`access_unreadable`). Without access groups the report is as before.
 
-**The write limit.** The checkpoint chain plans its writes per minute below the write limit its
-key's `whoami` reports (`rate_limit_write`, ctx 5.95.0 or later), keeping 3 writes of the window for
-other writes of the key; `0` is no limit, and a server without the field leaves the window as in
-0.19.1. ctx keys that limit by the key's home scope: a group key gets a lower limit through a
+**The write limit.** On REST connections and group bindings (the MCP transport reads no `whoami`), the
+checkpoint chain plans its writes per minute below the write limit its key's `whoami` reports
+(`rate_limit_write`, ctx 5.95.0 or later), keeping 3 writes of the window for other writes of the key:
+the window shrinks when the limit minus 3 is below what the chain plans (`max_parts` + 2, so below 85
+with the default 80); `0` is no limit, and a server without the field leaves the window as in 0.19.1. ctx keys that limit by the key's home scope: a group key gets a lower limit through a
 settings write with a tenant-admin key of the group's home scope, or ctx's global setting.
 
 ### What this does not promise

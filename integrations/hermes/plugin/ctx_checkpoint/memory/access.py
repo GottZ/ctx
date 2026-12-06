@@ -915,9 +915,11 @@ def _fork(init: Mapping[str, Any]) -> bool:
 
 
 def _session_platform(init: Mapping[str, Any], parent_platform: str | None) -> str | None:
-    """The platform the session is used on: a fork's parent session's (unknown: ``None``), else the
-    one ``initialize`` names."""
-    platform = parent_platform if _fork(init) else init.get("platform")
+    """The platform the session is used on: a fork's parent session's (unknown: ``None``); else the one
+    the gateway bound for the turn (``parent_platform`` carries it for every session), before the one
+    ``initialize`` names: Hermes builds some agents of a messaging turn without a platform and passes
+    ``cli`` for them (the gateway's hygiene agent)."""
+    platform = parent_platform if _fork(init) else (parent_platform or init.get("platform"))
     return platform.strip().lower() if isinstance(platform, str) and platform.strip() else None
 
 
@@ -1023,8 +1025,9 @@ def decide(
     v8: bool,
 ) -> Decision:
     """The decision table of design 02 §4.2 (first matching row): pure, no network, no files, no
-    secret. ``current``: ``current_access()`` at the build; ``parent_platform``: the platform of a
-    fork's parent session (``fork_parent_platform(init_kwargs)``); ``settings``:
+    secret. ``current``: ``current_access()`` at the build; ``parent_platform``: the session platform
+    bound in the build's context (``fork_parent_platform(init_kwargs)``: for a fork its parent's, for any
+    other session its own, which comes before the ``platform`` of ``initialize``); ``settings``:
     ``load_settings`` (an unknown mode decides as ``off``); ``markers``: ``read_markers``; ``v8``:
     ``access_supported()``. ``governed_unbound: profile`` opens the profile's connection only in a
     profile known to serve no restricted group (``restricted_profile`` false, no ``restricted_seen``).

@@ -137,10 +137,11 @@ def test_get_with_ids_answers_entries_with_the_codes_of_the_server(fake):
     """go:get_ids.go:34-59, :112-135: not_found, invalid_id (prefix < 8), ambiguous_id (+ matches)."""
     one = fake.add_block(K, "A", "a", block_id="aaaaaaaa-0000-4000-8000-000000000001")
     fake.add_block(K, "B", "b", block_id="aaaaaaaa-0000-4000-8000-000000000002")
-    asked = [one.upper(), "aaaaaaaa-0000", "aaaa", "bbbbbbbb-0000-4000-8000-000000000009"]
+    asked = [one.upper(), "aaaaaaaa-0000", "aaaa", "bbbbbbbb-0000-4000-8000-000000000009", "AAAAAAAA-0000-4000"]
     status, body, _headers = _call(fake, "POST", "/api/manage", {"action": "get", "ids": asked}, read=K)
     assert status == 200 and body["action"] == "get" and body["success"] is True
-    found, ambiguous, short, missing = body["blocks"]
+    found, ambiguous, short, missing, upper_prefix = body["blocks"]
+    assert upper_prefix["code"] == "not_found", "a prefix outside [0-9a-f-] matches nothing (block_id_text.go:66-73)"
     assert found["id"] == one and {"created_at", "updated_at", "scope"} <= set(found)
     assert (ambiguous["code"], len(ambiguous["matches"])) == ("ambiguous_id", 2)
     assert short["code"] == "invalid_id" and short["id"] == "aaaa"

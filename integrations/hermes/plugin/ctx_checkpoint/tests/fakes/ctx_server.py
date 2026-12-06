@@ -524,7 +524,9 @@ class FakeCtx:
         if len(asked) < MIN_ID_PREFIX:
             error = f"store: id prefix must be at least {MIN_ID_PREFIX} characters (got {len(asked)})"
             return {"id": asked, "code": "invalid_id", "error": error}
-        hits = [block for block_id, block in self.blocks.items() if block_id.lower().startswith(asked.lower())]
+        if any(ch not in "0123456789abcdef-" for ch in asked):  # go:store/block_id_text.go:66-73
+            return {"id": asked, "code": "not_found", "error": "Block not found"}
+        hits = [block for block_id, block in self.blocks.items() if block_id.startswith(asked)]
         hits = [block for block in hits if seen(block)]
         if len(hits) == 1:
             return _shown(hits[0])

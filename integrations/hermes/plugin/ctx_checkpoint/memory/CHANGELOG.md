@@ -42,7 +42,8 @@ older server a group binding is off and the profile's own connection works as be
   most half of the core's hook timeout); a render cache per group (`base_cache_s`,
   `base_cache_entries`); `base_rev` reloads.
 - **The chain follows the write limit** of its key (`whoami.rate_limit_write`, minus 3 writes for the
-  key's other writes; `0` is no limit) for every chain of the key in the process.
+  key's other writes; `0` is no limit) for every chain of the key in the process, on REST connections
+  and group bindings (the MCP transport reads no `whoami`).
 - **Operator tools and status** (`access_cli.py`, `status.py`): `hermes ctx_checkpoint access status |
   check | provision | reset-marker`; a status file per binding (`ctx_state/access/`) with the outcome of
   its base blocks; `hermes memory status` is not ok while a binding is off for another reason than
@@ -66,22 +67,31 @@ no `gateway.access_groups` for this profile), sessions keep the profile's own co
 - **Tags** `server:…` and `group:…` that the model passes to `ctx_store` or the CLI to `--tag` are
   dropped; `ctx_store` refuses metadata under the key `ctx_plugin` (`reserved_metadata`).
 - **`initialize` drops the previous binding first.** A recall warm-up queued during it finds no client;
-  an `initialize` that raises leaves no tool schemas (0.19.1 kept them, their calls failed); a mirror or
+  an `initialize` that raises before its access decision leaves no tool schemas (0.19.1 kept them, their
+  calls failed; one that raises later, while connecting, keeps them as before); a mirror or
   digest write that runs during an `initialize` is dropped; an idle timer of an earlier binding writes
   nothing.
-- **The chain plans fewer writes per minute** when the key's `whoami` reports a write limit below 100
-  (ctx 5.95.0 or later: limit − 3 per window, shared by every chain of the key in the process); `0`
-  lifts a lower limit; a server without the field plans as 0.19.1.
+- **The chain plans fewer writes per minute** on a REST connection when the key's `whoami` reports a
+  write limit whose value minus 3 is below what the chain plans (`max_parts` + 2: below 85 with the
+  default 80; ctx 5.95.0 or later; shared by every chain of the key in the process); `0` lifts a lower
+  limit; a server without the field, and the MCP transport, plan as 0.19.1.
 - **`ctx_state/access-sessions.state`** is written once per messaging platform and connection when a
-  messaging session runs on the profile's own connection (shown by `access status`).
+  messaging session runs on the profile's own connection or gets none (shown by `access status`).
 - **`hermes ctx_checkpoint`** has the subcommand `access`. `hermes memory status` adds keys only when
   status files of access-group bindings exist.
 - **The state pruning** keeps `ctx_state/access-mode.json`; a session whose root id is `access-mode`
   (in any case) keeps its fact ledger under a name with a hash suffix.
 - **`plugin.yaml` declares `provides_hooks: [access_group_fields]`**; `hermes plugins validate` on a
-  Hermes without access groups warns that the hook is declared but not registered (exit code 0).
+  Hermes without access groups warns that the hook is declared but not registered (exit code 0), and
+  `hermes plugins doctor` there reports `unknown hook 'access_group_fields' in provides_hooks` as an
+  error (exit code 1 with `--ci`).
 - On a Hermes with access groups the plugin registers its fields and its hook even when no group uses
-  them; the hook answers groups without `ctx_checkpoint` fields with nothing, without network.
+  them; the hook answers groups without `ctx_checkpoint` fields with nothing, without network. When
+  Hermes reports the profile as restricted (it does so too when it cannot tell), the session gets no
+  ctx and the marker `restricted_seen` rises, also without configured groups.
+- **A session's platform** is the one the gateway bound for the turn, before the one `initialize`
+  names: an agent Hermes builds inside a messaging turn without a platform (passed as `cli`, the
+  gateway's hygiene agent) no longer counts as local under `ungoverned: local`.
 
 ## [ctx_checkpoint 0.19.1] — 2026-11-26
 
