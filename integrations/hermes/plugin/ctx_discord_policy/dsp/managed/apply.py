@@ -41,7 +41,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Mapping, Optional
 
-from .. import hermes_api
+from .. import __version__, hermes_api
 from ..store.file import _file_lock
 from . import docpath
 from . import ledger as ledger_mod
@@ -646,6 +646,15 @@ def apply(desired: Desired, *, root: Optional[Path] = None, dry_run: bool = Fals
         if "routes_removed_at" in work and work["routes_removed_at"] is None:
             work["routes_removed_at"] = stamp
         work["let_in"] = sorted(admitted)
+        # A run of this version went through: the withdrawal of dsp.managed.withdraw may act from now on. A server
+        # it withdrew that this run lets in again, or that is no longer configured, leaves its record.
+        work[ledger_mod.ARMED_AFTER] = {"version": __version__, "at": stamp}
+        configured = {s.guild_id for s in desired.servers}
+        withdrawn = {g: r for g, r in ledger_mod.withdrawn(work).items() if g in configured and g not in admitted}
+        if withdrawn:
+            work[ledger_mod.WITHDRAWN] = withdrawn
+        else:
+            work.pop(ledger_mod.WITHDRAWN, None)
         ledger_mod.save(data_dir, work)
         report.let_in = sorted(admitted)
     return report

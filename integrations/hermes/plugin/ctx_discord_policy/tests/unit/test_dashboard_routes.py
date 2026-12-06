@@ -670,7 +670,8 @@ def test_settings_round_trip_with_digest_and_the_apply_hint(web):
     got = web.call("GET", "/settings").body
     assert got["values"]["operators"] == [OP] and got["readable"] is True
     assert set(got["values"]) == {"operators", "frame_prompt", "operator_label", "guild_prompt_max_chars",
-                                  "notify_operators", "member_search", "member_profile_keys"}
+                                  "notify_operators", "member_search", "member_profile_keys",
+                                  "withdraw_on_lost_second_line"}
     assert {k["key"] for k in got["keys"]} == set(got["values"])
     response = web.call("PUT", "/settings", {"expected_digest": got["digest"],
                                              "values": {"operators": [OP, "900000000000000012"],

@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any, Mapping, Optional
 
 from .. import config, manage
+from ..managed import withdraw
 from ..store.schema import snowflake
 from ..turn import facts as facts_mod
 from . import hydrate as hyd
@@ -274,6 +275,10 @@ async def handle(native: Any, bot_id: str, root: Path, message: Any, *, store: A
     cfg = guild_settings(store if store is not None else manage.store(root), bot_id, guild_id)
     if cfg is None:
         return None
+    if author_id not in config.operators(root):
+        # A non-operator's message in a configured server: the bot profile checks soon whether a member profile
+        # lost the plugin's second line (dsp.managed.withdraw; wakes its timer at most once per interval).
+        withdraw.nudge(Path(root), guild_id)
     facts = await compute(native, str(bot_id), Path(root), message, cfg)
     await asyncio.to_thread(facts_mod.write, Path(root), message_id, facts)
     return facts

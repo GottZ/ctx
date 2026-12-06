@@ -39,6 +39,13 @@ KEYS: dict[str, dict[str, Any]] = {
                                "help": f"Upper bound for each server's guidance (hard ceiling {HARD_PROMPT_LIMIT})."},
     "notify_operators": {"label": "Direct-message operators", "kind": "bool",
                          "help": "About activation requests and guidance changes (with the difference)."},
+    "withdraw_on_lost_second_line": {
+        "label": "Take members out when their member profile loses the plugin", "kind": "bool",
+        "help": "On: when a member profile loses its config.yaml or the plugin's copy (not installed or not enabled "
+                "there), the bot takes that server's member role and conversation channels out of Hermes' Discord "
+                "allowlist by itself within about 30 seconds and messages the operators; an apply lets the members "
+                "in again once the profile passes its check. Off: nothing is written then, and members' turns run "
+                "without the plugin's checks until an operator acts."},
     "frame_prompt": {"label": "Operator frame", "kind": "frame", "max_length": HARD_PROMPT_LIMIT,
                      "help": "Placed before every server's guidance. Empty: the built-in neutral frame."},
     "member_search": {"label": "Member search", "kind": "choice",
@@ -197,7 +204,7 @@ def validate(values: Any) -> dict[str, Any]:
             if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= HARD_PROMPT_LIMIT:
                 raise SettingsError(key, f"The guidance limit must be a whole number from 0 to {HARD_PROMPT_LIMIT}.")
             clean[key] = value
-        elif key == "notify_operators":
+        elif key in ("notify_operators", "withdraw_on_lost_second_line"):
             if not isinstance(value, bool):
                 raise SettingsError(key, "Expected on or off.")
             clean[key] = value
