@@ -89,7 +89,9 @@ and "Upgrading from 4.1.x".
 
 - Setting `withdraw_on_lost_second_line` (default `true`), in the plugin's settings form and on the settings page.
 - `uninstall --yes`.
-- `status` says whether the withdrawal is on and names each server it took out.
+- `status` says whether the withdrawal is on, whether the running gateway runs this version's check or still an
+  older one's (then: on after the next gateway restart), and names each server it took out. The check's timer
+  records its version and process in `managed.json` (`running_check`).
 
 ### Upgrading from 4.1.2
 

@@ -28,7 +28,7 @@ from __future__ import annotations
 import copy
 import json
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
 from ..store.file import _write_atomic
 
@@ -46,6 +46,14 @@ WITHDRAWN = "withdrawn"
 # running version has completed (an update of the plugin does not withdraw servers whose member profiles do not
 # carry the new version yet).
 ARMED_AFTER = "armed_after"
+# ``running_check``: ``{"version": str, "pid": int, "started_at": float | None, "at": float}``, the plugin version
+# whose timer of ``dsp.managed.withdraw`` runs in the gateway process ``pid`` (``started_at``: that process's start
+# time, as ``liveness.gateway_start`` reads it), written by that timer only. Hermes reloads an updated plugin's hooks
+# at once but wires the bot's platform handler, which starts the timer, once per connection: until the gateway
+# restarts, the timer that acts is the version the gateway started with. ``status`` compares this with the running
+# gateway (:func:`running_check`).
+RUNNING_CHECK = "running_check"
+START_TOLERANCE = 1.0     # seconds two readings of one process's start time may differ by
 
 
 def empty() -> dict[str, Any]:
@@ -120,6 +128,21 @@ def armed(ledger: dict[str, Any], version: str) -> bool:
     value = ledger.get(ARMED_AFTER)
     return isinstance(value, dict) and str(value.get("version") or "") == str(version) \
         and isinstance(value.get("at"), (int, float)) and not isinstance(value.get("at"), bool)
+
+
+def running_check(ledger: dict[str, Any], version: str, pid: Optional[int], started_at: Optional[float]) -> bool:
+    """Whether the timer of plugin ``version`` runs in the gateway process ``pid`` started at ``started_at``
+    (:data:`RUNNING_CHECK`). A start time that cannot be read on either side matches only another that cannot."""
+    value = ledger.get(RUNNING_CHECK)
+    if not isinstance(value, dict) or pid is None or str(value.get("version") or "") != str(version):
+        return False
+    stamped_pid, stamped_start = value.get("pid"), value.get("started_at")
+    if not isinstance(stamped_pid, int) or isinstance(stamped_pid, bool) or stamped_pid != int(pid):
+        return False
+    if stamped_start is None or started_at is None:
+        return stamped_start is None and started_at is None
+    return isinstance(stamped_start, (int, float)) and not isinstance(stamped_start, bool) \
+        and abs(float(stamped_start) - float(started_at)) < START_TOLERANCE
 
 
 def intent(before: dict[str, Any], after: dict[str, Any]) -> dict[str, Any]:

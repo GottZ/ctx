@@ -26,6 +26,7 @@ from __future__ import annotations
 import contextlib
 import copy
 import logging
+import os
 import threading
 import time
 from dataclasses import dataclass, field
@@ -358,8 +359,34 @@ _MESSENGERS: dict[str, Callable[[str], None]] = {}
 _TOLD: set[tuple[str, str, str]] = set()     # (home, server, why) of a server left as it is, told already
 
 
+def _stamp(base: Path) -> None:
+    """Record in the ledger that this process runs this version's timer (``ledger.RUNNING_CHECK``: the version, the
+    process id and its start time), so ``status`` can tell whether the running gateway runs this version's check or
+    an older one's until it restarts. Written only when it differs, under the configuration lock (every writer of the
+    ledger holds it), creating the ledger where no apply has written one yet."""
+    from .. import __version__, hermes_api
+    from . import apply as apply_mod
+    from . import ledger
+
+    pid = os.getpid()
+    started = hermes_api.process_started_at(pid)
+    data_dir = hermes_api.plugin_data_dir(base)
+    if ledger.running_check(ledger.load(data_dir), __version__, pid, started):
+        return
+    with apply_mod.configuration_lock(base):
+        led = ledger.load(data_dir)
+        if ledger.running_check(led, __version__, pid, started):
+            return
+        led[ledger.RUNNING_CHECK] = {"version": __version__, "pid": pid, "started_at": started, "at": time.time()}
+        ledger.save(data_dir, led)
+
+
 def _check(base: Path) -> None:
     """One check of the timer; never raises (logged, and the next interval checks again)."""
+    try:
+        _stamp(base)
+    except Exception:
+        logger.exception("ctx_discord_policy: recording which version's check runs in this gateway failed")
     try:
         report = run(base)
     except Exception:

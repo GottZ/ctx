@@ -165,13 +165,22 @@ def _withdrawal_lines(root: Path) -> list[str]:
         led = ledger.load(hermes_api.plugin_data_dir(root))
     except ledger.LedgerError:
         led = {}
+    # The check runs in the gateway: its timer records which version it is and in which process (it is the version
+    # the gateway started with: Hermes wires the bot's platform handler once per connection, not on a plugin update).
+    start = gateway_start(root)
+    running = ledger.running_check(led, __version__, start.pid, start.started_at)
+    restart = "after the next gateway restart" if start.pid is not None else "once the gateway starts"
     if not config.setting(root, withdraw.SETTING):
         state = f"off ({withdraw.SETTING})"
-    elif ledger.armed(led, __version__):
+    elif ledger.armed(led, __version__) and running:
         state = (f"on (the gateway checks every {withdraw.INTERVAL:.0f} s and after members' messages; not under "
                  "plugins.isolation: host)")
-    else:
+    elif ledger.armed(led, __version__):
+        state = f"on {restart}: the running gateway has not started this version's check"
+    elif running:
         state = "on from the next apply of this version"
+    else:
+        state = f"on from the next apply of this version, {restart}"
     lines = [f"members out when their member profile loses the plugin: {state}"]
     for guild_id, record in sorted(ledger.withdrawn(led).items()):
         if guild_id in ledger.let_in(led):

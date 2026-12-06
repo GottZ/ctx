@@ -216,8 +216,11 @@ once (update the member profiles first, then the default profile, then apply) an
 that version (Hermes reloads an updated plugin's hooks at once, but the bot's platform handler of the new version,
 with `/policy`, the message listener and this check's timer, starts only when the gateway connects the bot again;
 a timer of the version before stays silent once the new version's apply has run), while
-`withdraw_on_lost_second_line` is off, in a package-managed Hermes (the gateway's log and one direct message name the server), or under
-`plugins.isolation: host` (no listener, no timer). Messages that arrive before the check still run with the lost
+`withdraw_on_lost_second_line` is off, in a package-managed Hermes (the gateway's log and one direct message name
+the server), or under `plugins.isolation: host` (no listener, no timer). `status` says which holds: "on" only while
+the running gateway runs this version's check (its timer records version and process in `managed.json`), "on after
+the next gateway restart" when the gateway still runs an older version's, and "on from the next apply" before
+that. Messages that arrive before the check still run with the lost
 profile's settings, and where the lost profile is the general member profile, so does everyone else the catch-all
 route takes there (users on Hermes' allowlist, pairing, allowed bots): no member role lets them in. The
 last member role is not taken out where Hermes would then let everyone in (`allow_all_users`, allowed channels,
@@ -836,7 +839,8 @@ the plugin").
   schema migration a copy `policy.json.bak-<schema>-<time>`; a file that cannot be used is kept as
   `policy.json.corrupt-<hash>`) and its lock file `policy.json.lock`, `managed.json` (what the plugin wrote into
   `config.yaml`, the member profiles a replaced route led to until the gateway restarts, the servers it took out by
-  itself, and the version whose apply turned that on) and its lock file,
+  itself, the version whose apply turned that on, and the version and process of the gateway whose timer runs the
+  check) and its lock file,
   `bot.json` (the bot's application id), `facts/` (one file per message that can become a turn in a server that is
   active, pending or paused: addressed to the bot, in a conversation channel or a thread, or where Hermes answers
   without a mention, `require_mention` off or a free-response channel named by its id or name or its thread's
