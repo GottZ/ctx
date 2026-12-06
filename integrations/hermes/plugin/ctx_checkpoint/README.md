@@ -708,8 +708,11 @@ settings write with a tenant-admin key of the group's home scope, or ctx's globa
   `scope_narrowing: required` refuses a client that leaves it out (E2 demands it of restricted
   groups, not of unrestricted ones).
 - **Rights changed after a binding** are proven again at the next agent build; until then the reads
-  stay within the narrowing. A deactivated key fails from its next request on; a base-block text
-  already given to a session stays in its prompt until a new session or `base_rev`.
+  stay within the narrowing. A deactivated key fails from its next request on, but the base blocks are
+  not a request when the render cache holds their text: a new session of the group can still get it
+  for up to `base_cache_s` (900 s by default) after the deactivation, until the entry expires or is
+  pushed out (raising the group's `base_rev` changes the cache key at once). A base-block text already
+  given to a session stays in its prompt until a new session or `base_rev`.
 - **Writes after a group change**: every call works on the binding the gate checked; a client of a
   binding that was replaced or turned off since sends nothing, so a write the old binding scheduled and
   had not sent is dropped (its exchanges count again for the next digest). A request already on its way
