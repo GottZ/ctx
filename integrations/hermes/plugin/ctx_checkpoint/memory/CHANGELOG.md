@@ -51,7 +51,8 @@ older server a group binding is off and the profile's own connection works as be
   `base_cache_entries`); `base_rev` reloads.
 - **The chain follows the write limit** of its key (`whoami.rate_limit_write`, minus 3 writes for the
   key's other writes; `0` is no limit) for every chain of the key in the process, on REST connections
-  and group bindings (the MCP transport reads no `whoami`).
+  and group bindings (the MCP transport reads no `whoami`); the latest answer holds, an older one a
+  writer still keeps never lifts it.
 - **Operator tools and status** (`access_cli.py`, `status.py`): `hermes ctx_checkpoint access status |
   check | provision | reset-marker`; a status file per binding (`ctx_state/access/`) with the outcome of
   its base blocks and the write or store client ctx refused (`bound; write client off: …`);
