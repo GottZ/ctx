@@ -33,7 +33,7 @@ def world(tmp_path, monkeypatch):
     w.write("default", {"plugins": {"entries": {"ctx_discord_policy": {"settings": {"operators": [OP]}}}}})
     w.make_profile("members", member_profile_config())
     w.make_profile("members2", member_profile_config())
-    w.make_profile("fresh", {"model": {"default": "m"}})                     # passes once prepared
+    w.make_profile("fresh", {"model": {"default": "m"}}, plugin=True)        # passes once prepared
     w.make_profile("wide", member_profile_config(memory={"provider": "honcho"}))
     w.served = ("default", "members", "members2", "fresh", "wide")
     w.install(monkeypatch, hermes_api)

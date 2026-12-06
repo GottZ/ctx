@@ -56,12 +56,16 @@ class World:
     def home(self, profile: str) -> Path:
         return self.root if profile == "default" else self.root / "profiles" / profile
 
-    def make_profile(self, name: str, config: Optional[dict] = None) -> Path:
-        """A profile; a :func:`member_profile_config` is completed for this home the way the plugin prepares it."""
+    def make_profile(self, name: str, config: Optional[dict] = None, *, plugin: bool = False) -> Path:
+        """A profile; a :func:`member_profile_config` is completed for this home the way the plugin prepares it.
+        ``plugin``: the plugin installed into the home and enabled in ``config``, as ``hermes -p <name> plugins
+        install … --enable`` leaves a profile Hermes made (a member profile requires it; a prepared one has it)."""
         home = self.home(name)
         home.mkdir(parents=True, exist_ok=True)
         if isinstance(config, MemberConfig):
             config = prepared_member_config(name, home, config)
+        elif plugin:
+            config = with_plugin(home, config)
         if config is not None:
             self.write(name, config)
         return home
@@ -154,14 +158,28 @@ def member_profile_config(**overrides: Any) -> MemberConfig:
     return MemberConfig(overrides)
 
 
+def with_plugin(home: Path, config: Optional[dict]) -> dict:
+    """``config`` (a copy) with the plugin installed into ``home`` and named in ``plugins.enabled``."""
+    from fakes.hermes_homes import PLUGIN, install_plugin
+
+    install_plugin(Path(home) / "plugins" / PLUGIN)
+    config = dict(config or {})
+    section = dict(config.get("plugins") or {})
+    section["enabled"] = list(dict.fromkeys([*(section.get("enabled") or []), PLUGIN]))
+    config["plugins"] = section
+    return config
+
+
 def prepared_member_config(name: str, home: Path, overrides: dict) -> dict:
-    """The production path: the plugin's own wish for a member profile (``member_wish``) reconciled into a file
-    that enables the plugin, and the working directory created by ``workspace.create``; then ``overrides``."""
+    """The production path: the plugin installed into the profile's home (as ``hermes -p <profile> plugins install``
+    places it, which the member-profile check requires), its own wish for a member profile (``member_wish``)
+    reconciled into a file that enables the plugin, and the working directory created by ``workspace.create``; then
+    ``overrides``."""
     from dsp.managed import workspace
     from dsp.managed.desired import member_wish
     from dsp.managed.reconcile import reconcile
 
-    config: dict = {"plugins": {"enabled": ["ctx_discord_policy"]}}
+    config = with_plugin(home, None)
     reconcile(config, {"lists": {}, "scalars": {}}, member_wish(name, home))
     workspace.create(home)
     config.update(overrides)

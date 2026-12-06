@@ -39,6 +39,9 @@ A member's turn runs in the routed profile's home with that profile's configurat
   no skill bundles (``skill-bundles/``: ``/<bundle>`` loads skills into a member's turn) and no plugin folder but
   this plugin's and those of :func:`default_platform_plugins`, besides Hermes' install records (``plugins/``:
   model-provider plugins load from there whatever ``plugins.enabled`` says, ``providers/__init__.py:588-612``);
+* the plugin itself is installed in its home and enabled there (:func:`second_line_problems`): Hermes asks the
+  plugins of the profile a message is routed to, so without that copy nothing of the plugin checks members'
+  messages and turns;
 * its working directory (:mod:`.workspace`) exists, is a real folder and is empty but for its empty git
   repository: members' ``@file:``/``@folder:``/``@diff``/``@git:`` references and the system prompt's context
   files resolve there;
@@ -348,11 +351,12 @@ def _as_prepared(name: str, home: Path) -> tuple[Optional[dict[str, Any]], bool,
 def home_problems(name: str, home: Path, *, pending: bool = False, workspace_pending: bool = False,
                   config: Optional[dict[str, Any]] = None) -> list[str]:
     """What the profile's home adds to its configuration: its ``.env``, its hook handlers and plugin folders,
-    its working directory, its skills (against ``config``, plain data; not looked at without it), and Hermes'
-    own toolset resolution. ``pending``: ``config`` is the file as it is about to be written, and Hermes' resolver is
-    asked about it (in memory) instead of the file on disk, which still holds the old one: the configuration manager
-    lets members in, and writes routes, only into a profile Hermes resolves narrowly as it will be written;
-    ``workspace_pending``: a missing working directory is about to be created."""
+    its working directory, its skills (against ``config``, plain data; not looked at without it), the plugin's own
+    copy (:func:`second_line_problems`, named profiles only), and Hermes' own toolset resolution. ``pending``:
+    ``config`` is the file as it is about to be written, and Hermes' resolver is asked about it (in memory) instead
+    of the file on disk, which still holds the old one: the configuration manager lets members in, and writes routes,
+    only into a profile Hermes resolves narrowly as it will be written; ``workspace_pending``: a missing working
+    directory is about to be created."""
     problems = _folder_problems(home) + _cron_problems(home) + _gateway_json_problems(home)
     state, why = workspace.inspect(home)
     if state == workspace.BAD:
@@ -362,6 +366,8 @@ def home_problems(name: str, home: Path, *, pending: bool = False, workspace_pen
                         "would resolve members' @file: references and context files in the gateway's own folder")
     if config is not None:
         problems += _skill_problems(home, config)
+    if name != "default":
+        problems += second_line_problems(home, config)
     written = pending and config is not None
     try:
         present = written or hermes_api.config_path(home).is_file()
@@ -372,13 +378,88 @@ def home_problems(name: str, home: Path, *, pending: bool = False, workspace_pen
     return problems
 
 
+# How the README installs the plugin into a profile; a finding names it with the profile's name.
+INSTALL_SOURCE = f"GottZ/ctx/integrations/hermes/plugin/{PLUGIN}"
+_NO_SECOND_LINE = ("nothing of the plugin checks members' messages and turns there (Hermes asks the plugins of the "
+                   "profile a message is routed to)")
+
+
 def second_line_problems(home: Path, config: Optional[dict[str, Any]]) -> list[str]:
     """Why the plugin's own copy would not run in the member profile whose home is ``home`` (``config``: its
-    ``config.yaml`` as plain data, None = missing or unreadable): the plugin is not installed in ``home``'s plugins
-    folder, or not in ``plugins.enabled``. Without that copy nothing of the plugin checks members' turns there.
-    One rule for the member-profile check (DP-04) and for the withdrawal (``withdraw.lost_second_line``, DP-05).
-    Stub until wave DP-04: no problem, and not part of the check yet."""
-    return []
+    ``config.yaml`` as plain data, None = missing or unreadable). Hermes asks the plugins of the profile a message is
+    routed to (``pre_gateway_dispatch``, ``pre_llm_call``, ``pre_tool_call``, the answer filter): without the copy
+    there, nothing of the plugin checks members' turns. The copy runs when
+
+    * ``plugins/ctx_discord_policy`` in ``home`` is a folder (a link to one counts, as a checkout linked there by hand
+      leaves it) holding a ``plugin.yaml`` that names the plugin and an ``__init__.py``, as ``hermes plugins install``
+      places it (Hermes reads that folder as this one plugin: ``hermes_cli/plugins_discovery.py:scan_directory``; a
+      folder without a manifest it reads as a category of other plugins);
+    * ``plugins.enabled`` names the plugin exactly (Hermes compares the entries as written) and ``plugins.disabled``
+      does not (the disable wins: ``hermes_cli/plugins_discovery.py:gate_manifest``), in the file as written and,
+      where Hermes can say it, as Hermes loads it (the administrator's managed overlay can replace either list; where
+      Hermes cannot say how it loads the file, :func:`effective_findings` names that, not this rule).
+
+    Whether the code in that folder is this plugin's, which version it is, and whether it imports are not checked:
+    whoever can write the profile's home can change it (the same holds for every file of the home). One rule for the
+    member-profile check (:func:`home_problems`) and for the withdrawal (``withdraw.lost_second_line``)."""
+    profile = Path(home).name
+    problems = []
+    folder = Path(home) / "plugins" / PLUGIN
+    why = _copy_problem(folder)
+    if why:
+        install = f"hermes -p {profile} plugins install {INSTALL_SOURCE} --enable"
+        try:
+            linked, present = folder.is_symlink(), folder.is_symlink() or folder.exists()
+        except OSError:
+            linked, present = False, True
+        remedy = (f"point the link at a copy of the plugin, or remove it and install: {install}" if linked
+                  else f"remove it, or install over it: {install} --force" if present else f"install it: {install}")
+        problems.append(f"the plugin is not installed in its home ({folder} {why}): {_NO_SECOND_LINE}; {remedy}")
+    why = _enable_problem(config, "")
+    if why:
+        problems.append(f"{why}: {_NO_SECOND_LINE}; hermes -p {profile} plugins enable {PLUGIN}")
+    elif config is not None and hermes_api.hermes_available():
+        loaded = hermes_api.effective_config(config)
+        why = _enable_problem(loaded, " as Hermes loads it") if loaded is not None else None
+        if why:
+            problems.append(f"{why}: {_NO_SECOND_LINE}; the administrator's managed overlay sets that list, which "
+                            f"the profile's config.yaml cannot change: {PLUGIN} belongs in plugins.enabled there, not "
+                            "in plugins.disabled")
+    return problems
+
+
+def _enable_problem(config: Any, where: str) -> Optional[str]:
+    """Why Hermes would not load the plugin by ``config``'s plugin lists (``where``: which view), or None."""
+    section = config.get("plugins") if isinstance(config, dict) else None
+    section = section if isinstance(section, dict) else {}
+    enabled = section.get("enabled")
+    if not isinstance(enabled, list) or PLUGIN not in [entry for entry in enabled if isinstance(entry, str)]:
+        return f"the plugin is not in its plugins.enabled{where}"
+    if PLUGIN in _listed(section.get("disabled")):
+        return f"its plugins.disabled names the plugin{where}, and Hermes' disable wins over plugins.enabled"
+    return None
+
+
+def _copy_problem(folder: Path) -> Optional[str]:
+    """Why ``folder`` does not hold a copy of the plugin Hermes would load, or None."""
+    manifest, entry = folder / "plugin.yaml", folder / "__init__.py"
+    try:
+        if not folder.exists():
+            return "does not exist"
+        if not folder.is_dir():
+            return "is not a folder"
+        if not manifest.is_file():
+            return "holds no plugin.yaml"
+        if not entry.is_file():
+            return "holds no __init__.py"
+    except OSError as exc:
+        return f"cannot be read ({exc.__class__.__name__})"
+    data = hermes_api.read_yaml_cached(manifest, limit=hermes_api.SMALL_FILE_LIMIT)
+    if data is None:
+        return "holds a plugin.yaml the plugin cannot read"
+    if str(data.get("name") or "").strip() != PLUGIN:
+        return f"holds a plugin.yaml that does not name {PLUGIN}"
+    return None
 
 
 UNREGISTERED_TEXT = ("where the plugin's toolset is not registered (the plugin not loaded for the profile, or its tool "

@@ -11,13 +11,13 @@ and the finding says how to install or enable the plugin (``hermes -p <profile> 
 
 from __future__ import annotations
 
-import pytest
+import shutil
+
 from fakes.hermes_homes import install_plugin
 from unit.test_restricted import check, world  # noqa: F401  (fixture)
 
 from dsp.managed import restricted
 
-pytestmark = pytest.mark.red("DP-04")
 PLUGIN = "ctx_discord_policy"
 
 
@@ -26,7 +26,8 @@ def _install(world, name="members"):
 
 
 def test_a_member_profile_without_the_plugin_installed_fails_with_how_to_install_it(world):
-    result = check(world)                      # the fixture enables the plugin but never installs it
+    shutil.rmtree(world.home("members") / "plugins" / PLUGIN)    # the fixture's copy; the plugin stays enabled
+    result = check(world)
     assert not result.ok, "a member profile without the plugin's copy passes the check"
     assert any("plugins install" in p for p in result.problems), result.problems
     assert restricted.second_line_problems(world.home("members"), world.read("members"))

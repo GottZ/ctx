@@ -8,6 +8,8 @@ import time
 
 import pytest
 
+from contract.test_without_plugin import install_in
+
 OP, GUILD, ROLE = "910000000000000001", "920000000000000001", "940000000000000001"
 
 ORIGINAL = """\
@@ -44,6 +46,7 @@ def root(hermes, tmp_path, monkeypatch):
     from hermes_cli.profiles import create_profile
 
     create_profile("members", no_alias=True, no_skills=True, seed_model=False)
+    install_in(root / "profiles" / "members")
     return root
 
 
