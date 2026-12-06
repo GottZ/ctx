@@ -251,6 +251,7 @@ func writeKeysetError(w http.ResponseWriter, r *http.Request, err error) {
 	var (
 		quota   *store.KeysetQuotaError
 		refusal *store.KeysetRefusal
+		taken   *store.KeysetLabelRefusal
 	)
 	switch {
 	case errors.As(err, &quota):
@@ -265,7 +266,13 @@ func writeKeysetError(w http.ResponseWriter, r *http.Request, err error) {
 			"error": "not a scope of this tenant: " + refusal.Subject})
 	case errors.As(err, &refusal) && errors.Is(refusal.Err, store.ErrKeysetLabelProtected):
 		writeJSON(w, http.StatusConflict, map[string]any{"success": false,
-			"error": "replace_label: an active key labelled " + fmt.Sprintf("%q", refusal.Subject) + " is not a member key; revoke it with api-key-delete"})
+			"error":  "replace_label: an active key labelled " + fmt.Sprintf("%q", refusal.Subject) + " is not a member key; revoke it with api-key-delete",
+			"labels": []string{refusal.Subject}})
+	case errors.As(err, &taken):
+		// The same form as the refusal above: 409, the text, the labels.
+		writeJSON(w, http.StatusConflict, map[string]any{"success": false,
+			"error":  "an active key of the tenant already carries the label " + quotedLabels(taken.Labels) + "; name replace_label to replace it",
+			"labels": taken.Labels})
 	case errors.Is(err, store.ErrWriteScopeNotAllowed):
 		// write_scopes ⊄ allowed_scopes ∪ {home_scope} (078, E4b): a blind writer.
 		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": err.Error()})
@@ -280,4 +287,13 @@ func writeKeysetError(w http.ResponseWriter, r *http.Request, err error) {
 	default:
 		writeAdminFailure(w, r, "manage: keyset-provision failed", err, writeOutcome(err), "keyset provision failed")
 	}
+}
+
+// quotedLabels lists labels for a refusal's text: quoted, comma-separated.
+func quotedLabels(labels []string) string {
+	q := make([]string, len(labels))
+	for i, l := range labels {
+		q[i] = fmt.Sprintf("%q", l)
+	}
+	return strings.Join(q, ", ")
 }

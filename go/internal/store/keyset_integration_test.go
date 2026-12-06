@@ -267,6 +267,89 @@ func TestKeysetDefaultTenantKeyHasNoImplicitShared(t *testing.T) {
 	}
 }
 
+// TestKeysetLabelIsCheckedUnderTheLock: another key write of the tenant
+// commits an active key of the set's label while the set waits for the
+// tenant lock. Checked under the lock, the set (without replace_label) is
+// refused and nothing of it exists; checked before it, the set would add a
+// second active key of the label.
+func TestKeysetLabelIsCheckedUnderTheLock(t *testing.T) {
+	ctx := context.Background()
+	pool := testdb.SetupTestDB(t)
+	tid := freshTenant(t, ctx, pool, "ks-lbl")
+	ksScope(t, pool, "ks-lbl:a", tid)
+	err := ownerInterleave(ctx, t, pool, tid,
+		func(tx pgx.Tx) {
+			if _, err := tx.Exec(ctx, `WITH p AS (INSERT INTO context_principals (display_name) VALUES ('ks-lbl-label') RETURNING id)
+				INSERT INTO context_api_keys (key_hash, label, home_scope, tenant_id, principal_id)
+				SELECT 'ks-lbl-hash', 'ks-lbl-label', 'ks-lbl:a', $1::uuid, p.id FROM p`, tid); err != nil {
+				t.Fatal(err)
+			}
+		},
+		func() error {
+			_, err := store.ProvisionKeyset(ctx, pool, tid, []string{"ks-lbl:b"}, []store.KeysetKey{ksKey("ks-lbl-label", "ks-lbl:a", false)}, store.AuditStamp{})
+			return err
+		})
+	var lr *store.KeysetLabelRefusal
+	if !errors.Is(err, store.ErrKeysetLabelTaken) || !errors.As(err, &lr) || fmt.Sprint(lr.Labels) != "[ks-lbl-label]" {
+		t.Errorf("a key of the label committed while the set waited: err %v, want ErrKeysetLabelTaken naming the label", err)
+	}
+	if n := ksActive(t, pool, tid, "ks-lbl-label"); n != 1 {
+		t.Errorf("%d active key(s) with the label, want the committed one alone", n)
+	}
+	var scopes int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM context_tenant_scopes WHERE scope = 'ks-lbl:b'`).Scan(&scopes); err != nil || scopes != 0 {
+		t.Errorf("the refused set left its scope behind (%d, err %v)", scopes, err)
+	}
+}
+
+// TestKeysetConcurrentFirstRunsLeaveOneActiveKey: two callers provision the
+// same label without replace_label at the same time, round after round (two
+// machines running the same first set). Serialised by the tenant lock, one
+// set goes through and the other is refused — never two active keys of one
+// label.
+func TestKeysetConcurrentFirstRunsLeaveOneActiveKey(t *testing.T) {
+	ctx := context.Background()
+	pool := testdb.SetupTestDB(t)
+	tid := freshTenant(t, ctx, pool, "ks-first")
+	ksScope(t, pool, "ks-first:a", tid)
+	if _, err := pool.Exec(ctx, `UPDATE context_tenants SET max_keys = NULL WHERE id = $1::uuid`, tid); err != nil {
+		t.Fatal(err)
+	}
+	for round := range 12 {
+		label := fmt.Sprintf("ks-first-%02d", round)
+		var wg sync.WaitGroup
+		start := make(chan struct{})
+		errs := make([]error, 2)
+		for i := range errs {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				_, errs[i] = store.ProvisionKeyset(ctx, pool, tid, nil, []store.KeysetKey{ksKey(label, "ks-first:a", false)}, store.AuditStamp{})
+			}()
+		}
+		close(start)
+		wg.Wait()
+		ok, refused := 0, 0
+		for i, err := range errs {
+			switch {
+			case err == nil:
+				ok++
+			case errors.Is(err, store.ErrKeysetLabelTaken):
+				refused++
+			default:
+				t.Fatalf("round %d caller %d: %v", round, i, err)
+			}
+		}
+		if ok != 1 || refused != 1 {
+			t.Fatalf("round %d: %d set(s) through, %d refused, want 1 and 1", round, ok, refused)
+		}
+		if n := ksActive(t, pool, tid, label); n != 1 {
+			t.Fatalf("round %d: %d active key(s) with the label, want 1", round, n)
+		}
+	}
+}
+
 // TestKeysetConcurrentReplacementsLeaveOneActiveKey: two callers provision
 // the same label with replace_label at the same time, round after round.
 // Serialised by the tenant lock, every round ends with exactly one active key
@@ -369,4 +452,37 @@ func TestKeysetSixtyFourCost(t *testing.T) {
 	if err := pool.QueryRow(ctx, `SELECT count(*) FROM context_api_keys WHERE tenant_id = $1::uuid AND active AND label LIKE 'hermes:%'`, tid).Scan(&active); err != nil || active != 64 {
 		t.Errorf("%d active set keys after the second run (err %v), want 64", active, err)
 	}
+
+	// Without replace_label the set's labels are checked against the tenant's
+	// active keys under the lock: 64 free labels (the check finds nothing),
+	// then the same 64 again (the check finds all of them and refuses).
+	fresh := make([]store.KeysetKey, 64)
+	labels := make([]string, 64)
+	for i := range fresh {
+		labels[i] = fmt.Sprintf("hermes:discord:%d:g%02d", 2000+i, i)
+		fresh[i] = store.KeysetKey{Label: labels[i], HomeScope: scopes[i], AllowedScopes: []string{"ks-cost:main"}, ScopeNarrowing: "required"}
+	}
+	t0 := time.Now()
+	if _, err := store.ProvisionKeyset(ctx, pool, tid, scopes, fresh, store.AuditStamp{}); err != nil {
+		t.Fatalf("64 free labels without replace_label: %v", err)
+	}
+	t.Logf("keyset of 64 scopes and 64 keys without replace_label (label check, no conflict): %v", time.Since(t0))
+	t0 = time.Now()
+	if _, err := store.ProvisionKeyset(ctx, pool, tid, scopes, fresh, store.AuditStamp{}); !errors.Is(err, store.ErrKeysetLabelTaken) {
+		t.Fatalf("the same 64 labels again: err %v, want ErrKeysetLabelTaken", err)
+	}
+	t.Logf("the same set again, refused by the label check (64 labels taken): %v", time.Since(t0))
+	rows, err = pool.Query(ctx, `EXPLAIN (ANALYZE, BUFFERS) SELECT array_agg(DISTINCT label ORDER BY label) FROM context_api_keys
+		  WHERE tenant_id = $1::uuid AND active AND label = ANY($2::text[])`, tid, labels)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for rows.Next() {
+		var line string
+		if err := rows.Scan(&line); err != nil {
+			t.Fatal(err)
+		}
+		t.Logf("plan of the label check: %s", line)
+	}
+	rows.Close()
 }

@@ -16,6 +16,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strings"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -74,6 +75,26 @@ var ErrKeysetScopeOutsideTenant = errors.New("store: not a scope of this tenant"
 // server-admin revokes a server-admin key). Refused, whoever calls.
 var ErrKeysetLabelProtected = errors.New("store: replace_label names an active key that is not a member key")
 
+// ErrKeysetLabelTaken: a key of the set without replace_label carries a label
+// an active key of the tenant already carries. Two active keys of one label
+// would leave a client that binds a key by its label (whoami.label) to either
+// of them; a set that means to take a label over names replace_label. A
+// deactivated key of the label does not count (a set after a revoke goes
+// through). Refused, whoever calls; nothing of the set is written.
+var ErrKeysetLabelTaken = errors.New("store: an active key of the tenant already carries the label")
+
+// KeysetLabelRefusal names every label of the set an ErrKeysetLabelTaken is
+// about, sorted — the caller's own labels, never a key's value.
+type KeysetLabelRefusal struct {
+	Err    error
+	Labels []string
+}
+
+func (e *KeysetLabelRefusal) Error() string {
+	return e.Err.Error() + ": " + strings.Join(e.Labels, ", ")
+}
+func (e *KeysetLabelRefusal) Unwrap() error { return e.Err }
+
 // KeysetRefusal carries which scope or label a refusal is about
 // (ErrKeysetScopeOutsideTenant, ErrKeysetLabelProtected) — the caller's own
 // input, never another tenant's row.
@@ -115,21 +136,24 @@ func (e *KeysetQuotaError) Unwrap() error {
 //     UpdateApiKey, DeleteApiKey) and read status, max_scopes and max_keys
 //     from it under the lock. Absent ⇒ ErrTenantNotFound, offboarding ⇒
 //     ErrTenantOffboarding.
-//  2. Every scope of the list is the tenant's (kept) or nobody's (created);
+//  2. A key without replace_label may not carry a label an active key of the
+//     tenant carries (KeysetLabelRefusal, ErrKeysetLabelTaken) — checked
+//     before anything of the set is written; a deactivated key does not count.
+//  3. Every scope of the list is the tenant's (kept) or nobody's (created);
 //     every scope a key names is the tenant's or created by the set
 //     (ErrKeysetScopeOutsideTenant otherwise). The tenant's scope count plus
 //     the new ones may not pass max_scopes (KeysetQuotaError). The new
 //     scopes' groups of migration 176 are locked in sorted order before the
 //     one INSERT of all of them.
-//  3. replace_label: the tenant's active keys with a replaced label are
+//  4. replace_label: the tenant's active keys with a replaced label are
 //     deactivated — all member keys, or ErrKeysetLabelProtected.
-//  4. The tenant's active keys (after 3) plus the set may not pass max_keys.
-//  5. Each key through insertApiKeyTx, the one INSERT path of a key: its own
+//  5. The tenant's active keys (after 4) plus the set may not pass max_keys.
+//  6. Each key through insertApiKeyTx, the one INSERT path of a key: its own
 //     principal, role member, the audit row of the stamp.
 //
 // Every value a decision reads is read after the lock, in a statement of its
 // own (READ COMMITTED: a write that held the lock is seen). A failure anywhere
-// — a refusal of steps 2 to 4, a key insertApiKeyTx refuses (write_scopes ⊄
+// — a refusal of steps 2 to 5, a key insertApiKeyTx refuses (write_scopes ⊄
 // allowed_scopes ∪ {home_scope}, a scope_narrowing other than optional and
 // required), a database error — rolls the whole set back.
 func ProvisionKeyset(ctx context.Context, pool *pgxpool.Pool, tenantID string, scopes []string, keys []KeysetKey, stamp AuditStamp) (Keyset, error) {
@@ -142,6 +166,9 @@ func ProvisionKeyset(ctx context.Context, pool *pgxpool.Pool, tenantID string, s
 				return err
 			}
 			if err := stampAudit(ctx, tx, stamp); err != nil {
+				return err
+			}
+			if err := keysetLabelsTakenTx(ctx, tx, tenantID, keys); err != nil {
 				return err
 			}
 			listed, err := keysetScopesTx(ctx, tx, tenantID, scopes, keys, maxScopes)
@@ -306,6 +333,39 @@ func keysetScopesTx(ctx context.Context, tx pgx.Tx, tenantID string, scopes []st
 		return nil, fmt.Errorf("store: keyset scope insert: %w", err)
 	}
 	return listed, nil
+}
+
+// keysetLabelsTakenSQL lists, sorted, the labels of a set that an active key
+// of the tenant already carries.
+const keysetLabelsTakenSQL = `SELECT coalesce(array_agg(DISTINCT label::text ORDER BY label::text), '{}'::text[])
+  FROM context_api_keys
+ WHERE tenant_id = $1::uuid AND active AND label = ANY($2::text[])`
+
+// keysetLabelsTakenTx refuses the set when a key of it without replace_label
+// carries a label an active key of the tenant already carries
+// (ErrKeysetLabelTaken, every such label named). It reads under the tenant
+// lock, which every key write of the tenant takes first, so a key of the
+// label committed by a concurrent set or api-key-create is seen; and it runs
+// before the set writes anything. Without it two runs of one set — two
+// machines, a repeated first run — would leave two active keys of one label.
+func keysetLabelsTakenTx(ctx context.Context, tx pgx.Tx, tenantID string, keys []KeysetKey) error {
+	var labels []string
+	for _, k := range keys {
+		if !k.ReplaceLabel {
+			labels = append(labels, k.Label)
+		}
+	}
+	if len(labels) == 0 {
+		return nil
+	}
+	var taken []string
+	if err := tx.QueryRow(ctx, keysetLabelsTakenSQL, tenantID, labels).Scan(&taken); err != nil {
+		return fmt.Errorf("store: keyset label check: %w", err)
+	}
+	if len(taken) > 0 {
+		return &KeysetLabelRefusal{Err: ErrKeysetLabelTaken, Labels: taken}
+	}
+	return nil
 }
 
 // keysetReplaceTx deactivates the tenant's active keys whose label a key of
