@@ -346,7 +346,7 @@ def world(tmp_path_factory):
             mp.setenv("CTX_BASE_URL", URL)
             runs["members-1"] = _provision(homes["members"], SERVER_A, "members", "members", "--emit-yaml")
             first_key = _env_value(homes["members"], "CTX_KEY_111_MEMBERS")
-            runs["members-2"] = _provision(homes["members"], SERVER_A, "members", "members")
+            runs["members-2"] = _provision(homes["members"], SERVER_A, "members", "members", "--replace")
             runs["mods"] = _provision(
                 homes["mods"], SERVER_A, "mods", "mods", "--read", layout_a["members"].split(":")[-1]
             )

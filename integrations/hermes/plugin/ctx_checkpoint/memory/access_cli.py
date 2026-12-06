@@ -195,6 +195,11 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     provision.add_argument("--roles", default="", help="Role ids of the group, for --emit-yaml and /policy group")
     provision.add_argument("--users", default="", help="User ids of the group, for --emit-yaml and /policy group")
     provision.add_argument("--emit-yaml", action="store_true", help="Also print the group entry with its fields")
+    provision.add_argument(
+        "--replace",
+        action="store_true",
+        help="Rotate the key of this same group: a new key in the .env, the earlier one deactivated (no other group)",
+    )
     reset = subs.add_parser("reset-marker", help="Lower this profile's markers (it served restricted/governed groups)")
     reset.add_argument("--profile", help="The profile (shown; the markers are this profile's)")
     reset.add_argument("--restricted", action="store_true", help="Lower restricted_seen")
@@ -754,6 +759,26 @@ def _cmd_provision(args: argparse.Namespace, home: str) -> int:
         missing = "the ctx server URL (CTX_BASE_URL or rest_base_url)" if not url else args.admin_key_env
         print(f"  ✗ {missing} is not set; nothing was sent")
         return 1
+    try:
+        conflict = _key_conflict(
+            url,
+            admin_key,
+            label=label,
+            own=own,
+            variable=variable,
+            env_value=_env_values(home).get(variable, ""),
+            replace=args.replace,
+        )
+    except ValueError:  # a URL CtxClient does not take (no http(s), no host)
+        print(f"  ✗ {_status.display_url(url) or url!r} is no http(s) URL of a ctx server; nothing was sent")
+        return 1
+    except _client.CtxApiError as exc:
+        cause = _status.redact_error(exc, (admin_key,))
+        print(f"  ✗ ctx did not list the tenant's keys ({cause}); nothing was created")
+        return 1
+    if conflict:
+        print(f"  ✗ {conflict}. Nothing was created")
+        return 1
     request = {
         "action": "keyset-provision",
         "data": {
@@ -821,6 +846,68 @@ def _cmd_provision(args: argparse.Namespace, home: str) -> int:
     print(f"  {_REVOKE}")
     _print_fields(platform, scope_id, profile, group, fields, roles, users, emit_yaml=args.emit_yaml)
     return rc
+
+
+def _env_values(home: str) -> dict[str, str]:
+    """The variables of the home's ``.env`` with their values (Hermes' tokenizer; never printed)."""
+    path = Path(home) / ".env"
+    if not path.is_file():
+        return {}
+    try:
+        from agent.secret_scope import load_env_file
+
+        return {str(name): str(value) for name, value in load_env_file(path).items()}
+    except Exception:
+        return {}
+
+
+def _key_conflict(
+    url: str, admin_key: str, *, label: str, own: str, variable: str, env_value: str, replace: bool
+) -> str:
+    """Why this set would replace something it must not, from ctx's own list of the tenant's active keys
+    (``api-key-list`` with the tenant-admin key; ``""``: nothing). A key serves one group per server and
+    profile: its label names them, its home is the group's scope. Refused: (1) the label's key homed in
+    another group's scope; (2) the group's scope homing a key of another label (another server, profile
+    or group whose name maps to the same scope); (3) without *replace*, a key of this group in the
+    ``.env`` already (rotation is asked for, not done by a repeat). A run that stopped before its
+    ``.env`` line finds its key at ctx and none in the ``.env``: it repeats."""
+    who = _client.CtxClient(url, admin_key, timeout=REQUEST_TIMEOUT_S).whoami()
+    slug = who.get("tenant_slug") if isinstance(who, Mapping) and who.get("success") is not False else None
+    if not isinstance(slug, str) or not access.SLUG_PATTERN.match(slug):
+        raise _client.CtxApiError("whoami of the tenant-admin key names no tenant")
+    listed = _manage_once(url, admin_key, {"action": "api-key-list", "data": {"active_only": True}})
+    keys = listed.get("keys")
+    if listed.get("success") is not True or not isinstance(keys, list):
+        raise _client.CtxApiError(f"api-key-list answered no list ({str(listed.get('error') or '')[:120]})")
+    mine = [
+        key
+        for key in keys
+        if isinstance(key, Mapping)
+        and key.get("active") is not False
+        and str(key.get("home_scope") or "").startswith(f"{slug}:")
+    ]
+    target = f"{slug}:{own}"
+    for key in mine:
+        if key.get("label") == label and key.get("home_scope") != target:
+            return (
+                f"the key {label} of this server and profile is homed in {key.get('home_scope')}, the scope of "
+                f"another group: a key serves one group per server and profile, so give this group another "
+                f"profile (or deactivate that key first if its group is gone)"
+            )
+    for key in mine:
+        if key.get("home_scope") == target and key.get("label") != label:
+            return (
+                f"{target} is the home of the key {key.get('label') or '(no label)'}: another group of this server "
+                f"uses that scope (group names that differ only in _ and - share it); give this group another name"
+            )
+    if env_value and not replace:
+        held = any(key.get("label") == label for key in mine)
+        where = f"its key {label} is active at ctx" if held else f"ctx has no active key {label}"
+        return (
+            f"{variable} in the profile's .env holds a key for this server and profile already ({where}); "
+            f"--replace makes a new key for this same group and deactivates the earlier one"
+        )
+    return ""
 
 
 def _full_name(scope: str) -> str:

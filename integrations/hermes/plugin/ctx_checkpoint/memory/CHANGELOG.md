@@ -47,7 +47,9 @@ older server a group binding is off and the profile's own connection works as be
 - **Operator tools and status** (`access_cli.py`, `status.py`): `hermes ctx_checkpoint access status |
   check | provision | reset-marker`; a status file per binding (`ctx_state/access/`) with the outcome of
   its base blocks; `hermes memory status` is not ok while a binding is off for another reason than
-  its group's own fields.
+  its group's own fields. `provision` replaces no key silently: it asks ctx for the tenant's keys first
+  and refuses a second group of a server and profile and a scope another key homes; the same group
+  again needs `--replace` while its key is in the `.env`.
 - Fixed before release: the state pruning (`state_retention_days`) deleted the markers after 30 days
   and a session whose root id was `access-mode` wrote its fact ledger over them (both kept now); a
   status write that failed could abort `initialize` (guarded); an id prefix of several blocks in

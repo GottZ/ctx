@@ -52,7 +52,7 @@ NARROWED_ROUTES = frozenset(
 )
 NARROWED_ACTIONS = frozenset({"get", "type-list"})
 # The actions of /api/manage the fake answers; ctx knows more, the plugin sends no other.
-MANAGE_ACTIONS = frozenset({"get", "type-list", "keyset-provision"})
+MANAGE_ACTIONS = frozenset({"get", "type-list", "keyset-provision", "api-key-list"})
 MAX_READ_SCOPES = 8
 MAX_IDS = 16
 MIN_ID_PREFIX = 8  # store.MinIDPrefixLen
@@ -473,8 +473,35 @@ class FakeCtx:
         # the text of the server-admin tier (go:manage_table.go:254, :394-397; auth/role.go:52-81).
         if key.role not in ("owner", "admin") and not key.admin:
             return 403, {"success": False, "error": "admin key required"}, echo
+        if action == "api-key-list":
+            return 200, self._api_key_list(key, body), echo
         status, payload = self._keyset_provision(key, body)
         return status, payload, echo
+
+    def _api_key_list(self, caller: FakeKey, body: Mapping[str, Any]) -> dict[str, Any]:
+        """``api-key-list`` (go:context_manage.go handleApiKeyList, store.ListApiKeys): the caller's
+        tenant (a ctx server admin: every tenant), active keys unless ``data.active_only`` is false,
+        newest first; no plaintext, no tenant field."""
+        data = body.get("data") if isinstance(body.get("data"), dict) else {}
+        active_only = data.get("active_only") is not False
+        with self.lock:
+            keys = list(self.keys.values())
+        listed = [
+            {
+                "id": key.id,
+                "label": key.label,
+                "home_scope": key.home,
+                "allowed_scopes": list(key.allowed),
+                "tenant_role": key.role,
+                "write_scopes": list(key.write_scopes),
+                "scope_narrowing": key.scope_narrowing,
+                "active": key.active,
+                "created_at": NOW,
+            }
+            for key in reversed(keys)
+            if (caller.admin or key.tenant == caller.tenant) and (key.active or not active_only)
+        ]
+        return {"success": True, "keys": listed}
 
     # -- get (C-4: go:get_ids.go; the single get: go:context_manage.go:436-560) -------------------
 

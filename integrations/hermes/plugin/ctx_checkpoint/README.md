@@ -583,30 +583,35 @@ takes `-p`/`--profile` before the plugin sees it). The plugin never reads the co
   blocks (E6) or the store client of `store`, and says so; `access status` shows what the hook did
   with the base blocks. Lists take comma-separated values (`--field read=t:d…-k,t:d…-faq`);
   `ctx_checkpoint.` before a field name is optional.
-- `access provision --server <platform>:<id> --group <name> --admin-key-env <VAR> [--profile <p>]
+- - `access provision --server <platform>:<id> --group <name> --admin-key-env <VAR> [--profile <p>]
   [--read <scope> …] [--per-community] [--base-url-env CTX_BASE_URL_<…>] [--roles <ids>] [--users <ids>]
-  [--emit-yaml]` — sets up ctx for a restricted group: names the group's scopes and the key's label
-  (`hermes:<platform>:<server>:<profile>`), creates the scopes and a member key that requires narrowing
-  in one `keyset-provision` call with the tenant-admin key from `<VAR>` (read, sent once, never stored
-  or printed; a key that requires narrowing cannot be that admin key), writes the new key as one line
-  `CTX_KEY_<server>_<PROFILE>=…` into the profile's `.env` (mode 0600, every other line kept, an older
-  line for the same variable replaced), sets `memory.ctx_checkpoint.ungoverned: local` (an `off`
-  stays), and prints the `/policy field` line for an existing group and the `/policy group` line for a
-  new one; `--emit-yaml` adds the whole group entry with its fields for `gateway.access_groups` (one
-  write, so the group never exists without its fields). A `--read` scope must already be a scope of the
-  tenant. Nothing is written when ctx refuses (a 4xx answer; a reached `max_keys` or `max_scopes`
-  answers 429). Without a clear answer (no answer in time, a 5xx or a proxy error) the set may have
-  been created and the earlier key of the label may already be inactive: run the same command again —
-  `replace_label` deactivates the key of the earlier run, so one key per label stays active and lands
-  in the `.env`. The `.env` is read again just before the write, so a line another writer added
+  [--emit-yaml] [--replace]` — sets up ctx for a restricted group: names the group's scopes and the
+  key's label (`hermes:<platform>:<server>:<profile>`), creates the scopes and a member key that
+  requires narrowing in one `keyset-provision` call with the tenant-admin key from `<VAR>` (read, sent
+  once, never stored or printed; a key that requires narrowing cannot be that admin key), writes the new
+  key as one line `CTX_KEY_<server>_<PROFILE>=…` into the profile's `.env` (mode 0600, every other line
+  kept), sets `memory.ctx_checkpoint.ungoverned: local` (an `off` stays), and prints the `/policy field`
+  line for an existing group and the `/policy group` line for a new one; `--emit-yaml` adds the whole
+  group entry with its fields for `gateway.access_groups` (one write, so the group never exists without
+  its fields). A `--read` scope must already be a scope of the tenant. It replaces nothing silently:
+  before the set is made it asks ctx for the tenant's active keys (`api-key-list`) and refuses, naming
+  what is there, a second group for a server and profile whose key another group's scope homes (one key
+  per server and profile: give the second group a profile of its own) and a group whose scope is the
+  home of another key (another group of the server whose name maps to the same scope); the same group
+  again is refused while its key is in the profile's `.env`, and `--replace` rotates it (a new key, the
+  earlier one deactivated). Nothing is written when ctx refuses (a 4xx answer; a reached `max_keys` or
+  `max_scopes` answers 429). Without a clear answer (no answer in time, a 5xx or a proxy error) the set
+  may have been created and the earlier key of the label may already be inactive: run the same command
+  again — `replace_label` deactivates the key of the earlier run, so one key per label stays active and
+  lands in the `.env`. The `.env` is read again just before the write, so a line another writer added
   meanwhile stays. Sessions bound with an earlier key lose ctx until their agent is rebuilt; raising
   `ctx_checkpoint.base_rev` of the group rebuilds them at once. Refused before any request: a server id
   or group name no scope or variable name can hold, a `--profile` other than the profile the command
   runs in where the home's profile name is known (`…/profiles/<name>` or the account's default home; run
-  it with `hermes -p <profile>`), a URL that is no http(s) URL, a profile URL of plain
-  `http://` to a host outside this computer and the local network (the admin key would travel
-  unencrypted). Keep the tenant-admin key in the shell's environment for this one command; the command
-  warns when it finds it in the profile's `.env`.
+  it with `hermes -p <profile>`), a URL that is no http(s) URL, a profile URL of plain `http://` to a
+  host outside this computer and the local network (the admin key would travel unencrypted). Keep the
+  tenant-admin key in the shell's environment for this one command; the command warns when it finds it
+  in the profile's `.env`.
 - `access reset-marker --restricted | --governed [--profile <p>]` — lowers the named marker(s) of the
   profile (they only rise by themselves); refuses a `--profile` other than the one it runs in (where the
   home's profile name is known). Do this
@@ -615,11 +620,12 @@ takes `-p`/`--profile` before the plugin sees it). The plugin never reads the co
 
 Scope names (one tenant per operator, the default): `d<server id in base 36>-k` for the server's
 knowledge and `d<server id in base 36>-<group>` for the group, at most 24 characters; `_` in a group
-name becomes `-`, so `a_b` and `a-b` get the same scope name (refused only when one command names both:
-give one of them another name); a group part longer than 9 characters is cut and ends in a 4-character
-hash. With `--per-community` (a tenant of this server alone): `k` and `<group>`. The key's label and
-variable name the server and the profile, not the group: one key per server and profile, so `provision`
-for a second group served by the same profile replaces the key of the first.
+name becomes `-`, so `a_b` and `a-b` get the same scope name (refused within one command, and across
+runs because `provision` asks ctx which key homes that scope: give one of them another name); a group
+part longer than 9 characters is cut and ends in a 4-character hash. With `--per-community` (a tenant of
+this server alone): `k` and `<group>`. The key's label and variable name the server and the profile, not
+the group: one key per server and profile, so `provision` refuses a second group served by the same
+profile on that server and names the key of the first.
 
 Warnings of `access check`:
 

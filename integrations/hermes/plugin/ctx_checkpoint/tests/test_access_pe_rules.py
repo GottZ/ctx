@@ -453,7 +453,7 @@ def test_provision_writes_one_env_line_0600_and_keeps_every_other_line(admin, ca
     before = "FOO=bar\n# a comment\nCTX_KEY_111_MEMBERS=old-value\nexport OTHER='x y'\nCTX_KEY_111_MEMBERS=older\n"
     (home / ".env").write_text(before, encoding="utf-8")
     os.chmod(home / ".env", 0o644)
-    assert _provision(home) == 0
+    assert _provision(home, "--replace") == 0
     (key,) = [k for k in _new_keys(fake) if k.active]
     after = (home / ".env").read_text(encoding="utf-8")
     assert after == f"FOO=bar\n# a comment\nCTX_KEY_111_MEMBERS={key.secret}\nexport OTHER='x y'\n"
@@ -499,7 +499,7 @@ def test_provision_sets_ungoverned_local_in_its_own_profile_and_keeps_off(admin)
     assert _provision(home) == 0
     assert acc.load_settings(str(home))["ungoverned"] == "local"
     (home / "config.yaml").write_text("memory:\n  ctx_checkpoint:\n    ungoverned: 'off'\n", encoding="utf-8")
-    assert _provision(home) == 0
+    assert _provision(home, "--replace") == 0
     assert acc.load_settings(str(home))["ungoverned"] == "off"
 
 
@@ -596,8 +596,9 @@ def test_provision_keeps_a_line_another_writer_added_while_ctx_answered(admin, m
 
     def answer_while_another_writes(url, key, payload):
         answer = real(url, key, payload)
-        with open(home / ".env", "a", encoding="utf-8") as handle:
-            handle.write("WRITTEN_MEANWHILE=1\n")
+        if payload.get("action") == "keyset-provision":
+            with open(home / ".env", "a", encoding="utf-8") as handle:
+                handle.write("WRITTEN_MEANWHILE=1\n")
         return answer
 
     monkeypatch.setattr(cli, "_manage_once", answer_while_another_writes)
