@@ -407,6 +407,41 @@ def test_the_retry_after_a_429_is_not_sent_once_another_call_of_the_client_lost_
     assert fake.count("/api/search") == 2, "A's first attempt and B's, no retry"
 
 
+# -- a group that reads nothing is bound only on a narrowed proof of the client it writes with -----
+# (#4816373564)
+
+SOLO = "t:d111-solo"
+SOLO_KEY = "ctx_solo_key"
+
+
+def _solo(fake, host, home, **fields):
+    """An unrestricted group whose key reads only its home scope and names no read or write: its read
+    set is empty, so it has no read client."""
+    fake.add_key(secret=SOLO_KEY, tenant="t", home=SOLO)
+    host.secrets.set_base({**host.secrets.var.get(), "CTX_KEY_111_SOLO": SOLO_KEY})
+    return _ops(home, {"key": "CTX_KEY_111_SOLO", **fields})
+
+
+def test_a_group_that_reads_nothing_is_not_bound_on_a_server_without_narrowing(world):
+    fake, host, home = world
+    fake.without_c1 = True
+    provider = _solo(fake, host, home)
+    assert provider._group is None or provider._group.read_client is None
+    assert not provider._active, "bound without any narrowed answer"
+    assert provider.get_tool_schemas() == [] and provider.system_prompt_block() == ""
+    assert provider._access_off.startswith("group binding refused"), provider._access_off
+
+
+@pytest.mark.parametrize(("capture", "kind"), [(None, "write"), (False, "store")])
+def test_a_group_that_reads_nothing_is_bound_on_the_proof_of_its_write_or_store_client(world, capture, kind):
+    fake, host, home = world
+    fields = {} if capture is None else {"capture": capture}
+    provider = _solo(fake, host, home, **fields)
+    assert provider._active and provider._group.read_client is None
+    assert kind in provider._group.proven, "the client's own proof is the group's"
+    assert [s["name"] for s in provider.get_tool_schemas()] == ["ctx_store"]
+
+
 def ah_home():
     """The serving profile's home the base-block hook reads (``get_hermes_home``: the test's HERMES_HOME)."""
     import os

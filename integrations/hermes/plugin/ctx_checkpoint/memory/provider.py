@@ -974,8 +974,9 @@ class CtxMemoryProvider(MemoryProvider):
         narrowing's ``whoami`` and, for a restricted group, the key's unnarrowed one, judged by
         ``narrowing.evaluate`` (E2 to E5, E7) with what this binding expects. The binding becomes
         active, stays pending (no answer in time: asked again in the background) or goes off (a rule,
-        a refusal: until the next agent build). A group that reads nothing proves itself with its
-        writes (:meth:`_client_proven`)."""
+        a refusal: until the next agent build). A group that reads nothing (no read set) is proven by the
+        narrowed ``whoami`` of the client it writes with (the write client, else the store client), judged
+        as that client's own proof (:meth:`_client_proven`), which then holds too."""
         context = group.context
         deadline = self._now() + float(self._access_settings.get("verify_timeout_s") or 3)
 
@@ -984,13 +985,26 @@ class CtxMemoryProvider(MemoryProvider):
 
         failed: list[str] = []
         detail: dict[str, str] = {}
+        own: tuple[str, Any] | None = None  # the client proof a group that reads nothing is bound on
         try:
             if not group.write:
                 why = self._resolve_group(group, left())
                 if why:
                     self._group_refused(context, why, group=group)
                     return
-            if group.read_client is not None:
+            if group.read_client is None:
+                kind = "write" if group.write_client is not None else "store"
+                client = group.write_client or group.store_client
+                if client is None or group.strict:
+                    self._group_refused(context, "the group reads nothing and has no client to prove", group=group)
+                    return
+                narrowed = _narrowing.whoami_raw(client, narrowed=True, budget_s=left())
+                result = _narrowing.evaluate(narrowed, None, self._client_expect(kind, client, group))
+                failed, detail = list(result.failed), dict(result.detail)
+                group.label = str(narrowed.get("label") or "")
+                group.tenant_seen = str(narrowed.get("tenant_slug") or "")
+                own = (kind, narrowed)
+            else:
                 narrowed = _narrowing.whoami_raw(group.read_client, narrowed=True, budget_s=left())
                 key_answer = (
                     _narrowing.whoami_raw(group.read_client, narrowed=False, budget_s=left()) if group.strict else None
@@ -1038,6 +1052,10 @@ class CtxMemoryProvider(MemoryProvider):
         with self._access_lock, self._binding_lock:  # a turn-off waits for the publication, never lost
             if self._group is not group or self._access_off:
                 return  # re-initialized or turned off meanwhile
+            if own is not None:  # the client's own proof (``_client_proven``) is part of this one
+                group.proven.add(own[0])
+                if own[0] == "write":
+                    self._rate_limit_write = _write_limit(own[1])
             group.proven.add("group")
             self._client = group.read_client
             self._home_scope = group.write
@@ -1157,20 +1175,7 @@ class CtxMemoryProvider(MemoryProvider):
                 logger.warning("CTX %s client off (profile=%s): %s", kind, self._profile, group.refused[kind])
                 self._record_clients_refused(group)
                 return False
-            result = _narrowing.evaluate(
-                raw,
-                None,
-                _narrowing.Expect(
-                    narrowing=client.narrowing,
-                    strict=False,
-                    tenant=group.tenant or None,
-                    label=None,
-                    env_names=(),
-                    platform_toolsets=(),
-                    scope_id=str(group.context.scope_id),
-                    write=group.write if kind == "write" else None,
-                ),
-            )
+            result = _narrowing.evaluate(raw, None, self._client_expect(kind, client, group))
             if not result.ok:
                 group.refused[kind] = ", ".join(result.failed)
                 group.refused_rules.update({f"{kind} client {rule}": text for rule, text in result.detail.items()})
@@ -1189,6 +1194,22 @@ class CtxMemoryProvider(MemoryProvider):
                 if kind == "write":
                     self._rate_limit_write = _write_limit(raw)
             return True
+
+    @staticmethod
+    def _client_expect(kind: str, client: Any, group: _GroupBinding) -> Any:
+        """What the write (``"write"``) or the store client's (``"store"``) narrowed ``whoami`` is judged
+        by: its narrowing (E5), the group's tenant when it names one (E2), and for the write client the
+        group's write scope as the key's home (E3)."""
+        return _narrowing.Expect(
+            narrowing=client.narrowing,
+            strict=False,
+            tenant=group.tenant or None,
+            label=None,
+            env_names=(),
+            platform_toolsets=(),
+            scope_id=str(group.context.scope_id),
+            write=group.write if kind == "write" else None,
+        )
 
     def _record_clients_refused(self, group: _GroupBinding) -> None:
         """A write or store client ctx refused is part of the binding's state: the group reads, but
