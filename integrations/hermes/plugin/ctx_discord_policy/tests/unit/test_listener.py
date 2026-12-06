@@ -64,6 +64,10 @@ async def s(tmp_path, monkeypatch):
     world.guild._add_channel(open_channel)
     root = tmp_path / "root"
     root.mkdir()
+    # Hermes' mention settings in the process environment win over config.yaml (listener.answers_unaddressed reads
+    # them): a value inherited from the shell must not decide which message gets facts.
+    monkeypatch.delenv("DISCORD_REQUIRE_MENTION", raising=False)
+    monkeypatch.delenv("DISCORD_FREE_RESPONSE_CHANNELS", raising=False)
     config.set_reader(lambda home, key, default: {"operators": [OPERATOR]}.get(key, default))
     monkeypatch.setattr(facts, "_last_prune", 0.0)
     hyd._UNREACHABLE.clear()
