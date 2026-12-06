@@ -1146,8 +1146,10 @@ class CtxMemoryProvider(MemoryProvider):
                 return  # re-initialized or turned off meanwhile
             if own is not None:  # the client's own proof (``_client_proven``) is part of this one
                 group.proven.add(own[0])
-                if own[0] == "write":
-                    self._note_write_limit(group, own[1])
+            if own is not None and own[0] == "write":
+                self._note_write_limit(group, own[1])
+            else:  # the read client's answer, or the store client's: it names the key's limit all the same
+                self._report_write_limit(narrowed)
             group.proven.add("group")
             self._client = group.read_client
             self._home_scope = group.write
@@ -1317,6 +1319,8 @@ class CtxMemoryProvider(MemoryProvider):
                 group.proven.add(kind)
                 if kind == "write":
                     self._note_write_limit(group, raw)
+                else:
+                    self._report_write_limit(raw)
             return True
 
     def _note_write_limit(self, group: _GroupBinding, raw: Mapping[str, Any]) -> None:
@@ -1331,9 +1335,12 @@ class CtxMemoryProvider(MemoryProvider):
         """The write limit a ``whoami`` answer of the bound key names, and when ctx gave the answer (a
         remembered answer keeps its own time), reported to the key's server entry at once: every writer
         of the key plans below it from then on, not once this binding checkpoints (the entry takes no
-        answer older than the one it holds). The answers a binding takes its limit from report it: the
-        profile connection's ``whoami`` on connect (for the binding it builds) and a group's write client
-        proof (:meth:`_note_write_limit`, under the binding lock with the binding current)."""
+        answer older than the one it holds). Every answer of the bound key names its limit (ctx: the
+        setting of the key's home scope, which a narrowing never changes), so every one a binding is
+        proven on reports it: the profile connection's ``whoami`` on connect (for the binding it builds)
+        and each proof of a group — its read client's, its store client's, and its write client's, whose
+        limit the group also keeps (:meth:`_note_write_limit`) — under the binding lock with the binding
+        current."""
         seen_at = _narrowing.answered_at(raw)
         limit, at = _write_limit(raw), time.monotonic() if seen_at is None else seen_at
         _cp.entry_state(self._entry_key()).report_write_limit(limit, at)

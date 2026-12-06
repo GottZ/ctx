@@ -1,8 +1,9 @@
 """The fourth review round of the write limit a key reports (GottZ/ctx#596): every chain of a key plans
 below the limit of the latest ``whoami`` answer any binding of the key got in this process — from the
-moment a binding gets that answer (its connect, its write client's proof for a checkpoint, the memory
-mirror or a digest), not only once that binding runs a checkpoint itself — and an older answer a writer
-still holds neither lowers nor lifts the plan of its next chain (``checkpoint.EntryState``).
+moment a binding gets that answer (its connect, or any proof of a group: its read client's, its write
+client's for a checkpoint, the memory mirror or a digest, its store client's), not only once that
+binding runs a checkpoint itself — and an older answer a writer still holds neither lowers nor lifts
+the plan of its next chain (``checkpoint.EntryState``).
 
 Real ``CtxCheckpointMemoryProvider`` instances over REST against the fake ctx server (the P-C world);
 the plan of a chain is read from its run (``ChainReceipt.run.window_writes``)."""
@@ -67,39 +68,43 @@ def _observed(provider):
 
 
 # The ways a binding of a key gets a ``whoami`` answer without a checkpoint of its own; a binding of a
-# way in ``LATER`` is built while the old limit holds and gets the answer in a later proof. The answers
-# of a group's read client proof and of its store client proof name the key's limit as well, but no
-# binding takes its limit from them: reporting them is left open (strict xfail, see the reason).
-NOT_REPORTED = (
-    "the binding takes its limit from the profile connection's whoami and the write client's proof only; "
-    "reporting the read and store proofs' answers as well turns test_a_checkpoint_reports_its_write_limit_"
-    "to_its_own_server_entry_only red (the fake's limit is one for every key), outside this round"
-)
-WAYS = [
-    "connect",
-    "bind-write",
-    "mirror",
-    "digest",
-    pytest.param("bind-read", marks=pytest.mark.xfail(strict=True, reason=NOT_REPORTED)),
-    pytest.param("store", marks=pytest.mark.xfail(strict=True, reason=NOT_REPORTED)),
-]
+# way in ``LATER`` is built while the old limit holds and gets the answer in a later proof.
+WAYS = ["connect", "bind-write", "bind-read", "bind-store", "mirror", "digest", "store"]
 LATER = ("mirror", "digest", "store")
 STORE_FIELDS = {**pc.OPS_FIELDS, "store": pc.A_K}
+# A key homed in PRIV that reads and writes ARCH: a group of it that reads ARCH and writes PRIV
+# checkpoints; one that reads nothing and writes ARCH has a write client ctx refuses (E3: ARCH is not
+# the key's home) and binds on its store client (store PRIV).
+PRIV, ARCH, ARCH_KEY = "t:d111-priv", "t:d111-arch", "ctx_arch_r4d"
 
 
-def _binding(way, fake, host, home):
-    """A builder of bindings of one key for ``way``: the profile's REST connection (``connect``), a
-    group that reads nothing and is bound on its write client's proof (``bind-write``), a group bound on
-    its read client's proof (``bind-read``), a group whose write client is proven for the memory mirror
-    or a session digest (``mirror``, ``digest``) or whose store client for ``ctx_store`` (``store``)."""
+def _archive_key(fake, host):
+    fake.add_key(secret=ARCH_KEY, tenant="t", home=PRIV, allowed=(ARCH,), write_scopes=(ARCH,))
+    host.secrets.set_base({**host.secrets.var.get(), "CTX_KEY_111_ARCH": ARCH_KEY})
+
+
+def _bindings(way, fake, host, home):
+    """Builders of the first and the second binding of one key for ``way``: the profile's REST
+    connection (``connect``); a group that reads nothing and is bound on its write client's proof
+    (``bind-write``), on its read client's proof (``bind-read``), or on its store client's proof after
+    ctx refused its write client (``bind-store``, beside a group of the key that checkpoints); a group
+    whose write client is proven for the memory mirror or a session digest (``mirror``, ``digest``) or
+    whose store client for ``ctx_store`` (``store``)."""
     if way == "connect":
-        return lambda: pc._provider(home, platform="cli", **ah.v5_kwargs())
+        build = lambda: pc._provider(home, platform="cli", **ah.v5_kwargs())  # noqa: E731
+        return build, build
     if way == "bind-write":
         r3._solo(fake, host, home)  # the key and its variable
-        return lambda: r3._ops(home, {"key": "CTX_KEY_111_SOLO"})
-    if way == "store":
-        return lambda: r3._ops(home, STORE_FIELDS)
-    return lambda: r3._ops(home)
+        build = lambda: r3._ops(home, {"key": "CTX_KEY_111_SOLO"})  # noqa: E731
+        return build, build
+    if way == "bind-store":
+        _archive_key(fake, host)
+        return (
+            lambda: r3._ops(home, {"key": "CTX_KEY_111_ARCH", "read": [ARCH], "write": PRIV}),
+            lambda: r3._ops(home, {"key": "CTX_KEY_111_ARCH", "write": ARCH, "store": PRIV}),
+        )
+    build = (lambda: r3._ops(home, STORE_FIELDS)) if way == "store" else (lambda: r3._ops(home))
+    return build, build
 
 
 def _without_a_checkpoint(way, provider):
@@ -112,6 +117,9 @@ def _without_a_checkpoint(way, provider):
     elif way == "store":
         answer = provider.handle_tool_call("ctx_store", {"category": "c", "title": "a stored note", "content": "x"})
         assert '"error"' not in answer, answer
+    elif way == "bind-store":
+        group = provider._group
+        assert "store" in group.proven and "E3" in group.refused.get("write", ""), "guard: bound on the store client"
     pc._settle(provider)
 
 
@@ -122,17 +130,17 @@ def test_a_lower_limit_a_binding_sees_holds_for_the_keys_other_writers_before_it
     next chain must plan below 10, not with the 37 writes a window of its own older answer."""
     fake, host, home = world
     fake.rate_limit_write = 40
-    build = _binding(way, fake, host, home)
-    first = build()
+    build_first, build_second = _bindings(way, fake, host, home)
+    first = build_first()
     assert _checkpoint(first, "a"), "the first binding checkpoints"
     entry = _cp.entry_state(first._entry_key())
     assert _planned(first) == BELOW_40 and entry.capped(FULL) == BELOW_40
-    second = build() if way in LATER else None  # bound while the limit is still 40
+    second = build_second() if way in LATER else None  # bound while the limit is still 40
     fake.rate_limit_write = 10
     _nar.reset_proofs()  # the second binding asks ctx, not the proof store
     asked = fake.count("/api/whoami")
     if second is None:
-        second = build()
+        second = build_second()
     _without_a_checkpoint(way, second)
     assert _cp.entry_state(second._entry_key()) is entry, "guard: one key, one entry"
     assert second._last_chain_receipt is None, "guard: the second binding wrote no chain"
