@@ -570,8 +570,9 @@ def redact_text(text: str, secret: str | Iterable[str] = ()) -> str:
     return _redact_checkpoint_secrets(_host_redact(text))
 
 
-# Codes the plugin's clients set themselves (``mcp_client``: staged write, abandoned call).
-_CLIENT_CODES = frozenset({"confirm_writes", "timeout"})
+# Codes the plugin's clients set themselves (``mcp_client``: staged write, abandoned call; ``client``:
+# an answer without the echo of the client's narrowing, after which the client sends nothing more).
+_CLIENT_CODES = frozenset({"confirm_writes", "timeout", "narrowing_lost"})
 # What an error text says when its redaction failed (it is withheld, never passed on raw).
 ERROR_WITHHELD = "(details withheld: redaction failed)"
 # A URL in an error text (``_shown_urls``): ``scheme://`` up to white space, a quote or an angle bracket.
@@ -1627,6 +1628,10 @@ class ChainWriter:
     notify: Callable[[str], None] = lambda message: None
     # The bound ctx key(s), redacted from the transcript parts; never part of the repr.
     secret: str | tuple[str, ...] = field(default="", repr=False)
+    # The access group the chain is written for (``platform``, ``scope_id``, ``group``, ``profile``;
+    # design 02 §4.2 step 6): ``ctx_plugin.access`` of head and manifest, provenance and no right.
+    # None: a session of no access group (as before).
+    access: dict[str, str] | None = None
     # The process-wide state of the server entry the client writes to (entry_state; the provider
     # binds it before each checkpoint). None: every chain keeps a state of its own (before 0.17.0).
     entry: EntryState | None = field(default=None, repr=False)
@@ -2371,6 +2376,8 @@ class ChainWriter:
                 "port_of": UPSTREAM_REF,
                 "redaction": (["bound-ctx-key"] if bound_secret_values(self.secret) else []) + list(REDACTION_PASSES),
                 "checkpoint_id": checkpoint_id,
+                # where an access group's chain was written from (no right; absent without one)
+                **({"access": dict(self.access)} if self.access else {}),
             },
         }
 
