@@ -86,3 +86,40 @@ def test_distinct_read_scopes_in_either_form_give_fields_that_bind(ctx, tmp_path
     assert fields["read"] == ["t:d33-k", "t:d33-faq", "t:d33-rules"] and fields["write"] == "t:d33-members"
     parsed = acc.parse_fields(fields, scope_id="111", strict=True)
     assert isinstance(parsed, acc.GroupFields), parsed
+
+
+# -- finding 4816373530: --base-url-env is read where the binding reads it ------------------------
+
+
+@pytest.fixture
+def plain_http(monkeypatch):
+    """The fake serves plain http on 127.0.0.1; a ``base_url`` value must be https. This seam lets the
+    fake stand for the other ctx server so the test can see where the command sends its set."""
+    monkeypatch.setattr(acc, "valid_base_url", lambda url: url.startswith(("http://", "https://")))
+
+
+def test_a_base_url_variable_only_the_shell_holds_sends_nothing(ctx, tmp_path, monkeypatch, plain_http, capsys):
+    """``access check`` and the gateway read ``base_url`` from the profile's ``.env`` and secret sources;
+    a key made at the server a shell variable names would give a binding that cannot connect."""
+    monkeypatch.setenv("CTX_BASE_URL_OTHER", ctx.url)
+    home = _home(tmp_path)
+    rc = _provision(home, "--base-url-env", "CTX_BASE_URL_OTHER")
+    out = capsys.readouterr().out
+    assert rc == 1 and "CTX_BASE_URL_OTHER" in out and ".env" in out and "nothing was sent" in out, out
+    assert ctx.count() == 0 and not (home / ".env").exists()
+
+
+def test_the_base_url_variable_of_the_profile_wins_over_the_shell(ctx, tmp_path, monkeypatch, plain_http, capsys):
+    monkeypatch.setenv("CTX_BASE_URL_OTHER", "https://shell.invalid")
+    home = _home(tmp_path)
+    (home / ".env").write_text(f"CTX_BASE_URL_OTHER={ctx.url}\n", encoding="utf-8")
+    assert _provision(home, "--base-url-env", "CTX_BASE_URL_OTHER") == 0
+    assert len(_sets(ctx)) == 1
+    assert _fields(capsys.readouterr().out)["base_url"] == "CTX_BASE_URL_OTHER"
+
+
+def test_the_admin_key_is_still_taken_from_the_shell(ctx, tmp_path, monkeypatch, capsys):
+    """Only ``--base-url-env`` moves to the profile: the tenant-admin key belongs in the shell."""
+    ah.install(monkeypatch, v8=True, secrets={"CTX_BASE_URL": ctx.url})
+    home = _home(tmp_path)
+    assert _provision(home) == 0 and len(_sets(ctx)) == 1

@@ -310,9 +310,9 @@ def _ids(text: str, option: str) -> list[str]:
 
 
 def _secret(name: str) -> str:
-    """A variable for ``provision`` (the tenant-admin key, which belongs in the shell's environment, and
-    ``--base-url-env``): the secret scope, then the process environment; never printed. ``check`` reads
-    the group's variables from the profile only (:func:`_profile_secrets`)."""
+    """The tenant-admin key of ``provision``, which belongs in the shell's environment: the secret scope,
+    then the process environment; never printed. ``check`` and ``provision --base-url-env`` read the
+    group's variables from the profile only (:func:`_profile_secrets`), as the binding does."""
     try:
         value = env_secret(name)
     except Exception:
@@ -902,8 +902,18 @@ def _cmd_provision(args: argparse.Namespace, home: str) -> int:
             f"  ⚠ {args.admin_key_env} is in this profile's .env: a tenant-admin key in a profile that serves "
             "groups is within reach of its tools; keep it in the shell's environment for this command only"
         )
-    if args.base_url_env:
-        url = _secret(args.base_url_env)
+    if args.base_url_env:  # read where the binding and access check read it: never the shell's environment
+        secrets = _profile_secrets(home)
+        if secrets is None:
+            print("  ✗ the profile's .env and secret sources cannot be read; nothing was sent")
+            return 1
+        url = secrets.get(args.base_url_env, "").strip()
+        if not url:
+            print(
+                f"  ✗ {args.base_url_env} is not in the profile's .env or its secret sources, where the gateway "
+                f"and access check read it{_shell_has(args.base_url_env)}; nothing was sent"
+            )
+            return 1
         if not access.valid_base_url(url):
             print(f"  ✗ {args.base_url_env} holds no https URL of a ctx server; nothing was sent")
             return 1

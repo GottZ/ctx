@@ -606,7 +606,9 @@ takes `-p`/`--profile` before the plugin sees it). The plugin never reads the co
   `<tenant>:<name>`; once `whoami` names the tenant, every scope is qualified and the fields the
   command prints are checked the way the binding parses them, so a scope named twice (in either form),
   the group's own or the knowledge scope, or a scope of another tenant is refused before anything is
-  created. It replaces nothing silently:
+  created. `--base-url-env` names the variable of another ctx server, read from the profile's `.env`
+  and secret sources only, where the gateway and `access check` read the group's `base_url` (a value
+  only the shell's environment holds sends nothing). It replaces nothing silently:
   before the set is made it asks ctx for the tenant's active keys (`api-key-list`) and refuses, naming
   what is there, a second group for a server and profile whose key another group's scope homes (one key
   per server and profile: give the second group a profile of its own) and a group whose scope is the
