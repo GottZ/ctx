@@ -1,4 +1,4 @@
-//go:build integration && s1red_c4
+//go:build integration
 
 // Achse 02, cluster C-4 (design2/02-ctx-checkpoint.md §3.5 C-4, §7.3):
 // POST /api/manage {"action":"get","ids":[…]} with 1 to 16 ids answers the
@@ -35,6 +35,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+
 	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/blocktype"
 	"github.com/GottZ/ctx/internal/config"
@@ -63,7 +66,9 @@ type c4Resp struct {
 // a single block), private (not granted), shared, work (two), default:k.
 type c4World struct {
 	router http.Handler
+	pool   *pgxpool.Pool // the pool the router runs on (traced when asked)
 	w      string
+	kw     string // home default:k, the writer of block k
 	blocks map[string]string
 }
 
@@ -109,8 +114,28 @@ func (r c4Resp) must(t *testing.T, what string) c4Resp {
 
 func c4Setup(t *testing.T) *c4World {
 	t.Helper()
+	return c4SetupTraced(t, nil)
+}
+
+// c4SetupTraced is c4Setup on a pool whose connections report every
+// statement to tracer (nil: the plain pool).
+func c4SetupTraced(t *testing.T, tracer pgx.QueryTracer) *c4World {
+	t.Helper()
 	pool := testdb.SetupTestDB(t)
 	ctx, cancel := context.WithCancel(context.Background())
+	if tracer != nil {
+		cfg := pool.Config()
+		cfg.ConnConfig.Tracer = tracer
+		traced, err := pgxpool.NewWithConfig(context.Background(), cfg)
+		if err != nil {
+			t.Fatalf("traced pool: %v", err)
+		}
+		t.Cleanup(func() {
+			_ = store.SettleBlockReads(context.Background(), traced)
+			traced.Close()
+		})
+		pool = traced
+	}
 	t.Cleanup(cancel)
 	applyEnv(t, map[string]string{})
 	cc, issues := loadFromEnv()
@@ -127,7 +152,7 @@ func c4Setup(t *testing.T) *c4World {
 	if created, _, err := store.BootstrapAdminKey(ctx, pool, c4AdminKey, "c4-admin"); err != nil || !created {
 		t.Fatalf("bootstrap admin key: created=%v err=%v", created, err)
 	}
-	c := &c4World{router: NewRouter(ctx, pool, cfgStore, scheduler, backendPool, blocktype.NewRegistry(), projectHub, d), blocks: map[string]string{}}
+	c := &c4World{router: NewRouter(ctx, pool, cfgStore, scheduler, backendPool, blocktype.NewRegistry(), projectHub, d), pool: pool, blocks: map[string]string{}}
 
 	c.do(t, c4AdminKey, nil, map[string]any{"action": "scope-create", "data": map[string]any{"name": "k"}}).must(t, "scope-create k")
 	mint := func(data map[string]any) string {
@@ -137,6 +162,7 @@ func c4Setup(t *testing.T) *c4World {
 	}
 	c.w = mint(map[string]any{"label": "c4-w", "home_scope": "work", "allowed_scopes": []string{"shared", "default:k"}})
 	kw := mint(map[string]any{"label": "c4-kw", "home_scope": "default:k"})
+	c.kw = kw
 	put := func(name, key, scope string) {
 		body := map[string]any{"category": "learnings", "title": "c4 " + name, "content": "c4 " + name + " content"}
 		if scope != "" {

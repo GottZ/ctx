@@ -1620,9 +1620,16 @@ func GetBlockOmitting(ctx context.Context, pool *pgxpool.Pool, set *blocktype.Se
 		grantedBlockIDs = []string{} // deterministic '{}'::uuid[], never NULL
 	}
 	return readBlockByID(ctx, pool, set, omit, "store: get block",
-		`WHERE id = $1 AND NOT is_archived AND (scope = ANY($2::text[]) OR id = ANY($3::uuid[]))`,
+		`WHERE id = $1 AND `+liveVisibleSQL,
 		id, readScopes, grantedBlockIDs)
 }
+
+// liveVisibleSQL is the visibility of the by-id reads of live blocks
+// (GetBlockOmitting, GetBlocksOmitting): not archived, and in one of the read
+// scopes bound as $2 or among the granted block ids bound as $3. The
+// parentheses keep NOT is_archived outside the scope/grant OR — a granted
+// archived block must not surface.
+const liveVisibleSQL = `NOT is_archived AND (scope = ANY($2::text[]) OR id = ANY($3::uuid[]))`
 
 // GetArchivedBlock reads one ARCHIVED block by its full id (issue #201: the
 // opt-in `include_archived` of MCP get and manage get — a citing block names
@@ -1656,6 +1663,28 @@ func GetArchivedBlock(ctx context.Context, pool *pgxpool.Pool, set *blocktype.Se
 // call sites, never user input. omit swaps an omitted column for a constant of
 // its type, so the scan stays one and the statement takes one of four shapes.
 func readBlockByID(ctx context.Context, pool *pgxpool.Pool, set *blocktype.Set, omit BlockReadOmit, op, where string, args ...any) (*Block, error) {
+	b, err := scanBlockByID(pool.QueryRow(ctx,
+		`SELECT `+blockByIDColumns(omit)+`
+		 FROM context_blocks
+		 `+where+`
+		 LIMIT 1`,
+		args...,
+	), set)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", op, err)
+	}
+	return b, nil
+}
+
+// blockByIDColumns is the select list of every by-id block read
+// (readBlockByID and GetBlocksOmitting), which scanBlockByID scans: one list,
+// so a block read by id has one shape whichever read found it. The metadata
+// redaction reads the caller's read scopes from $2 — each statement binds them
+// there. omit swaps an omitted column for a constant of its type.
+func blockByIDColumns(omit BlockReadOmit) string {
 	content, metadata := "content", guardRedactedMetadataSQL("$2")
 	if omit.Content {
 		content = "''::text AS content"
@@ -1663,22 +1692,18 @@ func readBlockByID(ctx context.Context, pool *pgxpool.Pool, set *blocktype.Set, 
 	if omit.Metadata {
 		metadata = "NULL::jsonb AS metadata"
 	}
+	return `id, category, tags, title, ` + content + `, ` + metadata + `, scope, sensitivity, sensitivity_source, type_name, lifecycle_state, type_source, created_at, updated_at,
+		        ` + untrustedOriginCol
+}
+
+// scanBlockByID scans one row of blockByIDColumns and fills the V-11 framing
+// from the caller's registry snapshot.
+func scanBlockByID(row pgx.Row, set *blocktype.Set) (*Block, error) {
 	b := &Block{}
-	err := pool.QueryRow(ctx,
-		`SELECT id, category, tags, title, `+content+`, `+metadata+`, scope, sensitivity, sensitivity_source, type_name, lifecycle_state, type_source, created_at, updated_at,
-		        `+untrustedOriginCol+`
-		 FROM context_blocks
-		 `+where+`
-		 LIMIT 1`,
-		args...,
-	).Scan(&b.ID, &b.Category, &b.Tags, &b.Title, &b.Content, &b.Metadata, &b.Scope,
+	if err := row.Scan(&b.ID, &b.Category, &b.Tags, &b.Title, &b.Content, &b.Metadata, &b.Scope,
 		&b.Sensitivity, &b.SensitivitySource, &b.TypeName, &b.LifecycleState, &b.TypeSource, &b.CreatedAt, &b.UpdatedAt,
-		&b.UntrustedOrigin)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, fmt.Errorf("%s: %w", op, err)
+		&b.UntrustedOrigin); err != nil {
+		return nil, err
 	}
 	b.Untrusted = untrustedOf(set, b.TypeName) // V-11
 	return b, nil
