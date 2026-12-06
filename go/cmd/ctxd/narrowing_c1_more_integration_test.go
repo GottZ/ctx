@@ -14,9 +14,11 @@ import (
 	"context"
 	"net/http"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/GottZ/ctx/internal/backends"
+	"github.com/GottZ/ctx/internal/handler"
 	"github.com/GottZ/ctx/internal/llmlog"
 )
 
@@ -134,5 +136,42 @@ func TestC1PinGrantScopeFirstUsesTheKeysBackendChain(t *testing.T) {
 	}
 	if tried != 0 {
 		t.Errorf("the question of key w (narrowed to %s first) walked tenant c1two's backend in %d of %d embed(s), want 0 — the chain must stay the key's", w.two, tried, rows)
+	}
+}
+
+// TestC1EscapedPathOfAListedRouteGivesNoData (review #595): a narrowed request
+// to a listed route spelled with percent escapes never reaches the route — the
+// router matches the escaped form, finds no route and answers 404 before Auth
+// (narrowAuth would refuse it as well, TestNarrowAuthRefusesAnEscapedPath).
+// No block, no echo, no write.
+func TestC1EscapedPathOfAListedRouteGivesNoData(t *testing.T) {
+	w := c1Setup(t)
+	h := c1Narrow("work")
+	hw := c1Narrow("work", "work")
+	for _, c := range []struct {
+		method, path string
+		h            http.Header
+		body         any
+	}{
+		{http.MethodPost, "/api/%73earch", h, map[string]any{"query": c1Probe}},
+		{http.MethodPost, "/api/qu%65ry", h, map[string]any{"query": c1Probe, "synthesize": false}},
+		{http.MethodPost, "/api/m%61nage", h, map[string]any{"action": "get", "id": w.blocks["work"]}},
+		{http.MethodGet, "/api/who%61mi", h, nil},
+		{http.MethodPost, "/api/st%6Fre", hw, map[string]any{"category": "learnings", "title": "c1 escaped write", "content": "x"}},
+	} {
+		r := w.do(t, c.method, c.path, w.keys["w"], c.h, c.body)
+		t.Logf("%s %s narrowed: HTTP %d", c.method, c.path, r.status)
+		if r.status >= 200 && r.status < 300 {
+			t.Errorf("%s %s narrowed: HTTP %d, want no success", c.method, c.path, r.status)
+		}
+		if strings.Contains(r.raw, c1Probe) || strings.Contains(r.raw, "c1-w") {
+			t.Errorf("%s %s narrowed: the answer carries data: %s", c.method, c.path, r.raw)
+		}
+		if len(r.header.Values(handler.HeaderNarrowed)) != 0 {
+			t.Errorf("%s %s narrowed: an echo %v — the request reached Auth", c.method, c.path, r.header.Values(handler.HeaderNarrowed))
+		}
+	}
+	if n := w.c1Count(t, "c1 escaped write"); n != 0 {
+		t.Errorf("the escaped store wrote %d block(s)", n)
 	}
 }
