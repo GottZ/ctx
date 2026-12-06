@@ -855,8 +855,9 @@ def raise_markers(hermes_home: str, **flags: bool) -> None:
     """Set the named markers (``restricted_seen=True``, ``governed_seen=True``), only from false to
     true, atomically, and only when one changes; ``False`` never lowers one (only ``access
     reset-marker`` does). A marker that cannot be written (or whose lock cannot be held) is a
-    WARNING, never an exception: the decision of this build stands, and the next build that sees
-    the same session raises it again."""
+    WARNING, never an exception; the caller reads the markers back (``read_markers``, which also
+    finds a raise another process made meanwhile) and serves a governed session only once they
+    hold — the provider leaves it ``off`` otherwise, and the next build tries again."""
     wanted = {name for name, value in _marker_flags(flags).items() if value}
     if not wanted or all(getattr(read_markers(hermes_home), name) for name in wanted):
         return  # markers only rise: one already set needs no lock and no write
