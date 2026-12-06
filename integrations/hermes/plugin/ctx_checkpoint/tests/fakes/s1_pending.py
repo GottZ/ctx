@@ -8,6 +8,5 @@ S1_PENDING = frozenset(
         "P-D",
         "P-E",
         "P-F",
-        "P-G",
     }
 )
