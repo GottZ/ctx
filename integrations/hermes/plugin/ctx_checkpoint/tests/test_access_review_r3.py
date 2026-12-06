@@ -221,15 +221,19 @@ def test_the_base_block_hook_gives_no_text_on_a_marker_file_without_an_explicit_
 # -- the hook's reuse of a markers check reads them back every call (#4816373540) -------------------
 
 
-def test_a_reused_markers_check_gives_no_text_once_ctx_state_became_unreadable(world):
+def test_a_reused_markers_check_gives_no_text_once_ctx_state_became_unreadable(world, monkeypatch):
     """The first call raises and confirms the markers; ``ctx_state`` then becomes unreadable (here: a
-    file), well within the check's reuse and the text's cache life (no clock moves). The provider
-    refuses such a session; the hook must not serve it from its cache either."""
+    file), within the check's reuse and the text's cache life: the hook's clock stands still across both
+    calls, so the second call takes the reuse path however long the drain between them takes (#4816707298).
+    The provider refuses such a session; the hook must not serve it from its cache either, and says the
+    markers are why."""
     import asyncio
     import shutil
 
     fake, _host, _home = world
     _bb.reset_state()
+    frozen = _bb._now()
+    monkeypatch.setattr(_bb, "_now", lambda: frozen)
     block = fake.add_block(K, "House rules", "Be kind.")
     fields = {"ctx_checkpoint": {**pc.OPS_FIELDS, "base_blocks": [block]}}
     kwargs = ah.hook_kwargs(fields=fields, restricted=False, scope_id="111", group="ops")
@@ -237,12 +241,28 @@ def test_a_reused_markers_check_gives_no_text_once_ctx_state_became_unreadable(w
     assert first.answered and "House rules" in first.result["prompt"], first
     if _bb._REPORTS is not None:  # the outcome file of the first call is written: ctx_state is ours now
         _bb._REPORTS.submit(lambda: None).result(WAIT_S)
+    assert any(until > _bb._now() for until in _bb._MARKERS_HELD.values()), "guard: the check is reused"
     state = ah_home() / "ctx_state"
     shutil.rmtree(state)
     state.write_text("not a directory\n", encoding="utf-8")
+    steps: list[str] = []  # the second call's marker steps, in order
+    real_on_disk, real_held = _acc.markers_on_disk, _acc.markers_held
+
+    def on_disk(home, needed):
+        steps.append("read back")
+        return real_on_disk(home, needed)
+
+    def held(home, needed, **kwargs):
+        steps.append("full check")
+        return real_held(home, needed, **kwargs)
+
+    monkeypatch.setattr(_acc, "markers_on_disk", on_disk)
+    monkeypatch.setattr(_acc, "markers_held", held)
     fake.reset_counters()
     second = asyncio.run(ah.ainvoke_hook_callback(_bb.on_access_group_fields, **kwargs))
     assert not second.answered and isinstance(second.error, _bb.BaseBlocksUnavailable), second
+    assert "access-group markers" in str(second.error), f"not the markers' failure: {second.error}"
+    assert steps[:2] == ["read back", "full check"], f"the reuse path was not taken first: {steps}"
     assert fake.count() == 0
     _bb.reset_state()
 
