@@ -146,6 +146,31 @@ def test_markers_another_writer_raised_meanwhile_count(world, monkeypatch):
     assert "alpha knowledge" in _ops(home).prefetch("plans?")
 
 
+def test_a_group_session_is_not_served_while_ctx_state_is_unreadable(world):
+    """``ctx_state`` is a file: the markers can be neither written nor read back. For a decision that
+    reads as both set (the guard below); for serving a group it is no marker on disk: off, nothing sent."""
+    fake, _host, home = world
+    (home / "ctx_state").write_text("not a directory\n", encoding="utf-8")
+    provider = _ops(home)
+    assert provider._decision.kind == "off", provider._decision
+    assert provider._decision.reason.startswith("the access-group markers could not be written to ctx_state")
+    assert provider.prefetch("plans?") == "" and provider.get_tool_schemas() == []
+    assert fake.count() == 0
+
+
+@pytest.mark.parametrize("platform", ["cli", "discord"])
+def test_an_unreadable_ctx_state_keeps_a_session_without_a_group_off(world, monkeypatch, platform):
+    """Guard: unreadable markers count as both set for every session without a group; under the default
+    ``ungoverned: auto`` it stays off (row 6), as before."""
+    fake, _host, home = world
+    (home / "ctx_state").write_text("not a directory\n", encoding="utf-8")
+    provider = pc.Provider(config={"transport": "rest", "memory": True})
+    provider.initialize("s-1", hermes_home=str(home), platform=platform, agent_context="primary", **ah.v5_kwargs())
+    decision = provider._decision
+    assert (decision.kind, decision.reason) == ("off", "row 6: a restricted group ran in this profile")
+    assert provider.prefetch("plans?") == "" and fake.count() == 0
+
+
 @pytest.mark.parametrize("v8", [False, True], ids=["hermes-without-access-groups", "no-group-session"])
 def test_a_full_disk_changes_nothing_without_access_groups(world, monkeypatch, v8):
     """Guard: with no access group in play no marker is needed; the profile's connection is 0.19.1's."""

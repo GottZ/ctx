@@ -275,11 +275,6 @@ def _proof_cause(exc: CtxApiError) -> str:
     return ", ".join(part for part in parts if part) or "no answer"
 
 
-def _markers_hold(markers: Any, needed: Mapping[str, bool]) -> bool:
-    """Whether every marker in ``needed`` (``access.seen_markers``) is set in ``markers`` as read back."""
-    return all(getattr(markers, name, False) for name, wanted in needed.items() if wanted)
-
-
 def _write_limit(info: Any) -> int | None:
     """``whoami.rate_limit_write`` (writes per 60 s for this key, ctx with per-request narrowing) as
     reported: any int, ``0`` or less included (ctx: unlimited, which lifts a limit reported before);
@@ -818,16 +813,16 @@ class CtxMemoryProvider(MemoryProvider):
                 markers,
                 _access.access_supported(),
             )
-            needed = _access.seen_markers(init, decision)
-            _access.raise_markers(home, **needed)
-            if decision.kind != "off" and not _markers_hold(_access.read_markers(home), needed):
+            held = _access.markers_held(home, _access.seen_markers(init, decision))
+            if decision.kind != "off" and not held:
                 # A session of a governed group is served only once the markers it raises are on disk:
                 # every later session without access kwargs (a direct message, a rolled-back Hermes)
-                # must find them. A re-read counts a raise another process made meanwhile; the next
-                # initialize tries again.
+                # must find them. A re-read counts a raise another process made meanwhile, an unreadable
+                # ctx_state none; the next initialize tries again.
                 decision = _access.Decision(
                     "off",
-                    "the access-group markers could not be written to ctx_state (full disk or busy lock)",
+                    "the access-group markers could not be written to ctx_state (full disk, busy lock or"
+                    " unreadable ctx_state)",
                     context=decision.context,
                     strict=decision.strict,
                 )

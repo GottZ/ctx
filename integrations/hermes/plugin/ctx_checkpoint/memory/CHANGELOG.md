@@ -36,10 +36,11 @@ older server a group binding is off and the profile's own connection works as be
   narrowing echoed, no foreign key with file tools in the profile). A lost echo, a group change within
   a turn or a failed proof turns the agent off. Blocks a group writes carry `server:`/`group:` tags
   and the chain `ctx_plugin.access`. A governed session is served only once its markers are on disk
-  (a full disk or a busy lock leaves it off until a later `initialize`). Every call works on one
-  snapshot of the binding: a client of a binding that was replaced or turned off since sends nothing
-  (client code `binding_stale`), a proof that completes after that counts for nothing, and a turn-off
-  is never overwritten by a proof's publication. A `whoami` that got no answer within one caller's
+  (a full disk, a busy lock or an unreadable `ctx_state` leaves it off until a later `initialize`);
+  the base-block hook checks its group's markers the same way before it gives a text. Every call
+  works on one snapshot of the binding: a client of a binding that was replaced or turned off since
+  sends nothing (client code `binding_stale`), a proof that completes after that counts for nothing,
+  and a turn-off is never overwritten by a proof's publication. A `whoami` that got no answer within one caller's
   short budget is no proof for a caller with more time (what ctx answered still holds for every
   caller of the key).
 - **Base blocks** (`base_blocks.py`): the hook answers with the group's base blocks as its prompt text,

@@ -271,20 +271,15 @@ def test_a_group_session_is_served_only_once_its_markers_are_on_disk(tmp_path_fa
     assert free["build_requests"]["keys"] == ["member"] and free["build_requests"]["narrowed"] == ["t:d1-k"]
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="S3 finding S3-B4: the base-block hook still reads ctx and fills the group's prompt while the markers"
-    " cannot be written; the README says such a session gets no ctx",
-)
 def test_no_ctx_at_all_reaches_a_session_whose_markers_cannot_be_written(tmp_path_factory):
     """README (access groups): "while ctx_state cannot be written (a full disk, a lock another process holds),
-    that session gets no ctx". The provider holds that (test above); the base-block hook does not look at
-    the markers."""
+    that session gets no ctx". The provider holds that (test above), and so does the base-block hook (S3-B4):
+    it gives no text and sends nothing while the markers are not on disk."""
     result, _ = _run("markers", tmp_path_factory)
     locked = result["locked"]
     assert locked["hook_requests"]["n"] == 0, locked["hook_requests"]
     assert HEADING not in locked["pinned"][0]
+    assert HEADING in result["free"]["pinned"][0], "once the lock is free the hook is asked again and delivers"
 
 
 def test_an_unreadable_ctx_state_reads_as_both_markers_set(tmp_path_factory):
@@ -294,16 +289,18 @@ def test_an_unreadable_ctx_state_reads_as_both_markers_set(tmp_path_factory):
     assert result["read_markers"] == {"restricted_seen": True, "governed_seen": True}
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="S3 finding S3-B5: with ctx_state a file the markers cannot be written, yet they read back as set and"
-    " the group session is served; the README says such a session gets no ctx",
-)
 def test_a_group_session_is_not_served_while_ctx_state_is_a_file(tmp_path_factory):
+    """S3-B5: with ``ctx_state`` a file the markers can be neither written nor read back. For a decision
+    that reads as both set (test above); for serving a group it is no marker on disk: the provider is off
+    and the base-block hook gives no text and sends nothing."""
     result, _ = _run("markers_file", tmp_path_factory)
-    [init] = result["turn"]["inits"]
+    turn = result["turn"]
+    [init] = turn["inits"]
     assert init["decisions"][0]["kind"] == "off", init["decisions"][0]
+    assert init["decisions"][0]["reason"].startswith(MARKERS_OFF)
+    assert turn["build_requests"]["n"] == 0 and turn["prefetch"] == "" and turn["tools"] == []
+    assert turn["hook_requests"]["n"] == 0, turn["hook_requests"]
+    assert HEADING not in turn["pinned"][0]
 
 
 def test_the_gateways_hygiene_agent_gets_no_profile_connection_under_local(tmp_path_factory):

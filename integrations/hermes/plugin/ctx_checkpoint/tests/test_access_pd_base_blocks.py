@@ -11,7 +11,10 @@ bounded ``wait_for`` and the cancellation, not a blocked loop)."""
 from __future__ import annotations
 
 import asyncio
+import errno
 import inspect
+import os
+import threading
 import time
 
 import pytest
@@ -238,3 +241,135 @@ def test_secret_of_the_turn_scope_is_read_in_the_hook(world):
     with host.secrets.scoped({"CTX_BASE_URL": fake.url, "CTX_KEY_111_MEMBERS": MEMBER_KEY}):
         text = _prompt(_call(_fields(ids, "one")))
     assert "House rules" in text and host.secrets.reads["CTX_KEY_111_MEMBERS"] >= 1
+
+
+# -- the markers: no base blocks for a session whose markers are not on disk (README, access groups) --
+
+_acc = ah.plugin_module(_PKG, "memory.access")
+
+
+def _full_disk(monkeypatch) -> dict:
+    """``ctx_state`` cannot be written (no space left) while ``state["full"]``."""
+    state = {"full": True}
+    real = _acc._write_markers
+
+    def write(path, markers):
+        if state["full"]:
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return real(path, markers)
+
+    monkeypatch.setattr(_acc, "_write_markers", write)
+    return state
+
+
+def test_no_base_blocks_while_the_markers_cannot_be_written(world, monkeypatch):
+    """README: while ``ctx_state`` cannot be written, that session gets no ctx. The hook raises the
+    markers its session raises (as ``initialize`` does) and gives no text and reads nothing from ctx
+    while they are not on disk; it fails, so the core asks again on a later turn, which binds."""
+    fake, _host, ids, home = world
+    disk = _full_disk(monkeypatch)
+    outcome = _call(_fields(ids, "one"))
+    assert not outcome.answered and isinstance(outcome.error, bb.BaseBlocksUnavailable), outcome
+    assert fake.count() == 0
+    assert _acc.read_markers(str(home)) == _acc.Markers()
+    disk["full"] = False
+    assert "House rules" in _prompt(_call(_fields(ids, "one")))
+    # a restricted group's session raises both, as its ``initialize`` would
+    assert _acc.read_markers(str(home)) == _acc.Markers(restricted_seen=True, governed_seen=True)
+
+
+@pytest.mark.parametrize("told", [False, None], ids=["unrestricted", "restriction-not-told"])
+def test_the_hook_raises_no_marker_its_sessions_initialize_would_not(world, told):
+    """``restricted_seen`` turns off every session without a group in the profile: the hook raises it
+    for a group it is told is restricted only (``initialize`` gets the group's restriction as a bool);
+    ``governed_seen`` for every group."""
+    _fake, _host, ids, home = world
+    fields = _fields(ids, "one")
+    if told is False:
+        del fields["ctx_checkpoint"]["tenant"]  # an unrestricted group's fields
+    kwargs = ah.hook_kwargs(fields=fields, restricted=bool(told))
+    if told is None:
+        del kwargs["restricted"]  # an older core: read as restricted (E1, E7, the label), served
+    outcome = asyncio.run(ah.ainvoke_hook_callback(bb.on_access_group_fields, **kwargs))
+    assert "House rules" in _prompt(outcome)
+    assert _acc.read_markers(str(home)) == _acc.Markers(restricted_seen=False, governed_seen=True)
+
+
+def test_no_base_blocks_while_ctx_state_is_unreadable(world):
+    """``ctx_state`` is a file: the markers can be neither written nor read back. Read for a decision,
+    that counts as both set; for serving a group it is no marker on disk."""
+    fake, _host, ids, home = world
+    (home / "ctx_state").write_text("not a directory\n", encoding="utf-8")
+    outcome = _call(_fields(ids, "one"))
+    assert not outcome.answered and isinstance(outcome.error, bb.BaseBlocksUnavailable), outcome
+    assert fake.count() == 0
+
+
+def test_a_cached_text_is_given_only_while_the_markers_are_on_disk(world, monkeypatch):
+    """The render cache answers without a request, not without the markers: a check that found them on
+    disk is reused only for a short while (markers only rise; ``access reset-marker`` lowers them)."""
+    fake, _host, ids, home = world
+    assert "House rules" in _prompt(_call(_fields(ids, "one")))
+    (home / _acc.MARKERS_FILE).unlink(missing_ok=True)  # an operator's ``access reset-marker``
+    _full_disk(monkeypatch)
+    real = bb._now
+    monkeypatch.setattr(bb, "_now", lambda: real() + 600.0)  # the text lives 900 s (base_cache_s)
+    fake.reset_counters()
+    outcome = _call(_fields(ids, "one"))
+    assert not outcome.answered and isinstance(outcome.error, bb.BaseBlocksUnavailable), outcome
+    assert fake.count() == 0
+
+
+def test_the_marker_check_runs_on_the_pool_and_a_warm_call_reuses_it(world, monkeypatch):
+    """The check reads (and may wait for the markers' lock) off the gateway loop; a warm call within its
+    short reuse reads no marker file."""
+    _fake, _host, ids, _home = world
+    threads: list[str] = []
+    real = getattr(_acc, "markers_held", None)
+
+    def held(*args, **kwargs):
+        threads.append(threading.current_thread().name)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(_acc, "markers_held", held, raising=False)
+    for _ in range(3):
+        assert "House rules" in _prompt(_call(_fields(ids, "one")))
+    assert len(threads) == 1 and threads[0].startswith("ctx-base-blocks"), threads
+
+
+@pytest.mark.skipif(_acc.fcntl is None, reason="the markers' file lock only on this platform")
+@pytest.mark.parametrize("holder", ["another-process", "another-thread"])
+def test_a_busy_marker_lock_holds_the_hooks_thread_no_longer_than_its_budget(world, monkeypatch, holder):
+    """The markers' lock is held (by another process: its file lock; by another thread of this process,
+    say an ``initialize`` waiting for that file lock: the process's lock). The hook's check gives up at
+    the call's deadline (``base_timeout_s`` 1 s here), not after the markers' own wait of 5 s, so a stuck
+    lock never piles up the hook's threads."""
+    import fcntl
+
+    fake, _host, ids, home = world
+    settings = "memory:\n  ctx_checkpoint:\n    base_timeout_s: 1\n"
+    (home / "config.yaml").write_text(TOOLSETS + settings, encoding="utf-8")
+    returned = threading.Event()
+    real = _acc.markers_held
+
+    def held(*args, **kwargs):
+        try:
+            return real(*args, **kwargs)
+        finally:
+            returned.set()
+
+    monkeypatch.setattr(_acc, "markers_held", held)
+    (home / "ctx_state").mkdir()
+    fd = os.open(str(home / "ctx_state" / _acc._MARKERS_LOCK_FILE), os.O_RDWR | os.O_CREAT, 0o600)
+    taken = _acc._PROCESS_MARKERS_LOCK.acquire() if holder == "another-thread" else False
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        started = time.monotonic()
+        outcome = _call(_fields(ids, "one"))
+        assert not outcome.answered and isinstance(outcome.error, bb.BaseBlocksUnavailable), outcome
+        assert returned.wait(1.5), "the hook's thread still waits for the markers' lock after its budget"
+        assert time.monotonic() - started < 3.0 and fake.count() == 0
+    finally:
+        if taken:
+            _acc._PROCESS_MARKERS_LOCK.release()
+        os.close(fd)

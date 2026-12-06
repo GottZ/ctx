@@ -17,7 +17,12 @@ Order of a call, each step before the next touches a secret or the network:
    true, or not told), the rules of E1 (``access.parse_fields``) — pure, on the loop;
 2. the profile's settings and the core's hook timeout, on the pool, within the shortest budget a
    profile can set; the call's budget is then ``base_timeout_s``, at most half the core's timeout;
-3. the URL (a ``base_url`` field names an ``https`` value), then the key, then the E7 inputs of the
+3. the markers this group's session raises, raised and read back on disk (``access.markers_held``, the
+   rule of the provider's ``initialize``; their lock waited for within the call's budget), before the
+   render cache is asked: not on disk (a full disk, a busy lock, an unreadable ``ctx_state``) means no
+   text and no request (``BaseBlocksUnavailable``), and a check that found them is reused for
+   ``MARKERS_HELD_S`` (markers only rise). Then the URL (a ``base_url`` field names an ``https``
+   value), then the key, then the E7 inputs of the
    profile: the expectation the binding is judged by. The render cache key is that whole expectation
    (URL, key digest, fields, strictness, tenant, label, server, E7 inputs), so a cached text is only
    given to the expectation a proof passed for, and a hit costs no request;
@@ -112,6 +117,7 @@ class _Request:
     profile: str
     strict: bool
     fields: access.GroupFields
+    restricted: bool | None = None  # the group's restriction as the core told it (None: not told)
 
 
 @dataclass(frozen=True)
@@ -164,6 +170,14 @@ REPORTS_WAITING_MAX = 4096
 # group without base blocks reports only when it differs (the hot paths stay one dict lookup).
 _REPORTED: dict[tuple[str, str, str, str], str | None] = {}
 REPORTED_MAX = 65_536
+# A check that found a home's markers on disk (``access.markers_held``) is reused this long, on the
+# render cache's clock: markers only rise, so a reuse misses nothing but a lowering within it (``access
+# reset-marker``, the file or ``ctx_state`` removed; the provider's ``initialize`` reads them anew for
+# every session). The slots (home and the markers checked) are cleared whole when there are more than
+# ``MARKERS_HELD_MAX``.
+MARKERS_HELD_S = 5.0
+MARKERS_HELD_MAX = 65_536
+_MARKERS_HELD: dict[tuple[str, tuple[str, ...]], float] = {}
 
 
 def _submit(workers: int, fn: Callable[..., Any], *args: Any) -> concurrent.futures.Future:
@@ -237,12 +251,14 @@ def _remember(plan: _Plan, text: str) -> None:
 
 
 def reset_state() -> None:
-    """Drop the render cache, the joined in-flight fetches and the thread pools (tests)."""
+    """Drop the render cache, the markers checks, the joined in-flight fetches and the thread pools
+    (tests)."""
     global _POOL, _POOL_SIZE, _CACHE_LIMIT, _REPORTS
     with _LOCK:
         pool, _POOL, _POOL_SIZE = _POOL, None, 0
         reports, _REPORTS = _REPORTS, None
         _REPORTED.clear()
+        _MARKERS_HELD.clear()
         _CACHE.clear()
         _CACHE_LIMIT = 0
         _INFLIGHT.clear()
@@ -330,7 +346,8 @@ def _request_of(
         restricted=restricted if isinstance(restricted, bool) else None,
     )
     # The hook knows no profile-wide restriction: a group whose restriction is not told is restricted
-    # (``restricted_profile=None``; the markers cannot change that answer, so no file is read here).
+    # (``restricted_profile=None``; the markers cannot change that answer, so no file is read here: the
+    # markers' check is step 3, on the pool).
     strict = access.is_strict(context, restricted_profile=None, markers=access.Markers())
     parsed = access.parse_fields(own, scope_id=context.scope_id, strict=strict)
     shown = _Request(context.platform, context.scope_id, context.group, str(profile or ""), strict, None)
@@ -352,7 +369,9 @@ def _request_of(
     if not parsed.key:
         _not_delivered(shown, "the group names no key (field key)")
         return None
-    return _Request(context.platform, context.scope_id, context.group, str(profile or ""), strict, parsed)
+    return _Request(
+        context.platform, context.scope_id, context.group, str(profile or ""), strict, parsed, context.restricted
+    )
 
 
 def _core_hook_timeout() -> float:
@@ -440,6 +459,39 @@ def _left(deadline: float) -> float:
     if left <= 0:
         raise BaseBlocksUnavailable("the budget of the base-block hook ran out")
     return left
+
+
+def _markers_held(request: _Request, home: str, deadline: float) -> bool:
+    """Step 3's markers on the pool: whether the markers this group's session raises are on disk in the
+    serving profile's home (``access.markers_held`` with ``access.seen_markers``, as the provider's
+    ``initialize`` decides it), raised now when they are not, their lock waited for at most until
+    ``deadline``. A check that found them is reused for :data:`MARKERS_HELD_S`.
+
+    The hook knows the group's restriction, not the profile's: ``restricted_seen`` only for a group the
+    core told is restricted (``initialize`` gets that as a bool; a restriction not told never raises the
+    marker that turns off every session without a group), ``governed_seen`` for every group. A session
+    of an unrestricted group in a profile that also serves a restricted one needs ``restricted_seen`` in
+    ``initialize``, not here."""
+    known = request.restricted is True
+    context = access.AccessContext(
+        platform=request.platform,
+        scope_id=request.scope_id,
+        group=request.group,
+        profile=request.profile or None,
+        restricted=request.restricted,
+    )
+    needed = access.seen_markers({}, access.Decision("group", "base blocks", context=context, strict=known))
+    slot = (home, tuple(sorted(name for name, wanted in needed.items() if wanted)))
+    with _LOCK:
+        if _MARKERS_HELD.get(slot, 0.0) > _now():
+            return True
+    if not access.markers_held(home, needed, wait_s=_left(deadline)):
+        return False
+    with _LOCK:
+        if len(_MARKERS_HELD) >= MARKERS_HELD_MAX:
+            _MARKERS_HELD.clear()
+        _MARKERS_HELD[slot] = _now() + MARKERS_HELD_S
+    return True
 
 
 def _expectation(request: _Request, home: str) -> _Expectation | None:
@@ -664,7 +716,12 @@ def _answer(
     queueing behind every other call's proof: ``None`` (no text for this binding), the text (cached
     or fetched now), or the future of the same key's fetch already on its way (the loop awaits it;
     a pool thread never waits for another). A fetch whose own deadline has passed is not joined:
-    it can only end without a text, so this call fetches itself."""
+    it can only end without a text, so this call fetches itself. Markers not on disk:
+    ``BaseBlocksUnavailable`` before anything else."""
+    if not _markers_held(request, home, deadline):
+        raise BaseBlocksUnavailable(
+            "the access-group markers could not be written to ctx_state (full disk, busy lock or unreadable ctx_state)"
+        )
     expected = _expectation(request, home)
     if expected is None:
         return None

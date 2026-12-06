@@ -777,6 +777,12 @@ def read_markers(hermes_home: str) -> Markers:
     """The markers of ``<home>/ctx_state/access-mode.json``. A missing file is no marker; a file that
     cannot be read, does not parse, or holds anything but ``false`` for a marker counts as that
     marker set."""
+    return _read_markers(hermes_home, unreadable=Markers(restricted_seen=True, governed_seen=True))
+
+
+def _read_markers(hermes_home: str, *, unreadable: Markers) -> Markers:
+    """``read_markers`` with ``unreadable`` for a file that cannot be read (``ctx_state`` no directory,
+    no permission, an I/O error)."""
     path = _markers_path(hermes_home)
     try:
         with path.open("rb") as handle:
@@ -784,7 +790,7 @@ def read_markers(hermes_home: str) -> Markers:
     except FileNotFoundError:
         return Markers()
     except OSError:
-        return Markers(restricted_seen=True, governed_seen=True)
+        return unreadable
     try:
         data = json.loads(raw.decode("utf-8")) if len(raw) <= _MARKERS_MAX_BYTES else None
     except (UnicodeDecodeError, ValueError):
@@ -798,18 +804,21 @@ def read_markers(hermes_home: str) -> Markers:
 
 
 @contextmanager
-def _markers_lock(directory: Path) -> Iterator[None]:
+def _markers_lock(directory: Path, wait_s: float | None = None) -> Iterator[None]:
     """Serialize the markers' read-modify-write across threads and processes (a lost update would
     lower a marker another writer raised). Raises ``OSError`` when the lock cannot be held within
-    the wait: nothing writes the markers unserialized."""
-    with _PROCESS_MARKERS_LOCK:
+    the wait (``wait_s``, default ``_MARKERS_LOCK_WAIT_S``; the process's and the file's lock
+    together): nothing writes the markers unserialized."""
+    deadline = time.monotonic() + (_MARKERS_LOCK_WAIT_S if wait_s is None else max(wait_s, 0.0))
+    if not _PROCESS_MARKERS_LOCK.acquire(timeout=max(deadline - time.monotonic(), 0.0)):
+        raise OSError("the access-group marker lock is busy")
+    try:
         if fcntl is None:
             yield
             return
         directory.mkdir(parents=True, exist_ok=True)
         fd = os.open(str(directory / _MARKERS_LOCK_FILE), os.O_RDWR | os.O_CREAT, 0o600)
         try:
-            deadline = time.monotonic() + _MARKERS_LOCK_WAIT_S
             while True:
                 try:
                     fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -821,6 +830,8 @@ def _markers_lock(directory: Path) -> Iterator[None]:
             yield
         finally:
             os.close(fd)  # releases the lock
+    finally:
+        _PROCESS_MARKERS_LOCK.release()
 
 
 def _write_markers(path: Path, markers: Markers) -> None:
@@ -855,15 +866,20 @@ def raise_markers(hermes_home: str, **flags: bool) -> None:
     """Set the named markers (``restricted_seen=True``, ``governed_seen=True``), only from false to
     true, atomically, and only when one changes; ``False`` never lowers one (only ``access
     reset-marker`` does). A marker that cannot be written (or whose lock cannot be held) is a
-    WARNING, never an exception; the caller reads the markers back (``read_markers``, which also
-    finds a raise another process made meanwhile) and serves a governed session only once they
-    hold — the provider leaves it ``off`` otherwise, and the next build tries again."""
-    wanted = {name for name, value in _marker_flags(flags).items() if value}
+    WARNING, never an exception; a session of a governed group is served only once the markers it
+    raises read back as on disk (``markers_held``) — the provider leaves it ``off`` otherwise and the
+    base-block hook gives no text, and the next build tries again."""
+    _raise_markers(hermes_home, {name for name, value in _marker_flags(flags).items() if value}, None)
+
+
+def _raise_markers(hermes_home: str, wanted: set[str], wait_s: float | None) -> None:
+    """``raise_markers`` for the marker names ``wanted``, waiting at most ``wait_s`` for their lock
+    (``_markers_lock``)."""
     if not wanted or all(getattr(read_markers(hermes_home), name) for name in wanted):
         return  # markers only rise: one already set needs no lock and no write
     path = _markers_path(hermes_home)
     try:
-        with _markers_lock(path.parent):
+        with _markers_lock(path.parent, wait_s):
             current = read_markers(hermes_home)
             raised = Markers(
                 restricted_seen=current.restricted_seen or "restricted_seen" in wanted,
@@ -873,6 +889,21 @@ def raise_markers(hermes_home: str, **flags: bool) -> None:
                 _write_markers(path, raised)
     except Exception:
         logger.warning("ctx_checkpoint: the access-group marker file %s could not be written", path, exc_info=True)
+
+
+def markers_held(hermes_home: str, needed: Mapping[str, bool], *, wait_s: float | None = None) -> bool:
+    """Whether a session of an access group may be served: the markers it raises (``needed``, from
+    ``seen_markers``) are raised (``raise_markers``, waiting at most ``wait_s`` for their lock) and then
+    read back from disk; a raise another process made meanwhile counts. The one rule of the provider's
+    ``initialize`` and the base-block hook. Unlike ``read_markers``, a file that cannot be read holds no
+    marker here: what a decision must read as set is not on disk, and a later reader that can read the
+    path again (``ctx_state`` replaced, permissions fixed) would not find it."""
+    wanted = {name for name, value in _marker_flags(needed).items() if value}
+    if not wanted:
+        return True
+    _raise_markers(hermes_home, wanted, wait_s)
+    on_disk = _read_markers(hermes_home, unreadable=Markers())
+    return all(getattr(on_disk, name) for name in wanted)
 
 
 def reset_markers(hermes_home: str, *, restricted: bool = False, governed: bool = False) -> None:
@@ -896,7 +927,7 @@ def reset_markers(hermes_home: str, *, restricted: bool = False, governed: bool 
 
 
 def seen_markers(init_kwargs: Mapping[str, Any], decision: Decision) -> dict[str, bool]:
-    """The markers an agent build raises (``raise_markers(home, **seen_markers(init, decision))``,
+    """The markers an agent build raises (``markers_held(home, seen_markers(init, decision))``,
     design 02 §4.2 below the table): ``governed_seen`` for every session that serves an access group
     (rows 2 to 4), ``restricted_seen`` for ``restricted_profile: true`` and for every session of a
     restricted group, bound or not. Nothing here ever lowers a marker."""
@@ -1123,6 +1154,7 @@ __all__ = [
     "fork_parent_platform",
     "is_strict",
     "load_settings",
+    "markers_held",
     "parse_fields",
     "raise_markers",
     "read_markers",
