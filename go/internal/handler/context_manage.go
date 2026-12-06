@@ -206,6 +206,9 @@ type manageRequest struct {
 	Fields        json.RawMessage `json:"fields"`
 	ContentOffset json.RawMessage `json:"content_offset"`
 	ContentLimit  json.RawMessage `json:"content_limit"`
+	// IDs (Achse 02 C-4) is get's list of block ids, decoded by get alone
+	// (decodeGetIDs) — raw for the reason After is.
+	IDs json.RawMessage `json:"ids"`
 }
 
 // handleOverviewRebuildStart kicks the cluster-overview rebuild ahead of its
@@ -436,6 +439,12 @@ func (h *ManageHandler) handleGet(w http.ResponseWriter, r *http.Request, ar *au
 	ctx := r.Context()
 	reqID := RequestIDFromContext(ctx)
 
+	// Achse 02 C-4: a body that carries ids reads several blocks (get_ids.go);
+	// without the key, or with it null, get reads one id exactly as before.
+	if ids, given, err := decodeGetIDs(req.IDs); given {
+		h.handleGetIDs(w, r, ar, req, ids, err)
+		return
+	}
 	if req.ID == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]any{
 			"success": false, "error": "Missing required field: id",
