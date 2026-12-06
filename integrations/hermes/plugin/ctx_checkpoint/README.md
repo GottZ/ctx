@@ -445,7 +445,8 @@ A proof that fails at the network (no answer, 5xx, 429) is asked again at most e
 that fails at a rule keeps the session off until its agent is built anew. Raw `whoami` answers are
 kept per process 60 seconds (15 after a failure) and judged again for every binding. The write client
 of a group proves its own narrowing before its first write, off the turn. A group change within a
-turn, or an answer without the echo, turns the agent off for the rest of its life.
+turn, or an answer without the echo, turns the agent off for the rest of its life; from that answer on, no
+client of the binding sends another request, a retry after a 429 included.
 
 ### Sessions without an access group
 
@@ -460,8 +461,9 @@ restricted group gets no ctx for any session without its group, on any Hermes. B
 `ctx_state/access-mode.json` (`governed_seen`, `restricted_seen`): they only rise, survive the state
 pruning, and only `hermes ctx_checkpoint access reset-marker` lowers them. A session of a governed group
 is served only once the markers it raises are on disk, each an explicit `true` in the file (a file that
-is empty, broken or names no `true` for it is rewritten first): while `ctx_state` cannot be written (a
-full disk, a lock another process holds, a file where the directory belongs), that session gets no ctx,
+is empty, broken or names no `true` for it is rewritten first; a file that cannot be read is left as it
+is): while `ctx_state` cannot be written or the marker file cannot be read (a full disk, a lock another
+process holds, a file where the directory belongs, an I/O error), that session gets no ctx,
 its base blocks included (the hook reads the markers back on every call), and the next `initialize`
 tries again (the base-block hook on a later turn). The hook
 knows the group's restriction, not the profile's: a session of an unrestricted group in a profile that
@@ -527,7 +529,9 @@ which Hermes adds to the group's prompt:
   the group at once (and rebuilds their agents).
 - Hermes drops a contribution that would take the group's prompt past 8 000 characters, whole.
 - The hook needs `key`; a group without it gets no base blocks, also under `governed_unbound: profile`.
-  An unrestricted group without `read` reads the key's read set without its home scope.
+  An unrestricted group without `read` reads the key's read set without its home scope. Such a group
+  that reads nothing is proven by its write client; when ctx refuses the write client, by its store
+  client (capture is then off, `ctx_store` stays).
 
 ### Recipe for restricted profiles
 
@@ -604,8 +608,10 @@ takes `-p`/`--profile` before the plugin sees it). The plugin never reads the co
   key as one line `CTX_KEY_<server>_<PROFILE>=…` into the profile's `.env` through Hermes' own `.env`
   writer (`save_env_value`: under Hermes' `.env` lock, so a variable Hermes saves meanwhile is neither
   lost nor overwrites the line; every other line kept; a new file gets mode 0600 outside a container, an
-  existing one keeps its mode and the command warns when others can read it; a variable that a later
-  line sets again is named and the run counts as stopped), sets `memory.ctx_checkpoint.ungoverned: local` (an `off` stays), and prints the `/policy field`
+  existing one keeps its mode and the command warns when others can read it; a variable that more than one
+  line of the `.env` sets is refused before anything is sent (Hermes' writer replaces the first of them
+  and the profile reads the last: keep one); a second line that appears while ctx answers is named and
+  the run counts as stopped), sets `memory.ctx_checkpoint.ungoverned: local` (an `off` stays), and prints the `/policy field`
   line for an existing group and the `/policy group` line for a new one; `--emit-yaml` adds the whole
   group entry with its fields for `gateway.access_groups` (one write, so the group never exists without
   its fields). A `--read` scope must already be a scope of the tenant, named `<name>` or
@@ -633,13 +639,15 @@ takes `-p`/`--profile` before the plugin sees it). The plugin never reads the co
   label (409 naming the labels: a key made after the check; run the command again to see whose it is).
   A key of the label that the `.env` does not hold is refused as well
   (another machine with a profile of this name), unless a run of this profile left it: the profile
-  notes in `ctx_state/access-provision.pending` that it sent a set and, once ctx answered, the key's
-  id, until the set's `.env` line is written. Nothing is written when ctx refuses (a 4xx answer; a
+  notes in `ctx_state/access-provision.pending` that it sent a set, with the `X-Request-ID` it chose for
+  it before sending, and, once ctx answered, the key's id, until the set's `.env` line is written. Nothing is written when ctx refuses (a 4xx answer; a
   reached `max_keys` or `max_scopes` answers 429). Without a clear answer (no answer in time, a 5xx or
   a proxy error) the set may have been created (with `--replace`, the earlier key of the label may
   already be inactive): run the same command again — without `--replace` it deactivates by id the key
-  the note explains (the noted id, or without one a member key of the label in the group's scope that
-  ctx made within 5 minutes of the noted time, by ctx's and this computer's clocks), then asks for a new
+  the note explains (the noted id, or without one the key whose create row in ctx's audit trail
+  carries the noted request id — ctx records a client's valid `X-Request-ID` there, and `access provision`
+  reads it with `GET /api/audit`; a proxy that sets its own request id leaves no such proof, and the key
+  is then named with the way by hand), then asks for a new
   key; with `--replace` it rotates only keys recorded for this group or explained by that note. Either
   way one key per label stays active and lands in the `.env`, and a key it cannot place (one another
   machine made since, or one replaced by hand) is refused with the way to check it, never deactivated. Runs in one profile home take turns under `ctx_state/access-provision.lock`, held
@@ -648,8 +656,7 @@ takes `-p`/`--profile` before the plugin sees it). The plugin never reads the co
   system without file locks, sends nothing. Two machines share no lock, but ctx decides the label under
   its tenant lock: of two first runs at the same moment one gets the key and the other the refusal.
   Two rotations of a label no active key carries send no `replace_label` and are decided the same
-  way. Still open across machines: a key of the label the other machine made within those 5 minutes of
-  a run here whose answer was lost is taken for that run's key when the run is repeated here; and
+  way. Still open across machines:
   `replace_label` deactivates every active key of the label when ctx commits, so a key made by hand on
   another machine between a rotation's check and its set is deactivated as well. Sessions bound with an earlier
   key lose ctx until their agent is rebuilt; raising `ctx_checkpoint.base_rev` of the group rebuilds
@@ -661,7 +668,8 @@ takes `-p`/`--profile` before the plugin sees it). The plugin never reads the co
   tenant-admin key in the shell's environment for this one command; the command warns when it finds it
   in the profile's `.env`.
 - `access reset-marker --restricted | --governed [--profile <p>]` — lowers the named marker(s) of the
-  profile (they only rise by themselves); refuses a `--profile` other than the one it runs in (where the
+  profile (they only rise by themselves); a marker file it cannot read is left as it is and the command
+  fails (it never writes the other marker from a read error); refuses a `--profile` other than the one it runs in (where the
   home's profile name is known). Do this
   only for a profile that no longer serves restricted groups (`--restricted`) or governed servers
   (`--governed`).
@@ -839,7 +847,8 @@ the same session. The head comes from the outcome file
 (`ctx_state/checkpoint-status.state`, `heads`: the 512 root sessions checkpointed
 last), so a new provider of the same profile — the next gateway message, a restart, a
 resumed session, a model switch that rebuilds the prompt — names it too, also after a
-later checkpoint failed. It is local to the profile: on another machine (`ctx_handover`)
+later checkpoint failed. A checkpoint recorded after a later one of the same root session and binding
+leaves the later head in place (the outcome file keeps when ctx confirmed each head). It is local to the profile: on another machine (`ctx_handover`)
 or in another profile the block appears with that side's first checkpoint of the
 session, and a head written through another ctx server entry, transport or category is
 not named. Two Hermes paths do not rebuild the prompt: gateway session
@@ -993,7 +1002,9 @@ entry did not connect when Hermes started (wrong key, server down, URL wrong).
   line into the profile's `.env` (under `ctx_state/access-provision.lock`, through Hermes' `.env` writer),
   `ctx_state/access-provision.pending` (the labels it sent a set for and wrote no line for yet),
   `ctx_state/access-provision.keys` (the platform, server and group each key it made is for, with the
-  key's digest) and
+  key's digest and the ctx server and tenant it lives at; a run drops the records of its own ctx's keys
+  that are no longer active and no longer in a line; both files are read up to 8 MiB, and one that cannot
+  be read stops `provision` before anything is sent and is never replaced) and
   `memory.ctx_checkpoint.ungoverned` into `config.yaml`; `access reset-marker` writes the markers.
 - **No** shell commands, background network beyond the above, stored credentials (but the key
   `access provision` writes into the profile's `.env` when you run it) or self-updating code.

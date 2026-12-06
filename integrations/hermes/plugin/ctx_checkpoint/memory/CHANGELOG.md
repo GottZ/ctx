@@ -43,7 +43,15 @@ older server a group binding is off and the profile's own connection works as be
   sends nothing (client code `binding_stale`), a proof that completes after that counts for nothing,
   and a turn-off is never overwritten by a proof's publication. A `whoami` that got no answer within one caller's
   short budget is no proof for a caller with more time (what ctx answered still holds for every
-  caller of the key).
+  caller of the key). A checkpoint and a session end take their snapshot when they are handed the
+  transcript, before they read Hermes' config: a binding replaced while they wait writes nothing (a
+  required checkpoint fails naming the changed binding). A lost echo of any client ends the requests of
+  every client of the binding at once, a retry after a 429 included. A group that reads nothing and whose
+  write client ctx refuses binds on its store client, with capture off. A call of a replaced binding
+  neither replaces nor cancels the idle digest of the next one. A checkpoint selects an OAuth MCP entry
+  by the profile home it ran in, records the session kind, category and head of its own call, and a head
+  published earlier never replaces a later one of the same root and binding. A marker file that cannot
+  be read is never rewritten from that read; `access reset-marker` refuses it.
 - **Base blocks** (`base_blocks.py`): the hook answers with the group's base blocks as its prompt text,
   after the same proof, in one `get` with `ids` (one per id on a server without it), never a partial
   text; its own thread pool (`base_workers`, default 32, measured) and budget (`base_timeout_s`, at
@@ -51,8 +59,9 @@ older server a group binding is off and the profile's own connection works as be
   `base_cache_entries`); `base_rev` reloads.
 - **The chain follows the write limit** of its key (`whoami.rate_limit_write`, minus 3 writes for the
   key's other writes; `0` is no limit) for every chain of the key in the process, on REST connections
-  and group bindings (the MCP transport reads no `whoami`); the latest answer holds, an older one a
-  writer still keeps never lifts it.
+  and group bindings (the MCP transport reads no `whoami`); the latest answer holds from the moment a binding gets it (on connect or
+  at a client's proof, not first with that binding's next checkpoint), and an older one a writer still
+  keeps neither lifts nor lowers it.
 - **Operator tools and status** (`access_cli.py`, `status.py`): `hermes ctx_checkpoint access status |
   check | provision | reset-marker`; a status file per binding (`ctx_state/access/`) with the outcome of
   its base blocks and the write or store client ctx refused (`bound; write client off: …`);
@@ -70,13 +79,16 @@ older server a group binding is off and the profile's own connection works as be
   found this group's key, and ctx's refusal of a set whose label an active key carries (409 with
   `labels`) is named with what to do:
   the repeat of a run that stopped before its `.env` line deactivates by id the key the run's note
-  explains (the id ctx answered, or a key made within 5 minutes of the note), and a key
+  explains (the id ctx answered, or the key whose create row in ctx's audit trail carries the request
+  id the run sent its set with), and a key
   of the label no run of the profile left is refused. Runs in one profile home take turns under a lock
   that fails closed (`ctx_state/access-provision.lock`), from the check to the `.env` line, so the
   `.env` ends with the key ctx committed last; the line is written through Hermes' own `.env` writer
   (`save_env_value`, under Hermes' `.env` lock), so a variable Hermes saves meanwhile is kept. `access
   check` reads the group's key from the profile's `.env` and secret sources only, never from the shell's
-  environment.
+  environment. A variable that more than one line of the `.env` sets is refused before anything is sent.
+  The records in `ctx_state/` are read up to 8 MiB (the target of 2 000 groups in one profile home), are
+  never replaced while they cannot be read, and drop the records of keys ctx no longer has active.
 - Fixed before release: the state pruning (`state_retention_days`) deleted the markers after 30 days
   and a session whose root id was `access-mode` wrote its fact ledger over them (both kept now); a
   status write that failed could abort `initialize` (guarded); an id prefix of several blocks in
