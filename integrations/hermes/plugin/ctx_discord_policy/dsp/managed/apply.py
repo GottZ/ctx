@@ -95,6 +95,7 @@ class Report:
     restart_needed: bool = False
     dry_run: bool = False
     checks: dict[str, ProfileCheck] = field(default_factory=dict)
+    default_doc: Any = None      # a dry run: the default profile's config.yaml as the run would write it
 
     def lines(self) -> list[str]:
         return [c.line() for c in self.changes]
@@ -116,15 +117,16 @@ def _truthy(value: Optional[str]) -> bool:
     return str(value or "").strip().lower() in ("1", "true", "yes", "on")
 
 
-def environment(root: Path, start: GatewayStart) -> dict[str, str]:
-    """The ENV_KEYS that are set for the default home (``.env``/scope) or in the running gateway."""
+def environment(root: Path, start: GatewayStart, keys: tuple[str, ...] = ENV_KEYS) -> dict[str, str]:
+    """The ``keys`` (default :data:`ENV_KEYS`) that are set for the default home (``.env``/scope) or in the running
+    gateway."""
     out: dict[str, str] = {}
-    for key in ENV_KEYS:
+    for key in keys:
         value = hermes_api.env_value(root, key)
         if value not in (None, ""):
             out[key] = value
     if start.pid:
-        for key, value in (hermes_api.process_environ(start.pid, ENV_KEYS) or {}).items():
+        for key, value in (hermes_api.process_environ(start.pid, keys) or {}).items():
             if value != "":
                 out.setdefault(key, value)
     return out
@@ -323,11 +325,14 @@ def _signature(root: Path) -> Optional[str]:
 
 def apply(desired: Desired, *, root: Optional[Path] = None, dry_run: bool = False,
           start: Optional[GatewayStart] = None, now: Optional[Callable[[], float]] = None,
-          check: Optional[Callable[[str], ProfileCheck]] = None, lock_held: bool = False) -> Report:
+          check: Optional[Callable[[str], ProfileCheck]] = None, lock_held: bool = False,
+          hand_over: tuple[str, ...] = ()) -> Report:
     """Bring Hermes' configuration to ``desired``. ``check`` overrides the member-profile check of a profile
     that is not prepared in this run (tests); a prepared profile is checked as it will be written. Every check
     takes the operator's ``member_profile_keys`` from ``desired.unlocked``.
-    ``lock_held``: the caller holds :func:`configuration_lock` (it read what ``desired`` comes from under it)."""
+    ``lock_held``: the caller holds :func:`configuration_lock` (it read what ``desired`` comes from under it).
+    ``hand_over``: single values of the default profile the plugin hands over to the operator instead of giving
+    them back (``uninstall``): they stay in the file as they are, and the ledger no longer claims them."""
     root = Path(root) if root is not None else hermes_api.default_root()
     now = now or hermes_api.now
     report = Report(dry_run=dry_run)
@@ -346,6 +351,10 @@ def apply(desired: Desired, *, root: Optional[Path] = None, dry_run: bool = Fals
         report.let_in = sorted(ledger_mod.let_in(led))
         work = ledger_mod.clone(led)
         planned: list[tuple[str, Any, FileWish, list[Change]]] = []
+        for key in hand_over:
+            if ledger_mod.file_entry(work, "default")["scalars"].pop(key, None) is not None:
+                report.notes.append(f"{key} stays in the default profile's config.yaml as it is: handed over to you, "
+                                    "the plugin no longer manages it")
 
         start = start if start is not None else gateway_start(root)
         default_doc = hermes_api.read_config_raw(root)
@@ -556,6 +565,8 @@ def apply(desired: Desired, *, root: Optional[Path] = None, dry_run: bool = Fals
         if changes:
             planned.append(("default", default_doc, default, changes))
             report.changes += changes
+        if dry_run:
+            report.default_doc = default_doc
         report.admitted = sorted(admitted)
         _name_allowlisted(report, desired, outside, admitted, unrouted)
         _name_orphans(report, hold, outside)

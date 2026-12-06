@@ -276,7 +276,8 @@ def _apply(args: argparse.Namespace) -> int:
 
 def _uninstall(args: argparse.Namespace) -> int:
     bot_id = _bot(args)
-    code = _run(lambda: manage.uninstall(bot_id, by="cli", root=_root(), dry_run=args.dry_run), bot_id)
+    code = _run(lambda: manage.uninstall(bot_id, by="cli", root=_root(), dry_run=args.dry_run,
+                                         force=getattr(args, "yes", False)), bot_id)
     if code == 0 and not args.dry_run:
         print("restart the gateway; then `hermes ctx-discord-policy release` gives back what the plugin wrote into "
               "member and operator profiles")
@@ -368,6 +369,9 @@ def setup(parser: argparse.ArgumentParser) -> None:
     p.set_defaults(fn=_migrate)
     p = sub.add_parser("uninstall", help="every server out, then the plugin's entries out of config.yaml")
     p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--yes", action="store_true",
+                   help="uninstall although it would leave the bot more open (the catch-all route gone while Hermes "
+                        "lets in people without a member role, or an admin list empty); it says what follows")
     p.set_defaults(fn=_uninstall)
     p = sub.add_parser("release", help="after uninstall and a restart: give back member and operator profiles")
     p.add_argument("--dry-run", action="store_true")

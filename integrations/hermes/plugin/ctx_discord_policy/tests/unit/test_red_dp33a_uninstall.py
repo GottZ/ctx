@@ -25,7 +25,6 @@ from dsp import cli, hermes_api, manage
 from dsp.managed import ledger
 from dsp.managed.apply import Refused
 
-pytestmark = pytest.mark.red("DP-33a")
 STRANGER = "100000000000000009"
 CATCH_ALL = "ctx_discord_policy:catch-all"
 

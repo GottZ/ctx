@@ -10,7 +10,6 @@ import pytest
 from contract.test_with_plugin import _store_activate
 from contract.test_without_plugin import STRANGER, build_world
 
-pytestmark = pytest.mark.red("DP-33a")
 BOT = "910000000000000009"
 CATCH_ALL = "ctx_discord_policy:catch-all"
 # What Hermes' gateway config loader bridged from config.yaml into os.environ while the test built Hermes' objects
