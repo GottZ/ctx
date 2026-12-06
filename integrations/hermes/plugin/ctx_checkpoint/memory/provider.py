@@ -752,7 +752,7 @@ class CtxMemoryProvider(MemoryProvider):
             decision = _access.decide(
                 init,
                 _access.current_access(),
-                _access.session_parent_platform(),
+                _access.fork_parent_platform(init),
                 settings,
                 markers,
                 _access.access_supported(),

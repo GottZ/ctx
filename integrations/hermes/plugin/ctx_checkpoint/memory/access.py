@@ -334,6 +334,32 @@ def session_parent_platform() -> str | None:
     return value or None
 
 
+def fork_parent_platform(init_kwargs: Mapping[str, Any]) -> str | None:
+    """The platform of the session a fork was built in, the ``parent_platform`` of ``decide``: the
+    session variable (``session_parent_platform``, bound in gateway sessions); else, for a fork, the
+    agent whose turn builds it (Hermes binds it per turn, ``agent.subagent_lifecycle``, a published
+    module; the tool executor copies the context into the tool's thread), and only when that agent's
+    ``session_id`` is the fork's ``parent_session_id``: a CLI or TUI session binds no session variable.
+    ``None`` when unknown; nothing here is read from ``os.environ``."""
+    known = session_parent_platform()
+    if known is not None or not isinstance(init_kwargs, Mapping) or not _fork(init_kwargs):
+        return known
+    wanted = init_kwargs.get("parent_session_id")
+    if not isinstance(wanted, str) or not wanted:
+        return None
+    try:
+        from agent.subagent_lifecycle import get_active_subagent_parent
+
+        parent = get_active_subagent_parent()
+    except Exception:
+        return None
+    if parent is None or getattr(parent, "session_id", None) != wanted:
+        return None
+    platform = getattr(parent, "platform", None)
+    platform = platform.strip().lower() if isinstance(platform, str) else ""
+    return platform or None
+
+
 def context_from_init(init_kwargs: Mapping[str, Any]) -> AccessContext | None:
     """The access group ``initialize`` was told about (``platform``, ``scope_id``, ``access_group``,
     ``access_group_restricted``, ``access_fields``, ``agent_identity``); ``None`` without
@@ -997,8 +1023,8 @@ def decide(
     v8: bool,
 ) -> Decision:
     """The decision table of design 02 §4.2 (first matching row): pure, no network, no files, no
-    secret. ``current``: ``current_access()`` at the build; ``parent_platform``: the copied session
-    variable ``HERMES_SESSION_PLATFORM`` of a fork (``session_parent_platform()``); ``settings``:
+    secret. ``current``: ``current_access()`` at the build; ``parent_platform``: the platform of a
+    fork's parent session (``fork_parent_platform(init_kwargs)``); ``settings``:
     ``load_settings`` (an unknown mode decides as ``off``); ``markers``: ``read_markers``; ``v8``:
     ``access_supported()``. ``governed_unbound: profile`` opens the profile's connection only in a
     profile known to serve no restricted group (``restricted_profile`` false, no ``restricted_seen``).
@@ -1090,6 +1116,7 @@ __all__ = [
     "current_access",
     "decide",
     "e7_inputs",
+    "fork_parent_platform",
     "is_strict",
     "load_settings",
     "parse_fields",

@@ -583,15 +583,20 @@ def scenario_background(world: World) -> dict[str, Any]:
 def scenario_delegate(world: World) -> dict[str, Any]:
     """4 (H-2/VB-3): ``delegate_task``'s child built inside a member's turn (``checkpoint_required``, so
     the child loads the provider as a fork) sees the group; and a fork of a CLI session: what the plugin
-    reads as the parent's platform (``HERMES_SESSION_PLATFORM``)."""
+    reads as the parent's platform (``HERMES_SESSION_PLATFORM``, the agent whose turn builds the fork)."""
     from agent.subagents.spawn import _build_child_agent
     from gateway.run import _async_profile_runtime_scope, _profile_runtime_scope
 
     out: dict[str, Any] = {}
 
-    def child_of(parent, label):
+    def child_of(parent, label, *, in_parent_turn=True):
+        # delegate_task builds the child inside the parent's turn, which binds the parent
+        # (agent/turn_facade.py: bind_subagent_parent; the tool executor copies the context).
+        from agent.subagent_lifecycle import bind_subagent_parent
+
         world.inits.clear()
         with (
+            bind_subagent_parent(parent) if in_parent_turn else contextlib.nullcontext(),
             patch("tools.schemas.get_tool_definitions", return_value=[]),
             patch("tools.schemas.check_toolset_requirements", return_value={}),
             patch("agent.process_bootstrap.OpenAI"),
@@ -635,6 +640,8 @@ def scenario_delegate(world: World) -> dict[str, Any]:
                 parent = world.build_agent("cli", session_id=f"s-cli-{mode}")
                 out[f"cli_parent_inits_{mode}"] = list(world.inits)
                 child_of(parent, f"cli_fork_{mode}")
+                if mode == "local":  # the same child built outside the parent's turn: no proven parent
+                    child_of(parent, "cli_fork_local_outside_turn", in_parent_turn=False)
                 with contextlib.suppress(Exception):
                     parent.close()
     return out

@@ -214,19 +214,17 @@ def test_a_cli_session_binds_no_session_platform(tmp_path_factory):
     assert result["cli_parent_inits_local"][0]["decisions"][0]["kind"] == "profile"
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="S3 finding S3-B1: a delegate child of a CLI session is off under ungoverned: local (no parent platform)",
-)
 def test_a_delegate_child_of_a_cli_session_keeps_the_profile_under_local(tmp_path_factory):
     """The promise of ``ungoverned: local`` (design 02 §3.2: forks only when their parent session was local):
-    the child of a local CLI session is local too. Strict xfail while S3-B1 stands; a fix turns it green and
-    the marker comes off with it."""
+    the child of a local CLI session is local too (S3-B1). The sign is the agent whose turn builds the child
+    (``agent.subagent_lifecycle``), proven by the child's ``parent_session_id``; the same child built outside
+    the parent's turn has no proven parent and stays off."""
     result, _ = _run("delegate", tmp_path_factory)
     [init] = result["cli_fork_local"]["inits"]
     assert init["platform"] == "subagent"
     assert init["decisions"][0]["kind"] == "profile", init["decisions"][0]
+    [outside] = result["cli_fork_local_outside_turn"]["inits"]
+    assert outside["decisions"][0]["kind"] == "off", outside["decisions"][0]
 
 
 def test_r7_admits_the_restricted_profile_exactly_when_the_group_carries_the_fields(tmp_path_factory):
