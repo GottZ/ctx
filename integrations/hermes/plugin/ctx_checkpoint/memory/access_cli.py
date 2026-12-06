@@ -305,8 +305,9 @@ def _cmd_status(args: argparse.Namespace, home: str) -> int:
         print("  no access-group binding recorded" + (" for that server" if server else ""))
     for row in rows:
         kind = _status.access_class(row)
-        mark = {"bound": "✓", "unset": "·", "off": "✗"}[kind]
-        print(f"  {mark} {row['platform']}:{row['scope_id']} · profile {row['profile']} · {row['state']}")
+        mark = {"bound": "✓", "unset": "·", "off": "✗"}.get(kind, "?")
+        state = row["state"] or "no binding state recorded yet"
+        print(f"  {mark} {row['platform']}:{row['scope_id']} · profile {row['profile']} · {state}")
         for rule, expected in (row.get("rules") or {}).items():
             print(f"      {rule}: expected {expected}")
         detail = [
@@ -317,6 +318,8 @@ def _cmd_status(args: argparse.Namespace, home: str) -> int:
             f"since {row.get('since') or '?'}",
         ]
         print(f"      {' · '.join(detail)}")
+        for group, entry in sorted(_status.base_block_groups(row).items()):
+            print(f"      {_status.base_block_line(group, entry)}")
         print(f"      status file: {row['file']}")
     seen = _status.read_sessions_without_access(home)
     on_profile = sorted((platform, kinds["profile"]) for platform, kinds in seen.items() if "profile" in kinds)

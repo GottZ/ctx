@@ -772,6 +772,8 @@ ACCESS_FILE_MAX_BYTES = 64 * 1024
 # Bounds of what a record keeps: scopes per list (a group reads at most 8), rules, platforms recorded.
 ACCESS_LIST_MAX = 16
 ACCESS_SESSION_PLATFORMS_MAX = 64
+# Groups whose base blocks one binding's record names (a server has at most 32 groups).
+ACCESS_BASE_GROUPS_MAX = 32
 # ``hermes memory status`` names this many bindings that are off one by one, then counts the rest.
 ACCESS_STATUS_LINES = 5
 _SAFE_NAME_PART = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.]{0,63}$")
@@ -908,6 +910,48 @@ def record_access(hermes_home: str, platform: str, scope_id: str, profile: str, 
         logger.debug("ctx_checkpoint: access-group status not recorded", exc_info=True)
 
 
+def record_base_blocks(
+    hermes_home: str, platform: str, scope_id: str, profile: str, group: str, outcome: Mapping[str, Any]
+) -> None:
+    """Record what the base-block hook did for *group* of a binding, beside the binding's own state
+    (``record_access`` keeps it): ``state`` (``delivered``: the text is built and cached — a call that
+    ran out of time meanwhile gets it on its next turn; ``not delivered: <reason>``; ``unavailable:
+    <reason>``, asked again later), ``loaded`` (blocks fetched for the text), ``cut`` (the text reached
+    ``base_max_chars``) and ``skipped`` (block id → why it is not in the text). Never a block's content
+    or title, never a key. Written only when it changes (stamped ``at``); at most
+    :data:`ACCESS_BASE_GROUPS_MAX` groups per binding. Never raises."""
+    if not hermes_home or not isinstance(outcome, Mapping) or not isinstance(group, str) or not group:
+        return
+    skipped = outcome.get("skipped")
+    entry = {
+        "state": _display_text(outcome.get("state")),
+        "loaded": outcome.get("loaded") if isinstance(outcome.get("loaded"), int) else 0,
+        "cut": outcome.get("cut") is True,
+        "skipped": {
+            str(block): _display_text(reason)
+            for block, reason in list(skipped.items() if isinstance(skipped, Mapping) else ())[:ACCESS_LIST_MAX]
+            if _SCOPE_TEXT_RE.match(str(block))
+        },
+    }
+    name = group[:64]
+
+    def change(record: dict[str, Any]) -> dict[str, Any]:
+        groups = record.get("base_blocks")
+        groups = dict(groups) if isinstance(groups, Mapping) else {}
+        previous = groups.get(name)
+        if isinstance(previous, Mapping) and {k: v for k, v in previous.items() if k != "at"} == entry:
+            return record
+        if name not in groups and len(groups) >= ACCESS_BASE_GROUPS_MAX:
+            return record
+        groups[name] = {**entry, "at": _now_text()}
+        return {**record, "base_blocks": groups}
+
+    try:
+        _update_access(hermes_home, platform, scope_id, profile, change)
+    except Exception:
+        logger.debug("ctx_checkpoint: base-block status not recorded", exc_info=True)
+
+
 def read_access(hermes_home: str) -> list[Mapping[str, Any]]:
     """Every recorded binding of the home, sorted by platform, server and profile, each with ``file``
     (its path below the home). A file that is unreadable, too large or not a record is skipped."""
@@ -921,8 +965,9 @@ def read_access(hermes_home: str) -> list[Mapping[str, Any]]:
         record = _read_json_file(path)
         if record is None or not all(isinstance(record.get(key), str) for key in ("platform", "scope_id", "profile")):
             continue
-        if not isinstance(record.get("state"), str):
+        if not isinstance(record.get("state", ""), str):
             continue
+        record.setdefault("state", "")  # only base blocks recorded so far
         record["file"] = f"{FACT_STATE_DIR}/{ACCESS_DIR}/{path.name}"
         rows.append(record)
     rows.sort(key=lambda row: (row["platform"], row["scope_id"], row["profile"]))
@@ -930,12 +975,34 @@ def read_access(hermes_home: str) -> list[Mapping[str, Any]]:
 
 
 def access_class(row: Mapping[str, Any]) -> str:
-    """``bound``; ``unset`` (off because the group has no ctx by its own fields: a choice); or ``off``
-    (every other reason: a broken rule, a refused or pending proof, a broken field, the trip wire)."""
+    """``bound``; ``unset`` (off because the group has no ctx by its own fields: a choice); ``off``
+    (every other reason: a broken rule, a refused or pending proof, a broken field, the trip wire); or
+    ``unknown`` (no binding state recorded, only the base blocks of the hook)."""
     state = str(row.get("state") or "")
     if state == "bound":
         return "bound"
+    if not state:
+        return "unknown"
     return "unset" if _UNSET_STATE_RE.match(state) else "off"
+
+
+def base_block_groups(row: Mapping[str, Any]) -> dict[str, Mapping[str, Any]]:
+    """The base-block entries of a binding's record by group (``record_base_blocks``)."""
+    groups = row.get("base_blocks")
+    if not isinstance(groups, Mapping):
+        return {}
+    return {str(group): entry for group, entry in groups.items() if isinstance(entry, Mapping)}
+
+
+def base_block_line(group: str, entry: Mapping[str, Any]) -> str:
+    """One group's base blocks as ``access status`` names them."""
+    state = str(entry.get("state") or "?")
+    if state == "delivered":
+        state = f"delivered, {entry.get('loaded', 0)} loaded" + (", cut to base_max_chars" if entry.get("cut") else "")
+    skipped = entry.get("skipped")
+    if isinstance(skipped, Mapping) and skipped:
+        state += "; skipped: " + ", ".join(f"{block} ({why})" for block, why in sorted(skipped.items()))
+    return f"base blocks of {group}: {state} (since {entry.get('at') or '?'})"
 
 
 def access_line(row: Mapping[str, Any]) -> str:
@@ -961,6 +1028,22 @@ def access_status(status: dict[str, Any], hermes_home: str, *, own_expected: boo
     bound, unset = classes.count("bound"), classes.count("unset")
     off = [row for row, kind in zip(rows, classes, strict=True) if kind == "off"]
     out = dict(status)
+    missing = [
+        f"{row['platform']}:{row['scope_id']} {group}"
+        for row in rows
+        for group, entry in sorted(base_block_groups(row).items())
+        if entry.get("state") != "delivered"
+    ]
+    if missing:
+        shown = ", ".join(missing[:ACCESS_STATUS_LINES]) + (
+            f" and {len(missing) - ACCESS_STATUS_LINES} more" if len(missing) > ACCESS_STATUS_LINES else ""
+        )
+        out["access_base_blocks"] = (
+            f"✗ base blocks not delivered: {shown} — `hermes ctx_checkpoint access status` says why"
+        )
+    rows = [row for row, kind in zip(rows, classes, strict=True) if kind != "unknown"]
+    if not rows:
+        return out
     counts = f"{bound} bound, {len(off)} off" + (f", {unset} without ctx by their fields" if unset else "")
     out["access_groups"] = f"{counts} — `hermes ctx_checkpoint access status` shows each"
     for index, row in enumerate(off[:ACCESS_STATUS_LINES]):

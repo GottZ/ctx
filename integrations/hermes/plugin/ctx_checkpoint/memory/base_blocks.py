@@ -46,6 +46,7 @@ from typing import Any
 from . import access, narrowing
 from . import checkpoint as _cp
 from . import config as _config
+from . import status as _status
 from .client import REJECT_CODES, CtxApiError, CtxClient, redact_secret
 from .config import env_secret, umbrella_section
 
@@ -150,6 +151,11 @@ _INFLIGHT: dict[tuple[Any, ...], tuple[concurrent.futures.Future, float]] = {}
 _WARNED: set[tuple[str, ...]] = set()
 # The render cache's clock (a seam: the loop's own clock must stay the real one).
 _now = time.monotonic
+# The thread that records each group's base-block outcome for ``access status`` (display only, never on
+# an answer's path), and how many outcomes may wait for it before more are dropped.
+_REPORTS: concurrent.futures.ThreadPoolExecutor | None = None
+_REPORTS_WAITING = 0
+REPORTS_WAITING_MAX = 4096
 
 
 def _submit(workers: int, fn: Callable[..., Any], *args: Any) -> concurrent.futures.Future:
@@ -223,16 +229,70 @@ def _remember(plan: _Plan, text: str) -> None:
 
 
 def reset_state() -> None:
-    """Drop the render cache, the joined in-flight fetches and the thread pool (tests)."""
-    global _POOL, _POOL_SIZE, _CACHE_LIMIT
+    """Drop the render cache, the joined in-flight fetches and the thread pools (tests)."""
+    global _POOL, _POOL_SIZE, _CACHE_LIMIT, _REPORTS
     with _LOCK:
         pool, _POOL, _POOL_SIZE = _POOL, None, 0
+        reports, _REPORTS = _REPORTS, None
         _CACHE.clear()
         _CACHE_LIMIT = 0
         _INFLIGHT.clear()
         _WARNED.clear()
     if pool is not None:
         pool.shutdown(wait=False)
+    if reports is not None:
+        reports.shutdown(wait=False)
+
+
+def _report(request: _Request, outcome: Mapping[str, Any]) -> None:
+    """Record *outcome* (``status.record_base_blocks``) for the request's group on the reports thread,
+    in a copy of the caller's context (the serving profile's home). Never blocks, never raises; an
+    outcome is dropped while :data:`REPORTS_WAITING_MAX` others wait."""
+    global _REPORTS, _REPORTS_WAITING
+    run = contextvars.copy_context().run
+    with _LOCK:
+        if _REPORTS_WAITING >= REPORTS_WAITING_MAX:
+            return
+        if _REPORTS is None:
+            _REPORTS = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="ctx-base-status")
+        _REPORTS_WAITING += 1
+        reports = _REPORTS
+    try:
+        reports.submit(run, _write_report, request, dict(outcome))
+    except RuntimeError:  # shut down meanwhile
+        with _LOCK:
+            _REPORTS_WAITING -= 1
+
+
+def _write_report(request: _Request, outcome: dict[str, Any]) -> None:
+    global _REPORTS_WAITING
+    try:
+        from hermes_constants import get_hermes_home
+
+        home = str(get_hermes_home())
+        _status.record_base_blocks(home, request.platform, request.scope_id, request.profile, request.group, outcome)
+    except Exception:
+        logger.debug("ctx_checkpoint: base-block outcome not recorded", exc_info=True)
+    finally:
+        with _LOCK:
+            _REPORTS_WAITING -= 1
+
+
+def wait_for_reports(timeout: float = 5.0) -> bool:
+    """Whether every outcome handed to the reports thread so far is recorded within *timeout* (tests)."""
+    with _LOCK:
+        reports = _REPORTS
+    if reports is None:
+        return True
+    try:
+        reports.submit(lambda: None).result(timeout)
+    except (concurrent.futures.TimeoutError, RuntimeError):
+        return False
+    return True
+
+
+def _not_delivered(request: _Request, reason: str) -> None:
+    _report(request, {"state": f"not delivered: {reason}"})
 
 
 def _warn(key: tuple[str, ...], text: str, *args: Any) -> None:
@@ -266,7 +326,9 @@ def _request_of(
     # (``restricted_profile=None``; the markers cannot change that answer, so no file is read here).
     strict = access.is_strict(context, restricted_profile=None, markers=access.Markers())
     parsed = access.parse_fields(own, scope_id=context.scope_id, strict=strict)
+    shown = _Request(context.platform, context.scope_id, context.group, str(profile or ""), strict, None)
     if isinstance(parsed, access.FieldError):
+        _not_delivered(shown, f"field {parsed.field}: {parsed.reason}")
         _warn(
             ("fields", context.platform, context.scope_id, context.group, parsed.field),
             "ctx_checkpoint: base blocks of access group %s (%s:%s) off: field %s: %s",
@@ -277,7 +339,10 @@ def _request_of(
             parsed.reason,
         )
         return None
-    if not parsed.enabled or not parsed.base_blocks or not parsed.key:
+    if not parsed.enabled or not parsed.base_blocks:
+        return None
+    if not parsed.key:
+        _not_delivered(shown, "the group names no key (field key)")
         return None
     return _Request(context.platform, context.scope_id, context.group, str(profile or ""), strict, parsed)
 
@@ -384,13 +449,16 @@ def _expectation(request: _Request, home: str) -> _Expectation | None:
                 request.scope_id,
                 fields.base_url,
             )
+            _not_delivered(request, f"field base_url: {fields.base_url} holds no https URL")
             return None
     else:
         url = _profile_base_url(home)
     if not url:
+        _not_delivered(request, "no ctx server URL (field base_url or the profile's)")
         return None
     key = _secret(fields.key)
     if not key:
+        _not_delivered(request, f"field key: {fields.key} is empty in the profile's .env")
         return None
     env_names: tuple[str, ...] = ()
     toolsets: tuple[str, ...] = ()
@@ -405,6 +473,7 @@ def _expectation(request: _Request, home: str) -> _Expectation | None:
                 request.platform,
                 request.scope_id,
             )
+            _not_delivered(request, "E7: the profile's .env or its toolset list for the platform is unreadable")
             return None
         env_names, toolsets = inputs
     label = narrowing.expected_label(request.platform, request.scope_id, request.profile) if request.strict else None
@@ -455,6 +524,7 @@ def _prove(request: _Request, expected: _Expectation, settings: Mapping[str, Any
                     len(read),
                     access.READ_MAX,
                 )
+                _not_delivered(request, f"the key reads {len(read)} scopes besides its write scope; set field read")
                 return None
         client = CtxClient(url, key, timeout=verify, narrowing=narrowing.Narrowing(read=read))
         raw_narrowed = narrowing.whoami_raw(client, narrowed=True, budget_s=min(verify, _left(deadline)))
@@ -468,9 +538,12 @@ def _prove(request: _Request, expected: _Expectation, settings: Mapping[str, Any
                 request.scope_id,
                 _cp.redact_error_text(exc, (key,)),
             )
+            cause = ", ".join(part for part in (exc.code, f"HTTP {exc.status}" if exc.status else "") if part)
+            _not_delivered(request, f"ctx refused the binding ({cause or 'no code'})")
             return None
         raise BaseBlocksUnavailable("the binding could not be proven now") from None
     except ValueError:  # a URL CtxClient does not take (no http(s), no host)
+        _not_delivered(request, "the ctx server URL is no http(s) URL with a host")
         return None
     expect = narrowing.Expect(
         narrowing=narrowing.Narrowing(read=read),
@@ -492,6 +565,9 @@ def _prove(request: _Request, expected: _Expectation, settings: Mapping[str, Any
             request.scope_id,
             "; ".join(f"{rule}: {verdict.detail.get(rule, '')}" for rule in verdict.failed),
         )
+        _not_delivered(
+            request, "; ".join(f"{rule}: expected {verdict.detail.get(rule, '')}" for rule in verdict.failed)
+        )
         return None
     home_scope = raw_narrowed.get("home_scope")
     write = fields.write or (home_scope if isinstance(home_scope, str) else "")
@@ -511,10 +587,10 @@ def _prove(request: _Request, expected: _Expectation, settings: Mapping[str, Any
 # -- step 4: fetch, E6, render -------------------------------------------------------------------------------
 
 
-def _fetch(plan: _Plan, deadline: float) -> str:
+def _fetch(plan: _Plan, deadline: float, request: _Request) -> str:
     """One fetch of the plan's blocks through the read narrowing, E6 per block, the text rendered and
-    kept in the render cache. A transient failure or an entry that is no answer raises: never a
-    partial text."""
+    kept in the render cache, its outcome recorded for the request's group. A transient failure or an
+    entry that is no answer raises: never a partial text."""
     try:
         entries = plan.client.get_blocks(plan.ids, timeout=_left(deadline))
     except CtxApiError as exc:
@@ -558,6 +634,11 @@ def _fetch(plan: _Plan, deadline: float) -> str:
         )
     # A whole text that arrives after its waiter's budget is still kept: the next call is a hit.
     _remember(plan, text)
+    if text:
+        outcome = {"state": "delivered", "loaded": len(blocks), "skipped": skipped}
+        _report(request, {**outcome, "cut": text.endswith(TRUNCATED_MARK)})
+    else:
+        _report(request, {"state": "not delivered: none of the base blocks could be had", "skipped": skipped})
     return text
 
 
@@ -599,7 +680,7 @@ def _answer(
     if joined is not None:
         return joined
     try:
-        text = _fetch(plan, deadline)
+        text = _fetch(plan, deadline, request)
     except BaseException as exc:
         own.set_exception(exc)
         raise
@@ -630,12 +711,16 @@ async def on_access_group_fields(
     request = _request_of(platform, scope_id, group, restricted, profile, fields)
     if request is None:
         return None
-    home, settings, core_timeout = await _wait(_submit(DEFAULT_WORKERS, _settings), SETTINGS_BUDGET_S)
-    workers = int(settings["base_workers"])
-    deadline = started + _budget_s(settings, core_timeout)
-    answer = await _wait(_submit(workers, _answer, request, home, settings, deadline), deadline - time.monotonic())
-    if isinstance(answer, concurrent.futures.Future):
-        answer = await _wait(answer, deadline - time.monotonic())
+    try:
+        home, settings, core_timeout = await _wait(_submit(DEFAULT_WORKERS, _settings), SETTINGS_BUDGET_S)
+        workers = int(settings["base_workers"])
+        deadline = started + _budget_s(settings, core_timeout)
+        answer = await _wait(_submit(workers, _answer, request, home, settings, deadline), deadline - time.monotonic())
+        if isinstance(answer, concurrent.futures.Future):
+            answer = await _wait(answer, deadline - time.monotonic())
+    except BaseBlocksUnavailable as exc:
+        _report(request, {"state": f"unavailable: {exc}; the core asks again on a later turn"})
+        raise
     return {"prompt": answer} if answer else None
 
 
