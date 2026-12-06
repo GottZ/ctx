@@ -77,7 +77,7 @@ export interface WhoamiResponse {
   confirm_writes?: boolean
   /** The request's narrowing (X-Context-Read-Scopes / X-Context-Write-Scope), null when unnarrowed. */
   narrowed?: { read: string[]; write: string } | null
-  /** query.rate_limit_write after the key's tenant overlay; 0 = unlimited. */
+  /** query.rate_limit_write after the settings overlay of the key's home scope; 0 = unlimited. */
   rate_limit_write?: number
   /** The key's scope_narrowing (migration 198): 'optional' | 'required'. Bare string for forward-compat. */
   scope_narrowing?: string

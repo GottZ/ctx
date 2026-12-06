@@ -84,7 +84,7 @@ type whoamiResponse struct {
 	// member — a client binding a group reads both answers, narrowed and not.
 	Narrowed *whoamiNarrowed `json:"narrowed"`
 	// RateLimitWrite is the write budget per key and 60 s that applies to
-	// this key: query.rate_limit_write after the overlay of the key's tenant
+	// this key: query.rate_limit_write after the settings overlay of the key's home scope
 	// (0 = unlimited). A client that paces its writes reads it here instead
 	// of planning with the default.
 	RateLimitWrite int `json:"rate_limit_write"`
