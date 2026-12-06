@@ -1,4 +1,4 @@
-//go:build integration && s1red_c3
+//go:build integration
 
 // Achse 02, cluster C-3 (design2/02-ctx-checkpoint.md §3.5 C-3, §7.3, BP-26):
 // the manage action keyset-provision creates, for a tenant-admin in its own
@@ -7,10 +7,9 @@
 // api-key-create (name rules, max_scopes, max_keys, write_scopes ⊆
 // allowed ∪ {home}), at most 64 scopes and 64 keys per call, each key its own
 // principal; replace_label deactivates the active keys of the same label in
-// the same transaction. Written in S1, where the action does not exist; the
-// second build tag keeps the file out of every gate until C-3 lands. To
-// enable, shorten the constraint line to `//go:build integration`. The
-// required keys need C-2 (integration order C-1, C-2, C-4, C-3).
+// the same transaction. Written in S1, where the action did not exist,
+// behind a second build tag; enabled with C-3. The required keys need C-2
+// (integration order C-1, C-2, C-4, C-3).
 //
 // Wire form fixed by these tests (S1 contract, design §3.5 plus the lead's
 // reading where the design is silent):
@@ -30,7 +29,7 @@
 // on a tree without the action the refusals would pass for the wrong reason
 // (an unknown action is a 400 that creates nothing too).
 //
-//	go test -tags=integration,s1red_c3 -p 1 -count=1 -run '^TestC3' ./cmd/ctxd/
+//	go test -tags=integration -p 1 -count=1 -run '^TestC3' ./cmd/ctxd/
 package main
 
 import (

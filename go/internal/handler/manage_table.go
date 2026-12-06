@@ -148,7 +148,7 @@ func gamingModeTier(req manageRequest) adminTier {
 	return tierOpen
 }
 
-// manageActions is the dispatch table: 116 actions (89 pre-table + the four model alias actions of W02-04 + the eight model consumer actions of W01-5 + the three gateway limits actions of W06-15 + model-alias-preview of W05-04 + purge of #202 + stats-reconcile of #266 + the three forge conflict actions of #509 + embed-backfill-release of #236 + the five model-recording actions of #575), alphabetical, one row each.
+// manageActions is the dispatch table: 117 actions (89 pre-table + the four model alias actions of W02-04 + the eight model consumer actions of W01-5 + the three gateway limits actions of W06-15 + model-alias-preview of W05-04 + purge of #202 + stats-reconcile of #266 + the three forge conflict actions of #509 + embed-backfill-release of #236 + the five model-recording actions of #575 + keyset-provision of Achse 02 C-3), alphabetical, one row each.
 //
 // The tiers are the pre-table behaviour, action for action — this wave routes
 // differently, it does not re-cut permissions.
@@ -249,6 +249,9 @@ var manageActions = map[string]manageAction{
 	"issue-link-delete":        {tier: tierOpen, handle: (*ManageHandler).handleIssueLinkDelete},
 	"issue-list":               {tier: tierOpen, handle: (*ManageHandler).handleIssueList},
 	"issue-update":             {tier: tierOpen, handle: (*ManageHandler).handleIssueUpdate},
+	// keyset-provision (Achse 02 C-3): scope-create and api-key-create for a
+	// whole set in one transaction, with both actions' tenant gates.
+	"keyset-provision":         {tier: tierTenantAdmin, handle: (*ManageHandler).handleKeysetProvision},
 	"list-categories":          {tier: tierOpen, handle: dropReq((*ManageHandler).handleListCategories)},
 	"list-meta":                {tier: tierOpen, handle: (*ManageHandler).handleListMeta},
 	"mcp-client-create":        {tier: tierServerAdmin, handle: (*ManageHandler).handleMCPClientCreate},
