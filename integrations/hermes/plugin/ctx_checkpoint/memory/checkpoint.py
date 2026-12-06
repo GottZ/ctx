@@ -2213,16 +2213,17 @@ class ChainWriter:
         caller ends the run with :meth:`_ChainRun.close` (``write`` does for its own run).
 
         The writer's ``rate_limit_write`` is reported to the entry with the time of its answer
-        (``rate_limit_seen_at``), and the run plans below the limit of the latest answer the key's
-        writers reported."""
+        (``rate_limit_seen_at``), and the run plans its ``max_parts`` window below the limit of the
+        latest answer the key's writers reported: an older answer of this writer neither lowers nor
+        lifts it."""
         entry = self.entry if self.entry is not None else EntryState()
         entry.report_write_limit(self.rate_limit_write, self.rate_limit_seen_at)
-        window_writes = entry.capped(self._window_writes())
+        window = entry.capped(window_writes(self.max_parts))
         # budget_s in the run is the effective one (messages name what the chain really had).
         run = _ChainRun(
             deadline=deadline,
             budget_s=float(budget_s),
-            window_writes=window_writes,
+            window_writes=window,
             planned_writes=int(planned_writes),
             entry=entry,
             window_budget_s=float(budget_s),
@@ -2231,10 +2232,10 @@ class ChainWriter:
             int(planned_writes),
             lambda: run.deadline,
             now=started,
-            window_writes=window_writes,
+            window_writes=window,
             optional_writes=optional_writes,
         )
-        planned_windows = max(1, -(-(load + int(planned_writes)) // window_writes))
+        planned_windows = max(1, -(-(load + int(planned_writes)) // window))
         run.planned_windows = planned_windows
         if wait_limit is not None:
             run.wait_limit = float(wait_limit)

@@ -126,3 +126,52 @@ def test_a_remembered_proof_answer_reported_at_the_proof_keeps_the_time_of_its_r
     _without_a_checkpoint("mirror", second)
     assert "write" in second._group.proven and _observed(second) == 40, "guard: the remembered answer"
     assert entry.capped(FULL) == BELOW_10, "the remembered answer of 40 counted as a new one"
+
+
+# -- an older answer of a writer does not cap its next chain after the key's limit rose (#4816707294) --
+
+
+@pytest.mark.parametrize(("risen", "expected"), [(0, FULL), (40, BELOW_40)])
+def test_a_writer_plans_its_next_chain_below_the_newest_limit_of_its_key_also_when_it_rose(
+    world, paced, risen, expected
+):
+    """Binding A of a key saw 10 and checkpointed; binding B of the key later saw 0 (ctx: unlimited) or
+    40 and checkpointed. A still holds its own answer of 10, but its next chain plans the window of the
+    newest answer of the key, not 7 writes a window."""
+    fake, _host, home = world
+    fake.rate_limit_write = 10
+    first = r3._ops(home)
+    assert _checkpoint(first, "a")
+    assert _planned(first) == BELOW_10
+    fake.rate_limit_write = risen
+    _nar.reset_proofs()  # the second binding asks ctx, not the proof store
+    second = r3._ops(home)
+    assert _checkpoint(second, "b")
+    assert _planned(second) == expected
+    entry = _cp.entry_state(first._entry_key())
+    assert entry.capped(FULL) == expected
+    assert _checkpoint(first, "c")
+    assert first._chain_writer.rate_limit_write == 10, "guard: A still holds its own older answer"
+    assert _planned(first) == expected, "A's older answer capped its chain after the key's limit rose"
+
+
+@pytest.mark.parametrize(("newest", "expected"), [(0, FULL), (1_000, FULL), (40, BELOW_40), (5, 5 - 3)])
+def test_a_run_plans_below_the_entrys_newest_limit_whatever_an_older_answer_of_its_writer_said(newest, expected):
+    entry = _cp.EntryState()
+    entry.report_write_limit(newest, 2.0)
+    writer = _cp.ChainWriter(client=None, entry=entry, rate_limit_write=10, rate_limit_seen_at=1.0)
+    run = writer.new_run(started=0.0, deadline=20.0, budget_s=20.0, planned_writes=10)
+    assert run.window_writes == expected, f"the writer's older 10 planned {run.window_writes} writes a window"
+
+
+def test_the_writers_own_newest_answer_still_caps_its_run():
+    """Guards: an answer of the writer newer than the entry's holds, and without a shared entry the
+    writer's own answer is the plan."""
+    entry = _cp.EntryState()
+    entry.report_write_limit(0, 1.0)
+    writer = _cp.ChainWriter(client=None, entry=entry, rate_limit_write=10, rate_limit_seen_at=2.0)
+    assert writer.new_run(started=0.0, deadline=20.0, budget_s=20.0, planned_writes=10).window_writes == BELOW_10
+    alone = _cp.ChainWriter(client=None, rate_limit_write=40, rate_limit_seen_at=1.0)
+    assert alone.new_run(started=0.0, deadline=20.0, budget_s=20.0, planned_writes=10).window_writes == BELOW_40
+    unbound = _cp.ChainWriter(client=None)
+    assert unbound.new_run(started=0.0, deadline=20.0, budget_s=20.0, planned_writes=10).window_writes == FULL
