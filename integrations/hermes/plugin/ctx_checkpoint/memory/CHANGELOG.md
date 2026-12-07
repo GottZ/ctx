@@ -52,7 +52,10 @@ older server a group binding is off and the profile's own connection works as be
   neither replaces nor cancels the idle digest of the next one. A checkpoint selects an OAuth MCP entry
   by the profile home it ran in, records the session kind, category and head of its own call, and a head
   published earlier never replaces a later one of the same root and binding. A marker file that cannot
-  be read is never rewritten from that read; `access reset-marker` refuses it.
+  be read is never rewritten from that read; `access reset-marker` refuses it. The fact ledger and the digest
+  state of a session root belong to the binding that wrote them (`ctx_state/<root>@<binding>.json`,
+  `.digest.json`; the profile connection keeps `<root>.json`): a group never reads or sends the fact keys
+  or digest counters of another binding of the same root, and a group's digest title names its binding.
 - **Base blocks** (`base_blocks.py`): the hook answers with the group's base blocks as its prompt text,
   after the same proof, in one `get` with `ids` (one per id on a server without it), never a partial
   text; its own thread pool (`base_workers`, default 32, measured) and budget (`base_timeout_s`, at

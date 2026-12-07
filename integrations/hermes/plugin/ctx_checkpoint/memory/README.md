@@ -469,9 +469,10 @@ the plugin and runs over either transport.
   nothing about other languages — facts in a third language pass the filters unexamined,
   German/English narration is what gets caught. Treat the precision figure below as a
   German/English number.
-- Dedupe per root session: keys are SHA-256 prefixes of the normalized text **and** of
+- Dedupe per root session and binding: keys are SHA-256 prefixes of the normalized text **and** of
   the block title (CTX upserts by category + title). They live in
-  `$HERMES_HOME/ctx_state/<root>.json` (max 500) and cumulatively (max 200) in the chain
+  `$HERMES_HOME/ctx_state/<root>.json` (a group binding: `<root>@<binding>.json`,
+  `<binding>` 16 hex of the SHA-256 of the binding's identity) (max 500) and cumulatively (max 200) in the chain
   head/manifest `fact_hashes`, so a restarted process or another host skips facts the
   chain already lists. Failed stores release their keys for the next compaction.
 - Replay of 191 real compactions (Sep/Oct 2026): duplicate titles per chain 227 → 0;
@@ -549,7 +550,8 @@ the plugin and runs over either transport.
   (`hook:digest_idle`, timer re-armed by every turn, cancelled by session end, switch and
   shutdown). All need `auto_capture` + `auto_session_digest` and at least
   `digest_min_exchanges` new exchanges.
-- Title `Session digest <root8> seg NNN <YYYY-MM-DD>` in `agent-briefing`, unique per
+- Title `Session digest <root8> seg NNN <YYYY-MM-DD>` (a group binding:
+  `Session digest <root8> <binding> seg NNN <YYYY-MM-DD>`) in `agent-briefing`, unique per binding,
   root and segment, type `session-digest` (see above). Content: intent (first new user turn), last request, outcome (last
   assistant turn); compaction digests reference the chain manifest. Metadata:
   `root_session_id`, `session_id`, `segment`, `trigger`, `exchanges`, `manifest_id`.
@@ -566,7 +568,8 @@ the plugin and runs over either transport.
   root). Compaction switches keep the root, `/new` starts a new one, `/undo` keeps
   everything; without a DB row the current root is kept.
 - Local state lives in `$HERMES_HOME/ctx_state/` (`<root>.json` fact ledger,
-  `<root>.digest.json` digest segments; atomic writes, mode 0600). Files untouched for
+  `<root>.digest.json` digest segments; a group binding's are `<root>@<binding>.json` and
+  `<root>@<binding>.digest.json`, read and written by that binding only; atomic writes, mode 0600). Files untouched for
   `state_retention_days` are pruned once per process. Deleting them is safe — only
   dedupe gets weaker.
 

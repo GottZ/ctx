@@ -993,7 +993,9 @@ entry did not connect when Hermes started (wrong key, server down, URL wrong).
   of the 512 root sessions checkpointed last, mode 0600) and the
   empty lock file `checkpoint-status.lock` next to it, which serializes the writers. With
   memory features on, also small state files under `$HERMES_HOME/ctx_state/`
-  (fact dedupe keys and digest segments per root session, mode 0600, pruned after
+  (fact dedupe keys and digest segments per root session: `<root>.json` and `<root>.digest.json`; a group
+  binding keeps its own, `<root>@<binding>.json` and `<root>@<binding>.digest.json`, which no other
+  binding of the same root reads; mode 0600, pruned after
   `state_retention_days`). **With access groups:** `ctx_state/access-mode.json` (the markers,
   written only when one rises; kept by the pruning) with the lock `access-mode.lock`,
   `ctx_state/access/<platform>-<server>-<profile>.json` (a binding's state and the outcome of its
