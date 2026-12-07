@@ -746,7 +746,8 @@ home scope, or ctx's global setting.
   pushed out (raising the group's `base_rev` changes the cache key at once). A base-block text already
   given to a session stays in its prompt until a new session or `base_rev`.
 - **Writes after a group change**: every call works on the binding the gate checked; a client of a
-  binding that was replaced or turned off since sends nothing, so a write the old binding scheduled and
+  group binding that was replaced or turned off since sends nothing (a profile connection without a
+  group still sends its own profile's writes through its own client), so a write the old binding scheduled and
   had not sent is dropped (its exchanges count again for the next digest). A request already on its way
   when the change happens finishes in the old group's scope.
 - **Without access groups in Hermes** the plugin cannot tell a member from an operator: `ungoverned:

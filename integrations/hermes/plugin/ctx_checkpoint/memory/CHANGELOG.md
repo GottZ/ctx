@@ -39,8 +39,9 @@ older server a group binding is off and the profile's own connection works as be
   each an explicit `true` in the file (a full disk, a busy lock or an unreadable `ctx_state` leaves it
   off until a later `initialize`); the base-block hook checks its group's markers the same way, and
   reads them back on every call, before it gives a text. Every call
-  works on one snapshot of the binding: a client of a binding that was replaced or turned off since
-  sends nothing (client code `binding_stale`), a proof that completes after that counts for nothing,
+  works on one snapshot of the binding: a client of a group binding that was replaced or turned off since
+  sends nothing (client code `binding_stale`; a profile connection without a group still sends its own
+  writes through its own client), a proof that completes after that counts for nothing,
   and a turn-off is never overwritten by a proof's publication. A `whoami` that got no answer within one caller's
   short budget is no proof for a caller with more time (what ctx answered still holds for every
   caller of the key). A checkpoint and a session end take their snapshot when they are handed the
