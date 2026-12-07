@@ -55,7 +55,9 @@ older server a group binding is off and the profile's own connection works as be
   be read is never rewritten from that read; `access reset-marker` refuses it. The fact ledger and the digest
   state of a session root belong to the binding that wrote them (`ctx_state/<root>@<binding>.json`,
   `.digest.json`; the profile connection keeps `<root>.json`): a group never reads or sends the fact keys
-  or digest counters of another binding of the same root, and a group's digest title names its binding.
+  or digest counters another binding of the same root kept locally, and a group's digest title names its
+  binding. Bindings that write to the same scope (a rotated key) still share the chain they find there:
+  the head of the root in that scope carries its `fact_hashes` on.
 - **Base blocks** (`base_blocks.py`): the hook answers with the group's base blocks as its prompt text,
   after the same proof, in one `get` with `ids` (one per id on a server without it), never a partial
   text; its own thread pool (`base_workers`, default 32, measured) and budget (`base_timeout_s`, at

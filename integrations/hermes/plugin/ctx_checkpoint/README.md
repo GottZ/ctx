@@ -529,9 +529,10 @@ which Hermes adds to the group's prompt:
   the group at once (and rebuilds their agents).
 - Hermes drops a contribution that would take the group's prompt past 8 000 characters, whole.
 - The hook needs `key`; a group without it gets no base blocks, also under `governed_unbound: profile`.
-  An unrestricted group without `read` reads the key's read set without its home scope. Such a group
-  that reads nothing is proven by its write client; when ctx refuses the write client, by its store
-  client (capture is then off, `ctx_store` stays).
+  An unrestricted group without `read` reads the key's read set without its home scope. The binding of
+  such a group that reads nothing is proven by its write client; when ctx refuses the write client, by
+  its store client (capture is then off, `ctx_store` stays). The hook itself gives a group whose read
+  set is empty no base blocks; it proves no write or store client.
 
 ### Recipe for restricted profiles
 
