@@ -447,10 +447,10 @@ class CtxMemoryProvider(MemoryProvider):
         # Why the latest chain write failed (None after a success or when no chain ran); the
         # umbrella records it with the outcome of each checkpoint.
         self._last_chain_error: Exception | None = None
-        # P4 cross-compaction fact dedupe, one ledger per root session
-        self._fact_ledgers: dict[str, FactLedger] = {}
-        # P5 digests per segment (compaction / rolling / idle / end)
-        self._digest_states: dict[str, _dg.DigestState] = {}
+        # P4 cross-compaction fact dedupe, one ledger per (home, root session, binding: _state_binding)
+        self._fact_ledgers: dict[tuple[str, str, str], FactLedger] = {}
+        # P5 digests per segment (compaction / rolling / idle / end), one state per (home, root, binding)
+        self._digest_states: dict[tuple[str, str, str], _dg.DigestState] = {}
         self._digest_states_lock = threading.Lock()
         # The binding generation a compaction ran under, until the session end Hermes calls after it
         # (None: none pending); a session end of another binding is no compaction segment.
@@ -2589,14 +2589,31 @@ class CtxMemoryProvider(MemoryProvider):
         it). Logged by the writer; the umbrella passes it on to the user."""
 
     def _fact_ledger(self, lease: _Lease | None = None) -> FactLedger:
-        """The fact ledger of the session root of ``lease`` (the call's snapshot; default: now)."""
+        """The fact ledger of the session root of ``lease`` (the call's snapshot; default: now), of its
+        binding (:meth:`_state_binding`)."""
         home = lease.home if lease is not None else self._hermes_home
         root = lease.root if lease is not None else self._checkpoint_root()
-        ledger = self._fact_ledgers.get((home, root))
+        binding = self._state_binding(lease)
+        ledger = self._fact_ledgers.get((home, root, binding))
         if ledger is None:
-            ledger = FactLedger(home or ".", root)
-            self._fact_ledgers[(home, root)] = ledger
+            ledger = FactLedger(home or ".", root, binding=binding)
+            self._fact_ledgers[(home, root, binding)] = ledger
         return ledger
+
+    def _state_binding(self, lease: _Lease | None = None) -> str:
+        """Whose session state (fact ledger, digest state) a call of ``lease`` (the call's snapshot;
+        None: the binding now) reads and writes: ``""`` on the profile's connection, whose files keep
+        their names; for a group binding the digest of its identity (``_Lease.identity``, the binding the
+        manifest cache is kept for). The fact keys and digest segments of one binding thus never ride in
+        what another binding of the same root writes, and never make it skip a fact or an exchange."""
+        if lease is not None:
+            group, identity = lease.group, lease.identity
+        else:
+            with self._binding_lock:
+                group, identity = self._group, self._binding_identity()
+        if group is None:
+            return ""
+        return hashlib.sha256("\0".join(identity).encode("utf-8", "surrogatepass")).hexdigest()[:16]
 
     def _write_chain(
         self,
@@ -2826,14 +2843,16 @@ class CtxMemoryProvider(MemoryProvider):
             and self._config.get("auto_session_digest", True)
         )
 
-    def _digest_state(self, root: str, home: str | None = None) -> _dg.DigestState:
-        """The digest state of ``root`` in ``home`` (default: the profile home now)."""
+    def _digest_state(self, root: str, home: str | None = None, binding: str | None = None) -> _dg.DigestState:
+        """The digest state of ``root`` in ``home`` (default: the profile home now) of ``binding``
+        (:meth:`_state_binding`; default: the binding now)."""
         home = self._hermes_home if home is None else home
+        binding = self._state_binding() if binding is None else binding
         with self._digest_states_lock:
-            state = self._digest_states.get((home, root))
+            state = self._digest_states.get((home, root, binding))
             if state is None:
-                state = _dg.DigestState(home or ".", root)
-                self._digest_states[(home, root)] = state
+                state = _dg.DigestState(home or ".", root, binding=binding)
+                self._digest_states[(home, root, binding)] = state
             return state
 
     def on_session_end(self, messages: list[dict[str, Any]]) -> None:
@@ -2891,7 +2910,7 @@ class CtxMemoryProvider(MemoryProvider):
         if lease is None or not self._same_binding(first, lease) or not self._digest_enabled(lease) or messages is None:
             return
         try:
-            state = self._digest_state(lease.root, lease.home)
+            state = self._digest_state(lease.root, lease.home, self._state_binding(lease))
             pending = len(state.new_exchanges(messages))
             every_n = int(self._config.get("digest_every_exchanges") or 0)
             every_h = float(self._config.get("digest_every_hours") or 0.0)
@@ -2967,7 +2986,8 @@ class CtxMemoryProvider(MemoryProvider):
         if lease is None:
             return False  # off: nothing is digested, nothing is claimed
         root = lease.root
-        state = self._digest_state(root, lease.home)
+        binding = self._state_binding(lease)
+        state = self._digest_state(root, lease.home, binding)
         min_n = int(self._config.get("digest_min_exchanges") or 4)
         with state.lock:
             new = state.new_exchanges(messages)
@@ -2998,6 +3018,11 @@ class CtxMemoryProvider(MemoryProvider):
         if manifest_id:
             digest += f"\n\nTranscript chain manifest: {manifest_id}"
         title = f"Session digest {root[-8:]} seg {segment:03d} {now}"
+        if binding:
+            # A group binding counts its own segments: its title names it, so a digest of another binding of
+            # this root in the same scope (a rotated key, a group sharing the write scope) is never replaced
+            # (ctx upserts on category, title and scope).
+            title = f"Session digest {root[-8:]} {binding} seg {segment:03d} {now}"
         metadata: dict[str, Any] = {
             "root_session_id": root,
             "session_id": lease.session_id or "",

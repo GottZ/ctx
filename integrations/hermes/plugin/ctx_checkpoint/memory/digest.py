@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
-from .config import FACT_STATE_DIR, _safe_root, kept_state_file
+from .config import FACT_STATE_DIR, kept_state_file, state_file_name
 
 logger = logging.getLogger(__name__)
 
@@ -69,11 +69,12 @@ def message_fp(message: dict[str, Any]) -> str:
 
 
 class DigestState:
-    """Segment counter + digested-message fingerprints of one root session. Atomic writes."""
+    """Segment counter + digested-message fingerprints of one root session. Atomic writes.
+    ``binding``: a group binding's state is its own (``config.state_file_name``)."""
 
-    def __init__(self, hermes_home: str, root: str, max_fps: int = DIGEST_FP_MAX):
+    def __init__(self, hermes_home: str, root: str, max_fps: int = DIGEST_FP_MAX, *, binding: str = ""):
         self.root = str(root or "unknown")
-        self.path = Path(hermes_home) / FACT_STATE_DIR / f"{_safe_root(self.root)}.digest.json"
+        self.path = Path(hermes_home) / FACT_STATE_DIR / state_file_name(self.root, binding, ".digest.json")
         self.max_fps = max_fps
         self.lock = threading.RLock()
         self.segment = 0

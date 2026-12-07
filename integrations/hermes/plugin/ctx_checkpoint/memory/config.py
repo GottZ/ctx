@@ -855,19 +855,30 @@ def _safe_root(root: str) -> str:
     return safe
 
 
+def state_file_name(root: str, binding: str = "", suffix: str = ".json") -> str:
+    """The ``ctx_state/`` file of a session root's state (its fact ledger, ``suffix`` ``.digest.json``: its
+    digest state): ``<root><suffix>`` for the profile's connection, as before 0.20.0, and
+    ``<root>@<binding><suffix>`` for a group binding (``binding``: the hex digest of its identity). ``@`` is
+    none of the characters :func:`_safe_root` keeps, so no other root's file and no other binding's takes
+    the name, nor the markers'."""
+    stem = _safe_root(root)
+    return f"{stem}@{binding}{suffix}" if binding else f"{stem}{suffix}"
+
+
 class FactLedger:
     """Fact dedupe keys of one session chain (root), profile-local in
     ``$HERMES_HOME/ctx_state/<root>.json``. Atomic writes; never raises (a broken
-    ledger only means weaker dedupe).
+    ledger only means weaker dedupe). ``binding``: a group binding's ledger is its own
+    (:func:`state_file_name`); another binding of the same root never reads or extends it.
 
     ``pending``: keys of facts whose store failed after the chain head already named them
     (``fact_hashes`` is written with the head, before the facts are stored). A later compaction
     of this root does not count them as stored by the head, so the fact is stored then (#302).
     """
 
-    def __init__(self, hermes_home: str, root: str, max_keys: int = FACT_LEDGER_MAX):
+    def __init__(self, hermes_home: str, root: str, max_keys: int = FACT_LEDGER_MAX, *, binding: str = ""):
         self.root = str(root or "unknown")
-        self.path = Path(hermes_home) / FACT_STATE_DIR / f"{_safe_root(self.root)}.json"
+        self.path = Path(hermes_home) / FACT_STATE_DIR / state_file_name(self.root, binding)
         self.max_keys = max_keys
         self._lock = threading.Lock()
         self._keys: list[str] = []
