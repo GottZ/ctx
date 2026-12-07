@@ -46,6 +46,11 @@ ORIGIN_NOTE = (
     "an agent produced it."
 )
 
+# The plugin's own provenance key in block metadata (``ctx_plugin``: writer, profile, and for an
+# access group ``access``); the model does not write it, so a block cannot claim a group it was not
+# written from (design 02 §4.2 step 6).
+PLUGIN_METADATA_KEY = "ctx_plugin"
+
 _TYPES_EXCLUDE_PROP = {
     "type": "array",
     "items": {"type": "string"},
@@ -194,21 +199,50 @@ def _safe(provider, text: Any) -> str:
     return redact_error_text(text, _bound_secrets(provider))
 
 
+# A provider that names no access context for its tool client: its writes take the provider's tags now.
+_TAGS_NOW: Any = object()
+
+
+def _tool_client(provider, tool_name: str) -> tuple[Any, str, Any]:
+    """The client the tool goes through and, without one, why not (``""``: not active), and the access
+    context of the snapshot the client came from (its writes are tagged with it). The provider picks
+    them (``_tool_binding``: a group binding reads through its read client and stores through its store
+    client; ``_tool_client`` without a context); a provider without that pick has its one client."""
+    pick = getattr(provider, "_tool_binding", None)
+    if callable(pick):
+        return pick(tool_name)
+    pick = getattr(provider, "_tool_client", None)
+    if callable(pick):
+        return (*pick(tool_name), _TAGS_NOW)
+    client = provider._client if provider._active and provider._client else None
+    return client, "", _TAGS_NOW
+
+
+def _write_tags(provider, agent_tags: Any, hook: str, context: Any = _TAGS_NOW) -> list[str]:
+    """The tags of a write: the provider's (with the ``server:``/``group:`` of ``context``, the access
+    group of the call's snapshot) or the origin tags alone."""
+    tags_of = getattr(provider, "_write_tags", None)
+    if callable(tags_of):
+        return tags_of(agent_tags, hook) if context is _TAGS_NOW else tags_of(agent_tags, hook, context)
+    return merge_tags(agent_tags, getattr(provider, "_profile", "default"), hook)
+
+
 def handle_tool_call(provider, tool_name: str, args: dict[str, Any], **kwargs) -> str:
     """Dispatch a tool call on behalf of the provider instance. Every error text in the result
     and in the log is redacted (:func:`_safe`); a DEBUG line carries the redacted traceback
     instead of ``exc_info``, whose rendering would chain the raw texts."""
-    if not provider._active or not provider._client:
-        return tool_error("CTX provider is not active (check CTX_BASE_URL/CTX_KEY and server reachability)")
+    client, refusal, context = _tool_client(provider, tool_name)
+    if client is None:
+        return tool_error(refusal or "CTX provider is not active (check CTX_BASE_URL/CTX_KEY and server reachability)")
     try:
         if tool_name == "ctx_query":
-            return _tool_query(provider, args)
+            return _tool_query(provider, client, args)
         if tool_name == "ctx_store":
-            return _tool_store(provider, args)
+            return _tool_store(provider, client, args, context)
         if tool_name == "ctx_search":
-            return _tool_search(provider, args)
+            return _tool_search(provider, client, args)
         if tool_name == "ctx_get":
-            return _tool_get(provider, args)
+            return _tool_get(provider, client, args)
     except CtxApiError as exc:
         text = _safe(provider, exc)
         if exc.code:
@@ -263,12 +297,12 @@ def _trust_fields(entry: dict[str, Any], item: dict[str, Any]) -> bool:
     return False
 
 
-def _tool_query(provider, args: dict[str, Any]) -> str:
+def _tool_query(provider, client, args: dict[str, Any]) -> str:
     text = str(args.get("text") or "").strip()
     if not text:
         return tool_error("text is required")
     synthesize = bool(args.get("synthesize"))
-    data = provider._client.query(
+    data = client.query(
         text, synthesize=synthesize, include_content=True, types_exclude=_types_exclude_arg(provider, args)
     )
     if not data.get("success"):
@@ -296,7 +330,7 @@ def _tool_query(provider, args: dict[str, Any]) -> str:
     return json.dumps(result, ensure_ascii=False)
 
 
-def _tool_store(provider, args: dict[str, Any]) -> str:
+def _tool_store(provider, client, args: dict[str, Any], context: Any = _TAGS_NOW) -> str:
     category = str(args.get("category") or "").strip()
     title = str(args.get("title") or "").strip()
     content = str(args.get("content") or "").strip()
@@ -323,15 +357,21 @@ def _tool_store(provider, args: dict[str, Any]) -> str:
                 code="reserved_metadata",
                 retryable=False,
             )
+        if PLUGIN_METADATA_KEY in metadata:
+            return tool_error(
+                f"metadata key '{PLUGIN_METADATA_KEY}' is the plugin's own provenance and cannot be written",
+                code="reserved_metadata",
+                retryable=False,
+            )
         if metadata:
             extra["metadata"] = metadata
     profile = getattr(provider, "_profile", "default")
-    data = provider._client.store(
+    data = client.store(
         category,
         title,
         content,
         sensitivity=sensitivity or provider._config.get("sensitivity_default"),
-        tags=merge_tags(args.get("tags"), profile, "tool"),
+        tags=_write_tags(provider, args.get("tags"), "tool", context),
         **extra,
     )
     if not data.get("success"):
@@ -367,7 +407,7 @@ def _tool_store(provider, args: dict[str, Any]) -> str:
     return json.dumps(result, ensure_ascii=False)
 
 
-def _tool_search(provider, args: dict[str, Any]) -> str:
+def _tool_search(provider, client, args: dict[str, Any]) -> str:
     query = str(args.get("query") or "").strip()
     if not query:
         return tool_error("query is required")
@@ -377,9 +417,7 @@ def _tool_search(provider, args: dict[str, Any]) -> str:
     # Named types are what the caller asked for: the configured default exclusion (checkpoint among
     # it) does not apply to them unless types_exclude is given.
     types_exclude = [] if types and args.get("types_exclude") is None else _types_exclude_arg(provider, args)
-    data = provider._client.search(
-        query, category=category, tags=tags or None, types=types or None, types_exclude=types_exclude
-    )
+    data = client.search(query, category=category, tags=tags or None, types=types or None, types_exclude=types_exclude)
     if not data.get("success"):
         return tool_error(f"CTX search failed: {_safe(provider, data.get('error') or 'unknown error')}")
     results = []
@@ -402,11 +440,11 @@ def _tool_search(provider, args: dict[str, Any]) -> str:
     return json.dumps(out, ensure_ascii=False)
 
 
-def _tool_get(provider, args: dict[str, Any]) -> str:
+def _tool_get(provider, client, args: dict[str, Any]) -> str:
     block_id = str(args.get("block_id") or "").strip()
     if not block_id:
         return tool_error("block_id is required")
-    data = provider._client.get_block(block_id)
+    data = client.get_block(block_id)
     if not data.get("success"):
         return tool_error(f"CTX get failed: {_safe(provider, data.get('error') or 'unknown error')}")
     # The block is passed on whole: its untrusted_origin goes in checked (#295).

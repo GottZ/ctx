@@ -181,7 +181,7 @@ def test_status_shows_profile_and_settings(run, capsys):
 
 def test_unconfigured_and_usage_exit_codes(run, monkeypatch, capsys):
     assert run() == 2
-    assert "Usage: hermes ctx_checkpoint <status|sync|query|store|search|get>" in capsys.readouterr().out
+    assert "Usage: hermes ctx_checkpoint <status|sync|query|store|search|get|access>" in capsys.readouterr().out
     monkeypatch.delenv("CTX_KEY")
     assert run("search", "x") == 1
     assert "CTX not configured" in capsys.readouterr().out

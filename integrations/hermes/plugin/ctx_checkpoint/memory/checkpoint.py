@@ -50,7 +50,7 @@ from .client import (
 
 logger = logging.getLogger(__name__)
 
-PLUGIN_VERSION = "0.19.1"  # ctx_checkpoint plugin version — keep in sync with ../plugin.yaml and ../VERSION
+PLUGIN_VERSION = "0.20.0"  # ctx_checkpoint plugin version — keep in sync with ../plugin.yaml and ../VERSION
 UPSTREAM_REF = "GottZ/ctx integrations/hermes/plugin/ctx_checkpoint 0.4.3 @ 38fdb74 (MPL-2.0)"
 
 CATEGORY_CHECKPOINT = "compaction-checkpoints"
@@ -82,14 +82,18 @@ CTX_CONTENT_MAX_BYTES = 50 * 1024
 MIN_PART_TEXT_BYTES = 4 * 1024
 # Root session id as a title token: at most this many characters of [A-Za-z0-9_.-].
 ROOT_TOKEN_MAX = 48
-# Server write rate limit: 100 writes per key over a sliding 60 s window
-# (query.rate_limit_write, go/internal/config/config.go:870; counted over context_access_log,
-# go/internal/store/blocks.go CheckRateLimitByAction). A chain writes at most max_parts parts
-# plus its manifest and head inside one window — what 0.9.0 wrote in one burst — and paces the
-# rest into the next windows (0.10.0); the gap to 100 is headroom for facts, the memory mirror
-# and other sessions on the same key.
+# Server write rate limit: 100 writes per key over a sliding 60 s window by default
+# (query.rate_limit_write, go/internal/config/config.go:900, overridable per tenant; counted over
+# context_access_log, go/internal/store/blocks.go CheckRateLimitByAction). A chain writes at most
+# max_parts parts plus its manifest and head inside one window — what 0.9.0 wrote in one burst —
+# and paces the rest into the next windows (0.10.0); the gap to 100 is headroom for facts, the
+# memory mirror and other sessions on the same key. A server that reports the key's limit
+# (whoami.rate_limit_write) lowers the window to that limit less the same headroom
+# (window_writes).
 DEFAULT_MAX_PARTS = 80
 MAX_PARTS_CEILING = 95
+RATE_LIMIT_WRITE_DEFAULT = 100
+RATE_WINDOW_HEADROOM = RATE_LIMIT_WRITE_DEFAULT - (MAX_PARTS_CEILING + 2)
 RATE_WINDOW_S = 60.0
 # Slack on top of a window before a write that waits for it: ctx books a REST write after
 # answering it, a few milliseconds after the client saw the answer.
@@ -102,6 +106,29 @@ RATE_WINDOW_MARGIN_S = 1.0
 # would cut recall, the agent's ctx tools and other sessions' checkpoints of the profile off for a
 # minute.
 MAX_RATE_REFUSALS = 2
+
+
+def window_writes(max_parts: int, rate_limit_write: int | None = None) -> int:
+    """Writes one chain plans inside one rate window: ``max_parts`` parts (at most
+    ``MAX_PARTS_CEILING``) plus manifest and head, and no more than ``rate_limit_write`` less
+    ``RATE_WINDOW_HEADROOM``, never fewer than one. ``rate_limit_write``: the write limit per 60 s
+    the server reports for the key (``whoami.rate_limit_write``; ctx with per-request narrowing).
+    Only a positive int is a limit: None (a server without the field), 0 or less (ctx: unlimited)
+    and any other value leave the window as it is without the field, and a limit at or above
+    ``RATE_LIMIT_WRITE_DEFAULT`` never raises it."""
+    planned = max(1, min(int(max_parts), MAX_PARTS_CEILING)) + 2
+    cap = _limit_window(rate_limit_write)
+    return planned if cap is None else min(planned, cap)
+
+
+def _limit_window(rate_limit_write: Any) -> int | None:
+    """The most writes a window may plan below a reported write limit (see ``window_writes``), or
+    None when the value is no limit."""
+    if isinstance(rate_limit_write, bool) or not isinstance(rate_limit_write, int) or rate_limit_write <= 0:
+        return None
+    return max(1, rate_limit_write - RATE_WINDOW_HEADROOM)
+
+
 # How long (real seconds) a call waits for the answer of another call of the same entry before it
 # looks at its deadline again (EntryState.admit: the answer in flight decides whether it may go).
 ENTRY_WAIT_POLL_S = 0.05
@@ -559,8 +586,10 @@ def redact_text(text: str, secret: str | Iterable[str] = ()) -> str:
     return _redact_checkpoint_secrets(_host_redact(text))
 
 
-# Codes the plugin's clients set themselves (``mcp_client``: staged write, abandoned call).
-_CLIENT_CODES = frozenset({"confirm_writes", "timeout"})
+# Codes the plugin's clients set themselves (``mcp_client``: staged write, abandoned call; ``client``:
+# an answer without the echo of the client's narrowing, after which the client sends nothing more).
+# ``binding_stale``: a group client whose binding is no longer the provider's current one sends nothing.
+_CLIENT_CODES = frozenset({"confirm_writes", "timeout", "narrowing_lost", "binding_stale"})
 # What an error text says when its redaction failed (it is withheld, never passed on raw).
 ERROR_WITHHELD = "(details withheld: redaction failed)"
 # A URL in an error text (``_shown_urls``): ``scheme://`` up to white space, a quote or an angle bracket.
@@ -982,6 +1011,37 @@ class EntryState:
         # Until when (time.monotonic()) the recall's second query stays off for this entry: one of
         # them was abandoned while it held the entry (the provider's _session_digest_sources).
         self._recall_extra_off_until = 0.0
+        # The write limit the server last reported for the entry's key (whoami.rate_limit_write,
+        # :meth:`report_write_limit`): ctx counts writes per key, so every window planned on the entry
+        # stays below it, also one a writer planned without knowing it. None: none reported. With it,
+        # when the server gave that answer (time.monotonic()).
+        self._write_limit: int | None = None
+        self._write_limit_at = float("-inf")
+
+    def report_write_limit(self, rate_limit_write: Any, seen_at: float | None = None) -> None:
+        """The write limit the server reported for the key in an answer given at ``seen_at``
+        (``time.monotonic()``; None: now). The latest answer holds, whichever writer reports it (a
+        tenant's limit can go up as well as down, and 0 or less is none): a report of an answer older
+        than the one the entry holds changes nothing, so a writer that keeps the limit of its own
+        older answer never lifts the plan above a lower limit another writer saw since. A value that
+        is not an int (None: the writer knows none) is no report and changes nothing."""
+        if isinstance(rate_limit_write, bool) or not isinstance(rate_limit_write, int):
+            return
+        at = time.monotonic() if seen_at is None else float(seen_at)
+        with self._cond:
+            if at < self._write_limit_at:
+                return
+            self._write_limit = rate_limit_write
+            self._write_limit_at = at
+
+    def capped(self, window_writes: int) -> int:
+        """``window_writes`` below the write limit last reported for the key (unchanged without one)."""
+        with self._cond:
+            return self._capped(window_writes)
+
+    def _capped(self, window_writes: int) -> int:
+        cap = _limit_window(self._write_limit)
+        return window_writes if cap is None else min(window_writes, cap)
 
     def type_to_send(self, name: str, wait_s: float = 0.0) -> str:
         """Whether a write names the block type ``name`` (GottZ/ctx#289): :data:`TYPE_ASK` (this write
@@ -1099,6 +1159,7 @@ class EntryState:
         planned by the runs before it that can still go before their deadlines (what its plan of
         windows must hold first)."""
         with self._cond:
+            window_writes = self._capped(window_writes)
             self._prune(now)
             ahead = len(self.booked) + self.writes_in_flight + self._ahead_of(None, now, window_writes)
             pending = max(0, int(planned_writes))
@@ -1211,6 +1272,7 @@ class EntryState:
             if reservation is not None:
                 reservation.waiting = False
             if write:
+                window_writes = self._capped(window_writes)
                 self._prune(now)
                 used = len(self.booked) + self.writes_in_flight
                 ahead = self._ahead_of(reservation, now, window_writes)
@@ -1413,6 +1475,9 @@ class ChainReceipt:
     # The chain's run, which the required facts after it continue (#299: its windows, deadline and
     # notice, against the same entry); None when nothing was written.
     run: _ChainRun | None = field(default=None, repr=False, compare=False)
+    # When ctx confirmed the head (wall clock, ``time.time()``; 0.0: no head): the outcome file keeps
+    # the head published last for a root and binding, also when an earlier one is recorded after it.
+    published_at: float = 0.0
 
     def frame(self, read_path: str = "") -> str:
         """Upstream receipt text (< 1000 chars; part IDs deliberately omitted), plus ``read_path``
@@ -1593,8 +1658,9 @@ class ChainWriter:
     every failure raises ``CtxCheckpointError``; the head is published LAST, so a
     partial failure never moves the stable head.
 
-    Paced (0.10.0): at most ``max_parts + 2`` writes inside one rate window; a longer chain
-    waits for the next window, and its deadline grows by one window for each window it needs.
+    Paced (0.10.0): at most ``max_parts + 2`` writes inside one rate window (fewer below a write
+    limit the server reports, ``rate_limit_write``); a longer chain waits for the next window, and
+    its deadline grows by one window for each window it needs.
     Since 0.17.0 (GottZ/ctx#299) the window and the error answers in a row are the server entry's
     (``entry``), shared by every chain of the process that writes through it.
     Idempotent: every title derives from the root and the transcript digest, so a retry meets
@@ -1616,9 +1682,20 @@ class ChainWriter:
     notify: Callable[[str], None] = lambda message: None
     # The bound ctx key(s), redacted from the transcript parts; never part of the repr.
     secret: str | tuple[str, ...] = field(default="", repr=False)
+    # The access group the chain is written for (``platform``, ``scope_id``, ``group``, ``profile``;
+    # design 02 §4.2 step 6): ``ctx_plugin.access`` of head and manifest, provenance and no right.
+    # None: a session of no access group (as before).
+    access: dict[str, str] | None = None
     # The process-wide state of the server entry the client writes to (entry_state; the provider
     # binds it before each checkpoint). None: every chain keeps a state of its own (before 0.17.0).
     entry: EntryState | None = field(default=None, repr=False)
+    # The write limit per 60 s the server reports for the bound key (``whoami.rate_limit_write``;
+    # the binding sets it, ``window_writes`` follows it; each run reports it to ``entry``, whose
+    # other writers then plan below it too). None: the window of a server without it.
+    rate_limit_write: int | None = None
+    # When the server gave the answer that reported it (time.monotonic(); None: now): the entry
+    # takes no report of an answer older than the one it holds (EntryState.report_write_limit).
+    rate_limit_seen_at: float | None = None
     _tool_evidence_warned: bool = field(default=False, init=False)
 
     def _notify(self, message: str) -> None:
@@ -1628,8 +1705,9 @@ class ChainWriter:
             logger.debug("ctx checkpoint: notice failed", exc_info=True)
 
     def _window_writes(self) -> int:
-        """Writes of one chain inside one rate window: ``max_parts`` parts plus manifest and head."""
-        return max(1, min(int(self.max_parts), MAX_PARTS_CEILING)) + 2
+        """Writes of one chain inside one rate window: ``max_parts`` parts plus manifest and head,
+        below the write limit the server reported for the key (``window_writes``)."""
+        return window_writes(self.max_parts, self.rate_limit_write)
 
     # -- transport with budget, pacing and rate-limit waits --
 
@@ -2135,14 +2213,20 @@ class ChainWriter:
         The run registers its planned writes at the entry (:meth:`EntryState.register`): they come
         after the writes booked or in flight there and after the planned writes of every run of the
         entry that started before, so the plan holds the windows all of those need together. The
-        caller ends the run with :meth:`_ChainRun.close` (``write`` does for its own run)."""
-        window_writes = self._window_writes()
+        caller ends the run with :meth:`_ChainRun.close` (``write`` does for its own run).
+
+        The writer's ``rate_limit_write`` is reported to the entry with the time of its answer
+        (``rate_limit_seen_at``), and the run plans its ``max_parts`` window below the limit of the
+        latest answer the key's writers reported: an older answer of this writer neither lowers nor
+        lifts it."""
         entry = self.entry if self.entry is not None else EntryState()
+        entry.report_write_limit(self.rate_limit_write, self.rate_limit_seen_at)
+        window = entry.capped(window_writes(self.max_parts))
         # budget_s in the run is the effective one (messages name what the chain really had).
         run = _ChainRun(
             deadline=deadline,
             budget_s=float(budget_s),
-            window_writes=window_writes,
+            window_writes=window,
             planned_writes=int(planned_writes),
             entry=entry,
             window_budget_s=float(budget_s),
@@ -2151,10 +2235,10 @@ class ChainWriter:
             int(planned_writes),
             lambda: run.deadline,
             now=started,
-            window_writes=window_writes,
+            window_writes=window,
             optional_writes=optional_writes,
         )
-        planned_windows = max(1, -(-(load + int(planned_writes)) // window_writes))
+        planned_windows = max(1, -(-(load + int(planned_writes)) // window))
         run.planned_windows = planned_windows
         if wait_limit is not None:
             run.wait_limit = float(wait_limit)
@@ -2357,6 +2441,8 @@ class ChainWriter:
                 "port_of": UPSTREAM_REF,
                 "redaction": (["bound-ctx-key"] if bound_secret_values(self.secret) else []) + list(REDACTION_PASSES),
                 "checkpoint_id": checkpoint_id,
+                # where an access group's chain was written from (no right; absent without one)
+                **({"access": dict(self.access)} if self.access else {}),
             },
         }
 
@@ -2461,4 +2547,5 @@ class ChainWriter:
             windows=run.windows,
             deadline=run.deadline,
             run=run,
+            published_at=time.time(),
         )

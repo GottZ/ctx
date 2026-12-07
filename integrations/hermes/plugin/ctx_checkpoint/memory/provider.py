@@ -21,21 +21,28 @@ Design notes:
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import re
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
 
 from agent.memory_provider import MemoryProvider
 
+from . import access as _access
 from . import checkpoint as _cp
+from . import config as _cfg
 from . import digest as _dg
+from . import narrowing as _narrowing
+from . import status as _status
 from .checkpoint import ChainWriter, CtxCheckpointError, redact_error_text
-from .client import CtxApiError, CtxClient, response_code, store_action, store_block_id
+from .client import RETRYABLE_CODES, CtxApiError, CtxClient, response_code, store_action, store_block_id
 from .config import (
+    _MAX_TAG_LEN,
     CATEGORY_DIGEST,
     CATEGORY_LEARNINGS,
     CATEGORY_MEMORY,
@@ -130,6 +137,196 @@ CHAIN_OFF_REQUIRED = (
 _PRUNED_HOMES: set = set()
 _PRUNE_LOCK = threading.Lock()
 
+# Access groups (design 02 §4.2 step 5): a proof that failed on the network or on time — not on a
+# rule — is asked again at most this often, and only in the background paths (``queue_prefetch``,
+# the digest worker's ``sync_turn``); a proof that failed on a rule stays failed until the next agent
+# build. What a session without a ctx binding names when a compaction requires a checkpoint.
+PROOF_RETRY_S = 60.0
+NO_BINDING = "no ctx binding for this session"
+# The agent tools that read through a group's read client, and the one that stores through its
+# store client (offered to unrestricted groups only, design 02 §4.2 step 6).
+READ_TOOLS = ("ctx_query", "ctx_search", "ctx_get")
+STORE_TOOL = "ctx_store"
+# A request through a group client whose binding is no longer the provider's current one (a
+# re-initialization or a turn-off since the call took its snapshot): refused before it is sent.
+BINDING_STALE = "binding_stale"
+BINDING_STALE_TEXT = "ctx access-group binding is no longer current; its client sends nothing more"
+# "The binding as it is now" for the helpers a call may also pass its snapshot to.
+_CURRENT: Any = object()
+
+
+class _BindingClient:
+    """A group client tied to the binding it was built for: before every call it checks that this
+    binding is still the provider's current one and not off, and refuses otherwise
+    (``CtxApiError(code=BINDING_STALE)``) — a client of a stale binding sends nothing, however a
+    call got hold of it; the inner client checks the same before each request of a call
+    (``CtxClient(before_send=...)``, :meth:`CtxMemoryProvider._group_client`). Attributes
+    pass through unchanged."""
+
+    __slots__ = ("_current", "_inner")
+
+    def __init__(self, inner: Any, current: Callable[[], bool]) -> None:
+        self._inner = inner
+        self._current = current
+
+    def __getattr__(self, name: str) -> Any:
+        value = getattr(self._inner, name)
+        if not callable(value):
+            return value
+        current = self._current
+
+        def call(*args: Any, **kwargs: Any) -> Any:
+            if not current():
+                raise CtxApiError(BINDING_STALE_TEXT, code=BINDING_STALE)
+            return value(*args, **kwargs)
+
+        return call
+
+
+@dataclass
+class _GroupBinding:
+    """A session's group binding (design 02 §4.2 steps 4 to 7): one key at one ctx server, the
+    group's scopes and up to three clients, each narrowed for the binding's life. Built in
+    ``initialize`` and never rebound; the provider reads and writes nothing through it before its
+    proof holds. ``read``/``write`` stay empty until they are known (an unrestricted group without
+    them takes the key's own); ``proven``/``refused``/``retry_at`` hold the state of the write and
+    the store client's own proofs (``"write"``, ``"store"``) and of the group proof (``"group"``)."""
+
+    context: Any  # access.AccessContext: platform, server, group, profile
+    strict: bool
+    profile: str
+    tenant: str
+    recall: bool
+    capture: bool
+    fields_read: tuple[str, ...]
+    fields_write: str
+    fields_store: str
+    read: tuple[str, ...] = ()
+    write: str = ""
+    store: str = ""
+    read_client: CtxClient | None = None
+    write_client: CtxClient | None = None
+    store_client: CtxClient | None = None
+    label: str = ""
+    tenant_seen: str = ""
+    proven: set[str] = field(default_factory=set)
+    refused: dict[str, str] = field(default_factory=dict)
+    refused_rules: dict[str, str] = field(default_factory=dict)  # "<kind> client <rule>" -> expected value
+    retry_at: dict[str, float] = field(default_factory=dict)
+    # The write limit its write client's proof read (``whoami.rate_limit_write``; None: none reported)
+    # and when the server gave that answer (time.monotonic()).
+    rate_limit_write: int | None = None
+    rate_limit_seen_at: float | None = None
+
+    def clients(self) -> tuple[CtxClient, ...]:
+        return tuple(c for c in (self.read_client, self.write_client, self.store_client) if c is not None)
+
+
+@dataclass(frozen=True)
+class _Lease:
+    """One snapshot of the binding, taken under the binding lock by the gate (:meth:`_lease`): a call
+    selects its group, clients and access context from it alone, never from what a
+    re-initialization put in place meanwhile, and a group's clients refuse to send once it is stale.
+    ``generation`` counts the ``initialize`` calls; ``decided``: an access decision was taken;
+    ``key_digest``: the SHA-256 of the bound key (``""`` without one), which names the server entry;
+    ``rate_limit_write``/``rate_limit_seen_at``: the write limit the profile connection's ``whoami``
+    reported and when (a group's is on the group, read by its write client's proof)."""
+
+    generation: int
+    group: _GroupBinding | None
+    client: Any
+    context: Any
+    active: bool
+    base_url: str
+    home_scope: str
+    bound_turn: tuple[str, ...] | None
+    decided: bool
+    key_digest: str = ""
+    rate_limit_write: int | None = None
+    rate_limit_seen_at: float | None = None
+    # The session the binding serves, as ``initialize`` (and a session switch) set it: the profile
+    # home, the session and its root, the platform and agent context, and whether facts and digests
+    # are written in that context.
+    home: str = ""
+    root: str = ""
+    session_id: str = ""
+    platform: str = ""
+    agent_context: str = ""
+    write_enabled: bool = True
+    # The binding identity (``_binding_identity``) the manifest cache is kept and read for.
+    identity: tuple[str, ...] = ()
+    # The chain category of the session's config (``_checkpoint_category``): the call's chain is written,
+    # named and recorded in it (``_category_of``).
+    category: str = ""
+
+
+@dataclass
+class _CheckpointCall:
+    """One pre-compress checkpoint: the snapshot it ran on, taken when it was handed the transcript
+    (None: no binding at its gate), the receipt of the chain it wrote and why the chain failed, and the
+    home and root at its start (for an outcome without a snapshot). The outcome is recorded from these,
+    never from what a later call or a re-initialization left on the instance."""
+
+    home: str = ""
+    root: str = ""
+    lease: _Lease | None = None
+    receipt: Any = None
+    error: Exception | None = None
+
+
+def _plain(value: Any) -> Any:
+    """``value`` with every mapping a dict and every tuple a list (a stable JSON form)."""
+    if isinstance(value, Mapping):
+        return {str(k): _plain(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_plain(v) for v in value]
+    return value
+
+
+def _fields_digest(fields: Any) -> str:
+    """The digest of a group's ctx_checkpoint fields the trip wire compares (design 02 §4.6)."""
+    canonical = json.dumps(_plain(fields or {}), sort_keys=True, ensure_ascii=False, default=str)
+    return hashlib.sha256(canonical.encode("utf-8", "surrogatepass")).hexdigest()[:32]
+
+
+def _turn_key(context: Any) -> tuple[str, ...]:
+    """What a binding is bound to and a turn serves: platform, server, group, the group's restriction
+    and the digest of the fields (the core rebuilds the agent when any of them changes)."""
+    return (
+        str(context.platform),
+        str(context.scope_id),
+        str(context.group),
+        str(context.restricted),
+        _fields_digest(context.fields),
+    )
+
+
+def _proof_transient(exc: CtxApiError) -> bool:
+    """A proof that failed on the network, on time or on the server (no answer, 5xx, 429), not on a
+    refusal of the key or its narrowing; only such a proof is asked again. A 5xx is the server's
+    failure whatever code it carries (ctx answers one with ``internal``); a refusal of the client itself
+    (a lost narrowing, a binding no longer current) carries no 5xx."""
+    if exc.status is not None and exc.status >= 500:
+        return True
+    if exc.code and exc.code not in RETRYABLE_CODES:
+        return False
+    return exc.status is None or exc.status == 429
+
+
+def _proof_cause(exc: CtxApiError) -> str:
+    """A failed proof as a status line may name it: code and HTTP status, never the server's text."""
+    parts = [f"code {exc.code}" if exc.code else "", f"status {exc.status}" if exc.status else ""]
+    return ", ".join(part for part in parts if part) or "no answer"
+
+
+def _write_limit(info: Any) -> int | None:
+    """``whoami.rate_limit_write`` (writes per 60 s for this key, ctx with per-request narrowing) as
+    reported: any int, ``0`` or less included (ctx: unlimited, which lifts a limit reported before);
+    None when the answer has no int there (an older server reports none). What counts as a limit is
+    judged in one place, ``checkpoint.window_writes`` and ``EntryState.report_write_limit``."""
+    value = info.get("rate_limit_write") if isinstance(info, Mapping) else None
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
 
 class _PacedFactStore:
     """The client the required facts are stored through (GottZ/ctx#299, point 5): each store goes
@@ -210,7 +407,8 @@ class CtxMemoryProvider(MemoryProvider):
         self._whoami_label = ""
         self._active = False
         self._write_enabled = True
-        # prefetch pre-warm cache: (query, context, hit count, monotonic_ts)
+        # prefetch pre-warm cache: (query, context, hit count, monotonic_ts, the binding generation it
+        # was warmed under); served only to a call whose snapshot has that generation and is current.
         self._prefetch_cache: tuple | None = None
         self._prefetch_lock = threading.Lock()
         # Bumped whenever the cache is invalidated; a warm-up publishes only into the
@@ -226,19 +424,42 @@ class CtxMemoryProvider(MemoryProvider):
         self._chain_writer: ChainWriter | None = None
         self._last_manifest_by_root: dict[str, str] = {}
         # Binding of the last successful connect; the manifest cache belongs to it.
-        self._verified_binding: tuple[str, str, str, str] | None = None
+        self._verified_binding: tuple[str, ...] | None = None
+        # Access groups (design 02 §4.2-§4.6): the decision of the latest initialize (None before
+        # one: no access handling at all), the settings it was taken under, the group binding (None
+        # for the profile's connection and for off), what the binding is bound to for the trip wire,
+        # and why the instance is off for the rest of this agent ("" while it is not).
+        self._decision: Any = None
+        self._access_settings: Mapping[str, Any] = _access.SETTINGS_DEFAULTS
+        self._group: _GroupBinding | None = None
+        self._bound_turn: tuple[str, ...] | None = None
+        self._access_off = ""
+        # ``_access_lock``: one proof at a time (held across its whoami). ``_binding_lock``: every
+        # change of the binding's state (Step 0, publication, refusal, turn-off) and every snapshot
+        # of it, never held across the network; taken after ``_access_lock`` where both are held.
+        self._access_lock = threading.RLock()
+        self._binding_lock = threading.RLock()
+        # The write limit per 60 s the ctx server reports for the writing key (whoami
+        # ``rate_limit_write``) and when it answered (time.monotonic()); the chain writer follows it (P-G).
+        self._rate_limit_write: int | None = None
+        self._rate_limit_seen_at: float | None = None
         self._last_chain_receipt = None
         # Why the latest chain write failed (None after a success or when no chain ran); the
         # umbrella records it with the outcome of each checkpoint.
         self._last_chain_error: Exception | None = None
-        # P4 cross-compaction fact dedupe, one ledger per root session
-        self._fact_ledgers: dict[str, FactLedger] = {}
-        # P5 digests per segment (compaction / rolling / idle / end)
-        self._digest_states: dict[str, _dg.DigestState] = {}
+        # P4 cross-compaction fact dedupe, one ledger per (home, root session, binding: _state_binding)
+        self._fact_ledgers: dict[tuple[str, str, str], FactLedger] = {}
+        # P5 digests per segment (compaction / rolling / idle / end), one state per (home, root, binding)
+        self._digest_states: dict[tuple[str, str, str], _dg.DigestState] = {}
         self._digest_states_lock = threading.Lock()
-        self._compaction_pending = False
+        # The binding generation a compaction ran under, until the session end Hermes calls after it
+        # (None: none pending); a session end of another binding is no compaction segment.
+        self._compaction_pending: int | None = None
         self._idle_timer: threading.Timer | None = None
         self._idle_lock = threading.Lock()
+        # Counted up by every initialize: an idle timer armed under one binding never digests through
+        # the next one (a re-init can keep the session id and bind another access group).
+        self._binding_generation = 0
         self._root_source = ""
 
     # -- Identity / availability --------------------------------------------
@@ -329,33 +550,55 @@ class CtxMemoryProvider(MemoryProvider):
         The umbrella reads it through a module function its tests replace."""
         return _cp.host_compaction_wait_s()
 
-    def _receipt_read_path(self, head_id: str, root: str) -> str:
+    def _receipt_read_path(self, head_id: str, root: str, lease: Any = None) -> str:
         """Last line of the chain receipt: how to read the checkpoint (the umbrella names the
-        tools of the session). Default: none."""
+        tools of the session of ``lease``, the call's snapshot). Default: none."""
         return ""
 
     def _checkpoint_category(self) -> str:
         """Category of the checkpoint chain (the writer's and the read path's)."""
         return str(self._config.get("checkpoint_category") or _cp.CATEGORY_CHECKPOINT)
 
+    def _category_of(self, lease: Any) -> str:
+        """:meth:`_checkpoint_category` of the session ``lease`` was taken for (None: now): a call writes,
+        names and records its chain there, also after the instance was built again with another one."""
+        return (lease.category if lease is not None else "") or self._checkpoint_category()
+
     def _checkpoint_root(self) -> str:
         """Root session the chain is written under and the read path names (it stays across the
         session switch of a compaction)."""
         return self._root_session_id or self._session_id or "unknown"
 
+    def _drop_binding(self) -> None:
+        """Forget the current binding: no client, key, whoami identity or checkpoint writer stays,
+        and no group binding; the keys stay known for redaction."""
+        with self._binding_lock:
+            self._remember_secrets()
+            self._active = False
+            self._client = None
+            self._chain_writer = None
+            self._group = None
+            self._api_key = ""
+            self._base_url = ""
+            self._home_scope = ""
+            self._whoami_label = ""
+            self._rate_limit_write = None
+            self._rate_limit_seen_at = None
+
     def _connect(self) -> None:
-        """Bind credentials and the client; sets ``_active``/``_client``. Default: REST."""
+        """Bind credentials and the client; sets ``_active``/``_client``. Default: REST. The access
+        decision of ``initialize`` routes it: ``off`` binds nothing, ``group`` the group binding over
+        REST (whatever the transport), ``profile`` (and no decision) the profile's connection."""
         # A re-initialization of the same instance must not keep the previous client, key,
         # whoami identity or checkpoint writer — not even when it ends inactive below, or
         # when env_secret raises (unscoped read under multiplexing) before the new values land.
-        self._remember_secrets()
-        self._active = False
-        self._client = None
-        self._chain_writer = None
-        self._api_key = ""
-        self._base_url = ""
-        self._home_scope = ""
-        self._whoami_label = ""
+        self._drop_binding()
+        decision = self._decision
+        if decision is not None and decision.kind == "off":
+            return
+        if decision is not None and decision.kind == "group":
+            self._bind_group(decision)
+            return
         self._api_key = env_secret("CTX_KEY")
         self._base_url = resolve_base_url(self._config.get("ctx_base_url"))
         self._active = bool(self._api_key and self._base_url)
@@ -376,6 +619,7 @@ class CtxMemoryProvider(MemoryProvider):
                 raise CtxApiError(str(info.get("error") or "whoami failed"))
             self._home_scope = str(info.get("home_scope") or "")
             self._whoami_label = str(info.get("label") or "")
+            self._rate_limit_write, self._rate_limit_seen_at = self._report_write_limit(info)
             logger.info(
                 "CTX memory provider connected (scope=%s, label=%s, profile=%s)",
                 self._home_scope or "?",
@@ -391,7 +635,26 @@ class CtxMemoryProvider(MemoryProvider):
             self._client = None
 
     def is_available(self) -> bool:
-        """Env/config presence only — NO network calls."""
+        """Env/config presence only — NO network calls. On a Hermes with access groups a profile
+        whose ``ungoverned`` is ``off`` or ``local`` is available without a connection of its own:
+        its access groups bring their keys (design 02 §4.2 step 9)."""
+        return self._profile_available() or self._groups_available()
+
+    def _groups_available(self) -> bool:
+        """The profile uses ctx through access groups: the host has them (V8) and the profile's
+        ``memory.ctx_checkpoint.ungoverned`` is ``off`` or ``local``. Never the core's
+        ``gateway.access_groups`` config (its form is the core's). No network."""
+        try:
+            if not _access.access_supported():
+                return False
+            from hermes_constants import get_hermes_home
+
+            return _access.load_settings(str(get_hermes_home())).get("ungoverned") in ("off", "local")
+        except Exception:
+            return False
+
+    def _profile_available(self) -> bool:
+        """The profile's own REST connection is configured (0.19.1's availability)."""
         try:
             if not env_secret("CTX_KEY"):
                 return False
@@ -436,7 +699,26 @@ class CtxMemoryProvider(MemoryProvider):
 
     def get_status_config(self, provider_config: dict) -> dict:
         """Feeds ``hermes memory status``. Must not raise. Error texts are redacted with the keys
-        the provider binds (the REST key and :meth:`_profile_secrets`, #308)."""
+        the provider binds (the REST key and :meth:`_profile_secrets`, #308). The profile's
+        access-group bindings join the report (:meth:`_with_access_status`)."""
+        status, configured = self._own_status_config(provider_config)
+        return self._with_access_status(status, configured)
+
+    def _with_access_status(self, status: dict[str, Any], configured: bool) -> dict[str, Any]:
+        """*status* with the access-group bindings of the profile (``status.access_status``): not ok
+        while one is off. A profile that is meant to run without a connection of its own
+        (``ungoverned`` ``off`` or ``local``, none *configured*) is ok with every group bound."""
+        try:
+            from hermes_constants import get_hermes_home
+
+            home = self._hermes_home or str(get_hermes_home())
+            own_optional = not configured and _access.load_settings(home).get("ungoverned") in ("off", "local")
+            return _status.access_status(status, home, own_expected=not own_optional)
+        except Exception:
+            return status
+
+    def _own_status_config(self, provider_config: dict) -> tuple[dict[str, Any], bool]:
+        """The report of the profile's own connection, and whether one is configured."""
         status: dict[str, Any] = {"summary": "✗ CTX not configured (set CTX_BASE_URL and CTX_KEY)", "ok": False}
         api_key = ""
         try:
@@ -451,9 +733,9 @@ class CtxMemoryProvider(MemoryProvider):
         except Exception as exc:
             text = redact_error_text(exc, (api_key, *self._profile_secrets()))
             status["summary"] = f"✗ CTX config unreadable: {shorten(text, 140)}"
-            return status
+            return status, True
         if not (api_key and base):
-            return status
+            return status, False
         secrets = (api_key, *self._profile_secrets())
         try:
             client = CtxClient(base, api_key, timeout=8.0)
@@ -474,13 +756,22 @@ class CtxMemoryProvider(MemoryProvider):
                 status["summary"] = f"✗ whoami failed: {shorten(cause, 140)} · {shown}"
         except Exception as exc:
             status["summary"] = f"✗ {shorten(redact_error_text(exc, secrets), 140)} · {shown}"
-        return status
+        return status, True
 
     # -- Lifecycle ------------------------------------------------------------
 
     def initialize(self, session_id: str, **kwargs) -> None:
         from hermes_constants import get_hermes_home
 
+        # Step 0 (design 02 §4.2): the previous binding goes before anything is checked. Hermes keeps
+        # calling a provider whose initialize raised; nothing of the last binding may answer then.
+        with self._binding_lock:
+            self._drop_binding()
+            self._binding_generation += 1
+            self._decision = None
+            self._bound_turn = None
+            self._access_off = "the latest initialize did not finish"
+        self._cancel_idle_timer()
         # A re-initialization starts a new binding: no recall cached (or still being warmed)
         # for the previous one is served under it.
         self._invalidate_prefetch()
@@ -514,35 +805,776 @@ class CtxMemoryProvider(MemoryProvider):
         # compression.checkpoint_required a gated chain would block every subagent
         # compaction with no path to success.
         self._write_enabled = self._agent_context not in {"cron", "flush", "subagent"}
+        self._decide_access(kwargs)
         self._connect()
         # A warm-up queued while this re-init ran still used the previous client: orphan it.
         self._invalidate_prefetch()
-        # The manifest cache only bridges a missing server head on the SAME binding; a
-        # manifest id from another profile, backend or key must never become a parent. Only
-        # verified bindings count: a failed re-init (inactive, no writes) keeps the cache for
-        # a later retry on the same binding.
-        if self._active:
-            binding = self._binding_identity()
-            if binding != previous_binding:
-                self._last_manifest_by_root = {}
-            self._verified_binding = binding
+        self._note_verified_binding(previous_binding)
 
-    def _binding_identity(self) -> tuple[str, str, str, str]:
-        """Profile home, backend, credential and whoami identity the provider is bound to.
+    def _note_verified_binding(self, previous_binding: tuple[str, ...] | None) -> None:
+        """The manifest cache only bridges a missing server head on the SAME binding; a manifest id
+        from another profile, backend, key or access group must never become a parent. Only verified
+        bindings count: a failed re-init (inactive, no writes) keeps the cache for a later retry on
+        the same binding."""
+        with self._binding_lock:  # a call keeps or reads the cache only for its own binding
+            if self._active:
+                binding = self._binding_identity()
+                if binding != previous_binding:
+                    self._last_manifest_by_root = {}
+                self._verified_binding = binding
+
+    def _cached_manifest(self, lease: _Lease | None, root: str) -> str | None:
+        """The manifest this process last wrote for ``root``, for a call whose snapshot is of the binding
+        the cache belongs to (``_verified_binding``); None for any other (None: the binding now)."""
+        with self._binding_lock:
+            if lease is not None and lease.identity != self._verified_binding:
+                return None
+            return self._last_manifest_by_root.get(root)
+
+    def _keep_manifest(self, lease: _Lease | None, root: str, manifest_id: str) -> None:
+        """Keep ``manifest_id`` for ``root`` while the call's binding is the one the cache belongs to: a
+        chain that ends after a re-initialization for another binding never becomes its parent."""
+        with self._binding_lock:
+            if lease is None or lease.identity == self._verified_binding:
+                self._last_manifest_by_root[root] = manifest_id
+
+    def _binding_identity(self) -> tuple[str, ...]:
+        """Profile home, backend, credential, whoami identity and access group (platform, server,
+        group, the write client's narrowing) the provider is bound to.
 
         Only compared, never logged. The credential is its SHA-256 digest (``""`` without a key):
         the identity outlives the client, also an inactive re-init, and must not be a second
         copy of the key.
         """
         key_digest = hashlib.sha256(self._api_key.encode("utf-8")).hexdigest() if self._api_key else ""
-        return (self._hermes_home, self._base_url, key_digest, self._whoami_label)
+        group = self._group
+        if group is None:
+            access: tuple[str, ...] = ("", "", "", "")
+        else:
+            writer = group.write_client.narrowing.echo() if group.write_client and group.write_client.narrowing else ""
+            access = (str(group.context.platform), str(group.context.scope_id), str(group.context.group), writer)
+        return (self._hermes_home, self._base_url, key_digest, self._whoami_label, *access)
+
+    def _key_digest(self) -> str:
+        """The SHA-256 of the bound key, ``""`` without one (compared, never logged)."""
+        return hashlib.sha256(self._api_key.encode("utf-8")).hexdigest() if self._api_key else ""
 
     def _entry_key(self) -> tuple[str, ...]:
         """The server entry the checkpoint writes to (``checkpoint.entry_state``, GottZ/ctx#299): on
         REST the base URL and the key's digest — ctx counts writes per key, so every binding of the
-        process to that key shares one window (the umbrella keys an MCP entry by profile and name)."""
-        key_digest = hashlib.sha256(self._api_key.encode("utf-8")).hexdigest() if self._api_key else ""
-        return ("rest", self._base_url, key_digest)
+        process to that key shares one window (the umbrella keys an MCP entry by profile and name).
+        The binding now; a call takes its snapshot's (:meth:`_entry_key_of`)."""
+        return self._entry_key_of(None)
+
+    def _entry_key_of(self, lease: _Lease | None) -> tuple[str, ...]:
+        """:meth:`_entry_key` of the binding ``lease`` was taken from (None: the binding now)."""
+        if lease is None:
+            return ("rest", self._base_url, self._key_digest())
+        return ("rest", lease.base_url, lease.key_digest)
+
+    # -- Access groups (design 02 §4.2 to §4.6) ---------------------------------------------
+
+    def _decide_access(self, kwargs: Mapping[str, Any]) -> None:
+        """Steps 1 and 2 of design 02 §4.2: the profile's settings and markers, the decision table
+        (``access.decide``) on this build's arguments and turn, then the markers the build raises
+        (``access.seen_markers``), all before anything is bound. A decision that cannot be taken is
+        ``off``."""
+        home = self._hermes_home
+        init = dict(kwargs)
+        init.setdefault("hermes_home", home)
+        try:
+            settings = _access.load_settings(home)
+            markers = _access.read_markers(home)
+            decision = _access.decide(
+                init,
+                _access.current_access(),
+                _access.fork_parent_platform(init),
+                settings,
+                markers,
+                _access.access_supported(),
+            )
+            held = _access.markers_held(home, _access.seen_markers(init, decision))
+            if decision.kind != "off" and not held:
+                # A session of a governed group is served only once the markers it raises are on disk:
+                # every later session without access kwargs (a direct message, a rolled-back Hermes)
+                # must find them. A re-read counts a raise another process made meanwhile, an unreadable
+                # ctx_state none; the next initialize tries again.
+                decision = _access.Decision(
+                    "off",
+                    "the access-group markers could not be written to ctx_state (full disk, busy lock or"
+                    " unreadable ctx_state)",
+                    context=decision.context,
+                    strict=decision.strict,
+                )
+        except Exception as exc:  # never a binding the table did not give
+            settings = _access.SETTINGS_DEFAULTS
+            decision = _access.Decision("off", f"the access decision failed ({type(exc).__name__})", strict=True)
+        self._access_settings = settings
+        self._decision = decision
+        if decision.context is None:  # display only (``access status``, ``access check``)
+            try:  # a display never breaks the build whose decision it shows
+                _status.record_session_without_access(home, self._platform, self._agent_context, decision.kind)
+            except Exception:
+                logger.debug("CTX session without an access group not recorded", exc_info=True)
+        context = self._access_context()
+        self._bound_turn = _turn_key(context) if context is not None else None
+        self._access_off = ""
+        if decision.kind != "off":
+            return
+        self._access_off = decision.reason
+        fields = decision.context.fields if decision.context is not None else None
+        configured = bool(fields) and fields.get("enabled") is not False
+        logger.log(
+            logging.WARNING if configured else logging.INFO,
+            "CTX provider off for this session (profile=%s, platform=%s): %s",
+            self._profile,
+            self._platform or "?",
+            decision.reason,
+        )
+        self._record_access_state(decision.context, f"off: {decision.reason}")
+
+    def _access_context(self) -> Any:
+        """The access group this session serves (``access.AccessContext``): a group binding, or a
+        governed group on the profile's connection; None for every other session and for ``off``."""
+        decision = self._decision
+        return decision.context if decision is not None and decision.kind != "off" else None
+
+    def _group_base_url(self) -> str:
+        """The ctx server of a group without ``base_url``: the profile's, the one resolution the
+        base-block hook takes too (``config.profile_base_url``) from :meth:`_profile_url_sources`."""
+        return _cfg.profile_base_url(self._hermes_home, *self._profile_url_sources())
+
+    def _profile_url_sources(self) -> tuple[Any, Any]:
+        """``memory.ctx_checkpoint`` and ``mcp_servers`` of the profile for :meth:`_group_base_url`:
+        none for the engine, which reads no config.yaml (the umbrella passes its own)."""
+        return None, None
+
+    def _bind_group(self, decision: Any) -> None:
+        """Steps 4 and 5 of design 02 §4.2 for a ``group`` decision: the group's server (``https``
+        when a field names it) before its key, both read from the profile's secret scope, then the
+        group proof (:meth:`_prove_group`). ``recall``/``capture`` hold as set, unset they hold for
+        unrestricted groups only, and for restricted ones only when the profile's
+        ``restricted_allow`` names them."""
+        context, fields, strict = decision.context, decision.fields, decision.strict
+        allow = tuple(self._access_settings.get("restricted_allow") or ())
+        recall = (fields.recall if fields.recall is not None else not strict) and (not strict or "recall" in allow)
+        capture = (fields.capture if fields.capture is not None else not strict) and (not strict or "capture" in allow)
+        try:
+            if fields.base_url:
+                base_url = env_secret(fields.base_url)
+                if not _access.valid_base_url(base_url):
+                    self._group_refused(context, "field base_url: its variable holds no https URL of a ctx server")
+                    return
+            else:
+                base_url = self._group_base_url()
+            base_url = base_url.rstrip("/")
+            if not base_url:
+                self._group_refused(context, "no ctx server URL for the group (field base_url or the profile's)")
+                return
+            key = env_secret(fields.key)
+        except Exception as exc:  # an unscoped read under multiplexing raises (host contract)
+            self._group_refused(context, f"the group's variables cannot be read ({type(exc).__name__})")
+            return
+        if not key:
+            self._group_refused(context, "field key: its variable is empty")
+            return
+        self._api_key = key
+        self._base_url = base_url
+        self._group = _GroupBinding(
+            context=context,
+            strict=strict,
+            profile=str(context.profile or self._profile),
+            tenant=fields.tenant,
+            recall=recall,
+            capture=capture,
+            fields_read=fields.read,
+            fields_write=fields.write,
+            fields_store=fields.store,
+        )
+        self._prove_group(self._group)
+
+    def _group_client(self, narrowing: Any, group: _GroupBinding) -> Any:
+        """A client of ``group``'s binding: it sends only while that binding is current — checked before
+        each call and before each HTTP request of a call (a retry after a 429 or a write_conflict, the
+        second request of ``query_types`` or of a ``get`` fallback)."""
+
+        def current() -> bool:
+            return self._group_current(group)
+
+        def before_send() -> None:
+            if not current():
+                raise CtxApiError(BINDING_STALE_TEXT, code=BINDING_STALE)
+
+        inner = CtxClient(
+            self._base_url,
+            self._api_key,
+            timeout=float(self._config.get("api_timeout") or 10.0),
+            synthesis_timeout=float(self._config.get("synthesis_timeout") or 90.0),
+            narrowing=narrowing,
+            before_send=before_send,
+        )
+        return _BindingClient(inner, current)
+
+    def _resolve_group(self, group: _GroupBinding, budget: float) -> str:
+        """The group's read set, write and store scope and its clients (``""``), or why it cannot
+        bind. An unrestricted group that names no ``read``/``write`` takes the key's: the key's home
+        scope is the write scope, the key's read set without its home scope and without the group's
+        write scope the read set (one unnarrowed ``whoami``, raised as ``CtxApiError`` when it fails)."""
+        read, write = group.fields_read, group.fields_write
+        if not (read and write):
+            raw = _narrowing.whoami_raw(self._group_client(None, group), narrowed=False, budget_s=budget)
+            home, scopes = raw.get("home_scope"), raw.get("read_scopes")
+            if not isinstance(home, str) or not home or not isinstance(scopes, list):
+                return "the key's whoami names no home scope or read scopes"
+            write = write or home
+            read = read or tuple(str(scope) for scope in scopes if scope not in (home, write))
+            if len(read) > _access.READ_MAX:
+                return f"the key reads more than {_access.READ_MAX} scopes; name the group's in field read"
+        group.read, group.write = tuple(read), write
+        group.store = "" if group.strict else (group.fields_store or write)
+        group.read_client = self._group_client(_narrowing.Narrowing(read=group.read), group) if group.read else None
+        group.write_client = (
+            self._group_client(_narrowing.Narrowing(read=(write,), write=write), group) if group.capture else None
+        )
+        group.store_client = (
+            self._group_client(_narrowing.Narrowing(read=(group.store,), write=group.store), group)
+            if group.store
+            else None
+        )
+        return ""
+
+    def _prove_group(self, group: _GroupBinding) -> None:
+        """The group proof (design 02 §3.3, §4.2 step 5) within ``verify_timeout_s``: the read
+        narrowing's ``whoami`` and, for a restricted group, the key's unnarrowed one, judged by
+        ``narrowing.evaluate`` (E2 to E5, E7) with what this binding expects. The binding becomes
+        active, stays pending (no answer in time: asked again in the background) or goes off (a rule,
+        a refusal: until the next agent build). A group that reads nothing (no read set) is proven by the
+        narrowed ``whoami`` of the client it writes with (the write client, else the store client), judged
+        as that client's own proof (:meth:`_client_proven`), which then holds too; when ctx refuses the
+        write client (a rule or a refusal, not a failure of the network, the time or the server), the
+        store client's own proof follows within what is left of the budget, as for a group that reads:
+        capture is off and the group binds on the store client, or on neither."""
+        context = group.context
+        deadline = self._now() + float(self._access_settings.get("verify_timeout_s") or 3)
+
+        def left() -> float:
+            return max(0.0, deadline - self._now())
+
+        failed: list[str] = []
+        detail: dict[str, str] = {}
+        own: tuple[str, Any] | None = None  # the client proof a group that reads nothing is bound on
+        try:
+            if not group.write:
+                why = self._resolve_group(group, left())
+                if why:
+                    self._group_refused(context, why, group=group)
+                    return
+            if group.read_client is None:
+                candidates = [
+                    (kind, client)
+                    for kind, client in (("write", group.write_client), ("store", group.store_client))
+                    if client is not None and kind not in group.refused
+                ]
+                if not candidates or group.strict:
+                    self._group_refused(context, "the group reads nothing and has no client to prove", group=group)
+                    return
+                for kind, client in candidates:
+                    narrowed, failed, detail = self._writing_proof(kind, client, group, left(), len(candidates) > 1)
+                    if not failed or kind == candidates[-1][0]:
+                        break
+                    # ctx refused the write client: capture is off, the store client may still prove the group
+                    group.refused[kind] = ", ".join(failed)
+                    group.refused_rules.update({f"{kind} client {rule}": text for rule, text in detail.items()})
+                    logger.warning("CTX %s client off (profile=%s): %s", kind, self._profile, group.refused[kind])
+                if narrowed is not None:
+                    group.label = str(narrowed.get("label") or "")
+                    group.tenant_seen = str(narrowed.get("tenant_slug") or "")
+                if not failed:
+                    own = (kind, narrowed)
+                elif group.refused:  # neither client proved itself: both refusals are named
+                    failed = [f"{k} client: {why}" for k, why in group.refused.items()] + [
+                        f"{kind} client: {', '.join(failed)}"
+                    ]
+                    detail = {**group.refused_rules, **{f"{kind} client {rule}": t for rule, t in detail.items()}}
+            else:
+                narrowed = _narrowing.whoami_raw(group.read_client, narrowed=True, budget_s=left())
+                key_answer = (
+                    _narrowing.whoami_raw(group.read_client, narrowed=False, budget_s=left()) if group.strict else None
+                )
+                e7 = _access.e7_inputs(self._hermes_home, str(context.platform)) if group.strict else ((), ())
+                expect = _narrowing.Expect(
+                    narrowing=group.read_client.narrowing,
+                    strict=group.strict,
+                    tenant=group.tenant or None,
+                    label=_narrowing.expected_label(str(context.platform), str(context.scope_id), group.profile)
+                    if group.strict
+                    else None,
+                    env_names=tuple(e7[0]) if e7 else (),
+                    platform_toolsets=tuple(e7[1]) if e7 else (),
+                    scope_id=str(context.scope_id),
+                    write=group.write if group.strict else None,
+                )
+                result = _narrowing.evaluate(narrowed, key_answer, expect)
+                failed, detail = list(result.failed), dict(result.detail)
+                if e7 is None:
+                    failed.append("E7")
+                    detail["E7"] = "the profile's .env and its saved toolset list for the platform must be readable"
+                answer = key_answer if key_answer is not None else narrowed
+                group.label = str(answer.get("label") or "")
+                group.tenant_seen = str(narrowed.get("tenant_slug") or "")
+        except CtxApiError as exc:
+            if exc.code == BINDING_STALE:
+                return  # turned off or re-initialized while the proof waited: no refusal by ctx
+            if _proof_transient(exc):
+                group.retry_at["group"] = self._now() + PROOF_RETRY_S
+                if self._group is not group:
+                    return  # re-initialized meanwhile
+                reason = f"proof pending: the ctx server gave no answer ({_proof_cause(exc)})"
+                logger.warning("CTX access group not bound yet (profile=%s): %s", self._profile, reason)
+                self._record_access_state(context, f"off: {reason}")
+                return
+            self._group_refused(context, f"the ctx server refused the proof ({_proof_cause(exc)})", group=group)
+            return
+        except Exception as exc:  # a malformed answer or a host failure: no binding on it
+            self._group_refused(context, f"the proof failed ({type(exc).__name__})", group=group)
+            return
+        if failed:
+            self._group_refused(context, ", ".join(failed), rules=detail, group=group)
+            return
+        with self._access_lock, self._binding_lock:  # a turn-off waits for the publication, never lost
+            if self._group is not group or self._access_off:
+                return  # re-initialized or turned off meanwhile
+            if own is not None:  # the client's own proof (``_client_proven``) is part of this one
+                group.proven.add(own[0])
+            if own is not None and own[0] == "write":
+                self._note_write_limit(group, own[1])
+            else:  # the read client's answer, or the store client's: it names the key's limit all the same
+                self._report_write_limit(narrowed)
+            group.proven.add("group")
+            self._client = group.read_client
+            self._home_scope = group.write
+            self._whoami_label = group.label
+            self._active = True
+        logger.info(
+            "CTX access group bound (profile=%s, platform=%s, server=%s, group=%s, restricted=%s, read=%d scope(s), "
+            "recall=%s, capture=%s)",
+            self._profile,
+            context.platform,
+            context.scope_id,
+            context.group,
+            group.strict,
+            len(group.read),
+            group.recall,
+            group.capture,
+        )
+        if group.refused:  # bound on the store client: the write client ctx refused shows as off
+            self._record_clients_refused(group)
+        else:
+            self._record_access_state(context, "bound")
+
+    def _writing_proof(
+        self, kind: str, client: Any, group: _GroupBinding, budget: float, refusable: bool
+    ) -> tuple[Any, list[str], dict[str, str]]:
+        """(answer, failed rules, their expected values) of ``client``'s narrowed ``whoami``, judged as its
+        own proof (:meth:`_client_expect`), for a group that reads nothing. ``refusable``: a refusal by ctx
+        (not of the network, the time or the server) comes back as a failure (no answer) instead of
+        raising, so the next client can be proven."""
+        try:
+            narrowed = _narrowing.whoami_raw(client, narrowed=True, budget_s=budget)
+        except CtxApiError as exc:
+            if not refusable or exc.code == BINDING_STALE or _proof_transient(exc):
+                raise
+            return None, [f"the ctx server refused the proof ({_proof_cause(exc)})"], {}
+        result = _narrowing.evaluate(narrowed, None, self._client_expect(kind, client, group))
+        return narrowed, list(result.failed), dict(result.detail)
+
+    def _group_refused(
+        self,
+        context: Any,
+        reason: str,
+        *,
+        rules: Mapping[str, str] | None = None,
+        group: _GroupBinding | None = None,
+    ) -> None:
+        """A group that does not bind: off for the rest of this agent, with the reason (never a key
+        value) in the log and the binding's status file. ``group``: the binding the proof was for; a
+        proof that ends after a re-initialization changes nothing of the new binding."""
+        with self._binding_lock:
+            if group is not None and self._group is not group:
+                return
+            refused = self._group
+            self._access_off = f"group binding refused: {reason}"
+            self._active = False
+            self._client = None
+        logger.warning(
+            "CTX access group not bound (profile=%s, platform=%s, server=%s, group=%s): %s%s",
+            self._profile,
+            getattr(context, "platform", "?"),
+            getattr(context, "scope_id", "?"),
+            getattr(context, "group", "?"),
+            reason,
+            "".join(f"; {rule}: expected {text}" for rule, text in (rules or {}).items()),
+        )
+        self._record_access_state(context, f"off: {reason}", rules=rules)
+        with self._binding_lock:
+            if self._group is refused:  # never the group of a binding built meanwhile
+                self._group = None
+
+    def _retry_group_proof(self) -> None:
+        """A group proof the network or the time failed, asked again at most every
+        :data:`PROOF_RETRY_S` (background paths only: ``queue_prefetch``, the digest worker)."""
+        group = self._group
+        if group is None or self._access_off or "group" in group.proven:
+            return
+        with self._access_lock:
+            now = self._now()
+            if self._group is not group or "group" in group.proven or now < group.retry_at.get("group", 0.0):
+                return
+            group.retry_at["group"] = now + PROOF_RETRY_S
+            previous = self._verified_binding
+            self._prove_group(group)
+            self._note_verified_binding(previous)
+        self._invalidate_prefetch()
+
+    def _group_current(self, group: _GroupBinding | None) -> bool:
+        """Whether ``group`` is still the binding of this instance, the instance is not off (a group
+        object belongs to one ``initialize``) and none of the group's clients lost its narrowing: an
+        answer without the echo ends the proof of the whole binding at once, before the next gate turns
+        the instance off — no client of it sends another request, a retry after a 429 included."""
+        return (
+            group is not None
+            and not self._access_off
+            and self._group is group
+            and not any(client.narrowing_lost for client in group.clients())
+        )
+
+    def _lease_current(self, lease: _Lease) -> bool:
+        """Whether the binding ``lease`` was taken from is still the current one and not off."""
+        return not self._access_off and self._binding_generation == lease.generation and self._group is lease.group
+
+    @staticmethod
+    def _same_binding(first: _Lease, then: _Lease) -> bool:
+        """Whether two snapshots of one call are of the same binding (a later snapshot may see what a
+        proof published meanwhile, never a binding a re-initialization put in place)."""
+        return then.generation == first.generation and then.group is first.group
+
+    def _client_proven(self, kind: str, client: Any, group: Any = _CURRENT) -> bool:
+        """The write (``"write"``) or the store client's (``"store"``) own proof before its first
+        write (design 02 §4.2 step 5): its narrowed ``whoami`` reports its narrowing (E5), names the
+        group's tenant when the group does (E2), and the write client's scope is the key's home
+        (E3). Once per binding; a network failure is asked again after :data:`PROOF_RETRY_S`, a
+        refusal never; a proof that completes after the binding changed or went off counts for
+        nothing. ``group``: the binding of the call's snapshot (default: the current one). The
+        profile's connection was proven on connect (True)."""
+        if group is _CURRENT:
+            group = self._group
+        if group is None:
+            return not self._access_off
+        if not self._group_current(group) or client is None or "group" not in group.proven:
+            return False
+        if client is not (group.write_client if kind == "write" else group.store_client):
+            return False  # pinned to an earlier binding
+        with self._access_lock:
+            if kind in group.proven:
+                return True
+            if kind in group.refused or self._now() < group.retry_at.get(kind, 0.0):
+                return False
+            try:
+                raw = _narrowing.whoami_raw(
+                    client, narrowed=True, budget_s=float(self._access_settings.get("verify_timeout_s") or 3)
+                )
+            except CtxApiError as exc:
+                if exc.code == BINDING_STALE:
+                    return False  # the binding changed or went off while the proof waited
+                if _proof_transient(exc):
+                    group.retry_at[kind] = self._now() + PROOF_RETRY_S
+                    logger.warning(
+                        "CTX %s client not proven yet (profile=%s): %s", kind, self._profile, _proof_cause(exc)
+                    )
+                    return False
+                group.refused[kind] = f"the ctx server refused the proof ({_proof_cause(exc)})"
+                logger.warning("CTX %s client off (profile=%s): %s", kind, self._profile, group.refused[kind])
+                self._record_clients_refused(group)
+                return False
+            except Exception as exc:
+                group.refused[kind] = f"the proof failed ({type(exc).__name__})"
+                logger.warning("CTX %s client off (profile=%s): %s", kind, self._profile, group.refused[kind])
+                self._record_clients_refused(group)
+                return False
+            result = _narrowing.evaluate(raw, None, self._client_expect(kind, client, group))
+            if not result.ok:
+                group.refused[kind] = ", ".join(result.failed)
+                group.refused_rules.update({f"{kind} client {rule}": text for rule, text in result.detail.items()})
+                logger.warning(
+                    "CTX %s client off (profile=%s): %s",
+                    kind,
+                    self._profile,
+                    "; ".join(f"{rule}: expected {text}" for rule, text in result.detail.items()),
+                )
+                self._record_clients_refused(group)
+                return False
+            with self._binding_lock:
+                if not self._group_current(group):
+                    return False  # turned off or re-initialized while the whoami was on its way
+                group.proven.add(kind)
+                if kind == "write":
+                    self._note_write_limit(group, raw)
+                else:
+                    self._report_write_limit(raw)
+            return True
+
+    def _note_write_limit(self, group: _GroupBinding, raw: Mapping[str, Any]) -> None:
+        """The write limit the write client's proof read, and when ctx gave that answer, on the group
+        (under the binding lock, ``group`` current), reported to the key's entry
+        (:meth:`_report_write_limit`)."""
+        limit, seen_at = self._report_write_limit(raw)
+        group.rate_limit_write = self._rate_limit_write = limit
+        group.rate_limit_seen_at = self._rate_limit_seen_at = seen_at
+
+    def _report_write_limit(self, raw: Mapping[str, Any]) -> tuple[int | None, float]:
+        """The write limit a ``whoami`` answer of the bound key names, and when ctx gave the answer (a
+        remembered answer keeps its own time), reported to the key's server entry at once: every writer
+        of the key plans below it from then on, not once this binding checkpoints (the entry takes no
+        answer older than the one it holds). Every answer of the bound key names its limit (ctx: the
+        setting of the key's home scope, which a narrowing never changes), so every one a binding is
+        proven on reports it: the profile connection's ``whoami`` on connect (for the binding it builds)
+        and each proof of a group — its read client's, its store client's, and its write client's, whose
+        limit the group also keeps (:meth:`_note_write_limit`) — under the binding lock with the binding
+        current."""
+        seen_at = _narrowing.answered_at(raw)
+        limit, at = _write_limit(raw), time.monotonic() if seen_at is None else seen_at
+        _cp.entry_state(self._entry_key()).report_write_limit(limit, at)
+        return limit, at
+
+    @staticmethod
+    def _client_expect(kind: str, client: Any, group: _GroupBinding) -> Any:
+        """What the write (``"write"``) or the store client's (``"store"``) narrowed ``whoami`` is judged
+        by: its narrowing (E5), the group's tenant when it names one (E2), and for the write client the
+        group's write scope as the key's home (E3)."""
+        return _narrowing.Expect(
+            narrowing=client.narrowing,
+            strict=False,
+            tenant=group.tenant or None,
+            label=None,
+            env_names=(),
+            platform_toolsets=(),
+            scope_id=str(group.context.scope_id),
+            write=group.write if kind == "write" else None,
+        )
+
+    def _record_clients_refused(self, group: _GroupBinding) -> None:
+        """A write or store client ctx refused is part of the binding's state: the group reads, but
+        what that client writes is not written, so the status says ``bound; write client off: <why>``
+        (``access status``, ``hermes memory status`` counts it as off) instead of ``bound``."""
+        if self._group is not group or self._access_off or "group" not in group.proven:
+            return
+        reasons = "; ".join(f"{kind} client off: {why}" for kind, why in sorted(group.refused.items()))
+        self._record_access_state(group.context, f"bound; {reasons}", rules=group.refused_rules)
+
+    def _snapshot(self) -> _Lease | None:
+        """The binding as it is now, taken under the binding lock; None while the instance is off."""
+        with self._binding_lock:
+            if self._access_off:
+                return None
+            return _Lease(
+                generation=self._binding_generation,
+                group=self._group,
+                client=self._client,
+                context=self._access_context(),
+                active=self._active,
+                base_url=self._base_url,
+                home_scope=self._home_scope,
+                bound_turn=self._bound_turn,
+                decided=self._decision is not None,
+                key_digest=self._key_digest(),
+                rate_limit_write=self._rate_limit_write,
+                rate_limit_seen_at=self._rate_limit_seen_at,
+                home=self._hermes_home,
+                root=self._checkpoint_root(),
+                session_id=self._session_id,
+                platform=self._platform,
+                agent_context=self._agent_context,
+                write_enabled=self._write_enabled,
+                identity=self._binding_identity(),
+                category=self._checkpoint_category(),
+            )
+
+    def _lease(self) -> _Lease | None:
+        """The gate (design 02 §4.3, §4.6) and the one snapshot a call works on: the instance is not
+        off, the turn (when one runs) serves the access group and fields the snapshot's binding was
+        built for, and none of its narrowed clients lost its narrowing. A mismatch or a lost
+        narrowing turns that binding off for the rest of the agent, never rebinds it. The snapshot
+        is taken first, so a re-initialization while the gate runs cannot slip its binding under the
+        call. Without an access decision (no ``initialize`` yet) there is nothing to compare."""
+        lease = self._snapshot()
+        if lease is None or not lease.decided:
+            return lease
+        current = _access.current_access()
+        if current is not None and _turn_key(current) != lease.bound_turn:
+            self._turn_off("trip wire: this turn's access group or fields differ from the agent's binding", lease)
+            return None
+        group = lease.group
+        if group is not None and any(client.narrowing_lost for client in group.clients()):
+            self._turn_off("narrowing_lost: a ctx answer came without the echo of this binding's narrowing", lease)
+            return None
+        return lease
+
+    def _turn_off(self, reason: str, lease: _Lease | None = None) -> None:
+        """Off for the rest of this agent (trip wire, lost narrowing): no client, no recall, no write.
+        Under the binding lock, which a proof holds only to publish (never across its whoami): it
+        waits for a publication in progress and is never overwritten by it. ``lease``: the snapshot
+        that found the cause; a binding built since is not turned off for it."""
+        with self._binding_lock:
+            if self._access_off or (lease is not None and not self._lease_current(lease)):
+                return
+            self._access_off = reason
+            self._active = False
+            self._client = None
+            self._chain_writer = None
+        logger.warning("CTX provider off for the rest of this agent (profile=%s): %s", self._profile, reason)
+        self._record_access_state(self._access_context(), f"off: {reason}")
+        self._invalidate_prefetch()
+
+    def _record_access_state(self, context: Any, state: str, *, rules: Mapping[str, str] | None = None) -> None:
+        """The binding's state for ``hermes memory status`` and ``access status`` (``status.record_access``;
+        display only, never a key value), for sessions of an access group only. Never raises."""
+        if context is None or not self._hermes_home:
+            return
+        group = self._group
+        result = {
+            "state": state,
+            "rules": dict(rules or {}),
+            "key_digest": _narrowing.key_digest(self._api_key) if self._api_key else "",
+            "tenant_slug": (group.tenant or group.tenant_seen) if group is not None else "",
+            "read": list(group.read) if group is not None else [],
+            "write": group.write if group is not None else "",
+        }
+        try:
+            _status.record_access(
+                self._hermes_home,
+                str(context.platform),
+                str(context.scope_id),
+                str(context.profile or self._profile),
+                result,
+            )
+        except Exception:
+            logger.debug("CTX access status not recorded", exc_info=True)
+
+    def _recall_allowed(self, lease: Any = _CURRENT) -> bool:
+        """Recall before a turn: always on the profile's connection, a group only with ``recall``."""
+        group = self._group if lease is _CURRENT else (lease.group if lease is not None else None)
+        return group is None or group.recall
+
+    def _writer_client(self, lease: Any = _CURRENT) -> Any:
+        """The client automatic writes go through (chain, facts, digests, mirror), without network,
+        from the call's snapshot (default: the binding now): the profile's one client, or a proven
+        group's write client (it exists with ``capture`` only); None when nothing is written."""
+        if lease is _CURRENT:
+            lease = self._snapshot()
+        if lease is None:
+            return None
+        group = lease.group
+        if group is None:
+            return lease.client
+        if "group" not in group.proven or "write" in group.refused:
+            return None
+        return group.write_client
+
+    def _ready_writer(self, lease: Any = _CURRENT) -> Any:
+        """:meth:`_writer_client` once its own proof holds (the group's write client proves itself
+        before its first write), else None."""
+        if lease is _CURRENT:
+            lease = self._snapshot()
+        client = self._writer_client(lease)
+        if client is None or lease is None:
+            return None
+        return client if self._client_proven("write", client, lease.group) else None
+
+    def _no_writer_reason(self, lease: Any = _CURRENT) -> str:
+        """Why a compaction has no client to write through: ``inactive`` (0.19.1's word) on the
+        profile's connection, otherwise :data:`NO_BINDING` with the cause (no key value)."""
+        if lease is _CURRENT:
+            lease = self._snapshot()
+        group = lease.group if lease is not None else None
+        if self._access_off or lease is None or not self._lease_current(lease):
+            return f"{NO_BINDING} ({self._access_off or 'the binding changed'})"
+        if group is None:
+            return "inactive"
+        if "group" not in group.proven:
+            return f"{NO_BINDING} (the group binding is not proven yet)"
+        if not group.capture:
+            return f"{NO_BINDING} (capture is off for this access group)"
+        if "write" in group.refused:
+            return f"{NO_BINDING} (write client: {group.refused['write']})"
+        return f"{NO_BINDING} (the write client is not proven yet)"
+
+    def _tool_client(self, tool_name: str) -> tuple[Any, str]:
+        """The client an agent tool goes through, or None and why not (:meth:`_tool_binding`)."""
+        client, refusal, _context = self._tool_binding(tool_name)
+        return client, refusal
+
+    def _tool_binding(self, tool_name: str) -> tuple[Any, str, Any]:
+        """The client an agent tool goes through, or None and why not (``""``: the provider is not
+        active), and the access context its writes are tagged with, all from the one snapshot the
+        gate took: the profile's one client; a group's read client for the read tools and its store
+        client, once proven, for ``ctx_store`` (unrestricted groups only). A group's client sends only
+        while its binding is current."""
+        lease = self._lease()
+        if lease is None:
+            return None, f"CTX is off for this session ({NO_BINDING})", None
+        if not lease.active:
+            return None, "", None
+        group = lease.group
+        if group is None:
+            return lease.client, "", lease.context
+        if tool_name == STORE_TOOL:
+            client = group.store_client
+            if client is not None and self._client_proven("store", client, group):
+                return client, "", lease.context
+            return None, f"CTX tool {STORE_TOOL} is not available for this access group", None
+        if tool_name in READ_TOOLS and lease.client is not None:
+            return lease.client, "", lease.context
+        return None, f"CTX tool {tool_name} is not available for this access group", None
+
+    def _offered_tools(self, lease: Any = _CURRENT) -> tuple[str, ...] | None:
+        """The agent tools a group binding offers (``None``: the profile's connection, all of them)."""
+        group = self._group if lease is _CURRENT else lease.group
+        if group is None:
+            return None
+        offered = READ_TOOLS if group.read_client is not None else ()
+        if group.store_client is not None and "store" not in group.refused:
+            offered = (*offered, STORE_TOOL)
+        return offered
+
+    def _write_tags(self, agent_tags: Any, hook: str, context: Any = _CURRENT) -> list[str]:
+        """The tags of one write: the agent's (reserved prefixes dropped), the origin tags and, for a
+        session of an access group (``context``: of the call's snapshot, default the binding now),
+        ``server:<platform>:<server>`` and ``group:<group>``."""
+        tags = merge_tags(agent_tags, self._profile, hook)
+        if context is _CURRENT:
+            context = self._access_context()
+        if context is not None:
+            for tag in (f"server:{context.platform}:{context.scope_id}", f"group:{context.group}"):
+                if len(tag) <= _MAX_TAG_LEN and tag not in tags:
+                    tags.append(tag)
+        return tags
+
+    def _access_metadata(self, context: Any = _CURRENT) -> dict[str, str] | None:
+        """``ctx_plugin.access`` of the chain: where it was written from (provenance, no rights)."""
+        if context is _CURRENT:
+            context = self._access_context()
+        if context is None:
+            return None
+        return {
+            "platform": str(context.platform),
+            "scope_id": str(context.scope_id),
+            "group": str(context.group),
+            "profile": str(context.profile or self._profile),
+        }
+
+    def on_turn_start(self, turn_number: int, message: str, **kwargs) -> None:
+        """Per-turn tick: the trip wire (design 02 §4.6)."""
+        self._lease()
 
     def _invalidate_prefetch(self) -> None:
         """Drop the pre-warmed recall and orphan warm-ups still in flight."""
@@ -607,9 +1639,17 @@ class CtxMemoryProvider(MemoryProvider):
     # -- Agent tools (implementations in tools.py) ------------------------------
 
     def get_tool_schemas(self) -> list[dict[str, Any]]:
+        """The four tools; none for a session the access decision turned off, and for a group
+        binding the read tools with a read client and ``ctx_store`` with a store client."""
         from .tools import get_tool_schemas as _schemas
 
-        return _schemas()
+        lease = self._lease()
+        if lease is None:
+            return []
+        offered = self._offered_tools(lease)
+        schemas = _schemas()
+        chosen = schemas if offered is None else [schema for schema in schemas if schema.get("name") in offered]
+        return chosen if self._lease_current(lease) else []
 
     def handle_tool_call(self, tool_name: str, args: dict[str, Any], **kwargs) -> str:
         from .tools import handle_tool_call as _handle
@@ -619,16 +1659,45 @@ class CtxMemoryProvider(MemoryProvider):
     # -- Static prompt block ---------------------------------------------------
 
     def system_prompt_block(self) -> str:
-        if not self._active:
+        lease = self._lease()
+        if lease is None or not lease.active:
             return ""
+        offered = self._offered_tools(lease)
+        if offered is not None:
+            block = self._group_prompt_block(offered, lease)
+            return block if self._lease_current(lease) else ""
         lines = [
             "# CTX Long-Term Memory",
-            f"Active. Server: {display_url(self._base_url)} · scope: {self._home_scope or '?'}.",
+            f"Active. Server: {display_url(lease.base_url)} · scope: {lease.home_scope or '?'}.",
             "Tools: ctx_query (recall, optional LLM synthesis), ctx_store (persist), ctx_search (lightweight), "
             "ctx_get (block detail).",
             "Conventions: one fact per block (~1–1.5k chars); store curated facts, never raw dialog dumps.",
             "Categories: infrastructure, decisions, projects, reference, learnings, agent-briefing, index.",
         ]
+        return "\n".join(lines)
+
+    def _group_prompt_block(self, offered: tuple[str, ...], lease: _Lease) -> str:
+        """The block of a group binding: server, tenant and write scope, and only the tools offered."""
+        group = lease.group
+        if group is None or not offered:
+            return ""
+        described = {
+            "ctx_query": "ctx_query (recall, optional LLM synthesis)",
+            STORE_TOOL: "ctx_store (persist)",
+            "ctx_search": "ctx_search (lightweight)",
+            "ctx_get": "ctx_get (block detail)",
+        }
+        lines = [
+            "# CTX Long-Term Memory",
+            f"Active for this access group. Server: {display_url(lease.base_url)} · tenant: "
+            f"{group.tenant or group.tenant_seen or '?'} · write scope: {group.write or '?'}.",
+            "Tools: " + ", ".join(described[name] for name in described if name in offered) + ".",
+        ]
+        if STORE_TOOL in offered:
+            lines += [
+                "Conventions: one fact per block (~1–1.5k chars); store curated facts, never raw dialog dumps.",
+                "Categories: infrastructure, decisions, projects, reference, learnings, agent-briefing, index.",
+            ]
         return "\n".join(lines)
 
     # -- Prefetch ---------------------------------------------------------------
@@ -639,28 +1708,45 @@ class CtxMemoryProvider(MemoryProvider):
         Runs inside the MemoryManager's daemon thread (8s budget). Consumes a
         fresh pre-warmed cache entry when available, otherwise queries now.
         """
-        self._last_recall_count = 0
-        # One read: the gate and the recall see the same binding (a re-init after the gate
+        # One snapshot: the gate and the recall see the same binding (a re-init after the gate
         # neither redirects this turn's query nor leaves a None for _recall to resolve).
-        client = self._client
-        if not self._active or not self._config.get("auto_recall", True) or not client:
+        lease = self._lease()
+        self._note_recall(0, lease)
+        if lease is None or not self._recall_allowed(lease):
             return ""
-        entry = self._recall_entry()
+        client = lease.client
+        if not lease.active or not self._config.get("auto_recall", True) or not client:
+            return ""
+        entry = self._recall_entry(lease)
         q = (query or "").strip()
         if not q:
             return ""
         with self._prefetch_lock:
             cached = self._prefetch_cache
-            if cached and cached[0] == q and (self._now() - cached[3]) < _PREFETCH_CACHE_TTL_S:
+            if (
+                cached
+                and len(cached) > 4
+                and cached[4] == lease.generation  # warmed under this call's binding, never another's
+                and cached[0] == q
+                and (self._now() - cached[3]) < _PREFETCH_CACHE_TTL_S
+                and self._lease_current(lease)
+            ):
                 self._prefetch_cache = None
-                self._last_recall_count = cached[2]
+                self._note_recall(cached[2], lease)
                 return cached[1]
         try:
-            context, self._last_recall_count = self._recall(q, client, entry, within_host_wait=True)
+            context, count = self._recall(q, client, entry, within_host_wait=True)
+            self._note_recall(count, lease)
             return context
         except Exception as exc:
             logger.debug("CTX prefetch failed (non-fatal): %s", self._error_text(exc))
             return ""
+
+    def _note_recall(self, count: int, lease: _Lease | None) -> None:
+        """What a prefetch recalled, for :meth:`recall_status`: only from a call whose binding is still
+        the current one (a call of a replaced binding that ends late changes nothing)."""
+        if lease is None or self._lease_current(lease):
+            self._last_recall_count = count
 
     def recall_status(self):
         """What the most recent :meth:`prefetch` injected (host recall indicator); None = nothing."""
@@ -669,30 +1755,40 @@ class CtxMemoryProvider(MemoryProvider):
         return RecallStatus(provider_label="CTX", count=self._last_recall_count)
 
     def queue_prefetch(self, query: str, *, session_id: str = "") -> None:
-        """Pre-warm the recall cache for the next turn (background worker)."""
-        if not self._active or not self._config.get("auto_recall", True) or not self._client:
+        """Pre-warm the recall cache for the next turn (background worker). A group proof the network
+        failed is asked again here first (at most every :data:`PROOF_RETRY_S`)."""
+        first = self._lease()
+        if first is None:
             return
+        self._retry_group_proof()
         q = (query or "").strip()
         if not q:
             return
-        # Generation first, then the client: a re-init in between bumps the generation past
+        # Generation first, then the snapshot: a re-init in between bumps the generation past
         # this warm-up, so a pinned previous client can never publish under the new one.
         with self._prefetch_lock:
             generation = self._prefetch_generation
         # Pin the warm-up to the binding it was queued under: a re-init replaces
-        # ``_client``, and the query must not reach the next binding's server.
-        client = self._client
-        if client is None:
+        # ``_client``, and the query must not reach the next binding's server. The snapshot after the
+        # proof retry sees what the retry published, and only for the binding the call started under.
+        lease = self._lease()
+        if lease is None or not self._same_binding(first, lease):
             return
-        entry = self._recall_entry()
+        if not lease.active or not self._config.get("auto_recall", True) or not lease.client:
+            return
+        if not self._recall_allowed(lease):
+            return
+        client = lease.client
+        entry = self._recall_entry(lease)
 
         def _warm() -> None:
             try:
                 context, count = self._recall(q, client, entry)
                 with self._prefetch_lock:
-                    # A re-init or session switch since the start invalidated this warm-up.
-                    if generation == self._prefetch_generation:
-                        self._prefetch_cache = (q, context, count, self._now())
+                    # A re-init or session switch since the start invalidated this warm-up; the entry
+                    # carries the binding it was warmed under.
+                    if generation == self._prefetch_generation and self._lease_current(lease):
+                        self._prefetch_cache = (q, context, count, self._now(), lease.generation)
             except Exception as exc:
                 logger.debug("CTX prefetch warm-up failed (non-fatal): %s", self._error_text(exc))
 
@@ -770,10 +1866,10 @@ class CtxMemoryProvider(MemoryProvider):
             return 0
         return int(self._config.get("prefetch_session_digest_results") or 0)
 
-    def _recall_entry(self) -> _cp.EntryState | None:
-        """The current binding's server entry for the recall's second query, taken with its client;
-        None while that query is off (no lookup of the entry then)."""
-        return _cp.entry_state(self._entry_key()) if self._session_digest_recall_results() > 0 else None
+    def _recall_entry(self, lease: _Lease | None) -> _cp.EntryState | None:
+        """The server entry of the binding ``lease`` was taken from, for the recall's second query,
+        taken with its client; None while that query is off (no lookup of the entry then)."""
+        return _cp.entry_state(self._entry_key_of(lease)) if self._session_digest_recall_results() > 0 else None
 
     def _session_digest_sources(
         self,
@@ -955,10 +2051,19 @@ class CtxMemoryProvider(MemoryProvider):
         *,
         block_type: str | None = None,
         entry: _cp.EntryState | None = None,
+        access_context: Any = _CURRENT,
     ) -> bool:
         """One automatic store with provenance tags + result logging. Never raises."""
         return self._auto_store_result(
-            client, hook, category, title, content, sensitivity, block_type=block_type, entry=entry
+            client,
+            hook,
+            category,
+            title,
+            content,
+            sensitivity,
+            block_type=block_type,
+            entry=entry,
+            access_context=access_context,
         )[0]
 
     def _auto_store_result(
@@ -974,6 +2079,7 @@ class CtxMemoryProvider(MemoryProvider):
         timeout: float | None = None,
         block_type: str | None = None,
         entry: _cp.EntryState | None = None,
+        access_context: Any = _CURRENT,
     ) -> tuple:
         """Like ``_auto_store`` but returns ``(ok, block_id)``. Never raises. ``timeout`` bounds the
         store (the required facts pass the time their deadline leaves); without it the client's own.
@@ -988,7 +2094,7 @@ class CtxMemoryProvider(MemoryProvider):
                 "CTX %s store skipped: no client (profile=%s, %s/%s)", hook, self._profile, category, log_title
             )
             return False, ""
-        tags = merge_tags(None, self._profile, hook)
+        tags = self._write_tags(None, hook, access_context)
         extra: dict[str, Any] = {}
         if metadata:
             extra["metadata"] = metadata
@@ -1107,13 +2213,18 @@ class CtxMemoryProvider(MemoryProvider):
 
         'add' and 'replace' upsert a block; 'remove' is not mirrored (CTX has
         no delete-by-key API — the old block stays, Dream mode can supersede).
+        A group binding mirrors through its write client (``capture``), proven before its first write.
         """
+        lease = self._lease()
+        if lease is None:
+            return
+        client = self._writer_client(lease)
         if (
-            not self._active
+            not lease.active
             or not self._write_enabled
             or not self._config.get("auto_capture", True)
             or not self._config.get("auto_memory_mirror", True)
-            or not self._client
+            or not client
         ):
             return
         content = (content or "").strip()
@@ -1122,13 +2233,22 @@ class CtxMemoryProvider(MemoryProvider):
         category = CATEGORY_MEMORY if target == "memory" else CATEGORY_USER
         prefix = "memory: " if target == "memory" else "user: "
         sensitivity = self._config.get("sensitivity_default")
-        client = self._client
 
         def _run() -> None:
+            if not self._client_proven("write", client, lease.group):
+                return
             safe = self._redacted(content)
             if safe is None:
                 return
-            self._auto_store(client, "memory_write", category, derive_title(safe, prefix=prefix), safe, sensitivity)
+            self._auto_store(
+                client,
+                "memory_write",
+                category,
+                derive_title(safe, prefix=prefix),
+                safe,
+                sensitivity,
+                access_context=lease.context,
+            )
 
         self._spawn_write(_run)
 
@@ -1162,10 +2282,33 @@ class CtxMemoryProvider(MemoryProvider):
         facts continue, or one for the facts alone) end with this call, whichever way it ends
         (GottZ/ctx#299): their planned writes never hold the entry's windows after it.
         """
+        call = self._checkpoint_call()
+        return self._run_checkpoint(
+            call, messages, require_checkpoint=require_checkpoint, tool_evidence=tool_evidence, **kwargs
+        )
+
+    def _checkpoint_call(self) -> _CheckpointCall:
+        """A checkpoint with its snapshot (:meth:`_lease`), taken when it is handed the transcript and
+        before anything that can wait (the reads of the operator's MCP grant, of Hermes' compaction wait
+        and checkpoint API): the transcript is written through the binding it was handed under or not at
+        all — a re-initialization meanwhile never lends it the next binding's client."""
+        home, root = self._hermes_home, self._checkpoint_root()
+        return _CheckpointCall(home=home, root=root, lease=self._lease())
+
+    def _run_checkpoint(
+        self,
+        call: _CheckpointCall,
+        messages: list[dict[str, Any]],
+        *,
+        require_checkpoint: bool = False,
+        tool_evidence: list[dict[str, Any]] | None = None,
+        **kwargs,
+    ) -> str:
+        """:meth:`on_pre_compress` for ``call``, which holds its snapshot, receipt and chain error."""
         runs: list[Any] = []
         try:
             return self._pre_compress(
-                messages, runs, require_checkpoint=require_checkpoint, tool_evidence=tool_evidence, **kwargs
+                messages, runs, call=call, require_checkpoint=require_checkpoint, tool_evidence=tool_evidence, **kwargs
             )
         finally:
             for run in runs:
@@ -1176,14 +2319,20 @@ class CtxMemoryProvider(MemoryProvider):
         messages: list[dict[str, Any]],
         runs: list[Any],
         *,
+        call: _CheckpointCall | None = None,
         require_checkpoint: bool = False,
         tool_evidence: list[dict[str, Any]] | None = None,
         **kwargs,
     ) -> str:
-        """:meth:`on_pre_compress`; every run it registers at the entry is appended to ``runs``."""
+        """:meth:`on_pre_compress`; every run it registers at the entry is appended to ``runs``. The
+        call works on one snapshot (its session, root and binding), kept in ``call`` with its outcome."""
+        call = call if call is not None else self._checkpoint_call()
+        # The snapshot of the checkpoint's entry (:meth:`_checkpoint_call`), never one taken after a wait.
+        lease = call.lease
         # P5: the host calls on_session_end right after a compaction (commit_memory_session,
-        # conversation_compression.py:3733) → that digest is the compaction segment digest.
-        self._compaction_pending = True
+        # conversation_compression.py:3733) → that digest is the compaction segment digest, of this
+        # checkpoint's binding only.
+        self._compaction_pending = lease.generation if lease is not None else None
         # Outcome of THIS call only: an early return below must not leave the previous receipt.
         self._last_chain_receipt = None
         self._last_chain_error = None
@@ -1200,12 +2349,17 @@ class CtxMemoryProvider(MemoryProvider):
         if wait_limit is not None:
             deadline = min(deadline, wait_limit)
         api_version = self.pre_compress_checkpoint_api_version
-        connected = bool(self._active and self._client)
+        # A group binding writes through its write client (``capture``), proven before its first
+        # write; a session the access decision or the trip wire turned off writes nothing, and nor does
+        # a binding replaced while the reads above waited (its clients send nothing more).
+        client = self._ready_writer(lease) if lease is not None else None
+        connected = bool(lease is not None and lease.active and client)
+        write_enabled = lease.write_enabled if lease is not None else self._write_enabled
         # The chain archives evidence in every agent context (labelled, never dropped);
         # facts stay behind the cron/flush/subagent write gate.
         chain_set = bool(self._config.get("checkpoint_chain", True))
         chain_on = connected and chain_set and api_version >= 2
-        facts_on = connected and self._write_enabled and bool(self._config.get("auto_compress_extract", True))
+        facts_on = connected and write_enabled and bool(self._config.get("auto_compress_extract", True))
         if require_checkpoint and connected and not chain_set:
             # Facts are not a transcript checkpoint (#289): without the chain no word of the
             # conversation would be in ctx, so a required checkpoint must not pass on them.
@@ -1213,20 +2367,20 @@ class CtxMemoryProvider(MemoryProvider):
         if not (chain_on or facts_on):
             if require_checkpoint:
                 reason = (
-                    "inactive"
+                    self._no_writer_reason(lease)
                     if not connected
                     else (
                         "checkpoint_chain disabled and facts write-gated for this agent context"
-                        if not self._write_enabled
+                        if not write_enabled
                         else "checkpoint_chain and auto_compress_extract disabled"
                     )
                 )
                 raise CtxCheckpointError(f"CTX pre-compress checkpoint unavailable: {reason}")
             return ""
-        client = self._client
         # #299: the chain and the required facts after it write against the process-wide state of
         # this server entry (its error answers in a row, its booked writes of the window).
-        entry = self._chain().entry = _cp.entry_state(self._entry_key())
+        chain = self._chain(client, lease)
+        entry = chain.entry = _cp.entry_state(self._entry_key_of(lease))
 
         # P4: select facts BEFORE the chain write so their dedupe keys ride in the head/
         # manifest metadata (``fact_hashes``); keys already stored for this root are skipped.
@@ -1235,7 +2389,7 @@ class CtxMemoryProvider(MemoryProvider):
         new_keys: list[str] | None = None
         ledger = None
         if facts_on:
-            ledger = self._fact_ledger()
+            ledger = self._fact_ledger(lease)
             known_keys = ledger.keys()
             facts = extract_salient_facts(
                 source,
@@ -1260,9 +2414,11 @@ class CtxMemoryProvider(MemoryProvider):
                     # The required facts are stored in the chain's run after it (#299): planned with it.
                     extra_writes=len(facts) if require_checkpoint else 0,
                     runs=runs,
+                    chain=chain,
+                    call=call,
                 )
             except CtxCheckpointError as exc:
-                self._last_chain_error = exc
+                self._last_chain_error = call.error = exc
                 if require_checkpoint:
                     logger.warning(
                         "CTX checkpoint chain failed (profile=%s, required): %s", self._profile, self._error_text(exc)
@@ -1274,7 +2430,7 @@ class CtxMemoryProvider(MemoryProvider):
                     self._error_text(exc),
                 )
             except Exception as exc:  # defensive: never let an unexpected bug escape best effort
-                self._last_chain_error = exc
+                self._last_chain_error = call.error = exc
                 mode = "required" if require_checkpoint else "best_effort"
                 logger.warning(
                     "CTX checkpoint chain crashed (profile=%s, %s): %s", self._profile, mode, self._error_text(exc)
@@ -1298,7 +2454,7 @@ class CtxMemoryProvider(MemoryProvider):
             return chain_text
         # P4: drop facts the server-side chain head already lists (ledger lost/other host) — except
         # those whose store failed after the head named them (pending in the ledger, #302).
-        receipt = self._last_chain_receipt if chain_text else None
+        receipt = call.receipt if chain_text else None
         server_known = set(getattr(receipt, "previous_fact_hashes", None) or []) - set(ledger.pending())
         dropped_server = 0
         if server_known:
@@ -1332,7 +2488,7 @@ class CtxMemoryProvider(MemoryProvider):
             # one was written: paced against the entry's window, counted in its error answers.
             run = getattr(receipt, "run", None)
             if run is None:
-                run = self._chain().new_run(
+                run = chain.new_run(
                     started=started,
                     deadline=deadline,
                     budget_s=budget,
@@ -1342,20 +2498,21 @@ class CtxMemoryProvider(MemoryProvider):
                 )
                 runs.append(run)
             facts_text = self._checkpoint_facts_sync(
-                _PacedFactStore(self._chain(), run),
+                _PacedFactStore(chain, run),
                 facts,
                 sensitivity,
                 len(source),
                 deadline=run.deadline,
                 ledger=ledger,
                 chain_stored=bool(chain_text),
+                access_context=lease.context,
             )
             return self._join_receipt(chain_text, facts_text)
         if not facts:
             return chain_text
 
         def _run() -> None:
-            self._store_facts(client, facts, sensitivity, ledger=ledger, entry=entry)
+            self._store_facts(client, facts, sensitivity, ledger=ledger, entry=entry, access_context=lease.context)
 
         self._spawn_write(_run)
         lines = "\n".join(f"- {shorten(self._redacted(f) or '', 300)}" for f in facts)
@@ -1377,39 +2534,86 @@ class CtxMemoryProvider(MemoryProvider):
             facts_text = shorten(facts_text, max(0, room))
         return f"{chain_text}\n\n{facts_text}" if facts_text else chain_text
 
-    def _chain(self) -> ChainWriter:
-        if self._chain_writer is None or self._chain_writer.client is not self._client:
-            profile = self._profile
+    def _chain(self, client: Any = _CURRENT, lease: Any = _CURRENT) -> ChainWriter:
+        """The chain writer of ``client`` (default: the write client, :meth:`_writer_client`) for the
+        binding of ``lease`` (the call's snapshot; default: the binding now): the tags and the
+        ``ctx_plugin.access`` provenance of its access group and the write limit its key reported. The
+        writer is the call's own; the one kept for the next call is reused only for the same client and
+        replaced only while ``lease`` is the current binding."""
+        if lease is _CURRENT:
+            lease = self._snapshot()
+        if client is _CURRENT:
+            client = self._writer_client(lease)
+        context = lease.context if lease is not None else None
+        writer = self._chain_writer
+        if writer is None or writer.client is not client:
+            write_tags = self._write_tags
 
             def _tags(base: list[str]) -> list[str]:
-                return merge_tags(list(base), profile, "checkpoint")
+                return write_tags(list(base), "checkpoint", context)
 
-            self._chain_writer = ChainWriter(
-                client=self._client,
-                category=self._checkpoint_category(),
+            writer = ChainWriter(
+                client=client,
+                category=self._category_of(lease),
                 sensitivity=str(self._config.get("checkpoint_sensitivity") or "personal"),
                 chunk_chars=int(self._config.get("checkpoint_chunk_chars") or _cp.DEFAULT_CHUNK_CHARS),
                 max_parts=int(self._config.get("checkpoint_max_parts") or _cp.DEFAULT_MAX_PARTS),
                 api_timeout=float(self._config.get("api_timeout") or 10.0),
                 tags_for=_tags,
-                profile=profile,
+                profile=self._profile,
                 secret=self._bound_secrets(),
                 notify=self._checkpoint_notice,
+                access=self._access_metadata(context),
                 **self._chain_writer_seams(),
             )
-        return self._chain_writer
+            with self._binding_lock:
+                if lease is None or self._lease_current(lease):
+                    self._chain_writer = writer
+        # The write limit the writing key's whoami reported for this binding, and when (P-G follows it;
+        # None: not reported).
+        writer.rate_limit_seen_at, writer.rate_limit_write = self._write_limit_of(lease)
+        return writer
+
+    @staticmethod
+    def _write_limit_of(lease: _Lease | None) -> tuple[float | None, int | None]:
+        """(when ctx gave it, the write limit) of the binding ``lease`` was taken from: its group's
+        (read by the write client's proof) or the profile connection's."""
+        if lease is None:
+            return None, None
+        if lease.group is not None:
+            return lease.group.rate_limit_seen_at, lease.group.rate_limit_write
+        return lease.rate_limit_seen_at, lease.rate_limit_write
 
     def _checkpoint_notice(self, message: str) -> None:
         """A notice of the chain writer while it runs (a paced chain: the compaction waits for
         it). Logged by the writer; the umbrella passes it on to the user."""
 
-    def _fact_ledger(self) -> FactLedger:
-        root = self._root_session_id or self._session_id or "unknown"
-        ledger = self._fact_ledgers.get(root)
+    def _fact_ledger(self, lease: _Lease | None = None) -> FactLedger:
+        """The fact ledger of the session root of ``lease`` (the call's snapshot; default: now), of its
+        binding (:meth:`_state_binding`)."""
+        home = lease.home if lease is not None else self._hermes_home
+        root = lease.root if lease is not None else self._checkpoint_root()
+        binding = self._state_binding(lease)
+        ledger = self._fact_ledgers.get((home, root, binding))
         if ledger is None:
-            ledger = FactLedger(self._hermes_home or ".", root)
-            self._fact_ledgers[root] = ledger
+            ledger = FactLedger(home or ".", root, binding=binding)
+            self._fact_ledgers[(home, root, binding)] = ledger
         return ledger
+
+    def _state_binding(self, lease: _Lease | None = None) -> str:
+        """Whose session state (fact ledger, digest state) a call of ``lease`` (the call's snapshot;
+        None: the binding now) reads and writes: ``""`` on the profile's connection, whose files keep
+        their names; for a group binding the digest of its identity (``_Lease.identity``, the binding the
+        manifest cache is kept for). The fact keys and digest segments of one binding thus never ride in
+        what another binding of the same root writes, and never make it skip a fact or an exchange."""
+        if lease is not None:
+            group, identity = lease.group, lease.identity
+        else:
+            with self._binding_lock:
+                group, identity = self._group, self._binding_identity()
+        if group is None:
+            return ""
+        return hashlib.sha256("\0".join(identity).encode("utf-8", "surrogatepass")).hexdigest()[:16]
 
     def _write_chain(
         self,
@@ -1422,23 +2626,27 @@ class CtxMemoryProvider(MemoryProvider):
         host_wait_s: float = 0.0,
         extra_writes: int = 0,
         runs: list[Any] | None = None,
+        chain: ChainWriter | None = None,
+        call: _CheckpointCall | None = None,
     ) -> str:
         """Synchronous chain write; raises ``CtxCheckpointError``. Returns the upstream receipt frame.
-        A run the chain leaves open for the required facts (``extra_writes``) goes to ``runs``."""
-        root = self._checkpoint_root()
+        A run the chain leaves open for the required facts (``extra_writes``) goes to ``runs``. The
+        session, root and binding are those of ``call``'s snapshot (default: now), and so is its receipt."""
+        lease = call.lease if call is not None else self._snapshot()
+        root = lease.root if lease is not None else self._checkpoint_root()
         host_api = self._probe_host_api()
-        receipt = self._chain().write(
+        receipt = (chain or self._chain(lease=lease)).write(
             source,
             host_api=host_api,
             negotiated_api=self._negotiate(host_api),
             root_session_id=root,
-            session_id=self._session_id,
-            platform=self._platform,
-            agent_context=self._agent_context,
+            session_id=lease.session_id if lease is not None else self._session_id,
+            platform=lease.platform if lease is not None else self._platform,
+            agent_context=lease.agent_context if lease is not None else self._agent_context,
             budget_s=budget,
             deadline=deadline,
             tool_evidence=tool_evidence,
-            cached_manifest_id=self._last_manifest_by_root.get(root),
+            cached_manifest_id=self._cached_manifest(lease, root),
             fact_hashes=fact_hashes,
             wait_limit=wait_limit,
             host_wait_s=host_wait_s,
@@ -1446,8 +2654,10 @@ class CtxMemoryProvider(MemoryProvider):
         )
         if runs is not None and getattr(receipt, "run", None) is not None:
             runs.append(receipt.run)
-        self._last_manifest_by_root[root] = receipt.manifest_id
+        self._keep_manifest(lease, root, receipt.manifest_id)
         self._last_chain_receipt = receipt
+        if call is not None:
+            call.receipt = receipt
         logger.info(
             "CTX checkpoint chain stored (profile=%s, root=%s): head=%s manifest=%s parent=%s parts=%d writes=%d "
             "reused=%d windows=%d sha=%s lookup=%s rate_limited=%d %.2fs",
@@ -1465,7 +2675,7 @@ class CtxMemoryProvider(MemoryProvider):
             receipt.rate_limited,
             receipt.duration_s,
         )
-        return receipt.frame(self._receipt_read_path(receipt.head_id, root) if receipt.head_id else "")
+        return receipt.frame(self._receipt_read_path(receipt.head_id, root, lease) if receipt.head_id else "")
 
     def _checkpoint_facts_sync(
         self,
@@ -1477,6 +2687,7 @@ class CtxMemoryProvider(MemoryProvider):
         deadline: float | None = None,
         ledger: FactLedger | None = None,
         chain_stored: bool = False,
+        access_context: Any = _CURRENT,
     ) -> str:
         """Required path: store every fact now within the deadline (each store bounded by the time
         left), return a receipt with block IDs.
@@ -1539,6 +2750,7 @@ class CtxMemoryProvider(MemoryProvider):
                     sensitivity,
                     timeout=max(0.5, min(api_timeout, remaining)),
                     block_type=SESSION_DIGEST_TYPE,
+                    access_context=access_context,
                 )
                 if safe is not None
                 else (False, "")
@@ -1583,6 +2795,7 @@ class CtxMemoryProvider(MemoryProvider):
         ledger: FactLedger | None = None,
         *,
         entry: _cp.EntryState | None = None,
+        access_context: Any = _CURRENT,
     ) -> dict[str, int]:
         """``entry``: the server entry of ``client``, taken with it when the write was scheduled
         (:meth:`_store_typed`)."""
@@ -1598,6 +2811,7 @@ class CtxMemoryProvider(MemoryProvider):
                 sensitivity,
                 block_type=SESSION_DIGEST_TYPE,
                 entry=entry,
+                access_context=access_context,
             ):
                 stored += 1
             else:
@@ -1616,21 +2830,29 @@ class CtxMemoryProvider(MemoryProvider):
 
     # -- P5: session digests per segment ------------------------------------------------
 
-    def _digest_enabled(self) -> bool:
+    def _digest_enabled(self, lease: Any = _CURRENT) -> bool:
+        """Digests are written (a group binding: through its write client, with ``capture``)."""
+        if lease is _CURRENT:
+            lease = self._snapshot()
         return bool(
-            self._active
-            and self._write_enabled
-            and self._client
+            lease is not None
+            and lease.active
+            and lease.write_enabled
+            and self._writer_client(lease)
             and self._config.get("auto_capture", True)
             and self._config.get("auto_session_digest", True)
         )
 
-    def _digest_state(self, root: str) -> _dg.DigestState:
+    def _digest_state(self, root: str, home: str | None = None, binding: str | None = None) -> _dg.DigestState:
+        """The digest state of ``root`` in ``home`` (default: the profile home now) of ``binding``
+        (:meth:`_state_binding`; default: the binding now)."""
+        home = self._hermes_home if home is None else home
+        binding = self._state_binding() if binding is None else binding
         with self._digest_states_lock:
-            state = self._digest_states.get(root)
+            state = self._digest_states.get((home, root, binding))
             if state is None:
-                state = _dg.DigestState(self._hermes_home or ".", root)
-                self._digest_states[root] = state
+                state = _dg.DigestState(home or ".", root, binding=binding)
+                self._digest_states[(home, root, binding)] = state
             return state
 
     def on_session_end(self, messages: list[dict[str, Any]]) -> None:
@@ -1644,21 +2866,26 @@ class CtxMemoryProvider(MemoryProvider):
         Heuristic, not an LLM summary: /api/query synthesizes over stored blocks, it does not
         accept a document to summarize.
         """
-        trigger = "compaction" if self._compaction_pending else "end"
-        self._compaction_pending = False
-        self._cancel_idle_timer()
-        if not self._digest_enabled():
-            if self._active:
+        pending, self._compaction_pending = self._compaction_pending, None
+        # The snapshot first: the messages are digested through the binding they were handed under,
+        # never one built while the idle lock below is waited for.
+        lease = self._lease()
+        self._cancel_idle_timer(lease.generation if lease is not None else None)
+        if lease is None:
+            return
+        trigger = "compaction" if pending is not None and pending == lease.generation else "end"
+        if not self._digest_enabled(lease):
+            if lease.active:
                 logger.info(
                     "CTX session_end digest skipped (profile=%s, trigger=%s): %s",
                     self._profile,
                     trigger,
-                    "writes disabled for agent_context=%s" % (self._agent_context or "?")
-                    if not self._write_enabled
+                    "writes disabled for agent_context=%s" % (lease.agent_context or "?")
+                    if not lease.write_enabled
                     else "auto_capture/auto_session_digest off",
                 )
             return
-        self._digest(messages, trigger, hook="session_end")
+        self._digest(messages, trigger, hook="session_end", lease=lease)
 
     def sync_turn(
         self,
@@ -1671,12 +2898,19 @@ class CtxMemoryProvider(MemoryProvider):
     ) -> None:
         """No raw turn dump (curated blocks only). P5: counts exchanges since the last digest;
         rolling digest at ``digest_every_exchanges`` / ``digest_every_hours``, and (re)arms the
-        idle timer (``idle_digest_minutes``) on the host's background worker."""
-        if not self._digest_enabled() or messages is None:
+        idle timer (``idle_digest_minutes``) on the host's background worker. A group proof the
+        network failed is asked again here first (at most every :data:`PROOF_RETRY_S`)."""
+        first = self._lease()
+        if first is None:
+            return
+        self._retry_group_proof()
+        # The snapshot after the retry sees what it published, and only for the binding this call
+        # started under: a re-initialization in between gets nothing of this turn.
+        lease = self._lease()
+        if lease is None or not self._same_binding(first, lease) or not self._digest_enabled(lease) or messages is None:
             return
         try:
-            root = self._root_session_id or self._session_id or "unknown"
-            state = self._digest_state(root)
+            state = self._digest_state(lease.root, lease.home, self._state_binding(lease))
             pending = len(state.new_exchanges(messages))
             every_n = int(self._config.get("digest_every_exchanges") or 0)
             every_h = float(self._config.get("digest_every_hours") or 0.0)
@@ -1684,47 +2918,76 @@ class CtxMemoryProvider(MemoryProvider):
             if (every_n > 0 and pending >= every_n) or (
                 every_h > 0 and pending >= min_n and (time.time() - state.since_ts) >= every_h * 3600.0
             ):
-                self._digest(messages, "rolling", hook="digest_rolling")
-            self._arm_idle_timer(messages)
+                self._digest(messages, "rolling", hook="digest_rolling", lease=lease)
+            self._arm_idle_timer(messages, lease.generation, lease.root)
         except Exception as exc:  # never break the host worker
             logger.debug("CTX sync_turn digest check failed: %s", _cp.redacted_traceback(exc, self._bound_secrets()))
 
-    def _arm_idle_timer(self, messages: list[dict[str, Any]]) -> None:
+    def _arm_idle_timer(
+        self, messages: list[dict[str, Any]], generation: int | None = None, root: str | None = None
+    ) -> None:
+        """(Re)arm the idle digest for the binding of ``generation`` (the call's snapshot; None: the binding
+        now). Checked under the idle lock, which ``initialize`` takes after it counts the generation up: a
+        call of a replaced binding leaves the next binding's timer in place."""
         minutes = float(self._config.get("idle_digest_minutes") or 0.0)
         if minutes <= 0:
             return
         snapshot = list(messages)
-        root = self._root_session_id or self._session_id or "unknown"
+        root = root or self._checkpoint_root()
         with self._idle_lock:
+            if generation is not None and generation != self._binding_generation:
+                return
             if self._idle_timer is not None:
                 self._idle_timer.cancel()
-            timer = threading.Timer(minutes * 60.0, ctx_bound(self._on_idle), args=(snapshot, root))
+            timer = threading.Timer(
+                minutes * 60.0,
+                ctx_bound(self._on_idle),
+                args=(snapshot, root, self._binding_generation if generation is None else generation),
+            )
             timer.daemon = True
             timer.name = "ctx-idle-digest"
             self._idle_timer = timer
             timer.start()
 
-    def _cancel_idle_timer(self) -> None:
+    def _cancel_idle_timer(self, generation: int | None = None) -> None:
+        """Cancel the idle digest; ``generation``: the binding of the call that cancels (None: whatever is
+        armed) — a call of a replaced binding leaves the next binding's timer armed."""
         with self._idle_lock:
+            if generation is not None and generation != self._binding_generation:
+                return
             if self._idle_timer is not None:
                 self._idle_timer.cancel()
                 self._idle_timer = None
 
-    def _on_idle(self, snapshot: list[dict[str, Any]], root: str) -> None:
+    def _on_idle(self, snapshot: list[dict[str, Any]], root: str, generation: int | None = None) -> None:
+        """The idle digest of the binding the timer was armed under (``generation``): its snapshot
+        is taken once and checked against that generation, and the digest is stored through that
+        snapshot's writer only; after a re-initialization it writes nothing, even for the same
+        session root."""
         with self._idle_lock:
-            self._idle_timer = None
-        if root != (self._root_session_id or self._session_id or "unknown") or not self._digest_enabled():
+            if generation is None or generation == self._binding_generation:
+                self._idle_timer = None  # a timer of a replaced binding leaves the next binding's slot alone
+        lease = self._lease()
+        if lease is None or (generation is not None and generation != lease.generation):
+            return
+        if root != (self._root_session_id or self._session_id or "unknown") or not self._digest_enabled(lease):
             return
         try:
-            self._digest(snapshot, "idle", hook="digest_idle")
+            self._digest(snapshot, "idle", hook="digest_idle", lease=lease)
         except Exception as exc:
             logger.debug("CTX idle digest failed: %s", _cp.redacted_traceback(exc, self._bound_secrets()))
 
-    def _digest(self, messages: list[dict[str, Any]] | None, trigger: str, *, hook: str) -> bool:
-        """Claim the next segment for the not-yet-digested exchanges and store it async.
-        Returns True when a store was scheduled."""
-        root = self._root_session_id or self._session_id or "unknown"
-        state = self._digest_state(root)
+    def _digest(self, messages: list[dict[str, Any]] | None, trigger: str, *, hook: str, lease: Any = _CURRENT) -> bool:
+        """Claim the next segment for the not-yet-digested exchanges and store it async through the
+        writer of ``lease`` (the call's snapshot; default: the binding now); a stale snapshot stores
+        nothing and releases the exchanges. Returns True when a store was scheduled."""
+        if lease is _CURRENT:
+            lease = self._snapshot()
+        if lease is None:
+            return False  # off: nothing is digested, nothing is claimed
+        root = lease.root
+        binding = self._state_binding(lease)
+        state = self._digest_state(root, lease.home, binding)
         min_n = int(self._config.get("digest_min_exchanges") or 4)
         with state.lock:
             new = state.new_exchanges(messages)
@@ -1744,9 +3007,9 @@ class CtxMemoryProvider(MemoryProvider):
         last_user = next((str(m["content"]) for m in reversed(new) if m.get("role") == "user"), "")
         last_assistant = next((str(m["content"]) for m in reversed(new) if m.get("role") == "assistant"), "")
         now = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-        manifest_id = self._last_manifest_by_root.get(root, "") if trigger == "compaction" else ""
+        manifest_id = (self._cached_manifest(lease, root) or "") if trigger == "compaction" else ""
         digest = (
-            f"Session {self._session_id or '?'} · root {root} · segment {segment} · trigger {trigger} "
+            f"Session {lease.session_id or '?'} · root {root} · segment {segment} · trigger {trigger} "
             f"(digest {now}, {len(new)} exchanges)\n\n"
             f"Intent: {shorten(first_user, 400)}\n\n"
             f"Last request: {shorten(last_user, 400)}\n\n"
@@ -1755,9 +3018,14 @@ class CtxMemoryProvider(MemoryProvider):
         if manifest_id:
             digest += f"\n\nTranscript chain manifest: {manifest_id}"
         title = f"Session digest {root[-8:]} seg {segment:03d} {now}"
+        if binding:
+            # A group binding counts its own segments: its title names it, so a digest of another binding of
+            # this root in the same scope (a rotated key, a group sharing the write scope) is never replaced
+            # (ctx upserts on category, title and scope).
+            title = f"Session digest {root[-8:]} {binding} seg {segment:03d} {now}"
         metadata: dict[str, Any] = {
             "root_session_id": root,
-            "session_id": self._session_id or "",
+            "session_id": lease.session_id or "",
             "segment": segment,
             "trigger": trigger,
             "exchanges": len(new),
@@ -1765,8 +3033,10 @@ class CtxMemoryProvider(MemoryProvider):
         if manifest_id:
             metadata["manifest_id"] = manifest_id
         sensitivity = self._config.get("sensitivity_default")
-        client = self._client
-        entry = _cp.entry_state(self._entry_key())
+        client = self._writer_client(lease)
+        group = lease.group
+        context = lease.context
+        entry = _cp.entry_state(self._entry_key_of(lease))
         logger.info(
             "CTX %s digest scheduled (profile=%s, trigger=%s, root=%s, seg=%d, exchanges=%d)",
             hook,
@@ -1778,6 +3048,10 @@ class CtxMemoryProvider(MemoryProvider):
         )
 
         def _run() -> None:
+            # A group's write client proves itself first; a snapshot gone stale writes nothing.
+            if client is None or not self._client_proven("write", client, group):
+                state.release(new)
+                return
             safe = self._redacted(digest)
             ok, _bid = (
                 self._auto_store_result(
@@ -1790,6 +3064,7 @@ class CtxMemoryProvider(MemoryProvider):
                     metadata=metadata,
                     block_type=SESSION_DIGEST_TYPE,
                     entry=entry,
+                    access_context=context,
                 )
                 if safe is not None
                 else (False, "")

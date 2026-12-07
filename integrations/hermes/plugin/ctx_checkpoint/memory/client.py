@@ -15,9 +15,15 @@ Wire shapes verified live against the production instance (2026-08-03):
 - Write rejections carry a machine-readable ``"code"`` next to ``"error"``
   (``handler/errcode.go``, Gap-C6-c) → ``CtxApiError.code``
 - ``GET  /api/whoami`` — key/scope validation
-- ``POST /api/manage`` body: ``{"action": "get", "data": {"id": ...}}`` — full block
+- ``POST /api/manage`` body: ``{"action": "get", "data": {"id": ...}}`` — full block; with the multi-id
+  get (ctx C-4) ``{"action": "get", "ids": [...]}`` → ``{"success", "blocks": [block | {"id", "code",
+  "error"}]}`` in the order asked
 
 Auth: ``X-Context-Key: <key>`` (alternative ``Authorization: Bearer``).
+
+Narrowing (access groups, design 02 §3.5 C-1): a narrowed client sends ``X-Context-Read-Scopes``
+(and ``X-Context-Write-Scope``) on every call and takes a successful answer only with the echo
+``X-Context-Narrowed: <read,...>;<write>``; a client without a narrowing sends neither.
 """
 
 from __future__ import annotations
@@ -33,13 +39,17 @@ import types
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any
+
+from .narrowing import HEADER_NARROWED, Narrowing, key_digest
 
 logger = logging.getLogger(__name__)
 
 
 # Closed rejection vocabulary of the CTX write surfaces (GottZ/ctx
-# go/internal/handler/errcode.go, rejectClass table; docs/api.md "/api/blob/*").
+# go/internal/handler/errcode.go, rejectClass table; docs/api.md "/api/blob/*") and of per-request
+# scope narrowing (design 02 §3.5 C-1, C-2).
 REJECT_CODES = (
     "unauthorized",
     "invalid_body",
@@ -47,6 +57,9 @@ REJECT_CODES = (
     "invalid_sensitivity",
     "invalid_encoding",
     "scope_denied",
+    "scope_narrowing_invalid",
+    "scope_narrowing_route",
+    "scope_narrowing_required",
     "size_cap",
     "unknown_type",
     "reserved_type",
@@ -76,6 +89,20 @@ REDIRECT_CODES = (301, 302, 303, 307, 308)
 BASE_URL_REFUSED = (
     "CTX base URL refused before any connection: it carries user info, a query or a fragment, which the "
     "ctx API does not take; set it to the server address alone (https://host[:port]) and the key in CTX_KEY"
+)
+# The code of a narrowed client's error once an answer came without the right X-Context-Narrowed echo
+# (a proxy dropped the narrowing headers, or ctx does not narrow). The client is off from then on.
+NARROWING_LOST = "narrowing_lost"
+NARROWING_LOST_TEXT = (
+    "ctx narrowing lost: a successful answer did not carry the X-Context-Narrowed echo of the narrowing "
+    "this client sends; the client sends nothing more"
+)
+# The most ids one multi-id get carries (ctx C-4; base blocks are at most 16, design 02 §3.1).
+MAX_GET_IDS = 16
+# Refusals of a request's narrowing itself (design 02 §3.5 C-1, C-2): they hold for every id of a
+# ``get_blocks`` call alike, so the call raises them instead of listing them per id.
+NARROWING_REFUSALS = frozenset(
+    {"scope_denied", "scope_narrowing_invalid", "scope_narrowing_route", "scope_narrowing_required"}
 )
 
 
@@ -261,6 +288,13 @@ def _urlopen(req: urllib.request.Request, *, timeout: float) -> Any:
     return _OPENER.open(req, timeout=timeout)
 
 
+def _echo_matches(resp: Any, narrowing: Narrowing) -> bool:
+    """Does an answer carry exactly one ``X-Context-Narrowed`` header, equal to the echo of
+    *narrowing* (``<read,...>;<write>``)? The value received is never shown anywhere."""
+    values = resp.headers.get_all(HEADER_NARROWED) or []
+    return len(values) == 1 and values[0].strip() == narrowing.echo()
+
+
 def redact_secret(text: Any, secret: str | None) -> str:
     """``text`` with every exact occurrence of ``secret`` replaced by ``[REDACTED]``.
 
@@ -360,6 +394,20 @@ def store_action(resp: dict[str, Any]) -> str:
     return "stored" if resp.get("success") else "unknown"
 
 
+def _in_order(asked: Sequence[str], entries: Sequence[Any]) -> list[Mapping[str, Any]]:
+    """The entries of a multi-id get, checked to answer *asked* one by one in order: one object per
+    id whose ``id`` is the id asked or, for a block found by an id prefix, starts with it (ids
+    compared without case). Anything else raises: a list that does not line up is never returned."""
+    if len(entries) != len(asked):
+        raise CtxApiError("get: the answer does not list one entry per id asked")
+    out: list[Mapping[str, Any]] = []
+    for wanted, entry in zip(asked, entries, strict=True):
+        if not isinstance(entry, dict) or not str(entry.get("id") or "").lower().startswith(wanted.lower()):
+            raise CtxApiError("get: an entry of the answer does not answer the id asked at its place")
+        out.append(entry)
+    return out
+
+
 def store_block_id(resp: dict[str, Any]) -> str:
     if not isinstance(resp, dict):
         return ""
@@ -378,7 +426,12 @@ class CtxClient:
         api_key: str,
         timeout: float = 10.0,
         synthesis_timeout: float = 90.0,
+        narrowing: Narrowing | None = None,
+        before_send: Callable[[], None] | None = None,
     ):
+        """``before_send``: called before every HTTP request this client sends (each attempt, the retry
+        after a 429 or a write_conflict included); whatever it raises ends the call before that request
+        goes out. ``None`` (the default): no call."""
         parsed = urllib.parse.urlsplit(str(base_url or "").strip())
         if parsed.scheme not in ("http", "https") or not parsed.netloc:
             # urllib would happily open file:// or other schemes; the store is an http(s) API.
@@ -393,8 +446,38 @@ class CtxClient:
         self._key = api_key
         self._timeout = timeout
         self._synthesis_timeout = synthesis_timeout
+        # Per-request scope narrowing (access groups, design 02 §4.5): the same headers on every call,
+        # fixed for the client's life, and the server's echo checked on every successful answer. Once
+        # an answer lacks the right echo the client is off for good (``narrowing_lost``).
+        self._narrowing = narrowing
+        self._narrowing_lost = False
+        self._before_send = before_send
         # The server registry's type names (``query_types``), read once per client.
         self._type_names: frozenset[str] | None = None
+
+    @property
+    def base_url(self) -> str:
+        """The base URL requests go to (no trailing slash)."""
+        return self._base
+
+    @property
+    def key_digest(self) -> str:
+        """The key as caches may name it (:func:`narrowing.key_digest`), never the key itself."""
+        return key_digest(self._key)
+
+    @property
+    def narrowing(self) -> Narrowing | None:
+        """The narrowing this client sends, ``None`` for an unnarrowed client."""
+        return self._narrowing
+
+    @property
+    def narrowing_lost(self) -> bool:
+        """True once an answer came without the right echo: the client sends nothing more."""
+        return self._narrowing_lost
+
+    def narrowing_lost_error(self) -> CtxApiError:
+        """The error every call of a client that lost its narrowing raises, before any connection."""
+        return CtxApiError(NARROWING_LOST_TEXT, code=NARROWING_LOST)
 
     # -- low-level -----------------------------------------------------------
 
@@ -426,16 +509,29 @@ class CtxClient:
         return CtxApiError(message, status=exc.code, code=code)
 
     def _request(
-        self, method: str, path: str, payload: dict[str, Any] | None = None, timeout: float | None = None
+        self,
+        method: str,
+        path: str,
+        payload: dict[str, Any] | None = None,
+        timeout: float | None = None,
+        *,
+        unnarrowed: bool = False,
     ) -> dict[str, Any]:
+        """One call. A narrowed client sends its narrowing headers (``unnarrowed``: not, for the
+        unnarrowed ``whoami`` of a proof) and takes a successful answer only with the matching
+        ``X-Context-Narrowed`` echo; an answer outside 2xx keeps its own error (ctx echoes a handler's
+        refusal of an accepted narrowing too, the refusals of the narrowing itself not; neither is read)."""
         if self._url_refused:
             raise CtxApiError(BASE_URL_REFUSED)
+        narrowing = None if unnarrowed else self._narrowing
         url = f"{self._base}{path}"
         headers = {
             "X-Context-Key": self._key,
             "Content-Type": "application/json",
             "Accept": "application/json",
         }
+        if narrowing is not None:
+            headers.update(narrowing.headers())
         data = json.dumps(payload).encode("utf-8") if payload is not None else None
         req = urllib.request.Request(url, data=data, headers=headers, method=method)  # noqa: S310 — http(s) only, see __init__
         t = timeout if timeout is not None else self._timeout
@@ -447,8 +543,19 @@ class CtxClient:
 
         for attempt in (0, 1):  # one retry on 429 (per-key write rate limit) or 409 write_conflict
             failure: CtxApiError | None = None
+            if self._narrowing_lost:  # before every attempt: another call of this client may have lost it
+                raise self.narrowing_lost_error()
+            if self._before_send is not None:
+                self._before_send()  # before every attempt; what it raises leaves this request unsent
             try:
                 with _urlopen(req, timeout=t) as resp:
+                    if narrowing is not None and not _echo_matches(resp, narrowing):
+                        # The server or a proxy on the way answered without the narrowing: whatever
+                        # the body holds is discarded unread, and the client is off from now on.
+                        self._narrowing_lost = True
+                        raise CtxApiError(
+                            f"{NARROWING_LOST_TEXT} ({method} {path})", status=resp.status, code=NARROWING_LOST
+                        )
                     raw = resp.read().decode("utf-8", "replace")
                 try:
                     parsed = json.loads(raw)
@@ -509,8 +616,10 @@ class CtxClient:
 
     # -- API -------------------------------------------------------------
 
-    def whoami(self) -> dict[str, Any]:
-        return self._request("GET", "/api/whoami")
+    def whoami(self, timeout: float | None = None, *, unnarrowed: bool = False) -> dict[str, Any]:
+        """``unnarrowed``: the same key without the narrowing headers (the unnarrowed half of a
+        proof, ``narrowing.whoami_raw``; a key that requires narrowing answers ``whoami`` either way)."""
+        return self._request("GET", "/api/whoami", timeout=timeout, unnarrowed=unnarrowed)
 
     def query(
         self,
@@ -632,3 +741,57 @@ class CtxClient:
         if left <= 0:
             raise CtxApiError("connection error: timed out")  # what the bound ends a call with
         return self._request("POST", "/api/manage", {"action": "get", "data": {"id": block_id}}, timeout=left)
+
+    def get_blocks(self, ids: Sequence[str], timeout: float | None = None) -> list[Mapping[str, Any]]:
+        """The blocks *ids* (1 to 16), in order, with one ``get`` carrying ``ids`` (ctx with the
+        multi-id get); against a server that answers that with 400, one ``get`` per id within the
+        same bound. A block that cannot be had is an entry with ``error`` (and ``code``), never an
+        exception for the whole call; a transient failure raises, and so does an answer that does
+        not list one entry per id in the order asked — never a partial list. No ids: no request;
+        more than 16: ``ValueError`` before any request."""
+        asked = [str(block_id) for block_id in ids]
+        if not asked:
+            return []
+        if len(asked) > MAX_GET_IDS or not all(block_id.strip() for block_id in asked):
+            raise ValueError(f"get_blocks takes 1 to {MAX_GET_IDS} ids, none of them empty")
+        end = _monotonic() + (timeout if timeout is not None else self._timeout)
+        try:
+            answer = self._request("POST", "/api/manage", {"action": "get", "ids": asked}, timeout=timeout)
+        except CtxApiError as exc:
+            if exc.status != 400 or exc.code in NARROWING_REFUSALS:
+                raise
+            # ctx without the multi-id get reads no ``id`` and refuses the call with 400.
+            return _in_order(asked, [self._get_one_entry(block_id, end) for block_id in asked])
+        listed = answer.get("blocks") if isinstance(answer, dict) else None
+        if is_failure_envelope(answer) or not isinstance(listed, list):
+            code = response_code(answer)
+            if code not in REJECT_CODES:
+                code = self._redact(code)  # an answer with success: true is not redacted by _request
+            raise CtxApiError(f"get: the answer lists no blocks{f' [{code}]' if code else ''}", code=code)
+        # An entry for a block ctx cannot give is a failure of its own: its texts are redacted like a
+        # failure envelope's (the single-get fallback gets that from ``_request``); blocks stay as read.
+        return [redact_deep(entry, self._key) if "error" in entry else entry for entry in _in_order(asked, listed)]
+
+    def _get_one_entry(self, block_id: str, end: float) -> Mapping[str, Any]:
+        """One id of :meth:`get_blocks` against ctx without the multi-id get, within the call's bound:
+        the block, or an entry with ``id``, ``code`` and ``error`` for an id ctx cannot give (not
+        found, out of reach, a malformed id: 200 without the block or 400)."""
+        left = end - _monotonic()
+        if left <= 0:
+            raise CtxApiError("connection error: timed out")  # what the bound ends a call with
+        try:
+            answer = self._request("POST", "/api/manage", {"action": "get", "id": block_id}, timeout=left)
+        except CtxApiError as exc:
+            if exc.status != 400 or exc.code in NARROWING_REFUSALS:
+                raise
+            return {"id": block_id, "code": exc.code or "invalid_id", "error": str(exc)}
+        block = answer.get("block") if isinstance(answer, dict) else None
+        if not is_failure_envelope(answer) and isinstance(block, dict):
+            return block
+        if is_failure_envelope(answer) and isinstance(answer, dict):
+            return {
+                "id": block_id,
+                "code": response_code(answer) or "not_found",
+                "error": str(answer.get("error") or "block not found")[:300],
+            }
+        raise CtxApiError("get: the answer carries no block")

@@ -17,7 +17,7 @@ import re
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -504,8 +504,9 @@ def checkpoint_outcome(
 
 
 @contextmanager
-def _state_lock(directory: Path) -> Iterator[None]:
-    """Exclusive lock of the outcome file's writers (see :data:`STATE_LOCK_FILE`); never raises."""
+def _state_lock(directory: Path, lock_file: str = STATE_LOCK_FILE) -> Iterator[None]:
+    """Exclusive lock of the outcome file's writers (see :data:`STATE_LOCK_FILE`; ``lock_file``: the
+    lock of another set of files in *directory*, the access-group status files); never raises."""
     if fcntl is None:
         held = _PROCESS_STATE_LOCK.acquire(timeout=STATE_LOCK_WAIT_S)
         try:
@@ -517,7 +518,7 @@ def _state_lock(directory: Path) -> Iterator[None]:
     fd = -1
     try:
         directory.mkdir(parents=True, exist_ok=True)
-        fd = os.open(str(directory / STATE_LOCK_FILE), os.O_RDWR | os.O_CREAT, 0o600)
+        fd = os.open(str(directory / lock_file), os.O_RDWR | os.O_CREAT, 0o600)
         deadline = time.monotonic() + STATE_LOCK_WAIT_S
         while True:
             try:
@@ -538,13 +539,20 @@ def _state_lock(directory: Path) -> Iterator[None]:
 
 
 def record_checkpoint(
-    hermes_home: str, outcome: dict[str, Any], *, root: str = "", head_id: str = "", binding: str = ""
+    hermes_home: str,
+    outcome: dict[str, Any],
+    *,
+    root: str = "",
+    head_id: str = "",
+    binding: str = "",
+    published_at: float | None = None,
 ) -> None:
     """Replace the outcome file atomically (mode 0600): ``last_checkpoint`` is this outcome,
     ``last_failure`` the latest outcome with an error (kept when this one succeeded, so a session
     that keeps failing stays visible next to others that succeed), ``heads`` the checkpoint head
     of each root session (``head_id`` of this attempt's chain under ``root``, when it wrote one,
-    with the ``binding`` it was written through).
+    with the ``binding`` it was written through and when ctx confirmed it, ``published_at``: a head
+    published before the one held for the same root and binding is not taken).
     Reading the previous state and the replacement run under :func:`_state_lock`. Never raises:
     the checkpoint path must not depend on a writable state directory."""
     if not hermes_home:
@@ -552,22 +560,41 @@ def record_checkpoint(
     path = status_path(hermes_home)
     try:
         with _state_lock(path.parent):
-            _replace_state(hermes_home, path, outcome, root=root, head_id=head_id, binding=binding)
+            _replace_state(
+                hermes_home, path, outcome, root=root, head_id=head_id, binding=binding, published_at=published_at
+            )
     except Exception:
         logger.debug("ctx_checkpoint: outcome file not written: %s", path, exc_info=True)
 
 
-def _known_heads(state: dict[str, Any], root: str, head_id: str, binding: str) -> dict[str, Any]:
-    """``heads`` of the previous state with ``root`` → ``head_id`` (and ``binding``) set when given,
-    the :data:`KNOWN_HEADS_MAX` roots checkpointed last."""
+def _published_before(held: Any, binding: str, published_at: float | None) -> bool:
+    """Whether a head of ``binding`` published at ``published_at`` is older than the ``held`` record of
+    its root: same binding, both times known, and this one earlier."""
+    return (
+        isinstance(held, dict)
+        and str(held.get("binding") or "") == binding
+        and published_at is not None
+        and isinstance(held.get("published_at"), (int, float))
+        and published_at < held["published_at"]
+    )
+
+
+def _known_heads(
+    state: dict[str, Any], root: str, head_id: str, binding: str, published_at: float | None = None
+) -> dict[str, Any]:
+    """``heads`` of the previous state with ``root`` → ``head_id`` (and ``binding``, ``published_at``)
+    set when given, unless the record of ``root`` holds a later head of the same binding; the
+    :data:`KNOWN_HEADS_MAX` roots checkpointed last."""
     raw = state.get("heads")
     heads = {
         key: value
         for key, value in (raw.items() if isinstance(raw, dict) else ())
         if isinstance(value, dict) and isinstance(value.get("at"), (int, float))
     }
-    if root and head_id:
+    if root and head_id and not _published_before(heads.get(root), binding, published_at):
         heads[root] = {"head_id": head_id, "binding": binding, "at": time.time()}
+        if published_at is not None:
+            heads[root]["published_at"] = published_at
     if len(heads) > KNOWN_HEADS_MAX:
         keep = set(sorted(heads, key=lambda key: heads[key]["at"], reverse=True)[:KNOWN_HEADS_MAX])
         heads = {key: value for key, value in heads.items() if key in keep}
@@ -588,14 +615,21 @@ def known_head(hermes_home: str, root: str, *, binding: str = "") -> str:
 
 
 def _replace_state(
-    hermes_home: str, path: Path, outcome: dict[str, Any], *, root: str = "", head_id: str = "", binding: str = ""
+    hermes_home: str,
+    path: Path,
+    outcome: dict[str, Any],
+    *,
+    root: str = "",
+    head_id: str = "",
+    binding: str = "",
+    published_at: float | None = None,
 ) -> None:
     previous = read_state(hermes_home)
     state: dict[str, Any] = {"last_checkpoint": outcome}
     failure = outcome if outcome.get("error") else previous.get("last_failure")
     if isinstance(failure, dict):
         state["last_failure"] = failure
-    heads = _known_heads(previous, root, head_id, binding)
+    heads = _known_heads(previous, root, head_id, binding, published_at)
     if heads:
         state["heads"] = heads
     state["updated"] = time.time()
@@ -749,3 +783,405 @@ def mcp_report(hermes_home: str) -> dict[str, Any]:
         secrets=profile_ctx_keys(name),
         servers=servers if isinstance(servers, dict) else {},
     )
+
+
+# -- access groups ------------------------------------------------------------------------------
+# One small file per binding under <home>/ctx_state/access/<platform>-<scope_id>-<profile>.json,
+# written atomically (mode 0600) and only when what it shows changes: ``bound`` or ``off: <reason>``,
+# the rules a proof broke with the value each expected, the key's digest (16 hex), tenant slug, read,
+# write, the time of the last change. Display only (``hermes memory status``, ``hermes ctx_checkpoint
+# access status``): never read to bind, never a key value (only the fields below are kept, texts pass
+# the error redaction). The folder is below ``ctx_state``, so the state pruning (``digest.
+# prune_state_dir``, top-level ``*.json`` only) never removes a binding's file. The binding (P-C)
+# writes through ``record_access``.
+
+ACCESS_DIR = "access"
+# Messaging sessions that served no access group, per platform and the connection they got (formerly
+# DP-23): ``{platform: {"profile" | "off": <first seen>}}``. Not a ``*.json`` name, for the pruning.
+ACCESS_SESSIONS_FILE = "access-sessions.state"
+ACCESS_LOCK_FILE = "access.lock"
+# A status file is a few hundred bytes; a far larger one is not ours and is skipped.
+ACCESS_FILE_MAX_BYTES = 64 * 1024
+# Bounds of what a record keeps: scopes per list (a group reads at most 8), rules, platforms recorded.
+ACCESS_LIST_MAX = 16
+ACCESS_SESSION_PLATFORMS_MAX = 64
+# Groups whose base blocks one binding's record names (a server has at most 32 groups).
+ACCESS_BASE_GROUPS_MAX = 32
+# ``hermes memory status`` names this many bindings that are off one by one, then counts the rest.
+ACCESS_STATUS_LINES = 5
+_SAFE_NAME_PART = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.]{0,63}$")
+_KEY_DIGEST_RE = re.compile(r"^[0-9a-f]{16}$")
+_SCOPE_TEXT_RE = re.compile(r"^[A-Za-z0-9_:.-]{1,64}$")
+_RULE_NAME_RE = re.compile(r"^[A-Za-z0-9_ -]{1,32}$")
+# The reasons of the decision table (``access.decide``) for a group that gets no ctx by its own fields
+# (no fields, ``enabled: false``, no key with ``governed_unbound: off``): a choice, not a fault.
+_UNSET_STATE_RE = re.compile(
+    r"^off: row \d+: (?:restricted group without fields|enabled is false"
+    r"|group without (?:fields|a key); governed_unbound off)$"
+)
+# Sessions that are no messaging with other people: local and interactive, cron, the API server,
+# webhooks, forks (their parent session was recorded).
+_NOT_MESSAGING = frozenset({"cli", "tui", "desktop", "local", "codex", "acp", "gui", "cron", "api_server", "webhook"})
+
+
+def _now_text() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _name_part(text: str) -> str:
+    """A part of a status file name: as it is when it is plain letters, digits, ``_`` and ``.``
+    (never ``.``/``..``), else ``h`` and 16 hex of its SHA-256 (no path can come of it)."""
+    import hashlib
+
+    if _SAFE_NAME_PART.match(text) and text.strip(".") == text:
+        return text
+    return "h" + hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()[:16]
+
+
+def access_file(hermes_home: str, platform: str, scope_id: str, profile: str) -> Path:
+    """The status file of one binding (see above)."""
+    name = "-".join(_name_part(str(part)) for part in (platform, scope_id, profile))
+    return Path(hermes_home) / FACT_STATE_DIR / ACCESS_DIR / f"{name}.json"
+
+
+def _display_text(value: Any) -> str:
+    return redact_error(value) if isinstance(value, str) else ""
+
+
+def _scope_list(value: Any) -> list[str]:
+    if not isinstance(value, (list, tuple)):
+        return []
+    return [str(item) for item in value[:ACCESS_LIST_MAX] if isinstance(item, str) and _SCOPE_TEXT_RE.match(item)]
+
+
+def _access_fields(result: Mapping[str, Any]) -> dict[str, Any]:
+    """What a binding's record keeps of *result*: the display fields, each in its form, nothing else."""
+    out: dict[str, Any] = {}
+    if "state" in result:
+        out["state"] = _display_text(result.get("state"))
+    if "rules" in result:
+        rules = result.get("rules")
+        out["rules"] = {
+            str(rule): _display_text(text)
+            for rule, text in list(rules.items() if isinstance(rules, Mapping) else ())[:ACCESS_LIST_MAX]
+            if isinstance(rule, str) and _RULE_NAME_RE.match(rule)
+        }
+    if "key_digest" in result:
+        digest = result.get("key_digest")
+        out["key_digest"] = digest if isinstance(digest, str) and _KEY_DIGEST_RE.match(digest) else ""
+    if "tenant_slug" in result:
+        tenant = result.get("tenant_slug")
+        out["tenant_slug"] = tenant if isinstance(tenant, str) and _SCOPE_TEXT_RE.match(tenant) else ""
+    if "read" in result:
+        out["read"] = _scope_list(result.get("read"))
+    if "write" in result:
+        write = result.get("write")
+        out["write"] = write if isinstance(write, str) and _SCOPE_TEXT_RE.match(write) else ""
+    return out
+
+
+def _read_json_file(path: Path) -> dict[str, Any] | None:
+    """A small JSON object file; ``None`` when missing, too large, unreadable or not an object."""
+    try:
+        with path.open("rb") as handle:
+            raw = handle.read(ACCESS_FILE_MAX_BYTES + 1)
+    except OSError:
+        return None
+    if len(raw) > ACCESS_FILE_MAX_BYTES:
+        return None
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _write_json_file(path: Path, data: Mapping[str, Any]) -> None:
+    """Replace *path* atomically with *data* (mode 0600); raises on failure, leaving no temp file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".access-", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(data, handle, ensure_ascii=False, sort_keys=True)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _update_access(
+    hermes_home: str, platform: str, scope_id: str, profile: str, change: Callable[[dict[str, Any]], dict[str, Any]]
+) -> None:
+    """Read a binding's record, apply *change*, write it back only when it changed (stamped ``since``),
+    under the lock of the access folder. A record *change* leaves as it is takes no lock (every agent
+    build of a governed session records its binding; most of them change nothing)."""
+    path = access_file(hermes_home, platform, scope_id, profile)
+
+    def changed() -> dict[str, Any] | None:
+        current = {key: value for key, value in (_read_json_file(path) or {}).items() if key != "since"}
+        record = change(dict(current))
+        record.update(platform=str(platform), scope_id=str(scope_id), profile=str(profile))
+        return None if record == current else record
+
+    if changed() is None:
+        return
+    with _state_lock(path.parent, ACCESS_LOCK_FILE):
+        record = changed()
+        if record is None:
+            return
+        if set(record) <= {"platform", "scope_id", "profile"}:  # nothing left to show
+            path.unlink(missing_ok=True)
+            return
+        record["since"] = _now_text()
+        _write_json_file(path, record)
+
+
+def record_access(hermes_home: str, platform: str, scope_id: str, profile: str, result: Mapping[str, Any]) -> None:
+    """Record the state of one binding (see above): of *result* only ``state`` (``"bound"`` or
+    ``"off: <reason>"``), ``rules`` (rule → the expected value), ``key_digest`` (16 hex),
+    ``tenant_slug``, ``read`` and ``write`` are kept; the file is written only when they change. Never
+    raises: a status must not cost a binding."""
+    if not hermes_home or not isinstance(result, Mapping):
+        return
+    fields = _access_fields(result)
+    try:
+        _update_access(hermes_home, platform, scope_id, profile, lambda record: {**record, **fields})
+    except Exception:
+        logger.debug("ctx_checkpoint: access-group status not recorded", exc_info=True)
+
+
+def record_base_blocks(
+    hermes_home: str, platform: str, scope_id: str, profile: str, group: str, outcome: Mapping[str, Any]
+) -> None:
+    """Record what the base-block hook did for *group* of a binding, beside the binding's own state
+    (``record_access`` keeps it): ``state`` (``delivered``: the text is built and cached — a call that
+    ran out of time meanwhile gets it on its next turn; ``not delivered: <reason>``; ``unavailable:
+    <reason>``, asked again later), ``loaded`` (blocks fetched for the text), ``cut`` (the text reached
+    ``base_max_chars``) and ``skipped`` (block id → why it is not in the text); *outcome* ``None`` removes
+    the group's entry (it has no base blocks any more). ``delivered`` says the text went to the core,
+    which drops a contribution that would take the group's prompt past 8 000 characters. Never a block's
+    content or title, never a key. Written only when it changes (stamped ``at``); at most
+    :data:`ACCESS_BASE_GROUPS_MAX` groups per binding. Never raises."""
+    if not hermes_home or not isinstance(group, str) or not group:
+        return
+    name = group[:64]
+    entry: dict[str, Any] | None = None
+    if isinstance(outcome, Mapping):
+        entry = {"state": _display_text(outcome.get("state"))}
+        if isinstance(outcome.get("loaded"), int) and not isinstance(outcome.get("loaded"), bool):
+            entry["loaded"] = outcome["loaded"]
+        if outcome.get("cut") is True:
+            entry["cut"] = True
+        skipped = outcome.get("skipped")
+        if isinstance(skipped, Mapping) and skipped:
+            entry["skipped"] = {
+                str(block): _display_text(reason)
+                for block, reason in list(skipped.items())[:ACCESS_LIST_MAX]
+                if _SCOPE_TEXT_RE.match(str(block))
+            }
+
+    def change(record: dict[str, Any]) -> dict[str, Any]:
+        groups = record.get("base_blocks")
+        groups = dict(groups) if isinstance(groups, Mapping) else {}
+        previous = groups.get(name)
+        if entry is None:  # the group has no base blocks (any more): no entry
+            if name not in groups:
+                return record
+            groups.pop(name)
+            out = {key: value for key, value in record.items() if key != "base_blocks"}
+            return {**out, "base_blocks": groups} if groups else out
+        if isinstance(previous, Mapping):
+            kept = {k: v for k, v in previous.items() if k != "at"}
+            # The same state without the counts (a cache hit) keeps the counts the fetch recorded.
+            if kept == entry or ("loaded" not in entry and kept.get("state") == entry["state"]):
+                return record
+        if name not in groups and len(groups) >= ACCESS_BASE_GROUPS_MAX:
+            return record
+        groups[name] = {**entry, "at": _now_text()}
+        return {**record, "base_blocks": groups}
+
+    try:
+        _update_access(hermes_home, platform, scope_id, profile, change)
+    except Exception:
+        logger.debug("ctx_checkpoint: base-block status not recorded", exc_info=True)
+
+
+def read_access(hermes_home: str) -> list[Mapping[str, Any]]:
+    """Every recorded binding of the home, sorted by platform, server and profile, each with ``file``
+    (its path below the home). A file that is unreadable, too large or not a record is skipped
+    (:func:`unreadable_access` names those)."""
+    return _scan_access(hermes_home)[0]
+
+
+def unreadable_access(hermes_home: str) -> list[str]:
+    """The status files of the home that :func:`read_access` skips (unreadable, too large, no record)."""
+    return _scan_access(hermes_home)[1]
+
+
+def _scan_access(hermes_home: str) -> tuple[list[dict[str, Any]], list[str]]:
+    folder = Path(hermes_home) / FACT_STATE_DIR / ACCESS_DIR
+    try:
+        paths = sorted(path for path in folder.iterdir() if path.suffix == ".json" and path.is_file())
+    except OSError:
+        return [], []
+    rows: list[dict[str, Any]] = []
+    unreadable: list[str] = []
+    for path in paths:
+        record = _read_json_file(path)
+        if (
+            record is None
+            or not all(isinstance(record.get(key), str) for key in ("platform", "scope_id", "profile"))
+            or not isinstance(record.get("state", ""), str)
+        ):
+            unreadable.append(f"{FACT_STATE_DIR}/{ACCESS_DIR}/{path.name}")
+            continue
+        record.setdefault("state", "")  # only base blocks recorded so far
+        record["file"] = f"{FACT_STATE_DIR}/{ACCESS_DIR}/{path.name}"
+        rows.append(record)
+    rows.sort(key=lambda row: (row["platform"], row["scope_id"], row["profile"]))
+    return rows, unreadable
+
+
+def access_class(row: Mapping[str, Any]) -> str:
+    """``bound``; ``unset`` (off because the group has no ctx by its own fields: a choice); ``off``
+    (every other reason: a broken rule, a refused or pending proof, a broken field, the trip wire); or
+    ``unknown`` (no binding state recorded, only the base blocks of the hook)."""
+    state = str(row.get("state") or "")
+    if state == "bound":
+        return "bound"
+    if not state:
+        return "unknown"
+    return "unset" if _UNSET_STATE_RE.match(state) else "off"
+
+
+def base_block_groups(row: Mapping[str, Any]) -> dict[str, Mapping[str, Any]]:
+    """The base-block entries of a binding's record by group (``record_base_blocks``)."""
+    groups = row.get("base_blocks")
+    if not isinstance(groups, Mapping):
+        return {}
+    return {str(group): entry for group, entry in groups.items() if isinstance(entry, Mapping)}
+
+
+def base_block_line(group: str, entry: Mapping[str, Any]) -> str:
+    """One group's base blocks as ``access status`` names them."""
+    state = str(entry.get("state") or "?")
+    if state == "delivered" and isinstance(entry.get("loaded"), int):
+        state += f", {entry['loaded']} loaded"
+    if entry.get("cut"):
+        state += ", cut to base_max_chars"
+    skipped = entry.get("skipped")
+    if isinstance(skipped, Mapping) and skipped:
+        state += "; skipped: " + ", ".join(f"{block} ({why})" for block, why in sorted(skipped.items()))
+    return f"base blocks of {group}: {state} (since {entry.get('at') or '?'})"
+
+
+def access_line(row: Mapping[str, Any]) -> str:
+    """One binding as a status line names it: server, profile and state."""
+    return f"{row.get('platform')}:{row.get('scope_id')} (profile {row.get('profile')}): {row.get('state')}"
+
+
+def access_status(status: dict[str, Any], hermes_home: str, *, own_expected: bool = True) -> dict[str, Any]:
+    """``hermes memory status`` with the profile's access-group bindings. Without a recorded binding
+    *status* comes back as it is. With one: ``access_groups`` counts them; every binding that is off
+    (not by its own fields) is named (``access_off``, ``access_off_2`` …) and makes the report not ok,
+    its summary led by the count — a profile is not "connected" while one of its groups is cut off.
+    *own_expected*: the profile needs a connection of its own (False: ``ungoverned`` is ``off`` or
+    ``local`` and no standard key is configured, so with every group bound the report is ok). Never
+    raises."""
+    try:
+        rows, unreadable = _scan_access(hermes_home)
+    except Exception:
+        return status
+    if not rows and not unreadable:
+        return status
+    classes = [access_class(row) for row in rows]
+    bound, unset = classes.count("bound"), classes.count("unset")
+    off = [row for row, kind in zip(rows, classes, strict=True) if kind == "off"]
+    out = dict(status)
+    if unreadable:  # a binding that cannot be read may be one that is off
+        out["ok"] = False
+        out["summary"] = (
+            f"✗ {len(unreadable)} access-group status files unreadable · own connection: {status.get('summary') or ''}"
+        )
+        out["access_unreadable"] = f"✗ status files that cannot be read: {', '.join(unreadable[:ACCESS_STATUS_LINES])}"
+    missing = [
+        f"{row['platform']}:{row['scope_id']} {group}"
+        for row in rows
+        for group, entry in sorted(base_block_groups(row).items())
+        if entry.get("state") != "delivered"
+    ]
+    if missing:
+        shown = ", ".join(missing[:ACCESS_STATUS_LINES]) + (
+            f" and {len(missing) - ACCESS_STATUS_LINES} more" if len(missing) > ACCESS_STATUS_LINES else ""
+        )
+        out["access_base_blocks"] = (
+            f"✗ base blocks not delivered: {shown} — `hermes ctx_checkpoint access status` says why"
+        )
+    rows = [row for row, kind in zip(rows, classes, strict=True) if kind != "unknown"]
+    if not rows:
+        return out
+    counts = f"{bound} bound, {len(off)} off" + (f", {unset} without ctx by their fields" if unset else "")
+    out["access_groups"] = f"{counts} — `hermes ctx_checkpoint access status` shows each"
+    for index, row in enumerate(off[:ACCESS_STATUS_LINES]):
+        out["access_off" if index == 0 else f"access_off_{index + 1}"] = access_line(row)
+    if len(off) > ACCESS_STATUS_LINES:
+        out["access_off_more"] = f"{len(off) - ACCESS_STATUS_LINES} more off"
+    previous = str(status.get("summary") or "")
+    if off:
+        out["ok"] = False
+        out["summary"] = (
+            f"✗ {len(off)} of {len(rows)} access-group bindings off · the profile's own connection: {previous}"
+        )
+    elif bound and not own_expected and not unreadable:
+        out["ok"] = True
+        out["summary"] = (
+            f"✓ access groups: {bound} bound · no connection of the profile's own (ungoverned: off or local)"
+        )
+    return out
+
+
+def record_session_without_access(hermes_home: str, platform: str, agent_context: str, connection: str) -> None:
+    """A messaging session that served no access group (a server not governed, a direct message,
+    ``/background``): *connection* is what it got, ``profile`` (the profile's own) or ``off``. Kept once
+    per platform and connection with the time first seen (``access status`` names it; ``access check``
+    warns of it in a profile that serves restricted groups). Local sessions, cron, the API server,
+    webhooks and forks are not recorded. Never raises."""
+    name = str(platform or "").strip().lower()
+    if (
+        not hermes_home
+        or connection not in ("profile", "off")
+        or str(agent_context or "primary") != "primary"
+        or not name
+        or name in _NOT_MESSAGING
+        or name == "subagent"
+        or not _SAFE_NAME_PART.match(name)
+    ):
+        return
+    path = Path(hermes_home) / FACT_STATE_DIR / ACCESS_SESSIONS_FILE
+    try:
+        if connection in (read_sessions_without_access(hermes_home).get(name) or {}):
+            return  # already known: no lock, no write
+        with _state_lock(path.parent, ACCESS_LOCK_FILE):
+            seen = read_sessions_without_access(hermes_home)
+            if connection in (seen.get(name) or {}):
+                return
+            if name not in seen and len(seen) >= ACCESS_SESSION_PLATFORMS_MAX:
+                return
+            seen.setdefault(name, {})[connection] = _now_text()
+            _write_json_file(path, seen)
+    except Exception:
+        logger.debug("ctx_checkpoint: session without an access group not recorded", exc_info=True)
+
+
+def read_sessions_without_access(hermes_home: str) -> dict[str, dict[str, str]]:
+    """``{platform: {connection: first seen}}`` of :func:`record_session_without_access`."""
+    data = _read_json_file(Path(hermes_home) / FACT_STATE_DIR / ACCESS_SESSIONS_FILE) or {}
+    return {
+        str(platform): {str(kind): str(since) for kind, since in kinds.items() if kind in ("profile", "off")}
+        for platform, kinds in data.items()
+        if isinstance(kinds, dict)
+    }

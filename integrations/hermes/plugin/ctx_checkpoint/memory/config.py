@@ -18,9 +18,10 @@ import re
 import tempfile
 import threading
 import time
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 logger = logging.getLogger(__name__)
 
@@ -125,6 +126,13 @@ SALIENT_MAX_FACTS = 5
 # cumulative ``fact_hashes`` list in chain head/manifest metadata lives in checkpoint.py.
 FACT_STATE_DIR = "ctx_state"
 FACT_LEDGER_MAX = 500  # keys per root (FIFO)
+# The access-group markers (``access.MARKERS_FILE``): they only rise, and only ``access reset-marker``
+# lowers them (design 02 §3.6). Files of ``ctx_state/`` that belong to no session: the state pruning
+# keeps them and no session's ledger takes their name (compared case-insensitively, as a
+# case-insensitive file system would).
+MARKERS_FILE_NAME = "access-mode.json"
+KEPT_STATE_FILES = frozenset({MARKERS_FILE_NAME})
+
 
 # P5: session digests per segment. Plan thresholds: ≥ 4 exchanges since the last digest,
 # rolling digest after 40 exchanges or 6 h; idle digest after 6 h without a turn.
@@ -342,6 +350,30 @@ def resolve_base_url(config_value: str = "") -> str:
     return raw.rstrip("/")
 
 
+def profile_base_url(hermes_home: str, section: Any = None, servers: Any = None) -> str:
+    """The profile's ctx server, for an access group that names no ``base_url`` (design 02 §3.1): the
+    one resolution the group binding and the base-block hook share. The URL the profile's own REST
+    connection takes (``resolve_base_url``: ``CTX_BASE_URL``, then ``ctx_base_url`` of ``ctx.json``
+    under the ``memory.ctx_checkpoint`` overlay of :func:`overlay_from_umbrella`, where the section's
+    ``ctx_base_url`` and, as soon as it is set, ``rest_base_url`` cover it), then the origin of the MCP
+    server entry
+    ``servers[section.mcp_server or "ctx"]``. *section*: ``memory.ctx_checkpoint`` as the caller read
+    it (``None``: the engine without the umbrella, which reads no config.yaml); *servers*: the
+    profile's ``mcp_servers``. ``""`` when none names one. Raises what ``env_secret`` raises."""
+    section = section if isinstance(section, Mapping) else {}
+    configured = load_ctx_config(hermes_home, overlay=overlay_from_umbrella(dict(section))).get("ctx_base_url")
+    url = resolve_base_url(str(configured or ""))
+    if url:
+        return url
+    entry = servers.get(str(section.get("mcp_server") or "ctx")) if isinstance(servers, Mapping) else None
+    raw = entry.get("url") if isinstance(entry, Mapping) else None
+    try:
+        parts = urlsplit(str(raw or ""))
+    except ValueError:
+        return ""
+    return f"{parts.scheme}://{parts.netloc}" if parts.scheme in ("http", "https") and parts.netloc else ""
+
+
 def _as_type_list(value: Any, default: list[str]) -> list[str]:
     """Block-type name list: list or comma string; ``[]`` is valid (= exclude nothing)."""
     if isinstance(value, str):
@@ -379,8 +411,9 @@ def _as_bool(value: Any, default: bool) -> bool:
 # CTX upsert without ``tags`` resets the block's tags to [].
 
 ORIGIN_SOURCE = "hermes"
-# Agent-supplied tags with these prefixes are dropped — provenance must not be spoofable.
-_RESERVED_TAG_PREFIXES = ("source:", "profile:", "hook:")
+# Agent-supplied tags with these prefixes are dropped — provenance must not be spoofable. ``server:`` and
+# ``group:`` name the access group a write came from (design 02 §4.2 step 6); only the plugin sets them.
+_RESERVED_TAG_PREFIXES = ("source:", "profile:", "hook:", "server:", "group:")
 _MAX_TAG_LEN = 64
 _MAX_AGENT_TAGS = 16
 
@@ -808,27 +841,44 @@ def extract_salient_facts(
 # ---------------------------------------------------------------------------
 
 
+def kept_state_file(name: str) -> bool:
+    """Whether *name* (a file name under ``ctx_state/``) is one of :data:`KEPT_STATE_FILES`."""
+    folded = str(name).casefold()
+    return any(folded == kept.casefold() for kept in KEPT_STATE_FILES)
+
+
 def _safe_root(root: str) -> str:
     raw = str(root or "unknown")
     safe = re.sub(r"[^A-Za-z0-9_.-]", "_", raw)[:80]
-    if safe != raw:
+    if safe != raw or kept_state_file(f"{safe}.json"):  # a ledger never takes the markers' name
         safe += "-" + hashlib.sha256(raw.encode("utf-8")).hexdigest()[:8]
     return safe
+
+
+def state_file_name(root: str, binding: str = "", suffix: str = ".json") -> str:
+    """The ``ctx_state/`` file of a session root's state (its fact ledger, ``suffix`` ``.digest.json``: its
+    digest state): ``<root><suffix>`` for the profile's connection, as before 0.20.0, and
+    ``<root>@<binding><suffix>`` for a group binding (``binding``: the hex digest of its identity). ``@`` is
+    none of the characters :func:`_safe_root` keeps, so no other root's file and no other binding's takes
+    the name, nor the markers'."""
+    stem = _safe_root(root)
+    return f"{stem}@{binding}{suffix}" if binding else f"{stem}{suffix}"
 
 
 class FactLedger:
     """Fact dedupe keys of one session chain (root), profile-local in
     ``$HERMES_HOME/ctx_state/<root>.json``. Atomic writes; never raises (a broken
-    ledger only means weaker dedupe).
+    ledger only means weaker dedupe). ``binding``: a group binding's ledger is its own
+    (:func:`state_file_name`); another binding of the same root never reads or extends it.
 
     ``pending``: keys of facts whose store failed after the chain head already named them
     (``fact_hashes`` is written with the head, before the facts are stored). A later compaction
     of this root does not count them as stored by the head, so the fact is stored then (#302).
     """
 
-    def __init__(self, hermes_home: str, root: str, max_keys: int = FACT_LEDGER_MAX):
+    def __init__(self, hermes_home: str, root: str, max_keys: int = FACT_LEDGER_MAX, *, binding: str = ""):
         self.root = str(root or "unknown")
-        self.path = Path(hermes_home) / FACT_STATE_DIR / f"{_safe_root(self.root)}.json"
+        self.path = Path(hermes_home) / FACT_STATE_DIR / state_file_name(self.root, binding)
         self.max_keys = max_keys
         self._lock = threading.Lock()
         self._keys: list[str] = []

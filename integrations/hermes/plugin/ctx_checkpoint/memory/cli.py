@@ -1,4 +1,4 @@
-"""CLI commands of the ctx_checkpoint plugin: ``hermes ctx_checkpoint <status|sync|query|store|search|get>``.
+"""CLI commands of the ctx_checkpoint plugin: ``hermes ctx_checkpoint <status|sync|query|store|search|get|access>``.
 
 Discovered by the host at argparse setup time (``register_cli``), before the provider is
 loaded. The host registers the plugin's parent package first, so the relative imports
@@ -10,6 +10,9 @@ All commands go through the same ``CtxClient`` and helpers as the provider, so C
 carry the provenance tags (``hook:cli``) and the configured sensitivity, and reads honour
 ``prefetch_types_exclude``. Error texts are printed redacted with the keys the provider binds
 (``CTX_KEY`` on REST and ``status.profile_ctx_keys``) and the checkpoint rules (#308).
+
+``access`` holds the operator tools of access groups (``memory/access_cli.py``): ``status``, ``check``,
+``provision``, ``reset-marker``.
 """
 
 from __future__ import annotations
@@ -20,6 +23,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from . import access_cli
 from .client import CtxApiError, CtxClient, store_action, store_block_id
 from .config import (
     CATEGORY_MEMORY,
@@ -47,7 +51,7 @@ from .status import REST_API_KEY_ENV, display_url, mcp_report, profile_ctx_keys,
 _ENTRY_SEPARATOR = "§"
 _HOOK = "cli"
 PROVIDER_NAME = "ctx_checkpoint"
-_SUBCOMMANDS = "status|sync|query|store|search|get"
+_SUBCOMMANDS = "status|sync|query|store|search|get|access"
 _MCP_HINT = (
     "✗ this command needs the REST transport (memory.ctx_checkpoint.transport: rest with CTX_KEY in .env). "
     "Over the default MCP transport the store is reached inside a session through the ctx MCP tools, "
@@ -317,7 +321,13 @@ def cmd_get(args, home: Path, config: dict[str, Any]) -> int:
     return 0
 
 
+def cmd_access(args, home: Path, config: dict[str, Any]) -> int:
+    """``access …``: the operator tools of access groups, on this profile's home."""
+    return access_cli.run_parsed(args, hermes_home=str(home))
+
+
 _COMMANDS = {
+    "access": cmd_access,
     "status": cmd_status,
     "sync": cmd_sync,
     "query": cmd_query,
@@ -386,3 +396,7 @@ def register_cli(subparser) -> None:
     p_get = subs.add_parser("get", help="Fetch a full block by id")
     p_get.add_argument("block_id", help="CTX block id (UUID)")
     p_get.set_defaults(func=ctx_command)
+
+    p_access = subs.add_parser("access", help="Access groups: status, check, provision, reset-marker")
+    access_cli.add_arguments(p_access)
+    p_access.set_defaults(func=ctx_command)

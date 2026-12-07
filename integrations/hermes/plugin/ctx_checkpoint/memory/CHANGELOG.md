@@ -6,6 +6,140 @@ from ctx_checkpoint 0.6.0 on the engine is versioned with the plugin (`../VERSIO
 `../plugin.yaml`) and this file records engine-level changes only. Internal phase names
 (P1–P6) refer to the ctx-plugin-v2 work packages.
 
+## [ctx_checkpoint 0.20.0] — 2026-12-06
+
+Access groups: on a Hermes with access groups (NousResearch/hermes-agent#164604), every group of a
+governed server binds to its own ctx key and scopes ([README, Access groups](../README.md#access-groups)).
+Group bindings need a **ctx server with per-request scope narrowing (5.95.0 or later)**; against an
+older server a group binding is off and the profile's own connection works as before.
+
+- **Fields and hook** (`access.py`, `base_blocks.py`). `register()` asks Hermes' public
+  `PluginContext` for `register_access_fields`; with it, the plugin registers twelve fields under the
+  namespace `ctx_checkpoint` (`key`, `base_url`, `tenant`, `read`, `write`, `store`, `recall`,
+  `capture`, `base_blocks`, `base_max_chars`, `base_rev`, `enabled`; no defaults, forms checked by the
+  plugin before any secret is read) and the hook `access_group_fields`. Without it, nothing is
+  registered.
+- **The decision** (`access.decide`, pure): a session of a governed group binds to its fields; a
+  restricted group without fields, without `key` or with a broken field gets no ctx; an unrestricted
+  one without them gets `governed_unbound` (default `off`; `profile` only in a profile that serves no
+  restricted group). Sessions without an access group get `ungoverned` (`auto` default: the profile's
+  connection until the profile serves a governed session, then `local`; `local`: local sessions and
+  their forks only; `off`; `profile`). Once a profile served a governed session, messaging sessions
+  without their group get no ctx; once it served a restricted group, no session without its group
+  gets ctx, on any Hermes. The markers (`ctx_state/access-mode.json`) only rise; `access
+  reset-marker` lowers them. `restricted_allow` decides whether restricted groups may switch on
+  `recall` and `capture` (both off by default).
+- **The binding** (`provider.py`): `initialize` drops the previous binding first, then decides, then
+  binds the group over REST with up to three clients (read, write, store), each narrowed per request;
+  the read client's binding is proven before use (`narrowing.py`, rules E1 to E7: tenant, member role,
+  required narrowing, exact read and write sets, label `hermes:<platform>:<server>:<profile>`, the
+  narrowing echoed, no foreign key with file tools in the profile). A lost echo, a group change within
+  a turn or a failed proof turns the agent off. Blocks a group writes carry `server:`/`group:` tags
+  and the chain `ctx_plugin.access`. A governed session is served only once its markers are on disk,
+  each an explicit `true` in the file (a full disk, a busy lock or an unreadable `ctx_state` leaves it
+  off until a later `initialize`); the base-block hook checks its group's markers the same way, and
+  reads them back on every call, before it gives a text. Every call
+  works on one snapshot of the binding: a client of a group binding that was replaced or turned off since
+  sends nothing (client code `binding_stale`; a profile connection without a group still sends its own
+  writes through its own client), a proof that completes after that counts for nothing,
+  and a turn-off is never overwritten by a proof's publication. A `whoami` that got no answer within one caller's
+  short budget is no proof for a caller with more time (what ctx answered still holds for every
+  caller of the key). A checkpoint and a session end take their snapshot when they are handed the
+  transcript, before they read Hermes' config: a binding replaced while they wait writes nothing (a
+  required checkpoint fails naming the changed binding). A lost echo of any client ends the requests of
+  every client of the binding at once, a retry after a 429 included. A group that reads nothing and whose
+  write client ctx refuses binds on its store client, with capture off. A call of a replaced binding
+  neither replaces nor cancels the idle digest of the next one. A checkpoint selects an OAuth MCP entry
+  by the profile home it ran in, records the session kind, category and head of its own call, and a head
+  published earlier never replaces a later one of the same root and binding. A marker file that cannot
+  be read is never rewritten from that read; `access reset-marker` refuses it. The fact ledger and the digest
+  state of a session root belong to the binding that wrote them (`ctx_state/<root>@<binding>.json`,
+  `.digest.json`; the profile connection keeps `<root>.json`): a group never reads or sends the fact keys
+  or digest counters another binding of the same root kept locally, and a group's digest title names its
+  binding. Bindings that write to the same scope (a rotated key) still share the chain they find there:
+  the head of the root in that scope carries its `fact_hashes` on.
+- **Base blocks** (`base_blocks.py`): the hook answers with the group's base blocks as its prompt text,
+  after the same proof, in one `get` with `ids` (one per id on a server without it), never a partial
+  text; its own thread pool (`base_workers`, default 32, measured) and budget (`base_timeout_s`, at
+  most half of the core's hook timeout); a render cache per group (`base_cache_s`,
+  `base_cache_entries`); `base_rev` reloads.
+- **The chain follows the write limit** of its key (`whoami.rate_limit_write`, minus 3 writes for the
+  key's other writes; `0` is no limit) for every chain of the key in the process, on REST connections
+  and group bindings (the MCP transport reads no `whoami`); the latest answer holds from the moment a binding gets it (on connect or
+  at a client's proof, not first with that binding's next checkpoint), and an older one a writer still
+  keeps neither lifts nor lowers it.
+- **Operator tools and status** (`access_cli.py`, `status.py`): `hermes ctx_checkpoint access status |
+  check | provision | reset-marker`; a status file per binding (`ctx_state/access/`) with the outcome of
+  its base blocks and the write or store client ctx refused (`bound; write client off: …`);
+  `hermes memory status` is not ok while a binding, or one of its clients, is off for another reason
+  than its group's own fields. `provision` checks the fields it will print, with every `--read` scope
+  qualified, the way the binding parses them before it sends the set, and reads `--base-url-env` from
+  the profile's `.env` and secret sources only, as the binding does. It replaces no key silently: it
+  asks ctx for the tenant's keys first and refuses a second group of a server and profile and a scope
+  another key homes; the same group again needs `--replace` while its key is in the `.env`, and
+  `--replace` rotates only keys the profile recorded making for this platform, server and group name
+  (`ctx_state/access-provision.keys`; `a_b` and `a-b` share scope and label) or this group's own stopped
+  run left — any other key is refused with the way to replace it by hand; the `.env` variable (it names
+  the server id, not the platform) is not overwritten while it holds another group's recorded key or,
+  with `--replace`, a key without a record. Only `--replace` sends `replace_label`, only when its check
+  found this group's key, and ctx's refusal of a set whose label an active key carries (409 with
+  `labels`) is named with what to do:
+  the repeat of a run that stopped before its `.env` line deactivates by id the key the run's note
+  explains (the id ctx answered, or the key whose create row in ctx's audit trail carries the request
+  id the run sent its set with), and a key
+  of the label no run of the profile left is refused. Runs in one profile home take turns under a lock
+  that fails closed (`ctx_state/access-provision.lock`), from the check to the `.env` line, so the
+  `.env` ends with the key ctx committed last; the line is written through Hermes' own `.env` writer
+  (`save_env_value`, under Hermes' `.env` lock), so a variable Hermes saves meanwhile is kept. `access
+  check` reads the group's key from the profile's `.env` and secret sources only, never from the shell's
+  environment. A variable that more than one line of the `.env` sets is refused before anything is sent.
+  The records in `ctx_state/` are read up to 8 MiB (the target of 2 000 groups in one profile home), are
+  never replaced while they cannot be read, and drop the records of keys ctx no longer has active.
+- Fixed before release: the state pruning (`state_retention_days`) deleted the markers after 30 days
+  and a session whose root id was `access-mode` wrote its fact ledger over them (both kept now); a
+  status write that failed could abort `initialize` (guarded); an id prefix of several blocks in
+  `base_blocks` (ctx's `ambiguous_id`) made the hook retry on every turn (skipped and named now); a
+  `delegate_task` child of a CLI session was off under `ungoverned: local` (local now when the agent
+  whose turn builds it is its parent and local; a fork of a fork stays off).
+
+### Behaviour changes without access groups
+
+For an installation that never turns access groups on (a Hermes without them, or one with them and
+no `gateway.access_groups` for this profile), sessions keep the profile's own connection as in 0.19.1
+(`ungoverned: auto` stays `profile` while the profile never served a governed session). Changed:
+
+- **An unreadable `config.yaml`**, or a `memory` / `memory.ctx_checkpoint` that is no mapping, gives
+  `ungoverned: off`: no ctx for any session, where 0.19.1 connected with its defaults. A value of
+  `ungoverned` or `governed_unbound` that is not one of theirs is `off`, with a WARNING.
+- **Tags** `server:…` and `group:…` that the model passes to `ctx_store` or the CLI to `--tag` are
+  dropped; `ctx_store` refuses metadata under the key `ctx_plugin` (`reserved_metadata`).
+- **`initialize` drops the previous binding first.** A recall warm-up queued during it finds no client;
+  an `initialize` that raises before its access decision leaves no tool schemas (0.19.1 kept them, their
+  calls failed; one that raises later, while connecting, keeps them as before); a mirror or
+  digest write that runs during an `initialize` is dropped; an idle timer of an earlier binding writes
+  nothing.
+- **The chain plans fewer writes per minute** on a REST connection when the key's `whoami` reports a
+  write limit whose value minus 3 is below what the chain plans (`max_parts` + 2: below 85 with the
+  default 80; ctx 5.95.0 or later; shared by every chain of the key in the process); `0` lifts a lower
+  limit; a server without the field, and the MCP transport, plan as 0.19.1.
+- **`ctx_state/access-sessions.state`** is written once per messaging platform and connection when a
+  messaging session runs on the profile's own connection or gets none (shown by `access status`).
+- **`hermes ctx_checkpoint`** has the subcommand `access`. `hermes memory status` adds keys only when
+  status files of access-group bindings exist.
+- **The state pruning** keeps `ctx_state/access-mode.json`; a session whose root id is `access-mode`
+  (in any case) keeps its fact ledger under a name with a hash suffix.
+- **`plugin.yaml` declares `provides_hooks: [access_group_fields]`**; `hermes plugins validate` on a
+  Hermes without access groups warns that the hook is declared but not registered (exit code 0), and
+  `hermes plugins doctor` there reports `unknown hook 'access_group_fields' in provides_hooks` as an
+  error (exit code 1 with `--ci`).
+- On a Hermes with access groups the plugin registers its fields and its hook even when no group uses
+  them; the hook answers groups without `ctx_checkpoint` fields with nothing, without network. When
+  Hermes reports the profile as restricted (it does so too when it cannot tell), the session gets no
+  ctx and the marker `restricted_seen` rises, also without configured groups.
+- **A session's platform** is the one the gateway bound for the turn, before the one `initialize`
+  names: an agent Hermes builds inside a messaging turn without a platform (passed as `cli`, the
+  gateway's hygiene agent) no longer counts as local under `ungoverned: local`.
+
 ## [ctx_checkpoint 0.19.1] — 2026-11-26
 
 Every REST call ends within its bound — status line, headers and body (#566).

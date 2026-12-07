@@ -54,6 +54,16 @@ digests, the `hermes ctx_checkpoint` CLI and the bundled `ctx-memory` skill.
 | Agent contexts | chain written in every context, labelled via `metadata.agent_context` | mirror, facts, digests skipped in `cron`/`flush`/`subagent` forks |
 | Setup | Desktop/Dashboard memory form or `hermes memory setup ctx_checkpoint` | the same form; one `memory: on/off` choice |
 
+**Access groups (0.20.0).** On a Hermes with access groups
+([NousResearch/hermes-agent#164604](https://github.com/NousResearch/hermes-agent/pull/164604)),
+every group of a governed server can bind to its own ctx key and scopes, narrowed per request and
+proven before use, and get base blocks for its prompt; group bindings need a ctx server with
+per-request scope narrowing (5.95.0 or later). On a Hermes without them nothing of it is
+registered. See [Access groups](plugin/ctx_checkpoint/README.md#access-groups) and, for what
+changes without them, the 0.20.0 entry of the
+[engine CHANGELOG](plugin/ctx_checkpoint/memory/CHANGELOG.md). The catalog pin stays at 0.19.1
+until the core pull request is decided.
+
 The memory layer's engine (`plugin/ctx_checkpoint/memory/`) was contributed by
 derLonius (W4-NERF) as [hermes-ctx-plugin](https://github.com/W4-NERF/hermes-ctx-plugin)
 and is maintained here since ctx v5.29.0 (plugin 0.6.0); v5.28.0 shipped it for a day
