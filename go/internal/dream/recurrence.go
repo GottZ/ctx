@@ -270,12 +270,20 @@ func buildRecurrencePrompt(source BlockInfo, c recurrenceCandidate) (system, use
 // the one shared strip (llm.StripJSONFence). Single object output — no array
 // form (Phase 2 evaluates one pair at a time).
 //
-// Welle T04-13 narrowed that tolerance by exactly one case: this parser ran its
-// trims UNCONDITIONALLY and therefore also cut a trailing ``` off an answer
-// that never opened a fence. It no longer does — those backticks are model
-// content, and TestParseRecurrenceResponse_UnopenedTrailingFence pins it.
+// Commentary a model appends after the verdict object is dropped
+// (llm.LeadingJSONValue): the answer `{...}` followed by a paragraph of
+// reasoning, fenced or not, used to fail with "invalid character after
+// top-level value" although the verdict was complete. Only that shape is
+// tolerated — a second object after the first, an empty object followed by
+// text and prose in front of the object stay parse errors.
+//
+// Welle T04-13 narrowed the fence tolerance by exactly one case, and that case
+// is unchanged: this parser once ran its trims UNCONDITIONALLY and therefore
+// also cut a trailing ``` off an answer that never opened a fence. It no
+// longer does — those backticks are model content, and
+// TestParseRecurrenceResponse_UnopenedTrailingFence pins it.
 func parseRecurrenceResponse(raw string) (recurrenceVerdict, error) {
-	s := llm.StripJSONFence(raw)
+	s := llm.LeadingJSONValue(llm.StripJSONFence(raw))
 
 	var v recurrenceVerdict
 	if err := json.Unmarshal([]byte(s), &v); err != nil {

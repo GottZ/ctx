@@ -21,6 +21,13 @@ const (
 	formatFencedWrapped   = "fenced-wrapped"
 	formatStringMap       = "string-map"
 	formatFencedStringMap = "fenced-string-map"
+
+	// formatTailSuffix is appended to the token when the answer carried
+	// commentary after its JSON value and the parser dropped it
+	// (llm.LeadingJSONValue), e.g. "fenced-array+tail". It keeps such answers
+	// countable in parse_format: a model that starts doing this shows up as a
+	// drift-form shift instead of disappearing into the plain tokens.
+	formatTailSuffix = "+tail"
 )
 
 // parseLinks parses the LLM JSON response into Link structs and normalises the
@@ -68,18 +75,38 @@ func normalizeLinks(links []Link) []Link {
 //   - String-map form (deepseek-v4-flash, PR #12): {"<uuid>": "<type>", ...} — no confidence field
 //   - String-encoded confidence labels: "high"|"medium"|"low" → 0.9/0.6/0.3
 //
+// Commentary after a non-empty JSON value is dropped (llm.LeadingJSONValue) and
+// marked in the format token ("+tail"): some models append a "Reasoning"
+// section to the link array, fenced or not. The tolerance is deliberately
+// narrow — an EMPTY value followed by text and a value followed by a second
+// value stay parse errors, so commentary can never turn into a "nothing to
+// link" verdict and its inert cooldown.
+//
 // Strips a leading ```json fence if present (43/1481 historical cases). The fence
 // presence is detected BEFORE stripping so "fenced-X" / "X" can be distinguished
 // in the returned format token.
 //
 // Returns (links, format, err). format is one of formatArray | formatObject |
-// formatWrapped | formatStringMap or their fenced-* variants;
+// formatWrapped | formatStringMap or their fenced-* variants, with
+// formatTailSuffix appended when trailing commentary was dropped;
 // empty for empty/sentinel inputs and for parse errors. Map→slice conversion
 // sorts by map key for deterministic downstream behavior.
 func parseLinksRaw(raw string) ([]Link, string, error) {
 	trimmed := strings.TrimSpace(raw)
 	wasFenced := strings.HasPrefix(trimmed, "```")
-	body := llm.StripJSONFence(trimmed)
+	stripped := llm.StripJSONFence(trimmed)
+	body := llm.LeadingJSONValue(stripped)
+	links, format, err := parseLinksBody(body, wasFenced)
+	if body != stripped && err == nil && format != "" {
+		format += formatTailSuffix
+	}
+	return links, format, err
+}
+
+// parseLinksBody decodes the unwrapped answer body — fence stripped, trailing
+// commentary dropped — in every shape parseLinksRaw documents. wasFenced only
+// selects the fenced-* variant of the returned format token.
+func parseLinksBody(body string, wasFenced bool) ([]Link, string, error) {
 	if body == "" || body == "[]" || body == "{}" {
 		return nil, "", nil
 	}

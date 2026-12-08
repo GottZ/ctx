@@ -175,6 +175,67 @@ func TestParseLinks_InvalidJSON(t *testing.T) {
 	}
 }
 
+// TestParseLinks_TrailingCommentary pins the answer shapes Qwen4-35B-A3B
+// produced on 21 of 76 link prompts (2026-12-08, plain chat, no JSON mode): the
+// link array the prompt asked for, fenced or bare, followed by a "Reasoning"
+// section. They failed with "invalid character after top-level value" and cost
+// a retry each although the array in front was complete. The format token
+// carries "+tail" so these answers stay countable in parse_format.
+func TestParseLinks_TrailingCommentary(t *testing.T) {
+	const arr = `[{"target_id":"018e83cb-acb4-73a7-9e7d-b643b564d400","type":"topical","confidence":0.92}]`
+	const obj = `{"target_id":"018e83cb-acb4-73a7-9e7d-b643b564d400","type":"topical","confidence":0.92}`
+	cases := []struct{ name, raw, wantFormat string }{
+		{"fenced array, then reasoning", "```json\n" + arr + "\n```\n\n**Reasoning:**\n\n- **018e83cb:** strong topical match [see above].", formatFencedArray + formatTailSuffix},
+		{"bare array, then reasoning", arr + "\n\n**Rationale:** both blocks address the reranker {pipeline}.", formatArray + formatTailSuffix},
+		{"fenced array, reasoning cut off by the output cap", "```json\n" + arr + "\n```\n\n**Reasoning:** The source blo", formatFencedArray + formatTailSuffix},
+		{"single flat object, then reasoning", obj + "\n\nOnly this candidate shares the topic.", formatObject + formatTailSuffix},
+		{"no commentary keeps the plain token", "```json\n" + arr + "\n```", formatFencedArray},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			links, format, err := parseLinks(tc.raw)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if len(links) != 1 || format != tc.wantFormat {
+				t.Fatalf("got %d links, format %q; want 1, %q", len(links), format, tc.wantFormat)
+			}
+			if links[0].TargetID != "018e83cb-acb4-73a7-9e7d-b643b564d400" || links[0].Relationship != "topical" || links[0].Confidence != 0.92 {
+				t.Errorf("unexpected link: %+v", links[0])
+			}
+		})
+	}
+}
+
+// TestParseLinks_TrailingCommentaryIsTheOnlyTolerance keeps every neighbour of
+// that shape a parse error (transient retry). The first four are the cases
+// where dropping the tail would book a verdict the answer does not support:
+// an empty value followed by text would read as "nothing to link" and send the
+// block into the inert cooldown, and a second value means the model corrected
+// or continued itself. The rest were errors before and still are.
+func TestParseLinks_TrailingCommentaryIsTheOnlyTolerance(t *testing.T) {
+	const arr = `[{"target_id":"abc","type":"topical","confidence":0.9}]`
+	for name, raw := range map[string]string{
+		"empty array, then explanation":        "[]\n\nNone of the candidates is related to the source.",
+		"fenced empty array, then explanation": "```json\n[]\n```\nNo candidate qualifies.",
+		"markdown checklist":                   "[ ] candidate A: unrelated\n[ ] candidate B: unrelated",
+		"empty object, then prose":             "{}\n\nI could not decide.",
+		"empty array, then a second array":     "[]\n\nWait, on reflection:\n" + arr,
+		"array, then a second array":           arr + "\n" + arr,
+		"array, then a second fenced array":    "```json\n" + arr + "\n```\n```json\n[]\n```",
+		"one object per line":                  `{"target_id":"abc","type":"topical","confidence":0.9}` + "\n" + `{"target_id":"def","type":"topical","confidence":0.9}`,
+		"value cut off by the output cap":      "```json\n[{\"target_id\":\"abc\",\"type\":\"topical\",\"confid",
+		"syntax error inside the value":        `[{"target_id":"abc","type":"topical","confidence": 045}]` + "\n```",
+		"prose first":                          "Here are the links: " + arr,
+	} {
+		t.Run(name, func(t *testing.T) {
+			if links, format, err := parseLinks(raw); err == nil {
+				t.Errorf("expected parse error, got %d links, format %q", len(links), format)
+			}
+		})
+	}
+}
+
 func TestParseLinks_MultipleLinks(t *testing.T) {
 	raw := `[
 		{"target_id":"a","type":"topical","confidence":0.6},

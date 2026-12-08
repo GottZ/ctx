@@ -181,15 +181,15 @@ The 29 names, to grep an inherited `.env` against — `CTX_CHAT_{HOST,API_KEY,PR
 
 **Dream parser tolerance (what `CTX_DREAM_JSON_MODE=off` leans on).** Measured against the package parsers, per answer shape:
 
-| Stage | bare JSON | code-fenced | prose / commentary |
-|---|---|---|---|
-| link evaluation (`parseLinks`) | OK | OK | FAIL — parse error, transient cooldown, re-pick |
-| keyword extraction (`parseKeywords`) | OK | OK | OK (regex fallback — tolerant, and correspondingly loose) |
-| recurrence confirm (`parseRecurrence`) | OK | OK | FAIL — same class as evaluation |
-| temporal Phase-2 (`parseTemporalReview`) | OK | OK | FAIL — non-fatal, the finding is dropped and not retried |
-| daily synthesis | no parser at all — the answer is the report body | | |
+| Stage | bare JSON | code-fenced | commentary after the JSON | prose before or instead of the JSON |
+|---|---|---|---|---|
+| link evaluation (`parseLinks`) | OK | OK | OK for a non-empty value — the commentary is dropped, `parse_format` gets a `+tail` suffix | FAIL — parse error, transient cooldown, re-pick |
+| keyword extraction (`parseKeywords`) | OK | OK | OK (regex fallback — tolerant, and correspondingly loose) | OK (same fallback) |
+| recurrence confirm (`parseRecurrence`) | OK | OK | OK for a non-empty verdict object — the commentary is dropped | FAIL — same class as evaluation |
+| temporal Phase-2 (`parseTemporalReview`) | OK | OK | FAIL — non-fatal, the finding is dropped and not retried | FAIL — same |
+| daily synthesis | no parser at all — the answer is the report body | | | |
 
-The fenced column is a contract, not an accident: every one of these parsers strips a leading triple-backtick fence (with or without the `json` info string) before decoding. Prose tolerance is deliberately absent on the two link-writing stages — a "grab the first `{...}`" scanner is the leniency class the zero-link contract refuses, because a wrongly-accepted degenerate answer books a multi-day inert cooldown.
+The fenced column is a contract, not an accident: every one of these parsers strips a leading triple-backtick fence (with or without the `json` info string) before decoding. Prose tolerance is deliberately narrow on the two link-writing stages — a "grab the first `{...}`" scanner is the leniency class the zero-link contract refuses, because a wrongly-accepted degenerate answer books a multi-day inert cooldown. The one shape both stages accept is an answer that **opens** with a complete, **non-empty** JSON value and then goes on in prose (a "Reasoning" section after the array, `llm.LeadingJSONValue`): the value is taken, the commentary dropped. Everything that could book a verdict the answer does not support stays a parse error — an empty `[]` or `{}` followed by text (it would read as "nothing to link"), a value followed by a second value or a second fenced block (a correction, a continuation, one object per line), a value the output cap cut off, and prose in front of the JSON.
 
 **Compose surface.** An env var only reaches the container if the `docker-compose.yml` `environment:` block declares it — setting an undeclared one in `.env` alone does nothing. The gap that sentence used to describe (95 of 218 registry names declared, 123 unreachable) is closed by construction: the `ctx` service block declares **every** env-fed registry name — 216 today (`config.EnvVars()`) — plus all seventeen env-only names that live outside the registry (`config.EnvOnlyServerNames()`, read raw): both `CTX_SECRETS_KEY*`, both `CTX_BOOTSTRAP_*`, the three `CTX_CAMO_*`, `CTX_SETTINGS_DISABLE`, and the nine OAuth/proxy names — `CTX_CANONICAL_ISSUER`, `CTX_OAUTH_REDIRECT_EXTRA`, `CTX_OAUTH_ACCESS_TTL`, `CTX_OAUTH_REFRESH_TTL`, `CTX_OAUTH_FAMILY_CAP`, `CTX_OAUTH_DCR_MODE`, `CTX_OAUTH_MAX_CLIENTS`, `CTX_OAUTH_REGISTER_RATE`, `CTX_TRUSTED_PROXY` — for 233 declarations in total. The declared form is `NAME: ${NAME:-}`, which sets the variable **empty**, and empty is "not set" to every reader in the tree: `config.FromEnv` maps an empty value to absent, and so do the only two direct readers of a registry name, `overview.WorkerMemLimitBytes` and `schemacontract.ResolveMode`. The default therefore still comes from the registry and never from this file. Three tests hold both halves — `TestComposeDeclaresEveryRegistryKey` and its env-only sibling `TestComposeDeclaresEveryEnvOnlyServerName` (every name of both classes is declared) and `TestComposeCopiesNoRegistryDefault` (no declared line repeats a registry default) — and a fourth, `TestComposeDeclaresNoRetiredVar`, keeps retired names out. The block is generated, so a new registry key reaches the container by regenerating it; the first two tests are what say the regeneration was not skipped for either class.
 
