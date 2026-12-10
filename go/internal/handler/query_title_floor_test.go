@@ -495,6 +495,10 @@ func TestFloorTitleMatchContainmentThatCutsANumber(t *testing.T) {
 		{"more words before", "runbook", []string{"Deploy runbook", "a", "Runbook"}},
 		{"punctuation behind", "ctx v5.7", []string{"ctx v5.7.1", "a", "ctx v5.7"}},
 		{"a second occurrence that cuts no number", "part 127", []string{"part 1270 and part 127 notes", "a", "part 127"}},
+		// The first match ("1[10 to 10] to 10") cuts a number; the second
+		// starts inside it, so it is found only by a scan that steps one rune
+		// and not over the whole match.
+		{"an overlapping occurrence that cuts no number", "10 to 10", []string{"110 to 10 to 10", "a", "10 to 10"}},
 		{"behind a leading phrase", "show me Deploy", []string{"Deploy runbook", "a", "Deploy"}},
 		{"more letters behind", "Deploy", []string{"Deployment runbook", "a", "Deploy"}},
 		{"a compound", "Backup", []string{"Backupstrategie 2026", "a", "Backup"}},
