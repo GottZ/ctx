@@ -166,6 +166,7 @@ func TestParseKeywords_ObjectWithoutKeywordsIsAParseError(t *testing.T) {
 		`{"homecore Streaming-Subnet v6-Lücke": "Filter-AAAA-Bypass greift nicht"}`,
 		`{"concepts":[]}`,
 		`{"items":[{"keyword":"a"},{"keyword":"b"},{"keyword":"c"}]}`,
+		`{"type":"object","properties":{"concepts":{"type":"array","items":{"type":"string"}},"required":["concepts"]},"additionalProperties":false}`,
 	} {
 		kws, format, err := parseKeywords(raw)
 		if err == nil || kws != nil || format != "" {

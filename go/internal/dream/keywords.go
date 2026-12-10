@@ -344,7 +344,7 @@ func parseKeywords(raw string) ([]string, string, error) {
 			if len(list) >= MinKeywords {
 				return cleanKeywordList(list), formatObjectValues, nil
 			}
-			return objectKeywords(raw)
+			return objectKeywords(raw, obj)
 		}
 	}
 	// Fallback: extract the double-quoted strings via regex. Resilient to
@@ -390,8 +390,21 @@ func parseKeywords(raw string) ([]string, string, error) {
 // fill: the placeholder {"key":"value"}, an error object like {"error":"..."}
 // or {"error":{"message":"...","type":"..."}}, a title echoed as
 // {"<title>":"<title>"}. The regex salvage used to take their values.
-func objectKeywords(raw string) ([]string, string, error) {
-	if list := cleanKeywordList(arrayStrings(raw)); len(list) > 0 {
+//
+// An array string that is also a key somewhere in obj is not a keyword either:
+// a JSON schema the model echoes instead of answering lists its property
+// names in "required" arrays, and {"properties":{"concepts":…},
+// "required":["concepts"]} would give exactly "concepts".
+func objectKeywords(raw string, obj map[string]any) ([]string, string, error) {
+	keys := map[string]bool{}
+	collectKeys(obj, keys)
+	var strs []string
+	for _, s := range arrayStrings(raw) {
+		if !keys[s] {
+			strs = append(strs, s)
+		}
+	}
+	if list := cleanKeywordList(strs); len(list) > 0 {
 		return list, formatObjectArrays, nil
 	}
 	if vals, ok := topLevelValues(raw); ok {
@@ -407,6 +420,22 @@ func objectKeywords(raw string) ([]string, string, error) {
 		}
 	}
 	return nil, "", errors.New("parse keywords: an object without keywords")
+}
+
+// collectKeys adds every object key of the decoded JSON value v, at any depth,
+// to into.
+func collectKeys(v any, into map[string]bool) {
+	switch x := v.(type) {
+	case map[string]any:
+		for k, e := range x {
+			into[k] = true
+			collectKeys(e, into)
+		}
+	case []any:
+		for _, e := range x {
+			collectKeys(e, into)
+		}
+	}
 }
 
 // arrayStrings is every string of the JSON text raw that is an element of an

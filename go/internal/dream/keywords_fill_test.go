@@ -164,17 +164,19 @@ func assertNoSemanticDuplicates(t *testing.T, kws []string) {
 
 // TestGenerateKeywords_ObjectWithoutKeywordsStoresNoneOfItsStrings pins the
 // retry path of issue #604: an answer that is a JSON object without keywords —
-// the placeholder the prompt used to quote, an error object the model invents
-// — is a failed attempt that leaves nothing for the fill. After the retries the
-// block gets the deterministic tokenizer list, and no key, value or message of
-// the answer is among its keywords. Before, three such answers stored "value"
-// or the message as the first keyword, and the nested error object was taken
-// on the first attempt with its message, type and code as keywords.
+// the placeholder the prompt used to quote, an error object the model invents,
+// a JSON schema it echoes — is a failed attempt that leaves nothing for the
+// fill. After the retries the block gets the deterministic tokenizer list, and
+// no key, value or message of the answer is among its keywords. Before, three
+// such answers stored "value" or the message as the first keyword, and the
+// nested error object and the schema were taken on the first attempt with
+// their message, type and code or their type names as keywords.
 func TestGenerateKeywords_ObjectWithoutKeywordsStoresNoneOfItsStrings(t *testing.T) {
 	for i, raw := range []string{
 		`{"key":"value"}`,
 		`{"error":"The model's maximum context length is 32768 tokens. Please reduce the length of the input."}`,
 		`{"error":{"message":"Your token team does not have permission to view this resource.","type":"invalid_request_error","code":"access_denied"}}`,
+		`{"type":"object","properties":{"concepts":{"type":"array","items":{"type":"string"}},"required":["concepts"]},"additionalProperties":false}`,
 	} {
 		t.Run(fmt.Sprint(i), func(t *testing.T) {
 			r := newTestRouter()

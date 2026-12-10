@@ -42,7 +42,7 @@ func BenchBuildKeywordPrompt(title, content string) string {
 }
 
 // BenchParseKeywords parst eine Keyword-Antwort wie die dream-keywords-
-// Pipeline (keywords.go:169); das Format-Token der Antwort verwirft er.
+// Pipeline (parseKeywords); das Format-Token der Antwort verwirft er.
 func BenchParseKeywords(raw string) ([]string, error) {
 	kws, _, err := parseKeywords(raw)
 	return kws, err
