@@ -150,10 +150,10 @@ func TestParseKeywords_FormatToken(t *testing.T) {
 }
 
 // Issue #604: a valid JSON object that wraps no array of strings and holds
-// fewer than MinKeywords string values is not a keyword answer. Before, the
-// regex salvage took its values — "value" of the placeholder the prompt used
-// to quote, the message of an error object the model invented, a title it
-// echoed — and once every attempt came back like that, fillKeywords stored
+// fewer than MinKeywords non-empty string values is not a keyword answer.
+// Before, the regex salvage took its values — "value" of the placeholder the
+// prompt used to quote, the message of an error object the model invented, a
+// title it echoed — and once every attempt came back like that, fillKeywords stored
 // them ahead of the tokenizer terms. Of the 1 044 recorded live answers 41
 // are such objects; 39 of them used to give keywords, four were accepted
 // with an error message, its type and its code as the keywords.
@@ -169,6 +169,8 @@ func TestParseKeywords_ObjectWithoutKeywordsIsAParseError(t *testing.T) {
 		`{"type":"object","properties":{"concepts":{"type":"array","items":{"type":"string"}},"required":["concepts"]},"additionalProperties":false}`,
 		`{"key":"value","a":null,"b":null}`,
 		`{"error":"Access denied","type":null,"code":null}`,
+		`{"error":"Access denied","type":"","code":""}`,
+		`{"key":"value","a":"","b":" "}`,
 	} {
 		kws, format, err := parseKeywords(raw)
 		if err == nil || kws != nil || format != "" {

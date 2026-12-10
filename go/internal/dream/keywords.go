@@ -336,13 +336,13 @@ func parseKeywords(raw string) ([]string, string, error) {
 			for _, k := range keys {
 				if s, ok := obj[k].(string); ok {
 					list = append(list, s)
-					if len(list) == MaxObjectDriftKeywords {
-						break
-					}
 				}
 			}
-			if len(list) >= MinKeywords {
-				return cleanKeywordList(list), formatObjectValues, nil
+			// Empty and blank values do not count toward MinKeywords:
+			// {"error":"Access denied","type":"","code":""} is an error
+			// object, not three keywords.
+			if list = cleanKeywordList(list); len(list) >= MinKeywords {
+				return list[:min(len(list), MaxObjectDriftKeywords)], formatObjectValues, nil
 			}
 			return objectKeywords(raw, obj)
 		}
