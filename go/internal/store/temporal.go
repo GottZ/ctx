@@ -11,6 +11,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -69,9 +70,13 @@ func ExpandDimensions(t time.Time) []TemporalDimension {
 	}
 }
 
-// BuildTemporalBatch creates the pgx.Batch for PopulateTemporal.
-// Returns the batch and the expected query count.
-// Exported for testing — no DB access.
+// BuildTemporalBatch creates the pgx.Batch for PopulateTemporal: the DELETE of
+// the block's rows and ONE insert of all its rows (temporalInsertSQL) — the
+// eight dimensions of each time, the link rows, or the '_none' sentinel of a
+// block without either. Before issue #451 every row was an INSERT of its own,
+// (155 + 1) × 8 statements for a content with 155 dates. Returns the batch and
+// its query count (2, or 1 when there is no row to write: links that are all
+// empty). Exported for testing — no DB access.
 func BuildTemporalBatch(blockID string, times []time.Time, links ...[]string) (*pgx.Batch, int) {
 	batch := &pgx.Batch{}
 
@@ -84,52 +89,59 @@ func BuildTemporalBatch(blockID string, times []time.Time, links ...[]string) (*
 		linkTargets = links[0]
 	}
 
+	rows := temporalRows{}
 	// Sentinel for blocks without times AND without links
 	sentinel := time.Unix(0, 0).UTC() // 1970-01-01 00:00:00 UTC
 	if len(times) == 0 && len(linkTargets) == 0 {
-		batch.Queue(
-			`INSERT INTO context_temporal (block_id, dimension, value, source_time)
-			 VALUES ($1, '_none', '', $2)
-			 ON CONFLICT DO NOTHING`,
-			blockID, sentinel,
-		)
-		return batch, 2
+		rows.add("_none", "", sentinel)
 	}
-
-	queryCount := 1 // DELETE
-
-	// Insert temporal dimensions for each timestamp
+	// Temporal dimensions for each timestamp
 	for _, t := range times {
-		dims := ExpandDimensions(t)
-		for _, dim := range dims {
-			batch.Queue(
-				`INSERT INTO context_temporal (block_id, dimension, value, source_time)
-				 VALUES ($1, $2, $3, $4)
-				 ON CONFLICT DO NOTHING`,
-				blockID, dim.Dimension, dim.Value, t,
-			)
-			queryCount++
+		for _, dim := range ExpandDimensions(t) {
+			rows.add(dim.Dimension, dim.Value, t)
 		}
 	}
-
-	// Insert link dimensions (graph associations)
+	// Link dimensions (graph associations); a block with links and no dates
+	// gets no sentinel.
 	for _, target := range linkTargets {
-		if target == "" {
-			continue
+		if target != "" {
+			rows.add("link", target, sentinel)
 		}
-		batch.Queue(
-			`INSERT INTO context_temporal (block_id, dimension, value, source_time)
-			 VALUES ($1, 'link', $2, $3)
-			 ON CONFLICT DO NOTHING`,
-			blockID, target, sentinel,
-		)
-		queryCount++
 	}
-
-	// Links are already inserted above; no sentinel needed when only links, no dates.
-
-	return batch, queryCount
+	if len(rows.dimension) > 0 {
+		batch.Queue(temporalInsertSQL, blockID, rows.dimension, rows.value, rows.sourceTime)
+	}
+	return batch, batch.Len()
 }
+
+// temporalRows are the rows of one block's insert, as the three parallel
+// arrays temporalInsertSQL unnests.
+type temporalRows struct {
+	dimension, value []string
+	sourceTime       []time.Time
+}
+
+func (r *temporalRows) add(dimension, value string, sourceTime time.Time) {
+	r.dimension = append(r.dimension, dimension)
+	r.value = append(r.value, value)
+	r.sourceTime = append(r.sourceTime, sourceTime)
+}
+
+// temporalInsertSQL writes the rows of block $1 in one statement (issue
+// #451). The rows go in the order of the arrays (ORDINALITY): PostgreSQL
+// inserts the rows of an INSERT … SELECT in the order the SELECT returns them,
+// so of two rows with the same (source_time, dimension) — the table's unique
+// key — the first stays, as it did when each row was a statement of its own,
+// and ON CONFLICT DO NOTHING skips a duplicate within the statement as it
+// skipped one across statements. That order is the executor's, not a
+// documented guarantee; the differential test of issue #451 holds it, and
+// every duplicate a writer builds today is a row identical to the first (the
+// creation time on a content date), so no writer's rows depend on it.
+const temporalInsertSQL = `INSERT INTO context_temporal (block_id, dimension, value, source_time)
+	SELECT $1, r.dimension, r.value, r.source_time
+	  FROM unnest($2::text[], $3::text[], $4::timestamptz[]) WITH ORDINALITY AS r(dimension, value, source_time, n)
+	 ORDER BY r.n
+	ON CONFLICT DO NOTHING`
 
 // PopulateTemporal replaces all temporal dimensions for a block.
 // Deletes existing rows, then batch-inserts new dimensions.
@@ -152,7 +164,7 @@ func BuildTemporalBatch(blockID string, times []time.Time, links ...[]string) (*
 // content, and reports applied=false. Guard and rows commit together
 // (writeTemporalGuarded, temporalContentGuardSQL).
 func PopulateTemporal(ctx context.Context, pool *pgxpool.Pool, blockID, content string, contentTimes []time.Time, createdAt time.Time) (applied bool, err error) {
-	return writeTemporalGuarded(ctx, pool, blockID, contentTimes, createdAt, temporalReviewClear(blockID), temporalContentGuardSQL, blockID, content)
+	return writeTemporalGuarded(ctx, pool, blockID, contentTimes, createdAt, temporalReviewClear(blockID), temporalContentGuardSQL, blockID, contentHashHex(content))
 }
 
 // PopulateTemporalReview writes the result of the dream's temporal review of
@@ -178,9 +190,10 @@ func PopulateTemporal(ctx context.Context, pool *pgxpool.Pool, blockID, content 
 // force yields the same.
 func PopulateTemporalReview(ctx context.Context, pool *pgxpool.Pool, blockID, title, content string, times []time.Time, createdAt time.Time) (applied bool, err error) {
 	extraction := temporalExtractionDigest(temporalAnchors(temporalExtraction(content), createdAt))
+	hash := contentHashHex(content)
 	return writeTemporalGuarded(ctx, pool, blockID, times, createdAt,
-		temporalMark{sql: temporalReviewMarkSQL, args: []any{blockID, content, title, extraction}},
-		temporalReviewGuardSQL, blockID, content, title)
+		temporalMark{sql: temporalReviewMarkSQL, args: []any{blockID, hash, title, extraction}},
+		temporalReviewGuardSQL, blockID, hash, title)
 }
 
 // TemporalReviewDueCol answers, in a statement on context_blocks, whether the
@@ -203,14 +216,14 @@ const TemporalReviewDueCol = `NOT EXISTS (SELECT 1 FROM context_temporal_reviews
 const temporalReviewVersionOfRow = `digest(context_blocks.content_hash || context_blocks.title, 'sha256')`
 
 // temporalReviewMarkSQL writes the version of the review of block $1 with
-// content $2 and title $3 — the expression of temporalReviewVersionOfRow over
-// the review's input, whose content_hash part is the generated column's
-// expression (contentVersionCol) — and its extraction: the digest $4 of the
+// content hash $2 (contentHashHex, the generated column's value for the
+// review's content) and title $3 — the expression of temporalReviewVersionOfRow
+// over the review's input — and its extraction: the digest $4 of the
 // extraction's times (temporalExtractionDigest), bound to that version
 // (temporalReviewMarkExtraction, migration 190).
 const temporalReviewMarkSQL = `INSERT INTO context_temporal_reviews (block_id, version, extraction)
 	SELECT $1, v.version, ` + temporalReviewMarkExtraction + `
-	  FROM (SELECT digest(encode(digest($2::text, 'sha256'), 'hex') || $3::text, 'sha256') AS version) v
+	  FROM (SELECT digest($2::text || $3::text, 'sha256') AS version) v
 	ON CONFLICT (block_id) DO UPDATE SET version = EXCLUDED.version, extraction = EXCLUDED.extraction`
 
 // temporalReviewMarkExtraction and temporalReviewRowExtraction are the
@@ -274,7 +287,8 @@ func temporalReviewClear(blockID string) temporalMark {
 }
 
 // temporalReviewCoversSQL answers whether the rows of block $1 already hold
-// what RefreshTemporal would write for content $2: the block holds $2, its
+// what RefreshTemporal would write for the content of hash $2 (contentHashHex):
+// the block holds that content, its
 // rows are the review's of the title and content it holds (the version in
 // context_temporal_reviews, which every other temporal writer deletes), the
 // review recorded the extraction $4 (temporalExtractionDigest of $3) for that
@@ -361,8 +375,9 @@ type writtenDates struct {
 func refreshTemporal(ctx context.Context, pool *pgxpool.Pool, blockID, content string, times []time.Time, createdAt time.Time) (bool, error) {
 	anchors := temporalAnchors(times, createdAt)
 	mark := temporalReviewClear(blockID)
-	mark.skipSQL, mark.skipArgs = temporalReviewCoversSQL, []any{blockID, content, anchors, temporalExtractionDigest(anchors)}
-	return writeTemporalGuarded(ctx, pool, blockID, times, createdAt, mark, temporalContentGuardSQL, blockID, content)
+	hash := contentHashHex(content)
+	mark.skipSQL, mark.skipArgs = temporalReviewCoversSQL, []any{blockID, hash, anchors, temporalExtractionDigest(anchors)}
+	return writeTemporalGuarded(ctx, pool, blockID, times, createdAt, mark, temporalContentGuardSQL, blockID, hash)
 }
 
 // temporalExtraction is the extraction of the store's temporal writers
@@ -391,7 +406,7 @@ func backfillTemporalBlock(ctx context.Context, pool *pgxpool.Pool, blockID, con
 	times := temporalExtraction(content)
 	return writeTemporalGuarded(ctx, pool, blockID, times, createdAt, temporalReviewClear(blockID),
 		`UPDATE context_blocks SET content_times = $3::timestamptz[] WHERE id = $1 RETURNING `+contentVersionCol,
-		blockID, content, times)
+		blockID, contentHashHex(content), times)
 }
 
 // temporalContentGuardSQL is the guard of RefreshTemporal and
@@ -399,19 +414,31 @@ func backfillTemporalBlock(ctx context.Context, pool *pgxpool.Pool, blockID, con
 // lock (writeTemporalGuarded says why none is needed).
 const temporalContentGuardSQL = `SELECT ` + contentVersionCol + ` FROM context_blocks WHERE id = $1`
 
-// contentVersionCol answers whether the block row holds the content $2: the
-// stored content_hash (a generated column; content is NOT NULL, so it is never
-// NULL) against the same expression of $2, the comparison identicalContentWhere
-// makes. The guards return it as a column instead of filtering on it, so their
-// WHERE names the primary key alone: content_hash is not unique and has an
-// index of its own, and a planner that chose that index for a hash many blocks
-// share (identical contents are common) would read every one of them. The
-// comparison reads the row version the guard sees; the hash is in that row,
-// so no TOASTed content is read.
-const contentVersionCol = `content_hash = encode(digest($2::text, 'sha256'), 'hex')`
+// contentVersionCol answers whether the block row holds the content whose
+// hash is $2 (contentHashHex): the stored content_hash (a generated column;
+// content is NOT NULL, so it is never NULL) against $2, the comparison
+// identicalContentWhere makes. The guards return it as a column instead of
+// filtering on it, so their WHERE names the primary key alone: content_hash is
+// not unique and has an index of its own, and a planner that chose that index
+// for a hash many blocks share (identical contents are common) would read
+// every one of them. The comparison reads the row version the guard sees; the
+// hash is in that row, so no TOASTed content is read.
+const contentVersionCol = `content_hash = $2`
+
+// contentHashHex is the content_hash a block row holding content carries: the
+// hex SHA-256 of the content's bytes, the generated column's expression
+// (encode(digest(content, 'sha256'), 'hex')). The temporal writers compute it
+// once and send it in the place of the content (issue #451): before, the
+// content travelled as the parameter of two statements of one write — the
+// skip check and the guard, or the review's mark and guard — and the server
+// hashed it for each.
+func contentHashHex(content string) string {
+	sum := sha256.Sum256([]byte(content))
+	return hex.EncodeToString(sum[:])
+}
 
 // temporalReviewVersionCol answers whether the block row holds the input of
-// the dream's temporal review: the content $2 (contentVersionCol) and the
+// the dream's temporal review: the content of hash $2 (contentVersionCol) and the
 // title $3, the two fields the review sends to the LLM. title is NOT NULL, so
 // the answer is never NULL. Like contentVersionCol it is a column, not a
 // filter: a `title = $n` in a WHERE beside the primary key is a condition the

@@ -141,10 +141,9 @@ func TestEmbedBackfillArmTenants_Integration(t *testing.T) {
 		var reads atomic.Int64
 		s.backgroundTenantsFn = countedTenants(&reads, "arm228-idle-a", busy, "arm228-idle-c", "arm228-idle-d")
 
-		armCtx, stop := context.WithCancel(ctx)
-		defer stop()
 		start := time.Now()
-		go s.runEmbedBackfillLoop(armCtx)
+		stop := startBackfillArm(t, ctx, s)
+		defer stop()
 
 		deadline := start.Add(3 * time.Second)
 		for pendingInScope(t, pool, busy) > 0 && time.Now().Before(deadline) {
@@ -191,9 +190,8 @@ func TestEmbedBackfillArmTenants_Integration(t *testing.T) {
 		var reads atomic.Int64
 		s.backgroundTenantsFn = countedTenants(&reads, failing, healthy)
 
-		armCtx, stop := context.WithCancel(ctx)
+		stop := startBackfillArm(t, ctx, s)
 		defer stop()
-		go s.runEmbedBackfillLoop(armCtx)
 
 		deadline := time.Now().Add(3 * time.Second)
 		for pendingInScope(t, pool, healthy) > 0 && time.Now().Before(deadline) {
@@ -227,8 +225,7 @@ func TestEmbedBackfillArmTenants_Integration(t *testing.T) {
 		var reads atomic.Int64
 		s.backgroundTenantsFn = countedTenants(&reads, "arm228-empty-a", "arm228-empty-b", "arm228-empty-c")
 
-		armCtx, stop := context.WithCancel(ctx)
-		go s.runEmbedBackfillLoop(armCtx)
+		stop := startBackfillArm(t, ctx, s)
 		time.Sleep(1 * time.Second)
 		stop()
 		// Turns at about 0, 300, 600 and 900 ms; one more for timing slack.
@@ -254,9 +251,8 @@ func TestEmbedBackfillArmTenants_Integration(t *testing.T) {
 		var reads atomic.Int64
 		s.backgroundTenantsFn = countedTenants(&reads, busyA, busyB)
 
-		armCtx, stop := context.WithCancel(ctx)
+		stop := startBackfillArm(t, ctx, s)
 		defer stop()
-		go s.runEmbedBackfillLoop(armCtx)
 		deadline := time.Now().Add(3 * time.Second)
 		for pendingInScope(t, pool, busyA)+pendingInScope(t, pool, busyB) > 0 && time.Now().Before(deadline) {
 			time.Sleep(10 * time.Millisecond)
@@ -292,9 +288,8 @@ func TestEmbedBackfillArmTenants_Integration(t *testing.T) {
 		var reads atomic.Int64
 		s.backgroundTenantsFn = countedTenants(&reads, scopes...)
 
-		armCtx, stop := context.WithCancel(ctx)
+		stop := startBackfillArm(t, ctx, s)
 		defer stop()
-		go s.runEmbedBackfillLoop(armCtx)
 		time.Sleep(1 * time.Second)
 		if got := hits.Load(); got != 1 {
 			t.Fatalf("shared backend saw %d embed calls in 1 s from three tenants with pending blocks (interval 1 h), want 1 (a shared backend suspect holds the whole arm)", got)
@@ -318,9 +313,8 @@ func TestEmbedBackfillArmTenants_Integration(t *testing.T) {
 		var reads atomic.Int64
 		s.backgroundTenantsFn = countedTenants(&reads, scope)
 
-		armCtx, stop := context.WithCancel(ctx)
+		stop := startBackfillArm(t, ctx, s)
 		defer stop()
-		go s.runEmbedBackfillLoop(armCtx)
 		deadline := time.Now().Add(3 * time.Second)
 		for pendingInScope(t, pool, scope) > 0 && time.Now().Before(deadline) {
 			time.Sleep(10 * time.Millisecond)
