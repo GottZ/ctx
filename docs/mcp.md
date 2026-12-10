@@ -18,7 +18,7 @@ tool section says so.
 | Server name | `ctx` |
 | Instructions | sent with `initialize` (and `server/discover`), the one text every connecting agent gets before it has read any documentation. By default the text ctx ships: ctx is the agent's memory across sessions; before it answers from memory or starts work it looks things up (`search` for a lightweight lookup, `query` for a synthesized answer); what should outlast the session it saves with `store`, its source in `metadata.source`. An operator can switch it off or replace it (`mcp.instructions_enabled`, `mcp.instructions`, see [operations](operations.md#mcp-instructions-mcpinstructions_enabled-and-mcpinstructions)); a change reaches the next connecting agent without a restart. Clients decide whether they show it to the model — Claude Code does (it cuts server instructions after 2,048 characters, 4,096 since 2.1.296), Hermes does not |
 | Authentication | the same API key as the HTTP API, as `X-Context-Key: <key>` or `Authorization: Bearer <key>`; remote clients such as claude.ai use OAuth 2.1 with PKCE — register one with `ctx mcp add <label>` ([architecture](architecture.md)); `/authorize` is a consent screen that names the client and the address the browser returns to, warns about self-registered (DCR) clients unless they return to a known connector callback (static allowlist or `CTX_OAUTH_REDIRECT_EXTRA`) and needs an explicit consent tick next to the key; a refresh token is issued only to clients registered with the `refresh_token` grant (DCR default: both grants; `ctx mcp add` clients always get it) |
-| Request size | the body is capped at 1 MB before the MCP layer reads it — for `store_batch` that is the bound on all its items together; `store`, `store_batch` (per item), `update` and the issue tools cap content at 50 KB |
+| Request size | the body is capped at 1 MB before the MCP layer reads it — for `store_batch` that is the bound on all its items together; `store`, `store_batch` (per item), `update` and the issue tools cap content at 50 KB; they and `blob_store` cap each tag at 2000 bytes of UTF-8 (`Tag exceeds 2000 bytes`; issue #569 — a longer tag failed at the tags' index and answered `internal`). `store`, `store_batch` (the item named, `items[i]: `) and `blob_store` refuse a longer tag with code `size_cap`; `update` and `issue_create` answer the message without a code, like their content cap. A card staged before the cap with a longer tag is refused at `confirm` with `size_cap` behind the `confirmed … not executed, … the stage token is consumed: ` prefix |
 | Scope | every tool acts within the scopes the key may read or write ([multi-tenancy](multi-tenancy.md)); a key without a resolved tenant identity is refused |
 
 A minimal client configuration (Claude Code):
@@ -128,8 +128,9 @@ its gate chain, the identity collision (`constraint`, see [`update`](#update)) a
 a refused edit (`edit_mismatch`, `size_cap`), and, when it stages, `provenance_protected` for a target that carries the derived
 layer's provenance (no card is issued for an update the confirm cannot execute);
 `archive` codes `provenance_protected` and, when it stages,
-`rate_limit`; `confirm` codes the claim verdict and the identity collision of a
-confirmed update; the issue tools code
+`rate_limit`; `confirm` codes the claim verdict, the identity collision of a
+confirmed update and `size_cap` for a card staged before the tag cap with a longer
+tag (issue #569); the issue tools code
 `reserved_metadata` and the identity collision (`constraint`, issue #275); the read tools and the guard tools never code, except for the one class below. Every write tool
 (`store`, `store_batch`, `update`, `archive`, `guard_resolve`, the issue tools) can answer `write_conflict` for a write that lost to concurrent
 writes of its rows and wrote nothing (issue #547; the same call can be sent again); every tool that puts a row into a
@@ -745,6 +746,11 @@ or for blobs `Confirmed and stored blob: <title> (id: <uuid>, category: <categor
 A confirmed update that would give the block another active block's category and
 title is refused after the hash was spent: code `constraint`, the [`update`](#update)
 text behind `confirmed update not executed, the stage token is consumed: `.
+A card staged before the tag cap (2000 bytes, issue #569) that carries a longer tag
+is refused after the hash was spent as well, and nothing of it is written: code
+`size_cap`, `Tag exceeds 2000 bytes` behind the op's
+`confirmed … not executed, … the stage token is consumed: ` prefix (for a batch
+after `items[<k>]: `).
 
 ## Issues
 

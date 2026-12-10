@@ -325,7 +325,7 @@ func TestASameSecondRemoteEditAfterAPushIsPulled(t *testing.T) {
 			t.Fatalf("project row: %v", err)
 		}
 		held, hold := i452HoldBeginPool(t, e.dsn)
-		m := mgr(e.pool, okTenant, okPolicy, e.gh.client(), e.applier(held).ApplyIssues)
+		m := mgr(e.pool, okTenant, okPolicy, e.gh.syncClient(), e.applier(held).ApplyIssues)
 		e.gh.seam(nil, func() {
 			e.gh.editInSecond(t, 5, func(it *fakeIssue) { it.Body = remote })
 			if _, err := m.StartSync(ctx, *proj, false); err != nil {

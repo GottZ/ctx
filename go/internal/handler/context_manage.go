@@ -749,7 +749,7 @@ func (h *ManageHandler) handleUpdate(w http.ResponseWriter, r *http.Request, ar 
 	}
 
 	// Size limits (match context_store.go limits).
-	if msg := blockSizeLimit(strOrEmpty(data.Category), strOrEmpty(data.Title), strOrEmpty(data.Content)); msg != "" {
+	if msg := blockSizeLimit(strOrEmpty(data.Category), strOrEmpty(data.Title), strOrEmpty(data.Content), data.Tags); msg != "" {
 		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{
 			"success": false, "error": msg,
 		})
@@ -1718,6 +1718,9 @@ func (h *ManageHandler) handleApiKeyCreate(w http.ResponseWriter, r *http.Reques
 			writeJSON(w, http.StatusTooManyRequests, map[string]any{"success": false, "error": "tenant key quota exceeded"})
 		case errors.Is(err, store.ErrTenantNotFound):
 			writeJSON(w, http.StatusNotFound, map[string]any{"success": false, "error": "tenant not found"})
+		case errors.Is(err, store.ErrTenantOffboarding):
+			// The binding tenant's delete has begun (issue #593).
+			writeJSON(w, http.StatusConflict, map[string]any{"success": false, "error": tenantOffboardingMsg})
 		case errors.Is(err, store.ErrWriteScopeNotAllowed):
 			// 078 (E4b) path (a): a write_scope ⊄ allowed_scopes ∪ {home_scope} — a
 			// blind-writer. Client error, not a 500 (mirrors the reserved-scope 400).

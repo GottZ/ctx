@@ -1,6 +1,9 @@
 package store
 
 import (
+	"fmt"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -114,131 +117,95 @@ func TestExpandDimensions_Quarter(t *testing.T) {
 	}
 }
 
-func TestBuildTemporalBatch_EmptyDates(t *testing.T) {
-	batch, count := BuildTemporalBatch("block-123", nil)
-
-	if count != 2 {
-		t.Fatalf("sentinel path: expected query count 2, got %d", count)
+// temporalBatchRows are the rows the insert of a BuildTemporalBatch batch
+// writes, "dimension=value@source_time" in array order, and the batch's
+// statement count (issue #451: the DELETE and one insert of all rows).
+func temporalBatchRows(t *testing.T, blockID string, times []time.Time, links ...[]string) ([]string, int) {
+	t.Helper()
+	batch, count := BuildTemporalBatch(blockID, times, links...)
+	if q := batch.QueuedQueries[0]; !strings.HasPrefix(q.SQL, "DELETE FROM context_temporal") || q.Arguments[0] != blockID {
+		t.Fatalf("first statement %q %v, want the DELETE of the block's rows", q.SQL, q.Arguments)
 	}
-	if batch.Len() != 2 {
-		t.Fatalf("sentinel path: expected batch len 2, got %d", batch.Len())
+	if count == 1 {
+		return nil, count
+	}
+	q := batch.QueuedQueries[1]
+	if q.SQL != temporalInsertSQL || q.Arguments[0] != blockID {
+		t.Fatalf("second statement %q, want temporalInsertSQL for the block", q.SQL)
+	}
+	dims, vals, srcs := q.Arguments[1].([]string), q.Arguments[2].([]string), q.Arguments[3].([]time.Time)
+	if len(dims) != len(vals) || len(dims) != len(srcs) {
+		t.Fatalf("arrays of %d, %d and %d elements", len(dims), len(vals), len(srcs))
+	}
+	rows := make([]string, len(dims))
+	for i := range dims {
+		rows[i] = dims[i] + "=" + vals[i] + "@" + srcs[i].UTC().Format(time.RFC3339)
+	}
+	return rows, count
+}
+
+func TestBuildTemporalBatch_EmptyDates(t *testing.T) {
+	// nil and an empty slice: the sentinel row
+	for _, times := range [][]time.Time{nil, {}} {
+		rows, count := temporalBatchRows(t, "block-123", times)
+		if count != 2 || !slices.Equal(rows, []string{"_none=@1970-01-01T00:00:00Z"}) {
+			t.Fatalf("sentinel path: %d statements, rows %v, want 2 and the sentinel", count, rows)
+		}
 	}
 }
 
 func TestBuildTemporalBatch_WithDates(t *testing.T) {
-	tests := []struct {
-		name      string
-		dates     []time.Time
-		wantCount int
-	}{
-		{
-			name:      "1 date = 1 DELETE + 8 INSERTs",
-			dates:     []time.Time{time.Date(2026, 3, 29, 0, 0, 0, 0, time.UTC)},
-			wantCount: 9,
-		},
-		{
-			name: "3 dates = 1 DELETE + 24 INSERTs",
-			dates: []time.Time{
-				time.Date(2026, 1, 15, 0, 0, 0, 0, time.UTC),
-				time.Date(2026, 6, 20, 0, 0, 0, 0, time.UTC),
-				time.Date(2026, 12, 31, 0, 0, 0, 0, time.UTC),
-			},
-			wantCount: 25,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			batch, count := BuildTemporalBatch("block-456", tt.dates)
-
-			if count != tt.wantCount {
-				t.Errorf("query count: got %d, want %d", count, tt.wantCount)
-			}
-			if batch.Len() != tt.wantCount {
-				t.Errorf("batch len: got %d, want %d", batch.Len(), tt.wantCount)
-			}
-		})
-	}
-}
-
-func TestPopulateTemporal_SentinelPath(t *testing.T) {
-	// Verify that the sentinel path produces exactly the right batch structure.
-	// We can't call PopulateTemporal without a DB, but BuildTemporalBatch
-	// captures the exact same logic.
-
-	// Empty slice (not nil) should also trigger sentinel
-	batch, count := BuildTemporalBatch("block-sentinel", []time.Time{})
-	if count != 2 {
-		t.Fatalf("empty slice: expected query count 2, got %d", count)
-	}
-	if batch.Len() != 2 {
-		t.Fatalf("empty slice: expected batch len 2, got %d", batch.Len())
-	}
-
-	// nil slice should also trigger sentinel
-	batch2, count2 := BuildTemporalBatch("block-sentinel-nil", nil)
-	if count2 != 2 {
-		t.Fatalf("nil slice: expected query count 2, got %d", count2)
-	}
-	if batch2.Len() != 2 {
-		t.Fatalf("nil slice: expected batch len 2, got %d", batch2.Len())
+	// One insert for any number of dates: 8 rows per date, in order.
+	for _, n := range []int{1, 3, 155} {
+		var dates []time.Time
+		for i := range n {
+			dates = append(dates, time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC).AddDate(0, 0, i))
+		}
+		rows, count := temporalBatchRows(t, "block-456", dates)
+		if count != 2 || len(rows) != 8*n {
+			t.Fatalf("%d dates: %d statements and %d rows, want 2 and %d", n, count, len(rows), 8*n)
+		}
+		if rows[0] != "year=2026@2026-01-01T00:00:00Z" || rows[8*n-1] != fmt.Sprintf("daily=0@%s", dates[n-1].Format(time.RFC3339)) {
+			t.Fatalf("%d dates: rows start %q, end %q", n, rows[0], rows[8*n-1])
+		}
 	}
 }
 
 // --- Link Dimension Tests ---.
 
 func TestBuildTemporalBatch_WithLinks(t *testing.T) {
-	// 1 date (8 dims) + 2 links = 1 DELETE + 8 + 2 = 11
+	// 1 date (8 dims) + 2 links, all in the one insert
 	dates := []time.Time{time.Date(2026, 3, 29, 0, 0, 0, 0, time.UTC)}
-	links := []string{"Projektnotiz", "Architecture"}
-	batch, count := BuildTemporalBatch("block-link", dates, links)
-
-	want := 11 // 1 DELETE + 8 temporal + 2 links
-	if count != want {
-		t.Fatalf("expected %d queries, got %d", want, count)
-	}
-	if batch.Len() != want {
-		t.Fatalf("expected batch len %d, got %d", want, batch.Len())
+	rows, count := temporalBatchRows(t, "block-link", dates, []string{"Projektnotiz", "Architecture"})
+	if count != 2 || len(rows) != 10 || rows[8] != "link=Projektnotiz@1970-01-01T00:00:00Z" || rows[9] != "link=Architecture@1970-01-01T00:00:00Z" {
+		t.Fatalf("%d statements, rows %v", count, rows)
 	}
 }
 
 func TestBuildTemporalBatch_LinksOnly(t *testing.T) {
-	// 0 dates + 3 links = 1 DELETE + 3 links = 4
-	links := []string{"A", "B", "C"}
-	batch, count := BuildTemporalBatch("block-links-only", nil, links)
-
-	want := 4 // 1 DELETE + 3 links
-	if count != want {
-		t.Fatalf("expected %d queries, got %d", want, count)
-	}
-	if batch.Len() != want {
-		t.Fatalf("expected batch len %d, got %d", want, batch.Len())
+	// 0 dates + 3 links: no sentinel
+	rows, count := temporalBatchRows(t, "block-links-only", nil, []string{"A", "B", "C"})
+	if count != 2 || !slices.Equal(rows, []string{"link=A@1970-01-01T00:00:00Z", "link=B@1970-01-01T00:00:00Z", "link=C@1970-01-01T00:00:00Z"}) {
+		t.Fatalf("%d statements, rows %v", count, rows)
 	}
 }
 
 func TestBuildTemporalBatch_EmptyLinks(t *testing.T) {
-	// 0 dates + 0 links = sentinel (2 queries)
-	batch, count := BuildTemporalBatch("block-empty", nil, []string{})
-
-	if count != 2 {
-		t.Fatalf("expected sentinel (2 queries), got %d", count)
-	}
-	if batch.Len() != 2 {
-		t.Fatalf("expected batch len 2, got %d", batch.Len())
+	// 0 dates + 0 links = sentinel
+	rows, count := temporalBatchRows(t, "block-empty", nil, []string{})
+	if count != 2 || !slices.Equal(rows, []string{"_none=@1970-01-01T00:00:00Z"}) {
+		t.Fatalf("%d statements, rows %v, want the sentinel", count, rows)
 	}
 }
 
 func TestBuildTemporalBatch_LinksSkipEmpty(t *testing.T) {
-	// Empty strings in links should be skipped
-	links := []string{"Valid", "", "Also Valid", ""}
-	batch, count := BuildTemporalBatch("block-skip", nil, links)
-
-	want := 3 // 1 DELETE + 2 valid links
-	if count != want {
-		t.Fatalf("expected %d queries, got %d", want, count)
+	// Empty strings in links are skipped; links of only empty strings write no row
+	rows, count := temporalBatchRows(t, "block-skip", nil, []string{"Valid", "", "Also Valid", ""})
+	if count != 2 || !slices.Equal(rows, []string{"link=Valid@1970-01-01T00:00:00Z", "link=Also Valid@1970-01-01T00:00:00Z"}) {
+		t.Fatalf("%d statements, rows %v", count, rows)
 	}
-	if batch.Len() != want {
-		t.Fatalf("expected batch len %d, got %d", want, batch.Len())
+	if rows, count := temporalBatchRows(t, "block-skip-all", nil, []string{"", ""}); count != 1 || rows != nil {
+		t.Fatalf("only empty links: %d statements, rows %v, want the DELETE alone", count, rows)
 	}
 }
 

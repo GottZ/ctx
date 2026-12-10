@@ -380,16 +380,26 @@ func expiryInPast(at *time.Time) bool {
 // lockTenantRow locks the tenant row FOR UPDATE — the one serialisation point
 // of every write that can raise the tenant's active-consumer count (create,
 // reactivation) — and returns its max_model_consumers (nil = unlimited).
-// missing is the error of an absent or malformed tenant.
+// missing is the error of an absent or malformed tenant. A tenant whose delete
+// has begun takes no new consumer and no reactivation: ErrTenantOffboarding
+// (issue #593). The delete's key step deletes the tenant's consumers, and one
+// created after it stopped the delete at the tenant row (RESTRICT, 23001);
+// the lock waits for the delete's mark, as in lockAssignableTenant.
 func lockTenantRow(ctx context.Context, tx pgx.Tx, tenantID string, missing error) (*int, error) {
-	var limit *int
+	var (
+		limit  *int
+		status string
+	)
 	if err := tx.QueryRow(ctx,
-		`SELECT max_model_consumers FROM context_tenants WHERE id = $1::uuid FOR UPDATE`,
-		tenantID).Scan(&limit); err != nil {
+		`SELECT max_model_consumers, status FROM context_tenants WHERE id = $1::uuid FOR UPDATE`,
+		tenantID).Scan(&limit, &status); err != nil {
 		if pgxdb.AbsentOrMalformed(err) {
 			return nil, missing
 		}
 		return nil, fmt.Errorf("model_consumers: tenant lock: %w", err)
+	}
+	if status == tenantStatusOffboarding {
+		return nil, ErrTenantOffboarding
 	}
 	return limit, nil
 }

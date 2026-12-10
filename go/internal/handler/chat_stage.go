@@ -294,5 +294,5 @@ func stageUpdateShapeReject(id string, data store.UpdateBlockData) string {
 	if f := updateNULField(data); f != "" {
 		return f + " " + nulFieldMessage
 	}
-	return blockSizeLimit(strOrEmpty(data.Category), strOrEmpty(data.Title), strOrEmpty(data.Content))
+	return blockSizeLimit(strOrEmpty(data.Category), strOrEmpty(data.Title), strOrEmpty(data.Content), data.Tags)
 }

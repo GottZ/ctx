@@ -234,6 +234,10 @@ func writeProvisionError(w http.ResponseWriter, err error) {
 		writeJSON(w, http.StatusConflict, map[string]any{"success": false, "error": "initial scope already exists"})
 	case errors.Is(err, store.ErrProjectExists):
 		writeJSON(w, http.StatusConflict, map[string]any{"success": false, "error": "project identity already registered"})
+	case errors.Is(err, store.ErrTenantOffboarding):
+		// The tenant of the identity's project, or the one that holds the slug,
+		// is being deleted (issue #593, point 8).
+		writeJSON(w, http.StatusConflict, map[string]any{"success": false, "error": tenantOffboardingMsg})
 	default:
 		logResponseError(w, "provision: compound failed", "error", err)
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": "provision failed"})

@@ -34,6 +34,14 @@ import (
 	"github.com/GottZ/ctx/internal/testdb"
 )
 
+// startBackfillArm runs s.runEmbedBackfillLoop under startLoop: the returned
+// stop cancels the loop and waits until it has returned, and the test's
+// cleanup calls it as well.
+func startBackfillArm(t *testing.T, ctx context.Context, s *Scheduler) (stop func()) {
+	t.Helper()
+	return startLoop(t, ctx, s.runEmbedBackfillLoop)
+}
+
 func TestEmbedBackfillArm_RunsWithoutDream_Integration(t *testing.T) {
 	if testing.Short() {
 		t.Skip("integration test")
@@ -74,9 +82,8 @@ func TestEmbedBackfillArm_RunsWithoutDream_Integration(t *testing.T) {
 		seedPendingBlock(t, pool, "arm-pending-normal", time.Hour)
 		defer clearBlocks(t, pool)
 
-		armCtx, stop := context.WithCancel(ctx)
+		stop := startBackfillArm(t, ctx, s)
 		defer stop()
-		go s.runEmbedBackfillLoop(armCtx)
 
 		if !waitEmbedded(t, 5*time.Second) {
 			t.Fatalf("block still pending after 5 s: the dedicated arm did not embed it (pending=%d)", pendingCount(t, pool))
@@ -99,9 +106,8 @@ func TestEmbedBackfillArm_RunsWithoutDream_Integration(t *testing.T) {
 		}
 		t.Cleanup(func() { _, _ = pool.Exec(ctx, `DELETE FROM context_embed_failures WHERE block_id = $1`, blockID) })
 
-		armCtx, stop := context.WithCancel(ctx)
+		stop := startBackfillArm(t, ctx, s)
 		defer stop()
-		go s.runEmbedBackfillLoop(armCtx)
 
 		if !waitEmbedded(t, 5*time.Second) {
 			t.Fatalf("caller_timeout block still pending after 5 s: the arm must pick it at once, not after a backoff")
@@ -154,9 +160,8 @@ func TestEmbedBackfillArm_RunsWithoutDream_Integration(t *testing.T) {
 			return tenants
 		}
 
-		armCtx, stop := context.WithCancel(ctx)
+		stop := startBackfillArm(t, ctx, sMT)
 		defer stop()
-		go sMT.runEmbedBackfillLoop(armCtx)
 
 		// Six intervals of T-only iteration: the U block must stay untouched.
 		time.Sleep(600 * time.Millisecond)
@@ -185,9 +190,8 @@ func TestEmbedBackfillArm_RunsWithoutDream_Integration(t *testing.T) {
 		sOff := NewScheduler(pool, config.NewStore(&off), bpool, StartupConfig{DreamEnabled: false})
 		sOff.SetDispatcher(d)
 
-		armCtx, stop := context.WithCancel(ctx)
+		stop := startBackfillArm(t, ctx, sOff)
 		defer stop()
-		go sOff.runEmbedBackfillLoop(armCtx)
 
 		time.Sleep(600 * time.Millisecond)
 		if got := pendingCount(t, pool); got != 1 {
@@ -258,9 +262,8 @@ func TestEmbedBackfillArm_Pacing_Integration(t *testing.T) {
 		youngID := seedContent(t, "pacing-young", "short", time.Hour)
 
 		s := newArm(t, headOfLineEmbedServer(t).URL, 50)
-		armCtx, stop := context.WithCancel(ctx)
+		stop := startBackfillArm(t, ctx, s)
 		defer stop()
-		go s.runEmbedBackfillLoop(armCtx)
 
 		deadline := time.Now().Add(5 * time.Second)
 		for !embedded(t, youngID) && time.Now().Before(deadline) {
@@ -292,9 +295,8 @@ func TestEmbedBackfillArm_Pacing_Integration(t *testing.T) {
 		seedContent(t, "pacing-down-b", "short", time.Hour)
 
 		s := newArm(t, down.URL, 0)
-		armCtx, stop := context.WithCancel(ctx)
+		stop := startBackfillArm(t, ctx, s)
 		defer stop()
-		go s.runEmbedBackfillLoop(armCtx)
 
 		time.Sleep(1500 * time.Millisecond)
 		if got := hits.Load(); got != 1 {
@@ -336,9 +338,11 @@ func TestEmbedBackfillArm_IntervalHotReload_Integration(t *testing.T) {
 	s := NewScheduler(pool, st, bpool, StartupConfig{DreamEnabled: false})
 	s.SetDispatcher(d)
 
-	armCtx, stop := context.WithCancel(ctx)
-	defer stop()
-	go s.runEmbedBackfillLoop(armCtx)
+	// The loop reads backfillArmPoll on every slice: startBackfillArm's
+	// cleanup stops it and waits for it to return before the cleanup above
+	// restores the variable (cleanups run last registered first). Without the
+	// join that write raced the loop's last read under -race (issue #369).
+	startBackfillArm(t, ctx, s)
 
 	// Nothing pending: the first pick is empty and the arm enters its
 	// one-hour idle wait.

@@ -1296,15 +1296,25 @@ REPLIED_MARK = "SOMEONE-ELSES-MESSAGE-4726"
 REPLIED_FILE_MARK = "SOMEONE-ELSES-TEXT-ATTACHMENT-4727"
 
 
-def test_the_message_a_member_replies_to_and_its_text_attachments_reach_the_turn_without_channel_history(
-        hermes, tmp_path, monkeypatch):
+@pytest.mark.parametrize("author", ["someone_else", "the_member"])
+def test_the_message_a_member_replies_to_joins_the_turn_without_channel_history_its_text_file_inlined_or_noted_by_path(
+        hermes, tmp_path, monkeypatch, author):
     """Without the plugin, facts for the documentation: what ``history_backfill: false`` does not keep out. A
     member's reply brings the text of the message replied to (Hermes' reply pointer, added after the expansion)
-    and the text of that message's text attachments (the adapter inlines them into the member's message, before
-    the expansion) into the member's turn, also when someone else wrote it; no channel history joins it."""
+    into the member's turn, also when someone else wrote it; no channel history joins it. The text of that
+    message's text attachments joins it too (the adapter inlines them into the member's message, before the
+    expansion, under a note that says so) on Hermes 1.0.0 and earlier and on main before 2026-12-09, whose
+    attachment step takes no ``files_only``. Since NousResearch/hermes-agent#165870 (main, 2026-12-09) a file
+    attached to a message someone else wrote is cached and noted by path instead, under a note that says its
+    content is not inlined; a file the member wrote is still inlined."""
+    import inspect
+
     _test_home(tmp_path, monkeypatch)
     w = build_world(hermes, tmp_path, monkeypatch)
     calls = _backfilling(w, monkeypatch)
+    inlines_others_files = "files_only" not in inspect.signature(
+        type(w.adapter)._collect_attachment_media).parameters
+    inlined = author == "the_member" or inlines_others_files
 
     async def read():
         return f"{REPLIED_FILE_MARK}\n".encode()
@@ -1315,14 +1325,15 @@ def test_the_message_a_member_replies_to_and_its_text_attachments_reach_the_turn
     attachment = SimpleNamespace(id=940000000000000077, filename="notes.txt", content_type="text/plain",
                                  size=len(REPLIED_FILE_MARK) + 1, url="https://cdn.example.invalid/notes.txt",
                                  read=read)
-    other = message(w, w.d.role_holder, w.d.channel, 393, REPLIED_MARK, mention=False)
+    writer = w.d.role_holder if author == "someone_else" else w.d.member
+    other = message(w, writer, w.d.channel, 393, REPLIED_MARK, mention=False)
     other.attachments = [attachment]
     reply = message(w, w.d.member, w.d.channel, 394, "what does this say?")
     reply.reference = SimpleNamespace(message_id=393, channel_id=int(w.d.channel.id), guild_id=int(w.d.guild.id),
                                       resolved=other, cached_message=other, fail_if_not_exists=False)
     event = event_for(w, reply)
     assert event.reply_to_text and REPLIED_MARK in event.reply_to_text
-    assert REPLIED_FILE_MARK in event.text                                # inlined before the expansion
+    assert (REPLIED_FILE_MARK in event.text) is inlined                  # inlined before the expansion
 
     async def context_length(source, session_key):
         return 100000
@@ -1331,7 +1342,11 @@ def test_the_message_a_member_replies_to_and_its_text_attachments_reach_the_turn
     monkeypatch.setattr(w.runner, "_inbound_model_context_length", context_length, raising=False)
     turn = str(asyncio.run(w.runner._prepare_profile_scoped_inbound_message_text(
         event=event, source=event.source, history=[])) or "")
-    assert REPLIED_MARK in turn and REPLIED_FILE_MARK in turn
+    assert REPLIED_MARK in turn and (REPLIED_FILE_MARK in turn) is inlined
+    if inlined:
+        assert "included below" in turn, turn[:600]
+    else:                                                                # the cached file, named by its path
+        assert any(str(u) in turn for u in event.media_urls) and "not inlined here" in turn, turn[:600]
     assert calls == [] and not getattr(event, "channel_context", None) and BACKFILL_MARK not in turn
 
 

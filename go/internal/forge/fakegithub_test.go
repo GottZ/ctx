@@ -54,6 +54,7 @@ type fakeGitHub struct {
 
 	commentPages atomic.Int64 // comment-listing requests served
 	foreignDials atomic.Int64 // dials to a host other than the fake, refused
+	syncCalls    atomic.Int64 // calls a run made on syncClient (fakegithub_rebase_integration_test.go)
 
 	mu          sync.Mutex
 	issues      []fakeIssue

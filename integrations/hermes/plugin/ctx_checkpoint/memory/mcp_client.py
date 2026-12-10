@@ -322,11 +322,18 @@ _NOT_THROUGH_HOST = object()
 
 
 def _interrupt_acting_for() -> Any:
-    """Hermes' ``tools.interrupt.acting_for_tid`` ContextVar; ``None`` on a host without it."""
+    """Hermes' ``acting_for_tid`` ContextVar; ``None`` on a host without it.
+
+    It lives in ``tools.context`` on Hermes 0.23.6 and 1.0.0 and in ``tools.interrupt`` on older
+    releases. Hermes' compat finder maps ``tools.interrupt`` to ``tools.context``, but only in a
+    process that installed it; importing the new home first does not depend on the finder."""
     try:
-        from tools.interrupt import acting_for_tid
+        from tools.context import acting_for_tid
     except ImportError:
-        return None
+        try:
+            from tools.interrupt import acting_for_tid
+        except ImportError:
+            return None
     return acting_for_tid
 
 

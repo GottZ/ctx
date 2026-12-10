@@ -159,6 +159,9 @@ type CreateProjectParams struct {
 
 // CreateProject is the atomic compound create (§7-W4 atomicity gate). ONE tx:
 //
+//  0. the tenant row, locked FOR UPDATE: unknown → ErrTenantNotFound, a delete
+//     begun → ErrTenantOffboarding — for a re-init of an existing project too
+//     (issue #593, point 8).
 //  1. idempotency: SELECT the (tenant_id, identity) project FOR UPDATE. If it
 //     exists, return it with created=false — NO scope is assigned (a re-init
 //     leaves no orphan scope) and the caller returns an idempotent 200.
@@ -178,6 +181,17 @@ func CreateProject(ctx context.Context, pool *pgxpool.Pool, p CreateProjectParam
 	if err = pgxdb.Write(ctx, pool,
 		pgxdb.Stages{Begin: "store: create project begin", Commit: "store: create project commit"},
 		func(tx pgx.Tx) error {
+			// 0: the tenant row, locked and read before the idempotency probe (issue
+			// #593, point 8): a re-init of an existing project of a tenant whose
+			// delete has begun is refused like a new create, instead of answering
+			// 200 with a project the delete is about to prune. It is the lock
+			// AssignTenantScopeTx takes in step 2 (taking it again there is a
+			// no-op), so every path of this function locks tenant before project,
+			// the order of the delete.
+			if err := lockAssignableTenant(ctx, tx, p.TenantID); err != nil {
+				return err
+			}
+
 			// 1: idempotency on (tenant_id, identity). FOR UPDATE serialises a concurrent
 			// re-init of the same identity so two callers can not both pass the check and
 			// both assign a scope.

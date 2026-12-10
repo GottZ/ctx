@@ -110,9 +110,8 @@ func TestBackfillTrustHeadOfLine_Integration(t *testing.T) {
 		}
 
 		s := newSched(t, baseCfg(), noCreds)
-		armCtx, stop := context.WithCancel(ctx)
+		stop := startBackfillArm(t, ctx, s)
 		defer stop()
-		go s.runEmbedBackfillLoop(armCtx)
 
 		deadline := time.Now().Add(5 * time.Second)
 		for !isEmbedded(t, pool, youngID) && time.Now().Before(deadline) {

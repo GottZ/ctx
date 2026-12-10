@@ -214,8 +214,9 @@ func storeBatchFailureReject(ctx context.Context, err error, reqID string) *writ
 // an issue (constraint), the supersedes classes, an update's identity
 // collision and edit mismatch, an update target that is gone (unknown_block),
 // a parent it cannot hang under (unknown_parent), two items on one block
-// (constraint) — named by its position in the caller's list. nil when err is
-// no such refusal (a fault).
+// (constraint), a tag over the cap the store refused (size_cap, through
+// updateFailureReject) — named by its position in the caller's list. nil when
+// err is no such refusal (a fault).
 func storeBatchRefusal(err error) *writeReject {
 	var itemErr *store.BatchItemError
 	if !errors.As(err, &itemErr) {
@@ -359,7 +360,7 @@ func gateUpdateItem(ctx context.Context, pool *pgxpool.Pool, set *blocktype.Set,
 	if err := store.CheckUpdatePatch(u.Data); err != nil {
 		return "", classInvalidBody.reject(err.Error())
 	}
-	if msg := blockSizeLimit(strOrEmpty(u.Data.Category), strOrEmpty(u.Data.Title), strOrEmpty(u.Data.Content)); msg != "" {
+	if msg := blockSizeLimit(strOrEmpty(u.Data.Category), strOrEmpty(u.Data.Title), strOrEmpty(u.Data.Content), u.Data.Tags); msg != "" {
 		return "", classSizeCap.reject(msg)
 	}
 	if rej := updateClaimRejectSet(set, u.Data); rej != nil {

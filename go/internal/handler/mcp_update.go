@@ -266,7 +266,7 @@ func mcpUpdateHandler(cfg MCPConfig) mcp.ToolHandlerFor[updateInput, any] {
 			return errResult(err.Error()), nil, nil
 		}
 		// Size limits — same gate as the direct store path (REST parity).
-		if msg := blockSizeLimit(strOrEmpty(data.Category), strOrEmpty(data.Title), strOrEmpty(data.Content)); msg != "" {
+		if msg := blockSizeLimit(strOrEmpty(data.Category), strOrEmpty(data.Title), strOrEmpty(data.Content), data.Tags); msg != "" {
 			return errResult(msg), nil, nil
 		}
 		// One registry snapshot per call, for the claim gates — resolved only

@@ -179,7 +179,7 @@ func TestTheCursorOfAPageAppliedAtTheDeadlineIsSaved(t *testing.T) {
 		fakeIssue{Number: 6, Updated: t0.Add(2 * time.Second), Title: "issue 6", Body: "forge body"})
 	ap := e.applier(e.pool)
 	start := time.Now()
-	m := mgr(e.pool, okTenant, okPolicy, e.gh.client(), func(ctx context.Context, p store.ProjectRow, issues []IssueRemote) (ApplyResult, error) {
+	m := mgr(e.pool, okTenant, okPolicy, e.gh.syncClient(), func(ctx context.Context, p store.ProjectRow, issues []IssueRemote) (ApplyResult, error) {
 		res, err := ap.ApplyIssues(ctx, p, issues)
 		if len(issues) == 1 && issues[0].Number == 5 {
 			time.Sleep(time.Until(start.Add(deadline + 300*time.Millisecond)))
