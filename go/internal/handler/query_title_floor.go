@@ -190,7 +190,8 @@ func containsWithoutCuttingANumber(t, q string) bool {
 // runbook") moves nothing — the two ways a stripped phrase could otherwise
 // turn a topic into a title. Of twins whose titles fold
 // to the rest, the one whose title equals the rest as typed (typedRest) is that
-// one candidate, when it is the only one, then the one whose title equals the
+// one candidate, when it is the only one (two such titles name nothing, not
+// the twin without the marks), then the one whose title equals the
 // rest without its enclosing pair of marks (typedForm), as on the path without
 // a phrase (show me "Notes v1?" names the title "Notes v1?" in its marks, not
 // its twin without them); otherwise the twins name nothing.
@@ -235,6 +236,8 @@ func phraseNamed(results []rrf.SearchResult, q, question string) int {
 			return match
 		case exactN == 1:
 			return exact
+		case exactN > 1:
+			return -1
 		case bareN == 1:
 			return bare
 		}

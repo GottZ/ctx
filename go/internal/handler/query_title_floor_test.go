@@ -545,3 +545,20 @@ func TestFloorTitleMatchPhraseTwinThatCarriesTheMarks(t *testing.T) {
 		})
 	}
 }
+
+// Issue #528: behind a leading phrase a twin is placed only when exactly one
+// candidate equals the rest — also in the form as typed. Two titles that equal
+// show me "Notes v1?" as typed (they differ in case only, e.g. the same note in
+// two read scopes) name nothing, rather than the twin without the marks; the
+// path without a phrase keeps the first of them, which stands first already.
+func TestFloorTitleMatchPhraseTwoTitlesAsTypedNameNothing(t *testing.T) {
+	in := titleFloorList("\"NOTES V1?\"", "Notes v1?", "b", "\"Notes v1?\"")
+	if out := floorTitleMatch(in, "show me \"Notes v1?\"", nil); titleFloorIDs(out) != titleFloorIDs(in) {
+		t.Errorf("order %s, want it unchanged", titleFloorIDs(out))
+	}
+	// One title as typed among the twins is still the named block.
+	in = titleFloorList("a", "Notes v1?", "b", "\"Notes v1?\"", "NOTES V1")
+	if out := floorTitleMatch(in, "show me \"Notes v1?\"", nil); out[0].Title != "\"Notes v1?\"" {
+		t.Errorf("first %q, want %q", out[0].Title, "\"Notes v1?\"")
+	}
+}
