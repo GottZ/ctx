@@ -103,7 +103,8 @@ func TestSyncPullReachesEveryPage(t *testing.T) {
 // one exists, is set here directly. Before PR #610 the run failed on the
 // first request, which had gone out over plain http with the token; the run
 // now checks the row as the API checks a write (store.CheckForgeConfig) and
-// ends before any request, and last_error tells the operator what to set.
+// ends before any request; the project's sync_status and last_error tell the
+// operator what to set, with a backoff, as the failed request did.
 func TestSyncAPIBaseUpgradeNamesTheFix(t *testing.T) {
 	if testing.Short() {
 		t.Skip("integration test")
@@ -135,6 +136,12 @@ func TestSyncAPIBaseUpgradeNamesTheFix(t *testing.T) {
 	}
 	if strings.Contains(st.LastError, upgradeHost) || strings.Contains(st.LastError, "pat-474") {
 		t.Fatalf("last_error %q carries the host or the token", st.LastError)
+	}
+	// The project shows it where GET /api/project/{id}/sync and the CLI read
+	// it, as it did when the first request failed (review of PR #610).
+	got, err := store.GetProjectByID(context.Background(), pool, proj.ID)
+	if err != nil || got == nil || got.SyncStatus != "error" || got.LastError == nil || *got.LastError != st.LastError || got.BackoffUntil == nil {
+		t.Fatalf("project row %+v (%v): want sync_status error, last_error %q and a backoff", got, err, st.LastError)
 	}
 }
 

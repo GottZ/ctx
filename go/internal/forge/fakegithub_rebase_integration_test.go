@@ -11,6 +11,7 @@ package forge
 import (
 	"context"
 	"fmt"
+	"sync/atomic"
 	"time"
 )
 
@@ -20,17 +21,19 @@ const fakeRowAPIBase = "https://ghe.example.com/api/v3"
 
 // syncClient is the production client pointed at the fake (client), for a
 // run that read fakeRowAPIBase from its row. A call for any other api_base
-// fails without a request.
+// fails without a request. Every call is counted in syncCalls.
 func (f *fakeGitHub) syncClient() Forge {
-	return rebasedForge{inner: f.client(), to: f.srv.URL}
+	return rebasedForge{inner: f.client(), to: f.srv.URL, calls: &f.syncCalls}
 }
 
 type rebasedForge struct {
 	inner Forge
 	to    string
+	calls *atomic.Int64
 }
 
 func (r rebasedForge) at(repo RepoRef) (RepoRef, error) {
+	r.calls.Add(1)
 	if repo.APIBase != fakeRowAPIBase {
 		return repo, fmt.Errorf("rebased fake forge: the run addressed api_base %q, not the row's %q", repo.APIBase, fakeRowAPIBase)
 	}

@@ -399,7 +399,7 @@ func (m *SyncManager) runSync(base context.Context, project store.ProjectRow, dr
 	}
 	repo, err := repoRefFromForge(project.Forge)
 	if err != nil {
-		m.finish(project.ID, runID, err.Error(), true, false)
+		m.configRefused(base, project.ID, runID, backoffN, err)
 		return
 	}
 	client := m.newForge(token)
@@ -925,7 +925,31 @@ func (m *SyncManager) handleWireError(ctx context.Context, projectID, runID stri
 	default:
 		until = m.clock().Add(expBackoff(backoffN))
 	}
-	msg := sanitizeErr(err)
+	m.failRun(ctx, projectID, runID, backoffN, sanitizeErr(err), until)
+}
+
+// configRefused ends a run whose stored forge config the run refuses
+// (repoRefFromForge: the project API's check, a key in two spellings, no
+// owner or repo, another kind) before its first request, the way a failed
+// request ends one: the project reads sync_status error with the refusal in
+// last_error — what GET /api/project/{id}/sync answers at the top and the
+// CLI prints — backoff_until is stamped after the same exponential schedule
+// and backoff_n grows. Before, such a run wrote its text to the run only, and
+// the project kept the state of its last run (review of PR #610); a row with
+// an http api_base had shown its error on the project, through the request
+// that went out over plain http first. The text is the refusal's own: fixed
+// text that carries nothing of the value. sanitizeErr would read "sync wire
+// error" for the refusals that are no configError (no owner or repo, an
+// unreadable config). A PATCH that sets forge right lets the next run clear
+// the state, as a run that syncs does.
+func (m *SyncManager) configRefused(ctx context.Context, projectID, runID string, backoffN int, err error) {
+	m.failRun(ctx, projectID, runID, backoffN, err.Error(), m.clock().Add(expBackoff(backoffN)))
+}
+
+// failRun stamps a run that failed on the project — sync_status error, msg in
+// last_error, backoff_until, backoff_n one more — and finishes it as a clean
+// abort with the backoff set.
+func (m *SyncManager) failRun(ctx context.Context, projectID, runID string, backoffN int, msg string, until time.Time) {
 	_ = store.SetProjectSyncState(ctx, m.pool, projectID, store.SyncStatePatch{
 		SyncStatus: strptr("error"), LastError: &msg, BackoffUntil: &until,
 	})
@@ -1071,7 +1095,7 @@ func pushThrottleKey(forge json.RawMessage, token string) string {
 // It checks the values as the project API checks a write
 // (store.CheckForgeConfig, review of PR #610): a row written before a rule
 // existed does not sync until forge is set again, and the run ends before
-// its first request with the rule in last_error. Before, the run checked a
+// its first request with the rule in last_error (configRefused). Before, the run checked a
 // stored api_base for credentials and a query or a fragment only; an http
 // api_base, a host form the API refuses, or an owner or a repo that carries
 // the request to another path went out with the token.

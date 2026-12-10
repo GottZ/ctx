@@ -55,9 +55,9 @@ func TestCheckForgeConfigTable(t *testing.T) {
 	}
 }
 
-// A refusal names the key and the rule, and its message carries nothing of
-// the value: the project API answers with it, the sync run's last_error
-// names it.
+// A refusal names its rule, and its message names the key and carries
+// nothing of the value: the project API answers with it, the sync run's
+// last_error names it.
 func TestCheckForgeConfigNamesKeyAndRule(t *testing.T) {
 	for _, tc := range []struct {
 		c    ForgeConfig
@@ -82,8 +82,8 @@ func TestCheckForgeConfigNamesKeyAndRule(t *testing.T) {
 			t.Errorf("%+v: %v, want a *ForgeValueError", tc.c, err)
 			continue
 		}
-		if fe.Key != tc.key || fe.Rule != tc.rule {
-			t.Errorf("%+v: key %q rule %d, want key %q rule %d", tc.c, fe.Key, fe.Rule, tc.key, tc.rule)
+		if fe.Rule != tc.rule {
+			t.Errorf("%+v: rule %d, want rule %d", tc.c, fe.Rule, tc.rule)
 		}
 		if !strings.HasPrefix(fe.Error(), "forge."+tc.key+" ") || strings.Contains(fe.Error(), "secret") {
 			t.Errorf("%+v: message %q, want it to name forge.%s and nothing of the value", tc.c, fe.Error(), tc.key)

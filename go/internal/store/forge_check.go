@@ -38,12 +38,11 @@ const (
 )
 
 // ForgeValueError is the refusal of CheckForgeConfig: the rule a value
-// breaks, the key it sits under, and a fixed message — the project API's 422
-// text, which the sync run's last_error repeats. The message names the key,
-// never the value.
+// breaks and a fixed message — the project API's 422 text, which the sync
+// run's last_error repeats. The message begins with the key ("forge.owner …")
+// and carries nothing of the value.
 type ForgeValueError struct {
 	Rule ForgeRule
-	Key  string
 	msg  string
 }
 
@@ -84,14 +83,14 @@ func (e *ForgeValueError) Error() string { return e.msg }
 func CheckForgeConfig(c ForgeConfig) error {
 	for _, v := range [...]struct{ key, val string }{{"kind", c.Kind}, {"owner", c.Owner}, {"repo", c.Repo}, {"api_base", c.APIBase}} {
 		if strings.IndexFunc(v.val, unicode.IsControl) >= 0 {
-			return &ForgeValueError{ForgeControlCharacter, v.key, "forge." + v.key + " must not contain control characters"}
+			return &ForgeValueError{ForgeControlCharacter, "forge." + v.key + " must not contain control characters"}
 		}
 	}
 	if c.Owner != "" && !isForgeOwnerName(c.Owner) {
-		return &ForgeValueError{ForgeOwnerName, "owner", "forge.owner must be a GitHub owner name: letters, digits, '-' and '_', beginning with a letter or a digit, at most 39 characters"}
+		return &ForgeValueError{ForgeOwnerName, "forge.owner must be a GitHub owner name: letters, digits, '-' and '_', beginning with a letter or a digit, at most 39 characters"}
 	}
 	if c.Repo != "" && !isForgeRepoName(c.Repo) {
-		return &ForgeValueError{ForgeRepoName, "repo", "forge.repo must be a repository name: letters, digits, '.', '_' and '-', at most 100 characters, not '.' or '..'"}
+		return &ForgeValueError{ForgeRepoName, "forge.repo must be a repository name: letters, digits, '.', '_' and '-', at most 100 characters, not '.' or '..'"}
 	}
 	if c.APIBase == "" {
 		return nil
@@ -100,7 +99,7 @@ func CheckForgeConfig(c ForgeConfig) error {
 }
 
 func checkForgeAPIBase(s string) error {
-	refuse := func(rule ForgeRule, msg string) error { return &ForgeValueError{rule, "api_base", msg} }
+	refuse := func(rule ForgeRule, msg string) error { return &ForgeValueError{rule, msg} }
 	if strings.ContainsAny(s, "?#") {
 		return refuse(ForgeAPIBaseQueryFragment, "forge.api_base must not carry a query or a fragment — the client appends the API path to it, which would land in the query or the fragment")
 	}
