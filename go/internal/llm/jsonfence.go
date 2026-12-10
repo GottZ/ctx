@@ -100,16 +100,19 @@ func StripJSONFence(raw string) string {
 // as well as a restatement, and only a guess tells the two apart; objects
 // without their opening bracket (`{...},\n{...}\n]`) mean the first object is
 // one entry of a list. Taking the first value would book a verdict the answer
-// does not stand behind. A
-// further JSON object or array "begins" at a '{' or '[' from which
-// json.Decoder either reads a complete value or runs out of input inside one
-// (a correction the output cap cut off) — input meaning at most the next 256
-// bytes, so 256 bytes of valid JSON in a row count as a value even if a syntax
-// error follows (valueWindow). So `[1]`, `[]`, `{}` and an inline
-// `{"a":2}` in the commentary make the whole answer an error, while brackets
-// that cannot open JSON stay prose: `{id}`, `A[XX]`, `[see above]`,
+// does not stand behind. A further JSON object or array "begins" at a '{' or
+// '[' from which json.Decoder either reads a complete value or runs out of
+// input inside one (a correction the output cap cut off) — input meaning at
+// most the next 256 bytes, so 256 bytes of valid JSON in a row count as a
+// value even if a syntax error follows (valueWindow). So `[1]`, `[]`, `{}` and
+// an inline `{"a":2}` in the commentary make the whole answer an error, while
+// brackets that cannot open JSON stay prose: `{id}`, `A[XX]`, `[see above]`,
 // `[[Some Title]]`, a markdown link. Inline code in single backticks is prose
 // too; any further triple-backtick fence is not, with or without JSON in it.
+// The rule finds a second JSON value, not a second answer: a correction
+// written only in prose ("On reflection, these are unrelated.") or in a
+// notation that is not JSON (single quotes, Python literals, YAML, key: value)
+// is commentary, and the first value is taken.
 // When in doubt the rule refuses: every answer it refuses was a parse error
 // before this helper existed, and a parse error costs a retry where a wrongly
 // accepted answer costs a wrong verdict or the multi-day inert cooldown.

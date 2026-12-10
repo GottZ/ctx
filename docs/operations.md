@@ -185,7 +185,7 @@ The 29 names, to grep an inherited `.env` against — `CTX_CHAT_{HOST,API_KEY,PR
 |---|---|---|---|---|
 | link evaluation (`parseLinks`) | OK | OK | OK for a non-empty value followed by commentary in the sense below — the commentary is dropped, `parse_format` gets a `+tail` suffix; FAIL otherwise | FAIL — parse error, transient cooldown, re-pick |
 | keyword extraction (`parseKeywords`) | OK | OK | OK (regex fallback — tolerant, and correspondingly loose) | OK (same fallback) |
-| recurrence confirm (`parseRecurrence`) | OK | OK | OK for a non-empty verdict object followed by commentary in the sense below — the commentary is dropped; FAIL otherwise | FAIL — same class as evaluation |
+| recurrence confirm (`parseRecurrenceResponse`) | OK | OK | OK for a non-empty verdict object followed by commentary in the sense below — the commentary is dropped; FAIL otherwise | FAIL — same class as evaluation |
 | temporal Phase-2 (`parseTemporalReview`) | OK | OK | FAIL — non-fatal, the finding is dropped and not retried | FAIL — same |
 | daily synthesis | no parser at all — the answer is the report body | | | |
 
@@ -196,7 +196,7 @@ What follows the value — after at most one closing fence — counts as **comme
 | Remainder after the value | Result | Why |
 |---|---|---|
 | prose, a "Reasoning" list, a numbered list | value taken | the shape the tolerance exists for |
-| prose with brackets that cannot open JSON: `{id}`, `A[XX]`, `[see above]`, `[[Some Title]]`, a markdown link | value taken | `json.Decoder` fails on the first byte inside the bracket |
+| prose with brackets that cannot open JSON: `{id}`, `A[XX]`, `[see above]`, `[[Some Title]]`, a markdown link | value taken | `json.Decoder` finds a syntax error inside the window (`{id}` at the first byte, `[[Some Title]]` at the third) |
 | prose with inline code in single backticks | value taken | single backticks are not a fence |
 | `Wait, I used a wrong ID. Let me redo this properly.` and a second fenced array | parse error | a further fence: the model withdrew the first value |
 | prose and a second value inline (`... On reflection: {"verdict": ...}`), complete or cut off | parse error | a further JSON value: a correction, possibly the one that counts |

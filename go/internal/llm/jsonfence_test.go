@@ -84,6 +84,9 @@ func TestLeadingJSONValue(t *testing.T) {
 		{"wiki and markdown links", "[1]\n\nsee [[Some Title]] and [the docs](https://example.org/x)", `[1]`},
 		{"inline code", "{\"a\":1}\n\n**Reasoning:** both touch `parseLinks` and `run_store`.", `{"a":1}`},
 		{"a numbered list", "{\"a\":1}\n\n1. same topic\n2. same day", `{"a":1}`},
+		// Documented limit: a correction without a second JSON value is prose.
+		{"a correction in prose only", "{\"a\":1}\n\nOn reflection, these are unrelated.", `{"a":1}`},
+		{"a correction in non-JSON notation", "{\"a\":1}\n\nCorrected: {'a': 2}", `{"a":1}`},
 
 		// Does not act: nothing follows.
 		{"plain object", `{"a":1}`, `{"a":1}`},
