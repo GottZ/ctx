@@ -300,6 +300,31 @@ func AssignTenantScope(ctx context.Context, pool *pgxpool.Pool, tenantID, scope 
 	return created, nil
 }
 
+// lockAssignableTenant locks the tenant row (FOR UPDATE) and checks it may take
+// a scope: per-tenant serialisation and existence check in one step. No row (or
+// a malformed id → 22P02) → ErrTenantNotFound (404, no oracle). A tenant whose
+// delete has begun takes no further scope (issue #555): the delete read the
+// tenant's scopes right after it marked the tenant offboarding, and prunes
+// those. The row lock waits for that mark (markTenantOffboarding updates the
+// row), so the status read under it is the one the delete acts on: an assign
+// that committed before the mark is in the delete's list, one after it is
+// refused here. CreateProject takes it before its idempotency probe as well
+// (issue #593, point 8), so the lock comes first — tenant before project.
+func lockAssignableTenant(ctx context.Context, tx pgx.Tx, tenantID string) error {
+	var status string
+	if err := tx.QueryRow(ctx,
+		`SELECT status FROM context_tenants WHERE id = $1::uuid FOR UPDATE`, tenantID).Scan(&status); err != nil {
+		if pgxdb.AbsentOrMalformed(err) {
+			return ErrTenantNotFound
+		}
+		return fmt.Errorf("store: lock assignable tenant: %w", err)
+	}
+	if status == tenantStatusOffboarding {
+		return ErrTenantOffboarding
+	}
+	return nil
+}
+
 // AssignTenantScopeTx is the tx-composable core of AssignTenantScope: the same
 // lock → quota-count → insert mechanic, but against a caller-owned transaction
 // (pgx.Tx) instead of beginning its own. The compound tenant-create bootstrap
@@ -310,24 +335,8 @@ func AssignTenantScope(ctx context.Context, pool *pgxpool.Pool, tenantID, scope 
 // pool wrapper (see AssignTenantScope's doc) — only the transaction ownership
 // differs.
 func AssignTenantScopeTx(ctx context.Context, tx pgx.Tx, tenantID, scope string, maxScopes *int) (created bool, err error) {
-	// Lock the owning tenant row: per-tenant serialisation + existence check in one
-	// step. No row (or a malformed id → 22P02) → ErrTenantNotFound (404, no oracle).
-	var status string
-	if err = tx.QueryRow(ctx,
-		`SELECT status FROM context_tenants WHERE id = $1::uuid FOR UPDATE`, tenantID).Scan(&status); err != nil {
-		if pgxdb.AbsentOrMalformed(err) {
-			return false, ErrTenantNotFound
-		}
-		return false, fmt.Errorf("store: assign scope lock: %w", err)
-	}
-	// A tenant whose delete has begun takes no further scope (issue #555): the
-	// delete read the tenant's scopes right after it marked the tenant
-	// offboarding, and prunes those. The row lock above waits for that mark
-	// (markTenantOffboarding updates the row), so the status read under it is
-	// the one the delete acts on: an assign that committed before the mark is
-	// in the delete's list, one after it is refused here.
-	if status == tenantStatusOffboarding {
-		return false, ErrTenantOffboarding
+	if err = lockAssignableTenant(ctx, tx, tenantID); err != nil {
+		return false, err
 	}
 
 	// Quota cap (nil / negative = unlimited). Counted under the lock so it observes
