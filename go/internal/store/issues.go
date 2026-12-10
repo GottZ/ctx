@@ -61,6 +61,9 @@ var (
 	ErrIssueScope = errors.New("store: issue scope not writable")
 	// ErrIssueBody — the body exceeds the persistence cap.
 	ErrIssueBody = errors.New("store: issue body exceeds cap")
+	// ErrIssueTag — a tag exceeds MaxTagBytes (issue #569: the GIN index's entry
+	// limit failed the insert with 54000, which answered 500).
+	ErrIssueTag = errors.New("store: an issue tag exceeds cap")
 	// ErrCommentParentRequired — a comment write carried no parent (a comment is
 	// a required-parent block; creating one orphaned is the §9.1a orphan case).
 	ErrCommentParentRequired = errors.New("store: comment requires a parent issue")
@@ -228,6 +231,9 @@ func InsertIssueBlock(ctx context.Context, tx pgx.Tx, f IssueFields, writableSco
 	}
 	if len(f.Content) > maxIssueBodyBytes {
 		return nil, ErrIssueBody
+	}
+	if TagOverCap(f.Tags) {
+		return nil, ErrIssueTag
 	}
 	// The request's key, the first lock of the caller's transaction (issue
 	// #555, holdRequestKey; issueTx and the forge's apply open it for this).
@@ -481,6 +487,9 @@ func UpdateIssueBlock(ctx context.Context, tx pgx.Tx, id string, u IssueUpdate, 
 	}
 	if u.Content != nil && len(*u.Content) > maxIssueBodyBytes {
 		return nil, ErrIssueBody
+	}
+	if TagOverCap(u.Tags) {
+		return nil, ErrIssueTag
 	}
 
 	set2 := setClauseBuilder{}

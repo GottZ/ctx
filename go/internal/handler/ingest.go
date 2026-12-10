@@ -150,6 +150,10 @@ func validateIngestRequest(req *IngestRequest) []string {
 		} else if len(c.Content) > maxContentSize {
 			errs = append(errs, fmt.Sprintf("%s: content exceeds 50KB", prefix))
 		}
+
+		if store.TagOverCap(c.Tags) {
+			errs = append(errs, fmt.Sprintf("%s: tag exceeds %d bytes", prefix, store.MaxTagBytes))
+		}
 	}
 
 	return errs

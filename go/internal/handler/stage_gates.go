@@ -93,7 +93,7 @@ func runStageWriteGates(
 	}
 
 	// Size limits.
-	if msg := blockSizeLimit(req.Category, req.Title, req.Content); msg != "" {
+	if msg := blockSizeLimit(req.Category, req.Title, req.Content, req.Tags); msg != "" {
 		return nil, classSizeCap.reject(msg)
 	}
 

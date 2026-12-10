@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -20,6 +21,19 @@ import (
 // produce exists only under the row lock, so ApplyContentEdits checks it
 // there, against the same constant.
 const MaxBlockContentBytes = 50 * 1024
+
+// MaxTagBytes is the cap of one tag on every client write path, in bytes of
+// UTF-8 (issue #569). The tags of blocks and blobs carry a GIN index
+// (idx_context_tags, idx_blobs_tags), whose entry limit is about 2 700 bytes
+// after compression: a tag above it fails the statement with 54000, which
+// answered 500. A fixed cap below the limit keeps the check independent of how
+// well a tag compresses.
+const MaxTagBytes = 2000
+
+// TagOverCap reports whether one of tags is longer than MaxTagBytes.
+func TagOverCap(tags []string) bool {
+	return slices.ContainsFunc(tags, func(tag string) bool { return len(tag) > MaxTagBytes })
+}
 
 // MaxContentEdits is the most edits one update may carry. The edits apply
 // while the update holds the block's row lock and a pooled connection, and

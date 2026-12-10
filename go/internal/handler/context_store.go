@@ -369,7 +369,7 @@ func upsertStoreBlockWithParent(ctx context.Context, pool *pgxpool.Pool, set *bl
 // blockSizeLimit checks the shared write-path size caps. Empty = within
 // limits; otherwise the 413 message. Update path checks the same caps on its
 // optional fields.
-func blockSizeLimit(category, title, content string) string {
+func blockSizeLimit(category, title, content string, tags []string) string {
 	switch {
 	case len(category) > 100:
 		return "Category exceeds 100 characters"
@@ -377,9 +377,16 @@ func blockSizeLimit(category, title, content string) string {
 		return "Title exceeds 500 characters"
 	case len(content) > store.MaxBlockContentBytes:
 		return "Content exceeds 50KB"
+	case store.TagOverCap(tags):
+		return tagOverCapMsg
 	}
 	return ""
 }
+
+// tagOverCapMsg refuses a tag over store.MaxTagBytes on the block and blob
+// write paths (issue #569: such a tag failed the statement at the GIN index's
+// entry limit and answered 500).
+var tagOverCapMsg = fmt.Sprintf("Tag exceeds %d bytes", store.MaxTagBytes)
 
 // applyWriteDetector is the request-scoped wrapper around the ONE detector
 // implementation, store.ApplyWriteDetector (Wissens-Ebenen V-W8): the verdict

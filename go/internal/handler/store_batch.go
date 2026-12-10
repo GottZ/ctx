@@ -359,7 +359,7 @@ func gateUpdateItem(ctx context.Context, pool *pgxpool.Pool, set *blocktype.Set,
 	if err := store.CheckUpdatePatch(u.Data); err != nil {
 		return "", classInvalidBody.reject(err.Error())
 	}
-	if msg := blockSizeLimit(strOrEmpty(u.Data.Category), strOrEmpty(u.Data.Title), strOrEmpty(u.Data.Content)); msg != "" {
+	if msg := blockSizeLimit(strOrEmpty(u.Data.Category), strOrEmpty(u.Data.Title), strOrEmpty(u.Data.Content), u.Data.Tags); msg != "" {
 		return "", classSizeCap.reject(msg)
 	}
 	if rej := updateClaimRejectSet(set, u.Data); rej != nil {
