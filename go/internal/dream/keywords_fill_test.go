@@ -2,6 +2,8 @@ package dream
 
 import (
 	"context"
+	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -156,6 +158,74 @@ func assertNoSemanticDuplicates(t *testing.T, kws []string) {
 			if j, dup := seen[tok]; dup && j != i {
 				t.Fatalf("keyword %d %q is a token of keyword %d %q: %v", j, kws[j], i, k, kws)
 			}
+		}
+	}
+}
+
+// TestGenerateKeywords_ObjectWithoutKeywordsStoresNoneOfItsStrings pins the
+// retry path of issue #604: an answer that is a JSON object without keywords —
+// the placeholder the prompt used to quote, an error object the model invents,
+// a JSON schema it echoes — is a failed attempt that leaves nothing for the
+// fill. After the retries the block gets the deterministic tokenizer list, and
+// no key, value or message of the answer is among its keywords. Before, three
+// such answers stored "value" or the message as the first keyword, and the
+// nested error object and the schema were taken on the first attempt with
+// their message, type and code or their type names as keywords.
+func TestGenerateKeywords_ObjectWithoutKeywordsStoresNoneOfItsStrings(t *testing.T) {
+	for i, raw := range []string{
+		`{"key":"value"}`,
+		`{"error":"The model's maximum context length is 32768 tokens. Please reduce the length of the input."}`,
+		`{"error":{"message":"Your token team does not have permission to view this resource.","type":"invalid_request_error","code":"access_denied"}}`,
+		`{"type":"object","properties":{"concepts":{"type":"array","items":{"type":"string"}},"required":["concepts"]},"additionalProperties":false}`,
+		`{"type":"object","properties":{"keywords":{"type":"array","items":{"type":"string"}}},"required":["keywords"]}`,
+	} {
+		t.Run(fmt.Sprint(i), func(t *testing.T) {
+			r := newTestRouter()
+			calls := mockChatSequence(t, raw)
+			blk := fillFixtureBlock()
+
+			kws, err := GenerateKeywords(context.Background(), nil, r, &blk)
+			if err != nil {
+				t.Fatalf("GenerateKeywords should fall back to the tokenizer, got error: %v", err)
+			}
+			if *calls != KeywordsMaxRetries {
+				t.Fatalf("LLM calls = %d, want %d (the answer is a failed attempt)", *calls, KeywordsMaxRetries)
+			}
+			if want := ExtractKeywords(blk.Title, blk.Content, MaxKeywords); !slices.Equal(kws, want) {
+				t.Errorf("keywords = %q, want the tokenizer list %q", kws, want)
+			}
+			for _, m := range keywordStringPattern.FindAllStringSubmatch(raw, -1) {
+				for _, k := range kws {
+					if strings.EqualFold(k, m[1]) {
+						t.Errorf("keyword %q is a string of the answer %s", k, raw)
+					}
+				}
+			}
+		})
+	}
+}
+
+// TestGenerateKeywords_WrappedAnswerIsTakenInOneCall pins the answer the
+// prompt asks for since issue #604, {"keywords":[...]}, and the wrapper the
+// array prompt used to provoke: one call, the array as it came, no key.
+func TestGenerateKeywords_WrappedAnswerIsTakenInOneCall(t *testing.T) {
+	for _, raw := range []string{
+		`{"keywords":["Reverse Proxy","Traefik","TLS Termination","ACME"]}`,
+		`{"concepts":["Reverse Proxy","Traefik","TLS Termination","ACME"]}`,
+	} {
+		r := newTestRouter()
+		calls := mockChatSequence(t, raw)
+		blk := fillFixtureBlock()
+
+		kws, err := GenerateKeywords(context.Background(), nil, r, &blk)
+		if err != nil {
+			t.Fatalf("%s: %v", raw, err)
+		}
+		if *calls != 1 {
+			t.Errorf("%s: LLM calls = %d, want 1", raw, *calls)
+		}
+		if got := strings.Join(kws, "|"); got != "Reverse Proxy|Traefik|TLS Termination|ACME" {
+			t.Errorf("%s -> %q, want the array without its key", raw, kws)
 		}
 	}
 }

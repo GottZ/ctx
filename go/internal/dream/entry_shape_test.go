@@ -129,7 +129,7 @@ func TestDreamRowFixture(t *testing.T) {
 			t.Error("metadata.chain missing — the funnel must add the walk to the counter's map")
 		}
 		got := dreamRow(t, entry.Slimmed(false))
-		want := `{"pipeline":"dream-keywords","request_system":"SYS","request_user":"USR","block_ids":["b1"],"dream_version":5,"metadata":{"attempt":2,"chain":[{"backend":"gpu-a","err_class":"ok","ms":200,"wait_ms":7}],"prompt_id":"dream.keywordSystemPrompt","prompt_version":"2026-08-25"},"attempt":1,"duration_ms":200}`
+		want := `{"pipeline":"dream-keywords","request_system":"SYS","request_user":"USR","block_ids":["b1"],"dream_version":5,"metadata":{"attempt":2,"chain":[{"backend":"gpu-a","err_class":"ok","ms":200,"wait_ms":7}],"prompt_id":"dream.keywordSystemPrompt","prompt_version":"2026-12-10"},"attempt":1,"duration_ms":200}`
 		if got != want {
 			t.Errorf("dream-keywords row\n got: %s\nwant: %s", got, want)
 		}
