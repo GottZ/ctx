@@ -190,6 +190,9 @@ func TestParseKeywords_ObjectArraysAndRepeatedPairs(t *testing.T) {
 		`{"title":"T","concepts":["a1","a2"],"related":["b1"]}`:                                         "a1|a2|b1",
 		`{"topics":{"Traefik":["Traefik","TLS","ACME","Reverse Proxy"]}}`:                               "Traefik|TLS|ACME|Reverse Proxy",
 		`{"Verhältnis-Gates":"VG","covermode":"CA","Verhältnis-Gates":"CPU-Gate","covermode":"atomic"}`: "VG|CA|CPU-Gate|atomic",
+		// Repeated keys give their values up to MaxObjectDriftKeywords, as
+		// distinct keys do.
+		`{"k":"v1","k":"v2","k":"v3","k":"v4","k":"v5","k":"v6","k":"v7","k":"v8","k":"v9","k":"v10"}`: "v1|v2|v3|v4|v5|v6|v7|v8",
 	} {
 		kws, _, err := parseKeywords(raw)
 		if err != nil {
