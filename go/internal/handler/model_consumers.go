@@ -311,6 +311,9 @@ func writeConsumerStoreError(w http.ResponseWriter, r *http.Request, err error, 
 		writeConsumerError(w, http.StatusNotFound, errModelKeyNotFound)
 	case errors.Is(err, store.ErrTenantNotFound):
 		writeConsumerError(w, http.StatusNotFound, "tenant not found")
+	case errors.Is(err, store.ErrTenantOffboarding):
+		// A create or a reactivation for a tenant whose delete has begun (issue #593).
+		writeConsumerError(w, http.StatusConflict, tenantOffboardingMsg)
 	case errors.Is(err, store.ErrModelConsumerCapExceeded):
 		writeConsumerError(w, http.StatusTooManyRequests, "tenant model consumer quota exceeded")
 	case errors.Is(err, store.ErrModelConsumerLabelTaken):
