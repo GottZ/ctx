@@ -15,6 +15,7 @@ import (
 	"log/slog"
 	"net/url"
 	"runtime/debug"
+	"strings"
 	"sync"
 	"time"
 
@@ -1089,6 +1090,8 @@ func repoRefFromForge(raw json.RawMessage) (RepoRef, error) {
 			return RepoRef{}, errAPIBaseUnparsable
 		case u.User != nil:
 			return RepoRef{}, errAPIBaseCredentials
+		case strings.ContainsAny(f.APIBase, "?#"):
+			return RepoRef{}, errAPIBaseQueryFragment
 		}
 	}
 	return RepoRef{Owner: f.Owner, Repo: f.Repo, APIBase: f.APIBase}, nil
@@ -1109,6 +1112,13 @@ var errAPIBaseCredentials = &configError{"forge: forge.api_base carries credenti
 // the project API leaves such an api_base out of its answers, and the run
 // ended every time in an unnamed wire error, its backoff growing.
 var errAPIBaseUnparsable = &configError{"forge: forge.api_base does not parse as a URL; the sync does not run: set forge again with PATCH /api/project/{id}"}
+
+// errAPIBaseQueryFragment ends a run whose forge.api_base carries a query or
+// a fragment (a row written before the API refused it, issue #509), before its
+// first request: the client appends the API path to the string, so the path
+// landed in the query or the fragment and every request — a push PATCH with
+// its token and body included — went to the host's root.
+var errAPIBaseQueryFragment = &configError{"forge: forge.api_base carries a query or a fragment; the sync does not run: set forge again with PATCH /api/project/{id}"}
 
 // errForgeSpellings ends a run whose forge config names a key in two
 // spellings (repoRefFromForge), before its first request.

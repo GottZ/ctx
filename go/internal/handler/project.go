@@ -29,6 +29,7 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+	"unicode"
 
 	"github.com/GottZ/ctx/internal/auth"
 	"github.com/GottZ/ctx/internal/backends"
@@ -406,10 +407,10 @@ func validIdentity(identity string) bool {
 // form to store (store.ParseForgeConfig: the decoded config, serialised), or
 // a non-empty error message: a key outside kind, owner, repo and api_base —
 // another spelling of one of them included — or a key twice, a value that is
-// not a string, or an api_base that violates the §5.7 SSRF deny-list or
-// carries credentials. Write-time enforcement only (scheme + IP-literal
-// deny-list); DNS-rebinding is the dial-time Achse-02 guard (§5.7 point 2),
-// out of this wave's scope.
+// not a string or contains control characters, or an api_base with an invalid
+// scheme or host syntax, a denied host, credentials, a query, or a fragment.
+// These are write-time checks; resolved addresses are checked by the dial-time
+// guard (§5.7 point 2).
 //
 // The row stores the form this checked (issue #474): before, the check read
 // an encoding/json decode of the request — keys matched without regard to
@@ -432,8 +433,19 @@ func validateForge(forge json.RawMessage) (json.RawMessage, string) {
 	case err != nil:
 		return nil, "forge must be a JSON object whose values are strings"
 	}
+	for _, v := range []struct{ key, val string }{{"kind", f.Kind}, {"owner", f.Owner}, {"repo", f.Repo}, {"api_base", f.APIBase}} {
+		if strings.IndexFunc(v.val, unicode.IsControl) >= 0 {
+			// The RefuseNUL middleware answers 400 for a NUL byte before the handler
+			// (issue #519), and PostgreSQL refuses one in jsonb; the other control
+			// characters reached the row (issue #509).
+			return nil, "forge." + v.key + " must not contain control characters"
+		}
+	}
 	if f.APIBase == "" {
 		return stored, ""
+	}
+	if strings.ContainsAny(f.APIBase, "?#") {
+		return nil, "forge.api_base must not carry a query or a fragment — the client appends the API path to it, which would land in the query or the fragment"
 	}
 	u, err := url.Parse(f.APIBase)
 	if err != nil {
@@ -448,7 +460,50 @@ func validateForge(forge json.RawMessage) (json.RawMessage, string) {
 	if isDeniedHost(u.Hostname()) {
 		return nil, "forge.api_base must not target a private, loopback or link-local address"
 	}
+	if !isPlainHost(u.Hostname()) {
+		return nil, "forge.api_base host must be a plain ASCII DNS name or a canonical IP literal (an internationalised name in its xn-- form)"
+	}
 	return stored, ""
+}
+
+// isPlainHost reports whether host reads as the same address to every reader:
+// a canonical IP literal (net.ParseIP: dotted decimal without leading zeros, or
+// IPv6 without a zone), or an ASCII DNS name — labels of letters, digits and
+// inner hyphens, no empty label (so no trailing dot), and not every label a
+// number as inet_aton reads one. isDeniedHost only recognises the canonical
+// forms; net/http maps fullwidth digits and names through IDNA, and resolvers
+// accept 127.1, 2130706433 or 0x7f.0.0.1 as 127.0.0.1 (issue #509). The
+// dial-time guard refuses all of those dials as well; this keeps the API check
+// from naming an address it did not recognise.
+func isPlainHost(host string) bool {
+	if net.ParseIP(host) != nil {
+		return true
+	}
+	if host == "" || len(host) > 253 {
+		return false
+	}
+	numeric := true
+	for _, label := range strings.Split(host, ".") {
+		if !isDNSLabel(label) {
+			return false
+		}
+		numeric = numeric && isInetAtonPart(label)
+	}
+	return !numeric
+}
+
+func isDNSLabel(label string) bool {
+	return label != "" && len(label) <= 63 && label[0] != '-' && label[len(label)-1] != '-' &&
+		strings.Trim(label, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-") == ""
+}
+
+// isInetAtonPart reports whether label is one part of an IPv4 address as
+// inet_aton reads it: decimal, octal (leading 0) or hexadecimal (0x).
+func isInetAtonPart(label string) bool {
+	if len(label) >= 2 && label[0] == '0' && (label[1] == 'x' || label[1] == 'X') {
+		return strings.Trim(label[2:], "0123456789abcdefABCDEF") == ""
+	}
+	return strings.Trim(label, "0123456789") == ""
 }
 
 // isDeniedHost reports whether host is a forbidden SSRF target: the literal

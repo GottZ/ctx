@@ -126,4 +126,12 @@ func TestRepoRefFromForge(t *testing.T) {
 			t.Errorf("api_base %q: %v — want errAPIBaseCredentials as last_error", ab, err)
 		}
 	}
+	// A query or a fragment in the api_base (a row written before the API refused it) ends the run before its
+	// first request: the client appends the API path to the string, so every request, a push PATCH with its
+	// token included, would go to the host's root (#509).
+	for _, ab := range []string{"https://ghe.example/api/v3#x", "https://ghe.example?x=", "https://ghe.example/api/v3?"} {
+		if _, err := repoRefFromForge([]byte(`{"kind":"github","owner":"o","repo":"r","api_base":"` + ab + `"}`)); !errors.Is(err, errAPIBaseQueryFragment) || sanitizeErr(err) != errAPIBaseQueryFragment.msg {
+			t.Errorf("api_base %q: %v — want errAPIBaseQueryFragment as last_error", ab, err)
+		}
+	}
 }
