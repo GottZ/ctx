@@ -2,6 +2,8 @@ package dream
 
 import (
 	"context"
+	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -157,5 +159,45 @@ func assertNoSemanticDuplicates(t *testing.T, kws []string) {
 				t.Fatalf("keyword %d %q is a token of keyword %d %q: %v", j, kws[j], i, k, kws)
 			}
 		}
+	}
+}
+
+// TestGenerateKeywords_ObjectWithoutKeywordsStoresNoneOfItsStrings pins the
+// retry path of issue #604: an answer that is a JSON object without keywords —
+// the placeholder the prompt used to quote, an error object the model invents
+// — is a failed attempt that leaves nothing for the fill. After the retries the
+// block gets the deterministic tokenizer list, and no key, value or message of
+// the answer is among its keywords. Before, three such answers stored "value"
+// or the message as the first keyword, and the nested error object was taken
+// on the first attempt with its message, type and code as keywords.
+func TestGenerateKeywords_ObjectWithoutKeywordsStoresNoneOfItsStrings(t *testing.T) {
+	for i, raw := range []string{
+		`{"key":"value"}`,
+		`{"error":"The model's maximum context length is 32768 tokens. Please reduce the length of the input."}`,
+		`{"error":{"message":"Your token team does not have permission to view this resource.","type":"invalid_request_error","code":"access_denied"}}`,
+	} {
+		t.Run(fmt.Sprint(i), func(t *testing.T) {
+			r := newTestRouter()
+			calls := mockChatSequence(t, raw)
+			blk := fillFixtureBlock()
+
+			kws, err := GenerateKeywords(context.Background(), nil, r, &blk)
+			if err != nil {
+				t.Fatalf("GenerateKeywords should fall back to the tokenizer, got error: %v", err)
+			}
+			if *calls != KeywordsMaxRetries {
+				t.Fatalf("LLM calls = %d, want %d (the answer is a failed attempt)", *calls, KeywordsMaxRetries)
+			}
+			if want := ExtractKeywords(blk.Title, blk.Content, MaxKeywords); !slices.Equal(kws, want) {
+				t.Errorf("keywords = %q, want the tokenizer list %q", kws, want)
+			}
+			for _, m := range keywordStringPattern.FindAllStringSubmatch(raw, -1) {
+				for _, k := range kws {
+					if strings.EqualFold(k, m[1]) {
+						t.Errorf("keyword %q is a string of the answer %s", k, raw)
+					}
+				}
+			}
+		})
 	}
 }

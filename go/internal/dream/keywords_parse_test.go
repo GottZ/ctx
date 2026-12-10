@@ -93,14 +93,11 @@ func TestParseKeywords_WrappedArrayTakesTheArrayNotTheKey(t *testing.T) {
 }
 
 // The regex fallback (invalid escapes, issue #604) salvages the strings that
-// are values, never the ones followed by a colon: {"key":"value"} — the
-// literal of the prompt that a second model family answered in about 100 of
-// 150 cases — yields "value" alone, too few, so the call is retried instead of
-// storing "key".
+// are values, never the ones followed by a colon. (The valid {"key":"value"}
+// no longer reaches it: TestParseKeywords_ObjectWithoutKeywordsIsAParseError.)
 func TestParseKeywords_FallbackSkipsKeys(t *testing.T) {
 	for raw, want := range map[string]string{
-		`{"key":"value"}`: "value",
-		`{"concepts":["C:\safe\env","KV cache","prompt eviction"]}`:   `C:\safe\env|KV cache|prompt eviction`,
+		`{"concepts":["C:\safe\env","KV cache","prompt eviction"]}`:     `C:\safe\env|KV cache|prompt eviction`,
 		`{"concepts" : ["C:\safe\env", "KV cache", "prompt eviction"]}`: `C:\safe\env|KV cache|prompt eviction`,
 		`["C:\safe\env","a: b","prompt eviction"]`:                      `C:\safe\env|a: b|prompt eviction`,
 	} {
@@ -134,6 +131,8 @@ func TestParseKeywords_FormatToken(t *testing.T) {
 		{`{"keywords":["flash attention","KV cache","prompt eviction"]}`, "wrapped", "flash attention|KV cache|prompt eviction"},
 		{`{"gamma":"G1","alpha":"A1","beta":"B1"}`, "object-values", "A1|B1|G1"},
 		{`{"keywords":["C:\safe\env","KV cache","prompt eviction"]}`, "salvage", `C:\safe\env|KV cache|prompt eviction`},
+		{`{"concepts":["a1","a2"],"related":["b1"]}`, "object-arrays", "a1|a2|b1"},
+		{`{"k":"v1","k":"v2","k":"v3"}`, "object-values", "v1|v2|v3"},
 	} {
 		kws, format, err := parseKeywords(tc.raw)
 		if err != nil {
@@ -143,9 +142,55 @@ func TestParseKeywords_FormatToken(t *testing.T) {
 			t.Errorf("%s -> %q (%s), want %q (%s)", tc.raw, kws, format, tc.want, tc.format)
 		}
 	}
-	for _, raw := range []string{"", "  ", `{"x":`} {
+	for _, raw := range []string{"", "  ", `{"x":`, `{"key":"value"}`} {
 		if kws, format, err := parseKeywords(raw); err == nil || format != "" {
 			t.Errorf("%q -> %q (%q, err %v), want an error and no token", raw, kws, format, err)
+		}
+	}
+}
+
+// Issue #604: a valid JSON object that wraps no array of strings and holds
+// fewer than MinKeywords string values is not a keyword answer. Before, the
+// regex salvage took its values — "value" of the placeholder the prompt used
+// to quote, the message of an error object the model invented, a title it
+// echoed — and once every attempt came back like that, fillKeywords stored
+// them ahead of the tokenizer terms. Of the 1 044 recorded live answers 41
+// are such objects; 39 of them used to give keywords, four were accepted
+// with an error message, its type and its code as the keywords.
+func TestParseKeywords_ObjectWithoutKeywordsIsAParseError(t *testing.T) {
+	for _, raw := range []string{
+		`{"key":"value"}`,
+		`{"error": "The model's maximum context length is 32768 tokens. Please reduce the length of the input."}`,
+		`{"error":{"message":"Your token team does not have permission to view this resource.","type":"invalid_request_error","code":"access_denied"}}`,
+		`{"Glacier notes":"Glacier notes"}`,
+		`{"homecore Streaming-Subnet v6-Lücke": "Filter-AAAA-Bypass greift nicht"}`,
+		`{"concepts":[]}`,
+		`{"items":[{"keyword":"a"},{"keyword":"b"},{"keyword":"c"}]}`,
+	} {
+		kws, format, err := parseKeywords(raw)
+		if err == nil || kws != nil || format != "" {
+			t.Errorf("%s -> %q (%q, err %v), want a parse error and nothing else", raw, kws, format, err)
+		}
+	}
+}
+
+// Issue #604: the objects that do carry keywords beside the single wrapper —
+// the strings of their arrays in the order the answer emits them, at any
+// depth, and the values of a pair object whose repeated keys the decoded map
+// collapses below MinKeywords — keep them, and no key becomes one.
+func TestParseKeywords_ObjectArraysAndRepeatedPairs(t *testing.T) {
+	for raw, want := range map[string]string{
+		`{"related":["b1","b2"],"concepts":["a1","a2"]}`:                                                "b1|b2|a1|a2",
+		`{"result":{"concepts":["a1","a2","a3"]}}`:                                                      "a1|a2|a3",
+		`{"title":"T","concepts":["a1","a2"],"related":["b1"]}`:                                         "a1|a2|b1",
+		`{"Verhältnis-Gates":"VG","covermode":"CA","Verhältnis-Gates":"CPU-Gate","covermode":"atomic"}`: "VG|CA|CPU-Gate|atomic",
+	} {
+		kws, _, err := parseKeywords(raw)
+		if err != nil {
+			t.Fatalf("%s: %v", raw, err)
+		}
+		if got := strings.Join(kws, "|"); got != want {
+			t.Errorf("%s -> %q, want %q", raw, got, want)
 		}
 	}
 }

@@ -278,7 +278,8 @@ func buildKeywordPrompt(title, content string) string {
 // the answer gave no keywords (parse error).
 const (
 	formatObjectValues = "object-values" // the string values of a pair object (object drift)
-	formatSalvage      = "salvage"       // the regex salvage of the quoted strings that are not keys
+	formatObjectArrays = "object-arrays" // the strings of the arrays inside an object that wraps no single one
+	formatSalvage      = "salvage"       // the regex salvage of an answer that is not valid JSON
 )
 
 // parseKeywords reads the keyword answer and names its shape (the format
@@ -289,12 +290,13 @@ const (
 // Object-drift handling (prod 2026-08-25, Ornith 1.5): some models answer
 // with a JSON OBJECT of pairs ({"phrase":"description",...}). The VALUES are
 // taken (the keys are often long sentence-fragments the model chose as
-// labels), when there are at least MinKeywords of them.
+// labels), when there are at least MinKeywords of them. Any other valid object
+// is read by objectKeywords: the strings of its arrays, or nothing.
 //
-// Everything else reaches the regex salvage: content like Windows paths
-// (C:\safe\env) makes the model emit invalid escapes (\s, \U, \c). The
-// salvage takes the quoted strings that are not object keys (a string
-// followed by a colon).
+// Only an answer that is not valid JSON reaches the regex salvage: content
+// like Windows paths (C:\safe\env) makes the model emit invalid escapes (\s,
+// \U, \c). The salvage takes the quoted strings that are not object keys (a
+// string followed by a colon).
 func parseKeywords(raw string) ([]string, string, error) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
@@ -335,14 +337,14 @@ func parseKeywords(raw string) ([]string, string, error) {
 			if len(list) >= MinKeywords {
 				return cleanKeywordList(list), formatObjectValues, nil
 			}
-			list = nil
+			return objectKeywords(raw)
 		}
 	}
 	// Fallback: extract the double-quoted strings via regex. Resilient to
 	// invalid JSON escapes the LLM emits when content contains backslashes.
 	// A string followed by a colon is an object key, never a keyword (issue
 	// #604: the key of {"concepts":[...]} became the first keyword of 692
-	// blocks, and {"key":"value"} stored "key").
+	// blocks).
 	matches := keywordStringPattern.FindAllStringSubmatchIndex(raw, -1)
 	list = make([]string, 0, len(matches))
 	for _, m := range matches {
@@ -367,6 +369,64 @@ func parseKeywords(raw string) ([]string, string, error) {
 		return nil, "", fmt.Errorf("parse keywords: no valid strings found")
 	}
 	return cleanKeywordList(list), formatSalvage, nil
+}
+
+// objectKeywords reads a valid JSON object that neither wraps exactly one
+// array of strings nor holds MinKeywords string values under distinct keys
+// (issue #604). Its keywords are the strings of its arrays, at any depth and
+// in the order the answer emits them ({"concepts":[...],"related":[...]},
+// {"result":{"concepts":[...]}}); an object without such strings gives its
+// top-level string values when the text emits at least MinKeywords of them —
+// a pair object with repeated keys, which the decoded map collapses
+// (topLevelValues counts what the model emitted). Any other object is not a
+// keyword answer and a parse error, so none of its strings reaches the retry
+// fill: the placeholder {"key":"value"}, an error object like {"error":"..."}
+// or {"error":{"message":"...","type":"..."}}, a title echoed as
+// {"<title>":"<title>"}. The regex salvage used to take their values.
+func objectKeywords(raw string) ([]string, string, error) {
+	if list := cleanKeywordList(arrayStrings(raw)); len(list) > 0 {
+		return list, formatObjectArrays, nil
+	}
+	if vals, ok := topLevelValues(raw); ok {
+		var list []string
+		for _, v := range vals {
+			var s string
+			if json.Unmarshal(v, &s) == nil {
+				list = append(list, s)
+			}
+		}
+		if len(list) >= MinKeywords {
+			return cleanKeywordList(list[:min(len(list), MaxObjectDriftKeywords)]), formatObjectValues, nil
+		}
+	}
+	return nil, "", errors.New("parse keywords: an object without keywords")
+}
+
+// arrayStrings is every string of the JSON text raw that is an element of an
+// array, at any depth, in emission order — never an object key, never the
+// string value of an object member. raw is valid JSON (the caller decoded it).
+func arrayStrings(raw string) []string {
+	dec := json.NewDecoder(strings.NewReader(raw))
+	var open []json.Delim
+	var out []string
+	for {
+		tok, err := dec.Token()
+		if err != nil {
+			return out
+		}
+		switch v := tok.(type) {
+		case json.Delim:
+			if v == '[' || v == '{' {
+				open = append(open, v)
+			} else if len(open) > 0 {
+				open = open[:len(open)-1]
+			}
+		case string:
+			if len(open) > 0 && open[len(open)-1] == '[' {
+				out = append(out, v)
+			}
+		}
+	}
 }
 
 // wrappedKeywordArray is the one array of strings an object answer wraps
