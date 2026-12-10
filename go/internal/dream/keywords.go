@@ -136,11 +136,19 @@ func GenerateKeywords(ctx context.Context, pool *pgxpool.Pool, r *Router, block 
 			if err != nil {
 				return nil, err
 			}
-			kws, parseErr := parseKeywords(resp.Message.Content)
+			kws, format, parseErr := parseKeywords(resp.Message.Content)
+			// The shape the answer came in and how many keywords it gave
+			// (issue #604), as dream-eval rows carry parse_format and
+			// links_parsed: the answer shapes of a prompt version are then a
+			// GROUP BY on context_llm_log instead of a replay by hand.
+			if format != "" {
+				entry.Metadata["parse_format"] = format
+			}
 			if parseErr != nil {
 				entry.Err = fmt.Errorf("parse: %w", parseErr)
 				return nil, parseErr
 			}
+			entry.Metadata["keywords_parsed"] = len(kws)
 			if len(kws) < MinKeywords {
 				// Too few is still an attempt failure (the llmlog row keeps
 				// the "too few" signal, and a sparse model gets its retries),
@@ -264,26 +272,37 @@ func buildKeywordPrompt(title, content string) string {
 	return b.String()
 }
 
-// parseKeywords decodes a JSON string array. Falls back to regex string
-// extraction when strict JSON fails — content like Windows paths (C:\safe\env)
-// causes the LLM to emit invalid JSON escapes (\s, \U, \c are not valid).
-// The fallback salvages quoted strings that are not object keys (a string
-// followed by a colon); an object that wraps one array of strings is read as
-// that array (issue #604).
+// Format tokens of parseKeywords, persisted in context_llm_log.metadata.
+// parse_format of the dream-keywords rows (issue #604). formatArray and
+// formatWrapped are parseLinks' tokens for the same two shapes. Empty means
+// the answer gave no keywords (parse error).
+const (
+	formatObjectValues = "object-values" // the string values of a pair object (object drift)
+	formatSalvage      = "salvage"       // the regex salvage of the quoted strings that are not keys
+)
+
+// parseKeywords reads the keyword answer and names its shape (the format
+// tokens above). A bare array of strings is read as it is; an object that
+// wraps exactly one array of strings is read as that array, its key never a
+// keyword (issue #604).
 //
-// Object-drift handling (prod 2026-08-25, Ornith 1.5): some models answer the
-// array request with a JSON OBJECT ({"phrase":"description",...}) instead of an
-// array. The VALUES are the concepts (the keys are often long sentence-fragments
-// the model chose as labels) — prefer values over keys when the shape is an
-// object, so the search still gets usable anchors.
-func parseKeywords(raw string) ([]string, error) {
+// Object-drift handling (prod 2026-08-25, Ornith 1.5): some models answer
+// with a JSON OBJECT of pairs ({"phrase":"description",...}). The VALUES are
+// taken (the keys are often long sentence-fragments the model chose as
+// labels), when there are at least MinKeywords of them.
+//
+// Everything else reaches the regex salvage: content like Windows paths
+// (C:\safe\env) makes the model emit invalid escapes (\s, \U, \c). The
+// salvage takes the quoted strings that are not object keys (a string
+// followed by a colon).
+func parseKeywords(raw string) ([]string, string, error) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
-		return nil, errors.New("empty response")
+		return nil, "", errors.New("empty response")
 	}
 	var list []string
 	if err := json.Unmarshal([]byte(raw), &list); err == nil {
-		return cleanKeywordList(list), nil
+		return cleanKeywordList(list), formatArray, nil
 	}
 	// Object-drift: try to unmarshal as map[string]string / map[string]any and
 	// take the VALUES. Only when the raw looks like an object ({...}).
@@ -298,7 +317,7 @@ func parseKeywords(raw string) ([]string, error) {
 			// response_format json_object forces on the array prompt (issue
 			// #604): the array is the answer, its key is never a keyword.
 			if wrapped, ok := wrappedKeywordArray(obj); ok {
-				return cleanKeywordList(wrapped), nil
+				return cleanKeywordList(wrapped), formatWrapped, nil
 			}
 			keys := make([]string, 0, len(obj))
 			for k := range obj {
@@ -314,7 +333,7 @@ func parseKeywords(raw string) ([]string, error) {
 				}
 			}
 			if len(list) >= MinKeywords {
-				return cleanKeywordList(list), nil
+				return cleanKeywordList(list), formatObjectValues, nil
 			}
 			list = nil
 		}
@@ -345,9 +364,9 @@ func parseKeywords(raw string) ([]string, error) {
 		list = append(list, s)
 	}
 	if len(list) == 0 {
-		return nil, fmt.Errorf("parse keywords: no valid strings found")
+		return nil, "", fmt.Errorf("parse keywords: no valid strings found")
 	}
-	return cleanKeywordList(list), nil
+	return cleanKeywordList(list), formatSalvage, nil
 }
 
 // wrappedKeywordArray is the one array of strings an object answer wraps

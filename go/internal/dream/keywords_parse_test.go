@@ -13,7 +13,7 @@ import (
 // which are often long sentence-fragments — and yield >= MinKeywords.
 func TestParseKeywords_ObjectDrift(t *testing.T) {
 	raw := `{"CTX-Modellwechsel":"Ornith 1.5 35B NVFP4","GLM 4. Flash":"LiteLLM/DGX","Dream-Fixes PR #39":"CapLocked deterministischer Fallback","Tokenize 12h-Cooldown":"MODELLUNABHÄNGIG","dream.num_predict":"Budget"}`
-	kws, err := parseKeywords(raw)
+	kws, _, err := parseKeywords(raw)
 	if err != nil {
 		t.Fatalf("parseKeywords object-drift failed: %v", err)
 	}
@@ -32,7 +32,7 @@ func TestParseKeywords_ObjectDrift(t *testing.T) {
 // unaffected by the object-drift path.
 func TestParseKeywords_ArrayStillWorks(t *testing.T) {
 	raw := `["flash attention","KV cache","prompt eviction"]`
-	kws, err := parseKeywords(raw)
+	kws, _, err := parseKeywords(raw)
 	if err != nil {
 		t.Fatalf("parseKeywords array failed: %v", err)
 	}
@@ -52,7 +52,7 @@ func TestParseKeywords_ObjectDriftIsCappedAndDeterministic(t *testing.T) {
 	}
 	raw = raw[:len(raw)-1] + `}`
 
-	first, err := parseKeywords(raw)
+	first, _, err := parseKeywords(raw)
 	if err != nil {
 		t.Fatalf("parseKeywords: %v", err)
 	}
@@ -63,7 +63,7 @@ func TestParseKeywords_ObjectDriftIsCappedAndDeterministic(t *testing.T) {
 		t.Errorf("values not in sorted-key order: %v", first)
 	}
 	for range 5 {
-		again, _ := parseKeywords(raw)
+		again, _, _ := parseKeywords(raw)
 		if !slices.Equal(first, again) {
 			t.Fatalf("non-deterministic result: %v vs %v", first, again)
 		}
@@ -82,7 +82,7 @@ func TestParseKeywords_WrappedArrayTakesTheArrayNotTheKey(t *testing.T) {
 		` {"concepts": ["flash attention", "KV cache", "prompt eviction"]} `,
 		`{"concepts":["flash attention","KV cache","prompt eviction"],"language":"en"}`,
 	} {
-		kws, err := parseKeywords(raw)
+		kws, _, err := parseKeywords(raw)
 		if err != nil {
 			t.Fatalf("%s: %v", raw, err)
 		}
@@ -104,7 +104,7 @@ func TestParseKeywords_FallbackSkipsKeys(t *testing.T) {
 		`{"concepts" : ["C:\safe\env", "KV cache", "prompt eviction"]}`: `C:\safe\env|KV cache|prompt eviction`,
 		`["C:\safe\env","a: b","prompt eviction"]`:                      `C:\safe\env|a: b|prompt eviction`,
 	} {
-		kws, err := parseKeywords(raw)
+		kws, _, err := parseKeywords(raw)
 		if err != nil {
 			t.Fatalf("%s: %v", raw, err)
 		}
@@ -113,11 +113,39 @@ func TestParseKeywords_FallbackSkipsKeys(t *testing.T) {
 		}
 	}
 	// The salvage still collapses the valid escapes of a value.
-	kws, err := parseKeywords(`{"concepts":["tab\there","quote\"d","C:\safe\env"]}`)
+	kws, _, err := parseKeywords(`{"concepts":["tab\there","quote\"d","C:\safe\env"]}`)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if got, want := strings.Join(kws, "|"), "tab\there|quote\"d|C:\\safe\\env"; got != want {
 		t.Errorf("escapes: %q, want %q", got, want)
+	}
+}
+
+// Issue #604: every dream-keywords row names the shape its answer came in
+// (metadata.parse_format), one token per branch of parseKeywords, so the
+// answer shapes of a prompt version can be counted. An answer without
+// keywords names none.
+func TestParseKeywords_FormatToken(t *testing.T) {
+	// The tokens as they land in the column, not the constants: a renamed
+	// token splits the counts of one shape across two names.
+	for _, tc := range []struct{ raw, format, want string }{
+		{`["flash attention","KV cache","prompt eviction"]`, "array", "flash attention|KV cache|prompt eviction"},
+		{`{"keywords":["flash attention","KV cache","prompt eviction"]}`, "wrapped", "flash attention|KV cache|prompt eviction"},
+		{`{"gamma":"G1","alpha":"A1","beta":"B1"}`, "object-values", "A1|B1|G1"},
+		{`{"keywords":["C:\safe\env","KV cache","prompt eviction"]}`, "salvage", `C:\safe\env|KV cache|prompt eviction`},
+	} {
+		kws, format, err := parseKeywords(tc.raw)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.raw, err)
+		}
+		if format != tc.format || strings.Join(kws, "|") != tc.want {
+			t.Errorf("%s -> %q (%s), want %q (%s)", tc.raw, kws, format, tc.want, tc.format)
+		}
+	}
+	for _, raw := range []string{"", "  ", `{"x":`} {
+		if kws, format, err := parseKeywords(raw); err == nil || format != "" {
+			t.Errorf("%q -> %q (%q, err %v), want an error and no token", raw, kws, format, err)
+		}
 	}
 }
