@@ -128,8 +128,9 @@ its gate chain, the identity collision (`constraint`, see [`update`](#update)) a
 a refused edit (`edit_mismatch`, `size_cap`), and, when it stages, `provenance_protected` for a target that carries the derived
 layer's provenance (no card is issued for an update the confirm cannot execute);
 `archive` codes `provenance_protected` and, when it stages,
-`rate_limit`; `confirm` codes the claim verdict and the identity collision of a
-confirmed update; the issue tools code
+`rate_limit`; `confirm` codes the claim verdict, the identity collision of a
+confirmed update and `size_cap` for a card staged before the tag cap with a longer
+tag (issue #569); the issue tools code
 `reserved_metadata` and the identity collision (`constraint`, issue #275); the read tools and the guard tools never code, except for the one class below. Every write tool
 (`store`, `store_batch`, `update`, `archive`, `guard_resolve`, the issue tools) can answer `write_conflict` for a write that lost to concurrent
 writes of its rows and wrote nothing (issue #547; the same call can be sent again); every tool that puts a row into a
@@ -745,6 +746,11 @@ or for blobs `Confirmed and stored blob: <title> (id: <uuid>, category: <categor
 A confirmed update that would give the block another active block's category and
 title is refused after the hash was spent: code `constraint`, the [`update`](#update)
 text behind `confirmed update not executed, the stage token is consumed: `.
+A card staged before the tag cap (2000 bytes, issue #569) that carries a longer tag
+is refused after the hash was spent as well, and nothing of it is written: code
+`size_cap`, `Tag exceeds 2000 bytes` behind the op's
+`confirmed … not executed, … the stage token is consumed: ` prefix (for a batch
+after `items[<k>]: `).
 
 ## Issues
 
