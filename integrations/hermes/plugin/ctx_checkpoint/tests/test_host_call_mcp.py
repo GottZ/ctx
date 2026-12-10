@@ -108,6 +108,20 @@ class HangingSession:
         )
 
 
+# Hermes moved the MCP loop's module globals into a per-scope typed store on v1.0.0
+# (tools/mcp/{runtime,handlers,models}.py; tools/mcp_tool*.py is gone): this suite reads and
+# resets them as module globals, so on such a Hermes every test skips (GottZ/ctx#579); porting
+# the fixture to the typed store is a follow-up. find_spec, not an import: the skip must not
+# depend on import errors of the new package's contents. It assumes Hermes' compat finder is not
+# installed in the test process (it maps tools.mcp_tool on 1.0.0; today no test installs it).
+_OLD_HERMES_MCP = importlib.util.find_spec("tools.mcp_tool") is not None
+pytestmark = pytest.mark.skipif(
+    not _OLD_HERMES_MCP,
+    reason="this Hermes keeps the MCP loop's state in tools/mcp (v1.0.0's typed store); the "
+    "moved-module port is a follow-up (GottZ/ctx#579)",
+)
+
+
 @pytest.fixture
 def hermes_mcp(monkeypatch):
     """Hermes' MCP loop with one connected server entry ``ctx`` (the stand-in session), fresh breaker
