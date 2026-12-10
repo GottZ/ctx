@@ -654,7 +654,10 @@ def test_dispatch_sees_the_callers_context_variables():
 def test_bounded_dispatch_acts_for_the_calling_thread():
     import threading
 
-    from tools.interrupt import acting_for_tid
+    try:  # Hermes 0.23.6 and later: tools/context.py
+        from tools.context import acting_for_tid
+    except ImportError:
+        from tools.interrupt import acting_for_tid
 
     seen = []
     inner = _ctx_text_dispatch([])
@@ -677,7 +680,11 @@ def test_stop_aimed_at_the_calling_thread_reaches_a_bounded_call():
     import time
 
     import pytest
-    from tools.interrupt import is_interrupted, set_interrupt
+
+    try:  # Hermes 0.23.6 and later: tools/context.py
+        from tools.context import is_interrupted, set_interrupt
+    except ImportError:
+        from tools.interrupt import is_interrupted, set_interrupt
 
     caller = threading.get_ident()
 
