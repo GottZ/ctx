@@ -221,7 +221,9 @@ def _hermes_objects(root: Path) -> World:
 
     adapter.handle_message = capture
 
-    async def no_media(_attachments):
+    # Hermes main (503837e0a6, 07/12) passes the attachments it caches without reading them as a second
+    # argument (files_only); the releases before pass the attachments alone.
+    async def no_media(_attachments, files_only=()):
         return [], [], [], None
 
     adapter._collect_attachment_media = no_media

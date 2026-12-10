@@ -357,7 +357,9 @@ pings), and the second line of checks. What a member can reach then, in three li
   skill added later can be loaded until then (and makes the check fail, so with the plugin loaded it is closed).
 - **The channel history.** With `discord.history_backfill: false`, which the plugin writes for the whole bot,
   no channel history joins a member's turn. The message a member replies to does, whoever wrote it: Hermes quotes
-  its text into the turn, and the text of its text attachments (`.txt`, `.md` and the like) as well.
+  its text into the turn, and the text of its text attachments (`.txt`, `.md` and the like) as well — up to
+  Hermes 1.0.0; since Hermes 503837e0a6 (main, 2026-12-07) a file attached to a message someone else wrote is
+  cached and noted by path instead of inlined.
 - **A broken `config.yaml`.** Hermes serves the last good copy it kept, and the plugin's check during an Apply
   makes that the prepared file, unless a wider version of the file is loaded later.
 
