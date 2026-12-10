@@ -36,10 +36,10 @@ func TestSyncPullReachesEveryPage(t *testing.T) {
 		t.Helper()
 		gh := newFakeGitHub(t, 2, link, issues...)
 		proj := seedIFProject(t, pool, slug)
-		// The fake forge listens on loopback, which validateForge refuses as
-		// an api_base on every API path; the row is pointed at it directly.
+		// The row names fakeRowAPIBase; syncClient sends the run's requests
+		// to the fake forge on loopback.
 		if _, err := pool.Exec(context.Background(), `UPDATE context_projects SET forge = $2::jsonb WHERE id = $1::uuid`,
-			proj.ID, `{"kind":"github","owner":"o","repo":"r","api_base":"`+gh.srv.URL+`"}`); err != nil {
+			proj.ID, `{"kind":"github","owner":"o","repo":"r","api_base":"`+fakeRowAPIBase+`"}`); err != nil {
 			t.Fatal(err)
 		}
 		if p, err := store.GetProjectByID(context.Background(), pool, proj.ID); err != nil {
@@ -47,7 +47,7 @@ func TestSyncPullReachesEveryPage(t *testing.T) {
 		} else {
 			proj = *p
 		}
-		m := mgr(pool, okTenant, okPolicy, gh.client(), applierWithRegistry(pool).ApplyIssues)
+		m := mgr(pool, okTenant, okPolicy, gh.syncClient(), applierWithRegistry(pool).ApplyIssues)
 		if _, err := m.StartSync(context.Background(), proj, false); err != nil {
 			t.Fatalf("start: %v", err)
 		}
@@ -100,8 +100,11 @@ func TestSyncPullReachesEveryPage(t *testing.T) {
 // #474 point 1, end to end: a project whose forge.api_base is http on a host
 // that redirects to https. The API refuses such an api_base on create, PATCH
 // and provision (handler.validateForge) — a row written past it, the only way
-// one exists, is set here directly. The run fails on the first request and
-// last_error tells the operator what to set.
+// one exists, is set here directly. Before PR #610 the run failed on the
+// first request, which had gone out over plain http with the token; the run
+// now checks the row as the API checks a write (store.CheckForgeConfig) and
+// ends before any request; the project's sync_status and last_error tell the
+// operator what to set, with a backoff, as the failed request did.
 func TestSyncAPIBaseUpgradeNamesTheFix(t *testing.T) {
 	if testing.Short() {
 		t.Skip("integration test")
@@ -122,15 +125,23 @@ func TestSyncAPIBaseUpgradeNamesTheFix(t *testing.T) {
 		t.Fatalf("start: %v", err)
 	}
 	st := waitDone(t, m, proj.ID)
-	got, _ := store.GetProjectByID(context.Background(), pool, proj.ID)
 	if seen := rig.tlsSeen(); seen != "" {
 		t.Fatalf("the sync followed the upgrade: %s", seen)
 	}
-	if !st.Aborted || got.LastError == nil || !strings.Contains(*got.LastError, "forge.api_base") || !strings.Contains(*got.LastError, "https") {
-		t.Fatalf("aborted %v, last_error %v; want the run to fail with the advice to set forge.api_base to https", st.Aborted, got.LastError)
+	if n := rig.plainSeen(); n != 0 {
+		t.Errorf("the sync sent %d request(s) over plain http, want none", n)
 	}
-	if strings.Contains(*got.LastError, upgradeHost) || strings.Contains(*got.LastError, "pat-474") {
-		t.Fatalf("last_error %q carries the host or the token", *got.LastError)
+	if !st.Aborted || !strings.Contains(st.LastError, "forge.api_base") || !strings.Contains(st.LastError, "https") {
+		t.Fatalf("aborted %v, last_error %q; want the run to fail with the advice to set forge.api_base to https", st.Aborted, st.LastError)
+	}
+	if strings.Contains(st.LastError, upgradeHost) || strings.Contains(st.LastError, "pat-474") {
+		t.Fatalf("last_error %q carries the host or the token", st.LastError)
+	}
+	// The project shows it where GET /api/project/{id}/sync and the CLI read
+	// it, as it did when the first request failed (review of PR #610).
+	got, err := store.GetProjectByID(context.Background(), pool, proj.ID)
+	if err != nil || got == nil || got.SyncStatus != "error" || got.LastError == nil || *got.LastError != st.LastError || got.BackoffUntil == nil {
+		t.Fatalf("project row %+v (%v): want sync_status error, last_error %q and a backoff", got, err, st.LastError)
 	}
 }
 
@@ -164,11 +175,11 @@ func TestSyncETagOnlyForAWholeListing(t *testing.T) {
 		r.gh.etags = true
 		r.proj = seedIFProject(t, pool, slug)
 		if _, err := pool.Exec(context.Background(), `UPDATE context_projects SET forge = $2::jsonb WHERE id = $1::uuid`,
-			r.proj.ID, `{"kind":"github","owner":"o","repo":"r","api_base":"`+r.gh.srv.URL+`"}`); err != nil {
+			r.proj.ID, `{"kind":"github","owner":"o","repo":"r","api_base":"`+fakeRowAPIBase+`"}`); err != nil {
 			t.Fatal(err)
 		}
 		ap := applierWithRegistry(pool)
-		r.m = mgr(pool, okTenant, okPolicy, r.gh.client(),
+		r.m = mgr(pool, okTenant, okPolicy, r.gh.syncClient(),
 			func(ctx context.Context, p store.ProjectRow, page []IssueRemote) (ApplyResult, error) {
 				r.mu.Lock()
 				for _, it := range page {
@@ -287,11 +298,11 @@ func TestSyncBoundDoesNotStallOnPullRequests(t *testing.T) {
 	gh := newFakeGitHub(t, 2, quotedNext, items...)
 	proj := seedIFProject(t, pool, "p474prs")
 	if _, err := pool.Exec(context.Background(), `UPDATE context_projects SET forge = $2::jsonb WHERE id = $1::uuid`,
-		proj.ID, `{"kind":"github","owner":"o","repo":"r","api_base":"`+gh.srv.URL+`"}`); err != nil {
+		proj.ID, `{"kind":"github","owner":"o","repo":"r","api_base":"`+fakeRowAPIBase+`"}`); err != nil {
 		t.Fatal(err)
 	}
 	ap := applierWithRegistry(pool)
-	m := mgr(pool, okTenant, okPolicy, gh.client(), ap.ApplyIssues)
+	m := mgr(pool, okTenant, okPolicy, gh.syncClient(), ap.ApplyIssues)
 	m.applyComments = ap.ApplyComments
 	m.pageBound = 3 // three pages of two: the bound falls inside the pull requests
 

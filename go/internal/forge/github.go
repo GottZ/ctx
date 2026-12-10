@@ -83,8 +83,12 @@ func (c *githubClient) send(req *http.Request) (*http.Response, error) {
 // answered with 301 or 302 into a GET of the target — for an issue update a
 // GET of the issue, which reported success.
 // The upgrade is refused before a byte of the hop is sent, and the error says
-// which setting to change (the API takes no http api_base; such a row was
-// written past handler.validateForge).
+// which setting to change. A sync run no longer meets it: the run refuses a
+// stored http api_base before its first request (repoRefFromForge,
+// store.CheckForgeConfig, review of PR #610), and a request that starts on
+// https meets no upgrade hop (httpx.SameOrigin changes the scheme only from
+// http to https). The rule stays for every client this type is given, as a
+// defence in depth (TestForgeRefusesSchemeUpgrade).
 //
 // A hop whose method differs from the first request's is refused too: net/http
 // repeats a POST or PATCH answered with 301, 302 or 303 as a GET of the

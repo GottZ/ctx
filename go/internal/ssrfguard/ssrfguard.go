@@ -9,7 +9,7 @@
 //
 // It exists to end the "one intentional duplication" of the deny-list: the same
 // check was copied into internal/forge (the forge sync client) and paraphrased in
-// internal/handler.isDeniedHost (forge api_base validation). Both now delegate to
+// internal/store.isDeniedHost (forge api_base validation). Both now delegate to
 // this package, and the Camo image proxy (internal/camo) uses the identical
 // dialer — one deny-list, no drift (design 07-camo §5, D8).
 package ssrfguard

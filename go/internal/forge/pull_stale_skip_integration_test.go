@@ -64,14 +64,14 @@ const i491StaleWarn = "forge: a pull skipped a fetch older than the forge versio
 func (e i491Env) i491Run(t *testing.T) (SyncStatus, map[string]int) {
 	t.Helper()
 	ctx := context.Background()
-	// The project points at the fake forge (loopback, which validateForge
-	// refuses as an api_base; the row is set directly), never at GitHub.
+	// The project points at the fake forge (fakeRowAPIBase, which syncClient
+	// sends to the fake's loopback listener), never at GitHub.
 	proj := e.proj
-	proj.Forge = json.RawMessage(`{"kind":"github","owner":"o","repo":"r","api_base":"` + e.gh.srv.URL + `"}`)
+	proj.Forge = json.RawMessage(`{"kind":"github","owner":"o","repo":"r","api_base":"` + fakeRowAPIBase + `"}`)
 	if _, err := e.pool.Exec(ctx, `UPDATE context_projects SET forge = $2::jsonb WHERE id = $1::uuid`, proj.ID, string(proj.Forge)); err != nil {
 		t.Fatal(err)
 	}
-	m := mgr(e.pool, okTenant, okPolicy, e.gh.client(), e.applier(e.pool).ApplyIssues)
+	m := mgr(e.pool, okTenant, okPolicy, e.gh.syncClient(), e.applier(e.pool).ApplyIssues)
 	if _, err := m.StartSync(ctx, proj, false); err != nil {
 		t.Fatalf("start: %v", err)
 	}
@@ -156,14 +156,14 @@ func (e i491Env) i509RunStored(t *testing.T) SyncStatus {
 	t.Helper()
 	ctx := context.Background()
 	if _, err := e.pool.Exec(ctx, `UPDATE context_projects SET forge = $2::jsonb WHERE id = $1::uuid`,
-		e.proj.ID, `{"kind":"github","owner":"o","repo":"r","api_base":"`+e.gh.srv.URL+`"}`); err != nil {
+		e.proj.ID, `{"kind":"github","owner":"o","repo":"r","api_base":"`+fakeRowAPIBase+`"}`); err != nil {
 		t.Fatal(err)
 	}
 	proj, err := store.GetProjectByID(ctx, e.pool, e.proj.ID)
 	if err != nil || proj == nil {
 		t.Fatalf("project row: %v", err)
 	}
-	m := mgr(e.pool, okTenant, okPolicy, e.gh.client(), e.applier(e.pool).ApplyIssues)
+	m := mgr(e.pool, okTenant, okPolicy, e.gh.syncClient(), e.applier(e.pool).ApplyIssues)
 	if _, err := m.StartSync(ctx, *proj, false); err != nil {
 		t.Fatalf("start: %v", err)
 	}

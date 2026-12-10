@@ -24,15 +24,12 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
-	"net"
 	"net/http"
-	"net/url"
 	"slices"
 	"strings"
 
 	"github.com/GottZ/ctx/internal/auth"
 	"github.com/GottZ/ctx/internal/backends"
-	"github.com/GottZ/ctx/internal/ssrfguard"
 	"github.com/GottZ/ctx/internal/store"
 	"github.com/go-chi/chi/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -406,24 +403,21 @@ func validIdentity(identity string) bool {
 // form to store (store.ParseForgeConfig: the decoded config, serialised), or
 // a non-empty error message: a key outside kind, owner, repo and api_base —
 // another spelling of one of them included — or a key twice, a value that is
-// not a string, or an api_base that violates the §5.7 SSRF deny-list or
-// carries credentials. Write-time enforcement only (scheme + IP-literal
-// deny-list); DNS-rebinding is the dial-time Achse-02 guard (§5.7 point 2),
-// out of this wave's scope.
+// not a string, or a value store.CheckForgeConfig refuses (a control
+// character; an owner or a repo that is no GitHub name; an api_base with a
+// query, a fragment or credentials, not https, without a host, with a denied
+// host or a host in another form than a plain DNS name or canonical IP
+// literal). The sync run applies the same check to a stored row (issue #509,
+// review of PR #610). These are write-time checks; resolved addresses are
+// checked by the dial-time guard (§5.7 point 2).
 //
 // The row stores the form this checked (issue #474): before, the check read
 // an encoding/json decode of the request — keys matched without regard to
 // case, the last of duplicate keys winning — and the row stored the
 // request's text, which JSONB keeps with "api_base" and "API_BASE" as two
 // keys; a second spelling carried credentials, an http:// or a loopback
-// api_base past the check, and the row served it.
-//
-// Userinfo is refused as a backend row's base_url refuses it
-// (backends/validate.go, issue #474): the project row serves its forge config
-// to every member of the scope (GET /api/project), and a sync without a token
-// sent it to the forge as Basic credentials. The token goes through
-// forge-token-set, sealed. The message echoes nothing of the input
-// (url.Redacted keeps the user name).
+// api_base past the check, and the row served it. The messages echo nothing
+// of the input.
 func validateForge(forge json.RawMessage) (json.RawMessage, string) {
 	f, stored, err := store.ParseForgeConfig(forge)
 	switch {
@@ -432,40 +426,10 @@ func validateForge(forge json.RawMessage) (json.RawMessage, string) {
 	case err != nil:
 		return nil, "forge must be a JSON object whose values are strings"
 	}
-	if f.APIBase == "" {
-		return stored, ""
-	}
-	u, err := url.Parse(f.APIBase)
-	if err != nil {
-		return nil, "forge.api_base is not a valid URL"
-	}
-	if u.User != nil {
-		return nil, "forge.api_base must not carry credentials (user:password@) — they would be served to every member of the scope; set the token with forge-token-set instead"
-	}
-	if u.Scheme != "https" {
-		return nil, "forge.api_base must be https"
-	}
-	if isDeniedHost(u.Hostname()) {
-		return nil, "forge.api_base must not target a private, loopback or link-local address"
+	if err := store.CheckForgeConfig(f); err != nil {
+		return nil, err.Error()
 	}
 	return stored, ""
-}
-
-// isDeniedHost reports whether host is a forbidden SSRF target: the literal
-// 'localhost', or an IP literal in a private / loopback / link-local /
-// unspecified range. The IP branch delegates to ssrfguard.IsDeniedIP — the same
-// classifier the dial-time guard uses — so this validate-time check and the
-// rebinding-time check can never drift (design 07-camo §5, D8). A non-IP hostname
-// passes PATCH-time; the dial-time guard re-checks the RESOLVED address (§5.7).
-func isDeniedHost(host string) bool {
-	if host == "" || strings.EqualFold(host, "localhost") {
-		return true
-	}
-	ip := net.ParseIP(host)
-	if ip == nil {
-		return false
-	}
-	return ssrfguard.IsDeniedIP(ip)
 }
 
 // projectNotFound writes the uniform 404 (no existence oracle — unknown id,

@@ -13,7 +13,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"net/url"
 	"runtime/debug"
 	"sync"
 	"time"
@@ -400,7 +399,7 @@ func (m *SyncManager) runSync(base context.Context, project store.ProjectRow, dr
 	}
 	repo, err := repoRefFromForge(project.Forge)
 	if err != nil {
-		m.finish(project.ID, runID, err.Error(), true, false)
+		m.configRefused(base, project.ID, runID, backoffN, err)
 		return
 	}
 	client := m.newForge(token)
@@ -926,7 +925,31 @@ func (m *SyncManager) handleWireError(ctx context.Context, projectID, runID stri
 	default:
 		until = m.clock().Add(expBackoff(backoffN))
 	}
-	msg := sanitizeErr(err)
+	m.failRun(ctx, projectID, runID, backoffN, sanitizeErr(err), until)
+}
+
+// configRefused ends a run whose stored forge config the run refuses
+// (repoRefFromForge: the project API's check, a key in two spellings, no
+// owner or repo, another kind) before its first request, the way a failed
+// request ends one: the project reads sync_status error with the refusal in
+// last_error — what GET /api/project/{id}/sync answers at the top and the
+// CLI prints — backoff_until is stamped after the same exponential schedule
+// and backoff_n grows. Before, such a run wrote its text to the run only, and
+// the project kept the state of its last run (review of PR #610); a row with
+// an http api_base had shown its error on the project, through the request
+// that went out over plain http first. The text is the refusal's own: fixed
+// text that carries nothing of the value. sanitizeErr would read "sync wire
+// error" for the refusals that are no configError (no owner or repo, an
+// unreadable config). A PATCH that sets forge right lets the next run clear
+// the state, as a run that syncs does.
+func (m *SyncManager) configRefused(ctx context.Context, projectID, runID string, backoffN int, err error) {
+	m.failRun(ctx, projectID, runID, backoffN, err.Error(), m.clock().Add(expBackoff(backoffN)))
+}
+
+// failRun stamps a run that failed on the project — sync_status error, msg in
+// last_error, backoff_until, backoff_n one more — and finishes it as a clean
+// abort with the backoff set.
+func (m *SyncManager) failRun(ctx context.Context, projectID, runID string, backoffN int, msg string, until time.Time) {
 	_ = store.SetProjectSyncState(ctx, m.pool, projectID, store.SyncStatePatch{
 		SyncStatus: strptr("error"), LastError: &msg, BackoffUntil: &until,
 	})
@@ -1068,6 +1091,14 @@ func pushThrottleKey(forge json.RawMessage, token string) string {
 // #474): a row that names a key in two spellings does not sync — which of
 // its values was meant is not known, and before, the run used the one that
 // sorts last in JSONB while the project API served the other.
+//
+// It checks the values as the project API checks a write
+// (store.CheckForgeConfig, review of PR #610): a row written before a rule
+// existed does not sync until forge is set again, and the run ends before
+// its first request with the rule in last_error (configRefused). Before, the run checked a
+// stored api_base for credentials and a query or a fragment only; an http
+// api_base, a host form the API refuses, or an owner or a repo that carries
+// the request to another path went out with the token.
 func repoRefFromForge(raw json.RawMessage) (RepoRef, error) {
 	f, err := store.ReadForgeConfig(raw)
 	switch {
@@ -1082,16 +1113,32 @@ func repoRefFromForge(raw json.RawMessage) (RepoRef, error) {
 	if f.Owner == "" || f.Repo == "" {
 		return RepoRef{}, fmt.Errorf("forge: owner/repo required in forge config")
 	}
-	if f.APIBase != "" {
-		u, err := url.Parse(f.APIBase)
-		switch {
-		case err != nil:
-			return RepoRef{}, errAPIBaseUnparsable
-		case u.User != nil:
-			return RepoRef{}, errAPIBaseCredentials
-		}
+	if err := store.CheckForgeConfig(f); err != nil {
+		return RepoRef{}, refusedForgeValue(err)
 	}
 	return RepoRef{Owner: f.Owner, Repo: f.Repo, APIBase: f.APIBase}, nil
+}
+
+// refusedForgeValue is the run's error for a stored forge config
+// store.CheckForgeConfig refuses: a configError, whose fixed text reaches
+// last_error. The rules that had a text of their own keep it; every other
+// rule is named in the API's words, which carry nothing of the value.
+func refusedForgeValue(err error) error {
+	var fe *store.ForgeValueError
+	if !errors.As(err, &fe) {
+		return &configError{"forge: the forge config does not pass the project API's check; the sync does not run: set forge again with PATCH /api/project/{id}"}
+	}
+	switch fe.Rule {
+	case store.ForgeAPIBaseUnparsable:
+		return errAPIBaseUnparsable
+	case store.ForgeAPIBaseCredentials:
+		return errAPIBaseCredentials
+	case store.ForgeAPIBaseQueryFragment:
+		return errAPIBaseQueryFragment
+	case store.ForgeOwnerName, store.ForgeRepoName:
+		return errForgeOwnerRepo
+	}
+	return &configError{"forge: " + fe.Error() + "; the sync does not run: set forge again with PATCH /api/project/{id}"}
 }
 
 // errAPIBaseCredentials ends a run whose forge.api_base carries userinfo
@@ -1109,6 +1156,20 @@ var errAPIBaseCredentials = &configError{"forge: forge.api_base carries credenti
 // the project API leaves such an api_base out of its answers, and the run
 // ended every time in an unnamed wire error, its backoff growing.
 var errAPIBaseUnparsable = &configError{"forge: forge.api_base does not parse as a URL; the sync does not run: set forge again with PATCH /api/project/{id}"}
+
+// errAPIBaseQueryFragment ends a run whose forge.api_base carries a query or
+// a fragment (a row written before the API refused it, issue #509), before its
+// first request: the client appends the API path to the string, so the path
+// landed in the query or the fragment and every request — a push PATCH with
+// its token and body included — went to the host's root.
+var errAPIBaseQueryFragment = &configError{"forge: forge.api_base carries a query or a fragment; the sync does not run: set forge again with PATCH /api/project/{id}"}
+
+// errForgeOwnerRepo ends a run whose forge.owner or forge.repo is no GitHub
+// name (a row written before the API refused it, review of PR #610), before
+// its first request: the client puts both into the request path, where a '/',
+// '?', '#' or a dot segment carried the request, its token included, to
+// another path of the forge or into its query.
+var errForgeOwnerRepo = &configError{"forge: forge.owner or forge.repo is not a plain name; the sync does not run: set forge again with PATCH /api/project/{id}"}
 
 // errForgeSpellings ends a run whose forge config names a key in two
 // spellings (repoRefFromForge), before its first request.

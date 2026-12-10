@@ -37,7 +37,7 @@ func TestACommentOnAnIssueCreatedBetweenTheLegsIsPulled(t *testing.T) {
 			e.gh.edit(t, 6, func(it *fakeIssue) { it.Body = "six, edited on the forge" })
 			held, hold := i452HoldBeginPool(t, e.dsn)
 			ap := e.applier(held)
-			m := mgr(e.pool, okTenant, okPolicy, e.gh.client(), ap.ApplyIssues)
+			m := mgr(e.pool, okTenant, okPolicy, e.gh.syncClient(), ap.ApplyIssues)
 			m.SetApplyComments(ap.ApplyComments)
 			go func() { _, _ = e.i509RunOn(m) }()
 			pzWait(t, hold.entered, "the issue leg's write of #6")
