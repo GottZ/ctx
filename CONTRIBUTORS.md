@@ -275,6 +275,111 @@ else's environment — that led to a fix landing in the repository.
   checkpoint, mirror, fact and digest writes, a digest instead of the key in
   the binding identity, and tests for the `env_secret` raise on re-init and the
   skill's version lockstep.
+- **Sahil_SS9** ([@Sahil-SS9](https://github.com/Sahil-SS9)) — PR
+  [#606](https://github.com/GottZ/ctx/pull/606): the `-race` item of
+  [#369](https://github.com/GottZ/ctx/issues/369) — a test set and restored
+  the embed-backfill arm's poll interval while loops the tests had only
+  cancelled, never joined, could still be reading it. Beyond the reported
+  race (the test's own loop against the restore) he found a second one, a
+  finished loop of an earlier test against the set, which is why joining
+  only the reported test was not enough; the shipped change is his as
+  submitted: one helper that cancels and waits, used by all 14 test
+  launches of the arm. The maintainers carried it to the distiller loops
+  in [#615](https://github.com/GottZ/ctx/pull/615).
+  Also PR [#607](https://github.com/GottZ/ctx/pull/607): the title floor
+  ([#528](https://github.com/GottZ/ctx/issues/528)) placed a block whose
+  title equals the question only when no other candidate's title contained
+  it, so a member of a family numbered without padding, a version or a date
+  written without separators was never placed (`… part 1270` contains
+  `… part 127`, `ctx v5.70.1` contains `ctx v5.7`), and behind a leading
+  phrase (`show me "Notes v1?"`) the floor chose the twin without the
+  marks; the shipped fix keeps his containment scan that steps one rune at
+  a time and his twin order behind a phrase, and narrows his token-boundary
+  rule to the number cut (a containment is ignored only where a digit of
+  the question stands right beside a digit of the title), so a title that
+  extends the question by letters (`Deployment runbook`,
+  `Backupstrategie 2026`, `東京タワー`) keeps the guard — hardened with a
+  pin for an overlapping occurrence and with two titles equal to the rest
+  as typed naming nothing. Also PR
+  [#608](https://github.com/GottZ/ctx/pull/608): a tag longer than the GIN
+  index's entry limit (about 2 700 bytes) failed the statement with
+  `54000` and answered `500 internal`, the class a client retries and the
+  server logs at ERROR
+  ([#569](https://github.com/GottZ/ctx/issues/569)); the shipped fix keeps
+  his fixed cap of 2 000 bytes, which does not depend on how well a tag
+  compresses, checked before the statement on every client path that writes
+  tags (store, batch, update, blob, ingest, issue writes), hardened with the
+  same check inside the store functions, so a confirm of a card staged
+  before the cap answers `413 size_cap` instead of 500 and a batch store
+  item over the cap is refused before the batch's transaction, with tests
+  on MCP `store_batch`, `blob_store`, staged keys and the multi-byte edge,
+  and with per-transport docs. Also PR
+  [#609](https://github.com/GottZ/ctx/pull/609): with
+  `dream.json_mode=strict` the keyword call forces a JSON object on a prompt
+  that asks for an array, the model wraps the array, and the parser's
+  salvage stored the object key as a keyword — `concepts` on 692 of 2 609
+  blocks ([#604](https://github.com/GottZ/ctx/issues/604)); the shipped fix
+  is his parser change as submitted: an object whose one array of strings
+  is the answer is read as that array, and the salvage never takes an
+  object key as a keyword. Also PR
+  [#610](https://github.com/GottZ/ctx/pull/610): `forge.api_base` accepted
+  a query or a fragment, so the API path appended to it landed there and
+  every request, a push with its token included, went to the host's root;
+  it also stored host forms the deny-list does not recognise (fullwidth
+  digits, `127.1`, `0x7f.0.0.1`, a trailing dot, a zoned link-local
+  literal) and control characters in any forge value
+  ([#509](https://github.com/GottZ/ctx/issues/509)); the shipped fix keeps
+  his write-time refusal of all three — a host must be a plain ASCII DNS
+  name or a canonical IP literal, with no resolver in the write path —
+  hardened with `forge.owner` and `forge.repo` limited to GitHub names
+  (both go into the request path), one shared check that the sync run
+  applies to a stored row before its first request, with the refusal shown
+  on the project under a backoff, and one table of 118 values run through
+  the check, the API and the sync run. Also PR
+  [#611](https://github.com/GottZ/ctx/pull/611): a project re-init returned
+  the existing project through the idempotent exit before anything read the
+  tenant's status, so during a tenant delete it answered `200` with a
+  project the delete was about to prune
+  ([#593](https://github.com/GottZ/ctx/issues/593)); the shipped fix keeps
+  his tenant lock and status read as the first statement of the create —
+  `409` for a tenant whose delete has begun, and every path in the delete's
+  lock order (tenant, then project) — hardened with the same rule (such a
+  tenant takes nothing new) for a `project-provision` re-run, a new API key
+  and a model consumer or its reactivation (a key created after the
+  delete's key step used to stop the delete at the tenant row), and with a
+  test that observes the wait on the delete's mark instead of inferring it
+  from a quiet interval. Also PR
+  [#612](https://github.com/GottZ/ctx/pull/612): the temporal afterwork
+  queued one insert per time anchor and dimension — 1 248 statements for a
+  content with 155 dates, all under the block's temporal turn and row
+  lock — and sent the content twice, hashed by the server each time
+  ([#451](https://github.com/GottZ/ctx/issues/451)); the shipped change is
+  his as submitted: one insert of all rows from three arrays that keeps the
+  first of two equal rows as before, and a SHA-256 computed once in Go,
+  proven by a differential test of every temporal writer against the old
+  batch (0 to 155 dates) and measured at 37–39 ms → 15–16 ms and
+  1 249 → 2 statements for 50 KB with 155 dates. Also PR
+  [#613](https://github.com/GottZ/ctx/pull/613): Hermes moved
+  `_connection_identity` twice (0.23.6, 1.0.0) and its compat map covers
+  neither move, so `ctx_checkpoint`'s import failed silently and two
+  `mcp_servers` entries Hermes treats as one connection got two checkpoint
+  states ([#579](https://github.com/GottZ/ctx/issues/579)); the shipped
+  `ctx_checkpoint` 0.20.1 keeps his literal imports of all three homes,
+  which `hermes plugins validate` can see, and his test moves, hardened
+  with the MCP-loop tests running on Hermes 0.23.6 (only 1.0.0 still skips
+  them) and a bounded ctx call that acts for the calling thread without
+  Hermes' compat finder (`tools.context` before `tools.interrupt`). Also PR
+  [#614](https://github.com/GottZ/ctx/pull/614): Hermes main passes its
+  attachment step a second argument (`files_only`), and the
+  `ctx_discord_policy` contract suite's one-argument test double failed
+  every test that reached a member's turn with a `TypeError` — the bulk of
+  the nightly findings in [#602](https://github.com/GottZ/ctx/issues/602);
+  the shipped change keeps his double that fits the releases before and
+  main and his reply test that reads which behaviour this Hermes has (a
+  replied-to file noted by path on main, inlined before), hardened with the
+  upstream change dated to its merge, a check of the note and the path, and
+  the counter-case of the member's own file, which every Hermes still
+  inlines.
 
 ## How to be listed
 
