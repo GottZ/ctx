@@ -3,6 +3,7 @@ package dream
 import (
 	"fmt"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -66,5 +67,57 @@ func TestParseKeywords_ObjectDriftIsCappedAndDeterministic(t *testing.T) {
 		if !slices.Equal(first, again) {
 			t.Fatalf("non-deterministic result: %v vs %v", first, again)
 		}
+	}
+}
+
+// Issue #604: with dream.json_mode=strict the keyword call carries
+// response_format json_object, which forces an object; the model wraps the
+// array ({"concepts":[...]}), and the regex fallback stored the key as the
+// first keyword ("concepts" on 692 of 2609 blocks). The array of a wrapping
+// object is the answer, and no key is ever a keyword.
+func TestParseKeywords_WrappedArrayTakesTheArrayNotTheKey(t *testing.T) {
+	for _, raw := range []string{
+		`{"concepts":["flash attention","KV cache","prompt eviction"]}`,
+		`{"keywords":["flash attention","KV cache","prompt eviction"]}`,
+		` {"concepts": ["flash attention", "KV cache", "prompt eviction"]} `,
+		`{"concepts":["flash attention","KV cache","prompt eviction"],"language":"en"}`,
+	} {
+		kws, err := parseKeywords(raw)
+		if err != nil {
+			t.Fatalf("%s: %v", raw, err)
+		}
+		if got := strings.Join(kws, "|"); got != "flash attention|KV cache|prompt eviction" {
+			t.Errorf("%s -> %q, want the array without its key", raw, kws)
+		}
+	}
+}
+
+// The regex fallback (invalid escapes, issue #604) salvages the strings that
+// are values, never the ones followed by a colon: {"key":"value"} — the
+// literal of the prompt that a second model family answered in about 100 of
+// 150 cases — yields "value" alone, too few, so the call is retried instead of
+// storing "key".
+func TestParseKeywords_FallbackSkipsKeys(t *testing.T) {
+	for raw, want := range map[string]string{
+		`{"key":"value"}`: "value",
+		`{"concepts":["C:\safe\env","KV cache","prompt eviction"]}`:   `C:\safe\env|KV cache|prompt eviction`,
+		`{"concepts" : ["C:\safe\env", "KV cache", "prompt eviction"]}`: `C:\safe\env|KV cache|prompt eviction`,
+		`["C:\safe\env","a: b","prompt eviction"]`:                      `C:\safe\env|a: b|prompt eviction`,
+	} {
+		kws, err := parseKeywords(raw)
+		if err != nil {
+			t.Fatalf("%s: %v", raw, err)
+		}
+		if got := strings.Join(kws, "|"); got != want {
+			t.Errorf("%s -> %q, want %q", raw, got, want)
+		}
+	}
+	// The salvage still collapses the valid escapes of a value.
+	kws, err := parseKeywords(`{"concepts":["tab\there","quote\"d","C:\safe\env"]}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := strings.Join(kws, "|"), "tab\there|quote\"d|C:\\safe\\env"; got != want {
+		t.Errorf("escapes: %q, want %q", got, want)
 	}
 }
