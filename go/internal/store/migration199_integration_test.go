@@ -5,6 +5,7 @@ package store_test
 import (
 	"context"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/GottZ/ctx/internal/store"
@@ -15,12 +16,15 @@ import (
 const migration199File = "199_dream_keywords_json_artifacts.sql"
 
 // TestMigration199 applies migration 199 (issue #604) to a database at 198:
-// the blocks whose dream keyword 1 is concepts, keywords, error or true — an
-// archived one included — lose their keywords and the stamp, and nothing
-// else of their rows changes (updated_at included); the blocks whose keywords
-// are terms keep keywords and stamp, also where one of the words stands at a
-// later position or spelled with a capital. A second application writes no
-// row.
+// the blocks whose dream keyword 1 is concepts, keywords or error, that hold
+// the keyword true anywhere, or that hold a keyword longer than 60
+// characters — an archived one included — lose their keywords and the stamp,
+// and nothing else of their rows changes (updated_at included); the blocks
+// whose keywords are terms keep keywords and stamp, also where concepts or
+// error stands at a later position, where a word is spelled with a capital,
+// and where a keyword is exactly 60 characters long (umlauts counted as one
+// character each, so 60 characters of more than 60 bytes stay). A second
+// application writes no row.
 func TestMigration199(t *testing.T) {
 	ctx := context.Background()
 	pool := testdb.SetupTestDBUpTo(t, 198)
@@ -37,7 +41,11 @@ func TestMigration199(t *testing.T) {
 		{"m199 true", []string{"true", "true", "true", "true"}, false, true},
 		{"m199 archived", []string{"concepts", "glacier survey", "upper valley"}, true, true},
 		{"m199 terms", []string{"flash attention", "KV cache", "prompt eviction"}, false, false},
-		{"m199 later", []string{"Error budget", "concepts", "error", "true"}, false, false},
+		{"m199 later", []string{"Error budget", "concepts", "error"}, false, false},
+		{"m199 true later", []string{"Reverse Proxy", "true", "TLS Termination"}, false, true},
+		{"m199 longer than 60", []string{"Reverse Proxy", strings.Repeat("x", 61)}, false, true},
+		{"m199 exactly 60", []string{"Reverse Proxy", strings.Repeat("x", 60)}, false, false},
+		{"m199 umlauts 60", []string{"Reverse Proxy", strings.Repeat("ä", 60)}, false, false},
 		{"m199 capital", []string{"Keywords", "SEO", "ranking"}, false, false},
 		{"m199 none", nil, false, false},
 	}

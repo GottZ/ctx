@@ -2411,28 +2411,36 @@ SELECT k.id, k.label, t.slug AS tenant, k.home_scope
 
 Each row is a key the older binary will serve with all its rights and no narrowing: deactivate it (`api-key-update {id, active: false}`; reactivate it after the upgrade again) or accept that it then reaches everything its own scope set allows. No row: the rollback opens nothing. The way back of the schema is in the header of `198_api_key_scope_narrowing.sql` and executed by `TestMigration198WayBack`; after it, and after 198 runs again, every key reads `optional` — the requirements are not restored.
 
-### Migration 199: dream keywords that begin with a piece of the JSON answer are generated again
+### Migration 199: dream keywords that hold a piece of the JSON answer or a sentence are generated again
 
-Issue #604. Sets `context_blocks.dream_keywords` and `dream_keywords_generated_at` to NULL where `dream_keywords[1]` is `concepts`, `keywords`, `error` or `true` — pieces of the keyword answer the parser stored as terms while the prompt asked for a bare array and `dream.json_mode=strict` forced an object (`{"concepts":[…]}`, `{"keywords":[…]}`, an invented `{"error":…}`, pairs `{"<term>":"true",…}` whose values were taken). Nothing else of the row changes, `updated_at` included. A block without keywords gets new ones from the dream model at its next regular pick, under the prompt of the same release; no cooldown is reset, so the recomputation follows the picks as they come due. On the maintainer's instance on 2026-12-10 the predicate held 717 of the 2 616 blocks with keywords (698, 4, 10 and 5; 20 of them archived); of the live ones 110 were due within a day, 468 within seven days, 690 within thirty, the last on 2027-01-18. A keyword call took 1.9 s at p50 and 4.8 s at p90 there (623 calls in 30 days), about 23 minutes of model time for all of them. Before the upgrade, the count on your database:
+Issue #604. Sets `context_blocks.dream_keywords` and `dream_keywords_generated_at` to NULL where `dream_keywords[1]` is `concepts`, `keywords` or `error`, where any keyword is `true`, or where any keyword is longer than 60 characters — what the parser stored while the prompt asked for a bare array and `dream.json_mode=strict` forced an object: the key of `{"concepts":[…]}` or `{"keywords":[…]}`, an invented `{"error":…}` with its message, type and code, the values of pairs `{"<term>":"true",…}` or `{"<term>":"<description>",…}` (descriptions, echoed titles and block text, the model's self-talk, rules of the prompt). Nothing else of the row changes, `updated_at` included. A block without keywords gets new ones from the dream model at its next regular pick, under the prompt of the same release; no cooldown is reset, so the recomputation follows the picks as they come due.
+
+On the maintainer's instance on 2026-12-10 at 22:34Z the predicate held 741 of the 2 624 blocks with keywords, 20 of them archived: keyword 1 `concepts` 702, `error` 10, `keywords` 4; `true` anywhere 7 (5 at position 1); a keyword longer than 60 characters 26 (18 in no other class). The release before keeps storing `concepts` until it is replaced, and the migration catches that growth too. The 60: the 20 843 stored keywords there are 14 characters long at the median, 25 at p95, 31 at p99, 768 at most; the 51 longer than 60 are titles, descriptions and sentences, block text, self-talk, prompt rules, invented error messages and once four concepts joined by slashes, while the longest single terms are identifiers of 50 to 53 characters. Lengths are counted in characters (`char_length`). Of the 7 blocks with `true`, one (Ollama `/api/embed`, `truncate`) carries it beside four usable terms as the value of its pair answer's key `truncate`; it is regenerated like the rest. Of the live ones 116 were due within a day, 480 within seven days, 715 within thirty, the last on 2027-01-18. A keyword call took 1.9 s at p50 and 4.8 s at p90 there (633 calls in 30 days), about 24 minutes of model time for all of them. Before the upgrade, the count on your database:
 
 ```sql
-SELECT dream_keywords[1] AS first, count(*)
+SELECT count(*) FILTER (WHERE dream_keywords[1] IN ('concepts', 'keywords', 'error')) AS key_or_error_first,
+       count(*) FILTER (WHERE 'true' = ANY (dream_keywords)) AS true_anywhere,
+       count(*) FILTER (WHERE EXISTS (SELECT 1 FROM unnest(dream_keywords) AS k WHERE char_length(k) > 60)) AS longer_than_60,
+       count(*) AS blocks
   FROM context_blocks
- WHERE dream_keywords[1] IN ('concepts', 'keywords', 'error', 'true')
- GROUP BY 1;
+ WHERE dream_keywords[1] IN ('concepts', 'keywords', 'error')
+    OR 'true' = ANY (dream_keywords)
+    OR EXISTS (SELECT 1 FROM unnest(dream_keywords) AS k WHERE char_length(k) > 60);
 ```
 
-**Cost and locks.** One sequential read of `context_blocks` (no index serves `dream_keywords[1]`; 5 ms over 11 583 rows there, linear in the rows). Each matched row is written as a new row version — `dream_keywords` is in the predicate of `idx_blocks_dream_keywords_pending`, so the update cannot be HOT and adds an entry to every index of the table, the HNSW index included: 1.6 ms per matched row in a test container (1 000 of 4 000 rows), about 1.1 s for the 717 rows above, linear in the matches. `ROW EXCLUSIVE` on the table and a row lock on each matched row until the commit: readers and writers of other rows go on, a writer of a matched row waits. Every matched row fires the row triggers of an `UPDATE` (one `ctx_block_write` notification each), as the dream's own keyword write does. `lock_timeout` 3 s. Where the count above runs into the hundred thousands, the file would hold the boot for minutes; run the same reset in batches before the upgrade instead, repeating until it reports `UPDATE 0` (each statement commits on its own and reads the table until it has found its 1 000 rows), and the migration then finds nothing:
+**Cost and locks.** One sequential read of `context_blocks` (no index serves the predicate; 10.6 ms over 11 640 rows there, linear in the rows). Each matched row is written as a new row version — `dream_keywords` is in the predicate of `idx_blocks_dream_keywords_pending`, so the update cannot be HOT and adds an entry to every index of the table, the HNSW index included: 1.6 ms per matched row in a test container (1 000 of 4 000 rows), about 1.2 s for the 741 rows above, linear in the matches. `ROW EXCLUSIVE` on the table and a row lock on each matched row until the commit: readers and writers of other rows go on, a writer of a matched row waits. Every matched row fires the row triggers of an `UPDATE` (one `ctx_block_write` notification each), as the dream's own keyword write does. `lock_timeout` 3 s. Where the count above runs into the hundred thousands, the file would hold the boot for minutes; run the same reset in batches before the upgrade instead, repeating until it reports `UPDATE 0` (each statement commits on its own and reads the table until it has found its 1 000 rows), and the migration then finds nothing:
 
 ```sql
 UPDATE context_blocks
    SET dream_keywords = NULL, dream_keywords_generated_at = NULL
  WHERE id IN (SELECT id FROM context_blocks
-               WHERE dream_keywords[1] IN ('concepts', 'keywords', 'error', 'true')
+               WHERE dream_keywords[1] IN ('concepts', 'keywords', 'error')
+                  OR 'true' = ANY (dream_keywords)
+                  OR EXISTS (SELECT 1 FROM unnest(dream_keywords) AS k WHERE char_length(k) > 60)
                LIMIT 1000);
 ```
 
-**After the deploy.** The keyword rows name the answer's shape, so the effect of the prompt is a count. The second query is 0 after the migration and stays there as long as the model answers in the shapes the prompt asks for — a pair object `{"<term>":"true",…}` would still give `true` (the pair rule takes the values), and an `object-values` share in the first query shows whether that form still occurs:
+**After the deploy.** The keyword rows name the answer's shape, so the effect of the prompt is a count. The second query is 0 after the migration and stays there as long as the model answers in the shapes the prompt asks for — a pair object `{"<term>":"true",…}` or `{"<term>":"<description>",…}` would still give its values (the pair rule takes them), and an `object-values` share in the first query shows whether that form still occurs:
 
 ```sql
 SELECT metadata->>'prompt_version' AS prompt, metadata->>'parse_format' AS shape, count(*)
@@ -2441,7 +2449,9 @@ SELECT metadata->>'prompt_version' AS prompt, metadata->>'parse_format' AS shape
  GROUP BY 1, 2 ORDER BY 1, 3 DESC;
 
 SELECT count(*) FROM context_blocks
- WHERE dream_keywords[1] IN ('concepts', 'keywords', 'error', 'true');
+ WHERE dream_keywords[1] IN ('concepts', 'keywords', 'error')
+    OR 'true' = ANY (dream_keywords)
+    OR EXISTS (SELECT 1 FROM unnest(dream_keywords) AS k WHERE char_length(k) > 60);
 ```
 
 **Rolling deploy and way back.** A binary before 199 on a database with 199 regenerates the dropped keywords at the next pick with its own prompt and parser, which produce these shapes again. There is no way back to run: the dropped keywords were artifacts, and no code reads `dream_keywords_generated_at`.

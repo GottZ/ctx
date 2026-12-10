@@ -1,14 +1,15 @@
 -- =============================================================================
--- 199_dream_keywords_json_artifacts.sql — dream keywords whose first entry is
--- a piece of the JSON answer instead of a term are dropped, so the block's
--- next dream generates them again (issue #604)
+-- 199_dream_keywords_json_artifacts.sql — dream keywords that hold a piece
+-- of the JSON answer or a sentence instead of a term are dropped, so the
+-- block's next dream generates them again (issue #604)
 -- Part of ctx by GottZ (https://github.com/GottZ/ctx)
 -- =============================================================================
 -- What. context_blocks.dream_keywords and dream_keywords_generated_at are set
--- to NULL where dream_keywords[1] is one of 'concepts', 'keywords', 'error',
--- 'true'. Nothing else of the row changes. A block without keywords gets them
--- from the dream model at its next regular pick (dream.go, step 2: generated
--- when dream_keywords is empty, then stored); no cooldown is touched, so the
+-- to NULL where dream_keywords[1] is 'concepts', 'keywords' or 'error', where
+-- any keyword is 'true', or where any keyword is longer than 60 characters.
+-- Nothing else of the row changes. A block without keywords gets them from
+-- the dream model at its next regular pick (dream.go, step 2: generated when
+-- dream_keywords is empty, then stored); no cooldown is touched, so the
 -- recomputation spreads over the picks as they come due.
 --
 -- Why. The keyword prompt asked for a bare JSON array while
@@ -20,42 +21,62 @@
 --   keywords  {"keywords":[...]}: the same, under the other key
 --   error     {"error":"..."} / {"error":{"message":...,"type":...}}: an API
 --             error the model invented; key, message, type and code stored
---   true      {"<term>":"true", ...}: the pair branch took the values (all
---             "true") and dropped the terms
+--   true      {"<term>":"true", ...}: the pair branch took the values and
+--             dropped the terms
+--   > 60      {"<term>":"<description>", ...}: the values were descriptions,
+--             echoed titles or block text, the model's self-talk, rules of
+--             the prompt — the second form named in #604
 -- Since issue #604 the prompt asks for {"keywords":[...]}, the parser reads
 -- an object that wraps one array as that array, and an object without
--- keywords is a parse error. Counted on the maintainer's instance on
--- 2026-12-10: 698 + 4 + 10 + 5 = 717 of 2 616 blocks with keywords.
--- concepts, keywords and error occur at no other position; true also stands
--- later in two blocks whose pair answers mixed terms and "true" values, and
--- those keep their keywords. No other structural word of a JSON answer —
--- message, type, code, key, value, properties, required, items, result,
--- null, false — is keyword 1 of any block. Keyword sets with other defects (a
--- description or a whole title as a keyword, numbers) are not named by a
--- word and are left alone.
+-- keywords is a parse error.
+--
+-- Counted on the maintainer's instance on 2026-12-10 at 22:34Z (read-only):
+-- 741 of 2 624 blocks with keywords, 20 of them archived — keyword 1
+-- concepts 702, error 10, keywords 4; true anywhere 7 (5 of them at
+-- position 1); a keyword longer than 60 characters 26 (18 of them in no
+-- other class). The release before keeps storing such keywords until it is
+-- replaced; this file catches what it wrote in the meantime. concepts,
+-- keywords and error occur at no other position. No other structural word
+-- of a JSON answer — message, type, code, key, value, properties, required,
+-- items, result, null, false — is keyword 1 of any block.
+--
+-- The 60. The 20 843 keywords stored on that instance are 14 characters long
+-- at the median, 25 at p95, 31 at p99, 768 at most. The 51 longer than 60
+-- are titles, descriptions and sentences, block text, the model's self-talk,
+-- rules of the prompt, invented API error messages, and once four concepts
+-- joined by slashes (62); the
+-- longest single terms below are identifiers of 50 to 53 characters (an
+-- environment variable, a project id, a commit). char_length counts
+-- characters, not bytes, so a keyword with umlauts is measured like any
+-- other.
+--
+-- true. Of the 7 blocks, 6 hold "true" in every or every second place; in
+-- one (Ollama /api/embed, truncate) it stands beside four usable terms and
+-- is the value of the key "truncate" of its pair answer. That block is reset
+-- and regenerated like the others, which costs it nothing but one call.
 --
 -- Cost and locks. One sequential read of context_blocks (no index serves
--- dream_keywords[1]; 15 MB of heap and 5 ms for 11 583 rows on that instance,
--- linear in the rows). Every matched row is written as a new row version:
--- dream_keywords is in the predicate of idx_blocks_dream_keywords_pending, so
--- the update cannot be HOT and adds an entry to each index of the table, the
--- HNSW index included — 1.6 ms per matched row in a test container (1 000 of
--- 4 000 rows), so about 1.1 s for the 717 rows of that instance, linear in
--- the matches. Where the count query of docs/operations.md ("Migration 199")
+-- the predicate; 10.6 ms for 11 640 rows on that instance, linear in the
+-- rows). Every matched row is written as a new row version: dream_keywords
+-- is in the predicate of idx_blocks_dream_keywords_pending, so the update
+-- cannot be HOT and adds an entry to each index of the table, the HNSW index
+-- included — 1.6 ms per matched row in a test container (1 000 of 4 000
+-- rows), so about 1.2 s for the 741 rows of that instance, linear in the
+-- matches. Where the count query of docs/operations.md ("Migration 199")
 -- returns many more, run the batched statement given there before the
 -- upgrade; this file then finds nothing. ROW EXCLUSIVE on the table —
 -- readers and writers of other rows go on — and a row lock on each matched
--- row until the commit. A
--- matched row written meanwhile by another ctx process on the same database
--- is waited for; lock_timeout 3s fails the boot instead of queueing behind a
--- long transaction, and the next start retries. Every matched row fires the
--- row triggers of an UPDATE (trg_block_write: one ctx_block_write NOTIFY per
--- row at the commit), as the dream's own keyword write does. The model calls
--- come later, one per block at its pick (p50 1.9 s, p90 4.8 s over the 623
--- keyword calls of the 30 days to 2026-12-10 on that instance: about 23
--- minutes of model time for the 717 blocks at p50).
+-- row until the commit. A matched row written meanwhile by another ctx
+-- process on the same database is waited for; lock_timeout 3s fails the
+-- boot instead of queueing behind a long transaction, and the next start
+-- retries. Every matched row fires the row triggers of an UPDATE
+-- (trg_block_write: one ctx_block_write NOTIFY per row at the commit), as
+-- the dream's own keyword write does. The model calls come later, one per
+-- block at its pick (p50 1.9 s, p90 4.8 s over the 633 keyword calls of the
+-- 30 days to 2026-12-10 on that instance: about 24 minutes of model time for
+-- the 741 blocks at p50).
 --
--- Idempotent: a second run finds no row whose keyword 1 is one of the words.
+-- Idempotent: a second run finds no row the predicate holds.
 --
 -- An older binary on a database with 199 regenerates the keywords at the
 -- next pick with its own prompt and parser — the shapes above again, before
@@ -69,4 +90,6 @@ SET LOCAL lock_timeout = '3s';
 UPDATE context_blocks
    SET dream_keywords = NULL,
        dream_keywords_generated_at = NULL
- WHERE dream_keywords[1] IN ('concepts', 'keywords', 'error', 'true');
+ WHERE dream_keywords[1] IN ('concepts', 'keywords', 'error')
+    OR 'true' = ANY (dream_keywords)
+    OR EXISTS (SELECT 1 FROM unnest(dream_keywords) AS k WHERE char_length(k) > 60);
