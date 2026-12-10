@@ -2,6 +2,8 @@ package handler
 
 import (
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"golang.org/x/text/unicode/norm"
 
@@ -29,8 +31,10 @@ import (
 //     similarity threshold, so a question about a family's topic, or one that
 //     contains a short title, moves nothing;
 //   - any other candidate whose title contains the question (a title made of
-//     one frequent word, "Deploy" beside "Deploy runbook") leaves the order as
-//     it is; of several candidates whose titles fold to the question (twins:
+//     one frequent word, "Deploy" beside "Deploy runbook") leaves the order
+//     as it is, unless the match cuts a number ("… part 1270" beside "… part
+//     127"; containsWithoutCuttingANumber); of several candidates whose
+//     titles fold to the question (twins:
 //     "Release notes" and "Release notes?"), the one whose title equals the
 //     question as typed (verbatimTitle: case and white space aside, issue
 //     #528) is the named block, and among the rest the one the pipeline ranks
@@ -38,7 +42,7 @@ import (
 //   - a question that wraps a title in a leading phrase ("zeig mir …", "show
 //     me …", titlePhrases) names the block whose title equals the rest, when
 //     exactly one candidate's title does and no other candidate's title
-//     contains the rest (phraseNamed, issue #528);
+//     contains the rest without cutting a number (phraseNamed, issue #528);
 //   - the named block moves to the first place; the results before its old
 //     place move down by one, and the result at the end of the limit leaves
 //     the answer. The first place is the one every synthesis prompt keeps: a
@@ -98,7 +102,8 @@ func floorTitleMatch(results []rrf.SearchResult, question string, skipTypes []st
 }
 
 // titleNamed is the index of the candidate whose title equals the folded
-// question q, or -1 when none does or another candidate's title contains q.
+// question q, or -1 when none does or another candidate's title contains q
+// without cutting a number (containsWithoutCuttingANumber).
 // Of twins — several titles that fold to q — the first whose title equals the
 // question as typed (asTyped, its verbatimTitle form) wins, then the first
 // whose title equals it without an enclosing pair of marks (unquoted, its
@@ -123,7 +128,7 @@ func titleNamed(results []rrf.SearchResult, q, asTyped, unquoted string) int {
 			}
 			continue
 		}
-		if strings.Contains(t, q) {
+		if containsWithoutCuttingANumber(t, q) {
 			return -1
 		}
 	}
@@ -136,16 +141,60 @@ func titleNamed(results []rrf.SearchResult, q, asTyped, unquoted string) int {
 	return match
 }
 
+// containsWithoutCuttingANumber reports whether t contains q at a place where
+// the match cuts no number: a match does not count where q starts with a digit
+// and a digit stands right before it in t, or where q ends with a digit and a
+// digit stands right behind it. The containment guard keeps a short title that
+// other titles extend from being placed — by more words ("Deploy" beside
+// "Deploy runbook"), by more letters ("Deployment runbook", the compound
+// "Backupstrategie", "東京タワー" in a script written without spaces between
+// words) or behind punctuation ("ctx v5.7.1", "2026-08-13"); a title that
+// extends the question's number by more digits names another thing — "… part
+// 1270" does not contain "… part 127", "ctx v5.70.1" does not contain
+// "ctx v5.7", "… 20260813" does not contain "… 202608" (issue #528, comment of
+// 2026-11-26).
+func containsWithoutCuttingANumber(t, q string) bool {
+	if q == "" {
+		return false
+	}
+	first, _ := utf8.DecodeRuneInString(q)
+	last, _ := utf8.DecodeLastRuneInString(q)
+	digitFirst, digitLast := unicode.IsDigit(first), unicode.IsDigit(last)
+	for off := 0; ; {
+		i := strings.Index(t[off:], q)
+		if i < 0 {
+			return false
+		}
+		start, end := off+i, off+i+len(q)
+		before, _ := utf8.DecodeLastRuneInString(t[:start])
+		after, _ := utf8.DecodeRuneInString(t[end:])
+		cutBefore := digitFirst && start > 0 && unicode.IsDigit(before)
+		cutAfter := digitLast && end < len(t) && unicode.IsDigit(after)
+		if !cutBefore && !cutAfter {
+			return true
+		}
+		// Step one rune, not the whole match, so an occurrence that overlaps
+		// this one is still found.
+		_, size := utf8.DecodeRuneInString(t[start:])
+		off = start + size
+	}
+}
+
 // phraseNamed is the index of the candidate a question names behind a leading
 // phrase (titlePhrases), or -1 (issue #528). The phrase is read off the
 // question only, and the rest must equal the folded title of exactly ONE
-// candidate that no other candidate's title contains: a topic question with
-// the same start ("zeig mir alle Deploys", "show me the latest handovers")
-// equals no title, and a rest that is a word other titles contain ("zeig mir
-// Deploy" beside "Deploy runbook") moves nothing — the two ways a stripped
-// phrase could otherwise turn a topic into a title. Of twins whose titles fold
+// candidate that no other candidate's title contains without cutting a number
+// (containsWithoutCuttingANumber): a topic question with the same start ("zeig
+// mir alle Deploys", "show me the latest handovers") equals no title, and a
+// rest that is a word other titles contain ("zeig mir Deploy" beside "Deploy
+// runbook") moves nothing — the two ways a stripped phrase could otherwise
+// turn a topic into a title. Of twins whose titles fold
 // to the rest, the one whose title equals the rest as typed (typedRest) is that
-// one candidate, when it is the only one; otherwise the twins name nothing.
+// one candidate, when it is the only one (two such titles name nothing, not
+// the twin without the marks), then the one whose title equals the
+// rest without its enclosing pair of marks (typedForm), as on the path without
+// a phrase (show me "Notes v1?" names the title "Notes v1?" in its marks, not
+// its twin without them); otherwise the twins name nothing.
 func phraseNamed(results []rrf.SearchResult, q, question string) int {
 	for _, p := range titlePhrases {
 		rest, ok := strings.CutPrefix(q, p)
@@ -157,38 +206,52 @@ func phraseNamed(results []rrf.SearchResult, q, question string) int {
 			return -1
 		}
 		typed, typedOK := typedRest(question, p)
-		match, folded, verbatim, typedN := -1, 0, -1, 0
+		unquoted := typedForm(typed)
+		match, folded := -1, 0
+		exact, exactN, bare, bareN := -1, 0, -1, 0
 		for i := range results {
 			t := foldTitle(results[i].Title)
 			if t == rest {
 				folded++
 				match = i
-				if typedOK && verbatimTitle(results[i].Title) == typed {
-					typedN++
-					verbatim = i
+				if typedOK {
+					v := verbatimTitle(results[i].Title)
+					if v == typed {
+						exactN++
+						exact = i
+					}
+					if v == unquoted {
+						bareN++
+						bare = i
+					}
 				}
 				continue
 			}
-			if strings.Contains(t, rest) {
+			if containsWithoutCuttingANumber(t, rest) {
 				return -1
 			}
 		}
 		switch {
 		case folded == 1:
 			return match
-		case typedN == 1:
-			return verbatim
+		case exactN == 1:
+			return exact
+		case exactN > 1:
+			return -1
+		case bareN == 1:
+			return bare
 		}
 		return -1
 	}
 	return -1
 }
 
-// typedRest is the question as typed (typedForm) behind the leading phrase p,
-// which matched the folded question: the phrase is cut off rune by rune, each
-// rune read the way foldTitle reads it (compatibility form, typographic
-// apostrophes as ASCII), so "What’s in „Notes v1?“" keeps "notes v1?". ok is false when the typed question does not start with the
-// phrase in that reading (a compatibility form the fold alone resolves).
+// typedRest is the question as typed (verbatimTitle) behind the leading phrase
+// p, which matched the folded question: the phrase is cut off rune by rune,
+// each rune read the way foldTitle reads it (compatibility form, typographic
+// apostrophes as ASCII), so "What’s in „Notes v1?“" keeps "„notes v1?“". ok is
+// false when the typed question does not start with the phrase in that reading
+// (a compatibility form the fold alone resolves).
 func typedRest(question, p string) (string, bool) {
 	v := []rune(verbatimTitle(question))
 	pr := []rune(p)
@@ -200,7 +263,7 @@ func typedRest(question, p string) (string, bool) {
 			return "", false
 		}
 	}
-	return typedForm(string(v[len(pr):])), true
+	return string(v[len(pr):]), true
 }
 
 // titlePhrases are the leading phrases of a title lookup, in the folded form

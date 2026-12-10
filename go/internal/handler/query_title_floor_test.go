@@ -456,3 +456,109 @@ func TestFoldTitleKeepsAnEnclosingLetter(t *testing.T) {
 		}
 	}
 }
+
+// Issue #528 (comment of 2026-11-26): a match that cuts a number — a digit of
+// the question right beside a digit of the title — is no containment. A family
+// numbered without padding ("… part 127" beside "… part 1270"), a version
+// ("ctx v5.7" beside "ctx v5.70.1") and a date written without separators name
+// their block; a title that extends the question by more words or letters
+// ("Deploy runbook", "Deployment runbook", a compound, a script written without
+// spaces) still leaves the order as it is.
+func TestFloorTitleMatchContainmentThatCutsANumber(t *testing.T) {
+	for _, c := range []struct {
+		name, q string
+		titles  []string
+	}{
+		{"numbered family without padding", "Dokumentation archive part 127", []string{
+			"Dokumentation archive part 1270", "Dokumentation archive part 1271", "Dokumentation archive part 1279",
+			"a", "b", "c", "Dokumentation archive part 127",
+		}},
+		{"behind a leading phrase", "zeig mir Dokumentation archive part 127", []string{
+			"Dokumentation archive part 1270", "a", "Dokumentation archive part 127",
+		}},
+		{"version", "ctx v5.7", []string{"ctx v5.70.1", "ctx v5.71", "a", "ctx v5.7"}},
+		{"date without separators", "Orbit report 202608", []string{"Orbit report 20260813", "a", "Orbit report 202608"}},
+		{"a longer number before the match", "7 notes", []string{"17 notes", "27 notes", "a", "7 notes"}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			out := floorTitleMatch(titleFloorList(c.titles...), c.q, nil)
+			if want := c.titles[len(c.titles)-1]; out[0].Title != want {
+				t.Errorf("%q: first %q, want %q", c.q, out[0].Title, want)
+			}
+		})
+	}
+	for _, c := range []struct {
+		name, q string
+		titles  []string
+	}{
+		{"more words behind", "Deploy", []string{"Deploy runbook", "a", "Deploy"}},
+		{"more words before", "runbook", []string{"Deploy runbook", "a", "Runbook"}},
+		{"punctuation behind", "ctx v5.7", []string{"ctx v5.7.1", "a", "ctx v5.7"}},
+		{"a second occurrence that cuts no number", "part 127", []string{"part 1270 and part 127 notes", "a", "part 127"}},
+		// The first match ("1[10 to 10] to 10") cuts a number; the second
+		// starts inside it, so it is found only by a scan that steps one rune
+		// and not over the whole match.
+		{"an overlapping occurrence that cuts no number", "10 to 10", []string{"110 to 10 to 10", "a", "10 to 10"}},
+		{"behind a leading phrase", "show me Deploy", []string{"Deploy runbook", "a", "Deploy"}},
+		{"more letters behind", "Deploy", []string{"Deployment runbook", "a", "Deploy"}},
+		{"a compound", "Backup", []string{"Backupstrategie 2026", "a", "Backup"}},
+		{"a compound with an umlaut", "Übergabe", []string{"Übergabeprotokoll 2026-11", "a", "Übergabe"}},
+		{"a script without spaces between words", "東京", []string{"東京タワー", "a", "東京"}},
+		{"a longer word before the match", "port 1270", []string{"Export 1270", "a", "port 1270"}},
+		{"a letter behind the number", "part 12", []string{"part 12a", "a", "part 12"}},
+		{"a number behind a letter", "Plan B", []string{"Plan B2", "a", "Plan B"}},
+		{"a number before a letter", "K monitor review", []string{"4K monitor review", "a", "K monitor review"}},
+		{"behind a leading phrase, more letters", "show me Backup", []string{"Backupstrategie 2026", "a", "Backup"}},
+	} {
+		t.Run("contained: "+c.name, func(t *testing.T) {
+			in := titleFloorList(c.titles...)
+			if out := floorTitleMatch(in, c.q, nil); titleFloorIDs(out) != titleFloorIDs(in) {
+				t.Errorf("%q: order %s, want it unchanged", c.q, titleFloorIDs(out))
+			}
+		})
+	}
+}
+
+// Issue #528 (bot review of #561): behind a leading phrase the rest as typed
+// comes first and its form without the enclosing pair of marks second, as on
+// the path without a phrase — show me "Notes v1?" names the title that carries
+// the marks itself, not its twin without them.
+func TestFloorTitleMatchPhraseTwinThatCarriesTheMarks(t *testing.T) {
+	for _, c := range []struct {
+		name, q, want string
+		titles        []string
+	}{
+		{"marked twin ranked lower", "show me \"Notes v1?\"", "\"Notes v1?\"", []string{"a", "Notes v1?", "b", "\"Notes v1?\""}},
+		{"marked twin ranked higher", "show me \"Notes v1?\"", "\"Notes v1?\"", []string{"a", "\"Notes v1?\"", "b", "Notes v1?"}},
+		{"bare question names the bare twin", "show me Notes v1?", "Notes v1?", []string{"a", "\"Notes v1?\"", "b", "Notes v1?"}},
+		{"typographic pair names the bare twin, as without a phrase", "Was steht in „Notes v1?“", "Notes v1?", []string{"a", "\"Notes v1?\"", "b", "Notes v1?"}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			if out := floorTitleMatch(titleFloorList(c.titles...), c.q, nil); out[0].Title != c.want {
+				t.Errorf("%q: first %q, want %q", c.q, out[0].Title, c.want)
+			}
+			// The path without a phrase decides the same twin.
+			noPhrase := strings.TrimPrefix(strings.TrimPrefix(c.q, "show me "), "Was steht in ")
+			if out := floorTitleMatch(titleFloorList(c.titles...), noPhrase, nil); out[0].Title != c.want {
+				t.Errorf("%q without the phrase: first %q, want %q", noPhrase, out[0].Title, c.want)
+			}
+		})
+	}
+}
+
+// Issue #528: behind a leading phrase a twin is placed only when exactly one
+// candidate equals the rest — also in the form as typed. Two titles that equal
+// show me "Notes v1?" as typed (they differ in case only, e.g. the same note in
+// two read scopes) name nothing, rather than the twin without the marks; the
+// path without a phrase keeps the first of them, which stands first already.
+func TestFloorTitleMatchPhraseTwoTitlesAsTypedNameNothing(t *testing.T) {
+	in := titleFloorList("\"NOTES V1?\"", "Notes v1?", "b", "\"Notes v1?\"")
+	if out := floorTitleMatch(in, "show me \"Notes v1?\"", nil); titleFloorIDs(out) != titleFloorIDs(in) {
+		t.Errorf("order %s, want it unchanged", titleFloorIDs(out))
+	}
+	// One title as typed among the twins is still the named block.
+	in = titleFloorList("a", "Notes v1?", "b", "\"Notes v1?\"", "NOTES V1")
+	if out := floorTitleMatch(in, "show me \"Notes v1?\"", nil); out[0].Title != "\"Notes v1?\"" {
+		t.Errorf("first %q, want %q", out[0].Title, "\"Notes v1?\"")
+	}
+}
