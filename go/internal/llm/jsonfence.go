@@ -12,6 +12,8 @@ package llm
 
 import (
 	"encoding/json"
+	"errors"
+	"io"
 	"strings"
 )
 
@@ -80,18 +82,37 @@ func StripJSONFence(raw string) string {
 //     must not book it on the strength of an answer that then says something
 //     else. A bare `[]` without trailing text is untouched and remains that
 //     caller's sentinel.
-//   - Something follows the value, and — after one closing fence — it starts
-//     with neither '{', '[' nor another fence. A second value or a second
-//     fenced block is a correction, a continuation or a JSON-lines answer, not
-//     commentary, and picking the first of two values would be a guess.
 //   - More than a stray closing fence follows. `{...} ` + "```" with no fence
 //     opened is unchanged, as StripJSONFence leaves it (Welle T04-13).
+//   - What follows — after at most one closing fence — is commentary, which
+//     here has a fixed meaning (isCommentary): it does not begin with a JSON
+//     structural character (`{ } [ ] , : "`), it holds no further fence
+//     anywhere, and no further JSON object or array begins anywhere in it.
 //
-// It is not a scanner: it never looks for JSON inside prose. The dream docs
-// name "grab the first {...}" as the leniency the zero-link contract refuses;
-// this helper stays on the other side of that line by taking a value only from
-// the very start of the answer and only when the remainder cannot be a second
-// answer.
+// The last rule is the one that keeps a correction or a fragment from being
+// read as commentary. A second value, fenced or inline, after a sentence such
+// as "Wait, I used a wrong ID. Let me redo this properly." can be a correction
+// as well as a restatement, and only a guess tells the two apart; objects
+// without their opening bracket (`{...},\n{...}\n]`) mean the first object is
+// one entry of a list. Taking the first value would book a verdict the answer
+// does not stand behind. A
+// further JSON object or array "begins" at a '{' or '[' from which
+// json.Decoder either reads a complete value or runs out of input inside one
+// (a correction the output cap cut off) — input meaning at most the next 256
+// bytes, so 256 bytes of valid JSON in a row count as a value even if a syntax
+// error follows (valueWindow). So `[1]`, `[]`, `{}` and an inline
+// `{"a":2}` in the commentary make the whole answer an error, while brackets
+// that cannot open JSON stay prose: `{id}`, `A[XX]`, `[see above]`,
+// `[[Some Title]]`, a markdown link. Inline code in single backticks is prose
+// too; any further triple-backtick fence is not, with or without JSON in it.
+// When in doubt the rule refuses: every answer it refuses was a parse error
+// before this helper existed, and a parse error costs a retry where a wrongly
+// accepted answer costs a wrong verdict or the multi-day inert cooldown.
+//
+// It never takes a value out of prose. The dream docs name "grab the first
+// {...}" as the leniency the zero-link contract refuses; this helper stays on
+// the other side of that line by taking a value only from the very start of
+// the answer, and it looks into the remainder only to refuse.
 func LeadingJSONValue(s string) string {
 	t := strings.TrimLeft(s, " \t\r\n")
 	if t == "" || (t[0] != '{' && t[0] != '[') {
@@ -104,13 +125,47 @@ func LeadingJSONValue(s string) string {
 	}
 	rest := strings.TrimSpace(t[dec.InputOffset():])
 	rest = strings.TrimSpace(strings.TrimPrefix(rest, "```"))
-	if rest == "" || rest[0] == '{' || rest[0] == '[' || strings.HasPrefix(rest, "```") {
-		return s
-	}
-	if isEmptyJSONContainer(v) {
+	if rest == "" || !isCommentary(rest) || isEmptyJSONContainer(v) {
 		return s
 	}
 	return string(v)
+}
+
+// isCommentary reports whether rest, the non-empty text after a leading JSON
+// value and at most one closing fence, is commentary in the sense of
+// LeadingJSONValue: it does not begin with a JSON structural character, holds
+// no further fence, and no JSON object or array begins anywhere in it.
+func isCommentary(rest string) bool {
+	if strings.ContainsRune(`{}[],:"`, rune(rest[0])) || strings.Contains(rest, "```") {
+		return false
+	}
+	for i := 0; i < len(rest); i++ {
+		if (rest[i] == '{' || rest[i] == '[') && opensJSONValue(rest[i:]) {
+			return false
+		}
+	}
+	return true
+}
+
+// valueWindow bounds what opensJSONValue reads from one bracket. Without it
+// the scan in isCommentary is quadratic on a degenerate tail: 32 000 nested
+// '[' followed by a letter took 10 s, because every bracket decodes up to
+// json's nesting limit before the syntax error. With it the scan reads at most
+// 256 bytes per bracket (the same tail: 20 µs). The bound only ever refuses
+// more: a window that ends inside a value reads as a value the input cut off.
+const valueWindow = 256
+
+// opensJSONValue reports whether a JSON value begins at the start of s:
+// json.Decoder reads a complete value there, or the input — or valueWindow —
+// ends inside one. A syntax error — `{id}`, `[see above]` — means no value
+// begins there.
+func opensJSONValue(s string) bool {
+	if len(s) > valueWindow {
+		s = s[:valueWindow]
+	}
+	var v json.RawMessage
+	err := json.NewDecoder(strings.NewReader(s)).Decode(&v)
+	return err == nil || errors.Is(err, io.ErrUnexpectedEOF)
 }
 
 // isEmptyJSONContainer reports whether v is `[]` or `{}` up to whitespace. v

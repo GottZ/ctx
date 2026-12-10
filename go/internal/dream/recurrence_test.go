@@ -70,6 +70,7 @@ func TestParseRecurrenceResponse_TrailingCommentary(t *testing.T) {
 	cases := map[string]string{
 		"fenced, then reasoning": "```json\n{\"verdict\":\"recurrent\",\"pattern\":\"sequence\",\"confidence\":0.92}\n```\n\n**Reasoning:** Although both blocks describe the same wave, block B continues it.",
 		"bare, then reasoning":   "{\"verdict\":\"recurrent\",\"pattern\":\"sequence\",\"confidence\":0.92}\n\nBoth blocks share the same subject {and even braces} in the commentary.",
+		"brackets and code":      "```json\n{\"verdict\":\"recurrent\",\"pattern\":\"sequence\",\"confidence\":0.92}\n```\n\n**Reasoning:** both follow \"Fleet — A[XX] W{N}\" on branch `fleet-a21`.",
 	}
 	for name, raw := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -98,6 +99,14 @@ func TestParseRecurrenceResponse_TrailingCommentaryIsTheOnlyTolerance(t *testing
 		"truncated object":                     "{\"verdict\":\"recurrent\",\"pattern\":\"seq",
 		"truncated fenced object":              "```json\n{\"verdict\":\"recurrent\",\"pattern\":\"seq",
 		"prose first":                          "The blocks are related. " + b,
+		// PR #603 review, first gap, in the recurrence form recorded on the
+		// same replay: the model reconsiders in prose and gives a second
+		// verdict, inline or fenced. Only the first byte after the first
+		// object used to be checked.
+		"reconsidered inline after prose":         a + "\n\nWait — let me reconsider. Both are daily reports of the same activity.\n\n" + b,
+		"reconsidered in a second fence":          "```json\n" + a + "\n```\n\nWait — let me redo this properly.\n\n```json\n" + b + "\n```",
+		"reconsidered, second verdict cut off":    a + "\n\nLet me re-evaluate.\n\n{\"verdict\":\"recurrent\",\"pat",
+		"object, then the rest of a larger value": a + ",\n" + b + "\n]",
 	} {
 		t.Run(name, func(t *testing.T) {
 			if v, err := parseRecurrenceResponse(raw); err == nil {

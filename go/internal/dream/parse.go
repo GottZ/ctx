@@ -78,9 +78,13 @@ func normalizeLinks(links []Link) []Link {
 // Commentary after a non-empty JSON value is dropped (llm.LeadingJSONValue) and
 // marked in the format token ("+tail"): some models append a "Reasoning"
 // section to the link array, fenced or not. The tolerance is deliberately
-// narrow — an EMPTY value followed by text and a value followed by a second
-// value stay parse errors, so commentary can never turn into a "nothing to
-// link" verdict and its inert cooldown.
+// narrow — an EMPTY value followed by text, and a value followed by anything
+// but commentary in the sense of llm.LeadingJSONValue (a second value or fence
+// anywhere after it, a correction such as "Let me redo this properly", the
+// rest of a list whose opening bracket is missing) stay parse errors: the
+// parser does not book links the answer replaced with a second value, and an
+// empty value does not become a "nothing to link" verdict and its inert
+// cooldown.
 //
 // Strips a leading ```json fence if present (43/1481 historical cases). The fence
 // presence is detected BEFORE stripping so "fenced-X" / "X" can be distinguished

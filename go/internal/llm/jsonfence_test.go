@@ -1,6 +1,9 @@
 package llm
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 // TestStripJSONFence pins the lenient variant. The row that carries the
 // behaviour decision of Welle T04-13 is "trailing fence, never opened": an
@@ -77,6 +80,10 @@ func TestLeadingJSONValue(t *testing.T) {
 		{"braces and brackets inside strings", "{\"a\":\"}]\"} tail", "{\"a\":\"}]\"}"},
 		{"inner whitespace is kept verbatim", "{ \"a\" : 1 }\nx", "{ \"a\" : 1 }"},
 		{"braces later in the prose do not matter", "[1]\n\nsee {this} and [that]", `[1]`},
+		{"title shapes with placeholders", "{\"a\":1}\n\nBoth follow \"Session digest {id} seg {N}\" and \"A[XX] W3\".", `{"a":1}`},
+		{"wiki and markdown links", "[1]\n\nsee [[Some Title]] and [the docs](https://example.org/x)", `[1]`},
+		{"inline code", "{\"a\":1}\n\n**Reasoning:** both touch `parseLinks` and `run_store`.", `{"a":1}`},
+		{"a numbered list", "{\"a\":1}\n\n1. same topic\n2. same day", `{"a":1}`},
 
 		// Does not act: nothing follows.
 		{"plain object", `{"a":1}`, `{"a":1}`},
@@ -99,6 +106,28 @@ func TestLeadingJSONValue(t *testing.T) {
 		{"second array on the next line", "[1]\n[2]", "[1]\n[2]"},
 		{"closing fence, then second value", "[1]\n```\n[2]", "[1]\n```\n[2]"},
 		{"closing fence, then second fenced block", "[1]\n```\n```json\n[2]\n```", "[1]\n```\n```json\n[2]\n```"},
+
+		// Does not act: the commentary holds another value or another fence,
+		// anywhere — the model corrected or continued itself (PR #603 review,
+		// first gap: only the first byte of the remainder used to be checked).
+		{"prose, then a second fenced value", "[1]\n```\n\nWait, I used a wrong ID. Let me redo this properly.\n\n```json\n[2]", "[1]\n```\n\nWait, I used a wrong ID. Let me redo this properly.\n\n```json\n[2]"},
+		{"prose, then a second inline value", "{\"a\":1}\n\nWait, let me reconsider.\n\n{\"a\":2}", "{\"a\":1}\n\nWait, let me reconsider.\n\n{\"a\":2}"},
+		{"prose, then a second value cut off", "[1]\n\nCorrected: [{\"a\":", "[1]\n\nCorrected: [{\"a\":"},
+		{"prose, then a fence without JSON", "[1]\n```\n\nReasoning:\n```\nplain text\n```", "[1]\n```\n\nReasoning:\n```\nplain text\n```"},
+		{"prose, then a lone fence", "[1]\n```\n\nReasoning: done.\n```", "[1]\n```\n\nReasoning: done.\n```"},
+		{"a numeric citation is a value", "[1]\n\nsee [1]", "[1]\n\nsee [1]"},
+		{"an empty array in prose is a value", "{\"a\":1}\n\nit returns [] when empty", "{\"a\":1}\n\nit returns [] when empty"},
+		{"a value in inline code", "{\"a\":1}\n\nreally `{\"a\":2}`", "{\"a\":1}\n\nreally `{\"a\":2}`"},
+
+		// Does not act: the value is the first piece of a larger structure
+		// (PR #603 review, second gap: objects without the opening bracket).
+		{"objects without the opening bracket", "{\"a\":1},\n{\"a\":2}\n]", "{\"a\":1},\n{\"a\":2}\n]"},
+		{"object, comma, then the cut", "{\"a\":1},", "{\"a\":1},"},
+		{"object, comma, second object cut off", "{\"a\":1},\n{\"a\":", "{\"a\":1},\n{\"a\":"},
+		{"object, stray closing bracket", "{\"a\":1}\n]", "{\"a\":1}\n]"},
+		{"object, stray closing brace", "{\"a\":1}}", "{\"a\":1}}"},
+		{"object, then a key", "{\"a\":1}\"b\":2}", "{\"a\":1}\"b\":2}"},
+		{"object, then a colon", "{\"a\":1}: x", "{\"a\":1}: x"},
 
 		// Does not act: no complete leading object or array.
 		{"truncated object", `{"a":`, `{"a":`},
@@ -132,5 +161,41 @@ func TestLeadingJSONValueAfterStripJSONFence(t *testing.T) {
 	// Idempotent: a second pass over an already extracted value is a no-op.
 	if got := LeadingJSONValue(want); got != want {
 		t.Errorf("not idempotent: %q", got)
+	}
+}
+
+// TestLeadingJSONValueWindow pins the bound on the remainder scan
+// (valueWindow): a bracket followed by more valid JSON than the window holds
+// counts as a value even when a syntax error comes later, and a degenerate
+// remainder of nested brackets is refused without decoding each of them to
+// json's nesting limit (that took seconds before the bound).
+func TestLeadingJSONValueWindow(t *testing.T) {
+	for name, tail := range map[string]string{
+		"valid JSON longer than the window, then a syntax error": "[" + strings.Repeat(" ", valueWindow) + "x",
+		"nested brackets, then a letter":                         strings.Repeat("[", 16000) + "x",
+	} {
+		in := "{\"a\":1}\n\nsee " + tail
+		if got := LeadingJSONValue(in); got != in {
+			t.Errorf("%s: LeadingJSONValue took %q", name, got)
+		}
+	}
+	// Just inside the window the syntax error is seen, and the bracket is prose.
+	in := "{\"a\":1}\n\nsee [" + strings.Repeat(" ", valueWindow-3) + "x"
+	if got := LeadingJSONValue(in); got != `{"a":1}` {
+		t.Errorf("syntax error inside the window: got %q", got)
+	}
+}
+
+// TestLeadingJSONValueAfterStripJSONFence_Correction walks the same
+// composition on the recorded correction shape of the PR #603 review: a fenced
+// array, a sentence that withdraws it, and a second fenced array. StripJSONFence
+// removes the outer fences only, so the remainder after the first array still
+// holds the second fence and the second array; the answer must stay an error,
+// never the withdrawn first array.
+func TestLeadingJSONValueAfterStripJSONFence_Correction(t *testing.T) {
+	raw := "```json\n[{\"target_id\": \"wrong\"}]\n```\n\nWait, I used a wrong ID. Let me redo this properly.\n\n```json\n[{\"target_id\": \"right\"}]\n```"
+	stripped := StripJSONFence(raw)
+	if got := LeadingJSONValue(stripped); got != stripped {
+		t.Errorf("LeadingJSONValue took %q out of a corrected answer", got)
 	}
 }

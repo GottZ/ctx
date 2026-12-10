@@ -236,6 +236,42 @@ func TestParseLinks_TrailingCommentaryIsTheOnlyTolerance(t *testing.T) {
 	}
 }
 
+// TestParseLinks_CorrectionOrFragmentAfterTheValueStaysAnError pins the two
+// gaps the PR #603 review found by replaying recorded link answers, in
+// shortened form with made-up ids:
+//
+//   - a correction: the fenced array, a sentence that withdraws it, and a
+//     second fenced (or inline) array. Taking the first array booked the
+//     withdrawn links — in the recorded case ids outside the candidate set, so
+//     zero links and the inert cooldown.
+//   - a fragment: objects without the opening bracket, `{...},\n{...}\n]`.
+//     Taking the first object wrote one link instead of several, and none at
+//     all when that object sits below the confidence floor.
+//
+// Both were parse errors (transient retry) before llm.LeadingJSONValue existed
+// and must stay that.
+func TestParseLinks_CorrectionOrFragmentAfterTheValueStaysAnError(t *testing.T) {
+	const wrong = `[{"target_id": "0000aaaa-0000-7000-8000-00000000000a1", "type": "topical", "confidence": 0.75}]`
+	const right = `[{"target_id": "0000aaaa-0000-7000-8000-0000000000a1", "type": "topical", "confidence": 0.75}]`
+	const o1 = `{"target_id":"0000aaaa-0000-7000-8000-0000000000a1","type":"topical","confidence":0.6}`
+	const o2 = `{"target_id":"0000aaaa-0000-7000-8000-0000000000a2","type":"topical","confidence":0.95}`
+	for name, raw := range map[string]string{
+		"correction in a second fenced block":   "```json\n" + wrong + "\n```\n\nWait, I used a wrong ID. Let me redo this properly.\n\n```json\n" + right + "\n```",
+		"correction cut off by the output cap":  "```json\n" + wrong + "\n```\n\nWait, I have a duplicate. Let me fix:\n\n```json\n[\n  {\"target_id\": \"0000aaaa-0000-7000-8000-0000000000a1\", \"ty",
+		"correction inline after the reasoning": wrong + "\n\n**Reasoning:** on reflection the id is wrong, the right answer is " + right,
+		"objects without the opening bracket":   o1 + ",\n" + o2 + "\n]",
+		"same, flat on one line":                o1 + ", " + o2 + "]",
+		"first object, comma, cut off":          o1 + ",\n{\"target_id\":\"0000aaaa-0000-7000-8000-0000000000a2\",\"ty",
+		"first object, comma, end of answer":    o1 + ",",
+	} {
+		t.Run(name, func(t *testing.T) {
+			if links, format, err := parseLinks(raw); err == nil {
+				t.Errorf("expected parse error, got %d links, format %q", len(links), format)
+			}
+		})
+	}
+}
+
 func TestParseLinks_MultipleLinks(t *testing.T) {
 	raw := `[
 		{"target_id":"a","type":"topical","confidence":0.6},

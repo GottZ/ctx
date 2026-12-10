@@ -274,8 +274,9 @@ func buildRecurrencePrompt(source BlockInfo, c recurrenceCandidate) (system, use
 // (llm.LeadingJSONValue): the answer `{...}` followed by a paragraph of
 // reasoning, fenced or not, used to fail with "invalid character after
 // top-level value" although the verdict was complete. Only that shape is
-// tolerated — a second object after the first, an empty object followed by
-// text and prose in front of the object stay parse errors.
+// tolerated — a second object or fence anywhere after the first (a model that
+// reconsiders and gives another verdict), an empty object followed by text and
+// prose in front of the object stay parse errors.
 //
 // Welle T04-13 narrowed the fence tolerance by exactly one case, and that case
 // is unchanged: this parser once ran its trims UNCONDITIONALLY and therefore
