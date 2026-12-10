@@ -391,17 +391,33 @@ func parseKeywords(raw string) ([]string, string, error) {
 // or {"error":{"message":"...","type":"..."}}, a title echoed as
 // {"<title>":"<title>"}. The regex salvage used to take their values.
 //
-// An array string that is also a key somewhere in obj is not a keyword either:
-// a JSON schema the model echoes instead of answering lists its property
-// names in "required" arrays, and {"properties":{"concepts":…},
-// "required":["concepts"]} would give exactly "concepts".
+// An array whose every string is also a key somewhere in obj lists keys, not
+// keywords: a JSON schema the model echoes instead of answering names its
+// properties in "required", and {"properties":{"concepts":…},
+// "required":["concepts"]} would give exactly "concepts". An array that holds
+// one such string beside others keeps all of them
+// ({"topics":{"Traefik":["Traefik","TLS","ACME"]}}).
+//
+// Only non-empty string values count toward MinKeywords on the pair path: a
+// JSON null decodes into an empty string, and {"error":"…","type":null,
+// "code":null} is an error object, not three keywords.
 func objectKeywords(raw string, obj map[string]any) ([]string, string, error) {
 	keys := map[string]bool{}
 	collectKeys(obj, keys)
+	items := arrayStrings(raw)
+	onlyKeys := map[int]bool{}
+	for _, it := range items {
+		if _, seen := onlyKeys[it.array]; !seen {
+			onlyKeys[it.array] = true
+		}
+		if !keys[it.s] {
+			onlyKeys[it.array] = false
+		}
+	}
 	var strs []string
-	for _, s := range arrayStrings(raw) {
-		if !keys[s] {
-			strs = append(strs, s)
+	for _, it := range items {
+		if !onlyKeys[it.array] {
+			strs = append(strs, it.s)
 		}
 	}
 	if list := cleanKeywordList(strs); len(list) > 0 {
@@ -415,8 +431,8 @@ func objectKeywords(raw string, obj map[string]any) ([]string, string, error) {
 				list = append(list, s)
 			}
 		}
-		if len(list) >= MinKeywords {
-			return cleanKeywordList(list[:min(len(list), MaxObjectDriftKeywords)]), formatObjectValues, nil
+		if list = cleanKeywordList(list); len(list) >= MinKeywords {
+			return list[:min(len(list), MaxObjectDriftKeywords)], formatObjectValues, nil
 		}
 	}
 	return nil, "", errors.New("parse keywords: an object without keywords")
@@ -438,13 +454,25 @@ func collectKeys(v any, into map[string]bool) {
 	}
 }
 
+// arrayString is a string element of a JSON array and the array it sits in
+// (arrays numbered in the order they open).
+type arrayString struct {
+	s     string
+	array int
+}
+
 // arrayStrings is every string of the JSON text raw that is an element of an
 // array, at any depth, in emission order — never an object key, never the
 // string value of an object member. raw is valid JSON (the caller decoded it).
-func arrayStrings(raw string) []string {
+func arrayStrings(raw string) []arrayString {
 	dec := json.NewDecoder(strings.NewReader(raw))
-	var open []json.Delim
-	var out []string
+	type frame struct {
+		delim json.Delim
+		array int
+	}
+	var open []frame
+	var out []arrayString
+	arrays := 0
 	for {
 		tok, err := dec.Token()
 		if err != nil {
@@ -452,14 +480,18 @@ func arrayStrings(raw string) []string {
 		}
 		switch v := tok.(type) {
 		case json.Delim:
-			if v == '[' || v == '{' {
-				open = append(open, v)
-			} else if len(open) > 0 {
+			switch {
+			case v == '[':
+				open = append(open, frame{v, arrays})
+				arrays++
+			case v == '{':
+				open = append(open, frame{v, -1})
+			case len(open) > 0:
 				open = open[:len(open)-1]
 			}
 		case string:
-			if len(open) > 0 && open[len(open)-1] == '[' {
-				out = append(out, v)
+			if n := len(open); n > 0 && open[n-1].delim == '[' {
+				out = append(out, arrayString{v, open[n-1].array})
 			}
 		}
 	}

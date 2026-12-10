@@ -167,6 +167,8 @@ func TestParseKeywords_ObjectWithoutKeywordsIsAParseError(t *testing.T) {
 		`{"concepts":[]}`,
 		`{"items":[{"keyword":"a"},{"keyword":"b"},{"keyword":"c"}]}`,
 		`{"type":"object","properties":{"concepts":{"type":"array","items":{"type":"string"}},"required":["concepts"]},"additionalProperties":false}`,
+		`{"key":"value","a":null,"b":null}`,
+		`{"error":"Access denied","type":null,"code":null}`,
 	} {
 		kws, format, err := parseKeywords(raw)
 		if err == nil || kws != nil || format != "" {
@@ -184,6 +186,7 @@ func TestParseKeywords_ObjectArraysAndRepeatedPairs(t *testing.T) {
 		`{"related":["b1","b2"],"concepts":["a1","a2"]}`:                                                "b1|b2|a1|a2",
 		`{"result":{"concepts":["a1","a2","a3"]}}`:                                                      "a1|a2|a3",
 		`{"title":"T","concepts":["a1","a2"],"related":["b1"]}`:                                         "a1|a2|b1",
+		`{"topics":{"Traefik":["Traefik","TLS","ACME","Reverse Proxy"]}}`:                               "Traefik|TLS|ACME|Reverse Proxy",
 		`{"Verhältnis-Gates":"VG","covermode":"CA","Verhältnis-Gates":"CPU-Gate","covermode":"atomic"}`: "VG|CA|CPU-Gate|atomic",
 	} {
 		kws, _, err := parseKeywords(raw)
