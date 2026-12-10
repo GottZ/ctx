@@ -186,6 +186,29 @@ func TestLeadingJSONValueWindow(t *testing.T) {
 	}
 }
 
+// TestLeadingJSONValueBracketCap pins the cap on the number of brackets the
+// remainder scan decodes (maxCommentaryBrackets, 64; PR #603 review, second
+// round). The window alone bounded each decode, not their number: a remainder
+// of brackets that each fail just inside the window cost 242 ms at 32 KB and
+// 8 s at 1 MB. Past the cap the remainder is not commentary. The recordings
+// hold at most 6 brackets in a remainder that was taken as commentary.
+func TestLeadingJSONValueBracketCap(t *testing.T) {
+	const head = "{\"a\":1}\n\nsee "
+	if got := LeadingJSONValue(head + strings.Repeat("{id} ", 64)); got != `{"a":1}` {
+		t.Errorf("64 brackets of prose: got %q, want the value", got)
+	}
+	for name, tail := range map[string]string{
+		"65 brackets of prose":               strings.Repeat("{id} ", 65),
+		"32 KB of brackets failing late":     strings.Repeat(strings.Repeat("[", valueWindow-1)+"x", 128),
+		"brackets of prose spread over text": strings.Repeat("A[XX] and so on ", 70),
+	} {
+		in := head + tail
+		if got := LeadingJSONValue(in); got != in {
+			t.Errorf("%s: LeadingJSONValue took %q", name, got[:min(len(got), 40)])
+		}
+	}
+}
+
 // TestLeadingJSONValueAfterStripJSONFence_Correction walks the same
 // composition on the recorded correction shape of the PR #603 review: a fenced
 // array, a sentence that withdraws it, and a second fenced array. StripJSONFence

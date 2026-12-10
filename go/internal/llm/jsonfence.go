@@ -91,7 +91,8 @@ func StripJSONFence(raw string) string {
 //   - What follows — after at most one closing fence — is commentary, which
 //     here has a fixed meaning (isCommentary): it does not begin with a JSON
 //     structural character (`{ } [ ] , : "`), it holds no further fence
-//     anywhere, and no further JSON object or array begins anywhere in it.
+//     anywhere and at most 64 brackets (maxCommentaryBrackets), and no
+//     further JSON object or array begins anywhere in it.
 //
 // The last rule is the one that keeps a correction or a fragment from being
 // read as commentary. A second value, fenced or inline, after a sentence such
@@ -138,9 +139,13 @@ func LeadingJSONValue(s string) string {
 // isCommentary reports whether rest, the non-empty text after a leading JSON
 // value and at most one closing fence, is commentary in the sense of
 // LeadingJSONValue: it does not begin with a JSON structural character, holds
-// no further fence, and no JSON object or array begins anywhere in it.
+// no further fence and at most maxCommentaryBrackets brackets, and no JSON
+// object or array begins anywhere in it.
 func isCommentary(rest string) bool {
 	if strings.ContainsRune(`{}[],:"`, rune(rest[0])) || strings.Contains(rest, "```") {
+		return false
+	}
+	if strings.Count(rest, "{")+strings.Count(rest, "[") > maxCommentaryBrackets {
 		return false
 	}
 	for i := 0; i < len(rest); i++ {
@@ -151,12 +156,24 @@ func isCommentary(rest string) bool {
 	return true
 }
 
+// maxCommentaryBrackets caps how many '{' and '[' a remainder may hold and
+// still be commentary; past it, the answer stays a parse error. The window
+// below bounds each decode, not their number: a remainder of brackets that
+// each fail just inside the window cost 144 ms at 32 KB, 523 ms at 100 KB and
+// 5.7 s at 1 MB before the cap (PR #603 review, second round). With the cap
+// the scan decodes at most 64 × 256 bytes; the worst remainder left, 64 such
+// brackets in 1 MB of prose, takes 0.9 ms. 64 is ten times the most brackets
+// a remainder taken as commentary held in the recorded link and recurrence
+// answers (6, in 1.8 KB), and the cap only ever refuses more — every answer
+// it refuses was a parse error before this helper existed.
+const maxCommentaryBrackets = 64
+
 // valueWindow bounds what opensJSONValue reads from one bracket. Without it
 // the scan in isCommentary is quadratic on a degenerate tail: 32 000 nested
 // '[' followed by a letter took 10 s, because every bracket decodes up to
-// json's nesting limit before the syntax error. With it the scan reads at most
-// 256 bytes per bracket (the same tail: 20 µs). The bound only ever refuses
-// more: a window that ends inside a value reads as a value the input cut off.
+// json's nesting limit before the syntax error. With it each decode reads at
+// most 256 bytes. The bound only ever refuses more: a window that ends inside
+// a value reads as a value the input cut off.
 const valueWindow = 256
 
 // opensJSONValue reports whether a JSON value begins at the start of s:
