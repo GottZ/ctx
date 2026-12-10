@@ -267,8 +267,9 @@ func buildKeywordPrompt(title, content string) string {
 // parseKeywords decodes a JSON string array. Falls back to regex string
 // extraction when strict JSON fails — content like Windows paths (C:\safe\env)
 // causes the LLM to emit invalid JSON escapes (\s, \U, \c are not valid).
-// The fallback salvages all quoted strings; the prompt restricts output to a
-// flat string array, so quoted values are always keywords.
+// The fallback salvages quoted strings that are not object keys (a string
+// followed by a colon); an object that wraps one array of strings is read as
+// that array (issue #604).
 //
 // Object-drift handling (prod 2026-08-25, Ornith 1.5): some models answer the
 // array request with a JSON OBJECT ({"phrase":"description",...}) instead of an
@@ -293,6 +294,12 @@ func parseKeywords(raw string) ([]string, error) {
 	if strings.HasPrefix(raw, "{") {
 		var obj map[string]any
 		if err := json.Unmarshal([]byte(raw), &obj); err == nil {
+			// An object that wraps the array — {"concepts":[...]}, the shape
+			// response_format json_object forces on the array prompt (issue
+			// #604): the array is the answer, its key is never a keyword.
+			if wrapped, ok := wrappedKeywordArray(obj); ok {
+				return cleanKeywordList(wrapped), nil
+			}
 			keys := make([]string, 0, len(obj))
 			for k := range obj {
 				keys = append(keys, k)
@@ -312,15 +319,15 @@ func parseKeywords(raw string) ([]string, error) {
 			list = nil
 		}
 	}
-	// Fallback: extract all double-quoted strings via regex. Resilient to
+	// Fallback: extract the double-quoted strings via regex. Resilient to
 	// invalid JSON escapes the LLM emits when content contains backslashes.
-	matches := keywordStringPattern.FindAllStringSubmatch(raw, -1)
-	if len(matches) == 0 {
-		return nil, fmt.Errorf("parse keywords: no valid strings found")
-	}
+	// A string followed by a colon is an object key, never a keyword (issue
+	// #604: the key of {"concepts":[...]} became the first keyword of 692
+	// blocks, and {"key":"value"} stored "key").
+	matches := keywordStringPattern.FindAllStringSubmatchIndex(raw, -1)
 	list = make([]string, 0, len(matches))
 	for _, m := range matches {
-		if len(m) < 2 {
+		if strings.HasPrefix(strings.TrimLeft(raw[m[1]:], " \t\r\n"), ":") {
 			continue
 		}
 		// Collapse valid JSON escapes; drop the leading backslash for invalid
@@ -334,10 +341,43 @@ func parseKeywords(raw string) ([]string, error) {
 			`\t`, "\t",
 			`\b`, "\b",
 			`\f`, "\f",
-		).Replace(m[1])
+		).Replace(raw[m[2]:m[3]])
 		list = append(list, s)
 	}
+	if len(list) == 0 {
+		return nil, fmt.Errorf("parse keywords: no valid strings found")
+	}
 	return cleanKeywordList(list), nil
+}
+
+// wrappedKeywordArray is the one array of strings an object answer wraps
+// (issue #604): ok when exactly one value of obj is a non-empty array whose
+// elements are all strings, whatever its key and whatever else obj holds.
+func wrappedKeywordArray(obj map[string]any) ([]string, bool) {
+	var found []string
+	for _, v := range obj {
+		arr, isArr := v.([]any)
+		if !isArr || len(arr) == 0 {
+			continue
+		}
+		list := make([]string, 0, len(arr))
+		for _, e := range arr {
+			s, isStr := e.(string)
+			if !isStr {
+				list = nil
+				break
+			}
+			list = append(list, s)
+		}
+		if list == nil {
+			continue
+		}
+		if found != nil {
+			return nil, false
+		}
+		found = list
+	}
+	return found, found != nil
 }
 
 // cleanKeywordList trims whitespace and drops empties while preserving order.
