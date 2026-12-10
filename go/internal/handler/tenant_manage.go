@@ -602,9 +602,11 @@ const defaultTenantID = store.DefaultTenantID
 const tenantDeleteIncompleteMsg = "delete tenant failed: the tenant is offboarding — its keys, sessions and OAuth tokens are refused — " +
 	"and part of its data is deleted; run tenant-delete again to finish it"
 
-// tenantOffboardingMsg answers a scope that was to be assigned to a tenant
-// whose delete has begun (store.ErrTenantOffboarding, issue #555).
-const tenantOffboardingMsg = "the tenant is being deleted; it takes no further scope"
+// tenantOffboardingMsg answers a write that was to add something to a tenant
+// whose delete has begun (store.ErrTenantOffboarding, issues #555, #593): a
+// scope, a project or the re-init of one, a project-provision re-run, a key, a
+// model consumer or its reactivation.
+const tenantOffboardingMsg = "the tenant is being deleted; it takes nothing new"
 
 // tenantDeleteStatusSetBackMsg answers a tenant-delete that stopped because
 // the tenant's status was set back while it ran (store.ErrTenantStatusSetBack):

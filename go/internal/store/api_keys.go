@@ -241,12 +241,13 @@ var ErrKeyQuotaExceeded = errors.New("store: tenant key quota exceeded")
 // enforces is what makes max_keys a HARD structural limit, unlike the fail-open,
 // synthesis-only QuotaAccountant gate (design/04 §Quota).
 //
-// Race gate (identical to AssignTenantScope): `SELECT id FROM context_tenants
-// WHERE id=$1 FOR UPDATE` locks the OWNING tenant's row, serialising ALL concurrent
+// Race gate (identical to AssignTenantScope, lockAssignableTenant): `SELECT status
+// FROM context_tenants WHERE id=$1 FOR UPDATE` locks the OWNING tenant's row, serialising ALL concurrent
 // mints of THIS tenant. The count→insert then runs under that lock, so two parallel
 // mints can NOT both observe count < max_keys and both commit (no TOCTOU). The lock
 // doubles as the existence check: no row (or a malformed id → 22P02) collapses to
-// ErrTenantNotFound, reusing pgxdb.AbsentOrMalformed's no-oracle 404 contract.
+// ErrTenantNotFound, reusing pgxdb.AbsentOrMalformed's no-oracle 404 contract; and
+// as the status check: a tenant whose delete has begun → ErrTenantOffboarding.
 //
 // Quota: maxKeys == nil OR *maxKeys < 0 means UNLIMITED (cap skipped). Otherwise
 // count(*) of the tenant's ACTIVE keys is read under the lock; cnt >= *maxKeys →
@@ -273,13 +274,11 @@ func MintKeyWithQuota(ctx context.Context, pool *pgxpool.Pool, label, homeScope 
 
 			// Lock the owning tenant row: per-tenant serialisation + existence check in one
 			// step. No row (or a malformed id → 22P02) → ErrTenantNotFound (404, no oracle).
-			var lockedID string
-			if err := tx.QueryRow(ctx,
-				`SELECT id FROM context_tenants WHERE id = $1::uuid FOR UPDATE`, tenantID).Scan(&lockedID); err != nil {
-				if pgxdb.AbsentOrMalformed(err) {
-					return ErrTenantNotFound
-				}
-				return fmt.Errorf("api_keys: mint tenant lock: %w", err)
+			// A tenant whose delete has begun → ErrTenantOffboarding (409, issue #593): the
+			// delete's key step deletes the tenant's keys, and a key minted after it
+			// stopped the delete at the tenant row (RESTRICT, 23001).
+			if err := lockAssignableTenant(ctx, tx, tenantID); err != nil {
+				return err
 			}
 			if err := stampAudit(ctx, tx, stamp); err != nil {
 				return err

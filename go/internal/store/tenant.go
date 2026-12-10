@@ -171,9 +171,12 @@ var ErrTenantNotFound = errors.New("store: tenant not found")
 // 400 path, reservedSlug) is the caller's job; this enforces only schema gates.
 var ErrTenantSlugExists = errors.New("store: tenant slug already exists")
 
-// ErrTenantOffboarding: a scope was to be assigned to a tenant whose delete
-// has begun (AssignTenantScopeTx). Nothing was written.
-var ErrTenantOffboarding = errors.New("store: the tenant is being deleted; it takes no further scope")
+// ErrTenantOffboarding: something was to be added to, or handed out of, a
+// tenant whose delete has begun — a scope (AssignTenantScopeTx, ProvisionKeyset),
+// a project or the re-init of one (CreateProject, ProvisionProject), a key
+// (MintKeyWithQuota, ProvisionKeyset), a model consumer or its reactivation
+// (lockTenantRow). Nothing was written.
+var ErrTenantOffboarding = errors.New("store: the tenant is being deleted; it takes nothing new")
 
 // tenantStatusOffboarding is the status the tenant-delete's first step sets
 // (markTenantOffboarding; the 059 CHECK's third value).
@@ -309,7 +312,10 @@ func AssignTenantScope(ctx context.Context, pool *pgxpool.Pool, tenantID, scope 
 // row), so the status read under it is the one the delete acts on: an assign
 // that committed before the mark is in the delete's list, one after it is
 // refused here. CreateProject takes it before its idempotency probe as well
-// (issue #593, point 8), so the lock comes first — tenant before project.
+// (issue #593, point 8), so the lock comes first — tenant before project;
+// ProvisionProject takes it for the tenant of the project a re-run would
+// return, and MintKeyWithQuota for the key's tenant: a key minted after the
+// delete's key step stopped the delete at the tenant row (RESTRICT, 23001).
 func lockAssignableTenant(ctx context.Context, tx pgx.Tx, tenantID string) error {
 	var status string
 	if err := tx.QueryRow(ctx,

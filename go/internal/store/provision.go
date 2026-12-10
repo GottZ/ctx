@@ -85,6 +85,10 @@ const (
 // write_scopes = []. That is the whole security contract of the repo-agent key
 // (§5.5): writableBlockScopes collapses to {home_scope} — it can write its OWN
 // scope and nothing else, never shared, never a foreign scope.
+//
+// ErrTenantOffboarding (409) answers a re-run while the tenant of the
+// identity's project, or the tenant that holds the slug, is being deleted
+// (issue #593, point 8; step 0a, lockProvisionTenant).
 func ProvisionProject(ctx context.Context, pool *pgxpool.Pool, p ProvisionParams) (*ProvisionResult, error) {
 	var (
 		existing *ProjectRow
@@ -93,10 +97,17 @@ func ProvisionProject(ctx context.Context, pool *pgxpool.Pool, p ProvisionParams
 	if err := pgxdb.Write(ctx, pool,
 		pgxdb.Stages{Begin: "store: provision begin", Commit: "store: provision commit"},
 		func(tx pgx.Tx) error {
-			// 0: global identity idempotency. A prior provision of THIS repo (any tenant)
+			// 0a: the tenant first, locked and read before the project — a tenant
+			// whose delete has begun is refused through the whole delete
+			// (lockProvisionTenant; issue #593, point 8).
+			locked, err := lockProvisionTenant(ctx, tx, p.Identity, p.Slug)
+			if err != nil {
+				return err
+			}
+
+			// 0b: global identity idempotency. A prior provision of THIS repo (any tenant)
 			// -> return it, mint nothing. FOR UPDATE serialises a concurrent double-init of
 			// the same identity so two callers can not both proceed to CreateTenantTx.
-			var err error
 			existing, err = scanProject(tx.QueryRow(ctx,
 				`SELECT `+projectSelect+` FROM context_projects WHERE identity = $1
 				  ORDER BY created_at ASC LIMIT 1 FOR UPDATE`, p.Identity))
@@ -104,6 +115,9 @@ func ProvisionProject(ctx context.Context, pool *pgxpool.Pool, p ProvisionParams
 				return fmt.Errorf("store: provision idempotency probe: %w", err)
 			}
 			if existing != nil {
+				if err := refuseProvisionOffboarding(ctx, tx, existing, locked); err != nil {
+					return err
+				}
 				// The idempotent exit commits HERE: its commit failure carries its
 				// own wording, which one Stages pair cannot hold beside the tail
 				// commit's. errTxCommitted then stops the helper from committing again.
@@ -217,6 +231,60 @@ func ProvisionProject(ctx context.Context, pool *pgxpool.Pool, p ProvisionParams
 		return nil, err
 	}
 	return out, nil
+}
+
+// lockProvisionTenant is step 0a of ProvisionProject (issue #593, point 8): the
+// tenant first — the tenant of the project a re-run would return, or, once a
+// delete has drained the tenant's projects, the tenant that holds the slug —
+// locked and read before the project (tenant before project, the order of
+// CreateProject and of the delete). A tenant whose delete has begun is
+// ErrTenantOffboarding through the whole delete, instead of the project the
+// delete is about to prune (before its project drain) or ErrTenantSlugExists
+// (after it); the lock waits for an uncommitted mark. The unlocked read is
+// stable: a project's tenant and identity and a tenant's slug never change. It
+// returns the id of the tenant it locked, or "" when there is none — also when
+// that tenant is gone meanwhile, which took its projects and its slug along,
+// so the provision goes on as a fresh one.
+func lockProvisionTenant(ctx context.Context, tx pgx.Tx, identity, slug string) (string, error) {
+	var tenantID *string
+	if err := tx.QueryRow(ctx,
+		`SELECT COALESCE(
+		        (SELECT tenant_id FROM context_projects WHERE identity = $1 ORDER BY created_at ASC LIMIT 1),
+		        (SELECT id FROM context_tenants WHERE slug = $2))::text`,
+		identity, slug).Scan(&tenantID); err != nil {
+		return "", fmt.Errorf("store: provision tenant probe: %w", err)
+	}
+	if tenantID == nil {
+		return "", nil
+	}
+	if err := lockAssignableTenant(ctx, tx, *tenantID); err != nil {
+		if errors.Is(err, ErrTenantNotFound) {
+			return "", nil
+		}
+		return "", err
+	}
+	return *tenantID, nil
+}
+
+// refuseProvisionOffboarding checks the tenant of the project a re-run is
+// about to return, which step 0a locked and read unless the identity's oldest
+// project changed in between (it was deleted, or an older one committed late).
+// Such a tenant's status is read without the row lock — taken here it would
+// follow the project's, the reverse order — and a delete whose first step has
+// committed still refuses it.
+func refuseProvisionOffboarding(ctx context.Context, tx pgx.Tx, project *ProjectRow, locked string) error {
+	if project.TenantID == locked {
+		return nil
+	}
+	var status string
+	if err := tx.QueryRow(ctx,
+		`SELECT status FROM context_tenants WHERE id = $1::uuid`, project.TenantID).Scan(&status); err != nil {
+		return fmt.Errorf("store: provision tenant status: %w", err)
+	}
+	if status == tenantStatusOffboarding {
+		return ErrTenantOffboarding
+	}
+	return nil
 }
 
 // upsertTenantQuotaTx is the tx-threaded twin of UpsertTenantQuota (quota.go) so
