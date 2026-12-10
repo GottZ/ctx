@@ -213,9 +213,19 @@ func TestParseLinks_TrailingCommentary(t *testing.T) {
 // an empty value followed by text would read as "nothing to link" and send the
 // block into the inert cooldown, and a second value means the model corrected
 // or continued itself. The rest were errors before and still are.
+//
+// The second map holds the empty verdict in every other shape the parser
+// reads as one — the PR #603 review (second round) found that only the byte
+// forms `[]` and `{}` were refused: a lone empty-array wrapper followed by
+// reasoning parsed to zero links, format "wrapped+tail", and booked the inert
+// cooldown that `[]` plus text is refused to prevent. The first three are the
+// reviewer's shapes; the others pin one zero-link variant per drift form, so a
+// form added later is held by the same rule (parseLinksRaw refuses any
+// zero-link result once commentary was cut off).
 func TestParseLinks_TrailingCommentaryIsTheOnlyTolerance(t *testing.T) {
 	const arr = `[{"target_id":"abc","type":"topical","confidence":0.9}]`
-	for name, raw := range map[string]string{
+	const uuid = "018e946c-4b82-7bcf-a007-7f9380ec21d1"
+	cases := map[string]string{
 		"empty array, then explanation":        "[]\n\nNone of the candidates is related to the source.",
 		"fenced empty array, then explanation": "```json\n[]\n```\nNo candidate qualifies.",
 		"markdown checklist":                   "[ ] candidate A: unrelated\n[ ] candidate B: unrelated",
@@ -227,7 +237,21 @@ func TestParseLinks_TrailingCommentaryIsTheOnlyTolerance(t *testing.T) {
 		"value cut off by the output cap":      "```json\n[{\"target_id\":\"abc\",\"type\":\"topical\",\"confid",
 		"syntax error inside the value":        `[{"target_id":"abc","type":"topical","confidence": 045}]` + "\n```",
 		"prose first":                          "Here are the links: " + arr,
+	}
+	for name, raw := range map[string]string{
+		"lone empty wrapper, then reasoning":           `{"relationships": []}` + "\n\n**Reasoning:** candidate " + uuid + " shares the topic.",
+		"prose and empty wrapper, then a correction":   `{"reasoning": "none qualify", "relationships": []}` + "\n\nWait, on reflection candidate " + uuid + " is causal (0.85).",
+		"fenced lone empty wrapper, then prose":        "```json\n{\"links\": []}\n```\n\nActually, one candidate qualifies: " + uuid + ".",
+		"spaced empty wrapper, then reasoning":         "{\"links\": [\n  ]}\n\nNone of them is related.",
+		"wrapper with a link-less array, then prose":   `{"relationships": [{"target_id": "` + uuid + `", "type": "topical", "confidence": "maybe"}]}` + "\n\nOnly a weak match.",
+		"array of unusable entries, then prose":        `[{"target_id": "` + uuid + `", "type": "topical", "confidence": "maybe"}]` + "\n\nOnly a weak match.",
+		"flat single, unusable confidence, then prose": `{"target_id": "` + uuid + `", "type": "topical", "confidence": "maybe"}` + "\n\nOnly a weak match.",
+		"object map, no usable entry, then prose":      `{"` + uuid + `": {"type": "topical", "confidence": "maybe"}}` + "\n\nOnly a weak match.",
+		"string map, no link entry, then prose":        `{"reasoning": "the blocks are unrelated"}` + "\n\nNothing to add.",
 	} {
+		cases[name] = raw
+	}
+	for name, raw := range cases {
 		t.Run(name, func(t *testing.T) {
 			if links, format, err := parseLinks(raw); err == nil {
 				t.Errorf("expected parse error, got %d links, format %q", len(links), format)

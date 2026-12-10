@@ -274,9 +274,14 @@ func buildRecurrencePrompt(source BlockInfo, c recurrenceCandidate) (system, use
 // (llm.LeadingJSONValue): the answer `{...}` followed by a paragraph of
 // reasoning, fenced or not, used to fail with "invalid character after
 // top-level value" although the verdict was complete. Only that shape is
-// tolerated — a second object or fence anywhere after the first (a model that
-// reconsiders and gives another verdict), an empty object followed by text and
-// prose in front of the object stay parse errors.
+// tolerated — a second JSON object or fence anywhere after the first (a model
+// that reconsiders and gives another verdict), an empty verdict followed by
+// text and prose in front of the object stay parse errors. The empty verdict
+// is `{}` or any object without a verdict (no field, or ""): it reads as "no
+// link" for the pair exactly like "none" does, but it is not an answer the
+// prompt offers, so it is not taken out of an answer that goes on. Downstream
+// the pair is skipped either way (DetectRecurrence); the difference is that
+// the llm log records a parse error instead of a verdict.
 //
 // Welle T04-13 narrowed the fence tolerance by exactly one case, and that case
 // is unchanged: this parser once ran its trims UNCONDITIONALLY and therefore
@@ -284,11 +289,15 @@ func buildRecurrencePrompt(source BlockInfo, c recurrenceCandidate) (system, use
 // longer does — those backticks are model content, and
 // TestParseRecurrenceResponse_UnopenedTrailingFence pins it.
 func parseRecurrenceResponse(raw string) (recurrenceVerdict, error) {
-	s := llm.LeadingJSONValue(llm.StripJSONFence(raw))
+	stripped := llm.StripJSONFence(raw)
+	s := llm.LeadingJSONValue(stripped)
 
 	var v recurrenceVerdict
 	if err := json.Unmarshal([]byte(s), &v); err != nil {
 		return recurrenceVerdict{}, fmt.Errorf("recurrence parse: %w", err)
+	}
+	if s != stripped && strings.TrimSpace(v.Verdict) == "" {
+		return recurrenceVerdict{}, fmt.Errorf("recurrence parse: empty verdict followed by commentary")
 	}
 	return v, nil
 }

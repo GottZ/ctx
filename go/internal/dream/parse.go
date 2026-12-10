@@ -78,13 +78,15 @@ func normalizeLinks(links []Link) []Link {
 // Commentary after a non-empty JSON value is dropped (llm.LeadingJSONValue) and
 // marked in the format token ("+tail"): some models append a "Reasoning"
 // section to the link array, fenced or not. The tolerance is deliberately
-// narrow — an EMPTY value followed by text, and a value followed by anything
-// but commentary in the sense of llm.LeadingJSONValue (a second value or fence
-// anywhere after it, a correction such as "Let me redo this properly", the
-// rest of a list whose opening bracket is missing) stay parse errors: the
-// parser does not book links the answer replaced with a second value, and an
-// empty value does not become a "nothing to link" verdict and its inert
-// cooldown.
+// narrow — an EMPTY verdict followed by text (`[]`, `{}`, and every other
+// shape this parser reads as zero links, such as the lone empty-array wrapper
+// `{"relationships": []}`), and a value followed by anything but commentary in
+// the sense of llm.LeadingJSONValue (a second JSON value or fence anywhere
+// after it, the rest of a list whose opening bracket is missing) stay parse
+// errors: the parser does not book links the answer replaced with a second
+// value, and an empty verdict does not become "nothing to link" and its inert
+// cooldown. A correction written in prose only, without a second JSON value,
+// is commentary like any other.
 //
 // Strips a leading ```json fence if present (43/1481 historical cases). The fence
 // presence is detected BEFORE stripping so "fenced-X" / "X" can be distinguished
@@ -101,7 +103,15 @@ func parseLinksRaw(raw string) ([]Link, string, error) {
 	stripped := llm.StripJSONFence(trimmed)
 	body := llm.LeadingJSONValue(stripped)
 	links, format, err := parseLinksBody(body, wasFenced)
-	if body != stripped && err == nil && format != "" {
+	if body != stripped && err == nil {
+		// Commentary was cut off. An empty verdict in ANY shape this parser
+		// reads as one — a lone empty-array wrapper, a whitespace-only array —
+		// stays an error here: llm.LeadingJSONValue refuses only the byte
+		// forms `[]` and `{}`, and "nothing to link" must not be booked on
+		// the strength of an answer that then goes on (PR #603 review).
+		if len(links) == 0 {
+			return nil, "", fmt.Errorf("parse links: empty verdict (%s) followed by commentary", format)
+		}
 		format += formatTailSuffix
 	}
 	return links, format, err

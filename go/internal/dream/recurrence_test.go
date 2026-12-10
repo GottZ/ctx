@@ -107,12 +107,29 @@ func TestParseRecurrenceResponse_TrailingCommentaryIsTheOnlyTolerance(t *testing
 		"reconsidered in a second fence":          "```json\n" + a + "\n```\n\nWait — let me redo this properly.\n\n```json\n" + b + "\n```",
 		"reconsidered, second verdict cut off":    a + "\n\nLet me re-evaluate.\n\n{\"verdict\":\"recurrent\",\"pat",
 		"object, then the rest of a larger value": a + ",\n" + b + "\n]",
+		// PR #603 review, second round: the recurrence form of the empty
+		// verdict. An object without a verdict reads as "no link" for the
+		// pair, so taking it out of an answer that goes on would be the same
+		// guess as `{}` plus text.
+		"no verdict field, then prose":     `{"pattern":"sequence","confidence":0.9}` + "\n\nBlock B continues block A.",
+		"empty verdict, then a correction": `{"verdict":"","pattern":"","confidence":0}` + "\n\nOn reflection, block B continues block A.",
+		"fenced verdict-less object":       "```json\n{\"reasoning\": \"same series\"}\n```\n\nBoth are daily reports.",
 	} {
 		t.Run(name, func(t *testing.T) {
 			if v, err := parseRecurrenceResponse(raw); err == nil {
 				t.Errorf("expected parse error, got %+v", v)
 			}
 		})
+	}
+}
+
+// TestParseRecurrenceResponse_NoneWithCommentaryIsAVerdict keeps the other side
+// of the empty-verdict rule: "none" is an answer the prompt offers, not an
+// empty value, so a "none" verdict followed by its reasoning still parses.
+func TestParseRecurrenceResponse_NoneWithCommentaryIsAVerdict(t *testing.T) {
+	v, err := parseRecurrenceResponse("{\"verdict\":\"none\",\"pattern\":\"none\",\"confidence\":0.9}\n\nThe blocks cover different systems.")
+	if err != nil || v.Verdict != "none" || v.Confidence != 0.9 {
+		t.Errorf("got %+v, %v; want verdict none, confidence 0.9", v, err)
 	}
 }
 

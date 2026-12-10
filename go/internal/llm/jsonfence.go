@@ -81,7 +81,11 @@ func StripJSONFence(raw string) string {
 //     empty answer is a verdict of its own ("nothing to link"), and a caller
 //     must not book it on the strength of an answer that then says something
 //     else. A bare `[]` without trailing text is untouched and remains that
-//     caller's sentinel.
+//     caller's sentinel. This helper knows only these two byte forms; a
+//     caller whose parser reads further shapes as the empty verdict (dream's
+//     lone empty-array wrapper, a recurrence object without a verdict) must
+//     refuse those itself whenever the result differs from its input, as
+//     parseLinksRaw and parseRecurrenceResponse do.
 //   - More than a stray closing fence follows. `{...} ` + "```" with no fence
 //     opened is unchanged, as StripJSONFence leaves it (Welle T04-13).
 //   - What follows — after at most one closing fence — is commentary, which
