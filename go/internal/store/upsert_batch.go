@@ -296,8 +296,10 @@ type batchPrep struct {
 }
 
 // prepareBatch prepares every item, refusing a ParentItem that names no
-// earlier item and a parent on an update item (ErrBatchParentItem), and an
-// update the store would refuse unsent (CheckUpdatePatch, no field).
+// earlier item and a parent on an update item (ErrBatchParentItem), an
+// update the store would refuse unsent (CheckUpdatePatch, no field), and a
+// tag over MaxTagBytes on either kind of item (ErrTagOverCap) — before the
+// transaction, so the items ahead of it are not written first.
 func prepareBatch(items []BatchUpsert) (batchPrep, error) {
 	p := batchPrep{times: make([][]time.Time, len(items)), updates: make([]*blockUpdate, len(items))}
 	for i, it := range items {
@@ -314,6 +316,9 @@ func prepareBatch(items []BatchUpsert) (batchPrep, error) {
 		}
 		if it.ParentItem != nil && (*it.ParentItem < 0 || *it.ParentItem >= i) {
 			return batchPrep{}, &BatchItemError{Index: i, Err: ErrBatchParentItem}
+		}
+		if TagOverCap(it.Tags) {
+			return batchPrep{}, &BatchItemError{Index: i, Err: ErrTagOverCap}
 		}
 		p.times[i] = temporalExtraction(it.Content)
 	}
