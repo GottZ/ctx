@@ -457,13 +457,14 @@ func TestFoldTitleKeepsAnEnclosingLetter(t *testing.T) {
 	}
 }
 
-// Issue #528 (comment of 2026-11-26): another title contains the question only
-// on a token boundary — no letter or digit right before or behind the match. A
-// family numbered without padding ("… part 127" beside "… part 1270"), a
-// version ("ctx v5.7" beside "ctx v5.70.1") and a date written without
-// separators name their block; a title that extends the question by more words
-// ("Deploy" beside "Deploy runbook") still leaves the order as it is.
-func TestFloorTitleMatchContainmentOnATokenBoundary(t *testing.T) {
+// Issue #528 (comment of 2026-11-26): a match that cuts a number — a digit of
+// the question right beside a digit of the title — is no containment. A family
+// numbered without padding ("… part 127" beside "… part 1270"), a version
+// ("ctx v5.7" beside "ctx v5.70.1") and a date written without separators name
+// their block; a title that extends the question by more words or letters
+// ("Deploy runbook", "Deployment runbook", a compound, a script written without
+// spaces) still leaves the order as it is.
+func TestFloorTitleMatchContainmentThatCutsANumber(t *testing.T) {
 	for _, c := range []struct {
 		name, q string
 		titles  []string
@@ -477,7 +478,7 @@ func TestFloorTitleMatchContainmentOnATokenBoundary(t *testing.T) {
 		}},
 		{"version", "ctx v5.7", []string{"ctx v5.70.1", "ctx v5.71", "a", "ctx v5.7"}},
 		{"date without separators", "Orbit report 202608", []string{"Orbit report 20260813", "a", "Orbit report 202608"}},
-		{"a longer word before the match", "port 1270", []string{"Export 1270", "a", "port 1270"}},
+		{"a longer number before the match", "7 notes", []string{"17 notes", "27 notes", "a", "7 notes"}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			out := floorTitleMatch(titleFloorList(c.titles...), c.q, nil)
@@ -493,8 +494,17 @@ func TestFloorTitleMatchContainmentOnATokenBoundary(t *testing.T) {
 		{"more words behind", "Deploy", []string{"Deploy runbook", "a", "Deploy"}},
 		{"more words before", "runbook", []string{"Deploy runbook", "a", "Runbook"}},
 		{"punctuation behind", "ctx v5.7", []string{"ctx v5.7.1", "a", "ctx v5.7"}},
-		{"a second occurrence on a boundary", "part 127", []string{"part 1270 and part 127 notes", "a", "part 127"}},
+		{"a second occurrence that cuts no number", "part 127", []string{"part 1270 and part 127 notes", "a", "part 127"}},
 		{"behind a leading phrase", "show me Deploy", []string{"Deploy runbook", "a", "Deploy"}},
+		{"more letters behind", "Deploy", []string{"Deployment runbook", "a", "Deploy"}},
+		{"a compound", "Backup", []string{"Backupstrategie 2026", "a", "Backup"}},
+		{"a compound with an umlaut", "Übergabe", []string{"Übergabeprotokoll 2026-11", "a", "Übergabe"}},
+		{"a script without spaces between words", "東京", []string{"東京タワー", "a", "東京"}},
+		{"a longer word before the match", "port 1270", []string{"Export 1270", "a", "port 1270"}},
+		{"a letter behind the number", "part 12", []string{"part 12a", "a", "part 12"}},
+		{"a number behind a letter", "Plan B", []string{"Plan B2", "a", "Plan B"}},
+		{"a number before a letter", "K monitor review", []string{"4K monitor review", "a", "K monitor review"}},
+		{"behind a leading phrase, more letters", "show me Backup", []string{"Backupstrategie 2026", "a", "Backup"}},
 	} {
 		t.Run("contained: "+c.name, func(t *testing.T) {
 			in := titleFloorList(c.titles...)

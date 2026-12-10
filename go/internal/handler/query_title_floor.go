@@ -30,10 +30,11 @@ import (
 //     punctuation, one pair of quotation marks around the whole text) — no
 //     similarity threshold, so a question about a family's topic, or one that
 //     contains a short title, moves nothing;
-//   - any other candidate whose title contains the question on a token
-//     boundary (a title made of one frequent word, "Deploy" beside "Deploy
-//     runbook"; containsOnTokenBoundary) leaves the order as it is; of
-//     several candidates whose titles fold to the question (twins:
+//   - any other candidate whose title contains the question (a title made of
+//     one frequent word, "Deploy" beside "Deploy runbook") leaves the order
+//     as it is, unless the match cuts a number ("… part 1270" beside "… part
+//     127"; containsWithoutCuttingANumber); of several candidates whose
+//     titles fold to the question (twins:
 //     "Release notes" and "Release notes?"), the one whose title equals the
 //     question as typed (verbatimTitle: case and white space aside, issue
 //     #528) is the named block, and among the rest the one the pipeline ranks
@@ -41,7 +42,7 @@ import (
 //   - a question that wraps a title in a leading phrase ("zeig mir …", "show
 //     me …", titlePhrases) names the block whose title equals the rest, when
 //     exactly one candidate's title does and no other candidate's title
-//     contains the rest (phraseNamed, issue #528);
+//     contains the rest without cutting a number (phraseNamed, issue #528);
 //   - the named block moves to the first place; the results before its old
 //     place move down by one, and the result at the end of the limit leaves
 //     the answer. The first place is the one every synthesis prompt keeps: a
@@ -102,7 +103,7 @@ func floorTitleMatch(results []rrf.SearchResult, question string, skipTypes []st
 
 // titleNamed is the index of the candidate whose title equals the folded
 // question q, or -1 when none does or another candidate's title contains q
-// on a token boundary (containsOnTokenBoundary).
+// without cutting a number (containsWithoutCuttingANumber).
 // Of twins — several titles that fold to q — the first whose title equals the
 // question as typed (asTyped, its verbatimTitle form) wins, then the first
 // whose title equals it without an enclosing pair of marks (unquoted, its
@@ -127,7 +128,7 @@ func titleNamed(results []rrf.SearchResult, q, asTyped, unquoted string) int {
 			}
 			continue
 		}
-		if containsOnTokenBoundary(t, q) {
+		if containsWithoutCuttingANumber(t, q) {
 			return -1
 		}
 	}
@@ -140,17 +141,25 @@ func titleNamed(results []rrf.SearchResult, q, asTyped, unquoted string) int {
 	return match
 }
 
-// containsOnTokenBoundary reports whether t contains q at a place where the
-// rune before the match and the rune behind it are no letter or digit (or the
-// match starts or ends t). The containment guard keeps a short title that
-// other titles extend by more words ("Deploy" beside "Deploy runbook") from
-// being placed; a title that extends the question by more digits or letters
-// is another name — "… part 1270" does not contain "… part 127", "ctx v5.70.1"
-// does not contain "ctx v5.7" (issue #528, comment of 2026-11-26).
-func containsOnTokenBoundary(t, q string) bool {
+// containsWithoutCuttingANumber reports whether t contains q at a place where
+// the match cuts no number: a match does not count where q starts with a digit
+// and a digit stands right before it in t, or where q ends with a digit and a
+// digit stands right behind it. The containment guard keeps a short title that
+// other titles extend from being placed — by more words ("Deploy" beside
+// "Deploy runbook"), by more letters ("Deployment runbook", the compound
+// "Backupstrategie", "東京タワー" in a script written without spaces between
+// words) or behind punctuation ("ctx v5.7.1", "2026-08-13"); a title that
+// extends the question's number by more digits names another thing — "… part
+// 1270" does not contain "… part 127", "ctx v5.70.1" does not contain
+// "ctx v5.7", "… 20260813" does not contain "… 202608" (issue #528, comment of
+// 2026-11-26).
+func containsWithoutCuttingANumber(t, q string) bool {
 	if q == "" {
 		return false
 	}
+	first, _ := utf8.DecodeRuneInString(q)
+	last, _ := utf8.DecodeLastRuneInString(q)
+	digitFirst, digitLast := unicode.IsDigit(first), unicode.IsDigit(last)
 	for off := 0; ; {
 		i := strings.Index(t[off:], q)
 		if i < 0 {
@@ -159,7 +168,9 @@ func containsOnTokenBoundary(t, q string) bool {
 		start, end := off+i, off+i+len(q)
 		before, _ := utf8.DecodeLastRuneInString(t[:start])
 		after, _ := utf8.DecodeRuneInString(t[end:])
-		if (start == 0 || !isTokenRune(before)) && (end == len(t) || !isTokenRune(after)) {
+		cutBefore := digitFirst && start > 0 && unicode.IsDigit(before)
+		cutAfter := digitLast && end < len(t) && unicode.IsDigit(after)
+		if !cutBefore && !cutAfter {
 			return true
 		}
 		// Step one rune, not the whole match, so an occurrence that overlaps
@@ -169,17 +180,15 @@ func containsOnTokenBoundary(t, q string) bool {
 	}
 }
 
-func isTokenRune(r rune) bool { return unicode.IsLetter(r) || unicode.IsDigit(r) }
-
 // phraseNamed is the index of the candidate a question names behind a leading
 // phrase (titlePhrases), or -1 (issue #528). The phrase is read off the
 // question only, and the rest must equal the folded title of exactly ONE
-// candidate that no other candidate's title contains on a token boundary: a
-// topic question with the same start ("zeig mir alle Deploys", "show me the
-// latest handovers") equals no title, and a rest that is a word other titles
-// contain ("zeig mir
-// Deploy" beside "Deploy runbook") moves nothing — the two ways a stripped
-// phrase could otherwise turn a topic into a title. Of twins whose titles fold
+// candidate that no other candidate's title contains without cutting a number
+// (containsWithoutCuttingANumber): a topic question with the same start ("zeig
+// mir alle Deploys", "show me the latest handovers") equals no title, and a
+// rest that is a word other titles contain ("zeig mir Deploy" beside "Deploy
+// runbook") moves nothing — the two ways a stripped phrase could otherwise
+// turn a topic into a title. Of twins whose titles fold
 // to the rest, the one whose title equals the rest as typed (typedRest) is that
 // one candidate, when it is the only one, then the one whose title equals the
 // rest without its enclosing pair of marks (typedForm), as on the path without
@@ -217,7 +226,7 @@ func phraseNamed(results []rrf.SearchResult, q, question string) int {
 				}
 				continue
 			}
-			if containsOnTokenBoundary(t, rest) {
+			if containsWithoutCuttingANumber(t, rest) {
 				return -1
 			}
 		}
