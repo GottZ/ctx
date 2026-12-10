@@ -2,7 +2,9 @@ package forge
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -132,6 +134,69 @@ func TestRepoRefFromForge(t *testing.T) {
 	for _, ab := range []string{"https://ghe.example/api/v3#x", "https://ghe.example?x=", "https://ghe.example/api/v3?"} {
 		if _, err := repoRefFromForge([]byte(`{"kind":"github","owner":"o","repo":"r","api_base":"` + ab + `"}`)); !errors.Is(err, errAPIBaseQueryFragment) || sanitizeErr(err) != errAPIBaseQueryFragment.msg {
 			t.Errorf("api_base %q: %v — want errAPIBaseQueryFragment as last_error", ab, err)
+		}
+	}
+	// An owner or a repo that is no plain name (a row written before the API refused it) ends the run before
+	// its first request: the client puts both into the request path, where '/', '?', '#' or a dot segment
+	// would move the request, the token with it, to another path of the forge or into its query (PR #610).
+	for _, c := range [][2]string{{"o#", "r"}, {"o", "r?x="}, {"o", ".."}, {"o/x", "r"}, {"..", "r"}} {
+		raw, _ := json.Marshal(map[string]string{"kind": "github", "owner": c[0], "repo": c[1]})
+		if _, err := repoRefFromForge(raw); !errors.Is(err, errForgeOwnerRepo) || sanitizeErr(err) != errForgeOwnerRepo.msg {
+			t.Errorf("owner %q, repo %q: %v — want errForgeOwnerRepo as last_error", c[0], c[1], err)
+		}
+	}
+	// Every other rule of the API's check holds for a stored row as well (store.CheckForgeConfig);
+	// last_error names the rule in the API's words, without the value.
+	const notRun = "; the sync does not run: set forge again with PATCH /api/project/{id}"
+	for _, c := range []struct{ apiBase, rule string }{
+		{"http://ghe.example/api/v3", "forge.api_base must be https"},
+		{"https:ghe.example", "forge.api_base must name a host (https://host[:port]/path)"},
+		{"https://169.254.169.254/", "forge.api_base must not target a private, loopback or link-local address"},
+		{"https://127.1/api/v3", "forge.api_base host must be a plain ASCII DNS name or a canonical IP literal (an internationalised name in its xn-- form)"},
+		{"https://ghe.example/api\u0085", "forge.api_base must not contain control characters"},
+	} {
+		raw, _ := json.Marshal(map[string]string{"kind": "github", "owner": "o", "repo": "r", "api_base": c.apiBase})
+		if _, err := repoRefFromForge(raw); sanitizeErr(err) != "forge: "+c.rule+notRun {
+			t.Errorf("api_base %q: %v — want %q as last_error", c.apiBase, err, "forge: "+c.rule+notRun)
+		}
+	}
+}
+
+// TestRepoRefFromForgeReadsTheSharedForgeTable holds the run's reading of a
+// stored row to the table the API's check is held to as well
+// (handler.TestValidateForgeReadsTheSharedForgeTable,
+// store.TestCheckForgeConfigTable): a row the API refuses does not sync, a
+// row it takes does — row for row (PR #610).
+func TestRepoRefFromForgeReadsTheSharedForgeTable(t *testing.T) {
+	b, err := os.ReadFile("../store/testdata/forge_values.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rows []struct {
+		Why     string `json:"why"`
+		Owner   string `json:"owner"`
+		Repo    string `json:"repo"`
+		APIBase string `json:"api_base"`
+		Accept  bool   `json:"accept"`
+	}
+	if err := json.Unmarshal(b, &rows); err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) < 100 {
+		t.Fatalf("the forge value table holds %d rows, want the full table", len(rows))
+	}
+	for _, r := range rows {
+		raw, err := json.Marshal(map[string]string{"kind": "github", "owner": r.Owner, "repo": r.Repo, "api_base": r.APIBase})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = repoRefFromForge(raw)
+		if got := err == nil; got != r.Accept {
+			t.Errorf("%s (owner %q, repo %q, api_base %q): %v, want accept=%v", r.Why, r.Owner, r.Repo, r.APIBase, err, r.Accept)
+		}
+		var ce *configError
+		if err != nil && !errors.As(err, &ce) {
+			t.Errorf("%s: %v, want a configError — the one kind of run error last_error names", r.Why, err)
 		}
 	}
 }

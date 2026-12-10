@@ -32,6 +32,13 @@ type upgradeRig struct {
 	client *http.Client
 	mu     sync.Mutex
 	tls    []string // requests that reached the https side
+	plain  int      // requests that reached the http side
+}
+
+func (r *upgradeRig) plainSeen() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.plain
 }
 
 func (r *upgradeRig) tlsSeen() string {
@@ -61,6 +68,9 @@ func newUpgradeRig(t *testing.T, code int) *upgradeRig {
 	}))
 	t.Cleanup(secure.Close)
 	plain := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rig.mu.Lock()
+		rig.plain++
+		rig.mu.Unlock()
 		w.Header().Set("Location", "https://"+upgradeHost+r.URL.RequestURI())
 		w.WriteHeader(code)
 	}))

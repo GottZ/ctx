@@ -11,17 +11,14 @@
 //     default transport — would leave the existing probe green while every
 //     discovery/JWKS fetch loses the guard. This test pins that second seam.
 //
-//  2. TestIsDeniedHost — the validate-time HOST STRING check
-//     (project.go:417-426). It has no dialer, so the dial-time mutation cannot
-//     reach it; it needs its own probe of a different kind. Its own branch is
-//     the literal 'localhost' — the IP branch merely delegates to
-//     ssrfguard.IsDeniedIP, which is tested in that package.
+//  2. TestIsDeniedHost — the validate-time HOST STRING check. It moved with
+//     isDeniedHost to internal/store (forge_check_test.go), where
+//     store.CheckForgeConfig holds the forge value rules the API and the sync
+//     run share (review of PR #610).
 //
-// Mutations that turn these RED (documented, test-local for 1, source-local
-// for 2): (1) build the handler's cache with oidc.NewCache(oidc.Options{})
-// ⇒ the discovery document comes back and hits == 1; (2) drop the
-// strings.EqualFold(host, "localhost") branch from isDeniedHost ⇒ 'localhost'
-// and its case variants report false.
+// Mutation that turns 1 RED (documented, test-local): build the handler's
+// cache with oidc.NewCache(oidc.Options{}) ⇒ the discovery document comes
+// back and hits == 1.
 package handler
 
 import (
@@ -72,44 +69,5 @@ func TestSSODiscoveryCacheRefusesLoopback(t *testing.T) {
 	defer resp.Body.Close() //nolint:errcheck
 	if n := hits.Load(); n != 1 {
 		t.Fatalf("control hits = %d, want exactly 1 (the guarded halves must have contributed none)", n)
-	}
-}
-
-func TestIsDeniedHost(t *testing.T) {
-	cases := []struct {
-		host string
-		want bool
-		why  string
-	}{
-		// The own branch: the literal name, case-insensitively, and the empty
-		// host (a URL without an authority is never a valid api_base).
-		{"localhost", true, "literal localhost"},
-		{"LOCALHOST", true, "localhost is case-insensitive"},
-		{"LocalHost", true, "localhost is case-insensitive"},
-		{"", true, "empty host"},
-		// The delegating branch: IP literals across every denied range.
-		{"127.0.0.1", true, "IPv4 loopback"},
-		{"127.13.37.1", true, "IPv4 loopback, whole /8"},
-		{"::1", true, "IPv6 loopback"},
-		{"10.0.0.1", true, "RFC1918 10/8"},
-		{"172.16.0.1", true, "RFC1918 172.16/12"},
-		{"192.168.1.1", true, "RFC1918 192.168/16"},
-		{"fd00::1", true, "IPv6 unique local"},
-		{"169.254.169.254", true, "link-local, the cloud metadata endpoint"},
-		{"fe80::1", true, "IPv6 link-local"},
-		{"0.0.0.0", true, "unspecified"},
-		{"::", true, "IPv6 unspecified"},
-		// Public targets pass — a validator that denies everything is useless.
-		{"api.github.com", false, "public hostname"},
-		{"8.8.8.8", false, "public IPv4"},
-		{"2606:4700:4700::1111", false, "public IPv6"},
-		// A hostname that RESOLVES privately still passes here by design: the
-		// string check cannot see DNS. The dial-time guard re-checks it.
-		{"internal.corp.example", false, "non-IP hostname, deferred to the dial-time guard"},
-	}
-	for _, tc := range cases {
-		if got := isDeniedHost(tc.host); got != tc.want {
-			t.Errorf("isDeniedHost(%q) = %v, want %v (%s)", tc.host, got, tc.want, tc.why)
-		}
 	}
 }

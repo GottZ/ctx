@@ -13,9 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"net/url"
 	"runtime/debug"
-	"strings"
 	"sync"
 	"time"
 
@@ -1069,6 +1067,14 @@ func pushThrottleKey(forge json.RawMessage, token string) string {
 // #474): a row that names a key in two spellings does not sync — which of
 // its values was meant is not known, and before, the run used the one that
 // sorts last in JSONB while the project API served the other.
+//
+// It checks the values as the project API checks a write
+// (store.CheckForgeConfig, review of PR #610): a row written before a rule
+// existed does not sync until forge is set again, and the run ends before
+// its first request with the rule in last_error. Before, the run checked a
+// stored api_base for credentials and a query or a fragment only; an http
+// api_base, a host form the API refuses, or an owner or a repo that carries
+// the request to another path went out with the token.
 func repoRefFromForge(raw json.RawMessage) (RepoRef, error) {
 	f, err := store.ReadForgeConfig(raw)
 	switch {
@@ -1083,18 +1089,32 @@ func repoRefFromForge(raw json.RawMessage) (RepoRef, error) {
 	if f.Owner == "" || f.Repo == "" {
 		return RepoRef{}, fmt.Errorf("forge: owner/repo required in forge config")
 	}
-	if f.APIBase != "" {
-		u, err := url.Parse(f.APIBase)
-		switch {
-		case err != nil:
-			return RepoRef{}, errAPIBaseUnparsable
-		case u.User != nil:
-			return RepoRef{}, errAPIBaseCredentials
-		case strings.ContainsAny(f.APIBase, "?#"):
-			return RepoRef{}, errAPIBaseQueryFragment
-		}
+	if err := store.CheckForgeConfig(f); err != nil {
+		return RepoRef{}, refusedForgeValue(err)
 	}
 	return RepoRef{Owner: f.Owner, Repo: f.Repo, APIBase: f.APIBase}, nil
+}
+
+// refusedForgeValue is the run's error for a stored forge config
+// store.CheckForgeConfig refuses: a configError, whose fixed text reaches
+// last_error. The rules that had a text of their own keep it; every other
+// rule is named in the API's words, which carry nothing of the value.
+func refusedForgeValue(err error) error {
+	var fe *store.ForgeValueError
+	if !errors.As(err, &fe) {
+		return &configError{"forge: the forge config does not pass the project API's check; the sync does not run: set forge again with PATCH /api/project/{id}"}
+	}
+	switch fe.Rule {
+	case store.ForgeAPIBaseUnparsable:
+		return errAPIBaseUnparsable
+	case store.ForgeAPIBaseCredentials:
+		return errAPIBaseCredentials
+	case store.ForgeAPIBaseQueryFragment:
+		return errAPIBaseQueryFragment
+	case store.ForgeOwnerName, store.ForgeRepoName:
+		return errForgeOwnerRepo
+	}
+	return &configError{"forge: " + fe.Error() + "; the sync does not run: set forge again with PATCH /api/project/{id}"}
 }
 
 // errAPIBaseCredentials ends a run whose forge.api_base carries userinfo
@@ -1119,6 +1139,13 @@ var errAPIBaseUnparsable = &configError{"forge: forge.api_base does not parse as
 // landed in the query or the fragment and every request — a push PATCH with
 // its token and body included — went to the host's root.
 var errAPIBaseQueryFragment = &configError{"forge: forge.api_base carries a query or a fragment; the sync does not run: set forge again with PATCH /api/project/{id}"}
+
+// errForgeOwnerRepo ends a run whose forge.owner or forge.repo is no GitHub
+// name (a row written before the API refused it, review of PR #610), before
+// its first request: the client puts both into the request path, where a '/',
+// '?', '#' or a dot segment carried the request, its token included, to
+// another path of the forge or into its query.
+var errForgeOwnerRepo = &configError{"forge: forge.owner or forge.repo is not a plain name; the sync does not run: set forge again with PATCH /api/project/{id}"}
 
 // errForgeSpellings ends a run whose forge config names a key in two
 // spellings (repoRefFromForge), before its first request.

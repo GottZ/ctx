@@ -41,7 +41,7 @@ import (
 // Applier and the fake forge's client.
 func (e i491Env) i509Mgr(pool *pgxpool.Pool) *SyncManager {
 	ap := e.applier(pool)
-	m := mgr(pool, okTenant, okPolicy, e.gh.client(), ap.ApplyIssues)
+	m := mgr(pool, okTenant, okPolicy, e.gh.syncClient(), ap.ApplyIssues)
 	m.SetApplyComments(ap.ApplyComments)
 	return m
 }
@@ -53,7 +53,7 @@ func (e i491Env) i509Mgr(pool *pgxpool.Pool) *SyncManager {
 func (e i491Env) i509RunOn(m *SyncManager) (SyncStatus, error) {
 	ctx := context.Background()
 	if _, err := e.pool.Exec(ctx, `UPDATE context_projects SET forge = $2::jsonb WHERE id = $1::uuid`,
-		e.proj.ID, `{"kind":"github","owner":"o","repo":"r","api_base":"`+e.gh.srv.URL+`"}`); err != nil {
+		e.proj.ID, `{"kind":"github","owner":"o","repo":"r","api_base":"`+fakeRowAPIBase+`"}`); err != nil {
 		return SyncStatus{}, err
 	}
 	proj, err := store.GetProjectByID(ctx, e.pool, e.proj.ID)
@@ -200,7 +200,7 @@ func TestAnUnorderedVersionIsListedAgainBehindANewerIssue(t *testing.T) {
 	e := i509WithSix(t, "i509unord", true)
 	e.edit(t, store.IssueUpdate{Title: str("Crane, edited locally")})
 	held, hold := i452HoldBeginPool(t, e.dsn)
-	m := mgr(e.pool, okTenant, okPolicy, e.gh.client(), e.applier(held).ApplyIssues)
+	m := mgr(e.pool, okTenant, okPolicy, e.gh.syncClient(), e.applier(held).ApplyIssues)
 	var at5 time.Time
 	e.gh.seam(nil, func() {
 		e.gh.editInSecond(t, 5, func(it *fakeIssue) { it.Body = remote })

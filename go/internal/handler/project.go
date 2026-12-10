@@ -24,16 +24,12 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
-	"net"
 	"net/http"
-	"net/url"
 	"slices"
 	"strings"
-	"unicode"
 
 	"github.com/GottZ/ctx/internal/auth"
 	"github.com/GottZ/ctx/internal/backends"
-	"github.com/GottZ/ctx/internal/ssrfguard"
 	"github.com/GottZ/ctx/internal/store"
 	"github.com/go-chi/chi/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -407,24 +403,21 @@ func validIdentity(identity string) bool {
 // form to store (store.ParseForgeConfig: the decoded config, serialised), or
 // a non-empty error message: a key outside kind, owner, repo and api_base —
 // another spelling of one of them included — or a key twice, a value that is
-// not a string or contains control characters, or an api_base with an invalid
-// scheme or host syntax, a denied host, credentials, a query, or a fragment.
-// These are write-time checks; resolved addresses are checked by the dial-time
-// guard (§5.7 point 2).
+// not a string, or a value store.CheckForgeConfig refuses (a control
+// character; an owner or a repo that is no GitHub name; an api_base with a
+// query, a fragment or credentials, not https, without a host, with a denied
+// host or a host in another form than a plain DNS name or canonical IP
+// literal). The sync run applies the same check to a stored row (issue #509,
+// review of PR #610). These are write-time checks; resolved addresses are
+// checked by the dial-time guard (§5.7 point 2).
 //
 // The row stores the form this checked (issue #474): before, the check read
 // an encoding/json decode of the request — keys matched without regard to
 // case, the last of duplicate keys winning — and the row stored the
 // request's text, which JSONB keeps with "api_base" and "API_BASE" as two
 // keys; a second spelling carried credentials, an http:// or a loopback
-// api_base past the check, and the row served it.
-//
-// Userinfo is refused as a backend row's base_url refuses it
-// (backends/validate.go, issue #474): the project row serves its forge config
-// to every member of the scope (GET /api/project), and a sync without a token
-// sent it to the forge as Basic credentials. The token goes through
-// forge-token-set, sealed. The message echoes nothing of the input
-// (url.Redacted keeps the user name).
+// api_base past the check, and the row served it. The messages echo nothing
+// of the input.
 func validateForge(forge json.RawMessage) (json.RawMessage, string) {
 	f, stored, err := store.ParseForgeConfig(forge)
 	switch {
@@ -433,94 +426,10 @@ func validateForge(forge json.RawMessage) (json.RawMessage, string) {
 	case err != nil:
 		return nil, "forge must be a JSON object whose values are strings"
 	}
-	for _, v := range []struct{ key, val string }{{"kind", f.Kind}, {"owner", f.Owner}, {"repo", f.Repo}, {"api_base", f.APIBase}} {
-		if strings.IndexFunc(v.val, unicode.IsControl) >= 0 {
-			// The RefuseNUL middleware answers 400 for a NUL byte before the handler
-			// (issue #519), and PostgreSQL refuses one in jsonb; the other control
-			// characters reached the row (issue #509).
-			return nil, "forge." + v.key + " must not contain control characters"
-		}
-	}
-	if f.APIBase == "" {
-		return stored, ""
-	}
-	if strings.ContainsAny(f.APIBase, "?#") {
-		return nil, "forge.api_base must not carry a query or a fragment — the client appends the API path to it, which would land in the query or the fragment"
-	}
-	u, err := url.Parse(f.APIBase)
-	if err != nil {
-		return nil, "forge.api_base is not a valid URL"
-	}
-	if u.User != nil {
-		return nil, "forge.api_base must not carry credentials (user:password@) — they would be served to every member of the scope; set the token with forge-token-set instead"
-	}
-	if u.Scheme != "https" {
-		return nil, "forge.api_base must be https"
-	}
-	if isDeniedHost(u.Hostname()) {
-		return nil, "forge.api_base must not target a private, loopback or link-local address"
-	}
-	if !isPlainHost(u.Hostname()) {
-		return nil, "forge.api_base host must be a plain ASCII DNS name or a canonical IP literal (an internationalised name in its xn-- form)"
+	if err := store.CheckForgeConfig(f); err != nil {
+		return nil, err.Error()
 	}
 	return stored, ""
-}
-
-// isPlainHost reports whether host reads as the same address to every reader:
-// a canonical IP literal (net.ParseIP: dotted decimal without leading zeros, or
-// IPv6 without a zone), or an ASCII DNS name — labels of letters, digits and
-// inner hyphens, no empty label (so no trailing dot), and not every label a
-// number as inet_aton reads one. isDeniedHost only recognises the canonical
-// forms; net/http maps fullwidth digits and names through IDNA, and resolvers
-// accept 127.1, 2130706433 or 0x7f.0.0.1 as 127.0.0.1 (issue #509). The
-// dial-time guard refuses all of those dials as well; this keeps the API check
-// from naming an address it did not recognise.
-func isPlainHost(host string) bool {
-	if net.ParseIP(host) != nil {
-		return true
-	}
-	if host == "" || len(host) > 253 {
-		return false
-	}
-	numeric := true
-	for _, label := range strings.Split(host, ".") {
-		if !isDNSLabel(label) {
-			return false
-		}
-		numeric = numeric && isInetAtonPart(label)
-	}
-	return !numeric
-}
-
-func isDNSLabel(label string) bool {
-	return label != "" && len(label) <= 63 && label[0] != '-' && label[len(label)-1] != '-' &&
-		strings.Trim(label, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-") == ""
-}
-
-// isInetAtonPart reports whether label is one part of an IPv4 address as
-// inet_aton reads it: decimal, octal (leading 0) or hexadecimal (0x).
-func isInetAtonPart(label string) bool {
-	if len(label) >= 2 && label[0] == '0' && (label[1] == 'x' || label[1] == 'X') {
-		return strings.Trim(label[2:], "0123456789abcdefABCDEF") == ""
-	}
-	return strings.Trim(label, "0123456789") == ""
-}
-
-// isDeniedHost reports whether host is a forbidden SSRF target: the literal
-// 'localhost', or an IP literal in a private / loopback / link-local /
-// unspecified range. The IP branch delegates to ssrfguard.IsDeniedIP — the same
-// classifier the dial-time guard uses — so this validate-time check and the
-// rebinding-time check can never drift (design 07-camo §5, D8). A non-IP hostname
-// passes PATCH-time; the dial-time guard re-checks the RESOLVED address (§5.7).
-func isDeniedHost(host string) bool {
-	if host == "" || strings.EqualFold(host, "localhost") {
-		return true
-	}
-	ip := net.ParseIP(host)
-	if ip == nil {
-		return false
-	}
-	return ssrfguard.IsDeniedIP(ip)
 }
 
 // projectNotFound writes the uniform 404 (no existence oracle — unknown id,
