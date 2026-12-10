@@ -38,7 +38,7 @@ var wantIdentities = []prompts.Identity{
 	{ID: "dream.decideEvalSystemPrompt", Version: "2026-09-20", Owner: "github.com/GottZ/ctx/internal/dream"},
 	{ID: "dream.decideRecurrenceSystemPrompt", Version: "2026-09-20", Owner: "github.com/GottZ/ctx/internal/dream"},
 	{ID: "dream.dreamSystemPrompt", Version: "v5", Owner: "github.com/GottZ/ctx/internal/dream"},
-	{ID: "dream.keywordSystemPrompt", Version: "2026-08-25", Owner: "github.com/GottZ/ctx/internal/dream"},
+	{ID: "dream.keywordSystemPrompt", Version: "2026-12-10", Owner: "github.com/GottZ/ctx/internal/dream"},
 	{ID: "dream.recurrenceSystemPrompt", Version: "2026-05-06", Owner: "github.com/GottZ/ctx/internal/dream"},
 	{ID: "dream.temporalValidationPrompt", Version: "2026-04-24", Owner: "github.com/GottZ/ctx/internal/dream"},
 	{ID: "events.distillSystemPrompt", Version: "2026-08-30", Owner: "github.com/GottZ/ctx/internal/events"},

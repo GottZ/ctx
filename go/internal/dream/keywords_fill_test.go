@@ -201,3 +201,28 @@ func TestGenerateKeywords_ObjectWithoutKeywordsStoresNoneOfItsStrings(t *testing
 		})
 	}
 }
+
+// TestGenerateKeywords_WrappedAnswerIsTakenInOneCall pins the answer the
+// prompt asks for since issue #604, {"keywords":[...]}, and the wrapper the
+// array prompt used to provoke: one call, the array as it came, no key.
+func TestGenerateKeywords_WrappedAnswerIsTakenInOneCall(t *testing.T) {
+	for _, raw := range []string{
+		`{"keywords":["Reverse Proxy","Traefik","TLS Termination","ACME"]}`,
+		`{"concepts":["Reverse Proxy","Traefik","TLS Termination","ACME"]}`,
+	} {
+		r := newTestRouter()
+		calls := mockChatSequence(t, raw)
+		blk := fillFixtureBlock()
+
+		kws, err := GenerateKeywords(context.Background(), nil, r, &blk)
+		if err != nil {
+			t.Fatalf("%s: %v", raw, err)
+		}
+		if *calls != 1 {
+			t.Errorf("%s: LLM calls = %d, want 1", raw, *calls)
+		}
+		if got := strings.Join(kws, "|"); got != "Reverse Proxy|Traefik|TLS Termination|ACME" {
+			t.Errorf("%s -> %q, want the array without its key", raw, kws)
+		}
+	}
+}

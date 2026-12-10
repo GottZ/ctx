@@ -194,3 +194,30 @@ func TestParseKeywords_ObjectArraysAndRepeatedPairs(t *testing.T) {
 		}
 	}
 }
+
+// Issue #604: with dream.json_mode=strict the keyword call carries the JSON-
+// mode marker, which forces one object, while the prompt asked for a bare
+// array and quoted {"key":"value"} as the wrong form. The production model
+// resolved the contradiction by wrapping the array under a key of its choice,
+// by answering pairs, or by inventing an error object. The prompt now asks for
+// the object the wire forces and names its key; its example is that shape and
+// is read as the array, without the key.
+func TestKeywordSystemPrompt_AsksForTheKeywordsObject(t *testing.T) {
+	if !strings.Contains(keywordSystemPrompt, `Output ONLY a JSON object of the form {"keywords":["..."]}`) {
+		t.Errorf("rule 1 does not ask for the object {\"keywords\":[...]}:\n%s", keywordSystemPrompt)
+	}
+	for _, gone := range []string{"JSON array of strings", "START with [", `{"key":"value"}`, "flat array"} {
+		if strings.Contains(keywordSystemPrompt, gone) {
+			t.Errorf("the prompt still contains %q, which asks for the array the wire does not allow", gone)
+		}
+	}
+	const lead = "Example output: "
+	i := strings.LastIndex(keywordSystemPrompt, lead)
+	if i < 0 {
+		t.Fatal("the prompt shows no example output")
+	}
+	kws, format, err := parseKeywords(keywordSystemPrompt[i+len(lead):])
+	if err != nil || format != "wrapped" || slices.Contains(kws, "keywords") || len(kws) < MinKeywords {
+		t.Errorf("the example parses as %q (%q, err %v), want the wrapped array without its key", kws, format, err)
+	}
+}
