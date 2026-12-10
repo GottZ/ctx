@@ -2422,9 +2422,17 @@ SELECT dream_keywords[1] AS first, count(*)
  GROUP BY 1;
 ```
 
-**Locks.** One sequential read of `context_blocks` (no index serves `dream_keywords[1]`; 5 ms over 11 583 rows there, linear in the rows), `ROW EXCLUSIVE` on the table and a row lock on each matched row until the commit: readers and writers of other rows go on. Every matched row fires the row triggers of an `UPDATE` (one `ctx_block_write` notification each), as the dream's own keyword write does. `lock_timeout` 3 s.
+**Cost and locks.** One sequential read of `context_blocks` (no index serves `dream_keywords[1]`; 5 ms over 11 583 rows there, linear in the rows). Each matched row is written as a new row version — `dream_keywords` is in the predicate of `idx_blocks_dream_keywords_pending`, so the update cannot be HOT and adds an entry to every index of the table, the HNSW index included: 1.6 ms per matched row in a test container (1 000 of 4 000 rows), about 1.1 s for the 717 rows above, linear in the matches. `ROW EXCLUSIVE` on the table and a row lock on each matched row until the commit: readers and writers of other rows go on, a writer of a matched row waits. Every matched row fires the row triggers of an `UPDATE` (one `ctx_block_write` notification each), as the dream's own keyword write does. `lock_timeout` 3 s. Where the count above runs into the hundred thousands, the file would hold the boot for minutes; run the same reset in batches before the upgrade instead, repeating until it reports `UPDATE 0` (each statement commits on its own and reads the table until it has found its 1 000 rows), and the migration then finds nothing:
 
-**After the deploy.** The keyword rows name the answer's shape, so the effect of the prompt is a count; the second query is 0 after the migration and stays there while the picks generate the keywords again:
+```sql
+UPDATE context_blocks
+   SET dream_keywords = NULL, dream_keywords_generated_at = NULL
+ WHERE id IN (SELECT id FROM context_blocks
+               WHERE dream_keywords[1] IN ('concepts', 'keywords', 'error', 'true')
+               LIMIT 1000);
+```
+
+**After the deploy.** The keyword rows name the answer's shape, so the effect of the prompt is a count. The second query is 0 after the migration and stays there as long as the model answers in the shapes the prompt asks for — a pair object `{"<term>":"true",…}` would still give `true` (the pair rule takes the values), and an `object-values` share in the first query shows whether that form still occurs:
 
 ```sql
 SELECT metadata->>'prompt_version' AS prompt, metadata->>'parse_format' AS shape, count(*)

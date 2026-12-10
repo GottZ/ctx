@@ -25,17 +25,27 @@
 -- Since issue #604 the prompt asks for {"keywords":[...]}, the parser reads
 -- an object that wraps one array as that array, and an object without
 -- keywords is a parse error. Counted on the maintainer's instance on
--- 2026-12-10: 698 + 4 + 10 + 5 = 717 of 2 616 blocks with keywords, each word
--- only at position 1 when it occurs there (no other structural word of a JSON
--- answer — message, type, code, key, value, properties, required, items,
--- result, null, false — is keyword 1 of any block). Keyword sets with other
--- defects (a description or a whole title as a keyword, numbers) are not
--- named by a word and are left alone.
+-- 2026-12-10: 698 + 4 + 10 + 5 = 717 of 2 616 blocks with keywords.
+-- concepts, keywords and error occur at no other position; true also stands
+-- later in two blocks whose pair answers mixed terms and "true" values, and
+-- those keep their keywords. No other structural word of a JSON answer —
+-- message, type, code, key, value, properties, required, items, result,
+-- null, false — is keyword 1 of any block. Keyword sets with other defects (a
+-- description or a whole title as a keyword, numbers) are not named by a
+-- word and are left alone.
 --
 -- Cost and locks. One sequential read of context_blocks (no index serves
 -- dream_keywords[1]; 15 MB of heap and 5 ms for 11 583 rows on that instance,
--- linear in the rows), ROW EXCLUSIVE on the table — readers and writers of
--- other rows go on — and a row lock on each matched row until the commit. A
+-- linear in the rows). Every matched row is written as a new row version:
+-- dream_keywords is in the predicate of idx_blocks_dream_keywords_pending, so
+-- the update cannot be HOT and adds an entry to each index of the table, the
+-- HNSW index included — 1.6 ms per matched row in a test container (1 000 of
+-- 4 000 rows), so about 1.1 s for the 717 rows of that instance, linear in
+-- the matches. Where the count query of docs/operations.md ("Migration 199")
+-- returns many more, run the batched statement given there before the
+-- upgrade; this file then finds nothing. ROW EXCLUSIVE on the table —
+-- readers and writers of other rows go on — and a row lock on each matched
+-- row until the commit. A
 -- matched row written meanwhile by another ctx process on the same database
 -- is waited for; lock_timeout 3s fails the boot instead of queueing behind a
 -- long transaction, and the next start retries. Every matched row fires the
