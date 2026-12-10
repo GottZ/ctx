@@ -108,17 +108,23 @@ class HangingSession:
         )
 
 
-# Hermes moved the MCP loop's module globals into a per-scope typed store on v1.0.0
-# (tools/mcp/{runtime,handlers,models}.py; tools/mcp_tool*.py is gone): this suite reads and
-# resets them as module globals, so on such a Hermes every test skips (GottZ/ctx#579); porting
-# the fixture to the typed store is a follow-up. find_spec, not an import: the skip must not
-# depend on import errors of the new package's contents. It assumes Hermes' compat finder is not
+# This suite reads and resets the MCP loop's state as module globals. Hermes 0.23.6 moved those
+# modules into the package tools/mcp and kept the globals under the same names
+# (tools/mcp/client.py ``_servers``, ``_server_error_counts``, ``_mcp_loop``; tools/mcp/loop.py;
+# tools/mcp/handlers.py), so the suite imports them from there first. Hermes 1.0.0 keeps that state
+# in a per-scope typed store (tools/mcp/{runtime,handlers,models}.py; neither tools/mcp_tool.py nor
+# tools/mcp/loop.py exists), so on such a Hermes every test skips (GottZ/ctx#579); porting the
+# fixture to the typed store is a follow-up. find_spec, not an import: the skip must not depend on
+# import errors of the new package's contents (finding tools.mcp.loop runs only the package's
+# __init__.py, which imports nothing on 0.23.6 and 1.0.0). It assumes Hermes' compat finder is not
 # installed in the test process (it maps tools.mcp_tool on 1.0.0; today no test installs it).
-_OLD_HERMES_MCP = importlib.util.find_spec("tools.mcp_tool") is not None
+_OLD_HERMES_MCP = (
+    importlib.util.find_spec("tools.mcp_tool") is not None or importlib.util.find_spec("tools.mcp.loop") is not None
+)
 pytestmark = pytest.mark.skipif(
     not _OLD_HERMES_MCP,
-    reason="this Hermes keeps the MCP loop's state in tools/mcp (v1.0.0's typed store); the "
-    "moved-module port is a follow-up (GottZ/ctx#579)",
+    reason="this Hermes keeps the MCP loop's state in a per-scope typed store (v1.0.0, no "
+    "tools/mcp/loop.py); porting the fixture to it is a follow-up (GottZ/ctx#579)",
 )
 
 
@@ -126,7 +132,12 @@ pytestmark = pytest.mark.skipif(
 def hermes_mcp(monkeypatch):
     """Hermes' MCP loop with one connected server entry ``ctx`` (the stand-in session), fresh breaker
     state, and the entry's tools in Hermes' tool registry with the handlers Hermes registers."""
-    from tools import mcp_tool, mcp_tool_handlers, mcp_tool_loop
+    try:  # Hermes 0.23.6: the same modules in the package tools/mcp
+        from tools.mcp import client as mcp_tool
+        from tools.mcp import handlers as mcp_tool_handlers
+        from tools.mcp import loop as mcp_tool_loop
+    except ImportError:
+        from tools import mcp_tool, mcp_tool_handlers, mcp_tool_loop
 
     for name in ("_server_error_counts", "_server_breaker_opened_at", "_server_errors_all_application"):
         monkeypatch.setattr(mcp_tool, name, {})
@@ -490,7 +501,11 @@ def _untrusted(monkeypatch, consent) -> list[str]:
     that is not read-only (ctx marks search, get and query read-only, store not), in the call's
     handler, before the call's own timeout starts (tools/mcp_tool_handlers.py ``_trust_gate_check``).
     ``consent`` stands in for the user's answer; returns the tools Hermes asked about."""
-    from tools import approval_prompt, mcp_tool
+    try:  # Hermes 0.23.6: approval/prompt.py and tools/mcp/client.py
+        from approval import prompt as approval_prompt
+        from tools.mcp import client as mcp_tool
+    except ImportError:
+        from tools import approval_prompt, mcp_tool
 
     monkeypatch.setitem(mcp_tool._server_trust_levels, "ctx", "untrusted")
     monkeypatch.setitem(mcp_tool._tool_read_only_hints, "ctx", {"search": True, "get": True, "query": True})
