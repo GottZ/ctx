@@ -221,8 +221,9 @@ def _hermes_objects(root: Path) -> World:
 
     adapter.handle_message = capture
 
-    # Hermes main (503837e0a6, 07/12) passes the attachments it caches without reading them as a second
-    # argument (files_only); the releases before pass the attachments alone.
+    # Hermes main since 2026-12-09 (NousResearch/hermes-agent#165870) passes the attachments it caches without
+    # reading them as a second argument (files_only); Hermes 1.0.0 and earlier, and main before that date, pass
+    # the attachments alone.
     async def no_media(_attachments, files_only=()):
         return [], [], [], None
 
