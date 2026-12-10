@@ -913,7 +913,10 @@ func guardInsertPath(ctx context.Context, tx pgx.Tx, writer provenanceIdentity, 
 // validates the name against the registry snapshot (422 on unknown) — this
 // layer trusts its caller like it does for sensitivity levels.
 func UpsertBlock(ctx context.Context, pool *pgxpool.Pool, category, title, content string, tags []string, metadata map[string]any, scope string, scopeExplicit bool, sens SensitivityWrite, typeName string) (*Block, error) {
-	u := prepareUpsert(category, title, content, tags, metadata, scope, scopeExplicit, sens, typeName, temporalExtraction(content))
+	u, err := prepareUpsert(category, title, content, tags, metadata, scope, scopeExplicit, sens, typeName, temporalExtraction(content))
+	if err != nil {
+		return nil, err
+	}
 	var b *Block
 	if err := pgxdb.Write(ctx, pool, pgxdb.At("store: upsert block"), func(tx pgx.Tx) error {
 		// A request's key first (issue #555, holdRequestKey).
@@ -949,8 +952,12 @@ type upsertStatement struct {
 // contentTimes is temporalExtraction(content), which the caller computes
 // before it opens the write's transaction: on a large content it takes
 // milliseconds, and inside the transaction it would extend the hold of the
-// rows it locked.
-func prepareUpsert(category, title, content string, tags []string, metadata map[string]any, scope string, scopeExplicit bool, sens SensitivityWrite, typeName string, contentTimes []time.Time) upsertStatement {
+// rows it locked. A tag over MaxTagBytes refuses the write here
+// (ErrTagOverCap), for every caller.
+func prepareUpsert(category, title, content string, tags []string, metadata map[string]any, scope string, scopeExplicit bool, sens SensitivityWrite, typeName string, contentTimes []time.Time) (upsertStatement, error) {
+	if TagOverCap(tags) {
+		return upsertStatement{}, ErrTagOverCap
+	}
 	if tags == nil {
 		tags = []string{}
 	}
@@ -1070,7 +1077,7 @@ func prepareUpsert(category, title, content string, tags []string, metadata map[
 		query: query, args: args, writer: writer, badged: badged,
 		category: category, title: title, scope: scope,
 		written: writtenDates{content: content, times: contentTimes},
-	}
+	}, nil
 }
 
 // exec is the in-transaction half of UpsertBlock: pre-read, the INSERT half of
@@ -2093,6 +2100,9 @@ type updateAssignment struct{ col, expr string }
 func prepareUpdate(id string, data UpdateBlockData, writeScopes []string) (blockUpdate, error) {
 	if err := CheckUpdatePatch(data); err != nil {
 		return blockUpdate{}, fmt.Errorf("store: update block: %w", err)
+	}
+	if TagOverCap(data.Tags) {
+		return blockUpdate{}, ErrTagOverCap
 	}
 	u := blockUpdate{id: id, data: data, writeScopes: writeScopes}
 	args := []any{}

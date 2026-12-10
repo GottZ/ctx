@@ -92,7 +92,13 @@ type BlobStats struct {
 // see it, so letting it decide would both build a cross-scope edge and answer
 // differently for "exists elsewhere" (write succeeds) than for "exists nowhere"
 // (23503).
+//
+// A tag over MaxTagBytes refuses the blob before its statement
+// (ErrTagOverCap), as on every store write of tags.
 func UpsertBlob(ctx context.Context, pool *pgxpool.Pool, category, title, filename, mimeType, scope string, data []byte, tags []string, metadata map[string]any, contextBlockID string) (*BlobMeta, error) {
+	if TagOverCap(tags) {
+		return nil, ErrTagOverCap
+	}
 	if tags == nil {
 		tags = []string{}
 	}

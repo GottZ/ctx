@@ -35,6 +35,13 @@ func TagOverCap(tags []string) bool {
 	return slices.ContainsFunc(tags, func(tag string) bool { return len(tag) > MaxTagBytes })
 }
 
+// ErrTagOverCap is the store's own refusal of a tag over MaxTagBytes
+// (TagOverCap): every statement that writes a caller's tags — prepareUpsert,
+// prepareUpdate, InsertChunk, UpsertBlob and the issue writes — is refused
+// before it is sent, so a write no handler gate checked (a confirm card staged
+// before the cap, a caller added later) meets this instead of the index's 54000.
+var ErrTagOverCap = fmt.Errorf("store: a tag exceeds %d bytes", MaxTagBytes)
+
 // MaxContentEdits is the most edits one update may carry. The edits apply
 // while the update holds the block's row lock and a pooled connection, and
 // each one scans and copies the content once, so the count bounds that hold

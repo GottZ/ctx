@@ -591,7 +591,10 @@ func ReserveWriteIntents(ctx context.Context, tx pgx.Tx, b WriteBudget, n int) e
 // of the batch may have upserted the target's identity with another type, and
 // the lock pass read it before that write (review of #389).
 func writeBatchItem(ctx context.Context, tx pgx.Tx, it BatchUpsert, contentTimes []time.Time, h batchHold, apiKeyID string, types *blocktype.Set) (*Block, error) {
-	u := prepareUpsert(it.Category, it.Title, it.Content, it.Tags, it.Metadata, it.Scope, it.ScopeExplicit, it.Sens, it.TypeName, contentTimes)
+	u, err := prepareUpsert(it.Category, it.Title, it.Content, it.Tags, it.Metadata, it.Scope, it.ScopeExplicit, it.Sens, it.TypeName, contentTimes)
+	if err != nil {
+		return nil, err
+	}
 	if it.Supersedes == "" {
 		return u.execHeld(ctx, tx, h.hadRow)
 	}

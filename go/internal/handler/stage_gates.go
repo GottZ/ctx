@@ -484,10 +484,14 @@ func retypeBoundReject(err error) *writeReject {
 // update surface (REST manage update, the MCP update tool, the confirm of a
 // staged update): the I7/S3 sentinel, an identity collision (#227), a
 // re-type of a comment or an issue (#280), a sensitivity downgrade without
-// its confirm decided under the row lock (#547) or a write conflict (#547,
-// through provenanceRejectOr). nil = an unexpected fault.
+// its confirm decided under the row lock (#547), a tag over the cap the store
+// refused (#569, tagCapReject) or a write conflict (#547, through
+// provenanceRejectOr). nil = an unexpected fault.
 func updateFailureReject(err error) *writeReject {
 	if rej := retypeBoundReject(err); rej != nil {
+		return rej
+	}
+	if rej := tagCapReject(err); rej != nil {
 		return rej
 	}
 	var downgrade *store.SensitivityDowngradeError

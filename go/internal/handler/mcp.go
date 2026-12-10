@@ -938,6 +938,9 @@ func mcpStoreHandler(cfg MCPConfig) mcp.ToolHandlerFor[storeInput, any] {
 			if rej := provenanceRejectOr(err, nil); rej != nil {
 				return errResultReject(rej), nil, nil
 			}
+			if rej := tagCapReject(err); rej != nil {
+				return errResultReject(rej), nil, nil
+			}
 			// A server fault: its line names what the write left behind, as
 			// POST /api/store's does (issue #453). The answer is unchanged.
 			noteToolWrite(ctx, err)
