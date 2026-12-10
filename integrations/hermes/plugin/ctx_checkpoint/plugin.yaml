@@ -1,5 +1,5 @@
 name: ctx_checkpoint
-version: 0.20.0
+version: 0.20.1
 description: "ctx memory provider: durable pre-compaction transcript checkpoints (fail-closed on request), and with memory: true recall, ctx_* agent tools, MEMORY.md/USER.md mirror, fact extraction and session digests — over Hermes' own MCP dispatch, no credentials of its own. On a Hermes with access groups, each group of a governed server binds to its own ctx key and scopes (narrowed per request, proven before use) and gets base blocks for its prompt."
 # The hook only a Hermes with access groups knows (register() registers it there and nowhere else);
 # on a Hermes without them validate warns that it is declared but not registered.

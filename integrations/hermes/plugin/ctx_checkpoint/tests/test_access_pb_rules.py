@@ -672,11 +672,19 @@ def test_e7_inputs_without_an_env_file_have_no_names(tmp_path):
 # -- the core imports hermes plugins validate reports ------------------------------------------------
 
 # ``hermes plugins validate`` for ctx_checkpoint 0.19.1 (pinned Hermes): these private core modules
-# and nothing else. Access groups reach the host through the published plugin API only.
+# and nothing else. Access groups reach the host through the published plugin API only. Since
+# 0.20.1 the one function of tools.mcp_tool_registration (``_connection_identity``) is imported from
+# its two later homes too, newest first, each as a literal import the validator sees (GottZ/ctx#579):
+# two more findings, no other name. Likewise the one name of tools.interrupt (``acting_for_tid``,
+# memory/mcp_client.py) is imported from its later home tools.context first, so the engine does not
+# depend on Hermes' compat finder: one more finding, no other name.
 BASELINE_PRIVATE_IMPORT_MODULES = frozenset(
     {
+        "tools.mcp.handlers",
+        "tools.mcp.registration",
         "tools.mcp_tool_registration",
         "plugins.memory.config_schema",
+        "tools.context",
         "tools.interrupt",
         "hermes_cli.mcp_config",
     }
@@ -687,6 +695,6 @@ BASELINE_PRIVATE_IMPORT_MODULES = frozenset(
 def test_validate_reports_no_private_core_import_beyond_0_19_1():
     private_imports = pytest.importorskip("hermes_cli.plugin_validate_private_imports")
     findings = private_imports.private_import_findings(ah.PLUGIN_DIR)
-    assert len(findings) <= 12, findings
+    assert len(findings) <= 15, findings
     modules = {line.split(" ", 1)[1].rsplit(".", 1)[0] for line in findings}
     assert modules <= BASELINE_PRIVATE_IMPORT_MODULES, findings

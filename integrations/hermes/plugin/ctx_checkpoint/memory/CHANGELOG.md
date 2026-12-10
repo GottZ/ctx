@@ -6,6 +6,37 @@ from ctx_checkpoint 0.6.0 on the engine is versioned with the plugin (`../VERSIO
 `../plugin.yaml`) and this file records engine-level changes only. Internal phase names
 (P1–P6) refer to the ctx-plugin-v2 work packages.
 
+## [ctx_checkpoint 0.20.1] — 2026-12-10
+
+Hermes 1.0.0 (GottZ/ctx#579).
+
+- **Hermes' connection identity on Hermes 0.23.6 and 1.0.0** (`../__init__.py`,
+  `_hermes_connection_identity`). Hermes moved `_connection_identity` from
+  `tools/mcp_tool_registration.py` to `tools/mcp/registration.py` (0.23.6) and on to
+  `tools/mcp/handlers.py` (1.0.0); `hermes_agent/compat/moves.py` maps neither move. The plugin
+  imported the oldest path only, inside `try/except`, so on those releases it keyed the shared state
+  of an `mcp_servers` entry by the entry's raw connection fields (the documented behaviour without the
+  function): two entries Hermes treats as one connection (one breaker, one RPC lock) got two states.
+  The plugin now tries the three paths, newest first.
+- **A bounded call acts for the calling thread without Hermes' compat finder** (`mcp_client.py`,
+  `_interrupt_acting_for`). Hermes 0.23.6 moved `tools/interrupt.py` into `tools/context.py`. The
+  engine imported `acting_for_tid` from `tools.interrupt` only, which on 0.23.6 and 1.0.0 resolves
+  only through Hermes' compat finder; Hermes installs it in its entry points, so a running Hermes was
+  not affected, but in a process without it the worker of a bounded call did not act for the calling
+  thread and a `/stop` aimed at that thread did not reach the call. The engine now imports
+  `tools.context` first, then `tools.interrupt`; so do the two `test_provider_contract.py` tests. The
+  validator reports the new literal import as one more private-import finding (15 on the CI pin), and
+  the baseline in `test_access_pb_rules.py` names `tools.context`.
+- **Tests follow the moves.** The connection-identity tests resolve Hermes' function through the
+  plugin (`test_entry_state.py`), the tool-name tests import `tools.mcp.schema` before
+  `tools.mcp_tool_schema` (`test_mcp_tool_names.py`, which stopped the collection of the umbrella
+  suite on Hermes 1.0.0), and the private-import baseline of `hermes plugins validate` names the two
+  new homes of the one function (`test_access_pb_rules.py`). The tests that drive the granted
+  `call_mcp` path through Hermes' own MCP handler (`test_host_call_mcp.py`) import the MCP loop's
+  modules from `tools/mcp/` first, where Hermes 0.23.6 moved them with their module globals unchanged
+  (`client`, `loop`, `handlers`; `approval/prompt.py`), and run there; on Hermes 1.0.0, which keeps
+  that state in a per-scope typed store, they skip until their fixture is ported (GottZ/ctx#579).
+
 ## [ctx_checkpoint 0.20.0] — 2026-12-06
 
 Access groups: on a Hermes with access groups (NousResearch/hermes-agent#164604), every group of a

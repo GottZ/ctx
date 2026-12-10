@@ -19,7 +19,11 @@ import types
 from pathlib import Path
 
 import pytest
-from tools.mcp_tool_schema import mcp_prefixed_tool_name
+
+try:  # Hermes 0.23.6 on (GottZ/ctx#579); the old module needs Hermes' compat finder there
+    from tools.mcp.schema import mcp_prefixed_tool_name
+except ImportError:
+    from tools.mcp_tool_schema import mcp_prefixed_tool_name
 
 PLUGIN_DIR = Path(__file__).resolve().parents[1]
 _SPEC = importlib.util.spec_from_file_location(

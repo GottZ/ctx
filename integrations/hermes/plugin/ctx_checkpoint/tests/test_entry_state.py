@@ -46,9 +46,20 @@ _STORE_ANSWERS = json.loads(
 
 
 def _host_breaker_threshold() -> int:
-    from tools import mcp_tool
+    """Hermes' circuit-breaker threshold, from the module the running Hermes keeps it in
+    (GottZ/ctx#579): ``tools.mcp.models`` since 1.0.0, ``tools.mcp.client`` in 0.23.6,
+    ``tools.mcp_tool`` before."""
+    import importlib
 
-    return int(mcp_tool._CIRCUIT_BREAKER_THRESHOLD)
+    for name in ("tools.mcp.models", "tools.mcp.client", "tools.mcp_tool"):
+        try:
+            module = importlib.import_module(name)
+        except ImportError:
+            continue
+        value = getattr(module, "_CIRCUIT_BREAKER_THRESHOLD", None)
+        if value is not None:
+            return int(value)
+    raise AssertionError("this Hermes has no MCP breaker threshold the test finds")
 
 
 class VirtualClock:
@@ -1076,8 +1087,10 @@ def _write_command_entry(home: Path, entry: dict) -> None:
 @pytest.mark.parametrize("pair", [*_SAME_CONNECTION, *_OTHER_CONNECTION])
 def test_two_entries_share_a_state_exactly_when_hermes_sees_one_connection(_isolated_hermes_home, pair):
     """The key used the entry's raw fields: entries Hermes treats as one connection (one breaker, one
-    RPC lock) got two states, so their chains together could show it four error answers in a row."""
-    from tools.mcp_tool_registration import _connection_identity
+    RPC lock) got two states, so their chains together could show it four error answers in a row.
+    Hermes' function is found where the running Hermes keeps it (GottZ/ctx#579)."""
+    _connection_identity = _MODULE._hermes_connection_identity()
+    assert callable(_connection_identity), "this Hermes has no _connection_identity the plugin finds"
 
     a, b = {**_SAME_CONNECTION, **_OTHER_CONNECTION}[pair]
     key_a, effective_a = _key_and_entry(_isolated_hermes_home, a)
@@ -1092,10 +1105,16 @@ def test_without_hermes_connection_identity_the_key_is_the_raw_entry_as_before(_
     """A Hermes without ``_connection_identity``: the raw connection fields, the key 0.17.0 used
     before it followed Hermes' function."""
     import hashlib
+    import importlib
 
-    import tools.mcp_tool_registration as registration
-
-    monkeypatch.delattr(registration, "_connection_identity")
+    for name in ("tools.mcp.handlers", "tools.mcp.registration", "tools.mcp_tool_registration"):
+        try:
+            module = importlib.import_module(name)
+        except ImportError:
+            continue
+        if hasattr(module, "_connection_identity"):
+            monkeypatch.delattr(module, "_connection_identity")
+    assert _MODULE._hermes_connection_identity() is None
     a, b = _SAME_CONNECTION["include order"]
     key_a, _ = _key_and_entry(_isolated_hermes_home, a)
     key_b, _ = _key_and_entry(_isolated_hermes_home, b)

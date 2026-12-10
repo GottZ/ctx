@@ -114,8 +114,8 @@ def _negotiate_checkpoint_api(host_api: int) -> int:
 # -- Settings ------------------------------------------------------------------------------
 
 # The fields of an mcp_servers entry that make it one connection in Hermes (route and what
-# authenticates or secures it: tools/mcp_tool_registration.py _connection_identity with
-# tools/mcp_schema_cache.py config_fingerprint); the key of the checkpoint's shared state (#299)
+# authenticates or secures it: Hermes' _connection_identity, ``_hermes_connection_identity``, with
+# config_fingerprint of its MCP schema cache); the key of the checkpoint's shared state (#299)
 # on a Hermes without that function (``_connection_identity_of``).
 _CONNECTION_IDENTITY_KEYS = (
     "command",
@@ -676,18 +676,36 @@ def _registered_tool(name: str) -> bool:
         return False
 
 
+def _hermes_connection_identity() -> Any:
+    """Hermes' ``_connection_identity``, from the module the running Hermes keeps it in
+    (GottZ/ctx#579): ``tools/mcp/handlers.py`` since Hermes 1.0.0, ``tools/mcp/registration.py`` in
+    0.23.6, ``tools/mcp_tool_registration.py`` before; ``hermes_agent/compat/moves.py`` maps none of
+    the three. Before, only the oldest path was tried, so on Hermes 1.0.0 the import failed silently
+    and two entries Hermes treats as one connection got two states. None on a Hermes without it, or
+    when every import fails (any exception, as before). The imports stay literal so that
+    ``hermes plugins validate`` reports each of the three private modules."""
+    try:
+        from tools.mcp.handlers import _connection_identity
+    except Exception:
+        try:
+            from tools.mcp.registration import _connection_identity
+        except Exception:
+            try:
+                from tools.mcp_tool_registration import _connection_identity
+            except Exception:
+                return None
+    return _connection_identity if callable(_connection_identity) else None
+
+
 def _connection_identity_of(entry: dict[str, Any]) -> Any:
     """What makes the ``mcp_servers`` entry one connection in Hermes (GottZ/ctx#299): Hermes' own
-    ``tools/mcp_tool_registration.py`` ``_connection_identity`` — the comparison before one profile
+    ``_connection_identity`` (``_hermes_connection_identity``) — the comparison before one profile
     adopts another profile's live connection (one breaker, one RPC lock), with Hermes' normalisation
     (tool filters sorted, empty ``env``/``args`` as absent, ``ssl_verify`` true unless set,
     ``strict_redirect_headers`` as a flag, other ``tools`` keys and timeouts not part of it). On a
     Hermes without that function, or when it fails, the entry's raw connection fields
     (``_CONNECTION_IDENTITY_KEYS``), as before. Only digested by the caller, never logged."""
-    try:
-        from tools.mcp_tool_registration import _connection_identity
-    except Exception:
-        _connection_identity = None
+    _connection_identity = _hermes_connection_identity()
     if callable(_connection_identity) and entry:
         try:
             return list(_connection_identity(dict(entry)))
@@ -810,7 +828,7 @@ class CtxCheckpointMemoryProvider(CtxMemoryProvider):
         """The MCP server entry the checkpoint writes to (GottZ/ctx#299): its name and a digest of
         what makes it one connection in Hermes — route and credentials, the fields Hermes compares
         before one profile adopts another profile's live connection of the same name
-        (``tools/mcp_tool_registration.py`` ``_connection_identity``: then the two share one breaker
+        (Hermes' ``_connection_identity``, ``_hermes_connection_identity``: then the two share one breaker
         and one RPC lock, and with one ctx key one write window). A change of another field (a
         timeout) keeps the state; a changed route or key is another connection once Hermes
         reconnects. An OAuth entry is never adopted across profiles: it is keyed by the profile as
