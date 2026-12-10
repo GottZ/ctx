@@ -63,10 +63,26 @@ func TestCreateProjectReinitRefusesAnOffboardingTenant(t *testing.T) {
 		row, created, err := store.CreateProject(ctx, pool, params)
 		done <- answer{row, created, err}
 	}()
-	select {
-	case a := <-done:
-		t.Fatalf("re-init answered while the mark was uncommitted (created=%v err=%v); expected no answer before commit", a.created, a.err)
-	case <-time.After(300 * time.Millisecond):
+	// The re-init is seen waiting on the mark's lock before the mark commits
+	// — observed, not assumed from a quiet interval: an answer first fails.
+	markPID := mark.Conn().PgConn().PID()
+	deadline := time.Now().Add(testdb.CommitHoldBound)
+	for waiting := false; !waiting; {
+		select {
+		case a := <-done:
+			t.Fatalf("re-init answered while the mark was uncommitted (created=%v err=%v); expected it to wait for the mark", a.created, a.err)
+		default:
+		}
+		if err := pool.QueryRow(ctx,
+			`SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE $1::int = ANY(pg_blocking_pids(pid)))`, int64(markPID)).Scan(&waiting); err != nil {
+			t.Fatalf("poll lock wait: %v", err)
+		}
+		if !waiting {
+			if time.Now().After(deadline) {
+				t.Fatalf("the re-init did not wait on the mark within %s", testdb.CommitHoldBound)
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
 	}
 	if err := mark.Commit(ctx); err != nil {
 		t.Fatalf("commit mark: %v", err)
