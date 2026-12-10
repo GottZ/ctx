@@ -2411,6 +2411,33 @@ SELECT k.id, k.label, t.slug AS tenant, k.home_scope
 
 Each row is a key the older binary will serve with all its rights and no narrowing: deactivate it (`api-key-update {id, active: false}`; reactivate it after the upgrade again) or accept that it then reaches everything its own scope set allows. No row: the rollback opens nothing. The way back of the schema is in the header of `198_api_key_scope_narrowing.sql` and executed by `TestMigration198WayBack`; after it, and after 198 runs again, every key reads `optional` — the requirements are not restored.
 
+### Migration 199: dream keywords that begin with a piece of the JSON answer are generated again
+
+Issue #604. Sets `context_blocks.dream_keywords` and `dream_keywords_generated_at` to NULL where `dream_keywords[1]` is `concepts`, `keywords`, `error` or `true` — pieces of the keyword answer the parser stored as terms while the prompt asked for a bare array and `dream.json_mode=strict` forced an object (`{"concepts":[…]}`, `{"keywords":[…]}`, an invented `{"error":…}`, pairs `{"<term>":"true",…}` whose values were taken). Nothing else of the row changes, `updated_at` included. A block without keywords gets new ones from the dream model at its next regular pick, under the prompt of the same release; no cooldown is reset, so the recomputation follows the picks as they come due. On the maintainer's instance on 2026-12-10 the predicate held 717 of the 2 616 blocks with keywords (698, 4, 10 and 5; 20 of them archived); of the live ones 110 were due within a day, 468 within seven days, 690 within thirty, the last on 2027-01-18. A keyword call took 1.9 s at p50 and 4.8 s at p90 there (623 calls in 30 days), about 23 minutes of model time for all of them. Before the upgrade, the count on your database:
+
+```sql
+SELECT dream_keywords[1] AS first, count(*)
+  FROM context_blocks
+ WHERE dream_keywords[1] IN ('concepts', 'keywords', 'error', 'true')
+ GROUP BY 1;
+```
+
+**Locks.** One sequential read of `context_blocks` (no index serves `dream_keywords[1]`; 5 ms over 11 583 rows there, linear in the rows), `ROW EXCLUSIVE` on the table and a row lock on each matched row until the commit: readers and writers of other rows go on. Every matched row fires the row triggers of an `UPDATE` (one `ctx_block_write` notification each), as the dream's own keyword write does. `lock_timeout` 3 s.
+
+**After the deploy.** The keyword rows name the answer's shape, so the effect of the prompt is a count; the second query is 0 after the migration and stays there while the picks generate the keywords again:
+
+```sql
+SELECT metadata->>'prompt_version' AS prompt, metadata->>'parse_format' AS shape, count(*)
+  FROM context_llm_log
+ WHERE pipeline = 'dream-keywords' AND created_at > now() - interval '7 days'
+ GROUP BY 1, 2 ORDER BY 1, 3 DESC;
+
+SELECT count(*) FROM context_blocks
+ WHERE dream_keywords[1] IN ('concepts', 'keywords', 'error', 'true');
+```
+
+**Rolling deploy and way back.** A binary before 199 on a database with 199 regenerates the dropped keywords at the next pick with its own prompt and parser, which produce these shapes again. There is no way back to run: the dropped keywords were artifacts, and no code reads `dream_keywords_generated_at`.
+
 ### `graph_overview.csr_loader`: the rebuild's input substrate
 
 `CTX_GRAPH_OVERVIEW_CSR_LOADER` (default `false`, hot) switches how the rebuild gets its graph into memory. It changes no result — the partition, the modularity and the intra-cluster degrees are byte-identical either way, and that identity is a gate, not a hope.
