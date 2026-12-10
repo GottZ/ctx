@@ -73,6 +73,67 @@ func TestTagOverTheCapIsRefusedOnEveryWritePath(t *testing.T) {
 			t.Errorf("MCP store: %+v, want a size_cap refusal with %q", a, want)
 		}
 	})
+	t.Run("mcp_store_batch", func(t *testing.T) {
+		a := f.mcpCall(t, k, "store_batch", map[string]any{"items": []any{sbItem("tagcap-mcp-batch", "x", "tags", []string{long})}})
+		if !a.IsError || a.Code != "size_cap" || !strings.Contains(a.Text, "items[0]: "+want) {
+			t.Errorf("MCP store_batch: %+v, want a size_cap refusal with %q", a, "items[0]: "+want)
+		}
+	})
+	t.Run("mcp_blob_store", func(t *testing.T) {
+		a := f.mcpCall(t, k, "blob_store", map[string]any{"category": "reference", "title": "tagcap-mcp-blob",
+			"filename": "tag.txt", "mime_type": "text/plain", "text": "blob", "tags": []string{long}})
+		if !a.IsError || a.Code != "size_cap" || !strings.Contains(a.Text, want) {
+			t.Errorf("MCP blob_store: %+v, want a size_cap refusal with %q", a, want)
+		}
+	})
+	// A key with confirm_writes stages its MCP writes as cards: each tool
+	// refuses the tag before its card is written, so nothing is left to
+	// confirm (the closing check counts the cards as well).
+	t.Run("staged_arms", func(t *testing.T) {
+		kc := f.key(t, true)
+		staged := f.seed(t, "tagcap-staged-seed", "seed")
+		var before, after int
+		countCards := func(n *int) {
+			t.Helper()
+			if err := f.pool.QueryRow(context.Background(), `SELECT count(*) FROM context_pending_writes WHERE api_key_id = $1`, kc.id).Scan(n); err != nil {
+				t.Fatalf("count cards: %v", err)
+			}
+		}
+		countCards(&before)
+		for _, c := range []struct {
+			tool string
+			args map[string]any
+			code string
+		}{
+			{"store", sbItem("tagcap-staged", "x", "tags", []string{long}), "size_cap"},
+			{"store_batch", map[string]any{"items": []any{sbItem("tagcap-staged-batch", "x", "tags", []string{long})}}, "size_cap"},
+			{"blob_store", map[string]any{"category": "reference", "title": "tagcap-staged-blob",
+				"filename": "tag.txt", "mime_type": "text/plain", "text": "blob", "tags": []string{long}}, "size_cap"},
+			// The update tool answers its caps without a code (errcode.go).
+			{"update", map[string]any{"id": staged, "tags": []string{long}}, ""},
+		} {
+			a := f.mcpCall(t, kc, c.tool, c.args)
+			if !a.IsError || a.Code != c.code || !strings.Contains(a.Text, want) {
+				t.Errorf("MCP %s on a confirm_writes key: %+v, want a refusal with code %q and %q", c.tool, a, c.code, want)
+			}
+		}
+		countCards(&after)
+		if after != before {
+			t.Errorf("cards of the confirm_writes key: %d before, %d after — want no card for a refused write", before, after)
+		}
+	})
+	// The cap counts bytes, not characters: "ä" is two bytes of UTF-8.
+	t.Run("multibyte_edge", func(t *testing.T) {
+		km := f.key(t, false)
+		if status, m := f.restStoreNoFatal(km, sbItem("tagcap-mb-at-cap", "x", "tags", []string{strings.Repeat("ä", store.MaxTagBytes/2)})); status != http.StatusOK {
+			t.Errorf("a tag of %d × ä (%d bytes): status %d (%v), want it stored", store.MaxTagBytes/2, store.MaxTagBytes, status, m)
+		}
+		status, m := f.restStoreNoFatal(km, sbItem("tagcap-mb-over", "x", "tags", []string{strings.Repeat("ä", store.MaxTagBytes/2+1)}))
+		sizeCap(t, "POST /api/store (multi-byte tag)", status, m, http.StatusRequestEntityTooLarge)
+		if code, _ := m["code"].(string); code != "size_cap" {
+			t.Errorf("POST /api/store (multi-byte tag): code %q, want size_cap", code)
+		}
+	})
 	t.Run("rest_batch_store_item", func(t *testing.T) {
 		status, m := f.rest(t, k, sbItems(sbItem("tagcap-batch", "x", "tags", []string{long})))
 		sizeCap(t, "POST /api/store/batch (store item)", status, m, http.StatusRequestEntityTooLarge)
@@ -147,15 +208,35 @@ func TestTagOverTheCapIsRefusedOnEveryWritePath(t *testing.T) {
 		sizeCap(t, "manage issue-update", status, m, http.StatusUnprocessableEntity)
 	})
 
-	// Neither table should contain a tag over the byte cap.
-	var n int
+	// A tag that compresses under the index's entry limit was stored before
+	// the cap: the cap holds whatever a tag compresses to.
+	t.Run("compressible", func(t *testing.T) {
+		flat := strings.Repeat("a", 4*store.MaxTagBytes)
+		status, m := restStore(sbItem("tagcap-compressible", "x", "tags", []string{flat}))
+		sizeCap(t, "POST /api/store (compressible tag)", status, m, http.StatusRequestEntityTooLarge)
+		if a := f.mcpCall(t, k, "update", map[string]any{"id": id, "tags": []string{flat}}); !a.IsError || !strings.Contains(a.Text, want) {
+			t.Errorf("MCP update (compressible tag): %+v, want a refusal with %q", a, want)
+		}
+		body := blobPayload("reference", "tagcap-blob-compressible", "tag.bin", "application/octet-stream", []byte("blob"))
+		body["tags"] = []string{flat}
+		status, m = postBlobStore(t, NewBlobHandler(f.pool, f.cfg), blobAR(k.id, "private"), body)
+		sizeCap(t, "POST /api/blob/store (compressible tag)", status, m, http.StatusRequestEntityTooLarge)
+	})
+
+	// What the refused writes carried is nowhere: no block or blob holds a
+	// tag over the cap, and no card waits to write one.
+	var blocks, blobs, cards int
 	if err := f.pool.QueryRow(context.Background(), `SELECT
-		(SELECT count(*) FROM context_blocks WHERE EXISTS (SELECT 1 FROM unnest(tags) t WHERE octet_length(t) > $1)) +
-		(SELECT count(*) FROM context_blobs WHERE EXISTS (SELECT 1 FROM unnest(tags) t WHERE octet_length(t) > $1))`,
-		store.MaxTagBytes).Scan(&n); err != nil {
+		(SELECT count(*) FROM context_blocks WHERE EXISTS (SELECT 1 FROM unnest(tags) t WHERE octet_length(t) > $1)),
+		(SELECT count(*) FROM context_blobs WHERE EXISTS (SELECT 1 FROM unnest(tags) t WHERE octet_length(t) > $1)),
+		(SELECT count(*) FROM context_pending_writes p
+		  WHERE EXISTS (SELECT 1 FROM jsonb_array_elements_text(COALESCE(p.payload->'tags', '[]'::jsonb)) t WHERE octet_length(t) > $1)
+		     OR EXISTS (SELECT 1 FROM jsonb_array_elements(COALESCE(p.payload->'items', '[]'::jsonb)) i,
+		                              jsonb_array_elements_text(COALESCE(i->'tags', '[]'::jsonb)) t WHERE octet_length(t) > $1))`,
+		store.MaxTagBytes).Scan(&blocks, &blobs, &cards); err != nil {
 		t.Fatalf("count: %v", err)
 	}
-	if n != 0 {
-		t.Errorf("%d block(s) or blob(s) carry a tag over the cap", n)
+	if blocks+blobs+cards != 0 {
+		t.Errorf("a tag over the cap is stored or staged: %d block(s), %d blob(s), %d card(s)", blocks, blobs, cards)
 	}
 }
