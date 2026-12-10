@@ -163,10 +163,9 @@ func TestC6BEventTick(t *testing.T) {
 		cfg.Distill.Interval = 30 * time.Second
 		s := dfScheduler(pool, cfg, nil)
 
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
 		t0 := time.Now()
-		go s.runDistiller(ctx)
+		stop := startLoop(t, context.Background(), s.runDistiller)
+		defer stop()
 
 		if at := c6bAwaitRow(t, pool, t0, 5*time.Second); at.IsZero() {
 			t.Fatalf("no distill_run row within 5s of boot although material was waiting and distill.interval is %v "+
@@ -186,9 +185,8 @@ func TestC6BEventTick(t *testing.T) {
 		cfg.Distill.Interval = 30 * time.Second
 		s := dfScheduler(pool, cfg, nil)
 
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
-		go s.runDistiller(ctx)
+		stop := startLoop(t, context.Background(), s.runDistiller)
+		defer stop()
 		time.Sleep(750 * time.Millisecond)
 
 		l := c6bListen(t, pool)
@@ -232,9 +230,8 @@ func TestC6BEventTick(t *testing.T) {
 		cfg.Distill.Interval = 30 * time.Second
 		s := dfScheduler(pool, cfg, nil)
 
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
-		go s.runDistiller(ctx)
+		stop := startLoop(t, context.Background(), s.runDistiller)
+		defer stop()
 		time.Sleep(750 * time.Millisecond)
 
 		// The material arrives WITHOUT a notification the arm can see — exactly

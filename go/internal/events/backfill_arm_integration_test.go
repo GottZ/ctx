@@ -23,7 +23,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -35,31 +34,12 @@ import (
 	"github.com/GottZ/ctx/internal/testdb"
 )
 
-// startBackfillArm runs s.runEmbedBackfillLoop on a context of its own and
-// returns the function that stops it: cancel, then wait until the loop has
-// returned. The test's cleanup calls it as well (calling it twice is
-// harmless), so no loop outlives the test that started it. The loop reads
-// backfillArmPoll on every slice; a loop that was only cancelled could still
-// be reading it when a later test set it — a data race under -race (issue
-// #369: a loop of TestEmbedBackfillArm_Pacing_Integration against the write
-// in TestEmbedBackfillArm_IntervalHotReload_Integration).
+// startBackfillArm runs s.runEmbedBackfillLoop under startLoop: the returned
+// stop cancels the loop and waits until it has returned, and the test's
+// cleanup calls it as well.
 func startBackfillArm(t *testing.T, ctx context.Context, s *Scheduler) (stop func()) {
 	t.Helper()
-	armCtx, cancel := context.WithCancel(ctx)
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		s.runEmbedBackfillLoop(armCtx)
-	}()
-	var once sync.Once
-	stop = func() {
-		once.Do(func() {
-			cancel()
-			<-done
-		})
-	}
-	t.Cleanup(stop)
-	return stop
+	return startLoop(t, ctx, s.runEmbedBackfillLoop)
 }
 
 func TestEmbedBackfillArm_RunsWithoutDream_Integration(t *testing.T) {
