@@ -177,6 +177,7 @@ func TestGenerateKeywords_ObjectWithoutKeywordsStoresNoneOfItsStrings(t *testing
 		`{"error":"The model's maximum context length is 32768 tokens. Please reduce the length of the input."}`,
 		`{"error":{"message":"Your token team does not have permission to view this resource.","type":"invalid_request_error","code":"access_denied"}}`,
 		`{"type":"object","properties":{"concepts":{"type":"array","items":{"type":"string"}},"required":["concepts"]},"additionalProperties":false}`,
+		`{"type":"object","properties":{"keywords":{"type":"array","items":{"type":"string"}}},"required":["keywords"]}`,
 	} {
 		t.Run(fmt.Sprint(i), func(t *testing.T) {
 			r := newTestRouter()

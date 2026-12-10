@@ -290,8 +290,10 @@ const (
 // parseKeywords reads the keyword answer and names its shape (the format
 // tokens above). The prompt asks for {"keywords":[...]} (issue #604); any
 // object that wraps exactly one array of strings is read as that array, its
-// key never a keyword, and a bare array of strings is read as it is (the
-// answer of a backend without the JSON-mode marker, dream.json_mode=off).
+// key never a keyword, unless every string of the array is itself a key of
+// the answer (then it is a parse error); a bare array of strings is read as
+// it is (the answer of a backend without the JSON-mode marker,
+// dream.json_mode=off).
 //
 // Object-drift handling (prod 2026-08-25, Ornith 1.5): some models answer
 // with a JSON OBJECT of pairs ({"phrase":"description",...}). The VALUES are
@@ -326,6 +328,12 @@ func parseKeywords(raw string) ([]string, string, error) {
 			// response_format json_object forced on the array prompt before
 			// (issue #604): the array is the answer, its key is never a keyword.
 			if wrapped, ok := wrappedKeywordArray(obj); ok {
+				// A wrapped list of nothing but keys of the answer — the
+				// "required" of a JSON schema the model echoes instead of
+				// answering, the wrapper's own name — is no keyword list.
+				if onlyKeysOf(wrapped, answerKeys(obj)) {
+					return nil, "", errors.New("parse keywords: the array lists keys of the answer, not keywords")
+				}
 				return cleanKeywordList(wrapped), formatWrapped, nil
 			}
 			keys := make([]string, 0, len(obj))
@@ -402,8 +410,7 @@ func parseKeywords(raw string) ([]string, string, error) {
 // JSON null decodes into an empty string, and {"error":"…","type":null,
 // "code":null} is an error object, not three keywords.
 func objectKeywords(raw string, obj map[string]any) ([]string, string, error) {
-	keys := map[string]bool{}
-	collectKeys(obj, keys)
+	keys := answerKeys(obj)
 	items := arrayStrings(raw)
 	onlyKeys := map[int]bool{}
 	for _, it := range items {
@@ -436,6 +443,24 @@ func objectKeywords(raw string, obj map[string]any) ([]string, string, error) {
 		}
 	}
 	return nil, "", errors.New("parse keywords: an object without keywords")
+}
+
+// answerKeys is every object key of the decoded answer obj, at any depth.
+func answerKeys(obj map[string]any) map[string]bool {
+	keys := map[string]bool{}
+	collectKeys(obj, keys)
+	return keys
+}
+
+// onlyKeysOf reports whether strs holds at least one string and every one of
+// them is in keys (compared exactly, as the answer spells them).
+func onlyKeysOf(strs []string, keys map[string]bool) bool {
+	for _, s := range strs {
+		if !keys[s] {
+			return false
+		}
+	}
+	return len(strs) > 0
 }
 
 // collectKeys adds every object key of the decoded JSON value v, at any depth,

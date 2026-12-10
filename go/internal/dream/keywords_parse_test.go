@@ -171,6 +171,11 @@ func TestParseKeywords_ObjectWithoutKeywordsIsAParseError(t *testing.T) {
 		`{"error":"Access denied","type":null,"code":null}`,
 		`{"error":"Access denied","type":"","code":""}`,
 		`{"key":"value","a":"","b":" "}`,
+		// A wrapped list of nothing but keys of the answer: the top-level
+		// "required" of an echoed schema, the wrapper's own name.
+		`{"type":"object","properties":{"keywords":{"type":"array","items":{"type":"string"}}},"required":["keywords"]}`,
+		`{"required":["concepts"],"properties":{"concepts":{}}}`,
+		`{"keywords":["keywords"]}`,
 	} {
 		kws, format, err := parseKeywords(raw)
 		if err == nil || kws != nil || format != "" {
@@ -188,6 +193,7 @@ func TestParseKeywords_ObjectArraysAndRepeatedPairs(t *testing.T) {
 		`{"related":["b1","b2"],"concepts":["a1","a2"]}`:                                                "b1|b2|a1|a2",
 		`{"result":{"concepts":["a1","a2","a3"]}}`:                                                      "a1|a2|a3",
 		`{"title":"T","concepts":["a1","a2"],"related":["b1"]}`:                                         "a1|a2|b1",
+		`{"keywords":["keywords","search index","Traefik"],"Traefik":{}}`:                               "keywords|search index|Traefik",
 		`{"topics":{"Traefik":["Traefik","TLS","ACME","Reverse Proxy"]}}`:                               "Traefik|TLS|ACME|Reverse Proxy",
 		`{"Verhältnis-Gates":"VG","covermode":"CA","Verhältnis-Gates":"CPU-Gate","covermode":"atomic"}`: "VG|CA|CPU-Gate|atomic",
 		// Repeated keys give their values up to MaxObjectDriftKeywords, as
