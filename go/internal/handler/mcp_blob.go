@@ -363,7 +363,7 @@ func blobPayloadOf(input blobStoreInput) ([]byte, *writeReject) {
 	if hasFile && hasText {
 		return nil, classMissingFields.reject("Provide exactly one of 'file' (base64) or 'text' — not both")
 	}
-	if rej := blobFieldGates(hasFile || hasText, input.Filename, input.Category, input.Title, input.MimeType); rej != nil {
+	if rej := blobFieldGates(hasFile || hasText, input.Filename, input.Category, input.Title, input.MimeType, input.Tags); rej != nil {
 		return nil, rej
 	}
 	if hasText {

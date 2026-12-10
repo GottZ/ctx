@@ -229,6 +229,9 @@ func InsertIssueBlock(ctx context.Context, tx pgx.Tx, f IssueFields, writableSco
 	if len(f.Content) > maxIssueBodyBytes {
 		return nil, ErrIssueBody
 	}
+	if TagOverCap(f.Tags) {
+		return nil, ErrTagOverCap
+	}
 	// The request's key, the first lock of the caller's transaction (issue
 	// #555, holdRequestKey; issueTx and the forge's apply open it for this).
 	if err := holdRequestKey(ctx, tx); err != nil {
@@ -481,6 +484,9 @@ func UpdateIssueBlock(ctx context.Context, tx pgx.Tx, id string, u IssueUpdate, 
 	}
 	if u.Content != nil && len(*u.Content) > maxIssueBodyBytes {
 		return nil, ErrIssueBody
+	}
+	if TagOverCap(u.Tags) {
+		return nil, ErrTagOverCap
 	}
 
 	set2 := setClauseBuilder{}

@@ -115,8 +115,10 @@ type confirmOutcome struct {
 // confirmIdentityTakenPrefix opens the confirmExecRejected wording of a staged
 // update the write refused, on both confirm surfaces: the reason follows
 // verbatim from updateFailureReject — an identity collision (#227), a
-// derivative (I7/S3) or a re-type of a comment or an issue (#280). Each is decided by the statement on the row as it is then, so
-// the token is consumed.
+// derivative (I7/S3) or a re-type of a comment or an issue (#280), each decided
+// by the statement on the row as it is then, or a tag over the cap the card
+// predates (#569), refused by the store before it. All come after the consume,
+// so the token is consumed.
 const confirmIdentityTakenPrefix = "confirmed update not executed, the stage token is consumed: "
 
 // confirmSupersedesPrefix opens the confirmExecRejected wording of a staged
@@ -124,7 +126,8 @@ const confirmIdentityTakenPrefix = "confirmed update not executed, the stage tok
 // target changed between stage and confirm. The reason follows verbatim from
 // supersedesReject (or retypeBoundReject: an explicit type on the conflict row
 // of a comment or an issue, #280; or the S3 provenance refusal: the identity
-// belongs to a derivative, which the stage gates do not probe). Like #227, the gate
+// belongs to a derivative, which the stage gates do not probe; or the size cap
+// of a card staged before the tag cap, #569). Like #227, the gate
 // runs on the statement after the consume — a probe before it would keep the
 // token for most changes but not for one that lands in between.
 const confirmSupersedesPrefix = "confirmed store not executed, the stage token is consumed: "
@@ -134,7 +137,8 @@ const confirmSupersedesPrefix = "confirmed store not executed, the stage token i
 const confirmArchivePrefix = "confirmed archive not executed, the stage token is consumed: "
 
 // confirmBlobStorePrefix opens the confirmExecRejected wording of a staged
-// blob_store whose execute hit an integrity constraint (blobConstraintError).
+// blob_store whose execute hit an integrity constraint (blobConstraintError),
+// or the tag cap the card predates (issue #569).
 const confirmBlobStorePrefix = "confirmed blob_store not executed, the stage token is consumed: "
 
 // confirmScopeReject is the D1-M1 re-check: the staged scope against the
@@ -392,6 +396,11 @@ func executeConfirmedStore(ctx context.Context, pool *pgxpool.Pool, blocktypes *
 		// payload, not a server fault (issue #275).
 		return confirmOutcome{Kind: confirmExecRejected, Op: cw.Op, Reject: rej.prefixed(confirmSupersedesPrefix)}
 	}
+	if rej := tagCapReject(err); rej != nil {
+		// A card staged before the tag cap (issue #569): the size cap the
+		// stage gates answer since, not the index's 500.
+		return confirmOutcome{Kind: confirmExecRejected, Op: cw.Op, Reject: rej.prefixed(confirmSupersedesPrefix)}
+	}
 	if err != nil {
 		noteToolWrite(ctx, err)
 		logRequestError(ctx, "confirm: confirmed write execute failed", "error", err, "write_outcome", writeOutcome(err), "pending_id", pendingID)
@@ -459,6 +468,10 @@ func executeConfirmedBlobOp(ctx context.Context, pool *pgxpool.Pool, ar *auth.Au
 	blob, err := store.UpsertBlob(ctx, pool, cw.Category, cw.Title, cw.Filename, cw.MimeType, cw.Scope, cw.Data, cw.Tags, cw.Metadata, cw.ContextBlockID)
 	if rej := requestKeyGoneReject(err); rej != nil {
 		// The key was deleted after the consume (issue #555): nothing written.
+		return confirmOutcome{Kind: confirmExecRejected, Op: cw.Op, Reject: rej.prefixed(confirmBlobStorePrefix)}
+	}
+	if rej := tagCapReject(err); rej != nil {
+		// A card staged before the tag cap (issue #569): nothing written.
 		return confirmOutcome{Kind: confirmExecRejected, Op: cw.Op, Reject: rej.prefixed(confirmBlobStorePrefix)}
 	}
 	var pgErr *pgconn.PgError

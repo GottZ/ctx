@@ -239,6 +239,8 @@ func mcpIssueError(ctx context.Context, tool string, err error) *mcp.CallToolRes
 		return errResult("comment requires an issue_id")
 	case errors.Is(err, store.ErrIssueBody):
 		return errResult("body exceeds 50 KB cap")
+	case errors.Is(err, store.ErrTagOverCap):
+		return errResult(tagOverCapMsg)
 	case errors.Is(err, store.ErrReservedMetadata):
 		// I7/S3b, with the machine code the block write tools carry for the
 		// same class (structuredContent.code).

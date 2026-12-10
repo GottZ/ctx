@@ -101,7 +101,7 @@ func writeBlobReject(w http.ResponseWriter, rej *blobReject) {
 // The message names `file` on every surface deliberately: it is the blob
 // payload's name in the vocabulary both transports share, and a per-surface
 // wording would be the first crack in a single verdict.
-func blobFieldGates(hasPayload bool, filename, category, title, mimeType string) *writeReject {
+func blobFieldGates(hasPayload bool, filename, category, title, mimeType string, tags []string) *writeReject {
 	if !hasPayload || filename == "" || category == "" || title == "" || mimeType == "" {
 		return classMissingFields.reject("Missing required fields: file, filename, category, title, mime_type")
 	}
@@ -110,6 +110,9 @@ func blobFieldGates(hasPayload bool, filename, category, title, mimeType string)
 	}
 	if len(title) > 500 {
 		return classSizeCap.reject("Title exceeds 500 characters")
+	}
+	if store.TagOverCap(tags) {
+		return classSizeCap.reject(tagOverCapMsg)
 	}
 	return nil
 }
@@ -374,6 +377,9 @@ func executeBlobWrite(ctx context.Context, pool *pgxpool.Pool, cfg ConfigStore, 
 	blob, err := store.UpsertBlob(ctx, pool, in.Category, in.Title, in.Filename, in.MimeType, writeScope, in.Data, in.Tags, metadata, in.ContextBlockID)
 	if rej := requestKeyGoneReject(err); rej != nil {
 		return nil, blobRejection(rej) // the key was deleted while the request ran (issue #555)
+	}
+	if rej := tagCapReject(err); rej != nil {
+		return nil, blobRejection(rej) // the store's own tag cap (issue #569); blobFieldGates checks it first
 	}
 	if err != nil {
 		var pgErr *pgconn.PgError

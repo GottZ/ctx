@@ -369,7 +369,7 @@ func upsertStoreBlockWithParent(ctx context.Context, pool *pgxpool.Pool, set *bl
 // blockSizeLimit checks the shared write-path size caps. Empty = within
 // limits; otherwise the 413 message. Update path checks the same caps on its
 // optional fields.
-func blockSizeLimit(category, title, content string) string {
+func blockSizeLimit(category, title, content string, tags []string) string {
 	switch {
 	case len(category) > 100:
 		return "Category exceeds 100 characters"
@@ -377,8 +377,26 @@ func blockSizeLimit(category, title, content string) string {
 		return "Title exceeds 500 characters"
 	case len(content) > store.MaxBlockContentBytes:
 		return "Content exceeds 50KB"
+	case store.TagOverCap(tags):
+		return tagOverCapMsg
 	}
 	return ""
+}
+
+// tagOverCapMsg refuses a tag over store.MaxTagBytes on the block and blob
+// write paths (issue #569: such a tag failed the statement at the GIN index's
+// entry limit and answered 500).
+var tagOverCapMsg = fmt.Sprintf("Tag exceeds %d bytes", store.MaxTagBytes)
+
+// tagCapReject maps store.ErrTagOverCap — the store's own refusal of a tag
+// over the cap, met by a write no gate checked (a confirm card staged before
+// the cap) — onto the answer of the gates: 413 size_cap, tagOverCapMsg. nil =
+// err is not that refusal.
+func tagCapReject(err error) *writeReject {
+	if !errors.Is(err, store.ErrTagOverCap) {
+		return nil
+	}
+	return classSizeCap.reject(tagOverCapMsg)
 }
 
 // applyWriteDetector is the request-scoped wrapper around the ONE detector
@@ -540,7 +558,8 @@ func (h *StoreHandler) classifySet(ctx context.Context) *blocktype.Set {
 // becomes 403 provenance_protected, an explicit type on the conflict row of a
 // comment or an issue 409 constraint (retypeBoundReject,
 // issue #280), a refused supersedes declaration its own
-// class (supersedesReject, issue #197), every other fault stays the opaque 500
+// class (supersedesReject, issue #197), a tag over the cap the store refused
+// 413 size_cap (tagCapReject, issue #569), every other fault stays the opaque 500
 // and is logged. Split out of HandleStore so the refusal and the fault do not share
 // a branch at the call site — and so the MCP arm can answer the identical class
 // through provenanceRejectOr.
@@ -553,6 +572,9 @@ func upsertFailureReject(ctx context.Context, err error, reqID string) *writeRej
 		return rej
 	}
 	if rej := supersedesReject(err); rej != nil {
+		return rej
+	}
+	if rej := tagCapReject(err); rej != nil {
 		return rej
 	}
 	logRequestError(ctx, "store: upsert error", "error", err, "request_id", reqID, "write_outcome", writeOutcome(err))

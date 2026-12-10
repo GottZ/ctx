@@ -51,7 +51,13 @@ var ErrChunkNotWritable = errors.New("store: chunk source not found")
 // a re-ingest of the same title and content — new tags or metadata only — and
 // a fresh insert leave the vector alone. The block row the statement wrote
 // comes before the memo row, the order every content writer takes them in.
+//
+// A tag over MaxTagBytes refuses the chunk before its statement
+// (ErrTagOverCap), as on every store write of tags.
 func InsertChunk(ctx context.Context, pool *pgxpool.Pool, sourceID string, chunkIndex int, category, title, content string, tags []string, metadata map[string]any, scope string) (*Block, error) {
+	if TagOverCap(tags) {
+		return nil, ErrTagOverCap
+	}
 	if tags == nil {
 		tags = []string{}
 	}

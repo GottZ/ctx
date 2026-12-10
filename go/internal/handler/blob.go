@@ -68,7 +68,7 @@ func (h *BlobHandler) HandleBlobStore(w http.ResponseWriter, r *http.Request) {
 	// the same intent — the split this surface already paid for once, when its
 	// own narrower scope formula refused blob writes a key could make as block
 	// writes (Gap-C0-c).
-	if rej := blobFieldGates(req.File != "", req.Filename, req.Category, req.Title, req.MimeType); rej != nil {
+	if rej := blobFieldGates(req.File != "", req.Filename, req.Category, req.Title, req.MimeType, req.Tags); rej != nil {
 		writeJSONReject(w, rej)
 		return
 	}

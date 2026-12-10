@@ -115,6 +115,11 @@ type IngestResponse struct {
 	Results  []IngestResult `json:"results"`
 }
 
+// ingestTagOverCapMsg is the ingest's wording of the tag cap (issue #569): the
+// request check names the chunk in front of it, a chunk the store refuses
+// carries it as its error.
+var ingestTagOverCapMsg = fmt.Sprintf("tag exceeds %d bytes", store.MaxTagBytes)
+
 // validateIngestRequest validates the ingest request and returns a list of errors.
 // Returns nil/empty slice if valid.
 func validateIngestRequest(req *IngestRequest) []string {
@@ -149,6 +154,10 @@ func validateIngestRequest(req *IngestRequest) []string {
 			errs = append(errs, fmt.Sprintf("%s: content is required", prefix))
 		} else if len(c.Content) > maxContentSize {
 			errs = append(errs, fmt.Sprintf("%s: content exceeds 50KB", prefix))
+		}
+
+		if store.TagOverCap(c.Tags) {
+			errs = append(errs, prefix+": "+ingestTagOverCapMsg)
 		}
 	}
 
@@ -376,6 +385,11 @@ func (h *IngestHandler) processChunk(ctx context.Context, reqID string, chunk In
 			// chunk are ONE answer (no oracle, §9e); nothing was written.
 			return IngestResult{Index: index, Status: "failed", Error: "source not found"}
 		}
+		if errors.Is(err, store.ErrTagOverCap) {
+			// The store's own tag cap (issue #569), which the request check
+			// meets first: the caller's input, no ERROR line.
+			return IngestResult{Index: index, Status: "failed", Error: ingestTagOverCapMsg}
+		}
 		if rej := identityTakenReject(err); rej != nil {
 			// Another active block holds the chunk's identity (issue #275):
 			// the caller's input, no ERROR line.
@@ -406,6 +420,9 @@ func (h *IngestHandler) processChunk(ctx context.Context, reqID string, chunk In
 			}
 			if rej := requestKeyGoneReject(err); rej != nil {
 				return IngestResult{Index: index, Status: "failed", Error: rej.Msg} // issue #555
+			}
+			if errors.Is(err, store.ErrTagOverCap) {
+				return IngestResult{Index: index, Status: "failed", Error: ingestTagOverCapMsg} // issue #569, as in chunk mode
 			}
 			logRequestError(ctx, "ingest: upsert block error",
 				"error", err, "index", index, "request_id", reqID, "write_outcome", writeOutcome(err))
