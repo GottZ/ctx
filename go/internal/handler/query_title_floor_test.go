@@ -456,3 +456,78 @@ func TestFoldTitleKeepsAnEnclosingLetter(t *testing.T) {
 		}
 	}
 }
+
+// Issue #528 (comment of 2026-11-26): another title contains the question only
+// on a token boundary — no letter or digit right before or behind the match. A
+// family numbered without padding ("… part 127" beside "… part 1270"), a
+// version ("ctx v5.7" beside "ctx v5.70.1") and a date written without
+// separators name their block; a title that extends the question by more words
+// ("Deploy" beside "Deploy runbook") still leaves the order as it is.
+func TestFloorTitleMatchContainmentOnATokenBoundary(t *testing.T) {
+	for _, c := range []struct {
+		name, q string
+		titles  []string
+	}{
+		{"numbered family without padding", "Dokumentation archive part 127", []string{
+			"Dokumentation archive part 1270", "Dokumentation archive part 1271", "Dokumentation archive part 1279",
+			"a", "b", "c", "Dokumentation archive part 127",
+		}},
+		{"behind a leading phrase", "zeig mir Dokumentation archive part 127", []string{
+			"Dokumentation archive part 1270", "a", "Dokumentation archive part 127",
+		}},
+		{"version", "ctx v5.7", []string{"ctx v5.70.1", "ctx v5.71", "a", "ctx v5.7"}},
+		{"date without separators", "Orbit report 202608", []string{"Orbit report 20260813", "a", "Orbit report 202608"}},
+		{"a longer word before the match", "port 1270", []string{"Export 1270", "a", "port 1270"}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			out := floorTitleMatch(titleFloorList(c.titles...), c.q, nil)
+			if want := c.titles[len(c.titles)-1]; out[0].Title != want {
+				t.Errorf("%q: first %q, want %q", c.q, out[0].Title, want)
+			}
+		})
+	}
+	for _, c := range []struct {
+		name, q string
+		titles  []string
+	}{
+		{"more words behind", "Deploy", []string{"Deploy runbook", "a", "Deploy"}},
+		{"more words before", "runbook", []string{"Deploy runbook", "a", "Runbook"}},
+		{"punctuation behind", "ctx v5.7", []string{"ctx v5.7.1", "a", "ctx v5.7"}},
+		{"a second occurrence on a boundary", "part 127", []string{"part 1270 and part 127 notes", "a", "part 127"}},
+		{"behind a leading phrase", "show me Deploy", []string{"Deploy runbook", "a", "Deploy"}},
+	} {
+		t.Run("contained: "+c.name, func(t *testing.T) {
+			in := titleFloorList(c.titles...)
+			if out := floorTitleMatch(in, c.q, nil); titleFloorIDs(out) != titleFloorIDs(in) {
+				t.Errorf("%q: order %s, want it unchanged", c.q, titleFloorIDs(out))
+			}
+		})
+	}
+}
+
+// Issue #528 (bot review of #561): behind a leading phrase the rest as typed
+// comes first and its form without the enclosing pair of marks second, as on
+// the path without a phrase — show me "Notes v1?" names the title that carries
+// the marks itself, not its twin without them.
+func TestFloorTitleMatchPhraseTwinThatCarriesTheMarks(t *testing.T) {
+	for _, c := range []struct {
+		name, q, want string
+		titles        []string
+	}{
+		{"marked twin ranked lower", "show me \"Notes v1?\"", "\"Notes v1?\"", []string{"a", "Notes v1?", "b", "\"Notes v1?\""}},
+		{"marked twin ranked higher", "show me \"Notes v1?\"", "\"Notes v1?\"", []string{"a", "\"Notes v1?\"", "b", "Notes v1?"}},
+		{"bare question names the bare twin", "show me Notes v1?", "Notes v1?", []string{"a", "\"Notes v1?\"", "b", "Notes v1?"}},
+		{"typographic pair names the bare twin, as without a phrase", "Was steht in „Notes v1?“", "Notes v1?", []string{"a", "\"Notes v1?\"", "b", "Notes v1?"}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			if out := floorTitleMatch(titleFloorList(c.titles...), c.q, nil); out[0].Title != c.want {
+				t.Errorf("%q: first %q, want %q", c.q, out[0].Title, c.want)
+			}
+			// The path without a phrase decides the same twin.
+			noPhrase := strings.TrimPrefix(strings.TrimPrefix(c.q, "show me "), "Was steht in ")
+			if out := floorTitleMatch(titleFloorList(c.titles...), noPhrase, nil); out[0].Title != c.want {
+				t.Errorf("%q without the phrase: first %q, want %q", noPhrase, out[0].Title, c.want)
+			}
+		})
+	}
+}
