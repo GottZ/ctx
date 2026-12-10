@@ -61,6 +61,78 @@ func TestParseRecurrenceResponse_UnopenedTrailingFence(t *testing.T) {
 	}
 }
 
+// TestParseRecurrenceResponse_TrailingCommentary pins the answer shape
+// Qwen4-35B-A3B produced on 13 of 96 recurrence prompts (2026-12-08, plain
+// chat, no JSON mode): the verdict object, fenced or bare, followed by a
+// paragraph of reasoning. Both used to fail with "invalid character after
+// top-level value".
+func TestParseRecurrenceResponse_TrailingCommentary(t *testing.T) {
+	cases := map[string]string{
+		"fenced, then reasoning": "```json\n{\"verdict\":\"recurrent\",\"pattern\":\"sequence\",\"confidence\":0.92}\n```\n\n**Reasoning:** Although both blocks describe the same wave, block B continues it.",
+		"bare, then reasoning":   "{\"verdict\":\"recurrent\",\"pattern\":\"sequence\",\"confidence\":0.92}\n\nBoth blocks share the same subject {and even braces} in the commentary.",
+		"brackets and code":      "```json\n{\"verdict\":\"recurrent\",\"pattern\":\"sequence\",\"confidence\":0.92}\n```\n\n**Reasoning:** both follow \"Fleet — A[XX] W{N}\" on branch `fleet-a21`.",
+	}
+	for name, raw := range cases {
+		t.Run(name, func(t *testing.T) {
+			v, err := parseRecurrenceResponse(raw)
+			if err != nil {
+				t.Fatalf("parse: %v", err)
+			}
+			if v.Verdict != "recurrent" || v.Pattern != "sequence" || v.Confidence != 0.92 {
+				t.Errorf("unexpected: %+v", v)
+			}
+		})
+	}
+}
+
+// TestParseRecurrenceResponse_TrailingCommentaryIsTheOnlyTolerance keeps the
+// neighbours of that shape parse errors. Each of them is an answer where
+// "take the first object" would be a guess: the model corrected itself, gave
+// nothing and then talked, never finished the object, or put prose first.
+func TestParseRecurrenceResponse_TrailingCommentaryIsTheOnlyTolerance(t *testing.T) {
+	const a = `{"verdict":"unrelated","pattern":"","confidence":0.9}`
+	const b = `{"verdict":"recurrent","pattern":"sequence","confidence":0.9}`
+	for name, raw := range map[string]string{
+		"second object after the first":        a + "\n" + b,
+		"second fenced object after the first": "```json\n" + a + "\n```\n```json\n" + b + "\n```",
+		"empty object, then prose":             "{}\n\nI could not decide.",
+		"truncated object":                     "{\"verdict\":\"recurrent\",\"pattern\":\"seq",
+		"truncated fenced object":              "```json\n{\"verdict\":\"recurrent\",\"pattern\":\"seq",
+		"prose first":                          "The blocks are related. " + b,
+		// PR #603 review, first gap, in the recurrence form recorded on the
+		// same replay: the model reconsiders in prose and gives a second
+		// verdict, inline or fenced. Only the first byte after the first
+		// object used to be checked.
+		"reconsidered inline after prose":         a + "\n\nWait — let me reconsider. Both are daily reports of the same activity.\n\n" + b,
+		"reconsidered in a second fence":          "```json\n" + a + "\n```\n\nWait — let me redo this properly.\n\n```json\n" + b + "\n```",
+		"reconsidered, second verdict cut off":    a + "\n\nLet me re-evaluate.\n\n{\"verdict\":\"recurrent\",\"pat",
+		"object, then the rest of a larger value": a + ",\n" + b + "\n]",
+		// PR #603 review, second round: the recurrence form of the empty
+		// verdict. An object without a verdict reads as "no link" for the
+		// pair, so taking it out of an answer that goes on would be the same
+		// guess as `{}` plus text.
+		"no verdict field, then prose":     `{"pattern":"sequence","confidence":0.9}` + "\n\nBlock B continues block A.",
+		"empty verdict, then a correction": `{"verdict":"","pattern":"","confidence":0}` + "\n\nOn reflection, block B continues block A.",
+		"fenced verdict-less object":       "```json\n{\"reasoning\": \"same series\"}\n```\n\nBoth are daily reports.",
+	} {
+		t.Run(name, func(t *testing.T) {
+			if v, err := parseRecurrenceResponse(raw); err == nil {
+				t.Errorf("expected parse error, got %+v", v)
+			}
+		})
+	}
+}
+
+// TestParseRecurrenceResponse_NoneWithCommentaryIsAVerdict keeps the other side
+// of the empty-verdict rule: "none" is an answer the prompt offers, not an
+// empty value, so a "none" verdict followed by its reasoning still parses.
+func TestParseRecurrenceResponse_NoneWithCommentaryIsAVerdict(t *testing.T) {
+	v, err := parseRecurrenceResponse("{\"verdict\":\"none\",\"pattern\":\"none\",\"confidence\":0.9}\n\nThe blocks cover different systems.")
+	if err != nil || v.Verdict != "none" || v.Confidence != 0.9 {
+		t.Errorf("got %+v, %v; want verdict none, confidence 0.9", v, err)
+	}
+}
+
 func TestParseRecurrenceResponse_Whitespace(t *testing.T) {
 	raw := "   \n  {\"verdict\":\"recurrent\",\"pattern\":\"sequence\",\"confidence\":0.82}  \n"
 	v, err := parseRecurrenceResponse(raw)
