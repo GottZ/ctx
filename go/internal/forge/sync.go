@@ -234,6 +234,10 @@ func (m *SyncManager) SetPush(fn PushFunc) { m.push = fn }
 // SetToken seals a PAT for the project and records its ref name (never the PAT,
 // §5.4). The seal + the token_secret ref update commit in ONE transaction. The
 // secret lives in the PROJECT scope so its AAD binds it to that scope.
+//
+// The token is for the forge target of project, the row the caller read: when
+// a PATCH changed the target since (store.UpdateProject drops a token then),
+// nothing is written and the answer is store.ErrForgeTargetChanged.
 func (m *SyncManager) SetToken(ctx context.Context, project store.ProjectRow, plaintext string) error {
 	if plaintext == "" {
 		return fmt.Errorf("token is required")
@@ -250,6 +254,9 @@ func (m *SyncManager) SetToken(ctx context.Context, project store.ProjectRow, pl
 	return pgxdb.Write(ctx, m.pool, pgxdb.Stages{}, func(tx pgx.Tx) error {
 		if _, err := store.PutSecret(ctx, tx, name, project.Scope, nonce, ct, 1, nzp(project.CreatedBy)); err != nil {
 			return fmt.Errorf("persist token: %w", err)
+		}
+		if err := store.LockForgeTarget(ctx, tx, project.ID, project.Forge); err != nil {
+			return err
 		}
 		return store.SetProjectToken(ctx, tx, project.ID, name)
 	})
@@ -394,7 +401,7 @@ func (m *SyncManager) runSync(base context.Context, project store.ProjectRow, dr
 			failed(err)
 			return
 		}
-		m.finish(project.ID, runID, "token resolve failed", true, false)
+		m.finish(project.ID, runID, resolveFailure(err), true, false)
 		return
 	}
 	repo, err := repoRefFromForge(project.Forge)
@@ -1031,19 +1038,36 @@ func (m *SyncManager) finish(projectID, runID, errMsg string, aborted, backoffSe
 	_ = store.FinishSyncRun(context.Background(), m.pool, runID, dbStatus, errMsg, stats)
 }
 
+// errRunTargetChanged is the run's last_error when the project's forge
+// config names another target than the row the run started from: the token
+// the row holds now is for that target, and the run does not send it there.
+const errRunTargetChanged = "forge: the project's forge config changed after the sync started; its token is not sent to the forge the run read — start the sync again"
+
+// resolveFailure is the run's last_error for a token that did not resolve.
+func resolveFailure(err error) string {
+	if errors.Is(err, store.ErrForgeTargetChanged) {
+		return errRunTargetChanged
+	}
+	return "token resolve failed"
+}
+
 // resolveToken opens the sealed PAT if the project carries a token ref; "" (no
 // ref) = unauth pull. The plaintext is returned in-memory only, never logged.
+// The ref and the secret are read with the row's forge config as it is now
+// (store.ProjectToken): a token whose project names another target than the
+// run read is store.ErrForgeTargetChanged, and the run does not send it.
 func (m *SyncManager) resolveToken(ctx context.Context, project store.ProjectRow) (string, error) {
-	if project.TokenSecret == nil || *project.TokenSecret == "" {
-		return "", nil
+	sealed, err := store.ProjectToken(ctx, m.pool, project.ID, project.Forge)
+	if err != nil || sealed == nil {
+		return "", err
 	}
 	box, err := m.openBox()
 	if err != nil {
 		return "", err
 	}
-	pt, err := store.ResolveSecret(ctx, m.pool, box, *project.TokenSecret, project.Scope)
+	pt, _, err := box.Open(sealed.Name, sealed.Scope, sealed.Nonce, sealed.Ciphertext)
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("secrets: unseal failed — authentication error (wrong master key, tampered row, or name/scope mismatch)")
 	}
 	return string(pt), nil
 }
