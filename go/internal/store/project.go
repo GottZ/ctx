@@ -324,7 +324,7 @@ func UpdateProject(ctx context.Context, pool *pgxpool.Pool, id string, displayNa
 // first token not yet committed has none, and a second token set queued
 // behind it met this write in a deadlock.
 func dropsForgeToken(ctx context.Context, tx pgx.Tx, id string, forge json.RawMessage) (bool, error) {
-	name := "forge.token." + id
+	name := ForgeTokenSecretName(id)
 	if err := holdRequestKey(ctx, tx); err != nil {
 		return false, err
 	}
@@ -399,7 +399,7 @@ func DeleteProject(ctx context.Context, pool *pgxpool.Pool, id string) (bool, er
 			// the drain readable next to the row it belongs to).
 			if _, err := tx.Exec(ctx,
 				`DELETE FROM context_secrets WHERE scope = $1 AND name = ANY($2::text[])`,
-				scope, []string{WebhookSecretName(id), "forge.token." + id}); err != nil {
+				scope, []string{WebhookSecretName(id), ForgeTokenSecretName(id)}); err != nil {
 				return fmt.Errorf("store: delete project secrets: %w", err)
 			}
 

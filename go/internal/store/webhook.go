@@ -23,17 +23,14 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-// webhookSecretPrefix names the per-project sealed HMAC secret in the PROJECT
-// scope (§5.4 naming convention 'webhook.github.<project_id>'). Kept in lockstep
-// with forge.tokenSecretPrefix ('forge.token.<id>') — both are project-scoped,
-// project-id-keyed credentials drained on project-delete + tenant-prune.
-const webhookSecretPrefix = "webhook.github." //nolint:gosec // G101 false positive: a secret NAME prefix, not a credential value (mirrors forge.tokenSecretPrefix)
-
 // WebhookSecretName returns the server-fixed context_secrets name for a project's
-// webhook HMAC secret. NOT caller-choosable (webhook_secret_ref is server-managed,
-// §3.1/§4.2) — a free name would turn the public endpoint into an HMAC-verification
-// oracle over foreign secrets (§5.3).
-func WebhookSecretName(projectID string) string { return webhookSecretPrefix + projectID }
+// webhook HMAC secret (§5.4 naming convention 'webhook.github.<project_id>',
+// WebhookSecretPrefix — the twin of ForgeTokenSecretName: both are project-scoped,
+// project-id-keyed credentials drained on project-delete + tenant-prune). NOT
+// caller-choosable (webhook_secret_ref is server-managed, §3.1/§4.2) — a free name
+// would turn the public endpoint into an HMAC-verification oracle over foreign
+// secrets (§5.3).
+func WebhookSecretName(projectID string) string { return WebhookSecretPrefix + projectID }
 
 // WebhookEventRef is the id+project pair the inbox drain picks (payload not
 // needed to fire a sync trigger — the translator refetches the forge IST-state).

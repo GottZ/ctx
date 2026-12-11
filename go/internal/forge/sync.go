@@ -29,9 +29,6 @@ const (
 	// (§4.5.3): 1m, 2m, 4m … capped at 1h. A GitHub Retry-After overrides it.
 	backoffBase = time.Minute
 	backoffCap  = time.Hour
-	// tokenSecretPrefix names the per-project sealed PAT secret in the PROJECT
-	// scope (mirrors the webhook.github.<id> convention, §5.4). reveal-never.
-	tokenSecretPrefix = "forge.token."
 	// defaultMaxConcurrent bounds the daemon-wide count of in-flight syncs
 	// (project.sync.max_concurrent, §4.4). NewSyncManager seeds this; SetMaxConcurrent
 	// overrides it from config at boot.
@@ -249,7 +246,7 @@ func (m *SyncManager) SetToken(ctx context.Context, project store.ProjectRow, pl
 	if err != nil {
 		return fmt.Errorf("secrets unavailable: %w", err)
 	}
-	name := tokenSecretPrefix + project.ID
+	name := store.ForgeTokenSecretName(project.ID) // per-project, in the PROJECT scope (§5.4); reveal-never
 	nonce, ct, err := box.Seal(name, project.Scope, []byte(plaintext))
 	if err != nil {
 		return fmt.Errorf("seal token: %w", err)

@@ -49,7 +49,10 @@ import (
 // operator secret by name and receive the operator's provider key on the next
 // chain call (GHSA §1); the opt-in alone still let it pick that base_url (§B).
 // The host check runs at every reload, so an operator re-hosting or deleting
-// its row leaves a tenant row that leaned on it keyless.
+// its row leaves a tenant row that leaned on it keyless. A server-managed name
+// (a project's forge token or webhook key, an OAuth client secret) resolves
+// for no row (store.ResolveRefSecret): a row that names one, written before
+// backend-create refused it, stays keyless.
 func BackendSecretResolver(pool *pgxpool.Pool) backends.SecretResolver {
 	return func(ctx context.Context, name, scope, host string) (string, error) {
 		if strings.TrimSpace(os.Getenv(sealbox.EnvKey)) == "" {
@@ -65,7 +68,7 @@ func BackendSecretResolver(pool *pgxpool.Pool) backends.SecretResolver {
 		}
 		var last error
 		for i, s := range scopes {
-			plaintext, rerr := store.ResolveSecret(ctx, pool, box, name, s)
+			plaintext, rerr := store.ResolveRefSecret(ctx, pool, box, name, s)
 			if rerr == nil {
 				if i > 0 {
 					slog.Info("backends: tenant row fell back to shared _global secret",
@@ -253,14 +256,14 @@ func tenantSecretResolver(ctx context.Context, pool *pgxpool.Pool, tenant string
 			Msg: fmt.Sprintf("master key unusable (%v) — secret_ref overrides will be ignored", err)}
 	}
 	return func(name string) (string, error) {
-		plaintext, err := store.ResolveSecret(ctx, pool, box, name, tenant)
+		plaintext, err := store.ResolveRefSecret(ctx, pool, box, name, tenant)
 		if err == nil {
 			return string(plaintext), nil
 		}
 		if !allowSharedFallback {
 			return "", err // strict isolation: no silent inheritance of operator credentials
 		}
-		shared, gerr := store.ResolveSecret(ctx, pool, box, name, store.GlobalScope)
+		shared, gerr := store.ResolveRefSecret(ctx, pool, box, name, store.GlobalScope)
 		if gerr != nil {
 			return "", gerr // name-free by the store.ResolveSecret contract
 		}
@@ -294,7 +297,7 @@ func poolResolver(ctx context.Context, pool *pgxpool.Pool) (config.SecretResolve
 			Msg: fmt.Sprintf("master key unusable (%v) — secret_ref overrides will be ignored", err)}
 	}
 	return func(name string) (string, error) {
-		plaintext, err := store.ResolveSecret(ctx, pool, box, name, store.GlobalScope)
+		plaintext, err := store.ResolveRefSecret(ctx, pool, box, name, store.GlobalScope)
 		if err != nil {
 			return "", err // name-free by the store.ResolveSecret contract
 		}

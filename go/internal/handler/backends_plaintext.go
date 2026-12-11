@@ -52,7 +52,7 @@ func (h *ManageHandler) plaintextModelKey(ctx context.Context, b *backends.Backe
 		return false, err
 	}
 	for _, scope := range scopes {
-		plaintext, err := store.ResolveSecret(ctx, h.pool, box, b.APIKeyRef, scope)
+		plaintext, err := store.ResolveRefSecret(ctx, h.pool, box, b.APIKeyRef, scope)
 		if err != nil {
 			continue
 		}

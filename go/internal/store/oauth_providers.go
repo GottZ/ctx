@@ -53,7 +53,7 @@ var (
 // rejected by ValidSecretName (store/sealbox.go), the exact trap the
 // migration-100 slug CHECK guards against.
 func OAuthProviderSecretName(slug string) string {
-	return "oauth_provider." + slug + ".client_secret"
+	return OAuthProviderSecretPrefix + slug + ".client_secret"
 }
 
 // OAuthProvider is one context_oauth_providers row. It carries NO secret

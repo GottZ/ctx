@@ -365,7 +365,14 @@ func checkEmbedEquivalenceClaim(w http.ResponseWriter, ar *auth.AuthResult, prev
 // keyless backend later (silent). The message is identical for "unknown",
 // "foreign" and "operator key, other host" so a tenant cannot probe _global
 // secret names through it (§5.5). Empty ref = keyless row, no check.
-// Returns false after writing the response.
+// A server-managed name (store.ServerManagedSecretName: a project's forge
+// token or webhook key, an OAuth client secret) is refused before the
+// existence check, whether it exists or not: the pool never resolves one
+// (store.ResolveRefSecret), and a key whose home scope is a project's scope
+// would otherwise put the project's forge token on a row whose base_url it
+// chose. Like every whole-row gate it refuses an update of a row written
+// before the rule that keeps the reference; the brake and api_key_ref:""
+// pass. Returns false after writing the response.
 func (h *ManageHandler) checkBackendSecretRef(w http.ResponseWriter, r *http.Request, ref, rowScope, host string) bool {
 	if strings.TrimSpace(ref) == "" {
 		return true
@@ -373,6 +380,10 @@ func (h *ManageHandler) checkBackendSecretRef(w http.ResponseWriter, r *http.Req
 	if !store.ValidSecretName(ref) {
 		writeBackendValidation(w, []backends.FieldError{{Field: "api_key_ref",
 			Message: "takes a secret NAME (lowercase [a-z0-9._-], max 128 chars), never the secret value — create the secret first"}})
+		return false
+	}
+	if store.ServerManagedSecretName(ref) {
+		writeBackendValidation(w, []backends.FieldError{{Field: "api_key_ref", Message: serverManagedRefMessage}})
 		return false
 	}
 	scopes, err := store.BackendSecretScopes(r.Context(), h.pool, rowScope, ref, host)
@@ -394,6 +405,14 @@ func (h *ManageHandler) checkBackendSecretRef(w http.ResponseWriter, r *http.Req
 		Message: "references a secret that does not exist in this backend's scope — create the secret first (a tenant backend resolves its own tenant's secrets; _global only with tenant.allow_shared_secrets, and only on the base_url origin of a _global backend using that secret)"}})
 	return false
 }
+
+// serverManagedSpaces names the server-managed name spaces in refusal texts.
+const serverManagedSpaces = store.ForgeTokenSecretPrefix + "*, " + store.WebhookSecretPrefix + "*, " + store.OAuthProviderSecretPrefix + "*"
+
+// serverManagedRefMessage refuses a reference (api_key_ref, settings
+// secret_ref) to a server-managed name.
+const serverManagedRefMessage = "names a server-managed secret (" + serverManagedSpaces +
+	") — ctx reads those itself and resolves none of them for a reference; seal a secret of your own under another name"
 
 func writeBackendValidation(w http.ResponseWriter, errs []backends.FieldError) {
 	writeJSON(w, http.StatusUnprocessableEntity, map[string]any{

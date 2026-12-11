@@ -63,7 +63,7 @@ const (
 	// establish its own state. The TRANSITION into that condition is not a skip
 	// at all but its own outcome, distillOutcomeBudgetTripped.
 	distillSkipBudget = "budget"
-	//nolint:gosec // G101 false positive: a skip-reason CLASS from the journal's dr_skip_reason_known CHECK, not a credential value (webhookSecretPrefix precedent).
+	//nolint:gosec // G101 false positive: a skip-reason CLASS from the journal's dr_skip_reason_known CHECK, not a credential value (store.WebhookSecretPrefix precedent).
 	distillSkipWatermarkRegression = "watermark_regression"
 )
 

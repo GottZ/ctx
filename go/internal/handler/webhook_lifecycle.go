@@ -4,10 +4,11 @@
 //
 //   - Scope: the PROJECT scope, pinned SERVER-SIDE from the project row — NOT the
 //     caller's mutationScope. This is why the lifecycle is a dedicated endpoint and
-//     NOT `ctx secrets set` / PUT /api/secrets: that path maps a tenant-admin to
-//     its HomeScope (tenant_scope.go:20-28) and could never reach the project
-//     scope, so the secret it wrote would be invisible to the verifier and
-//     unrotatable by the tenant (§5.6).
+//     NOT `ctx secrets set` / PUT /api/secrets: that path writes the caller's
+//     mutationScope (tenant_scope.go:20-28), the project scope only for a key
+//     whose home scope it is, and it refuses the server-managed name for every
+//     caller (422, store.ServerManagedSecretName) — before, such a key could
+//     overwrite or delete the webhook key there, past this lifecycle (§5.6).
 //   - Name: server-fixed store.WebhookSecretName(id) = 'webhook.github.<id>'. NOT
 //     caller-choosable (webhook_secret_ref is server-managed, §3.1/§4.2) — a free
 //     name would let PATCH point the public endpoint at a foreign secret and turn
