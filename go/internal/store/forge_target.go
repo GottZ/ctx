@@ -86,12 +86,14 @@ func SameForgeTarget(a, b json.RawMessage) bool {
 	return okA && okB && ta == tb
 }
 
-// LockForgeTarget takes the request's gate (holdRequestKey) and the project
-// row, and answers ErrForgeTargetChanged when the row's forge config names
+// LockForgeTarget takes the request's gate (holdRequestKey), the project
+// tenant's gate (holdProjectTenant: a tenant whose delete has begun is
+// ErrTenantOffboarding) and the project row, and answers
+// ErrForgeTargetChanged when the row's forge config names
 // another target than seen, the value the caller read before it opened tx,
 // or when the project is gone. The token's writer (forge.SyncManager.SetToken)
 // calls it first, before the sealed secret's row: every writer of the token
-// locks the gate, then the project row, then the secret row
+// takes the two gates, then the project row, then the secret row
 // (dropsForgeToken, DeleteProject), so they queue on the project row instead
 // of each holding a row the other waits for. Without it a PATCH that changed
 // the target in between (UpdateProject drops a token there) would get a
@@ -99,6 +101,9 @@ func SameForgeTarget(a, b json.RawMessage) bool {
 // between a secret no project names.
 func LockForgeTarget(ctx context.Context, tx pgx.Tx, projectID string, seen json.RawMessage) error {
 	if err := holdRequestKey(ctx, tx); err != nil {
+		return err
+	}
+	if err := holdProjectTenant(ctx, tx, projectID); err != nil {
 		return err
 	}
 	var stored json.RawMessage

@@ -98,6 +98,9 @@ func (h *ManageHandler) handleForgeTokenSet(w http.ResponseWriter, r *http.Reque
 			writeJSON(w, http.StatusConflict, map[string]any{"success": false, "error": "the project's forge target changed while the token was set; read the project and set the token again"})
 			return
 		}
+		if refuseTenantOffboarding(w, err) {
+			return // the project's tenant is being deleted, as for PATCH and DELETE
+		}
 		if rej := requestKeyGoneReject(err); rej != nil {
 			// The key was deleted while the request ran (issue #555): the
 			// refusal PATCH and DELETE /api/project/{id} answer too.
