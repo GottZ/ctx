@@ -41,6 +41,18 @@ func Markdown(report *Report) string {
 	if report.Env.MaxTokensMult > 1 {
 		fmt.Fprintf(&b, "- **Budget ×%.3g** — max_tokens der Achsen skaliert (Abweichung von der Pipeline-Treue; nur mit gleich skalierten Läufen vergleichbar)\n", report.Env.MaxTokensMult)
 	}
+	if len(report.Env.WriteGates) > 0 {
+		keys := make([]string, 0, len(report.Env.WriteGates))
+		for k := range report.Env.WriteGates {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		parts := make([]string, 0, len(keys))
+		for _, k := range keys {
+			parts = append(parts, fmt.Sprintf("`%s` %g", k, report.Env.WriteGates[k]))
+		}
+		fmt.Fprintf(&b, "- **Schreib-Gates** — Decide-Achsen werten bei %s (nicht bei den Registry-Defaults; nur mit Läufen bei gleichen Gates vergleichbar)\n", strings.Join(parts, ", "))
+	}
 	b.WriteString("\n| Achse | n | parse_rate | Primär-Metrik | Score | CI95 | Qualität |\n")
 	b.WriteString("|---|---:|---:|---|---:|---:|---|\n")
 

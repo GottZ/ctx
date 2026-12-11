@@ -44,7 +44,8 @@ func decideAt(r caseRun, i int, labels []string) *llm.Decision {
 	return &d
 }
 
-func axisLinksDecide() axisDef {
+// axisLinksDecide scores at the write gates g (axisRegistryFor).
+func axisLinksDecide(g dream.WriteGates) axisDef {
 	return axisDef{
 		name:        "links-decide",
 		prospective: true,
@@ -69,14 +70,14 @@ func axisLinksDecide() axisDef {
 			}
 			return reqs, nil
 		},
-		score: scoreLinksDecide,
+		score: func(runs []caseRun) (AxisResult, []CaseScore) { return scoreLinksDecide(runs, g) },
 	}
 }
 
 // scoreLinksDecide: Primärmetrik link_score wie scoreLinks, berechnet auf den
 // Links, die die Produktion schreiben würde (BenchDecideLinks: argmax-Typ,
-// Confidence 1−P(none), Typ-Gate, Tie-Distanz mit dem Registry-Default,
-// Hard-Cap). Sekundär: link_score_argmax (Roh-Argmax ohne Gate, die
+// Confidence 1−P(none), Typ-Gate bei den Schreib-Gates g, Tie-Distanz mit
+// dem Registry-Default, Hard-Cap). Sekundär: link_score_argmax (Roh-Argmax ohne Gate, die
 // Bench-Sicht des Vorabreports), link_score_no_tie (dieselbe Abbildung mit
 // abgeschalteter Tie-Regel — der Vorher-Wert für dream.decide_tie_odds),
 // link_precision/link_recall (+ _no_tie) auf Paar-Ebene, mean_mass, mean
@@ -86,7 +87,7 @@ func axisLinksDecide() axisDef {
 // bestraft überzählige Links neben einem Gold-Link nicht — gegen eine Regel,
 // die genau solche Links streicht, ist er strukturell blind (2026-10-04:
 // 0,6316 mit und ohne Tie-Regel, Precision 0,632 → 0,696).
-func scoreLinksDecide(runs []caseRun) (AxisResult, []CaseScore) {
+func scoreLinksDecide(runs []caseRun, g dream.WriteGates) (AxisResult, []CaseScore) {
 	labels := dream.BenchDecideLinkLabels()
 	var scores, argmaxScores, noTieScores, masses, plinks []float64
 	var tieHits, noTieHits linkHits
@@ -145,8 +146,8 @@ func scoreLinksDecide(runs []caseRun) (AxisResult, []CaseScore) {
 		}
 		parsed++
 		cs.Parsed = true
-		links := dream.BenchDecideLinks(source, candidates, decisions, dream.DecideTieOddsDefault)
-		noTie := dream.BenchDecideLinks(source, candidates, decisions, 0)
+		links := dream.BenchDecideLinks(source, candidates, decisions, dream.DecideTieOddsDefault, g)
+		noTie := dream.BenchDecideLinks(source, candidates, decisions, 0, g)
 		cs.Score = scoreLinksCase(gold, links, bump)
 		scores = append(scores, cs.Score)
 		noTieScores = append(noTieScores, scoreLinksCase(gold, noTie, noBump))
@@ -175,7 +176,8 @@ func scoreLinksDecide(runs []caseRun) (AxisResult, []CaseScore) {
 	}, perCase
 }
 
-func axisRecurrenceDecide() axisDef {
+// axisRecurrenceDecide scores at the write gates g (axisRegistryFor).
+func axisRecurrenceDecide(g dream.WriteGates) axisDef {
 	return axisDef{
 		name:        "recurrence-decide",
 		prospective: true,
@@ -194,15 +196,15 @@ func axisRecurrenceDecide() axisDef {
 				in.BlockB.ID, in.BlockB.Title, in.BlockB.Content, sim)
 			return []ChatRequest{{System: system, User: user, Opts: decideSampling()}}, nil
 		},
-		score: scoreRecurrenceDecide,
+		score: func(runs []caseRun) (AxisResult, []CaseScore) { return scoreRecurrenceDecide(runs, g) },
 	}
 }
 
 // scoreRecurrenceDecide: accuracy_3class auf dem Roh-Verdict wie
 // scoreRecurrence, plus none_fp_rate; sekundär accuracy_gated (der Verdict,
-// den der Loop nach dem Typ-Gate schreiben würde — gegateter recurrent/
-// supersedes zählt als none) und mean_mass.
-func scoreRecurrenceDecide(runs []caseRun) (AxisResult, []CaseScore) {
+// den der Loop nach dem Typ-Gate bei den Schreib-Gates g schreiben würde —
+// gegateter recurrent/supersedes zählt als none) und mean_mass.
+func scoreRecurrenceDecide(runs []caseRun, g dream.WriteGates) (AxisResult, []CaseScore) {
 	labels := dream.BenchDecideRecurrenceLabels()
 	parsed, correct, correctGated := 0, 0, 0
 	noneTotal, noneFP := 0, 0
@@ -224,7 +226,7 @@ func scoreRecurrenceDecide(runs []caseRun) (AxisResult, []CaseScore) {
 		parsed++
 		cs.Parsed = true
 		masses = append(masses, d.Mass)
-		verdict, _, gated := dream.BenchDecideRecurrenceVerdict(*d)
+		verdict, _, gated := dream.BenchDecideRecurrenceVerdict(*d, g)
 		if confusion[gold.Verdict] == nil {
 			confusion[gold.Verdict] = map[string]int{}
 		}

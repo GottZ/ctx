@@ -604,6 +604,14 @@ mode of the two dream classifiers (`dream.decide_mode`): one single-letter reque
 scored from the first token's top-logprobs through the production mapping (type gate and
 hard cap included), so the axis measures exactly what the mode would write. Requires an
 endpoint that reports `logprobs`; slots without them count as unparsed (`fallback_rate`).
+The type gate there is the decide write gate of the settings
+(`dream.decide_min_confidence_{link,supersedes,recurrent}`, [operations](operations.md#environment-variables)),
+at its registry default unless `-write-gates '{"dream.decide_min_confidence_link":0.6}'`
+names other values — the measurement for a model the defaults were not measured on,
+without a code change; the report env stamps them as `write_gates`. The generating
+axes `links` and `recurrence` score the parsed answer without a gate, so the flag
+refuses the generating gates (`dream.min_confidence_<type>`): their measurement reads
+the confidences a `-dump-outputs` run records for gold and non-gold links.
 
 ```bash
 cd go && go build ./cmd/ctx-goldbench

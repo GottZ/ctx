@@ -64,6 +64,7 @@ func run() error {
 		dumpOut     = flag.String("dump-outputs", "", "JSONL-Pfad für die rohen Modell-Antworten (Dump-v2: axis,id,outputs + system/user/params/usage je Request-Slot, gen; 0600; Basis für offline-Re-Scoring)")
 		specConfig  = flag.String("spec-config", "", "JSON-Objekt {algorithm,drafter_path,drafter_sha256,gamma,engine_build,target_quant,kv_cache_dtype,train_step} — strukturierte Spec-Provenienz im Report-Env (drafter_path lokal lesbar ⇒ sha256 wird selbst berechnet und gegen die Deklaration geprüft)")
 		parseLog    = flag.String("parse-englog", "", "Standalone-Modus: Engine-Stdout-Log (vLLM/SGLang, auto-erkannt) parsen und SpecStats-JSON auf stdout ausgeben; kein Bench-Lauf (Exit 2 = keine Messfenster, 3 = mehrere Boots/Format)")
+		writeGates  = flag.String("write-gates", "", "JSON-Objekt {\"dream.decide_min_confidence_link\":0.6,…}: Schreib-Gates, bei denen links-decide/recurrence-decide werten (Schlüssel = die Einstellungen dream.decide_min_confidence_{link,supersedes,recurrent}, Werte in [0,1], nicht genannte bleiben auf den Registry-Defaults; im Report-Env als write_gates gestempelt). Die generierenden Gates nimmt das Flag nicht: links/recurrence werten ohne Gate")
 		genStamp    = flag.String("gen-stamp", "", "JSON-Objekt {engine,engine_version,image,template_sha256,model} — Engine-Stempel je Dump-Zeile (Dump-v2, Korpus-Homogenität; Pflicht mit -dump-append)")
 	)
 	flag.Parse()
@@ -108,6 +109,11 @@ func run() error {
 		wd = ""
 	}
 
+	gates, err := goldbench.ParseWriteGates(*writeGates)
+	if err != nil {
+		return err
+	}
+
 	cfg := goldbench.Config{
 		DataDir:       dir,
 		Endpoint:      *endpoint,
@@ -128,6 +134,7 @@ func run() error {
 		DumpOutputs:   *dumpOut,
 		DumpAppend:    *dumpAppend,
 		Samples:       *samples,
+		WriteGates:    gates,
 	}
 
 	if *samples < 1 || *samples > 64 {

@@ -413,7 +413,8 @@ type DreamConfig struct {
 // against the goldbench gold sets of the axes links and recurrence: on the
 // generating path from the confidences a -dump-outputs run records (those
 // two axes score the parsed answer, ungated), on the decide path by the
-// axes links-decide and recurrence-decide, which score at the gates.
+// axes links-decide and recurrence-decide, which score at the gates
+// (ctx-goldbench -write-gates names other values for them).
 //
 // Two paths, two sets of keys, because they gate different numbers: the
 // generating prompts' SELF-REPORTED confidence (dream.min_confidence_<type>,

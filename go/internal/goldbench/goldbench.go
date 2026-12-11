@@ -25,6 +25,7 @@ import (
 	"path/filepath"
 	"sort"
 
+	"github.com/GottZ/ctx/internal/dream"
 	"github.com/GottZ/ctx/internal/jsonl"
 )
 
@@ -119,6 +120,11 @@ type Config struct {
 	// design/04 §3.3); Drafter-SHA vom Aufrufer via ResolveDrafterSHA
 	// verifiziert. nil = kein Stempel (v4-Protokoll-Lauf).
 	SpecConfig *SpecConfig
+	// WriteGates sind die Schreib-Gates, bei denen die Decide-Achsen werten
+	// (-write-gates, ParseWriteGates): eine Messung mit anderen Werten als den
+	// Registry-Defaults, ohne den Quelltext zu ändern. nil = die eingebauten
+	// Gates (dream.DefaultWriteGates), kein Stempel im Report.
+	WriteGates *dream.WriteGates
 }
 
 // GenStamp ist der Engine-Stempel eines Dump-Records (design/02 §3.3 `gen`).

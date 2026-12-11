@@ -82,6 +82,10 @@ type EnvStamp struct {
 	// Samples (KW4): k je Request; omitempty ⇒ k=1-Läufe byte-stabil. throughput
 	// eines k>1-Laufs zählt alle Samples — daran erkennbar.
 	Samples int `json:"samples,omitempty"`
+	// WriteGates stempelt die Decide-Gates eines -write-gates-Laufs unter
+	// ihren Einstellungs-Namen; omitempty ⇒ Läufe bei den Registry-Defaults
+	// bleiben byte-stabil. Nur zwischen Läufen mit gleichen Gates vergleichbar.
+	WriteGates map[string]float64 `json:"write_gates,omitempty"`
 }
 
 // stampConcurrency liefert das Lauf-Regime für den EnvStamp: 0 im Dry-Run
@@ -108,6 +112,9 @@ type job struct {
 // Run führt den Benchmark über cfg.Axes aus und liefert den Report.
 func Run(ctx context.Context, cfg Config) (*Report, error) {
 	registry := axisRegistry()
+	if cfg.WriteGates != nil {
+		registry = axisRegistryFor(*cfg.WriteGates)
+	}
 	axes, err := resolveAxes(cfg.Axes, registry)
 	if err != nil {
 		return nil, err
@@ -217,6 +224,7 @@ func Run(ctx context.Context, cfg Config) (*Report, error) {
 			ResumedCases:  resumed,
 			ExecutedCases: executedCases(cfg, resumed, len(jobs)),
 			Samples:       stampSamples(cfg),
+			WriteGates:    stampWriteGates(cfg.WriteGates),
 		},
 		Axes: map[string]AxisResult{},
 	}

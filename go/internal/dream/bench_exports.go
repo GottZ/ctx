@@ -99,8 +99,11 @@ func BenchDecideLinkLabels() []string { return append([]string(nil), decideLinkL
 // wie die Produktion (finishDecideLinks: supersedes-Richtung, Kandidatenfilter
 // mit Typ-Gate, Tie-Distanz, Hard-Cap). decisions ist parallel zu candidates;
 // ein Nil-Eintrag (Fallback-Signal) ergibt keinen Link. tieOdds ist
-// dream.decide_tie_odds (≤ 0 = Regel aus).
-func BenchDecideLinks(source BlockInfo, candidates []BlockInfo, decisions []*llm.Decision, tieOdds float64) []Link {
+// dream.decide_tie_odds (≤ 0 = Regel aus). gates sind die Schreib-Gates des
+// Laufs — DefaultWriteGates() sind die Registry-Defaults, eine Messung mit
+// anderen Werten reicht sie herein (ctx-goldbench -write-gates); gelesen
+// werden, wie in der Produktion, die Decide-Gates (gates.decided).
+func BenchDecideLinks(source BlockInfo, candidates []BlockInfo, decisions []*llm.Decision, tieOdds float64, gates WriteGates) []Link {
 	links := make([]Link, 0, len(candidates))
 	for i, c := range candidates {
 		if i >= len(decisions) || decisions[i] == nil {
@@ -110,7 +113,7 @@ func BenchDecideLinks(source BlockInfo, candidates []BlockInfo, decisions []*llm
 			links = append(links, l)
 		}
 	}
-	return finishDecideLinks(source, candidates, links, tieOdds, DefaultWriteGates().decided)
+	return finishDecideLinks(source, candidates, links, tieOdds, gates.decided)
 }
 
 // BenchDecideLinkArgmax liefert den Relationship-Typ der Entscheidung ohne
@@ -137,14 +140,15 @@ func BenchDecideRecurrenceLabels() []string {
 
 // BenchDecideRecurrenceVerdict bildet die Entscheidung auf (verdict,
 // confidence) ab wie decisionToRecurrenceVerdict; gated meldet, ob der
-// DetectRecurrence-Loop den Verdict schreiben würde (Decide-Gate
-// dream.decide_min_confidence_recurrent auf 1−P(none), eingebauter Wert;
-// "none" ist nie ein Link).
-func BenchDecideRecurrenceVerdict(d llm.Decision) (verdict string, confidence float64, gated bool) {
+// DetectRecurrence-Loop bei den Schreib-Gates gates den Verdict schreiben
+// würde (Decide-Gates: dream.decide_min_confidence_recurrent auf 1−P(none),
+// dream.decide_min_confidence_supersedes auf P(supersedes); "none" ist nie
+// ein Link).
+func BenchDecideRecurrenceVerdict(d llm.Decision, gates WriteGates) (verdict string, confidence float64, gated bool) {
 	v := decisionToRecurrenceVerdict(d)
 	switch v.Verdict {
 	case "recurrent", "supersedes":
-		return v.Verdict, v.Confidence, v.Confidence >= DefaultWriteGates().recurrence(true, v.Verdict)
+		return v.Verdict, v.Confidence, v.Confidence >= gates.recurrence(true, v.Verdict)
 	default:
 		return v.Verdict, v.Confidence, false
 	}
