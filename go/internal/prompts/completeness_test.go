@@ -123,7 +123,7 @@ var bodyPins = map[string]struct {
 	"events.distillSystemPrompt":         {decls: []string{"distillSystemPrompt"}, sha: "43baaac40914addd"},
 	"dream.temporalValidationPrompt":     {decls: []string{"temporalValidationPrompt"}, sha: "01760f56ce9bc305"},
 	"dream.recurrenceSystemPrompt":       {decls: []string{"recurrenceSystemPrompt"}, sha: "7554cbdc9272a364"},
-	"dream.keywordSystemPrompt":          {decls: []string{"keywordSystemPrompt"}, sha: "689196d3a2a42fc8"},
+	"dream.keywordSystemPrompt":          {decls: []string{"keywordSystemPrompt"}, sha: "1c1f51bcd2fc7333"},
 	"dream.dailySynthesisSystemPrompt":   {decls: []string{"dailySynthesisSystemPrompt"}, sha: "943ca266a09f0e83"},
 	"dream.dailySynthesisPromptIntl":     {decls: []string{"dailySynthesisPromptFor"}, sha: "800f50380c204724"},
 	"dream.dreamSystemPrompt":            {decls: []string{"dreamSystemPrompt"}, sha: "a3a0c9e4e6941edb"},
