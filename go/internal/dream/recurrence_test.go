@@ -114,6 +114,9 @@ func TestParseRecurrenceResponse_TrailingCommentaryIsTheOnlyTolerance(t *testing
 		"no verdict field, then prose":     `{"pattern":"sequence","confidence":0.9}` + "\n\nBlock B continues block A.",
 		"empty verdict, then a correction": `{"verdict":"","pattern":"","confidence":0}` + "\n\nOn reflection, block B continues block A.",
 		"fenced verdict-less object":       "```json\n{\"reasoning\": \"same series\"}\n```\n\nBoth are daily reports.",
+		// A verdict of white space is empty too (strings.TrimSpace in
+		// parseRecurrenceResponse).
+		"white-space verdict, then prose": `{"verdict":"  ","confidence":0.9}` + "\n\nBlock B continues block A.",
 	} {
 		t.Run(name, func(t *testing.T) {
 			if v, err := parseRecurrenceResponse(raw); err == nil {
