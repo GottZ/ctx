@@ -49,42 +49,20 @@ var (
 	decideRecurrenceNone = "C"
 )
 
-// DecideRecurrenceFloor is the write gate of a DECIDED recurrent verdict on
-// its confidence 1 − P(none). It replaces minRawConfidence's 0.8 on this path
-// only: that gate was tuned to the generating prompt's self-reported
-// confidence, which sits at 0.85–0.95 whatever the pair looks like, so it
-// never bit; a read probability is calibrated differently and the same number
-// cuts 22 % of true recurrents (goldbench recurrence, 96 cases: gated accuracy
-// 0.823 at 0.8 vs 0.885 at 0.5, none-FP 0.0 at every threshold — the largest
-// 1 − P(none) among gold-none pairs is 0.07). 0.5 is the argmax boundary: a
-// verdict is written exactly when the model finds a pattern more likely than
-// none. The margin is what makes it safe here and not for link evaluation:
-// Phase 1 already requires a shared temporal value and title similarity above
-// 0.5, so the pair prior is high and the none-probability sharply bimodal;
-// RRF-retrieved eval candidates have no such prefilter and keep the shared
-// 0.7 gate.
-//
-// supersedes keeps minRawConfidence (0.7) on P(supersedes): it retires the
-// target block (WriteLinks snapshot marking), the evidence above is about
-// recurrent, and the gold set holds 10 supersedes pairs of which the decide
-// prompt finds 2 — no basis to lower a destructive gate.
+// The decided verdicts meet the decide write gates (WriteGates.decided):
+// recurrent on 1 − P(none) against dream.decide_min_confidence_recurrent
+// (built-in 0.5, its calibration is on WriteGates.DecideRecurrent), supersedes
+// on P(supersedes) against dream.decide_min_confidence_supersedes (built-in
+// 0.7): it retires the target block (WriteLinks snapshot marking), the
+// recurrent evidence says nothing about it, and the gold set holds 10
+// supersedes pairs of which the decide prompt finds 2 — no basis to lower a
+// destructive gate by default.
 //
 // Retrieval is a separate gate: graph.min_confidence_recurrent (default 0.8)
-// filters traversal on the stored raw confidence, so a decided recurrent link
-// with 1 − P(none) in [0.5, 0.8) is written and shown but not expanded until
+// filters traversal on the stored raw confidence, so at the built-in gates a
+// decided recurrent link with 1 − P(none) in [0.5, 0.8) is written and shown but not expanded until
 // an operator lowers that key. The two gates were tuned to the same
-// self-reported scale; only the write side moves here.
-const DecideRecurrenceFloor = 0.5
-
-// recurrenceWriteFloor is the per-verdict write gate the DetectRecurrence loop
-// applies: the decide floor for a DECIDED recurrent verdict, minRawConfidence
-// for everything else (generated verdicts, and supersedes on either path).
-func recurrenceWriteFloor(decided bool, verdict string) float64 {
-	if decided && verdict == "recurrent" {
-		return DecideRecurrenceFloor
-	}
-	return minRawConfidence[verdict]
-}
+// self-reported scale; only the write side moved for decided verdicts.
 
 // buildDecideRecurrencePrompt is buildRecurrencePrompt under the letter
 // contract: identical header lines, wraps, caps and nonce discipline.
@@ -111,7 +89,7 @@ func buildDecideRecurrencePrompt(source BlockInfo, c recurrenceCandidate) (syste
 // the more probable of recurrent/supersedes. A recurrent verdict carries the
 // probability that a pattern link exists at all, 1 − P(none); a supersedes
 // verdict carries P(supersedes) itself, because it retires the target block
-// (see DecideRecurrenceFloor). Pattern is not derivable from a three-way
+// (see the decide write gates above). Pattern is not derivable from a three-way
 // answer and is never persisted anyway.
 func decisionToRecurrenceVerdict(d llm.Decision) recurrenceVerdict {
 	pNone := d.Probs[decideRecurrenceNone]

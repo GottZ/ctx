@@ -135,9 +135,11 @@ type Link struct {
 	Relationship string  `json:"type"`
 	Confidence   float64 `json:"confidence"`
 	// Floored marks a link whose confidence was NOT emitted by the model:
-	// the parser assigned the per-type minRawConfidence floor (absent
-	// confidence, string-map drift form — PR #12). applyLinkFloor lifts such
-	// links to the configured dream.link_floor_confidence before filtering.
+	// the parser assigned the built-in write gate of its type as a
+	// provisional value (absent confidence, string-map drift form — PR #12).
+	// applyLinkFloor sets such links to the configured
+	// dream.link_floor_confidence, never below the router's write gate of the
+	// type, before filtering.
 	Floored bool `json:"-"`
 }
 
@@ -388,10 +390,13 @@ func evalAttempt(ctx context.Context, pool *pgxpool.Pool, r *Router, req *evalRe
 	entry.Metadata["links_parsed"] = len(links)
 
 	// Operator floor for links the model named without a strength signal
-	// (Floored, PR #12): lift to dream.link_floor_confidence (default 0.9,
-	// hot via the per-iteration router) before direction enforcement and
-	// filtering, so downstream gates and the write path see the final value.
-	links = applyLinkFloor(links, r.LinkFloor)
+	// (Floored, PR #12): set to dream.link_floor_confidence (default 0.9,
+	// hot via the per-iteration router), never below the type's write gate,
+	// before direction enforcement and filtering, so downstream gates and the
+	// write path see the final value. Both read the router's generating
+	// gates (dream.min_confidence_<type>).
+	gates := r.writeGates()
+	links = applyLinkFloor(links, r.LinkFloor, gates.generating)
 
 	// Welle 46 (2026-05-22): post-parse hard-constraint on supersedes
 	// direction. Downgrades inverted supersedes links to topical. The old
@@ -403,7 +408,7 @@ func evalAttempt(ctx context.Context, pool *pgxpool.Pool, r *Router, req *evalRe
 		entry.Metadata["supersedes_direction_downgraded"] = dirDowngraded
 	}
 
-	valid := filterValidCandidates(links, req.candidateIDs)
+	valid := filterValidCandidates(links, req.candidateIDs, gates.generating)
 	if noteDroppedInvalid(entry, len(links), len(valid)) && len(valid) == 0 {
 		// Every link the model named was rejected. The function still returns
 		// a zero-link success, which the cycle books as "nothing to link" and

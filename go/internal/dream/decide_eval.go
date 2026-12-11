@@ -204,18 +204,19 @@ func buildDecideEvalPrompt(source, cand BlockInfo) (system, user string) {
 // decisionToLink maps one decision to at most one link. The relationship is
 // the most probable of the four link types; the confidence is the
 // probability that ANY link exists, 1 − P(none) — that is the quantity the
-// downstream gates (minRawConfidence write gate, graph.min_confidence
-// retrieval gate) ask about, and it is a probability read from the model,
-// never a parser floor (Floored stays false by construction). No link when
-// "none" is the most probable answer.
+// downstream gates (the decide write gate dream.decide_min_confidence_link,
+// the graph.min_confidence retrieval gate) ask about, and it is a probability
+// read from the model, never a parser floor (Floored stays false by
+// construction). No link when "none" is the most probable answer.
 //
 // supersedes is the exception: it is the one relationship with a side effect
 // beyond the edge — WriteLinks retires the TARGET block as a snapshot at
 // weighted confidence ≥ 0.7 — so its confidence is P(supersedes) itself, not
 // "some link exists". A first-token split like supersedes 0.26 / topical 0.25
 // / none 0.10 would otherwise retire a block from 26 % belief; with the type's
-// own probability the same split fails the 0.7 gate and writes nothing,
-// which is what the generating prompt's type-specific confidence did.
+// own probability the same split fails its gate
+// (dream.decide_min_confidence_supersedes, 0.7) and writes nothing, which is
+// what the generating prompt's type-specific confidence did.
 func decisionToLink(candID string, d llm.Decision) (Link, bool) {
 	if d.Best == decideNoneLabel || d.Best == "" {
 		return Link{}, false
@@ -282,7 +283,7 @@ func evaluateRelationshipsDecide(ctx context.Context, pool *pgxpool.Pool, r *Rou
 		}
 	}
 	loadCandidateCreatedAt(ctx, pool, candidates)
-	return finishDecideLinks(source, candidates, links, r.DecideTieOdds), nil
+	return finishDecideLinks(source, candidates, links, r.DecideTieOdds, r.writeGates().decided), nil
 }
 
 // loadCandidateCreatedAt fills candidates[].CreatedAt, which the candidate
@@ -392,10 +393,13 @@ func decideOnePair(ctx context.Context, pool *pgxpool.Pool, r *Router, source, c
 // topical) run BEFORE the tie distance: an anchor that a write-time direction
 // gate would reject must not decide which other links count as ties.
 //
-// tieOdds is config dream.decide_tie_odds: after the gate, only the anchor
-// and its near-ties survive (applyTieDistance); links_untied counts the rest.
-// The hard cap stays behind it as the resource bound.
-func finishDecideLinks(source BlockInfo, candidates []BlockInfo, links []Link, tieOdds float64) []Link {
+// gate is the decide write gate of a type (WriteGates.decided of the router:
+// dream.decide_min_confidence_link for topical/factual/causal,
+// dream.decide_min_confidence_supersedes for supersedes). tieOdds is config
+// dream.decide_tie_odds: after the gate, only the anchor and its near-ties
+// survive (applyTieDistance); links_untied counts the rest. The hard cap
+// stays behind it as the resource bound.
+func finishDecideLinks(source BlockInfo, candidates []BlockInfo, links []Link, tieOdds float64, gate func(rel string) float64) []Link {
 	candidateIDs := make(map[string]bool, len(candidates))
 	for _, c := range candidates {
 		candidateIDs[c.ID] = true
@@ -403,7 +407,7 @@ func finishDecideLinks(source BlockInfo, candidates []BlockInfo, links []Link, t
 	decided := len(links)
 	links, downgraded := enforceSupersedesDirection(links, source.CreatedAt, candidates)
 	links, causalDowngraded := enforceCausalDirection(links, source.CreatedAt, candidates)
-	valid := filterValidCandidates(links, candidateIDs)
+	valid := filterValidCandidates(links, candidateIDs, gate)
 	tied, untiedN := applyTieDistance(valid, tieOdds)
 	capped, cappedN := applyHardCap(tied, MaxLinksPerCycle)
 	if decided > 0 {

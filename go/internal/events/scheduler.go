@@ -789,6 +789,7 @@ func (s *Scheduler) newRouter(cfg *config.Config, tenant string) *dream.Router {
 		Language:        cfg.Dream.Language,
 		JSONMode:        cfg.Dream.JSONMode,
 		LinkFloor:       cfg.Dream.LinkFloorConfidence,
+		Gates:           cfg.DreamWriteGates(),
 		DecideMode:      cfg.Dream.DecideMode,
 		DecideTieOdds:   cfg.Dream.DecideTieOdds,
 		CapRetryFactor:  cfg.Dream.EvalCapRetryFactor,

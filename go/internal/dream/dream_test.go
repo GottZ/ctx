@@ -466,8 +466,8 @@ func TestParseLinks_ObjectForm_MissingConfidenceFloored(t *testing.T) {
 	if err != nil || len(links) != 1 {
 		t.Fatalf("err=%v links=%+v", err, links)
 	}
-	if links[0].Confidence != minRawConfidence["topical"] {
-		t.Fatalf("want per-type floor %.2f, got %.2f", minRawConfidence["topical"], links[0].Confidence)
+	if links[0].Confidence != defaultGenerating("topical") {
+		t.Fatalf("want per-type floor %.2f, got %.2f", defaultGenerating("topical"), links[0].Confidence)
 	}
 }
 
@@ -477,8 +477,8 @@ func TestParseLinks_FlatSingle_MissingConfidenceFloored(t *testing.T) {
 	if err != nil || len(links) != 1 {
 		t.Fatalf("err=%v links=%+v", err, links)
 	}
-	if links[0].Confidence != minRawConfidence["causal"] {
-		t.Fatalf("want per-type floor %.2f, got %.2f", minRawConfidence["causal"], links[0].Confidence)
+	if links[0].Confidence != defaultGenerating("causal") {
+		t.Fatalf("want per-type floor %.2f, got %.2f", defaultGenerating("causal"), links[0].Confidence)
 	}
 }
 
@@ -507,8 +507,8 @@ func TestParseLinks_Array_MissingConfidenceFloored(t *testing.T) {
 	if err != nil || len(links) != 1 {
 		t.Fatalf("err=%v links=%+v", err, links)
 	}
-	if links[0].Confidence != minRawConfidence["supersedes"] {
-		t.Fatalf("want per-type floor %.2f, got %.2f", minRawConfidence["supersedes"], links[0].Confidence)
+	if links[0].Confidence != defaultGenerating("supersedes") {
+		t.Fatalf("want per-type floor %.2f, got %.2f", defaultGenerating("supersedes"), links[0].Confidence)
 	}
 }
 
@@ -586,7 +586,7 @@ func TestParseLinks_NormalisesIDsAndTypesAcrossDriftForms(t *testing.T) {
 			if format != c.wantFormat {
 				t.Errorf("format = %q, want %q", format, c.wantFormat)
 			}
-			valid := filterValidCandidates(links, candidateIDs)
+			valid := filterValidCandidates(links, candidateIDs, DefaultWriteGates().generating)
 			if len(valid) != 1 {
 				t.Fatalf("want 1 surviving link, got %d (parsed %+v)", len(valid), links)
 			}
@@ -673,7 +673,7 @@ func TestParseLinks_NormalisationKeepsZeroLinkContract(t *testing.T) {
 // Drift form 3: the model collapses the array-of-objects into a terse
 // {"<uuid>": "<type>"} map with NO confidence field. The parser must recover
 // the relationship the model committed to (the type name) and assign the
-// per-type minRawConfidence floor — not invent a "high" 0.9 the model never
+// built-in write gate of the type — not invent a "high" 0.9 the model never
 // produced. Because ANY flat string→string object matches this shape, entries
 // are discriminated (uuid key + known relationship value); prose/status
 // envelopes must remain parse errors (transient retry, not inert cooldown).
@@ -814,16 +814,16 @@ func TestParseLinks_StringMap_CaseAndWhitespaceNormalised(t *testing.T) {
 }
 
 func TestParseLinks_StringMap_PerTypeFloor(t *testing.T) {
-	// The assigned confidence is the per-type minRawConfidence floor, not a
-	// hardcoded 0.7 — 'recurrent' has floor 0.8 and would be silently dropped
+	// The assigned confidence is the built-in write gate of the type, not a
+	// hardcoded 0.7 — 'recurrent' has gate 0.8 and would be silently dropped
 	// by filterValidCandidates at 0.7.
 	raw := `{"019fb992-ea5a-7ef8-aa5c-ed7db94699ca":"recurrent"}`
 	links, _, err := parseLinks(raw)
 	if err != nil || len(links) != 1 {
 		t.Fatalf("err=%v links=%+v", err, links)
 	}
-	if links[0].Confidence != minRawConfidence["recurrent"] {
-		t.Fatalf("want per-type floor %.2f, got %.2f", minRawConfidence["recurrent"], links[0].Confidence)
+	if links[0].Confidence != defaultGenerating("recurrent") {
+		t.Fatalf("want per-type floor %.2f, got %.2f", defaultGenerating("recurrent"), links[0].Confidence)
 	}
 }
 
@@ -1368,7 +1368,7 @@ func TestApplyLinkFloor_LiftsFlooredToConfiguredValue(t *testing.T) {
 		{TargetID: "a", Relationship: "topical", Confidence: 0.7, Floored: true},
 		{TargetID: "b", Relationship: "factual", Confidence: 0.85}, // model-emitted
 	}
-	out := applyLinkFloor(links, 0.9)
+	out := applyLinkFloor(links, 0.9, DefaultWriteGates().generating)
 	if out[0].Confidence != 0.9 {
 		t.Errorf("floored link must lift to configured 0.9, got %.2f", out[0].Confidence)
 	}
@@ -1378,13 +1378,13 @@ func TestApplyLinkFloor_LiftsFlooredToConfiguredValue(t *testing.T) {
 }
 
 func TestApplyLinkFloor_PerTypeGateStaysLowerBound(t *testing.T) {
-	// A configured floor below a type's minRawConfidence write gate is lifted
-	// to that gate — otherwise the link would be a silent write-path no-op.
+	// A configured floor below a type's write gate is lifted to that gate —
+	// otherwise the link would be a silent write-path no-op.
 	links := []Link{
 		{TargetID: "a", Relationship: "recurrent", Confidence: 0.8, Floored: true},
 		{TargetID: "b", Relationship: "topical", Confidence: 0.7, Floored: true},
 	}
-	out := applyLinkFloor(links, 0.7)
+	out := applyLinkFloor(links, 0.7, DefaultWriteGates().generating)
 	if out[0].Confidence != 0.8 {
 		t.Errorf("recurrent floored link must stay at its 0.8 gate under floor 0.7, got %.2f", out[0].Confidence)
 	}
@@ -1394,17 +1394,54 @@ func TestApplyLinkFloor_PerTypeGateStaysLowerBound(t *testing.T) {
 }
 
 func TestApplyLinkFloor_ZeroKeepsParserFloors(t *testing.T) {
-	// floor <= 0 (unwired routers, tests) keeps the parser's per-type floors.
+	// floor <= 0 (unwired routers, tests) leaves a floored link at its type's
+	// gate — at the built-in gates the parser's own value.
 	links := []Link{{TargetID: "a", Relationship: "topical", Confidence: 0.7, Floored: true}}
-	out := applyLinkFloor(links, 0)
+	out := applyLinkFloor(links, 0, DefaultWriteGates().generating)
 	if out[0].Confidence != 0.7 {
 		t.Errorf("zero floor must keep parser value, got %.2f", out[0].Confidence)
 	}
 }
 
+// TestApplyLinkFloor_ConfiguredGateIsTheLowerBound pins the interplay of
+// dream.link_floor_confidence with a CONFIGURED write gate: a floored link
+// never lands below the gate its type is configured to, whatever the floor
+// (unset, below or above that gate) — the PR-#12 rule with the router's gate
+// instead of the built-in one. Mutation killed: keeping the parser's 0.7 for
+// floor <= 0, or bounding by the built-in table, drops the link at a raised
+// gate (first two rows).
+func TestApplyLinkFloor_ConfiguredGateIsTheLowerBound(t *testing.T) {
+	g := DefaultWriteGates()
+	g.Topical = 0.8
+	g.Recurrent = 0.6
+	for _, tc := range []struct {
+		rel   string
+		floor float64
+		want  float64
+	}{
+		{"topical", 0, 0.8},
+		{"topical", 0.75, 0.8},
+		{"topical", 0.9, 0.9},
+		{"recurrent", 0, 0.6}, // a lowered gate: the floored link follows it down
+		{"recurrent", 0.5, 0.6},
+		{"recurrent", 0.7, 0.7},
+	} {
+		parsed := defaultGenerating(tc.rel)
+		links := []Link{{TargetID: uuidB, Relationship: tc.rel, Confidence: parsed, Floored: true}}
+		out := applyLinkFloor(links, tc.floor, g.generating)
+		if out[0].Confidence != tc.want {
+			t.Errorf("%s floor %v at gate %v: got %v, want %v", tc.rel, tc.floor, g.generating(tc.rel), out[0].Confidence, tc.want)
+		}
+		// …and therefore clears that gate downstream.
+		if kept := filterValidCandidates(out, map[string]bool{uuidB: true}, g.generating); len(kept) != 1 {
+			t.Errorf("%s floor %v: the floored link must clear its own gate, kept %+v", tc.rel, tc.floor, kept)
+		}
+	}
+}
+
 func TestApplyLinkFloor_ClampsAboveOne(t *testing.T) {
 	links := []Link{{TargetID: "a", Relationship: "causal", Confidence: 0.7, Floored: true}}
-	out := applyLinkFloor(links, 1.5)
+	out := applyLinkFloor(links, 1.5, DefaultWriteGates().generating)
 	if out[0].Confidence != 1.0 {
 		t.Errorf("floor must clamp to 1.0, got %.2f", out[0].Confidence)
 	}
@@ -1443,7 +1480,7 @@ func TestParseLinks_StringMap_SurvivesFilterPipeline(t *testing.T) {
 		"019fb992-ea5a-7ef8-aa5c-ed7db94699ca": true,
 		"019fb98f-cad3-7bbe-b3be-ccf74d5ba05f": true,
 	}
-	valid := filterValidCandidates(links, candidateIDs)
+	valid := filterValidCandidates(links, candidateIDs, DefaultWriteGates().generating)
 	// BOTH must survive: the topical link at floor 0.7 and the recurrent link
 	// at its per-type floor 0.8 (a hardcoded 0.7 would silently lose it here).
 	if len(valid) != 2 {

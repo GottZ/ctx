@@ -110,7 +110,7 @@ func BenchDecideLinks(source BlockInfo, candidates []BlockInfo, decisions []*llm
 			links = append(links, l)
 		}
 	}
-	return finishDecideLinks(source, candidates, links, tieOdds)
+	return finishDecideLinks(source, candidates, links, tieOdds, DefaultWriteGates().decided)
 }
 
 // BenchDecideLinkArgmax liefert den Relationship-Typ der Entscheidung ohne
@@ -138,12 +138,13 @@ func BenchDecideRecurrenceLabels() []string {
 // BenchDecideRecurrenceVerdict bildet die Entscheidung auf (verdict,
 // confidence) ab wie decisionToRecurrenceVerdict; gated meldet, ob der
 // DetectRecurrence-Loop den Verdict schreiben würde (Decide-Gate
-// DecideRecurrenceFloor auf 1−P(none); "none" ist nie ein Link).
+// dream.decide_min_confidence_recurrent auf 1−P(none), eingebauter Wert;
+// "none" ist nie ein Link).
 func BenchDecideRecurrenceVerdict(d llm.Decision) (verdict string, confidence float64, gated bool) {
 	v := decisionToRecurrenceVerdict(d)
 	switch v.Verdict {
 	case "recurrent", "supersedes":
-		return v.Verdict, v.Confidence, v.Confidence >= recurrenceWriteFloor(true, v.Verdict)
+		return v.Verdict, v.Confidence, v.Confidence >= DefaultWriteGates().recurrence(true, v.Verdict)
 	default:
 		return v.Verdict, v.Confidence, false
 	}

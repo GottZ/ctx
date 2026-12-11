@@ -297,10 +297,15 @@ type DreamConfig struct {
 	// edges. Set 0.7 for the conservative PR-#12 semantics — links persist
 	// and show in the ego graph but stay out of RRF expansion until a later
 	// dream cycle re-classifies them — or any other [0,1] float. Values
-	// below a type's minRawConfidence write gate are lifted to that gate
-	// per type (a floored link that cannot clear the write gate would be a
-	// silent no-op). Out-of-range values are fatal at boot (V15).
+	// below a type's write gate (dream.min_confidence_<type>, WriteGates
+	// below) are lifted to that gate per type (a floored link that cannot
+	// clear the write gate would be a silent no-op). Out-of-range values are
+	// fatal at boot (V15).
 	LinkFloorConfidence float64 `key:"dream.link_floor_confidence" env:"CTX_DREAM_LINK_FLOOR_CONFIDENCE" default:"0.9" mut:"hot" tenancy:"global-only"`
+	// WriteGates are the strength gates below which the dream does not write
+	// a link or a recurrence verdict (dream.WriteGates, handed to the router
+	// per cycle — so the keys are hot).
+	WriteGates DreamWriteGatesConfig
 	// TemporalTimeout bounds the dream-temporal Phase-2 LLM review (seconds).
 	// Default 90 matches the legacy ValidateTimeout constant; raise for slow
 	// reasoning models (nemotron-super-trt needs >90s on full prompts).
@@ -396,6 +401,65 @@ type DreamConfig struct {
 	EvalCapRetryFactor float64 `key:"dream.eval_cap_retry_factor" env:"CTX_DREAM_EVAL_CAP_RETRY_FACTOR" default:"2" mut:"hot" tenancy:"global-only"`
 
 	Backoff BackoffConfig
+}
+
+// DreamWriteGatesConfig is the write side of the dream's strength gates: a
+// link or recurrence verdict below the gate of its type and path is not
+// written (dream.WriteGates). The defaults are the numbers the pipeline used
+// before they were settings (pinned equal to dream.DefaultWriteGates by a
+// config test), measured on qwen3.6; they are a property of the model that
+// serves role dream, not of the code — a model that reports its confidence
+// lower (or reads its logprobs differently) needs other values, measured
+// against the goldbench gold sets of the axes links and recurrence: on the
+// generating path from the confidences a -dump-outputs run records (those
+// two axes score the parsed answer, ungated), on the decide path by the
+// axes links-decide and recurrence-decide, which score at the gates.
+//
+// Two paths, two sets of keys, because they gate different numbers: the
+// generating prompts' SELF-REPORTED confidence (dream.min_confidence_<type>,
+// one key per relationship type — the types are reported on different
+// scales, recurrent was set a quantisation step higher), and the decide
+// mode's READ probability off the first token's top-logprobs
+// (dream.decide_min_confidence_*): 1 − P(none) of a topical/factual/causal
+// decision (one key — the number is the same whatever the argmax type),
+// P(supersedes) of a supersedes decision on either classifier, 1 − P(none)
+// of a recurrent verdict. Retuning one path for a model must not move the
+// other.
+//
+// Not here, and not a setting: the gate that RETIRES a superseded block.
+// WriteLinks writes a supersedes link at the write gate, but the target
+// becomes a snapshot only at a weighted confidence ≥ 0.7
+// (store.supersedesSnapshotConfidence) and a query hides it only at
+// raw_confidence ≥ 0.7 (dream.SupersedesMap), whatever these keys say.
+//
+// The retrieval gates are separate keys too (graph.min_confidence,
+// graph.min_confidence_recurrent): a link written below them is stored and
+// shown in the ego graph but not traversed — at the defaults that is already
+// the case for generated links in [0.7, 0.75) and decided recurrent verdicts
+// in [0.5, 0.8).
+//
+// Global-only like their neighbours (dream.link_floor_confidence,
+// dream.decide_tie_odds): they belong to whoever operates the serving model.
+// Each must lie in [0,1]; anything else, NaN included, is fatal at boot /
+// 422 on the settings write (V74).
+type DreamWriteGatesConfig struct {
+	// Generating path: the model's self-reported confidence of a link from
+	// the link evaluation, or of a verdict from the recurrence confirm
+	// (recurrent, supersedes).
+	Topical    float64 `key:"dream.min_confidence_topical" env:"CTX_DREAM_MIN_CONFIDENCE_TOPICAL" default:"0.7" mut:"hot" tenancy:"global-only"`
+	Factual    float64 `key:"dream.min_confidence_factual" env:"CTX_DREAM_MIN_CONFIDENCE_FACTUAL" default:"0.7" mut:"hot" tenancy:"global-only"`
+	Causal     float64 `key:"dream.min_confidence_causal" env:"CTX_DREAM_MIN_CONFIDENCE_CAUSAL" default:"0.7" mut:"hot" tenancy:"global-only"`
+	Supersedes float64 `key:"dream.min_confidence_supersedes" env:"CTX_DREAM_MIN_CONFIDENCE_SUPERSEDES" default:"0.7" mut:"hot" tenancy:"global-only"`
+	Recurrent  float64 `key:"dream.min_confidence_recurrent" env:"CTX_DREAM_MIN_CONFIDENCE_RECURRENT" default:"0.8" mut:"hot" tenancy:"global-only"`
+	// Decide path (dream.decide_mode eval|all). A decided link exists only
+	// while none is not the argmax, so its 1 − P(none) is above 0.5, and a
+	// decided recurrent verdict likewise: below 0.5 DecideLink and
+	// DecideRecurrent cannot bind. The built-in DecideRecurrent 0.5 replaced
+	// the generating 0.8 on this path (goldbench recurrence, 96 cases: gated
+	// accuracy 0.823 at 0.8 vs 0.885 at 0.5, none-FP 0.0 at every threshold).
+	DecideLink       float64 `key:"dream.decide_min_confidence_link" env:"CTX_DREAM_DECIDE_MIN_CONFIDENCE_LINK" default:"0.7" mut:"hot" tenancy:"global-only"`
+	DecideSupersedes float64 `key:"dream.decide_min_confidence_supersedes" env:"CTX_DREAM_DECIDE_MIN_CONFIDENCE_SUPERSEDES" default:"0.7" mut:"hot" tenancy:"global-only"`
+	DecideRecurrent  float64 `key:"dream.decide_min_confidence_recurrent" env:"CTX_DREAM_DECIDE_MIN_CONFIDENCE_RECURRENT" default:"0.5" mut:"hot" tenancy:"global-only"`
 }
 
 // BackoffConfig is the re-dream back-off policy (curve by eval count).
@@ -3241,6 +3305,23 @@ func (c *Config) DreamBackoff() dream.BackoffConfig {
 		MinHours:    float64(c.Dream.Backoff.MinHours),
 		CapHours:    float64(c.Dream.Backoff.CapHours),
 		InertOffset: c.Dream.Backoff.InertOffset,
+	}
+}
+
+// DreamWriteGates is the dream's write gates of this generation, for the
+// router the scheduler builds per cycle (dream.Router.Gates). A fresh value
+// per call, so no two routers share one.
+func (c *Config) DreamWriteGates() *dream.WriteGates {
+	g := c.Dream.WriteGates
+	return &dream.WriteGates{
+		Topical:          g.Topical,
+		Factual:          g.Factual,
+		Causal:           g.Causal,
+		Supersedes:       g.Supersedes,
+		Recurrent:        g.Recurrent,
+		DecideLink:       g.DecideLink,
+		DecideSupersedes: g.DecideSupersedes,
+		DecideRecurrent:  g.DecideRecurrent,
 	}
 }
 
