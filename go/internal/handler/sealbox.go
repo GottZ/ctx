@@ -250,9 +250,10 @@ const oauthClientSecretSuffix = ".client_secret"
 // the one write /api/secrets keeps in those name spaces: the server-admin
 // replacing the client secret of a registered OAuth provider. There is no
 // other way to rotate it — oauth-provider-create seals it once, and there is
-// no update action. The provider and its sealed secret must exist in
-// _global: a new name, any other name, DELETE and every reference stay
-// refused. Only the server-admin writes _global (mutationScope), and it
+// no update action. The provider must be a confidential client (a public one,
+// token_auth none, has no secret the login reads) and its sealed secret must
+// exist in _global: a new name, any other name, DELETE and every reference
+// stay refused. Only the server-admin writes _global (mutationScope), and it
 // registers the providers itself. The SSO callback opens the secret per
 // login, so the next login sends the new value.
 func (h *SecretsHandler) oauthClientSecretRotation(r *http.Request, name string) (bool, error) {
@@ -264,7 +265,8 @@ func (h *SecretsHandler) oauthClientSecretRotation(r *http.Request, name string)
 	if !ok {
 		return false, nil
 	}
-	if _, found, err := store.GetOAuthProviderBySlug(r.Context(), h.pool, slug); err != nil || !found {
+	p, found, err := store.GetOAuthProviderBySlug(r.Context(), h.pool, slug)
+	if err != nil || !found || p.TokenAuth == "none" {
 		return false, err
 	}
 	return store.SecretExists(r.Context(), h.pool, name, store.GlobalScope)

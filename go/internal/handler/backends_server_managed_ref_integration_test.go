@@ -388,16 +388,42 @@ func TestAServerManagedSecretIsNoReference(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("put: %v", err)
 		}
+		// A public client registered over a client secret left from before
+		// (registration leaves it), and a confidential provider whose secret
+		// is gone (a DELETE through /api/secrets could do that before).
+		nonce, ct, err = box.Seal("oauth_provider.smrpub.client_secret", store.GlobalScope, []byte("left-from-before"))
+		if err != nil {
+			t.Fatalf("seal: %v", err)
+		}
+		if err := pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
+			_, err := store.PutSecret(ctx, tx, "oauth_provider.smrpub.client_secret", store.GlobalScope, nonce, ct, 1, nil)
+			return err
+		}); err != nil {
+			t.Fatalf("put: %v", err)
+		}
 		if _, err := store.CreateOAuthProvider(ctx, pool, box, store.CreateOAuthProviderSpec{
 			Slug: "smrpub", Type: "oidc", DisplayName: "SMR public", Issuer: idp.srv.URL, ClientID: "pub",
 			TokenAuth: "none", RedirectBase: ssoRedirectBase, SingleTenantIssuer: true,
 		}); err != nil {
 			t.Fatalf("create public provider: %v", err)
 		}
+		if _, err := store.CreateOAuthProvider(ctx, pool, box, store.CreateOAuthProviderSpec{
+			Slug: "smrgone", Type: "oidc", DisplayName: "SMR gone", Issuer: idp.srv.URL, ClientID: "gone",
+			ClientSecret: "client-secret-of-smrgone", RedirectBase: ssoRedirectBase, SingleTenantIssuer: true,
+		}); err != nil {
+			t.Fatalf("create provider: %v", err)
+		}
+		if err := pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
+			_, err := store.DeleteSecret(ctx, tx, "oauth_provider.smrgone.client_secret", store.GlobalScope, nil)
+			return err
+		}); err != nil {
+			t.Fatalf("delete: %v", err)
+		}
 		for _, tc := range []struct{ name, why string }{
 			{"oauth_provider.nope.client_secret", "no provider, no secret"},
 			{"oauth_provider.smr.client_secret", "a secret without a provider"},
-			{"oauth_provider.smrpub.client_secret", "a provider without a secret (public client)"},
+			{"oauth_provider.smrpub.client_secret", "a public client's provider over a secret left from before"},
+			{"oauth_provider.smrgone.client_secret", "a confidential provider whose secret is gone"},
 			{other, "another name under the prefix"},
 		} {
 			had, _ := store.SecretExists(ctx, pool, tc.name, store.GlobalScope)
