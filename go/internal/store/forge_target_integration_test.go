@@ -35,17 +35,17 @@ func TestATokenSetHoldsTheProjectAgainstAPatchOfItsTarget(t *testing.T) {
 	}
 
 	// The token writer's transaction as forge.SyncManager.SetToken runs it
-	// (secret row, target check, ref), held open after the check.
+	// (gate and target check, secret row, ref), held open after the secret.
 	tx, err := pool.Begin(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	name := "forge.token." + p.ID
-	if _, err := store.PutSecret(ctx, tx, name, p.Scope, []byte("nonce"), []byte("sealed"), 1, nil); err != nil {
+	if err := store.LockForgeTarget(ctx, tx, p.ID, p.Forge); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.LockForgeTarget(ctx, tx, p.ID, p.Forge); err != nil {
+	if _, err := store.PutSecret(ctx, tx, name, p.Scope, []byte("nonce"), []byte("sealed"), 1, nil); err != nil {
 		t.Fatal(err)
 	}
 

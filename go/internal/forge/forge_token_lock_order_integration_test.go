@@ -1,0 +1,249 @@
+//go:build integration
+
+// The writers of a project's forge token take their locks in one order —
+// the request's gate, the project row, then the token's secret row: the
+// token set (SyncManager.SetToken), the PATCH that drops a token
+// (store.UpdateProject) and the project delete (store.DeleteProject).
+// Before, the token set and the delete took the secret row first and the
+// PATCH locked the secret row only when it was visible: a PATCH that met two
+// token sets of a project's first token ended in a deadlock (40P01, a 500 for
+// the request PostgreSQL rolled back), a PATCH that met a token rotation did
+// so as soon as its secret lock went, and a delete that waited behind a first
+// token set left that token's sealed secret behind with no project naming it.
+//
+// Each test holds the project row in a transaction of its own while the
+// writers queue up behind it in a known order, then lets them go.
+//
+//	go test -tags=integration ./internal/forge/ -run 'TestTwoTokenSetsAndAPatch|TestATokenRotationAndAPatch|TestADeleteBehindATokenSet' -count=1 -v
+package forge
+
+import (
+	"context"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/GottZ/ctx/internal/sealbox"
+	"github.com/GottZ/ctx/internal/store"
+	"github.com/GottZ/ctx/internal/testdb"
+)
+
+const (
+	lockOrderA = "https://forge-a.example.com/api/v3"
+	lockOrderB = "https://forge-b.example.com/api/v3"
+)
+
+func lockOrderForge(base string) json.RawMessage {
+	return json.RawMessage(`{"kind":"github","owner":"o","repo":"r","api_base":"` + base + `"}`)
+}
+
+// lockOrderEnv is a sync manager with a sealbox over a fresh database.
+func lockOrderEnv(t *testing.T) (*pgxpool.Pool, *SyncManager) {
+	t.Helper()
+	pool := testdb.SetupTestDB(t)
+	box, err := sealbox.New(hex.EncodeToString([]byte(strings.Repeat("o", 32))), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := mgr(pool, okTenant, okPolicy, nil, nil)
+	m.openBox = func() (*sealbox.Box, error) { return box, nil }
+	return pool, m
+}
+
+// lockOrderProject is a project against forge A, as its row reads.
+func lockOrderProject(t *testing.T, pool *pgxpool.Pool, slug string) store.ProjectRow {
+	t.Helper()
+	ctx := context.Background()
+	p := seedIFProject(t, pool, slug)
+	if _, _, err := store.UpdateProject(ctx, pool, p.ID, nil, lockOrderForge(lockOrderA)); err != nil {
+		t.Fatal(err)
+	}
+	row, err := store.GetProjectByID(ctx, pool, p.ID)
+	if err != nil || row == nil {
+		t.Fatalf("project row: %v", err)
+	}
+	return *row
+}
+
+// holdProject locks the project row in a transaction of the test's own; the
+// returned func lets it go.
+func holdProject(t *testing.T, pool *pgxpool.Pool, id string) func() {
+	t.Helper()
+	ctx := context.Background()
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec(ctx, `SELECT 1 FROM context_projects WHERE id = $1::uuid FOR UPDATE`, id); err != nil {
+		_ = tx.Rollback(ctx)
+		t.Fatal(err)
+	}
+	released := false
+	t.Cleanup(func() {
+		if !released {
+			_ = tx.Rollback(ctx)
+		}
+	})
+	return func() {
+		released = true
+		if err := tx.Commit(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// waitForLockWaiters waits until n sessions of the test's database wait for
+// a lock.
+func waitForLockWaiters(t *testing.T, pool *pgxpool.Pool, n int) {
+	t.Helper()
+	got := 0
+	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+		if err := pool.QueryRow(context.Background(), `SELECT count(*) FROM pg_stat_activity
+			  WHERE datname = current_database() AND wait_event_type = 'Lock'`).Scan(&got); err != nil {
+			t.Fatal(err)
+		}
+		if got >= n {
+			return
+		}
+	}
+	t.Fatalf("%d session(s) wait for a lock, want %d", got, n)
+}
+
+func isDeadlock(err error) bool {
+	var pe *pgconn.PgError
+	return errors.As(err, &pe) && pe.Code == "40P01"
+}
+
+// tokenState is the project's token ref and the count of its sealed secrets.
+func tokenState(t *testing.T, pool *pgxpool.Pool, p store.ProjectRow) (ref *string, secrets int) {
+	t.Helper()
+	err := pool.QueryRow(context.Background(), `SELECT
+		  (SELECT token_secret FROM context_projects WHERE id = $1::uuid),
+		  (SELECT count(*) FROM context_secrets WHERE scope = $2 AND name = $3)`,
+		p.ID, p.Scope, "forge.token."+p.ID).Scan(&ref, &secrets)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		t.Fatal(err)
+	}
+	return ref, secrets
+}
+
+type patchResult struct {
+	dropped bool
+	err     error
+}
+
+// patchToB is what PATCH /api/project/{id} writes after validateForge.
+func patchToB(pool *pgxpool.Pool, id string) <-chan patchResult {
+	done := make(chan patchResult, 1)
+	go func() {
+		_, dropped, err := store.UpdateProject(context.Background(), pool, id, nil, lockOrderForge(lockOrderB))
+		done <- patchResult{dropped, err}
+	}()
+	return done
+}
+
+func setToken(m *SyncManager, p store.ProjectRow, token string) <-chan error {
+	done := make(chan error, 1)
+	go func() { done <- m.SetToken(context.Background(), p, token) }()
+	return done
+}
+
+// A PATCH to another target between two token sets of a project's first
+// token: the first token set commits, the PATCH drops its token, the second
+// token set finds the target changed. No deadlock, nothing left behind.
+func TestTwoTokenSetsAndAPatchOfOneProjectEndWithoutADeadlock(t *testing.T) {
+	pool, m := lockOrderEnv(t)
+	for i := 0; i < 5; i++ {
+		t.Run(fmt.Sprint(i), func(t *testing.T) {
+			p := lockOrderProject(t, pool, fmt.Sprintf("lotwo%d", i))
+			release := holdProject(t, pool, p.ID)
+			first := setToken(m, p, "first-token-for-a")
+			waitForLockWaiters(t, pool, 1)
+			patch := patchToB(pool, p.ID)
+			waitForLockWaiters(t, pool, 2)
+			second := setToken(m, p, "second-token-for-a")
+			waitForLockWaiters(t, pool, 3)
+			release()
+			errFirst, pr, errSecond := <-first, <-patch, <-second
+			if isDeadlock(errFirst) || isDeadlock(pr.err) || isDeadlock(errSecond) {
+				t.Fatalf("deadlock: first token set %v, PATCH %v, second token set %v", errFirst, pr.err, errSecond)
+			}
+			if errFirst != nil || pr.err != nil || !pr.dropped || !errors.Is(errSecond, store.ErrForgeTargetChanged) {
+				t.Errorf("first token set %v, PATCH dropped %v (%v), second token set %v — want nil, a dropped token, ErrForgeTargetChanged",
+					errFirst, pr.dropped, pr.err, errSecond)
+			}
+			if ref, n := tokenState(t, pool, p); ref != nil || n != 0 {
+				t.Errorf("after the three writes: token ref %v, %d sealed secret(s) — want none", ref, n)
+			}
+		})
+	}
+}
+
+// A token rotation that queues behind a PATCH to another target: the PATCH
+// drops the old token, the rotation finds the target changed. Before the
+// order was one, the PATCH held the project row and waited for the secret
+// row the rotation held while it waited for the project row (40P01) unless
+// the PATCH had locked the secret row first.
+func TestATokenRotationAndAPatchEndWithoutADeadlock(t *testing.T) {
+	pool, m := lockOrderEnv(t)
+	for i := 0; i < 5; i++ {
+		t.Run(fmt.Sprint(i), func(t *testing.T) {
+			p := lockOrderProject(t, pool, fmt.Sprintf("lorot%d", i))
+			if err := m.SetToken(context.Background(), p, "old-token-for-a"); err != nil {
+				t.Fatal(err)
+			}
+			release := holdProject(t, pool, p.ID)
+			patch := patchToB(pool, p.ID)
+			waitForLockWaiters(t, pool, 1)
+			rotation := setToken(m, p, "rotated-token-for-a")
+			waitForLockWaiters(t, pool, 2)
+			release()
+			pr, errRotation := <-patch, <-rotation
+			if isDeadlock(pr.err) || isDeadlock(errRotation) {
+				t.Fatalf("deadlock: PATCH %v, rotation %v", pr.err, errRotation)
+			}
+			if pr.err != nil || !pr.dropped || !errors.Is(errRotation, store.ErrForgeTargetChanged) {
+				t.Errorf("PATCH dropped %v (%v), rotation %v — want a dropped token and ErrForgeTargetChanged", pr.dropped, pr.err, errRotation)
+			}
+			if ref, n := tokenState(t, pool, p); ref != nil || n != 0 {
+				t.Errorf("after the PATCH and the rotation: token ref %v, %d sealed secret(s) — want none", ref, n)
+			}
+		})
+	}
+}
+
+// A project delete that queues behind the token set of the project's first
+// token drains that token's sealed secret with the project.
+func TestADeleteBehindATokenSetLeavesNoSecret(t *testing.T) {
+	pool, m := lockOrderEnv(t)
+	p := lockOrderProject(t, pool, "lodel")
+	release := holdProject(t, pool, p.ID)
+	set := setToken(m, p, "token-for-a")
+	waitForLockWaiters(t, pool, 1)
+	deleted := make(chan error, 1)
+	go func() {
+		_, err := store.DeleteProject(context.Background(), pool, p.ID)
+		deleted <- err
+	}()
+	waitForLockWaiters(t, pool, 2)
+	release()
+	errSet, errDelete := <-set, <-deleted
+	if errSet != nil || errDelete != nil {
+		t.Fatalf("token set %v, delete %v — want both done", errSet, errDelete)
+	}
+	got, err := store.GetProjectByID(context.Background(), pool, p.ID)
+	if err != nil || got != nil {
+		t.Fatalf("project after the delete: %v %v, want none", got, err)
+	}
+	if _, n := tokenState(t, pool, p); n != 0 {
+		t.Errorf("sealed secrets of the deleted project: %d, want 0", n)
+	}
+}

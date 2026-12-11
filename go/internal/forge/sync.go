@@ -237,7 +237,10 @@ func (m *SyncManager) SetPush(fn PushFunc) { m.push = fn }
 //
 // The token is for the forge target of project, the row the caller read: when
 // a PATCH changed the target since (store.UpdateProject drops a token then),
-// nothing is written and the answer is store.ErrForgeTargetChanged.
+// nothing is written and the answer is store.ErrForgeTargetChanged. The
+// transaction takes the request's gate and the project row
+// (store.LockForgeTarget) before the secret row, the order of every writer
+// of the token (store.dropsForgeToken, store.DeleteProject).
 func (m *SyncManager) SetToken(ctx context.Context, project store.ProjectRow, plaintext string) error {
 	if plaintext == "" {
 		return fmt.Errorf("token is required")
@@ -252,11 +255,11 @@ func (m *SyncManager) SetToken(ctx context.Context, project store.ProjectRow, pl
 		return fmt.Errorf("seal token: %w", err)
 	}
 	return pgxdb.Write(ctx, m.pool, pgxdb.Stages{}, func(tx pgx.Tx) error {
-		if _, err := store.PutSecret(ctx, tx, name, project.Scope, nonce, ct, 1, nzp(project.CreatedBy)); err != nil {
-			return fmt.Errorf("persist token: %w", err)
-		}
 		if err := store.LockForgeTarget(ctx, tx, project.ID, project.Forge); err != nil {
 			return err
+		}
+		if _, err := store.PutSecret(ctx, tx, name, project.Scope, nonce, ct, 1, nzp(project.CreatedBy)); err != nil {
+			return fmt.Errorf("persist token: %w", err)
 		}
 		return store.SetProjectToken(ctx, tx, project.ID, name)
 	})

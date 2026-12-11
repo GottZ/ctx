@@ -86,15 +86,21 @@ func SameForgeTarget(a, b json.RawMessage) bool {
 	return okA && okB && ta == tb
 }
 
-// LockForgeTarget locks the project row and answers ErrForgeTargetChanged
-// when its forge config names another target than seen, the value the
-// caller read before it opened tx, or when the project is gone. The token's
-// writer (forge.SyncManager.SetToken) calls it after the sealed secret's
-// row and before it records the ref: a PATCH that changed the target in
-// between (UpdateProject drops a token there) would otherwise get a token
-// set for the target the caller read, and a project deleted in between a
-// secret no project names.
+// LockForgeTarget takes the request's gate (holdRequestKey) and the project
+// row, and answers ErrForgeTargetChanged when the row's forge config names
+// another target than seen, the value the caller read before it opened tx,
+// or when the project is gone. The token's writer (forge.SyncManager.SetToken)
+// calls it first, before the sealed secret's row: every writer of the token
+// locks the gate, then the project row, then the secret row
+// (dropsForgeToken, DeleteProject), so they queue on the project row instead
+// of each holding a row the other waits for. Without it a PATCH that changed
+// the target in between (UpdateProject drops a token there) would get a
+// token set for the target the caller read, and a project deleted in
+// between a secret no project names.
 func LockForgeTarget(ctx context.Context, tx pgx.Tx, projectID string, seen json.RawMessage) error {
+	if err := holdRequestKey(ctx, tx); err != nil {
+		return err
+	}
 	var stored json.RawMessage
 	err := tx.QueryRow(ctx, `SELECT forge FROM context_projects WHERE id = $1::uuid FOR UPDATE`, projectID).Scan(&stored)
 	switch {
