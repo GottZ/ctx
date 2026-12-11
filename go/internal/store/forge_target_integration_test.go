@@ -66,9 +66,14 @@ func TestATokenSetHoldsTheProjectAgainstAPatchOfItsTarget(t *testing.T) {
 			t.Fatalf("the PATCH finished while the token set held the project (dropped %v, %v), want it to wait", r.dropped, r.err)
 		default:
 		}
+		// Three connections of the pool at most (the token set, the PATCH,
+		// this probe), and a deadline on the probe all the same.
 		var n int
-		if err := pool.QueryRow(ctx, `SELECT count(*) FROM pg_stat_activity
-			  WHERE datname = current_database() AND wait_event_type = 'Lock'`).Scan(&n); err != nil {
+		qctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		err := pool.QueryRow(qctx, `SELECT count(*) FROM pg_stat_activity
+			  WHERE datname = current_database() AND wait_event_type = 'Lock'`).Scan(&n)
+		cancel()
+		if err != nil {
 			t.Fatal(err)
 		}
 		waited = n > 0
@@ -82,7 +87,12 @@ func TestATokenSetHoldsTheProjectAgainstAPatchOfItsTarget(t *testing.T) {
 	if err := tx.Commit(ctx); err != nil {
 		t.Fatal(err)
 	}
-	r := <-done
+	var r result
+	select {
+	case r = <-done:
+	case <-time.After(30 * time.Second):
+		t.Fatal("the PATCH did not finish within 30 s after the token set")
+	}
 	if r.err != nil || !r.dropped {
 		t.Fatalf("the PATCH after the token set: dropped %v, %v — want the token dropped", r.dropped, r.err)
 	}

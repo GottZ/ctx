@@ -73,12 +73,28 @@ func lockOrderProject(t *testing.T, pool *pgxpool.Pool, slug string) store.Proje
 	return *row
 }
 
-// holdProject locks the project row in a transaction of the test's own; the
-// returned func lets it go.
+// dedicatedConn is a connection outside the pool the code under test uses:
+// the pool holds max(4, NumCPU) connections, and the writers of a test take
+// up to three of them — a holder or an observer from the same pool would wait
+// for a fifth on a runner with four CPUs and never reach its deadline.
+func dedicatedConn(t *testing.T, pool *pgxpool.Pool) *pgx.Conn {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	c, err := pgx.ConnectConfig(ctx, pool.Config().ConnConfig.Copy())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = c.Close(context.Background()) })
+	return c
+}
+
+// holdProject locks the project row in a transaction on a connection of the
+// test's own; the returned func lets it go.
 func holdProject(t *testing.T, pool *pgxpool.Pool, id string) func() {
 	t.Helper()
 	ctx := context.Background()
-	tx, err := pool.Begin(ctx)
+	tx, err := dedicatedConn(t, pool).Begin(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -100,14 +116,25 @@ func holdProject(t *testing.T, pool *pgxpool.Pool, id string) func() {
 	}
 }
 
-// waitForLockWaiters waits until n sessions of the test's database wait for
-// a lock.
-func waitForLockWaiters(t *testing.T, pool *pgxpool.Pool, n int) {
+// lockWatcher counts the sessions of the test's database that wait for a
+// lock, on a connection of its own.
+type lockWatcher struct{ conn *pgx.Conn }
+
+func newLockWatcher(t *testing.T, pool *pgxpool.Pool) lockWatcher {
+	t.Helper()
+	return lockWatcher{dedicatedConn(t, pool)}
+}
+
+// wait waits until n sessions wait for a lock; every probe has a deadline.
+func (w lockWatcher) wait(t *testing.T, n int) {
 	t.Helper()
 	got := 0
 	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
-		if err := pool.QueryRow(context.Background(), `SELECT count(*) FROM pg_stat_activity
-			  WHERE datname = current_database() AND wait_event_type = 'Lock'`).Scan(&got); err != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		err := w.conn.QueryRow(ctx, `SELECT count(*) FROM pg_stat_activity
+			  WHERE datname = current_database() AND wait_event_type = 'Lock'`).Scan(&got)
+		cancel()
+		if err != nil {
 			t.Fatal(err)
 		}
 		if got >= n {
@@ -115,6 +142,18 @@ func waitForLockWaiters(t *testing.T, pool *pgxpool.Pool, n int) {
 		}
 	}
 	t.Fatalf("%d session(s) wait for a lock, want %d", got, n)
+}
+
+// within receives from c, or fails the test after 30 s.
+func within[T any](t *testing.T, what string, c <-chan T) T {
+	t.Helper()
+	select {
+	case v := <-c:
+		return v
+	case <-time.After(30 * time.Second):
+		t.Fatalf("%s did not finish within 30 s", what)
+		panic("unreachable")
+	}
 }
 
 func isDeadlock(err error) bool {
@@ -161,18 +200,19 @@ func setToken(m *SyncManager, p store.ProjectRow, token string) <-chan error {
 // token set finds the target changed. No deadlock, nothing left behind.
 func TestTwoTokenSetsAndAPatchOfOneProjectEndWithoutADeadlock(t *testing.T) {
 	pool, m := lockOrderEnv(t)
+	w := newLockWatcher(t, pool)
 	for i := 0; i < 5; i++ {
 		t.Run(fmt.Sprint(i), func(t *testing.T) {
 			p := lockOrderProject(t, pool, fmt.Sprintf("lotwo%d", i))
 			release := holdProject(t, pool, p.ID)
 			first := setToken(m, p, "first-token-for-a")
-			waitForLockWaiters(t, pool, 1)
+			w.wait(t, 1)
 			patch := patchToB(pool, p.ID)
-			waitForLockWaiters(t, pool, 2)
+			w.wait(t, 2)
 			second := setToken(m, p, "second-token-for-a")
-			waitForLockWaiters(t, pool, 3)
+			w.wait(t, 3)
 			release()
-			errFirst, pr, errSecond := <-first, <-patch, <-second
+			errFirst, pr, errSecond := within(t, "first token set", first), within(t, "PATCH", patch), within(t, "second token set", second)
 			if isDeadlock(errFirst) || isDeadlock(pr.err) || isDeadlock(errSecond) {
 				t.Fatalf("deadlock: first token set %v, PATCH %v, second token set %v", errFirst, pr.err, errSecond)
 			}
@@ -194,6 +234,7 @@ func TestTwoTokenSetsAndAPatchOfOneProjectEndWithoutADeadlock(t *testing.T) {
 // the PATCH had locked the secret row first.
 func TestATokenRotationAndAPatchEndWithoutADeadlock(t *testing.T) {
 	pool, m := lockOrderEnv(t)
+	w := newLockWatcher(t, pool)
 	for i := 0; i < 5; i++ {
 		t.Run(fmt.Sprint(i), func(t *testing.T) {
 			p := lockOrderProject(t, pool, fmt.Sprintf("lorot%d", i))
@@ -202,11 +243,11 @@ func TestATokenRotationAndAPatchEndWithoutADeadlock(t *testing.T) {
 			}
 			release := holdProject(t, pool, p.ID)
 			patch := patchToB(pool, p.ID)
-			waitForLockWaiters(t, pool, 1)
+			w.wait(t, 1)
 			rotation := setToken(m, p, "rotated-token-for-a")
-			waitForLockWaiters(t, pool, 2)
+			w.wait(t, 2)
 			release()
-			pr, errRotation := <-patch, <-rotation
+			pr, errRotation := within(t, "PATCH", patch), within(t, "rotation", rotation)
 			if isDeadlock(pr.err) || isDeadlock(errRotation) {
 				t.Fatalf("deadlock: PATCH %v, rotation %v", pr.err, errRotation)
 			}
@@ -224,18 +265,19 @@ func TestATokenRotationAndAPatchEndWithoutADeadlock(t *testing.T) {
 // token drains that token's sealed secret with the project.
 func TestADeleteBehindATokenSetLeavesNoSecret(t *testing.T) {
 	pool, m := lockOrderEnv(t)
+	w := newLockWatcher(t, pool)
 	p := lockOrderProject(t, pool, "lodel")
 	release := holdProject(t, pool, p.ID)
 	set := setToken(m, p, "token-for-a")
-	waitForLockWaiters(t, pool, 1)
+	w.wait(t, 1)
 	deleted := make(chan error, 1)
 	go func() {
 		_, err := store.DeleteProject(context.Background(), pool, p.ID)
 		deleted <- err
 	}()
-	waitForLockWaiters(t, pool, 2)
+	w.wait(t, 2)
 	release()
-	errSet, errDelete := <-set, <-deleted
+	errSet, errDelete := within(t, "token set", set), within(t, "delete", (<-chan error)(deleted))
 	if errSet != nil || errDelete != nil {
 		t.Fatalf("token set %v, delete %v — want both done", errSet, errDelete)
 	}
