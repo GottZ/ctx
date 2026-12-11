@@ -479,6 +479,9 @@ func TestFloorTitleMatchContainmentThatCutsANumber(t *testing.T) {
 		{"version", "ctx v5.7", []string{"ctx v5.70.1", "ctx v5.71", "a", "ctx v5.7"}},
 		{"date without separators", "Orbit report 202608", []string{"Orbit report 20260813", "a", "Orbit report 202608"}},
 		{"a longer number before the match", "7 notes", []string{"17 notes", "27 notes", "a", "7 notes"}},
+		// A digit is any Unicode decimal digit, not only ASCII: NFKC leaves
+		// Arabic-Indic digits as they are.
+		{"Arabic-Indic digits", "part ١٢٧", []string{"part ١٢٧٠", "a", "part ١٢٧"}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			out := floorTitleMatch(titleFloorList(c.titles...), c.q, nil)
@@ -508,6 +511,10 @@ func TestFloorTitleMatchContainmentThatCutsANumber(t *testing.T) {
 		{"a letter behind the number", "part 12", []string{"part 12a", "a", "part 12"}},
 		{"a number behind a letter", "Plan B", []string{"Plan B2", "a", "Plan B"}},
 		{"a number before a letter", "K monitor review", []string{"4K monitor review", "a", "K monitor review"}},
+		{"a letter before a number that starts the question", "7 notes", []string{"x7 notes", "a", "7 notes"}},
+		// ❶ is a number (unicode.IsNumber) but no decimal digit, and NFKC
+		// leaves it as it is: it cuts no number.
+		{"a numeral that is no digit", "part 1", []string{"part 1❶", "a", "part 1"}},
 		{"behind a leading phrase, more letters", "show me Backup", []string{"Backupstrategie 2026", "a", "Backup"}},
 	} {
 		t.Run("contained: "+c.name, func(t *testing.T) {
