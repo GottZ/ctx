@@ -89,7 +89,7 @@ func TestARefusedForgeConfigShowsOnTheProject(t *testing.T) {
 			// /api/project/{id} writes after validateForge) lets the next run
 			// leave the error state: a run that syncs clears it.
 			valid := json.RawMessage(`{"kind":"github","owner":"o","repo":"r","api_base":"` + fakeRowAPIBase + `"}`)
-			if _, err := store.UpdateProject(ctx, e.pool, e.proj.ID, nil, valid); err != nil {
+			if _, _, err := store.UpdateProject(ctx, e.pool, e.proj.ID, nil, valid); err != nil {
 				t.Fatal(err)
 			}
 			st, got = run(t)

@@ -187,9 +187,11 @@ func ResolveSecret(ctx context.Context, pool *pgxpool.Pool, box *sealbox.Box, na
 	return plaintext, nil
 }
 
-// SealedSecret is the full sealed row, read ONLY by the §3.6 master-key
-// re-encrypt sweep (settings.ReencryptSweep). Every other read surface goes
-// through ListSecretMeta (metadata-only) or ResolveSecret (single row).
+// SealedSecret is the full sealed row, read by the §3.6 master-key
+// re-encrypt sweep (settings.ReencryptSweep) and, for one project's forge
+// token, by ProjectToken (the sync run opens it in memory). Every other read
+// surface goes through ListSecretMeta (metadata-only) or ResolveSecret
+// (single row).
 type SealedSecret struct {
 	Name       string
 	Scope      string

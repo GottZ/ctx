@@ -337,7 +337,7 @@ func (h *ProjectHandler) HandlePatch(w http.ResponseWriter, r *http.Request) {
 		req.Forge = forge
 	}
 
-	updated, err := store.UpdateProject(ctx, h.pool, row.ID, req.DisplayName, req.Forge)
+	updated, tokenDropped, err := store.UpdateProject(ctx, h.pool, row.ID, req.DisplayName, req.Forge)
 	if err != nil {
 		internalError(w, ctx, "project: patch error", err)
 		return
@@ -346,8 +346,18 @@ func (h *ProjectHandler) HandlePatch(w http.ResponseWriter, r *http.Request) {
 		projectNotFound(w) // vanished between load and update
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"success": true, "project": updated})
+	// A forge that names another target (API base, owner or repo) drops the
+	// token set for the old one (store.UpdateProject); the answer says so.
+	resp := map[string]any{"success": true, "project": updated, "token_dropped": tokenDropped}
+	if tokenDropped {
+		resp["note"] = forgeTokenDroppedNote
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
+
+// forgeTokenDroppedNote is the PATCH answer's note when the forge write
+// dropped the project's token.
+const forgeTokenDroppedNote = "the forge token was set for another forge target (api_base, owner or repo) and has been removed; set a token for the new target with forge-token-set"
 
 // HandleDelete implements DELETE /api/project/{id} — removes the register row
 // (sync_runs CASCADE); the project's blocks AND its tenant scope survive

@@ -22,10 +22,11 @@ import (
 
 	"github.com/GottZ/ctx/internal/httpx"
 	"github.com/GottZ/ctx/internal/ssrfguard"
+	"github.com/GottZ/ctx/internal/store"
 )
 
 const (
-	defaultAPIBase = "https://api.github.com"
+	defaultAPIBase = store.ForgeDefaultAPIBase
 	perPage        = 100 // §6.1 budget: max page size = fewest requests for 10k+ issues
 	// bodyCap bounds one response read (defense against a hostile/huge body; a
 	// 100-issue page is well under this).

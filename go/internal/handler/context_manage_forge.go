@@ -92,6 +92,12 @@ func (h *ManageHandler) handleForgeTokenSet(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	if err := h.forge.SetToken(r.Context(), *row, d.Token); err != nil {
+		if errors.Is(err, store.ErrForgeTargetChanged) {
+			// A PATCH changed the forge target between the read above and the
+			// token's write: the token is for the target this caller read.
+			writeJSON(w, http.StatusConflict, map[string]any{"success": false, "error": "the project's forge target changed while the token was set; read the project and set the token again"})
+			return
+		}
 		// Never surface the error detail (may embed sealbox/secret context, §5.4).
 		logRequestError(r.Context(), "forge: token-set failed", "project", row.ID, "error", err, "request_id", RequestIDFromContext(r.Context()))
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": "failed to set token"})

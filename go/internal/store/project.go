@@ -265,8 +265,20 @@ func CreateProject(ctx context.Context, pool *pgxpool.Pool, p CreateProjectParam
 // argument leaves the column unchanged (COALESCE). scope / tenant_id /
 // webhook_secret_ref are NOT reachable here by construction — the handler rejects
 // those keys 422 before ever calling this, and this statement does not name them.
-// Returns the updated row, or (nil, nil) if the id vanished (404).
-func UpdateProject(ctx context.Context, pool *pgxpool.Pool, id string, displayName *string, forge json.RawMessage) (*ProjectRow, error) {
+// Returns the updated row, or (nil, false, nil) if the id vanished (404).
+//
+// The project's forge token belongs to the forge target it was set for
+// (SameForgeTarget: the API base in its normal form, owner and repo): a
+// forge value that names another target drops it in the same transaction —
+// token_secret goes NULL and the project's own sealed secret
+// ('forge.token.<id>', the one DeleteProject drains) is deleted — and
+// tokenDropped says so. The project then syncs as a project without a token
+// does. Before, the token stayed, and the next sync sent it to the new
+// api_base: whoever could change the forge config could have a token another
+// admin had set sent to a host of their choice, or used on another
+// repository. A token is set only with forge-token-set (and a fresh
+// project-provision), so a write here never carries a new one.
+func UpdateProject(ctx context.Context, pool *pgxpool.Pool, id string, displayName *string, forge json.RawMessage) (row *ProjectRow, tokenDropped bool, err error) {
 	var forgeArg any
 	if len(forge) > 0 {
 		forgeArg = string(forge)
@@ -275,16 +287,65 @@ func UpdateProject(ctx context.Context, pool *pgxpool.Pool, id string, displayNa
 	if displayName != nil {
 		dnArg = *displayName
 	}
-	p, err := scanProject(pool.QueryRow(ctx,
-		`UPDATE context_projects
-		    SET display_name = COALESCE($2, display_name),
-		        forge        = COALESCE($3::jsonb, forge)
-		  WHERE id = $1::uuid
-		 RETURNING `+projectSelect, id, dnArg, forgeArg))
-	if err != nil {
-		return nil, err
+	if err := pgxdb.Write(ctx, pool,
+		pgxdb.Stages{Begin: "store: update project begin", Commit: "store: update project commit"},
+		func(tx pgx.Tx) error {
+			drop := false
+			if forgeArg != nil {
+				var err error
+				if drop, err = dropsForgeToken(ctx, tx, id, forge); err != nil {
+					return err
+				}
+			}
+			var err error
+			row, err = scanProject(tx.QueryRow(ctx,
+				`UPDATE context_projects
+				    SET display_name = COALESCE($2, display_name),
+				        forge        = COALESCE($3::jsonb, forge),
+				        token_secret = CASE WHEN $4 THEN NULL ELSE token_secret END
+				  WHERE id = $1::uuid
+				 RETURNING `+projectSelect, id, dnArg, forgeArg, drop))
+			tokenDropped = drop && row != nil
+			return err
+		}); err != nil {
+		return nil, false, err
 	}
-	return p, nil
+	return row, tokenDropped, nil
+}
+
+// dropsForgeToken decides, under the project's row lock, whether writing
+// forge drops the project's token (UpdateProject), and deletes the sealed
+// secret when it does. It takes the request's gate (holdRequestKey), then
+// the project row, then the secret row — the order of every writer of the
+// token (forge.SyncManager.SetToken through LockForgeTarget, DeleteProject):
+// a token set or a delete that meets this write queues on the project row
+// behind it, or it behind them. Before, the token set and the delete took the
+// secret row first and this write locked it only when it was visible: a
+// first token not yet committed has none, and a second token set queued
+// behind it met this write in a deadlock.
+func dropsForgeToken(ctx context.Context, tx pgx.Tx, id string, forge json.RawMessage) (bool, error) {
+	name := "forge.token." + id
+	if err := holdRequestKey(ctx, tx); err != nil {
+		return false, err
+	}
+	var scope string
+	var stored json.RawMessage
+	var ref *string
+	err := tx.QueryRow(ctx,
+		`SELECT scope, forge, token_secret FROM context_projects WHERE id = $1::uuid FOR UPDATE`, id).Scan(&scope, &stored, &ref)
+	switch {
+	case errors.Is(err, pgx.ErrNoRows):
+		return false, nil // vanished: the UPDATE finds no row (404)
+	case err != nil:
+		return false, fmt.Errorf("store: update project load: %w", err)
+	case ref == nil || *ref == "" || SameForgeTarget(stored, forge):
+		return false, nil
+	}
+	if _, err := tx.Exec(ctx,
+		`DELETE FROM context_secrets WHERE scope = $1 AND name = $2`, scope, name); err != nil {
+		return false, fmt.Errorf("store: update project drop token: %w", err)
+	}
+	return true, nil
 }
 
 // DeleteProject removes the register row (context_project_sync_runs +
@@ -310,8 +371,16 @@ func DeleteProject(ctx context.Context, pool *pgxpool.Pool, id string) (bool, er
 		func(tx pgx.Tx) error {
 			// Resolve the scope the credentials live in (the project's own scope). A
 			// vanished/malformed id ⇒ nothing to delete (idempotent, no oracle).
+			// The request's gate, then the project row, then the secrets: the
+			// order of every writer of the forge token (LockForgeTarget,
+			// dropsForgeToken). A token set this delete meets commits first, and
+			// the drain below sees its secret; before, the drain ran before a
+			// first token's secret was visible and left it behind.
+			if err := holdRequestKey(ctx, tx); err != nil {
+				return err
+			}
 			var scope string
-			err := tx.QueryRow(ctx, `SELECT scope FROM context_projects WHERE id = $1::uuid`, id).Scan(&scope)
+			err := tx.QueryRow(ctx, `SELECT scope FROM context_projects WHERE id = $1::uuid FOR UPDATE`, id).Scan(&scope)
 			if errors.Is(err, pgx.ErrNoRows) {
 				// Both "nothing to delete" exits committed HERE and handed the
 				// commit error back UNWRAPPED — a form the tail commit does not

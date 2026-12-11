@@ -100,6 +100,9 @@ func (h *WebhookSecretHandler) HandleCreate(w http.ResponseWriter, r *http.Reque
 			h.fail(w, r, "webhook-secret: tx meta", err)
 			return false
 		}
+		if !h.lockProject(w, r, tx, row.ID) {
+			return false
+		}
 		if _, err := store.PutSecret(ctx, tx, name, row.Scope, nonce, ct, 1, actorID(r)); err != nil {
 			if rej := requestKeyGoneReject(err); rej != nil {
 				writeJSONReject(w, rej) // the key was deleted while the request ran (issue #555)
@@ -138,6 +141,9 @@ func (h *WebhookSecretHandler) HandleDelete(w http.ResponseWriter, r *http.Reque
 			h.fail(w, r, "webhook-secret: delete tx meta", err)
 			return false
 		}
+		if !h.lockProject(w, r, tx, row.ID) {
+			return false
+		}
 		if _, err := store.DeleteSecret(ctx, tx, store.WebhookSecretName(row.ID), row.Scope, actorID(r)); err != nil {
 			h.fail(w, r, "webhook-secret: delete secret", err)
 			return false
@@ -151,6 +157,28 @@ func (h *WebhookSecretHandler) HandleDelete(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"success": true})
+}
+
+// lockProject takes the request's gate and the project row before the secret
+// row (store.LockProjectForSecret) — the order of every writer of a project's
+// secret, so a project delete and this write queue on the project row. A
+// project deleted since ownedProject read it is the uniform 404; a key deleted
+// while the request ran is its refusal. false means a response was written.
+func (h *WebhookSecretHandler) lockProject(w http.ResponseWriter, r *http.Request, tx pgx.Tx, id string) bool {
+	ok, err := store.LockProjectForSecret(r.Context(), tx, id)
+	switch {
+	case err != nil:
+		if rej := requestKeyGoneReject(err); rej != nil {
+			writeJSONReject(w, rej) // the key was deleted while the request ran (issue #555)
+			return false
+		}
+		h.fail(w, r, "webhook-secret: lock project", err)
+		return false
+	case !ok:
+		projectNotFound(w)
+		return false
+	}
+	return true
 }
 
 // ownedProject loads {id} and enforces tenant ownership (server-admin always,
