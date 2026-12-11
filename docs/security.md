@@ -105,7 +105,7 @@ SELECT p.id, p.scope FROM context_projects p
     OR (p.webhook_secret_ref IS NOT NULL AND NOT EXISTS (SELECT 1 FROM context_secrets s WHERE s.scope = p.scope AND s.name = p.webhook_secret_ref));
 ```
 
-Set the token again with `forge-token-set` and the webhook key with `POST /api/project/{id}/webhook-secret`; where keys other than the one that set them could write them, set both again — an overwritten value leaves no such trace. A consequence of the reservation: a secret someone stored under a reserved name through `/api/secrets` that no project or provider owns can no longer be rotated or deleted over the API — nothing resolves it, the deletion of its tenant removes it.
+Set the token again with `forge-token-set` and the webhook key with `POST /api/project/{id}/webhook-secret`; where keys other than the one that set them could write them, set both again — an overwritten value leaves no such trace. A consequence of the reservation: a secret someone stored under a reserved name through `/api/secrets` that no project or provider owns can no longer be rotated or deleted over the API, and nothing resolves it. In a tenant's scope the deletion of the tenant removes it. `_global` belongs to no tenant: there `oauth_provider.<slug>.client_secret` goes by registering a provider with that slug and deleting it again (`oauth-provider-create` overwrites the secret, `oauth-provider-delete` removes it with the row), and any other name only by a direct database delete.
 
 **Master key setup** (one-time):
 
