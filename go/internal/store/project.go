@@ -315,9 +315,11 @@ func UpdateProject(ctx context.Context, pool *pgxpool.Pool, id string, displayNa
 
 // dropsForgeToken decides, under the project's row lock, whether writing
 // forge drops the project's token (UpdateProject), and deletes the sealed
-// secret when it does. It takes the request's gate (holdRequestKey), then
-// the project row, then the secret row — the order of every writer of the
-// token (forge.SyncManager.SetToken through LockForgeTarget, DeleteProject):
+// secret when it does. It takes the request's gate (holdRequestKey), the
+// project tenant's gate (holdProjectTenant: a tenant whose delete has begun
+// is ErrTenantOffboarding), then the project row, then the secret row — the
+// order of every writer of the token (forge.SyncManager.SetToken through
+// LockForgeTarget, DeleteProject):
 // a token set or a delete that meets this write queues on the project row
 // behind it, or it behind them. Before, the token set and the delete took the
 // secret row first and this write locked it only when it was visible: a
@@ -326,6 +328,9 @@ func UpdateProject(ctx context.Context, pool *pgxpool.Pool, id string, displayNa
 func dropsForgeToken(ctx context.Context, tx pgx.Tx, id string, forge json.RawMessage) (bool, error) {
 	name := ForgeTokenSecretName(id)
 	if err := holdRequestKey(ctx, tx); err != nil {
+		return false, err
+	}
+	if err := holdProjectTenant(ctx, tx, id); err != nil {
 		return false, err
 	}
 	var scope string
@@ -371,12 +376,20 @@ func DeleteProject(ctx context.Context, pool *pgxpool.Pool, id string) (bool, er
 		func(tx pgx.Tx) error {
 			// Resolve the scope the credentials live in (the project's own scope). A
 			// vanished/malformed id ⇒ nothing to delete (idempotent, no oracle).
-			// The request's gate, then the project row, then the secrets: the
-			// order of every writer of the forge token (LockForgeTarget,
-			// dropsForgeToken). A token set this delete meets commits first, and
-			// the drain below sees its secret; before, the drain ran before a
-			// first token's secret was visible and left it behind.
+			// The request's gate, the project tenant's gate (holdProjectTenant:
+			// a tenant whose delete has begun is ErrTenantOffboarding), then the
+			// project row, then the secrets: the order of every writer of the
+			// forge token (LockForgeTarget, dropsForgeToken). A token set this
+			// delete meets commits first, and the drain below sees its secret;
+			// before, the drain ran before a first token's secret was visible
+			// and left it behind.
 			if err := holdRequestKey(ctx, tx); err != nil {
+				return err
+			}
+			if err := holdProjectTenant(ctx, tx, id); err != nil {
+				if pgxdb.MalformedUUID(err) {
+					return commitThenStop(ctx, tx) // malformed id → no row
+				}
 				return err
 			}
 			var scope string

@@ -339,6 +339,9 @@ func (h *ProjectHandler) HandlePatch(w http.ResponseWriter, r *http.Request) {
 
 	updated, tokenDropped, err := store.UpdateProject(ctx, h.pool, row.ID, req.DisplayName, req.Forge)
 	if err != nil {
+		if refuseTenantOffboarding(w, err) {
+			return
+		}
 		internalError(w, ctx, "project: patch error", err)
 		return
 	}
@@ -376,6 +379,9 @@ func (h *ProjectHandler) HandleDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if _, err := store.DeleteProject(ctx, h.pool, row.ID); err != nil {
+		if refuseTenantOffboarding(w, err) {
+			return
+		}
 		internalError(w, ctx, "project: delete error", err)
 		return
 	}
@@ -383,6 +389,18 @@ func (h *ProjectHandler) HandleDelete(w http.ResponseWriter, r *http.Request) {
 	// entry cannot keep fanning frames for a gone project (§4.5).
 	h.invalidateHub()
 	writeJSON(w, http.StatusOK, map[string]any{"success": true})
+}
+
+// refuseTenantOffboarding answers 409 for a write to a project whose tenant's
+// delete has begun (store.ErrTenantOffboarding: the project tenant's gate of
+// the forge PATCH, the delete and forge-token-set) and reports whether it
+// did. Nothing was written; the delete removes the project.
+func refuseTenantOffboarding(w http.ResponseWriter, err error) bool {
+	if !errors.Is(err, store.ErrTenantOffboarding) {
+		return false
+	}
+	writeJSON(w, http.StatusConflict, map[string]any{"success": false, "error": tenantOffboardingMsg})
+	return true
 }
 
 // ownsProject reports whether ar may administer the given project: a server-admin

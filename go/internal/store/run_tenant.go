@@ -49,7 +49,9 @@ func runTenant(ctx context.Context) string {
 // and a run's write after it finds the tenant no longer active and writes
 // nothing (runTenantActiveSQL). The same queue as the request keys' gate
 // (requestKeyLockSQL): a waiting delete is not passed by new shared holders;
-// a hash collision of two tenants costs waiting, not a wrong answer.
+// a hash collision of two tenants costs waiting, not a wrong answer. The
+// writers of a project's forge token take it for the project's tenant too
+// (holdProjectTenant).
 const runTenantLockSQL = `SELECT pg_advisory_xact_lock_shared(hashtext('ctx:run-tenant'), hashtext($1::uuid::text))`
 
 // runTenantActiveSQL is the run's decision after its gate, in a statement of
@@ -93,6 +95,58 @@ func HoldRunTenant(ctx context.Context, tx pgx.Tx, tenant string) error {
 	default:
 		return fmt.Errorf("store: run tenant gate: %w", activeErr)
 	}
+}
+
+// holdProjectTenant takes, in tx, the gate of the project's tenant
+// (runTenantLockSQL, shared) and answers ErrTenantOffboarding when that
+// tenant's delete has begun; a suspended tenant passes. The writers of a
+// project's forge token take it after the request's gate and before the
+// project row (LockForgeTarget, dropsForgeToken, DeleteProject), for every
+// caller: a server-admin's key is not among the keys the tenant-delete's
+// key step waits for, so before, such a writer held the project row while
+// the key step's foreign-key SET NULL on the creator's key locked the
+// token's secret row and then waited for the project row — on an install
+// whose triggers fire for the secrets first a deadlock, and on every
+// install one for a token set, whose secret write waits for the creator's
+// key row the key step deletes (40P01; PostgreSQL rolled the tenant delete
+// back). The delete's first step (markTenantOffboarding) takes this gate
+// exclusively (as each closing round of the delete does, as its first
+// lock), so it waits for such a writer, and the key step of this tenant,
+// which comes after it, meets none; a writer after that step reads the
+// tenant offboarding here and writes nothing. Not covered: a project whose
+// creator's key the key step of ANOTHER tenant's delete removes (a key of
+// this tenant homed in a scope of that one) — the writer holds this
+// tenant's gate, not that one's. A project that is gone takes no gate:
+// the caller's row lock finds no row either. The project's tenant never
+// changes, so the read without a lock is stable.
+func holdProjectTenant(ctx context.Context, tx pgx.Tx, projectID string) error {
+	var tenant string
+	if err := tx.QueryRow(ctx,
+		`SELECT tenant_id::text FROM context_projects WHERE id = $1::uuid`, projectID).Scan(&tenant); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
+		return err
+	}
+	b := &pgx.Batch{}
+	b.Queue(runTenantLockSQL, tenant)
+	b.Queue(`SELECT status FROM context_tenants WHERE id = $1::uuid`, tenant)
+	br := tx.SendBatch(ctx, b)
+	_, lockErr := br.Exec()
+	var status string
+	statusErr := br.QueryRow().Scan(&status)
+	closeErr := br.Close()
+	switch {
+	case lockErr != nil:
+		return fmt.Errorf("store: project tenant gate: %w", lockErr)
+	case errors.Is(statusErr, pgx.ErrNoRows):
+		return closeErr // the tenant is gone, and its projects with it
+	case statusErr != nil:
+		return fmt.Errorf("store: project tenant gate: %w", statusErr)
+	case status == tenantStatusOffboarding:
+		return ErrTenantOffboarding
+	}
+	return closeErr
 }
 
 // markTenantOffboarding is the prune's first step (issue #547): the tenant's
