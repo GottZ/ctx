@@ -174,6 +174,29 @@ func EvictWebhookEvents(ctx context.Context, pool *pgxpool.Pool, retention time.
 	return int(tag.RowsAffected()), nil
 }
 
+// LockProjectForSecret takes the request's gate (holdRequestKey) and the
+// project row, and answers whether the project still exists. The webhook-secret
+// lifecycle calls it before it writes or deletes the secret: every writer of a
+// project's secret takes the gate, then the project row, then the secret row
+// (LockForgeTarget, dropsForgeToken, DeleteProject), so a project delete and a
+// secret write queue on the project row. Before, the lifecycle took the
+// secret row and then the project row, the opposite of DeleteProject — a
+// rotation and a delete of the same project ended in a deadlock.
+func LockProjectForSecret(ctx context.Context, tx pgx.Tx, projectID string) (bool, error) {
+	if err := holdRequestKey(ctx, tx); err != nil {
+		return false, err
+	}
+	var one int
+	err := tx.QueryRow(ctx, `SELECT 1 FROM context_projects WHERE id = $1::uuid FOR UPDATE`, projectID).Scan(&one)
+	switch {
+	case errors.Is(err, pgx.ErrNoRows):
+		return false, nil
+	case err != nil:
+		return false, fmt.Errorf("webhook: lock project: %w", err)
+	}
+	return true, nil
+}
+
 // SetProjectWebhookSecretRef records the NAME of the sealed webhook secret on the
 // register row (the plaintext never touches context_projects). Called by the
 // webhook-secret lifecycle endpoint in the SAME tx as the PutSecret seal, so the
