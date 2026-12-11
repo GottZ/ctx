@@ -32,8 +32,8 @@ import (
 //     contains a short title, moves nothing;
 //   - any other candidate whose title contains the question (a title made of
 //     one frequent word, "Deploy" beside "Deploy runbook") leaves the order
-//     as it is, unless the match cuts a number ("… part 1270" beside "… part
-//     127"; containsWithoutCuttingANumber); of several candidates whose
+//     as it is, unless every match cuts a number ("… part 1270" beside "…
+//     part 127"; containsWithoutCuttingANumber); of several candidates whose
 //     titles fold to the question (twins:
 //     "Release notes" and "Release notes?"), the one whose title equals the
 //     question as typed (verbatimTitle: case and white space aside, issue

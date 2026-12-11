@@ -74,9 +74,10 @@ when the provider hands one over (``host_call``: the operator granted the entry 
 ``plugins.entries.ctx_checkpoint.mcp_allowlist`` and Hermes registered the tool, so the entry's tool
 filter holds as for the dispatch; 0.17.0). Hermes builds that call's handler with
 the caller's timeout (``hermes_cli/plugins_context.py`` ``call_mcp``) and cancels the call on
-its MCP loop when it runs out (``tools/mcp_tool_loop.py`` ``_run_on_mcp_loop``), which releases
-the RPC lock. Its envelope (``{"ok", "result"|"error", …}``) is read as the dispatch's answer; an
-answer Hermes cut at its 64 KB plugin cap fails the call. A refused grant (``PermissionError``,
+its MCP loop when it runs out (``_run_on_mcp_loop``: ``tools/mcp/runtime.py`` since Hermes 1.0.0,
+``tools/mcp/loop.py`` in 0.23.6, ``tools/mcp_tool_loop.py`` before), which releases the RPC lock.
+Its envelope (``{"ok", "result"|"error", …}``) is read as the dispatch's answer; an answer Hermes
+cut at its 64 KB plugin cap fails the call. A refused grant (``PermissionError``,
 raised before any transport work) sends that call and every later one of the checkpoint through
 the dispatch, as without a grant; the next checkpoint asks again (``forget_host_refusal``,
 GottZ/ctx#289).
@@ -349,7 +350,8 @@ def _run_bounded(fn: Callable[[], Any], timeout: float) -> tuple[bool, Any, Base
     Hermes' interrupts are per thread: ``is_interrupted()`` checks the current thread and
     ``acting_for_tid``. The worker therefore acts for the calling thread (or for the
     thread the caller already acts for), so a ``/stop`` aimed at the caller reaches the
-    MCP wait (``tools/mcp_tool_loop._run_on_mcp_loop`` polls ``is_interrupted()``) the same
+    MCP wait (Hermes' ``_run_on_mcp_loop`` polls ``is_interrupted()``; ``tools/mcp/runtime.py``
+    since 1.0.0, ``tools/mcp/loop.py`` in 0.23.6, ``tools/mcp_tool_loop.py`` before) the same
     way it reaches an unbounded call; Hermes' terminal tool does the same around its
     deadline worker. The value is set inside the copied context: set in the caller after
     the copy, it would never reach the worker.
