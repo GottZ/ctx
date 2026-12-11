@@ -194,7 +194,7 @@ func (h *ManageHandler) equivCandidate(ctx context.Context, req manageRequest, s
 		if box := h.sealboxOrNil(); box != nil {
 			if scopes, err := store.BackendSecretScopes(ctx, h.pool, cand.Scope, *spec.APIKeyRef, cand.Host); err == nil {
 				for _, s := range scopes {
-					if plaintext, err := store.ResolveSecret(ctx, h.pool, box, *spec.APIKeyRef, s); err == nil {
+					if plaintext, err := store.ResolveRefSecret(ctx, h.pool, box, *spec.APIKeyRef, s); err == nil {
 						cand.APIKey = string(plaintext)
 						break
 					}

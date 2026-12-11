@@ -11,6 +11,12 @@
 //                             otherwise delete + reload (revocation must
 //                             empty the snapshot immediately)
 //
+// PUT and DELETE refuse a server-managed name (store.ServerManagedSecretName:
+// a project's forge token and webhook key, an OAuth client secret) with 422:
+// each has its own path that pins name and scope. A key whose home scope is a
+// project's scope reached those names here before. GET lists them like every
+// other secret of the scope — metadata only, the name says what it is.
+//
 // All routes are admin-gated (MountSecrets, same negative-probe pattern as
 // the settings routes). Rotation propagation: PUT/DELETE call settings.Reload
 // after commit — a rotated provider key must reach the live snapshot WITHOUT
@@ -112,6 +118,10 @@ func (h *SecretsHandler) HandlePut(w http.ResponseWriter, r *http.Request) {
 			"success": false, "error": "invalid secret name (lowercase [a-z0-9._-], max 128 chars)"})
 		return
 	}
+	if store.ServerManagedSecretName(name) {
+		writeServerManagedSecret(w, name)
+		return
+	}
 	var body struct {
 		Value string `json:"value"`
 	}
@@ -176,6 +186,10 @@ func (h *SecretsHandler) HandlePut(w http.ResponseWriter, r *http.Request) {
 // from the snapshot immediately.
 func (h *SecretsHandler) HandleDelete(w http.ResponseWriter, r *http.Request) {
 	name := chi.URLParam(r, "name")
+	if store.ServerManagedSecretName(name) {
+		writeServerManagedSecret(w, name)
+		return
+	}
 	refs, err := h.referencedBy(r)
 	if err != nil {
 		h.fail(w, r, "secrets: reference scan failed", err)
@@ -205,6 +219,16 @@ func (h *SecretsHandler) HandleDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"success": true, "name": name, "deleted": true})
+}
+
+// writeServerManagedSecret answers PUT|DELETE /api/secrets/{name} on a
+// server-managed name with 422 and the path that name has.
+func writeServerManagedSecret(w http.ResponseWriter, name string) {
+	writeJSON(w, http.StatusUnprocessableEntity, map[string]any{"success": false, "error": fmt.Sprintf(
+		"secret %q is server-managed (%s) and is set through its own path: a forge token with forge-token-set "+
+			"(it goes with its project, or with a change of the project's forge target), a webhook key with "+
+			"POST|DELETE /api/project/{id}/webhook-secret, an OAuth client secret with oauth-provider-create|delete",
+		name, serverManagedSpaces)})
 }
 
 // backendRefPrefix marks a referenced_by entry as a backend pool row rather

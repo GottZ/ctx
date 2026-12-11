@@ -597,6 +597,11 @@ func (h *SettingsHandler) checkSecretRef(r *http.Request, key, raw string, ar *a
 		return http.StatusUnprocessableEntity, fmt.Sprintf(
 			"validation: %s takes a secret NAME (lowercase [a-z0-9._-], max 128 chars), never the secret value — create the secret first", key)
 	}
+	// A server-managed name never resolves for a secret_ref
+	// (store.ResolveRefSecret): refused, whether it exists or not.
+	if store.ServerManagedSecretName(raw) {
+		return http.StatusUnprocessableEntity, "validation: " + key + " " + serverManagedRefMessage
+	}
 	// The gate follows the RESOLVER (§4.5/D2): existence in the scopes
 	// tenantSecretResolver will search — the tenant scope plus, with the
 	// allow_shared_secrets opt-in, _global. Tenant-only would 422 exactly the

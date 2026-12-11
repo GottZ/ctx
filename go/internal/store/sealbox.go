@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -30,6 +31,60 @@ var secretNameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,127}$`)
 // format (lowercase alphanumeric start, then [a-z0-9._-], max 128 chars).
 func ValidSecretName(name string) bool {
 	return secretNameRe.MatchString(name)
+}
+
+// The server-managed name spaces. ctx writes and reads the secrets under
+// these names itself, each through one path of its own that pins the name
+// and the scope: a project's forge token (forge-token-set, project-provision)
+// and its webhook HMAC key (POST /api/project/{id}/webhook-secret) in the
+// project's scope, an OAuth provider's client secret (oauth-provider-create)
+// in _global. No caller names one: a backend's api_key_ref, a settings
+// secret_ref and PUT|DELETE /api/secrets refuse them, and the resolvers of
+// caller-chosen references never open them (ResolveRefSecret). Before, a key
+// whose home scope is a project's scope — every project-provision owner key —
+// could put the project's forge token on a backend row whose base_url it
+// chose, and the pool sent it there as a bearer header.
+//
+// A whole name space is reserved, not the exact pattern with an id: a name
+// the server adds under one of these prefixes is covered without another
+// rule. The comparison is exact and case-sensitive like the store's own
+// lookup — a name in other case is no valid secret name (ValidSecretName) and
+// never meets one of the server's rows.
+const (
+	ForgeTokenSecretPrefix    = "forge.token."    //nolint:gosec // G101 false positive: a secret NAME prefix, not a credential value
+	WebhookSecretPrefix       = "webhook.github." //nolint:gosec // G101 false positive: a secret NAME prefix, not a credential value
+	OAuthProviderSecretPrefix = "oauth_provider." //nolint:gosec // G101 false positive: a secret NAME prefix, not a credential value
+)
+
+// ServerManagedSecretName reports whether name lies in one of the
+// server-managed name spaces (ForgeTokenSecretPrefix, WebhookSecretPrefix,
+// OAuthProviderSecretPrefix).
+func ServerManagedSecretName(name string) bool {
+	return strings.HasPrefix(name, ForgeTokenSecretPrefix) ||
+		strings.HasPrefix(name, WebhookSecretPrefix) ||
+		strings.HasPrefix(name, OAuthProviderSecretPrefix)
+}
+
+// ForgeTokenSecretName returns the server-fixed name of a project's sealed
+// forge token in the project's scope (WebhookSecretName is its twin).
+func ForgeTokenSecretName(projectID string) string { return ForgeTokenSecretPrefix + projectID }
+
+// errServerManagedRef refuses a caller-chosen reference to a server-managed
+// name — name- and value-free like every ResolveSecret error.
+var errServerManagedRef = errors.New("secrets: a server-managed secret is never resolved for a reference")
+
+// ResolveRefSecret is ResolveSecret for a reference a caller chose: a
+// backend row's api_key_ref, a settings secret_ref, an unsaved backend
+// candidate. A server-managed name never resolves — also for a row written
+// before the write gates refused one, which therefore stays keyless. The
+// server's own readers (the webhook verifier, SSO; the forge sync reads its
+// token through ProjectToken) open their secrets with ResolveSecret under the
+// name they built.
+func ResolveRefSecret(ctx context.Context, pool *pgxpool.Pool, box *sealbox.Box, name, scope string) ([]byte, error) {
+	if ServerManagedSecretName(name) {
+		return nil, errServerManagedRef
+	}
+	return ResolveSecret(ctx, pool, box, name, scope)
 }
 
 // SecretMeta is the metadata-only view of a context_secrets row. It carries
@@ -148,9 +203,12 @@ func PutSecret(ctx context.Context, tx pgx.Tx, name, scope string, nonce, cipher
 	return created, nil
 }
 
-// ResolveSecret loads one sealed secret and opens it with box. Consumers are
-// ONLY the snapshot build (secret_ref resolution, F2-W4) and break-glass —
-// the plaintext lives in-memory and must never reach logs or responses.
+// ResolveSecret loads one sealed secret and opens it with box. Its callers
+// are the server's own readers, each under a name it built (the webhook
+// verifier, SSO), and ResolveRefSecret, through which every name a caller
+// chose goes (the snapshot builds' secret_ref and api_key_ref resolution) —
+// TestResolveSecretCallers pins that. The plaintext lives in-memory and must
+// never reach logs or responses.
 //
 // Error contract (config.SecretResolver): messages carry NEITHER the name NOR
 // any plaintext. Until the F2 write-gate (W6) enforces the secret_ref format

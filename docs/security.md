@@ -78,6 +78,35 @@ Provider credentials live **AES-256-GCM-sealed** in `context_secrets` (encrypted
 
 Per-tenant secret resolution (the `tenant.allow_shared_secrets` opt-in, default strict isolation) is documented in [multi-tenancy](multi-tenancy.md#per-tenant-settings--secrets); the backend pool's `api_key_ref` follows the same rule in the row's scope ([pool isolation](multi-tenancy.md#backend-pool-isolation-egress)). Behind the opt-in a pool row reaches an operator (`_global`) secret only on the origin of a `_global` row that carries the same `api_key_ref` (scheme, host and port of `base_url`), so the opt-in never sends the operator's key to a host the tenant chose.
 
+**Server-managed secret names.** ctx writes three kinds of secret under names of its own and reads them only itself, each through one path that fixes name and scope: a project's forge token (`forge.token.<project id>`, `forge-token-set` and `project-provision`) and its webhook key (`webhook.github.<project id>`, `POST /api/project/{id}/webhook-secret`), both in the project's scope, and an OAuth provider's client secret (`oauth_provider.<slug>.client_secret`, `oauth-provider-create`) in `_global`. The three prefixes are reserved as whole name spaces, so a name the server adds under one is covered without another rule: an `api_key_ref` (`backend-create`, `backend-update`) that names one is a `422`, whether the secret exists or not, and a settings `secret_ref` is refused the same way (no setting takes a `secret_ref` a caller can set today); `PUT` and `DELETE /api/secrets/{name}` on one are a `422` that names the paths these names are set through; and no resolver of a reference opens one, so a backend row that names one carries no key. `GET /api/secrets` lists them like every secret of the scope, metadata only. The comparison is exact: a name that only looks like one (`forge.tokens.x`, `my.forge.token.x`, `webhook.gitlab.x`) is an ordinary secret name, and a spelling in other case is no valid secret name at all. Before, a key whose home scope is a project's scope — every owner key `project-provision` mints, and an owner or admin key of the tenant with that home scope — could name the project's forge token or webhook key as the `api_key_ref` of a backend row whose `base_url` it chose; the pool then sent the secret there as a bearer header. The same key could overwrite or delete those names through `/api/secrets`. That mattered where the secret was set by someone else than the key using it: installations with projects that carry a forge token or a webhook key and more than one admin of the project's tenant (the server-admin provisioning for a tenant counts). It did not reach across tenants or scopes, server secrets (`_global`) or member keys.
+
+**Check after upgrading.** Rows that name a server-managed secret, and every write that ever put one on a row (also rows deleted since):
+
+```sql
+SELECT scope, name, api_key_ref, base_url, enabled FROM context_backends
+ WHERE starts_with(api_key_ref, 'forge.token.') OR starts_with(api_key_ref, 'webhook.github.')
+    OR starts_with(api_key_ref, 'oauth_provider.');
+SELECT created_at, scope, entity_key AS backend, action, actor_label,
+       new_value->>'api_key_ref' AS api_key_ref, new_value->>'base_url' AS base_url
+  FROM context_settings_audit
+ WHERE entity_type = 'backend'
+   AND (starts_with(new_value->>'api_key_ref', 'forge.token.') OR starts_with(new_value->>'api_key_ref', 'webhook.github.')
+     OR starts_with(new_value->>'api_key_ref', 'oauth_provider.'))
+ ORDER BY created_at;
+```
+
+Both empty: no backend row has used a server-managed secret (the `/api/secrets` path is checked below). A hit means the secret may have gone to that row's `base_url`: revoke the token at the forge and set a new one with `forge-token-set`; rotate a webhook key with `POST /api/project/{id}/webhook-secret` and paste the new one into the forge's webhook; rotate an OAuth client secret at the identity provider and register the provider anew (`oauth-provider-delete`, `oauth-provider-create`). `actor_label` names the key that wrote the row. Since this release such a row loads without its key (each reload logs `backends: secret resolution failed — backend stays keyless` for it): delete it, or clear the reference with `backend-update` `{"api_key_ref":""}` — any other update that keeps the reference is refused like a new one, the brake `{"enabled":false}` passes.
+
+A token or key overwritten or deleted through `/api/secrets` leaves no row above. A project whose token or webhook key is gone that way shows here:
+
+```sql
+SELECT p.id, p.scope FROM context_projects p
+ WHERE (p.token_secret IS NOT NULL AND NOT EXISTS (SELECT 1 FROM context_secrets s WHERE s.scope = p.scope AND s.name = p.token_secret))
+    OR (p.webhook_secret_ref IS NOT NULL AND NOT EXISTS (SELECT 1 FROM context_secrets s WHERE s.scope = p.scope AND s.name = p.webhook_secret_ref));
+```
+
+Set the token again with `forge-token-set` and the webhook key with `POST /api/project/{id}/webhook-secret`; where keys other than the one that set them could write them, set both again — an overwritten value leaves no such trace. Two consequences of the reservation: an OAuth client secret is rotated by registering the provider anew (a `PUT /api/secrets` on its name worked for the server-admin before and is refused now), and a secret someone stored under a reserved name through `/api/secrets` that no project or provider owns can no longer be rotated or deleted over the API — nothing resolves it, the deletion of its tenant removes it.
+
 **Master key setup** (one-time):
 
 ```bash
