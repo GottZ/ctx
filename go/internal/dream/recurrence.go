@@ -102,6 +102,7 @@ func DetectRecurrence(ctx context.Context, pool *pgxpool.Pool, r *Router, opts l
 		return nil, nil
 	}
 
+	gates := r.writeGates()
 	links := make([]Link, 0, len(candidates))
 	for _, c := range candidates {
 		var verdict recurrenceVerdict
@@ -143,7 +144,7 @@ func DetectRecurrence(ctx context.Context, pool *pgxpool.Pool, r *Router, opts l
 		default:
 			continue
 		}
-		if floor := recurrenceWriteFloor(decided, verdict.Verdict); verdict.Confidence < floor {
+		if floor := gates.recurrence(decided, verdict.Verdict); verdict.Confidence < floor {
 			slog.Debug("dream: recurrence below threshold",
 				"source", source.ID, "target", c.TargetID,
 				"verdict", verdict.Verdict, "confidence", verdict.Confidence,

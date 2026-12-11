@@ -191,7 +191,7 @@ func TestEvalCandidateGate_ForgedTargetDropped(t *testing.T) {
 		{TargetID: genuine, Relationship: "topical", Confidence: 0.95},
 	}
 
-	valid := filterValidCandidates(links, map[string]bool{genuine: true})
+	valid := filterValidCandidates(links, map[string]bool{genuine: true}, DefaultWriteGates().generating)
 	if len(valid) != 1 || valid[0].TargetID != genuine {
 		t.Fatalf("candidate gate let a forged target through: %+v", valid)
 	}

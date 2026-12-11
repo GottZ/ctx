@@ -79,7 +79,7 @@ func Validate(c *Config) []Issue {
 	var issues []Issue
 	issues = append(issues, validateQuery(c)...)         // V2, V5, V9b, V9c, V9d, V11, V26
 	issues = append(issues, validateRerankGraph(c)...)   // V3, V9, V64
-	issues = append(issues, validateDream(c)...)         // V6, V10, V14, V15, V16b, V16c, V18, V19, V20
+	issues = append(issues, validateDream(c)...)         // V6, V10, V14, V15, V16b, V16c, V18, V19, V20, V74
 	issues = append(issues, validateGraphOverview(c)...) // V17b
 	issues = append(issues, validateDurations(c)...)     // V17
 	issues = append(issues, validateEmbedBackoff(c)...)  // V21
@@ -1174,12 +1174,20 @@ func validateDream(c *Config) []Issue {
 	// V36 — dream.decide_tie_odds range (own function for the V20 reason).
 	issues = append(issues, validateDreamDecideTieOdds(c)...)
 
+	// V74 — the eight dream write gates' range (own function for the V20
+	// reason).
+	issues = append(issues, validateDreamWriteGates(c)...)
+
 	// V15 — dream.link_floor_confidence range. The value becomes the raw
 	// confidence of every link the LLM names without a strength signal; an
 	// out-of-range float would either die at the write gate (silent no-op
 	// pipeline) or claim impossible certainty. Same fatal class as the other
 	// out-of-range knobs (e.g. _BLEND_WEIGHT outside [0,1]).
-	if f := c.Dream.LinkFloorConfidence; f < 0 || f > 1 {
+	// NaN-safe like V74: NaN fails both comparisons of "f < 0 || f > 1" and
+	// passed, and a NaN floor loses to every write gate in applyLinkFloor, so
+	// a type-only link would be written at its type's gate instead of being
+	// dropped as the NaN confidence it had before the gates were settings.
+	if f := c.Dream.LinkFloorConfidence; !(f >= 0 && f <= 1) {
 		issues = append(issues, Issue{Field: "dream.link_floor_confidence", Severity: SeverityError,
 			Msg: fmt.Sprintf("link floor confidence %g must be within [0,1]", f)})
 	}
@@ -1776,6 +1784,42 @@ func validateDreamDecideTieOdds(c *Config) []Issue {
 	}
 	return []Issue{{Field: "dream.decide_tie_odds", Severity: SeverityError,
 		Msg: fmt.Sprintf("decide tie odds %v must be 0 (off) or a finite odds ratio >= 1", f)}}
+}
+
+// validateDreamWriteGates is V74: each dream write gate (dream.WriteGates) is
+// a confidence and must lie in [0,1]. Below 0 or above 1 the gate would
+// render as a configured threshold while writing every link resp. none, and
+// NaN fails every comparison — a gate of NaN writes everything. Fatal like
+// V15 and V36: boot aborts, the settings PUT is a 422.
+//
+// Deliberately NO warning for a write gate below its retrieval gate
+// (graph.min_confidence, graph.min_confidence_recurrent): "written, shown in
+// the ego graph, not traversed" is the shipped default for generated links in
+// [0.7, 0.75) and decided recurrent verdicts in [0.5, 0.8), and a warning that
+// fires on a stock config is noise (V17b doctrine: a stock config is clean).
+// Validate knows no severity below WARN.
+func validateDreamWriteGates(c *Config) []Issue {
+	g := c.Dream.WriteGates
+	var issues []Issue
+	for _, w := range []struct {
+		key string
+		val float64
+	}{
+		{"dream.min_confidence_topical", g.Topical},
+		{"dream.min_confidence_factual", g.Factual},
+		{"dream.min_confidence_causal", g.Causal},
+		{"dream.min_confidence_supersedes", g.Supersedes},
+		{"dream.min_confidence_recurrent", g.Recurrent},
+		{"dream.decide_min_confidence_link", g.DecideLink},
+		{"dream.decide_min_confidence_supersedes", g.DecideSupersedes},
+		{"dream.decide_min_confidence_recurrent", g.DecideRecurrent},
+	} {
+		if !(w.val >= 0 && w.val <= 1) { // NaN-safe
+			issues = append(issues, Issue{Field: w.key, Severity: SeverityError,
+				Msg: fmt.Sprintf("write gate %v must be a confidence within [0,1]", w.val)})
+		}
+	}
+	return issues
 }
 
 // validateDreamJSONMode is V20 — see below; validateDreamDecideMode above is

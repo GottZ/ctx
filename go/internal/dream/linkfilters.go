@@ -20,39 +20,20 @@ var validRelationships = map[string]bool{
 	"recurrent":  true,
 }
 
-// minRawConfidence is the per-type minimum raw (unweighted) LLM confidence.
-// Session 24 (2026-04-23): factual threshold lowered from 0.9 to 0.7. V5 prompt combined with
-// qwen3.6:27b produces uncalibrated confidence (full_agree mean 0.87 vs wrong_type mean 0.85 —
-// gap 0.02). The 0.9 factual gate was a legacy workaround for qwen3.5; on V5+3.6 it dropped
-// 2 correct links and 0 wrong types (net-negative).
-//
-// Welle 38b (2026-05-06): 'recurrent' added with 0.8 floor — Phase-2 LLM-classification
-// has more error-modes (false-positive weekly vs sessional) than topical/factual/causal,
-// so the gate is one quantisation step above the others.
-var minRawConfidence = map[string]float64{
-	"topical":    0.7,
-	"factual":    0.7,
-	"causal":     0.7,
-	"supersedes": 0.7,
-	"recurrent":  0.8,
-}
-
 // supersedesTitleSimThreshold is the pg_trgm similarity floor for V8.
 const supersedesTitleSimThreshold = 0.25
 
-// applyLinkFloor lifts every Floored link (confidence assigned by the
-// parser because the model gave none — PR #12 drift forms) to the
-// operator-configured floor (dream.link_floor_confidence, default 0.9),
-// keeping the per-type minRawConfidence write gate as the lower bound so a
-// configured floor below a type's gate cannot turn the link into a silent
-// write-path no-op. floor <= 0 (unwired routers, tests) keeps the parser's
-// per-type floors — the conservative PR-#12 semantics. Links whose
+// applyLinkFloor sets every Floored link (confidence assigned by the parser
+// because the model gave none — PR #12 drift forms) to the operator-configured
+// floor (dream.link_floor_confidence, default 0.9), with the write gate of the
+// link's type (gate, the router's dream.min_confidence_<type>) as the lower
+// bound, so a configured floor below a type's gate cannot turn the link into
+// a silent write-path no-op. floor <= 0 (unwired routers, tests) leaves a
+// floored link at its type's gate — with the built-in gates exactly the
+// value the parser assigned, the conservative PR-#12 semantics. Links whose
 // confidence the model actually emitted are never touched.
 // Pure function — no I/O, no shared state.
-func applyLinkFloor(links []Link, floor float64) []Link {
-	if floor <= 0 {
-		return links
-	}
+func applyLinkFloor(links []Link, floor float64, gate func(rel string) float64) []Link {
 	if floor > 1 {
 		floor = 1
 	}
@@ -60,9 +41,9 @@ func applyLinkFloor(links []Link, floor float64) []Link {
 		if !links[i].Floored {
 			continue
 		}
-		f := floor
-		if mr := minRawConfidence[links[i].Relationship]; f < mr {
-			f = mr
+		f := gate(links[i].Relationship)
+		if floor > f {
+			f = floor
 		}
 		links[i].Confidence = f
 	}
@@ -76,10 +57,11 @@ func applyLinkFloor(links []Link, floor float64) []Link {
 //   - confidence > 1.0 or NaN or ±Inf (defensive — JSON unmarshalling never
 //     yields NaN/Inf, but malformed Link slices from non-LLM sources are
 //     still rejected)
-//   - confidence below the per-type minRawConfidence floor
+//   - confidence below gate(type), the write gate of its type on the caller's
+//     path (WriteGates.generating or WriteGates.decided of the router)
 //
 // Pure function — no I/O, no shared state.
-func filterValidCandidates(links []Link, candidateIDs map[string]bool) []Link {
+func filterValidCandidates(links []Link, candidateIDs map[string]bool, gate func(rel string) float64) []Link {
 	var valid []Link
 	for _, l := range links {
 		if !uuidPattern.MatchString(l.TargetID) {
@@ -94,7 +76,7 @@ func filterValidCandidates(links []Link, candidateIDs map[string]bool) []Link {
 		if l.Confidence > 1.0 || math.IsNaN(l.Confidence) || math.IsInf(l.Confidence, 0) {
 			continue
 		}
-		if l.Confidence < minRawConfidence[l.Relationship] {
+		if l.Confidence < gate(l.Relationship) {
 			continue
 		}
 		valid = append(valid, l)

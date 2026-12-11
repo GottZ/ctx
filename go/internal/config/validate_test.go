@@ -121,6 +121,9 @@ func TestValidateTable(t *testing.T) {
 		// V9 — range garbage produces silent scoring chaos.
 		{"V9 blend high", map[string]string{"rerank.blend_weight": "1.5"}, "rerank.blend_weight", SeverityError},
 		{"V9 blend NaN", map[string]string{"rerank.blend_weight": "NaN"}, "rerank.blend_weight", SeverityError},
+		// V15 — NaN fails "f < 0 || f > 1" and used to pass.
+		{"V15 link floor NaN", map[string]string{"dream.link_floor_confidence": "NaN"}, "dream.link_floor_confidence", SeverityError},
+		{"V15 link floor high", map[string]string{"dream.link_floor_confidence": "1.5"}, "dream.link_floor_confidence", SeverityError},
 		{"V9 max_docs", map[string]string{"rerank.max_docs": "-1"}, "rerank.max_docs", SeverityError},
 		{"V9 hop_depth", map[string]string{"graph.hop_depth": "0"}, "graph.hop_depth", SeverityError},
 		{"V9 graph weight", map[string]string{"graph.weight_topical": "1.5"}, "graph.weight_topical", SeverityError},
@@ -341,6 +344,13 @@ func TestValidateTable(t *testing.T) {
 		{"V36 raised ok", map[string]string{"dream.decide_tie_odds": "2.718"}, "dream.decide_tie_odds", -1},
 		{"V36 below one rejected", map[string]string{"dream.decide_tie_odds": "0.5"}, "dream.decide_tie_odds", SeverityError},
 		{"V36 negative rejected", map[string]string{"dream.decide_tie_odds": "-1"}, "dream.decide_tie_odds", SeverityError},
+
+		// V74 — the dream write gates are confidences: [0,1], both ends legal
+		// (0 writes every link the model named, 1 only certainties), NaN and
+		// anything outside fatal. One row set per key in TestV74WriteGateRange.
+		{"V74 default ok", map[string]string{}, "dream.min_confidence_topical", -1},
+		{"V74 lowered ok", map[string]string{"dream.min_confidence_topical": "0.55"}, "dream.min_confidence_topical", -1},
+		{"V74 above one rejected", map[string]string{"dream.decide_min_confidence_recurrent": "1.2"}, "dream.decide_min_confidence_recurrent", SeverityError},
 	}
 
 	for _, c := range cases {
@@ -783,6 +793,67 @@ func TestValidateRerankHeartbeatWarnsRetired(t *testing.T) {
 // What is genuinely gone is the COMBINATION at config level — validate and dump
 // asserted in one pass — and it is gone because its precondition is: no config
 // key can carry a host any more.
+
+// TestV74WriteGateRange walks every dream write gate key through the range
+// check: 0 and 1 are readings, -0.01, 1.01 and NaN are fatal — on exactly the
+// key that carries them. Mutation killed: a key missing from the V74 walk
+// (its out-of-range rows stay silent), or the NaN-blind `v < 0 || v > 1` form
+// (the NaN row stays silent).
+func TestV74WriteGateRange(t *testing.T) {
+	keys := []string{
+		"dream.min_confidence_topical", "dream.min_confidence_factual", "dream.min_confidence_causal",
+		"dream.min_confidence_supersedes", "dream.min_confidence_recurrent",
+		"dream.decide_min_confidence_link", "dream.decide_min_confidence_supersedes",
+		"dream.decide_min_confidence_recurrent",
+	}
+	for _, key := range keys {
+		for _, tc := range []struct {
+			val  string
+			want Severity
+		}{
+			{"0", -1}, {"1", -1}, {"0.5", -1},
+			{"-0.01", SeverityError}, {"1.01", SeverityError}, {"NaN", SeverityError},
+		} {
+			cfg := validCfg(t, map[string]string{key: tc.val})
+			issues := Validate(cfg)
+			if got := severityFor(issues, key); got != tc.want {
+				t.Errorf("%s=%s: severity %v, want %v (issues: %v)", key, tc.val, got, tc.want, issues)
+			}
+			if tc.want == SeverityError && len(issuesOn(issues, key)) != 1 {
+				t.Errorf("%s=%s: want exactly one issue on the key, got %v", key, tc.val, issuesOn(issues, key))
+			}
+		}
+	}
+}
+
+// TestDreamWriteGateDefaultsMirrorDream pins the registry defaults of the
+// eight write gate keys to dream.DefaultWriteGates, the gates of every router
+// built without config wiring and of the goldbench without a -write-gates
+// override — the "defaults change nothing" half of the settings: a drift here
+// would make an unconfigured install gate differently from the code it
+// replaced. And DreamWriteGates hands the router exactly the configured
+// values, field by field.
+func TestDreamWriteGateDefaultsMirrorDream(t *testing.T) {
+	if got, want := *Defaults().DreamWriteGates(), dream.DefaultWriteGates(); got != want {
+		t.Fatalf("registry defaults %+v != dream.DefaultWriteGates %+v", got, want)
+	}
+	c := Defaults()
+	c.Dream.WriteGates = DreamWriteGatesConfig{
+		Topical: 0.11, Factual: 0.12, Causal: 0.13, Supersedes: 0.14, Recurrent: 0.15,
+		DecideLink: 0.21, DecideSupersedes: 0.22, DecideRecurrent: 0.23,
+	}
+	want := dream.WriteGates{
+		Topical: 0.11, Factual: 0.12, Causal: 0.13, Supersedes: 0.14, Recurrent: 0.15,
+		DecideLink: 0.21, DecideSupersedes: 0.22, DecideRecurrent: 0.23,
+	}
+	if got := *c.DreamWriteGates(); got != want {
+		t.Fatalf("DreamWriteGates = %+v, want %+v", got, want)
+	}
+	first, second := c.DreamWriteGates(), c.DreamWriteGates()
+	if first == second {
+		t.Fatal("DreamWriteGates must hand out a fresh value per call")
+	}
+}
 
 // TestDecideTieOddsDefaultMirrorsDream pins the registry default of
 // dream.decide_tie_odds to dream.DecideTieOddsDefault, the copy the goldbench

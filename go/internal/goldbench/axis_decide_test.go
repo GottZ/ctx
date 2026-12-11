@@ -5,6 +5,7 @@ import (
 	"math"
 	"testing"
 
+	"github.com/GottZ/ctx/internal/dream"
 	"github.com/GottZ/ctx/internal/llm"
 )
 
@@ -33,7 +34,7 @@ func TestScoreLinksDecide_PrecisionSeesTheTieRule(t *testing.T) {
 		tops: [][]llm.TokenLogprob{decideTops(0.97), decideTops(0.80)},
 	}
 
-	res, _ := scoreLinksDecide([]caseRun{run})
+	res, _ := scoreLinksDecide([]caseRun{run}, dream.DefaultWriteGates())
 	sec := res.Secondary
 	if res.PrimaryScore != 1 || sec["link_score_no_tie"] != 1 {
 		t.Fatalf("link_score %v / no_tie %v, want 1 / 1", res.PrimaryScore, sec["link_score_no_tie"])

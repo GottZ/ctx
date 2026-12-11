@@ -104,8 +104,8 @@ func TestDecideEval_HappyPath_OneRowPerCandidate(t *testing.T) {
 }
 
 func TestDecideEval_ConfidenceIsLinkProbability_GateApplies(t *testing.T) {
-	// D wins the argmax, but P(none)=0.40 → P(link)=0.60 < minRawConfidence
-	// 0.7: the link is dropped by the shared write gate, as production would.
+	// D wins the argmax, but P(none)=0.40 → P(link)=0.60 < the built-in
+	// decide link gate 0.7: the link is dropped, as production would.
 	decideSeam(t, decideResp(map[string]float64{"D": 0.60, "E": 0.40}))
 	links, err := EvaluateRelationships(context.Background(), nil, decideRouter(DecideModeAll), DreamOptions(),
 		srcBlock(uuidA), []BlockInfo{candBlock(uuidB)})

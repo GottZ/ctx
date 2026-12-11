@@ -223,7 +223,7 @@ func TestBuildRecurrencePrompt_TruncatesContent(t *testing.T) {
 // rationale: Phase-2 LLM-classification has more error modes than the
 // established types, so the gate is one quantisation step above the others.
 func TestRecurrenceMinConfidenceFloor(t *testing.T) {
-	if got := minRawConfidence["recurrent"]; got != 0.8 {
+	if got := defaultGenerating("recurrent"); got != 0.8 {
 		t.Errorf("recurrent floor: want 0.8, got %v", got)
 	}
 	if !validRelationships["recurrent"] {

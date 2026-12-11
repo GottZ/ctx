@@ -75,7 +75,7 @@ func TestDecisionToRecurrenceVerdict(t *testing.T) {
 		t.Fatalf("%+v", v)
 	}
 	v = decisionToRecurrenceVerdict(llm.Decision{Best: "B", Probs: map[string]float64{"A": 0.33, "B": 0.35, "C": 0.32}})
-	if v.Verdict != "supersedes" || math.Abs(v.Confidence-0.35) > 1e-9 || v.Confidence >= recurrenceWriteFloor(true, "supersedes") {
+	if v.Verdict != "supersedes" || math.Abs(v.Confidence-0.35) > 1e-9 || v.Confidence >= DefaultWriteGates().recurrence(true, "supersedes") {
 		t.Fatalf("a 35 %% supersedes split must not pass the 0.7 gate: %+v", v)
 	}
 	// Best is a link label but supersedes edges out recurrent only when it is
@@ -87,17 +87,18 @@ func TestDecisionToRecurrenceVerdict(t *testing.T) {
 }
 
 func TestRecurrenceWriteFloor(t *testing.T) {
-	if recurrenceWriteFloor(true, "recurrent") != DecideRecurrenceFloor {
-		t.Fatal("decided recurrent uses the decide floor")
+	g := DefaultWriteGates()
+	if g.recurrence(true, "recurrent") != g.DecideRecurrent || g.DecideRecurrent != 0.5 {
+		t.Fatal("decided recurrent uses the decide gate, built-in 0.5")
 	}
-	if recurrenceWriteFloor(true, "supersedes") != 0.7 {
-		t.Fatal("decided supersedes keeps minRawConfidence — it retires a block")
+	if g.recurrence(true, "supersedes") != g.DecideSupersedes || g.DecideSupersedes != 0.7 {
+		t.Fatal("decided supersedes keeps 0.7 on P(supersedes) — it retires a block")
 	}
-	if recurrenceWriteFloor(false, "recurrent") != 0.8 || recurrenceWriteFloor(false, "supersedes") != 0.7 {
-		t.Fatal("generated verdicts keep minRawConfidence")
+	if g.recurrence(false, "recurrent") != 0.8 || g.recurrence(false, "supersedes") != 0.7 {
+		t.Fatal("generated verdicts keep the generating gates")
 	}
-	// The floor sits at the argmax boundary: P(link)=0.5 passes, 0.49 does not.
-	if !(0.5 >= DecideRecurrenceFloor) || 0.49 >= DecideRecurrenceFloor {
-		t.Fatal("floor is the argmax boundary 0.5")
+	// The gate sits at the argmax boundary: P(link)=0.5 passes, 0.49 does not.
+	if !(0.5 >= g.DecideRecurrent) || 0.49 >= g.DecideRecurrent {
+		t.Fatal("gate is the argmax boundary 0.5")
 	}
 }

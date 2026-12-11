@@ -95,11 +95,22 @@ type Router struct {
 	// without a strength signal (drift forms with absent confidence — PR
 	// #12), read from config Dream.LinkFloorConfidence by the caller that
 	// builds the router (scheduler: per-iteration, so the hot key is hot).
-	// Applied in EvaluateRelationships via applyLinkFloor; per-type
-	// minRawConfidence stays the lower bound. The zero value keeps the
-	// parser's per-type floors (the conservative PR-#12 semantics) — routers
-	// built without config wiring (tests) change nothing.
+	// Applied in EvaluateRelationships via applyLinkFloor; the generating
+	// write gate of the link's type (Gates) stays the lower bound. The zero
+	// value leaves floored links at that gate (the conservative PR-#12
+	// semantics) — routers built without config wiring (tests) change
+	// nothing.
 	LinkFloor float64
+	// Gates are the write gates of both paths — config dream.min_confidence_*
+	// and dream.decide_min_confidence_*, read by the caller that builds the
+	// router (scheduler: per iteration, so the keys are hot). The link
+	// evaluation, the decide mapping and the recurrence loop read them
+	// through writeGates, never from package state, so two routers built
+	// from different generations gate independently. nil = the built-in
+	// gates (DefaultWriteGates): a router built without config wiring — every
+	// test, the daily synthesis handler, which writes no links — gates
+	// exactly as before the keys existed.
+	Gates *WriteGates
 	// DecideMode is config dream.decide_mode ("off" | "eval" | "all"), read by
 	// the caller that builds the router (scheduler: per-iteration, so the hot
 	// key is hot). Resolved per classifier via wantDecide (decide_eval.go):
@@ -151,6 +162,15 @@ func (r *Router) TypeSet(ctx context.Context) *blocktype.Set {
 		return nil
 	}
 	return r.Blocktypes.SnapshotForTenant(ctx, r.Tenant)
+}
+
+// writeGates resolves the router's write gates: Gates when the caller wired
+// them, the built-in gates otherwise (nil router included).
+func (r *Router) writeGates() WriteGates {
+	if r == nil || r.Gates == nil {
+		return DefaultWriteGates()
+	}
+	return *r.Gates
 }
 
 // FloorSens applies the scope floor; identity when none is configured.

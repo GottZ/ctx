@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 
+	"github.com/GottZ/ctx/internal/dream"
 	"github.com/GottZ/ctx/internal/llm"
 )
 
@@ -90,8 +91,17 @@ type axisDef struct {
 	score       func(runs []caseRun) (AxisResult, []CaseScore)
 }
 
-// axisRegistry mappt Achsen-Namen auf ihre Definition.
+// axisRegistry mappt Achsen-Namen auf ihre Definition, die Decide-Achsen bei
+// den eingebauten Schreib-Gates (Registry-Defaults).
 func axisRegistry() map[string]axisDef {
+	return axisRegistryFor(dream.DefaultWriteGates())
+}
+
+// axisRegistryFor ist axisRegistry mit den Schreib-Gates g, bei denen die
+// Decide-Achsen links-decide und recurrence-decide werten (Config.WriteGates).
+// Die generierenden Achsen links und recurrence werten die geparste Antwort
+// ohne Gate und lesen g nicht.
+func axisRegistryFor(g dream.WriteGates) map[string]axisDef {
 	defs := []axisDef{
 		axisTemporalBlock(),
 		axisTemporalQuery(),
@@ -115,8 +125,8 @@ func axisRegistry() map[string]axisDef {
 		axisTitleV2(),
 		// Decide-Modus der beiden Dream-Klassifikatoren (axis_decide.go):
 		// prospektiv, bis dream.decide_mode promotet ist.
-		axisLinksDecide(),
-		axisRecurrenceDecide(),
+		axisLinksDecide(g),
+		axisRecurrenceDecide(g),
 	}
 	m := make(map[string]axisDef, len(defs))
 	for _, d := range defs {
