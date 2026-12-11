@@ -6,6 +6,7 @@ import (
 	"go/token"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -55,14 +56,15 @@ var boxOpenCallers = map[string]censusEntry{
 // inside it anywhere but its declaration and ResolveRefSecret.
 func TestResolveSecretCallers(t *testing.T) {
 	found := censusWalk(t, func(rel string, f *ast.File) []token.Pos {
-		return resolveSecretRefs(f, filepath.Dir(rel) == "internal/store")
+		return resolveSecretRefs(f, path.Dir(rel) == "internal/store")
 	})
 	censusJudge(t, found, resolveSecretCallers, "store.ResolveSecret",
 		"a name a caller chose goes through store.ResolveRefSecret; a server-side reader under a name it built goes into resolveSecretCallers with the reason")
 }
 
 // TestBoxOpenCallers finds every call of a method named Open with the four
-// arguments of (*sealbox.Box).Open, and every Open method value. Without
+// arguments of (*sealbox.Box).Open (five when a method expression is called
+// with the receiver), and every Open method value. Without
 // type information it goes by name and arity: a four-argument Open of
 // another type counts as well (today only the AEAD inside the sealbox
 // package), and a new decrypting function added inside internal/sealbox
@@ -81,24 +83,24 @@ func censusWalk(t *testing.T, refs func(rel string, f *ast.File) []token.Pos) ma
 	fset := token.NewFileSet()
 	found := map[string][]int{}
 	parsed := map[string]bool{}
-	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+	err := filepath.WalkDir(root, func(file string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
 		if d.IsDir() {
-			if name := d.Name(); path != root && (strings.HasPrefix(name, ".") || name == "node_modules" || name == "testdata" || name == "vendor") {
+			if name := d.Name(); file != root && (strings.HasPrefix(name, ".") || name == "node_modules" || name == "testdata" || name == "vendor") {
 				return filepath.SkipDir
 			}
 			return nil
 		}
-		if !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
+		if !strings.HasSuffix(file, ".go") || strings.HasSuffix(file, "_test.go") {
 			return nil
 		}
-		f, err := parser.ParseFile(fset, path, nil, parser.SkipObjectResolution)
+		f, err := parser.ParseFile(fset, file, nil, parser.SkipObjectResolution)
 		if err != nil {
 			return err
 		}
-		rel, err := filepath.Rel(root, path)
+		rel, err := filepath.Rel(root, file)
 		if err != nil {
 			return err
 		}
@@ -158,6 +160,9 @@ var g = box.Open`, 1},
 		{"a method expression", `package x
 import "github.com/GottZ/ctx/internal/sealbox"
 var g = (*sealbox.Box).Open`, 1},
+		{"a method expression called with the receiver", `package x
+import "github.com/GottZ/ctx/internal/sealbox"
+func f(box *sealbox.Box) { _, _, _ = (*sealbox.Box).Open(box, "n", "s", nil, nil) }`, 1},
 		{"os.Open and other Opens of another arity do not count", `package x
 import "os"
 func f() { _, _ = os.Open("p"); _, _ = toolboot.Open(ctx, nil); _ = fsys.Open("p") }`, 0},
@@ -175,8 +180,8 @@ func f() { _, _ = os.Open("p"); _, _ = toolboot.Open(ctx, nil); _ = fsys.Open("p
 }
 
 // boxOpenRefs returns the position of every call of a method named Open with
-// four arguments and of every Open selector that is not called (a method
-// value or expression).
+// four arguments (five: a method expression called with its receiver) and of
+// every Open selector that is not called (a method value or expression).
 func boxOpenRefs(f *ast.File) []token.Pos {
 	called := map[*ast.SelectorExpr]int{}
 	ast.Inspect(f, func(n ast.Node) bool {
@@ -193,7 +198,7 @@ func boxOpenRefs(f *ast.File) []token.Pos {
 		if !ok || sel.Sel.Name != "Open" {
 			return true
 		}
-		if args, isCall := called[sel]; !isCall || args == 4 {
+		if args, isCall := called[sel]; !isCall || args == 4 || args == 5 {
 			refs = append(refs, sel.Pos())
 		}
 		return true
