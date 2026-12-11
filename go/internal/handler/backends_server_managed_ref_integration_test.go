@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"testing"
@@ -300,6 +301,7 @@ func TestAServerManagedSecretIsNoReference(t *testing.T) {
 	// The third name space: an OAuth provider's client secret in _global,
 	// sealed here with store.PutSecret — the write oauth-provider-create ends
 	// in. The server-admin reaches _global, so it is the caller at both doors.
+	// No provider of that slug exists, so its rotation (below) does not apply.
 	t.Run("an OAuth client secret is refused at the backend door and in /api/secrets", func(t *testing.T) {
 		const name, value = "oauth_provider.smr.client_secret", "client-secret-of-smr"
 		nonce, ct, err := box.Seal(name, store.GlobalScope, []byte(value))
@@ -326,6 +328,108 @@ func TestAServerManagedSecretIsNoReference(t *testing.T) {
 		}
 		if got, ok := sealed(name, store.GlobalScope); !ok || got != value {
 			t.Errorf("the client secret changed or is gone (present=%v)", ok)
+		}
+	})
+
+	// The one write /api/secrets keeps in the server-managed name spaces: the
+	// server-admin replaces the client secret of a registered OAuth provider,
+	// and the next login sends the new one (the callback opens it per login).
+	// Everything else at that name stays refused: a name without a provider
+	// or without a sealed secret, any other name under the prefix, DELETE, a
+	// tenant-admin's PUT, a member, and a reference.
+	t.Run("the server-admin rotates a registered OAuth provider's client secret, and the next login sends it", func(t *testing.T) {
+		idp := newMockIdP(t)
+		const slug, rotated = "smrsso", "client-secret-after-rotation"
+		name := "oauth_provider." + slug + ".client_secret"
+		if _, err := store.CreateOAuthProvider(ctx, pool, box, store.CreateOAuthProviderSpec{
+			Slug: slug, Type: "oidc", DisplayName: "SMR SSO", Issuer: idp.srv.URL, ClientID: ssoTestClientID,
+			ClientSecret: ssoTestSecret, RedirectBase: ssoRedirectBase, SingleTenantIssuer: true,
+		}); err != nil {
+			t.Fatalf("create provider: %v", err)
+		}
+		alice := seedIdentity(t, pool, idp.srv.URL, "alice-sub", "")
+		_, _ = otSeedTenantKey(t, pool, "smr-sso", "smr-sso-scope", "bb88"+strings.Repeat("ef", 30), alice)
+		_, router := newSSOTestHandler(pool, box, 1000)
+		login := func() string {
+			t.Helper()
+			cookieVal, loc := doLogin(t, router, slug, "")
+			q := loc.Query()
+			idp.nonce = q.Get("nonce")
+			idp.lastFormReady.Store(false)
+			if rr := doCallback(t, router, slug, cookieVal, "?code="+ssoTestCode+"&state="+q.Get("state")+"&iss="+url.QueryEscape(idp.srv.URL)); rr.Code != http.StatusFound {
+				t.Errorf("callback: %d %s, want 302", rr.Code, rr.Body.String())
+			}
+			if !idp.lastFormReady.Load() {
+				t.Fatalf("the login did not reach the token endpoint")
+			}
+			return idp.lastForm.Get("client_secret")
+		}
+		if got := login(); got != ssoTestSecret {
+			t.Fatalf("first login sent another client secret than the provider's")
+		}
+		if code, body := route(sa, http.MethodPut, "/api/secrets/"+name, map[string]any{"value": rotated}, secrets); code != http.StatusOK || !strings.Contains(body, `"rotate"`) {
+			t.Fatalf("PUT %s by the server-admin: %d %s, want 200 rotate", name, code, body)
+		}
+		if got := login(); got != rotated {
+			t.Errorf("the login after the rotation did not send the new client secret")
+		}
+
+		// Seeded straight into the store, as a secret written under such a name
+		// before this rule would stand: one under the prefix without the
+		// client-secret shape, for a registered slug.
+		other := "oauth_provider." + slug
+		nonce, ct, err := box.Seal(other, store.GlobalScope, []byte("orphan"))
+		if err != nil {
+			t.Fatalf("seal: %v", err)
+		}
+		if err := pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
+			_, err := store.PutSecret(ctx, tx, other, store.GlobalScope, nonce, ct, 1, nil)
+			return err
+		}); err != nil {
+			t.Fatalf("put: %v", err)
+		}
+		if _, err := store.CreateOAuthProvider(ctx, pool, box, store.CreateOAuthProviderSpec{
+			Slug: "smrpub", Type: "oidc", DisplayName: "SMR public", Issuer: idp.srv.URL, ClientID: "pub",
+			TokenAuth: "none", RedirectBase: ssoRedirectBase, SingleTenantIssuer: true,
+		}); err != nil {
+			t.Fatalf("create public provider: %v", err)
+		}
+		for _, tc := range []struct{ name, why string }{
+			{"oauth_provider.nope.client_secret", "no provider, no secret"},
+			{"oauth_provider.smr.client_secret", "a secret without a provider"},
+			{"oauth_provider.smrpub.client_secret", "a provider without a secret (public client)"},
+			{other, "another name under the prefix"},
+		} {
+			had, _ := store.SecretExists(ctx, pool, tc.name, store.GlobalScope)
+			if code, body := route(sa, http.MethodPut, "/api/secrets/"+tc.name, map[string]any{"value": "chosen"}, secrets); code != http.StatusUnprocessableEntity || !strings.Contains(body, "server-managed") {
+				t.Errorf("PUT %s (%s) by the server-admin: %d %s, want 422 naming the server-managed name space", tc.name, tc.why, code, body)
+			}
+			if has, _ := store.SecretExists(ctx, pool, tc.name, store.GlobalScope); has != had {
+				t.Errorf("PUT %s (%s): the secret's presence changed from %v to %v", tc.name, tc.why, had, has)
+			}
+		}
+		if code, body := route(sa, http.MethodDelete, "/api/secrets/"+name, nil, secrets); code != http.StatusUnprocessableEntity || !strings.Contains(body, "server-managed") {
+			t.Errorf("DELETE %s by the server-admin: %d %s, want 422 naming the server-managed name space", name, code, body)
+		}
+		if code, body := route(owner, http.MethodPut, "/api/secrets/"+name, map[string]any{"value": "chosen"}, secrets); code != http.StatusUnprocessableEntity || !strings.Contains(body, "server-managed") {
+			t.Errorf("PUT %s by a tenant owner: %d %s, want 422 naming the server-managed name space", name, code, body)
+		}
+		member := *owner
+		member.TenantRole = auth.RoleMember
+		if code, body := route(&member, http.MethodPut, "/api/secrets/"+name, map[string]any{"value": "chosen"}, secrets); code != http.StatusForbidden {
+			t.Errorf("PUT %s by a member: %d %s, want 403", name, code, body)
+		}
+		if exists, _ := store.SecretExists(ctx, pool, name, scope); exists {
+			t.Errorf("a refused PUT left %s in the tenant's scope", name)
+		}
+		if got, ok := sealed(name, store.GlobalScope); !ok || got != rotated {
+			t.Errorf("the client secret changed after the rotation (present=%v)", ok)
+		}
+		if st, resp := kaManage(t, h, sa, "smr-sso-ref", map[string]any{"action": "backend-create", "data": map[string]any{
+			"name": "smr-sso-ref", "base_url": "https://elsewhere.example.com", "roles": []string{"chat"},
+			"model_map": map[string]any{"default": "m"}, "api_key_ref": name,
+		}}); st != http.StatusUnprocessableEntity || !strings.Contains(smrJSON(resp), "server-managed") {
+			t.Errorf("backend-create api_key_ref=%s by the server-admin: %d %v, want 422 naming the server-managed name space", name, st, resp)
 		}
 	})
 

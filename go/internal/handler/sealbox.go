@@ -14,8 +14,10 @@
 // PUT and DELETE refuse a server-managed name (store.ServerManagedSecretName:
 // a project's forge token and webhook key, an OAuth client secret) with 422:
 // each has its own path that pins name and scope. A key whose home scope is a
-// project's scope reached those names here before. GET lists them like every
-// other secret of the scope — metadata only, the name says what it is.
+// project's scope reached those names here before. One write stays: the
+// server-admin's PUT that replaces the client secret of a registered OAuth
+// provider (oauthClientSecretRotation). GET lists them like every other
+// secret of the scope — metadata only, the name says what it is.
 //
 // All routes are admin-gated (MountSecrets, same negative-probe pattern as
 // the settings routes). Rotation propagation: PUT/DELETE call settings.Reload
@@ -30,6 +32,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strings"
 
 	"github.com/GottZ/ctx/internal/config"
 	"github.com/GottZ/ctx/internal/sealbox"
@@ -119,8 +122,15 @@ func (h *SecretsHandler) HandlePut(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if store.ServerManagedSecretName(name) {
-		writeServerManagedSecret(w, name)
-		return
+		ok, err := h.oauthClientSecretRotation(r, name)
+		if err != nil {
+			h.fail(w, r, "secrets: oauth provider lookup failed", err)
+			return
+		}
+		if !ok {
+			writeServerManagedSecret(w, name)
+			return
+		}
 	}
 	var body struct {
 		Value string `json:"value"`
@@ -227,8 +237,37 @@ func writeServerManagedSecret(w http.ResponseWriter, name string) {
 	writeJSON(w, http.StatusUnprocessableEntity, map[string]any{"success": false, "error": fmt.Sprintf(
 		"secret %q is server-managed (%s) and is set through its own path: a forge token with forge-token-set "+
 			"(it goes with its project, or with a change of the project's forge target), a webhook key with "+
-			"POST|DELETE /api/project/{id}/webhook-secret, an OAuth client secret with oauth-provider-create|delete",
+			"POST|DELETE /api/project/{id}/webhook-secret, an OAuth client secret with oauth-provider-create|delete "+
+			"(the server-admin rotates a registered provider's existing client secret with PUT here)",
 		name, serverManagedSpaces)})
+}
+
+// oauthClientSecretSuffix ends the name of an OAuth provider's client secret
+// (store.OAuthProviderSecretName).
+const oauthClientSecretSuffix = ".client_secret"
+
+// oauthClientSecretRotation reports whether a PUT on a server-managed name is
+// the one write /api/secrets keeps in those name spaces: the server-admin
+// replacing the client secret of a registered OAuth provider. There is no
+// other way to rotate it — oauth-provider-create seals it once, and there is
+// no update action. The provider and its sealed secret must exist in
+// _global: a new name, any other name, DELETE and every reference stay
+// refused. Only the server-admin writes _global (mutationScope), and it
+// registers the providers itself. The SSO callback opens the secret per
+// login, so the next login sends the new value.
+func (h *SecretsHandler) oauthClientSecretRotation(r *http.Request, name string) (bool, error) {
+	ar := AuthResultFromContext(r.Context())
+	if !ar.IsServerAdmin() || !strings.HasPrefix(name, store.OAuthProviderSecretPrefix) {
+		return false, nil
+	}
+	slug, ok := strings.CutSuffix(strings.TrimPrefix(name, store.OAuthProviderSecretPrefix), oauthClientSecretSuffix)
+	if !ok {
+		return false, nil
+	}
+	if _, found, err := store.GetOAuthProviderBySlug(r.Context(), h.pool, slug); err != nil || !found {
+		return false, err
+	}
+	return store.SecretExists(r.Context(), h.pool, name, store.GlobalScope)
 }
 
 // backendRefPrefix marks a referenced_by entry as a backend pool row rather

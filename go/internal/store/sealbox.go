@@ -39,8 +39,10 @@ func ValidSecretName(name string) bool {
 // and its webhook HMAC key (POST /api/project/{id}/webhook-secret) in the
 // project's scope, an OAuth provider's client secret (oauth-provider-create)
 // in _global. No caller names one: a backend's api_key_ref, a settings
-// secret_ref and PUT|DELETE /api/secrets refuse them, and the resolvers of
-// caller-chosen references never open them (ResolveRefSecret). Before, a key
+// secret_ref and PUT|DELETE /api/secrets refuse them (one write stays there:
+// the server-admin's rotation of a registered provider's client secret), and
+// the resolvers of caller-chosen references never open them
+// (ResolveRefSecret). Before, a key
 // whose home scope is a project's scope — every project-provision owner key —
 // could put the project's forge token on a backend row whose base_url it
 // chose, and the pool sent it there as a bearer header.
