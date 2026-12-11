@@ -214,14 +214,20 @@ func TestParseLinks_TrailingCommentary(t *testing.T) {
 // block into the inert cooldown, and a second value means the model corrected
 // or continued itself. The rest were errors before and still are.
 //
-// The second map holds the empty verdict in every other shape the parser
-// reads as one — the PR #603 review (second round) found that only the byte
-// forms `[]` and `{}` were refused: a lone empty-array wrapper followed by
-// reasoning parsed to zero links, format "wrapped+tail", and booked the inert
-// cooldown that `[]` plus text is refused to prevent. The first three are the
-// reviewer's shapes; the others pin one zero-link variant per drift form, so a
-// form added later is held by the same rule (parseLinksRaw refuses any
-// zero-link result once commentary was cut off).
+// The second map holds zero-link answers followed by commentary. The PR #603
+// review (second round) found that only the byte forms `[]` and `{}` were
+// refused: a lone empty-array wrapper followed by reasoning parsed to zero
+// links, format "wrapped+tail", and booked the inert cooldown that `[]` plus
+// text is refused to prevent. The first three are the reviewer's shapes and
+// the fourth the spaced form of the first; they are what the rule in
+// parseLinksRaw (a zero-link result once commentary was cut off is an error)
+// decides, because the lone empty-array wrapper is the only zero-link success
+// parseLinksBody returns for a value llm.LeadingJSONValue takes out of a
+// longer answer — an empty array or object, spaced or not, and `null` it
+// leaves in place itself. The last five are a zero-link answer of every other
+// drift form followed by commentary; each is refused by that form's own
+// zero-link check in parseLinksBody before the rule is reached, so they pin
+// those checks, not the rule.
 func TestParseLinks_TrailingCommentaryIsTheOnlyTolerance(t *testing.T) {
 	const arr = `[{"target_id":"abc","type":"topical","confidence":0.9}]`
 	const uuid = "018e946c-4b82-7bcf-a007-7f9380ec21d1"
