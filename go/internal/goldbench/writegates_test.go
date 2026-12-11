@@ -28,6 +28,23 @@ func TestParseWriteGates(t *testing.T) {
 	if *g != want {
 		t.Fatalf("gates %+v, want %+v", *g, want)
 	}
+	// Each of the three keys sets its own field and no other (a key mapped to
+	// a neighbour's field would stamp the report with a gate it did not use).
+	for key, field := range map[string]func(*dream.WriteGates) *float64{
+		"dream.decide_min_confidence_link":       func(g *dream.WriteGates) *float64 { return &g.DecideLink },
+		"dream.decide_min_confidence_supersedes": func(g *dream.WriteGates) *float64 { return &g.DecideSupersedes },
+		"dream.decide_min_confidence_recurrent":  func(g *dream.WriteGates) *float64 { return &g.DecideRecurrent },
+	} {
+		got, err := ParseWriteGates(`{"` + key + `":0.33}`)
+		if err != nil {
+			t.Fatalf("%s: %v", key, err)
+		}
+		one := dream.DefaultWriteGates()
+		*field(&one) = 0.33
+		if *got != one {
+			t.Errorf("%s: gates %+v, want only its own field at 0.33: %+v", key, *got, one)
+		}
+	}
 	for _, tc := range []struct{ raw, wantErr string }{
 		{`{"dream.min_confidence_topical":0.6}`, "ohne Gate"},
 		{`{"dream.decide_min_confidence":0.6}`, "unbekannter Schlüssel"},

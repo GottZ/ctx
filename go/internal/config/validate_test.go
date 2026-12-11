@@ -121,6 +121,9 @@ func TestValidateTable(t *testing.T) {
 		// V9 — range garbage produces silent scoring chaos.
 		{"V9 blend high", map[string]string{"rerank.blend_weight": "1.5"}, "rerank.blend_weight", SeverityError},
 		{"V9 blend NaN", map[string]string{"rerank.blend_weight": "NaN"}, "rerank.blend_weight", SeverityError},
+		// V15 — NaN fails "f < 0 || f > 1" and used to pass.
+		{"V15 link floor NaN", map[string]string{"dream.link_floor_confidence": "NaN"}, "dream.link_floor_confidence", SeverityError},
+		{"V15 link floor high", map[string]string{"dream.link_floor_confidence": "1.5"}, "dream.link_floor_confidence", SeverityError},
 		{"V9 max_docs", map[string]string{"rerank.max_docs": "-1"}, "rerank.max_docs", SeverityError},
 		{"V9 hop_depth", map[string]string{"graph.hop_depth": "0"}, "graph.hop_depth", SeverityError},
 		{"V9 graph weight", map[string]string{"graph.weight_topical": "1.5"}, "graph.weight_topical", SeverityError},
