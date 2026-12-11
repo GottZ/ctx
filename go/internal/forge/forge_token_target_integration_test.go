@@ -128,6 +128,17 @@ func TestAForgeTokenIsNotSentToAnotherForge(t *testing.T) {
 		t.Errorf("sealed secrets of the project after the drop: %d (%v), want 0", secrets, err)
 	}
 
+	// A run started from the row read before the PATCH (forge A and the ref
+	// of A's token, dropped since) ends before its first request: it does
+	// not go on against A without a token either.
+	st = syncRow(t, m, withTokenForA)
+	if !st.Aborted || st.LastError != errRunTargetChanged {
+		t.Errorf("run from the row read before the PATCH, its token dropped: aborted %v, last_error %q — want %q", st.Aborted, st.LastError, errRunTargetChanged)
+	}
+	if got := auths(a); len(got) != 1 {
+		t.Errorf("A received Authorization %q from the run on the old row, want no request", got[1:])
+	}
+
 	// A token set with the row read before the PATCH is for A: refused, and
 	// nothing is written.
 	if err := m.SetToken(ctx, readForA, "pat-set-for-a"); !errors.Is(err, store.ErrForgeTargetChanged) {

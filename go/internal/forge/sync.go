@@ -1042,9 +1042,10 @@ func (m *SyncManager) finish(projectID, runID, errMsg string, aborted, backoffSe
 }
 
 // errRunTargetChanged is the run's last_error when the project's forge
-// config names another target than the row the run started from: the token
-// the row holds now is for that target, and the run does not send it there.
-const errRunTargetChanged = "forge: the project's forge config changed after the sync started; its token is not sent to the forge the run read — start the sync again"
+// config names another target than the row the run started from: the run
+// does not go on against the target it read — the token the row holds now,
+// if any, is for the other one.
+const errRunTargetChanged = "forge: the project's forge config changed after the sync started; the run does not go on against the forge it read — start the sync again"
 
 // resolveFailure is the run's last_error for a token that did not resolve.
 func resolveFailure(err error) string {

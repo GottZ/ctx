@@ -118,8 +118,9 @@ func LockForgeTarget(ctx context.Context, tx pgx.Tx, projectID string, seen json
 // token_secret names, nil when it names none. The project row and the secret
 // are read in one statement, so the token is the one the row holds with its
 // forge config as of that read; when that config names another target than
-// seen, the value the run read, the answer is ErrForgeTargetChanged (also
-// when the project is gone). Before, the run took its forge config from the
+// seen, the value the run read, the answer is ErrForgeTargetChanged — with
+// a token or without one (a PATCH that dropped the token leaves none), and
+// when the project is gone. Before, the run took its forge config from the
 // row its caller had read and the token by its name later: a PATCH to
 // another target and a token set for it in between sent the new target's
 // token to the old one.
@@ -140,10 +141,10 @@ func ProjectToken(ctx context.Context, pool *pgxpool.Pool, projectID string, see
 		return nil, ErrForgeTargetChanged
 	case err != nil:
 		return nil, fmt.Errorf("store: project token: %w", err)
-	case name == nil || *name == "":
-		return nil, nil
 	case !SameForgeTarget(stored, seen):
 		return nil, ErrForgeTargetChanged
+	case name == nil || *name == "":
+		return nil, nil
 	case len(sec) == 0:
 		return nil, fmt.Errorf("secrets: no such secret in scope %q — create it first", scope)
 	}
