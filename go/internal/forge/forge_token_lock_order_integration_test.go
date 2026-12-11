@@ -14,7 +14,7 @@
 // Each test holds the project row in a transaction of its own while the
 // writers queue up behind it in a known order, then lets them go.
 //
-//	go test -tags=integration ./internal/forge/ -run 'TestTwoTokenSetsAndAPatch|TestATokenRotationAndAPatch|TestADeleteBehindATokenSet' -count=1 -v
+//	go test -tags=integration ./internal/forge/ -run 'TestTwoTokenSetsAndAPatch|TestATokenRotationAndAPatch|TestADeleteBehindATokenSet|TestATenantDeleteWaits' -count=1 -v
 package forge
 
 import (
@@ -287,5 +287,85 @@ func TestADeleteBehindATokenSetLeavesNoSecret(t *testing.T) {
 	}
 	if _, n := tokenState(t, pool, p); n != 0 {
 		t.Errorf("sealed secrets of the deleted project: %d, want 0", n)
+	}
+}
+
+// A tenant delete whose key step runs while a tenant-admin writer of one of
+// the tenant's projects waits for the project row: the writer holds its
+// key's gate (holdRequestKey, taken before the project row), so the key step
+// waits for it and the delete runs after it. Without the gate the writer
+// waited for the project row with nothing held, the key step's foreign-key
+// SET NULL took the token's secret row and then waited for the project row,
+// and the writer, given the project row, waited for that secret row — a
+// deadlock on an install whose triggers fire for the secrets first (the test
+// database's order).
+func TestATenantDeleteWaitsForATenantAdminWriterOfItsProject(t *testing.T) {
+	pool, m := lockOrderEnv(t)
+	w := newLockWatcher(t, pool)
+	ctx := context.Background()
+	writers := map[string]func(ctx context.Context, p store.ProjectRow) error{
+		"token rotation": func(ctx context.Context, p store.ProjectRow) error {
+			return m.SetToken(ctx, p, "rotated-token-for-a")
+		},
+		"PATCH that drops the token": func(ctx context.Context, p store.ProjectRow) error {
+			_, _, err := store.UpdateProject(ctx, pool, p.ID, nil, lockOrderForge(lockOrderB))
+			return err
+		},
+		"project delete": func(ctx context.Context, p store.ProjectRow) error {
+			_, err := store.DeleteProject(ctx, pool, p.ID)
+			return err
+		},
+	}
+	n := 0
+	for name, write := range writers {
+		n++
+		t.Run(name, func(t *testing.T) {
+			p := lockOrderProject(t, pool, fmt.Sprintf("lokey%d", n))
+			// The project's creator is a key of its tenant, the key the
+			// tenant-admin writer authenticated with; its token is set.
+			key, _, err := store.CreateApiKey(ctx, pool, fmt.Sprintf("lokey%d-admin", n), p.Scope, nil, p.TenantID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := pool.Exec(ctx, `UPDATE context_projects SET created_by = $2::uuid WHERE id = $1::uuid`, p.ID, key.ID); err != nil {
+				t.Fatal(err)
+			}
+			row, err := store.GetProjectByID(ctx, pool, p.ID)
+			if err != nil || row == nil {
+				t.Fatalf("project row: %v", err)
+			}
+			if err := m.SetToken(ctx, *row, "token-for-a"); err != nil {
+				t.Fatal(err)
+			}
+			if row, err = store.GetProjectByID(ctx, pool, p.ID); err != nil || row == nil {
+				t.Fatalf("project row: %v", err)
+			}
+			wctx := store.WithRequestKey(ctx, store.RequestKey{ID: key.ID, HomeScope: p.Scope})
+
+			release := holdProject(t, pool, p.ID)
+			written := make(chan error, 1)
+			go func() { written <- write(wctx, *row) }()
+			w.wait(t, 1)
+			pruned := make(chan error, 1)
+			go func() { pruned <- store.PruneTenant(ctx, pool, p.TenantID, store.APIStamp("", "lock-order")) }()
+			w.wait(t, 2)
+			release()
+			errWrite, errPrune := within(t, "writer", (<-chan error)(written)), within(t, "tenant delete", (<-chan error)(pruned))
+			if isDeadlock(errWrite) || isDeadlock(errPrune) {
+				t.Fatalf("deadlock: writer %v, tenant delete %v", errWrite, errPrune)
+			}
+			if errWrite != nil || errPrune != nil {
+				t.Errorf("writer %v, tenant delete %v — want both done", errWrite, errPrune)
+			}
+			var projects, secrets int
+			if err := pool.QueryRow(ctx, `SELECT
+				  (SELECT count(*) FROM context_projects WHERE id = $1::uuid),
+				  (SELECT count(*) FROM context_secrets WHERE scope = $2)`, p.ID, p.Scope).Scan(&projects, &secrets); err != nil {
+				t.Fatal(err)
+			}
+			if projects != 0 || secrets != 0 {
+				t.Errorf("after the tenant delete: %d project(s), %d secret(s) in its scope — want none", projects, secrets)
+			}
+		})
 	}
 }
