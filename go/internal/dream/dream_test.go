@@ -225,11 +225,13 @@ func TestParseLinks_TrailingCommentary(t *testing.T) {
 // parseLinksBody returns for a value llm.LeadingJSONValue takes out of a
 // longer answer — an empty array or object, spaced or not, and `null` it
 // leaves in place itself. The last five are a zero-link answer of every other
-// drift form followed by commentary; each is refused in parseLinksBody
-// before the rule is reached — by that form's own zero-link check, or, for
-// the wrapper with a link-less array, by parseWrappedLinks declining it and
-// the closing error of parseLinksBody — so they pin those refusals, not the
-// rule.
+// drift form followed by commentary. They pin the outcome — refused — and
+// neither layer alone: each is refused in parseLinksBody before the rule is
+// reached (by that form's own zero-link check, or, for the wrapper with a
+// link-less array, by parseWrappedLinks declining it and the closing error
+// of parseLinksBody), so they stay green with the rule taken out; and with a
+// form's own check taken out the rule refuses the zero-link result instead,
+// so they stay green then too.
 func TestParseLinks_TrailingCommentaryIsTheOnlyTolerance(t *testing.T) {
 	const arr = `[{"target_id":"abc","type":"topical","confidence":0.9}]`
 	const uuid = "018e946c-4b82-7bcf-a007-7f9380ec21d1"
