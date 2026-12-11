@@ -110,9 +110,13 @@ func HoldRunTenant(ctx context.Context, tx pgx.Tx, tenant string) error {
 // install one for a token set, whose secret write waits for the creator's
 // key row the key step deletes (40P01; PostgreSQL rolled the tenant delete
 // back). The delete's first step (markTenantOffboarding) takes this gate
-// exclusively, so it waits for such a writer, and the key step, which comes
-// after it, meets none; a writer after that step reads the tenant
-// offboarding here and writes nothing. A project that is gone takes no gate:
+// exclusively (as each closing round of the delete does, as its first
+// lock), so it waits for such a writer, and the key step of this tenant,
+// which comes after it, meets none; a writer after that step reads the
+// tenant offboarding here and writes nothing. Not covered: a project whose
+// creator's key the key step of ANOTHER tenant's delete removes (a key of
+// this tenant homed in a scope of that one) — the writer holds this
+// tenant's gate, not that one's. A project that is gone takes no gate:
 // the caller's row lock finds no row either. The project's tenant never
 // changes, so the read without a lock is stable.
 func holdProjectTenant(ctx context.Context, tx pgx.Tx, projectID string) error {

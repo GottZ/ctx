@@ -111,8 +111,10 @@ const requestKeyGrantsSQL = `SELECT 1 FROM context_api_keys
 // gate behind the key step would wait for a step that waits for another
 // writer of the tenant, which may wait for that lock or row. Taken first, the
 // gate waits for nothing but a key step, and the key step holds no scope lock
-// and no block row. A transaction takes at most one gate (its request's key),
-// so no two gates are ever taken in two orders.
+// and no block row. A transaction takes at most one request-key gate (its
+// request's key), so no two of them are ever taken in two orders; a writer
+// of a project's forge token takes its project's tenant gate after it
+// (holdProjectTenant), always in that order.
 func holdRequestKey(ctx context.Context, tx pgx.Tx) error {
 	key, ok := requestKey(ctx)
 	if !ok {
