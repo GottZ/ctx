@@ -426,7 +426,23 @@ room_noroom() { # room_noroom <step> <rc> <run dir>: the packages the integratio
 }
 gates_exit() { if [ "$1" != 0 ]; then echo "$1"; elif [ -n "$2" ]; then echo "$ROOM_EXIT"; else echo 0; fi; } # gates_exit <red tier> <not started>
 
-# sourced (go/gates_test.sh): the room functions above, nothing else
+# ── -race durations against CI: ci.yml's unit job runs go test -race with -timeout="$PKG_TIMEOUT" per test
+# binary, one value for pushes and pull requests and a longer one for the nightly form; the limit is read
+# there, so the warning follows ci.yml instead of a copy of it
+race_ci_limits() { # race_ci_limits [ci.yml]: the unit job's PKG_TIMEOUT values in minutes, pushes and pull requests first ("12 18")
+  awk '/^  unit-tests:/ { u = 1; next } u && /^  [^ #]/ { exit }
+       u && match($0, /PKG_TIMEOUT=[0-9]+m/) { printf "%s%s", (n++ ? " " : ""), substr($0, RSTART + 12, RLENGTH - 13) }
+       END { if (n) print "" }' "${1:-$REPO/.github/workflows/ci.yml}" 2>/dev/null
+}
+race_warnings() { # race_warnings <race step log> [ci.yml]: every package that took longer here than CI allows per binary
+  local pr night
+  read -r pr night <<<"$(race_ci_limits "${2:-}")"
+  if [ -z "$pr" ]; then echo "gates: warning: no PKG_TIMEOUT=<n>m in the unit job of ci.yml — the -race durations are not checked against CI"; return 0; fi
+  awk -F'\t' -v lim="$((pr * 60))" -v msg="CI allows ${pr}m per binary on pushes and pull requests${night:+, ${night}m nightly} (ci.yml unit job)" \
+    '/^ok/ { t = $3; sub(/s$/, "", t); if (t + 0 > lim) printf "gates: warning: %s took %ss under -race here; %s\n", $2, t, msg }' "$1"
+}
+
+# sourced (go/gates_test.sh): the room functions and the -race check above, nothing else
 if [[ "${BASH_SOURCE[0]}" != "${0}" ]]; then return 0; fi
 
 # ── arguments
@@ -901,9 +917,7 @@ for i in "${!STEP_NAME[@]}"; do
   fails=$(grep -c '^--- FAIL\|^FAIL' "$lf"); races=$(grep -c 'WARNING: DATA RACE' "$lf")
   last=$(grep -E '^(heap |cpu gates|census:|integration: [0-9]+ packages:|ok  |FAIL|PASS$)' "$lf" | tail -1 | cut -c1-120)
   echo "gates: step $t/$name rc=$rc ${d}s fails=$fails races=$races ${last:+| $last}"
-  if [ "$name" = race ]; then # CI's unit job runs -race with -timeout=5m per test binary (ci.yml)
-    awk -F'\t' '/^ok/ { t = $3; sub(/s$/, "", t); if (t + 0 > 300) printf "gates: warning: %s took %ss under -race here; CI allows 5m per binary (ci.yml unit job)\n", $2, t }' "$lf"
-  fi
+  if [ "$name" = race ]; then race_warnings "$lf"; fi
   RESULTS+=("$name:$rc:${d}s")
   nr=$(room_noroom "$name" "$rc" "$RUN_DIR"); [ -n "$nr" ] && NOROOM="$nr"
   if step_is_red "$name" "$rc" && [ "$RED" = 0 ]; then RED=$t; fi

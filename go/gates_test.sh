@@ -311,6 +311,29 @@ done
 ( CTX_GATES_ROOM_WAIT=0; source "$GATES" ) >/dev/null 2>&1; same "CTX_GATES_ROOM_WAIT=0: accepted" "$?" 0
 ( CTX_GATES_SLOT_CPU=0; source "$GATES" ) >/dev/null 2>&1; same "CTX_GATES_SLOT_CPU=0: usage error 64" "$?" 64
 
+echo "== a package's time under -race against the unit job's per-binary limit in ci.yml"
+cat > "$T/ci.yml" <<'EOF'
+jobs:
+  unit-tests:
+    steps:
+      - run: |
+          PKG_TIMEOUT=12m
+          if [ nightly ]; then
+            PKG_TIMEOUT=18m
+          fi
+  integration-tests:
+    steps:
+      - run: PKG_TIMEOUT=99m
+EOF
+printf 'jobs:\n  unit-tests:\n    steps: []\n' > "$T/ci-none.yml"
+printf 'ok  \tgithub.com/GottZ/ctx/internal/oai\t361.204s\nok  \tgithub.com/GottZ/ctx/internal/handler\t721.5s\n' > "$T/race.log"
+same "the unit job's limits, pushes and pull requests first" "$(race_ci_limits "$T/ci.yml")" "12 18"
+same "ci.yml of this tree sets both" "$(race_ci_limits | wc -w)" 2
+out=$(race_warnings "$T/race.log" "$T/ci.yml")
+reject "361 s is inside a 12m limit" "$out" "internal/oai"
+expect "over the limit: the limits as ci.yml sets them" "$out" "internal/handler took 721.5s under -race here; CI allows 12m per binary on pushes and pull requests, 18m nightly (ci.yml unit job)"
+expect "no limit in ci.yml: said, not guessed" "$(race_warnings "$T/race.log" "$T/ci-none.yml")" "not checked against CI"
+
 echo
 echo "gates_test: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]
