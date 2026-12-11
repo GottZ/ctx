@@ -162,6 +162,14 @@ func TestAServerManagedSecretIsNoReference(t *testing.T) {
 	// The names are spelled out: the test pins them, not the constants.
 	forgeRef, webhookRef := "forge.token."+pid, "webhook.github."+pid
 	refs := []string{forgeRef, webhookRef}
+	// Reserved names no secret stands under: every door refuses by the name,
+	// before it looks for the secret.
+	absent := []string{"forge.token.01a26300-0000-7000-8000-00000000dead", "webhook.github.01a26300-0000-7000-8000-00000000dead"}
+	for _, name := range absent {
+		if exists, err := store.SecretExists(ctx, pool, name, scope); err != nil || exists {
+			t.Fatalf("fixture: %s exists=%v err=%v, want absent", name, exists, err)
+		}
+	}
 	sealed := func(name, sc string) (string, bool) {
 		pt, err := store.ResolveSecret(ctx, pool, box, name, sc)
 		return string(pt), err == nil
@@ -202,7 +210,7 @@ func TestAServerManagedSecretIsNoReference(t *testing.T) {
 	})
 
 	t.Run("backend-create and backend-update refuse a server-managed name", func(t *testing.T) {
-		for i, ref := range refs {
+		for i, ref := range append(append([]string{}, refs...), absent...) {
 			st, resp := kaManage(t, h, owner, "smr-create", map[string]any{"action": "backend-create", "data": map[string]any{
 				"name": "smr-create-" + string(rune('a'+i)), "base_url": "https://elsewhere.example.com", "roles": []string{"chat"},
 				"model_map": map[string]any{"default": "m"}, "api_key_ref": ref,
@@ -273,6 +281,14 @@ func TestAServerManagedSecretIsNoReference(t *testing.T) {
 		if got, ok := sealed(webhookRef, scope); !ok || got != webhookValue {
 			t.Errorf("the webhook key changed or is gone (present=%v)", ok)
 		}
+		for _, name := range absent {
+			if code, body := route(owner, http.MethodPut, "/api/secrets/"+name, map[string]any{"value": "chosen"}, secrets); code != http.StatusUnprocessableEntity || !strings.Contains(body, "server-managed") {
+				t.Errorf("PUT %s (no such secret) by the owner: %d %s, want 422 naming the server-managed name space", name, code, body)
+			}
+			if exists, err := store.SecretExists(ctx, pool, name, scope); err != nil || exists {
+				t.Errorf("after the refused PUT %s exists=%v err=%v, want no secret", name, exists, err)
+			}
+		}
 		// GET still lists them, metadata only.
 		code, body := route(owner, http.MethodGet, "/api/secrets", nil, secrets)
 		if code != http.StatusOK || !strings.Contains(body, `"`+forgeRef+`"`) || !strings.Contains(body, `"`+webhookRef+`"`) ||
@@ -316,7 +332,7 @@ func TestAServerManagedSecretIsNoReference(t *testing.T) {
 	t.Run("a settings secret_ref refuses a server-managed name", func(t *testing.T) {
 		sh := &SettingsHandler{pool: pool, cfg: cfgStore}
 		req := httptest.NewRequest(http.MethodPut, "/api/settings/x", nil)
-		for _, ref := range refs {
+		for _, ref := range append(append([]string{}, refs...), absent...) {
 			code, msg := sh.checkSecretRef(req, "some.key", ref, owner, false)
 			if code != http.StatusUnprocessableEntity || !strings.Contains(msg, "server-managed") {
 				t.Errorf("secret_ref=%s: %d %q, want 422 naming the server-managed name space", ref, code, msg)
