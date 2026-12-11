@@ -52,6 +52,23 @@ func waitPruneEnd(t *testing.T, done <-chan error) error {
 	}
 }
 
+// releaseOnCleanup returns the release of h — it closes h.release once, however
+// often it is called — and registers it as a cleanup, so a fatal assertion
+// before the test's own release does not leave the held connection waiting
+// until -timeout. Call it after pruneHoldPool for h: cleanups run last-in
+// first-out, and the held pool's Close waits for the held connection.
+func releaseOnCleanup(t *testing.T, h *pruneHold) func() {
+	t.Helper()
+	var released atomic.Bool
+	release := func() {
+		if released.CompareAndSwap(false, true) {
+			close(h.release)
+		}
+	}
+	t.Cleanup(release)
+	return release
+}
+
 func TestProvisionProjectRefusesATenantWhoseDeleteHasBegun(t *testing.T) {
 	f := newP547Fixture(t)
 	ctx := context.Background()
@@ -73,14 +90,16 @@ func TestProvisionProjectRefusesATenantWhoseDeleteHasBegun(t *testing.T) {
 				t.Fatalf("provision: %+v %v", first, err)
 			}
 			h := c.hold()
+			held := pruneHoldPool(t, f.dsn, h)
+			release := releaseOnCleanup(t, h)
 			done := make(chan error, 1)
 			go func() {
-				done <- store.PruneTenant(ctx, pruneHoldPool(t, f.dsn, h), first.Tenant.ID, store.AuditStamp{})
+				done <- store.PruneTenant(ctx, held, first.Tenant.ID, store.AuditStamp{})
 			}()
 			waitPruneHeld(t, h, done)
 
 			again, err := store.ProvisionProject(ctx, f.pool, pp)
-			close(h.release)
+			release()
 			if !errors.Is(err, store.ErrTenantOffboarding) {
 				provisioned, project := false, false
 				if again != nil {
@@ -122,10 +141,16 @@ func TestProvisionProjectReadsTheTenantOfTheProjectItReturns(t *testing.T) {
 		t.Fatalf("the identity in the second tenant: created=%v err=%v", created, err)
 	}
 
-	// The re-run stands at its project probe, the first tenant locked.
+	// The re-run stands at its project probe, the first tenant locked; the
+	// delete of the second tenant stands at its key step. Both pools exist
+	// before either release is registered, so every way out of the test
+	// releases both holds before it closes a pool.
 	h := newPruneHold(func(sql string) bool {
 		return strings.Contains(sql, "FROM context_projects WHERE identity = $1") && strings.Contains(sql, "FOR UPDATE")
 	})
+	ph := keyStepHold()
+	held, prunePool := pruneHoldPool(t, f.dsn, h), pruneHoldPool(t, f.dsn, ph)
+	release, releasePrune := releaseOnCleanup(t, h), releaseOnCleanup(t, ph)
 	type answer struct {
 		res *store.ProvisionResult
 		err error
@@ -133,22 +158,20 @@ func TestProvisionProjectReadsTheTenantOfTheProjectItReturns(t *testing.T) {
 	answered := make(chan answer, 1)
 	done := make(chan error, 1)
 	go func() {
-		res, err := store.ProvisionProject(ctx, pruneHoldPool(t, f.dsn, h), pp)
+		res, err := store.ProvisionProject(ctx, held, pp)
 		answered <- answer{res, err}
 		done <- err
 	}()
 	waitPruneHeld(t, h, done)
 
 	if ok, err := store.DeleteProject(ctx, f.pool, first.Project.ID); err != nil || !ok {
-		close(h.release)
 		t.Fatalf("delete the oldest project: %v %v", ok, err)
 	}
-	ph := keyStepHold()
 	pruned := make(chan error, 1)
-	go func() { pruned <- store.PruneTenant(ctx, pruneHoldPool(t, f.dsn, ph), other.ID, store.AuditStamp{}) }()
+	go func() { pruned <- store.PruneTenant(ctx, prunePool, other.ID, store.AuditStamp{}) }()
 	waitPruneHeld(t, ph, pruned)
 
-	close(h.release)
+	release()
 	a := <-answered
 	if !errors.Is(a.err, store.ErrTenantOffboarding) {
 		provisioned, project := false, ""
@@ -157,7 +180,7 @@ func TestProvisionProjectReadsTheTenantOfTheProjectItReturns(t *testing.T) {
 		}
 		t.Errorf("re-run whose project belongs to a tenant being deleted: provisioned=%v project of tenant %q err=%v, want ErrTenantOffboarding", provisioned, project, a.err)
 	}
-	close(ph.release)
+	releasePrune()
 	if perr := waitPruneEnd(t, pruned); perr != nil {
 		t.Fatalf("delete of the second tenant: %v", perr)
 	}
