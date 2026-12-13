@@ -112,7 +112,7 @@ func TestSSEStreamCaps(t *testing.T) {
 		}},
 	}
 	for _, c := range cases {
-		if _, err := parseSSEStream(c.body(okFrame), nil); !errors.Is(err, httpx.ErrResponseTooLarge) {
+		if _, err := parseSSEStream(c.body(okFrame), nil, false); !errors.Is(err, httpx.ErrResponseTooLarge) {
 			t.Errorf("openai %s: err = %v, want ErrResponseTooLarge", c.name, err)
 		}
 		if _, err := parseAnthropicSSE(c.body(anthropicEnd), nil); !errors.Is(err, httpx.ErrResponseTooLarge) {
@@ -121,7 +121,7 @@ func TestSSEStreamCaps(t *testing.T) {
 	}
 
 	// Controls: the same parsers accept the fixtures' endings on their own.
-	if _, err := parseSSEStream(strings.NewReader(okFrame), nil); err != nil {
+	if _, err := parseSSEStream(strings.NewReader(okFrame), nil, false); err != nil {
 		t.Errorf("openai control: %v", err)
 	}
 	if _, err := parseAnthropicSSE(strings.NewReader(anthropicEnd), nil); err != nil {
@@ -134,7 +134,9 @@ var sseParsers = []struct {
 	name  string
 	parse func(io.Reader, func(StreamEvent) error) (*StreamResult, error)
 }{
-	{"openai", parseSSEStream},
+	{"openai", func(r io.Reader, onEvent func(StreamEvent) error) (*StreamResult, error) {
+		return parseSSEStream(r, onEvent, false)
+	}},
 	{"anthropic", parseAnthropicSSE},
 }
 

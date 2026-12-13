@@ -115,7 +115,7 @@ func GenerateKeywords(ctx context.Context, pool *pgxpool.Pool, r *Router, block 
 
 		start := time.Now()
 		resp, served, attempts, err := r.chat(ctx, backends.RoleDream, block.Sensitivity,
-			keywordSystemPrompt, userPrompt, opts, KeywordsTimeout)
+			keywordSystemPrompt, userPrompt, asCaller(opts, "dream-keywords"), KeywordsTimeout)
 		duration := time.Since(start)
 
 		entry := newDreamEntry("dream-keywords", keywordSystemPrompt, userPrompt, []string{block.ID},

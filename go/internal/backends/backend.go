@@ -79,6 +79,11 @@ const (
 type ModelSpec struct {
 	Model  string         `json:"model"`
 	Params map[string]any `json:"params,omitempty"`
+	// Thinking is the entry's thinking stages (thinking.go): read by the
+	// calls that name a caller (llm.Options.ApplyThinking), never merged
+	// into the wire as a param. nil: none — every call keeps the row's
+	// default.
+	Thinking *ThinkingSpec `json:"thinking,omitempty"`
 }
 
 // Protocol selects the wire dialect of a backend.

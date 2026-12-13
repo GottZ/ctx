@@ -340,7 +340,7 @@ func generateDailyReportWindow(ctx context.Context, pool *pgxpool.Pool, r *Route
 	// envelope with a made-up key. It stays plain unconditionally — the
 	// pipeline's JSON-mode setting has nothing to decide here.
 	resp, served, attempts, err := r.chatPlain(ctx, backends.RoleDigest, backends.SensInternal,
-		sysPrompt, userPrompt, dailySynthesisOptions(), DailySynthesisTimeout)
+		sysPrompt, userPrompt, asCaller(dailySynthesisOptions(), "dream-daily-synthesis"), DailySynthesisTimeout)
 	entry.Duration = time.Since(start)
 	entry.Err = err
 	r.applyChainTelemetry(entry, backends.RoleDigest, backends.SensInternal, served, resp, attempts, err)

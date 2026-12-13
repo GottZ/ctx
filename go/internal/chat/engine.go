@@ -198,7 +198,7 @@ func (e *Engine) RunTurn(ctx context.Context, ar *auth.AuthResult, sess *store.C
 			return e.finishUnserved(ctx, sess, so, turnMax, start, iter, sink)
 		}
 		res := so.result
-		budgetLeft -= res.CompletionTokens
+		budgetLeft -= res.CompletionTokens + so.spent
 		if serr := sink.Event("usage", map[string]any{
 			"iteration": iter, "prompt_tokens": res.PromptTokens,
 			"completion_tokens": res.CompletionTokens, "draft_accept": res.DraftAccept,
@@ -324,6 +324,22 @@ type streamOutcome struct {
 	durationMs int64
 	err        error
 	canceled   bool
+	// spent are the completion tokens of an attempt whose answer was cut in
+	// the thinking and rerun (runStream): booked against the turn's budget,
+	// not against the answer the rerun gave.
+	spent int
+}
+
+// errEmptyAnswer ends a step whose answer stayed empty after a cut in the
+// thinking and its rerun without thinking: an error event, never a silent
+// empty assistant message.
+var errEmptyAnswer = errors.New("chat: the model gave no answer (cut in the thinking, empty after the rerun without thinking)")
+
+// thoughtOnly reports a served stream that carries no answer: no text but
+// white space, no tool call. Thinking, that is a cut in the thinking (content
+// empty, finish_reason length) or a trace without an answer.
+func thoughtOnly(res *llm.StreamResult) bool {
+	return strings.TrimSpace(res.Content) == "" && len(res.ToolCalls) == 0
 }
 
 // runStream runs the chain for one iteration: it tries each trust-eligible
@@ -389,6 +405,11 @@ func (e *Engine) acquireQueued(ctx context.Context, adm llm.Admission, b *backen
 func (e *Engine) runStream(ctx context.Context, chain []backends.Backend, msgs []llm.ChatMsg, toolsEnabled, closing bool, budgetLeft, iter int, sessID, apiKeyID string, required backends.Sensitivity, adm llm.Admission, sink Sink) streamOutcome {
 	var lastErr error
 	var lastBackend backends.Backend
+	// spent are the completion tokens of a run cut in the thinking (below),
+	// for the whole call: a failover after its rerun keeps them, and the next
+	// row gets what the budget has left.
+	spent := 0
+chainLoop:
 	for i := range chain {
 		b := chain[i]
 		lastBackend = b
@@ -407,77 +428,115 @@ func (e *Engine) runStream(ctx context.Context, chain []backends.Backend, msgs [
 
 		var partial strings.Builder
 		started := false
-		opts := e.chatOptions(b, e.tokenClamp(b, budgetLeft))
+		limit, left := e.budgetFor(b, budgetLeft, spent)
+		if !left {
+			return streamOutcome{backend: b, model: model, err: errEmptyAnswer, spent: spent}
+		}
+		opts := e.chatOptions(b, limit)
 		opts.ToolChoiceNone = choiceNone
 
-		// Acquire immediately before the wire call; the resolved LLMTimeout
-		// doubles as the admission-anchored deadline hint (ChatStream applies
-		// the same value as its wire deadline — rule V1). The acquire can BLOCK
-		// in the dispatcher queue behind a foreign stream lease (up to 900 s at
-		// the 1-slot GPU target) while a reverse-proxy idle timeout is ~60 s —
-		// so we emit a periodic "queued" keepalive event during the wait (C6).
-		lease, runCtx, admErr := e.acquireQueued(ctx, adm, &b, iter, sink)
-		if admErr != nil {
+		// At most two runs on this row: the step, and — when it thought by the
+		// row's stage and its answer was cut in the thinking (thoughtOnly) —
+		// the step once more without thinking, within what the turn's budget
+		// has left. Of the first run the client saw at most white space: its
+		// trace is never relayed, and it sent no other text and no tool call;
+		// so the rerun may still fail over, and the next row is bounded by
+		// the budget the cut run left. Why not the same stage with a higher
+		// limit:
+		// a cut at the harness limit is a run past every measured step (Qwen4
+		// low, 14 steps: thinking 104 tokens on average, 536 at most), and a
+		// run that thinks on past the limit is not saved by a larger one (one
+		// draw thought 8192 tokens without an answer); without thinking the
+		// same row answered every measured step.
+		for rerun := false; ; rerun = true {
+			// Acquire immediately before the wire call; the resolved LLMTimeout
+			// doubles as the admission-anchored deadline hint (ChatStream applies
+			// the same value as its wire deadline — rule V1). The acquire can BLOCK
+			// in the dispatcher queue behind a foreign stream lease (up to 900 s at
+			// the 1-slot GPU target) while a reverse-proxy idle timeout is ~60 s —
+			// so we emit a periodic "queued" keepalive event during the wait (C6).
+			lease, runCtx, admErr := e.acquireQueued(ctx, adm, &b, iter, sink)
+			if admErr != nil {
+				if ctx.Err() != nil {
+					// Client disconnect while queued: the wait slot is vacated,
+					// the turn ends as a regular cancel (partial persist + done).
+					return streamOutcome{backend: b, model: model, err: admErr, canceled: true, spent: spent}
+				}
+				return streamOutcome{backend: b, model: model, err: admErr, spent: spent}
+			}
+
+			// Lease wait of THIS attempt (admitted − enqueued, the single
+			// queue_wait_ms source — design/05 §3.2, MW11). st below starts
+			// AFTER admission, so elapsed is wait-free by construction (§4.4a)
+			// and the wait travels as its own column.
+			waitMs := lease.WaitDur().Milliseconds()
+
+			st := e.now()
+			res, err := func() (*llm.StreamResult, error) {
+				// defer is the only allowed release form (B1: panic-safe) — it
+				// fires after ChatStream drained the stream, so the lease spans
+				// first byte to stream end.
+				defer lease.Release()
+				res, err := llm.ChatStreamBackend(runCtx, b, model, msgs, tools, opts, e.cfg.LLMTimeout,
+					func(ev llm.StreamEvent) error {
+						started = true
+						if ev.ContentDelta != "" {
+							partial.WriteString(ev.ContentDelta)
+							return sink.Event("delta", map[string]any{"text": ev.ContentDelta})
+						}
+						if ev.ToolCallName != "" {
+							return sink.Event("tool_call_start", map[string]any{"iteration": iter, "name": ev.ToolCallName})
+						}
+						return nil
+					})
+				if res != nil {
+					// MW22 meter feed: the stream-end usage, booked into the
+					// fairness window at Release (C1). No result ⇒ uncharged.
+					lease.ReportUsage(dispatch.Usage{PromptTokens: res.PromptTokens, CompletionTokens: res.CompletionTokens})
+				}
+				return res, err
+			}()
+			elapsed := e.now().Sub(st)
+			dur := elapsed.Milliseconds()
+			e.recordLLM(sessID, apiKeyID, required, b, model, i+1, iter, elapsed, waitMs, adm.Class, res, err, rerun)
+			if err == nil && thoughtOnly(res) && opts.ThinkingOn() && !rerun {
+				slog.Warn("chat: answer cut in the thinking — rerunning the step without thinking",
+					"backend", b.Name, "iteration", iter, "finish_reason", res.FinishReason,
+					"completion_tokens", res.CompletionTokens)
+				spent += res.CompletionTokens
+				limit, left := e.budgetFor(b, budgetLeft, spent)
+				if !left {
+					return streamOutcome{backend: b, model: model, durationMs: dur, err: errEmptyAnswer, spent: spent}
+				}
+				opts.NumPredict = limit
+				opts.ThinkingOff(b.ModelFor("chat"))
+				// Of the cut run the client saw white space at most
+				// (thoughtOnly): the rerun may still fail over.
+				started = false
+				continue
+			}
+			if err == nil && rerun && thoughtOnly(res) {
+				return streamOutcome{backend: b, model: model, durationMs: dur, err: errEmptyAnswer, spent: spent + res.CompletionTokens}
+			}
+			if err == nil {
+				return streamOutcome{result: res, backend: b, model: model, served: true, partial: partial.String(), durationMs: dur, spent: spent}
+			}
 			if ctx.Err() != nil {
-				// Client disconnect while queued: the wait slot is vacated,
-				// the turn ends as a regular cancel (partial persist + done).
-				return streamOutcome{backend: b, model: model, err: admErr, canceled: true}
+				return streamOutcome{backend: b, model: model, partial: partial.String(), durationMs: dur, err: err, canceled: true, spent: spent}
 			}
-			return streamOutcome{backend: b, model: model, err: admErr}
-		}
-
-		// Lease wait of THIS attempt (admitted − enqueued, the single
-		// queue_wait_ms source — design/05 §3.2, MW11). st below starts
-		// AFTER admission, so elapsed is wait-free by construction (§4.4a)
-		// and the wait travels as its own column.
-		waitMs := lease.WaitDur().Milliseconds()
-
-		st := e.now()
-		res, err := func() (*llm.StreamResult, error) {
-			// defer is the only allowed release form (B1: panic-safe) — it
-			// fires after ChatStream drained the stream, so the lease spans
-			// first byte to stream end.
-			defer lease.Release()
-			res, err := llm.ChatStreamBackend(runCtx, b, model, msgs, tools, opts, e.cfg.LLMTimeout,
-				func(ev llm.StreamEvent) error {
-					started = true
-					if ev.ContentDelta != "" {
-						partial.WriteString(ev.ContentDelta)
-						return sink.Event("delta", map[string]any{"text": ev.ContentDelta})
-					}
-					if ev.ToolCallName != "" {
-						return sink.Event("tool_call_start", map[string]any{"iteration": iter, "name": ev.ToolCallName})
-					}
-					return nil
-				})
-			if res != nil {
-				// MW22 meter feed: the stream-end usage, booked into the
-				// fairness window at Release (C1). No result ⇒ uncharged.
-				lease.ReportUsage(dispatch.Usage{PromptTokens: res.PromptTokens, CompletionTokens: res.CompletionTokens})
+			lastErr = err
+			slog.Warn("chat: stream attempt failed", "backend", b.Name, "iteration", iter,
+				"class", backends.Classify(err, b.ProviderClass).String(), "error", err)
+			if backends.Classify(err, b.ProviderClass).Next() && !started {
+				continue chainLoop // failover, no bytes emitted yet
 			}
-			return res, err
-		}()
-		elapsed := e.now().Sub(st)
-		dur := elapsed.Milliseconds()
-		e.recordLLM(sessID, apiKeyID, required, b, model, i+1, iter, elapsed, waitMs, adm.Class, res, err)
-		if err == nil {
-			return streamOutcome{result: res, backend: b, model: model, served: true, partial: partial.String(), durationMs: dur}
+			return streamOutcome{backend: b, model: model, partial: partial.String(), durationMs: dur, err: err, spent: spent}
 		}
-		if ctx.Err() != nil {
-			return streamOutcome{backend: b, model: model, partial: partial.String(), durationMs: dur, err: err, canceled: true}
-		}
-		lastErr = err
-		slog.Warn("chat: stream attempt failed", "backend", b.Name, "iteration", iter,
-			"class", backends.Classify(err, b.ProviderClass).String(), "error", err)
-		if backends.Classify(err, b.ProviderClass).Next() && !started {
-			continue // failover, no bytes emitted yet
-		}
-		return streamOutcome{backend: b, model: model, partial: partial.String(), durationMs: dur, err: err}
 	}
 	// Chain exhausted (every backend failed a Next()-class error before its
 	// first byte): keep the LAST attempted backend so the error event still
 	// carries its name (§3.5 — code + backend name, never the raw URL).
-	return streamOutcome{backend: lastBackend, err: lastErr}
+	return streamOutcome{backend: lastBackend, err: lastErr, spent: spent}
 }
 
 // toolsFor decides the tool definitions one attempt sends. Tools run only on
@@ -522,6 +581,11 @@ func (e *Engine) finishUnserved(ctx context.Context, sess *store.ChatSession, so
 		// event where §3.5 permits the name. Body carries neither target nor
 		// depth (B6/§3.3).
 		return sink.Event("error", map[string]any{"code": "saturated", "retryable": true})
+	}
+	if errors.Is(so.err, errEmptyAnswer) {
+		// No answer, not even after the rerun without thinking (runStream):
+		// nothing is persisted for the step; the client may send it again.
+		return sink.Event("error", map[string]any{"code": "empty_answer", "backend": so.backend.Name, "retryable": true})
 	}
 	if so.canceled {
 		rc, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
@@ -619,7 +683,11 @@ var recordEntry = llmlog.Record
 // B-R4) — and class is the caller-bound admission class (constant
 // interactive on this engine). No dispatch_abort here by the class
 // invariant: the dispatcher never cancels interactive leases (I-D1).
-func (e *Engine) recordLLM(sessID, apiKeyID string, required backends.Sensitivity, b backends.Backend, model string, attempt, iter int, elapsed time.Duration, waitMs int64, class dispatch.Class, res *llm.StreamResult, err error) {
+//
+// rerun marks the run without thinking that repeats a step cut in the
+// thinking (runStream): metadata.thinking_rerun, so the two rows of such a
+// step can be told apart.
+func (e *Engine) recordLLM(sessID, apiKeyID string, required backends.Sensitivity, b backends.Backend, model string, attempt, iter int, elapsed time.Duration, waitMs int64, class dispatch.Class, res *llm.StreamResult, err error, rerun bool) {
 	entry := llmlog.Entry{
 		Pipeline:            "web-chat",
 		Model:               model,
@@ -636,6 +704,9 @@ func (e *Engine) recordLLM(sessID, apiKeyID string, required backends.Sensitivit
 		DispatchClass:       class.String(),
 		Metadata:            map[string]any{"session_id": sessID, "iteration": iter},
 	}
+	if rerun {
+		entry.Metadata["thinking_rerun"] = true
+	}
 	if res != nil {
 		entry.PromptTokens = res.PromptTokens
 		entry.CompletionTokens = res.CompletionTokens
@@ -648,6 +719,20 @@ func (e *Engine) recordLLM(sessID, apiKeyID string, required backends.Sensitivit
 		llm.ApplyStreamTelemetry(&entry, res)
 	}
 	recordEntry(e.pool, entry)
+}
+
+// budgetFor is a run's output limit on row b once a run cut in the
+// thinking spent tokens of the turn (runStream): tokenClamp of what the
+// turn's budget has left; false when nothing is left. A call without a
+// budget (budgetLeft ≤ 0: the closing call) keeps tokenClamp's limit.
+func (e *Engine) budgetFor(b backends.Backend, budgetLeft, spent int) (int, bool) {
+	if spent == 0 || budgetLeft <= 0 {
+		return e.tokenClamp(b, budgetLeft), true
+	}
+	if budgetLeft-spent <= 0 {
+		return 0, false
+	}
+	return e.tokenClamp(b, budgetLeft-spent), true
 }
 
 func (e *Engine) tokenClamp(b backends.Backend, budgetLeft int) int {
@@ -672,8 +757,13 @@ func (e *Engine) tokenClamp(b backends.Backend, budgetLeft int) int {
 // wire (resolveAnthropicEffort reads Options.Extra["effort"], the same slot
 // applyModelParams fills on the non-stream path, so a row's params.effort
 // means the same thing on both paths).
+//
+// The thinking stage is the row's for the caller web-chat (thinking.callers,
+// Options.ApplyThinking) — not the chat role's: the /v1 gateway and the
+// recording translation share the role and keep their own.
 func (e *Engine) chatOptions(b backends.Backend, numPredict int) llm.Options {
-	opts := llm.Options{Temperature: 0.7, NumPredict: numPredict}
+	opts := llm.Options{Temperature: 0.7, NumPredict: numPredict, Caller: "web-chat"} // the pipeline recordLLM logs under
+	opts.ApplyThinking(b.ModelFor("chat"))
 	if spec := b.ModelFor("chat"); spec.Params != nil {
 		if t, ok := spec.Params["temperature"].(float64); ok {
 			opts.Temperature = t

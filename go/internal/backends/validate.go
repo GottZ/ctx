@@ -143,6 +143,7 @@ func ValidateBackend(b *Backend) (warnings []string, errs []FieldError) {
 	warnings = append(warnings, w...)
 	errs = append(errs, e...)
 	errs = append(errs, validateCarriers(b)...)
+	errs = append(errs, validateThinking(b)...)
 	errs = append(errs, validateAnthropic(b)...)
 	errs = append(errs, validateForeignLoadProbe(b)...)
 	errs = append(errs, validateDispatchExternalLimits(b)...)
@@ -649,6 +650,96 @@ func validateCarriers(b *Backend) (errs []FieldError) {
 		}
 	}
 	return errs
+}
+
+// thinkingOverlayDenied are the body keys a thinking level may not set: the
+// call's frame and identity (model, messages, stream, the output cap), its
+// format and tools, the logprobs the decide primitive reads, the OpenRouter
+// ZDR force's provider, and the engine scheduling fields ctx alone sets. A
+// level changes how a model thinks, nothing else of the call.
+var thinkingOverlayDenied = map[string]bool{
+	"model": true, "messages": true, "stream": true, "stream_options": true, "max_tokens": true,
+	"max_completion_tokens": true, "n": true, "provider": true, "response_format": true,
+	"tools": true, "tool_choice": true, "parallel_tool_calls": true, "logprobs": true, "top_logprobs": true,
+	"priority": true, "id_slot": true, "bootstrap_host": true, "bootstrap_port": true, "bootstrap_room": true,
+	"kv_transfer_params": true,
+}
+
+// validateThinking checks every model_map entry's thinking object
+// (thinking.go): only on an openai-wire row (the overlays are OpenAI body
+// keys; the ollama and anthropic wires have their own think/effort fields),
+// levels named by stage and each an object without a denied or credential
+// key, callers from ThinkingCallers with a stage the levels serve.
+func validateThinking(b *Backend) (errs []FieldError) {
+	for _, role := range slices.Sorted(maps.Keys(b.ModelMap)) {
+		t := b.ModelMap[role].Thinking
+		if t == nil {
+			continue
+		}
+		bad := func(format string, args ...any) {
+			errs = append(errs, FieldError{"model_map", fmt.Sprintf("role %q: thinking.", role) + fmt.Sprintf(format, args...)})
+		}
+		if b.Protocol != ProtocolOpenAI {
+			bad("levels need an openai-wire row (protocol %q)", b.Protocol)
+			continue
+		}
+		for _, stage := range slices.Sorted(maps.Keys(t.Levels)) {
+			overlay := t.Levels[stage]
+			switch {
+			case !ThinkingStage(stage):
+				bad("levels: %q is no stage (off, on, %s)", stage, strings.Join(ThinkingEfforts, ", "))
+			case overlay == nil:
+				bad("levels.%s must be an object", stage)
+			default:
+				for _, k := range slices.Sorted(maps.Keys(overlay)) {
+					if thinkingOverlayDenied[k] {
+						bad("levels.%s.%s: a thinking level sets no %s", stage, k, k)
+					}
+				}
+				if hit := findCredentialKeyDeep(overlay); hit != "" {
+					bad("levels.%s: field %q has credential semantics", stage, hit)
+				}
+			}
+		}
+		for _, caller := range slices.Sorted(maps.Keys(t.Callers)) {
+			stage := t.Callers[caller]
+			switch {
+			case !ThinkingCaller(caller):
+				bad("callers: %q takes no stage from a row (callers: %s)", caller, strings.Join(ThinkingCallers, ", "))
+			case !ThinkingStage(stage):
+				bad("callers.%s: %q is no stage", caller, stage)
+			default:
+				if _, ok := t.Select(stage); !ok {
+					bad("callers.%s: no level serves %q", caller, stage)
+				}
+			}
+		}
+	}
+	return errs
+}
+
+// findCredentialKeyDeep is findCredentialBodyKey that also walks arrays: a
+// thinking level is a new carrier and is checked in full; extra_body keeps
+// its own walk.
+func findCredentialKeyDeep(v any) string {
+	switch t := v.(type) {
+	case map[string]any:
+		for _, k := range slices.Sorted(maps.Keys(t)) {
+			if bodyCredentialKeys[strings.ToLower(k)] {
+				return k
+			}
+			if hit := findCredentialKeyDeep(t[k]); hit != "" {
+				return k + "." + hit
+			}
+		}
+	case []any:
+		for i, e := range t {
+			if hit := findCredentialKeyDeep(e); hit != "" {
+				return fmt.Sprintf("[%d].%s", i, hit)
+			}
+		}
+	}
+	return ""
 }
 
 // positiveInteger reports whether a decoded limits value is an integer

@@ -141,7 +141,7 @@ func temporalTimeout(r *Router) time.Duration {
 func (r *Router) temporalReview(ctx context.Context, block *BlockInfo, userPrompt string, opts llm.Options,
 ) (*llm.ChatResponse, *backends.Backend, []llm.ChainAttempt, error) {
 	return r.chat(ctx, backends.RoleDream, block.Sensitivity,
-		temporalValidationPrompt, userPrompt, opts, temporalTimeout(r))
+		temporalValidationPrompt, userPrompt, asCaller(opts, "dream-temporal"), temporalTimeout(r))
 }
 
 // ValidateTemporal runs the two-phase temporal validation for a block.

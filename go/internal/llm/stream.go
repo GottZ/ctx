@@ -285,11 +285,15 @@ func buildStreamBody(model string, msgs []ChatMsg, tools []ToolDef, opts Options
 		MaxTokens:     opts.NumPredict,
 		Temperature:   opts.Temperature,
 		Tools:         tools,
-		// The chat path never wants chain-of-thought in v1 (the production
+		// The chat path wants no chain-of-thought by default (the production
 		// server runs --reasoning off, OpenRouter bills reasoning tokens at
 		// completion rate) — mirror the non-streaming think=false path
-		// (chatOpenAI). Per-backend override via extraBody["reasoning"].
+		// (chatOpenAI). Per-backend override via extraBody["reasoning"]; a
+		// thinking stage of the row (Options.ApplyThinking) drops it.
 		Reasoning: &reasoningOption{Enabled: false, Exclude: true},
+	}
+	if opts.ThinkingOn() {
+		req.Reasoning = nil
 	}
 	if opts.RepeatPenalty > 0 {
 		req.FrequencyPenalty = opts.RepeatPenalty - 1.0
@@ -298,6 +302,7 @@ func buildStreamBody(model string, msgs []ChatMsg, tools []ToolDef, opts Options
 	if err != nil {
 		return nil, err
 	}
+	extraBody = opts.thinkingBody(extraBody)
 	if len(extraBody) == 0 {
 		return body, nil
 	}
@@ -390,7 +395,7 @@ func ChatStream(ctx context.Context, b backends.Backend, model string,
 		return nil, fmt.Errorf("llm: %w", httpx.NewStatusError(resp, errBody))
 	}
 
-	res, err := parseSSEStream(resp.Body, onEvent)
+	res, err := parseSSEStream(resp.Body, onEvent, opts.traceIsNoAnswer())
 	if err != nil {
 		return nil, err
 	}
@@ -494,6 +499,9 @@ type streamState struct {
 	done      bool
 	id        string // last non-empty top-level id
 	model     string // last non-empty top-level model
+	// thinking: the call thinks by its row's stage — its trace is no answer
+	// (result).
+	thinking bool
 }
 
 func (st *streamState) emit(ev StreamEvent) error {
@@ -677,8 +685,11 @@ func (f *sseFrame) takeBytes() (payload []byte, ok bool) {
 // EOF after a finish_reason but before [DONE] is accepted (the result is
 // complete); EOF before any finish_reason is a hard error — mid-stream
 // connection death must not look like a finished turn.
-func parseSSEStream(r io.Reader, onEvent func(StreamEvent) error) (*StreamResult, error) {
-	st := &streamState{onEvent: onEvent, byIndex: map[int]*pendingToolCall{}}
+//
+// thinking: the call thinks by its row's stage — the reasoning trace never
+// stands in for an empty answer (streamState.thinking).
+func parseSSEStream(r io.Reader, onEvent func(StreamEvent) error, thinking bool) (*StreamResult, error) {
+	st := &streamState{onEvent: onEvent, byIndex: map[int]*pendingToolCall{}, thinking: thinking}
 	br := bufio.NewReader(httpx.CapBody(r, maxStreamBytes))
 	var data sseFrame
 	for {
@@ -865,8 +876,9 @@ func (st *streamState) result() *StreamResult {
 	}
 	// Mirror the non-streaming quirk fix (chatOpenAI): a provider that
 	// ignores reasoning.exclude and streams only reasoning deltas would
-	// otherwise yield an empty answer.
-	if res.Content == "" && st.reasoning.Len() > 0 {
+	// otherwise yield an empty answer. A call that thinks on purpose keeps
+	// its trace out of the answer: empty is a cut in the thinking.
+	if res.Content == "" && st.reasoning.Len() > 0 && !st.thinking {
 		res.Content = st.reasoning.String()
 	}
 	sort.Slice(st.calls, func(i, j int) bool { return st.calls[i].index < st.calls[j].index })
