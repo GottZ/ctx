@@ -3,6 +3,9 @@ package goldbench
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -148,5 +151,52 @@ func TestReportStampsPromptVariants(t *testing.T) {
 	md := Markdown(&Report{Env: EnvStamp{PromptVariants: st}, Axes: map[string]AxisResult{}})
 	if !strings.Contains(md, "Prompt-Fassungen") || !strings.Contains(md, "none-by-default") {
 		t.Fatalf("markdown lacks the variants line:\n%s", md)
+	}
+}
+
+// TestDumpResumeRefusesAnotherWording: the prompt variants of a run are part
+// of the dump-append gate — resuming a body dump with a variant, a variant
+// dump with the body or with another variant adopts nothing and stops;
+// the same choice resumes.
+func TestDumpResumeRefusesAnotherWording(t *testing.T) {
+	gen := &GenStamp{Engine: "fake", EngineVersion: "0", Image: "img@sha256:0", TemplateSHA256: "t"}
+	pv := map[string]string{promptIDDecideEval: "none-by-default"}
+	write := func(prompts map[string]string) string {
+		t.Helper()
+		b, err := json.Marshal(dumpRecord{Axis: "links-decide", ID: "a", Outputs: []string{"E"}, Gen: gen, Prompts: prompts})
+		if err != nil {
+			t.Fatal(err)
+		}
+		p := filepath.Join(t.TempDir(), "dump.jsonl")
+		if err := os.WriteFile(p, append(b, '\n'), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	for name, tc := range map[string]struct {
+		file, run map[string]string
+		ok        bool
+	}{
+		"body dump, body run":         {nil, nil, true},
+		"variant dump, same variant":  {pv, pv, true},
+		"body dump, variant run":      {nil, pv, false},
+		"variant dump, body run":      {pv, nil, false},
+		"variant dump, other variant": {pv, map[string]string{promptIDTranslate: "copy-identifiers"}, false},
+	} {
+		_, err := loadDumpDone(write(tc.file), gen, tc.run)
+		if tc.ok && err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
+		if !tc.ok && !errors.Is(err, ErrDumpStamp) {
+			t.Errorf("%s: err %v, want ErrDumpStamp", name, err)
+		}
+	}
+	// A record carries the run's choice; a body run writes no key.
+	r := caseRun{c: &Case{ID: "a"}, outputs: []string{"E"}}
+	if b, _ := json.Marshal(newDumpRecord("links-decide", r, nil, nil)); strings.Contains(string(b), "prompts") {
+		t.Errorf("a body record carries a prompts key: %s", b)
+	}
+	if rec := newDumpRecord("links-decide", r, nil, pv); rec.Prompts[promptIDDecideEval] != "none-by-default" {
+		t.Errorf("a variant record lost its choice: %+v", rec.Prompts)
 	}
 }

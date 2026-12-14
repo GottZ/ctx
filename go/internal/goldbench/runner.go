@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"slices"
 	"sort"
@@ -151,7 +152,7 @@ func Run(ctx context.Context, cfg Config) (*Report, error) {
 	// KW3: bestehenden Append-Dump lesen — Done-Set (axis,id) + Stamp-Gate.
 	var done *dumpDone
 	if cfg.DumpAppend {
-		if done, err = loadDumpDone(cfg.DumpOutputs, cfg.GenStamp); err != nil {
+		if done, err = loadDumpDone(cfg.DumpOutputs, cfg.GenStamp, cfg.PromptVariants); err != nil {
 			return nil, err
 		}
 	}
@@ -203,7 +204,7 @@ func Run(ctx context.Context, cfg Config) (*Report, error) {
 		// Dry-Run mit -dump-append: NUR lesen (Stamp-Gate, Done-Set) — der
 		// End-of-Run-Writer würde die Append-Datei per O_TRUNC vernichten.
 	case cfg.DumpOutputs != "":
-		if err := dumpOutputs(cfg.DumpOutputs, axes, axisRuns, cfg.GenStamp); err != nil {
+		if err := dumpOutputs(cfg.DumpOutputs, axes, axisRuns, cfg.GenStamp, cfg.PromptVariants); err != nil {
 			return nil, err
 		}
 	}
@@ -547,7 +548,7 @@ func executeJobs(parent context.Context, cfg Config, jobs []job, axisRuns map[st
 				// Persistenz-Fehler ist eine eigene Klasse: Lauf abbrechen, der
 				// Fall wird beim Resume nachgeholt (er steht nicht in der Datei).
 				if sink != nil && run.callErr == nil && !run.sampleErr {
-					if err := sink.write(newDumpRecord(j.axis, *run, cfg.GenStamp)); err != nil {
+					if err := sink.write(newDumpRecord(j.axis, *run, cfg.GenStamp, cfg.PromptVariants)); err != nil {
 						sinkErrOnce.Do(func() {
 							sinkErr = fmt.Errorf("%w: %s/%s: %w", ErrDumpWrite, j.axis, run.c.ID, err)
 							cancel()
@@ -774,6 +775,11 @@ type dumpRecord struct {
 	// omitempty: Dumps ohne Decide-Achsen bleiben byte-identisch.
 	Tops [][]llm.TokenLogprob `json:"tops,omitempty"`
 	Gen  *GenStamp            `json:"gen,omitempty"`
+	// Prompts sind die Prompt-Fassungen des Laufs (-prompts, Body-ID →
+	// Fassung): Teil des Resume-Gates, damit ein Append-Lauf mit anderer
+	// Wahl — auch Body gegen Fassung — keine Fälle des anderen Wortlauts
+	// übernimmt. omitempty: Läufe mit den Bodies bleiben byte-identisch.
+	Prompts map[string]string `json:"prompts,omitempty"`
 }
 
 // dumpOutputs persistiert die rohen Modell-Antworten aller gefahrenen Achsen
@@ -783,7 +789,7 @@ type dumpRecord struct {
 // Retrieval); ob gestrippt wurde, steht je Slot in usage.think_stripped.
 // Seit v2 trägt die Datei die Volltext-Prompts (privater Block-Content) —
 // deshalb O_CREATE|0600 statt umask-Default.
-func dumpOutputs(path string, axes []string, axisRuns map[string][]caseRun, gen *GenStamp) error {
+func dumpOutputs(path string, axes []string, axisRuns map[string][]caseRun, gen *GenStamp, pv map[string]string) error {
 	// O_NOFOLLOW: nie einem Symlink am Dump-Pfad folgen; Chmod nach dem Open:
 	// der Modus im OpenFile gilt nur bei Neuanlage — eine vorhandene 0644-Datei
 	// (Bestands-Dumps aus regen.sh) bliebe sonst welt-lesbar mit Volltext-Prompts.
@@ -798,7 +804,7 @@ func dumpOutputs(path string, axes []string, axisRuns map[string][]caseRun, gen 
 	enc := json.NewEncoder(f)
 	for _, axis := range axes {
 		for _, r := range axisRuns[axis] {
-			if err := enc.Encode(newDumpRecord(axis, r, gen)); err != nil {
+			if err := enc.Encode(newDumpRecord(axis, r, gen, pv)); err != nil {
 				_ = f.Close()
 				return fmt.Errorf("goldbench: dump-outputs: %w", err)
 			}
@@ -912,7 +918,7 @@ func recComplete(rec dumpRecord) bool {
 // eine abgerissene Schlusszeile tolerieren. Der Zeilen-Leser kann beides
 // nicht, und ihm beides beizubringen hieße, den Torn-Tail-Fall in jeden
 // anderen Leser zu tragen. Der zweite ist internal/armsweep/stream.go.
-func loadDumpDone(path string, gen *GenStamp) (*dumpDone, error) {
+func loadDumpDone(path string, gen *GenStamp, pv map[string]string) (*dumpDone, error) {
 	d := &dumpDone{recs: map[string]map[string]doneRec{}}
 	f, err := os.OpenFile(path, os.O_RDONLY|openNoFollow, 0)
 	if errors.Is(err, os.ErrNotExist) {
@@ -954,6 +960,9 @@ func loadDumpDone(path string, gen *GenStamp) (*dumpDone, error) {
 		}
 		if !sameGenStamp(rec.Gen, gen) {
 			return nil, fmt.Errorf("%w (Zeile %d: Datei %s, Lauf %s)", ErrDumpStamp, n, genString(rec.Gen), genString(gen))
+		}
+		if !maps.Equal(rec.Prompts, pv) {
+			return nil, fmt.Errorf("%w (Zeile %d: Prompt-Fassungen der Datei %v, des Laufs %v)", ErrDumpStamp, n, rec.Prompts, pv)
 		}
 		if recComplete(rec) {
 			if d.recs[rec.Axis] == nil {
@@ -1114,8 +1123,8 @@ func preflightDumpPath(path string) error {
 	return f.Close()
 }
 
-func newDumpRecord(axis string, r caseRun, gen *GenStamp) dumpRecord {
-	rec := dumpRecord{Axis: axis, ID: r.c.ID, Outputs: r.outputs, Gen: gen}
+func newDumpRecord(axis string, r caseRun, gen *GenStamp, pv map[string]string) dumpRecord {
+	rec := dumpRecord{Axis: axis, ID: r.c.ID, Outputs: r.outputs, Gen: gen, Prompts: pv}
 	if len(r.reqs) > 0 {
 		rec.System = make([]string, len(r.reqs))
 		rec.User = make([]string, len(r.reqs))
