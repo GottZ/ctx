@@ -85,10 +85,17 @@ func (o Options) thinkingThink(rowThink *bool) *bool {
 
 // thinkingBody is extra with the stage's overlay on top — the map both openai
 // wires merge last (before the OpenRouter ZDR force): the overlay's keys win,
-// each as a whole. extra itself (the row's extra_body, the pool snapshot) is
-// never written.
+// each as a whole. A reasoning object of the row's extra_body does not
+// overrule the stage: unless the overlay sets reasoning itself, a stage that
+// thinks drops it and off writes the reasoning-off object. extra itself (the
+// row's extra_body, the pool snapshot) is never written.
 func (o Options) thinkingBody(extra map[string]any) map[string]any {
-	if o.thinking == nil || len(o.thinking.overlay) == 0 {
+	if o.thinking == nil {
+		return extra
+	}
+	_, rowReasoning := extra["reasoning"]
+	_, ownReasoning := o.thinking.overlay["reasoning"]
+	if len(o.thinking.overlay) == 0 && !rowReasoning {
 		return extra
 	}
 	out := maps.Clone(extra)
@@ -96,5 +103,30 @@ func (o Options) thinkingBody(extra map[string]any) map[string]any {
 		out = make(map[string]any, len(o.thinking.overlay))
 	}
 	maps.Copy(out, o.thinking.overlay)
+	if rowReasoning && !ownReasoning {
+		if o.thinking.on {
+			delete(out, "reasoning")
+		} else {
+			out["reasoning"] = map[string]any{"enabled": false, "exclude": true}
+		}
+	}
+	return out
+}
+
+// thinkingParams is params (the model_map params without an Options field,
+// which the internal openai body merges before extra_body) for a call with a
+// resolved stage: a reasoning object among them does not overrule the stage
+// either — it is left out, so the stage's own reasoning stands (none when it
+// thinks, the reasoning-off object at off; an overlay's reasoning comes later
+// with thinkingBody). params itself (the pool snapshot) is never written.
+func (o Options) thinkingParams(params map[string]any) map[string]any {
+	if o.thinking == nil {
+		return params
+	}
+	if _, ok := params["reasoning"]; !ok {
+		return params
+	}
+	out := maps.Clone(params)
+	delete(out, "reasoning")
 	return out
 }
