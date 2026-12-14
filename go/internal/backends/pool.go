@@ -5,8 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
-	"maps"
-	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -427,17 +425,21 @@ func ParseModelMap(raw []byte) (map[string]ModelSpec, error) {
 	return parseModelMap(raw, nil)
 }
 
-// tolerantSpecFields are the model_map entry fields a stored row's read
-// (ReadModelMap) drops when their JSON has the wrong type, instead of failing
-// the row: the fields added after model and params, which a release without
-// them ignored — so a value written with psql past the validation took
-// nothing down then and must not now. model and params stay strict, as they
-// always were. A new optional entry field joins this list. A dropped prompts
-// sends the row's calls the body, the wording every row can answer.
-var tolerantSpecFields = []string{"thinking", "prompts"}
+// specStrict is the part of a model_map entry a stored row's read
+// (ReadModelMap) keeps strict: model and params, as they always were. The
+// fields added after them — thinking, prompts — are dropped when their JSON
+// has the wrong type, instead of failing the row: a release without them
+// ignored them, so a value written with psql past the validation took nothing
+// down then and must not now. A dropped prompts sends the row's calls the
+// body, the wording every row can answer. A new optional entry field is read
+// in readSpecTolerant the way these are.
+type specStrict struct {
+	Model  string         `json:"model"`
+	Params map[string]any `json:"params,omitempty"`
+}
 
 // ReadModelMap is ParseModelMap for a stored row (the pool's scan, the embed
-// migration's and cutover's reads of context_backends): a tolerantSpecFields
+// migration's and cutover's reads of context_backends): an optional field
 // value of the wrong JSON type is dropped from its entry, with a warning that
 // names the row, the role and the field, instead of failing the row — and,
 // in the pool, the Reload of every row (the first scan error ends it: a boot
@@ -468,10 +470,7 @@ func parseModelMap(raw []byte, dropped func(role, field string, err error)) (map
 		var spec ModelSpec
 		err := json.Unmarshal(v, &spec)
 		if err != nil && dropped != nil {
-			if kept, ok := dropTypeWrongFields(v, func(field string, err error) { dropped(role, field, err) }); ok {
-				spec = ModelSpec{}
-				err = json.Unmarshal(kept, &spec)
-			}
+			spec, err = readSpecTolerant(v, func(field string, err error) { dropped(role, field, err) })
 		}
 		if err != nil {
 			return nil, fmt.Errorf("role %q: neither string nor {model,params} object", role)
@@ -481,35 +480,36 @@ func parseModelMap(raw []byte, dropped func(role, field string, err error)) (map
 	return out, nil
 }
 
-// dropTypeWrongFields is the entry object v without each tolerantSpecFields
-// field whose value alone does not decode into a ModelSpec (the key matched
-// as encoding/json matches it: case-insensitively); ok when one was dropped.
-func dropTypeWrongFields(v json.RawMessage, dropped func(field string, err error)) (json.RawMessage, bool) {
-	var fields map[string]json.RawMessage
-	if json.Unmarshal(v, &fields) != nil {
-		return nil, false
+// readSpecTolerant reads the entry v into a ModelSpec with a thinking or a
+// prompts of the wrong JSON type dropped (reported to dropped) instead of
+// failing it. model and params are decoded from v's own bytes into
+// specStrict — the same key matching as the full decode, a repeated key in
+// another letter case read as on a release without the optional fields — and
+// each optional field on its own; a model or params of the wrong type fails
+// the entry.
+func readSpecTolerant(v json.RawMessage, dropped func(field string, err error)) (ModelSpec, error) {
+	var strict specStrict
+	if err := json.Unmarshal(v, &strict); err != nil {
+		return ModelSpec{}, err
 	}
-	cut := false
-	for _, key := range slices.Sorted(maps.Keys(fields)) {
-		if !slices.ContainsFunc(tolerantSpecFields, func(f string) bool { return strings.EqualFold(f, key) }) {
-			continue
-		}
-		alone, err := json.Marshal(map[string]json.RawMessage{key: fields[key]})
-		if err != nil {
-			continue
-		}
-		var probe ModelSpec
-		if err := json.Unmarshal(alone, &probe); err != nil {
-			delete(fields, key)
-			dropped(key, err)
-			cut = true
-		}
+	spec := ModelSpec{Model: strict.Model, Params: strict.Params}
+	var thinking struct {
+		Thinking *ThinkingSpec `json:"thinking"`
 	}
-	if !cut {
-		return nil, false
+	if err := json.Unmarshal(v, &thinking); err != nil {
+		dropped("thinking", err)
+	} else {
+		spec.Thinking = thinking.Thinking
 	}
-	kept, err := json.Marshal(fields)
-	return kept, err == nil
+	var picks struct {
+		Prompts map[string]string `json:"prompts"`
+	}
+	if err := json.Unmarshal(v, &picks); err != nil {
+		dropped("prompts", err)
+	} else {
+		spec.Prompts = picks.Prompts
+	}
+	return spec, nil
 }
 
 // Snapshot returns the current immutable backend list. Readers dereference

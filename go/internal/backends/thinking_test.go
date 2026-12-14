@@ -1,6 +1,7 @@
 package backends
 
 import (
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -247,6 +248,35 @@ func TestReadModelMapDropsATypeWrongThinking(t *testing.T) {
 	for _, raw := range []string{`{"default":{"model":7}}`, `{"default":{"model":"m","params":[]}}`, `{"default":[]}`} {
 		if _, err := ReadModelMap("r", []byte(raw)); err == nil {
 			t.Errorf("%s: read without an error", raw)
+		}
+	}
+}
+
+// TestReadModelMapReadsARepeatedKeyAsRoot: dropping a type-wrong thinking
+// does not change how the rest of the entry is read. A row written with psql
+// that repeats model or params in another letter case reads them as
+// encoding/json reads them into origin/root's ModelSpec — the later key wins,
+// a repeated params object merges into the first — and not in the order a
+// re-encoded map would put them.
+func TestReadModelMapReadsARepeatedKeyAsRoot(t *testing.T) {
+	for _, tc := range []struct {
+		raw    string
+		model  string
+		params map[string]any
+	}{
+		{`{"default":{"model":"a","Model":"b","thinking":"x"}}`, "b", nil},
+		{`{"default":{"Model":"b","model":"a","thinking":"x"}}`, "a", nil},
+		{`{"default":{"model":"m","params":{"think":false},"Params":{"x":1},"Thinking":7}}`, "m", map[string]any{"think": false, "x": float64(1)}},
+		{`{"default":{"model":"m","params":{"think":false},"Params":{"think":true},"thinking":[]}}`, "m", map[string]any{"think": true}},
+	} {
+		mm, err := ReadModelMap("r", []byte(tc.raw))
+		if err != nil {
+			t.Errorf("%s: the row read fails: %v", tc.raw, err)
+			continue
+		}
+		d := mm["default"]
+		if d.Model != tc.model || !reflect.DeepEqual(d.Params, tc.params) || d.Thinking != nil {
+			t.Errorf("%s: read %+v, want model %q, params %v and no thinking", tc.raw, d, tc.model, tc.params)
 		}
 	}
 }
