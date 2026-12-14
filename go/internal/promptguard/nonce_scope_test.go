@@ -152,3 +152,111 @@ func TestNewNonceCallSitesHaveAKnownScope(t *testing.T) {
 		}
 	}
 }
+
+// seriesNonceHandoff names, per decide series function (nonceScopes'
+// "series"), the one pair function its nonce may be handed to.
+var seriesNonceHandoff = map[string]string{
+	"evaluateRelationshipsDecide": "decideOnePair",
+	"confirmRecurrences":          "confirmRecurrenceDecide",
+}
+
+// TestDecideSeriesNonceLivesInItsSeries pins the series exception to one run
+// of one source block: in each series function, nonce is defined exactly once,
+// by nonce := promptguard.NewNonce(), never assigned again or shadowed, and
+// read only as an argument of the series' pair function. A nonce kept past
+// the run — in a cache on the Router, the Scheduler or the package, keyed by
+// the block — or handed to another call (a generating fallback, the other
+// series of the same block) needs a second reference to nonce, which is red
+// here: the behaviour tests see one run, not the run after it.
+func TestDecideSeriesNonceLivesInItsSeries(t *testing.T) {
+	dir, err := filepath.Abs("../dream")
+	if err != nil {
+		t.Fatal(err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fset := token.NewFileSet()
+	seen := map[string]bool{}
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".go") || strings.HasSuffix(e.Name(), "_test.go") {
+			continue
+		}
+		f, err := goparser.ParseFile(fset, filepath.Join(dir, e.Name()), nil, goparser.SkipObjectResolution)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, decl := range f.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok || fn.Body == nil || fn.Recv != nil {
+				continue
+			}
+			pair, ok := seriesNonceHandoff[fn.Name.Name]
+			if !ok {
+				continue
+			}
+			seen[fn.Name.Name] = true
+			checkSeriesNonce(t, fset, fn, pair)
+		}
+	}
+	for name := range seriesNonceHandoff {
+		if !seen[name] {
+			t.Errorf("dream.%s not found — the series moved; move this pin with it", name)
+		}
+	}
+}
+
+// checkSeriesNonce is the pin for one series function fn whose nonce may go
+// to pair only.
+func checkSeriesNonce(t *testing.T, fset *token.FileSet, fn *ast.FuncDecl, pair string) {
+	t.Helper()
+	allowed := map[*ast.Ident]bool{}
+	defs, handed := 0, 0
+	ast.Inspect(fn.Body, func(n ast.Node) bool {
+		switch s := n.(type) {
+		case *ast.AssignStmt:
+			if s.Tok != token.DEFINE || len(s.Lhs) != 1 || len(s.Rhs) != 1 {
+				return true
+			}
+			id, ok := s.Lhs[0].(*ast.Ident)
+			if !ok || id.Name != "nonce" {
+				return true
+			}
+			call, ok := s.Rhs[0].(*ast.CallExpr)
+			if !ok || len(call.Args) != 0 {
+				return true
+			}
+			if sel, ok := call.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "NewNonce" {
+				if x, ok := sel.X.(*ast.Ident); ok && x.Name == "promptguard" {
+					allowed[id] = true
+					defs++
+				}
+			}
+		case *ast.CallExpr:
+			if id, ok := s.Fun.(*ast.Ident); ok && id.Name == pair {
+				for _, a := range s.Args {
+					if arg, ok := a.(*ast.Ident); ok && arg.Name == "nonce" {
+						allowed[arg] = true
+						handed++
+					}
+				}
+			}
+		}
+		return true
+	})
+	if defs != 1 {
+		t.Errorf("dream.%s: %d definitions nonce := promptguard.NewNonce(), want exactly 1 — one nonce per run of the series", fn.Name.Name, defs)
+	}
+	if handed == 0 {
+		t.Errorf("dream.%s: nonce is never handed to %s", fn.Name.Name, pair)
+	}
+	ast.Inspect(fn.Body, func(n ast.Node) bool {
+		if id, ok := n.(*ast.Ident); ok && id.Name == "nonce" && !allowed[id] {
+			t.Errorf("%s: dream.%s uses nonce other than defining it once from NewNonce and handing it to %s — "+
+				"an assignment, a shadow, or a reference that lets the series' nonce outlive its run or reach another prompt",
+				fset.Position(id.Pos()), fn.Name.Name, pair)
+		}
+		return true
+	})
+}
