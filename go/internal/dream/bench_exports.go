@@ -88,9 +88,11 @@ func BenchParseRecurrenceResponse(raw string) (verdict, pattern string, confiden
 // Nonce, exakt wie in Produktion — mit der Fassung variant des Bodys
 // (prompts.RegisterVariant, "" = der Body selbst): das Prompt, das die
 // Produktion einer Zeile sendet, die diese Fassung in model_map prompts
-// wählt. ok=false, wenn der Body die Fassung nicht hat.
-func BenchBuildDecideEvalPromptVariant(source, cand BlockInfo, variant string) (system, user string, ok bool) {
-	system, user, v := buildDecideEvalPrompt(source, cand)
+// wählt. ok=false, wenn der Body die Fassung nicht hat. nonce ist die Nonce
+// der Decide-Serie: alle Kandidaten eines Quellblocks teilen sie, wie in
+// evaluateRelationshipsDecide.
+func BenchBuildDecideEvalPromptVariant(source, cand BlockInfo, variant, nonce string) (system, user string, ok bool) {
+	system, user, v := buildDecideEvalPrompt(source, cand, nonce)
 	if variant == "" {
 		return system, user, true
 	}
@@ -135,10 +137,12 @@ func BenchDecideLinkArgmax(d llm.Decision) string {
 
 // BenchBuildDecideRecurrencePrompt baut das Decide-Prompt des Recurrence-
 // Confirms (decide_recurrence.go), Felder wie BenchBuildRecurrencePrompt.
-func BenchBuildDecideRecurrencePrompt(source BlockInfo, targetID, targetTitle, targetText string, titleSim float64) (system, user string) {
+//
+// nonce ist die Nonce der Decide-Serie des Quellblocks (confirmRecurrences).
+func BenchBuildDecideRecurrencePrompt(source BlockInfo, targetID, targetTitle, targetText string, titleSim float64, nonce string) (system, user string) {
 	return buildDecideRecurrencePrompt(source, recurrenceCandidate{
 		TargetID: targetID, TargetTitle: targetTitle, TargetText: targetText, TitleSim: titleSim,
-	})
+	}, nonce)
 }
 
 // BenchDecideRecurrenceLabels liefert das Antwort-Vokabular (A..C).

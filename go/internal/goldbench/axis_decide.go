@@ -6,6 +6,7 @@ import (
 
 	"github.com/GottZ/ctx/internal/dream"
 	"github.com/GottZ/ctx/internal/llm"
+	"github.com/GottZ/ctx/internal/promptguard"
 )
 
 // Decide-Achsen (2026-09-20): die beiden Dream-Klassifikatoren im
@@ -62,12 +63,15 @@ func axisLinksDecide(g dream.WriteGates, variant string) axisDef {
 				return nil, fmt.Errorf("goldbench: links-decide %s: source: %w", c.ID, err)
 			}
 			reqs := make([]ChatRequest, 0, len(in.Candidates))
+			// One nonce for the case's candidates: the decide series of one
+			// source block, as dream.evaluateRelationshipsDecide sends it.
+			nonce := promptguard.NewNonce()
 			for i, cand := range in.Candidates {
 				bi, err := cand.toBlockInfo()
 				if err != nil {
 					return nil, fmt.Errorf("goldbench: links-decide %s: candidate %d: %w", c.ID, i, err)
 				}
-				system, user, ok := dream.BenchBuildDecideEvalPromptVariant(source, bi, variant)
+				system, user, ok := dream.BenchBuildDecideEvalPromptVariant(source, bi, variant, nonce)
 				if !ok {
 					return nil, fmt.Errorf("goldbench: links-decide %s: der Decide-Body hat keine Fassung %q", c.ID, variant)
 				}
@@ -198,7 +202,7 @@ func axisRecurrenceDecide(g dream.WriteGates) axisDef {
 			}
 			sim := trgmSimilarity(in.BlockA.Title, in.BlockB.Title)
 			system, user := dream.BenchBuildDecideRecurrencePrompt(source,
-				in.BlockB.ID, in.BlockB.Title, in.BlockB.Content, sim)
+				in.BlockB.ID, in.BlockB.Title, in.BlockB.Content, sim, promptguard.NewNonce())
 			return []ChatRequest{{System: system, User: user, Opts: decideSampling()}}, nil
 		},
 		score: func(runs []caseRun) (AxisResult, []CaseScore) { return scoreRecurrenceDecide(runs, g) },

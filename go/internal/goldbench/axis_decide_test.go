@@ -3,6 +3,8 @@ package goldbench
 import (
 	"encoding/json"
 	"math"
+	"regexp"
+	"strings"
 	"testing"
 
 	"github.com/GottZ/ctx/internal/dream"
@@ -44,5 +46,40 @@ func TestScoreLinksDecide_PrecisionSeesTheTieRule(t *testing.T) {
 	}
 	if sec["link_recall"] != 1 || sec["link_recall_no_tie"] != 1 {
 		t.Fatalf("recall %v / no_tie %v, want 1 / 1", sec["link_recall"], sec["link_recall_no_tie"])
+	}
+}
+
+// TestLinksDecideCaseIsOneSeries: the axis sends a case's candidates as
+// production sends one source block's decide series — one nonce for all of
+// them, a new one for the next case.
+func TestLinksDecideCaseIsOneSeries(t *testing.T) {
+	block := func(id string) blockJSON {
+		return blockJSON{ID: id, Title: "t " + id, Category: "learnings", Updated: "2026-10-01", Content: "c"}
+	}
+	in, _ := json.Marshal(linksInput{Source: block("019d0000-0000-7000-8000-000000000001"),
+		Candidates: []blockJSON{block("019d0000-0000-7000-8000-000000000002"), block("019d0000-0000-7000-8000-000000000003")}})
+	def := axisRegistry()["links-decide"]
+	nonces := func() []string {
+		t.Helper()
+		reqs, err := def.build(&Case{ID: "gb-links-series", Input: in})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out []string
+		for _, r := range reqs {
+			m := regexp.MustCompile(`id=([0-9a-f]{16})`).FindStringSubmatch(r.User)
+			if m == nil || !strings.Contains(r.System, "id="+m[1]) {
+				t.Fatalf("slot without a consistent nonce: %q", r.User)
+			}
+			out = append(out, m[1])
+		}
+		return out
+	}
+	a, b := nonces(), nonces()
+	if len(a) != 2 || a[0] != a[1] {
+		t.Errorf("one case, %v: want one nonce for its candidates", a)
+	}
+	if a[0] == b[0] {
+		t.Error("two builds of a case share a nonce — a series nonce outlived its series")
 	}
 }

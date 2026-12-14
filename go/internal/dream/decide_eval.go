@@ -217,9 +217,12 @@ func wantDecide(r *Router, stage decideStage) bool {
 // candidate MaxContentLen/2), one nonce binding both wraps and the rule —
 // and the system prompt of every variant of the body (decideEvalVariants),
 // built with the same rule, for the rows that pick one.
-func buildDecideEvalPrompt(source, cand BlockInfo) (system, user string, variants *llm.PromptVariants) {
-	nonce := promptguard.NewNonce()
-
+//
+// nonce is the decide series' (evaluateRelationshipsDecide): every pair of one
+// source block's link evaluation carries the same one, so the system prompt
+// and the source block — the first ~790 of ~1 060 prompt tokens — are one
+// prefix the serving engine caches across the series.
+func buildDecideEvalPrompt(source, cand BlockInfo, nonce string) (system, user string, variants *llm.PromptVariants) {
 	var b strings.Builder
 	b.WriteString("<source>\n")
 	fmt.Fprintf(&b, "ID: %s\nTitle: %s\nCategory: %s\nUpdated: %s\n",
@@ -310,10 +313,30 @@ func stampDecision(entry *llmlog.Entry, d llm.Decision, names map[string]string)
 // evaluation like a wire error on the single generating call does (transient
 // cooldown at the call site); a fallback signal returns errDecideFallback
 // after the rows of the pairs already judged were recorded.
+//
+// ONE NONCE FOR THE SERIES, not one per pair — the decision is promptguard's
+// (NewNonce: fresh per prompt build, with this series as its one named
+// exception) and the reasoning is written here, next to where it applies.
+// What a nonce guards against is a foreign text that LEARNED it and forges a
+// marker with it; the series shares it only where nothing it carries can come
+// back into the series: every candidate, the source and the system prompt
+// are fixed before the first call; an answer is read off the logprobs and
+// becomes a link type and a probability, never text of a later prompt — the
+// argument rests on that, not on the answer's length (DecideOptions asks for
+// one token, but a row's extra_body could raise max_tokens, and a longer
+// answer still only reaches the llmlog row); what leaves the call — the
+// llmlog row with the prompt and the answer, an error that quotes the request,
+// a log line — is read by nothing that builds this series' prompts. A
+// fallback to the generating path for this block (errDecideFallback) builds
+// its own prompt with a fresh nonce, and the next block, the recurrence run
+// and every other caller draw their own. The gain is the serving engine's
+// prefix cache: the system prompt and the source block — the first ~790 of
+// ~1 060 prompt tokens of each pair — are byte-identical across the series.
 func evaluateRelationshipsDecide(ctx context.Context, pool *pgxpool.Pool, r *Router, source BlockInfo, candidates []BlockInfo, capped int) ([]Link, error) {
+	nonce := promptguard.NewNonce()
 	links := make([]Link, 0, len(candidates))
 	for i := range candidates {
-		link, ok, err := decideOnePair(ctx, pool, r, source, candidates[i], capped)
+		link, ok, err := decideOnePair(ctx, pool, r, source, candidates[i], capped, nonce)
 		if err != nil {
 			return nil, err
 		}
@@ -364,9 +387,17 @@ func loadCandidateCreatedAt(ctx context.Context, pool *pgxpool.Pool, candidates 
 	}
 }
 
-// decideOnePair is ONE decide wire call with its own llmlog row.
-func decideOnePair(ctx context.Context, pool *pgxpool.Pool, r *Router, source, cand BlockInfo, capped int) (Link, bool, error) {
-	system, user, variants := buildDecideEvalPrompt(source, cand)
+// decideOnePair is ONE decide wire call with its own llmlog row; nonce is
+// the series' (evaluateRelationshipsDecide).
+//
+// CONTRACT, which the series' shared nonce rests on: the prompt is built from
+// source and cand as handed in, and nothing here reads block text (a title, a
+// content, a candidate's chunk) from the store — pool is for the llmlog row
+// only. A text read after the series' first call could carry what the series
+// showed back into a later prompt under the same nonce
+// (TestDecideSeriesReadsNoBlockTextAfterItsFirstCall).
+func decideOnePair(ctx context.Context, pool *pgxpool.Pool, r *Router, source, cand BlockInfo, capped int, nonce string) (Link, bool, error) {
+	system, user, variants := buildDecideEvalPrompt(source, cand, nonce)
 	required := backends.MaxSensitivity(source.Sensitivity, cand.Sensitivity)
 
 	entry := newDreamEntry("dream-eval", system, user, []string{source.ID, cand.ID}, promptDecideEval)

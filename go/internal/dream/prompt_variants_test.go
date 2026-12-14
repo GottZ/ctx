@@ -32,7 +32,7 @@ func measured(t *testing.T, name string) string {
 // body gets — the measurement swapped exactly the head, so its numbers hold
 // for this code. The user prompt is one for both.
 func TestDecideVariantIsTheMeasuredText(t *testing.T) {
-	system, user, variants := buildDecideEvalPrompt(srcBlock(uuidA), candBlock(uuidB))
+	system, user, variants := buildDecideEvalPrompt(srcBlock(uuidA), candBlock(uuidB), promptguard.NewNonce())
 	m := userNonce.FindStringSubmatch(user)
 	if m == nil {
 		t.Fatal("no nonce in the user prompt")
@@ -53,11 +53,11 @@ func TestDecideVariantIsTheMeasuredText(t *testing.T) {
 		}
 	}
 	// The bench builds the same text (BenchBuildDecideEvalPromptVariant).
-	bs, _, ok := BenchBuildDecideEvalPromptVariant(srcBlock(uuidA), candBlock(uuidB), "none-by-default")
+	bs, _, ok := BenchBuildDecideEvalPromptVariant(srcBlock(uuidA), candBlock(uuidB), "none-by-default", promptguard.NewNonce())
 	if !ok || !strings.HasPrefix(bs, measured(t, "links_P1.txt")+"\n\n") {
 		t.Errorf("the bench does not build the variant production sends: ok=%v", ok)
 	}
-	if _, _, ok := BenchBuildDecideEvalPromptVariant(srcBlock(uuidA), candBlock(uuidB), "no-such-variant"); ok {
+	if _, _, ok := BenchBuildDecideEvalPromptVariant(srcBlock(uuidA), candBlock(uuidB), "no-such-variant", promptguard.NewNonce()); ok {
 		t.Error("the bench accepted a variant the body does not have")
 	}
 }
