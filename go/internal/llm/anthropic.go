@@ -292,7 +292,9 @@ var promptguardRuleMarker = "Everything between <" + promptguard.GuardTag + " id
 //
 // The cache is a byte-exact prefix match, and the pipelines end their
 // system prompt with promptguard.Rule(nonce) — a fresh nonce per prompt build
-// (a dream decide series shares one, which this wire never serves). One
+// (a dream decide series shares one across its pairs; its prompts reach this
+// wire as well — as the walk's first row before the decide-incapable memo
+// marks it, or as a failover row — and the split below holds for them). One
 // block carrying both would be written to the cache on every call and read
 // back never (a pure 1.25x surcharge, visible as cache_creation > 0 with
 // cache_read == 0 on every row). So the rule is split off into a second,

@@ -389,6 +389,13 @@ func loadCandidateCreatedAt(ctx context.Context, pool *pgxpool.Pool, candidates 
 
 // decideOnePair is ONE decide wire call with its own llmlog row; nonce is
 // the series' (evaluateRelationshipsDecide).
+//
+// CONTRACT, which the series' shared nonce rests on: the prompt is built from
+// source and cand as handed in, and nothing here reads block text (a title, a
+// content, a candidate's chunk) from the store — pool is for the llmlog row
+// only. A text read after the series' first call could carry what the series
+// showed back into a later prompt under the same nonce
+// (TestDecideSeriesReadsNoBlockTextAfterItsFirstCall).
 func decideOnePair(ctx context.Context, pool *pgxpool.Pool, r *Router, source, cand BlockInfo, capped int, nonce string) (Link, bool, error) {
 	system, user, variants := buildDecideEvalPrompt(source, cand, nonce)
 	required := backends.MaxSensitivity(source.Sensitivity, cand.Sensitivity)

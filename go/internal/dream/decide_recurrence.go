@@ -107,6 +107,12 @@ func decisionToRecurrenceVerdict(d llm.Decision) recurrenceVerdict {
 // read from the top-logprobs. A fallback signal (no logprobs, no label mass)
 // returns errDecideFallback so the loop can re-ask the generating prompt for
 // the same pair.
+//
+// CONTRACT, which the run's shared nonce rests on (confirmRecurrences): the
+// prompt is built from source and c as handed in — the candidate texts phase 1
+// read before the run's first confirm — and nothing here reads block text
+// from the store; pool is for the llmlog row only
+// (TestDecideSeriesReadsNoBlockTextAfterItsFirstCall).
 func confirmRecurrenceDecide(ctx context.Context, pool *pgxpool.Pool, r *Router, source BlockInfo, c recurrenceCandidate, nonce string) (recurrenceVerdict, error) {
 	system, user := buildDecideRecurrencePrompt(source, c, nonce)
 	required := backends.MaxSensitivity(source.Sensitivity, c.TargetSens)

@@ -118,16 +118,19 @@ type Attr struct {
 // over the same texts before its first attempt, and share the build's nonce —
 // no answer of one attempt becomes text of another attempt's prompt.
 //
-// ONE named exception: the dream DECIDE SERIES — the pairs of one source
-// block's link evaluation, and those of its recurrence confirm — share one
-// nonce per series (dream/decide_eval.go evaluateRelationshipsDecide carries
-// the reasoning: every text of the series is fixed before its first call, an
+// ONE named exception beyond a build: the dream DECIDE SERIES — the pairs of
+// one source block's link evaluation, and those of its recurrence confirm —
+// share one nonce per series (dream/decide_eval.go evaluateRelationshipsDecide
+// carries the reasoning: every text of the series is fixed before its first
+// call — decideOnePair and confirmRecurrenceDecide read no block text, a
+// contract pinned by TestDecideSeriesReadsNoBlockTextAfterItsFirstCall —, an
 // answer is read off the logprobs and is never text of a later prompt, and a
-// generating fallback draws its own). The gain is the serving engine's prefix
-// cache over the system prompt and the source block. Every function that
-// references NewNonce, by call or as a value, is listed with its scope in
-// nonce_scope_test.go; a new one is red there until it says which scope it
-// has.
+// generating fallback draws its own); it is one nonce per series, never one
+// per source block (TestDecideNextSeriesOfTheSameSourceDrawsFresh). The gain
+// is the serving engine's prefix cache over the system prompt and the source
+// block. Every function that references NewNonce, by call or as a value, is
+// listed with its scope in nonce_scope_test.go; a new one is red there until
+// it says which scope it has.
 func NewNonce() string {
 	var b [nonceBytes]byte
 	// crypto/rand.Read fills b entirely or panics internally (Go 1.24+); it

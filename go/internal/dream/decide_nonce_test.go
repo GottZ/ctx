@@ -218,3 +218,40 @@ func TestRecurrenceDecideFallbackDrawsAFreshNonce(t *testing.T) {
 		t.Errorf("the generating recurrence fallback carries the series' nonce %s", series)
 	}
 }
+
+// TestDecideNextSeriesOfTheSameSourceDrawsFresh: the exception is one nonce
+// per SERIES, never one per source block — the next series of the same block
+// (a re-dream in a later cycle, with a router built fresh as RunDreamCycle
+// builds it) draws a new nonce, for the link evaluation and for the
+// recurrence run alike. The other tests here compare one block's series with
+// another block's; a nonce cached per source block (across cycles) would
+// pass them all.
+func TestDecideNextSeriesOfTheSameSourceDrawsFresh(t *testing.T) {
+	resetDecideIncapable()
+	t.Cleanup(resetDecideIncapable)
+	calls := decideSeam(t, decideResp(map[string]float64{"E": 0.9, "D": 0.1}))
+	for k := 0; k < 2; k++ {
+		if _, err := EvaluateRelationships(context.Background(), nil, decideRouter(DecideModeEval), DreamOptions(),
+			srcBlock(uuidA), []BlockInfo{candBlock(uuidB), candBlock(uuidC)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(*calls) != 4 {
+		t.Fatalf("%d calls, want 2 + 2", len(*calls))
+	}
+	if a, b := nonceOf(t, (*calls)[0].system, (*calls)[0].user), nonceOf(t, (*calls)[2].system, (*calls)[2].user); a == b {
+		t.Errorf("link series: the next series of the same source block reuses the earlier one's nonce %s", a)
+	}
+
+	rec := decideSeam(t, decideResp(map[string]float64{"C": 0.9, "A": 0.1}))
+	for k := 0; k < 2; k++ {
+		confirmRecurrences(context.Background(), nil, decideRouter(DecideModeAll), DreamOptions(), srcBlock(uuidA),
+			[]recurrenceCandidate{recCand(uuidB), recCand(uuidC)})
+	}
+	if len(*rec) != 4 {
+		t.Fatalf("%d recurrence calls, want 2 + 2", len(*rec))
+	}
+	if a, b := nonceOf(t, (*rec)[0].system, (*rec)[0].user), nonceOf(t, (*rec)[2].system, (*rec)[2].user); a == b {
+		t.Errorf("recurrence series: the next run for the same source block reuses the earlier one's nonce %s", a)
+	}
+}
