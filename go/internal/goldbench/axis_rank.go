@@ -2,6 +2,7 @@ package goldbench
 
 import (
 	"encoding/json"
+	"fmt"
 	"regexp"
 	"strconv"
 	"strings"
@@ -153,7 +154,8 @@ type synthesisGold struct {
 	AllowedCitations []int  `json:"allowed_citations"`
 }
 
-func axisSynthesis() axisDef {
+// axisSynthesis sendet die Fassung variant des v5.2-Bodys ("" = der Body).
+func axisSynthesis(variant string) axisDef {
 	return axisDef{
 		name: "synthesis",
 		build: func(c *Case) ([]ChatRequest, error) {
@@ -172,8 +174,11 @@ func axisSynthesis() axisDef {
 					AgeDays:  s.AgeDays,
 				})
 			}
-			system, user := llm.BuildPrompt(in.Question, sources, nil,
+			system, user, ok := llm.BuildPromptVariant(variant, in.Question, sources, nil,
 				llm.SynthesisSettings{PromptVersion: llm.PromptVersionV52})
+			if !ok {
+				return nil, fmt.Errorf("goldbench: synthesis %s: der v5.2-Body hat keine Fassung %q", c.ID, variant)
+			}
 			return []ChatRequest{{
 				System: system,
 				User:   user,
@@ -283,7 +288,9 @@ type translateGold struct {
 	MaxLenRatio       float64  `json:"max_len_ratio"`
 }
 
-func axisTranslate() axisDef {
+// axisTranslate sendet die Fassung variant des Übersetzungs-Bodys ("" = der
+// Body).
+func axisTranslate(variant string) axisDef {
 	return axisDef{
 		name: "translate",
 		build: func(c *Case) ([]ChatRequest, error) {
@@ -291,8 +298,12 @@ func axisTranslate() axisDef {
 			if err := decodeInto(c.Input, &in, "translate input", c.ID); err != nil {
 				return nil, err
 			}
+			system, ok := llm.BenchTranslationSystemPromptVariant(variant)
+			if !ok {
+				return nil, fmt.Errorf("goldbench: translate %s: der Übersetzungs-Body hat keine Fassung %q", c.ID, variant)
+			}
 			return []ChatRequest{{
-				System: llm.BenchTranslationSystemPrompt(),
+				System: system,
 				User:   in.Query, // roh, wie TranslateQuery (translate.go:113)
 				// Sampling wie llm.TranslateOptions (client.go:383-392): 0 / 100.
 				Opts: SamplingOpts{Temperature: 0, MaxTokens: 100},

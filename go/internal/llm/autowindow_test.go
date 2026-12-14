@@ -241,7 +241,7 @@ func TestResolveMaxOutFollowsWirePrecedence(t *testing.T) {
 func TestConstrainFailsClosedOnAPlanMismatch(t *testing.T) {
 	plan := autoPlan{windows: []int{262144}, auto: []*autoMember{{endpoints: liveMix, maxOut: 500}}}
 	chain := []backends.Backend{{Name: "a"}, {Name: "b"}}
-	if got := plan.constrain(chain, 1000); len(got) != 0 {
+	if got := plan.constrain(chain, func(*backends.Backend) int { return 1000 }); len(got) != 0 {
 		t.Errorf("constrain returned %d members for a mismatched plan — an unchecked prompt would go out", len(got))
 	}
 }
@@ -252,11 +252,30 @@ func TestConstrainFailsClosedOnAPlanMismatch(t *testing.T) {
 func TestConstrainLeavesNonAutoMembersUntouched(t *testing.T) {
 	chain := []backends.Backend{{Name: "local", NumCtx: 32768, ExtraBody: map[string]any{"k": "v"}}}
 	plan := autoPlan{windows: []int{32768}, auto: []*autoMember{nil}}
-	got := plan.constrain(chain, 40000)
+	got := plan.constrain(chain, func(*backends.Backend) int { return 40000 })
 	if len(got) != 1 {
 		t.Fatalf("chain length %d, want 1", len(got))
 	}
 	if !reflect.DeepEqual(got[0].ExtraBody, map[string]any{"k": "v"}) {
 		t.Errorf("extra_body = %v — a non-AUTO member was rewritten", got[0].ExtraBody)
+	}
+}
+
+// TestConstrainMeasuresEachMemberByItsOwnPrompt: the provider constraint is
+// taken per member on the prompt THAT member is sent — a row picking a longer
+// prompt variant is held to it, a row sent the body to the body. One size for
+// all would drop the second member here although its own prompt fits.
+func TestConstrainMeasuresEachMemberByItsOwnPrompt(t *testing.T) {
+	small := []backends.ProviderEndpoint{{ProviderName: "Small", ContextLength: 4096, MaxCompletionTokens: 4096}}
+	plan := autoPlan{windows: []int{4096, 4096}, auto: []*autoMember{{endpoints: small, maxOut: 500}, {endpoints: small, maxOut: 500}}}
+	chain := []backends.Backend{{Name: "long"}, {Name: "short"}}
+	got := plan.constrain(chain, func(b *backends.Backend) int {
+		if b.Name == "long" {
+			return 40000 // more than the small window holds
+		}
+		return 1000
+	})
+	if len(got) != 1 || got[0].Name != "short" {
+		t.Fatalf("constrain kept %v, want only the member whose own prompt fits", got)
 	}
 }

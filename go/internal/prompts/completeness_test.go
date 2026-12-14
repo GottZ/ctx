@@ -27,6 +27,15 @@ package prompts_test
 //     version is a label, not a checksum, so an edited body would otherwise
 //     keep the old date and every row written after it would be mislabelled.
 //     This is the pin that turns the label into a statement.
+//  6. Is every variant of a body (prompts.RegisterVariant) registered where
+//     its body lives, and pinned like a body? A variant is a second text for
+//     the same task that a backend row may pick; its declarations count as
+//     registered through variantPins, and the same hash rule holds for them.
+//  7. Does every function that hands a call's variants to a walk (it sets
+//     llm.Options.Variants) have its row restamped for the variant the walk
+//     sent (llm.StampSentVariant)? Without it a row would name the body while
+//     the model got a variant — the per-variant reading of a month of rows
+//     would be wrong exactly where it matters.
 //
 // An AST walk rather than a regexp over the file text, for the reason
 // config/envscan.go's header gives at length: a struct tag or a comment that
@@ -132,10 +141,44 @@ var bodyPins = map[string]struct {
 	"topiclabel.systemPromptFor":         {decls: []string{"systemPromptFor", "clusterHarden"}, sha: "8cdb18e4db04bb57"},
 }
 
+// variantStampSites are the functions that hand a call's variants to a walk
+// AND write the call's row themselves: each must call llm.StampSentVariant
+// after the walk.
+var variantStampSites = map[string]string{
+	"llm.ChainCall.Do":                "the shared seam: restamps the row of every ChainCall whose Opts carry variants",
+	"llm.Synthesize":                  "query-synthesize builds its row by hand, after the walk picked a rendering",
+	"dream.decideOnePair":             "one dream-eval row per decide call",
+	"dream.generateDailyReportWindow": "the daily report's row",
+}
+
+// variantCarriers set Options.Variants on a call that ChainCall.Do walks and
+// records — the restamp is Do's (variantStampSites).
+var variantCarriers = map[string]string{
+	"llm.translateOptions":         "query-translate's options for its ChainCall",
+	"events.Scheduler.distillCall": "distill-insights' ChainCall",
+}
+
+// variantPins is bodyPins for the variants of a body, keyed "<id>#<variant>":
+// the declarations whose source text makes up the variant as the model
+// receives it (the synthesis variant appends a tail after the whole system
+// prompt, plainTextFormat), and the SHA-256 over them. A prompt-shaped
+// declaration named here counts as registered — through its variant.
+var variantPins = map[string]struct {
+	decls []string
+	sha   string
+}{
+	"dream.decideEvalSystemPrompt#none-by-default": {decls: []string{"decideEvalSystemPromptNoneByDefault"}, sha: "ae1f0c78dc80f9fa"},
+	"dream.dailySynthesisSystemPrompt#plain-prose": {decls: []string{"dailySynthesisSystemPromptPlainProse"}, sha: "b3252cc9ea372b0a"},
+	"events.distillSystemPrompt#source-language":   {decls: []string{"distillSystemPromptSourceLanguage"}, sha: "31b3af87c37282e4"},
+	"llm.systemPromptV52#plain-text":               {decls: []string{"systemPromptV52PlainText", "plainTextFormat"}, sha: "d34f5dd5fb57b1cc"},
+	"llm.translationSystemPrompt#copy-identifiers": {decls: []string{"translationSystemPromptCopyIdentifiers"}, sha: "83a06376947a3796"},
+}
+
 // --- scan model.
 
 type registration struct {
 	id, version, owner string
+	variant            string // "" for a prompts.Register call
 	pkgPath            string // import path of the package the call lives in
 	pkgName            string // its package clause name
 	pos                string
@@ -146,6 +189,11 @@ type funcFacts struct {
 	pos             string
 	callsChainEntry bool
 	callsStamp      bool
+	// setsVariants: the function writes an Options.Variants field (an
+	// assignment to .Variants or a Variants: key); callsStampVariant: it calls
+	// llm.StampSentVariant.
+	setsVariants      bool
+	callsStampVariant bool
 }
 
 type declaration struct {
@@ -161,14 +209,16 @@ type declaration struct {
 // V6, the words config key query.prompt_version accepts), so the arguments can
 // only be folded once every declaration of the tree has been read.
 type pendingReg struct {
-	args             [3]ast.Expr
+	args             []ast.Expr // id, version, owner — or id, variant, version, owner
 	pkgPath, pkgName string
 	pos              string
 }
 
 type scan struct {
-	regs    []registration
-	pending []pendingReg
+	regs []registration
+	// variantRegs are the prompts.RegisterVariant calls.
+	variantRegs []registration
+	pending     []pendingReg
 	// decls is keyed "<import path>\x00<identifier>".
 	decls map[string]declaration
 	// bodies are the prompt-shaped candidates, keyed "<package>.<identifier>".
@@ -222,7 +272,7 @@ func scanModule(t *testing.T) *scan {
 func (s *scan) resolveRegistrations(t *testing.T) {
 	t.Helper()
 	for _, p := range s.pending {
-		var vals [3]string
+		vals := make([]string, len(p.args))
 		ok := true
 		for i, arg := range p.args {
 			v, found := s.resolveString(p.pkgPath, arg)
@@ -235,6 +285,13 @@ func (s *scan) resolveRegistrations(t *testing.T) {
 			vals[i] = v
 		}
 		if !ok {
+			continue
+		}
+		if len(vals) == 4 {
+			s.variantRegs = append(s.variantRegs, registration{
+				id: vals[0], variant: vals[1], version: vals[2], owner: vals[3],
+				pkgPath: p.pkgPath, pkgName: p.pkgName, pos: p.pos,
+			})
 			continue
 		}
 		s.regs = append(s.regs, registration{
@@ -387,20 +444,20 @@ func constString(e ast.Expr) (string, bool) {
 	return "", false
 }
 
-// registerArgs matches a prompts.Register(id, version, owner) call and hands
-// back its three argument expressions, unresolved.
-func registerArgs(call *ast.CallExpr) ([3]ast.Expr, bool) {
-	var out [3]ast.Expr
+// registerArgs matches a prompts.Register(id, version, owner) or a
+// prompts.RegisterVariant(id, variant, version, owner) call and hands back its
+// argument expressions, unresolved.
+func registerArgs(call *ast.CallExpr) ([]ast.Expr, bool) {
 	sel, ok := call.Fun.(*ast.SelectorExpr)
-	if !ok || sel.Sel.Name != "Register" {
-		return out, false
+	if !ok {
+		return nil, false
 	}
+	want := map[string]int{"Register": 3, "RegisterVariant": 4}[sel.Sel.Name]
 	pkg, ok := sel.X.(*ast.Ident)
-	if !ok || pkg.Name != "prompts" || len(call.Args) != 3 {
-		return out, false
+	if !ok || pkg.Name != "prompts" || want == 0 || len(call.Args) != want {
+		return nil, false
 	}
-	copy(out[:], call.Args)
-	return out, true
+	return call.Args, true
 }
 
 // receiverPrefix renders "ChainCall." for a method and "" for a function, so
@@ -425,18 +482,36 @@ func funcFactsOf(d *ast.FuncDecl, pos string) funcFacts {
 		return f
 	}
 	ast.Inspect(d.Body, func(n ast.Node) bool {
+		switch node := n.(type) {
+		case *ast.AssignStmt:
+			for _, lhs := range node.Lhs {
+				if sel, ok := lhs.(*ast.SelectorExpr); ok && sel.Sel.Name == "Variants" {
+					f.setsVariants = true
+				}
+			}
+		case *ast.KeyValueExpr:
+			if key, ok := node.Key.(*ast.Ident); ok && key.Name == "Variants" {
+				f.setsVariants = true
+			}
+		}
 		call, ok := n.(*ast.CallExpr)
 		if !ok {
 			return true
 		}
 		switch fun := call.Fun.(type) {
 		case *ast.Ident:
-			if fun.Name == "newChainEntry" {
+			switch fun.Name {
+			case "newChainEntry":
 				f.callsChainEntry = true
+			case "StampSentVariant":
+				f.callsStampVariant = true
 			}
 		case *ast.SelectorExpr:
-			if fun.Sel.Name == "StampPrompt" {
+			switch fun.Sel.Name {
+			case "StampPrompt":
 				f.callsStamp = true
+			case "StampSentVariant":
+				f.callsStampVariant = true
 			}
 		}
 		return true
@@ -477,6 +552,14 @@ func TestEveryPromptBodyIsRegistered(t *testing.T) {
 	registered := map[string]bool{}
 	for _, r := range s.regs {
 		registered[r.id] = true
+	}
+	// A variant's declarations are registered through the variant: its pin
+	// names them, and TestVariantsAreRegisteredAndPinned holds the pin to a
+	// RegisterVariant call in the declarations' own package.
+	for _, r := range s.variantRegs {
+		for _, name := range variantPins[r.id+"#"+r.variant].decls {
+			registered[r.pkgName+"."+name] = true
+		}
 	}
 
 	keys := make([]string, 0, len(s.bodies))
@@ -647,5 +730,116 @@ func TestBodiesStillHashToTheirVersion(t *testing.T) {
 		if _, ok := bodyPins[want.ID]; !ok {
 			t.Errorf("%q has no entry in bodyPins — every registered body is pinned", want.ID)
 		}
+	}
+}
+
+// TestVariantsAreRegisteredAndPinned is the gate for the variants of a body
+// (question 6): a variant lives with its body — same package, same owner —
+// its source registration matches the live register, it is pinned like a
+// body, and every pin names a variant that exists.
+func TestVariantsAreRegisteredAndPinned(t *testing.T) {
+	s := scanModule(t)
+	if len(s.variantRegs) != len(wantVariants) {
+		t.Errorf("the tree holds %d prompts.RegisterVariant calls, the register answers with %d",
+			len(s.variantRegs), len(wantVariants))
+	}
+	bodies := map[string]registration{}
+	for _, r := range s.regs {
+		bodies[r.id] = r
+	}
+	seen := map[string]bool{}
+	for _, r := range s.variantRegs {
+		key := r.id + "#" + r.variant
+		if r.owner != r.pkgPath {
+			t.Errorf("%s: variant %s: owner %q, but the call lives in %q", r.pos, key, r.owner, r.pkgPath)
+		}
+		if body, ok := bodies[r.id]; !ok {
+			t.Errorf("%s: variant %s of a body nothing registers", r.pos, key)
+		} else if body.pkgPath != r.pkgPath {
+			t.Errorf("%s: variant %s lives in %s, its body in %s — a variant sits next to its body", r.pos, key, r.pkgPath, body.pkgPath)
+		}
+		if seen[key] {
+			t.Errorf("%s: variant %s registered twice in the source", r.pos, key)
+		}
+		seen[key] = true
+
+		live, ok := prompts.LookupVariant(r.id, r.variant)
+		if !ok {
+			t.Errorf("%s: variant %s is written in the source but missing from the running register", r.pos, key)
+		} else if live.Version != r.version || live.Owner != r.owner {
+			t.Errorf("%s: variant %s: source says {%s %s}, register says {%s %s}", r.pos, key, r.version, r.owner, live.Version, live.Owner)
+		}
+
+		pin, ok := variantPins[key]
+		if !ok {
+			t.Errorf("%s: variant %s has no entry in variantPins — every registered variant is pinned", r.pos, key)
+			continue
+		}
+		var b strings.Builder
+		missing := false
+		for _, name := range pin.decls {
+			d, ok := s.decls[declKey(r.pkgPath, name)]
+			if !ok {
+				t.Errorf("%s: declaration %q not found in %s", key, name, r.pkgPath)
+				missing = true
+				break
+			}
+			b.WriteString(d.source)
+			b.WriteString("\n")
+		}
+		if missing {
+			continue
+		}
+		sum := sha256.Sum256([]byte(b.String()))
+		got := hex.EncodeToString(sum[:])[:16]
+		if pin.sha == "" {
+			t.Errorf("%s has no pinned hash yet — it is %s", key, got)
+			continue
+		}
+		if got != pin.sha {
+			t.Errorf("%s changed: hash %s, pinned %s (version %q).\n"+
+				"    A changed variant is a new generation of it: bump the version in its RegisterVariant call,\n"+
+				"    then update the pin in the same commit.", key, got, pin.sha, r.version)
+		}
+	}
+	for key := range variantPins {
+		if !seen[key] {
+			t.Errorf("variantPins names %q, which no RegisterVariant call declares — drop the entry", key)
+		}
+	}
+}
+
+// TestEveryVariantCallRestampsItsRow is question 7: the restamp sites call
+// llm.StampSentVariant, and every function that sets Options.Variants is one
+// of them or hands its call to ChainCall.Do.
+func TestEveryVariantCallRestampsItsRow(t *testing.T) {
+	s := scanModule(t)
+	for name, why := range variantStampSites {
+		f, ok := s.funcs[name]
+		if !ok {
+			t.Errorf("%s is named as a variant restamp site but no such function exists (%s)", name, why)
+			continue
+		}
+		if !f.callsStampVariant {
+			t.Errorf("%s: %s — but it no longer calls StampSentVariant, so its row names the body when a variant was sent", f.pos, name)
+		}
+	}
+	for name, why := range variantCarriers {
+		if f, ok := s.funcs[name]; !ok || !f.setsVariants {
+			t.Errorf("variantCarriers names %s (%s), which sets no Options.Variants — drop the entry", name, why)
+		}
+	}
+	for name, f := range s.funcs {
+		if !f.setsVariants {
+			continue
+		}
+		if _, ok := variantStampSites[name]; ok {
+			continue
+		}
+		if _, ok := variantCarriers[name]; ok {
+			continue
+		}
+		t.Errorf("%s: %s sets Options.Variants and is in neither variantStampSites nor variantCarriers — "+
+			"restamp its row with llm.StampSentVariant, or record why ChainCall.Do does it", f.pos, name)
 	}
 }

@@ -231,6 +231,10 @@ func ChatChainVia(ctx context.Context, call ChatFunc, chain []backends.Backend, 
 		// The caller's thinking stage on THIS row (its thinking.callers):
 		// rows of one chain write a stage differently, or not at all.
 		opts.ApplyThinking(spec)
+		// The prompt THIS row gets: the variant its entry picks for the
+		// call's body (opts.Variants), else the call's own — a fallback to a
+		// row without a pick sends that row the body, not the variant.
+		system, user, variant := opts.Variants.pick(spec, systemPrompt, userPrompt)
 		timeout := b.TimeoutFor(role, defTimeout)
 
 		// MW3 admission: one lease per attempt on the attempt's physical
@@ -252,7 +256,7 @@ func ChatChainVia(ctx context.Context, call ChatFunc, chain []backends.Backend, 
 		resp, err := func() (*ChatResponse, error) {
 			// defer is the only allowed release form (B1: panic-safe).
 			defer lease.Release()
-			resp, err := call(runCtx, resolved, systemPrompt, userPrompt, opts, timeout)
+			resp, err := call(runCtx, resolved, system, user, opts, timeout)
 			if resp != nil {
 				// MW22 meter feed: backend-reported usage in the llmlog
 				// dimensions, booked into the fairness window at Release.
@@ -263,7 +267,10 @@ func ChatChainVia(ctx context.Context, call ChatFunc, chain []backends.Backend, 
 		elapsed := time.Since(start)
 
 		if err == nil {
-			attempts = append(attempts, ChainAttempt{Backend: b.Name, Class: "ok", Ms: elapsed.Milliseconds(), WaitMs: waitMs})
+			attempts = append(attempts, ChainAttempt{Backend: b.Name, Class: "ok", Ms: elapsed.Milliseconds(), WaitMs: waitMs, PromptVariant: variant})
+			if resp != nil {
+				resp.PromptVariant = variant
+			}
 			if report != nil {
 				report(b.ID, backends.ClassOK, 0)
 			}
@@ -286,14 +293,14 @@ func ChatChainVia(ctx context.Context, call ChatFunc, chain []backends.Backend, 
 		// context.Canceled match would only cover an UNwrapped cause — this
 		// rule is errors.Is over context.Cause and therefore wrap-safe.
 		if abort := llmlog.AbortClass(runCtx); abort != "" {
-			attempts = append(attempts, ChainAttempt{Backend: b.Name, Class: abort, Ms: elapsed.Milliseconds(), WaitMs: waitMs})
+			attempts = append(attempts, ChainAttempt{Backend: b.Name, Class: abort, Ms: elapsed.Milliseconds(), WaitMs: waitMs, PromptVariant: variant})
 			slog.Warn("llm: chain attempt aborted by dispatcher", "role", role,
 				"backend", b.Name, "attempt", i+1, "abort", abort, "error", err)
 			return nil, nil, attempts, err
 		}
 
 		class := backends.Classify(err, b.ProviderClass)
-		attempts = append(attempts, ChainAttempt{Backend: b.Name, Class: class.String(), Ms: elapsed.Milliseconds(), WaitMs: waitMs})
+		attempts = append(attempts, ChainAttempt{Backend: b.Name, Class: class.String(), Ms: elapsed.Milliseconds(), WaitMs: waitMs, PromptVariant: variant})
 		lastErr = err
 		if report != nil && class != backends.ClassCanceled {
 			report(b.ID, class, retryAfterOf(err))
@@ -830,7 +837,8 @@ func (c ChainCall) Do(ctx context.Context, db *pgxpool.Pool, adm Admission) (*Ch
 		return nil, err
 	}
 
-	entry := newChainEntry(c.Pipeline, err, c.BlockIDs, c.Required, attempts, c.APIKeyID)
+	// The ids of the renderings the walk sent, where a variant carries its own.
+	entry := newChainEntry(c.Pipeline, err, walkBlockIDs(c.BlockIDs, c.Opts.Variants, attempts), c.Required, attempts, c.APIKeyID)
 	if c.SealErrors {
 		entry.Err = sealedRowError(err)
 	}
@@ -838,6 +846,8 @@ func (c ChainCall) Do(ctx context.Context, db *pgxpool.Pool, adm Admission) (*Ch
 	// AFTER the never-admitted early return above: a call that never reached
 	// the wire sent no prompt, and the K9 rejection line must not claim one.
 	entry.StampPrompt(c.Prompt)
+	// The variant the row-defining attempt sent, if its row picked one.
+	StampSentVariant(&entry, c.Opts.Variants, attempts)
 	StampServed(&entry, c.Role, served)
 	// Caller policy, not provenance: fires once, after the walk, only when a
 	// backend answered — and reads the model back off the stamped row.

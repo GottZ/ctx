@@ -125,6 +125,10 @@ type Config struct {
 	// Registry-Defaults, ohne den Quelltext zu ändern. nil = die eingebauten
 	// Gates (dream.DefaultWriteGates), kein Stempel im Report.
 	WriteGates *dream.WriteGates
+	// PromptVariants sind die Prompt-Fassungen (-prompts, ParsePromptVariants):
+	// Body-ID → Fassung, dasselbe Objekt wie prompts eines model_map-Eintrags.
+	// nil = jede Achse sendet den Body, kein Stempel im Report.
+	PromptVariants map[string]string
 }
 
 // GenStamp ist der Engine-Stempel eines Dump-Records (design/02 §3.3 `gen`).

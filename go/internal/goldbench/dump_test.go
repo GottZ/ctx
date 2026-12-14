@@ -92,7 +92,7 @@ func TestDumpV2RoundTrip(t *testing.T) {
 	if err := os.Symlink(target, link); err != nil {
 		t.Fatal(err)
 	}
-	if err := dumpOutputs(link, nil, nil, nil); err == nil {
+	if err := dumpOutputs(link, nil, nil, nil, nil); err == nil {
 		t.Fatal("dump via symlink must be refused (O_NOFOLLOW)")
 	}
 
@@ -212,7 +212,7 @@ func TestDumpV2RoundTrip(t *testing.T) {
 // TestDumpV1ByteShape: ohne Requests/Stempel ist die Zeile die v1-Form.
 func TestDumpV1ByteShape(t *testing.T) {
 	r := caseRun{c: &Case{ID: "c1"}, outputs: []string{"o"}}
-	b, err := json.Marshal(newDumpRecord("title", r, nil))
+	b, err := json.Marshal(newDumpRecord("title", r, nil, nil))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -428,7 +428,7 @@ func TestDumpAppendLoaderGates(t *testing.T) {
 		line("title", "a", []string{""}, []CallUsage{{Err: "transport: reset"}})+
 			line("title", "b", []string{"ok"}, nil)+
 			line("title", "a", []string{"ok-later"}, nil))
-	d, err := loadDumpDone(p, gen)
+	d, err := loadDumpDone(p, gen, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -440,19 +440,19 @@ func TestDumpAppendLoaderGates(t *testing.T) {
 	}
 	// Duplikat zweier VOLLSTÄNDIGER Records ⇒ rot.
 	p = write("dup.jsonl", line("title", "a", []string{"x"}, nil)+line("title", "a", []string{"y"}, nil))
-	if _, err := loadDumpDone(p, gen); err == nil || !strings.Contains(err.Error(), "Duplikat") {
+	if _, err := loadDumpDone(p, gen, nil); err == nil || !strings.Contains(err.Error(), "Duplikat") {
 		t.Fatalf("duplicate complete records must be refused, got %v", err)
 	}
 	// Zeile ohne axis/id ⇒ rot.
 	p = write("noaxis.jsonl", `{"id":"a","outputs":["x"]}`+"\n")
-	if _, err := loadDumpDone(p, gen); err == nil || !strings.Contains(err.Error(), "ohne axis/id") {
+	if _, err := loadDumpDone(p, gen, nil); err == nil || !strings.Contains(err.Error(), "ohne axis/id") {
 		t.Fatalf("line without axis must be refused, got %v", err)
 	}
 	// F4: abgerissene Schlusszeile ⇒ toleriert, validLen = Ende der letzten vollständigen Zeile;
 	// der Appender schneidet dort ab und hängt sauber an.
 	good := line("title", "a", []string{"x"}, nil)
 	p = write("torn.jsonl", good+`{"axis":"title","id":"b","outputs":["yy`)
-	d, err = loadDumpDone(p, gen)
+	d, err = loadDumpDone(p, gen, nil)
 	if err != nil || d.total != 1 || d.validLen != int64(len(good)) {
 		t.Fatalf("torn tail must be tolerated: err=%v total=%d validLen=%d want %d", err, d.total, d.validLen, len(good))
 	}
@@ -475,7 +475,7 @@ func TestDumpAppendLoaderGates(t *testing.T) {
 	}
 	// Ein Parse-Fehler, der NICHT die Schlusszeile ist, bleibt rot.
 	p = write("mid.jsonl", `{"axis":"title","id":"b","outputs":["yy`+"\n"+good)
-	if _, err := loadDumpDone(p, gen); err == nil {
+	if _, err := loadDumpDone(p, gen, nil); err == nil {
 		t.Fatal("mid-file parse error must stay fatal")
 	}
 	// F8: Slot-Zahl ≠ Requests ⇒ rot (sensitivity hat 2 Slots).

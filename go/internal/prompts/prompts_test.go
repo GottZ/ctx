@@ -8,6 +8,7 @@
 package prompts_test
 
 import (
+	"slices"
 	"strings"
 	"testing"
 
@@ -50,6 +51,18 @@ var wantIdentities = []prompts.Identity{
 	{ID: "llm.translationSystemPrompt", Version: "2026-11-24", Owner: "github.com/GottZ/ctx/internal/llm"},
 	{ID: "rrf.rerankSystemPrompt", Version: "2026-08-16", Owner: "github.com/GottZ/ctx/internal/rrf"},
 	{ID: "topiclabel.systemPromptFor", Version: "2026-08-16", Owner: "github.com/GottZ/ctx/internal/topiclabel"},
+}
+
+// wantVariants are the variants of the bodies above (prompts.RegisterVariant),
+// sorted by body id, then by name: each a second text for the same task that a
+// backend row may pick (backends.ModelSpec.Prompts). Written out for the
+// reason wantIdentities is.
+var wantVariants = []prompts.Identity{
+	{ID: "dream.dailySynthesisSystemPrompt", Version: "2026-12-14", Owner: "github.com/GottZ/ctx/internal/dream", Variant: "plain-prose"},
+	{ID: "dream.decideEvalSystemPrompt", Version: "2026-12-14", Owner: "github.com/GottZ/ctx/internal/dream", Variant: "none-by-default"},
+	{ID: "events.distillSystemPrompt", Version: "2026-12-14", Owner: "github.com/GottZ/ctx/internal/events", Variant: "source-language"},
+	{ID: "llm.systemPromptV52", Version: "2026-12-14", Owner: "github.com/GottZ/ctx/internal/llm", Variant: "plain-text"},
+	{ID: "llm.translationSystemPrompt", Version: "2026-12-14", Owner: "github.com/GottZ/ctx/internal/llm", Variant: "copy-identifiers"},
 }
 
 func TestAllIsTheWholeRegister(t *testing.T) {
@@ -167,5 +180,90 @@ func TestRegisterPanicsOnAnEmptyField(t *testing.T) {
 			}()
 			prompts.Register(c.id, c.version, c.own)
 		})
+	}
+}
+
+// TestAllVariantsIsTheWholeVariantRegister: the live variant register is
+// wantVariants, in its order — and All() keeps answering with bodies only.
+func TestAllVariantsIsTheWholeVariantRegister(t *testing.T) {
+	got := prompts.AllVariants()
+	if len(got) != len(wantVariants) {
+		t.Fatalf("AllVariants() has %d entries, want %d: %+v", len(got), len(wantVariants), got)
+	}
+	for i := range got {
+		if got[i] != wantVariants[i] {
+			t.Errorf("AllVariants()[%d] = %+v, want %+v", i, got[i], wantVariants[i])
+		}
+	}
+	for _, id := range prompts.All() {
+		if id.Variant != "" {
+			t.Errorf("All() answered with a variant: %+v", id)
+		}
+	}
+}
+
+func TestLookupVariantAnswersForEveryRegisteredVariant(t *testing.T) {
+	for _, want := range wantVariants {
+		got, ok := prompts.LookupVariant(want.ID, want.Variant)
+		if !ok || got != want {
+			t.Errorf("LookupVariant(%q, %q) = %+v, %v; want %+v", want.ID, want.Variant, got, ok, want)
+		}
+		if body, ok := prompts.Lookup(want.ID); !ok || body.Variant != "" {
+			t.Errorf("Lookup(%q) = %+v, %v; want the body, not a variant", want.ID, body, ok)
+		}
+		names := []string{}
+		for _, v := range prompts.Variants(want.ID) {
+			names = append(names, v.Variant)
+		}
+		if !slices.Contains(names, want.Variant) {
+			t.Errorf("Variants(%q) = %v, misses %q", want.ID, names, want.Variant)
+		}
+	}
+	if _, ok := prompts.LookupVariant("dream.decideEvalSystemPrompt", "no-such-variant"); ok {
+		t.Error("LookupVariant answered for a variant nobody registered")
+	}
+	if _, ok := prompts.LookupVariant("llm.noSuchPrompt", "plain-text"); ok {
+		t.Error("LookupVariant answered for a body nobody registered")
+	}
+	if v := prompts.Variants("llm.classifySystemPrompt"); v != nil {
+		t.Errorf("Variants of a body without variants = %+v, want nil", v)
+	}
+}
+
+// TestRegisterVariantPanics: a duplicate (id, variant), an empty field and a
+// name outside [a-z0-9-] panic, and none of them moves the register.
+func TestRegisterVariantPanics(t *testing.T) {
+	taken := wantVariants[0]
+	before := len(prompts.AllVariants())
+	cases := []struct {
+		name                        string
+		id, variant, version, owner string
+		msg                         string
+	}{
+		{"duplicate", taken.ID, taken.Variant, "9999-99-99", "github.com/GottZ/ctx/internal/nowhere", taken.Variant},
+		{"no id", "", "x", "v1", "github.com/GottZ/ctx/internal/llm", "incomplete"},
+		{"no variant", "llm.x", "", "v1", "github.com/GottZ/ctx/internal/llm", "incomplete"},
+		{"no version", "llm.x", "x", "", "github.com/GottZ/ctx/internal/llm", "incomplete"},
+		{"no owner", "llm.x", "x", "v1", "", "incomplete"},
+		{"upper case", "llm.x", "Plain", "v1", "github.com/GottZ/ctx/internal/llm", "only a-z"},
+		{"space", "llm.x", "plain text", "v1", "github.com/GottZ/ctx/internal/llm", "only a-z"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			defer func() {
+				r := recover()
+				msg, _ := r.(string)
+				if r == nil || !strings.Contains(msg, c.msg) {
+					t.Errorf("panic %v, want one naming %q", r, c.msg)
+				}
+			}()
+			prompts.RegisterVariant(c.id, c.variant, c.version, c.owner)
+		})
+	}
+	if after := len(prompts.AllVariants()); after != before {
+		t.Errorf("the variant register grew from %d to %d across rejected registrations", before, after)
+	}
+	if got, _ := prompts.LookupVariant(taken.ID, taken.Variant); got != taken {
+		t.Errorf("the rejected registration overwrote the standing one: %+v", got)
 	}
 }

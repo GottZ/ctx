@@ -27,4 +27,11 @@ type WireAttempt struct {
 	// which the lease.ReportUsage call feeds independently. The chat walk
 	// never sets it; omitempty keeps it out of metadata.chain either way.
 	PromptTokens int `json:"prompt_tokens,omitempty"`
+	// PromptVariant is the variant of the call's prompt this attempt sent
+	// (prompts.RegisterVariant; the attempt's row picked it in its model_map
+	// entry's prompts) — "" for the body itself, which omitempty keeps out of
+	// metadata.chain, so a walk without a variant persists the keys it always
+	// had. With it a fallback reads off the chain: the first row got its
+	// variant, the next one the body.
+	PromptVariant string `json:"prompt_variant,omitempty"`
 }

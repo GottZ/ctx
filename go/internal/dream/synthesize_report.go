@@ -65,6 +65,33 @@ var (
 		"dream.dailySynthesisPromptIntl", "2026-07-31", "github.com/GottZ/ctx/internal/dream")
 )
 
+// dailySynthesisSystemPromptPlainProse is the variant "plain-prose" of the
+// German body dailySynthesisSystemPrompt (prompts.RegisterVariant; a backend
+// row picks it in its model_map entry's prompts). One clause added: continuous
+// prose WITHOUT a heading, lists or markdown — "Fließtext" alone was read as
+// no ban on structure (2026-12-13, 14 production prompts of the last 14 days:
+// headings, lists or bold in 14 of 14 answers with the body, in 0 of 14 with
+// this variant, at the same length). The answer is stored verbatim as the
+// report block and the SPA shows it in a <pre>, so what changes is the form;
+// the report's contract — prose, 200–400 words, no parser — is the body's.
+const dailySynthesisSystemPromptPlainProse = `Erzeuge einen kompakten Tagesbericht (200-400 Worte) für ein Knowledge-Store-System. Schreibe als Fließtext in Deutsch, ohne Überschrift, ohne Listen und ohne Markdown-Auszeichnung. Zähle Schwerpunkte der letzten 24h auf, nenne neue Themen, betone Patterns oder Anomalien.`
+
+// promptDailySynthesisPlainProse is the identity of the variant above.
+var promptDailySynthesisPlainProse = prompts.RegisterVariant(
+	"dream.dailySynthesisSystemPrompt", "plain-prose", "2026-12-14", "github.com/GottZ/ctx/internal/dream")
+
+// dailySynthesisVariants are the variants of the body dailySynthesisPromptFor
+// returned, for the rows that pick one: the German body has one, the English
+// body (dream.language set) none — nil.
+func dailySynthesisVariants(body prompts.Identity) *llm.PromptVariants {
+	if body != promptDailySynthesis {
+		return nil
+	}
+	return llm.RenderVariants(body.ID, map[string]string{
+		promptDailySynthesisPlainProse.Variant: dailySynthesisSystemPromptPlainProse,
+	}, func(s string) string { return s })
+}
+
 // isLegacyReportLanguage reports whether lang keeps the pre-config German
 // report surface: unset (the default) or a German tag. This ONE predicate
 // gates title, tag and system prompt together — they are one identity, and a
@@ -330,6 +357,10 @@ func generateDailyReportWindow(ctx context.Context, pool *pgxpool.Pool, r *Route
 	entry := newDreamEntry("dream-daily-synthesis", sysPrompt, userPrompt, nil, sysPromptID)
 	defer func() { llmlog.Record(pool, entry.Slimmed(r.Devmode)) }()
 
+	variants := dailySynthesisVariants(sysPromptID)
+	opts := asCaller(dailySynthesisOptions(), "dream-daily-synthesis")
+	opts.Variants = variants
+
 	start := time.Now()
 	// chatPlain, NOT chat: this stage asks for continuous prose ("Schreibe als
 	// Fließtext" / "Write as continuous prose", dailySynthesisPromptFor) and
@@ -340,10 +371,11 @@ func generateDailyReportWindow(ctx context.Context, pool *pgxpool.Pool, r *Route
 	// envelope with a made-up key. It stays plain unconditionally — the
 	// pipeline's JSON-mode setting has nothing to decide here.
 	resp, served, attempts, err := r.chatPlain(ctx, backends.RoleDigest, backends.SensInternal,
-		sysPrompt, userPrompt, asCaller(dailySynthesisOptions(), "dream-daily-synthesis"), DailySynthesisTimeout)
+		sysPrompt, userPrompt, opts, DailySynthesisTimeout)
 	entry.Duration = time.Since(start)
 	entry.Err = err
 	r.applyChainTelemetry(entry, backends.RoleDigest, backends.SensInternal, served, resp, attempts, err)
+	llm.StampSentVariant(entry, variants, attempts)
 
 	if resp != nil {
 		entry.ResponseContent = resp.Message.Content

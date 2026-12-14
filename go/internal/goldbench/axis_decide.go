@@ -44,8 +44,10 @@ func decideAt(r caseRun, i int, labels []string) *llm.Decision {
 	return &d
 }
 
-// axisLinksDecide scores at the write gates g (axisRegistryFor).
-func axisLinksDecide(g dream.WriteGates) axisDef {
+// axisLinksDecide scores at the write gates g (axisRegistryFor) and sends the
+// variant of the decide body ("" = the body itself) that production sends to a
+// row picking it.
+func axisLinksDecide(g dream.WriteGates, variant string) axisDef {
 	return axisDef{
 		name:        "links-decide",
 		prospective: true,
@@ -65,7 +67,10 @@ func axisLinksDecide(g dream.WriteGates) axisDef {
 				if err != nil {
 					return nil, fmt.Errorf("goldbench: links-decide %s: candidate %d: %w", c.ID, i, err)
 				}
-				system, user := dream.BenchBuildDecideEvalPrompt(source, bi)
+				system, user, ok := dream.BenchBuildDecideEvalPromptVariant(source, bi, variant)
+				if !ok {
+					return nil, fmt.Errorf("goldbench: links-decide %s: der Decide-Body hat keine Fassung %q", c.ID, variant)
+				}
 				reqs = append(reqs, ChatRequest{System: system, User: user, Opts: decideSampling()})
 			}
 			return reqs, nil

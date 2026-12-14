@@ -160,6 +160,15 @@ func (e *Entry) StampPrompt(id prompts.Identity) {
 	}
 	e.Metadata["prompt_id"] = id.ID
 	e.Metadata["prompt_version"] = id.Version
+	// A variant of the body (prompts.RegisterVariant) adds its name; the body
+	// itself writes the key nowhere, so a row without a variant keeps exactly
+	// the two keys it always had — and a restamp from a variant back to the
+	// body cannot leave a stale name behind.
+	if id.Variant != "" {
+		e.Metadata["prompt_variant"] = id.Variant
+	} else {
+		delete(e.Metadata, "prompt_variant")
+	}
 }
 
 // Slimmed applies the E4/8b body slim: credentials-class rows keep the full

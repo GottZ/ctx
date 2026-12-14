@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"maps"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -12,6 +14,7 @@ import (
 	"time"
 
 	"github.com/GottZ/ctx/internal/pgxdb"
+	"github.com/GottZ/ctx/internal/prompts"
 	"github.com/jackc/pgx/v5"
 )
 
@@ -178,6 +181,7 @@ func (p *Pool) Reload(ctx context.Context) error {
 		if err != nil {
 			return fmt.Errorf("backends: scan: %w", err)
 		}
+		warnUnresolvedPrompts(slog.Default(), &b)
 		if b.APIKeyRef != "" {
 			if p.secrets == nil {
 				slog.Warn("backends: no secret resolver configured — backend stays keyless",
@@ -427,11 +431,12 @@ func ParseModelMap(raw []byte) (map[string]ModelSpec, error) {
 
 // specStrict is the part of a model_map entry a stored row's read
 // (ReadModelMap) keeps strict: model and params, as they always were. The
-// fields added after them — thinking — are dropped when their JSON has the
-// wrong type, instead of failing the row: a release without them ignored
-// them, so a value written with psql past the validation took nothing down
-// then and must not now. A new optional entry field is read in
-// readSpecTolerant the way thinking is.
+// fields added after them — thinking, prompts — are dropped when their JSON
+// has the wrong type, instead of failing the row: a release without them
+// ignored them, so a value written with psql past the validation took nothing
+// down then and must not now. A dropped prompts sends the row's calls the
+// body, the wording every row can answer. A new optional entry field is read
+// in readSpecTolerant the way these are.
 type specStrict struct {
 	Model  string         `json:"model"`
 	Params map[string]any `json:"params,omitempty"`
@@ -479,25 +484,34 @@ func parseModelMap(raw []byte, dropped func(role, field string, err error)) (map
 	return out, nil
 }
 
-// readSpecTolerant reads the entry v into a ModelSpec with a thinking of the
-// wrong JSON type dropped (reported to dropped) instead of failing it. model
-// and params are decoded from v's own bytes into specStrict — the same key
-// matching as the full decode, a repeated key in another letter case read as
-// on a release without thinking — and thinking on its own; a model or params
-// of the wrong type fails the entry.
+// readSpecTolerant reads the entry v into a ModelSpec with a thinking or a
+// prompts of the wrong JSON type dropped (reported to dropped) instead of
+// failing it. model and params are decoded from v's own bytes into
+// specStrict — the same key matching as the full decode, a repeated key in
+// another letter case read as on a release without the optional fields — and
+// each optional field on its own; a model or params of the wrong type fails
+// the entry.
 func readSpecTolerant(v json.RawMessage, dropped func(field string, err error)) (ModelSpec, error) {
 	var strict specStrict
 	if err := json.Unmarshal(v, &strict); err != nil {
 		return ModelSpec{}, err
 	}
 	spec := ModelSpec{Model: strict.Model, Params: strict.Params}
-	var optional struct {
+	var thinking struct {
 		Thinking *ThinkingSpec `json:"thinking"`
 	}
-	if err := json.Unmarshal(v, &optional); err != nil {
+	if err := json.Unmarshal(v, &thinking); err != nil {
 		dropped("thinking", err)
 	} else {
-		spec.Thinking = optional.Thinking
+		spec.Thinking = thinking.Thinking
+	}
+	var picks struct {
+		Prompts map[string]string `json:"prompts"`
+	}
+	if err := json.Unmarshal(v, &picks); err != nil {
+		dropped("prompts", err)
+	} else {
+		spec.Prompts = picks.Prompts
 	}
 	return spec, nil
 }
@@ -893,4 +907,27 @@ func (p *Pool) Status() []BackendStatus {
 		out = append(out, s)
 	}
 	return out
+}
+
+// warnUnresolvedPrompts logs, once per read of the row (Reload), each
+// prompts pick of b's model_map that this binary's register cannot resolve:
+// a body id it does not know, or a variant the body does not have — a row
+// written with psql past validatePrompts, or a variant a later release
+// removed. Such a pick is sent the body at call time without a word (llm's
+// pick, SelectedVariants leaves it out), so the read is where it is said.
+func warnUnresolvedPrompts(log *slog.Logger, b *Backend) {
+	for _, role := range slices.Sorted(maps.Keys(b.ModelMap)) {
+		picks := b.ModelMap[role].Prompts
+		for _, id := range slices.Sorted(maps.Keys(picks)) {
+			if _, ok := prompts.LookupVariant(id, picks[id]); ok {
+				continue
+			}
+			reason := "the body has no variant of this name"
+			if _, ok := prompts.Lookup(id); !ok {
+				reason = "no prompt body has this id"
+			}
+			log.Warn("backends: model_map prompts pick unresolved on read — the row's calls of this body are sent the body; fix the row through backend-update",
+				"backend", b.Name, "role", role, "prompt", id, "variant", picks[id], "reason", reason)
+		}
+	}
 }

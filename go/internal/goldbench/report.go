@@ -53,6 +53,19 @@ func Markdown(report *Report) string {
 		}
 		fmt.Fprintf(&b, "- **Schreib-Gates** — Decide-Achsen werten bei %s (nicht bei den Registry-Defaults; nur mit Läufen bei gleichen Gates vergleichbar)\n", strings.Join(parts, ", "))
 	}
+	if len(report.Env.PromptVariants) > 0 {
+		ids := make([]string, 0, len(report.Env.PromptVariants))
+		for id := range report.Env.PromptVariants {
+			ids = append(ids, id)
+		}
+		sort.Strings(ids)
+		parts := make([]string, 0, len(ids))
+		for _, id := range ids {
+			v := report.Env.PromptVariants[id]
+			parts = append(parts, fmt.Sprintf("`%s` %s (%s)", id, v.Variant, v.Version))
+		}
+		fmt.Fprintf(&b, "- **Prompt-Fassungen** — %s (nicht die Bodies; nur mit Läufen bei gleichen Fassungen vergleichbar)\n", strings.Join(parts, ", "))
+	}
 	b.WriteString("\n| Achse | n | parse_rate | Primär-Metrik | Score | CI95 | Qualität |\n")
 	b.WriteString("|---|---:|---:|---|---:|---:|---|\n")
 

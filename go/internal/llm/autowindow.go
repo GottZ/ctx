@@ -131,8 +131,11 @@ func planAutoWindows(ctx context.Context, chain []backends.Backend, role string,
 //
 // promptRunes is the size of the ACTUAL prompt, not the budget it was fitted
 // against: the budget charges the parts, the builder renders markup around
-// them, and it is the rendered document the provider must hold.
-func (p autoPlan) constrain(chain []backends.Backend, promptRunes int) []backends.Backend {
+// them, and it is the rendered document the provider must hold. It is
+// measured per member — the prompt THAT member would get: a row that picks a
+// prompt variant gets another text than the body (PromptVariants), and is
+// held to what it is sent.
+func (p autoPlan) constrain(chain []backends.Backend, promptRunes func(*backends.Backend) int) []backends.Backend {
 	if len(p.auto) != len(chain) {
 		// The plan is index-aligned with the chain it was built from. A caller
 		// that re-resolved the chain in between has invalidated it — and the
@@ -142,7 +145,6 @@ func (p autoPlan) constrain(chain []backends.Backend, promptRunes int) []backend
 			"plan", len(p.auto), "chain", len(chain))
 		return nil
 	}
-	inputTokens := promptguard.TokenEstimate(promptRunes)
 	out := make([]backends.Backend, 0, len(chain))
 	for i := range chain {
 		m := p.auto[i]
@@ -150,6 +152,7 @@ func (p autoPlan) constrain(chain []backends.Backend, promptRunes int) []backend
 			out = append(out, chain[i])
 			continue
 		}
+		inputTokens := promptguard.TokenEstimate(promptRunes(&chain[i]))
 		eligible := eligibleProviders(m.endpoints, inputTokens, m.maxOut)
 		merged, ok := mergeProviderConstraint(chain[i].ExtraBody, eligible, m)
 		if !ok {

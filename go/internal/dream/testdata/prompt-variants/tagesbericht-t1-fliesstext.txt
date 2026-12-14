@@ -1,0 +1,1 @@
+Erzeuge einen kompakten Tagesbericht (200-400 Worte) für ein Knowledge-Store-System. Schreibe als Fließtext in Deutsch, ohne Überschrift, ohne Listen und ohne Markdown-Auszeichnung. Zähle Schwerpunkte der letzten 24h auf, nenne neue Themen, betone Patterns oder Anomalien.
