@@ -12,7 +12,10 @@
 package backends_test
 
 import (
+	"bytes"
 	"context"
+	"log/slog"
+	"strings"
 	"testing"
 
 	"github.com/GottZ/ctx/internal/backends"
@@ -49,5 +52,55 @@ func TestReloadDropsATypeWrongPrompts(t *testing.T) {
 	}
 	if d := bad.ModelFor("chat"); d.Model != "m" || d.Params["think"] != false || d.Prompts != nil {
 		t.Errorf("bad-prompts reads %+v, want model and params without prompts", d)
+	}
+}
+
+// TestReloadWarnsAboutAnUnresolvedPick: the pool says it at the read of the
+// row — once per Reload, not once per call that is then sent the body.
+func TestReloadWarnsAboutAnUnresolvedPick(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test")
+	}
+	pool := testdb.SetupTestDB(t)
+	ctx := context.Background()
+	if _, err := pool.Exec(ctx,
+		`INSERT INTO context_backends (name, base_url, scope, roles, model_map) VALUES ($1, $2, $3, '{chat}', $4::jsonb)`,
+		"orphan-pick", "http://orphan-pick.example.com", backends.GlobalScope,
+		`{"default":{"model":"m","prompts":{"backends.noSuchPrompt":"short"}}}`); err != nil {
+		t.Fatalf("insert: %v", err)
+	}
+	var buf bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&buf, nil)))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+	count := func() int {
+		n := 0
+		for _, l := range strings.Split(buf.String(), "\n") {
+			if strings.Contains(l, `"backend":"orphan-pick"`) && strings.Contains(l, `"prompt":"backends.noSuchPrompt"`) {
+				n++
+			}
+		}
+		return n
+	}
+	p := backends.NewPool(pool, nil)
+	if err := p.Reload(ctx); err != nil {
+		t.Fatalf("reload: %v", err)
+	}
+	if n := count(); n != 1 {
+		t.Fatalf("%d warnings after one Reload, want 1:\n%s", n, buf.String())
+	}
+	for range 3 {
+		for _, b := range p.Snapshot() {
+			_ = b.ModelFor("chat").Prompts
+		}
+	}
+	if n := count(); n != 1 {
+		t.Errorf("%d warnings after reading the snapshot, want still 1", n)
+	}
+	if err := p.Reload(ctx); err != nil {
+		t.Fatalf("reload: %v", err)
+	}
+	if n := count(); n != 2 {
+		t.Errorf("%d warnings after a second Reload, want 2", n)
 	}
 }

@@ -819,10 +819,12 @@ func dumpOutputs(path string, axes []string, axisRuns map[string][]caseRun, gen 
 	return f.Close()
 }
 
-// ErrDumpStamp: der gen-Stempel der bestehenden Append-Datei passt nicht zum
-// Live-Stempel — ein resumed Dump darf nie zwei Engine-/Quant-/Template-
-// Verteilungen stumm mischen (design/02 §4.3 Stamp-Resume-Gate).
-var ErrDumpStamp = errors.New("goldbench: dump-append: gen-Stempel der Datei weicht vom Live-Stempel ab — Abbruch statt Append")
+// ErrDumpStamp: ein Stempel der bestehenden Append-Datei passt nicht zum Lauf
+// — der gen-Stempel (Live-Stempel) oder die Prompt-Fassungen samt ihren
+// Versionen. Ein resumed Dump darf nie zwei Engine-/Quant-/Template-
+// Verteilungen oder zwei Prompt-Fassungen stumm mischen (design/02 §4.3
+// Stamp-Resume-Gate); die umhüllende Meldung nennt, welcher Stempel abweicht.
+var ErrDumpStamp = errors.New("goldbench: dump-append: Stempel der Datei weicht vom Lauf ab (gen-Stempel oder Prompt-Fassung/-Version) — Abbruch statt Append")
 
 // ErrDumpWrite: der Append-Sink konnte einen fertigen Fall nicht persistieren
 // (ENOSPC/EIO) — der Lauf bricht ab, der Fall wird beim Resume nachgeholt.
@@ -962,10 +964,10 @@ func loadDumpDone(path string, gen *GenStamp, pv map[string]string) (*dumpDone, 
 			return nil, fmt.Errorf("goldbench: dump-append: Zeile %d ohne axis/id", n)
 		}
 		if !sameGenStamp(rec.Gen, gen) {
-			return nil, fmt.Errorf("%w (Zeile %d: Datei %s, Lauf %s)", ErrDumpStamp, n, genString(rec.Gen), genString(gen))
+			return nil, fmt.Errorf("%w (Zeile %d: gen-Stempel der Datei %s, des Laufs %s)", ErrDumpStamp, n, genString(rec.Gen), genString(gen))
 		}
 		if !maps.Equal(rec.Prompts, stamp) {
-			return nil, fmt.Errorf("%w (Zeile %d: Prompt-Fassungen der Datei %v, des Laufs %v)", ErrDumpStamp, n, rec.Prompts, stamp)
+			return nil, fmt.Errorf("%w (Zeile %d: Prompt-Fassungen/-Versionen der Datei %v, des Laufs %v)", ErrDumpStamp, n, rec.Prompts, stamp)
 		}
 		if recComplete(rec) {
 			if d.recs[rec.Axis] == nil {

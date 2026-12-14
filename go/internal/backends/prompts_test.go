@@ -1,6 +1,9 @@
 package backends
 
 import (
+	"bytes"
+	"encoding/json"
+	"log/slog"
 	"slices"
 	"strings"
 	"testing"
@@ -164,5 +167,48 @@ func TestValidatePromptsWarnsWhereARoleEntryShadowsDefault(t *testing.T) {
 	b.ModelMap["digest"] = ModelSpec{Model: "m"}
 	if w := warns(b); len(w) != 0 {
 		t.Errorf("a default without prompts warns: %v", w)
+	}
+}
+
+// TestWarnUnresolvedPrompts: a pick the register cannot resolve — a body id
+// it does not know, or a variant the body does not have (a row written with
+// psql, or a variant a later release removed) — is sent the body without a
+// word at call time (llm's pick, SelectedVariants), so the pool's read of the
+// row says it once: one WARN per pick, naming the row, the role, the body and
+// the variant. A pick the register resolves says nothing.
+func TestWarnUnresolvedPrompts(t *testing.T) {
+	var buf bytes.Buffer
+	log := slog.New(slog.NewJSONHandler(&buf, nil))
+	b := promptsRow(map[string]string{"backends.variantTestPrompt": "short", "backends.noSuchPrompt": "short"})
+	b.ModelMap["chat"] = ModelSpec{Model: "m", Prompts: map[string]string{
+		"backends.variantTestPrompt": "removed",
+		"backends.plainTestPrompt":   "short",
+	}}
+	warnUnresolvedPrompts(log, b)
+	type line struct{ Level, Backend, Role, Prompt, Variant string }
+	var got []line
+	for _, l := range strings.Split(strings.TrimSpace(buf.String()), "\n") {
+		if l == "" {
+			continue
+		}
+		var x line
+		if err := json.Unmarshal([]byte(l), &x); err != nil {
+			t.Fatalf("log line %q: %v", l, err)
+		}
+		got = append(got, x)
+	}
+	want := []line{
+		{"WARN", b.Name, "chat", "backends.plainTestPrompt", "short"},
+		{"WARN", b.Name, "chat", "backends.variantTestPrompt", "removed"},
+		{"WARN", b.Name, "default", "backends.noSuchPrompt", "short"},
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("warnings %+v, want %+v", got, want)
+	}
+	buf.Reset()
+	warnUnresolvedPrompts(log, promptsRow(map[string]string{"backends.variantTestPrompt": "short"}))
+	warnUnresolvedPrompts(log, promptsRow(nil))
+	if buf.Len() != 0 {
+		t.Errorf("a resolvable pick or none warns: %s", buf.String())
 	}
 }
