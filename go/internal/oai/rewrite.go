@@ -201,6 +201,9 @@ func appendChatChoices(dst, choices []byte, view reasoningView) []byte {
 		if findMember(cm, "logprobs") < 0 {
 			cm = insertMember(cm, "logprobs", nullValue)
 		}
+		if at := findMember(cm, "message"); view.strips() && at >= 0 && messageTrace(cm[at].val) {
+			withholdLogprobs(cm)
+		}
 		dst = append(growBy(dst, 2), '{')
 		for j, m := range cm {
 			if view != reasoningVerbatim && keyIs(m.key, "message") {
@@ -430,6 +433,9 @@ func appendChunkChoices(dst, choices []byte, view reasoningView, sc *streamChunk
 		}
 		sc.runes += deltaRunes(dm)
 		dropNullDeltaKeys(dm)
+		if view.strips() && traceIn(dm) {
+			withholdLogprobs(cm)
+		}
 		if view.strips() && stripDelta(dm) && emptyChoice(cm, dm) {
 			roles.dropped(index, dm)
 			continue
@@ -506,6 +512,49 @@ func stripDelta(dm []member) bool {
 		}
 	}
 	return changed
+}
+
+// traceIn reports a trace among the members ms of a message or delta: a
+// reasoning key whose value is no null, no empty string and no empty array —
+// what a strip withholds (an engine that does not think still sends
+// reasoning_content: null; that is no trace).
+func traceIn(ms []member) bool {
+	for _, k := range reasoningMessageKeys {
+		at := findMember(ms, k)
+		if at < 0 || ms[at].gone || isNull(ms[at].val) {
+			continue
+		}
+		if c, ok := stringContent(ms[at].val); ok && len(c) == 0 {
+			continue
+		}
+		if it, ok := newArrayIter(ms[at].val); ok {
+			if _, more := it.next(); !more {
+				continue
+			}
+		}
+		return true
+	}
+	return false
+}
+
+// messageTrace is traceIn for a choice's message (no object: none).
+func messageTrace(msg []byte) bool {
+	if !hasKind(msg, kindObject) {
+		return false
+	}
+	var buf [levelMembersMax]member
+	return traceIn(collectMembers(buf[:0], msg))
+}
+
+// withholdLogprobs sets a choice's logprobs to null: the choice carried a
+// trace the view withholds, and its logprobs carry the trace's tokens (an
+// engine lists every generated token there, the trace's first). They are
+// not separable from the answer's by anything the answer states, so the
+// choice — a stream chunk, a completion's choice — goes without them.
+func withholdLogprobs(cm []member) {
+	if at := findMember(cm, "logprobs"); at >= 0 && !isNull(cm[at].val) {
+		cm[at].val = nullValue
+	}
 }
 
 // emptyChoice reports whether a stripped choice carries nothing a client

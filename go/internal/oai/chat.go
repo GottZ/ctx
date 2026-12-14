@@ -776,30 +776,77 @@ func (c *chatCall) visionChain(chain []backends.Backend) []backends.Backend {
 }
 
 // thinkingChain narrows the gated chain of a request to think to the rows
-// whose thinking levels serve a request to think (backends.ThinkingSpec,
+// whose thinking levels serve its stage (backends.ThinkingSpec.Select,
 // model_map of the alias's role), in chain order: a row that cannot think
-// would answer without thinking, and a failover must not land there either.
-// No such row: the door's refusal (400 unsupported_value at the param that
-// asked to think) — written here, nil returned; nothing was booked yet. A
-// request without one, or for off, keeps the chain as built.
+// would answer without thinking, one whose levels lack the stage and every
+// stage below it would have to think more than was asked — a failover must
+// land on neither. No such row in the gated chain: written here, nil
+// returned, nothing booked yet — 400 unsupported_value at the param when no
+// row of the alias serves the stage at all (aliasServes: a request this alias
+// never serves), else 503 no_eligible_backend like any request whose rows are
+// out of reach right now (a disable profile, trust against Ctx-Sensitivity,
+// cooldown, the tenant gate), which a client may retry. A request without
+// one, or for off, keeps the chain as built.
 func (c *chatCall) thinkingChain(chain []backends.Backend) []backends.Backend {
 	t := &c.req.thinking
 	if !t.thinks() {
 		return chain
 	}
+	stage := t.stage()
+	serves := func(b *backends.Backend) bool {
+		_, ok := b.ModelFor(c.alias.Role).Thinking.Select(stage)
+		return ok
+	}
 	out := make([]backends.Backend, 0, len(chain))
 	for i := range chain {
-		if chain[i].ModelFor(c.alias.Role).Thinking.CanThink() {
+		if serves(&chain[i]) {
 			out = append(out, chain[i])
 		}
 	}
-	if len(out) == 0 {
-		slog.Info("gateway: request to think without a thinking row in its chain", "alias", c.alias.Name,
-			"rows", len(chain), "request_id", c.w.Header().Get("X-Request-ID"))
-		c.refuseParam(unsupportedValue(t.from, "this model does not support reasoning"))
+	if len(out) > 0 {
+		return out
+	}
+	if c.aliasServes(serves) {
+		slog.Info("gateway: request to think whose thinking rows are out of reach", "alias", c.alias.Name,
+			"stage", stage, "rows", len(chain), "request_id", c.w.Header().Get("X-Request-ID"))
+		c.rec.NoteRejection(keyquota.RejectCapacity, keyquota.DetailEgressDenied)
+		c.refuse(CodeNoEligibleBackend, noEligibleMessage, false)
 		return nil
 	}
-	return out
+	slog.Info("gateway: request to think without a row that serves its stage", "alias", c.alias.Name,
+		"stage", stage, "rows", len(chain), "request_id", c.w.Header().Get("X-Request-ID"))
+	param, msg := t.from, "this model does not support reasoning"
+	if t.effort != "" && c.aliasServes(func(b *backends.Backend) bool { return b.ModelFor(c.alias.Role).Thinking.CanThink() }) {
+		param, msg = t.effortFrom, fmt.Sprintf("this model does not support reasoning effort %q", t.effort)
+	}
+	c.refuseParam(unsupportedValue(param, msg))
+	return nil
+}
+
+// aliasServes reports whether a row of the alias satisfies ok, whatever the
+// request may reach of it right now: a row of the alias's role, switched on
+// (enabled), visible to the consumer's tenant, on a wire the gateway serves
+// for the alias's kind and — for a tenant alias — not an operator row of a
+// role the server admin did not export (BuildChain's lasting rules). Its
+// sensitivity, a disable profile, cooldown and quota are left out: they
+// change between requests.
+func (c *chatCall) aliasServes(ok func(*backends.Backend) bool) bool {
+	role := c.alias.Role
+	exportRule := tenantAlias(c.alias) && !slices.Contains(c.s.ExportableRoles, role)
+	snap := c.d.Pool.Snapshot()
+	for i := range snap {
+		b := &snap[i]
+		switch {
+		case !b.Enabled, !b.HasRole(role), !backends.VisibleTo(b.Scope, c.ca.TenantScope),
+			!gatewayWire(c.alias.Kind, b.Protocol),
+			exportRule && (b.Scope == "" || b.Scope == backends.GlobalScope):
+			continue
+		}
+		if ok(b) {
+			return true
+		}
+	}
+	return false
 }
 
 // untilNextHour is the Retry-After of a tenant quota refusal whose relief is

@@ -73,6 +73,9 @@ func baseNormalizeChoices(choices json.RawMessage, view reasoningView) (json.Raw
 		}
 		switch {
 		case view.strips():
+			if baseMessageTrace(c) {
+				baseWithholdLogprobs(c)
+			}
 			baseStripReasoning(c)
 		case view == reasoningNormal:
 			baseNormalMessage(c)
@@ -163,6 +166,52 @@ func baseFilterUsageView(u json.RawMessage, counts bool) json.RawMessage {
 		}
 	}
 	return mustJSON(usage)
+}
+
+// baseTrace reports a trace in a message or delta: a reasoning key whose
+// decoded value is no null, no empty string and no empty array.
+func baseTrace(m map[string]json.RawMessage) bool {
+	for _, k := range reasoningMessageKeys {
+		raw, ok := m[k]
+		if !ok {
+			continue
+		}
+		var v any
+		if json.Unmarshal(raw, &v) != nil {
+			return true
+		}
+		switch x := v.(type) {
+		case nil:
+		case string:
+			if x != "" {
+				return true
+			}
+		case []any:
+			if len(x) > 0 {
+				return true
+			}
+		default:
+			return true
+		}
+	}
+	return false
+}
+
+// baseMessageTrace is baseTrace for a choice's message.
+func baseMessageTrace(c map[string]json.RawMessage) bool {
+	var msg map[string]json.RawMessage
+	if raw, ok := c["message"]; !ok || json.Unmarshal(raw, &msg) != nil || msg == nil {
+		return false
+	}
+	return baseTrace(msg)
+}
+
+// baseWithholdLogprobs nulls a choice's logprobs (they carry the withheld
+// trace's tokens).
+func baseWithholdLogprobs(c map[string]json.RawMessage) {
+	if v, ok := c["logprobs"]; ok && !isNull(v) {
+		c["logprobs"] = json.RawMessage("null")
+	}
 }
 
 // stripReasoning removes the reasoning traces from a choice's message.
@@ -296,6 +345,9 @@ func baseNormalizeChunkChoices(choices json.RawMessage, view reasoningView, sc *
 		}
 		sc.runes += baseDeltaRunes(delta)
 		baseDropNullDeltaKeys(delta)
+		if view.strips() && baseTrace(delta) {
+			baseWithholdLogprobs(c)
+		}
 		if view.strips() && baseStripDelta(delta) && baseEmptyChoice(c, delta) {
 			baseDropped(roles, c["index"], delta)
 			continue
