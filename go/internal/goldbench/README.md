@@ -118,8 +118,10 @@ zusätzlich am Ort der Abweichung als Code-Kommentar dokumentiert
    title-User-Prompt spiegelt `<block>`-Wrap + guardText/guardLine
    (`internal/dream/promptguard_wire.go:21,35`) strukturgleich nach.
 9. **Nonces bleiben zufällig**: promptguard-Nonces werden wie in Produktion
-   pro Prompt-Bau frisch erzeugt — Prompts mit Nonce sind über Läufe hinweg
-   nicht byte-identisch, exakt wie im Live-System.
+   pro Prompt-Bau frisch erzeugt — bei `links-decide` wie in Produktion eine je
+   Decide-Serie, hier je Fall (alle Kandidaten eines Quellblocks teilen sie) —
+   Prompts mit Nonce sind über Läufe hinweg nicht byte-identisch, exakt wie im
+   Live-System.
 
 ## Verifikation
 

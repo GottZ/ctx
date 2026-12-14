@@ -65,10 +65,10 @@ var (
 // self-reported scale; only the write side moved for decided verdicts.
 
 // buildDecideRecurrencePrompt is buildRecurrencePrompt under the letter
-// contract: identical header lines, wraps, caps and nonce discipline.
-func buildDecideRecurrencePrompt(source BlockInfo, c recurrenceCandidate) (system, user string) {
-	nonce := promptguard.NewNonce()
-
+// contract: identical header lines, wraps and caps; nonce is the decide
+// series' of the source block's recurrence run (confirmRecurrences — the
+// reasoning at evaluateRelationshipsDecide).
+func buildDecideRecurrencePrompt(source BlockInfo, c recurrenceCandidate, nonce string) (system, user string) {
 	var b strings.Builder
 	fmt.Fprintf(&b, "block_a: id=%s title=\"%s\" updated=\"%s\"\n",
 		source.ID, promptguard.GuardLine(source.Title), source.UpdatedAt.Format("2006-01-02"))
@@ -107,8 +107,8 @@ func decisionToRecurrenceVerdict(d llm.Decision) recurrenceVerdict {
 // read from the top-logprobs. A fallback signal (no logprobs, no label mass)
 // returns errDecideFallback so the loop can re-ask the generating prompt for
 // the same pair.
-func confirmRecurrenceDecide(ctx context.Context, pool *pgxpool.Pool, r *Router, source BlockInfo, c recurrenceCandidate) (recurrenceVerdict, error) {
-	system, user := buildDecideRecurrencePrompt(source, c)
+func confirmRecurrenceDecide(ctx context.Context, pool *pgxpool.Pool, r *Router, source BlockInfo, c recurrenceCandidate, nonce string) (recurrenceVerdict, error) {
+	system, user := buildDecideRecurrencePrompt(source, c, nonce)
 	required := backends.MaxSensitivity(source.Sensitivity, c.TargetSens)
 
 	entry := newDreamEntry("dream-recurrence", system, user, []string{source.ID, c.TargetID}, promptDecideRecurrence)

@@ -101,7 +101,15 @@ func DetectRecurrence(ctx context.Context, pool *pgxpool.Pool, r *Router, opts l
 	if len(candidates) == 0 {
 		return nil, nil
 	}
+	return confirmRecurrences(ctx, pool, r, opts, source, candidates), nil
+}
 
+// confirmRecurrences is Phase 2 of DetectRecurrence: each candidate's verdict,
+// gated. The decide confirms of the run share one nonce (a decide series —
+// the reasoning at evaluateRelationshipsDecide); a pair that takes the
+// generating prompt, by mode or as fallback, builds its own with a fresh one.
+func confirmRecurrences(ctx context.Context, pool *pgxpool.Pool, r *Router, opts llm.Options, source BlockInfo, candidates []recurrenceCandidate) []Link {
+	nonce := promptguard.NewNonce()
 	gates := r.writeGates()
 	links := make([]Link, 0, len(candidates))
 	for _, c := range candidates {
@@ -112,7 +120,7 @@ func DetectRecurrence(ctx context.Context, pool *pgxpool.Pool, r *Router, opts l
 			// Decide mode (dream.decide_mode all): the prefill-only confirm
 			// first; a backend without logprobs falls back to the generating
 			// prompt for this pair (decide_recurrence.go).
-			verdict, vErr = confirmRecurrenceDecide(ctx, pool, r, source, c)
+			verdict, vErr = confirmRecurrenceDecide(ctx, pool, r, source, c, nonce)
 			decided = vErr == nil
 			if errors.Is(vErr, errDecideFallback) {
 				slog.Info("dream: recurrence decide unavailable on the serving backend — generating prompt for this pair",
@@ -157,7 +165,7 @@ func DetectRecurrence(ctx context.Context, pool *pgxpool.Pool, r *Router, opts l
 			Confidence:   verdict.Confidence,
 		})
 	}
-	return links, nil
+	return links
 }
 
 // pickRecurrenceCandidates is Phase 1 — same dimension+value AND title-sim > threshold.

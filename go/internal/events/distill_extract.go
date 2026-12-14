@@ -559,7 +559,7 @@ var distillVariants = map[string]string{
 // truncation cut through the markers themselves, which is the one shortening a
 // guard may never suffer.
 //
-// The nonce is fresh PER PROMPT (promptguard.go:116; the topiclabel.go:475
+// The nonce is fresh PER PROMPT (promptguard.NewNonce; the topiclabel.go:475
 // pattern): a nonce reused across prompts is one a foreign text can learn from
 // an earlier answer, and Rule() would then assert something untrue.
 //

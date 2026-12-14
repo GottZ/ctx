@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/GottZ/ctx/internal/llm"
+	"github.com/GottZ/ctx/internal/promptguard"
 )
 
 func recCand(id string) recurrenceCandidate {
@@ -20,7 +21,7 @@ func TestDecideRecurrence_VerdictAndConfidence(t *testing.T) {
 		Message: llm.Message{Role: "assistant", Content: "A"}, EvalCount: 1, PromptTokens: 250, FinishReason: "length",
 		TopLogprobs: logprobsFor(map[string]float64{"A": 0.85, "C": 0.10, "B": 0.05}),
 	})
-	v, err := confirmRecurrenceDecide(context.Background(), nil, decideRouter(DecideModeAll), srcBlock(uuidA), recCand(uuidB))
+	v, err := confirmRecurrenceDecide(context.Background(), nil, decideRouter(DecideModeAll), srcBlock(uuidA), recCand(uuidB), promptguard.NewNonce())
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -42,7 +43,7 @@ func TestDecideRecurrence_NoneVerdict(t *testing.T) {
 		Message: llm.Message{Role: "assistant", Content: "C"}, EvalCount: 1,
 		TopLogprobs: logprobsFor(map[string]float64{"C": 0.7, "A": 0.3}),
 	})
-	v, err := confirmRecurrenceDecide(context.Background(), nil, decideRouter(DecideModeAll), srcBlock(uuidA), recCand(uuidB))
+	v, err := confirmRecurrenceDecide(context.Background(), nil, decideRouter(DecideModeAll), srcBlock(uuidA), recCand(uuidB), promptguard.NewNonce())
 	if err != nil || v.Verdict != "none" || math.Abs(v.Confidence-0.3) > 1e-9 {
 		t.Fatalf("%+v %v", v, err)
 	}
@@ -52,7 +53,7 @@ func TestDecideRecurrence_NoLogprobs_IsFallbackSignal(t *testing.T) {
 	resetDecideIncapable()
 	t.Cleanup(resetDecideIncapable)
 	decideSeam(t, &llm.ChatResponse{Message: llm.Message{Role: "assistant", Content: "A"}, EvalCount: 1})
-	_, err := confirmRecurrenceDecide(context.Background(), nil, decideRouter(DecideModeAll), srcBlock(uuidA), recCand(uuidB))
+	_, err := confirmRecurrenceDecide(context.Background(), nil, decideRouter(DecideModeAll), srcBlock(uuidA), recCand(uuidB), promptguard.NewNonce())
 	if !errors.Is(err, errDecideFallback) || !errors.Is(err, llm.ErrNoLogprobs) {
 		t.Fatalf("want errDecideFallback wrapping ErrNoLogprobs, got %v", err)
 	}
@@ -62,7 +63,7 @@ func TestDecideRecurrence_WireError_NotFallback(t *testing.T) {
 	mockChatJSON(t, func(context.Context, string, string, string, *bool, string, string, llm.Options, time.Duration) (*llm.ChatResponse, error) {
 		return nil, errors.New("boom")
 	})
-	_, err := confirmRecurrenceDecide(context.Background(), nil, decideRouter(DecideModeAll), srcBlock(uuidA), recCand(uuidB))
+	_, err := confirmRecurrenceDecide(context.Background(), nil, decideRouter(DecideModeAll), srcBlock(uuidA), recCand(uuidB), promptguard.NewNonce())
 	if err == nil || errors.Is(err, errDecideFallback) {
 		t.Fatalf("wire error must propagate as-is, got %v", err)
 	}
