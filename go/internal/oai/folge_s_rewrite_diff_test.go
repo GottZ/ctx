@@ -14,11 +14,17 @@ import (
 
 func folgeSChunkSame(t *testing.T, chunks [][]byte, alias, lane string, reasoningOff, includeUsage bool) {
 	t.Helper()
+	folgeSChunkSameView(t, chunks, alias, lane, viewOf(reasoningOff), includeUsage)
+}
+
+// folgeSChunkSameView is folgeSChunkSame in any reasoning view (thinking.go).
+func folgeSChunkSameView(t *testing.T, chunks [][]byte, alias, lane string, view reasoningView, includeUsage bool) {
+	t.Helper()
 	gr, wr := &roleCarry{}, &roleCarry{}
 	var dst []byte
 	for i, c := range chunks {
-		got, gerr := rewriteChunkInto(dst, c, "chatcmpl-<x>&", 1700000000, alias, lane, reasoningOff, includeUsage, gr)
-		want, werr := baseRewriteChunk(c, "chatcmpl-<x>&", 1700000000, alias, lane, reasoningOff, includeUsage, wr)
+		got, gerr := rewriteChunkInto(dst, c, "chatcmpl-<x>&", 1700000000, alias, lane, view, includeUsage, gr)
+		want, werr := baseRewriteChunkView(c, "chatcmpl-<x>&", 1700000000, alias, lane, view, includeUsage, wr)
 		if got.out != nil {
 			dst = got.out
 		}
@@ -36,17 +42,23 @@ func folgeSChunkSame(t *testing.T, chunks [][]byte, alias, lane string, reasonin
 			w = "err=" + we
 		}
 		if g != w {
-			t.Fatalf("chunk %d %q (off=%v usage=%v):\n got %s\nbase %s", i, c, reasoningOff, includeUsage, g, w)
+			t.Fatalf("chunk %d %q (view=%d usage=%v):\n got %s\nbase %s", i, c, view, includeUsage, g, w)
 		}
 	}
 }
 
 func folgeSChatSame(t *testing.T, upstream []byte, lane string, reasoningOff bool) {
 	t.Helper()
-	got, gerr := rewriteChat(upstream, "chatcmpl-<x>&", 1700000000, "alias- ", lane, reasoningOff)
-	want, werr := baseRewriteChat(upstream, "chatcmpl-<x>&", 1700000000, "alias- ", lane, reasoningOff)
+	folgeSChatSameView(t, upstream, lane, viewOf(reasoningOff))
+}
+
+// folgeSChatSameView is folgeSChatSame in any reasoning view (thinking.go).
+func folgeSChatSameView(t *testing.T, upstream []byte, lane string, view reasoningView) {
+	t.Helper()
+	got, gerr := rewriteChat(upstream, "chatcmpl-<x>&", 1700000000, "alias- ", lane, view)
+	want, werr := baseRewriteChatView(upstream, "chatcmpl-<x>&", 1700000000, "alias- ", lane, view)
 	if !bytes.Equal(got, want) || fmt.Sprint(gerr) != fmt.Sprint(werr) {
-		t.Fatalf("%q (off=%v):\n got %q err=%v\nbase %q err=%v", upstream, reasoningOff, got, gerr, want, werr)
+		t.Fatalf("%q (view=%d):\n got %q err=%v\nbase %q err=%v", upstream, view, got, gerr, want, werr)
 	}
 	if gerr == nil && cap(got) == len(got) {
 		t.Fatalf("%q: the body has no room for the route's newline (cap %d = len)", upstream, cap(got))

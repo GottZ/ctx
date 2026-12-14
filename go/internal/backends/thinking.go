@@ -104,6 +104,15 @@ func (s *ThinkingSpec) Select(stage string) (key string, ok bool) {
 	return "", false
 }
 
+// Level is the overlay of the levels key (Select's): nil for "" (no
+// overlay), for a key the levels lack, and on a nil spec.
+func (s *ThinkingSpec) Level(key string) map[string]any {
+	if s == nil || key == "" {
+		return nil
+	}
+	return s.Levels[key]
+}
+
 // CanThink reports whether the spec serves a request to think at all: a level
 // other than off (Select serves on by any of them).
 func (s *ThinkingSpec) CanThink() bool {

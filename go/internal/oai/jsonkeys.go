@@ -290,8 +290,8 @@ func checkHullDecoded(at string, raw []byte, known []string, vals [][]byte) *par
 }
 
 // hullKeyDecodeMax bounds the decoded hull key the case-variant check reads:
-// a known hull key has at most 11 bytes, and a key that folds onto one has at
-// most two more (only k and s have longer fold forms, "K" and "ſ"); a longer
+// a known hull key has at most 16 bytes (reasoning_effort, a member of
+// chat_template_kwargs), and a key that folds onto one has at most two more (only k and s have longer fold forms, "K" and "ſ"); a longer
 // key is neither known nor a variant.
 const hullKeyDecodeMax = 32
 

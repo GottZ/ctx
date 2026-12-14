@@ -117,7 +117,7 @@ func folgeSChatCorpus() []folgeSChatCase {
 func folgeSChatTrace() []folgeSChatGolden {
 	var out []folgeSChatGolden
 	for _, c := range folgeSChatCorpus() {
-		body, err := rewriteChat([]byte(c.upstream), "chatcmpl-GOLDEN<&>", 1700000000, "alias-<b>&", c.lane, c.reasoningOff)
+		body, err := rewriteChat([]byte(c.upstream), "chatcmpl-GOLDEN<&>", 1700000000, "alias-<b>&", c.lane, viewOf(c.reasoningOff))
 		g := folgeSChatGolden{Name: c.name, Out: body}
 		if err != nil {
 			g.Err = err.Error()

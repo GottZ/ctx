@@ -104,7 +104,7 @@ func folgeSTrace() []folgeSGolden {
 		roles := &roleCarry{}
 		var dst []byte
 		for i, c := range s.chunks {
-			sc, err := rewriteChunkInto(dst, []byte(c), "chatcmpl-GOLDEN", 1700000000, s.alias, s.lane, s.reasoningOff, s.includeUsage, roles)
+			sc, err := rewriteChunkInto(dst, []byte(c), "chatcmpl-GOLDEN", 1700000000, s.alias, s.lane, viewOf(s.reasoningOff), s.includeUsage, roles)
 			g := folgeSGolden{Seq: s.name, I: i, Skip: sc.skip, Runes: sc.runes, Usage: sc.usage, PromptN: sc.promptN}
 			if err != nil {
 				g.Err = err.Error()
@@ -160,4 +160,13 @@ func TestRewriteChunkTraceIsTheBase(t *testing.T) {
 				g.Seq, g.I, g.Out, g.Skip, g.Runes, gu, g.PromptN, g.Err, w.Out, w.Skip, w.Runes, wu, w.PromptN, w.Err)
 		}
 	}
+}
+
+// viewOf is the reasoning view the bool of the traces above stood for
+// before the views (thinking.go): reasoning-off strips, else verbatim.
+func viewOf(reasoningOff bool) reasoningView {
+	if reasoningOff {
+		return reasoningStrip
+	}
+	return reasoningVerbatim
 }

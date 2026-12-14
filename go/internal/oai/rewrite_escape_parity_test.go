@@ -57,7 +57,7 @@ func TestRewriteChatEscapeParity(t *testing.T) {
 		// The id and the alias the route sets carry the class too.
 		up := []byte(`{"choices":[{"index":0,"message":{"role":"assistant","content":"x"}}]}`)
 		id, alias := "chatcmpl-"+s, "alias-"+s
-		got, gerr := rewriteChat(up, id, 1700000000, alias, "bulk", false)
+		got, gerr := rewriteChat(up, id, 1700000000, alias, "bulk", reasoningVerbatim)
 		want, werr := baseRewriteChat(up, id, 1700000000, alias, "bulk", false)
 		if string(got) != string(want) || fmt.Sprint(gerr) != fmt.Sprint(werr) {
 			t.Errorf("id/alias %q:\n got %q err=%v\nbase %q err=%v", s, got, gerr, want, werr)

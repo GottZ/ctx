@@ -50,8 +50,15 @@ type UpstreamSpec struct {
 	// gateway defaults and ceilings — W02-07); the row caps only lower it.
 	// Required (> 0): the ceiling always comes from the caller.
 	MaxTokens int
-	// ReasoningOff applies the reasoning-off policy (stage 4).
+	// ReasoningOff applies the reasoning-off policy (stage 4) of a request
+	// without a thinking stage.
 	ReasoningOff bool
+	// Thinking is the consumer's stage ("" none): off, on or an effort
+	// (backends.ThinkingStage). A stage replaces stage 4's rule — off writes
+	// the reasoning-off object, any other drops it — and adds stage 5c, the
+	// row's thinking level for it (ErrThinkingUnsupported when its levels
+	// cannot serve it; internal/oai keeps such rows off the chain).
+	Thinking string
 	// Reserve, when set, is offered the exact size of the body before
 	// BuildUpstreamBody allocates it; its error is BuildUpstreamBody's
 	// (internal/oai books the copy against the request's in-flight
@@ -113,9 +120,11 @@ var engineSchedulingKeys = []string{"priority", "id_slot", "bootstrap_host", "bo
 //
 //	1  row model_map[role].params sampling — defaults for absent client keys
 //	2  client PASS keys, verbatim; spec.Messages
-//	4  reasoning off (policy or row think=false), provider-independent
+//	4  reasoning off (policy or row think=false; a stage: off only),
+//	   provider-independent
 //	5a row model_map[role].params non-sampling, via applyModelParams
-//	5  row extra_body + OpenRouter ZDR force, via applyOpenAIBodyExtras
+//	5  row extra_body, with 5c the row's thinking level for the stage over
+//	   it, + OpenRouter ZDR force, via applyOpenAIBodyExtras
 //	3  the frame — model, stream, stream_options, max_tokens; no n
 //
 // The frame (stage 3) is written LAST so no row param and no extra_body can
@@ -153,8 +162,28 @@ func BuildUpstreamBody(s UpstreamSpec, b *backends.Backend) ([]byte, error) {
 			m[k] = v
 		}
 	}
-	if s.ReasoningOff || (think != nil && !*think) {
+	switch s.Thinking {
+	case "":
+		if s.ReasoningOff || (think != nil && !*think) {
+			m["reasoning"] = reasoningOffBody
+		}
+	case backends.ThinkingOff:
 		m["reasoning"] = reasoningOffBody
+	}
+	extra := b.ExtraBody
+	var level map[string]any
+	if s.Thinking != "" {
+		key, ok := spec.Thinking.Select(s.Thinking)
+		if !ok {
+			return nil, fmt.Errorf("%w (backend %q, stage %q)", ErrThinkingUnsupported, b.Name, s.Thinking)
+		}
+		if level = spec.Thinking.Level(key); len(level) > 0 {
+			extra = maps.Clone(b.ExtraBody)
+			if extra == nil {
+				extra = make(map[string]any, len(level))
+			}
+			maps.Copy(extra, level)
+		}
 	}
 	// Stage 5a: the same flat last-write-wins merge chatOpenAI does with
 	// mergeJSONFields, after the client. The sampling keys left the set in
@@ -170,8 +199,11 @@ func BuildUpstreamBody(s UpstreamSpec, b *backends.Backend) ([]byte, error) {
 		}
 		m[k] = raw
 	}
-	if err := applyRowBody(m, b); err != nil {
+	if err := applyRowBody(m, b, extra); err != nil {
 		return nil, err
+	}
+	if s.Thinking != "" {
+		enforceStageReasoning(m, s.Thinking != backends.ThinkingOff, level)
 	}
 	putFrame(m, spec.Model, s.Stream, effectiveMaxTokens(s.MaxTokens, b.ChatMaxTokens(), opts.NumPredict))
 	// The prompt is a frame key too: written after stages 5a and 5, so no
@@ -179,6 +211,22 @@ func BuildUpstreamBody(s UpstreamSpec, b *backends.Backend) ([]byte, error) {
 	// otherwise) can replace what the client sent.
 	m["messages"] = s.Messages
 	return encodeUpstream(m, s.Reserve)
+}
+
+// enforceStageReasoning makes a stage's own decision the last word on the
+// body's reasoning object: a row's params or extra_body may carry one
+// (OpenRouter's), and merged after stage 4 it would turn thinking on against
+// a request for off, or keep it off against a request to think. A level that
+// sets reasoning itself has said what it wants and keeps it.
+func enforceStageReasoning(m map[string]json.RawMessage, thinks bool, level map[string]any) {
+	if _, own := level["reasoning"]; own {
+		return
+	}
+	if thinks {
+		delete(m, "reasoning")
+		return
+	}
+	m["reasoning"] = reasoningOffBody
 }
 
 // encodeUpstream writes m as one JSON object — the keys in sorted order and
@@ -303,7 +351,8 @@ func putSamplingDefaults(m map[string]json.RawMessage, params map[string]any, op
 	return nil
 }
 
-// applyRowBody is stage 5 through the ONE implementation of the OpenRouter
+// applyRowBody is stage 5 — extra is the row's extra_body, with the thinking
+// level of stage 5c over it — through the ONE implementation of the OpenRouter
 // ZDR force (applyOpenAIBodyExtras, W02-01). The helper merges flat and then
 // forces provider, so applying it to a seed holding only the current
 // provider value and overlaying its output yields exactly what applying it
@@ -311,7 +360,7 @@ func putSamplingDefaults(m map[string]json.RawMessage, params map[string]any, op
 // request cap, vision data URIs included) into Go values and without
 // rounding a client number beyond float64 precision (the client map stays
 // verbatim).
-func applyRowBody(m map[string]json.RawMessage, b *backends.Backend) error {
+func applyRowBody(m map[string]json.RawMessage, b *backends.Backend, extra map[string]any) error {
 	seed := []byte("{}")
 	if prov, ok := m["provider"]; ok {
 		var err error
@@ -319,7 +368,7 @@ func applyRowBody(m map[string]json.RawMessage, b *backends.Backend) error {
 			return fmt.Errorf("llm: marshal provider: %w", err)
 		}
 	}
-	out, err := applyOpenAIBodyExtras(seed, b.ExtraBody, b)
+	out, err := applyOpenAIBodyExtras(seed, extra, b)
 	if err != nil {
 		return fmt.Errorf("llm: merge extra_body: %w", err)
 	}
@@ -365,6 +414,11 @@ func putFrame(m map[string]json.RawMessage, model string, stream bool, maxTokens
 // The chain builder (W02-07) keeps such rows off the chain; this is the
 // wire's own refusal, before any byte leaves the process.
 var ErrPassthroughProtocol = errors.New("llm: passthrough needs an openai-wire row")
+
+// ErrThinkingUnsupported refuses a consumer's stage on a row whose thinking
+// levels cannot serve it. The chain builder keeps such rows off the chain;
+// this is the body's own refusal, before any byte leaves the process.
+var ErrThinkingUnsupported = errors.New("llm: the row's thinking levels cannot serve the stage")
 
 func passthroughRow(b *backends.Backend, timeout time.Duration) error {
 	switch b.Protocol {
