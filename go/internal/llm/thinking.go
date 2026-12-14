@@ -21,9 +21,11 @@ type thinkingWire struct {
 // (thinking.callers, backends.ThinkingSpec) for the next wire call on that
 // row: a caller the row names takes its stage, every other call — no caller,
 // a caller outside backends.ThinkingCallers, a row without thinking, a stage
-// the levels cannot serve (a row written past the validation) — keeps the
-// row's default exactly as before. Called per attempt, after the row is
-// chosen (ChatChainVia; the chat harness for its stream).
+// the levels cannot serve or one that thinks on a row without an off level
+// (both a row written past the validation: without off there is no way back
+// for the web chat's rerun) — keeps the row's default exactly as before.
+// Called per attempt, after the row is chosen (ChatChainVia; the chat harness
+// for its stream).
 func (o *Options) ApplyThinking(spec backends.ModelSpec) {
 	o.thinking = nil
 	t := spec.Thinking
@@ -39,6 +41,9 @@ func (o *Options) ApplyThinking(spec backends.ModelSpec) {
 		return
 	}
 	on := stage != backends.ThinkingOff
+	if _, off := t.Levels[backends.ThinkingOff]; on && !off {
+		return
+	}
 	o.thinking = &thinkingWire{on: on, traceOut: on, overlay: t.Levels[key]}
 }
 

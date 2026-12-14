@@ -366,9 +366,11 @@ func evalAttempt(ctx context.Context, pool *pgxpool.Pool, r *Router, req *evalRe
 	links, format, err := parseLinks(resp.Message.Content)
 	if err == nil && strings.TrimSpace(resp.Message.Content) == "" && capHit(entry, resp, opts) {
 		// An empty answer cut at the output cap is no "no candidate relates"
-		// verdict: a call that thinks (a row's thinking.callers) ran out in
-		// its trace, which never becomes the content. It takes the parse
-		// error's path, so the bounded cap retry runs.
+		// verdict, on any row: a call that thinks (a row's thinking.callers)
+		// ran out in its trace, which never becomes the content, and a call
+		// at the row's default that spent the cap on white space said nothing
+		// either. It takes the parse error's path, so the bounded cap retry
+		// runs.
 		err = errEmptyCutAnswer
 	}
 	if format != "" {

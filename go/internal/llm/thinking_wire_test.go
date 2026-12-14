@@ -291,6 +291,35 @@ func TestStreamBodyThinking(t *testing.T) {
 	}
 }
 
+// TestStageNeedsTheRowsOffLevel: a row written past the validation (psql)
+// whose levels think but name no off has no way to turn the thinking off
+// again — the web chat's rerun would send the reasoning-off object alone,
+// which SGLang ignores, and think once more. Such a row gives no caller a
+// stage that thinks: the call keeps the row's default byte for byte.
+func TestStageNeedsTheRowsOffLevel(t *testing.T) {
+	spec := backends.ModelSpec{Model: "Qwen4", Params: map[string]any{"think": false}, Thinking: &backends.ThinkingSpec{
+		Levels:  map[string]map[string]any{"low": {"chat_template_kwargs": map[string]any{"reasoning_effort": "low"}}},
+		Callers: map[string]string{"web-chat": "low"},
+	}}
+	msgs := []ChatMsg{{Role: "user", Content: "q"}}
+	before, err := buildStreamBody("Qwen4", msgs, nil, Options{Temperature: 0.7, NumPredict: 2048}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	o := Options{Temperature: 0.7, NumPredict: 2048, Caller: "web-chat"}
+	o.ApplyThinking(spec)
+	if o.ThinkingOn() {
+		t.Fatal("a row without an off level gives web-chat a stage that thinks")
+	}
+	body, err := buildStreamBody("Qwen4", msgs, nil, o, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(body, before) {
+		t.Fatalf("the call moved off the row's default:\n got %s\nwant %s", body, before)
+	}
+}
+
 // TestStreamThinkingTraceIsNoAnswer: under both field names a reasoning
 // trace never becomes the stream's answer when the call thinks; at the row's
 // default the reasoning field keeps today's fallback and reasoning_content

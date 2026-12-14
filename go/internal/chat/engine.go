@@ -273,9 +273,7 @@ func (e *Engine) RunTurn(ctx context.Context, ar *auth.AuthResult, sess *store.C
 			}
 		}
 
-		rc, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-		_ = store.RefreshTurn(rc, e.pool, sess.ID, e.cfg.BusyTTL)
-		cancel()
+		e.extendClaim(ctx, sess.ID)
 
 		if budgetLeft <= 0 {
 			finalReason = "budget"
@@ -330,16 +328,25 @@ type streamOutcome struct {
 	spent int
 }
 
-// errEmptyAnswer ends a step whose answer stayed empty after a cut in the
-// thinking and its rerun without thinking: an error event, never a silent
-// empty assistant message.
-var errEmptyAnswer = errors.New("chat: the model gave no answer (cut in the thinking, empty after the rerun without thinking)")
+// errEmptyAnswer ends a step that thought and gave no answer (noAnswer) when
+// its rerun without thinking gave none either, or the turn's budget left none
+// for a rerun: an error event, never a silent empty assistant message.
+var errEmptyAnswer = errors.New("chat: the model gave no answer (cut in the thinking; no answer without thinking either, or no budget left for that rerun)")
 
 // thoughtOnly reports a served stream that carries no answer: no text but
 // white space, no tool call. Thinking, that is a cut in the thinking (content
 // empty, finish_reason length) or a trace without an answer.
 func thoughtOnly(res *llm.StreamResult) bool {
 	return strings.TrimSpace(res.Content) == "" && len(res.ToolCalls) == 0
+}
+
+// noAnswer reports a served stream that gives the step nothing to keep:
+// thoughtOnly, or a cut at the limit (finish_reason length) with no text but
+// white space — a tool call the cut left unfinished is no answer either
+// (RunTurn would store an empty assistant message and send done: length is
+// no tool_calls). A step that thought is rerun on it (runStream).
+func noAnswer(res *llm.StreamResult) bool {
+	return thoughtOnly(res) || (res.FinishReason == "length" && strings.TrimSpace(res.Content) == "")
 }
 
 // runStream runs the chain for one iteration: it tries each trust-eligible
@@ -436,11 +443,13 @@ chainLoop:
 		opts.ToolChoiceNone = choiceNone
 
 		// At most two runs on this row: the step, and — when it thought by the
-		// row's stage and its answer was cut in the thinking (thoughtOnly) —
-		// the step once more without thinking, within what the turn's budget
-		// has left. Of the first run the client saw at most white space: its
-		// trace is never relayed, and it sent no other text and no tool call;
-		// so the rerun may still fail over, and the next row is bounded by
+		// row's stage and gave no answer (noAnswer: cut in the thinking, or cut
+		// at the limit inside a tool call) — the step once more without
+		// thinking, within what the turn's budget has left. Of the first run
+		// the client saw at most white space: its trace is never relayed, and
+		// it sent no other text and no tool call (a tool_call_start event at
+		// most, which the SPA ignores); so the rerun may still fail over, and
+		// the next row is bounded by
 		// the budget the cut run left. Why not the same stage with a higher
 		// limit:
 		// a cut at the harness limit is a run past every measured step (Qwen4
@@ -499,8 +508,8 @@ chainLoop:
 			elapsed := e.now().Sub(st)
 			dur := elapsed.Milliseconds()
 			e.recordLLM(sessID, apiKeyID, required, b, model, i+1, iter, elapsed, waitMs, adm.Class, res, err, rerun)
-			if err == nil && thoughtOnly(res) && opts.ThinkingOn() && !rerun {
-				slog.Warn("chat: answer cut in the thinking — rerunning the step without thinking",
+			if err == nil && noAnswer(res) && opts.ThinkingOn() && !rerun {
+				slog.Warn("chat: a step that thought gave no answer — rerunning it without thinking",
 					"backend", b.Name, "iteration", iter, "finish_reason", res.FinishReason,
 					"completion_tokens", res.CompletionTokens)
 				spent += res.CompletionTokens
@@ -510,12 +519,16 @@ chainLoop:
 				}
 				opts.NumPredict = limit
 				opts.ThinkingOff(b.ModelFor("chat"))
-				// Of the cut run the client saw white space at most
-				// (thoughtOnly): the rerun may still fail over.
+				// Of the cut run the client saw white space at most, and a
+				// tool_call_start the SPA ignores (noAnswer): the rerun may
+				// still fail over.
 				started = false
+				// A second run of the step, with its own queue wait: the
+				// turn's claim on the session is extended first.
+				e.extendClaim(ctx, sessID)
 				continue
 			}
-			if err == nil && rerun && thoughtOnly(res) {
+			if err == nil && rerun && noAnswer(res) {
 				return streamOutcome{backend: b, model: model, durationMs: dur, err: errEmptyAnswer, spent: spent + res.CompletionTokens}
 			}
 			if err == nil {
@@ -622,7 +635,10 @@ func (e *Engine) finalCall(ctx context.Context, sess *store.ChatSession, msgs []
 	if cerr != nil || len(chain) == 0 {
 		return emitChainError(sink, cerr)
 	}
-	so := e.runStream(ctx, chain, msgs, toolsEnabled, true, e.cfg.MaxTokens, e.cfg.MaxIterations+1, sess.ID, apiKeyID, required, adm, sink)
+	// budgetLeft 0: the closing call has no turn budget — its limit is
+	// tokenClamp's (cfg.MaxTokens and the row's cap, as before), and a run cut
+	// in the thinking leaves its rerun the same (budgetFor).
+	so := e.runStream(ctx, chain, msgs, toolsEnabled, true, 0, e.cfg.MaxIterations+1, sess.ID, apiKeyID, required, adm, sink)
 	if !so.served {
 		return e.finishUnserved(ctx, sess, so, turnMax, start, e.cfg.MaxIterations, sink)
 	}
@@ -664,6 +680,27 @@ func emitNoEligible(sink Sink) error {
 func launderError(err error, b backends.Backend) map[string]any {
 	class := backends.Classify(err, b.ProviderClass)
 	return map[string]any{"code": class.String(), "backend": b.Name, "retryable": class.Next()}
+}
+
+// refreshTurn is the claim-extension seam (store.RefreshTurn; a nil pool —
+// the unit tests — is a no-op), so a test sees the refresh without a
+// database.
+var refreshTurn = func(ctx context.Context, pool *pgxpool.Pool, id string, ttl time.Duration) error {
+	if pool == nil {
+		return nil
+	}
+	return store.RefreshTurn(ctx, pool, id, ttl)
+}
+
+// extendClaim extends the turn's claim on its session (busy_until by
+// busy_ttl) — between iterations (RunTurn) and before the rerun of a step
+// (runStream): each run may wait in the dispatcher queue (up to 900 s on a
+// 1-slot target) and then run up to llm_timeout. Over a cancel-immune
+// context with its own deadline; best effort, as every refresh.
+func (e *Engine) extendClaim(ctx context.Context, sessID string) {
+	rc, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	_ = refreshTurn(rc, e.pool, sessID, e.cfg.BusyTTL)
 }
 
 // recordEntry is the llmlog write seam (pattern: the dream chatJSON seam) —
