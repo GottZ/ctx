@@ -109,6 +109,15 @@ func nearestEffort(want string, has func(string) bool) string {
 	return ""
 }
 
+// Level is the overlay of the levels key (Select's): nil for "" (no
+// overlay), for a key the levels lack, and on a nil spec.
+func (s *ThinkingSpec) Level(key string) map[string]any {
+	if s == nil || key == "" {
+		return nil
+	}
+	return s.Levels[key]
+}
+
 // CanThink reports whether the spec serves a request to think at all.
 func (s *ThinkingSpec) CanThink() bool {
 	_, ok := s.Select(ThinkingOn)

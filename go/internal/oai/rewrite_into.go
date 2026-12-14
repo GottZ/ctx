@@ -17,7 +17,7 @@ import (
 // rewriteChunkInto renders the client SSE line of one upstream stream chunk
 // into dst; roles is the role carry of the attempt the chunk belongs to.
 // A chunk with nothing for the client (skip) leaves sc.out nil.
-func rewriteChunkInto(dst, upstream []byte, id string, created int64, alias, lane string, reasoningOff, includeUsage bool, roles *roleCarry) (streamChunk, error) {
+func rewriteChunkInto(dst, upstream []byte, id string, created int64, alias, lane string, view reasoningView, includeUsage bool, roles *roleCarry) (streamChunk, error) {
 	obj, null, err := upstreamObject(upstream)
 	if err != nil {
 		return streamChunk{}, err
@@ -39,9 +39,9 @@ func rewriteChunkInto(dst, upstream []byte, id string, created int64, alias, lan
 	if err := checkChoiceKinds(choices); err != nil {
 		return streamChunk{}, err
 	}
-	out := growBy(dst[:0], rewriteBufferLen(len(upstream), id, alias))
+	out := growBy(dst[:0], rewriteBufferLen(viewBufferLen(view, len(upstream)), id, alias))
 	out = append(out, `data: {"choices":`...)
-	out, n := appendChunkChoices(out, choices, reasoningOff, &sc, roles)
+	out, n := appendChunkChoices(out, choices, view, &sc, roles)
 	readStreamUsage(usage, timings, &sc)
 	usageObj := usage != nil && hasKind(usage, kindObject)
 	// Nothing for the client: the usage chunk without include_usage, an
@@ -62,7 +62,7 @@ func rewriteChunkInto(dst, upstream []byte, id string, created int64, alias, lan
 	if usage != nil && includeUsage {
 		out = append(growBy(out, 16), `,"usage":`...)
 		if usageObj {
-			out = appendUsage(out, usage)
+			out = appendUsage(out, usage, view.countsReasoning())
 		} else {
 			out = append(out, nullValue...)
 		}

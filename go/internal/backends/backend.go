@@ -80,9 +80,10 @@ type ModelSpec struct {
 	Model  string         `json:"model"`
 	Params map[string]any `json:"params,omitempty"`
 	// Thinking is the entry's thinking stages (thinking.go): read by the
-	// calls that name a caller (llm.Options.ApplyThinking), never merged
+	// calls that name a caller (llm.Options.ApplyThinking) and by the /v1
+	// gateway for a consumer's request (llm.BuildUpstreamBody), never merged
 	// into the wire as a param. nil: none — every call keeps the row's
-	// default.
+	// default, and a /v1 request to think finds no level.
 	Thinking *ThinkingSpec `json:"thinking,omitempty"`
 }
 

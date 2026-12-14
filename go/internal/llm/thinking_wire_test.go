@@ -330,3 +330,33 @@ func TestStreamThinkingTraceIsNoAnswer(t *testing.T) {
 		})
 	}
 }
+
+// TestRowReasoningDoesNotOverruleTheStage: a reasoning object in the row's
+// extra_body does not overrule a caller's stage on the internal wire — low
+// drops it, off writes the reasoning-off object.
+func TestRowReasoningDoesNotOverruleTheStage(t *testing.T) {
+	cap := newThinkingCapture(t, plainAnswer)
+	row := withThinking(liveChatRow(cap.srv.URL), qwen4Thinking(map[string]string{"query-translate": "low", "query-temporal": "off"}))
+	row.ExtraBody = map[string]any{"chat_template_kwargs": map[string]any{"enable_thinking": false}, "reasoning": map[string]any{"enabled": true}}
+	var m map[string]any
+	if err := json.Unmarshal(chainBody(t, row, cap, "query-translate", backends.RoleTranslate, TranslateOptions(0), ""), &m); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := m["reasoning"]; ok {
+		t.Errorf("low: reasoning = %v, want none", m["reasoning"])
+	}
+	m = nil
+	if err := json.Unmarshal(chainBody(t, row, cap, "query-temporal", backends.RoleTranslate, TranslateOptions(0), ""), &m); err != nil {
+		t.Fatal(err)
+	}
+	if r, _ := m["reasoning"].(map[string]any); r["enabled"] != false || r["exclude"] != true {
+		t.Errorf("off: reasoning = %v, want the reasoning-off object", m["reasoning"])
+	}
+	m = nil
+	if err := json.Unmarshal(chainBody(t, row, cap, "query-synthesize", backends.RoleSynthesis, SynthesisOptions(0), ""), &m); err != nil {
+		t.Fatal(err)
+	}
+	if r, _ := m["reasoning"].(map[string]any); r["enabled"] != true {
+		t.Errorf("a caller without a stage: reasoning = %v, want the row's object as before", m["reasoning"])
+	}
+}

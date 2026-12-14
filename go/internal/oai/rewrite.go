@@ -1,6 +1,7 @@
 package oai
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"sort"
@@ -16,7 +17,8 @@ import (
 // planner's lane, and every other key (the backend's model name,
 // system_fingerprint, timings, provider, cost, engine internals) is dropped.
 // choices pass verbatim (tool calls, refusal, logprobs: ctx-B reads them,
-// L7), except the reasoning traces of a reasoning-off alias and the spec's
+// L7), except the reasoning traces as the request's reasoning view has them
+// (thinking.go: dropped, or under both names) and the spec's
 // required logprobs key, which an engine that leaves it out gets as null
 // (CreateChatCompletionResponse). Since FOLGE-S the rewrite walks the
 // upstream bytes into one output buffer (rewrite_walk.go) — the bytes are
@@ -131,7 +133,7 @@ func checkChoiceKinds(choices []byte) error {
 // rewriteChat renders the client body of an upstream answer: id, created and
 // model replaced, object and choices kept, usage filtered, service_tier set.
 // The body has room for one more byte (the route appends the newline).
-func rewriteChat(upstream []byte, id string, created int64, alias, lane string, reasoningOff bool) ([]byte, error) {
+func rewriteChat(upstream []byte, id string, created int64, alias, lane string, view reasoningView) ([]byte, error) {
 	obj, null, err := upstreamObject(upstream)
 	if err != nil {
 		return nil, err
@@ -146,9 +148,9 @@ func rewriteChat(upstream []byte, id string, created int64, alias, lane string, 
 	if err := checkChoiceKinds(choices); err != nil {
 		return nil, err
 	}
-	out := make([]byte, 0, rewriteBufferLen(len(upstream), id, alias)+1)
+	out := make([]byte, 0, rewriteBufferLen(viewBufferLen(view, len(upstream)), id, alias)+1)
 	out = append(out, `{"choices":`...)
-	out = appendChatChoices(out, choices, reasoningOff)
+	out = appendChatChoices(out, choices, view)
 	out = append(growBy(out, 64), `,"created":`...)
 	out = strconv.AppendInt(out, created, 10)
 	// id and alias go through json.Marshal here, as in the map rewrite: the
@@ -163,7 +165,7 @@ func rewriteChat(upstream []byte, id string, created int64, alias, lane string, 
 	out = appendString(out, serviceTierOf(lane))
 	if usage != nil && hasKind(usage, kindObject) {
 		out = append(out, `,"usage":`...)
-		out = appendUsage(out, usage)
+		out = appendUsage(out, usage, view.countsReasoning())
 	}
 	return append(growBy(out, 2), '}'), nil
 }
@@ -176,9 +178,10 @@ func jsonString(s string) []byte {
 
 // appendChatChoices writes the choices of a completion (a valid array of
 // objects and nulls): a choice without logprobs gets logprobs: null, and
-// for a reasoning-off alias its message loses the reasoning traces. A null
-// stays null; everything else of a choice is as the engine sent it.
-func appendChatChoices(dst, choices []byte, reasoningOff bool) []byte {
+// its message's reasoning traces are as view has them (stripped, or under
+// both names). A null stays null; everything else of a choice is as the
+// engine sent it.
+func appendChatChoices(dst, choices []byte, view reasoningView) []byte {
 	dst = append(growBy(dst, 2), '[')
 	it, _ := newArrayIter(choices)
 	for n := 0; ; n++ {
@@ -200,13 +203,13 @@ func appendChatChoices(dst, choices []byte, reasoningOff bool) []byte {
 		}
 		dst = append(growBy(dst, 2), '{')
 		for j, m := range cm {
-			if reasoningOff && keyIs(m.key, "message") {
+			if view != reasoningVerbatim && keyIs(m.key, "message") {
 				if j > 0 {
 					dst = append(dst, ',')
 				}
 				dst = appendKey(dst, m.key)
 				dst = append(dst, ':')
-				dst = appendMessage(dst, m.val)
+				dst = appendMessage(dst, m.val, view)
 				continue
 			}
 			dst = appendMember(dst, j == 0, m.key, m.val)
@@ -219,20 +222,21 @@ func appendChatChoices(dst, choices []byte, reasoningOff bool) []byte {
 // nullValue is the raw JSON null the rewrite adds.
 var nullValue = []byte("null")
 
-// appendMessage writes a message of a reasoning-off alias: without its
-// reasoning traces when it carries one (then its members in key order, as
-// a map writes them), else as it is — like a message that is no object.
-func appendMessage(dst, msg []byte) []byte {
+// appendMessage writes a message as view has its reasoning traces —
+// stripped, or normalized (normalReasoning) — then its members in key order,
+// as a map writes them; a message without a trace to change, and one that is
+// no object, as it is.
+func appendMessage(dst, msg []byte, view reasoningView) []byte {
 	if !hasKind(msg, kindObject) {
 		return appendRaw(dst, msg)
 	}
 	var buf [levelMembersMax]member
 	mm := collectMembers(buf[:0], msg)
 	changed := false
-	for _, k := range reasoningMessageKeys {
-		if at := findMember(mm, k); at >= 0 {
-			mm[at].gone, changed = true, true
-		}
+	if view == reasoningNormal {
+		mm, changed = normalReasoning(mm)
+	} else {
+		changed = stripDelta(mm)
 	}
 	if !changed {
 		return appendRaw(dst, msg)
@@ -240,10 +244,56 @@ func appendMessage(dst, msg []byte) []byte {
 	return appendLevel(dst, mm)
 }
 
+// normalReasoningKeys are the names a trace's text goes under in the normal
+// view: the two the clients read — DeepSeek's, SGLang's, llama.cpp's and
+// vLLM's older reasoning_content, OpenRouter's and vLLM's newer reasoning.
+var normalReasoningKeys = [...]string{"reasoning_content", "reasoning"}
+
+// normalReasoning sets the trace's text of a message or delta (its sorted
+// members ms) under both names: the first of reasoning_content and reasoning
+// that is a non-empty string, whichever the engine sent; reasoning_details
+// (OpenRouter's structured form, a key ctx refuses in the next turn's
+// messages) goes. changed: a member was added, replaced or dropped.
+func normalReasoning(ms []member) ([]member, bool) {
+	changed := false
+	if at := findMember(ms, "reasoning_details"); at >= 0 {
+		ms[at].gone, changed = true, true
+	}
+	var text []byte
+	for _, k := range normalReasoningKeys {
+		if at := findMember(ms, k); at >= 0 {
+			if c, ok := stringContent(ms[at].val); ok && len(c) > 0 {
+				text = ms[at].val
+				break
+			}
+		}
+	}
+	if text == nil {
+		return ms, changed
+	}
+	for _, k := range normalReasoningKeys {
+		at := findMember(ms, k)
+		switch {
+		case at < 0:
+			ms = insertMember(ms, k, text)
+			changed = true
+		case !bytes.Equal(ms[at].val, text):
+			ms[at].val = text
+			changed = true
+		}
+	}
+	return ms, changed
+}
+
 // appendUsage writes a usage object (valid JSON) with its spec subkeys only;
 // a *_details value that is no object (SGLang sends null) is not the spec's
-// CompletionUsage and is dropped like an extra.
-func appendUsage(dst, usage []byte) []byte {
+// CompletionUsage and is dropped like an extra. For a request to think
+// (counts), an engine that counts the reasoning tokens outside the spec's
+// place (SGLang: usage.reasoning_tokens, without completion_tokens_details)
+// gets them where clients read them, completion_tokens_details.
+// reasoning_tokens, when there are any; every other request gets its usage
+// as before.
+func appendUsage(dst, usage []byte, counts bool) []byte {
 	var buf [levelMembersMax]member
 	um := collectMembers(buf[:0], usage)
 	dst = append(growBy(dst, 2), '{')
@@ -251,7 +301,27 @@ func appendUsage(dst, usage []byte) []byte {
 	for _, name := range usageKeyOrder {
 		at := findMember(um, name)
 		if at < 0 || strings.HasSuffix(name, "_details") && !hasKind(um[at].val, kindObject) {
+			if n := reasoningTokens(um); counts && name == "completion_tokens_details" && n != nil {
+				dst = appendMember(growBy(dst, len(n)+48), first, []byte(name), append(append([]byte(`{"reasoning_tokens":`), n...), '}'))
+				first = false
+			}
 			continue
+		}
+		if n := reasoningTokens(um); counts && name == "completion_tokens_details" && n != nil {
+			// An engine's details object without the count gets it, the
+			// other details as they are.
+			var dbuf [levelMembersMax]member
+			if dm := collectMembers(dbuf[:0], um[at].val); findMember(dm, "reasoning_tokens") < 0 {
+				dm = insertMember(dm, "reasoning_tokens", n)
+				if !first {
+					dst = append(dst, ',')
+				}
+				dst = appendKey(growBy(dst, len(um[at].val)+len(n)+48), um[at].key)
+				dst = append(dst, ':')
+				dst = appendLevel(dst, dm)
+				first = false
+				continue
+			}
 		}
 		dst = appendMember(dst, first, um[at].key, um[at].val)
 		first = false
@@ -264,9 +334,10 @@ func appendUsage(dst, usage []byte) []byte {
 // usage, service_tier} — id, created and model the same in every chunk
 // (ctx's, as non-stream), object chat.completion.chunk, service_tier from the
 // lane. choices pass verbatim except what the non-stream rewrite normalizes
-// too (lead decision O-08-3 (b)): a reasoning-off alias's deltas lose every
+// too (lead decision O-08-3 (b)): in the strip view the deltas lose every
 // reasoning trace (a choice left empty is dropped, its role carried —
-// roleCarry), and a choice without the required delta/index gets them
+// roleCarry), in the normal view a trace goes under both names
+// (normalReasoning), and a choice without the required delta/index gets them
 // (CreateChatCompletionStreamResponse). The usage chunk reaches only a
 // client that asked for it (stream_options.include_usage); for every other
 // client it is swallowed and usage is removed from every chunk — ctx counts
@@ -291,6 +362,19 @@ type streamChunk struct {
 // streamDeltaKeys are the generated text fields of a delta the estimate
 // counts.
 var streamDeltaKeys = []string{"content", "reasoning_content", "reasoning", "refusal"}
+
+// reasoningTokens is usage.reasoning_tokens when it is a positive integer
+// (its raw bytes), else nil.
+func reasoningTokens(um []member) []byte {
+	at := findMember(um, "reasoning_tokens")
+	if at < 0 {
+		return nil
+	}
+	if n, ok := rawInt(trimJSON(um[at].val)); ok && n > 0 {
+		return trimJSON(um[at].val)
+	}
+	return nil
+}
 
 // readStreamUsage reads the token counts of a chunk: its usage object and
 // llama.cpp's timings.prompt_n (small values, decoded as the map rewrite
@@ -319,7 +403,7 @@ func readStreamUsage(usage, timings []byte, sc *streamChunk) {
 // and nulls) in the stream schema and counts the generated runes. It
 // returns the choices kept: a null is dropped, and a choice the reasoning
 // strip emptied is dropped with its role carried (roleCarry).
-func appendChunkChoices(dst, choices []byte, reasoningOff bool, sc *streamChunk, roles *roleCarry) ([]byte, int) {
+func appendChunkChoices(dst, choices []byte, view reasoningView, sc *streamChunk, roles *roleCarry) ([]byte, int) {
 	dst = append(growBy(dst, 2), '[')
 	it, _ := newArrayIter(choices)
 	kept := 0
@@ -346,9 +430,18 @@ func appendChunkChoices(dst, choices []byte, reasoningOff bool, sc *streamChunk,
 		}
 		sc.runes += deltaRunes(dm)
 		dropNullDeltaKeys(dm)
-		if reasoningOff && stripDelta(dm) && emptyChoice(cm, dm) {
+		if view.strips() && stripDelta(dm) && emptyChoice(cm, dm) {
 			roles.dropped(index, dm)
 			continue
+		}
+		if view == reasoningNormal {
+			// A delta left empty by the normal form (reasoning_details only)
+			// goes like a stripped one.
+			var changed bool
+			if dm, changed = normalReasoning(dm); changed && emptyChoice(cm, dm) {
+				roles.dropped(index, dm)
+				continue
+			}
 		}
 		dm = roles.relaying(index, dm)
 		if findMember(cm, "delta") < 0 {

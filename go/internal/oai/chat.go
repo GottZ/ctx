@@ -133,6 +133,9 @@ type chatCall struct {
 	gen      uint64      // the alias registry generation read right before the entry Resolve (B-3)
 	target   watchTarget // what the watcher and the check before the write re-check (the consumer the last re-auth read)
 	req      *chatRequest
+	// view is what the client sees of the engine's reasoning trace: the
+	// request's thinking stage on the alias (thinkingRequest.view).
+	view     reasoningView
 	required backends.Sensitivity
 	// image is the first image part of the request (FOLGE-Z), recorded by
 	// the parse; image.seen false: the request carries no image.
@@ -324,6 +327,7 @@ func (c *chatCall) serve() {
 		return
 	}
 	c.req = req
+	c.view = req.thinking.view(c.alias)
 	if len(req.ignored) > 0 {
 		c.w.Header().Set("X-Ctx-Ignored-Params", strings.Join(req.ignored, ", "))
 	}
@@ -354,7 +358,7 @@ func (c *chatCall) serve() {
 	}
 	c.walk(chain, llm.UpstreamSpec{
 		Client: req.pass, Messages: req.messages, Role: c.alias.Role, Stream: req.stream, MaxTokens: maxTokens,
-		ReasoningOff: reasoningOff(c.alias), Reserve: c.reserveUpstream,
+		ReasoningOff: reasoningOff(c.alias), Thinking: req.thinking.stage(), Reserve: c.reserveUpstream,
 	})
 }
 
@@ -405,7 +409,10 @@ func runeCount(p []byte) int {
 	return n
 }
 
-// reasoningOff is the alias's reasoning policy (design/02 §3.2: default off).
+// reasoningOff is the alias's reasoning policy for a request without a
+// thinking stage (design/02 §3.2: default off — the reasoning-off object and
+// no trace; passthrough: neither). A request's own stage decides for itself
+// unless the policy pins reasoning off (reasoningPinnedOff, thinking.go).
 func reasoningOff(a modelalias.Alias) bool {
 	return !a.Policy.Reasoning.Set || a.Policy.Reasoning.V != modelalias.ReasoningPassthrough
 }
@@ -662,7 +669,13 @@ func (c *chatCall) reserveAnswer() bool {
 	if c.sse != nil {
 		share = c.s.MaxStreamFrameBytes
 	}
-	if !res.Grow(2 * share) {
+	// The normal reasoning view writes a trace under two names: its rewrite
+	// can reach twice the upstream (viewBufferLen).
+	shares := int64(2)
+	if c.view == reasoningNormal {
+		shares = 3
+	}
+	if !res.Grow(shares * share) {
 		refuseOverloaded(c.rec, c.w)
 		return false
 	}
@@ -721,6 +734,9 @@ func (c *chatCall) chain() ([]backends.Backend, bool) {
 	if gated = c.visionChain(gated); gated == nil {
 		return nil, false
 	}
+	if gated = c.thinkingChain(gated); gated == nil {
+		return nil, false
+	}
 	return gated, true
 }
 
@@ -754,6 +770,33 @@ func (c *chatCall) visionChain(chain []backends.Backend) []backends.Backend {
 		slog.Info("gateway: image request without an image-capable row in its chain", "alias", c.alias.Name,
 			"rows", len(chain), "request_id", c.w.Header().Get("X-Request-ID"))
 		c.refuseParam(unsupportedValue(c.image.param(), limitsOf(c.alias, c.s).visionRefusal))
+		return nil
+	}
+	return out
+}
+
+// thinkingChain narrows the gated chain of a request to think to the rows
+// whose thinking levels serve a request to think (backends.ThinkingSpec,
+// model_map of the alias's role), in chain order: a row that cannot think
+// would answer without thinking, and a failover must not land there either.
+// No such row: the door's refusal (400 unsupported_value at the param that
+// asked to think) — written here, nil returned; nothing was booked yet. A
+// request without one, or for off, keeps the chain as built.
+func (c *chatCall) thinkingChain(chain []backends.Backend) []backends.Backend {
+	t := &c.req.thinking
+	if !t.thinks() {
+		return chain
+	}
+	out := make([]backends.Backend, 0, len(chain))
+	for i := range chain {
+		if chain[i].ModelFor(c.alias.Role).Thinking.CanThink() {
+			out = append(out, chain[i])
+		}
+	}
+	if len(out) == 0 {
+		slog.Info("gateway: request to think without a thinking row in its chain", "alias", c.alias.Name,
+			"rows", len(chain), "request_id", c.w.Header().Get("X-Request-ID"))
+		c.refuseParam(unsupportedValue(t.from, "this model does not support reasoning"))
 		return nil
 	}
 	return out
@@ -1307,7 +1350,7 @@ func (c *chatCall) success(plan Plan, st *walkState) chatOutcome {
 		grantReadFailed(c.w, c.r, err)
 		return chatOutcome{finish: llmlog.FinishError, redacted: &llmlog.RedactedErr{Code: CodeInternalError}}
 	}
-	body, err := rewriteChat(st.result.Body, "chatcmpl-"+c.id, st.admitted.Unix(), c.alias.Name, plan.Lane, reasoningOff(c.alias))
+	body, err := rewriteChat(st.result.Body, "chatcmpl-"+c.id, st.admitted.Unix(), c.alias.Name, plan.Lane, c.view)
 	if err != nil {
 		slog.Warn("gateway: upstream answer could not be rewritten", "error", err, "request_id", c.w.Header().Get("X-Request-ID"))
 		c.refuse(CodeUpstreamError, upstreamErrorMessage, false)

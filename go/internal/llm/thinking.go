@@ -80,10 +80,17 @@ func (o Options) thinkingThink(rowThink *bool) *bool {
 
 // thinkingBody is extra with the stage's overlay on top — the map both openai
 // wires merge last (before the OpenRouter ZDR force): the overlay's keys win,
-// each as a whole. extra itself (the row's extra_body, the pool snapshot) is
-// never written.
+// each as a whole. A reasoning object of the row's extra_body does not
+// overrule the stage: unless the overlay sets reasoning itself, a stage that
+// thinks drops it and off writes the reasoning-off object. extra itself (the
+// row's extra_body, the pool snapshot) is never written.
 func (o Options) thinkingBody(extra map[string]any) map[string]any {
-	if o.thinking == nil || len(o.thinking.overlay) == 0 {
+	if o.thinking == nil {
+		return extra
+	}
+	_, rowReasoning := extra["reasoning"]
+	_, ownReasoning := o.thinking.overlay["reasoning"]
+	if len(o.thinking.overlay) == 0 && !rowReasoning {
 		return extra
 	}
 	out := maps.Clone(extra)
@@ -91,5 +98,12 @@ func (o Options) thinkingBody(extra map[string]any) map[string]any {
 		out = make(map[string]any, len(o.thinking.overlay))
 	}
 	maps.Copy(out, o.thinking.overlay)
+	if rowReasoning && !ownReasoning {
+		if o.thinking.on {
+			delete(out, "reasoning")
+		} else {
+			out["reasoning"] = map[string]any{"enabled": false, "exclude": true}
+		}
+	}
 	return out
 }

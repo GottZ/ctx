@@ -34,6 +34,8 @@ var diffLimits = []policyLimits{
 	{toolsMaxCount: 64, toolsMaxBytes: 256 << 10, responseFormatMaxBytes: 64 << 10, logitBiasMaxEntries: 64, stopMaxEntries: 4, visionMaxBytes: 4 << 20},
 	{toolsMaxCount: 64, toolsMaxBytes: 256 << 10, responseFormatMaxBytes: 64 << 10, logitBiasMaxEntries: 64, stopMaxEntries: 4, vision: true, visionMaxBytes: 1024},
 	{toolsMaxCount: 2, toolsMaxBytes: 300, responseFormatMaxBytes: 64, logitBiasMaxEntries: 20, stopMaxEntries: 1, vision: true, visionMaxBytes: 3},
+	// An alias whose policy pins reasoning off (thinking.go).
+	{toolsMaxCount: 64, toolsMaxBytes: 256 << 10, responseFormatMaxBytes: 64 << 10, logitBiasMaxEntries: 64, stopMaxEntries: 4, visionMaxBytes: 4 << 20, reasoningPinnedOff: true},
 }
 
 // parseOutcome is what one parse leaves, in a comparable form.
@@ -45,6 +47,7 @@ type parseOutcome struct {
 	stream, includeUsage       bool
 	n, maxTokens, messageCount int
 	ignored                    []string
+	thinking                   string // stage, exclude and the deciding param after the policy (thinking.go)
 	pass                       map[string]string
 	messages                   string
 	unsized                    bool // a rewritten array whose length is not the size reserved for it
@@ -72,6 +75,7 @@ func newParse(body []byte, l policyLimits) parseOutcome {
 		return o
 	}
 	o.stage, o.messageCount, o.ignored, o.messages = "ok", req.messageCount, req.ignored, string(req.messages)
+	o.thinking = fmt.Sprintf("%s|%v|%s", req.thinking.stage(), req.thinking.exclude, req.thinking.from)
 	o.unsized = reserved != 0 && (int64(len(req.messages)) != reserved || cap(req.messages) != len(req.messages)) ||
 		reserved == 0 && !bytes.Equal(raw, req.messages)
 	return o
@@ -98,6 +102,7 @@ func baseParse(body []byte, l policyLimits) parseOutcome {
 		return o
 	}
 	o.stage, o.messageCount, o.ignored, o.messages = "ok", req.messageCount, req.ignored, string(req.messages)
+	o.thinking = fmt.Sprintf("%s|%v|%s", req.thinking.stage(), req.thinking.exclude, req.thinking.from)
 	return o
 }
 
@@ -133,6 +138,9 @@ func sameOutcome(body []byte, n, o parseOutcome) string {
 	}
 	if n.unsized {
 		return "the rewritten message array is not the size parsePolicy reserved"
+	}
+	if n.thinking != o.thinking {
+		return fmt.Sprintf("thinking: new %s, base %s", n.thinking, o.thinking)
 	}
 	if n.messageCount != o.messageCount || !slices.Equal(n.ignored, o.ignored) {
 		return fmt.Sprintf("count/ignored: new %d %v, base %d %v", n.messageCount, n.ignored, o.messageCount, o.ignored)
@@ -758,6 +766,50 @@ func generatedCorpus() [][]byte {
 		msg+`,"stop":[1]}`,
 		msg+`,"stop":"x"}`,
 		`[]`, `null`, `"x"`, ` {} `, `{"model":"chat","messages":[{"role":"user","content":"x"}]} x`,
+		// The thinking request (thinking.go): every form, the conflicts
+		// between and within the three keys, the members that are not read.
+		msg+`,"reasoning_effort":"low"}`,
+		msg+`,"reasoning_effort":"none"}`,
+		msg+`,"reasoning_effort":"max"}`,
+		msg+`,"reasoning_effort":"\u006cow"}`,
+		msg+`,"reasoning_effort":1}`,
+		msg+`,"reasoning_effort":null}`,
+		msg+`,"reasoning_effort":"`+rep("m", 64)+`"}`,
+		msg+`,"reasoning":{}}`,
+		msg+`,"reasoning":{"effort":"high"}}`,
+		msg+`,"reasoning":{"enabled":false,"exclude":true}}`,
+		msg+`,"reasoning":{"enabled":true,"effort":"none"}}`,
+		msg+`,"reasoning":{"effort":"low","enabled":false}}`,
+		msg+`,"reasoning":{"exclude":true}}`,
+		msg+`,"reasoning":{"exclude":"yes"}}`,
+		msg+`,"reasoning":{"max_tokens":2000}}`,
+		msg+`,"reasoning":{"max_tokens":0}}`,
+		msg+`,"reasoning":{"max_tokens":1.5}}`,
+		msg+`,"reasoning":{"max_tokens":2000,"enabled":false}}`,
+		msg+`,"reasoning":{"Effort":"low"}}`,
+		msg+`,"reasoning":{"effort":"low","effort":"high"}}`,
+		msg+`,"reasoning":{"summary":"auto","effort":"low"}}`,
+		msg+`,"reasoning":{"enabled":null,"effort":null,"exclude":null,"max_tokens":null}}`,
+		msg+`,"reasoning":"low"}`,
+		msg+`,"chat_template_kwargs":{"enable_thinking":true}}`,
+		msg+`,"chat_template_kwargs":{"enable_thinking":false}}`,
+		msg+`,"chat_template_kwargs":{"enable_thinking":"true"}}`,
+		msg+`,"chat_template_kwargs":{"reasoning_effort":"off"}}`,
+		msg+`,"chat_template_kwargs":{"reasoning_effort":"xhigh","thinking":true}}`,
+		msg+`,"chat_template_kwargs":{"thinking":true}}`,
+		msg+`,"chat_template_kwargs":{}}`,
+		msg+`,"chat_template_kwargs":[]}`,
+		msg+`,"chat_template_kwargs":{"enable_thinking":false,"reasoning_effort":"low"}}`,
+		msg+`,"chat_template_kwargs":{"Enable_thinking":true}}`,
+		msg+`,"chat_template_kwargs":{"enable_thinking":true,"enable_thinking":false}}`,
+		msg+`,"chat_template_kwargs":{"enable_thinking":true},"reasoning_effort":"low"}`,
+		msg+`,"chat_template_kwargs":{"enable_thinking":false},"reasoning_effort":"low"}`,
+		msg+`,"chat_template_kwargs":{"reasoning_effort":"high"},"reasoning":{"effort":"low"}}`,
+		msg+`,"reasoning":{"enabled":true},"reasoning_effort":"medium"}`,
+		msg+`,"reasoning":{"enabled":false},"reasoning_effort":"medium"}`,
+		msg+`,"reasoning":{"exclude":true,"effort":"low"},"reasoning_effort":"low","chat_template_kwargs":{"enable_thinking":true,"x":1}}`,
+		msg+`,"reasoning":{"enabled":false},"zz":1}`,
+		msg+`,"aa":1,"reasoning_effort":"bad"}`,
 		// Unknown keys whose body order is not their sort order, on every
 		// refusing level: the smallest is named.
 		msg+`,"zz":1,"\u0061a":1,"mm":1}`,
