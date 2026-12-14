@@ -266,6 +266,10 @@ func evaluateRelationships(ctx context.Context, pool *pgxpool.Pool, r *Router, o
 	return retry.links, retry.err
 }
 
+// errEmptyCutAnswer is evalAttempt's parse error for an empty answer cut at
+// the output cap.
+var errEmptyCutAnswer = errors.New("empty answer cut at the output cap")
+
 // buildEvalRequest assembles the per-evaluation invariants: the guarded
 // prompt, the block-id list for the llmlog row, the folded sensitivity the
 // chain resolves at (max over source + every candidate — a zero value folds to
@@ -335,7 +339,7 @@ func evalAttempt(ctx context.Context, pool *pgxpool.Pool, r *Router, req *evalRe
 
 	start := time.Now()
 	resp, served, attempts, err := r.chat(ctx, backends.RoleDream, req.required,
-		req.system, req.user, opts, DreamTimeout)
+		req.system, req.user, asCaller(opts, "dream-eval"), DreamTimeout)
 	entry.Duration = time.Since(start)
 	entry.Err = err
 	r.applyChainTelemetry(entry, backends.RoleDream, req.required, served, resp, attempts, err)
@@ -360,6 +364,15 @@ func evalAttempt(ctx context.Context, pool *pgxpool.Pool, r *Router, req *evalRe
 	}
 
 	links, format, err := parseLinks(resp.Message.Content)
+	if err == nil && strings.TrimSpace(resp.Message.Content) == "" && capHit(entry, resp, opts) {
+		// An empty answer cut at the output cap is no "no candidate relates"
+		// verdict, on any row: a call that thinks (a row's thinking.callers)
+		// ran out in its trace, which never becomes the content, and a call
+		// at the row's default that spent the cap on white space said nothing
+		// either. It takes the parse error's path, so the bounded cap retry
+		// runs.
+		err = errEmptyCutAnswer
+	}
 	if format != "" {
 		if entry.Metadata == nil {
 			entry.Metadata = map[string]any{}

@@ -103,6 +103,14 @@ type Options struct {
 	// call only has to be cheap). Every other wire ignores it. JSON-tagged
 	// off: never an Ollama option.
 	ExactMaxTokens bool `json:"-"`
+	// Caller is the llmlog pipeline the call logs under: the identity a
+	// row's thinking.callers keys a stage on (ApplyThinking). ChainCall sets
+	// it from its Pipeline; "" names no caller. JSON-tagged off: never an
+	// Ollama option.
+	Caller string `json:"-"`
+	// thinking is the stage ApplyThinking resolved for the attempt's row
+	// (nil: the row's default). Unexported: only the resolution sets it.
+	thinking *thinkingWire
 }
 
 // ChatResponse is the unified response from any provider.
@@ -342,7 +350,7 @@ func chatOllama(ctx context.Context, b backends.Backend, systemPrompt, userPromp
 }
 
 func chatOpenAI(ctx context.Context, b backends.Backend, systemPrompt, userPrompt string, opts Options, format string, timeout time.Duration) (*ChatResponse, error) {
-	think := b.Think.Ptr()
+	think := opts.thinkingThink(b.Think.Ptr())
 	reqBody := openAIChatRequest{
 		Model: b.Model,
 		Messages: []Message{
@@ -379,16 +387,19 @@ func chatOpenAI(ctx context.Context, b backends.Backend, systemPrompt, userPromp
 	if err != nil {
 		return nil, fmt.Errorf("llm: marshal request: %w", err)
 	}
-	if len(opts.Extra) > 0 {
+	if params := opts.thinkingParams(opts.Extra); len(params) > 0 {
 		// model_map params without a dedicated Options field reach the wire
 		// here (last write wins within the map). Runs BEFORE the backend
 		// extra_body merge so a backend row's extra_body keeps precedence.
-		body, err = mergeJSONFields(body, opts.Extra)
+		// With a stage, a reasoning param does not overrule it.
+		body, err = mergeJSONFields(body, params)
 		if err != nil {
 			return nil, fmt.Errorf("llm: merge model_map params: %w", err)
 		}
 	}
-	body, err = applyOpenAIBodyExtras(body, b.ExtraBody, &b)
+	// The row's extra_body, and over it the thinking stage's overlay
+	// (ApplyThinking): a stage can undo the row's forced default.
+	body, err = applyOpenAIBodyExtras(body, opts.thinkingBody(b.ExtraBody), &b)
 	if err != nil {
 		return nil, fmt.Errorf("llm: merge extra_body: %w", err)
 	}
@@ -428,7 +439,11 @@ func chatOpenAI(ctx context.Context, b backends.Backend, systemPrompt, userPromp
 
 	choice := result.Choices[0].Message
 	content := choice.Content
-	if content == "" && choice.Reasoning != "" {
+	// A provider that ignores the reasoning-off request answers in the
+	// reasoning field only; that trace stands in for the answer. A call that
+	// thinks on purpose never does: its trace is no answer, an empty content
+	// is a cut in the thinking (traceIsNoAnswer).
+	if content == "" && choice.Reasoning != "" && !opts.traceIsNoAnswer() {
 		content = choice.Reasoning
 	}
 

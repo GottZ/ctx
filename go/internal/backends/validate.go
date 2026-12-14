@@ -143,6 +143,7 @@ func ValidateBackend(b *Backend) (warnings []string, errs []FieldError) {
 	warnings = append(warnings, w...)
 	errs = append(errs, e...)
 	errs = append(errs, validateCarriers(b)...)
+	errs = append(errs, validateThinking(b)...)
 	errs = append(errs, validateAnthropic(b)...)
 	errs = append(errs, validateForeignLoadProbe(b)...)
 	errs = append(errs, validateDispatchExternalLimits(b)...)
@@ -649,6 +650,103 @@ func validateCarriers(b *Backend) (errs []FieldError) {
 		}
 	}
 	return errs
+}
+
+// thinkingOverlayKeys are the body keys a thinking level may set — the keys
+// that switch thinking on the wires ctx serves, and nothing else of the call:
+// chat_template_kwargs (SGLang, vLLM and llama.cpp hand it to the chat
+// template: Qwen's enable_thinking and reasoning_effort), reasoning_effort on
+// the top level (the OpenAI API; Qwen3.8 on SGLang) and reasoning
+// (OpenRouter's effort/enabled/max_tokens/exclude object). An allowlist, not
+// a denylist: an engine reads many more keys that change a call past its
+// thinking — SGLang's separate_reasoning (false puts the trace into the
+// content), its structured-output and stop keys, output caps under other
+// names, sampling — and a new one would pass a list of the known bad ones.
+// A wire that switches thinking under another key needs it added here, with
+// a test.
+var thinkingOverlayKeys = map[string]bool{"chat_template_kwargs": true, "reasoning_effort": true, "reasoning": true}
+
+// validateThinking checks every model_map entry's thinking object
+// (thinking.go): only on an openai-wire row (the overlays are OpenAI body
+// keys; the ollama and anthropic wires have their own think/effort fields),
+// levels named by stage, each an object of thinkingOverlayKeys without a
+// credential key, an off level next to any level that thinks (the way back:
+// the web chat's rerun without thinking writes it — the reasoning-off object
+// alone is ignored by SGLang), callers from ThinkingCallers with a stage the
+// levels serve.
+func validateThinking(b *Backend) (errs []FieldError) {
+	for _, role := range slices.Sorted(maps.Keys(b.ModelMap)) {
+		t := b.ModelMap[role].Thinking
+		if t == nil {
+			continue
+		}
+		bad := func(format string, args ...any) {
+			errs = append(errs, FieldError{"model_map", fmt.Sprintf("role %q: thinking.", role) + fmt.Sprintf(format, args...)})
+		}
+		if b.Protocol != ProtocolOpenAI {
+			bad("levels need an openai-wire row (protocol %q)", b.Protocol)
+			continue
+		}
+		for _, stage := range slices.Sorted(maps.Keys(t.Levels)) {
+			overlay := t.Levels[stage]
+			switch {
+			case !ThinkingStage(stage):
+				bad("levels: %q is no stage (off, on, %s)", stage, strings.Join(ThinkingEfforts, ", "))
+			case overlay == nil:
+				bad("levels.%s must be an object", stage)
+			default:
+				for _, k := range slices.Sorted(maps.Keys(overlay)) {
+					if !thinkingOverlayKeys[k] {
+						bad("levels.%s.%s: a thinking level sets only chat_template_kwargs, reasoning_effort and reasoning", stage, k)
+					}
+				}
+				if hit := findCredentialKeyDeep(overlay); hit != "" {
+					bad("levels.%s: field %q has credential semantics", stage, hit)
+				}
+			}
+		}
+		if _, off := t.Levels[ThinkingOff]; !off && t.CanThink() {
+			bad("levels.off is required next to a level that thinks (an empty object: the row's default does not think)")
+		}
+		for _, caller := range slices.Sorted(maps.Keys(t.Callers)) {
+			stage := t.Callers[caller]
+			switch {
+			case !ThinkingCaller(caller):
+				bad("callers: %q takes no stage from a row (callers: %s)", caller, strings.Join(ThinkingCallers, ", "))
+			case !ThinkingStage(stage):
+				bad("callers.%s: %q is no stage", caller, stage)
+			default:
+				if _, ok := t.Select(stage); !ok {
+					bad("callers.%s: no level serves %q", caller, stage)
+				}
+			}
+		}
+	}
+	return errs
+}
+
+// findCredentialKeyDeep is findCredentialBodyKey that also walks arrays: a
+// thinking level is a new carrier and is checked in full; extra_body keeps
+// its own walk.
+func findCredentialKeyDeep(v any) string {
+	switch t := v.(type) {
+	case map[string]any:
+		for _, k := range slices.Sorted(maps.Keys(t)) {
+			if bodyCredentialKeys[strings.ToLower(k)] {
+				return k
+			}
+			if hit := findCredentialKeyDeep(t[k]); hit != "" {
+				return k + "." + hit
+			}
+		}
+	case []any:
+		for i, e := range t {
+			if hit := findCredentialKeyDeep(e); hit != "" {
+				return fmt.Sprintf("[%d].%s", i, hit)
+			}
+		}
+	}
+	return ""
 }
 
 // positiveInteger reports whether a decoded limits value is an integer

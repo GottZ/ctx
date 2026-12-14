@@ -228,7 +228,7 @@ func validateToBackend(ctx context.Context, q Querier, backendName, toModel stri
 	if scope != backends.GlobalScope {
 		return ErrBackendNotGlobalScoped
 	}
-	modelMap, err := backends.ParseModelMap(modelMapRaw)
+	modelMap, err := backends.ReadModelMap(backendName, modelMapRaw)
 	if err != nil {
 		return fmt.Errorf("embedmigration: create: parse backend %q model_map: %w", backendName, err)
 	}

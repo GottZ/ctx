@@ -205,6 +205,16 @@ func (r *Router) available(role string) bool {
 	return r.Pool.TrustCeilings(role).For(r.Tenant) >= backends.SensPublic.Rank()
 }
 
+// asCaller is opts naming the dream stage's llmlog pipeline as its caller:
+// a row's thinking.callers keys a stage on it (llm.Options.ApplyThinking).
+// The decide calls name none on purpose — they read the first generated
+// token, where a stage that thinks would put a reasoning token — and stay at
+// the row's default even when their pipeline has a stage.
+func asCaller(opts llm.Options, pipeline string) llm.Options {
+	opts.Caller = pipeline
+	return opts
+}
+
 // chat is the call of the four dream stages that PARSE their answer (eval,
 // keywords, recurrence, temporal). Whether it asks the backend for JSON mode
 // follows config dream.json_mode via wantJSONMode — strict (the default) is

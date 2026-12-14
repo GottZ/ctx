@@ -389,7 +389,7 @@ func scanBackend(rows pgx.Rows) (Backend, error) {
 		b.NumCtx = *numCtx
 	}
 	var err error
-	if b.ModelMap, err = ParseModelMap(modelMap); err != nil {
+	if b.ModelMap, err = ReadModelMap(b.Name, modelMap); err != nil {
 		return b, fmt.Errorf("backend %s: model_map: %w", b.Name, err)
 	}
 	if err = unmarshalInto(timeouts, &b.Timeouts); err != nil {
@@ -419,8 +419,39 @@ func unmarshalInto[T any](raw []byte, dst *T) error {
 
 // ParseModelMap normalizes the model_map JSONB: values are either the string
 // short form "model-id" or the ModelSpec object form. Exported because the
-// API validation parses candidate payloads through the same code path.
+// API validation parses candidate payloads through the same code path — and
+// that parse is strict: an entry field of the wrong JSON type is an error.
 func ParseModelMap(raw []byte) (map[string]ModelSpec, error) {
+	return parseModelMap(raw, nil)
+}
+
+// specStrict is the part of a model_map entry a stored row's read
+// (ReadModelMap) keeps strict: model and params, as they always were. The
+// fields added after them — thinking — are dropped when their JSON has the
+// wrong type, instead of failing the row: a release without them ignored
+// them, so a value written with psql past the validation took nothing down
+// then and must not now. A new optional entry field is read in
+// readSpecTolerant the way thinking is.
+type specStrict struct {
+	Model  string         `json:"model"`
+	Params map[string]any `json:"params,omitempty"`
+}
+
+// ReadModelMap is ParseModelMap for a stored row (the pool's scan, the embed
+// migration's and cutover's reads of context_backends): an optional field
+// value of the wrong JSON type is dropped from its entry, with a warning that
+// names the row, the role and the field, instead of failing the row — and,
+// in the pool, the Reload of every row (the first scan error ends it: a boot
+// would start with an empty pool). Everything else fails as in ParseModelMap.
+func ReadModelMap(row string, raw []byte) (map[string]ModelSpec, error) {
+	return parseModelMap(raw, func(role, field string, err error) {
+		slog.Warn("backends: model_map entry field of the wrong type dropped on read — fix the row through backend-update",
+			"backend", row, "role", role, "field", field, "error", err)
+	})
+}
+
+// parseModelMap is the parse of both; dropped nil is the strict one.
+func parseModelMap(raw []byte, dropped func(role, field string, err error)) (map[string]ModelSpec, error) {
 	if len(raw) == 0 {
 		return nil, nil
 	}
@@ -436,12 +467,39 @@ func ParseModelMap(raw []byte) (map[string]ModelSpec, error) {
 			continue
 		}
 		var spec ModelSpec
-		if err := json.Unmarshal(v, &spec); err != nil {
+		err := json.Unmarshal(v, &spec)
+		if err != nil && dropped != nil {
+			spec, err = readSpecTolerant(v, func(field string, err error) { dropped(role, field, err) })
+		}
+		if err != nil {
 			return nil, fmt.Errorf("role %q: neither string nor {model,params} object", role)
 		}
 		out[role] = spec
 	}
 	return out, nil
+}
+
+// readSpecTolerant reads the entry v into a ModelSpec with a thinking of the
+// wrong JSON type dropped (reported to dropped) instead of failing it. model
+// and params are decoded from v's own bytes into specStrict — the same key
+// matching as the full decode, a repeated key in another letter case read as
+// on a release without thinking — and thinking on its own; a model or params
+// of the wrong type fails the entry.
+func readSpecTolerant(v json.RawMessage, dropped func(field string, err error)) (ModelSpec, error) {
+	var strict specStrict
+	if err := json.Unmarshal(v, &strict); err != nil {
+		return ModelSpec{}, err
+	}
+	spec := ModelSpec{Model: strict.Model, Params: strict.Params}
+	var optional struct {
+		Thinking *ThinkingSpec `json:"thinking"`
+	}
+	if err := json.Unmarshal(v, &optional); err != nil {
+		dropped("thinking", err)
+	} else {
+		spec.Thinking = optional.Thinking
+	}
+	return spec, nil
 }
 
 // Snapshot returns the current immutable backend list. Readers dereference

@@ -1000,6 +1000,7 @@ func Synthesize(ctx context.Context, db *pgxpool.Pool, bpool *backends.Pool, quo
 		})
 	}
 
+	baseOpts.Caller = "query-synthesize" // the identity a row's thinking.callers keys on
 	resp, served, attempts, err := ChatChain(ctx, chain, backends.RoleSynthesis,
 		systemPrompt, userPrompt, baseOpts, "", ChatTimeout, PoolReporter(bpool), adm)
 

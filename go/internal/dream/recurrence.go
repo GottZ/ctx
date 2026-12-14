@@ -213,7 +213,7 @@ func confirmRecurrence(ctx context.Context, pool *pgxpool.Pool, r *Router, opts 
 
 	start := time.Now()
 	resp, served, attempts, err := r.chat(ctx, backends.RoleDream, required,
-		systemPrompt, userPrompt, opts, DreamTimeout)
+		systemPrompt, userPrompt, asCaller(opts, "dream-recurrence"), DreamTimeout)
 	entry.Duration = time.Since(start)
 	entry.Err = err
 	r.applyChainTelemetry(entry, backends.RoleDream, required, served, resp, attempts, err)

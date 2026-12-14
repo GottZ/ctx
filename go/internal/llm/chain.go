@@ -228,6 +228,9 @@ func ChatChainVia(ctx context.Context, call ChatFunc, chain []backends.Backend, 
 		opts, think := applyModelParams(baseOpts, spec.Params, &resolved)
 		resolved.Model = spec.Model
 		resolved.Think = thinkModeOf(think)
+		// The caller's thinking stage on THIS row (its thinking.callers):
+		// rows of one chain write a stage differently, or not at all.
+		opts.ApplyThinking(spec)
 		timeout := b.TimeoutFor(role, defTimeout)
 
 		// MW3 admission: one lease per attempt on the attempt's physical
@@ -814,8 +817,10 @@ func (c ChainCall) Do(ctx context.Context, db *pgxpool.Pool, adm Admission) (*Ch
 		}
 	}
 
+	opts := c.Opts
+	opts.Caller = c.Pipeline // the identity a row's thinking.callers keys on
 	resp, served, attempts, err := ChatChainVia(ctx, c.chatFunc(), chain, c.Role,
-		c.System, c.User, c.Opts, c.DefTimeout, PoolReporter(c.Pool), adm)
+		c.System, c.User, opts, c.DefTimeout, PoolReporter(c.Pool), adm)
 
 	if err != nil && len(attempts) == 0 && IsAdmissionError(err) {
 		// Never admitted, no wire contact: no regular llmlog row
