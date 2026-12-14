@@ -219,7 +219,16 @@ func cgTables() []cgTable {
 		{"streamOptionsKeys", streamOptionsKeys, func(k string) cgSlot {
 			return free("stream_options", 2, func(v string) string { return `{"` + k + `":` + v + `}` })
 		}},
-		{"free", []string{"stream_options.*", "reasoning.*", "logit_bias.*", "stop.*"}, func(k string) cgSlot {
+		// The thinking request (thinking.go): the members of reasoning and of
+		// chat_template_kwargs are read, by a walk over each object
+		// (checkHull); their other members stay unread ("free" below).
+		{"reasoningKeys", reasoningKeys, func(k string) cgSlot {
+			return free("reasoning", 2, func(v string) string { return `{"` + k + `":` + v + `}` })
+		}},
+		{"templateKeys", templateKeys, func(k string) cgSlot {
+			return free("chat_template_kwargs", 2, func(v string) string { return `{"` + k + `":` + v + `}` })
+		}},
+		{"free", []string{"stream_options.*", "reasoning.*", "chat_template_kwargs.*", "logit_bias.*", "stop.*"}, func(k string) cgSlot {
 			switch k {
 			case "stop.*":
 				return free("stop", 2, func(v string) string { return `[` + v + `]` })
@@ -471,7 +480,7 @@ func TestClassGateBytesPerParseOnAStream(t *testing.T) {
 // table moves them (and asks for a look at its body), a key left out of the
 // gate moves them too.
 const (
-	cgKeyCount   = 81 // 80 on FOLGE-P; + stream_options.include_usage (W02-08)
+	cgKeyCount   = 88 // 80 on FOLGE-P; + stream_options.include_usage (W02-08); + reasoning (4), chat_template_kwargs (2) and its free members (thinking)
 	cgComboCount = cgKeyCount * 9
 )
 
@@ -486,6 +495,8 @@ var cgNotKeyTables = map[string]string{
 	"visionPrefixes":       "value table of an image_url's data URL prefix, compared in place",
 	"usageKeys":            "response side (rewrite.go): the usage object of an upstream answer",
 	"reasoningMessageKeys": "response side (rewrite.go): reasoning members of an upstream answer's message",
+	"normalReasoningKeys":  "response side (rewrite.go): the names the normal reasoning view writes an upstream trace under",
+	"thinkingKeys":         "the three thinking keys of ctxKeys in sort order (thinking.go), named in X-Ctx-Ignored-Params for a reasoning-off alias",
 	// The stream rewrite (W02-08) reads three tables of an upstream chunk.
 	"streamDeltaKeys":   "response side (rewrite.go): the generated text fields of an upstream stream chunk's delta, which the stream's estimate counts",
 	"nullableDeltaKeys": "response side (rewrite.go): the delta keys the stream schema allows as null in an upstream stream chunk",

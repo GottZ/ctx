@@ -12,7 +12,10 @@ package oai
 // FOLGE-P replaced. W02-08 hardening 4 (F5-1) narrowed that hunk to what
 // root 829a45ec answers without a stream: include_usage is read only when
 // stream is true (stream sorts before stream_options); otherwise
-// stream_options only has to be an object, as on 4839a958.
+// stream_options only has to be an object, as on 4839a958. The thinking
+// request (PR "gateway thinking", thinking.go) is the third such hunk:
+// reasoning, reasoning_effort and chat_template_kwargs read, decoded here
+// (baseThinking), where the parse walks them in place.
 
 import (
 	"bytes"
@@ -78,6 +81,7 @@ var basePassKeys = map[string]baseJSONKind{
 var baseCtxKeys = map[string]bool{
 	"model": true, "messages": true, "stream": true, "stream_options": true, "max_tokens": true,
 	"max_completion_tokens": true, "n": true, "service_tier": true, "reasoning": true, "reasoning_effort": true,
+	"chat_template_kwargs": true,
 }
 
 // baseDropKeys are removed and named in X-Ctx-Ignored-Params (§4.5 class DROP):
@@ -87,7 +91,7 @@ var baseCtxKeys = map[string]bool{
 // (design/02 §5 B1). modalities is dropped only as ["text"] (its default);
 // anything else is REJECT (baseParseTopLevel).
 var baseDropKeys = map[string]bool{
-	"priority": true, "chat_template_kwargs": true, "user": true, "safety_identifier": true,
+	"priority": true, "user": true, "safety_identifier": true,
 	"prompt_cache_key": true, "prompt_cache_retention": true, "prompt_cache_options": true,
 	"metadata": true, "store": true, "verbosity": true, "moderation": true,
 	"rid": true, "request_id": true, "id_slot": true, "cache_prompt": true, "lora": true, "lora_path": true,
@@ -137,6 +141,190 @@ type baseChatRequest struct {
 	serviceTier  string
 	ignored      []string
 	messageCount int
+	thinking     baseThinking
+}
+
+// baseThinking is the thinking request, decoded (thinking.go's rules).
+type baseThinking struct {
+	decided, on        bool
+	from               string
+	effort, effortFrom string
+	exclude, budget    bool
+	named              map[string]bool
+}
+
+var (
+	baseThinkingEfforts = []string{"none", "minimal", "low", "medium", "high", "xhigh"}
+	baseTemplateEfforts = []string{"off", "none", "minimal", "low", "medium", "high", "xhigh"}
+)
+
+func (t *baseThinking) toggle(param string, on bool) *paramError {
+	if !t.decided {
+		t.decided, t.on, t.from = true, on, param
+		return nil
+	}
+	if t.on != on {
+		return unsupportedValue(param, "conflicts with "+t.from)
+	}
+	return nil
+}
+
+func (t *baseThinking) setEffort(param, e string) *paramError {
+	if e == "none" || e == "off" {
+		return t.toggle(param, false)
+	}
+	if t.effort != "" && t.effort != e {
+		return unsupportedValue(param, "conflicts with "+t.effortFrom)
+	}
+	if perr := t.toggle(param, true); perr != nil {
+		return perr
+	}
+	t.effort, t.effortFrom = e, param
+	return nil
+}
+
+func (t *baseThinking) note(k string) {
+	if t.named == nil {
+		t.named = map[string]bool{}
+	}
+	t.named[k] = true
+}
+
+// stage is "", off, on or the effort.
+func (t *baseThinking) stage() string {
+	switch {
+	case !t.decided:
+		return ""
+	case !t.on:
+		return "off"
+	case t.effort != "":
+		return t.effort
+	}
+	return "on"
+}
+
+func baseEffortOf(param string, v json.RawMessage, allowed []string) (string, *paramError) {
+	var s string
+	if err := json.Unmarshal(v, &s); err != nil {
+		return "", invalidType(param, "a string")
+	}
+	if !slices.Contains(allowed, s) {
+		return "", unsupportedValue(param, "must be one of "+strings.Join(allowed, ", "))
+	}
+	return s, nil
+}
+
+// baseBoolOf: nil (absent) and null are not set.
+func baseBoolOf(param string, v json.RawMessage) (val, set bool, perr *paramError) {
+	if v == nil || baseIsNull(v) {
+		return false, false, nil
+	}
+	if err := json.Unmarshal(v, &val); err != nil {
+		return false, false, invalidType(param, "a boolean")
+	}
+	return val, true, nil
+}
+
+func (req *baseChatRequest) readThinking(k string, v json.RawMessage) *paramError {
+	t := &req.thinking
+	switch k {
+	case "reasoning_effort":
+		e, perr := baseEffortOf(k, v, baseThinkingEfforts)
+		if perr != nil {
+			return perr
+		}
+		t.note(k)
+		return t.setEffort(k, e)
+	case "reasoning":
+		var vals [4][]byte
+		isObject, perr := baseCheckHull(k, -1, v, []string{"effort", "enabled", "exclude", "max_tokens"}, vals[:])
+		if perr != nil {
+			return perr
+		}
+		if !isObject {
+			return invalidType(k, "an object")
+		}
+		if vals[0] != nil && !baseIsNull(vals[0]) {
+			e, perr := baseEffortOf("reasoning.effort", vals[0], baseThinkingEfforts)
+			if perr != nil {
+				return perr
+			}
+			t.note(k)
+			if perr := t.setEffort("reasoning.effort", e); perr != nil {
+				return perr
+			}
+		}
+		on, set, perr := baseBoolOf("reasoning.enabled", vals[1])
+		if perr != nil {
+			return perr
+		}
+		if set {
+			t.note(k)
+			if perr := t.toggle("reasoning.enabled", on); perr != nil {
+				return perr
+			}
+		}
+		ex, set, perr := baseBoolOf("reasoning.exclude", vals[2])
+		if perr != nil {
+			return perr
+		}
+		if set {
+			t.note(k)
+			t.exclude = ex
+		}
+		if vals[3] != nil && !baseIsNull(vals[3]) {
+			var n int
+			if err := json.Unmarshal(vals[3], &n); err != nil || !baseHasKind(vals[3], baseKindInteger) {
+				return invalidType("reasoning.max_tokens", "an integer")
+			}
+			if n < 1 {
+				return unsupportedValue("reasoning.max_tokens", "must be at least 1")
+			}
+			t.note(k)
+			t.budget = true
+			return t.toggle("reasoning.max_tokens", true)
+		}
+	case "chat_template_kwargs":
+		var vals [2][]byte
+		isObject, perr := baseCheckHull(k, -1, v, []string{"enable_thinking", "reasoning_effort"}, vals[:])
+		if perr != nil {
+			return perr
+		}
+		if !isObject {
+			return invalidType(k, "an object")
+		}
+		known := 0
+		if vals[0] != nil {
+			known++
+			on, set, perr := baseBoolOf("chat_template_kwargs.enable_thinking", vals[0])
+			if perr != nil {
+				return perr
+			}
+			if set {
+				t.note(k)
+				if perr := t.toggle("chat_template_kwargs.enable_thinking", on); perr != nil {
+					return perr
+				}
+			}
+		}
+		if vals[1] != nil {
+			known++
+			if !baseIsNull(vals[1]) {
+				e, perr := baseEffortOf("chat_template_kwargs.reasoning_effort", vals[1], baseTemplateEfforts)
+				if perr != nil {
+					return perr
+				}
+				t.note(k)
+				if perr := t.setEffort("chat_template_kwargs.reasoning_effort", e); perr != nil {
+					return perr
+				}
+			}
+		}
+		if baseObjectMembers(v) > known {
+			req.ignored = append(req.ignored, k)
+		}
+	}
+	return nil
 }
 
 // baseParseTopLevel is the alias-independent half of the parse: JSON, the class
@@ -237,14 +425,8 @@ func (req *baseChatRequest) readCTX(k string, v json.RawMessage) *paramError {
 				return invalidType(k+".include_usage", "a boolean")
 			}
 		}
-	case "reasoning":
-		if !baseHasKind(v, baseKindObject) {
-			return invalidType(k, "an object")
-		}
-	case "reasoning_effort":
-		if !baseHasKind(v, baseKindString) {
-			return invalidType(k, "a string")
-		}
+	case "reasoning", "reasoning_effort", "chat_template_kwargs":
+		return req.readThinking(k, v)
 	case "service_tier":
 		if err := json.Unmarshal(v, &req.serviceTier); err != nil {
 			return invalidType(k, "a string")
@@ -304,6 +486,16 @@ func (req *baseChatRequest) parsePolicy(l policyLimits) *paramError {
 	}
 	req.messages = msgs.raw
 	req.messageCount = msgs.count
+	if l.reasoningPinnedOff {
+		for _, k := range []string{"chat_template_kwargs", "reasoning", "reasoning_effort"} {
+			if req.thinking.named[k] {
+				req.ignored = append(req.ignored, k)
+			}
+		}
+		req.thinking = baseThinking{}
+	} else if req.thinking.budget {
+		req.ignored = append(req.ignored, "reasoning.max_tokens")
+	}
 	req.ignored = append(req.ignored, dropped...)
 	slices.Sort(req.ignored)
 	req.ignored = slices.Compact(req.ignored)

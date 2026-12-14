@@ -256,7 +256,6 @@ func TestChatRequiredParameters(t *testing.T) {
 // a subkey of a CTX key and not listed here.
 var pgDropValues = map[string]string{
 	"priority":               `10`,
-	"chat_template_kwargs":   `{"enable_thinking":true}`,
 	"user":                   `"user-1"`,
 	"safety_identifier":      `"sid-1"`,
 	"prompt_cache_key":       `"pck-1"`,
@@ -901,8 +900,11 @@ func TestChatAcceptsCtxBBodies(t *testing.T) {
 		if miss := pgMissing(sent, "chat_template_kwargs", "repetition_penalty"); miss != nil {
 			t.Fatalf("ctx-B's body lacks %v (body %v)", miss, sent)
 		}
-		if ignored != "chat_template_kwargs" {
-			t.Errorf("X-Ctx-Ignored-Params = %q, want chat_template_kwargs (DROP, never 400)", ignored)
+		// Since the gateway reads the thinking request (thinking.go), ctx-B's
+		// chat_template_kwargs {"enable_thinking":false} is its request for
+		// off: read, nothing ignored, the row's default upstream.
+		if ignored != "" {
+			t.Errorf("X-Ctx-Ignored-Params = %q, want none (enable_thinking is read as the request for off)", ignored)
 		}
 		up := pgServed(t, chatAnswer{status: http.StatusOK}, u, before)
 		if _, ok := up["chat_template_kwargs"]; ok {

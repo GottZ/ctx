@@ -86,12 +86,14 @@ var passKeys = map[string]jsonKind{
 
 // ctxKeys are read and overlaid by ctx (§4.5 class CTX): the client's value
 // never reaches the wire as sent (llm.BuildUpstreamBody drops them and
-// writes its frame). reasoning is the OpenRouter extension ctx-B sends on
-// every stream (L7) — accepted, never forwarded; the alias policy decides
-// (design/02 §3.2 reasoning, RC-B-INDEX Q15).
+// writes its frame). reasoning, reasoning_effort and chat_template_kwargs
+// are the consumer's thinking request (thinking.go): read, then written on
+// the row's wire by its thinking levels — the alias policy decides whether
+// they count (design/02 §3.2 reasoning).
 var ctxKeys = map[string]bool{
 	"model": true, "messages": true, "stream": true, "stream_options": true, "max_tokens": true,
 	"max_completion_tokens": true, "n": true, "service_tier": true, "reasoning": true, "reasoning_effort": true,
+	"chat_template_kwargs": true,
 }
 
 // dropKeys are removed and named in X-Ctx-Ignored-Params (§4.5 class DROP):
@@ -101,7 +103,7 @@ var ctxKeys = map[string]bool{
 // (design/02 §5 B1). modalities is dropped only as ["text"] (its default);
 // anything else is REJECT (parseTopLevel).
 var dropKeys = map[string]bool{
-	"priority": true, "chat_template_kwargs": true, "user": true, "safety_identifier": true,
+	"priority": true, "user": true, "safety_identifier": true,
 	"prompt_cache_key": true, "prompt_cache_retention": true, "prompt_cache_options": true,
 	"metadata": true, "store": true, "verbosity": true, "moderation": true,
 	"rid": true, "request_id": true, "id_slot": true, "cache_prompt": true, "lora": true, "lora_path": true,
@@ -240,6 +242,7 @@ type chatRequest struct {
 	serviceTier  string
 	ignored      []string
 	messageCount int
+	thinking     thinkingRequest // reasoning, reasoning_effort, chat_template_kwargs (thinking.go)
 
 	// modelOverlong: the raw model value is past modelRawMax — not
 	// decoded, model stays empty and Resolve finds no alias for it.
@@ -386,13 +389,11 @@ func (req *chatRequest) readCTX(k string, v json.RawMessage) *paramError {
 	case "stream_options":
 		return req.readStreamOptions(v)
 	case "reasoning":
-		if !hasKind(v, kindObject) {
-			return invalidType(k, "an object")
-		}
+		return req.readReasoning(v)
 	case "reasoning_effort":
-		if !hasKind(v, kindString) {
-			return invalidType(k, "a string")
-		}
+		return req.readReasoningEffort(v)
+	case "chat_template_kwargs":
+		return req.readTemplateKwargs(v)
 	case "service_tier":
 		s, ok := stringContent(v)
 		if !ok {
@@ -523,6 +524,9 @@ type policyLimits struct {
 	// visionRefusal is the detail of an image part's refusal: the cause
 	// named (FOLGE-Z §3) — the policy, or the chain of the alias.
 	visionRefusal string
+	// reasoningPinnedOff: the alias's policy says reasoning off — the
+	// request's thinking keys are ignored (applyThinkingPolicy).
+	reasoningPinnedOff bool
 	// image, when set, records the first accepted image part (its message
 	// and part index) — the request's chain is then narrowed to the rows
 	// that reported vision (FOLGE-Z, chatCall.visionChain). nil: not
@@ -556,6 +560,7 @@ func limitsOf(a modelalias.Alias, s Settings) policyLimits {
 		logitBiasMaxEntries:    optOr(p.LogitBiasMaxEntries, modelalias.DefaultLogitBiasMaxEntries),
 		stopMaxEntries:         optOr(p.StopMaxEntries, modelalias.DefaultStopMaxEntries),
 		visionMaxBytes:         optOr(p.VisionMaxBytes, modelalias.DefaultVisionMaxBytes),
+		reasoningPinnedOff:     reasoningPinnedOff(a),
 	}
 	// FOLGE-Z Z2: policy.vision decides when set; unset, the chain's probe
 	// answer resolved at the registry's load (modelalias.DoorVision).
@@ -634,6 +639,7 @@ func (req *chatRequest) parsePolicy(l policyLimits, grow func(n int64) bool) *pa
 		req.messages = rewriteMessages(req.messages, msgs.size)
 	}
 	req.messageCount = msgs.count
+	req.applyThinkingPolicy(l.reasoningPinnedOff)
 	req.ignored = append(req.ignored, dropped...)
 	slices.Sort(req.ignored)
 	req.ignored = slices.Compact(req.ignored)

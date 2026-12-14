@@ -27,7 +27,7 @@ func TestRewriteChunkIntoReusesItsBuffer(t *testing.T) {
 		runtime.ReadMemStats(&a)
 		var dst []byte
 		for range k {
-			sc, err := rewriteChunkInto(dst, chunk, "chatcmpl-x", 1700000000, "chat", "", false, true, roles)
+			sc, err := rewriteChunkInto(dst, chunk, "chatcmpl-x", 1700000000, "chat", "", reasoningVerbatim, true, roles)
 			if err != nil || sc.skip {
 				t.Fatalf("rewrite: %v skip=%v", err, sc.skip)
 			}

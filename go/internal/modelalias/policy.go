@@ -10,9 +10,11 @@ import (
 	"strconv"
 )
 
-// Reasoning is the policy value of "reasoning" (design/02 §3.2): off drops a
-// client's reasoning request and pins the row's own state; passthrough
-// forwards it.
+// Reasoning is the policy value of "reasoning" (design/02 §3.2): off ignores
+// a client's thinking request and pins the row's own state; passthrough —
+// and an unset policy — take the client's request (internal/oai, thinking.go).
+// Without a request, unset answers without the reasoning trace and
+// passthrough with the trace as the engine sent it.
 type Reasoning string
 
 const (
