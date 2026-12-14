@@ -178,7 +178,7 @@ internal/modelkey/modelkey.go	Key.LogValue	# Hint-Darstellung für slog (LogValu
 internal/modelkey/modelkey.go	Key.String	# Hint-Darstellung für fmt %v/%s und jeden Stringer-Verbraucher (W01-2 Abweichung b; den Leak-Schutz trägt der Pointer in Key, gepinnt in TestKeyRendersAsHint). Nur implizit erreichbar: rot wird die Zeile erst, wenn ein Produktionspfad einen Key in ein Interface gibt — dann zuerst diesen Pfad prüfen (TestKeyNeverPrintsBody deckt die Ausgabe), dann löschen
 internal/promptguard/promptguard.go	Canonicalize	# Nonce zu Null-Nonce für den Fixture-Determinismus der Prompt-Golden; 26 Aufrufe in 8 _test.go
 internal/prompts/prompts.go	All	# Nur prompts_test.go:52/85/125: Registry-Vollständigkeit und Sortierung; Prod stempelt über Register
-internal/prompts/prompts.go	Lookup	# Nur prompts_test.go:103 und completeness_test.go:534/611: ID-zu-Identity-Probe der Registry-Gates
+internal/prompts/prompts.go	AllVariants	# Nur prompts_test.go und llm/variants_test.go: Vollständigkeit des Fassungs-Registers; Prod fragt je Body (Variants, LookupVariant)
 internal/recall/recall.go	RunOnce	# Default-Hooks-Fassade; Prod ruft RunOnceWithHooks (events/recall_check.go:174), Test degradation_it:79
 internal/recblocks/recblocks.go	Decompose	# #575: the whole decomposition — the reference against which the package tests and FuzzDecompose hold DecomposeWindow and Find; production reads a page (DecomposeWindow) or one block (Find)
 internal/recblocks/recblocks.go	keepAll.keep	# #575: Decompose's keeper (keep every block), alive with Decompose

@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/GottZ/ctx/internal/prompts"
 	"github.com/GottZ/ctx/internal/ssrfguard"
 )
 
@@ -144,6 +145,7 @@ func ValidateBackend(b *Backend) (warnings []string, errs []FieldError) {
 	errs = append(errs, e...)
 	errs = append(errs, validateCarriers(b)...)
 	errs = append(errs, validateThinking(b)...)
+	errs = append(errs, validatePrompts(b)...)
 	errs = append(errs, validateAnthropic(b)...)
 	errs = append(errs, validateForeignLoadProbe(b)...)
 	errs = append(errs, validateDispatchExternalLimits(b)...)
@@ -747,6 +749,41 @@ func findCredentialKeyDeep(v any) string {
 		}
 	}
 	return ""
+}
+
+// validatePrompts checks every model_map entry's prompts object
+// (ModelSpec.Prompts): each key a prompt body this binary registers, each
+// value one of that body's variants (prompts.RegisterVariant). The register
+// is filled by the init of the packages that own the bodies; every binary
+// that serves the backend API links all of them (the handler imports the
+// pipelines), and one that did not would refuse a pick rather than store a
+// name it cannot resolve. Any protocol: a variant is text, not a wire field.
+func validatePrompts(b *Backend) (errs []FieldError) {
+	for _, role := range slices.Sorted(maps.Keys(b.ModelMap)) {
+		picks := b.ModelMap[role].Prompts
+		for _, id := range slices.Sorted(maps.Keys(picks)) {
+			variant := picks[id]
+			bad := func(format string, args ...any) {
+				errs = append(errs, FieldError{"model_map", fmt.Sprintf("role %q: prompts.", role) + fmt.Sprintf(format, args...)})
+			}
+			if _, ok := prompts.Lookup(id); !ok {
+				bad("%s: no prompt body has this id", id)
+				continue
+			}
+			if _, ok := prompts.LookupVariant(id, variant); !ok {
+				names := []string{}
+				for _, v := range prompts.Variants(id) {
+					names = append(names, v.Variant)
+				}
+				if len(names) == 0 {
+					bad("%s: the body has no variants", id)
+					continue
+				}
+				bad("%s: %q is no variant of it (variants: %s)", id, variant, strings.Join(names, ", "))
+			}
+		}
+	}
+	return errs
 }
 
 // positiveInteger reports whether a decoded limits value is an integer

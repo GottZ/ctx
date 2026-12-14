@@ -83,11 +83,19 @@ func BenchParseRecurrenceResponse(raw string) (verdict, pattern string, confiden
 // Decide-Modus (2026-09-20): Shims für die goldbench-Achsen links-decide und
 // recurrence-decide, damit die Achse exakt die Produktions-Abbildung misst.
 
-// BenchBuildDecideEvalPrompt baut das paarweise Decide-Prompt der dream-eval-
-// Pipeline (decide_eval.go, buildDecideEvalPrompt) — inklusive Nonce, exakt
-// wie in Produktion.
-func BenchBuildDecideEvalPrompt(source, cand BlockInfo) (system, user string) {
-	return buildDecideEvalPrompt(source, cand)
+// BenchBuildDecideEvalPromptVariant baut das paarweise Decide-Prompt der
+// dream-eval-Pipeline (decide_eval.go, buildDecideEvalPrompt) — inklusive
+// Nonce, exakt wie in Produktion — mit der Fassung variant des Bodys
+// (prompts.RegisterVariant, "" = der Body selbst): das Prompt, das die
+// Produktion einer Zeile sendet, die diese Fassung in model_map prompts
+// wählt. ok=false, wenn der Body die Fassung nicht hat.
+func BenchBuildDecideEvalPromptVariant(source, cand BlockInfo, variant string) (system, user string, ok bool) {
+	system, user, v := buildDecideEvalPrompt(source, cand)
+	if variant == "" {
+		return system, user, true
+	}
+	system, ok = v.Systems[variant]
+	return system, user, ok
 }
 
 // BenchDecideLinkLabels liefert das Antwort-Vokabular des Decide-Eval-Prompts

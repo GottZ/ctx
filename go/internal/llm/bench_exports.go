@@ -37,9 +37,18 @@ func BenchBuildClassifyUser(question, title, content string) string {
 	return buildClassifyUser(question, title, content)
 }
 
-// BenchTranslationSystemPrompt liefert den System-Prompt der
-// query-translate-Pipeline (translate.go:39).
-func BenchTranslationSystemPrompt() string { return translationSystemPrompt }
+// BenchTranslationSystemPromptVariant liefert den System-Prompt der
+// query-translate-Pipeline (translate.go) in der Fassung variant
+// (prompts.RegisterVariant, "" = der Body selbst): den Text, den eine Zeile
+// bekommt, die diese Fassung in model_map prompts wählt. ok=false, wenn der
+// Body die Fassung nicht hat.
+func BenchTranslationSystemPromptVariant(variant string) (string, bool) {
+	if variant == "" {
+		return translationSystemPrompt, true
+	}
+	s, ok := translationVariants.Systems[variant]
+	return s, ok
+}
 
 // BenchValidateTranslation prüft die Sicherheits-Constraints einer
 // Übersetzung wie TranslateQuery (translate.go:137).

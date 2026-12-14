@@ -78,6 +78,41 @@ Answer with exactly one letter and nothing else: A = supersedes, B = causal, C =
 var promptDecideEval = prompts.Register(
 	"dream.decideEvalSystemPrompt", "2026-09-20", "github.com/GottZ/ctx/internal/dream")
 
+// decideEvalSystemPromptNoneByDefault is the variant "none-by-default" of
+// decideEvalSystemPrompt (prompts.RegisterVariant; a backend row picks it in
+// its model_map entry's prompts). Two sentences differ, the label contract
+// does not: the default for a candidate that shares a broad field but no
+// specific topic is none instead of topical, and topical is no longer called
+// the common case. Measured 2026-12-13/14 on the goldbench link-decide slots
+// (76 cases, 380 slots, write gates and tie odds at their defaults): on a
+// model that answered topical for nearly every candidate it raised precision
+// from 0.51–0.54 to 0.75–0.77 at recall 0.87 (F1 0.64–0.68 -> 0.80–0.82); on a
+// model that already answered none in 271 of 380 slots it cut recall from
+// 0.87 to 0.54 (F1 0.80 -> 0.64). So it is a variant a row opts into, not a
+// new generation of the body.
+const decideEvalSystemPromptNoneByDefault = `Classify the relationship between a source block and ONE candidate block.
+
+Default: if you are not sure that both blocks treat the same specific topic, use none.
+
+Types:
+- supersedes: source contains a concrete specific fact that target explicitly corrects or replaces. VERY RARE — requires the source fact to be concretely wrong/obsolete AND target to state the authoritative replacement. Thematic update, newer timestamp, or general progress is NOT supersedes.
+- causal: source describes a concrete event, decision, or change whose occurrence enabled target to exist or take its current form. Source must meaningfully predate target. A decision followed by its implementation qualifies. Parallel activity or shared timeline alone does NOT.
+- factual: source SPECIFIES a concrete thing (parameter, rule, config, contract, spec) that target directly implements or uses. One-way SPEC→IMPL direction required. Peer-level blocks at the same abstraction are NOT factual — they are topical.
+- topical: both blocks treat the same specific topic substantively, and none of supersedes, causal or factual applies.
+- none: the candidate does not relate to the source in any of the above ways.
+
+Answer with exactly one letter and nothing else: A = supersedes, B = causal, C = factual, D = topical, E = none.`
+
+// promptDecideEvalNoneByDefault is the identity of the variant above.
+var promptDecideEvalNoneByDefault = prompts.RegisterVariant(
+	"dream.decideEvalSystemPrompt", "none-by-default", "2026-12-14", "github.com/GottZ/ctx/internal/dream")
+
+// decideEvalVariants are the variant bodies of decideEvalSystemPrompt by
+// name — what buildDecideEvalPrompt renders next to the body.
+var decideEvalVariants = map[string]string{
+	promptDecideEvalNoneByDefault.Variant: decideEvalSystemPromptNoneByDefault,
+}
+
 // decideLinkLabels is the answer vocabulary in prompt order; decideLinkTypes
 // maps each label to the relationship it stands for. "E" is the no-link
 // option and has no relationship.
@@ -179,8 +214,10 @@ func wantDecide(r *Router, stage decideStage) bool {
 
 // buildDecideEvalPrompt builds the pairwise prompt: the same header lines,
 // guard wraps and content caps as buildEvalPrompt (source MaxContentLen,
-// candidate MaxContentLen/2), one nonce binding both wraps and the rule.
-func buildDecideEvalPrompt(source, cand BlockInfo) (system, user string) {
+// candidate MaxContentLen/2), one nonce binding both wraps and the rule —
+// and the system prompt of every variant of the body (decideEvalVariants),
+// built with the same rule, for the rows that pick one.
+func buildDecideEvalPrompt(source, cand BlockInfo) (system, user string, variants *llm.PromptVariants) {
 	nonce := promptguard.NewNonce()
 
 	var b strings.Builder
@@ -198,7 +235,9 @@ func buildDecideEvalPrompt(source, cand BlockInfo) (system, user string) {
 		promptguard.GuardText(truncate(cand.Content, MaxContentLen/2))))
 	b.WriteString("\n</candidate>")
 
-	return decideEvalSystemPrompt + "\n\n" + promptguard.Rule(nonce), b.String()
+	rule := "\n\n" + promptguard.Rule(nonce)
+	render := func(body string) string { return body + rule }
+	return render(decideEvalSystemPrompt), b.String(), llm.RenderVariants(promptDecideEval.ID, decideEvalVariants, render)
 }
 
 // decisionToLink maps one decision to at most one link. The relationship is
@@ -327,7 +366,7 @@ func loadCandidateCreatedAt(ctx context.Context, pool *pgxpool.Pool, candidates 
 
 // decideOnePair is ONE decide wire call with its own llmlog row.
 func decideOnePair(ctx context.Context, pool *pgxpool.Pool, r *Router, source, cand BlockInfo, capped int) (Link, bool, error) {
-	system, user := buildDecideEvalPrompt(source, cand)
+	system, user, variants := buildDecideEvalPrompt(source, cand)
 	required := backends.MaxSensitivity(source.Sensitivity, cand.Sensitivity)
 
 	entry := newDreamEntry("dream-eval", system, user, []string{source.ID, cand.ID}, promptDecideEval)
@@ -339,12 +378,18 @@ func decideOnePair(ctx context.Context, pool *pgxpool.Pool, r *Router, source, c
 	defer func() { llmlog.Record(pool, entry.Slimmed(r.Devmode)) }()
 
 	start := time.Now()
-	// chatPlain: a JSON-mode grammar would forbid the bare letter.
+	// chatPlain: a JSON-mode grammar would forbid the bare letter. The
+	// variants ride along: each row of the walk gets the wording it picks
+	// (a fallback to a row without a pick gets the body), and the letter
+	// contract — labels, one token, logprobs — is the same in all of them.
+	opts := llm.DecideOptions()
+	opts.Variants = variants
 	resp, served, attempts, err := r.chatPlain(ctx, backends.RoleDream, required,
-		system, user, llm.DecideOptions(), DreamTimeout)
+		system, user, opts, DreamTimeout)
 	entry.Duration = time.Since(start)
 	entry.Err = err
 	r.applyChainTelemetry(entry, backends.RoleDream, required, served, resp, attempts, err)
+	llm.StampSentVariant(entry, variants, attempts)
 	if resp != nil {
 		entry.ResponseContent = resp.Message.Content
 		entry.CompletionTokens = resp.EvalCount

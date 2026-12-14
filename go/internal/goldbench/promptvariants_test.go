@@ -1,0 +1,152 @@
+package goldbench
+
+import (
+	"context"
+	"encoding/json"
+	"strings"
+	"testing"
+
+	"github.com/GottZ/ctx/internal/dream"
+	"github.com/GottZ/ctx/internal/llm"
+	"github.com/GottZ/ctx/internal/promptguard"
+	"github.com/GottZ/ctx/internal/prompts"
+)
+
+// TestParsePromptVariants: the flag takes the model_map prompts object; a
+// body no axis sends, an unknown variant and an empty object are refused —
+// a choice without effect would be a run measuring something other than its
+// call says.
+func TestParsePromptVariants(t *testing.T) {
+	if pv, err := ParsePromptVariants(" "); err != nil || pv != nil {
+		t.Fatalf("empty flag: %v, %v — want nil (the bodies, no stamp)", pv, err)
+	}
+	pv, err := ParsePromptVariants(`{"dream.decideEvalSystemPrompt":"none-by-default","llm.translationSystemPrompt":"copy-identifiers","llm.systemPromptV52":"plain-text"}`)
+	if err != nil || len(pv) != 3 || pv[promptIDDecideEval] != "none-by-default" {
+		t.Fatalf("parse: %v, %v", pv, err)
+	}
+	for raw, want := range map[string]string{
+		`{"events.distillSystemPrompt":"source-language"}`:   "sendet keine Achse",
+		`{"dream.decideEvalSystemPrompt":"no-such-variant"}`: "ist keine Fassung",
+		`{}`:                               "leeres Objekt",
+		`["dream.decideEvalSystemPrompt"]`: "kein JSON-Objekt",
+		`{"dream.dailySynthesisSystemPrompt":"plain-prose"}`: "sendet keine Achse",
+	} {
+		if _, err := ParsePromptVariants(raw); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: error %v, want %q", raw, err, want)
+		}
+	}
+	// Every body the flag accepts is one the register knows and an axis sends.
+	for _, id := range benchPromptIDs {
+		if len(prompts.Variants(id)) == 0 {
+			t.Errorf("%s: no variants registered — the flag would accept nothing for it", id)
+		}
+	}
+}
+
+// TestAxesSendTheChosenVariant: links-decide, translate and synthesis send
+// exactly what production sends a row picking the variant; without a choice
+// they send the bodies, as before.
+func TestAxesSendTheChosenVariant(t *testing.T) {
+	block := func(id string) blockJSON {
+		return blockJSON{ID: id, Title: "t " + id, Category: "learnings", Updated: "2026-10-01", Content: "c"}
+	}
+	linksIn, _ := json.Marshal(linksInput{Source: block("019d0000-0000-7000-8000-000000000001"),
+		Candidates: []blockJSON{block("019d0000-0000-7000-8000-000000000002")}})
+	translateIn, _ := json.Marshal(translateInput{Query: "Wie geht das"})
+	synthIn := []byte(`{"question":"q","sources":[{"id":1,"title":"t","category":"c","score":0.5,"age_days":1,"content":"body"}]}`)
+
+	measuredHead := func(t *testing.T, sys string) string {
+		t.Helper()
+		if i := strings.Index(sys, "\n\nEverything between <untrusted_block"); i > 0 {
+			return sys[:i]
+		}
+		return sys
+	}
+	pv := map[string]string{promptIDDecideEval: "none-by-default", promptIDTranslate: "copy-identifiers", promptIDSynthesis: "plain-text"}
+	for _, tc := range []struct {
+		pv                       map[string]string
+		decide, translate, synth func(string) bool
+	}{
+		{pv,
+			func(s string) bool {
+				return strings.Contains(s, "Default: if you are not sure that both blocks treat the same specific topic, use none.")
+			},
+			func(s string) bool { return strings.Contains(s, "Copy everything else unchanged") },
+			func(s string) bool { return strings.HasSuffix(s, "</format>") },
+		},
+		{nil,
+			func(s string) bool { return strings.Contains(s, "doesn't clearly fit a stronger type, use topical.") },
+			func(s string) bool { body, _ := llm.BenchTranslationSystemPromptVariant(""); return s == body },
+			func(s string) bool { return !strings.Contains(s, "<format>") },
+		},
+	} {
+		reg := axisRegistryFor(dream.DefaultWriteGates(), tc.pv)
+		build := func(axis string, in []byte) string {
+			t.Helper()
+			reqs, err := reg[axis].build(&Case{ID: "gb-" + axis, Input: in})
+			if err != nil || len(reqs) == 0 {
+				t.Fatalf("%s: %v", axis, err)
+			}
+			return reqs[0].System
+		}
+		if s := build("links-decide", linksIn); !tc.decide(measuredHead(t, s)) {
+			t.Errorf("pv %v: links-decide sent the wrong decide text", tc.pv)
+		}
+		if s := build("translate", translateIn); !tc.translate(s) {
+			t.Errorf("pv %v: translate sent the wrong text", tc.pv)
+		}
+		if s := build("synthesis", synthIn); !tc.synth(s) {
+			t.Errorf("pv %v: synthesis sent the wrong text", tc.pv)
+		}
+		// The other axes ignore the choice (links: the generating prompt).
+		plain, err := axisRegistryFor(dream.DefaultWriteGates(), nil)["links"].build(&Case{ID: "gb-links", Input: linksIn})
+		if err != nil || promptguard.Canonicalize(build("links", linksIn)) != promptguard.Canonicalize(plain[0].System) {
+			t.Errorf("pv %v: the links axis moved with the choice", tc.pv)
+		}
+	}
+}
+
+// TestRunRefusesAVariantNoRunAxisSends: a choice whose axis the run does not
+// drive is refused before anything is sent — the report would stamp a
+// variant that measured nothing.
+func TestRunRefusesAVariantNoRunAxisSends(t *testing.T) {
+	pv := map[string]string{promptIDSynthesis: "plain-text"}
+	if err := checkPromptVariantAxes(pv, []string{"links", "links-decide"}); err == nil || !strings.Contains(err.Error(), "synthesis") {
+		t.Fatalf("err = %v, want a refusal naming the synthesis axis", err)
+	}
+	if err := checkPromptVariantAxes(pv, []string{"synthesis"}); err != nil {
+		t.Fatalf("the axis runs: %v", err)
+	}
+	if err := checkPromptVariantAxes(nil, []string{"links"}); err != nil {
+		t.Fatalf("no choice: %v", err)
+	}
+	for _, id := range benchPromptIDs {
+		if _, ok := axisRegistry()[promptAxis[id]]; !ok {
+			t.Errorf("%s names axis %q, which the registry does not have", id, promptAxis[id])
+		}
+	}
+	if _, err := Run(context.Background(), Config{DataDir: t.TempDir(), Axes: []string{"links"}, DryRun: true, PromptVariants: pv}); err == nil || !strings.Contains(err.Error(), "-prompts") {
+		t.Fatalf("Run = %v, want the refusal", err)
+	}
+}
+
+// TestReportStampsPromptVariants: the env stamp names variant and version
+// per body; a run without the flag carries no key (byte-stable reports).
+func TestReportStampsPromptVariants(t *testing.T) {
+	if stampPromptVariants(nil) != nil {
+		t.Fatal("a run with the bodies carries a stamp")
+	}
+	st := stampPromptVariants(map[string]string{promptIDDecideEval: "none-by-default"})
+	ident, _ := prompts.LookupVariant(promptIDDecideEval, "none-by-default")
+	if st[promptIDDecideEval] != (PromptVariantStamp{Variant: "none-by-default", Version: ident.Version}) {
+		t.Fatalf("stamp %+v", st)
+	}
+	b, _ := json.Marshal(EnvStamp{})
+	if strings.Contains(string(b), "prompt_variants") {
+		t.Fatalf("an empty env serializes prompt_variants: %s", b)
+	}
+	md := Markdown(&Report{Env: EnvStamp{PromptVariants: st}, Axes: map[string]AxisResult{}})
+	if !strings.Contains(md, "Prompt-Fassungen") || !strings.Contains(md, "none-by-default") {
+		t.Fatalf("markdown lacks the variants line:\n%s", md)
+	}
+}

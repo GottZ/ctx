@@ -108,6 +108,11 @@ type Options struct {
 	// it from its Pipeline; "" names no caller. JSON-tagged off: never an
 	// Ollama option.
 	Caller string `json:"-"`
+	// Variants is the call's prompt per variant of its body (PromptVariants):
+	// ChatChainVia sends each attempt the variant its row picks, else the
+	// call's own prompt. nil: every row gets the call's own prompt.
+	// JSON-tagged off: never an Ollama option.
+	Variants *PromptVariants `json:"-"`
 	// thinking is the stage ApplyThinking resolved for the attempt's row
 	// (nil: the row's default). Unexported: only the resolution sets it.
 	thinking *thinkingWire
@@ -160,6 +165,11 @@ type ChatResponse struct {
 	// path. The sampled token itself is included when the provider lists it,
 	// which every OpenAI-compatible server does.
 	TopLogprobs []TokenLogprob
+	// PromptVariant is the variant of the call's prompt the answering row got
+	// (Options.Variants, set by ChatChainVia) — "" for the call's own prompt.
+	// A caller that derives something from the text it sent reads back here
+	// which text that was.
+	PromptVariant string
 }
 
 

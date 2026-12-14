@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/GottZ/ctx/internal/clientkey"
+	"github.com/GottZ/ctx/internal/dream"
 	"github.com/GottZ/ctx/internal/llm"
 )
 
@@ -86,6 +87,10 @@ type EnvStamp struct {
 	// ihren Einstellungs-Namen; omitempty ⇒ Läufe bei den Registry-Defaults
 	// bleiben byte-stabil. Nur zwischen Läufen mit gleichen Gates vergleichbar.
 	WriteGates map[string]float64 `json:"write_gates,omitempty"`
+	// PromptVariants stempelt die Fassungen eines -prompts-Laufs je Body-ID
+	// (Name und Version); omitempty ⇒ Läufe mit den Bodies bleiben
+	// byte-stabil. Nur zwischen Läufen mit gleichen Fassungen vergleichbar.
+	PromptVariants map[string]PromptVariantStamp `json:"prompt_variants,omitempty"`
 }
 
 // stampConcurrency liefert das Lauf-Regime für den EnvStamp: 0 im Dry-Run
@@ -109,13 +114,28 @@ type job struct {
 	reqs []ChatRequest
 }
 
+// runAxes ist die Achsen-Registry eines Laufs (Schreib-Gates und
+// Prompt-Fassungen aus cfg) und die aufgelösten Achsen; eine Fassung, deren
+// Achse der Lauf nicht fährt, ist ein Fehler.
+func runAxes(cfg Config) (map[string]axisDef, []string, error) {
+	gates := dream.DefaultWriteGates()
+	if cfg.WriteGates != nil {
+		gates = *cfg.WriteGates
+	}
+	registry := axisRegistryFor(gates, cfg.PromptVariants)
+	axes, err := resolveAxes(cfg.Axes, registry)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := checkPromptVariantAxes(cfg.PromptVariants, axes); err != nil {
+		return nil, nil, err
+	}
+	return registry, axes, nil
+}
+
 // Run führt den Benchmark über cfg.Axes aus und liefert den Report.
 func Run(ctx context.Context, cfg Config) (*Report, error) {
-	registry := axisRegistry()
-	if cfg.WriteGates != nil {
-		registry = axisRegistryFor(*cfg.WriteGates)
-	}
-	axes, err := resolveAxes(cfg.Axes, registry)
+	registry, axes, err := runAxes(cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -228,6 +248,7 @@ func Run(ctx context.Context, cfg Config) (*Report, error) {
 		},
 		Axes: map[string]AxisResult{},
 	}
+	report.Env.PromptVariants = stampPromptVariants(cfg.PromptVariants)
 	for _, axis := range axes {
 		res := scoreAxisRuns(registry[axis], axisRuns[axis], cfg.Verbose)
 		report.Axes[axis] = res

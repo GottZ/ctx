@@ -65,6 +65,7 @@ func run() error {
 		specConfig  = flag.String("spec-config", "", "JSON-Objekt {algorithm,drafter_path,drafter_sha256,gamma,engine_build,target_quant,kv_cache_dtype,train_step} — strukturierte Spec-Provenienz im Report-Env (drafter_path lokal lesbar ⇒ sha256 wird selbst berechnet und gegen die Deklaration geprüft)")
 		parseLog    = flag.String("parse-englog", "", "Standalone-Modus: Engine-Stdout-Log (vLLM/SGLang, auto-erkannt) parsen und SpecStats-JSON auf stdout ausgeben; kein Bench-Lauf (Exit 2 = keine Messfenster, 3 = mehrere Boots/Format)")
 		writeGates  = flag.String("write-gates", "", "JSON-Objekt {\"dream.decide_min_confidence_link\":0.6,…}: Schreib-Gates, bei denen links-decide/recurrence-decide werten (Schlüssel = die Einstellungen dream.decide_min_confidence_{link,supersedes,recurrent}, Werte in [0,1], nicht genannte bleiben auf den Registry-Defaults; im Report-Env als write_gates gestempelt). Die generierenden Gates nimmt das Flag nicht: links/recurrence werten ohne Gate")
+		promptsFlag = flag.String("prompts", "", "JSON-Objekt {\"dream.decideEvalSystemPrompt\":\"none-by-default\",…}: Prompt-Fassungen je Body-ID — dasselbe Objekt wie prompts eines model_map-Eintrags; links-decide, translate und synthesis senden die Fassung exakt wie die Produktion an eine Zeile mit diesem Objekt (im Report-Env als prompt_variants gestempelt). Ohne Flag: die Bodies")
 		genStamp    = flag.String("gen-stamp", "", "JSON-Objekt {engine,engine_version,image,template_sha256,model} — Engine-Stempel je Dump-Zeile (Dump-v2, Korpus-Homogenität; Pflicht mit -dump-append)")
 	)
 	flag.Parse()
@@ -113,6 +114,10 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	promptVariants, err := goldbench.ParsePromptVariants(*promptsFlag)
+	if err != nil {
+		return err
+	}
 
 	cfg := goldbench.Config{
 		DataDir:       dir,
@@ -136,6 +141,7 @@ func run() error {
 		Samples:       *samples,
 		WriteGates:    gates,
 	}
+	cfg.PromptVariants = promptVariants
 
 	if *samples < 1 || *samples > 64 {
 		return fmt.Errorf("-samples muss zwischen 1 und 64 liegen (ist %d)", *samples)

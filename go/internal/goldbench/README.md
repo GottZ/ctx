@@ -43,6 +43,7 @@ go run ./cmd/ctx-goldbench -dry-run -axes all
 | `-timeout` | `120` | HTTP-Timeout pro Call (Sekunden) |
 | `-verbose` | `false` | per-Case-Ergebnisse in den JSON-Report |
 | `-write-gates` | — | JSON-Objekt aus Einstellungs-Schlüssel → Wert in [0,1] (`dream.decide_min_confidence_link`, `_supersedes`, `_recurrent`): die Schreib-Gates, bei denen `links-decide` und `recurrence-decide` werten; nicht genannte bleiben auf den Registry-Defaults, gestempelt als `write_gates` im Report-Env. Die generierenden Gates (`dream.min_confidence_<typ>`) lehnt das Flag ab — `links` und `recurrence` werten die geparste Antwort ohne Gate; ihre Konfidenzen stehen im `-dump-outputs`-Dump |
+| `-prompts` | — | JSON-Objekt Body-ID → Fassung, dasselbe Objekt wie `prompts` eines `model_map`-Eintrags (`dream.decideEvalSystemPrompt`, `llm.translationSystemPrompt`, `llm.systemPromptV52` — die Bodies, die eine Achse sendet): `links-decide`, `translate` und `synthesis` senden die Fassung exakt wie die Produktion an eine Zeile mit diesem Objekt; gestempelt als `prompt_variants` (Name, Version) im Report-Env. Ein Body ohne Achse oder eine unbekannte Fassung bricht ab |
 
 ## Achsen
 

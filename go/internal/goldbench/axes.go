@@ -94,14 +94,17 @@ type axisDef struct {
 // axisRegistry mappt Achsen-Namen auf ihre Definition, die Decide-Achsen bei
 // den eingebauten Schreib-Gates (Registry-Defaults).
 func axisRegistry() map[string]axisDef {
-	return axisRegistryFor(dream.DefaultWriteGates())
+	return axisRegistryFor(dream.DefaultWriteGates(), nil)
 }
 
 // axisRegistryFor ist axisRegistry mit den Schreib-Gates g, bei denen die
 // Decide-Achsen links-decide und recurrence-decide werten (Config.WriteGates).
 // Die generierenden Achsen links und recurrence werten die geparste Antwort
-// ohne Gate und lesen g nicht.
-func axisRegistryFor(g dream.WriteGates) map[string]axisDef {
+// ohne Gate und lesen g nicht. pv sind die Prompt-Fassungen eines -prompts-
+// Laufs (Body-ID → Fassung, ParsePromptVariants): links-decide, translate und
+// synthesis senden die Fassung ihres Bodys, die anderen Achsen sind davon
+// unberührt; nil ⇒ jede Achse sendet den Body.
+func axisRegistryFor(g dream.WriteGates, pv map[string]string) map[string]axisDef {
 	defs := []axisDef{
 		axisTemporalBlock(),
 		axisTemporalQuery(),
@@ -113,8 +116,8 @@ func axisRegistryFor(g dream.WriteGates) map[string]axisDef {
 		axisSensitivity(),
 		axisClusterLabel(),
 		axisRerank(),
-		axisSynthesis(),
-		axisTranslate(),
+		axisSynthesis(pv[promptIDSynthesis]),
+		axisTranslate(pv[promptIDTranslate]),
 		// Prompt-Varianten für den A/B-Test (axis_variants.go) — additiv.
 		// rerank-v2 und cluster-label-v2 sind promotet: die Härtungen leben
 		// seit dem Härtungs-A/B 2026-08-15 (nemotron35: rerank-parse
@@ -125,7 +128,7 @@ func axisRegistryFor(g dream.WriteGates) map[string]axisDef {
 		axisTitleV2(),
 		// Decide-Modus der beiden Dream-Klassifikatoren (axis_decide.go):
 		// prospektiv, bis dream.decide_mode promotet ist.
-		axisLinksDecide(g),
+		axisLinksDecide(g, pv[promptIDDecideEval]),
 		axisRecurrenceDecide(g),
 	}
 	m := make(map[string]axisDef, len(defs))

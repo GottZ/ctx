@@ -564,8 +564,8 @@ func TestDistillExtractGate(t *testing.T) {
 		// The arm's call sets LocalOnly fixed, so the whole chain is dropped and
 		// the call fails rather than leaving the house.
 		s := a8Scheduler(pool, a8Config(), a8Source([]string{a8Block1}), fullTrustExternal)
-		_, backend, _, cerr := s.distillCall(ctx, distillCallOpts{numPredict: 8, timeout: time.Second},
-			"s", "u", []string{a8Block1})
+		_, backend, _, _, cerr := s.distillCall(ctx, distillCallOpts{numPredict: 8, timeout: time.Second},
+			"s", "u", nil, []string{a8Block1})
 		if cerr == nil {
 			t.Fatal("the call succeeded against a chain of only external rows — LocalOnly is not set")
 		}
@@ -1066,8 +1066,8 @@ func TestDistillExtractRound2(t *testing.T) {
 		}
 
 		s := a8Scheduler(pool, cfg, a8Source([]string{a8Block1}), bpool)
-		_, backend, _, cerr := s.distillCall(ctx, distillCallOpts{numPredict: 8, timeout: time.Second},
-			"s", "u", []string{a8Block1})
+		_, backend, _, _, cerr := s.distillCall(ctx, distillCallOpts{numPredict: 8, timeout: time.Second},
+			"s", "u", nil, []string{a8Block1})
 
 		// The decisive half: the external row must never be TOUCHED. It holds
 		// however the failure surfaces, and it is what goes red the moment

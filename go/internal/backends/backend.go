@@ -84,6 +84,14 @@ type ModelSpec struct {
 	// into the wire as a param. nil: none — every call keeps the row's
 	// default.
 	Thinking *ThinkingSpec `json:"thinking,omitempty"`
+	// Prompts picks, per prompt body (its registry id, e.g.
+	// "dream.decideEvalSystemPrompt"), a named variant of it
+	// (prompts.RegisterVariant) that the calls on this row send instead of
+	// the body: data, so which model gets which wording lives on the row and
+	// no model name in the code (validatePrompts; resolution per attempt in
+	// llm.ChatChainVia). nil, or a body it does not name: the body itself,
+	// byte for byte.
+	Prompts map[string]string `json:"prompts,omitempty"`
 }
 
 // Protocol selects the wire dialect of a backend.
