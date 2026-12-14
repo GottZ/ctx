@@ -76,7 +76,8 @@ func TestNewNonceCallSitesHaveAKnownScope(t *testing.T) {
 			return err
 		}
 		// The name the file reaches promptguard under: its own package, the
-		// import's default name, or an alias.
+		// import's default name, an alias, or "." for a dot import (NewNonce
+		// is then a bare identifier).
 		local := ""
 		for _, imp := range f.Imports {
 			if strings.Trim(imp.Path.Value, `"`) == "github.com/GottZ/ctx/internal/promptguard" {
@@ -92,7 +93,7 @@ func TestNewNonceCallSitesHaveAKnownScope(t *testing.T) {
 				x, ok := e.X.(*ast.Ident)
 				return ok && local != "" && x.Name == local && e.Sel.Name == "NewNonce"
 			case *ast.Ident:
-				return f.Name.Name == "promptguard" && e.Name == "NewNonce"
+				return e.Name == "NewNonce" && (f.Name.Name == "promptguard" || local == ".")
 			}
 			return false
 		}
