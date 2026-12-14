@@ -1352,17 +1352,17 @@ func (s *Scheduler) distillCall(ctx context.Context, d distillCallOpts, system, 
 // not bind at the shipped defaults); one that came out different carries its
 // own, and its own shown map, which the gate then screens against.
 //
-// The row's block ids stay the body's (ChainCall.BlockIDs is set before the
-// walk). A longer system prompt only takes room from the chunks, and Assemble
-// cuts from the last chunk forward, so the chunks a variant keeps are among
-// the body's: the ids name every block the sent prompt carried — and, where
-// the budget binds, the blocks the variant's pass cut away as well (an egress
-// trace that over-names, never one that misses).
-func distillVariantPrompts(items []distillsource.Item, nonce, user string) (*llm.PromptVariants, map[string]distillVariantBuild) {
+// blockIDs are the body's (ChainCall.BlockIDs). A variant whose pass kept
+// other blocks — where the budget binds, its longer system prompt can take a
+// whole block away — carries its own (PromptVariants.BlockIDs), so the row's
+// ids, the egress trace of a credentials row, name the blocks the prompts
+// that reached a row carried, not the body's when the variant was sent
+// (llm walkBlockIDs).
+func distillVariantPrompts(items []distillsource.Item, nonce, user string, blockIDs []string) (*llm.PromptVariants, map[string]distillVariantBuild) {
 	if len(distillVariants) == 0 {
 		return nil, nil
 	}
-	v := &llm.PromptVariants{ID: promptDistill.ID, Systems: map[string]string{}, Users: map[string]string{}}
+	v := &llm.PromptVariants{ID: promptDistill.ID, Systems: map[string]string{}, Users: map[string]string{}, BlockIDs: map[string][]string{}}
 	builds := map[string]distillVariantBuild{}
 	for name, body := range distillVariants {
 		sys, usr, shown, rep, err := distillBuildPromptWith(items, body, nonce)
@@ -1376,6 +1376,9 @@ func distillVariantPrompts(items []distillsource.Item, nonce, user string) (*llm
 		v.Systems[name] = sys
 		if usr != user {
 			v.Users[name] = usr
+		}
+		if !slices.Equal(shown.blockIDs, blockIDs) {
+			v.BlockIDs[name] = shown.blockIDs
 		}
 		builds[name] = distillVariantBuild{shown: shown, rep: rep}
 	}
@@ -1570,7 +1573,7 @@ func (s *Scheduler) distillOneCall(ctx context.Context, t distillTick, group []d
 		slog.Error("scheduler: distiller could not build its prompt", "error", err)
 		return ""
 	}
-	variants, variantBuilds := distillVariantPrompts(group, nonce, user)
+	variants, variantBuilds := distillVariantPrompts(group, nonce, user, shown.blockIDs)
 	// REPORT.CUT() GOES TO THE LOG, NOT TO THE JOURNAL, and that is a DECLARED
 	// deviation from §4.3 rather than an omission (round-2 minor #14). distill_run
 	// has no column for it, and this wave may not write a migration; inventing a

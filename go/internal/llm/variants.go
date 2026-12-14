@@ -34,6 +34,12 @@ type PromptVariants struct {
 	// synthesis, distill) and only where the cut came out different. Absent:
 	// the call's user prompt.
 	Users map[string]string
+	// BlockIDs maps a variant name to the block ids its rendering carries —
+	// only for a call whose budget pass can drop a whole block (distill) and
+	// only where the variant's pass came out different from the call's
+	// (ChainCall.BlockIDs). Absent: the call's ids. The row's ids follow
+	// the renderings sent (walkBlockIDs).
+	BlockIDs map[string][]string
 }
 
 // pick is the prompt an attempt on the row of spec sends: the variant the
@@ -104,6 +110,44 @@ func StampSentVariant(entry *llmlog.Entry, v *PromptVariants, attempts []ChainAt
 	if u, ok := v.Users[name]; ok && entry.RequestUser != "" {
 		entry.RequestUser = u
 	}
+}
+
+// walkBlockIDs are the block ids of a walk's row for a call whose renderings
+// can carry different blocks (v.BlockIDs): the row-defining attempt's
+// rendering first, in its order, then what only another attempt's rendering
+// that reached a row carried — the synthesis's rule (wireBlockIDs). A
+// credentials row keeps no prompt text (llmlog.Entry.Slimmed), so the ids are
+// its egress trace: they name no block a sent prompt did not carry, and a
+// fallback between renderings drops none an earlier attempt sent. body are
+// the call's own ids (its body's rendering); without v, or without a variant
+// that carries ids of its own, the row gets body, as before.
+func walkBlockIDs(body []string, v *PromptVariants, attempts []ChainAttempt) []string {
+	if v == nil || len(v.BlockIDs) == 0 {
+		return body
+	}
+	of := func(name string) []string {
+		if ids, ok := v.BlockIDs[name]; ok {
+			return ids
+		}
+		return body
+	}
+	ids := slices.Clone(of(SentVariant(attempts)))
+	seen := make(map[string]bool, len(body))
+	for _, id := range ids {
+		seen[id] = true
+	}
+	for _, a := range attempts {
+		if a.Class == "no_model" {
+			continue
+		}
+		for _, id := range of(a.PromptVariant) {
+			if !seen[id] {
+				seen[id] = true
+				ids = append(ids, id)
+			}
+		}
+	}
+	return ids
 }
 
 // SelectedVariants lists, sorted and once each, the variants of the body id

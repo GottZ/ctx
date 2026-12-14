@@ -146,6 +146,7 @@ func ValidateBackend(b *Backend) (warnings []string, errs []FieldError) {
 	errs = append(errs, validateCarriers(b)...)
 	errs = append(errs, validateThinking(b)...)
 	errs = append(errs, validatePrompts(b)...)
+	warnings = append(warnings, promptsShadowedByARole(b)...)
 	errs = append(errs, validateAnthropic(b)...)
 	errs = append(errs, validateForeignLoadProbe(b)...)
 	errs = append(errs, validateDispatchExternalLimits(b)...)
@@ -784,6 +785,34 @@ func validatePrompts(b *Backend) (errs []FieldError) {
 		}
 	}
 	return errs
+}
+
+// promptsShadowedByARole warns about each pick of default's prompts that a
+// role the row serves with a model_map entry of its own does not carry:
+// ModelFor takes that entry whole, so default's pick does not reach the role,
+// and a call of that body on it is sent the body. A warning, not a 422: the
+// row may mean it (another model on that role, without the variant), and the
+// register does not say which role sends which body.
+func promptsShadowedByARole(b *Backend) (warnings []string) {
+	def := b.ModelMap["default"].Prompts
+	if len(def) == 0 {
+		return nil
+	}
+	for _, role := range slices.Sorted(maps.Keys(b.ModelMap)) {
+		if role == "default" || !slices.Contains(b.Roles, role) {
+			continue
+		}
+		own := b.ModelMap[role].Prompts
+		for _, id := range slices.Sorted(maps.Keys(def)) {
+			if _, ok := own[id]; ok {
+				continue
+			}
+			warnings = append(warnings, fmt.Sprintf("model_map: role %q has an entry of its own, which replaces default whole — "+
+				"default's prompts pick %s: %q does not reach it, so a call of that body on role %q is sent the body; "+
+				"repeat the pick in the role's entry if it should hold there", role, id, def[id], role))
+		}
+	}
+	return warnings
 }
 
 // positiveInteger reports whether a decoded limits value is an integer

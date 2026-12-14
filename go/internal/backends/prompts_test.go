@@ -86,3 +86,83 @@ func TestParseModelMapKeepsPrompts(t *testing.T) {
 		t.Fatalf("an entry without prompts parsed to %+v", mm["dream"].Prompts)
 	}
 }
+
+// TestReadModelMapDropsATypeWrongPrompts: a stored row whose prompts has the
+// wrong JSON type (written with psql past the validation) loses that object —
+// its rows are sent the body — with a warning that names the row, instead of
+// failing the row's read and, with it, the pool's Reload for every row; a
+// release without the field ignored the same value. The API's parse stays
+// strict, and the entry's thinking survives the drop.
+func TestReadModelMapDropsATypeWrongPrompts(t *testing.T) {
+	for _, raw := range []string{
+		`{"default":{"model":"m","params":{"think":false},"prompts":"none-by-default"}}`,
+		`{"default":{"model":"m","params":{"think":false},"prompts":{"backends.variantTestPrompt":7}}}`,
+		`{"default":{"model":"m","params":{"think":false},"prompts":["short"]}}`,
+		`{"default":{"model":"m","params":{"think":false},"Prompts":true}}`,
+	} {
+		mm, err := ReadModelMap("spark2-chat", []byte(raw))
+		if err != nil {
+			t.Errorf("%s: the row read fails: %v", raw, err)
+			continue
+		}
+		if d := mm["default"]; d.Model != "m" || d.Params["think"] != false || d.Prompts != nil {
+			t.Errorf("%s: read %+v, want model and params with no prompts", raw, d)
+		}
+		if _, err := ParseModelMap([]byte(raw)); err == nil {
+			t.Errorf("%s: the API's parse accepts it", raw)
+		}
+	}
+	// A bad prompts and a bad thinking in one entry: both dropped, model kept;
+	// a good thinking next to a bad prompts stays.
+	mm, err := ReadModelMap("r", []byte(`{"chat":{"model":"a","prompts":"x","thinking":"low"},`+
+		`"dream":{"model":"b","prompts":1,"thinking":{"levels":{"off":{},"low":{"reasoning_effort":"low"}},"callers":{"dream-eval":"low"}}}}`))
+	if err != nil || mm["chat"].Model != "a" || mm["chat"].Prompts != nil || mm["chat"].Thinking != nil ||
+		mm["dream"].Prompts != nil || mm["dream"].Thinking == nil || mm["dream"].Thinking.Callers["dream-eval"] != "low" {
+		t.Fatalf("read %+v err %v, want both fields dropped on chat and dream's thinking kept", mm, err)
+	}
+}
+
+// TestValidatePromptsWarnsWhereARoleEntryShadowsDefault: a role's own
+// model_map entry replaces default whole (ModelFor), so a pick in default's
+// prompts does not reach a role the row serves with an entry of its own that
+// lacks it — a warning in the success response, not a 422 (the row may mean
+// it). An entry that repeats or changes the pick, an entry of a role the row
+// does not serve and a default without prompts stay silent.
+func TestValidatePromptsWarnsWhereARoleEntryShadowsDefault(t *testing.T) {
+	warns := func(b *Backend) []string {
+		t.Helper()
+		w, errs := ValidateBackend(b)
+		if len(errs) != 0 {
+			t.Fatalf("errors %v", errs)
+		}
+		var out []string
+		for _, s := range w {
+			if strings.Contains(s, "prompts") {
+				out = append(out, s)
+			}
+		}
+		return out
+	}
+	b := promptsRow(map[string]string{"backends.variantTestPrompt": "short"})
+	b.Roles = []string{"chat", "digest"}
+	b.ModelMap["digest"] = ModelSpec{Model: "m"}
+	w := warns(b)
+	if len(w) != 1 || !strings.Contains(w[0], `role "digest"`) || !strings.Contains(w[0], "backends.variantTestPrompt") {
+		t.Fatalf("warnings %v, want one naming the role and the body", w)
+	}
+	b.ModelMap["digest"] = ModelSpec{Model: "m", Prompts: map[string]string{"backends.variantTestPrompt": "short"}}
+	if w := warns(b); len(w) != 0 {
+		t.Errorf("an entry repeating the pick warns: %v", w)
+	}
+	b.ModelMap["digest"] = ModelSpec{Model: "m"}
+	b.Roles = []string{"chat"}
+	if w := warns(b); len(w) != 0 {
+		t.Errorf("an entry of a role the row does not serve warns: %v", w)
+	}
+	b = promptsRow(nil)
+	b.Roles = []string{"chat", "digest"}
+	b.ModelMap["digest"] = ModelSpec{Model: "m"}
+	if w := warns(b); len(w) != 0 {
+		t.Errorf("a default without prompts warns: %v", w)
+	}
+}

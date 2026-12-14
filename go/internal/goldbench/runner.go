@@ -776,10 +776,12 @@ type dumpRecord struct {
 	Tops [][]llm.TokenLogprob `json:"tops,omitempty"`
 	Gen  *GenStamp            `json:"gen,omitempty"`
 	// Prompts sind die Prompt-Fassungen des Laufs (-prompts, Body-ID →
-	// Fassung): Teil des Resume-Gates, damit ein Append-Lauf mit anderer
-	// Wahl — auch Body gegen Fassung — keine Fälle des anderen Wortlauts
-	// übernimmt. omitempty: Läufe mit den Bodies bleiben byte-identisch.
-	Prompts map[string]string `json:"prompts,omitempty"`
+	// Name und Version der Fassung, stampPromptVariants): Teil des
+	// Resume-Gates, damit ein Append-Lauf mit anderer Wahl — auch Body gegen
+	// Fassung — oder nach einer Textänderung der Fassung (neue Version) keine
+	// Fälle des anderen Wortlauts übernimmt. omitempty: Läufe mit den Bodies
+	// bleiben byte-identisch.
+	Prompts map[string]PromptVariantStamp `json:"prompts,omitempty"`
 }
 
 // dumpOutputs persistiert die rohen Modell-Antworten aller gefahrenen Achsen
@@ -920,6 +922,7 @@ func recComplete(rec dumpRecord) bool {
 // anderen Leser zu tragen. Der zweite ist internal/armsweep/stream.go.
 func loadDumpDone(path string, gen *GenStamp, pv map[string]string) (*dumpDone, error) {
 	d := &dumpDone{recs: map[string]map[string]doneRec{}}
+	stamp := stampPromptVariants(pv) // Name und Version, wie newDumpRecord sie schreibt
 	f, err := os.OpenFile(path, os.O_RDONLY|openNoFollow, 0)
 	if errors.Is(err, os.ErrNotExist) {
 		return d, nil
@@ -961,8 +964,8 @@ func loadDumpDone(path string, gen *GenStamp, pv map[string]string) (*dumpDone, 
 		if !sameGenStamp(rec.Gen, gen) {
 			return nil, fmt.Errorf("%w (Zeile %d: Datei %s, Lauf %s)", ErrDumpStamp, n, genString(rec.Gen), genString(gen))
 		}
-		if !maps.Equal(rec.Prompts, pv) {
-			return nil, fmt.Errorf("%w (Zeile %d: Prompt-Fassungen der Datei %v, des Laufs %v)", ErrDumpStamp, n, rec.Prompts, pv)
+		if !maps.Equal(rec.Prompts, stamp) {
+			return nil, fmt.Errorf("%w (Zeile %d: Prompt-Fassungen der Datei %v, des Laufs %v)", ErrDumpStamp, n, rec.Prompts, stamp)
 		}
 		if recComplete(rec) {
 			if d.recs[rec.Axis] == nil {
@@ -1124,7 +1127,7 @@ func preflightDumpPath(path string) error {
 }
 
 func newDumpRecord(axis string, r caseRun, gen *GenStamp, pv map[string]string) dumpRecord {
-	rec := dumpRecord{Axis: axis, ID: r.c.ID, Outputs: r.outputs, Gen: gen, Prompts: pv}
+	rec := dumpRecord{Axis: axis, ID: r.c.ID, Outputs: r.outputs, Gen: gen, Prompts: stampPromptVariants(pv)}
 	if len(r.reqs) > 0 {
 		rec.System = make([]string, len(r.reqs))
 		rec.User = make([]string, len(r.reqs))

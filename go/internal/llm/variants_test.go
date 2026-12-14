@@ -651,3 +651,38 @@ func TestSynthesisRenderingsRefusesAVariantWithoutSources(t *testing.T) {
 		t.Fatalf("a fitting variant was not offered: %+v", variants)
 	}
 }
+
+// TestWalkBlockIDs: where a variant carries ids of its own, the row names the
+// renderings the walk sent — the row-defining one first, then what only
+// another attempt that reached a row carried; without such a variant the row
+// gets the call's ids, the same slice.
+func TestWalkBlockIDs(t *testing.T) {
+	body := []string{"a", "b", "c"}
+	v := &PromptVariants{ID: "x", BlockIDs: map[string][]string{"short": {"a", "b"}}}
+	for name, tc := range map[string]struct {
+		attempts []ChainAttempt
+		want     string
+	}{
+		"variant alone":               {[]ChainAttempt{{Class: "ok", PromptVariant: "short"}}, "a,b"},
+		"body alone":                  {[]ChainAttempt{{Class: "ok"}}, "a,b,c"},
+		"variant fails, body answers": {[]ChainAttempt{{Class: "gateway", PromptVariant: "short"}, {Class: "ok"}}, "a,b,c"},
+		"body fails, variant answers": {[]ChainAttempt{{Class: "gateway"}, {Class: "ok", PromptVariant: "short"}}, "a,b,c"},
+		"no_model reached no row":     {[]ChainAttempt{{Class: "no_model"}, {Class: "ok", PromptVariant: "short"}}, "a,b"},
+		"another variant, no own ids": {[]ChainAttempt{{Class: "ok", PromptVariant: "other"}}, "a,b,c"},
+		"no attempts":                 {nil, "a,b,c"},
+	} {
+		if got := strings.Join(walkBlockIDs(body, v, tc.attempts), ","); got != tc.want {
+			t.Errorf("%s: block ids %s, want %s", name, got, tc.want)
+		}
+	}
+	order := &PromptVariants{ID: "x", BlockIDs: map[string][]string{"short": {"c"}}}
+	if got := strings.Join(walkBlockIDs([]string{"a", "c"}, order, []ChainAttempt{{Class: "gateway"}, {Class: "ok", PromptVariant: "short"}}), ","); got != "c,a" {
+		t.Errorf("the answering rendering's ids do not come first: %s", got)
+	}
+	sent := []ChainAttempt{{Class: "ok", PromptVariant: "short"}}
+	for name, set := range map[string]*PromptVariants{"nil set": nil, "no own ids": {ID: "x", Systems: map[string]string{"short": "s"}}} {
+		if got := walkBlockIDs(body, set, sent); &got[0] != &body[0] || len(got) != len(body) {
+			t.Errorf("%s: got %v, want the call's ids themselves", name, got)
+		}
+	}
+}

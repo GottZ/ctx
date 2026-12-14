@@ -60,7 +60,7 @@ func TestDistillVariantIsTheMeasuredText(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	v, builds := distillVariantPrompts(items, dvNonce, user)
+	v, builds := distillVariantPrompts(items, dvNonce, user, shown.blockIDs)
 	got := strings.ReplaceAll(v.Systems["source-language"], dvNonce, "<NONCE16>")
 	if got != string(want) {
 		t.Errorf("source-language is not the measured text:\n got %q\nwant %q", got, want)
@@ -70,6 +70,9 @@ func TestDistillVariantIsTheMeasuredText(t *testing.T) {
 	}
 	if len(v.Users) != 0 {
 		t.Errorf("an unbound budget gave the variant its own user prompt")
+	}
+	if len(v.BlockIDs) != 0 {
+		t.Errorf("an unbound budget gave the variant its own block ids: %v", v.BlockIDs)
 	}
 	if fmt.Sprint(builds["source-language"].shown.text) != fmt.Sprint(shown.text) {
 		t.Error("an unbound budget gave the variant another shown map")
@@ -92,8 +95,7 @@ func TestDistillVariantIsTheMeasuredText(t *testing.T) {
 
 // TestDistillVariantGetsItsOwnBudgetPass: where the budget binds, the
 // variant's longer system prompt takes room from the chunks — its own user
-// prompt and shown map, and every chunk it keeps is one the body keeps (the
-// row's block ids, set from the body, over-name and never miss).
+// prompt and shown map, and every chunk it keeps is one the body keeps.
 func TestDistillVariantGetsItsOwnBudgetPass(t *testing.T) {
 	items := dvItems(5, 4700)
 	_, user, shown, rep, err := distillBuildPromptWith(items, distillSystemPrompt, dvNonce)
@@ -103,7 +105,7 @@ func TestDistillVariantGetsItsOwnBudgetPass(t *testing.T) {
 	if !rep.Cut() {
 		t.Fatal("the budget did not bind — the fixture measures nothing")
 	}
-	v, builds := distillVariantPrompts(items, dvNonce, user)
+	v, builds := distillVariantPrompts(items, dvNonce, user, shown.blockIDs)
 	vu, ok := v.Users["source-language"]
 	if !ok || len([]rune(vu)) >= len([]rune(user)) {
 		t.Fatal("the variant did not get its own, shorter user prompt")
@@ -182,7 +184,7 @@ func TestDistillGateScreensWhatTheAnsweringRowWasShown(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, builds := distillVariantPrompts(items, dvNonce, user)
+	_, builds := distillVariantPrompts(items, dvNonce, user, shown.blockIDs)
 	vs := builds["source-language"].shown
 	// A 40-rune window of the last chunk the body shows and the variant cuts.
 	var key distillChunkKey
@@ -227,5 +229,58 @@ func TestDistillGateScreensWhatTheAnsweringRowWasShown(t *testing.T) {
 	}
 	if variant := run(map[string]string{promptDistill.ID: "source-language"}); variant["g3"] != 1 {
 		t.Errorf("a variant answer quoting text its prompt never carried passed G3: %v", variant)
+	}
+}
+
+// dvDroppingItems are five chunks over which the budget binds so that the
+// variant's own pass (its longer system prompt) drops a whole block the
+// body's pass keeps: four long chunks and a short last one, the long ones
+// grown until the cut takes the last block entirely. dropped is that block.
+// The cut positions do not depend on the nonce (always 16 hex digits).
+func dvDroppingItems(t *testing.T) (items []distillsource.Item, dropped string) {
+	t.Helper()
+	for runes := 4500; runes <= 6500; runes += 5 {
+		cand := dvItems(5, runes)
+		var b strings.Builder
+		for w := 0; b.Len() < 400; w++ {
+			fmt.Fprintf(&b, "chunk4 word%d deploy migration result ", w)
+		}
+		cand[4] = dxItem(cand[4].Origin.BlockID, 4, b.String()[:400])
+		_, user, shown, _, err := distillBuildPromptWith(cand, distillSystemPrompt, dvNonce)
+		if err != nil {
+			continue
+		}
+		_, builds := distillVariantPrompts(cand, dvNonce, user, shown.blockIDs)
+		vb, ok := builds["source-language"]
+		if !ok {
+			continue
+		}
+		for _, id := range shown.blockIDs {
+			if !slices.Contains(vb.shown.blockIDs, id) {
+				return cand, id
+			}
+		}
+	}
+	t.Fatal("no batch over which the variant's pass drops a whole block — the fixture measures nothing")
+	return nil, ""
+}
+
+// TestDistillVariantCarriesTheBlockIDsOfItsPass: a variant whose budget pass
+// drops a whole block the body's keeps carries its own block ids — the row
+// that is sent it names what its prompt carried, not the dropped block
+// (llm walkBlockIDs reads them).
+func TestDistillVariantCarriesTheBlockIDsOfItsPass(t *testing.T) {
+	items, dropped := dvDroppingItems(t)
+	_, user, shown, _, err := distillBuildPromptWith(items, distillSystemPrompt, dvNonce)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v, builds := distillVariantPrompts(items, dvNonce, user, shown.blockIDs)
+	ids, ok := v.BlockIDs["source-language"]
+	if !ok || slices.Contains(ids, dropped) || !slices.Equal(ids, builds["source-language"].shown.blockIDs) {
+		t.Errorf("variant block ids %v (set %v), want its pass's %v without %s", ids, ok, builds["source-language"].shown.blockIDs, dropped)
+	}
+	if !slices.Contains(shown.blockIDs, dropped) {
+		t.Errorf("the body's ids %v lost %s", shown.blockIDs, dropped)
 	}
 }

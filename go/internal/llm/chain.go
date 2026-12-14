@@ -837,7 +837,8 @@ func (c ChainCall) Do(ctx context.Context, db *pgxpool.Pool, adm Admission) (*Ch
 		return nil, err
 	}
 
-	entry := newChainEntry(c.Pipeline, err, c.BlockIDs, c.Required, attempts, c.APIKeyID)
+	// The ids of the renderings the walk sent, where a variant carries its own.
+	entry := newChainEntry(c.Pipeline, err, walkBlockIDs(c.BlockIDs, c.Opts.Variants, attempts), c.Required, attempts, c.APIKeyID)
 	if c.SealErrors {
 		entry.Err = sealedRowError(err)
 	}

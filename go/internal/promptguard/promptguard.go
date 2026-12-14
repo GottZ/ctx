@@ -112,7 +112,11 @@ type Attr struct {
 //
 // Fresh PER PROMPT BUILD — not per request and not per process. A nonce reused
 // across prompts is a nonce a foreign text can learn from an earlier answer,
-// and Rule() would then assert something untrue.
+// and Rule() would then assert something untrue. One build is one call's
+// prompt together with its prompt variants (llm.PromptVariants): the body's
+// rendering and every variant's are alternatives of the same call, rendered
+// over the same texts before its first attempt, and share the build's nonce —
+// no answer of one attempt becomes text of another attempt's prompt.
 func NewNonce() string {
 	var b [nonceBytes]byte
 	// crypto/rand.Read fills b entirely or panics internally (Go 1.24+); it

@@ -163,7 +163,7 @@ func TestDumpResumeRefusesAnotherWording(t *testing.T) {
 	pv := map[string]string{promptIDDecideEval: "none-by-default"}
 	write := func(prompts map[string]string) string {
 		t.Helper()
-		b, err := json.Marshal(dumpRecord{Axis: "links-decide", ID: "a", Outputs: []string{"E"}, Gen: gen, Prompts: prompts})
+		b, err := json.Marshal(dumpRecord{Axis: "links-decide", ID: "a", Outputs: []string{"E"}, Gen: gen, Prompts: stampPromptVariants(prompts)})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -196,7 +196,45 @@ func TestDumpResumeRefusesAnotherWording(t *testing.T) {
 	if b, _ := json.Marshal(newDumpRecord("links-decide", r, nil, nil)); strings.Contains(string(b), "prompts") {
 		t.Errorf("a body record carries a prompts key: %s", b)
 	}
-	if rec := newDumpRecord("links-decide", r, nil, pv); rec.Prompts[promptIDDecideEval] != "none-by-default" {
+	if rec := newDumpRecord("links-decide", r, nil, pv); rec.Prompts[promptIDDecideEval].Variant != "none-by-default" {
 		t.Errorf("a variant record lost its choice: %+v", rec.Prompts)
+	}
+}
+
+// TestDumpResumeRefusesAnotherVersion: a variant's text change gives it a new
+// version, and a resume does not adopt the cases of the old text under the
+// new stamp — the dump record carries name AND version of each variant, and
+// the gate compares both.
+func TestDumpResumeRefusesAnotherVersion(t *testing.T) {
+	gen := &GenStamp{Engine: "fake", EngineVersion: "0", Image: "img@sha256:0", TemplateSHA256: "t"}
+	pv := map[string]string{promptIDDecideEval: "none-by-default"}
+	ident, ok := prompts.LookupVariant(promptIDDecideEval, "none-by-default")
+	if !ok || ident.Version == "" {
+		t.Fatal("none-by-default is not registered")
+	}
+	write := func(version string) string {
+		t.Helper()
+		gb, err := json.Marshal(gen)
+		if err != nil {
+			t.Fatal(err)
+		}
+		line := `{"axis":"links-decide","id":"a","outputs":["E"],"gen":` + string(gb) +
+			`,"prompts":{"` + promptIDDecideEval + `":{"variant":"none-by-default","version":"` + version + `"}}}` + "\n"
+		p := filepath.Join(t.TempDir(), "dump.jsonl")
+		if err := os.WriteFile(p, []byte(line), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	if d, err := loadDumpDone(write(ident.Version), gen, pv); err != nil || d.total != 1 {
+		t.Errorf("same name and version: %v, %+v — want the case resumed", err, d)
+	}
+	if _, err := loadDumpDone(write(ident.Version+"-older-text"), gen, pv); !errors.Is(err, ErrDumpStamp) {
+		t.Errorf("same name, other version: err %v, want ErrDumpStamp", err)
+	}
+	r := caseRun{c: &Case{ID: "a"}, outputs: []string{"E"}}
+	b, err := json.Marshal(newDumpRecord("links-decide", r, nil, pv))
+	if err != nil || !strings.Contains(string(b), `"version":"`+ident.Version+`"`) {
+		t.Errorf("a variant record lacks its version: %s", b)
 	}
 }

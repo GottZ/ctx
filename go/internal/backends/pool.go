@@ -432,8 +432,9 @@ func ParseModelMap(raw []byte) (map[string]ModelSpec, error) {
 // the row: the fields added after model and params, which a release without
 // them ignored — so a value written with psql past the validation took
 // nothing down then and must not now. model and params stay strict, as they
-// always were. A new optional entry field joins this list.
-var tolerantSpecFields = []string{"thinking"}
+// always were. A new optional entry field joins this list. A dropped prompts
+// sends the row's calls the body, the wording every row can answer.
+var tolerantSpecFields = []string{"thinking", "prompts"}
 
 // ReadModelMap is ParseModelMap for a stored row (the pool's scan, the embed
 // migration's and cutover's reads of context_backends): a tolerantSpecFields
