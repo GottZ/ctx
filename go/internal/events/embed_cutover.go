@@ -265,7 +265,7 @@ func embedFlipTargets(ctx context.Context, q embedmigration.Querier, toModel str
 		if err := rows.Scan(&name, &raw); err != nil {
 			return nil, fmt.Errorf("embed-cutover: flip target row: %w", err)
 		}
-		mm, err := backends.ParseModelMap(raw)
+		mm, err := backends.ReadModelMap(name, raw)
 		if err != nil {
 			return nil, fmt.Errorf("%w: backend %q: %w", ErrConfirmEmbedKeyNotFlippable, name, err)
 		}
@@ -869,7 +869,7 @@ func embedUnflipTargets(ctx context.Context, q embedmigration.Querier, toModel s
 		if err := rows.Scan(&name, &raw); err != nil {
 			return nil, fmt.Errorf("embed-cutover: un-flip target row: %w", err)
 		}
-		mm, err := backends.ParseModelMap(raw)
+		mm, err := backends.ReadModelMap(name, raw)
 		if err != nil {
 			// Unparseable model_map on the way BACK: skip, never block the
 			// rollback of the data side on a config row the confirm did not

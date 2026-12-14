@@ -10,11 +10,13 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/dispatch"
 	"github.com/GottZ/ctx/internal/llm"
 	"github.com/GottZ/ctx/internal/llmlog"
+	"github.com/GottZ/ctx/internal/store"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -350,5 +352,101 @@ func TestRunStreamRerunIsMarkedInTheLog(t *testing.T) {
 	defer mu.Unlock()
 	if len(entries) != 2 || entries[0].Metadata["thinking_rerun"] != nil || entries[1].Metadata["thinking_rerun"] != true {
 		t.Fatalf("entries %+v, want the second marked thinking_rerun", entries)
+	}
+}
+
+// TestFinalCallRerunsACutInTheThinking: the closing call (finalCall) has no
+// turn budget — its limit is tokenClamp's — so a closing answer cut in the
+// thinking is rerun without thinking like any step (here the rerun is
+// refused with 502, which keeps the probe free of a database: the turn ends
+// with that error, not with empty_answer before a rerun).
+func TestFinalCallRerunsACutInTheThinking(t *testing.T) {
+	script := &sseScript{streams: []string{cutInThinking}, status: map[int]int{1: http.StatusBadGateway}}
+	row := thinkingRow(script.serve(t).URL, map[string]string{"web-chat": "low"})
+	e := &Engine{provider: staticProvider{chain: []backends.Backend{row}}, exec: NewExecutor(nil, nil, 0), cfg: Config{}.withDefaults(), now: time.Now}
+	d := dispatch.New(nil, dispatch.DefaultSettings())
+	t.Cleanup(d.Close)
+	sink := newEventSink()
+	if err := e.finalCall(context.Background(), &store.ChatSession{ID: "sess-fc", Scope: "private"},
+		[]llm.ChatMsg{{Role: "user", Content: "hi"}}, false, backends.SensPublic, backends.SensPublic, backends.SensPublic,
+		time.Now(), "key-s", "budget", interactiveStreamAdmission(t, d), sink); err != nil {
+		t.Fatalf("finalCall: %v", err)
+	}
+	if len(script.bodies) != 2 {
+		t.Fatalf("%d requests, want the closing call and its rerun without thinking (error event %v)", len(script.bodies), sink.last("error"))
+	}
+	if ctk, _ := script.bodies[1]["chat_template_kwargs"].(map[string]any); ctk["enable_thinking"] != false {
+		t.Errorf("rerun: chat_template_kwargs = %v, want the off level", script.bodies[1]["chat_template_kwargs"])
+	}
+	if ev := sink.last("error"); ev == nil || ev["code"] == "empty_answer" {
+		t.Errorf("error event %v, want the rerun's 502, not empty_answer", ev)
+	}
+}
+
+// cutInAToolCall is a step at low that thought and was cut at the limit
+// while it wrote a tool call: no text, one call with unfinished arguments,
+// finish_reason length.
+var cutInAToolCall = sseFrame(`{"role":"assistant","content":null,"reasoning_content":"long thought"}`, "") +
+	sseFrame(`{"tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"ctx_query","arguments":"{\"q\": \"wha"}}]}`, "") +
+	sseFrame(`{}`, "length") + sseEnd(2048)
+
+// TestRunStreamRerunsACutInsideAToolCall: a cut at the limit with no text
+// is no answer even when the cut left a tool call unfinished — RunTurn
+// would store an empty assistant message and send done (finish_reason
+// length is no tool_calls). The step that thought is rerun without
+// thinking; a rerun cut the same way ends with empty_answer.
+func TestRunStreamRerunsACutInsideAToolCall(t *testing.T) {
+	answer := sseFrame(`{"role":"assistant","content":"the answer"}`, "") + sseFrame(`{}`, "stop") + sseEnd(3)
+	script := &sseScript{streams: []string{cutInAToolCall, answer}}
+	so, _ := runThinkingStep(t, script.serve(t), false)
+	if !so.served || so.result.Content != "the answer" || len(script.bodies) != 2 || so.spent != 2048 {
+		t.Fatalf("served %v content %q err %v requests %d spent %d, want the rerun's answer", so.served, so.resultContent(), so.err, len(script.bodies), so.spent)
+	}
+	rerunCut := sseFrame(`{"role":"assistant","content":"  "}`, "") +
+		sseFrame(`{"tool_calls":[{"index":0,"id":"c2","type":"function","function":{"name":"ctx_query","arguments":"{\"q"}}]}`, "") +
+		sseFrame(`{}`, "length") + sseEnd(2048)
+	script = &sseScript{streams: []string{cutInThinking, rerunCut}}
+	so, _ = runThinkingStep(t, script.serve(t), false)
+	if so.served || !errors.Is(so.err, errEmptyAnswer) || len(script.bodies) != 2 {
+		t.Fatalf("served %v err %v requests %d, want errEmptyAnswer after the rerun", so.served, so.err, len(script.bodies))
+	}
+	// Without a stage a cut keeps today's path (no rerun, served as before).
+	script = &sseScript{streams: []string{cutInAToolCall}}
+	d := dispatch.New(nil, dispatch.DefaultSettings())
+	t.Cleanup(d.Close)
+	so = streamEngine().runStream(context.Background(), []backends.Backend{thinkingRow(script.serve(t).URL, nil)},
+		[]llm.ChatMsg{{Role: "user", Content: "hi"}}, false, false, 0, 1, "sess", "key-s", backends.SensPublic,
+		interactiveStreamAdmission(t, d), newEventSink())
+	if !so.served || len(script.bodies) != 1 {
+		t.Fatalf("no stage: served %v err %v requests %d, want today's single served run", so.served, so.err, len(script.bodies))
+	}
+}
+
+// TestRunStreamRefreshesTheClaimBeforeTheRerun: the rerun is a second run
+// of one step, each able to wait in the dispatcher queue (up to 900 s) and
+// run up to llm_timeout; the turn's claim (busy_until, busy_ttl) is extended
+// before the rerun's acquire, as RunTurn extends it between iterations.
+func TestRunStreamRefreshesTheClaimBeforeTheRerun(t *testing.T) {
+	script := &sseScript{streams: []string{cutInThinking, sseFrame(`{"role":"assistant","content":"the answer"}`, "") + sseFrame(`{}`, "stop") + sseEnd(3)}}
+	type call struct {
+		id          string
+		ttl         time.Duration
+		requestsYet int
+	}
+	var calls []call
+	prev := refreshTurn
+	refreshTurn = func(_ context.Context, _ *pgxpool.Pool, id string, ttl time.Duration) error {
+		script.mu.Lock()
+		defer script.mu.Unlock()
+		calls = append(calls, call{id, ttl, len(script.bodies)})
+		return nil
+	}
+	t.Cleanup(func() { refreshTurn = prev })
+	so, _ := runThinkingStep(t, script.serve(t), false)
+	if !so.served || len(script.bodies) != 2 {
+		t.Fatalf("served %v err %v requests %d", so.served, so.err, len(script.bodies))
+	}
+	if want := (call{"sess", streamEngine().cfg.BusyTTL, 1}); len(calls) != 1 || calls[0] != want {
+		t.Fatalf("claim refreshes %+v, want one %+v between the cut run and the rerun", calls, want)
 	}
 }

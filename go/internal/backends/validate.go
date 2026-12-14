@@ -652,24 +652,28 @@ func validateCarriers(b *Backend) (errs []FieldError) {
 	return errs
 }
 
-// thinkingOverlayDenied are the body keys a thinking level may not set: the
-// call's frame and identity (model, messages, stream, the output cap), its
-// format and tools, the logprobs the decide primitive reads, the OpenRouter
-// ZDR force's provider, and the engine scheduling fields ctx alone sets. A
-// level changes how a model thinks, nothing else of the call.
-var thinkingOverlayDenied = map[string]bool{
-	"model": true, "messages": true, "stream": true, "stream_options": true, "max_tokens": true,
-	"max_completion_tokens": true, "n": true, "provider": true, "response_format": true,
-	"tools": true, "tool_choice": true, "parallel_tool_calls": true, "logprobs": true, "top_logprobs": true,
-	"priority": true, "id_slot": true, "bootstrap_host": true, "bootstrap_port": true, "bootstrap_room": true,
-	"kv_transfer_params": true,
-}
+// thinkingOverlayKeys are the body keys a thinking level may set — the keys
+// that switch thinking on the wires ctx serves, and nothing else of the call:
+// chat_template_kwargs (SGLang, vLLM and llama.cpp hand it to the chat
+// template: Qwen's enable_thinking and reasoning_effort), reasoning_effort on
+// the top level (the OpenAI API; Qwen3.8 on SGLang) and reasoning
+// (OpenRouter's effort/enabled/max_tokens/exclude object). An allowlist, not
+// a denylist: an engine reads many more keys that change a call past its
+// thinking — SGLang's separate_reasoning (false puts the trace into the
+// content), its structured-output and stop keys, output caps under other
+// names, sampling — and a new one would pass a list of the known bad ones.
+// A wire that switches thinking under another key needs it added here, with
+// a test.
+var thinkingOverlayKeys = map[string]bool{"chat_template_kwargs": true, "reasoning_effort": true, "reasoning": true}
 
 // validateThinking checks every model_map entry's thinking object
 // (thinking.go): only on an openai-wire row (the overlays are OpenAI body
 // keys; the ollama and anthropic wires have their own think/effort fields),
-// levels named by stage and each an object without a denied or credential
-// key, callers from ThinkingCallers with a stage the levels serve.
+// levels named by stage, each an object of thinkingOverlayKeys without a
+// credential key, an off level next to any level that thinks (the way back:
+// the web chat's rerun without thinking writes it — the reasoning-off object
+// alone is ignored by SGLang), callers from ThinkingCallers with a stage the
+// levels serve.
 func validateThinking(b *Backend) (errs []FieldError) {
 	for _, role := range slices.Sorted(maps.Keys(b.ModelMap)) {
 		t := b.ModelMap[role].Thinking
@@ -692,14 +696,17 @@ func validateThinking(b *Backend) (errs []FieldError) {
 				bad("levels.%s must be an object", stage)
 			default:
 				for _, k := range slices.Sorted(maps.Keys(overlay)) {
-					if thinkingOverlayDenied[k] {
-						bad("levels.%s.%s: a thinking level sets no %s", stage, k, k)
+					if !thinkingOverlayKeys[k] {
+						bad("levels.%s.%s: a thinking level sets only chat_template_kwargs, reasoning_effort and reasoning", stage, k)
 					}
 				}
 				if hit := findCredentialKeyDeep(overlay); hit != "" {
 					bad("levels.%s: field %q has credential semantics", stage, hit)
 				}
 			}
+		}
+		if _, off := t.Levels[ThinkingOff]; !off && t.CanThink() {
+			bad("levels.off is required next to a level that thinks (an empty object: the row's default does not think)")
 		}
 		for _, caller := range slices.Sorted(maps.Keys(t.Callers)) {
 			stage := t.Callers[caller]

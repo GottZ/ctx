@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"maps"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -389,7 +391,7 @@ func scanBackend(rows pgx.Rows) (Backend, error) {
 		b.NumCtx = *numCtx
 	}
 	var err error
-	if b.ModelMap, err = ParseModelMap(modelMap); err != nil {
+	if b.ModelMap, err = ReadModelMap(b.Name, modelMap); err != nil {
 		return b, fmt.Errorf("backend %s: model_map: %w", b.Name, err)
 	}
 	if err = unmarshalInto(timeouts, &b.Timeouts); err != nil {
@@ -419,8 +421,35 @@ func unmarshalInto[T any](raw []byte, dst *T) error {
 
 // ParseModelMap normalizes the model_map JSONB: values are either the string
 // short form "model-id" or the ModelSpec object form. Exported because the
-// API validation parses candidate payloads through the same code path.
+// API validation parses candidate payloads through the same code path — and
+// that parse is strict: an entry field of the wrong JSON type is an error.
 func ParseModelMap(raw []byte) (map[string]ModelSpec, error) {
+	return parseModelMap(raw, nil)
+}
+
+// tolerantSpecFields are the model_map entry fields a stored row's read
+// (ReadModelMap) drops when their JSON has the wrong type, instead of failing
+// the row: the fields added after model and params, which a release without
+// them ignored — so a value written with psql past the validation took
+// nothing down then and must not now. model and params stay strict, as they
+// always were. A new optional entry field joins this list.
+var tolerantSpecFields = []string{"thinking"}
+
+// ReadModelMap is ParseModelMap for a stored row (the pool's scan, the embed
+// migration's and cutover's reads of context_backends): a tolerantSpecFields
+// value of the wrong JSON type is dropped from its entry, with a warning that
+// names the row, the role and the field, instead of failing the row — and,
+// in the pool, the Reload of every row (the first scan error ends it: a boot
+// would start with an empty pool). Everything else fails as in ParseModelMap.
+func ReadModelMap(row string, raw []byte) (map[string]ModelSpec, error) {
+	return parseModelMap(raw, func(role, field string, err error) {
+		slog.Warn("backends: model_map entry field of the wrong type dropped on read — fix the row through backend-update",
+			"backend", row, "role", role, "field", field, "error", err)
+	})
+}
+
+// parseModelMap is the parse of both; dropped nil is the strict one.
+func parseModelMap(raw []byte, dropped func(role, field string, err error)) (map[string]ModelSpec, error) {
 	if len(raw) == 0 {
 		return nil, nil
 	}
@@ -436,12 +465,50 @@ func ParseModelMap(raw []byte) (map[string]ModelSpec, error) {
 			continue
 		}
 		var spec ModelSpec
-		if err := json.Unmarshal(v, &spec); err != nil {
+		err := json.Unmarshal(v, &spec)
+		if err != nil && dropped != nil {
+			if kept, ok := dropTypeWrongFields(v, func(field string, err error) { dropped(role, field, err) }); ok {
+				spec = ModelSpec{}
+				err = json.Unmarshal(kept, &spec)
+			}
+		}
+		if err != nil {
 			return nil, fmt.Errorf("role %q: neither string nor {model,params} object", role)
 		}
 		out[role] = spec
 	}
 	return out, nil
+}
+
+// dropTypeWrongFields is the entry object v without each tolerantSpecFields
+// field whose value alone does not decode into a ModelSpec (the key matched
+// as encoding/json matches it: case-insensitively); ok when one was dropped.
+func dropTypeWrongFields(v json.RawMessage, dropped func(field string, err error)) (json.RawMessage, bool) {
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(v, &fields) != nil {
+		return nil, false
+	}
+	cut := false
+	for _, key := range slices.Sorted(maps.Keys(fields)) {
+		if !slices.ContainsFunc(tolerantSpecFields, func(f string) bool { return strings.EqualFold(f, key) }) {
+			continue
+		}
+		alone, err := json.Marshal(map[string]json.RawMessage{key: fields[key]})
+		if err != nil {
+			continue
+		}
+		var probe ModelSpec
+		if err := json.Unmarshal(alone, &probe); err != nil {
+			delete(fields, key)
+			dropped(key, err)
+			cut = true
+		}
+	}
+	if !cut {
+		return nil, false
+	}
+	kept, err := json.Marshal(fields)
+	return kept, err == nil
 }
 
 // Snapshot returns the current immutable backend list. Readers dereference

@@ -12,7 +12,8 @@ const (
 )
 
 // ThinkingEfforts are the effort stages, ascending. A stage a row's levels do
-// not name is served by the nearest one it does (ThinkingSpec.Select).
+// not name is served by the next one below it (ThinkingSpec.Select), never by
+// one above.
 var ThinkingEfforts = []string{"minimal", "low", "medium", "high", "xhigh"}
 
 // ThinkingCallers are the internal callers whose stage a row may set in
@@ -57,11 +58,19 @@ func ThinkingCaller(caller string) bool {
 }
 
 // Select resolves a stage to the levels key whose overlay serves it; key ""
-// with ok means "no overlay". off is always servable — by its own level, else
-// by the row's default, which is how every row sends today. on takes its own
-// level, else the effort nearest to medium. An effort takes its own level,
-// else the nearest effort level (equal distance: the lower one, the cheaper),
-// else on. A stage the levels cannot serve is !ok: the row does not think.
+// with ok means "no overlay". A stage is only ever served at or below itself —
+// a request names the most a call may think, so a row that lacks the stage
+// never escalates it to a dearer one:
+//
+//   - off is always servable — by its own level, else by the row's default,
+//     which is how every row sends today.
+//   - An effort takes its own level, else the next effort level below it;
+//     with none below it the levels cannot serve it (!ok) — neither a higher
+//     effort nor on (thinking without a bound) stands in.
+//   - on (thinking, no effort named) takes its own level, else the lowest
+//     effort level, the cheapest thinking the row names.
+//
+// A stage the levels cannot serve is !ok: the row does not think at it.
 func (s *ThinkingSpec) Select(stage string) (key string, ok bool) {
 	has := func(k string) bool {
 		if s == nil {
@@ -80,33 +89,19 @@ func (s *ThinkingSpec) Select(stage string) (key string, ok bool) {
 		if has(ThinkingOn) {
 			return ThinkingOn, true
 		}
-		if k := nearestEffort("medium", has); k != "" {
-			return k, true
+		for _, e := range ThinkingEfforts {
+			if has(e) {
+				return e, true
+			}
 		}
-		return "", false
 	case slices.Contains(ThinkingEfforts, stage):
-		if k := nearestEffort(stage, has); k != "" {
-			return k, true
-		}
-		if has(ThinkingOn) {
-			return ThinkingOn, true
-		}
-	}
-	return "", false
-}
-
-// nearestEffort is the effort level closest to want on the ladder that has
-// reports present ("" when none is); the lower one on a tie.
-func nearestEffort(want string, has func(string) bool) string {
-	at := slices.Index(ThinkingEfforts, want)
-	for d := 0; d < len(ThinkingEfforts); d++ {
-		for _, i := range [...]int{at - d, at + d} {
-			if i >= 0 && i < len(ThinkingEfforts) && has(ThinkingEfforts[i]) {
-				return ThinkingEfforts[i]
+		for i := slices.Index(ThinkingEfforts, stage); i >= 0; i-- {
+			if has(ThinkingEfforts[i]) {
+				return ThinkingEfforts[i], true
 			}
 		}
 	}
-	return ""
+	return "", false
 }
 
 // Level is the overlay of the levels key (Select's): nil for "" (no
@@ -118,7 +113,8 @@ func (s *ThinkingSpec) Level(key string) map[string]any {
 	return s.Levels[key]
 }
 
-// CanThink reports whether the spec serves a request to think at all.
+// CanThink reports whether the spec serves a request to think at all: a level
+// other than off (Select serves on by any of them).
 func (s *ThinkingSpec) CanThink() bool {
 	_, ok := s.Select(ThinkingOn)
 	return ok

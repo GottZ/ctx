@@ -41,13 +41,17 @@ func TestThinkingSelect(t *testing.T) {
 		{"off level", levels("off", "on"), "off", "off", true},
 		{"no off level: the row default", levels("on"), "off", "", true},
 		{"on level", levels("on", "low"), "on", "on", true},
-		{"on without its level: the effort nearest medium", levels("low", "high"), "on", "low", true},
+		{"on without its level: the lowest effort", levels("low", "high"), "on", "low", true},
 		{"on without its level, high only", levels("off", "high"), "on", "high", true},
 		{"an effort's own level", levels("on", "low", "high"), "high", "high", true},
-		{"medium on qwen4: equal distance, the lower", levels("on", "low", "high", "xhigh"), "medium", "low", true},
-		{"minimal on qwen4: low", levels("on", "low", "high", "xhigh"), "minimal", "low", true},
+		{"medium on qwen4: rounded down", levels("on", "low", "high", "xhigh"), "medium", "low", true},
 		{"xhigh without its level: high", levels("low", "high"), "xhigh", "high", true},
-		{"an effort without effort levels: on", levels("off", "on"), "low", "on", true},
+		// Never up the ladder: no effort level at or below the stage is no
+		// level at all — neither a higher effort nor on, whose thinking has
+		// no bound (a {off,on} row, a row with xhigh only, minimal on qwen4).
+		{"minimal on qwen4: nothing at or below it", levels("on", "low", "high", "xhigh"), "minimal", "", false},
+		{"an effort without effort levels: not on", levels("off", "on"), "low", "", false},
+		{"an effort below the only level: not xhigh", levels("off", "xhigh"), "low", "", false},
 		{"off only: no thinking", levels("off"), "low", "", false},
 		{"off only: on refused", levels("off"), "on", "", false},
 		{"no stage", levels("on"), "max", "", false},
@@ -135,6 +139,14 @@ func TestValidateThinking(t *testing.T) {
 		{"unservable caller stage", func(b *Backend) {
 			b.ModelMap["default"].Thinking.Levels = map[string]map[string]any{"off": {"chat_template_kwargs": map[string]any{"enable_thinking": false}}}
 		}, `no level serves "low"`},
+		{"caller stage only a higher level serves", func(b *Backend) {
+			b.ModelMap["default"].Thinking.Callers["web-chat"] = "minimal"
+		}, `no level serves "minimal"`},
+		// A level that thinks needs the way back: the web chat's rerun
+		// without thinking writes the off level (the reasoning-off object
+		// alone is ignored by SGLang).
+		{"thinking without an off level", func(b *Backend) { delete(b.ModelMap["default"].Thinking.Levels, "off") },
+			`levels.off is required next to a level that thinks`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			b := thinkingRow(&ThinkingSpec{Levels: qwen4Levels(), Callers: map[string]string{"web-chat": "low"}})
@@ -148,6 +160,94 @@ func TestValidateThinking(t *testing.T) {
 				t.Fatalf("ValidateBackend misses %q: %v", tc.want, all)
 			}
 		})
+	}
+}
+
+// TestValidateThinkingLevelKeysAreAnAllowlist: a level sets the keys that
+// switch thinking on the wires ctx serves — chat_template_kwargs (SGLang,
+// vLLM, llama.cpp), reasoning_effort (OpenAI, Qwen3.8 on the top level) and
+// reasoning (OpenRouter) — and nothing else. Every other key is refused,
+// among them SGLang's separate_reasoning (false puts the trace into content),
+// its structured-output and stop keys, the output caps under other names and
+// the sampling keys; the names match exactly.
+func TestValidateThinkingLevelKeysAreAnAllowlist(t *testing.T) {
+	for _, k := range []string{"chat_template_kwargs", "reasoning_effort", "reasoning"} {
+		b := thinkingRow(&ThinkingSpec{Levels: qwen4Levels(), Callers: map[string]string{"web-chat": "low"}})
+		b.ModelMap["default"].Thinking.Levels["high"] = map[string]any{k: map[string]any{"effort": "high"}}
+		if errs := thinkingErrors(b); len(errs) != 0 {
+			t.Errorf("level key %q refused: %v", k, errs)
+		}
+	}
+	for _, k := range []string{"separate_reasoning", "stream_reasoning", "ebnf", "regex", "json_schema", "stop", "ignore_eos",
+		"min_tokens", "max_new_tokens", "logit_bias", "temperature", "Max_Tokens", "Chat_Template_Kwargs", "max_tokens", "model", "provider"} {
+		b := thinkingRow(&ThinkingSpec{Levels: qwen4Levels(), Callers: map[string]string{"web-chat": "low"}})
+		b.ModelMap["default"].Thinking.Levels["low"][k] = false
+		want := "levels.low." + k + ": a thinking level sets only chat_template_kwargs, reasoning_effort and reasoning"
+		if errs := thinkingErrors(b); !slices.ContainsFunc(errs, func(e string) bool { return strings.Contains(e, want) }) {
+			t.Errorf("level key %q: errors %v lack %q", k, errs, want)
+		}
+	}
+}
+
+// TestValidateThinkingOffIsRequiredOnlyNextToThinking: the off level is
+// asked for as soon as any level thinks — with or without callers (the /v1
+// gateway reads the levels too) — and not on a row whose only level is off.
+func TestValidateThinkingOffIsRequiredOnlyNextToThinking(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		levels map[string]map[string]any
+		want   bool
+	}{
+		{"on only", map[string]map[string]any{"on": {"chat_template_kwargs": map[string]any{"enable_thinking": true}}}, true},
+		{"an effort only", map[string]map[string]any{"high": {"reasoning_effort": "high"}}, true},
+		{"off only", map[string]map[string]any{"off": {"chat_template_kwargs": map[string]any{"enable_thinking": false}}}, false},
+		{"off as the row's default", map[string]map[string]any{"off": {}, "low": {"reasoning_effort": "low"}}, false},
+	} {
+		errs := thinkingErrors(thinkingRow(&ThinkingSpec{Levels: tc.levels}))
+		got := slices.ContainsFunc(errs, func(e string) bool { return strings.Contains(e, "levels.off is required") })
+		if got != tc.want {
+			t.Errorf("%s: off required = %v, want %v (%v)", tc.name, got, tc.want, errs)
+		}
+	}
+}
+
+// TestReadModelMapDropsATypeWrongThinking: a stored row whose thinking has
+// the wrong JSON type (written with psql past the validation) loses that
+// object — with a warning that names the row — instead of failing the row's
+// read and, with it, the pool's Reload for every row; origin/root, which knew
+// no thinking field, ignored the same value. The API's parse stays strict,
+// and model/params of the wrong type fail the read as before.
+func TestReadModelMapDropsATypeWrongThinking(t *testing.T) {
+	for _, raw := range []string{
+		`{"default":{"model":"m","params":{"think":false},"thinking":"low"}}`,
+		`{"default":{"model":"m","params":{"think":false},"thinking":{"levels":{"low":"x"}}}}`,
+		`{"default":{"model":"m","params":{"think":false},"thinking":{"callers":{"web-chat":1}}}}`,
+		`{"default":{"model":"m","params":{"think":false},"thinking":{"levels":[]}}}`,
+		`{"default":{"model":"m","params":{"think":false},"Thinking":7}}`,
+	} {
+		mm, err := ReadModelMap("spark2-chat", []byte(raw))
+		if err != nil {
+			t.Errorf("%s: the row read fails: %v", raw, err)
+			continue
+		}
+		if d := mm["default"]; d.Model != "m" || d.Params["think"] != false || d.Thinking != nil {
+			t.Errorf("%s: read %+v, want model and params with no thinking", raw, d)
+		}
+		if _, err := ParseModelMap([]byte(raw)); err == nil {
+			t.Errorf("%s: the API's parse accepts it", raw)
+		}
+	}
+	// One entry's bad thinking leaves the other entries' thinking alone.
+	mm, err := ReadModelMap("r", []byte(`{"chat":{"model":"a","thinking":"low"},`+
+		`"dream":{"model":"b","thinking":{"levels":{"off":{},"low":{"reasoning_effort":"low"}},"callers":{"dream-eval":"low"}}}}`))
+	if err != nil || mm["chat"].Thinking != nil || mm["dream"].Thinking == nil || mm["dream"].Thinking.Callers["dream-eval"] != "low" {
+		t.Fatalf("read %+v err %v, want chat without and dream with its thinking", mm, err)
+	}
+	// model and params keep failing the read, as on origin/root.
+	for _, raw := range []string{`{"default":{"model":7}}`, `{"default":{"model":"m","params":[]}}`, `{"default":[]}`} {
+		if _, err := ReadModelMap("r", []byte(raw)); err == nil {
+			t.Errorf("%s: read without an error", raw)
+		}
 	}
 }
 

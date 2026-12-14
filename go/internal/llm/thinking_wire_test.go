@@ -291,6 +291,35 @@ func TestStreamBodyThinking(t *testing.T) {
 	}
 }
 
+// TestStageNeedsTheRowsOffLevel: a row written past the validation (psql)
+// whose levels think but name no off has no way to turn the thinking off
+// again — the web chat's rerun would send the reasoning-off object alone,
+// which SGLang ignores, and think once more. Such a row gives no caller a
+// stage that thinks: the call keeps the row's default byte for byte.
+func TestStageNeedsTheRowsOffLevel(t *testing.T) {
+	spec := backends.ModelSpec{Model: "Qwen4", Params: map[string]any{"think": false}, Thinking: &backends.ThinkingSpec{
+		Levels:  map[string]map[string]any{"low": {"chat_template_kwargs": map[string]any{"reasoning_effort": "low"}}},
+		Callers: map[string]string{"web-chat": "low"},
+	}}
+	msgs := []ChatMsg{{Role: "user", Content: "q"}}
+	before, err := buildStreamBody("Qwen4", msgs, nil, Options{Temperature: 0.7, NumPredict: 2048}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	o := Options{Temperature: 0.7, NumPredict: 2048, Caller: "web-chat"}
+	o.ApplyThinking(spec)
+	if o.ThinkingOn() {
+		t.Fatal("a row without an off level gives web-chat a stage that thinks")
+	}
+	body, err := buildStreamBody("Qwen4", msgs, nil, o, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(body, before) {
+		t.Fatalf("the call moved off the row's default:\n got %s\nwant %s", body, before)
+	}
+}
+
 // TestStreamThinkingTraceIsNoAnswer: under both field names a reasoning
 // trace never becomes the stream's answer when the call thinks; at the row's
 // default the reasoning field keeps today's fallback and reasoning_content
@@ -358,5 +387,43 @@ func TestRowReasoningDoesNotOverruleTheStage(t *testing.T) {
 	}
 	if r, _ := m["reasoning"].(map[string]any); r["enabled"] != true {
 		t.Errorf("a caller without a stage: reasoning = %v, want the row's object as before", m["reasoning"])
+	}
+}
+
+// TestRowParamsReasoningDoesNotOverruleTheStage: the same for a reasoning
+// object among the row's params (model_map params without an Options field,
+// merged into the internal openai body): with a stage it does not reach the
+// wire — off writes the reasoning-off object, low writes none —, and a
+// caller without a stage keeps it as before.
+func TestRowParamsReasoningDoesNotOverruleTheStage(t *testing.T) {
+	cap := newThinkingCapture(t, plainAnswer)
+	base := withThinking(liveChatRow(cap.srv.URL), qwen4Thinking(map[string]string{"query-translate": "low", "query-temporal": "off"}))
+	withParams := func(reasoning map[string]any) backends.Backend {
+		row := base
+		row.ModelMap = map[string]backends.ModelSpec{}
+		for k, v := range base.ModelMap {
+			v.Params = map[string]any{"think": false, "reasoning": reasoning}
+			row.ModelMap[k] = v
+		}
+		return row
+	}
+	body := func(row backends.Backend, caller, role string, opts Options) map[string]any {
+		var m map[string]any
+		if err := json.Unmarshal(chainBody(t, row, cap, caller, role, opts, ""), &m); err != nil {
+			t.Fatal(err)
+		}
+		return m
+	}
+	m := body(withParams(map[string]any{"enabled": true}), "query-temporal", backends.RoleTranslate, TranslateOptions(0))
+	if r, _ := m["reasoning"].(map[string]any); r["enabled"] != false || r["exclude"] != true {
+		t.Errorf("off with params.reasoning enabled: reasoning = %v, want the reasoning-off object", m["reasoning"])
+	}
+	m = body(withParams(map[string]any{"enabled": false}), "query-translate", backends.RoleTranslate, TranslateOptions(0))
+	if _, ok := m["reasoning"]; ok {
+		t.Errorf("low with params.reasoning disabled: reasoning = %v, want none", m["reasoning"])
+	}
+	m = body(withParams(map[string]any{"enabled": true}), "query-synthesize", backends.RoleSynthesis, SynthesisOptions(0))
+	if r, _ := m["reasoning"].(map[string]any); r["enabled"] != true {
+		t.Errorf("a caller without a stage: reasoning = %v, want the row's params object as before", m["reasoning"])
 	}
 }

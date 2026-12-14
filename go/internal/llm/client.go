@@ -387,11 +387,12 @@ func chatOpenAI(ctx context.Context, b backends.Backend, systemPrompt, userPromp
 	if err != nil {
 		return nil, fmt.Errorf("llm: marshal request: %w", err)
 	}
-	if len(opts.Extra) > 0 {
+	if params := opts.thinkingParams(opts.Extra); len(params) > 0 {
 		// model_map params without a dedicated Options field reach the wire
 		// here (last write wins within the map). Runs BEFORE the backend
 		// extra_body merge so a backend row's extra_body keeps precedence.
-		body, err = mergeJSONFields(body, opts.Extra)
+		// With a stage, a reasoning param does not overrule it.
+		body, err = mergeJSONFields(body, params)
 		if err != nil {
 			return nil, fmt.Errorf("llm: merge model_map params: %w", err)
 		}
