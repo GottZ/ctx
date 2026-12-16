@@ -44,7 +44,7 @@ const DeclaredSupersedesOrigin = "declared"
 // SettledSupersedesSQL is the predicate, over a context_dream_links row aliased
 // `dl`, of a supersedes link that SETTLES its target: pinned (a writer's
 // declaration, or a dream guess an operator confirmed) and at the confidence
-// the reconcile needs to make a target a snapshot (supersedesSnapshotConfidence;
+// the reconcile needs to make a target a snapshot (SupersedesSnapshotConfidence;
 // a declaration carries 1). The caller adds relationship = 'supersedes' and the
 // source's liveness and scope. One definition for the three readers that need
 // it: the query's settled set (dream.SupersedesMap), the already-superseded

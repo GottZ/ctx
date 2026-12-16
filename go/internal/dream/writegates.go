@@ -24,7 +24,7 @@ package dream
 // The value that retires a superseded block is NOT one of these: WriteLinks
 // hands supersedes targets to store.ReconcileSupersedesTargets, which makes a
 // target a snapshot only at a weighted confidence ≥ 0.7 of its own
-// (store.supersedesSnapshotConfidence), and the query side reads a guessed
+// (store.SupersedesSnapshotConfidence), and the query side reads a guessed
 // supersedes only at raw_confidence ≥ 0.7 (SupersedesMap). A lowered
 // supersedes write gate writes the link without either.
 type WriteGates struct {

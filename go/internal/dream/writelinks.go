@@ -393,6 +393,13 @@ func WriteLinks(ctx context.Context, pool interface {
 			// (review B7 of #635, round 2). The guess takes the row over as a
 			// dream link like any other — unpinned, its own metadata — and the
 			// reconcile at the end of the transaction decides the target.
+			// Only a guess that retires a block anywhere else does
+			// (store.SupersedesSnapshotConfidence on the weighted confidence,
+			// the reconcile's gate): a weaker one would only unpin the
+			// verdict's link, which the next cycle without the pair sweeps
+			// away. And only while the link is the verdict's own: a person's
+			// confirm drops the origin (store.DreamLinkResolve), and the link
+			// is theirs (review C2 of #635, round 3).
 			tag, err := tx.Exec(ctx,
 				`INSERT INTO context_dream_links (source_block_id, target_block_id, relationship, confidence, raw_confidence, dream_version, scope, metadata)
 				VALUES ($1::uuid, $2::uuid, $3, $4, $5, $6, $7, $8::jsonb)
@@ -405,9 +412,10 @@ func WriteLinks(ctx context.Context, pool interface {
 					pinned = false,
 					created_at = now()
 				WHERE NOT context_dream_links.pinned
-				   OR (EXCLUDED.relationship = 'supersedes' AND context_dream_links.metadata->>'origin' = 'guard-verdict')`,
+				   OR (EXCLUDED.relationship = 'supersedes' AND EXCLUDED.confidence >= $9::real
+				       AND context_dream_links.metadata->>'origin' = 'guard-verdict')`,
 				sourceID, link.TargetID, link.Relationship, weightedConfidence, link.Confidence, Version, sourceScope,
-				`{}`,
+				`{}`, store.SupersedesSnapshotConfidence,
 			)
 			if err != nil {
 				slog.Warn("dream: write link failed", "source", sourceID, "target", link.TargetID, "error", err)
