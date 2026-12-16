@@ -20,6 +20,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/testdb"
 )
 
@@ -84,7 +85,14 @@ func TestBackendEmbedSpace(t *testing.T) {
 	if err := h.backendPool.Reload(ctx); err != nil {
 		t.Fatal(err)
 	}
-	code, m := createRow("unregistered-alias", "alias-of-new", map[string]any{"metadata": proof})
+	// The proof of this row was made under the prefixes the column's model
+	// has now (a proof binds the prefixes of both sides, PR #638 review).
+	qp, dp := "Q> ", ""
+	reproved := map[string]any{"embed_equivalence_verified": true, "embed_equivalence_proof": map[string]any{
+		"ref_model": emcToModel, "model": "alias-of-new", "min_cosine": 0.999, "reference": "x", "samples": 6, "checked_at": "2026-12-16T00:00:00Z",
+		"ref_prefixes": prefixDigest(backends.EmbedProfile{QueryPrefix: &qp, DocumentPrefix: &dp}),
+		"prefixes":     prefixDigest(backends.EmbedProfile{})}}
+	code, m := createRow("unregistered-alias", "alias-of-new", map[string]any{"metadata": reproved})
 	warns, _ := m["warnings"].([]any)
 	if code != http.StatusOK || len(warns) == 0 || !strings.Contains(toJSON(warns), "built-in prefixes") {
 		t.Errorf("a row on an unregistered model beside a prefixed one = %d %v, want 200 with the prefix warning", code, m)

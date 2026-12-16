@@ -129,12 +129,15 @@ func (h *ManageHandler) handleEmbedEquivalence(w http.ResponseWriter, r *http.Re
 		result["metadata_patch"] = map[string]any{
 			"embed_equivalence_verified": true,
 			"embed_equivalence_proof": map[string]any{
-				"reference":  ref.Name,
-				"ref_model":  ref.Model,
-				"model":      cand.Model,
-				"min_cosine": minCos,
-				"samples":    len(samples),
-				"checked_at": time.Now().UTC().Format(time.RFC3339),
+				"reference": ref.Name,
+				"ref_model": ref.Model,
+				"model":     cand.Model,
+				// The prefixes both sides were probed under (provenEquivalentTo).
+				"ref_prefixes": prefixDigestOf(ref, ref.Model),
+				"prefixes":     prefixDigestOf(cand, cand.Model),
+				"min_cosine":   minCos,
+				"samples":      len(samples),
+				"checked_at":   time.Now().UTC().Format(time.RFC3339),
 			},
 		}
 	}
@@ -248,6 +251,12 @@ func (h *ManageHandler) equivReference(ar *auth.AuthResult, cand *backends.Backe
 // "default" → F1 Model field, the ModelFor chain).
 func embedModelOf(b *backends.Backend) string {
 	return embedModelFor(b, backends.RoleEmbed)
+}
+
+// prefixDigestOf is prefixDigest of model's register row in b's snapshot.
+func prefixDigestOf(b *backends.Backend, model string) string {
+	prof, _ := b.EmbedProfile(model)
+	return prefixDigest(prof)
 }
 
 // embedModelFor resolves the model a call under one embed role would use on b

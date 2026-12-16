@@ -597,7 +597,10 @@ embed backend unverified, so test-before-create is the intended order (the
 backend dialog's *cosine-test* button does exactly this). On `verified` the
 response carries a ready-to-merge `metadata_patch` with
 `embed_equivalence_verified:true` plus an `embed_equivalence_proof` object
-(reference, models, `min_cosine`, `checked_at`); the dialog folds it into the
+(reference, models, `min_cosine`, `checked_at`, and `ref_prefixes`/`prefixes`:
+the sha256 digest of the prefixes each side was probed under, which the
+embed space check of a backend write compares with the register's — a proof
+without them counts as made under the built-in pair); the dialog folds it into the
 save payload. Failures answer HTTP 200 with `verified:false` and a `failure`
 message — the verdict lives in the body, like every `backend-test` outcome.
 Each side embeds under the instruction prefixes its own model has in the
