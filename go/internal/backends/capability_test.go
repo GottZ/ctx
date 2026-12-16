@@ -19,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/pashagolub/pgxmock/v5"
 )
 
@@ -471,10 +472,13 @@ func TestReloadKeepsUnchangedAndDropsChangedCapabilities(t *testing.T) {
 			r.AddRow(x[0], x[0], x[1], "openai", ProviderLlamaCpp, nil, string(TrustFull), LocalityLAN, []string{RoleChat},
 				[]byte(`{"default":{"model":"m"}}`), []byte(`{}`), nil, 10, true, []byte(`{}`), []byte(`{}`), []byte(`{}`), []byte(`{}`), GlobalScope)
 		}
+		// One repeatable-read, read-only transaction per reload (PR #638 review).
+		mock.ExpectBeginTx(pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
 		mock.ExpectQuery(`FROM context_backends`).WillReturnRows(r)
 		mock.ExpectQuery(`FROM context_disable_profiles`).WillReturnRows(pgxmock.NewRows([]string{"id", "name", "label", "description", "active", "reserved", "scope"}))
 		mock.ExpectQuery(`FROM context_disable_profile_backends`).WillReturnRows(pgxmock.NewRows([]string{"profile_id", "backend_id"}))
 		mock.ExpectQuery(`FROM context_embed_models`).WillReturnRows(pgxmock.NewRows([]string{"model_key", "query_prefix", "document_prefix"}))
+		mock.ExpectCommit()
 	}
 	p := NewPool(mock, nil)
 	var fired atomic.Int32
