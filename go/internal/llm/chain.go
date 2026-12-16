@@ -877,6 +877,15 @@ func (c ChainCall) chatFunc() ChatFunc {
 	if !c.SealErrors {
 		return call
 	}
+	return SealedChatFunc(call)
+}
+
+// SealedChatFunc wraps a walk's wire call so that a failed attempt's error is
+// sealed (sealedError): its failover class and HTTP status, nothing of the
+// backend's answer — for a walk outside ChainCall (ChatChainVia) whose
+// prompt carries content no log may hold. The walk then logs and returns the
+// sealed error, and the caller's llmlog row holds it.
+func SealedChatFunc(call ChatFunc) ChatFunc {
 	return func(ctx context.Context, b backends.Backend, sys, usr string, opts Options, timeout time.Duration) (*ChatResponse, error) {
 		resp, err := call(ctx, b, sys, usr, opts, timeout)
 		if err != nil {

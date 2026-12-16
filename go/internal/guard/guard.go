@@ -58,6 +58,11 @@ type pendingBlock struct {
 	// exact is set by prepareChecks: the block's candidate circle is small
 	// enough to be checked exactly (candidateCircle.exact, issue #381).
 	exact bool
+	// llmVerdict is set by prepareChecks from Search.LLMVerdict: the check
+	// runs with no duplicate threshold (verdictNoArchive), so a match at or
+	// above the review threshold is needs_review and waits for the verdict
+	// pass instead of being archived here.
+	llmVerdict bool
 }
 
 // guardPendingIndexWhere is the part of the guard-batch pending predicate a
@@ -575,6 +580,9 @@ func processBlock(ctx context.Context, tx pgx.Tx, block pendingBlock, set *block
 	}
 
 	dup, review := set.GuardThresholds(block.typeName)
+	if block.llmVerdict {
+		dup = verdictNoArchive
+	}
 	sameScopeOnly := set.GuardSameScopeOnly(block.typeName)
 	mode := set.GuardMode(block.typeName)
 	result, err := checkBlock(ctx, tx, blockID, dup, review, set.GuardCandidateTypes(), sameScopeOnly, block.exact)
@@ -893,6 +901,12 @@ const flagStampSQL = `to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM
 // (guard_status='possible_duplicate' + guard_matched_id + similarity), so a
 // duplicate issue is surfaced (guard-list / later issue-list) and never
 // silently removed. needs_review and clean are mode-independent.
+//
+// Both writes drop the LLM verdict's keys (store.GuardVerdictTextKeysSQL): a
+// check is a new decision on the block, and a verdict given on the previous
+// one — naming a candidate the new guard_matched_id may not name — or the
+// count and pause of the wait for it must not outlive it (review B3/B9 of
+// #635, round 2).
 func applyDecision(ctx context.Context, tx pgx.Tx, blockID string, result *GuardResult, mode string) error {
 	matchedIDVal := ""
 	if result.MatchedID != nil {
@@ -911,7 +925,7 @@ func applyDecision(ctx context.Context, tx pgx.Tx, blockID string, result *Guard
 			`UPDATE context_blocks SET
 				is_archived = true,
 				guard_status = 'archived_dup',
-				metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object(
+				metadata = (COALESCE(metadata, '{}'::jsonb) - `+store.GuardVerdictTextKeysSQL+`) || jsonb_build_object(
 					'guard_status', $2::text,
 					'guard_checked_at', `+flagStampSQL+`,
 					'guard_similarity', $3::float8,
@@ -948,7 +962,7 @@ func applyDecision(ctx context.Context, tx pgx.Tx, blockID string, result *Guard
 		_, err := tx.Exec(ctx,
 			`UPDATE context_blocks SET
 				guard_status = $2::text,
-				metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object(
+				metadata = (COALESCE(metadata, '{}'::jsonb) - `+store.GuardVerdictTextKeysSQL+`) || jsonb_build_object(
 					'guard_status', $2::text,
 					'guard_checked_at', `+flagStampSQL+`,
 					'guard_similarity', $3::float8,

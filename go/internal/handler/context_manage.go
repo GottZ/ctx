@@ -1052,6 +1052,7 @@ func (h *ManageHandler) handleGuardStats(w http.ResponseWriter, r *http.Request,
 		"near_duplicate":    stats.NearDuplicate,
 		"unchecked":         stats.Unchecked,
 		"archived_dups":     stats.ArchivedDups,
+		"verdict_archived":  stats.VerdictArchived,
 		"write_log_entries": stats.WriteLogEntries,
 		"dirty_since":       dirtySince,
 		"last_guard_at":     stats.LastGuardAt,
@@ -1131,6 +1132,10 @@ func (h *ManageHandler) handleGuardResolve(w http.ResponseWriter, r *http.Reques
 	}
 
 	block, err := store.GuardResolve(ctx, h.pool, req.ID, resolveData.Resolution, writableBlockScopes(ar))
+	if errors.Is(err, store.ErrGuardKeepTwin) {
+		writeJSON(w, http.StatusConflict, map[string]any{"success": false, "error": err.Error()})
+		return
+	}
 	if err != nil {
 		// I7/S3: guard-resolve 'archive' is the second archive verb — a
 		// derivative is not archivable through it either (403, not 500). One

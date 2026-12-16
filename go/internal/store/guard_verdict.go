@@ -3,6 +3,8 @@ package store
 import (
 	"context"
 	"fmt"
+	"maps"
+	"slices"
 
 	"github.com/GottZ/ctx/internal/pgxdb"
 )
@@ -17,11 +19,66 @@ import (
 // stays: it is the state of the caller's block, not of the match. No reader
 // of block metadata needs the two describing keys for a match it cannot read
 // — the review UI reads the guard list, which carries similarity in a field
-// of its own (GuardList).
-var guardVerdictKeys = []string{"guard_matched_id", "guard_similarity", "guard_is_cross_scope"}
+// of its own (GuardList). guard_verdict (the LLM verdict, guard.ApplyVerdict)
+// names the same block (its candidate is guard_matched_id, the verdict writes
+// both) and says how it relates — same, update, conflict — so it goes with
+// them (review H4 of #635). guard_verdict_deferred, why the pair still waits
+// for its verdict, goes with them as well (review B2 of #635, round 2): it is
+// a fixed code (GuardVerdictDeferCodes), but its first form held the
+// backend's error text, which can quote the candidate.
+var guardVerdictKeys = []string{"guard_matched_id", "guard_similarity", "guard_is_cross_scope", "guard_verdict", "guard_verdict_deferred"}
 
 // guardVerdictKeysSQL is guardVerdictKeys as a text[] literal for `metadata - …`.
-const guardVerdictKeysSQL = `'{guard_matched_id,guard_similarity,guard_is_cross_scope}'::text[]`
+const guardVerdictKeysSQL = `'{guard_matched_id,guard_similarity,guard_is_cross_scope,guard_verdict,guard_verdict_deferred}'::text[]`
+
+// GuardStatusArchivedVerdict is the guard_status of a block the guard's LLM
+// verdict archived (guard.ApplyVerdict). A status of its own, not the
+// cosine's archived_dup (review A1/B10 of #635, round 2): the block counters
+// (migration 170) key on guard_status, so guard-stats counts these archives
+// without reading a block; idx_guard_status reads exactly them for the guard
+// list; and an archive by a person (guard-resolve archive, archived_dup) is
+// neither listed nor counted nor brought back by a keep over the list.
+const GuardStatusArchivedVerdict = "archived_verdict"
+
+// GuardVerdictTextKeysSQL are the keys of the guard's LLM verdict that
+// describe the text they were written on — the verdict itself and the wait
+// for it (attempts, pause, reason) — as a text[] literal: they go when the
+// text changes (InvalidateEmbeddingTx) and when the guard batch checks the
+// block again (guard.applyDecision), so a new text starts without the old
+// count and pause (review B9 of #635, round 2) and no verdict outlives the
+// check it was given on (review B3: after a re-check against another block
+// the old verdict still named its candidate, which the redaction, keyed on
+// the new guard_matched_id, did not judge).
+const GuardVerdictTextKeysSQL = `'{guard_verdict,guard_verdict_attempts,guard_verdict_retry_at,guard_verdict_deferred}'::text[]`
+
+// guardVerdictTextKeys is GuardVerdictTextKeysSQL as a list.
+var guardVerdictTextKeys = []string{"guard_verdict", "guard_verdict_attempts", "guard_verdict_retry_at", "guard_verdict_deferred"}
+
+// GuardVerdictDeferCodes are the values metadata.guard_verdict_deferred may
+// hold (guard.VerdictDeferReason): why a block still waits for the guard's
+// LLM verdict — never a text of the backend's, whose error answer can quote
+// the prompt (a 400 that echoes the input) or name an internal address
+// (review B2 of #635, round 2).
+var GuardVerdictDeferCodes = []string{"backend", "cut", "no_letter", "stale", "store"}
+
+// guardVerdictDeferCodesSQL is GuardVerdictDeferCodes as a text[] literal.
+const guardVerdictDeferCodesSQL = `'{backend,cut,no_letter,stale,store}'::text[]`
+
+// guardDeferLegacySQL is true when the metadata expression m carries a
+// guard_verdict_deferred that is none of the codes: a value the first form of
+// the verdict pass (#635) wrote, the backend's error text. The read paths
+// drop such a value (guardRedactedMetadataSQL, RedactGuardVerdicts) — no
+// statement rewrites the stored rows, which would read every block; the next
+// deferral or verdict of the block replaces or removes the key.
+func guardDeferLegacySQL(m string) string {
+	return m + ` ? 'guard_verdict_deferred' AND NOT (COALESCE(` + m + `->>'guard_verdict_deferred', '') = ANY(` + guardVerdictDeferCodesSQL + `))`
+}
+
+// isGuardVerdictDeferCode reports whether v is one of GuardVerdictDeferCodes.
+func isGuardVerdictDeferCode(v any) bool {
+	s, ok := v.(string)
+	return ok && slices.Contains(GuardVerdictDeferCodes, s)
+}
 
 // guardMatchReadableSQL is the one predicate of the redaction: the block the
 // guard_matched_id key of the metadata expression names lies in one of the
@@ -43,7 +100,8 @@ func guardMatchReadableSQL(metadata, scopesParam string) string {
 // verdict (keptGuardKeysSQL), so without this the answer named a block in a
 // scope the caller cannot read. One statement for all blocks, with the
 // predicate of guardRedactedMetadataSQL. Blocks without the key, and nil
-// entries, are left alone.
+// entries, are left alone — but for a legacy guard_verdict_deferred
+// (guardDeferLegacySQL), which every block loses, as on the read paths.
 //
 // Fail-closed: when the statement fails, every block that carries the key
 // loses the verdict keys, and the error is returned for the log — the write
@@ -54,6 +112,11 @@ func RedactGuardVerdicts(ctx context.Context, q pgxdb.Querier, readScopes []stri
 	for i, b := range blocks {
 		if b == nil || b.Metadata == nil {
 			continue
+		}
+		if v, has := b.Metadata["guard_verdict_deferred"]; has && !isGuardVerdictDeferCode(v) {
+			md := maps.Clone(b.Metadata)
+			delete(md, "guard_verdict_deferred")
+			b.Metadata = md
 		}
 		v, ok := b.Metadata["guard_matched_id"]
 		if !ok {

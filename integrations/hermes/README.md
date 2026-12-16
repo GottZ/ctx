@@ -401,10 +401,13 @@ anything in there.
 The agent does not have to find the head itself: since 0.9.0 the provider's system
 prompt block names the session root's checkpoint head and the read path with the
 session's tool names (`mcp__<server>__get` / `mcp__<server>__search` with memory
-features off, `ctx_get` / `ctx_search` with them on) as soon as a checkpoint exists,
-and the compaction receipt carries the same line. Hermes rebuilds the prompt at each
-compaction, right after the checkpoint; gateway hygiene and `/compress` in a gateway
-channel keep the stored prompt, so the pointer arrives there with the next build.
+features off, `ctx_get` / `ctx_search` with them on) as soon as a checkpoint exists;
+where the agent's prompt does not name the head after the compaction, the compaction
+receipt carries the same line (since 0.21.0 only there: any text from the checkpoint
+makes Hermes drop the summary it prepared ahead, `compression.prepare_ahead`). Hermes
+rebuilds the prompt at each compaction, right after the checkpoint; gateway hygiene and
+`/compress` in a gateway channel keep the stored prompt, so the pointer arrives there
+with the next build.
 Details in the [plugin README](plugin/ctx_checkpoint/README.md#recall-of-a-checkpoint).
 
 By hand, ask ctx for the session's checkpoint head (its title is stable per root

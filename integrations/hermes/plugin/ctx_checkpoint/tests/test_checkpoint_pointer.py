@@ -339,7 +339,9 @@ def test_hermes_rebuilds_the_prompt_with_the_pointer_right_after_the_checkpoint(
     rebuilt = _rebuild_system_prompt_at_boundary(agent, None)
 
     head = _head_id(dispatch)
-    assert head in receipt
+    # Hermes built this agent's prompt with the block, so the rebuilt prompt names the head and the
+    # checkpoint returns no text (0.21.0, test_prepared_compaction.py).
+    assert receipt == ""
     assert head in rebuilt and f'`mcp__ctx__get` id="{head}"' in rebuilt
     assert SECRET_WORDING not in rebuilt
     assert agent._cached_system_prompt is rebuilt

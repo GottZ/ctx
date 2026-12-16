@@ -49,3 +49,22 @@ func TestRedactGuardVerdictsFailsClosed(t *testing.T) {
 		t.Errorf("blocks without a verdict: err %v, %d statement(s), want none", err, q.calls)
 	}
 }
+
+// TestRedactGuardVerdictsDropsALegacyDeferral (review B2 of #635, round 2):
+// a guard_verdict_deferred that is no code — the backend's error text the
+// first form of the verdict pass stored — leaves every write answer, with or
+// without a match and without a statement; a code stays.
+func TestRedactGuardVerdictsDropsALegacyDeferral(t *testing.T) {
+	legacy := &Block{Metadata: map[string]any{"guard_verdict_deferred": `dream: guard verdict: Post "http://10.0.0.9:30000/v1/chat/completions": refused`, "source": "kept"}}
+	code := &Block{Metadata: map[string]any{"guard_verdict_deferred": "backend"}}
+	q := &failingQuerier{}
+	if err := RedactGuardVerdicts(context.Background(), q, []string{"work"}, legacy, code); err != nil || q.calls != 0 {
+		t.Fatalf("err %v, %d statement(s), want none", err, q.calls)
+	}
+	if _, has := legacy.Metadata["guard_verdict_deferred"]; has || legacy.Metadata["source"] != "kept" {
+		t.Errorf("legacy deferral: %v, want the key dropped and the rest kept", legacy.Metadata)
+	}
+	if code.Metadata["guard_verdict_deferred"] != "backend" {
+		t.Errorf("a code was dropped: %v", code.Metadata)
+	}
+}

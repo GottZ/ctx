@@ -26,7 +26,7 @@ var ThinkingEfforts = []string{"minimal", "low", "medium", "high", "xhigh"}
 // (gateway-chat: the consumer's own request decides, never a row default).
 var ThinkingCallers = []string{
 	"cluster-label", "distill-insights", "dream-daily-synthesis", "dream-eval", "dream-keywords",
-	"dream-recurrence", "dream-temporal", "query-rerank-judge", "query-synthesize",
+	"dream-recurrence", "dream-temporal", "guard-verdict", "query-rerank-judge", "query-synthesize",
 	"query-temporal", "query-translate", "sensitivity-audit", "web-chat",
 }
 

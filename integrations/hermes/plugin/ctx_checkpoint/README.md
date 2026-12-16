@@ -811,8 +811,9 @@ rate limit, and a tool answers it to the model as `retryable` (0.17.1).
 ## Recall of a checkpoint
 
 **The agent.** Once a checkpoint of the session's root exists, the provider's system
-prompt block names it — with memory features on or off — and the compaction receipt
-the summary model gets carries the same read path:
+prompt block names it — with memory features on or off. Where the agent's prompt does
+not name the head after the compaction (below), the compaction receipt the summary model
+gets carries the same read path:
 
 ```
 # ctx checkpoint of this conversation
@@ -858,6 +859,29 @@ hygiene and `/compress` in a gateway channel keep the session's stored prompt; t
 pointer reaches the session with its next prompt build. Hermes withholds the whole
 block when the `memory` toolset is turned off for the session
 (`platform_toolsets` / `agent.disabled_toolsets`).
+
+**The receipt and Hermes' prepared summary (0.21.0).** Hermes can write the next
+compaction summary in the background (`compression.prepare_ahead`, on by default since
+NousResearch/hermes-agent#168687, December 2026) and splice it when the compaction runs.
+Any text a memory provider returns before the compaction makes Hermes discard that
+summary, write a new one while the session waits, and prepare none for that agent again.
+The checkpoint therefore returns no text where the agent's prompt names the head it
+wrote after the compaction: where Hermes built the agent's prompt with the block (it
+rebuilds it at the compaction), and where Hermes shows the provider to the agent and the
+block it built last for the session named that head — which is what a prompt Hermes
+stored with the session names when an agent restores it (a chat opened again, the
+gateway's agent for the next message) or keeps it (gateway hygiene and `/compress` in a
+gateway channel). Elsewhere it returns the receipt: where Hermes withholds the block
+(the `memory` toolset is off), where a kept or restored prompt does not name the head
+yet (the session's first checkpoint in such an agent), and after Hermes committed a
+compaction without asking for the block. A `memory` toolset turned off in a running
+session costs the next compaction its receipt, the ones after it get it again. Hermes
+counts the empty text as a completed checkpoint, also under
+`compression.checkpoint_required`, and a failed checkpoint still stops the compaction.
+The extracted facts the receipt would list are stored in ctx either way. In the log,
+`CTX checkpoint receipt not returned` follows the chain's `CTX checkpoint chain stored`
+line, and Hermes logs `prepared compaction: splice hit` when it uses its prepared
+summary.
 
 **People.** `hermes ctx_checkpoint status` (and `hermes memory status`) shows the head
 id of the last checkpoint. Read it by asking the agent of that session, or in ctx itself:

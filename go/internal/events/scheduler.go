@@ -955,6 +955,11 @@ func (s *Scheduler) Run(ctx context.Context) {
 	// FOR UPDATE SKIP LOCKED pick makes two pickers safe (Welle-49).
 	go s.runEmbedBackfillLoop(ctx)
 
+	// The guard verdict (guard.verdict=llm): its own loop, because a pass
+	// walks model calls of minutes and the guard ticker above runs inline.
+	// Inert while the key is off.
+	go s.runGuardVerdictLoop(ctx)
+
 	// Dream runs in its own goroutine(s) as continuous loop(s).
 	// DreamParallelism workers all share the same DB; PickBlock's FOR UPDATE
 	// SKIP LOCKED ensures distinct blocks per worker. Pending embeddings have
@@ -2015,6 +2020,63 @@ func (s *Scheduler) runGuard(ctx context.Context) {
 	s.mu.Unlock()
 
 	slog.Info("scheduler: guard batch complete", "processed", processed, "deferred", deferred)
+}
+
+// guardVerdictInterval is the pause between two verdict passes.
+const guardVerdictInterval = 60 * time.Second
+
+// runGuardVerdictLoop runs a verdict pass every guardVerdictInterval until
+// shutdown.
+func (s *Scheduler) runGuardVerdictLoop(ctx context.Context) {
+	t := time.NewTicker(guardVerdictInterval)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+		s.runGuardVerdicts(ctx)
+	}
+}
+
+// runGuardVerdicts is one verdict pass (dream.RunGuardVerdicts) per
+// background tenant: that tenant's window of scopes, its router — the dream
+// role's chain filtered to the backends the tenant may reach, its scope
+// sensitivity floor — and the BASE block-type registry the guard batch
+// flagged by. It yields to interactive demand like the guard batch, and does
+// nothing while guard.verdict is off. A pass that judges nothing costs one
+// pick query per tenant.
+func (s *Scheduler) runGuardVerdicts(ctx context.Context) {
+	defer guardPanic("guard verdict")
+	base := s.cfg.Snapshot() //nolint:forbidigo // MT 06 background: guard.verdict* and guard.ef_search are global-only; the per-tenant parts come from SnapshotForTenant below.
+	if base.Guard.Verdict != guard.VerdictLLM || s.blocktypes == nil {
+		return
+	}
+	if demand := s.interactiveDemand(); demand > 0 {
+		slog.Debug("scheduler: guard verdict deferred, interactive demand", "count", demand)
+		return
+	}
+	set := s.blocktypes.Snapshot()
+	opts := dream.GuardVerdictOptions{Batch: base.Guard.VerdictBatch, Candidates: base.Guard.VerdictCandidates, EfSearch: base.Guard.EfSearch}
+	for _, bt := range s.backgroundTenantsFn(ctx) {
+		if ctx.Err() != nil {
+			return
+		}
+		cfg := s.cfg.SnapshotForTenant(ctx, bt.scope)
+		scopes := store.IntersectWindow(cfg.Scheduler.ReadScopes, bt.owned)
+		st, err := dream.RunGuardVerdicts(bt.runCtx(ctx), s.pool, s.newRouter(cfg, bt.scope), set, scopes, opts)
+		if err != nil {
+			if ctx.Err() == nil {
+				slog.Error("scheduler: guard verdict pass failed", "tenant_scope", bt.scope, "error", err)
+			}
+			continue
+		}
+		if st.Picked > 0 {
+			slog.Info("scheduler: guard verdict pass", "tenant_scope", bt.scope, "picked", st.Picked,
+				"archived", st.Archived, "kept", st.Kept, "deferred", st.Deferred, "stale", st.Stale)
+		}
+	}
 }
 
 // runDreamLoop runs dream cycles continuously in its own goroutine.

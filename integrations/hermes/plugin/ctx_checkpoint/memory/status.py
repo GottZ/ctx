@@ -614,6 +614,58 @@ def known_head(hermes_home: str, root: str, *, binding: str = "") -> str:
     return head if _BLOCK_ID_RE.fullmatch(head) else ""
 
 
+def record_prompt_head(hermes_home: str, root: str, head_id: str, *, binding: str = "") -> None:
+    """Keep which head the system prompt block Hermes built last for ``root`` named (``""``: none), with
+    the ``binding`` it was built through (``prompt_heads``, as many roots as ``heads``). Hermes stores the
+    prompts it builds with the session and seeds an agent built later for the session with them, so this is
+    what such a seeded prompt names. Written only when it changes; never raises."""
+    if not (hermes_home and root):
+        return
+    entry = {"head_id": head_id if _BLOCK_ID_RE.fullmatch(head_id or "") else "", "binding": binding}
+    path = status_path(hermes_home)
+    try:
+        held = read_state(hermes_home).get("prompt_heads")
+        if isinstance(held, dict) and _same_prompt_head(held.get(root), entry):
+            return
+        with _state_lock(path.parent):
+            state = read_state(hermes_home)
+            raw = state.get("prompt_heads")
+            prompts = {
+                key: value
+                for key, value in (raw.items() if isinstance(raw, dict) else ())
+                if isinstance(value, dict) and isinstance(value.get("at"), (int, float))
+            }
+            prompts[root] = {**entry, "at": time.time()}
+            if len(prompts) > KNOWN_HEADS_MAX:
+                keep = set(sorted(prompts, key=lambda key: prompts[key]["at"], reverse=True)[:KNOWN_HEADS_MAX])
+                prompts = {key: value for key, value in prompts.items() if key in keep}
+            state["prompt_heads"] = prompts
+            _write_state(path, state)
+    except Exception:
+        logger.debug("ctx_checkpoint: prompt head not written: %s", path, exc_info=True)
+
+
+def _same_prompt_head(held: Any, entry: dict[str, str]) -> bool:
+    return (
+        isinstance(held, dict)
+        and str(held.get("head_id") or "") == entry["head_id"]
+        and str(held.get("binding") or "") == entry["binding"]
+    )
+
+
+def prompt_head(hermes_home: str, root: str, *, binding: str = "") -> str:
+    """The head the system prompt block built last for ``root`` through ``binding`` named; ``""`` when it
+    named none, was built through another binding, or nothing is recorded."""
+    if not (hermes_home and root):
+        return ""
+    prompts = read_state(hermes_home).get("prompt_heads")
+    entry = prompts.get(root) if isinstance(prompts, dict) else None
+    if not isinstance(entry, dict) or str(entry.get("binding") or "") != binding:
+        return ""
+    head = str(entry.get("head_id") or "")
+    return head if _BLOCK_ID_RE.fullmatch(head) else ""
+
+
 def _replace_state(
     hermes_home: str,
     path: Path,
@@ -632,7 +684,15 @@ def _replace_state(
     heads = _known_heads(previous, root, head_id, binding, published_at)
     if heads:
         state["heads"] = heads
+    prompts = previous.get("prompt_heads")
+    if isinstance(prompts, dict) and prompts:
+        state["prompt_heads"] = prompts
     state["updated"] = time.time()
+    _write_state(path, state)
+
+
+def _write_state(path: Path, state: dict[str, Any]) -> None:
+    """Replace the outcome file with ``state`` atomically (mode 0600)."""
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=".status-", dir=str(path.parent))
     try:

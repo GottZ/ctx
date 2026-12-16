@@ -41,11 +41,14 @@ import (
 )
 
 // defaultImage is a publicly pullable Postgres image with TimescaleDB and
-// pgvector pre-installed (timescale/timescaledb-ha tracks both). Production
-// uses a locally built `pgvector-timescaledb:pg18` image with the same
-// extension set; override via CTX_TEST_PG_IMAGE to test against that image
-// when running locally.
-const defaultImage = "timescale/timescaledb-ha:pg18"
+// pgvector pre-installed, pinned to the versions production runs
+// (PostgreSQL 18.6, TimescaleDB 2.31.0, pgvector 0.8.7; db-image/Dockerfile).
+// The floating :pg18 tag moved to pgvector 1.0.0 on 2026-12-15, and the tests
+// then ran on another database than any deployment. Move the pin together
+// with db-image/, in CI too (TESTDB_IMAGE). Production uses a locally built
+// `pgvector-timescaledb:pg18` image; override via CTX_TEST_PG_IMAGE to test
+// against that image when running locally.
+const defaultImage = "timescale/timescaledb-ha:pg18.6-ts2.31.0-r598.1"
 
 // templateDB is the fully-migrated template every SetupTestDB copy derives
 // from. It must have zero live connections whenever a copy is created —
