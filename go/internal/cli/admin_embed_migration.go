@@ -177,7 +177,7 @@ func embedMigrationCmd(getClient func() (*Client, error)) *cobra.Command {
 // embedMigrationQueryPrefixCmd is `ctx admin embed-migration query-prefix
 // <model>` over manage embed-migration-query-prefix: the query prefix of a
 // registered model that no row serves yet (before the cutover). --builtin
-// sets it back to ctx's built-in prefix; --query-prefix '' sends no prefix.
+// sets it back to ctx's built-in prefix; --query-prefix ” sends no prefix.
 func embedMigrationQueryPrefixCmd(getClient func() (*Client, error)) *cobra.Command {
 	var prefix string
 	var builtin bool
@@ -477,56 +477,74 @@ func runEmbedMigrationStatus(getClient func() (*Client, error), id string, exact
 	if err := checkEnvelope(resp, envelopeRequired); err != nil {
 		return err
 	}
-	return renderOrJSON(resp, func(resp []byte) error {
-		var payload struct {
-			Migration *struct {
-				ID                string  `json:"id"`
-				Status            string  `json:"status"`
-				FromModel         string  `json:"from_model"`
-				ToModel           string  `json:"to_model"`
-				ToBackend         string  `json:"to_backend"`
-				TotalBlocks       int64   `json:"total_blocks"`
-				MigratedCount     int64   `json:"migrated_count"`
-				FailedCount       int64   `json:"failed_count"`
-				SkippedCount      int64   `json:"skipped_count"`
-				Pending           int64   `json:"pending"`
-				PendingExact      *int64  `json:"pending_exact"`
-				InfinityMigration int64   `json:"infinity_migration"`
-				InfinityBackfill  int64   `json:"infinity_backfill"`
-				HasVerifyReport   bool    `json:"has_verify_report"`
-				LastError         *string `json:"last_error"`
-			} `json:"migration"`
-		}
-		if err := json.Unmarshal(resp, &payload); err != nil {
-			PrintJSON(resp)
-			return nil //nolint:nilerr // raw already printed
-		}
-		if payload.Migration == nil {
-			fmt.Println("No active migration.")
-			return nil
-		}
-		m := payload.Migration
-		w := tabwriter.NewWriter(os.Stdout, 2, 4, 2, ' ', 0)
-		_, _ = fmt.Fprintf(w, "id:\t%s\n", m.ID)
-		_, _ = fmt.Fprintf(w, "status:\t%s\n", m.Status)
-		_, _ = fmt.Fprintf(w, "models:\t%s → %s (backend %s)\n", m.FromModel, m.ToModel, m.ToBackend)
-		_, _ = fmt.Fprintf(w, "total:\t%d\n", m.TotalBlocks)
-		_, _ = fmt.Fprintf(w, "migrated:\t%d\n", m.MigratedCount)
-		_, _ = fmt.Fprintf(w, "failed:\t%d\n", m.FailedCount)
-		_, _ = fmt.Fprintf(w, "skipped:\t%d\n", m.SkippedCount)
-		_, _ = fmt.Fprintf(w, "pending (arith):\t%d\n", m.Pending)
-		if m.PendingExact != nil {
-			_, _ = fmt.Fprintf(w, "pending (exact):\t%d\n", *m.PendingExact)
-		}
-		_, _ = fmt.Fprintf(w, "parked ∞ (migration):\t%d\n", m.InfinityMigration)
-		_, _ = fmt.Fprintf(w, "parked ∞ (backfill):\t%d\n", m.InfinityBackfill)
-		_, _ = fmt.Fprintf(w, "verify_report:\t%v\n", m.HasVerifyReport)
-		if m.LastError != nil && *m.LastError != "" {
-			_, _ = fmt.Fprintf(w, "last_error:\t%s\n", *m.LastError)
-		}
-		_ = w.Flush()
+	return renderOrJSON(resp, renderEmbedMigrationStatus)
+}
+
+// renderEmbedMigrationStatus is the terminal view of embed-migration-status.
+func renderEmbedMigrationStatus(resp []byte) error {
+	var payload struct {
+		Migration *struct {
+			ID                string  `json:"id"`
+			Status            string  `json:"status"`
+			FromModel         string  `json:"from_model"`
+			ToModel           string  `json:"to_model"`
+			ToBackend         string  `json:"to_backend"`
+			TotalBlocks       int64   `json:"total_blocks"`
+			MigratedCount     int64   `json:"migrated_count"`
+			FailedCount       int64   `json:"failed_count"`
+			SkippedCount      int64   `json:"skipped_count"`
+			Pending           int64   `json:"pending"`
+			PendingExact      *int64  `json:"pending_exact"`
+			InfinityMigration int64   `json:"infinity_migration"`
+			InfinityBackfill  int64   `json:"infinity_backfill"`
+			HasVerifyReport   bool    `json:"has_verify_report"`
+			LastError         *string `json:"last_error"`
+			// The endpoint probe of status --probe (data.probe).
+			EndpointProbe *struct {
+				Verdict string `json:"verdict"`
+				Warning string `json:"warning"`
+			} `json:"endpoint_probe"`
+			EndpointProbeError *string `json:"endpoint_probe_error"`
+		} `json:"migration"`
+	}
+	if err := json.Unmarshal(resp, &payload); err != nil {
+		PrintJSON(resp)
+		return nil //nolint:nilerr // raw already printed
+	}
+	if payload.Migration == nil {
+		fmt.Println("No active migration.")
 		return nil
-	})
+	}
+	m := payload.Migration
+	w := tabwriter.NewWriter(os.Stdout, 2, 4, 2, ' ', 0)
+	_, _ = fmt.Fprintf(w, "id:\t%s\n", m.ID)
+	_, _ = fmt.Fprintf(w, "status:\t%s\n", m.Status)
+	_, _ = fmt.Fprintf(w, "models:\t%s → %s (backend %s)\n", m.FromModel, m.ToModel, m.ToBackend)
+	_, _ = fmt.Fprintf(w, "total:\t%d\n", m.TotalBlocks)
+	_, _ = fmt.Fprintf(w, "migrated:\t%d\n", m.MigratedCount)
+	_, _ = fmt.Fprintf(w, "failed:\t%d\n", m.FailedCount)
+	_, _ = fmt.Fprintf(w, "skipped:\t%d\n", m.SkippedCount)
+	_, _ = fmt.Fprintf(w, "pending (arith):\t%d\n", m.Pending)
+	if m.PendingExact != nil {
+		_, _ = fmt.Fprintf(w, "pending (exact):\t%d\n", *m.PendingExact)
+	}
+	_, _ = fmt.Fprintf(w, "parked ∞ (migration):\t%d\n", m.InfinityMigration)
+	_, _ = fmt.Fprintf(w, "parked ∞ (backfill):\t%d\n", m.InfinityBackfill)
+	_, _ = fmt.Fprintf(w, "verify_report:\t%v\n", m.HasVerifyReport)
+	if m.LastError != nil && *m.LastError != "" {
+		_, _ = fmt.Fprintf(w, "last_error:\t%s\n", *m.LastError)
+	}
+	if p := m.EndpointProbe; p != nil {
+		_, _ = fmt.Fprintf(w, "endpoint_probe:\t%s\n", p.Verdict)
+		if p.Warning != "" {
+			_, _ = fmt.Fprintf(w, "endpoint_probe warning:\t%s\n", p.Warning)
+		}
+	}
+	if m.EndpointProbeError != nil {
+		_, _ = fmt.Fprintf(w, "endpoint_probe_error:\t%s\n", *m.EndpointProbeError)
+	}
+	_ = w.Flush()
+	return nil
 }
 
 // embedMigrationTransitionCmd builds a reason-less action command (pause/resume/
