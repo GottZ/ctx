@@ -3113,6 +3113,28 @@ type GuardConfig struct {
 	// cluster.centroid_ann_threshold, not a semantic one. 0 sends every
 	// block through the index.
 	ExactMaxCandidates int `key:"guard.exact_max_candidates" env:"CTX_GUARD_EXACT_MAX_CANDIDATES" default:"400" mut:"hot" parse:"strict" tenancy:"global-only"`
+	// Verdict names who gives the guard's final verdict (guard.VerdictOff |
+	// guard.VerdictLLM). off is the cosine verdict of the batch: a near
+	// duplicate above the type's duplicate threshold is archived, one above
+	// the review threshold waits for a person. llm takes the verdict away
+	// from the cosine: the batch archives nothing and flags every block whose
+	// nearest neighbour reaches the review threshold, and the verdict pass
+	// (dream.RunGuardVerdicts) has a language model compare it with its
+	// nearest candidates and their references — archive, link or keep, no
+	// person in the loop (decision 2026-12-16, .project/plan-harrier-
+	// 2026-12-16/GUARD-LLM.md). The model is the dream role's chain.
+	//
+	// global-only: the batch is one process-wide run over every tenant's
+	// blocks, and the two modes decide differently what an archive is.
+	Verdict string `key:"guard.verdict" env:"CTX_GUARD_VERDICT" default:"off" mut:"hot" tenancy:"global-only"`
+	// VerdictBatch is how many waiting blocks one verdict pass takes per
+	// tenant (oldest first); each costs up to VerdictCandidates pairs and
+	// each pair one model call, a second only when the first archives.
+	VerdictBatch int `key:"guard.verdict_batch" env:"CTX_GUARD_VERDICT_BATCH" default:"20" mut:"hot" parse:"strict" tenancy:"global-only"`
+	// VerdictCandidates is the most nearest neighbours at or above the
+	// type's review threshold one waiting block is compared with: the cost
+	// bound per written block at any store size.
+	VerdictCandidates int `key:"guard.verdict_candidates" env:"CTX_GUARD_VERDICT_CANDIDATES" default:"3" mut:"hot" parse:"strict" tenancy:"global-only"`
 }
 
 // GatewayConsumersConfig is the policy of the consumer and model-key
@@ -3328,7 +3350,8 @@ func (c *Config) DreamWriteGates() *dream.WriteGates {
 
 // GuardSearch is how the guard batch searches (guard.RunGuardBatch, #381).
 func (c *Config) GuardSearch() guard.Search {
-	return guard.Search{EfSearch: c.Guard.EfSearch, ExactMaxCandidates: c.Guard.ExactMaxCandidates}
+	return guard.Search{EfSearch: c.Guard.EfSearch, ExactMaxCandidates: c.Guard.ExactMaxCandidates,
+		LLMVerdict: c.Guard.Verdict == guard.VerdictLLM}
 }
 
 // SynthesisSettings converts the query group's scoring surface to the llm

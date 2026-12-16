@@ -40,6 +40,12 @@ type Search struct {
 	// (the block counters, store.BlockCountRowsSQL), an upper bound of the
 	// candidates the exact statement reads.
 	ExactMaxCandidates int
+	// LLMVerdict is guard.verdict=llm: the batch archives nothing and flags
+	// every block whose nearest neighbour reaches the type's review
+	// threshold, for the verdict pass (verdict.go). It rides on Search
+	// because prepareChecks hands every batch setting to the blocks it
+	// prepares; it changes no search.
+	LLMVerdict bool
 }
 
 // guardSearchSQL sets the batch's search window for its own transaction
@@ -111,6 +117,9 @@ func (c candidateCircle) exact(sameScopeOnly bool, maxCandidates int) bool {
 // block missing from the answer is checked through the index; with a limit
 // of 0 every block is, and the circles are not read.
 func prepareChecks(ctx context.Context, tx pgx.Tx, blocks []pendingBlock, set *blocktype.Set, search Search) error {
+	for i := range blocks {
+		blocks[i].llmVerdict = search.LLMVerdict
+	}
 	if _, err := tx.Exec(ctx, guardSearchSQL, strconv.Itoa(search.EfSearch)); err != nil {
 		return fmt.Errorf("guard: set hnsw.ef_search: %w", err)
 	}

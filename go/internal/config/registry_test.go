@@ -272,6 +272,11 @@ func TestRegistryStrictSet(t *testing.T) {
 		// limit whose typo silently falling back to the default would move
 		// checks between the exact path and the index unseen.
 		"guard.exact_max_candidates": true,
+		// The two bounds of the LLM verdict pass are its cost per pass and
+		// per written block — a typo silently falling back to the default
+		// would present as the operator's budget while another one ran.
+		"guard.verdict_batch":      true,
+		"guard.verdict_candidates": true,
 		// B2: the blob write budget is a CEILING like its rate-limit siblings —
 		// a typo'd value silently defaulting to 10 would hide the intended cap
 		// on the one write surface that costs disk per request.
