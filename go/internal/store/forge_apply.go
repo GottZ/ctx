@@ -209,6 +209,7 @@ func PullUpdateIssueBlock(ctx context.Context, tx pgx.Tx, blockID string, c Forg
 		if err := InvalidateEmbeddingTx(ctx, tx, blockID); err != nil {
 			return nil, fmt.Errorf("store: pull-update issue: %w", err)
 		}
+		dropInvalidatedMarks(b)
 	}
 	return b, nil
 }
@@ -270,6 +271,7 @@ func PullUpdateCommentBlock(ctx context.Context, tx pgx.Tx, blockID, body string
 		if err := InvalidateEmbeddingTx(ctx, tx, blockID); err != nil {
 			return nil, fmt.Errorf("store: pull-update comment: %w", err)
 		}
+		dropInvalidatedMarks(b)
 	}
 	return b, nil
 }

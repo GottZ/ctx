@@ -1200,6 +1200,11 @@ func (u upsertStatement) execHeld(ctx context.Context, tx pgx.Tx, hadRow bool) (
 		if err := InvalidateEmbeddingTx(ctx, tx, b.ID); err != nil {
 			return nil, fmt.Errorf("store: upsert block: invalidate embedding: %w", err)
 		}
+		// The answer shows the row as stored: without the LLM verdict's
+		// keys the invalidation just removed (review C6 of #635, round 3 —
+		// UpsertBlock, UpsertBlocks and UpsertBlockSupersedes answered with
+		// the verdict their RETURNING had read).
+		dropInvalidatedMarks(b)
 	}
 	// The handover names the content as the statement returned it, the bytes
 	// the dates were computed from (the statement stores its argument as it
