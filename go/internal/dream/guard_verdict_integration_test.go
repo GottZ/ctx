@@ -149,7 +149,7 @@ func TestGuardVerdict_ArchivesOnlyWhenBothOrdersSay(t *testing.T) {
 			t.Errorf("second call is not C first")
 		}
 		n := gvRead(t, pool, gvNew)
-		if !n.archived || n.status != "archived_dup" || n.verdict != guard.VerdictSame || n.action != guard.VerdictActionArchive {
+		if !n.archived || n.status != "archived_verdict" || n.verdict != guard.VerdictSame || n.action != guard.VerdictActionArchive {
 			t.Errorf("N after two 'same' answers: %+v (stats %+v)", n, st)
 		}
 		if o := gvRead(t, pool, gvOld); o.archived {
@@ -666,7 +666,7 @@ func TestGuardVerdict_FailuresPauseLongerAndNeverStarveNewBlocks(t *testing.T) {
 }
 
 // TestGuardVerdict_ArchivesAreListedCountedAndTakenBackInBatches: the
-// guard list shows what the verdict archived (status archived_dup), the
+// guard list shows what the verdict archived (status archived_verdict), the
 // stats count it, and a batch keep brings it back (review M2); a cosine
 // archive stays out of the list.
 func TestGuardVerdict_ArchivesAreListedCountedAndTakenBackInBatches(t *testing.T) {
@@ -680,9 +680,9 @@ func TestGuardVerdict_ArchivesAreListedCountedAndTakenBackInBatches(t *testing.T
 		t.Fatal(err)
 	}
 	scopes := []string{"private"}
-	list, err := store.GuardList(ctx, pool, scopes, "", "archived_dup", nil, 50)
+	list, err := store.GuardList(ctx, pool, scopes, "", "archived_verdict", nil, 50)
 	if err != nil || len(list) != 1 || list[0].ID != gvNew {
-		t.Fatalf("guard list archived_dup = %+v (%v), want exactly N", list, err)
+		t.Fatalf("guard list archived_verdict = %+v (%v), want exactly N", list, err)
 	}
 	st, err := store.GetGuardStats(ctx, pool, scopes)
 	if err != nil || st.VerdictArchived != 1 {

@@ -31,6 +31,15 @@ var guardVerdictKeys = []string{"guard_matched_id", "guard_similarity", "guard_i
 // guardVerdictKeysSQL is guardVerdictKeys as a text[] literal for `metadata - …`.
 const guardVerdictKeysSQL = `'{guard_matched_id,guard_similarity,guard_is_cross_scope,guard_verdict,guard_verdict_deferred}'::text[]`
 
+// GuardStatusArchivedVerdict is the guard_status of a block the guard's LLM
+// verdict archived (guard.ApplyVerdict). A status of its own, not the
+// cosine's archived_dup (review A1/B10 of #635, round 2): the block counters
+// (migration 170) key on guard_status, so guard-stats counts these archives
+// without reading a block; idx_guard_status reads exactly them for the guard
+// list; and an archive by a person (guard-resolve archive, archived_dup) is
+// neither listed nor counted nor brought back by a keep over the list.
+const GuardStatusArchivedVerdict = "archived_verdict"
+
 // GuardVerdictTextKeysSQL are the keys of the guard's LLM verdict that
 // describe the text they were written on — the verdict itself and the wait
 // for it (attempts, pause, reason) — as a text[] literal: they go when the

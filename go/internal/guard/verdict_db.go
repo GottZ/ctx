@@ -533,7 +533,9 @@ func applyVerdictArchive(ctx context.Context, tx pgx.Tx, set *blocktype.Set, pla
 	if source {
 		return false, nil
 	}
-	if _, err := tx.Exec(ctx, `UPDATE context_blocks SET is_archived = true, guard_status = 'archived_dup',
+	// The column says who archived it: archived_verdict, not the cosine's
+	// archived_dup nor a person's (store.GuardStatusArchivedVerdict).
+	if _, err := tx.Exec(ctx, `UPDATE context_blocks SET is_archived = true, guard_status = '`+store.GuardStatusArchivedVerdict+`',
 			metadata = COALESCE(metadata, '{}'::jsonb) - '{guard_verdict_retry_at,guard_verdict_attempts,guard_verdict_deferred}'::text[] || jsonb_build_object(
 				'guard_status', 'near_duplicate', 'guard_checked_at', `+flagStampSQL+`,
 				'guard_similarity', $2::float8, 'guard_matched_id', $9::text,
