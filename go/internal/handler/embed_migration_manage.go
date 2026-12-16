@@ -54,6 +54,10 @@ type embedMigrationData struct {
 	Reason        string `json:"reason"`
 	Exact         bool   `json:"exact"`
 	Limit         int    `json:"limit"`
+	// SameWeights is the operator's declaration (create, confirm) that
+	// to_model is from_model's weights under a new name: the endpoint probe
+	// then requires one model under both names (review finding M4).
+	SameWeights bool `json:"same_weights"`
 }
 
 // embedMigrationView is the RICH status wire shape (manage-only). It carries
@@ -169,6 +173,7 @@ func embedMigrationMechErr(w http.ResponseWriter, r *http.Request, action string
 		errors.Is(err, events.ErrRollbackEmbedRowOffModel),
 		errors.Is(err, events.ErrRollbackTargetsChanged),
 		errors.Is(err, embedmigration.ErrEndpointServesOneModel),
+		errors.Is(err, embedmigration.ErrEndpointNotSameWeights),
 		errors.Is(err, embedmigration.ErrEndpointProbeFailed),
 		errors.Is(err, events.ErrConfirmNextIndexNotReady),
 		errors.Is(err, events.ErrConfirmIncomplete),
@@ -217,7 +222,7 @@ func (h *ManageHandler) handleEmbedMigrationCreate(w http.ResponseWriter, r *htt
 		Probe: func(ctx context.Context) error {
 			var perr error
 			probe, perr = h.endpointProbe(ctx, d.ToBackend, d.FromModel, d.ToModel)
-			return probeRefusal(probe, perr)
+			return probeRefusal(probe, perr, d.SameWeights)
 		},
 	}, embedmigration.StatfsChecker(embedMigrationDiskCheckPath))
 	if err != nil {
@@ -483,7 +488,11 @@ func (h *ManageHandler) handleEmbedMigrationConfirm(w http.ResponseWriter, r *ht
 		}
 		return h.endpointProbe(ctx, toBackend, fromModel, toModel)
 	})
-	res, err := events.ConfirmEmbedMigration(ctx, h.pool, h.backendPool, id, probe)
+	opts := []events.ConfirmOption{probe}
+	if parseEmbedMigrationData(req).SameWeights {
+		opts = append(opts, events.WithSameWeights())
+	}
+	res, err := events.ConfirmEmbedMigration(ctx, h.pool, h.backendPool, id, opts...)
 	if err != nil {
 		embedMigrationMechErr(w, r, req.Action, err, cutoverOutcome(res != nil, err))
 		return

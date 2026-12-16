@@ -147,7 +147,8 @@ type EmbedCutoverResult struct {
 type ConfirmOption func(*confirmOptions)
 
 type confirmOptions struct {
-	probe func(ctx context.Context) (*embedmigration.EndpointProbe, error)
+	probe       func(ctx context.Context) (*embedmigration.EndpointProbe, error)
+	sameWeights bool
 }
 
 // WithEndpointProbe makes the confirm run the endpoint probe after its
@@ -159,6 +160,14 @@ type confirmOptions struct {
 // does (handler embed-migration-confirm).
 func WithEndpointProbe(probe func(ctx context.Context) (*embedmigration.EndpointProbe, error)) ConfirmOption {
 	return func(o *confirmOptions) { o.probe = probe }
+}
+
+// WithSameWeights is the operator's declaration that to_model is from_model's
+// weights under a new name (other prefixes): the endpoint probe then requires
+// one model under both names and refuses two
+// (embedmigration.EndpointProbe.Refuse, review finding M4).
+func WithSameWeights() ConfirmOption {
+	return func(o *confirmOptions) { o.sameWeights = true }
 }
 
 // cutoverTarget is one row the flip or un-flip writes: addressed by id —
@@ -517,8 +526,8 @@ func ConfirmEmbedMigration(ctx context.Context, db *pgxpool.Pool, bpool *backend
 		if probe, err = o.probe(ctx); err != nil {
 			return nil, fmt.Errorf("%w: %w", ErrConfirmEndpointProbe, err)
 		}
-		if !probe.Distinct {
-			return nil, fmt.Errorf("%w (%s: %s)", embedmigration.ErrEndpointServesOneModel, probe.Target, probe.Verdict)
+		if err := probe.Refuse(o.sameWeights); err != nil {
+			return nil, err
 		}
 	}
 	if confirmBeforeSwapHook != nil {

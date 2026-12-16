@@ -99,13 +99,11 @@ func (h *ManageHandler) admittedRawEmbed(ctx context.Context, b backends.Backend
 }
 
 // probeRefusal turns a probe result into create's refusal: an error of the
-// probe itself, or an endpoint that answers both names with one model.
-func probeRefusal(p *embedmigration.EndpointProbe, err error) error {
+// probe itself, or an endpoint that does not answer as the migration expects
+// (EndpointProbe.Refuse: two models, or one under sameWeights).
+func probeRefusal(p *embedmigration.EndpointProbe, err error, sameWeights bool) error {
 	if err != nil {
 		return fmt.Errorf("%w: %w", embedmigration.ErrEndpointProbeFailed, err)
 	}
-	if !p.Distinct {
-		return fmt.Errorf("%w (%s: %s)", embedmigration.ErrEndpointServesOneModel, p.Target, p.Verdict)
-	}
-	return nil
+	return p.Refuse(sameWeights)
 }

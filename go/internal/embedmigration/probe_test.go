@@ -105,3 +105,33 @@ func TestProbeEndpointTellsOneModelFromTwo(t *testing.T) {
 		}
 	}
 }
+
+// TestProbeRefuseSameWeights: review finding M4. Without same_weights the
+// target must tell the names apart; with it, one model under both names is
+// required — shown by a vector comparison — and two models, or an old name
+// refused, refuse. The answer records the declaration.
+func TestProbeRefuseSameWeights(t *testing.T) {
+	one, two := 0.9999, 0.5
+	for _, c := range []struct {
+		name        string
+		p           EndpointProbe
+		sameWeights bool
+		want        error
+	}{
+		{"two models, plain", EndpointProbe{Cosine: &two, Distinct: true}, false, nil},
+		{"one model, plain", EndpointProbe{Cosine: &one}, false, ErrEndpointServesOneModel},
+		{"one model, same weights", EndpointProbe{Cosine: &one}, true, nil},
+		{"two models, same weights", EndpointProbe{Cosine: &two, Distinct: true}, true, ErrEndpointNotSameWeights},
+		{"two lengths, same weights", EndpointProbe{Distinct: true, ReferenceDims: 4096, TargetDims: 1024}, true, ErrEndpointNotSameWeights},
+		{"old name refused, same weights", EndpointProbe{Distinct: true}, true, ErrEndpointNotSameWeights},
+	} {
+		p := c.p
+		err := p.Refuse(c.sameWeights)
+		if !errors.Is(err, c.want) || (c.want == nil && err != nil) {
+			t.Errorf("%s: Refuse = %v, want %v", c.name, err, c.want)
+		}
+		if p.SameWeights != c.sameWeights {
+			t.Errorf("%s: SameWeights = %v, want the declaration %v", c.name, p.SameWeights, c.sameWeights)
+		}
+	}
+}

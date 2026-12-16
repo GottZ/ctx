@@ -48,7 +48,15 @@ const probeUnknownModel = "ctx-probe-model-that-nobody-serves"
 // answers to_model's name with the old model's vector.
 var ErrEndpointServesOneModel = errors.New("embedmigration: the endpoint answers the new model's name with the old model's vector — " +
 	"it does not route by model name (a server with one loaded model answers every name); the migration would store old-space vectors as the new model's. " +
-	"Put a model-routing endpoint in front of both models (docs/operations.md, re-embed migration operator surface)")
+	"Put a model-routing endpoint in front of both models (docs/operations.md, re-embed migration operator surface); " +
+	"if the new model is the old one's weights under other prefixes, create and confirm the migration with same_weights")
+
+// ErrEndpointNotSameWeights refuses a migration declared same_weights (create,
+// confirm) whose target does not answer both names with one model: two
+// models, or an old name refused, so that nothing shows the declaration holds
+// (review finding M4).
+var ErrEndpointNotSameWeights = errors.New("embedmigration: the migration is declared same_weights, but the endpoint does not answer both names with one model — " +
+	"same_weights is for the old model's weights under a new name (other prefixes); a migration between two models goes without it")
 
 // ErrEndpointProbeFailed refuses a create whose endpoint probe could not be
 // made (the target does not answer the new name, the reference fails): a
@@ -76,6 +84,32 @@ type EndpointProbe struct {
 	// apart on such an endpoint.
 	UnknownNameAnswered bool   `json:"unknown_name_answered"`
 	Warning             string `json:"warning,omitempty"`
+	// SameWeights: the probe was judged for a migration declared
+	// same_weights (Refuse) — one model under both names is then required.
+	SameWeights bool `json:"same_weights,omitempty"`
+}
+
+// Refuse judges the probe for a migration and records what it was judged
+// against in SameWeights. Without sameWeights the target must tell the two
+// names apart (Distinct). With it the operator has declared that to_model is
+// from_model's weights under a new name — a register row for other prefixes
+// (review finding M4): the probe then requires one model under both names,
+// shown by a vector comparison (a cosine from ProbeSameModelCosine on), and
+// two models, or an old name refused, refuse. Either way the declaration is
+// checked against the endpoint, never taken on trust; the length check
+// against the register holds every embed call as before.
+func (p *EndpointProbe) Refuse(sameWeights bool) error {
+	p.SameWeights = sameWeights
+	if sameWeights {
+		if p.Cosine != nil && !p.Distinct {
+			return nil
+		}
+		return fmt.Errorf("%w (%s: %s)", ErrEndpointNotSameWeights, p.Target, p.Verdict)
+	}
+	if p.Distinct {
+		return nil
+	}
+	return fmt.Errorf("%w (%s: %s)", ErrEndpointServesOneModel, p.Target, p.Verdict)
 }
 
 // ProbeEndpoint runs the probe: the text under targetModel on target (must

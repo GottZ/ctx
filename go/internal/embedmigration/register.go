@@ -36,12 +36,12 @@ var (
 	ErrModelFamilyInvalid     = errors.New("embedmigration: register: family is required, at most 256 bytes")
 	ErrModelDimsInvalid       = errors.New("embedmigration: register: native_dims and stored_dims must be positive and stored_dims at most native_dims")
 	ErrModelPrefixTooLong     = errors.New("embedmigration: register: a prefix is at most 4096 bytes")
-	ErrModelAlreadyRegistered = errors.New("embedmigration: register: model_key is already registered — a registered model's prefixes are part of its vector space and are not changed; register the other prefixes under a new model name and migrate to it")
+	ErrModelAlreadyRegistered = errors.New("embedmigration: register: model_key is already registered — a registered model's prefixes are part of its vector space and are not changed; register the other prefixes under a new model name and migrate to it (create and confirm with same_weights: the endpoint probe then expects one model under both names)")
 	// ErrModelServedWithBuiltinPrefixes refuses prefixes for a model an
 	// enabled backend serves today under an embed role: its stored vectors
 	// were made with the built-in prefixes, and new ones would be made with
 	// the registered ones — one model name, two spaces.
-	ErrModelServedWithBuiltinPrefixes = errors.New("embedmigration: register: the model is served under an embed role today, with the built-in prefixes — its stored vectors were made with them; register the prefixes under a new model name and migrate to it (or register this one without prefixes)")
+	ErrModelServedWithBuiltinPrefixes = errors.New("embedmigration: register: the model is served under an embed role today, with the built-in prefixes — its stored vectors were made with them; register the prefixes under a new model name and migrate to it with same_weights (or register this one without prefixes)")
 )
 
 // ModelParams is one register row as the operator names it. A nil prefix

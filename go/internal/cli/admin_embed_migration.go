@@ -401,13 +401,14 @@ func emPost(getClient func() (*Client, error), action string, data map[string]an
 
 func embedMigrationCreateCmd(getClient func() (*Client, error)) *cobra.Command {
 	var from, to, backend string
-	var reuse bool
+	var reuse, sameWeights bool
 	cmd := &cobra.Command{
 		Use:   "create",
 		Short: "Create a migration (validates models/backend + real disk pre-flight)",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			resp, err := emPost(getClient, "create", map[string]any{
 				"from_model": from, "to_model": to, "to_backend": backend, "reuse_existing": reuse,
+				"same_weights": sameWeights,
 			})
 			if err != nil {
 				return err
@@ -424,8 +425,12 @@ func embedMigrationCreateCmd(getClient func() (*Client, error)) *cobra.Command {
 	cmd.Flags().StringVar(&to, "to", "", "to_model (must be registered)")
 	cmd.Flags().StringVar(&backend, "backend", "", "to_backend name (local or lan, global-scoped, model_map embed_next→to_model)")
 	cmd.Flags().BoolVar(&reuse, "reuse-existing", false, "reuse leftover embedding_next from a prior ABORTED migration (model must match)")
+	cmd.Flags().BoolVar(&sameWeights, "same-weights", false, sameWeightsFlagHelp)
 	return cmd
 }
+
+// sameWeightsFlagHelp is the help of create's and confirm's --same-weights.
+const sameWeightsFlagHelp = "to_model is from_model's weights under a new name (other prefixes): the endpoint probe requires one model under both names instead of refusing it"
 
 func embedMigrationStatusCmd(getClient func() (*Client, error)) *cobra.Command {
 	var exact bool
@@ -524,6 +529,7 @@ func runEmbedMigrationStatus(getClient func() (*Client, error), id string, exact
 // confirm/cleanup/purge). Confirm renders the cutover numbers.
 func embedMigrationTransitionCmd(getClient func() (*Client, error), action, short string) *cobra.Command {
 	var id string
+	var sameWeights bool
 	cmd := &cobra.Command{
 		Use:   action,
 		Short: short,
@@ -535,6 +541,9 @@ func embedMigrationTransitionCmd(getClient func() (*Client, error), action, shor
 			body := map[string]any{"action": "embed-migration-" + action}
 			if id != "" {
 				body["id"] = id
+			}
+			if sameWeights {
+				body["data"] = map[string]any{"same_weights": true}
 			}
 			resp, _, err := c.Do(http.MethodPost, "/api/manage", body)
 			if err != nil {
@@ -554,6 +563,9 @@ func embedMigrationTransitionCmd(getClient func() (*Client, error), action, shor
 	}
 	if action != "purge" {
 		cmd.Flags().StringVar(&id, "id", "", "target migration id (default: the active one)")
+	}
+	if action == "confirm" {
+		cmd.Flags().BoolVar(&sameWeights, "same-weights", false, sameWeightsFlagHelp)
 	}
 	return cmd
 }
