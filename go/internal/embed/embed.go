@@ -247,25 +247,21 @@ func Embed(ctx context.Context, b backends.Backend, text string, prefix Prefix) 
 var ErrRegisterDimensions = errors.New("embed: the answer's length does not match the model's register row")
 
 // checkRegisteredLength holds an answer of n components against model's
-// register row: exactly native_dims, or for a Matryoshka model any length
-// from stored_dims to native_dims (a server may cut a Matryoshka vector on
-// its side). A row without dimensions (native_dims 0) checks nothing; a
-// model without a row is not called here.
+// register row: exactly native_dims, for a Matryoshka model too. ctx's own
+// embed calls never ask for fewer dimensions (neither wire body carries a
+// dimensions field), so a model answers them at its native length; a shorter
+// answer under a Matryoshka model's name is another model whose native length
+// happens to lie in the cut range — harrier-oss-v1-0.6b's 1024 under
+// qwen3-embedding-8b (4096 native, 1024 stored) — and admitting it would store
+// that model's vectors under the other's label (review finding H1, round 3).
+// The cut to the column happens here, after the check. A row without
+// dimensions (native_dims 0) checks nothing; a model without a row is not
+// called here.
 func checkRegisteredLength(model string, prof backends.EmbedProfile, n int) error {
-	if prof.NativeDims <= 0 {
+	if prof.NativeDims <= 0 || n == prof.NativeDims {
 		return nil
 	}
-	if prof.Matryoshka && prof.StoredDims > 0 {
-		if n >= prof.StoredDims && n <= prof.NativeDims {
-			return nil
-		}
-		return fmt.Errorf("%w: %d components for %q, its row allows %d to %d (Matryoshka) — the endpoint serves another model under this name; nothing is cut or stored",
-			ErrRegisterDimensions, n, model, prof.StoredDims, prof.NativeDims)
-	}
-	if n == prof.NativeDims {
-		return nil
-	}
-	return fmt.Errorf("%w: %d components for %q, its row says %d — the endpoint serves another model under this name; nothing is cut or stored",
+	return fmt.Errorf("%w: %d components for %q, its row says %d native (ctx asks every model for its native length and cuts it itself) — the endpoint serves another model under this name; nothing is cut or stored",
 		ErrRegisterDimensions, n, model, prof.NativeDims)
 }
 
