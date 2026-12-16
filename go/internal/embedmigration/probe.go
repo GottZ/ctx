@@ -117,11 +117,12 @@ func (p *EndpointProbe) Refuse(sameWeights bool) error {
 // (the warning). The operator surface passes the target row as ref. A
 // refusal of the old name with HTTP 404 or 400 counts as distinct — a
 // model-routing endpoint refuses a name it does not serve (llama.cpp's router
-// mode answers 400, other servers 404) — unless the target answers the name
-// nobody serves: then it does not route by name, and the refusal proved
-// nothing about what it answers under the new one (review finding M3). An
-// error means the probe could not be made; callers refuse on it as on a
-// non-distinct answer.
+// mode answers 400, other servers 404) — only while the target refuses the
+// name nobody serves the same way: one that answers that name does not route
+// by name, and the refusal proved nothing about what it answers under the new
+// one (review finding M3); any other failure of that call leaves it unshown
+// and is an error (PR #638 review). An error means the probe could not be
+// made; callers refuse on it as on a non-distinct answer.
 func ProbeEndpoint(ctx context.Context, target backends.Backend, targetModel string, ref backends.Backend, refModel string, embed RawEmbedFunc) (*EndpointProbe, error) {
 	p := &EndpointProbe{Target: target.Name, TargetModel: targetModel, Reference: ref.Name, ReferenceModel: refModel}
 	tv, err := embed(ctx, target, targetModel, probeText)
@@ -132,7 +133,7 @@ func ProbeEndpoint(ctx context.Context, target backends.Backend, targetModel str
 	rv, err := embed(ctx, ref, refModel, probeText)
 	refRefused := false
 	switch {
-	case err != nil && (statusCode(err) == http.StatusNotFound || statusCode(err) == http.StatusBadRequest):
+	case refusesName(err):
 		refRefused = true
 		p.Distinct, p.Verdict = true, fmt.Sprintf("%s refuses %q with %d: the endpoint routes by name", ref.Name, refModel, statusCode(err))
 	case err != nil:
@@ -152,7 +153,19 @@ func ProbeEndpoint(ctx context.Context, target backends.Backend, targetModel str
 			p.Verdict = fmt.Sprintf("cosine %.5f from %.3f on: one model answers both names", c, ProbeSameModelCosine)
 		}
 	}
-	if pv, perr := embed(ctx, target, probeUnknownModel, probeText); perr == nil && len(pv) > 0 {
+	pv, perr := embed(ctx, target, probeUnknownModel, probeText)
+	answered := perr == nil && len(pv) > 0
+	if refRefused && !answered && !refusesName(perr) {
+		// The old name's refusal says "routes by name" only beside a refusal
+		// of the name nobody serves (PR #638 review): any other failure there
+		// shows nothing about how the target treats names.
+		if perr == nil {
+			perr = errors.New("an empty answer")
+		}
+		return nil, fmt.Errorf("embedmigration: endpoint probe: %s refuses %q, but answers the name nobody serves (%q) neither with a vector nor with a refusal of the name: %w",
+			target.Name, refModel, probeUnknownModel, perr)
+	}
+	if answered {
 		p.UnknownNameAnswered = true
 		p.Warning = fmt.Sprintf("%s answers the model name %q, which nobody serves: the endpoint does not route by name, so the model field of its answers proves nothing — "+
 			"the length check against the register and this probe are what tell the models apart", target.Name, probeUnknownModel)
@@ -163,6 +176,12 @@ func ProbeEndpoint(ctx context.Context, target backends.Backend, targetModel str
 		}
 	}
 	return p, nil
+}
+
+// refusesName reports whether err is an endpoint's refusal of a model name:
+// HTTP 404 (most servers) or 400 (llama.cpp's router mode).
+func refusesName(err error) bool {
+	return err != nil && (statusCode(err) == http.StatusNotFound || statusCode(err) == http.StatusBadRequest)
 }
 
 func statusCode(err error) int {

@@ -86,6 +86,17 @@ func TestProbeEndpointTellsOneModelFromTwo(t *testing.T) {
 		{"the target does not answer", func(_ context.Context, _ backends.Backend, _, _ string) ([]float32, error) {
 			return nil, errors.New("connection refused")
 		}, false, false, true},
+		// PR #638 review: a refused old name counts as routing only beside a
+		// refusal of the name nobody serves; a 500 there shows nothing.
+		{"the old name refused, the name nobody serves fails otherwise", func(_ context.Context, _ backends.Backend, model, _ string) ([]float32, error) {
+			switch model {
+			case "new":
+				return probeVec(2, 1024), nil
+			case "old":
+				return nil, &httpx.StatusError{Code: http.StatusNotFound}
+			}
+			return nil, &httpx.StatusError{Code: http.StatusInternalServerError}
+		}, false, false, true},
 	} {
 		p, err := ProbeEndpoint(context.Background(), target, "new", ref, "old", c.embed)
 		if c.err {
