@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/GottZ/ctx/internal/blocktype"
 	"github.com/GottZ/ctx/internal/llm"
 	"github.com/GottZ/ctx/internal/testdb"
 )
@@ -45,5 +46,37 @@ func TestGuardVerdictR4_CandidatesAreChosenBeforeTheLimit(t *testing.T) {
 	}
 	if n := gvRead(t, pool, gvNew); n.verdict != "distinct" {
 		t.Fatalf("N: %+v, want the model's verdict on C", n)
+	}
+}
+
+// TestGuardVerdictR4_ASmallScopeIsSearchedExactly: C (cosine 0.95) in N's
+// scope behind 1 000 nearer blocks of another scope in random directions —
+// the HNSW graph has no path to C (measured: no setting of the index scan
+// finds it). N's scope is small, so its candidates are searched exactly and
+// C is judged.
+func TestGuardVerdictR4_ASmallScopeIsSearchedExactly(t *testing.T) {
+	pool := testdb.SetupTestDB(t)
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	c := gvVec(0)
+	c[0], c[1] = 0.95, 0.3122
+	gvInsert(t, pool, gvOld, "private", "Messung Guard", "Die Schwelle liegt bei 0,98; gemessen am 1. Dezember.", c, t0)
+	gvInsert(t, pool, gvNew, "private", "Messung Guard neu", "Gemessen am 1. Dezember: Schwelle 0,98. Neu: harrier braucht 0,995.", gvVec(0), t0.Add(24*time.Hour))
+	if _, err := pool.Exec(ctx, `INSERT INTO context_blocks (category, title, content, scope, embedding, lifecycle_state, sensitivity)
+		SELECT 'learnings', 'w' || g, 'w', 'work',
+		       (SELECT array_agg(CASE WHEN j = 1 THEN 0.97 ELSE (random() - 0.5) * 0.02632 END ORDER BY j) FROM generate_series(1, 1024) j WHERE g > 0)::vector,
+		       'knowledge', 'internal' FROM generate_series(1, 1000) g`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE context_blocks SET guard_status = 'needs_review', metadata = '{"guard_status":"needs_review"}' WHERE id = $1::uuid`, gvNew); err != nil {
+		t.Fatal(err)
+	}
+	calls := gvR2Seam(t, func(int, string) (*llm.ChatResponse, error) { return gvLetter("F"), nil })
+	if _, err := RunGuardVerdicts(ctx, pool, newTestRouter(), blocktype.NewRegistry().Snapshot(), []string{"private"},
+		GuardVerdictOptions{Batch: 10, Candidates: 3, EfSearch: 800, ExactMaxCandidates: 400}); err != nil {
+		t.Fatal(err)
+	}
+	if n := gvRead(t, pool, gvNew); *calls == 0 || n.verdict != "distinct" {
+		t.Fatalf("C was not judged: %d calls, N %+v", *calls, n)
 	}
 }

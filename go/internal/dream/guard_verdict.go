@@ -108,9 +108,11 @@ const (
 	guardVerdictTimeout = 5 * time.Minute
 )
 
-// GuardVerdictOptions are the pass's settings (guard.verdict_*, guard.ef_search).
+// GuardVerdictOptions are the pass's settings (guard.verdict_*,
+// guard.ef_search, guard.exact_max_candidates: a scope of at most that many
+// live blocks is searched exactly for candidates).
 type GuardVerdictOptions struct {
-	Batch, Candidates, EfSearch int
+	Batch, Candidates, EfSearch, ExactMaxCandidates int
 }
 
 // GuardVerdictStats count one pass.
@@ -216,7 +218,7 @@ func judgeWaitingBlock(ctx context.Context, pool *pgxpool.Pool, r *Router, set *
 	// since only the replacing block stands). The query selects them before
 	// its limit (guard.VerdictCandidates): filtered after the limit of the
 	// neighbour list, a circle of ineligible neighbours hid an eligible one.
-	cands, err := guard.VerdictCandidates(ctx, pool, set, id, opts.Candidates, opts.EfSearch, floor, slices.Collect(maps.Keys(family)))
+	cands, err := guard.VerdictCandidates(ctx, pool, set, id, opts.Candidates, opts.EfSearch, opts.ExactMaxCandidates, floor, slices.Collect(maps.Keys(family)))
 	if err != nil {
 		return err
 	}

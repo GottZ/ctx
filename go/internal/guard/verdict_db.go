@@ -252,8 +252,24 @@ var verdictNeighboursSQL = `SELECT c.id::text, c.scope, c.title, COALESCE(c.sens
 // them). With hnsw.iterative_scan the index keeps scanning past ineligible
 // rows until n eligible ones are found (up to hnsw.max_scan_tuples); the
 // threshold is applied outside the LIMIT, so the scan stops at n eligible
-// rows instead of searching for rows above it.
-var verdictCandidatesSQL = `SELECT x.id, x.scope, x.title, x.sensitivity, x.created_at, x.sim FROM (
+// rows instead of searching for rows above it. The index scan follows the
+// HNSW graph, which does not reach every block: measured with C (cosine 0.95)
+// behind 1 000 nearer blocks of another scope, no setting of the scan found
+// C. For a scope of at most guard.exact_max_candidates live blocks the
+// statement therefore runs exactly (verdictCandidatesExactSQL, the distance
+// order no index serves), as the guard batch does for a small circle.
+var verdictCandidatesSQL = verdictCandidatesQuery(`c.embedding::halfvec(1024) <=> $1::vector(1024)::halfvec(1024)`)
+
+// verdictCandidatesExactSQL is verdictCandidatesSQL computed exactly: "+ 0"
+// keeps every index from serving the order (guardCheckSourceExact's device).
+var verdictCandidatesExactSQL = verdictCandidatesQuery(`(c.embedding::halfvec(1024) <=> $1::vector(1024)::halfvec(1024)) + 0`)
+
+// verdictScopeLiveSQL counts the live blocks of a scope from the block
+// counters (migration 170): the size of the verdict's candidate circle.
+var verdictScopeLiveSQL = `SELECT COALESCE(sum(k.n), 0)::bigint FROM ` + store.BlockCountRowsSQL + ` k WHERE NOT k.is_archived AND k.scope = $1`
+
+func verdictCandidatesQuery(order string) string {
+	return `SELECT x.id, x.scope, x.title, x.sensitivity, x.created_at, x.sim FROM (
 	SELECT c.id::text AS id, c.scope, c.title, COALESCE(c.sensitivity, '') AS sensitivity, c.created_at,
 	       round((1 - (c.embedding::halfvec(1024) <=> $1::vector(1024)::halfvec(1024)))::numeric, 4)::float8 AS sim
 	  FROM context_blocks c
@@ -266,22 +282,35 @@ var verdictCandidatesSQL = `SELECT x.id, x.scope, x.title, x.sensitivity, x.crea
 	   AND c.type_name = ANY($4::text[])
 	   AND c.id <> ALL($5::uuid[])
 	   AND NOT ` + store.SupersededSQL("c") + `
-	 ORDER BY c.embedding::halfvec(1024) <=> $1::vector(1024)::halfvec(1024)
+	 ORDER BY ` + order + `
 	 LIMIT $6) x
 	WHERE x.sim >= $7
 	ORDER BY x.sim DESC`
+}
 
 // VerdictCandidates returns the candidates block id is judged against
 // (verdictCandidatesSQL): up to n, most similar first, each at or above
-// floor, read through the HNSW index in a read-only transaction of its own
-// with the guard's search window (efSearch), the iterative scan and the
-// index plan the batch pins (guardIndexPlanOn).
-func VerdictCandidates(ctx context.Context, pool pgxdb.Beginner, set *blocktype.Set, id string, n, efSearch int, floor float64, exclude []string) ([]VerdictNeighbour, error) {
+// floor, in a read-only transaction of its own — exactly when N's scope has
+// at most exactMax live blocks, else through the HNSW index with the guard's
+// search window (efSearch), the iterative scan and the index plan the batch
+// pins (guardIndexPlanOn).
+func VerdictCandidates(ctx context.Context, pool pgxdb.Beginner, set *blocktype.Set, id string, n, efSearch, exactMax int, floor float64, exclude []string) ([]VerdictNeighbour, error) {
+	if exclude == nil {
+		exclude = []string{}
+	}
 	return verdictNearest(ctx, pool, "guard: verdict candidates", id, efSearch, func(tx pgx.Tx, vec, scope, _ string) (pgx.Rows, error) {
-		if exclude == nil {
-			exclude = []string{}
+		var live int64
+		if err := tx.QueryRow(ctx, verdictScopeLiveSQL, scope).Scan(&live); err != nil {
+			return nil, err
 		}
-		return tx.Query(ctx, verdictCandidatesSQL, vec, id, scope, set.GuardCandidateTypes(), exclude, n, floor)
+		stmt := verdictCandidatesSQL
+		if live <= int64(exactMax) {
+			if _, err := tx.Exec(ctx, guardIndexPlanOff); err != nil {
+				return nil, err
+			}
+			stmt = verdictCandidatesExactSQL
+		}
+		return tx.Query(ctx, stmt, vec, id, scope, set.GuardCandidateTypes(), exclude, n, floor)
 	})
 }
 
