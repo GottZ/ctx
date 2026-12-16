@@ -247,55 +247,74 @@ func pendingPair(t *testing.T, pool *pgxpool.Pool, prefix string) (a, b string) 
 // waiting); run Y picks B, whose neighbour A is X's. Before the fix of #359
 // Y waited at its audit insert for A, X went on, reached A's audit insert and
 // waited for B: 40P01.
+//
+// Two pairs. At review distance Y decides B in its own run: its audit row
+// names A, which X's pick holds FOR NO KEY UPDATE — a lock the foreign key's
+// key-share lock passes (#359). As near duplicates Y's archive verdict claims
+// A first, and since migration 201 the claim holds the neighbour with a share
+// lock, which X's pick refuses: Y leaves B for its next run without waiting,
+// and the pair still ends with exactly one block archived.
 func TestConcurrentGuardRuns_MutualPairAuditInsertsDoNotWait(t *testing.T) {
-	f := newConcurrentFixture(t)
-	ctx := context.Background()
-	b0 := stateLockVec(nil, 0)
-	m := stateLockBlock(t, f.pool, "neighbour m", b0)
-	drain(t, f)
-	x0 := stateLockBlock(t, f.pool, "pending x0", stateLockVec(b0, 0.1))
-	time.Sleep(2 * time.Millisecond)
-	a, b := pendingPair(t, f.pool, "pair")
-	dl0 := deadlockCount(t, f.pool)
+	for _, c := range []struct {
+		name       string
+		noise      float32 // around a shared base: 0.05 near duplicate, 0.23 review distance
+		wantY      int     // blocks run Y decides while X stands
+		wantArchiv int
+	}{
+		{"review distance", 0.23, 1, 0},
+		{"near duplicates", 0.05, 0, 1},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := newConcurrentFixture(t)
+			ctx := context.Background()
+			b0 := stateLockVec(nil, 0)
+			m := stateLockBlock(t, f.pool, "neighbour m", b0)
+			drain(t, f)
+			x0 := stateLockBlock(t, f.pool, "pending x0", stateLockVec(b0, 0.1))
+			time.Sleep(2 * time.Millisecond)
+			base := stateLockVec(nil, 0)
+			a := stateLockBlock(t, f.pool, "pair a", stateLockVec(base, c.noise))
+			time.Sleep(2 * time.Millisecond)
+			b := stateLockBlock(t, f.pool, "pair b", stateLockVec(base, c.noise))
+			time.Sleep(2 * time.Millisecond)
+			dl0 := deadlockCount(t, f.pool)
 
-	_ = m
-	tr := newStopTracer("SELECT title, category, scope FROM context_blocks", x0, true)
-	dx := startRun(ctx, tracedPool(t, f.pool, tr), f, 2)
-	tr.waitReached(t) // X at x0's audit step, holding x0 and A
-	dy := startRun(ctx, f.pool, f, 1)
-	var ry runResult
-	yThrough := false
-	select {
-	case ry = <-dy:
-		yThrough = true
-	case <-time.After(3 * time.Second):
-	}
-	close(tr.release)
-	rx := <-dx
-	if !yThrough {
-		ry = <-dy
-	}
-	dl1 := deadlockCount(t, f.pool)
-	if !yThrough {
-		t.Errorf("run Y waited for run X (B's audit insert on A, held by X's pick)")
-	}
-	if dl1 != dl0 {
-		t.Errorf("deadlocks %d -> %d, want none", dl0, dl1)
-	}
-	if rx.err != nil || ry.err != nil {
-		t.Errorf("run errors: X=%v Y=%v", rx.err, ry.err)
-	}
-	// Y decided B in its own run: its audit row names A, which X's pick
-	// holds FOR NO KEY UPDATE — a lock the foreign key's key-share lock
-	// passes (#359). Under a pick FOR UPDATE Y would defer B instead of
-	// waiting (issue #547), so "Y went through" alone no longer pins it.
-	if yThrough && ry.n != 1 {
-		t.Errorf("run Y processed %d blocks while X held A, want B decided (1): its audit insert must pass X's pick", ry.n)
-	}
-	drain(t, f)
-	v := assertSettled(t, f.pool, []string{x0, a, b})
-	if n := archivedOf(v, a, b); n != 1 {
-		t.Errorf("archived of the pair: %d, want exactly 1", n)
+			_ = m
+			tr := newStopTracer("SELECT title, category, scope FROM context_blocks", x0, true)
+			dx := startRun(ctx, tracedPool(t, f.pool, tr), f, 2)
+			tr.waitReached(t) // X at x0's audit step, holding x0 and A
+			dy := startRun(ctx, f.pool, f, 1)
+			var ry runResult
+			yThrough := false
+			select {
+			case ry = <-dy:
+				yThrough = true
+			case <-time.After(3 * time.Second):
+			}
+			close(tr.release)
+			rx := <-dx
+			if !yThrough {
+				ry = <-dy
+			}
+			dl1 := deadlockCount(t, f.pool)
+			if !yThrough {
+				t.Errorf("run Y waited for run X (B's verdict on A, held by X's pick)")
+			}
+			if dl1 != dl0 {
+				t.Errorf("deadlocks %d -> %d, want none", dl0, dl1)
+			}
+			if rx.err != nil || ry.err != nil {
+				t.Errorf("run errors: X=%v Y=%v", rx.err, ry.err)
+			}
+			if yThrough && ry.n != c.wantY {
+				t.Errorf("run Y processed %d blocks while X held A, want %d", ry.n, c.wantY)
+			}
+			drain(t, f)
+			v := assertSettled(t, f.pool, []string{x0, a, b})
+			if n := archivedOf(v, a, b); n != c.wantArchiv {
+				t.Errorf("archived of the pair: %d, want %d", n, c.wantArchiv)
+			}
+		})
 	}
 }
 

@@ -26,3 +26,7 @@ var SearchIndexForTest = Search{EfSearch: 800, ExactMaxCandidates: 0}
 // GuardNotSupersededSQLForTest is the candidate predicate of migration 201
 // over a row aliased cb, the checked block's id as $1.
 const GuardNotSupersededSQLForTest = guardNotSupersededSQL
+
+// ClaimArchivePairForTest is the archive verdict's claim of a block against
+// its matched neighbour (issue #359, migration 201).
+var ClaimArchivePairForTest = claimArchivePair
