@@ -107,10 +107,11 @@ const verdictLinksShown = 8
 // verdictPendingSQL picks the blocks that wait for a verdict ($1 scopes, $2 the
 // checked types, $3 limit), fewest failed attempts first, then oldest flag: flagged by the batch, not
 // archived, a current vector, never resolved by a person (guard-resolve's
-// guard_resolution wins for good), and not inside a retry pause. The flag time
+// guard_resolution wins for good), not inside a retry pause, and below
+// VerdictAttemptsMax attempts. The flag time
 // is guard_checked_at (FlaggedSQL's reading; a text that is no timestamp sorts
 // first). idx_guard_status (guard_status <> 'active') carries the status test.
-const verdictPendingSQL = `SELECT id::text FROM context_blocks
+var verdictPendingSQL = `SELECT id::text FROM context_blocks
 	WHERE guard_status = 'needs_review'
 	  AND NOT is_archived
 	  AND embedding IS NOT NULL AND NOT embedding_stale
@@ -119,6 +120,8 @@ const verdictPendingSQL = `SELECT id::text FROM context_blocks
 	  AND NOT (COALESCE(metadata, '{}'::jsonb) ? 'guard_resolution')
 	  AND (CASE WHEN pg_input_is_valid(metadata->>'guard_verdict_retry_at', 'timestamptz')
 	            THEN (metadata->>'guard_verdict_retry_at')::timestamptz <= now() ELSE true END)
+	  AND (CASE WHEN pg_input_is_valid(metadata->>'guard_verdict_attempts', 'integer')
+	            THEN (metadata->>'guard_verdict_attempts')::int ELSE 0 END) < ` + strconv.Itoa(VerdictAttemptsMax) + `
 	ORDER BY CASE WHEN pg_input_is_valid(metadata->>'guard_verdict_attempts', 'integer')
 	              THEN (metadata->>'guard_verdict_attempts')::int ELSE 0 END,
 	         CASE WHEN pg_input_is_valid(metadata->>'guard_checked_at', 'timestamptz')
@@ -291,15 +294,23 @@ type PairVerdict struct {
 
 // VerdictState is the part of a block a verdict was given on: a write that
 // finds the block otherwise is stale (ErrVerdictStale) and the block is
-// judged again (review H3/M1 of #635).
+// judged again (review H3/M1 of #635). It is the text and where it stands —
+// content, title, type, category, scope — not updated_at (review B6 of #635,
+// round 2): a write of tags or metadata moves updated_at as well, and a
+// block written that often made every verdict on it stale, a full model call
+// each time and never a verdict. Whether N's information is in C is a
+// question of the text; the references the prompt shows around it (tags,
+// origin, links, neighbours) did not change a verdict measurably once the
+// model thinks (GUARD-LLM.md §1.2), and the one reference that must hold at
+// the write, a supersedes link from N, is read under the write's locks
+// (ApplyVerdict).
 type VerdictState struct {
-	Scope, ContentHash, Title, TypeName string
-	UpdatedAt                           time.Time
+	Scope, ContentHash, Title, TypeName, Category string
 }
 
 // State is b's VerdictState.
 func (b *VerdictBlock) State() VerdictState {
-	return VerdictState{Scope: b.Scope, ContentHash: b.ContentHash, Title: b.Title, TypeName: b.TypeName, UpdatedAt: b.UpdatedAt}
+	return VerdictState{Scope: b.Scope, ContentHash: b.ContentHash, Title: b.Title, TypeName: b.TypeName, Category: b.Category}
 }
 
 // VerdictPlan is what the pass decided for one waiting block.
@@ -320,19 +331,21 @@ type VerdictPlan struct {
 var ErrVerdictStale = errors.New("guard: verdict stale")
 
 // verdictLockSQL re-reads the block under its lock: still waiting, the same
-// content, never resolved by a person. SKIP LOCKED: the pass waits for no row.
+// text as judged (VerdictState), never resolved by a person. SKIP LOCKED: the
+// pass waits for no row.
 const verdictLockSQL = `SELECT scope, type_name FROM context_blocks
 	WHERE id = $1::uuid AND content_hash = $2 AND NOT is_archived AND guard_status = 'needs_review'
 	  AND NOT (COALESCE(metadata, '{}'::jsonb) ? 'guard_resolution')
-	  AND title = $3 AND type_name = $4 AND scope = $5 AND updated_at = $6 AND NOT embedding_stale
+	  AND title = $3 AND type_name = $4 AND scope = $5 AND category = $6 AND NOT embedding_stale
 	FOR NO KEY UPDATE SKIP LOCKED`
 
 // verdictCandidateLockSQL re-reads a judged candidate under a share lock (a
 // writer of C waits for the verdict's short transaction; one that holds C
-// already makes the verdict stale): live, in N's scope, as judged.
+// already makes the verdict stale): live, in N's scope, its text as judged
+// (VerdictState).
 const verdictCandidateLockSQL = `SELECT true FROM context_blocks
 	WHERE id = $1::uuid AND NOT is_archived AND scope = $2
-	  AND content_hash = $3 AND title = $4 AND type_name = $5 AND updated_at = $6
+	  AND content_hash = $3 AND title = $4 AND type_name = $5 AND category = $6
 	FOR SHARE SKIP LOCKED`
 
 // verdictMetaSQL is the guard_verdict object a written verdict leaves on the
@@ -378,7 +391,7 @@ func ApplyVerdict(ctx context.Context, pool interface {
 		}
 		var lockedScope, typeName string
 		b := plan.Block
-		if err := tx.QueryRow(ctx, verdictLockSQL, plan.BlockID, plan.ContentHash, b.Title, b.TypeName, b.Scope, b.UpdatedAt).
+		if err := tx.QueryRow(ctx, verdictLockSQL, plan.BlockID, plan.ContentHash, b.Title, b.TypeName, b.Scope, b.Category).
 			Scan(&lockedScope, &typeName); err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
 				return ErrVerdictStale
@@ -392,7 +405,7 @@ func ApplyVerdict(ctx context.Context, pool interface {
 		for _, p := range plan.Pairs {
 			c := p.Candidate
 			var ok bool
-			err := tx.QueryRow(ctx, verdictCandidateLockSQL, p.CandidateID, scope, c.ContentHash, c.Title, c.TypeName, c.UpdatedAt).Scan(&ok)
+			err := tx.QueryRow(ctx, verdictCandidateLockSQL, p.CandidateID, scope, c.ContentHash, c.Title, c.TypeName, c.Category).Scan(&ok)
 			if errors.Is(err, pgx.ErrNoRows) || (err == nil && c.Scope != scope) {
 				return ErrVerdictStale
 			}
@@ -623,32 +636,36 @@ const (
 
 // DeferVerdict leaves a block waiting and pauses it (review M5): the model
 // gave no readable verdict (no chain, a wire error, an answer without a
-// letter, an answer cut at the cap) — counted, the pause doubling from base
-// with every attempt up to verdictPauseMax — or the pair changed while it was
-// judged (stale: base, not counted). Nothing else about the block changes; it
-// stays visible and flagged, and the pick takes blocks with fewer attempts
-// first, so a pair that keeps failing never holds the new ones back. A block
-// no longer waiting is left alone. reason is stored as it is: one of the
-// VerdictDeferReason codes, anything else is refused.
-func DeferVerdict(ctx context.Context, q pgxdb.Execer, blockID string, base time.Duration, counted bool, reason VerdictDeferReason) error {
+// letter, an answer cut at the cap), the verdict could not be read or written
+// in the database, or the pair changed while it was judged (stale). Every
+// such attempt is counted (review B5/B6 of #635, round 2: an uncounted stale
+// pair cost a full call every two minutes for good), and the pause doubles
+// from base with every attempt up to verdictPauseMax — the caller picks the
+// base by reason, short for stale. After VerdictAttemptsMax attempts the pick
+// leaves the block alone (verdictPendingSQL). Nothing else about the block
+// changes; it stays visible and flagged, and the pick takes blocks with fewer
+// attempts first, so a pair that keeps failing never holds the new ones back.
+// A block no longer waiting is left alone. reason is stored as it is: one of
+// the VerdictDeferReason codes, anything else is refused.
+func DeferVerdict(ctx context.Context, q pgxdb.Execer, blockID string, base time.Duration, reason VerdictDeferReason) error {
 	if !slices.Contains(store.GuardVerdictDeferCodes, string(reason)) {
 		return fmt.Errorf("guard: defer verdict: %q is no reason code", reason)
 	}
-	inc := 0
-	if counted {
-		inc = 1
-	}
+	// The exponent stops at verdictPauseDoublings: base × 2^n is computed
+	// before least() caps it, and from 34 attempts on 15 minutes × 2^(n-1)
+	// left the interval range (22008) — the pause was never written and the
+	// block was judged again on every pass (review B5 of #635, round 2).
 	if _, err := q.Exec(ctx, `UPDATE context_blocks
 		SET metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object(
 			'guard_verdict_attempts', a.n,
-			'guard_verdict_retry_at', to_char((now() + least($3::interval * power(2, greatest(a.n - 1, 0)), $4::interval)) AT TIME ZONE 'UTC',
+			'guard_verdict_retry_at', to_char((now() + least($2::interval * power(2, least(greatest(a.n - 1, 0), $5::int)), $3::interval)) AT TIME ZONE 'UTC',
 				'YYYY-MM-DD"T"HH24:MI:SS"Z"'),
-			'guard_verdict_deferred', $5::text)
-		FROM (SELECT (CASE WHEN pg_input_is_valid(metadata->>'guard_verdict_attempts', 'integer')
-		                   THEN (metadata->>'guard_verdict_attempts')::int ELSE 0 END) + $2::int AS n
+			'guard_verdict_deferred', $4::text)
+		FROM (SELECT least(CASE WHEN pg_input_is_valid(metadata->>'guard_verdict_attempts', 'integer')
+		                        THEN greatest((metadata->>'guard_verdict_attempts')::int, 0) ELSE 0 END, $6::int) + 1 AS n
 		        FROM context_blocks WHERE id = $1::uuid) a
 		WHERE id = $1::uuid AND guard_status = 'needs_review' AND NOT is_archived`,
-		blockID, inc, base.String(), verdictPauseMax.String(), string(reason)); err != nil {
+		blockID, base.String(), verdictPauseMax.String(), string(reason), verdictPauseDoublings, VerdictAttemptsMax); err != nil {
 		return fmt.Errorf("guard: defer verdict: %w", err)
 	}
 	return nil
@@ -656,6 +673,19 @@ func DeferVerdict(ctx context.Context, q pgxdb.Execer, blockID string, base time
 
 // verdictPauseMax caps the doubling pause of DeferVerdict.
 const verdictPauseMax = 24 * time.Hour
+
+// verdictPauseDoublings bounds the exponent of the pause: 2^10 times any base
+// the pass uses (2 or 15 minutes) is past verdictPauseMax already.
+const verdictPauseDoublings = 10
+
+// VerdictAttemptsMax is how many counted attempts a waiting block gets: the
+// pick leaves a block with this many alone (review B6 of #635, round 2: a
+// pair that never yields a verdict must not cost calls for good). With the
+// doubling pause that is about nine days of retries after a 15-minute base,
+// about a week after the 2-minute stale base; such a block stays flagged and
+// visible, and a new text (InvalidateEmbeddingTx) or the next check of the
+// guard batch starts the count afresh.
+const VerdictAttemptsMax = 16
 
 // verdictSupersedesFamilySQL is every block joined to $1 by a chain of
 // supersedes links, in either direction, transitively (depth bounded by

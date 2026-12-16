@@ -94,11 +94,13 @@ const (
 	guardVerdictMaxTokens = 6000
 	// guardVerdictNeighbours is how many near blocks per side the prompt shows.
 	guardVerdictNeighbours = 3
-	// guardVerdictRetryPause is how long a block without a readable verdict
-	// waits before the next attempt.
+	// guardVerdictRetryPause is the base pause of a block without a readable
+	// verdict, doubled with every attempt (guard.DeferVerdict).
 	guardVerdictRetryPause = 15 * time.Minute
-	// guardVerdictStalePause is the pause after a stale write (the pair
-	// changed while it was judged): short, not counted as an attempt.
+	// guardVerdictStalePause is the base pause after a stale write (the pair
+	// changed while it was judged): short, but counted like any attempt, so a
+	// pair that keeps changing waits longer each time and is left alone after
+	// guard.VerdictAttemptsMax attempts (review B6 of #635, round 2).
 	guardVerdictStalePause = 2 * time.Minute
 	// guardVerdictTimeout bounds one call.
 	guardVerdictTimeout = 5 * time.Minute
@@ -116,9 +118,14 @@ type GuardVerdictStats struct {
 
 // RunGuardVerdicts gives the verdict on up to opts.Batch waiting blocks within
 // scopes (the tenant's window). Each block is compared with its candidates;
-// the verdict is written by guard.ApplyVerdict. A block the model could not
-// judge stays waiting and visible (guard.DeferVerdict). Errors of one block
-// never stop the pass; the error return is for the pick only.
+// the verdict is written by guard.ApplyVerdict. A block without a verdict —
+// the model gave none, the pair changed while it was judged, the database
+// failed to read the pair or to write the verdict — stays waiting and
+// visible, counted and paused with its reason (guard.DeferVerdict, review B5
+// of #635, round 2: every one of these ways out pauses, so no pass after it
+// asks the model about the block at once). Only a shutdown (ctx done) leaves
+// a block as it was. Errors of one block never stop the pass; the error
+// return is for the pick and the shutdown only.
 func RunGuardVerdicts(ctx context.Context, pool *pgxpool.Pool, r *Router, set *blocktype.Set, scopes []string, opts GuardVerdictOptions) (GuardVerdictStats, error) {
 	var st GuardVerdictStats
 	if set == nil || r == nil {
@@ -139,16 +146,33 @@ func RunGuardVerdicts(ctx context.Context, pool *pgxpool.Pool, r *Router, set *b
 			st.Kept++
 		case errors.Is(err, errVerdictArchived):
 			st.Archived++
+		case ctx.Err() != nil:
+			return st, ctx.Err() // shutdown: no attempt is counted against the block
 		case errors.Is(err, guard.ErrVerdictStale):
 			st.Stale++
-			_ = guard.DeferVerdict(ctx, pool, id, guardVerdictStalePause, false, guard.VerdictDeferStale)
+			deferVerdict(ctx, pool, id, guardVerdictStalePause, guard.VerdictDeferStale, err)
 		case errors.Is(err, errVerdictDeferred):
 			st.Deferred++
+			deferVerdict(ctx, pool, id, guardVerdictRetryPause, verdictDeferReason(err), err)
 		default:
-			slog.Error("dream: guard verdict failed", "block_id", id, "error", err)
+			// Reading the pair or writing the verdict failed in the database
+			// (review B5 of #635, round 2: such a block was asked again on
+			// every pass, uncounted).
+			st.Deferred++
+			deferVerdict(ctx, pool, id, guardVerdictRetryPause, guard.VerdictDeferStore, err)
 		}
 	}
 	return st, nil
+}
+
+// deferVerdict pauses a block without a verdict (guard.DeferVerdict) and logs
+// why; a pause that could not be written is logged as an error. The error
+// carries no backend text: the walk's errors are sealed (chatSealed).
+func deferVerdict(ctx context.Context, pool *pgxpool.Pool, id string, base time.Duration, reason guard.VerdictDeferReason, cause error) {
+	slog.Warn("dream: guard verdict deferred", "block_id", id, "reason", string(reason), "error", cause)
+	if err := guard.DeferVerdict(ctx, pool, id, base, reason); err != nil {
+		slog.Error("dream: guard verdict: pause not written", "block_id", id, "reason", string(reason), "error", err)
+	}
 }
 
 var (
@@ -213,12 +237,9 @@ func judgeWaitingBlock(ctx context.Context, pool *pgxpool.Pool, r *Router, set *
 			}
 			p, err := judgePair(ctx, pool, r, n, cb, linked)
 			if err != nil {
-				reason := verdictDeferReason(err)
-				_ = guard.DeferVerdict(ctx, pool, id, guardVerdictRetryPause, true, reason)
-				// The error is sealed (chatSealed): class and status, no byte
-				// of the backend's answer, which can quote the prompt.
-				slog.Warn("dream: guard verdict deferred", "block_id", id, "candidate", c.ID, "reason", string(reason), "error", err)
-				return errVerdictDeferred
+				// The caller pauses the block with the reason
+				// (verdictDeferReason reads it through the wrap).
+				return fmt.Errorf("%w: candidate %s: %w", errVerdictDeferred, c.ID, err)
 			}
 			plan.Pairs = append(plan.Pairs, p)
 			if p.Action == guard.VerdictActionArchive {
