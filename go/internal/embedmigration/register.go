@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/GottZ/ctx/internal/embed"
 )
 
 // The embedding model register (context_embed_models, migrations 114 and
@@ -42,6 +44,15 @@ var (
 	// were made with the built-in prefixes, and new ones would be made with
 	// the registered ones — one model name, two spaces.
 	ErrModelServedWithBuiltinPrefixes = errors.New("embedmigration: register: the model is served under an embed role today, with the built-in prefixes — its stored vectors were made with them; register the prefixes under a new model name and migrate to it with same_weights (or register this one without prefixes)")
+	// ErrModelHasStoredVectors refuses a document prefix other than ctx's
+	// built-in one for a model whose name stored vectors carry, served by a
+	// row today or not (PR #638 review): they were made with the built-in
+	// document prefix while the model had no register row, and the next row
+	// that serves the model would embed new blocks under the registered one
+	// — two spaces under one name, and the backfill leaves the old vectors as
+	// they are.
+	ErrModelHasStoredVectors = errors.New("embedmigration: register: stored vectors carry this model name — they were made with ctx's built-in document prefix (the model had no register row), and another document prefix would put a second space under the name; " +
+		"register the prefixes under a new model name and migrate to it, or register this one with the built-in document prefix (document_prefix absent or null; a query prefix is fine)")
 )
 
 // ModelParams is one register row as the operator names it. A nil prefix
@@ -123,6 +134,70 @@ func RegisterModel(ctx context.Context, q Querier, p ModelParams, servedBy []str
 		return nil, fmt.Errorf("embedmigration: register: insert: %w", err)
 	}
 	return &m, nil
+}
+
+// CheckStoredVectors is register's look at the vectors stored under the
+// model's name (PR #638 review): a document prefix other than ctx's built-in
+// one is refused while any block carries a vector labeled with the name —
+// in the serving column, in embedding_next, or in embedding_old between a
+// confirm and its cleanup, archived blocks included (a restored block brings
+// its vector back). The query prefix stays free: the stored documents do not
+// depend on it. Invalid params are refused as RegisterModel refuses them,
+// before any read; a model that is registered already is left to the insert
+// (ErrModelAlreadyRegistered).
+//
+// Cost: one EXISTS over context_blocks without an index on the labels. It
+// stops at the first vector under the name; without one it reads the whole
+// heap (about 13 GB at 10 million blocks of today's row width). The caller
+// runs it inside its register transaction but before the lock on
+// context_backends, so backend writes and a cutover do not wait for it; it
+// runs only for a document prefix other than the built-in one. A row that
+// started serving the model after this read and stored a vector before the
+// lock is seen there by the served-by check, unless it was gone again by
+// then.
+func CheckStoredVectors(ctx context.Context, q Querier, p ModelParams) error {
+	if err := p.validate(); err != nil {
+		return err
+	}
+	if p.DocumentPrefix == nil || *p.DocumentPrefix == embed.PrefixDocument.Builtin() {
+		return nil
+	}
+	var registered bool
+	if err := q.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM context_embed_models WHERE model_key = $1)`, p.ModelKey).Scan(&registered); err != nil {
+		return fmt.Errorf("embedmigration: register: read the register: %w", err)
+	}
+	if registered {
+		return nil
+	}
+	stored, err := vectorsStoredUnder(ctx, q, p.ModelKey)
+	if err != nil {
+		return err
+	}
+	if stored {
+		return ErrModelHasStoredVectors
+	}
+	return nil
+}
+
+// vectorsStoredUnder reports whether a block carries a vector labeled model
+// in the serving column, in embedding_next, or in embedding_old while that
+// column exists (between a confirm and its cleanup).
+func vectorsStoredUnder(ctx context.Context, q Querier, model string) (bool, error) {
+	var hasOld bool
+	if err := q.QueryRow(ctx,
+		`SELECT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = 'context_blocks'::regclass
+		   AND attname = 'embed_model_old' AND attnum > 0 AND NOT attisdropped)`).Scan(&hasOld); err != nil {
+		return false, fmt.Errorf("embedmigration: register: column probe: %w", err)
+	}
+	where := `(embedding IS NOT NULL AND embed_model = $1) OR (embedding_next IS NOT NULL AND embed_model_next = $1)`
+	if hasOld {
+		where += ` OR (embedding_old IS NOT NULL AND embed_model_old = $1)`
+	}
+	var stored bool
+	if err := q.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM context_blocks WHERE `+where+`)`, model).Scan(&stored); err != nil {
+		return false, fmt.Errorf("embedmigration: register: stored vectors: %w", err)
+	}
+	return stored, nil
 }
 
 // ListModels reads the whole register, ordered by model_key. The register
