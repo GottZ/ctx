@@ -681,3 +681,41 @@ func TestGetModelReadsOneSnapshot(t *testing.T) {
 		t.Fatalf("GET /v1/models/chat across a re-creation = %d %s, want the granted alias with its own models only", a.status, a.body)
 	}
 }
+
+// TestPinFactsOnlyForTheCarriersOneModel (Copilot on PR #634, finding 4):
+// during the switch the embed role carries two models — harrier preferred,
+// the 8B as fallback — and the carrier's native_dims (8, harrier's) holds
+// for neither pin: a pinned 8B request is served with the 8B's own 16
+// dimensions, and a pinned harrier request takes no dimensions parameter,
+// since the alias's facts are not a fact of one model while its role serves
+// two. Red: inheriting the facts whenever the carrier's role serves the
+// pinned model (byRole) — the pinned 8B fails on the length check.
+func TestPinFactsOnlyForTheCarriersOneModel(t *testing.T) {
+	e8b, eh := newEmbedEngine(t, 16), newEmbedEngine(t, 8)
+	rows := []backends.Backend{embedRow(e8b, "spark-8b", pin8B, 100), embedRow(eh, "spark-harrier", pinHarrier, 200)}
+	rig := newEmbedRig(t, rows, 4, 1)
+	aliases := embedAliases()
+	for i := range aliases {
+		if aliases[i].id == idChatEmbed {
+			aliases[i].policy = `{"embedding.native_dims":8,"embedding.matryoshka_min":4}`
+		}
+	}
+	rig.reg.reload(t, aliases)
+	rep := decodeEmbed(t, rig.postEmbed(t, embedBody(pin8B, []string{"x"})))
+	var v []float64
+	if err := json.Unmarshal(rep.Data[0].Embedding, &v); err != nil || len(v) != 16 {
+		t.Fatalf("pinned 8B behind a two-model role: %d dimensions (%v), want its own 16", len(v), err)
+	}
+	a := rig.postEmbed(t, embedBody(pinHarrier, []string{"x"}, `"dimensions":4`))
+	if code, param, _ := a.envelope(t); a.status != http.StatusBadRequest || code != "unsupported_value" || param != "dimensions" {
+		t.Errorf("pinned harrier behind a two-model role with dimensions: %d %s, want 400 at dimensions (no fact holds)", a.status, a.body)
+	}
+	f := &fakeDeps{ca: urgentApp(), reg: rig.reg.reg}
+	d := f.deps()
+	d.Pool = rig.pool
+	for _, id := range []string{pin8B, pinHarrier} {
+		if el := listElements(t, modelsRouter(d))[id]; el == "" || strings.Contains(el, "dimensions") {
+			t.Errorf("list element %s = %s, want it listed without the carrier's dimensions", id, el)
+		}
+	}
+}

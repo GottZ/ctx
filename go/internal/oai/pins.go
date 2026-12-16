@@ -39,9 +39,10 @@ import (
 //     the one 404.
 //  4. The carrier's caps and rules hold for the pin; its model facts —
 //     embedding.native_dims, embedding.matryoshka_min, context_length —
-//     only when the carrier serves the pinned model through its role now
-//     (they describe the alias's model): a pin of another model, the old
-//     model behind a pin-only entry above all, takes them as unknown
+//     only when the carrier's role serves exactly the pinned model and no
+//     other in its lasting reach (they describe the alias's one model): a
+//     pin of another model — the old model behind a pin-only entry, a
+//     fallback model of a two-model role — takes them as unknown
 //     (withModelFacts).
 
 // Resolution is what a model name resolves to for a consumer: an alias, or
@@ -75,8 +76,8 @@ func (d Deps) ResolveModel(ctx context.Context, ca *auth.ConsumerAuth, name stri
 // and its pool rows), for a caller that reads more of them.
 func (d Deps) resolveModelIn(ctx context.Context, ca *auth.ConsumerAuth, name string, v pinView) (Resolution, bool, error) {
 	if !modelalias.Present(v.snap, name, aliasScope(ca)) {
-		if carrier, byRole, ok := v.carrier(name); ok {
-			carrier = withModelFacts(carrier, byRole)
+		if carrier, only, ok := v.carrier(name); ok {
+			carrier = withModelFacts(carrier, only)
 			if ca.AllModels {
 				return Resolution{Alias: carrier, Pin: name}, true, nil
 			}
@@ -97,8 +98,8 @@ func (d Deps) resolveModelIn(ctx context.Context, ca *auth.ConsumerAuth, name st
 func (d Deps) lookupModel(ca *auth.ConsumerAuth, name string) (Resolution, bool) {
 	snap := d.Aliases.Snapshot()
 	if !modelalias.Present(snap, name, aliasScope(ca)) {
-		if carrier, byRole, ok := d.pinView(ca, snap).carrier(name); ok {
-			return Resolution{Alias: withModelFacts(carrier, byRole), Pin: name}, true
+		if carrier, only, ok := d.pinView(ca, snap).carrier(name); ok {
+			return Resolution{Alias: withModelFacts(carrier, only), Pin: name}, true
 		}
 	}
 	a, ok := modelalias.Lookup(snap, name, aliasScope(ca))
@@ -157,15 +158,18 @@ func carrierOrder(offers []modelalias.Alias) []modelalias.Alias {
 	return offers
 }
 
-// withModelFacts is the carrier as a pin sees it: unchanged when the carrier
-// serves the pinned model through its role (byRole), else without the
-// policy's model facts — embedding.native_dims, embedding.matryoshka_min,
-// context_length describe the alias's model, not the pinned one: the pin
-// learns its dimension from the answer, takes no dimensions parameter and
-// names no context length. Caps and every other rule stay. Policy is a
-// value; the registry's alias is not written.
-func withModelFacts(a modelalias.Alias, byRole bool) modelalias.Alias {
-	if !byRole {
+// withModelFacts is the carrier as a pin sees it: unchanged when the
+// carrier's role serves exactly the pinned model and no other in the
+// carrier's lasting reach (only — then the alias's facts are that model's),
+// else without the policy's model facts — embedding.native_dims,
+// embedding.matryoshka_min, context_length describe the alias's model, and a
+// role that serves two (harrier preferred, the 8B as fallback during a
+// switch) has no one model they describe: the pin learns its dimension from
+// the answer, takes no dimensions parameter and names no context length.
+// Caps and every other rule stay. Policy is a value; the registry's alias is
+// not written.
+func withModelFacts(a modelalias.Alias, only bool) modelalias.Alias {
+	if !only {
 		a.Policy.EmbeddingNativeDims = modelalias.Opt[int]{}
 		a.Policy.EmbeddingMatryoshkaMin = modelalias.Opt[int]{}
 		a.Policy.ContextLength = modelalias.Opt[int]{}
@@ -216,10 +220,10 @@ func (v pinView) reaches(a *modelalias.Alias, b *backends.Backend) bool {
 
 // carrier is the alias a request pinned to model is carried by: the first
 // offered alias in carrier order with a row in its lasting reach that sends
-// model for its role; byRole reports that one of those rows serves the
-// carrier's role with model (not only a pin-only entry). false when model is
-// no name a request can pin or no such alias exists.
-func (v pinView) carrier(model string) (carrier modelalias.Alias, byRole, ok bool) {
+// model for its role; only reports that the carrier's role serves model and
+// no other model on the rows of its lasting reach (roleModels). false when
+// model is no name a request can pin or no such alias exists.
+func (v pinView) carrier(model string) (carrier modelalias.Alias, only, ok bool) {
 	if !backends.ValidPinName(model) {
 		return modelalias.Alias{}, false, false
 	}
@@ -248,19 +252,37 @@ func (v pinView) carrier(model string) (carrier modelalias.Alias, byRole, ok boo
 		for _, h := range hits {
 			if h.role == a.Role && v.reaches(a, h.row) {
 				ok = true
-				byRole = byRole || h.row.RoleModel(a.Role) == model
+				break
 			}
 		}
 		if ok {
-			return *a, byRole, true
+			served := v.roleModels(a)
+			return *a, len(served) == 1 && served[0] == model, true
 		}
 	}
 	return modelalias.Alias{}, false, false
 }
 
+// roleModels are the models alias a's role is served with on the rows of
+// its lasting reach — ModelFor as sent, a ctx peer's or a provider-picked
+// name included (a model the alias's facts may not describe) —, each once.
+func (v pinView) roleModels(a *modelalias.Alias) []string {
+	var out []string
+	for i := range v.rows {
+		b := &v.rows[i]
+		if b.HasRole(a.Role) && v.reaches(a, b) {
+			if m := b.ModelFor(a.Role).Model; !slices.Contains(out, m) {
+				out = append(out, m)
+			}
+		}
+	}
+	return out
+}
+
 // catalog is the pin side of one model list: every pinnable name in the
 // scope with its carrier (the first offer in carrier order that reaches it,
-// with its model facts as withModelFacts leaves them), and per offered
+// with its model facts as withModelFacts leaves them — the same rule as
+// carrier), and per offered
 // alias the real models it serves now — its role's models on the rows of its
 // lasting reach, in chain order without cooldown (priority descending, then
 // row name), each once. A ctx row adds neither: its model is a name of the
@@ -303,7 +325,8 @@ func (v pinView) catalog() (pins map[string]modelalias.Alias, serves map[string]
 		}
 	}
 	for m, a := range pins {
-		pins[m] = withModelFacts(a, slices.Contains(serves[a.Name], m))
+		served := v.roleModels(&a)
+		pins[m] = withModelFacts(a, len(served) == 1 && served[0] == m)
 	}
 	return pins, serves
 }
