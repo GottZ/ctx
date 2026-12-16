@@ -767,6 +767,7 @@ func guardStatsCmd(getClient func() (*Client, error)) *cobra.Command {
 			fmt.Printf("  Near duplicate:   %v\n", fmtVal("near_duplicate"))
 			fmt.Printf("  Unchecked:        %v\n", fmtVal("unchecked"))
 			fmt.Printf("  Archived (dup):   %v\n", fmtVal("archived_dups"))
+			fmt.Printf("    by the verdict: %v\n", fmtVal("verdict_archived"))
 			fmt.Printf("  Write log:        %v\n", fmtVal("write_log_entries"))
 			fmt.Printf("  Pending:          %v\n", fmtVal("pending_count"))
 			if dv, ok := d["deferred_verdicts"].(map[string]any); ok {

@@ -149,7 +149,7 @@ func TestGuardVerdict_ArchivesOnlyWhenBothOrdersSay(t *testing.T) {
 			t.Errorf("second call is not C first")
 		}
 		n := gvRead(t, pool, gvNew)
-		if !n.archived || n.status != "archived_dup" || n.verdict != guard.VerdictSame || n.action != guard.VerdictActionArchive {
+		if !n.archived || n.status != "archived_verdict" || n.verdict != guard.VerdictSame || n.action != guard.VerdictActionArchive {
 			t.Errorf("N after two 'same' answers: %+v (stats %+v)", n, st)
 		}
 		if o := gvRead(t, pool, gvOld); o.archived {
@@ -251,32 +251,6 @@ func TestGuardVerdict_PersonWins(t *testing.T) {
 	}
 	if n := gvRead(t, pool, gvNew); n.archived {
 		t.Fatalf("archived against a person's verdict: %+v", n)
-	}
-}
-
-// TestGuardVerdict_ShortcutArchivesWithoutTheModel: N wholly contained in C
-// (every five-word run, at least twenty words) is archived without a call.
-func TestGuardVerdict_ShortcutArchivesWithoutTheModel(t *testing.T) {
-	pool := testdb.SetupTestDB(t)
-	ctx := context.Background()
-	t0 := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
-	body := "Der Guard prüft jeden neuen Block gegen seine nächsten Nachbarn und archiviert nur, was nachweislich nichts hinzufügt; alles andere bleibt sichtbar."
-	gvInsert(t, pool, gvOld, "private", "Guard lang", "Guard kurz. Vorwort. "+body+" Und ein Nachwort mit mehr Inhalt.", gvVec(0), t0)
-	gvInsert(t, pool, gvNew, "private", "Guard kurz", body, gvVec(0), t0.Add(time.Hour))
-	if _, err := guard.RunGuardBatch(ctx, pool, blocktype.NewRegistry().Snapshot(), 10,
-		guard.Search{EfSearch: 800, ExactMaxCandidates: 400, LLMVerdict: true}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := pool.Exec(ctx, `UPDATE context_blocks SET metadata = metadata || '{"guard_resolution":"keep"}' WHERE id = $1::uuid`, gvOld); err != nil {
-		t.Fatal(err)
-	}
-	calls, _ := gvSeam(t, gvLetter("F"))
-	gvRun(t, pool)
-	if len(*calls) != 0 {
-		t.Fatalf("calls = %d, want 0 (shortcut)", len(*calls))
-	}
-	if n := gvRead(t, pool, gvNew); !n.archived || n.verdict != guard.VerdictContained {
-		t.Fatalf("N: %+v, want archived as contained", n)
 	}
 }
 
@@ -692,7 +666,7 @@ func TestGuardVerdict_FailuresPauseLongerAndNeverStarveNewBlocks(t *testing.T) {
 }
 
 // TestGuardVerdict_ArchivesAreListedCountedAndTakenBackInBatches: the
-// guard list shows what the verdict archived (status archived_dup), the
+// guard list shows what the verdict archived (status archived_verdict), the
 // stats count it, and a batch keep brings it back (review M2); a cosine
 // archive stays out of the list.
 func TestGuardVerdict_ArchivesAreListedCountedAndTakenBackInBatches(t *testing.T) {
@@ -706,9 +680,9 @@ func TestGuardVerdict_ArchivesAreListedCountedAndTakenBackInBatches(t *testing.T
 		t.Fatal(err)
 	}
 	scopes := []string{"private"}
-	list, err := store.GuardList(ctx, pool, scopes, "", "archived_dup", nil, 50)
+	list, err := store.GuardList(ctx, pool, scopes, "", "archived_verdict", nil, 50)
 	if err != nil || len(list) != 1 || list[0].ID != gvNew {
-		t.Fatalf("guard list archived_dup = %+v (%v), want exactly N", list, err)
+		t.Fatalf("guard list archived_verdict = %+v (%v), want exactly N", list, err)
 	}
 	st, err := store.GetGuardStats(ctx, pool, scopes)
 	if err != nil || st.VerdictArchived != 1 {
