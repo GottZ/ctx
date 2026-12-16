@@ -77,3 +77,30 @@ func TestEmbedMigrationStatusRendersEveryRowsProbe(t *testing.T) {
 		t.Errorf("status output carries a control sequence: %q", out)
 	}
 }
+
+// TestEmbedMigrationRefusalsReachTheTerminalSanitized: a create or confirm
+// the endpoint probe refuses comes back as the envelope's error, which
+// carries what the endpoint answered; cobra writes it to the terminal
+// (review of harrier wave 1c, finding 7). The confirm's answer names models
+// and backends. Neither carries a control sequence any more.
+func TestEmbedMigrationRefusalsReachTheTerminalSanitized(t *testing.T) {
+	newRecordedServer(t, func(body map[string]any) string {
+		if body["action"] == "embed-migration-create" {
+			return `{"success":false,"error":"embedmigration: the endpoint probe could not be made: x does not answer \"b\": 503 \u001b[2Jbody after"}`
+		}
+		return `{"success":true,"id":"m","from_model":"a\u001b[31m","to_model":"b","flipped_backends":["x\u009b2J"],"gateway_aliases":[]}`
+	})
+	_, stderr, err := runCLI(t, nil, "admin", "embed-migration", "create", "--from", "a", "--to", "b", "--backend", "x")
+	if err == nil || strings.ContainsAny(err.Error(), "\x1b\u009b") || !strings.Contains(err.Error(), "body after") {
+		t.Errorf("create refusal = %q, want the reason without a control sequence", err)
+	}
+	if strings.ContainsAny(stderr, "\x1b\u009b") {
+		t.Errorf("stderr carries a control sequence: %q", stderr)
+	}
+	out := captureStdout(t, func() {
+		_ = renderConfirmTable([]byte(`{"success":true,"id":"m","from_model":"a\u001b[31m","to_model":"b","flipped_backends":["x\u009b2J"],"gateway_aliases":[]}`))
+	})
+	if strings.ContainsAny(out, "\x1b\u009b") || !strings.Contains(out, "cutover done") {
+		t.Errorf("confirm output = %q, want it without a control sequence", out)
+	}
+}

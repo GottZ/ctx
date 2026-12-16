@@ -659,37 +659,41 @@ func printGatewayAliases(out io.Writer, aliases []gatewayAliasView) {
 }
 
 func renderConfirm(resp []byte) error {
-	return renderOrJSON(resp, func(resp []byte) error {
-		var r struct {
-			ID                   string             `json:"id"`
-			FromModel            string             `json:"from_model"`
-			ToModel              string             `json:"to_model"`
-			VisibilityLoss       int64              `json:"visibility_loss"`
-			PostWatermarkPending int64              `json:"post_watermark_pending"`
-			SweepCleared         int64              `json:"sweep_cleared"`
-			MemosCopied          int64              `json:"memos_copied"`
-			FlippedBackends      []string           `json:"flipped_backends"`
-			GatewayAliases       []gatewayAliasView `json:"gateway_aliases"`
-			TenantEmbedRows      []string           `json:"tenant_embed_rows"`
-		}
-		if err := json.Unmarshal(resp, &r); err != nil {
-			PrintJSON(resp)
-			return nil //nolint:nilerr // raw response already printed above
-		}
-		w := tabwriter.NewWriter(os.Stdout, 2, 4, 2, ' ', 0)
-		_, _ = fmt.Fprintf(w, "cutover done:\t%s (%s → %s)\n", r.ID, r.FromModel, r.ToModel)
-		_, _ = fmt.Fprintf(w, "visibility_loss:\t%d\n", r.VisibilityLoss)
-		_, _ = fmt.Fprintf(w, "post_watermark_pending:\t%d\n", r.PostWatermarkPending)
-		_, _ = fmt.Fprintf(w, "sweep_cleared:\t%d\n", r.SweepCleared)
-		_, _ = fmt.Fprintf(w, "memos_copied:\t%d\n", r.MemosCopied)
-		_, _ = fmt.Fprintf(w, "flipped_backends:\t%v\n", r.FlippedBackends)
-		if len(r.TenantEmbedRows) > 0 {
-			_, _ = fmt.Fprintf(w, "tenant_embed_rows:\t%s\n", sanitizeTerminal(strings.Join(r.TenantEmbedRows, ", ")))
-		}
-		_ = w.Flush()
-		printGatewayAliases(os.Stdout, r.GatewayAliases)
-		return nil
-	})
+	return renderOrJSON(resp, renderConfirmTable)
+}
+
+// renderConfirmTable is the terminal view of embed-migration-confirm; model and
+// backend names pass sanitizeTerminal.
+func renderConfirmTable(resp []byte) error {
+	var r struct {
+		ID                   string             `json:"id"`
+		FromModel            string             `json:"from_model"`
+		ToModel              string             `json:"to_model"`
+		VisibilityLoss       int64              `json:"visibility_loss"`
+		PostWatermarkPending int64              `json:"post_watermark_pending"`
+		SweepCleared         int64              `json:"sweep_cleared"`
+		MemosCopied          int64              `json:"memos_copied"`
+		FlippedBackends      []string           `json:"flipped_backends"`
+		GatewayAliases       []gatewayAliasView `json:"gateway_aliases"`
+		TenantEmbedRows      []string           `json:"tenant_embed_rows"`
+	}
+	if err := json.Unmarshal(resp, &r); err != nil {
+		PrintJSON(resp)
+		return nil //nolint:nilerr // raw response already printed above
+	}
+	w := tabwriter.NewWriter(os.Stdout, 2, 4, 2, ' ', 0)
+	_, _ = fmt.Fprintf(w, "cutover done:\t%s (%s → %s)\n", sanitizeTerminal(r.ID), sanitizeTerminal(r.FromModel), sanitizeTerminal(r.ToModel))
+	_, _ = fmt.Fprintf(w, "visibility_loss:\t%d\n", r.VisibilityLoss)
+	_, _ = fmt.Fprintf(w, "post_watermark_pending:\t%d\n", r.PostWatermarkPending)
+	_, _ = fmt.Fprintf(w, "sweep_cleared:\t%d\n", r.SweepCleared)
+	_, _ = fmt.Fprintf(w, "memos_copied:\t%d\n", r.MemosCopied)
+	_, _ = fmt.Fprintf(w, "flipped_backends:\t%s\n", sanitizeTerminal("["+strings.Join(r.FlippedBackends, " ")+"]"))
+	if len(r.TenantEmbedRows) > 0 {
+		_, _ = fmt.Fprintf(w, "tenant_embed_rows:\t%s\n", sanitizeTerminal(strings.Join(r.TenantEmbedRows, ", ")))
+	}
+	_ = w.Flush()
+	printGatewayAliases(os.Stdout, r.GatewayAliases)
+	return nil
 }
 
 // embedMigrationReasonCmd builds a reason-carrying action (abort/rollback) — the
