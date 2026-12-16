@@ -16,6 +16,7 @@ import (
 	"github.com/GottZ/ctx/internal/blocktype"
 	"github.com/GottZ/ctx/internal/guard"
 	"github.com/GottZ/ctx/internal/llm"
+	"github.com/GottZ/ctx/internal/store"
 	"github.com/GottZ/ctx/internal/testdb"
 )
 
@@ -343,3 +344,60 @@ func TestGuardVerdict_PromptGuardsTheContent(t *testing.T) {
 	}
 }
 
+// TestGuardVerdict_PersonUndoesAnArchive: guard-resolve keep brings back a
+// block the verdict archived — live, active, with the person's trace — and
+// the verdict pass never takes it again; a live twin of its title refuses the
+// keep with ErrGuardKeepTwin and changes nothing; a cosine archive (no
+// verdict) is not brought back by keep.
+func TestGuardVerdict_PersonUndoesAnArchive(t *testing.T) {
+	pool := testdb.SetupTestDB(t)
+	ctx := context.Background()
+	gvSeed(t, pool)
+	gvSeam(t, gvLetter("A"), gvLetter("A"))
+	gvRun(t, pool)
+	if n := gvRead(t, pool, gvNew); !n.archived {
+		t.Fatalf("setup: N not archived: %+v", n)
+	}
+	scopes := []string{"private"}
+
+	// A live twin of N's category and title refuses the keep.
+	gvInsert(t, pool, gvOther, "private", "Messung Guard neu", "Zwilling", gvVec(1), time.Now())
+	if _, err := store.GuardResolve(ctx, pool, gvNew, "keep", scopes); !errors.Is(err, store.ErrGuardKeepTwin) {
+		t.Fatalf("keep beside a live twin: err %v, want ErrGuardKeepTwin", err)
+	}
+	if n := gvRead(t, pool, gvNew); !n.archived {
+		t.Fatalf("a refused keep changed the block: %+v", n)
+	}
+	if _, err := pool.Exec(ctx, `DELETE FROM context_blocks WHERE id = $1::uuid`, gvOther); err != nil {
+		t.Fatal(err)
+	}
+
+	b, err := store.GuardResolve(ctx, pool, gvNew, "keep", scopes)
+	if err != nil || b == nil {
+		t.Fatalf("keep: %v %v", b, err)
+	}
+	n := gvRead(t, pool, gvNew)
+	if n.archived || n.status != "active" {
+		t.Fatalf("N after keep: %+v, want live and active", n)
+	}
+	var resolution string
+	if err := pool.QueryRow(ctx, `SELECT metadata->>'guard_resolution' FROM context_blocks WHERE id = $1::uuid`, gvNew).Scan(&resolution); err != nil || resolution != "keep" {
+		t.Fatalf("guard_resolution = %q (%v)", resolution, err)
+	}
+	// Flagged again (a content write re-checks it): the person's keep wins.
+	if _, err := pool.Exec(ctx, `UPDATE context_blocks SET guard_status = 'needs_review' WHERE id = $1::uuid`, gvNew); err != nil {
+		t.Fatal(err)
+	}
+	calls, _ := gvSeam(t, gvLetter("A"))
+	if st := gvRun(t, pool); st.Picked != 0 || len(*calls) != 0 {
+		t.Fatalf("the verdict took a block a person kept: %+v", st)
+	}
+
+	// A cosine archive carries no verdict: keep does not bring it back.
+	if _, err := pool.Exec(ctx, `UPDATE context_blocks SET is_archived = true, guard_status = 'archived_dup', metadata = '{}' WHERE id = $1::uuid`, gvOld); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := store.GuardResolve(ctx, pool, gvOld, "keep", scopes); err == nil && b != nil {
+		t.Fatalf("keep brought back a cosine archive: %+v", b)
+	}
+}
