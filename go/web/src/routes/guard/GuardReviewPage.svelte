@@ -166,6 +166,7 @@
         <option value="needs_review">needs_review</option>
         <option value="near_duplicate">near_duplicate</option>
         <option value="possible_duplicate">possible_duplicate</option>
+        <option value="archived_verdict">archived_verdict</option>
       </select>
     </label>
     <label>

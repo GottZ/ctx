@@ -809,7 +809,7 @@ Read-only.
 
 | Parameter | Type | | Description |
 |---|---|---|---|
-| `status` | string | | `needs_review`, `near_duplicate` or `possible_duplicate`; `verdict_exhausted` = blocks waiting for the LLM verdict whose attempts are used up; empty = all flagged |
+| `status` | string | | `needs_review`, `near_duplicate` or `possible_duplicate`; `archived_verdict` = blocks the guard's LLM verdict archived (`keep` brings them back); `verdict_exhausted` = blocks waiting for the LLM verdict whose attempts are used up; empty = all flagged |
 | `category` | string | | filter by category |
 | `types` | string[] | | only these block types |
 | `limit` | integer | | maximum results (default 50, server cap 200) |
