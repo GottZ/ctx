@@ -217,3 +217,41 @@ func TestEmbedMigrationEndpointProbeTargetGone(t *testing.T) {
 		}
 	})
 }
+
+// PR #638 review: the old name of the probe is the model the target serves
+// under the embed role it carries. A target with only dream-embed used to be
+// probed under ModelFor(embed), which falls back to 'default' — the new model
+// here — and a routing endpoint was refused as one model under both names.
+func TestEmbedMigrationEndpointProbeDreamEmbedTarget(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test")
+	}
+	ctx := context.Background()
+	pool := testdb.SetupTestDB(t)
+	h := emcHandler(pool)
+	emcSeedModels(t, pool)
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin: %v", err)
+	}
+	b := &backends.Backend{
+		Name: emcBackendName, Host: emcEmbedEndpoint(t, true).URL, Protocol: backends.ProtocolOllama,
+		ProviderClass: backends.ProviderGeneric, Trust: backends.TrustFull,
+		Locality: backends.LocalityLocal, Roles: []string{backends.RoleDreamEmbed},
+		ModelMap: map[string]backends.ModelSpec{
+			"dream-embed": {Model: emcFromModel}, "default": {Model: emcToModel}, "embed_next": {Model: emcToModel},
+		},
+		Enabled: true, Scope: backends.GlobalScope,
+	}
+	if _, err := store.CreateBackend(ctx, tx, b, nil); err != nil {
+		t.Fatalf("create backend: %v", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatalf("commit: %v", err)
+	}
+	m := mustSuccess(t, manageAdmin(t, h, map[string]any{"action": "embed-migration-create",
+		"data": map[string]any{"from_model": emcFromModel, "to_model": emcToModel, "to_backend": emcBackendName}}))
+	if p, _ := m["endpoint_probe"].(map[string]any); p["reference_model"] != emcFromModel || p["distinct"] != true {
+		t.Errorf("endpoint_probe = %v, want the dream-embed model %q as the old name and two models", p, emcFromModel)
+	}
+}

@@ -22,9 +22,10 @@ const endpointProbeTimeout = 60 * time.Second
 
 // endpointProbe runs embedmigration.ProbeEndpoint for a migration to toModel
 // on the _global row toBackend: the new name and the old name, both on that
-// row — the old name is the model the row resolves for its embed role, the
-// one its endpoint serves for the query path (fromModel when it resolves
-// none). The head of the embed chain may be another endpoint (review finding
+// row — the old name is the model the row resolves for the first embed role
+// it carries (embed, else dream-embed: the one its endpoint serves today;
+// ModelFor(embed) on a dream-embed-only row falls back to 'default', PR #638
+// review), fromModel for a row with neither. The head of the embed chain may be another endpoint (review finding
 // M3): its refusal of the old name, or another quantization of the old model
 // there, said nothing about the target. The row comes from this instance's
 // pool snapshot, and the new name is its explicit embed_next row (review
@@ -55,9 +56,12 @@ func (h *ManageHandler) endpointProbe(ctx context.Context, toBackend, fromModel,
 			"the probe tests the new model on that row: arm it again (\"embed_next\": {\"model\": %q}), or abort the migration and create it again for the row that carries the arming",
 			toBackend, targetModel, toModel, toModel)
 	}
-	refModel := target.ModelFor(backends.RoleEmbed).Model
-	if refModel == "" {
-		refModel = fromModel
+	refModel := fromModel
+	for _, role := range equivEmbedRoles {
+		if target.HasRole(role) {
+			refModel = embedModelFor(target, role)
+			break
+		}
 	}
 	pctx, cancel := context.WithTimeout(ctx, endpointProbeTimeout)
 	defer cancel()
