@@ -248,10 +248,11 @@ func judgeWaitingBlock(ctx context.Context, pool *pgxpool.Pool, r *Router, set *
 			}
 		}
 	}
-	if err := guard.ApplyVerdict(ctx, pool, set, plan); err != nil {
+	archived, err := guard.ApplyVerdict(ctx, pool, set, plan)
+	if err != nil {
 		return err
 	}
-	if plan.Archive >= 0 {
+	if archived {
 		return errVerdictArchived
 	}
 	return nil

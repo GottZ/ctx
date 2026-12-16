@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strconv"
 	"time"
@@ -354,39 +355,63 @@ const verdictMetaSQL = `jsonb_build_object('verdict', $3::text, 'action', $4::te
 	'source', $6::text, 'at', ` + flagStampSQL + `, 'pairs', $7::int) || $8::jsonb`
 
 // ApplyVerdict writes plan in one short transaction. Lock order, every lock
-// after the first without a wait: the scope's supersedes lock SHARED (the
-// order of a dream link batch, which writes the same link rows; an archive,
-// move or declaration of the scope holds it exclusively and is waited for
-// with nothing held), the block row (SKIP LOCKED: ErrVerdictStale when held,
-// gone or changed), then by plan:
+// after the first without a wait: the scope's supersedes lock — SHARED, or
+// EXCLUSIVE when a pair of the plan links (below) — then the block row (SKIP
+// LOCKED: ErrVerdictStale when held, gone or changed), the judged candidates
+// (FOR SHARE SKIP LOCKED), then by plan:
 //   - archive: the guard batch's own claim (claimArchive — pair advisory locks,
 //     supersedes guess lock and targets, all try-locks), the archive, the
 //     reconcile of the block's supersedes targets; a flag-mode type (issue)
-//     is flagged possible_duplicate instead, never archived;
+//     is flagged possible_duplicate instead, never archived. A block with an
+//     outgoing supersedes link is never archived (review B4 of #635, round
+//     2): it is the declared or found newer statement of another block, and
+//     its archive would make that block current again. The link is read
+//     after the claim's guess lock, under which no dream batch adds one, and
+//     under the block's row lock, which a declaration from it waits for; the
+//     pair is then kept, with the verdict and not_archived "supersedes" in
+//     its record;
 //   - otherwise: a pinned topical link N→C for each pair whose action is link
 //     — same scope and both types dream-linkable, the candidate held by a
 //     key-share lock taken without waiting (a candidate held otherwise loses
 //     its link, never the verdict) — and status clean.
 //
+// The scope lock is the first lock and the only one waited for. A dream link
+// batch holds it shared while it inserts link rows and then locks their
+// targets for the reconcile; a verdict that held a candidate FOR SHARE and
+// then inserted the same link row closed a cycle with it (40P01, review B8 of
+// #635, round 2). A plan that links therefore takes the scope lock
+// exclusively and waits, with nothing held, for the batches of the scope in
+// flight; a plan that writes no link takes it shared, like the batches (an
+// archive, move or declaration of the scope holds it exclusively and is
+// waited for with nothing held).
+//
 // Every pair gets its context_write_log row (decision verdict_<code>), the
 // block its guard_verdict object. A claim another transaction holds returns
-// ErrVerdictStale with nothing written.
+// ErrVerdictStale with nothing written. archived reports whether N was
+// archived (or, for a flag-mode type, flagged possible_duplicate) — false
+// for a kept block, a barred archive included.
 func ApplyVerdict(ctx context.Context, pool interface {
 	pgxdb.Beginner
 	pgxdb.Rower
-}, set *blocktype.Set, plan VerdictPlan) error {
+}, set *blocktype.Set, plan VerdictPlan) (archived bool, err error) {
 	if set == nil {
-		return fmt.Errorf("guard: apply verdict: nil block-type policy set")
+		return false, fmt.Errorf("guard: apply verdict: nil block-type policy set")
 	}
 	var scope string
 	if err := pool.QueryRow(ctx, `SELECT scope FROM context_blocks WHERE id = $1::uuid`, plan.BlockID).Scan(&scope); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			return ErrVerdictStale
+			return false, ErrVerdictStale
 		}
-		return fmt.Errorf("guard: apply verdict: scope: %w", err)
+		return false, fmt.Errorf("guard: apply verdict: scope: %w", err)
 	}
-	return pgxdb.Write(ctx, pool, pgxdb.Stages{Begin: "guard: verdict begin tx", Commit: "guard: verdict commit tx"}, func(tx pgx.Tx) error {
-		if err := store.ShareSupersedesScope(ctx, tx, scope); err != nil {
+	err = pgxdb.Write(ctx, pool, pgxdb.Stages{Begin: "guard: verdict begin tx", Commit: "guard: verdict commit tx"}, func(tx pgx.Tx) error {
+		plan := plan // a retried transaction decides afresh
+		archived = false
+		scopeLock := store.ShareSupersedesScope
+		if planLinks(plan) {
+			scopeLock = store.LockSupersedesScope
+		}
+		if err := scopeLock(ctx, tx, scope); err != nil {
 			return err
 		}
 		var lockedScope, typeName string
@@ -414,11 +439,18 @@ func ApplyVerdict(ctx context.Context, pool interface {
 			}
 		}
 		if plan.Archive >= 0 {
-			if err := applyVerdictArchive(ctx, tx, set, plan, typeName); err != nil {
+			done, err := applyVerdictArchive(ctx, tx, set, plan, typeName)
+			if err != nil {
 				return err
 			}
-		} else if err := applyVerdictKeep(ctx, tx, set, plan, scope, typeName); err != nil {
-			return err
+			if archived = done; !done {
+				plan = keepInstead(plan, "supersedes")
+			}
+		}
+		if plan.Archive < 0 {
+			if err := applyVerdictKeep(ctx, tx, set, plan, scope, typeName); err != nil {
+				return err
+			}
 		}
 		for _, p := range plan.Pairs {
 			if err := writeVerdictAudit(ctx, tx, plan.BlockID, p); err != nil {
@@ -427,14 +459,51 @@ func ApplyVerdict(ctx context.Context, pool interface {
 		}
 		return nil
 	})
+	if err != nil {
+		return false, err
+	}
+	return archived, nil
 }
 
+// planLinks reports whether a pair of plan has the link action: written by
+// applyVerdictKeep, also when an archive is barred (keepInstead).
+func planLinks(plan VerdictPlan) bool {
+	for _, p := range plan.Pairs {
+		if p.Action == VerdictActionLink {
+			return true
+		}
+	}
+	return false
+}
+
+// keepInstead is plan with its archive barred: the archiving pair keeps its
+// verdict, takes no action and records why (detail not_archived), and the
+// block is kept.
+func keepInstead(plan VerdictPlan, why string) VerdictPlan {
+	pairs := slices.Clone(plan.Pairs)
+	p := pairs[plan.Archive]
+	p.Detail = maps.Clone(p.Detail)
+	if p.Detail == nil {
+		p.Detail = map[string]any{}
+	}
+	p.Action, p.Detail["not_archived"] = VerdictActionNone, why
+	pairs[plan.Archive] = p
+	plan.Pairs, plan.Archive = pairs, -1
+	return plan
+}
+
+// verdictSupersedesSourceSQL: the block is the source of a supersedes link.
+const verdictSupersedesSourceSQL = `SELECT EXISTS (SELECT 1 FROM context_dream_links
+	WHERE source_block_id = $1::uuid AND relationship = 'supersedes')`
+
 // applyVerdictArchive archives N against the archiving pair's candidate.
-func applyVerdictArchive(ctx context.Context, tx pgx.Tx, set *blocktype.Set, plan VerdictPlan, typeName string) error {
+// archived is false, with nothing written, when N is the source of a
+// supersedes link (ApplyVerdict): the caller keeps it instead.
+func applyVerdictArchive(ctx context.Context, tx pgx.Tx, set *blocktype.Set, plan VerdictPlan, typeName string) (archived bool, err error) {
 	p := plan.Pairs[plan.Archive]
 	detail, err := json.Marshal(verdictDetail(p))
 	if err != nil {
-		return fmt.Errorf("guard: verdict detail: %w", err)
+		return false, fmt.Errorf("guard: verdict detail: %w", err)
 	}
 	if set.GuardMode(typeName) == blocktype.GuardModeFlag {
 		_, err := tx.Exec(ctx, `UPDATE context_blocks SET guard_status = 'possible_duplicate',
@@ -445,17 +514,24 @@ func applyVerdictArchive(ctx context.Context, tx pgx.Tx, set *blocktype.Set, pla
 			WHERE id = $1::uuid`,
 			plan.BlockID, p.Similarity, p.Verdict, p.Action, p.CandidateID, p.Source, len(plan.Pairs), detail, p.CandidateID)
 		if err != nil {
-			return fmt.Errorf("guard: verdict flag: %w", err)
+			return false, fmt.Errorf("guard: verdict flag: %w", err)
 		}
-		return nil
+		return true, nil
 	}
 	matched := p.CandidateID
 	targets, ok, failed := claimArchive(ctx, tx, plan.BlockID, &GuardResult{BlockID: plan.BlockID, MatchedID: &matched})
 	if failed {
-		return fmt.Errorf("guard: verdict archive claim failed")
+		return false, fmt.Errorf("guard: verdict archive claim failed")
 	}
 	if !ok {
-		return ErrVerdictStale
+		return false, ErrVerdictStale
+	}
+	var source bool
+	if err := tx.QueryRow(ctx, verdictSupersedesSourceSQL, plan.BlockID).Scan(&source); err != nil {
+		return false, fmt.Errorf("guard: verdict archive: supersedes source: %w", err)
+	}
+	if source {
+		return false, nil
 	}
 	if _, err := tx.Exec(ctx, `UPDATE context_blocks SET is_archived = true, guard_status = 'archived_dup',
 			metadata = COALESCE(metadata, '{}'::jsonb) - '{guard_verdict_retry_at,guard_verdict_attempts,guard_verdict_deferred}'::text[] || jsonb_build_object(
@@ -465,12 +541,12 @@ func applyVerdictArchive(ctx context.Context, tx pgx.Tx, set *blocktype.Set, pla
 			updated_at = now()
 		WHERE id = $1::uuid`,
 		plan.BlockID, p.Similarity, p.Verdict, p.Action, p.CandidateID, p.Source, len(plan.Pairs), detail, matched); err != nil {
-		return fmt.Errorf("guard: verdict archive: %w", err)
+		return false, fmt.Errorf("guard: verdict archive: %w", err)
 	}
 	if _, err := store.ReconcileSupersedesTargets(ctx, tx, targets, ""); err != nil {
-		return fmt.Errorf("guard: verdict archive reconcile: %w", err)
+		return false, fmt.Errorf("guard: verdict archive reconcile: %w", err)
 	}
-	return nil
+	return true, nil
 }
 
 // verdictLinkSQL writes the verdict's link ($1 N, $2 C, $3 scope, $4 the
