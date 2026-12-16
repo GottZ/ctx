@@ -118,6 +118,18 @@ func expectIndexPlanOff(mock pgxmock.PgxPoolIface) {
 		WillReturnResult(pgxmock.NewResult("SET", 0))
 }
 
+// expectExactPlanOn / expectExactPlanOff match the switch around the exact
+// check (migration 201).
+func expectExactPlanOn(mock pgxmock.PgxPoolIface) {
+	mock.ExpectExec(`^` + regexp.QuoteMeta(guardExactPlanOn) + `$`).
+		WillReturnResult(pgxmock.NewResult("SET", 0))
+}
+
+func expectExactPlanOff(mock pgxmock.PgxPoolIface) {
+	mock.ExpectExec(`^` + regexp.QuoteMeta(guardExactPlanOff) + `$`).
+		WillReturnResult(pgxmock.NewResult("SET", 0))
+}
+
 // expectGuardCheckFail makes ctx_guard_check return an error for the given id.
 func expectGuardCheckFail(mock pgxmock.PgxPoolIface, id string, sqlErr error) {
 	expectIndexPlanOn(mock)

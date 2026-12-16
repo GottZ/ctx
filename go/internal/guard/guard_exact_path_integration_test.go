@@ -15,6 +15,8 @@
 //   - the exact statement answers like ctx_guard_check computed exactly (the
 //     index dropped inside the transaction), column by column, over tenants,
 //     an unowned scope, archived, stale, unembedded and zero-norm blocks,
+//     blocks superseded by a pointer or by a link alone and their
+//     superseders (migration 201),
 //     long titles, both candidate policies, several thresholds and candidate
 //     lists — a zero-norm vector on either side included, which both answer
 //     clean since migration 188 (issue #396);
@@ -43,6 +45,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/GottZ/ctx/internal/blocktype"
+	"github.com/GottZ/ctx/internal/dream"
 	"github.com/GottZ/ctx/internal/guard"
 	"github.com/GottZ/ctx/internal/store"
 	"github.com/GottZ/ctx/internal/testdb"
@@ -515,6 +518,54 @@ func TestGuardExactSourceMatchesFunction(t *testing.T) {
 	}
 	if stale == 0 {
 		t.Fatalf("fixture has no stale vector; the stale predicate goes unexercised")
+	}
+	// Superseded blocks (migration 201), near the corpus's centres in two
+	// scopes: by a declaration (the pointer), by a guess below the weighted
+	// snapshot confidence (the link only), by a weak guess an operator
+	// confirmed, and a weak guess that supersedes nothing — each superseder
+	// checked as well, its own predecessor staying its candidate.
+	for j, sc := range []string{"ep-b1", "private"} {
+		for _, kind := range []string{"declared", "link", "confirmed", "weak"} {
+			tgt := epWrite(t, pool, sc, "knowledge", "sup-"+sc+"-"+kind, epNear(rng, centres[j], 0.99))
+			var src string
+			if kind == "declared" {
+				b, err := store.UpsertBlockSupersedes(ctx, pool, "ep381", "sup-src-"+sc+"-"+kind, "body", nil, nil, sc, true,
+					store.SensitivityWrite{}, "knowledge", store.SupersedesDeclaration{TargetID: tgt, APIKeyID: "ep381", Types: set})
+				if err != nil {
+					t.Fatalf("declare %s: %v", kind, err)
+				}
+				src = b.ID
+				if err := store.StoreEmbedding(ctx, pool, src, "ep381-model", epNear(rng, centres[j], 0.98)); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				src = epWrite(t, pool, sc, "knowledge", "sup-src-"+sc+"-"+kind, epNear(rng, centres[j], 0.98))
+				raw, q := 0.5, 1.0
+				if kind == "link" {
+					raw, q = 0.9, 0.75
+				}
+				if _, err := dream.WriteLinks(ctx, pool, set, src, sc, q,
+					[]dream.Link{{TargetID: tgt, Relationship: "supersedes", Confidence: raw}}); err != nil {
+					t.Fatalf("guess %s: %v", kind, err)
+				}
+				if kind == "confirmed" {
+					if _, err := store.DreamLinkResolve(ctx, pool, src, tgt, "supersedes", "confirm", "", []string{sc}); err != nil {
+						t.Fatalf("confirm: %v", err)
+					}
+				}
+			}
+			ids = append(ids, tgt, src)
+		}
+	}
+	var pointers, linkOnly int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FILTER (WHERE superseded_by IS NOT NULL)::int,
+		       count(*) FILTER (WHERE superseded_by IS NULL AND EXISTS (SELECT 1 FROM context_dream_links dl
+		                 WHERE dl.target_block_id = cb.id AND dl.relationship = 'supersedes' AND (dl.raw_confidence >= 0.7 OR dl.pinned)))::int
+		  FROM context_blocks cb`).Scan(&pointers, &linkOnly); err != nil {
+		t.Fatal(err)
+	}
+	if pointers == 0 || linkOnly == 0 {
+		t.Fatalf("fixture: %d superseded blocks with a pointer, %d by a link only; the superseded predicate goes unexercised", pointers, linkOnly)
 	}
 	ids = append(ids, "019f3810-0000-7000-9000-000000000000") // no such block
 

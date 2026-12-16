@@ -2568,6 +2568,36 @@ SELECT count(*) FROM context_blocks
 
 **Rolling deploy and way back.** A binary before 200 reads neither column and embeds every model with the built-in pair. Register a model with prefixes of its own only once every ctxd on the database runs this release (or a later one): until then an older instance would embed that model's documents and queries under the built-in pair, and store them under the model's name. The data needs nothing on the way back; the columns stay `NULL` for the rows that do not use them. The schema contract of an older binary does (executed with the code of the release before on a database with 200, and the catalog way back below to zero drifts): its check finds `_migrations:200` without an embedded file (`migration_integrity`, breaking), the trigger `trg_embed_models_notify` its manifest does not know (`unknown_active_object`, breaking) and the two columns (`unknown_object`, param) — in contract mode `warn`, the default, it starts with `/health` reporting `schema_contract: attention`; in mode `enforce` it refuses to start until `CTX_CONTRACT_MODE=warn` or `off` is set. To restore the catalog of migration 199 (out of band; first stop every instance of a release that embeds 200, whose runner would apply the file again; the registered prefixes go with the columns, so only while no model with prefixes of its own is served or migrated to): `DROP TRIGGER trg_embed_models_notify ON context_embed_models; ALTER TABLE context_embed_models DROP COLUMN query_prefix, DROP COLUMN document_prefix; DELETE FROM _migrations WHERE version = 200;`.
 
+### Migration 201: a superseded block is no candidate of the duplicate guard
+
+A block another block supersedes stays a live row — not archived, with its vector in the HNSW index — and its text is history. `ctx_guard_check` and the exact check of a small circle left archived blocks, chunks, stale and missing vectors out of the candidates, but not superseded ones, so a block written after a supersede that states the superseded text again was answered `near_duplicate` against it and archived: C says port 8080, D replaces C with 9090, N says 8080 again — N went, and the only live statement left was D's. At a lower similarity N was flagged `needs_review` (`possible_duplicate` for a type in `flag` mode, a wait for the LLM verdict under `guard.verdict = llm`) for nothing but C.
+
+Since 201 a block superseded by another block than the checked one is no candidate, on both routes of the batch. Superseded is the union of what the write side and the query side read:
+
+- its pointer `superseded_by` is set (the supersedes reconcile made it a snapshot: a declaration, or a dream guess at the weighted snapshot confidence 0.7); or
+- a `supersedes` link points at it at raw confidence 0.7 or more, or pinned, from a block that is not archived and lives in its scope — the link set the query reads (`dream.SupersedesMap`) and hides the block for. The weighted confidence (raw × both blocks' quality) can stay below 0.7 there and leave the pointer unset: a guess at raw 0.9 from a source of quality 0.75, a weak guess an operator confirmed.
+
+The superseded block falls out of the neighbour search as a whole: the nearest live candidate behind it is found and decides (a live duplicate behind a superseded twin archives the block against the live one). A block the checked block itself supersedes stays its candidate, so a correction meets its predecessor as before and a pinned link records the pair `clean` (issue #197, `metadata.supersedes_pair`); checked past it, a correction archived against a third block would hand its predecessor back to the query (an archived block supersedes nothing). The link test is a per-row probe of `idx_dream_links_target` behind `OFFSET 0`, and both routes run it with bitmap scans off (the index route already did; the exact route now does for its one statement), so it never reads the partial index of every supersedes link (`idx_dream_links_supersedes`) as well.
+
+What 201 does not revisit: verdicts written before it. A block archived against a block that is superseded now, and a flag that names one, stay as they are. They can be listed with
+
+```sql
+SELECT n.id, n.guard_status, c.id AS matched
+  FROM context_blocks n
+  JOIN context_blocks c ON c.id::text = n.metadata->>'guard_matched_id'
+ WHERE n.guard_status IN ('archived_dup', 'needs_review', 'possible_duplicate')
+   AND (c.superseded_by IS NOT NULL OR EXISTS (
+        SELECT 1 FROM context_dream_links dl JOIN context_blocks s ON s.id = dl.source_block_id
+         WHERE dl.target_block_id = c.id AND dl.relationship = 'supersedes'
+           AND (dl.raw_confidence >= 0.7 OR dl.pinned) AND NOT s.is_archived AND s.scope = c.scope));
+```
+
+(a flagged one is resolved with `guard-resolve`; an archived one comes back by storing its text again).
+
+**Migration.** `CREATE OR REPLACE FUNCTION` changes the function's catalog row and takes no lock on a table: next to an open guard transaction that had run the old function and held a block row it finished in 8 ms (`TestMigration201ReplacesTheFunctionInPlace`); the next transaction on that connection runs the same prepared call against the new body. Two instances booting together take turns under the runner's migration lock; a session that runs the file by hand at the same moment makes the runner fail with `55P03` or `XX000`, and the next boot applies it (as for [Migration 188](#migration-188-zero-norm-vectors-and-long-titles-in-ctx_guard_check)).
+
+**Rolling deploy and way back.** An older binary calls the function with the same five parameters and reads the same six columns: its statement works unchanged, a copy prepared before the migration included, and gets the new answers on the index route; its exact check is its own SQL and still takes superseded blocks as candidates. Its schema-contract check finds `_migrations:201` without an embedded file (breaking) and a body hash drift (param) for `ctx_guard_check`: in mode `warn` it starts with `/health` reporting `schema_contract: attention`, in mode `enforce` it refuses to start until `CTX_CONTRACT_MODE=warn` or `off` is set. Way back of the schema: first stop every instance of a release that embeds 201, then run the `CREATE OR REPLACE FUNCTION ctx_guard_check` block of `188_guard_check_nan_long_title.sql`, then `DELETE FROM _migrations WHERE version = 201;`, and only then start the rollback image.
+
 ### `graph_overview.csr_loader`: the rebuild's input substrate
 
 `CTX_GRAPH_OVERVIEW_CSR_LOADER` (default `false`, hot) switches how the rebuild gets its graph into memory. It changes no result — the partition, the modularity and the intra-cluster degrees are byte-identical either way, and that identity is a gate, not a hope.

@@ -195,13 +195,68 @@ const (
 	guardIndexPlanOff = "SET LOCAL enable_seqscan TO DEFAULT; SET LOCAL enable_bitmapscan TO DEFAULT; SET LOCAL enable_sort TO DEFAULT"
 )
 
+// guardExactPlanOn and guardExactPlanOff bracket the exact check (migration
+// 201): no bitmap scan for that one statement, so the link probe of
+// guardNotSupersededSQL reads idx_dream_links_target for its candidate row
+// and nothing else. Left to the planner, it combined that index with
+// idx_dream_links_supersedes (every supersedes link of the table, keyed by
+// source) in a BitmapAnd per candidate row — measured: 1 632 index blocks of
+// a partial index of 5 766 supersedes links for 204 of 392 candidates, a
+// read that grows with the supersedes links of the whole store. The index
+// route runs under guardIndexPlanOn, which has bitmap scans off already. The
+// exact check's own candidate read and its sort keep the planner's choice.
+const (
+	guardExactPlanOn  = "SET LOCAL enable_bitmapscan = off"
+	guardExactPlanOff = "SET LOCAL enable_bitmapscan TO DEFAULT"
+)
+
 // guardCheckSourceIndex is the check through the HNSW index: the function
 // itself, with all five parameters (design/02 §4.7 enumeration rule).
 const guardCheckSourceIndex = `ctx_guard_check($1::uuid, $2::real, $3::real, $4::text[], $5::boolean)`
 
+// guardNotSupersededSQL is the candidate predicate of migration 201, over a
+// candidate row aliased cb and the checked block's id as $1: the candidate is
+// superseded by no block other than the checked one. A block counts as
+// superseded when either holds:
+//
+//   - its pointer superseded_by is set (the supersedes reconcile made it a
+//     snapshot: a declaration, or a dream guess at the weighted snapshot
+//     confidence; the pointer stays while any live superseder of its scope
+//     is left);
+//   - a supersedes link points at it at raw confidence 0.7 or more, or
+//     pinned, from a live block of its scope — what the query side hides it
+//     for (dream.SupersedesMap's link set with filterSuperseded's live,
+//     same-scope source), also where the weighted confidence leaves the
+//     pointer unset (a guess at raw 0.9 from a source of quality 0.75, a
+//     weak guess an operator confirmed).
+//
+// A block the checked block itself supersedes stays its candidate: the check
+// then meets the pair, which a pinned link records clean (issue #197,
+// checkBlock), as before migration 201. The link test is a subquery behind
+// OFFSET 0: it stays a per-row probe for the rows that pass the cheaper
+// predicates, never a join over every supersedes link of the table; both
+// routes run with bitmap scans off (guardIndexPlanOn, guardExactPlanOn), so
+// the probe reads idx_dream_links_target for its row and nothing else.
+// ctx_guard_check (migration 201) carries
+// the same text with p_block_id for $1; TestGuardSupersededDefinitionMatchesTheQuery
+// and TestGuardExactSourceMatchesFunction hold the two and the query side
+// alike.
+const guardNotSupersededSQL = `(cb.superseded_by IS NULL OR cb.superseded_by = $1::uuid)
+	       AND NOT EXISTS (
+	             SELECT 1 FROM context_dream_links dl
+	               JOIN context_blocks src ON src.id = dl.source_block_id
+	              WHERE dl.target_block_id = cb.id
+	                AND dl.relationship = 'supersedes'
+	                AND (dl.raw_confidence >= 0.7 OR dl.pinned)
+	                AND dl.source_block_id <> $1::uuid
+	                AND NOT src.is_archived
+	                AND src.scope = cb.scope
+	             OFFSET 0)`
+
 // guardCheckSourceExact is the same check computed exactly, with the same
 // parameters and the same six output columns as the function of migration
-// 188: the same candidate predicates (the scope disjunction as the array of
+// 201: the same candidate predicates (no block another block supersedes,
+// guardNotSupersededSQL, since that migration; the scope disjunction as the array of
 // the circle's scopes: the own scope, plus the tenant's scopes unless
 // p_same_scope_only is not false), the same similarity expression and
 // thresholds compared with the same types, clean with similarity 0 and no
@@ -252,6 +307,7 @@ const guardCheckSourceExact = `(SELECT
 	       AND cb.lifecycle_state != 'chunk'
 	       AND cb.type_name = ANY($4::text[])
 	       AND cb.scope = ANY(b.circle)
+	       AND ` + guardNotSupersededSQL + `
 	     ORDER BY (cb.embedding::halfvec(1024) <=> b.embedding::halfvec(1024)) + 0
 	     LIMIT 1
 	  ) h ON b.embedding IS NOT NULL AND h.sim <> 'NaN')`

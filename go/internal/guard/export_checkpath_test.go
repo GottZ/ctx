@@ -22,3 +22,7 @@ var SearchDefaultForTest = Search{EfSearch: 800, ExactMaxCandidates: 400}
 // plan pinned around it included; the exact statement is pinned by
 // guard_exact_path_integration_test.go.
 var SearchIndexForTest = Search{EfSearch: 800, ExactMaxCandidates: 0}
+
+// GuardNotSupersededSQLForTest is the candidate predicate of migration 201
+// over a row aliased cb, the checked block's id as $1.
+const GuardNotSupersededSQLForTest = guardNotSupersededSQL

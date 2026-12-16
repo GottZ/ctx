@@ -62,6 +62,8 @@ func TestRunGuardBatch_RoutesByCandidateCircle(t *testing.T) {
 		index := step.match != exactStmt
 		if index {
 			expectIndexPlanOn(mock) // the index check runs with its plan pinned
+		} else {
+			expectExactPlanOn(mock) // the exact check without bitmap scans (migration 201)
 		}
 		mock.ExpectQuery(step.match).
 			WithArgs(step.id, pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg()).
@@ -69,6 +71,8 @@ func TestRunGuardBatch_RoutesByCandidateCircle(t *testing.T) {
 				AddRow("clean", 0.1, (*string)(nil), (*string)(nil), (*string)(nil), false, false))
 		if index {
 			expectIndexPlanOff(mock)
+		} else {
+			expectExactPlanOff(mock)
 		}
 		expectApplyDecisionClean(mock)
 		expectAuditFetch(mock, step.id)
