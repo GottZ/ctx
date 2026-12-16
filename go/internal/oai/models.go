@@ -266,7 +266,14 @@ func GetModel(d Deps) http.Handler {
 		case res.Pin != "":
 			writeJSON(w, pinModelObject(res.Pin, res.Alias))
 		default:
-			_, serves := d.pinView(ca, d.Aliases.Snapshot()).catalog()
+			// Policy and served models from one snapshot: an alias changed since
+			// the resolution is read again, so the element never joins the old
+			// policy with the new role's models.
+			snap := d.Aliases.Snapshot()
+			if a, ok := modelalias.Lookup(snap, name, aliasScope(ca)); ok && a.ID == res.Alias.ID {
+				res.Alias = a
+			}
+			_, serves := d.pinView(ca, snap).catalog()
 			writeJSON(w, aliasModelObject(res.Alias, serves[res.Alias.Name]))
 		}
 	})
