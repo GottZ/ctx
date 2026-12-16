@@ -7,14 +7,20 @@
 package handler
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"sort"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/embed"
 	"github.com/GottZ/ctx/internal/embedmigration"
+	"github.com/GottZ/ctx/internal/pgxdb"
 )
 
 // embedModelRegisterData is the req.Data of embed-migration-register. A
@@ -78,6 +84,51 @@ func embedModelUses(rows []backends.Backend) map[string][]string {
 	return uses
 }
 
+// registerWrite runs a register write (register, query-prefix) in one
+// transaction with what it is judged by: the rows that serve model under an
+// embed role, read from context_backends after LOCK TABLE context_backends IN
+// SHARE ROW EXCLUSIVE MODE — the lock of the cutover's swap, which conflicts
+// with every backend write and with itself. A row written or enabled on
+// another instance a moment ago is seen, whether this instance's pool has
+// reloaded or not, and none is written until the register write commits (PR
+// #638 review: judged by the pool snapshot, a row whose NOTIFY was not seen
+// yet let prefixes onto a model already serving under the built-in pair).
+// The lock is taken before the register row is written; the backend writes
+// and the swap read context_embed_models at most, so no lock order closes a
+// cycle. lock_timeout bounds the wait like the swap's.
+func registerWrite(ctx context.Context, db *pgxpool.Pool, model string, write func(tx pgx.Tx, servedBy []string) error) error {
+	return pgxdb.Write(ctx, db, pgxdb.Stages{Begin: "embed register: begin", Commit: "embed register: commit"}, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `SET LOCAL lock_timeout = '5s'`); err != nil {
+			return fmt.Errorf("embed register: set lock_timeout: %w", err)
+		}
+		if _, err := tx.Exec(ctx, `LOCK TABLE context_backends IN SHARE ROW EXCLUSIVE MODE`); err != nil {
+			return fmt.Errorf("embed register: lock context_backends: %w", err)
+		}
+		rows, err := tx.Query(ctx, `SELECT name, roles, model_map FROM context_backends ORDER BY scope, name`)
+		if err != nil {
+			return fmt.Errorf("embed register: read backend rows: %w", err)
+		}
+		var bs []backends.Backend
+		for rows.Next() {
+			var b backends.Backend
+			var raw []byte
+			if err := rows.Scan(&b.Name, &b.Roles, &raw); err != nil {
+				rows.Close()
+				return fmt.Errorf("embed register: read backend rows: %w", err)
+			}
+			if b.ModelMap, err = backends.ReadModelMap(b.Name, raw); err != nil {
+				continue // a row whose model_map does not read serves nothing
+			}
+			bs = append(bs, b)
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return fmt.Errorf("embed register: read backend rows: %w", err)
+		}
+		return write(tx, embedModelServedBy(bs, model))
+	})
+}
+
 // embedModelServedBy names the rows that embed with model under an embed or
 // dream-embed role today — the vectors they stored were made with the
 // prefixes the model has now (embedmigration.RegisterModel refuses to change
@@ -110,11 +161,15 @@ func (h *ManageHandler) handleEmbedMigrationRegister(w http.ResponseWriter, r *h
 			return
 		}
 	}
-	m, err := embedmigration.RegisterModel(ctx, h.pool, embedmigration.ModelParams{
-		ModelKey: d.ModelKey, Family: d.Family, NativeDims: d.NativeDims, StoredDims: d.StoredDims,
-		Matryoshka: d.Matryoshka, Quantization: d.Quantization, Notes: d.Notes,
-		QueryPrefix: d.QueryPrefix, DocumentPrefix: d.DocumentPrefix,
-	}, embedModelServedBy(h.backendPool.Snapshot(), d.ModelKey))
+	var m *embedmigration.RegisteredModel
+	err := registerWrite(ctx, h.pool, d.ModelKey, func(tx pgx.Tx, servedBy []string) (err error) {
+		m, err = embedmigration.RegisterModel(ctx, tx, embedmigration.ModelParams{
+			ModelKey: d.ModelKey, Family: d.Family, NativeDims: d.NativeDims, StoredDims: d.StoredDims,
+			Matryoshka: d.Matryoshka, Quantization: d.Quantization, Notes: d.Notes,
+			QueryPrefix: d.QueryPrefix, DocumentPrefix: d.DocumentPrefix,
+		}, servedBy)
+		return err
+	})
 	if err != nil {
 		switch {
 		case errors.Is(err, embedmigration.ErrModelAlreadyRegistered):
@@ -171,7 +226,11 @@ func (h *ManageHandler) handleEmbedMigrationQueryPrefix(w http.ResponseWriter, r
 		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": "embed-migration-query-prefix: query_prefix: " + err.Error()})
 		return
 	}
-	m, err := embedmigration.SetQueryPrefix(ctx, h.pool, d.ModelKey, prefix, embedModelServedBy(h.backendPool.Snapshot(), d.ModelKey))
+	var m *embedmigration.RegisteredModel
+	err := registerWrite(ctx, h.pool, d.ModelKey, func(tx pgx.Tx, servedBy []string) (err error) {
+		m, err = embedmigration.SetQueryPrefix(ctx, tx, d.ModelKey, prefix, servedBy)
+		return err
+	})
 	if err != nil {
 		switch {
 		case errors.Is(err, embedmigration.ErrModelNotRegistered):
