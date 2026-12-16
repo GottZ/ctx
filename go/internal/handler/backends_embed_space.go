@@ -114,7 +114,7 @@ func (h *ManageHandler) checkEmbedSpace(_ http.ResponseWriter, _ *http.Request, 
 		return "", true
 	}
 	reg := h.backendPool.EmbedProfiles()
-	prefixed := servedPrefixedModel(h.backendPool.Snapshot(), reg)
+	prefixed := servedPrefixedModel(h.backendPool.Snapshot(), reg, b.Scope)
 	if prefixed == "" {
 		return "", true
 	}
@@ -191,11 +191,14 @@ func registerPrefixDigests(ctx context.Context, tx pgx.Tx, models []string) (map
 }
 
 // servedPrefixedModel is a model an enabled row of the snapshot serves under
-// an embed role whose register row names prefixes of its own, "" when none.
-func servedPrefixedModel(rows []backends.Backend, reg backends.EmbedProfiles) string {
+// an embed role whose register row names prefixes of its own, "" when none —
+// among the rows visible to scope (the written row's: the _global rows and
+// its own tenant's, backends.VisibleTo). Another tenant's private row and
+// its model stay out of the warning (PR #638 review, CWE-200).
+func servedPrefixedModel(rows []backends.Backend, reg backends.EmbedProfiles, scope string) string {
 	for i := range rows {
 		b := &rows[i]
-		if !b.Enabled {
+		if !b.Enabled || !backends.VisibleTo(b.Scope, scope) {
 			continue
 		}
 		for _, role := range equivEmbedRoles {
