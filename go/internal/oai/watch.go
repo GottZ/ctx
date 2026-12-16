@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"github.com/GottZ/ctx/internal/auth"
-	"github.com/GottZ/ctx/internal/modelalias"
 )
 
 // The request watcher (design/02 §4.11.3 D8, B12): one goroutine per running
@@ -85,11 +84,20 @@ type watchTarget struct {
 	name    string
 	aliasID string
 	gen     uint64
+	// pin is the pinned model ("" for an alias); aliasID is then its
+	// carrier's id (Resolution).
+	pin string
 }
 
 // newWatchTarget is the target of one request.
 func newWatchTarget(ca *auth.ConsumerAuth, name, aliasID string, gen uint64) watchTarget {
 	return watchTarget{ca: ca, name: name, aliasID: aliasID, gen: gen}
+}
+
+// pinned is t for a request pinned to pin ("" leaves an alias target).
+func (t watchTarget) pinned(pin string) watchTarget {
+	t.pin = pin
+	return t
 }
 
 // watch starts the watcher of one request; stop ends it and returns once the
@@ -144,19 +152,22 @@ func (d Deps) recheck(ctx context.Context, t watchTarget, gen uint64, force bool
 		return gen, nil
 	}
 	ca := t.ca
-	if a, ok := modelalias.Lookup(d.Aliases.Snapshot(), t.name, aliasScope(ca)); !ok || a.ID != t.aliasID {
+	// A pin re-resolves by the same rule (ResolveModel): its carrier gone,
+	// its model gone from the carrier's reach, or its name now an alias's ⇒
+	// gone, like an alias that is.
+	if r, ok := d.lookupModel(ca, t.name); !ok || r.Alias.ID != t.aliasID || r.Pin != t.pin {
 		return now, errModelGone
 	}
 	rctx, cancel := context.WithTimeout(ctx, grantReadDeadline)
 	defer cancel()
-	a, ok, err := d.Resolve(rctx, ca, t.name)
+	r, ok, err := d.ResolveModel(rctx, ca, t.name)
 	switch {
 	case err != nil && force:
 		return now, err
 	case err != nil:
 		slog.Warn("gateway: watcher grant re-read failed; the next tick and the check before the write decide", "error", err)
 		return gen, nil
-	case !ok || a.ID != t.aliasID:
+	case !ok || r.Alias.ID != t.aliasID || r.Pin != t.pin:
 		return now, errModelGone
 	}
 	return now, nil

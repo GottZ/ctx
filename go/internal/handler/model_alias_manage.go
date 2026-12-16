@@ -481,6 +481,38 @@ func modelAliasRoleCheck(pool *backends.Pool, kind, role, scope string) ([]strin
 	return nil, nil
 }
 
+// modelAliasNameCollision is the alias side of pinned model names (oai
+// pins.go): a consumer may pin a real model name the pool serves, and an
+// alias present under that name would own it from then on — the pinned
+// consumer moved to whatever the alias serves, without a word. So a new
+// alias may not take a name that folds (backends.FoldModelName: letter case,
+// an Ollama ":latest") to a model name a backend row visible to its scope
+// names anywhere in its model_map (pin-only entries and an embed_next arming
+// included), enabled or not — every row of every scope for a _global alias,
+// which every tenant sees. A disabled row keeps its model's name reserved.
+// The answer names the model, never the row.
+func modelAliasNameCollision(pool *backends.Pool, name, scope string) *backends.FieldError {
+	if pool == nil {
+		return nil
+	}
+	want := backends.FoldModelName(name)
+	rows := pool.Snapshot()
+	for i := range rows {
+		b := &rows[i]
+		if scope != backends.GlobalScope && !backends.VisibleTo(b.Scope, scope) {
+			continue
+		}
+		for _, m := range b.ModelNames() {
+			if backends.FoldModelName(m) == want {
+				e := fieldErr("name", fmt.Sprintf("%q is the name of a model the backend pool serves (%q): consumers may pin that model, "+
+					"and an alias of this name would move them to whatever it serves — choose another name", name, m))
+				return &e
+			}
+		}
+	}
+	return nil
+}
+
 // Scope and sensitivity tiers.
 
 // modelAliasCreateScope resolves the scope of a new alias, or answers.
@@ -698,6 +730,10 @@ func (h *ManageHandler) handleModelAliasCreate(w http.ResponseWriter, r *http.Re
 	}
 	warnings, fe := modelAliasRoleCheck(h.backendPool, a.Kind, a.Role, a.Scope)
 	if fe != nil {
+		writeBackendValidation(w, []backends.FieldError{*fe})
+		return
+	}
+	if fe := modelAliasNameCollision(h.backendPool, a.Name, a.Scope); fe != nil {
 		writeBackendValidation(w, []backends.FieldError{*fe})
 		return
 	}

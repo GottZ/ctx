@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"sort"
 
 	"github.com/GottZ/ctx/internal/auth"
 	"github.com/GottZ/ctx/internal/keyquota"
@@ -19,7 +20,8 @@ import (
 const modelNotFoundMessage = "The model does not exist or you do not have access to it."
 
 // modelOwner is the owned_by of every listed model (design/02 §4.4.3): the
-// models are ctx's aliases, never a backend's.
+// models are ctx's aliases and the real models it serves pinned, never a
+// backend's or a provider's.
 const modelOwner = "ctx"
 
 // WriteModelNotFound is the gateway's one 404 for a model name a consumer
@@ -109,7 +111,9 @@ func released(offers []modelalias.Alias, ids []string) []modelalias.Alias {
 
 // modelObject is one element of the model list (design/02 §4.4.3): the
 // OpenAI Model fields plus the ctx extension, which both SDKs keep as an
-// extra field. Nothing of the backend — no role, host or backend model name.
+// extra field. Nothing of the backend — no role, row, host or provider; the
+// real model names are those a consumer reaches through an alias it may use
+// (pins.go).
 type modelObject struct {
 	ID      string    `json:"id"`
 	Object  string    `json:"object"`
@@ -118,13 +122,21 @@ type modelObject struct {
 	Ctx     modelInfo `json:"ctx"`
 }
 
-// modelInfo is the ctx extension: the alias kind and, from the alias policy,
-// what a client sizes its requests by — context_length and
-// max_output_tokens for chat, dimensions, matryoshka_min and max_inputs for
-// embedding. Values the policy does not set are left out (the endpoint's
-// default applies, which is no fixed number).
+// modelInfo is the ctx extension: the alias kind; whether the id is pinned
+// (a real model name: the answer comes from exactly that model or not at
+// all) or an alias (movable: what serves it can change); for a pin the alias
+// that carries it (via — its rules and policy apply), for an alias the real
+// models it serves now (models, in order of preference; rows of a ctx peer
+// name none); and, from the alias policy, what a client sizes its requests
+// by — context_length and max_output_tokens for chat, dimensions,
+// matryoshka_min and max_inputs for embedding. Values the policy does not
+// set are left out (the endpoint's default applies, which is no fixed
+// number).
 type modelInfo struct {
 	Kind            modelalias.Kind `json:"kind"`
+	Pinned          bool            `json:"pinned"`
+	Via             string          `json:"via,omitempty"`
+	Models          []string        `json:"models,omitempty"`
 	ContextLength   *int            `json:"context_length,omitempty"`
 	MaxOutputTokens *int            `json:"max_output_tokens,omitempty"`
 	Dimensions      *int            `json:"dimensions,omitempty"`
@@ -158,6 +170,22 @@ func newModelObject(a modelalias.Alias) modelObject {
 	return modelObject{ID: a.Name, Object: "model", Created: a.CreatedAt.Unix(), OwnedBy: modelOwner, Ctx: info}
 }
 
+// aliasModelObject is an alias's element with the real models it serves now.
+func aliasModelObject(a modelalias.Alias, serves []string) modelObject {
+	o := newModelObject(a)
+	o.Ctx.Models = serves
+	return o
+}
+
+// pinModelObject is a pin's element: the pinned name, the carrier's kind,
+// created_at and policy values (the ones that hold for the pin), via the
+// carrier.
+func pinModelObject(name string, carrier modelalias.Alias) modelObject {
+	o := newModelObject(carrier)
+	o.ID, o.Ctx.Pinned, o.Ctx.Via = name, true, carrier.Name
+	return o
+}
+
 // writeJSON sends v as a 200 JSON body.
 func writeJSON(w http.ResponseWriter, v any) {
 	w.Header().Set("Content-Type", "application/json")
@@ -175,16 +203,19 @@ func grantReadFailed(w http.ResponseWriter, r *http.Request, err error) {
 }
 
 // ListModels is GET /v1/models (design/02 §4.4.3): the aliases offered in
-// the consumer's scope (modelalias.Offers, sorted by name = id) that it may
-// use — all of them with all_models, else those whose id it holds a grant
-// on (one read of its grants). Nothing released ⇒ {"object":"list","data":[]}.
+// the consumer's scope (modelalias.Offers) that it may use — all of them
+// with all_models, else those whose id it holds a grant on (one read of its
+// grants) — and the real model names pinned through them (pins.go: a name
+// whose carrier it may use, none an alias of the scope owns), sorted by id.
+// Nothing released ⇒ {"object":"list","data":[]}.
 func ListModels(d Deps) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ca, ok := d.admit(w, r)
 		if !ok {
 			return
 		}
-		offers := modelalias.Offers(d.Aliases.Snapshot(), aliasScope(ca))
+		snap := d.Aliases.Snapshot()
+		offers := modelalias.Offers(snap, aliasScope(ca))
 		if !ca.AllModels {
 			ids, err := d.GrantIDs(r.Context(), ca.ConsumerID)
 			if err != nil {
@@ -193,16 +224,26 @@ func ListModels(d Deps) http.Handler {
 			}
 			offers = released(offers, ids)
 		}
-		list := modelList{Object: "list", Data: make([]modelObject, 0, len(offers))}
+		pins, serves := d.pinView(ca, snap).catalog()
+		list := modelList{Object: "list", Data: make([]modelObject, 0, len(offers)+len(pins))}
+		usable := make(map[string]bool, len(offers))
 		for _, a := range offers {
-			list.Data = append(list.Data, newModelObject(a))
+			usable[a.ID] = true
+			list.Data = append(list.Data, aliasModelObject(a, serves[a.Name]))
 		}
+		for name, carrier := range pins {
+			if usable[carrier.ID] && !modelalias.Present(snap, name, aliasScope(ca)) {
+				list.Data = append(list.Data, pinModelObject(name, carrier))
+			}
+		}
+		sort.Slice(list.Data, func(i, j int) bool { return list.Data[i].ID < list.Data[j].ID })
 		writeJSON(w, list)
 	})
 }
 
-// GetModel is GET /v1/models/* — one element or the one 404. The route is a
-// wildcard because alias names may contain "/" (design/02 §3.1).
+// GetModel is GET /v1/models/* — one element (an alias or a pin, the same
+// element the list holds) or the one 404. The route is a wildcard because
+// alias and model names may contain "/" (design/02 §3.1).
 func GetModel(d Deps) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ca, ok := d.admit(w, r)
@@ -215,15 +256,18 @@ func GetModel(d Deps) http.Handler {
 			refuseModelNotFound(w, r)
 			return
 		}
-		a, found, err := d.Resolve(r.Context(), ca, name)
+		res, found, err := d.ResolveModel(r.Context(), ca, name)
 		switch {
 		case err != nil:
 			grantReadFailed(w, r, err)
 		case !found:
 			NoteRejection(r.Context(), keyquota.RejectModel, keyquota.DetailNotFound)
 			refuseModelNotFound(w, r)
+		case res.Pin != "":
+			writeJSON(w, pinModelObject(res.Pin, res.Alias))
 		default:
-			writeJSON(w, newModelObject(a))
+			_, serves := d.pinView(ca, d.Aliases.Snapshot()).catalog()
+			writeJSON(w, aliasModelObject(res.Alias, serves[res.Alias.Name]))
 		}
 	})
 }

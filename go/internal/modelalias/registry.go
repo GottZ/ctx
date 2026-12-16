@@ -180,6 +180,19 @@ func Offers(s *Snapshot, tenantScope string) []Alias {
 	return out
 }
 
+// Present reports whether an alias of that name decides name for
+// tenantScope — by presence, as shadowing does: enabled or not, valid or
+// not. Such a name belongs to the alias, whatever else it could mean (a
+// real model name of the pool is never offered pinned under it: switching
+// the alias back on must not move a request that was pinned).
+func Present(s *Snapshot, name, tenantScope string) bool {
+	if s == nil {
+		return false
+	}
+	_, ok := s.winner(name, tenantScope)
+	return ok
+}
+
 // Lookup returns the alias name resolves to for tenantScope — exactly the
 // entry Offers lists under that name, or false.
 func Lookup(s *Snapshot, name, tenantScope string) (Alias, bool) {

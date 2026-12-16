@@ -401,17 +401,18 @@ func TestModelsDisabledAliasGrantReleasesNothing(t *testing.T) {
 
 // TestModelElementForm is design/02 §4.4.3: id = alias name, object model,
 // created = created_at in Unix seconds, owned_by ctx, the ctx extension per
-// kind with the policy's values — unset ones left out — and nothing of the
-// backend (no role, no host, no backend model name).
+// kind — pinned false: an alias is movable (wave 1b) — with the policy's
+// values — unset ones left out — and nothing of the backend (no role, no
+// host; without a pool no real model names either, see pins_test.go).
 func TestModelElementForm(t *testing.T) {
 	f := &fakeDeps{ca: appConsumer(), reg: fixtureRegistry(t, fixtureRows())}
 	f.ca.AllModels, f.ca.TenantScope = true, ""
 	h := modelsRouter(f.deps())
 	want := map[string]string{
-		"chat":   `{"id":"chat","object":"model","created":1793707200,"owned_by":"ctx","ctx":{"kind":"chat","context_length":262144,"max_output_tokens":8192}}`,
-		"embed":  `{"id":"embed","object":"model","created":1793707200,"owned_by":"ctx","ctx":{"kind":"embedding","dimensions":4096,"matryoshka_min":32,"max_inputs":32}}`,
-		"rank":   `{"id":"rank","object":"model","created":1793707200,"owned_by":"ctx","ctx":{"kind":"rerank"}}`,
-		"qwen/x": `{"id":"qwen/x","object":"model","created":1793707200,"owned_by":"ctx","ctx":{"kind":"chat","context_length":32768}}`,
+		"chat":   `{"id":"chat","object":"model","created":1793707200,"owned_by":"ctx","ctx":{"kind":"chat","pinned":false,"context_length":262144,"max_output_tokens":8192}}`,
+		"embed":  `{"id":"embed","object":"model","created":1793707200,"owned_by":"ctx","ctx":{"kind":"embedding","pinned":false,"dimensions":4096,"matryoshka_min":32,"max_inputs":32}}`,
+		"rank":   `{"id":"rank","object":"model","created":1793707200,"owned_by":"ctx","ctx":{"kind":"rerank","pinned":false}}`,
+		"qwen/x": `{"id":"qwen/x","object":"model","created":1793707200,"owned_by":"ctx","ctx":{"kind":"chat","pinned":false,"context_length":32768}}`,
 	}
 	if aliasCreated.Unix() != 1793707200 {
 		t.Fatalf("fixture created_at = %d", aliasCreated.Unix())
