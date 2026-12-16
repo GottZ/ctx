@@ -426,10 +426,11 @@ func verdictRefsShown(n, c *guard.VerdictBlock) map[string]any {
 var relDE = map[string]string{"topical": "thematisch", "recurrent": "wiederkehrend", "causal": "ursächlich",
 	"factual": "faktisch", "supersedes": "ersetzt", "references": "verweist"}
 
-// buildGuardVerdictUser renders the pair as the measurement did (render.py,
-// byte for byte on four measured pairs in both orders): each block with its
-// reference lines — every value from the store through verdictLine — and its
-// content in a nonce-bound promptguard.Wrap.
+// buildGuardVerdictUser renders the pair as the measurement did (render.py
+// with refwrap, byte for byte on measured pairs in both orders): each block
+// with its reference lines — every value from the store through verdictLine,
+// the lines together in a nonce-bound block — and its content in a second
+// nonce-bound promptguard.Wrap.
 func buildGuardVerdictUser(n, c *guard.VerdictBlock, nFirst bool, nonce string) string {
 	tn := renderVerdictBlock("NEUER BLOCK (N)", "neu", n, c.ID, nonce)
 	tc := renderVerdictBlock("KANDIDAT (C)", "kandidat", c, n.ID, nonce)
@@ -461,7 +462,7 @@ func verdictLine(s string) string {
 func renderVerdictBlock(name, kind string, b *guard.VerdictBlock, partnerID, nonce string) string {
 	gl := verdictLine
 	var z []string
-	z = append(z, "=== "+name+" ===", "Titel: "+gl(b.Title))
+	z = append(z, "Titel: "+gl(b.Title))
 	tags := "—"
 	if len(b.Tags) > 0 {
 		tags = gl(strings.Join(b.Tags, ", "))
@@ -501,6 +502,11 @@ func renderVerdictBlock(name, kind string, b *guard.VerdictBlock, partnerID, non
 		}
 		z = append(z, "Weitere ähnliche Blöcke im Bestand: "+strings.Join(nb, "; "))
 	}
+	// The reference lines are foreign text as much as the content: they ride
+	// in a nonce block of their own (kind "<side>-bezuege"), so the rule's
+	// "data only" covers them — not only the line clamp (review 2026-12-16).
+	refs := promptguard.Wrap(nonce, kind+"-bezuege", strings.Join(z, "\n"))
+	z = []string{"=== " + name + " ===", refs}
 	content := []rune(b.Content)
 	shown, head := b.Content, fmt.Sprintf("Inhalt (%d Zeichen):", len(content))
 	if len(content) > guardVerdictContentCap {
