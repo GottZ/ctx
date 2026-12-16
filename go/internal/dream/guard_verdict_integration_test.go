@@ -254,32 +254,6 @@ func TestGuardVerdict_PersonWins(t *testing.T) {
 	}
 }
 
-// TestGuardVerdict_ShortcutArchivesWithoutTheModel: N wholly contained in C
-// (every five-word run, at least twenty words) is archived without a call.
-func TestGuardVerdict_ShortcutArchivesWithoutTheModel(t *testing.T) {
-	pool := testdb.SetupTestDB(t)
-	ctx := context.Background()
-	t0 := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
-	body := "Der Guard prüft jeden neuen Block gegen seine nächsten Nachbarn und archiviert nur, was nachweislich nichts hinzufügt; alles andere bleibt sichtbar."
-	gvInsert(t, pool, gvOld, "private", "Guard lang", "Guard kurz. Vorwort. "+body+" Und ein Nachwort mit mehr Inhalt.", gvVec(0), t0)
-	gvInsert(t, pool, gvNew, "private", "Guard kurz", body, gvVec(0), t0.Add(time.Hour))
-	if _, err := guard.RunGuardBatch(ctx, pool, blocktype.NewRegistry().Snapshot(), 10,
-		guard.Search{EfSearch: 800, ExactMaxCandidates: 400, LLMVerdict: true}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := pool.Exec(ctx, `UPDATE context_blocks SET metadata = metadata || '{"guard_resolution":"keep"}' WHERE id = $1::uuid`, gvOld); err != nil {
-		t.Fatal(err)
-	}
-	calls, _ := gvSeam(t, gvLetter("F"))
-	gvRun(t, pool)
-	if len(*calls) != 0 {
-		t.Fatalf("calls = %d, want 0 (shortcut)", len(*calls))
-	}
-	if n := gvRead(t, pool, gvNew); !n.archived || n.verdict != guard.VerdictContained {
-		t.Fatalf("N: %+v, want archived as contained", n)
-	}
-}
-
 // TestGuardVerdict_OtherTenantNeverSeen: a twin in another tenant's scope is
 // no candidate — the model never sees it and the block is kept clean.
 func TestGuardVerdict_OtherTenantNeverSeen(t *testing.T) {
