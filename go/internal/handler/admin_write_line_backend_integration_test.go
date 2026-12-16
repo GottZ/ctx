@@ -26,6 +26,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/GottZ/ctx/internal/backends"
+	"github.com/GottZ/ctx/internal/dispatch"
 	"github.com/GottZ/ctx/internal/store"
 	"github.com/GottZ/ctx/internal/testdb"
 )
@@ -295,7 +296,10 @@ func TestEmbedMigrationWriteFailureLines(t *testing.T) {
 	pool := testdb.SetupTestDB(t)
 	ctx := context.Background()
 	admin, _ := kaServerAdmin(ctx, t, pool)
-	h := NewManageHandler(pool, nil, nil, backends.NewPool(nil, nil), nil, nil, nil, nil)
+	// The pool reads the test database and the admitter is wired: create
+	// runs the endpoint probe against the target row (H1b).
+	h := NewManageHandler(pool, nil, nil, backends.NewPool(pool, nil), nil, nil, nil, nil)
+	h.SetAdmitter(dispatch.New(nil, dispatch.DefaultSettings()))
 	const missing = "01900000-0000-7000-8000-000000000483"
 	run := func(t *testing.T, reqID string, payload map[string]any) (int, map[string]any, *rejectLogCapture) {
 		t.Helper()

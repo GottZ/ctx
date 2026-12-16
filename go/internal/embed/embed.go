@@ -208,7 +208,8 @@ func (in wireInput) marshal(v any) ([]byte, error) {
 // The text goes out behind the prefix b.Model embeds the side under
 // (PrefixFor: its register row in b's snapshot, the built-in pair without
 // one — for such a model the body is byte-identical to the one before the
-// register carried prefixes).
+// register carried prefixes). An answer whose length the model's register
+// row rules out is refused (ErrRegisterDimensions), never cut.
 // promptTokens is the backend-reported input token count (MW5: embeds charge
 // prompt tokens into the dispatch usage meter); 0 when the backend reports
 // none — the call site then charges nothing instead of estimating (C1).
@@ -220,6 +221,11 @@ func Embed(ctx context.Context, b backends.Backend, text string, prefix Prefix) 
 		return nil, 0, err
 	}
 
+	if prof, ok := b.EmbedProfile(b.Model); ok {
+		if err := checkRegisteredLength(b.Model, prof, len(raw[0])); err != nil {
+			return nil, 0, err
+		}
+	}
 	if len(raw[0]) < TargetDims {
 		return nil, 0, fmt.Errorf("embed: embedding too short: got %d, need >= %d", len(raw[0]), TargetDims)
 	}
@@ -231,6 +237,36 @@ func Embed(ctx context.Context, b backends.Backend, text string, prefix Prefix) 
 	}
 
 	return vec, promptTokens, nil
+}
+
+// ErrRegisterDimensions is the refusal of an answer whose length the model's
+// register row rules out: the endpoint answered with another model under the
+// name (a server that answers every model name with the one model it has
+// loaded does that), and cutting the vector to the column would store it in
+// the wrong space under the right label.
+var ErrRegisterDimensions = errors.New("embed: the answer's length does not match the model's register row")
+
+// checkRegisteredLength holds an answer of n components against model's
+// register row: exactly native_dims, or for a Matryoshka model any length
+// from stored_dims to native_dims (a server may cut a Matryoshka vector on
+// its side). A row without dimensions (native_dims 0) checks nothing; a
+// model without a row is not called here.
+func checkRegisteredLength(model string, prof backends.EmbedProfile, n int) error {
+	if prof.NativeDims <= 0 {
+		return nil
+	}
+	if prof.Matryoshka && prof.StoredDims > 0 {
+		if n >= prof.StoredDims && n <= prof.NativeDims {
+			return nil
+		}
+		return fmt.Errorf("%w: %d components for %q, its row allows %d to %d (Matryoshka) — the endpoint serves another model under this name; nothing is cut or stored",
+			ErrRegisterDimensions, n, model, prof.StoredDims, prof.NativeDims)
+	}
+	if n == prof.NativeDims {
+		return nil
+	}
+	return fmt.Errorf("%w: %d components for %q, its row says %d — the endpoint serves another model under this name; nothing is cut or stored",
+		ErrRegisterDimensions, n, model, prof.NativeDims)
 }
 
 // EmbedRaw embeds the inputs of one gateway sub-block (design/02 §4.8,

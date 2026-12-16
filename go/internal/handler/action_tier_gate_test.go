@@ -115,6 +115,7 @@ func TestActionTier_Classification(t *testing.T) {
 		// global, server-admin like the rest of the family.
 		{"embed-migration-register", "", tierServerAdmin},
 		{"embed-migration-models", "", tierServerAdmin},
+		{"embed-migration-query-prefix", "", tierServerAdmin},
 		// dream/gaming: only the mutating shape is gated; read stays open
 		{"dream-mode", "", tierOpen},
 		{"dream-mode", `{"mode":"off"}`, tierServerAdmin},
@@ -341,6 +342,7 @@ func TestActionTier_EmbedMigrationFamilyExplicitlyTiered(t *testing.T) {
 		"embed-migration-resume", "embed-migration-abort", "embed-migration-confirm",
 		"embed-migration-rollback", "embed-migration-cleanup", "embed-migration-purge",
 		"embed-migration-failures", "embed-migration-register", "embed-migration-models",
+		"embed-migration-query-prefix",
 	} {
 		tier, explicit := actionTierExplicit(manageRequest{Action: a})
 		if !explicit {
@@ -453,6 +455,7 @@ func TestActionTier_TenantAdmin_ServerAdminActions_403(t *testing.T) {
 		{"action": "embed-migration-create", "data": map[string]any{"from_model": "a", "to_model": "b", "to_backend": "x"}},
 		{"action": "embed-migration-register", "data": map[string]any{"model_key": "m", "family": "f", "native_dims": 1024, "stored_dims": 1024}},
 		{"action": "embed-migration-models"},
+		{"action": "embed-migration-query-prefix", "data": map[string]any{"model_key": "m", "query_prefix": nil}},
 		{"action": "tenant-list"},
 		{"action": "project-provision", "data": map[string]any{"identity": "manual:x"}},
 		{"action": "tenant-grant-list"},

@@ -20,6 +20,7 @@ import (
 
 	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/config"
+	"github.com/GottZ/ctx/internal/dispatch"
 	"github.com/GottZ/ctx/internal/store"
 	"github.com/GottZ/ctx/internal/testdb"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -72,7 +73,49 @@ func emcSeedModels(t *testing.T, pool *pgxpool.Pool) {
 	}
 }
 
+// emcSeedBackend writes the migration's target row. Its base_url is a fake
+// embed endpoint that routes by model name (emcEmbedEndpoint): create and
+// confirm run the endpoint probe against it (review finding H1b).
 func emcSeedBackend(t *testing.T, pool *pgxpool.Pool) {
+	t.Helper()
+	emcSeedBackendAt(t, pool, emcEmbedEndpoint(t, true).URL)
+}
+
+// emcEmbedEndpoint is a fake ollama /api/embed endpoint answering 1024
+// components. routes=true: each model name it serves (emcFromModel,
+// emcToModel) has its own vector and any other name answers 404 — a
+// model-routing endpoint. routes=false: every name, also an unknown one, gets
+// the same vector — a server with one loaded model.
+func emcEmbedEndpoint(t *testing.T, routes bool) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Model string `json:"model"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		seed := 1
+		if routes {
+			switch req.Model {
+			case emcFromModel:
+				seed = 1
+			case emcToModel:
+				seed = 2
+			default:
+				http.Error(w, `{"error":"model not found"}`, http.StatusNotFound)
+				return
+			}
+		}
+		vec := make([]float64, 1024)
+		for i := range vec {
+			vec[i] = float64((i*seed*7919)%13) - 6
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"embeddings": [][]float64{vec}})
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func emcSeedBackendAt(t *testing.T, pool *pgxpool.Pool, host string) {
 	t.Helper()
 	ctx := context.Background()
 	tx, err := pool.Begin(ctx)
@@ -81,7 +124,7 @@ func emcSeedBackend(t *testing.T, pool *pgxpool.Pool) {
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	b := &backends.Backend{
-		Name: emcBackendName, Host: "http://127.0.0.1:11434", Protocol: backends.ProtocolOllama,
+		Name: emcBackendName, Host: host, Protocol: backends.ProtocolOllama,
 		ProviderClass: backends.ProviderGeneric, Trust: backends.TrustFull,
 		Locality: backends.LocalityLocal, Roles: []string{backends.RoleEmbed},
 		ModelMap: map[string]backends.ModelSpec{
@@ -143,9 +186,14 @@ func emcNextIndexes(t *testing.T, pool *pgxpool.Pool) {
 	}
 }
 
+// emcHandler is a manage handler on the test database with a backend pool
+// over it and a dispatch admitter: the endpoint probe of create, status and
+// confirm makes admitted wire calls through the pool's rows.
 func emcHandler(pool *pgxpool.Pool) *ManageHandler {
-	return NewManageHandler(pool, config.NewStore(&config.Config{}), nil,
+	h := NewManageHandler(pool, config.NewStore(&config.Config{}), nil,
 		backends.NewPool(pool, nil), nil, nil, nil, nil)
+	h.SetAdmitter(dispatch.New(nil, dispatch.DefaultSettings()))
+	return h
 }
 
 // TestEmbedMigrationControl_SteeringPath drives create → status (arithmetic

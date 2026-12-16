@@ -28,6 +28,10 @@ type CreateParams struct {
 	// rolled_back (§4.10 — rollback data is "aktenkundig verdächtig", never
 	// silently reused).
 	ReuseExisting bool
+	// Probe, when set, runs after the backend validation and before any
+	// write: the endpoint probe of the operator surface (ProbeEndpoint,
+	// review finding H1b). An error refuses the create.
+	Probe func(ctx context.Context) error
 }
 
 // Validation errors — each names the exact §-anchored rule it enforces so a
@@ -154,6 +158,11 @@ func Create(ctx context.Context, q Querier, p CreateParams, disk DiskChecker) (i
 
 	if err := validateToBackend(ctx, q, p.ToBackend, p.ToModel); err != nil {
 		return "", err
+	}
+	if p.Probe != nil {
+		if err := p.Probe(ctx); err != nil {
+			return "", err
+		}
 	}
 
 	if err := validateNoLeftoverNextData(ctx, q, p); err != nil {

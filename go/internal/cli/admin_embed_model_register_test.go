@@ -79,3 +79,42 @@ func TestEmbedMigrationModelsShowsPrefixesQuoted(t *testing.T) {
 		}
 	}
 }
+
+// TestEmbedMigrationQueryPrefixSendsTheValue: `query-prefix <model>
+// --query-prefix P` sends P (also empty), `--builtin` sends null; giving both
+// or neither is refused before a request.
+func TestEmbedMigrationQueryPrefixSendsTheValue(t *testing.T) {
+	rs := newRecordedServer(t, func(map[string]any) string {
+		return `{"success":true,"model":{"model_key":"m","query_prefix":null}}`
+	})
+	for _, c := range []struct {
+		args    []string
+		present bool
+		want    any
+	}{
+		{[]string{"--query-prefix", "Q> "}, true, "Q> "},
+		{[]string{"--query-prefix", ""}, true, ""},
+		{[]string{"--builtin"}, true, nil},
+	} {
+		n := len(rs.requests())
+		args := append([]string{"admin", "embed-migration", "query-prefix", "m"}, c.args...)
+		if _, stderr, err := runCLI(t, nil, args...); err != nil {
+			t.Fatalf("ctx %v: %v (%s)", args, err, stderr)
+		}
+		reqs := rs.requests()
+		if len(reqs) != n+1 || reqs[n]["action"] != "embed-migration-query-prefix" {
+			t.Fatalf("ctx %v: requests %v", args, reqs)
+		}
+		data, _ := reqs[n]["data"].(map[string]any)
+		v, ok := data["query_prefix"]
+		if ok != c.present || v != c.want {
+			t.Errorf("ctx %v: query_prefix = %#v (present %v), want %#v", args, v, ok, c.want)
+		}
+	}
+	for _, args := range [][]string{{}, {"--builtin", "--query-prefix", "x"}} {
+		n := len(rs.requests())
+		if _, _, err := runCLI(t, nil, append([]string{"admin", "embed-migration", "query-prefix", "m"}, args...)...); err == nil || len(rs.requests()) != n {
+			t.Errorf("ctx query-prefix %v: err = %v, requests sent %d, want a refusal before any request", args, err, len(rs.requests())-n)
+		}
+	}
+}

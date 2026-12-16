@@ -224,6 +224,14 @@ type Backend struct {
 type EmbedProfile struct {
 	QueryPrefix    *string
 	DocumentPrefix *string
+	// NativeDims, StoredDims and Matryoshka are the row's dimensions: the
+	// length an embed call of the model must answer with (exactly NativeDims,
+	// or for a Matryoshka model any length from StoredDims to NativeDims — a
+	// server may cut it). Another length is another model behind the name
+	// (embed.Embed refuses it, never cuts it into the vector column).
+	NativeDims int
+	StoredDims int
+	Matryoshka bool
 }
 
 // EmbedProfiles is the register of one pool snapshot: model_key → its row.

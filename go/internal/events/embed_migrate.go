@@ -560,6 +560,12 @@ func (s *Scheduler) migrateOneEmbedding(ctx context.Context, router *dream.Route
 		} else if err != nil {
 			llm.RecordRejection(s.pool, "embed-migrate", err, guarded.Class)
 		}
+		if errors.Is(err, embed.ErrRegisterDimensions) {
+			// The endpoint answered with another model under to_model's name
+			// (H1a): no memo per block — every block would meet the same
+			// endpoint — but the guard's pause, with the answer's length.
+			return fmt.Errorf("%w: model guard: %w", errMigrationServedModelMismatch, err)
+		}
 		if err != nil {
 			var werr error
 			res, werr = s.migrateWireFailure(ctx, tx, &tail, cfg, mig, blockID, pickedAt, err)

@@ -1,0 +1,139 @@
+package embedmigration
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"math"
+	"net/http"
+
+	"github.com/GottZ/ctx/internal/backends"
+	"github.com/GottZ/ctx/internal/httpx"
+)
+
+// The endpoint probe (review finding H1b). The migration arm sends to_model's
+// requests to the base_url of the row that carries embed_next — usually the
+// row that serves the old model too. A server that answers every model name
+// with the one model it has loaded (measured on 2026-12-16: llama.cpp's
+// llama-server with one model answers "no-such-model" with HTTP 200, echoes
+// the name and returns its own vectors) would have the arm store old-model
+// vectors as to_model's, and no later stage tells the spaces apart: the
+// model guard and the verify gate compare model strings, dimensions and
+// norms. The probe embeds one fixed text raw — no prefix, the two models'
+// prefixes would separate the vectors by themselves — under the new name on
+// the target and under the old name on the head of the embed chain, and
+// refuses when both answers are one vector.
+
+// ProbeSameModelCosine is the cosine from which two answers count as one
+// model. The same model answering the same text twice differs by the
+// serving's numerical noise only (measured on the live 8B: 0.03223 against
+// 0.03241 in one component, a cosine above 0.9999); two quantizations of the
+// same weights measure from 0.997 on (backends.EmbedEquivalenceThreshold
+// sits below them at 0.995); two different models land far below 0.9. 0.999
+// refuses the one model under two names even on noisy serving and lets a
+// migration between different models through. A migration between two
+// servings that agree to 0.999 changes nothing worth a re-embedding.
+const ProbeSameModelCosine = 0.999
+
+// probeText is the probe's input, embedded raw under both names.
+const probeText = "ctx re-embed migration endpoint probe: one text under two model names must give two different vectors."
+
+// probeUnknownModel is a model name nobody serves: an endpoint that answers it
+// does not route by name, and its answers under any name prove nothing.
+const probeUnknownModel = "ctx-probe-model-that-nobody-serves"
+
+// ErrEndpointServesOneModel refuses a migration (create, confirm) whose target
+// answers to_model's name with the old model's vector.
+var ErrEndpointServesOneModel = errors.New("embedmigration: the endpoint answers the new model's name with the old model's vector — " +
+	"it does not route by model name (a server with one loaded model answers every name); the migration would store old-space vectors as the new model's. " +
+	"Put a model-routing endpoint in front of both models (docs/operations.md, re-embed migration operator surface)")
+
+// ErrEndpointProbeFailed refuses a create whose endpoint probe could not be
+// made (the target does not answer the new name, the reference fails): a
+// migration that cannot show its target tells the models apart is not started.
+var ErrEndpointProbeFailed = errors.New("embedmigration: the endpoint probe could not be made")
+
+// RawEmbedFunc embeds one text raw (no prefix, no cut) under model on b — an
+// admitted wire call supplied by the caller (handler: dispatch lease +
+// embed.EmbedRaw).
+type RawEmbedFunc func(ctx context.Context, b backends.Backend, model, text string) ([]float32, error)
+
+// EndpointProbe is the probe's answer, shown by create, status and confirm.
+type EndpointProbe struct {
+	Target         string   `json:"target_backend"`
+	TargetModel    string   `json:"target_model"`
+	TargetDims     int      `json:"target_dims"`
+	Reference      string   `json:"reference_backend"`
+	ReferenceModel string   `json:"reference_model"`
+	ReferenceDims  int      `json:"reference_dims"`
+	Cosine         *float64 `json:"cosine"`
+	Distinct       bool     `json:"distinct"`
+	Verdict        string   `json:"verdict"`
+	// UnknownNameAnswered: the target answered a model name nobody serves —
+	// a warning, not a refusal: the probe above is what tells the models
+	// apart on such an endpoint.
+	UnknownNameAnswered bool   `json:"unknown_name_answered"`
+	Warning             string `json:"warning,omitempty"`
+}
+
+// ProbeEndpoint runs the probe: the text under targetModel on target (must
+// answer), under refModel on ref (a refusal with HTTP 404 counts as
+// distinct: the endpoint routes by name and no longer serves the old one),
+// and under a name nobody serves on target (the warning). An error means the
+// probe could not be made; callers refuse on it as on a non-distinct answer.
+func ProbeEndpoint(ctx context.Context, target backends.Backend, targetModel string, ref backends.Backend, refModel string, embed RawEmbedFunc) (*EndpointProbe, error) {
+	p := &EndpointProbe{Target: target.Name, TargetModel: targetModel, Reference: ref.Name, ReferenceModel: refModel}
+	tv, err := embed(ctx, target, targetModel, probeText)
+	if err != nil {
+		return nil, fmt.Errorf("embedmigration: endpoint probe: %s does not answer %q: %w", target.Name, targetModel, err)
+	}
+	p.TargetDims = len(tv)
+	rv, err := embed(ctx, ref, refModel, probeText)
+	switch {
+	case err != nil && statusCode(err) == http.StatusNotFound:
+		p.Distinct, p.Verdict = true, fmt.Sprintf("%s refuses %q with 404: the endpoint routes by name", ref.Name, refModel)
+	case err != nil:
+		return nil, fmt.Errorf("embedmigration: endpoint probe: %s does not answer %q: %w", ref.Name, refModel, err)
+	default:
+		p.ReferenceDims = len(rv)
+		if len(rv) != len(tv) {
+			p.Distinct, p.Verdict = true, fmt.Sprintf("the answers have %d and %d components: two models", len(tv), len(rv))
+			break
+		}
+		c := cosine(tv, rv)
+		p.Cosine = &c
+		p.Distinct = c < ProbeSameModelCosine
+		if p.Distinct {
+			p.Verdict = fmt.Sprintf("cosine %.5f below %.3f: two models", c, ProbeSameModelCosine)
+		} else {
+			p.Verdict = fmt.Sprintf("cosine %.5f from %.3f on: one model answers both names", c, ProbeSameModelCosine)
+		}
+	}
+	if pv, perr := embed(ctx, target, probeUnknownModel, probeText); perr == nil && len(pv) > 0 {
+		p.UnknownNameAnswered = true
+		p.Warning = fmt.Sprintf("%s answers the model name %q, which nobody serves: the endpoint does not route by name, so the model field of its answers proves nothing — "+
+			"the length check against the register and this probe are what tell the models apart", target.Name, probeUnknownModel)
+	}
+	return p, nil
+}
+
+func statusCode(err error) int {
+	var se *httpx.StatusError
+	if errors.As(err, &se) {
+		return se.Code
+	}
+	return 0
+}
+
+func cosine(a, b []float32) float64 {
+	var dot, na, nb float64
+	for i := range a {
+		dot += float64(a[i]) * float64(b[i])
+		na += float64(a[i]) * float64(a[i])
+		nb += float64(b[i]) * float64(b[i])
+	}
+	if na == 0 || nb == 0 {
+		return 0
+	}
+	return dot / (math.Sqrt(na) * math.Sqrt(nb))
+}

@@ -153,3 +153,82 @@ func (m *RegisteredModel) scanTargets() []any {
 	return []any{&m.ModelKey, &m.Family, &m.NativeDims, &m.StoredDims, &m.Matryoshka,
 		&m.Quantization, &m.Notes, &m.QueryPrefix, &m.DocumentPrefix, &m.RegisteredAt}
 }
+
+// ServingModel is the model the serving vector column holds, as the migration
+// rows record it: the latest migration's to_model once it is done, its
+// from_model in every other status (pending to verifying: the swap has not
+// happened; aborted, rolled_back: it did not stay). ok is false when no
+// migration exists: the column's model is then whatever the embed rows name,
+// and nothing here knows it.
+func ServingModel(ctx context.Context, q Querier) (string, bool, error) {
+	var status, from, to string
+	err := q.QueryRow(ctx,
+		`SELECT status, from_model, to_model FROM context_embed_migrations ORDER BY created_at DESC LIMIT 1`,
+	).Scan(&status, &from, &to)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, fmt.Errorf("embedmigration: serving model: %w", err)
+	}
+	if Status(status) == StatusDone {
+		return to, true, nil
+	}
+	return from, true, nil
+}
+
+// ErrModelNotRegistered refuses a register change of a model without a row.
+var ErrModelNotRegistered = errors.New("embedmigration: query prefix: model_key is not registered")
+
+// ErrModelQueryPrefixServed refuses a query prefix change of a model a backend
+// row serves under an embed role: from the cutover on, the model embeds the
+// queries of a live corpus, and the query side changes with the operator's
+// next request; the change is meant for the time before the cutover (or
+// after a rollback), when no row serves it yet.
+var ErrModelQueryPrefixServed = errors.New("embedmigration: query prefix: the model serves queries under an embed role — its query prefix is changed only before the cutover, while no row serves it")
+
+// SetQueryPrefix changes the query prefix of a registered model that no row
+// serves under an embed or dream-embed role (servedBy, read by the caller
+// from its pool snapshot): nil sets the column back to NULL (the built-in
+// prefix), "" is no prefix. Only the query side may change: the stored
+// documents of the model (embedding_next during a migration) do not depend on
+// it, and the embed cache keys on the prefix text (embedcache.HashKey), so no
+// cached vector of the old prefix answers under the new one. The document
+// prefix stays as registered — a change of it would mix two spaces in the
+// stored vectors. The row's NOTIFY reloads every ctxd's pool.
+func SetQueryPrefix(ctx context.Context, q Querier, model string, prefix *string, servedBy []string) (*RegisteredModel, error) {
+	if prefix != nil && len(*prefix) > maxPrefixBytes {
+		return nil, ErrModelPrefixTooLong
+	}
+	if len(servedBy) > 0 {
+		return nil, fmt.Errorf("%w (served by %s)", ErrModelQueryPrefixServed, strings.Join(servedBy, ", "))
+	}
+	var m RegisteredModel
+	err := q.QueryRow(ctx,
+		`UPDATE context_embed_models SET query_prefix = $2 WHERE model_key = $1 RETURNING `+registeredModelCols,
+		model, prefix,
+	).Scan(m.scanTargets()...)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrModelNotRegistered
+	}
+	if err != nil {
+		return nil, fmt.Errorf("embedmigration: query prefix: update: %w", err)
+	}
+	return &m, nil
+}
+
+// PrefixWarnings names what looks like a quoting mistake in a prefix: a
+// backslash followed by n where a line break was meant (a shell's single
+// quotes keep it two characters; the CLI shows it as \\n).
+func PrefixWarnings(query, document *string) []string {
+	var out []string
+	for _, p := range []struct {
+		side string
+		v    *string
+	}{{"query_prefix", query}, {"document_prefix", document}} {
+		if p.v != nil && strings.Contains(*p.v, `\n`) {
+			out = append(out, p.side+` holds a backslash followed by n, not a line break — if a line break was meant, pass it as one ($'…' in bash and zsh, \n inside JSON)`)
+		}
+	}
+	return out
+}

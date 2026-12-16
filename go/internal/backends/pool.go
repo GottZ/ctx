@@ -116,6 +116,13 @@ type Pool struct {
 	secrets SecretResolver
 	snap    atomic.Pointer[snapshot]
 	version atomic.Int64
+	// reloadM serializes Reload: a reload that started reading earlier stores
+	// its snapshot before a later one starts reading, so the later read is
+	// always the one that stays. Unserialized, a reload that read before a
+	// cutover's commit (a ClassAuth self-heal, a handler mutation) could store
+	// after the cutover's synchronous reload and bring the pre-flip model_map
+	// back until the next reload.
+	reloadM sync.Mutex
 
 	healthM sync.Mutex
 	health  map[string]*healthState // key = Backend.ID
@@ -173,6 +180,8 @@ SELECT profile_id, backend_id
 // doctrine); a failed secret resolution keeps the BACKEND (keyless) so the
 // 401→ClassAuth→Reload self-heal path stays reachable.
 func (p *Pool) Reload(ctx context.Context) error {
+	p.reloadM.Lock()
+	defer p.reloadM.Unlock()
 	rows, err := p.q.Query(ctx, loadBackendsSQL)
 	if err != nil {
 		return fmt.Errorf("backends: load: %w", err)
@@ -248,7 +257,7 @@ func (p *Pool) Reload(ctx context.Context) error {
 // what makes a model "registered" (the migration arm's guard asks that), and
 // the register holds one row per model, not one per block.
 const loadEmbedProfilesSQL = `
-SELECT model_key, query_prefix, document_prefix
+SELECT model_key, query_prefix, document_prefix, native_dims, stored_dims, matryoshka
   FROM context_embed_models
  ORDER BY model_key`
 
@@ -266,7 +275,7 @@ func (p *Pool) loadEmbedProfiles(ctx context.Context) (EmbedProfiles, error) {
 	for rows.Next() {
 		var key string
 		var prof EmbedProfile
-		if err := rows.Scan(&key, &prof.QueryPrefix, &prof.DocumentPrefix); err != nil {
+		if err := rows.Scan(&key, &prof.QueryPrefix, &prof.DocumentPrefix, &prof.NativeDims, &prof.StoredDims, &prof.Matryoshka); err != nil {
 			return nil, fmt.Errorf("backends: scan embed model: %w", err)
 		}
 		out[key] = prof

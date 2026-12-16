@@ -605,21 +605,9 @@ func (h *ManageHandler) handleBackendCreate(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	warnings, fieldErrs := backends.ValidateBackend(b)
-	if len(fieldErrs) > 0 {
-		writeBackendValidation(w, fieldErrs)
+	warnings, ok := h.gateBackendCreate(w, r, ar, b, spec.ConfirmPlaintextCredential)
+	if !ok {
 		return
-	}
-	if !checkEmbedEquivalenceClaim(w, ar, nil, b) {
-		return
-	}
-	if !h.checkBackendSecretRef(w, r, b.APIKeyRef, b.Scope, b.Host) {
-		return
-	}
-	if warn, ok := h.checkPlaintextModelKey(w, r, b, b.Scope, true, spec.ConfirmPlaintextCredential); !ok {
-		return
-	} else if warn != "" {
-		warnings = append(warnings, warn)
 	}
 
 	// disable_profiles: resolve names → ids against the caller's visible+acceptable
@@ -678,9 +666,42 @@ func isBrakeOnly(spec *backendSpec, keys map[string]json.RawMessage) bool {
 	return len(keys) == 1 && spec.Enabled != nil && !*spec.Enabled
 }
 
+// gateBackendCreate runs the whole-row gates of backend-create on b:
+// ValidateBackend, the embed-equivalence claim, the api_key_ref gate, the
+// plaintext model-key confirm (B24; confirmed = confirm_plaintext_credential)
+// and the embed space check (checkEmbedSpace). Returns the warnings, or false
+// after writing the 422/400.
+func (h *ManageHandler) gateBackendCreate(w http.ResponseWriter, r *http.Request, ar *auth.AuthResult, b *backends.Backend, confirmed bool) ([]string, bool) {
+	warnings, fieldErrs := backends.ValidateBackend(b)
+	if len(fieldErrs) > 0 {
+		writeBackendValidation(w, fieldErrs)
+		return nil, false
+	}
+	if !checkEmbedEquivalenceClaim(w, ar, nil, b) {
+		return nil, false
+	}
+	if !h.checkBackendSecretRef(w, r, b.APIKeyRef, b.Scope, b.Host) {
+		return nil, false
+	}
+	for _, check := range []func() (string, bool){
+		func() (string, bool) { return h.checkPlaintextModelKey(w, r, b, b.Scope, true, confirmed) },
+		func() (string, bool) { return h.checkEmbedSpace(w, r, b) },
+	} {
+		warn, ok := check()
+		if !ok {
+			return nil, false
+		}
+		if warn != "" {
+			warnings = append(warnings, warn)
+		}
+	}
+	return warnings, true
+}
+
 // gateBackendUpdate runs the whole-row gates of backend-update on next:
-// ValidateBackend, the embed-equivalence claim, the api_key_ref gate and the
-// plaintext model-key confirm (B24; confirmed = confirm_plaintext_credential).
+// ValidateBackend, the embed-equivalence claim, the api_key_ref gate, the
+// plaintext model-key confirm (B24; confirmed = confirm_plaintext_credential)
+// and the embed space check (checkEmbedSpace).
 // Returns the warnings, or false after writing the 422/400.
 func (h *ManageHandler) gateBackendUpdate(w http.ResponseWriter, r *http.Request, ar *auth.AuthResult, prev, next *backends.Backend, confirmed bool) ([]string, bool) {
 	warnings, fieldErrs := backends.ValidateBackend(next)
@@ -702,6 +723,12 @@ func (h *ManageHandler) gateBackendUpdate(w http.ResponseWriter, r *http.Request
 	armed := next.Host != prev.Host || next.APIKeyRef != prev.APIKeyRef
 	warn, ok := h.checkPlaintextModelKey(w, r, next, prev.Scope, armed, confirmed)
 	if !ok {
+		return nil, false
+	}
+	if warn != "" {
+		warnings = append(warnings, warn)
+	}
+	if warn, ok = h.checkEmbedSpace(w, r, next); !ok {
 		return nil, false
 	}
 	if warn != "" {

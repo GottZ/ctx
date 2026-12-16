@@ -170,6 +170,58 @@ func embedMigrationCmd(getClient func() (*Client, error)) *cobra.Command {
 	cmd.AddCommand(embedMigrationFailuresCmd(getClient))
 	cmd.AddCommand(embedMigrationRegisterCmd(getClient))
 	cmd.AddCommand(embedMigrationModelsCmd(getClient))
+	cmd.AddCommand(embedMigrationQueryPrefixCmd(getClient))
+	return cmd
+}
+
+// embedMigrationQueryPrefixCmd is `ctx admin embed-migration query-prefix
+// <model>` over manage embed-migration-query-prefix: the query prefix of a
+// registered model that no row serves yet (before the cutover). --builtin
+// sets it back to ctx's built-in prefix; --query-prefix '' sends no prefix.
+func embedMigrationQueryPrefixCmd(getClient func() (*Client, error)) *cobra.Command {
+	var prefix string
+	var builtin bool
+	cmd := &cobra.Command{
+		Use:   "query-prefix <model>",
+		Short: "Change the query prefix of a registered model no row serves yet (before the cutover)",
+		Long: "Change only the query side of a registered model while no backend row serves it under embed or dream-embed:\n" +
+			"its stored documents do not depend on the query prefix, and the embed cache keys on the prefix text. The document\n" +
+			"prefix is never changed. Give --query-prefix (empty: no prefix) or --builtin (ctx's built-in prefix).",
+		Args: cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if builtin == cmd.Flags().Changed("query-prefix") {
+				return fmt.Errorf("give exactly one of --query-prefix and --builtin")
+			}
+			var value any
+			if !builtin {
+				value = prefix
+			}
+			resp, err := emPost(getClient, "query-prefix", map[string]any{"model_key": args[0], "query_prefix": value})
+			if err != nil {
+				return err
+			}
+			return renderOrJSON(resp, func(resp []byte) error {
+				var r struct {
+					Model struct {
+						ModelKey    string  `json:"model_key"`
+						QueryPrefix *string `json:"query_prefix"`
+					} `json:"model"`
+					Warnings []string `json:"warnings"`
+				}
+				if err := json.Unmarshal(resp, &r); err != nil {
+					PrintJSON(resp)
+					return nil //nolint:nilerr // raw already printed
+				}
+				fmt.Printf("%s query prefix: %s\n", sanitizeTerminal(r.Model.ModelKey), quotedPrefix(r.Model.QueryPrefix))
+				for _, w := range r.Warnings {
+					fmt.Printf("warning: %s\n", w)
+				}
+				return nil
+			})
+		},
+	}
+	cmd.Flags().StringVar(&prefix, "query-prefix", "", "the new query prefix, byte for byte (empty: no prefix)")
+	cmd.Flags().BoolVar(&builtin, "builtin", false, "set the query prefix back to ctx's built-in one")
 	return cmd
 }
 
@@ -226,6 +278,7 @@ func embedMigrationRegisterCmd(getClient func() (*Client, error)) *cobra.Command
 						QueryPrefix    *string `json:"query_prefix"`
 						DocumentPrefix *string `json:"document_prefix"`
 					} `json:"model"`
+					Warnings []string `json:"warnings"`
 				}
 				if err := json.Unmarshal(resp, &r); err != nil {
 					PrintJSON(resp)
@@ -233,6 +286,9 @@ func embedMigrationRegisterCmd(getClient func() (*Client, error)) *cobra.Command
 				}
 				fmt.Printf("registered %s\n  query prefix:    %s\n  document prefix: %s\n",
 					sanitizeTerminal(r.Model.ModelKey), quotedPrefix(r.Model.QueryPrefix), quotedPrefix(r.Model.DocumentPrefix))
+				for _, w := range r.Warnings {
+					fmt.Printf("warning: %s\n", w)
+				}
 				return nil
 			})
 		},

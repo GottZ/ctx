@@ -133,7 +133,63 @@ func (h *ManageHandler) handleEmbedMigrationRegister(w http.ResponseWriter, r *h
 		return
 	}
 	h.reloadAfterMutation(ctx, req.Action)
-	writeJSON(w, http.StatusOK, map[string]any{"success": true, "model": m})
+	resp := map[string]any{"success": true, "model": m}
+	if warns := embedmigration.PrefixWarnings(m.QueryPrefix, m.DocumentPrefix); len(warns) > 0 {
+		resp["warnings"] = warns
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// embedModelQueryPrefixData is the req.Data of embed-migration-query-prefix:
+// query_prefix must be present; null sets the column back to NULL (the
+// built-in prefix), "" is no prefix.
+type embedModelQueryPrefixData struct {
+	ModelKey    string          `json:"model_key"`
+	QueryPrefix json.RawMessage `json:"query_prefix"`
+}
+
+// handleEmbedMigrationQueryPrefix changes the query prefix of a registered
+// model no row serves yet (embedmigration.SetQueryPrefix): a typo in the
+// query prefix found before the cutover costs no new model name and no
+// re-embedding — the stored documents do not depend on it.
+func (h *ManageHandler) handleEmbedMigrationQueryPrefix(w http.ResponseWriter, r *http.Request, req manageRequest) {
+	ctx := r.Context()
+	var d embedModelQueryPrefixData
+	if len(req.Data) > 0 {
+		if err := json.Unmarshal(req.Data, &d); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": "embed-migration-query-prefix: data: " + err.Error()})
+			return
+		}
+	}
+	if d.ModelKey == "" || len(d.QueryPrefix) == 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false,
+			"error": "embed-migration-query-prefix: model_key and query_prefix are required (query_prefix null: the built-in prefix)"})
+		return
+	}
+	var prefix *string
+	if err := json.Unmarshal(d.QueryPrefix, &prefix); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": "embed-migration-query-prefix: query_prefix: " + err.Error()})
+		return
+	}
+	m, err := embedmigration.SetQueryPrefix(ctx, h.pool, d.ModelKey, prefix, embedModelServedBy(h.backendPool.Snapshot(), d.ModelKey))
+	if err != nil {
+		switch {
+		case errors.Is(err, embedmigration.ErrModelNotRegistered):
+			writeJSON(w, http.StatusNotFound, map[string]any{"success": false, "error": err.Error()})
+		case errors.Is(err, embedmigration.ErrModelPrefixTooLong),
+			errors.Is(err, embedmigration.ErrModelQueryPrefixServed):
+			writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": err.Error()})
+		default:
+			writeAdminFailure(w, r, "manage: "+req.Action+" failed", err, statementOutcome(err), err.Error())
+		}
+		return
+	}
+	h.reloadAfterMutation(ctx, req.Action)
+	resp := map[string]any{"success": true, "model": m}
+	if warns := embedmigration.PrefixWarnings(m.QueryPrefix, nil); len(warns) > 0 {
+		resp["warnings"] = warns
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 // handleEmbedMigrationModels lists the register with the effective prefixes

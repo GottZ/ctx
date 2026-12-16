@@ -86,6 +86,12 @@ type embedMigrationView struct {
 	CreatedAt         time.Time       `json:"created_at"`
 	StartedAt         *time.Time      `json:"started_at"`
 	FinishedAt        *time.Time      `json:"finished_at"`
+	// EndpointProbe is the endpoint probe run for this status read while the
+	// migration is active (embedmigration.ProbeEndpoint): whether the target
+	// tells the new model from the old one by name, and the warning when it
+	// answers a name nobody serves. EndpointProbeError when it could not run.
+	EndpointProbe      *embedmigration.EndpointProbe `json:"endpoint_probe"`
+	EndpointProbeError *string                       `json:"endpoint_probe_error"`
 }
 
 // embedFailureRow is one context_embed_failures row in the admin-only failures
@@ -157,6 +163,11 @@ func embedMigrationMechErr(w http.ResponseWriter, r *http.Request, action string
 		errors.Is(err, events.ErrConfirmEmbedKeyNotFlippable),
 		errors.Is(err, events.ErrConfirmEmbedNextForeign),
 		errors.Is(err, events.ErrConfirmEmbedRowNotArmed),
+		errors.Is(err, events.ErrConfirmTargetsChanged),
+		errors.Is(err, events.ErrConfirmEndpointProbe),
+		errors.Is(err, events.ErrRollbackUnflipRowCountMismatch),
+		errors.Is(err, embedmigration.ErrEndpointServesOneModel),
+		errors.Is(err, embedmigration.ErrEndpointProbeFailed),
 		errors.Is(err, events.ErrConfirmNextIndexNotReady),
 		errors.Is(err, events.ErrConfirmIncomplete),
 		errors.Is(err, events.ErrConfirmRuntimeIndexBusy),
@@ -193,11 +204,19 @@ func cutoverOutcome(swapped bool, err error) string {
 // returns the new id; every validation refusal is surfaced verbatim.
 func (h *ManageHandler) handleEmbedMigrationCreate(w http.ResponseWriter, r *http.Request, req manageRequest) {
 	d := parseEmbedMigrationData(req)
+	var probe *embedmigration.EndpointProbe
 	id, err := embedmigration.Create(r.Context(), h.pool, embedmigration.CreateParams{
 		FromModel:     d.FromModel,
 		ToModel:       d.ToModel,
 		ToBackend:     d.ToBackend,
 		ReuseExisting: d.ReuseExisting,
+		// The endpoint probe (H1b) after the backend validation, before the
+		// row is written.
+		Probe: func(ctx context.Context) error {
+			var perr error
+			probe, perr = h.endpointProbe(ctx, d.ToBackend, d.ToModel)
+			return probeRefusal(probe, perr)
+		},
 	}, embedmigration.StatfsChecker(embedMigrationDiskCheckPath))
 	if err != nil {
 		// A model or backend name the database cannot store (a NUL
@@ -211,7 +230,7 @@ func (h *ManageHandler) handleEmbedMigrationCreate(w http.ResponseWriter, r *htt
 		embedMigrationMechErr(w, r, req.Action, err, statementOutcome(err))
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"success": true, "id": id})
+	writeJSON(w, http.StatusOK, map[string]any{"success": true, "id": id, "endpoint_probe": probe})
 }
 
 // resolveMigrationID returns req.ID when set, else the single active migration's
@@ -304,6 +323,15 @@ func (h *ManageHandler) loadEmbedMigrationView(ctx context.Context, id string, e
 		return nil, err
 	}
 	v.Pending = arithmeticPending(v.TotalBlocks, v.MigratedCount, v.FailedCount, v.SkippedCount)
+	switch embedmigration.Status(v.Status) {
+	case embedmigration.StatusPending, embedmigration.StatusRunning, embedmigration.StatusPaused, embedmigration.StatusVerifying:
+		if p, perr := h.endpointProbe(ctx, v.ToBackend, v.ToModel); perr != nil {
+			msg := perr.Error()
+			v.EndpointProbeError = &msg
+		} else {
+			v.EndpointProbe = p
+		}
+	}
 
 	// Both infinity sets (§4.4): the migration-scoped parked set and the
 	// backfill-scoped one (Pfad A/B oversize memos live independently of any
@@ -442,7 +470,18 @@ func (h *ManageHandler) handleEmbedMigrationConfirm(w http.ResponseWriter, r *ht
 	if !ok {
 		return
 	}
-	res, err := events.ConfirmEmbedMigration(ctx, h.pool, h.backendPool, id)
+	// The endpoint probe again, right before the swap (H1b): the target and
+	// model of the migration row, read when the confirm's preflight passed.
+	probe := events.WithEndpointProbe(func(ctx context.Context) (*embedmigration.EndpointProbe, error) {
+		var toBackend, toModel string
+		if err := h.pool.QueryRow(ctx,
+			`SELECT to_backend, to_model FROM context_embed_migrations WHERE id = $1::uuid`, id,
+		).Scan(&toBackend, &toModel); err != nil {
+			return nil, err
+		}
+		return h.endpointProbe(ctx, toBackend, toModel)
+	})
+	res, err := events.ConfirmEmbedMigration(ctx, h.pool, h.backendPool, id, probe)
 	if err != nil {
 		embedMigrationMechErr(w, r, req.Action, err, cutoverOutcome(res != nil, err))
 		return
@@ -457,6 +496,7 @@ func (h *ManageHandler) handleEmbedMigrationConfirm(w http.ResponseWriter, r *ht
 		"sweep_cleared":          res.SweepCleared,
 		"memos_copied":           res.MemosCopied,
 		"flipped_backends":       res.FlippedBackends,
+		"endpoint_probe":         res.EndpointProbe,
 	})
 }
 
