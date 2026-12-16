@@ -17,8 +17,9 @@ import (
 // confirm flips. A consumer that stores the vectors it gets — another ctx
 // embedding through this gateway is one — receives vectors of the new space
 // under the same alias name after the confirm: the same dimension, no error,
-// its corpus mixed without a sign (the answer's `model` field names the
-// alias, not the model). The confirm therefore names those aliases with their
+// its corpus mixed without a sign (the body's `model` field names the alias;
+// only the Ctx-Model header of a non-streamed answer names the model, and a
+// client that does not compare it sees nothing). The confirm therefore names those aliases with their
 // consumers and refuses while one was called in the last 30 days, unless the
 // operator confirms that the consumers know.
 
