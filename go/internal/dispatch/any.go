@@ -1,0 +1,396 @@
+package dispatch
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"time"
+)
+
+// Several targets for one request (equal-priority balance): the backend
+// chain hands the dispatcher the rows that may serve a request alike — same
+// priority, same model, same scope, the pool decides which — and the
+// dispatcher chooses the target, because only it knows the free units, the
+// queues and how long the leases there take. The choice and the admission
+// share one mutex section: concurrent callers never see the same free unit,
+// so they cannot all run onto one target (no herd).
+//
+// The choice (chooseLocked):
+//  1. A candidate with a unit free now (the predicate of Acquire's
+//     immediate half, without its side effects): of the lowest stage that
+//     has one, the candidate with the lowest relative load (held + weight) /
+//     slots — on a target without slots (pass-through) the count of its
+//     running leases. A tie goes to the next target in a rotating order.
+//  2. Otherwise the request waits where it is expected to wait least: of
+//     the lowest stage, the lowest (held + queued + weight) / slots, times
+//     the mean lease duration of the class there when every candidate has
+//     one. An in-house waiter (interactive, background) is admitted by
+//     whichever of its targets frees a unit first (seatFreedLocked); an
+//     external waiter keeps the one target its wait budget was computed
+//     for.
+//
+// Several rows on one target are one target: the first of them stands for
+// it, the slots are the target's anyway.
+
+// Candidate is one target of a request that more than one target may serve
+// (the equal-priority rows of a backend chain): the request for that target
+// and its stage. A lower stage is asked first — the pool puts the home
+// target of a prompt-cache affinity, or the rows without a recent failure,
+// on a lower stage; within a stage the dispatcher chooses.
+type Candidate struct {
+	Request Request
+	Stage   int
+}
+
+// ErrNoCandidate refuses an acquire among candidates without a candidate,
+// or with candidates that are not one request (class, role, continuation,
+// stream and wait budget must agree; a continuation has exactly one target)
+// — a code bug, never a wait.
+var ErrNoCandidate = errors.New("dispatch: acquire among candidates without one request")
+
+// AnyAdmitter is the OPTIONAL door that chooses among several targets
+// (blocking). Kept apart from Admitter like TryAdmitter, so the many fake
+// admitters need not implement it; AcquireAmong falls back to Acquire on
+// the first candidate for an admitter without it.
+type AnyAdmitter interface {
+	AcquireAny(ctx context.Context, cands []Candidate) (int, *Lease, context.Context, error)
+}
+
+// AnyTryAdmitter is the OPTIONAL non-blocking door that chooses among
+// several targets; TryAcquireAmong falls back to TryAcquire on the first
+// candidate for an admitter without it.
+type AnyTryAdmitter interface {
+	TryAcquireAny(ctx context.Context, cands []Candidate) (int, *Lease, context.Context, error)
+}
+
+// The dispatcher offers both doors.
+var (
+	_ AnyAdmitter    = (*Dispatcher)(nil)
+	_ AnyTryAdmitter = (*Dispatcher)(nil)
+)
+
+// AcquireAny is Acquire over several candidates: it admits the request on
+// the target chooseLocked picks, or waits — an in-house request on every
+// candidate at once, admitted by the first that frees a unit. The returned
+// index names the admitting candidate; on an error the candidate the
+// refusal concerns (0 for a refusal at the door, -1 for ErrNoCandidate).
+// Everything Acquire guarantees holds per admission: class order, the
+// herald term, the caps (a waiter counts once, in the queue it waits in),
+// preemption (only a request that has to wait opens one, on the target it
+// waits on), the reap reference of the admitting candidate.
+func (d *Dispatcher) AcquireAny(ctx context.Context, cands []Candidate) (int, *Lease, context.Context, error) {
+	if err := oneRequest(cands); err != nil {
+		return -1, nil, nil, err
+	}
+	return d.acquire(ctx, cands)
+}
+
+// TryAcquireAny is TryAcquire over several candidates: the admission of
+// the candidate chooseLocked picks when one has a unit free now, else
+// ErrWouldBlock at once (an external one with the Retry-After of its own
+// position on the target it would have waited on) — no waiter, no wait
+// slot, no preempt.
+func (d *Dispatcher) TryAcquireAny(ctx context.Context, cands []Candidate) (int, *Lease, context.Context, error) {
+	if err := oneRequest(cands); err != nil {
+		return -1, nil, nil, err
+	}
+	return d.tryAcquire(ctx, cands)
+}
+
+// AcquireAmong is AcquireAny through any Admitter: the dispatcher's door
+// when adm offers it, else Acquire on the first candidate (index 0) — what a
+// fake admitter, or a wrapper without the door, did before.
+func AcquireAmong(ctx context.Context, adm Admitter, cands []Candidate) (int, *Lease, context.Context, error) {
+	if len(cands) == 0 {
+		return -1, nil, nil, ErrNoCandidate
+	}
+	if a, ok := adm.(AnyAdmitter); ok && len(cands) > 1 {
+		return a.AcquireAny(ctx, cands)
+	}
+	l, runCtx, err := adm.Acquire(ctx, cands[0].Request)
+	return 0, l, runCtx, err
+}
+
+// TryAcquireAmong is TryAcquireAny through any TryAdmitter: the door when
+// adm offers it, else TryAcquire on the first candidate (index 0).
+func TryAcquireAmong(ctx context.Context, adm TryAdmitter, cands []Candidate) (int, *Lease, context.Context, error) {
+	if len(cands) == 0 {
+		return -1, nil, nil, ErrNoCandidate
+	}
+	if a, ok := adm.(AnyTryAdmitter); ok && len(cands) > 1 {
+		return a.TryAcquireAny(ctx, cands)
+	}
+	l, runCtx, err := adm.TryAcquire(ctx, cands[0].Request)
+	return 0, l, runCtx, err
+}
+
+// oneRequest checks that the candidates are one request on several targets.
+func oneRequest(cands []Candidate) error {
+	if len(cands) == 0 {
+		return ErrNoCandidate
+	}
+	r0 := cands[0].Request
+	if r0.Continuation && len(cands) > 1 {
+		return fmt.Errorf("%w: a continuation has the one target of its attempt", ErrNoCandidate)
+	}
+	for i := 1; i < len(cands); i++ {
+		r := cands[i].Request
+		if r.Class != r0.Class || r.Role != r0.Role || r.Continuation != r0.Continuation ||
+			r.Stream != r0.Stream || r.MaxWait != r0.MaxWait || !r.ServeBy.Equal(r0.ServeBy) {
+			return fmt.Errorf("%w: candidate %d differs from the first in class, role, continuation, stream or wait budget", ErrNoCandidate, i)
+		}
+	}
+	return nil
+}
+
+// altSeat is one other target an in-house waiter of several candidates may
+// be admitted on: the target, the candidate's index and its request's reap
+// reference and admission-anchored deadline (a row's timeout is its own).
+type altSeat struct {
+	st         *targetState
+	idx        int
+	reapRef    time.Time
+	deadlineIn time.Duration
+}
+
+// choice is the outcome of chooseLocked: the chosen candidate and, per
+// candidate, its target and its waiter (the alternatives of a waiter are
+// built from them), and the distinct targets in candidate order.
+type choice struct {
+	idx      int
+	sts      []*targetState
+	ws       []*waiter
+	distinct []int
+}
+
+// newWaiterFor is the waiter of request r of candidate idx — every field
+// Acquire sets except the run context, its cancel and the admission channel,
+// which the door adds for the chosen one.
+func newWaiterFor(ctx context.Context, r Request, idx int, class Class, p Principal, now time.Time) *waiter {
+	return &waiter{
+		class:      class,
+		principal:  p,
+		role:       r.Role,
+		enqueued:   now,
+		reapRef:    reapReference(r.Deadline, ctx),
+		deadlineIn: r.DeadlineIn,
+		weight:     requestWeight(class, r.Weight),
+		cont:       r.Continuation && class.External(),
+		stream:     r.Stream,
+		chosen:     idx,
+	}
+}
+
+// chooseLocked picks the candidate a request is admitted on or waits on
+// (see the head of this file). One candidate is chosen without a look.
+func (d *Dispatcher) chooseLocked(ctx context.Context, cands []Candidate, class Class, p Principal, now time.Time) choice {
+	n := len(cands)
+	ch := choice{sts: make([]*targetState, n), ws: make([]*waiter, n)}
+	for i := range cands {
+		r := cands[i].Request
+		ch.sts[i] = d.targetLocked(canonicalOrigin(r.Target.Origin))
+		ch.ws[i] = newWaiterFor(ctx, r, i, class, p, now)
+	}
+	if n == 1 {
+		ch.distinct = []int{0}
+		return ch
+	}
+	for i := range cands {
+		dup := false
+		for _, j := range ch.distinct {
+			if ch.sts[j] == ch.sts[i] {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			ch.distinct = append(ch.distinct, i)
+		}
+	}
+	m := len(ch.distinct)
+	start := int(d.rot % uint64(m))
+	d.rot++
+
+	// 1. A unit free now.
+	best, bestLoad := -1, 0.0
+	for k := 0; k < m; k++ {
+		i := ch.distinct[(start+k)%m]
+		if !d.freeNowLocked(ch.sts[i], ch.ws[i]) {
+			continue
+		}
+		load := d.relativeLoadLocked(ch.sts[i], ch.ws[i])
+		if best < 0 || cands[i].Stage < cands[best].Stage ||
+			(cands[i].Stage == cands[best].Stage && load < bestLoad) {
+			best, bestLoad = i, load
+		}
+	}
+	if best >= 0 {
+		ch.idx = best
+		return ch
+	}
+
+	// 2. The shortest expected wait.
+	timed := true
+	for _, i := range ch.distinct {
+		if d.waitableLocked(ch.sts[i], ch.ws[i]) && ch.sts[i].leaseRing(class).mean() <= 0 {
+			timed = false
+		}
+	}
+	bestWait := 0.0
+	for k := 0; k < m; k++ {
+		i := ch.distinct[(start+k)%m]
+		if !d.waitableLocked(ch.sts[i], ch.ws[i]) {
+			continue
+		}
+		wait := d.expectedWaitLocked(ch.sts[i], ch.ws[i], timed)
+		if best < 0 || cands[i].Stage < cands[best].Stage ||
+			(cands[i].Stage == cands[best].Stage && wait < bestWait) {
+			best, bestWait = i, wait
+		}
+	}
+	if best < 0 {
+		// No candidate could ever admit it (an external request no target
+		// offers): the first candidate gives the refusal Acquire gives.
+		best = 0
+	}
+	ch.idx = best
+	return ch
+}
+
+// freeNowLocked is admitNowLocked's decision without its side effects: the
+// external refusals (not offered, heavier than the capacity) are no
+// candidates, pass-through admits an in-house request, otherwise the rank
+// scan's eligibleNow of the request's kind.
+func (d *Dispatcher) freeNowLocked(st *targetState, w *waiter) bool {
+	slots := d.slotsLocked(st.origin)
+	if w.class.External() {
+		if !d.waitableLocked(st, w) {
+			return false
+		}
+	} else if slots <= 0 {
+		return true
+	}
+	switch {
+	case w.cont:
+		return d.continuationEligibleNowLocked(st, w.class, w.weight, slots)
+	case w.class.External():
+		return d.externalEligibleNowLocked(st, w, slots)
+	default:
+		return d.eligibleNowLocked(st, w.class, w.weight, slots)
+	}
+}
+
+// waitableLocked reports whether the target could admit the request at all:
+// always in-house; an external request only on a target that offers the
+// external class with a capacity its weight fits.
+func (d *Dispatcher) waitableLocked(st *targetState, w *waiter) bool {
+	if !w.class.External() {
+		return true
+	}
+	capacity := d.externalWeightCap(st.origin)
+	return capacity > 0 && w.weight >= 1 && w.weight <= capacity
+}
+
+// relativeLoadLocked is the load of a target with a free unit as the
+// admission would leave it: (held + weight) / slots, on a target without
+// slots its running leases plus the request.
+func (d *Dispatcher) relativeLoadLocked(st *targetState, w *waiter) float64 {
+	if slots := d.slotsLocked(st.origin); slots > 0 {
+		return float64(st.held+w.weight) / float64(slots)
+	}
+	return float64(len(st.inflight) + w.weight)
+}
+
+// expectedWaitLocked is the wait a request would expect on a full target:
+// (held + queued + weight) per slot unit, times the mean lease duration of
+// the class there when timed.
+func (d *Dispatcher) expectedWaitLocked(st *targetState, w *waiter, timed bool) float64 {
+	units := d.slotsLocked(st.origin)
+	if units <= 0 {
+		units = 1
+		if c := d.externalWeightCap(st.origin); w.class.External() && c > 0 && c < ExternalWeightUnbounded {
+			units = c
+		}
+	}
+	queued := st.interactive.total + st.background.len() + st.external.total + st.externalBulk.total
+	wait := float64(st.held+queued+w.weight) / float64(units)
+	if timed {
+		wait *= float64(st.leaseRing(w.class).mean())
+	}
+	return wait
+}
+
+// joinAltsLocked makes a queued in-house waiter of several candidates
+// admissible by the other distinct targets of its choice: each holds it in
+// its foreign set until the waiter is admitted or dropped (leaveAltsLocked).
+// External waiters wait on their one target (their wait budget and the
+// prediction are that target's).
+func (d *Dispatcher) joinAltsLocked(ch choice, home *targetState, w *waiter) {
+	if len(ch.distinct) < 2 || w.class.External() || w.admitted {
+		return
+	}
+	for _, i := range ch.distinct {
+		st := ch.sts[i]
+		if st == home {
+			continue
+		}
+		w.alts = append(w.alts, altSeat{st: st, idx: i, reapRef: ch.ws[i].reapRef, deadlineIn: ch.ws[i].deadlineIn})
+		st.foreign[w] = struct{}{}
+	}
+	if len(w.alts) > 0 {
+		w.home = home
+	}
+}
+
+// leaveAltsLocked takes a waiter out of the foreign sets of its other
+// targets — on every admission (handoffLocked) and every drop.
+func (d *Dispatcher) leaveAltsLocked(w *waiter) {
+	for _, a := range w.alts {
+		delete(a.st.foreign, w)
+	}
+	w.alts = nil
+}
+
+// seatFreedLocked hands the units st's own queues left free to the in-house
+// waiters of several candidates queued on another target (oldest first, in
+// class rank order): each is taken out of its home queue and admitted here
+// with this candidate's reap reference and deadline. With slots (> 0) a
+// waiter is admitted only where a newcomer of its class would be now
+// (eligibleNowLocked: free unit, herald term, no higher-ranked head
+// waiting); without slots (pass-through) every one is.
+func (d *Dispatcher) seatFreedLocked(st *targetState, slots int) {
+	for len(st.foreign) > 0 {
+		var pick *waiter
+		for _, c := range d.currentSettings().RankOrder {
+			if c.External() || (slots > 0 && !d.eligibleNowLocked(st, c, 1, slots)) {
+				continue
+			}
+			for w := range st.foreign {
+				if w.class == c && (pick == nil || w.enqueued.Before(pick.enqueued) ||
+					(w.enqueued.Equal(pick.enqueued) && w.seq < pick.seq)) {
+					pick = w
+				}
+			}
+			if pick != nil {
+				break
+			}
+		}
+		if pick == nil {
+			return
+		}
+		var seat altSeat
+		for _, a := range pick.alts {
+			if a.st == st {
+				seat = a
+			}
+		}
+		switch pick.class {
+		case ClassInteractive:
+			pick.home.interactive.remove(pick)
+		case ClassBackground:
+			pick.home.background.remove(pick)
+		}
+		pick.chosen, pick.reapRef, pick.deadlineIn = seat.idx, seat.reapRef, seat.deadlineIn
+		d.handoffLocked(st, pick, slots > 0)
+	}
+}

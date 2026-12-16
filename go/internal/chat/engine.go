@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 	"time"
 
@@ -372,6 +373,77 @@ var queuedEventInterval = 20 * time.Second
 // does), so there is no concurrent sink access. An immediate admission (slot
 // free) emits NO event — the first tick is one interval away.
 func (e *Engine) acquireQueued(ctx context.Context, adm llm.Admission, b *backends.Backend, iter int, sink Sink) (*dispatch.Lease, context.Context, error) {
+	return e.queued(iter, sink, func() (*dispatch.Lease, context.Context, error) {
+		return adm.Acquire(ctx, b, "chat", e.cfg.LLMTimeout)
+	})
+}
+
+// acquireQueuedAt is acquireQueued for step i of the chain when chain[i]
+// has equal peers (balance.md): the dispatcher picks the member, which then
+// stands at chain[i] (llm.Admission.AcquireAt). Only the goroutine that runs
+// the acquire touches chain until it returns.
+func (e *Engine) acquireQueuedAt(ctx context.Context, adm llm.Admission, chain []backends.Backend, i, iter int, sink Sink) (*dispatch.Lease, context.Context, error) {
+	return e.queued(iter, sink, func() (*dispatch.Lease, context.Context, error) {
+		return adm.AcquireAt(ctx, chain, i, "chat", hasChatModel,
+			func(*backends.Backend) time.Duration { return e.cfg.LLMTimeout })
+	})
+}
+
+// stepLease takes the first lease of step i when chain[i] has equal peers
+// (backends.Balanced): the dispatcher picks the row, which then stands at
+// chain[i]. A row without peers gets an empty hold — its run loop acquires
+// as before. A failed acquire comes back as the turn's outcome.
+func (e *Engine) stepLease(ctx context.Context, adm llm.Admission, chain []backends.Backend, i, iter int, sink Sink, spent int) (*stepHold, *streamOutcome) {
+	if members, _ := backends.Balanced(chain, i, "chat", hasChatModel, backends.AffinityFrom(ctx)); len(members) == 1 && members[0] == i {
+		return &stepHold{}, nil
+	}
+	l, rc, admErr := e.acquireQueuedAt(ctx, adm, chain, i, iter, sink)
+	if admErr != nil {
+		b := chain[i]
+		return &stepHold{}, &streamOutcome{backend: b, model: b.ModelFor("chat").Model, err: admErr, canceled: ctx.Err() != nil, spent: spent}
+	}
+	return &stepHold{lease: l, runCtx: rc}, nil
+}
+
+// stepHold is the lease stepLease took for a step's first run, if any.
+type stepHold struct {
+	lease  *dispatch.Lease
+	runCtx context.Context
+}
+
+// take hands the held lease out once; without one (or after) it runs acquire.
+func (h *stepHold) take(acquire func() (*dispatch.Lease, context.Context, error)) (*dispatch.Lease, context.Context, error) {
+	if h.lease == nil {
+		return acquire()
+	}
+	l, rc := h.lease, h.runCtx
+	h.lease, h.runCtx = nil, nil
+	return l, rc, nil
+}
+
+// drop releases a lease that was never used (the step ended before its run).
+func (h *stepHold) drop() {
+	if h.lease != nil {
+		h.lease.Release()
+		h.lease = nil
+	}
+}
+
+// withSessionAffinity makes a chat session the prompt-cache affinity of its
+// turns (balance.md §2.4) unless ctx carries one already.
+func withSessionAffinity(ctx context.Context, sessID string) context.Context {
+	if sessID == "" || backends.AffinityFrom(ctx) != "" {
+		return ctx
+	}
+	return backends.WithAffinity(ctx, "chat-session:"+sessID)
+}
+
+// hasChatModel is the walk's rule for a row it attempts at all.
+func hasChatModel(b *backends.Backend) bool { return b.ModelFor("chat").Model != "" }
+
+// queued runs a blocking acquire with the "queued" keepalive of
+// acquireQueued.
+func (e *Engine) queued(iter int, sink Sink, acquire func() (*dispatch.Lease, context.Context, error)) (*dispatch.Lease, context.Context, error) {
 	type acqResult struct {
 		lease  *dispatch.Lease
 		runCtx context.Context
@@ -379,7 +451,7 @@ func (e *Engine) acquireQueued(ctx context.Context, adm llm.Admission, b *backen
 	}
 	done := make(chan acqResult, 1)
 	go func() {
-		lease, runCtx, err := adm.Acquire(ctx, b, "chat", e.cfg.LLMTimeout)
+		lease, runCtx, err := acquire()
 		done <- acqResult{lease, runCtx, err}
 	}()
 	t := time.NewTicker(queuedEventInterval)
@@ -416,20 +488,35 @@ func (e *Engine) runStream(ctx context.Context, chain []backends.Backend, msgs [
 	// for the whole call: a failover after its rerun keeps them, and the next
 	// row gets what the budget has left.
 	spent := 0
+	// The walk may move a row forward (equal-priority balance): it walks its
+	// own copy. A session is the affinity of its turns — they share the
+	// conversation prefix in the server's prompt cache (balance.md §2.4).
+	chain = slices.Clone(chain)
+	ctx = withSessionAffinity(ctx, sessID)
 chainLoop:
 	for i := range chain {
+		if !hasChatModel(&chain[i]) {
+			lastBackend = chain[i]
+			lastErr = fmt.Errorf("backend %q has no chat model", chain[i].Name)
+			continue
+		}
+		// Among equal rows the first lease of this step comes before the
+		// backend event: the dispatcher picks the row (acquireQueuedAt). A
+		// row without peers keeps the order of before — the event, then the
+		// acquire inside the run loop.
+		pre, failed := e.stepLease(ctx, adm, chain, i, iter, sink, spent)
+		if failed != nil {
+			return *failed
+		}
 		b := chain[i]
 		lastBackend = b
 		model := b.ModelFor("chat").Model
-		if model == "" {
-			lastErr = fmt.Errorf("backend %q has no chat model", b.Name)
-			continue
-		}
 		tools, toolsActive, choiceNone := e.toolsFor(&b, toolsEnabled, closing)
 		if serr := sink.Event("backend", map[string]any{
 			"backend": b.Name, "model": model, "trust": string(b.Trust),
 			"tools_active": toolsActive, "fallback": i > 0,
 		}); serr != nil {
+			pre.drop()
 			return streamOutcome{err: serr}
 		}
 
@@ -437,6 +524,7 @@ chainLoop:
 		started := false
 		limit, left := e.budgetFor(b, budgetLeft, spent)
 		if !left {
+			pre.drop()
 			return streamOutcome{backend: b, model: model, err: errEmptyAnswer, spent: spent}
 		}
 		opts := e.chatOptions(b, limit)
@@ -464,7 +552,11 @@ chainLoop:
 			// in the dispatcher queue behind a foreign stream lease (up to 900 s at
 			// the 1-slot GPU target) while a reverse-proxy idle timeout is ~60 s —
 			// so we emit a periodic "queued" keepalive event during the wait (C6).
-			lease, runCtx, admErr := e.acquireQueued(ctx, adm, &b, iter, sink)
+			// The step's first run takes the lease the choice above holds
+			// (stepHold.take); every other run acquires on its row.
+			lease, runCtx, admErr := pre.take(func() (*dispatch.Lease, context.Context, error) {
+				return e.acquireQueued(ctx, adm, &b, iter, sink)
+			})
 			if admErr != nil {
 				if ctx.Err() != nil {
 					// Client disconnect while queued: the wait slot is vacated,

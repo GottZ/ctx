@@ -969,6 +969,15 @@ func (h *ManageHandler) handleBackendList(w http.ResponseWriter, r *http.Request
 			if s.LastOK != "" {
 				v["last_ok"] = s.LastOK
 			}
+			// Equal-priority balance (balance.md): who shares a role's load
+			// with the row, and who keeps a fixed order beside it (another
+			// model at the same priority). Same scope only.
+			if len(s.SharesLoad) > 0 {
+				v["shares_load"] = s.SharesLoad
+			}
+			if len(s.FixedOrder) > 0 {
+				v["fixed_order"] = s.FixedOrder
+			}
 		}
 		list = append(list, v)
 	}

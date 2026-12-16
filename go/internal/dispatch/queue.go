@@ -70,6 +70,15 @@ type waiter struct {
 	// aging rule, A03-W8a).
 	pushAt   time.Time
 	agingDur time.Duration
+	// chosen is the index of the candidate the waiter is (or will be)
+	// admitted for — AcquireAny answers it (any.go); 0 for a single request.
+	chosen int
+	// home is the target whose queue holds an in-house waiter of several
+	// candidates, alts the other targets that may admit it first
+	// (seatFreed, any.go); both nil for a single request and for the
+	// external classes.
+	home *targetState
+	alts []altSeat
 }
 
 // classQueue is a per-principal wait queue of one target: per-bucket FIFOs

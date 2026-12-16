@@ -164,25 +164,35 @@ func noteDecideIncapable(served *backends.Backend, err error) {
 }
 
 // decideCapable reports whether a decide attempt is worth making: the chain
-// the call would walk must exist, and its first row must not be memoised as
-// incapable within the TTL. A chain error is left to the call itself (its
-// error path is the ordinary one).
+// the call would walk must exist, and no row the call may go to first — the
+// first row, and with it the rows of its equal-priority group, which share
+// its calls (backends.Balanced, balance.md) — may be memoised as incapable
+// within the TTL. A chain error is left to the call itself (its error path
+// is the ordinary one).
 func decideCapable(r *Router, role string, required backends.Sensitivity) bool {
 	chain, err := r.Pool.Chain(role, required, r.Tenant)
 	if err != nil || len(chain) == 0 {
 		return true
 	}
+	first := []int{0}
+	if chain[0].ModelFor(role).Model != "" {
+		first, _ = backends.Balanced(chain, 0, role, func(b *backends.Backend) bool { return b.ModelFor(role).Model != "" }, "")
+	}
 	decideIncapable.mu.Lock()
 	defer decideIncapable.mu.Unlock()
-	at, ok := decideIncapable.seen[chain[0].Name]
-	if !ok {
-		return true
+	for _, j := range first {
+		name := chain[j].Name
+		at, ok := decideIncapable.seen[name]
+		if !ok {
+			continue
+		}
+		if time.Since(at) > decideIncapableTTL {
+			delete(decideIncapable.seen, name)
+			continue
+		}
+		return false
 	}
-	if time.Since(at) > decideIncapableTTL {
-		delete(decideIncapable.seen, chain[0].Name)
-		return true
-	}
-	return false
+	return true
 }
 
 // decideStage names the two classifiers for wantDecide.
@@ -334,6 +344,9 @@ func stampDecision(entry *llmlog.Entry, d llm.Decision, names map[string]string)
 // ~1 060 prompt tokens of each pair — are byte-identical across the series.
 func evaluateRelationshipsDecide(ctx context.Context, pool *pgxpool.Pool, r *Router, source BlockInfo, candidates []BlockInfo, capped int) ([]Link, error) {
 	nonce := promptguard.NewNonce()
+	// The series lives from that prefix cache: among equal rows its calls
+	// home on one (balance.md §2.4) as long as that one has room.
+	ctx = backends.WithAffinity(ctx, "dream-decide:"+nonce)
 	links := make([]Link, 0, len(candidates))
 	for i := range candidates {
 		link, ok, err := decideOnePair(ctx, pool, r, source, candidates[i], capped, nonce)

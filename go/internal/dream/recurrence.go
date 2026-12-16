@@ -110,6 +110,8 @@ func DetectRecurrence(ctx context.Context, pool *pgxpool.Pool, r *Router, opts l
 // generating prompt, by mode or as fallback, builds its own with a fresh one.
 func confirmRecurrences(ctx context.Context, pool *pgxpool.Pool, r *Router, opts llm.Options, source BlockInfo, candidates []recurrenceCandidate) []Link {
 	nonce := promptguard.NewNonce()
+	// One series, one home among equal rows (balance.md §2.4).
+	ctx = backends.WithAffinity(ctx, "dream-decide:"+nonce)
 	gates := r.writeGates()
 	links := make([]Link, 0, len(candidates))
 	for _, c := range candidates {
