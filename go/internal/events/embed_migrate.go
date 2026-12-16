@@ -127,6 +127,17 @@ type migrateResult struct {
 	pickedAt time.Time
 }
 
+// modelMismatchAttempt is the backend of the first attempt of a chain walk
+// whose answer the register refused for its length, "" when there is none.
+func modelMismatchAttempt(attempts []embedcache.WireAttempt) string {
+	for _, a := range attempts {
+		if a.Class == backends.ClassModelMismatch.String() {
+			return a.Backend
+		}
+	}
+	return ""
+}
+
 // errMigrationServedModelMismatch is the per-block fail-closed net behind
 // the per-cycle Model-Guard (§4.2): the backend that ACTUALLY served the
 // embed resolved a model other than to_model under the embed_next key —
@@ -565,6 +576,17 @@ func (s *Scheduler) migrateOneEmbedding(ctx context.Context, router *dream.Route
 			// (H1a): no memo per block — every block would meet the same
 			// endpoint — but the guard's pause, with the answer's length.
 			return fmt.Errorf("%w: model guard: %w", errMigrationServedModelMismatch, err)
+		}
+		if refused := modelMismatchAttempt(attempts); refused != "" {
+			// The same refusal on an earlier link: the chain went on past it
+			// (model_mismatch is a failover class, review finding M2) and a
+			// later row answered or failed otherwise. The arm does not take
+			// that way round — the vector of a fallback row would hide a
+			// broken arming until the confirm — it pauses as above and stores
+			// nothing.
+			return fmt.Errorf("%w: model guard: backend %s answered %q with a length its register row rules out (attempt class %s) — "+
+				"the endpoint serves another model under this name; nothing of this block was stored",
+				errMigrationServedModelMismatch, refused, mig.ToModel, backends.ClassModelMismatch)
 		}
 		if err != nil {
 			var werr error

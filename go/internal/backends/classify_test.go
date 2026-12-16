@@ -62,6 +62,8 @@ func TestClassNextAndCooldown(t *testing.T) {
 		ClassOK: false,
 		// Fail-closed until their walk rules land (F-W10, W06-14).
 		ClassBusy: false, ClassQuotaExhausted: false,
+		// A refused embed answer: every row checks its own (M2).
+		ClassModelMismatch: true,
 	}
 	for class, want := range next {
 		if got := class.Next(); got != want {
@@ -107,5 +109,11 @@ func TestClassNextAndCooldown(t *testing.T) {
 	}
 	if s := ClassQuotaExhausted.String(); s != "quota_exhausted" {
 		t.Errorf("quota renders as %q", s)
+	}
+	if d := ClassModelMismatch.Cooldown(0); d != 30*time.Second {
+		t.Errorf("model mismatch cooldown = %s, want the gateway's 30s", d)
+	}
+	if s := ClassModelMismatch.String(); s != "model_mismatch" {
+		t.Errorf("model mismatch renders as %q", s)
 	}
 }

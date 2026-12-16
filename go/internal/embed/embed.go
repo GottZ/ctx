@@ -246,6 +246,20 @@ func Embed(ctx context.Context, b backends.Backend, text string, prefix Prefix) 
 // the wrong space under the right label.
 var ErrRegisterDimensions = errors.New("embed: the answer's length does not match the model's register row")
 
+// registerLengthError is how Embed returns ErrRegisterDimensions: with its
+// failover class, model_mismatch (review finding M2). Unclassified, the
+// refusal was a server fault, which stops the chain without a cooldown — a
+// correct fallback row was never asked, and the wrong row was asked first
+// on every call.
+type registerLengthError struct{ msg string }
+
+func (e *registerLengthError) Error() string { return e.msg }
+
+func (e *registerLengthError) Unwrap() error { return ErrRegisterDimensions }
+
+// FailoverClass names the class for backends.Classify.
+func (e *registerLengthError) FailoverClass() backends.ErrClass { return backends.ClassModelMismatch }
+
 // checkRegisteredLength holds an answer of n components against model's
 // register row: exactly native_dims, for a Matryoshka model too. ctx's own
 // embed calls never ask for fewer dimensions (neither wire body carries a
@@ -261,8 +275,8 @@ func checkRegisteredLength(model string, prof backends.EmbedProfile, n int) erro
 	if prof.NativeDims <= 0 || n == prof.NativeDims {
 		return nil
 	}
-	return fmt.Errorf("%w: %d components for %q, its row says %d native (ctx asks every model for its native length and cuts it itself) — the endpoint serves another model under this name; nothing is cut or stored",
-		ErrRegisterDimensions, n, model, prof.NativeDims)
+	return &registerLengthError{msg: fmt.Sprintf("%v: %d components for %q, its row says %d native (ctx asks every model for its native length and cuts it itself) — the endpoint serves another model under this name; nothing is cut or stored",
+		ErrRegisterDimensions, n, model, prof.NativeDims)}
 }
 
 // EmbedRaw embeds the inputs of one gateway sub-block (design/02 §4.8,
