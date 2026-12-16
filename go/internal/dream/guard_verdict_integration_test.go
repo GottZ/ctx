@@ -690,3 +690,35 @@ func TestGuardVerdict_FailuresPauseLongerAndNeverStarveNewBlocks(t *testing.T) {
 		t.Fatalf("pick of one = %v (%v), want the new block %s before the failing one", ids, err, gvOther)
 	}
 }
+
+// TestGuardVerdict_ArchivesAreListedCountedAndTakenBackInBatches: the
+// guard list shows what the verdict archived (status archived_dup), the
+// stats count it, and a batch keep brings it back (review M2); a cosine
+// archive stays out of the list.
+func TestGuardVerdict_ArchivesAreListedCountedAndTakenBackInBatches(t *testing.T) {
+	pool := testdb.SetupTestDB(t)
+	ctx := context.Background()
+	gvSeed(t, pool)
+	gvSeam(t, gvLetter("A"), gvLetter("A"))
+	gvRun(t, pool)
+	gvInsert(t, pool, gvOther, "private", "Kosinus-Archiv", "alt", gvVec(1), time.Now())
+	if _, err := pool.Exec(ctx, `UPDATE context_blocks SET is_archived = true, guard_status = 'archived_dup' WHERE id = $1::uuid`, gvOther); err != nil {
+		t.Fatal(err)
+	}
+	scopes := []string{"private"}
+	list, err := store.GuardList(ctx, pool, scopes, "", "archived_dup", nil, 50)
+	if err != nil || len(list) != 1 || list[0].ID != gvNew {
+		t.Fatalf("guard list archived_dup = %+v (%v), want exactly N", list, err)
+	}
+	st, err := store.GetGuardStats(ctx, pool, scopes)
+	if err != nil || st.VerdictArchived != 1 {
+		t.Fatalf("verdict_archived = %v (%v), want 1", st, err)
+	}
+	resolved, skipped, err := store.GuardResolveBatch(ctx, pool, []string{gvNew, gvOther}, "keep", scopes)
+	if err != nil || len(resolved) != 1 || resolved[0].ID != gvNew || len(skipped) != 1 || skipped[0].ID != gvOther {
+		t.Fatalf("batch keep: resolved %+v skipped %+v (%v)", resolved, skipped, err)
+	}
+	if n := gvRead(t, pool, gvNew); n.archived || n.status != "active" {
+		t.Fatalf("N after batch keep: %+v", n)
+	}
+}
