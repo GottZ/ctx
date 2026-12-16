@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
+	"slices"
 	"strings"
 	"time"
 
@@ -208,15 +210,15 @@ func judgeWaitingBlock(ctx context.Context, pool *pgxpool.Pool, r *Router, set *
 	// A candidate is a block of N's own scope (an archive or a link across
 	// scopes would hide N from, or show a link to, readers who cannot read
 	// the other side — review H3/N5) that no supersedes chain joins to N
-	// (review H2) and that no block replaces (review C1, round 3: N saying
-	// what a superseded C said is a return to that statement, not a
-	// duplicate — archived against C, it would be gone, since only the
-	// replacing block stands).
-	var cands []guard.VerdictNeighbour
-	for _, c := range near {
-		if c.Similarity >= floor && c.Scope == n.Scope && !family[c.ID] && !c.Superseded && len(cands) < opts.Candidates {
-			cands = append(cands, c)
-		}
+	// (review H2) and that does not count as replaced (review C1, round 3,
+	// and F1: N saying what a replaced C said is a return to that
+	// statement, not a duplicate — archived against C, it would be gone,
+	// since only the replacing block stands). The query selects them before
+	// its limit (guard.VerdictCandidates): filtered after the limit of the
+	// neighbour list, a circle of ineligible neighbours hid an eligible one.
+	cands, err := guard.VerdictCandidates(ctx, pool, set, id, opts.Candidates, opts.EfSearch, floor, slices.Collect(maps.Keys(family)))
+	if err != nil {
+		return err
 	}
 	plan := guard.VerdictPlan{BlockID: id, Block: n.State(), ContentHash: n.ContentHash, Archive: -1}
 	if len(cands) > 0 {

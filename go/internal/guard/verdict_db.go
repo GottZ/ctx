@@ -99,11 +99,6 @@ type VerdictNeighbour struct {
 	Sensitivity string
 	CreatedAt   time.Time
 	Similarity  float64
-	// Superseded: the block counts as replaced (store.SupersededSQL — its
-	// superseded_by, or a supersedes link the query hides it by). Such a
-	// block is shown as a neighbour, never judged as a candidate (review C1
-	// of #635, round 3, and F1 of its follow-up).
-	Superseded bool
 }
 
 // verdictLinksShown is how many links per block the verdict reads (the most
@@ -228,8 +223,7 @@ func LoadVerdictBlocks(ctx context.Context, q pgxdb.Querier, ids []string) (map[
 // a candidate type, the own scope or a scope of the own tenant
 // (migration 156) — the verdict never sees a block of another tenant.
 var verdictNeighboursSQL = `SELECT c.id::text, c.scope, c.title, COALESCE(c.sensitivity, ''), c.created_at,
-	       round((1 - (c.embedding::halfvec(1024) <=> $1::vector(1024)::halfvec(1024)))::numeric, 4)::float8,
-	       ` + store.SupersededSQL("c") + `
+	       round((1 - (c.embedding::halfvec(1024) <=> $1::vector(1024)::halfvec(1024)))::numeric, 4)::float8
 	  FROM context_blocks c
 	 WHERE c.id != $2::uuid
 	   AND NOT c.is_archived
@@ -244,14 +238,70 @@ var verdictNeighboursSQL = `SELECT c.id::text, c.scope, c.title, COALESCE(c.sens
 	 ORDER BY c.embedding::halfvec(1024) <=> $1::vector(1024)::halfvec(1024)
 	 LIMIT $6`
 
+// verdictCandidatesSQL is the verdict's candidate query ($1 the block's
+// vector as text, $2 its id, $3 its scope, $4 the candidate types, $5 the
+// ids no candidate may be — N's supersedes family —, $6 n, $7 the type's
+// review threshold): the n nearest blocks that may be judged against N —
+// in N's own scope, a candidate type, not archived, no chunk, a current
+// vector, not in the family and not counting as replaced
+// (store.SupersededSQL) — and of those, the ones at or above the threshold.
+// The eligibility is part of the nearest-neighbour statement, before its
+// LIMIT (review of #641: filtered after the limit of the neighbour query, a
+// circle of replaced or foreign-scope neighbours left N "clean" without a
+// verdict although an eligible candidate above the threshold stood behind
+// them). With hnsw.iterative_scan the index keeps scanning past ineligible
+// rows until n eligible ones are found (up to hnsw.max_scan_tuples); the
+// threshold is applied outside the LIMIT, so the scan stops at n eligible
+// rows instead of searching for rows above it.
+var verdictCandidatesSQL = `SELECT x.id, x.scope, x.title, x.sensitivity, x.created_at, x.sim FROM (
+	SELECT c.id::text AS id, c.scope, c.title, COALESCE(c.sensitivity, '') AS sensitivity, c.created_at,
+	       round((1 - (c.embedding::halfvec(1024) <=> $1::vector(1024)::halfvec(1024)))::numeric, 4)::float8 AS sim
+	  FROM context_blocks c
+	 WHERE c.id != $2::uuid
+	   AND c.scope = $3
+	   AND NOT c.is_archived
+	   AND c.embedding IS NOT NULL
+	   AND NOT c.embedding_stale
+	   AND c.lifecycle_state != 'chunk'
+	   AND c.type_name = ANY($4::text[])
+	   AND c.id <> ALL($5::uuid[])
+	   AND NOT ` + store.SupersededSQL("c") + `
+	 ORDER BY c.embedding::halfvec(1024) <=> $1::vector(1024)::halfvec(1024)
+	 LIMIT $6) x
+	WHERE x.sim >= $7
+	ORDER BY x.sim DESC`
+
+// VerdictCandidates returns the candidates block id is judged against
+// (verdictCandidatesSQL): up to n, most similar first, each at or above
+// floor, read through the HNSW index in a read-only transaction of its own
+// with the guard's search window (efSearch), the iterative scan and the
+// index plan the batch pins (guardIndexPlanOn).
+func VerdictCandidates(ctx context.Context, pool pgxdb.Beginner, set *blocktype.Set, id string, n, efSearch int, floor float64, exclude []string) ([]VerdictNeighbour, error) {
+	return verdictNearest(ctx, pool, "guard: verdict candidates", id, efSearch, func(tx pgx.Tx, vec, scope, _ string) (pgx.Rows, error) {
+		if exclude == nil {
+			exclude = []string{}
+		}
+		return tx.Query(ctx, verdictCandidatesSQL, vec, id, scope, set.GuardCandidateTypes(), exclude, n, floor)
+	})
+}
+
 // VerdictNeighbours returns the n nearest candidates of block id (its type's
 // candidate policy), most similar first, read through the HNSW index in a
 // read-only transaction of its own with the guard's search window
 // (efSearch) and the index plan the batch pins (guardIndexPlanOn).
 func VerdictNeighbours(ctx context.Context, pool pgxdb.Beginner, set *blocktype.Set, id string, n, efSearch int) ([]VerdictNeighbour, error) {
+	return verdictNearest(ctx, pool, "guard: verdict neighbours", id, efSearch, func(tx pgx.Tx, vec, scope, typeName string) (pgx.Rows, error) {
+		return tx.Query(ctx, verdictNeighboursSQL, vec, id, scope, set.GuardCandidateTypes(), set.GuardSameScopeOnly(typeName), n)
+	})
+}
+
+// verdictNearest runs a nearest-neighbour query of block id (query, given
+// the block's vector, scope and type) in a read-only transaction with the
+// guard's search window, the iterative scan and the pinned index plan.
+func verdictNearest(ctx context.Context, pool pgxdb.Beginner, at, id string, efSearch int, query func(tx pgx.Tx, vec, scope, typeName string) (pgx.Rows, error)) ([]VerdictNeighbour, error) {
 	var out []VerdictNeighbour
 	err := pgxdb.WriteOpts(ctx, pool, pgx.TxOptions{IsoLevel: pgx.ReadCommitted, AccessMode: pgx.ReadOnly},
-		pgxdb.At("guard: verdict neighbours"), func(tx pgx.Tx) error {
+		pgxdb.At(at), func(tx pgx.Tx) error {
 			var vec, scope, typeName string
 			if err := tx.QueryRow(ctx, `SELECT embedding::text, scope, type_name FROM context_blocks WHERE id = $1::uuid AND embedding IS NOT NULL`, id).
 				Scan(&vec, &scope, &typeName); err != nil {
@@ -266,19 +316,19 @@ func VerdictNeighbours(ctx context.Context, pool pgxdb.Beginner, set *blocktype.
 			if _, err := tx.Exec(ctx, "SET LOCAL hnsw.iterative_scan = 'relaxed_order'; "+guardIndexPlanOn); err != nil {
 				return err
 			}
-			rows, err := tx.Query(ctx, verdictNeighboursSQL, vec, id, scope, set.GuardCandidateTypes(), set.GuardSameScopeOnly(typeName), n)
+			rows, err := query(tx, vec, scope, typeName)
 			if err != nil {
 				return err
 			}
 			out, err = pgx.CollectRows(rows, func(r pgx.CollectableRow) (VerdictNeighbour, error) {
 				var v VerdictNeighbour
-				err := r.Scan(&v.ID, &v.Scope, &v.Title, &v.Sensitivity, &v.CreatedAt, &v.Similarity, &v.Superseded)
+				err := r.Scan(&v.ID, &v.Scope, &v.Title, &v.Sensitivity, &v.CreatedAt, &v.Similarity)
 				return v, err
 			})
 			return err
 		})
 	if err != nil {
-		return nil, fmt.Errorf("guard: verdict neighbours: %w", err)
+		return nil, fmt.Errorf("%s: %w", at, err)
 	}
 	return out, nil
 }
