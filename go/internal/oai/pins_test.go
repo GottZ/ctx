@@ -719,3 +719,47 @@ func TestPinFactsOnlyForTheCarriersOneModel(t *testing.T) {
 		}
 	}
 }
+
+// TestPinVisionFromThePinsRows (Copilot on PR #634, finding 3): without
+// policy.vision the door decides images for a pin by the rows of the pin —
+// an image-capable model pinned behind a text-only role takes images and is
+// served by its row; a text model pinned behind an image-capable role
+// refuses them at the door; an explicit policy.vision of the carrier still
+// decides. Red: the carrier's effective vision, resolved from its role's
+// chain at load, refuses the image of the vision model.
+func TestPinVisionFromThePinsRows(t *testing.T) {
+	const param = "messages[0].content[1].image_url.url"
+	text, vision := newUpstream(t, answerSGLang), newUpstream(t, answerSGLang)
+	textRow := text.row("text-row", backends.TrustFull, 20)
+	textRow.ModelMap = map[string]backends.ModelSpec{"chat": {Model: "text-model"}}
+	visionRow := vision.row("vision-row", backends.TrustFull, 10)
+	visionRow.Roles, visionRow.ModelMap = nil, map[string]backends.ModelSpec{backends.PinKeyPrefix + "chat": {Model: "vision-model"}}
+	capable := withDeps(func(d *oai.Deps) { d.RowVision = func(b *backends.Backend) bool { return b.Name == "vision-row" } })
+	rig := newChatRig(t, []backends.Backend{textRow, visionRow}, 4, 1, capable)
+
+	rig.reg.reg.SetVisionView(doorView(false)) // the role's chain: text only
+	rig.reg.reload(t, chatAliases())
+	v0 := vision.hits.Load()
+	if a := rig.post(t, imageBody("vision-model")); a.status != http.StatusOK || vision.hits.Load()-v0 != 1 {
+		t.Fatalf("image to the pinned vision model behind a text role: %d %s (vision hits %d), want 200 from its row", a.status, a.body, vision.hits.Load()-v0)
+	}
+
+	rig.reg.reg.SetVisionView(doorView(true)) // the role's chain: image-capable
+	rig.reg.reload(t, chatAliases())
+	t0 := text.hits.Load()
+	a := rig.post(t, imageBody("text-model"))
+	if code, p, _ := a.envelope(t); a.status != http.StatusBadRequest || code != "unsupported_value" || p != param || text.hits.Load() != t0 {
+		t.Errorf("image to the pinned text model behind an image role: %d %s, want 400 at %s, no upstream", a.status, a.body, param)
+	}
+
+	aliases := chatAliases()
+	for i := range aliases {
+		if aliases[i].id == idChat {
+			aliases[i].policy = `{"vision":false}`
+		}
+	}
+	rig.reg.reload(t, aliases)
+	if a := rig.post(t, imageBody("vision-model")); a.status != http.StatusBadRequest {
+		t.Errorf("carrier's policy.vision=false: image to the pinned vision model answered %d, want 400", a.status)
+	}
+}

@@ -76,8 +76,8 @@ func (d Deps) ResolveModel(ctx context.Context, ca *auth.ConsumerAuth, name stri
 // and its pool rows), for a caller that reads more of them.
 func (d Deps) resolveModelIn(ctx context.Context, ca *auth.ConsumerAuth, name string, v pinView) (Resolution, bool, error) {
 	if !modelalias.Present(v.snap, name, aliasScope(ca)) {
-		if carrier, only, ok := v.carrier(name); ok {
-			carrier = withModelFacts(carrier, only)
+		if carrier, only, vision, ok := v.carrier(name); ok {
+			carrier = pinnedCarrier(carrier, only, vision)
 			if ca.AllModels {
 				return Resolution{Alias: carrier, Pin: name}, true, nil
 			}
@@ -98,8 +98,8 @@ func (d Deps) resolveModelIn(ctx context.Context, ca *auth.ConsumerAuth, name st
 func (d Deps) lookupModel(ca *auth.ConsumerAuth, name string) (Resolution, bool) {
 	snap := d.Aliases.Snapshot()
 	if !modelalias.Present(snap, name, aliasScope(ca)) {
-		if carrier, only, ok := d.pinView(ca, snap).carrier(name); ok {
-			return Resolution{Alias: withModelFacts(carrier, only), Pin: name}, true
+		if carrier, only, vision, ok := d.pinView(ca, snap).carrier(name); ok {
+			return Resolution{Alias: pinnedCarrier(carrier, only, vision), Pin: name}, true
 		}
 	}
 	a, ok := modelalias.Lookup(snap, name, aliasScope(ca))
@@ -128,6 +128,9 @@ type pinView struct {
 	rows       []backends.Backend
 	tenant     string
 	exportable []string
+	// capable reports a row's probed image capability (Deps.RowVision, else
+	// Pool.RowImageCapable); nil without a pool.
+	capable func(*backends.Backend) bool
 }
 
 func (d Deps) pinView(ca *auth.ConsumerAuth, snap *modelalias.Snapshot) pinView {
@@ -138,6 +141,10 @@ func (d Deps) pinView(ca *auth.ConsumerAuth, snap *modelalias.Snapshot) pinView 
 	v.rows = d.Pool.Snapshot()
 	if d.Settings != nil {
 		v.exportable = d.Settings().ExportableRoles
+	}
+	v.capable = d.RowVision
+	if v.capable == nil {
+		v.capable = d.Pool.RowImageCapable
 	}
 	return v
 }
@@ -173,6 +180,24 @@ func withModelFacts(a modelalias.Alias, only bool) modelalias.Alias {
 		a.Policy.EmbeddingNativeDims = modelalias.Opt[int]{}
 		a.Policy.EmbeddingMatryoshkaMin = modelalias.Opt[int]{}
 		a.Policy.ContextLength = modelalias.Opt[int]{}
+	}
+	return a
+}
+
+// pinnedCarrier is the carrier a pinned request runs under: its model facts
+// as withModelFacts leaves them, and — unless its policy.vision decides —
+// the effective vision of the pin's own rows (vision: a row of the pin in
+// the carrier's lasting reach reported vision=true), not of its role's
+// chain, which the registry resolved at load: a vision model pinned behind
+// a text role takes images, a text model pinned behind a vision role
+// refuses them at the door (modelalias.DoorVision reads the two fields).
+func pinnedCarrier(a modelalias.Alias, only, vision bool) modelalias.Alias {
+	a = withModelFacts(a, only)
+	if !a.Policy.Vision.Set {
+		a.EffectiveVision, a.VisionSource = false, modelalias.VisionNone
+		if vision {
+			a.EffectiveVision, a.VisionSource = true, modelalias.VisionBackend
+		}
 	}
 	return a
 }
@@ -221,11 +246,13 @@ func (v pinView) reaches(a *modelalias.Alias, b *backends.Backend) bool {
 // carrier is the alias a request pinned to model is carried by: the first
 // offered alias in carrier order with a row in its lasting reach that sends
 // model for its role; only reports that the carrier's role serves model and
-// no other model on the rows of its lasting reach (roleModels). false when
-// model is no name a request can pin or no such alias exists.
-func (v pinView) carrier(model string) (carrier modelalias.Alias, only, ok bool) {
+// no other model on the rows of its lasting reach (roleModels), vision that
+// one of those rows of the pin reported vision=true (on the row as the
+// pinned chain sees it, backends.PinnedRow). false when model is no name a
+// request can pin or no such alias exists.
+func (v pinView) carrier(model string) (carrier modelalias.Alias, only, vision, ok bool) {
 	if !backends.ValidPinName(model) {
-		return modelalias.Alias{}, false, false
+		return modelalias.Alias{}, false, false, false
 	}
 	type hit struct {
 		row  *backends.Backend
@@ -244,7 +271,7 @@ func (v pinView) carrier(model string) (carrier modelalias.Alias, only, ok bool)
 		}
 	}
 	if len(hits) == 0 {
-		return modelalias.Alias{}, false, false
+		return modelalias.Alias{}, false, false, false
 	}
 	offers := v.offers()
 	for i := range offers {
@@ -252,15 +279,17 @@ func (v pinView) carrier(model string) (carrier modelalias.Alias, only, ok bool)
 		for _, h := range hits {
 			if h.role == a.Role && v.reaches(a, h.row) {
 				ok = true
-				break
+				if row, _ := h.row.PinnedRow(a.Role, model); v.capable != nil && v.capable(&row) {
+					vision = true
+				}
 			}
 		}
 		if ok {
 			served := v.roleModels(a)
-			return *a, len(served) == 1 && served[0] == model, true
+			return *a, len(served) == 1 && served[0] == model, vision, true
 		}
 	}
-	return modelalias.Alias{}, false, false
+	return modelalias.Alias{}, false, false, false
 }
 
 // roleModels are the models alias a's role is served with on the rows of
