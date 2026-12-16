@@ -56,16 +56,15 @@ func (h *ManageHandler) endpointProbe(ctx context.Context, toBackend, fromModel,
 			"the probe tests the new model on that row: arm it again (\"embed_next\": {\"model\": %q}), or abort the migration and create it again for the row that carries the arming",
 			toBackend, targetModel, toModel, toModel)
 	}
-	refModel := fromModel
-	for _, role := range equivEmbedRoles {
-		if target.HasRole(role) {
-			refModel = embedModelFor(target, role)
-			break
-		}
-	}
+	refModel := embedmigration.ProbeReferenceModel(target, fromModel)
 	pctx, cancel := context.WithTimeout(ctx, endpointProbeTimeout)
 	defer cancel()
-	return embedmigration.ProbeEndpoint(pctx, *target, targetModel, *target, refModel, h.admittedRawEmbed)
+	p, err := embedmigration.ProbeEndpoint(pctx, *target, targetModel, *target, refModel, h.admittedRawEmbed)
+	if err != nil {
+		return nil, err
+	}
+	p.TargetID, p.TargetHost, p.TargetProtocol = target.ID, target.Host, string(target.Protocol)
+	return p, nil
 }
 
 // globalRowNamed is the _global (or unscoped) row of the snapshot named name.

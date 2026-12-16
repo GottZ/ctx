@@ -533,7 +533,7 @@ func ConfirmEmbedMigration(ctx context.Context, db *pgxpool.Pool, bpool *backend
 	if confirmBeforeSwapHook != nil {
 		confirmBeforeSwapHook()
 	}
-	if err := runConfirmSwapTx(ctx, db, migrationID, row, targets); err != nil {
+	if err := runConfirmSwapTx(ctx, db, migrationID, row, targets, probe); err != nil {
 		return nil, err
 	}
 
@@ -645,7 +645,7 @@ func confirmNextIndexesReady(ctx context.Context, db *pgxpool.Pool) error {
 }
 
 // runConfirmSwapTx is the ONE §4.8 transaction (steps 1-5 of the sketch).
-func runConfirmSwapTx(ctx context.Context, db *pgxpool.Pool, migrationID string, row *cutoverRow, targets []cutoverTarget) error {
+func runConfirmSwapTx(ctx context.Context, db *pgxpool.Pool, migrationID string, row *cutoverRow, targets []cutoverTarget, probe *embedmigration.EndpointProbe) error {
 	return pgxdb.Write(ctx, db, pgxdb.Stages{
 		Begin:  "embed-cutover: begin swap tx",
 		Commit: "embed-cutover: commit swap tx",
@@ -683,6 +683,9 @@ func runConfirmSwapTx(ctx context.Context, db *pgxpool.Pool, migrationID string,
 		if !slices.Equal(targetIDs(again), targetIDs(targets)) {
 			return fmt.Errorf("%w (validated %s, now %s)", ErrConfirmTargetsChanged,
 				strings.Join(targetNames(targets), ","), strings.Join(targetNames(again), ","))
+		}
+		if err := probedRowUnchanged(ctx, tx, probe, row.fromModel); err != nil {
+			return err
 		}
 		// (1) Cache flush FIRST (§4.9): the up-to-50k row deletes must not run
 		// under the later ACCESS-EXCLUSIVE lock on context_blocks — locks are
@@ -748,6 +751,36 @@ func runConfirmSwapTx(ctx context.Context, db *pgxpool.Pool, migrationID string,
 		}
 		return nil
 	})
+}
+
+// probedRowUnchanged holds the row the endpoint probe tested against the
+// database, under the swap's lock on context_backends: the swap goes ahead
+// only for the base_url, protocol and model names the probe saw (PR #638
+// review). No probe (a caller without WithEndpointProbe) checks nothing.
+func probedRowUnchanged(ctx context.Context, tx pgx.Tx, probe *embedmigration.EndpointProbe, fromModel string) error {
+	if probe == nil || probe.TargetID == "" {
+		return nil
+	}
+	var b backends.Backend
+	var protocol string
+	var raw []byte
+	err := tx.QueryRow(ctx, `SELECT name, base_url, protocol, roles, model_map FROM context_backends WHERE id = $1::uuid`,
+		probe.TargetID).Scan(&b.Name, &b.Host, &protocol, &b.Roles, &raw)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return fmt.Errorf("%w (the probed row %s is gone)", ErrConfirmTargetsChanged, probe.Target)
+	}
+	if err != nil {
+		return fmt.Errorf("embed-cutover: read the probed row: %w", err)
+	}
+	b.Protocol = backends.Protocol(protocol)
+	if b.ModelMap, err = backends.ReadModelMap(b.Name, raw); err != nil {
+		return fmt.Errorf("%w (the probed row %s: model_map: %w)", ErrConfirmTargetsChanged, probe.Target, err)
+	}
+	if why := probe.ProbedRowChanged(&b, fromModel); why != "" {
+		return fmt.Errorf("%w (the probed row %s changed since the probe: %s — this instance probed the row it had loaded; confirm again)",
+			ErrConfirmTargetsChanged, probe.Target, why)
+	}
+	return nil
 }
 
 // confirmPostCommit runs the §4.8 step-(6) convergence nets after the swap

@@ -255,3 +255,41 @@ func TestEmbedMigrationEndpointProbeDreamEmbedTarget(t *testing.T) {
 		t.Errorf("endpoint_probe = %v, want the dream-embed model %q as the old name and two models", p, emcFromModel)
 	}
 }
+
+// PR #638 review (CodeRabbit, embed_migration_probe.go:42): the confirm
+// swaps only if the row the probe tested is still the one in the database —
+// base_url, protocol and the two model names, compared under the swap's lock.
+// A host change on another instance, its NOTIFY not seen here, left the
+// probe on the old host of the pool snapshot, and the swap committed for a
+// host nobody had probed.
+func TestEmbedMigrationConfirmProbedRowUnchanged(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test")
+	}
+	ctx := context.Background()
+	pool := testdb.SetupTestDB(t)
+	h := emcHandler(pool)
+	emcSeedModels(t, pool)
+	emcSeedBackend(t, pool) // routes by name
+	emcNextIndexes(t, pool)
+	mustSuccess(t, manageAdmin(t, h, map[string]any{"action": "embed-migration-create",
+		"data": map[string]any{"from_model": emcFromModel, "to_model": emcToModel, "to_backend": emcBackendName}}))
+	if _, err := pool.Exec(ctx, `UPDATE context_embed_migrations SET status = 'verifying', verify_started_at = now(),
+		verify_report = '{"result":"green","completeness":{"result":"green","visibility_loss":0}}'::jsonb`); err != nil {
+		t.Fatalf("stamp verifying: %v", err)
+	}
+	// Another instance moves the row to a one-model endpoint; this instance's
+	// pool has not reloaded.
+	if _, err := pool.Exec(ctx, `UPDATE context_backends SET base_url = $1, updated_at = now() WHERE name = $2`,
+		emcEmbedEndpoint(t, false).URL, emcBackendName); err != nil {
+		t.Fatal(err)
+	}
+	rec := manageAdmin(t, h, map[string]any{"action": "embed-migration-confirm"})
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "changed") {
+		t.Fatalf("confirm after an unseen host change = %d %s, want 400 (the probed row changed)", rec.Code, rec.Body.String())
+	}
+	var status string
+	if err := pool.QueryRow(ctx, `SELECT status FROM context_embed_migrations`).Scan(&status); err != nil || status != "verifying" {
+		t.Errorf("status = %q (%v), want verifying", status, err)
+	}
+}

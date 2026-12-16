@@ -87,6 +87,48 @@ type EndpointProbe struct {
 	// SameWeights: the probe was judged for a migration declared
 	// same_weights (Refuse) — one model under both names is then required.
 	SameWeights bool `json:"same_weights,omitempty"`
+	// TargetID, TargetHost and TargetProtocol are the row the probe tested;
+	// the confirm compares them, with both model names, with the row in the
+	// database under its swap lock (ProbedRowChanged).
+	TargetID       string `json:"-"`
+	TargetHost     string `json:"-"`
+	TargetProtocol string `json:"-"`
+}
+
+// ProbeReferenceModel is the old name the probe embeds on target b: the
+// model of the first embed role the row carries (embed, else dream-embed —
+// the one its endpoint serves today; ModelFor(embed) on a dream-embed-only
+// row would fall back to 'default'), fromModel for a row with neither.
+func ProbeReferenceModel(b *backends.Backend, fromModel string) string {
+	for _, role := range []string{backends.RoleEmbed, backends.RoleDreamEmbed} {
+		if b.HasRole(role) {
+			if m := b.ModelFor(role).Model; m != "" {
+				return m
+			}
+			break
+		}
+	}
+	return fromModel
+}
+
+// ProbedRowChanged reports how row b of the database differs from the row
+// the probe tested, "" when it does not: another base_url or protocol, or
+// another new or old name. The confirm calls it under its swap lock (PR #638
+// review: a host change on another instance, its NOTIFY not seen, left the
+// probe on the snapshot's old host, and the swap committed for a host nobody
+// had probed).
+func (p *EndpointProbe) ProbedRowChanged(b *backends.Backend, fromModel string) string {
+	switch {
+	case b.Host != p.TargetHost:
+		return "its base_url changed"
+	case string(b.Protocol) != p.TargetProtocol:
+		return "its protocol changed"
+	case b.ModelMap[ModelMapKeyEmbedNext].Model != p.TargetModel:
+		return "its embed_next model changed"
+	case ProbeReferenceModel(b, fromModel) != p.ReferenceModel:
+		return "its embed model changed"
+	}
+	return ""
 }
 
 // Refuse judges the probe for a migration and records what it was judged
