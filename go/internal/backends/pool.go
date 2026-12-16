@@ -116,13 +116,16 @@ type Pool struct {
 	secrets SecretResolver
 	snap    atomic.Pointer[snapshot]
 	version atomic.Int64
-	// reloadM serializes Reload: a reload that started reading earlier stores
-	// its snapshot before a later one starts reading, so the later read is
-	// always the one that stays. Unserialized, a reload that read before a
-	// cutover's commit (a ClassAuth self-heal, a handler mutation) could store
-	// after the cutover's synchronous reload and bring the pre-flip model_map
-	// back until the next reload.
-	reloadM sync.Mutex
+	// reloadSlot serializes Reload (one slot): a reload that started reading
+	// earlier stores its snapshot before a later one starts reading, so the
+	// later read is always the one that stays. Unserialized, a reload that
+	// read before a cutover's commit (a ClassAuth self-heal, a handler
+	// mutation) could store after the cutover's synchronous reload and bring
+	// the pre-flip model_map back until the next reload. A slot rather than a
+	// mutex: a reload waits for it only as long as its own context (PR #638
+	// review — a reload stalled in its read held a mutex, and an admin
+	// write's follow-up reload with its 10-s bound waited at Lock past it).
+	reloadSlot chan struct{}
 
 	healthM sync.Mutex
 	health  map[string]*healthState // key = Backend.ID
@@ -143,7 +146,8 @@ type Pool struct {
 // stub, P1–P4): api_key_refs then resolve to empty keys with a warning.
 func NewPool(q pgxdb.Querier, secrets SecretResolver) *Pool {
 	p := &Pool{q: q, secrets: secrets, health: make(map[string]*healthState),
-		caps: make(map[string]capEntry), capKick: make(chan struct{}, 1), capTimeout: CapabilityProbeTimeout}
+		caps: make(map[string]capEntry), capKick: make(chan struct{}, 1), capTimeout: CapabilityProbeTimeout,
+		reloadSlot: make(chan struct{}, 1)}
 	p.snap.Store(&snapshot{})
 	return p
 }
@@ -180,8 +184,12 @@ SELECT profile_id, backend_id
 // doctrine); a failed secret resolution keeps the BACKEND (keyless) so the
 // 401→ClassAuth→Reload self-heal path stays reachable.
 func (p *Pool) Reload(ctx context.Context) error {
-	p.reloadM.Lock()
-	defer p.reloadM.Unlock()
+	select {
+	case p.reloadSlot <- struct{}{}:
+	case <-ctx.Done():
+		return fmt.Errorf("backends: reload: waiting for the reload before it: %w", ctx.Err())
+	}
+	defer func() { <-p.reloadSlot }()
 	rows, err := p.q.Query(ctx, loadBackendsSQL)
 	if err != nil {
 		return fmt.Errorf("backends: load: %w", err)

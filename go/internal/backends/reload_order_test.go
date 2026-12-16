@@ -6,6 +6,7 @@ package backends
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"sync"
 	"testing"
@@ -80,5 +81,39 @@ func TestReloadAnEarlierReadNeverOverwritesALaterOne(t *testing.T) {
 	}
 	if got := p.Snapshot()[0].ModelFor(RoleEmbed).Model; got != "new" {
 		t.Errorf("snapshot after both reloads names %q, want the later read \"new\" — the earlier read overwrote it", got)
+	}
+}
+
+// TestReloadWaitsForTheSlotOnlyAsLongAsItsContext: PR #638 review. A reload
+// waits for the one before it to finish, but not longer than its own
+// context: a reload stalled in its database read held the mutex, and a
+// follow-up reload of an admin write with its 10-s bound waited at Lock()
+// past that bound (and through a shutdown's drain).
+func TestReloadWaitsForTheSlotOnlyAsLongAsItsContext(t *testing.T) {
+	q := &orderQuerier{started: make(chan struct{}), release: make(chan struct{})}
+	p := NewPool(q, nil)
+	first := make(chan error, 1)
+	go func() { first <- p.Reload(context.Background()) }()
+	<-q.started // the first reload is stalled in its read
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	second := make(chan error, 1)
+	go func() { second <- p.Reload(ctx) }()
+	ended := false
+	select {
+	case err := <-second:
+		ended = true
+		if err == nil || !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("the waiting reload = %v, want its context's deadline", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Error("the waiting reload outlived its context by 1.9 s: it waits for the slot without its context")
+	}
+	close(q.release)
+	if err := <-first; err != nil {
+		t.Fatal(err)
+	}
+	if !ended {
+		<-second
 	}
 }
