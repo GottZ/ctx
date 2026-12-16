@@ -33,15 +33,17 @@ import (
 //     it asked again with C first, and N is archived only when both orders
 //     say so — the second order is the pass that resolves doubt, and a doubt
 //     it does not resolve keeps both blocks;
-//   - otherwise the class decides the link (update, overlap, conflict) or
-//     nothing (distinct). Marking C as superseded is NOT done: on the
+//   - otherwise the class decides the link (update, conflict) or nothing
+//     (overlap, distinct). Marking C as superseded is NOT done: on the
 //     development set the model called three unmarked contradictions an
 //     update (1.5 % of the pairs where C holds something N lacks), above the
 //     1 % fixed in advance, so an update is linked and both stay.
 //
-// The answer is read at the letter after the thinking (llm.DecideThinkingOptions);
-// a row that does not think is read at its first token and held to the stricter
-// threshold measured without thinking (guardVerdictNoThinkArchive).
+// The answer is read at the letter after the thinking (llm.DecideThinkingOptions).
+// Only an answer in the measured form archives: after thinking, from logprobs,
+// both orders from one row and model (eligible, archiveDecision). A row that
+// does not think, or a wire without logprobs, can link and keep but never
+// archive; measured, such a row found half the duplicates anyway.
 
 // guardVerdictSystemPrompt is the measured prompt (GUARD-LLM.md §1.2, "P6"),
 // byte for byte, with the thinking instruction the measurement appended.
@@ -83,13 +85,9 @@ const (
 	// after thinking: the model's majority. Thinking answers put ≥ 0.99 on one
 	// letter in all 592 development calls, so the value only decides ties.
 	guardVerdictArchive = 0.5
-	// guardVerdictNoThinkArchive is the threshold for an answer without
-	// thinking (a row whose stage for the caller is off): on the development
-	// set both orders at 0.7 archived none of 209 pairs wrongly (at 0.5: one).
-	guardVerdictNoThinkArchive = 0.7
 	// guardVerdictContentCap is the most runes of a block's content the
 	// prompt shows (the measurement's 6 000 characters); a cut N is never
-	// archived (the prompt says so, and archiveable refuses it).
+	// archived (the prompt says so, and eligible refuses it).
 	guardVerdictContentCap = 6000
 	// guardVerdictMaxTokens bounds the thinking and the letter (measured
 	// maximum 3 050 tokens of thinking).
@@ -269,14 +267,21 @@ func judgePair(ctx context.Context, pool *pgxpool.Pool, r *Router, n, c *guard.V
 	p.Detail["model"], p.Detail["backend"] = first.model, first.backend
 	p.Detail["prompt_id"], p.Detail["prompt_version"] = promptGuardVerdict.ID, promptGuardVerdict.Version
 	p.Detail["refs"] = verdictRefsShown(n, c)
-	if archiveable(first, n) {
+	if wantsArchive(first) {
+		if !eligible(first, n) {
+			// The model would archive, but not in the form it was measured in
+			// (thinking, logprobs, N shown whole): keep both (review M3).
+			p.Verdict, p.Action = guard.VerdictUnsure, guard.VerdictActionNone
+			p.Detail["not_archived"] = "answer not in the measured form"
+			return p, nil
+		}
 		second, err := askVerdict(ctx, pool, r, n, c, false)
 		if err != nil {
 			return p, err
 		}
 		p.Detail["probs_cn"] = second.d.Probs
 		p.Detail["thought"] = first.thought && second.thought
-		if archiveable(second, n) {
+		if archiveDecision(first, second, n) {
 			p.Verdict, p.Action = guardVerdictCodes[archiveLetter(first.d)], guard.VerdictActionArchive
 			p.Detail["p"] = first.d.Probs["A"] + first.d.Probs["B"]
 			return p, nil
@@ -288,7 +293,10 @@ func judgePair(ctx context.Context, pool *pgxpool.Pool, r *Router, n, c *guard.V
 	p.Verdict = guardVerdictCodes[letter]
 	p.Detail["p"] = first.d.Probs[letter]
 	switch p.Verdict {
-	case guard.VerdictUpdate, guard.VerdictOverlap, guard.VerdictConflict:
+	case guard.VerdictUpdate, guard.VerdictConflict:
+		// Overlap writes no link: dream links overlapping blocks itself, and
+		// on the held-out set 28 of 229 distinct pairs drew one (decision
+		// 2026-12-16 after the review, reversible).
 		p.Action = guard.VerdictActionLink
 	default:
 		p.Action = guard.VerdictActionNone
@@ -300,20 +308,29 @@ func judgePair(ctx context.Context, pool *pgxpool.Pool, r *Router, n, c *guard.V
 type verdictAnswer struct {
 	d              llm.Decision
 	thought        bool
+	logprobs       bool // read from logprobs, not parsed from the text
 	model, backend string
 }
 
-// archiveable: the answer archives N — P(A)+P(B) at the threshold of its kind
-// (with or without thinking), and N was shown whole.
-func archiveable(a verdictAnswer, n *guard.VerdictBlock) bool {
-	if len([]rune(n.Content)) > guardVerdictContentCap {
-		return false
-	}
-	threshold := guardVerdictNoThinkArchive
-	if a.thought {
-		threshold = guardVerdictArchive
-	}
-	return a.d.Probs["A"]+a.d.Probs["B"] >= threshold
+// wantsArchive: the answer puts the majority on same or contained.
+func wantsArchive(a verdictAnswer) bool {
+	return a.d.Probs["A"]+a.d.Probs["B"] >= guardVerdictArchive
+}
+
+// eligible: the answer is in the form the verdict was measured in — after
+// thinking, read from logprobs (not a letter parsed from text), on an N shown
+// whole (review M3: a letter without logprobs counted as certainty, and a row
+// without thinking was measured at half the hits).
+func eligible(a verdictAnswer, n *guard.VerdictBlock) bool {
+	return a.thought && a.logprobs && len([]rune(n.Content)) <= guardVerdictContentCap
+}
+
+// archiveDecision: both orders want the archive, both are eligible, and both
+// came from the same row and model — two answers of different models are no
+// confirmation of each other (review M3).
+func archiveDecision(first, second verdictAnswer, n *guard.VerdictBlock) bool {
+	return wantsArchive(first) && wantsArchive(second) && eligible(first, n) && eligible(second, n) &&
+		first.backend == second.backend && first.model == second.model
 }
 
 func archiveLetter(d llm.Decision) string {
@@ -375,6 +392,7 @@ func askVerdict(ctx context.Context, pool *pgxpool.Pool, r *Router, n, c *guard.
 		return verdictAnswer{}, errVerdictCut
 	}
 	d, err := llm.Decide(resp, guardVerdictLabels)
+	fromLogprobs := err == nil
 	if errors.Is(err, llm.ErrNoLogprobs) {
 		d, err = letterDecision(resp.Message.Content)
 	}
@@ -384,7 +402,7 @@ func askVerdict(ctx context.Context, pool *pgxpool.Pool, r *Router, n, c *guard.
 	}
 	stampDecision(entry, d, guardVerdictCodes)
 	entry.Metadata["thought"] = resp.Thought
-	a := verdictAnswer{d: d, thought: resp.Thought, backend: backendName(served)}
+	a := verdictAnswer{d: d, thought: resp.Thought, logprobs: fromLogprobs, backend: backendName(served)}
 	if served != nil {
 		a.model = served.Model
 	}

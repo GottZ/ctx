@@ -610,3 +610,36 @@ func TestGuardVerdict_ChangeDuringTheCallMakesItStale(t *testing.T) {
 		})
 	}
 }
+
+// TestGuardVerdict_OnlyTheMeasuredFormArchives: two "same" answers that are
+// not in the measured form — without thinking, or letters without logprobs —
+// keep both blocks (review M3); an overlap writes no link.
+func TestGuardVerdict_OnlyTheMeasuredFormArchives(t *testing.T) {
+	noThink := gvLetter("A")
+	noThink.Thought = false
+	letterOnly := &llm.ChatResponse{Message: llm.Message{Role: "assistant", Content: "A"}, Thought: true}
+	for name, a := range map[string]*llm.ChatResponse{"no thinking": noThink, "letter only": letterOnly} {
+		t.Run(name, func(t *testing.T) {
+			pool := testdb.SetupTestDB(t)
+			gvSeed(t, pool)
+			gvSeam(t, a, a)
+			gvRun(t, pool)
+			if n := gvRead(t, pool, gvNew); n.archived || n.verdict != guard.VerdictUnsure {
+				t.Fatalf("N: %+v, want kept as unsure", n)
+			}
+		})
+	}
+	t.Run("overlap", func(t *testing.T) {
+		pool := testdb.SetupTestDB(t)
+		gvSeed(t, pool)
+		gvSeam(t, gvLetter("D"))
+		gvRun(t, pool)
+		var links int
+		if err := pool.QueryRow(context.Background(), `SELECT count(*) FROM context_dream_links WHERE source_block_id = $1::uuid`, gvNew).Scan(&links); err != nil {
+			t.Fatal(err)
+		}
+		if n := gvRead(t, pool, gvNew); n.archived || n.verdict != guard.VerdictOverlap || links != 0 {
+			t.Fatalf("overlap: N %+v, links %d — want kept, no link", n, links)
+		}
+	})
+}
