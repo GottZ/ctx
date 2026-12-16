@@ -433,3 +433,33 @@ func TestGuardVerdict_CutAnswerIsNoVerdict(t *testing.T) {
 		t.Fatalf("N after a cut answer: %+v (stats %+v), want waiting", n, st)
 	}
 }
+
+// TestGuardVerdict_VerdictIsRedactedWithTheMatch: guard_verdict names its
+// candidate and how it relates, so it goes wherever guard_matched_id goes —
+// a reader of the candidate's scope sees it, a reader through a block grant
+// from another tenant sees neither (review H4).
+func TestGuardVerdict_VerdictIsRedactedWithTheMatch(t *testing.T) {
+	pool := testdb.SetupTestDB(t)
+	ctx := context.Background()
+	gvSeed(t, pool)
+	gvSeam(t, gvLetter("E"))
+	gvRun(t, pool)
+	set := blocktype.NewRegistry().Snapshot()
+	own, err := store.GetBlock(ctx, pool, set, gvNew, []string{"private"}, nil)
+	if err != nil || own == nil {
+		t.Fatalf("get N: %v %v", own, err)
+	}
+	gv, _ := own.Metadata["guard_verdict"].(map[string]any)
+	if gv == nil || gv["candidate"] != gvOld || own.Metadata["guard_matched_id"] != gvOld {
+		t.Fatalf("own reader: guard_verdict %v, guard_matched_id %v — want both naming C", gv, own.Metadata["guard_matched_id"])
+	}
+	foreign, err := store.GetBlock(ctx, pool, set, gvNew, []string{"gvforeign"}, []string{gvNew})
+	if err != nil || foreign == nil {
+		t.Fatalf("grant read N: %v %v", foreign, err)
+	}
+	for _, k := range []string{"guard_verdict", "guard_matched_id", "guard_similarity"} {
+		if _, has := foreign.Metadata[k]; has {
+			t.Errorf("a reader through a grant sees %s of a block it cannot read", k)
+		}
+	}
+}

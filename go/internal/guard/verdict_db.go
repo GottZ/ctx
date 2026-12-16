@@ -467,6 +467,7 @@ func applyVerdictKeep(ctx context.Context, tx pgx.Tx, set *blocktype.Set, plan V
 			metadata = COALESCE(metadata, '{}'::jsonb) - 'guard_verdict_retry_at' || jsonb_build_object(
 				'guard_status', 'clean', 'guard_checked_at', `+flagStampSQL+`,
 				'guard_similarity', $2::float8, 'guard_verdict', `+verdictMetaSQL+`)
+				|| CASE WHEN $5::text <> '' THEN jsonb_build_object('guard_matched_id', $5::text) ELSE '{}'::jsonb END
 		WHERE id = $1::uuid`,
 		plan.BlockID, summary.Similarity, verdict, action, candidate, source, len(plan.Pairs), detail); err != nil {
 		return fmt.Errorf("guard: verdict keep: %w", err)

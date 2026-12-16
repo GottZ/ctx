@@ -17,11 +17,14 @@ import (
 // stays: it is the state of the caller's block, not of the match. No reader
 // of block metadata needs the two describing keys for a match it cannot read
 // — the review UI reads the guard list, which carries similarity in a field
-// of its own (GuardList).
-var guardVerdictKeys = []string{"guard_matched_id", "guard_similarity", "guard_is_cross_scope"}
+// of its own (GuardList). guard_verdict (the LLM verdict, guard.ApplyVerdict)
+// names the same block (its candidate is guard_matched_id, the verdict writes
+// both) and says how it relates — same, update, conflict — so it goes with
+// them (review H4 of #635).
+var guardVerdictKeys = []string{"guard_matched_id", "guard_similarity", "guard_is_cross_scope", "guard_verdict"}
 
 // guardVerdictKeysSQL is guardVerdictKeys as a text[] literal for `metadata - …`.
-const guardVerdictKeysSQL = `'{guard_matched_id,guard_similarity,guard_is_cross_scope}'::text[]`
+const guardVerdictKeysSQL = `'{guard_matched_id,guard_similarity,guard_is_cross_scope,guard_verdict}'::text[]`
 
 // guardMatchReadableSQL is the one predicate of the redaction: the block the
 // guard_matched_id key of the metadata expression names lies in one of the
