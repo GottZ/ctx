@@ -14,6 +14,7 @@ import (
 	"io"
 	"maps"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/GottZ/ctx/internal/backends"
@@ -85,6 +86,17 @@ type Options struct {
 	// (ChatResponse.TopLogprobs stays nil there, which DecideChoice surfaces
 	// as ErrNoLogprobs so a caller can fall back to a generation prompt).
 	TopLogprobs int `json:"-"`
+	// DecideAfterThinking moves the decide read-out from the FIRST generated
+	// token to the first token of the visible answer: a call that thinks
+	// before it answers (the guard verdict) emits its reasoning first, and
+	// the provider lists those tokens too (SGLang with a reasoning parser
+	// keeps them in logprobs.content, closed by a "</think>" token). The
+	// read-out then sits on the first non-blank token after the LAST
+	// "</think>"; a list without one (a server that reports the answer's
+	// tokens only, or a call that did not think) is read from its first
+	// non-blank token. ChatResponse.Thought reports which case it was.
+	// JSON-tagged off: never an Ollama option.
+	DecideAfterThinking bool `json:"-"`
 	// ToolChoiceNone marks a call that must not produce a tool call although
 	// the conversation carries tool use — the chat harness's closing call
 	// (chat/engine.go finalCall). Only the anthropic wire reads it: it keeps
@@ -165,6 +177,11 @@ type ChatResponse struct {
 	// path. The sampled token itself is included when the provider lists it,
 	// which every OpenAI-compatible server does.
 	TopLogprobs []TokenLogprob
+	// Thought reports that the answer came after a reasoning trace: the
+	// provider sent a reasoning field, or (Options.DecideAfterThinking) the
+	// token list carried a "</think>" before the answer. A decide caller that
+	// calibrated its read-out on thinking answers tells the two apart by it.
+	Thought bool
 	// PromptVariant is the variant of the call's prompt the answering row got
 	// (Options.Variants, set by ChatChainVia) — "" for the call's own prompt.
 	// A caller that derives something from the text it sent reads back here
@@ -232,6 +249,19 @@ type respFormat struct {
 	Type string `json:"type"`
 }
 
+// openAILogprobToken is one position of an OpenAI logprobs.content list.
+type openAILogprobToken struct {
+	Token string `json:"token"`
+	// Pointers on purpose: llama.cpp serialises a masked token's −∞ as JSON
+	// null, and a plain float64 would read it as 0 = probability 1
+	// (FirstTokenLogprobs drops nil).
+	Logprob     *float64 `json:"logprob"`
+	TopLogprobs []struct {
+		Token   string   `json:"token"`
+		Logprob *float64 `json:"logprob"`
+	} `json:"top_logprobs"`
+}
+
 type openAIChatResponse struct {
 	// ID and Model feed the OpenRouter provenance fields of ChatResponse;
 	// Usage.Cost is OpenRouter's USD charge (absent on local backends).
@@ -250,17 +280,7 @@ type openAIChatResponse struct {
 		// Logprobs is the OpenAI logprobs object of this choice; nil unless
 		// requested. Only content[0].top_logprobs is consumed (decide.go).
 		Logprobs *struct {
-			Content []struct {
-				Token string `json:"token"`
-				// Pointers on purpose: llama.cpp serialises a masked token's
-				// −∞ as JSON null, and a plain float64 would read it as 0 =
-				// probability 1 (FirstTokenLogprobs drops nil).
-				Logprob     *float64 `json:"logprob"`
-				TopLogprobs []struct {
-					Token   string   `json:"token"`
-					Logprob *float64 `json:"logprob"`
-				} `json:"top_logprobs"`
-			} `json:"content"`
+			Content []openAILogprobToken `json:"content"`
 		} `json:"logprobs"`
 	} `json:"choices"`
 	Usage struct {
@@ -463,16 +483,11 @@ func chatOpenAI(ctx context.Context, b backends.Backend, systemPrompt, userPromp
 		PromptTokens: result.Usage.PromptTokens,
 		FinishReason: result.Choices[0].FinishReason,
 	}
-	if lp := result.Choices[0].Logprobs; lp != nil && len(lp.Content) > 0 {
-		first := lp.Content[0]
-		alts := make([]TokenLogprob, 0, len(first.TopLogprobs))
-		for _, alt := range first.TopLogprobs {
-			if alt.Logprob == nil {
-				continue
-			}
-			alts = append(alts, TokenLogprob{Token: alt.Token, Logprob: *alt.Logprob})
-		}
-		out.TopLogprobs = FirstTokenLogprobs(first.Token, first.Logprob, alts)
+	out.Thought = choice.Reasoning != ""
+	if lp := result.Choices[0].Logprobs; lp != nil {
+		var thought bool
+		out.TopLogprobs, thought = decideLogprobs(lp.Content, opts.DecideAfterThinking)
+		out.Thought = out.Thought || thought
 	}
 	// Provider provenance is an openrouter-class contract (design 03 §2.7.4):
 	// local /v1 servers also echo a model string, but only OpenRouter's may
@@ -616,4 +631,55 @@ func RerankOptions(numCtx int) Options {
 		opts.NumCtx = numCtx
 	}
 	return opts
+}
+
+// decideLogprobs is the read-out of a logprobs.content list: the alternatives
+// of the first token, or with afterThinking of the answer token
+// (answerTokenIndex), nil when there is none. thought reports a "</think>"
+// in the list (afterThinking only).
+func decideLogprobs(content []openAILogprobToken, afterThinking bool) ([]TokenLogprob, bool) {
+	at, thought := 0, false
+	if afterThinking {
+		tokens := make([]string, len(content))
+		for i, c := range content {
+			tokens[i] = c.Token
+		}
+		at, thought = answerTokenIndex(tokens)
+	}
+	if at < 0 || at >= len(content) {
+		return nil, thought
+	}
+	first := content[at]
+	alts := make([]TokenLogprob, 0, len(first.TopLogprobs))
+	for _, alt := range first.TopLogprobs {
+		if alt.Logprob == nil {
+			continue
+		}
+		alts = append(alts, TokenLogprob{Token: alt.Token, Logprob: *alt.Logprob})
+	}
+	return FirstTokenLogprobs(first.Token, first.Logprob, alts), thought
+}
+
+// thinkCloseToken is the token that ends a reasoning trace in the logprob
+// list of a thinking answer (Qwen-family chat templates; SGLang lists the
+// trace's tokens with the answer's).
+const thinkCloseToken = "</think>"
+
+// answerTokenIndex finds the token Options.DecideAfterThinking reads: the
+// first non-blank token after the last thinkCloseToken, or the first
+// non-blank token of a list without one. thought reports whether the list
+// carried the close token; -1 means no answer token followed.
+func answerTokenIndex(tokens []string) (at int, thought bool) {
+	start := 0
+	for i, t := range tokens {
+		if strings.TrimSpace(t) == thinkCloseToken {
+			start, thought = i+1, true
+		}
+	}
+	for i := start; i < len(tokens); i++ {
+		if strings.TrimSpace(tokens[i]) != "" {
+			return i, thought
+		}
+	}
+	return -1, thought
 }
