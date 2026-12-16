@@ -11,8 +11,10 @@ package cli
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
+	"strings"
 	"text/tabwriter"
 
 	"github.com/spf13/cobra"
@@ -166,7 +168,158 @@ func embedMigrationCmd(getClient func() (*Client, error)) *cobra.Command {
 	cmd.AddCommand(embedMigrationTransitionCmd(getClient, "cleanup", "Drop the _old rollback anchor of a done migration"))
 	cmd.AddCommand(embedMigrationTransitionCmd(getClient, "purge", "Null leftover embedding_next data (only when no migration is active)"))
 	cmd.AddCommand(embedMigrationFailuresCmd(getClient))
+	cmd.AddCommand(embedMigrationRegisterCmd(getClient))
+	cmd.AddCommand(embedMigrationModelsCmd(getClient))
 	return cmd
+}
+
+// embedMigrationRegisterCmd is `ctx admin embed-migration register <model>`
+// over manage embed-migration-register: one row of the embedding model
+// register (context_embed_models) with the instruction prefixes the model is
+// used with (migration 200). A prefix flag that is not given leaves the
+// column NULL — ctx's built-in prefix of that side; given empty, the side
+// gets no prefix. The text goes out byte for byte: a newline belongs in the
+// argument itself ($'…' in bash and zsh), a typed backslash-n stays two
+// characters.
+func embedMigrationRegisterCmd(getClient func() (*Client, error)) *cobra.Command {
+	var family, quantization, notes, queryPrefix, documentPrefix string
+	var nativeDims, storedDims int
+	var matryoshka bool
+	cmd := &cobra.Command{
+		Use:   "register <model>",
+		Short: "Register an embedding model with its instruction prefixes (insert only)",
+		Long: "Register an embedding model in context_embed_models: the model string the backends send, its dimensions and\n" +
+			"the instruction prefixes ctx puts in front of a search query and of a document before they are embedded.\n" +
+			"Without --query-prefix / --document-prefix that side keeps ctx's built-in prefix; an empty value sends the text\n" +
+			"without a prefix. A registered model is never changed: its prefixes are part of its vector space. Prefixes for\n" +
+			"a model an embed row already serves are refused — its stored vectors were made with the built-in ones.",
+		Example: `  ctx admin embed-migration register harrier-oss-v1-0.6b --family harrier --native-dims 1024 --stored-dims 1024 \
+      --quantization Q8_0 \
+      --query-prefix $'Instruct: Given a web search query, retrieve relevant passages that answer the query\nQuery: ' \
+      --document-prefix ''`,
+		Args: cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			data := map[string]any{
+				"model_key": args[0], "family": family,
+				"native_dims": nativeDims, "stored_dims": storedDims, "matryoshka": matryoshka,
+			}
+			if cmd.Flags().Changed("quantization") {
+				data["quantization"] = quantization
+			}
+			if cmd.Flags().Changed("notes") {
+				data["notes"] = notes
+			}
+			if cmd.Flags().Changed("query-prefix") {
+				data["query_prefix"] = queryPrefix
+			}
+			if cmd.Flags().Changed("document-prefix") {
+				data["document_prefix"] = documentPrefix
+			}
+			resp, err := emPost(getClient, "register", data)
+			if err != nil {
+				return err
+			}
+			return renderOrJSON(resp, func(resp []byte) error {
+				var r struct {
+					Model struct {
+						ModelKey       string  `json:"model_key"`
+						QueryPrefix    *string `json:"query_prefix"`
+						DocumentPrefix *string `json:"document_prefix"`
+					} `json:"model"`
+				}
+				if err := json.Unmarshal(resp, &r); err != nil {
+					PrintJSON(resp)
+					return nil //nolint:nilerr // raw already printed
+				}
+				fmt.Printf("registered %s\n  query prefix:    %s\n  document prefix: %s\n",
+					sanitizeTerminal(r.Model.ModelKey), quotedPrefix(r.Model.QueryPrefix), quotedPrefix(r.Model.DocumentPrefix))
+				return nil
+			})
+		},
+	}
+	cmd.Flags().StringVar(&family, "family", "", "model family, e.g. harrier or qwen3-embedding (required)")
+	cmd.Flags().IntVar(&nativeDims, "native-dims", 0, "the model's native vector length (required)")
+	cmd.Flags().IntVar(&storedDims, "stored-dims", 0, "the stored vector length, at most native-dims (1024 for ctx's vector column)")
+	cmd.Flags().BoolVar(&matryoshka, "matryoshka", false, "the stored length is a Matryoshka cut of the native one")
+	cmd.Flags().StringVar(&quantization, "quantization", "", "serving quantization, e.g. Q8_0")
+	cmd.Flags().StringVar(&notes, "notes", "", "free text for the operator")
+	cmd.Flags().StringVar(&queryPrefix, "query-prefix", "", "prefix of a search query (not given: built-in; empty: none)")
+	cmd.Flags().StringVar(&documentPrefix, "document-prefix", "", "prefix of a document (not given: built-in; empty: none)")
+	return cmd
+}
+
+// quotedPrefix renders a register prefix: Go-quoted, so a newline shows as
+// \n and an empty prefix as "", or (built-in) for NULL.
+func quotedPrefix(p *string) string {
+	if p == nil {
+		return "(built-in)"
+	}
+	return fmt.Sprintf("%q", *p)
+}
+
+// embedMigrationModelsCmd is `ctx admin embed-migration models` over manage
+// embed-migration-models: the register with the prefixes each model embeds
+// under, the rows that name it, and the models rows name without a register
+// row (they embed with the built-in prefixes).
+func embedMigrationModelsCmd(getClient func() (*Client, error)) *cobra.Command {
+	return &cobra.Command{
+		Use:   "models",
+		Short: "List the embedding model register: prefixes and the backend rows that name each model",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			resp, err := emPost(getClient, "models", nil)
+			if err != nil {
+				return err
+			}
+			return renderOrJSON(resp, func(resp []byte) error {
+				return renderEmbedModels(os.Stdout, resp)
+			})
+		},
+	}
+}
+
+// renderEmbedModels is the terminal form of embed-migration-models.
+func renderEmbedModels(out io.Writer, resp []byte) error {
+	var payload struct {
+		Models []struct {
+			ModelKey       string   `json:"model_key"`
+			Family         string   `json:"family"`
+			NativeDims     int      `json:"native_dims"`
+			StoredDims     int      `json:"stored_dims"`
+			QueryPrefix    *string  `json:"query_prefix"`
+			DocumentPrefix *string  `json:"document_prefix"`
+			UsedBy         []string `json:"used_by"`
+		} `json:"models"`
+		Unregistered []struct {
+			Model  string   `json:"model"`
+			UsedBy []string `json:"used_by"`
+		} `json:"unregistered_in_use"`
+	}
+	if err := json.Unmarshal(resp, &payload); err != nil {
+		_, _ = out.Write(resp)
+		return err
+	}
+	used := func(xs []string) string {
+		if len(xs) == 0 {
+			return "-"
+		}
+		return sanitizeTerminal(strings.Join(xs, ", "))
+	}
+	w := tabwriter.NewWriter(out, 2, 4, 2, ' ', 0)
+	_, _ = fmt.Fprintln(w, "MODEL\tFAMILY\tDIMS\tQUERY PREFIX\tDOCUMENT PREFIX\tUSED BY")
+	for _, m := range payload.Models {
+		_, _ = fmt.Fprintf(w, "%s\t%s\t%d/%d\t%s\t%s\t%s\n", sanitizeTerminal(m.ModelKey), sanitizeTerminal(m.Family),
+			m.StoredDims, m.NativeDims, quotedPrefix(m.QueryPrefix), quotedPrefix(m.DocumentPrefix), used(m.UsedBy))
+	}
+	_ = w.Flush()
+	if len(payload.Unregistered) > 0 {
+		_, _ = fmt.Fprintln(out, "\nNamed by backend rows without a register row (embedded with the built-in prefixes):")
+		w = tabwriter.NewWriter(out, 2, 4, 2, ' ', 0)
+		for _, u := range payload.Unregistered {
+			_, _ = fmt.Fprintf(w, "  %s\t%s\n", sanitizeTerminal(u.Model), used(u.UsedBy))
+		}
+		_ = w.Flush()
+	}
+	return nil
 }
 
 // emPost posts an embed-migration-<action> to /api/manage and returns the parsed
@@ -213,7 +366,7 @@ func embedMigrationCreateCmd(getClient func() (*Client, error)) *cobra.Command {
 	}
 	cmd.Flags().StringVar(&from, "from", "", "from_model (must be registered in context_embed_models)")
 	cmd.Flags().StringVar(&to, "to", "", "to_model (must be registered)")
-	cmd.Flags().StringVar(&backend, "backend", "", "to_backend name (local, global-scoped, model_map embed_next→to_model)")
+	cmd.Flags().StringVar(&backend, "backend", "", "to_backend name (local or lan, global-scoped, model_map embed_next→to_model)")
 	cmd.Flags().BoolVar(&reuse, "reuse-existing", false, "reuse leftover embedding_next from a prior ABORTED migration (model must match)")
 	return cmd
 }

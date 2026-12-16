@@ -18,8 +18,9 @@ type CreateParams struct {
 	FromModel string
 	ToModel   string
 	// ToBackend is a context_backends.name — the create-validation anchor
-	// (§4.2): must exist, be Locality "local", be global-scoped, and carry
-	// the model_map key "embed_next" resolving to ToModel.
+	// (§4.2): must exist, be Locality "local" or "lan" (never "external"),
+	// be global-scoped, and carry the model_map key "embed_next" resolving to
+	// ToModel.
 	ToBackend string
 	// ReuseExisting allows Create to proceed despite leftover
 	// embedding_next data from a PRIOR migration, provided that data's
@@ -38,7 +39,7 @@ var (
 	ErrToModelUnknown          = errors.New("embedmigration: create: to_model is not registered in context_embed_models")
 	ErrDimsMismatch            = errors.New("embedmigration: create: from_model and to_model have different stored_dims (dimension-change migrations are out of scope for v1, design §6.4/E-04-6)")
 	ErrBackendNotFound         = errors.New("embedmigration: create: to_backend does not exist")
-	ErrBackendNotLocal         = errors.New("embedmigration: create: to_backend locality is not \"local\"")
+	ErrBackendExternal         = errors.New("embedmigration: create: to_backend locality is \"external\" — a migration target must be \"local\" or \"lan\"")
 	ErrBackendNotGlobalScoped  = errors.New("embedmigration: create: to_backend is tenant-scoped, not global — invisible to the scheduler router (VisibleTo)")
 	ErrBackendMissingEmbedNext = errors.New("embedmigration: create: to_backend's model_map has no \"embed_next\" entry resolving to to_model")
 	ErrRestEmbeddingNextData   = errors.New("embedmigration: create: context_blocks has leftover embedding_next data from a prior migration — pass ReuseExisting or purge it first")
@@ -117,8 +118,8 @@ func StatfsChecker(path string) DiskChecker {
 //     constraint-violation message).
 //  2. both models registered in context_embed_models.
 //  3. stored_dims equal (§6.4/E-04-6: v1 rejects dimension changes).
-//  4. to_backend exists, Locality local, globally scoped, carries
-//     model_map["embed_next"].Model == to_model (§4.2).
+//  4. to_backend exists, Locality local or lan (not external), globally
+//     scoped, carries model_map["embed_next"].Model == to_model (§4.2).
 //  5. no leftover embedding_next data unless ReuseExisting — and if reused,
 //     the leftover data's embed_model_next matches to_model AND the prior
 //     migration did not end rolled_back (§4.10).
@@ -206,10 +207,22 @@ func storedDims(ctx context.Context, q Querier, modelKey string) (int, error) {
 	return dims, nil
 }
 
-// validateToBackend enforces §4.2's create-time anchor: existence, local
-// locality, global scope (VisibleTo — tenant-private backends are invisible
-// to the scheduler router), and a model_map["embed_next"] entry resolving to
-// toModel.
+// validateToBackend enforces §4.2's create-time anchor: existence, a locality
+// other than external, global scope (VisibleTo — tenant-private backends are
+// invisible to the scheduler router), and a model_map["embed_next"] entry
+// resolving to toModel.
+//
+// Why not external (design/04 §4.2, "Externes Ziel-Backend"): an embed role on
+// an external row is admitted only with metadata.embed_equivalence_verified
+// (backends/validate.go), the proof that the row embeds in the space of the
+// stored corpus. A migration target by definition does not — the operator
+// would have to set a false flag. That gate is the external locality's alone:
+// a "lan" row carries embed roles without the flag, like a "local" one, and is
+// the operator's own host on the private network (a host on a private address,
+// validate.go DeriveLocality). The other reasons for a migration target hold
+// for both by the remaining checks: global scope (the scheduler sees the row),
+// the embed_next key, and the per-block sensitivity gate of the chain (trust
+// stays binding for every block, design §5 Bruchpfad 3).
 func validateToBackend(ctx context.Context, q Querier, backendName, toModel string) error {
 	var locality, scope string
 	var modelMapRaw []byte
@@ -222,8 +235,8 @@ func validateToBackend(ctx context.Context, q Querier, backendName, toModel stri
 	if err != nil {
 		return fmt.Errorf("embedmigration: create: lookup backend %q: %w", backendName, err)
 	}
-	if locality != backends.LocalityLocal {
-		return ErrBackendNotLocal
+	if locality != backends.LocalityLocal && locality != backends.LocalityLAN {
+		return ErrBackendExternal
 	}
 	if scope != backends.GlobalScope {
 		return ErrBackendNotGlobalScoped

@@ -110,13 +110,16 @@ func (es *migrateEmbedServer) recorded() []struct{ Model, Input string } {
 }
 
 // embedNextPoolRow is embedPoolRow plus the armed embed_next model_map key
-// (§4.2: the operator's per-backend migration arming).
+// (§4.2: the operator's per-backend migration arming) and the register as a
+// reload loads it (migration 200: seedMigrationModels' two rows, both without
+// prefixes) — the migration guard asks the snapshot for to_model's row.
 func embedNextPoolRow(name, host string, priority int) backends.Backend {
 	b := embedPoolRow(name, host, priority)
 	b.ModelMap = map[string]backends.ModelSpec{
 		"default":    {Model: migFromModel},
 		"embed_next": {Model: migToModel},
 	}
+	b.EmbedProfiles = backends.EmbedProfiles{migFromModel: {}, migToModel: {}}
 	return b
 }
 

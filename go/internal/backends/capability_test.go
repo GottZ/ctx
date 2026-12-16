@@ -474,6 +474,7 @@ func TestReloadKeepsUnchangedAndDropsChangedCapabilities(t *testing.T) {
 		mock.ExpectQuery(`FROM context_backends`).WillReturnRows(r)
 		mock.ExpectQuery(`FROM context_disable_profiles`).WillReturnRows(pgxmock.NewRows([]string{"id", "name", "label", "description", "active", "reserved", "scope"}))
 		mock.ExpectQuery(`FROM context_disable_profile_backends`).WillReturnRows(pgxmock.NewRows([]string{"profile_id", "backend_id"}))
+		mock.ExpectQuery(`FROM context_embed_models`).WillReturnRows(pgxmock.NewRows([]string{"model_key", "query_prefix", "document_prefix"}))
 	}
 	p := NewPool(mock, nil)
 	var fired atomic.Int32

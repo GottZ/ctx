@@ -160,7 +160,7 @@ func seedKeywordEmbed(t *testing.T, pool *pgxpool.Pool, b backends.Backend) {
 	if _, err := pool.Exec(ctx,
 		`INSERT INTO context_embed_cache (text_hash, model, embedding, text_preview)
 		 VALUES ($1, $2, $3, $4)`,
-		embedcache.HashKey(embed.PrefixQuery, crKeyword),
+		embedcache.HashKey(embed.PrefixQuery, embed.PrefixQuery.Builtin(), crKeyword),
 		b.ModelFor(backends.RoleEmbed).Model,
 		crVec(), crKeyword); err != nil {
 		t.Fatalf("seed keyword embed cache: %v", err)

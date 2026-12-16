@@ -11,6 +11,7 @@ package embedcache
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"time"
@@ -29,15 +30,37 @@ import (
 // entries when inspecting the table, not enough to reconstruct prompts.
 const previewLen = 200
 
-// HashKey derives the cache key from the raw text plus the prefix role.
-// Including the prefix prevents query-embeddings from colliding with
-// document-embeddings of the same string. Exported for the recall_check
-// sampler (internal/recall, design/01 §4.2.2), which joins real logged query
-// texts against this cache without ever computing an embedding itself.
-func HashKey(prefix embed.Prefix, text string) []byte {
+// HashKey derives the cache key from the side (query or document), the
+// prefix text the answering model embeds that side under (embed.PrefixFor)
+// and the raw text. The side keeps a query embedding from colliding with a
+// document embedding of the same string; the prefix text keeps a changed
+// prefix from ever answering with a vector of the old one — the model is the
+// second key column, the prefix is not, and a register row's prefixes
+// (migration 200) belong to the model's vector space like its name does.
+//
+// A key made with the side's built-in prefix (embed.Prefix.Builtin) is the
+// key of before migration 200, byte for byte: sha256(side, 0, text). Every
+// cached vector of that time was made with the built-in prefix, so those
+// entries stay valid for every model without a register prefix. Any other
+// prefix text gives sha256(side, 1, len(prefix) as 8 bytes big-endian,
+// prefix, text): the second byte separates the two forms, the length makes
+// (prefix, text) unambiguous.
+//
+// Exported for the recall_check sampler (internal/recall, design/01 §4.2.2),
+// which joins real logged query texts against this cache without ever
+// computing an embedding itself — under the prefix of the model it joins on.
+func HashKey(prefix embed.Prefix, prefixText, text string) []byte {
 	h := sha256.New()
 	h.Write([]byte{byte(prefix)})
-	h.Write([]byte{0})
+	if prefixText == prefix.Builtin() {
+		h.Write([]byte{0})
+	} else {
+		var n [8]byte
+		binary.BigEndian.PutUint64(n[:], uint64(len(prefixText)))
+		h.Write([]byte{1})
+		h.Write(n[:])
+		h.Write([]byte(prefixText))
+	}
 	h.Write([]byte(text))
 	return h.Sum(nil)
 }
@@ -189,7 +212,6 @@ func EmbedChain(ctx context.Context, pool *pgxpool.Pool, chain []backends.Backen
 		return nil, nil, nil, false, fmt.Errorf("embedcache: chain is empty")
 	}
 
-	key := HashKey(prefix, text)
 	// The cache is the OPERATOR's: context_embed_cache keys on (text_hash,
 	// model) across every tenant, and the model name is a free field on a
 	// tenant-admin's pool row. Only a _global-scoped backend may serve a probe
@@ -198,8 +220,16 @@ func EmbedChain(ctx context.Context, pool *pgxpool.Pool, chain []backends.Backen
 	// retrieval (first writer wins), and its cache-miss call would tell that
 	// tenant whether anyone had embedded the exact text before (GHSA
 	// 2026-10-31 §8). Tenant rows go straight to the wire, every time.
+	//
+	// The probe keys on the chain head's model and the prefix that model
+	// embeds the side under; a write keys on the model that answered and ITS
+	// prefix (a fallback row resolves its own model, and with it its own
+	// register row) — the key always names the prefix the cached vector was
+	// made with.
 	if cacheable(&chain[0]) {
-		if cached, hit := cacheProbe(ctx, pool, key, chain[0].ModelFor(role).Model); hit {
+		head := chain[0].ModelFor(role).Model
+		key := HashKey(prefix, embed.PrefixFor(&chain[0], head, prefix), text)
+		if cached, hit := cacheProbe(ctx, pool, key, head); hit {
 			return cached, nil, nil, false, nil
 		}
 	}
@@ -253,7 +283,7 @@ func EmbedChain(ctx context.Context, pool *pgxpool.Pool, chain []backends.Backen
 					ON CONFLICT (text_hash, model) DO UPDATE SET
 						hit_count   = context_embed_cache.hit_count + 1,
 						last_access = now()`,
-					key, b.Model, pgvector.NewVector(v), preview,
+					HashKey(prefix, embed.PrefixFor(&b, b.Model, prefix), text), b.Model, pgvector.NewVector(v), preview,
 				)
 			}
 			return v, &chain[i], attempts, true, nil

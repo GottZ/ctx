@@ -152,8 +152,32 @@ func TestCreate_RejectsExternalLocalityToBackend(t *testing.T) {
 	_, err := embedmigration.Create(ctx, pool, embedmigration.CreateParams{
 		FromModel: "qwen3-embedding-8b", ToModel: "to-model-ext", ToBackend: "backend-ext",
 	}, abundantDisk)
-	if !errors.Is(err, embedmigration.ErrBackendNotLocal) {
-		t.Fatalf("Create error = %v, want ErrBackendNotLocal", err)
+	if !errors.Is(err, embedmigration.ErrBackendExternal) {
+		t.Fatalf("Create error = %v, want ErrBackendExternal", err)
+	}
+}
+
+// TestCreate_AcceptsLANLocalityToBackend: a "lan" row is the operator's own
+// host on the private network and carries embed roles without the
+// equivalence flag, like a "local" one — the reason the target may not be
+// external (design/04 §4.2: an external embed row needs the flag that would
+// claim the old space) does not reach it. The live embed row is "lan".
+func TestCreate_AcceptsLANLocalityToBackend(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test")
+	}
+	pool := testdb.SetupTestDB(t)
+	ctx := context.Background()
+
+	seedModel(t, pool, "to-model-lan", 1024)
+	seedBackend(t, pool, "backend-lan", backends.LocalityLAN, backends.GlobalScope,
+		map[string]backends.ModelSpec{"embed_next": {Model: "to-model-lan"}})
+
+	id, err := embedmigration.Create(ctx, pool, embedmigration.CreateParams{
+		FromModel: "qwen3-embedding-8b", ToModel: "to-model-lan", ToBackend: "backend-lan",
+	}, abundantDisk)
+	if err != nil || id == "" {
+		t.Fatalf("Create on a lan target = (%q, %v), want a migration", id, err)
 	}
 }
 

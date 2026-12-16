@@ -57,7 +57,14 @@ var (
 	// ErrConfirmEmbedNextForeign: a flip-target's embed_next resolves to a
 	// model other than to_model — flipping it would relabel a foreign space
 	// as the serving space (§4.2 model-guard class, at confirm time).
-	ErrConfirmEmbedNextForeign  = errors.New("embed-cutover: confirm: a RoleEmbed backend's embed_next key resolves to a foreign model")
+	ErrConfirmEmbedNextForeign = errors.New("embed-cutover: confirm: a RoleEmbed backend's embed_next key resolves to a foreign model")
+	// ErrConfirmEmbedRowNotArmed: an enabled _global row carries an embed
+	// role (embed or dream-embed), is no flip target (no embed_next key) and
+	// resolves that role to a model other than to_model — after the swap it
+	// would keep embedding blocks and queries with the old model into the new
+	// serving space. Arm it with embed_next (it becomes a flip target) or
+	// disable it.
+	ErrConfirmEmbedRowNotArmed  = errors.New("embed-cutover: confirm: an enabled embed row is not armed for the cutover — after the swap it would embed with a model other than to_model into the new space; arm it with embed_next or disable it")
 	ErrConfirmNextIndexNotReady = errors.New("embed-cutover: confirm: a _next index is missing, INVALID or of another definition than the verify gate builds — the verify gate builds them (§4.7 Stufe 3)")
 	// ErrConfirmIncomplete: the in-tx completeness re-check (IDENTICAL
 	// watermark+memo predicate as §4.7 Stufe 1 — §5 Bruchpfad 4) found
@@ -241,18 +248,29 @@ func loadCutoverRow(ctx context.Context, q embedmigration.Querier, migrationID s
 	return r, nil
 }
 
-// embedFlipTargets returns the names of every RoleEmbed backend carrying an
-// embed_next model_map key, after validating that each is flippable: the
-// embed_next value resolves to toModel AND an explicit 'embed' row exists
-// (string or object — the only shapes ParseModelMap admits). The §4.8
-// precondition in code: refuse when the intended target configuration is
-// not findable/uniquely updatable, instead of demanding it be pre-flipped.
+// cutoverEmbedRoles are the roles whose model the cutover moves: both write
+// into the serving column — embed (the query path and its backfill) and
+// dream-embed (the background chain: the scheduler backfill and the dream
+// keyword embeds run on it as soon as a row carries it,
+// dream.Router.EmbedChain). A cutover that moved only embed left the
+// background chain embedding into the new space with the old model.
+var cutoverEmbedRoles = []string{backends.RoleEmbed, backends.RoleDreamEmbed}
+
+// embedFlipTargets returns the names of every backend that carries an embed
+// role (embed or dream-embed) and an embed_next model_map key, after
+// validating that each is flippable: the embed_next value resolves to
+// toModel AND an explicit row exists for every embed role the backend
+// carries (string or object — the only shapes ParseModelMap admits). The
+// §4.8 precondition in code: refuse when the intended target configuration
+// is not findable/uniquely updatable, instead of demanding it be
+// pre-flipped — a role that resolves through 'default' has no row to flip
+// in place, and flipping 'default' would move every other role of the row.
 func embedFlipTargets(ctx context.Context, q embedmigration.Querier, toModel string) ([]string, error) {
 	rows, err := q.Query(ctx,
-		`SELECT name, model_map FROM context_backends
-		 WHERE $1 = ANY(roles) AND model_map ? $2
+		`SELECT name, roles, model_map FROM context_backends
+		 WHERE roles && $1::text[] AND model_map ? $2
 		 ORDER BY name`,
-		backends.RoleEmbed, embedmigration.ModelMapKeyEmbedNext)
+		cutoverEmbedRoles, embedmigration.ModelMapKeyEmbedNext)
 	if err != nil {
 		return nil, fmt.Errorf("embed-cutover: flip target scan: %w", err)
 	}
@@ -261,8 +279,9 @@ func embedFlipTargets(ctx context.Context, q embedmigration.Querier, toModel str
 	var names []string
 	for rows.Next() {
 		var name string
+		var roles []string
 		var raw []byte
-		if err := rows.Scan(&name, &raw); err != nil {
+		if err := rows.Scan(&name, &roles, &raw); err != nil {
 			return nil, fmt.Errorf("embed-cutover: flip target row: %w", err)
 		}
 		mm, err := backends.ReadModelMap(name, raw)
@@ -273,9 +292,12 @@ func embedFlipTargets(ctx context.Context, q embedmigration.Querier, toModel str
 			return nil, fmt.Errorf("%w: backend %q resolves %q, expected %q",
 				ErrConfirmEmbedNextForeign, name, spec.Model, toModel)
 		}
-		if _, ok := mm[backends.RoleEmbed]; !ok {
-			return nil, fmt.Errorf("%w: backend %q has no explicit 'embed' row (default-fallback rows cannot be flipped in place)",
-				ErrConfirmEmbedKeyNotFlippable, name)
+		b := backends.Backend{Roles: roles}
+		for _, role := range cutoverEmbedRoles {
+			if _, ok := mm[role]; b.HasRole(role) && !ok {
+				return nil, fmt.Errorf("%w: backend %q carries the %s role but has no explicit '%s' row (default-fallback rows cannot be flipped in place)",
+					ErrConfirmEmbedKeyNotFlippable, name, role, role)
+			}
 		}
 		names = append(names, name)
 	}
@@ -285,30 +307,100 @@ func embedFlipTargets(ctx context.Context, q embedmigration.Querier, toModel str
 	return names, nil
 }
 
+// embedRowsNotArmed returns the enabled _global rows that carry an embed role,
+// are no flip target, and resolve one of their embed roles to a model other
+// than toModel — each as "name (role → model)". After the swap such a row
+// would embed with that model into the new serving space: a fallback of the
+// query chain (its queries against the new space) or of the background chain
+// (blocks backfilled into the serving column, labeled with the old model, and
+// after the confirm's one sweep nothing clears them). A row that resolves
+// every embed role to toModel already, or is disabled, passes. Tenant rows
+// are not the operator's to arm and stay out (they embed their own tenant's
+// blocks, as before the cutover).
+func embedRowsNotArmed(ctx context.Context, q embedmigration.Querier, toModel string, targets []string) ([]string, error) {
+	rows, err := q.Query(ctx,
+		`SELECT name, roles, model_map FROM context_backends
+		 WHERE roles && $1::text[] AND enabled AND scope = $2 AND NOT (name = ANY(COALESCE($3::text[], '{}')))
+		 ORDER BY name`,
+		cutoverEmbedRoles, backends.GlobalScope, targets)
+	if err != nil {
+		return nil, fmt.Errorf("embed-cutover: unarmed row scan: %w", err)
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var name string
+		var roles []string
+		var raw []byte
+		if err := rows.Scan(&name, &roles, &raw); err != nil {
+			return nil, fmt.Errorf("embed-cutover: unarmed row: %w", err)
+		}
+		mm, err := backends.ReadModelMap(name, raw)
+		if err != nil {
+			out = append(out, fmt.Sprintf("%s (model_map unreadable: %v)", name, err))
+			continue
+		}
+		b := backends.Backend{Roles: roles, ModelMap: mm}
+		for _, role := range cutoverEmbedRoles {
+			if !b.HasRole(role) {
+				continue
+			}
+			if m := b.ModelFor(role).Model; m != toModel {
+				out = append(out, fmt.Sprintf("%s (%s → %q)", name, role, m))
+			}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("embed-cutover: unarmed row iterate: %w", err)
+	}
+	return out, nil
+}
+
 // flipEmbedModelMapSQL rewrites model_map on the validated targets inside
-// the swap tx (§4.8 (4)): 'embed' → to_model (preserving an object row's
-// params), 'embed_next' removed. The string/object CASE mirrors
-// ParseModelMap's two admitted shapes. The UPDATE also fires the
-// trg_backends_notify trigger at commit — the listener reload is the second
-// net under the synchronous in-process Reload.
+// the swap tx (§4.8 (4)): 'embed' and 'dream-embed' → to_model where the row
+// has them (preserving an object row's params; the preflight made sure every
+// embed role a target carries has its row), 'embed_next' removed. The
+// string/object CASE mirrors ParseModelMap's two admitted shapes. The UPDATE
+// also fires the trg_backends_notify trigger at commit — the listener reload
+// is the second net under the synchronous in-process Reload.
 const flipEmbedModelMapSQL = `
 	UPDATE context_backends
-	   SET model_map = (model_map - 'embed_next') || jsonb_build_object('embed',
-	           CASE WHEN jsonb_typeof(model_map->'embed') = 'object'
-	                THEN jsonb_set(model_map->'embed', '{model}', to_jsonb($2::text))
-	                ELSE to_jsonb($2::text) END),
+	   SET model_map = (model_map - 'embed_next')
+	           || CASE WHEN model_map ? 'embed' THEN jsonb_build_object('embed',
+	                  CASE WHEN jsonb_typeof(model_map->'embed') = 'object'
+	                       THEN jsonb_set(model_map->'embed', '{model}', to_jsonb($2::text))
+	                       ELSE to_jsonb($2::text) END)
+	              ELSE '{}'::jsonb END
+	           || CASE WHEN model_map ? 'dream-embed' THEN jsonb_build_object('dream-embed',
+	                  CASE WHEN jsonb_typeof(model_map->'dream-embed') = 'object'
+	                       THEN jsonb_set(model_map->'dream-embed', '{model}', to_jsonb($2::text))
+	                       ELSE to_jsonb($2::text) END)
+	              ELSE '{}'::jsonb END,
 	       updated_at = now()
 	 WHERE name = ANY($1)`
 
-// unflipEmbedModelMapSQL is the §4.10 mirror: 'embed' → from_model ($2),
-// 'embed_next' re-armed with to_model ($3).
+// unflipEmbedModelMapSQL is the §4.10 mirror: every 'embed' and
+// 'dream-embed' row that serves to_model ($3) → from_model ($2), 'embed_next'
+// re-armed with to_model. A row that named the old space under another model
+// string (an alias) before the confirm gets from_model back, not its alias:
+// the confirm keeps no copy of the rows it flipped.
 const unflipEmbedModelMapSQL = `
 	UPDATE context_backends
 	   SET model_map = model_map
-	           || jsonb_build_object('embed',
-	              CASE WHEN jsonb_typeof(model_map->'embed') = 'object'
-	                   THEN jsonb_set(model_map->'embed', '{model}', to_jsonb($2::text))
-	                   ELSE to_jsonb($2::text) END)
+	           || CASE WHEN (CASE WHEN jsonb_typeof(model_map->'embed') = 'object'
+	                              THEN model_map->'embed'->>'model' ELSE model_map->>'embed' END) = $3
+	              THEN jsonb_build_object('embed',
+	                  CASE WHEN jsonb_typeof(model_map->'embed') = 'object'
+	                       THEN jsonb_set(model_map->'embed', '{model}', to_jsonb($2::text))
+	                       ELSE to_jsonb($2::text) END)
+	              ELSE '{}'::jsonb END
+	           || CASE WHEN (CASE WHEN jsonb_typeof(model_map->'dream-embed') = 'object'
+	                              THEN model_map->'dream-embed'->>'model' ELSE model_map->>'dream-embed' END) = $3
+	              THEN jsonb_build_object('dream-embed',
+	                  CASE WHEN jsonb_typeof(model_map->'dream-embed') = 'object'
+	                       THEN jsonb_set(model_map->'dream-embed', '{model}', to_jsonb($2::text))
+	                       ELSE to_jsonb($2::text) END)
+	              ELSE '{}'::jsonb END
 	           || jsonb_build_object('embed_next', jsonb_build_object('model', $3::text)),
 	       updated_at = now()
 	 WHERE name = ANY($1)`
@@ -392,6 +484,13 @@ func confirmPreflight(ctx context.Context, db *pgxpool.Pool, migrationID string)
 	}
 	if len(targets) == 0 {
 		return nil, nil, ErrConfirmNoFlipTarget
+	}
+	unarmed, err := embedRowsNotArmed(ctx, db, row.toModel, targets)
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(unarmed) > 0 {
+		return nil, nil, fmt.Errorf("%w: %s", ErrConfirmEmbedRowNotArmed, strings.Join(unarmed, ", "))
 	}
 
 	if err := confirmNextIndexesReady(ctx, db); err != nil {
@@ -847,17 +946,17 @@ func countPostSwapPending(ctx context.Context, db *pgxpool.Pool) (int64, error) 
 	return n, nil
 }
 
-// embedUnflipTargets selects the rollback's model_map targets: RoleEmbed
-// backends whose EXPLICIT 'embed' row serves toModel (the post-confirm
-// state). Backends resolving toModel only via the default fallback carry no
-// updatable row and are deliberately left alone (mirror of the confirm's
-// "eindeutig updatebar" rule).
+// embedUnflipTargets selects the rollback's model_map targets: backends
+// carrying an embed role whose EXPLICIT 'embed' or 'dream-embed' row serves
+// toModel (the post-confirm state). Backends resolving toModel only via the
+// default fallback carry no updatable row and are deliberately left alone
+// (mirror of the confirm's "eindeutig updatebar" rule).
 func embedUnflipTargets(ctx context.Context, q embedmigration.Querier, toModel string) ([]string, error) {
 	rows, err := q.Query(ctx,
 		`SELECT name, model_map FROM context_backends
-		 WHERE $1 = ANY(roles) AND model_map ? $1
+		 WHERE roles && $1::text[] AND (model_map ? 'embed' OR model_map ? 'dream-embed')
 		 ORDER BY name`,
-		backends.RoleEmbed)
+		cutoverEmbedRoles)
 	if err != nil {
 		return nil, fmt.Errorf("embed-cutover: un-flip target scan: %w", err)
 	}
@@ -878,8 +977,11 @@ func embedUnflipTargets(ctx context.Context, q embedmigration.Querier, toModel s
 			slog.Warn("embed-cutover: un-flip skipping unparseable model_map", "backend", name, "error", err)
 			continue
 		}
-		if spec, ok := mm[backends.RoleEmbed]; ok && spec.Model == toModel {
-			names = append(names, name)
+		for _, role := range cutoverEmbedRoles {
+			if spec, ok := mm[role]; ok && spec.Model == toModel {
+				names = append(names, name)
+				break
+			}
 		}
 	}
 	if err := rows.Err(); err != nil {

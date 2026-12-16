@@ -111,6 +111,10 @@ func TestActionTier_Classification(t *testing.T) {
 		{"embed-migration-cleanup", "", tierServerAdmin},
 		{"embed-migration-purge", "", tierServerAdmin},
 		{"embed-migration-failures", "", tierServerAdmin},
+		// harrier wave 1: the model register (prefixes of a vector space) —
+		// global, server-admin like the rest of the family.
+		{"embed-migration-register", "", tierServerAdmin},
+		{"embed-migration-models", "", tierServerAdmin},
 		// dream/gaming: only the mutating shape is gated; read stays open
 		{"dream-mode", "", tierOpen},
 		{"dream-mode", `{"mode":"off"}`, tierServerAdmin},
@@ -336,7 +340,7 @@ func TestActionTier_EmbedMigrationFamilyExplicitlyTiered(t *testing.T) {
 		"embed-migration-create", "embed-migration-status", "embed-migration-pause",
 		"embed-migration-resume", "embed-migration-abort", "embed-migration-confirm",
 		"embed-migration-rollback", "embed-migration-cleanup", "embed-migration-purge",
-		"embed-migration-failures",
+		"embed-migration-failures", "embed-migration-register", "embed-migration-models",
 	} {
 		tier, explicit := actionTierExplicit(manageRequest{Action: a})
 		if !explicit {
@@ -447,6 +451,8 @@ func TestActionTier_TenantAdmin_ServerAdminActions_403(t *testing.T) {
 		// create the mutating one — both stay server-admin.
 		{"action": "embed-migration-status"},
 		{"action": "embed-migration-create", "data": map[string]any{"from_model": "a", "to_model": "b", "to_backend": "x"}},
+		{"action": "embed-migration-register", "data": map[string]any{"model_key": "m", "family": "f", "native_dims": 1024, "stored_dims": 1024}},
+		{"action": "embed-migration-models"},
 		{"action": "tenant-list"},
 		{"action": "project-provision", "data": map[string]any{"identity": "manual:x"}},
 		{"action": "tenant-grant-list"},

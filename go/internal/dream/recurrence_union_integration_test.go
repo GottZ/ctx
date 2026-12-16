@@ -153,7 +153,7 @@ func runRecurrentUnionCycle(t *testing.T, recurInEval bool) {
 	if _, err := pool.Exec(ctx,
 		`INSERT INTO context_embed_cache (text_hash, model, embedding, text_preview)
 		 VALUES ($1, $2, $3, $4)`,
-		embedcache.HashKey(embed.PrefixQuery, ruKeyword),
+		embedcache.HashKey(embed.PrefixQuery, embed.PrefixQuery.Builtin(), ruKeyword),
 		backend.ModelFor(backends.RoleEmbed).Model, crVec(), ruKeyword); err != nil {
 		t.Fatalf("seed keyword embed cache: %v", err)
 	}

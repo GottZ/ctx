@@ -33,7 +33,9 @@ const (
 	minVariance  = 0.0001
 )
 
-// Prefix determines the asymmetric instruction prefix for embeddings.
+// Prefix is the side of an asymmetric embedding: the search query, or the
+// document it searches. Which instruction prefix a side gets is a property of
+// the model (PrefixFor); the side is what a call site knows.
 type Prefix int
 
 const (
@@ -41,7 +43,13 @@ const (
 	PrefixDocument
 )
 
-func (p Prefix) text() string {
+// Builtin is ctx's own instruction prefix of the side: the text every model
+// embeds under whose register row leaves the side's column NULL, and every
+// model without a register row (context_embed_models, migration 200). It is
+// part of the vector space of every vector made that way — the stored corpus
+// of such a model and the cache keys of the time before 200 — and must never
+// change: a new text would move that space under an unchanged model name.
+func (p Prefix) Builtin() string {
 	switch p {
 	case PrefixQuery:
 		return "Instruct: Represent the query for retrieving relevant documents\nContent: "
@@ -50,6 +58,32 @@ func (p Prefix) text() string {
 	default:
 		return ""
 	}
+}
+
+// For is the side's prefix under one register row: the row's column for the
+// side, or Builtin where the column is NULL. "" stays "" (no prefix).
+func (p Prefix) For(prof backends.EmbedProfile) string {
+	var col *string
+	switch p {
+	case PrefixQuery:
+		col = prof.QueryPrefix
+	case PrefixDocument:
+		col = prof.DocumentPrefix
+	}
+	if col == nil {
+		return p.Builtin()
+	}
+	return *col
+}
+
+// PrefixFor is the prefix model embeds the side under on rows of b's pool
+// snapshot: its register row there (Backend.EmbedProfile), Builtin for a
+// model without one. model is the model the call resolved for its role on b
+// (ModelFor), so every attempt of a chain — a fallback row with its own model
+// string too — embeds under the prefix of the model that answers it.
+func PrefixFor(b *backends.Backend, model string, p Prefix) string {
+	prof, _ := b.EmbedProfile(model)
+	return p.For(prof)
 }
 
 // --- Ollama wire format ---.
@@ -171,11 +205,15 @@ func (in wireInput) marshal(v any) ([]byte, error) {
 // (F1-W5) — the wire path (/api/embed vs /v1/embeddings) can never diverge
 // from the host it was configured with. Any protocol other than "openai"
 // takes the ollama path (pre-W5 dispatch semantics, incl. empty).
+// The text goes out behind the prefix b.Model embeds the side under
+// (PrefixFor: its register row in b's snapshot, the built-in pair without
+// one — for such a model the body is byte-identical to the one before the
+// register carried prefixes).
 // promptTokens is the backend-reported input token count (MW5: embeds charge
 // prompt tokens into the dispatch usage meter); 0 when the backend reports
 // none — the call site then charges nothing instead of estimating (C1).
 func Embed(ctx context.Context, b backends.Backend, text string, prefix Prefix) (vec []float32, promptTokens int, err error) {
-	in := wireInput{texts: []string{prefix.text() + text}, bare: true}
+	in := wireInput{texts: []string{PrefixFor(&b, b.Model, prefix) + text}, bare: true}
 
 	raw, promptTokens, err := embedWire[float64](ctx, b, b.Model, in, httpx.MaxResponseBytes, rawAnswer{})
 	if err != nil {

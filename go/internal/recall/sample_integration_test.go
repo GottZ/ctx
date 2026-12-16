@@ -33,7 +33,7 @@ func seedCacheEntry(t *testing.T, pool *pgxpool.Pool, text string, seed int64) {
 	_, err := pool.Exec(context.Background(),
 		`INSERT INTO context_embed_cache (text_hash, model, embedding, text_preview)
 		 VALUES ($1, $2, $3, $4)`,
-		embedcache.HashKey(embed.PrefixQuery, text), sampleModel,
+		embedcache.HashKey(embed.PrefixQuery, embed.PrefixQuery.Builtin(), text), sampleModel,
 		pgvec.NewVector(seededVec(seed)), text)
 	if err != nil {
 		t.Fatalf("seed cache entry %q: %v", text, err)
@@ -150,7 +150,7 @@ func TestSampling(t *testing.T) {
 		}
 
 		before := snapshot()
-		vecs, err := recall.SampleLogQueries(ctx, pool, sampleModel, 10)
+		vecs, err := recall.SampleLogQueries(ctx, pool, sampleModel, embed.PrefixQuery.Builtin(), 10)
 		if err != nil {
 			t.Fatalf("SampleLogQueries: %v", err)
 		}
@@ -181,7 +181,7 @@ func TestSampling(t *testing.T) {
 		t.Logf("sampled %d vectors, %d cache entries untouched", len(vecs), len(before))
 
 		// No model string ⇒ no cache join possible ⇒ empty, never a wire call.
-		none, err := recall.SampleLogQueries(ctx, pool, "", 10)
+		none, err := recall.SampleLogQueries(ctx, pool, "", "", 10)
 		if err != nil || none != nil {
 			t.Errorf("empty model: got %v/%v, want nil/nil", none, err)
 		}
@@ -303,7 +303,7 @@ func TestSamplingArmsweepExclusion(t *testing.T) {
 		seedCacheEntry(t, pool, f.text, f.seed)
 	}
 
-	vecs, err := recall.SampleLogQueries(ctx, pool, sampleModel, 10)
+	vecs, err := recall.SampleLogQueries(ctx, pool, sampleModel, embed.PrefixQuery.Builtin(), 10)
 	if err != nil {
 		t.Fatalf("SampleLogQueries: %v", err)
 	}
@@ -331,4 +331,38 @@ func TestSamplingArmsweepExclusion(t *testing.T) {
 		}
 	}
 	t.Logf("sampled %d vectors, labels present: %v", len(vecs), got)
+}
+
+// TestSamplingJoinsUnderTheModelsQueryPrefix: the query path caches a vector
+// under a key that names the prefix the model embeds a query under
+// (embedcache.HashKey, migration 200). The sampler joins under the prefix of
+// the model it samples for: an entry made under that prefix is found, the
+// same text under the built-in prefix's key is another vector and is not.
+func TestSamplingJoinsUnderTheModelsQueryPrefix(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test")
+	}
+	pool := testdb.SetupTestDB(t)
+	ctx := context.Background()
+	const card = "Instruct: Given a web search query, retrieve relevant passages that answer the query\nQuery: "
+	const text = "which prefix does the card model use"
+	seedLogRow(t, pool, "query", text, time.Minute)
+	for _, e := range []struct {
+		prefix string
+		seed   int64
+	}{{card, 31}, {embed.PrefixQuery.Builtin(), 32}} {
+		if _, err := pool.Exec(ctx,
+			`INSERT INTO context_embed_cache (text_hash, model, embedding, text_preview) VALUES ($1, $2, $3, $4)`,
+			embedcache.HashKey(embed.PrefixQuery, e.prefix, text), sampleModel, pgvec.NewVector(seededVec(e.seed)), text); err != nil {
+			t.Fatalf("seed cache entry: %v", err)
+		}
+	}
+	vecs, err := recall.SampleLogQueries(ctx, pool, sampleModel, card, 10)
+	if err != nil {
+		t.Fatalf("SampleLogQueries: %v", err)
+	}
+	if len(vecs) != 1 || !vecMatches(vecs[0], seededVec(31)) {
+		t.Errorf("sampled %d vectors (first matches the card entry: %v), want exactly the entry made under the card prefix",
+			len(vecs), len(vecs) > 0 && vecMatches(vecs[0], seededVec(31)))
+	}
 }

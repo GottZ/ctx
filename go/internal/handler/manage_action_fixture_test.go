@@ -76,11 +76,13 @@ var manageActionFixture = []manageActionFixtureRow{
 	{"embed-migration-confirm", "", tierServerAdmin, "handleEmbedMigrationConfirm"},
 	{"embed-migration-create", "", tierServerAdmin, "handleEmbedMigrationCreate"},
 	{"embed-migration-failures", "", tierServerAdmin, "handleEmbedMigrationFailures"},
+	{"embed-migration-models", "", tierServerAdmin, "handleEmbedMigrationModels"},
 	// embed-migration-pause is the one row whose handler takes derived
 	// PARAMETERS (running → paused): the pre-table tree derived them in
 	// dispatchEmbedMigrationAction, the table derives them in the row.
 	{"embed-migration-pause", "", tierServerAdmin, "handleEmbedMigrationTransition"},
 	{"embed-migration-purge", "", tierServerAdmin, "handleEmbedMigrationPurge"},
+	{"embed-migration-register", "", tierServerAdmin, "handleEmbedMigrationRegister"},
 	{"embed-migration-resume", "", tierServerAdmin, "handleEmbedMigrationResume"},
 	{"embed-migration-rollback", "", tierServerAdmin, "handleEmbedMigrationRollback"},
 	{"embed-migration-status", "", tierServerAdmin, "handleEmbedMigrationStatus"},
@@ -178,14 +180,14 @@ var manageActionFixture = []manageActionFixtureRow{
 	{"update", "", tierOpen, "handleUpdate"},
 }
 
-// fixtureActionNames is the deduplicated enumeration (117 names: the 89 of the
+// fixtureActionNames is the deduplicated enumeration (119 names: the 89 of the
 // pre-table tree plus the four model alias actions of W02-04, the eight model
 // consumer actions of W01-5, the three gateway limits actions of W06-15,
 // model-alias-preview of W05-04, purge of #202, stats-reconcile of #266, the
 // three forge conflict actions of #509, embed-backfill-release of #236 and
 // the five model-recording actions of #575, server-admin only, and
-// keyset-provision of Achse 02 C-3; three actions
-// carry two rows for their two data shapes).
+// keyset-provision of Achse 02 C-3, the two embed model register actions of
+// harrier wave 1; three actions carry two rows for their two data shapes).
 func fixtureActionNames() map[string]struct{} {
 	names := make(map[string]struct{}, len(manageActionFixture))
 	for _, row := range manageActionFixture {
@@ -194,14 +196,14 @@ func fixtureActionNames() map[string]struct{} {
 	return names
 }
 
-// TestManageActionFixture_Shape guards the fixture itself: 117 distinct actions
-// in 120 rows, alphabetically ordered so a merge conflict is a real conflict.
+// TestManageActionFixture_Shape guards the fixture itself: 119 distinct actions
+// in 122 rows, alphabetically ordered so a merge conflict is a real conflict.
 func TestManageActionFixture_Shape(t *testing.T) {
-	if got := len(manageActionFixture); got != 120 {
-		t.Fatalf("fixture rows = %d, want 120 (117 actions, three of them twice)", got)
+	if got := len(manageActionFixture); got != 122 {
+		t.Fatalf("fixture rows = %d, want 122 (119 actions, three of them twice)", got)
 	}
-	if got := len(fixtureActionNames()); got != 117 {
-		t.Fatalf("fixture actions = %d, want 117", got)
+	if got := len(fixtureActionNames()); got != 119 {
+		t.Fatalf("fixture actions = %d, want 119", got)
 	}
 	for i := 1; i < len(manageActionFixture); i++ {
 		if manageActionFixture[i-1].action > manageActionFixture[i].action {

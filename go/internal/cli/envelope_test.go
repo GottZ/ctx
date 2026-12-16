@@ -306,6 +306,10 @@ func envelopeInventory() map[string]inventoryEntry {
 		// ── #236: a new command (no pre-T03-13 exit code) ──────────────────
 		"admin embed-backfill release": e1(-1, "admin", "embed-backfill", "release", "--class", "oversize"),
 
+		// ── harrier wave 1: the embedding model register (new commands) ─────
+		"admin embed-migration register": e1(-1, "admin", "embed-migration", "register", "m", "--family", "f", "--native-dims", "1024", "--stored-dims", "1024"),
+		"admin embed-migration models":   e1(-1, "admin", "embed-migration", "models"),
+
 		// ── #318: ingest leaves the silent group, 0 → 1 ────────────────────
 		// It never ran in a hook. The vault is the one TestEnvelopeContractPerCommand
 		// writes into its working directory; the server's success:false fails the

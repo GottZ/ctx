@@ -100,8 +100,12 @@ type snapshot struct {
 	// scoping, UNIQUE(scope,name)) never cross-count each other's members. The
 	// status frame's member_count reads this exact figure.
 	memberCount map[string]int
-	version     int64
-	loadedAt    time.Time
+	// embedProfiles is the embedding model register (context_embed_models,
+	// migration 200), loaded in the same reload as the backends; every row
+	// in backends carries the same map (Backend.EmbedProfiles).
+	embedProfiles EmbedProfiles
+	version       int64
+	loadedAt      time.Time
 }
 
 // Pool is the declarative backend pool: an immutable snapshot of
@@ -210,20 +214,80 @@ func (p *Pool) Reload(ctx context.Context) error {
 		return err
 	}
 
+	// The embedding model register (migration 200) goes into the same swap
+	// and onto every row: the model a role resolves to (model_map) and the
+	// prefixes that model embeds under are always of one read — a cutover's
+	// model_map flip brings its prefixes along in the same reload.
+	embedProfiles, err := p.loadEmbedProfiles(ctx)
+	if err != nil {
+		return err
+	}
+	for i := range loaded {
+		loaded[i].EmbedProfiles = embedProfiles
+	}
+
 	v := p.version.Add(1)
 	p.snap.Store(&snapshot{
-		backends:    loaded,
-		profiles:    profiles,
-		disabledBy:  buildDisabledBy(profiles, memberships),
-		memberOf:    buildMemberOf(profiles, memberships),
-		memberCount: buildMemberCounts(memberships),
-		version:     v,
-		loadedAt:    time.Now(),
+		backends:      loaded,
+		profiles:      profiles,
+		disabledBy:    buildDisabledBy(profiles, memberships),
+		memberOf:      buildMemberOf(profiles, memberships),
+		memberCount:   buildMemberCounts(memberships),
+		embedProfiles: embedProfiles,
+		version:       v,
+		loadedAt:      time.Now(),
 	})
 	slog.Info("backends: snapshot reloaded", "version", v,
-		"backends", len(loaded), "profiles", len(profiles))
+		"backends", len(loaded), "profiles", len(profiles), "embed_models", len(embedProfiles))
 	p.afterReload(loaded)
 	return nil
+}
+
+// loadEmbedProfilesSQL reads the embedding model register (114, prefixes since
+// 200). Every row is loaded, also one whose prefixes are both NULL: a row is
+// what makes a model "registered" (the migration arm's guard asks that), and
+// the register holds one row per model, not one per block.
+const loadEmbedProfilesSQL = `
+SELECT model_key, query_prefix, document_prefix
+  FROM context_embed_models
+ ORDER BY model_key`
+
+// loadEmbedProfiles reads the register for one reload. An error bubbles up so
+// Reload keeps the previous snapshot: a snapshot without the register would
+// embed every model with the built-in prefixes — a registered model with other
+// prefixes would then embed into another space under its own name.
+func (p *Pool) loadEmbedProfiles(ctx context.Context) (EmbedProfiles, error) {
+	rows, err := p.q.Query(ctx, loadEmbedProfilesSQL)
+	if err != nil {
+		return nil, fmt.Errorf("backends: load embed models: %w", err)
+	}
+	defer rows.Close()
+	out := EmbedProfiles{}
+	for rows.Next() {
+		var key string
+		var prof EmbedProfile
+		if err := rows.Scan(&key, &prof.QueryPrefix, &prof.DocumentPrefix); err != nil {
+			return nil, fmt.Errorf("backends: scan embed model: %w", err)
+		}
+		out[key] = prof
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("backends: load embed models: %w", err)
+	}
+	return out, nil
+}
+
+// EmbedProfiles returns the embedding model register of the current snapshot
+// (context_embed_models, migration 200): for a Backend built outside a reload
+// (the equivalence probe's unsaved candidate) that must embed exactly as a
+// pool row would, and for the register's operator view. Snapshot-owned —
+// read-only. A nil pool has no register (every model embeds with the
+// built-in prefixes).
+func (p *Pool) EmbedProfiles() EmbedProfiles {
+	if p == nil {
+		return nil
+	}
+	return p.snap.Load().embedProfiles
 }
 
 // profileMembership is one context_disable_profile_backends row (092).

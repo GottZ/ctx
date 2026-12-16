@@ -77,7 +77,7 @@ func TestEmbedChainTenantRowBypassesCache(t *testing.T) {
 
 	// The operator's cached vector for the seeded text.
 	const seeded = "quarterly revenue forecast for the board"
-	seededKey := embedcache.HashKey(embed.PrefixQuery, seeded)
+	seededKey := embedcache.HashKey(embed.PrefixQuery, embed.PrefixQuery.Builtin(), seeded)
 	vec := make([]float32, embed.TargetDims)
 	for i := range vec {
 		vec[i] = float32(i%7) * 0.1
@@ -101,7 +101,7 @@ func TestEmbedChainTenantRowBypassesCache(t *testing.T) {
 		var n int
 		if err := pool.QueryRow(ctx,
 			`SELECT count(*) FROM context_embed_cache WHERE text_hash = $1 AND model = $2`,
-			embedcache.HashKey(embed.PrefixQuery, text), model).Scan(&n); err != nil {
+			embedcache.HashKey(embed.PrefixQuery, embed.PrefixQuery.Builtin(), text), model).Scan(&n); err != nil {
 			t.Fatalf("count cache rows: %v", err)
 		}
 		return n

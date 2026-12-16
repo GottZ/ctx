@@ -203,8 +203,10 @@ func scopeOwners(ctx context.Context, pool *pgxpool.Pool, scopes []string) (map[
 // SampleLogQueries collects up to limit REAL query vectors: a bounded
 // backward stream over the access log (30d window, hard stop after 500
 // distinct texts, Go-side dedup — see the constants above), each distinct
-// text joined against context_embed_cache via HashKey(PrefixQuery, text) and
-// the TOUCH-FREE PeekByHash. Cache hits only — no embed wire call, no
+// text joined against context_embed_cache via HashKey(PrefixQuery,
+// queryPrefix, text) and the TOUCH-FREE PeekByHash. queryPrefix is the
+// prefix model embeds a query under (embed.PrefixFor): the query path cached
+// the vector under a key that names it. Cache hits only — no embed wire call, no
 // admission lease, and no hit_count/last_access mutation (§4.2.2/§5.4; gate
 // (e) pins the touch-freedom). model is the effective embed model string
 // (injected by the caller); empty means "no cache join possible" and returns
@@ -217,7 +219,7 @@ func scopeOwners(ctx context.Context, pool *pgxpool.Pool, scopes []string) (map[
 // consumer that already filters (goldset/db.go:141); IS DISTINCT FROM because
 // metadata is nullable and its DEFAULT '{}' has no 'source' key either — a
 // plain <> would drain the real queries this sampler exists for.
-func SampleLogQueries(ctx context.Context, pool *pgxpool.Pool, model string, limit int) ([][]float32, error) {
+func SampleLogQueries(ctx context.Context, pool *pgxpool.Pool, model, queryPrefix string, limit int) ([][]float32, error) {
 	if model == "" || limit <= 0 {
 		return nil, nil
 	}
@@ -245,7 +247,7 @@ func SampleLogQueries(ctx context.Context, pool *pgxpool.Pool, model string, lim
 			continue
 		}
 		seen[text] = struct{}{}
-		vec, hit, err := embedcache.PeekByHash(ctx, pool, embedcache.HashKey(embed.PrefixQuery, text), model)
+		vec, hit, err := embedcache.PeekByHash(ctx, pool, embedcache.HashKey(embed.PrefixQuery, queryPrefix, text), model)
 		if err != nil {
 			return nil, fmt.Errorf("recall: peek %q-class hash: %w", "query", err)
 		}

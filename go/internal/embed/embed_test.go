@@ -5,42 +5,42 @@ import (
 	"testing"
 )
 
-// --- Prefix.text() ---.
+// --- Prefix.Builtin() ---.
 
 func TestPrefix_Text_Query(t *testing.T) {
-	got := PrefixQuery.text()
+	got := PrefixQuery.Builtin()
 	want := "Instruct: Represent the query for retrieving relevant documents\nContent: "
 	if got != want {
-		t.Errorf("PrefixQuery.text() = %q, want %q", got, want)
+		t.Errorf("PrefixQuery.Builtin() = %q, want %q", got, want)
 	}
 }
 
 func TestPrefix_Text_Document(t *testing.T) {
-	got := PrefixDocument.text()
+	got := PrefixDocument.Builtin()
 	want := "Instruct: Represent the document for retrieval\nContent: "
 	if got != want {
-		t.Errorf("PrefixDocument.text() = %q, want %q", got, want)
+		t.Errorf("PrefixDocument.Builtin() = %q, want %q", got, want)
 	}
 }
 
 func TestPrefix_Text_Unknown(t *testing.T) {
-	got := Prefix(99).text()
+	got := Prefix(99).Builtin()
 	if got != "" {
-		t.Errorf("Prefix(99).text() = %q, want empty", got)
+		t.Errorf("Prefix(99).Builtin() = %q, want empty", got)
 	}
 }
 
 func TestPrefix_Text_NegativeValue(t *testing.T) {
-	got := Prefix(-1).text()
+	got := Prefix(-1).Builtin()
 	if got != "" {
-		t.Errorf("Prefix(-1).text() = %q, want empty", got)
+		t.Errorf("Prefix(-1).Builtin() = %q, want empty", got)
 	}
 }
 
 func TestPrefix_Text_MaxInt(t *testing.T) {
-	got := Prefix(math.MaxInt).text()
+	got := Prefix(math.MaxInt).Builtin()
 	if got != "" {
-		t.Errorf("Prefix(MaxInt).text() = %q, want empty", got)
+		t.Errorf("Prefix(MaxInt).Builtin() = %q, want empty", got)
 	}
 }
 

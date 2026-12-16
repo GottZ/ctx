@@ -31,9 +31,12 @@ import (
 // probeChatTimeout).
 const embedEquivProbeTimeout = 60 * time.Second
 
-// embedEquivSamples is the canonical probe corpus: both asymmetric prefixes,
+// embedEquivSamples is the canonical probe corpus: both asymmetric sides,
 // Umlaute/ß, code, symbol noise and a long input — the axes along which
-// tokenizer or quantization differences separate vector spaces first.
+// tokenizer or quantization differences separate vector spaces first. Each
+// side is embedded under the prefix the embedding model has for it
+// (embed.PrefixFor, the register of the pool snapshot) — reference and
+// candidate each under their own model's, as serving would embed them.
 var embedEquivSamples = []struct {
 	label  string
 	prefix embed.Prefix
@@ -156,10 +159,15 @@ func (h *ManageHandler) equivCandidate(ctx context.Context, req manageRequest, s
 		return &cand, ""
 	}
 
+	// The unsaved candidate embeds under the prefixes its model has in the
+	// register the pool rows of this moment were loaded with: the probe
+	// compares the vectors the row WOULD produce once saved (a pool row's
+	// copy carries the register by itself).
 	cand := backends.Backend{
-		Name:     "(unsaved)",
-		Host:     *spec.BaseURL,
-		Protocol: backends.ProtocolOpenAI,
+		Name:          "(unsaved)",
+		Host:          *spec.BaseURL,
+		Protocol:      backends.ProtocolOpenAI,
+		EmbedProfiles: h.backendPool.EmbedProfiles(),
 	}
 	if spec.Name != nil && *spec.Name != "" {
 		cand.Name = *spec.Name

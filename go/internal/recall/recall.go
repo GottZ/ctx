@@ -85,6 +85,11 @@ type Hooks struct {
 	// §4.2.6 — not the dead embed_model column). Empty disables the log-
 	// sampling cache join (loo covers) and omits the meta stamp.
 	EmbedModel string
+	// EmbedQueryPrefix is the prefix EmbedModel embeds a query under
+	// (embed.PrefixFor, from the same chain head): the query embeddings were
+	// cached under a key that names it (embedcache.HashKey), so the join
+	// needs it too.
+	EmbedQueryPrefix string
 	// PrevScopes maps stratum → the scope measured in the previous run
 	// (W01-3 feeds it from LatestByStratum) for the scope_changed stamp.
 	PrevScopes map[string]string
@@ -164,7 +169,7 @@ func RunOnceWithHooks(ctx context.Context, pool *pgxpool.Pool, cfg Config, regis
 		plans = hooks.SelectStrata(plans)
 	}
 
-	logVecs, err := SampleLogQueries(ctx, pool, hooks.EmbedModel, cfg.QueriesPerStratum)
+	logVecs, err := SampleLogQueries(ctx, pool, hooks.EmbedModel, hooks.EmbedQueryPrefix, cfg.QueriesPerStratum)
 	if err != nil {
 		return RunResult{}, err
 	}

@@ -288,6 +288,44 @@ func (h *SettingsWriteHandler) flushIfCoupledChanged(ctx context.Context) {
 		"rows", n, "pairs", len(cur))
 }
 
+// poolEntity handles the entities that live in the backend-pool snapshot
+// beside the rows, and reports whether entity was one of them. Neither touches
+// refreshDispatchPolicy: they change no `limits`, the admission policy
+// derivation would be identical.
+//
+//   - Disable profiles and their memberships (Web-UX U01-W1, design/01
+//     §4.1/N9, the 092 notify triggers): the pool reloads, then the coupled
+//     diff of the row branch runs — a profile that ejects an embed backend
+//     hands serving to a failover, and that failover may embed on a different
+//     host under the same model name (design/04 §3.2a).
+//   - The embedding model register (migration 200, trg_embed_models_notify):
+//     Pool.Reload reads it into the same snapshot as the rows, so a registered
+//     model or a changed prefix reaches this instance with the reload — a
+//     register write by SQL as well as by the manage action (which reloads
+//     its own instance synchronously). No coupled flush: the cache keys on the
+//     prefix text (embedcache.HashKey), a changed prefix addresses other rows
+//     by itself.
+func (h *SettingsWriteHandler) poolEntity(ctx context.Context, entity string) bool {
+	flush := false
+	switch entity {
+	case "context_disable_profiles", "context_disable_profile_backends":
+		flush = true
+	case "context_embed_models":
+	default:
+		return false
+	}
+	if h.backendPool == nil {
+		return true
+	}
+	if err := h.backendPool.Reload(ctx); err != nil {
+		slog.Warn("listener: backend pool reload failed — previous snapshot stays active", "entity", entity, "error", err)
+	}
+	if flush {
+		h.flushIfCoupledChanged(ctx)
+	}
+	return true
+}
+
 // settingsNotifyPayload mirrors the notify_settings_write() trigger payload
 // (identity + op + scope, never values). Scope was added in migration 065
 // (MT T32, 03-W6): it lets the listener invalidate the per-tenant config cache
@@ -344,22 +382,9 @@ func (h *SettingsWriteHandler) HandleNotification(ctx context.Context, notificat
 	if h.registryEntity(ctx, p.Entity) {
 		return nil
 	}
-	// Disable-profile entity branch (Web-UX U01-W1, design/01 §4.1/N9): the 092
-	// notify triggers ride the same channel. Profiles/memberships live in the
-	// backend-pool snapshot, so a write here reloads the pool — but does NOT
-	// touch refreshDispatchPolicy: profiles change no `limits`, the admission
-	// policy derivation would be identical.
-	if p.Entity == "context_disable_profiles" || p.Entity == "context_disable_profile_backends" {
-		if h.backendPool == nil {
-			return nil
-		}
-		if err := h.backendPool.Reload(ctx); err != nil {
-			slog.Warn("listener: backend pool reload failed — previous snapshot stays active", "error", err)
-		}
-		// Same coupled diff as the row branch: a profile that ejects an embed
-		// backend hands serving to a failover, and that failover may embed on a
-		// different host under the same model name (design/04 §3.2a).
-		h.flushIfCoupledChanged(ctx)
+	// Disable-profile and embedding model register entity branches
+	// (poolEntity): both live in the backend-pool snapshot beside the rows.
+	if h.poolEntity(ctx, p.Entity) {
 		return nil
 	}
 	// Block-type registry entity branch (WF T3, design 01 §4.3): the 072
