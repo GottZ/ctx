@@ -564,3 +564,58 @@ func DeferVerdict(ctx context.Context, q pgxdb.Execer, blockID string, until tim
 	}
 	return nil
 }
+
+// verdictSupersedesFamilySQL is every block joined to $1 by a chain of
+// supersedes links, in either direction, transitively (depth bounded by
+// verdictSupersedesDepth): a correction, its predecessor, the predecessor's
+// predecessor. The links carry the supersedes state (ReconcileSupersedesTargets
+// sets superseded_by from them), so the pointer needs no walk of its own.
+// Both link indexes serve a step (the primary key by source,
+// idx_dream_links_target by target).
+const verdictSupersedesFamilySQL = `WITH RECURSIVE fam(id, d) AS (
+		SELECT $1::uuid, 0
+		UNION
+		SELECT CASE WHEN l.source_block_id = fam.id THEN l.target_block_id ELSE l.source_block_id END, fam.d + 1
+		  FROM fam JOIN context_dream_links l
+		    ON l.relationship = 'supersedes' AND (l.source_block_id = fam.id OR l.target_block_id = fam.id)
+		 WHERE fam.d < $2)
+	SELECT DISTINCT id::text FROM fam WHERE id <> $1::uuid`
+
+// verdictSupersedesDepth bounds the family walk; chains in a store are short.
+const verdictSupersedesDepth = 16
+
+// VerdictSupersedesFamily returns the blocks joined to id by supersedes links
+// (VerdictSupersedesFamilySQL). They are never a candidate of id's verdict
+// (review H2 of #635): the supersedes relation already says how the two
+// stand, and an archive of a correction against its predecessor restores the
+// predecessor — the batch's supersedesPair exemption covered only its top-1.
+func VerdictSupersedesFamily(ctx context.Context, q pgxdb.Querier, id string) (map[string]bool, error) {
+	rows, err := q.Query(ctx, verdictSupersedesFamilySQL, id, verdictSupersedesDepth)
+	if err != nil {
+		return nil, fmt.Errorf("guard: verdict supersedes family: %w", err)
+	}
+	ids, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return nil, fmt.Errorf("guard: verdict supersedes family: %w", err)
+	}
+	out := make(map[string]bool, len(ids))
+	for _, x := range ids {
+		out[x] = true
+	}
+	return out, nil
+}
+
+// VerdictPairLinked reports whether a and b are joined by any dream or
+// structural link, in either direction: such a pair never takes the
+// shortcut (VerdictShortcut) — a declared relation is the model's to read.
+func VerdictPairLinked(ctx context.Context, q pgxdb.Rower, a, b string) (bool, error) {
+	var linked bool
+	if err := q.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM context_dream_links
+			WHERE (source_block_id = $1::uuid AND target_block_id = $2::uuid) OR (source_block_id = $2::uuid AND target_block_id = $1::uuid))
+		OR EXISTS (SELECT 1 FROM context_structural_links
+			WHERE (source_block_id = $1::uuid AND target_block_id = $2::uuid) OR (source_block_id = $2::uuid AND target_block_id = $1::uuid))`,
+		a, b).Scan(&linked); err != nil {
+		return false, fmt.Errorf("guard: verdict pair linked: %w", err)
+	}
+	return linked, nil
+}

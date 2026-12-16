@@ -5,57 +5,48 @@ import (
 	"strings"
 )
 
-// VerdictShortcut answers a pair without the model where the answer can be
-// proven from the text alone, and only in the one direction where a wrong
-// answer is impossible: N adds nothing to C.
-//   - "same": the contents are equal after folding whitespace and case.
-//   - "contained": N has at least shortcutMinWords words and every run of
-//     five consecutive words of N occurs in C — nothing N says is missing
-//     from C, in N's own words and order.
+// VerdictShortcut answers a pair without the model where the text proves
+// that N adds nothing to C — every character of N, in its order, is in C —
+// and only then (review H1/H2 of #635: a word-set test lost signs, symbols,
+// emoji and CJK, and a content-only test lost what the title said):
+//   - "same": the contents are equal after folding whitespace (runs of
+//     whitespace become one space, ends trimmed; letter case stays), and so
+//     are the titles;
+//   - "contained": N has at least shortcutMinWords words, its folded content
+//     occurs in C's folded content as one contiguous text, and its folded
+//     title is C's or occurs in C's folded title or content.
 //
-// Measured on the 934 read pairs (GUARD-LLM.md §1): 27 pairs taken, none of
-// them one whose N holds something C lacks. "" leaves the pair to the model.
-// Neither side may be cut: the caller passes the full contents.
-func VerdictShortcut(nContent, cContent string) string {
-	if foldSpace(nContent) == foldSpace(cContent) {
-		return VerdictSame
-	}
-	nw, cw := shortcutWords(nContent), shortcutWords(cContent)
-	if len(nw) < shortcutMinWords {
+// Both also need the same type and category: a pair across them is the
+// model's. The caller passes full contents, and skips the shortcut for a pair
+// joined by any link (VerdictPairLinked) — a declared relation is the
+// model's to read. "" leaves the pair to the model.
+func VerdictShortcut(n, c *VerdictBlock) string {
+	if n == nil || c == nil || n.TypeName != c.TypeName || n.Category != c.Category {
 		return ""
 	}
-	have := make(map[string]struct{}, len(cw))
-	for _, g := range wordGrams(cw) {
-		have[g] = struct{}{}
+	nt, ct := foldSpace(n.Title), foldSpace(c.Title)
+	nc, cc := foldSpace(n.Content), foldSpace(c.Content)
+	if nc == cc && nt == ct {
+		return VerdictSame
 	}
-	for _, g := range wordGrams(nw) {
-		if _, ok := have[g]; !ok {
-			return ""
-		}
+	if len(shortcutWordRE.FindAllString(n.Content, -1)) < shortcutMinWords || nc == "" {
+		return ""
+	}
+	if !strings.Contains(cc, nc) {
+		return ""
+	}
+	if nt != ct && !strings.Contains(ct, nt) && !strings.Contains(cc, nt) {
+		return ""
 	}
 	return VerdictContained
 }
 
-// shortcutMinWords keeps short blocks out of the containment shortcut: five
-// words of a short note recur in many longer ones without the note's point.
+// shortcutMinWords keeps short blocks out of the containment shortcut: a
+// short note recurs in many longer ones without its point.
 const shortcutMinWords = 20
-
-// shortcutGram is the run length of the containment test.
-const shortcutGram = 5
 
 var shortcutWordRE = regexp.MustCompile(`[\p{L}\p{N}_]+`)
 
-func foldSpace(s string) string { return strings.ToLower(strings.Join(strings.Fields(s), " ")) }
-
-func shortcutWords(s string) []string { return shortcutWordRE.FindAllString(strings.ToLower(s), -1) }
-
-func wordGrams(w []string) []string {
-	if len(w) < shortcutGram {
-		return nil
-	}
-	out := make([]string, 0, len(w)-shortcutGram+1)
-	for i := 0; i+shortcutGram <= len(w); i++ {
-		out = append(out, strings.Join(w[i:i+shortcutGram], "\x00"))
-	}
-	return out
-}
+// foldSpace folds runs of whitespace into one space and trims the ends;
+// every other character stays as it is.
+func foldSpace(s string) string { return strings.Join(strings.Fields(s), " ") }

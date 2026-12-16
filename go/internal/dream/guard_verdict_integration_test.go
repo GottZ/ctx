@@ -258,7 +258,7 @@ func TestGuardVerdict_ShortcutArchivesWithoutTheModel(t *testing.T) {
 	ctx := context.Background()
 	t0 := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
 	body := "Der Guard prüft jeden neuen Block gegen seine nächsten Nachbarn und archiviert nur, was nachweislich nichts hinzufügt; alles andere bleibt sichtbar."
-	gvInsert(t, pool, gvOld, "private", "Guard lang", "Vorwort. "+body+" Und ein Nachwort mit mehr Inhalt.", gvVec(0), t0)
+	gvInsert(t, pool, gvOld, "private", "Guard lang", "Guard kurz. Vorwort. "+body+" Und ein Nachwort mit mehr Inhalt.", gvVec(0), t0)
 	gvInsert(t, pool, gvNew, "private", "Guard kurz", body, gvVec(0), t0.Add(time.Hour))
 	if _, err := guard.RunGuardBatch(ctx, pool, blocktype.NewRegistry().Snapshot(), 10,
 		guard.Search{EfSearch: 800, ExactMaxCandidates: 400, LLMVerdict: true}); err != nil {
@@ -461,5 +461,107 @@ func TestGuardVerdict_VerdictIsRedactedWithTheMatch(t *testing.T) {
 		if _, has := foreign.Metadata[k]; has {
 			t.Errorf("a reader through a grant sees %s of a block it cannot read", k)
 		}
+	}
+}
+
+// TestGuardVerdict_SupersedesFamilyIsNoCandidate: a declared correction N of
+// X is never judged against X (review H2): the batch's top-1 is another block
+// Z, so its supersedesPair exemption does not hold, and before the fix the
+// pass judged X, archived the correction and restored X. The seam would
+// archive against X and keeps against Z.
+func TestGuardVerdict_SupersedesFamilyIsNoCandidate(t *testing.T) {
+	pool := testdb.SetupTestDB(t)
+	ctx := context.Background()
+	set := blocktype.NewRegistry().Snapshot()
+	t0 := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	xv := gvVec(0)
+	xv[0], xv[1] = 0.96, 0.28
+	gvInsert(t, pool, gvOld, "private", "Serverstatus RZ Nord", "Alle Server grün, Ticket offen bis Freitag.", xv, t0)
+	gvInsert(t, pool, gvOther, "private", "Wartungsplan RZ Nord", "Ganz anderer Text über den Wartungsplan.", gvVec(0), t0.Add(time.Minute))
+	nb, err := store.UpsertBlockSupersedes(ctx, pool, "learnings", "Serverstatus RZ Nord (Korrektur)", "Alle Server ausgefallen, Ticket offen bis Freitag.",
+		nil, nil, "private", true, store.SensitivityWrite{Value: "internal", Manual: true}, "knowledge",
+		store.SupersedesDeclaration{TargetID: gvOld, Types: set})
+	if err != nil {
+		t.Fatalf("declare: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE context_blocks SET embedding = $2, created_at = $3 WHERE id = $1::uuid`,
+		nb.ID, pgvec.NewVector(gvVec(0)), t0.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := guard.RunGuardBatch(ctx, pool, set, 10, guard.Search{EfSearch: 800, ExactMaxCandidates: 400, LLMVerdict: true}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE context_blocks SET metadata = metadata || '{"guard_resolution":"keep"}' WHERE id = ANY($1::uuid[])`,
+		[]string{gvOld, gvOther}); err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	var sawX bool
+	mockChatJSON(t, func(_ context.Context, _, _, _ string, _ *bool, _, usr string, _ llm.Options, _ time.Duration) (*llm.ChatResponse, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		if strings.Contains(usr, "kind=\"kandidat-bezuege\">\nTitel: Wartungsplan RZ Nord") {
+			return gvLetter("F"), nil
+		}
+		sawX = true
+		return gvLetter("A"), nil
+	})
+	gvRun(t, pool)
+	var sup string
+	if err := pool.QueryRow(ctx, `SELECT COALESCE(superseded_by::text, '') FROM context_blocks WHERE id = $1::uuid`, gvOld).Scan(&sup); err != nil {
+		t.Fatal(err)
+	}
+	if n := gvRead(t, pool, nb.ID); n.archived || sawX || sup != nb.ID {
+		t.Fatalf("correction judged against its predecessor: N %+v, X judged %v, X.superseded_by %q (want %s)", n, sawX, sup, nb.ID)
+	}
+}
+
+// TestGuardVerdict_LinkedPairGoesToTheModel: a pair the shortcut would take
+// (N's text and title inside C) goes to the model when a link joins the two
+// blocks (review H2).
+func TestGuardVerdict_LinkedPairGoesToTheModel(t *testing.T) {
+	pool := testdb.SetupTestDB(t)
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	body := "Der Guard prüft jeden neuen Block gegen seine nächsten Nachbarn und archiviert nur, was nachweislich nichts hinzufügt; alles andere bleibt sichtbar."
+	gvInsert(t, pool, gvOld, "private", "Guard lang", "Guard kurz. "+body+" Und ein Nachwort mit mehr Inhalt.", gvVec(0), t0)
+	gvInsert(t, pool, gvNew, "private", "Guard kurz", body, gvVec(0), t0.Add(time.Hour))
+	if _, err := pool.Exec(ctx, `INSERT INTO context_dream_links (source_block_id, target_block_id, relationship, confidence, scope)
+		VALUES ($1::uuid, $2::uuid, 'topical', 0.8, 'private')`, gvNew, gvOld); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := guard.RunGuardBatch(ctx, pool, blocktype.NewRegistry().Snapshot(), 10,
+		guard.Search{EfSearch: 800, ExactMaxCandidates: 400, LLMVerdict: true}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE context_blocks SET metadata = metadata || '{"guard_resolution":"keep"}' WHERE id = $1::uuid`, gvOld); err != nil {
+		t.Fatal(err)
+	}
+	calls, _ := gvSeam(t, gvLetter("F"))
+	gvRun(t, pool)
+	if len(*calls) != 1 {
+		t.Fatalf("calls = %d, want 1: a linked pair is the model's", len(*calls))
+	}
+	if n := gvRead(t, pool, gvNew); n.archived {
+		t.Fatalf("N archived by the shortcut although linked: %+v", n)
+	}
+}
+
+// TestGuardVerdict_OtherScopeIsNoCandidate: a twin in another scope of the
+// same tenant is no candidate (review H3/N5): archived against it, N would
+// vanish for readers of N's scope who cannot read C's.
+func TestGuardVerdict_OtherScopeIsNoCandidate(t *testing.T) {
+	pool := testdb.SetupTestDB(t)
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	gvInsert(t, pool, gvOld, "work", "Messung Guard", "Die Schwelle liegt bei 0,98.", gvVec(0), t0)
+	gvInsert(t, pool, gvNew, "private", "Messung Guard neu", "Schwelle 0,98, gemessen.", gvVec(0), t0.Add(time.Hour))
+	if _, err := pool.Exec(ctx, `UPDATE context_blocks SET guard_status = 'needs_review', metadata = '{"guard_status":"needs_review"}' WHERE id = $1::uuid`, gvNew); err != nil {
+		t.Fatal(err)
+	}
+	calls, _ := gvSeam(t, gvLetter("A"))
+	gvRun(t, pool)
+	if n := gvRead(t, pool, gvNew); n.archived || len(*calls) != 0 {
+		t.Fatalf("N judged against a block of another scope: %+v, calls %d", n, len(*calls))
 	}
 }

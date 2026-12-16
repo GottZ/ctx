@@ -169,9 +169,17 @@ func judgeWaitingBlock(ctx context.Context, pool *pgxpool.Pool, r *Router, set *
 		return err
 	}
 	_, floor := set.GuardThresholds(n.TypeName)
+	family, err := guard.VerdictSupersedesFamily(ctx, pool, id)
+	if err != nil {
+		return err
+	}
+	// A candidate is a block of N's own scope (an archive or a link across
+	// scopes would hide N from, or show a link to, readers who cannot read
+	// the other side — review H3/N5) that no supersedes chain joins to N
+	// (review H2).
 	var cands []guard.VerdictNeighbour
 	for _, c := range near {
-		if c.Similarity >= floor && len(cands) < opts.Candidates {
+		if c.Similarity >= floor && c.Scope == n.Scope && !family[c.ID] && len(cands) < opts.Candidates {
 			cands = append(cands, c)
 		}
 	}
@@ -197,7 +205,11 @@ func judgeWaitingBlock(ctx context.Context, pool *pgxpool.Pool, r *Router, set *
 			}
 			cb.Neighbours = without(cnear, id)
 			n.Neighbours = without(near, c.ID)
-			p, err := judgePair(ctx, pool, r, n, cb)
+			linked, err := guard.VerdictPairLinked(ctx, pool, id, c.ID)
+			if err != nil {
+				return err
+			}
+			p, err := judgePair(ctx, pool, r, n, cb, linked)
 			if err != nil {
 				_ = guard.DeferVerdict(ctx, pool, id, time.Now().Add(guardVerdictRetryPause), err.Error())
 				slog.Warn("dream: guard verdict deferred", "block_id", id, "candidate", c.ID, "error", err)
@@ -237,11 +249,12 @@ var errVerdictCut = errors.New("dream: guard verdict: answer cut at the token ca
 // errVerdictNoAnswer: the call answered, but with no letter to read.
 var errVerdictNoAnswer = errors.New("dream: guard verdict: no readable letter")
 
-// judgePair judges one pair: the shortcut, else the model in the order N, C —
-// and, when that answer would archive, again in the order C, N.
-func judgePair(ctx context.Context, pool *pgxpool.Pool, r *Router, n, c *guard.VerdictBlock) (guard.PairVerdict, error) {
+// judgePair judges one pair: the shortcut (never for a linked pair), else the
+// model in the order N, C — and, when that answer would archive, again in the
+// order C, N.
+func judgePair(ctx context.Context, pool *pgxpool.Pool, r *Router, n, c *guard.VerdictBlock, linked bool) (guard.PairVerdict, error) {
 	p := guard.PairVerdict{CandidateID: c.ID, Similarity: c.Similarity, Detail: map[string]any{}}
-	if kind := guard.VerdictShortcut(n.Content, c.Content); kind != "" {
+	if kind := guard.VerdictShortcut(n, c); kind != "" && !linked {
 		p.Verdict, p.Action, p.Source = kind, guard.VerdictActionArchive, guard.VerdictSourceShortcut
 		p.Detail["shortcut"] = kind
 		return p, nil
