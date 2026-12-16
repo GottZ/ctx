@@ -95,7 +95,11 @@ func buildingPID(t *testing.T, pool *pgxpool.Pool, name string) int32 {
 }
 
 // indexDDLBesides lists the index DDL statements on context_blocks that
-// backends other than pid run right now.
+// backends other than pid run right now. The definition probe
+// (expectedIndexDefinition: CREATE INDEX ctx_index_probe_…_i on an empty copy
+// of context_blocks, rolled back) is no index DDL on context_blocks and is
+// left out (review finding N1: a second instance runs it when it checks a
+// valid pending index, and the 25 ms poll met it now and then).
 func indexDDLBesides(t *testing.T, pool *pgxpool.Pool, pid int32) []string {
 	t.Helper()
 	rows, err := pool.Query(context.Background(),
@@ -103,7 +107,8 @@ func indexDDLBesides(t *testing.T, pool *pgxpool.Pool, pid int32) []string {
 		 FROM pg_stat_activity
 		 WHERE datname = current_database() AND pid <> pg_backend_pid() AND pid <> $1
 		   AND state = 'active'
-		   AND (query LIKE 'CREATE INDEX%' OR query LIKE 'DROP INDEX%')`, pid)
+		   AND (query LIKE 'CREATE INDEX%' OR query LIKE 'DROP INDEX%')
+		   AND query NOT LIKE 'CREATE INDEX ctx\_index\_probe\_%'`, pid)
 	if err != nil {
 		t.Fatalf("index DDL scan: %v", err)
 	}
