@@ -58,3 +58,22 @@ func TestEmbedMigrationStatusSanitizesWhatTheEndpointWrote(t *testing.T) {
 		}
 	}
 }
+
+// TestEmbedMigrationStatusRendersEveryRowsProbe: status --probe shows the
+// probe of every row that can supply the migration's vectors
+// (endpoint_probes, to_backend first), each with its row's name.
+func TestEmbedMigrationStatusRendersEveryRowsProbe(t *testing.T) {
+	body := `{"success":true,"migration":{"id":"m1","status":"running","from_model":"a","to_model":"b","to_backend":"x",` +
+		`"endpoint_probe":{"target_backend":"x","distinct":true,"verdict":"x refuses \"a\" with 400: the endpoint routes by name"},` +
+		`"endpoint_probes":[{"target_backend":"x","distinct":true,"verdict":"x refuses \"a\" with 400: the endpoint routes by name"},` +
+		`{"target_backend":"y\u001b[2J","distinct":true,"verdict":"cosine 0.41000 below 0.999: two models","warning":"y answers the model name"}]}}`
+	out := captureStdout(t, func() { _ = renderEmbedMigrationStatus([]byte(body)) })
+	for _, want := range []string{"endpoint_probe x:", "routes by name", "endpoint_probe y[2J:", "two models", "endpoint_probe y[2J warning:"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("status --probe output lacks %q:\n%s", want, out)
+		}
+	}
+	if strings.ContainsAny(out, "\x1b") {
+		t.Errorf("status output carries a control sequence: %q", out)
+	}
+}

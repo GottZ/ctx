@@ -507,6 +507,13 @@ func renderEmbedMigrationStatus(resp []byte) error {
 				Verdict string `json:"verdict"`
 				Warning string `json:"warning"`
 			} `json:"endpoint_probe"`
+			// The probe of every row that can supply the migration's
+			// vectors, to_backend first.
+			EndpointProbes []struct {
+				Target  string `json:"target_backend"`
+				Verdict string `json:"verdict"`
+				Warning string `json:"warning"`
+			} `json:"endpoint_probes"`
 			EndpointProbeError *string `json:"endpoint_probe_error"`
 		} `json:"migration"`
 	}
@@ -537,7 +544,14 @@ func renderEmbedMigrationStatus(resp []byte) error {
 	if m.LastError != nil && *m.LastError != "" {
 		_, _ = fmt.Fprintf(w, "last_error:\t%s\n", sanitizeTerminal(*m.LastError))
 	}
-	if p := m.EndpointProbe; p != nil {
+	for _, p := range m.EndpointProbes {
+		row := sanitizeTerminal(p.Target)
+		_, _ = fmt.Fprintf(w, "endpoint_probe %s:\t%s\n", row, sanitizeTerminal(p.Verdict))
+		if p.Warning != "" {
+			_, _ = fmt.Fprintf(w, "endpoint_probe %s warning:\t%s\n", row, sanitizeTerminal(p.Warning))
+		}
+	}
+	if p := m.EndpointProbe; p != nil && len(m.EndpointProbes) == 0 {
 		_, _ = fmt.Fprintf(w, "endpoint_probe:\t%s\n", sanitizeTerminal(p.Verdict))
 		if p.Warning != "" {
 			_, _ = fmt.Fprintf(w, "endpoint_probe warning:\t%s\n", sanitizeTerminal(p.Warning))

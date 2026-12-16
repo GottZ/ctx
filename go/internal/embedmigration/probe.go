@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	"sort"
+	"strings"
 
 	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/httpx"
@@ -245,4 +247,107 @@ func cosine(a, b []float32) float64 {
 		return 0
 	}
 	return dot / (math.Sqrt(na) * math.Sqrt(nb))
+}
+
+// MigrationVectorRows are the rows of rows whose vectors the migration arm can
+// store for toModel (PR #638 review, review finding M3 (c)): enabled, _global
+// or unscoped (the arm's chain is the _global one), carrying an embed or a
+// dream-embed role (the arm's chain is one of the two, dream.Router.EmbedChain
+// — dream-embed while a row carries it), and resolving the embed_next key to
+// toModel — the resolution the arm's per-block check compares, so the arm
+// stores whatever such a row answers. Every one of them is probed, not only
+// to_backend: the head of the arm's chain is whichever of them has the
+// highest priority and is not cooled down. Ordered by name.
+func MigrationVectorRows(rows []backends.Backend, toModel string) []backends.Backend {
+	var out []backends.Backend
+	for i := range rows {
+		b := rows[i]
+		if !b.Enabled || (b.Scope != "" && b.Scope != backends.GlobalScope) {
+			continue
+		}
+		if !b.HasRole(backends.RoleEmbed) && !b.HasRole(backends.RoleDreamEmbed) {
+			continue
+		}
+		if b.ModelFor(ModelMapKeyEmbedNext).Model != toModel {
+			continue
+		}
+		out = append(out, b)
+	}
+	sort.SliceStable(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out
+}
+
+// ReadVectorRows reads the MigrationVectorRows of the database: the caller
+// holds LOCK TABLE context_backends IN SHARE ROW EXCLUSIVE MODE (create's
+// insert, the confirm's swap), so no backend write changes them until its
+// commit. A row whose model_map does not read is returned without one — it
+// cannot match a probed row.
+func ReadVectorRows(ctx context.Context, q Querier, toModel string) ([]backends.Backend, error) {
+	rows, err := q.Query(ctx,
+		`SELECT id::text, name, base_url, protocol, roles, model_map, scope, enabled FROM context_backends
+		 WHERE enabled AND (scope = $1 OR scope = '') AND roles && $2::text[] ORDER BY name`,
+		backends.GlobalScope, []string{backends.RoleEmbed, backends.RoleDreamEmbed})
+	if err != nil {
+		return nil, fmt.Errorf("embedmigration: read the rows that supply the migration's vectors: %w", err)
+	}
+	defer rows.Close()
+	var all []backends.Backend
+	for rows.Next() {
+		var b backends.Backend
+		var protocol string
+		var raw []byte
+		if err := rows.Scan(&b.ID, &b.Name, &b.Host, &protocol, &b.Roles, &raw, &b.Scope, &b.Enabled); err != nil {
+			return nil, fmt.Errorf("embedmigration: read the rows that supply the migration's vectors: %w", err)
+		}
+		b.Protocol = backends.Protocol(protocol)
+		if mm, err := backends.ReadModelMap(b.Name, raw); err == nil {
+			b.ModelMap = mm
+		}
+		all = append(all, b)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("embedmigration: read the rows that supply the migration's vectors: %w", err)
+	}
+	return MigrationVectorRows(all, toModel), nil
+}
+
+// ErrProbedRowsChanged refuses a create whose rows that supply the
+// migration's vectors changed between the endpoint probes and the insert's
+// lock (another set, or a probed row's base_url, protocol or model names).
+var ErrProbedRowsChanged = errors.New("embedmigration: create: the rows that supply the migration's vectors changed since the endpoint probe — create again")
+
+// ProbedRowsChanged reports how current (MigrationVectorRows read under the
+// caller's lock on context_backends) differs from the rows the probes tested,
+// "" when it does not: a row that supplies the migration's vectors now and
+// was not probed (armed or enabled since), or a probed row with another
+// base_url, protocol or model name (ProbedRowChanged). Every row that can
+// supply the migration's vectors must be one the probes tested, in the form
+// they tested it; a probed row that supplies none any more (disarmed,
+// disabled) is no concern of the binding.
+func ProbedRowsChanged(current []backends.Backend, probes []*EndpointProbe, fromModel string) string {
+	byID := make(map[string]*EndpointProbe, len(probes))
+	var probed []string
+	for _, p := range probes {
+		byID[p.TargetID] = p
+		probed = append(probed, p.Target)
+	}
+	sort.Strings(probed)
+	var now []string
+	var why []string
+	for i := range current {
+		b := &current[i]
+		now = append(now, b.Name)
+		p, ok := byID[b.ID]
+		if !ok {
+			why = append(why, b.Name+" was not probed")
+			continue
+		}
+		if w := p.ProbedRowChanged(b, fromModel); w != "" {
+			why = append(why, b.Name+": "+w)
+		}
+	}
+	if len(why) == 0 {
+		return ""
+	}
+	return fmt.Sprintf("probed %s, now %s — %s", strings.Join(probed, ","), strings.Join(now, ","), strings.Join(why, "; "))
 }

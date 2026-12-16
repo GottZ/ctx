@@ -1,7 +1,7 @@
 // The endpoint probe of the re-embed migration (review finding H1b) on the
 // operator surface: create runs it before it writes the migration row,
 // status shows it while a migration is active, confirm runs it again right
-// before the swap (events.WithEndpointProbe). Its wire calls go through this
+// before the swap (events.WithEndpointProbes). Its wire calls go through this
 // handler's dispatch admission, like the equivalence probe's.
 package handler
 
@@ -20,50 +20,72 @@ import (
 // endpointProbeTimeout bounds one probe (three wire calls of one short text).
 const endpointProbeTimeout = 60 * time.Second
 
-// endpointProbe runs embedmigration.ProbeEndpoint for a migration to toModel
-// on the _global row toBackend: the new name and the old name, both on that
-// row — the old name is the model the row resolves for the first embed role
-// it carries (embed, else dream-embed: the one its endpoint serves today;
-// ModelFor(embed) on a dream-embed-only row falls back to 'default', PR #638
-// review), fromModel for a row with neither. The head of the embed chain may be another endpoint (review finding
-// M3): its refusal of the old name, or another quantization of the old model
-// there, said nothing about the target. The row comes from this instance's
-// pool snapshot, and the new name is its explicit embed_next row (review
-// finding N3: ModelFor falls back to 'default', the old model, and the probe
-// compared the old model with itself). A target the snapshot does not hold
-// yet, or holds without its arming to toModel (a write a moment ago, its
-// NOTIFY not seen), reloads the pool once; still missing, the probe refuses
+// endpointProbes runs embedmigration.ProbeEndpoint on every row that can
+// supply the migration's vectors (embedmigration.MigrationVectorRows, PR #638
+// review and review finding M3 (c)): the head of the arm's chain is whichever
+// of them has the highest priority and is not cooled down, not necessarily
+// to_backend, and a row that answers to_model's name with the old model's
+// vector put old-space vectors under the new label wherever it was not
+// probed. Each row is probed on itself: the new name and the old name — the
+// model the row resolves for the first embed role it carries (embed, else
+// dream-embed: the one its endpoint serves today; ModelFor(embed) on a
+// dream-embed-only row falls back to 'default', PR #638 review), fromModel
+// for a row with neither. The pool is reloaded first, so a row written on
+// another instance a moment ago is probed too; the result is bound to the
+// rows in the database under the lock of create's insert and of the
+// confirm's swap (embedmigration.ProbedRowsChanged). to_backend comes first
+// and must be among them, armed with toModel by its explicit embed_next row
+// (review finding N3: ModelFor falls back to 'default', the old model, and
+// the probe compared the old model with itself); otherwise the probe refuses
 // with the way out — create checked the row by name, and the confirm probes
 // it by that name (to_backend).
-func (h *ManageHandler) endpointProbe(ctx context.Context, toBackend, fromModel, toModel string) (*embedmigration.EndpointProbe, error) {
+func (h *ManageHandler) endpointProbes(ctx context.Context, toBackend, fromModel, toModel string) ([]*embedmigration.EndpointProbe, error) {
 	if h.backendPool == nil {
 		return nil, errors.New("embed-migration: endpoint probe: no backend pool")
 	}
-	target := globalRowNamed(h.backendPool.Snapshot(), toBackend)
-	if target == nil || target.ModelMap[embedmigration.ModelMapKeyEmbedNext].Model != toModel {
-		if err := h.backendPool.Reload(ctx); err != nil {
-			return nil, fmt.Errorf("embed-migration: endpoint probe: pool reload: %w", err)
-		}
-		target = globalRowNamed(h.backendPool.Snapshot(), toBackend)
+	if err := h.backendPool.Reload(ctx); err != nil {
+		return nil, fmt.Errorf("embed-migration: endpoint probe: pool reload: %w", err)
 	}
+	snap := h.backendPool.Snapshot()
+	target := globalRowNamed(snap, toBackend)
 	if target == nil {
 		return nil, fmt.Errorf("embed-migration: endpoint probe: the migration's to_backend %q is not a _global row of the pool — "+
 			"the probe tests the target by that name: rename the row back, or abort the migration and create it again for the row's new name", toBackend)
 	}
-	targetModel := target.ModelMap[embedmigration.ModelMapKeyEmbedNext].Model
-	if targetModel != toModel {
+	if targetModel := target.ModelMap[embedmigration.ModelMapKeyEmbedNext].Model; targetModel != toModel {
 		return nil, fmt.Errorf("embed-migration: endpoint probe: the migration's to_backend %q arms embed_next with %q, not with %q — "+
 			"the probe tests the new model on that row: arm it again (\"embed_next\": {\"model\": %q}), or abort the migration and create it again for the row that carries the arming",
 			toBackend, targetModel, toModel, toModel)
 	}
-	refModel := embedmigration.ProbeReferenceModel(target, fromModel)
+	rows := []backends.Backend{*target}
+	for _, b := range embedmigration.MigrationVectorRows(snap, toModel) {
+		if b.ID != target.ID {
+			rows = append(rows, b)
+		}
+	}
+	out := make([]*embedmigration.EndpointProbe, 0, len(rows))
+	for i := range rows {
+		p, err := h.probeRow(ctx, rows[i], fromModel, toModel)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, p)
+	}
+	return out, nil
+}
+
+// probeRow is the probe of one row: the new name and the old name, both on
+// the row, bound to the row's identity for the lock-held comparison.
+func (h *ManageHandler) probeRow(ctx context.Context, row backends.Backend, fromModel, toModel string) (*embedmigration.EndpointProbe, error) {
+	targetModel := row.ModelFor(embedmigration.ModelMapKeyEmbedNext).Model
+	refModel := embedmigration.ProbeReferenceModel(&row, fromModel)
 	pctx, cancel := context.WithTimeout(ctx, endpointProbeTimeout)
 	defer cancel()
-	p, err := embedmigration.ProbeEndpoint(pctx, *target, targetModel, *target, refModel, h.admittedRawEmbed)
+	p, err := embedmigration.ProbeEndpoint(pctx, row, targetModel, row, refModel, h.admittedRawEmbed)
 	if err != nil {
 		return nil, err
 	}
-	p.TargetID, p.TargetHost, p.TargetProtocol = target.ID, target.Host, string(target.Protocol)
+	p.TargetID, p.TargetHost, p.TargetProtocol = row.ID, row.Host, string(row.Protocol)
 	return p, nil
 }
 
@@ -101,12 +123,27 @@ func (h *ManageHandler) admittedRawEmbed(ctx context.Context, b backends.Backend
 	return vecs[0], nil
 }
 
-// probeRefusal turns a probe result into create's refusal: an error of the
-// probe itself, or an endpoint that does not answer as the migration expects
-// (EndpointProbe.Refuse: two models, or one under sameWeights).
-func probeRefusal(p *embedmigration.EndpointProbe, err error, sameWeights bool) error {
+// probeRefusal turns the probes into create's refusal: an error of a probe
+// itself, or a row that does not answer as the migration expects
+// (EndpointProbe.Refuse: two models, or one under sameWeights) — the first
+// such row, by the order of endpointProbes.
+func probeRefusal(ps []*embedmigration.EndpointProbe, err error, sameWeights bool) error {
 	if err != nil {
 		return fmt.Errorf("%w: %w", embedmigration.ErrEndpointProbeFailed, err)
 	}
-	return p.Refuse(sameWeights)
+	for _, p := range ps {
+		if err := p.Refuse(sameWeights); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// firstProbe is to_backend's probe (endpointProbes puts it first), nil
+// without one: the answers keep endpoint_probe beside the list.
+func firstProbe(ps []*embedmigration.EndpointProbe) *embedmigration.EndpointProbe {
+	if len(ps) == 0 {
+		return nil
+	}
+	return ps[0]
 }

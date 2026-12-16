@@ -284,9 +284,14 @@ func TestEmbedMigrationConfirmProbedRowUnchanged(t *testing.T) {
 		emcEmbedEndpoint(t, false).URL, emcBackendName); err != nil {
 		t.Fatal(err)
 	}
+	// The probes reload the pool before they run (harrier wave 1c): the
+	// confirm probes the host the database names, the one-model endpoint,
+	// and refuses there; a write between the probes and the swap's lock is
+	// held by the comparison under the lock (events
+	// TestEmbedConfirmHoldsTheProbedRows).
 	rec := manageAdmin(t, h, map[string]any{"action": "embed-migration-confirm"})
-	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "changed") {
-		t.Fatalf("confirm after an unseen host change = %d %s, want 400 (the probed row changed)", rec.Code, rec.Body.String())
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "does not route by model name") {
+		t.Fatalf("confirm after an unseen host change = %d %s, want 400 (the new host probed)", rec.Code, rec.Body.String())
 	}
 	var status string
 	if err := pool.QueryRow(ctx, `SELECT status FROM context_embed_migrations`).Scan(&status); err != nil || status != "verifying" {

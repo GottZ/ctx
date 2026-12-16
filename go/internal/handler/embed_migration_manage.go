@@ -114,6 +114,10 @@ type embedMigrationView struct {
 	// serves. EndpointProbeError when it could not run; both null without it.
 	EndpointProbe      *embedmigration.EndpointProbe `json:"endpoint_probe"`
 	EndpointProbeError *string                       `json:"endpoint_probe_error"`
+	// EndpointProbes is the probe of every row that can supply the
+	// migration's vectors, to_backend first (endpoint_probe is that first
+	// one); null without the probe.
+	EndpointProbes []*embedmigration.EndpointProbe `json:"endpoint_probes"`
 	// GatewayAliases: the model API's embedding aliases on a role the
 	// cutover moves, with their consumers' calls of the last 30 days — the
 	// callers that get the new space under the same alias at the confirm.
@@ -199,6 +203,7 @@ func embedMigrationMechErr(w http.ResponseWriter, r *http.Request, action string
 		errors.Is(err, embedmigration.ErrEndpointServesOneModel),
 		errors.Is(err, embedmigration.ErrEndpointNotSameWeights),
 		errors.Is(err, embedmigration.ErrEndpointProbeFailed),
+		errors.Is(err, embedmigration.ErrProbedRowsChanged),
 		errors.Is(err, events.ErrConfirmGatewayConsumers),
 		errors.Is(err, events.ErrConfirmTenantEmbedRows),
 		errors.Is(err, events.ErrConfirmNextIndexNotReady),
@@ -237,7 +242,7 @@ func cutoverOutcome(swapped bool, err error) string {
 // returns the new id; every validation refusal is surfaced verbatim.
 func (h *ManageHandler) handleEmbedMigrationCreate(w http.ResponseWriter, r *http.Request, req manageRequest) {
 	d := parseEmbedMigrationData(req)
-	var probe *embedmigration.EndpointProbe
+	var probes []*embedmigration.EndpointProbe
 	id, err := embedmigration.Create(r.Context(), h.pool, embedmigration.CreateParams{
 		FromModel:     d.FromModel,
 		ToModel:       d.ToModel,
@@ -247,8 +252,8 @@ func (h *ManageHandler) handleEmbedMigrationCreate(w http.ResponseWriter, r *htt
 		// row is written.
 		Probe: func(ctx context.Context) error {
 			var perr error
-			probe, perr = h.endpointProbe(ctx, d.ToBackend, d.FromModel, d.ToModel)
-			if err := probeRefusal(probe, perr, d.SameWeights); err != nil {
+			probes, perr = h.endpointProbes(ctx, d.ToBackend, d.FromModel, d.ToModel)
+			if err := probeRefusal(probes, perr, d.SameWeights); err != nil {
 				return err
 			}
 			if createBeforeLockHook != nil {
@@ -269,6 +274,16 @@ func (h *ManageHandler) handleEmbedMigrationCreate(w http.ResponseWriter, r *htt
 				return fmt.Errorf("%w (%q): %s — create the migration from the model the rows embed with, or prove such a row equivalent to %q (backend-test probe embed-equivalence) or disable it",
 					embedmigration.ErrFromModelNotServed, d.FromModel, strings.Join(off, ", "), d.FromModel)
 			}
+			// The probes hold for the rows in the database (PR #638
+			// review): a row armed, enabled or moved to another host after
+			// this instance probed refuses the create.
+			current, err := embedmigration.ReadVectorRows(ctx, tx, d.ToModel)
+			if err != nil {
+				return err
+			}
+			if why := embedmigration.ProbedRowsChanged(current, probes, d.FromModel); why != "" {
+				return fmt.Errorf("%w (%s)", embedmigration.ErrProbedRowsChanged, why)
+			}
 			return nil
 		},
 	}, embedmigration.StatfsChecker(embedMigrationDiskCheckPath))
@@ -284,8 +299,8 @@ func (h *ManageHandler) handleEmbedMigrationCreate(w http.ResponseWriter, r *htt
 		embedMigrationMechErr(w, r, req.Action, err, statementOutcome(err))
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"success": true, "id": id, "endpoint_probe": probe,
-		"gateway_aliases": h.gatewayEmbedAliases(r.Context())})
+	writeJSON(w, http.StatusOK, map[string]any{"success": true, "id": id, "endpoint_probe": firstProbe(probes),
+		"endpoint_probes": probes, "gateway_aliases": h.gatewayEmbedAliases(r.Context())})
 }
 
 // gatewayEmbedAliases is the informational list create and status show: the
@@ -399,11 +414,11 @@ func (h *ManageHandler) loadEmbedMigrationView(ctx context.Context, id string, e
 		if !probe {
 			break
 		}
-		if p, perr := h.endpointProbe(ctx, v.ToBackend, v.FromModel, v.ToModel); perr != nil {
+		if ps, perr := h.endpointProbes(ctx, v.ToBackend, v.FromModel, v.ToModel); perr != nil {
 			msg := perr.Error()
 			v.EndpointProbeError = &msg
 		} else {
-			v.EndpointProbe = p
+			v.EndpointProbe, v.EndpointProbes = firstProbe(ps), ps
 		}
 	}
 	v.GatewayAliases = h.gatewayEmbedAliases(ctx)
@@ -547,14 +562,14 @@ func (h *ManageHandler) handleEmbedMigrationConfirm(w http.ResponseWriter, r *ht
 	}
 	// The endpoint probe again, right before the swap (H1b): the target and
 	// model of the migration row, read when the confirm's preflight passed.
-	probe := events.WithEndpointProbe(func(ctx context.Context) (*embedmigration.EndpointProbe, error) {
+	probe := events.WithEndpointProbes(func(ctx context.Context) ([]*embedmigration.EndpointProbe, error) {
 		var toBackend, fromModel, toModel string
 		if err := h.pool.QueryRow(ctx,
 			`SELECT to_backend, from_model, to_model FROM context_embed_migrations WHERE id = $1::uuid`, id,
 		).Scan(&toBackend, &fromModel, &toModel); err != nil {
 			return nil, err
 		}
-		return h.endpointProbe(ctx, toBackend, fromModel, toModel)
+		return h.endpointProbes(ctx, toBackend, fromModel, toModel)
 	})
 	opts := []events.ConfirmOption{probe}
 	d := parseEmbedMigrationData(req)
@@ -582,7 +597,8 @@ func (h *ManageHandler) handleEmbedMigrationConfirm(w http.ResponseWriter, r *ht
 		"sweep_cleared":          res.SweepCleared,
 		"memos_copied":           res.MemosCopied,
 		"flipped_backends":       res.FlippedBackends,
-		"endpoint_probe":         res.EndpointProbe,
+		"endpoint_probe":         firstProbe(res.EndpointProbes),
+		"endpoint_probes":        res.EndpointProbes,
 		"gateway_aliases":        res.GatewayAliases,
 		"tenant_embed_rows":      res.TenantEmbedRows,
 	})

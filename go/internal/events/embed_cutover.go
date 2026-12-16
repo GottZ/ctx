@@ -146,9 +146,10 @@ type EmbedCutoverResult struct {
 	// FlippedBackends names the context_backends rows whose model_map was
 	// flipped in the swap tx (audit trail for the operator output).
 	FlippedBackends []string
-	// EndpointProbe is the probe the confirm ran (WithEndpointProbe), nil
-	// without one.
-	EndpointProbe *embedmigration.EndpointProbe
+	// EndpointProbes are the probes the confirm ran (WithEndpointProbes), one
+	// per row that can supply the migration's vectors, to_backend first; nil
+	// without them.
+	EndpointProbes []*embedmigration.EndpointProbe
 	// GatewayAliases are the model API's embedding aliases on a moved role
 	// with their consumers' calls of the last 30 days (GatewayEmbedAliases):
 	// after the swap they serve the new space under the same alias names.
@@ -163,7 +164,7 @@ type EmbedCutoverResult struct {
 type ConfirmOption func(*confirmOptions)
 
 type confirmOptions struct {
-	probe                     func(ctx context.Context) (*embedmigration.EndpointProbe, error)
+	probe                     func(ctx context.Context) ([]*embedmigration.EndpointProbe, error)
 	sameWeights               bool
 	gatewayConsumersConfirmed bool
 	tenantEmbedRowsConfirmed  bool
@@ -189,14 +190,18 @@ func WithGatewayConsumersConfirmed() ConfirmOption {
 	return func(o *confirmOptions) { o.gatewayConsumersConfirmed = true }
 }
 
-// WithEndpointProbe makes the confirm run the endpoint probe after its
-// preflight (review finding H1b): an endpoint that answers the new model's
-// name with the old model's vector refuses with
-// embedmigration.ErrEndpointServesOneModel, a probe that cannot be made with
-// ErrConfirmEndpointProbe. The caller supplies it because the probe's wire
-// calls need the caller's dispatch admission; the operator surface always
-// does (handler embed-migration-confirm).
-func WithEndpointProbe(probe func(ctx context.Context) (*embedmigration.EndpointProbe, error)) ConfirmOption {
+// WithEndpointProbes makes the confirm run the endpoint probe after its
+// preflight (review finding H1b) on every row that can supply the
+// migration's vectors (embedmigration.MigrationVectorRows, review finding M3
+// (c)): a row that answers the new model's name with the old model's vector
+// refuses with embedmigration.ErrEndpointServesOneModel, a probe that cannot
+// be made with ErrConfirmEndpointProbe, and under the swap's lock the rows in
+// the database must be the probed ones in the probed form
+// (embedmigration.ProbedRowsChanged, ErrConfirmTargetsChanged). The caller
+// supplies it because the probe's wire calls need the caller's dispatch
+// admission; the operator surface always does (handler
+// embed-migration-confirm).
+func WithEndpointProbes(probe func(ctx context.Context) ([]*embedmigration.EndpointProbe, error)) ConfirmOption {
 	return func(o *confirmOptions) { o.probe = probe }
 }
 
@@ -615,25 +620,27 @@ func ConfirmEmbedMigration(ctx context.Context, db *pgxpool.Pool, bpool *backend
 	if len(tenantRows) > 0 && !o.tenantEmbedRowsConfirmed {
 		return nil, fmt.Errorf("%w: %s", ErrConfirmTenantEmbedRows, strings.Join(tenantRows, ", "))
 	}
-	var probe *embedmigration.EndpointProbe
+	var probes []*embedmigration.EndpointProbe
 	if o.probe != nil {
-		if probe, err = o.probe(ctx); err != nil {
+		if probes, err = o.probe(ctx); err != nil {
 			return nil, fmt.Errorf("%w: %w", ErrConfirmEndpointProbe, err)
 		}
-		if err := probe.Refuse(o.sameWeights); err != nil {
-			return nil, err
+		for _, p := range probes {
+			if err := p.Refuse(o.sameWeights); err != nil {
+				return nil, err
+			}
 		}
 	}
 	if confirmBeforeSwapHook != nil {
 		confirmBeforeSwapHook()
 	}
-	if err := runConfirmSwapTx(ctx, db, migrationID, row, targets, tenantRows, o.tenantEmbedRowsConfirmed, probe); err != nil {
+	if err := runConfirmSwapTx(ctx, db, migrationID, row, targets, tenantRows, o.tenantEmbedRowsConfirmed, o.probe != nil, probes); err != nil {
 		return nil, err
 	}
 
 	res := &EmbedCutoverResult{
 		MigrationID: migrationID, FromModel: row.fromModel, ToModel: row.toModel,
-		VisibilityLoss: row.visibilityLoss, FlippedBackends: targetNames(targets), EndpointProbe: probe,
+		VisibilityLoss: row.visibilityLoss, FlippedBackends: targetNames(targets), EndpointProbes: probes,
 		GatewayAliases: aliases, TenantEmbedRows: tenantRows,
 	}
 	// (6) Post-commit, synchronous, each independent (a failure in one
@@ -741,9 +748,10 @@ func confirmNextIndexesReady(ctx context.Context, db *pgxpool.Pool) error {
 
 // runConfirmSwapTx is the ONE §4.8 transaction (steps 1-5 of the sketch).
 // tenantRows are the tenant embed rows the preflight named, tenantConfirmed
-// the operator's statement about them (WithTenantEmbedRowsConfirmed).
+// the operator's statement about them (WithTenantEmbedRowsConfirmed); probed
+// says the confirm ran the endpoint probes, probes are theirs.
 func runConfirmSwapTx(ctx context.Context, db *pgxpool.Pool, migrationID string, row *cutoverRow, targets []cutoverTarget,
-	tenantRows []string, tenantConfirmed bool, probe *embedmigration.EndpointProbe) error {
+	tenantRows []string, tenantConfirmed, probed bool, probes []*embedmigration.EndpointProbe) error {
 	return pgxdb.Write(ctx, db, pgxdb.Stages{
 		Begin:  "embed-cutover: begin swap tx",
 		Commit: "embed-cutover: commit swap tx",
@@ -785,7 +793,7 @@ func runConfirmSwapTx(ctx context.Context, db *pgxpool.Pool, migrationID string,
 		if err := tenantEmbedRowsUnchanged(ctx, tx, row.toModel, tenantRows, tenantConfirmed); err != nil {
 			return err
 		}
-		if err := probedRowUnchanged(ctx, tx, probe, row.fromModel); err != nil {
+		if err := probedRowsUnchanged(ctx, tx, probed, probes, row); err != nil {
 			return err
 		}
 		// (1) Cache flush FIRST (§4.9): the up-to-50k row deletes must not run
@@ -884,32 +892,25 @@ func orNone(names []string) string {
 	return strings.Join(names, ", ")
 }
 
-// probedRowUnchanged holds the row the endpoint probe tested against the
+// probedRowsUnchanged holds the rows the endpoint probes tested against the
 // database, under the swap's lock on context_backends: the swap goes ahead
-// only for the base_url, protocol and model names the probe saw (PR #638
-// review). No probe (a caller without WithEndpointProbe) checks nothing.
-func probedRowUnchanged(ctx context.Context, tx pgx.Tx, probe *embedmigration.EndpointProbe, fromModel string) error {
-	if probe == nil || probe.TargetID == "" {
+// only while every row that can supply the migration's vectors is one the
+// probes tested, with the base_url, protocol and model names they saw (PR
+// #638 review: a host change on another instance, its NOTIFY not seen, left
+// the probe on the snapshot's old host; a row armed or enabled after the
+// probe supplied vectors nobody had probed). A confirm without
+// WithEndpointProbes checks nothing.
+func probedRowsUnchanged(ctx context.Context, tx pgx.Tx, probed bool, probes []*embedmigration.EndpointProbe, row *cutoverRow) error {
+	if !probed {
 		return nil
 	}
-	var b backends.Backend
-	var protocol string
-	var raw []byte
-	err := tx.QueryRow(ctx, `SELECT name, base_url, protocol, roles, model_map FROM context_backends WHERE id = $1::uuid`,
-		probe.TargetID).Scan(&b.Name, &b.Host, &protocol, &b.Roles, &raw)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return fmt.Errorf("%w (the probed row %s is gone)", ErrConfirmTargetsChanged, probe.Target)
-	}
+	current, err := embedmigration.ReadVectorRows(ctx, tx, row.toModel)
 	if err != nil {
-		return fmt.Errorf("embed-cutover: read the probed row: %w", err)
+		return err
 	}
-	b.Protocol = backends.Protocol(protocol)
-	if b.ModelMap, err = backends.ReadModelMap(b.Name, raw); err != nil {
-		return fmt.Errorf("%w (the probed row %s: model_map: %w)", ErrConfirmTargetsChanged, probe.Target, err)
-	}
-	if why := probe.ProbedRowChanged(&b, fromModel); why != "" {
-		return fmt.Errorf("%w (the probed row %s changed since the probe: %s — this instance probed the row it had loaded; confirm again)",
-			ErrConfirmTargetsChanged, probe.Target, why)
+	if why := embedmigration.ProbedRowsChanged(current, probes, row.fromModel); why != "" {
+		return fmt.Errorf("%w (the rows that supply the migration's vectors changed since the endpoint probe: %s — this instance probed the rows it had loaded; confirm again)",
+			ErrConfirmTargetsChanged, why)
 	}
 	return nil
 }
