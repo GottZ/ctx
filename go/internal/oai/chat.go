@@ -130,6 +130,7 @@ type chatCall struct {
 	id     string
 
 	alias    modelalias.Alias
+	pin      string      // the pinned model ("" for an alias): Resolution.Pin
 	gen      uint64      // the alias registry generation read right before the entry Resolve (B-3)
 	target   watchTarget // what the watcher and the check before the write re-check (the consumer the last re-auth read)
 	req      *chatRequest
@@ -602,9 +603,10 @@ func (c *chatCall) refuseParam(perr *paramError) {
 	Write(c.w, Error{Status: spec.Status, Type: spec.Type, Code: spec.Code, Param: perr.param, Message: perr.message})
 }
 
-// resolve is §4.4 steps 1–6: the alias in the consumer's scope, released by
-// all_models or a grant (the one 404 for every reason), then the kind. An
-// overlong name (the parse did not decode it) is looked up nowhere: it
+// resolve is §4.4 steps 1–6: the alias in the consumer's scope — or a real
+// model name pinned through the alias that carries it (ResolveModel) —,
+// released by all_models or a grant (the one 404 for every reason), then the
+// kind. An overlong name (the parse did not decode it) is looked up nowhere: it
 // takes the grant probe of a name that is no alias and gets the 404
 // (hardening 6, P-4 — looked up as "", it matched a registry row named "",
 // which only migration 162's CHECK keeps out).
@@ -622,15 +624,16 @@ func (c *chatCall) resolve(name string, overlong bool) bool {
 	rctx, cancel := context.WithTimeout(c.ctx, grantReadDeadline)
 	// An overlong name's probe (P-4) is the same grant read, under the same
 	// deadline.
-	var a modelalias.Alias
+	var res Resolution
 	var found bool
 	var err error
 	if overlong {
 		err = c.d.probeNoAlias(rctx, c.ca)
 	} else {
-		a, found, err = c.d.Resolve(rctx, c.ca, name)
+		res, found, err = c.d.ResolveModel(rctx, c.ca, name)
 	}
 	cancel()
+	a := res.Alias
 	switch {
 	case err != nil:
 		// A grant read the shutdown or the watcher ended is their answer
@@ -649,10 +652,14 @@ func (c *chatCall) resolve(name string, overlong bool) bool {
 		c.refuse(CodeModelNotSupported, modelKindMessage, false)
 		return false
 	}
-	c.alias = a
-	c.rec.Alias = a.Name
+	c.alias, c.pin = a, res.Pin
+	c.rec.Alias = res.Name()
 	return true
 }
+
+// name is the name the client sent and every answer, row and record names:
+// the alias, or the pinned model.
+func (c *chatCall) name() string { return Resolution{Alias: c.alias, Pin: c.pin}.Name() }
 
 // reserveAnswer takes the answer's share of the in-flight budget (§4.2.1):
 // the upstream body and the rewritten one exist at the same time — for a
@@ -695,7 +702,7 @@ func (c *chatCall) sensitivity() backends.Sensitivity {
 func (c *chatCall) chain() ([]backends.Backend, bool) {
 	chain, err := BuildChain(ChainSpec{
 		Alias: c.alias, TenantScope: c.ca.TenantScope, Required: c.required, ExportableRoles: c.s.ExportableRoles,
-		Chain: c.d.Pool.Chain,
+		Chain: c.d.chainOf(Resolution{Alias: c.alias, Pin: c.pin}),
 		Federation: func(chain []backends.Backend, required backends.Sensitivity) ([]backends.Backend, error) {
 			return c.d.Federation.Filter(c.ctx, chain, required)
 		},
@@ -824,20 +831,28 @@ func (c *chatCall) thinkingChain(chain []backends.Backend) []backends.Backend {
 }
 
 // aliasServes reports whether a row of the alias satisfies ok, whatever the
-// request may reach of it right now: a row of the alias's role, switched on
-// (enabled), visible to the consumer's tenant, on a wire the gateway serves
-// for the alias's kind and — for a tenant alias — not an operator row of a
-// role the server admin did not export (BuildChain's lasting rules). Its
-// sensitivity, a disable profile, cooldown and quota are left out: they
-// change between requests.
+// request may reach of it right now: a row of the alias's role — for a pin,
+// a row that sends the pinned model for it, as the pinned chain sees the row
+// (backends.PinnedRow) —, switched on (enabled), visible to the consumer's
+// tenant, on a wire the gateway serves for the alias's kind and — for a
+// tenant alias — not an operator row of a role the server admin did not
+// export (BuildChain's lasting rules). Its sensitivity, a disable profile,
+// cooldown and quota are left out: they change between requests.
 func (c *chatCall) aliasServes(ok func(*backends.Backend) bool) bool {
 	role := c.alias.Role
 	exportRule := tenantAlias(c.alias) && !slices.Contains(c.s.ExportableRoles, role)
 	snap := c.d.Pool.Snapshot()
 	for i := range snap {
 		b := &snap[i]
+		if c.pin != "" {
+			row, member := b.PinnedRow(role, c.pin)
+			if !member {
+				continue
+			}
+			b = &row
+		}
 		switch {
-		case !b.Enabled, !b.HasRole(role), !backends.VisibleTo(b.Scope, c.ca.TenantScope),
+		case !b.Enabled, c.pin == "" && !b.HasRole(role), !backends.VisibleTo(b.Scope, c.ca.TenantScope),
 			!gatewayWire(c.alias.Kind, b.Protocol),
 			exportRule && (b.Scope == "" || b.Scope == backends.GlobalScope):
 			continue
@@ -892,7 +907,7 @@ func (c *chatCall) admitLimiter(maxTokens int) bool {
 	// be open after the HTTP drain (W06-13 (e)).
 	registerForcedRow(res, c.d.Record, func() llmlog.GatewayRow {
 		return llmlog.GatewayRow{Pipeline: chatPipeline, ConsumerID: c.ca.ConsumerID, Recorded: c.recording != nil, RecordingID: c.recording.id(),
-			Gateway: withFederation(c.r.Context(), llmlog.Gateway{Alias: c.alias.Name, Hop: c.rec.Hop, ClientReqID: clientRequestID(c.r), ModelKeyID: c.ca.ModelKeyID, Stream: c.sse != nil})}
+			Gateway: withFederation(c.r.Context(), llmlog.Gateway{Alias: c.name(), Hop: c.rec.Hop, ClientReqID: clientRequestID(c.r), ModelKeyID: c.ca.ModelKeyID, Stream: c.sse != nil})}
 	}, string(c.required))
 	return true
 }
@@ -920,6 +935,9 @@ func (c *chatCall) endLimit(fn func(LimitReservation)) {
 
 // walkState is what the attempts of one walk leave behind.
 type walkState struct {
+	// served is the row the walk ended on (llm.WalkChain), for the answer's
+	// HeaderModel; set before the outcome.
+	served   *backends.Backend
 	n        int
 	wired    int // attempts that called the wire (ChatRaw, ChatRawStream)
 	admitted time.Time
@@ -985,7 +1003,7 @@ func (c *chatCall) walk(chain []backends.Backend, spec llm.UpstreamSpec) {
 		c.refuseRecording()
 		return
 	}
-	c.target = newWatchTarget(c.ca, c.req.model, c.alias.ID, c.gen)
+	c.target = newWatchTarget(c.ca, c.req.model, c.alias.ID, c.gen).pinned(c.pin)
 	stop := c.d.watch(c.ctx, c.cancel, c.target)
 	defer stop()
 
@@ -1180,6 +1198,7 @@ func (c *chatCall) answer(plan Plan, served *backends.Backend, attempts []llm.Ch
 		}
 	}
 	c.leaseStats(st)
+	st.served = served
 	out := c.outcome(plan, attempts, err, st)
 	c.book(plan, served, attempts, err, st, out)
 }
@@ -1316,7 +1335,7 @@ func (c *chatCall) outcomeError(plan Plan, attempts []llm.ChainAttempt, err erro
 		st.last.err = err
 	}
 	a := mapAttemptFailure(st.last, st.failed, lastClass, answerContext{
-		alias: c.alias, chain: plan.Chain, relay4xx: c.s.RelayUpstream4xxMessages, snapshot: c.d.Pool.Snapshot,
+		alias: c.alias, name: c.name(), chain: plan.Chain, relay4xx: c.s.RelayUpstream4xxMessages, snapshot: c.d.Pool.Snapshot,
 	})
 	c.rec.Reason = a.code
 	c.reply(func(w http.ResponseWriter) {
@@ -1397,7 +1416,7 @@ func (c *chatCall) success(plan Plan, st *walkState) chatOutcome {
 		grantReadFailed(c.w, c.r, err)
 		return chatOutcome{finish: llmlog.FinishError, redacted: &llmlog.RedactedErr{Code: CodeInternalError}}
 	}
-	body, err := rewriteChat(st.result.Body, "chatcmpl-"+c.id, st.admitted.Unix(), c.alias.Name, plan.Lane, c.view)
+	body, err := rewriteChat(st.result.Body, "chatcmpl-"+c.id, st.admitted.Unix(), c.name(), plan.Lane, c.view)
 	if err != nil {
 		slog.Warn("gateway: upstream answer could not be rewritten", "error", err, "request_id", c.w.Header().Get("X-Request-ID"))
 		c.refuse(CodeUpstreamError, upstreamErrorMessage, false)
@@ -1427,6 +1446,7 @@ func (c *chatCall) success(plan Plan, st *walkState) chatOutcome {
 	for k, v := range c.rateHeaders() {
 		c.w.Header()[k] = v
 	}
+	setServedModel(c.w.Header(), st.served, c.alias.Role)
 	c.w.Header().Set("Content-Type", "application/json")
 	c.w.WriteHeader(http.StatusOK)
 	// The body is the rewrite walk's output (rewrite.go rewriteChat, FOLGE-S):
@@ -1507,7 +1527,7 @@ func (c *chatCall) record(plan Plan, served *backends.Backend, attempts []llm.Ch
 		Pipeline:   chatPipeline,
 		ConsumerID: c.ca.ConsumerID,
 		Gateway: withFederation(c.r.Context(), llmlog.Gateway{
-			Alias: c.alias.Name, Hop: c.rec.Hop, Usage: st.usageKind, ClientReqID: clientRequestID(c.r),
+			Alias: c.name(), Hop: c.rec.Hop, Usage: st.usageKind, ClientReqID: clientRequestID(c.r),
 			Finish: out.finish, ModelKeyID: c.ca.ModelKeyID, Stream: c.sse != nil, TTFTMs: ttft,
 		}),
 		Telemetry:   tel,

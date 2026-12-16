@@ -585,8 +585,9 @@ func (h *ManageHandler) handleBackendCreate(w http.ResponseWriter, r *http.Reque
 	}
 	// Non-auto score_domain needs the confirm ON CREATE TOO — otherwise the
 	// update-confirm is trivially bypassed via delete+create (same doctrine
-	// as the trust confirm above).
-	if b.HasRole(backends.RoleRerank) && b.ScoreDomain() != backends.ScoreDomainAuto && !spec.ConfirmScoreDomainChange {
+	// as the trust confirm above). OffersRole: a row offering a reranker only
+	// pinned ("pin/rerank") answers pinned rerank requests in its domain.
+	if b.OffersRole(backends.RoleRerank) && b.ScoreDomain() != backends.ScoreDomainAuto && !spec.ConfirmScoreDomainChange {
 		writeJSON(w, http.StatusBadRequest, map[string]any{
 			"success": false,
 			"error": fmt.Sprintf("creating a rerank-capable backend with score_domain %q requires confirm_score_domain_change:true — %s",
@@ -1080,9 +1081,11 @@ const scoreDomainChainOfChange = "chain of change: (1) effective immediately (ho
 // score domain: raw metadata edits that resolve to the same domain (e.g.
 // absent → explicit "auto") stay friction-free, mirroring trustRankRose.
 // The role check covers both sides so dropping the rerank role in the same
-// patch cannot smuggle the switch past the confirm.
+// patch cannot smuggle the switch past the confirm; it counts a reranker
+// offered only pinned ("pin/rerank", OffersRole) as rerank-capable — the
+// gateway's pinned rerank answers read the same domain.
 func scoreDomainChanged(prev, next *backends.Backend) bool {
-	if !prev.HasRole(backends.RoleRerank) && !next.HasRole(backends.RoleRerank) {
+	if !prev.OffersRole(backends.RoleRerank) && !next.OffersRole(backends.RoleRerank) {
 		return false
 	}
 	return prev.ScoreDomain() != next.ScoreDomain()
