@@ -53,10 +53,15 @@ const GuardStatusArchivedVerdict = "archived_verdict"
 // check it was given on (review B3: after a re-check against another block
 // the old verdict still named its candidate, which the redaction, keyed on
 // the new guard_matched_id, did not judge).
-const GuardVerdictTextKeysSQL = `'{guard_verdict,guard_verdict_attempts,guard_verdict_retry_at,guard_verdict_deferred}'::text[]`
+const GuardVerdictTextKeysSQL = `'{guard_verdict,guard_verdict_attempts,guard_verdict_waits,guard_verdict_retry_at,guard_verdict_deferred}'::text[]`
+
+// GuardVerdictWaitKeysSQL are the keys of the wait for the LLM verdict — the
+// counted attempts, the uncounted waits, the pause and its reason — as a
+// text[] literal: a written verdict and guard-resolve retry drop them.
+const GuardVerdictWaitKeysSQL = `'{guard_verdict_attempts,guard_verdict_waits,guard_verdict_retry_at,guard_verdict_deferred}'::text[]`
 
 // guardVerdictTextKeys is GuardVerdictTextKeysSQL as a list.
-var guardVerdictTextKeys = []string{"guard_verdict", "guard_verdict_attempts", "guard_verdict_retry_at", "guard_verdict_deferred"}
+var guardVerdictTextKeys = []string{"guard_verdict", "guard_verdict_attempts", "guard_verdict_waits", "guard_verdict_retry_at", "guard_verdict_deferred"}
 
 // GuardVerdictDeferCodes are the values metadata.guard_verdict_deferred may
 // hold (guard.VerdictDeferReason): why a block still waits for the guard's
@@ -86,6 +91,15 @@ const GuardListVerdictExhausted = "verdict_exhausted"
 func GuardVerdictAttemptsSQL(m string) string {
 	return `(CASE WHEN pg_input_is_valid(` + m + `->>'guard_verdict_attempts', 'integer')
 	              THEN (` + m + `->>'guard_verdict_attempts')::int ELSE 0 END)`
+}
+
+// GuardVerdictWaitsSQL is the uncounted waits of the metadata expression m
+// (0 for a missing or unreadable value): deferrals of a block no model was
+// asked about (guard.DeferVerdict). They double the pause and order the pick
+// like attempts, but never exhaust a block (review F3 of the C1–C6 wave).
+func GuardVerdictWaitsSQL(m string) string {
+	return `(CASE WHEN pg_input_is_valid(` + m + `->>'guard_verdict_waits', 'integer')
+	              THEN (` + m + `->>'guard_verdict_waits')::int ELSE 0 END)`
 }
 
 // GuardVerdictExhaustedSQL is true when the metadata expression m has used
@@ -283,7 +297,7 @@ func guardRetryVerdicts(ctx context.Context, pool *pgxpool.Pool, ids, writeScope
 			return nil
 		}
 		updated, err := tx.Query(ctx, `UPDATE context_blocks
-			SET metadata = metadata - '{guard_verdict_attempts,guard_verdict_retry_at,guard_verdict_deferred}'::text[]
+			SET metadata = metadata - `+GuardVerdictWaitKeysSQL+`
 			WHERE id = ANY($1::uuid[])
 			RETURNING id, title, category, scope, guard_status, created_at, updated_at`, waiting)
 		if err != nil {

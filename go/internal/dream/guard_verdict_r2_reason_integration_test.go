@@ -68,7 +68,7 @@ func (l lockedWriter) Write(p []byte) (int, error) {
 	return l.w.Write(p)
 }
 
-var gvR2DeferCodes = map[string]bool{"backend": true, "cut": true, "no_letter": true, "stale": true, "store": true}
+var gvR2DeferCodes = map[string]bool{"backend": true, "cut": true, "no_backend": true, "no_letter": true, "stale": true, "store": true}
 
 // TestGuardVerdictR2_B2_DeferredHoldsACodeOnly: a backend error lands on the
 // block as a fixed reason code — never the backend's text, which can carry the
@@ -92,8 +92,9 @@ func TestGuardVerdictR2_B2_DeferredHoldsACodeOnly(t *testing.T) {
 			if i < 0 {
 				i = 0
 			}
-			w.WriteHeader(400)
-			_, _ = io.WriteString(w, `{"error":"invalid request, input: `+s[i:]+`"}`)
+			// A 500 the model ran into: it counts, and the body quotes the input.
+			w.WriteHeader(500)
+			_, _ = io.WriteString(w, `{"error":"internal error, input: `+s[i:]+`"}`)
 		}))
 		defer srv.Close()
 		if _, err := RunGuardVerdicts(ctx, pool, gvR2HTTPRouter(srv.URL), set, []string{"private"}, opts); err != nil {
@@ -130,8 +131,8 @@ func TestGuardVerdictR2_B2_DeferredHoldsACodeOnly(t *testing.T) {
 		if _, err := RunGuardVerdicts(ctx, pool, gvR2HTTPRouter(url), set, []string{"private"}, opts); err != nil {
 			t.Fatal(err)
 		}
-		if w := gvR2Waiting(t, pool, gvNew); w.deferred != "backend" || strings.Contains(w.deferred, url) {
-			t.Errorf("stored deferral %+v — want the code backend, no address", w)
+		if w := gvR2Waiting(t, pool, gvNew); w.deferred != "no_backend" || strings.Contains(w.deferred, url) {
+			t.Errorf("stored deferral %+v — want the code no_backend (no model reached), no address", w)
 		}
 	})
 	t.Run("legacy raw text is not served", func(t *testing.T) {

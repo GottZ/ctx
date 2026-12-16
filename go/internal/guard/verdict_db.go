@@ -111,7 +111,8 @@ type VerdictNeighbour struct {
 const verdictLinksShown = 8
 
 // verdictPendingSQL picks the blocks that wait for a verdict ($1 scopes, $2 the
-// checked types, $3 limit), fewest failed attempts first, then oldest flag: flagged by the batch, not
+// checked types, $3 limit), fewest tries first — counted attempts and
+// uncounted waits together (DeferVerdict) — then oldest flag: flagged by the batch, not
 // archived, a current vector, never resolved by a person (guard-resolve's
 // guard_resolution wins for good), not inside a retry pause, and below
 // VerdictAttemptsMax attempts. The flag time
@@ -127,8 +128,7 @@ var verdictPendingSQL = `SELECT id::text FROM context_blocks
 	  AND (CASE WHEN pg_input_is_valid(metadata->>'guard_verdict_retry_at', 'timestamptz')
 	            THEN (metadata->>'guard_verdict_retry_at')::timestamptz <= now() ELSE true END)
 	  AND NOT (` + store.GuardVerdictExhaustedSQL("metadata") + `)
-	ORDER BY CASE WHEN pg_input_is_valid(metadata->>'guard_verdict_attempts', 'integer')
-	              THEN (metadata->>'guard_verdict_attempts')::int ELSE 0 END,
+	ORDER BY ` + store.GuardVerdictAttemptsSQL("metadata") + ` + ` + store.GuardVerdictWaitsSQL("metadata") + `,
 	         CASE WHEN pg_input_is_valid(metadata->>'guard_checked_at', 'timestamptz')
 	              THEN (metadata->>'guard_checked_at')::timestamptz END NULLS FIRST, created_at
 	LIMIT $3`
@@ -544,7 +544,7 @@ func applyVerdictArchive(ctx context.Context, tx pgx.Tx, set *blocktype.Set, pla
 	}
 	if set.GuardMode(typeName) == blocktype.GuardModeFlag {
 		_, err := tx.Exec(ctx, `UPDATE context_blocks SET guard_status = 'possible_duplicate',
-			metadata = COALESCE(metadata, '{}'::jsonb) - '{guard_verdict_retry_at,guard_verdict_attempts,guard_verdict_deferred}'::text[] || jsonb_build_object(
+			metadata = COALESCE(metadata, '{}'::jsonb) - `+store.GuardVerdictWaitKeysSQL+` || jsonb_build_object(
 				'guard_status', 'possible_duplicate', 'guard_checked_at', `+flagStampSQL+`,
 				'guard_similarity', $2::float8, 'guard_matched_id', $9::text,
 				'guard_verdict', `+verdictMetaSQL+`)
@@ -573,7 +573,7 @@ func applyVerdictArchive(ctx context.Context, tx pgx.Tx, set *blocktype.Set, pla
 	// The column says who archived it: archived_verdict, not the cosine's
 	// archived_dup nor a person's (store.GuardStatusArchivedVerdict).
 	if _, err := tx.Exec(ctx, `UPDATE context_blocks SET is_archived = true, guard_status = '`+store.GuardStatusArchivedVerdict+`',
-			metadata = COALESCE(metadata, '{}'::jsonb) - '{guard_verdict_retry_at,guard_verdict_attempts,guard_verdict_deferred}'::text[] || jsonb_build_object(
+			metadata = COALESCE(metadata, '{}'::jsonb) - `+store.GuardVerdictWaitKeysSQL+` || jsonb_build_object(
 				'guard_status', 'near_duplicate', 'guard_checked_at', `+flagStampSQL+`,
 				'guard_similarity', $2::float8, 'guard_matched_id', $9::text,
 				'guard_verdict', `+verdictMetaSQL+`),
@@ -637,7 +637,7 @@ func applyVerdictKeep(ctx context.Context, tx pgx.Tx, set *blocktype.Set, plan V
 		return err
 	}
 	if _, err := tx.Exec(ctx, `UPDATE context_blocks SET guard_status = 'clean',
-			metadata = COALESCE(metadata, '{}'::jsonb) - '{guard_verdict_retry_at,guard_verdict_attempts,guard_verdict_deferred}'::text[] || jsonb_build_object(
+			metadata = COALESCE(metadata, '{}'::jsonb) - `+store.GuardVerdictWaitKeysSQL+` || jsonb_build_object(
 				'guard_status', 'clean', 'guard_checked_at', `+flagStampSQL+`,
 				'guard_similarity', $2::float8, 'guard_verdict', `+verdictMetaSQL+`)
 				|| CASE WHEN $5::text <> '' THEN jsonb_build_object('guard_matched_id', $5::text) ELSE '{}'::jsonb END
@@ -747,9 +747,12 @@ const (
 	// VerdictDeferStore: reading the pair or writing the verdict failed in
 	// the database.
 	VerdictDeferStore VerdictDeferReason = "store"
-	// VerdictDeferNoBackend: no model was asked — the dream chain has no
-	// backend the pair's sensitivity admits, or admission refused the call.
-	// Never counted (review C3 of #635, round 3).
+	// VerdictDeferNoBackend: no model was reached — the dream chain has no
+	// backend the pair's sensitivity admits, admission refused the call, or
+	// every attempt ended before a model could have got it (a refused
+	// connection, 401/403/404/400, a rate limit, a gateway error). Never
+	// counted (review C3 of #635, round 3; F2 of its follow-up), but it
+	// doubles the pause as a wait (DeferVerdict).
 	VerdictDeferNoBackend VerdictDeferReason = "no_backend"
 )
 
@@ -761,9 +764,11 @@ const (
 // round 2: an uncounted stale pair cost a full call every two minutes for
 // good); one that asked none — no eligible backend, a refused admission, a
 // database error before the call — is not (review C3, round 3: sixteen
-// passes without a backend used up a block that no model ever saw). The
-// pause doubles from base with every counted attempt up to verdictPauseMax —
-// the caller picks the base by reason, short for stale. After
+// passes without a backend used up a block that no model ever saw); it
+// counts as a wait (guard_verdict_waits). The pause doubles from base with
+// every attempt and every wait up to verdictPauseMax — the caller picks the
+// base by reason, short for stale — and the pick orders by both, so a block
+// that keeps waiting falls behind new ones (review F3 of the C1–C6 wave). After
 // VerdictAttemptsMax counted attempts the pick leaves the block alone
 // (verdictPendingSQL). Nothing else about the block changes; it stays
 // visible and flagged, and the pick takes blocks with fewer attempts first,
@@ -781,15 +786,20 @@ func DeferVerdict(ctx context.Context, q pgxdb.Execer, blockID string, base time
 	if _, err := q.Exec(ctx, `UPDATE context_blocks
 		SET metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object(
 			'guard_verdict_attempts', a.n,
-			'guard_verdict_retry_at', to_char((now() + least($2::interval * power(2, least(greatest(a.n - 1, 0), $5::int)), $3::interval)) AT TIME ZONE 'UTC',
+			'guard_verdict_waits', a.w,
+			'guard_verdict_retry_at', to_char((now() + least($2::interval * power(2, least(greatest(a.n + a.w - 1, 0), $5::int)), $3::interval)) AT TIME ZONE 'UTC',
 				'YYYY-MM-DD"T"HH24:MI:SS"Z"'),
 			'guard_verdict_deferred', $4::text)
-		FROM (SELECT least(CASE WHEN pg_input_is_valid(metadata->>'guard_verdict_attempts', 'integer')
-		                        THEN greatest((metadata->>'guard_verdict_attempts')::int, 0) ELSE 0 END, $6::int)
-		             + CASE WHEN $7::boolean THEN 1 ELSE 0 END AS n
+	// Counted attempts (n) and uncounted waits (w) both double the pause and
+	// order the pick (verdictPendingSQL), so a block no model can be asked
+	// about falls back behind new blocks and waits up to verdictPauseMax
+	// between tries; only n exhausts it (review F3 of the C1–C6 wave: waits
+	// stayed at 0 attempts and took the head of every pick).
+		FROM (SELECT least(greatest(`+store.GuardVerdictAttemptsSQL("metadata")+`, 0), $6::int) + CASE WHEN $7::boolean THEN 1 ELSE 0 END AS n,
+		             least(greatest(`+store.GuardVerdictWaitsSQL("metadata")+`, 0), $8::int) + CASE WHEN $7::boolean THEN 0 ELSE 1 END AS w
 		        FROM context_blocks WHERE id = $1::uuid) a
 		WHERE id = $1::uuid AND guard_status = 'needs_review' AND NOT is_archived`,
-		blockID, base.String(), verdictPauseMax.String(), string(reason), verdictPauseDoublings, VerdictAttemptsMax, counted); err != nil {
+		blockID, base.String(), verdictPauseMax.String(), string(reason), verdictPauseDoublings, VerdictAttemptsMax, counted, verdictWaitsMax); err != nil {
 		return fmt.Errorf("guard: defer verdict: %w", err)
 	}
 	return nil
@@ -804,6 +814,10 @@ const verdictPauseDoublings = 10
 
 // VerdictAttemptsMax is how many counted attempts — each with a model
 // asked — a waiting block gets: the pick leaves a block with this many alone
+// verdictWaitsMax bounds the stored count of uncounted waits; past
+// verdictPauseDoublings it changes no pause, only keeps the integer small.
+const verdictWaitsMax = 1000
+
 // (review B6 of #635, round 2: a pair that never yields a verdict must not
 // cost calls for good). With the doubling pause that is about nine days of
 // retries after a 15-minute base, about a week after the 2-minute stale

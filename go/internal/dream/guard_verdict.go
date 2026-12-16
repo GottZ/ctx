@@ -284,12 +284,40 @@ func without(list []guard.VerdictNeighbour, id string) []guard.VerdictNeighbour 
 // round 3).
 type verdictAsked bool
 
-// modelAsked reports whether a chain walk sent the call to a backend: an
-// attempt other than a row skipped for want of a model ("no_model", which
-// llm.ChatChainVia records without a wire call). A chain that came up empty
-// (no backend the sensitivity admits) or an admission that refused the first
-// attempt records none.
+// modelAsked reports whether a model may have got the call: an attempt
+// that ended in an answer (ok), a timeout, a server fault (the server ran
+// the request, the failover doctrine's own reading of a 500), or an abort
+// after admission (preempted, reaped). A refused connection, an answer 401,
+// 403, 404 or 400, a rate limit, a gateway error or a busy backend reached
+// no model (review F2 of the C1–C6 wave: they counted, and nine days of a
+// wrong key used a block up); nor did a row skipped for want of a model, a
+// chain that came up empty (no backend the sensitivity admits) or an
+// admission that refused the call — those record no attempt at all.
 func modelAsked(attempts []llm.ChainAttempt) bool {
+	for _, a := range attempts {
+		if verdictAskedClasses[a.Class] {
+			return true
+		}
+	}
+	return false
+}
+
+// verdictAskedClasses are the attempt classes after which a model may have
+// got the call (modelAsked).
+var verdictAskedClasses = map[string]bool{
+	backends.ClassOK.String():          true,
+	backends.ClassTimeout.String():     true,
+	backends.ClassServerFault.String(): true,
+	llmlog.AbortPreempted:              true,
+	llmlog.AbortReaped:                 true,
+}
+
+// chainSent reports whether a chain walk tried a backend at all (an attempt
+// other than a row skipped for want of a model): only then does the call get
+// an llmlog row. A chain that came up empty or an admission that refused it
+// writes none (review F3 of the C1–C6 wave: a block no backend may see wrote
+// a row on every pass).
+func chainSent(attempts []llm.ChainAttempt) bool {
 	for _, a := range attempts {
 		if a.Class != "no_model" {
 			return true
@@ -435,12 +463,18 @@ func askVerdict(ctx context.Context, pool *pgxpool.Pool, r *Router, n, c *guard.
 	}
 	entry.Metadata["decide"] = true
 	entry.Metadata["order"] = map[bool]string{true: "nc", false: "cn"}[nFirst]
-	defer func() { llmlog.Record(pool, entry.Slimmed(r.Devmode)) }()
+	sent := false
+	defer func() {
+		if sent {
+			llmlog.Record(pool, entry.Slimmed(r.Devmode))
+		}
+	}()
 
 	opts := llm.DecideThinkingOptions(guardVerdictMaxTokens)
 	opts.Caller = GuardVerdictPipeline
 	start := time.Now()
 	resp, served, attempts, err := r.chatSealed(ctx, backends.RoleDream, required, system, user, opts, guardVerdictTimeout)
+	sent = err == nil || chainSent(attempts)
 	if err == nil || modelAsked(attempts) {
 		*asked = true
 	}
