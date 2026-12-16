@@ -23,13 +23,20 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/GottZ/ctx/internal/embedmigration"
 	"github.com/GottZ/ctx/internal/events"
 	"github.com/jackc/pgx/v5"
 )
+
+// createBeforeLockHook runs in a create after the endpoint probe, before the
+// insert's transaction takes its lock — a test seam for a backend write in
+// that window; nil in production.
+var createBeforeLockHook func()
 
 // embedMigrationDiskCheckPath is the volume the create pre-flight disk check
 // statfs's (design §6.1). ctxd runs as its own container that does NOT bind-mount
@@ -157,6 +164,8 @@ func embedMigrationMechErr(w http.ResponseWriter, r *http.Request, action string
 	case errors.Is(err, events.ErrCutoverMigrationNotFound):
 		status = http.StatusNotFound
 	case errors.Is(err, embedmigration.ErrModelsIdentical),
+		errors.Is(err, embedmigration.ErrFromModelNotStored),
+		errors.Is(err, embedmigration.ErrFromModelNotServed),
 		errors.Is(err, embedmigration.ErrFromModelUnknown),
 		errors.Is(err, embedmigration.ErrToModelUnknown),
 		errors.Is(err, embedmigration.ErrDimsMismatch),
@@ -239,7 +248,28 @@ func (h *ManageHandler) handleEmbedMigrationCreate(w http.ResponseWriter, r *htt
 		Probe: func(ctx context.Context) error {
 			var perr error
 			probe, perr = h.endpointProbe(ctx, d.ToBackend, d.FromModel, d.ToModel)
-			return probeRefusal(probe, perr, d.SameWeights)
+			if err := probeRefusal(probe, perr, d.SameWeights); err != nil {
+				return err
+			}
+			if createBeforeLockHook != nil {
+				createBeforeLockHook()
+			}
+			return nil
+		},
+		// Under the insert's lock on context_backends (PR #638 review): the
+		// enabled _global embed rows embed with from_model, or prove their
+		// model equivalent to it — the rows the migration's ServingModel
+		// will judge every backend write by from now on.
+		UnderLock: func(ctx context.Context, tx pgx.Tx) error {
+			off, err := embedRowsOffSpace(ctx, tx, d.FromModel)
+			if err != nil {
+				return err
+			}
+			if len(off) > 0 {
+				return fmt.Errorf("%w (%q): %s — create the migration from the model the rows embed with, or prove such a row equivalent to %q (backend-test probe embed-equivalence) or disable it",
+					embedmigration.ErrFromModelNotServed, d.FromModel, strings.Join(off, ", "), d.FromModel)
+			}
+			return nil
 		},
 	}, embedmigration.StatfsChecker(embedMigrationDiskCheckPath))
 	if err != nil {
