@@ -98,6 +98,24 @@ func DecideOptions() Options {
 	}
 }
 
+// DecideThinkingOptions are DecideOptions for a decision the model reasons
+// out before it answers (the guard verdict): the cap holds the reasoning and
+// the answer letter, so it is maxTokens instead of one; the read-out moves to
+// the answer token (Options.DecideAfterThinking). Whether the call thinks is
+// the serving row's stage for its caller (thinking.callers), not this
+// options set; a row that does not think answers with the letter first and
+// is read exactly like DecideOptions. ExactMaxTokens stays off: on the
+// anthropic wire a thinking reserve keeps its usual place.
+func DecideThinkingOptions(maxTokens int) Options {
+	return Options{
+		Temperature:         0,
+		NumPredict:          maxTokens,
+		CapLocked:           true,
+		TopLogprobs:         20,
+		DecideAfterThinking: true,
+	}
+}
+
 // Decision is the read-out of one decide call.
 type Decision struct {
 	// Best is the label with the highest probability (ties: first in the

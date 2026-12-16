@@ -138,6 +138,7 @@ var bodyPins = map[string]struct {
 	"dream.dreamSystemPrompt":            {decls: []string{"dreamSystemPrompt"}, sha: "a3a0c9e4e6941edb"},
 	"dream.decideEvalSystemPrompt":       {decls: []string{"decideEvalSystemPrompt"}, sha: "84d14295d57bf9df"},
 	"dream.decideRecurrenceSystemPrompt": {decls: []string{"decideRecurrenceSystemPrompt"}, sha: "9262b8dca36bb537"},
+	"dream.guardVerdictSystemPrompt":     {decls: []string{"guardVerdictSystemPrompt"}, sha: "f7488f3ee0e21d99"},
 	"topiclabel.systemPromptFor":         {decls: []string{"systemPromptFor", "clusterHarden"}, sha: "8cdb18e4db04bb57"},
 }
 

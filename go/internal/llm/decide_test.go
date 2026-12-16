@@ -232,3 +232,91 @@ func TestChatOpenAI_NullLogprobIsNotProbabilityOne(t *testing.T) {
 		t.Fatalf("decide: %+v %v", d, err)
 	}
 }
+
+// TestChatOpenAI_DecideAfterThinkingReadsTheAnswerToken: a thinking answer
+// lists its reasoning tokens before the answer (SGLang with a reasoning
+// parser). The read-out sits on the first non-blank token after the last
+// "</think>", the response reports that it thought, and a list without the
+// close token is read from its first non-blank token, as DecideOptions reads
+// it.
+func TestChatOpenAI_DecideAfterThinkingReadsTheAnswerToken(t *testing.T) {
+	answer := `{"choices":[{"message":{"role":"assistant","content":"B"},"finish_reason":"stop",
+		"logprobs":{"content":[
+			{"token":"N","logprob":-0.01,"top_logprobs":[{"token":"N","logprob":-0.01},{"token":"A","logprob":-5}]},
+			{"token":" fehlt","logprob":-0.2,"top_logprobs":[]},
+			{"token":"</think>","logprob":0,"top_logprobs":[]},
+			{"token":"\n\n","logprob":-0.01,"top_logprobs":[]},
+			{"token":"B","logprob":-0.05,"top_logprobs":[{"token":"B","logprob":-0.05},{"token":"F","logprob":-3.0}]}]}}],
+		"usage":{"completion_tokens":5,"prompt_tokens":420}}`
+	var gotBody map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(raw, &gotBody)
+		_, _ = w.Write([]byte(answer))
+	}))
+	t.Cleanup(srv.Close)
+	b := backends.Backend{Host: srv.URL, Protocol: backends.ProtocolOpenAI, Model: "m", Trust: backends.TrustFull}
+	labels := []string{"A", "B", "C", "D", "E", "F"}
+
+	resp, err := Chat(context.Background(), b, "sys", "usr", DecideThinkingOptions(4096), 5*time.Second)
+	if err != nil {
+		t.Fatalf("chat: %v", err)
+	}
+	if gotBody["max_tokens"] != float64(4096) || gotBody["logprobs"] != true {
+		t.Fatalf("wire body: %v", gotBody)
+	}
+	if !resp.Thought {
+		t.Fatal("Thought = false for an answer after </think>")
+	}
+	d, err := Decide(resp, labels)
+	if err != nil || d.Best != "B" || d.Probs["B"] < 0.9 {
+		t.Fatalf("decide after thinking: %+v %v (want B, read at the answer token)", d, err)
+	}
+
+	// The same list read the DecideOptions way sits on the first reasoning
+	// token: the reason the option exists.
+	first, err := Chat(context.Background(), b, "sys", "usr", DecideOptions(), 5*time.Second)
+	if err != nil {
+		t.Fatalf("chat: %v", err)
+	}
+	if d, err := Decide(first, labels); err == nil && d.Best == "B" {
+		t.Fatalf("DecideOptions read the answer token: %+v", d)
+	}
+
+	for _, tc := range []struct {
+		tokens  []string
+		at      int
+		thought bool
+	}{
+		{[]string{"A"}, 0, false},
+		{[]string{" ", "A"}, 1, false},
+		{[]string{"x", "</think>", "x", "</think>", "\n", "C"}, 5, true},
+		{[]string{"x", "</think>", " "}, -1, true},
+		{nil, -1, false},
+	} {
+		at, thought := answerTokenIndex(tc.tokens)
+		if at != tc.at || thought != tc.thought {
+			t.Errorf("answerTokenIndex(%q) = %d, %v; want %d, %v", tc.tokens, at, thought, tc.at, tc.thought)
+		}
+	}
+}
+
+// TestChatOpenAI_ReasoningContentIsAThought: SGLang and vLLM name the trace
+// reasoning_content; an answer that carries one thought, even when the token
+// list has no "</think>" (review M4).
+func TestChatOpenAI_ReasoningContentIsAThought(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"F","reasoning_content":"N fehlt C nichts"},"finish_reason":"stop",
+			"logprobs":{"content":[{"token":"F","logprob":-0.01,"top_logprobs":[{"token":"F","logprob":-0.01}]}]}}],
+			"usage":{"completion_tokens":5,"prompt_tokens":420}}`))
+	}))
+	t.Cleanup(srv.Close)
+	b := backends.Backend{Host: srv.URL, Protocol: backends.ProtocolOpenAI, Model: "m", Trust: backends.TrustFull}
+	resp, err := Chat(context.Background(), b, "sys", "usr", DecideThinkingOptions(64), 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !resp.Thought {
+		t.Fatal("Thought = false for an answer with reasoning_content")
+	}
+}

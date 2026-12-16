@@ -127,6 +127,9 @@ func Validate(c *Config) []Issue {
 	issues = append(issues, validateQueryTranslate(c)...)
 	// V66 (#381): guard.ef_search in [guard.EfSearchMin, guard.EfSearchMax].
 	issues = append(issues, validateGuardEfSearch(c)...)
+	// V75: guard.verdict is off or llm; V76: guard.verdict_batch and
+	// guard.verdict_candidates within their bounds.
+	issues = append(issues, validateGuardVerdict(c)...)
 	// V67 (#483): writes.batch_max_items at most WritesBatchMaxItemsCeiling.
 	issues = append(issues, validateWritesBatchMaxItems(c)...)
 	// V68 (#491): project.sync.max_concurrent clamped below the database pool.
@@ -1627,6 +1630,35 @@ func validateGuardEfSearch(c *Config) []Issue {
 	return []Issue{{Field: "guard.ef_search", Severity: SeverityError,
 		Msg: fmt.Sprintf("guard.ef_search (%d) must be between %d (pgvector's default, the guard's window before the key existed) and %d (pgvector's maximum; a larger value fails every guard batch)",
 			ef, guard.EfSearchMin, guard.EfSearchMax)}}
+}
+
+// validateGuardVerdict is V75 and V76. V75: guard.verdict in the V21 shape
+// (trim + lower in place, an unknown value is fatal — a typo would leave the
+// cosine archiving on while the settings page shows the operator's choice).
+// V76: guard.verdict_batch in [1, guard.VerdictBatchMax] and
+// guard.verdict_candidates in [1, guard.VerdictCandidatesMax] — 0 would make
+// the pass a no-op that still flags every block, and the upper bounds keep one
+// pass inside the cost the settings promise.
+func validateGuardVerdict(c *Config) []Issue {
+	var issues []Issue
+	c.Guard.Verdict = strings.ToLower(strings.TrimSpace(c.Guard.Verdict))
+	switch c.Guard.Verdict {
+	case "", guard.VerdictOff, guard.VerdictLLM:
+	default:
+		issues = append(issues, Issue{Field: "guard.verdict", Severity: SeverityError,
+			Msg: fmt.Sprintf("guard verdict %q must be %q or %q — empty reads as %q",
+				c.Guard.Verdict, guard.VerdictOff, guard.VerdictLLM, guard.VerdictOff)})
+	}
+	// Negative values are V35's (one issue per field); V76 adds 0 and the ceiling.
+	if b := c.Guard.VerdictBatch; b == 0 || b > guard.VerdictBatchMax {
+		issues = append(issues, Issue{Field: "guard.verdict_batch", Severity: SeverityError,
+			Msg: fmt.Sprintf("guard.verdict_batch (%d) must be between 1 and %d", b, guard.VerdictBatchMax)})
+	}
+	if n := c.Guard.VerdictCandidates; n == 0 || n > guard.VerdictCandidatesMax {
+		issues = append(issues, Issue{Field: "guard.verdict_candidates", Severity: SeverityError,
+			Msg: fmt.Sprintf("guard.verdict_candidates (%d) must be between 1 and %d", n, guard.VerdictCandidatesMax)})
+	}
+	return issues
 }
 
 // WritesBatchMaxItemsCeiling is the most items writes.batch_max_items may

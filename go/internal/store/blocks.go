@@ -364,6 +364,10 @@ type GuardStats struct {
 	NearDuplicate   int        `json:"near_duplicate"`
 	Unchecked       int        `json:"unchecked"`
 	ArchivedDups    int        `json:"archived_dups"`
+	// VerdictArchived counts the blocks the guard's LLM verdict archived
+	// (archived_dup with a guard_verdict), the ones guard-list
+	// status=archived_dup lists and keep brings back.
+	VerdictArchived int `json:"verdict_archived"`
 	WriteLogEntries int        `json:"write_log_entries"`
 	LastGuardAt     *time.Time `json:"last_guard_at"`
 }
@@ -3337,8 +3341,15 @@ func GuardList(ctx context.Context, pool *pgxpool.Pool, readScopes []string, cat
 
 // guardListQuery is GuardList's statement and its arguments.
 func guardListQuery(readScopes []string, category, status string, types []string, limit int) (string, []any) {
+	live := "NOT b.is_archived"
+	if status == "archived_dup" {
+		// The blocks the guard's LLM verdict archived, listable so a tenant
+		// can find and take back a wrong one (review M2 of #635); a cosine
+		// archive carries no guard_verdict and stays out, as before.
+		live = "b.is_archived AND b.metadata ? 'guard_verdict'"
+	}
 	whereClauses := []string{
-		"NOT b.is_archived",
+		live,
 		"b.scope = ANY($1::text[])",
 	}
 	args := []any{readScopes}
@@ -3444,6 +3455,11 @@ func GetGuardStats(ctx context.Context, pool *pgxpool.Pool, readScopes []string)
 	if err != nil {
 		return nil, fmt.Errorf("store: guard stats: %w", err)
 	}
+	if err := pool.QueryRow(ctx, `SELECT count(*)::int FROM context_blocks
+		WHERE guard_status = 'archived_dup' AND is_archived AND metadata ? 'guard_verdict' AND scope = ANY($1::text[])`,
+		readScopes).Scan(&gs.VerdictArchived); err != nil {
+		return nil, fmt.Errorf("store: guard stats: verdict archives: %w", err)
+	}
 	return gs, nil
 }
 
@@ -3498,7 +3514,10 @@ func GuardResolve(ctx context.Context, pool *pgxpool.Pool, id, resolution string
 	if resolution == "archive" {
 		found, err = archiveSupersedesSource(ctx, pool, "store: guard resolve", id, writeScopes, query, dest...)
 	} else if err = pool.QueryRow(ctx, query, id, writeScopes).Scan(dest...); errors.Is(err, pgx.ErrNoRows) {
-		found, err = false, nil
+		// Not a live block: 'keep' on a block the guard's LLM verdict
+		// archived brings it back (keepVerdictArchive) — a person's
+		// correction of the verdict, which the verdict never revisits.
+		found, err = keepVerdictArchive(ctx, pool, id, writeScopes, dest...)
 	} else if err != nil {
 		err = fmt.Errorf("store: guard resolve: %w", err)
 	}
@@ -3512,6 +3531,82 @@ func GuardResolve(ctx context.Context, pool *pgxpool.Pool, id, resolution string
 		return nil, updateBlockMissReason(ctx, pool, id, writeScopes)
 	}
 	return b, nil
+}
+
+// ErrGuardKeepTwin: 'keep' would bring back a block the guard's verdict
+// archived, but a live block of the scope now holds its category and title
+// (uq_context_category_title_scope); nothing was changed.
+var ErrGuardKeepTwin = errors.New("store: guard resolve keep: a live block holds the archived block's category and title")
+
+// keepVerdictArchive is 'keep' for a block the guard's LLM verdict archived
+// (guard_status archived_dup with a guard_verdict, guard.ApplyVerdict): the
+// block is live again, active, with the person's trace (guard_resolution keep)
+// that the verdict pass never overrides. Its supersedes links count again, so
+// their targets are reconciled — in the lock order of a declaration: the
+// scope's supersedes lock exclusive first, then the block and its targets in
+// id order, then the statement and the reconcile. A cosine archive (no
+// guard_verdict) is not brought back here: found=false as before.
+func keepVerdictArchive(ctx context.Context, pool *pgxpool.Pool, id string, writeScopes []string, dest ...any) (found bool, err error) {
+	if _, perr := uuid.Parse(id); perr != nil {
+		return false, nil //nolint:nilerr // a malformed id matches no block: not found, as the live path answers it
+	}
+	err = pgxdb.Write(ctx, pool, pgxdb.At("store: guard resolve keep (verdict archive)"), func(tx pgx.Tx) error {
+		var scope string
+		if err := tx.QueryRow(ctx, `SELECT scope FROM context_blocks
+			WHERE id = $1::uuid AND scope = ANY($2::text[]) AND is_archived AND guard_status = 'archived_dup'
+			  AND COALESCE(metadata, '{}'::jsonb) ? 'guard_verdict'`, id, writeScopes).Scan(&scope); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return pgxdb.ErrRollback
+			}
+			return err
+		}
+		if err := LockSupersedesScope(ctx, tx, scope); err != nil {
+			return err
+		}
+		rows, err := tx.Query(ctx, `SELECT target_block_id::text FROM context_dream_links
+			WHERE source_block_id = $1::uuid AND relationship = 'supersedes'`, id)
+		if err != nil {
+			return err
+		}
+		want, err := pgx.CollectRows(rows, pgx.RowTo[string])
+		if err != nil {
+			return err
+		}
+		rows, err = tx.Query(ctx, `SELECT id::text FROM context_blocks WHERE id = ANY($1::uuid[]) AND scope = $2
+			ORDER BY id FOR NO KEY UPDATE`, append([]string{id}, want...), scope)
+		if err != nil {
+			return err
+		}
+		locked, err := pgx.CollectRows(rows, pgx.RowTo[string])
+		if err != nil {
+			return err
+		}
+		targets := slices.DeleteFunc(locked, func(x string) bool { return x == id })
+		err = tx.QueryRow(ctx, `UPDATE context_blocks SET is_archived = false, guard_status = 'active',
+				metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object(
+					'guard_resolved_at', now()::text, 'guard_resolution', 'keep'),
+				updated_at = now()
+			WHERE id = $1::uuid AND scope = $2 AND is_archived AND guard_status = 'archived_dup'
+			RETURNING id, title, category, scope, guard_status, created_at, updated_at`, id, scope).Scan(dest...)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return pgxdb.ErrRollback
+		}
+		if pgxdb.UniqueViolation(err) {
+			return ErrGuardKeepTwin
+		}
+		if err != nil {
+			return err
+		}
+		_, err = ReconcileSupersedesTargets(ctx, tx, targets, "")
+		return err
+	})
+	if errors.Is(err, pgxdb.ErrRollback) {
+		return false, nil
+	}
+	if err != nil && !errors.Is(err, ErrGuardKeepTwin) {
+		err = fmt.Errorf("store: guard resolve keep (verdict archive): %w", err)
+	}
+	return err == nil, err
 }
 
 // guardResolveBatchMax caps one batch call; larger queues page over the cap.
@@ -3777,5 +3872,38 @@ func GuardResolveBatch(ctx context.Context, pool *pgxpool.Pool, ids []string, re
 	}); err != nil {
 		return nil, nil, err
 	}
+	if !archive {
+		resolved, skipped = keepVerdictArchives(ctx, pool, resolved, skipped, writeScopes)
+	}
 	return resolved, skipped, nil
+}
+
+// keepVerdictArchives is the batch's 'keep' for the ids it skipped as
+// already archived: each one the guard's LLM verdict archived is brought back
+// (keepVerdictArchive, one transaction per block — each is independent), so a
+// tenant can take back a whole page of the guard list's archived_dup view at
+// once (review M2 of #635). A live twin keeps the id skipped as
+// "live_twin"; an error keeps it skipped as before, logged.
+func keepVerdictArchives(ctx context.Context, pool *pgxpool.Pool, resolved []Block, skipped []GuardSkip, writeScopes []string) ([]Block, []GuardSkip) {
+	kept := skipped[:0:0]
+	for _, sk := range skipped {
+		if sk.Reason != "already_archived" {
+			kept = append(kept, sk)
+			continue
+		}
+		var b Block
+		found, err := keepVerdictArchive(ctx, pool, sk.ID, writeScopes, &b.ID, &b.Title, &b.Category, &b.Scope, &b.GuardStatus, &b.CreatedAt, &b.UpdatedAt)
+		switch {
+		case errors.Is(err, ErrGuardKeepTwin):
+			kept = append(kept, GuardSkip{ID: sk.ID, Reason: "live_twin"})
+		case err != nil:
+			slog.Warn("store: guard resolve batch: keep of a verdict archive failed", "id", sk.ID, "error", err)
+			kept = append(kept, sk)
+		case found:
+			resolved = append(resolved, b)
+		default:
+			kept = append(kept, sk)
+		}
+	}
+	return resolved, kept
 }

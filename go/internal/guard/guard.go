@@ -58,6 +58,11 @@ type pendingBlock struct {
 	// exact is set by prepareChecks: the block's candidate circle is small
 	// enough to be checked exactly (candidateCircle.exact, issue #381).
 	exact bool
+	// llmVerdict is set by prepareChecks from Search.LLMVerdict: the check
+	// runs with no duplicate threshold (verdictNoArchive), so a match at or
+	// above the review threshold is needs_review and waits for the verdict
+	// pass instead of being archived here.
+	llmVerdict bool
 }
 
 // guardPendingIndexWhere is the part of the guard-batch pending predicate a
@@ -575,6 +580,9 @@ func processBlock(ctx context.Context, tx pgx.Tx, block pendingBlock, set *block
 	}
 
 	dup, review := set.GuardThresholds(block.typeName)
+	if block.llmVerdict {
+		dup = verdictNoArchive
+	}
 	sameScopeOnly := set.GuardSameScopeOnly(block.typeName)
 	mode := set.GuardMode(block.typeName)
 	result, err := checkBlock(ctx, tx, blockID, dup, review, set.GuardCandidateTypes(), sameScopeOnly, block.exact)

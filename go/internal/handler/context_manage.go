@@ -1131,6 +1131,10 @@ func (h *ManageHandler) handleGuardResolve(w http.ResponseWriter, r *http.Reques
 	}
 
 	block, err := store.GuardResolve(ctx, h.pool, req.ID, resolveData.Resolution, writableBlockScopes(ar))
+	if errors.Is(err, store.ErrGuardKeepTwin) {
+		writeJSON(w, http.StatusConflict, map[string]any{"success": false, "error": err.Error()})
+		return
+	}
 	if err != nil {
 		// I7/S3: guard-resolve 'archive' is the second archive verb — a
 		// derivative is not archivable through it either (403, not 500). One

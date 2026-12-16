@@ -83,6 +83,8 @@ var pipelineMarkers = []string{"Pipeline:", "newChainEntry(", "newDreamEntry("}
 // 19 since W02-10: gateway-rerank, the one llmlog row of POST /v1/rerank
 // and POST /v2/rerank (internal/oai/rerank.go, value the llmlog constant).
 //
+// 24 since the guard verdict (2026-12-16): guard-verdict, a package constant
+// in internal/dream (GuardVerdictPipeline), Wrap/Rule in its file.
 // 23 since #575: the recordings view's translation (recording-translate, a
 // package constant in internal/llm, guarded with Wrap/Rule in its file).
 // 22 since W06-13: each of the three gateway routes gained a second site of
@@ -90,7 +92,7 @@ var pipelineMarkers = []string{"Pipeline:", "newChainEntry(", "newDreamEntry("}
 // writes instead of the route's (registerForcedRow at the admission: no
 // body, the meter's estimate in the token columns). Same pipelines, same
 // files, same reason in noPromptGuard: ctx builds no prompt there either.
-const wantPipelineSites = 23
+const wantPipelineSites = 24
 
 // noPromptGuard is the CLOSED list of pipelines whose site carries no guard
 // and needs none. One justification line each; a reason that does not survive
@@ -176,6 +178,9 @@ var constPipelineSites = map[string]constPipelineSite{
 	// #575: the recordings view's translation names its pipeline by its
 	// own constant.
 	"internal/llm:RecordingTranslatePipeline": {"recording-translate", "internal/llm/recording_translate.go"},
+	// The guard verdict names its pipeline (and thinking caller) by its
+	// own constant.
+	"internal/dream:GuardVerdictPipeline": {"guard-verdict", "internal/dream/guard_verdict.go"},
 }
 
 // passthroughPipelineIdents is the counter-list: Pipeline: values that name NO
