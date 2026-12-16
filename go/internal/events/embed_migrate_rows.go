@@ -36,8 +36,11 @@ import (
 // (handler endpointProbes).
 
 // migrationRowMisses is how many cycles a due check may stay unmade (no
-// block to compare on, an embed that fails) before the migration pauses.
-const migrationRowMisses = 5
+// block to compare on, an embed that fails), and rows may wait for
+// to_backend's first vector, before the migration pauses: 20 cycles of
+// embedMigrateInterval are five minutes — longer than a row's cooldowns, short
+// enough that a hold does not go unnoticed.
+const migrationRowMisses = 20
 
 // migrationRowOwnCap bounds the blocks a configuration's record keeps of its
 // own stores while it is not checked.
@@ -214,28 +217,32 @@ func (s *Scheduler) checkMigrationRows(ctx context.Context, router *dream.Router
 }
 
 // rootPresent is the check before anything is stored: rows other than
-// to_backend wait for its first vectors. While some wait and to_backend is
-// none of this instance's rows that supply vectors, the cycles are counted,
-// and after migrationRowMisses the migration pauses with the reason.
+// to_backend wait for its first vectors. While some wait, the cycles without
+// a stored vector are counted, and after migrationRowMisses the migration
+// pauses with the reason — to_backend is none of this instance's rows that
+// supply vectors, or it is one but does not serve (a disable profile, a
+// cooldown, a failing endpoint).
 func (s *Scheduler) rootPresent(rows []backends.Backend) (string, bool) {
 	c := &s.migRows
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	for i := range rows {
-		if rows[i].Name == c.toBackend {
-			c.rootMisses = 0
-			return "", true
-		}
-	}
 	waiting := false
 	for _, r := range c.rows {
 		waiting = waiting || r.wanted
 	}
 	if !waiting {
+		c.rootMisses = 0
 		return "", true
 	}
 	if c.rootMisses++; c.rootMisses < migrationRowMisses {
 		return "", true
+	}
+	for i := range rows {
+		if rows[i].Name == c.toBackend {
+			return fmt.Sprintf("model guard: the first vectors of the migration come from its to_backend %s, which has supplied none for %d cycles while other rows wait "+
+				"(a disable profile, a cooldown or a failing endpoint keeps it out of the chain) — the other rows are checked against what it stored; let it serve, then resume",
+				c.toBackend, c.rootMisses), false
+		}
 	}
 	return fmt.Sprintf("model guard: the first vectors of the migration come from its to_backend %s, which supplies none among this instance's rows "+
 		"(disabled, disarmed or renamed) — the other rows are checked against what it stored; enable or arm it, then resume", c.toBackend), false

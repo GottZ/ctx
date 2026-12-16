@@ -269,6 +269,27 @@ func TestEmbedMigrateRowsAreCheckedAgainstTheStoredVectors(t *testing.T) {
 			t.Errorf("stored = %d, want 0", got)
 		}
 	})
+
+	t.Run("to_backend_that_does_not_serve_pauses_the_wait", func(t *testing.T) {
+		defer resetMigrationFixture(t, pool)
+		migID := seedMigrationRow(t, pool, "running")
+		seedBlocks(2)
+		down := httptest.NewServer(http.NotFoundHandler())
+		down.Close() // connection refused: the chain goes on to the next row
+		b := newSpaceServer(t, 1, 0)
+		s := newSched()
+		r := router(embedNextPoolRow("embed-a", down.URL, 200), embedNextPoolRow("embed-b", b.url, 100))
+		for i := 0; i < migrationRowMisses+1; i++ {
+			cycle(s, r, 2)
+		}
+		st := readMigrationRow(t, pool, migID)
+		if st.Status != "paused" || st.LastErr == nil || !strings.Contains(*st.LastErr, "has supplied none") {
+			t.Fatalf("status = %q, last_error = %v, want paused naming to_backend that does not serve", st.Status, st.LastErr)
+		}
+		if got := countNextEmbedded(t, pool); got != 0 {
+			t.Errorf("stored = %d, want 0", got)
+		}
+	})
 }
 
 // distinctNextVectors counts the different vectors stored in embedding_next.
