@@ -752,6 +752,15 @@ class CtxCheckpointMemoryProvider(CtxMemoryProvider):
         self._last_warning = ""
         # The ctx keys of this profile (``_profile_secrets``), resolved on every connect.
         self._profile_keys: tuple[str, ...] = ()
+        # What Hermes showed of this provider to its agent since ``initialize`` (``_prompt_names_head``):
+        # whether it built the agent's system prompt with the block, and whether its gate for the provider's
+        # tools and block was open (it asked for the tool schemas after ``initialize``). How often it asked
+        # for the block, and how often by the time of the last checkpoint (None: no checkpoint since).
+        self._initialized = False
+        self._prompt_block_asked = False
+        self._gate_seen = False
+        self._block_calls = 0
+        self._block_calls_at_checkpoint: int | None = None
 
     # -- identity ------------------------------------------------------------------
 
@@ -944,6 +953,11 @@ class CtxCheckpointMemoryProvider(CtxMemoryProvider):
         callback = kwargs.get("warning_callback")
         self._warning_callback = callback if callable(callback) else None
         self._last_warning = ""
+        # Hermes builds the agent's tool list right after this (its ``add_provider`` asked for the schemas
+        # before): what it shows of the provider is learnt anew from here on.
+        self._prompt_block_asked = self._gate_seen = False
+        self._block_calls_at_checkpoint = None
+        self._initialized = True
         _warn_if_hygiene_preempts()
         super().initialize(session_id, **kwargs)
         warnings = _st.setting_warnings(
@@ -981,12 +995,16 @@ class CtxCheckpointMemoryProvider(CtxMemoryProvider):
     ) -> str:
         """The engine's checkpoint, plus its outcome in ``ctx_state/`` and, on a failure or a
         compaction without a checkpoint, the reason for the user (Hermes passes only a generic
-        text up)."""
+        text up). The receipt is returned only where the system prompt Hermes builds at this
+        compaction's commit does not name the head the checkpoint wrote (``_prompt_names_head``);
+        otherwise the text is empty, which Hermes counts as a completed checkpoint as well."""
         # The snapshot first, before the grant's config read can wait: the transcript is written through
         # the binding it was handed under. The head this checkpoint records belongs to that snapshot
         # (binding, home, session root) and is the one it wrote, even when the instance is built again
         # before it ends.
         call = self._checkpoint_call()
+        # Whether Hermes asks for the block at this compaction's commit (``on_session_switch``).
+        self._block_calls_at_checkpoint = self._block_calls
         # #299: the operator's grant as it stands now decides the path of this checkpoint's calls;
         # #289: so does Hermes' own reading of it — a refusal held for the checkpoint that got it.
         self._mcp_granted = self._read_mcp_grant()
@@ -1001,7 +1019,68 @@ class CtxCheckpointMemoryProvider(CtxMemoryProvider):
             self._record_outcome(bool(require_checkpoint), exc, call)
             raise
         self._record_outcome(bool(require_checkpoint), call.error, call)
+        shown = self._prompt_names_head(call) if receipt_text else ""
+        if shown:
+            # Any text from this hook makes Hermes discard the summary it prepared in the background
+            # (compression.prepare_ahead) and prepare none for this agent again; the agent's system prompt
+            # names the head after the commit. The facts the text would list are stored in ctx.
+            logger.info(
+                "CTX checkpoint receipt not returned (profile=%s): the system prompt %s names head %s",
+                self._profile,
+                shown,
+                call.receipt.head_id,
+            )
+            return ""
         return receipt_text
+
+    def _prompt_names_head(self, call: Any) -> str:
+        """Where the agent's system prompt names the head ``call`` wrote after this compaction, so that the
+        receipt only repeats it; ``""``: not known to, and the receipt stays. Never raises.
+
+        Hermes shows the block only to an agent whose ``memory`` toolset is on, and asks for the provider's
+        tool schemas after ``initialize`` behind the same gate (``agent/memory_manager_tools.py``; its
+        ``add_provider`` asks once before). At the commit it rebuilds the prompt (Hermes 0.23.1 on) — except
+        in a gateway hygiene or ``/compress`` agent, which keeps the session's stored prompt; the provider
+        cannot tell those apart from an agent that restored the stored prompt and has not asked for the block
+        yet. So:
+
+        - ``"Hermes rebuilds at the commit"``: Hermes built this agent's prompt with the block;
+        - ``"stored with the session"``: the gate is open and the block Hermes built last for this root named
+          this head (``status.prompt_head``), which is what a stored prompt names, kept or rebuilt.
+
+        Either way what ``system_prompt_block`` checks holds too: the binding of the call is current and
+        active, its model can read the chain, and the head recorded for the root and binding is this one."""
+        try:
+            lease, receipt = call.lease, call.receipt
+            if lease is None or receipt is None or not receipt.head_id:
+                return ""
+            if not (lease.active and self._lease_current(lease) and self._chain_readable(lease)):
+                return ""
+            binding = self._pointer_binding(lease)
+            if _st.known_head(lease.home, lease.root, binding=binding) != receipt.head_id:
+                return ""
+            if self._prompt_block_asked:
+                return "Hermes rebuilds at the commit"
+            if self._gate_seen and _st.prompt_head(lease.home, lease.root, binding=binding) == receipt.head_id:
+                return "stored with the session"
+            return ""
+        except Exception:
+            logger.debug("ctx_checkpoint: the pointer of the agent's prompt was not checked", exc_info=True)
+            return ""
+
+    def on_session_switch(
+        self, new_session_id: str, *, parent_session_id: str = "", reset: bool = False, rewound: bool = False, **kwargs
+    ) -> None:
+        """Hermes commits a compaction with this switch, after it rebuilt the agent's prompt. When it did not
+        ask for the block since the checkpoint, its gate closed (or the agent keeps a stored prompt): later
+        checkpoints of this agent keep their receipt until Hermes asks again."""
+        if str(kwargs.get("reason") or "") == "compression" and self._block_calls_at_checkpoint is not None:
+            if self._block_calls == self._block_calls_at_checkpoint:
+                self._prompt_block_asked = self._gate_seen = False
+            self._block_calls_at_checkpoint = None
+        super().on_session_switch(
+            new_session_id, parent_session_id=parent_session_id, reset=reset, rewound=rewound, **kwargs
+        )
 
     def _record_outcome(self, required: bool, error: Exception | None, call: Any = None) -> None:
         """Outcome file + user notice. Never raises: it must not turn a checkpoint into a failure,
@@ -1086,6 +1165,9 @@ class CtxCheckpointMemoryProvider(CtxMemoryProvider):
     # -- memory-feature gates ------------------------------------------------------
 
     def get_tool_schemas(self) -> list[dict[str, Any]]:
+        if self._initialized:
+            # After initialize Hermes asks only where its memory-tool gate is open (``_prompt_names_head``).
+            self._gate_seen = True
         if not self.memory_enabled:
             return []
         return super().get_tool_schemas()
@@ -1095,19 +1177,29 @@ class CtxCheckpointMemoryProvider(CtxMemoryProvider):
         for the session root — in both modes. Without either it is empty, as before 0.9.0. A group
         binding names the pointer only where its read tools read its write scope; a session the
         access decision turned off gets nothing."""
+        # Hermes asks only where it shows the block, and asks again when a compaction commits.
+        self._prompt_block_asked = self._gate_seen = True
+        self._block_calls += 1
         lease = self._lease()
         if lease is None or not lease.active:
+            self._note_prompt_head("")
             return ""
         blocks = []
         if self.memory_enabled:
             block = super().system_prompt_block()
             if block:
                 blocks.append(f"{block}\nSkill: {self.name}:{SKILL_NAME} explains how to use the store well.")
-        pointer = self._checkpoint_pointer() if self._chain_readable(lease) else ""
-        if pointer:
-            blocks.append(pointer)
+        head = self._pointer_head() if self._chain_readable(lease) else ""
+        if head:
+            blocks.append(self._pointer_block(head))
         # Built from one snapshot: a binding replaced or turned off meanwhile shows nothing.
-        return "\n\n".join(blocks) if self._lease_current(lease) else ""
+        current = self._lease_current(lease)
+        self._note_prompt_head(head if current else "")
+        return "\n\n".join(blocks) if current else ""
+
+    def _note_prompt_head(self, head: str) -> None:
+        """Keep which head the block just built for the session root named (``status.prompt_head``)."""
+        _st.record_prompt_head(self._hermes_home, self._checkpoint_root(), head, binding=self._pointer_binding())
 
     # -- checkpoint read path (system prompt block, receipt) -----------------------
 
@@ -1152,16 +1244,19 @@ class CtxCheckpointMemoryProvider(CtxMemoryProvider):
             return ""
         return _cp.read_path(self._read_tools(), head_id=head_id, category=self._category_of(lease))
 
-    def _checkpoint_pointer(self) -> str:
-        """The pointer block for the session root, ``""`` while no head is known. The head comes
-        from the outcome file every checkpoint updates (``memory/status.py``), so every process
-        of the profile names it; no network call."""
-        root = self._checkpoint_root()
-        head = _st.known_head(self._hermes_home, root, binding=self._pointer_binding())
-        if not head:
-            return ""
+    def _pointer_head(self) -> str:
+        """The checkpoint head the pointer block names for the session root, ``""`` while none is
+        known. It comes from the outcome file every checkpoint updates (``memory/status.py``), so
+        every process of the profile names it; no network call."""
+        return _st.known_head(self._hermes_home, self._checkpoint_root(), binding=self._pointer_binding())
+
+    def _pointer_block(self, head: str) -> str:
+        """The pointer block for the session root and ``head``."""
         return _cp.pointer_block(
-            self._read_tools(), head_id=head, root_session_id=root, category=self._checkpoint_category()
+            self._read_tools(),
+            head_id=head,
+            root_session_id=self._checkpoint_root(),
+            category=self._checkpoint_category(),
         )
 
     # -- setup surfaces (Desktop and dashboard memory forms, `hermes memory setup`) ----

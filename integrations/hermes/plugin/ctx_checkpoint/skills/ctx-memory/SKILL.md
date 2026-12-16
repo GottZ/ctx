@@ -1,7 +1,7 @@
 ---
 name: ctx-memory
 description: "Use the ctx knowledge store as long-term memory and evidence layer: query as a question, search to browse, get by id, verify before acting, persist one durable fact per block."
-version: 0.20.1
+version: 0.21.0
 author: ctx (GottZ/ctx)
 license: MPL-2.0
 metadata:
@@ -103,7 +103,7 @@ explicit stores so provenance tags stay consistent (`source:hermes`, `profile:<n
   (head → manifest → parts), so exact wording is recoverable after the lossy summary. Once
   a checkpoint exists, the system prompt names this conversation's head (id and title
   `Compaction checkpoint head <root-token>`) and the read path with the tools of the
-  session; the compaction receipt carries the same line. To read it, `get` the head →
+  session; where the prompt lacks it, the compaction receipt has it. To read it, `get` the head →
   `metadata.latest_manifest_id` → `get` that manifest → `metadata.source_block_ids` are
   the parts (`metadata.parent_manifest_id` leads to the checkpoint before). To find a
   passage, search category `compaction-checkpoints` with its words (`<words>`) and the type

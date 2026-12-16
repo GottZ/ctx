@@ -299,7 +299,12 @@ that names no type, `--all-types` included.
   chain part ends with a read path (`_receipt_read_path`, empty in the bare engine): the
   umbrella names the session's tools there and puts the same text, with the head id
   recorded in `ctx_state/checkpoint-status.state`, into its system prompt block
-  (`checkpoint.read_path()` / `checkpoint.pointer_block()`).
+  (`checkpoint.read_path()` / `checkpoint.pointer_block()`). Since 0.21.0 the umbrella returns
+  the receipt only where the agent's prompt does not name the head after the compaction
+  (`_prompt_names_head`: Hermes built the prompt with the block, or its memory-tool gate is open
+  and the block built last for the root named the head — `status.prompt_head`, kept in the
+  outcome file as `prompt_heads`); otherwise it returns `""`, so Hermes keeps the summary it
+  prepared ahead (`compression.prepare_ahead`).
 
 ### Transcript checkpoint chain
 

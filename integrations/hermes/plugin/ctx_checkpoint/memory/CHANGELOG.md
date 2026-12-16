@@ -6,6 +6,49 @@ from ctx_checkpoint 0.6.0 on the engine is versioned with the plugin (`../VERSIO
 `../plugin.yaml`) and this file records engine-level changes only. Internal phase names
 (P1–P6) refer to the ctx-plugin-v2 work packages.
 
+## [ctx_checkpoint 0.21.0] — 2026-12-16
+
+Hermes' prepared compaction summary (NousResearch/hermes-agent#168687).
+
+- **The receipt only where the agent's system prompt does not name the head** (`../__init__.py`,
+  `on_pre_compress`, `_prompt_names_head`; `status.py`, `prompt_heads`). Since hermes-agent #168687
+  (merged 2026-12-12) Hermes writes the next compaction summary in the background by default
+  (`compression.prepare_ahead`) and splices it when the compaction runs. Any text a provider returns
+  from `on_pre_compress` makes Hermes discard that summary, summarise again while the session waits,
+  and prepare none for the agent again (`stop_for_provider_context`,
+  `agent/context_compressor_window.py`). The plugin returned its receipt from every checkpoint, so an
+  agent with the plugin lost the prepared summary at its first compaction and every one after it. The
+  receipt repeats what the system prompt block has named since 0.9.0. The umbrella now returns `""`
+  where the agent's prompt names the head the checkpoint wrote after the compaction: (a) Hermes built
+  this agent's prompt with the block — it asks only where it shows the block (the agent's `memory`
+  toolset on) and rebuilds the prompt when it commits the compaction (Hermes 0.23.1 on); or (b)
+  Hermes' memory-tool gate is open for the agent — after `initialize` it asks for the provider's tool
+  schemas only behind that gate (its `add_provider` asks once before) — and the block Hermes built
+  last for the session root named this head (kept per root in the outcome file, `prompt_heads`). (b)
+  is what an agent that restored the session's stored prompt (a chat opened again, the gateway's agent
+  for the next message) and a gateway hygiene or `/compress` agent, which keeps the stored prompt,
+  have before their compaction. In both, the binding is current and active, the chain readable and the
+  head recorded for root and binding is this one. When Hermes commits a compaction without asking for
+  the block (its gate closed, or a kept prompt), the agent's later checkpoints return the receipt
+  until Hermes asks again; a gate that closes between two compactions costs the next one its receipt.
+  Hermes counts the empty text as a completed checkpoint (`MemoryManager.on_pre_compress`, 0.23.1 to
+  main), so `compression.checkpoint_required` holds; a failed checkpoint still raises. The facts the
+  text would list are stored either way; without a chain the facts text stays. The log line `CTX
+  checkpoint receipt not returned` names the head and which of (a) and (b) held.
+- **Tests** (`tests/test_prepared_compaction.py`, with Hermes' memory manager, the agent's tool
+  injection, compressor and prepared state, prompt builder and commit rebuild; the summariser stubbed
+  at its model boundary, ctx a fake MCP server that keeps what is stored): the prepared summary is
+  spliced after the required checkpoint was stored in a fresh agent, in an agent that restored the
+  session's stored prompt (two compactions) and in the next agent of a handed-back manager, and Hermes
+  keeps preparing; where the block is withheld, the receipt stays; after a commit without the block
+  the receipt comes back; a gateway hygiene agent keeps the receipt while the stored prompt names no
+  head and returns no text once it does, and its receipt leaves the live agent's preparation on
+  (`hand_over`, Hermes main); a failed required checkpoint stops the compaction; and the checkpoint
+  reads back message by message along the pointer's read path (head → latest manifest → parts, and the
+  parent manifest), with memory features on (`ctx_get`) and off (the MCP server's `get`). The
+  host-path test of `test_checkpoint_pointer.py` builds the prompt before the checkpoint, so it now
+  expects the empty text.
+
 ## [ctx_checkpoint 0.20.1] — 2026-12-10
 
 Hermes 1.0.0 (GottZ/ctx#579).
