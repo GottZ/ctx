@@ -293,14 +293,15 @@ func (v pinView) carrier(model string) (carrier modelalias.Alias, only, vision, 
 }
 
 // roleModels are the models alias a's role is served with on the rows of
-// its lasting reach — ModelFor as sent, a ctx peer's or a provider-picked
-// name included (a model the alias's facts may not describe) —, each once.
+// its lasting reach, each once; a row whose model is no fixed one (a ctx
+// peer's name, an OpenRouter fallback list or auto router) counts as "" —
+// an unknown model the alias's facts may not describe, so never the pin's.
 func (v pinView) roleModels(a *modelalias.Alias) []string {
 	var out []string
 	for i := range v.rows {
 		b := &v.rows[i]
 		if b.HasRole(a.Role) && v.reaches(a, b) {
-			if m := b.ModelFor(a.Role).Model; !slices.Contains(out, m) {
+			if m := b.SentModel(a.Role); !slices.Contains(out, m) {
 				out = append(out, m)
 			}
 		}

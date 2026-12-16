@@ -18,7 +18,6 @@ import (
 	"errors"
 	"io"
 	"log/slog"
-	"maps"
 	"net"
 	"net/http"
 	"slices"
@@ -266,19 +265,12 @@ func capFingerprint(b *Backend) string {
 }
 
 // capModels are the models the chain sends for the row's roles
-// (ModelFor(role), in role order; R1-4), then those of its pin-only entries
-// ("pin/<role>", in key order: a pinned request is sent them) — the models
-// an OpenRouter row's answer is learned for. A row without pin-only entries
-// keeps the list (and the fingerprint) it had.
+// (ModelFor(role), in role order; R1-4) — the models an OpenRouter row's
+// answer is learned for.
 func capModels(b *Backend) []string {
 	out := make([]string, 0, len(b.Roles))
 	for _, r := range b.Roles {
 		out = append(out, b.ModelFor(r).Model)
-	}
-	for _, key := range slices.Sorted(maps.Keys(b.ModelMap)) {
-		if strings.HasPrefix(key, PinKeyPrefix) {
-			out = append(out, b.ModelMap[key].Model)
-		}
 	}
 	return out
 }

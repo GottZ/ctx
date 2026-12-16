@@ -250,30 +250,3 @@ func TestPinSpecRefusesWhereTheProviderPicks(t *testing.T) {
 		t.Error("a provider order (same model, other host) refused")
 	}
 }
-
-// TestCapModelsCountPinOnlyEntries (Copilot on PR #634, finding 1 sweep):
-// the vision probe of an OpenRouter row looks up every model the row sends
-// (capModels); a pin-only entry is one of them, so a row that offers a
-// model only pinned is probed for it instead of reading "no_model" (and the
-// row's capability fingerprint moves when the pinned model does). Red:
-// capModels over the roles alone.
-func TestCapModelsCountPinOnlyEntries(t *testing.T) {
-	b := Backend{ProviderClass: ProviderOpenRouter, Roles: []string{RoleChat}, ModelMap: map[string]ModelSpec{
-		RoleChat: {Model: "text/model"}, PinKeyPrefix + RoleChat: {Model: "vision/model"},
-	}}
-	if got := capModels(&b); !reflect.DeepEqual(got, []string{"text/model", "vision/model"}) {
-		t.Errorf("capModels = %v, want the role's model and the pin-only entry's", got)
-	}
-	only := Backend{ProviderClass: ProviderOpenRouter, ModelMap: map[string]ModelSpec{PinKeyPrefix + RoleChat: {Model: "vision/model"}}}
-	if got := capModels(&only); !reflect.DeepEqual(got, []string{"vision/model"}) {
-		t.Errorf("capModels of a pin-only row = %v, want [vision/model]", got)
-	}
-	moved := only
-	moved.ModelMap = map[string]ModelSpec{PinKeyPrefix + RoleChat: {Model: "other/model"}}
-	if capFingerprint(&only) == capFingerprint(&moved) {
-		t.Error("the fingerprint does not move with the pinned model")
-	}
-	if pinned, _ := only.PinnedRow(RoleChat, "vision/model"); capFingerprint(&pinned) != capFingerprint(&only) {
-		t.Error("the row as the pinned chain sees it has another fingerprint than the probed row")
-	}
-}

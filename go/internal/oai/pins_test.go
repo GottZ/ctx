@@ -720,6 +720,30 @@ func TestPinFactsOnlyForTheCarriersOneModel(t *testing.T) {
 	}
 }
 
+// TestPinFactsNotBesideAProviderPickedRow: a role served by a fixed row of M
+// and by a row whose OpenRouter fallback list may answer with another model
+// has no one model the alias's facts describe. Red: the second row counted as
+// M, and the pin kept the facts.
+func TestPinFactsNotBesideAProviderPickedRow(t *testing.T) {
+	e := newEmbedEngine(t, 16)
+	picked := embedRow(e, "picked", pin8B, 50)
+	picked.ExtraBody = map[string]any{"models": []any{pin8B, "other/model"}}
+	rig := newEmbedRig(t, []backends.Backend{embedRow(e, "fixed", pin8B, 100), picked}, 4, 1)
+	aliases := embedAliases()
+	for i := range aliases {
+		if aliases[i].id == idChatEmbed {
+			aliases[i].policy = `{"embedding.native_dims":16}`
+		}
+	}
+	rig.reg.reload(t, aliases)
+	f := &fakeDeps{ca: urgentApp(), reg: rig.reg.reg}
+	d := f.deps()
+	d.Pool = rig.pool
+	if el := listElements(t, modelsRouter(d))[pin8B]; el == "" || strings.Contains(el, "dimensions") {
+		t.Errorf("list element %s = %s, want it listed without the carrier's dimensions", pin8B, el)
+	}
+}
+
 // TestPinVisionFromThePinsRows (Copilot on PR #634, finding 3): without
 // policy.vision the door decides images for a pin by the rows of the pin —
 // an image-capable model pinned behind a text-only role takes images and is
