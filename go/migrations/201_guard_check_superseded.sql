@@ -36,8 +36,7 @@
 -- whole, not only out of the archive decision: the nearest live candidate
 -- behind it is found and decides (a superseded top-1 that only blocked the
 -- archive would leave a real duplicate behind it unseen, and still flag N
--- for review on its account). The LLM verdict pass treats a superseded block
--- the same way (a shown neighbour, never a candidate).
+-- for review on its account).
 --
 -- The checked block's own predecessor. A block the checked block itself
 -- supersedes (its pointer names the checked block, or the link comes from
@@ -52,8 +51,7 @@
 -- the candidate rows that pass the cheaper predicates, never a join over
 -- every supersedes link of the table. The batch calls the function with
 -- bitmap scans off (guard.guardIndexPlanOn, issue #381), so the probe reads
--- idx_dream_links_target for its row and not, in a BitmapAnd, the whole
--- partial index idx_dream_links_supersedes as well.
+-- idx_dream_links_target for its row.
 --
 -- The HNSW route. The predicate is one more filter of the iterative index
 -- scan (hnsw.iterative_scan = relaxed_order, set by the function since 156):

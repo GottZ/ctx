@@ -25,10 +25,13 @@ package guard_test
 
 import (
 	"context"
+	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/GottZ/ctx/internal/dream"
@@ -102,13 +105,43 @@ func (f *sp201Fixture) untouched(id string) bool {
 	return ok
 }
 
+// sp201HoldBefore is a pgx tracer that holds the first statement matching
+// match before it is sent, with every lock its transaction took so far,
+// until release is closed (reached is closed when it stands).
+type sp201HoldBefore struct {
+	match            func(sql string) bool
+	reached, release chan struct{}
+	once             sync.Once
+}
+
+func (h *sp201HoldBefore) TraceQueryStart(ctx context.Context, _ *pgx.Conn, d pgx.TraceQueryStartData) context.Context {
+	if h.match(d.SQL) {
+		h.once.Do(func() {
+			close(h.reached)
+			<-h.release
+		})
+	}
+	return ctx
+}
+
+func (h *sp201HoldBefore) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
+
+// sp201ReconcileLock is the first statement of store.ReconcileSupersedesTargets:
+// it locks the targets, C among them, FOR NO KEY UPDATE.
+func sp201ReconcileLock(sql string) bool {
+	return strings.Contains(sql, "WHERE id = ANY($1::uuid[])") && strings.Contains(sql, "ORDER BY id") &&
+		strings.Contains(sql, "FOR NO KEY UPDATE")
+}
+
 // TestGuardSupersededBetweenCheckAndClaim: the run stands right after its
 // check has answered N near_duplicate against C, the neighbour still live and
 // unsuperseded in the check's snapshot. Then C becomes superseded — committed
-// before the run goes on, or in flight while it goes on (held at its
-// COMMIT). The run must neither archive N against C nor wait: N stays
-// pending without a verdict, and the next run checks it without C. A guess
-// and its in-flight form put C and its superseder in the other scope of N's
+// before the run goes on, or in flight while it goes on: a declaration and a
+// confirm held at their COMMIT (C's row, the link row locked), a dream guess
+// held after its link insert and before its reconcile locks C, so only the
+// scope's guess lock keeps it out. The run must neither archive N against C
+// nor wait: N stays pending without a verdict, and the next run checks it
+// without C. A guess puts C and its superseder in the other scope of N's
 // tenant: the guess lock the archive takes for N's own scope (issue #284)
 // does not cover C's.
 func TestGuardSupersededBetweenCheckAndClaim(t *testing.T) {
@@ -117,6 +150,7 @@ func TestGuardSupersededBetweenCheckAndClaim(t *testing.T) {
 		other    bool // C and D in the tenant's second scope
 		weak     bool // a weak guess D → C before N's check, confirmed later
 		inFlight func(sql string) bool
+		before   func(sql string) bool // held before this statement instead of at the COMMIT
 		act      func(f *sp201Fixture, pool *pgxpool.Pool, c, d string) error
 	}{
 		{name: "declaration committed", act: func(f *sp201Fixture, p *pgxpool.Pool, c, _ string) error {
@@ -131,7 +165,7 @@ func TestGuardSupersededBetweenCheckAndClaim(t *testing.T) {
 		{name: "guess committed", other: true, act: func(f *sp201Fixture, p *pgxpool.Pool, c, d string) error {
 			return f.guess(p, d, c, 0.9, 0.75)
 		}},
-		{name: "guess in flight", other: true, inFlight: func(sql string) bool { return strings.Contains(sql, "INSERT INTO context_dream_links") },
+		{name: "guess in flight", other: true, before: sp201ReconcileLock,
 			act: func(f *sp201Fixture, p *pgxpool.Pool, c, d string) error { return f.guess(p, d, c, 0.9, 0.75) }},
 		{name: "confirm committed", weak: true, act: func(f *sp201Fixture, p *pgxpool.Pool, c, d string) error {
 			return f.confirm(p, d, c)
@@ -161,15 +195,35 @@ func TestGuardSupersededBetweenCheckAndClaim(t *testing.T) {
 
 			run := f.standAt("ctx_guard_check", n, false, guard.SearchIndexForTest)
 			var hold *testdb.CommitHold
+			var before *sp201HoldBefore
 			actDone := make(chan error, 1)
 			f.in(scope, func() {
 				pool := f.pool
-				if c.inFlight != nil {
+				switch {
+				case c.inFlight != nil:
 					pool, hold = testdb.HoldCommitPool(t, f.dsn, c.inFlight)
+				case c.before != nil:
+					before = &sp201HoldBefore{match: c.before, reached: make(chan struct{}), release: make(chan struct{})}
+					pool = tracedPool(t, f.pool, before)
+					t.Cleanup(func() {
+						select {
+						case <-before.release:
+						default:
+							close(before.release)
+						}
+					})
 				}
 				go func() { actDone <- c.act(f, pool, cid, did) }()
-				if hold != nil {
+				switch {
+				case hold != nil:
 					hold.Wait(t)
+					return
+				case before != nil:
+					select {
+					case <-before.reached:
+					case <-time.After(10 * time.Second):
+						t.Fatal("the supersede of C never reached the statement it is held before")
+					}
 					return
 				}
 				select {
@@ -182,8 +236,12 @@ func TestGuardSupersededBetweenCheckAndClaim(t *testing.T) {
 				}
 			})
 			r := run.finish(t)
-			if hold != nil {
-				hold.Release()
+			if hold != nil || before != nil {
+				if hold != nil {
+					hold.Release()
+				} else {
+					close(before.release)
+				}
 				if err := <-actDone; err != nil {
 					t.Fatalf("supersede of C (in flight): %v", err)
 				}
@@ -285,7 +343,7 @@ func TestGuardSupersededDefinitionMatchesTheQuery(t *testing.T) {
 	ctx := context.Background()
 	type target struct {
 		id, own string // own: a block that supersedes the target, checked as well
-		want  bool     // superseded for an unrelated checked block
+		want    bool   // superseded for an unrelated checked block
 	}
 	var targets []target
 	add := func(name string, want bool, own func(c string) string) {
@@ -310,6 +368,17 @@ func TestGuardSupersededDefinitionMatchesTheQuery(t *testing.T) {
 		f.mustGuess(d, c, 0.5, 1)
 		return d
 	})
+	// The query side's gate at its edge: raw_confidence is REAL, and
+	// "raw_confidence >= 0.7" compares in double precision, where the stored
+	// 0.7 is 0.699999988 — it hides nothing, 0.71 does. Both sides must read
+	// the edge alike, whichever way it falls.
+	for _, raw := range []float64{0.69, 0.7, 0.71} {
+		add(fmt.Sprintf("guess raw %.2f", raw), raw > 0.705, func(c string) string {
+			d := f.write(fmt.Sprintf("D raw %.2f", raw), "knowledge", epVec(f.rng))
+			f.mustGuess(d, c, raw, 0.75)
+			return d
+		})
+	}
 	add("guess raw 0.5 confirmed", true, func(c string) string {
 		d := f.write("D weak confirmed", "knowledge", epVec(f.rng))
 		f.mustGuess(d, c, 0.5, 1)

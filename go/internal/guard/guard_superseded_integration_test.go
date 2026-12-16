@@ -70,7 +70,6 @@ func newSP201Fixture(t *testing.T, scope string, seed int64) *sp201Fixture {
 	return f
 }
 
-
 // sp201Title is the title of the block of a role: one stem for all, so a
 // guess passes dream's title-similarity gate for supersedes (pg_trgm ≥ 0.25).
 func sp201Title(role string) string { return "sp201 note on the service port " + role }
@@ -479,4 +478,3 @@ func TestGuardSupersededCrowd(t *testing.T) {
 		t.Errorf("batch at ef_search %d: %s, want %s", guard.EfSearchMin, got, want)
 	}
 }
-

@@ -195,21 +195,6 @@ const (
 	guardIndexPlanOff = "SET LOCAL enable_seqscan TO DEFAULT; SET LOCAL enable_bitmapscan TO DEFAULT; SET LOCAL enable_sort TO DEFAULT"
 )
 
-// guardExactPlanOn and guardExactPlanOff bracket the exact check (migration
-// 201): no bitmap scan for that one statement, so the link probe of
-// guardNotSupersededSQL reads idx_dream_links_target for its candidate row
-// and nothing else. Left to the planner, it combined that index with
-// idx_dream_links_supersedes (every supersedes link of the table, keyed by
-// source) in a BitmapAnd per candidate row — measured: 1 632 index blocks of
-// a partial index of 5 766 supersedes links for 204 of 392 candidates, a
-// read that grows with the supersedes links of the whole store. The index
-// route runs under guardIndexPlanOn, which has bitmap scans off already. The
-// exact check's own candidate read and its sort keep the planner's choice.
-const (
-	guardExactPlanOn  = "SET LOCAL enable_bitmapscan = off"
-	guardExactPlanOff = "SET LOCAL enable_bitmapscan TO DEFAULT"
-)
-
 // guardCheckSourceIndex is the check through the HNSW index: the function
 // itself, with all five parameters (design/02 §4.7 enumeration rule).
 const guardCheckSourceIndex = `ctx_guard_check($1::uuid, $2::real, $3::real, $4::text[], $5::boolean)`
@@ -234,9 +219,14 @@ const guardCheckSourceIndex = `ctx_guard_check($1::uuid, $2::real, $3::real, $4:
 // then meets the pair, which a pinned link records clean (issue #197,
 // checkBlock), as before migration 201. The link test is a subquery behind
 // OFFSET 0: it stays a per-row probe for the rows that pass the cheaper
-// predicates, never a join over every supersedes link of the table; both
-// routes run with bitmap scans off (guardIndexPlanOn, guardExactPlanOn), so
-// the probe reads idx_dream_links_target for its row and nothing else.
+// predicates, never a join over every supersedes link of the table. Through
+// the index it runs with bitmap scans off (guardIndexPlanOn) and reads
+// idx_dream_links_target; the exact check leaves the planner its choice, as
+// before 201 — turning bitmap scans off there made the generic plan read the
+// candidates by a sequential scan of the whole table (measured: 200 000 rows,
+// 19.6 ms → 64.8 ms per check), which grows with the store, while a bitmap
+// probe that ANDs the partial index of every supersedes link
+// (idx_dream_links_supersedes) is only chosen where that index is small.
 // ctx_guard_check (migration 201) carries
 // the same text with p_block_id for $1; TestGuardSupersededDefinitionMatchesTheQuery
 // and TestGuardExactSourceMatchesFunction hold the two and the query side

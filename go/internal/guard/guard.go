@@ -854,10 +854,9 @@ func rollbackToSavepoint(ctx context.Context, tx pgx.Tx, sp string) {
 // hnsw.iterative_scan='relaxed_order' so the filtered-ANN does not silently
 // miss the same-scope neighbour at 1M+ scale (M074, §4.7 recall gate).
 // exact selects the statement that computes the same check exactly, without
-// the HNSW index, for a block whose candidate circle is small, with bitmap
-// scans off (guardExactPlanOn, migration 201); otherwise the call runs with
-// its plan pinned to the index (guardIndexPlanOn, checkpath.go, issue #381).
-// Both forms take the same five parameters.
+// the HNSW index, for a block whose candidate circle is small; otherwise the
+// call runs with its plan pinned to the index (guardIndexPlanOn, checkpath.go,
+// issue #381). Both forms take the same five parameters.
 func checkBlock(ctx context.Context, tx pgx.Tx, blockID string, thresholdDuplicate, thresholdReview float64, candidateTypes []string, sameScopeOnly, exact bool) (*GuardResult, error) {
 	var (
 		decision      string
@@ -877,18 +876,17 @@ func checkBlock(ctx context.Context, tx pgx.Tx, blockID string, thresholdDuplica
 	// tells it. Both directions, two primary-key probes; a dream guess
 	// (unpinned) changes nothing here. The check stays top-1: the pair is
 	// recorded clean, and a second, unrelated near-duplicate behind the
-	// predecessor is not looked for. Since migration 201 a predecessor that is
-	// a snapshot (superseded_by set: every declaration, and a guess at the
-	// snapshot confidence) is no candidate at all, so the pair is met here
-	// only where the pinned link's target stays live (a guess an operator
-	// confirmed below the snapshot confidence).
+	// predecessor is not looked for. Since migration 201 a block another
+	// block supersedes is no candidate, except for the block that supersedes
+	// it (guardNotSupersededSQL): the checked block still meets its own
+	// predecessor here, and the pair rule still decides it.
 	var supersedesPair bool
-	stmt, planOn, planOff := guardCheckExactSQL, guardExactPlanOn, guardExactPlanOff
+	stmt := guardCheckExactSQL
 	if !exact {
-		stmt, planOn, planOff = guardCheckIndexSQL, guardIndexPlanOn, guardIndexPlanOff
-	}
-	if _, err := tx.Exec(ctx, planOn); err != nil {
-		return nil, fmt.Errorf("guard: check plan: %w", err)
+		stmt = guardCheckIndexSQL
+		if _, err := tx.Exec(ctx, guardIndexPlanOn); err != nil {
+			return nil, fmt.Errorf("guard: index plan: %w", err)
+		}
 	}
 	err := tx.QueryRow(ctx, stmt,
 		blockID, thresholdDuplicate, thresholdReview, candidateTypes, sameScopeOnly,
@@ -896,8 +894,10 @@ func checkBlock(ctx context.Context, tx pgx.Tx, blockID string, thresholdDuplica
 	if err != nil {
 		return nil, fmt.Errorf("guard: ctx_guard_check: %w", err)
 	}
-	if _, err := tx.Exec(ctx, planOff); err != nil {
-		return nil, fmt.Errorf("guard: check plan end: %w", err)
+	if !exact {
+		if _, err := tx.Exec(ctx, guardIndexPlanOff); err != nil {
+			return nil, fmt.Errorf("guard: index plan end: %w", err)
+		}
 	}
 	if supersedesPair {
 		decision = "clean"
