@@ -383,6 +383,16 @@ func WriteLinks(ctx context.Context, pool interface {
 			// under the query-side 0.7 gate. Such a link is left as it is, and
 			// still counts as written: the cycle found it, so the back-off, the
 			// quality update and the replace sweep behave as before.
+			//
+			// One pinned row gives way: the topical link the guard's LLM
+			// verdict writes for an update or a conflict (guard.ApplyVerdict,
+			// metadata.origin guard-verdict) to a supersedes guess of the same
+			// pair. It is pinned so the replace sweep keeps it, not as anyone's
+			// verdict on supersedes; holding it would keep dream from ever
+			// retiring the older block of an update the verdict itself found
+			// (review B7 of #635, round 2). The guess takes the row over as a
+			// dream link like any other — unpinned, its own metadata — and the
+			// reconcile at the end of the transaction decides the target.
 			tag, err := tx.Exec(ctx,
 				`INSERT INTO context_dream_links (source_block_id, target_block_id, relationship, confidence, raw_confidence, dream_version, scope, metadata)
 				VALUES ($1::uuid, $2::uuid, $3, $4, $5, $6, $7, $8::jsonb)
@@ -392,8 +402,10 @@ func WriteLinks(ctx context.Context, pool interface {
 					raw_confidence = EXCLUDED.raw_confidence,
 					dream_version = EXCLUDED.dream_version,
 					metadata = EXCLUDED.metadata,
+					pinned = false,
 					created_at = now()
-				WHERE NOT context_dream_links.pinned`,
+				WHERE NOT context_dream_links.pinned
+				   OR (EXCLUDED.relationship = 'supersedes' AND context_dream_links.metadata->>'origin' = 'guard-verdict')`,
 				sourceID, link.TargetID, link.Relationship, weightedConfidence, link.Confidence, Version, sourceScope,
 				`{}`,
 			)
