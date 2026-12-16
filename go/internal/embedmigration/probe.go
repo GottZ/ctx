@@ -20,8 +20,10 @@ import (
 // vectors as to_model's, and no later stage tells the spaces apart: the
 // model guard and the verify gate compare model strings, dimensions and
 // norms. The probe embeds one fixed text raw — no prefix, the two models'
-// prefixes would separate the vectors by themselves — under the new name on
-// the target and under the old name on the head of the embed chain, and
+// prefixes would separate the vectors by themselves — under the new name and
+// under the old name, both on the target row (the endpoint the arm uses, and
+// the one that serves the row's embed role with the old model; review finding
+// M3: a reference on another endpoint answered for the wrong server), and
 // refuses when both answers are one vector.
 
 // ProbeSameModelCosine is the cosine from which two answers count as one
@@ -77,13 +79,15 @@ type EndpointProbe struct {
 }
 
 // ProbeEndpoint runs the probe: the text under targetModel on target (must
-// answer), under refModel on ref (a refusal with HTTP 404 counts as
-// distinct: the endpoint routes by name and no longer serves the old one),
-// and under a name nobody serves on target (the warning). A refusal of the
-// old name with HTTP 404 or 400 counts as distinct: a model-routing endpoint
-// refuses a name it does not serve (llama.cpp's router mode answers 400, other
-// servers 404). An error means the probe could not be made; callers refuse on
-// it as on a non-distinct answer.
+// answer), under refModel on ref, and under a name nobody serves on target
+// (the warning). The operator surface passes the target row as ref. A
+// refusal of the old name with HTTP 404 or 400 counts as distinct — a
+// model-routing endpoint refuses a name it does not serve (llama.cpp's router
+// mode answers 400, other servers 404) — unless the target answers the name
+// nobody serves: then it does not route by name, and the refusal proved
+// nothing about what it answers under the new one (review finding M3). An
+// error means the probe could not be made; callers refuse on it as on a
+// non-distinct answer.
 func ProbeEndpoint(ctx context.Context, target backends.Backend, targetModel string, ref backends.Backend, refModel string, embed RawEmbedFunc) (*EndpointProbe, error) {
 	p := &EndpointProbe{Target: target.Name, TargetModel: targetModel, Reference: ref.Name, ReferenceModel: refModel}
 	tv, err := embed(ctx, target, targetModel, probeText)
@@ -92,8 +96,10 @@ func ProbeEndpoint(ctx context.Context, target backends.Backend, targetModel str
 	}
 	p.TargetDims = len(tv)
 	rv, err := embed(ctx, ref, refModel, probeText)
+	refRefused := false
 	switch {
 	case err != nil && (statusCode(err) == http.StatusNotFound || statusCode(err) == http.StatusBadRequest):
+		refRefused = true
 		p.Distinct, p.Verdict = true, fmt.Sprintf("%s refuses %q with %d: the endpoint routes by name", ref.Name, refModel, statusCode(err))
 	case err != nil:
 		return nil, fmt.Errorf("embedmigration: endpoint probe: %s does not answer %q: %w", ref.Name, refModel, err)
@@ -116,6 +122,11 @@ func ProbeEndpoint(ctx context.Context, target backends.Backend, targetModel str
 		p.UnknownNameAnswered = true
 		p.Warning = fmt.Sprintf("%s answers the model name %q, which nobody serves: the endpoint does not route by name, so the model field of its answers proves nothing — "+
 			"the length check against the register and this probe are what tell the models apart", target.Name, probeUnknownModel)
+		if refRefused {
+			p.Distinct = false
+			p.Verdict = fmt.Sprintf("%s refuses %q but answers a name nobody serves: the refusal shows no routing, and nothing tells what it answers under %q",
+				ref.Name, refModel, targetModel)
+		}
 	}
 	return p, nil
 }

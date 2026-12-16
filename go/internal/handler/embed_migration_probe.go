@@ -21,11 +21,15 @@ import (
 const endpointProbeTimeout = 60 * time.Second
 
 // endpointProbe runs embedmigration.ProbeEndpoint for a migration to toModel
-// on the _global row toBackend: the new name on that row, the old name on
-// the head of the embed chain. The rows come from this instance's pool
-// snapshot; a target the snapshot does not hold yet (a row written a moment
-// ago, its NOTIFY not seen) reloads the pool once.
-func (h *ManageHandler) endpointProbe(ctx context.Context, toBackend, toModel string) (*embedmigration.EndpointProbe, error) {
+// on the _global row toBackend: the new name and the old name, both on that
+// row — the old name is the model the row resolves for its embed role, the
+// one its endpoint serves for the query path (fromModel when it resolves
+// none). The head of the embed chain may be another endpoint (review finding
+// M3): its refusal of the old name, or another quantization of the old model
+// there, said nothing about the target. The row comes from this instance's
+// pool snapshot; a target the snapshot does not hold yet (a row written a
+// moment ago, its NOTIFY not seen) reloads the pool once.
+func (h *ManageHandler) endpointProbe(ctx context.Context, toBackend, fromModel, toModel string) (*embedmigration.EndpointProbe, error) {
 	if h.backendPool == nil {
 		return nil, errors.New("embed-migration: endpoint probe: no backend pool")
 	}
@@ -38,21 +42,17 @@ func (h *ManageHandler) endpointProbe(ctx context.Context, toBackend, toModel st
 			return nil, fmt.Errorf("embed-migration: endpoint probe: backend %q is not a _global row of the pool", toBackend)
 		}
 	}
-	chain, err := h.backendPool.Chain(backends.RoleEmbed, backends.SensPublic, "")
-	if err != nil {
-		return nil, fmt.Errorf("embed-migration: endpoint probe: no embed chain for the old model: %w", err)
-	}
-	if len(chain) == 0 {
-		return nil, errors.New("embed-migration: endpoint probe: no embed chain for the old model")
-	}
-	ref := chain[0]
 	targetModel := target.ModelFor(embedmigration.ModelMapKeyEmbedNext).Model
 	if targetModel == "" {
 		targetModel = toModel
 	}
+	refModel := target.ModelFor(backends.RoleEmbed).Model
+	if refModel == "" {
+		refModel = fromModel
+	}
 	pctx, cancel := context.WithTimeout(ctx, endpointProbeTimeout)
 	defer cancel()
-	return embedmigration.ProbeEndpoint(pctx, *target, targetModel, ref, ref.ModelFor(backends.RoleEmbed).Model, h.admittedRawEmbed)
+	return embedmigration.ProbeEndpoint(pctx, *target, targetModel, *target, refModel, h.admittedRawEmbed)
 }
 
 // globalRowNamed is the _global (or unscoped) row of the snapshot named name.

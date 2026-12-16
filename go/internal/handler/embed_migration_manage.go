@@ -216,7 +216,7 @@ func (h *ManageHandler) handleEmbedMigrationCreate(w http.ResponseWriter, r *htt
 		// row is written.
 		Probe: func(ctx context.Context) error {
 			var perr error
-			probe, perr = h.endpointProbe(ctx, d.ToBackend, d.ToModel)
+			probe, perr = h.endpointProbe(ctx, d.ToBackend, d.FromModel, d.ToModel)
 			return probeRefusal(probe, perr)
 		},
 	}, embedmigration.StatfsChecker(embedMigrationDiskCheckPath))
@@ -327,7 +327,7 @@ func (h *ManageHandler) loadEmbedMigrationView(ctx context.Context, id string, e
 	v.Pending = arithmeticPending(v.TotalBlocks, v.MigratedCount, v.FailedCount, v.SkippedCount)
 	switch embedmigration.Status(v.Status) {
 	case embedmigration.StatusPending, embedmigration.StatusRunning, embedmigration.StatusPaused, embedmigration.StatusVerifying:
-		if p, perr := h.endpointProbe(ctx, v.ToBackend, v.ToModel); perr != nil {
+		if p, perr := h.endpointProbe(ctx, v.ToBackend, v.FromModel, v.ToModel); perr != nil {
 			msg := perr.Error()
 			v.EndpointProbeError = &msg
 		} else {
@@ -475,13 +475,13 @@ func (h *ManageHandler) handleEmbedMigrationConfirm(w http.ResponseWriter, r *ht
 	// The endpoint probe again, right before the swap (H1b): the target and
 	// model of the migration row, read when the confirm's preflight passed.
 	probe := events.WithEndpointProbe(func(ctx context.Context) (*embedmigration.EndpointProbe, error) {
-		var toBackend, toModel string
+		var toBackend, fromModel, toModel string
 		if err := h.pool.QueryRow(ctx,
-			`SELECT to_backend, to_model FROM context_embed_migrations WHERE id = $1::uuid`, id,
-		).Scan(&toBackend, &toModel); err != nil {
+			`SELECT to_backend, from_model, to_model FROM context_embed_migrations WHERE id = $1::uuid`, id,
+		).Scan(&toBackend, &fromModel, &toModel); err != nil {
 			return nil, err
 		}
-		return h.endpointProbe(ctx, toBackend, toModel)
+		return h.endpointProbe(ctx, toBackend, fromModel, toModel)
 	})
 	res, err := events.ConfirmEmbedMigration(ctx, h.pool, h.backendPool, id, probe)
 	if err != nil {

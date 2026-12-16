@@ -73,6 +73,16 @@ func TestProbeEndpointTellsOneModelFromTwo(t *testing.T) {
 			}
 			return nil, &httpx.StatusError{Code: http.StatusBadRequest}
 		}, true, false, false},
+		// Review finding M3 (round 3): a refusal of the old name says the
+		// endpoint routes by name only when it refuses a name nobody serves
+		// as well; one that answers that name serves whatever is loaded, and
+		// the refusal proved nothing about what it answers under the new one.
+		{"the old name refused while a name nobody serves is answered", func(_ context.Context, _ backends.Backend, model, _ string) ([]float32, error) {
+			if model == "old" {
+				return nil, &httpx.StatusError{Code: http.StatusBadRequest}
+			}
+			return probeVec(1, 1024), nil
+		}, false, true, false},
 		{"the target does not answer", func(_ context.Context, _ backends.Backend, _, _ string) ([]float32, error) {
 			return nil, errors.New("connection refused")
 		}, false, false, true},
