@@ -166,6 +166,8 @@ func embedMigrationMechErr(w http.ResponseWriter, r *http.Request, action string
 		errors.Is(err, events.ErrConfirmTargetsChanged),
 		errors.Is(err, events.ErrConfirmEndpointProbe),
 		errors.Is(err, events.ErrRollbackUnflipRowCountMismatch),
+		errors.Is(err, events.ErrRollbackEmbedRowOffModel),
+		errors.Is(err, events.ErrRollbackTargetsChanged),
 		errors.Is(err, embedmigration.ErrEndpointServesOneModel),
 		errors.Is(err, embedmigration.ErrEndpointProbeFailed),
 		errors.Is(err, events.ErrConfirmNextIndexNotReady),
