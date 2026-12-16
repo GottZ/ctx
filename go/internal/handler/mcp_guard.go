@@ -17,7 +17,7 @@ import (
 // (every id accounted for: resolved XOR skipped+reason).
 
 type guardListInput struct {
-	Status   string   `json:"status,omitempty" jsonschema:"filter by guard status (needs_review, near_duplicate, possible_duplicate; archived_verdict lists the blocks the guard's LLM verdict archived); empty = all flagged"`
+	Status   string   `json:"status,omitempty" jsonschema:"filter by guard status (needs_review, near_duplicate, possible_duplicate; archived_verdict lists the blocks the guard's LLM verdict archived, verdict_exhausted the waiting ones whose attempts are used up); empty = all flagged"`
 	Category string   `json:"category,omitempty" jsonschema:"filter by category"`
 	Types    []string `json:"types,omitempty" jsonschema:"only these block types (e.g. knowledge, checkpoint)"`
 	Limit    int      `json:"limit,omitempty" jsonschema:"max results (default 50, server cap 200)"`
@@ -25,7 +25,7 @@ type guardListInput struct {
 
 type guardResolveInput struct {
 	IDs        []string `json:"ids" jsonschema:"block ids to resolve (1..500)"`
-	Resolution string   `json:"resolution" jsonschema:"'keep' (clear the flag) or 'archive' (archive as duplicate)"`
+	Resolution string   `json:"resolution" jsonschema:"'keep' (clear the flag), 'archive' (archive as duplicate) or 'retry' (hand a block that waits for the LLM verdict back to it with a fresh count)"`
 }
 
 const guardListDesc = "List blocks the write guard flagged for duplicate review. " +
@@ -86,8 +86,8 @@ func mcpGuardResolveHandler(cfg MCPConfig) mcp.ToolHandlerFor[guardResolveInput,
 		if ar == nil { // T07/L7 fail-closed: never fall back to the default tenant
 			return errResult("unauthorized: no resolved tenant identity"), nil, nil
 		}
-		if input.Resolution != "archive" && input.Resolution != "keep" {
-			return errResult("resolution must be 'archive' or 'keep'"), nil, nil
+		if input.Resolution != "archive" && input.Resolution != "keep" && input.Resolution != store.GuardResolutionRetry {
+			return errResult("resolution must be 'archive', 'keep' or 'retry'"), nil, nil
 		}
 		if len(input.IDs) == 0 {
 			return errResult("ids is required (1..500 block ids)"), nil, nil

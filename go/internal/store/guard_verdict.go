@@ -5,6 +5,10 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strconv"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/GottZ/ctx/internal/pgxdb"
 )
@@ -59,10 +63,36 @@ var guardVerdictTextKeys = []string{"guard_verdict", "guard_verdict_attempts", "
 // LLM verdict — never a text of the backend's, whose error answer can quote
 // the prompt (a 400 that echoes the input) or name an internal address
 // (review B2 of #635, round 2).
-var GuardVerdictDeferCodes = []string{"backend", "cut", "no_letter", "stale", "store"}
+var GuardVerdictDeferCodes = []string{"backend", "cut", "no_backend", "no_letter", "stale", "store"}
 
 // guardVerdictDeferCodesSQL is GuardVerdictDeferCodes as a text[] literal.
-const guardVerdictDeferCodesSQL = `'{backend,cut,no_letter,stale,store}'::text[]`
+const guardVerdictDeferCodesSQL = `'{backend,cut,no_backend,no_letter,stale,store}'::text[]`
+
+// GuardVerdictAttemptsMax is how many counted attempts a block waiting for
+// the guard's LLM verdict gets — an attempt counts only when a model was
+// asked (review C3 of #635, round 3). The verdict pass leaves a block with
+// this many alone: it is exhausted (GuardVerdictExhaustedSQL), stays flagged
+// and visible, is counted in guard-stats (verdict_exhausted), listed by
+// guard-list status=verdict_exhausted, and guard-resolve retry puts it back.
+const GuardVerdictAttemptsMax = 16
+
+// GuardListVerdictExhausted is the guard-list status filter for the blocks
+// that wait for the verdict with their attempts used up. It names no
+// guard_status of its own: such a block is needs_review.
+const GuardListVerdictExhausted = "verdict_exhausted"
+
+// GuardVerdictAttemptsSQL is the counted attempts of the metadata expression
+// m (0 for a missing or unreadable value).
+func GuardVerdictAttemptsSQL(m string) string {
+	return `(CASE WHEN pg_input_is_valid(` + m + `->>'guard_verdict_attempts', 'integer')
+	              THEN (` + m + `->>'guard_verdict_attempts')::int ELSE 0 END)`
+}
+
+// GuardVerdictExhaustedSQL is true when the metadata expression m has used
+// up its attempts (GuardVerdictAttemptsMax).
+func GuardVerdictExhaustedSQL(m string) string {
+	return GuardVerdictAttemptsSQL(m) + ` >= ` + strconv.Itoa(GuardVerdictAttemptsMax)
+}
 
 // guardDeferLegacySQL is true when the metadata expression m carries a
 // guard_verdict_deferred that is none of the codes: a value the first form of
@@ -177,4 +207,100 @@ func RedactGuardVerdicts(ctx context.Context, q pgxdb.Querier, readScopes []stri
 		return fmt.Errorf("store: redact guard verdicts: %w", err)
 	}
 	return nil
+}
+
+// GuardResolutionRetry is the guard-resolve resolution that hands blocks
+// back to the LLM verdict (review C3 of #635, round 3): a block that waits
+// for its verdict loses the count, pause and reason of its attempts
+// (guard_verdict_attempts, guard_verdict_retry_at, guard_verdict_deferred),
+// so the next pass takes it — for one the pass left alone after
+// GuardVerdictAttemptsMax attempts (verdict_exhausted), or after a long
+// outage. It is no person's verdict on the block: no guard_resolution is
+// written, the block stays needs_review, and updated_at does not move.
+const GuardResolutionRetry = "retry"
+
+// guardRetryVerdicts is guard-resolve retry for ids (single id and batch):
+// every id is accounted for, as in GuardResolveBatch — resolved, or skipped
+// as invalid_id, not_found (absent or outside writeScopes, no existence
+// oracle), already_archived, or not_flagged (not waiting for the verdict: a
+// state other than needs_review, or a person's guard_resolution).
+func guardRetryVerdicts(ctx context.Context, pool *pgxpool.Pool, ids, writeScopes []string) ([]Block, []GuardSkip, error) {
+	if err := RequireScopes(writeScopes); err != nil { // T07 fail-closed
+		return nil, nil, err
+	}
+	if len(ids) == 0 {
+		return nil, nil, fmt.Errorf("store: guard resolve retry: empty id list")
+	}
+	if len(ids) > guardResolveBatchMax {
+		return nil, nil, fmt.Errorf("store: guard resolve retry: %d ids exceed the cap of %d", len(ids), guardResolveBatchMax)
+	}
+	valid, invalid := dedupeGuardBatchIDs(ids)
+	resolved := make([]Block, 0, len(valid))
+	if len(valid) == 0 {
+		return resolved, invalid, nil
+	}
+	var skipped []GuardSkip
+	err := pgxdb.Write(ctx, pool, pgxdb.At("store: guard resolve retry"), func(tx pgx.Tx) error {
+		skipped = slices.Clone(invalid)
+		resolved = resolved[:0]
+		rows, err := tx.Query(ctx, `SELECT id::text, is_archived,
+				guard_status IS NOT DISTINCT FROM 'needs_review' AND NOT (COALESCE(metadata, '{}'::jsonb) ? 'guard_resolution')
+			  FROM context_blocks WHERE id = ANY($1::uuid[]) AND scope = ANY($2::text[])
+			 ORDER BY id FOR NO KEY UPDATE`, valid, writeScopes)
+		if err != nil {
+			return err
+		}
+		type state struct{ archived, waiting bool }
+		states := make(map[string]state, len(valid))
+		for rows.Next() {
+			var id string
+			var st state
+			if err := rows.Scan(&id, &st.archived, &st.waiting); err != nil {
+				rows.Close()
+				return err
+			}
+			states[id] = st
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		var waiting []string
+		for _, id := range valid {
+			st, ok := states[id]
+			switch {
+			case !ok:
+				skipped = append(skipped, GuardSkip{ID: id, Reason: "not_found"})
+			case st.archived:
+				skipped = append(skipped, GuardSkip{ID: id, Reason: "already_archived"})
+			case !st.waiting:
+				skipped = append(skipped, GuardSkip{ID: id, Reason: "not_flagged"})
+			default:
+				waiting = append(waiting, id)
+			}
+		}
+		if len(waiting) == 0 {
+			return nil
+		}
+		updated, err := tx.Query(ctx, `UPDATE context_blocks
+			SET metadata = metadata - '{guard_verdict_attempts,guard_verdict_retry_at,guard_verdict_deferred}'::text[]
+			WHERE id = ANY($1::uuid[])
+			RETURNING id, title, category, scope, guard_status, created_at, updated_at`, waiting)
+		if err != nil {
+			return err
+		}
+		defer updated.Close()
+		for updated.Next() {
+			var b Block
+			if err := updated.Scan(&b.ID, &b.Title, &b.Category, &b.Scope, &b.GuardStatus, &b.CreatedAt, &b.UpdatedAt); err != nil {
+				return err
+			}
+			resolved = append(resolved, b)
+		}
+		return updated.Err()
+	})
+	if err != nil {
+		return nil, nil, fmt.Errorf("store: guard resolve retry: %w", err)
+	}
+	return resolved, skipped, nil
 }

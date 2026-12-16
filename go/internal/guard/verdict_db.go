@@ -125,8 +125,7 @@ var verdictPendingSQL = `SELECT id::text FROM context_blocks
 	  AND NOT (COALESCE(metadata, '{}'::jsonb) ? 'guard_resolution')
 	  AND (CASE WHEN pg_input_is_valid(metadata->>'guard_verdict_retry_at', 'timestamptz')
 	            THEN (metadata->>'guard_verdict_retry_at')::timestamptz <= now() ELSE true END)
-	  AND (CASE WHEN pg_input_is_valid(metadata->>'guard_verdict_attempts', 'integer')
-	            THEN (metadata->>'guard_verdict_attempts')::int ELSE 0 END) < ` + strconv.Itoa(VerdictAttemptsMax) + `
+	  AND NOT (` + store.GuardVerdictExhaustedSQL("metadata") + `)
 	ORDER BY CASE WHEN pg_input_is_valid(metadata->>'guard_verdict_attempts', 'integer')
 	              THEN (metadata->>'guard_verdict_attempts')::int ELSE 0 END,
 	         CASE WHEN pg_input_is_valid(metadata->>'guard_checked_at', 'timestamptz')
@@ -727,22 +726,30 @@ const (
 	// VerdictDeferStore: reading the pair or writing the verdict failed in
 	// the database.
 	VerdictDeferStore VerdictDeferReason = "store"
+	// VerdictDeferNoBackend: no model was asked — the dream chain has no
+	// backend the pair's sensitivity admits, or admission refused the call.
+	// Never counted (review C3 of #635, round 3).
+	VerdictDeferNoBackend VerdictDeferReason = "no_backend"
 )
 
 // DeferVerdict leaves a block waiting and pauses it (review M5): the model
 // gave no readable verdict (no chain, a wire error, an answer without a
 // letter, an answer cut at the cap), the verdict could not be read or written
-// in the database, or the pair changed while it was judged (stale). Every
-// such attempt is counted (review B5/B6 of #635, round 2: an uncounted stale
-// pair cost a full call every two minutes for good), and the pause doubles
-// from base with every attempt up to verdictPauseMax — the caller picks the
-// base by reason, short for stale. After VerdictAttemptsMax attempts the pick
-// leaves the block alone (verdictPendingSQL). Nothing else about the block
-// changes; it stays visible and flagged, and the pick takes blocks with fewer
-// attempts first, so a pair that keeps failing never holds the new ones back.
-// A block no longer waiting is left alone. reason is stored as it is: one of
-// the VerdictDeferReason codes, anything else is refused.
-func DeferVerdict(ctx context.Context, q pgxdb.Execer, blockID string, base time.Duration, reason VerdictDeferReason) error {
+// in the database, or the pair changed while it was judged (stale). An
+// attempt that asked a model is counted (counted; review B5/B6 of #635,
+// round 2: an uncounted stale pair cost a full call every two minutes for
+// good); one that asked none — no eligible backend, a refused admission, a
+// database error before the call — is not (review C3, round 3: sixteen
+// passes without a backend used up a block that no model ever saw). The
+// pause doubles from base with every counted attempt up to verdictPauseMax —
+// the caller picks the base by reason, short for stale. After
+// VerdictAttemptsMax counted attempts the pick leaves the block alone
+// (verdictPendingSQL). Nothing else about the block changes; it stays
+// visible and flagged, and the pick takes blocks with fewer attempts first,
+// so a pair that keeps failing never holds the new ones back. A block no
+// longer waiting is left alone. reason is stored as it is: one of the
+// VerdictDeferReason codes, anything else is refused.
+func DeferVerdict(ctx context.Context, q pgxdb.Execer, blockID string, base time.Duration, reason VerdictDeferReason, counted bool) error {
 	if !slices.Contains(store.GuardVerdictDeferCodes, string(reason)) {
 		return fmt.Errorf("guard: defer verdict: %q is no reason code", reason)
 	}
@@ -757,10 +764,11 @@ func DeferVerdict(ctx context.Context, q pgxdb.Execer, blockID string, base time
 				'YYYY-MM-DD"T"HH24:MI:SS"Z"'),
 			'guard_verdict_deferred', $4::text)
 		FROM (SELECT least(CASE WHEN pg_input_is_valid(metadata->>'guard_verdict_attempts', 'integer')
-		                        THEN greatest((metadata->>'guard_verdict_attempts')::int, 0) ELSE 0 END, $6::int) + 1 AS n
+		                        THEN greatest((metadata->>'guard_verdict_attempts')::int, 0) ELSE 0 END, $6::int)
+		             + CASE WHEN $7::boolean THEN 1 ELSE 0 END AS n
 		        FROM context_blocks WHERE id = $1::uuid) a
 		WHERE id = $1::uuid AND guard_status = 'needs_review' AND NOT is_archived`,
-		blockID, base.String(), verdictPauseMax.String(), string(reason), verdictPauseDoublings, VerdictAttemptsMax); err != nil {
+		blockID, base.String(), verdictPauseMax.String(), string(reason), verdictPauseDoublings, VerdictAttemptsMax, counted); err != nil {
 		return fmt.Errorf("guard: defer verdict: %w", err)
 	}
 	return nil
@@ -773,14 +781,17 @@ const verdictPauseMax = 24 * time.Hour
 // the pass uses (2 or 15 minutes) is past verdictPauseMax already.
 const verdictPauseDoublings = 10
 
-// VerdictAttemptsMax is how many counted attempts a waiting block gets: the
-// pick leaves a block with this many alone (review B6 of #635, round 2: a
-// pair that never yields a verdict must not cost calls for good). With the
-// doubling pause that is about nine days of retries after a 15-minute base,
-// about a week after the 2-minute stale base; such a block stays flagged and
-// visible, and a new text (InvalidateEmbeddingTx) or the next check of the
-// guard batch starts the count afresh.
-const VerdictAttemptsMax = 16
+// VerdictAttemptsMax is how many counted attempts — each with a model
+// asked — a waiting block gets: the pick leaves a block with this many alone
+// (review B6 of #635, round 2: a pair that never yields a verdict must not
+// cost calls for good). With the doubling pause that is about nine days of
+// retries after a 15-minute base, about a week after the 2-minute stale
+// base. Such a block is exhausted: it stays flagged and visible, guard-stats
+// counts it (verdict_exhausted), guard-list status=verdict_exhausted lists it,
+// and guard-resolve retry — like a new text (InvalidateEmbeddingTx) or the
+// next check of the guard batch — starts the count afresh (review C3, round
+// 3; store.GuardVerdictAttemptsMax is the same number for the readers).
+const VerdictAttemptsMax = store.GuardVerdictAttemptsMax
 
 // verdictSupersedesFamilySQL is every block joined to $1 by a chain of
 // supersedes links, in either direction, transitively (depth bounded by

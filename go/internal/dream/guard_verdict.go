@@ -140,7 +140,9 @@ func RunGuardVerdicts(ctx context.Context, pool *pgxpool.Pool, r *Router, set *b
 			return st, err
 		}
 		st.Picked++
-		err := judgeWaitingBlock(ctx, pool, r, set, id, opts)
+		var asked verdictAsked
+		err := judgeWaitingBlock(ctx, pool, r, set, id, opts, &asked)
+		counted := bool(asked) // only an attempt that asked a model counts (review C3, round 3)
 		switch {
 		case err == nil:
 			st.Kept++
@@ -150,16 +152,20 @@ func RunGuardVerdicts(ctx context.Context, pool *pgxpool.Pool, r *Router, set *b
 			return st, ctx.Err() // shutdown: no attempt is counted against the block
 		case errors.Is(err, guard.ErrVerdictStale):
 			st.Stale++
-			deferVerdict(ctx, pool, id, guardVerdictStalePause, guard.VerdictDeferStale, err)
+			deferVerdict(ctx, pool, id, guardVerdictStalePause, guard.VerdictDeferStale, counted, err)
 		case errors.Is(err, errVerdictDeferred):
 			st.Deferred++
-			deferVerdict(ctx, pool, id, guardVerdictRetryPause, verdictDeferReason(err), err)
+			reason := verdictDeferReason(err)
+			if !counted {
+				reason = guard.VerdictDeferNoBackend // no model was asked: no eligible backend, or admission refused
+			}
+			deferVerdict(ctx, pool, id, guardVerdictRetryPause, reason, counted, err)
 		default:
 			// Reading the pair or writing the verdict failed in the database
 			// (review B5 of #635, round 2: such a block was asked again on
 			// every pass, uncounted).
 			st.Deferred++
-			deferVerdict(ctx, pool, id, guardVerdictRetryPause, guard.VerdictDeferStore, err)
+			deferVerdict(ctx, pool, id, guardVerdictRetryPause, guard.VerdictDeferStore, counted, err)
 		}
 	}
 	return st, nil
@@ -168,9 +174,9 @@ func RunGuardVerdicts(ctx context.Context, pool *pgxpool.Pool, r *Router, set *b
 // deferVerdict pauses a block without a verdict (guard.DeferVerdict) and logs
 // why; a pause that could not be written is logged as an error. The error
 // carries no backend text: the walk's errors are sealed (chatSealed).
-func deferVerdict(ctx context.Context, pool *pgxpool.Pool, id string, base time.Duration, reason guard.VerdictDeferReason, cause error) {
+func deferVerdict(ctx context.Context, pool *pgxpool.Pool, id string, base time.Duration, reason guard.VerdictDeferReason, counted bool, cause error) {
 	slog.Warn("dream: guard verdict deferred", "block_id", id, "reason", string(reason), "error", cause)
-	if err := guard.DeferVerdict(ctx, pool, id, base, reason); err != nil {
+	if err := guard.DeferVerdict(ctx, pool, id, base, reason, counted); err != nil {
 		slog.Error("dream: guard verdict: pause not written", "block_id", id, "reason", string(reason), "error", err)
 	}
 }
@@ -181,7 +187,7 @@ var (
 )
 
 // judgeWaitingBlock judges one block and writes the verdict.
-func judgeWaitingBlock(ctx context.Context, pool *pgxpool.Pool, r *Router, set *blocktype.Set, id string, opts GuardVerdictOptions) error {
+func judgeWaitingBlock(ctx context.Context, pool *pgxpool.Pool, r *Router, set *blocktype.Set, id string, opts GuardVerdictOptions, asked *verdictAsked) error {
 	blocks, err := guard.LoadVerdictBlocks(ctx, pool, []string{id})
 	if err != nil {
 		return err
@@ -238,7 +244,7 @@ func judgeWaitingBlock(ctx context.Context, pool *pgxpool.Pool, r *Router, set *
 			if err != nil {
 				return err
 			}
-			p, err := judgePair(ctx, pool, r, n, cb, linked)
+			p, err := judgePair(ctx, pool, r, n, cb, linked, asked)
 			if err != nil {
 				// The caller pauses the block with the reason
 				// (verdictDeferReason reads it through the wrap).
@@ -273,6 +279,25 @@ func without(list []guard.VerdictNeighbour, id string) []guard.VerdictNeighbour 
 	return out
 }
 
+// verdictAsked records whether a block's attempt asked a model: only such
+// an attempt counts against guard.VerdictAttemptsMax (review C3 of #635,
+// round 3).
+type verdictAsked bool
+
+// modelAsked reports whether a chain walk sent the call to a backend: an
+// attempt other than a row skipped for want of a model ("no_model", which
+// llm.ChatChainVia records without a wire call). A chain that came up empty
+// (no backend the sensitivity admits) or an admission that refused the first
+// attempt records none.
+func modelAsked(attempts []llm.ChainAttempt) bool {
+	for _, a := range attempts {
+		if a.Class != "no_model" {
+			return true
+		}
+	}
+	return false
+}
+
 // verdictDeferReason is the code a failed pair leaves on the block
 // (guard.VerdictDeferReason): never the error's text.
 func verdictDeferReason(err error) guard.VerdictDeferReason {
@@ -295,7 +320,7 @@ var errVerdictNoAnswer = errors.New("dream: guard verdict: no readable letter")
 // judgePair judges one pair: the shortcut (never for a linked pair), else the
 // model in the order N, C — and, when that answer would archive, again in the
 // order C, N.
-func judgePair(ctx context.Context, pool *pgxpool.Pool, r *Router, n, c *guard.VerdictBlock, linked bool) (guard.PairVerdict, error) {
+func judgePair(ctx context.Context, pool *pgxpool.Pool, r *Router, n, c *guard.VerdictBlock, linked bool, asked *verdictAsked) (guard.PairVerdict, error) {
 	p := guard.PairVerdict{CandidateID: c.ID, Candidate: c.State(), Similarity: c.Similarity, Detail: map[string]any{}}
 	if kind := guard.VerdictShortcut(n, c); kind != "" && !linked {
 		p.Verdict, p.Action, p.Source = kind, guard.VerdictActionArchive, guard.VerdictSourceShortcut
@@ -303,7 +328,7 @@ func judgePair(ctx context.Context, pool *pgxpool.Pool, r *Router, n, c *guard.V
 		return p, nil
 	}
 	p.Source = guard.VerdictSourceLLM
-	first, err := askVerdict(ctx, pool, r, n, c, true)
+	first, err := askVerdict(ctx, pool, r, n, c, true, asked)
 	if err != nil {
 		return p, err
 	}
@@ -320,7 +345,7 @@ func judgePair(ctx context.Context, pool *pgxpool.Pool, r *Router, n, c *guard.V
 			p.Detail["not_archived"] = "answer not in the measured form"
 			return p, nil
 		}
-		second, err := askVerdict(ctx, pool, r, n, c, false)
+		second, err := askVerdict(ctx, pool, r, n, c, false, asked)
 		if err != nil {
 			return p, err
 		}
@@ -398,7 +423,7 @@ func keepLetter(d llm.Decision) string {
 
 // askVerdict is one wire call with its own llmlog row and a nonce of its own
 // (promptguard.NewNonce: fresh per prompt build).
-func askVerdict(ctx context.Context, pool *pgxpool.Pool, r *Router, n, c *guard.VerdictBlock, nFirst bool) (verdictAnswer, error) {
+func askVerdict(ctx context.Context, pool *pgxpool.Pool, r *Router, n, c *guard.VerdictBlock, nFirst bool, asked *verdictAsked) (verdictAnswer, error) {
 	nonce := promptguard.NewNonce()
 	system := guardVerdictSystemPrompt + "\n\n" + promptguard.Rule(nonce)
 	user := buildGuardVerdictUser(n, c, nFirst, nonce)
@@ -416,6 +441,9 @@ func askVerdict(ctx context.Context, pool *pgxpool.Pool, r *Router, n, c *guard.
 	opts.Caller = GuardVerdictPipeline
 	start := time.Now()
 	resp, served, attempts, err := r.chatSealed(ctx, backends.RoleDream, required, system, user, opts, guardVerdictTimeout)
+	if err == nil || modelAsked(attempts) {
+		*asked = true
+	}
 	entry.Duration = time.Since(start)
 	entry.Err = err
 	r.applyChainTelemetry(entry, backends.RoleDream, required, served, resp, attempts, err)

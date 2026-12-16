@@ -1053,6 +1053,7 @@ func (h *ManageHandler) handleGuardStats(w http.ResponseWriter, r *http.Request,
 		"unchecked":         stats.Unchecked,
 		"archived_dups":     stats.ArchivedDups,
 		"verdict_archived":  stats.VerdictArchived,
+		"verdict_exhausted": stats.VerdictExhausted,
 		"write_log_entries": stats.WriteLogEntries,
 		"dirty_since":       dirtySince,
 		"last_guard_at":     stats.LastGuardAt,
@@ -1097,9 +1098,9 @@ func (h *ManageHandler) handleGuardResolve(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	if resolveData.Resolution != "archive" && resolveData.Resolution != "keep" {
+	if resolveData.Resolution != "archive" && resolveData.Resolution != "keep" && resolveData.Resolution != store.GuardResolutionRetry {
 		writeJSON(w, http.StatusBadRequest, map[string]any{
-			"success": false, "error": "Resolution must be 'archive' or 'keep'",
+			"success": false, "error": "Resolution must be 'archive', 'keep' or 'retry'",
 		})
 		return
 	}
@@ -1152,7 +1153,10 @@ func (h *ManageHandler) handleGuardResolve(w http.ResponseWriter, r *http.Reques
 
 	// Map guard_status to resolution string for response.
 	resolution := "keep"
-	if block.GuardStatus == "archived_dup" {
+	switch {
+	case resolveData.Resolution == store.GuardResolutionRetry:
+		resolution = store.GuardResolutionRetry
+	case block.GuardStatus == "archived_dup":
 		resolution = "archive"
 	}
 
