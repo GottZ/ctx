@@ -79,8 +79,11 @@ type EndpointProbe struct {
 // ProbeEndpoint runs the probe: the text under targetModel on target (must
 // answer), under refModel on ref (a refusal with HTTP 404 counts as
 // distinct: the endpoint routes by name and no longer serves the old one),
-// and under a name nobody serves on target (the warning). An error means the
-// probe could not be made; callers refuse on it as on a non-distinct answer.
+// and under a name nobody serves on target (the warning). A refusal of the
+// old name with HTTP 404 or 400 counts as distinct: a model-routing endpoint
+// refuses a name it does not serve (llama.cpp's router mode answers 400, other
+// servers 404). An error means the probe could not be made; callers refuse on
+// it as on a non-distinct answer.
 func ProbeEndpoint(ctx context.Context, target backends.Backend, targetModel string, ref backends.Backend, refModel string, embed RawEmbedFunc) (*EndpointProbe, error) {
 	p := &EndpointProbe{Target: target.Name, TargetModel: targetModel, Reference: ref.Name, ReferenceModel: refModel}
 	tv, err := embed(ctx, target, targetModel, probeText)
@@ -90,8 +93,8 @@ func ProbeEndpoint(ctx context.Context, target backends.Backend, targetModel str
 	p.TargetDims = len(tv)
 	rv, err := embed(ctx, ref, refModel, probeText)
 	switch {
-	case err != nil && statusCode(err) == http.StatusNotFound:
-		p.Distinct, p.Verdict = true, fmt.Sprintf("%s refuses %q with 404: the endpoint routes by name", ref.Name, refModel)
+	case err != nil && (statusCode(err) == http.StatusNotFound || statusCode(err) == http.StatusBadRequest):
+		p.Distinct, p.Verdict = true, fmt.Sprintf("%s refuses %q with %d: the endpoint routes by name", ref.Name, refModel, statusCode(err))
 	case err != nil:
 		return nil, fmt.Errorf("embedmigration: endpoint probe: %s does not answer %q: %w", ref.Name, refModel, err)
 	default:

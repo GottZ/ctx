@@ -67,6 +67,12 @@ func TestProbeEndpointTellsOneModelFromTwo(t *testing.T) {
 			}
 			return nil, &httpx.StatusError{Code: http.StatusNotFound}
 		}, true, false, false},
+		{"the old name refused with 400 (llama.cpp router mode)", func(_ context.Context, _ backends.Backend, model, _ string) ([]float32, error) {
+			if model == "new" {
+				return probeVec(2, 1024), nil
+			}
+			return nil, &httpx.StatusError{Code: http.StatusBadRequest}
+		}, true, false, false},
 		{"the target does not answer", func(_ context.Context, _ backends.Backend, _, _ string) ([]float32, error) {
 			return nil, errors.New("connection refused")
 		}, false, false, true},

@@ -982,10 +982,44 @@ ctx puts an instruction prefix in front of every text it embeds: one for a searc
 
 ### Routing two embedding models at one base_url
 
-The re-embed migration arm sends to_model's requests to the base_url of the row that carries `embed_next`, the row that serves the old model too, so that endpoint has to serve both models, each under its model string, and refuse a string it does not serve (the endpoint probe checks the first, step 2 of the operator surface; the length check holds every answer). A `llama-server` with one loaded model does neither. The llama.cpp release on the spark hosts (build 10380) has a router mode: started without `-m`, with a models preset (`--models-preset <file>`, one entry per model with its GGUF and arguments) and `--models-max <n>` (how many models stay loaded at once), it picks the model by the request's `model` field (that it refuses an unknown name is still to be measured — the endpoint probe shows it). Two models of one migration have to stay loaded side by side for its whole run (`--models-max 2` at least): the arm and the query path alternate between them.
+The re-embed migration arm sends to_model's requests to the base_url of the row that carries `embed_next`, the row that serves the old model too, so that endpoint has to serve both models, each under its model string, and refuse a string it does not serve (the endpoint probe checks the first, step 2 of the operator surface; the length check holds every answer). A `llama-server` with one loaded model does neither: it answers every model string with its one model.
 
-<!-- Router-mode run on the spark hosts: preset file, start command, the measured answers for both names and for an unknown one, the memory of both models loaded — to be filled in when measured. -->
-*Recipe and measurement: pending — the router-mode run on the spark hosts is still to be made.*
+**llama.cpp router mode** (measured with release 10380 on a DGX Spark, Qwen3-Embedding-8B and harrier-oss-v1-0.6b side by side): one `llama-server` process, one address, started without `-m` and with
+
+```bash
+llama-server --models-preset /presets.ini --models-max 2 --host 0.0.0.0 --port 8081 --metrics
+```
+
+```ini
+; /presets.ini — [*] holds the switches every model gets, one section per model
+[*]
+embedding = true
+pooling = last
+kv-unified = true
+cache-ram = 0
+parallel = 2
+n-gpu-layers = 99
+
+[qwen3-embedding-8b]
+model = /models/Qwen3-Embedding-8B-Q4_K_M.gguf
+load-on-startup = true
+
+[harrier-oss-v1-0.6b]
+model = /models/harrier-oss-v1-0.6b.gguf
+ctx-size = 16384
+load-on-startup = true
+```
+
+A preset key is a long option name of `llama-server` without its dashes; take the switches and values of your own one-model start command into `[*]` (the measured setup also ran with Flash Attention), and the model path and per-model sizes into the model's section. The section names are the model strings the backend rows send. Measured: `qwen3-embedding-8b` answers 4096 components, `harrier-oss-v1-0.6b` 1024, an unknown or empty model string HTTP 400 (the endpoint probe counts a 400 or 404 for a name as routing). Memory: about 12.8 GB for the 8B, 2.9 GB for harrier at `ctx-size = 16384` (4.7 GB at 32768); both load in about 18 s. `--models-max` must hold both for the migration's whole run (the arm and the query path alternate between them).
+
+What changes with the router:
+
+- **Keep the default `--models-autoload`.** A model process that dies (measured with `kill -9`) is loaded again within about a second while the other keeps serving; with `--no-models-autoload` it stays gone.
+- **`/health` answers ok while a model is missing.** A health check has to read `/v1/models` and see each model `loaded`.
+- **`/metrics` needs `?model=<name>`** (without it: 400); a dashboard that reads one endpoint's metrics needs one request per model.
+- **A wrong model string now fails** (400) where the one-model server answered it. Before the switch, check every caller of the endpoint — the pool rows' `model_map` entries (`ctx admin embed-migration models` lists the models the rows name), and any other client of the embedding server.
+
+Then arm the row (step 1) and run `create`: its `endpoint_probe` must say `distinct` without a `warning`.
 
 ## Deploy & migrations
 
