@@ -155,7 +155,7 @@ func embedMigrationCmd(getClient func() (*Client, error)) *cobra.Command {
   ctx admin embed-migration confirm
   ctx admin embed-migration rollback --reason "recall regression on large stratum"`,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runEmbedMigrationStatus(getClient, "", false)
+			return runEmbedMigrationStatus(getClient, "", false, false)
 		},
 	}
 	cmd.AddCommand(embedMigrationCreateCmd(getClient))
@@ -433,24 +433,28 @@ func embedMigrationCreateCmd(getClient func() (*Client, error)) *cobra.Command {
 const sameWeightsFlagHelp = "to_model is from_model's weights under a new name (other prefixes): the endpoint probe requires one model under both names instead of refusing it"
 
 func embedMigrationStatusCmd(getClient func() (*Client, error)) *cobra.Command {
-	var exact bool
+	var exact, probe bool
 	var id string
 	cmd := &cobra.Command{
 		Use:   "status",
 		Short: "Show the active (or --id) migration: counts + arithmetic pending",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runEmbedMigrationStatus(getClient, id, exact)
+			return runEmbedMigrationStatus(getClient, id, exact, probe)
 		},
 	}
 	cmd.Flags().BoolVar(&exact, "exact", false, "additionally compute the EXACT index count (a scan — use sparingly)")
+	cmd.Flags().BoolVar(&probe, "probe", false, "also run the endpoint probe on the target (three embed calls there; create and confirm run it anyway)")
 	cmd.Flags().StringVar(&id, "id", "", "target a specific migration id (default: the active one)")
 	return cmd
 }
 
-func runEmbedMigrationStatus(getClient func() (*Client, error), id string, exact bool) error {
+func runEmbedMigrationStatus(getClient func() (*Client, error), id string, exact, probe bool) error {
 	data := map[string]any{}
 	if exact {
 		data["exact"] = true
+	}
+	if probe {
+		data["probe"] = true
 	}
 	if len(data) == 0 {
 		data = nil

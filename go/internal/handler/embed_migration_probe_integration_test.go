@@ -93,7 +93,7 @@ func TestEmbedMigrationEndpointProbe(t *testing.T) {
 		if probe["distinct"] != true || probe["unknown_name_answered"] != true || !strings.Contains(probe["warning"].(string), "nobody serves") {
 			t.Errorf("create endpoint_probe = %v, want distinct with the unknown-name warning", probe)
 		}
-		st := mustSuccess(t, manageAdmin(t, h, map[string]any{"action": "embed-migration-status"}))
+		st := mustSuccess(t, manageAdmin(t, h, map[string]any{"action": "embed-migration-status", "data": map[string]any{"probe": true}}))
 		mig, _ := st["migration"].(map[string]any)
 		if sp, _ := mig["endpoint_probe"].(map[string]any); sp["distinct"] != true || sp["unknown_name_answered"] != true {
 			t.Errorf("status endpoint_probe = %v (error %v)", mig["endpoint_probe"], mig["endpoint_probe_error"])

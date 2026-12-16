@@ -54,6 +54,9 @@ type embedMigrationData struct {
 	Reason        string `json:"reason"`
 	Exact         bool   `json:"exact"`
 	Limit         int    `json:"limit"`
+	// Probe asks status to run the endpoint probe (review finding N5: three
+	// wire calls on the target endpoint, so not on every read).
+	Probe bool `json:"probe"`
 	// SameWeights is the operator's declaration (create, confirm) that
 	// to_model is from_model's weights under a new name: the endpoint probe
 	// then requires one model under both names (review finding M4).
@@ -91,9 +94,10 @@ type embedMigrationView struct {
 	StartedAt         *time.Time      `json:"started_at"`
 	FinishedAt        *time.Time      `json:"finished_at"`
 	// EndpointProbe is the endpoint probe run for this status read while the
-	// migration is active (embedmigration.ProbeEndpoint): whether the target
-	// tells the new model from the old one by name, and the warning when it
-	// answers a name nobody serves. EndpointProbeError when it could not run.
+	// migration is active and the read asked for it (data.probe;
+	// embedmigration.ProbeEndpoint): whether the target tells the new model
+	// from the old one by name, and the warning when it answers a name nobody
+	// serves. EndpointProbeError when it could not run; both null without it.
 	EndpointProbe      *embedmigration.EndpointProbe `json:"endpoint_probe"`
 	EndpointProbeError *string                       `json:"endpoint_probe_error"`
 }
@@ -292,7 +296,7 @@ func (h *ManageHandler) handleEmbedMigrationStatus(w http.ResponseWriter, r *htt
 		id = m.ID
 	}
 
-	v, err := h.loadEmbedMigrationView(ctx, id, d.Exact)
+	v, err := h.loadEmbedMigrationView(ctx, id, d.Exact, d.Probe)
 	if errors.Is(err, pgx.ErrNoRows) {
 		writeJSON(w, http.StatusNotFound, map[string]any{
 			"success": false, "error": "embed-migration: migration id not found",
@@ -311,8 +315,11 @@ func (h *ManageHandler) handleEmbedMigrationStatus(w http.ResponseWriter, r *htt
 // drift of a title or content change, which nulls the _next pair through
 // InvalidateEmbeddingTx, can only push it low, never below zero on the display); the
 // exact index count runs ONLY when requested (a scan the Verify gate normally
-// owns). The infinity counts are two indexed count(*) over context_embed_failures.
-func (h *ManageHandler) loadEmbedMigrationView(ctx context.Context, id string, exact bool) (*embedMigrationView, error) {
+// owns), and so does the endpoint probe of an active migration (probe; three
+// wire calls on the target endpoint beside the arm and the live queries,
+// review finding N5). The infinity counts are two indexed count(*) over
+// context_embed_failures.
+func (h *ManageHandler) loadEmbedMigrationView(ctx context.Context, id string, exact, probe bool) (*embedMigrationView, error) {
 	v := &embedMigrationView{}
 	err := h.pool.QueryRow(ctx,
 		`SELECT id::text, status, from_model, to_model, to_backend, mode,
@@ -332,6 +339,9 @@ func (h *ManageHandler) loadEmbedMigrationView(ctx context.Context, id string, e
 	v.Pending = arithmeticPending(v.TotalBlocks, v.MigratedCount, v.FailedCount, v.SkippedCount)
 	switch embedmigration.Status(v.Status) {
 	case embedmigration.StatusPending, embedmigration.StatusRunning, embedmigration.StatusPaused, embedmigration.StatusVerifying:
+		if !probe {
+			break
+		}
 		if p, perr := h.endpointProbe(ctx, v.ToBackend, v.FromModel, v.ToModel); perr != nil {
 			msg := perr.Error()
 			v.EndpointProbeError = &msg
