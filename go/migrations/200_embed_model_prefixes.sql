@@ -46,8 +46,10 @@
 -- An older binary on a database with 200 reads neither column and embeds
 -- every model with the built-in pair: register a model with other prefixes
 -- only once every ctxd on the database runs a release with this migration.
--- Way back: none needed for 200 itself; the columns stay NULL for every row
--- written before it.
+-- Way back: the data needs none; the columns stay NULL for every row written
+-- before 200. An older binary's schema-contract check reports 200 as breaking
+-- drift (its file, the trigger): it boots in contract mode warn, not in
+-- enforce — docs/operations.md, migration 200, has the catalog way back.
 -- =============================================================================
 
 SET LOCAL lock_timeout = '3s';
