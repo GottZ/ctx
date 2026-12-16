@@ -141,14 +141,29 @@ type EmbedCutoverResult struct {
 	// EndpointProbe is the probe the confirm ran (WithEndpointProbe), nil
 	// without one.
 	EndpointProbe *embedmigration.EndpointProbe
+	// GatewayAliases are the model API's embedding aliases on a moved role
+	// with their consumers' calls of the last 30 days (GatewayEmbedAliases):
+	// after the swap they serve the new space under the same alias names.
+	GatewayAliases []GatewayEmbedAlias
 }
 
 // ConfirmOption is one input of the confirm beyond the migration id.
 type ConfirmOption func(*confirmOptions)
 
 type confirmOptions struct {
-	probe       func(ctx context.Context) (*embedmigration.EndpointProbe, error)
-	sameWeights bool
+	probe                     func(ctx context.Context) (*embedmigration.EndpointProbe, error)
+	sameWeights               bool
+	gatewayConsumersConfirmed bool
+}
+
+// WithGatewayConsumersConfirmed is the operator's statement that the
+// consumers of the model API's embedding aliases on a moved role know that
+// their alias serves the new space after the swap (manage
+// confirm_gateway_consumers, CLI --confirm-gateway-consumers). Without it a
+// confirm refuses while such an alias was called in the last 30 days
+// (ErrConfirmGatewayConsumers).
+func WithGatewayConsumersConfirmed() ConfirmOption {
+	return func(o *confirmOptions) { o.gatewayConsumersConfirmed = true }
 }
 
 // WithEndpointProbe makes the confirm run the endpoint probe after its
@@ -521,6 +536,16 @@ func ConfirmEmbedMigration(ctx context.Context, db *pgxpool.Pool, bpool *backend
 	if err != nil {
 		return nil, err
 	}
+	// The model API's consumers (read-only, before the swap): an embedding
+	// alias on a moved role that was called in the last 30 days refuses
+	// unless the operator confirmed that its consumers know.
+	aliases, err := GatewayEmbedAliases(ctx, db)
+	if err != nil {
+		return nil, err
+	}
+	if active := describeActiveGatewayAliases(aliases); active != "" && !o.gatewayConsumersConfirmed {
+		return nil, fmt.Errorf("%w: %s", ErrConfirmGatewayConsumers, active)
+	}
 	var probe *embedmigration.EndpointProbe
 	if o.probe != nil {
 		if probe, err = o.probe(ctx); err != nil {
@@ -540,6 +565,7 @@ func ConfirmEmbedMigration(ctx context.Context, db *pgxpool.Pool, bpool *backend
 	res := &EmbedCutoverResult{
 		MigrationID: migrationID, FromModel: row.fromModel, ToModel: row.toModel,
 		VisibilityLoss: row.visibilityLoss, FlippedBackends: targetNames(targets), EndpointProbe: probe,
+		GatewayAliases: aliases,
 	}
 	// (6) Post-commit, synchronous, each independent (a failure in one
 	// never skips the others — they are separate convergence nets; errors

@@ -1,0 +1,134 @@
+//go:build integration
+
+// Harrier wave 1b: a cutover moves the model behind the embed roles, and the
+// model API serves those roles to other callers through embedding aliases.
+// A consumer that stores what it gets (another ctx embedding through this
+// gateway) receives vectors of the new space under the same alias name after
+// the confirm — same dimension, no error. The confirm names the aliases with
+// their consumers' calls of the last 30 days and refuses while one is in use,
+// unless the operator confirms (confirm_gateway_consumers).
+//
+//   - an enabled embedding alias on role embed with calls in the window
+//     refuses the confirm, naming alias, consumer label and count;
+//   - calls older than the window, a disabled alias, or an alias on a role
+//     the cutover does not move do not refuse;
+//   - WithGatewayConsumersConfirmed lets the confirm through and the result
+//     carries the aliases.
+//
+// Run: `go test -tags=integration ./internal/events/ -run TestEmbedCutoverGatewayConsumers -count=1 -v`.
+package events
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/GottZ/ctx/internal/backends"
+	"github.com/GottZ/ctx/internal/testdb"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+// seedGatewayUse inserts a consumer and its calls of alias into the hourly
+// usage rollup, age before now.
+func seedGatewayUse(t *testing.T, pool *pgxpool.Pool, tenant, label, alias string, calls int64, age time.Duration) {
+	t.Helper()
+	ctx := context.Background()
+	var consumer string
+	if err := pool.QueryRow(ctx,
+		`INSERT INTO context_model_consumers (tenant_id, label) VALUES ($1::uuid, $2)
+		 ON CONFLICT (tenant_id, label) DO UPDATE SET label = EXCLUDED.label RETURNING id::text`, tenant, label).Scan(&consumer); err != nil {
+		t.Fatalf("seed consumer %s: %v", label, err)
+	}
+	if _, err := pool.Exec(ctx,
+		`INSERT INTO context_llm_usage_hourly (bucket_start, consumer_id, pipeline, backend_name, model, model_alias, calls)
+		 VALUES (date_trunc('hour', now() - $4::interval), $1::uuid, 'gateway-embeddings', 'b', 'm', $2, $3)`,
+		consumer, alias, calls, age.String()); err != nil {
+		t.Fatalf("seed usage %s/%s: %v", label, alias, err)
+	}
+}
+
+func seedEmbeddingAlias(t *testing.T, pool *pgxpool.Pool, name, role string, enabled bool) {
+	t.Helper()
+	if _, err := pool.Exec(context.Background(),
+		`INSERT INTO context_model_aliases (scope, name, kind, role, enabled) VALUES ('_global', $1, 'embedding', $2, $3)`,
+		name, role, enabled); err != nil {
+		t.Fatalf("seed alias %s: %v", name, err)
+	}
+}
+
+func TestEmbedCutoverGatewayConsumers(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test")
+	}
+	pool := testdb.SetupTestDB(t)
+	ctx := context.Background()
+	newBPool := func() *backends.Pool { return backends.NewPool(pool, nil) }
+	var tenant string
+	if err := pool.QueryRow(ctx, `INSERT INTO context_tenants (slug, display_name) VALUES ('gw-cut', 'gw-cut') RETURNING id::text`).Scan(&tenant); err != nil {
+		t.Fatal(err)
+	}
+	reset := func() {
+		resetCutoverFixture(t, pool)
+		for _, sql := range []string{`DELETE FROM context_llm_usage_hourly`, `DELETE FROM context_model_aliases`} {
+			if _, err := pool.Exec(ctx, sql); err != nil {
+				t.Fatalf("reset (%s): %v", sql, err)
+			}
+		}
+	}
+
+	t.Run("quiet_aliases_do_not_refuse", func(t *testing.T) {
+		defer reset()
+		seedEmbeddingAlias(t, pool, "embed-old-use", "embed", true)
+		seedGatewayUse(t, pool, tenant, "old-caller", "embed-old-use", 40, 31*24*time.Hour)
+		seedEmbeddingAlias(t, pool, "embed-off", "embed", false)
+		seedGatewayUse(t, pool, tenant, "off-caller", "embed-off", 7, time.Hour)
+		seedEmbeddingAlias(t, pool, "embed-pinned", "embed-qwen3-8b", true)
+		seedGatewayUse(t, pool, tenant, "pinned-caller", "embed-pinned", 9, time.Hour)
+		migID := seedConfirmReady(t, pool, 0)
+		res, err := ConfirmEmbedMigration(ctx, pool, newBPool(), migID)
+		if err != nil {
+			t.Fatalf("confirm: %v", err)
+		}
+		if len(res.GatewayAliases) != 2 {
+			t.Errorf("result gateway aliases = %+v, want the two aliases on role embed", res.GatewayAliases)
+		}
+		if _, err := RollbackEmbedMigration(ctx, pool, newBPool(), migID, "back for the next case"); err != nil {
+			t.Fatalf("rollback: %v", err)
+		}
+	})
+
+	t.Run("an_active_alias_refuses_and_is_named", func(t *testing.T) {
+		defer reset()
+		seedEmbeddingAlias(t, pool, "embed", "embed", true)
+		seedGatewayUse(t, pool, tenant, "damien", "embed", 5000, time.Hour)
+		seedGatewayUse(t, pool, tenant, "damien", "embed", 505, 48*time.Hour)
+		seedGatewayUse(t, pool, tenant, "other-ctx", "embed", 3, 2*time.Hour)
+		migID := seedConfirmReady(t, pool, 0)
+
+		aliases, err := GatewayEmbedAliases(ctx, pool)
+		if err != nil {
+			t.Fatalf("GatewayEmbedAliases: %v", err)
+		}
+		if len(aliases) != 1 || aliases[0].Calls30d != 5508 || len(aliases[0].Consumers) != 2 ||
+			aliases[0].Consumers[0] != (GatewayEmbedConsumer{Label: "damien", Calls30d: 5505}) {
+			t.Errorf("aliases = %+v, want embed with damien 5505 and other-ctx 3", aliases)
+		}
+
+		_, err = ConfirmEmbedMigration(ctx, pool, newBPool(), migID)
+		if !errors.Is(err, ErrConfirmGatewayConsumers) || !strings.Contains(err.Error(), "embed (_global, role embed): damien 5505, other-ctx 3") {
+			t.Fatalf("confirm error = %v, want ErrConfirmGatewayConsumers naming the alias and its consumers", err)
+		}
+		if st := readMigrationRow(t, pool, migID); st.Status != "verifying" {
+			t.Errorf("status = %q, want verifying", st.Status)
+		}
+		res, err := ConfirmEmbedMigration(ctx, pool, newBPool(), migID, WithGatewayConsumersConfirmed())
+		if err != nil {
+			t.Fatalf("confirm with the consumers confirmed: %v", err)
+		}
+		if len(res.GatewayAliases) != 1 || res.GatewayAliases[0].Alias != "embed" {
+			t.Errorf("result gateway aliases = %+v", res.GatewayAliases)
+		}
+	})
+}

@@ -1,0 +1,126 @@
+package events
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+
+	"github.com/GottZ/ctx/internal/embedmigration"
+	"github.com/GottZ/ctx/internal/llmlog"
+)
+
+// A re-embed cutover moves the model behind the embed roles, and the model
+// API serves those roles to other callers: an alias of kind embedding names a
+// role, its chain resolves the model through the same model_map rows the
+// confirm flips. A consumer that stores the vectors it gets — another ctx
+// embedding through this gateway is one — receives vectors of the new space
+// under the same alias name after the confirm: the same dimension, no error,
+// its corpus mixed without a sign (the answer's `model` field names the
+// alias, not the model). The confirm therefore names those aliases with their
+// consumers and refuses while one was called in the last 30 days, unless the
+// operator confirms that the consumers know.
+
+// gatewayAliasWindowDays is how far back a consumer's calls count as use of
+// an alias: the usage rollup's window the status surfaces read as well.
+const gatewayAliasWindowDays = 30
+
+// GatewayEmbedAlias is one embedding alias whose role a cutover moves, with
+// the consumers that called it through the model API within the window —
+// label and count only, never a request.
+type GatewayEmbedAlias struct {
+	Scope     string                 `json:"scope"`
+	Alias     string                 `json:"alias"`
+	Role      string                 `json:"role"`
+	Enabled   bool                   `json:"enabled"`
+	Calls30d  int64                  `json:"calls_30d"`
+	Consumers []GatewayEmbedConsumer `json:"consumers"`
+}
+
+// GatewayEmbedConsumer is one consumer's calls of an alias within the window.
+type GatewayEmbedConsumer struct {
+	Label    string `json:"label"`
+	Calls30d int64  `json:"calls_30d"`
+}
+
+// Active reports whether the alias is enabled and was called within the
+// window — a consumer that will meet the new space under the old name.
+func (a GatewayEmbedAlias) Active() bool { return a.Enabled && a.Calls30d > 0 }
+
+// gatewayEmbedAliasesSQL reads every embedding alias of a moved role and, per
+// alias, the calls of each consumer in the window from the hourly usage
+// rollup (159): the rollup records the alias by name, so a tenant alias that
+// shares a name with a _global one shares its counts. Both tables are small
+// beside the corpus (aliases, consumers × hours).
+const gatewayEmbedAliasesSQL = `
+SELECT a.scope, a.name, a.role, a.enabled, c.label, u.calls
+  FROM context_model_aliases a
+  LEFT JOIN LATERAL (
+       SELECT consumer_id, sum(calls)::bigint AS calls
+         FROM context_llm_usage_hourly
+        WHERE model_alias = a.name AND pipeline = $2 AND consumer_id IS NOT NULL
+          AND bucket_start > now() - make_interval(days => $3)
+        GROUP BY consumer_id) u ON true
+  LEFT JOIN context_model_consumers c ON c.id = u.consumer_id
+ WHERE a.kind = 'embedding' AND a.role = ANY($1)
+ ORDER BY a.scope, a.name, u.calls DESC NULLS LAST, c.label`
+
+// GatewayEmbedAliases lists the embedding aliases a cutover moves (their role
+// is embed or dream-embed) with their consumers' calls in the last 30 days.
+func GatewayEmbedAliases(ctx context.Context, q embedmigration.Querier) ([]GatewayEmbedAlias, error) {
+	rows, err := q.Query(ctx, gatewayEmbedAliasesSQL, cutoverEmbedRoles, llmlog.PipelineGatewayEmbeddings, gatewayAliasWindowDays)
+	if err != nil {
+		return nil, fmt.Errorf("embed-cutover: gateway alias scan: %w", err)
+	}
+	defer rows.Close()
+	out := []GatewayEmbedAlias{}
+	for rows.Next() {
+		var scope, name, role string
+		var enabled bool
+		var label *string
+		var calls *int64
+		if err := rows.Scan(&scope, &name, &role, &enabled, &label, &calls); err != nil {
+			return nil, fmt.Errorf("embed-cutover: gateway alias row: %w", err)
+		}
+		if n := len(out); n == 0 || out[n-1].Scope != scope || out[n-1].Alias != name {
+			out = append(out, GatewayEmbedAlias{Scope: scope, Alias: name, Role: role, Enabled: enabled, Consumers: []GatewayEmbedConsumer{}})
+		}
+		if calls == nil {
+			continue
+		}
+		l := "(deleted consumer)"
+		if label != nil {
+			l = *label
+		}
+		a := &out[len(out)-1]
+		a.Consumers = append(a.Consumers, GatewayEmbedConsumer{Label: l, Calls30d: *calls})
+		a.Calls30d += *calls
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("embed-cutover: gateway alias iterate: %w", err)
+	}
+	return out, nil
+}
+
+// describeActiveGatewayAliases renders the active aliases for a refusal:
+// "embed (_global, role embed): damien 5505".
+func describeActiveGatewayAliases(aliases []GatewayEmbedAlias) string {
+	var parts []string
+	for _, a := range aliases {
+		if !a.Active() {
+			continue
+		}
+		var cs []string
+		for _, c := range a.Consumers {
+			cs = append(cs, fmt.Sprintf("%s %d", c.Label, c.Calls30d))
+		}
+		parts = append(parts, fmt.Sprintf("%s (%s, role %s): %s", a.Alias, a.Scope, a.Role, strings.Join(cs, ", ")))
+	}
+	return strings.Join(parts, "; ")
+}
+
+// ErrConfirmGatewayConsumers: an enabled embedding alias of the model API
+// points at a role the cutover moves and was called in the last 30 days.
+var ErrConfirmGatewayConsumers = errors.New("embed-cutover: confirm: embedding aliases of the model API point at a role this cutover moves and were called in the last 30 days — " +
+	"their consumers would get vectors of the new space under the same alias name, without an error; pin them to the real model name first " +
+	"(an alias whose role keeps serving the old model), or confirm with confirm_gateway_consumers once they have been told (calls per consumer in 30 days)")

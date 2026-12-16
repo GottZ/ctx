@@ -38,7 +38,7 @@ func TestEmbedMigrationView_GoldenKeys(t *testing.T) {
 		"pending", "pending_exact", "infinity_migration", "infinity_backfill",
 		"cursor_created_at", "verify_started_at", "verify_report",
 		"last_error", "abort_reason", "rollback_reason",
-		"created_at", "started_at", "finished_at", "endpoint_probe", "endpoint_probe_error",
+		"created_at", "started_at", "finished_at", "endpoint_probe", "endpoint_probe_error", "gateway_aliases",
 	})
 
 	// The failures row wire shape (§5 Bruchpfad 10): next_attempt_at is a string

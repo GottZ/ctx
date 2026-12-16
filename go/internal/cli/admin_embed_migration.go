@@ -414,10 +414,12 @@ func embedMigrationCreateCmd(getClient func() (*Client, error)) *cobra.Command {
 				return err
 			}
 			var r struct {
-				ID string `json:"id"`
+				ID             string             `json:"id"`
+				GatewayAliases []gatewayAliasView `json:"gateway_aliases"`
 			}
 			_ = json.Unmarshal(resp, &r)
 			fmt.Printf("migration created: %s\n", r.ID)
+			printGatewayAliases(os.Stdout, r.GatewayAliases)
 			return nil
 		},
 	}
@@ -484,21 +486,22 @@ func runEmbedMigrationStatus(getClient func() (*Client, error), id string, exact
 func renderEmbedMigrationStatus(resp []byte) error {
 	var payload struct {
 		Migration *struct {
-			ID                string  `json:"id"`
-			Status            string  `json:"status"`
-			FromModel         string  `json:"from_model"`
-			ToModel           string  `json:"to_model"`
-			ToBackend         string  `json:"to_backend"`
-			TotalBlocks       int64   `json:"total_blocks"`
-			MigratedCount     int64   `json:"migrated_count"`
-			FailedCount       int64   `json:"failed_count"`
-			SkippedCount      int64   `json:"skipped_count"`
-			Pending           int64   `json:"pending"`
-			PendingExact      *int64  `json:"pending_exact"`
-			InfinityMigration int64   `json:"infinity_migration"`
-			InfinityBackfill  int64   `json:"infinity_backfill"`
-			HasVerifyReport   bool    `json:"has_verify_report"`
-			LastError         *string `json:"last_error"`
+			ID                string             `json:"id"`
+			Status            string             `json:"status"`
+			FromModel         string             `json:"from_model"`
+			ToModel           string             `json:"to_model"`
+			ToBackend         string             `json:"to_backend"`
+			TotalBlocks       int64              `json:"total_blocks"`
+			MigratedCount     int64              `json:"migrated_count"`
+			FailedCount       int64              `json:"failed_count"`
+			SkippedCount      int64              `json:"skipped_count"`
+			Pending           int64              `json:"pending"`
+			PendingExact      *int64             `json:"pending_exact"`
+			InfinityMigration int64              `json:"infinity_migration"`
+			InfinityBackfill  int64              `json:"infinity_backfill"`
+			HasVerifyReport   bool               `json:"has_verify_report"`
+			LastError         *string            `json:"last_error"`
+			GatewayAliases    []gatewayAliasView `json:"gateway_aliases"`
 			// The endpoint probe of status --probe (data.probe).
 			EndpointProbe *struct {
 				Verdict string `json:"verdict"`
@@ -544,6 +547,7 @@ func renderEmbedMigrationStatus(resp []byte) error {
 		_, _ = fmt.Fprintf(w, "endpoint_probe_error:\t%s\n", *m.EndpointProbeError)
 	}
 	_ = w.Flush()
+	printGatewayAliases(os.Stdout, m.GatewayAliases)
 	return nil
 }
 
@@ -551,7 +555,7 @@ func renderEmbedMigrationStatus(resp []byte) error {
 // confirm/cleanup/purge). Confirm renders the cutover numbers.
 func embedMigrationTransitionCmd(getClient func() (*Client, error), action, short string) *cobra.Command {
 	var id string
-	var sameWeights bool
+	var sameWeights, gatewayConsumers bool
 	cmd := &cobra.Command{
 		Use:   action,
 		Short: short,
@@ -564,8 +568,15 @@ func embedMigrationTransitionCmd(getClient func() (*Client, error), action, shor
 			if id != "" {
 				body["id"] = id
 			}
+			data := map[string]any{}
 			if sameWeights {
-				body["data"] = map[string]any{"same_weights": true}
+				data["same_weights"] = true
+			}
+			if gatewayConsumers {
+				data["confirm_gateway_consumers"] = true
+			}
+			if len(data) > 0 {
+				body["data"] = data
 			}
 			resp, _, err := c.Do(http.MethodPost, "/api/manage", body)
 			if err != nil {
@@ -588,21 +599,57 @@ func embedMigrationTransitionCmd(getClient func() (*Client, error), action, shor
 	}
 	if action == "confirm" {
 		cmd.Flags().BoolVar(&sameWeights, "same-weights", false, sameWeightsFlagHelp)
+		cmd.Flags().BoolVar(&gatewayConsumers, "confirm-gateway-consumers", false,
+			"the consumers of the model API's embedding aliases on a moved role know their alias serves the new space after the cutover")
 	}
 	return cmd
+}
+
+// gatewayAliasView is one entry of gateway_aliases (create, status, confirm).
+type gatewayAliasView struct {
+	Scope     string `json:"scope"`
+	Alias     string `json:"alias"`
+	Role      string `json:"role"`
+	Enabled   bool   `json:"enabled"`
+	Calls30d  int64  `json:"calls_30d"`
+	Consumers []struct {
+		Label    string `json:"label"`
+		Calls30d int64  `json:"calls_30d"`
+	} `json:"consumers"`
+}
+
+// printGatewayAliases renders gateway_aliases as lines: alias, scope, role,
+// and each consumer's calls of the last 30 days.
+func printGatewayAliases(out io.Writer, aliases []gatewayAliasView) {
+	for _, a := range aliases {
+		state := "enabled"
+		if !a.Enabled {
+			state = "disabled"
+		}
+		var cs []string
+		for _, c := range a.Consumers {
+			cs = append(cs, fmt.Sprintf("%s %d", c.Label, c.Calls30d))
+		}
+		used := "no calls in 30 days"
+		if len(cs) > 0 {
+			used = strings.Join(cs, ", ")
+		}
+		_, _ = fmt.Fprintln(out, sanitizeTerminal(fmt.Sprintf("gateway alias %s (%s, role %s, %s): %s", a.Alias, a.Scope, a.Role, state, used)))
+	}
 }
 
 func renderConfirm(resp []byte) error {
 	return renderOrJSON(resp, func(resp []byte) error {
 		var r struct {
-			ID                   string   `json:"id"`
-			FromModel            string   `json:"from_model"`
-			ToModel              string   `json:"to_model"`
-			VisibilityLoss       int64    `json:"visibility_loss"`
-			PostWatermarkPending int64    `json:"post_watermark_pending"`
-			SweepCleared         int64    `json:"sweep_cleared"`
-			MemosCopied          int64    `json:"memos_copied"`
-			FlippedBackends      []string `json:"flipped_backends"`
+			ID                   string             `json:"id"`
+			FromModel            string             `json:"from_model"`
+			ToModel              string             `json:"to_model"`
+			VisibilityLoss       int64              `json:"visibility_loss"`
+			PostWatermarkPending int64              `json:"post_watermark_pending"`
+			SweepCleared         int64              `json:"sweep_cleared"`
+			MemosCopied          int64              `json:"memos_copied"`
+			FlippedBackends      []string           `json:"flipped_backends"`
+			GatewayAliases       []gatewayAliasView `json:"gateway_aliases"`
 		}
 		if err := json.Unmarshal(resp, &r); err != nil {
 			PrintJSON(resp)
@@ -616,6 +663,7 @@ func renderConfirm(resp []byte) error {
 		_, _ = fmt.Fprintf(w, "memos_copied:\t%d\n", r.MemosCopied)
 		_, _ = fmt.Fprintf(w, "flipped_backends:\t%v\n", r.FlippedBackends)
 		_ = w.Flush()
+		printGatewayAliases(os.Stdout, r.GatewayAliases)
 		return nil
 	})
 }
