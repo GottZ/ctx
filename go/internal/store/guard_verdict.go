@@ -31,6 +31,20 @@ var guardVerdictKeys = []string{"guard_matched_id", "guard_similarity", "guard_i
 // guardVerdictKeysSQL is guardVerdictKeys as a text[] literal for `metadata - …`.
 const guardVerdictKeysSQL = `'{guard_matched_id,guard_similarity,guard_is_cross_scope,guard_verdict,guard_verdict_deferred}'::text[]`
 
+// GuardVerdictTextKeysSQL are the keys of the guard's LLM verdict that
+// describe the text they were written on — the verdict itself and the wait
+// for it (attempts, pause, reason) — as a text[] literal: they go when the
+// text changes (InvalidateEmbeddingTx) and when the guard batch checks the
+// block again (guard.applyDecision), so a new text starts without the old
+// count and pause (review B9 of #635, round 2) and no verdict outlives the
+// check it was given on (review B3: after a re-check against another block
+// the old verdict still named its candidate, which the redaction, keyed on
+// the new guard_matched_id, did not judge).
+const GuardVerdictTextKeysSQL = `'{guard_verdict,guard_verdict_attempts,guard_verdict_retry_at,guard_verdict_deferred}'::text[]`
+
+// guardVerdictTextKeys is GuardVerdictTextKeysSQL as a list.
+var guardVerdictTextKeys = []string{"guard_verdict", "guard_verdict_attempts", "guard_verdict_retry_at", "guard_verdict_deferred"}
+
 // GuardVerdictDeferCodes are the values metadata.guard_verdict_deferred may
 // hold (guard.VerdictDeferReason): why a block still waits for the guard's
 // LLM verdict — never a text of the backend's, whose error answer can quote

@@ -1352,6 +1352,10 @@ func StoreEmbeddingNext(ctx context.Context, q pgxdb.Execer, blockID, model stri
 //     A person's guard-resolve verdict (keep) is a verdict on the old vector
 //     as well: the change puts the block up for a check again, as a content
 //     change always did, and metadata.guard_resolution stays as the trace.
+//     The LLM verdict's keys (GuardVerdictTextKeysSQL: the verdict, and the
+//     count, pause and reason of the wait for it) describe the old text and
+//     go with the mark: the new text is judged afresh, without the old
+//     pause (review B3/B9 of #635, round 2).
 //     Both ride the UPDATE below: no statement is added, and a metadata
 //     document without the mark is passed through as it is (no rebuilt jsonb,
 //     no new TOAST value). A document that carries the mark is rebuilt without
@@ -1422,8 +1426,8 @@ func InvalidateEmbeddingTx(ctx context.Context, q pgxdb.Execer, blockID string) 
 		     embedding_next = NULL, embed_model_next = NULL,
 		     embed_excluded = NOT embed_excluded,
 		     dream_keywords = NULL, dream_keywords_generated_at = NULL,
-		     metadata = CASE WHEN metadata ? 'guard_checked_at'
-		                     THEN metadata - 'guard_checked_at' ELSE metadata END
+		     metadata = CASE WHEN metadata ?| array['guard_checked_at', 'guard_verdict', 'guard_verdict_attempts', 'guard_verdict_retry_at', 'guard_verdict_deferred']
+		                     THEN metadata - 'guard_checked_at' - `+GuardVerdictTextKeysSQL+` ELSE metadata END
 		 FROM r
 		 WHERE id = $1`,
 		blockID,
@@ -1433,11 +1437,15 @@ func InvalidateEmbeddingTx(ctx context.Context, q pgxdb.Execer, blockID string) 
 	return nil
 }
 
-// dropInvalidatedMarks removes from a write's answer the metadata key
+// dropInvalidatedMarks removes from a write's answer the metadata keys
 // InvalidateEmbeddingTx removed from the row after the write's RETURNING read
-// it (the guard's check mark), so the answer shows the block as it was stored.
+// it (the guard's check mark, the LLM verdict's keys), so the answer shows the
+// block as it was stored.
 func dropInvalidatedMarks(b *Block) {
 	delete(b.Metadata, "guard_checked_at")
+	for _, k := range guardVerdictTextKeys {
+		delete(b.Metadata, k)
+	}
 }
 
 // CheckRateLimit returns the number of write operations in the last 60 seconds
