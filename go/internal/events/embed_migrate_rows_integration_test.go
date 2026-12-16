@@ -1,0 +1,188 @@
+//go:build integration
+
+// Harrier wave 1c, review finding M3 (c): several rows supply the re-embed
+// migration's vectors at once (equal priorities share the load), and a row
+// can be added or moved to another address while the migration runs. The
+// arm stores a vector only from a configuration (row, base_url, protocol,
+// model) this instance checked against a vector the migration already stored
+// — the same block embedded as the arm embeds it, at a cosine from the
+// equivalence threshold on. Before anything is stored the rows are admitted
+// provisionally and checked once a vector is stored, so two instances that
+// started in two spaces meet at that check.
+//
+// Run: `go test -tags=integration ./internal/events/ -run TestEmbedMigrateRowsAreCheckedAgainstTheStoredVectors -count=1 -v`.
+package events
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"math"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/GottZ/ctx/internal/backends"
+	"github.com/GottZ/ctx/internal/config"
+	"github.com/GottZ/ctx/internal/dispatch"
+	"github.com/GottZ/ctx/internal/dream"
+	"github.com/GottZ/ctx/internal/embed"
+	"github.com/GottZ/ctx/internal/testdb"
+)
+
+// spaceServer answers every embed request with one vector of its space
+// (seed), after delay; calls counts the requests.
+type spaceServer struct {
+	url   string
+	calls atomic.Int64
+}
+
+func newSpaceServer(t *testing.T, seed int, delay time.Duration) *spaceServer {
+	t.Helper()
+	ss := &spaceServer{}
+	vec := make([]float64, embed.TargetDims)
+	for i := range vec {
+		vec[i] = math.Sin(float64(i*seed)) + 0.01
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ss.calls.Add(1)
+		time.Sleep(delay)
+		_ = json.NewEncoder(w).Encode(map[string]any{"embeddings": [][]float64{vec}, "prompt_eval_count": 3})
+	}))
+	t.Cleanup(srv.Close)
+	ss.url = srv.URL
+	return ss
+}
+
+func TestEmbedMigrateRowsAreCheckedAgainstTheStoredVectors(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test")
+	}
+	pool := testdb.SetupTestDB(t)
+	ctx := context.Background()
+	d := dispatch.New(nil, dispatch.DefaultSettings())
+	t.Cleanup(d.Close)
+	newSched := func() *Scheduler {
+		s := NewScheduler(pool, config.NewStore(&config.Config{}), backends.NewPool(nil, nil), StartupConfig{})
+		s.embedVerifySync = true
+		return s
+	}
+	router := func(rows ...backends.Backend) *dream.Router {
+		bp := backends.NewPool(nil, nil)
+		bp.SeedSnapshotForTest(rows)
+		return backfillRouter(bp, d)
+	}
+	seedBlocks := func(n int) {
+		for i := 0; i < n; i++ {
+			seedMigratableBlock(t, pool, fmt.Sprintf("rows-%d", i), fmt.Sprintf("content %d", i), "internal", time.Duration(n-i)*time.Minute)
+		}
+	}
+	cycle := func(s *Scheduler, r *dream.Router, batch int) {
+		t.Helper()
+		if err := s.runEmbedMigrationCycle(ctx, r, migCfg(batch, 0)); err != nil {
+			t.Fatalf("cycle: %v", err)
+		}
+	}
+
+	t.Run("a_row_that_moved_waits_for_its_check_then_stores", func(t *testing.T) {
+		defer resetMigrationFixture(t, pool)
+		migID := seedMigrationRow(t, pool, "running")
+		seedBlocks(4)
+		a, moved := newSpaceServer(t, 1, 0), newSpaceServer(t, 1, 0)
+		s := newSched()
+		cycle(s, router(embedNextPoolRow("embed-a", a.url, 100)), 2)
+		if got := countNextEmbedded(t, pool); got != 2 {
+			t.Fatalf("stored after the first cycle = %d, want 2", got)
+		}
+		// The same row at another address: its first block waits.
+		r := router(embedNextPoolRow("embed-a", moved.url, 100))
+		cycle(s, r, 2)
+		if got := countNextEmbedded(t, pool); got != 2 {
+			t.Errorf("stored after the move = %d, want 2 (the moved row stores nothing before its check)", got)
+		}
+		cycle(s, r, 2)
+		if got := countNextEmbedded(t, pool); got != 4 {
+			t.Errorf("stored after the check = %d, want 4", got)
+		}
+		if st := readMigrationRow(t, pool, migID); st.Status == "paused" {
+			t.Errorf("paused: %v", st.LastErr)
+		}
+	})
+
+	t.Run("a_row_in_another_space_pauses_and_stores_nothing", func(t *testing.T) {
+		defer resetMigrationFixture(t, pool)
+		migID := seedMigrationRow(t, pool, "running")
+		seedBlocks(4)
+		a, other := newSpaceServer(t, 1, 0), newSpaceServer(t, 7, 0)
+		s := newSched()
+		cycle(s, router(embedNextPoolRow("embed-a", a.url, 100)), 2)
+		r := router(embedNextPoolRow("embed-a", other.url, 100))
+		cycle(s, r, 2)
+		cycle(s, r, 2)
+		st := readMigrationRow(t, pool, migID)
+		if st.Status != "paused" || st.LastErr == nil || !strings.Contains(*st.LastErr, "another space") {
+			t.Fatalf("status = %q, last_error = %v, want paused naming another space", st.Status, st.LastErr)
+		}
+		if got := countNextEmbedded(t, pool); got != 2 {
+			t.Errorf("stored = %d, want 2 (nothing of the other space)", got)
+		}
+	})
+
+	t.Run("a_row_added_beside_is_checked_before_it_stores", func(t *testing.T) {
+		defer resetMigrationFixture(t, pool)
+		migID := seedMigrationRow(t, pool, "running")
+		seedBlocks(4)
+		a, added := newSpaceServer(t, 1, 0), newSpaceServer(t, 1, 0)
+		s := newSched()
+		cycle(s, router(embedNextPoolRow("embed-a", a.url, 100)), 2)
+		r := router(embedNextPoolRow("embed-a", a.url, 100), embedNextPoolRow("embed-added", added.url, 200))
+		cycle(s, r, 2)
+		if got := countNextEmbedded(t, pool); got != 2 {
+			t.Errorf("stored after the row was added = %d, want 2", got)
+		}
+		cycle(s, r, 2)
+		if got := countNextEmbedded(t, pool); got != 4 {
+			t.Errorf("stored after its check = %d, want 4", got)
+		}
+		if st := readMigrationRow(t, pool, migID); st.Status == "paused" {
+			t.Errorf("paused: %v", st.LastErr)
+		}
+	})
+
+	t.Run("two_instances_that_started_in_two_spaces_meet_at_the_check", func(t *testing.T) {
+		defer resetMigrationFixture(t, pool)
+		migID := seedMigrationRow(t, pool, "running")
+		seedBlocks(4)
+		// Instance one's row is slow: instance two starts while one's first
+		// vector is not committed — both see nothing stored and both store
+		// provisionally, each in its own space.
+		slow, other := newSpaceServer(t, 1, 1500*time.Millisecond), newSpaceServer(t, 7, 0)
+		one, two := newSched(), newSched()
+		rOne := router(embedNextPoolRow("embed-a", slow.url, 100))
+		rTwo := router(embedNextPoolRow("embed-b", other.url, 100))
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := one.runEmbedMigrationCycle(ctx, rOne, migCfg(1, 0)); err != nil {
+				t.Errorf("instance one: %v", err)
+			}
+		}()
+		time.Sleep(300 * time.Millisecond)
+		cycle(two, rTwo, 1)
+		wg.Wait()
+		if got := countNextEmbedded(t, pool); got != 2 {
+			t.Fatalf("stored by the two first cycles = %d, want 2 (one each)", got)
+		}
+		cycle(one, rOne, 1)
+		cycle(two, rTwo, 1)
+		st := readMigrationRow(t, pool, migID)
+		if st.Status != "paused" || st.LastErr == nil || !strings.Contains(*st.LastErr, "another space") {
+			t.Fatalf("status = %q, last_error = %v, want paused naming another space", st.Status, st.LastErr)
+		}
+	})
+}

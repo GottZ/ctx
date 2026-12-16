@@ -60,6 +60,15 @@ var ErrEndpointServesOneModel = errors.New("embedmigration: the endpoint answers
 var ErrEndpointNotSameWeights = errors.New("embedmigration: the migration is declared same_weights, but the endpoint does not answer both names with one model — " +
 	"same_weights is for the old model's weights under a new name (other prefixes); a migration between two models goes without it")
 
+// ErrEndpointNotStoredSpace refuses a migration (create, confirm) one of
+// whose rows embeds a block the migration stored at a cosine below
+// backends.EmbedEquivalenceThreshold against the stored vector: it answers in
+// another space than the vectors already stored — whatever its two names
+// show, its vectors and the stored ones are not one space (harrier wave 1c).
+var ErrEndpointNotStoredSpace = errors.New("embedmigration: a row that supplies the migration's vectors embeds a block the migration stored in another space than the stored vector — " +
+	"it answers to_model with another model, quantization or prefix than the rows that stored the vectors; fix or disarm the row. " +
+	"If its vectors are stored already (an instance used it before the check), abort the migration, purge and create it again")
+
 // ErrEndpointProbeFailed refuses a create whose endpoint probe could not be
 // made (the target does not answer the new name, the reference fails): a
 // migration that cannot show its target tells the models apart is not started.
@@ -89,6 +98,14 @@ type EndpointProbe struct {
 	// SameWeights: the probe was judged for a migration declared
 	// same_weights (Refuse) — one model under both names is then required.
 	SameWeights bool `json:"same_weights,omitempty"`
+	// StoredBlock and StoredCosine: the row's vector of a block the
+	// migration already stored — its text under to_model's document prefix,
+	// as the arm embeds it — against the stored vector (anchor.go): the row
+	// answers in the stored vectors' space from
+	// backends.EmbedEquivalenceThreshold on (SameSpace). Empty and nil while
+	// nothing is stored, or no stored block is one the row may see.
+	StoredBlock  string   `json:"stored_block,omitempty"`
+	StoredCosine *float64 `json:"stored_cosine,omitempty"`
 	// TargetID, TargetHost and TargetProtocol are the row the probe tested;
 	// the confirm compares them, with both model names, with the row in the
 	// database under its swap lock (ProbedRowChanged).
@@ -144,6 +161,9 @@ func (p *EndpointProbe) ProbedRowChanged(b *backends.Backend, fromModel string) 
 // against the register holds every embed call as before.
 func (p *EndpointProbe) Refuse(sameWeights bool) error {
 	p.SameWeights = sameWeights
+	if p.StoredCosine != nil && !SameSpace(*p.StoredCosine) {
+		return fmt.Errorf("%w (%s: block %s at cosine %.5f)", ErrEndpointNotStoredSpace, p.Target, p.StoredBlock, *p.StoredCosine)
+	}
 	if sameWeights {
 		if p.Cosine != nil && !p.Distinct {
 			return nil

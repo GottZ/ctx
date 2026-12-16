@@ -202,6 +202,7 @@ func embedMigrationMechErr(w http.ResponseWriter, r *http.Request, action string
 		errors.Is(err, events.ErrRollbackTargetsChanged),
 		errors.Is(err, embedmigration.ErrEndpointServesOneModel),
 		errors.Is(err, embedmigration.ErrEndpointNotSameWeights),
+		errors.Is(err, embedmigration.ErrEndpointNotStoredSpace),
 		errors.Is(err, embedmigration.ErrEndpointProbeFailed),
 		errors.Is(err, embedmigration.ErrProbedRowsChanged),
 		errors.Is(err, events.ErrConfirmGatewayConsumers),
@@ -252,7 +253,7 @@ func (h *ManageHandler) handleEmbedMigrationCreate(w http.ResponseWriter, r *htt
 		// row is written.
 		Probe: func(ctx context.Context) error {
 			var perr error
-			probes, perr = h.endpointProbes(ctx, d.ToBackend, d.FromModel, d.ToModel)
+			probes, perr = h.endpointProbes(ctx, d.ToBackend, d.FromModel, d.ToModel, storedWindow)
 			if err := probeRefusal(probes, perr, d.SameWeights); err != nil {
 				return err
 			}
@@ -414,7 +415,11 @@ func (h *ManageHandler) loadEmbedMigrationView(ctx context.Context, id string, e
 		if !probe {
 			break
 		}
-		if ps, perr := h.endpointProbes(ctx, v.ToBackend, v.FromModel, v.ToModel); perr != nil {
+		look := storedWindow
+		if v.MigratedCount > 0 {
+			look = storedWhole
+		}
+		if ps, perr := h.endpointProbes(ctx, v.ToBackend, v.FromModel, v.ToModel, look); perr != nil {
 			msg := perr.Error()
 			v.EndpointProbeError = &msg
 		} else {
@@ -569,7 +574,7 @@ func (h *ManageHandler) handleEmbedMigrationConfirm(w http.ResponseWriter, r *ht
 		).Scan(&toBackend, &fromModel, &toModel); err != nil {
 			return nil, err
 		}
-		return h.endpointProbes(ctx, toBackend, fromModel, toModel)
+		return h.endpointProbes(ctx, toBackend, fromModel, toModel, storedWhole)
 	})
 	opts := []events.ConfirmOption{probe}
 	d := parseEmbedMigrationData(req)

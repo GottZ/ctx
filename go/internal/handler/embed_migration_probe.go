@@ -39,7 +39,16 @@ const endpointProbeTimeout = 60 * time.Second
 // the probe compared the old model with itself); otherwise the probe refuses
 // with the way out — create checked the row by name, and the confirm probes
 // it by that name (to_backend).
-func (h *ManageHandler) endpointProbes(ctx context.Context, toBackend, fromModel, toModel string) ([]*embedmigration.EndpointProbe, error) {
+//
+// stored says where to look for vectors the migration stored already
+// (embedmigration.FindAnchors: whole for a confirm and a status of a
+// migration that counted one, the window of the oldest blocks otherwise):
+// with one, every row also embeds the oldest stored block its trust admits,
+// as the arm does, and its vector must lie in the stored vector's space
+// (EndpointProbe.StoredCosine, harrier wave 1c) — the arm stored what
+// earlier configurations answered, and a row that fails this would mix a
+// second space in.
+func (h *ManageHandler) endpointProbes(ctx context.Context, toBackend, fromModel, toModel string, stored storedLook) ([]*embedmigration.EndpointProbe, error) {
 	if h.backendPool == nil {
 		return nil, errors.New("embed-migration: endpoint probe: no backend pool")
 	}
@@ -69,9 +78,75 @@ func (h *ManageHandler) endpointProbes(ctx context.Context, toBackend, fromModel
 		if err != nil {
 			return nil, err
 		}
+		if stored != storedNone {
+			if err := h.probeStoredSpace(ctx, p, rows[i], toModel, stored == storedWhole); err != nil {
+				return nil, err
+			}
+		}
 		out = append(out, p)
 	}
 	return out, nil
+}
+
+// storedLook is where endpointProbes looks for stored vectors.
+type storedLook int
+
+const (
+	storedNone   storedLook = iota // no look (no migration row yet and no reuse)
+	storedWindow                   // the oldest blocks only (embedmigration.AnchorWindow)
+	storedWhole                    // the whole table when the window has none
+)
+
+// probeStoredSpace embeds the oldest stored block row may see on row, as the
+// arm embeds a block, and records the cosine against the stored vector. No
+// stored block, or none the row's trust admits under the base
+// configuration's scope floors (the arm's), records nothing.
+func (h *ManageHandler) probeStoredSpace(ctx context.Context, p *embedmigration.EndpointProbe, row backends.Backend, toModel string, whole bool) error {
+	var floor func(backends.Sensitivity, string) backends.Sensitivity
+	if h.cfg != nil {
+		if cfg := h.cfg.SnapshotForTenant(ctx, backends.GlobalScope); cfg != nil {
+			floor = cfg.Pool.ScopeSensitivityFloor.Apply
+		}
+	}
+	a, err := embedmigration.FindAnchor(ctx, h.pool, toModel, whole, &row, floor)
+	if err != nil {
+		return fmt.Errorf("embed-migration: endpoint probe: %w", err)
+	}
+	if a == nil {
+		return nil
+	}
+	b := row
+	b.Model = row.ModelFor(embedmigration.ModelMapKeyEmbedNext).Model
+	pctx, cancel := context.WithTimeout(ctx, endpointProbeTimeout)
+	defer cancel()
+	vec, err := h.admittedDocumentEmbed(pctx, b, a.Text)
+	if err != nil {
+		return fmt.Errorf("embedmigration: endpoint probe: %s does not embed the stored block %s: %w", row.Name, a.BlockID, err)
+	}
+	c := embedmigration.SpaceCosine(a, vec)
+	p.StoredBlock, p.StoredCosine = a.BlockID, &c
+	return nil
+}
+
+// admittedDocumentEmbed embeds text as the arm embeds a block — under the
+// document prefix of b.Model, cut and normalized (embed.Embed) — under this
+// handler's admission.
+func (h *ManageHandler) admittedDocumentEmbed(ctx context.Context, b backends.Backend, text string) ([]float32, error) {
+	if h.admitter == nil {
+		return nil, errAdmitterNotWired
+	}
+	lease, runCtx, err := h.admitter.Acquire(ctx, dispatch.Request{
+		Target:     dispatch.Target{Origin: b.Host},
+		Class:      dispatch.ClassInteractive,
+		Role:       backends.RoleEmbed,
+		DeadlineIn: endpointProbeTimeout,
+	})
+	if err != nil {
+		return nil, err
+	}
+	defer lease.Release()
+	vec, _, err := embed.Embed(runCtx, b, text, embed.PrefixDocument)
+	return vec, err
 }
 
 // probeRow is the probe of one row: the new name and the old name, both on

@@ -1,0 +1,147 @@
+package embedmigration
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strconv"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/pgvector/pgvector-go"
+
+	"github.com/GottZ/ctx/internal/backends"
+)
+
+// The space check of the rows that supply a migration's vectors (harrier
+// wave 1c, review finding M3 (c)). The endpoint probe tells two models apart
+// on one endpoint, but it is judged against the operator's declaration
+// (same_weights), which only create and confirm carry, and it says nothing
+// about the vectors a row stored before it was probed. What binds every
+// stored vector to one space is the space itself: a row may supply the
+// migration's vectors once it embeds a block the migration already stored
+// (an anchor) like the stored vector — the document under to_model's
+// document prefix, as the arm embeds it — at a cosine from
+// backends.EmbedEquivalenceThreshold on. A row that answers to_model's name
+// with another model, another quantization beyond that threshold or another
+// prefix fails it; the arm then pauses, and the confirm refuses.
+
+// AnchorWindow is how many of the oldest blocks the anchor lookups read
+// before they look at the whole table: the arm migrates the oldest blocks
+// first, so the stored vectors of a running migration lie among them.
+const AnchorWindow = 20000
+
+// anchorCandidates bounds the stored blocks FindAnchor looks through for one
+// the row's trust admits.
+const anchorCandidates = 32
+
+// Anchor is a block whose embedding_next holds a vector of to_model — stored
+// by the migration's arm (or a reused abort's) — with what the arm embedded.
+type Anchor struct {
+	BlockID string
+	// Required is the block's sensitivity after the scope floor: what the
+	// row's trust admitted.
+	Required backends.Sensitivity
+	// Text is what the arm embedded: title, blank line, content.
+	Text string
+	Vec  []float32
+}
+
+// anchorWindowWhere picks stored vectors of $1 among the AnchorWindow oldest
+// blocks; anchorWholeWhere among all, oldest first (it stops at the first
+// ones, so it is cheap while anchors exist — whole is for a caller that knows
+// they do: the migration counted a stored vector, or it is verified).
+var (
+	anchorWindowFrom = `(SELECT id FROM context_blocks ORDER BY created_at LIMIT ` + strconv.Itoa(AnchorWindow) + `) w JOIN context_blocks b ON b.id = w.id
+		 WHERE b.embedding_next IS NOT NULL AND b.embed_model_next = $1 AND NOT b.is_archived`
+	anchorWholeFrom = `context_blocks b
+		 WHERE b.embedding_next IS NOT NULL AND b.embed_model_next = $1 AND NOT b.is_archived`
+)
+
+// AnchorsExist reports whether the migration stored a vector of toModel —
+// in the window, and with whole in the whole table. It reads no vector (a
+// NULL test reads no TOAST).
+func AnchorsExist(ctx context.Context, q Querier, toModel string, whole bool) (bool, error) {
+	var ok bool
+	if err := q.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM `+anchorWindowFrom+`)`, toModel).Scan(&ok); err != nil {
+		return false, fmt.Errorf("embedmigration: anchors: %w", err)
+	}
+	if ok || !whole {
+		return ok, nil
+	}
+	if err := q.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM `+anchorWholeFrom+`)`, toModel).Scan(&ok); err != nil {
+		return false, fmt.Errorf("embedmigration: anchors: %w", err)
+	}
+	return ok, nil
+}
+
+// FindAnchor returns the oldest stored block of toModel whose block row b may
+// see — b's trust admits the block's sensitivity after floor (the scope's
+// sensitivity floor the arm applies when it sends the block): the space check
+// sends a block's text only where the arm would send it. It looks at the
+// window first, with whole at the whole table when the window has none the
+// row admits; it reads the text and the vector of that one block only. nil
+// when there is none.
+func FindAnchor(ctx context.Context, q Querier, toModel string, whole bool, b *backends.Backend,
+	floor func(backends.Sensitivity, string) backends.Sensitivity) (*Anchor, error) {
+	id, required, err := admittedAnchor(ctx, q, `SELECT b.id::text, b.sensitivity, b.scope FROM `+anchorWindowFrom+` ORDER BY b.created_at LIMIT $2`, toModel, b, floor)
+	if err != nil || (id == "" && !whole) {
+		return nil, err
+	}
+	if id == "" {
+		if id, required, err = admittedAnchor(ctx, q, `SELECT b.id::text, b.sensitivity, b.scope FROM `+anchorWholeFrom+` ORDER BY b.created_at LIMIT $2`, toModel, b, floor); err != nil || id == "" {
+			return nil, err
+		}
+	}
+	var title, content string
+	var v pgvector.Vector
+	if err := q.QueryRow(ctx,
+		`SELECT title, content, embedding_next FROM context_blocks WHERE id = $1::uuid AND embedding_next IS NOT NULL`, id,
+	).Scan(&title, &content, &v); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, nil // changed a moment ago: the next look finds another
+		}
+		return nil, fmt.Errorf("embedmigration: anchor %s: %w", id, err)
+	}
+	return &Anchor{BlockID: id, Required: required, Text: title + "\n\n" + content, Vec: v.Slice()}, nil
+}
+
+// admittedAnchor is the first of up to anchorCandidates candidate blocks
+// (id, sensitivity, scope) b's trust admits, with its floored sensitivity;
+// "" when none.
+func admittedAnchor(ctx context.Context, q Querier, sql, toModel string, b *backends.Backend,
+	floor func(backends.Sensitivity, string) backends.Sensitivity) (string, backends.Sensitivity, error) {
+	rows, err := q.Query(ctx, sql, toModel, anchorCandidates)
+	if err != nil {
+		return "", "", fmt.Errorf("embedmigration: anchors: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id, sens, scope string
+		if err := rows.Scan(&id, &sens, &scope); err != nil {
+			return "", "", fmt.Errorf("embedmigration: anchors: %w", err)
+		}
+		s := backends.Sensitivity(sens)
+		if floor != nil {
+			s = floor(s, scope)
+		}
+		if b.Trust.Allows(s) {
+			return id, s, nil
+		}
+	}
+	return "", "", rows.Err()
+}
+
+// SpaceCosine is the cosine between a row's vector of an anchor's text and
+// the anchor's stored vector.
+func SpaceCosine(a *Anchor, vec []float32) float64 {
+	if len(vec) != len(a.Vec) {
+		return 0
+	}
+	return cosine(vec, a.Vec)
+}
+
+// SameSpace reports whether a cosine of SpaceCosine places the row in the
+// stored vectors' space: from backends.EmbedEquivalenceThreshold on, the
+// threshold of the equivalence probe (two quantizations of one model measure
+// from 0.997 on, two models far below 0.99).
+func SameSpace(c float64) bool { return c >= backends.EmbedEquivalenceThreshold }
