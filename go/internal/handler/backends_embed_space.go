@@ -6,65 +6,101 @@
 package handler
 
 import (
+	"context"
 	"fmt"
 	"net/http"
+
+	"github.com/jackc/pgx/v5"
 
 	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/embedmigration"
 )
 
-// checkEmbedSpace judges an enabled row with an embed role (embed,
-// dream-embed) before it is written:
-//
-//   - a _global row whose embed role resolves to another model than the
-//     vector column holds (embedmigration.ServingModel: known once a re-embed
-//     migration exists) is refused with 422 — it would write that model's
-//     space into the column. The legitimate exception is a row proven
-//     equivalent to the column's model by the equivalence probe (its proof
-//     names that model as reference and the row's model as candidate): an
-//     alias of the same model, embedded under the same prefixes. Tenant rows
-//     embed their own tenant's blocks and are left to the confirm (M3).
-//   - a row whose embed model has no register row, while an enabled row
-//     serves a registered model with prefixes of its own, gets a warning: it
-//     embeds under the built-in prefixes, which is another space than that
-//     model's.
-//
-// Returns the warning, or false after writing the answer.
-func (h *ManageHandler) checkEmbedSpace(w http.ResponseWriter, r *http.Request, b *backends.Backend) (string, bool) {
-	if !b.Enabled {
-		return "", true
-	}
-	var models []string // the row's embed models, per role it carries
-	var roles []string
+// embedRolesOf is the row's embed roles (embed, dream-embed) and the model
+// each resolves to.
+func embedRolesOf(b *backends.Backend) (roles, models []string) {
 	for _, role := range equivEmbedRoles {
 		if b.HasRole(role) {
 			roles = append(roles, role)
 			models = append(models, embedModelFor(b, role))
 		}
 	}
+	return roles, models
+}
+
+// embedSpaceRefusals judges an enabled _global row with an embed role inside
+// the transaction that writes it: one whose embed role resolves to another
+// model than the vector column holds (embedmigration.ServingModel: known once
+// a re-embed migration exists) is refused — it would write that model's space
+// into the column. The legitimate exception is a row proven equivalent to the
+// column's model by the equivalence probe (its proof names that model as
+// reference and the row's model as candidate): an alias of the same model,
+// embedded under the same prefixes. Tenant rows embed their own tenant's
+// blocks and are left to the confirm (M3).
+//
+// The column's model is read after LOCK TABLE context_backends IN ROW
+// EXCLUSIVE MODE, which conflicts with the SHARE ROW EXCLUSIVE lock of the
+// confirm's and the rollback's swap: a swap that holds it is waited for and
+// its commit is seen, a swap that comes later waits for this write and reads
+// its row again (PR #638 review — decided before the transaction, a confirm
+// in between let an old-model row in after the swap). ROW EXCLUSIVE is the
+// lock the INSERT or UPDATE takes anyway; taking it first only moves it ahead
+// of the read.
+func embedSpaceRefusals(ctx context.Context, tx pgx.Tx, b *backends.Backend) ([]backends.FieldError, error) {
+	if !b.Enabled || (b.Scope != "" && b.Scope != backends.GlobalScope) {
+		return nil, nil
+	}
+	roles, models := embedRolesOf(b)
 	if len(roles) == 0 {
+		return nil, nil
+	}
+	if _, err := tx.Exec(ctx, `LOCK TABLE context_backends IN ROW EXCLUSIVE MODE`); err != nil {
+		return nil, fmt.Errorf("embed space: lock context_backends: %w", err)
+	}
+	serving, known, err := embedmigration.ServingModel(ctx, tx)
+	if err != nil || !known {
+		return nil, err
+	}
+	var errs []backends.FieldError
+	for i, m := range models {
+		if m != serving && !provenEquivalentTo(b, m, serving) {
+			errs = append(errs, backends.FieldError{Field: "model_map", Message: fmt.Sprintf(
+				"role %s embeds with %q, but the vector column holds %q (the latest re-embed migration) — this row would write another space into it; "+
+					"serve %q under that name, or prove the row equivalent to it (backend-test probe embed-equivalence)", roles[i], m, serving, serving)})
+		}
+	}
+	return errs, nil
+}
+
+// writeEmbedSpace answers embedSpaceRefusals inside a write's transaction:
+// false after writing the refusal (422) or the read's failure (500), and the
+// transaction rolls back.
+func writeEmbedSpace(w http.ResponseWriter, errs []backends.FieldError, err error) bool {
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": err.Error()})
+		return false
+	}
+	if len(errs) > 0 {
+		writeBackendValidation(w, errs)
+		return false
+	}
+	return true
+}
+
+// checkEmbedSpace is the warning half of the embed space check, before the
+// write: a row whose embed model has no register row, while an enabled row
+// serves a registered model with prefixes of its own, embeds under the
+// built-in prefixes, which is another space than that model's. The refusal
+// half runs in the write's transaction (embedSpaceRefusals).
+//
+// Returns the warning; it never refuses.
+func (h *ManageHandler) checkEmbedSpace(_ http.ResponseWriter, _ *http.Request, b *backends.Backend) (string, bool) {
+	if !b.Enabled {
 		return "", true
 	}
-	if b.Scope == "" || b.Scope == backends.GlobalScope {
-		serving, known, err := embedmigration.ServingModel(r.Context(), h.pool)
-		if err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": err.Error()})
-			return "", false
-		}
-		if known {
-			var errs []backends.FieldError
-			for i, m := range models {
-				if m != serving && !provenEquivalentTo(b, m, serving) {
-					errs = append(errs, backends.FieldError{Field: "model_map", Message: fmt.Sprintf(
-						"role %s embeds with %q, but the vector column holds %q (the latest re-embed migration) — this row would write another space into it; "+
-							"serve %q under that name, or prove the row equivalent to it (backend-test probe embed-equivalence)", roles[i], m, serving, serving)})
-				}
-			}
-			if len(errs) > 0 {
-				writeBackendValidation(w, errs)
-				return "", false
-			}
-		}
+	_, models := embedRolesOf(b)
+	if len(models) == 0 {
+		return "", true
 	}
 	reg := h.backendPool.EmbedProfiles()
 	prefixed := servedPrefixedModel(h.backendPool.Snapshot(), reg)

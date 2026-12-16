@@ -619,9 +619,15 @@ func (h *ManageHandler) handleBackendCreate(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
+	if backendWriteBeforeTxHook != nil {
+		backendWriteBeforeTxHook()
+	}
 	by := actorID(r)
 	var id string
 	if !answeredTx(ctx, h.pool, func(stage string, err error) { writeBackendTxFailure(w, r, "backend-create", stage, err) }, func(tx pgx.Tx) bool {
+		if errs, err := embedSpaceRefusals(ctx, tx, b); !writeEmbedSpace(w, errs, err) {
+			return false
+		}
 		var err error
 		id, err = store.CreateBackend(ctx, tx, b, by)
 		if err != nil {
@@ -651,6 +657,11 @@ func (h *ManageHandler) handleBackendCreate(w http.ResponseWriter, r *http.Reque
 	}
 	writeJSON(w, http.StatusOK, resp)
 }
+
+// backendWriteBeforeTxHook runs between the gates of backend-create and its
+// transaction — a test seam for a cutover in that window (PR #638 review);
+// nil in production.
+var backendWriteBeforeTxHook func()
 
 // isBrakeOnly reports whether an update payload is exactly {"enabled": false}
 // — the instant brake (§F-ops). It changes neither target nor key nor any
@@ -833,6 +844,9 @@ func (h *ManageHandler) handleBackendUpdate(w http.ResponseWriter, r *http.Reque
 		// Store-layer scope gate (fail-closed backstop, §5.5): nil for a server-
 		// admin, []string{ar.HomeScope} for a tenant-admin. A foreign row matches
 		// zero rows atomically → found=false → 404 (no TOCTOU, no second call path).
+		if errs, err := embedSpaceRefusals(ctx, tx, &next); !writeEmbedSpace(w, errs, err) {
+			return false
+		}
 		found, err := store.UpdateBackend(ctx, tx, &next, by, backendWriteScopes(ar))
 		if err != nil {
 			writeBackendStoreError(w, r, "backend-update", err)
