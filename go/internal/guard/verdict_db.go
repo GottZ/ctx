@@ -590,12 +590,18 @@ func applyVerdictArchive(ctx context.Context, tx pgx.Tx, set *blocktype.Set, pla
 
 // verdictLinkSQL writes the verdict's link ($1 N, $2 C, $3 scope, $4 the
 // confidence, $5 metadata): pinned, so a dream batch's replace sweep keeps
-// it; an existing link of the pair is left as it is (a dream link or a
-// person's — the verdict adds, it never rewrites).
+// it. An existing link of the pair keeps its relationship and confidence: a
+// pinned one (a person's, a declaration, the verdict's own) is left as it
+// is, a supersedes guess too (pinned, it would hide C); any other dream
+// link is pinned and marked as the verdict's (review F4 of the C1–C6 wave:
+// left unpinned, the next dream cycle without the pair swept the only link
+// away).
 const verdictLinkSQL = `INSERT INTO context_dream_links
 		(source_block_id, target_block_id, relationship, confidence, raw_confidence, scope, metadata, pinned)
 	VALUES ($1::uuid, $2::uuid, 'topical', $4::real, $4::real, $3, $5::jsonb, true)
-	ON CONFLICT (source_block_id, target_block_id) DO NOTHING`
+	ON CONFLICT (source_block_id, target_block_id) DO UPDATE SET pinned = true,
+		metadata = COALESCE(context_dream_links.metadata, '{}'::jsonb) || EXCLUDED.metadata
+	WHERE NOT context_dream_links.pinned AND context_dream_links.relationship <> 'supersedes'`
 
 // applyVerdictKeep keeps N: links for the pairs that link, status clean.
 func applyVerdictKeep(ctx context.Context, tx pgx.Tx, set *blocktype.Set, plan VerdictPlan, scope, typeName string) error {
@@ -783,6 +789,11 @@ func DeferVerdict(ctx context.Context, q pgxdb.Execer, blockID string, base time
 	// before least() caps it, and from 34 attempts on 15 minutes × 2^(n-1)
 	// left the interval range (22008) — the pause was never written and the
 	// block was judged again on every pass (review B5 of #635, round 2).
+	// Counted attempts (n) and uncounted waits (w) both double the pause and
+	// order the pick (verdictPendingSQL), so a block no model can be asked
+	// about falls back behind new blocks and waits up to verdictPauseMax
+	// between tries; only n exhausts it (review F3 of the C1–C6 wave: waits
+	// stayed at 0 attempts and took the head of every pick).
 	if _, err := q.Exec(ctx, `UPDATE context_blocks
 		SET metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object(
 			'guard_verdict_attempts', a.n,
@@ -790,11 +801,6 @@ func DeferVerdict(ctx context.Context, q pgxdb.Execer, blockID string, base time
 			'guard_verdict_retry_at', to_char((now() + least($2::interval * power(2, least(greatest(a.n + a.w - 1, 0), $5::int)), $3::interval)) AT TIME ZONE 'UTC',
 				'YYYY-MM-DD"T"HH24:MI:SS"Z"'),
 			'guard_verdict_deferred', $4::text)
-	// Counted attempts (n) and uncounted waits (w) both double the pause and
-	// order the pick (verdictPendingSQL), so a block no model can be asked
-	// about falls back behind new blocks and waits up to verdictPauseMax
-	// between tries; only n exhausts it (review F3 of the C1–C6 wave: waits
-	// stayed at 0 attempts and took the head of every pick).
 		FROM (SELECT least(greatest(`+store.GuardVerdictAttemptsSQL("metadata")+`, 0), $6::int) + CASE WHEN $7::boolean THEN 1 ELSE 0 END AS n,
 		             least(greatest(`+store.GuardVerdictWaitsSQL("metadata")+`, 0), $8::int) + CASE WHEN $7::boolean THEN 0 ELSE 1 END AS w
 		        FROM context_blocks WHERE id = $1::uuid) a
@@ -808,16 +814,16 @@ func DeferVerdict(ctx context.Context, q pgxdb.Execer, blockID string, base time
 // verdictPauseMax caps the doubling pause of DeferVerdict.
 const verdictPauseMax = 24 * time.Hour
 
+// verdictWaitsMax bounds the stored count of uncounted waits; past
+// verdictPauseDoublings it changes no pause, only keeps the integer small.
+const verdictWaitsMax = 1000
+
 // verdictPauseDoublings bounds the exponent of the pause: 2^10 times any base
 // the pass uses (2 or 15 minutes) is past verdictPauseMax already.
 const verdictPauseDoublings = 10
 
 // VerdictAttemptsMax is how many counted attempts — each with a model
 // asked — a waiting block gets: the pick leaves a block with this many alone
-// verdictWaitsMax bounds the stored count of uncounted waits; past
-// verdictPauseDoublings it changes no pause, only keeps the integer small.
-const verdictWaitsMax = 1000
-
 // (review B6 of #635, round 2: a pair that never yields a verdict must not
 // cost calls for good). With the doubling pause that is about nine days of
 // retries after a 15-minute base, about a week after the 2-minute stale
