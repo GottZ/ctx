@@ -183,7 +183,7 @@ func judgeWaitingBlock(ctx context.Context, pool *pgxpool.Pool, r *Router, set *
 			cands = append(cands, c)
 		}
 	}
-	plan := guard.VerdictPlan{BlockID: id, ContentHash: n.ContentHash, Archive: -1}
+	plan := guard.VerdictPlan{BlockID: id, Block: n.State(), ContentHash: n.ContentHash, Archive: -1}
 	if len(cands) > 0 {
 		cids := make([]string, len(cands))
 		for i, c := range cands {
@@ -253,7 +253,7 @@ var errVerdictNoAnswer = errors.New("dream: guard verdict: no readable letter")
 // model in the order N, C — and, when that answer would archive, again in the
 // order C, N.
 func judgePair(ctx context.Context, pool *pgxpool.Pool, r *Router, n, c *guard.VerdictBlock, linked bool) (guard.PairVerdict, error) {
-	p := guard.PairVerdict{CandidateID: c.ID, Similarity: c.Similarity, Detail: map[string]any{}}
+	p := guard.PairVerdict{CandidateID: c.ID, Candidate: c.State(), Similarity: c.Similarity, Detail: map[string]any{}}
 	if kind := guard.VerdictShortcut(n, c); kind != "" && !linked {
 		p.Verdict, p.Action, p.Source = kind, guard.VerdictActionArchive, guard.VerdictSourceShortcut
 		p.Detail["shortcut"] = kind

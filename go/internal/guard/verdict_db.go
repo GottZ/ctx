@@ -61,6 +61,7 @@ type VerdictBlock struct {
 	Sensitivity  string
 	Tags         []string
 	CreatedAt    time.Time
+	UpdatedAt    time.Time
 	SupersededBy string
 	Origin       VerdictOrigin
 	Links        []VerdictLink
@@ -140,7 +141,7 @@ func PickVerdictPending(ctx context.Context, q pgxdb.Querier, scopes, checkTypes
 
 // verdictBlocksSQL loads blocks with their references in one statement.
 var verdictBlocksSQL = `SELECT b.id::text, b.scope, b.type_name, b.category, b.title, b.content, b.content_hash,
-	       COALESCE(b.sensitivity, ''), COALESCE(b.tags, '{}'), b.created_at, COALESCE(b.superseded_by::text, ''),
+	       COALESCE(b.sensitivity, ''), COALESCE(b.tags, '{}'), b.created_at, b.updated_at, COALESCE(b.superseded_by::text, ''),
 	       COALESCE(b.metadata->>'source', ''), COALESCE(b.metadata->>'source_kind', ''), COALESCE(b.metadata->>'platform', ''),
 	       COALESCE(b.metadata->>'evidence_date', ''), COALESCE(b.metadata->>'root_session_id', ''),
 	       COALESCE(b.metadata->>'part', ''), COALESCE(b.metadata->>'parts', ''),
@@ -181,7 +182,7 @@ func LoadVerdictBlocks(ctx context.Context, q pgxdb.Querier, ids []string) (map[
 			links []byte
 		)
 		if err := rows.Scan(&b.ID, &b.Scope, &b.TypeName, &b.Category, &b.Title, &b.Content, &b.ContentHash,
-			&b.Sensitivity, &b.Tags, &b.CreatedAt, &b.SupersededBy,
+			&b.Sensitivity, &b.Tags, &b.CreatedAt, &b.UpdatedAt, &b.SupersededBy,
 			&b.Origin.Source, &b.Origin.Kind, &b.Origin.Platform, &b.Origin.EvidenceDate, &b.Origin.Session,
 			&b.Origin.Part, &b.Origin.Parts, &links); err != nil {
 			return nil, fmt.Errorf("guard: verdict blocks scan: %w", err)
@@ -273,18 +274,36 @@ func VerdictNeighbours(ctx context.Context, pool pgxdb.Beginner, set *blocktype.
 // PairVerdict is the verdict on one pair (N, candidate).
 type PairVerdict struct {
 	CandidateID string
-	Similarity  float64
-	Verdict     string
-	Action      string
-	Source      string
+	// Candidate is C as the verdict was given on it: ApplyVerdict writes only
+	// while C still stands so (review H3).
+	Candidate  VerdictState
+	Similarity float64
+	Verdict    string
+	Action     string
+	Source     string
 	// Detail is the audit record of the pair: probabilities per order,
 	// model, backend, prompt identity, shortcut kind, references shown.
 	Detail map[string]any
 }
 
+// VerdictState is the part of a block a verdict was given on: a write that
+// finds the block otherwise is stale (ErrVerdictStale) and the block is
+// judged again (review H3/M1 of #635).
+type VerdictState struct {
+	Scope, ContentHash, Title, TypeName string
+	UpdatedAt                           time.Time
+}
+
+// State is b's VerdictState.
+func (b *VerdictBlock) State() VerdictState {
+	return VerdictState{Scope: b.Scope, ContentHash: b.ContentHash, Title: b.Title, TypeName: b.TypeName, UpdatedAt: b.UpdatedAt}
+}
+
 // VerdictPlan is what the pass decided for one waiting block.
 type VerdictPlan struct {
-	BlockID     string
+	BlockID string
+	// Block is N as the verdict was given on it.
+	Block       VerdictState
 	ContentHash string
 	// Pairs are every judged candidate, most similar first.
 	Pairs []PairVerdict
@@ -302,7 +321,16 @@ var ErrVerdictStale = errors.New("guard: verdict stale")
 const verdictLockSQL = `SELECT scope, type_name FROM context_blocks
 	WHERE id = $1::uuid AND content_hash = $2 AND NOT is_archived AND guard_status = 'needs_review'
 	  AND NOT (COALESCE(metadata, '{}'::jsonb) ? 'guard_resolution')
+	  AND title = $3 AND type_name = $4 AND scope = $5 AND updated_at = $6 AND NOT embedding_stale
 	FOR NO KEY UPDATE SKIP LOCKED`
+
+// verdictCandidateLockSQL re-reads a judged candidate under a share lock (a
+// writer of C waits for the verdict's short transaction; one that holds C
+// already makes the verdict stale): live, in N's scope, as judged.
+const verdictCandidateLockSQL = `SELECT true FROM context_blocks
+	WHERE id = $1::uuid AND NOT is_archived AND scope = $2
+	  AND content_hash = $3 AND title = $4 AND type_name = $5 AND updated_at = $6
+	FOR SHARE SKIP LOCKED`
 
 // verdictMetaSQL is the guard_verdict object a written verdict leaves on the
 // block ($1 verdict, $2 action, $3 candidate or ”, $4 source, $5 detail).
@@ -346,7 +374,9 @@ func ApplyVerdict(ctx context.Context, pool interface {
 			return err
 		}
 		var lockedScope, typeName string
-		if err := tx.QueryRow(ctx, verdictLockSQL, plan.BlockID, plan.ContentHash).Scan(&lockedScope, &typeName); err != nil {
+		b := plan.Block
+		if err := tx.QueryRow(ctx, verdictLockSQL, plan.BlockID, plan.ContentHash, b.Title, b.TypeName, b.Scope, b.UpdatedAt).
+			Scan(&lockedScope, &typeName); err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
 				return ErrVerdictStale
 			}
@@ -354,6 +384,18 @@ func ApplyVerdict(ctx context.Context, pool interface {
 		}
 		if lockedScope != scope {
 			return ErrVerdictStale // moved between the two reads: the next pass decides in its new scope
+		}
+		// Every judged candidate as it was judged, in N's scope (review H3).
+		for _, p := range plan.Pairs {
+			c := p.Candidate
+			var ok bool
+			err := tx.QueryRow(ctx, verdictCandidateLockSQL, p.CandidateID, scope, c.ContentHash, c.Title, c.TypeName, c.UpdatedAt).Scan(&ok)
+			if errors.Is(err, pgx.ErrNoRows) || (err == nil && c.Scope != scope) {
+				return ErrVerdictStale
+			}
+			if err != nil {
+				return fmt.Errorf("guard: apply verdict: candidate: %w", err)
+			}
 		}
 		if plan.Archive >= 0 {
 			if err := applyVerdictArchive(ctx, tx, set, plan, typeName); err != nil {

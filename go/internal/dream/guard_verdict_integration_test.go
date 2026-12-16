@@ -565,3 +565,48 @@ func TestGuardVerdict_OtherScopeIsNoCandidate(t *testing.T) {
 		t.Fatalf("N judged against a block of another scope: %+v, calls %d", n, len(*calls))
 	}
 }
+
+// TestGuardVerdict_ChangeDuringTheCallMakesItStale: a write to C (content,
+// scope) or to N (title) between the load and the write — through the
+// production write path, from inside the model call — leaves the verdict
+// unwritten; the block waits for the next pass (review H3/M1).
+func TestGuardVerdict_ChangeDuringTheCallMakesItStale(t *testing.T) {
+	ctx := context.Background()
+	for name, change := range map[string]func(t *testing.T, pool *pgxpool.Pool){
+		"C rewritten": func(t *testing.T, pool *pgxpool.Pool) {
+			c := "Erledigt; der alte Inhalt gilt nicht mehr und wurde entfernt."
+			if b, _, err := store.UpdateBlock(ctx, pool, gvOld, store.UpdateBlockData{Content: &c}, []string{"private"}); err != nil || b == nil {
+				t.Errorf("update C: %v %v", b, err)
+			}
+		},
+		"C moved": func(t *testing.T, pool *pgxpool.Pool) {
+			sc := "work"
+			if b, _, err := store.UpdateBlock(ctx, pool, gvOld, store.UpdateBlockData{Scope: &sc}, []string{"private", "work"}); err != nil || b == nil {
+				t.Errorf("move C: %v %v", b, err)
+			}
+		},
+		"N retitled": func(t *testing.T, pool *pgxpool.Pool) {
+			ti := "Messung Guard 2026-12-02 (eigene Messreihe)"
+			if b, _, err := store.UpdateBlock(ctx, pool, gvNew, store.UpdateBlockData{Title: &ti}, []string{"private"}); err != nil || b == nil {
+				t.Errorf("update N: %v %v", b, err)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			pool := testdb.SetupTestDB(t)
+			gvSeed(t, pool)
+			n := 0
+			mockChatJSON(t, func(_ context.Context, _, _, _ string, _ *bool, _, _ string, _ llm.Options, _ time.Duration) (*llm.ChatResponse, error) {
+				n++
+				if n == 1 {
+					change(t, pool)
+				}
+				return gvLetter("A"), nil
+			})
+			st := gvRun(t, pool)
+			if s := gvRead(t, pool, gvNew); s.archived || st.Stale != 1 {
+				t.Fatalf("verdict written on a changed pair: N %+v, stats %+v", s, st)
+			}
+		})
+	}
+}
