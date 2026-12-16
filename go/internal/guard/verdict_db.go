@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"time"
 
@@ -594,6 +595,32 @@ func writeVerdictAudit(ctx context.Context, tx pgx.Tx, blockID string, p PairVer
 	return nil
 }
 
+// VerdictDeferReason is why a block still waits for its verdict, the value of
+// metadata.guard_verdict_deferred: one of a fixed set of codes, never a text
+// of the backend's — an error answer can quote the prompt (a 400 that echoes
+// the input) or name an internal address, and the key is block metadata every
+// reader of the block gets (review B2 of #635, round 2). The full error goes
+// to the server log only, sealed (no byte of the backend's answer).
+type VerdictDeferReason string
+
+// The reasons; store.GuardVerdictDeferCodes is the same set, for the read
+// paths that drop any other value.
+const (
+	// VerdictDeferBackend: the chain gave no answer — no eligible backend, a
+	// wire error, a timeout.
+	VerdictDeferBackend VerdictDeferReason = "backend"
+	// VerdictDeferCut: the answer stopped at the token cap.
+	VerdictDeferCut VerdictDeferReason = "cut"
+	// VerdictDeferNoLetter: the answer holds no readable letter.
+	VerdictDeferNoLetter VerdictDeferReason = "no_letter"
+	// VerdictDeferStale: the pair changed while it was judged, or another
+	// transaction held it at the write.
+	VerdictDeferStale VerdictDeferReason = "stale"
+	// VerdictDeferStore: reading the pair or writing the verdict failed in
+	// the database.
+	VerdictDeferStore VerdictDeferReason = "store"
+)
+
 // DeferVerdict leaves a block waiting and pauses it (review M5): the model
 // gave no readable verdict (no chain, a wire error, an answer without a
 // letter, an answer cut at the cap) — counted, the pause doubling from base
@@ -601,8 +628,12 @@ func writeVerdictAudit(ctx context.Context, tx pgx.Tx, blockID string, p PairVer
 // judged (stale: base, not counted). Nothing else about the block changes; it
 // stays visible and flagged, and the pick takes blocks with fewer attempts
 // first, so a pair that keeps failing never holds the new ones back. A block
-// no longer waiting is left alone.
-func DeferVerdict(ctx context.Context, q pgxdb.Execer, blockID string, base time.Duration, counted bool, reason string) error {
+// no longer waiting is left alone. reason is stored as it is: one of the
+// VerdictDeferReason codes, anything else is refused.
+func DeferVerdict(ctx context.Context, q pgxdb.Execer, blockID string, base time.Duration, counted bool, reason VerdictDeferReason) error {
+	if !slices.Contains(store.GuardVerdictDeferCodes, string(reason)) {
+		return fmt.Errorf("guard: defer verdict: %q is no reason code", reason)
+	}
 	inc := 0
 	if counted {
 		inc = 1
@@ -617,7 +648,7 @@ func DeferVerdict(ctx context.Context, q pgxdb.Execer, blockID string, base time
 		                   THEN (metadata->>'guard_verdict_attempts')::int ELSE 0 END) + $2::int AS n
 		        FROM context_blocks WHERE id = $1::uuid) a
 		WHERE id = $1::uuid AND guard_status = 'needs_review' AND NOT is_archived`,
-		blockID, inc, base.String(), verdictPauseMax.String(), reason); err != nil {
+		blockID, inc, base.String(), verdictPauseMax.String(), string(reason)); err != nil {
 		return fmt.Errorf("guard: defer verdict: %w", err)
 	}
 	return nil

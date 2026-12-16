@@ -1589,10 +1589,16 @@ func ResolveBlockID(ctx context.Context, pool *pgxpool.Pool, idOrPrefix string, 
 // whose metadata carries no guard_matched_id pass through untouched, and the
 // matched-block lookup is a primary-key probe (one row per returned block;
 // guardMatchedIDSQL, which the guard list reads the key with as well).
+//
+// A guard_verdict_deferred that is no code (guardDeferLegacySQL, the first
+// form of the verdict pass stored the backend's error text) is dropped for
+// every reader, the match readable or not.
 func guardRedactedMetadataSQL(scopesParam string) string {
 	return `CASE WHEN context_blocks.metadata ? 'guard_matched_id' AND NOT ` +
 		guardMatchReadableSQL("context_blocks.metadata", scopesParam) + `
-		THEN context_blocks.metadata - ` + guardVerdictKeysSQL + ` ELSE context_blocks.metadata END AS metadata`
+		THEN context_blocks.metadata - ` + guardVerdictKeysSQL + `
+		WHEN ` + guardDeferLegacySQL("context_blocks.metadata") + `
+		THEN context_blocks.metadata - 'guard_verdict_deferred' ELSE context_blocks.metadata END AS metadata`
 }
 
 // GetBlock retrieves a single block by ID, filtered by allowed scopes plus the

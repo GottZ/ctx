@@ -141,7 +141,7 @@ func RunGuardVerdicts(ctx context.Context, pool *pgxpool.Pool, r *Router, set *b
 			st.Archived++
 		case errors.Is(err, guard.ErrVerdictStale):
 			st.Stale++
-			_ = guard.DeferVerdict(ctx, pool, id, guardVerdictStalePause, false, "stale")
+			_ = guard.DeferVerdict(ctx, pool, id, guardVerdictStalePause, false, guard.VerdictDeferStale)
 		case errors.Is(err, errVerdictDeferred):
 			st.Deferred++
 		default:
@@ -213,8 +213,11 @@ func judgeWaitingBlock(ctx context.Context, pool *pgxpool.Pool, r *Router, set *
 			}
 			p, err := judgePair(ctx, pool, r, n, cb, linked)
 			if err != nil {
-				_ = guard.DeferVerdict(ctx, pool, id, guardVerdictRetryPause, true, err.Error())
-				slog.Warn("dream: guard verdict deferred", "block_id", id, "candidate", c.ID, "error", err)
+				reason := verdictDeferReason(err)
+				_ = guard.DeferVerdict(ctx, pool, id, guardVerdictRetryPause, true, reason)
+				// The error is sealed (chatSealed): class and status, no byte
+				// of the backend's answer, which can quote the prompt.
+				slog.Warn("dream: guard verdict deferred", "block_id", id, "candidate", c.ID, "reason", string(reason), "error", err)
 				return errVerdictDeferred
 			}
 			plan.Pairs = append(plan.Pairs, p)
@@ -243,6 +246,19 @@ func without(list []guard.VerdictNeighbour, id string) []guard.VerdictNeighbour 
 		}
 	}
 	return out
+}
+
+// verdictDeferReason is the code a failed pair leaves on the block
+// (guard.VerdictDeferReason): never the error's text.
+func verdictDeferReason(err error) guard.VerdictDeferReason {
+	switch {
+	case errors.Is(err, errVerdictCut):
+		return guard.VerdictDeferCut
+	case errors.Is(err, errVerdictNoAnswer):
+		return guard.VerdictDeferNoLetter
+	default:
+		return guard.VerdictDeferBackend
+	}
 }
 
 // errVerdictCut: the answer stopped at the token cap — no verdict.
@@ -374,7 +390,7 @@ func askVerdict(ctx context.Context, pool *pgxpool.Pool, r *Router, n, c *guard.
 	opts := llm.DecideThinkingOptions(guardVerdictMaxTokens)
 	opts.Caller = GuardVerdictPipeline
 	start := time.Now()
-	resp, served, attempts, err := r.chatPlain(ctx, backends.RoleDream, required, system, user, opts, guardVerdictTimeout)
+	resp, served, attempts, err := r.chatSealed(ctx, backends.RoleDream, required, system, user, opts, guardVerdictTimeout)
 	entry.Duration = time.Since(start)
 	entry.Err = err
 	r.applyChainTelemetry(entry, backends.RoleDream, required, served, resp, attempts, err)
