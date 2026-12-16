@@ -149,12 +149,12 @@ func RegisterModel(ctx context.Context, q Querier, p ModelParams, servedBy []str
 // Cost: one EXISTS over context_blocks without an index on the labels. It
 // stops at the first vector under the name; without one it reads the whole
 // heap (about 13 GB at 10 million blocks of today's row width). The caller
-// runs it inside its register transaction but before the lock on
-// context_backends, so backend writes and a cutover do not wait for it; it
-// runs only for a document prefix other than the built-in one. A row that
-// started serving the model after this read and stored a vector before the
-// lock is seen there by the served-by check, unless it was gone again by
-// then.
+// runs it before its register transaction, on the pool: inside, it would
+// hold context_blocks while the lock on context_backends waits, the opposite
+// order of the cutover's swap (deadlock). It runs only for a document prefix
+// other than the built-in one. A row that started serving the model after
+// this read and stored a vector before the register's lock is seen there by
+// the served-by check, unless it was gone again by then.
 func CheckStoredVectors(ctx context.Context, q Querier, p ModelParams) error {
 	if err := p.validate(); err != nil {
 		return err

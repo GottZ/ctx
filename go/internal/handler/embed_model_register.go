@@ -95,19 +95,15 @@ func embedModelUses(rows []backends.Backend) map[string][]string {
 // yet let prefixes onto a model already serving under the built-in pair).
 // The lock is taken before the register row is written; the backend writes
 // and the swap read context_embed_models at most, so no lock order closes a
-// cycle. lock_timeout bounds the wait like the swap's. before, when set, runs
-// in the transaction ahead of the lock: a read that may take long (register's
-// look at the stored vectors, embedmigration.CheckStoredVectors) does not
-// hold backend writes and a cutover off.
-func registerWrite(ctx context.Context, db *pgxpool.Pool, model string, before func(tx pgx.Tx) error, write func(tx pgx.Tx, servedBy []string) error) error {
+// cycle. lock_timeout bounds the wait like the swap's. The transaction reads
+// no other table before the lock: a read of context_blocks there would hold
+// ACCESS SHARE on it while waiting for context_backends — the opposite order
+// of the swap, which locks context_backends first and context_blocks after
+// (deadlock, harrier wave 1c review).
+func registerWrite(ctx context.Context, db *pgxpool.Pool, model string, write func(tx pgx.Tx, servedBy []string) error) error {
 	return pgxdb.Write(ctx, db, pgxdb.Stages{Begin: "embed register: begin", Commit: "embed register: commit"}, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, `SET LOCAL lock_timeout = '5s'`); err != nil {
 			return fmt.Errorf("embed register: set lock_timeout: %w", err)
-		}
-		if before != nil {
-			if err := before(tx); err != nil {
-				return err
-			}
 		}
 		if _, err := tx.Exec(ctx, `LOCK TABLE context_backends IN SHARE ROW EXCLUSIVE MODE`); err != nil {
 			return fmt.Errorf("embed register: lock context_backends: %w", err)
@@ -136,6 +132,10 @@ func registerWrite(ctx context.Context, db *pgxpool.Pool, model string, before f
 		return write(tx, embedModelServedBy(bs, model))
 	})
 }
+
+// registerAfterScanHook runs in a register between its look at the stored
+// vectors and its transaction — a test seam; nil in production.
+var registerAfterScanHook func()
 
 // embedModelServedBy names the rows that embed with model under an embed or
 // dream-embed role today — the vectors they stored were made with the
@@ -175,12 +175,20 @@ func (h *ManageHandler) handleEmbedMigrationRegister(w http.ResponseWriter, r *h
 		Matryoshka: d.Matryoshka, Quantization: d.Quantization, Notes: d.Notes,
 		QueryPrefix: d.QueryPrefix, DocumentPrefix: d.DocumentPrefix,
 	}
-	err := registerWrite(ctx, h.pool, d.ModelKey, func(tx pgx.Tx) error {
-		return embedmigration.CheckStoredVectors(ctx, tx, params)
-	}, func(tx pgx.Tx, servedBy []string) (err error) {
-		m, err = embedmigration.RegisterModel(ctx, tx, params, servedBy)
-		return err
-	})
+	// The look at the stored vectors runs before the register's
+	// transaction, on the pool: it may read the whole table, and inside the
+	// transaction it would hold context_blocks while the lock on
+	// context_backends waits (see registerWrite).
+	err := embedmigration.CheckStoredVectors(ctx, h.pool, params)
+	if err == nil {
+		if registerAfterScanHook != nil {
+			registerAfterScanHook()
+		}
+		err = registerWrite(ctx, h.pool, d.ModelKey, func(tx pgx.Tx, servedBy []string) (err error) {
+			m, err = embedmigration.RegisterModel(ctx, tx, params, servedBy)
+			return err
+		})
+	}
 	if err != nil {
 		switch {
 		case errors.Is(err, embedmigration.ErrModelAlreadyRegistered):
@@ -239,7 +247,7 @@ func (h *ManageHandler) handleEmbedMigrationQueryPrefix(w http.ResponseWriter, r
 		return
 	}
 	var m *embedmigration.RegisteredModel
-	err := registerWrite(ctx, h.pool, d.ModelKey, nil, func(tx pgx.Tx, servedBy []string) (err error) {
+	err := registerWrite(ctx, h.pool, d.ModelKey, func(tx pgx.Tx, servedBy []string) (err error) {
 		m, err = embedmigration.SetQueryPrefix(ctx, tx, d.ModelKey, prefix, servedBy)
 		return err
 	})
