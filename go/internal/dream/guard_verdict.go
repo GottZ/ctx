@@ -231,6 +231,9 @@ func without(list []guard.VerdictNeighbour, id string) []guard.VerdictNeighbour 
 	return out
 }
 
+// errVerdictCut: the answer stopped at the token cap — no verdict.
+var errVerdictCut = errors.New("dream: guard verdict: answer cut at the token cap")
+
 // errVerdictNoAnswer: the call answered, but with no letter to read.
 var errVerdictNoAnswer = errors.New("dream: guard verdict: no readable letter")
 
@@ -351,6 +354,12 @@ func askVerdict(ctx context.Context, pool *pgxpool.Pool, r *Router, n, c *guard.
 	}
 	if err != nil {
 		return verdictAnswer{}, fmt.Errorf("dream: guard verdict: %w", err)
+	}
+	if resp.FinishReason == "length" {
+		// Cut at the cap, most likely inside the thinking: whatever letter
+		// the read-out finds is no answer (review M4).
+		entry.Err = errVerdictCut
+		return verdictAnswer{}, errVerdictCut
 	}
 	d, err := llm.Decide(resp, guardVerdictLabels)
 	if errors.Is(err, llm.ErrNoLogprobs) {

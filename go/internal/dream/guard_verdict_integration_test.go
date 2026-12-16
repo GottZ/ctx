@@ -418,3 +418,18 @@ func TestGuardVerdict_PersonUndoesAnArchive(t *testing.T) {
 		t.Fatalf("keep brought back a cosine archive: %+v", b)
 	}
 }
+
+// TestGuardVerdict_CutAnswerIsNoVerdict: an answer that stopped at the token
+// cap is no verdict, whatever letter its tokens hold — the block waits
+// (review M4).
+func TestGuardVerdict_CutAnswerIsNoVerdict(t *testing.T) {
+	pool := testdb.SetupTestDB(t)
+	gvSeed(t, pool)
+	cut := gvLetter("A")
+	cut.FinishReason = "length"
+	gvSeam(t, cut)
+	st := gvRun(t, pool)
+	if n := gvRead(t, pool, gvNew); n.archived || n.status != "needs_review" || st.Deferred != 1 {
+		t.Fatalf("N after a cut answer: %+v (stats %+v), want waiting", n, st)
+	}
+}

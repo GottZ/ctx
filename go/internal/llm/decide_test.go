@@ -300,3 +300,23 @@ func TestChatOpenAI_DecideAfterThinkingReadsTheAnswerToken(t *testing.T) {
 		}
 	}
 }
+
+// TestChatOpenAI_ReasoningContentIsAThought: SGLang and vLLM name the trace
+// reasoning_content; an answer that carries one thought, even when the token
+// list has no "</think>" (review M4).
+func TestChatOpenAI_ReasoningContentIsAThought(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"F","reasoning_content":"N fehlt C nichts"},"finish_reason":"stop",
+			"logprobs":{"content":[{"token":"F","logprob":-0.01,"top_logprobs":[{"token":"F","logprob":-0.01}]}]}}],
+			"usage":{"completion_tokens":5,"prompt_tokens":420}}`))
+	}))
+	t.Cleanup(srv.Close)
+	b := backends.Backend{Host: srv.URL, Protocol: backends.ProtocolOpenAI, Model: "m", Trust: backends.TrustFull}
+	resp, err := Chat(context.Background(), b, "sys", "usr", DecideThinkingOptions(64), 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !resp.Thought {
+		t.Fatal("Thought = false for an answer with reasoning_content")
+	}
+}

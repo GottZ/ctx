@@ -272,6 +272,10 @@ type openAIChatResponse struct {
 			Role      string `json:"role"`
 			Content   string `json:"content"`
 			Reasoning string `json:"reasoning"`
+			// ReasoningContent is the trace under the name SGLang and vLLM
+			// with a reasoning parser use. Read for Thought only: the
+			// content fallback above keeps to the reasoning field.
+			ReasoningContent string `json:"reasoning_content"`
 		} `json:"message"`
 		// FinishReason is the OpenAI stop reason of this choice — the same
 		// field the SSE path reads per delta (stream.go). Only choice 0 is
@@ -483,7 +487,7 @@ func chatOpenAI(ctx context.Context, b backends.Backend, systemPrompt, userPromp
 		PromptTokens: result.Usage.PromptTokens,
 		FinishReason: result.Choices[0].FinishReason,
 	}
-	out.Thought = choice.Reasoning != ""
+	out.Thought = choice.Reasoning != "" || choice.ReasoningContent != ""
 	if lp := result.Choices[0].Logprobs; lp != nil {
 		var thought bool
 		out.TopLogprobs, thought = decideLogprobs(lp.Content, opts.DecideAfterThinking)
