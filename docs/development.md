@@ -137,7 +137,7 @@ exactly that error (`wait for reaper …: context deadline exceeded`), logging
 before, and a second failure names both attempts.
 
 **Integration tests against the production image.** `CTX_TEST_PG_IMAGE` names
-the image `internal/testdb` starts; unset, it is `timescale/timescaledb-ha:pg18`,
+the image `internal/testdb` starts; unset, it is `timescale/timescaledb-ha:pg18.6-ts2.31.0-r598.1`,
 the image of CI's per-PR integration jobs. Set to `pgvector-timescaledb:pg18`
 (built from `db-image/`, the image a deployment runs), any integration package
 runs against the production image. `testdb` takes the name as given, without a
@@ -210,9 +210,9 @@ the Actions tab.
 The two images differ in more than their versions, and plan and cost pins see
 the difference:
 
-| | `timescale/timescaledb-ha:pg18` (CI) | `pgvector-timescaledb:pg18` (production) |
+| | `timescale/timescaledb-ha:pg18.6-ts2.31.0-r598.1` (CI) | `pgvector-timescaledb:pg18` (production) |
 |---|---|---|
-| Versions | PostgreSQL 18.7, TimescaleDB 2.32.1 on 2026-11-22 (the tag floats) | PostgreSQL 18.6, TimescaleDB 2.31.0 (`db-image/Dockerfile` pins the base image by digest and the TimescaleDB packages by version) |
+| Versions | PostgreSQL 18.6, TimescaleDB 2.31.0, pgvector 0.8.7 (pinned since 2026-12-16: `defaultImage` in `internal/testdb`, `TESTDB_IMAGE` with its digest in `ci.yml`; move both with `db-image/`) | PostgreSQL 18.6, TimescaleDB 2.31.0 (`db-image/Dockerfile` pins the base image by digest and the TimescaleDB packages by version) |
 | Planner inputs | set by `timescaledb-tune` at start, sized from the `TS_TUNE_MEMORY=2GB` and `TS_TUNE_NUM_CPUS=2` that `testdb` passes (so they do not follow the host): `work_mem` 32 MB, `effective_cache_size` 1.5 GB, `max_parallel_workers_per_gather` 1; its `random_page_cost` 1.1 is overridden to 4 by `testdb` (below) | PostgreSQL's defaults: `random_page_cost` 4, `work_mem` 4 MB, `effective_cache_size` 4 GB, `max_parallel_workers_per_gather` 2 |
 | JIT | not available (`pg_jit_available()` is false), `jit = off` | available, `jit = on` |
 | Collation of the cluster | `C.UTF-8` | `en_US.utf8` |
@@ -1381,7 +1381,7 @@ git add internal/schemacontract/manifest.json
 
 The generator needs Docker and runs the chain on the local prod image
 `pgvector-timescaledb:pg18` (built from `db-image/`; without it, it falls back to
-`timescale/timescaledb-ha:pg18` and records that in `generated_against.image`). It reads
+`timescale/timescaledb-ha:pg18.6-ts2.31.0-r598.1` and records that in `generated_against.image`). It reads
 the migrations from the working tree, so unstaged migration edits end up in the
 fingerprint — stage or stash them first. The test itself takes about 5 s on a warm build
 cache.

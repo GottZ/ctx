@@ -39,7 +39,7 @@ import (
 // db service: `build: ./db-image` / `image: pgvector-timescaledb:pg18`).
 // Design/03 §4.9's "harte Regel: Image-Parität zum Prod-Major" — the
 // generator prefers this over testdb's publicly-pullable
-// timescale/timescaledb-ha:pg18 specifically so the checked-in manifest
+// pinned timescale/timescaledb-ha image specifically so the checked-in manifest
 // reflects the exact extension build prod runs, not just the same PG
 // major. Override via CTX_GENMANIFEST_PG_IMAGE.
 const prodImage = "pgvector-timescaledb:pg18"
@@ -49,7 +49,7 @@ const prodImage = "pgvector-timescaledb:pg18"
 // somewhere instead of hard-failing. The deviation is recorded LOUD: in the
 // manifest's own generated_against.image field AND via t.Log, per the W03-2
 // brief's "vermerke die Abweichung LAUT in Manifest und Rückgabe".
-const fallbackImage = "timescale/timescaledb-ha:pg18"
+const fallbackImage = "timescale/timescaledb-ha:pg18.6-ts2.31.0-r598.1"
 
 // hardcodedGucProbes is the Manifest's declared set of runtime GUC
 // expectations (design/03 §4.3/§4.1 GucProbes field). Unlike every other

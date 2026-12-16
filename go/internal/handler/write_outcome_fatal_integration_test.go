@@ -43,7 +43,7 @@ import (
 // then — from the image the shared test container uses, and returns its dsn.
 func fatalContainer(t *testing.T) string {
 	t.Helper()
-	image := "timescale/timescaledb-ha:pg18" // internal/testdb's default
+	image := "timescale/timescaledb-ha:pg18.6-ts2.31.0-r598.1" // internal/testdb's default
 	if v := os.Getenv("CTX_TEST_PG_IMAGE"); v != "" {
 		image = v
 	}
