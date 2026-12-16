@@ -574,6 +574,15 @@ func VisibleTo(bScope, tenant string) bool {
 // reasons for slog/admin status; the client-facing error stays generic at the
 // handler.
 func (p *Pool) Chain(role string, required Sensitivity, tenant string) ([]Backend, error) {
+	return p.chainWhere(role, required, tenant, (*Backend).HasRole)
+}
+
+// chainWhere is Chain with the membership of the routing table as member:
+// Chain's is "the row carries the role", PinChain's "the row sends exactly
+// this model for the role". Every other gate — the tenant boundary first,
+// enabled, an active disable-profile, trust — and the order are the one
+// definition both share, so a gate added here holds for a pinned chain too.
+func (p *Pool) chainWhere(role string, required Sensitivity, tenant string, member func(*Backend, string) bool) ([]Backend, error) {
 	snap := p.snap.Load()
 	now := time.Now()
 
@@ -587,7 +596,7 @@ func (p *Pool) Chain(role string, required Sensitivity, tenant string) ([]Backen
 			// tenant-private backend is non-existent to this caller (egress
 			// isolation, no topology disclosure §5.3). Checked FIRST so the
 			// tenant boundary is the outermost gate.
-		case !b.HasRole(role):
+		case !member(b, role):
 			// Not part of this role's routing table — no reason entry, the
 			// row was never a candidate. So disabled backends of unrelated
 			// roles don't spam the exclusion reasons.

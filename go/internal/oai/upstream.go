@@ -72,10 +72,22 @@ type attemptAnswer struct {
 // context-length text), the chain (the fallback window), whether upstream
 // 4xx texts are relayed and the pool snapshot the sanitizer replaces.
 type answerContext struct {
-	alias    modelalias.Alias
+	alias modelalias.Alias
+	// name is the name the client sent (Resolution.Name): the pinned model
+	// of a pin; "" reads as the alias's name.
+	name     string
 	chain    []backends.Backend
 	relay4xx bool
 	snapshot func() []backends.Backend
+}
+
+// shownName is the name an upstream text's identities are replaced with:
+// the one the client sent.
+func (ac answerContext) shownName() string {
+	if ac.name != "" {
+		return ac.name
+	}
+	return ac.alias.Name
 }
 
 // mapAttemptFailure maps the failed walk to its answer. last is the walk's
@@ -141,7 +153,7 @@ func rejectedAnswer(se *httpx.StatusError, ac answerContext) (string, string) {
 		if ac.snapshot != nil {
 			snap = ac.snapshot()
 		}
-		if t := sanitizeUpstreamText(upstreamMessage(se.Body), ac.alias.Name, snap); t != "" {
+		if t := sanitizeUpstreamText(upstreamMessage(se.Body), ac.shownName(), snap); t != "" {
 			return CodeUpstreamRejected, t
 		}
 	}

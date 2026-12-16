@@ -210,6 +210,7 @@ type embedCall struct {
 	id     string
 
 	alias    modelalias.Alias
+	pin      string // the pinned model ("" for an alias): Resolution.Pin
 	gen      uint64 // the alias registry generation read right before the entry Resolve (B-3)
 	req      *embedRequest
 	lim      embedLimits
@@ -465,14 +466,15 @@ func (c *embedCall) readBody() ([]byte, bool) {
 // is no alias and gets the 404 (FOLGE-E, as chatCall.resolve).
 func (c *embedCall) resolve(name string, overlong bool) bool {
 	c.gen = c.d.Aliases.Generation() // before the Resolve (W02-07 B-3)
-	var a modelalias.Alias
+	var res Resolution
 	var found bool
 	var err error
 	if overlong {
 		err = c.d.probeNoAlias(c.ctx, c.ca)
 	} else {
-		a, found, err = c.d.Resolve(c.ctx, c.ca, name)
+		res, found, err = c.d.ResolveModel(c.ctx, c.ca, name)
 	}
+	a := res.Alias
 	switch {
 	case err != nil:
 		if ended, _ := c.verdict(); ended {
@@ -489,10 +491,14 @@ func (c *embedCall) resolve(name string, overlong bool) bool {
 		c.refuse(CodeModelNotSupported, embedKindMessage, false)
 		return false
 	}
-	c.alias = a
-	c.rec.Alias = a.Name
+	c.alias, c.pin = a, res.Pin
+	c.rec.Alias = res.Name()
 	return true
 }
+
+// name is the name the client sent and every answer, row and record names:
+// the alias, or the pinned model.
+func (c *embedCall) name() string { return Resolution{Alias: c.alias, Pin: c.pin}.Name() }
 
 // reserveAnswer takes the answer's share of the in-flight budget before any
 // acquire (design/02 §4.2.1): n × native_dims × 4 B + the encoder buffer —
@@ -600,7 +606,7 @@ func (c *embedCall) sensitivity() backends.Sensitivity {
 func (c *embedCall) chain() ([]backends.Backend, bool) {
 	chain, err := BuildChain(ChainSpec{
 		Alias: c.alias, TenantScope: c.ca.TenantScope, Required: c.required, ExportableRoles: c.s.ExportableRoles,
-		Chain: c.d.Pool.Chain,
+		Chain: c.d.chainOf(Resolution{Alias: c.alias, Pin: c.pin}),
 		Federation: func(chain []backends.Backend, required backends.Sensitivity) ([]backends.Backend, error) {
 			return c.d.Federation.Filter(c.ctx, chain, required)
 		},
@@ -667,7 +673,7 @@ func (c *embedCall) admitLimiter() bool {
 	// be open after the HTTP drain (W06-13 (e)).
 	registerForcedRow(res, c.d.Record, func() llmlog.GatewayRow {
 		return llmlog.GatewayRow{Pipeline: embedPipeline, ConsumerID: c.ca.ConsumerID, Recorded: c.recording != nil, RecordingID: c.recording.id(),
-			Gateway: withFederation(c.r.Context(), llmlog.Gateway{Alias: c.alias.Name, Hop: c.rec.Hop, ClientReqID: clientRequestID(c.r), ModelKeyID: c.ca.ModelKeyID})}
+			Gateway: withFederation(c.r.Context(), llmlog.Gateway{Alias: c.name(), Hop: c.rec.Hop, ClientReqID: clientRequestID(c.r), ModelKeyID: c.ca.ModelKeyID})}
 	}, string(c.required))
 	return true
 }
@@ -681,6 +687,9 @@ func (c *embedCall) endLimit(fn func(LimitReservation)) {
 
 // embedState is what the attempts of one walk leave behind.
 type embedState struct {
+	// served is the row the walk ended on (llm.WalkChain), for the answer's
+	// HeaderModel; set before the outcome.
+	served   *backends.Backend
 	n        int // attempts
 	wires    int // wire calls (EmbedRaw), over every attempt — the census count (Σ acquire = Σ wire); the meter reads c.wired
 	admitted time.Time
@@ -815,7 +824,7 @@ func (c *embedCall) walk(chain []backends.Backend) {
 		refuseRecording(c.rec, c.w)
 		return
 	}
-	stop := c.d.watch(c.ctx, c.cancel, newWatchTarget(c.ca, c.req.model, c.alias.ID, c.gen))
+	stop := c.d.watch(c.ctx, c.cancel, newWatchTarget(c.ca, c.req.model, c.alias.ID, c.gen).pinned(c.pin))
 	defer stop()
 
 	st := embedState{failedBlock: -1}
@@ -1207,6 +1216,7 @@ func (c *embedCall) answer(plan Plan, served *backends.Backend, attempts []llm.C
 		c.rec.QueueWaitMs = st.lease.WaitDur().Milliseconds()
 		c.rec.Class = st.lease.Class().String()
 	}
+	st.served = served
 	out := c.outcome(plan, attempts, err, st)
 	// A row and the end of the reservation (endAfterWire) only for a request
 	// that made wire calls: without one there is no LLM call (close() aborts
@@ -1278,7 +1288,7 @@ func (c *embedCall) outcome(plan Plan, attempts []llm.ChainAttempt, err error, s
 		lastClass = st.abort
 	}
 	a := mapAttemptFailure(st.last, st.failed, lastClass, answerContext{
-		alias: c.alias, chain: plan.Chain, relay4xx: c.s.RelayUpstream4xxMessages, snapshot: c.d.Pool.Snapshot,
+		alias: c.alias, name: c.name(), chain: plan.Chain, relay4xx: c.s.RelayUpstream4xxMessages, snapshot: c.d.Pool.Snapshot,
 	})
 	// A block ≥ 2 whose inputs the backend refused gets the answer it would
 	// get as the first block — the client's 400, which no retry can fix
@@ -1378,7 +1388,7 @@ func (c *embedCall) syncLifecycle() {
 
 // success checks once more before the write (D8) and streams the answer.
 func (c *embedCall) success(st *embedState) embedOutcome {
-	t := newWatchTarget(c.ca, c.req.model, c.alias.ID, c.gen)
+	t := newWatchTarget(c.ca, c.req.model, c.alias.ID, c.gen).pinned(c.pin)
 	switch err := c.d.stillServes(c.ctx, t); {
 	case errors.Is(err, errGatewayOff), errors.Is(err, errModelGone):
 		c.cancel(err)
@@ -1419,10 +1429,11 @@ func (c *embedCall) success(st *embedState) embedOutcome {
 			c.w.Header()[k] = v
 		}
 	}
+	setServedModel(c.w.Header(), st.served, c.alias.Role)
 	c.w.Header().Set("Content-Type", "application/json")
 	c.w.WriteHeader(http.StatusOK)
 	if err := writeEmbeddings(c.w, embedAnswer{vecs: st.vecs, dims: dims, base64: c.req.base64,
-		model: c.alias.Name, promptTokens: st.usage.PromptTokens}); err != nil {
+		model: c.name(), promptTokens: st.usage.PromptTokens}); err != nil {
 		slog.Warn("gateway: failed to write the answer", "error", err, "request_id", c.w.Header().Get("X-Request-ID"))
 		return embedOutcome{finish: llmlog.FinishAborted}
 	}
@@ -1612,7 +1623,7 @@ func (c *embedCall) record(plan Plan, served *backends.Backend, attempts []llm.C
 		Pipeline:   embedPipeline,
 		ConsumerID: c.ca.ConsumerID,
 		Gateway: withFederation(c.r.Context(), llmlog.Gateway{
-			Alias: c.alias.Name, Hop: c.rec.Hop, Usage: usage, ClientReqID: clientRequestID(c.r),
+			Alias: c.name(), Hop: c.rec.Hop, Usage: usage, ClientReqID: clientRequestID(c.r),
 			Finish: out.finish, ModelKeyID: c.ca.ModelKeyID,
 		}),
 		Telemetry:   tel,

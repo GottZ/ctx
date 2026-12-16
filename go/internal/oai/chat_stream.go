@@ -104,10 +104,10 @@ func (c *chatCall) streamAttempt(st *walkState, spec llm.UpstreamSpec, lane stri
 	// commit, the error frame server_overloaded after it).
 	actx, done := c.wireContext(runCtx, timeout)
 	res, err := llm.ChatRawStream(actx, *b, body, timeout, c.s.MaxStreamFrameBytes, func(payload []byte) error {
-		if need := rewriteBufferLen(viewBufferLen(view, len(payload)), id, c.alias.Name); cap(line) > 0 && cap(line) < need && !c.cover(int64(cap(line))) {
+		if need := rewriteBufferLen(viewBufferLen(view, len(payload)), id, c.name()); cap(line) > 0 && cap(line) < need && !c.cover(int64(cap(line))) {
 			return &llm.AdmissionError{Err: ErrBudgetExhausted, Backend: b.Name, Host: b.Host}
 		}
-		chunk, rerr := rewriteChunkInto(line, payload, id, created, c.alias.Name, lane, view, include, roles)
+		chunk, rerr := rewriteChunkInto(line, payload, id, created, c.name(), lane, view, include, roles)
 		if chunk.out != nil {
 			line = chunk.out
 		}

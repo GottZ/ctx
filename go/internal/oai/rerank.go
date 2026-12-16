@@ -162,6 +162,7 @@ type rerankCall struct {
 	dialect RerankDialect
 
 	alias    modelalias.Alias
+	pin      string // the pinned model ("" for an alias): Resolution.Pin
 	gen      uint64 // the alias registry generation read right before the entry Resolve (B-3)
 	req      *rerankRequest
 	lim      rerankLimits
@@ -357,14 +358,15 @@ func (c *rerankCall) readBody() ([]byte, bool) {
 // resolve is §4.4 steps 1–6 with the kind rerank.
 func (c *rerankCall) resolve(name string, overlong bool) bool {
 	c.gen = c.d.Aliases.Generation() // before the Resolve (W02-07 B-3)
-	var a modelalias.Alias
+	var res Resolution
 	var found bool
 	var err error
 	if overlong {
 		err = c.d.probeNoAlias(c.ctx, c.ca)
 	} else {
-		a, found, err = c.d.Resolve(c.ctx, c.ca, name)
+		res, found, err = c.d.ResolveModel(c.ctx, c.ca, name)
 	}
+	a := res.Alias
 	switch {
 	case err != nil:
 		if ended, _ := c.verdict(); ended {
@@ -381,10 +383,14 @@ func (c *rerankCall) resolve(name string, overlong bool) bool {
 		c.refuse(CodeModelNotSupported, rerankKindMessage, false)
 		return false
 	}
-	c.alias = a
-	c.rec.Alias = a.Name
+	c.alias, c.pin = a, res.Pin
+	c.rec.Alias = res.Name()
 	return true
 }
+
+// name is the name the client sent and every answer, row and record names:
+// the alias, or the pinned model.
+func (c *rerankCall) name() string { return Resolution{Alias: c.alias, Pin: c.pin}.Name() }
 
 // reserveAnswer books the answer before any acquire (design/02 §4.2.1: n ×
 // 64 B): rerankResultBytes per document and the encoder buffer.
@@ -429,7 +435,7 @@ func (c *rerankCall) coverScan(required backends.Sensitivity, body []byte, depth
 func (c *rerankCall) chain() ([]backends.Backend, bool) {
 	chain, err := BuildChain(ChainSpec{
 		Alias: c.alias, TenantScope: c.ca.TenantScope, Required: c.required, ExportableRoles: c.s.ExportableRoles,
-		Chain: c.d.Pool.Chain,
+		Chain: c.d.chainOf(Resolution{Alias: c.alias, Pin: c.pin}),
 		Federation: func(chain []backends.Backend, required backends.Sensitivity) ([]backends.Backend, error) {
 			return c.d.Federation.Filter(c.ctx, chain, required)
 		},
@@ -507,7 +513,7 @@ func (c *rerankCall) admitLimiter() bool {
 	// be open after the HTTP drain (W06-13 (e)).
 	registerForcedRow(res, c.d.Record, func() llmlog.GatewayRow {
 		return llmlog.GatewayRow{Pipeline: rerankPipeline, ConsumerID: c.ca.ConsumerID, Recorded: c.recording != nil, RecordingID: c.recording.id(),
-			Gateway: withFederation(c.r.Context(), llmlog.Gateway{Alias: c.alias.Name, Hop: c.rec.Hop, ClientReqID: clientRequestID(c.r), ModelKeyID: c.ca.ModelKeyID})}
+			Gateway: withFederation(c.r.Context(), llmlog.Gateway{Alias: c.name(), Hop: c.rec.Hop, ClientReqID: clientRequestID(c.r), ModelKeyID: c.ca.ModelKeyID})}
 	}, string(c.required))
 	return true
 }
@@ -522,6 +528,9 @@ func (c *rerankCall) endLimit(fn func(LimitReservation)) {
 // rerankState is what the attempts of one walk leave behind (embedState
 // with the documents' logits in place of the vectors).
 type rerankState struct {
+	// served is the row the walk ended on (llm.WalkChain), for the answer's
+	// HeaderModel; set before the outcome.
+	served      *backends.Backend
 	n           int // attempts
 	wires       int // wire calls (rerank.Score), over every attempt — the census count
 	admitted    time.Time
@@ -610,7 +619,7 @@ func (c *rerankCall) walk(chain []backends.Backend) {
 		refuseRecording(c.rec, c.w)
 		return
 	}
-	stop := c.d.watch(c.ctx, c.cancel, newWatchTarget(c.ca, c.req.model, c.alias.ID, c.gen))
+	stop := c.d.watch(c.ctx, c.cancel, newWatchTarget(c.ca, c.req.model, c.alias.ID, c.gen).pinned(c.pin))
 	defer stop()
 
 	c.logits = make([]float64, n) // booked with the answer (rerankResultBytes)
@@ -816,6 +825,7 @@ func (c *rerankCall) answer(plan Plan, served *backends.Backend, attempts []llm.
 		c.rec.QueueWaitMs = st.lease.WaitDur().Milliseconds()
 		c.rec.Class = st.lease.Class().String()
 	}
+	st.served = served
 	out := c.outcome(plan, attempts, err, st)
 	if st.wires > 0 {
 		c.rec.PromptTokens = st.usage.PromptTokens
@@ -873,7 +883,7 @@ func (c *rerankCall) outcome(plan Plan, attempts []llm.ChainAttempt, err error, 
 		lastClass = st.abort
 	}
 	a := mapAttemptFailure(st.last, st.failed, lastClass, answerContext{
-		alias: c.alias, chain: plan.Chain, relay4xx: c.s.RelayUpstream4xxMessages, snapshot: c.d.Pool.Snapshot,
+		alias: c.alias, name: c.name(), chain: plan.Chain, relay4xx: c.s.RelayUpstream4xxMessages, snapshot: c.d.Pool.Snapshot,
 	})
 	writeRetryAfter(c.w.Header(), a.retryAfter)
 	c.refuse(a.code, a.message, a.shouldRetry)
@@ -946,7 +956,7 @@ func (c *rerankCall) syncLifecycle() {
 
 // success checks once more before the write (D8) and writes the answer.
 func (c *rerankCall) success(st *rerankState) embedOutcome {
-	t := newWatchTarget(c.ca, c.req.model, c.alias.ID, c.gen)
+	t := newWatchTarget(c.ca, c.req.model, c.alias.ID, c.gen).pinned(c.pin)
 	switch err := c.d.stillServes(c.ctx, t); {
 	case errors.Is(err, errGatewayOff), errors.Is(err, errModelGone):
 		c.cancel(err)
@@ -964,7 +974,7 @@ func (c *rerankCall) success(st *rerankState) embedOutcome {
 		returnDocs = c.req.returnDocs
 	}
 	order := rankDocuments(c.logits, c.req.topN)
-	a := rerankAnswer{id: "rerank-" + c.id, model: c.alias.Name, scores: c.logits, order: order, promptTokens: st.usage.PromptTokens}
+	a := rerankAnswer{id: "rerank-" + c.id, model: c.name(), scores: c.logits, order: order, promptTokens: st.usage.PromptTokens}
 	if returnDocs {
 		a.docs = c.req.docs
 	}
@@ -994,6 +1004,7 @@ func (c *rerankCall) success(st *rerankState) embedOutcome {
 			c.w.Header()[k] = v
 		}
 	}
+	setServedModel(c.w.Header(), st.served, c.alias.Role)
 	c.w.Header().Set("Content-Type", "application/json")
 	c.w.WriteHeader(http.StatusOK)
 	var err error
@@ -1186,7 +1197,7 @@ func (c *rerankCall) record(plan Plan, served *backends.Backend, attempts []llm.
 		Pipeline:   rerankPipeline,
 		ConsumerID: c.ca.ConsumerID,
 		Gateway: withFederation(c.r.Context(), llmlog.Gateway{
-			Alias: c.alias.Name, Hop: c.rec.Hop, Usage: usage, ClientReqID: clientRequestID(c.r),
+			Alias: c.name(), Hop: c.rec.Hop, Usage: usage, ClientReqID: clientRequestID(c.r),
 			Finish: out.finish, ModelKeyID: c.ca.ModelKeyID,
 		}),
 		Telemetry:   tel,

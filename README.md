@@ -45,7 +45,8 @@ ctx get <block-id>                                      read one block in full
   backends in priority order, so a CPU backend can stand in for a GPU one.
 - **Your models for other programs, if you want.** An OpenAI-compatible API under `/v1` (chat, embeddings,
   rerank) lets other programs use those models, with keys, limits and quotas of their own. ctx's own questions are
-  served first. Off until you switch it on.
+  served first. A program names an alias (`embed`), which follows your model changes, or the real model name, which
+  never changes under it — whoever stores vectors should use the real name. Off until you switch it on.
 - **A web UI inside the server.** Settings, model backends, the link graph, a block browser, live status, a chat
   that searches the store for you, project issues with a board. You sign in with an API key, or with a sign-in
   provider you set up.

@@ -99,7 +99,10 @@ func chRespond(status int, body string, hdr ...string) func(http.ResponseWriter,
 
 // G9 B4: no backend identity reaches the client — in none of the three
 // answer shapes and in no upstream 4xx text, with the relay switch off and
-// on; no upstream response header is relayed.
+// on; no upstream response header is relayed. The one model name an answer
+// carries is the row's configured one, in Ctx-Model (pinned model names,
+// wave 1b: the names ctx sends are public to the consumers that reach them,
+// the engine's own echo — a file path on llama.cpp — never is).
 func TestNoBackendIdentityInResponse(t *testing.T) {
 	const rowName = "rowname-canary"
 	for _, relay := range []bool{false, true} {
@@ -108,11 +111,16 @@ func TestNoBackendIdentityInResponse(t *testing.T) {
 		} {
 			t.Run(fmt.Sprintf("%s/relay=%v", shape.name, relay), func(t *testing.T) {
 				u := newUpstream(t, shape.answer)
-				r := newChatRig(t, []backends.Backend{u.row(rowName, backends.TrustFull, 10)}, 4, 1)
+				row := u.row(rowName, backends.TrustFull, 10)
+				row.ModelMap = map[string]backends.ModelSpec{"chat": {Model: "published-model"}}
+				r := newChatRig(t, []backends.Backend{row}, 4, 1)
 				r.setSettings(func(s *oai.Settings) { s.RelayUpstream4xxMessages = relay })
 				a := r.post(t, chatBody("chat"))
 				if a.status != http.StatusOK || !bytes.Contains(a.body, []byte("hello from the engine")) {
 					t.Fatalf("status %d: %s", a.status, a.body)
+				}
+				if got := a.header.Get(oai.HeaderModel); got != "published-model" {
+					t.Errorf("%s = %q, want the row's configured model", oai.HeaderModel, got)
 				}
 				chNoneIn(t, "the answer", chAnswerText(a), chIdentityCanaries(u, rowName)...)
 			})
