@@ -65,6 +65,14 @@ var (
 	// would keep embedding blocks and queries with the old model into the new
 	// serving space. Arm it with embed_next (it becomes a flip target) or
 	// disable it.
+	// ErrConfirmTenantEmbedRows: enabled tenant rows carry an embed role on
+	// another model than to_model. The arm re-embedded the tenant's blocks
+	// with to_model, the row would keep embedding the tenant's queries and new
+	// blocks with its own: the tenant's space is mixed after the swap. Not the
+	// operator's rows to arm — the tenant moves them, or the operator states
+	// that they may stay (WithTenantEmbedRowsConfirmed).
+	ErrConfirmTenantEmbedRows = errors.New("embed-cutover: confirm: enabled tenant rows embed with another model than to_model — after the swap they would mix their tenant's space; " +
+		"have them moved to to_model (or disabled), or confirm with confirm_tenant_embed_rows")
 	ErrConfirmEmbedRowNotArmed  = errors.New("embed-cutover: confirm: an enabled embed row is not armed for the cutover — after the swap it would embed with a model other than to_model into the new space; arm it with embed_next or disable it")
 	ErrConfirmNextIndexNotReady = errors.New("embed-cutover: confirm: a _next index is missing, INVALID or of another definition than the verify gate builds — the verify gate builds them (§4.7 Stufe 3)")
 	// ErrConfirmIncomplete: the in-tx completeness re-check (IDENTICAL
@@ -145,6 +153,10 @@ type EmbedCutoverResult struct {
 	// with their consumers' calls of the last 30 days (GatewayEmbedAliases):
 	// after the swap they serve the new space under the same alias names.
 	GatewayAliases []GatewayEmbedAlias
+	// TenantEmbedRows names the enabled tenant embed rows on another model
+	// ("name@scope (role → model)") the operator confirmed
+	// (WithTenantEmbedRowsConfirmed).
+	TenantEmbedRows []string
 }
 
 // ConfirmOption is one input of the confirm beyond the migration id.
@@ -154,6 +166,17 @@ type confirmOptions struct {
 	probe                     func(ctx context.Context) (*embedmigration.EndpointProbe, error)
 	sameWeights               bool
 	gatewayConsumersConfirmed bool
+	tenantEmbedRowsConfirmed  bool
+}
+
+// WithTenantEmbedRowsConfirmed is the operator's statement that the tenant
+// rows the confirm names (enabled embed rows of a tenant scope on another
+// model than to_model) may keep embedding their tenant's queries and new
+// blocks with that model after the swap (manage confirm_tenant_embed_rows,
+// CLI --confirm-tenant-embed-rows). Without it the confirm refuses
+// (ErrConfirmTenantEmbedRows, review finding M3).
+func WithTenantEmbedRowsConfirmed() ConfirmOption {
+	return func(o *confirmOptions) { o.tenantEmbedRowsConfirmed = true }
 }
 
 // WithGatewayConsumersConfirmed is the operator's statement that the
@@ -452,6 +475,45 @@ func embedRowsNotArmed(ctx context.Context, q embedmigration.Querier, toModel st
 	return out, nil
 }
 
+// tenantEmbedRowsOffModel names the enabled rows of a tenant scope that carry
+// an embed role resolving to another model than toModel, each as
+// "name@scope (role → model)" (review finding M3).
+func tenantEmbedRowsOffModel(ctx context.Context, q embedmigration.Querier, toModel string) ([]string, error) {
+	rows, err := q.Query(ctx,
+		`SELECT name, scope, roles, model_map FROM context_backends
+		 WHERE roles && $1::text[] AND enabled AND scope <> $2
+		 ORDER BY scope, name`,
+		cutoverEmbedRoles, backends.GlobalScope)
+	if err != nil {
+		return nil, fmt.Errorf("embed-cutover: tenant row scan: %w", err)
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var name, scope string
+		var roles []string
+		var raw []byte
+		if err := rows.Scan(&name, &scope, &roles, &raw); err != nil {
+			return nil, fmt.Errorf("embed-cutover: tenant row: %w", err)
+		}
+		mm, err := backends.ReadModelMap(name, raw)
+		if err != nil {
+			out = append(out, fmt.Sprintf("%s@%s (model_map unreadable: %v)", name, scope, err))
+			continue
+		}
+		b := backends.Backend{Roles: roles, ModelMap: mm}
+		for _, role := range cutoverEmbedRoles {
+			if m := b.ModelFor(role).Model; b.HasRole(role) && m != toModel {
+				out = append(out, fmt.Sprintf("%s@%s (%s → %q)", name, scope, role, m))
+			}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("embed-cutover: tenant row iterate: %w", err)
+	}
+	return out, nil
+}
+
 // flipEmbedModelMapSQL rewrites model_map on the validated targets inside
 // the swap tx (§4.8 (4)): 'embed' and 'dream-embed' → to_model where the row
 // has them (preserving an object row's params; the preflight made sure every
@@ -546,6 +608,13 @@ func ConfirmEmbedMigration(ctx context.Context, db *pgxpool.Pool, bpool *backend
 	if active := describeActiveGatewayAliases(aliases); active != "" && !o.gatewayConsumersConfirmed {
 		return nil, fmt.Errorf("%w: %s", ErrConfirmGatewayConsumers, active)
 	}
+	tenantRows, err := tenantEmbedRowsOffModel(ctx, db, row.toModel)
+	if err != nil {
+		return nil, err
+	}
+	if len(tenantRows) > 0 && !o.tenantEmbedRowsConfirmed {
+		return nil, fmt.Errorf("%w: %s", ErrConfirmTenantEmbedRows, strings.Join(tenantRows, ", "))
+	}
 	var probe *embedmigration.EndpointProbe
 	if o.probe != nil {
 		if probe, err = o.probe(ctx); err != nil {
@@ -565,7 +634,7 @@ func ConfirmEmbedMigration(ctx context.Context, db *pgxpool.Pool, bpool *backend
 	res := &EmbedCutoverResult{
 		MigrationID: migrationID, FromModel: row.fromModel, ToModel: row.toModel,
 		VisibilityLoss: row.visibilityLoss, FlippedBackends: targetNames(targets), EndpointProbe: probe,
-		GatewayAliases: aliases,
+		GatewayAliases: aliases, TenantEmbedRows: tenantRows,
 	}
 	// (6) Post-commit, synchronous, each independent (a failure in one
 	// never skips the others — they are separate convergence nets; errors

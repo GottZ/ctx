@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/GottZ/ctx/internal/embedmigration"
 	"github.com/GottZ/ctx/internal/llmlog"
@@ -34,13 +35,21 @@ type GatewayEmbedAlias struct {
 	Role      string                 `json:"role"`
 	Enabled   bool                   `json:"enabled"`
 	Calls30d  int64                  `json:"calls_30d"`
-	Consumers []GatewayEmbedConsumer `json:"consumers"`
+	// LastCallAt is the start of the latest hour in which a consumer called
+	// the alias (the usage rollup counts by hour), nil without a call in
+	// the window: a consumer moved to the pinned name shows here when its
+	// calls of the alias stopped.
+	LastCallAt *time.Time              `json:"last_call_at"`
+	Consumers  []GatewayEmbedConsumer `json:"consumers"`
 }
 
 // GatewayEmbedConsumer is one consumer's calls of an alias within the window.
 type GatewayEmbedConsumer struct {
 	Label    string `json:"label"`
 	Calls30d int64  `json:"calls_30d"`
+	// LastCallAt is the start of the consumer's latest hour with a call of
+	// the alias.
+	LastCallAt time.Time `json:"last_call_at"`
 }
 
 // Active reports whether the alias is enabled and was called within the
@@ -53,10 +62,10 @@ func (a GatewayEmbedAlias) Active() bool { return a.Enabled && a.Calls30d > 0 }
 // shares a name with a _global one shares its counts. Both tables are small
 // beside the corpus (aliases, consumers × hours).
 const gatewayEmbedAliasesSQL = `
-SELECT a.scope, a.name, a.role, a.enabled, c.label, u.calls
+SELECT a.scope, a.name, a.role, a.enabled, c.label, u.calls, u.last_call
   FROM context_model_aliases a
   LEFT JOIN LATERAL (
-       SELECT consumer_id, sum(calls)::bigint AS calls
+       SELECT consumer_id, sum(calls)::bigint AS calls, max(bucket_start) AS last_call
          FROM context_llm_usage_hourly
         WHERE model_alias = a.name AND pipeline = $2 AND consumer_id IS NOT NULL
           AND bucket_start > now() - make_interval(days => $3)
@@ -79,7 +88,8 @@ func GatewayEmbedAliases(ctx context.Context, q embedmigration.Querier) ([]Gatew
 		var enabled bool
 		var label *string
 		var calls *int64
-		if err := rows.Scan(&scope, &name, &role, &enabled, &label, &calls); err != nil {
+		var last *time.Time
+		if err := rows.Scan(&scope, &name, &role, &enabled, &label, &calls, &last); err != nil {
 			return nil, fmt.Errorf("embed-cutover: gateway alias row: %w", err)
 		}
 		if n := len(out); n == 0 || out[n-1].Scope != scope || out[n-1].Alias != name {
@@ -93,7 +103,15 @@ func GatewayEmbedAliases(ctx context.Context, q embedmigration.Querier) ([]Gatew
 			l = *label
 		}
 		a := &out[len(out)-1]
-		a.Consumers = append(a.Consumers, GatewayEmbedConsumer{Label: l, Calls30d: *calls})
+		c := GatewayEmbedConsumer{Label: l, Calls30d: *calls}
+		if last != nil {
+			c.LastCallAt = last.UTC()
+			if a.LastCallAt == nil || c.LastCallAt.After(*a.LastCallAt) {
+				t := c.LastCallAt
+				a.LastCallAt = &t
+			}
+		}
+		a.Consumers = append(a.Consumers, c)
 		a.Calls30d += *calls
 	}
 	if err := rows.Err(); err != nil {
@@ -103,7 +121,7 @@ func GatewayEmbedAliases(ctx context.Context, q embedmigration.Querier) ([]Gatew
 }
 
 // describeActiveGatewayAliases renders the active aliases for a refusal:
-// "embed (_global, role embed): damien 5505".
+// "embed (_global, role embed): damien 5505, last 2026-12-16T13:00Z".
 func describeActiveGatewayAliases(aliases []GatewayEmbedAlias) string {
 	var parts []string
 	for _, a := range aliases {
@@ -112,7 +130,7 @@ func describeActiveGatewayAliases(aliases []GatewayEmbedAlias) string {
 		}
 		var cs []string
 		for _, c := range a.Consumers {
-			cs = append(cs, fmt.Sprintf("%s %d", c.Label, c.Calls30d))
+			cs = append(cs, fmt.Sprintf("%s %d, last %s", c.Label, c.Calls30d, c.LastCallAt.Format("2006-01-02T15:04Z")))
 		}
 		parts = append(parts, fmt.Sprintf("%s (%s, role %s): %s", a.Alias, a.Scope, a.Role, strings.Join(cs, ", ")))
 	}
@@ -122,5 +140,7 @@ func describeActiveGatewayAliases(aliases []GatewayEmbedAlias) string {
 // ErrConfirmGatewayConsumers: an enabled embedding alias of the model API
 // points at a role the cutover moves and was called in the last 30 days.
 var ErrConfirmGatewayConsumers = errors.New("embed-cutover: confirm: embedding aliases of the model API point at a role this cutover moves and were called in the last 30 days — " +
-	"their consumers would get vectors of the new space under the same alias name, without an error; pin them to the real model name first " +
-	"(an alias whose role keeps serving the old model), or confirm with confirm_gateway_consumers once they have been told (calls per consumer in 30 days)")
+	"their consumers would get vectors of the new space under the same alias name, without an error. Offer the old model under its real name " +
+	"(a pin/<role> entry, e.g. pin/embed, docs/operations.md \"Pinned model names\"), move the consumers that store vectors to that name, " +
+	"and confirm with confirm_gateway_consumers once their calls of the alias have stopped (last call per consumer below) or they accept the switch " +
+	"(per consumer: calls in 30 days, start of the hour of the last call)")

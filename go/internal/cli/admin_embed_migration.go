@@ -555,7 +555,7 @@ func renderEmbedMigrationStatus(resp []byte) error {
 // confirm/cleanup/purge). Confirm renders the cutover numbers.
 func embedMigrationTransitionCmd(getClient func() (*Client, error), action, short string) *cobra.Command {
 	var id string
-	var sameWeights, gatewayConsumers bool
+	var sameWeights, gatewayConsumers, tenantRows bool
 	cmd := &cobra.Command{
 		Use:   action,
 		Short: short,
@@ -574,6 +574,9 @@ func embedMigrationTransitionCmd(getClient func() (*Client, error), action, shor
 			}
 			if gatewayConsumers {
 				data["confirm_gateway_consumers"] = true
+			}
+			if tenantRows {
+				data["confirm_tenant_embed_rows"] = true
 			}
 			if len(data) > 0 {
 				body["data"] = data
@@ -601,6 +604,8 @@ func embedMigrationTransitionCmd(getClient func() (*Client, error), action, shor
 		cmd.Flags().BoolVar(&sameWeights, "same-weights", false, sameWeightsFlagHelp)
 		cmd.Flags().BoolVar(&gatewayConsumers, "confirm-gateway-consumers", false,
 			"the consumers of the model API's embedding aliases on a moved role know their alias serves the new space after the cutover")
+		cmd.Flags().BoolVar(&tenantRows, "confirm-tenant-embed-rows", false,
+			"the enabled tenant embed rows on another model may keep embedding their tenant's queries and blocks with it after the cutover")
 	}
 	return cmd
 }
@@ -613,8 +618,9 @@ type gatewayAliasView struct {
 	Enabled   bool   `json:"enabled"`
 	Calls30d  int64  `json:"calls_30d"`
 	Consumers []struct {
-		Label    string `json:"label"`
-		Calls30d int64  `json:"calls_30d"`
+		Label      string `json:"label"`
+		Calls30d   int64  `json:"calls_30d"`
+		LastCallAt string `json:"last_call_at"`
 	} `json:"consumers"`
 }
 
@@ -628,7 +634,7 @@ func printGatewayAliases(out io.Writer, aliases []gatewayAliasView) {
 		}
 		var cs []string
 		for _, c := range a.Consumers {
-			cs = append(cs, fmt.Sprintf("%s %d", c.Label, c.Calls30d))
+			cs = append(cs, fmt.Sprintf("%s %d (last call in the hour of %s)", c.Label, c.Calls30d, c.LastCallAt))
 		}
 		used := "no calls in 30 days"
 		if len(cs) > 0 {
@@ -650,6 +656,7 @@ func renderConfirm(resp []byte) error {
 			MemosCopied          int64              `json:"memos_copied"`
 			FlippedBackends      []string           `json:"flipped_backends"`
 			GatewayAliases       []gatewayAliasView `json:"gateway_aliases"`
+			TenantEmbedRows      []string           `json:"tenant_embed_rows"`
 		}
 		if err := json.Unmarshal(resp, &r); err != nil {
 			PrintJSON(resp)
@@ -662,6 +669,9 @@ func renderConfirm(resp []byte) error {
 		_, _ = fmt.Fprintf(w, "sweep_cleared:\t%d\n", r.SweepCleared)
 		_, _ = fmt.Fprintf(w, "memos_copied:\t%d\n", r.MemosCopied)
 		_, _ = fmt.Fprintf(w, "flipped_backends:\t%v\n", r.FlippedBackends)
+		if len(r.TenantEmbedRows) > 0 {
+			_, _ = fmt.Fprintf(w, "tenant_embed_rows:\t%s\n", sanitizeTerminal(strings.Join(r.TenantEmbedRows, ", ")))
+		}
 		_ = w.Flush()
 		printGatewayAliases(os.Stdout, r.GatewayAliases)
 		return nil

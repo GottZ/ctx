@@ -112,12 +112,24 @@ func TestEmbedCutoverGatewayConsumers(t *testing.T) {
 			t.Fatalf("GatewayEmbedAliases: %v", err)
 		}
 		if len(aliases) != 1 || aliases[0].Calls30d != 5508 || len(aliases[0].Consumers) != 2 ||
-			aliases[0].Consumers[0] != (GatewayEmbedConsumer{Label: "damien", Calls30d: 5505}) {
+			aliases[0].Consumers[0].Label != "damien" || aliases[0].Consumers[0].Calls30d != 5505 {
 			t.Errorf("aliases = %+v, want embed with damien 5505 and other-ctx 3", aliases)
+		}
+		// The last call: the start of the latest hour with a call — damien's
+		// newest is an hour ago, other-ctx's two hours ago.
+		damienLast := aliases[0].Consumers[0].LastCallAt
+		var want time.Time
+		if err := pool.QueryRow(ctx, `SELECT date_trunc('hour', now() - interval '1 hour')`).Scan(&want); err != nil {
+			t.Fatal(err)
+		}
+		if !damienLast.Equal(want) ||
+			aliases[0].LastCallAt == nil || !aliases[0].LastCallAt.Equal(want) {
+			t.Errorf("last call: damien %v, alias %v, want %v", damienLast, aliases[0].LastCallAt, want)
 		}
 
 		_, err = ConfirmEmbedMigration(ctx, pool, newBPool(), migID)
-		if !errors.Is(err, ErrConfirmGatewayConsumers) || !strings.Contains(err.Error(), "embed (_global, role embed): damien 5505, other-ctx 3") {
+		if !errors.Is(err, ErrConfirmGatewayConsumers) || !strings.Contains(err.Error(), "embed (_global, role embed): damien 5505, last ") ||
+			!strings.Contains(err.Error(), "other-ctx 3, last ") || !strings.Contains(err.Error(), "pin/embed") {
 			t.Fatalf("confirm error = %v, want ErrConfirmGatewayConsumers naming the alias and its consumers", err)
 		}
 		if st := readMigrationRow(t, pool, migID); st.Status != "verifying" {

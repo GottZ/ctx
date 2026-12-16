@@ -38,15 +38,32 @@ func TestGatewayAliasesAreListed(t *testing.T) {
 	var b strings.Builder
 	printGatewayAliases(&b, []gatewayAliasView{
 		{Scope: "_global", Alias: "embed", Role: "embed", Enabled: true, Calls30d: 5508, Consumers: []struct {
-			Label    string `json:"label"`
-			Calls30d int64  `json:"calls_30d"`
-		}{{"damien", 5505}, {"other-ctx", 3}}},
+			Label      string `json:"label"`
+			Calls30d   int64  `json:"calls_30d"`
+			LastCallAt string `json:"last_call_at"`
+		}{{"damien", 5505, "2026-12-16T13:00:00Z"}, {"other-ctx", 3, "2026-12-14T09:00:00Z"}}},
 		{Scope: "_global", Alias: "embed-old", Role: "embed", Enabled: false},
 	})
-	for _, want := range []string{"gateway alias embed (_global, role embed, enabled): damien 5505, other-ctx 3",
+	for _, want := range []string{"gateway alias embed (_global, role embed, enabled): damien 5505 (last call in the hour of 2026-12-16T13:00:00Z), other-ctx 3 (last call in the hour of 2026-12-14T09:00:00Z)",
 		"gateway alias embed-old (_global, role embed, disabled): no calls in 30 days"} {
 		if !strings.Contains(b.String(), want) {
 			t.Errorf("output lacks %q:\n%s", want, b.String())
 		}
+	}
+}
+
+// TestEmbedMigrationConfirmSendsTheTenantRowsStatement: `confirm
+// --confirm-tenant-embed-rows` sends confirm_tenant_embed_rows (review
+// finding M3), beside the gateway statement when both are given.
+func TestEmbedMigrationConfirmSendsTheTenantRowsStatement(t *testing.T) {
+	rs := newRecordedServer(t, func(map[string]any) string {
+		return `{"success":true,"id":"m","flipped_backends":[],"gateway_aliases":[],"tenant_embed_rows":["t-row@acme (embed → \"old\")"]}`
+	})
+	if _, stderr, err := runCLI(t, nil, "admin", "embed-migration", "confirm", "--confirm-tenant-embed-rows", "--confirm-gateway-consumers"); err != nil {
+		t.Fatalf("confirm: %v (%s)", err, stderr)
+	}
+	data, _ := rs.requests()[0]["data"].(map[string]any)
+	if data["confirm_tenant_embed_rows"] != true || data["confirm_gateway_consumers"] != true {
+		t.Errorf("confirm data = %v, want both statements", data)
 	}
 }

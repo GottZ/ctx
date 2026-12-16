@@ -65,6 +65,9 @@ type embedMigrationData struct {
 	// of the model API's embedding aliases on a moved role know
 	// (events.WithGatewayConsumersConfirmed).
 	ConfirmGatewayConsumers bool `json:"confirm_gateway_consumers"`
+	// ConfirmTenantEmbedRows is the confirm's statement that the tenant
+	// embed rows on another model may stay (events.WithTenantEmbedRowsConfirmed).
+	ConfirmTenantEmbedRows bool `json:"confirm_tenant_embed_rows"`
 }
 
 // embedMigrationView is the RICH status wire shape (manage-only). It carries
@@ -188,6 +191,7 @@ func embedMigrationMechErr(w http.ResponseWriter, r *http.Request, action string
 		errors.Is(err, embedmigration.ErrEndpointNotSameWeights),
 		errors.Is(err, embedmigration.ErrEndpointProbeFailed),
 		errors.Is(err, events.ErrConfirmGatewayConsumers),
+		errors.Is(err, events.ErrConfirmTenantEmbedRows),
 		errors.Is(err, events.ErrConfirmNextIndexNotReady),
 		errors.Is(err, events.ErrConfirmIncomplete),
 		errors.Is(err, events.ErrConfirmRuntimeIndexBusy),
@@ -530,6 +534,9 @@ func (h *ManageHandler) handleEmbedMigrationConfirm(w http.ResponseWriter, r *ht
 	if d.ConfirmGatewayConsumers {
 		opts = append(opts, events.WithGatewayConsumersConfirmed())
 	}
+	if d.ConfirmTenantEmbedRows {
+		opts = append(opts, events.WithTenantEmbedRowsConfirmed())
+	}
 	res, err := events.ConfirmEmbedMigration(ctx, h.pool, h.backendPool, id, opts...)
 	if err != nil {
 		embedMigrationMechErr(w, r, req.Action, err, cutoverOutcome(res != nil, err))
@@ -547,6 +554,7 @@ func (h *ManageHandler) handleEmbedMigrationConfirm(w http.ResponseWriter, r *ht
 		"flipped_backends":       res.FlippedBackends,
 		"endpoint_probe":         res.EndpointProbe,
 		"gateway_aliases":        res.GatewayAliases,
+		"tenant_embed_rows":      res.TenantEmbedRows,
 	})
 }
 
