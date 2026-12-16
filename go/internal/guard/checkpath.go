@@ -222,11 +222,13 @@ const guardCheckSourceIndex = `ctx_guard_check($1::uuid, $2::real, $3::real, $4:
 // predicates, never a join over every supersedes link of the table. Through
 // the index it runs with bitmap scans off (guardIndexPlanOn) and reads
 // idx_dream_links_target; the exact check leaves the planner its choice, as
-// before 201 — turning bitmap scans off there made the generic plan read the
-// candidates by a sequential scan of the whole table (measured: 200 000 rows,
-// 19.6 ms → 64.8 ms per check), which grows with the store, while a bitmap
-// probe that ANDs the partial index of every supersedes link
-// (idx_dream_links_supersedes) is only chosen where that index is small.
+// before 201: measured at 200 000 rows, the exact check took 20.2 ms before
+// and 20.3 ms after with the planner's choice, which read the probe through
+// idx_dream_links_target alone, and 64.8 ms with bitmap scans off (one run,
+// the same blocks of context_blocks read, the cause not isolated). A
+// BitmapAnd with idx_dream_links_supersedes, the partial index of every
+// supersedes link keyed by source, was chosen only in a small store whose
+// statistics counted a twentieth of its supersedes links.
 // ctx_guard_check (migration 201) carries
 // the same text with p_block_id for $1; TestGuardSupersededDefinitionMatchesTheQuery
 // and TestGuardExactSourceMatchesFunction hold the two and the query side
