@@ -33,7 +33,9 @@ const (
 	minVariance  = 0.0001
 )
 
-// Prefix determines the asymmetric instruction prefix for embeddings.
+// Prefix is the side of an asymmetric embedding: the search query, or the
+// document it searches. Which instruction prefix a side gets is a property of
+// the model (PrefixFor); the side is what a call site knows.
 type Prefix int
 
 const (
@@ -41,7 +43,13 @@ const (
 	PrefixDocument
 )
 
-func (p Prefix) text() string {
+// Builtin is ctx's own instruction prefix of the side: the text every model
+// embeds under whose register row leaves the side's column NULL, and every
+// model without a register row (context_embed_models, migration 200). It is
+// part of the vector space of every vector made that way — the stored corpus
+// of such a model and the cache keys of the time before 200 — and must never
+// change: a new text would move that space under an unchanged model name.
+func (p Prefix) Builtin() string {
 	switch p {
 	case PrefixQuery:
 		return "Instruct: Represent the query for retrieving relevant documents\nContent: "
@@ -50,6 +58,32 @@ func (p Prefix) text() string {
 	default:
 		return ""
 	}
+}
+
+// For is the side's prefix under one register row: the row's column for the
+// side, or Builtin where the column is NULL. "" stays "" (no prefix).
+func (p Prefix) For(prof backends.EmbedProfile) string {
+	var col *string
+	switch p {
+	case PrefixQuery:
+		col = prof.QueryPrefix
+	case PrefixDocument:
+		col = prof.DocumentPrefix
+	}
+	if col == nil {
+		return p.Builtin()
+	}
+	return *col
+}
+
+// PrefixFor is the prefix model embeds the side under on rows of b's pool
+// snapshot: its register row there (Backend.EmbedProfile), Builtin for a
+// model without one. model is the model the call resolved for its role on b
+// (ModelFor), so every attempt of a chain — a fallback row with its own model
+// string too — embeds under the prefix of the model that answers it.
+func PrefixFor(b *backends.Backend, model string, p Prefix) string {
+	prof, _ := b.EmbedProfile(model)
+	return p.For(prof)
 }
 
 // --- Ollama wire format ---.
@@ -171,17 +205,27 @@ func (in wireInput) marshal(v any) ([]byte, error) {
 // (F1-W5) — the wire path (/api/embed vs /v1/embeddings) can never diverge
 // from the host it was configured with. Any protocol other than "openai"
 // takes the ollama path (pre-W5 dispatch semantics, incl. empty).
+// The text goes out behind the prefix b.Model embeds the side under
+// (PrefixFor: its register row in b's snapshot, the built-in pair without
+// one — for such a model the body is byte-identical to the one before the
+// register carried prefixes). An answer whose length the model's register
+// row rules out is refused (ErrRegisterDimensions), never cut.
 // promptTokens is the backend-reported input token count (MW5: embeds charge
 // prompt tokens into the dispatch usage meter); 0 when the backend reports
 // none — the call site then charges nothing instead of estimating (C1).
 func Embed(ctx context.Context, b backends.Backend, text string, prefix Prefix) (vec []float32, promptTokens int, err error) {
-	in := wireInput{texts: []string{prefix.text() + text}, bare: true}
+	in := wireInput{texts: []string{PrefixFor(&b, b.Model, prefix) + text}, bare: true}
 
 	raw, promptTokens, err := embedWire[float64](ctx, b, b.Model, in, httpx.MaxResponseBytes, rawAnswer{})
 	if err != nil {
 		return nil, 0, err
 	}
 
+	if prof, ok := b.EmbedProfile(b.Model); ok {
+		if err := checkRegisteredLength(b.Model, prof, len(raw[0])); err != nil {
+			return nil, 0, err
+		}
+	}
 	if len(raw[0]) < TargetDims {
 		return nil, 0, fmt.Errorf("embed: embedding too short: got %d, need >= %d", len(raw[0]), TargetDims)
 	}
@@ -193,6 +237,46 @@ func Embed(ctx context.Context, b backends.Backend, text string, prefix Prefix) 
 	}
 
 	return vec, promptTokens, nil
+}
+
+// ErrRegisterDimensions is the refusal of an answer whose length the model's
+// register row rules out: the endpoint answered with another model under the
+// name (a server that answers every model name with the one model it has
+// loaded does that), and cutting the vector to the column would store it in
+// the wrong space under the right label.
+var ErrRegisterDimensions = errors.New("embed: the answer's length does not match the model's register row")
+
+// registerLengthError is how Embed returns ErrRegisterDimensions: with its
+// failover class, model_mismatch (review finding M2). Unclassified, the
+// refusal was a server fault, which stops the chain without a cooldown — a
+// correct fallback row was never asked, and the wrong row was asked first
+// on every call.
+type registerLengthError struct{ msg string }
+
+func (e *registerLengthError) Error() string { return e.msg }
+
+func (e *registerLengthError) Unwrap() error { return ErrRegisterDimensions }
+
+// FailoverClass names the class for backends.Classify.
+func (e *registerLengthError) FailoverClass() backends.ErrClass { return backends.ClassModelMismatch }
+
+// checkRegisteredLength holds an answer of n components against model's
+// register row: exactly native_dims, for a Matryoshka model too. ctx's own
+// embed calls never ask for fewer dimensions (neither wire body carries a
+// dimensions field), so a model answers them at its native length; a shorter
+// answer under a Matryoshka model's name is another model whose native length
+// happens to lie in the cut range — harrier-oss-v1-0.6b's 1024 under
+// qwen3-embedding-8b (4096 native, 1024 stored) — and admitting it would store
+// that model's vectors under the other's label (review finding H1, round 3).
+// The cut to the column happens here, after the check. A row without
+// dimensions (native_dims 0) checks nothing; a model without a row is not
+// called here.
+func checkRegisteredLength(model string, prof backends.EmbedProfile, n int) error {
+	if prof.NativeDims <= 0 || n == prof.NativeDims {
+		return nil
+	}
+	return &registerLengthError{msg: fmt.Sprintf("%v: %d components for %q, its row says %d native (ctx asks every model for its native length and cuts it itself) — the endpoint serves another model under this name; nothing is cut or stored",
+		ErrRegisterDimensions, n, model, prof.NativeDims)}
 }
 
 // EmbedRaw embeds the inputs of one gateway sub-block (design/02 §4.8,

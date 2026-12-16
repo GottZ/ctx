@@ -54,6 +54,13 @@ type embedMigrationData struct {
 	Reason        string `json:"reason"`
 	Exact         bool   `json:"exact"`
 	Limit         int    `json:"limit"`
+	// Probe asks status to run the endpoint probe (review finding N5: three
+	// wire calls on the target endpoint, so not on every read).
+	Probe bool `json:"probe"`
+	// SameWeights is the operator's declaration (create, confirm) that
+	// to_model is from_model's weights under a new name: the endpoint probe
+	// then requires one model under both names (review finding M4).
+	SameWeights bool `json:"same_weights"`
 }
 
 // embedMigrationView is the RICH status wire shape (manage-only). It carries
@@ -86,6 +93,13 @@ type embedMigrationView struct {
 	CreatedAt         time.Time       `json:"created_at"`
 	StartedAt         *time.Time      `json:"started_at"`
 	FinishedAt        *time.Time      `json:"finished_at"`
+	// EndpointProbe is the endpoint probe run for this status read while the
+	// migration is active and the read asked for it (data.probe;
+	// embedmigration.ProbeEndpoint): whether the target tells the new model
+	// from the old one by name, and the warning when it answers a name nobody
+	// serves. EndpointProbeError when it could not run; both null without it.
+	EndpointProbe      *embedmigration.EndpointProbe `json:"endpoint_probe"`
+	EndpointProbeError *string                       `json:"endpoint_probe_error"`
 }
 
 // embedFailureRow is one context_embed_failures row in the admin-only failures
@@ -136,7 +150,7 @@ func embedMigrationMechErr(w http.ResponseWriter, r *http.Request, action string
 		errors.Is(err, embedmigration.ErrToModelUnknown),
 		errors.Is(err, embedmigration.ErrDimsMismatch),
 		errors.Is(err, embedmigration.ErrBackendNotFound),
-		errors.Is(err, embedmigration.ErrBackendNotLocal),
+		errors.Is(err, embedmigration.ErrBackendExternal),
 		errors.Is(err, embedmigration.ErrBackendNotGlobalScoped),
 		errors.Is(err, embedmigration.ErrBackendMissingEmbedNext),
 		errors.Is(err, embedmigration.ErrRestEmbeddingNextData),
@@ -156,6 +170,15 @@ func embedMigrationMechErr(w http.ResponseWriter, r *http.Request, action string
 		errors.Is(err, events.ErrConfirmNoFlipTarget),
 		errors.Is(err, events.ErrConfirmEmbedKeyNotFlippable),
 		errors.Is(err, events.ErrConfirmEmbedNextForeign),
+		errors.Is(err, events.ErrConfirmEmbedRowNotArmed),
+		errors.Is(err, events.ErrConfirmTargetsChanged),
+		errors.Is(err, events.ErrConfirmEndpointProbe),
+		errors.Is(err, events.ErrRollbackUnflipRowCountMismatch),
+		errors.Is(err, events.ErrRollbackEmbedRowOffModel),
+		errors.Is(err, events.ErrRollbackTargetsChanged),
+		errors.Is(err, embedmigration.ErrEndpointServesOneModel),
+		errors.Is(err, embedmigration.ErrEndpointNotSameWeights),
+		errors.Is(err, embedmigration.ErrEndpointProbeFailed),
 		errors.Is(err, events.ErrConfirmNextIndexNotReady),
 		errors.Is(err, events.ErrConfirmIncomplete),
 		errors.Is(err, events.ErrConfirmRuntimeIndexBusy),
@@ -192,11 +215,19 @@ func cutoverOutcome(swapped bool, err error) string {
 // returns the new id; every validation refusal is surfaced verbatim.
 func (h *ManageHandler) handleEmbedMigrationCreate(w http.ResponseWriter, r *http.Request, req manageRequest) {
 	d := parseEmbedMigrationData(req)
+	var probe *embedmigration.EndpointProbe
 	id, err := embedmigration.Create(r.Context(), h.pool, embedmigration.CreateParams{
 		FromModel:     d.FromModel,
 		ToModel:       d.ToModel,
 		ToBackend:     d.ToBackend,
 		ReuseExisting: d.ReuseExisting,
+		// The endpoint probe (H1b) after the backend validation, before the
+		// row is written.
+		Probe: func(ctx context.Context) error {
+			var perr error
+			probe, perr = h.endpointProbe(ctx, d.ToBackend, d.FromModel, d.ToModel)
+			return probeRefusal(probe, perr, d.SameWeights)
+		},
 	}, embedmigration.StatfsChecker(embedMigrationDiskCheckPath))
 	if err != nil {
 		// A model or backend name the database cannot store (a NUL
@@ -210,7 +241,7 @@ func (h *ManageHandler) handleEmbedMigrationCreate(w http.ResponseWriter, r *htt
 		embedMigrationMechErr(w, r, req.Action, err, statementOutcome(err))
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"success": true, "id": id})
+	writeJSON(w, http.StatusOK, map[string]any{"success": true, "id": id, "endpoint_probe": probe})
 }
 
 // resolveMigrationID returns req.ID when set, else the single active migration's
@@ -265,7 +296,7 @@ func (h *ManageHandler) handleEmbedMigrationStatus(w http.ResponseWriter, r *htt
 		id = m.ID
 	}
 
-	v, err := h.loadEmbedMigrationView(ctx, id, d.Exact)
+	v, err := h.loadEmbedMigrationView(ctx, id, d.Exact, d.Probe)
 	if errors.Is(err, pgx.ErrNoRows) {
 		writeJSON(w, http.StatusNotFound, map[string]any{
 			"success": false, "error": "embed-migration: migration id not found",
@@ -284,8 +315,11 @@ func (h *ManageHandler) handleEmbedMigrationStatus(w http.ResponseWriter, r *htt
 // drift of a title or content change, which nulls the _next pair through
 // InvalidateEmbeddingTx, can only push it low, never below zero on the display); the
 // exact index count runs ONLY when requested (a scan the Verify gate normally
-// owns). The infinity counts are two indexed count(*) over context_embed_failures.
-func (h *ManageHandler) loadEmbedMigrationView(ctx context.Context, id string, exact bool) (*embedMigrationView, error) {
+// owns), and so does the endpoint probe of an active migration (probe; three
+// wire calls on the target endpoint beside the arm and the live queries,
+// review finding N5). The infinity counts are two indexed count(*) over
+// context_embed_failures.
+func (h *ManageHandler) loadEmbedMigrationView(ctx context.Context, id string, exact, probe bool) (*embedMigrationView, error) {
 	v := &embedMigrationView{}
 	err := h.pool.QueryRow(ctx,
 		`SELECT id::text, status, from_model, to_model, to_backend, mode,
@@ -303,6 +337,18 @@ func (h *ManageHandler) loadEmbedMigrationView(ctx context.Context, id string, e
 		return nil, err
 	}
 	v.Pending = arithmeticPending(v.TotalBlocks, v.MigratedCount, v.FailedCount, v.SkippedCount)
+	switch embedmigration.Status(v.Status) {
+	case embedmigration.StatusPending, embedmigration.StatusRunning, embedmigration.StatusPaused, embedmigration.StatusVerifying:
+		if !probe {
+			break
+		}
+		if p, perr := h.endpointProbe(ctx, v.ToBackend, v.FromModel, v.ToModel); perr != nil {
+			msg := perr.Error()
+			v.EndpointProbeError = &msg
+		} else {
+			v.EndpointProbe = p
+		}
+	}
 
 	// Both infinity sets (§4.4): the migration-scoped parked set and the
 	// backfill-scoped one (Pfad A/B oversize memos live independently of any
@@ -441,7 +487,22 @@ func (h *ManageHandler) handleEmbedMigrationConfirm(w http.ResponseWriter, r *ht
 	if !ok {
 		return
 	}
-	res, err := events.ConfirmEmbedMigration(ctx, h.pool, h.backendPool, id)
+	// The endpoint probe again, right before the swap (H1b): the target and
+	// model of the migration row, read when the confirm's preflight passed.
+	probe := events.WithEndpointProbe(func(ctx context.Context) (*embedmigration.EndpointProbe, error) {
+		var toBackend, fromModel, toModel string
+		if err := h.pool.QueryRow(ctx,
+			`SELECT to_backend, from_model, to_model FROM context_embed_migrations WHERE id = $1::uuid`, id,
+		).Scan(&toBackend, &fromModel, &toModel); err != nil {
+			return nil, err
+		}
+		return h.endpointProbe(ctx, toBackend, fromModel, toModel)
+	})
+	opts := []events.ConfirmOption{probe}
+	if parseEmbedMigrationData(req).SameWeights {
+		opts = append(opts, events.WithSameWeights())
+	}
+	res, err := events.ConfirmEmbedMigration(ctx, h.pool, h.backendPool, id, opts...)
 	if err != nil {
 		embedMigrationMechErr(w, r, req.Action, err, cutoverOutcome(res != nil, err))
 		return
@@ -456,6 +517,7 @@ func (h *ManageHandler) handleEmbedMigrationConfirm(w http.ResponseWriter, r *ht
 		"sweep_cleared":          res.SweepCleared,
 		"memos_copied":           res.MemosCopied,
 		"flipped_backends":       res.FlippedBackends,
+		"endpoint_probe":         res.EndpointProbe,
 	})
 }
 

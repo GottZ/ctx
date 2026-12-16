@@ -31,6 +31,7 @@ import (
 
 	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/config"
+	"github.com/GottZ/ctx/internal/embed"
 	"github.com/GottZ/ctx/internal/recall"
 	"github.com/GottZ/ctx/internal/store"
 )
@@ -160,11 +161,13 @@ func (s *Scheduler) recallCheckOnce(ctx context.Context, includeExpensive bool, 
 		parkMax = 10 * time.Minute
 	}
 
+	embedModel, embedQueryPrefix := s.resolveRecallEmbedModel(cfg)
 	hooks := recall.Hooks{
-		BeforeProbe:  s.recallDemandGate(demand, parkMax),
-		EmbedModel:   s.resolveRecallEmbedModel(cfg),
-		PrevScopes:   s.recallPrevScopes(ctx),
-		SelectStrata: selectRecallStrata(includeExpensive, cursor),
+		BeforeProbe:      s.recallDemandGate(demand, parkMax),
+		EmbedModel:       embedModel,
+		EmbedQueryPrefix: embedQueryPrefix,
+		PrevScopes:       s.recallPrevScopes(ctx),
+		SelectStrata:     selectRecallStrata(includeExpensive, cursor),
 	}
 
 	// Stamp the actual-run marker PAST the pre-run demand defer (MW12/§4.5, guard
@@ -254,17 +257,20 @@ func (s *Scheduler) recallDemandGate(demand func() int, parkMax time.Duration) f
 
 // resolveRecallEmbedModel resolves the EFFECTIVE embed model string wire-free
 // (§4.2.6): the RoleEmbed chain head's model, exactly the string the query
-// embeddings were cached under, so SampleLogQueries's touch-free cache join
-// matches. Wire-free — EmbedChain only resolves, it never calls a backend. No
-// eligible backend (or an unwired pool) returns "" → the sampler falls back to
-// loo, wire-free doctrine intact (migrationModelGuard pattern).
-func (s *Scheduler) resolveRecallEmbedModel(cfg *config.Config) string {
+// embeddings were cached under, and the prefix that model embeds a query
+// under (embed.PrefixFor, the chain head's register row) — the other part of
+// the cache key — so SampleLogQueries's touch-free cache join matches.
+// Wire-free — EmbedChain only resolves, it never calls a backend. No eligible
+// backend (or an unwired pool) returns "" → the sampler falls back to loo,
+// wire-free doctrine intact (migrationModelGuard pattern).
+func (s *Scheduler) resolveRecallEmbedModel(cfg *config.Config) (model, queryPrefix string) {
 	router := s.newRouter(cfg, store.GlobalScope)
 	chain, _, err := router.EmbedChain(router.FloorSens(backends.SensPublic, store.GlobalScope))
 	if err != nil || len(chain) == 0 {
-		return ""
+		return "", ""
 	}
-	return chain[0].ModelFor(backends.RoleEmbed).Model
+	model = chain[0].ModelFor(backends.RoleEmbed).Model
+	return model, embed.PrefixFor(&chain[0], model, embed.PrefixQuery)
 }
 
 // recallPrevScopes reads the previous run's measured scope per stratum for the

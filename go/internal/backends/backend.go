@@ -203,6 +203,50 @@ type Backend struct {
 	ExtraBody    map[string]any
 	Limits       map[string]any
 	Metadata     map[string]any
+
+	// EmbedProfiles is the embedding model register (context_embed_models,
+	// migration 200) of the snapshot this row was loaded in: every row of
+	// one Pool.Reload shares the same map, read in the same reload as
+	// context_backends, so the model a role resolves to (ModelMap) and the
+	// prefixes that model embeds under (EmbedProfile) come from one read.
+	// nil on rows that were not loaded by a reload (config-derived tuples,
+	// test rows): every model then embeds with ctx's built-in prefixes.
+	// Read-only; never serialized.
+	EmbedProfiles EmbedProfiles `json:"-"`
+}
+
+// EmbedProfile is one embedding model's register row as the pool loads it
+// (context_embed_models.query_prefix / document_prefix, migration 200): the
+// instruction prefix put in front of a search query and of a document before
+// they are embedded. nil: the column is NULL — ctx's built-in prefix of that
+// side (embed.Prefix.Builtin). "": no prefix, the text is embedded as it is.
+// Any other value: that text, byte for byte.
+type EmbedProfile struct {
+	QueryPrefix    *string
+	DocumentPrefix *string
+	// NativeDims, StoredDims and Matryoshka are the row's dimensions: an
+	// embed call of the model must answer with exactly NativeDims components,
+	// a Matryoshka model too — ctx never asks for fewer and cuts the vector
+	// itself. Another length is another model behind the name (embed.Embed
+	// refuses it, never cuts it into the vector column).
+	NativeDims int
+	StoredDims int
+	Matryoshka bool
+}
+
+// EmbedProfiles is the register of one pool snapshot: model_key → its row.
+// A model without a register row is absent and embeds with the built-in
+// prefixes. Built by Pool.Reload and never written afterwards.
+type EmbedProfiles map[string]EmbedProfile
+
+// EmbedProfile returns model's register row from the snapshot b was loaded
+// in; ok is false when the model has no row there (or b was not loaded by a
+// reload). The caller passes the model it resolved for the role it embeds
+// under (ModelFor), so a fallback row with its own model string is looked up
+// under that string, not under the chain head's.
+func (b *Backend) EmbedProfile(model string) (EmbedProfile, bool) {
+	p, ok := b.EmbedProfiles[model]
+	return p, ok
 }
 
 // EgressGuarded reports whether this row is tenant-owned and therefore an

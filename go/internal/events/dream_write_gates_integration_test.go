@@ -145,7 +145,7 @@ func wgSeed(t *testing.T, pool *pgxpool.Pool, embedModel string) {
 	}
 	if _, err := pool.Exec(ctx,
 		`INSERT INTO context_embed_cache (text_hash, model, embedding, text_preview) VALUES ($1, $2, $3, $4)`,
-		embedcache.HashKey(embed.PrefixQuery, wgKeyword), embedModel, wgVec(), wgKeyword); err != nil {
+		embedcache.HashKey(embed.PrefixQuery, embed.PrefixQuery.Builtin(), wgKeyword), embedModel, wgVec(), wgKeyword); err != nil {
 		t.Fatalf("seed keyword embed cache: %v", err)
 	}
 }

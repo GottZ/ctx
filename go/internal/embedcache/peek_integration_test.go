@@ -36,7 +36,7 @@ func TestPeekByHashTouchFree(t *testing.T) {
 
 	const model = "peek-test-model"
 	const text = "which scheduler arm owns the janitor bundle"
-	key := embedcache.HashKey(embed.PrefixQuery, text)
+	key := embedcache.HashKey(embed.PrefixQuery, embed.PrefixQuery.Builtin(), text)
 	vec := make([]float32, 1024)
 	for i := range vec {
 		vec[i] = float32(i%7) * 0.1
@@ -103,7 +103,7 @@ func TestPeekByHashTouchFree(t *testing.T) {
 	t.Logf("GREEN (PeekByHash): hit_count stays %d, last_access stays %v", hits2, last2)
 
 	// Miss semantics: unknown hash is (nil, false, nil), not an error.
-	none, hit, err := embedcache.PeekByHash(ctx, pool, embedcache.HashKey(embed.PrefixQuery, "never cached"), model)
+	none, hit, err := embedcache.PeekByHash(ctx, pool, embedcache.HashKey(embed.PrefixQuery, embed.PrefixQuery.Builtin(), "never cached"), model)
 	if err != nil || hit || none != nil {
 		t.Errorf("miss: got (%v, %v, %v), want (nil, false, nil)", none, hit, err)
 	}

@@ -100,8 +100,12 @@ type snapshot struct {
 	// scoping, UNIQUE(scope,name)) never cross-count each other's members. The
 	// status frame's member_count reads this exact figure.
 	memberCount map[string]int
-	version     int64
-	loadedAt    time.Time
+	// embedProfiles is the embedding model register (context_embed_models,
+	// migration 200), loaded in the same reload as the backends; every row
+	// in backends carries the same map (Backend.EmbedProfiles).
+	embedProfiles EmbedProfiles
+	version       int64
+	loadedAt      time.Time
 }
 
 // Pool is the declarative backend pool: an immutable snapshot of
@@ -112,6 +116,16 @@ type Pool struct {
 	secrets SecretResolver
 	snap    atomic.Pointer[snapshot]
 	version atomic.Int64
+	// reloadSlot serializes Reload (one slot): a reload that started reading
+	// earlier stores its snapshot before a later one starts reading, so the
+	// later read is always the one that stays. Unserialized, a reload that
+	// read before a cutover's commit (a ClassAuth self-heal, a handler
+	// mutation) could store after the cutover's synchronous reload and bring
+	// the pre-flip model_map back until the next reload. A slot rather than a
+	// mutex: a reload waits for it only as long as its own context (PR #638
+	// review — a reload stalled in its read held a mutex, and an admin
+	// write's follow-up reload with its 10-s bound waited at Lock past it).
+	reloadSlot chan struct{}
 
 	healthM sync.Mutex
 	health  map[string]*healthState // key = Backend.ID
@@ -132,7 +146,8 @@ type Pool struct {
 // stub, P1–P4): api_key_refs then resolve to empty keys with a warning.
 func NewPool(q pgxdb.Querier, secrets SecretResolver) *Pool {
 	p := &Pool{q: q, secrets: secrets, health: make(map[string]*healthState),
-		caps: make(map[string]capEntry), capKick: make(chan struct{}, 1), capTimeout: CapabilityProbeTimeout}
+		caps: make(map[string]capEntry), capKick: make(chan struct{}, 1), capTimeout: CapabilityProbeTimeout,
+		reloadSlot: make(chan struct{}, 1)}
 	p.snap.Store(&snapshot{})
 	return p
 }
@@ -162,6 +177,11 @@ SELECT profile_id, backend_id
   FROM context_disable_profile_backends
  ORDER BY profile_id, backend_id`
 
+// reloadAfterRowsHook runs inside Reload between the read of the rows and
+// the reads after it — a test seam for a write in that window (PR #638
+// review); nil in production.
+var reloadAfterRowsHook func()
+
 // Reload loads context_backends, resolves api_key_refs in-memory and swaps
 // the snapshot atomically. Triggers: boot, NOTIFY (entity=context_backends),
 // synchronous after every backend-* mutation, and ClassAuth self-heal (P2).
@@ -169,19 +189,64 @@ SELECT profile_id, backend_id
 // doctrine); a failed secret resolution keeps the BACKEND (keyless) so the
 // 401→ClassAuth→Reload self-heal path stays reachable.
 func (p *Pool) Reload(ctx context.Context) error {
-	rows, err := p.q.Query(ctx, loadBackendsSQL)
-	if err != nil {
-		return fmt.Errorf("backends: load: %w", err)
+	select {
+	case p.reloadSlot <- struct{}{}:
+	case <-ctx.Done():
+		return fmt.Errorf("backends: reload: waiting for the reload before it: %w", ctx.Err())
 	}
-	defer rows.Close()
+	defer func() { <-p.reloadSlot }()
 
-	var loaded []Backend
-	for rows.Next() {
-		b, err := scanBackend(rows)
-		if err != nil {
-			return fmt.Errorf("backends: scan: %w", err)
+	// The rows, the disable profiles and the embedding model register come
+	// from one database snapshot (PR #638 review): read one after the other,
+	// a write between them — a cutover's flip and a prefix change of the
+	// model it leaves — gave a model/prefix pair that never existed together.
+	// A source that opens transactions (the pool, a pgx.Conn) is read in one
+	// repeatable-read, read-only transaction; a plain Querier (test doubles)
+	// is read as before. Secrets are resolved after the read, outside it.
+	var (
+		loaded        []Backend
+		profiles      []Profile
+		memberships   []profileMembership
+		embedProfiles EmbedProfiles
+	)
+	read := func(q pgxdb.Querier) error {
+		var err error
+		if loaded, err = loadBackends(ctx, q); err != nil {
+			return err
 		}
-		warnUnresolvedPrompts(slog.Default(), &b)
+		if reloadAfterRowsHook != nil {
+			reloadAfterRowsHook()
+		}
+		// Disable profiles + memberships (092, U01-W1) go into the SAME
+		// atomic swap as the backends — chain-time consumers (W2) always see
+		// backends and profile state consistent to each other. A failed load
+		// keeps the previous snapshot (settings.Reload doctrine), same as a
+		// failed backend load.
+		if profiles, memberships, err = loadProfiles(ctx, q); err != nil {
+			return err
+		}
+		// The embedding model register (migration 200) goes into the same
+		// swap and onto every row: the model a role resolves to (model_map)
+		// and the prefixes that model embeds under are always of one read — a
+		// cutover's model_map flip brings its prefixes along in the same
+		// reload.
+		embedProfiles, err = loadEmbedProfiles(ctx, q)
+		return err
+	}
+	var err error
+	if b, ok := p.q.(pgxdb.Beginner); ok {
+		err = pgxdb.WriteOpts(ctx, b, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly},
+			pgxdb.Stages{Begin: "backends: load: begin", Commit: "backends: load: commit"},
+			func(tx pgx.Tx) error { return read(tx) })
+	} else {
+		err = read(p.q)
+	}
+	if err != nil {
+		return err
+	}
+	for i := range loaded {
+		b := &loaded[i]
+		warnUnresolvedPrompts(slog.Default(), b)
 		if b.APIKeyRef != "" {
 			if p.secrets == nil {
 				slog.Warn("backends: no secret resolver configured — backend stays keyless",
@@ -195,35 +260,92 @@ func (p *Pool) Reload(ctx context.Context) error {
 				b.APIKey = key
 			}
 		}
-		loaded = append(loaded, b)
-	}
-	if err := rows.Err(); err != nil {
-		return fmt.Errorf("backends: load: %w", err)
-	}
-
-	// Disable profiles + memberships (092, U01-W1) go into the SAME atomic swap
-	// as the backends — chain-time consumers (W2) always see backends and
-	// profile state consistent to each other. A failed load keeps the previous
-	// snapshot (settings.Reload doctrine), same as a failed backend load.
-	profiles, memberships, err := p.loadProfiles(ctx)
-	if err != nil {
-		return err
+		b.EmbedProfiles = embedProfiles
 	}
 
 	v := p.version.Add(1)
 	p.snap.Store(&snapshot{
-		backends:    loaded,
-		profiles:    profiles,
-		disabledBy:  buildDisabledBy(profiles, memberships),
-		memberOf:    buildMemberOf(profiles, memberships),
-		memberCount: buildMemberCounts(memberships),
-		version:     v,
-		loadedAt:    time.Now(),
+		backends:      loaded,
+		profiles:      profiles,
+		disabledBy:    buildDisabledBy(profiles, memberships),
+		memberOf:      buildMemberOf(profiles, memberships),
+		memberCount:   buildMemberCounts(memberships),
+		embedProfiles: embedProfiles,
+		version:       v,
+		loadedAt:      time.Now(),
 	})
 	slog.Info("backends: snapshot reloaded", "version", v,
-		"backends", len(loaded), "profiles", len(profiles))
+		"backends", len(loaded), "profiles", len(profiles), "embed_models", len(embedProfiles))
 	p.afterReload(loaded)
 	return nil
+}
+
+// loadBackends reads the rows of context_backends (one Reload's first read).
+func loadBackends(ctx context.Context, q pgxdb.Querier) ([]Backend, error) {
+	rows, err := q.Query(ctx, loadBackendsSQL)
+	if err != nil {
+		return nil, fmt.Errorf("backends: load: %w", err)
+	}
+	defer rows.Close()
+	var loaded []Backend
+	for rows.Next() {
+		b, err := scanBackend(rows)
+		if err != nil {
+			return nil, fmt.Errorf("backends: scan: %w", err)
+		}
+		loaded = append(loaded, b)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("backends: load: %w", err)
+	}
+	return loaded, nil
+}
+
+// loadEmbedProfilesSQL reads the embedding model register (114, prefixes since
+// 200). Every row is loaded, also one whose prefixes are both NULL: a row is
+// what makes a model "registered" (the migration arm's guard asks that), and
+// the register holds one row per model, not one per block.
+const loadEmbedProfilesSQL = `
+SELECT model_key, query_prefix, document_prefix, native_dims, stored_dims, matryoshka
+  FROM context_embed_models
+ ORDER BY model_key`
+
+// loadEmbedProfiles reads the register for one reload. An error bubbles up so
+// Reload keeps the previous snapshot: a snapshot without the register would
+// embed every model with the built-in prefixes — a registered model with other
+// prefixes would then embed into another space under its own name.
+func loadEmbedProfiles(ctx context.Context, q pgxdb.Querier) (EmbedProfiles, error) {
+	rows, err := q.Query(ctx, loadEmbedProfilesSQL)
+	if err != nil {
+		return nil, fmt.Errorf("backends: load embed models: %w", err)
+	}
+	defer rows.Close()
+	out := EmbedProfiles{}
+	for rows.Next() {
+		var key string
+		var prof EmbedProfile
+		if err := rows.Scan(&key, &prof.QueryPrefix, &prof.DocumentPrefix, &prof.NativeDims, &prof.StoredDims, &prof.Matryoshka); err != nil {
+			return nil, fmt.Errorf("backends: scan embed model: %w", err)
+		}
+		out[key] = prof
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("backends: load embed models: %w", err)
+	}
+	return out, nil
+}
+
+// EmbedProfiles returns the embedding model register of the current snapshot
+// (context_embed_models, migration 200): for a Backend built outside a reload
+// (the equivalence probe's unsaved candidate) that must embed exactly as a
+// pool row would, and for the register's operator view. Snapshot-owned —
+// read-only. A nil pool has no register (every model embeds with the
+// built-in prefixes).
+func (p *Pool) EmbedProfiles() EmbedProfiles {
+	if p == nil {
+		return nil
+	}
+	return p.snap.Load().embedProfiles
 }
 
 // profileMembership is one context_disable_profile_backends row (092).
@@ -235,8 +357,8 @@ type profileMembership struct {
 // loadProfiles reads the disable-profile registry and its memberships (092).
 // Both queries carry a load-fixed ORDER BY (see the SQL consts). Errors bubble
 // up so Reload keeps the previous snapshot rather than publishing a partial one.
-func (p *Pool) loadProfiles(ctx context.Context) ([]Profile, []profileMembership, error) {
-	prows, err := p.q.Query(ctx, loadProfilesSQL)
+func loadProfiles(ctx context.Context, q pgxdb.Querier) ([]Profile, []profileMembership, error) {
+	prows, err := q.Query(ctx, loadProfilesSQL)
 	if err != nil {
 		return nil, nil, fmt.Errorf("backends: load profiles: %w", err)
 	}
@@ -254,7 +376,7 @@ func (p *Pool) loadProfiles(ctx context.Context) ([]Profile, []profileMembership
 		return nil, nil, fmt.Errorf("backends: load profiles: %w", err)
 	}
 
-	mrows, err := p.q.Query(ctx, loadProfileMembershipsSQL)
+	mrows, err := q.Query(ctx, loadProfileMembershipsSQL)
 	if err != nil {
 		return nil, nil, fmt.Errorf("backends: load memberships: %w", err)
 	}

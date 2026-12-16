@@ -35,6 +35,11 @@ const (
 	// ctx peer classes (W02-11, masterplan K15), appended: iota continues.
 	ClassBusy           // ctx peer refused admission (server_busy, concurrency_limit_exceeded) → STOP, NO cooldown
 	ClassQuotaExhausted // ctx peer: insufficient_quota → STOP, Retry-After|1h, cap 24h
+
+	// ClassModelMismatch: an embed answer whose length the model's register
+	// row rules out — the endpoint serves another model under the name
+	// (embed.ErrRegisterDimensions, migration 200) → next, 30s. Appended.
+	ClassModelMismatch
 )
 
 // String renders the class for slog/status output.
@@ -66,6 +71,8 @@ func (c ErrClass) String() string {
 		return "busy"
 	case ClassQuotaExhausted:
 		return "quota_exhausted"
+	case ClassModelMismatch:
+		return "model_mismatch"
 	default:
 		return "unknown"
 	}
@@ -77,6 +84,12 @@ func (c ErrClass) String() string {
 func (c ErrClass) Next() bool {
 	switch c {
 	case ClassTransport, ClassGateway, ClassRateLimit, ClassBilling, ClassAuth, ClassBadRequest, ClassNoProviders:
+		return true
+	case ClassModelMismatch:
+		// The answer was refused before it was used, and every row holds its
+		// own answer against the register: the next row is safe to ask. The
+		// re-embed migration arm does not take that way round — it reads the
+		// class off the attempts and pauses (events, migrateOneEmbedding).
 		return true
 	case ClassBusy, ClassQuotaExhausted:
 		// Fail-closed until their walk rules land: after busy the chain may
@@ -97,7 +110,12 @@ func (c ErrClass) Next() bool {
 // retryAfter (from a 429) wins over the class default, capped at 5 minutes.
 func (c ErrClass) Cooldown(retryAfter time.Duration) time.Duration {
 	switch c {
-	case ClassTransport, ClassGateway:
+	case ClassTransport, ClassGateway, ClassModelMismatch:
+		// A model mismatch is a configuration fault of the endpoint, but the
+		// row is one cooldown per row, not per model: the migration arm's
+		// refusal under embed_next cools the row its query path uses too. The
+		// gateway's short cooldown sorts the row behind the others without
+		// keeping a repaired endpoint out for long.
 		return 30 * time.Second
 	case ClassRateLimit:
 		d := 60 * time.Second

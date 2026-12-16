@@ -31,9 +31,12 @@ import (
 // probeChatTimeout).
 const embedEquivProbeTimeout = 60 * time.Second
 
-// embedEquivSamples is the canonical probe corpus: both asymmetric prefixes,
+// embedEquivSamples is the canonical probe corpus: both asymmetric sides,
 // Umlaute/ß, code, symbol noise and a long input — the axes along which
-// tokenizer or quantization differences separate vector spaces first.
+// tokenizer or quantization differences separate vector spaces first. Each
+// side is embedded under the prefix the embedding model has for it
+// (embed.PrefixFor, the register of the pool snapshot) — reference and
+// candidate each under their own model's, as serving would embed them.
 var embedEquivSamples = []struct {
 	label  string
 	prefix embed.Prefix
@@ -126,12 +129,15 @@ func (h *ManageHandler) handleEmbedEquivalence(w http.ResponseWriter, r *http.Re
 		result["metadata_patch"] = map[string]any{
 			"embed_equivalence_verified": true,
 			"embed_equivalence_proof": map[string]any{
-				"reference":  ref.Name,
-				"ref_model":  ref.Model,
-				"model":      cand.Model,
-				"min_cosine": minCos,
-				"samples":    len(samples),
-				"checked_at": time.Now().UTC().Format(time.RFC3339),
+				"reference": ref.Name,
+				"ref_model": ref.Model,
+				"model":     cand.Model,
+				// The prefixes both sides were probed under (provenEquivalentTo).
+				"ref_prefixes": prefixDigestOf(ref, ref.Model),
+				"prefixes":     prefixDigestOf(cand, cand.Model),
+				"min_cosine":   minCos,
+				"samples":      len(samples),
+				"checked_at":   time.Now().UTC().Format(time.RFC3339),
 			},
 		}
 	}
@@ -156,10 +162,15 @@ func (h *ManageHandler) equivCandidate(ctx context.Context, req manageRequest, s
 		return &cand, ""
 	}
 
+	// The unsaved candidate embeds under the prefixes its model has in the
+	// register the pool rows of this moment were loaded with: the probe
+	// compares the vectors the row WOULD produce once saved (a pool row's
+	// copy carries the register by itself).
 	cand := backends.Backend{
-		Name:     "(unsaved)",
-		Host:     *spec.BaseURL,
-		Protocol: backends.ProtocolOpenAI,
+		Name:          "(unsaved)",
+		Host:          *spec.BaseURL,
+		Protocol:      backends.ProtocolOpenAI,
+		EmbedProfiles: h.backendPool.EmbedProfiles(),
 	}
 	if spec.Name != nil && *spec.Name != "" {
 		cand.Name = *spec.Name
@@ -240,6 +251,12 @@ func (h *ManageHandler) equivReference(ar *auth.AuthResult, cand *backends.Backe
 // "default" → F1 Model field, the ModelFor chain).
 func embedModelOf(b *backends.Backend) string {
 	return embedModelFor(b, backends.RoleEmbed)
+}
+
+// prefixDigestOf is prefixDigest of model's register row in b's snapshot.
+func prefixDigestOf(b *backends.Backend, model string) string {
+	prof, _ := b.EmbedProfile(model)
+	return prefixDigest(prof)
 }
 
 // embedModelFor resolves the model a call under one embed role would use on b

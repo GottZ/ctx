@@ -28,6 +28,7 @@ import (
 
 	"github.com/GottZ/ctx/internal/auth"
 	"github.com/GottZ/ctx/internal/backends"
+	"github.com/GottZ/ctx/internal/dispatch"
 	"github.com/GottZ/ctx/internal/store"
 	"github.com/GottZ/ctx/internal/testdb"
 )
@@ -267,7 +268,10 @@ func TestAdminWriteInputErrorsEmbedMigrationRoutes(t *testing.T) {
 	}
 	pool := testdb.SetupTestDB(t)
 	admin, _ := kaServerAdmin(context.Background(), t, pool)
-	h := NewManageHandler(pool, nil, nil, backends.NewPool(nil, nil), nil, nil, nil, nil)
+	// The pool reads the test database and the admitter is wired: create
+	// runs the endpoint probe against the target row (H1b).
+	h := NewManageHandler(pool, nil, nil, backends.NewPool(pool, nil), nil, nil, nil, nil)
+	h.SetAdmitter(dispatch.New(nil, dispatch.DefaultSettings()))
 	emcSeedModels(t, pool)
 	emcSeedBackend(t, pool)
 	c := func(route, input string, payload map[string]any) inputErrorCase {

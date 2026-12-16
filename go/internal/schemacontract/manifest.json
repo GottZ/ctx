@@ -1,9 +1,9 @@
 {
   "manifest_version": 1,
   "generated_against": {
-    "migration_max": 199,
-    "migration_count": 87,
-    "migration_chain_sha256": "cfae92012324b1f6397f1d65616b930bd2f514ff1d66406d9a912a8243d1e8ec",
+    "migration_max": 200,
+    "migration_count": 88,
+    "migration_chain_sha256": "9fa7c40d819516069fb67d3131a8c468ac539cc126cfe40226ffbc499227b681",
     "pg_major": 18,
     "image": "pgvector-timescaledb:pg18"
   },
@@ -1661,6 +1661,18 @@
           "type": "timestamp with time zone",
           "not_null": true,
           "storage": "p"
+        },
+        {
+          "name": "query_prefix",
+          "type": "text",
+          "not_null": false,
+          "storage": "x"
+        },
+        {
+          "name": "document_prefix",
+          "type": "text",
+          "not_null": false,
+          "storage": "x"
         }
       ],
       "row_security": false
@@ -6473,6 +6485,9 @@
     },
     "context_dream_links.trg_dream_link_write": {
       "def_hash": "29d8b95cf9b3a96a121ecf242dd43b85f642a332e7e93529daaad1193965cbbc"
+    },
+    "context_embed_models.trg_embed_models_notify": {
+      "def_hash": "d6524cec16f3700e43a1e35f81a95f75726906f304d1cebbab6638cae37c97c7"
     },
     "context_gateway_limits.trg_gateway_limits_audit": {
       "def_hash": "d6512dc95f3a6a03787a7aab2a103a8d5fad756dcd1ca54431e88276ba15b21e"

@@ -127,6 +127,17 @@ type migrateResult struct {
 	pickedAt time.Time
 }
 
+// modelMismatchAttempt is the backend of the first attempt of a chain walk
+// whose answer the register refused for its length, "" when there is none.
+func modelMismatchAttempt(attempts []embedcache.WireAttempt) string {
+	for _, a := range attempts {
+		if a.Class == backends.ClassModelMismatch.String() {
+			return a.Backend
+		}
+	}
+	return ""
+}
+
 // errMigrationServedModelMismatch is the per-block fail-closed net behind
 // the per-cycle Model-Guard (§4.2): the backend that ACTUALLY served the
 // embed resolved a model other than to_model under the embed_next key —
@@ -198,9 +209,8 @@ func (s *Scheduler) runEmbedMigrationCycle(ctx context.Context, router *dream.Ro
 	// A fully empty SensPublic chain (pool outage/eject) also pauses here:
 	// fail-closed, and it keeps the per-block empty-chain branch below
 	// unambiguous (there it can only mean the BLOCK's sensitivity).
-	if resolved, ok := migrationModelGuard(router, mig); !ok {
-		s.pauseMigrationModelGuard(ctx, mig,
-			fmt.Sprintf("model guard: resolved %q, expected %q", resolved, mig.ToModel))
+	if msg, ok := migrationModelGuard(router, mig); !ok {
+		s.pauseMigrationModelGuard(ctx, mig, msg)
 		return nil
 	}
 
@@ -375,15 +385,35 @@ func (s *Scheduler) maybeEnterVerifying(ctx context.Context, mig *embedmigration
 // migrationModelGuard resolves the RoleEmbed chain at the weakest
 // sensitivity (SensPublic — the broadest chain; the per-block FloorSens
 // re-resolve stays binding for every actual pick) and checks the chain
-// head's embed_next resolution against to_model (§4.2). Returns the
-// resolved string for the last_error message and whether the guard passes.
+// head's embed_next resolution against to_model (§4.2), and that to_model
+// has its register row in the snapshot the chain comes from (migration 200):
+// the prefixes a document is embedded under are looked up there, and a
+// snapshot read before the register write would embed every block under the
+// built-in prefixes and store the vectors as to_model's. The database holds
+// the row (create requires it, the migration row's foreign key keeps it), so
+// a miss is a snapshot older than the register write. Returns the
+// last_error message on a failure and whether the guard passes.
 func migrationModelGuard(router *dream.Router, mig *embedmigration.Migration) (string, bool) {
 	chain, _, err := router.EmbedChain(router.FloorSens(backends.SensPublic, store.GlobalScope))
 	if err != nil || len(chain) == 0 {
-		return "", false
+		return fmt.Sprintf("model guard: resolved %q, expected %q", "", mig.ToModel), false
 	}
 	resolved := chain[0].ModelFor(embedmigration.ModelMapKeyEmbedNext).Model
-	return resolved, resolved == mig.ToModel
+	if resolved != mig.ToModel {
+		return fmt.Sprintf("model guard: resolved %q, expected %q", resolved, mig.ToModel), false
+	}
+	if _, ok := chain[0].EmbedProfile(mig.ToModel); !ok {
+		return migrationRegisterGuardMessage(mig.ToModel, chain[0].Name), false
+	}
+	return "", true
+}
+
+// migrationRegisterGuardMessage is the last_error of a guard that found
+// to_model without its register row in the backend pool snapshot.
+func migrationRegisterGuardMessage(model, backend string) string {
+	return fmt.Sprintf("model guard: %q has no register row in the backend pool snapshot of backend %s "+
+		"(this instance has not reloaded since the model was registered; a backend or register write, "+
+		"or the listener's reconnect, reloads it) — resume once it has", model, backend)
 }
 
 // pauseMigrationModelGuard is the fail-closed CAS `running|verifying →
@@ -541,6 +571,23 @@ func (s *Scheduler) migrateOneEmbedding(ctx context.Context, router *dream.Route
 		} else if err != nil {
 			llm.RecordRejection(s.pool, "embed-migrate", err, guarded.Class)
 		}
+		if errors.Is(err, embed.ErrRegisterDimensions) {
+			// The endpoint answered with another model under to_model's name
+			// (H1a): no memo per block — every block would meet the same
+			// endpoint — but the guard's pause, with the answer's length.
+			return fmt.Errorf("%w: model guard: %w", errMigrationServedModelMismatch, err)
+		}
+		if refused := modelMismatchAttempt(attempts); refused != "" {
+			// The same refusal on an earlier link: the chain went on past it
+			// (model_mismatch is a failover class, review finding M2) and a
+			// later row answered or failed otherwise. The arm does not take
+			// that way round — the vector of a fallback row would hide a
+			// broken arming until the confirm — it pauses as above and stores
+			// nothing.
+			return fmt.Errorf("%w: model guard: backend %s answered %q with a length its register row rules out (attempt class %s) — "+
+				"the endpoint serves another model under this name; nothing of this block was stored",
+				errMigrationServedModelMismatch, refused, mig.ToModel, backends.ClassModelMismatch)
+		}
 		if err != nil {
 			var werr error
 			res, werr = s.migrateWireFailure(ctx, tx, &tail, cfg, mig, blockID, pickedAt, err)
@@ -555,6 +602,13 @@ func (s *Scheduler) migrateOneEmbedding(ctx context.Context, router *dream.Route
 			// migration with this message (fail-closed, §4.2).
 			return fmt.Errorf("%w: model guard: resolved %q, expected %q (serving backend %s)",
 				errMigrationServedModelMismatch, servedModel, mig.ToModel, served.Name)
+		}
+		if _, ok := served.EmbedProfile(servedModel); !ok {
+			// The same net for the register (migration 200): the chain of
+			// this block came from a snapshot without to_model's row, so the
+			// document went out under the built-in prefix — never store it.
+			return fmt.Errorf("%w: %s", errMigrationServedModelMismatch,
+				migrationRegisterGuardMessage(servedModel, served.Name))
 		}
 
 		// StoreEmbeddingNext within the pick tx (pgxdb.Execer). The serving

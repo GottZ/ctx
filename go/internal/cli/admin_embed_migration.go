@@ -11,8 +11,10 @@ package cli
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
+	"strings"
 	"text/tabwriter"
 
 	"github.com/spf13/cobra"
@@ -153,7 +155,7 @@ func embedMigrationCmd(getClient func() (*Client, error)) *cobra.Command {
   ctx admin embed-migration confirm
   ctx admin embed-migration rollback --reason "recall regression on large stratum"`,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runEmbedMigrationStatus(getClient, "", false)
+			return runEmbedMigrationStatus(getClient, "", false, false)
 		},
 	}
 	cmd.AddCommand(embedMigrationCreateCmd(getClient))
@@ -166,7 +168,214 @@ func embedMigrationCmd(getClient func() (*Client, error)) *cobra.Command {
 	cmd.AddCommand(embedMigrationTransitionCmd(getClient, "cleanup", "Drop the _old rollback anchor of a done migration"))
 	cmd.AddCommand(embedMigrationTransitionCmd(getClient, "purge", "Null leftover embedding_next data (only when no migration is active)"))
 	cmd.AddCommand(embedMigrationFailuresCmd(getClient))
+	cmd.AddCommand(embedMigrationRegisterCmd(getClient))
+	cmd.AddCommand(embedMigrationModelsCmd(getClient))
+	cmd.AddCommand(embedMigrationQueryPrefixCmd(getClient))
 	return cmd
+}
+
+// embedMigrationQueryPrefixCmd is `ctx admin embed-migration query-prefix
+// <model>` over manage embed-migration-query-prefix: the query prefix of a
+// registered model that no row serves yet (before the cutover). --builtin
+// sets it back to ctx's built-in prefix; --query-prefix ” sends no prefix.
+func embedMigrationQueryPrefixCmd(getClient func() (*Client, error)) *cobra.Command {
+	var prefix string
+	var builtin bool
+	cmd := &cobra.Command{
+		Use:   "query-prefix <model>",
+		Short: "Change the query prefix of a registered model no row serves yet (before the cutover)",
+		Long: "Change only the query side of a registered model while no backend row serves it under embed or dream-embed:\n" +
+			"its stored documents do not depend on the query prefix, and the embed cache keys on the prefix text. The document\n" +
+			"prefix is never changed. Give --query-prefix (empty: no prefix) or --builtin (ctx's built-in prefix).",
+		Args: cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if builtin == cmd.Flags().Changed("query-prefix") {
+				return fmt.Errorf("give exactly one of --query-prefix and --builtin")
+			}
+			var value any
+			if !builtin {
+				value = prefix
+			}
+			resp, err := emPost(getClient, "query-prefix", map[string]any{"model_key": args[0], "query_prefix": value})
+			if err != nil {
+				return err
+			}
+			return renderOrJSON(resp, func(resp []byte) error {
+				var r struct {
+					Model struct {
+						ModelKey    string  `json:"model_key"`
+						QueryPrefix *string `json:"query_prefix"`
+					} `json:"model"`
+					Warnings []string `json:"warnings"`
+				}
+				if err := json.Unmarshal(resp, &r); err != nil {
+					PrintJSON(resp)
+					return nil //nolint:nilerr // raw already printed
+				}
+				fmt.Printf("%s query prefix: %s\n", sanitizeTerminal(r.Model.ModelKey), quotedPrefix(r.Model.QueryPrefix))
+				for _, w := range r.Warnings {
+					fmt.Printf("warning: %s\n", w)
+				}
+				return nil
+			})
+		},
+	}
+	cmd.Flags().StringVar(&prefix, "query-prefix", "", "the new query prefix, byte for byte (empty: no prefix)")
+	cmd.Flags().BoolVar(&builtin, "builtin", false, "set the query prefix back to ctx's built-in one")
+	return cmd
+}
+
+// embedMigrationRegisterCmd is `ctx admin embed-migration register <model>`
+// over manage embed-migration-register: one row of the embedding model
+// register (context_embed_models) with the instruction prefixes the model is
+// used with (migration 200). A prefix flag that is not given leaves the
+// column NULL — ctx's built-in prefix of that side; given empty, the side
+// gets no prefix. The text goes out byte for byte: a newline belongs in the
+// argument itself ($'…' in bash and zsh), a typed backslash-n stays two
+// characters.
+func embedMigrationRegisterCmd(getClient func() (*Client, error)) *cobra.Command {
+	var family, quantization, notes, queryPrefix, documentPrefix string
+	var nativeDims, storedDims int
+	var matryoshka bool
+	cmd := &cobra.Command{
+		Use:   "register <model>",
+		Short: "Register an embedding model with its instruction prefixes (insert only)",
+		Long: "Register an embedding model in context_embed_models: the model string the backends send, its dimensions and\n" +
+			"the instruction prefixes ctx puts in front of a search query and of a document before they are embedded.\n" +
+			"Without --query-prefix / --document-prefix that side keeps ctx's built-in prefix; an empty value sends the text\n" +
+			"without a prefix. A registered model is never changed: its prefixes are part of its vector space. Prefixes for\n" +
+			"a model an embed row already serves are refused — its stored vectors were made with the built-in ones.",
+		Example: `  ctx admin embed-migration register harrier-oss-v1-0.6b --family harrier --native-dims 1024 --stored-dims 1024 \
+      --quantization Q8_0 \
+      --query-prefix $'Instruct: Given a web search query, retrieve relevant passages that answer the query\nQuery: ' \
+      --document-prefix ''`,
+		Args: cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			data := map[string]any{
+				"model_key": args[0], "family": family,
+				"native_dims": nativeDims, "stored_dims": storedDims, "matryoshka": matryoshka,
+			}
+			if cmd.Flags().Changed("quantization") {
+				data["quantization"] = quantization
+			}
+			if cmd.Flags().Changed("notes") {
+				data["notes"] = notes
+			}
+			if cmd.Flags().Changed("query-prefix") {
+				data["query_prefix"] = queryPrefix
+			}
+			if cmd.Flags().Changed("document-prefix") {
+				data["document_prefix"] = documentPrefix
+			}
+			resp, err := emPost(getClient, "register", data)
+			if err != nil {
+				return err
+			}
+			return renderOrJSON(resp, func(resp []byte) error {
+				var r struct {
+					Model struct {
+						ModelKey       string  `json:"model_key"`
+						QueryPrefix    *string `json:"query_prefix"`
+						DocumentPrefix *string `json:"document_prefix"`
+					} `json:"model"`
+					Warnings []string `json:"warnings"`
+				}
+				if err := json.Unmarshal(resp, &r); err != nil {
+					PrintJSON(resp)
+					return nil //nolint:nilerr // raw already printed
+				}
+				fmt.Printf("registered %s\n  query prefix:    %s\n  document prefix: %s\n",
+					sanitizeTerminal(r.Model.ModelKey), quotedPrefix(r.Model.QueryPrefix), quotedPrefix(r.Model.DocumentPrefix))
+				for _, w := range r.Warnings {
+					fmt.Printf("warning: %s\n", w)
+				}
+				return nil
+			})
+		},
+	}
+	cmd.Flags().StringVar(&family, "family", "", "model family, e.g. harrier or qwen3-embedding (required)")
+	cmd.Flags().IntVar(&nativeDims, "native-dims", 0, "the model's native vector length (required)")
+	cmd.Flags().IntVar(&storedDims, "stored-dims", 0, "the stored vector length, at most native-dims (1024 for ctx's vector column)")
+	cmd.Flags().BoolVar(&matryoshka, "matryoshka", false, "the stored length is a Matryoshka cut of the native one")
+	cmd.Flags().StringVar(&quantization, "quantization", "", "serving quantization, e.g. Q8_0")
+	cmd.Flags().StringVar(&notes, "notes", "", "free text for the operator")
+	cmd.Flags().StringVar(&queryPrefix, "query-prefix", "", "prefix of a search query (not given: built-in; empty: none)")
+	cmd.Flags().StringVar(&documentPrefix, "document-prefix", "", "prefix of a document (not given: built-in; empty: none)")
+	return cmd
+}
+
+// quotedPrefix renders a register prefix: Go-quoted, so a newline shows as
+// \n and an empty prefix as "", or (built-in) for NULL.
+func quotedPrefix(p *string) string {
+	if p == nil {
+		return "(built-in)"
+	}
+	return fmt.Sprintf("%q", *p)
+}
+
+// embedMigrationModelsCmd is `ctx admin embed-migration models` over manage
+// embed-migration-models: the register with the prefixes each model embeds
+// under, the rows that name it, and the models rows name without a register
+// row (they embed with the built-in prefixes).
+func embedMigrationModelsCmd(getClient func() (*Client, error)) *cobra.Command {
+	return &cobra.Command{
+		Use:   "models",
+		Short: "List the embedding model register: prefixes and the backend rows that name each model",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			resp, err := emPost(getClient, "models", nil)
+			if err != nil {
+				return err
+			}
+			return renderOrJSON(resp, func(resp []byte) error {
+				return renderEmbedModels(os.Stdout, resp)
+			})
+		},
+	}
+}
+
+// renderEmbedModels is the terminal form of embed-migration-models.
+func renderEmbedModels(out io.Writer, resp []byte) error {
+	var payload struct {
+		Models []struct {
+			ModelKey       string   `json:"model_key"`
+			Family         string   `json:"family"`
+			NativeDims     int      `json:"native_dims"`
+			StoredDims     int      `json:"stored_dims"`
+			QueryPrefix    *string  `json:"query_prefix"`
+			DocumentPrefix *string  `json:"document_prefix"`
+			UsedBy         []string `json:"used_by"`
+		} `json:"models"`
+		Unregistered []struct {
+			Model  string   `json:"model"`
+			UsedBy []string `json:"used_by"`
+		} `json:"unregistered_in_use"`
+	}
+	if err := json.Unmarshal(resp, &payload); err != nil {
+		_, _ = out.Write(resp)
+		return err
+	}
+	used := func(xs []string) string {
+		if len(xs) == 0 {
+			return "-"
+		}
+		return sanitizeTerminal(strings.Join(xs, ", "))
+	}
+	w := tabwriter.NewWriter(out, 2, 4, 2, ' ', 0)
+	_, _ = fmt.Fprintln(w, "MODEL\tFAMILY\tDIMS\tQUERY PREFIX\tDOCUMENT PREFIX\tUSED BY")
+	for _, m := range payload.Models {
+		_, _ = fmt.Fprintf(w, "%s\t%s\t%d/%d\t%s\t%s\t%s\n", sanitizeTerminal(m.ModelKey), sanitizeTerminal(m.Family),
+			m.StoredDims, m.NativeDims, quotedPrefix(m.QueryPrefix), quotedPrefix(m.DocumentPrefix), used(m.UsedBy))
+	}
+	_ = w.Flush()
+	if len(payload.Unregistered) > 0 {
+		_, _ = fmt.Fprintln(out, "\nNamed by backend rows without a register row (embedded with the built-in prefixes):")
+		w = tabwriter.NewWriter(out, 2, 4, 2, ' ', 0)
+		for _, u := range payload.Unregistered {
+			_, _ = fmt.Fprintf(w, "  %s\t%s\n", sanitizeTerminal(u.Model), used(u.UsedBy))
+		}
+		_ = w.Flush()
+	}
+	return nil
 }
 
 // emPost posts an embed-migration-<action> to /api/manage and returns the parsed
@@ -192,13 +401,14 @@ func emPost(getClient func() (*Client, error), action string, data map[string]an
 
 func embedMigrationCreateCmd(getClient func() (*Client, error)) *cobra.Command {
 	var from, to, backend string
-	var reuse bool
+	var reuse, sameWeights bool
 	cmd := &cobra.Command{
 		Use:   "create",
 		Short: "Create a migration (validates models/backend + real disk pre-flight)",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			resp, err := emPost(getClient, "create", map[string]any{
 				"from_model": from, "to_model": to, "to_backend": backend, "reuse_existing": reuse,
+				"same_weights": sameWeights,
 			})
 			if err != nil {
 				return err
@@ -213,30 +423,38 @@ func embedMigrationCreateCmd(getClient func() (*Client, error)) *cobra.Command {
 	}
 	cmd.Flags().StringVar(&from, "from", "", "from_model (must be registered in context_embed_models)")
 	cmd.Flags().StringVar(&to, "to", "", "to_model (must be registered)")
-	cmd.Flags().StringVar(&backend, "backend", "", "to_backend name (local, global-scoped, model_map embed_next→to_model)")
+	cmd.Flags().StringVar(&backend, "backend", "", "to_backend name (local or lan, global-scoped, model_map embed_next→to_model)")
 	cmd.Flags().BoolVar(&reuse, "reuse-existing", false, "reuse leftover embedding_next from a prior ABORTED migration (model must match)")
+	cmd.Flags().BoolVar(&sameWeights, "same-weights", false, sameWeightsFlagHelp)
 	return cmd
 }
 
+// sameWeightsFlagHelp is the help of create's and confirm's --same-weights.
+const sameWeightsFlagHelp = "to_model is from_model's weights under a new name (other prefixes): the endpoint probe requires one model under both names instead of refusing it"
+
 func embedMigrationStatusCmd(getClient func() (*Client, error)) *cobra.Command {
-	var exact bool
+	var exact, probe bool
 	var id string
 	cmd := &cobra.Command{
 		Use:   "status",
 		Short: "Show the active (or --id) migration: counts + arithmetic pending",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runEmbedMigrationStatus(getClient, id, exact)
+			return runEmbedMigrationStatus(getClient, id, exact, probe)
 		},
 	}
 	cmd.Flags().BoolVar(&exact, "exact", false, "additionally compute the EXACT index count (a scan — use sparingly)")
+	cmd.Flags().BoolVar(&probe, "probe", false, "also run the endpoint probe on the target (three embed calls there; create and confirm run it anyway)")
 	cmd.Flags().StringVar(&id, "id", "", "target a specific migration id (default: the active one)")
 	return cmd
 }
 
-func runEmbedMigrationStatus(getClient func() (*Client, error), id string, exact bool) error {
+func runEmbedMigrationStatus(getClient func() (*Client, error), id string, exact, probe bool) error {
 	data := map[string]any{}
 	if exact {
 		data["exact"] = true
+	}
+	if probe {
+		data["probe"] = true
 	}
 	if len(data) == 0 {
 		data = nil
@@ -259,62 +477,81 @@ func runEmbedMigrationStatus(getClient func() (*Client, error), id string, exact
 	if err := checkEnvelope(resp, envelopeRequired); err != nil {
 		return err
 	}
-	return renderOrJSON(resp, func(resp []byte) error {
-		var payload struct {
-			Migration *struct {
-				ID                string  `json:"id"`
-				Status            string  `json:"status"`
-				FromModel         string  `json:"from_model"`
-				ToModel           string  `json:"to_model"`
-				ToBackend         string  `json:"to_backend"`
-				TotalBlocks       int64   `json:"total_blocks"`
-				MigratedCount     int64   `json:"migrated_count"`
-				FailedCount       int64   `json:"failed_count"`
-				SkippedCount      int64   `json:"skipped_count"`
-				Pending           int64   `json:"pending"`
-				PendingExact      *int64  `json:"pending_exact"`
-				InfinityMigration int64   `json:"infinity_migration"`
-				InfinityBackfill  int64   `json:"infinity_backfill"`
-				HasVerifyReport   bool    `json:"has_verify_report"`
-				LastError         *string `json:"last_error"`
-			} `json:"migration"`
-		}
-		if err := json.Unmarshal(resp, &payload); err != nil {
-			PrintJSON(resp)
-			return nil //nolint:nilerr // raw already printed
-		}
-		if payload.Migration == nil {
-			fmt.Println("No active migration.")
-			return nil
-		}
-		m := payload.Migration
-		w := tabwriter.NewWriter(os.Stdout, 2, 4, 2, ' ', 0)
-		_, _ = fmt.Fprintf(w, "id:\t%s\n", m.ID)
-		_, _ = fmt.Fprintf(w, "status:\t%s\n", m.Status)
-		_, _ = fmt.Fprintf(w, "models:\t%s → %s (backend %s)\n", m.FromModel, m.ToModel, m.ToBackend)
-		_, _ = fmt.Fprintf(w, "total:\t%d\n", m.TotalBlocks)
-		_, _ = fmt.Fprintf(w, "migrated:\t%d\n", m.MigratedCount)
-		_, _ = fmt.Fprintf(w, "failed:\t%d\n", m.FailedCount)
-		_, _ = fmt.Fprintf(w, "skipped:\t%d\n", m.SkippedCount)
-		_, _ = fmt.Fprintf(w, "pending (arith):\t%d\n", m.Pending)
-		if m.PendingExact != nil {
-			_, _ = fmt.Fprintf(w, "pending (exact):\t%d\n", *m.PendingExact)
-		}
-		_, _ = fmt.Fprintf(w, "parked ∞ (migration):\t%d\n", m.InfinityMigration)
-		_, _ = fmt.Fprintf(w, "parked ∞ (backfill):\t%d\n", m.InfinityBackfill)
-		_, _ = fmt.Fprintf(w, "verify_report:\t%v\n", m.HasVerifyReport)
-		if m.LastError != nil && *m.LastError != "" {
-			_, _ = fmt.Fprintf(w, "last_error:\t%s\n", *m.LastError)
-		}
-		_ = w.Flush()
+	return renderOrJSON(resp, renderEmbedMigrationStatus)
+}
+
+// renderEmbedMigrationStatus is the terminal view of embed-migration-status.
+func renderEmbedMigrationStatus(resp []byte) error {
+	var payload struct {
+		Migration *struct {
+			ID                string  `json:"id"`
+			Status            string  `json:"status"`
+			FromModel         string  `json:"from_model"`
+			ToModel           string  `json:"to_model"`
+			ToBackend         string  `json:"to_backend"`
+			TotalBlocks       int64   `json:"total_blocks"`
+			MigratedCount     int64   `json:"migrated_count"`
+			FailedCount       int64   `json:"failed_count"`
+			SkippedCount      int64   `json:"skipped_count"`
+			Pending           int64   `json:"pending"`
+			PendingExact      *int64  `json:"pending_exact"`
+			InfinityMigration int64   `json:"infinity_migration"`
+			InfinityBackfill  int64   `json:"infinity_backfill"`
+			HasVerifyReport   bool    `json:"has_verify_report"`
+			LastError         *string `json:"last_error"`
+			// The endpoint probe of status --probe (data.probe).
+			EndpointProbe *struct {
+				Verdict string `json:"verdict"`
+				Warning string `json:"warning"`
+			} `json:"endpoint_probe"`
+			EndpointProbeError *string `json:"endpoint_probe_error"`
+		} `json:"migration"`
+	}
+	if err := json.Unmarshal(resp, &payload); err != nil {
+		PrintJSON(resp)
+		return nil //nolint:nilerr // raw already printed
+	}
+	if payload.Migration == nil {
+		fmt.Println("No active migration.")
 		return nil
-	})
+	}
+	m := payload.Migration
+	w := tabwriter.NewWriter(os.Stdout, 2, 4, 2, ' ', 0)
+	_, _ = fmt.Fprintf(w, "id:\t%s\n", m.ID)
+	_, _ = fmt.Fprintf(w, "status:\t%s\n", m.Status)
+	_, _ = fmt.Fprintf(w, "models:\t%s → %s (backend %s)\n", m.FromModel, m.ToModel, m.ToBackend)
+	_, _ = fmt.Fprintf(w, "total:\t%d\n", m.TotalBlocks)
+	_, _ = fmt.Fprintf(w, "migrated:\t%d\n", m.MigratedCount)
+	_, _ = fmt.Fprintf(w, "failed:\t%d\n", m.FailedCount)
+	_, _ = fmt.Fprintf(w, "skipped:\t%d\n", m.SkippedCount)
+	_, _ = fmt.Fprintf(w, "pending (arith):\t%d\n", m.Pending)
+	if m.PendingExact != nil {
+		_, _ = fmt.Fprintf(w, "pending (exact):\t%d\n", *m.PendingExact)
+	}
+	_, _ = fmt.Fprintf(w, "parked ∞ (migration):\t%d\n", m.InfinityMigration)
+	_, _ = fmt.Fprintf(w, "parked ∞ (backfill):\t%d\n", m.InfinityBackfill)
+	_, _ = fmt.Fprintf(w, "verify_report:\t%v\n", m.HasVerifyReport)
+	if m.LastError != nil && *m.LastError != "" {
+		_, _ = fmt.Fprintf(w, "last_error:\t%s\n", *m.LastError)
+	}
+	if p := m.EndpointProbe; p != nil {
+		_, _ = fmt.Fprintf(w, "endpoint_probe:\t%s\n", p.Verdict)
+		if p.Warning != "" {
+			_, _ = fmt.Fprintf(w, "endpoint_probe warning:\t%s\n", p.Warning)
+		}
+	}
+	if m.EndpointProbeError != nil {
+		_, _ = fmt.Fprintf(w, "endpoint_probe_error:\t%s\n", *m.EndpointProbeError)
+	}
+	_ = w.Flush()
+	return nil
 }
 
 // embedMigrationTransitionCmd builds a reason-less action command (pause/resume/
 // confirm/cleanup/purge). Confirm renders the cutover numbers.
 func embedMigrationTransitionCmd(getClient func() (*Client, error), action, short string) *cobra.Command {
 	var id string
+	var sameWeights bool
 	cmd := &cobra.Command{
 		Use:   action,
 		Short: short,
@@ -326,6 +563,9 @@ func embedMigrationTransitionCmd(getClient func() (*Client, error), action, shor
 			body := map[string]any{"action": "embed-migration-" + action}
 			if id != "" {
 				body["id"] = id
+			}
+			if sameWeights {
+				body["data"] = map[string]any{"same_weights": true}
 			}
 			resp, _, err := c.Do(http.MethodPost, "/api/manage", body)
 			if err != nil {
@@ -345,6 +585,9 @@ func embedMigrationTransitionCmd(getClient func() (*Client, error), action, shor
 	}
 	if action != "purge" {
 		cmd.Flags().StringVar(&id, "id", "", "target migration id (default: the active one)")
+	}
+	if action == "confirm" {
+		cmd.Flags().BoolVar(&sameWeights, "same-weights", false, sameWeightsFlagHelp)
 	}
 	return cmd
 }

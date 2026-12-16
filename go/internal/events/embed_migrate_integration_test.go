@@ -74,6 +74,12 @@ func newMigrateEmbedServer(t *testing.T) *migrateEmbedServer {
 	for i := range vec {
 		vec[i] = float64((i % 2) * 2) // passes the quality gate after L2 norm
 	}
+	// qwen3-embedding-8b answers its native 4096 components (its register
+	// row of migration 114): an embed call holds the answer's length against
+	// the row, and 1024 under that name is another model (review finding H1,
+	// round 3). Its first 1024 are vec, so the stored vector is the same.
+	vec8B := make([]float64, 4096)
+	copy(vec8B, vec)
 	es.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			Model string `json:"model"`
@@ -90,6 +96,11 @@ func newMigrateEmbedServer(t *testing.T) *migrateEmbedServer {
 		case strings.Contains(req.Input, migWireFailMarker):
 			w.WriteHeader(http.StatusInternalServerError)
 			_, _ = w.Write([]byte("boom"))
+		case req.Model == "qwen3-embedding-8b":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"embeddings":        [][]float64{vec8B},
+				"prompt_eval_count": 3,
+			})
 		default:
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"embeddings":        [][]float64{vec},
@@ -110,13 +121,16 @@ func (es *migrateEmbedServer) recorded() []struct{ Model, Input string } {
 }
 
 // embedNextPoolRow is embedPoolRow plus the armed embed_next model_map key
-// (§4.2: the operator's per-backend migration arming).
+// (§4.2: the operator's per-backend migration arming) and the register as a
+// reload loads it (migration 200: seedMigrationModels' two rows, both without
+// prefixes) — the migration guard asks the snapshot for to_model's row.
 func embedNextPoolRow(name, host string, priority int) backends.Backend {
 	b := embedPoolRow(name, host, priority)
 	b.ModelMap = map[string]backends.ModelSpec{
 		"default":    {Model: migFromModel},
 		"embed_next": {Model: migToModel},
 	}
+	b.EmbedProfiles = backends.EmbedProfiles{migFromModel: {}, migToModel: {}}
 	return b
 }
 
