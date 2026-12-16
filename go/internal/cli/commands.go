@@ -768,6 +768,7 @@ func guardStatsCmd(getClient func() (*Client, error)) *cobra.Command {
 			fmt.Printf("  Unchecked:        %v\n", fmtVal("unchecked"))
 			fmt.Printf("  Archived (dup):   %v\n", fmtVal("archived_dups"))
 			fmt.Printf("    by the verdict: %v\n", fmtVal("verdict_archived"))
+			fmt.Printf("  Verdict exhausted: %v\n", fmtVal("verdict_exhausted"))
 			fmt.Printf("  Write log:        %v\n", fmtVal("write_log_entries"))
 			fmt.Printf("  Pending:          %v\n", fmtVal("pending_count"))
 			if dv, ok := d["deferred_verdicts"].(map[string]any); ok {
@@ -786,12 +787,12 @@ func guardStatsCmd(getClient func() (*Client, error)) *cobra.Command {
 }
 
 // splitGuardResolveArgs separates the resolution keyword from the block ids.
-// Exactly one argument must be 'archive' or 'keep'; its position is free, so
+// Exactly one argument must be 'archive', 'keep' or 'retry'; its position is free, so
 // both the documented form (resolve <id> keep) and the xargs-friendly form
 // (resolve keep <id...>) work.
 func splitGuardResolveArgs(args []string) (resolution string, ids []string, err error) {
 	for _, a := range args {
-		if a == "archive" || a == "keep" {
+		if a == "archive" || a == "keep" || a == "retry" {
 			if resolution != "" {
 				return "", nil, fmt.Errorf("resolution given twice (%q and %q)", resolution, a)
 			}
@@ -801,7 +802,7 @@ func splitGuardResolveArgs(args []string) (resolution string, ids []string, err 
 		ids = append(ids, a)
 	}
 	if resolution == "" {
-		return "", nil, fmt.Errorf("resolution must be 'archive' or 'keep'")
+		return "", nil, fmt.Errorf("resolution must be 'archive', 'keep' or 'retry'")
 	}
 	if len(ids) == 0 {
 		return "", nil, fmt.Errorf("at least one block id required")
@@ -811,10 +812,10 @@ func splitGuardResolveArgs(args []string) (resolution string, ids []string, err 
 
 func guardResolveCmd(getClient func() (*Client, error)) *cobra.Command {
 	return &cobra.Command{
-		Use:     "resolve <block-id...> <archive|keep>",
+		Use:     "resolve <block-id...> <archive|keep|retry>",
 		Aliases: []string{"r"},
 		Short:   "Resolve flagged blocks (one or many)",
-		Long:    "Resolve flagged blocks. The resolution keyword may come first or last, so this composes with list --ids-only:\n  ctx guard list --status needs_review --type checkpoint --ids-only | xargs ctx guard resolve keep",
+		Long:    "Resolve flagged blocks. The resolution keyword may come first or last, so this composes with list --ids-only:\n  ctx guard list --status needs_review --type checkpoint --ids-only | xargs ctx guard resolve keep\nretry hands blocks that wait for the LLM verdict back to it with a fresh count:\n  ctx guard list --status verdict_exhausted --ids-only | xargs ctx guard resolve retry",
 		Args:    cobra.MinimumNArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			resolution, ids, err := splitGuardResolveArgs(args)

@@ -83,7 +83,7 @@ func anyArgs(n int) []any {
 // expectInsertLink expects the dream-link INSERT (8 args) and returns success.
 func expectInsertLink(mock pgxmock.PgxPoolIface) *pgxmock.ExpectedExec {
 	return mock.ExpectExec(`INSERT INTO context_dream_links`).
-		WithArgs(anyArgs(8)...).
+		WithArgs(anyArgs(9)...).
 		WillReturnResult(pgxmock.NewResult("INSERT", 1))
 }
 
@@ -191,7 +191,7 @@ func TestWriteLinks_FactualSameCategory_CoercedToTopical(t *testing.T) {
 	expectTargetFetch(mock, targetID, "private", false, 1.0, "decisions", tLate, tLate, "tgt")
 	// Coerced link must be inserted with relationship='topical'.
 	mock.ExpectExec(`INSERT INTO context_dream_links`).
-		WithArgs(sourceID, targetID, "topical", pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg()).
+		WithArgs(sourceID, targetID, "topical", pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg()).
 		WillReturnResult(pgxmock.NewResult("INSERT", 1))
 	expectDeleteStaleNonEmpty(mock)
 	mock.ExpectCommit()
@@ -260,7 +260,7 @@ func TestWriteLinks_InsertError_LoopBreaksZeroWritten(t *testing.T) {
 	expectSourceFetch(mock, sourceID, "decisions", tEarly, tEarly, "src")
 	expectTargetFetch(mock, targetID, "private", false, 1.0, "decisions", tLate, tLate, "tgt")
 	mock.ExpectExec(`INSERT INTO context_dream_links`).
-		WithArgs(anyArgs(8)...).
+		WithArgs(anyArgs(9)...).
 		WillReturnError(errors.New("constraint violation"))
 	// Loop breaks → written=0 → replace-semantics skipped → Commit reached.
 	mock.ExpectCommit()

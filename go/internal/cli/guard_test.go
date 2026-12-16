@@ -13,6 +13,7 @@ func TestSplitGuardResolveArgs(t *testing.T) {
 		{"documented form id-first", []string{"abc", "keep"}, "keep", 1, false},
 		{"xargs form resolution-first", []string{"archive", "a", "b", "c"}, "archive", 3, false},
 		{"resolution in the middle", []string{"a", "keep", "b"}, "keep", 2, false},
+		{"retry", []string{"retry", "a", "b"}, "retry", 2, false},
 		{"missing resolution", []string{"a", "b"}, "", 0, true},
 		{"double resolution", []string{"keep", "archive", "a"}, "", 0, true},
 		{"resolution only", []string{"keep", "archive"}, "", 0, true},

@@ -441,7 +441,7 @@ func TestDreamWriteGateSettingsSwitchTheWrite(t *testing.T) {
 			}
 			// A lowered supersedes write gate writes the link but retires
 			// nothing: the snapshot gate is its own number (weighted ≥ 0.7,
-			// store.supersedesSnapshotConfidence), and quality 1.0 makes the
+			// store.SupersedesSnapshotConfidence), and quality 1.0 makes the
 			// weighted confidence the raw 0.69 here.
 			if tc.rel == "supersedes" && wgRetired(t, setPool, tc.target) {
 				t.Fatalf("with %s=%s the supersedes link at %v retired its target — the write gate moved the snapshot gate", tc.key, tc.value, tc.raw)

@@ -66,7 +66,7 @@ func TestGuardVerdictR2_B9_NewContentStartsAfresh(t *testing.T) {
 	if _, err := pool.Exec(ctx, `UPDATE context_blocks SET metadata = metadata || '{"guard_verdict_attempts": 9}' WHERE id = $1::uuid`, gvNew); err != nil {
 		t.Fatal(err)
 	}
-	if err := guard.DeferVerdict(ctx, pool, gvNew, 15*time.Minute, "backend"); err != nil {
+	if err := guard.DeferVerdict(ctx, pool, gvNew, 15*time.Minute, "backend", true); err != nil {
 		t.Fatal(err)
 	}
 	c := "Völlig neuer Inhalt, der sofort geprüft werden könnte."

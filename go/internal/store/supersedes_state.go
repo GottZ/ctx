@@ -19,7 +19,11 @@ import (
 	"github.com/GottZ/ctx/internal/pgxdb"
 )
 
-const supersedesSnapshotConfidence = 0.7
+// SupersedesSnapshotConfidence is the weighted confidence (the link's
+// confidence column) from which a supersedes link retires its target as a
+// snapshot (supersedesCandidates). dream.WriteLinks lets a supersedes guess
+// take over the guard verdict's link from the same confidence on.
+const SupersedesSnapshotConfidence = 0.7
 
 // ReconcileSupersedesTargets is the one entry point for the supersedes
 // lifecycle side-effect inside a transaction. Callers run it AFTER every link
@@ -97,7 +101,7 @@ func supersedesCandidates(ctx context.Context, tx pgx.Tx, targetID, scope string
 		   AND NOT src.is_archived
 		   AND src.scope = $3
 		 ORDER BY dl.created_at, dl.source_block_id`,
-		targetID, supersedesSnapshotConfidence, scope,
+		targetID, SupersedesSnapshotConfidence, scope,
 	)
 	if err != nil {
 		return nil, nil, fmt.Errorf("store: reconcile supersedes candidates: %w", err)

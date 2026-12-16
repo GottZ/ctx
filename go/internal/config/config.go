@@ -430,7 +430,7 @@ type DreamConfig struct {
 // Not here, and not a setting: the gate that RETIRES a superseded block.
 // WriteLinks writes a supersedes link at the write gate, but the target
 // becomes a snapshot only at a weighted confidence ≥ 0.7
-// (store.supersedesSnapshotConfidence) and a query hides it only at
+// (store.SupersedesSnapshotConfidence) and a query hides it only at
 // raw_confidence ≥ 0.7 (dream.SupersedesMap), whatever these keys say.
 //
 // The retrieval gates are separate keys too (graph.min_confidence,

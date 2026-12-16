@@ -28,7 +28,7 @@ export interface GuardListResponse {
 
 export interface GuardSkip {
   id: string
-  reason: 'invalid_id' | 'not_found' | 'already_archived' | 'not_flagged'
+  reason: 'invalid_id' | 'not_found' | 'already_archived' | 'not_flagged' | 'live_twin'
 }
 
 export interface GuardResolveBatchResponse {

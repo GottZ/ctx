@@ -352,7 +352,7 @@ type GuardListItem struct {
 // (no existence oracle — the structural-links doctrine).
 type GuardSkip struct {
 	ID     string `json:"id"`
-	Reason string `json:"reason"` // invalid_id | not_found | already_archived | not_flagged
+	Reason string `json:"reason"` // invalid_id | not_found | already_archived | not_flagged | live_twin (keep of a verdict archive)
 }
 
 // GuardStats holds guard state statistics.
@@ -369,7 +369,11 @@ type GuardStats struct {
 	// status=archived_verdict lists and keep brings back. ArchivedDups
 	// includes them.
 	VerdictArchived int `json:"verdict_archived"`
-	WriteLogEntries int        `json:"write_log_entries"`
+	// VerdictExhausted counts the blocks that wait for the LLM verdict with
+	// their attempts used up (GuardVerdictExhaustedSQL); NeedsReview
+	// includes them.
+	VerdictExhausted int        `json:"verdict_exhausted"`
+	WriteLogEntries  int        `json:"write_log_entries"`
 	LastGuardAt     *time.Time `json:"last_guard_at"`
 }
 
@@ -1196,6 +1200,11 @@ func (u upsertStatement) execHeld(ctx context.Context, tx pgx.Tx, hadRow bool) (
 		if err := InvalidateEmbeddingTx(ctx, tx, b.ID); err != nil {
 			return nil, fmt.Errorf("store: upsert block: invalidate embedding: %w", err)
 		}
+		// The answer shows the row as stored: without the LLM verdict's
+		// keys the invalidation just removed (review C6 of #635, round 3 —
+		// UpsertBlock, UpsertBlocks and UpsertBlockSupersedes answered with
+		// the verdict their RETURNING had read).
+		dropInvalidatedMarks(b)
 	}
 	// The handover names the content as the statement returned it, the bytes
 	// the dates were computed from (the statement stores its argument as it
@@ -3365,6 +3374,13 @@ func guardListQuery(readScopes []string, category, status string, types []string
 		// idx_guard_status reads exactly these rows.
 		live = "b.is_archived"
 	}
+	if status == GuardListVerdictExhausted {
+		// The blocks that wait for the LLM verdict with their attempts used
+		// up (review C3 of #635, round 3): needs_review, read through
+		// idx_guard_status like every waiting block, the count filtered.
+		live = "NOT b.is_archived AND " + GuardVerdictExhaustedSQL("b.metadata")
+		status = "needs_review"
+	}
 	whereClauses := []string{
 		live,
 		"b.scope = ANY($1::text[])",
@@ -3477,6 +3493,14 @@ func GetGuardStats(ctx context.Context, pool *pgxpool.Pool, readScopes []string)
 	if err != nil {
 		return nil, fmt.Errorf("store: guard stats: %w", err)
 	}
+	// The exhausted blocks are needs_review: the statement reads the waiting
+	// blocks of the read scopes (idx_guard_status), not the store — under
+	// guard.verdict=llm the queue the verdict pass works off.
+	if err := pool.QueryRow(ctx, `SELECT count(*)::int FROM context_blocks
+		WHERE guard_status = 'needs_review' AND NOT is_archived AND scope = ANY($1::text[])
+		  AND `+GuardVerdictExhaustedSQL("metadata"), readScopes).Scan(&gs.VerdictExhausted); err != nil {
+		return nil, fmt.Errorf("store: guard stats: verdict exhausted: %w", err)
+	}
 	return gs, nil
 }
 
@@ -3489,6 +3513,13 @@ func GetGuardStats(ctx context.Context, pool *pgxpool.Pool, readScopes []string)
 // live block supersedes is knowledge again at once. 'keep' changes no
 // supersedes state and stays one statement on one row.
 func GuardResolve(ctx context.Context, pool *pgxpool.Pool, id, resolution string, writeScopes []string) (*Block, error) {
+	if resolution == GuardResolutionRetry {
+		resolved, _, err := guardRetryVerdicts(ctx, pool, []string{id}, writeScopes)
+		if err != nil || len(resolved) == 0 {
+			return nil, err
+		}
+		return &resolved[0], nil
+	}
 	var query string
 	switch resolution {
 	case "archive":
@@ -3842,6 +3873,9 @@ func execGuardBatchUpdate(ctx context.Context, tx pgx.Tx, resolvable, writeScope
 // returned resolved blocks or in skipped with a reason. Cross-scope ids
 // surface as not_found (no existence oracle).
 func GuardResolveBatch(ctx context.Context, pool *pgxpool.Pool, ids []string, resolution string, writeScopes []string) ([]Block, []GuardSkip, error) {
+	if resolution == GuardResolutionRetry {
+		return guardRetryVerdicts(ctx, pool, ids, writeScopes)
+	}
 	if resolution != "archive" && resolution != "keep" {
 		return nil, nil, fmt.Errorf("store: guard resolve batch: invalid resolution %q (must be 'archive' or 'keep')", resolution)
 	}

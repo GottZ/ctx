@@ -46,7 +46,7 @@ func TestGuardVerdictR2_B5_EveryFailurePauses(t *testing.T) {
 			if _, err := pool.Exec(ctx, `UPDATE context_blocks SET metadata = (metadata || jsonb_build_object('guard_verdict_attempts', $2::int)) - 'guard_verdict_retry_at' WHERE id = $1::uuid`, gvNew, n); err != nil {
 				t.Fatal(err)
 			}
-			if err := guard.DeferVerdict(ctx, pool, gvNew, 15*time.Minute, "backend"); err != nil {
+			if err := guard.DeferVerdict(ctx, pool, gvNew, 15*time.Minute, "backend", true); err != nil {
 				t.Errorf("DeferVerdict after %d attempts: %v", n, err)
 			}
 			if w := gvR2Waiting(t, pool, gvNew); w.retry == "" {

@@ -809,7 +809,7 @@ Read-only.
 
 | Parameter | Type | | Description |
 |---|---|---|---|
-| `status` | string | | `needs_review`, `near_duplicate` or `possible_duplicate`; empty = all flagged |
+| `status` | string | | `needs_review`, `near_duplicate` or `possible_duplicate`; `archived_verdict` = blocks the guard's LLM verdict archived (`keep` brings them back); `verdict_exhausted` = blocks waiting for the LLM verdict whose attempts are used up; empty = all flagged |
 | `category` | string | | filter by category |
 | `types` | string[] | | only these block types |
 | `limit` | integer | | maximum results (default 50, server cap 200) |
@@ -822,7 +822,7 @@ matched partner block and the similarity score, most similar first.
 | Parameter | Type | | Description |
 |---|---|---|---|
 | `ids` | string[] | required | block ids, 1 to 500 |
-| `resolution` | string | required | `keep` (clear the flag) or `archive` (archive as duplicate) |
+| `resolution` | string | required | `keep` (clear the flag), `archive` (archive as duplicate) or `retry` (hand a block that waits for the LLM verdict back to it with a fresh count) |
 
 `confirm_writes` keys can only `keep` here — a batch archive is not stageable; the
 [`archive`](#archive) tool stages the archive of one block. **Answer:**

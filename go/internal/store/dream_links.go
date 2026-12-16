@@ -109,7 +109,7 @@ func DreamLinkResolve(ctx context.Context, pool *pgxpool.Pool, sourceID, targetI
 			   AND dl.relationship = $3
 			   AND s.scope = ANY($4::text[])
 			 FOR UPDATE OF dl`,
-			sourceID, targetID, relationship, writeScopes, supersedesSnapshotConfidence,
+			sourceID, targetID, relationship, writeScopes, SupersedesSnapshotConfidence,
 		).Scan(&storedRel, &pinned, &storedRationale, &sourceScope, &settles)
 		if errors.Is(err, pgx.ErrNoRows) {
 			// (nil, nil) before the commit in the straight-line form —
@@ -149,11 +149,16 @@ func DreamLinkResolve(ctx context.Context, pool *pgxpool.Pool, sourceID, targetI
 				}
 			}
 			// rationale only overwrites when provided — confirm without text
-			// keeps an earlier justification instead of blanking it.
+			// keeps an earlier justification instead of blanking it. A
+			// confirm makes the link the person's: the guard verdict's origin
+			// goes (the verdict stays in guard_verdict), so dream no longer
+			// takes the link over (dream.WriteLinks, review C2 of #635,
+			// round 3).
 			err = tx.QueryRow(ctx,
 				`UPDATE context_dream_links
 				 SET pinned = true,
-				     rationale = COALESCE(NULLIF($3, ''), rationale)
+				     rationale = COALESCE(NULLIF($3, ''), rationale),
+				     metadata = CASE WHEN metadata->>'origin' = 'guard-verdict' THEN metadata - 'origin' ELSE metadata END
 				 WHERE source_block_id = $1::uuid AND target_block_id = $2::uuid
 				 RETURNING pinned, rationale`,
 				sourceID, targetID, rationale,
