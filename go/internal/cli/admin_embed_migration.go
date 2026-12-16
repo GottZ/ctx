@@ -520,9 +520,9 @@ func renderEmbedMigrationStatus(resp []byte) error {
 	}
 	m := payload.Migration
 	w := tabwriter.NewWriter(os.Stdout, 2, 4, 2, ' ', 0)
-	_, _ = fmt.Fprintf(w, "id:\t%s\n", m.ID)
-	_, _ = fmt.Fprintf(w, "status:\t%s\n", m.Status)
-	_, _ = fmt.Fprintf(w, "models:\t%s → %s (backend %s)\n", m.FromModel, m.ToModel, m.ToBackend)
+	_, _ = fmt.Fprintf(w, "id:\t%s\n", sanitizeTerminal(m.ID))
+	_, _ = fmt.Fprintf(w, "status:\t%s\n", sanitizeTerminal(m.Status))
+	_, _ = fmt.Fprintf(w, "models:\t%s → %s (backend %s)\n", sanitizeTerminal(m.FromModel), sanitizeTerminal(m.ToModel), sanitizeTerminal(m.ToBackend))
 	_, _ = fmt.Fprintf(w, "total:\t%d\n", m.TotalBlocks)
 	_, _ = fmt.Fprintf(w, "migrated:\t%d\n", m.MigratedCount)
 	_, _ = fmt.Fprintf(w, "failed:\t%d\n", m.FailedCount)
@@ -535,16 +535,16 @@ func renderEmbedMigrationStatus(resp []byte) error {
 	_, _ = fmt.Fprintf(w, "parked ∞ (backfill):\t%d\n", m.InfinityBackfill)
 	_, _ = fmt.Fprintf(w, "verify_report:\t%v\n", m.HasVerifyReport)
 	if m.LastError != nil && *m.LastError != "" {
-		_, _ = fmt.Fprintf(w, "last_error:\t%s\n", *m.LastError)
+		_, _ = fmt.Fprintf(w, "last_error:\t%s\n", sanitizeTerminal(*m.LastError))
 	}
 	if p := m.EndpointProbe; p != nil {
-		_, _ = fmt.Fprintf(w, "endpoint_probe:\t%s\n", p.Verdict)
+		_, _ = fmt.Fprintf(w, "endpoint_probe:\t%s\n", sanitizeTerminal(p.Verdict))
 		if p.Warning != "" {
-			_, _ = fmt.Fprintf(w, "endpoint_probe warning:\t%s\n", p.Warning)
+			_, _ = fmt.Fprintf(w, "endpoint_probe warning:\t%s\n", sanitizeTerminal(p.Warning))
 		}
 	}
 	if m.EndpointProbeError != nil {
-		_, _ = fmt.Fprintf(w, "endpoint_probe_error:\t%s\n", *m.EndpointProbeError)
+		_, _ = fmt.Fprintf(w, "endpoint_probe_error:\t%s\n", sanitizeTerminal(*m.EndpointProbeError))
 	}
 	_ = w.Flush()
 	printGatewayAliases(os.Stdout, m.GatewayAliases)

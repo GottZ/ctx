@@ -24,3 +24,37 @@ func TestEmbedMigrationStatusRendersTheProbe(t *testing.T) {
 		t.Errorf("status --probe output lacks the probe error:\n%s", out)
 	}
 }
+
+// TestEmbedMigrationStatusSanitizesWhatTheEndpointWrote: the probe's error
+// carries the body an endpoint answered (embed.go keeps it through the error
+// wrapping and the JSON), its verdict and warning name configured backends
+// and models, and last_error the pause's text — none of it reaches the
+// terminal with a control sequence (PR #638 review, CWE-150: an endpoint that
+// answers 503 with ESC[2J erased the administrator's screen). The text around
+// the sequence stays shown.
+func TestEmbedMigrationStatusSanitizesWhatTheEndpointWrote(t *testing.T) {
+	esc := `\u001b[2J`
+	c1 := `\u009b31m`
+	ok := `{"success":true,"migration":{"id":"m1","status":"paused","from_model":"a` + esc + `","to_model":"b","to_backend":"x` + c1 + `",` +
+		`"last_error":"model guard: ` + esc + `paused","endpoint_probe":{"target_backend":"x","target_model":"b","reference_model":"a","distinct":true,` +
+		`"verdict":"x` + esc + ` refuses \"a\" with 404","unknown_name_answered":true,"warning":"x` + c1 + ` answers the model name"}}}`
+	failed := `{"success":true,"migration":{"id":"m1","status":"running","from_model":"a","to_model":"b","to_backend":"x",` +
+		`"endpoint_probe_error":"embedmigration: endpoint probe: x does not answer \"b\": 503 ` + esc + `body after"}}`
+	for _, c := range []struct {
+		body string
+		want []string
+	}{
+		{ok, []string{"refuses \"a\" with 404", "answers the model name", "paused"}},
+		{failed, []string{"body after"}},
+	} {
+		out := captureStdout(t, func() { _ = renderEmbedMigrationStatus([]byte(c.body)) })
+		if strings.ContainsAny(out, "\x1b\u009b") {
+			t.Errorf("status output carries a control sequence: %q", out)
+		}
+		for _, want := range c.want {
+			if !strings.Contains(out, want) {
+				t.Errorf("status output lacks %q:\n%s", want, out)
+			}
+		}
+	}
+}
