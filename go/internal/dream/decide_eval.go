@@ -345,8 +345,10 @@ func stampDecision(entry *llmlog.Entry, d llm.Decision, names map[string]string)
 func evaluateRelationshipsDecide(ctx context.Context, pool *pgxpool.Pool, r *Router, source BlockInfo, candidates []BlockInfo, capped int) ([]Link, error) {
 	nonce := promptguard.NewNonce()
 	// The series lives from that prefix cache: among equal rows its calls
-	// home on one (balance.md §2.4) as long as that one has room.
-	ctx = backends.WithAffinity(ctx, "dream-decide:"+nonce)
+	// home on one (balance.md §2.4) as long as that one has room — keyed on
+	// the source block, the part of the prefix after the system prompt (the
+	// nonce stays inside the prompts, promptguard's scope rule).
+	ctx = backends.WithAffinity(ctx, "dream-decide:"+source.ID)
 	links := make([]Link, 0, len(candidates))
 	for i := range candidates {
 		link, ok, err := decideOnePair(ctx, pool, r, source, candidates[i], capped, nonce)
