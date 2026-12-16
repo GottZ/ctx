@@ -97,6 +97,9 @@ const (
 	// guardVerdictRetryPause is how long a block without a readable verdict
 	// waits before the next attempt.
 	guardVerdictRetryPause = 15 * time.Minute
+	// guardVerdictStalePause is the pause after a stale write (the pair
+	// changed while it was judged): short, not counted as an attempt.
+	guardVerdictStalePause = 2 * time.Minute
 	// guardVerdictTimeout bounds one call.
 	guardVerdictTimeout = 5 * time.Minute
 )
@@ -138,6 +141,7 @@ func RunGuardVerdicts(ctx context.Context, pool *pgxpool.Pool, r *Router, set *b
 			st.Archived++
 		case errors.Is(err, guard.ErrVerdictStale):
 			st.Stale++
+			_ = guard.DeferVerdict(ctx, pool, id, guardVerdictStalePause, false, "stale")
 		case errors.Is(err, errVerdictDeferred):
 			st.Deferred++
 		default:
@@ -209,7 +213,7 @@ func judgeWaitingBlock(ctx context.Context, pool *pgxpool.Pool, r *Router, set *
 			}
 			p, err := judgePair(ctx, pool, r, n, cb, linked)
 			if err != nil {
-				_ = guard.DeferVerdict(ctx, pool, id, time.Now().Add(guardVerdictRetryPause), err.Error())
+				_ = guard.DeferVerdict(ctx, pool, id, guardVerdictRetryPause, true, err.Error())
 				slog.Warn("dream: guard verdict deferred", "block_id", id, "candidate", c.ID, "error", err)
 				return errVerdictDeferred
 			}

@@ -73,6 +73,9 @@ type gvCall struct{ system, user string }
 
 // gvSeam answers call i with answers[i] (the last repeats) and records calls.
 func gvSeam(t *testing.T, answers ...*llm.ChatResponse) (*[]gvCall, *sync.Mutex) {
+	if len(answers) == 0 {
+		answers = []*llm.ChatResponse{nil}
+	}
 	var mu sync.Mutex
 	calls := &[]gvCall{}
 	mockChatJSON(t, func(_ context.Context, _, _, _ string, _ *bool, sys, usr string, _ llm.Options, _ time.Duration) (*llm.ChatResponse, error) {
@@ -642,4 +645,48 @@ func TestGuardVerdict_OnlyTheMeasuredFormArchives(t *testing.T) {
 			t.Fatalf("overlap: N %+v, links %d — want kept, no link", n, links)
 		}
 	})
+}
+
+// TestGuardVerdict_FailuresPauseLongerAndNeverStarveNewBlocks: every failed
+// attempt is counted and doubles the pause; the pick takes the block with
+// fewer failed attempts first, so a pair that keeps failing does not hold a
+// new one back (review M5).
+func TestGuardVerdict_FailuresPauseLongerAndNeverStarveNewBlocks(t *testing.T) {
+	pool := testdb.SetupTestDB(t)
+	ctx := context.Background()
+	gvSeed(t, pool)
+	gvSeam(t, nil) // the model is down
+	pause := func() (int, time.Duration) {
+		var n int
+		var at time.Time
+		if err := pool.QueryRow(ctx, `SELECT (metadata->>'guard_verdict_attempts')::int, (metadata->>'guard_verdict_retry_at')::timestamptz
+			FROM context_blocks WHERE id = $1::uuid`, gvNew).Scan(&n, &at); err != nil {
+			t.Fatal(err)
+		}
+		return n, time.Until(at)
+	}
+	gvRun(t, pool)
+	n1, p1 := pause()
+	if _, err := pool.Exec(ctx, `UPDATE context_blocks SET metadata = metadata - 'guard_verdict_retry_at' WHERE id = $1::uuid`, gvNew); err != nil {
+		t.Fatal(err)
+	}
+	gvRun(t, pool)
+	n2, p2 := pause()
+	if n1 != 1 || n2 != 2 || p2 < p1+10*time.Minute {
+		t.Fatalf("attempts %d → %d, pause %v → %v: want counted and doubled", n1, n2, p1, p2)
+	}
+
+	// A new waiting block beside the failing one, which is due again: a pass
+	// of one block takes the new one.
+	if _, err := pool.Exec(ctx, `UPDATE context_blocks SET metadata = metadata - 'guard_verdict_retry_at' WHERE id = $1::uuid`, gvNew); err != nil {
+		t.Fatal(err)
+	}
+	gvInsert(t, pool, gvOther, "private", "Ganz neu", "Ein neuer Block.", gvVec(0), time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC))
+	if _, err := pool.Exec(ctx, `UPDATE context_blocks SET guard_status = 'needs_review', metadata = '{"guard_status":"needs_review"}' WHERE id = $1::uuid`, gvOther); err != nil {
+		t.Fatal(err)
+	}
+	ids, err := guard.PickVerdictPending(ctx, pool, []string{"private"}, blocktype.NewRegistry().Snapshot().GuardCheckTypes(), 1)
+	if err != nil || len(ids) != 1 || ids[0] != gvOther {
+		t.Fatalf("pick of one = %v (%v), want the new block %s before the failing one", ids, err, gvOther)
+	}
 }

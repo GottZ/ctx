@@ -104,7 +104,7 @@ type VerdictNeighbour struct {
 const verdictLinksShown = 8
 
 // verdictPendingSQL picks the blocks that wait for a verdict ($1 scopes, $2 the
-// checked types, $3 limit), oldest flag first: flagged by the batch, not
+// checked types, $3 limit), fewest failed attempts first, then oldest flag: flagged by the batch, not
 // archived, a current vector, never resolved by a person (guard-resolve's
 // guard_resolution wins for good), and not inside a retry pause. The flag time
 // is guard_checked_at (FlaggedSQL's reading; a text that is no timestamp sorts
@@ -118,7 +118,9 @@ const verdictPendingSQL = `SELECT id::text FROM context_blocks
 	  AND NOT (COALESCE(metadata, '{}'::jsonb) ? 'guard_resolution')
 	  AND (CASE WHEN pg_input_is_valid(metadata->>'guard_verdict_retry_at', 'timestamptz')
 	            THEN (metadata->>'guard_verdict_retry_at')::timestamptz <= now() ELSE true END)
-	ORDER BY CASE WHEN pg_input_is_valid(metadata->>'guard_checked_at', 'timestamptz')
+	ORDER BY CASE WHEN pg_input_is_valid(metadata->>'guard_verdict_attempts', 'integer')
+	              THEN (metadata->>'guard_verdict_attempts')::int ELSE 0 END,
+	         CASE WHEN pg_input_is_valid(metadata->>'guard_checked_at', 'timestamptz')
 	              THEN (metadata->>'guard_checked_at')::timestamptz END NULLS FIRST, created_at
 	LIMIT $3`
 
@@ -422,7 +424,7 @@ func applyVerdictArchive(ctx context.Context, tx pgx.Tx, set *blocktype.Set, pla
 	}
 	if set.GuardMode(typeName) == blocktype.GuardModeFlag {
 		_, err := tx.Exec(ctx, `UPDATE context_blocks SET guard_status = 'possible_duplicate',
-			metadata = COALESCE(metadata, '{}'::jsonb) - 'guard_verdict_retry_at' || jsonb_build_object(
+			metadata = COALESCE(metadata, '{}'::jsonb) - '{guard_verdict_retry_at,guard_verdict_attempts,guard_verdict_deferred}'::text[] || jsonb_build_object(
 				'guard_status', 'possible_duplicate', 'guard_checked_at', `+flagStampSQL+`,
 				'guard_similarity', $2::float8, 'guard_matched_id', $9::text,
 				'guard_verdict', `+verdictMetaSQL+`)
@@ -442,7 +444,7 @@ func applyVerdictArchive(ctx context.Context, tx pgx.Tx, set *blocktype.Set, pla
 		return ErrVerdictStale
 	}
 	if _, err := tx.Exec(ctx, `UPDATE context_blocks SET is_archived = true, guard_status = 'archived_dup',
-			metadata = COALESCE(metadata, '{}'::jsonb) - 'guard_verdict_retry_at' || jsonb_build_object(
+			metadata = COALESCE(metadata, '{}'::jsonb) - '{guard_verdict_retry_at,guard_verdict_attempts,guard_verdict_deferred}'::text[] || jsonb_build_object(
 				'guard_status', 'near_duplicate', 'guard_checked_at', `+flagStampSQL+`,
 				'guard_similarity', $2::float8, 'guard_matched_id', $9::text,
 				'guard_verdict', `+verdictMetaSQL+`),
@@ -506,7 +508,7 @@ func applyVerdictKeep(ctx context.Context, tx pgx.Tx, set *blocktype.Set, plan V
 		return err
 	}
 	if _, err := tx.Exec(ctx, `UPDATE context_blocks SET guard_status = 'clean',
-			metadata = COALESCE(metadata, '{}'::jsonb) - 'guard_verdict_retry_at' || jsonb_build_object(
+			metadata = COALESCE(metadata, '{}'::jsonb) - '{guard_verdict_retry_at,guard_verdict_attempts,guard_verdict_deferred}'::text[] || jsonb_build_object(
 				'guard_status', 'clean', 'guard_checked_at', `+flagStampSQL+`,
 				'guard_similarity', $2::float8, 'guard_verdict', `+verdictMetaSQL+`)
 				|| CASE WHEN $5::text <> '' THEN jsonb_build_object('guard_matched_id', $5::text) ELSE '{}'::jsonb END
@@ -592,20 +594,37 @@ func writeVerdictAudit(ctx context.Context, tx pgx.Tx, blockID string, p PairVer
 	return nil
 }
 
-// DeferVerdict leaves a block waiting and pauses it until until: the model
+// DeferVerdict leaves a block waiting and pauses it (review M5): the model
 // gave no readable verdict (no chain, a wire error, an answer without a
-// letter). Nothing else about the block changes — it stays visible and
-// flagged. A block no longer waiting is left alone.
-func DeferVerdict(ctx context.Context, q pgxdb.Execer, blockID string, until time.Time, reason string) error {
+// letter, an answer cut at the cap) — counted, the pause doubling from base
+// with every attempt up to verdictPauseMax — or the pair changed while it was
+// judged (stale: base, not counted). Nothing else about the block changes; it
+// stays visible and flagged, and the pick takes blocks with fewer attempts
+// first, so a pair that keeps failing never holds the new ones back. A block
+// no longer waiting is left alone.
+func DeferVerdict(ctx context.Context, q pgxdb.Execer, blockID string, base time.Duration, counted bool, reason string) error {
+	inc := 0
+	if counted {
+		inc = 1
+	}
 	if _, err := q.Exec(ctx, `UPDATE context_blocks
 		SET metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object(
-			'guard_verdict_retry_at', to_char($2::timestamptz AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"'),
-			'guard_verdict_deferred', $3::text)
-		WHERE id = $1::uuid AND guard_status = 'needs_review' AND NOT is_archived`, blockID, until, reason); err != nil {
+			'guard_verdict_attempts', a.n,
+			'guard_verdict_retry_at', to_char((now() + least($3::interval * power(2, greatest(a.n - 1, 0)), $4::interval)) AT TIME ZONE 'UTC',
+				'YYYY-MM-DD"T"HH24:MI:SS"Z"'),
+			'guard_verdict_deferred', $5::text)
+		FROM (SELECT (CASE WHEN pg_input_is_valid(metadata->>'guard_verdict_attempts', 'integer')
+		                   THEN (metadata->>'guard_verdict_attempts')::int ELSE 0 END) + $2::int AS n
+		        FROM context_blocks WHERE id = $1::uuid) a
+		WHERE id = $1::uuid AND guard_status = 'needs_review' AND NOT is_archived`,
+		blockID, inc, base.String(), verdictPauseMax.String(), reason); err != nil {
 		return fmt.Errorf("guard: defer verdict: %w", err)
 	}
 	return nil
 }
+
+// verdictPauseMax caps the doubling pause of DeferVerdict.
+const verdictPauseMax = 24 * time.Hour
 
 // verdictSupersedesFamilySQL is every block joined to $1 by a chain of
 // supersedes links, in either direction, transitively (depth bounded by
