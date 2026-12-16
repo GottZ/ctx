@@ -3675,15 +3675,23 @@ func dedupeGuardBatchIDs(ids []string) (valid []string, skipped []GuardSkip) {
 	valid = make([]string, 0, len(ids))
 	seen := make(map[string]bool, len(ids))
 	for _, id := range ids {
-		if seen[id] {
+		u, err := uuid.Parse(id)
+		if err != nil {
+			if !seen[id] {
+				seen[id] = true
+				skipped = append(skipped, GuardSkip{ID: id, Reason: "invalid_id"})
+			}
 			continue
 		}
-		seen[id] = true
-		if _, err := uuid.Parse(id); err != nil {
-			skipped = append(skipped, GuardSkip{ID: id, Reason: "invalid_id"})
+		// The canonical text (lower case, hyphenated): the batches key the
+		// rows they read by id::text, so an id in upper case or in another
+		// accepted form is the same block, not "not_found" (review of #641).
+		c := u.String()
+		if seen[c] {
 			continue
 		}
-		valid = append(valid, id)
+		seen[c] = true
+		valid = append(valid, c)
 	}
 	return valid, skipped
 }
