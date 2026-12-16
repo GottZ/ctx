@@ -57,3 +57,66 @@ func TestEmbedCutoverTenantEmbedRows(t *testing.T) {
 		t.Errorf("result tenant rows = %q", res.TenantEmbedRows)
 	}
 }
+
+// The tenant rows are read again under the swap's lock on context_backends,
+// like the _global rows (harrier wave 1, follow-up of review finding M3): a
+// tenant row enabled between the preflight and the swap mixed its tenant's
+// space unseen, and the operator's confirmation covered the rows the
+// preflight named, not a row written after it.
+//
+// Run: `go test -tags=integration ./internal/events/ -run TestEmbedCutoverTenantEmbedRowsUnderTheSwapLock -count=1 -v`.
+func TestEmbedCutoverTenantEmbedRowsUnderTheSwapLock(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test")
+	}
+	pool := testdb.SetupTestDB(t)
+	ctx := context.Background()
+	newBPool := func() *backends.Pool { return backends.NewPool(pool, nil) }
+	if _, err := pool.Exec(ctx, `INSERT INTO context_tenants (slug, display_name) VALUES ('m3-late', 'm3-late')`); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("a_tenant_row_written_after_the_preflight_refuses", func(t *testing.T) {
+		defer resetCutoverFixture(t, pool)
+		defer func() { confirmBeforeSwapHook = nil }()
+		migID := seedConfirmReady(t, pool, 0)
+		confirmBeforeSwapHook = func() {
+			seedScopedEmbedRow(t, pool, "tenant-late", "m3-late", map[string]backends.ModelSpec{"default": {Model: migFromModel}})
+		}
+		_, err := ConfirmEmbedMigration(ctx, pool, newBPool(), migID)
+		if !errors.Is(err, ErrConfirmTenantEmbedRows) || !strings.Contains(err.Error(), "tenant-late@m3-late") {
+			t.Fatalf("confirm error = %v, want ErrConfirmTenantEmbedRows naming tenant-late@m3-late (the re-check under the swap lock)", err)
+		}
+		if st := readMigrationRow(t, pool, migID); st.Status != "verifying" {
+			t.Errorf("status = %q, want verifying", st.Status)
+		}
+		if columnExistsT(t, pool, "embedding_old") {
+			t.Error("the refused confirm swapped the columns")
+		}
+	})
+
+	t.Run("a_confirmation_covers_the_rows_the_preflight_named", func(t *testing.T) {
+		defer resetCutoverFixture(t, pool)
+		defer func() { confirmBeforeSwapHook = nil }()
+		migID := seedConfirmReady(t, pool, 0)
+		seedScopedEmbedRow(t, pool, "tenant-early", "m3-late", map[string]backends.ModelSpec{"default": {Model: migFromModel}})
+		confirmBeforeSwapHook = func() {
+			seedScopedEmbedRow(t, pool, "tenant-late", "m3-late", map[string]backends.ModelSpec{"default": {Model: migFromModel}})
+		}
+		_, err := ConfirmEmbedMigration(ctx, pool, newBPool(), migID, WithTenantEmbedRowsConfirmed())
+		if !errors.Is(err, ErrConfirmTargetsChanged) || !strings.Contains(err.Error(), "tenant-late@m3-late") {
+			t.Fatalf("confirm error = %v, want ErrConfirmTargetsChanged naming tenant-late@m3-late", err)
+		}
+		if st := readMigrationRow(t, pool, migID); st.Status != "verifying" {
+			t.Errorf("status = %q, want verifying", st.Status)
+		}
+		confirmBeforeSwapHook = nil
+		res, err := ConfirmEmbedMigration(ctx, pool, newBPool(), migID, WithTenantEmbedRowsConfirmed())
+		if err != nil {
+			t.Fatalf("confirm again with both rows confirmed: %v", err)
+		}
+		if got := strings.Join(res.TenantEmbedRows, ","); !strings.Contains(got, "tenant-early@m3-late") || !strings.Contains(got, "tenant-late@m3-late") {
+			t.Errorf("result tenant rows = %q, want both", got)
+		}
+	})
+}

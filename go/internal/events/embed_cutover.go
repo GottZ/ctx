@@ -627,7 +627,7 @@ func ConfirmEmbedMigration(ctx context.Context, db *pgxpool.Pool, bpool *backend
 	if confirmBeforeSwapHook != nil {
 		confirmBeforeSwapHook()
 	}
-	if err := runConfirmSwapTx(ctx, db, migrationID, row, targets, probe); err != nil {
+	if err := runConfirmSwapTx(ctx, db, migrationID, row, targets, tenantRows, o.tenantEmbedRowsConfirmed, probe); err != nil {
 		return nil, err
 	}
 
@@ -740,7 +740,10 @@ func confirmNextIndexesReady(ctx context.Context, db *pgxpool.Pool) error {
 }
 
 // runConfirmSwapTx is the ONE §4.8 transaction (steps 1-5 of the sketch).
-func runConfirmSwapTx(ctx context.Context, db *pgxpool.Pool, migrationID string, row *cutoverRow, targets []cutoverTarget, probe *embedmigration.EndpointProbe) error {
+// tenantRows are the tenant embed rows the preflight named, tenantConfirmed
+// the operator's statement about them (WithTenantEmbedRowsConfirmed).
+func runConfirmSwapTx(ctx context.Context, db *pgxpool.Pool, migrationID string, row *cutoverRow, targets []cutoverTarget,
+	tenantRows []string, tenantConfirmed bool, probe *embedmigration.EndpointProbe) error {
 	return pgxdb.Write(ctx, db, pgxdb.Stages{
 		Begin:  "embed-cutover: begin swap tx",
 		Commit: "embed-cutover: commit swap tx",
@@ -778,6 +781,9 @@ func runConfirmSwapTx(ctx context.Context, db *pgxpool.Pool, migrationID string,
 		if !slices.Equal(targetIDs(again), targetIDs(targets)) {
 			return fmt.Errorf("%w (validated %s, now %s)", ErrConfirmTargetsChanged,
 				strings.Join(targetNames(targets), ","), strings.Join(targetNames(again), ","))
+		}
+		if err := tenantEmbedRowsUnchanged(ctx, tx, row.toModel, tenantRows, tenantConfirmed); err != nil {
+			return err
 		}
 		if err := probedRowUnchanged(ctx, tx, probe, row.fromModel); err != nil {
 			return err
@@ -846,6 +852,36 @@ func runConfirmSwapTx(ctx context.Context, db *pgxpool.Pool, migrationID string,
 		}
 		return nil
 	})
+}
+
+// tenantEmbedRowsUnchanged reads the tenant embed rows on another model again
+// under the swap's lock on context_backends, like confirmEmbedRows the _global
+// ones: a tenant row enabled between the preflight and here would otherwise
+// mix its tenant's space unseen. Without the operator's statement any such row
+// refuses (ErrConfirmTenantEmbedRows); with it the rows must be the ones the
+// preflight named — the statement covered those, not a row written since
+// (ErrConfirmTargetsChanged, confirm again and see the new list).
+func tenantEmbedRowsUnchanged(ctx context.Context, tx pgx.Tx, toModel string, named []string, confirmed bool) error {
+	again, err := tenantEmbedRowsOffModel(ctx, tx, toModel)
+	if err != nil {
+		return err
+	}
+	if slices.Equal(again, named) {
+		return nil
+	}
+	if !confirmed {
+		return fmt.Errorf("%w: %s", ErrConfirmTenantEmbedRows, strings.Join(again, ", "))
+	}
+	return fmt.Errorf("%w (tenant embed rows: confirmed %s, now %s)", ErrConfirmTargetsChanged,
+		orNone(named), orNone(again))
+}
+
+// orNone joins names for a refusal, "none" for an empty list.
+func orNone(names []string) string {
+	if len(names) == 0 {
+		return "none"
+	}
+	return strings.Join(names, ", ")
 }
 
 // probedRowUnchanged holds the row the endpoint probe tested against the
