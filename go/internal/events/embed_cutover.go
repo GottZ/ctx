@@ -92,15 +92,15 @@ var (
 	ErrCleanupOldResourcesMissing  = errors.New("embed-cutover: cleanup: _old resources missing (already cleaned up, or dropped out-of-band)")
 	ErrCutoverBackendPoolRequired  = errors.New("embed-cutover: backend pool is required — the synchronous post-commit reload is part of the mechanics, not optional")
 	ErrConfirmFlipRowCountMismatch = errors.New("embed-cutover: confirm: model_map flip touched another number of backends than validated — tx rolled back")
-	// ErrRollbackUnflipRowCountMismatch: the rollback's un-flip touched
-	// another number of rows than its preflight named — tx rolled back.
 	// ErrRollbackEmbedRowOffModel is the rollback's mirror of
 	// ErrConfirmEmbedRowNotArmed (review finding M1).
 	ErrRollbackEmbedRowOffModel = errors.New("embed-cutover: rollback: an enabled embed row would not embed with from_model after the un-flip — " +
 		"it would embed queries against the restored column and write new-space vectors into it; give it an explicit 'embed'/'dream-embed' row (the un-flip writes from_model into rows that serve to_model) or disable it")
 	// ErrRollbackTargetsChanged is the rollback's mirror of
 	// ErrConfirmTargetsChanged (N7).
-	ErrRollbackTargetsChanged         = errors.New("embed-cutover: rollback: the embed rows changed between the preflight and the swap — tx rolled back, migration stays done; rollback again")
+	ErrRollbackTargetsChanged = errors.New("embed-cutover: rollback: the embed rows changed between the preflight and the swap — tx rolled back, migration stays done; rollback again")
+	// ErrRollbackUnflipRowCountMismatch: the rollback's un-flip touched
+	// another number of rows than its preflight named — tx rolled back.
 	ErrRollbackUnflipRowCountMismatch = errors.New("embed-cutover: rollback: model_map un-flip touched another number of backends than validated — tx rolled back")
 	// ErrConfirmTargetsChanged: the flip targets read again under the lock of
 	// the swap tx are not the ones the preflight validated (a backend write

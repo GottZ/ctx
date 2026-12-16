@@ -89,7 +89,7 @@ func (c ErrClass) Next() bool {
 		// The answer was refused before it was used, and every row holds its
 		// own answer against the register: the next row is safe to ask. The
 		// re-embed migration arm does not take that way round — it reads the
-		// class off the attempts and pauses (events.migrateOne).
+		// class off the attempts and pauses (events, migrateOneEmbedding).
 		return true
 	case ClassBusy, ClassQuotaExhausted:
 		// Fail-closed until their walk rules land: after busy the chain may
