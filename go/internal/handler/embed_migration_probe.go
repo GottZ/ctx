@@ -27,24 +27,33 @@ const endpointProbeTimeout = 60 * time.Second
 // none). The head of the embed chain may be another endpoint (review finding
 // M3): its refusal of the old name, or another quantization of the old model
 // there, said nothing about the target. The row comes from this instance's
-// pool snapshot; a target the snapshot does not hold yet (a row written a
-// moment ago, its NOTIFY not seen) reloads the pool once.
+// pool snapshot, and the new name is its explicit embed_next row (review
+// finding N3: ModelFor falls back to 'default', the old model, and the probe
+// compared the old model with itself). A target the snapshot does not hold
+// yet, or holds without its arming to toModel (a write a moment ago, its
+// NOTIFY not seen), reloads the pool once; still missing, the probe refuses
+// with the way out — create checked the row by name, and the confirm probes
+// it by that name (to_backend).
 func (h *ManageHandler) endpointProbe(ctx context.Context, toBackend, fromModel, toModel string) (*embedmigration.EndpointProbe, error) {
 	if h.backendPool == nil {
 		return nil, errors.New("embed-migration: endpoint probe: no backend pool")
 	}
 	target := globalRowNamed(h.backendPool.Snapshot(), toBackend)
-	if target == nil {
+	if target == nil || target.ModelMap[embedmigration.ModelMapKeyEmbedNext].Model != toModel {
 		if err := h.backendPool.Reload(ctx); err != nil {
 			return nil, fmt.Errorf("embed-migration: endpoint probe: pool reload: %w", err)
 		}
-		if target = globalRowNamed(h.backendPool.Snapshot(), toBackend); target == nil {
-			return nil, fmt.Errorf("embed-migration: endpoint probe: backend %q is not a _global row of the pool", toBackend)
-		}
+		target = globalRowNamed(h.backendPool.Snapshot(), toBackend)
 	}
-	targetModel := target.ModelFor(embedmigration.ModelMapKeyEmbedNext).Model
-	if targetModel == "" {
-		targetModel = toModel
+	if target == nil {
+		return nil, fmt.Errorf("embed-migration: endpoint probe: the migration's to_backend %q is not a _global row of the pool — "+
+			"the probe tests the target by that name: rename the row back, or abort the migration and create it again for the row's new name", toBackend)
+	}
+	targetModel := target.ModelMap[embedmigration.ModelMapKeyEmbedNext].Model
+	if targetModel != toModel {
+		return nil, fmt.Errorf("embed-migration: endpoint probe: the migration's to_backend %q arms embed_next with %q, not with %q — "+
+			"the probe tests the new model on that row: arm it again (\"embed_next\": {\"model\": %q}), or abort the migration and create it again for the row that carries the arming",
+			toBackend, targetModel, toModel, toModel)
 	}
 	refModel := target.ModelFor(backends.RoleEmbed).Model
 	if refModel == "" {

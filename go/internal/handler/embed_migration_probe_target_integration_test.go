@@ -100,3 +100,120 @@ func TestEmbedMigrationEndpointProbeComparesOnTheTarget(t *testing.T) {
 		})
 	}
 }
+
+// Review finding N3 (round 3): the probe looks the target up by the
+// migration's to_backend and reads its embed_next arming. A row renamed after
+// create, or one whose arming moved to another row, used to give a probe of
+// the old model against itself ("answers the new model's name with the old
+// model's vector") or "not a _global row" — a confirm that stays refused
+// with a text that does not say why. The probe now reads the explicit
+// embed_next row, reloads once when it is missing, and refuses with what to
+// do.
+func TestEmbedMigrationEndpointProbeTargetGone(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test")
+	}
+	ctx := context.Background()
+	create := map[string]any{"action": "embed-migration-create",
+		"data": map[string]any{"from_model": emcFromModel, "to_model": emcToModel, "to_backend": emcBackendName}}
+	verifying := func(t *testing.T, pool *pgxpool.Pool) {
+		t.Helper()
+		if _, err := pool.Exec(ctx, `UPDATE context_embed_migrations SET status = 'verifying', verify_started_at = now(),
+			verify_report = '{"result":"green","completeness":{"result":"green","visibility_loss":0}}'::jsonb`); err != nil {
+			t.Fatalf("stamp verifying: %v", err)
+		}
+	}
+	// updateTarget writes the target row through store.UpdateBackend and
+	// reloads the handler's pool, as the listener's NOTIFY would.
+	updateTarget := func(t *testing.T, pool *pgxpool.Pool, h *ManageHandler, change func(b *backends.Backend)) {
+		t.Helper()
+		if err := h.backendPool.Reload(ctx); err != nil {
+			t.Fatalf("reload: %v", err)
+		}
+		var b *backends.Backend
+		for _, row := range h.backendPool.Snapshot() {
+			if row.Name == emcBackendName {
+				b = &row
+			}
+		}
+		if b == nil {
+			t.Fatal("target row not in the pool")
+		}
+		change(b)
+		tx, err := pool.Begin(ctx)
+		if err != nil {
+			t.Fatalf("begin: %v", err)
+		}
+		defer func() { _ = tx.Rollback(ctx) }()
+		if ok, err := store.UpdateBackend(ctx, tx, b, nil, nil); err != nil || !ok {
+			t.Fatalf("update target: %v (found %v)", err, ok)
+		}
+		if err := tx.Commit(ctx); err != nil {
+			t.Fatalf("commit: %v", err)
+		}
+		if err := h.backendPool.Reload(ctx); err != nil {
+			t.Fatalf("reload: %v", err)
+		}
+	}
+
+	t.Run("to_backend_renamed", func(t *testing.T) {
+		pool := testdb.SetupTestDB(t)
+		h := emcHandler(pool)
+		emcSeedModels(t, pool)
+		emcSeedBackend(t, pool)
+		emcNextIndexes(t, pool)
+		mustSuccess(t, manageAdmin(t, h, create))
+		verifying(t, pool)
+		updateTarget(t, pool, h, func(b *backends.Backend) { b.Name = "emc-renamed" })
+		rec := manageAdmin(t, h, map[string]any{"action": "embed-migration-confirm"})
+		body := rec.Body.String()
+		if rec.Code != http.StatusBadRequest || !strings.Contains(body, "rename") || !strings.Contains(body, "abort") {
+			t.Fatalf("confirm after renaming to_backend = %d %s, want 400 naming the way out (rename back or abort)", rec.Code, body)
+		}
+	})
+
+	t.Run("to_backend_disarmed_and_another_row_armed", func(t *testing.T) {
+		pool := testdb.SetupTestDB(t)
+		h := emcHandler(pool)
+		emcSeedModels(t, pool)
+		endpoint := emcEmbedEndpoint(t, true).URL
+		emcSeedBackendAt(t, pool, endpoint)
+		emcNextIndexes(t, pool)
+		mustSuccess(t, manageAdmin(t, h, create))
+		verifying(t, pool)
+		// The arming moves to another row of the same endpoint; to_backend
+		// is disarmed and disabled (else the confirm's unarmed-row check
+		// refuses first).
+		tx, err := pool.Begin(ctx)
+		if err != nil {
+			t.Fatalf("begin: %v", err)
+		}
+		second := &backends.Backend{
+			Name: "emc-second", Host: endpoint, Protocol: backends.ProtocolOllama,
+			ProviderClass: backends.ProviderGeneric, Trust: backends.TrustFull,
+			Locality: backends.LocalityLocal, Roles: []string{backends.RoleEmbed},
+			ModelMap: map[string]backends.ModelSpec{
+				"default": {Model: emcFromModel}, "embed": {Model: emcFromModel}, "embed_next": {Model: emcToModel},
+			},
+			Enabled: true, Scope: backends.GlobalScope,
+		}
+		if _, err := store.CreateBackend(ctx, tx, second, nil); err != nil {
+			t.Fatalf("create second: %v", err)
+		}
+		if err := tx.Commit(ctx); err != nil {
+			t.Fatalf("commit: %v", err)
+		}
+		updateTarget(t, pool, h, func(b *backends.Backend) {
+			b.Enabled = false
+			b.ModelMap = map[string]backends.ModelSpec{"default": {Model: emcFromModel}, "embed": {Model: emcFromModel}}
+		})
+		rec := manageAdmin(t, h, map[string]any{"action": "embed-migration-confirm"})
+		body := rec.Body.String()
+		if rec.Code != http.StatusBadRequest || !strings.Contains(body, "embed_next") || !strings.Contains(body, "abort") {
+			t.Fatalf("confirm with to_backend disarmed = %d %s, want 400 saying to_backend carries no embed_next and naming the way out", rec.Code, body)
+		}
+		if strings.Contains(body, "does not route by model name") {
+			t.Errorf("confirm refused as a one-model endpoint (the old model probed against itself): %s", body)
+		}
+	})
+}
