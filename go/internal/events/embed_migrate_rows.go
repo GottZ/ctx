@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"strconv"
 	"sync"
 
 	"github.com/GottZ/ctx/internal/backends"
@@ -18,66 +19,85 @@ import (
 
 // The arm's side of the space check (embedmigration/anchor.go; harrier wave
 // 1c, review finding M3 (c)). Every row that can supply the migration's
-// vectors — several at once when rows of equal priority share the load —
-// stores a vector only in a configuration (row, base_url, protocol, model)
-// this instance has checked against a vector the migration already stored:
-// a row added during the run, or one whose address changed, waits until its
-// own check passed; one that fails it pauses the migration. Before the
-// migration stored any vector there is nothing to check against: the rows
-// that store then are admitted provisionally and checked once one is stored
-// — the first stored vector becomes the anchor, and two rows that started in
-// two spaces (two instances, two chain heads) meet at that check. The
-// confirm checks every row that supplies vectors against the stored ones
-// again, beside the endpoint probe (handler endpointProbes).
+// vectors stores a vector only in a configuration (row, base_url, protocol,
+// model, key reference, context size) this instance has checked: it embeds a
+// block the migration stored from ANOTHER configuration — as the arm embeds
+// it — and must land in the stored vector's space; when no such block is one
+// its trust admits, it and a checked configuration embed the same block and
+// must agree. A configuration that serves a block before its check is
+// checked at the next cycle while the block waits; one that fails pauses the
+// migration. The first vectors come from the migration's to_backend alone
+// (create probed it under the operator's declaration): it is admitted before
+// anything is stored, and it is the reference while nothing stored by
+// another configuration is one it may see. A check that cannot be made for
+// migrationRowMisses cycles pauses the migration with the reason instead of
+// holding the arm without a word. The confirm checks every row that supplies
+// vectors once more, against the stored vectors and against to_backend
+// (handler endpointProbes).
+
+// migrationRowMisses is how many cycles a due check may stay unmade (no
+// block to compare on, an embed that fails) before the migration pauses.
+const migrationRowMisses = 5
+
+// migrationRowOwnCap bounds the blocks a configuration's record keeps of its
+// own stores while it is not checked.
+const migrationRowOwnCap = 64
 
 // migrationRowChecks is that record, per process and migration.
 type migrationRowChecks struct {
-	mu    sync.Mutex
-	migID string
-	rows  map[string]*migrationRowCheck
-	// anchors: this instance has seen that the migration stored a vector
-	// (its count, one of its own stores, or an anchor in the window).
+	mu        sync.Mutex
+	migID     string
+	toBackend string
+	rows      map[string]*migrationRowCheck
+	// anchors: this instance has seen that the migration stored a vector.
 	anchors bool
+	// rootMisses counts cycles in which rows waited while to_backend, the
+	// only row that may store first, was not among this instance's rows.
+	rootMisses int
 }
 
 // migrationRowCheck is one configuration's state.
 type migrationRowCheck struct {
-	checked bool // passed the check against a stored vector
-	wanted  bool // served a block before its check: checked at the next cycle
-	// firstStored is the first block this configuration stored while it was
-	// admitted provisionally — its own vector, which it need not be
-	// embedded against again.
-	firstStored string
+	checked bool
+	wanted  bool     // served a block before its check
+	own     []string // blocks it stored before its check (never its own anchor)
+	misses  int
 }
 
 // migrationRowKey is a configuration: the row by id with what decides which
-// model answers it.
+// model answers it and how.
 func migrationRowKey(b *backends.Backend, model string) string {
-	return b.ID + "\x00" + b.Host + "\x00" + string(b.Protocol) + "\x00" + model
+	return b.ID + "\x00" + b.Host + "\x00" + string(b.Protocol) + "\x00" + model + "\x00" + b.APIKeyRef + "\x00" + strconv.Itoa(b.NumCtx)
 }
 
 // forMigration resets the record for another migration. Caller holds mu.
 func (c *migrationRowChecks) forMigration(id string) {
 	if c.migID != id {
-		c.migID, c.rows, c.anchors = id, map[string]*migrationRowCheck{}, false
+		c.migID, c.toBackend, c.rows, c.anchors, c.rootMisses = id, "", map[string]*migrationRowCheck{}, false, 0
 	}
 }
 
-// accepts reports whether the arm may store a vector served by b under
-// model: a checked configuration may, and any while the migration has no
-// stored vector (provisionally — it is checked once one is); otherwise the
-// configuration is wanted for the next cycle's check and the block waits.
-func (c *migrationRowChecks) accepts(migID string, b *backends.Backend, model string) bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.forMigration(migID)
+// row is the configuration's record, created on first use. Caller holds mu.
+func (c *migrationRowChecks) row(b *backends.Backend, model string) *migrationRowCheck {
 	k := migrationRowKey(b, model)
 	r := c.rows[k]
 	if r == nil {
 		r = &migrationRowCheck{}
 		c.rows[k] = r
 	}
-	if r.checked || !c.anchors {
+	return r
+}
+
+// accepts reports whether the arm may store a vector served by b under
+// model: a checked configuration may, and to_backend's while the migration
+// has stored nothing; otherwise the configuration is wanted for the next
+// cycle's check and the block waits.
+func (c *migrationRowChecks) accepts(migID string, b *backends.Backend, model string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.forMigration(migID)
+	r := c.row(b, model)
+	if r.checked || (!c.anchors && b.Name == c.toBackend) {
 		return true
 	}
 	r.wanted = true
@@ -90,14 +110,8 @@ func (c *migrationRowChecks) stored(migID string, b *backends.Backend, model, bl
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.forMigration(migID)
-	k := migrationRowKey(b, model)
-	r := c.rows[k]
-	if r == nil {
-		r = &migrationRowCheck{}
-		c.rows[k] = r
-	}
-	if !r.checked && r.firstStored == "" {
-		r.firstStored = blockID
+	if r := c.row(b, model); !r.checked && len(r.own) < migrationRowOwnCap {
+		r.own = append(r.own, blockID)
 	}
 }
 
@@ -117,100 +131,197 @@ func (s *Scheduler) storeMigrated(ctx context.Context, tx pgx.Tx, mig *embedmigr
 	return nil
 }
 
+// rowSpaceVerdict is the outcome of one configuration's check.
+type rowSpaceVerdict int
+
+const (
+	rowSpaceUnmade rowSpaceVerdict = iota // no comparison could be made this cycle
+	rowSpaceSame
+	rowSpaceOther
+)
+
 // checkMigrationRows runs once per cycle, before the batch: it learns
 // whether the migration has stored a vector, and checks the configurations
-// that are due — the ones that stored provisionally, and the ones that
-// served a block before their check — against the oldest stored vector
-// their trust admits. A failed check returns the pause message. When the
-// stored vectors are gone again (content changes null embedding_next), the
-// rows are admitted provisionally as at the start.
+// that are due — the ones that stored before their check, and the ones that
+// served a block before it. A failed check, or one unmade for
+// migrationRowMisses cycles, returns the pause message.
 func (s *Scheduler) checkMigrationRows(ctx context.Context, router *dream.Router, mig *embedmigration.Migration) (string, bool) {
+	var toBackend string
+	var migrated int64
+	if err := s.pool.QueryRow(ctx, `SELECT to_backend, migrated_count FROM context_embed_migrations WHERE id = $1::uuid`, mig.ID).
+		Scan(&toBackend, &migrated); err != nil {
+		slog.Warn("scheduler: embed migration row check: read the migration", "migration_id", mig.ID, "error", err)
+		return "", true
+	}
 	c := &s.migRows
+	rows := embedmigration.MigrationVectorRows(router.Pool.Snapshot(), mig.ToModel)
 	c.mu.Lock()
 	c.forMigration(mig.ID)
+	c.toBackend = toBackend
 	anchors := c.anchors
 	c.mu.Unlock()
 	if !anchors {
-		var migrated int64
-		if err := s.pool.QueryRow(ctx, `SELECT migrated_count FROM context_embed_migrations WHERE id = $1::uuid`, mig.ID).Scan(&migrated); err != nil {
-			slog.Warn("scheduler: embed migration row check: read the migration", "migration_id", mig.ID, "error", err)
-			return "", true
-		}
 		exist, err := embedmigration.AnchorsExist(ctx, s.pool, mig.ToModel, migrated > 0)
 		if err != nil {
 			slog.Warn("scheduler: embed migration row check: anchors", "migration_id", mig.ID, "error", err)
 			return "", true
 		}
 		if !exist {
-			return "", true // nothing stored yet: rows are admitted provisionally
+			return s.rootPresent(rows)
 		}
 		c.mu.Lock()
 		c.anchors = true
 		c.mu.Unlock()
 	}
 
-	for _, b := range embedmigration.MigrationVectorRows(router.Pool.Snapshot(), mig.ToModel) {
+	for i := range rows {
+		b := rows[i]
 		model := b.ModelFor(embedmigration.ModelMapKeyEmbedNext).Model
-		k := migrationRowKey(&b, model)
 		c.mu.Lock()
-		r := c.rows[k]
-		due := r != nil && !r.checked && (r.wanted || r.firstStored != "")
-		first := ""
-		if r != nil {
-			first = r.firstStored
+		r := c.rows[migrationRowKey(&b, model)]
+		due := r != nil && !r.checked && (r.wanted || len(r.own) > 0)
+		var own []string
+		if due {
+			own = append(own, r.own...)
 		}
 		c.mu.Unlock()
 		if !due {
 			continue
 		}
-		a, err := embedmigration.FindAnchor(ctx, s.pool, mig.ToModel, true, &b, router.FloorSens)
-		if err != nil {
-			slog.Warn("scheduler: embed migration row check: anchor", "migration_id", mig.ID, "backend", b.Name, "error", err)
-			return "", true
-		}
-		if a == nil {
-			if exist, err := embedmigration.AnchorsExist(ctx, s.pool, mig.ToModel, true); err == nil && !exist {
-				c.mu.Lock()
-				c.anchors = false
-				c.mu.Unlock()
-				return "", true
-			}
-			slog.Warn("scheduler: embed migration row check: no stored vector of a block the row may see — its blocks wait",
-				"migration_id", mig.ID, "backend", b.Name)
-			continue
-		}
-		if a.BlockID != first {
-			vec, err := s.embedAnchorOn(ctx, router, b, a)
-			if err != nil {
-				slog.Warn("scheduler: embed migration row check: embed", "migration_id", mig.ID, "backend", b.Name, "error", err)
-				continue
-			}
-			if cos := embedmigration.SpaceCosine(a, vec); !embedmigration.SameSpace(cos) {
-				return fmt.Sprintf("model guard: backend %s embeds block %s under %q at cosine %.5f against the vector this migration stored for it "+
-					"(from %.3f on is one space): it answers in another space than the vectors already stored — fix or disarm the row and resume; "+
-					"if it stored vectors before this check (it was admitted before the first vector was stored), abort the migration, purge and create it again",
-					b.Name, a.BlockID, model, cos, backends.EmbedEquivalenceThreshold), false
-			}
-		}
+		verdict, detail := s.checkMigrationRow(ctx, router, mig, rows, b, model, own, toBackend)
 		c.mu.Lock()
-		r.checked, r.wanted = true, false
+		switch verdict {
+		case rowSpaceSame:
+			r.checked, r.wanted, r.own, r.misses = true, false, nil, 0
+		case rowSpaceUnmade:
+			r.misses++
+		}
+		misses := r.misses
 		c.mu.Unlock()
-		slog.Info("scheduler: embed migration row checked against the stored vectors", "migration_id", mig.ID, "backend", b.Name, "block_id", a.BlockID)
+		switch {
+		case verdict == rowSpaceOther:
+			return detail, false
+		case verdict == rowSpaceUnmade && misses >= migrationRowMisses:
+			return fmt.Sprintf("model guard: backend %s could not be checked against the vectors this migration stored for %d cycles (%s) — "+
+				"its blocks wait; give it a block it may see stored by another row (its trust), fix what fails, or disarm it, then resume", b.Name, misses, detail), false
+		case verdict == rowSpaceSame:
+			slog.Info("scheduler: embed migration row checked against the stored vectors", "migration_id", mig.ID, "backend", b.Name, "detail", detail)
+		default:
+			slog.Warn("scheduler: embed migration row check not made — its blocks wait", "migration_id", mig.ID, "backend", b.Name, "detail", detail)
+		}
 	}
 	return "", true
 }
 
-// embedAnchorOn embeds the anchor's text on b alone, as the arm embeds a
-// block (the embed_next key, the document prefix of the model the row
-// resolves for it, no query cache), under the router's background admission
-// — no transaction is open.
-func (s *Scheduler) embedAnchorOn(ctx context.Context, router *dream.Router, b backends.Backend, a *embedmigration.Anchor) ([]float32, error) {
+// rootPresent is the check before anything is stored: rows other than
+// to_backend wait for its first vectors. While some wait and to_backend is
+// none of this instance's rows that supply vectors, the cycles are counted,
+// and after migrationRowMisses the migration pauses with the reason.
+func (s *Scheduler) rootPresent(rows []backends.Backend) (string, bool) {
+	c := &s.migRows
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for i := range rows {
+		if rows[i].Name == c.toBackend {
+			c.rootMisses = 0
+			return "", true
+		}
+	}
+	waiting := false
+	for _, r := range c.rows {
+		waiting = waiting || r.wanted
+	}
+	if !waiting {
+		return "", true
+	}
+	if c.rootMisses++; c.rootMisses < migrationRowMisses {
+		return "", true
+	}
+	return fmt.Sprintf("model guard: the first vectors of the migration come from its to_backend %s, which supplies none among this instance's rows "+
+		"(disabled, disarmed or renamed) — the other rows are checked against what it stored; enable or arm it, then resume", c.toBackend), false
+}
+
+// checkMigrationRow checks one configuration: against a block another
+// configuration stored that it may see (its own provisional stores never
+// count); without one, to_backend is the reference by itself, and any other
+// row and a checked configuration embed one block both may see and must
+// agree.
+func (s *Scheduler) checkMigrationRow(ctx context.Context, router *dream.Router, mig *embedmigration.Migration,
+	rows []backends.Backend, b backends.Backend, model string, own []string, toBackend string) (rowSpaceVerdict, string) {
+	a, err := embedmigration.FindAnchor(ctx, s.pool, mig.ToModel, true, &b, router.FloorSens, own)
+	if err != nil {
+		return rowSpaceUnmade, "anchor: " + err.Error()
+	}
+	if a != nil {
+		vec, err := s.embedOn(ctx, router, b, a.BlockID, a.Required, a.Text)
+		if err != nil {
+			return rowSpaceUnmade, "embed: " + err.Error()
+		}
+		if cos := embedmigration.SpaceCosine(a, vec); !embedmigration.SameSpace(cos) {
+			return rowSpaceOther, fmt.Sprintf("model guard: backend %s embeds block %s under %q at cosine %.5f against the vector this migration stored for it from another configuration "+
+				"(from %.3f on is one space): one of the two answers in another space — check this row and the row that stored the block, fix or disarm the wrong one and resume; "+
+				"if the wrong one stored vectors, abort the migration, purge and create it again",
+				b.Name, a.BlockID, model, cos, backends.EmbedEquivalenceThreshold)
+		}
+		return rowSpaceSame, "block " + a.BlockID
+	}
+	if b.Name == toBackend {
+		return rowSpaceSame, "to_backend, the reference: no block it may see was stored by another configuration"
+	}
+	return s.checkMigrationRowBeside(ctx, router, rows, b, model)
+}
+
+// checkMigrationRowBeside is the check of a row no stored block of another
+// configuration is admitted to: it and a checked configuration embed the
+// oldest live block both may see, and the two vectors must agree.
+func (s *Scheduler) checkMigrationRowBeside(ctx context.Context, router *dream.Router, rows []backends.Backend, b backends.Backend, model string) (rowSpaceVerdict, string) {
+	c := &s.migRows
+	self := migrationRowKey(&b, model)
+	for i := range rows {
+		q := rows[i]
+		qKey := migrationRowKey(&q, q.ModelFor(embedmigration.ModelMapKeyEmbedNext).Model)
+		c.mu.Lock()
+		qr := c.rows[qKey]
+		checked := qr != nil && qr.checked
+		c.mu.Unlock()
+		if !checked || qKey == self {
+			continue
+		}
+		blk, err := embedmigration.FindSharedBlock(ctx, s.pool, &b, &q, router.FloorSens)
+		if err != nil {
+			return rowSpaceUnmade, "shared block: " + err.Error()
+		}
+		if blk == nil {
+			continue
+		}
+		vb, err := s.embedOn(ctx, router, b, blk.BlockID, blk.Required, blk.Text)
+		if err != nil {
+			return rowSpaceUnmade, "embed: " + err.Error()
+		}
+		vq, err := s.embedOn(ctx, router, q, blk.BlockID, blk.Required, blk.Text)
+		if err != nil {
+			return rowSpaceUnmade, "embed on " + q.Name + ": " + err.Error()
+		}
+		if cos := embedmigration.SpaceCosine(&embedmigration.Anchor{Vec: vq}, vb); !embedmigration.SameSpace(cos) {
+			return rowSpaceOther, fmt.Sprintf("model guard: backend %s and the checked backend %s embed block %s under the new model at cosine %.5f (from %.3f on is one space): "+
+				"they answer in two spaces — check both rows, fix or disarm the wrong one and resume; if the wrong one stored vectors, abort the migration, purge and create it again",
+				b.Name, q.Name, blk.BlockID, cos, backends.EmbedEquivalenceThreshold)
+		}
+		return rowSpaceSame, "beside " + q.Name + " on block " + blk.BlockID
+	}
+	return rowSpaceUnmade, "no block it may see was stored by another configuration, and no checked row may see a block it may see"
+}
+
+// embedOn embeds text on b alone, as the arm embeds a block (the embed_next
+// key, the document prefix of the model the row resolves for it, no query
+// cache), under the router's background admission — no transaction is open.
+func (s *Scheduler) embedOn(ctx context.Context, router *dream.Router, b backends.Backend, blockID string, required backends.Sensitivity, text string) ([]float32, error) {
 	adm := router.EmbedAdmit()
 	vec, served, attempts, wired, err := embedcache.EmbedChain(ctx, nil, []backends.Backend{b},
-		embedmigration.ModelMapKeyEmbedNext, a.Text, embed.PrefixDocument, embedcache.ReportFunc(router.Report), adm)
+		embedmigration.ModelMapKeyEmbedNext, text, embed.PrefixDocument, embedcache.ReportFunc(router.Report), adm)
 	if wired {
-		llm.LogEmbedWire(s.pool, "embed-migrate", embedmigration.ModelMapKeyEmbedNext, a.Required, served, attempts,
-			[]string{a.BlockID}, err, "", adm.Class)
+		llm.LogEmbedWire(s.pool, "embed-migrate", embedmigration.ModelMapKeyEmbedNext, required, served, attempts,
+			[]string{blockID}, err, "", adm.Class)
 	}
 	return vec, err
 }

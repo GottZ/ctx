@@ -79,7 +79,11 @@ func (h *ManageHandler) endpointProbes(ctx context.Context, toBackend, fromModel
 			return nil, err
 		}
 		if stored != storedNone {
-			if err := h.probeStoredSpace(ctx, p, rows[i], toModel, stored == storedWhole); err != nil {
+			var target *backends.Backend
+			if i > 0 {
+				target = &rows[0]
+			}
+			if err := h.probeStoredSpace(ctx, p, rows[i], target, toModel, stored == storedWhole); err != nil {
 				return nil, err
 			}
 		}
@@ -98,17 +102,20 @@ const (
 )
 
 // probeStoredSpace embeds the oldest stored block row may see on row, as the
-// arm embeds a block, and records the cosine against the stored vector. No
-// stored block, or none the row's trust admits under the base
-// configuration's scope floors (the arm's), records nothing.
-func (h *ManageHandler) probeStoredSpace(ctx context.Context, p *embedmigration.EndpointProbe, row backends.Backend, toModel string, whole bool) error {
+// arm embeds a block, and records the cosine against the stored vector; for
+// a row other than to_backend (target) also against to_backend's vector of
+// the same block, when to_backend may see it — the stored block may be one
+// the row stored itself (harrier wave 1c review). No stored block, or none
+// the row's trust admits under the base configuration's scope floors (the
+// arm's), records nothing.
+func (h *ManageHandler) probeStoredSpace(ctx context.Context, p *embedmigration.EndpointProbe, row backends.Backend, target *backends.Backend, toModel string, whole bool) error {
 	var floor func(backends.Sensitivity, string) backends.Sensitivity
 	if h.cfg != nil {
 		if cfg := h.cfg.SnapshotForTenant(ctx, backends.GlobalScope); cfg != nil {
 			floor = cfg.Pool.ScopeSensitivityFloor.Apply
 		}
 	}
-	a, err := embedmigration.FindAnchor(ctx, h.pool, toModel, whole, &row, floor)
+	a, err := embedmigration.FindAnchor(ctx, h.pool, toModel, whole, &row, floor, nil)
 	if err != nil {
 		return fmt.Errorf("embed-migration: endpoint probe: %w", err)
 	}
@@ -125,6 +132,19 @@ func (h *ManageHandler) probeStoredSpace(ctx context.Context, p *embedmigration.
 	}
 	c := embedmigration.SpaceCosine(a, vec)
 	p.StoredBlock, p.StoredCosine = a.BlockID, &c
+	if target == nil || !target.Trust.Allows(a.Required) {
+		return nil
+	}
+	tb := *target
+	tb.Model = target.ModelFor(embedmigration.ModelMapKeyEmbedNext).Model
+	tctx, tcancel := context.WithTimeout(ctx, endpointProbeTimeout)
+	defer tcancel()
+	tv, err := h.admittedDocumentEmbed(tctx, tb, a.Text)
+	if err != nil {
+		return fmt.Errorf("embedmigration: endpoint probe: %s does not embed the stored block %s: %w", target.Name, a.BlockID, err)
+	}
+	tc := embedmigration.SpaceCosine(&embedmigration.Anchor{Vec: tv}, vec)
+	p.TargetCosine = &tc
 	return nil
 }
 

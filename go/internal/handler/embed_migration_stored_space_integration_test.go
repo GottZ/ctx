@@ -127,3 +127,88 @@ func TestEmbedMigrationConfirmHoldsTheStoredSpace(t *testing.T) {
 		t.Errorf("confirm endpoint_probe = %v, want the stored block at cosine 1", p)
 	}
 }
+
+// Review of this wave (finding 1): a row of restricted trust may see only the
+// blocks it stored itself; the confirm compared it with its own vector and
+// let a second space through. Every row other than to_backend is compared
+// with to_backend's vector of the same block as well (target_cosine) when
+// to_backend may see it.
+//
+//	go test -tags=integration ./internal/handler/ -run TestEmbedMigrationConfirmHoldsRowsToToBackend -count=1 -v
+func TestEmbedMigrationConfirmHoldsRowsToToBackend(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test")
+	}
+	ctx := context.Background()
+	pool := testdb.SetupTestDB(t)
+	h := emcHandler(pool)
+	emcSeedModels(t, pool)
+	emcSeedBackendAt(t, pool, spaceEndpoint(t, 2))
+	emcNextIndexes(t, pool)
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := store.CreateBackend(ctx, tx, &backends.Backend{
+		Name: "restricted-row", Host: spaceEndpoint(t, 5), Protocol: backends.ProtocolOllama,
+		ProviderClass: backends.ProviderGeneric, Trust: backends.TrustPublic, Locality: backends.LocalityLocal,
+		Roles: []string{backends.RoleEmbed}, Priority: 200,
+		ModelMap: map[string]backends.ModelSpec{"default": {Model: emcFromModel}, "embed": {Model: emcFromModel}, "embed_next": {Model: emcToModel}},
+		Enabled: true, Scope: backends.GlobalScope,
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	mustSuccess(t, manageAdmin(t, h, map[string]any{"action": "embed-migration-create",
+		"data": map[string]any{"from_model": emcFromModel, "to_model": emcToModel, "to_backend": emcBackendName}}))
+	if err := h.backendPool.Reload(ctx); err != nil {
+		t.Fatal(err)
+	}
+	rowNamed := func(name string) backends.Backend {
+		for _, r := range h.backendPool.Snapshot() {
+			if r.Name == name {
+				r.Model = emcToModel
+				return r
+			}
+		}
+		t.Fatalf("no row %s", name)
+		return backends.Backend{}
+	}
+	// What the arm stored: an internal block from to_backend, a public one
+	// from the restricted row — in another space.
+	for _, c := range []struct {
+		title, row string
+		sens       store.SensitivityWrite
+	}{
+		{"internal block", emcBackendName, store.SensitivityWrite{}},
+		{"public block", "restricted-row", store.SensitivityWrite{Value: backends.SensPublic, Manual: true}},
+	} {
+		b, err := store.UpsertBlock(ctx, pool, "learnings", c.title, "text of "+c.title, nil, nil, "private", true, c.sens, "knowledge")
+		if err != nil {
+			t.Fatal(err)
+		}
+		old := make([]float32, 1024)
+		old[0] = 1
+		if err := store.StoreEmbedding(ctx, pool, b.ID, emcFromModel, old); err != nil {
+			t.Fatal(err)
+		}
+		next, _, err := embed.Embed(ctx, rowNamed(c.row), c.title+"\n\ntext of "+c.title, embed.PrefixDocument)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.StoreEmbeddingNext(ctx, pool, b.ID, emcToModel, next); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := pool.Exec(ctx, `UPDATE context_embed_migrations SET status = 'verifying', verify_started_at = now(), migrated_count = 2,
+		verify_report = '{"result":"green","completeness":{"result":"green","visibility_loss":0}}'::jsonb`); err != nil {
+		t.Fatal(err)
+	}
+	rec := manageAdmin(t, h, map[string]any{"action": "embed-migration-confirm"})
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "restricted-row") || !strings.Contains(rec.Body.String(), "to_backend's vector") {
+		t.Fatalf("confirm with a restricted row in another space = %d %s, want 400 naming it against to_backend's vector", rec.Code, rec.Body.String())
+	}
+}

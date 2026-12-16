@@ -32,6 +32,7 @@ import (
 	"github.com/GottZ/ctx/internal/dream"
 	"github.com/GottZ/ctx/internal/embed"
 	"github.com/GottZ/ctx/internal/testdb"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // spaceServer answers every embed request with one vector of its space
@@ -157,13 +158,15 @@ func TestEmbedMigrateRowsAreCheckedAgainstTheStoredVectors(t *testing.T) {
 		defer resetMigrationFixture(t, pool)
 		migID := seedMigrationRow(t, pool, "running")
 		seedBlocks(4)
-		// Instance one's row is slow: instance two starts while one's first
-		// vector is not committed — both see nothing stored and both store
-		// provisionally, each in its own space.
+		// The migration's to_backend (embed-a) as two instances loaded it, its
+		// address changed between their snapshots. Instance one's is slow:
+		// instance two starts while one's first vector is not committed —
+		// both see nothing stored and both store as to_backend, each in its
+		// own space.
 		slow, other := newSpaceServer(t, 1, 1500*time.Millisecond), newSpaceServer(t, 7, 0)
 		one, two := newSched(), newSched()
 		rOne := router(embedNextPoolRow("embed-a", slow.url, 100))
-		rTwo := router(embedNextPoolRow("embed-b", other.url, 100))
+		rTwo := router(embedNextPoolRow("embed-a", other.url, 100))
 		var wg sync.WaitGroup
 		wg.Add(1)
 		go func() {
@@ -185,4 +188,96 @@ func TestEmbedMigrateRowsAreCheckedAgainstTheStoredVectors(t *testing.T) {
 			t.Fatalf("status = %q, last_error = %v, want paused naming another space", st.Status, st.LastErr)
 		}
 	})
+
+	// Review of this wave (finding 1): a row of restricted trust may see only
+	// blocks it stored itself; it was "checked" against its own vector and
+	// stored a second space. Its own stores never count: it is checked
+	// beside a checked row on a block both may see, and pauses.
+	t.Run("a_restricted_row_is_never_its_own_anchor", func(t *testing.T) {
+		defer resetMigrationFixture(t, pool)
+		migID := seedMigrationRow(t, pool, "running")
+		for i := 0; i < 4; i++ {
+			sens := "internal"
+			if i >= 2 {
+				sens = "public"
+			}
+			seedMigratableBlock(t, pool, fmt.Sprintf("trust-%d", i), fmt.Sprintf("content %d", i), sens, time.Duration(10-i)*time.Minute)
+		}
+		a, c := newSpaceServer(t, 1, 0), newSpaceServer(t, 7, 0)
+		rowC := embedNextPoolRow("embed-c", c.url, 200)
+		rowC.Trust = backends.TrustPublic
+		s := newSched()
+		r := router(embedNextPoolRow("embed-a", a.url, 100), rowC)
+		for i := 0; i < 4; i++ {
+			cycle(s, r, 4)
+		}
+		st := readMigrationRow(t, pool, migID)
+		if st.Status != "paused" || st.LastErr == nil || !strings.Contains(*st.LastErr, "two spaces") {
+			t.Fatalf("status = %q, last_error = %v, want paused naming two spaces", st.Status, st.LastErr)
+		}
+		if n := distinctNextVectors(t, pool); n > 1 {
+			t.Errorf("distinct stored vectors = %d, want 1 (nothing of the restricted row's space)", n)
+		}
+	})
+
+	// Review of this wave (finding 2): a row of restricted trust that may see
+	// none of the stored blocks held the arm without a pause. It is checked
+	// beside a checked row on a live block both may see, and stores.
+	t.Run("a_restricted_row_without_a_stored_block_it_may_see_is_checked_beside", func(t *testing.T) {
+		defer resetMigrationFixture(t, pool)
+		migID := seedMigrationRow(t, pool, "running")
+		for i := 0; i < 12; i++ {
+			sens := "internal"
+			if i >= 8 {
+				sens = "public"
+			}
+			seedMigratableBlock(t, pool, fmt.Sprintf("beside-%02d", i), fmt.Sprintf("content %d", i), sens, time.Duration(100-i)*time.Minute)
+		}
+		a, c := newSpaceServer(t, 1, 0), newSpaceServer(t, 1, 0)
+		s := newSched()
+		cycle(s, router(embedNextPoolRow("embed-a", a.url, 100)), 8) // the internal blocks
+		rowC := embedNextPoolRow("embed-c", c.url, 200)
+		rowC.Trust = backends.TrustPublic
+		r := router(embedNextPoolRow("embed-a", a.url, 100), rowC)
+		for i := 0; i < 4; i++ {
+			cycle(s, r, 4)
+		}
+		st := readMigrationRow(t, pool, migID)
+		if st.Status == "paused" {
+			t.Fatalf("paused: %v", st.LastErr)
+		}
+		if got := countNextEmbedded(t, pool); got != 12 {
+			t.Errorf("stored = %d of 12, want all (the restricted row checked beside embed-a)", got)
+		}
+	})
+
+	t.Run("the_first_vectors_come_from_to_backend", func(t *testing.T) {
+		defer resetMigrationFixture(t, pool)
+		migID := seedMigrationRow(t, pool, "running")
+		seedBlocks(2)
+		b := newSpaceServer(t, 1, 0)
+		s := newSched()
+		r := router(embedNextPoolRow("embed-b", b.url, 100)) // not the migration's to_backend
+		for i := 0; i < migrationRowMisses+1; i++ {
+			cycle(s, r, 2)
+		}
+		st := readMigrationRow(t, pool, migID)
+		if st.Status != "paused" || st.LastErr == nil || !strings.Contains(*st.LastErr, "to_backend") {
+			t.Fatalf("status = %q, last_error = %v, want paused naming to_backend", st.Status, st.LastErr)
+		}
+		if got := countNextEmbedded(t, pool); got != 0 {
+			t.Errorf("stored = %d, want 0", got)
+		}
+	})
+}
+
+// distinctNextVectors counts the different vectors stored in embedding_next.
+func distinctNextVectors(t *testing.T, pool *pgxpool.Pool) int {
+	t.Helper()
+	var n int
+	if err := pool.QueryRow(context.Background(),
+		`SELECT count(DISTINCT embedding_next::text) FROM context_blocks WHERE embedding_next IS NOT NULL`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	return n
 }

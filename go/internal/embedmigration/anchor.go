@@ -77,18 +77,23 @@ func AnchorsExist(ctx context.Context, q Querier, toModel string, whole bool) (b
 // FindAnchor returns the oldest stored block of toModel whose block row b may
 // see — b's trust admits the block's sensitivity after floor (the scope's
 // sensitivity floor the arm applies when it sends the block): the space check
-// sends a block's text only where the arm would send it. It looks at the
-// window first, with whole at the whole table when the window has none the
-// row admits; it reads the text and the vector of that one block only. nil
-// when there is none.
+// sends a block's text only where the arm would send it. Blocks in exclude
+// (the row's own stores before its check: a row is never its own anchor) are
+// left out. It looks at the window first, with whole at the whole table when
+// the window has none the row admits; it reads the text and the vector of
+// that one block only. nil when there is none.
 func FindAnchor(ctx context.Context, q Querier, toModel string, whole bool, b *backends.Backend,
-	floor func(backends.Sensitivity, string) backends.Sensitivity) (*Anchor, error) {
-	id, required, err := admittedAnchor(ctx, q, `SELECT b.id::text, b.sensitivity, b.scope FROM `+anchorWindowFrom+` ORDER BY b.created_at LIMIT $2`, toModel, b, floor)
+	floor func(backends.Sensitivity, string) backends.Sensitivity, exclude []string) (*Anchor, error) {
+	if exclude == nil {
+		exclude = []string{}
+	}
+	notOwn := ` AND NOT (b.id::text = ANY($3)) ORDER BY b.created_at LIMIT $2`
+	id, required, err := admittedAnchor(ctx, q, `SELECT b.id::text, b.sensitivity, b.scope FROM `+anchorWindowFrom+notOwn, toModel, exclude, b, floor)
 	if err != nil || (id == "" && !whole) {
 		return nil, err
 	}
 	if id == "" {
-		if id, required, err = admittedAnchor(ctx, q, `SELECT b.id::text, b.sensitivity, b.scope FROM `+anchorWholeFrom+` ORDER BY b.created_at LIMIT $2`, toModel, b, floor); err != nil || id == "" {
+		if id, required, err = admittedAnchor(ctx, q, `SELECT b.id::text, b.sensitivity, b.scope FROM `+anchorWholeFrom+notOwn, toModel, exclude, b, floor); err != nil || id == "" {
 			return nil, err
 		}
 	}
@@ -108,9 +113,9 @@ func FindAnchor(ctx context.Context, q Querier, toModel string, whole bool, b *b
 // admittedAnchor is the first of up to anchorCandidates candidate blocks
 // (id, sensitivity, scope) b's trust admits, with its floored sensitivity;
 // "" when none.
-func admittedAnchor(ctx context.Context, q Querier, sql, toModel string, b *backends.Backend,
+func admittedAnchor(ctx context.Context, q Querier, sql, toModel string, exclude []string, b *backends.Backend,
 	floor func(backends.Sensitivity, string) backends.Sensitivity) (string, backends.Sensitivity, error) {
-	rows, err := q.Query(ctx, sql, toModel, anchorCandidates)
+	rows, err := q.Query(ctx, sql, toModel, anchorCandidates, exclude)
 	if err != nil {
 		return "", "", fmt.Errorf("embedmigration: anchors: %w", err)
 	}
@@ -129,6 +134,45 @@ func admittedAnchor(ctx context.Context, q Querier, sql, toModel string, b *back
 		}
 	}
 	return "", "", rows.Err()
+}
+
+// SharedBlock is a live block two rows may both see, with what the arm
+// embeds of it.
+type SharedBlock struct {
+	BlockID  string
+	Required backends.Sensitivity
+	Text     string
+}
+
+// FindSharedBlock returns the oldest live block with a vector among the
+// AnchorWindow oldest blocks that both a and b may see (each one's trust
+// admits its sensitivity after floor) — the block two rows embed to compare
+// their spaces when no stored block of another configuration is one the row
+// to check may see. nil when there is none among anchorCandidates.
+func FindSharedBlock(ctx context.Context, q Querier, a, b *backends.Backend,
+	floor func(backends.Sensitivity, string) backends.Sensitivity) (*SharedBlock, error) {
+	rows, err := q.Query(ctx,
+		`SELECT b.id::text, b.sensitivity, b.scope, b.title, b.content
+		 FROM (SELECT id FROM context_blocks ORDER BY created_at LIMIT `+strconv.Itoa(AnchorWindow)+`) w JOIN context_blocks b ON b.id = w.id
+		 WHERE b.embedding IS NOT NULL AND NOT b.is_archived ORDER BY b.created_at LIMIT $1`, anchorCandidates)
+	if err != nil {
+		return nil, fmt.Errorf("embedmigration: shared block: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id, sens, scope, title, content string
+		if err := rows.Scan(&id, &sens, &scope, &title, &content); err != nil {
+			return nil, fmt.Errorf("embedmigration: shared block: %w", err)
+		}
+		s := backends.Sensitivity(sens)
+		if floor != nil {
+			s = floor(s, scope)
+		}
+		if a.Trust.Allows(s) && b.Trust.Allows(s) {
+			return &SharedBlock{BlockID: id, Required: s, Text: title + "\n\n" + content}, nil
+		}
+	}
+	return nil, rows.Err()
 }
 
 // SpaceCosine is the cosine between a row's vector of an anchor's text and

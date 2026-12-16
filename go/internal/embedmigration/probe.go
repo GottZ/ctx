@@ -106,6 +106,12 @@ type EndpointProbe struct {
 	// nothing is stored, or no stored block is one the row may see.
 	StoredBlock  string   `json:"stored_block,omitempty"`
 	StoredCosine *float64 `json:"stored_cosine,omitempty"`
+	// TargetCosine: for a row other than to_backend, its vector of the
+	// stored block against to_backend's vector of it — the stored block may
+	// be one this row stored itself, and to_backend, which create probed
+	// under the operator's declaration, is the reference. nil when
+	// to_backend may not see the block.
+	TargetCosine *float64 `json:"target_cosine,omitempty"`
 	// TargetID, TargetHost and TargetProtocol are the row the probe tested;
 	// the confirm compares them, with both model names, with the row in the
 	// database under its swap lock (ProbedRowChanged).
@@ -163,6 +169,9 @@ func (p *EndpointProbe) Refuse(sameWeights bool) error {
 	p.SameWeights = sameWeights
 	if p.StoredCosine != nil && !SameSpace(*p.StoredCosine) {
 		return fmt.Errorf("%w (%s: block %s at cosine %.5f)", ErrEndpointNotStoredSpace, p.Target, p.StoredBlock, *p.StoredCosine)
+	}
+	if p.TargetCosine != nil && !SameSpace(*p.TargetCosine) {
+		return fmt.Errorf("%w (%s: block %s at cosine %.5f against to_backend's vector of it)", ErrEndpointNotStoredSpace, p.Target, p.StoredBlock, *p.TargetCosine)
 	}
 	if sameWeights {
 		if p.Cosine != nil && !p.Distinct {
