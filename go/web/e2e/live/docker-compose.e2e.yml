@@ -16,7 +16,7 @@
 # network). Use a dedicated project name: `docker compose -p ctx-e2e-live`.
 services:
   db:
-    image: timescale/timescaledb-ha:pg18
+    image: timescale/timescaledb-ha:pg18.6-ts2.31.0-r598.1
     environment:
       POSTGRES_DB: context_store
       POSTGRES_USER: context_user
