@@ -59,12 +59,6 @@ var (
 	// model other than to_model — flipping it would relabel a foreign space
 	// as the serving space (§4.2 model-guard class, at confirm time).
 	ErrConfirmEmbedNextForeign = errors.New("embed-cutover: confirm: a RoleEmbed backend's embed_next key resolves to a foreign model")
-	// ErrConfirmEmbedRowNotArmed: an enabled _global row carries an embed
-	// role (embed or dream-embed), is no flip target (no embed_next key) and
-	// resolves that role to a model other than to_model — after the swap it
-	// would keep embedding blocks and queries with the old model into the new
-	// serving space. Arm it with embed_next (it becomes a flip target) or
-	// disable it.
 	// ErrConfirmTenantEmbedRows: enabled tenant rows carry an embed role on
 	// another model than to_model. The arm re-embedded the tenant's blocks
 	// with to_model, the row would keep embedding the tenant's queries and new
@@ -73,6 +67,12 @@ var (
 	// that they may stay (WithTenantEmbedRowsConfirmed).
 	ErrConfirmTenantEmbedRows = errors.New("embed-cutover: confirm: enabled tenant rows embed with another model than to_model — after the swap they would mix their tenant's space; " +
 		"have them moved to to_model (or disabled), or confirm with confirm_tenant_embed_rows")
+	// ErrConfirmEmbedRowNotArmed: an enabled _global row carries an embed
+	// role (embed or dream-embed), is no flip target (no embed_next key) and
+	// resolves that role to a model other than to_model — after the swap it
+	// would keep embedding blocks and queries with the old model into the new
+	// serving space. Arm it with embed_next (it becomes a flip target) or
+	// disable it.
 	ErrConfirmEmbedRowNotArmed  = errors.New("embed-cutover: confirm: an enabled embed row is not armed for the cutover — after the swap it would embed with a model other than to_model into the new space; arm it with embed_next or disable it")
 	ErrConfirmNextIndexNotReady = errors.New("embed-cutover: confirm: a _next index is missing, INVALID or of another definition than the verify gate builds — the verify gate builds them (§4.7 Stufe 3)")
 	// ErrConfirmIncomplete: the in-tx completeness re-check (IDENTICAL
