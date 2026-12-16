@@ -148,7 +148,7 @@ func (p *EndpointProbe) ProbedRowChanged(b *backends.Backend, fromModel string) 
 		return "its base_url changed"
 	case string(b.Protocol) != p.TargetProtocol:
 		return "its protocol changed"
-	case b.ModelMap[ModelMapKeyEmbedNext].Model != p.TargetModel:
+	case b.ModelFor(ModelMapKeyEmbedNext).Model != p.TargetModel: // as MigrationVectorRows and the arm resolve it
 		return "its embed_next model changed"
 	case ProbeReferenceModel(b, fromModel) != p.ReferenceModel:
 		return "its embed model changed"

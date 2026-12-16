@@ -146,3 +146,22 @@ func TestProbeRefuseSameWeights(t *testing.T) {
 		}
 	}
 }
+
+// TestProbedRowChangedResolvesEmbedNextLikeTheSelection: the rows that supply
+// the migration's vectors are chosen by ModelFor(embed_next), which falls
+// back to 'default'; the comparison under the lock resolved the key directly
+// and called such a row changed every time (review of harrier wave 1c,
+// finding 8).
+func TestProbedRowChangedResolvesEmbedNextLikeTheSelection(t *testing.T) {
+	row := backends.Backend{ID: "r", Name: "r", Host: "http://10.0.0.1:8081", Protocol: backends.ProtocolOpenAI,
+		Roles:    []string{backends.RoleEmbed},
+		ModelMap: map[string]backends.ModelSpec{"default": {Model: "new"}, "embed": {Model: "old"}}}
+	p := &EndpointProbe{Target: "r", TargetID: "r", TargetHost: row.Host, TargetProtocol: string(row.Protocol),
+		TargetModel: row.ModelFor(ModelMapKeyEmbedNext).Model, ReferenceModel: ProbeReferenceModel(&row, "old")}
+	if why := p.ProbedRowChanged(&row, "old"); why != "" {
+		t.Errorf("unchanged row resolving embed_next through default: changed = %q", why)
+	}
+	if why := ProbedRowsChanged(MigrationVectorRows([]backends.Backend{func() backends.Backend { b := row; b.Enabled = true; return b }()}, "new"), []*EndpointProbe{p}, "old"); why != "" {
+		t.Errorf("ProbedRowsChanged = %q, want none", why)
+	}
+}
