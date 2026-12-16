@@ -127,6 +127,19 @@ func (b *Backend) PinModels(role string) []string {
 	return out
 }
 
+// OffersRole reports whether b serves role for anybody: it carries the role
+// (HasRole — ctx's own calls, the role's aliases) or offers a model pinned
+// under it (a pin-only entry "pin/<role>"). The gates that guard what a
+// role's answers mean (the rerank score domain) ask this, not HasRole —
+// which stays the routing table's membership and never counts a pin.
+func (b *Backend) OffersRole(role string) bool {
+	if b.HasRole(role) {
+		return true
+	}
+	_, ok := b.ModelMap[PinKeyPrefix+role]
+	return ok
+}
+
 // PinRoles returns the roles b offers models pinned for: its roles and the
 // roles of its pin-only entries, sorted, each once.
 func (b *Backend) PinRoles() []string {
