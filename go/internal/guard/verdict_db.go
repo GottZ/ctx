@@ -99,9 +99,10 @@ type VerdictNeighbour struct {
 	Sensitivity string
 	CreatedAt   time.Time
 	Similarity  float64
-	// Superseded: another block replaces this one (superseded_by is set). Such
-	// a block is shown as a neighbour, never judged as a candidate (review C1
-	// of #635, round 3).
+	// Superseded: the block counts as replaced (store.SupersededSQL — its
+	// superseded_by, or a supersedes link the query hides it by). Such a
+	// block is shown as a neighbour, never judged as a candidate (review C1
+	// of #635, round 3, and F1 of its follow-up).
 	Superseded bool
 }
 
@@ -226,9 +227,9 @@ func LoadVerdictBlocks(ctx context.Context, q pgxdb.Querier, ids []string) (map[
 // types, $5 same scope only, $6 n): not archived, a current vector, no chunk,
 // a candidate type, the own scope or a scope of the own tenant
 // (migration 156) — the verdict never sees a block of another tenant.
-const verdictNeighboursSQL = `SELECT c.id::text, c.scope, c.title, COALESCE(c.sensitivity, ''), c.created_at,
+var verdictNeighboursSQL = `SELECT c.id::text, c.scope, c.title, COALESCE(c.sensitivity, ''), c.created_at,
 	       round((1 - (c.embedding::halfvec(1024) <=> $1::vector(1024)::halfvec(1024)))::numeric, 4)::float8,
-	       c.superseded_by IS NOT NULL
+	       ` + store.SupersededSQL("c") + `
 	  FROM context_blocks c
 	 WHERE c.id != $2::uuid
 	   AND NOT c.is_archived
@@ -347,13 +348,17 @@ const verdictLockSQL = `SELECT scope, type_name FROM context_blocks
 // verdictCandidateLockSQL re-reads a judged candidate under a share lock (a
 // writer of C waits for the verdict's short transaction; one that holds C
 // already makes the verdict stale): live, in N's scope, its text as judged
-// (VerdictState). It answers whether C is superseded: the share lock keeps
+// (VerdictState). It answers whether C counts as replaced
+// (store.SupersededSQL). The answer holds for the write: the share lock keeps
 // a reconcile from setting superseded_by until the verdict commits (it locks
-// C FOR NO KEY UPDATE), so the answer holds for the write.
-const verdictCandidateLockSQL = `SELECT superseded_by IS NOT NULL FROM context_blocks
-	WHERE id = $1::uuid AND NOT is_archived AND scope = $2
-	  AND content_hash = $3 AND title = $4 AND type_name = $5 AND category = $6
-	FOR SHARE SKIP LOCKED`
+// C FOR NO KEY UPDATE); a plan that archives holds the scope's guess lock
+// shared, so no dream batch adds or raises a supersedes link meanwhile, and
+// the scope's supersedes lock shared, so no declaration or confirm runs
+// (both hold it exclusively) — ApplyVerdict.
+var verdictCandidateLockSQL = `SELECT ` + store.SupersededSQL("cb") + ` FROM context_blocks cb
+	WHERE cb.id = $1::uuid AND NOT cb.is_archived AND cb.scope = $2
+	  AND cb.content_hash = $3 AND cb.title = $4 AND cb.type_name = $5 AND cb.category = $6
+	FOR SHARE OF cb SKIP LOCKED`
 
 // verdictMetaSQL is the guard_verdict object a written verdict leaves on the
 // block ($1 verdict, $2 action, $3 candidate or ”, $4 source, $5 detail).
@@ -415,11 +420,7 @@ func ApplyVerdict(ctx context.Context, pool interface {
 	err = pgxdb.Write(ctx, pool, pgxdb.Stages{Begin: "guard: verdict begin tx", Commit: "guard: verdict commit tx"}, func(tx pgx.Tx) error {
 		plan := plan // a retried transaction decides afresh
 		archived = false
-		scopeLock := store.ShareSupersedesScope
-		if planLinks(plan) {
-			scopeLock = store.LockSupersedesScope
-		}
-		if err := scopeLock(ctx, tx, scope); err != nil {
+		if err := lockVerdictScope(ctx, tx, scope, plan); err != nil {
 			return err
 		}
 		var lockedScope, typeName string
@@ -446,11 +447,12 @@ func ApplyVerdict(ctx context.Context, pool interface {
 				return fmt.Errorf("guard: apply verdict: candidate: %w", err)
 			}
 		}
-		// N is never archived against a superseded C (review C1 of #635,
-		// round 3): C "port 8080", D replaces C with 9090, N says 8080 again —
-		// the same text as C, and the only current statement of it. The pass
-		// judges no superseded candidate; this covers a C superseded while
-		// the model was asked.
+		// N is never archived against a C that counts as replaced (review C1
+		// of #635, round 3; F1 of its follow-up: by the query's definition,
+		// store.SupersededSQL, not the column alone): C "port 8080", D
+		// replaces C with 9090, N says 8080 again — the same text as C, and
+		// the only current statement of it. The pass judges no such
+		// candidate; this covers a C replaced while the model was asked.
 		if plan.Archive >= 0 && superseded[plan.Archive] {
 			plan = keepInstead(plan, "candidate_superseded")
 		}
@@ -479,6 +481,25 @@ func ApplyVerdict(ctx context.Context, pool interface {
 		return false, err
 	}
 	return archived, nil
+}
+
+// lockVerdictScope takes ApplyVerdict's first locks, waiting with nothing
+// held. A plan that archives first holds the scope's supersedes guesses
+// shared (the order of a dream batch: guess lock, then scope lock): no
+// supersedes link that hides C — written or raised by a dream guess —
+// appears between the verdict's read of C and its commit (review F1 of the
+// C1–C6 wave; the share lock on C covers superseded_by only). Then the
+// scope's supersedes lock: exclusive for a plan that links, shared otherwise.
+func lockVerdictScope(ctx context.Context, tx pgx.Tx, scope string, plan VerdictPlan) error {
+	if plan.Archive >= 0 {
+		if err := store.ShareSupersedesGuesses(ctx, tx, scope); err != nil {
+			return err
+		}
+	}
+	if planLinks(plan) {
+		return store.LockSupersedesScope(ctx, tx, scope)
+	}
+	return store.ShareSupersedesScope(ctx, tx, scope)
 }
 
 // planLinks reports whether a pair of plan has the link action: written by

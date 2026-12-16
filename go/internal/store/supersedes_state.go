@@ -455,3 +455,38 @@ const lockSupersedesSourceSQL = `SELECT b.id::text
 	    AND b.scope = $2
 	  ORDER BY b.id
 	  FOR NO KEY UPDATE OF b`
+
+// SupersedesHidesSQL is the condition under which a supersedes link row dl
+// (a table alias) takes its target out of the query's answer
+// (dream.SupersedesMap, handler filterSuperseded): a supersedes link of raw
+// confidence ≥ 0.7, or a pinned one — a writer's declaration or a link a
+// person confirmed. The reconcile retires the target (superseded_by,
+// snapshot) only from a weighted confidence of SupersedesSnapshotConfidence
+// on, so a link can hide a block whose superseded_by is empty. dl is
+// code-owned SQL text.
+func SupersedesHidesSQL(dl string) string {
+	return dl + `.relationship = 'supersedes' AND (` + dl + `.raw_confidence >= 0.7 OR ` + dl + `.pinned)`
+}
+
+// SupersededSQL is the one definition of "the block b counts as replaced"
+// (b a table alias of context_blocks, code-owned SQL text): its
+// superseded_by is set, or a supersedes link the query hides it by
+// (SupersedesHidesSQL) comes from a live block of b's scope. The guard's LLM
+// verdict never archives a block against such a b (review F1 of the C1–C6
+// wave): whoever asks sees the replacing block, and the archived block's
+// statement would be gone. One probe of idx_dream_links_target per row.
+//
+// The SQL, for a reader that has to rebuild it:
+//
+//	(b.superseded_by IS NOT NULL OR EXISTS (SELECT 1 FROM context_dream_links sdl
+//	   JOIN context_blocks ssrc ON ssrc.id = sdl.source_block_id
+//	   WHERE sdl.target_block_id = b.id
+//	     AND sdl.relationship = 'supersedes' AND (sdl.raw_confidence >= 0.7 OR sdl.pinned)
+//	     AND NOT ssrc.is_archived AND ssrc.scope = b.scope))
+func SupersededSQL(b string) string {
+	return `(` + b + `.superseded_by IS NOT NULL OR EXISTS (SELECT 1 FROM context_dream_links sdl
+	   JOIN context_blocks ssrc ON ssrc.id = sdl.source_block_id
+	   WHERE sdl.target_block_id = ` + b + `.id
+	     AND ` + SupersedesHidesSQL("sdl") + `
+	     AND NOT ssrc.is_archived AND ssrc.scope = ` + b + `.scope))`
+}
