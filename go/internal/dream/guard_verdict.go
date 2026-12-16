@@ -202,10 +202,13 @@ func judgeWaitingBlock(ctx context.Context, pool *pgxpool.Pool, r *Router, set *
 	// A candidate is a block of N's own scope (an archive or a link across
 	// scopes would hide N from, or show a link to, readers who cannot read
 	// the other side — review H3/N5) that no supersedes chain joins to N
-	// (review H2).
+	// (review H2) and that no block replaces (review C1, round 3: N saying
+	// what a superseded C said is a return to that statement, not a
+	// duplicate — archived against C, it would be gone, since only the
+	// replacing block stands).
 	var cands []guard.VerdictNeighbour
 	for _, c := range near {
-		if c.Similarity >= floor && c.Scope == n.Scope && !family[c.ID] && len(cands) < opts.Candidates {
+		if c.Similarity >= floor && c.Scope == n.Scope && !family[c.ID] && !c.Superseded && len(cands) < opts.Candidates {
 			cands = append(cands, c)
 		}
 	}

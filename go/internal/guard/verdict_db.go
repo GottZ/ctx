@@ -99,6 +99,10 @@ type VerdictNeighbour struct {
 	Sensitivity string
 	CreatedAt   time.Time
 	Similarity  float64
+	// Superseded: another block replaces this one (superseded_by is set). Such
+	// a block is shown as a neighbour, never judged as a candidate (review C1
+	// of #635, round 3).
+	Superseded bool
 }
 
 // verdictLinksShown is how many links per block the verdict reads (the most
@@ -224,7 +228,8 @@ func LoadVerdictBlocks(ctx context.Context, q pgxdb.Querier, ids []string) (map[
 // a candidate type, the own scope or a scope of the own tenant
 // (migration 156) — the verdict never sees a block of another tenant.
 const verdictNeighboursSQL = `SELECT c.id::text, c.scope, c.title, COALESCE(c.sensitivity, ''), c.created_at,
-	       round((1 - (c.embedding::halfvec(1024) <=> $1::vector(1024)::halfvec(1024)))::numeric, 4)::float8
+	       round((1 - (c.embedding::halfvec(1024) <=> $1::vector(1024)::halfvec(1024)))::numeric, 4)::float8,
+	       c.superseded_by IS NOT NULL
 	  FROM context_blocks c
 	 WHERE c.id != $2::uuid
 	   AND NOT c.is_archived
@@ -267,7 +272,7 @@ func VerdictNeighbours(ctx context.Context, pool pgxdb.Beginner, set *blocktype.
 			}
 			out, err = pgx.CollectRows(rows, func(r pgx.CollectableRow) (VerdictNeighbour, error) {
 				var v VerdictNeighbour
-				err := r.Scan(&v.ID, &v.Scope, &v.Title, &v.Sensitivity, &v.CreatedAt, &v.Similarity)
+				err := r.Scan(&v.ID, &v.Scope, &v.Title, &v.Sensitivity, &v.CreatedAt, &v.Similarity, &v.Superseded)
 				return v, err
 			})
 			return err
@@ -343,8 +348,10 @@ const verdictLockSQL = `SELECT scope, type_name FROM context_blocks
 // verdictCandidateLockSQL re-reads a judged candidate under a share lock (a
 // writer of C waits for the verdict's short transaction; one that holds C
 // already makes the verdict stale): live, in N's scope, its text as judged
-// (VerdictState).
-const verdictCandidateLockSQL = `SELECT true FROM context_blocks
+// (VerdictState). It answers whether C is superseded: the share lock keeps
+// a reconcile from setting superseded_by until the verdict commits (it locks
+// C FOR NO KEY UPDATE), so the answer holds for the write.
+const verdictCandidateLockSQL = `SELECT superseded_by IS NOT NULL FROM context_blocks
 	WHERE id = $1::uuid AND NOT is_archived AND scope = $2
 	  AND content_hash = $3 AND title = $4 AND type_name = $5 AND category = $6
 	FOR SHARE SKIP LOCKED`
@@ -369,7 +376,9 @@ const verdictMetaSQL = `jsonb_build_object('verdict', $3::text, 'action', $4::te
 //     after the claim's guess lock, under which no dream batch adds one, and
 //     under the block's row lock, which a declaration from it waits for; the
 //     pair is then kept, with the verdict and not_archived "supersedes" in
-//     its record;
+//     its record. Nor is N archived against a C that another block
+//     supersedes (not_archived "candidate_superseded", review C1 of #635,
+//     round 3), read with C's share lock;
 //   - otherwise: a pinned topical link N→C for each pair whose action is link
 //     — same scope and both types dream-linkable, the candidate held by a
 //     key-share lock taken without waiting (a candidate held otherwise loses
@@ -427,16 +436,24 @@ func ApplyVerdict(ctx context.Context, pool interface {
 			return ErrVerdictStale // moved between the two reads: the next pass decides in its new scope
 		}
 		// Every judged candidate as it was judged, in N's scope (review H3).
-		for _, p := range plan.Pairs {
+		superseded := make([]bool, len(plan.Pairs))
+		for i, p := range plan.Pairs {
 			c := p.Candidate
-			var ok bool
-			err := tx.QueryRow(ctx, verdictCandidateLockSQL, p.CandidateID, scope, c.ContentHash, c.Title, c.TypeName, c.Category).Scan(&ok)
+			err := tx.QueryRow(ctx, verdictCandidateLockSQL, p.CandidateID, scope, c.ContentHash, c.Title, c.TypeName, c.Category).Scan(&superseded[i])
 			if errors.Is(err, pgx.ErrNoRows) || (err == nil && c.Scope != scope) {
 				return ErrVerdictStale
 			}
 			if err != nil {
 				return fmt.Errorf("guard: apply verdict: candidate: %w", err)
 			}
+		}
+		// N is never archived against a superseded C (review C1 of #635,
+		// round 3): C "port 8080", D replaces C with 9090, N says 8080 again —
+		// the same text as C, and the only current statement of it. The pass
+		// judges no superseded candidate; this covers a C superseded while
+		// the model was asked.
+		if plan.Archive >= 0 && superseded[plan.Archive] {
+			plan = keepInstead(plan, "candidate_superseded")
 		}
 		if plan.Archive >= 0 {
 			done, err := applyVerdictArchive(ctx, tx, set, plan, typeName)
