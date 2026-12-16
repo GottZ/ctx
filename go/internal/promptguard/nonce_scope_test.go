@@ -34,6 +34,7 @@ var nonceScopes = map[string]string{
 	// One prompt build each.
 	"dream.buildEvalPrompt":           "build: the generating link evaluation, also as decide fallback",
 	"dream.buildRecurrencePrompt":     "build: the generating recurrence confirm, also as decide fallback",
+	"dream.askVerdict":                "build: one guard-verdict call — each order of each pair draws its own",
 	"events.Scheduler.distillOneCall": "build: one distill call — the body and its variants render with it",
 	"llm.Synthesize":                  "build: one synthesis — the body and the variants its chain picks",
 	"llm.buildPrompt":                 "build: BuildPrompt",

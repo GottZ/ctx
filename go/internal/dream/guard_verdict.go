@@ -1,0 +1,536 @@
+package dream
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/GottZ/ctx/internal/backends"
+	"github.com/GottZ/ctx/internal/blocktype"
+	"github.com/GottZ/ctx/internal/guard"
+	"github.com/GottZ/ctx/internal/llm"
+	"github.com/GottZ/ctx/internal/llmlog"
+	"github.com/GottZ/ctx/internal/promptguard"
+	"github.com/GottZ/ctx/internal/prompts"
+)
+
+// The guard verdict (guard.verdict=llm, user decision 2026-12-16: "die
+// entscheidung sollte also final ein llm treffen"): a block the guard batch
+// flagged is compared with its nearest candidates by a language model that
+// sees what a person would have to look up — type, category, tags, time,
+// origin, links and the near blocks of the circle — and the verdict is final.
+//
+// Measured before it was built (.project/plan-harrier-2026-12-16/GUARD-LLM.md):
+// Qwen4-35B-A3B with this prompt, thinking on, both orders, on 638 held-out
+// read pairs. The rule here is the one fixed before that run:
+//   - the shortcut (guard.VerdictShortcut) archives what the text alone proves;
+//   - the model is asked with N first; only when it would archive (A or B) is
+//     it asked again with C first, and N is archived only when both orders
+//     say so — the second order is the pass that resolves doubt, and a doubt
+//     it does not resolve keeps both blocks;
+//   - otherwise the class decides the link (update, overlap, conflict) or
+//     nothing (distinct). Marking C as superseded is NOT done: on the
+//     development set the model called three unmarked contradictions an
+//     update (1.5 % of the pairs where C holds something N lacks), above the
+//     1 % fixed in advance, so an update is linked and both stay.
+//
+// The answer is read at the letter after the thinking (llm.DecideThinkingOptions);
+// a row that does not think is read at its first token and held to the stricter
+// threshold measured without thinking (guardVerdictNoThinkArchive).
+
+// guardVerdictSystemPrompt is the measured prompt (GUARD-LLM.md §1.2, "P6"),
+// byte for byte, with the thinking instruction the measurement appended.
+const guardVerdictSystemPrompt = `Du bist der Dubletten-Prüfer einer Wissensdatenbank. Ein NEUER Block (N) wurde geschrieben; ein vorhandener Block, der KANDIDAT (C), ist ihm inhaltlich ähnlich. Entscheide, wie N sich zu C verhält.
+
+Zu jedem Block siehst du Bezüge: Typ, Kategorie, Tags, Anlagezeitpunkt, Herkunft (Quelle, Art, Sitzung, Belegdatum), Verknüpfungen zu anderen Blöcken und weitere ähnliche Blöcke im Bestand. Nutze sie. Zwei Protokolle verschiedener Sitzungen, Tage, Releases oder Messungen sind verschieden, auch wenn sie gleich gebaut sind; eine Serie gleichartiger Blöcke spricht für verschieden; dieselbe Sitzung und ein späterer Zeitpunkt können für eine Fortschreibung sprechen.
+
+Klassen, aus Sicht von N:
+A = gleich: N und C enthalten im Wesentlichen dieselbe Information (Umformulierung, Kürzung ohne Verlust, Übersetzung, andere Formatierung, belanglose Abweichungen).
+B = enthalten: N fügt C nichts Wesentliches hinzu; C enthält alles Wesentliche von N und darüber hinaus mehr.
+C = fortschreibung: N ist erkennbar die neuere oder umfassendere Fassung desselben Gegenstands; N übernimmt, was aus C weiter gilt, und ergänzt Neues oder aktualisiert Werte.
+D = überschneidend: derselbe Gegenstand, aber BEIDE enthalten Wesentliches, das dem anderen fehlt.
+E = widersprüchlich: dieselbe Sache, aber eine wesentliche Aussage widerspricht sich (Zahl, Entscheidung, Status, Ursache), ohne dass sich einer erkennbar als neuere Fassung des anderen ausweist.
+F = verschieden: eigenständige Inhalte, auch bei gleichem Thema, Projekt oder Aufbau.
+
+Bei A und B wird N archiviert. Wähle A oder B nur, wenn JEDE wesentliche Aussage von N — jeder Wert, jede Entscheidung, jeder Name, jedes bedeutsame Datum — auch in C steht. Eine einzige zusätzliche oder abweichende Tatsache in N schließt A und B aus. Ist der Inhalt von N gekürzt dargestellt, wähle weder A noch B.
+
+Antworte mit genau einem Buchstaben: A, B, C, D, E oder F.
+
+Überlege zuerst im Denkteil: Liste knapp die wesentlichen Aussagen von N, die in C fehlen oder dort anders stehen, und umgekehrt; prüfe die Bezüge. Deine sichtbare Antwort besteht danach ausschließlich aus dem einen Buchstaben.`
+
+// promptGuardVerdict is the identity of the verdict prompt.
+var promptGuardVerdict = prompts.Register("dream.guardVerdictSystemPrompt", "2026-12-16", "github.com/GottZ/ctx/internal/dream")
+
+// GuardVerdictPipeline is the llmlog pipeline and thinking caller of the verdict.
+const GuardVerdictPipeline = "guard-verdict"
+
+// guardVerdictLabels are the answer letters in prompt order; the map names them.
+var (
+	guardVerdictLabels = []string{"A", "B", "C", "D", "E", "F"}
+	guardVerdictCodes  = map[string]string{
+		"A": guard.VerdictSame, "B": guard.VerdictContained, "C": guard.VerdictUpdate,
+		"D": guard.VerdictOverlap, "E": guard.VerdictConflict, "F": guard.VerdictDistinct,
+	}
+)
+
+const (
+	// guardVerdictArchive is the archive threshold on P(A)+P(B) of an answer
+	// after thinking: the model's majority. Thinking answers put ≥ 0.99 on one
+	// letter in all 592 development calls, so the value only decides ties.
+	guardVerdictArchive = 0.5
+	// guardVerdictNoThinkArchive is the threshold for an answer without
+	// thinking (a row whose stage for the caller is off): on the development
+	// set both orders at 0.7 archived none of 209 pairs wrongly (at 0.5: one).
+	guardVerdictNoThinkArchive = 0.7
+	// guardVerdictContentCap is the most runes of a block's content the
+	// prompt shows (the measurement's 6 000 characters); a cut N is never
+	// archived (the prompt says so, and archiveable refuses it).
+	guardVerdictContentCap = 6000
+	// guardVerdictMaxTokens bounds the thinking and the letter (measured
+	// maximum 3 050 tokens of thinking).
+	guardVerdictMaxTokens = 6000
+	// guardVerdictNeighbours is how many near blocks per side the prompt shows.
+	guardVerdictNeighbours = 3
+	// guardVerdictRetryPause is how long a block without a readable verdict
+	// waits before the next attempt.
+	guardVerdictRetryPause = 15 * time.Minute
+	// guardVerdictTimeout bounds one call.
+	guardVerdictTimeout = 5 * time.Minute
+)
+
+// GuardVerdictOptions are the pass's settings (guard.verdict_*, guard.ef_search).
+type GuardVerdictOptions struct {
+	Batch, Candidates, EfSearch int
+}
+
+// GuardVerdictStats count one pass.
+type GuardVerdictStats struct {
+	Picked, Archived, Kept, Deferred, Stale int
+}
+
+// RunGuardVerdicts gives the verdict on up to opts.Batch waiting blocks within
+// scopes (the tenant's window). Each block is compared with its candidates;
+// the verdict is written by guard.ApplyVerdict. A block the model could not
+// judge stays waiting and visible (guard.DeferVerdict). Errors of one block
+// never stop the pass; the error return is for the pick only.
+func RunGuardVerdicts(ctx context.Context, pool *pgxpool.Pool, r *Router, set *blocktype.Set, scopes []string, opts GuardVerdictOptions) (GuardVerdictStats, error) {
+	var st GuardVerdictStats
+	if set == nil || r == nil {
+		return st, fmt.Errorf("dream: guard verdict: nil policy set or router")
+	}
+	ids, err := guard.PickVerdictPending(ctx, pool, scopes, set.GuardCheckTypes(), opts.Batch)
+	if err != nil {
+		return st, err
+	}
+	for _, id := range ids {
+		if err := ctx.Err(); err != nil {
+			return st, err
+		}
+		st.Picked++
+		err := judgeWaitingBlock(ctx, pool, r, set, id, opts)
+		switch {
+		case err == nil:
+			st.Kept++
+		case errors.Is(err, errVerdictArchived):
+			st.Archived++
+		case errors.Is(err, guard.ErrVerdictStale):
+			st.Stale++
+		case errors.Is(err, errVerdictDeferred):
+			st.Deferred++
+		default:
+			slog.Error("dream: guard verdict failed", "block_id", id, "error", err)
+		}
+	}
+	return st, nil
+}
+
+var (
+	errVerdictArchived = errors.New("dream: guard verdict archived the block")
+	errVerdictDeferred = errors.New("dream: guard verdict deferred")
+)
+
+// judgeWaitingBlock judges one block and writes the verdict.
+func judgeWaitingBlock(ctx context.Context, pool *pgxpool.Pool, r *Router, set *blocktype.Set, id string, opts GuardVerdictOptions) error {
+	blocks, err := guard.LoadVerdictBlocks(ctx, pool, []string{id})
+	if err != nil {
+		return err
+	}
+	n := blocks[id]
+	if n == nil {
+		return guard.ErrVerdictStale
+	}
+	near, err := guard.VerdictNeighbours(ctx, pool, set, id, opts.Candidates+guardVerdictNeighbours, opts.EfSearch)
+	if err != nil {
+		return err
+	}
+	_, floor := set.GuardThresholds(n.TypeName)
+	var cands []guard.VerdictNeighbour
+	for _, c := range near {
+		if c.Similarity >= floor && len(cands) < opts.Candidates {
+			cands = append(cands, c)
+		}
+	}
+	plan := guard.VerdictPlan{BlockID: id, ContentHash: n.ContentHash, Archive: -1}
+	if len(cands) > 0 {
+		cids := make([]string, len(cands))
+		for i, c := range cands {
+			cids[i] = c.ID
+		}
+		cblocks, err := guard.LoadVerdictBlocks(ctx, pool, cids)
+		if err != nil {
+			return err
+		}
+		for _, c := range cands {
+			cb := cblocks[c.ID]
+			if cb == nil {
+				continue
+			}
+			cb.Similarity = c.Similarity
+			cnear, err := guard.VerdictNeighbours(ctx, pool, set, c.ID, guardVerdictNeighbours+1, opts.EfSearch)
+			if err != nil {
+				return err
+			}
+			cb.Neighbours = without(cnear, id)
+			n.Neighbours = without(near, c.ID)
+			p, err := judgePair(ctx, pool, r, n, cb)
+			if err != nil {
+				_ = guard.DeferVerdict(ctx, pool, id, time.Now().Add(guardVerdictRetryPause), err.Error())
+				slog.Warn("dream: guard verdict deferred", "block_id", id, "candidate", c.ID, "error", err)
+				return errVerdictDeferred
+			}
+			plan.Pairs = append(plan.Pairs, p)
+			if p.Action == guard.VerdictActionArchive {
+				plan.Archive = len(plan.Pairs) - 1
+				break
+			}
+		}
+	}
+	if err := guard.ApplyVerdict(ctx, pool, set, plan); err != nil {
+		return err
+	}
+	if plan.Archive >= 0 {
+		return errVerdictArchived
+	}
+	return nil
+}
+
+// without drops id from a neighbour list and keeps the first
+// guardVerdictNeighbours.
+func without(list []guard.VerdictNeighbour, id string) []guard.VerdictNeighbour {
+	out := make([]guard.VerdictNeighbour, 0, guardVerdictNeighbours)
+	for _, v := range list {
+		if v.ID != id && len(out) < guardVerdictNeighbours {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+// errVerdictNoAnswer: the call answered, but with no letter to read.
+var errVerdictNoAnswer = errors.New("dream: guard verdict: no readable letter")
+
+// judgePair judges one pair: the shortcut, else the model in the order N, C —
+// and, when that answer would archive, again in the order C, N.
+func judgePair(ctx context.Context, pool *pgxpool.Pool, r *Router, n, c *guard.VerdictBlock) (guard.PairVerdict, error) {
+	p := guard.PairVerdict{CandidateID: c.ID, Similarity: c.Similarity, Detail: map[string]any{}}
+	if kind := guard.VerdictShortcut(n.Content, c.Content); kind != "" {
+		p.Verdict, p.Action, p.Source = kind, guard.VerdictActionArchive, guard.VerdictSourceShortcut
+		p.Detail["shortcut"] = kind
+		return p, nil
+	}
+	p.Source = guard.VerdictSourceLLM
+	first, err := askVerdict(ctx, pool, r, n, c, true)
+	if err != nil {
+		return p, err
+	}
+	p.Detail["probs_nc"] = first.d.Probs
+	p.Detail["thought"] = first.thought
+	p.Detail["model"], p.Detail["backend"] = first.model, first.backend
+	p.Detail["prompt_id"], p.Detail["prompt_version"] = promptGuardVerdict.ID, promptGuardVerdict.Version
+	p.Detail["refs"] = verdictRefsShown(n, c)
+	if archiveable(first, n) {
+		second, err := askVerdict(ctx, pool, r, n, c, false)
+		if err != nil {
+			return p, err
+		}
+		p.Detail["probs_cn"] = second.d.Probs
+		p.Detail["thought"] = first.thought && second.thought
+		if archiveable(second, n) {
+			p.Verdict, p.Action = guardVerdictCodes[archiveLetter(first.d)], guard.VerdictActionArchive
+			p.Detail["p"] = first.d.Probs["A"] + first.d.Probs["B"]
+			return p, nil
+		}
+		p.Verdict, p.Action = guard.VerdictUnsure, guard.VerdictActionNone
+		return p, nil
+	}
+	letter := keepLetter(first.d)
+	p.Verdict = guardVerdictCodes[letter]
+	p.Detail["p"] = first.d.Probs[letter]
+	switch p.Verdict {
+	case guard.VerdictUpdate, guard.VerdictOverlap, guard.VerdictConflict:
+		p.Action = guard.VerdictActionLink
+	default:
+		p.Action = guard.VerdictActionNone
+	}
+	return p, nil
+}
+
+// verdictAnswer is one call's read-out.
+type verdictAnswer struct {
+	d              llm.Decision
+	thought        bool
+	model, backend string
+}
+
+// archiveable: the answer archives N — P(A)+P(B) at the threshold of its kind
+// (with or without thinking), and N was shown whole.
+func archiveable(a verdictAnswer, n *guard.VerdictBlock) bool {
+	if len([]rune(n.Content)) > guardVerdictContentCap {
+		return false
+	}
+	threshold := guardVerdictNoThinkArchive
+	if a.thought {
+		threshold = guardVerdictArchive
+	}
+	return a.d.Probs["A"]+a.d.Probs["B"] >= threshold
+}
+
+func archiveLetter(d llm.Decision) string {
+	if d.Probs["B"] > d.Probs["A"] {
+		return "B"
+	}
+	return "A"
+}
+
+// keepLetter is the most probable of C–F: the class of a pair that is kept.
+func keepLetter(d llm.Decision) string {
+	best, bp := "F", -1.0
+	for _, l := range guardVerdictLabels[2:] {
+		if d.Probs[l] > bp {
+			best, bp = l, d.Probs[l]
+		}
+	}
+	return best
+}
+
+// askVerdict is one wire call with its own llmlog row and a nonce of its own
+// (promptguard.NewNonce: fresh per prompt build).
+func askVerdict(ctx context.Context, pool *pgxpool.Pool, r *Router, n, c *guard.VerdictBlock, nFirst bool) (verdictAnswer, error) {
+	nonce := promptguard.NewNonce()
+	system := guardVerdictSystemPrompt + "\n\n" + promptguard.Rule(nonce)
+	user := buildGuardVerdictUser(n, c, nFirst, nonce)
+	required := verdictSensitivity(r, n, c)
+
+	entry := newDreamEntry(GuardVerdictPipeline, system, user, []string{n.ID, c.ID}, promptGuardVerdict)
+	if entry.Metadata == nil {
+		entry.Metadata = map[string]any{}
+	}
+	entry.Metadata["decide"] = true
+	entry.Metadata["order"] = map[bool]string{true: "nc", false: "cn"}[nFirst]
+	defer func() { llmlog.Record(pool, entry.Slimmed(r.Devmode)) }()
+
+	opts := llm.DecideThinkingOptions(guardVerdictMaxTokens)
+	opts.Caller = GuardVerdictPipeline
+	start := time.Now()
+	resp, served, attempts, err := r.chatPlain(ctx, backends.RoleDream, required, system, user, opts, guardVerdictTimeout)
+	entry.Duration = time.Since(start)
+	entry.Err = err
+	r.applyChainTelemetry(entry, backends.RoleDream, required, served, resp, attempts, err)
+	if resp != nil {
+		entry.ResponseContent = resp.Message.Content
+		entry.CompletionTokens = resp.EvalCount
+		entry.PromptTokens = resp.PromptTokens
+		if resp.FinishReason != "" {
+			entry.Metadata["finish_reason"] = resp.FinishReason
+		}
+	}
+	if err != nil {
+		return verdictAnswer{}, fmt.Errorf("dream: guard verdict: %w", err)
+	}
+	d, err := llm.Decide(resp, guardVerdictLabels)
+	if errors.Is(err, llm.ErrNoLogprobs) {
+		d, err = letterDecision(resp.Message.Content)
+	}
+	if err != nil {
+		entry.Err = err
+		return verdictAnswer{}, fmt.Errorf("%w: %w", errVerdictNoAnswer, err)
+	}
+	stampDecision(entry, d, guardVerdictCodes)
+	entry.Metadata["thought"] = resp.Thought
+	a := verdictAnswer{d: d, thought: resp.Thought, backend: backendName(served)}
+	if served != nil {
+		a.model = served.Model
+	}
+	return a, nil
+}
+
+// letterDecision reads the answer from the text, for a wire without logprobs
+// (anthropic): the visible answer must be exactly one label letter. After
+// thinking the measured answers put ≥ 0.99 on their letter, so the text
+// carries the decision; probability 1 is the reading, not a measurement.
+func letterDecision(content string) (llm.Decision, error) {
+	t := strings.Trim(strings.TrimSpace(content), ".*`\"' ")
+	for _, l := range guardVerdictLabels {
+		if t == l {
+			d := llm.Decision{Best: l, Probs: map[string]float64{}, Mass: 1, Confidence: 1}
+			for _, o := range guardVerdictLabels {
+				d.Probs[o] = 0
+			}
+			d.Probs[l] = 1
+			return d, nil
+		}
+	}
+	return llm.Decision{}, llm.ErrNoLabelMass
+}
+
+// verdictSensitivity is the sensitivity the chain must carry: the most
+// sensitive of every block whose text or title the prompt shows, each after
+// its scope floor (an empty value ranks as credentials, fail-closed).
+func verdictSensitivity(r *Router, n, c *guard.VerdictBlock) backends.Sensitivity {
+	parts := []backends.Sensitivity{}
+	add := func(s, scope string) { parts = append(parts, r.FloorSens(backends.Sensitivity(s), scope)) }
+	for _, b := range []*guard.VerdictBlock{n, c} {
+		add(b.Sensitivity, b.Scope)
+		for _, l := range b.Links {
+			add(l.OtherSensitivity, b.Scope)
+		}
+		for _, nb := range b.Neighbours {
+			add(nb.Sensitivity, nb.Scope)
+		}
+	}
+	return backends.MaxSensitivity(parts...)
+}
+
+// verdictRefsShown is the audit list of the references a pair's prompt showed.
+func verdictRefsShown(n, c *guard.VerdictBlock) map[string]any {
+	ids := func(b *guard.VerdictBlock) map[string]any {
+		links := make([]string, 0, len(b.Links))
+		for _, l := range b.Links {
+			links = append(links, l.Relationship+":"+l.OtherID)
+		}
+		nb := make([]string, 0, len(b.Neighbours))
+		for _, v := range b.Neighbours {
+			nb = append(nb, v.ID)
+		}
+		return map[string]any{"links": links, "neighbours": nb}
+	}
+	return map[string]any{"n": ids(n), "c": ids(c)}
+}
+
+// relDE names the link classes in the prompt's language (the measured wording).
+var relDE = map[string]string{"topical": "thematisch", "recurrent": "wiederkehrend", "causal": "ursächlich",
+	"factual": "faktisch", "supersedes": "ersetzt", "references": "verweist"}
+
+// buildGuardVerdictUser renders the pair as the measurement did (render.py,
+// byte for byte on four measured pairs in both orders): each block with its
+// reference lines — every value from the store through verdictLine — and its
+// content in a nonce-bound promptguard.Wrap.
+func buildGuardVerdictUser(n, c *guard.VerdictBlock, nFirst bool, nonce string) string {
+	tn := renderVerdictBlock("NEUER BLOCK (N)", "neu", n, c.ID, nonce)
+	tc := renderVerdictBlock("KANDIDAT (C)", "kandidat", c, n.ID, nonce)
+	parts := []string{tn, tc}
+	if !nFirst {
+		parts = []string{tc, tn}
+	}
+	out := strings.Join(parts, "\n\n")
+	if n.Origin.Session != "" && c.Origin.Session != "" {
+		same := "verschieden"
+		if n.Origin.Session == c.Origin.Session {
+			same = "gleich"
+		}
+		out += "\nSitzung von N und C: " + same + "."
+	}
+	return out + "\n\nUrteil:"
+}
+
+// verdictLine guards a value of a line position outside the blocks (a title,
+// a tag, an origin): ClampLine first (a line break would forge a line of its
+// own), then Neutralize (no marker can open or close a block). No XML escape:
+// the line is not inside an element, and the measured prompt showed titles
+// unescaped — the shape dream's clampField has, for the same reason.
+func verdictLine(s string) string {
+	n, _ := promptguard.Neutralize(promptguard.ClampLine(s))
+	return n
+}
+
+func renderVerdictBlock(name, kind string, b *guard.VerdictBlock, partnerID, nonce string) string {
+	gl := verdictLine
+	var z []string
+	z = append(z, "=== "+name+" ===", "Titel: "+gl(b.Title))
+	tags := "—"
+	if len(b.Tags) > 0 {
+		tags = gl(strings.Join(b.Tags, ", "))
+	}
+	z = append(z, "Typ: "+gl(b.TypeName)+" · Kategorie: "+gl(b.Category)+" · Tags: "+tags)
+	z = append(z, "Angelegt: "+b.CreatedAt.UTC().Format("2006-01-02 15:04")+" UTC")
+	z = append(z, "Herkunft: "+renderOrigin(b.Origin))
+	if b.SupersededBy != "" {
+		z = append(z, "Hinweis: dieser Block ist bereits durch einen anderen ersetzt (supersedes).")
+	}
+	var links []string
+	for i := len(b.Links) - 1; i >= 0; i-- { // oldest of the shown first, as measured
+		l := b.Links[i]
+		arrow := "←"
+		if l.Out {
+			arrow = "→"
+		}
+		rel := relDE[l.Relationship]
+		if rel == "" {
+			rel = gl(l.Relationship)
+		}
+		target := "„" + gl(l.OtherTitle) + "“ (" + l.OtherCreated.UTC().Format("2006-01-02") + ")"
+		if l.OtherID == partnerID {
+			target = "DEM ANDEREN BLOCK DIESES PAARS"
+		}
+		links = append(links, rel+" "+arrow+" "+target)
+	}
+	if len(links) == 0 {
+		z = append(z, "Verknüpfungen: keine")
+	} else {
+		z = append(z, "Verknüpfungen: "+strings.Join(links, "; "))
+	}
+	if len(b.Neighbours) > 0 {
+		nb := make([]string, 0, len(b.Neighbours))
+		for _, v := range b.Neighbours {
+			nb = append(nb, "„"+gl(v.Title)+"“ ("+v.CreatedAt.UTC().Format("2006-01-02")+")")
+		}
+		z = append(z, "Weitere ähnliche Blöcke im Bestand: "+strings.Join(nb, "; "))
+	}
+	content := []rune(b.Content)
+	shown, head := b.Content, fmt.Sprintf("Inhalt (%d Zeichen):", len(content))
+	if len(content) > guardVerdictContentCap {
+		shown = string(content[:guardVerdictContentCap]) + fmt.Sprintf("\n[… gekürzt, Gesamtlänge %d Zeichen]", len(content))
+		head = fmt.Sprintf("Inhalt (%d Zeichen, hier gekürzt):", len(content))
+	}
+	z = append(z, head, promptguard.Wrap(nonce, kind, promptguard.GuardText(shown)))
+	return strings.Join(z, "\n")
+}
+
+func renderOrigin(o guard.VerdictOrigin) string {
+	gl := verdictLine
+	var parts []string
+	for _, kv := range [][2]string{{"Quelle", o.Source}, {"Art", o.Kind}, {"Plattform", o.Platform}, {"Belegdatum", o.EvidenceDate}} {
+		if kv[1] != "" {
+			parts = append(parts, kv[0]+": "+gl(kv[1]))
+		}
+	}
+	if o.Session != "" {
+		s := o.Session
+		if len(s) > 8 {
+			s = s[:8]
+		}
+		parts = append(parts, "Sitzung: "+gl(s))
+	}
+	if o.Part != "" && o.Parts != "" {
+		parts = append(parts, "Teil "+gl(o.Part)+" von "+gl(o.Parts))
+	}
+	if len(parts) == 0 {
+		return "—"
+	}
+	return strings.Join(parts, " · ")
+}
