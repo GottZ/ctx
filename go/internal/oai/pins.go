@@ -68,9 +68,14 @@ func (r Resolution) Name() string {
 // exactly what Resolve costs it (the grant probe of a name that resolves to
 // no alias) — Resolve answers it.
 func (d Deps) ResolveModel(ctx context.Context, ca *auth.ConsumerAuth, name string) (Resolution, bool, error) {
-	snap := d.Aliases.Snapshot()
-	if !modelalias.Present(snap, name, aliasScope(ca)) {
-		if carrier, byRole, ok := d.pinView(ca, snap).carrier(name); ok {
+	return d.resolveModelIn(ctx, ca, name, d.pinView(ca, d.Aliases.Snapshot()))
+}
+
+// resolveModelIn is ResolveModel on the snapshots of v (its alias snapshot
+// and its pool rows), for a caller that reads more of them.
+func (d Deps) resolveModelIn(ctx context.Context, ca *auth.ConsumerAuth, name string, v pinView) (Resolution, bool, error) {
+	if !modelalias.Present(v.snap, name, aliasScope(ca)) {
+		if carrier, byRole, ok := v.carrier(name); ok {
 			carrier = withModelFacts(carrier, byRole)
 			if ca.AllModels {
 				return Resolution{Alias: carrier, Pin: name}, true, nil
@@ -82,7 +87,7 @@ func (d Deps) ResolveModel(ctx context.Context, ca *auth.ConsumerAuth, name stri
 			return Resolution{Alias: carrier, Pin: name}, true, nil
 		}
 	}
-	a, ok, err := d.Resolve(ctx, ca, name)
+	a, ok, err := d.resolveIn(ctx, ca, name, v.snap)
 	return Resolution{Alias: a}, ok, err
 }
 

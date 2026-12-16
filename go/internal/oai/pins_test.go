@@ -549,6 +549,12 @@ type pinAlias struct {
 }
 
 func pinRegistry(t *testing.T, rows []pinAlias) *modelalias.Registry {
+	reg, _ := pinRegistryMock(t, rows)
+	return reg
+}
+
+// pinRegistryMock is pinRegistry with its mock, for a test that reloads.
+func pinRegistryMock(t *testing.T, rows []pinAlias) (*modelalias.Registry, pgxmock.PgxPoolIface) {
 	t.Helper()
 	mock, err := pgxmock.NewPool()
 	if err != nil {
@@ -556,15 +562,20 @@ func pinRegistry(t *testing.T, rows []pinAlias) *modelalias.Registry {
 	}
 	t.Cleanup(mock.Close)
 	reg := modelalias.NewRegistry(mock)
+	if err := reloadPinAliases(reg, mock, rows); err != nil {
+		t.Fatal(err)
+	}
+	return reg, mock
+}
+
+// reloadPinAliases publishes rows as the registry's next generation.
+func reloadPinAliases(reg *modelalias.Registry, mock pgxmock.PgxPoolIface, rows []pinAlias) error {
 	out := pgxmock.NewRows(aliasColumns)
 	for _, r := range rows {
 		out.AddRow(r.id, backends.GlobalScope, r.name, "chat", r.role, string(r.sens), []byte(`{}`), "", true, r.created, r.created)
 	}
 	mock.ExpectQuery(`SELECT .+ FROM context_model_aliases`).WillReturnRows(out)
-	if err := reg.Reload(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	return reg
+	return reg.Reload(context.Background())
 }
 
 func pinChatPool(rows ...backends.Backend) *backends.Pool {
@@ -632,5 +643,41 @@ func TestPinCarrierIsTheOldestAlias(t *testing.T) {
 	d.Pool = pinChatPool(chatPinRow("local", "qwen38-27b", backends.TrustFull, 200))
 	if via := viaOf(t, modelsRouter(d), "qwen38-27b"); via != "zz-old" {
 		t.Errorf("qwen38-27b via %q, want the older zz-old", via)
+	}
+}
+
+// TestGetModelReadsOneSnapshot (Copilot on PR #634, finding 2): an alias
+// deleted and created again under its name while the grant of the old one
+// is read answers GET /v1/models/{name} from the snapshot the resolution
+// read — the granted alias with the models of its own role — and never
+// joins it with the models the new alias's role serves, on which the
+// consumer holds no grant. Red: a second registry read after the grant
+// probe (b45916c3) lists "secret-model".
+func TestGetModelReadsOneSnapshot(t *testing.T) {
+	t0 := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	const oldID, newID = "00000000-0000-4000-8000-00000000cc01", "00000000-0000-4000-8000-00000000cc02"
+	reg, mock := pinRegistryMock(t, []pinAlias{{oldID, "chat", "chat", backends.SensPublic, t0}})
+	f := &fakeDeps{ca: appConsumer(), reg: reg, grants: map[string]bool{oldID: true}}
+	d := f.deps()
+	d.Pool = pinChatPool(chatPinRow("visible", "visible-model", backends.TrustFull, 100))
+	snap := d.Pool.Snapshot()
+	secret := chatPinRow("secret", "secret-model", backends.TrustFull, 100)
+	secret.Roles, secret.ModelMap = []string{"secret"}, map[string]backends.ModelSpec{"secret": {Model: "secret-model"}}
+	d.Pool.SeedSnapshotForTest(append(snap, secret))
+	probe := d.HasGrant
+	recreated := false
+	d.HasGrant = func(ctx context.Context, consumerID, aliasID string) (bool, error) {
+		granted, err := probe(ctx, consumerID, aliasID)
+		if !recreated {
+			recreated = true
+			if rerr := reloadPinAliases(reg, mock, []pinAlias{{newID, "chat", "secret", backends.SensPublic, t0.Add(time.Hour)}}); rerr != nil {
+				t.Error(rerr)
+			}
+		}
+		return granted, err
+	}
+	a := get(t, modelsRouter(d), "/v1/models/chat")
+	if a.status != http.StatusOK || strings.Contains(string(a.body), "secret-model") || !strings.Contains(string(a.body), "visible-model") {
+		t.Fatalf("GET /v1/models/chat across a re-creation = %d %s, want the granted alias with its own models only", a.status, a.body)
 	}
 }

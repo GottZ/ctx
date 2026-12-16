@@ -66,7 +66,13 @@ const noAliasID = "00000000-0000-0000-0000-000000000000"
 //
 // ca must have passed the invariant check (Deps.admit).
 func (d Deps) Resolve(ctx context.Context, ca *auth.ConsumerAuth, name string) (modelalias.Alias, bool, error) {
-	a, ok := modelalias.Lookup(d.Aliases.Snapshot(), name, aliasScope(ca))
+	return d.resolveIn(ctx, ca, name, d.Aliases.Snapshot())
+}
+
+// resolveIn is Resolve on the alias snapshot snap — the one a caller that
+// reads more of it (GetModel's element) reads everything from.
+func (d Deps) resolveIn(ctx context.Context, ca *auth.ConsumerAuth, name string, snap *modelalias.Snapshot) (modelalias.Alias, bool, error) {
+	a, ok := modelalias.Lookup(snap, name, aliasScope(ca))
 	if ca.AllModels {
 		return a, ok, nil
 	}
@@ -256,7 +262,12 @@ func GetModel(d Deps) http.Handler {
 			refuseModelNotFound(w, r)
 			return
 		}
-		res, found, err := d.ResolveModel(r.Context(), ca, name)
+		// The resolution and the element from one alias and one pool
+		// snapshot: an alias deleted and created again while its grant is
+		// read must not join the granted alias with the models of the new
+		// one's role (Copilot on PR #634).
+		v := d.pinView(ca, d.Aliases.Snapshot())
+		res, found, err := d.resolveModelIn(r.Context(), ca, name, v)
 		switch {
 		case err != nil:
 			grantReadFailed(w, r, err)
@@ -266,14 +277,7 @@ func GetModel(d Deps) http.Handler {
 		case res.Pin != "":
 			writeJSON(w, pinModelObject(res.Pin, res.Alias))
 		default:
-			// Policy and served models from one snapshot: an alias changed since
-			// the resolution is read again, so the element never joins the old
-			// policy with the new role's models.
-			snap := d.Aliases.Snapshot()
-			if a, ok := modelalias.Lookup(snap, name, aliasScope(ca)); ok && a.ID == res.Alias.ID {
-				res.Alias = a
-			}
-			_, serves := d.pinView(ca, snap).catalog()
+			_, serves := v.catalog()
 			writeJSON(w, aliasModelObject(res.Alias, serves[res.Alias.Name]))
 		}
 	})
