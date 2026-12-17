@@ -3170,10 +3170,33 @@ type spaceReload struct {
 // between the drain's last look and its end left its mark while the drain
 // still ran: the drain takes it up again, unless that refusal's own call
 // already started the next drain.
+//
+// Each attempt runs under spaceReloadTimeout (issue #653, point 1): without
+// it a database read that blocks held Pool.Reload's slot for as long as it
+// blocked, every later reload waited behind it, and the instance kept its old
+// snapshot and refused every write meanwhile. An attempt that ran out of its
+// time gives the slot back and leaves the refusal pending: the drain tries
+// again after spaceReloadRetry. Any other failure (the database refuses, a
+// secret does not resolve) ends the drain as before — the next refusal or the
+// NOTIFY reload retries.
 func (r *spaceReload) drain(ctx context.Context, bpool *backends.Pool, who string) {
 	for {
 		for r.pending.Swap(false) {
-			if err := bpool.Reload(ctx); err != nil {
+			attempt, cancel := context.WithTimeout(ctx, spaceReloadTimeout)
+			err := bpool.Reload(attempt)
+			stalled := errors.Is(attempt.Err(), context.DeadlineExceeded)
+			cancel()
+			switch {
+			case err == nil:
+			case stalled:
+				slog.Warn(who+": pool reload after a refused vector ran out of its time — the drain tries again", "error", err,
+					"timeout", spaceReloadTimeout, "retry_in", spaceReloadRetry)
+				r.pending.Store(true)
+				if !sleepUnlessDone(ctx, spaceReloadRetry) {
+					r.running.Store(false)
+					return
+				}
+			default:
 				slog.Warn(who+": pool reload after a refused vector failed — the next refusal or the NOTIFY reload retries", "error", err)
 			}
 		}
@@ -3183,6 +3206,18 @@ func (r *spaceReload) drain(ctx context.Context, bpool *backends.Pool, who strin
 		}
 	}
 }
+
+// spaceReloadTimeout bounds one reload attempt of the drain. A reload reads
+// the backend rows, the disable profiles and the embedding model register in
+// one read-only transaction and resolves the rows' secrets — milliseconds on
+// a healthy database; 30 s is far above that and short enough that a stalled
+// read does not hold the instance on its old snapshot for long.
+// spaceReloadRetry is the pause before the next attempt after one failed. Vars,
+// not consts: the tests shorten them.
+var (
+	spaceReloadTimeout = 30 * time.Second
+	spaceReloadRetry   = time.Second
+)
 
 // spaceReloads holds the reload drain of each backend pool
 // (*backends.Pool → *spaceReload).
