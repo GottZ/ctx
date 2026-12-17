@@ -9,6 +9,7 @@ package events
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -16,6 +17,7 @@ import (
 	"github.com/GottZ/ctx/internal/config"
 	"github.com/GottZ/ctx/internal/dispatch"
 	"github.com/GottZ/ctx/internal/embed"
+	"github.com/GottZ/ctx/internal/store"
 	"github.com/GottZ/ctx/internal/testdb"
 )
 
@@ -109,5 +111,59 @@ func TestEmbedMigrateRoundsOutliveAPoolOutage(t *testing.T) {
 	st = readMigrationRow(t, pool, migID)
 	if got := countNextEmbedded(t, pool); got != 4 || st.Migrated != 4 {
 		t.Fatalf("after the row came back: embedding_next %d, migrated %d (skipped %d) — want all 4 blocks migrated", got, st.Migrated, st.Skipped)
+	}
+}
+
+// TestReloadDrainRetriesASecretLookupPastItsTime (review bot on #657, finding
+// 2): the drain's deadline per attempt (#653, point 1) covers the secret
+// lookups of Pool.Reload too. A lookup that outlasts it used to be logged and
+// the row published without its key, and Reload returned nil — the drain took
+// that for a success and stopped, and the backend went out keyless until some
+// later reload. Now Reload returns the deadline before it publishes (the
+// previous snapshot stays), and the drain tries again.
+func TestReloadDrainRetriesASecretLookupPastItsTime(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test")
+	}
+	oldTimeout, oldPause := spaceReloadTimeout, spaceReloadRetry
+	spaceReloadTimeout, spaceReloadRetry = 200*time.Millisecond, 10*time.Millisecond
+	t.Cleanup(func() { spaceReloadTimeout, spaceReloadRetry = oldTimeout, oldPause })
+
+	pool := testdb.SetupTestDB(t)
+	ctx := context.Background()
+	if _, err := pool.Exec(ctx,
+		`INSERT INTO context_backends (name, base_url, scope, api_key_ref) VALUES ('keyed', 'https://keyed.example.com/v1', $1, 'the-ref')`,
+		backends.GlobalScope); err != nil {
+		t.Fatalf("seed backend: %v", err)
+	}
+	// The first lookup holds until its context ends (a secret store that
+	// stalls); every later one answers.
+	var lookups atomic.Int32
+	resolver := func(ctx context.Context, _, _, _ string) (string, error) {
+		if lookups.Add(1) == 1 {
+			<-ctx.Done()
+			return "", ctx.Err()
+		}
+		return "the-key", nil
+	}
+	bp := backends.NewPool(pool, resolver)
+	ReloadAfterSpaceMoved(ctx, bp, "test", "block-1", store.ErrServingSpaceMoved)
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if v, ok := spaceReloads.Load(bp); ok && lookups.Load() > 0 && !v.(*spaceReload).running.Load() {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	key, found := "", false
+	for _, b := range bp.Snapshot() {
+		if b.Name == "keyed" {
+			key, found = b.APIKey, true
+		}
+	}
+	t.Logf("lookups %d, row in the snapshot %v, key %q", lookups.Load(), found, key)
+	if !found || key != "the-key" {
+		t.Fatalf("after the drain the row is in the snapshot: %v, with key %q — want it with its key: a lookup cut by the attempt's deadline must not publish the row keyless and end the drain", found, key)
 	}
 }

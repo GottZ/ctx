@@ -3213,10 +3213,12 @@ type spaceReload struct {
 // it a database read that blocks held Pool.Reload's slot for as long as it
 // blocked, every later reload waited behind it, and the instance kept its old
 // snapshot and refused every write meanwhile. An attempt that ran out of its
-// time gives the slot back and leaves the refusal pending: the drain tries
-// again after spaceReloadRetry. Any other failure (the database refuses, a
-// secret does not resolve) ends the drain as before — the next refusal or the
-// NOTIFY reload retries.
+// time — a stalled read, or a secret lookup the deadline cut (Pool.Reload then
+// publishes nothing and returns the deadline; review bot on #657) — gives the
+// slot back and leaves the refusal pending: the drain tries again after
+// spaceReloadRetry. Any other failure (the database refuses, a secret does not
+// resolve) ends the drain as before — the next refusal or the NOTIFY reload
+// retries.
 func (r *spaceReload) drain(ctx context.Context, bpool *backends.Pool, who string) {
 	for {
 		for r.pending.Swap(false) {

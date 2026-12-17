@@ -268,6 +268,16 @@ func (p *Pool) Reload(ctx context.Context) error {
 				slog.Warn("backends: no secret resolver configured — backend stays keyless",
 					"backend", b.Name, "api_key_ref", b.APIKeyRef)
 			} else if key, err := p.secrets(ctx, b.APIKeyRef, b.Scope, b.Host); err != nil {
+				if cerr := ctx.Err(); cerr != nil {
+					// The reload's own context ended during the lookup (a
+					// caller's deadline, a shutdown): no snapshot is
+					// published — the previous one stays, with its keys, and
+					// the caller sees the error and can try again (review bot
+					// on #657: the drain of ReloadAfterSpaceMoved runs each
+					// attempt under a deadline, and a keyless snapshot with a
+					// nil error ended it as a success).
+					return fmt.Errorf("backends: reload: secret of %s: %w", b.Name, cerr)
+				}
 				// Error is value-free by the resolver contract. Keep the
 				// backend: a 401 at call time triggers the reload self-heal.
 				slog.Error("backends: secret resolution failed — backend stays keyless",
