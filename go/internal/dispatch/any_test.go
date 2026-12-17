@@ -807,3 +807,114 @@ func TestAcquireAnyWaitTimingIgnoresACappedCandidate(t *testing.T) {
 		t.Fatalf("the waiter queued on %s (2 × 1 s) by depth, want %s (3 × 10 ms): the capped %s turned the timing off", testOrigin, anyOriginB, anyOriginC)
 	}
 }
+
+// A foreign background waiter takes the aging escape on the target that
+// frees (CodeRabbit on #646): under sustained interactive demand a
+// background waiter of two targets that has aged past
+// background_aging_after is admitted by the other target when that frees a
+// unit — as that target's own aged head would be — and counted there as an
+// aged admission. On a target whose coupling invariant forbids the escape
+// (an interactive role without preempt_background) it keeps waiting.
+func TestAcquireAnyForeignBackgroundTakesTheAgingEscape(t *testing.T) {
+	for _, coupled := range []bool{true, false} {
+		name := "escape"
+		if !coupled {
+			name = "no escape without preemption"
+		}
+		t.Run(name, func(t *testing.T) {
+			s := DefaultSettings()
+			s.BackgroundAgingAfter = 30 * time.Millisecond
+			p := Policy{Targets: map[string]TargetPolicy{
+				testOrigin: {Slots: 1},
+				anyOriginB: {Slots: 1},
+			}}
+			if !coupled {
+				p.Targets[testOrigin] = TargetPolicy{Slots: 1, InteractiveRole: true}
+				p.Targets[anyOriginB] = TargetPolicy{Slots: 1, InteractiveRole: true}
+			}
+			d, _ := newTestDispatcher(t, s, p)
+			bg := func(o string) Request {
+				return Request{Target: Target{Origin: o}, Class: ClassBackground, Role: "embed"}
+			}
+			hA, _, err := d.Acquire(context.Background(), bg(testOrigin))
+			if err != nil {
+				t.Fatal(err)
+			}
+			hB, _, err := d.Acquire(context.Background(), bg(anyOriginB))
+			if err != nil {
+				t.Fatal(err)
+			}
+			done := d.InteractiveArrived() // sustained demand: the herald holds background
+			defer done()
+			cands := bgCands(testOrigin, anyOriginB)
+			type res struct {
+				idx int
+				l   *Lease
+				err error
+			}
+			waitCtx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			got := make(chan res, 1)
+			go func() {
+				idx, l, _, err := d.AcquireAny(waitCtx, cands)
+				got <- res{idx, l, err}
+			}()
+			waitFor(t, "the waiter queued", func() bool {
+				return backgroundWaiting(d, testOrigin)+backgroundWaiting(d, anyOriginB) == 1
+			})
+			time.Sleep(60 * time.Millisecond) // the waiter ages past BackgroundAgingAfter
+			// Free the target the waiter is NOT queued on.
+			other, keep, want := hB, hA, anyOriginB
+			if backgroundWaiting(d, anyOriginB) == 1 {
+				other, keep, want = hA, hB, testOrigin
+			}
+			defer keep.Release()
+			other.Release()
+			agedAdmits := func() int64 {
+				for _, ts := range d.Snapshot().Targets {
+					if ts.Origin == canonicalOrigin(want) {
+						return ts.Preempt.AgedAdmitsTotal
+					}
+				}
+				return -1
+			}
+			if !coupled {
+				select {
+				case r := <-got:
+					if r.l != nil {
+						r.l.Release()
+					}
+					t.Fatalf("admitted on %s (err %v) through the aging escape on a target with an interactive role and no preemption", originOf(cands, r.idx), r.err)
+				case <-time.After(200 * time.Millisecond):
+				}
+				if n := agedAdmits(); n != 0 {
+					t.Fatalf("aged admissions on %s = %d, want 0", want, n)
+				}
+				cancel()
+				<-got
+				return
+			}
+			select {
+			case r := <-got:
+				if r.err != nil {
+					t.Fatal(r.err)
+				}
+				defer r.l.Release()
+				if originOf(cands, r.idx) != want {
+					t.Fatalf("admitted on %s, want %s (the one that freed)", originOf(cands, r.idx), want)
+				}
+				if !r.l.agedAdmit {
+					t.Fatal("the lease is not marked as an aged admission")
+				}
+				if n := agedAdmits(); n != 1 {
+					t.Fatalf("aged admissions on %s = %d, want 1", want, n)
+				}
+				if backgroundWaiting(d, testOrigin)+backgroundWaiting(d, anyOriginB) != 0 {
+					t.Fatal("the admitted waiter is still queued on its first target")
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatalf("the aged background waiter stayed queued while %s was free under interactive demand", want)
+			}
+		})
+	}
+}

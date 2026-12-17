@@ -28,8 +28,11 @@ import (
 //     the candidates that could admit it and whose queue has room for it
 //     (queueableLocked), of the lowest stage, the lowest (held + queued +
 //     weight) / slots, times the mean lease duration of the class there when
-//     every one of those candidates has one. An in-house waiter (interactive, background) is admitted by
-//     whichever of its targets frees a unit first (seatFreedLocked); an
+//     every one of those candidates has one. An in-house waiter
+//     (interactive, background) is admitted by whichever of its targets
+//     frees a unit first (seatFreedLocked, foreignPickLocked) — in its
+//     class's rank there, and a background waiter aged past
+//     background_aging_after through the aging escape there as well; an
 //     external waiter keeps the one target its wait budget was computed
 //     for.
 //
@@ -417,10 +420,52 @@ func (d *Dispatcher) leaveAltsLocked(w *waiter) {
 // for each in-house class right after st's own queue of that class, so a
 // foreign waiter keeps its class rank against st's own lower classes (an
 // aged background head of st never overtakes a foreign interactive waiter).
+//
+// Background also takes the aging escape (aging.go) here, as st's own head
+// would: when only the herald term refuses it, the oldest foreign
+// background waiter is admitted once it has aged past
+// background_aging_after (foreignEscapeOpenLocked, then agedOnLocked for
+// the waiter and st's coupling invariant), counted as an aged admission on
+// st (agedAdmitLocked). Without that a background waiter of several targets
+// could wait on its full home target while another of its targets idled
+// under sustained interactive demand.
 func (d *Dispatcher) foreignPickLocked(st *targetState, c Class, slots int) *waiter {
-	if len(st.foreign) == 0 || c.External() || (slots > 0 && !d.eligibleNowLocked(st, c, 1, slots)) {
+	if len(st.foreign) == 0 || c.External() {
 		return nil
 	}
+	eligible := slots <= 0 || d.eligibleNowLocked(st, c, 1, slots)
+	if !eligible && !d.foreignEscapeOpenLocked(st, c, slots) {
+		return nil
+	}
+	pick := st.oldestForeign(c)
+	if pick == nil || eligible {
+		return pick
+	}
+	// No own-queue term here: the wake asks st's own background queue
+	// first, and an own head older than pick has aged first and took the
+	// unit by its own escape under the same terms.
+	now := time.Now()
+	if !d.agedOnLocked(st, pick.enqueued, now) {
+		return nil
+	}
+	d.agedAdmitLocked(st, pick, now)
+	return pick
+}
+
+// foreignEscapeOpenLocked reports whether st could admit a foreign
+// background waiter through the aging escape if one has aged: the escape is
+// armed, the herald term is what refuses (demand > 0), and the terms st's
+// own head escapes under hold — a unit free and not reserved for a waiting
+// external head (backgroundEscapesLocked), no higher-ranked head waiting
+// (rankClearLocked). O(1) while the escape is off.
+func (d *Dispatcher) foreignEscapeOpenLocked(st *targetState, c Class, slots int) bool {
+	return c == ClassBackground && d.currentSettings().BackgroundAgingAfter > 0 && d.demand.Load() > 0 &&
+		st.held+1 <= slots && !d.externalReservedLocked(st, 1, slots) && d.rankClearLocked(st, c, slots)
+}
+
+// oldestForeign is the oldest waiter of class c in st's foreign set, nil
+// when there is none.
+func (st *targetState) oldestForeign(c Class) *waiter {
 	var pick *waiter
 	for w := range st.foreign {
 		if w.class == c && (pick == nil || w.enqueued.Before(pick.enqueued)) {
