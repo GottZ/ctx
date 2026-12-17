@@ -546,7 +546,14 @@ func (s *Scheduler) migrateRound(ctx context.Context, run *migrateRun) bool {
 			}
 		}
 	}
-	return s.settleRound(ctx, run, rows, err)
+	more := s.settleRound(ctx, run, rows, err)
+	if more && err == nil && used == 0 && guarded.Admitter == nil {
+		// Its blocks went back for want of units (migrateRows): the peeked
+		// block is still held elsewhere — a moment before the next peek,
+		// not a loop of peeks and picks for as long as the lock holds.
+		more = sleepUnlessDone(run.wire, migrateYieldPoll)
+	}
+	return more
 }
 
 // settleRound books a round's blocks after its transaction: fates into the
@@ -831,6 +838,18 @@ func (s *Scheduler) migrateRows(ctx context.Context, tx pgx.Tx, run *migrateRun,
 	}
 	if len(list) == 0 {
 		units.trim(0)
+		return nil
+	}
+	if guarded.Admitter == nil {
+		// The round took no units: the block it peeked has no chain, and its
+		// pick took others (another round or a foreign transaction holds the
+		// peeked block). Without an admitter the wire call fails (I-D1) and
+		// would memoize a healthy block (review of #657, round 2, finding
+		// 2): the blocks go back to the queue, and a later round serves them
+		// with units.
+		for _, i := range list {
+			rows[i].fate = fateReturned
+		}
 		return nil
 	}
 	member := unitsMember(listChain, embedmigration.ModelMapKeyEmbedNext, units)
