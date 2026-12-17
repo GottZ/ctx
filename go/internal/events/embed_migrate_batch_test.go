@@ -6,12 +6,15 @@ package events
 
 import (
 	"context"
+	"log/slog"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/GottZ/ctx/internal/backends"
+	"github.com/GottZ/ctx/internal/config"
 	"github.com/GottZ/ctx/internal/dispatch"
 	"github.com/GottZ/ctx/internal/dream"
 	"github.com/GottZ/ctx/internal/embedcache"
@@ -363,5 +366,30 @@ func TestExtraUnitsLeaveOneUnitFree(t *testing.T) {
 	defer release2()
 	if got := units2.count(); got != 3 {
 		t.Fatalf("the round holds %d unit(s) on a target nobody else holds, want its share of 3", got)
+	}
+}
+
+// TestBackfillArmWorkersWritesNoEmptyChainWarn (review of #657, round 2,
+// finding 7): the backfill arm's workers past the first read the arm's
+// parallelism every few seconds; with no embed backend that read went
+// through Pool.Chain, which writes a WARN for every empty chain — four lines
+// every five seconds on ctxd's pool, with nothing pending. The read asks the
+// trust ceilings first, which log nothing.
+func TestBackfillArmWorkersWritesNoEmptyChainWarn(t *testing.T) {
+	logs := &lockedBuf{}
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	defer slog.SetDefault(prev)
+
+	bp := backends.NewPool(nil, nil)
+	bp.SeedSnapshotForTest(nil) // no embed backend at all
+	s := NewScheduler(nil, config.NewStore(&config.Config{}), bp, StartupConfig{})
+	for range 5 {
+		if got := s.backfillArmWorkers(context.Background()); got != 1 {
+			t.Fatalf("workers %d without an embed backend, want 1", got)
+		}
+	}
+	if n := strings.Count(logs.String(), "backends: empty chain"); n != 0 {
+		t.Fatalf("%d empty-chain WARN line(s) from five reads of the arm's parallelism, want none", n)
 	}
 }

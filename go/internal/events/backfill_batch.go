@@ -404,7 +404,14 @@ func (s *Scheduler) backfillSingle(ctx context.Context, tx pgx.Tx, router *dream
 func (s *Scheduler) backfillArmWorkers(ctx context.Context) int {
 	cfg := s.cfg.SnapshotForTenant(ctx, store.GlobalScope)
 	router := s.newRouter(cfg, store.GlobalScope)
-	chain, role, err := router.EmbedChain(router.FloorSens(backends.SensPublic, store.GlobalScope))
+	required := router.FloorSens(backends.SensPublic, store.GlobalScope)
+	if router.EmbedCeiling() < required.Rank() {
+		// No embed chain resolves (the ceilings answer what Chain would,
+		// without its WARN per empty chain — the arm's workers read this
+		// every few seconds; review of #657, round 2, finding 7).
+		return 1
+	}
+	chain, role, err := router.EmbedChain(required)
 	if err != nil {
 		return 1
 	}
