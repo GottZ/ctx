@@ -17,7 +17,7 @@ import (
 	"github.com/GottZ/ctx/internal/testdb"
 )
 
-// The share a verdict pick holds for deferred blocks (guard.VerdictDeferredShare,
+// The share a verdict pick holds for deferred blocks (a quarter, verdict_db.go;
 // follow-up of #645): in one order, fewest tries first, every fresh block went
 // before every deferred one, and under a steady inflow of fresh blocks a
 // deferred block whose pause had ended was never picked again.
@@ -178,5 +178,39 @@ func TestGuardVerdictShare_ThePick(t *testing.T) {
 			fresh = nil
 			want(8, 0, 1)
 		})
+	}
+}
+
+// TestGuardVerdictShare_TiedBlocksArePickedInOneOrder: the flag time is cut to
+// the second and a batch store gives its blocks one created_at, so blocks tie
+// in both groups. Each order ends at the id: the pick of unchanged data is
+// the same on every call — it changed with the statement's plan, from the
+// sixth call on — and takes the tied blocks by id.
+func TestGuardVerdictShare_TiedBlocksArePickedInOneOrder(t *testing.T) {
+	pool := testdb.SetupTestDB(t)
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+	fresh := gvShareFlagged(t, pool, "a", 40, t0, 0, 0)
+	deferred := gvShareFlagged(t, pool, "d", 40, t0, 1, 0)
+	if _, err := pool.Exec(ctx, `UPDATE context_blocks SET created_at = $2, updated_at = $2,
+		metadata = metadata || jsonb_build_object('guard_checked_at', to_char($2::timestamptz AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"'),
+			'guard_verdict_retry_at', CASE WHEN metadata ? 'guard_verdict_retry_at' THEN to_jsonb('2026-12-01T00:00:00Z'::text) END)
+		WHERE id = ANY($1::uuid[])`, append(slices.Clone(fresh), deferred...), t0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE context_blocks SET metadata = metadata - 'guard_verdict_retry_at' WHERE metadata->'guard_verdict_retry_at' = 'null'::jsonb`); err != nil {
+		t.Fatal(err)
+	}
+	// gvShareFlagged writes its ids in ascending order.
+	want := append(slices.Clone(fresh[:6]), deferred[:2]...)
+	set := blocktype.NewRegistry().Snapshot()
+	for call := 1; call <= 20; call++ {
+		got, err := guard.PickVerdictPending(ctx, pool, []string{"private"}, set, 8)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(got, want) {
+			t.Fatalf("call %d: pick of 8 among tied blocks = %v\nwant the lowest ids of each group: %v", call, got, want)
+		}
 	}
 }

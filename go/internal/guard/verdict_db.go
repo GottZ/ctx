@@ -114,7 +114,7 @@ const verdictLinksShown = 8
 // They are two groups. The fresh ones no pass has tried yet, oldest flag
 // first; and the deferred ones, whose pause has ended, fewest tries first —
 // counted attempts and uncounted waits together (DeferVerdict) — then oldest
-// flag. A pick holds a share for each: VerdictDeferredShare of the limit for
+// flag. A pick holds a share for each: verdictDeferredShare of the limit for
 // the deferred, the rest for the fresh. A share binds only while both groups
 // compete for it: what one group leaves of its share goes to the other, so a
 // pick is full whenever enough blocks wait. In one order — fewest tries
@@ -127,7 +127,10 @@ const verdictLinksShown = 8
 // keeps being deferred never heads a pick, it stays bound to its pause and
 // inside its share (review F3 of the C1–C6 wave). The flag time is
 // guard_checked_at (FlaggedSQL's reading; a text that is no timestamp sorts
-// first). idx_guard_status (guard_status <> 'active') carries the status
+// first). Each order ends at the id: the flag time is cut to the second and a
+// batch store gives its blocks one created_at, so blocks tie, and without a
+// last key the pick of unchanged data differed between calls once the
+// statement's plan changed (review of #675). idx_guard_status (guard_status <> 'active') carries the status
 // test, once per group: each group is a top-$3 sort of its own, so the
 // statement reads the waiting blocks twice and holds no more than twice the
 // limit, whatever their number. Measured on 100 000 waiting blocks of one
@@ -142,11 +145,11 @@ var verdictPendingSQL = verdictPendingQuery("")
 // read in its space.
 var verdictPendingModelSQL = verdictPendingQuery(" AND embed_model = ANY($4::text[])")
 
-// VerdictDeferredShare is the part of a verdict pick held for the deferred
+// verdictDeferredShare is the part of a verdict pick held for the deferred
 // blocks whose pause has ended, while fresh blocks compete for the pick: one
-// in VerdictDeferredShare of the limit, at least one from a limit of two on.
+// in verdictDeferredShare of the limit, at least one from a limit of two on.
 // A pick of one has no share to hold and takes a fresh block first.
-const VerdictDeferredShare = 4
+const verdictDeferredShare = 4
 
 // verdictPendingQuery is verdictPendingSQL with cond (code-owned SQL) after
 // the vector conditions.
@@ -156,9 +159,9 @@ func verdictPendingQuery(cond string) string {
 	// sort, bounded by the limit whatever the number of waiting blocks),
 	// numbered in that order.
 	group := func(deferred bool) string {
-		op, order := `=`, `flagged NULLS FIRST, created_at`
+		op, order := `=`, `flagged NULLS FIRST, created_at, id`
 		if deferred {
-			op, order = `>`, `tries, flagged NULLS FIRST, created_at`
+			op, order = `>`, `tries, flagged NULLS FIRST, created_at, id`
 		}
 		return `(SELECT t.id, ` + strconv.FormatBool(deferred) + ` AS deferred, row_number() OVER (ORDER BY ` + order + `) AS rn
 		   FROM (SELECT id, created_at, ` + tries + ` AS tries,
@@ -178,7 +181,7 @@ func verdictPendingQuery(cond string) string {
 		          ORDER BY ` + order + `
 		          LIMIT $3::int) t)`
 	}
-	return `WITH share AS (SELECT CASE WHEN $3::int >= 2 THEN greatest($3::int / ` + strconv.Itoa(VerdictDeferredShare) + `, 1) ELSE 0 END AS deferred)
+	return `WITH share AS (SELECT CASE WHEN $3::int >= 2 THEN greatest($3::int / ` + strconv.Itoa(verdictDeferredShare) + `, 1) ELSE 0 END AS deferred)
 	SELECT p.id::text
 	  FROM (SELECT g.id, g.deferred, g.rn
 	          FROM (` + group(false) + ` UNION ALL ` + group(true) + `) g, share
