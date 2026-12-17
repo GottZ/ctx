@@ -688,6 +688,9 @@ func VisibleTo(bScope, tenant string) bool {
 // Chain returns the eligible backends for one operation, in attempt order:
 // filter (visibleTo(tenant) && enabled && role && !profile-disabled &&
 // trust.Allows(required)), sort (inCooldown ASC, priority DESC, name ASC).
+// Every row carries its RouteMark (pooled, cooled, sitting out): the walkers
+// let the rows of one priority, model and scope share the load through the
+// dispatcher (Balanced, balance.go) — the order is the fallback order.
 // Cooldown never REMOVES — it sorts to the end, so a single-backend role stays
 // reachable through its cooldown (order hint, not circuit breaker). tenant is
 // the caller's scope (ar.HomeScope / sess.Scope); a foreign tenant-private
@@ -747,7 +750,12 @@ func (p *Pool) chainWhere(role string, required Sensitivity, tenant string, memb
 		return nil, err
 	}
 
-	cooled := p.cooldownSet(eligible, now)
+	cooled, sitOut := p.routeMarks(eligible, now)
+	for i := range eligible {
+		// The copy in the chain carries what the walk's balance reads
+		// (Balanced): the cooldown that sorts it and the sit-out in its group.
+		eligible[i].Route = RouteMark{Pooled: true, Cooled: cooled[eligible[i].ID], SitsOut: sitOut[eligible[i].ID]}
+	}
 	sort.SliceStable(eligible, func(i, j int) bool {
 		ci, cj := cooled[eligible[i].ID], cooled[eligible[j].ID]
 		if ci != cj {
@@ -886,17 +894,30 @@ func (p *Pool) PrimaryModel(role string) string {
 	return model
 }
 
-// cooldownSet snapshots which of the given backends are in cooldown at now.
-func (p *Pool) cooldownSet(list []Backend, now time.Time) map[string]bool {
-	out := make(map[string]bool, len(list))
+// routeMarks snapshots, under one health lock, which of the given backends
+// are in cooldown at now and which sit out in their equal-priority group
+// (RouteMark): a last failure about the row's health, its window
+// (sitOutFor) not yet over, and no cooldown — a cooled row is sorted
+// behind the others anyway.
+func (p *Pool) routeMarks(list []Backend, now time.Time) (cooled, sitOut map[string]bool) {
+	cooled = make(map[string]bool, len(list))
+	sitOut = make(map[string]bool)
 	p.healthM.Lock()
 	defer p.healthM.Unlock()
 	for i := range list {
-		if h, ok := p.health[list[i].ID]; ok && h.cooldownUntil.After(now) {
-			out[list[i].ID] = true
+		h, ok := p.health[list[i].ID]
+		if !ok {
+			continue
+		}
+		switch {
+		case h.cooldownUntil.After(now):
+			cooled[list[i].ID] = true
+		case h.consecutiveFails > 0 && sitsOutAfter(h.lastErrClass) &&
+			now.Before(h.lastErrAt.Add(sitOutFor(h.consecutiveFails))):
+			sitOut[list[i].ID] = true
 		}
 	}
-	return out
+	return cooled, sitOut
 }
 
 // failBackoffCap bounds the doubling of ReportFailure — the back-off, never
@@ -970,6 +991,47 @@ type BackendStatus struct {
 	// admin should act on (F-W4: HintAnswersAsCtxInstance); omitted when none.
 	// Codes only — no instance id, no URL.
 	Hints []string `json:"hints,omitempty"`
+	// SharesLoad names per role of the row the other routable rows of its
+	// scope with the same priority and the same model for that role: they
+	// share the role's load with it (balance.md). FixedOrder names per role
+	// the routable rows of its scope with the same priority and ANOTHER model
+	// for the role: they are not interchangeable and keep the fixed order by
+	// name. Both omitted when empty; both stay inside the row's scope, so a
+	// tenant-admin who sees the row sees only rows it may see.
+	SharesLoad map[string][]string `json:"shares_load,omitempty"`
+	FixedOrder map[string][]string `json:"fixed_order,omitempty"`
+}
+
+// balanceNotes fills SharesLoad and FixedOrder of the rows of one snapshot:
+// routable rows (enabled, not profile-disabled) only.
+func balanceNotes(snap *snapshot, out []BackendStatus) {
+	routable := func(b *Backend) bool { return b.Enabled && snap.disabledBy[b.ID] == "" }
+	for i := range snap.backends {
+		b := &snap.backends[i]
+		if !routable(b) {
+			continue
+		}
+		for _, role := range b.Roles {
+			model := b.ModelFor(role).Model
+			for j := range snap.backends {
+				o := &snap.backends[j]
+				if j == i || !routable(o) || o.Scope != b.Scope || o.Priority != b.Priority || !o.HasRole(role) {
+					continue
+				}
+				if o.ModelFor(role).Model == model {
+					if out[i].SharesLoad == nil {
+						out[i].SharesLoad = map[string][]string{}
+					}
+					out[i].SharesLoad[role] = append(out[i].SharesLoad[role], o.Name)
+				} else {
+					if out[i].FixedOrder == nil {
+						out[i].FixedOrder = map[string][]string{}
+					}
+					out[i].FixedOrder[role] = append(out[i].FixedOrder[role], o.Name)
+				}
+			}
+		}
+	}
 }
 
 // AdvisorySubjectPool and AdvisoryStateEmpty name the empty-pool advisory
@@ -1037,6 +1099,7 @@ func (p *Pool) Status() []BackendStatus {
 		}
 		out = append(out, s)
 	}
+	balanceNotes(snap, out)
 	return out
 }
 

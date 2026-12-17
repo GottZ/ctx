@@ -14,6 +14,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/GottZ/ctx/internal/backends"
@@ -108,6 +109,44 @@ func (a Admission) acquire(ctx context.Context, b *backends.Backend, role string
 	if err != nil {
 		return nil, nil, &AdmissionError{Err: err, Backend: b.Name, Host: b.Host, WaitMs: time.Since(enqueued).Milliseconds()}
 	}
+	return lease, runCtx, nil
+}
+
+// hasModelFor is the usable rule of the embed walk: a row that resolves a
+// model for the key (a row without one is skipped as no_model).
+func hasModelFor(role string) func(*backends.Backend) bool {
+	return func(b *backends.Backend) bool { return b.ModelFor(role).Model != "" }
+}
+
+// acquireAt leases step i of an embed chain walk (balance.md): the members
+// of chain[i]'s group (backends.Balanced — same priority, model under role
+// and scope, the rows that sit out left aside) are the candidates of one
+// dispatch.AcquireAmong; the admitted member is moved to chain[i]
+// (backends.MoveTo), so the rest of the walk is the walk it always was. A
+// group of one is acquire itself. chain is the walk's own copy.
+func (a Admission) acquireAt(ctx context.Context, chain []backends.Backend, i int, role, affinity string) (*dispatch.Lease, context.Context, error) {
+	members, stages := backends.Balanced(chain, i, role, hasModelFor(role), affinity)
+	if len(members) == 1 && members[0] == i {
+		return a.acquire(ctx, &chain[i], role)
+	}
+	if a.Admitter == nil {
+		return nil, nil, &AdmissionError{Err: fmt.Errorf("embedcache: %s call site without dispatch admitter (I-D1)", role)}
+	}
+	cands := make([]dispatch.Candidate, len(members))
+	for k, j := range members {
+		cands[k] = dispatch.Candidate{Stage: stages[k], Request: dispatch.Request{
+			Target: dispatch.Target{Origin: chain[j].Host},
+			Class:  a.Class,
+			Role:   role,
+		}}
+	}
+	enqueued := time.Now()
+	k, lease, runCtx, err := dispatch.AcquireAmong(ctx, a.Admitter, cands)
+	if err != nil {
+		b := &chain[members[max(k, 0)]]
+		return nil, nil, &AdmissionError{Err: err, Backend: b.Name, Host: b.Host, WaitMs: time.Since(enqueued).Milliseconds()}
+	}
+	backends.MoveTo(chain, members[k], i)
 	return lease, runCtx, nil
 }
 
@@ -234,20 +273,26 @@ func EmbedChain(ctx context.Context, pool *pgxpool.Pool, chain []backends.Backen
 		}
 	}
 
+	// The walk may move a row forward (equal-priority balance, acquireAt):
+	// it walks its own copy, never the caller's slice.
+	chain = slices.Clone(chain)
+	affinity := backends.AffinityFrom(ctx)
 	var lastErr error
 	for i := range chain {
-		b := chain[i] // copy: the model resolves per role without mutating the snapshot
-		b.Model = b.ModelFor(role).Model
-		if b.Model == "" {
-			attempts = append(attempts, WireAttempt{Backend: b.Name, Class: "no_model"})
-			lastErr = fmt.Errorf("embedcache: backend %s has no model for role %s", b.Name, role)
+		if chain[i].ModelFor(role).Model == "" {
+			attempts = append(attempts, WireAttempt{Backend: chain[i].Name, Class: "no_model"})
+			lastErr = fmt.Errorf("embedcache: backend %s has no model for role %s", chain[i].Name, role)
 			continue
 		}
 
-		lease, runCtx, admErr := adm.acquire(ctx, &b, role)
+		// The lease of this step goes to the member of chain[i]'s group the
+		// dispatcher picks, which then stands at chain[i] (acquireAt).
+		lease, runCtx, admErr := adm.acquireAt(ctx, chain, i, role, affinity)
 		if admErr != nil {
 			return nil, nil, attempts, wired, fmt.Errorf("embedcache: admission: %w", admErr)
 		}
+		b := chain[i] // copy: the model resolves per role without mutating the snapshot
+		b.Model = b.ModelFor(role).Model
 		// Lease wait of THIS attempt, captured before the wire call; the
 		// pass-through state yields a real 0 (design/05 §3.2, B-R4).
 		waitMs := lease.WaitDur().Milliseconds()

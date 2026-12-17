@@ -51,11 +51,31 @@ func (a *txGuardAdmitter) Acquire(ctx context.Context, req dispatch.Request) (*d
 	return a.try.TryAcquire(ctx, req)
 }
 
+// AcquireAny is Acquire for a step among the members of an equal-priority
+// group (embedcache's acquireAt): the pre-acquired lease goes to the member
+// on its origin, exactly once; otherwise the dispatcher's non-blocking choice
+// among the members answers — never a wait under the held tx (Q-I3).
+func (a *txGuardAdmitter) AcquireAny(ctx context.Context, cands []dispatch.Candidate) (int, *dispatch.Lease, context.Context, error) {
+	if a.preLease != nil {
+		for k := range cands {
+			if origin, err := dispatch.NormalizeOrigin(cands[k].Request.Target.Origin); err == nil && origin == a.preOrigin {
+				l, rc := a.preLease, a.preCtx
+				a.preLease, a.preCtx = nil, nil
+				return k, l, rc, nil
+			}
+		}
+	}
+	return dispatch.TryAcquireAmong(ctx, a.try, cands)
+}
+
+var _ dispatch.AnyAdmitter = (*txGuardAdmitter)(nil)
+
 // acquireBackfillLease performs the Q-I3 pre-tx admission for one backfill
 // round: it resolves the FIRST wire target EmbedChain will attempt on the
 // given chain (the first link carrying a model for the role — model-less
-// links are skipped without an acquire, embedcache.go) and BLOCKS on its
-// background lease while NO transaction is open. Returned are the tx-guard
+// links are skipped without an acquire, embedcache.go; among the rows of that
+// link's equal-priority group the one the dispatcher picks, balance.md) and
+// BLOCKS on its background lease while NO transaction is open. Returned are the tx-guard
 // admission wrapping the held lease and its release func — release is
 // idempotent and must be deferred by the caller: it settles the lease on
 // every path where EmbedChain never claims it (empty pick, mismatched
@@ -77,20 +97,29 @@ func acquireBackfillLease(ctx context.Context, adm embedcache.Admission, chain [
 
 	guard := &txGuardAdmitter{try: try}
 	release := func() {}
+	usable := func(b *backends.Backend) bool { return b.ModelFor(role).Model != "" }
 	for i := range chain {
-		if chain[i].ModelFor(role).Model == "" {
+		if !usable(&chain[i]) {
 			continue
 		}
-		lease, runCtx, err := try.Acquire(ctx, dispatch.Request{
-			Target: dispatch.Target{Origin: chain[i].Host}, // Acquire normalizes defensively (design/01 §4.3)
-			Class:  adm.Class,
-			Role:   role,
-		})
+		// The first link's group shares the load (balance.md): the
+		// dispatcher picks the member, and the walk under the tx finds the
+		// lease on that member's origin (AcquireAny above).
+		members, stages := backends.Balanced(chain, i, role, usable, "")
+		cands := make([]dispatch.Candidate, len(members))
+		for k, j := range members {
+			cands[k] = dispatch.Candidate{Stage: stages[k], Request: dispatch.Request{
+				Target: dispatch.Target{Origin: chain[j].Host}, // Acquire normalizes defensively (design/01 §4.3)
+				Class:  adm.Class,
+				Role:   role,
+			}}
+		}
+		k, lease, runCtx, err := dispatch.AcquireAmong(ctx, try, cands)
 		if err != nil {
 			// Admission errors are terminal, not attempts (doctrine §4.3).
 			return embedcache.Admission{}, nil, err
 		}
-		if origin, nerr := dispatch.NormalizeOrigin(chain[i].Host); nerr == nil {
+		if origin, nerr := dispatch.NormalizeOrigin(chain[members[k]].Host); nerr == nil {
 			guard.preOrigin = origin
 			guard.preLease = lease
 			guard.preCtx = runCtx

@@ -43,15 +43,26 @@ var ErrWouldBlock = errors.New("dispatch: target busy, would block")
 // (ErrInvalidClass outside the class table, A03-W1), then the principal gate
 // (ErrPrincipalConflict, ErrClassUnauthorized — I-K10, W01-7), then B8.
 func (d *Dispatcher) TryAcquire(ctx context.Context, req Request) (*Lease, context.Context, error) {
+	_, l, runCtx, err := d.tryAcquire(ctx, []Candidate{{Request: req}})
+	return l, runCtx, err
+}
+
+// tryAcquire is TryAcquire over one or more candidates (TryAcquireAny,
+// any.go): the same choice as acquire (chooseLocked), the admission of the
+// chosen one, else the would-block answer of the target the waiter would
+// have waited on — for an external request with the Retry-After of its own
+// position there. idx names the candidate the answer is about.
+func (d *Dispatcher) tryAcquire(ctx context.Context, cands []Candidate) (int, *Lease, context.Context, error) {
+	req := cands[0].Request
 	if err := ctx.Err(); err != nil {
-		return nil, nil, err // canceled ctx never admits
+		return 0, nil, nil, err // canceled ctx never admits
 	}
 	if !req.Class.valid() {
-		return nil, nil, d.refuseInvalidClass("try-acquire", req.Class, req.Target.Origin, req.Role)
+		return 0, nil, nil, d.refuseInvalidClass("try-acquire", req.Class, req.Target.Origin, req.Role)
 	}
 	principal := principalFromContext(ctx)
 	if err := d.refusePrincipal("try-acquire", principal, req); err != nil {
-		return nil, nil, err
+		return 0, nil, nil, err
 	}
 	class := req.Class
 	if class == ClassInteractive && principal.ApiKeyID == "" {
@@ -65,23 +76,12 @@ func (d *Dispatcher) TryAcquire(ctx context.Context, req Request) (*Lease, conte
 	}
 	now := time.Now()
 	runCtx, cancel := context.WithCancelCause(ctx)
-	w := &waiter{
-		class:      class,
-		principal:  principal,
-		role:       req.Role,
-		enqueued:   now,
-		reapRef:    reapReference(req.Deadline, ctx),
-		deadlineIn: req.DeadlineIn,
-		weight:     requestWeight(class, req.Weight),
-		cont:       req.Continuation && class.External(),
-		stream:     req.Stream,
-		runCtx:     runCtx,
-		cancel:     cancel,
-	}
 
 	d.mu.Lock()
 	opStart := time.Now()
-	st := d.targetLocked(canonicalOrigin(req.Target.Origin))
+	ch := d.chooseLocked(ctx, cands, class, principal, now)
+	idx, st, w := ch.idx, ch.sts[ch.idx], ch.ws[ch.idx]
+	w.runCtx, w.cancel = runCtx, cancel
 	// Same immediate half as Acquire (admitNowLocked): pass-through for the
 	// in-house classes on a target without slots, ErrExternalNotOffered for
 	// an external request on a target that does not offer it.
@@ -102,11 +102,11 @@ func (d *Dispatcher) TryAcquire(ctx context.Context, req Request) (*Lease, conte
 	d.opDone(opStart)
 	d.mu.Unlock()
 	if l != nil {
-		return l, runCtx, nil
+		return idx, l, runCtx, nil
 	}
 	cancel(context.Canceled)
 	if err != nil {
-		return nil, nil, err
+		return idx, nil, nil, err
 	}
-	return nil, nil, ErrWouldBlock
+	return idx, nil, nil, ErrWouldBlock
 }
