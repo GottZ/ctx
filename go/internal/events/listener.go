@@ -167,6 +167,10 @@ type SettingsWriteHandler struct {
 	// blocktypesRetry a failed block-type registry reload
 	// (retryBlocktypesReload).
 	settingsRetry, blocktypesRetry settingsRetry
+	// dispatchMu holds refreshDispatchSettings from its read of the snapshot
+	// to its store into the dispatcher: the NOTIFY handler and the retry loop
+	// both call it, and the store is unconditional (issue #660, point 1).
+	dispatchMu sync.Mutex
 }
 
 // NewSettingsWriteHandler creates the hot-reload notification handler.
@@ -564,7 +568,12 @@ func (h *SettingsWriteHandler) retryBlocktypesReload(ctx context.Context) {
 // retryReload runs reload in the background until it succeeds or ctx (the
 // listener's) ends, with a pause that doubles from settingsRetryBase to
 // settingsRetryCap, one loop per r; a failure reported while a try runs
-// makes the loop try once more after it. after runs on the successful try.
+// makes the loop try once more after it. after runs on every successful try,
+// also on one a failure reported meanwhile sends into another round: the
+// snapshot it published is live, and what depends on it (the dispatch
+// settings, the alias ceilings) would otherwise keep the one before until a
+// later try succeeds with nothing pending — a pause of up to a minute, or
+// never while the tries fail (issue #660, point 2).
 func (h *SettingsWriteHandler) retryReload(ctx context.Context, r *settingsRetry, what string, reload func(context.Context) error, after func()) {
 	r.mu.Lock()
 	r.pending = true
@@ -589,14 +598,16 @@ func (h *SettingsWriteHandler) retryReload(ctx context.Context, r *settingsRetry
 			r.pending = false
 			r.mu.Unlock()
 			err := reload(ctx)
-			r.mu.Lock()
-			if err == nil && !r.pending {
-				r.running = false
-				r.mu.Unlock()
+			if err == nil {
 				slog.Info("listener: reload succeeded on a retry", "what", what)
 				if after != nil {
 					after()
 				}
+			}
+			r.mu.Lock()
+			if err == nil && !r.pending {
+				r.running = false
+				r.mu.Unlock()
 				return
 			}
 			r.mu.Unlock()
@@ -612,12 +623,32 @@ func (h *SettingsWriteHandler) retryReload(ctx context.Context, r *settingsRetry
 // the dispatcher (design/01 §3.1: the reload owner maps config.DispatchConfig
 // → dispatch.Settings; dispatch never imports config). Idempotent — callers
 // invoke it after every reload attempt, successful or kept-previous.
+//
+// The NOTIFY handler and the retry loop of a failed reload call it from two
+// goroutines (issue #660, point 1). One refresh runs at a time, from its read
+// of the snapshot to the store: a refresh that read the snapshot before the
+// other goroutine published a newer one and pushed it would otherwise store
+// the older values last, and they would stay until the next settings write.
+// Each publish is followed by a refresh of its own, so the refresh that
+// stores last read the newest snapshot.
 func (h *SettingsWriteHandler) refreshDispatchSettings() {
 	if h.dispatcher == nil {
 		return
 	}
-	h.dispatcher.UpdateSettings(DispatchSettings(h.cfg.Snapshot().Dispatch)) //nolint:forbidigo // MT 06 OWNER: dispatch.* keys are global-only (design/01 §3.1) — the reload owner reads the base generation, no tenant dimension exists for them.
+	h.dispatchMu.Lock()
+	defer h.dispatchMu.Unlock()
+	s := DispatchSettings(h.cfg.Snapshot().Dispatch) //nolint:forbidigo // MT 06 OWNER: dispatch.* keys are global-only (design/01 §3.1) — the reload owner reads the base generation, no tenant dimension exists for them.
+	if dispatchRefreshReadHook != nil {
+		dispatchRefreshReadHook(h)
+	}
+	h.dispatcher.UpdateSettings(s)
 }
+
+// dispatchRefreshReadHook runs in refreshDispatchSettings between the read of
+// the snapshot and the store into the dispatcher — a test seam for a refresh
+// the other goroutine overtakes there (issue #660, point 1); nil in
+// production.
+var dispatchRefreshReadHook func(*SettingsWriteHandler)
 
 // refreshDispatchPolicy re-derives the per-origin admission policy from the
 // current backend-pool snapshot and hot-swaps it (design/01 N9: NOTIFY →

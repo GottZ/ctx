@@ -476,9 +476,13 @@ func (h *SettingsHandler) HandlePut(w http.ResponseWriter, r *http.Request) {
 	}
 	if displaced != nil {
 		// A cosine of another model's space left the row (issue #651,
-		// point 2): named, since the row holds one value per scope.
+		// point 2): named, since the row holds one value per scope. After a
+		// rollback the key falls back as for any row of another model — to
+		// the next scope's row written under that model, else to the
+		// environment value or the default — not to the default alone
+		// (issue #660, point 7).
 		warnings = append(warnings, fmt.Sprintf(
-			"replaced %s = %s, written under the embedding model %s: it counted only while that model serves, and after a rollback to it the key's default applies — write it again then",
+			"replaced %s = %s, written under the embedding model %s: it counted only while that model serves; after a rollback to it this scope has no value for it, and the key falls back to the next scope's value written under that model, else to the environment value or the default — write it again then",
 			key, string(displaced.Value), displaced.Model))
 	}
 	if err := h.reload(r); err != nil {
