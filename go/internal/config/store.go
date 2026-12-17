@@ -51,6 +51,22 @@ type Store struct {
 	// Implemented in a higher layer (DB + resolver) and injected post-boot by a
 	// later wave; nil means single-tenant operation (SnapshotFor* == Snapshot()).
 	overlay TenantOverlay
+
+	// reloadMu serializes the rebuilds of the base generation from the
+	// database (LockReload, settings.Reload).
+	reloadMu sync.Mutex
+}
+
+// LockReload takes the store's reload lock and returns its release. A reload
+// reads the override rows, builds the config and publishes it (Replace); two
+// that interleave could publish the older read last — a reload that read the
+// cosine-scale rows bound to the model a swap left, overtaken by the reload
+// the swap's NOTIFY started, brought that model's value back until the next
+// reload (issue #651, point 13). Held across the read, the build and the
+// publish, it makes the reload that publishes last the one that read last.
+func (s *Store) LockReload() (unlock func()) {
+	s.reloadMu.Lock()
+	return s.reloadMu.Unlock
 }
 
 // TenantOverlay builds the effective per-tenant Config for tenantScope from the
