@@ -16,8 +16,13 @@ func TestMigratePeekSQL_CursorVariants(t *testing.T) {
 	if !strings.Contains(with, "created_at > $2") {
 		t.Errorf("with-cursor peek lacks the range condition:\n%s", with)
 	}
-	if strings.Contains(without, "$2") {
-		t.Errorf("cursor-less peek must not reference $2:\n%s", without)
+	if strings.Contains(without, "created_at >") {
+		t.Errorf("cursor-less peek must not carry a range condition:\n%s", without)
+	}
+	// The blocks other rounds hold and the limit follow the cursor (part B).
+	if !strings.Contains(with, "id <> ALL($3::uuid[])") || !strings.Contains(with, "LIMIT $4") ||
+		!strings.Contains(without, "id <> ALL($2::uuid[])") || !strings.Contains(without, "LIMIT $3") {
+		t.Errorf("peek lacks the held-block exclusion and the limit after the cursor:\n%s\n%s", with, without)
 	}
 	for name, sql := range map[string]string{"with": with, "without": without} {
 		if !strings.Contains(sql, "f.migration_id = $1::uuid") {
@@ -44,8 +49,9 @@ func TestMigratePickSQL_LocksAndMatchesPeek(t *testing.T) {
 		!strings.Contains(pick, "f.migration_id = $1::uuid") {
 		t.Errorf("pick predicate diverges from the peek contract:\n%s", pick)
 	}
-	if strings.Contains(migratePickSQL(false), "$2") {
-		t.Errorf("cursor-less pick must not reference $2")
+	if strings.Contains(migratePickSQL(false), "created_at >") || !strings.Contains(migratePickSQL(false), "LIMIT $2") ||
+		!strings.Contains(pick, "LIMIT $3") {
+		t.Errorf("pick: cursor-less without a range condition, the limit after the cursor:\n%s\n%s", pick, migratePickSQL(false))
 	}
 }
 

@@ -2002,15 +2002,18 @@ type EmbedBackfillConfig struct {
 // versa). global-only for the same reason: one shared embed pool, one
 // system-wide migration (idx_embed_migration_single_active).
 type EmbedMigrationConfig struct {
-	// BatchPerCycle bounds how many blocks one scheduler tick migrates
-	// (design §4.3 Takt: BACKGROUND class + per-attempt admission make the
-	// DURATION harmless — this cap bounds how long a single tick can hold
-	// the scheduler loop and how much counter delta a crash can lose).
-	// <=0 disables the arm's per-cycle work entirely (explicit opt-out,
-	// SyncCap convention — a raw &Config{} in a unit test does nothing
-	// rather than silently running an 8er batch against a half-built
-	// fixture).
-	BatchPerCycle int `key:"embed_migration.batch_per_cycle" env:"CTX_EMBED_MIGRATION_BATCH_PER_CYCLE" default:"8" mut:"hot" tenancy:"global-only"`
+	// BatchPerCycle bounds how many blocks one cycle of the migration arm
+	// does (design §4.3 Takt; embed-parallel part B): the cycle's workers
+	// stop taking rounds at it, or 15 s after the cycle began, whichever
+	// comes first, and a cycle that ended so is followed by the next one at
+	// once — the cap bounds how much counter delta a crash can lose and how
+	// many blocks pass between two model guards, no longer how long a tick
+	// holds the scheduler (the arm has its own goroutine). Until part B the
+	// default was 8 per 15-s tick, at most 32 blocks a minute. <=0 disables
+	// the arm's per-cycle work entirely (explicit opt-out, SyncCap
+	// convention — a raw &Config{} in a unit test does nothing rather than
+	// silently running a batch against a half-built fixture).
+	BatchPerCycle int `key:"embed_migration.batch_per_cycle" env:"CTX_EMBED_MIGRATION_BATCH_PER_CYCLE" default:"256" mut:"hot" tenancy:"global-only"`
 	// MaxTokens is the migration worker's pre-wire Oversize-Gate threshold
 	// (design §4.4) — same len/4 estimate, same infinity-park semantics as
 	// embed_backfill.max_tokens, same 24000 default (32k kv-unified pool

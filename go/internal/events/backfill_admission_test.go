@@ -206,3 +206,10 @@ func TestAcquireBackfillLeaseNoAttemptableLink(t *testing.T) {
 		t.Fatal("guard admission missing")
 	}
 }
+
+// acquireBackfillLease is acquireBackfillUnits for one unit — the round of
+// one block, outside any process share (the door of the tests above).
+func acquireBackfillLease(ctx context.Context, adm embedcache.Admission, chain []backends.Backend, role string) (embedcache.Admission, func(), error) {
+	guarded, _, release, err := acquireBackfillUnits(ctx, adm, chain, role, 1, nil)
+	return guarded, release, err
+}

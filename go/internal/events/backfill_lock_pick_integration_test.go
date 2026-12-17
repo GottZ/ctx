@@ -49,11 +49,11 @@ func TestLockBackfillPick(t *testing.T) {
 		t.Fatalf("lock_timeout: %v", err)
 	}
 
-	first, _, _, _, _, err := lockBackfillPick(ctx, tx1, cl)
+	first, _, _, _, _, err := lockBackfillPick(ctx, tx1, cl, nil)
 	if err != nil || first != ids[0] {
 		t.Fatalf("first worker: %q, %v; want the oldest %q", first, err, ids[0])
 	}
-	second, _, _, _, _, err := lockBackfillPick(ctx, tx2, cl)
+	second, _, _, _, _, err := lockBackfillPick(ctx, tx2, cl, nil)
 	if err != nil || second != ids[1] {
 		t.Fatalf("second worker: %q, %v; want the second oldest %q (the oldest is held)", second, err, ids[1])
 	}
