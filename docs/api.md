@@ -564,7 +564,7 @@ curl -s -X PUT "$CTX/api/settings/rerank.blend_weight" \
 Manage actions (all **admin-gated, reads included** — the list discloses egress topology; tenant-admin scoping in [multi-tenancy](multi-tenancy.md#backend-pool-isolation-egress)):
 
 ```
-POST /api/manage {"action":"backend-list"}                 # rows + live status (effective_state, cooldown, sanitized last_error)
+POST /api/manage {"action":"backend-list"}                 # rows + live status (effective_state, cooldown, sanitized last_error, shares_load/fixed_order per role)
 POST /api/manage {"action":"backend-create","data":{…}}    # full validation, see below
 POST /api/manage {"action":"backend-update","id":…,"data":{…}}   # single-field patch
 POST /api/manage {"action":"backend-delete","id":…}        # hard delete (llmlog history stays readable)

@@ -48,7 +48,7 @@ func TestRerankCrossEncoderTimeoutFollowsSetting(t *testing.T) {
 	results := []SearchResult{rc("A", 0.008, "a"), rc("B", 0.006, "b"), rc("C", 0.004, "c")}
 
 	start := time.Now()
-	out, tel, err := RerankCrossEncoder(context.Background(), backends.Backend{Host: url}, "m", 50, 1.0,
+	out, tel, err := rerankCE(context.Background(), backends.Backend{Host: url}, 50, 1.0,
 		1*time.Second, "q", results, ceAdmission(t, rec))
 	elapsed := time.Since(start)
 
@@ -93,7 +93,7 @@ func TestCrossEncoderTimeoutDefaultsAndCap(t *testing.T) {
 		}
 		rec := newCERecAdmitter(t)
 		results := []SearchResult{rc("A", 0.008, "a"), rc("B", 0.006, "b"), rc("C", 0.004, "c")}
-		if _, _, err := RerankCrossEncoder(context.Background(), backends.Backend{Host: url}, "m", 50, 1.0,
+		if _, _, err := rerankCE(context.Background(), backends.Backend{Host: url}, 50, 1.0,
 			tc.configured, "q", results, ceAdmission(t, rec)); err != nil {
 			t.Fatalf("configured %v: %v", tc.configured, err)
 		}
@@ -125,7 +125,7 @@ func TestRerankCrossEncoderTimeoutStartsAtAdmission(t *testing.T) {
 	url, _, _ := usageCrossEncoderServer(t, 0, false)
 	adm := &slowAdmitter{ceRecAdmitter: newCERecAdmitter(t), wait: 1500 * time.Millisecond}
 	results := []SearchResult{rc("A", 0.008, "a"), rc("B", 0.006, "b"), rc("C", 0.004, "c")}
-	out, _, err := RerankCrossEncoder(context.Background(), backends.Backend{Host: url}, "m", 50, 1.0,
+	out, _, err := rerankCE(context.Background(), backends.Backend{Host: url}, 50, 1.0,
 		1*time.Second, "q", results, ceAdmission(t, adm))
 	if err != nil {
 		t.Fatalf("RerankCrossEncoder after a 1.5 s lease wait with a 1 s deadline: %v — the deadline must start at admission", err)

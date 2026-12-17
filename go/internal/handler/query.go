@@ -1397,10 +1397,15 @@ func (h *QueryHandler) HandleQuery(w http.ResponseWriter, r *http.Request) {
 				slog.Warn("rerank chain empty, using original order",
 					"error", cerr, "request_id", requestID)
 			} else {
-				b := chain[0]
-				model := b.ModelFor(backends.RoleRerank).Model
 				rrStart := time.Now()
-				reranked, rerankTel, rerr := rrf.RerankCrossEncoder(ctx, b, model, maxDocs, rerankCfg.BlendWeight, rerankCfg.Timeout, originalQuery, results, h.admission())
+				// The head's equal-priority group shares the calls
+				// (balance.md): served is the row the dispatcher picked.
+				reranked, rerankTel, served, rerr := rrf.RerankCrossEncoderChain(ctx, chain, maxDocs, rerankCfg.BlendWeight, rerankCfg.Timeout, originalQuery, results, h.admission())
+				b := chain[0]
+				if served != nil {
+					b = *served
+				}
+				model := b.ModelFor(backends.RoleRerank).Model
 				if llm.IsAdmissionError(rerr) {
 					// Acquire-error doctrine (MW5, design/01 §4.3): a rejected
 					// admission is NOT an attempt — no Classify, no health

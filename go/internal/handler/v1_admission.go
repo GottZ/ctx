@@ -368,6 +368,62 @@ func (q *v1Acquirer) Next(ctx context.Context, b *backends.Backend, role string,
 	return lease, runCtx, err
 }
 
+// FirstAt is First for step i over the members of chain[i]'s group
+// (llm.StepAcquirer, balance.md): the one blocking acquire of the request,
+// each member with its own weight plan (its target's capacity) and the
+// request's wait budget; the attempt's row is the member admitted.
+func (q *v1Acquirer) FirstAt(ctx context.Context, chain []backends.Backend, i int, role string,
+	usable func(*backends.Backend) bool, timeoutOf func(*backends.Backend) time.Duration,
+) (*dispatch.Lease, context.Context, error) {
+	q.mu.Lock()
+	again := q.started
+	q.started = true
+	q.mu.Unlock()
+	if again {
+		return nil, nil, orderError(&chain[i], "a second first acquire (a second wait point)")
+	}
+	wait := waitOptions(ctx)
+	plans := map[string][]int{}
+	terms := func(b *backends.Backend) (time.Duration, llm.AdmitOptions) {
+		blocks := ExternalWeightPlan(q.units, q.subBatch, q.capOf(b.Host))
+		plans[b.Host] = blocks
+		o := wait
+		o.Weight, o.Stream = blocks[0], q.stream
+		return timeoutOf(b), o
+	}
+	lease, runCtx, err := q.adm.AcquireWithAt(ctx, chain, i, role, usable, terms)
+	if err == nil {
+		q.attempt(chain[i].Host, plans[chain[i].Host])
+	}
+	return lease, runCtx, err
+}
+
+// NextAt is Next for step i over the members of chain[i]'s group: never
+// blocking, only after a lease of the request.
+func (q *v1Acquirer) NextAt(ctx context.Context, chain []backends.Backend, i int, role string,
+	usable func(*backends.Backend) bool, timeoutOf func(*backends.Backend) time.Duration,
+) (*dispatch.Lease, context.Context, error) {
+	q.mu.Lock()
+	leased := q.leased
+	q.mu.Unlock()
+	if !leased {
+		return nil, nil, orderError(&chain[i], "a failover acquire before the first lease")
+	}
+	plans := map[string][]int{}
+	terms := func(b *backends.Backend) (time.Duration, llm.AdmitOptions) {
+		blocks := ExternalWeightPlan(q.units, q.subBatch, q.capOf(b.Host))
+		plans[b.Host] = blocks
+		return timeoutOf(b), llm.AdmitOptions{Weight: blocks[0], Stream: q.stream}
+	}
+	lease, runCtx, err := q.adm.TryAcquireAt(ctx, chain, i, role, usable, terms)
+	if err == nil {
+		q.attempt(chain[i].Host, plans[chain[i].Host])
+	}
+	return lease, runCtx, err
+}
+
+var _ llm.StepAcquirer = (*v1Acquirer)(nil)
+
 // Continue is the next sub-block of the current attempt (masterplan K21):
 // only after a lease of the request, on the attempt's row, within its block
 // plan — with that block's weight.
