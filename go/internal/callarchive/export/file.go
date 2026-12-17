@@ -62,10 +62,14 @@ func CheckTarget(path string, intoGitTree bool) error {
 // GitTreeRoot is the nearest directory at or above dir (an absolute path)
 // that holds a .git entry: a directory, or the file a worktree or a
 // submodule carries. "" when there is none up to the root.
-func GitTreeRoot(dir string) (string, error) {
+func GitTreeRoot(dir string) (string, error) { return gitTreeRoot(dir, os.Lstat) }
+
+// gitTreeRoot is GitTreeRoot over lstat: os.Lstat, or a test's view of the
+// filesystem.
+func gitTreeRoot(dir string, lstat func(string) (fs.FileInfo, error)) (string, error) {
 	d := filepath.Clean(dir)
 	for {
-		_, err := os.Lstat(filepath.Join(d, ".git"))
+		_, err := lstat(filepath.Join(d, ".git"))
 		if err == nil {
 			return d, nil
 		}
