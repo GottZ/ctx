@@ -52,7 +52,17 @@ func (f *sp201Fixture) in(scope string, fn func()) {
 // still at a statement of its own (stopTracer) until released.
 type sp201Standing struct {
 	tr   *stopTracer
-	done chan runResult
+	done chan sp201RunResult
+}
+
+// sp201RunResult is what RunGuardBatchDeferring answered: the blocks the run
+// processed and the verdicts it deferred — a claim that refuses leaves its
+// block deferred, one that fails leaves it neither, and only the count tells
+// the scheduler to keep the guard pending for its next tick (issue #555).
+type sp201RunResult struct {
+	n        int
+	deferred int64
+	err      error
 }
 
 func (f *sp201Fixture) standAt(sqlPart, id string, atStart bool, search guard.Search) *sp201Standing {
@@ -68,26 +78,36 @@ func (f *sp201Fixture) standAt(sqlPart, id string, atStart bool, search guard.Se
 			close(tr.release)
 		}
 	})
-	done := make(chan runResult, 1)
+	done := make(chan sp201RunResult, 1)
 	go func() {
-		n, err := guard.RunGuardBatch(context.Background(), pool, f.set, 50, search)
-		done <- runResult{n, err}
+		n, deferred, err := guard.RunGuardBatchDeferring(context.Background(), pool, f.set, 50, search)
+		done <- sp201RunResult{n, deferred, err}
 	}()
 	tr.waitReached(f.t)
 	return &sp201Standing{tr: tr, done: done}
 }
 
+// release lets the standing run go on; a second call does nothing. Called
+// from the test's goroutine and its cleanups only.
+func (s *sp201Standing) release() {
+	select {
+	case <-s.tr.release:
+	default:
+		close(s.tr.release)
+	}
+}
+
 // finish releases the run and returns its result; it fails the test when the
 // run does not finish within 10 s (it waits for another transaction).
-func (s *sp201Standing) finish(t *testing.T) runResult {
+func (s *sp201Standing) finish(t *testing.T) sp201RunResult {
 	t.Helper()
-	close(s.tr.release)
+	s.release()
 	select {
 	case r := <-s.done:
 		return r
 	case <-time.After(10 * time.Second):
 		t.Fatal("the guard run did not finish within 10 s after its release: it waits for another transaction")
-		return runResult{}
+		return sp201RunResult{}
 	}
 }
 
@@ -213,6 +233,13 @@ func TestGuardSupersededBetweenCheckAndClaim(t *testing.T) {
 						}
 					})
 				}
+				// Cleanups run last-registered first: registered after the
+				// writer's pool and hold, this one lets the standing run go on
+				// before they release the writer and close its pool — which
+				// waits for the writer's connection. A test that fails while
+				// the run stands (a writer that waits for it, a hold.Wait that
+				// times out) thus ends with both let go instead of hanging.
+				t.Cleanup(run.release)
 				go func() { actDone <- c.act(f, pool, cid, did) }()
 				switch {
 				case hold != nil:
@@ -248,6 +275,12 @@ func TestGuardSupersededBetweenCheckAndClaim(t *testing.T) {
 			}
 			if r.err != nil {
 				t.Fatalf("guard run: %v", r.err)
+			}
+			// A refusing claim defers N; a claim that fails (an error) would
+			// leave N untouched too, but count no deferral, and the scheduler
+			// would not keep the guard pending for its next tick.
+			if r.n != 0 || r.deferred != 1 {
+				t.Errorf("the run that met the supersede of C processed %d and deferred %d, want 0 and 1", r.n, r.deferred)
 			}
 			if !f.untouched(n) {
 				t.Errorf("N after the run that met the supersede of C: %+v (processed %d), want pending without a verdict", f.verdict(n), r.n)
@@ -336,8 +369,10 @@ func TestGuardSupersedeAfterTheClaimWaitsForTheRun(t *testing.T) {
 // the text of ctx_guard_check since migration 201) excludes a target for a
 // checked block exactly when the target's pointer names another block, or
 // dream.SupersedesMap — the query side's link set — lists a live superseder
-// of its scope other than the checked block; and the archive claim refuses
-// exactly those.
+// of its scope other than the checked block, and the checked block does not
+// supersede it through a pinned link (the pair rule's link, issue #197); the
+// archive claim refuses exactly the targets superseded by another block,
+// with or without that link — no archive verdict names such a pair.
 func TestGuardSupersededDefinitionMatchesTheQuery(t *testing.T) {
 	f := newSP201Fixture(t, "sp201-def", 2050)
 	ctx := context.Background()
@@ -417,6 +452,42 @@ func TestGuardSupersededDefinitionMatchesTheQuery(t *testing.T) {
 		}
 		return d2
 	})
+	// Superseded twice: by its own block (checked as well) and by another.
+	// The declaration moves the pointer to its writer; a guess confirmed
+	// later leaves it on the first superseder; an unpinned guess at weighted
+	// 0.9 takes it where the other guess stays below the snapshot gate.
+	add("declared, guessed raw 0.9 weighted 0.675 by another", true, func(c string) string {
+		d := f.write("D other link only", "knowledge", epVec(f.rng))
+		f.mustGuess(d, c, 0.9, 0.75)
+		n := f.mustDeclare("N declared too", "knowledge", c, epVec(f.rng))
+		if p, _ := f.pointer(c); p != n {
+			t.Fatalf("fixture: pointer %q, want the declaring block %s", p, n)
+		}
+		return n
+	})
+	add("own guess confirmed, pointer on another", true, func(c string) string {
+		d := f.write("D other pointer", "knowledge", epVec(f.rng))
+		f.mustGuess(d, c, 0.9, 1)
+		n := f.write("N confirmed too", "knowledge", epVec(f.rng))
+		f.mustGuess(n, c, 0.9, 1)
+		if err := f.confirm(f.pool, n, c); err != nil {
+			t.Fatal(err)
+		}
+		if p, _ := f.pointer(c); p != d {
+			t.Fatalf("fixture: pointer %q, want the first superseder %s", p, d)
+		}
+		return n
+	})
+	add("own unpinned guess on the pointer, guessed by another", true, func(c string) string {
+		d := f.write("D other link only 2", "knowledge", epVec(f.rng))
+		f.mustGuess(d, c, 0.9, 0.75)
+		n := f.write("N guessed too", "knowledge", epVec(f.rng))
+		f.mustGuess(n, c, 0.9, 1)
+		if p, _ := f.pointer(c); p != n {
+			t.Fatalf("fixture: pointer %q, want the guessing block %s", p, n)
+		}
+		return n
+	})
 	checked := f.write("X unrelated", "knowledge", epVec(f.rng))
 
 	ids := make([]string, len(targets))
@@ -449,6 +520,31 @@ func TestGuardSupersededDefinitionMatchesTheQuery(t *testing.T) {
 		}
 		return false
 	}
+	// The pair rule's link (issue #197): x supersedes the target through a
+	// pinned link. The check keeps such a target x's candidate even where
+	// another block supersedes it as well, and records the pair clean; the
+	// claim, which only an archive verdict reaches, refuses it like every
+	// target another block supersedes.
+	pinnedFrom := func(tg target, x string) bool {
+		var out bool
+		if err := f.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM context_dream_links
+			WHERE source_block_id = $1::uuid AND target_block_id = $2::uuid AND relationship = 'supersedes' AND pinned)`,
+			x, tg.id).Scan(&out); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	// The one definition of "counts as replaced" (store.SupersededSQL, which
+	// the LLM verdict reads since #645): for a checked block that supersedes
+	// nothing, the check excludes exactly what it counts as replaced.
+	replaced := func(tg target) bool {
+		var out bool
+		if err := f.pool.QueryRow(ctx, `SELECT `+store.SupersededSQL("cb")+` FROM context_blocks cb WHERE cb.id = $1::uuid`,
+			tg.id).Scan(&out); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
 	excluded := func(tg target, x string) bool {
 		var out bool
 		if err := f.pool.QueryRow(ctx, `SELECT NOT (`+guard.GuardNotSupersededSQLForTest+`)
@@ -476,12 +572,19 @@ func TestGuardSupersededDefinitionMatchesTheQuery(t *testing.T) {
 				continue
 			}
 			want := querySide(tg, x)
-			t.Logf("%s, checked by %s: superseded=%v", name, f.roles[x], want)
+			pair := pinnedFrom(tg, x)
+			t.Logf("%s, checked by %s: superseded=%v, pinned pair=%v", name, f.roles[x], want, pair)
 			if x == checked && want != tg.want {
 				t.Errorf("%s: the query side reads it superseded=%v, the fixture means %v", name, want, tg.want)
 			}
-			if got := excluded(tg, x); got != want {
-				t.Errorf("%s, checked by %s: the check excludes it=%v, the query side reads it superseded=%v", name, f.roles[x], got, want)
+			if x == checked {
+				if got, shared := excluded(tg, x), replaced(tg); got != shared {
+					t.Errorf("%s, checked by %s: the check excludes it=%v, store.SupersededSQL counts it replaced=%v", name, f.roles[x], got, shared)
+				}
+			}
+			if got := excluded(tg, x); got != (want && !pair) {
+				t.Errorf("%s, checked by %s: the check excludes it=%v, the query side reads it superseded=%v, pinned pair=%v",
+					name, f.roles[x], got, want, pair)
 			}
 			if got := claimed(tg, x); got == want {
 				t.Errorf("%s, checked by %s: the claim takes it=%v, superseded=%v", name, f.roles[x], got, want)

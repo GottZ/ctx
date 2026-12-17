@@ -222,10 +222,13 @@ export interface BlockDetail {
  * for retrieval-excluded types like system-meta, checkpoint); absent on servers
  * older than the flag, so callers must default it to true.
  */
-export function getBlock(id: string): Promise<{ success: true; block: BlockDetail; graph_visible?: boolean }> {
+export function getBlock(
+  id: string,
+  includeArchived?: boolean,
+): Promise<{ success: true; block: BlockDetail; graph_visible?: boolean }> {
   return apiFetch<{ success: true; block: BlockDetail; graph_visible?: boolean }>('/api/manage', {
     method: 'POST',
-    body: JSON.stringify({ action: 'get', id }),
+    body: JSON.stringify({ action: 'get', id, include_archived: includeArchived }),
   })
 }
 

@@ -259,10 +259,11 @@ func TestConcurrentGuardRuns_MutualPairAuditInsertsDoNotWait(t *testing.T) {
 		name       string
 		noise      float32 // around a shared base: 0.05 near duplicate, 0.23 review distance
 		wantY      int     // blocks run Y decides while X stands
+		wantYOnB   string  // B's guard_status after Y, "" for no verdict yet
 		wantArchiv int
 	}{
-		{"review distance", 0.23, 1, 0},
-		{"near duplicates", 0.05, 0, 1},
+		{"review distance", 0.23, 1, "needs_review", 0},
+		{"near duplicates", 0.05, 0, "", 1},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			f := newConcurrentFixture(t)
@@ -290,6 +291,25 @@ func TestConcurrentGuardRuns_MutualPairAuditInsertsDoNotWait(t *testing.T) {
 			case ry = <-dy:
 				yThrough = true
 			case <-time.After(3 * time.Second):
+			}
+			if yThrough {
+				// What Y left on B while X still holds A: at review distance its
+				// verdict names A, the row X's pick holds (the audit insert's
+				// key-share lock passed that lock); as near duplicates nothing,
+				// the claim left B pending.
+				var status, matched string
+				var checked bool
+				if err := f.pool.QueryRow(ctx, `SELECT coalesce(guard_status, ''), coalesce(metadata->>'guard_matched_id', ''),
+					        (metadata->>'guard_checked_at') IS NOT NULL
+					   FROM context_blocks WHERE id = $1::uuid`, b).Scan(&status, &matched, &checked); err != nil {
+					t.Errorf("read B while X stands: %v", err) // not Fatal: X must be released first
+				}
+				switch {
+				case c.wantYOnB == "" && (checked || matched != ""):
+					t.Errorf("B after Y while X holds A: status %q, matched %s, checked %v, want no verdict", status, matched, checked)
+				case c.wantYOnB != "" && (status != c.wantYOnB || matched != a):
+					t.Errorf("B after Y while X holds A: status %q, matched %s, want %s against A (%s)", status, matched, c.wantYOnB, a)
+				}
 			}
 			close(tr.release)
 			rx := <-dx

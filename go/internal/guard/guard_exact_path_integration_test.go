@@ -522,13 +522,26 @@ func TestGuardExactSourceMatchesFunction(t *testing.T) {
 	// Superseded blocks (migration 201), near the corpus's centres in two
 	// scopes: by a declaration (the pointer), by a guess below the weighted
 	// snapshot confidence (the link only), by a weak guess an operator
-	// confirmed, and a weak guess that supersedes nothing — each superseder
-	// checked as well, its own predecessor staying its candidate.
+	// confirmed, a weak guess that supersedes nothing, and a block declared by
+	// one block and guessed by another — each superseder checked as well, its
+	// own predecessor staying its candidate where its link is pinned.
 	for j, sc := range []string{"ep-b1", "private"} {
-		for _, kind := range []string{"declared", "link", "confirmed", "weak"} {
+		for _, kind := range []string{"declared", "link", "confirmed", "weak", "declared+link"} {
 			tgt := epWrite(t, pool, sc, "knowledge", "sup-"+sc+"-"+kind, epNear(rng, centres[j], 0.99))
+			if kind == "declared+link" {
+				// Superseded twice: a guess below the weighted snapshot
+				// confidence by another block, then the declaration — its
+				// writer keeps the target as its candidate, the guesser does
+				// not.
+				oth := epWrite(t, pool, sc, "knowledge", "sup-oth-"+sc+"-"+kind, epNear(rng, centres[j], 0.98))
+				if _, err := dream.WriteLinks(ctx, pool, set, oth, sc, 0.75,
+					[]dream.Link{{TargetID: tgt, Relationship: "supersedes", Confidence: 0.9}}); err != nil {
+					t.Fatalf("guess %s: %v", kind, err)
+				}
+				ids = append(ids, oth)
+			}
 			var src string
-			if kind == "declared" {
+			if kind == "declared" || kind == "declared+link" {
 				b, err := store.UpsertBlockSupersedes(ctx, pool, "ep381", "sup-src-"+sc+"-"+kind, "body", nil, nil, sc, true,
 					store.SensitivityWrite{}, "knowledge", store.SupersedesDeclaration{TargetID: tgt, APIKeyID: "ep381", Types: set})
 				if err != nil {
