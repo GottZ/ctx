@@ -396,8 +396,9 @@ var (
 	// answered busy and no row the busy rule keeps was left to try
 	// (backends.Onward, design/04 §4.4 AfterBusy, wave F-W10). It is the
 	// peer's admission answer carried over the hop, so it ends the walk like
-	// this dispatcher's own refusals: 429 with the smallest Retry-After the
-	// peers named (RejectionError) for a person, the next run for background
+	// this dispatcher's own refusals: 429 for a person with the Retry-After
+	// of RejectionError — when the first of the busy peers takes load again
+	// (backends.Onward.BusyError: their smallest busy hint) —, the next run for background
 	// work, and no health report on any row. Unlike the four above the walk
 	// had wire attempts — their llmlog row is written as for any walk.
 	ErrPeerBusy = errors.New("dispatch: every peer the walk may ask is busy")

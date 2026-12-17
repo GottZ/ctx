@@ -859,8 +859,8 @@ func TestWriteAdmissionErrorTable(t *testing.T) {
 		{"tenant cap", wrap(&dispatch.RejectionError{Err: dispatch.ErrTenantSaturated, RetryAfter: 10 * time.Second}), oai.CodeServerBusy, "true", "10", "10000"},
 		{"would block (O1)", wrap(&dispatch.RejectionError{Err: dispatch.ErrWouldBlock, RetryAfter: 2 * time.Second}), oai.CodeServerBusy, "true", "2", "2000"},
 		// F-W10: every ctx peer the walk may ask answered busy
-		// (backends.Onward.BusyError) — 429 with the smallest Retry-After
-		// the peers named.
+		// (backends.Onward.BusyError) — 429 with the refusal's Retry-After
+		// (the peers' smallest busy hint).
 		{"peer busy", wrap(&dispatch.RejectionError{Err: dispatch.ErrPeerBusy, RetryAfter: 5 * time.Second}), oai.CodeServerBusy, "true", "5", "5000"},
 		{"peer busy without Retry-After: no header", wrap(&dispatch.RejectionError{Err: dispatch.ErrPeerBusy}), oai.CodeServerBusy, "true", "", ""},
 		{"bare rejection: no estimate, no header", wrap(dispatch.ErrTargetSaturated), oai.CodeServerBusy, "true", "", ""},

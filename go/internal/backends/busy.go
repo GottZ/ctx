@@ -69,7 +69,9 @@ type Onward struct {
 	key    string
 	urgent bool
 	// busy names the last row that answered busy (nil: none did),
-	// retryAfter is the smallest positive Retry-After a busy answer named.
+	// retryAfter is the smallest busy hint of the busy answers
+	// (busyHintFor of each answer's Retry-After): when the first of the
+	// busy rows takes load again.
 	busy       *busyTarget
 	retryAfter time.Duration
 	// quiet: every failure of the walk so far was busy or loop — answers
@@ -109,8 +111,8 @@ func (o *Onward) After(chain []Backend, i int, c ErrClass, err error) (next []Ba
 		return chain, err
 	}
 	o.busy = &busyTarget{name: chain[i].Name, host: chain[i].Host}
-	if ra := RetryAfterOf(err); ra > 0 && (o.retryAfter == 0 || ra < o.retryAfter) {
-		o.retryAfter = ra
+	if h := busyHintFor(RetryAfterOf(err)); o.retryAfter == 0 || h < o.retryAfter {
+		o.retryAfter = h
 	}
 	return AfterBusy(chain, i, o.key, failover.CurrentPolicy(), o.urgent), nil
 }
@@ -142,8 +144,11 @@ func (o *Onward) Exhausted(walkErr error) error {
 // busy: an admission error of the walk (dispatch.AdmissionError, so every
 // caller's handling of a refusal applies — 429 for a person, the next run
 // for background work, no health report), its cause a RejectionError with
-// dispatch.ErrPeerBusy and the smallest Retry-After the busy peers named, its
-// target the last busy row.
+// dispatch.ErrPeerBusy and as Retry-After the smallest busy hint of the busy
+// answers — the same hold the pool keeps them out of their groups' choice
+// for (busyHintFor: the answer's Retry-After capped at busyHintCap,
+// busyHintDefault without one), so a 429 always says when to come back —,
+// its target the last busy row.
 func (o *Onward) BusyError() error {
 	ae := &dispatch.AdmissionError{Err: &dispatch.RejectionError{Err: dispatch.ErrPeerBusy, RetryAfter: o.retryAfter}}
 	if o.busy != nil {

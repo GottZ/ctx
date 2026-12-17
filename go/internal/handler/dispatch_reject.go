@@ -59,8 +59,11 @@ func admissionHost(err error) string {
 func setRejectRetryAfter(w http.ResponseWriter, adm dispatch.Admitter, err error, class dispatch.Class) {
 	if errors.Is(err, dispatch.ErrPeerBusy) {
 		// Every ctx peer the walk may ask refused as busy (F-W10): the
-		// smallest Retry-After the peers named, or none — this dispatcher's
-		// estimate for a peer's origin knows nothing of the peer's queue.
+		// refusal's own Retry-After — when the first busy peer takes load
+		// again (backends.Onward.BusyError: the smallest busy hint, set for
+		// every such refusal) —, none for a refusal without one; this
+		// dispatcher's estimate for a peer's origin knows nothing of the
+		// peer's queue.
 		var re *dispatch.RejectionError
 		if errors.As(err, &re) {
 			if secs := retryAfterSeconds(re.RetryAfter); secs > 0 {

@@ -94,7 +94,7 @@ func busyAnswer(retryAfter time.Duration) error {
 
 // Onward: after busy the walk goes on over what the rule keeps; with nothing
 // kept it runs out and ends with the peer-busy refusal — an admission error,
-// a rejection, the smallest Retry-After the busy peers named.
+// a rejection, the smallest busy hint of the peers (here: their Retry-After).
 func TestOnwardAfterBusy(t *testing.T) {
 	failover.SetPolicySource(nil) // the default: ctx
 	chain := []Backend{
@@ -118,7 +118,7 @@ func TestOnwardAfterBusy(t *testing.T) {
 	case !errors.As(stop, &ae) || !errors.Is(stop, dispatch.ErrPeerBusy) || !dispatch.IsRejection(stop):
 		t.Fatalf("stop %v: want an admission error, a rejection, ErrPeerBusy", stop)
 	case !errors.As(stop, &re) || re.RetryAfter != 3*time.Second:
-		t.Fatalf("stop %v: Retry-After %v, want the smallest the peers named (3s)", stop, re)
+		t.Fatalf("stop %v: Retry-After %v, want the peers' smallest (3s)", stop, re)
 	case ae.Backend != "peer-b":
 		t.Fatalf("refusal names %q, want the last busy row peer-b", ae.Backend)
 	}
@@ -138,6 +138,37 @@ func TestOnwardAfterBusy(t *testing.T) {
 	_, _ = on.After(chain, 1, ClassGateway, &httpx.StatusError{Code: 503})
 	if err := on.Exhausted(own); !errors.Is(err, own) {
 		t.Fatalf("a gateway failure among the answers: %v, want the walker's own error", err)
+	}
+}
+
+// The refusal's Retry-After is the busy hint the pool keeps for the peers
+// (busyHintFor): when the first of them takes load again. A peer that named
+// none counts with the 5 s the pool holds it out, one that named an hour
+// with the 5-minute cap — the 429 always says when to come back (the review
+// of F-W10, finding 9: without a Retry-After of the peers it said nothing).
+func TestOnwardRefusalRetryAfterIsTheBusyHint(t *testing.T) {
+	failover.SetPolicySource(nil)
+	a, b := busyRow("peer-a", 80, ProviderCtx, LocalityLAN, "m"), busyRow("peer-b", 70, ProviderCtx, LocalityLAN, "m")
+	for _, tc := range []struct {
+		name   string
+		ra, rb time.Duration
+		want   time.Duration
+	}{
+		{"none named", 0, 0, busyHintDefault},
+		{"one named 30 s, one none", 30 * time.Second, 0, busyHintDefault},
+		{"both named", 30 * time.Second, 3 * time.Second, 3 * time.Second},
+		{"an hour", time.Hour, time.Hour, busyHintCap},
+	} {
+		err := walkOutcomes(NewOnward(RoleChat, dispatch.ClassInteractive), []Backend{a, b},
+			map[string]error{"peer-a": busyAnswer(tc.ra), "peer-b": busyAnswer(tc.rb)}, errors.New("own"))
+		var re *dispatch.RejectionError
+		if !errors.Is(err, dispatch.ErrPeerBusy) || !errors.As(err, &re) || re.RetryAfter != tc.want {
+			got := time.Duration(-1)
+			if re != nil {
+				got = re.RetryAfter
+			}
+			t.Errorf("%s: %v (Retry-After %v), want the peer-busy refusal with %v", tc.name, err, got, tc.want)
+		}
 	}
 }
 

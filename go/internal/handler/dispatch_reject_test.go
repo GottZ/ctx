@@ -227,9 +227,9 @@ func TestIsRejectionRouting(t *testing.T) {
 }
 
 // F-W10: a walk every ctx peer refused as busy (backends.Onward.BusyError)
-// answers with the smallest Retry-After the peers named — not this
-// dispatcher's estimate for the peer's origin, which knows nothing of the
-// peer's queue — and without one with no header at all.
+// answers with the refusal's Retry-After (the peers' smallest busy hint) —
+// not this dispatcher's estimate for the peer's origin, which knows nothing
+// of the peer's queue — and a refusal without one with no header at all.
 func TestSetRejectRetryAfterPeerBusy(t *testing.T) {
 	adm := hintAdmitter{origin: "http://peer:1", hint: 30 * time.Second}
 	err := &llm.AdmissionError{Err: &dispatch.RejectionError{Err: dispatch.ErrPeerBusy, RetryAfter: 4 * time.Second}, Host: "http://peer:1"}
