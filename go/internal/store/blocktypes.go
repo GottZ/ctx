@@ -39,6 +39,25 @@ type BlockTypeRow struct {
 	CreatedAt   time.Time       `json:"created_at"`
 	UpdatedAt   time.Time       `json:"updated_at"`
 	UpdatedBy   *string         `json:"updated_by,omitempty"`
+	// DisplacedThresholds is set by a write that restamped the row (issue
+	// #651, point 2): the thresholds the row held for the model it was
+	// stamped with before, which the write took off the row.
+	DisplacedThresholds *DisplacedThresholds `json:"displaced_thresholds,omitempty"`
+}
+
+// DisplacedThresholds are the guard thresholds a type write took off its row
+// when it stamped the row with another model (UpdateBlockType): they were
+// cosines of Model's space. A _global row's values move into Model's
+// calibration (types.<name>) when it has none for the type there
+// (MovedToCalibration), so a rollback to Model decides with them again; a
+// tenant's row's values do not — a calibration counts for every scope — and
+// the answer is where they stand.
+type DisplacedThresholds struct {
+	// Model is the model the values were set under; "" = none was named.
+	Model              string   `json:"model"`
+	ThresholdDuplicate *float64 `json:"threshold_duplicate,omitempty"`
+	ThresholdReview    *float64 `json:"threshold_review,omitempty"`
+	MovedToCalibration bool     `json:"moved_to_calibration"`
 }
 
 // Sentinel errors the handler maps onto HTTP statuses.
@@ -330,10 +349,16 @@ func UpdateBlockType(ctx context.Context, pool *pgxpool.Pool, id string, scopes 
 				args = append(args, string(in.Config))
 				idx++
 			}
+			var prior *priorThresholds
 			if named.anyNamed() {
 				stamp, err := stampThresholdsModel(ctx, tx)
 				if err != nil {
 					return err
+				}
+				if stamp != "" {
+					if prior, err = readPriorThresholds(ctx, tx, id, scopes, stamp); err != nil {
+						return err
+					}
 				}
 				// The row's old stamp is read in the UPDATE itself (the
 				// right-hand side sees the row before it), under the row
@@ -390,6 +415,11 @@ func UpdateBlockType(ctx context.Context, pool *pgxpool.Pool, id string, scopes 
 			if bt == nil {
 				return pgxdb.ErrRollback // not found — no audit row, rollback is a no-op
 			}
+			if prior != nil {
+				if bt.DisplacedThresholds, err = displaceThresholds(ctx, tx, bt.Name, bt.Scope, prior); err != nil {
+					return err
+				}
+			}
 			return nil
 		}); err != nil {
 		if errors.Is(err, pgxdb.ErrRollback) {
@@ -398,6 +428,57 @@ func UpdateBlockType(ctx context.Context, pool *pgxpool.Pool, id string, scopes 
 		return nil, err
 	}
 	return bt, nil
+}
+
+// priorThresholds are a type row's guard thresholds and stamp before a write
+// that restamps it.
+type priorThresholds struct {
+	model    string
+	dup, rev *float64
+}
+
+// readPriorThresholds locks the row the write updates (the UPDATE takes the
+// same lock right after) and returns its thresholds and stamp when the write
+// will restamp it with stamp and it holds a threshold — the values the write
+// takes off the row (issue #651, point 2); nil otherwise.
+func readPriorThresholds(ctx context.Context, tx pgx.Tx, id string, scopes []string, stamp string) (*priorThresholds, error) {
+	p := &priorThresholds{}
+	err := tx.QueryRow(ctx, `SELECT COALESCE(metadata->>'embed_model', ''),
+		       CASE WHEN jsonb_typeof(config->'guard'->'threshold_duplicate') = 'number' THEN (config->'guard'->>'threshold_duplicate')::float8 END,
+		       CASE WHEN jsonb_typeof(config->'guard'->'threshold_review') = 'number' THEN (config->'guard'->>'threshold_review')::float8 END
+		  FROM context_block_types WHERE id = $1::uuid AND scope = ANY($2::text[]) FOR UPDATE`, id, scopes).Scan(&p.model, &p.dup, &p.rev)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("store: update block type: prior thresholds: %w", err)
+	}
+	if p.model == stamp || (p.dup == nil && p.rev == nil) {
+		return nil, nil
+	}
+	return p, nil
+}
+
+// displaceThresholds records the thresholds a restamping write took off the
+// row (issue #651, point 2): a value a row held for one model is gone from
+// the row once it is written under another, and nothing said so. A _global
+// row's values move into the calibration of the model they were set under
+// (embedmigration.AddTypeCalibrationIfNone: when it has a calibration and no
+// values of its own for the type), in the write's transaction — a rollback to
+// that model decides with them again. A tenant's row's values stay out of it:
+// a calibration counts for every scope. The answer names them either way.
+func displaceThresholds(ctx context.Context, tx pgx.Tx, name, scope string, p *priorThresholds) (*DisplacedThresholds, error) {
+	d := &DisplacedThresholds{Model: p.model, ThresholdDuplicate: p.dup, ThresholdReview: p.rev}
+	if scope != GlobalScope || p.model == "" {
+		return d, nil
+	}
+	moved, err := embedmigration.AddTypeCalibrationIfNone(ctx, tx, p.model, name,
+		embedmigration.TypeCalibration{ThresholdDuplicate: p.dup, ThresholdReview: p.rev})
+	if err != nil {
+		return nil, fmt.Errorf("store: update block type: %w", err)
+	}
+	d.MovedToCalibration = moved
+	return d, nil
 }
 
 // DeleteBlockType removes one row by id inside an attributed transaction.

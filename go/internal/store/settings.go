@@ -363,11 +363,43 @@ func UpsertSettingWithMetadata(ctx context.Context, tx pgx.Tx, key, scope string
 // confirm stamped the row keeps that stamp (the value was written for the
 // model the column held). One statement, so the write leaves one audit row.
 func UpsertSettingStamped(ctx context.Context, tx pgx.Tx, key, scope string, value json.RawMessage, by *string) error {
+	_, err := UpsertSettingStampedDisplacing(ctx, tx, key, scope, value, by)
+	return err
+}
+
+// DisplacedSetting is the value a stamped write replaced that counted for
+// another model (issue #651, point 2): Value was a cosine of Model's space.
+type DisplacedSetting struct {
+	Value json.RawMessage
+	// Model is the model the value was written under.
+	Model string
+}
+
+// UpsertSettingStampedDisplacing is UpsertSettingStamped that also returns
+// the value it replaced when that was written under another model than the
+// one it stamps now: a row holds one value per (key, scope), so that model's
+// value is gone from it — after a rollback to the model the key's default
+// applies — and the caller names it in its answer. nil when there was none,
+// it had no stamp, or no model serves. The row is locked for the read.
+func UpsertSettingStampedDisplacing(ctx context.Context, tx pgx.Tx, key, scope string, value json.RawMessage, by *string) (*DisplacedSetting, error) {
 	model, err := embedmigration.ReadServingModel(ctx, tx)
 	if err != nil {
-		return fmt.Errorf("settings: serving model for the stamp of %s: %w", key, err)
+		return nil, fmt.Errorf("settings: serving model for the stamp of %s: %w", key, err)
 	}
-	return upsertSetting(ctx, tx, key, scope, value, nil, &model, by)
+	var displaced *DisplacedSetting
+	if model != "" {
+		var d DisplacedSetting
+		err := tx.QueryRow(ctx, `SELECT value, COALESCE(metadata->>'embed_model', '') FROM context_settings
+			WHERE key = $1 AND scope = $2 FOR UPDATE`, key, scope).Scan(&d.Value, &d.Model)
+		switch {
+		case errors.Is(err, pgx.ErrNoRows):
+		case err != nil:
+			return nil, fmt.Errorf("settings: prior value of %s: %w", key, err)
+		case d.Model != "" && d.Model != model:
+			displaced = &d
+		}
+	}
+	return displaced, upsertSetting(ctx, tx, key, scope, value, nil, &model, by)
 }
 
 // SettingMetadata returns the metadata object of one override row, nil when

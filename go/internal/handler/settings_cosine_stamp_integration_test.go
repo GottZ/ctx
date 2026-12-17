@@ -11,6 +11,7 @@ package handler
 import (
 	"context"
 	"net/http"
+	"strings"
 	"testing"
 
 	"github.com/go-chi/chi/v5"
@@ -75,5 +76,20 @@ func TestSettingsCosineWriteStampsTheServingModel(t *testing.T) {
 	}
 	if stamp, _ := row(t, "rerank.blend_weight"); stamp != "" {
 		t.Errorf("rerank.blend_weight stamped %q, want no stamp (not on the cosine scale)", stamp)
+	}
+
+	// Under the next model the write replaces cs-model's value; the row holds
+	// one per scope, so the answer names what left it (issue #651, point 2).
+	stampServe(t, pool, "cs-next")
+	rec := api.do(t, http.MethodPut, "/api/settings/query.semantic_floor", `{"value":"0.5"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT query.semantic_floor under cs-next: %d %s", rec.Code, rec.Body.String())
+	}
+	if body := rec.Body.String(); !strings.Contains(body, "replaced query.semantic_floor = 0.485") || !strings.Contains(body, "cs-model") {
+		t.Errorf("answer of a write that replaced cs-model's value: %s; want a warning naming 0.485 and cs-model", body)
+	}
+	rec = api.do(t, http.MethodPut, "/api/settings/query.semantic_floor", `{"value":"0.49"}`)
+	if body := rec.Body.String(); rec.Code != http.StatusOK || strings.Contains(body, "replaced") {
+		t.Errorf("a second write under the same model: %d %s; want no warning about a replaced value", rec.Code, body)
 	}
 }
