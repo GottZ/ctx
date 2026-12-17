@@ -118,10 +118,16 @@ func TestGuardArchiveClassLeavesTheGuard(t *testing.T) {
 			if s := read(t, k); !s.checked || s.archived || s.status != "clean" {
 				t.Errorf("knowledge block at 0.99 to an archive block: %+v, want checked clean (no candidate)", s)
 			}
-			if s := read(t, ctrlNew); !s.checked || s.archived != c.archived || s.status != c.newStatus {
-				if s2 := read(t, ctrlOld); !s2.checked || s2.status != c.newStatus {
-					t.Errorf("control pair on knowledge: newer %+v, older %+v; want one of them %q", s, s2, c.newStatus)
-				}
+			// One of the control pair carries the verdict (the batch checks the
+			// older first): that one in the verdict's status and archive state,
+			// the other checked and left standing (issue #651, point 17: the
+			// fallback did not read the archive state of either).
+			s, s2 := read(t, ctrlNew), read(t, ctrlOld)
+			newer := s.checked && s.archived == c.archived && s.status == c.newStatus && s2.checked && !s2.archived
+			older := s2.checked && s2.archived == c.archived && s2.status == c.newStatus && s.checked && !s.archived
+			if !newer && !older {
+				t.Errorf("control pair on knowledge: newer %+v, older %+v; want one of them %q, archived %v, the other checked and standing",
+					s, s2, c.newStatus, c.archived)
 			}
 		})
 	}
