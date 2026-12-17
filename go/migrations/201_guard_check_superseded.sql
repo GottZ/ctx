@@ -82,9 +82,13 @@
 --
 -- COST. The candidate query and its plan are unchanged; the new work is a
 -- column test and one index probe per candidate row that passes the other
--- predicates, a primary-key probe of the checked block's own link for a row
--- the first two tests leave out (one another block supersedes), and the rows
--- of the superseded blocks a scan passes over.
+-- predicates, and the rows of the superseded blocks a scan passes over. The
+-- checked block's pinned predecessors are one set per call, read on the
+-- first row the first two tests leave out (one another block supersedes)
+-- through the primary key's source prefix: the subquery depends on
+-- p_block_id alone, so the plan hashes it once (a hashed SubPlan) and each
+-- later row costs a lookup in memory, not a probe — behind a crowd of
+-- superseded blocks as large as hnsw.max_scan_tuples as well.
 -- Measured before and after on the same store (docs/operations.md,
 -- "Migration 201").
 --
@@ -221,13 +225,11 @@ BEGIN
                       AND NOT src.is_archived
                       AND src.scope = cb.scope
                    OFFSET 0))
-         OR EXISTS (
-                   SELECT 1 FROM context_dream_links dl
+         OR cb.id IN (
+                   SELECT dl.target_block_id FROM context_dream_links dl
                     WHERE dl.source_block_id = p_block_id
-                      AND dl.target_block_id = cb.id
                       AND dl.relationship = 'supersedes'
-                      AND dl.pinned
-                   OFFSET 0)
+                      AND dl.pinned)
       )
     ORDER BY cb.embedding::halfvec(1024) <=> v_embedding::halfvec(1024)
     LIMIT 1;

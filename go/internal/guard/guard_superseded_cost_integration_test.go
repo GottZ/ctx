@@ -25,7 +25,9 @@
 // Measured per check: wall time of the statement (guard.CheckBlockForTest
 // with the batch's ef_search 800 and index plan, or the exact statement),
 // and the blocks fetched from the HNSW index, context_blocks and
-// idx_dream_links_target (pg_stat_get_xact_blocks_fetched around it). The
+// context_dream_links with the three indexes the predicate can read —
+// idx_dream_links_target, the primary key, idx_dream_links_supersedes
+// (pg_stat_get_xact_blocks_fetched around it). The
 // bodies of 188 and 201 alternate ABBA over eight rounds, the same probes in
 // every round; the exact route compares the statement with and without the
 // predicate on a scope of 400 blocks. Then a crowd: probes with k superseded
@@ -56,7 +58,10 @@ type spCostStats struct{ hnsw, heap, links int64 }
 
 const spCostStatsSQL = `SELECT pg_stat_get_xact_blocks_fetched('idx_embedding_hnsw'::regclass),
 	pg_stat_get_xact_blocks_fetched('context_blocks'::regclass),
-	pg_stat_get_xact_blocks_fetched('idx_dream_links_target'::regclass)`
+	pg_stat_get_xact_blocks_fetched('idx_dream_links_target'::regclass)
+	  + pg_stat_get_xact_blocks_fetched('context_dream_links_pkey'::regclass)
+	  + pg_stat_get_xact_blocks_fetched('idx_dream_links_supersedes'::regclass)
+	  + pg_stat_get_xact_blocks_fetched('context_dream_links'::regclass)`
 
 func spCostRead(t *testing.T, tx pgx.Tx) spCostStats {
 	t.Helper()
@@ -274,7 +279,7 @@ func TestGuardSupersededCost(t *testing.T) {
 		}
 		sort.Float64s(ts)
 		n := float64(len(all))
-		t.Logf("%-34s n=%4d p50 %6.2f ms  p90 %6.2f ms  HNSW %8.1f  heap %7.1f  link-index %6.1f (blocks per check, mean)",
+		t.Logf("%-34s n=%4d p50 %6.2f ms  p90 %6.2f ms  HNSW %8.1f  heap %7.1f  links %6.1f (blocks per check, mean)",
 			name, len(all), ts[len(ts)/2], ts[len(ts)*9/10], h/n, b/n, l/n)
 	}
 
