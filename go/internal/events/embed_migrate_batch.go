@@ -781,18 +781,36 @@ func (s *Scheduler) migrateRows(ctx context.Context, tx pgx.Tx, run *migrateRun,
 	var listReq backends.Sensitivity
 	var listChain []backends.Backend
 	listTokens := 0
+	outage := false
 	for i := range rows {
 		r := &rows[i]
 		// Chain re-resolve for THE picked block with its floor-adjusted
 		// sensitivity (identical to backfill — the gate table binds the
 		// chain to the block, never the peek). An empty chain is the
 		// sensitivity_ineligible skip (§4.4/§5 Bruchpfad 3): memo with
-		// infinity, NEVER escalation across the trust border. The
-		// pool-outage look-alike cannot reach this branch: the per-cycle
-		// Model-Guard pauses the migration when even the SensPublic chain is
-		// empty.
+		// infinity, NEVER escalation across the trust border — but only
+		// when the pool has an embed chain at all. The per-cycle Model-Guard
+		// pauses the migration when even the SensPublic chain is empty, and
+		// a reload can still take every embed row away after it (an eject
+		// profile, the rows switched off; review bot on #657): then no block
+		// has a chain, none is at fault, and a memo with infinity would drop
+		// it from the migration for good. The trust ceilings of one pool
+		// snapshot tell the two apart; the block is deferred (the cycle ends,
+		// the next one's guard pauses while the outage lasts), and a chain
+		// that fails although the ceilings admit the block (a reload between
+		// the two reads) sends it back to the queue — no memo either way.
 		required := router.FloorSens(backends.Sensitivity(r.sens), r.scope)
+		ceiling := router.EmbedCeiling()
+		if ceiling < 0 {
+			r.fate = fateDeferred
+			outage = true
+			continue
+		}
 		chain, _, chainErr := router.EmbedChain(required)
+		if chainErr != nil && required.Rank() <= ceiling {
+			r.fate = fateReturned
+			continue
+		}
 		if chainErr != nil {
 			msg := store.NormalizeEmbedError(store.EmbedFailureSensitivityIneligible,
 				fmt.Sprintf("no eligible embed backend for sensitivity %q", required))
@@ -837,6 +855,10 @@ func (s *Scheduler) migrateRows(ctx context.Context, tx pgx.Tx, run *migrateRun,
 		default:
 			r.fate = fateReturned // another chain or past the budget: a later round
 		}
+	}
+	if outage {
+		slog.Warn("scheduler: embed migration round deferred — the pool snapshot has no embed backend (a reload after the cycle's guard); nothing memoized",
+			"migration_id", mig.ID, "blocks", len(rows))
 	}
 	if len(list) == 0 {
 		units.trim(0)
