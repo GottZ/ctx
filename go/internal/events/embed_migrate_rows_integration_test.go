@@ -437,6 +437,55 @@ func TestEmbedMigrateRowsAreCheckedAgainstTheStoredVectors(t *testing.T) {
 		}
 	})
 
+	// Issue #650 point 5: a row checked beside another took the first
+	// checked row by name as its reference; when that one's embed of the
+	// shared block failed on the wire, the check ended unmade at once — a
+	// healthy row after it was never asked, and the row waited until its 20
+	// cycles paused the migration.
+	t.Run("a_wire_failure_of_the_first_checked_row_tries_the_next", func(t *testing.T) {
+		defer resetMigrationFixture(t, pool)
+		migID := seedMigrationRow(t, pool, "running")
+		for i := 0; i < 16; i++ {
+			sens := "internal"
+			if i >= 8 {
+				sens = "public"
+			}
+			seedMigratableBlock(t, pool, fmt.Sprintf("wire-%02d", i), fmt.Sprintf("content %d", i), sens, time.Duration(100-i)*time.Minute)
+		}
+		a, c := newSpaceServer(t, 1, 0), newSpaceServer(t, 1, 0)
+		cycle(newSched(), router(embedNextPoolRow("embed-a", a.url, 100)), 8) // the internal blocks, then the process ends
+		// embed-0 answers its first call (its own check on a stored block),
+		// then fails on the wire.
+		vec := make([]float64, embed.TargetDims)
+		for i := range vec {
+			vec[i] = math.Sin(float64(i)) + 0.01
+		}
+		var flakyCalls atomic.Int64
+		flaky := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			if flakyCalls.Add(1) > 1 {
+				http.Error(w, "boom", http.StatusInternalServerError)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"embeddings": [][]float64{vec}, "prompt_eval_count": 3})
+		}))
+		defer flaky.Close()
+		rowC := embedNextPoolRow("embed-c", c.url, 300)
+		rowC.Trust = backends.TrustPublic
+		s := newSched()
+		r := router(embedNextPoolRow("embed-0", flaky.URL, 50), embedNextPoolRow("embed-a", a.url, 100), rowC)
+		cycle(s, r, 4) // embed-c serves a public block before its check: it waits
+		cycle(s, r, 4) // embed-c is checked beside a checked row, then stores
+		if got := countNextEmbedded(t, pool); got <= 8 {
+			t.Fatalf("stored = %d, want more than the 8 internal blocks (embed-c checked beside embed-a after embed-0 failed on the wire)", got)
+		}
+		if flakyCalls.Load() < 2 {
+			t.Errorf("embed-0 calls = %d, want its check and a failed call on the shared block", flakyCalls.Load())
+		}
+		if st := readMigrationRow(t, pool, migID); st.Status == "paused" {
+			t.Errorf("paused: %v", st.LastErr)
+		}
+	})
+
 	// Issue #650 point 4: to_backend's first batch filled the record of its
 	// stores before the check (the cap of migrationRowOwnCap), and edits
 	// cleared every one of those vectors before the next cycle. Nothing was

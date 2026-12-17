@@ -385,11 +385,14 @@ func (s *Scheduler) checkMigrationRowOnAnchor(ctx context.Context, router *dream
 // the instance that is not checked yet — after a restart the record is
 // empty, and to_backend, which stored everything before it, serves nothing
 // a restricted row cannot (review of #644) — is checked on its anchor first
-// and, passing, serves as the checked one.
+// and, passing, serves as the checked one. A reference whose embed of the
+// shared block fails on the wire leaves the check to the next one; the check
+// is unmade, with the last such failure, only when none completes it.
 func (s *Scheduler) checkMigrationRowBeside(ctx context.Context, router *dream.Router, mig *embedmigration.Migration,
 	rows []backends.Backend, b backends.Backend, model, toBackend string) (rowSpaceVerdict, string) {
 	c := &s.migRows
 	self := migrationRowKey(&b, model)
+	wireErr := ""
 	for i := range rows {
 		q := rows[i]
 		qModel := q.ModelFor(embedmigration.ModelMapKeyEmbedNext).Model
@@ -426,13 +429,17 @@ func (s *Scheduler) checkMigrationRowBeside(ctx context.Context, router *dream.R
 		if blk == nil {
 			continue
 		}
+		// The reference first: one that fails on the wire leaves the check to
+		// the next checked row (issue #650), the row under check is asked
+		// only beside a reference that answered.
+		vq, err := s.embedOn(ctx, router, q, blk.BlockID, blk.Required, blk.Text)
+		if err != nil {
+			wireErr = "embed on " + q.Name + ": " + err.Error()
+			continue
+		}
 		vb, err := s.embedOn(ctx, router, b, blk.BlockID, blk.Required, blk.Text)
 		if err != nil {
 			return rowSpaceUnmade, "embed: " + err.Error()
-		}
-		vq, err := s.embedOn(ctx, router, q, blk.BlockID, blk.Required, blk.Text)
-		if err != nil {
-			return rowSpaceUnmade, "embed on " + q.Name + ": " + err.Error()
 		}
 		if cos := embedmigration.SpaceCosine(&embedmigration.Anchor{Vec: vq}, vb); !embedmigration.SameSpace(cos) {
 			return rowSpaceOther, fmt.Sprintf("model guard: backend %s and the checked backend %s embed block %s under the new model at cosine %.5f (from %.3f on is one space): "+
@@ -440,6 +447,9 @@ func (s *Scheduler) checkMigrationRowBeside(ctx context.Context, router *dream.R
 				b.Name, q.Name, blk.BlockID, cos, backends.EmbedEquivalenceThreshold)
 		}
 		return rowSpaceSame, "beside " + q.Name + " on block " + blk.BlockID
+	}
+	if wireErr != "" {
+		return rowSpaceUnmade, wireErr
 	}
 	return rowSpaceUnmade, "no block it may see was stored by another configuration, and no checked row may see a block it may see"
 }
