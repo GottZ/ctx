@@ -272,8 +272,10 @@ func (s *Scheduler) armWorkerCap() int {
 // its units and before its transaction, and gives it back when the
 // transaction has ended: a slot holder never waits for an admission (under
 // its transaction every further acquire is non-blocking, Q-I3), so a round
-// that waits for a slot waits at most for the end of another round's
-// transaction.
+// that waits for a slot waits only for other rounds' transactions to end —
+// holding its units meanwhile (taken first, so that a round waiting for an
+// admission on one target holds no slot that a round for another target
+// could use).
 type armTxSlots struct {
 	once sync.Once
 	sem  chan struct{}
