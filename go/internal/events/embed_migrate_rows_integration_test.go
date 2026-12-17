@@ -1,14 +1,14 @@
 //go:build integration
 
 // Harrier wave 1c, review finding M3 (c): several rows supply the re-embed
-// migration's vectors at once (equal priorities share the load), and a row
+// migration's vectors (a fallback, another instance's chain head), and a row
 // can be added or moved to another address while the migration runs. The
 // arm stores a vector only from a configuration (row, base_url, protocol,
 // model) this instance checked against a vector the migration already stored
 // — the same block embedded as the arm embeds it, at a cosine from the
-// equivalence threshold on. Before anything is stored the rows are admitted
-// provisionally and checked once a vector is stored, so two instances that
-// started in two spaces meet at that check.
+// equivalence threshold on, and never against a block it stored itself.
+// Before anything is stored only the migration's to_backend stores; two
+// instances that loaded it at two addresses meet at the check.
 //
 // Run: `go test -tags=integration ./internal/events/ -run TestEmbedMigrateRowsAreCheckedAgainstTheStoredVectors -count=1 -v`.
 package events
@@ -288,6 +288,63 @@ func TestEmbedMigrateRowsAreCheckedAgainstTheStoredVectors(t *testing.T) {
 		}
 		if got := countNextEmbedded(t, pool); got != 0 {
 			t.Errorf("stored = %d, want 0", got)
+		}
+	})
+
+	// Second review of this wave (R1): the counts of the wait for
+	// to_backend stayed after their pause, and a resume in the same process
+	// paused again at once, also once to_backend headed the chain.
+	t.Run("a_resume_after_the_wait_for_to_backend_starts_the_count_over", func(t *testing.T) {
+		defer resetMigrationFixture(t, pool)
+		migID := seedMigrationRow(t, pool, "running")
+		seedBlocks(2)
+		x, a := newSpaceServer(t, 1, 0), newSpaceServer(t, 1, 0)
+		s := newSched()
+		// equal priority: embed-0 sorts before embed-a (to_backend) and heads the chain
+		r := router(embedNextPoolRow("embed-0", x.url, 100), embedNextPoolRow("embed-a", a.url, 100))
+		for i := 0; i < migrationRowMisses+1; i++ {
+			cycle(s, r, 2)
+		}
+		if st := readMigrationRow(t, pool, migID); st.Status != "paused" {
+			t.Fatalf("precondition: status %q, want paused", st.Status)
+		}
+		if _, err := pool.Exec(ctx, `UPDATE context_embed_migrations SET status = 'running', last_error = NULL WHERE id = $1::uuid`, migID); err != nil {
+			t.Fatal(err)
+		}
+		cycle(s, router(embedNextPoolRow("embed-0", x.url, 100), embedNextPoolRow("embed-a", a.url, 200)), 2)
+		if st := readMigrationRow(t, pool, migID); st.Status == "paused" || countNextEmbedded(t, pool) == 0 {
+			t.Errorf("after the resume with to_backend at the head: status %q, stored %d, want running and stored", st.Status, countNextEmbedded(t, pool))
+		}
+	})
+
+	// Second review of this wave (R2): a restricted row whose blocks lie past
+	// the 32 oldest live blocks found no block shared with a checked row and
+	// paused, though such blocks exist.
+	t.Run("a_restricted_row_finds_a_shared_block_past_the_oldest", func(t *testing.T) {
+		defer resetMigrationFixture(t, pool)
+		migID := seedMigrationRow(t, pool, "running")
+		for i := 0; i < 40; i++ {
+			sens := "internal"
+			if i >= 33 {
+				sens = "public"
+			}
+			seedMigratableBlock(t, pool, fmt.Sprintf("past-%02d", i), fmt.Sprintf("content %d", i), sens, time.Duration(100-i)*time.Minute)
+		}
+		a, c := newSpaceServer(t, 1, 0), newSpaceServer(t, 1, 0)
+		s := newSched()
+		cycle(s, router(embedNextPoolRow("embed-a", a.url, 100)), 33)
+		rowC := embedNextPoolRow("embed-c", c.url, 200)
+		rowC.Trust = backends.TrustPublic
+		r := router(embedNextPoolRow("embed-a", a.url, 100), rowC)
+		for i := 0; i < 4; i++ {
+			cycle(s, r, 10)
+		}
+		st := readMigrationRow(t, pool, migID)
+		if st.Status == "paused" {
+			t.Fatalf("paused: %v", st.LastErr)
+		}
+		if got := countNextEmbedded(t, pool); got != 40 {
+			t.Errorf("stored = %d of 40, want all", got)
 		}
 	})
 }

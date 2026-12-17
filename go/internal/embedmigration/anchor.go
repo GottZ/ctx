@@ -30,9 +30,32 @@ import (
 // first, so the stored vectors of a running migration lie among them.
 const AnchorWindow = 20000
 
-// anchorCandidates bounds the stored blocks FindAnchor looks through for one
-// the row's trust admits.
+// anchorCandidates bounds the blocks FindAnchor and FindSharedBlock look
+// through for one the rows' trust admits after the scope floor (the SQL
+// already keeps to the sensitivities the trust admits before the floor).
 const anchorCandidates = 32
+
+// anchorMaxBytes bounds the text of a block the checks embed (title and
+// content): a few thousand tokens, which every embedding endpoint takes —
+// a row with a smaller context than the one that stored the block would
+// otherwise fail every check on a long one (harrier wave 1c review).
+const anchorMaxBytes = 8192
+
+// trustedSensitivities are the sensitivities every row of rows admits before
+// a scope floor (a floor only raises them).
+func trustedSensitivities(rows ...*backends.Backend) []string {
+	var out []string
+	for _, s := range backends.SensitivityLevels {
+		ok := true
+		for _, b := range rows {
+			ok = ok && b.Trust.Allows(s)
+		}
+		if ok {
+			out = append(out, string(s))
+		}
+	}
+	return out
+}
 
 // Anchor is a block whose embedding_next holds a vector of to_model — stored
 // by the migration's arm (or a reused abort's) — with what the arm embedded.
@@ -55,6 +78,9 @@ var (
 		 WHERE b.embedding_next IS NOT NULL AND b.embed_model_next = $1 AND NOT b.is_archived`
 	anchorWholeFrom = `context_blocks b
 		 WHERE b.embedding_next IS NOT NULL AND b.embed_model_next = $1 AND NOT b.is_archived`
+	// anchorFit keeps a candidate to the sensitivities the trust admits ($4)
+	// and to a text the checks can send (anchorMaxBytes).
+	anchorFit = ` AND b.sensitivity = ANY($4) AND octet_length(b.title) + octet_length(b.content) <= ` + strconv.Itoa(anchorMaxBytes)
 )
 
 // AnchorsExist reports whether the migration stored a vector of toModel —
@@ -87,7 +113,7 @@ func FindAnchor(ctx context.Context, q Querier, toModel string, whole bool, b *b
 	if exclude == nil {
 		exclude = []string{}
 	}
-	notOwn := ` AND NOT (b.id::text = ANY($3)) ORDER BY b.created_at LIMIT $2`
+	notOwn := ` AND NOT (b.id::text = ANY($3))` + anchorFit + ` ORDER BY b.created_at LIMIT $2`
 	id, required, err := admittedAnchor(ctx, q, `SELECT b.id::text, b.sensitivity, b.scope FROM `+anchorWindowFrom+notOwn, toModel, exclude, b, floor)
 	if err != nil || (id == "" && !whole) {
 		return nil, err
@@ -115,7 +141,7 @@ func FindAnchor(ctx context.Context, q Querier, toModel string, whole bool, b *b
 // "" when none.
 func admittedAnchor(ctx context.Context, q Querier, sql, toModel string, exclude []string, b *backends.Backend,
 	floor func(backends.Sensitivity, string) backends.Sensitivity) (string, backends.Sensitivity, error) {
-	rows, err := q.Query(ctx, sql, toModel, anchorCandidates, exclude)
+	rows, err := q.Query(ctx, sql, toModel, anchorCandidates, exclude, trustedSensitivities(b))
 	if err != nil {
 		return "", "", fmt.Errorf("embedmigration: anchors: %w", err)
 	}
@@ -144,27 +170,42 @@ type SharedBlock struct {
 	Text     string
 }
 
-// FindSharedBlock returns the oldest live block with a vector among the
-// AnchorWindow oldest blocks that both a and b may see (each one's trust
-// admits its sensitivity after floor) — the block two rows embed to compare
-// their spaces when no stored block of another configuration is one the row
-// to check may see. nil when there is none among anchorCandidates.
+// FindSharedBlock returns the oldest live block with a vector that both a
+// and b may see (each one's trust admits its sensitivity after floor) and
+// whose text the checks can send — the block two rows embed to compare their
+// spaces when no stored block of another configuration is one the row to
+// check may see. It looks at the AnchorWindow oldest blocks first, then at
+// the whole table; nil when there is none.
 func FindSharedBlock(ctx context.Context, q Querier, a, b *backends.Backend,
 	floor func(backends.Sensitivity, string) backends.Sensitivity) (*SharedBlock, error) {
-	rows, err := q.Query(ctx,
-		`SELECT b.id::text, b.sensitivity, b.scope, b.title, b.content
-		 FROM (SELECT id FROM context_blocks ORDER BY created_at LIMIT `+strconv.Itoa(AnchorWindow)+`) w JOIN context_blocks b ON b.id = w.id
-		 WHERE b.embedding IS NOT NULL AND NOT b.is_archived ORDER BY b.created_at LIMIT $1`, anchorCandidates)
+	sens := trustedSensitivities(a, b)
+	where := ` WHERE b.embedding IS NOT NULL AND NOT b.is_archived AND b.sensitivity = ANY($2)
+		   AND octet_length(b.title) + octet_length(b.content) <= ` + strconv.Itoa(anchorMaxBytes) + ` ORDER BY b.created_at LIMIT $1`
+	for _, from := range []string{
+		`(SELECT id FROM context_blocks ORDER BY created_at LIMIT ` + strconv.Itoa(AnchorWindow) + `) w JOIN context_blocks b ON b.id = w.id`,
+		`context_blocks b`,
+	} {
+		blk, err := sharedBlock(ctx, q, `SELECT b.id::text, b.sensitivity, b.scope, b.title, b.content FROM `+from+where, sens, a, b, floor)
+		if err != nil || blk != nil {
+			return blk, err
+		}
+	}
+	return nil, nil
+}
+
+func sharedBlock(ctx context.Context, q Querier, sql string, sens []string, a, b *backends.Backend,
+	floor func(backends.Sensitivity, string) backends.Sensitivity) (*SharedBlock, error) {
+	rows, err := q.Query(ctx, sql, anchorCandidates, sens)
 	if err != nil {
 		return nil, fmt.Errorf("embedmigration: shared block: %w", err)
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var id, sens, scope, title, content string
-		if err := rows.Scan(&id, &sens, &scope, &title, &content); err != nil {
+		var id, raw, scope, title, content string
+		if err := rows.Scan(&id, &raw, &scope, &title, &content); err != nil {
 			return nil, fmt.Errorf("embedmigration: shared block: %w", err)
 		}
-		s := backends.Sensitivity(sens)
+		s := backends.Sensitivity(raw)
 		if floor != nil {
 			s = floor(s, scope)
 		}

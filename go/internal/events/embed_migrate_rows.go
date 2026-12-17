@@ -203,8 +203,14 @@ func (s *Scheduler) checkMigrationRows(ctx context.Context, router *dream.Router
 		c.mu.Unlock()
 		switch {
 		case verdict == rowSpaceOther:
+			c.mu.Lock()
+			c.resetWaits()
+			c.mu.Unlock()
 			return detail, false
 		case verdict == rowSpaceUnmade && misses >= migrationRowMisses:
+			c.mu.Lock()
+			c.resetWaits()
+			c.mu.Unlock()
 			return fmt.Sprintf("model guard: backend %s could not be checked against the vectors this migration stored for %d cycles (%s) — "+
 				"its blocks wait; give it a block it may see stored by another row (its trust), fix what fails, or disarm it, then resume", b.Name, misses, detail), false
 		case verdict == rowSpaceSame:
@@ -216,12 +222,22 @@ func (s *Scheduler) checkMigrationRows(ctx context.Context, router *dream.Router
 	return "", true
 }
 
+// resetWaits starts the counts over: called with a pause, so that a resume
+// gives the rows their full time again (review of harrier wave 1c: the
+// counts stayed, and a resume paused again at once). Caller holds mu.
+func (c *migrationRowChecks) resetWaits() {
+	c.rootMisses = 0
+	for _, r := range c.rows {
+		r.wanted, r.misses = false, 0
+	}
+}
+
 // rootPresent is the check before anything is stored: rows other than
-// to_backend wait for its first vectors. While some wait, the cycles without
-// a stored vector are counted, and after migrationRowMisses the migration
-// pauses with the reason — to_backend is none of this instance's rows that
-// supply vectors, or it is one but does not serve (a disable profile, a
-// cooldown, a failing endpoint).
+// to_backend wait for its first vectors. While some waited in the last
+// cycle, the cycles without a stored vector are counted, and after
+// migrationRowMisses the migration pauses with the reason — to_backend is
+// none of this instance's rows that supply vectors, or it is one but does
+// not serve. The marks of the waiting rows are read and cleared each cycle.
 func (s *Scheduler) rootPresent(rows []backends.Backend) (string, bool) {
 	c := &s.migRows
 	c.mu.Lock()
@@ -229,6 +245,7 @@ func (s *Scheduler) rootPresent(rows []backends.Backend) (string, bool) {
 	waiting := false
 	for _, r := range c.rows {
 		waiting = waiting || r.wanted
+		r.wanted = false
 	}
 	if !waiting {
 		c.rootMisses = 0
@@ -237,11 +254,14 @@ func (s *Scheduler) rootPresent(rows []backends.Backend) (string, bool) {
 	if c.rootMisses++; c.rootMisses < migrationRowMisses {
 		return "", true
 	}
+	misses := c.rootMisses
+	c.resetWaits()
 	for i := range rows {
 		if rows[i].Name == c.toBackend {
 			return fmt.Sprintf("model guard: the first vectors of the migration come from its to_backend %s, which has supplied none for %d cycles while other rows wait "+
-				"(a disable profile, a cooldown or a failing endpoint keeps it out of the chain) — the other rows are checked against what it stored; let it serve, then resume",
-				c.toBackend, c.rootMisses), false
+				"(a lower priority or a later name than the rows that serve, its trust, a disable profile, a cooldown or a failing endpoint keeps it from the blocks) — "+
+				"the other rows are checked against what it stored; let it serve the first blocks, then resume",
+				c.toBackend, misses), false
 		}
 	}
 	return fmt.Sprintf("model guard: the first vectors of the migration come from its to_backend %s, which supplies none among this instance's rows "+
