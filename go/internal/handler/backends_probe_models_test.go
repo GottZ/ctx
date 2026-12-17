@@ -265,3 +265,72 @@ func TestEmbedCheckNamesCtxsOwnRefusal(t *testing.T) {
 		t.Errorf("no admitter: %q", got)
 	}
 }
+
+// probe "models" on an ollama row: the chat loads the model (one request,
+// carrying the row's declared window as a chain call does, so Ollama does not
+// reload the model at another one) and the window is read after it.
+func TestBackendTestModelsOnAnOllamaRow(t *testing.T) {
+	ollama := newModelStandIn(t, "ollama", []string{"qwen3:latest"}, nil)
+	ollama.runCtx = 4096
+	row := chatRow("chat", ollama.URL(), backends.ProtocolOllama, "qwen3")
+	got := probeManage(t, standInPool(row), nil, map[string]any{"action": "backend-test", "id": "chat", "data": map[string]any{"probe": "models"}})
+	if len(got.Models) != 1 || got.Models[0].Check != "ok" {
+		t.Fatalf("models = %+v", got.Models)
+	}
+	if got.Window == nil || got.Window.Tokens != 4096 || got.Window.Source != backends.WindowSourceOllamaPS {
+		t.Errorf("window = %+v, want 4096 from /api/ps of the model the probe loaded", got.Window)
+	}
+	if sent := ollama.numCtxSent(); len(sent) != 1 || sent[0] != 0 {
+		t.Errorf("chats = %v, want one, without num_ctx on a row that declares none", sent)
+	}
+
+	declared := newModelStandIn(t, "ollama", []string{"qwen3:latest"}, nil)
+	declared.runCtx = 16384
+	row = chatRow("chat", declared.URL(), backends.ProtocolOllama, "qwen3")
+	row.NumCtx = 16384
+	got = probeManage(t, standInPool(row), nil, map[string]any{"action": "backend-test", "id": "chat", "data": map[string]any{"probe": "models"}})
+	if sent := declared.numCtxSent(); len(sent) != 1 || sent[0] != 16384 {
+		t.Errorf("chats = %v, want one carrying the declared 16384", sent)
+	}
+	if got.Window == nil || got.Window.Declared != 16384 {
+		t.Errorf("window = %+v", got.Window)
+	}
+}
+
+// With pool.openrouter_window_ttl 0 the AUTO window is off, and an
+// openrouter row without num_ctx refuses like any other: it is named.
+func TestWindowlessSynthesisWarningOpenRouterWithoutAuto(t *testing.T) {
+	row := chatRow("or", "https://openrouter.ai/api", backends.ProtocolOpenAI, "m")
+	row.ProviderClass = backends.ProviderOpenRouter
+	off := NewManageHandler(nil, config.NewStore(&config.Config{Pool: config.PoolConfig{OpenRouterWindowTTL: 0}}), nil, nil, nil, nil, nil, nil)
+	if w := off.windowlessSynthesisWarning(context.Background(), &row); w == "" {
+		t.Error("openrouter row without AUTO and without num_ctx must be named")
+	}
+	on := NewManageHandler(nil, config.NewStore(&config.Config{Pool: config.PoolConfig{OpenRouterWindowTTL: 3600}}), nil, nil, nil, nil, nil, nil)
+	if w := on.windowlessSynthesisWarning(context.Background(), &row); w != "" {
+		t.Errorf("AUTO on: warning %q", w)
+	}
+}
+
+// A chat the server refuses is not sent twice: the window read after it
+// reuses its outcome instead of loading the model with a second chat.
+func TestBackendTestModelsSendsTheRefusedChatOnce(t *testing.T) {
+	ollama := newModelStandIn(t, "ollama", nil, []string{"all-minilm:latest"})
+	row := chatRow("chat", ollama.URL(), backends.ProtocolOllama, "all-minilm")
+	got := probeManage(t, standInPool(row), nil, map[string]any{"action": "backend-test", "id": "chat", "data": map[string]any{"probe": "models"}})
+	if len(got.Models) != 1 || got.Models[0].Check == "ok" {
+		t.Fatalf("models = %+v, want the refused chat", got.Models)
+	}
+	chats := 0
+	for _, r := range ollama.seen() {
+		if strings.HasPrefix(r, "POST /api/chat") {
+			chats++
+		}
+	}
+	if chats != 1 {
+		t.Errorf("chats sent = %d, want 1 (requests %v)", chats, ollama.seen())
+	}
+	if got.Window == nil || got.Window.Tokens != 0 || got.Window.Reason != "not_loaded" {
+		t.Errorf("window = %+v, want not_loaded", got.Window)
+	}
+}

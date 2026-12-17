@@ -97,10 +97,26 @@ func TestDiscoverWindowReadsTheServersWindow(t *testing.T) {
 				"GET /props?model=harrier-oss-v1-0.6b": llamaRouterPropsHarrier,
 			},
 			WindowDiscovery{Tokens: 24576, Source: WindowSourceLlamaCpp}},
-		{"llamacpp_single_server_any_name", ProtocolOpenAI, "whatever",
+		// A single-model llama.cpp server ignores ?model= and answers with the
+		// window of the one model it runs: that window is the row's only when
+		// the server names the row's model (#701 review: a chat row on a
+		// server that runs only harrier must not get harrier's window).
+		{"llamacpp_single_server_other_model", ProtocolOpenAI, "Qwen4-35B-A3B-Spark",
 			map[string]string{
-				"GET /v1/models":          `{"data":[{"id":"/models/q.gguf","meta":{"n_ctx_train":131072}}]}`,
-				"GET /props?model=whatever": `{"default_generation_settings":{"n_ctx":8192},"total_slots":4}`,
+				"GET /v1/models": `{"data":[{"id":"harrier-oss-v1-0.6b","meta":{"n_ctx_train":32768}}]}`,
+				"GET /props?model=Qwen4-35B-A3B-Spark": `{"default_generation_settings":{"n_ctx":24576},"total_slots":1,"model_alias":"harrier-oss-v1-0.6b"}`,
+			},
+			WindowDiscovery{Reason: "not_listed"}},
+		{"llamacpp_single_server_alias_names_the_model", ProtocolOpenAI, "qwen3",
+			map[string]string{
+				"GET /v1/models":        `{"data":[{"id":"/models/q.gguf","meta":{"n_ctx_train":131072}}]}`,
+				"GET /props?model=qwen3": `{"default_generation_settings":{"n_ctx":8192},"total_slots":4,"model_alias":"qwen3"}`,
+			},
+			WindowDiscovery{Tokens: 8192, Source: WindowSourceLlamaCpp}},
+		{"llamacpp_single_server_listed", ProtocolOpenAI, "qwen3",
+			map[string]string{
+				"GET /v1/models":        `{"data":[{"id":"qwen3","meta":{"n_ctx_train":131072}}]}`,
+				"GET /props?model=qwen3": `{"default_generation_settings":{"n_ctx":8192},"total_slots":4,"model_alias":"qwen3"}`,
 			},
 			WindowDiscovery{Tokens: 8192, Source: WindowSourceLlamaCpp}},
 		{"router_props_without_model_is_no_window", ProtocolOpenAI, "harrier-oss-v1-0.6b",

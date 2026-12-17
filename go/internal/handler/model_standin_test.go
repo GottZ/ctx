@@ -35,6 +35,10 @@ type modelStandIn struct {
 	maxModelLen     map[string]int // openai: /v1/models max_model_len
 	propsNCtx       map[string]int // openai: /props?model= n_ctx
 
+	// requireKey, when set, answers 401 to every request without
+	// "Authorization: Bearer <requireKey>", as a keyed engine does.
+	requireKey string
+
 	mu       sync.Mutex
 	loaded   map[string]bool
 	requests []string
@@ -102,6 +106,11 @@ func (m *modelStandIn) route(w http.ResponseWriter, r *http.Request) {
 	m.requests = append(m.requests, r.Method+" "+r.URL.Path+" "+req.Model)
 	m.mu.Unlock()
 	w.Header().Set("Content-Type", "application/json")
+	if m.requireKey != "" && r.Header.Get("Authorization") != "Bearer "+m.requireKey {
+		w.WriteHeader(http.StatusUnauthorized)
+		standInWrite(w, map[string]any{"error": "unauthorized"})
+		return
+	}
 	switch m.protocol + " " + r.Method + " " + r.URL.Path {
 	case "ollama POST /api/show":
 		name, ok := m.known(m.chat, req.Model)

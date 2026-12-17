@@ -24,6 +24,7 @@ import (
 	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/dispatch"
 	"github.com/GottZ/ctx/internal/llm"
+	"github.com/GottZ/ctx/internal/settings"
 )
 
 // askQuestion synthesizes one answer over the pool as it stands now.
@@ -129,6 +130,27 @@ func TestSeedWindowFileOnOpenAIAnswersAQuestion(t *testing.T) {
 	if got := sh.numCtxOf("chat-primary"); got != 24576 {
 		t.Fatalf("chat-primary num_ctx = %d, want llama.cpp's 24576", got)
 	}
+	assertAnswers(t, sh)
+}
+
+// A keyed server: the seed seals the key first and the window probe reaches
+// the server with it, so the window of a keyed engine is read too.
+func TestSeedWindowOfAKeyedServer(t *testing.T) {
+	sh := newSeedHarness(t, seedTestKeyHex, false)
+	vllm := newModelStandIn(t, "openai", []string{"qwen4"}, []string{"embed"})
+	vllm.maxModelLen["qwen4"] = 65536
+	vllm.requireKey = "sk-engine"
+	spec := `{"chat":{"host":"` + vllm.URL() + `","protocol":"openai","model":"qwen4","api_key":"sk-engine"},` +
+		`"embed":{"host":"` + vllm.URL() + `","protocol":"openai","model":"embed","api_key":"sk-engine"}}`
+	if out, err := sh.seed("--file", sh.specFile(spec)); err != nil {
+		t.Fatalf("seed: %v (%s)", err, out)
+	}
+	if got := sh.numCtxOf("chat-primary"); got != 65536 {
+		t.Fatalf("num_ctx = %d, want the keyed server's 65536", got)
+	}
+	// The question runs over a pool that resolves sealed keys, as ctxd's does
+	// (the harness pool resolves none).
+	sh.bp = backends.NewPool(sh.pool, settings.BackendSecretResolver(sh.pool))
 	assertAnswers(t, sh)
 }
 

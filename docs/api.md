@@ -611,7 +611,10 @@ an **unsaved** spec (`base_url`, `protocol`, `provider_class`, `model_map`,
 chat row. What is read per engine, and why the trained maximum is never the
 window, is in [operations — the chat row's window](operations.md#the-chat-rows-window).
 On an `ollama` row whose model is not loaded the probe loads it with the
-one-token chat first and adds its outcome as `check`. `backend-create` and
+one-token chat first and adds its outcome as `check`. On an `ollama` row that
+declares `num_ctx`, the probe's chat carries it, as a question's does (Ollama
+reloads a model whose window changes), so the reported window is the declared
+one: Ollama runs what ctx sends. `backend-create` and
 `backend-update` answer a warning for a row that serves `synthesis` without a
 window, where neither its class (`openrouter`) nor `pool.external_num_ctx_fallback`
 resolves one: every question through it would end in `synthesis failed`.

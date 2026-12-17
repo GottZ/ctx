@@ -138,10 +138,28 @@ func (h *ManageHandler) windowFallback(ctx context.Context) int {
 	return 0
 }
 
+// openRouterAuto reports whether the AUTO window of openrouter-class rows is
+// on for the caller (pool.openrouter_window_ttl > 0, the default); true
+// without a config store (unit rigs), as the default is.
+func (h *ManageHandler) openRouterAuto(ctx context.Context) bool {
+	if h.cfg == nil {
+		return true
+	}
+	if c := h.cfg.SnapshotForRequest(ctx); c != nil {
+		return c.Pool.OpenRouterWindowTTL > 0
+	}
+	return true
+}
+
 // probeModelsOf runs probe "models" over the row: one request per model and
 // kind, in role order. checks gets "model_<m>" for every chat model, the key
 // probe "chat" writes, so the older answer shape stays complete.
 func (h *ManageHandler) probeModelsOf(ctx context.Context, b *backends.Backend, checks map[string]string) ([]modelCheck, *windowReport) {
+	// One bound over every request of the probe, so the answer leaves before
+	// ctxd's 120 s WriteTimeout and the CLI's 120 s call budget even when
+	// several models load in turn: a request that meets it reads timeout.
+	ctx, cancel := context.WithTimeout(ctx, probeModelsBudget)
+	defer cancel()
 	var out []modelCheck
 	index := map[string]int{}
 	for _, role := range b.Roles {
@@ -224,9 +242,21 @@ func (h *ManageHandler) probeModelsOf(ctx context.Context, b *backends.Backend, 
 // 120 s call budget, so the answer still reaches the seed.
 const ollamaLoadTimeout = 90 * time.Second
 
-// loadChat is chatProbe's call with ollamaLoadTimeout.
+// probeModelsBudget bounds the whole of probe "models" (see probeModelsOf).
+const probeModelsBudget = 100 * time.Second
+
+// loadChat is chatProbe's call with ollamaLoadTimeout, carrying the row's
+// declared num_ctx as a chain call would (llm/chain.go): Ollama reloads a
+// model whose window changes, so a probe without it would reload the model at
+// Ollama's default and the next question at the declared window again. On a
+// row that declares a window, /api/ps then shows that window: what ctx sends
+// is what Ollama runs.
 func loadChat(ctx context.Context, b backends.Backend) (any, error) {
-	return llm.Chat(ctx, b, "You are a connectivity probe.", "Reply with: ok", llm.ProbeOptions(), ollamaLoadTimeout)
+	opts := llm.ProbeOptions()
+	if b.NumCtx > 0 {
+		opts.NumCtx = b.NumCtx
+	}
+	return llm.Chat(ctx, b, "You are a connectivity probe.", "Reply with: ok", opts, ollamaLoadTimeout)
 }
 
 // chatCheck sends the one-token probe of model on b under a dispatch lease
@@ -295,12 +325,12 @@ func capModelNames(list []string) []string {
 // windowlessSynthesisWarning names a row that serves synthesis without a
 // window, where nothing resolves one at runtime: every question through it
 // ends in `synthesis failed` (promptguard.ErrUndeclaredWindow, E10). An
-// openrouter-class row resolves its window per request (AUTO), and
-// pool.external_num_ctx_fallback plans every row without one; neither case
-// is named. "" = nothing to say.
+// openrouter-class row resolves its window per request (AUTO) while
+// pool.openrouter_window_ttl is on, and pool.external_num_ctx_fallback plans
+// every row without one; neither case is named. "" = nothing to say.
 func (h *ManageHandler) windowlessSynthesisWarning(ctx context.Context, b *backends.Backend) string {
-	if !b.HasRole(backends.RoleSynthesis) || b.NumCtx > 0 || b.ProviderClass == backends.ProviderOpenRouter ||
-		h.windowFallback(ctx) > 0 {
+	if !b.HasRole(backends.RoleSynthesis) || b.NumCtx > 0 ||
+		(b.ProviderClass == backends.ProviderOpenRouter && h.openRouterAuto(ctx)) || h.windowFallback(ctx) > 0 {
 		return ""
 	}
 	return b.Name + " serves synthesis and declares no context window (num_ctx), and pool.external_num_ctx_fallback " +

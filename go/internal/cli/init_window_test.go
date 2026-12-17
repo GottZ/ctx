@@ -1,6 +1,10 @@
 package cli
 
 import (
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -333,5 +337,80 @@ func TestSeedNamesAPresentChatRowWithoutAWindow(t *testing.T) {
 	declared := newInitMock(t, serverAdmin, rows(32768))
 	if _, err := run(declared); err != nil || len(declared.probes) != 0 {
 		t.Errorf("a declared window asks nothing: err %v, probes %v", err, declared.probes)
+	}
+}
+
+// runInit's closing verdict follows the backend step (#701): a pool init read
+// with a server-admin key and found unable to answer ends in "some steps need
+// attention", not "ready". Hooks and statusline are in place, no question.
+func TestRunInitIsNotReadyOverAPoolThatCannotAnswer(t *testing.T) {
+	t.Setenv("NO_COLOR", "1")
+	claudeDir := t.TempDir()
+	settings := `{"hooks":{` +
+		`"SubagentStart":[{"hooks":[{"type":"command","command":"` + hookCmdBrief + `"}]}],` +
+		`"SubagentStop":[{"hooks":[{"type":"command","command":"` + hookCmdPersist + `"}]}]},` +
+		`"statusLine":{"type":"command","command":"` + statuslineCmd2 + `"}}`
+	if err := os.WriteFile(filepath.Join(claudeDir, "settings.json"), []byte(settings), 0o600); err != nil {
+		t.Fatalf("settings.json: %v", err)
+	}
+	t.Setenv("CLAUDE_CONFIG_DIR", claudeDir)
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("CTX_KEY", strings.Repeat("ab", 32))
+	for _, c := range []struct {
+		name      string
+		reachable bool
+		want      string
+	}{
+		{"dead_chat_row", false, "some steps need attention"},
+		{"serving_pool", true, "[ok] ready"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			rows := []map[string]any{
+				{"id": "id-chat", "name": "chat-primary", "scope": "_global", "enabled": true, "num_ctx": 32768,
+					"base_url": "http://gpu:8000", "roles": []string{"synthesis", "chat"}},
+				{"id": "id-embed", "name": "embed-primary", "scope": "_global", "enabled": true,
+					"base_url": "http://gpu:8000", "roles": []string{"embed"}},
+			}
+			m := newInitMock(t, serverAdmin, rows)
+			m.reachable["id-chat"], m.reachable["id-embed"] = c.reachable, true
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/health" {
+					_, _ = w.Write([]byte(`{"status":"ok","services":{"database":"ok","embed":"ok","chat":"ok"}}`))
+					return
+				}
+				m.route(w, r)
+			}))
+			defer srv.Close()
+			t.Setenv("CTX_BASE_URL", srv.URL)
+			out := captureStdout(t, func() {
+				if err := runInit(true); err != nil {
+					t.Errorf("runInit: %v", err)
+				}
+			})
+			if !strings.Contains(out, c.want) || (c.want != "[ok] ready" && strings.Contains(out, "[ok] ready")) {
+				t.Errorf("want %q in the closing line:\n%s", c.want, out)
+			}
+		})
+	}
+}
+
+// A second synthesis row of the chain without a window: the budget refuses
+// the whole chain, so init names it although the head serves.
+func TestInitBackendsStepNamesAChainRowWithoutAWindow(t *testing.T) {
+	rows := []map[string]any{
+		{"id": "id-chat", "name": "chat-primary", "scope": "_global", "enabled": true, "num_ctx": 32768, "priority": 100,
+			"base_url": "http://gpu:8000", "roles": []string{"synthesis", "chat"}},
+		{"id": "id-chat2", "name": "chat-fallback", "scope": "_global", "enabled": true, "priority": 10,
+			"base_url": "http://gpu2:8000", "roles": []string{"synthesis"}},
+		{"id": "id-embed", "name": "embed-primary", "scope": "_global", "enabled": true,
+			"base_url": "http://gpu:8000", "roles": []string{"embed"}},
+	}
+	m := newInitMock(t, serverAdmin, rows)
+	m.reachable["id-chat"], m.reachable["id-embed"] = true, true
+	ask, _ := scriptedAsk(nil, "")
+	var outcome backendsOutcome
+	out := captureStdout(t, func() { outcome = runBackendsStep(m.client(), ask) })
+	if outcome != backendsBroken || !strings.Contains(out, "chat-fallback declares no context window") {
+		t.Errorf("outcome %v:\n%s", outcome, out)
 	}
 }

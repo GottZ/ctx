@@ -775,6 +775,18 @@ func probeSeedRoles(c *Client, rows []backendRow) backendsOutcome {
 				worse(backendsBroken)
 				continue
 			}
+			if want.role == backends.RoleSynthesis && res.Window != nil {
+				// The prompt budget refuses when ANY member of the chain has no
+				// window, not only its head (promptguard.ChainRuneBudget).
+				if others := windowlessChainRows(rows, row, res.Window.Fallback); len(others) > 0 {
+					parts = append(parts, fmt.Sprintf("%s: %s (a chain row without a window)", want.label, row.Name))
+					for _, o := range others {
+						hints = append(hints, noWindowHint(o, windowAnswer{}))
+					}
+					worse(backendsBroken)
+					continue
+				}
+			}
 			parts = append(parts, fmt.Sprintf("%s: %s", want.label, row.Name))
 		}
 	}
@@ -787,6 +799,21 @@ func probeSeedRoles(c *Client, rows []backendRow) backendsOutcome {
 		fmt.Println(indentHint(h))
 	}
 	return outcome
+}
+
+// windowlessChainRows are the serving _global synthesis rows besides head
+// that declare no window where nothing resolves one: every question walks a
+// chain they are members of, and the budget refuses the whole chain.
+func windowlessChainRows(rows []backendRow, head backendRow, fallback int) []backendRow {
+	var out []backendRow
+	for _, r := range rows {
+		if r.ID == head.ID || r.Scope != backends.GlobalScope || !r.servingEligible() || !r.hasRole(backends.RoleSynthesis) ||
+			r.Protocol == string(backends.ProtocolAnthropic) || windowSettled(r.NumCtx, r.ProviderClass, fallback) {
+			continue
+		}
+		out = append(out, r)
+	}
+	return out
 }
 
 // rowProbe is the part of a backend-test probe "models" answer init reads.

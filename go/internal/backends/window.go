@@ -21,7 +21,11 @@ package backends
 //   - openai wire (llama.cpp): GET /props?model=<model>,
 //     default_generation_settings.n_ctx — the window of ONE slot (ctx-size,
 //     divided by --parallel without a unified KV cache). The model parameter
-//     selects the model on a router and is ignored by a single-model server.
+//     selects the model on a router and is IGNORED by a single-model server,
+//     which answers with the window of the one model it runs: the answer
+//     counts only when /v1/models lists the row's model (or lists nothing),
+//     or /props names it as model_alias. A chat row pointed at a server that
+//     runs only harrier would otherwise be declared with harrier's window.
 //   - ollama wire: POST /api/show — the num_ctx the model's Modelfile sets
 //     (serving_context_length, or the num_ctx line of parameters); else
 //     GET /api/ps, context_length of the loaded model — what Ollama runs it
@@ -123,11 +127,17 @@ func engineWindow(ctx context.Context, b *Backend, base, model string) WindowDis
 		Settings struct {
 			NCtx int `json:"n_ctx"`
 		} `json:"default_generation_settings"`
+		ModelAlias string `json:"model_alias"`
 	}
 	propsReason := capGET(ctx, b, base+"/props?model="+url.QueryEscape(model), capEngineBodyCap, &props)
+	// The model the window belongs to is the row's: listed by the server, or
+	// named by /props itself, or the server lists nothing to tell.
+	ownModel := listed || props.ModelAlias == model || listReason != "" || len(list.Data) == 0
 	switch {
-	case propsReason == "" && props.Settings.NCtx > 0:
+	case propsReason == "" && props.Settings.NCtx > 0 && ownModel:
 		return WindowDiscovery{Tokens: props.Settings.NCtx, Source: WindowSourceLlamaCpp}
+	case propsReason == "" && props.Settings.NCtx > 0:
+		return WindowDiscovery{Reason: "not_listed"}
 	case propsReason == "":
 		return WindowDiscovery{Reason: "no_field"}
 	case listReason == "" && listed:
