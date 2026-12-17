@@ -145,7 +145,7 @@ func pageCostStatement(t *testing.T, pool, tp *pgxpool.Pool, tr *listTracer, c p
 	n := 10
 	switch c.kind {
 	case "compact":
-		_, _, err = store.SearchBlocksPage(ctx, tp, nil, "", c.scopes, "", nil, nil, 10, true, after, grants, nil, nil, nil)
+		_, _, err = store.SearchBlocksPage(ctx, tp, nil, "", c.scopes, "", nil, nil, 10, true, after, grants, nil, nil, nil, nil)
 		n = 11 // the probe row
 	case "full":
 		_, err = store.SearchBlocks(ctx, tp, nil, "", c.scopes, "", nil, 10, false, after, grants, nil, nil, nil)

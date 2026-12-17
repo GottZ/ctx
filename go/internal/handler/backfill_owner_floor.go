@@ -232,3 +232,29 @@ func (r *ownerFloors) foldEveryScope(ctx context.Context, db *pgxpool.Pool) erro
 	}
 	return nil
 }
+
+// searchCeilingFloor is the floor the sensitivity ceiling of POST /api/search
+// judges a block with: per read scope the higher of the floor the caller's
+// configuration sets (callerFloor, from the request's snapshot) and the floor
+// the configuration of the tenant that owns the scope sets — backfillFloor's
+// fold over the caller's read scopes, for the same reason: the read scopes
+// are not bound to the caller's tenant, and two keys of one tenant with
+// different home scopes can resolve different configurations, so a floor only
+// the owner set was not applied and a `public` ceiling answered a block the
+// owner had raised. The caller's floor stays in the fold, so the result only
+// ever raises. The cost is backfillFloor's for read scopes: one statement for
+// the owners, one for their floor rows when an owner is not the default
+// tenant, and config.Store's cached generations.
+//
+// An error leaves the caller no floor to apply (an owner's configuration that
+// did not build included); the search with a ceiling then answers no page.
+func searchCeilingFloor(ctx context.Context, cfg ConfigStore, db pgxdb.Querier, callerFloor config.ScopeFloor, readScopes []string) (config.ScopeFloor, error) {
+	r := &ownerFloors{cfg: cfg, ctx: ctx, floors: map[string]config.ScopeFloor{}, out: maps.Clone(callerFloor)}
+	if r.out == nil {
+		r.out = config.ScopeFloor{}
+	}
+	if err := r.foldReadScopes(ctx, db, readScopes); err != nil {
+		return nil, err
+	}
+	return r.out, nil
+}
