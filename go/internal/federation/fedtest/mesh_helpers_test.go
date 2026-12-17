@@ -230,6 +230,9 @@ type Instance struct {
 	balanced bool
 	// slots are the dispatcher slots per origin of a balanced instance.
 	slots map[string]int
+	// refusals counts the 429 answers of a balanced instance by kind and
+	// Retry-After ("peer-busy|2", "own-door|2"; refusalKey).
+	refusals map[string]int
 }
 
 // CtxRow is a ctx row of an instance and the instance it leads to.
@@ -402,11 +405,15 @@ func (i *Instance) serve(w http.ResponseWriter, r *http.Request) {
 		writeStatus(w, http.StatusOK)
 	case i.balanced && allLoop(attempts) && !llm.IsAdmissionError(err):
 		// The route's mapping of a walk that met loops only (oai
-		// mapAttemptFailure, F-W10): 508 federation_loop.
+		// mapAttemptFailure, F-W10): 508 federation_loop. A stand-in, like
+		// the 429 below: the mesh is no /v1 route, and the production
+		// mapping is pinned where it lives (oai TestMapAttemptFailureAllLoops,
+		// handler TestWriteAdmissionErrorTable, TestSetRejectRetryAfterPeerBusy).
 		oai.Write(w, oai.Error{Status: http.StatusLoopDetected, Type: oai.TypeServer, Code: oai.CodeFederationLoop, Message: "The request would pass a server it already passed."})
 	case llm.IsAdmissionError(err):
 		if i.balanced {
 			setRetryAfter(w, err)
+			i.noteRefusal(err, w.Header().Get("Retry-After"))
 		}
 		oai.Write(w, oai.Error{Status: http.StatusTooManyRequests, Type: oai.TypeRateLimit, Code: oai.CodeServerBusy, Message: "The server is busy."})
 	case errors.As(err, &se) && se.Code == http.StatusTooManyRequests:

@@ -40,6 +40,7 @@ func (m *Mesh) BalancedInstance(name string) *Instance {
 	i.mu.Lock()
 	i.balanced = true
 	i.slots = map[string]int{}
+	i.refusals = map[string]int{}
 	i.mu.Unlock()
 	return i
 }
@@ -190,17 +191,60 @@ func (s stepAcquirer) NextAt(ctx context.Context, chain []backends.Backend, i in
 	return s.adm().TryAcquireAt(ctx, chain, i, r, usable, terms(timeoutOf))
 }
 
+// ownDoorRetryAfter is the Retry-After of a balanced instance's refusal at
+// its own door (its wait budget ran out, or the non-blocking door found the
+// group full) — a step of dispatch.external_retry_after_steps, the stand-in
+// of the production dispatcher's value. 2 s, not the 5 s a busy answer
+// without Retry-After holds a row out (backends busyHintDefault): a
+// peer-busy refusal that carries 2 got it from the peers' answers over the
+// wire, through the walk (Onward.BusyError) — not from this fixture.
+const ownDoorRetryAfter = "2"
+
 // setRetryAfter is the Retry-After of a balanced instance's busy answer:
-// the peers' smallest for a peer-busy refusal, 1 s for its own wait budget
-// (the smallest step of dispatch.external_retry_after_steps).
+// the walk's for a peer-busy refusal (the production value of
+// Onward.BusyError, written like handler setRejectRetryAfter writes it),
+// ownDoorRetryAfter for its own door.
 func setRetryAfter(w http.ResponseWriter, err error) {
 	var re *dispatch.RejectionError
 	switch {
-	case errors.As(err, &re) && re.RetryAfter > 0:
-		w.Header().Set("Retry-After", strconv.Itoa(int((re.RetryAfter+time.Second-1)/time.Second)))
+	case errors.Is(err, dispatch.ErrPeerBusy):
+		if errors.As(err, &re) && re.RetryAfter > 0 {
+			w.Header().Set("Retry-After", strconv.Itoa(int((re.RetryAfter+time.Second-1)/time.Second)))
+		}
 	case errors.Is(err, errOverBudget), errors.Is(err, dispatch.ErrWouldBlock):
-		w.Header().Set("Retry-After", "1")
+		w.Header().Set("Retry-After", ownDoorRetryAfter)
 	}
+}
+
+// Kinds of a balanced instance's 429 (refusalKey).
+const (
+	refusalPeerBusy = "peer-busy"
+	refusalOwnDoor  = "own-door"
+)
+
+// noteRefusal counts one 429 of the instance by kind and Retry-After.
+func (i *Instance) noteRefusal(err error, retryAfter string) {
+	kind := refusalOwnDoor
+	if errors.Is(err, dispatch.ErrPeerBusy) {
+		kind = refusalPeerBusy
+	}
+	i.mu.Lock()
+	i.refusals[kind+"|"+retryAfter]++
+	i.mu.Unlock()
+}
+
+// refusalCounts is the count of every 429 of the instances by kind and
+// Retry-After ("peer-busy|2"; an empty Retry-After reads "peer-busy|").
+func refusalCounts(is ...*Instance) map[string]int {
+	out := map[string]int{}
+	for _, i := range is {
+		i.mu.RLock()
+		for k, n := range i.refusals {
+			out[k] += n
+		}
+		i.mu.RUnlock()
+	}
+	return out
 }
 
 // allLoop reports whether every wire attempt met a loop (and there was one).

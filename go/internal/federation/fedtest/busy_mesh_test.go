@@ -15,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -83,6 +84,33 @@ func (bm busyMesh) fire(t *testing.T, n int, deadline time.Duration) []sendResul
 	return out
 }
 
+// refusalsCarryRetryAfter: every 429 of the instances carries a Retry-After,
+// and every peer-busy refusal the one the peers' answers named over the
+// wire (ownDoorRetryAfter, carried through the walk by Onward.BusyError) —
+// not the 5 s default of an answer without one. With wantPeerBusy at least
+// one peer-busy refusal must have happened, or the check said nothing.
+func refusalsCarryRetryAfter(t *testing.T, wantPeerBusy bool, is ...*Instance) {
+	t.Helper()
+	ref := refusalCounts(is...)
+	t.Logf("429 answers of the instances by kind|Retry-After: %v", ref)
+	peerBusy := 0
+	for k, n := range ref {
+		kind, ra, _ := strings.Cut(k, "|")
+		switch {
+		case ra == "":
+			t.Errorf("%d %s answers without Retry-After", n, kind)
+		case kind == refusalPeerBusy && ra != ownDoorRetryAfter:
+			t.Errorf("%d peer-busy refusals with Retry-After %s, want %s — the peers' value over the wire", n, ra, ownDoorRetryAfter)
+		}
+		if kind == refusalPeerBusy {
+			peerBusy += n
+		}
+	}
+	if wantPeerBusy && peerBusy == 0 {
+		t.Error("no peer-busy refusal anywhere: the walk's Retry-After went unchecked")
+	}
+}
+
 // noRowPaused: no row of any instance in a cooldown, with a failure count or
 // a self-loop mark — busy and loop answers leave no pause.
 func (bm busyMesh) noRowPaused(t *testing.T) {
@@ -135,8 +163,63 @@ func TestBusyMeshAllBusy(t *testing.T) {
 			if calls > 4*n {
 				t.Errorf("%d instance calls for %d requests, want at most %d", calls, n, 4*n)
 			}
+			// Every 429 here is an instance's own door (the walk reaches
+			// its own busy engine after the busy peers, and the
+			// non-blocking door refuses): the peer-busy refusal's
+			// Retry-After is TestBusyMeshRelayAllBusy's.
+			refusalsCarryRetryAfter(t, false, bm.instances()...)
 			bm.noRowPaused(t)
 		})
+	}
+}
+
+// An instance without an engine of its own in front of A, B and C (an
+// ingress, a router; rows D→A, D→B, D→C of equal priority, egress local):
+// with every engine busy each request ends with D's peer-busy refusal —
+// every row it may ask answered busy —, and its Retry-After is the one the
+// peers' answers named over the wire, carried through the walk; no engine
+// runs, no row of D is paused, the busy peers carry the busy hint.
+func TestBusyMeshRelayAllBusy(t *testing.T) {
+	bm := newBusyMesh(t, Options{}, false, auth.KindCtxPeer, direct)
+	d := bm.m.BalancedInstance("D")
+	d.Consumer(busyClient, auth.KindApp, "credentials")
+	for _, to := range bm.instances() {
+		d.CtxRowVia(to, false, auth.KindCtxPeer, "")
+		to.Occupy(t)
+	}
+	const n = 12
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	res := make([]sendResult, n)
+	var wg sync.WaitGroup
+	for k := range res {
+		wg.Add(1)
+		go func(k int) {
+			defer wg.Done()
+			res[k] = bm.m.SendCtx(ctx, d, busyClient)
+		}(k)
+	}
+	wg.Wait()
+	for k, r := range res {
+		if r.err != nil || r.status != http.StatusTooManyRequests || r.retryAfter != ownDoorRetryAfter {
+			t.Errorf("request %d at D: status %d, Retry-After %q, err %v — want 429 with the peers' %s", k, r.status, r.retryAfter, r.err, ownDoorRetryAfter)
+		}
+	}
+	refusalsCarryRetryAfter(t, true, d)
+	if bm.engineHits() != 0 {
+		t.Fatalf("%d engine runs with every engine busy", bm.engineHits())
+	}
+	busy := 0
+	for _, s := range d.Pool.Status() {
+		if s.EffectiveState != "active" || s.ConsecutiveFails != 0 || s.CooldownRemaining != 0 {
+			t.Errorf("D row %s after the run: %+v — want no pause", s.Name, s)
+		}
+		if s.BusyRemaining > 0 {
+			busy++
+		}
+	}
+	if busy == 0 {
+		t.Error("no row of D carries a busy hint after every peer answered busy")
 	}
 }
 
@@ -243,7 +326,7 @@ func TestBusyMeshSelfRowLeavesTheChain(t *testing.T) {
 // ends the circle at the first instance it passes twice; (3) without one,
 // only the outermost attempt timeout (the disconnect cascade) ends it.
 func TestBusyMeshHeaderStrippingProxy(t *testing.T) {
-	run := func(t *testing.T, kind auth.ConsumerKind, ctxSlots int, opt Options) (int64, []sendResult) {
+	run := func(t *testing.T, kind auth.ConsumerKind, ctxSlots int, opt Options) (int64, []sendResult, time.Duration) {
 		t.Helper()
 		var proxyHits []func() int64
 		via := func(m *Mesh, _, to *Instance) string {
@@ -260,28 +343,32 @@ func TestBusyMeshHeaderStrippingProxy(t *testing.T) {
 				}
 			}
 		}
-		// One request at a time: the hops each request causes on its own.
+		// One request at a time: the hops each request causes on its own,
+		// and the longest any of them took.
 		var res []sendResult
+		var longest time.Duration
 		for k := 0; k < 3; k++ {
 			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+			start := time.Now()
 			res = append(res, bm.m.SendCtx(ctx, bm.instances()[k], busyClient))
+			longest = max(longest, time.Since(start))
 			cancel()
 		}
 		var n int64
 		for _, h := range proxyHits {
 			n += h()
 		}
-		return n, res
+		return n, res, longest
 	}
 	t.Run("peer keys: pathless peer is egress local", func(t *testing.T) {
-		hops, res := run(t, auth.KindCtxPeer, 0, Options{})
+		hops, res, _ := run(t, auth.KindCtxPeer, 0, Options{})
 		t.Logf("peer keys behind stripping proxies: %d proxied hops for 3 requests, answers %+v", hops, res)
 		if hops > 3*3 {
 			t.Fatalf("%d proxied hops for 3 requests, want at most one per ctx row of the entry (3 each)", hops)
 		}
 	})
 	t.Run("app keys with slots on the ctx rows", func(t *testing.T) {
-		hops, res := run(t, auth.KindApp, 1, Options{})
+		hops, res, _ := run(t, auth.KindApp, 1, Options{})
 		t.Logf("app keys, slots 1 on every ctx row: %d proxied hops for 3 requests, answers %+v", hops, res)
 		// Each instance passes a request on over a row whose one slot it
 		// holds; the circle ends at the first instance it reaches twice.
@@ -290,13 +377,30 @@ func TestBusyMeshHeaderStrippingProxy(t *testing.T) {
 		}
 	})
 	t.Run("app keys without a cap: only the attempt timeout", func(t *testing.T) {
-		hops, res := run(t, auth.KindApp, 0, Options{AttemptTimeout: time.Second})
-		t.Logf("app keys, no cap, attempt timeout 1s: %d proxied hops for 3 requests, answers %+v", hops, res)
-		for _, r := range res {
-			if r.err != nil {
-				t.Fatalf("a request did not end: %v", r.err)
+		// Nothing in the headers bounds the circle: the count of proxied
+		// calls is how many fit into the entry's attempt timeout (measured
+		// 2 370–3 368 for 3 requests, against 2 860–3 924 with busy as a
+		// stop — busy failover does not widen it). What the test holds is
+		// the bound itself: every request ends within the timeouts of its
+		// entry walk — the first, which starts the circle, with the
+		// timeout of its attempt (a STOP: the mesh's 503; /v1 answers
+		// upstream_timeout), the later ones refused for capacity (429)
+		// while the circle's busy answers still mark the rows.
+		const attempt = time.Second
+		hops, res, longest := run(t, auth.KindApp, 0, Options{AttemptTimeout: attempt})
+		t.Logf("app keys, no cap, attempt timeout 1s: %d proxied hops for 3 requests in at most %v each, answers %+v", hops, longest, res)
+		for k, r := range res {
+			switch {
+			case r.err != nil:
+				t.Fatalf("request %d did not end: %v", k, r.err)
+			case r.status != http.StatusTooManyRequests && r.status != http.StatusLoopDetected && r.status != http.StatusServiceUnavailable:
+				t.Errorf("request %d ended with %d, want 429, 508 or the timeout's 503", k, r.status)
 			}
+		}
+		// The entry walk has at most its three rows (engine, two ctx rows),
+		// each attempt bounded by the attempt timeout; slack for -race.
+		if bound := 3*attempt + 5*time.Second; longest > bound {
+			t.Errorf("a request took %v, want at most %v: the attempt timeout did not end the circle", longest, bound)
 		}
 	})
 }
-
