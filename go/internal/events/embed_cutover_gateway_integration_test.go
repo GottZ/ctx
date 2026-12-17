@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/GottZ/ctx/internal/backends"
+	"github.com/GottZ/ctx/internal/llmlog"
 	"github.com/GottZ/ctx/internal/testdb"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -141,6 +142,38 @@ func TestEmbedCutoverGatewayConsumers(t *testing.T) {
 		}
 		if len(res.GatewayAliases) != 1 || res.GatewayAliases[0].Alias != "embed" {
 			t.Errorf("result gateway aliases = %+v", res.GatewayAliases)
+		}
+	})
+
+	// Review of #644 (CodeRabbit T6): an alias name has up to 128
+	// characters, the usage rollup keeps the first 100 of it (migration
+	// 159). The calls of a longer name were never found, and its consumers
+	// passed the confirm unnamed. The call goes in through the request log,
+	// as the gateway writes it.
+	t.Run("an_alias_name_longer_than_the_rollup_keeps_counts_its_calls", func(t *testing.T) {
+		defer reset()
+		long := strings.Repeat("a", 101)
+		seedEmbeddingAlias(t, pool, long, "embed", true)
+		var consumer string
+		if err := pool.QueryRow(ctx, `INSERT INTO context_model_consumers (tenant_id, label) VALUES ($1::uuid, 'long-caller') RETURNING id::text`, tenant).Scan(&consumer); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := pool.Exec(ctx,
+			`INSERT INTO context_llm_log (pipeline, model, host, metadata, consumer_id)
+			 VALUES ($1, 'm', 'h', jsonb_build_object('gw', jsonb_build_object('alias', $2::text)), $3::uuid)`,
+			llmlog.PipelineGatewayEmbeddings, long, consumer); err != nil {
+			t.Fatal(err)
+		}
+		migID := seedConfirmReady(t, pool, 0)
+		aliases, err := GatewayEmbedAliases(ctx, pool)
+		if err != nil {
+			t.Fatalf("GatewayEmbedAliases: %v", err)
+		}
+		if len(aliases) != 1 || aliases[0].Calls30d != 1 {
+			t.Errorf("aliases = %+v, want the long alias with its one call", aliases)
+		}
+		if _, err := ConfirmEmbedMigration(ctx, pool, newBPool(), migID); !errors.Is(err, ErrConfirmGatewayConsumers) || !strings.Contains(err.Error(), "long-caller 1") {
+			t.Fatalf("confirm error = %v, want ErrConfirmGatewayConsumers naming long-caller", err)
 		}
 	})
 }

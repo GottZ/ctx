@@ -60,7 +60,10 @@ func (a GatewayEmbedAlias) Active() bool { return a.Enabled && a.Calls30d > 0 }
 // gatewayEmbedAliasesSQL reads every embedding alias of a moved role and, per
 // alias, the calls of each consumer in the window from the hourly usage
 // rollup (159): the rollup records the alias by name, so a tenant alias that
-// shares a name with a _global one shares its counts. Both tables are small
+// shares a name with a _global one shares its counts. It keeps the first 100
+// characters of the name (an alias name has up to 128), so the alias is
+// matched as the rollup holds it — aliases that share their first 100
+// characters share their counts (review of #644). Both tables are small
 // beside the corpus (aliases, consumers × hours).
 const gatewayEmbedAliasesSQL = `
 SELECT a.scope, a.name, a.role, a.enabled, c.label, u.calls, u.last_call
@@ -68,7 +71,7 @@ SELECT a.scope, a.name, a.role, a.enabled, c.label, u.calls, u.last_call
   LEFT JOIN LATERAL (
        SELECT consumer_id, sum(calls)::bigint AS calls, max(bucket_start) AS last_call
          FROM context_llm_usage_hourly
-        WHERE model_alias = a.name AND pipeline = $2 AND consumer_id IS NOT NULL
+        WHERE model_alias = left(a.name, 100) AND pipeline = $2 AND consumer_id IS NOT NULL
           AND bucket_start > now() - make_interval(days => $3)
         GROUP BY consumer_id) u ON true
   LEFT JOIN context_model_consumers c ON c.id = u.consumer_id
