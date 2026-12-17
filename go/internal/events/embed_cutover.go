@@ -809,6 +809,15 @@ func runConfirmSwapTx(ctx context.Context, db *pgxpool.Pool, migrationID string,
 		if err := probedRowsUnchanged(ctx, tx, probed, probes, row); err != nil {
 			return err
 		}
+		// (0c) The first move of the serving pointer binds the values in
+		// effect until now to from_model (migration 202). Before the swap
+		// touches context_blocks (issue #651, point 3): a type delete locks
+		// its type row and then reads context_blocks
+		// (store.DeleteBlockType), so the swap waits for the row while it
+		// holds nothing on context_blocks, and the delete goes through.
+		if err := bindFirstSwitch(ctx, tx, row.fromModel); err != nil {
+			return err
+		}
 		// (1) Cache flush FIRST (§4.9): the up-to-50k row deletes must not run
 		// under the later ACCESS-EXCLUSIVE lock on context_blocks — locks are
 		// taken at first touch, so ordering IS the lock-window control.
@@ -865,10 +874,7 @@ func runConfirmSwapTx(ctx context.Context, db *pgxpool.Pool, migrationID string,
 			return fmt.Errorf("%w (%d of %d)", ErrConfirmFlipRowCountMismatch, tag.RowsAffected(), len(targets))
 		}
 		// (4b) The serving pointer with the space (migration 202); the
-		// first move binds the values in effect until now to from_model.
-		if err := bindFirstSwitch(ctx, tx, row.fromModel); err != nil {
-			return err
-		}
+		// values of before were bound in (0c).
 		if err := embedmigration.SwitchServing(ctx, tx, row.toModel); err != nil {
 			return fmt.Errorf("embed-cutover: %w", err)
 		}
@@ -1183,6 +1189,13 @@ func runRollbackSwapTx(ctx context.Context, db *pgxpool.Pool, migrationID, reaso
 			return fmt.Errorf("%w (validated %s, now %s)", ErrRollbackTargetsChanged,
 				strings.Join(targetNames(targets), ","), strings.Join(targetNames(again), ","))
 		}
+		// A rollback that is the first move of the pointer (a confirm by a
+		// binary before 202) binds the values of before to to_model, before
+		// the swap touches context_blocks (issue #651, point 3; the
+		// confirm's step 0c).
+		if err := bindFirstSwitch(ctx, tx, row.toModel); err != nil {
+			return err
+		}
 		if _, err := tx.Exec(ctx, `DELETE FROM context_embed_cache`); err != nil {
 			return fmt.Errorf("embed-cutover: rollback cache flush: %w", err)
 		}
@@ -1231,9 +1244,6 @@ func runRollbackSwapTx(ctx context.Context, db *pgxpool.Pool, migrationID, reaso
 			if tag.RowsAffected() != int64(len(targets)) {
 				return fmt.Errorf("%w (%d of %d)", ErrRollbackUnflipRowCountMismatch, tag.RowsAffected(), len(targets))
 			}
-		}
-		if err := bindFirstSwitch(ctx, tx, row.toModel); err != nil {
-			return err
 		}
 		if err := embedmigration.SwitchServing(ctx, tx, row.fromModel); err != nil {
 			return fmt.Errorf("embed-cutover: rollback: %w", err)

@@ -19,7 +19,9 @@ const firstSwitchSource = "the guard thresholds in effect before the first re-em
 
 // bindFirstSwitch binds, inside a swap transaction and before the pointer
 // moves (migration 202), the cosine values that were in effect while no
-// model was named to the model the swap leaves.
+// model was named to the model the swap leaves. It runs before the swap
+// touches context_blocks (issue #651, point 3): it writes type rows, and a
+// type delete holds its row while it reads context_blocks.
 //
 // Until the pointer is first set nothing says which model the serving column
 // holds, and every value resolves as before 202: a type row's own
