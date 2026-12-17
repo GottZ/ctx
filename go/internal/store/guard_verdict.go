@@ -68,10 +68,10 @@ var guardVerdictTextKeys = []string{"guard_verdict", "guard_verdict_attempts", "
 // LLM verdict — never a text of the backend's, whose error answer can quote
 // the prompt (a 400 that echoes the input) or name an internal address
 // (review B2 of #635, round 2).
-var GuardVerdictDeferCodes = []string{"backend", "cut", "no_backend", "no_letter", "stale", "store"}
+var GuardVerdictDeferCodes = []string{"backend", "cut", "no_backend", "no_letter", "rejected", "stale", "store"}
 
 // guardVerdictDeferCodesSQL is GuardVerdictDeferCodes as a text[] literal.
-const guardVerdictDeferCodesSQL = `'{backend,cut,no_backend,no_letter,stale,store}'::text[]`
+const guardVerdictDeferCodesSQL = `'{backend,cut,no_backend,no_letter,rejected,stale,store}'::text[]`
 
 // GuardVerdictAttemptsMax is how many counted attempts a block waiting for
 // the guard's LLM verdict gets — an attempt counts only when a model was

@@ -14,6 +14,7 @@ import (
 	"github.com/GottZ/ctx/internal/blocktype"
 	"github.com/GottZ/ctx/internal/llm"
 	"github.com/GottZ/ctx/internal/llmlog"
+	"github.com/GottZ/ctx/internal/store"
 	"github.com/GottZ/ctx/internal/testdb"
 )
 
@@ -147,5 +148,42 @@ func TestGuardVerdictR4_F3_AnUnaskedBlockNeitherLeadsThePickNorWritesLogRows(t *
 	}
 	if n := logsAfter - logsBefore; n > *calls {
 		t.Errorf("%d llmlog rows for %d model calls: the waits without a backend wrote rows", n, *calls)
+	}
+}
+
+// TestGuardVerdictR4_ARefusedRequestIsGivenUpVisibly (comparison of #642):
+// a backend that refuses the request itself — 400, 413, 422, the same on
+// every retry of this pair — counts each attempt under its own reason
+// (rejected), so the block is given up after 16 and listed as exhausted,
+// instead of waiting for good under no_backend.
+func TestGuardVerdictR4_ARefusedRequestIsGivenUpVisibly(t *testing.T) {
+	ctx := context.Background()
+	set := blocktype.NewRegistry().Snapshot()
+	opts := GuardVerdictOptions{Batch: 10, Candidates: 3, EfSearch: 800}
+	for _, code := range []int{400, 413, 422} {
+		t.Run(http.StatusText(code), func(t *testing.T) {
+			pool := testdb.SetupTestDB(t)
+			gvSeed(t, pool)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.Copy(io.Discard, r.Body)
+				w.WriteHeader(code)
+				_, _ = io.WriteString(w, `{"error":"prompt is too long"}`)
+			}))
+			defer srv.Close()
+			r := gvR2HTTPRouter(srv.URL)
+			for i := 0; i < 20; i++ {
+				gvR2Due(t, pool, gvNew)
+				if _, err := RunGuardVerdicts(ctx, pool, r, set, []string{"private"}, opts); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if w := gvR2Waiting(t, pool, gvNew); w.attempts != 16 || w.deferred != "rejected" {
+				t.Fatalf("20 passes against %d: %+v — want 16 counted attempts, reason rejected", code, w)
+			}
+			l, err := store.GuardList(ctx, pool, []string{"private"}, "", "verdict_exhausted", nil, 50)
+			if err != nil || len(l) != 1 {
+				t.Fatalf("guard list verdict_exhausted: %+v (%v), want N", l, err)
+			}
+		})
 	}
 }

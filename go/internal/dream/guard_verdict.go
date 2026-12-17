@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"maps"
 	"slices"
 	"strings"
@@ -15,6 +16,7 @@ import (
 	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/blocktype"
 	"github.com/GottZ/ctx/internal/guard"
+	"github.com/GottZ/ctx/internal/httpx"
 	"github.com/GottZ/ctx/internal/llm"
 	"github.com/GottZ/ctx/internal/llmlog"
 	"github.com/GottZ/ctx/internal/promptguard"
@@ -336,6 +338,8 @@ func chainSent(attempts []llm.ChainAttempt) bool {
 // (guard.VerdictDeferReason): never the error's text.
 func verdictDeferReason(err error) guard.VerdictDeferReason {
 	switch {
+	case errors.Is(err, errVerdictRejected):
+		return guard.VerdictDeferRejected
 	case errors.Is(err, errVerdictCut):
 		return guard.VerdictDeferCut
 	case errors.Is(err, errVerdictNoAnswer):
@@ -343,6 +347,29 @@ func verdictDeferReason(err error) guard.VerdictDeferReason {
 	default:
 		return guard.VerdictDeferBackend
 	}
+}
+
+// errVerdictRejected: the backend refused the request itself (blockRejected).
+var errVerdictRejected = errors.New("dream: guard verdict: the backend refused the request")
+
+// blockRejected reports whether the call failed because of what it sent: an
+// HTTP 400, 413 or 422 — a malformed or too long request, the same on every
+// retry of this pair. The failover class does not tell it apart from a
+// misconfigured backend (bad_request covers 404 as well), so the status
+// decides; the sealed error keeps it (llm.SealedChatFunc). Such an attempt
+// counts — the block is given up visibly after guard.VerdictAttemptsMax —
+// while a refusal of the backend's own (401, 403, 404, a refused
+// connection, 429) only waits (review of #642's comparison).
+func blockRejected(err error) bool {
+	var se *httpx.StatusError
+	if !errors.As(err, &se) {
+		return false
+	}
+	switch se.Code {
+	case http.StatusBadRequest, http.StatusRequestEntityTooLarge, http.StatusUnprocessableEntity:
+		return true
+	}
+	return false
 }
 
 // errVerdictCut: the answer stopped at the token cap — no verdict.
@@ -481,7 +508,8 @@ func askVerdict(ctx context.Context, pool *pgxpool.Pool, r *Router, n, c *guard.
 	start := time.Now()
 	resp, served, attempts, err := r.chatSealed(ctx, backends.RoleDream, required, system, user, opts, guardVerdictTimeout)
 	sent = err == nil || chainSent(attempts)
-	if err == nil || modelAsked(attempts) {
+	rejected := blockRejected(err)
+	if err == nil || modelAsked(attempts) || rejected {
 		*asked = true
 	}
 	entry.Duration = time.Since(start)
@@ -494,6 +522,9 @@ func askVerdict(ctx context.Context, pool *pgxpool.Pool, r *Router, n, c *guard.
 		if resp.FinishReason != "" {
 			entry.Metadata["finish_reason"] = resp.FinishReason
 		}
+	}
+	if rejected {
+		return verdictAnswer{}, fmt.Errorf("%w: %w", errVerdictRejected, err)
 	}
 	if err != nil {
 		return verdictAnswer{}, fmt.Errorf("dream: guard verdict: %w", err)

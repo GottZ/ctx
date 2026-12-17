@@ -843,10 +843,16 @@ const (
 	// VerdictDeferStore: reading the pair or writing the verdict failed in
 	// the database.
 	VerdictDeferStore VerdictDeferReason = "store"
+	// VerdictDeferRejected: the backend refused the request itself — HTTP
+	// 400, 413 or 422, a prompt too long for the model: deterministic for
+	// this pair, so it counts and the block is given up after
+	// VerdictAttemptsMax attempts, visibly (verdict_exhausted), instead of
+	// waiting for good as if no backend were there.
+	VerdictDeferRejected VerdictDeferReason = "rejected"
 	// VerdictDeferNoBackend: no model was reached — the dream chain has no
 	// backend the pair's sensitivity admits, admission refused the call, or
-	// every attempt ended before a model could have got it (a refused
-	// connection, 401/403/404/400, a rate limit, a gateway error). Never
+	// every attempt ended at the backend before a model could have got it (a
+	// refused connection, 401/403/404, a rate limit, a gateway error). Never
 	// counted (review C3 of #635, round 3; F2 of its follow-up), but it
 	// doubles the pause as a wait (DeferVerdict).
 	VerdictDeferNoBackend VerdictDeferReason = "no_backend"

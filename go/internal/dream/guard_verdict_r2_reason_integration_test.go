@@ -68,7 +68,7 @@ func (l lockedWriter) Write(p []byte) (int, error) {
 	return l.w.Write(p)
 }
 
-var gvR2DeferCodes = map[string]bool{"backend": true, "cut": true, "no_backend": true, "no_letter": true, "stale": true, "store": true}
+var gvR2DeferCodes = map[string]bool{"backend": true, "cut": true, "no_backend": true, "no_letter": true, "rejected": true, "stale": true, "store": true}
 
 // TestGuardVerdictR2_B2_DeferredHoldsACodeOnly: a backend error lands on the
 // block as a fixed reason code — never the backend's text, which can carry the
