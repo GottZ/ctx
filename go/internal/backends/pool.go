@@ -1047,14 +1047,20 @@ type BackendStatus struct {
 	// share the role's load with it (balance.md). FixedOrder names per role
 	// the routable rows of its scope with the same priority and ANOTHER model
 	// for the role: they are not interchangeable and keep the fixed order by
-	// name. Both omitted when empty; both stay inside the row's scope, so a
-	// tenant-admin who sees the row sees only rows it may see.
+	// name. A row that resolves no model for a role is in neither, for that
+	// role, on either side (the walkers skip it). Both omitted when empty;
+	// both stay inside the row's scope, so a tenant-admin who sees the row
+	// sees only rows it may see.
 	SharesLoad map[string][]string `json:"shares_load,omitempty"`
 	FixedOrder map[string][]string `json:"fixed_order,omitempty"`
 }
 
 // balanceNotes fills SharesLoad and FixedOrder of the rows of one snapshot:
-// routable rows (enabled, not profile-disabled) only.
+// routable rows (enabled, not profile-disabled) only, and per role only rows
+// that resolve a model for it — the walkers skip a row without one (the
+// usable they hand to Balanced: llm.ChatChainVia, the embed walks, the /v1
+// walk, the web chat), so it neither shares the role's load nor keeps an
+// order with the rows that have one.
 func balanceNotes(snap *snapshot, out []BackendStatus) {
 	routable := func(b *Backend) bool { return b.Enabled && snap.disabledBy[b.ID] == "" }
 	for i := range snap.backends {
@@ -1064,9 +1070,13 @@ func balanceNotes(snap *snapshot, out []BackendStatus) {
 		}
 		for _, role := range b.Roles {
 			model := b.ModelFor(role).Model
+			if model == "" {
+				continue
+			}
 			for j := range snap.backends {
 				o := &snap.backends[j]
-				if j == i || !routable(o) || o.Scope != b.Scope || o.Priority != b.Priority || !o.HasRole(role) {
+				if j == i || !routable(o) || o.Scope != b.Scope || o.Priority != b.Priority || !o.HasRole(role) ||
+					o.ModelFor(role).Model == "" {
 					continue
 				}
 				if o.ModelFor(role).Model == model {

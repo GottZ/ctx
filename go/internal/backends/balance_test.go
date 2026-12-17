@@ -244,3 +244,29 @@ func TestStatusNamesBalancePeers(t *testing.T) {
 		t.Fatalf("d/e/f must share with nobody: %v %v %v", byName["d"].SharesLoad, byName["e"].SharesLoad, byName["f"].SharesLoad)
 	}
 }
+
+// A row that resolves no model for a role is skipped by every walker of the
+// role (llm.ChatChainVia's usable, Balanced's usable): the status names it
+// neither as sharing the role's load nor as keeping a fixed order with it —
+// not for itself, not as a peer of a row that has a model.
+func TestStatusSkipsRowsWithoutModelForRole(t *testing.T) {
+	chatRow := func(id, name, model string) Backend {
+		b := Backend{ID: id, Name: name, Trust: TrustFull, Roles: []string{RoleChat}, Priority: 50, Enabled: true,
+			Scope: GlobalScope}
+		if model != "" {
+			b.ModelMap = map[string]ModelSpec{RoleChat: {Model: model}}
+		}
+		return b
+	}
+	p := seedPool([]Backend{chatRow("1", "a", ""), chatRow("2", "b", ""), chatRow("3", "c", "m")})
+	byName := map[string]BackendStatus{}
+	for _, s := range p.Status() {
+		byName[s.Name] = s
+	}
+	for _, n := range []string{"a", "b", "c"} {
+		if s := byName[n]; len(s.SharesLoad[RoleChat]) != 0 || len(s.FixedOrder[RoleChat]) != 0 {
+			t.Errorf("%s: shares_load %v, fixed_order %v — a row without a model for chat is no peer and has none",
+				n, s.SharesLoad[RoleChat], s.FixedOrder[RoleChat])
+		}
+	}
+}
