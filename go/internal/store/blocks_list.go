@@ -260,7 +260,11 @@ func listIndexReady(ctx context.Context, pool *pgxpool.Pool) (listIndexes, error
 // that may walk.
 func searchStatement(ctx context.Context, pool *pgxpool.Pool, p searchParams) (string, []any, error) {
 	var ix listIndexes
-	if p.Query == "" && listMayWalk(p.Tags, p.TagsAll, p.Types, p.Cluster) {
+	// A sensitivity ceiling is not a range either index delivers: like
+	// tags and types it can keep a handful of a scope's rows, and an arm would
+	// then walk the scope's whole range to find them (listWalks' rule), so the
+	// listing keeps the statement before 195 while the filter is set.
+	if p.Query == "" && p.Sensitivity == nil && listMayWalk(p.Tags, p.TagsAll, p.Types, p.Cluster) {
 		var err error
 		if ix, err = listIndexReady(ctx, pool); err != nil {
 			return "", nil, err
@@ -272,7 +276,7 @@ func searchStatement(ctx context.Context, pool *pgxpool.Pool, p searchParams) (s
 
 // searchStatementFor is searchStatement for a known reading of the indexes.
 func searchStatementFor(p searchParams, ix listIndexes) (string, []any) {
-	if p.Query == "" && listWalks(ix, p.Category, p.Tags, p.TagsAll, p.Types, p.Cluster) {
+	if p.Query == "" && p.Sensitivity == nil && listWalks(ix, p.Category, p.Tags, p.TagsAll, p.Types, p.Cluster) {
 		return browseIndexSQL(p)
 	}
 	return searchBlocksSQL(p)

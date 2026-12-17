@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/http"
 
+	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/blocktype"
 	"github.com/GottZ/ctx/internal/store"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -73,6 +74,16 @@ type searchRequest struct {
 	// is byte-identical to the time before C6, when an unknown JSON key was
 	// simply dropped by the decoder.
 	Cluster string `json:"cluster"`
+	// Sensitivity is the optional CEILING on a block's effective sensitivity
+	// Absent = no filter, and the answer is
+	// the one this route answered before the feature. Given, the store applies
+	// it in SQL together with the caller's scope floor: a block's effective
+	// level is max(block.sensitivity, floor[scope]), and a block above the
+	// ceiling never enters the page. Order: public < internal < personal <
+	// credentials (backends/trust.go), so `internal` answers public and
+	// internal. An unknown name is a caller error (400), never a silent
+	// widening to "everything".
+	Sensitivity *string `json:"sensitivity"`
 }
 
 // coreArgs maps the decoded body onto the argument set both search transports
@@ -150,6 +161,24 @@ func (h *SearchHandler) HandleSearch(w http.ResponseWriter, r *http.Request) {
 	// search surfaces (searchLimit); the effective value is echoed in `filters`.
 	limit := searchLimit(req.Limit)
 
+	// Sensitivity ceiling. Validated HERE, so a
+	// bad name is the 400 that names the four levels instead of a store error;
+	// the floor rides along from the SAME snapshot taken above (the one the
+	// rate limit and the facet gate came from), because the store applies
+	// max(block.sensitivity, floor[scope]) in the filter statement.
+	var sensitivity *store.SearchSensitivityCeiling
+	if req.Sensitivity != nil {
+		level := backends.Sensitivity(*req.Sensitivity)
+		if !backends.ValidSensitivity(level) {
+			writeJSON(w, http.StatusBadRequest, map[string]any{
+				"success": false,
+				"error":   "sensitivity must be one of public, internal, personal, credentials",
+			})
+			return
+		}
+		sensitivity = &store.SearchSensitivityCeiling{Max: level, Floor: cfgSnap.Pool.ScopeSensitivityFloor}
+	}
+
 	// Keyset cursor (W7), read by the core (searchCursorOf): a cursor with a
 	// zero/empty position is page 1, an after_id that is not a block id is a
 	// 400 (it used to reach the uuid bind and answer 500). The FTS path ignores
@@ -167,6 +196,10 @@ func (h *SearchHandler) HandleSearch(w http.ResponseWriter, r *http.Request) {
 	// The C6 flag rides in as a VALUE out of the ONE snapshot taken above — the
 	// core must never take a second one (search_core.go, searchArgs.FacetEnabled).
 	a := req.coreArgs(limit, compact, after, cfgSnap.ClusterOps.FacetEnabled, cfgSnap.Search.LeaveOutNeverRanked)
+	// The ceiling is not part of coreArgs' shared vocabulary: only this route
+	// offers it today (the MCP tool keeps its argument set), so it is set here
+	// rather than as a nil-able parameter every transport has to pass.
+	a.Sensitivity = sensitivity
 	page, err := executeSearch(ctx, h.pool, h.typeSnapshot(ctx), authResult, a)
 	if err != nil {
 		var rejected *searchRejected
@@ -248,6 +281,12 @@ func (h *SearchHandler) HandleSearch(w http.ResponseWriter, r *http.Request) {
 	// request without it answers the filters object it answered before.
 	if len(req.TagsAll) > 0 {
 		filters["tags_all"] = req.TagsAll
+	}
+	// The sensitivity ceiling is echoed only when it was APPLIED — a
+	// request without the field keeps the filters object it answered before,
+	// and the echo names the ceiling that ran, never a wider one.
+	if sensitivity != nil {
+		filters["sensitivity"] = string(sensitivity.Max)
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{

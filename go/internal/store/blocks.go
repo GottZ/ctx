@@ -29,19 +29,19 @@ import (
 
 // Block represents a full context_blocks row.
 type Block struct {
-	ID          string            `json:"id"`
-	Category    string            `json:"category"`
-	Tags        []string          `json:"tags"`
-	Title       string            `json:"title"`
-	Content     string            `json:"content"`
-	Metadata    map[string]any    `json:"metadata"`
-	Scope       string            `json:"scope"`
-	GuardStatus string            `json:"guard_status,omitempty"`
+	ID          string         `json:"id"`
+	Category    string         `json:"category"`
+	Tags        []string       `json:"tags"`
+	Title       string         `json:"title"`
+	Content     string         `json:"content"`
+	Metadata    map[string]any `json:"metadata"`
+	Scope       string         `json:"scope"`
+	GuardStatus string         `json:"guard_status,omitempty"`
 	// Sensitivity + SensitivitySource (M055, F3-P3): trust-gate classification.
 	// Only the paths that RETURN the columns fill them (upsert/update/get);
 	// older list shapes leave them empty (omitempty).
-	Sensitivity       string    `json:"sensitivity,omitempty"`
-	SensitivitySource string    `json:"sensitivity_source,omitempty"`
+	Sensitivity       string `json:"sensitivity,omitempty"`
+	SensitivitySource string `json:"sensitivity_source,omitempty"`
 	// TypeName/LifecycleState/TypeSource (WF T10, design/01 §7-T10): the two
 	// block-type axes + provenance go wire-visible. Wire name for type_name
 	// is `type` — the registry vocabulary the UI badges consume; type_source
@@ -67,7 +67,7 @@ type Block struct {
 	// which omitempty turns into an ABSENT key: no statement, rather than the
 	// positive claim "trusted". Write paths pass nil for exactly that reason —
 	// their answer keeps its pre-V-11 bytes.
-	Untrusted      bool   `json:"untrusted,omitempty"`
+	Untrusted bool `json:"untrusted,omitempty"`
 	// UntrustedOrigin is the first type marked retrieval.untrusted that a
 	// re-type took this block out of (issue #280, migration 174): the text came
 	// from an agent session — tool output, a transcript, a distillate — and the
@@ -87,9 +87,9 @@ type Block struct {
 	// return live rows only, and DeleteBlock's RETURNING does not fill it —
 	// which omitempty turns into an ABSENT key: no existing response changes
 	// its bytes.
-	Archived    bool              `json:"archived,omitempty"`
-	CreatedAt   time.Time         `json:"created_at"`
-	UpdatedAt   time.Time         `json:"updated_at"`
+	Archived  bool      `json:"archived,omitempty"`
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
 	// written is what the content write that returned this block hands its
 	// temporal afterwork (RefreshBlockTemporal, issue #434): the content it
 	// stored and the dates it computed from that content for content_times.
@@ -269,52 +269,52 @@ func sensRankSQL(expr string) string {
 
 // BlockPreview is a compact search result (no full content).
 type BlockPreview struct {
-	ID             string    `json:"id"`
-	Category       string    `json:"category"`
-	Tags           []string  `json:"tags"`
-	Title          string    `json:"title"`
-	ContentPreview string    `json:"content_preview,omitempty"`
-	ContentLength  int       `json:"content_length,omitempty"`
-	Content        string    `json:"content,omitempty"`
+	ID             string         `json:"id"`
+	Category       string         `json:"category"`
+	Tags           []string       `json:"tags"`
+	Title          string         `json:"title"`
+	ContentPreview string         `json:"content_preview,omitempty"`
+	ContentLength  int            `json:"content_length,omitempty"`
+	Content        string         `json:"content,omitempty"`
 	Metadata       map[string]any `json:"metadata,omitempty"`
-	Scope          string    `json:"scope"`
+	Scope          string         `json:"scope"`
 	// Sensitivity is the trust-gate level (M055) for the W6 list badge.
 	// SearchBlocks selects the column (both the compact and full SELECT) and
 	// scans it here; older callers that don't select it leave it "" (omitempty).
-	Sensitivity    string    `json:"sensitivity,omitempty"`
+	Sensitivity string `json:"sensitivity,omitempty"`
 	// Type axes (WF T10): filled by SearchBlocks + RecentBlocks; callers
 	// whose SELECT doesn't return them leave "" (omitempty).
-	TypeName       string    `json:"type,omitempty"`
-	LifecycleState string    `json:"lifecycle_state,omitempty"`
-	TypeSource     string    `json:"type_source,omitempty"`
+	TypeName       string `json:"type,omitempty"`
+	LifecycleState string `json:"lifecycle_state,omitempty"`
+	TypeSource     string `json:"type_source,omitempty"`
 	// Untrusted is retrieval.untrusted of TypeName — see Block.Untrusted for
 	// what it means and why a nil registry set leaves the key absent.
-	Untrusted      bool      `json:"untrusted,omitempty"`
+	Untrusted bool `json:"untrusted,omitempty"`
 	// UntrustedOrigin — see Block.UntrustedOrigin. Filled by SearchBlocks
 	// (compact and full) and RecentBlocks; "" stays absent.
-	UntrustedOrigin string   `json:"untrusted_origin,omitempty"`
-	Score          float64   `json:"score,omitempty"`
-	UpdatedAt      time.Time `json:"updated_at"`
+	UntrustedOrigin string    `json:"untrusted_origin,omitempty"`
+	Score           float64   `json:"score,omitempty"`
+	UpdatedAt       time.Time `json:"updated_at"`
 	// CreatedAt is selected by every statement that fills this struct
 	// (SearchBlocks compact and full, RecentBlocks). `omitzero`, not
 	// `omitempty`: omitempty never drops a struct value, so a statement that
 	// left the column out would answer year 1 as if it were a date (#205).
-	CreatedAt      time.Time `json:"created_at,omitzero"`
+	CreatedAt time.Time `json:"created_at,omitzero"`
 }
 
 // BlockMeta is a lightweight listing entry (no content, no metadata).
 type BlockMeta struct {
-	ID        string    `json:"id"`
-	Title     string    `json:"title"`
-	Category  string    `json:"category"`
-	Tags      []string  `json:"tags"`
-	Scope     string    `json:"scope"`
+	ID       string   `json:"id"`
+	Title    string   `json:"title"`
+	Category string   `json:"category"`
+	Tags     []string `json:"tags"`
+	Scope    string   `json:"scope"`
 	// Type axes (WF T10): filled by ListMeta; the ResolveBlockID matches
 	// shape doesn't select them ("" + omitempty keeps its wire unchanged).
-	TypeName       string `json:"type,omitempty"`
-	LifecycleState string `json:"lifecycle_state,omitempty"`
-	TypeSource     string `json:"type_source,omitempty"`
-	UpdatedAt time.Time `json:"updated_at"`
+	TypeName       string    `json:"type,omitempty"`
+	LifecycleState string    `json:"lifecycle_state,omitempty"`
+	TypeSource     string    `json:"type_source,omitempty"`
+	UpdatedAt      time.Time `json:"updated_at"`
 }
 
 // CategoryCount holds a category name and its block count.
@@ -325,25 +325,25 @@ type CategoryCount struct {
 
 // Stats holds aggregate context store statistics.
 type Stats struct {
-	TotalBlocks      int    `json:"total_blocks"`
-	TotalCategories  int    `json:"total_categories"`
-	OldestEntry      *time.Time `json:"oldest_entry"`
-	NewestEntry      *time.Time `json:"newest_entry"`
-	DBSize           string `json:"db_size"`
+	TotalBlocks     int        `json:"total_blocks"`
+	TotalCategories int        `json:"total_categories"`
+	OldestEntry     *time.Time `json:"oldest_entry"`
+	NewestEntry     *time.Time `json:"newest_entry"`
+	DBSize          string     `json:"db_size"`
 }
 
 // GuardListItem represents a flagged block in the guard list.
 type GuardListItem struct {
-	ID           string  `json:"id"`
-	Title        string  `json:"title"`
-	Category     string  `json:"category"`
-	Scope        string  `json:"scope"`
-	Type         string  `json:"type_name"`
-	GuardStatus  string  `json:"guard_status"`
-	Similarity   *string `json:"similarity"`
-	MatchedID    *string `json:"matched_id"`
-	MatchedTitle *string `json:"matched_title"`
-	CheckedAt    *string `json:"checked_at"`
+	ID           string    `json:"id"`
+	Title        string    `json:"title"`
+	Category     string    `json:"category"`
+	Scope        string    `json:"scope"`
+	Type         string    `json:"type_name"`
+	GuardStatus  string    `json:"guard_status"`
+	Similarity   *string   `json:"similarity"`
+	MatchedID    *string   `json:"matched_id"`
+	MatchedTitle *string   `json:"matched_title"`
+	CheckedAt    *string   `json:"checked_at"`
 	UpdatedAt    time.Time `json:"updated_at"`
 }
 
@@ -1818,12 +1818,12 @@ func archiveSupersedesSource(ctx context.Context, pool *pgxpool.Pool, op, id str
 
 // UpdateBlockData holds the fields that can be updated on a block.
 type UpdateBlockData struct {
-	Category *string         `json:"category,omitempty"`
-	Title    *string         `json:"title,omitempty"`
-	Content  *string         `json:"content,omitempty"`
-	Tags     []string        `json:"tags,omitempty"`
-	Metadata map[string]any  `json:"metadata,omitempty"`
-	Scope    *string         `json:"scope,omitempty"`
+	Category *string        `json:"category,omitempty"`
+	Title    *string        `json:"title,omitempty"`
+	Content  *string        `json:"content,omitempty"`
+	Tags     []string       `json:"tags,omitempty"`
+	Metadata map[string]any `json:"metadata,omitempty"`
+	Scope    *string        `json:"scope,omitempty"`
 	// Sensitivity reclassifies the block (sensitivity_source becomes
 	// 'manual'). A DOWNGRADE below the current level requires
 	// ConfirmSensitivityDowngrade — same friction as a backend trust
@@ -2628,6 +2628,67 @@ const SearchMaxLimit = 50
 // SearchDefaultLimit is the page size of a search without a positive limit.
 const SearchDefaultLimit = 10
 
+// SearchSensitivityCeiling is the optional `sensitivity` filter of a search
+// — a CEILING on a block's EFFECTIVE
+// sensitivity, applied in the statement — never as a filter over rows the
+// caller already paginated, which would break `limit`, `after` and `compact`.
+//
+// Max is the strictest level the caller accepts. The order is the one of
+// backends.Sensitivity (trust.go): public 0, internal 1, personal 2,
+// credentials 3, a HIGHER rank being the STRICTER level — so `internal`
+// answers ranks 0..1 and refuses personal/credentials. That is the reading the
+// export needs (`ctx pack export --sensitivity public`: "Default:
+// public, härter geht nicht") and it is fail-closed: a caller that asks for
+// public is never handed a more sensitive block.
+//
+// Floor is the per-scope minimum (config pool.scope_sensitivity_floor, handed
+// in as the plain map so this package does not import config). A block's
+// effective level is max(block.sensitivity, floor[scope]) — the rule of
+// config.ScopeFloor.Apply — so a `public` block in a scope floored to
+// `internal` counts as internal and falls out of a `public` ceiling. The floor
+// is applied in the SAME SQL: the export's page must be decided by the server,
+// not by the client dropping rows afterwards.
+type SearchSensitivityCeiling struct {
+	Max   backends.Sensitivity
+	Floor map[string]backends.Sensitivity
+}
+
+// sensitivityRankSQL maps a sensitivity expression to its numeric rank, the
+// order of backends.Sensitivity (trust.go: public 0, internal 1, personal 2,
+// credentials 3). An unknown or empty value ranks 3 — credentials, fail-closed
+// — exactly as backends.Sensitivity.Rank does. The DDL CHECK makes that
+// unreachable from the database; it stays because the Go side stays closed too.
+func sensitivityRankSQL(expr string) string {
+	return `CASE ` + expr + ` WHEN 'public' THEN 0 WHEN 'internal' THEN 1 WHEN 'personal' THEN 2 ELSE 3 END`
+}
+
+// floorArrays flattens the scope floor into the two parallel bind arrays the
+// ceiling predicate reads. Scopes are sorted so one floor map always produces
+// one statement (map iteration order is not a statement property).
+func floorArrays(floor map[string]backends.Sensitivity) (scopes, levels []string) {
+	scopes = make([]string, 0, len(floor))
+	for s := range floor {
+		scopes = append(scopes, s)
+	}
+	slices.Sort(scopes)
+	levels = make([]string, len(scopes))
+	for i, s := range scopes {
+		levels[i] = string(floor[s])
+	}
+	return scopes, levels
+}
+
+// sensitivityCeilingSQL is the ceiling predicate over a row of context_blocks:
+// GREATEST(rank(block.sensitivity), rank(floor of the block's scope, 'public'
+// when the scope has none)) <= rank(Max). The floor lookup is an array index
+// into the two bind arrays, not a join: the map is tiny and the predicate stays
+// per-row cheap (no per-row subquery plan).
+func sensitivityCeilingSQL(scopesArg, levelsArg, ceilingArg string) string {
+	floorExpr := fmt.Sprintf(`COALESCE((%s::text[])[array_position(%s::text[], scope)], 'public')`, levelsArg, scopesArg)
+	return fmt.Sprintf(`GREATEST(%s, %s) <= %s`,
+		sensitivityRankSQL("sensitivity"), sensitivityRankSQL(floorExpr), ceilingArg)
+}
+
 // SearchBlocks performs a lightweight search with optional FTS, category, and tag filters.
 // Uses precomputed ts_de tsvector for FTS ranking.
 //
@@ -2672,11 +2733,18 @@ func SearchBlocks(ctx context.Context, pool *pgxpool.Pool, set *blocktype.Set, q
 // tagsAll (#219) is the containment filter beside the overlap of tags: a row
 // carries every one of them. nil/empty = no filter. SearchBlocks has no such
 // argument; its one caller (the chat ctx_search tool) offers no such field.
-func SearchBlocksPage(ctx context.Context, pool *pgxpool.Pool, set *blocktype.Set, query string, readScopes []string, category string, tags, tagsAll []string, limit int, compact bool, after *SearchCursor, grantedBlockIDs []string, types []string, typesExclude []string, cluster *string) (rows []BlockPreview, more bool, err error) {
+//
+// sens is the optional sensitivity ceiling. nil is the statement this
+// function ran before the feature, argument for argument — the unfiltered
+// route is untouched. Set, the ceiling and the scope floor are bind parameters
+// of the SAME statement, so the page (its `limit`, its keyset `after`, its
+// probe row) is decided by the database.
+func SearchBlocksPage(ctx context.Context, pool *pgxpool.Pool, set *blocktype.Set, query string, readScopes []string, category string, tags, tagsAll []string, limit int, compact bool, after *SearchCursor, grantedBlockIDs []string, types []string, typesExclude []string, cluster *string, sens *SearchSensitivityCeiling) (rows []BlockPreview, more bool, err error) {
 	return searchBlocks(ctx, pool, set, searchParams{
 		Query: query, ReadScopes: readScopes, Category: category, Tags: tags, TagsAll: tagsAll,
 		Limit: limit, Compact: compact, After: after, GrantedBlockIDs: grantedBlockIDs,
 		Types: types, TypesExclude: typesExclude, Cluster: cluster, ProbeNext: true,
+		Sensitivity: sens,
 	})
 }
 
@@ -2717,6 +2785,9 @@ type searchParams struct {
 	Types           []string
 	TypesExclude    []string
 	Cluster         *string
+	// Sensitivity is the optional ceiling filter (SearchSensitivityCeiling).
+	// nil = no filter, and the statement is the one before the feature.
+	Sensitivity *SearchSensitivityCeiling
 	// ProbeNext asks the browse path for one row past the page
 	// (SearchBlocksPage). Inert on the full-text path.
 	ProbeNext bool
@@ -2830,6 +2901,20 @@ func searchBlocksSQL(p searchParams) (string, []any) {
 			fmt.Sprintf("id IN (%s)", clustersql.TopicMemberSubquery(fmt.Sprintf("$%d", argIdx), "$1")))
 		args = append(args, *p.Cluster)
 		argIdx++
+	}
+
+	// Sensitivity ceiling: the EFFECTIVE level
+	// max(block.sensitivity, floor[scope]) must be at or below the ceiling. It
+	// is a WHERE conjunct like every other filter — the page, its LIMIT, its
+	// keyset cursor and its probe row are decided by the database, not by a
+	// client that drops rows from an already paginated answer. Three binds: the
+	// floor's scopes, its levels (parallel, sorted) and the ceiling rank.
+	if p.Sensitivity != nil {
+		scopes, levels := floorArrays(p.Sensitivity.Floor)
+		whereClauses = append(whereClauses, sensitivityCeilingSQL(
+			fmt.Sprintf("$%d", argIdx), fmt.Sprintf("$%d", argIdx+1), fmt.Sprintf("$%d::int", argIdx+2)))
+		args = append(args, scopes, levels, p.Sensitivity.Max.Rank())
+		argIdx += 3
 	}
 
 	// Keyset cursor (block-workbench W7). Only the empty-query browse path

@@ -99,6 +99,14 @@ type searchArgs struct {
 	// (#342): with it on, a full-text search that names no type leaves the
 	// caller's never-ranked types out (store.SearchTypesExclude).
 	LeaveOutNeverRanked bool
+	// Sensitivity is the optional `sensitivity` ceiling of POST /api/search
+	// nil = no filter and the store call is
+	// the one before the feature. The ceiling travels WITH the caller's floor
+	// map (taken from the SAME one config snapshot the transport holds for the
+	// request), because the store applies max(block.sensitivity, floor[scope])
+	// in the statement: a floor read from a second generation could decide a
+	// page by a policy that never applied to this request.
+	Sensitivity *store.SearchSensitivityCeiling
 }
 
 // effectiveTypesExclude folds the canonical exclude list with its legacy alias
@@ -266,7 +274,7 @@ func executeSearch(ctx context.Context, pool *pgxpool.Pool, set *blocktype.Set, 
 	limit := searchLimit(a.Limit)
 	exclude := store.SearchTypesExclude(set, a.LeaveOutNeverRanked, a.Query, types, a.effectiveTypesExclude())
 	rows, more, err := store.SearchBlocksPage(ctx, pool, set, a.Query, ar.ReadScopes, a.Category, a.Tags, a.TagsAll,
-		limit, a.Compact, after, grants, types, exclude, facet)
+		limit, a.Compact, after, grants, types, exclude, facet, a.Sensitivity)
 	if err != nil {
 		return searchPage{}, err
 	}
