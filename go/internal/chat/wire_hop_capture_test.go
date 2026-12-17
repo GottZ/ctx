@@ -328,11 +328,17 @@ func TestWireHopRowCannotSetOrForgeMarkers(t *testing.T) {
 	}
 }
 
-// hopObserver counts what fedhop.Observe reports, per backend id.
+// hopObserver counts what fedhop.Observe reports, per backend id. With
+// wantClass set it also counts the proofs and take-backs whose configuration
+// is not a row's of that provider class at the capture server (#655: the
+// pool binds both to fedhop.Target.Config — origin and provider class —, so
+// a site that drops it turns self-loop detection off without a sound).
 type hopObserver struct {
 	mu        sync.Mutex
 	peers     map[string]int
 	selfLoops map[string]int
+	wantClass string
+	badConfig int
 	next      fedhop.Observer
 }
 
@@ -349,21 +355,37 @@ func (o *hopObserver) NotePeerInstance(backendID, instance string) {
 	}
 }
 
-func (o *hopObserver) MarkSelfLoop(backendID string) {
+func (o *hopObserver) MarkSelfLoop(backendID, config string) {
 	o.mu.Lock()
 	o.selfLoops[backendID]++
+	o.noteConfigLocked(config)
 	o.mu.Unlock()
 	if o.next != nil {
-		o.next.MarkSelfLoop(backendID)
+		o.next.MarkSelfLoop(backendID, config)
 	}
 }
 
-// NoteServed is passed on uncounted: the take-back of a self-loop mark is no
-// subject of these pins.
-func (o *hopObserver) NoteServed(backendID string) {
+// NoteServed is passed on uncounted, but for its configuration: the
+// take-back of a self-loop mark is no subject of these pins.
+func (o *hopObserver) NoteServed(backendID, config string) {
+	o.mu.Lock()
+	o.noteConfigLocked(config)
+	o.mu.Unlock()
 	if o.next != nil {
-		o.next.NoteServed(backendID)
+		o.next.NoteServed(backendID, config)
 	}
+}
+
+func (o *hopObserver) noteConfigLocked(config string) {
+	if o.wantClass != "" && (!strings.HasPrefix(config, "http://127.0.0.1:") || !strings.HasSuffix(config, "|"+o.wantClass)) {
+		o.badConfig++
+	}
+}
+
+func (o *hopObserver) badConfigs() int {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.badConfig
 }
 
 func (o *hopObserver) counts(backendID string) (peers, selfLoops int) {
@@ -377,7 +399,9 @@ func (o *hopObserver) counts(backendID string) (peers, selfLoops int) {
 // included, the pool turns a row answering with Ctx-Instance into a status
 // hint, and Observe runs before the status check — a 508 that echoes the own token in
 // Ctx-Loop-Token reaches MarkSelfLoop at every site although the site then
-// fails.
+// fails. Every proof and take-back carries the configuration of the row the
+// site called (fedhop.Target.Config from HopTarget, #655): a site that hands
+// Observe a target without it would turn self-loop detection off silently.
 func TestWireHopObserveEveryTier(t *testing.T) {
 	id := hopTestIdentity()
 	const peerInstance = "0c1d2e3f-4a5b-4c6d-8e7f-9a0b1c2d3e4f"
@@ -400,6 +424,7 @@ func TestWireHopObserveEveryTier(t *testing.T) {
 			pool := backends.NewPool(nil, nil)
 			pool.SeedSnapshotForTest([]backends.Backend{row})
 			obs := newHopObserver(pool)
+			obs.wantClass = class
 			ctx := fedhop.WithObserver(fedhop.WithIdentity(context.Background(), id), obs)
 			_, errs := captureHops(t, ctx, file, row, peerAnswer)
 			checkSiteErrors(t, file, errs)
@@ -411,10 +436,14 @@ func TestWireHopObserveEveryTier(t *testing.T) {
 			if st := pool.Status(); len(st) != 1 || !slices.Equal(st[0].Hints, []string{backends.HintAnswersAsCtxInstance}) {
 				t.Errorf("%s (provider_class %q): Pool.Status() = %+v, want the hint %s on the row", file, class, st, backends.HintAnswersAsCtxInstance)
 			}
+			if n := obs.badConfigs(); n != 0 {
+				t.Errorf("%s (provider_class %q): %d take-back(s) without the row's configuration — the site's hop target lost its Config", file, class, n)
+			}
 			if class == backends.ProviderOpenRouter {
 				continue // tier None sends no token, so there is nothing to echo
 			}
 			obs = newHopObserver(nil)
+			obs.wantClass = class
 			ctx = fedhop.WithObserver(fedhop.WithIdentity(context.Background(), id), obs)
 			_, errs = captureHops(t, ctx, file, row, loopAnswer)
 			for i, err := range errs {
@@ -425,6 +454,9 @@ func TestWireHopObserveEveryTier(t *testing.T) {
 			}
 			if _, loops := obs.counts(row.ID); loops != wirePin[file] {
 				t.Errorf("%s (provider_class %q): 508 with the own Ctx-Loop-Token reached MarkSelfLoop %d time(s), want %d — Observe runs before the status check", file, class, loops, wirePin[file])
+			}
+			if n := obs.badConfigs(); n != 0 {
+				t.Errorf("%s (provider_class %q): %d self-loop proof(s) without the row's configuration — the site's hop target lost its Config", file, class, n)
 			}
 		}
 	}

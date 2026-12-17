@@ -21,24 +21,28 @@ import (
 //     immediate half, without its side effects): of the lowest stage that
 //     has one, the candidate with the lowest relative load (held + weight) /
 //     slots — on a target without slots (pass-through) the count of its
-//     running leases. A tie goes to the target chosen least recently, so
-//     ties go round within each group of targets however the calls of
-//     several groups interleave (ahead).
+//     running leases. A tie goes to the target chosen least recently by
+//     any choice of this dispatcher (ahead): the recency is the target's,
+//     not the group's, so ties spread the calls over the targets — with
+//     overlapping groups a group can pass over an idle member that other
+//     groups chose more recently.
 //  2. Otherwise the request waits where it is expected to wait least: among
 //     the candidates that could admit it and whose queue has room for it
-//     (queueableLocked), of the lowest stage, the lowest (held + queued +
-//     weight) / slots, times the mean lease duration of the class there when
-//     every one of those candidates has one. An in-house waiter
-//     (interactive, background) is admitted by whichever of its targets
-//     frees a unit first (seatFreedLocked, foreignPickLocked) — in its
-//     class's rank there, and a background waiter aged past
-//     background_aging_after through the aging escape there as well; an
-//     external waiter keeps the one target its wait budget was computed
-//     for.
+//     (queueableLocked, evaluated once per choice under one read of the
+//     queue caps), of the lowest stage, the lowest (held + queued + weight)
+//     / slots, times the mean lease duration of the class there when every
+//     one of those candidates has one. An in-house waiter (interactive,
+//     background) is admitted by whichever of its targets frees a unit
+//     first (seatFreedLocked, foreignPickLocked) — in its class's rank
+//     there, and a background waiter aged past background_aging_after
+//     through the aging escape there as well; an external waiter keeps the
+//     one target its wait budget was computed for.
 //
-// Several rows on one target are one target: the one of the lowest stage
-// stands for it (the first of them on a tie), the slots are the target's
-// anyway (distinctTargets).
+// Several rows on one target are one target: in each step the row of the
+// lowest stage among the rows that pass that step's filter stands for it
+// (the first of them on a tie), the slots are the target's anyway
+// (distinctTargets) — a row whose weight the target cannot take does not
+// hide another row of the same target that it can.
 
 // Candidate is one target of a request that more than one target may serve
 // (the equal-priority rows of a backend chain): the request for that target
@@ -164,7 +168,8 @@ type altSeat struct {
 
 // choice is the outcome of chooseLocked: the chosen candidate and, per
 // candidate, its target and its waiter (the alternatives of a waiter are
-// built from them), and one candidate per distinct target (distinctTargets).
+// built from them), and one candidate per distinct target (distinctTargets
+// over every candidate: the seats of a waiter's other targets).
 type choice struct {
 	idx      int
 	sts      []*targetState
@@ -204,14 +209,11 @@ func (d *Dispatcher) chooseLocked(ctx context.Context, cands []Candidate, class 
 		ch.distinct = []int{0}
 		return ch
 	}
-	ch.distinct = distinctTargets(cands, ch.sts)
+	ch.distinct = distinctTargets(cands, ch.sts, nil)
 
-	// 1. A unit free now.
+	// 1. A unit free now: per target the lowest-stage row that has one.
 	best, bestLoad := -1, 0.0
-	for _, i := range ch.distinct {
-		if !d.freeNowLocked(ch.sts[i], ch.ws[i]) {
-			continue
-		}
+	for _, i := range distinctTargets(cands, ch.sts, func(i int) bool { return d.freeNowLocked(ch.sts[i], ch.ws[i]) }) {
 		load := d.relativeLoadLocked(ch.sts[i], ch.ws[i])
 		if ch.ahead(cands, i, best, load, bestLoad) {
 			best, bestLoad = i, load
@@ -240,18 +242,22 @@ func (d *Dispatcher) chooseLocked(ctx context.Context, cands []Candidate, class 
 // shortest expected wait; -1 when there is none. The wait is timed when
 // every one of those candidates has a mean lease duration of the class: a
 // candidate the choice skips does not turn the timing off for the others.
+// The set is evaluated once, under one read of the queue caps, and the
+// timing and the pick both read it: the caps are hot settings (an atomic
+// swap, not under the dispatcher mutex), and a cap raised between two
+// evaluations let a target without samples into the pick after the timing
+// was decided without it — its wait read as zero.
 func (d *Dispatcher) waitChoiceLocked(cands []Candidate, ch choice, class Class) int {
+	set := d.currentSettings()
+	queueable := distinctTargets(cands, ch.sts, func(i int) bool { return d.queueableLocked(ch.sts[i], ch.ws[i], set) })
 	timed := true
-	for _, i := range ch.distinct {
-		if d.queueableLocked(ch.sts[i], ch.ws[i]) && ch.sts[i].leaseRing(class).mean() <= 0 {
+	for _, i := range queueable {
+		if ch.sts[i].leaseRing(class).mean() <= 0 {
 			timed = false
 		}
 	}
 	best, bestWait := -1, 0.0
-	for _, i := range ch.distinct {
-		if !d.queueableLocked(ch.sts[i], ch.ws[i]) {
-			continue
-		}
+	for _, i := range queueable {
 		wait := d.expectedWaitLocked(ch.sts[i], ch.ws[i], timed)
 		if ch.ahead(cands, i, best, wait, bestWait) {
 			best, bestWait = i, wait
@@ -263,9 +269,16 @@ func (d *Dispatcher) waitChoiceLocked(cands []Candidate, ch choice, class Class)
 // ahead reports whether candidate i goes before the best so far (best < 0:
 // none yet): the lower stage, then the lower value v (the relative load, or
 // the expected wait), then the target chosen less recently (lastChosen). The
-// tie-break lives on the targets, not on the group: a tie goes round within
-// whichever group meets it, however the calls of several groups interleave,
-// and its state is one stamp per target, whatever the number of groups.
+// tie-break lives on the targets, not on the group, and so does its
+// promise: of tied targets the one that waited longest since any choice of
+// this dispatcher took it goes first, so idle ties spread the calls over the
+// targets as evenly as the groups' calls allow (disjoint groups each go
+// round their own targets). A group is not promised to go round its own members: with
+// overlapping groups [A,B] and [B,C] the calls [B,C], [B,C], [A,B] repeated
+// take C, B, A every time — each target a third of the calls, B never for
+// [A,B]. Recency per group would take the shared B for half of the calls
+// (A a sixth, C a third), the uneven spread the tie-break is there to
+// avoid. Its state is one stamp per target, whatever the number of groups.
 func (ch *choice) ahead(cands []Candidate, i, best int, v, bestV float64) bool {
 	switch {
 	case best < 0:
@@ -278,13 +291,20 @@ func (ch *choice) ahead(cands []Candidate, i, best int, v, bestV float64) bool {
 	return ch.sts[i].lastChosen < ch.sts[best].lastChosen
 }
 
-// distinctTargets is one candidate per target, in the order the targets
-// first appear: of the rows on one target the one of the lowest stage (the
-// first of them on a tie) — with an affinity key the key's home row when it
-// sits on that target, so a free home keeps the request on its row.
-func distinctTargets(cands []Candidate, sts []*targetState) []int {
+// distinctTargets is one candidate per target among the candidates that pass
+// ok (nil: every one), in the order those targets first appear: of a
+// target's rows that pass, the one of the lowest stage (the first of them on
+// a tie) — with an affinity key the key's home row when it sits on that
+// target and passes, so a free home keeps the request on its row. The filter
+// comes first: rows on one target may differ in weight (a request's weight
+// is per row), and a row the target cannot take must not stand for a target
+// another of its rows can use.
+func distinctTargets(cands []Candidate, sts []*targetState, ok func(i int) bool) []int {
 	var out []int
 	for i := range cands {
+		if ok != nil && !ok(i) {
+			continue
+		}
 		k := slices.IndexFunc(out, func(j int) bool { return sts[j] == sts[i] })
 		switch {
 		case k < 0:
@@ -331,12 +351,16 @@ func (d *Dispatcher) waitableLocked(st *targetState, w *waiter) bool {
 }
 
 // queueRoomLocked reports whether an in-house waiter would pass the caps of
-// the queue it would wait in (enqueueLocked's checks without the push), so
-// the wait choice never picks a target that refuses it with a cap while
-// another candidate has room. The external classes keep their one target
-// and their own ladder (always true here).
-func (d *Dispatcher) queueRoomLocked(st *targetState, w *waiter) bool {
-	set := d.currentSettings()
+// set — the settings the wait choice read once — on the queue it would wait
+// in (enqueueLocked's checks without the push), so the wait choice does not
+// pick a target whose cap, as the choice read it, refuses the waiter while
+// another candidate has room. A cap lowered between the choice and the push
+// still refuses (enqueueLocked reads the settings again). The external
+// classes keep their one target and their own ladder (always true here).
+func (d *Dispatcher) queueRoomLocked(st *targetState, w *waiter, set Settings) bool {
+	if d.queueRoomHook != nil {
+		d.queueRoomHook()
+	}
 	switch w.class {
 	case ClassInteractive:
 		return capLadder(st.interactive, w, set.InteractiveQueuePerPrincipal, set.InteractiveQueuePerTenant, set.InteractiveQueueMax) == nil
@@ -347,10 +371,10 @@ func (d *Dispatcher) queueRoomLocked(st *targetState, w *waiter) bool {
 }
 
 // queueableLocked is the filter of the wait choice: the target could admit
-// the request (waitableLocked) and its queue has room for it
+// the request (waitableLocked) and its queue has room for it under set
 // (queueRoomLocked).
-func (d *Dispatcher) queueableLocked(st *targetState, w *waiter) bool {
-	return d.waitableLocked(st, w) && d.queueRoomLocked(st, w)
+func (d *Dispatcher) queueableLocked(st *targetState, w *waiter, set Settings) bool {
+	return d.waitableLocked(st, w) && d.queueRoomLocked(st, w, set)
 }
 
 // relativeLoadLocked is the load of a target with a free unit as the

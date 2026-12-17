@@ -181,7 +181,8 @@ type targetState struct {
 	foreign map[*waiter]struct{}
 	// lastChosen is the Dispatcher.choices value of the last choice among
 	// several targets that chose this target (chooseLocked, any.go): a tie
-	// goes to the candidate whose target was chosen least recently. It
+	// goes to the candidate whose target was chosen least recently, by any
+	// group's choice (one stamp per target, choice.ahead). It
 	// starts at a random value below every value a choice hands out, so a
 	// target never chosen goes before every chosen one, and instances
 	// starting together do not choose in step.
@@ -251,10 +252,18 @@ type Dispatcher struct {
 
 	// choices is the sequence of the choices among several targets
 	// (chooseLocked, any.go): the chosen target keeps the value as its
-	// lastChosen, and a tie goes to the target chosen least recently. It
-	// starts at 1<<63, above every target's random initial stamp
-	// (targetLocked). Guarded by mu.
+	// lastChosen, and a tie goes to the target chosen least recently by any
+	// choice — recency per target, not per group (choice.ahead). It starts
+	// at 1<<63, above every target's random initial stamp (targetLocked).
+	// Guarded by mu.
 	choices uint64
+
+	// queueRoomHook is the test-only seam at each look at a target's queue
+	// room in the wait choice (queueRoomLocked, any.go): a test swaps the
+	// queue caps there, as a hot settings change can at any moment; nil in
+	// production. Unguarded: a test sets it before it starts the call whose
+	// choice it watches.
+	queueRoomHook func()
 }
 
 // New constructs the dispatcher and starts its two goroutines: the reaper

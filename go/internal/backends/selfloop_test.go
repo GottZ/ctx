@@ -19,8 +19,8 @@ func TestSelfLoopRowLeavesTheChains(t *testing.T) {
 	self := busyRow("self", 80, ProviderCtx, LocalityLAN, "m")
 	other := busyRow("other", 70, ProviderLlamaCpp, LocalityLocal, "m")
 	p := seedPool([]Backend{self, other})
-	p.MarkSelfLoop("self")
-	p.MarkSelfLoop("no-such-row") // ignored
+	p.MarkSelfLoop("self", loopFingerprint(&self))
+	p.MarkSelfLoop("no-such-row", loopFingerprint(&self)) // ignored
 
 	chain, err := p.Chain(RoleChat, SensPublic, "")
 	if err != nil || !slices.Equal(names(chain), []string{"other"}) {
@@ -38,7 +38,7 @@ func TestSelfLoopRowLeavesTheChains(t *testing.T) {
 	// Alone in its role the chain is empty, with the reason, and the trust
 	// ceiling agrees (TestTrustCeilingsMatchChain's invariant).
 	alone := seedPool([]Backend{self})
-	alone.MarkSelfLoop("self")
+	alone.MarkSelfLoop("self", loopFingerprint(&self))
 	_, err = alone.Chain(RoleChat, SensPublic, "")
 	var ne *ErrNoEligibleBackend
 	if !errors.As(err, &ne) || len(ne.Excluded) != 1 || ne.Excluded[0].Backend != "self" {
@@ -63,13 +63,13 @@ func TestSelfLoopRowLeavesTheChains(t *testing.T) {
 	// (fedhop.Observe ⇒ NoteServed) — the walker's success report alone
 	// does not (TestSelfLoopProofOfASuccessfulAnswerStays).
 	p.SeedSnapshotForTest([]Backend{self, other})
-	p.MarkSelfLoop("self")
+	p.MarkSelfLoop("self", loopFingerprint(&self))
 	p.ReportSuccess("self")
 	if chain, _ := p.Chain(RoleChat, SensPublic, ""); len(chain) != 1 {
 		t.Fatalf("a success report took the mark back: %v", names(chain))
 	}
-	p.NoteServed("self")
-	p.NoteServed("no-such-row") // ignored
+	p.NoteServed("self", loopFingerprint(&self))
+	p.NoteServed("no-such-row", loopFingerprint(&self)) // ignored
 	if chain, _ := p.Chain(RoleChat, SensPublic, ""); len(chain) != 2 {
 		t.Fatalf("a row that served is still out: %v", names(chain))
 	}

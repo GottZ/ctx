@@ -59,6 +59,13 @@ type Target struct {
 	EgressLocal bool
 	// EmbedSpace is the pinned peer embed space (16 hex), embed wires only.
 	EmbedSpace string
+	// Config is the configuration of the row the call was made under, as
+	// the observer names it (the backend pool: origin and provider class).
+	// Opaque here and never sent: Observe hands it to the Observer with
+	// what it learned, so a self-loop proof or take-back applies to the row
+	// only while the row still has that configuration — an answer to a call
+	// made before the row was changed marks or clears nothing.
+	Config string
 }
 
 // Call is the call meta of the sender (design/04 §4.3): the effective lease

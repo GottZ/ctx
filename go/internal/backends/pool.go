@@ -144,7 +144,10 @@ type Pool struct {
 
 	// loops are the rows that proved to lead back to this instance
 	// (MarkSelfLoop): out of every chain while a mark holds. Lock-free reads.
+	// loopM makes a mark's look at the row and its write one step against
+	// the drop of the marks a reload's change of a row ends (retainLoops).
 	loops failover.Loops
+	loopM sync.Mutex
 
 	// Capability probe state (FOLGE-Z Z1, capability.go): the last result
 	// per row (key = Backend.ID; survives a reload of an unchanged row like
@@ -302,6 +305,7 @@ func (p *Pool) Reload(ctx context.Context) error {
 	})
 	slog.Info("backends: snapshot reloaded", "version", v,
 		"backends", len(loaded), "profiles", len(profiles), "embed_models", len(embedProfiles))
+	p.retainLoops(loaded)
 	p.afterReload(loaded)
 	return nil
 }
