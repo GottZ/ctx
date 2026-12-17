@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 )
 
@@ -29,8 +30,9 @@ import (
 //     external waiter keeps the one target its wait budget was computed
 //     for.
 //
-// Several rows on one target are one target: the first of them stands for
-// it, the slots are the target's anyway.
+// Several rows on one target are one target: the one of the lowest stage
+// stands for it (the first of them on a tie), the slots are the target's
+// anyway (distinctTargets).
 
 // Candidate is one target of a request that more than one target may serve
 // (the equal-priority rows of a backend chain): the request for that target
@@ -156,7 +158,7 @@ type altSeat struct {
 
 // choice is the outcome of chooseLocked: the chosen candidate and, per
 // candidate, its target and its waiter (the alternatives of a waiter are
-// built from them), and the distinct targets in candidate order.
+// built from them), and one candidate per distinct target (distinctTargets).
 type choice struct {
 	idx      int
 	sts      []*targetState
@@ -196,18 +198,7 @@ func (d *Dispatcher) chooseLocked(ctx context.Context, cands []Candidate, class 
 		ch.distinct = []int{0}
 		return ch
 	}
-	for i := range cands {
-		dup := false
-		for _, j := range ch.distinct {
-			if ch.sts[j] == ch.sts[i] {
-				dup = true
-				break
-			}
-		}
-		if !dup {
-			ch.distinct = append(ch.distinct, i)
-		}
-	}
+	ch.distinct = distinctTargets(cands, ch.sts)
 	m := len(ch.distinct)
 	start := int(d.rot % uint64(m))
 	d.rot++
@@ -257,6 +248,24 @@ func (d *Dispatcher) chooseLocked(ctx context.Context, cands []Candidate, class 
 	}
 	ch.idx = best
 	return ch
+}
+
+// distinctTargets is one candidate per target, in the order the targets
+// first appear: of the rows on one target the one of the lowest stage (the
+// first of them on a tie) — with an affinity key the key's home row when it
+// sits on that target, so a free home keeps the request on its row.
+func distinctTargets(cands []Candidate, sts []*targetState) []int {
+	var out []int
+	for i := range cands {
+		k := slices.IndexFunc(out, func(j int) bool { return sts[j] == sts[i] })
+		switch {
+		case k < 0:
+			out = append(out, i)
+		case cands[i].Stage < cands[out[k]].Stage:
+			out[k] = i
+		}
+	}
+	return out
 }
 
 // freeNowLocked is admitNowLocked's decision without its side effects: the

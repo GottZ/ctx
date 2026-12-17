@@ -635,3 +635,72 @@ func TestAcquireAnyForeignInteractiveBeforeAgedBackground(t *testing.T) {
 		l.Release()
 	}
 }
+
+// Several rows on one target: the row of the lowest stage stands for the
+// target, not the first row in chain order (CodeRabbit on #646). With an
+// affinity key stage 0 is the key's home row; a free home row keeps the
+// conversation, and with every target full it waits on the home row's
+// target. A1 (stage 2) and A2 (stage 0, home) share one origin, B (stage 1)
+// is another.
+func TestAcquireAnySameTargetKeepsItsLowestStage(t *testing.T) {
+	staged := func() []Candidate {
+		cands := bgCands(testOrigin, testOrigin, anyOriginB)
+		cands[0].Stage, cands[1].Stage, cands[2].Stage = 2, 0, 1
+		return cands
+	}
+	t.Run("free", func(t *testing.T) {
+		d, _ := newTestDispatcher(t, DefaultSettings(), slotsPolicy(map[string]int{testOrigin: 2, anyOriginB: 2}))
+		cands := staged()
+		idx, l, _, err := d.AcquireAny(context.Background(), cands)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer l.Release()
+		if idx != 1 {
+			t.Fatalf("admitted on candidate %d (%s, stage %d), want 1: the home row (stage 0) has a free slot",
+				idx, originOf(cands, idx), cands[idx].Stage)
+		}
+	})
+	t.Run("full", func(t *testing.T) {
+		d, _ := newTestDispatcher(t, DefaultSettings(), slotsPolicy(map[string]int{testOrigin: 1, anyOriginB: 1}))
+		hA, _, err := d.Acquire(context.Background(), Request{Target: Target{Origin: testOrigin}, Class: ClassBackground, Role: "embed"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		hB, _, err := d.Acquire(context.Background(), Request{Target: Target{Origin: anyOriginB}, Class: ClassBackground, Role: "embed"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer hB.Release()
+		cands := staged()
+		type res struct {
+			idx int
+			l   *Lease
+			err error
+		}
+		got := make(chan res, 1)
+		go func() {
+			idx, l, _, err := d.AcquireAny(context.Background(), cands)
+			got <- res{idx, l, err}
+		}()
+		waitFor(t, "the waiter queued", func() bool {
+			return backgroundWaiting(d, testOrigin)+backgroundWaiting(d, anyOriginB) == 1
+		})
+		if backgroundWaiting(d, testOrigin) != 1 {
+			t.Fatalf("the waiter queued on %s (stage 1), want %s: the home row's target (stage 0) is the lowest stage", anyOriginB, testOrigin)
+		}
+		hA.Release()
+		select {
+		case r := <-got:
+			if r.err != nil {
+				t.Fatal(r.err)
+			}
+			if r.idx != 1 {
+				t.Fatalf("admitted on candidate %d, want 1 (the home row)", r.idx)
+			}
+			r.l.Release()
+		case <-time.After(3 * time.Second):
+			t.Fatal("the release on the home row's target did not admit the waiter")
+		}
+	})
+}
