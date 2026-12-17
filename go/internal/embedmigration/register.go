@@ -163,7 +163,7 @@ func (m *RegisteredModel) scanTargets() []any {
 // did not stay). ok is false when neither says: the column's model is then
 // whatever the embed rows name, and nothing here knows it.
 func ServingModel(ctx context.Context, q Querier) (string, bool, error) {
-	if model, ok, _, err := servingPointer(ctx, q); err != nil || ok {
+	if model, ok, err := servingPointer(ctx, q); err != nil || ok {
 		return model, ok, err
 	}
 	var status, from, to string

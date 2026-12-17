@@ -8,7 +8,6 @@ import (
 	"math"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // The serving pointer and the calibration of a model (migration 202).
@@ -25,6 +24,10 @@ import (
 // model (Calibration). Every decision on an absolute cosine reads the values
 // of the serving model, so a cutover and a rollback change them with the
 // vectors, and no value measured on one model is applied to another.
+
+// ErrCalibrationModelNotRegistered refuses a calibration of a model the
+// register does not hold.
+var ErrCalibrationModelNotRegistered = errors.New("embedmigration: calibration: model_key is not registered in context_embed_models")
 
 // ErrServingModelNotRegistered refuses a switch of the pointer to a model the
 // register does not hold: the swap transaction rolls back.
@@ -47,24 +50,64 @@ func SwitchServing(ctx context.Context, tx pgx.Tx, model string) error {
 	return nil
 }
 
-// servingPointerSQL reads the pointer. A schema before migration 202 has no
-// column: undefinedColumn tells the caller to derive as before.
-const servingPointerSQL = `SELECT model_key FROM context_embed_models WHERE serving`
+// servingColumnsSQL tells whether the register carries the columns of
+// migration 202. It answers on every schema: a statement that names a missing
+// column fails instead, and inside a transaction that failure aborts it —
+// every later statement of the caller would fail with 25P02 (ServingModel
+// runs in handler/backends_embed_space.go's write transaction, the guard batch
+// reads the binding in its own). So the readers ask the catalog first.
+const servingColumnsSQL = `SELECT EXISTS (SELECT 1 FROM pg_attribute
+	WHERE attrelid = to_regclass('context_embed_models') AND attname = 'serving' AND NOT attisdropped)`
+
+// servingColumns reports whether the schema has migration 202's columns.
+func servingColumns(ctx context.Context, q Querier) (bool, error) {
+	var ok bool
+	if err := q.QueryRow(ctx, servingColumnsSQL).Scan(&ok); err != nil {
+		return false, fmt.Errorf("embedmigration: serving columns: %w", err)
+	}
+	return ok, nil
+}
 
 // servingPointer reads the pointer; ok is false when no row is set or the
 // schema predates migration 202 (then the caller derives as before).
-func servingPointer(ctx context.Context, q Querier) (model string, ok, column bool, err error) {
-	err = q.QueryRow(ctx, servingPointerSQL).Scan(&model)
-	var pe *pgconn.PgError
+func servingPointer(ctx context.Context, q Querier) (model string, ok bool, err error) {
+	s, err := ReadServing(ctx, q)
+	if err != nil {
+		return "", false, err
+	}
+	return s.Model, s.Model != "", nil
+}
+
+// Serving is the serving pointer and the calibration of the model it names.
+type Serving struct {
+	// Model is the serving model; "" = no pointer: no model is named (an
+	// installation that never confirmed a migration since 202, or a schema
+	// before it).
+	Model string
+	// Calibration is the model's calibration; nil = it has none.
+	Calibration *Calibration
+}
+
+// ReadServing reads the pointer and the pointed model's calibration in one
+// statement (after the catalog check), so the two come from one snapshot.
+func ReadServing(ctx context.Context, q Querier) (Serving, error) {
+	ok, err := servingColumns(ctx, q)
+	if err != nil || !ok {
+		return Serving{}, err
+	}
+	var s Serving
+	var raw []byte
+	err = q.QueryRow(ctx, `SELECT model_key, calibration FROM context_embed_models WHERE serving`).Scan(&s.Model, &raw)
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):
-		return "", false, true, nil
-	case errors.As(err, &pe) && pe.Code == "42703":
-		return "", false, false, nil
+		return Serving{}, nil
 	case err != nil:
-		return "", false, true, fmt.Errorf("embedmigration: serving pointer: %w", err)
+		return Serving{}, fmt.Errorf("embedmigration: serving pointer: %w", err)
 	}
-	return model, true, true, nil
+	if s.Calibration, err = decodeCalibration(s.Model, raw); err != nil {
+		return Serving{}, err
+	}
+	return s, nil
 }
 
 // Calibration is the cosine values measured for one embedding model, the
@@ -133,7 +176,7 @@ func SetCalibration(ctx context.Context, q Querier, model string, c *Calibration
 		return fmt.Errorf("embedmigration: calibration: update: %w", err)
 	}
 	if tag.RowsAffected() != 1 {
-		return ErrModelNotRegistered
+		return fmt.Errorf("%w (%q)", ErrCalibrationModelNotRegistered, model)
 	}
 	return nil
 }
@@ -143,11 +186,18 @@ func ReadCalibration(ctx context.Context, q Querier, model string) (*Calibration
 	var raw []byte
 	err := q.QueryRow(ctx, `SELECT calibration FROM context_embed_models WHERE model_key = $1`, model).Scan(&raw)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, ErrModelNotRegistered
+		return nil, fmt.Errorf("%w (%q)", ErrCalibrationModelNotRegistered, model)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("embedmigration: calibration: read: %w", err)
 	}
+	return decodeCalibration(model, raw)
+}
+
+// decodeCalibration reads a calibration column; NULL is no calibration, and
+// so is an object without a guard section (a row written past
+// SetCalibration): nothing the guard could use.
+func decodeCalibration(model string, raw []byte) (*Calibration, error) {
 	if raw == nil {
 		return nil, nil
 	}
@@ -155,5 +205,9 @@ func ReadCalibration(ctx context.Context, q Querier, model string) (*Calibration
 	if err := json.Unmarshal(raw, &c); err != nil {
 		return nil, fmt.Errorf("embedmigration: calibration of %q: %w", model, err)
 	}
+	if c.Guard == nil {
+		return nil, nil
+	}
 	return &c, nil
 }
+

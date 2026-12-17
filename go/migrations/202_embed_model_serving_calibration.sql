@@ -33,10 +33,14 @@
 --                "types": {"<type>": {"threshold_duplicate": …, "threshold_review": …}}},
 --      "source": "<where the numbers come from>"}. The row of
 --     qwen3-embedding-8b gets the guard thresholds ctx shipped for it (0.98 /
---     0.92, the 011 line; blocktype.DefaultThresholdDuplicate and
---     DefaultThresholdReview): nothing changes for it. Another model has none
---     until an operator writes them (docs/operations.md, migration 202); a
---     re-embed migration does not confirm onto a model without them.
+--     0.92, the 011 line, and the issue type's 0.97 / 0.90 of the 084 line:
+--     blocktype.ShippedGuardCalibration): nothing changes for it. The model
+--     the pointer names, when this migration sets one and the model has no
+--     calibration, gets the same numbers — they were in effect for it, so an
+--     installation that migrated before 202 decides as before. Every other
+--     model has none until an operator writes them (docs/operations.md,
+--     migration 202); a re-embed migration does not confirm onto a model
+--     without them.
 --
 -- No row of context_blocks is touched. An older binary reads the register by
 -- column name and neither of the two new columns: it keeps working, derives
@@ -61,10 +65,15 @@ ALTER TABLE context_embed_models ADD CONSTRAINT chk_context_embed_models_calibra
 CREATE UNIQUE INDEX IF NOT EXISTS uq_context_embed_models_serving
     ON context_embed_models ((true)) WHERE serving;
 
+-- The guard thresholds ctx ships (blocktype.ShippedGuardCalibration): the
+-- default of every type, and the issue type's own of the 084 line.
 UPDATE context_embed_models
    SET calibration = jsonb_build_object(
-         'guard', jsonb_build_object('threshold_duplicate', 0.98, 'threshold_review', 0.92),
-         'source', 'the guard thresholds ctx shipped for this model before migration 202 (the 011 line)')
+         'guard', jsonb_build_object(
+             'threshold_duplicate', 0.98, 'threshold_review', 0.92,
+             'types', jsonb_build_object('issue',
+                 jsonb_build_object('threshold_duplicate', 0.97, 'threshold_review', 0.90))),
+         'source', 'the guard thresholds ctx shipped for this model before migration 202 (the 011 line; issue: the 084 line)')
  WHERE model_key = 'qwen3-embedding-8b' AND calibration IS NULL;
 
 UPDATE context_embed_models
@@ -74,3 +83,15 @@ UPDATE context_embed_models
                       FROM context_embed_migrations m
                      ORDER BY m.created_at DESC
                      LIMIT 1);
+
+-- The model the pointer names now had the shipped thresholds in effect until
+-- here, whatever its name: it keeps them as its calibration, and an
+-- installation that migrated before 202 decides as before.
+UPDATE context_embed_models
+   SET calibration = jsonb_build_object(
+         'guard', jsonb_build_object(
+             'threshold_duplicate', 0.98, 'threshold_review', 0.92,
+             'types', jsonb_build_object('issue',
+                 jsonb_build_object('threshold_duplicate', 0.97, 'threshold_review', 0.90))),
+         'source', 'the guard thresholds in effect for this model when migration 202 named it the serving model: the values ctx ships, measured on qwen3-embedding-8b — measure and write the model''s own (docs/operations.md, migration 202)')
+ WHERE serving AND calibration IS NULL;
