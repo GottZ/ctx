@@ -220,7 +220,7 @@ func (h *ManageHandler) probeRow(ctx context.Context, row backends.Backend, from
 	if err != nil {
 		return nil, err
 	}
-	p.TargetID, p.TargetHost, p.TargetProtocol = row.ID, row.Host, string(row.Protocol)
+	p.TargetID, p.TargetHost, p.TargetProtocol, p.TargetKeyRef = row.ID, row.Host, string(row.Protocol), row.APIKeyRef
 	return p, nil
 }
 

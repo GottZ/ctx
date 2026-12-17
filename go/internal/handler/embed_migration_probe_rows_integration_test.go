@@ -124,6 +124,30 @@ func TestEmbedMigrationProbesEveryRowThatSuppliesVectors(t *testing.T) {
 		}
 	})
 
+	// Issue #650 point 12: the lock-held comparison left the credential
+	// reference out; a row whose reference changed after the probe — an
+	// endpoint that answers another key with other vectors — passed as the
+	// row the probe tested.
+	t.Run("a_key_reference_changed_after_the_probe_refuses_create", func(t *testing.T) {
+		pool, h := setup(t)
+		defer func() { createBeforeLockHook = nil }()
+		createBeforeLockHook = func() {
+			if _, err := pool.Exec(ctx, `UPDATE context_backends SET api_key_ref = 'rotated-key', updated_at = now() WHERE name = $1`, emcBackendName); err != nil {
+				t.Error(err)
+			}
+		}
+		rec := manageAdmin(t, h, create)
+		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), emcBackendName+": its key reference changed") {
+			t.Fatalf("create with a key reference changed after the probe = %d %s, want 400 naming the changed reference", rec.Code, rec.Body.String())
+		}
+		if strings.Contains(rec.Body.String(), "rotated-key") {
+			t.Errorf("the refusal names the reference itself: %s", rec.Body.String())
+		}
+		if n := migrations(t, pool); n != 0 {
+			t.Errorf("migration rows = %d, want none", n)
+		}
+	})
+
 	t.Run("confirm_refuses_a_row_armed_on_one_model_after_create", func(t *testing.T) {
 		pool, h := setup(t)
 		emcNextIndexes(t, pool)
