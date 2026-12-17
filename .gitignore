@@ -21,6 +21,7 @@ backup-*.sql
 
 # Build artifacts
 go/ctx
+go/ctxd
 go/dist/
 
 # Frontend (Svelte 5 + Vite, bun)
