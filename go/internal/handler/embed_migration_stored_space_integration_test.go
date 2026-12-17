@@ -213,6 +213,99 @@ func TestEmbedMigrationConfirmHoldsRowsToToBackend(t *testing.T) {
 	}
 }
 
+// Issue #650 point 3: a row whose oldest stored block it may see is one
+// to_backend may not see — a block the row stored itself — was compared with
+// that vector only, which can be its own, and target_cosine stayed unset: a
+// full-trust row in another space passed the confirm beside a public-only
+// to_backend. Such a row and to_backend now also embed the fixed text of the
+// space check, and must agree.
+//
+//	go test -tags=integration ./internal/handler/ -run TestEmbedMigrationConfirmHoldsARowToToBackendOnTheFixedText -count=1 -v
+func TestEmbedMigrationConfirmHoldsARowToToBackendOnTheFixedText(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test")
+	}
+	ctx := context.Background()
+	pool := testdb.SetupTestDB(t)
+	h := emcHandler(pool)
+	emcSeedModels(t, pool)
+	emcSeedBackendAt(t, pool, spaceEndpoint(t, 2))
+	if _, err := pool.Exec(ctx, `UPDATE context_backends SET trust = $1 WHERE name = $2`, string(backends.TrustPublic), emcBackendName); err != nil {
+		t.Fatal(err)
+	}
+	emcNextIndexes(t, pool)
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := store.CreateBackend(ctx, tx, &backends.Backend{
+		Name: "full-row", Host: spaceEndpoint(t, 5), Protocol: backends.ProtocolOllama,
+		ProviderClass: backends.ProviderGeneric, Trust: backends.TrustFull, Locality: backends.LocalityLocal,
+		Roles: []string{backends.RoleEmbed}, Priority: 200,
+		ModelMap: map[string]backends.ModelSpec{"default": {Model: emcFromModel}, "embed": {Model: emcFromModel}, "embed_next": {Model: emcToModel}},
+		Enabled: true, Scope: backends.GlobalScope,
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	mustSuccess(t, manageAdmin(t, h, map[string]any{"action": "embed-migration-create",
+		"data": map[string]any{"from_model": emcFromModel, "to_model": emcToModel, "to_backend": emcBackendName}}))
+	if err := h.backendPool.Reload(ctx); err != nil {
+		t.Fatal(err)
+	}
+	rowNamed := func(name string) backends.Backend {
+		for _, r := range h.backendPool.Snapshot() {
+			if r.Name == name {
+				r.Model = emcToModel
+				return r
+			}
+		}
+		t.Fatalf("no row %s", name)
+		return backends.Backend{}
+	}
+	// What the arm stored: the oldest block, internal, from the full-trust
+	// row — in its own space; a public block from to_backend.
+	for _, c := range []struct {
+		title, row string
+		sens       store.SensitivityWrite
+	}{
+		{"internal block", "full-row", store.SensitivityWrite{}},
+		{"public block", emcBackendName, store.SensitivityWrite{Value: backends.SensPublic, Manual: true}},
+	} {
+		b, err := store.UpsertBlock(ctx, pool, "learnings", c.title, "text of "+c.title, nil, nil, "private", true, c.sens, "knowledge")
+		if err != nil {
+			t.Fatal(err)
+		}
+		old := make([]float32, 1024)
+		old[0] = 1
+		if err := store.StoreEmbedding(ctx, pool, b.ID, emcFromModel, old); err != nil {
+			t.Fatal(err)
+		}
+		next, _, err := embed.Embed(ctx, rowNamed(c.row), c.title+"\n\ntext of "+c.title, embed.PrefixDocument)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.StoreEmbeddingNext(ctx, pool, b.ID, emcToModel, next); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := pool.Exec(ctx, `UPDATE context_embed_migrations SET status = 'verifying', verify_started_at = now(), migrated_count = 2,
+		verify_report = '{"result":"green","completeness":{"result":"green","visibility_loss":0}}'::jsonb`); err != nil {
+		t.Fatal(err)
+	}
+	rec := manageAdmin(t, h, map[string]any{"action": "embed-migration-confirm"})
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "full-row") || !strings.Contains(rec.Body.String(), "to_backend's vector") {
+		t.Fatalf("confirm with a full-trust row in another space beside a public-only to_backend = %d %s, want 400 naming it against to_backend's vector", rec.Code, rec.Body.String())
+	}
+	var status string
+	if err := pool.QueryRow(ctx, `SELECT status FROM context_embed_migrations`).Scan(&status); err != nil || status != "verifying" {
+		t.Errorf("status = %q (%v), want verifying", status, err)
+	}
+}
+
 // Review of #644 (CodeRabbit T9): a row whose trust admits none of the
 // stored blocks got no comparison at all at the confirm — no stored_cosine,
 // no target_cosine — and its two distinct names passed the probe. The

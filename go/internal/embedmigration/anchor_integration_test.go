@@ -46,15 +46,21 @@ func insertStoredBlock(t *testing.T, pool *pgxpool.Pool, title, sensitivity, sco
 
 // raceQuerier is the pool with a write committed right before the first
 // statement that reads an anchor's text — the moment between the lookup
-// that admitted the block and the read of what is sent.
+// that admitted the block and the read of what is sent. match picks that
+// statement (FindAnchor's read when empty).
 type raceQuerier struct {
 	*pgxpool.Pool
 	before func(ctx context.Context, args []any)
+	match  string
 	fired  bool
 }
 
 func (q *raceQuerier) QueryRow(ctx context.Context, sql string, args ...any) pgx.Row {
-	if !q.fired && strings.Contains(sql, "title, content, embedding_next FROM context_blocks") {
+	match := q.match
+	if match == "" {
+		match = "title, content, embedding_next FROM context_blocks"
+	}
+	if !q.fired && strings.Contains(sql, match) {
 		q.fired = true
 		q.before(ctx, args)
 	}
@@ -143,4 +149,82 @@ func TestFindAnchorGoesOnPastTheBlocksAFloorRejects(t *testing.T) {
 	if blk == nil || blk.BlockID != admitted {
 		t.Errorf("FindSharedBlock = %v, want %s behind %d blocks the floor rejects", blk, admitted, behind)
 	}
+}
+
+// Issue #650 point 7: the reads of the text took a block that grew between
+// the lookup and the read — the lookup holds a block to 8 192 bytes of title
+// and content, the read did not. An edit keeps the serving vector (stale)
+// while indexes stand, so the shared block's read returned the larger text,
+// and a row whose context the stored block fits failed the check on it.
+// Both reads apply the limit again and pass such a block over.
+func TestTheAnchorReadsHoldTheSizeTheLookupHeld(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test")
+	}
+	pool := testdb.SetupTestDB(t)
+	ctx := context.Background()
+	full := &backends.Backend{Name: "embed-full", Trust: backends.TrustFull}
+	other := &backends.Backend{Name: "embed-full-2", Trust: backends.TrustFull}
+	grow := func(id string) func(context.Context, []any) {
+		return func(ctx context.Context, _ []any) {
+			if _, err := pool.Exec(ctx, `UPDATE context_blocks SET content = repeat('x', 9000) WHERE id = $1::uuid`, id); err != nil {
+				t.Errorf("grow the block: %v", err)
+			}
+		}
+	}
+
+	t.Run("shared_block", func(t *testing.T) {
+		grown := insertStoredBlock(t, pool, "shared-grown", "internal", "shared", 4*time.Hour)
+		next := insertStoredBlock(t, pool, "shared-next", "internal", "shared", 3*time.Hour)
+		q := &raceQuerier{Pool: pool, match: "title, content FROM context_blocks WHERE id", before: grow(grown)}
+		blk, err := embedmigration.FindSharedBlock(ctx, q, full, other, nil)
+		if err != nil {
+			t.Fatalf("FindSharedBlock: %v", err)
+		}
+		if !q.fired {
+			t.Fatal("precondition: the block did not grow before its text was read")
+		}
+		if blk == nil || blk.BlockID != next {
+			got := "nil"
+			if blk != nil {
+				got = fmt.Sprintf("%s (%d bytes of text)", blk.BlockID, len(blk.Text))
+			}
+			t.Fatalf("shared block = %s, want %s (the next block within the limit)", got, next)
+		}
+	})
+
+	t.Run("anchor", func(t *testing.T) {
+		grown := insertStoredBlock(t, pool, "anchor-grown", "internal", "shared", 2*time.Hour)
+		next := insertStoredBlock(t, pool, "anchor-next-small", "internal", "shared", time.Hour)
+		// The lookup must see these two first: the blocks of the subtest
+		// before are older, so it leaves them out.
+		exclude := []string{}
+		rows, err := pool.Query(ctx, `SELECT id::text FROM context_blocks WHERE id <> ALL($1::uuid[])`, []string{grown, next})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				t.Fatal(err)
+			}
+			exclude = append(exclude, id)
+		}
+		rows.Close()
+		q := &raceQuerier{Pool: pool, before: grow(grown)}
+		a, err := embedmigration.FindAnchor(ctx, q, anchorTestModel, true, full, nil, exclude)
+		if err != nil {
+			t.Fatalf("FindAnchor: %v", err)
+		}
+		if !q.fired {
+			t.Fatal("precondition: the block did not grow before its text was read")
+		}
+		if a == nil || a.BlockID != next {
+			got := "nil"
+			if a != nil {
+				got = fmt.Sprintf("%s (%d bytes of text)", a.BlockID, len(a.Text))
+			}
+			t.Fatalf("anchor = %s, want %s (the next block within the limit)", got, next)
+		}
+	})
 }

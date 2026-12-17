@@ -177,6 +177,7 @@ func embedMigrationMechErr(w http.ResponseWriter, r *http.Request, action string
 		errors.Is(err, embedmigration.ErrBackendExternal),
 		errors.Is(err, embedmigration.ErrBackendNotGlobalScoped),
 		errors.Is(err, embedmigration.ErrBackendMissingEmbedNext),
+		errors.Is(err, embedmigration.ErrBackendDisabled),
 		errors.Is(err, embedmigration.ErrRestEmbeddingNextData),
 		errors.Is(err, embedmigration.ErrReuseModelMismatch),
 		errors.Is(err, embedmigration.ErrReuseAfterRollback),

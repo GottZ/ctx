@@ -91,6 +91,9 @@ var (
 	// anchorFit keeps a candidate to the sensitivities the trust admits ($3)
 	// and to a text the checks can send (anchorMaxBytes).
 	anchorFit = ` AND b.sensitivity = ANY($3) AND octet_length(b.title) + octet_length(b.content) <= ` + strconv.Itoa(anchorMaxBytes)
+	// textFits is the same limit on the read of the text: a block that grew
+	// after its lookup is passed over.
+	textFits = ` AND octet_length(title) + octet_length(content) <= ` + strconv.Itoa(anchorMaxBytes)
 )
 
 // firstAdmitted pages through the candidates sql selects — b.id::text,
@@ -212,14 +215,16 @@ const anchorRereads = 3
 
 // readAnchor reads block id's text and vector with the sensitivity and scope
 // they are judged by, in one statement; nil when the block no longer carries
-// a live vector of toModel or b's trust no longer admits it after floor.
+// a live vector of toModel, its text grew past anchorMaxBytes (issue #650:
+// the size the lookup held it to) or b's trust no longer admits it after
+// floor.
 func readAnchor(ctx context.Context, q Querier, id, toModel string, b *backends.Backend,
 	floor func(backends.Sensitivity, string) backends.Sensitivity) (*Anchor, error) {
 	var sens, scope, title, content string
 	var v pgvector.Vector
 	err := q.QueryRow(ctx,
 		`SELECT sensitivity, scope, title, content, embedding_next FROM context_blocks
-		  WHERE id = $1::uuid AND embedding_next IS NOT NULL AND embed_model_next = $2 AND NOT is_archived`, id, toModel,
+		  WHERE id = $1::uuid AND embedding_next IS NOT NULL AND embed_model_next = $2 AND NOT is_archived`+textFits, id, toModel,
 	).Scan(&sens, &scope, &title, &content, &v)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
@@ -301,13 +306,14 @@ func FindSharedBlock(ctx context.Context, q Querier, a, b *backends.Backend,
 }
 
 // readSharedBlock reads block id's text with the sensitivity and scope it is
-// judged by, in one statement; nil when the block lost its vector or both no
-// longer admit it after floor.
+// judged by, in one statement; nil when the block lost its vector, its text
+// grew past anchorMaxBytes (issue #650: an edit keeps the serving vector
+// while the indexes stand) or both no longer admit it after floor.
 func readSharedBlock(ctx context.Context, q Querier, id string,
 	floor func(backends.Sensitivity, string) backends.Sensitivity, both func(backends.Sensitivity) bool) (*SharedBlock, error) {
 	var sens, scope, title, content string
 	err := q.QueryRow(ctx,
-		`SELECT sensitivity, scope, title, content FROM context_blocks WHERE id = $1::uuid AND embedding IS NOT NULL AND NOT is_archived`, id,
+		`SELECT sensitivity, scope, title, content FROM context_blocks WHERE id = $1::uuid AND embedding IS NOT NULL AND NOT is_archived`+textFits, id,
 	).Scan(&sens, &scope, &title, &content)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil

@@ -124,6 +124,65 @@ func TestEmbedMigrationProbesEveryRowThatSuppliesVectors(t *testing.T) {
 		}
 	})
 
+	// Issue #650 point 6: create took a disabled to_backend — before the
+	// probe or between the probe and the insert's lock. The arm's rows leave
+	// it out, every other row waits for its first vectors, and the migration
+	// paused after 20 cycles.
+	t.Run("create_refuses_a_disabled_to_backend", func(t *testing.T) {
+		pool, h := setup(t)
+		if _, err := pool.Exec(ctx, `UPDATE context_backends SET enabled = false WHERE name = $1`, emcBackendName); err != nil {
+			t.Fatal(err)
+		}
+		rec := manageAdmin(t, h, create)
+		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "to_backend is disabled") {
+			t.Fatalf("create with a disabled to_backend = %d %s, want 400 naming it disabled", rec.Code, rec.Body.String())
+		}
+		if n := migrations(t, pool); n != 0 {
+			t.Errorf("migration rows = %d, want none", n)
+		}
+	})
+
+	t.Run("a_to_backend_disabled_after_the_probe_refuses_create", func(t *testing.T) {
+		pool, h := setup(t)
+		defer func() { createBeforeLockHook = nil }()
+		createBeforeLockHook = func() {
+			if _, err := pool.Exec(ctx, `UPDATE context_backends SET enabled = false, updated_at = now() WHERE name = $1`, emcBackendName); err != nil {
+				t.Error(err)
+			}
+		}
+		rec := manageAdmin(t, h, create)
+		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "to_backend is disabled") {
+			t.Fatalf("create with to_backend disabled after the probe = %d %s, want 400 naming it disabled", rec.Code, rec.Body.String())
+		}
+		if n := migrations(t, pool); n != 0 {
+			t.Errorf("migration rows = %d, want none", n)
+		}
+	})
+
+	// Issue #650 point 12: the lock-held comparison left the credential
+	// reference out; a row whose reference changed after the probe — an
+	// endpoint that answers another key with other vectors — passed as the
+	// row the probe tested.
+	t.Run("a_key_reference_changed_after_the_probe_refuses_create", func(t *testing.T) {
+		pool, h := setup(t)
+		defer func() { createBeforeLockHook = nil }()
+		createBeforeLockHook = func() {
+			if _, err := pool.Exec(ctx, `UPDATE context_backends SET api_key_ref = 'rotated-key', updated_at = now() WHERE name = $1`, emcBackendName); err != nil {
+				t.Error(err)
+			}
+		}
+		rec := manageAdmin(t, h, create)
+		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), emcBackendName+": its key reference changed") {
+			t.Fatalf("create with a key reference changed after the probe = %d %s, want 400 naming the changed reference", rec.Code, rec.Body.String())
+		}
+		if strings.Contains(rec.Body.String(), "rotated-key") {
+			t.Errorf("the refusal names the reference itself: %s", rec.Body.String())
+		}
+		if n := migrations(t, pool); n != 0 {
+			t.Errorf("migration rows = %d, want none", n)
+		}
+	})
+
 	t.Run("confirm_refuses_a_row_armed_on_one_model_after_create", func(t *testing.T) {
 		pool, h := setup(t)
 		emcNextIndexes(t, pool)
