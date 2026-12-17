@@ -304,3 +304,64 @@ func TestUnitBudgetCountsWhatItTook(t *testing.T) {
 		t.Fatalf("after the release the share still holds %d unit(s) — a unit leaked", b.held[o])
 	}
 }
+
+// TestExtraUnitsLeaveOneUnitFree (review of #657, round 2, finding 3): a
+// round takes more units of a target only while one stays free in the
+// dispatcher's count, whoever holds the others — another background embed,
+// a /v1 lease, an external weight. Before, the round counted only its own
+// process's share (all slots but one): with one unit of four held by someone
+// else it took the other three, and an interactive try found the target
+// full ("target busy, would block").
+func TestExtraUnitsLeaveOneUnitFree(t *testing.T) {
+	const host = "http://gpu:4"
+	d := dispatch.New(nil, dispatch.DefaultSettings())
+	t.Cleanup(d.Close)
+	o, _ := dispatch.NormalizeOrigin(host)
+	d.UpdatePolicy(dispatch.Policy{Targets: map[string]dispatch.TargetPolicy{o: {Slots: 4}}})
+	ctx := context.Background()
+	heldOn := func() int {
+		for _, ts := range d.Snapshot().Targets {
+			if ts.Origin == o {
+				return ts.Held
+			}
+		}
+		return 0
+	}
+	// One unit held by someone outside the round's share.
+	foreign, _, err := d.TryAcquire(ctx, dispatch.Request{Target: dispatch.Target{Origin: host}, Class: dispatch.ClassBackground, Role: "embed"})
+	if err != nil {
+		t.Fatalf("foreign lease: %v", err)
+	}
+	defer foreign.Release()
+
+	var b unitBudget
+	_, units, release, err := acquireBackfillUnits(ctx, embedcache.Admission{Admitter: d, Class: dispatch.ClassBackground},
+		budgetChain(t, host), "embed", 3, &b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	if got, held := units.count(), heldOn(); got != 2 || held != 3 {
+		t.Fatalf("the round holds %d unit(s), the target %d of 4 — want 2 and 3: one unit stays free", got, held)
+	}
+	// The free unit is there for the next request.
+	l, _, err := d.TryAcquire(ctx, dispatch.Request{Target: dispatch.Target{Origin: host}, Class: dispatch.ClassBackground, Role: "embed"})
+	if err != nil {
+		t.Fatalf("the target's last unit is not free: %v", err)
+	}
+	l.Release()
+
+	// Without anyone else on the target the round takes its share (three of
+	// four) as before.
+	release()
+	foreign.Release()
+	_, units2, release2, err := acquireBackfillUnits(ctx, embedcache.Admission{Admitter: d, Class: dispatch.ClassBackground},
+		budgetChain(t, host), "embed", 3, &b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release2()
+	if got := units2.count(); got != 3 {
+		t.Fatalf("the round holds %d unit(s) on a target nobody else holds, want its share of 3", got)
+	}
+}

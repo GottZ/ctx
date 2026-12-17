@@ -43,7 +43,7 @@ var ErrWouldBlock = errors.New("dispatch: target busy, would block")
 // (ErrInvalidClass outside the class table, A03-W1), then the principal gate
 // (ErrPrincipalConflict, ErrClassUnauthorized — I-K10, W01-7), then B8.
 func (d *Dispatcher) TryAcquire(ctx context.Context, req Request) (*Lease, context.Context, error) {
-	_, l, runCtx, err := d.tryAcquire(ctx, []Candidate{{Request: req}})
+	_, l, runCtx, err := d.tryAcquire(ctx, []Candidate{{Request: req}}, 0)
 	return l, runCtx, err
 }
 
@@ -51,8 +51,10 @@ func (d *Dispatcher) TryAcquire(ctx context.Context, req Request) (*Lease, conte
 // any.go): the same choice as acquire (chooseLocked), the admission of the
 // chosen one, else the would-block answer of the target the waiter would
 // have waited on — for an external request with the Retry-After of its own
-// position there. idx names the candidate the answer is about.
-func (d *Dispatcher) tryAcquire(ctx context.Context, cands []Candidate) (int, *Lease, context.Context, error) {
+// position there. idx names the candidate the answer is about. spare > 0
+// admits only when that many slot units of the chosen target stay unheld
+// after the admission (TryAcquireSpare, units.go), in the same mutex section.
+func (d *Dispatcher) tryAcquire(ctx context.Context, cands []Candidate, spare int) (int, *Lease, context.Context, error) {
 	req := cands[0].Request
 	if err := ctx.Err(); err != nil {
 		return 0, nil, nil, err // canceled ctx never admits
@@ -85,7 +87,11 @@ func (d *Dispatcher) tryAcquire(ctx context.Context, cands []Candidate) (int, *L
 	// Same immediate half as Acquire (admitNowLocked): pass-through for the
 	// in-house classes on a target without slots, ErrExternalNotOffered for
 	// an external request on a target that does not offer it.
-	l, err := d.admitNowLocked(st, w, now)
+	var l *Lease
+	var err error
+	if d.leavesSpareLocked(st, w, spare) {
+		l, err = d.admitNowLocked(st, w, now)
+	}
 	if l == nil && err == nil && w.class.External() {
 		// O1 (A03-W8): the Retry-After of an external would-block is the
 		// own position's, read in this mutex section — never the class-wide

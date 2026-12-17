@@ -103,7 +103,7 @@ func (d *Dispatcher) TryAcquireAny(ctx context.Context, cands []Candidate) (int,
 	if err := oneRequest(cands); err != nil {
 		return -1, nil, nil, err
 	}
-	return d.tryAcquire(ctx, cands)
+	return d.tryAcquire(ctx, cands, 0)
 }
 
 // AcquireAmong is AcquireAny through any Admitter: the dispatcher's door

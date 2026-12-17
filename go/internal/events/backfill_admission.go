@@ -367,14 +367,29 @@ func admitFirstUnit(ctx context.Context, try tryAdmitter, class dispatch.Class, 
 
 // takeExtraUnits adds non-blocking units on host to units while the target
 // has one free, up to want and the process's share of its slots (all slots
-// without a budget).
+// without a budget). With the dispatcher's spare door (dispatch.
+// SpareTryAdmitter) a further unit is taken only while one unit of the
+// target stays free after it in the dispatcher's count — whoever holds the
+// others: a /v1 lease, another background embed, an external weight (review
+// of #657, round 2, finding 3; the process share alone counted only its own
+// rounds). The dispatcher decides it under its mutex with the admission, so
+// a race costs a unit, never takes the last one.
 func takeExtraUnits(ctx context.Context, try tryAdmitter, class dispatch.Class, role, host string, units *batchUnits, want, slots int) {
 	limit := min(want, slots)
 	if units.budget != nil {
 		limit = min(want, budgetCap(slots))
 	}
+	spare, _ := try.(dispatch.SpareTryAdmitter)
 	for len(units.leases) < limit && units.budget.take(units.origin, slots) {
-		l, rc, err := try.TryAcquire(ctx, dispatch.Request{Target: dispatch.Target{Origin: host}, Class: class, Role: role})
+		req := dispatch.Request{Target: dispatch.Target{Origin: host}, Class: class, Role: role}
+		var l *dispatch.Lease
+		var rc context.Context
+		var err error
+		if spare != nil {
+			l, rc, err = spare.TryAcquireSpare(ctx, req, 1)
+		} else {
+			l, rc, err = try.TryAcquire(ctx, req)
+		}
 		if err != nil {
 			units.budget.give(units.origin, 1) // none free now: the round goes with what it holds
 			return
