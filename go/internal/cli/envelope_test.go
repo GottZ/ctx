@@ -336,11 +336,14 @@ func envelopeInventory() map[string]inventoryEntry {
 		// valid pack, or the command exits 1 on a finding instead of on the
 		// server's reason), then posts begin and must map the envelope.
 		"pack import": e1(-1, "pack", "import", "fixture-pack", "--scope", "default:pack-fixture"),
+		// Export reads /api/whoami first: the fake server's success:false is
+		// the envelope's reason, before any file is written.
+		"pack export": e1(-1, "pack", "export", "--name", "fixture-pack", "--scope", "acme:main", "--out", "export-fixture-out"),
 		// Removal: args carry a well-formed uuid and scope so the command
 		// reaches the server and maps its envelope failure (success:false).
 		"pack remove": e1(-1, "pack", "remove", "--pack-uuid", "11111111-1111-4111-8111-111111111111", "--scope", "default:pack-fixture"),
-		"init":           skip("first-run wizard: builds its own client and probes api.github.com"),
-		"mcp serve":      skip("speaks MCP on stdin/stdout until stdin closes and reads no /api envelope; stdout carries protocol frames only (mcp_serve_test.go)"),
+		"init":        skip("first-run wizard: builds its own client and probes api.github.com"),
+		"mcp serve":   skip("speaks MCP on stdin/stdout until stdin closes and reads no /api envelope; stdout carries protocol frames only (mcp_serve_test.go)"),
 	}
 }
 
