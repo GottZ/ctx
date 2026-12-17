@@ -41,7 +41,9 @@ func TestBackfillBatched_Integration(t *testing.T) {
 	if testing.Short() {
 		t.Skip("integration test")
 	}
-	pool := testdb.SetupTestDB(t)
+	// The pool ctxd runs on (ctxdSizedPool): the arm's workers do not
+	// depend on the host's cores.
+	pool := ctxdSizedPool(t, testdb.SetupTestDB(t))
 	ctx := context.Background()
 	s := NewScheduler(pool, config.NewStore(&config.Config{}), backends.NewPool(nil, nil), StartupConfig{})
 

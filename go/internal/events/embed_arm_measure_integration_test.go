@@ -325,7 +325,9 @@ func TestMeasureEmbedArms(t *testing.T) {
 	if os.Getenv("CTX_EMBED_ARM_MEASURE") != "1" {
 		t.Skip("measurement: set CTX_EMBED_ARM_MEASURE=1")
 	}
-	pool := testdb.SetupTestDB(t)
+	// The pool ctxd runs on: the arm's workers as in production, not as
+	// the host's cores give them (ctxdSizedPool).
+	pool := ctxdSizedPool(t, testdb.SetupTestDB(t))
 	s := NewScheduler(pool, config.NewStore(&config.Config{}), backends.NewPool(nil, nil), StartupConfig{})
 	s.embedVerifySync = true
 	d := 30 * time.Second

@@ -28,8 +28,40 @@ import (
 	"github.com/GottZ/ctx/internal/config"
 	"github.com/GottZ/ctx/internal/dispatch"
 	"github.com/GottZ/ctx/internal/embed"
+	"github.com/GottZ/ctx/internal/store"
 	"github.com/GottZ/ctx/internal/testdb"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
+
+// ctxdSizedPool opens a second pool on the test database the way ctxd opens
+// its own (store.NewPool: 20 connections). The arms' parallelism follows from
+// the pool's size (armWorkerCap: a quarter of it), and the test database's
+// pool has pgx's default size, max(4, NumCPU) — one worker on the two-core
+// CI runner, three on a twelve-core host. A test of parallel rounds runs on
+// the pool ctxd runs on, whatever host it runs on.
+func ctxdSizedPool(t *testing.T, pool *pgxpool.Pool) *pgxpool.Pool {
+	t.Helper()
+	p, err := store.NewPool(context.Background(), pool.Config().ConnString())
+	if err != nil {
+		t.Fatalf("ctxd-sized pool: %v", err)
+	}
+	t.Cleanup(p.Close)
+	return p
+}
+
+// smallPool opens a second pool on the test database with maxConns
+// connections: the parallelism of an instance whose pool is that small.
+func smallPool(t *testing.T, pool *pgxpool.Pool, maxConns int32) *pgxpool.Pool {
+	t.Helper()
+	cfg := pool.Config()
+	cfg.MaxConns = maxConns
+	p, err := pgxpool.NewWithConfig(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("small pool: %v", err)
+	}
+	t.Cleanup(p.Close)
+	return p
+}
 
 // listEmbedServer answers the ollama wire with a string or a list input. It
 // records every request's block markers (blk-NNN in the title), the
@@ -173,7 +205,8 @@ func TestEmbedMigrateBatched_Integration(t *testing.T) {
 	if testing.Short() {
 		t.Skip("integration test")
 	}
-	pool := testdb.SetupTestDB(t)
+	// The pool ctxd runs on: two workers per slot target (armWorkerCap 5).
+	pool := ctxdSizedPool(t, testdb.SetupTestDB(t))
 	ctx := context.Background()
 	s := NewScheduler(pool, config.NewStore(&config.Config{}), backends.NewPool(nil, nil), StartupConfig{})
 	s.embedVerifySync = true
@@ -456,7 +489,8 @@ func TestEmbedMigrateBatchedReview_Integration(t *testing.T) {
 	if testing.Short() {
 		t.Skip("integration test")
 	}
-	pool := testdb.SetupTestDB(t)
+	// The pool ctxd runs on: two workers per slot target (armWorkerCap 5).
+	pool := ctxdSizedPool(t, testdb.SetupTestDB(t))
 	ctx := context.Background()
 	s := NewScheduler(pool, config.NewStore(&config.Config{}), backends.NewPool(nil, nil), StartupConfig{})
 	s.embedVerifySync = true
