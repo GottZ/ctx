@@ -3669,17 +3669,26 @@ var guardBatchResolvable = []string{"needs_review", "near_duplicate", "possible_
 
 // dedupeGuardBatchIDs validates ids in Go so one malformed entry degrades to
 // a skip instead of failing the whole statement; dedup keeps the accounting
-// one-row-per-id.
+// one-row-per-id. A valid id comes back in its canonical spelling (lower
+// case, with hyphens), the one id::text returns: the callers key the rows
+// they read by it, and an id sent in capitals — the same block — was looked
+// up under its own spelling and answered not_found (review of #641). Two
+// spellings of one id are one entry. A skip of a valid id names the
+// canonical spelling, a skip as invalid_id the entry as it was sent.
 func dedupeGuardBatchIDs(ids []string) (valid []string, skipped []GuardSkip) {
 	skipped = make([]GuardSkip, 0)
 	valid = make([]string, 0, len(ids))
 	seen := make(map[string]bool, len(ids))
 	for _, id := range ids {
+		parsed, err := uuid.Parse(id)
+		if err == nil {
+			id = parsed.String()
+		}
 		if seen[id] {
 			continue
 		}
 		seen[id] = true
-		if _, err := uuid.Parse(id); err != nil {
+		if err != nil {
 			skipped = append(skipped, GuardSkip{ID: id, Reason: "invalid_id"})
 			continue
 		}

@@ -99,16 +99,18 @@ func TestGuardVerdictR2_B2_DeferredHoldsACodeOnly(t *testing.T) {
 		if _, err := RunGuardVerdicts(ctx, pool, gvR2HTTPRouter(srv.URL), set, []string{"private"}, opts); err != nil {
 			t.Fatal(err)
 		}
+		// A 400 is a refusal before any model read the prompt: paused, not
+		// counted (follow-up of #641).
 		w := gvR2Waiting(t, pool, gvNew)
-		if w.deferred != "backend" || w.attempts != 1 || w.retry == "" {
-			t.Errorf("stored deferral %+v — want the code backend, counted, paused", w)
+		if w.deferred != "no_backend" || w.attempts != 0 || w.retry == "" {
+			t.Errorf("stored deferral %+v — want the code no_backend, uncounted, paused", w)
 		}
 		own, err := store.GetBlock(ctx, pool, set, gvNew, []string{"private"}, nil)
 		if err != nil || own == nil {
 			t.Fatal(err)
 		}
-		if v := own.Metadata["guard_verdict_deferred"]; v != "backend" {
-			t.Errorf("own reader sees guard_verdict_deferred %v, want the code backend", v)
+		if v := own.Metadata["guard_verdict_deferred"]; v != "no_backend" {
+			t.Errorf("own reader sees guard_verdict_deferred %v, want the code no_backend", v)
 		}
 		foreign, err := store.GetBlock(ctx, pool, set, gvNew, []string{"gvforeign"}, []string{gvNew})
 		if err != nil || foreign == nil {
@@ -130,8 +132,8 @@ func TestGuardVerdictR2_B2_DeferredHoldsACodeOnly(t *testing.T) {
 		if _, err := RunGuardVerdicts(ctx, pool, gvR2HTTPRouter(url), set, []string{"private"}, opts); err != nil {
 			t.Fatal(err)
 		}
-		if w := gvR2Waiting(t, pool, gvNew); w.deferred != "backend" || strings.Contains(w.deferred, url) {
-			t.Errorf("stored deferral %+v — want the code backend, no address", w)
+		if w := gvR2Waiting(t, pool, gvNew); w.deferred != "no_backend" || strings.Contains(w.deferred, url) {
+			t.Errorf("stored deferral %+v — want the code no_backend, no address", w)
 		}
 	})
 	t.Run("legacy raw text is not served", func(t *testing.T) {

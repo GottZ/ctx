@@ -9,7 +9,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 const apiFetch = vi.fn().mockResolvedValue({ success: true })
 vi.mock('../api', () => ({ apiFetch: (...args: unknown[]) => apiFetch(...args) }))
 
-import { fetchEgo, fetchGraphAll } from './api'
+import { fetchEgo, fetchGraphAll, getBlock } from './api'
 
 describe('fetchEgo class-channel serialization', () => {
   beforeEach(() => apiFetch.mockClear())
@@ -55,5 +55,23 @@ describe('fetchGraphAll serialization', () => {
     // No traversal params exist on this endpoint — nothing may emit them.
     expect(url).not.toContain('hops')
     expect(url).not.toContain('per_node_cap')
+  })
+})
+
+// The guard page reads a verdict archive with include_archived (#201); every
+// other read keeps the body it always had — no key, not a false one.
+describe('getBlock body', () => {
+  beforeEach(() => apiFetch.mockClear())
+
+  it('sends include_archived only when asked', async () => {
+    await getBlock('b1')
+    await getBlock('b1', undefined)
+    await getBlock('b1', true)
+    const bodies = apiFetch.mock.calls.map((c) => JSON.parse((c[1] as { body: string }).body) as unknown)
+    expect(bodies).toEqual([
+      { action: 'get', id: 'b1' },
+      { action: 'get', id: 'b1' },
+      { action: 'get', id: 'b1', include_archived: true },
+    ])
   })
 })

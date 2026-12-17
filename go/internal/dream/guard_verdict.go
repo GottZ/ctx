@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
+	"slices"
 	"strings"
 	"time"
 
@@ -157,7 +159,7 @@ func RunGuardVerdicts(ctx context.Context, pool *pgxpool.Pool, r *Router, set *b
 			st.Deferred++
 			reason := verdictDeferReason(err)
 			if !counted {
-				reason = guard.VerdictDeferNoBackend // no model was asked: no eligible backend, or admission refused
+				reason = guard.VerdictDeferNoBackend // no model was asked (modelAsked)
 			}
 			deferVerdict(ctx, pool, id, guardVerdictRetryPause, reason, counted, err)
 		default:
@@ -196,7 +198,9 @@ func judgeWaitingBlock(ctx context.Context, pool *pgxpool.Pool, r *Router, set *
 	if n == nil {
 		return guard.ErrVerdictStale
 	}
-	near, err := guard.VerdictNeighbours(ctx, pool, set, id, opts.Candidates+guardVerdictNeighbours, opts.EfSearch)
+	// The near blocks the prompt shows beside N: one more than shown, the
+	// candidate of the pair is left out of them (without).
+	near, err := guard.VerdictNeighbours(ctx, pool, set, id, guardVerdictNeighbours+1, opts.EfSearch)
 	if err != nil {
 		return err
 	}
@@ -211,9 +215,15 @@ func judgeWaitingBlock(ctx context.Context, pool *pgxpool.Pool, r *Router, set *
 	// (review H2) and that no block replaces (review C1, round 3: N saying
 	// what a superseded C said is a return to that statement, not a
 	// duplicate — archived against C, it would be gone, since only the
-	// replacing block stands).
+	// replacing block stands). The search applies all three before its
+	// limit (guard.VerdictCandidates); the review threshold cuts the list
+	// here, where it is ordered by similarity.
+	nearest, err := guard.VerdictCandidates(ctx, pool, set, id, slices.Collect(maps.Keys(family)), opts.Candidates, opts.EfSearch)
+	if err != nil {
+		return err
+	}
 	var cands []guard.VerdictNeighbour
-	for _, c := range near {
+	for _, c := range nearest {
 		if c.Similarity >= floor && c.Scope == n.Scope && !family[c.ID] && !c.Superseded && len(cands) < opts.Candidates {
 			cands = append(cands, c)
 		}
@@ -284,14 +294,21 @@ func without(list []guard.VerdictNeighbour, id string) []guard.VerdictNeighbour 
 // round 3).
 type verdictAsked bool
 
-// modelAsked reports whether a chain walk sent the call to a backend: an
-// attempt other than a row skipped for want of a model ("no_model", which
-// llm.ChatChainVia records without a wire call). A chain that came up empty
-// (no backend the sensitivity admits) or an admission that refused the first
-// attempt records none.
+// modelAsked reports whether a chain walk reached a model: an attempt that
+// was answered ("ok"), that a server answered with a 500 (server_fault — it
+// ran the request) or that ran into its deadline (timeout — slow, not down).
+// These are the attempts that cost a model's work, which is what the count
+// bounds. Every other outcome left the prompt unread and says something
+// about the pool, not about the block: a chain that came up empty, a row
+// without a model for the role (no_model), a refused admission, a dispatcher
+// abort, a refused or broken connection (transport), 502/503/504 (gateway),
+// 401/403 (auth), 400/404/413 (bad_request), 429, 402. Counted, a wrong key
+// or a model name the endpoint does not serve used up every waiting block in
+// sixteen passes, none of them read by a model (follow-up of #641).
 func modelAsked(attempts []llm.ChainAttempt) bool {
 	for _, a := range attempts {
-		if a.Class != "no_model" {
+		switch a.Class {
+		case backends.ClassOK.String(), backends.ClassServerFault.String(), backends.ClassTimeout.String():
 			return true
 		}
 	}

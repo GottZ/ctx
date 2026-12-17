@@ -220,12 +220,17 @@ export interface BlockDetail {
  * Full block via the scope-gated `manage get`. `graph_visible` is the server's
  * verdict whether the block's type can be the focus of /api/graph/ego (false
  * for retrieval-excluded types like system-meta, checkpoint); absent on servers
- * older than the flag, so callers must default it to true.
+ * older than the flag, so callers must default it to true. `include_archived`
+ * reads an archived block too (#201; a full id, the key's own scopes) — the
+ * guard page's verdict archives. Left out, the body is the one it always was.
  */
-export function getBlock(id: string): Promise<{ success: true; block: BlockDetail; graph_visible?: boolean }> {
+export function getBlock(
+  id: string,
+  include_archived?: boolean,
+): Promise<{ success: true; block: BlockDetail; graph_visible?: boolean }> {
   return apiFetch<{ success: true; block: BlockDetail; graph_visible?: boolean }>('/api/manage', {
     method: 'POST',
-    body: JSON.stringify({ action: 'get', id }),
+    body: JSON.stringify({ action: 'get', id, include_archived }),
   })
 }
 

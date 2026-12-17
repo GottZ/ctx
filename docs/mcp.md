@@ -824,8 +824,9 @@ matched partner block and the similarity score, most similar first.
 | `ids` | string[] | required | block ids, 1 to 500 |
 | `resolution` | string | required | `keep` (clear the flag), `archive` (archive as duplicate) or `retry` (hand a block that waits for the LLM verdict back to it with a fresh count) |
 
-`confirm_writes` keys can only `keep` here — a batch archive is not stageable; the
-[`archive`](#archive) tool stages the archive of one block. **Answer:**
+`confirm_writes` keys can `keep` and `retry` here, not `archive` — a batch archive is not
+stageable; the [`archive`](#archive) tool stages the archive of one block. Neither is staged:
+`keep` clears a flag and `retry` only hands a waiting block back to the verdict. **Answer:**
 `{"success": true, "resolution": …, "resolved_count": <n>, "skipped_count": <n>, "resolved": [ … ], "skipped": [ … ]}`;
 every id appears as resolved or skipped with a reason.
 

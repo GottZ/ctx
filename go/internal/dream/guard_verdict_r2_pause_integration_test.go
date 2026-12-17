@@ -83,8 +83,10 @@ func TestGuardVerdictR2_B5_EveryFailurePauses(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		if w := gvR2Waiting(t, pool, gvNew); hits != 1 || w.attempts != 1 {
-			t.Errorf("3 passes back to back: %d requests, deferral %+v — want 1 request, counted", hits, w)
+		// Paused, and not counted: a 400 is a refusal before a model read
+		// the prompt (follow-up of #641).
+		if w := gvR2Waiting(t, pool, gvNew); hits != 1 || w.attempts != 0 || w.retry == "" {
+			t.Errorf("3 passes back to back: %d requests, deferral %+v — want 1 request, paused, uncounted", hits, w)
 		}
 	})
 	t.Run("the verdict's write fails", func(t *testing.T) {

@@ -99,9 +99,10 @@ type VerdictNeighbour struct {
 	Sensitivity string
 	CreatedAt   time.Time
 	Similarity  float64
-	// Superseded: another block replaces this one (superseded_by is set). Such
-	// a block is shown as a neighbour, never judged as a candidate (review C1
-	// of #635, round 3).
+	// Superseded: another block replaces this one (verdictSupersededSQL: the
+	// column, or a supersedes link the query hides it for). Such a block is
+	// shown as a neighbour, never judged as a candidate (review C1 of #635,
+	// round 3).
 	Superseded bool
 }
 
@@ -110,12 +111,21 @@ type VerdictNeighbour struct {
 const verdictLinksShown = 8
 
 // verdictPendingSQL picks the blocks that wait for a verdict ($1 scopes, $2 the
-// checked types, $3 limit), fewest failed attempts first, then oldest flag: flagged by the batch, not
-// archived, a current vector, never resolved by a person (guard-resolve's
-// guard_resolution wins for good), not inside a retry pause, and below
-// VerdictAttemptsMax attempts. The flag time
-// is guard_checked_at (FlaggedSQL's reading; a text that is no timestamp sorts
-// first). idx_guard_status (guard_status <> 'active') carries the status test.
+// checked types, $3 limit): flagged by the batch, not archived, a current
+// vector, never resolved by a person (guard-resolve's guard_resolution wins
+// for good), not inside a retry pause, and below VerdictAttemptsMax attempts.
+//
+// The order: a block no pass has deferred yet comes first, the oldest flag
+// first among them; then the deferred ones, the one whose pause ended longest
+// ago first. Every deferral, counted or not, sends a block behind the ones
+// that wait untried and to the end of the deferred ones. Ordered by the
+// counted attempts instead, a block deferred without a count — no backend its
+// sensitivity admits, a refused connection — kept zero attempts and so its
+// place at the head: with a batch of such blocks waiting, every pass picked
+// them again as soon as their pause ended and no block behind them was
+// judged (follow-up of #641). The flag time is guard_checked_at (FlaggedSQL's
+// reading; a text that is no timestamp sorts first). idx_guard_status
+// (guard_status <> 'active') carries the status test.
 var verdictPendingSQL = `SELECT id::text FROM context_blocks
 	WHERE guard_status = 'needs_review'
 	  AND NOT is_archived
@@ -126,8 +136,9 @@ var verdictPendingSQL = `SELECT id::text FROM context_blocks
 	  AND (CASE WHEN pg_input_is_valid(metadata->>'guard_verdict_retry_at', 'timestamptz')
 	            THEN (metadata->>'guard_verdict_retry_at')::timestamptz <= now() ELSE true END)
 	  AND NOT (` + store.GuardVerdictExhaustedSQL("metadata") + `)
-	ORDER BY CASE WHEN pg_input_is_valid(metadata->>'guard_verdict_attempts', 'integer')
-	              THEN (metadata->>'guard_verdict_attempts')::int ELSE 0 END,
+	ORDER BY COALESCE(metadata, '{}'::jsonb) ? 'guard_verdict_deferred',
+	         CASE WHEN pg_input_is_valid(metadata->>'guard_verdict_retry_at', 'timestamptz')
+	              THEN (metadata->>'guard_verdict_retry_at')::timestamptz END NULLS FIRST,
 	         CASE WHEN pg_input_is_valid(metadata->>'guard_checked_at', 'timestamptz')
 	              THEN (metadata->>'guard_checked_at')::timestamptz END NULLS FIRST, created_at
 	LIMIT $3`
@@ -221,14 +232,35 @@ func LoadVerdictBlocks(ctx context.Context, q pgxdb.Querier, ids []string) (map[
 	return out, nil
 }
 
-// verdictNeighboursSQL is ctx_guard_check's candidate query as a top-n list
-// ($1 the block's vector as text, $2 its id, $3 its scope, $4 the candidate
-// types, $5 same scope only, $6 n): not archived, a current vector, no chunk,
-// a candidate type, the own scope or a scope of the own tenant
-// (migration 156) — the verdict never sees a block of another tenant.
-const verdictNeighboursSQL = `SELECT c.id::text, c.scope, c.title, COALESCE(c.sensitivity, ''), c.created_at,
+// verdictSupersededSQL is true when another block replaces the context_blocks
+// row aliased c: its superseded_by is set, or a supersedes link points at it
+// that the query reads as "replaced" — raw_confidence at 0.7 or pinned
+// (dream.SupersedesMap's gate), from a live block of its own scope. The
+// column alone misses such a block (follow-up of #641): the reconcile sets it
+// from the weighted confidence (store.SupersedesSnapshotConfidence), which is
+// the raw one times both blocks' quality, so a guess the query already hides
+// the block for can leave the column empty, and so does a link whose target
+// is a chunk. A new block that says what such a block said is a return to
+// that statement, not its duplicate (review C1 of #635, round 3).
+// idx_dream_links_target serves the links.
+func verdictSupersededSQL(c string) string {
+	return `(` + c + `.superseded_by IS NOT NULL OR EXISTS (SELECT 1 FROM context_dream_links hl
+	           JOIN context_blocks hs ON hs.id = hl.source_block_id
+	          WHERE hl.target_block_id = ` + c + `.id AND hl.relationship = 'supersedes'
+	            AND (hl.raw_confidence >= 0.7 OR hl.pinned)
+	            AND NOT hs.is_archived AND hs.scope = ` + c + `.scope))`
+}
+
+// verdictNearSQL is ctx_guard_check's candidate query as a top-n list ($1 the
+// block's vector as text, $2 its id, $3 its scope, $4 the candidate types, $5
+// same scope only, $6 n): not archived, a current vector, no chunk, a
+// candidate type, the own scope or a scope of the own tenant (migration 156)
+// — the verdict never sees a block of another tenant. extra is a further
+// condition on the row c ("" for none), applied before the limit.
+func verdictNearSQL(extra string) string {
+	return `SELECT c.id::text, c.scope, c.title, COALESCE(c.sensitivity, ''), c.created_at,
 	       round((1 - (c.embedding::halfvec(1024) <=> $1::vector(1024)::halfvec(1024)))::numeric, 4)::float8,
-	       c.superseded_by IS NOT NULL
+	       ` + verdictSupersededSQL("c") + `
 	  FROM context_blocks c
 	 WHERE c.id != $2::uuid
 	   AND NOT c.is_archived
@@ -239,15 +271,50 @@ const verdictNeighboursSQL = `SELECT c.id::text, c.scope, c.title, COALESCE(c.se
 	   AND (NOT $5::boolean OR c.scope = $3)
 	   AND (c.scope = $3 OR c.scope IN (
 	         SELECT ts2.scope FROM context_tenant_scopes ts2
-	          WHERE ts2.tenant_id = (SELECT ts.tenant_id FROM context_tenant_scopes ts WHERE ts.scope = $3)))
+	          WHERE ts2.tenant_id = (SELECT ts.tenant_id FROM context_tenant_scopes ts WHERE ts.scope = $3)))` + extra + `
 	 ORDER BY c.embedding::halfvec(1024) <=> $1::vector(1024)::halfvec(1024)
 	 LIMIT $6`
+}
+
+var (
+	// verdictNeighboursSQL: the near blocks as the prompt shows them.
+	verdictNeighboursSQL = verdictNearSQL("")
+	// verdictCandidatesSQL: the near blocks a verdict may be given against
+	// ($7 the ids left out) — the block's own scope, replaced by no block.
+	verdictCandidatesSQL = verdictNearSQL(`
+	   AND c.scope = $3
+	   AND NOT ` + verdictSupersededSQL("c") + `
+	   AND c.id <> ALL($7::uuid[])`)
+)
 
 // VerdictNeighbours returns the n nearest candidates of block id (its type's
 // candidate policy), most similar first, read through the HNSW index in a
 // read-only transaction of its own with the guard's search window
-// (efSearch) and the index plan the batch pins (guardIndexPlanOn).
+// (efSearch) and the index plan the batch pins (guardIndexPlanOn). They are
+// the near blocks the prompt shows; a superseded one is among them, marked.
 func VerdictNeighbours(ctx context.Context, pool pgxdb.Beginner, set *blocktype.Set, id string, n, efSearch int) ([]VerdictNeighbour, error) {
+	return verdictNear(ctx, pool, set, id, n, efSearch, verdictNeighboursSQL)
+}
+
+// VerdictCandidates returns the n nearest blocks a verdict on block id may be
+// given against, most similar first: of id's own scope (an archive or a link
+// across scopes would hide the block from, or show a link to, readers who
+// cannot read the other side — review H3/N5 of #635), replaced by no block
+// (verdictSupersededSQL) and none of exclude (the supersedes family of id,
+// review H2). The conditions are part of the search, before its limit:
+// applied to a list of the nearest n afterwards, n superseded blocks in front
+// of a live one left no candidate at all, and the block was recorded clean
+// without a verdict on the live one (review of #641). The index scan goes on
+// until n rows pass (hnsw.iterative_scan), within pgvector's scan bound.
+func VerdictCandidates(ctx context.Context, pool pgxdb.Beginner, set *blocktype.Set, id string, exclude []string, n, efSearch int) ([]VerdictNeighbour, error) {
+	if exclude == nil {
+		exclude = []string{}
+	}
+	return verdictNear(ctx, pool, set, id, n, efSearch, verdictCandidatesSQL, exclude)
+}
+
+// verdictNear runs one of the two near-block statements for block id.
+func verdictNear(ctx context.Context, pool pgxdb.Beginner, set *blocktype.Set, id string, n, efSearch int, stmt string, more ...any) ([]VerdictNeighbour, error) {
 	var out []VerdictNeighbour
 	err := pgxdb.WriteOpts(ctx, pool, pgx.TxOptions{IsoLevel: pgx.ReadCommitted, AccessMode: pgx.ReadOnly},
 		pgxdb.At("guard: verdict neighbours"), func(tx pgx.Tx) error {
@@ -265,7 +332,8 @@ func VerdictNeighbours(ctx context.Context, pool pgxdb.Beginner, set *blocktype.
 			if _, err := tx.Exec(ctx, "SET LOCAL hnsw.iterative_scan = 'relaxed_order'; "+guardIndexPlanOn); err != nil {
 				return err
 			}
-			rows, err := tx.Query(ctx, verdictNeighboursSQL, vec, id, scope, set.GuardCandidateTypes(), set.GuardSameScopeOnly(typeName), n)
+			args := append([]any{vec, id, scope, set.GuardCandidateTypes(), set.GuardSameScopeOnly(typeName), n}, more...)
+			rows, err := tx.Query(ctx, stmt, args...)
 			if err != nil {
 				return err
 			}
@@ -347,13 +415,18 @@ const verdictLockSQL = `SELECT scope, type_name FROM context_blocks
 // verdictCandidateLockSQL re-reads a judged candidate under a share lock (a
 // writer of C waits for the verdict's short transaction; one that holds C
 // already makes the verdict stale): live, in N's scope, its text as judged
-// (VerdictState). It answers whether C is superseded: the share lock keeps
-// a reconcile from setting superseded_by until the verdict commits (it locks
-// C FOR NO KEY UPDATE), so the answer holds for the write.
-const verdictCandidateLockSQL = `SELECT superseded_by IS NOT NULL FROM context_blocks
-	WHERE id = $1::uuid AND NOT is_archived AND scope = $2
-	  AND content_hash = $3 AND title = $4 AND type_name = $5 AND category = $6
-	FOR SHARE SKIP LOCKED`
+// (VerdictState). It answers whether another block replaces C
+// (verdictSupersededSQL): the share lock keeps a reconcile from setting
+// superseded_by until the verdict commits (it locks C FOR NO KEY UPDATE), so
+// the column's answer holds for the write; the link half is read again after
+// the archive's claim (verdictCandidateSupersededSQL).
+var verdictCandidateLockSQL = `SELECT ` + verdictSupersededSQL("c") + ` FROM context_blocks c
+	WHERE c.id = $1::uuid AND NOT c.is_archived AND c.scope = $2
+	  AND c.content_hash = $3 AND c.title = $4 AND c.type_name = $5 AND c.category = $6
+	FOR SHARE OF c SKIP LOCKED`
+
+// verdictCandidateSupersededSQL: another block replaces the candidate $1.
+var verdictCandidateSupersededSQL = `SELECT ` + verdictSupersededSQL("c") + ` FROM context_blocks c WHERE c.id = $1::uuid`
 
 // verdictMetaSQL is the guard_verdict object a written verdict leaves on the
 // block ($1 verdict, $2 action, $3 candidate or ”, $4 source, $5 detail).
@@ -377,7 +450,8 @@ const verdictMetaSQL = `jsonb_build_object('verdict', $3::text, 'action', $4::te
 //     pair is then kept, with the verdict and not_archived "supersedes" in
 //     its record. Nor is N archived against a C that another block
 //     supersedes (not_archived "candidate_superseded", review C1 of #635,
-//     round 3), read with C's share lock;
+//     round 3) — by its superseded_by, read with C's share lock, or by a
+//     supersedes link the query hides C for, read again after the claim;
 //   - otherwise: a pinned topical link N→C for each pair whose action is link
 //     — same scope and both types dream-linkable, the candidate held by a
 //     key-share lock taken without waiting (a candidate held otherwise loses
@@ -450,17 +524,18 @@ func ApplyVerdict(ctx context.Context, pool interface {
 		// round 3): C "port 8080", D replaces C with 9090, N says 8080 again —
 		// the same text as C, and the only current statement of it. The pass
 		// judges no superseded candidate; this covers a C superseded while
-		// the model was asked.
+		// the model was asked. A flag-mode type is not flagged against such
+		// a C either.
 		if plan.Archive >= 0 && superseded[plan.Archive] {
 			plan = keepInstead(plan, "candidate_superseded")
 		}
 		if plan.Archive >= 0 {
-			done, err := applyVerdictArchive(ctx, tx, set, plan, typeName)
+			barred, err := applyVerdictArchive(ctx, tx, set, plan, typeName)
 			if err != nil {
 				return err
 			}
-			if archived = done; !done {
-				plan = keepInstead(plan, "supersedes")
+			if archived = barred == ""; !archived {
+				plan = keepInstead(plan, barred)
 			}
 		}
 		if plan.Archive < 0 {
@@ -513,13 +588,18 @@ const verdictSupersedesSourceSQL = `SELECT EXISTS (SELECT 1 FROM context_dream_l
 	WHERE source_block_id = $1::uuid AND relationship = 'supersedes')`
 
 // applyVerdictArchive archives N against the archiving pair's candidate.
-// archived is false, with nothing written, when N is the source of a
-// supersedes link (ApplyVerdict): the caller keeps it instead.
-func applyVerdictArchive(ctx context.Context, tx pgx.Tx, set *blocktype.Set, plan VerdictPlan, typeName string) (archived bool, err error) {
+// barred is "" when it did. Otherwise nothing was written and barred says why
+// the caller keeps N instead (detail not_archived): "supersedes" — N is the
+// source of a supersedes link (ApplyVerdict) — or "candidate_superseded" — a
+// supersedes link replaces C by now (verdictSupersededSQL). Both are read
+// after the claim: it holds the scope's guess lock, under which no dream
+// batch adds a supersedes guess, and ApplyVerdict holds the scope's
+// supersedes lock, which a declaration and a confirm wait for.
+func applyVerdictArchive(ctx context.Context, tx pgx.Tx, set *blocktype.Set, plan VerdictPlan, typeName string) (barred string, err error) {
 	p := plan.Pairs[plan.Archive]
 	detail, err := json.Marshal(verdictDetail(p))
 	if err != nil {
-		return false, fmt.Errorf("guard: verdict detail: %w", err)
+		return "", fmt.Errorf("guard: verdict detail: %w", err)
 	}
 	if set.GuardMode(typeName) == blocktype.GuardModeFlag {
 		_, err := tx.Exec(ctx, `UPDATE context_blocks SET guard_status = 'possible_duplicate',
@@ -530,24 +610,31 @@ func applyVerdictArchive(ctx context.Context, tx pgx.Tx, set *blocktype.Set, pla
 			WHERE id = $1::uuid`,
 			plan.BlockID, p.Similarity, p.Verdict, p.Action, p.CandidateID, p.Source, len(plan.Pairs), detail, p.CandidateID)
 		if err != nil {
-			return false, fmt.Errorf("guard: verdict flag: %w", err)
+			return "", fmt.Errorf("guard: verdict flag: %w", err)
 		}
-		return true, nil
+		return "", nil
 	}
 	matched := p.CandidateID
 	targets, ok, failed := claimArchive(ctx, tx, plan.BlockID, &GuardResult{BlockID: plan.BlockID, MatchedID: &matched})
 	if failed {
-		return false, fmt.Errorf("guard: verdict archive claim failed")
+		return "", fmt.Errorf("guard: verdict archive claim failed")
 	}
 	if !ok {
-		return false, ErrVerdictStale
+		return "", ErrVerdictStale
 	}
 	var source bool
 	if err := tx.QueryRow(ctx, verdictSupersedesSourceSQL, plan.BlockID).Scan(&source); err != nil {
-		return false, fmt.Errorf("guard: verdict archive: supersedes source: %w", err)
+		return "", fmt.Errorf("guard: verdict archive: supersedes source: %w", err)
 	}
 	if source {
-		return false, nil
+		return "supersedes", nil
+	}
+	var replaced bool
+	if err := tx.QueryRow(ctx, verdictCandidateSupersededSQL, matched).Scan(&replaced); err != nil {
+		return "", fmt.Errorf("guard: verdict archive: candidate superseded: %w", err)
+	}
+	if replaced {
+		return "candidate_superseded", nil
 	}
 	// The column says who archived it: archived_verdict, not the cosine's
 	// archived_dup nor a person's (store.GuardStatusArchivedVerdict).
@@ -559,22 +646,37 @@ func applyVerdictArchive(ctx context.Context, tx pgx.Tx, set *blocktype.Set, pla
 			updated_at = now()
 		WHERE id = $1::uuid`,
 		plan.BlockID, p.Similarity, p.Verdict, p.Action, p.CandidateID, p.Source, len(plan.Pairs), detail, matched); err != nil {
-		return false, fmt.Errorf("guard: verdict archive: %w", err)
+		return "", fmt.Errorf("guard: verdict archive: %w", err)
 	}
 	if _, err := store.ReconcileSupersedesTargets(ctx, tx, targets, ""); err != nil {
-		return false, fmt.Errorf("guard: verdict archive reconcile: %w", err)
+		return "", fmt.Errorf("guard: verdict archive reconcile: %w", err)
 	}
-	return true, nil
+	return "", nil
 }
 
 // verdictLinkSQL writes the verdict's link ($1 N, $2 C, $3 scope, $4 the
 // confidence, $5 metadata): pinned, so a dream batch's replace sweep keeps
-// it; an existing link of the pair is left as it is (a dream link or a
-// person's — the verdict adds, it never rewrites).
-const verdictLinkSQL = `INSERT INTO context_dream_links
+// it. A link the pair already has stays as it is when it is someone's
+// statement — pinned: a writer's declaration, a person's confirm, an earlier
+// verdict — or a supersedes guess, which says more than the verdict's
+// topical link and whose rewrite would restore its target. Any other row is a
+// dream guess, and the verdict takes it over: left alone, a guess below the
+// graph's confidence gates kept the pair without a visible link, and the next
+// dream cycle that no longer found the pair swept the guess away — the
+// update or conflict the verdict found was recorded nowhere but on N
+// (follow-up of #641). The transaction holds the scope's supersedes lock
+// exclusively (ApplyVerdict), so no dream batch of the scope holds the row.
+const verdictLinkSQL = `INSERT INTO context_dream_links AS l
 		(source_block_id, target_block_id, relationship, confidence, raw_confidence, scope, metadata, pinned)
 	VALUES ($1::uuid, $2::uuid, 'topical', $4::real, $4::real, $3, $5::jsonb, true)
-	ON CONFLICT (source_block_id, target_block_id) DO NOTHING`
+	ON CONFLICT (source_block_id, target_block_id) DO UPDATE SET
+		relationship = EXCLUDED.relationship,
+		confidence = EXCLUDED.confidence,
+		raw_confidence = EXCLUDED.raw_confidence,
+		metadata = EXCLUDED.metadata,
+		pinned = true,
+		created_at = now()
+	WHERE NOT l.pinned AND l.relationship <> 'supersedes'`
 
 // applyVerdictKeep keeps N: links for the pairs that link, status clean.
 func applyVerdictKeep(ctx context.Context, tx pgx.Tx, set *blocktype.Set, plan VerdictPlan, scope, typeName string) error {
@@ -713,8 +815,8 @@ type VerdictDeferReason string
 // The reasons; store.GuardVerdictDeferCodes is the same set, for the read
 // paths that drop any other value.
 const (
-	// VerdictDeferBackend: the chain gave no answer — no eligible backend, a
-	// wire error, a timeout.
+	// VerdictDeferBackend: a model was asked and the chain gave no answer —
+	// a 500, a timeout.
 	VerdictDeferBackend VerdictDeferReason = "backend"
 	// VerdictDeferCut: the answer stopped at the token cap.
 	VerdictDeferCut VerdictDeferReason = "cut"
@@ -727,8 +829,10 @@ const (
 	// the database.
 	VerdictDeferStore VerdictDeferReason = "store"
 	// VerdictDeferNoBackend: no model was asked — the dream chain has no
-	// backend the pair's sensitivity admits, or admission refused the call.
-	// Never counted (review C3 of #635, round 3).
+	// backend the pair's sensitivity admits, admission refused the call, or
+	// every row tried refused it before a model read it (a refused
+	// connection, 401/403, 404, 429, 502–504). Never counted (review C3 of
+	// #635, round 3).
 	VerdictDeferNoBackend VerdictDeferReason = "no_backend"
 )
 
