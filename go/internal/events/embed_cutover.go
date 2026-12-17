@@ -634,14 +634,16 @@ func ConfirmEmbedMigration(ctx context.Context, db *pgxpool.Pool, bpool *backend
 	if confirmBeforeSwapHook != nil {
 		confirmBeforeSwapHook()
 	}
-	if err := runConfirmSwapTx(ctx, db, migrationID, row, targets, tenantRows, o.tenantEmbedRowsConfirmed, o.probe != nil, probes); err != nil {
+	swapAliases, err := runConfirmSwapTx(ctx, db, migrationID, row, targets, tenantRows, o.tenantEmbedRowsConfirmed, o.probe != nil, probes,
+		aliases, o.gatewayConsumersConfirmed)
+	if err != nil {
 		return nil, err
 	}
 
 	res := &EmbedCutoverResult{
 		MigrationID: migrationID, FromModel: row.fromModel, ToModel: row.toModel,
 		VisibilityLoss: row.visibilityLoss, FlippedBackends: targetNames(targets), EndpointProbes: probes,
-		GatewayAliases: aliases, TenantEmbedRows: tenantRows,
+		GatewayAliases: swapAliases, TenantEmbedRows: tenantRows,
 	}
 	// (6) Post-commit, synchronous, each independent (a failure in one
 	// never skips the others — they are separate convergence nets; errors
@@ -749,10 +751,15 @@ func confirmNextIndexesReady(ctx context.Context, db *pgxpool.Pool) error {
 // runConfirmSwapTx is the ONE §4.8 transaction (steps 1-5 of the sketch).
 // tenantRows are the tenant embed rows the preflight named, tenantConfirmed
 // the operator's statement about them (WithTenantEmbedRowsConfirmed); probed
-// says the confirm ran the endpoint probes, probes are theirs.
+// says the confirm ran the endpoint probes, probes are theirs; aliases are
+// the gateway aliases the confirm read first, gatewayConfirmed the
+// operator's statement about their consumers (WithGatewayConsumersConfirmed).
+// It returns the gateway aliases it read under its lock.
 func runConfirmSwapTx(ctx context.Context, db *pgxpool.Pool, migrationID string, row *cutoverRow, targets []cutoverTarget,
-	tenantRows []string, tenantConfirmed, probed bool, probes []*embedmigration.EndpointProbe) error {
-	return pgxdb.Write(ctx, db, pgxdb.Stages{
+	tenantRows []string, tenantConfirmed, probed bool, probes []*embedmigration.EndpointProbe,
+	aliases []GatewayEmbedAlias, gatewayConfirmed bool) ([]GatewayEmbedAlias, error) {
+	var swapAliases []GatewayEmbedAlias
+	err := pgxdb.Write(ctx, db, pgxdb.Stages{
 		Begin:  "embed-cutover: begin swap tx",
 		Commit: "embed-cutover: commit swap tx",
 	}, func(tx pgx.Tx) error {
@@ -791,6 +798,9 @@ func runConfirmSwapTx(ctx context.Context, db *pgxpool.Pool, migrationID string,
 				strings.Join(targetNames(targets), ","), strings.Join(targetNames(again), ","))
 		}
 		if err := tenantEmbedRowsUnchanged(ctx, tx, row.toModel, tenantRows, tenantConfirmed); err != nil {
+			return err
+		}
+		if swapAliases, err = gatewayAliasesUnchanged(ctx, tx, aliases, gatewayConfirmed); err != nil {
 			return err
 		}
 		if err := probedRowsUnchanged(ctx, tx, probed, probes, row); err != nil {
@@ -860,6 +870,7 @@ func runConfirmSwapTx(ctx context.Context, db *pgxpool.Pool, migrationID string,
 		}
 		return nil
 	})
+	return swapAliases, err
 }
 
 // tenantEmbedRowsUnchanged reads the tenant embed rows on another model again

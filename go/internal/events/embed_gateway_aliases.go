@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
+	"sort"
 	"strings"
 	"time"
 
@@ -139,6 +141,56 @@ func describeActiveGatewayAliases(aliases []GatewayEmbedAlias) string {
 		parts = append(parts, fmt.Sprintf("%s (%s, role %s): %s", a.Alias, a.Scope, a.Role, strings.Join(cs, ", ")))
 	}
 	return strings.Join(parts, "; ")
+}
+
+// gatewayAliasesUnchanged reads the gateway aliases again inside the swap
+// transaction, under its lock on context_backends, like the tenant rows
+// (tenantEmbedRowsUnchanged; review of #644): a consumer that called an
+// alias between the confirm's first read and the swap is seen. Without the
+// operator's statement an active alias refuses (ErrConfirmGatewayConsumers);
+// with it the consumers of the active aliases must be the ones the first
+// read named — the statement covered those, not a consumer that came since
+// (ErrConfirmTargetsChanged, confirm again and see the new list). It returns
+// what it read, which the result reports.
+//
+// What a read cannot see stays open, and the operator surface says so
+// (docs/operations.md): a consumer's first call after this read and before
+// the instances reloaded their pools after the commit, and a call whose
+// request-log row is not written yet (the log is written asynchronously, and
+// a full queue drops rows) — the read counts the usage rollup, not the
+// gateway's admissions.
+func gatewayAliasesUnchanged(ctx context.Context, tx embedmigration.Querier, named []GatewayEmbedAlias, confirmed bool) ([]GatewayEmbedAlias, error) {
+	again, err := GatewayEmbedAliases(ctx, tx)
+	if err != nil {
+		return nil, err
+	}
+	if !confirmed {
+		if active := describeActiveGatewayAliases(again); active != "" {
+			return nil, fmt.Errorf("%w: %s", ErrConfirmGatewayConsumers, active)
+		}
+		return again, nil
+	}
+	if was, now := activeGatewayConsumers(named), activeGatewayConsumers(again); !slices.Equal(was, now) {
+		return nil, fmt.Errorf("%w (gateway consumers: confirmed %s, now %s)", ErrConfirmTargetsChanged, orNone(was), orNone(now))
+	}
+	return again, nil
+}
+
+// activeGatewayConsumers names each consumer of an active alias, as
+// "alias (scope, role): label", sorted — what the operator's statement
+// covers (counts move with every call and are left out).
+func activeGatewayConsumers(aliases []GatewayEmbedAlias) []string {
+	var out []string
+	for _, a := range aliases {
+		if !a.Active() {
+			continue
+		}
+		for _, c := range a.Consumers {
+			out = append(out, fmt.Sprintf("%s (%s, role %s): %s", a.Alias, a.Scope, a.Role, c.Label))
+		}
+	}
+	sort.Strings(out)
+	return out
 }
 
 // ErrConfirmGatewayConsumers: an enabled embedding alias of the model API

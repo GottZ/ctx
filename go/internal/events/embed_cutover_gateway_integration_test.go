@@ -100,6 +100,61 @@ func TestEmbedCutoverGatewayConsumers(t *testing.T) {
 		}
 	})
 
+	// Review of #644 (CodeRabbit T5, architecture finding 1): the aliases
+	// were read once, before the endpoint probes and the swap, and the swap
+	// did not read them again. A consumer whose first call in the window
+	// came between that read and the swap was not refused, and the result
+	// reported the earlier read. The swap reads them again under its lock,
+	// as the tenant rows: without the statement an active alias refuses, a
+	// statement covers the consumers the preflight named, and the result
+	// carries what the swap read.
+	confirmOrRollBack := func(t *testing.T, migID string, opts ...ConfirmOption) (*EmbedCutoverResult, error) {
+		t.Helper()
+		res, err := ConfirmEmbedMigration(ctx, pool, newBPool(), migID, opts...)
+		if err == nil {
+			if _, rerr := RollbackEmbedMigration(ctx, pool, newBPool(), migID, "back for the next case"); rerr != nil {
+				t.Errorf("rollback: %v", rerr)
+			}
+		}
+		return res, err
+	}
+	t.Run("a_consumer_that_calls_after_the_preflight_refuses_under_the_lock", func(t *testing.T) {
+		defer reset()
+		seedEmbeddingAlias(t, pool, "embed", "embed", true)
+		migID := seedConfirmReady(t, pool, 0)
+		defer func() { confirmBeforeSwapHook = nil }()
+		confirmBeforeSwapHook = func() { seedGatewayUse(t, pool, tenant, "late-caller", "embed", 2, 0) }
+		_, err := confirmOrRollBack(t, migID)
+		if !errors.Is(err, ErrConfirmGatewayConsumers) || !strings.Contains(err.Error(), "late-caller 2") {
+			t.Fatalf("confirm error = %v, want ErrConfirmGatewayConsumers naming late-caller", err)
+		}
+		if st := readMigrationRow(t, pool, migID); st.Status != "verifying" {
+			t.Errorf("status = %q, want verifying", st.Status)
+		}
+	})
+	t.Run("a_statement_covers_the_consumers_the_preflight_named", func(t *testing.T) {
+		defer reset()
+		seedEmbeddingAlias(t, pool, "embed", "embed", true)
+		seedGatewayUse(t, pool, tenant, "known-caller", "embed", 5, time.Hour)
+		migID := seedConfirmReady(t, pool, 0)
+		defer func() { confirmBeforeSwapHook = nil }()
+		confirmBeforeSwapHook = func() { seedGatewayUse(t, pool, tenant, "new-caller", "embed", 1, 0) }
+		_, err := confirmOrRollBack(t, migID, WithGatewayConsumersConfirmed())
+		if !errors.Is(err, ErrConfirmTargetsChanged) || !strings.Contains(err.Error(), "new-caller") {
+			t.Fatalf("confirm error = %v, want ErrConfirmTargetsChanged naming new-caller", err)
+		}
+		// More calls of the consumers it named: the statement holds, and the
+		// result carries the swap's read.
+		confirmBeforeSwapHook = func() { seedGatewayUse(t, pool, tenant, "known-caller", "embed", 2, 0) }
+		res, err := confirmOrRollBack(t, migID, WithGatewayConsumersConfirmed())
+		if err != nil {
+			t.Fatalf("confirm: %v", err)
+		}
+		if len(res.GatewayAliases) != 1 || res.GatewayAliases[0].Calls30d != 8 {
+			t.Errorf("result gateway aliases = %+v, want embed with the 8 calls the swap read", res.GatewayAliases)
+		}
+	})
+
 	t.Run("an_active_alias_refuses_and_is_named", func(t *testing.T) {
 		defer reset()
 		seedEmbeddingAlias(t, pool, "embed", "embed", true)
