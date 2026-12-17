@@ -43,8 +43,9 @@ const (
 	ClassModelMismatch
 
 	// ClassLoop: the request ran in a circle or over the depth limit — HTTP
-	// 508 (federation_loop, federation_depth) of any provider class → next,
-	// NO cooldown, no health report. Appended.
+	// 508 of a ctx row, or a federation code (federation_loop,
+	// federation_depth) of any provider class → next, NO cooldown, no health
+	// report. Any other 508 is an unknown 5xx (gateway). Appended.
 	ClassLoop
 )
 
@@ -232,6 +233,14 @@ func classify(err error, providerClass string) ErrClass {
 		if class, ok := ctxAnswerClass(providerClass, se.Body); ok {
 			return class
 		}
+		// A 508 is a loop of the request (F-W10) where it is federation's:
+		// on a ctx row, or naming a federation code (an instance behind a
+		// row of another provider class). Any other server's 508 —
+		// LiteSpeed's "Resource Limit Is Reached", a proxy — stays an
+		// unknown 5xx: reported, cooled, out of its group's choice.
+		if se.Code == http.StatusLoopDetected && (providerClass == ProviderCtx || isFederationLoopCode(bodyErrorCode(se.Body))) {
+			return ClassLoop
+		}
 		return statusClass(se.Code)
 	}
 	// A mid-stream error event (HTTP 200, error object inside the SSE
@@ -272,13 +281,10 @@ func classify(err error, providerClass string) ErrClass {
 }
 
 // statusClass is the class of an HTTP error status (every provider class;
-// the ctx column and OpenRouter's no-providers body are read before it).
+// the ctx column, OpenRouter's no-providers body and a federation 508 are
+// read before it).
 func statusClass(code int) ErrClass {
 	switch code {
-	case http.StatusLoopDetected:
-		// 508 (federation_loop, federation_depth): whatever the provider
-		// class — a server that says so is no failure of the row.
-		return ClassLoop
 	case 500:
 		return ClassServerFault
 	case 502, 503, 504:
@@ -316,7 +322,8 @@ func isNoProvidersBody(body string) bool {
 // and concurrency_limit_exceeded are 429 codes). Data, not a switch cascade:
 // internal/oai TestClassifierTotality checks it against the vocabulary, and
 // a code without an entry turns that test red. The federation codes (508)
-// are ClassLoop, on the status path as in the table (F-W10).
+// are ClassLoop (F-W10); on the status path a 508 is ClassLoop on a ctx row
+// or with one of them in its body (isFederationLoopCode).
 var gatewayCodeClasses = map[string]ErrClass{
 	// 429
 	"rate_limit_exceeded":        ClassRateLimit,
@@ -374,6 +381,13 @@ var ctxCodeClasses = map[string]ErrClass{
 	"concurrency_limit_exceeded": ClassBusy,
 	"upstream_timeout":           ClassTimeout,
 	"insufficient_quota":         ClassQuotaExhausted,
+}
+
+// isFederationLoopCode reports whether code is one of the federation codes
+// of a 508 (federation_loop, federation_depth).
+func isFederationLoopCode(code string) bool {
+	class, ok := gatewayCodeClasses[code]
+	return ok && class == ClassLoop
 }
 
 // GatewayCodeClass maps one gateway error code onto the catalog for a
