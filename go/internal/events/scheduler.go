@@ -3226,14 +3226,32 @@ func (r *spaceRefusal) reload(ctx context.Context, bpool *backends.Pool) {
 // snapshot, so the snapshot is older than the swap. Its reload — normally the
 // NOTIFY's — happens here at once, after the write's transaction ended: an
 // instance whose notification is late or lost would otherwise embed and be
-// refused until it arrives.
+// refused until it arrives. A refusal that arrives while such a reload of the
+// same pool is in flight leaves it to that one (spaceMovedReloading): every
+// write chosen from the stale snapshot is refused alike, and Pool.Reload
+// queues reloads one behind the other rather than merging them, so a burst
+// of refused requests would each wait for all reloads before its own.
 func ReloadAfterSpaceMoved(ctx context.Context, bpool *backends.Pool, who, blockID string, refused error) {
-	slog.Warn(who+": the serving vector column holds another model than this instance's pool snapshot chose — vector discarded, pool reloaded, block stays pending",
-		"block_id", blockID, "error", refused)
 	if bpool == nil {
+		slog.Warn(who+": the serving vector column holds another model than this instance's pool snapshot chose — vector discarded, block stays pending",
+			"block_id", blockID, "error", refused)
 		return
 	}
+	v, _ := spaceMovedReloading.LoadOrStore(bpool, new(atomic.Bool))
+	inFlight := v.(*atomic.Bool)
+	if !inFlight.CompareAndSwap(false, true) {
+		slog.Info(who+": the serving vector column holds another model than this instance's pool snapshot chose — vector discarded, block stays pending, the pool reload is in flight",
+			"block_id", blockID, "error", refused)
+		return
+	}
+	defer inFlight.Store(false)
+	slog.Warn(who+": the serving vector column holds another model than this instance's pool snapshot chose — vector discarded, pool reloaded, block stays pending",
+		"block_id", blockID, "error", refused)
 	if err := bpool.Reload(ctx); err != nil {
 		slog.Warn(who+": pool reload after a refused vector failed — the NOTIFY reload is the fallback", "error", err)
 	}
 }
+
+// spaceMovedReloading holds, per backend pool, whether ReloadAfterSpaceMoved
+// is reloading it (*backends.Pool → *atomic.Bool).
+var spaceMovedReloading sync.Map

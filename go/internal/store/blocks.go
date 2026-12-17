@@ -1238,7 +1238,7 @@ func (u upsertStatement) execHeld(ctx context.Context, tx pgx.Tx, hadRow bool) (
 // no vector at all (it would silently re-inherit the DDL default or a stale
 // value) — rejected before the DB round-trip, no partial write.
 func StoreEmbeddingFrom(ctx context.Context, q pgxdb.Execer, blockID string, src EmbeddingSource, vec []float32) error {
-	if src.Model == "" {
+	if src.model == "" {
 		return fmt.Errorf("store: store embedding: model is required (block %s)", blockID)
 	}
 	_, err := writeServingVectors(ctx, q, src, []servingVector{{blockID: blockID, vec: vec}})
@@ -1249,7 +1249,7 @@ func StoreEmbeddingFrom(ctx context.Context, q pgxdb.Execer, blockID string, src
 // row without an equivalence proof — the seeding form of the tests; it is
 // checked like every other write.
 func StoreEmbedding(ctx context.Context, q pgxdb.Execer, blockID, model string, vec []float32) error {
-	return StoreEmbeddingFrom(ctx, q, blockID, EmbeddingSource{Model: model}, vec)
+	return StoreEmbeddingFrom(ctx, q, blockID, EmbeddingSource{model: model}, vec)
 }
 
 // StoreEmbeddingIfUnchanged is StoreEmbeddingFrom for a caller that read the
@@ -1269,7 +1269,7 @@ func StoreEmbedding(ctx context.Context, q pgxdb.Execer, blockID, model string, 
 // the changed row (READ COMMITTED re-evaluation), so it cannot overwrite it.
 // The comparison reads the block's content once, the cost of one row.
 func StoreEmbeddingIfUnchanged(ctx context.Context, q pgxdb.Execer, blockID, title, content string, src EmbeddingSource, vec []float32) (stored bool, err error) {
-	if src.Model == "" {
+	if src.model == "" {
 		return false, fmt.Errorf("store: store embedding: model is required (block %s)", blockID)
 	}
 	done, err := writeServingVectors(ctx, q, src, []servingVector{{blockID: blockID, vec: vec, text: &blockText{title: title, content: content}}})

@@ -39,6 +39,11 @@ func TestServingSpaceSource_Integration(t *testing.T) {
 	proofOf := func(model, ref string) map[string]any {
 		return map[string]any{"model": model, "ref_model": ref, "reference": "w1d-local", "min_cosine": 0.998}
 	}
+	// source is the source of a _global row without a proof that embeds with
+	// model.
+	source := func(model string) store.EmbeddingSource {
+		return store.EmbeddingSourceOf(row(backends.GlobalScope, model, nil), backends.RoleEmbed)
+	}
 	write := func(t *testing.T, b *backends.Backend) (string, error) {
 		t.Helper()
 		id := f.block("w1d source " + t.Name())
@@ -106,15 +111,15 @@ func TestServingSpaceSource_Integration(t *testing.T) {
 		if err := pool.QueryRow(ctx, `SELECT title, content FROM context_blocks WHERE id = $1::uuid`, id).Scan(&title, &content); err != nil {
 			t.Fatal(err)
 		}
-		stored, err := store.StoreEmbeddingIfUnchanged(ctx, pool, id, title, content, store.EmbeddingSource{Model: w1dFrom}, w1dVec())
+		stored, err := store.StoreEmbeddingIfUnchanged(ctx, pool, id, title, content, source(w1dFrom), w1dVec())
 		if !errors.Is(err, store.ErrServingSpaceMoved) || stored || f.label(id) != "" {
 			t.Fatalf("stale model: stored=%v err=%v label %q, want ErrServingSpaceMoved", stored, err, f.label(id))
 		}
-		stored, err = store.StoreEmbeddingIfUnchanged(ctx, pool, id, title, "another text", store.EmbeddingSource{Model: w1dTo}, w1dVec())
+		stored, err = store.StoreEmbeddingIfUnchanged(ctx, pool, id, title, "another text", source(w1dTo), w1dVec())
 		if err != nil || stored {
 			t.Fatalf("changed text: stored=%v err=%v, want not stored without an error", stored, err)
 		}
-		stored, err = store.StoreEmbeddingIfUnchanged(ctx, pool, id, title, content, store.EmbeddingSource{Model: w1dTo}, w1dVec())
+		stored, err = store.StoreEmbeddingIfUnchanged(ctx, pool, id, title, content, source(w1dTo), w1dVec())
 		if err != nil || !stored || f.label(id) != w1dTo {
 			t.Fatalf("serving model: stored=%v err=%v label %q, want %q stored", stored, err, f.label(id), w1dTo)
 		}
@@ -122,18 +127,25 @@ func TestServingSpaceSource_Integration(t *testing.T) {
 
 	// The check needs one snapshot per statement: a transaction that keeps
 	// one for its whole length could have read before a swap that committed
-	// since, and is refused before the read.
-	t.Run("repeatable_read_is_refused", func(t *testing.T) {
+	// since, and is refused once there is a column model to compare with.
+	// Without a migration nothing is refused, whatever the isolation.
+	t.Run("repeatable_read_is_refused_once_a_migration_exists", func(t *testing.T) {
 		f.reset()
-		f.migration("verifying")
 		id := f.block("w1d repeatable read")
-		tx, err := pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead})
-		if err != nil {
-			t.Fatal(err)
+		write := func() error {
+			tx, err := pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = tx.Rollback(ctx) }()
+			return store.StoreEmbedding(ctx, tx, id, w1dFrom, w1dVec())
 		}
-		defer func() { _ = tx.Rollback(ctx) }()
-		if err := store.StoreEmbedding(ctx, tx, id, w1dFrom, w1dVec()); err == nil {
-			t.Fatal("a write in a REPEATABLE READ transaction passed the serving space check")
+		if err := write(); err != nil {
+			t.Fatalf("without a migration a REPEATABLE READ write is refused: %v", err)
+		}
+		f.migration("verifying")
+		if err := write(); err == nil {
+			t.Fatal("with a migration a write in a REPEATABLE READ transaction passed the serving space check")
 		}
 	})
 }

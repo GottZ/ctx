@@ -34,17 +34,20 @@ var ErrServingSpaceMoved = errors.New("store: store embedding: the serving vecto
 // that answered names it in the snapshot the caller chose it from — never as
 // the row reads in the database now: the swap rewrites the rows' model_map in
 // its transaction, and a vector embedded before it stays the model of before.
+// Its fields are unexported, so a caller outside this package gets one only
+// from a row (EmbeddingSourceOf) and cannot name a proof or a tenant by hand;
+// the zero value has no model and is refused before any statement.
 type EmbeddingSource struct {
-	// Model is the model the row's role resolved to; the vector is stored
+	// model is the model the row's role resolved to; the vector is stored
 	// under it (embed_model).
-	Model string
-	// ProvenAs is the model the row's equivalence proof measured Model
-	// against (ref_model) — only when the proof is verified and names Model
+	model string
+	// provenAs is the model the row's equivalence proof measured model
+	// against (ref_model) — only when the proof is verified and names model
 	// itself (backends.Backend.EquivalenceProvenAs). An alias of the serving
 	// model (the same weights under another name, e.g. a provider's own
 	// model string) writes into the column under it.
-	ProvenAs string
-	// Tenant marks a tenant's row (scope other than _global,
+	provenAs string
+	// tenant marks a tenant's row (scope other than _global,
 	// backends.Backend.EgressGuarded). Such a row is not checked: the swap
 	// does not rewrite it (its model is the same before and after), and a
 	// confirm with tenant rows on another model needs the operator's
@@ -52,13 +55,13 @@ type EmbeddingSource struct {
 	// (events.WithTenantEmbedRowsConfirmed); a check would take every
 	// confirmed tenant's backfill away. The backend write leaves them out
 	// alike (handler embedSpaceRefusals).
-	Tenant bool
+	tenant bool
 }
 
 // EmbeddingSourceOf is the source of a vector the row b answered for role.
 func EmbeddingSourceOf(b *backends.Backend, role string) EmbeddingSource {
-	src := EmbeddingSource{Model: b.ModelFor(role).Model, Tenant: b.EgressGuarded()}
-	src.ProvenAs, _ = b.EquivalenceProvenAs(src.Model)
+	src := EmbeddingSource{model: b.ModelFor(role).Model, tenant: b.EgressGuarded()}
+	src.provenAs, _ = b.EquivalenceProvenAs(src.model)
 	return src
 }
 
@@ -91,7 +94,7 @@ func writeServingVectors(ctx context.Context, q pgxdb.Execer, src EmbeddingSourc
 			return err
 		}
 		for i, v := range vs {
-			sql, args := `UPDATE context_blocks SET `+storeEmbeddingSet+` WHERE id = $1`, []any{v.blockID, pgvec.NewVector(v.vec), src.Model}
+			sql, args := `UPDATE context_blocks SET `+storeEmbeddingSet+` WHERE id = $1`, []any{v.blockID, pgvec.NewVector(v.vec), src.model}
 			if v.text != nil {
 				sql += ` AND title = $4 AND content = $5`
 				args = append(args, v.text.title, v.text.content)
@@ -136,13 +139,15 @@ func inWriteTx(ctx context.Context, q pgxdb.Execer, fn func(pgx.Tx) error) error
 const servingSpaceLockSQL = `LOCK TABLE context_blocks IN ROW EXCLUSIVE MODE`
 
 // checkServingSpace refuses src unless the serving column holds its model:
-// src.Model or the model its equivalence proof names is the one
+// src's model or the model its equivalence proof names is the one
 // embedmigration.ServingModel reads, under servingSpaceLockSQL. Without a
 // migration (ServingModel not known) and for a tenant's row nothing is
-// checked — what the column holds then is whatever the embed rows name, as
-// before W1d.
+// refused — what the column holds then is whatever the embed rows name, as
+// before W1d; the lock and the isolation read still run (one round trip), the
+// isolation is held against the transaction only once there is a column
+// model to compare with.
 func checkServingSpace(ctx context.Context, tx pgx.Tx, src EmbeddingSource) error {
-	if src.Tenant {
+	if src.tenant {
 		return nil
 	}
 	batch := &pgx.Batch{}
@@ -160,18 +165,21 @@ func checkServingSpace(ctx context.Context, tx pgx.Tx, src EmbeddingSource) erro
 	if err != nil {
 		return fmt.Errorf("store: store embedding: lock context_blocks: %w", err)
 	}
-	if iso != "read committed" && iso != "read uncommitted" {
-		return fmt.Errorf("store: store embedding: the serving space check needs a READ COMMITTED transaction, this one is %s — its snapshot could predate a swap that committed since", iso)
-	}
 	serving, known, err := embedmigration.ServingModel(ctx, tx)
 	if err != nil {
 		return fmt.Errorf("store: store embedding: %w", err)
 	}
-	if !known || src.Model == serving || src.ProvenAs == serving {
+	if !known {
 		return nil
 	}
-	if src.ProvenAs != "" {
-		return fmt.Errorf("%w (vector of %q, proven equivalent to %q; the column holds %q)", ErrServingSpaceMoved, src.Model, src.ProvenAs, serving)
+	if iso != "read committed" && iso != "read uncommitted" {
+		return fmt.Errorf("store: store embedding: the serving space check needs a READ COMMITTED transaction, this one is %s — its snapshot could predate a swap that committed since", iso)
 	}
-	return fmt.Errorf("%w (vector of %q; the column holds %q)", ErrServingSpaceMoved, src.Model, serving)
+	if src.model == serving || src.provenAs == serving {
+		return nil
+	}
+	if src.provenAs != "" {
+		return fmt.Errorf("%w (vector of %q, proven equivalent to %q; the column holds %q)", ErrServingSpaceMoved, src.model, src.provenAs, serving)
+	}
+	return fmt.Errorf("%w (vector of %q; the column holds %q)", ErrServingSpaceMoved, src.model, serving)
 }
