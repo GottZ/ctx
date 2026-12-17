@@ -281,11 +281,17 @@ func AddTypeCalibrationIfNone(ctx context.Context, q Querier, model, typeName st
 	if valid := c.Validate() == nil; !valid {
 		return false, nil // values the calibration cannot hold stay named in the answer only
 	}
-	body, err := json.Marshal(c)
+	// Written as one entry into the stored document, not as the decoded
+	// calibration encoded again: a key this release does not know (written
+	// by SQL, or by a later release during a rolling deploy) stays.
+	entry, err := json.Marshal(tc)
 	if err != nil {
 		return false, fmt.Errorf("embedmigration: calibration: %w", err)
 	}
-	if _, err := q.Exec(ctx, `UPDATE context_embed_models SET calibration = $2::jsonb WHERE model_key = $1`, model, string(body)); err != nil {
+	if _, err := q.Exec(ctx, `UPDATE context_embed_models
+		   SET calibration = jsonb_set(calibration, '{guard,types}',
+		         COALESCE(calibration->'guard'->'types', '{}'::jsonb) || jsonb_build_object($2::text, $3::jsonb))
+		 WHERE model_key = $1`, model, typeName, string(entry)); err != nil {
 		return false, fmt.Errorf("embedmigration: calibration: update %s: %w", model, err)
 	}
 	return true, nil

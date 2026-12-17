@@ -11,6 +11,7 @@ import (
 	"github.com/GottZ/ctx/internal/blocktype"
 	"github.com/GottZ/ctx/internal/config"
 	"github.com/GottZ/ctx/internal/embedmigration"
+	"github.com/GottZ/ctx/internal/store"
 )
 
 // firstSwitchSource names where a model's calibration comes from when the
@@ -22,7 +23,7 @@ const firstSwitchSource = "the guard thresholds in effect before the first re-em
 // the row's value does not change, the audit trigger still writes a "set"
 // row with the same old and new value (issue #651, point 8), and without it
 // that row read like a write by SQL.
-const firstSwitchAuditVia = "embed-cutover-stamp"
+const firstSwitchAuditVia = string(store.ViaCutover)
 
 // bindFirstSwitch binds, inside a swap transaction and before the pointer
 // moves (migration 202), the cosine values that were in effect while no

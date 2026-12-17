@@ -42,6 +42,11 @@ func TestTypeWriteKeepsTheValuesOfTheModelItRestamps(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	// A key this release does not know, written by hand: it stays (review L2).
+	if _, err := pool.Exec(ctx, `UPDATE context_embed_models SET calibration = calibration || '{"note":"by hand"}'::jsonb
+		|| jsonb_build_object('guard', calibration->'guard' || '{"measured_at":"2026-12-16"}'::jsonb) WHERE model_key = 'dp-left'`); err != nil {
+		t.Fatal(err)
+	}
 	serve("dp-left")
 	ids := map[string]string{}
 	for _, c := range []struct{ name, scope string }{{"dp-tuned", store.GlobalScope}, {"dp-tenant-tuned", "dp-tenant"}} {
@@ -80,6 +85,11 @@ func TestTypeWriteKeepsTheValuesOfTheModelItRestamps(t *testing.T) {
 		tc, ok := cal.Guard.Types["dp-tuned"]
 		if !ok || !same(tc.ThresholdDuplicate, f(0.95)) || !same(tc.ThresholdReview, f(0.9)) {
 			t.Errorf("dp-left's calibration for dp-tuned = %+v (%v), want 0.95 / 0.90", tc, ok)
+		}
+		var kept bool
+		if err := pool.QueryRow(ctx, `SELECT calibration->>'note' = 'by hand' AND calibration->'guard'->>'measured_at' = '2026-12-16'
+			FROM context_embed_models WHERE model_key = 'dp-left'`).Scan(&kept); err != nil || !kept {
+			t.Errorf("keys of dp-left's calibration this release does not know after the move: kept %v (%v), want kept", kept, err)
 		}
 		// Back on dp-left the type decides with them again.
 		serve("dp-left")

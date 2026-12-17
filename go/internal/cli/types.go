@@ -21,6 +21,7 @@ package cli
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"text/tabwriter"
@@ -151,16 +152,50 @@ func runTypesSet(getClient func() (*Client, error), name string, payload map[str
 		return err
 	}
 	return renderOrJSON(resp, func(resp []byte) error {
-		var out struct {
-			Type typeRow `json:"type"`
-		}
-		if err := json.Unmarshal(resp, &out); err != nil {
-			PrintJSON(resp)
-			return err
-		}
-		fmt.Printf("set %s (%s)\n", out.Type.Name, out.Type.Source)
-		return nil
+		return renderTypesSet(os.Stdout, resp)
 	})
+}
+
+// renderTypesSet is the terminal view of a type write: the type, and the
+// guard thresholds the write took off the row because it stamped the row with
+// another embedding model (displaced_thresholds, issue #651 point 2) — moved
+// into that model's calibration, or named here only.
+func renderTypesSet(w io.Writer, resp []byte) error {
+	var out struct {
+		Type struct {
+			typeRow
+			Displaced *struct {
+				Model     string   `json:"model"`
+				Duplicate *float64 `json:"threshold_duplicate"`
+				Review    *float64 `json:"threshold_review"`
+				Moved     bool     `json:"moved_to_calibration"`
+			} `json:"displaced_thresholds"`
+		} `json:"type"`
+	}
+	if err := json.Unmarshal(resp, &out); err != nil {
+		PrintJSON(resp)
+		return err
+	}
+	_, _ = fmt.Fprintf(w, "set %s (%s)\n", out.Type.Name, out.Type.Source)
+	if d := out.Type.Displaced; d != nil {
+		num := func(v *float64) string {
+			if v == nil {
+				return "-"
+			}
+			return fmt.Sprintf("%g", *v)
+		}
+		model := d.Model
+		if model == "" {
+			model = "no model"
+		}
+		where := "named here only: after a rollback to that model its calibration applies to the type"
+		if d.Moved {
+			where = "moved into that model's calibration"
+		}
+		_, _ = fmt.Fprintf(w, "displaced thresholds of %s: duplicate %s, review %s — %s\n",
+			sanitizeTerminal(model), num(d.Duplicate), num(d.Review), where)
+	}
+	return nil
 }
 
 func runTypesRm(getClient func() (*Client, error), name string) error {

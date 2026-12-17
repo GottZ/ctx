@@ -102,3 +102,24 @@ func TestEmbedMigrationCalibrateRendersTheValues(t *testing.T) {
 		t.Errorf("output drops the server's warning:\n%s", out.String())
 	}
 }
+
+// TestTypesSetNamesTheDisplacedThresholds (issue #651, review L3 of point 2):
+// a type write that restamped its row answers the thresholds it took off;
+// the terminal view names them and where they went.
+func TestTypesSetNamesTheDisplacedThresholds(t *testing.T) {
+	var out bytes.Buffer
+	if err := renderTypesSet(&out, []byte(`{"success":true,"type":{"name":"tuned","source":"tenant",`+
+		`"displaced_thresholds":{"model":"qwen3-embedding-8b","threshold_duplicate":0.95,"threshold_review":0.9,"moved_to_calibration":false}}}`)); err != nil {
+		t.Fatal(err)
+	}
+	if got := out.String(); !strings.Contains(got, "displaced thresholds of qwen3-embedding-8b: duplicate 0.95, review 0.9 — named here only") {
+		t.Errorf("output: %s", got)
+	}
+	out.Reset()
+	if err := renderTypesSet(&out, []byte(`{"success":true,"type":{"name":"plain","source":"global"}}`)); err != nil {
+		t.Fatal(err)
+	}
+	if got := out.String(); got != "set plain (global)\n" {
+		t.Errorf("output without displaced thresholds: %q", got)
+	}
+}

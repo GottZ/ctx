@@ -10,6 +10,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/GottZ/ctx/internal/blocktype"
 	"github.com/GottZ/ctx/internal/config"
 )
 
@@ -47,5 +48,36 @@ func TestSettingsReloadAfterARegisterWriteIsRetried(t *testing.T) {
 	time.Sleep(100 * time.Millisecond)
 	if n := calls.Load(); n != 3 {
 		t.Errorf("reloads after the successful retry: %d, want none past 3", n)
+	}
+}
+
+// TestBlocktypesReloadAfterARestampIsRetried (issue #651, review L1 of point
+// 11): the guard decides nothing on a block-type snapshot older than the
+// rows' stamps, so a registry reload that failed held the guard until the
+// next type NOTIFY. It is tried again like the settings reload.
+func TestBlocktypesReloadAfterARestampIsRetried(t *testing.T) {
+	var calls atomic.Int32
+	defer func(prev func(context.Context, *blocktype.Registry, *pgxpool.Pool) error, base time.Duration) {
+		blocktypesReload, settingsRetryBase = prev, base
+	}(blocktypesReload, settingsRetryBase)
+	settingsRetryBase = 10 * time.Millisecond
+	blocktypesReload = func(context.Context, *blocktype.Registry, *pgxpool.Pool) error {
+		if calls.Add(1) <= 2 {
+			return errors.New("database hiccup")
+		}
+		return nil
+	}
+	h := NewSettingsWriteHandler(nil, config.NewStore(&config.Config{}), nil, blocktype.NewRegistry())
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := h.HandleNotification(ctx, &pgconn.Notification{Payload: `{"entity":"context_block_types","op":"UPDATE","scope":"_global"}`}, nil); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for calls.Load() < 3 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if n := calls.Load(); n != 3 {
+		t.Fatalf("registry reloads after a failed one: %d, want 3", n)
 	}
 }
