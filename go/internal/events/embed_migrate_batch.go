@@ -252,10 +252,14 @@ func (r *migrateRun) claim(n int) (got int, cursor *time.Time, held []string, ok
 	return got, r.ledger.cursor(), r.ledger.held(), true
 }
 
-// armWorkerCap bounds the workers of one cycle by the database pool:
-// every worker holds one connection over its wire call (Welle-49: the pick's
-// transaction holds the row locks over the embed), and a quarter of the pool
-// leaves the rest to requests and the other arms.
+// armWorkerCap is the instance's bound on the batched embed rounds in a
+// transaction: a round holds one connection over its wire call (Welle-49: the
+// pick's transaction holds the row locks over the embed), and a quarter of
+// the pool leaves the rest to requests and the other loops. It bounds the
+// workers of each arm and, through armTxSlots, the rounds of all of them
+// together — the migration arm's, the backfill arm's and the dream loop's
+// backfill (review of part B, finding 4: a quarter per arm let two arms hold
+// half the pool). ctxd's pool has 20 connections (store.NewPool), so 5.
 func (s *Scheduler) armWorkerCap() int {
 	if s.pool == nil {
 		return 1
@@ -263,11 +267,64 @@ func (s *Scheduler) armWorkerCap() int {
 	return max(1, int(s.pool.Config().MaxConns)/4)
 }
 
+// armTxSlots is the instance's account of the batched embed rounds in a
+// transaction (armWorkerCap of them at once). A round takes its slot after
+// its units and before its transaction, and gives it back when the
+// transaction has ended: a slot holder never waits for an admission (under
+// its transaction every further acquire is non-blocking, Q-I3), so a round
+// that waits for a slot waits at most for the end of another round's
+// transaction.
+type armTxSlots struct {
+	once sync.Once
+	sem  chan struct{}
+}
+
+// take waits for a slot until ctx ends; release gives it back (once).
+func (a *armTxSlots) take(ctx context.Context, capacity func() int) (release func(), err error) {
+	a.once.Do(func() { a.sem = make(chan struct{}, capacity()) })
+	select {
+	case a.sem <- struct{}{}:
+		var done sync.Once
+		return func() { done.Do(func() { <-a.sem }) }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+// takeArmTx takes the instance's slot for one round's transaction.
+func (s *Scheduler) takeArmTx(ctx context.Context) (release func(), err error) {
+	return s.armTx.take(ctx, s.armWorkerCap)
+}
+
 // armWorkers derives an arm's parallelism from the rows that serve it
-// (groupWorkers), bounded by armWorkerCap.
-func (s *Scheduler) armWorkers(chain []backends.Backend, key string, adm dispatch.Admitter) (workers, maxItems int) {
-	workers, maxItems = groupWorkers(chain, key, adm)
-	return min(workers, s.armWorkerCap()), maxItems
+// (groupWorkers), bounded by armWorkerCap; when the bound takes workers away,
+// the arm says so once (armCapNote).
+func (s *Scheduler) armWorkers(arm string, chain []backends.Backend, key string, adm dispatch.Admitter) (workers, maxItems int) {
+	wanted, maxItems := groupWorkers(chain, key, adm)
+	capped := min(wanted, s.armWorkerCap())
+	s.armCapNote(arm, wanted, capped)
+	return capped, maxItems
+}
+
+// armCapNote logs, once per arm and per change, that the database pool holds
+// an arm below the parallelism its rows would keep busy — at the arm's
+// first cycle or turn, and again when the rows or the bound change.
+func (s *Scheduler) armCapNote(arm string, wanted, workers int) {
+	key := [2]int{wanted, workers}
+	if wanted <= workers {
+		s.armCapLogged.Delete(arm)
+		return
+	}
+	if prev, ok := s.armCapLogged.Swap(arm, key); ok && prev.([2]int) == key {
+		return
+	}
+	var maxConns int32
+	if s.pool != nil {
+		maxConns = s.pool.Config().MaxConns
+	}
+	slog.Info("scheduler: embed arm parallelism bounded by the database pool — fewer workers than its embed targets would keep busy",
+		"arm", arm, "workers", workers, "wanted", wanted, "pool_max_conns", maxConns,
+		"rounds_in_transaction_max", s.armWorkerCap())
 }
 
 // groupWorkers derives an arm's parallelism from the rows that serve it: the
@@ -318,7 +375,7 @@ func (s *Scheduler) runMigrationRounds(ctx context.Context, router *dream.Router
 	chain, _, cerr := router.EmbedChain(router.FloorSens(backends.SensPublic, store.GlobalScope))
 	workers, maxItems := 1, 1
 	if cerr == nil {
-		workers, maxItems = s.armWorkers(chain, embedmigration.ModelMapKeyEmbedNext, router.EmbedAdmit().Admitter)
+		workers, maxItems = s.armWorkers("migration", chain, embedmigration.ModelMapKeyEmbedNext, router.EmbedAdmit().Admitter)
 	}
 	workers = min(workers, quota)
 	wire, cancel := context.WithCancel(ctx)
@@ -472,6 +529,14 @@ func (s *Scheduler) migrateRound(ctx context.Context, run *migrateRun) bool {
 		}
 	}
 	defer release()
+	// The instance's slot for the round's transaction (armTxSlots), after
+	// the units: every arm's rounds together hold at most a quarter of the
+	// pool over their wire calls.
+	releaseTx, err := s.takeArmTx(run.wire)
+	if err != nil {
+		return false // the cycle halted or ends
+	}
+	defer releaseTx()
 
 	rows, err := s.migrateRoundTx(ctx, run, cursor, max(1, units.count()), guarded, units)
 	if err == nil {

@@ -408,7 +408,7 @@ func (s *Scheduler) backfillArmWorkers(ctx context.Context) int {
 	if err != nil {
 		return 1
 	}
-	w, _ := s.armWorkers(chain, role, router.EmbedAdmit().Admitter)
+	w, _ := s.armWorkers("backfill", chain, role, router.EmbedAdmit().Admitter)
 	return w
 }
 

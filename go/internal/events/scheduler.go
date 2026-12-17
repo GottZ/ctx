@@ -129,6 +129,11 @@ type Scheduler struct {
 	// bgUnits is the share of each target's slots the batched embed rounds
 	// of this process hold together (unitBudget, backfill_admission.go).
 	bgUnits unitBudget
+	// armTx bounds the batched embed rounds of this process in a
+	// transaction, all arms together (armTxSlots, embed_migrate_batch.go);
+	// armCapLogged remembers per arm the bound it last logged (armCapNote).
+	armTx        armTxSlots
+	armCapLogged sync.Map
 
 	pool        *pgxpool.Pool
 	cfg         *config.Store       // hot config: one Snapshot per cycle/run
@@ -2819,6 +2824,9 @@ func (s *Scheduler) runEmbedBackfillLoop(ctx context.Context) {
 	// head group keeps busy (backfillArmWorkers); worker 0 always runs, the
 	// others take turns only while the arm's parallelism reaches them, and
 	// look again every backfillWorkerIdle otherwise.
+	// The workers the arm runs now — and the note when the pool holds it
+	// below what its rows would keep busy (armCapNote), at the arm's start.
+	s.backfillArmWorkers(ctx)
 	var wg sync.WaitGroup
 	for w := range s.armWorkerCap() {
 		wg.Go(func() { s.backfillArmWorker(ctx, pace, w) })
@@ -3105,6 +3113,13 @@ func (s *Scheduler) backfillStep(ctx context.Context, router *dream.Router, cfg 
 	// Idempotent (B1): settles the units on every path where a wire attempt
 	// never claims them (empty pick, chain mismatch, pre-wire error).
 	defer releaseUnits()
+	// The instance's slot for the pick's transaction (armTxSlots), after the
+	// units: the backfill's picks count with the migration's rounds.
+	releaseTx, err := s.takeArmTx(ctx)
+	if err != nil {
+		return backfillIdle, fmt.Errorf("backfill: transaction slot: %w", err)
+	}
+	defer releaseTx()
 
 	return s.backfillRoundTx(ctx, router, cfg, classes, max(1, units.count()), guarded, units)
 }
