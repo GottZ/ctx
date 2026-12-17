@@ -389,8 +389,8 @@ func (h *SettingsHandler) HandlePut(w http.ResponseWriter, r *http.Request) {
 	ar := AuthResultFromContext(r.Context())
 	ws := mutationScope(ar)
 	rs := readScopes(ar)
-	if msg, blocked := globalOnlyTenantWrite(key, ws); blocked {
-		writeJSON(w, http.StatusUnprocessableEntity, map[string]any{"success": false, "error": msg})
+	if code, msg := h.tenantWriteBlock(info, ws, raw); msg != "" {
+		writeJSON(w, code, map[string]any{"success": false, "error": msg})
 		return
 	}
 	allowShared := false
@@ -784,6 +784,25 @@ func newWarnings(cand, base []config.Issue) []string {
 // so it let a tenant-scope row through with a 200 — a row the overlay ignores,
 // but one that store.TenantAllowsSharedSecrets reads directly at the tenant
 // scope.
+// tenantWriteBlock refuses what a tenant-scope write may not do before any
+// database work: a global-only key (422, globalOnlyTenantWrite), and a
+// toward-off key set back to false while the server-admin's _global value
+// is true (403, archive.opt_out, #677) — a tenant may switch it off, and on
+// again only where the server-admin left it on for every tenant. ""
+// passes.
+func (h *SettingsHandler) tenantWriteBlock(info config.KeyInfo, ws, raw string) (int, string) {
+	if msg, blocked := globalOnlyTenantWrite(info.Key, ws); blocked {
+		return http.StatusUnprocessableEntity, msg
+	}
+	if info.Guard != config.GuardTowardOff || ws == store.GlobalScope || raw != "false" {
+		return 0, ""
+	}
+	if v, ok := config.RenderValue(h.cfg.Snapshot(), info.Key); ok && v == true { //nolint:forbidigo // MT 06 OWNER: the settings API reads the _global value a tenant write would override (toward-off guard), never a tenant generation.
+		return http.StatusForbidden, fmt.Sprintf("%s: the server admin set it true for every tenant — only a server admin switches it back", info.Key)
+	}
+	return 0, ""
+}
+
 func globalOnlyTenantWrite(key, writeScope string) (string, bool) {
 	if writeScope == store.GlobalScope || !config.IsGlobalOnly(key) {
 		return "", false

@@ -47,7 +47,7 @@ func TestDoRetryOnceRecoversFromSingleReset(t *testing.T) {
 	c := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
 
 	body := []byte(`{"x":1}`)
-	resp, err := DoRetryOnce(c, newReq(t, context.Background(), srv.URL, body), body)
+	resp, err := DoRetryOnce(c, newReq(t, context.Background(), srv.URL, body), body, WireOpenAIChat)
 	if err != nil {
 		t.Fatalf("want recovery after one reset, got error: %v", err)
 	}
@@ -67,7 +67,7 @@ func TestDoRetryOnceGivesUpAfterSecondReset(t *testing.T) {
 	c := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
 
 	body := []byte(`{}`)
-	_, err := DoRetryOnce(c, newReq(t, context.Background(), srv.URL, body), body) //nolint:bodyclose // error path, no body
+	_, err := DoRetryOnce(c, newReq(t, context.Background(), srv.URL, body), body, WireOpenAIChat) //nolint:bodyclose // error path, no body
 	if err == nil {
 		t.Fatal("want error when every attempt is reset")
 	}
@@ -87,7 +87,7 @@ func TestDoRetryOnceSkipsRetryOnContextDeadline(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
 	body := []byte(`{}`)
-	_, err := DoRetryOnce(http.DefaultClient, newReq(t, ctx, srv.URL, body), body) //nolint:bodyclose // error path, no body
+	_, err := DoRetryOnce(http.DefaultClient, newReq(t, ctx, srv.URL, body), body, WireOpenAIChat) //nolint:bodyclose // error path, no body
 	if err == nil {
 		t.Fatal("want deadline error")
 	}
@@ -122,7 +122,7 @@ func TestDoRetryOnceLogsNoServerText(t *testing.T) {
 	c := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
 
 	body := []byte(`{}`)
-	_, err := DoRetryOnce(c, newReq(t, context.Background(), srv.URL, body), body) //nolint:bodyclose // error path, no body
+	_, err := DoRetryOnce(c, newReq(t, context.Background(), srv.URL, body), body, WireOpenAIChat) //nolint:bodyclose // error path, no body
 	if err == nil || !strings.Contains(err.Error(), "connection reset by peer") {
 		t.Fatalf("want the broken response's error, got %v", err)
 	}

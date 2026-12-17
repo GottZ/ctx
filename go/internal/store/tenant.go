@@ -818,6 +818,11 @@ func PruneTenant(ctx context.Context, pool *pgxpool.Pool, tenantID string, stamp
 				return fmt.Errorf("store: prune %s: %w", d.table, err)
 			}
 		}
+		// The call archive (issue #677): the recorded wire of the tenant's
+		// model calls, prompts with its blocks in them.
+		if err := pruneCallArchive(ctx, pool, tenantID, scopes); err != nil {
+			return err
+		}
 	}
 	// 6: the secrets (PROJECT-SECRET-DRAIN, K14, design/02 §5.2 — the I-I gate
 	// proves "PruneTenant -> 0 context_secrets rows of the tenant scope"), the

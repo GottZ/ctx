@@ -103,7 +103,7 @@ func Score(ctx context.Context, b backends.Backend, model, query string, docs []
 		req.Header.Set("Authorization", "Bearer "+b.APIKey)
 	}
 
-	resp, err := httpx.DoRetryOnce(httpClients.For(b.EgressGuarded()), req, body)
+	resp, err := httpx.DoRetryOnce(httpClients.For(b.EgressGuarded()), req, body, httpx.WireRerank)
 	if err != nil {
 		return nil, 0, fmt.Errorf("rerank: request failed: %w", err)
 	}

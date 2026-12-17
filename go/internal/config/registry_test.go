@@ -416,6 +416,17 @@ func TestRegistryEnvNamespace(t *testing.T) {
 		"mcp.instructions_enabled":              true, // #315: settings-only like its text — one surface for what every connecting agent is told
 		"mcp.instructions":                      true, // #315: settings-only ON PURPOSE — only the settings PUT records the shipped wording a custom text was based on, and the audit row
 		"embed_backfill.sync_disabled":          true, // #221: a per-tenant switch; the global value is a settings row like the tenants' own
+		// #677: the call archive is settings-only ON PURPOSE — an env would
+		// switch recording on or widen it without an audit row.
+		"archive.record":          true,
+		"archive.tenants":         true,
+		"archive.opt_out":         true,
+		"archive.pipelines":       true,
+		"archive.retention_days":  true,
+		"archive.max_bytes":       true,
+		"archive.pipeline_share":  true,
+		"archive.rows_per_minute": true,
+		"archive.max_sensitivity": true,
 	}
 	seen := map[string]string{}
 	for _, e := range registry() {
@@ -559,6 +570,10 @@ func TestRegistryTenancySet(t *testing.T) {
 		// shared embed pool. Its siblings sync_cap and sync_budget stay
 		// global-only, since their 0 is unbounded.
 		"embed_backfill.sync_disabled": true,
+		// The call archive's opt-out (#677): a tenant can only switch its own
+		// recording OFF (guard toward-off); what is recorded at all, for
+		// which tenants, is global-only (archive.record, archive.tenants).
+		"archive.opt_out": true,
 	}
 	for _, e := range registry() {
 		gotOverridable := e.Tenancy == TenancyOverridable
@@ -570,8 +585,8 @@ func TestRegistryTenancySet(t *testing.T) {
 			t.Errorf("%s: non-overridable key must be %q, got %q", e.Key, TenancyGlobalOnly, e.Tenancy)
 		}
 	}
-	if got := len(overridable); got != 73 {
-		t.Errorf("tenant-overridable allowlist has %d keys, expected 73 (change it with intent)", got)
+	if got := len(overridable); got != 74 {
+		t.Errorf("tenant-overridable allowlist has %d keys, expected 74 (change it with intent)", got)
 	}
 	// The NAMED global-only keys (design 03 §3.3) — the R-SCALE6 invariant: a
 	// tenant override here would flush the process-wide embed cache / flip the

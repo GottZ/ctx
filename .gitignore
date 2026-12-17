@@ -39,5 +39,8 @@ go/web/dist/*
 *~
 Thumbs.db
 
+# Call archive exports (ctx-callarchive export): prompts and answers of real calls, never committed
+*.ctxarc
+
 # Python bytecode (hermes plugin tests)
 __pycache__/

@@ -130,6 +130,11 @@ type PurgeDeleted struct {
 	Blocks     int64 `json:"blocks"`
 	DreamLinks int64 `json:"dream_links"`
 	Blobs      int64 `json:"blobs"`
+	// CallArchive: rows of the call archive (migration 204) that showed a
+	// block the run deleted — whatever scope the row names, taken with the
+	// block in its batch (deleteArchiveOfBlocks) — and rows of the scope
+	// without block ids (purgeCallArchive).
+	CallArchive int64 `json:"call_archive"`
 }
 
 // PurgeResult answers a purge. Deleted is nil for a dry run and for a run
@@ -309,7 +314,12 @@ func PurgeScope(ctx context.Context, pool *pgxpool.Pool, q PurgeQuery) (*PurgeRe
 		}
 		del.Blobs = n
 	}
+	n, err := purgeCallArchive(ctx, pool, q.Scope, res.AsOf)
+	del.CallArchive += n
 	res.Deleted = del
+	if err != nil {
+		return res, fmt.Errorf("store: purge call archive: %w", err)
+	}
 	return res, nil
 }
 
@@ -371,7 +381,7 @@ type purgeBatch struct {
 // the filter).
 func purgeBlockBatch(ctx context.Context, pool *pgxpool.Pool, pb purgeBatch, del *PurgeDeleted) (int, error) {
 	picked := 0
-	var blocks, links int64
+	var blocks, links, archived int64
 	err := pgxdb.Write(ctx, pool, pgxdb.At("store: purge batch"), func(tx pgx.Tx) error {
 		// The scope's supersedes lock, exclusive and first (issue #284): the
 		// batch locks its blocks in scan order and then deletes their link
@@ -428,6 +438,12 @@ func purgeBlockBatch(ctx context.Context, pool *pgxpool.Pool, pb purgeBatch, del
 		if _, err := tx.Exec(ctx, `DELETE FROM context_blocks WHERE id = ANY($1::uuid[])`, batch); err != nil {
 			return fmt.Errorf("store: purge blocks: %w", err)
 		}
+		// The call archive's rows that show a block of the closure, in this
+		// transaction and whatever scope they name (a block moved since it
+		// was recorded included).
+		if archived, err = deleteArchiveOfBlocks(ctx, tx, all); err != nil {
+			return err
+		}
 		if _, err := ReconcileSupersedesTargets(ctx, tx, targets, ""); err != nil {
 			return fmt.Errorf("store: purge supersedes reconcile: %w", err)
 		}
@@ -437,6 +453,7 @@ func purgeBlockBatch(ctx context.Context, pool *pgxpool.Pool, pb purgeBatch, del
 	if err == nil {
 		del.Blocks += blocks
 		del.DreamLinks += links
+		del.CallArchive += archived
 	}
 	return picked, err
 }

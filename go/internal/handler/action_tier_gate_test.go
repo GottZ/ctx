@@ -33,6 +33,9 @@ func TestActionTier_Classification(t *testing.T) {
 		{"tenant-quota-get", "", tierTenantAdmin}, // read own quota (transparency)
 		// purge (#202): own-tenant scopes only, by the store's reader rule.
 		{"purge", "", tierTenantAdmin},
+		// call-archive-clear (#677): own tenant or owned scope only, by the
+		// purge's reader rule.
+		{"call-archive-clear", "", tierTenantAdmin},
 		// embed-backfill-release (#236): the memos of the own tenant's blocks
 		// only, by the store's reader rule.
 		{"embed-backfill-release", "", tierTenantAdmin},

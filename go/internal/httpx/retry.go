@@ -71,8 +71,13 @@ func IsBackendUnavailable(err error) bool {
 // error, replaying the given body on a fresh connection. HTTP status errors
 // (the server answered) and context errors (timeout/cancel) are returned
 // unchanged. body must be the same bytes the original request was built from.
-func DoRetryOnce(c *http.Client, req *http.Request, body []byte) (*http.Response, error) {
-	resp, err := c.Do(req) //nolint:gosec // G704: URL from the F3 backend pool (context_backends), admin-gated and validated at write time; tenant rows reach only public hosts and are dialed through ssrfguard (the caller passes Clients.For(b.EgressGuarded()), GHSA 2026-10-31 §3).
+//
+// wire names the model call for the call archive (Tap, issue #677): each
+// physical attempt — the retry included — is reported to the installed tap,
+// which sees the wire, the URL path, the body, the status, the allowlisted
+// response headers and what the caller reads, never the request's headers.
+func DoRetryOnce(c *http.Client, req *http.Request, body []byte, wire Wire) (*http.Response, error) {
+	resp, err := doTapped(c, req, body, wire)
 	if err == nil || !IsTransientNetErr(err) || req.Context().Err() != nil {
 		return resp, err
 	}
@@ -81,7 +86,7 @@ func DoRetryOnce(c *http.Client, req *http.Request, body []byte) (*http.Response
 	retry := req.Clone(req.Context())
 	retry.Body = io.NopCloser(bytes.NewReader(body))
 	retry.ContentLength = int64(len(body))
-	return c.Do(retry) //nolint:gosec // G704: siehe oben — Pool-URL (context_backends), admin-gated.
+	return doTapped(c, retry, body, wire)
 }
 
 // transientKind names a transient error for the log without its text: the

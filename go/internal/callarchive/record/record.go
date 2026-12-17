@@ -1,0 +1,565 @@
+// Package record is the call archive's recorder (issue #677): the
+// httpx.Tap that copies the wire of a recorded model call, and the
+// asynchronous writer that puts it into context_call_archive (migration
+// 204). Recording never fails a call and never makes it wait: everything on
+// the call's path is non-blocking — a copy into a buffer booked against a
+// process-wide memory account, an append to a bounded queue — and every row
+// that is not written is counted (Stats), never lost silently.
+//
+// What a row holds and when it is written (ENTWURF §E1–§E6 of the plan):
+//
+//   - Only calls whose call site put a callarchive.Call into the context:
+//     no call context, no row (skipped_no_context). Each physical attempt
+//     (the chain's attempts and httpx's retry) is one row.
+//   - Only while archive.record is on, for a pipeline in archive.pipelines,
+//     at or below archive.max_sensitivity (an unknown sensitivity ranks as
+//     credentials).
+//   - Only when every scope of the call belongs to an active tenant that
+//     archive.tenants lists and that has not opted out (archive.opt_out in
+//     _global or in one of its scopes). The writer decides this per row at
+//     the insert, under the tenant's run gate (store.HoldRunTenant) that a
+//     tenant's delete takes exclusively before it drains the archive — never
+//     from the settings of the run that made the call.
+//   - Within the budget: archive.max_bytes in all and
+//     archive.pipeline_share of it per pipeline, counted from the janitor's
+//     last measurement plus what was written since; at most
+//     archive.rows_per_minute rows per caller and minute.
+//
+// Nothing is blanked: the bodies, the path, the response headers and the
+// inputs are stored byte for byte as they were sent and read.
+//
+// Source: https://github.com/GottZ/ctx
+package record
+
+import (
+	"context"
+	"io"
+	"log/slog"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/klauspost/compress/zstd"
+
+	"github.com/GottZ/ctx/internal/backends"
+	"github.com/GottZ/ctx/internal/callarchive"
+	"github.com/GottZ/ctx/internal/httpx"
+)
+
+// Policy is the live configuration of the archive (the archive.* settings),
+// read per call and per row.
+type Policy struct {
+	// Record is archive.record, the main switch.
+	Record bool
+	// Tenants are the ids of the tenants archive.tenants switched on.
+	Tenants map[string]bool
+	// Pipelines are the pipelines archive.pipelines records.
+	Pipelines map[string]bool
+	// MaxSensitivity is archive.max_sensitivity.
+	MaxSensitivity string
+	// MaxBytes is archive.max_bytes; PipelineShare archive.pipeline_share.
+	MaxBytes      int64
+	PipelineShare float64
+	// RowsPerMinute is archive.rows_per_minute (per caller); <= 0: no limit.
+	RowsPerMinute int
+	// RetentionDays is archive.retention_days; <= 0: no time limit.
+	RetentionDays int
+}
+
+// Options configure a Recorder.
+type Options struct {
+	Pool *pgxpool.Pool
+	// Policy reads the live archive settings; nil records nothing.
+	Policy func() Policy
+	// Version is the ctx version stamped on each row.
+	Version string
+
+	// The bounds below are the process's own bookkeeping, not anybody's
+	// policy (the llmlog writer's doctrine); zero takes the default.
+	AccountBytes  int64         // the memory account (defaultAccountBytes)
+	MaxQueue      int           // rows waiting for an insert slot (defaultMaxQueue)
+	Slots         int           // concurrent inserts (defaultSlots)
+	InsertTimeout time.Duration // per insert (defaultInsertTimeout)
+	JanitorEvery  time.Duration // janitor interval (defaultJanitorEvery)
+}
+
+const (
+	// defaultAccountBytes bounds the memory recording holds at once: the
+	// request bodies and response copies of attempts in flight and of the
+	// rows waiting to be compressed. A thinking guard verdict with logprobs
+	// is ≈ 0.8 MB raw (INVENTUR §1.3); 64 MiB hold about 80 of them.
+	defaultAccountBytes = 64 << 20
+	// defaultMaxQueue bounds the rows waiting for an insert slot.
+	defaultMaxQueue = 1024
+	// defaultSlots: two concurrent inserts out of ctxd's 20 connections
+	// (llmlog takes four, the gateway's recordings four).
+	defaultSlots = 2
+	// defaultInsertTimeout bounds one insert, gate included.
+	defaultInsertTimeout = 5 * time.Second
+	// defaultJanitorEvery is the janitor's interval.
+	defaultJanitorEvery = 10 * time.Minute
+	// lossWarnInterval throttles the loss WARN, process-wide.
+	lossWarnInterval = time.Minute
+)
+
+// Stats are the recorder's counters since the process started (GET
+// /api/status → call_archive), and the janitor's last measurement.
+type Stats struct {
+	Recorded           int64      `json:"recorded"`
+	DroppedQueue       int64      `json:"dropped_queue"`
+	Failed             int64      `json:"failed"`
+	SkippedSensitivity int64      `json:"skipped_sensitivity"`
+	SkippedBudget      int64      `json:"skipped_budget"`
+	SkippedNoContext   int64      `json:"skipped_no_context"`
+	SkippedTenant      int64      `json:"skipped_tenant"`
+	SkippedUnlisted    int64      `json:"skipped_pipeline"`
+	SkippedOff         int64      `json:"skipped_off"`
+	SkippedGone        int64      `json:"skipped_gone"`
+	TeeOffMemory       int64      `json:"tee_off_memory"`
+	Bytes              int64      `json:"bytes"`
+	Oldest             *time.Time `json:"oldest,omitempty"`
+	ChunksDropped      int64      `json:"chunks_dropped"`
+	StrataLost         int64      `json:"strata_lost"`
+	LastJanitor        *time.Time `json:"last_janitor,omitempty"`
+	// Chunks and ChunksRead: the archive's chunks at the janitor's last
+	// measurement and how many it read (the rest came from its cache).
+	Chunks       int    `json:"chunks"`
+	ChunksRead   int    `json:"chunks_read"`
+	JanitorError string `json:"janitor_error,omitempty"`
+}
+
+type counters struct {
+	recorded, droppedQueue, failed                      atomic.Int64
+	skippedSensitivity, skippedBudget, skippedNoContext atomic.Int64
+	skippedTenant, skippedPipeline, skippedOff          atomic.Int64
+	skippedGone                                         atomic.Int64
+	teeOffMemory, chunksDropped, strataLost             atomic.Int64
+}
+
+// Recorder is the archive's tap and writer.
+type Recorder struct {
+	opts    Options
+	enc     *zstd.Encoder
+	account account
+	budget  budget
+	limit   callerLimit
+	cnt     counters
+	// tenantOf caches scope → tenantSeen as the writer last read it: Begin
+	// skips a call early when a scope's tenant is known not to record. The
+	// writer's check under the gate decides; the cache only saves work, and
+	// an entry older than tenantCacheTTL is not used (a scope's next owner).
+	tenantOf sync.Map
+
+	mu      sync.Mutex
+	queue   []*row
+	running int
+	pending atomic.Int64
+
+	jmu    sync.Mutex
+	jstats janitorStats
+	// janitorRun serializes janitor runs; chunkCache holds the per-pipeline
+	// sums of the chunks a run read (measure), under it.
+	janitorRun sync.Mutex
+	chunkCache map[string]chunkSums
+	lastWarn   atomic.Int64
+}
+
+// New returns a recorder; Install makes it the process's tap.
+func New(opts Options) *Recorder {
+	if opts.AccountBytes <= 0 {
+		opts.AccountBytes = defaultAccountBytes
+	}
+	if opts.MaxQueue <= 0 {
+		opts.MaxQueue = defaultMaxQueue
+	}
+	if opts.Slots <= 0 {
+		opts.Slots = defaultSlots
+	}
+	if opts.InsertTimeout <= 0 {
+		opts.InsertTimeout = defaultInsertTimeout
+	}
+	if opts.JanitorEvery <= 0 {
+		opts.JanitorEvery = defaultJanitorEvery
+	}
+	enc, err := zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedDefault), zstd.WithEncoderConcurrency(1))
+	if err != nil {
+		// Only invalid options fail here; the options above are constant.
+		panic("record: zstd encoder: " + err.Error())
+	}
+	r := &Recorder{opts: opts, enc: enc}
+	r.account.limit = opts.AccountBytes
+	r.budget.base = map[string]int64{}
+	r.budget.since = map[string]int64{}
+	r.budget.inflight = map[string]int64{}
+	return r
+}
+
+// current is the installed recorder (Install), read by the status page.
+var current atomic.Pointer[Recorder]
+
+// Install makes r the process's tap (httpx.SetTap) and the recorder the
+// status page reads; nil removes both.
+func Install(r *Recorder) {
+	current.Store(r)
+	if r == nil {
+		httpx.SetTap(nil)
+		return
+	}
+	httpx.SetTap(r)
+}
+
+// Installed is the installed recorder, nil for none.
+func Installed() *Recorder { return current.Load() }
+
+// CurrentStats are the installed recorder's Stats; false without one.
+func CurrentStats() (Stats, bool) {
+	r := current.Load()
+	if r == nil {
+		return Stats{}, false
+	}
+	return r.Stats(), true
+}
+
+// Stats returns the counters and the janitor's last measurement.
+func (r *Recorder) Stats() Stats {
+	r.jmu.Lock()
+	j := r.jstats
+	r.jmu.Unlock()
+	s := Stats{
+		Recorded:           r.cnt.recorded.Load(),
+		DroppedQueue:       r.cnt.droppedQueue.Load(),
+		Failed:             r.cnt.failed.Load(),
+		SkippedSensitivity: r.cnt.skippedSensitivity.Load(),
+		SkippedBudget:      r.cnt.skippedBudget.Load(),
+		SkippedNoContext:   r.cnt.skippedNoContext.Load(),
+		SkippedTenant:      r.cnt.skippedTenant.Load(),
+		SkippedUnlisted:    r.cnt.skippedPipeline.Load(),
+		SkippedOff:         r.cnt.skippedOff.Load(),
+		SkippedGone:        r.cnt.skippedGone.Load(),
+		TeeOffMemory:       r.cnt.teeOffMemory.Load(),
+		ChunksDropped:      r.cnt.chunksDropped.Load(),
+		StrataLost:         r.cnt.strataLost.Load(),
+		Bytes:              r.budget.total(),
+		JanitorError:       j.err,
+		Chunks:             j.chunks,
+		ChunksRead:         j.chunksRead,
+	}
+	if !j.oldest.IsZero() {
+		o := j.oldest
+		s.Oldest = &o
+	}
+	if !j.at.IsZero() {
+		a := j.at
+		s.LastJanitor = &a
+	}
+	return s
+}
+
+func (r *Recorder) policy() Policy {
+	if r.opts.Policy == nil {
+		return Policy{}
+	}
+	return r.opts.Policy()
+}
+
+// Begin implements httpx.Tap: the admission of one physical attempt. All of
+// it runs on the call's path and none of it waits.
+func (r *Recorder) Begin(ctx context.Context, wire httpx.Wire, path string, body []byte) httpx.TapAttempt {
+	pol := r.policy()
+	if !pol.Record {
+		return nil
+	}
+	call := callarchive.CallFrom(ctx)
+	if call == nil || call.ID == "" {
+		r.cnt.skippedNoContext.Add(1)
+		return nil
+	}
+	if !pol.Pipelines[call.Pipeline] {
+		r.cnt.skippedPipeline.Add(1)
+		return nil
+	}
+	if backends.Sensitivity(call.Sensitivity).Rank() > backends.Sensitivity(pol.MaxSensitivity).Rank() ||
+		!backends.ValidSensitivity(backends.Sensitivity(pol.MaxSensitivity)) {
+		r.cnt.skippedSensitivity.Add(1)
+		return nil
+	}
+	if len(call.Scopes) == 0 || r.knownOff(call.Scopes, pol) {
+		r.cnt.skippedTenant.Add(1)
+		return nil
+	}
+	if !r.budget.room(call.Pipeline, pol) || !r.limit.allow(callerKey(call), pol.RowsPerMinute, time.Now()) {
+		r.cnt.skippedBudget.Add(1)
+		return nil
+	}
+	// The request body and the call's inputs stay referenced until the
+	// writer compressed the row: both are booked.
+	n := int64(len(body) + len(call.Inputs))
+	if !r.account.take(n) {
+		r.cnt.teeOffMemory.Add(1)
+		r.warnLoss("call archive: memory account full, attempt not recorded", call.Pipeline)
+		return nil
+	}
+	a := &tapAttempt{r: r, row: &row{
+		call: call, wire: string(wire), path: path, req: body, booked: n, start: time.Now(),
+	}}
+	if att := callarchive.AttemptFrom(ctx); att != nil {
+		a.row.att = att
+		a.row.retry = att.Try()
+	} else {
+		a.row.retry = call.Try()
+	}
+	return a
+}
+
+// tenantSeen is a scope's tenant as the writer read it, and when.
+type tenantSeen struct {
+	tenant string
+	at     time.Time
+}
+
+// tenantCacheTTL bounds how long Begin trusts a scope's cached tenant.
+const tenantCacheTTL = time.Minute
+
+// knownOff: a scope of the call is known (from the writer's read within
+// tenantCacheTTL) to belong to a tenant that does not record.
+func (r *Recorder) knownOff(scopes []string, pol Policy) bool {
+	now := time.Now()
+	for _, s := range scopes {
+		v, ok := r.tenantOf.Load(s)
+		if !ok {
+			continue
+		}
+		if seen := v.(tenantSeen); now.Sub(seen.at) < tenantCacheTTL && !pol.Tenants[seen.tenant] {
+			return true
+		}
+	}
+	return false
+}
+
+func callerKey(c *callarchive.Call) string {
+	if c.Caller != "" {
+		return c.Caller
+	}
+	return "background:" + c.Pipeline
+}
+
+// tapAttempt is one attempt being recorded (httpx.TapAttempt). The response
+// copy is its own buffer, grown by hand so that every byte it allocates is
+// booked against the account first; no room ends the copy for good.
+//
+// Write and Done take the attempt's lock: a caller may close a body from
+// another goroutine than the one reading it (a stream ended from outside),
+// and after Done the row belongs to the writer — a late Write copies
+// nothing.
+type tapAttempt struct {
+	r      *Recorder
+	row    *row
+	mu     sync.Mutex
+	teeOff bool
+	done   bool
+}
+
+func (a *tapAttempt) Failed(kind string) {
+	a.row.errClass = kind
+	a.row.dur = time.Since(a.row.start)
+	a.r.enqueue(a.row)
+}
+
+func (a *tapAttempt) Response(status int, headers [][2]string) io.Writer {
+	a.row.status = status
+	a.row.headers = headers
+	return a
+}
+
+// Write copies p into the response buffer, or nothing once the account had
+// no room. It never fails and never blocks.
+func (a *tapAttempt) Write(p []byte) (int, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.teeOff || a.done {
+		return len(p), nil
+	}
+	buf := a.row.resp
+	if need := len(buf) + len(p); need > cap(buf) {
+		newCap := max(2*cap(buf), need, 4096)
+		grow := int64(newCap - cap(buf))
+		if !a.r.account.take(grow) {
+			a.teeOff = true
+			a.r.account.give(int64(cap(buf)))
+			a.row.booked -= int64(cap(buf))
+			a.row.resp = nil
+			a.row.teeOff = true
+			a.r.cnt.teeOffMemory.Add(1)
+			a.r.warnLoss("call archive: memory account full, response copy stopped", a.row.call.Pipeline)
+			return len(p), nil
+		}
+		a.row.booked += grow
+		nb := make([]byte, len(buf), newCap)
+		copy(nb, buf)
+		buf = nb
+	}
+	a.row.resp = append(buf, p...)
+	return len(p), nil
+}
+
+func (a *tapAttempt) Done(read int64, complete bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.done {
+		return
+	}
+	a.done = true
+	a.row.dur = time.Since(a.row.start)
+	a.row.complete = complete && !a.teeOff && int64(len(a.row.resp)) == read
+	a.r.enqueue(a.row)
+}
+
+// warnLoss logs a loss at WARN at most once per lossWarnInterval.
+func (r *Recorder) warnLoss(msg, pipeline string) {
+	now := time.Now().UnixNano()
+	last := r.lastWarn.Load()
+	if last != 0 && now-last < int64(lossWarnInterval) {
+		return
+	}
+	if !r.lastWarn.CompareAndSwap(last, now) {
+		return
+	}
+	s := r.Stats()
+	slog.Warn(msg, "pipeline", pipeline,
+		"dropped_queue_total", s.DroppedQueue, "failed_total", s.Failed,
+		"tee_off_memory_total", s.TeeOffMemory)
+}
+
+// account is the process-wide memory account of the recording: take books
+// without waiting and refuses when the limit would be passed.
+type account struct {
+	used  atomic.Int64
+	limit int64
+}
+
+func (a *account) take(n int64) bool {
+	if n <= 0 {
+		return true
+	}
+	for {
+		u := a.used.Load()
+		if u+n > a.limit {
+			return false
+		}
+		if a.used.CompareAndSwap(u, u+n) {
+			return true
+		}
+	}
+}
+
+func (a *account) give(n int64) {
+	if n > 0 {
+		a.used.Add(-n)
+	}
+}
+
+// callerLimit counts rows per caller in the current minute.
+type callerLimit struct {
+	mu     sync.Mutex
+	minute int64
+	n      map[string]int
+}
+
+func (l *callerLimit) allow(key string, perMinute int, now time.Time) bool {
+	if perMinute <= 0 {
+		return true
+	}
+	m := now.Unix() / 60
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if m != l.minute || l.n == nil {
+		l.minute, l.n = m, map[string]int{}
+	}
+	if l.n[key] >= perMinute {
+		return false
+	}
+	l.n[key]++
+	return true
+}
+
+// budget is the running sum of the archive's stored bytes per pipeline: the
+// janitor's last measurement (base), plus what the writer committed since
+// (since), plus what it admitted and has not committed yet (inflight).
+type budget struct {
+	mu       sync.Mutex
+	base     map[string]int64
+	since    map[string]int64
+	inflight map[string]int64
+}
+
+func (b *budget) usage(pipeline string) (mine, total int64) {
+	for _, m := range []map[string]int64{b.base, b.since, b.inflight} {
+		for p, v := range m {
+			total += v
+			if p == pipeline {
+				mine += v
+			}
+		}
+	}
+	return mine, total
+}
+
+// share is the bytes one pipeline may hold.
+func share(pol Policy) int64 {
+	s := pol.PipelineShare
+	if s <= 0 || s > 1 {
+		s = 1
+	}
+	return int64(float64(pol.MaxBytes) * s)
+}
+
+// room: the pipeline and the archive are below their limits (Begin's early
+// check; admit decides with the row's size).
+func (b *budget) room(pipeline string, pol Policy) bool {
+	if pol.MaxBytes <= 0 {
+		return true
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	mine, total := b.usage(pipeline)
+	return mine < share(pol) && total < pol.MaxBytes
+}
+
+// admit books n bytes for pipeline when they fit: the pipeline's share and
+// the whole budget are never passed (a burst between two janitor runs ends
+// at the share, the row that would pass it is refused).
+func (b *budget) admit(pipeline string, n int64, pol Policy) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if pol.MaxBytes > 0 {
+		mine, total := b.usage(pipeline)
+		if mine+n > share(pol) || total+n > pol.MaxBytes {
+			return false
+		}
+	}
+	b.inflight[pipeline] += n
+	return true
+}
+
+// commit moves an admitted row's bytes to the committed sum.
+func (b *budget) commit(pipeline string, n int64) {
+	b.mu.Lock()
+	b.inflight[pipeline] -= n
+	b.since[pipeline] += n
+	b.mu.Unlock()
+}
+
+// refund takes back what admit booked for a row that was not written.
+func (b *budget) refund(pipeline string, n int64) {
+	b.mu.Lock()
+	b.inflight[pipeline] -= n
+	b.mu.Unlock()
+}
+
+func (b *budget) total() int64 {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	_, t := b.usage("")
+	return t
+}
