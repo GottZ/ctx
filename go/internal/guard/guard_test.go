@@ -64,8 +64,18 @@ func expectPendingFetch(mock pgxmock.PgxPoolIface, ids ...string) {
 	mock.ExpectExec(`^` + regexp.QuoteMeta(guardPickRestoreSort+"; RELEASE SAVEPOINT "+guardPickSavepoint) + `$`).
 		WillReturnResult(pgxmock.NewResult("RELEASE", 0))
 	if len(ids) > 0 {
+		expectServingBind(mock)
 		expectPrepareChecks(mock, ids...)
 	}
+}
+
+// expectServingBind matches the batch's read of the serving model after a
+// pick that yielded blocks (BindServing, migration 202), answered as a schema
+// without the register's serving column: the Set stays unbound, the mocked
+// flows keep the shipped thresholds.
+func expectServingBind(mock pgxmock.PgxPoolIface) {
+	mock.ExpectQuery(`FROM pg_attribute\s+WHERE attrelid = to_regclass\('context_embed_models'\) AND attname = 'serving'`).
+		WillReturnRows(mock.NewRows([]string{"exists"}).AddRow(false))
 }
 
 // testSearch is the guard.* search defaults.
@@ -520,6 +530,7 @@ func TestRunGuardBatch_PickBacklogRelocksTheKeptBlocks(t *testing.T) {
 		WillReturnRows(mock.NewRows([]string{"id", "type_name", "waiting"}).
 			AddRow(blockA, "knowledge", true).
 			AddRow(blockB, "reference", false))
+	expectServingBind(mock)
 	expectPrepareChecks(mock, blockA)
 	expectFullBlockSuccess(mock, blockA)
 	mock.ExpectCommit()
@@ -549,6 +560,7 @@ func TestRunGuardBatch_PickWithoutTheTypeIndex(t *testing.T) {
 	mock.ExpectQuery(`ORDER BY created_at ASC\s+LIMIT \$2\s+FOR NO KEY UPDATE SKIP LOCKED$`).
 		WithArgs(pgxmock.AnyArg(), 10).
 		WillReturnRows(mock.NewRows([]string{"id", "type_name"}).AddRow(blockA, "knowledge"))
+	expectServingBind(mock)
 	expectPrepareChecks(mock, blockA)
 	expectFullBlockSuccess(mock, blockA)
 	mock.ExpectCommit()

@@ -148,7 +148,7 @@ func gamingModeTier(req manageRequest) adminTier {
 	return tierOpen
 }
 
-// manageActions is the dispatch table: 120 actions (89 pre-table + the four model alias actions of W02-04 + the eight model consumer actions of W01-5 + the three gateway limits actions of W06-15 + model-alias-preview of W05-04 + purge of #202 + stats-reconcile of #266 + the three forge conflict actions of #509 + embed-backfill-release of #236 + the five model-recording actions of #575 + keyset-provision of Achse 02 C-3 + the three embed model register actions of harrier wave 1), alphabetical, one row each.
+// manageActions is the dispatch table: 121 actions (89 pre-table + the four model alias actions of W02-04 + the eight model consumer actions of W01-5 + the three gateway limits actions of W06-15 + model-alias-preview of W05-04 + purge of #202 + stats-reconcile of #266 + the three forge conflict actions of #509 + embed-backfill-release of #236 + the five model-recording actions of #575 + keyset-provision of Achse 02 C-3 + the three embed model register actions of harrier wave 1 + embed-migration-calibrate of migration 202), alphabetical, one row each.
 //
 // The tiers are the pre-table behaviour, action for action — this wave routes
 // differently, it does not re-cut permissions.
@@ -217,6 +217,7 @@ var manageActions = map[string]manageAction{
 	"eject-mode":               {tierFn: gamingModeTier, handle: dropAuth((*ManageHandler).handleGamingMode)},
 	"embed-backfill-release":   {tier: tierTenantAdmin, handle: (*ManageHandler).handleEmbedBackfillRelease},
 	"embed-migration-abort":    {tier: tierServerAdmin, handle: dropAuth((*ManageHandler).handleEmbedMigrationAbort)},
+	"embed-migration-calibrate": {tier: tierServerAdmin, handle: dropAuth((*ManageHandler).handleEmbedMigrationCalibrate)},
 	"embed-migration-cleanup":  {tier: tierServerAdmin, handle: dropAuth((*ManageHandler).handleEmbedMigrationCleanup)},
 	"embed-migration-confirm":  {tier: tierServerAdmin, handle: dropAuth((*ManageHandler).handleEmbedMigrationConfirm)},
 	"embed-migration-create":   {tier: tierServerAdmin, handle: dropAuth((*ManageHandler).handleEmbedMigrationCreate)},

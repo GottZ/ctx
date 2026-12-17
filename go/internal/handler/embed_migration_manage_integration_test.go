@@ -21,6 +21,7 @@ import (
 	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/config"
 	"github.com/GottZ/ctx/internal/dispatch"
+	"github.com/GottZ/ctx/internal/embedmigration"
 	"github.com/GottZ/ctx/internal/store"
 	"github.com/GottZ/ctx/internal/testdb"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -62,6 +63,8 @@ func mustSuccess(t *testing.T, rec *httptest.ResponseRecorder) map[string]any {
 	return m
 }
 
+// emcSeedModels registers both models and calibrates emcToModel (migration
+// 202: a confirm refuses a model without calibration).
 func emcSeedModels(t *testing.T, pool *pgxpool.Pool) {
 	t.Helper()
 	for _, k := range []string{emcFromModel, emcToModel} {
@@ -70,6 +73,10 @@ func emcSeedModels(t *testing.T, pool *pgxpool.Pool) {
 			 VALUES ($1, 'emc', 1024, 1024) ON CONFLICT (model_key) DO NOTHING`, k); err != nil {
 			t.Fatalf("seed model %s: %v", k, err)
 		}
+	}
+	if err := embedmigration.SetCalibration(context.Background(), pool, emcToModel, &embedmigration.Calibration{
+		Guard: &embedmigration.GuardCalibration{ThresholdDuplicate: 0.995, ThresholdReview: 0.935}, Source: "test fixture"}); err != nil {
+		t.Fatalf("calibrate %s: %v", emcToModel, err)
 	}
 }
 
@@ -328,6 +335,18 @@ func TestEmbedMigrationControl_ConfirmRollback(t *testing.T) {
 	).Scan(&id); err != nil {
 		t.Fatalf("seed verifying migration: %v", err)
 	}
+
+	// A to_model without calibration (registered, never calibrated):
+	// refused verbatim (400) and naming the way to calibrate, before any
+	// write (migration 202).
+	if _, err := pool.Exec(ctx, `UPDATE context_embed_models SET calibration = NULL WHERE model_key = $1`, emcToModel); err != nil {
+		t.Fatal(err)
+	}
+	if rec := manageAdmin(t, h, map[string]any{"action": "embed-migration-confirm"}); rec.Code != http.StatusBadRequest ||
+		!strings.Contains(rec.Body.String(), "to_model has no calibration") || !strings.Contains(rec.Body.String(), "embed-migration calibrate") {
+		t.Fatalf("confirm onto an uncalibrated model: %d %s, want 400 naming the calibration", rec.Code, rec.Body.String())
+	}
+	emcSeedModels(t, pool) // calibrates emcToModel again
 
 	// confirm → done, with the operator numbers present.
 	cm := mustSuccess(t, manageAdmin(t, h, map[string]any{"action": "embed-migration-confirm"}))
