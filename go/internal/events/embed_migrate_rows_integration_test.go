@@ -79,6 +79,23 @@ func (f *anchorReadFailer) TraceQueryStart(ctx context.Context, _ *pgx.Conn, d p
 
 func (f *anchorReadFailer) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
 
+// queryHook runs before, once, right before the first statement whose SQL
+// contains match.
+type queryHook struct {
+	match  string
+	before func()
+	once   sync.Once
+}
+
+func (h *queryHook) TraceQueryStart(ctx context.Context, _ *pgx.Conn, d pgx.TraceQueryStartData) context.Context {
+	if strings.Contains(d.SQL, h.match) {
+		h.once.Do(h.before)
+	}
+	return ctx
+}
+
+func (h *queryHook) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
+
 // newGatedSpaceServer is a spaceServer whose first request closes reached
 // and is answered only after release (or after a minute, so that a failed
 // test still ends); release may be called more than once and runs at the
@@ -632,6 +649,52 @@ func TestEmbedMigrateRowsAreCheckedAgainstTheStoredVectors(t *testing.T) {
 		}
 		if st := readMigrationRow(t, pool, migID); st.Status == "paused" {
 			t.Errorf("paused: %v", st.LastErr)
+		}
+	})
+
+	// The reconciliation reads the record, then the blocks, then filters the
+	// record: a store recorded in between — a block the read could not see
+	// yet, as a batch running beside the check would record it — stays in
+	// the record, so the row never takes that vector for its own anchor.
+	t.Run("a_store_recorded_beside_the_reconciliation_stays_in_the_record", func(t *testing.T) {
+		defer resetMigrationFixture(t, pool)
+		migID := seedMigrationRow(t, pool, "running")
+		ids := make([]string, migrationRowOwnCap+2)
+		for i := range ids {
+			ids[i] = seedMigratableBlock(t, pool, fmt.Sprintf("beside-rec-%03d", i), fmt.Sprintf("content %d", i), "internal", time.Duration(1000-i)*time.Minute)
+		}
+		rowA := embedNextPoolRow("embed-a", newSpaceServer(t, 1, 0).url, 100)
+		hook := &queryHook{match: "SELECT id::text, is_archived FROM context_blocks"}
+		pcfg, err := pgxpool.ParseConfig(dsn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pcfg.ConnConfig.Tracer = hook
+		traced, err := pgxpool.NewWithConfig(ctx, pcfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer traced.Close()
+		s := NewScheduler(traced, config.NewStore(&config.Config{}), backends.NewPool(nil, nil), StartupConfig{})
+		s.embedVerifySync = true
+		r := router(rowA)
+		cycle(s, r, migrationRowOwnCap)
+		for _, id := range ids[:migrationRowOwnCap] {
+			if err := store.InvalidateEmbeddingTx(ctx, pool, id); err != nil {
+				t.Fatal(err)
+			}
+		}
+		hook.before = func() { s.migRows.stored(migID, &rowA, migToModel, ids[migrationRowOwnCap+1]) }
+		cycle(s, r, 0) // the check alone: nothing stored, the record is reconciled
+		s.migRows.mu.Lock()
+		rec := s.migRows.rows[migrationRowKey(&rowA, migToModel)]
+		var own []string
+		if rec != nil {
+			own = append(own, rec.own...)
+		}
+		s.migRows.mu.Unlock()
+		if len(own) != 1 || own[0] != ids[migrationRowOwnCap+1] {
+			t.Fatalf("record after the reconciliation = %v, want only the block recorded beside it (%s)", own, ids[migrationRowOwnCap+1])
 		}
 	})
 

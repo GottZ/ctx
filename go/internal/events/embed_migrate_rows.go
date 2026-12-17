@@ -260,8 +260,12 @@ func (s *Scheduler) checkMigrationRows(ctx context.Context, router *dream.Router
 func (c *migrationRowChecks) keepLiveOwn(ctx context.Context, q embedmigration.Querier, toModel string) {
 	c.mu.Lock()
 	var ids []string
+	asked := map[string]bool{}
 	for _, r := range c.rows {
 		ids = append(ids, r.own...)
+		for _, id := range r.own {
+			asked[id] = true
+		}
 	}
 	c.mu.Unlock()
 	if len(ids) == 0 {
@@ -289,16 +293,19 @@ func (c *migrationRowChecks) keepLiveOwn(ctx context.Context, q embedmigration.Q
 		slog.Warn("scheduler: embed migration row check: read the first vectors", "error", err)
 		return
 	}
+	// A block recorded after the read above (a store beside this check) was
+	// not asked about and stays.
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for _, r := range c.rows {
 		kept, parked := r.own[:0], 0
 		for _, id := range r.own {
-			if archived, ok := live[id]; ok {
+			archived, ok := live[id]
+			if ok || !asked[id] {
 				kept = append(kept, id)
-				if archived {
-					parked++
-				}
+			}
+			if ok && archived {
+				parked++
 			}
 		}
 		r.own, r.parked = kept, parked
