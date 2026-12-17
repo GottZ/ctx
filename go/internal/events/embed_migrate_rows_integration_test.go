@@ -32,6 +32,7 @@ import (
 	"github.com/GottZ/ctx/internal/dream"
 	"github.com/GottZ/ctx/internal/embed"
 	"github.com/GottZ/ctx/internal/testdb"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	pgvec "github.com/pgvector/pgvector-go"
 )
@@ -60,11 +61,27 @@ func newSpaceServer(t *testing.T, seed int, delay time.Duration) *spaceServer {
 	return ss
 }
 
+// anchorReadFailer fails the statements that read whether the migration
+// stored a vector (embedmigration.AnchorsExist) while fail is set: the query
+// runs under a cancelled context.
+type anchorReadFailer struct{ fail atomic.Bool }
+
+func (f *anchorReadFailer) TraceQueryStart(ctx context.Context, _ *pgx.Conn, d pgx.TraceQueryStartData) context.Context {
+	if f.fail.Load() && strings.HasPrefix(strings.TrimSpace(d.SQL), "SELECT EXISTS (SELECT 1 FROM") && strings.Contains(d.SQL, "embed_model_next = $1") {
+		cctx, cancel := context.WithCancel(ctx)
+		cancel()
+		return cctx
+	}
+	return ctx
+}
+
+func (f *anchorReadFailer) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
+
 func TestEmbedMigrateRowsAreCheckedAgainstTheStoredVectors(t *testing.T) {
 	if testing.Short() {
 		t.Skip("integration test")
 	}
-	pool := testdb.SetupTestDB(t)
+	pool, dsn := testdb.SetupTestDBWithDSN(t)
 	ctx := context.Background()
 	d := dispatch.New(nil, dispatch.DefaultSettings())
 	t.Cleanup(d.Close)
@@ -416,6 +433,44 @@ func TestEmbedMigrateRowsAreCheckedAgainstTheStoredVectors(t *testing.T) {
 		st := readMigrationRow(t, pool, migID)
 		if st.Status != "paused" || st.LastErr == nil || !strings.Contains(*st.LastErr, "another space") {
 			t.Fatalf("status = %q, last_error = %v, want paused naming another space (to_backend compared with the block another configuration stored)", st.Status, st.LastErr)
+		}
+	})
+
+	// Issue #650 point 2: the record starts empty at a restart, and when the
+	// read of whether the migration stored a vector failed, the cycle went on
+	// as if nothing were stored — to_backend, now at another address, stored
+	// unchecked beside the vectors that exist. A store before the check needs
+	// a read that established that none exist.
+	t.Run("an_unknown_anchor_state_stores_nothing_unchecked", func(t *testing.T) {
+		defer resetMigrationFixture(t, pool)
+		migID := seedMigrationRow(t, pool, "running")
+		seedBlocks(4)
+		a, moved := newSpaceServer(t, 1, 0), newSpaceServer(t, 7, 0)
+		cycle(newSched(), router(embedNextPoolRow("embed-a", a.url, 100)), 2) // the first vectors, then the process ends
+		failer := &anchorReadFailer{}
+		pcfg, err := pgxpool.ParseConfig(dsn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pcfg.ConnConfig.Tracer = failer
+		traced, err := pgxpool.NewWithConfig(ctx, pcfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer traced.Close()
+		s := NewScheduler(traced, config.NewStore(&config.Config{}), backends.NewPool(nil, nil), StartupConfig{})
+		s.embedVerifySync = true
+		r := router(embedNextPoolRow("embed-a", moved.url, 100))
+		failer.fail.Store(true)
+		cycle(s, r, 2)
+		if got, n := countNextEmbedded(t, pool), distinctNextVectors(t, pool); got != 2 || n != 1 {
+			t.Fatalf("after a cycle whose read of the stored vectors failed: stored %d in %d spaces, want 2 in 1 (nothing stored before the check)", got, n)
+		}
+		failer.fail.Store(false)
+		cycle(s, r, 2)
+		st := readMigrationRow(t, pool, migID)
+		if st.Status != "paused" || st.LastErr == nil || !strings.Contains(*st.LastErr, "another space") {
+			t.Fatalf("status = %q, last_error = %v, want paused naming another space (the moved to_backend checked against the stored vectors)", st.Status, st.LastErr)
 		}
 	})
 }

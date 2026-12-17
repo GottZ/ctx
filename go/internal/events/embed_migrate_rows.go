@@ -56,6 +56,11 @@ type migrationRowChecks struct {
 	rows      map[string]*migrationRowCheck
 	// anchors: this instance has seen that the migration stored a vector.
 	anchors bool
+	// none: this cycle's read established that the migration stored no
+	// vector — the one state in which to_backend stores before its check
+	// (issue #650: a read that failed left the cycle to go on as if none were
+	// stored, and to_backend stored unchecked beside the vectors that exist).
+	none bool
 	// rootMisses counts cycles in which rows waited while to_backend, the
 	// only row that may store first, was not among this instance's rows.
 	rootMisses int
@@ -78,7 +83,7 @@ func migrationRowKey(b *backends.Backend, model string) string {
 // forMigration resets the record for another migration. Caller holds mu.
 func (c *migrationRowChecks) forMigration(id string) {
 	if c.migID != id {
-		c.migID, c.toBackend, c.rows, c.anchors, c.rootMisses = id, "", map[string]*migrationRowCheck{}, false, 0
+		c.migID, c.toBackend, c.rows, c.anchors, c.none, c.rootMisses = id, "", map[string]*migrationRowCheck{}, false, false, 0
 	}
 }
 
@@ -94,15 +99,16 @@ func (c *migrationRowChecks) row(b *backends.Backend, model string) *migrationRo
 }
 
 // accepts reports whether the arm may store a vector served by b under
-// model: a checked configuration may, and to_backend's while the migration
-// has stored nothing, up to migrationRowOwnCap blocks; otherwise the
-// configuration is wanted for the next cycle's check and the block waits.
+// model: a checked configuration may, and to_backend's while this cycle's
+// read established that the migration has stored nothing, up to
+// migrationRowOwnCap blocks; otherwise the configuration is wanted for the
+// next cycle's check and the block waits.
 func (c *migrationRowChecks) accepts(migID string, b *backends.Backend, model string) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.forMigration(migID)
 	r := c.row(b, model)
-	if r.checked || (!c.anchors && b.Name == c.toBackend && len(r.own) < migrationRowOwnCap) {
+	if r.checked || (c.none && b.Name == c.toBackend && len(r.own) < migrationRowOwnCap) {
 		return true
 	}
 	r.wanted = true
@@ -151,6 +157,14 @@ const (
 // served a block before it. A failed check, or one unmade for
 // migrationRowMisses cycles, returns the pause message.
 func (s *Scheduler) checkMigrationRows(ctx context.Context, router *dream.Router, mig *embedmigration.Migration) (string, bool) {
+	c := &s.migRows
+	// Nothing stores before its check until a read below has established
+	// that the migration stored no vector; a read that fails leaves it so
+	// for the cycle — the checked configurations go on (issue #650).
+	c.mu.Lock()
+	c.forMigration(mig.ID)
+	c.none = false
+	c.mu.Unlock()
 	var toBackend string
 	var migrated int64
 	if err := s.pool.QueryRow(ctx, `SELECT to_backend, migrated_count FROM context_embed_migrations WHERE id = $1::uuid`, mig.ID).
@@ -158,20 +172,21 @@ func (s *Scheduler) checkMigrationRows(ctx context.Context, router *dream.Router
 		slog.Warn("scheduler: embed migration row check: read the migration", "migration_id", mig.ID, "error", err)
 		return "", true
 	}
-	c := &s.migRows
 	rows := embedmigration.MigrationVectorRows(router.Pool.Snapshot(), mig.ToModel)
 	c.mu.Lock()
-	c.forMigration(mig.ID)
 	c.toBackend = toBackend
 	anchors := c.anchors
 	c.mu.Unlock()
 	if !anchors {
 		exist, err := embedmigration.AnchorsExist(ctx, s.pool, mig.ToModel, migrated > 0)
 		if err != nil {
-			slog.Warn("scheduler: embed migration row check: anchors", "migration_id", mig.ID, "error", err)
+			slog.Warn("scheduler: embed migration row check: anchors — nothing stores before its check this cycle", "migration_id", mig.ID, "error", err)
 			return "", true
 		}
 		if !exist {
+			c.mu.Lock()
+			c.none = true
+			c.mu.Unlock()
 			return s.rootPresent(rows)
 		}
 		c.mu.Lock()
