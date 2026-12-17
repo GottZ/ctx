@@ -112,7 +112,14 @@ func (c *Client) Post(endpoint string, body any) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("marshal body: %w", err)
 	}
+	return c.postRaw(endpoint, data)
+}
 
+// postRaw is Post for an already-encoded JSON body: the one transport path
+// every endpoint POST shares, so a caller that needs exact wire bytes (the pack
+// window encoder without HTML escaping) sends through the same request/read
+// logic instead of a copy.
+func (c *Client) postRaw(endpoint string, data []byte) ([]byte, error) {
 	url := strings.TrimSuffix(c.BaseURL, "/") + "/api/" + endpoint
 	req, err := http.NewRequest(http.MethodPost, url, bytes.NewReader(data))
 	if err != nil {

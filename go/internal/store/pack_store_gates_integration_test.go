@@ -20,9 +20,12 @@ package store_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
+	"github.com/GottZ/ctx/internal/backends"
+	"github.com/GottZ/ctx/internal/packfmt"
 	"github.com/GottZ/ctx/internal/store"
 	"github.com/GottZ/ctx/internal/testdb"
 )
@@ -35,19 +38,39 @@ func TestPackGuardResolveProtectsMark(t *testing.T) {
 	ctx := context.Background()
 	const scope = "acme:pack-fixture"
 
+	fixtureSeq := 0
 	seed := func(t *testing.T, title, status string) string {
 		t.Helper()
-		var id string
-		if err := pool.QueryRow(ctx,
-			`INSERT INTO context_blocks (category, title, content, scope, metadata, type_name, type_source, guard_status)
-			 VALUES ('pack-runbooks', $1, 'imported body', $2,
-			         jsonb_build_object('pack_name', 'infra-runbooks', 'pack_uuid', '019a0000-0000-7000-8000-0000000000a1', 'pack_version', 1),
-			         'pack', 'manual', $3)
-			 RETURNING id::text`,
-			title, scope, status).Scan(&id); err != nil {
-			t.Fatalf("seed marked block %q: %v", title, err)
+		fixtureSeq++
+		name := fmt.Sprintf("gates-%02d", fixtureSeq)
+		sha := r32SHA(title)
+		entries := []packfmt.ManifestEntry{{File: "blocks/0001-gate.md", SHA256: sha}}
+		manifestSHA := "manifest-" + name
+		begin, err := store.BeginPackImport(ctx, pool, store.PackBeginInput{
+			Scope: scope, Name: name, Version: 1, ManifestSHA256: manifestSHA, Manifest: entries,
+			WindowsTotal: 1, BlocksExpected: 1, Sensitivity: "internal",
+		})
+		if err != nil || begin.Refusal != nil || begin.UUID == "" {
+			t.Fatalf("begin marked block %q: %+v err=%v", title, begin, err)
 		}
-		return id
+		res, err := store.ImportBlocks(ctx, pool,
+			store.PackMark{Name: name, UUID: begin.UUID, Version: 1, ManifestSHA256: manifestSHA},
+			store.SensitivityWrite{Value: backends.SensInternal, Manual: true},
+			[]store.ImportBlock{{
+				File: entries[0].File, SHA256: sha, PackID: "gate",
+				Category: "pack-runbooks", Title: title, Content: "imported body", Scope: scope,
+			}}, entries, nil)
+		if err != nil || len(res) != 1 || res[0].Action != store.ImportCreated || res[0].Block == nil {
+			t.Fatalf("import marked block %q: results=%+v err=%v", title, res, err)
+		}
+		// guard_status is stamped directly: the pack type carries
+		// guard.check=false, so no guard writer ever flags a pack block; the
+		// flagged state is the premise of the defensive GuardResolve probe.
+		if _, err := pool.Exec(ctx,
+			`UPDATE context_blocks SET guard_status = $2 WHERE id = $1::uuid`, res[0].Block.ID, status); err != nil {
+			t.Fatalf("flag marked block %q: %v", title, err)
+		}
+		return res[0].Block.ID
 	}
 	readState := func(t *testing.T, id string) (status string, archived bool, resolution *string) {
 		t.Helper()
@@ -93,13 +116,26 @@ func TestPackClaimProbeUsesIdentityIndex(t *testing.T) {
 	}
 	pool := testdb.SetupTestDB(t)
 	ctx := context.Background()
-	// A seed row shaped like a pack block, so the planner has something to
-	// find; the plan is read with seq scans off so a usable index must win.
-	if _, err := pool.Exec(ctx,
-		`INSERT INTO context_blocks (category, title, content, scope, metadata, type_name, type_source)
-		 VALUES ('pack-runbooks', 'probe-title', 'body', 'acme:pack-fixture',
-		         jsonb_build_object('pack_name', 'infra-runbooks'), 'pack', 'manual')`); err != nil {
-		t.Fatalf("seed pack block: %v", err)
+	// A real imported pack block, so the planner has something to find; the
+	// plan is read with seq scans off so a usable index must win.
+	const scope = "acme:pack-fixture"
+	probeSHA := r32SHA("probe body")
+	probeEntries := []packfmt.ManifestEntry{{File: "blocks/0001-probe.md", SHA256: probeSHA}}
+	begin, err := store.BeginPackImport(ctx, pool, store.PackBeginInput{
+		Scope: scope, Name: "infra-runbooks", Version: 1, ManifestSHA256: "manifest-probe",
+		Manifest: probeEntries, WindowsTotal: 1, BlocksExpected: 1, Sensitivity: "internal",
+	})
+	if err != nil || begin.Refusal != nil || begin.UUID == "" {
+		t.Fatalf("begin pack block: %+v err=%v", begin, err)
+	}
+	if res, err := store.ImportBlocks(ctx, pool,
+		store.PackMark{Name: "infra-runbooks", UUID: begin.UUID, Version: 1, ManifestSHA256: "manifest-probe"},
+		store.SensitivityWrite{Value: backends.SensInternal, Manual: true},
+		[]store.ImportBlock{{
+			File: probeEntries[0].File, SHA256: probeSHA, PackID: "probe",
+			Category: "pack-runbooks", Title: "probe-title", Content: "body", Scope: scope,
+		}}, probeEntries, nil); err != nil || len(res) != 1 || res[0].Action != store.ImportCreated {
+		t.Fatalf("import pack block: results=%+v err=%v", res, err)
 	}
 	var def string
 	if err := pool.QueryRow(ctx,

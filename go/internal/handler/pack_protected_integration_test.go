@@ -62,10 +62,13 @@ package handler
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -74,6 +77,7 @@ import (
 	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/blocktype"
 	"github.com/GottZ/ctx/internal/config"
+	"github.com/GottZ/ctx/internal/packfmt"
 	"github.com/GottZ/ctx/internal/store"
 	"github.com/GottZ/ctx/internal/testdb"
 )
@@ -227,28 +231,43 @@ func TestPackProtected(t *testing.T) {
 		"pack_sha256":  strings.Repeat("a", 64),
 	}
 
-	// freshMarked writes one block the way the import path will leave it:
-	// the block itself through the store, the mark and the type with a
-	// statement of their own (no client path can carry them — stripPackKeys).
+	// freshMarkedAt writes one block through the real import path (begin +
+	// window): the store writes the mark and type_name='pack' — no client path
+	// can carry them (stripPackKeys). Each fixture has its own pack identity so
+	// a later archive (pack remove) touches only that fixture's block.
 	// Every subtest that mutates gets its own block, so the subtests do not
 	// depend on each other's outcome.
-	markBlock := func(t *testing.T, id string) {
-		t.Helper()
-		raw, _ := json.Marshal(mark)
-		if _, err := pool.Exec(ctx,
-			`UPDATE context_blocks SET metadata = COALESCE(metadata, '{}'::jsonb) || $2::jsonb, type_name = 'pack', type_source = 'manual' WHERE id = $1`,
-			id, raw); err != nil {
-			t.Fatalf("mark block %s: %v", id, err)
-		}
-	}
+	fixtureSeq := 0
+	var lastMark map[string]any
+	var lastUUID string
+	sensPublic := store.SensitivityWrite{Value: backends.SensPublic, Manual: true}
 	freshMarkedAt := func(t *testing.T, sc, title string) string {
 		t.Helper()
-		b, err := store.UpsertBlock(ctx, pool, category, title, packBody, nil, nil, sc, false, store.SensitivityWrite{}, "")
-		if err != nil {
-			t.Fatalf("seed block %q: %v", title, err)
+		fixtureSeq++
+		name := fmt.Sprintf("fixture-%02d", fixtureSeq)
+		contentSHA := fmt.Sprintf("%x", sha256.Sum256([]byte(packBody)))
+		entries := []packfmt.ManifestEntry{{File: "blocks/0001-restart-pve.md", SHA256: contentSHA}}
+		manifestSHA := fmt.Sprintf("%x", sha256.Sum256([]byte(name+":"+contentSHA)))
+		begin, err := store.BeginPackImport(ctx, pool, store.PackBeginInput{
+			Scope: sc, Name: name, Version: 1, ManifestSHA256: manifestSHA, Manifest: entries,
+			WindowsTotal: 1, BlocksExpected: 1, Sensitivity: "public",
+		})
+		if err != nil || begin.Refusal != nil || begin.UUID == "" {
+			t.Fatalf("begin pack fixture %q: %+v err=%v", title, begin, err)
 		}
-		markBlock(t, b.ID)
-		return b.ID
+		lastUUID = begin.UUID
+		res, err := store.ImportBlocks(ctx, pool,
+			store.PackMark{Name: name, UUID: begin.UUID, Version: 1, ManifestSHA256: manifestSHA},
+			sensPublic,
+			[]store.ImportBlock{{
+				File: entries[0].File, SHA256: contentSHA, PackID: "restart-pve",
+				Category: category, Title: title, Content: packBody, Scope: sc,
+			}}, entries, nil)
+		if err != nil || len(res) != 1 || res[0].Action != store.ImportCreated || res[0].Block == nil {
+			t.Fatalf("import pack fixture %q: results=%+v err=%v", title, res, err)
+		}
+		lastMark = res[0].Block.Metadata
+		return res[0].Block.ID
 	}
 	freshMarked := func(t *testing.T, title string) string {
 		return freshMarkedAt(t, scope, title)
@@ -256,8 +275,9 @@ func TestPackProtected(t *testing.T) {
 	freshArchivedMarked := func(t *testing.T, sc, title string) string {
 		t.Helper()
 		id := freshMarkedAt(t, sc, title)
-		if _, err := pool.Exec(ctx, `UPDATE context_blocks SET is_archived = true WHERE id = $1`, id); err != nil {
-			t.Fatalf("archive marked block %q: %v", title, err)
+		// The real archive path: pack remove archives the fixture's own pack.
+		if _, err := store.RemovePack(ctx, pool, sc, lastUUID, false, store.AuditStamp{}); err != nil {
+			t.Fatalf("archive pack fixture %q: %v", title, err)
 		}
 		return id
 	}
@@ -266,6 +286,10 @@ func TestPackProtected(t *testing.T) {
 
 	t.Run("a_UpsertMarkedBlock", func(t *testing.T) {
 		id := freshMarked(t, "packmark upsert onto a marked block")
+		_, beforeType, beforeMeta, _ := stateOf(id)
+		if beforeType != "pack" || beforeMeta["pack_name"] != lastMark["pack_name"] || beforeMeta["pack_uuid"] != lastMark["pack_uuid"] {
+			t.Fatalf("seeded pack fixture: type=%q meta=%v", beforeType, beforeMeta)
+		}
 		status, resp := restStore(keyCtx, map[string]any{
 			"category": category, "title": "packmark upsert onto a marked block", "content": "client body, foreign text",
 			"metadata": map[string]any{"note": "client"},
@@ -280,10 +304,8 @@ func TestPackProtected(t *testing.T) {
 		if content != packBody || typeName != "pack" {
 			t.Errorf("after the refused upsert: content=%q type=%q, want %q and pack", content, typeName, packBody)
 		}
-		for k, want := range mark {
-			if got := meta[k]; got != want {
-				t.Errorf("mark %s = %v, want %v (mark must stay byte-identical)", k, got, want)
-			}
+		if !reflect.DeepEqual(meta, beforeMeta) {
+			t.Errorf("after the refused upsert the mark changed: before=%v after=%v (mark must stay byte-identical)", beforeMeta, meta)
 		}
 		if _, ok := meta["note"]; ok {
 			t.Errorf("the refused write landed its metadata: %v", meta)
@@ -332,7 +354,7 @@ func TestPackProtected(t *testing.T) {
 		}
 		// The stored mark of a real pack block is untouched by that write.
 		id := freshMarked(t, "packmark marked block beside the client's")
-		if _, _, seeded, _ := stateOf(id); seeded["pack_name"] != packName || seeded["pack_uuid"] != packUUID {
+		if _, _, seeded, _ := stateOf(id); seeded["pack_name"] != lastMark["pack_name"] || seeded["pack_uuid"] != lastMark["pack_uuid"] {
 			t.Errorf("the stored mark moved: %v", seeded)
 		}
 	})
@@ -423,7 +445,10 @@ func TestPackProtected(t *testing.T) {
 	t.Run("h_TriggerType", func(t *testing.T) {
 		id := freshMarked(t, "packmark raw re-type of a marked block")
 		// The DB half: the handler gate is the client path, the trigger is every
-		// path (manage, MCP, confirm, psql).
+		// path (manage, MCP, confirm, psql). Raw SQL by necessity: the client
+		// write path strips the mark keys and refuses the pack type
+		// (stripPackKeys, write.internal_only), so only a direct SQL writer can
+		// exercise trg_block_a_pack_type.
 		if _, err := pool.Exec(ctx,
 			`UPDATE context_blocks SET type_name = 'knowledge', type_source = 'manual' WHERE id = $1`, id); err != nil {
 			t.Fatalf("raw re-type: %v", err)
@@ -432,6 +457,9 @@ func TestPackProtected(t *testing.T) {
 			t.Errorf("a raw UPDATE left the type as %q, want pack (trg_block_a_pack_type)", typeName)
 		}
 
+		// Raw INSERT by necessity: a client write carrying pack_name drops the
+		// mark (stripPackKeys) at any type, so this plays the direct SQL writer
+		// the trigger must force to type 'pack'.
 		raw, _ := json.Marshal(mark)
 		var inserted string
 		if err := pool.QueryRow(ctx,
@@ -610,6 +638,9 @@ func TestPackProtected(t *testing.T) {
 		if excluded {
 			t.Fatalf("fresh pack block starts embed_excluded=true; pack is damped, not excluded")
 		}
+		// Raw UPDATE by necessity: plays the direct SQL re-type (psql/older
+		// binary) that the trigger order must normalise to type=pack without
+		// letting trg_block_embed_excluded fire on the named type.
 		if _, err := pool.Exec(ctx,
 			`UPDATE context_blocks SET type_name = 'checkpoint', type_source = 'manual' WHERE id = $1`, id); err != nil {
 			t.Fatalf("raw re-type: %v", err)
@@ -633,6 +664,9 @@ func TestPackProtected(t *testing.T) {
 	t.Run("n_GuardResolveProtectsPackMark", func(t *testing.T) {
 		flag := func(id string) {
 			t.Helper()
+			// guard_status is stamped directly: the pack type has
+			// guard.check=false, so no guard writer ever flags a pack block;
+			// the flagged state is the premise of the defensive resolve probe.
 			if _, err := pool.Exec(ctx, `UPDATE context_blocks SET guard_status = 'needs_review' WHERE id = $1`, id); err != nil {
 				t.Fatalf("flag marked block: %v", err)
 			}

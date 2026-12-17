@@ -109,7 +109,8 @@ The codes are the ones the HTTP API uses for the same class:
 `invalid_encoding`, `scope_denied`, `size_cap`, `unknown_type`, `reserved_type`,
 `parent_required`, `unknown_parent`, `unknown_supersedes`, `unknown_block`,
 `supersedes_conflict`, `supersedes_not_allowed`, `reserved_category`, `provenance_protected`,
-`pack_protected`, `reserved_metadata`, `unknown_action`, `constraint`, `edit_mismatch`, `rate_limit`, `write_conflict`, `internal`;
+`pack_protected`, `pack_invalid`, `pack_purge_blocked`, `import_state`, `pack_identity_mismatch`, `version_regression`, `version_jump`, `version_immutable`, `mixed_scope`, `reserved_metadata`, `unknown_action`, `constraint`, `edit_mismatch`, `rate_limit`, `write_conflict`, `internal`;
+the nine pack codes above (pack_protected, pack_invalid, pack_purge_blocked, import_state, pack_identity_mismatch, version_regression, version_jump, version_immutable, mixed_scope) are the HTTP API's pack-route classes; no MCP tool exposes pack import/remove today, so no `/mcp` call emits them — they remain listed because the shared reject-class vocabulary is asserted against the handler.
 the HTTP answers `scope_narrowing_invalid`, `scope_narrowing_route` and `scope_narrowing_required` belong to a request's
 scope narrowing, which `/mcp` refuses as a whole (and a key that requires one gets no `/mcp` at all) ([api](api.md#scope-narrowing-per-request))
 (`TestRejectClassesAreDocumented` holds this list and the one in [api](api.md) to the classes of the handler).

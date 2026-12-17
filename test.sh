@@ -424,8 +424,10 @@ T="T07 SCHEMA_INTEGRITY"
 # Tabelle hinzu; 192 fügt context_install hinzu → 72 Tabellen, Spalten
 # unverändert; 197 fügt context_llm_recordings hinzu → 73 Tabellen,
 # context_blocks-Spalten unverändert; 198 fügt context_api_keys.scope_narrowing
-# hinzu → 73 Tabellen, context_blocks-Spalten unverändert).
-T07_EXPECT_TABLES=73
+# hinzu → 73 Tabellen, context_blocks-Spalten unverändert; 204 fügt den
+# Blocktyp pack hinzu (keine neue Tabelle), 205 fügt pack_imports hinzu →
+# 74 Tabellen, context_blocks-Spalten unverändert).
+T07_EXPECT_TABLES=74
 T07_EXPECT_COLUMNS=45
 
 t07_count_fallback() {

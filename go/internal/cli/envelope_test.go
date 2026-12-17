@@ -332,6 +332,13 @@ func envelopeInventory() map[string]inventoryEntry {
 		"statusline":     skip("reads the Claude Code JSON from stdin and must never fail a prompt"),
 		"contract":       skip("own exit scale 0/1/2/3 (contract.go:119-131); pinned by contract_test.go"),
 		"pack verify":    skip("purely local: verifies a pack directory on disk and never reaches a server; own exit scale 0/1/2 pinned by pack_verify_test.go"),
+		// The online half: it verifies offline FIRST (so the fixture must be a
+		// valid pack, or the command exits 1 on a finding instead of on the
+		// server's reason), then posts begin and must map the envelope.
+		"pack import": e1(-1, "pack", "import", "fixture-pack", "--scope", "default:pack-fixture"),
+		// Removal: args carry a well-formed uuid and scope so the command
+		// reaches the server and maps its envelope failure (success:false).
+		"pack remove": e1(-1, "pack", "remove", "--pack-uuid", "11111111-1111-4111-8111-111111111111", "--scope", "default:pack-fixture"),
 		"init":           skip("first-run wizard: builds its own client and probes api.github.com"),
 		"mcp serve":      skip("speaks MCP on stdin/stdout until stdin closes and reads no /api envelope; stdout carries protocol frames only (mcp_serve_test.go)"),
 	}
@@ -398,6 +405,10 @@ func TestEnvelopeContractPerCommand(t *testing.T) {
 	if err := os.WriteFile(work+"/.ctx-project", []byte("identity=manual:fixture\n"), 0o600); err != nil {
 		t.Fatalf("writing .ctx-project: %v", err)
 	}
+	// `ctx pack import fixture-pack` needs a VALID pack: the command verifies
+	// offline before it sends begin, and a finding would exit 1 before the
+	// envelope is read (the reason would be the finding, not "gate failure").
+	writeFixturePackAt(t, work+"/fixture-pack", nil)
 	// `ctx ingest vault` needs one note long enough to give a chunk.
 	if err := os.Mkdir(work+"/vault", 0o755); err != nil {
 		t.Fatalf("creating vault: %v", err)

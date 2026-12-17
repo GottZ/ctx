@@ -39,6 +39,7 @@ import (
 	"github.com/GottZ/ctx/internal/gatewaylimits"
 	"github.com/GottZ/ctx/internal/keyquota"
 	"github.com/GottZ/ctx/internal/overview"
+	"github.com/GottZ/ctx/internal/packfmt"
 	"github.com/GottZ/ctx/internal/recall"
 	"github.com/GottZ/ctx/internal/store"
 )
@@ -98,6 +99,7 @@ var tpsColumns = map[string]tpsEntry{
 	"context_chat_sessions.read_scopes": {tpsDrained, "a session reading a scope of the tenant reads the next owner of that name"},
 	"context_secrets.scope":             {tpsDrained, "sealed secrets of the tenant (forge tokens, backend keys)"},
 	"context_pending_writes.scope":      {tpsDrained, "staged block content in a scope of the tenant, whoever's key staged it"},
+	"pack_imports.scope":                {tpsDrained, "pack import state (migration 205): the next owner of the scope name would inherit the pack_uuid binding and version history"},
 	"context_block_counts.scope":        {tpsDrained, "per-scope counters; stats read them by scope"},
 	"context_block_count_deltas.scope":  {tpsDrained, "per-scope counter deltas; stats read them by scope"},
 	// Per-scope configuration.
@@ -441,6 +443,16 @@ func tpsFill(t *testing.T, f *p547Fixture, o *tpsOwner, defaultBlock string) {
 	}
 	if _, err := store.InsertChunk(ctx, pool, sourceID, 0, "learnings", o.slug+" chunk", "chunk content", nil, nil, s0); err != nil {
 		t.Fatalf("chunk: %v", err)
+	}
+	// Pack import state (migration 205): an open import in a scope of the
+	// owner, through the real begin writer (the same path the pack routes
+	// call); what the prune must drain is the row.
+	if begin, err := store.BeginPackImport(ctx, pool, store.PackBeginInput{
+		Scope: s0, Name: o.slug, Version: 1, ManifestSHA256: "tenant-prune-manifest",
+		Manifest:     []packfmt.ManifestEntry{{File: "blocks/0001-prune.md", SHA256: strings.Repeat("a", 64)}},
+		WindowsTotal: 1, BlocksExpected: 1, Sensitivity: "internal",
+	}); err != nil || begin.Refusal != nil || begin.UUID == "" {
+		t.Fatalf("pack import state: %+v err=%v", begin, err)
 	}
 
 	// Per-scope configuration.

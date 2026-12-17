@@ -15,6 +15,7 @@ import (
 	"github.com/GottZ/ctx/internal/forge"
 	"github.com/GottZ/ctx/internal/handler"
 	"github.com/GottZ/ctx/internal/ingest"
+	"github.com/GottZ/ctx/internal/packfmt"
 	"github.com/GottZ/ctx/internal/settings"
 	"github.com/GottZ/ctx/internal/store"
 	"github.com/GottZ/ctx/web"
@@ -30,6 +31,12 @@ const (
 	IngestMaxBodySize = ingest.MaxRequestBytes // 10 MB
 	// BlobMaxBodySize is the body size limit for blob-store (75 MB: 50MB binary + base64 overhead).
 	BlobMaxBodySize = 75 << 20 // 75 MB
+	// PackImportMaxBodySize is the body size limit for /api/pack/import/*
+	// (10 MB, the same shared constant as the CLI's window cap,
+	// packfmt.MaxImportBodyBytes). A count window of 100 × 50 KB is not a byte
+	// promise: JSON escaping can exceed this cap, so the CLI cuts windows by
+	// encoded body bytes and sends the resulting window count to begin.
+	PackImportMaxBodySize = packfmt.MaxImportBodyBytes
 )
 
 // NewRouter creates the chi router with all routes and middleware. cfgStore
@@ -493,6 +500,37 @@ func buildRouter(ctx context.Context, pool *pgxpool.Pool, cfgStore *config.Store
 		r.Use(handler.MaxBodySize(BlobMaxBodySize))
 		r.Use(handler.RefuseNUL(handler.NULBodyJSON, BlobMaxBodySize))
 		r.Post("/api/blob/store", blobH.HandleBlobStore)
+	})
+
+	// Pack import — the windowed import of a ctx-pack/1 directory:
+	// begin / window / finish. Own 10 MB cap, the same
+	// number as /api/ingest. JSON escaping can grow a block well past its
+	// 50 KB on the wire, so the cap is not implied by the format: the CLI
+	// encodes without HTML escaping and cuts its windows by encoded bytes
+	// below this cap (cli/pack_import.go); another client that sends a larger
+	// window gets the route's 413. NUL is refused
+	// like everywhere a JSON body enters (a NUL in block text would reach the
+	// store, and a pack is foreign text above all).
+	//
+	// A pack import/removal is an operator act,
+	// so the whole group is behind RequireAdminOrTenantAdmin (server admin or
+	// the owner/admin of a tenant). The middleware only ADMITS the caller;
+	// the handlers additionally scope the pack to the caller's own tenant
+	// (packScopeTenantAllowed: scope owner tenant == ar.TenantID, server
+	// admin excepted) — a tenant admin of A can never touch a scope of B,
+	// even with a cross-tenant write grant.
+	packImportH := handler.NewPackImportHandler(pool, cfgStore)
+	packRemoveH := handler.NewPackRemoveHandler(pool)
+	r.Group(func(r chi.Router) {
+		r.Use(handler.Auth(pool))
+		r.Use(handler.RequireAdminOrTenantAdmin)
+		r.Use(loopGuard)
+		r.Use(handler.MaxBodySize(PackImportMaxBodySize))
+		r.Use(handler.RefuseNUL(handler.NULBodyJSON, PackImportMaxBodySize))
+		r.Post("/api/pack/import/begin", packImportH.HandleBegin)
+		r.Post("/api/pack/import/window", packImportH.HandleWindow)
+		r.Post("/api/pack/import/finish", packImportH.HandleFinish)
+		r.Post("/api/pack/remove", packRemoveH.HandleRemove)
 	})
 
 	// Webhook inbound (workflow W13) — the FIRST unauthenticated write surface,

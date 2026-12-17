@@ -29,6 +29,8 @@ func packCmd(getClient func() (*Client, error)) *cobra.Command {
 			"`ctx pack import` drives the server's window protocol.",
 	}
 	cmd.AddCommand(packVerifyCmd())
+	cmd.AddCommand(packImportCmd(getClient))
+	cmd.AddCommand(packRemoveCmd(getClient))
 	return cmd
 }
 

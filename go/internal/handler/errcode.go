@@ -123,6 +123,50 @@ var (
 	// same reason: the payload is well-formed, the
 	// caller is simply not authorised for a block an operator imported.
 	classPackProtected = rejectClass{http.StatusForbidden, "pack_protected"}
+	// classPackInvalid — an import step's payload is not a valid ctx-pack/1
+	// — the manifest fails packfmt's rules (format, name,
+	// version, caps, manifest_sha256, entry shape), or a window's blocks fail
+	// VerifyWindow against the manifest begin stored (a file not in the list, a
+	// hash that does not match the bytes, a frontmatter defect). 422: the JSON
+	// is well-formed, the pack is not. The message names the findings.
+	classPackInvalid = rejectClass{http.StatusUnprocessableEntity, "pack_invalid"}
+	// classImportState — a step of the pack import addresses an import that is
+	// not in a state the step can use: a window without a begin, a window index
+	// outside 0..windows_total-1, a window after every window was delivered, a
+	// finish without a row. 409: the payload is well-formed, the server's state
+	// conflicts. ONE answer for all of them, so a caller learns nothing about
+	// imports it does not own.
+	classImportState = rejectClass{http.StatusConflict, "import_state"}
+	// classPackIdentityMismatch — the pack identity is bound:
+	// the blocks of this pack in this scope carry more than one pack_uuid, or a
+	// second identity would be minted for a (scope, name, version) that already
+	// has one. 409, and the message names --adopt-new-identity as the operator's
+	// way out (begin flag adopt_new_identity).
+	classPackIdentityMismatch = rejectClass{http.StatusConflict, "pack_identity_mismatch"}
+	// classVersionRegression — begin names a pack version SMALLER than the
+	// version stored for the bound identity. A pack
+	// version only moves forward; 409 like the other state conflicts.
+	classVersionRegression = rejectClass{http.StatusConflict, "version_regression"}
+	// classVersionJump — begin jumps more than one version (N+1 max) without
+	// the operator's confirm_version_jump / --confirm-version-jump. 409; the
+	// confirmation exists so a manipulated pack.json with a huge version cannot
+	// block every future update.
+	classVersionJump = rejectClass{http.StatusConflict, "version_jump"}
+	// classVersionImmutable — begin names the SAME version as the stored one
+	// with a different manifest_sha256 (a version is immutable; a second
+	// manifest under one version is a lie about provenance). 409.
+	classVersionImmutable = rejectClass{http.StatusConflict, "version_immutable"}
+	// classMixedScope — the import scope is outside the convention
+	// "<tenant-slug>:pack-<name>": it is not writable to the key, not owned by a
+	// tenant, or names another pack. ONE answer for all three, so the import is
+	// no oracle over which scopes exist. 422.
+	classMixedScope = rejectClass{http.StatusUnprocessableEntity, "mixed_scope"}
+	// classPackPurgeBlocked — a pack purge cannot be completed in the pack's
+	// current state because the parent_id closure reaches a block outside
+	// (scope, pack_uuid); the FK cascade would carry it away. 409 like the
+	// other state conflicts and ONE neutral answer, so a writer who may write
+	// the scope learns nothing about the closure's shape.
+	classPackPurgeBlocked = rejectClass{http.StatusConflict, "pack_purge_blocked"}
 	// classReservedMetadata — the write carries the derived layer's provenance
 	// key in its own metadata (I7/S3, second half). 403, and deliberately NOT a
 	// silent strip: a client that believes it wrote provenance and got a 200

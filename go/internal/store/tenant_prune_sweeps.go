@@ -50,6 +50,11 @@ var pruneScopeSweeps = []struct{ table, rel, sql string }{
 	// A stage of a key of another tenant whose lists named the scope (the
 	// tenant's own keys' stages go with them in the key step).
 	{"context_pending_writes", "context_pending_writes", `DELETE FROM context_pending_writes WHERE scope IN ` + pruneOwnedSQL},
+	// The pack import state of a scope of the tenant (migration 205): the
+	// pack_uuid binding and the version history of (scope, pack_name). The
+	// next owner of the scope name would resume an import it never began and
+	// be held to another tenant's pack identity.
+	{"pack_imports", "pack_imports", `DELETE FROM pack_imports WHERE scope IN ` + pruneOwnedSQL},
 	// A chat session of another tenant that read one of the scopes (through
 	// a cross-tenant grant): its messages carry what it read there, and its
 	// gate (read_scopes) names a scope the next owner of the name gets.

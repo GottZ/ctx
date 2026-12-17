@@ -1,9 +1,9 @@
 {
   "manifest_version": 1,
   "generated_against": {
-    "migration_max": 204,
-    "migration_count": 92,
-    "migration_chain_sha256": "5985cfe0c5e0a4ebe3ef1500671d8bdc629136ffb19e40cb774f8e981c7ffdde",
+    "migration_max": 205,
+    "migration_count": 93,
+    "migration_chain_sha256": "6835a385b6875fd529c32e0538048bd598de2dbdaa5da4dd420a24b340c90d81",
     "pg_major": 18,
     "image": "pgvector-timescaledb:pg18"
   },
@@ -5365,6 +5365,89 @@
         }
       ],
       "row_security": false
+    },
+    "pack_imports": {
+      "columns": [
+        {
+          "name": "pack_uuid",
+          "type": "uuid",
+          "not_null": true,
+          "storage": "p"
+        },
+        {
+          "name": "scope",
+          "type": "character varying(50)",
+          "not_null": true,
+          "storage": "x"
+        },
+        {
+          "name": "pack_name",
+          "type": "character varying(19)",
+          "not_null": true,
+          "storage": "x"
+        },
+        {
+          "name": "pack_version",
+          "type": "integer",
+          "not_null": true,
+          "storage": "p"
+        },
+        {
+          "name": "manifest_sha256",
+          "type": "text",
+          "not_null": true,
+          "storage": "x"
+        },
+        {
+          "name": "manifest",
+          "type": "jsonb",
+          "not_null": true,
+          "storage": "x"
+        },
+        {
+          "name": "windows_total",
+          "type": "integer",
+          "not_null": true,
+          "storage": "p"
+        },
+        {
+          "name": "windows_done",
+          "type": "integer",
+          "not_null": true,
+          "storage": "p"
+        },
+        {
+          "name": "blocks_expected",
+          "type": "integer",
+          "not_null": true,
+          "storage": "p"
+        },
+        {
+          "name": "state",
+          "type": "text",
+          "not_null": true,
+          "storage": "x"
+        },
+        {
+          "name": "sensitivity",
+          "type": "text",
+          "not_null": true,
+          "storage": "x"
+        },
+        {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "not_null": true,
+          "storage": "p"
+        },
+        {
+          "name": "updated_at",
+          "type": "timestamp with time zone",
+          "not_null": true,
+          "storage": "p"
+        }
+      ],
+      "row_security": false
     }
   },
   "indexes": {
@@ -6161,6 +6244,9 @@
     "idx_write_log_scope": {
       "def_hash": "1804e1562c902dabe2e1807bd00cfd51dcd34b5aa83482d89aecd68dccb1f62b"
     },
+    "pack_imports_pkey": {
+      "def_hash": "c468dab8c2016011d56b0f21df0c3d6ca55fe9aada0630a54af9854c945d5907"
+    },
     "uq_backends_scope_name": {
       "def_hash": "381d90961735938a0c39ad754e0cb1dcad5b9d58ab69ad8fd686a8befab06981"
     },
@@ -6208,6 +6294,9 @@
     },
     "uq_model_keys_hash": {
       "def_hash": "afc5fe713f3f2df1370977ca428d61f369b9b83f5ddd1897f1fe57fd6c6d3d45"
+    },
+    "uq_pack_imports_identity": {
+      "def_hash": "83584b7721dbd7715f94e8fcaff0e7dcb95bd5f2686f526650d2c42234469287"
     },
     "uq_projects_identity": {
       "def_hash": "a510155665d945fb7cf6d59cc3f4016355a00a2e196e9b913f2fb976f179a0ee"
