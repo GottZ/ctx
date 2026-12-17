@@ -24,7 +24,7 @@ import (
 
 // lockBlockTitled holds the block titled title in a foreign transaction (the
 // arms' lock-free peek still sees it, their pick skips it) until the returned
-// release.
+// release (once, from any goroutine).
 func lockBlockTitled(t *testing.T, pool *pgxpool.Pool, title string) (release func()) {
 	t.Helper()
 	ctx := context.Background()
@@ -37,7 +37,8 @@ func lockBlockTitled(t *testing.T, pool *pgxpool.Pool, title string) (release fu
 		_ = tx.Rollback(ctx)
 		t.Fatalf("lock %s: %v", title, err)
 	}
-	return func() { _ = tx.Rollback(ctx) }
+	var once sync.Once
+	return func() { once.Do(func() { _ = tx.Rollback(ctx) }) }
 }
 
 func TestEmbedMigrateBatchedReview2_Integration(t *testing.T) {
