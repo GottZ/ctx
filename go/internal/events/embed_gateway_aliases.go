@@ -61,21 +61,33 @@ func (a GatewayEmbedAlias) Active() bool { return a.Enabled && a.Calls30d > 0 }
 
 // gatewayEmbedAliasesSQL reads every embedding alias of a moved role and, per
 // alias, the calls of each consumer in the window from the hourly usage
-// rollup (159): the rollup records the alias by name, so a tenant alias that
-// shares a name with a _global one shares its counts. It keeps the first 100
-// characters of the name (an alias name has up to 128), so the alias is
-// matched as the rollup holds it — aliases that share their first 100
-// characters share their counts (review of #644). Both tables are small
-// beside the corpus (aliases, consumers × hours).
+// rollup (159). The rollup records the alias by name, without its scope; a
+// consumer's calls of a name count for the alias the name resolves to for
+// that consumer, as the gateway resolves it (modelalias.Present, oai
+// aliasScope): its tenant scope's alias of the name when one is present —
+// enabled or not — else the _global one; a ctx peer and a consumer without a
+// tenant scope see the _global one only (review of #644: by name alone, a
+// _global alias showed a tenant alias's consumers). The consumer's scope is
+// read as it is now, which is the alias its calls go to from now on. A
+// deleted consumer's calls count for every alias of the name. The rollup
+// keeps the first 100 characters of the name (an alias name has up to 128),
+// so the alias is matched as the rollup holds it — aliases that share their
+// first 100 characters share their counts (review of #644). Both tables are
+// small beside the corpus (aliases, consumers × hours).
 const gatewayEmbedAliasesSQL = `
 SELECT a.scope, a.name, a.role, a.enabled, c.label, u.calls, u.last_call
   FROM context_model_aliases a
   LEFT JOIN LATERAL (
-       SELECT consumer_id, sum(calls)::bigint AS calls, max(bucket_start) AS last_call
-         FROM context_llm_usage_hourly
-        WHERE model_alias = left(a.name, 100) AND pipeline = $2 AND consumer_id IS NOT NULL
-          AND bucket_start > now() - make_interval(days => $3)
-        GROUP BY consumer_id) u ON true
+       SELECT h.consumer_id, sum(h.calls)::bigint AS calls, max(h.bucket_start) AS last_call
+         FROM context_llm_usage_hourly h
+         LEFT JOIN context_model_consumers mc ON mc.id = h.consumer_id
+        WHERE h.model_alias = left(a.name, 100) AND h.pipeline = $2 AND h.consumer_id IS NOT NULL
+          AND h.bucket_start > now() - make_interval(days => $3)
+          AND (mc.id IS NULL OR CASE
+               WHEN a.scope = '_global' THEN mc.kind = 'ctx-peer' OR mc.tenant_scope IS NULL
+                    OR NOT EXISTS (SELECT 1 FROM context_model_aliases t WHERE t.scope = mc.tenant_scope AND t.name = a.name)
+               ELSE mc.kind <> 'ctx-peer' AND mc.tenant_scope = a.scope END)
+        GROUP BY h.consumer_id) u ON true
   LEFT JOIN context_model_consumers c ON c.id = u.consumer_id
  WHERE a.kind = 'embedding' AND a.role = ANY($1)
  ORDER BY a.scope, a.name, u.calls DESC NULLS LAST, c.label`

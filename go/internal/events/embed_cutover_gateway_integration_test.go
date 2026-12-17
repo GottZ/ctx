@@ -155,6 +155,48 @@ func TestEmbedCutoverGatewayConsumers(t *testing.T) {
 		}
 	})
 
+	// Review of #644 (architecture finding 2): the rollup records an alias
+	// by name, and the read gave every alias the calls of its name — a
+	// _global alias without a consumer of its own was shown with the
+	// consumers of a tenant alias of the same name, and refused. A
+	// consumer's calls go to the alias the name resolves to for it (the
+	// gateway's rule: its tenant scope's alias when one is present, else the
+	// _global one; a ctx peer sees _global only).
+	t.Run("a_tenant_alias_and_a_global_alias_of_one_name_count_their_own_consumers", func(t *testing.T) {
+		defer reset()
+		seedEmbeddingAlias(t, pool, "embed", "embed", true)
+		if _, err := pool.Exec(ctx, `INSERT INTO context_model_aliases (scope, name, kind, role, enabled) VALUES ('gw-scope', 'embed', 'embedding', 'embed', true)`); err != nil {
+			t.Fatal(err)
+		}
+		var consumer string
+		if err := pool.QueryRow(ctx,
+			`INSERT INTO context_model_consumers (tenant_id, label, tenant_scope) VALUES ($1::uuid, 'tenant-caller', 'gw-scope') RETURNING id::text`, tenant).Scan(&consumer); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := pool.Exec(ctx,
+			`INSERT INTO context_llm_usage_hourly (bucket_start, consumer_id, pipeline, backend_name, model, model_alias, calls)
+			 VALUES (date_trunc('hour', now() - interval '1 hour'), $1::uuid, 'gateway-embeddings', 'b', 'm', 'embed', 4)`, consumer); err != nil {
+			t.Fatal(err)
+		}
+		migID := seedConfirmReady(t, pool, 0)
+		aliases, err := GatewayEmbedAliases(ctx, pool)
+		if err != nil {
+			t.Fatalf("GatewayEmbedAliases: %v", err)
+		}
+		calls := map[string]int64{}
+		for _, a := range aliases {
+			calls[a.Scope] = a.Calls30d
+		}
+		if len(aliases) != 2 || calls["_global"] != 0 || calls["gw-scope"] != 4 {
+			t.Errorf("aliases = %+v, want _global embed without calls and gw-scope embed with tenant-caller's 4", aliases)
+		}
+		_, err = confirmOrRollBack(t, migID)
+		if !errors.Is(err, ErrConfirmGatewayConsumers) || !strings.Contains(err.Error(), "embed (gw-scope, role embed): tenant-caller 4") ||
+			strings.Contains(err.Error(), "embed (_global") {
+			t.Fatalf("confirm error = %v, want ErrConfirmGatewayConsumers naming the tenant alias only", err)
+		}
+	})
+
 	t.Run("an_active_alias_refuses_and_is_named", func(t *testing.T) {
 		defer reset()
 		seedEmbeddingAlias(t, pool, "embed", "embed", true)
