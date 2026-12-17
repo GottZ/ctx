@@ -1216,16 +1216,16 @@ func (u upsertStatement) execHeld(ctx context.Context, tx pgx.Tx, hadRow bool) (
 	return b, nil
 }
 
-// storeEmbeddingSet is the SET list of a backfill's vector write: the vector,
-// the model that produced it, and the end of a stale window (issue #198,
-// part B: the vector now stands for the block's current text).
-const storeEmbeddingSet = `embedding = $2, embed_model = $3, embedding_stale = false`
-
-// StoreEmbedding updates the embedding vector for a block, together with the
-// model that produced it (Achse 04 W04-1: embed_model is the provenance
+// StoreEmbeddingFrom updates the embedding vector for a block, together with
+// the model that produced it (Achse 04 W04-1: embed_model is the provenance
 // trail the re-embed statemachine builds on — "NULL = no vector" only holds
-// if every write is attributed), and clears the stale marker. It accepts any
-// pgxdb.Execer, which BOTH *pgxpool.Pool and pgx.Tx satisfy.
+// if every write is attributed), and clears the stale marker. src names the
+// model as the answering row named it in the caller's snapshot
+// (EmbeddingSourceOf); since a re-embed migration exists, a vector of another
+// model than the serving column's is refused with ErrServingSpaceMoved
+// (writeServingVectors). It accepts any pgxdb.Execer: a pgx.Tx at READ
+// COMMITTED (the check and the write run in it), or a *pgxpool.Pool, on which
+// it opens its own transaction.
 //
 // The write is unconditional, so the caller must hold the block's row lock
 // from the read of the embedded text to this write: the scheduler backfill
@@ -1234,24 +1234,25 @@ const storeEmbeddingSet = `embedding = $2, embed_model = $3, embedding_stale = f
 // marks this vector stale. A caller without the lock writes through
 // StoreEmbeddingIfUnchanged.
 //
-// Fail-closed on model=="": a vector without provenance is worse than no
-// vector at all (it would silently re-inherit the DDL default or a stale
+// Fail-closed on an empty model: a vector without provenance is worse than
+// no vector at all (it would silently re-inherit the DDL default or a stale
 // value) — rejected before the DB round-trip, no partial write.
-func StoreEmbedding(ctx context.Context, q pgxdb.Execer, blockID, model string, vec []float32) error {
-	if model == "" {
+func StoreEmbeddingFrom(ctx context.Context, q pgxdb.Execer, blockID string, src EmbeddingSource, vec []float32) error {
+	if src.Model == "" {
 		return fmt.Errorf("store: store embedding: model is required (block %s)", blockID)
 	}
-	_, err := q.Exec(ctx,
-		`UPDATE context_blocks SET `+storeEmbeddingSet+` WHERE id = $1`,
-		blockID, pgvec.NewVector(vec), model,
-	)
-	if err != nil {
-		return fmt.Errorf("store: store embedding: %w", err)
-	}
-	return nil
+	_, err := writeServingVectors(ctx, q, src, []servingVector{{blockID: blockID, vec: vec}})
+	return err
 }
 
-// StoreEmbeddingIfUnchanged is StoreEmbedding for a caller that read the
+// StoreEmbedding is StoreEmbeddingFrom for a vector of model from a _global
+// row without an equivalence proof — the seeding form of the tests; it is
+// checked like every other write.
+func StoreEmbedding(ctx context.Context, q pgxdb.Execer, blockID, model string, vec []float32) error {
+	return StoreEmbeddingFrom(ctx, q, blockID, EmbeddingSource{Model: model}, vec)
+}
+
+// StoreEmbeddingIfUnchanged is StoreEmbeddingFrom for a caller that read the
 // embedded title and content without holding the row lock (the query path's
 // inline backfill, which embeds over the wire inside the request): the
 // vector lands only while the block still holds that title and content, and
@@ -1260,25 +1261,22 @@ func StoreEmbedding(ctx context.Context, q pgxdb.Execer, blockID, model string, 
 // stale — so the backfill embeds the current text next (issue #198, part B).
 // Without the condition the vector of the earlier text landed, cleared the
 // marker, and the block left the queue holding a vector of text it no longer
-// has.
+// has. A swap that committed during the embed call is refused the same way
+// as in StoreEmbeddingFrom (ErrServingSpaceMoved, stored false).
 //
 // The condition is evaluated on the row version the UPDATE locks: a change
 // that holds the row makes this write wait and then re-check the condition on
 // the changed row (READ COMMITTED re-evaluation), so it cannot overwrite it.
 // The comparison reads the block's content once, the cost of one row.
-func StoreEmbeddingIfUnchanged(ctx context.Context, q pgxdb.Execer, blockID, title, content, model string, vec []float32) (stored bool, err error) {
-	if model == "" {
+func StoreEmbeddingIfUnchanged(ctx context.Context, q pgxdb.Execer, blockID, title, content string, src EmbeddingSource, vec []float32) (stored bool, err error) {
+	if src.Model == "" {
 		return false, fmt.Errorf("store: store embedding: model is required (block %s)", blockID)
 	}
-	tag, err := q.Exec(ctx,
-		`UPDATE context_blocks SET `+storeEmbeddingSet+`
-		 WHERE id = $1 AND title = $4 AND content = $5`,
-		blockID, pgvec.NewVector(vec), model, title, content,
-	)
+	done, err := writeServingVectors(ctx, q, src, []servingVector{{blockID: blockID, vec: vec, text: &blockText{title: title, content: content}}})
 	if err != nil {
-		return false, fmt.Errorf("store: store embedding: %w", err)
+		return false, err
 	}
-	return tag.RowsAffected() == 1, nil
+	return done[0], nil
 }
 
 // StoreEmbeddingNext is StoreEmbedding's dual-column sister (Achse 04 W04-4,

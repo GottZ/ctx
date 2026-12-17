@@ -3048,6 +3048,7 @@ func (s *Scheduler) backfillStep(ctx context.Context, router *dream.Router, cfg 
 	var (
 		tail    txTail
 		outcome backfillOutcome
+		refused spaceRefusal
 	)
 	err = pgxdb.Write(ctx, s.pool, pgxdb.Stages{Begin: "backfill: begin tx"}, func(tx pgx.Tx) error {
 		blockID, title, content, sens, scope, err := lockBackfillPick(ctx, tx, classes)
@@ -3159,12 +3160,17 @@ func (s *Scheduler) backfillStep(ctx context.Context, router *dream.Router, cfg 
 			})
 		}
 
-		// StoreEmbedding within tx (pgxdb.Execer: pgx.Tx satisfies it too).
+		// StoreEmbeddingFrom within tx (pgxdb.Execer: pgx.Tx satisfies it too).
 		// Atomic with the FOR UPDATE SKIP LOCKED pick: lock holds until commit.
 		// Model is the ACTUALLY SERVING backend's role model (served, not the
-		// configured/requested one — W04-1 provenance).
-		if err := store.StoreEmbedding(ctx, tx, blockID, served.ModelFor(role).Model, vec); err != nil {
-			return fmt.Errorf("backfill: store: %w", err)
+		// configured/requested one — W04-1 provenance), as this instance's
+		// snapshot names it. A confirm or rollback that committed before the
+		// pick, its NOTIFY not yet seen here, moved the serving column to
+		// another model (harrier W1d): the write is refused, the pick rolls
+		// back without a memo (the block is not at fault), and the pool is
+		// reloaded below so that the next cycle embeds with the rows' model.
+		if err := refused.write(ctx, tx, blockID, store.EmbeddingSourceOf(served, role), vec); err != nil {
+			return err
 		}
 
 		outcome = backfillEmbedded
@@ -3173,6 +3179,7 @@ func (s *Scheduler) backfillStep(ctx context.Context, router *dream.Router, cfg 
 		})
 	})
 	if errors.Is(err, errPickReleased) {
+		refused.reload(ctx, router.Pool)
 		return backfillIdle, nil
 	}
 	if err != nil {
@@ -3180,4 +3187,53 @@ func (s *Scheduler) backfillStep(ctx context.Context, router *dream.Router, cfg 
 	}
 	tail.done()
 	return outcome, nil
+}
+
+// spaceRefusal carries a vector write of the backfill that the serving space
+// check refused (store.ErrServingSpaceMoved) out of the pick's transaction,
+// whose end it has to wait for: the pool reload runs after the rollback.
+type spaceRefusal struct {
+	block string
+	err   error
+}
+
+// write stores the backfilled vector in the pick's transaction. A refusal of
+// the serving space releases the pick (errPickReleased: rolled back, no memo
+// — the block is not at fault) and is kept for reload.
+func (r *spaceRefusal) write(ctx context.Context, tx pgx.Tx, blockID string, src store.EmbeddingSource, vec []float32) error {
+	err := store.StoreEmbeddingFrom(ctx, tx, blockID, src, vec)
+	switch {
+	case errors.Is(err, store.ErrServingSpaceMoved):
+		r.block, r.err = blockID, err
+		return errPickReleased
+	case err != nil:
+		return fmt.Errorf("backfill: store: %w", err)
+	}
+	return nil
+}
+
+// reload reloads bpool after a refused write (ReloadAfterSpaceMoved); nothing
+// without one.
+func (r *spaceRefusal) reload(ctx context.Context, bpool *backends.Pool) {
+	if r.err != nil {
+		ReloadAfterSpaceMoved(ctx, bpool, "scheduler: backfill", r.block, r.err)
+	}
+}
+
+// ReloadAfterSpaceMoved handles a vector write refused with
+// store.ErrServingSpaceMoved (harrier W1d): the swap of a confirm or a
+// rollback committed after the caller chose its backend from bpool's
+// snapshot, so the snapshot is older than the swap. Its reload — normally the
+// NOTIFY's — happens here at once, after the write's transaction ended: an
+// instance whose notification is late or lost would otherwise embed and be
+// refused until it arrives.
+func ReloadAfterSpaceMoved(ctx context.Context, bpool *backends.Pool, who, blockID string, refused error) {
+	slog.Warn(who+": the serving vector column holds another model than this instance's pool snapshot chose — vector discarded, pool reloaded, block stays pending",
+		"block_id", blockID, "error", refused)
+	if bpool == nil {
+		return
+	}
+	if err := bpool.Reload(ctx); err != nil {
+		slog.Warn(who+": pool reload after a refused vector failed — the NOTIFY reload is the fallback", "error", err)
+	}
 }
