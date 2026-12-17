@@ -536,6 +536,9 @@ func TestGuardSupersededCrowd(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// A probe that fails ends the test before the rollback below; the
+	// connection must not stay held, or the database's cleanup waits for it.
+	defer tx.Rollback(ctx) //nolint:errcheck
 	dup, rev := f.set.GuardThresholds("knowledge")
 	for _, route := range []struct {
 		name  string

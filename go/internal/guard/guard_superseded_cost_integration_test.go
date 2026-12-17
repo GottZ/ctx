@@ -80,7 +80,7 @@ SELECT ('019f2010-0000-7000-9000-' || lpad(to_hex(i), 12, '0'))::uuid,
        'cost', 'cost-' || i, 'x', 'cost-s' || (i %% 10), 'knowledge',
        ARRAY(SELECT u.x + (random()::real - 0.5) * 0.25 + 0 * i FROM unnest(sc.v) WITH ORDINALITY u(x, k) ORDER BY u.k)::vector(1024)
   FROM generate_series(0, %d - 1) i
-  JOIN sp_centres sc ON sc.c = (i * 7919) %% 4000;
+  JOIN sp_centres sc ON sc.c = (i::bigint * 7919) %% 4000;
 INSERT INTO context_blocks (id, category, title, content, scope, type_name, embedding)
 SELECT ('019f2011-0000-7000-9000-' || lpad(to_hex(i), 12, '0'))::uuid,
        'cost', 'costx-' || i, 'x', 'costx-s', 'knowledge',

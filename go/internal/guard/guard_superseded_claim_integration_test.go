@@ -52,7 +52,17 @@ func (f *sp201Fixture) in(scope string, fn func()) {
 // still at a statement of its own (stopTracer) until released.
 type sp201Standing struct {
 	tr   *stopTracer
-	done chan runResult
+	done chan sp201RunResult
+}
+
+// sp201RunResult is what RunGuardBatchDeferring answered: the blocks the run
+// processed and the verdicts it deferred — a claim that refuses leaves its
+// block deferred, one that fails leaves it neither, and only the count tells
+// the scheduler to keep the guard pending for its next tick (issue #555).
+type sp201RunResult struct {
+	n        int
+	deferred int64
+	err      error
 }
 
 func (f *sp201Fixture) standAt(sqlPart, id string, atStart bool, search guard.Search) *sp201Standing {
@@ -68,26 +78,36 @@ func (f *sp201Fixture) standAt(sqlPart, id string, atStart bool, search guard.Se
 			close(tr.release)
 		}
 	})
-	done := make(chan runResult, 1)
+	done := make(chan sp201RunResult, 1)
 	go func() {
-		n, err := guard.RunGuardBatch(context.Background(), pool, f.set, 50, search)
-		done <- runResult{n, err}
+		n, deferred, err := guard.RunGuardBatchDeferring(context.Background(), pool, f.set, 50, search)
+		done <- sp201RunResult{n, deferred, err}
 	}()
 	tr.waitReached(f.t)
 	return &sp201Standing{tr: tr, done: done}
 }
 
+// release lets the standing run go on; a second call does nothing. Called
+// from the test's goroutine and its cleanups only.
+func (s *sp201Standing) release() {
+	select {
+	case <-s.tr.release:
+	default:
+		close(s.tr.release)
+	}
+}
+
 // finish releases the run and returns its result; it fails the test when the
 // run does not finish within 10 s (it waits for another transaction).
-func (s *sp201Standing) finish(t *testing.T) runResult {
+func (s *sp201Standing) finish(t *testing.T) sp201RunResult {
 	t.Helper()
-	close(s.tr.release)
+	s.release()
 	select {
 	case r := <-s.done:
 		return r
 	case <-time.After(10 * time.Second):
 		t.Fatal("the guard run did not finish within 10 s after its release: it waits for another transaction")
-		return runResult{}
+		return sp201RunResult{}
 	}
 }
 
@@ -213,6 +233,13 @@ func TestGuardSupersededBetweenCheckAndClaim(t *testing.T) {
 						}
 					})
 				}
+				// Cleanups run last-registered first: registered after the
+				// writer's pool and hold, this one lets the standing run go on
+				// before they release the writer and close its pool — which
+				// waits for the writer's connection. A test that fails while
+				// the run stands (a writer that waits for it, a hold.Wait that
+				// times out) thus ends with both let go instead of hanging.
+				t.Cleanup(run.release)
 				go func() { actDone <- c.act(f, pool, cid, did) }()
 				switch {
 				case hold != nil:
@@ -248,6 +275,12 @@ func TestGuardSupersededBetweenCheckAndClaim(t *testing.T) {
 			}
 			if r.err != nil {
 				t.Fatalf("guard run: %v", r.err)
+			}
+			// A refusing claim defers N; a claim that fails (an error) would
+			// leave N untouched too, but count no deferral, and the scheduler
+			// would not keep the guard pending for its next tick.
+			if r.n != 0 || r.deferred != 1 {
+				t.Errorf("the run that met the supersede of C processed %d and deferred %d, want 0 and 1", r.n, r.deferred)
 			}
 			if !f.untouched(n) {
 				t.Errorf("N after the run that met the supersede of C: %+v (processed %d), want pending without a verdict", f.verdict(n), r.n)
