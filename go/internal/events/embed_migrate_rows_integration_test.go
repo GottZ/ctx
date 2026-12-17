@@ -78,6 +78,35 @@ func (f *anchorReadFailer) TraceQueryStart(ctx context.Context, _ *pgx.Conn, d p
 
 func (f *anchorReadFailer) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
 
+// newGatedSpaceServer is a spaceServer whose first request closes reached
+// and is answered only after release (or after a minute, so that a failed
+// test still ends); release may be called more than once and runs at the
+// latest before the server closes.
+func newGatedSpaceServer(t *testing.T, seed int) (ss *spaceServer, reached <-chan struct{}, release func()) {
+	t.Helper()
+	ss = &spaceServer{}
+	vec := make([]float64, embed.TargetDims)
+	for i := range vec {
+		vec[i] = math.Sin(float64(i*seed)) + 0.01
+	}
+	hit, gate := make(chan struct{}), make(chan struct{})
+	var hitOnce, gateOnce sync.Once
+	release = func() { gateOnce.Do(func() { close(gate) }) }
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ss.calls.Add(1)
+		hitOnce.Do(func() { close(hit) })
+		select {
+		case <-gate:
+		case <-time.After(time.Minute):
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"embeddings": [][]float64{vec}, "prompt_eval_count": 3})
+	}))
+	t.Cleanup(srv.Close)
+	t.Cleanup(release) // runs before srv.Close (cleanups run last-in first-out)
+	ss.url = srv.URL
+	return ss, hit, release
+}
+
 func TestEmbedMigrateRowsAreCheckedAgainstTheStoredVectors(t *testing.T) {
 	if testing.Short() {
 		t.Skip("integration test")
@@ -178,11 +207,14 @@ func TestEmbedMigrateRowsAreCheckedAgainstTheStoredVectors(t *testing.T) {
 		migID := seedMigrationRow(t, pool, "running")
 		seedBlocks(4)
 		// The migration's to_backend (embed-a) as two instances loaded it, its
-		// address changed between their snapshots. Instance one's is slow:
-		// instance two starts while one's first vector is not committed —
-		// both see nothing stored and both store as to_backend, each in its
-		// own space.
-		slow, other := newSpaceServer(t, 1, 1500*time.Millisecond), newSpaceServer(t, 7, 0)
+		// address changed between their snapshots. Instance one's endpoint
+		// holds its answer: instance two runs its whole cycle once instance
+		// one's request has arrived — after its read found nothing stored —
+		// and before its first vector is committed; both store as to_backend,
+		// each in its own space. The endpoint's signal orders them, not a
+		// sleep (issue #650 point 8).
+		slow, reached, release := newGatedSpaceServer(t, 1)
+		other := newSpaceServer(t, 7, 0)
 		one, two := newSched(), newSched()
 		rOne := router(embedNextPoolRow("embed-a", slow.url, 100))
 		rTwo := router(embedNextPoolRow("embed-a", other.url, 100))
@@ -194,8 +226,15 @@ func TestEmbedMigrateRowsAreCheckedAgainstTheStoredVectors(t *testing.T) {
 				t.Errorf("instance one: %v", err)
 			}
 		}()
-		time.Sleep(300 * time.Millisecond)
+		select {
+		case <-reached:
+		case <-time.After(30 * time.Second):
+			release()
+			wg.Wait()
+			t.Fatal("instance one's request never reached its endpoint")
+		}
 		cycle(two, rTwo, 1)
+		release()
 		wg.Wait()
 		if got := countNextEmbedded(t, pool); got != 2 {
 			t.Fatalf("stored by the two first cycles = %d, want 2 (one each)", got)
