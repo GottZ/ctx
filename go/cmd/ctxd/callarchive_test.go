@@ -2,18 +2,15 @@ package main
 
 import (
 	"context"
-	"slices"
 	"testing"
 
-	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/callarchive"
 	"github.com/GottZ/ctx/internal/callarchive/record"
 	"github.com/GottZ/ctx/internal/config"
 )
 
-// The bridge from the settings and the pool to the recorder (#677, review
-// F9): the policy is what the archive.* settings say, follows a new
-// generation, and the key list is the pool's API keys.
+// The bridge from the settings to the recorder (#677, review F9): the
+// policy is what the archive.* settings say and follows a new generation.
 
 func archiveConfig(t *testing.T, kv map[string]string) *config.Config {
 	t.Helper()
@@ -61,20 +58,6 @@ func TestArchivePolicyFromSettings(t *testing.T) {
 	}
 }
 
-func TestPoolKeysAreThePoolsAPIKeys(t *testing.T) {
-	bp := backends.NewPool(nil, nil)
-	bp.SeedSnapshotForTest([]backends.Backend{
-		{ID: "a", Name: "a", APIKey: "sk-first-0123456789"},
-		{ID: "b", Name: "b"},
-		{ID: "c", Name: "c", APIKey: "sk-third-0123456789"},
-	})
-	got := poolKeys(bp)
-	slices.Sort(got)
-	if !slices.Equal(got, []string{"sk-first-0123456789", "sk-third-0123456789"}) {
-		t.Errorf("keys %v", got)
-	}
-}
-
 // TestStartCallArchiveInstallsTheTap: the boot wiring installs the recorder
 // and the switch the call sites read, both following the settings.
 func TestStartCallArchiveInstallsTheTap(t *testing.T) {
@@ -85,7 +68,7 @@ func TestStartCallArchiveInstallsTheTap(t *testing.T) {
 	store := config.NewStore(archiveConfig(t, map[string]string{"archive.record": "true"}))
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	startCallArchive(ctx, nil, store, backends.NewPool(nil, nil))
+	startCallArchive(ctx, nil, store)
 	if record.Installed() == nil || !callarchive.Enabled() {
 		t.Fatalf("installed %v enabled %v", record.Installed() != nil, callarchive.Enabled())
 	}

@@ -22,7 +22,7 @@ import (
 // TestArchiveHoldsNoRequestOrHeader is the AST census of #677 (ENTWURF §E2):
 // no file of the call archive's packages names net/http's Request, Header
 // or Response. The tap's signature gives the recorder the wire, the path,
-// the body, the status, the allowlisted headers and the bytes read — never
+// the body, the status, the response headers and the bytes read — never
 // the request, whose headers carry Authorization, a row's extra_headers and
 // the hop stamp. A file that names one of them is red here.
 func TestArchiveHoldsNoRequestOrHeader(t *testing.T) {
@@ -285,18 +285,6 @@ func TestRequestKeyReplacesOnlyTheCallsNonces(t *testing.T) {
 	}
 }
 
-func TestBlankNeverWritesTheCallersBody(t *testing.T) {
-	body := []byte(`{"echo":"Bearer sk-secret-abcdef"}`)
-	orig := append([]byte(nil), body...)
-	out := blank(body, []string{"sk-secret-abcdef", "short"})
-	if !bytes.Equal(body, orig) {
-		t.Error("blank wrote into the caller's body")
-	}
-	if bytes.Contains(out, []byte("sk-secret-abcdef")) || !bytes.Contains(out, []byte("[redacted]")) {
-		t.Errorf("blank: %s", out)
-	}
-}
-
 func TestSettleWaitsForQueuedRows(t *testing.T) {
 	r := New(Options{Policy: func() Policy { return testPolicy() }})
 	r.pending.Add(1)
@@ -365,11 +353,10 @@ func TestCloseFromAnotherGoroutine(t *testing.T) {
 }
 
 // TestWriterPanicLosesTheRowNotTheProcess: a panic in the writer (here in
-// the key source) is recovered — the row is counted as failed, the queue
+// the policy source) is recovered — the row is counted as failed, the queue
 // drains, Settle returns.
 func TestWriterPanicLosesTheRowNotTheProcess(t *testing.T) {
-	pol := testPolicy()
-	r := New(Options{Policy: func() Policy { return pol }, Keys: func() []string { panic("keys") }})
+	r := New(Options{Policy: func() Policy { panic("policy") }})
 	r.enqueue(&row{call: testCall("s1"), req: []byte("{}")})
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -378,36 +365,5 @@ func TestWriterPanicLosesTheRowNotTheProcess(t *testing.T) {
 	}
 	if s := r.Stats(); s.Failed != 1 || s.Recorded != 0 {
 		t.Errorf("stats %+v, want 1 failed", s)
-	}
-}
-
-// TestBlankForms (#677, review F4): the forms of an echoed key that are
-// blanked — byte for byte, any ASCII letter case, slashes JSON-escaped —
-// and the ones that are not, stated: a key under minKeyLen, an encoded form.
-func TestBlankForms(t *testing.T) {
-	const key = "sk-Live/Key0123456789"
-	keys := []string{key, "short7x"}
-	for name, in := range map[string]string{
-		"as is":        `{"error":"bad key sk-Live/Key0123456789"}`,
-		"upper case":   `{"error":"BAD KEY SK-LIVE/KEY0123456789"}`,
-		"lower case":   `{"error":"bad key sk-live/key0123456789"}`,
-		"json escaped": `{"error":"bad key sk-Live\/Key0123456789"}`,
-		"twice":        `sk-Live/Key0123456789 and sk-live/key0123456789`,
-	} {
-		out := blank([]byte(in), keys)
-		if bytes.Contains(lowerASCII(out), []byte("live/key0123456789")) || bytes.Contains(lowerASCII(out), []byte(`live\/key0123456789`)) ||
-			!bytes.Contains(out, []byte("[redacted]")) {
-			t.Errorf("%s: %s", name, out)
-		}
-	}
-	if out := blank([]byte("echo short7x"), keys); !bytes.Contains(out, []byte("short7x")) {
-		t.Error("a key under minKeyLen was blanked — the doc says it never is")
-	}
-	if got := blankString("/v1/sk-Live/Key0123456789/chat", keys); strings.Contains(got, "Key0123456789") {
-		t.Errorf("path: %s", got)
-	}
-	mixed := []byte("Ünïcödé before sk-LIVE/key0123456789 after")
-	if out := blank(mixed, keys); !bytes.HasPrefix(out, []byte("Ünïcödé before [redacted] after")) {
-		t.Errorf("non-ASCII around the key: %s", out)
 	}
 }

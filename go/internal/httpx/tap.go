@@ -6,7 +6,6 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
-	"regexp"
 	"sort"
 	"sync/atomic"
 )
@@ -35,11 +34,11 @@ const (
 // Tap is what DoRetryOnce reports each physical attempt of a model call to
 // (the call archive, issue #677). Its signature is narrow on purpose: it
 // receives the wire, the URL path and the request body, then the status,
-// the headers of responseHeaderAllow (values checked and capped) and the
-// bytes the caller reads — never the *http.Request or an http.Header, so
-// Authorization, a row's extra_headers and the hop stamp cannot reach it
-// (an AST census in the archive's package keeps net/http's Request and
-// Header out of it).
+// every response header as it came (responseHeaders, as name/value pairs)
+// and the bytes the caller reads — never the *http.Request or an
+// http.Header, so the request's headers (Authorization, a row's
+// extra_headers, the hop stamp) do not reach it (an AST census in the
+// archive's package keeps net/http's Request and Header out of it).
 type Tap interface {
 	// Begin is called before an attempt goes out; nil records nothing.
 	// body is the caller's request body: the tap reads it, and may keep it
@@ -53,7 +52,8 @@ type TapAttempt interface {
 	// Failed: the attempt got no response; kind names the transport error
 	// without its text (errKind).
 	Failed(kind string)
-	// Response: the backend answered. It returns the writer the bytes the
+	// Response: the backend answered; headers are all of its response
+	// headers (responseHeaders). It returns the writer the bytes the
 	// caller reads from the body are copied into, as the caller reads them;
 	// nil copies nothing. A write must not block.
 	Response(status int, headers [][2]string) io.Writer
@@ -98,7 +98,7 @@ func doTapped(c *http.Client, req *http.Request, body []byte, wire Wire) (*http.
 		return resp, err
 	}
 	var w io.Writer
-	safeTap(func() { w = at.Response(resp.StatusCode, allowedResponseHeaders(resp.Header)) })
+	safeTap(func() { w = at.Response(resp.StatusCode, responseHeaders(resp.Header)) })
 	resp.Body = &tapBody{rc: resp.Body, w: w, at: at, want: resp.ContentLength}
 	return resp, nil
 }
@@ -178,29 +178,21 @@ func errKind(err error) string {
 	return "transport"
 }
 
-// responseHeaderAllow are the response headers the archive may hold, each
-// with the check its value must pass: the ones ctx itself reads from a model
-// backend's answer (the content type, the retry hint of a 429/503, and the
-// federation headers fedhop.Observe reads — the peer's instance id and the
-// embedding space; not the loop token, which is a proof of the peer). A
-// value that fails its check is left out.
-var responseHeaderAllow = map[string]*regexp.Regexp{
-	"Content-Type":    regexp.MustCompile(`^[\x20-\x7e]{1,128}$`),
-	"Retry-After":     regexp.MustCompile(`^[0-9A-Za-z ,:]{1,64}$`),
-	"Ctx-Instance":    regexp.MustCompile(`^[0-9a-fA-F-]{36}$`),
-	"Ctx-Embed-Space": regexp.MustCompile(`^[0-9A-Za-z._:/@+-]{1,128}$`),
-}
-
-// allowedResponseHeaders is the allowlisted part of h, sorted by name: the
-// first value of each allowed header that passes its check.
-func allowedResponseHeaders(h http.Header) [][2]string {
+// responseHeaders is every header of the answer as it came, for the archive:
+// the names as net/http keeps them (canonical), sorted, each with all its
+// values in the order they came — two equal answers give equal lists.
+// Nothing is left out and no value is checked or cut.
+func responseHeaders(h http.Header) [][2]string {
+	names := make([]string, 0, len(h))
+	for name := range h {
+		names = append(names, name)
+	}
+	sort.Strings(names)
 	var out [][2]string
-	for name, re := range responseHeaderAllow {
-		v := h.Get(name)
-		if v != "" && re.MatchString(v) {
+	for _, name := range names {
+		for _, v := range h[name] {
 			out = append(out, [2]string{name, v})
 		}
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i][0] < out[j][0] })
 	return out
 }

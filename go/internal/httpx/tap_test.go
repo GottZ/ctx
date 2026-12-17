@@ -7,7 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"strings"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -178,16 +178,19 @@ func TestTapErrorBodyAsRead(t *testing.T) {
 	}
 }
 
-// TestTapHeaderAllowlist: only the allowlisted response headers with a
-// valid value reach the tap; the request's headers never do (the signature
-// has no place for them).
-func TestTapHeaderAllowlist(t *testing.T) {
+// TestTapPassesEveryResponseHeader: every response header reaches the tap
+// as it came — headers no list names, the key a backend echoes, a value
+// with a tab, a header set twice with both values in their order — sorted
+// by name, so two equal answers give equal lists. The request's headers
+// never do (the signature has no place for them).
+func TestTapPassesEveryResponseHeader(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Date", "Thu, 17 Dec 2026 12:00:00 GMT")
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Retry-After", "3")
-		w.Header().Set("Ctx-Instance", "0193a9f2-1b2c-7d3e-8f40-123456789abc")
 		w.Header().Set("Ctx-Loop-Token", "secret-proof")
-		w.Header().Set("Set-Cookie", "s=1")
+		w.Header().Add("Set-Cookie", "s=1")
+		w.Header().Add("Set-Cookie", "t=2")
 		w.Header().Set("X-Echo-Auth", r.Header.Get("Authorization"))
 		w.Header().Set("Ctx-Embed-Space", "bad value\twith tab")
 		_, _ = io.WriteString(w, "{}")
@@ -195,31 +198,34 @@ func TestTapHeaderAllowlist(t *testing.T) {
 	defer srv.Close()
 	tap := &fakeTap{}
 	withTap(t, tap)
-	body := []byte(`{}`)
-	req := newReq(t, context.Background(), srv.URL, body)
-	req.Header.Set("Authorization", "Bearer sk-archive-test-secret")
-	resp, err := DoRetryOnce(srv.Client(), req, body, WireOpenAIChat)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, _ = io.ReadAll(resp.Body)
-	_ = resp.Body.Close()
-	got := map[string]string{}
-	for _, h := range tap.attempts[0].headers {
-		got[h[0]] = h[1]
-	}
-	want := map[string]string{"Content-Type": "application/json", "Retry-After": "3", "Ctx-Instance": "0193a9f2-1b2c-7d3e-8f40-123456789abc"}
-	if len(got) != len(want) {
-		t.Errorf("headers %v, want exactly %v", got, want)
-	}
-	for k, v := range want {
-		if got[k] != v {
-			t.Errorf("header %s = %q, want %q", k, got[k], v)
+	for range 2 {
+		body := []byte(`{}`)
+		req := newReq(t, context.Background(), srv.URL, body)
+		req.Header.Set("Authorization", "Bearer sk-archive-test-secret")
+		resp, err := DoRetryOnce(srv.Client(), req, body, WireOpenAIChat)
+		if err != nil {
+			t.Fatal(err)
 		}
+		_, _ = io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
 	}
-	for _, h := range tap.attempts[0].headers {
-		if strings.Contains(h[1], "sk-archive-test-secret") {
-			t.Errorf("the key reached the tap in %s", h[0])
+	want := [][2]string{
+		{"Content-Length", "2"},
+		{"Content-Type", "application/json"},
+		{"Ctx-Embed-Space", "bad value\twith tab"},
+		{"Ctx-Loop-Token", "secret-proof"},
+		{"Date", "Thu, 17 Dec 2026 12:00:00 GMT"},
+		{"Retry-After", "3"},
+		{"Set-Cookie", "s=1"},
+		{"Set-Cookie", "t=2"},
+		{"X-Echo-Auth", "Bearer sk-archive-test-secret"},
+	}
+	if len(tap.attempts) != 2 {
+		t.Fatalf("%d attempts, want 2", len(tap.attempts))
+	}
+	for i, a := range tap.attempts {
+		if !slices.Equal(a.headers, want) {
+			t.Errorf("attempt %d: headers %q, want %q", i, a.headers, want)
 		}
 	}
 }

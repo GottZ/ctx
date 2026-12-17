@@ -12,6 +12,12 @@
 -- or delays the call (internal/callarchive/record); nothing is recorded until
 -- a server-admin turns archive.record on and lists a tenant in
 -- archive.tenants (docs/operations.md, "The call archive").
+-- Nothing is blanked: the bodies, the path, the response headers and the
+-- inputs are stored byte for byte as they were sent and read — a full,
+-- unchanged record is what a replay in tests and an audit obligation need.
+-- A secret in them (a backend that echoes its key, a block with access data
+-- recorded at archive.max_sensitivity = credentials) is in the row and in
+-- every export of it; the rows stay out of backup.sh's dumps (below).
 --
 -- (1) The table. A hypertable with daily chunks: the retention
 --     (archive.retention_days) drops whole chunks (drop_chunks), never an
@@ -33,8 +39,9 @@
 --                   cancel, see error_class), response_z (the bytes the
 --                   caller read, zstd), response_bytes, response_complete
 --                   (the caller read the whole body and the copy is whole),
---                   headers (the allowlisted response headers, values
---                   checked and capped), error_class, duration_ms
+--                   headers (every response header as it came: canonical
+--                   name -> all its values in their order), error_class,
+--                   duration_ms
 --       reuse       decode (the decode options of the attempt), inputs_z
 --                   (the builder inputs, JSON, zstd), nonces, trace
 --                   (reserved), codec ('zstd')

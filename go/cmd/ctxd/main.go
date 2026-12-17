@@ -745,7 +745,7 @@ func main() {
 	// observer (failover.CurrentPolicy is ctx, the narrowest, without it).
 	failover.SetPolicySource(busyFailoverPolicy(cfgStore))
 	// #677: the call archive's tap, before any wire call (as the observer).
-	startCallArchive(ctx, pool, cfgStore, backendPool)
+	startCallArchive(ctx, pool, cfgStore)
 	// A04-W4 (design/04 §3.2b): the reconcile below is the boot half of the
 	// embed-cache coupled diff. The listener's diff rides the NOTIFY funnel and
 	// therefore only sees edits made while this process runs; a pool row or

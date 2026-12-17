@@ -1,7 +1,6 @@
 package record
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -16,7 +15,6 @@ import (
 
 	"github.com/GottZ/ctx/internal/callarchive"
 	"github.com/GottZ/ctx/internal/pgxdb"
-	"github.com/GottZ/ctx/internal/redact"
 	"github.com/GottZ/ctx/internal/store"
 )
 
@@ -36,8 +34,7 @@ type row struct {
 	errClass string
 	start    time.Time
 	dur      time.Duration
-	booked   int64    // bytes of this row on the memory account
-	keys     []string // the pool's keys when the attempt began (Options.Keys)
+	booked   int64 // bytes of this row on the memory account
 }
 
 // enqueue hands a finished attempt to the writer; a full queue drops it
@@ -115,16 +112,12 @@ func (r *Recorder) Settle(ctx context.Context) error {
 // records — the row is not written.
 var errSkipTenant = errors.New("call archive: a scope's tenant does not record")
 
-// process blanks the keys, compresses, books the budget and inserts one row.
+// process compresses, books the budget and inserts one row. The bodies, the
+// path, the headers and the inputs are stored as they were sent and read,
+// byte for byte: the archive blanks nothing.
 func (r *Recorder) process(rw *row) {
 	pol := r.policy()
-	keys := blankKeys(rw.keys, r.keys())
-	req := blank(rw.req, keys)
-	resp := blank(rw.resp, keys)
-	rw.path = blankString(rw.path, keys)
-	for i := range rw.headers {
-		rw.headers[i][1] = blankString(rw.headers[i][1], keys)
-	}
+	req, resp := rw.req, rw.resp
 	reqKey := requestKey(rw.wire, rw.path, req, rw.call.Nonces)
 	reqZ := r.enc.EncodeAll(req, nil)
 	var respZ, inZ []byte
@@ -132,7 +125,7 @@ func (r *Recorder) process(rw *row) {
 		respZ = r.enc.EncodeAll(resp, make([]byte, 0, len(resp)/4+64))
 	}
 	if len(rw.call.Inputs) > 0 {
-		inZ = r.enc.EncodeAll(blank(rw.call.Inputs, keys), nil)
+		inZ = r.enc.EncodeAll(rw.call.Inputs, nil)
 	}
 	reqBytes, respBytes := len(rw.req), len(rw.resp)
 	r.account.give(rw.booked)
@@ -165,101 +158,6 @@ func (r *Recorder) process(rw *row) {
 		slog.Debug("call archive: insert failed", "pipeline", rw.call.Pipeline, "error", err)
 		r.warnLoss("call archive: insert failed, attempt not recorded", rw.call.Pipeline)
 	}
-}
-
-func (r *Recorder) keys() []string {
-	if r.opts.Keys == nil {
-		return nil
-	}
-	return r.opts.Keys()
-}
-
-// blankKeys are the keys a row is blanked with: those of the pool when its
-// attempt began, then those of the pool when it is written that were not
-// there yet — a key that left the pool in between (a reload after a 401, a
-// rotated secret) was the one the attempt sent and the one its answer may
-// echo.
-func blankKeys(begin, now []string) []string {
-	if len(begin) == 0 {
-		return now
-	}
-	out := slices.Clone(begin)
-	for _, k := range now {
-		if !slices.Contains(begin, k) {
-			out = append(out, k)
-		}
-	}
-	return out
-}
-
-// minKeyLen keeps a trivially short "key" from blanking ordinary text: a
-// key shorter than this is never blanked.
-const minKeyLen = 8
-
-// redacted replaces a blanked key (the redaction marker of the register).
-var redacted = []byte(redact.Redacted)
-
-// blank returns b with every key of keys replaced by redacted, in the forms
-// a backend echoes a key in without encoding it: byte for byte, in any ASCII
-// letter case, and with its slashes JSON-escaped (\/). An encoded echo
-// (base64, URL encoding, \u escapes) or a part of a key is not found. b
-// itself is the caller's and is never written; a copy is returned when
-// anything was replaced.
-func blank(b []byte, keys []string) []byte {
-	for _, k := range keys {
-		if len(k) < minKeyLen {
-			continue
-		}
-		forms := []string{k}
-		if strings.Contains(k, "/") {
-			forms = append(forms, strings.ReplaceAll(k, "/", `\/`))
-		}
-		for _, f := range forms {
-			b = replaceFoldASCII(b, []byte(f))
-		}
-	}
-	return b
-}
-
-// blankString is blank for a string (the path, a header value).
-func blankString(s string, keys []string) string {
-	return string(blank([]byte(s), keys))
-}
-
-// replaceFoldASCII replaces every occurrence of key in b, ASCII letters
-// compared without case, by redacted; b is returned as it is when there is
-// none. The search runs on an ASCII-lowered copy of the same length, so the
-// positions are b's.
-func replaceFoldASCII(b, key []byte) []byte {
-	lk := lowerASCII(key)
-	lb := lowerASCII(b)
-	i := bytes.Index(lb, lk)
-	if i < 0 {
-		return b
-	}
-	var out bytes.Buffer
-	out.Grow(len(b))
-	from := 0
-	for i >= 0 {
-		out.Write(b[from : from+i])
-		out.Write(redacted)
-		from += i + len(key)
-		i = bytes.Index(lb[from:], lk)
-	}
-	out.Write(b[from:])
-	return out.Bytes()
-}
-
-// lowerASCII is b with A-Z lowered, the same length; other bytes unchanged.
-func lowerASCII(b []byte) []byte {
-	out := make([]byte, len(b))
-	for i, c := range b {
-		if c >= 'A' && c <= 'Z' {
-			c += 'a' - 'A'
-		}
-		out[i] = c
-	}
-	return out
 }
 
 // nullNonce replaces a call's nonces in the request key (promptguard's zero
@@ -477,11 +375,11 @@ func (r *Recorder) insertRow(ctx context.Context, tx pgx.Tx, rw *row, scopes []s
 		n := int32(min(respBytes, 1<<31-1)) //nolint:gosec // G115: clamped
 		respSize = &n
 	}
-	var headers map[string]string
+	var headers map[string][]string
 	if len(rw.headers) > 0 {
-		headers = make(map[string]string, len(rw.headers))
+		headers = make(map[string][]string, len(rw.headers))
 		for _, h := range rw.headers {
-			headers[h[0]] = h[1]
+			headers[h[0]] = append(headers[h[0]], h[1])
 		}
 	}
 	dur := int32(min(rw.dur.Milliseconds(), 1<<31-1)) //nolint:gosec // G115: clamped

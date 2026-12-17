@@ -24,8 +24,9 @@
 //     archive.pipeline_share of it per pipeline, counted from the janitor's
 //     last measurement plus what was written since; at most
 //     archive.rows_per_minute rows per caller and minute.
-//   - Backend API keys of the pool are blanked in request and response
-//     bodies before compression.
+//
+// Nothing is blanked: the bodies, the path, the response headers and the
+// inputs are stored byte for byte as they were sent and read.
 //
 // Source: https://github.com/GottZ/ctx
 package record
@@ -71,11 +72,6 @@ type Options struct {
 	Pool *pgxpool.Pool
 	// Policy reads the live archive settings; nil records nothing.
 	Policy func() Policy
-	// Keys lists the API keys of the backend pool's rows, blanked in every
-	// body before it is stored; nil blanks none. It is read when an attempt
-	// begins and again when its row is written, and the row is blanked with
-	// both lists: a key that left the pool in between is still blanked.
-	Keys func() []string
 	// Version is the ctx version stamped on each row.
 	Version string
 
@@ -306,7 +302,6 @@ func (r *Recorder) Begin(ctx context.Context, wire httpx.Wire, path string, body
 	}
 	a := &tapAttempt{r: r, row: &row{
 		call: call, wire: string(wire), path: path, req: body, booked: n, start: time.Now(),
-		keys: r.keys(),
 	}}
 	if att := callarchive.AttemptFrom(ctx); att != nil {
 		a.row.att = att

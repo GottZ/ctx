@@ -8,7 +8,6 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/callarchive"
 	"github.com/GottZ/ctx/internal/callarchive/record"
 	"github.com/GottZ/ctx/internal/config"
@@ -23,13 +22,12 @@ import (
 // hot _global generation: every archive.* key the recorder reads here is
 // global-only; archive.opt_out, the one a tenant writes, the recorder reads
 // per row from the database, under the tenant's run gate.
-func startCallArchive(ctx context.Context, pool *pgxpool.Pool, cfg *config.Store, bp *backends.Pool) {
+func startCallArchive(ctx context.Context, pool *pgxpool.Pool, cfg *config.Store) {
 	pol := archivePolicySource(cfg)
 	callarchive.SetEnabled(func() bool { return pol().Record })
 	rec := record.New(record.Options{
 		Pool:    pool,
 		Policy:  pol,
-		Keys:    func() []string { return poolKeys(bp) },
 		Version: provenance.BuildVersion(),
 	})
 	record.Install(rec)
@@ -62,18 +60,6 @@ func archivePolicySource(cfg *config.Store) func() record.Policy {
 		cache.Store(b)
 		return b.pol
 	}
-}
-
-// poolKeys are the API keys of the pool's rows, blanked in every archived
-// body.
-func poolKeys(bp *backends.Pool) []string {
-	var out []string
-	for _, b := range bp.Snapshot() {
-		if b.APIKey != "" {
-			out = append(out, b.APIKey)
-		}
-	}
-	return out
 }
 
 // settleCallArchive waits up to timeout for the recorder's queued rows (the

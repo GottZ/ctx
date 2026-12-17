@@ -24,7 +24,6 @@ import (
 	"github.com/GottZ/ctx/internal/callarchive/record"
 	"github.com/GottZ/ctx/internal/httpx"
 	"github.com/GottZ/ctx/internal/pgxdb"
-	"github.com/GottZ/ctx/internal/redact"
 	"github.com/GottZ/ctx/internal/store"
 	"github.com/GottZ/ctx/internal/testdb"
 )
@@ -288,56 +287,82 @@ func TestRecordDatabaseGone(t *testing.T) {
 	}
 }
 
-// TestRecordKeyEchoedInAnError is acceptance 2 of #677: a backend that
-// echoes the Authorization header into a 401 body — the key is in no
-// decompressed column.
-func TestRecordKeyEchoedInAnError(t *testing.T) {
+// TestRecordKeepsTheWireAsItCame (#677, the archive blanks nothing): a
+// backend that echoes the key it was sent into its answer's body and into
+// a response header, and answers with headers no list names, one of them
+// set twice — the row holds the request and the response byte for byte as
+// they went and came, the key included, and every response header with all
+// its values. A request header is not recorded (the tap gets none).
+func TestRecordKeepsTheWireAsItCame(t *testing.T) {
 	const key = "sk-archive-echo-0123456789"
-	f := newFixture(t, record.Options{Keys: func() []string { return []string{key} }})
+	f := newFixture(t, record.Options{})
 	a := f.tenant(t, "arch-k", "arch-k1")
 	f.setPolicy(func(p *record.Policy) { p.Tenants = map[string]bool{a: true} })
 	echo := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Echo-Key", r.Header.Get("Authorization"))
+		w.Header().Set("X-Backend-Arbitrary", "any value\tas sent")
+		w.Header().Add("X-Twice", "first")
+		w.Header().Add("X-Twice", "second")
 		w.WriteHeader(http.StatusUnauthorized)
 		_, _ = fmt.Fprintf(w, `{"error":"bad key %q"}`, r.Header.Get("Authorization"))
 	}))
 	defer echo.Close()
 	c := callarchive.NewCall("guard-verdict")
-	c.Scopes, c.Sensitivity = []string{"arch-k1"}, "internal"
-	body := []byte(`{"messages":[]}`)
-	req, _ := http.NewRequestWithContext(callarchive.WithCall(context.Background(), c), http.MethodPost, echo.URL, bytes.NewReader(body))
+	c.Scopes, c.Sensitivity = []string{"arch-k1"}, "credentials"
+	c.Inputs = json.RawMessage(`{"block":"the key is ` + key + `"}`)
+	body := []byte(`{"messages":[{"role":"user","content":"the key is ` + key + `"}]}`)
+	req, _ := http.NewRequestWithContext(callarchive.WithCall(context.Background(), c), http.MethodPost, echo.URL+"/v1/chat/completions", bytes.NewReader(body))
 	req.Header.Set("Authorization", "Bearer "+key)
 	resp, err := httpx.DoRetryOnce(http.DefaultClient, req, body, httpx.WireOpenAIChat)
 	if err != nil {
 		t.Fatal(err)
 	}
-	errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+	answer, _ := io.ReadAll(resp.Body)
 	_ = resp.Body.Close()
-	if !bytes.Contains(errBody, []byte(key)) {
+	if !bytes.Contains(answer, []byte(key)) {
 		t.Fatal("the backend did not echo the key — the test would prove nothing")
 	}
 	f.settle(t)
 	var reqZ, respZ, inZ []byte
-	var headers, decode []byte
+	var headersRaw []byte
 	var status int
-	if err := f.pool.QueryRow(context.Background(), `SELECT request_z, response_z, coalesce(inputs_z,''::bytea), coalesce(headers::text,''), coalesce(decode::text,''), status
-	  FROM context_call_archive`).Scan(&reqZ, &respZ, &inZ, &headers, &decode, &status); err != nil {
+	if err := f.pool.QueryRow(context.Background(), `SELECT request_z, response_z, inputs_z, headers, status FROM context_call_archive`).
+		Scan(&reqZ, &respZ, &inZ, &headersRaw, &status); err != nil {
 		t.Fatal(err)
 	}
 	dec, _ := zstd.NewReader(nil)
 	defer dec.Close()
-	for name, z := range map[string][]byte{"request_z": reqZ, "response_z": respZ, "inputs_z": inZ} {
-		raw, err := dec.DecodeAll(z, nil)
+	for name, col := range map[string]struct{ z, want []byte }{
+		"request_z": {reqZ, body}, "response_z": {respZ, answer}, "inputs_z": {inZ, c.Inputs},
+	} {
+		raw, err := dec.DecodeAll(col.z, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if bytes.Contains(raw, []byte(key)) {
-			t.Errorf("the key is in %s", name)
+		if !bytes.Equal(raw, col.want) {
+			t.Errorf("%s is not the wire as it went: %s, want %s", name, raw, col.want)
 		}
 	}
-	for name, v := range map[string][]byte{"headers": headers, "decode": decode} {
-		if bytes.Contains(v, []byte(key)) {
-			t.Errorf("the key is in %s", name)
+	var headers map[string][]string
+	if err := json.Unmarshal(headersRaw, &headers); err != nil {
+		t.Fatal(err)
+	}
+	for name, want := range map[string][]string{
+		"X-Echo-Key":          {"Bearer " + key},
+		"X-Backend-Arbitrary": {"any value\tas sent"},
+		"X-Twice":             {"first", "second"},
+		"Content-Type":        resp.Header.Values("Content-Type"),
+		"Date":                resp.Header.Values("Date"),
+	} {
+		if !slices.Equal(headers[name], want) {
+			t.Errorf("header %s = %q, want %q (row headers %v)", name, headers[name], want, headers)
 		}
+	}
+	if len(headers) != len(resp.Header) {
+		t.Errorf("row headers %v, want every header of the answer %v", headers, resp.Header)
+	}
+	if _, ok := headers["Authorization"]; ok {
+		t.Error("a request header reached the row")
 	}
 	if status != 401 {
 		t.Errorf("status %d, want 401", status)
@@ -618,60 +643,5 @@ func TestRecordHardDeleteTakesTheRowsOfAMovedBlock(t *testing.T) {
 	}
 	if n := f.rows(t, `block_ids = ARRAY[$1::uuid]`, stay); n != 1 {
 		t.Errorf("the tenant delete took a row of another tenant's block: %d left, want 1", n)
-	}
-}
-
-// TestRecordKeyThatLeftThePool (review of #689, bot Nr. 1): a key that is in
-// the pool when the attempt begins and gone before its row is written — a
-// pool reload while the attempt runs, after a 401 or a rotated secret — is
-// blanked all the same, in the request the attempt sent and in the answer
-// that echoes it; a key that joined the pool in between is blanked too (the
-// list at the write).
-func TestRecordKeyThatLeftThePool(t *testing.T) {
-	const key, joined = "sk-archive-left-0123456789", "sk-archive-joined-9876543210"
-	var keys atomic.Pointer[[]string]
-	keys.Store(&[]string{key})
-	f := newFixture(t, record.Options{Keys: func() []string { return *keys.Load() }})
-	a := f.tenant(t, "arch-kl", "arch-kl1")
-	f.setPolicy(func(p *record.Policy) { p.Tenants = map[string]bool{a: true} })
-	echo := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		keys.Store(&[]string{joined}) // the pool reloads without the key while the attempt runs
-		raw, _ := io.ReadAll(r.Body)
-		w.WriteHeader(http.StatusUnauthorized)
-		_, _ = fmt.Fprintf(w, `{"error":"bad key %q, try %s","request":%q}`, r.Header.Get("Authorization"), joined, raw)
-	}))
-	defer echo.Close()
-	c := callarchive.NewCall("guard-verdict")
-	c.Scopes, c.Sensitivity = []string{"arch-kl1"}, "credentials"
-	body := []byte(`{"messages":[{"role":"user","content":"the key is ` + key + `"}]}`)
-	req, _ := http.NewRequestWithContext(callarchive.WithCall(context.Background(), c), http.MethodPost, echo.URL, bytes.NewReader(body))
-	req.Header.Set("Authorization", "Bearer "+key)
-	resp, err := httpx.DoRetryOnce(http.DefaultClient, req, body, httpx.WireOpenAIChat)
-	if err != nil {
-		t.Fatal(err)
-	}
-	errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
-	_ = resp.Body.Close()
-	if !bytes.Contains(errBody, []byte(key)) || !bytes.Contains(errBody, []byte(joined)) || slices.Contains(*keys.Load(), key) {
-		t.Fatal("the backend did not echo the key, or the pool still holds it — the test would prove nothing")
-	}
-	f.settle(t)
-	var reqZ, respZ []byte
-	if err := f.pool.QueryRow(context.Background(), `SELECT request_z, response_z FROM context_call_archive`).Scan(&reqZ, &respZ); err != nil {
-		t.Fatal(err)
-	}
-	dec, _ := zstd.NewReader(nil)
-	defer dec.Close()
-	for name, z := range map[string][]byte{"request_z": reqZ, "response_z": respZ} {
-		raw, err := dec.DecodeAll(z, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if bytes.Contains(raw, []byte(key)) || !bytes.Contains(raw, []byte(redact.Redacted)) {
-			t.Errorf("%s keeps the key that left the pool: %s", name, raw)
-		}
-		if bytes.Contains(raw, []byte(joined)) {
-			t.Errorf("%s keeps the key that joined the pool: %s", name, raw)
-		}
 	}
 }

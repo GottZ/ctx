@@ -108,7 +108,7 @@ type archRow struct {
 	complete                                                                     bool
 	reqZ, respZ, inZ, reqKey                                                     []byte
 	decode                                                                       map[string]any
-	headers                                                                      map[string]string
+	headers                                                                      map[string][]string
 	reqBytes, respBytes, stored                                                  int
 }
 
@@ -158,7 +158,7 @@ func TestCallArchiveRecordsTheGuardVerdict(t *testing.T) {
 	p.SeedSnapshotForTest([]backends.Backend{row})
 	r := &Router{Pool: p, Admit: testAdmit()}
 
-	rec := archiveTestRecorder(t, defaultTenantPolicy(), record.Options{Pool: pool, Keys: func() []string { return []string{key} }, Version: "test"})
+	rec := archiveTestRecorder(t, defaultTenantPolicy(), record.Options{Pool: pool, Version: "test"})
 
 	st, err := RunGuardVerdicts(ctx, pool, r, blocktype.NewRegistry().Snapshot(),
 		[]string{"private", "shared", "work"}, GuardVerdictOptions{Batch: 10, Candidates: 3, EfSearch: 800})
@@ -268,13 +268,16 @@ func TestCallArchiveRecordsTheGuardVerdict(t *testing.T) {
 		if in.NFirst != (i == 0) {
 			t.Errorf("row %d: n_first %v", i, in.NFirst)
 		}
-		// The key never reaches a column.
+		// The key travels only in the request's Authorization header, and
+		// request headers are not recorded: it is in no column.
 		for name, b := range map[string][]byte{"request": req, "response": resp, "inputs": unz(t, a.inZ)} {
 			if bytes.Contains(b, []byte(key)) {
 				t.Errorf("row %d: the backend key is in %s", i, name)
 			}
 		}
-		if a.headers["Content-Type"] != "application/json" || len(a.headers) != 1 {
+		// Every header of the answer, as it came (the archive keeps them all).
+		if len(a.headers["Content-Type"]) != 1 || a.headers["Content-Type"][0] != "application/json" ||
+			len(a.headers["Date"]) != 1 {
 			t.Errorf("row %d: headers %v", i, a.headers)
 		}
 		// The bridge to the llmlog row.
