@@ -17,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/GottZ/ctx/internal/embedmigration"
 	"github.com/GottZ/ctx/internal/pgxdb"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -197,6 +198,25 @@ type BlockTypeWrite struct {
 	Description string
 	IsDefault   bool
 	Config      json.RawMessage
+	// StampGuardThresholds marks a write whose request names the guard
+	// thresholds (blocktype.NamesGuardThresholds): the row is stamped with
+	// the serving embedding model (stampThresholdsModel).
+	StampGuardThresholds bool
+}
+
+// stampThresholdsModel reads, inside a type write's transaction, the model a
+// write that names the guard thresholds stamps its row with (migration 202):
+// the serving model, whose space the thresholds are cosines of. "" = no
+// model is named (no pointer, or a schema before 202): the row carries no
+// stamp, and its thresholds count while no model is named — as before 202.
+// The stamp lives in the row's metadata, not in its config: an older binary
+// decodes config strictly (blocktype.DecodePolicy) and would refuse the key.
+func stampThresholdsModel(ctx context.Context, tx pgx.Tx) (string, error) {
+	model, err := embedmigration.ReadServingModel(ctx, tx)
+	if err != nil {
+		return "", fmt.Errorf("store: block type: serving model for the thresholds stamp: %w", err)
+	}
+	return model, nil
 }
 
 // CreateBlockType inserts a non-builtin registry row inside an attributed
@@ -214,13 +234,21 @@ func CreateBlockType(ctx context.Context, pool *pgxpool.Pool, in BlockTypeWrite,
 			if err := stampBlockTypeTx(ctx, tx, by, requestID); err != nil {
 				return err
 			}
+			stamp := ""
+			if in.StampGuardThresholds {
+				var err error
+				if stamp, err = stampThresholdsModel(ctx, tx); err != nil {
+					return err
+				}
+			}
 			var err error
 			bt, err = scanBlockType(tx.QueryRow(ctx,
 				`INSERT INTO context_block_types
-				    (name, scope, display_name, description, builtin, is_default, config, updated_by)
-				 VALUES ($1, $2, $3, $4, false, $5, $6::jsonb, $7::uuid)
+				    (name, scope, display_name, description, builtin, is_default, config, updated_by, metadata)
+				 VALUES ($1, $2, $3, $4, false, $5, $6::jsonb, $7::uuid,
+				         CASE WHEN $8::text = '' THEN '{}'::jsonb ELSE jsonb_build_object('embed_model', $8::text) END)
 				 RETURNING `+blockTypeCols,
-				in.Name, in.Scope, in.DisplayName, in.Description, in.IsDefault, string(in.Config), by))
+				in.Name, in.Scope, in.DisplayName, in.Description, in.IsDefault, string(in.Config), by, stamp))
 			if err != nil {
 				return mapBlockTypeUnique(err)
 			}
@@ -247,7 +275,27 @@ type BlockTypeUpdate struct {
 	// two merges of one row never lose one another's fields. nil = no
 	// precondition.
 	ExpectConfig json.RawMessage
+	// GuardThresholdsNamed says which of the two guard thresholds the
+	// request names (blocktype.GuardThresholdNames — the request's own part,
+	// not the merged config). A write that names one binds the row's
+	// thresholds to the serving model: the row is stamped with it
+	// (stampThresholdsModel), and when that changes the stamp, a threshold
+	// the request does not name is removed from the written config — it was
+	// set under the other model (or under none) and would otherwise count
+	// for this one; removed, the serving model's calibration answers for it.
+	// While no model serves nothing is stamped and nothing removed. A write
+	// that names neither keeps stamp and thresholds: changing a damping
+	// factor after a cutover carries nothing over.
+	GuardThresholdsNamed GuardThresholdNames
 }
+
+// GuardThresholdNames is which guard thresholds a type write names.
+type GuardThresholdNames struct {
+	Duplicate, Review bool
+}
+
+// anyNamed reports whether the write names at least one.
+func (n GuardThresholdNames) anyNamed() bool { return n.Duplicate || n.Review }
 
 // UpdateBlockType patches one row by id inside an attributed transaction.
 // nil result = no row with that id in the given scopes (404-no-oracle).
@@ -273,10 +321,40 @@ func UpdateBlockType(ctx context.Context, pool *pgxpool.Pool, id string, scopes 
 				args = append(args, *in.Description)
 				idx++
 			}
-			if in.Config != nil {
+			named := in.GuardThresholdsNamed
+			if in.Config == nil {
+				named = GuardThresholdNames{} // nothing written, nothing bound
+			}
+			if in.Config != nil && !named.anyNamed() {
 				set = append(set, fmt.Sprintf("config = $%d::jsonb", idx))
 				args = append(args, string(in.Config))
 				idx++
+			}
+			if named.anyNamed() {
+				stamp, err := stampThresholdsModel(ctx, tx)
+				if err != nil {
+					return err
+				}
+				// The row's old stamp is read in the UPDATE itself (the
+				// right-hand side sees the row before it), under the row
+				// lock the UPDATE takes. Without a serving model nothing is
+				// stamped or removed: a write that read "none" and commits
+				// after a first confirm stamped the row keeps that stamp.
+				cfgIdx, stampIdx := idx, idx+1
+				kept := fmt.Sprintf("$%d::jsonb", cfgIdx)
+				bound := kept
+				if !named.Duplicate {
+					bound = "(" + bound + ") #- '{guard,threshold_duplicate}'"
+				}
+				if !named.Review {
+					bound = "(" + bound + ") #- '{guard,threshold_review}'"
+				}
+				same := fmt.Sprintf("($%d::text = '' OR COALESCE(metadata->>'embed_model', '') = $%d::text)", stampIdx, stampIdx)
+				set = append(set,
+					fmt.Sprintf("config = CASE WHEN %s THEN %s ELSE %s END", same, kept, bound),
+					fmt.Sprintf("metadata = CASE WHEN $%d::text = '' THEN metadata ELSE metadata || jsonb_build_object('embed_model', $%d::text) END", stampIdx, stampIdx))
+				args = append(args, string(in.Config), stamp)
+				idx += 2
 			}
 			args = append(args, id)
 			idIdx := idx

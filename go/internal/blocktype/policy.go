@@ -115,6 +115,11 @@ const (
 // logs/UI, bind-parameter-only in SQL (§5.5).
 var nameFormat = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,49}$`)
 
+// ValidName reports whether name has the format of a block type's name — the
+// check DecodePolicy makes, for a name that arrives elsewhere (a model's
+// calibration names types).
+func ValidName(name string) bool { return nameFormat.MatchString(name) }
+
 // statusFormat gates workflow status tokens (§5.5 line, same rationale as
 // nameFormat): trivial identifiers, no quoting potential in logs/UI/board, and
 // they land in the VARCHAR(50) workflow_status column — bind-parameter-only in
@@ -185,6 +190,13 @@ type GuardPolicy struct {
 	// Per-type thresholds; nil = global defaults 0.98/0.92.
 	ThresholdDuplicate *float64
 	ThresholdReview    *float64
+	// ThresholdsModel is the embedding model the thresholds above were set
+	// under: the registry row's stamp (metadata.embed_model, migration 202),
+	// written with them by the type write paths. Not part of the config
+	// envelope — an older binary decodes the row's config strictly and must
+	// not meet a key it does not know. A bound Set (BindGuard) counts the
+	// thresholds only for this model.
+	ThresholdsModel string
 }
 
 // DreamPolicy — participation in the dream loop. Linkable acts on BOTH sides

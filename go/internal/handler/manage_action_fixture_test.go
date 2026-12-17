@@ -72,6 +72,7 @@ var manageActionFixture = []manageActionFixtureRow{
 	{"eject-mode", `{"mode":"on"}`, tierServerAdmin, "handleGamingMode"},
 	{"embed-backfill-release", "", tierTenantAdmin, "handleEmbedBackfillRelease"},
 	{"embed-migration-abort", "", tierServerAdmin, "handleEmbedMigrationAbort"},
+	{"embed-migration-calibrate", "", tierServerAdmin, "handleEmbedMigrationCalibrate"},
 	{"embed-migration-cleanup", "", tierServerAdmin, "handleEmbedMigrationCleanup"},
 	{"embed-migration-confirm", "", tierServerAdmin, "handleEmbedMigrationConfirm"},
 	{"embed-migration-create", "", tierServerAdmin, "handleEmbedMigrationCreate"},
@@ -197,14 +198,14 @@ func fixtureActionNames() map[string]struct{} {
 	return names
 }
 
-// TestManageActionFixture_Shape guards the fixture itself: 120 distinct actions
-// in 123 rows, alphabetically ordered so a merge conflict is a real conflict.
+// TestManageActionFixture_Shape guards the fixture itself: 121 distinct actions
+// in 124 rows, alphabetically ordered so a merge conflict is a real conflict.
 func TestManageActionFixture_Shape(t *testing.T) {
-	if got := len(manageActionFixture); got != 123 {
-		t.Fatalf("fixture rows = %d, want 123 (120 actions, three of them twice)", got)
+	if got := len(manageActionFixture); got != 124 {
+		t.Fatalf("fixture rows = %d, want 124 (121 actions, three of them twice)", got)
 	}
-	if got := len(fixtureActionNames()); got != 120 {
-		t.Fatalf("fixture actions = %d, want 120", got)
+	if got := len(fixtureActionNames()); got != 121 {
+		t.Fatalf("fixture actions = %d, want 121", got)
 	}
 	for i := 1; i < len(manageActionFixture); i++ {
 		if manageActionFixture[i-1].action > manageActionFixture[i].action {
