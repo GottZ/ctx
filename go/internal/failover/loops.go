@@ -24,7 +24,8 @@ const LoopHold = 10 * time.Minute
 // A mark is taken back (the row is in the chains again) when
 //
 //   - its hold has run out (LoopHold after the last proof),
-//   - the row answered a call successfully (Clear),
+//   - the row answered a call with 2xx without naming this instance (Clear;
+//     an answer that names it is the proof, not a take-back),
 //   - the row's fingerprint changed — its origin or its provider class,
 //     whatever the reload that changed it: a corrected URL is in at once
 //     (Holds compares the fingerprint the mark was taken under),

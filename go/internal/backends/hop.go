@@ -93,9 +93,20 @@ func (p *Pool) MarkSelfLoop(backendID string) {
 	_, already := p.loops.Holds(backendID, fp, now)
 	p.loops.Mark(backendID, fp, now)
 	if !already {
-		slog.Warn("backends: row leads back to this instance — out of every chain until its URL or provider class changes, it answers a call, or the hold runs out",
+		slog.Warn("backends: row leads back to this instance — out of every chain until its URL or provider class changes, it serves a call without naming this instance, or the hold runs out",
 			"backend", b.Name, "hold", failover.LoopHold)
 	}
+}
+
+// NoteServed is the fedhop.Observer half that reads a 2xx answer of a row
+// that did not name this instance: the row leads somewhere that serves, a
+// self-loop mark of it is taken back (failover.Loops.Clear; free without a
+// mark). A backend id that names no row is ignored.
+func (p *Pool) NoteServed(backendID string) {
+	if backendID == "" {
+		return
+	}
+	p.loops.Clear(backendID)
 }
 
 // rowByID is the row of the current snapshot with id.

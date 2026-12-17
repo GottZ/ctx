@@ -1003,9 +1003,9 @@ func (p *Pool) ReportSuccess(backendID string) {
 	h.consecutiveFails = 0
 	h.cooldownUntil = time.Time{}
 	h.lastOK = time.Now()
-	// A row that answered a call leads somewhere that serves: a self-loop
-	// mark of it is taken back (failover.Loops).
-	p.loops.Clear(backendID)
+	// A self-loop mark is not touched here: a 2xx answer that names this
+	// instance is the proof itself, and its take-back reads the answer
+	// (NoteServed, fedhop.Observe), not the walker's report of it.
 }
 
 // BackendStatus is the per-backend detail for the ADMIN-GATED backend-list
