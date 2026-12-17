@@ -655,3 +655,18 @@ func nullableUUID(id string) any {
 	}
 	return id
 }
+
+// ShareSupersedesGuesses is LockSupersedesGuesses in shared mode, waiting:
+// while it is held, no dream batch with a supersedes guess runs in the scope
+// (they take the lock exclusively, as their first lock). The guard's LLM
+// verdict takes it first, before the scope's supersedes lock — the order of
+// a dream batch — when it means to archive: then no supersedes link that
+// hides the candidate (SupersededSQL) can be written or confirmed between
+// its read and the commit; declarations and confirms hold the scope lock
+// exclusively and are kept out by the verdict's share of it.
+func ShareSupersedesGuesses(ctx context.Context, tx pgx.Tx, scope string) error {
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock_shared(hashtext('ctx:supersedes-guess'), hashtext($1::text))`, scope); err != nil {
+		return fmt.Errorf("store: supersedes guess lock (shared): %w", err)
+	}
+	return nil
+}

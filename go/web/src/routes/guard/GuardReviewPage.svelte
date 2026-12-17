@@ -95,8 +95,10 @@
     pair = { left: null, right: null }
     pairLoading = true
     try {
-      const left = await getBlock(item.id)
-      const right = item.matched_id ? await getBlock(item.matched_id) : null
+      // include_archived: the archived_verdict filter lists archived blocks.
+      const left = await getBlock(item.id, true)
+      // A partner that cannot be read leaves its pane empty (the form of #642).
+      const right = item.matched_id ? await getBlock(item.matched_id, true).catch(() => null) : null
       // Only publish when this row is still the expanded one (stale-response guard).
       if (expanded === item.id) pair = { left: left.block, right: right?.block ?? null }
     } catch (e) {

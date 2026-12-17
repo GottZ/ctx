@@ -1578,12 +1578,13 @@ func SupersedesMap(ctx context.Context, pool *pgxpool.Pool, blockIDs []string) (
 	return result, settled, rows.Err()
 }
 
-// supersedesMapSQL is SupersedesMap's statement ($1 = the block ids).
-const supersedesMapSQL = `SELECT dl.source_block_id::text, dl.target_block_id::text,
+// supersedesMapSQL is SupersedesMap's statement ($1 = the block ids). The
+// links it hides a target by are store.SupersedesHidesSQL — the definition
+// the guard's LLM verdict reads too (store.SupersededSQL).
+var supersedesMapSQL = `SELECT dl.source_block_id::text, dl.target_block_id::text,
 	       ` + store.SettledSupersedesSQL + ` AND NOT src.is_archived AND src.scope = tgt.scope
 	  FROM context_dream_links dl
 	  JOIN context_blocks src ON src.id = dl.source_block_id
 	  JOIN context_blocks tgt ON tgt.id = dl.target_block_id
-	 WHERE dl.relationship = 'supersedes'
-	   AND (dl.raw_confidence >= 0.7 OR dl.pinned)
+	 WHERE ` + store.SupersedesHidesSQL("dl") + `
 	   AND dl.target_block_id = ANY($1::uuid[])`

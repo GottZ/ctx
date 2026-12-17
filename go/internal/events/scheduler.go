@@ -2058,7 +2058,8 @@ func (s *Scheduler) runGuardVerdicts(ctx context.Context) {
 		return
 	}
 	set := s.blocktypes.Snapshot()
-	opts := dream.GuardVerdictOptions{Batch: base.Guard.VerdictBatch, Candidates: base.Guard.VerdictCandidates, EfSearch: base.Guard.EfSearch}
+	opts := dream.GuardVerdictOptions{Batch: base.Guard.VerdictBatch, Candidates: base.Guard.VerdictCandidates, EfSearch: base.Guard.EfSearch,
+		ExactMaxCandidates: base.Guard.ExactMaxCandidates}
 	for _, bt := range s.backgroundTenantsFn(ctx) {
 		if ctx.Err() != nil {
 			return
