@@ -56,6 +56,11 @@ type migrationRowChecks struct {
 	rows      map[string]*migrationRowCheck
 	// anchors: this instance has seen that the migration stored a vector.
 	anchors bool
+	// none: this cycle's read established that the migration stored no
+	// vector — the one state in which to_backend stores before its check
+	// (issue #650: a read that failed left the cycle to go on as if none were
+	// stored, and to_backend stored unchecked beside the vectors that exist).
+	none bool
 	// rootMisses counts cycles in which rows waited while to_backend, the
 	// only row that may store first, was not among this instance's rows.
 	rootMisses int
@@ -66,7 +71,11 @@ type migrationRowCheck struct {
 	checked bool
 	wanted  bool     // served a block before its check
 	own     []string // blocks it stored before its check (never its own anchor)
-	misses  int
+	// parked: how many of own are archived (keepLiveOwn) — their vectors
+	// stand and stay excluded as anchors, but no lookup takes them, so they
+	// do not count toward the cap of accepts.
+	parked int
+	misses int
 }
 
 // migrationRowKey is a configuration: the row by id with what decides which
@@ -78,7 +87,7 @@ func migrationRowKey(b *backends.Backend, model string) string {
 // forMigration resets the record for another migration. Caller holds mu.
 func (c *migrationRowChecks) forMigration(id string) {
 	if c.migID != id {
-		c.migID, c.toBackend, c.rows, c.anchors, c.rootMisses = id, "", map[string]*migrationRowCheck{}, false, 0
+		c.migID, c.toBackend, c.rows, c.anchors, c.none, c.rootMisses = id, "", map[string]*migrationRowCheck{}, false, false, 0
 	}
 }
 
@@ -94,15 +103,16 @@ func (c *migrationRowChecks) row(b *backends.Backend, model string) *migrationRo
 }
 
 // accepts reports whether the arm may store a vector served by b under
-// model: a checked configuration may, and to_backend's while the migration
-// has stored nothing, up to migrationRowOwnCap blocks; otherwise the
-// configuration is wanted for the next cycle's check and the block waits.
+// model: a checked configuration may, and to_backend's while this cycle's
+// read established that the migration has stored nothing, up to
+// migrationRowOwnCap blocks; otherwise the configuration is wanted for the
+// next cycle's check and the block waits.
 func (c *migrationRowChecks) accepts(migID string, b *backends.Backend, model string) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.forMigration(migID)
 	r := c.row(b, model)
-	if r.checked || (!c.anchors && b.Name == c.toBackend && len(r.own) < migrationRowOwnCap) {
+	if r.checked || (c.none && b.Name == c.toBackend && len(r.own)-r.parked < migrationRowOwnCap) {
 		return true
 	}
 	r.wanted = true
@@ -151,27 +161,41 @@ const (
 // served a block before it. A failed check, or one unmade for
 // migrationRowMisses cycles, returns the pause message.
 func (s *Scheduler) checkMigrationRows(ctx context.Context, router *dream.Router, mig *embedmigration.Migration) (string, bool) {
+	c := &s.migRows
+	// Nothing stores before its check until a read below has established
+	// that the migration stored no vector; a read that fails leaves it so
+	// for the cycle — the checked configurations go on (issue #650).
+	c.mu.Lock()
+	c.forMigration(mig.ID)
+	c.none = false
+	c.mu.Unlock()
 	var toBackend string
-	var migrated int64
-	if err := s.pool.QueryRow(ctx, `SELECT to_backend, migrated_count FROM context_embed_migrations WHERE id = $1::uuid`, mig.ID).
-		Scan(&toBackend, &migrated); err != nil {
+	if err := s.pool.QueryRow(ctx, `SELECT to_backend FROM context_embed_migrations WHERE id = $1::uuid`, mig.ID).
+		Scan(&toBackend); err != nil {
 		slog.Warn("scheduler: embed migration row check: read the migration", "migration_id", mig.ID, "error", err)
 		return "", true
 	}
-	c := &s.migRows
 	rows := embedmigration.MigrationVectorRows(router.Pool.Snapshot(), mig.ToModel)
 	c.mu.Lock()
-	c.forMigration(mig.ID)
 	c.toBackend = toBackend
 	anchors := c.anchors
 	c.mu.Unlock()
 	if !anchors {
-		exist, err := embedmigration.AnchorsExist(ctx, s.pool, mig.ToModel, migrated > 0)
+		// The whole table when the oldest blocks hold none: a migration that
+		// counted nothing yet (a reused abort, a cycle whose count was not
+		// written) can hold vectors past them, and only a read that saw none
+		// anywhere lets to_backend store unchecked (review of #650). It costs
+		// a scan in the cycles in which nothing is stored at all.
+		exist, err := embedmigration.AnchorsExist(ctx, s.pool, mig.ToModel, true)
 		if err != nil {
-			slog.Warn("scheduler: embed migration row check: anchors", "migration_id", mig.ID, "error", err)
+			slog.Warn("scheduler: embed migration row check: anchors — nothing stores before its check this cycle", "migration_id", mig.ID, "error", err)
 			return "", true
 		}
 		if !exist {
+			c.keepLiveOwn(ctx, s.pool, mig.ToModel)
+			c.mu.Lock()
+			c.none = true
+			c.mu.Unlock()
 			return s.rootPresent(rows)
 		}
 		c.mu.Lock()
@@ -222,6 +246,70 @@ func (s *Scheduler) checkMigrationRows(ctx context.Context, router *dream.Router
 		}
 	}
 	return "", true
+}
+
+// keepLiveOwn reconciles the records of the stores before a check with the
+// stored vectors: a block that no longer carries a vector of toModel (an
+// edit cleared it) leaves the record, a block that does stays in it — so a
+// row is still never its own anchor —, and an archived one, which no lookup
+// takes for an anchor while it is archived, stays without counting toward
+// the cap of accepts (issue #650: edits or archives took all of to_backend's
+// first vectors, no check ran without a stored vector, and the full record
+// refused every store, also after a resume). A read that fails keeps the
+// records as they are.
+func (c *migrationRowChecks) keepLiveOwn(ctx context.Context, q embedmigration.Querier, toModel string) {
+	c.mu.Lock()
+	var ids []string
+	asked := map[string]bool{}
+	for _, r := range c.rows {
+		ids = append(ids, r.own...)
+		for _, id := range r.own {
+			asked[id] = true
+		}
+	}
+	c.mu.Unlock()
+	if len(ids) == 0 {
+		return
+	}
+	rows, err := q.Query(ctx, `SELECT id::text, is_archived FROM context_blocks
+		 WHERE id = ANY($1::uuid[]) AND embedding_next IS NOT NULL AND embed_model_next = $2`, ids, toModel)
+	if err != nil {
+		slog.Warn("scheduler: embed migration row check: read the first vectors", "error", err)
+		return
+	}
+	live := map[string]bool{} // id → archived
+	for rows.Next() {
+		var id string
+		var archived bool
+		if err := rows.Scan(&id, &archived); err != nil {
+			rows.Close()
+			slog.Warn("scheduler: embed migration row check: read the first vectors", "error", err)
+			return
+		}
+		live[id] = archived
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		slog.Warn("scheduler: embed migration row check: read the first vectors", "error", err)
+		return
+	}
+	// A block recorded after the read above (a store beside this check) was
+	// not asked about and stays.
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, r := range c.rows {
+		kept, parked := r.own[:0], 0
+		for _, id := range r.own {
+			archived, ok := live[id]
+			if ok || !asked[id] {
+				kept = append(kept, id)
+			}
+			if ok && archived {
+				parked++
+			}
+		}
+		r.own, r.parked = kept, parked
+	}
 }
 
 // resetWaits starts the counts over: called with a pause, so that a resume
@@ -318,11 +406,15 @@ func (s *Scheduler) checkMigrationRowOnAnchor(ctx context.Context, router *dream
 // the instance that is not checked yet — after a restart the record is
 // empty, and to_backend, which stored everything before it, serves nothing
 // a restricted row cannot (review of #644) — is checked on its anchor first
-// and, passing, serves as the checked one.
+// and, passing, serves as the checked one. A reference whose embed of the
+// shared block fails on the wire, or whose own check cannot be made, leaves
+// the check to the next one; the check is unmade, with the last such
+// failure, only when none completes it.
 func (s *Scheduler) checkMigrationRowBeside(ctx context.Context, router *dream.Router, mig *embedmigration.Migration,
 	rows []backends.Backend, b backends.Backend, model, toBackend string) (rowSpaceVerdict, string) {
 	c := &s.migRows
 	self := migrationRowKey(&b, model)
+	wireErr := ""
 	for i := range rows {
 		q := rows[i]
 		qModel := q.ModelFor(embedmigration.ModelMapKeyEmbedNext).Model
@@ -344,6 +436,9 @@ func (s *Scheduler) checkMigrationRowBeside(ctx context.Context, router *dream.R
 				return verdict, detail
 			}
 			if !ok || verdict != rowSpaceSame {
+				if ok && detail != "" {
+					wireErr = q.Name + ": " + detail
+				}
 				continue
 			}
 			c.mu.Lock()
@@ -359,13 +454,17 @@ func (s *Scheduler) checkMigrationRowBeside(ctx context.Context, router *dream.R
 		if blk == nil {
 			continue
 		}
+		// The reference first: one that fails on the wire leaves the check to
+		// the next checked row (issue #650), the row under check is asked
+		// only beside a reference that answered.
+		vq, err := s.embedOn(ctx, router, q, blk.BlockID, blk.Required, blk.Text)
+		if err != nil {
+			wireErr = "embed on " + q.Name + ": " + err.Error()
+			continue
+		}
 		vb, err := s.embedOn(ctx, router, b, blk.BlockID, blk.Required, blk.Text)
 		if err != nil {
 			return rowSpaceUnmade, "embed: " + err.Error()
-		}
-		vq, err := s.embedOn(ctx, router, q, blk.BlockID, blk.Required, blk.Text)
-		if err != nil {
-			return rowSpaceUnmade, "embed on " + q.Name + ": " + err.Error()
 		}
 		if cos := embedmigration.SpaceCosine(&embedmigration.Anchor{Vec: vq}, vb); !embedmigration.SameSpace(cos) {
 			return rowSpaceOther, fmt.Sprintf("model guard: backend %s and the checked backend %s embed block %s under the new model at cosine %.5f (from %.3f on is one space): "+
@@ -373,6 +472,9 @@ func (s *Scheduler) checkMigrationRowBeside(ctx context.Context, router *dream.R
 				b.Name, q.Name, blk.BlockID, cos, backends.EmbedEquivalenceThreshold)
 		}
 		return rowSpaceSame, "beside " + q.Name + " on block " + blk.BlockID
+	}
+	if wireErr != "" {
+		return rowSpaceUnmade, wireErr
 	}
 	return rowSpaceUnmade, "no block it may see was stored by another configuration, and no checked row may see a block it may see"
 }
