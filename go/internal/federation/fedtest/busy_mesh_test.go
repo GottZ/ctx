@@ -380,7 +380,8 @@ func TestBusyMeshHeaderStrippingProxy(t *testing.T) {
 		// Nothing in the headers bounds the circle: the count of proxied
 		// calls is how many fit into the entry's attempt timeout (measured
 		// 2 370–3 368 for 3 requests, against 2 860–3 924 with busy as a
-		// stop — busy failover does not widen it). What the test holds is
+		// stop; an independent run 1 564–3 099 against 1 334–3 122 — no
+		// measurable widening by busy failover). What the test holds is
 		// the bound itself: every request ends within the timeouts of its
 		// entry walk — the first, which starts the circle, with the
 		// timeout of its attempt (a STOP: the mesh's 503; /v1 answers
