@@ -847,17 +847,21 @@ const archiveLockSQL = `SELECT CASE WHEN $1::uuid < $2::uuid
 // The matched neighbour of an archive verdict is read again after the pair's
 // locks (claimArchivePair), in statements of their own, and held to the end
 // of the batch transaction by locks taken without waiting. It must still
-// stand as a candidate: not archived, and superseded by no block other than
-// the checked one — the definition of the check (guardNotSupersededSQL,
-// migration 201) without its second arm. That arm keeps a predecessor
-// another block supersedes as well as the candidate of a block that
-// supersedes it through a pinned link, and the pair rule records that pair
-// clean (checkBlock): no archive verdict names it. One the claim meets
-// anyway — a pin committed between the snapshot of checkBlock's statement
-// and the later one of the function's search on the index route — is refused
-// as superseded, and the next run records the pair clean. Every way a block
-// becomes superseded goes through one of three locks, so the read holds to
-// the commit:
+// stand as a candidate: not archived, superseded by no block other than the
+// checked one — the definition of the check (guardNotSupersededSQL,
+// migration 201) without its second arm — and joined to the checked block by
+// no pinned supersedes link in either direction, the pair the pair rule
+// records clean (issue #197, checkBlock). The check answers such a pair
+// clean, and the second arm keeps a predecessor another block supersedes as
+// well only through such a link, so no archive verdict names a pinned pair;
+// the claim meets one only when the pin commits after the snapshot the check
+// read the pair in — a person's confirm during the run, or a pin committed
+// between the snapshot of checkBlock's statement and the later one of the
+// function's search on the index route. It refuses it, and the next run
+// records the pair clean (issue #648). Every way a block becomes superseded,
+// and every pin on the pair but a declaration's (which the checked block's
+// row lock keeps out, below), goes through one of three locks, so the read
+// holds to the commit:
 //
 //   - archiveNeighbourSQL locks the neighbour's row FOR SHARE: the
 //     supersedes reconcile locks its target FOR NO KEY UPDATE (a
@@ -868,35 +872,54 @@ const archiveLockSQL = `SELECT CASE WHEN $1::uuid < $2::uuid
 //     exclusively (store.LockSupersedesGuesses), also for a link whose
 //     weighted confidence stays below the reconcile's;
 //   - archiveNeighbourLinksSQL takes the key-share lock of every supersedes
-//     link into the neighbour: the confirm of a link (pinning it) locks the
-//     link row FOR UPDATE, without touching the neighbour's row.
+//     link into the neighbour, the checked block's own among them, and of the
+//     neighbour's supersedes link to the checked block: the confirm of a link
+//     (pinning it) locks the link row FOR UPDATE, without touching either
+//     block's row. A declaration on the pair locks the checked block's row
+//     (its written row, or its target) FOR NO KEY UPDATE, which the pick (and
+//     the verdict pass's row lock) holds: it waits for the commit.
 //
 // A lock another transaction holds (a writer of the row, a dream batch of the
-// scope, a confirm in flight) and a neighbour superseded by then leave the
-// block pending: the next run checks it on what that transaction left,
-// without the neighbour once it is superseded. Other runs archiving against
-// the same neighbour take the same shared locks and go on side by side. A
-// writer of these rows waits for the batch's commit, as a writer of a picked
-// block does; the run itself waits for nobody.
+// scope, a confirm in flight) and a neighbour superseded or a pair pinned by
+// then leave the block pending: the next run checks it on what that
+// transaction left, without the neighbour once it is superseded, and records
+// a pinned pair clean. Other runs archiving against the same neighbour take
+// the same shared locks and go on side by side. A writer of these rows waits
+// for the batch's commit, as a writer of a picked block does; the run itself
+// waits for nobody.
 var (
 	archiveNeighbourSQL = `SELECT scope, superseded_by IS NULL OR superseded_by = $2::uuid
 	  FROM context_blocks
 	 WHERE id = $1::uuid AND NOT is_archived
 	   FOR SHARE SKIP LOCKED`
 	archiveNeighbourGuessSQL = `SELECT pg_try_advisory_xact_lock_shared(hashtext('ctx:supersedes-guess'), hashtext($1::text))`
+	// The links it reads: every supersedes link into the neighbour ($1), and
+	// the neighbour's supersedes link to the checked block ($2) — the primary
+	// key (source, target) holds at most one. It answers whether it holds them
+	// all, whether one from another live block of the neighbour's scope hides
+	// it, and whether one between the two blocks is pinned, in either
+	// direction: the pair rule's link (guardCheckSQL), which reads no state
+	// of either block.
 	archiveNeighbourLinksSQL = `WITH held AS (
-	    SELECT dl.source_block_id, dl.relationship, dl.raw_confidence, dl.pinned
+	    SELECT dl.source_block_id, dl.target_block_id, dl.relationship, dl.raw_confidence, dl.pinned
 	      FROM context_dream_links dl
-	     WHERE dl.target_block_id = $1::uuid AND dl.relationship = 'supersedes'
+	     WHERE dl.relationship = 'supersedes'
+	       AND (dl.target_block_id = $1::uuid OR (dl.source_block_id = $1::uuid AND dl.target_block_id = $2::uuid))
 	       FOR KEY SHARE SKIP LOCKED)
-	SELECT (SELECT count(*) FROM held) = (SELECT count(*) FROM context_dream_links
-	                                       WHERE target_block_id = $1::uuid AND relationship = 'supersedes'),
+	SELECT (SELECT count(*) FROM held) = (SELECT count(*) FROM context_dream_links dl
+	                                       WHERE dl.relationship = 'supersedes'
+	                                         AND (dl.target_block_id = $1::uuid
+	                                              OR (dl.source_block_id = $1::uuid AND dl.target_block_id = $2::uuid))),
 	       EXISTS (SELECT 1 FROM held
 	                 JOIN context_blocks src ON src.id = held.source_block_id
-	                WHERE ` + store.SupersedesHidesSQL("held") + `
+	                WHERE held.target_block_id = $1::uuid
+	                  AND ` + store.SupersedesHidesSQL("held") + `
 	                  AND held.source_block_id <> $2::uuid
 	                  AND NOT src.is_archived
-	                  AND src.scope = $3)`
+	                  AND src.scope = $3),
+	       EXISTS (SELECT 1 FROM held
+	                WHERE held.pinned
+	                  AND (held.source_block_id = $2::uuid OR held.target_block_id = $2::uuid))`
 )
 
 // claimArchivePair makes archive verdicts that share a block mutually
@@ -919,16 +942,18 @@ var (
 // It returns false, and the caller leaves the block pending for the next run,
 // when another transaction holds a conflicting lock (it is deciding an
 // archive that involves one of the two blocks; the decision becomes visible
-// with its commit), when the neighbour no longer stands, or when another
-// block supersedes it by now or a writer holds what could make it superseded
+// with its commit), when the neighbour no longer stands, when another block
+// supersedes it by now or a writer holds what could make it superseded
 // (archiveNeighbourSQL and the two statements after it: migration 201, a
 // superseded block is no candidate, and the next run checks the block
-// without it); why names which, for the log. The reads come AFTER the locks,
-// in statements of their own: the check's snapshot predates them, and an
-// archive or a supersede committed in between is visible only to a later
-// statement — under READ COMMITTED, the isolation the batch transaction runs
-// at (pgxdb.Write opens it with the server default); a snapshot that lasted
-// the whole transaction would read the neighbour as of the batch start. The
+// without it), or when a pinned supersedes link joins the two blocks by now
+// (issue #648: the next run records the pair clean); why names which, for
+// the log. The reads come AFTER the locks, in statements of their own: the
+// check's snapshot predates them, and an archive, a supersede or a pin
+// committed in between is visible only to a later statement — under READ
+// COMMITTED, the isolation the batch transaction runs at (pgxdb.Write opens
+// it with the server default); a snapshot that lasted the whole transaction
+// would read the neighbour as of the batch start. The
 // locks never wait, so they add no edge a lock cycle could run through; they
 // are held to the end of the batch transaction, when its archives become
 // visible (a rolled-back savepoint releases them earlier).
@@ -961,13 +986,15 @@ func claimArchivePair(ctx context.Context, tx pgx.Tx, blockID, matchedID string)
 	if !guess {
 		return false, "a dream batch with a supersedes guess in the neighbour's scope", nil
 	}
-	var allHeld, hidden bool
-	if err := tx.QueryRow(ctx, archiveNeighbourLinksSQL, matchedID, blockID, scope).Scan(&allHeld, &hidden); err != nil {
+	var allHeld, hidden, pinnedPair bool
+	if err := tx.QueryRow(ctx, archiveNeighbourLinksSQL, matchedID, blockID, scope).Scan(&allHeld, &hidden, &pinnedPair); err != nil {
 		return false, "", fmt.Errorf("archive neighbour links: %w", err)
 	}
 	switch {
 	case !allHeld:
-		return false, "a supersedes link into the neighbour held by a writer", nil
+		return false, "a supersedes link into the neighbour or from it to the block held by a writer", nil
+	case pinnedPair:
+		return false, "a pinned supersedes link between the block and the neighbour since the check", nil
 	case hidden:
 		return false, "the neighbour superseded since the check", nil
 	}

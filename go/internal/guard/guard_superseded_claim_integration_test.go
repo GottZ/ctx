@@ -13,9 +13,13 @@
 //     pending, and the run waits for nobody;
 //   - TestGuardSupersedeAfterTheClaimWaitsForTheRun: a supersede that starts
 //     after the claim waits for the run's commit;
+//   - TestGuardOwnPinBetweenCheckAndClaim: a pin on a supersedes link between
+//     the checked block and the neighbour, in either direction, that commits
+//     or is in flight between the check and the archive leaves the block
+//     pending, and the next run records the pair clean (issue #648);
 //   - TestGuardSupersededDefinitionMatchesTheQuery: the check's predicate
 //     excludes, and the claim refuses, exactly the blocks the query side
-//     treats as superseded.
+//     treats as superseded; the claim refuses a pinned pair as well.
 //
 // Fixtures through the production write paths (sp201Fixture,
 // guard_superseded_integration_test.go).
@@ -25,6 +29,7 @@ package guard_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -364,6 +369,201 @@ func TestGuardSupersedeAfterTheClaimWaitsForTheRun(t *testing.T) {
 	}
 }
 
+// rewrite stores a new text of the block of role under its title, in the
+// fixture's scope, and vec as the vector of that text: the block is pending
+// for the guard again with the same id (a content change drops
+// guard_checked_at and marks the old vector stale until the new one).
+func (f *sp201Fixture) rewrite(id string, vec []float32) {
+	f.t.Helper()
+	ctx := context.Background()
+	role := f.roles[id]
+	b, err := store.UpsertBlock(ctx, f.pool, "ep381", sp201Title(role), "second body of "+role, nil, nil,
+		f.scope, true, store.SensitivityWrite{}, "knowledge")
+	if err != nil {
+		f.t.Fatalf("rewrite %s: %v", role, err)
+	}
+	if b.ID != id {
+		f.t.Fatalf("rewrite %s: wrote block %s, want the same block %s", role, b.ID, id)
+	}
+	if err := store.StoreEmbedding(ctx, f.pool, id, "ep381-model", vec); err != nil {
+		f.t.Fatalf("embed %s: %v", role, err)
+	}
+}
+
+// guardTrace reads what the guard left on id: whether the block is pending
+// (live, no guard_checked_at) and how many audit rows of the guard it has —
+// the rows with the thresholds in their metadata, not dream's own (a block
+// that guessed a supersede, or whose guess was resolved, carries those).
+func (f *sp201Fixture) guardTrace(id string) (pending bool, rows int) {
+	f.t.Helper()
+	if err := f.pool.QueryRow(context.Background(),
+		`SELECT NOT is_archived AND (metadata->>'guard_checked_at') IS NULL,
+		        (SELECT count(*)::int FROM context_write_log w WHERE w.block_id = cb.id AND w.metadata ? 'threshold_duplicate')
+		   FROM context_blocks cb WHERE id = $1::uuid`, id).Scan(&pending, &rows); err != nil {
+		f.t.Fatal(err)
+	}
+	return pending, rows
+}
+
+// lastVerdict is verdict for a block the guard may have checked before: its
+// latest audit row of the guard, and the block's guard_status and archive
+// flag.
+func (f *sp201Fixture) lastVerdict(id string) sp201Want {
+	f.t.Helper()
+	var (
+		v sp201Want
+		m string
+	)
+	if err := f.pool.QueryRow(context.Background(),
+		`SELECT coalesce(wl.decision, ''), coalesce(wl.matched_block_id::text, ''), coalesce(cb.guard_status, ''), cb.is_archived
+		   FROM context_blocks cb
+		   LEFT JOIN LATERAL (SELECT w.decision, w.matched_block_id FROM context_write_log w
+		                       WHERE w.block_id = cb.id AND w.metadata ? 'threshold_duplicate'
+		                       ORDER BY w.created_at DESC, w.id DESC LIMIT 1) wl ON true
+		  WHERE cb.id = $1::uuid`, id).Scan(&v.decision, &m, &v.status, &v.archived); err != nil {
+		f.t.Fatalf("verdict of %s: %v", id, err)
+	}
+	v.match = f.roles[m]
+	return v
+}
+
+// link reads the supersedes link src → target: whether it exists and is
+// pinned.
+func (f *sp201Fixture) link(src, target string) (exists, pinned bool) {
+	f.t.Helper()
+	err := f.pool.QueryRow(context.Background(), `SELECT pinned FROM context_dream_links
+		WHERE source_block_id = $1::uuid AND target_block_id = $2::uuid AND relationship = 'supersedes'`,
+		src, target).Scan(&pinned)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, false
+	}
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return true, pinned
+}
+
+// TestGuardOwnPinBetweenCheckAndClaim (issue #648): a pinned supersedes link
+// between the checked block N and its match C, in either direction, makes the
+// pair one the pair rule records clean (issue #197, checkBlock). A person's
+// confirm of a guess on that pair that commits after N's check answered
+// near_duplicate against C, before the claim, or stands at its COMMIT while
+// the run goes on, must not let the run archive N against C: N stays pending
+// without a verdict, the run waits for nobody, and the next run records the
+// pair clean. The guess N → C is dream's own (N newer than C); dream guesses
+// C → N only for a C newer than N, so N is written first and checked, and
+// rewritten with C's vector once C has been checked — pending again, with the
+// audit row of its first check. An unpinned guess on the pair keeps what it
+// did: the run archives N against C.
+func TestGuardOwnPinBetweenCheckAndClaim(t *testing.T) {
+	for i, c := range []struct {
+		name     string
+		reverse  bool // the link is C → N instead of N → C
+		confirm  bool // the guess is confirmed between the check and the claim
+		inFlight bool // the confirm stands at its COMMIT while the run goes on
+	}{
+		{name: "N to C confirmed", confirm: true},
+		{name: "N to C confirm in flight", confirm: true, inFlight: true},
+		{name: "C to N confirmed", reverse: true, confirm: true},
+		{name: "C to N confirm in flight", reverse: true, confirm: true, inFlight: true},
+		{name: "N to C unpinned"},
+		{name: "C to N unpinned", reverse: true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := newSP201Fixture(t, "p648-pin", int64(2060+i))
+			v := epVec(f.rng)
+			var cid, n string
+			if c.reverse {
+				n = f.write("N", "knowledge", epVec(f.rng))
+				f.run(guard.SearchDefaultForTest)
+				cid = f.write("C", "knowledge", v)
+				f.run(guard.SearchDefaultForTest)
+				f.mustGuess(cid, n, 0.5, 1)
+				f.rewrite(n, v)
+			} else {
+				cid = f.write("C", "knowledge", v)
+				f.run(guard.SearchDefaultForTest)
+				n = f.write("N", "knowledge", v)
+				f.mustGuess(n, cid, 0.5, 1)
+			}
+			src, target := n, cid
+			if c.reverse {
+				src, target = cid, n
+			}
+			if exists, pinned := f.link(src, target); !exists || pinned {
+				t.Fatalf("fixture: the guess %s → %s exists=%v pinned=%v, want an unpinned guess",
+					f.roles[src], f.roles[target], exists, pinned)
+			}
+			pending, before := f.guardTrace(n)
+			if !pending {
+				t.Fatalf("fixture: N is not pending before the run: %s", f.lastVerdict(n))
+			}
+
+			if !c.confirm {
+				if processed, _ := f.run(guard.SearchIndexForTest); processed != 1 {
+					t.Fatalf("the run processed %d, want N", processed)
+				}
+				if got, want := f.lastVerdict(n), (sp201Want{"near_duplicate", "C", "archived_dup", true}); got != want {
+					t.Errorf("N beside an unpinned guess %s → %s: %s, want %s", f.roles[src], f.roles[target], got, want)
+				}
+				return
+			}
+
+			run := f.standAt("ctx_guard_check", n, false, guard.SearchIndexForTest)
+			pool := f.pool
+			var hold *testdb.CommitHold
+			if c.inFlight {
+				pool, hold = testdb.HoldCommitPool(t, f.dsn, func(sql string) bool { return strings.Contains(sql, "SET pinned = true") })
+			}
+			// Registered after the writer's pool and hold: runs before their
+			// cleanups, so a test that fails while the run stands lets it go
+			// before the writer's pool waits for its connection.
+			t.Cleanup(run.release)
+			actDone := make(chan error, 1)
+			go func() { actDone <- f.confirm(pool, src, target) }()
+			if hold != nil {
+				hold.Wait(t)
+			} else {
+				select {
+				case err := <-actDone:
+					if err != nil {
+						t.Fatalf("confirm %s → %s: %v", f.roles[src], f.roles[target], err)
+					}
+				case <-time.After(10 * time.Second):
+					t.Fatal("the confirm waits for the standing guard run")
+				}
+			}
+			r := run.finish(t)
+			if hold != nil {
+				hold.Release()
+				if err := <-actDone; err != nil {
+					t.Fatalf("confirm %s → %s (in flight): %v", f.roles[src], f.roles[target], err)
+				}
+			}
+			if r.err != nil {
+				t.Fatalf("guard run: %v", r.err)
+			}
+			if r.n != 0 || r.deferred != 1 {
+				t.Errorf("the run that met the pin of %s → %s processed %d and deferred %d, want 0 and 1",
+					f.roles[src], f.roles[target], r.n, r.deferred)
+			}
+			if pending, rows := f.guardTrace(n); !pending || rows != before {
+				t.Errorf("N after the run that met the pin of %s → %s: %s, pending %v, %d new audit rows of the guard (processed %d), want pending without a new verdict",
+					f.roles[src], f.roles[target], f.lastVerdict(n), pending, rows-before, r.n)
+			}
+			if exists, pinned := f.link(src, target); !exists || !pinned {
+				t.Fatalf("the link %s → %s after the confirm: exists=%v pinned=%v, want pinned", f.roles[src], f.roles[target], exists, pinned)
+			}
+			if processed, _ := f.run(guard.SearchDefaultForTest); processed != 1 {
+				t.Fatalf("next run processed %d, want N", processed)
+			}
+			if got, want := f.lastVerdict(n), (sp201Want{"clean", "C", "clean", false}); got != want {
+				t.Errorf("N after the next run: %s, want %s (the pinned pair)", got, want)
+			}
+		})
+	}
+}
+
 // TestGuardSupersededDefinitionMatchesTheQuery: over targets in every state a
 // supersede can leave, the check's candidate predicate (guardNotSupersededSQL,
 // the text of ctx_guard_check since migration 201) excludes a target for a
@@ -372,7 +572,9 @@ func TestGuardSupersedeAfterTheClaimWaitsForTheRun(t *testing.T) {
 // of its scope other than the checked block, and the checked block does not
 // supersede it through a pinned link (the pair rule's link, issue #197); the
 // archive claim refuses exactly the targets superseded by another block,
-// with or without that link — no archive verdict names such a pair.
+// with or without that link, and the targets joined to the checked block by
+// a pinned supersedes link in either direction (issue #648) — no archive
+// verdict names such a pair.
 func TestGuardSupersededDefinitionMatchesTheQuery(t *testing.T) {
 	f := newSP201Fixture(t, "sp201-def", 2050)
 	ctx := context.Background()
@@ -488,6 +690,17 @@ func TestGuardSupersededDefinitionMatchesTheQuery(t *testing.T) {
 		}
 		return n
 	})
+	// The pair rule's link the other way round (issue #648): the target
+	// declares that it supersedes its checked block. Nothing supersedes the
+	// target, so the check keeps it, and the claim refuses the pinned pair.
+	add("declaring its checked block superseded", false, func(c string) string {
+		x := f.write("X superseded by its target", "knowledge", epVec(f.rng))
+		f.mustDeclare("T declaring its checked block superseded", "knowledge", x, nil)
+		if exists, pinned := f.link(c, x); !exists || !pinned {
+			t.Fatalf("fixture: the declaration T → X exists=%v pinned=%v, want a pinned link from the target", exists, pinned)
+		}
+		return x
+	})
 	checked := f.write("X unrelated", "knowledge", epVec(f.rng))
 
 	ids := make([]string, len(targets))
@@ -522,14 +735,17 @@ func TestGuardSupersededDefinitionMatchesTheQuery(t *testing.T) {
 	}
 	// The pair rule's link (issue #197): x supersedes the target through a
 	// pinned link. The check keeps such a target x's candidate even where
-	// another block supersedes it as well, and records the pair clean; the
-	// claim, which only an archive verdict reaches, refuses it like every
-	// target another block supersedes.
-	pinnedFrom := func(tg target, x string) bool {
+	// another block supersedes it as well, and records the pair clean. The
+	// claim, which only an archive verdict reaches, refuses every target
+	// another block supersedes, and every pair the rule records clean: a
+	// pinned supersedes link between x and the target in either direction
+	// (issue #648; the check records such a pair clean, so the claim meets
+	// one only when the pin commits after the check).
+	pinned := func(src, dst string) bool {
 		var out bool
 		if err := f.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM context_dream_links
 			WHERE source_block_id = $1::uuid AND target_block_id = $2::uuid AND relationship = 'supersedes' AND pinned)`,
-			x, tg.id).Scan(&out); err != nil {
+			src, dst).Scan(&out); err != nil {
 			t.Fatal(err)
 		}
 		return out
@@ -572,8 +788,8 @@ func TestGuardSupersededDefinitionMatchesTheQuery(t *testing.T) {
 				continue
 			}
 			want := querySide(tg, x)
-			pair := pinnedFrom(tg, x)
-			t.Logf("%s, checked by %s: superseded=%v, pinned pair=%v", name, f.roles[x], want, pair)
+			pair, back := pinned(x, tg.id), pinned(tg.id, x)
+			t.Logf("%s, checked by %s: superseded=%v, pinned pair=%v, pinned back=%v", name, f.roles[x], want, pair, back)
 			if x == checked && want != tg.want {
 				t.Errorf("%s: the query side reads it superseded=%v, the fixture means %v", name, want, tg.want)
 			}
@@ -586,8 +802,9 @@ func TestGuardSupersededDefinitionMatchesTheQuery(t *testing.T) {
 				t.Errorf("%s, checked by %s: the check excludes it=%v, the query side reads it superseded=%v, pinned pair=%v",
 					name, f.roles[x], got, want, pair)
 			}
-			if got := claimed(tg, x); got == want {
-				t.Errorf("%s, checked by %s: the claim takes it=%v, superseded=%v", name, f.roles[x], got, want)
+			if got := claimed(tg, x); got != (!want && !pair && !back) {
+				t.Errorf("%s, checked by %s: the claim takes it=%v, superseded=%v, pinned pair=%v, pinned back=%v",
+					name, f.roles[x], got, want, pair, back)
 			}
 		}
 	}
