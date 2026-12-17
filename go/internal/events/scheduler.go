@@ -3049,6 +3049,7 @@ func (s *Scheduler) backfillStep(ctx context.Context, router *dream.Router, cfg 
 	var (
 		tail    txTail
 		outcome backfillOutcome
+		refused spaceRefusal
 	)
 	err = pgxdb.Write(ctx, s.pool, pgxdb.Stages{Begin: "backfill: begin tx"}, func(tx pgx.Tx) error {
 		blockID, title, content, sens, scope, err := lockBackfillPick(ctx, tx, classes)
@@ -3160,12 +3161,17 @@ func (s *Scheduler) backfillStep(ctx context.Context, router *dream.Router, cfg 
 			})
 		}
 
-		// StoreEmbedding within tx (pgxdb.Execer: pgx.Tx satisfies it too).
+		// StoreEmbeddingFrom within tx (pgxdb.Execer: pgx.Tx satisfies it too).
 		// Atomic with the FOR UPDATE SKIP LOCKED pick: lock holds until commit.
 		// Model is the ACTUALLY SERVING backend's role model (served, not the
-		// configured/requested one — W04-1 provenance).
-		if err := store.StoreEmbedding(ctx, tx, blockID, served.ModelFor(role).Model, vec); err != nil {
-			return fmt.Errorf("backfill: store: %w", err)
+		// configured/requested one — W04-1 provenance), as this instance's
+		// snapshot names it. A confirm or rollback that committed before the
+		// pick, its NOTIFY not yet seen here, moved the serving column to
+		// another model (harrier W1d): the write is refused, the pick rolls
+		// back without a memo (the block is not at fault), and the pool is
+		// reloaded below so that the next cycle embeds with the rows' model.
+		if err := refused.write(ctx, tx, blockID, store.EmbeddingSourceOf(served, role), vec); err != nil {
+			return err
 		}
 
 		outcome = backfillEmbedded
@@ -3174,6 +3180,7 @@ func (s *Scheduler) backfillStep(ctx context.Context, router *dream.Router, cfg 
 		})
 	})
 	if errors.Is(err, errPickReleased) {
+		refused.reload(ctx, router.Pool)
 		return backfillIdle, nil
 	}
 	if err != nil {
@@ -3182,3 +3189,99 @@ func (s *Scheduler) backfillStep(ctx context.Context, router *dream.Router, cfg 
 	tail.done()
 	return outcome, nil
 }
+
+// spaceRefusal carries a vector write of the backfill that the serving space
+// check refused (store.ErrServingSpaceMoved) out of the pick's transaction,
+// whose end it has to wait for: the pool reload runs after the rollback.
+type spaceRefusal struct {
+	block string
+	err   error
+}
+
+// write stores the backfilled vector in the pick's transaction. A refusal of
+// the serving space releases the pick (errPickReleased: rolled back, no memo
+// — the block is not at fault) and is kept for reload.
+func (r *spaceRefusal) write(ctx context.Context, tx pgx.Tx, blockID string, src store.EmbeddingSource, vec []float32) error {
+	err := store.StoreEmbeddingFrom(ctx, tx, blockID, src, vec)
+	switch {
+	case errors.Is(err, store.ErrServingSpaceMoved):
+		r.block, r.err = blockID, err
+		return errPickReleased
+	case err != nil:
+		return fmt.Errorf("backfill: store: %w", err)
+	}
+	return nil
+}
+
+// reload reloads bpool after a refused write (ReloadAfterSpaceMoved); nothing
+// without one.
+func (r *spaceRefusal) reload(ctx context.Context, bpool *backends.Pool) {
+	if r.err != nil {
+		ReloadAfterSpaceMoved(ctx, bpool, "scheduler: backfill", r.block, r.err)
+	}
+}
+
+// ReloadAfterSpaceMoved handles a vector write refused with
+// store.ErrServingSpaceMoved (harrier W1d): the swap of a confirm or a
+// rollback committed after the caller chose its backend from bpool's
+// snapshot, so the snapshot is older than the swap. Its reload — normally the
+// NOTIFY's — starts here at once, in the background: an instance whose
+// notification is late or lost would otherwise embed and be refused until it
+// arrives. The refused writer does not wait for it (a request holds nothing
+// for it), and the reload does not end with the writer's context (a client
+// that went away must not take the instance's reload with it).
+//
+// Refusals of one pool share one drain (spaceReload): Pool.Reload queues
+// reloads one behind the other rather than merging them, so a burst of
+// refusals in the window would each queue a reload. A refusal while the drain
+// runs marks one more reload instead — never none: a reload that read before
+// a second swap (a rollback right after a confirm) is followed by one that
+// reads after it.
+func ReloadAfterSpaceMoved(ctx context.Context, bpool *backends.Pool, who, blockID string, refused error) {
+	if bpool == nil {
+		slog.Warn(who+": the serving vector column holds another model than this instance's pool snapshot chose — vector discarded, block stays pending",
+			"block_id", blockID, "error", refused)
+		return
+	}
+	v, _ := spaceReloads.LoadOrStore(bpool, new(spaceReload))
+	r := v.(*spaceReload)
+	r.pending.Store(true)
+	if !r.running.CompareAndSwap(false, true) {
+		slog.Info(who+": the serving vector column holds another model than this instance's pool snapshot chose — vector discarded, block stays pending, the pool reload in flight runs once more",
+			"block_id", blockID, "error", refused)
+		return
+	}
+	slog.Warn(who+": the serving vector column holds another model than this instance's pool snapshot chose — vector discarded, pool reloads, block stays pending",
+		"block_id", blockID, "error", refused)
+	go r.drain(context.WithoutCancel(ctx), bpool, who)
+}
+
+// spaceReload is the reload drain of one backend pool: running while a drain
+// goroutine owns it, pending while a refusal waits for a reload that starts
+// after it.
+type spaceReload struct {
+	running atomic.Bool
+	pending atomic.Bool
+}
+
+// drain reloads bpool as long as refusals are pending. A refusal that comes
+// between the drain's last look and its end left its mark while the drain
+// still ran: the drain takes it up again, unless that refusal's own call
+// already started the next drain.
+func (r *spaceReload) drain(ctx context.Context, bpool *backends.Pool, who string) {
+	for {
+		for r.pending.Swap(false) {
+			if err := bpool.Reload(ctx); err != nil {
+				slog.Warn(who+": pool reload after a refused vector failed — the next refusal or the NOTIFY reload retries", "error", err)
+			}
+		}
+		r.running.Store(false)
+		if !r.pending.Load() || !r.running.CompareAndSwap(false, true) {
+			return
+		}
+	}
+}
+
+// spaceReloads holds the reload drain of each backend pool
+// (*backends.Pool → *spaceReload).
+var spaceReloads sync.Map
