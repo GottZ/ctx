@@ -20,6 +20,7 @@ package events
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -287,7 +288,11 @@ func TestEmbedSwapWindow_Integration(t *testing.T) {
 
 	// One instance, the swap starts while the backfill holds its pick: the
 	// swap waits for the commit, the vector is written for the column it
-	// was chosen for and moves with it. No refusal, no deadlock.
+	// was chosen for and moves with it. No refusal, no deadlock. The block of
+	// the confirm is one written after the watermark: since the swap holds
+	// the arms' rounds back before its completeness re-check (issue #666),
+	// the round's vector of a block from before the watermark is in that
+	// re-check (pick_held_across_confirm_before_the_watermark below).
 	for _, dir := range []string{"confirm", "rollback"} {
 		t.Run("pick_held_across_"+dir, func(t *testing.T) {
 			pool, s := world(t)
@@ -300,7 +305,11 @@ func TestEmbedSwapWindow_Integration(t *testing.T) {
 				}
 				oldModel, newModel = migToModel, migFromModel
 			}
-			seedPendingBlock(t, pool, "w1d held "+dir, time.Hour)
+			age := time.Hour
+			if dir == "confirm" {
+				age = -time.Hour // written after the watermark
+			}
+			seedPendingBlock(t, pool, "w1d held "+dir, age)
 			poolB := loadedPool(t, pool)
 			swapErr := make(chan error, 1)
 			var once sync.Once
@@ -347,4 +356,50 @@ func TestEmbedSwapWindow_Integration(t *testing.T) {
 			}
 		})
 	}
+
+	// The same with a block from before the watermark that had no vector
+	// yet: the swap holds the arms' rounds back first (issue #666), so the
+	// round commits the old model's vector before the completeness re-check,
+	// which then finds that block without its new-space vector and refuses
+	// the confirm (before, it ran ahead of the round's commit and the vector
+	// moved to embedding_old, leaving the block without a serving vector).
+	// Nothing is swapped; the arm migrates the block and the confirm is made
+	// again.
+	t.Run("pick_held_across_confirm_before_the_watermark", func(t *testing.T) {
+		pool, s := world(t)
+		defer es.setHook(nil)
+		migID := seedSwapWindowReady(t, pool, es.srv.URL)
+		seedPendingBlock(t, pool, "w1d held before the watermark", time.Hour)
+		poolB := loadedPool(t, pool)
+		swapErr := make(chan error, 1)
+		var once sync.Once
+		es.setHook(func(string) {
+			once.Do(func() {
+				go func() {
+					_, err := ConfirmEmbedMigration(context.Background(), pool, backends.NewPool(pool, nil), migID)
+					swapErr <- err
+				}()
+				waitForLockWaiter(t, pool)
+			})
+		})
+		embedded, err := s.backfillOneEmbedding(ctx, backfillRouter(poolB, d), cfg, nil)
+		if err != nil || !embedded {
+			t.Fatalf("backfill with the pick held: embedded=%v err=%v, want embedded (the swap waited for it)", embedded, err)
+		}
+		select {
+		case err := <-swapErr:
+			if !errors.Is(err, ErrConfirmIncomplete) {
+				t.Fatalf("confirm after the held pick of a block from before the watermark: %v; want ErrConfirmIncomplete", err)
+			}
+		case <-time.After(30 * time.Second):
+			t.Fatal("confirm did not finish within 30 s")
+		}
+		if st := readMigrationRow(t, pool, migID); st.Status != "verifying" {
+			t.Fatalf("status after the refused confirm = %s, want verifying", st.Status)
+		}
+		onlyServing(t, pool, migFromModel, "after the refused confirm")
+		if columnExistsT(t, pool, "embedding_old") {
+			t.Fatal("embedding_old exists after the refused confirm: the swap wrote something")
+		}
+	})
 }

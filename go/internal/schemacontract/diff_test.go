@@ -357,3 +357,45 @@ func TestDiff_HypertableMismatch_BothDirections(t *testing.T) {
 		t.Errorf("expected definition_drift for table:context_access_log, got %+v", byObject)
 	}
 }
+
+// TestDiff_RestoreHashIsTheDeclaredDefinition (issue #666, point 6): a live
+// index or trigger whose hash is the manifest's restore_hash is the declared
+// object, as the def_hash is; any third hash is definition_drift, also where
+// the manifest carries a restore_hash.
+func TestDiff_RestoreHashIsTheDeclaredDefinition(t *testing.T) {
+	m := Manifest{
+		Indexes:  map[string]IndexSpec{"idx_a": {DefHash: "built", RestoreHash: "restored"}, "idx_b": {DefHash: "built"}},
+		Triggers: map[string]TriggerSpec{"t.trg_a": {DefHash: "built", RestoreHash: "restored"}, "t.trg_b": {DefHash: "built"}},
+	}
+	for _, c := range []struct {
+		name      string
+		live      string
+		wantDrift bool
+	}{
+		{"as_built", "built", false},
+		{"as_restored", "restored", false},
+		{"changed", "other", true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			live := LiveSnapshot{
+				Indexes:  map[string]IndexSpec{"idx_a": {DefHash: c.live}, "idx_b": {DefHash: "built"}},
+				Triggers: map[string]TriggerSpec{"t.trg_a": {DefHash: c.live}, "t.trg_b": {DefHash: "built"}},
+			}
+			drifts := Diff(m, live)
+			if c.wantDrift != (len(drifts) == 2) || (!c.wantDrift && len(drifts) != 0) {
+				t.Fatalf("live hash %q: drifts %+v, want drift %v on both objects", c.live, drifts, c.wantDrift)
+			}
+			for _, d := range drifts {
+				if d.Class != ClassDefinitionDrift {
+					t.Errorf("drift %+v, want definition_drift", d)
+				}
+			}
+		})
+	}
+	// An object without a restore_hash does not take the empty string.
+	live := LiveSnapshot{Indexes: map[string]IndexSpec{"idx_a": {DefHash: "built"}, "idx_b": {DefHash: ""}},
+		Triggers: map[string]TriggerSpec{"t.trg_a": {DefHash: "built"}, "t.trg_b": {DefHash: ""}}}
+	if drifts := Diff(m, live); len(drifts) != 2 {
+		t.Errorf("an empty live hash against an object without restore_hash: drifts %+v, want 2", drifts)
+	}
+}

@@ -1371,6 +1371,13 @@ as it was (a condition inside a `DO` block, the wording of a `RAISE WARNING`) st
 a different manifest — that field and nothing else — and there is always something to
 stage.
 
+The generator also deparses every index and trigger a second time, on an empty copy of its
+table in a transaction it rolls back, and records that form as `restore_hash` where it
+differs from the first: it is the form a `pg_restore` makes, which the contract takes as
+the declared one too (issue #666). `TestManifestRestoreHashes` (integration) refuses a
+checked-in manifest whose `restore_hash` entries are not what a restore makes, so a
+migration that adds such an object is caught by the regeneration it needs anyway.
+
 Regenerate after every change to `go/migrations/*.sql`, comments included (a comment
 inside a function body is part of the definition the contract hashes):
 

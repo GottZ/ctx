@@ -153,7 +153,8 @@ func embedMigrationCmd(getClient func() (*Client, error)) *cobra.Command {
   ctx admin embed-migration status --exact
   ctx admin embed-migration pause
   ctx admin embed-migration confirm
-  ctx admin embed-migration rollback --reason "recall regression on large stratum"`,
+  ctx admin embed-migration rollback --reason "recall regression on large stratum"
+  ctx admin embed-migration rollback --id 01a283ca-0000-7000-8000-000000000000 --reason "recall regression"`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runEmbedMigrationStatus(getClient, "", false, false)
 		},
@@ -240,16 +241,20 @@ func embedMigrationRegisterCmd(getClient func() (*Client, error)) *cobra.Command
 	var matryoshka bool
 	cmd := &cobra.Command{
 		Use:   "register <model>",
-		Short: "Register an embedding model with its instruction prefixes (insert only)",
+		Short: "Register an embedding model with its instruction prefixes (or correct a registered model's quantization and notes)",
 		Long: "Register an embedding model in context_embed_models: the model string the backends send, its dimensions and\n" +
 			"the instruction prefixes ctx puts in front of a search query and of a document before they are embedded.\n" +
 			"Without --query-prefix / --document-prefix that side keeps ctx's built-in prefix; an empty value sends the text\n" +
-			"without a prefix. A registered model is never changed: its prefixes are part of its vector space. Prefixes for\n" +
-			"a model an embed row already serves are refused — its stored vectors were made with the built-in ones.",
+			"without a prefix. A registered model's identity is never changed: its prefixes are part of its vector space. Prefixes for\n" +
+			"a model an embed row already serves are refused — its stored vectors were made with the built-in ones.\n" +
+			"Named with its identity as registered (family, dimensions, --matryoshka, prefixes), a registered model gets the\n" +
+			"--quantization and --notes given written instead: they describe the model, ctx reads neither.",
 		Example: `  ctx admin embed-migration register harrier-oss-v1-0.6b --family harrier --native-dims 1024 --stored-dims 1024 \
       --quantization Q8_0 \
       --query-prefix $'Instruct: Given a web search query, retrieve relevant passages that answer the query\nQuery: ' \
-      --document-prefix ''`,
+      --document-prefix ''
+  ctx admin embed-migration register qwen3-embedding-8b --family qwen3-embedding --native-dims 4096 --stored-dims 1024 \
+      --matryoshka --quantization Q8_0`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			data := map[string]any{
@@ -278,15 +283,24 @@ func embedMigrationRegisterCmd(getClient func() (*Client, error)) *cobra.Command
 						ModelKey       string  `json:"model_key"`
 						QueryPrefix    *string `json:"query_prefix"`
 						DocumentPrefix *string `json:"document_prefix"`
+						Quantization   *string `json:"quantization"`
 					} `json:"model"`
-					Warnings []string `json:"warnings"`
+					Corrected bool     `json:"corrected"`
+					Warnings  []string `json:"warnings"`
 				}
 				if err := json.Unmarshal(resp, &r); err != nil {
 					PrintJSON(resp)
 					return nil //nolint:nilerr // raw already printed
 				}
-				fmt.Printf("registered %s\n  query prefix:    %s\n  document prefix: %s\n",
+				verb := "registered"
+				if r.Corrected {
+					verb = "corrected"
+				}
+				fmt.Printf("%s %s\n  query prefix:    %s\n  document prefix: %s\n", verb,
 					sanitizeTerminal(r.Model.ModelKey), quotedPrefix(r.Model.QueryPrefix), quotedPrefix(r.Model.DocumentPrefix))
+				if r.Model.Quantization != nil {
+					fmt.Printf("  quantization:    %s\n", sanitizeTerminal(*r.Model.Quantization))
+				}
 				for _, w := range r.Warnings {
 					fmt.Printf("warning: %s\n", w)
 				}
@@ -613,7 +627,7 @@ func embedMigrationTransitionCmd(getClient func() (*Client, error), action, shor
 		},
 	}
 	if action != "purge" {
-		cmd.Flags().StringVar(&id, "id", "", "target migration id (default: the active one)")
+		cmd.Flags().StringVar(&id, "id", "", idFlagHelp(action))
 	}
 	if action == "confirm" {
 		cmd.Flags().BoolVar(&sameWeights, "same-weights", false, sameWeightsFlagHelp)
@@ -678,6 +692,8 @@ func renderConfirmTable(resp []byte) error {
 		GatewayAliases       []gatewayAliasView `json:"gateway_aliases"`
 		TenantEmbedRows      []string           `json:"tenant_embed_rows"`
 		Warnings             []string           `json:"warnings"`
+		CentroidsCleared     int64              `json:"centroids_cleared"`
+		NextSteps            []string           `json:"next_steps"`
 	}
 	if err := json.Unmarshal(resp, &r); err != nil {
 		PrintJSON(resp)
@@ -689,6 +705,7 @@ func renderConfirmTable(resp []byte) error {
 	_, _ = fmt.Fprintf(w, "post_watermark_pending:\t%d\n", r.PostWatermarkPending)
 	_, _ = fmt.Fprintf(w, "sweep_cleared:\t%d\n", r.SweepCleared)
 	_, _ = fmt.Fprintf(w, "memos_copied:\t%d\n", r.MemosCopied)
+	_, _ = fmt.Fprintf(w, "centroids_cleared:\t%d\n", r.CentroidsCleared)
 	_, _ = fmt.Fprintf(w, "flipped_backends:\t%s\n", sanitizeTerminal("["+strings.Join(r.FlippedBackends, " ")+"]"))
 	if len(r.TenantEmbedRows) > 0 {
 		_, _ = fmt.Fprintf(w, "tenant_embed_rows:\t%s\n", sanitizeTerminal(strings.Join(r.TenantEmbedRows, ", ")))
@@ -697,6 +714,9 @@ func renderConfirmTable(resp []byte) error {
 	printGatewayAliases(os.Stdout, r.GatewayAliases)
 	for _, warning := range r.Warnings {
 		_, _ = fmt.Fprintf(os.Stdout, "warning: %s\n", sanitizeTerminal(warning))
+	}
+	for _, step := range r.NextSteps {
+		_, _ = fmt.Fprintf(os.Stdout, "next: %s\n", sanitizeTerminal(step))
 	}
 	return nil
 }
@@ -738,8 +758,19 @@ func embedMigrationReasonCmd(getClient func() (*Client, error), action, short st
 		},
 	}
 	cmd.Flags().StringVar(&reason, "reason", "", "operator reason (mandatory)")
-	cmd.Flags().StringVar(&id, "id", "", "target migration id (default: the active one)")
+	cmd.Flags().StringVar(&id, "id", "", idFlagHelp(action))
 	return cmd
+}
+
+// idFlagHelp is the help of an action's --id: rollback and cleanup act on a
+// confirmed migration and take the newest confirmed one when no migration is
+// active (issue #666, point 2); the confirm's and the rollback's answer print
+// the id.
+func idFlagHelp(action string) string {
+	if action == "rollback" || action == "cleanup" {
+		return "target migration id (default: the active one, else the newest confirmed one — the confirm printed its id)"
+	}
+	return "target migration id (default: the active one)"
 }
 
 func embedMigrationFailuresCmd(getClient func() (*Client, error)) *cobra.Command {
