@@ -26,13 +26,19 @@ func TestSettingsReloadAfterARegisterWriteIsRetried(t *testing.T) {
 		settingsReload, settingsRetryBase = prev, base
 	}(settingsReload, settingsRetryBase)
 	settingsRetryBase = 10 * time.Millisecond
-	settingsReload = func(context.Context, *pgxpool.Pool, *config.Store) error {
+	// Only this handler's reloads count: a listener another test of the
+	// package left running calls the same seam.
+	st := config.NewStore(&config.Config{})
+	settingsReload = func(_ context.Context, _ *pgxpool.Pool, got *config.Store) error {
+		if got != st {
+			return nil
+		}
 		if calls.Add(1) <= 2 {
 			return errors.New("database hiccup")
 		}
 		return nil
 	}
-	h := NewSettingsWriteHandler(nil, config.NewStore(&config.Config{}), nil, nil)
+	h := NewSettingsWriteHandler(nil, st, nil, nil)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	if err := h.HandleNotification(ctx, &pgconn.Notification{Payload: `{"entity":"context_embed_models","op":"UPDATE"}`}, nil); err != nil {
@@ -61,13 +67,17 @@ func TestBlocktypesReloadAfterARestampIsRetried(t *testing.T) {
 		blocktypesReload, settingsRetryBase = prev, base
 	}(blocktypesReload, settingsRetryBase)
 	settingsRetryBase = 10 * time.Millisecond
-	blocktypesReload = func(context.Context, *blocktype.Registry, *pgxpool.Pool) error {
+	reg := blocktype.NewRegistry()
+	blocktypesReload = func(_ context.Context, got *blocktype.Registry, _ *pgxpool.Pool) error {
+		if got != reg {
+			return nil // another test's listener
+		}
 		if calls.Add(1) <= 2 {
 			return errors.New("database hiccup")
 		}
 		return nil
 	}
-	h := NewSettingsWriteHandler(nil, config.NewStore(&config.Config{}), nil, blocktype.NewRegistry())
+	h := NewSettingsWriteHandler(nil, config.NewStore(&config.Config{}), nil, reg)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	if err := h.HandleNotification(ctx, &pgconn.Notification{Payload: `{"entity":"context_block_types","op":"UPDATE","scope":"_global"}`}, nil); err != nil {
