@@ -218,6 +218,8 @@ func embedMigrationMechErr(w http.ResponseWriter, r *http.Request, action string
 		errors.Is(err, events.ErrRollbackNextDataPresent),
 		errors.Is(err, events.ErrCleanupNotDone),
 		errors.Is(err, events.ErrCleanupOldResourcesMissing),
+		errors.Is(err, events.ErrConfirmModelNotCalibrated),
+		errors.Is(err, events.ErrConfirmCosineEnv),
 		errors.Is(err, events.ErrCutoverBackendPoolRequired):
 		status = http.StatusBadRequest
 	}

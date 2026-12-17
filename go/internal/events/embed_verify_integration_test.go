@@ -349,6 +349,12 @@ func TestEmbedVerify_Integration(t *testing.T) {
 	t.Run("green_clean_five_sections", func(t *testing.T) {
 		defer resetMigrationFixture(t, pool)
 		migID := seedMigrationRow(t, pool, "verifying")
+		// The guard stage compares with to_model's own thresholds
+		// (migration 202), not with the serving model's.
+		if err := embedmigration.SetCalibration(ctx, pool, migToModel, &embedmigration.Calibration{
+			Guard: &embedmigration.GuardCalibration{ThresholdDuplicate: 0.995, ThresholdReview: 0.935}}); err != nil {
+			t.Fatal(err)
+		}
 		seedCleanMigrated(t, pool, 5)
 		if _, err := pool.Exec(ctx,
 			`INSERT INTO context_blocks (category, title, content, scope, sensitivity,
@@ -388,8 +394,9 @@ func TestEmbedVerify_Integration(t *testing.T) {
 			t.Errorf("overlap mean/min = %v/%v, want 1.0/1.0 (identical vectors in both spaces)",
 				rep.Quality.MeanOverlap, rep.Quality.MinOverlap)
 		}
-		if rep.Guard.Pairs == 0 || rep.Guard.ThresholdDuplicate <= 0 {
-			t.Errorf("guard section = %+v, want pairs > 0 and thresholds filled", rep.Guard)
+		if rep.Guard.Pairs == 0 || rep.Guard.Model != migToModel ||
+			rep.Guard.ThresholdDuplicate != 0.995 || rep.Guard.ThresholdReview != 0.935 {
+			t.Errorf("guard section = %+v, want pairs > 0 and to_model %s's thresholds 0.995 / 0.935", rep.Guard, migToModel)
 		}
 		if rep.Guard.AboveDuplicate != 0 {
 			t.Errorf("guard above_duplicate = %d, want 0 (random unit vectors are non-duplicates)", rep.Guard.AboveDuplicate)
@@ -415,6 +422,24 @@ func TestEmbedVerify_Integration(t *testing.T) {
 	// watermark-less §4.7 pending count is 0 — a block under a FINITE
 	// backoff memo still holds the transition; a declared infinity skip
 	// does not.
+	// guard_stage_without_calibration: a to_model without calibration has
+	// no thresholds to compare with (migration 202): the guard stage is
+	// skipped and says why, the gate's verdict does not depend on it.
+	t.Run("guard_stage_without_calibration", func(t *testing.T) {
+		defer resetMigrationFixture(t, pool)
+		migID := seedMigrationRow(t, pool, "verifying")
+		if _, err := pool.Exec(ctx, `UPDATE context_embed_models SET calibration = NULL WHERE model_key = $1`, migToModel); err != nil {
+			t.Fatal(err)
+		}
+		seedCleanMigrated(t, pool, 5)
+		runVerifyCycle(t, pool, s, verifyTestCfg())
+		rep := parseReport(t, readVerifyRow(t, pool, migID).Report)
+		if rep.Result != "green" || rep.Guard.Result != "skipped" || rep.Guard.Model != migToModel ||
+			!strings.Contains(rep.Guard.Note, "no calibration") || rep.Guard.Pairs != 0 {
+			t.Errorf("report %q, guard section %+v; want green, the guard stage skipped with a note naming the missing calibration", rep.Result, rep.Guard)
+		}
+	})
+
 	t.Run("auto_transition_running_to_verifying", func(t *testing.T) {
 		defer resetMigrationFixture(t, pool)
 		migID := seedMigrationRow(t, pool, "running")

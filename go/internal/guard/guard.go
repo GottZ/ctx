@@ -426,6 +426,12 @@ func RunGuardBatch(ctx context.Context, pool interface {
 // the committed run deferred (0 for a run that failed): the scheduler keeps
 // the guard pending while a run defers any, so the deferred blocks get their
 // verdict at a later tick without waiting for another write (issue #555).
+//
+// The thresholds are cosines of the serving embedding model (migration 202,
+// BindServing). When that model has no calibration the run decides nothing:
+// it leaves every block it picked waiting, counts them as deferred — the
+// scheduler comes back once per tick and decides once a calibration is
+// written — and stamps no last_guard_at, since it did not check.
 func RunGuardBatchDeferring(ctx context.Context, pool interface {
 	pgxdb.Beginner
 	pgxdb.Execer
@@ -456,6 +462,7 @@ func RunGuardBatchDeferring(ctx context.Context, pool interface {
 		blocks    []pendingBlock
 		processed int
 		deferred  int64
+		waiting   int64 // left for a calibration of the serving model
 	)
 	err := pgxdb.Write(ctx, pool, pgxdb.Stages{
 		Begin:  "guard: begin tx",
@@ -486,6 +493,21 @@ func RunGuardBatchDeferring(ctx context.Context, pool interface {
 			return nil
 		}
 
+		// The thresholds of the serving model (migration 202), read after
+		// the pick: the batch holds row locks on context_blocks now, and a
+		// swap — which renames the vector columns under ACCESS EXCLUSIVE and
+		// moves the pointer in the same transaction — waits for this one,
+		// while a swap that committed before the pick is seen. Every check of
+		// the batch compares vectors of the space the thresholds belong to.
+		if set, err = BindServing(ctx, tx, set); err != nil {
+			return err
+		}
+		batchBindingLog.Note("guard batch", set)
+		if !set.GuardCalibrated() {
+			waiting = int64(len(blocks))
+			return nil // commits nothing but the end of the pick's locks
+		}
+
 		// After the pick, so its statement plans without the setting, and
 		// before the first check, so every check sees it (checkpath.go).
 		if err := prepareChecks(ctx, tx, blocks, set, search); err != nil {
@@ -513,6 +535,9 @@ func RunGuardBatchDeferring(ctx context.Context, pool interface {
 
 	if err != nil {
 		return processed, 0, err
+	}
+	if waiting > 0 {
+		return 0, waiting, nil
 	}
 	if len(blocks) > 0 {
 		recordDeferrals(deferred) // an empty run leaves last_run to the last run that checked blocks
