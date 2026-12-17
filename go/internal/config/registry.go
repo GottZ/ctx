@@ -25,6 +25,7 @@ type entry struct {
 	Strict  bool   // parse:"strict" — malformed value is a boot abort
 	Guard   string // "" | "sensitivity-downgrade" — lowering needs a confirm flag (F3 §3.5) | "federation-ingress" (bool) — turning it on needs the registered federation ingress (F-W8)
 	Tenancy string // tenant-overridable | global-only — MT3-W2: may a tenant override this key on top of _global?
+	Scale   string // "" | "cosine": the value is a cosine (or cosine distance) of the serving embedding model's space (migration 202, cosine.go)
 
 	defRaw string       // raw default tag value
 	defVal any          // default parsed through the same typed parser
@@ -209,6 +210,10 @@ func buildEntry(owner string, f reflect.StructField, key string, path []int) (en
 	if guard == GuardFederationIngress && f.Type != typBool {
 		return entry{}, fmt.Errorf("%s: guard %q needs a bool field, not %s", loc, guard, f.Type)
 	}
+	scale := f.Tag.Get("scale")
+	if scale != "" && (scale != ScaleCosine || f.Type != typFloat) {
+		return entry{}, fmt.Errorf("%s: invalid scale tag %q (only %q, on a float field)", loc, scale, ScaleCosine)
+	}
 
 	e := entry{
 		Key:     key,
@@ -218,6 +223,7 @@ func buildEntry(owner string, f reflect.StructField, key string, path []int) (en
 		Strict:  parse == "strict",
 		Guard:   guard,
 		Tenancy: tenancy,
+		Scale:   scale,
 		defRaw:  def,
 		path:    path,
 		typ:     f.Type,

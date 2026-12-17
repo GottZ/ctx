@@ -87,8 +87,31 @@ func TestMigration202WritesTheShippedGuardThresholds(t *testing.T) {
 					t.Fatalf("create %s on schema 201: %v", name, err)
 				}
 			}
+			for key, scope := range map[string]string{"query.semantic_floor": "_global", "recall_check.epsilon": "_global", "rerank.blend_weight": "_global"} {
+				tx, err := pool.Begin(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := store.UpsertSetting(ctx, tx, key, scope, []byte(`0.4`), nil); err != nil {
+					t.Fatalf("setting %s on schema 201: %v", key, err)
+				}
+				if err := tx.Commit(ctx); err != nil {
+					t.Fatal(err)
+				}
+			}
 			if err := store.RunMigrationsUpTo(ctx, pool, 202); err != nil {
 				t.Fatalf("migration 202: %v", err)
+			}
+			// The cosine-scale settings rows likewise.
+			for key, want := range map[string]string{"query.semantic_floor": c.want, "recall_check.epsilon": c.want, "rerank.blend_weight": ""} {
+				var stamp string
+				if err := pool.QueryRow(ctx, `SELECT COALESCE(metadata->>'embed_model', '') FROM context_settings
+					WHERE key = $1 AND scope = '_global'`, key).Scan(&stamp); err != nil {
+					t.Fatal(err)
+				}
+				if stamp != want {
+					t.Errorf("stamp of setting %s = %q, want %q", key, stamp, want)
+				}
 			}
 			if p := pointerOf(t, pool); p != c.want {
 				t.Errorf("pointer = %q, want %q", p, c.want)

@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/jackc/pgx/v5"
 
 	"github.com/GottZ/ctx/internal/blocktype"
+	"github.com/GottZ/ctx/internal/config"
 	"github.com/GottZ/ctx/internal/embedmigration"
 )
 
@@ -25,7 +27,9 @@ const firstSwitchSource = "the guard thresholds in effect before the first re-em
 // names the model those values were in effect for — leaving, the model whose
 // vectors the column held until now, whatever its name. It gets the shipped
 // thresholds as its calibration when it has none, and every type row that
-// sets a threshold without a stamp is stamped with it. A rollback to it
+// sets a threshold without a stamp is stamped with it, and so is every
+// settings row of a cosine-scale key (config.CosineScaleKeys) without one, in
+// every scope. A rollback to it
 // later restores exactly those values without a write, and the model the
 // swap moves to applies its own calibration meanwhile. Once a model is named
 // every value is bound already, and this does nothing.
@@ -55,6 +59,12 @@ func bindFirstSwitch(ctx context.Context, tx pgx.Tx, leaving string) error {
 		   AND NOT metadata ? 'embed_model'`, leaving); err != nil {
 		return fmt.Errorf("embed-cutover: stamp the type thresholds of the first switch: %w", err)
 	}
+	if _, err := tx.Exec(ctx, `UPDATE context_settings
+		   SET metadata = metadata || jsonb_build_object('embed_model', $1::text)
+		 WHERE key = ANY($2::text[])
+		   AND NOT metadata ? 'embed_model'`, leaving, config.CosineScaleKeys()); err != nil {
+		return fmt.Errorf("embed-cutover: stamp the cosine-scale settings of the first switch: %w", err)
+	}
 	return nil
 }
 
@@ -65,11 +75,23 @@ func bindFirstSwitch(ctx context.Context, tx pgx.Tx, leaving string) error {
 var ErrConfirmModelNotCalibrated = errors.New("embed-cutover: confirm: to_model has no calibration — the guard thresholds of the new space have not been measured and written; " +
 	"write them first (ctx admin embed-migration calibrate <model> --file <calibration.json>, or manage embed-migration-calibrate; docs/operations.md, migration 202), then confirm again")
 
-// confirmToModelCalibrated requires a calibration of the model the confirm
-// moves the serving pointer to. The from_model needs none: while no model is
-// named its values are bound by the first switch (bindFirstSwitch), and once
-// one is named it is the serving model, bound already.
-func confirmToModelCalibrated(ctx context.Context, q embedmigration.Querier, toModel string) error {
+// ErrConfirmCosineEnv refuses a confirm while an environment variable of this
+// instance sets a cosine-scale key (config.CosineEnvOverrides, migration
+// 202): an environment value is bound to no model, it would apply to the new
+// model's space after the swap.
+var ErrConfirmCosineEnv = errors.New("embed-cutover: confirm: an environment variable sets a cosine of the embedding model's space, bound to no model — " +
+	"write the value as a setting (ctx settings set <key> <value>: it is bound to the serving model) and remove the variable on every instance, then confirm again")
+
+// confirmPreflightBinding is the confirm's check of what binds the cosine
+// values to the new model (migration 202): to_model's calibration, and no
+// environment value of a cosine-scale key. The from_model needs no
+// calibration: while no model is named its values are bound by the first
+// switch (bindFirstSwitch), and once one is named it is the serving model,
+// bound already.
+func confirmPreflightBinding(ctx context.Context, q embedmigration.Querier, toModel string) error {
+	if vars := config.CosineEnvOverrides(); len(vars) > 0 {
+		return fmt.Errorf("%w (%s)", ErrConfirmCosineEnv, strings.Join(vars, ", "))
+	}
 	cal, err := embedmigration.ReadCalibration(ctx, q, toModel)
 	if err != nil {
 		return fmt.Errorf("embed-cutover: confirm: calibration of to_model: %w", err)

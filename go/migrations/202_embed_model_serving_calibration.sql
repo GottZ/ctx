@@ -55,6 +55,12 @@
 --     no row is stamped: an unstamped threshold counts while no model is
 --     named, and the first confirm stamps the rows with the model it leaves
 --     (events.bindFirstSwitch).
+-- (4) The same for the settings of the cosine scale (config.CosineScaleKeys:
+--     query.semantic_floor, recall_check.epsilon): a context_settings row of
+--     one of them counts only while its stamp (metadata.embed_model) names
+--     the serving model (settings.bindCosineRows); a write through the
+--     settings API stamps it. Here: where the pointer is set, the rows of the
+--     two keys without a stamp are stamped with the pointed model.
 --
 -- No row of context_blocks is touched. An older binary reads the register by
 -- column name and neither of the two new columns: it keeps working, derives
@@ -116,4 +122,11 @@ UPDATE context_block_types
    SET metadata = metadata || jsonb_build_object('embed_model', (SELECT model_key FROM context_embed_models WHERE serving))
  WHERE EXISTS (SELECT 1 FROM context_embed_models WHERE serving)
    AND (config->'guard' ? 'threshold_duplicate' OR config->'guard' ? 'threshold_review')
+   AND NOT metadata ? 'embed_model';
+
+-- (4) The cosine-scale settings rows were in effect for it as well.
+UPDATE context_settings
+   SET metadata = metadata || jsonb_build_object('embed_model', (SELECT model_key FROM context_embed_models WHERE serving))
+ WHERE EXISTS (SELECT 1 FROM context_embed_models WHERE serving)
+   AND key IN ('query.semantic_floor', 'recall_check.epsilon')
    AND NOT metadata ? 'embed_model';

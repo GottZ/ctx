@@ -574,7 +574,7 @@ func confirmPreflight(ctx context.Context, db *pgxpool.Pool, migrationID string)
 	if row.watermark == nil {
 		return nil, nil, ErrConfirmWatermarkMissing
 	}
-	if err := confirmToModelCalibrated(ctx, db, row.toModel); err != nil {
+	if err := confirmPreflightBinding(ctx, db, row.toModel); err != nil {
 		return nil, nil, err
 	}
 

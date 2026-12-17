@@ -25,13 +25,16 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	pgvec "github.com/pgvector/pgvector-go"
 
 	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/blocktype"
+	"github.com/GottZ/ctx/internal/config"
 	"github.com/GottZ/ctx/internal/embedmigration"
 	"github.com/GottZ/ctx/internal/guard"
+	"github.com/GottZ/ctx/internal/settings"
 	"github.com/GottZ/ctx/internal/store"
 	"github.com/GottZ/ctx/internal/testdb"
 )
@@ -231,5 +234,122 @@ func TestEmbedConfirmRefusesAModelWithoutCalibration(t *testing.T) {
 	}
 	if p := pointerOf(t, pool); p != migToModel {
 		t.Errorf("pointer after the confirm = %q, want %q", p, migToModel)
+	}
+}
+
+// The cosine-scale settings (query.semantic_floor, recall_check.epsilon) move
+// with the space like the guard thresholds: rows written before any model is
+// named are bound to the model the first confirm leaves; after the confirm
+// they do not apply (the defaults do), a value written under the new model
+// applies to it alone, and after the rollback the values of before apply
+// again, the tenant's own included. The config snapshot follows through the
+// register's notification (the listener's reload).
+func TestEmbedCutoverBindsTheCosineSettings(t *testing.T) {
+	pool := testdb.SetupTestDB(t)
+	ctx := context.Background()
+	for _, v := range config.EnvVars() { // a clean env base: the build withdraws every override over an env error
+		t.Setenv(v, "")
+	}
+	t.Setenv(settings.EnvDisable, "")
+	t.Setenv("CONTEXT_DB_PASSWORD", "test") // required by the env build
+	newBPool := func() *backends.Pool { return backends.NewPool(pool, nil) }
+	defer resetCutoverFixture(t, pool)
+
+	write := func(t *testing.T, key, scope, value string) {
+		t.Helper()
+		tx, err := pool.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = tx.Rollback(ctx) }()
+		if err := store.UpsertSettingStamped(ctx, tx, key, scope, json.RawMessage(value), nil); err != nil {
+			t.Fatalf("write %s@%s: %v", key, scope, err)
+		}
+		if err := tx.Commit(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	st := config.NewStore(&config.Config{})
+	st.SetOverlay(settings.TenantOverlay(pool))
+	h := NewSettingsWriteHandler(pool, st, newBPool(), nil)
+	notify := func(t *testing.T) {
+		t.Helper()
+		payload, _ := json.Marshal(map[string]string{"entity": "context_embed_models", "op": "UPDATE"})
+		if err := h.HandleNotification(ctx, &pgconn.Notification{Channel: channelSettingsWrite, Payload: string(payload)}, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	type view struct{ floor, tenantFloor, otherFloor, epsilon float64 }
+	read := func(t *testing.T) view {
+		t.Helper()
+		return view{st.Snapshot().Query.SemanticFloor, st.SnapshotForTenant(ctx, "fs-tenant").Query.SemanticFloor,
+			st.SnapshotForTenant(ctx, "fs-other").Query.SemanticFloor, st.Snapshot().RecallCheck.Epsilon}
+	}
+
+	migID := seedConfirmReady(t, pool, 0)
+	write(t, "query.semantic_floor", store.GlobalScope, `0.42`)
+	write(t, "query.semantic_floor", "fs-tenant", `0.4`)
+	write(t, "recall_check.epsilon", store.GlobalScope, `0.01`)
+	if err := settings.Reload(ctx, pool, st); err != nil {
+		t.Fatal(err)
+	}
+	before := read(t)
+	if before != (view{0.42, 0.4, 0.42, 0.01}) {
+		t.Fatalf("fixture: before the confirm %+v", before)
+	}
+
+	if _, err := ConfirmEmbedMigration(ctx, pool, newBPool(), migID); err != nil {
+		t.Fatalf("confirm: %v", err)
+	}
+	notify(t)
+	t.Run("after the confirm: the values of the model left do not apply", func(t *testing.T) {
+		if got := read(t); got != (view{}) {
+			t.Errorf("after the confirm %+v, want the defaults (0) everywhere", got)
+		}
+		var stamped int
+		if err := pool.QueryRow(ctx, `SELECT count(*) FROM context_settings WHERE metadata->>'embed_model' = $1`, migFromModel).Scan(&stamped); err != nil {
+			t.Fatal(err)
+		}
+		if stamped != 3 {
+			t.Errorf("rows stamped with %s by the first confirm = %d, want 3", migFromModel, stamped)
+		}
+	})
+	t.Run("a value written under the new model applies to it", func(t *testing.T) {
+		write(t, "query.semantic_floor", "fs-other", `0.485`)
+		st.InvalidateTenant("fs-other")
+		if got := read(t); got != (view{0, 0, 0.485, 0}) {
+			t.Errorf("after a write under %s: %+v, want only fs-other at 0.485", migToModel, got)
+		}
+	})
+
+	if _, err := RollbackEmbedMigration(ctx, pool, newBPool(), migID, "cosine settings test"); err != nil {
+		t.Fatalf("rollback: %v", err)
+	}
+	notify(t)
+	t.Run("after the rollback: exactly the values of before", func(t *testing.T) {
+		if got := read(t); got != before {
+			t.Errorf("after the rollback %+v, want %+v", got, before)
+		}
+	})
+}
+
+// An environment value of a cosine-scale key is bound to no model: the
+// confirm refuses while one is set on its instance, naming the variable.
+func TestEmbedConfirmRefusesACosineEnvironmentValue(t *testing.T) {
+	pool := testdb.SetupTestDB(t)
+	ctx := context.Background()
+	defer resetCutoverFixture(t, pool)
+	migID := seedConfirmReady(t, pool, 0)
+	t.Setenv("CTX_SEMANTIC_FLOOR", "0.42")
+	_, err := ConfirmEmbedMigration(ctx, pool, backends.NewPool(pool, nil), migID)
+	if !errors.Is(err, ErrConfirmCosineEnv) || !strings.Contains(err.Error(), "CTX_SEMANTIC_FLOOR") {
+		t.Fatalf("confirm with CTX_SEMANTIC_FLOOR set: %v, want ErrConfirmCosineEnv naming it", err)
+	}
+	if p := pointerOf(t, pool); p != "" {
+		t.Errorf("pointer after the refusal = %q, want none", p)
+	}
+	t.Setenv("CTX_SEMANTIC_FLOOR", "0")
+	if _, err := ConfirmEmbedMigration(ctx, pool, backends.NewPool(pool, nil), migID); err != nil {
+		t.Fatalf("confirm with the default in the environment: %v", err)
 	}
 }

@@ -99,6 +99,7 @@ func Disabled() bool {
 // load failure, zero rows) — the no-override boot is then BYTE-identical to
 // the pre-F2 boot by construction, not by re-derivation.
 func Bootstrap(ctx context.Context, pool *pgxpool.Pool, envCfg *config.Config, envIssues []config.Issue) (*config.Config, []config.Issue) {
+	warnCosineEnv()
 	if Disabled() {
 		slog.Info("settings: override layer disabled (" + EnvDisable + "=1) — using env/default config only")
 		return envCfg, envIssues
@@ -178,8 +179,16 @@ func Reload(ctx context.Context, pool *pgxpool.Pool, st *config.Store) error {
 // reads {_global, tenant} in one query for the request path (TenantOverlay),
 // and the precedence tenant > global > env > default is materialized there,
 // not here. The 051 scope column carries the dimension both of them use.
+//
+// The rows of the cosine-scale keys are bound to the serving embedding model
+// here (bindCosineRows, migration 202), for the boot, the reload and the
+// tenant overlay alike.
 func loadOverrideRows(ctx context.Context, pool *pgxpool.Pool) ([]store.SettingOverride, error) {
-	return store.LoadSettingOverrides(ctx, pool, store.GlobalScope)
+	rows, err := store.LoadSettingOverrides(ctx, pool, store.GlobalScope)
+	if err != nil {
+		return nil, err
+	}
+	return bindCosineRows(ctx, pool, rows)
 }
 
 // loadTenantOverrideRows reads the caller's tenant-scope overrides ON TOP of
@@ -190,7 +199,11 @@ func loadOverrideRows(ctx context.Context, pool *pgxpool.Pool) ([]store.SettingO
 // config.Store overlay — TenantOverlay in overlay.go; Bootstrap/Reload stay
 // _global-only here.
 func loadTenantOverrideRows(ctx context.Context, pool *pgxpool.Pool, tenant string) ([]store.SettingOverride, error) {
-	return store.LoadSettingOverridesMulti(ctx, pool, []string{store.GlobalScope, tenant})
+	rows, err := store.LoadSettingOverridesMulti(ctx, pool, []string{store.GlobalScope, tenant})
+	if err != nil {
+		return nil, err
+	}
+	return bindCosineRows(ctx, pool, rows)
 }
 
 // BuildFromRows is the pool-bound build: rows + a sealbox-backed resolver
