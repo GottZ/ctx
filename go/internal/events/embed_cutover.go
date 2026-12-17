@@ -59,6 +59,14 @@ var (
 	// model other than to_model — flipping it would relabel a foreign space
 	// as the serving space (§4.2 model-guard class, at confirm time).
 	ErrConfirmEmbedNextForeign = errors.New("embed-cutover: confirm: a RoleEmbed backend's embed_next key resolves to a foreign model")
+	// ErrConfirmTenantEmbedRows: enabled tenant rows carry an embed role on
+	// another model than to_model. The arm re-embedded the tenant's blocks
+	// with to_model, the row would keep embedding the tenant's queries and new
+	// blocks with its own: the tenant's space is mixed after the swap. Not the
+	// operator's rows to arm — the tenant moves them, or the operator states
+	// that they may stay (WithTenantEmbedRowsConfirmed).
+	ErrConfirmTenantEmbedRows = errors.New("embed-cutover: confirm: enabled tenant rows embed with another model than to_model — after the swap they would mix their tenant's space; " +
+		"have them moved to to_model (or disabled), or confirm with confirm_tenant_embed_rows")
 	// ErrConfirmEmbedRowNotArmed: an enabled _global row carries an embed
 	// role (embed or dream-embed), is no flip target (no embed_next key) and
 	// resolves that role to a model other than to_model — after the swap it
@@ -138,27 +146,62 @@ type EmbedCutoverResult struct {
 	// FlippedBackends names the context_backends rows whose model_map was
 	// flipped in the swap tx (audit trail for the operator output).
 	FlippedBackends []string
-	// EndpointProbe is the probe the confirm ran (WithEndpointProbe), nil
-	// without one.
-	EndpointProbe *embedmigration.EndpointProbe
+	// EndpointProbes are the probes the confirm ran (WithEndpointProbes), one
+	// per row that can supply the migration's vectors, to_backend first; nil
+	// without them.
+	EndpointProbes []*embedmigration.EndpointProbe
+	// GatewayAliases are the model API's embedding aliases on a moved role
+	// with their consumers' calls of the last 30 days (GatewayEmbedAliases):
+	// after the swap they serve the new space under the same alias names.
+	GatewayAliases []GatewayEmbedAlias
+	// TenantEmbedRows names the enabled tenant embed rows on another model
+	// ("name@scope (role → model)") the operator confirmed
+	// (WithTenantEmbedRowsConfirmed).
+	TenantEmbedRows []string
 }
 
 // ConfirmOption is one input of the confirm beyond the migration id.
 type ConfirmOption func(*confirmOptions)
 
 type confirmOptions struct {
-	probe       func(ctx context.Context) (*embedmigration.EndpointProbe, error)
-	sameWeights bool
+	probe                     func(ctx context.Context) ([]*embedmigration.EndpointProbe, error)
+	sameWeights               bool
+	gatewayConsumersConfirmed bool
+	tenantEmbedRowsConfirmed  bool
 }
 
-// WithEndpointProbe makes the confirm run the endpoint probe after its
-// preflight (review finding H1b): an endpoint that answers the new model's
-// name with the old model's vector refuses with
-// embedmigration.ErrEndpointServesOneModel, a probe that cannot be made with
-// ErrConfirmEndpointProbe. The caller supplies it because the probe's wire
-// calls need the caller's dispatch admission; the operator surface always
-// does (handler embed-migration-confirm).
-func WithEndpointProbe(probe func(ctx context.Context) (*embedmigration.EndpointProbe, error)) ConfirmOption {
+// WithTenantEmbedRowsConfirmed is the operator's statement that the tenant
+// rows the confirm names (enabled embed rows of a tenant scope on another
+// model than to_model) may keep embedding their tenant's queries and new
+// blocks with that model after the swap (manage confirm_tenant_embed_rows,
+// CLI --confirm-tenant-embed-rows). Without it the confirm refuses
+// (ErrConfirmTenantEmbedRows, review finding M3).
+func WithTenantEmbedRowsConfirmed() ConfirmOption {
+	return func(o *confirmOptions) { o.tenantEmbedRowsConfirmed = true }
+}
+
+// WithGatewayConsumersConfirmed is the operator's statement that the
+// consumers of the model API's embedding aliases on a moved role know that
+// their alias serves the new space after the swap (manage
+// confirm_gateway_consumers, CLI --confirm-gateway-consumers). Without it a
+// confirm refuses while such an alias was called in the last 30 days
+// (ErrConfirmGatewayConsumers).
+func WithGatewayConsumersConfirmed() ConfirmOption {
+	return func(o *confirmOptions) { o.gatewayConsumersConfirmed = true }
+}
+
+// WithEndpointProbes makes the confirm run the endpoint probe after its
+// preflight (review finding H1b) on every row that can supply the
+// migration's vectors (embedmigration.MigrationVectorRows, review finding M3
+// (c)): a row that answers the new model's name with the old model's vector
+// refuses with embedmigration.ErrEndpointServesOneModel, a probe that cannot
+// be made with ErrConfirmEndpointProbe, and under the swap's lock the rows in
+// the database must be the probed ones in the probed form
+// (embedmigration.ProbedRowsChanged, ErrConfirmTargetsChanged). The caller
+// supplies it because the probe's wire calls need the caller's dispatch
+// admission; the operator surface always does (handler
+// embed-migration-confirm).
+func WithEndpointProbes(probe func(ctx context.Context) ([]*embedmigration.EndpointProbe, error)) ConfirmOption {
 	return func(o *confirmOptions) { o.probe = probe }
 }
 
@@ -437,6 +480,45 @@ func embedRowsNotArmed(ctx context.Context, q embedmigration.Querier, toModel st
 	return out, nil
 }
 
+// tenantEmbedRowsOffModel names the enabled rows of a tenant scope that carry
+// an embed role resolving to another model than toModel, each as
+// "name@scope (role → model)" (review finding M3).
+func tenantEmbedRowsOffModel(ctx context.Context, q embedmigration.Querier, toModel string) ([]string, error) {
+	rows, err := q.Query(ctx,
+		`SELECT name, scope, roles, model_map FROM context_backends
+		 WHERE roles && $1::text[] AND enabled AND scope <> $2
+		 ORDER BY scope, name`,
+		cutoverEmbedRoles, backends.GlobalScope)
+	if err != nil {
+		return nil, fmt.Errorf("embed-cutover: tenant row scan: %w", err)
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var name, scope string
+		var roles []string
+		var raw []byte
+		if err := rows.Scan(&name, &scope, &roles, &raw); err != nil {
+			return nil, fmt.Errorf("embed-cutover: tenant row: %w", err)
+		}
+		mm, err := backends.ReadModelMap(name, raw)
+		if err != nil {
+			out = append(out, fmt.Sprintf("%s@%s (model_map unreadable: %v)", name, scope, err))
+			continue
+		}
+		b := backends.Backend{Roles: roles, ModelMap: mm}
+		for _, role := range cutoverEmbedRoles {
+			if m := b.ModelFor(role).Model; b.HasRole(role) && m != toModel {
+				out = append(out, fmt.Sprintf("%s@%s (%s → %q)", name, scope, role, m))
+			}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("embed-cutover: tenant row iterate: %w", err)
+	}
+	return out, nil
+}
+
 // flipEmbedModelMapSQL rewrites model_map on the validated targets inside
 // the swap tx (§4.8 (4)): 'embed' and 'dream-embed' → to_model where the row
 // has them (preserving an object row's params; the preflight made sure every
@@ -521,25 +603,47 @@ func ConfirmEmbedMigration(ctx context.Context, db *pgxpool.Pool, bpool *backend
 	if err != nil {
 		return nil, err
 	}
-	var probe *embedmigration.EndpointProbe
+	// The model API's consumers (read-only, before the swap): an embedding
+	// alias on a moved role that was called in the last 30 days refuses
+	// unless the operator confirmed that its consumers know.
+	aliases, err := GatewayEmbedAliases(ctx, db)
+	if err != nil {
+		return nil, err
+	}
+	if active := describeActiveGatewayAliases(aliases); active != "" && !o.gatewayConsumersConfirmed {
+		return nil, fmt.Errorf("%w: %s", ErrConfirmGatewayConsumers, active)
+	}
+	tenantRows, err := tenantEmbedRowsOffModel(ctx, db, row.toModel)
+	if err != nil {
+		return nil, err
+	}
+	if len(tenantRows) > 0 && !o.tenantEmbedRowsConfirmed {
+		return nil, fmt.Errorf("%w: %s", ErrConfirmTenantEmbedRows, strings.Join(tenantRows, ", "))
+	}
+	var probes []*embedmigration.EndpointProbe
 	if o.probe != nil {
-		if probe, err = o.probe(ctx); err != nil {
+		if probes, err = o.probe(ctx); err != nil {
 			return nil, fmt.Errorf("%w: %w", ErrConfirmEndpointProbe, err)
 		}
-		if err := probe.Refuse(o.sameWeights); err != nil {
-			return nil, err
+		for _, p := range probes {
+			if err := p.Refuse(o.sameWeights); err != nil {
+				return nil, err
+			}
 		}
 	}
 	if confirmBeforeSwapHook != nil {
 		confirmBeforeSwapHook()
 	}
-	if err := runConfirmSwapTx(ctx, db, migrationID, row, targets, probe); err != nil {
+	swapAliases, err := runConfirmSwapTx(ctx, db, migrationID, row, targets, tenantRows, o.tenantEmbedRowsConfirmed, o.probe != nil, probes,
+		aliases, o.gatewayConsumersConfirmed)
+	if err != nil {
 		return nil, err
 	}
 
 	res := &EmbedCutoverResult{
 		MigrationID: migrationID, FromModel: row.fromModel, ToModel: row.toModel,
-		VisibilityLoss: row.visibilityLoss, FlippedBackends: targetNames(targets), EndpointProbe: probe,
+		VisibilityLoss: row.visibilityLoss, FlippedBackends: targetNames(targets), EndpointProbes: probes,
+		GatewayAliases: swapAliases, TenantEmbedRows: tenantRows,
 	}
 	// (6) Post-commit, synchronous, each independent (a failure in one
 	// never skips the others — they are separate convergence nets; errors
@@ -648,8 +752,17 @@ func confirmNextIndexesReady(ctx context.Context, db *pgxpool.Pool) error {
 }
 
 // runConfirmSwapTx is the ONE §4.8 transaction (steps 1-5 of the sketch).
-func runConfirmSwapTx(ctx context.Context, db *pgxpool.Pool, migrationID string, row *cutoverRow, targets []cutoverTarget, probe *embedmigration.EndpointProbe) error {
-	return pgxdb.Write(ctx, db, pgxdb.Stages{
+// tenantRows are the tenant embed rows the preflight named, tenantConfirmed
+// the operator's statement about them (WithTenantEmbedRowsConfirmed); probed
+// says the confirm ran the endpoint probes, probes are theirs; aliases are
+// the gateway aliases the confirm read first, gatewayConfirmed the
+// operator's statement about their consumers (WithGatewayConsumersConfirmed).
+// It returns the gateway aliases it read under its lock.
+func runConfirmSwapTx(ctx context.Context, db *pgxpool.Pool, migrationID string, row *cutoverRow, targets []cutoverTarget,
+	tenantRows []string, tenantConfirmed, probed bool, probes []*embedmigration.EndpointProbe,
+	aliases []GatewayEmbedAlias, gatewayConfirmed bool) ([]GatewayEmbedAlias, error) {
+	var swapAliases []GatewayEmbedAlias
+	err := pgxdb.Write(ctx, db, pgxdb.Stages{
 		Begin:  "embed-cutover: begin swap tx",
 		Commit: "embed-cutover: commit swap tx",
 	}, func(tx pgx.Tx) error {
@@ -687,7 +800,13 @@ func runConfirmSwapTx(ctx context.Context, db *pgxpool.Pool, migrationID string,
 			return fmt.Errorf("%w (validated %s, now %s)", ErrConfirmTargetsChanged,
 				strings.Join(targetNames(targets), ","), strings.Join(targetNames(again), ","))
 		}
-		if err := probedRowUnchanged(ctx, tx, probe, row.fromModel); err != nil {
+		if err := tenantEmbedRowsUnchanged(ctx, tx, row.toModel, tenantRows, tenantConfirmed); err != nil {
+			return err
+		}
+		if swapAliases, err = gatewayAliasesUnchanged(ctx, tx, aliases, gatewayConfirmed); err != nil {
+			return err
+		}
+		if err := probedRowsUnchanged(ctx, tx, probed, probes, row); err != nil {
 			return err
 		}
 		// (1) Cache flush FIRST (§4.9): the up-to-50k row deletes must not run
@@ -767,34 +886,58 @@ func runConfirmSwapTx(ctx context.Context, db *pgxpool.Pool, migrationID string,
 		}
 		return nil
 	})
+	return swapAliases, err
 }
 
-// probedRowUnchanged holds the row the endpoint probe tested against the
-// database, under the swap's lock on context_backends: the swap goes ahead
-// only for the base_url, protocol and model names the probe saw (PR #638
-// review). No probe (a caller without WithEndpointProbe) checks nothing.
-func probedRowUnchanged(ctx context.Context, tx pgx.Tx, probe *embedmigration.EndpointProbe, fromModel string) error {
-	if probe == nil || probe.TargetID == "" {
+// tenantEmbedRowsUnchanged reads the tenant embed rows on another model again
+// under the swap's lock on context_backends, like confirmEmbedRows the _global
+// ones: a tenant row enabled between the preflight and here would otherwise
+// mix its tenant's space unseen. Without the operator's statement any such row
+// refuses (ErrConfirmTenantEmbedRows); with it the rows must be the ones the
+// preflight named — the statement covered those, not a row written since
+// (ErrConfirmTargetsChanged, confirm again and see the new list).
+func tenantEmbedRowsUnchanged(ctx context.Context, tx pgx.Tx, toModel string, named []string, confirmed bool) error {
+	again, err := tenantEmbedRowsOffModel(ctx, tx, toModel)
+	if err != nil {
+		return err
+	}
+	if slices.Equal(again, named) {
 		return nil
 	}
-	var b backends.Backend
-	var protocol string
-	var raw []byte
-	err := tx.QueryRow(ctx, `SELECT name, base_url, protocol, roles, model_map FROM context_backends WHERE id = $1::uuid`,
-		probe.TargetID).Scan(&b.Name, &b.Host, &protocol, &b.Roles, &raw)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return fmt.Errorf("%w (the probed row %s is gone)", ErrConfirmTargetsChanged, probe.Target)
+	if !confirmed {
+		return fmt.Errorf("%w: %s", ErrConfirmTenantEmbedRows, strings.Join(again, ", "))
 	}
+	return fmt.Errorf("%w (tenant embed rows: confirmed %s, now %s)", ErrConfirmTargetsChanged,
+		orNone(named), orNone(again))
+}
+
+// orNone joins names for a refusal, "none" for an empty list.
+func orNone(names []string) string {
+	if len(names) == 0 {
+		return "none"
+	}
+	return strings.Join(names, ", ")
+}
+
+// probedRowsUnchanged holds the rows the endpoint probes tested against the
+// database, under the swap's lock on context_backends: the swap goes ahead
+// only while every row that can supply the migration's vectors is one the
+// probes tested, with the base_url, protocol and model names they saw (PR
+// #638 review: a host change on another instance, its NOTIFY not seen, left
+// the probe on the snapshot's old host; a row armed or enabled after the
+// probe supplied vectors nobody had probed). A confirm without
+// WithEndpointProbes checks nothing.
+func probedRowsUnchanged(ctx context.Context, tx pgx.Tx, probed bool, probes []*embedmigration.EndpointProbe, row *cutoverRow) error {
+	if !probed {
+		return nil
+	}
+	current, err := embedmigration.ReadVectorRows(ctx, tx, row.toModel)
 	if err != nil {
-		return fmt.Errorf("embed-cutover: read the probed row: %w", err)
+		return err
 	}
-	b.Protocol = backends.Protocol(protocol)
-	if b.ModelMap, err = backends.ReadModelMap(b.Name, raw); err != nil {
-		return fmt.Errorf("%w (the probed row %s: model_map: %w)", ErrConfirmTargetsChanged, probe.Target, err)
-	}
-	if why := probe.ProbedRowChanged(&b, fromModel); why != "" {
-		return fmt.Errorf("%w (the probed row %s changed since the probe: %s — this instance probed the row it had loaded; confirm again)",
-			ErrConfirmTargetsChanged, probe.Target, why)
+	if why := embedmigration.ProbedRowsChanged(current, probes, row.fromModel); why != "" {
+		return fmt.Errorf("%w (the rows that supply the migration's vectors changed since the endpoint probe: %s — this instance probed the rows it had loaded; confirm again)",
+			ErrConfirmTargetsChanged, why)
 	}
 	return nil
 }

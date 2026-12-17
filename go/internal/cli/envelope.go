@@ -82,10 +82,13 @@ func checkEnvelope(resp []byte, mode envelopeMode) error {
 	// including the frameless shapes that carry only {"error":…}, which the
 	// auth middleware returns on a 401 and which the typed commands have always
 	// reported by their reason rather than by their raw body.
+	// The reason may carry what a backend answered (the endpoint probe of
+	// a re-embed migration keeps the body): it reaches the terminal through
+	// cobra, so it passes sanitizeTerminal like every other foreign text.
 	if env.Error != "" {
-		return fmt.Errorf("%s", env.Error)
+		return fmt.Errorf("%s", sanitizeTerminal(env.Error))
 	}
-	return fmt.Errorf("request failed: %s", truncateForError(resp))
+	return fmt.Errorf("request failed: %s", sanitizeTerminal(truncateForError(resp)))
 }
 
 // truncateForError bounds the raw body that goes into an error message: enough

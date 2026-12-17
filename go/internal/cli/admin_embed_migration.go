@@ -415,10 +415,12 @@ func embedMigrationCreateCmd(getClient func() (*Client, error)) *cobra.Command {
 				return err
 			}
 			var r struct {
-				ID string `json:"id"`
+				ID             string             `json:"id"`
+				GatewayAliases []gatewayAliasView `json:"gateway_aliases"`
 			}
 			_ = json.Unmarshal(resp, &r)
 			fmt.Printf("migration created: %s\n", r.ID)
+			printGatewayAliases(os.Stdout, r.GatewayAliases)
 			return nil
 		},
 	}
@@ -485,26 +487,34 @@ func runEmbedMigrationStatus(getClient func() (*Client, error), id string, exact
 func renderEmbedMigrationStatus(resp []byte) error {
 	var payload struct {
 		Migration *struct {
-			ID                string  `json:"id"`
-			Status            string  `json:"status"`
-			FromModel         string  `json:"from_model"`
-			ToModel           string  `json:"to_model"`
-			ToBackend         string  `json:"to_backend"`
-			TotalBlocks       int64   `json:"total_blocks"`
-			MigratedCount     int64   `json:"migrated_count"`
-			FailedCount       int64   `json:"failed_count"`
-			SkippedCount      int64   `json:"skipped_count"`
-			Pending           int64   `json:"pending"`
-			PendingExact      *int64  `json:"pending_exact"`
-			InfinityMigration int64   `json:"infinity_migration"`
-			InfinityBackfill  int64   `json:"infinity_backfill"`
-			HasVerifyReport   bool    `json:"has_verify_report"`
-			LastError         *string `json:"last_error"`
+			ID                string             `json:"id"`
+			Status            string             `json:"status"`
+			FromModel         string             `json:"from_model"`
+			ToModel           string             `json:"to_model"`
+			ToBackend         string             `json:"to_backend"`
+			TotalBlocks       int64              `json:"total_blocks"`
+			MigratedCount     int64              `json:"migrated_count"`
+			FailedCount       int64              `json:"failed_count"`
+			SkippedCount      int64              `json:"skipped_count"`
+			Pending           int64              `json:"pending"`
+			PendingExact      *int64             `json:"pending_exact"`
+			InfinityMigration int64              `json:"infinity_migration"`
+			InfinityBackfill  int64              `json:"infinity_backfill"`
+			HasVerifyReport   bool               `json:"has_verify_report"`
+			LastError         *string            `json:"last_error"`
+			GatewayAliases    []gatewayAliasView `json:"gateway_aliases"`
 			// The endpoint probe of status --probe (data.probe).
 			EndpointProbe *struct {
 				Verdict string `json:"verdict"`
 				Warning string `json:"warning"`
 			} `json:"endpoint_probe"`
+			// The probe of every row that can supply the migration's
+			// vectors, to_backend first.
+			EndpointProbes []struct {
+				Target  string `json:"target_backend"`
+				Verdict string `json:"verdict"`
+				Warning string `json:"warning"`
+			} `json:"endpoint_probes"`
 			EndpointProbeError *string `json:"endpoint_probe_error"`
 		} `json:"migration"`
 	}
@@ -518,9 +528,9 @@ func renderEmbedMigrationStatus(resp []byte) error {
 	}
 	m := payload.Migration
 	w := tabwriter.NewWriter(os.Stdout, 2, 4, 2, ' ', 0)
-	_, _ = fmt.Fprintf(w, "id:\t%s\n", m.ID)
-	_, _ = fmt.Fprintf(w, "status:\t%s\n", m.Status)
-	_, _ = fmt.Fprintf(w, "models:\t%s → %s (backend %s)\n", m.FromModel, m.ToModel, m.ToBackend)
+	_, _ = fmt.Fprintf(w, "id:\t%s\n", sanitizeTerminal(m.ID))
+	_, _ = fmt.Fprintf(w, "status:\t%s\n", sanitizeTerminal(m.Status))
+	_, _ = fmt.Fprintf(w, "models:\t%s → %s (backend %s)\n", sanitizeTerminal(m.FromModel), sanitizeTerminal(m.ToModel), sanitizeTerminal(m.ToBackend))
 	_, _ = fmt.Fprintf(w, "total:\t%d\n", m.TotalBlocks)
 	_, _ = fmt.Fprintf(w, "migrated:\t%d\n", m.MigratedCount)
 	_, _ = fmt.Fprintf(w, "failed:\t%d\n", m.FailedCount)
@@ -533,18 +543,26 @@ func renderEmbedMigrationStatus(resp []byte) error {
 	_, _ = fmt.Fprintf(w, "parked ∞ (backfill):\t%d\n", m.InfinityBackfill)
 	_, _ = fmt.Fprintf(w, "verify_report:\t%v\n", m.HasVerifyReport)
 	if m.LastError != nil && *m.LastError != "" {
-		_, _ = fmt.Fprintf(w, "last_error:\t%s\n", *m.LastError)
+		_, _ = fmt.Fprintf(w, "last_error:\t%s\n", sanitizeTerminal(*m.LastError))
 	}
-	if p := m.EndpointProbe; p != nil {
-		_, _ = fmt.Fprintf(w, "endpoint_probe:\t%s\n", p.Verdict)
+	for _, p := range m.EndpointProbes {
+		row := sanitizeTerminal(p.Target)
+		_, _ = fmt.Fprintf(w, "endpoint_probe %s:\t%s\n", row, sanitizeTerminal(p.Verdict))
 		if p.Warning != "" {
-			_, _ = fmt.Fprintf(w, "endpoint_probe warning:\t%s\n", p.Warning)
+			_, _ = fmt.Fprintf(w, "endpoint_probe %s warning:\t%s\n", row, sanitizeTerminal(p.Warning))
+		}
+	}
+	if p := m.EndpointProbe; p != nil && len(m.EndpointProbes) == 0 {
+		_, _ = fmt.Fprintf(w, "endpoint_probe:\t%s\n", sanitizeTerminal(p.Verdict))
+		if p.Warning != "" {
+			_, _ = fmt.Fprintf(w, "endpoint_probe warning:\t%s\n", sanitizeTerminal(p.Warning))
 		}
 	}
 	if m.EndpointProbeError != nil {
-		_, _ = fmt.Fprintf(w, "endpoint_probe_error:\t%s\n", *m.EndpointProbeError)
+		_, _ = fmt.Fprintf(w, "endpoint_probe_error:\t%s\n", sanitizeTerminal(*m.EndpointProbeError))
 	}
 	_ = w.Flush()
+	printGatewayAliases(os.Stdout, m.GatewayAliases)
 	return nil
 }
 
@@ -552,7 +570,7 @@ func renderEmbedMigrationStatus(resp []byte) error {
 // confirm/cleanup/purge). Confirm renders the cutover numbers.
 func embedMigrationTransitionCmd(getClient func() (*Client, error), action, short string) *cobra.Command {
 	var id string
-	var sameWeights bool
+	var sameWeights, gatewayConsumers, tenantRows bool
 	cmd := &cobra.Command{
 		Use:   action,
 		Short: short,
@@ -565,8 +583,18 @@ func embedMigrationTransitionCmd(getClient func() (*Client, error), action, shor
 			if id != "" {
 				body["id"] = id
 			}
+			data := map[string]any{}
 			if sameWeights {
-				body["data"] = map[string]any{"same_weights": true}
+				data["same_weights"] = true
+			}
+			if gatewayConsumers {
+				data["confirm_gateway_consumers"] = true
+			}
+			if tenantRows {
+				data["confirm_tenant_embed_rows"] = true
+			}
+			if len(data) > 0 {
+				body["data"] = data
 			}
 			resp, _, err := c.Do(http.MethodPost, "/api/manage", body)
 			if err != nil {
@@ -589,36 +617,84 @@ func embedMigrationTransitionCmd(getClient func() (*Client, error), action, shor
 	}
 	if action == "confirm" {
 		cmd.Flags().BoolVar(&sameWeights, "same-weights", false, sameWeightsFlagHelp)
+		cmd.Flags().BoolVar(&gatewayConsumers, "confirm-gateway-consumers", false,
+			"the consumers of the model API's embedding aliases on a moved role know their alias serves the new space after the cutover")
+		cmd.Flags().BoolVar(&tenantRows, "confirm-tenant-embed-rows", false,
+			"the enabled tenant embed rows on another model may keep embedding their tenant's queries and blocks with it after the cutover")
 	}
 	return cmd
 }
 
+// gatewayAliasView is one entry of gateway_aliases (create, status, confirm).
+type gatewayAliasView struct {
+	Scope     string `json:"scope"`
+	Alias     string `json:"alias"`
+	Role      string `json:"role"`
+	Enabled   bool   `json:"enabled"`
+	Calls30d  int64  `json:"calls_30d"`
+	Consumers []struct {
+		Label      string `json:"label"`
+		Calls30d   int64  `json:"calls_30d"`
+		LastCallAt string `json:"last_call_at"`
+	} `json:"consumers"`
+}
+
+// printGatewayAliases renders gateway_aliases as lines: alias, scope, role,
+// and each consumer's calls of the last 30 days.
+func printGatewayAliases(out io.Writer, aliases []gatewayAliasView) {
+	for _, a := range aliases {
+		state := "enabled"
+		if !a.Enabled {
+			state = "disabled"
+		}
+		var cs []string
+		for _, c := range a.Consumers {
+			cs = append(cs, fmt.Sprintf("%s %d (last call in the hour of %s)", c.Label, c.Calls30d, c.LastCallAt))
+		}
+		used := "no calls in 30 days"
+		if len(cs) > 0 {
+			used = strings.Join(cs, ", ")
+		}
+		_, _ = fmt.Fprintln(out, sanitizeTerminal(fmt.Sprintf("gateway alias %s (%s, role %s, %s): %s", a.Alias, a.Scope, a.Role, state, used)))
+	}
+}
+
 func renderConfirm(resp []byte) error {
-	return renderOrJSON(resp, func(resp []byte) error {
-		var r struct {
-			ID                   string   `json:"id"`
-			FromModel            string   `json:"from_model"`
-			ToModel              string   `json:"to_model"`
-			VisibilityLoss       int64    `json:"visibility_loss"`
-			PostWatermarkPending int64    `json:"post_watermark_pending"`
-			SweepCleared         int64    `json:"sweep_cleared"`
-			MemosCopied          int64    `json:"memos_copied"`
-			FlippedBackends      []string `json:"flipped_backends"`
-		}
-		if err := json.Unmarshal(resp, &r); err != nil {
-			PrintJSON(resp)
-			return nil //nolint:nilerr // raw response already printed above
-		}
-		w := tabwriter.NewWriter(os.Stdout, 2, 4, 2, ' ', 0)
-		_, _ = fmt.Fprintf(w, "cutover done:\t%s (%s → %s)\n", r.ID, r.FromModel, r.ToModel)
-		_, _ = fmt.Fprintf(w, "visibility_loss:\t%d\n", r.VisibilityLoss)
-		_, _ = fmt.Fprintf(w, "post_watermark_pending:\t%d\n", r.PostWatermarkPending)
-		_, _ = fmt.Fprintf(w, "sweep_cleared:\t%d\n", r.SweepCleared)
-		_, _ = fmt.Fprintf(w, "memos_copied:\t%d\n", r.MemosCopied)
-		_, _ = fmt.Fprintf(w, "flipped_backends:\t%v\n", r.FlippedBackends)
-		_ = w.Flush()
-		return nil
-	})
+	return renderOrJSON(resp, renderConfirmTable)
+}
+
+// renderConfirmTable is the terminal view of embed-migration-confirm; model and
+// backend names pass sanitizeTerminal.
+func renderConfirmTable(resp []byte) error {
+	var r struct {
+		ID                   string             `json:"id"`
+		FromModel            string             `json:"from_model"`
+		ToModel              string             `json:"to_model"`
+		VisibilityLoss       int64              `json:"visibility_loss"`
+		PostWatermarkPending int64              `json:"post_watermark_pending"`
+		SweepCleared         int64              `json:"sweep_cleared"`
+		MemosCopied          int64              `json:"memos_copied"`
+		FlippedBackends      []string           `json:"flipped_backends"`
+		GatewayAliases       []gatewayAliasView `json:"gateway_aliases"`
+		TenantEmbedRows      []string           `json:"tenant_embed_rows"`
+	}
+	if err := json.Unmarshal(resp, &r); err != nil {
+		PrintJSON(resp)
+		return nil //nolint:nilerr // raw response already printed above
+	}
+	w := tabwriter.NewWriter(os.Stdout, 2, 4, 2, ' ', 0)
+	_, _ = fmt.Fprintf(w, "cutover done:\t%s (%s → %s)\n", sanitizeTerminal(r.ID), sanitizeTerminal(r.FromModel), sanitizeTerminal(r.ToModel))
+	_, _ = fmt.Fprintf(w, "visibility_loss:\t%d\n", r.VisibilityLoss)
+	_, _ = fmt.Fprintf(w, "post_watermark_pending:\t%d\n", r.PostWatermarkPending)
+	_, _ = fmt.Fprintf(w, "sweep_cleared:\t%d\n", r.SweepCleared)
+	_, _ = fmt.Fprintf(w, "memos_copied:\t%d\n", r.MemosCopied)
+	_, _ = fmt.Fprintf(w, "flipped_backends:\t%s\n", sanitizeTerminal("["+strings.Join(r.FlippedBackends, " ")+"]"))
+	if len(r.TenantEmbedRows) > 0 {
+		_, _ = fmt.Fprintf(w, "tenant_embed_rows:\t%s\n", sanitizeTerminal(strings.Join(r.TenantEmbedRows, ", ")))
+	}
+	_ = w.Flush()
+	printGatewayAliases(os.Stdout, r.GatewayAliases)
+	return nil
 }
 
 // embedMigrationReasonCmd builds a reason-carrying action (abort/rollback) — the

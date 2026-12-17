@@ -9,6 +9,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"net/http"
 
@@ -81,6 +82,66 @@ func embedSpaceRefusals(ctx context.Context, tx pgx.Tx, b *backends.Backend) ([]
 		}
 	}
 	return errs, nil
+}
+
+// embedRowsOffSpace names the enabled _global rows embedSpaceRefusals would
+// refuse once a migration records serving as the column's model — each embed
+// or dream-embed role that resolves to another model without an equivalence
+// proof naming serving, as "name (role → model)". The create of a migration
+// calls it under its lock on context_backends with from_model
+// (embedmigration.ErrFromModelNotServed, PR #638 review): the rows witness
+// what the column is embedded with, beside the labels of the stored vectors.
+// Tenant rows stay out, as in embedSpaceRefusals.
+func embedRowsOffSpace(ctx context.Context, tx pgx.Tx, serving string) ([]string, error) {
+	rows, err := tx.Query(ctx,
+		`SELECT name, roles, model_map, metadata FROM context_backends
+		 WHERE enabled AND (scope = $1 OR scope = '') AND roles && $2::text[]
+		 ORDER BY name`, backends.GlobalScope, equivEmbedRoles)
+	if err != nil {
+		return nil, fmt.Errorf("embed space: read the embed rows: %w", err)
+	}
+	var bs []backends.Backend
+	var unreadable []string
+	for rows.Next() {
+		var b backends.Backend
+		var mm, meta []byte
+		if err := rows.Scan(&b.Name, &b.Roles, &mm, &meta); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("embed space: read the embed rows: %w", err)
+		}
+		if b.ModelMap, err = backends.ReadModelMap(b.Name, mm); err != nil {
+			unreadable = append(unreadable, fmt.Sprintf("%s (model_map unreadable: %v)", b.Name, err))
+			continue
+		}
+		if len(meta) > 0 {
+			_ = json.Unmarshal(meta, &b.Metadata)
+		}
+		bs = append(bs, b)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("embed space: read the embed rows: %w", err)
+	}
+	models := []string{serving}
+	for i := range bs {
+		_, ms := embedRolesOf(&bs[i])
+		models = append(models, ms...)
+	}
+	digests, err := registerPrefixDigests(ctx, tx, models)
+	if err != nil {
+		return nil, err
+	}
+	out := unreadable
+	for i := range bs {
+		b := &bs[i]
+		roles, ms := embedRolesOf(b)
+		for j, m := range ms {
+			if m != serving && !provenEquivalentTo(b, m, serving, digests) {
+				out = append(out, fmt.Sprintf("%s (%s → %q)", b.Name, roles[j], m))
+			}
+		}
+	}
+	return out, nil
 }
 
 // writeEmbedSpace answers embedSpaceRefusals inside a write's transaction:

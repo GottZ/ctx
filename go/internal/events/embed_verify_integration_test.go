@@ -143,13 +143,35 @@ func parseReport(t *testing.T, raw []byte) verifyReport {
 func runVerifyCycle(t *testing.T, pool *pgxpool.Pool, s *Scheduler, cfg *config.Config) {
 	t.Helper()
 	srv := newMigrateEmbedServer(t)
+	row := embedNextPoolRow("embed-a", srv.srv.URL, 100)
 	bpool := backends.NewPool(nil, nil)
-	bpool.SeedSnapshotForTest([]backends.Backend{embedNextPoolRow("embed-a", srv.srv.URL, 100)})
+	bpool.SeedSnapshotForTest([]backends.Backend{row})
 	d := dispatch.New(nil, dispatch.DefaultSettings())
 	t.Cleanup(d.Close)
+	trustMigrationRowForTest(t, pool, s, row)
 	if err := s.runEmbedMigrationCycle(context.Background(), backfillRouter(bpool, d), cfg); err != nil {
 		t.Fatalf("cycle: %v", err)
 	}
+}
+
+// trustMigrationRowForTest records row as checked for the active migration
+// (embed_migrate_rows.go). The verify fixtures seed embedding_next vectors no
+// endpoint produced (verifyUnitVec), and this helper starts a new endpoint
+// for every cycle: the arm's space check would rightly hold back or pause
+// on them. These tests are about the gate; the check has its own
+// (TestEmbedMigrateRowsAreCheckedAgainstTheStoredVectors). A deliberate
+// fixture decision of harrier wave 1c, not a weakening of the check.
+func trustMigrationRowForTest(t *testing.T, pool *pgxpool.Pool, s *Scheduler, row backends.Backend) {
+	t.Helper()
+	mig, err := embedmigration.Active(context.Background(), pool)
+	if err != nil || mig == nil {
+		return
+	}
+	c := &s.migRows
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.forMigration(mig.ID)
+	c.rows[migrationRowKey(&row, row.ModelFor(embedmigration.ModelMapKeyEmbedNext).Model)] = &migrationRowCheck{checked: true}
 }
 
 func TestEmbedVerify_Integration(t *testing.T) {
