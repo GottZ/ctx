@@ -598,11 +598,15 @@ func validateRoles(b *Backend) (warnings []string, errs []FieldError) {
 	// quantization corrupts retrieval silently; repair at 1M+ blocks is a
 	// full re-embed — more irreversible than any cooldown damage. Hard 422,
 	// liftable only via the cosine equivalence probe (backend-test
-	// probe:"embed-equivalence" → metadata.embed_equivalence_verified).
+	// probe:"embed-equivalence" → metadata.embed_equivalence_verified), and
+	// only for the model its proof measured (unboundEquivalenceProof: a
+	// confirm or a rollback rewrites the embed roles and keeps the proof).
 	if hasEmbedRole && b.Locality == LocalityExternal {
 		if verified, _ := b.Metadata["embed_equivalence_verified"].(bool); !verified {
 			errs = append(errs, FieldError{"roles",
 				"embed roles on an external backend require metadata.embed_equivalence_verified=true (vector-space equivalence proof)"})
+		} else {
+			errs = append(errs, unboundEquivalenceProof(b)...)
 		}
 	}
 

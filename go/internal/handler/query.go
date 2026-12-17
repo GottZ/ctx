@@ -22,6 +22,7 @@ import (
 	"github.com/GottZ/ctx/internal/dream"
 	"github.com/GottZ/ctx/internal/embed"
 	"github.com/GottZ/ctx/internal/embedcache"
+	"github.com/GottZ/ctx/internal/events"
 	"github.com/GottZ/ctx/internal/graphcache"
 	"github.com/GottZ/ctx/internal/llm"
 	"github.com/GottZ/ctx/internal/llmlog"
@@ -2141,8 +2142,18 @@ func (h *QueryHandler) backfillPending(ctx context.Context, callerFloor config.S
 		// lock over the embed call, so the vector lands only while the block
 		// still holds the title and content it was made from (issue #198,
 		// part B): a change that committed meanwhile leaves the block pending,
-		// and a later pick embeds its current text.
-		stored, err := store.StoreEmbeddingIfUnchanged(ctx, h.pool, blockID, title, content, served.ModelFor(backends.RoleEmbed).Model, vec)
+		// and a later pick embeds its current text. Nor did anything hold off
+		// a confirm or a rollback: one that committed after the chain was
+		// chosen — during the embed call, or before it on another instance
+		// whose NOTIFY this one has not seen — moved the serving column to
+		// another model (harrier W1d). The write is refused, the block stays
+		// pending without a memo, the pool is reloaded, and the loop ends:
+		// every further block of this pass would be refused alike.
+		stored, err := store.StoreEmbeddingIfUnchanged(ctx, h.pool, blockID, title, content, store.EmbeddingSourceOf(served, backends.RoleEmbed), vec)
+		if errors.Is(err, store.ErrServingSpaceMoved) {
+			events.ReloadAfterSpaceMoved(ctx, h.backendPool, "query backfill", blockID, err)
+			break
+		}
 		if err != nil {
 			slog.Warn("query backfill: store failed", "block_id", blockID, "error", err)
 			break
