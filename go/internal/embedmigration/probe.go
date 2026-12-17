@@ -110,7 +110,10 @@ type EndpointProbe struct {
 	// stored block against to_backend's vector of it — the stored block may
 	// be one this row stored itself, and to_backend, which create probed
 	// under the operator's declaration, is the reference. nil when
-	// to_backend may not see the block.
+	// to_backend may not see the block. A row that may see no stored block
+	// (StoredBlock empty) is compared on a fixed text without any block's
+	// content instead, at the confirm and in the status of a migration that
+	// stored (review of #644).
 	TargetCosine *float64 `json:"target_cosine,omitempty"`
 	// TargetID, TargetHost and TargetProtocol are the row the probe tested;
 	// the confirm compares them, with both model names, with the row in the
@@ -171,7 +174,11 @@ func (p *EndpointProbe) Refuse(sameWeights bool) error {
 		return fmt.Errorf("%w (%s: block %s at cosine %.5f)", ErrEndpointNotStoredSpace, p.Target, p.StoredBlock, *p.StoredCosine)
 	}
 	if p.TargetCosine != nil && !SameSpace(*p.TargetCosine) {
-		return fmt.Errorf("%w (%s: block %s at cosine %.5f against to_backend's vector of it)", ErrEndpointNotStoredSpace, p.Target, p.StoredBlock, *p.TargetCosine)
+		on := "block " + p.StoredBlock
+		if p.StoredBlock == "" {
+			on = "the space check text (it may see no stored block)"
+		}
+		return fmt.Errorf("%w (%s: %s at cosine %.5f against to_backend's vector of it)", ErrEndpointNotStoredSpace, p.Target, on, *p.TargetCosine)
 	}
 	if sameWeights {
 		if p.Cosine != nil && !p.Distinct {
