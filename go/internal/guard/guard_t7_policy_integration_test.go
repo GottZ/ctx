@@ -162,16 +162,21 @@ func TestT7GuardPolicy(t *testing.T) {
 		}
 	})
 
-	// GATE 5 (single signature): exactly ONE ctx_guard_check overload exists
-	// (the 42725 hazard class of CREATE OR REPLACE with changed parameters).
-	t.Run("ExactlyOneSignature", func(t *testing.T) {
-		var n int
-		if err := pool.QueryRow(ctx,
-			`SELECT count(*) FROM pg_proc WHERE proname = 'ctx_guard_check'`).Scan(&n); err != nil {
-			t.Fatalf("pg_proc count: %v", err)
-		}
-		if n != 1 {
-			t.Errorf("ctx_guard_check signatures = %d, want exactly 1", n)
+	// GATE 5 (signatures): exactly the two ctx_guard_check forms exist — the
+	// five-parameter form (074 → 201) and the form bound to an embedding
+	// model (migration 203, six parameters, no defaults) — and no call of
+	// four or five arguments is ambiguous (the 42725 hazard class of CREATE OR
+	// REPLACE with changed parameters).
+	t.Run("TheTwoSignatures", func(t *testing.T) {
+		assertGuardCheckSignatures(t, ctx, pool)
+		for _, call := range []string{
+			`SELECT decision FROM ctx_guard_check($1::uuid, 0.98::real, 0.92::real, $2::text[])`,
+			`SELECT decision FROM ctx_guard_check($1::uuid, 0.98::real, 0.92::real, $2::text[], false)`,
+		} {
+			var dec string
+			if err := pool.QueryRow(ctx, call, t7ScopeA, []string{"knowledge"}).Scan(&dec); err != nil {
+				t.Errorf("%s: %v (want the five-parameter form, no 42725)", call, err)
+			}
 		}
 	})
 
@@ -222,14 +227,7 @@ func TestT7GuardPolicy(t *testing.T) {
 				t.Fatalf("re-apply 074 (round %d): %v", i+1, err)
 			}
 		}
-		var n int
-		if err := pool.QueryRow(ctx,
-			`SELECT count(*) FROM pg_proc WHERE proname = 'ctx_guard_check'`).Scan(&n); err != nil {
-			t.Fatalf("pg_proc count: %v", err)
-		}
-		if n != 1 {
-			t.Errorf("after 2x re-apply: ctx_guard_check signatures = %d, want 1", n)
-		}
+		assertGuardCheckSignatures(t, ctx, pool)
 	})
 
 	// GATE 8 (batch fail-closed wiring): a nil policy set errors loudly.
@@ -239,4 +237,32 @@ func TestT7GuardPolicy(t *testing.T) {
 			t.Errorf("nil set: err=%v, want loud policy-set error", err)
 		}
 	})
+}
+
+// assertGuardCheckSignatures wants exactly the two forms of ctx_guard_check:
+// the five-parameter one and the one bound to an embedding model (migration
+// 203).
+func assertGuardCheckSignatures(t *testing.T, ctx context.Context, pool *pgxpool.Pool) {
+	t.Helper()
+	rows, err := pool.Query(ctx, `SELECT pg_get_function_identity_arguments(oid) FROM pg_proc
+		WHERE proname = 'ctx_guard_check' ORDER BY 1`)
+	if err != nil {
+		t.Fatalf("pg_proc: %v", err)
+	}
+	var got []string
+	for rows.Next() {
+		var a string
+		if err := rows.Scan(&a); err != nil {
+			t.Fatal(err)
+		}
+		got = append(got, a)
+	}
+	rows.Close()
+	want := []string{
+		"p_block_id uuid, p_threshold_duplicate real, p_threshold_review real, p_candidate_types text[], p_same_scope_only boolean",
+		"p_block_id uuid, p_threshold_duplicate real, p_threshold_review real, p_candidate_types text[], p_same_scope_only boolean, p_embed_models text[]",
+	}
+	if strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Errorf("ctx_guard_check signatures = %q, want exactly %q", got, want)
+	}
 }

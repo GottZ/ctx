@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/GottZ/ctx/internal/backends"
+	"github.com/GottZ/ctx/internal/config"
 	"github.com/GottZ/ctx/internal/embedmigration"
 	"github.com/GottZ/ctx/internal/pgxdb"
 	"github.com/jackc/pgx/v5"
@@ -254,6 +255,11 @@ type EmbedRollbackResult struct {
 	// labeled != from_model after the rename back).
 	SweepCleared    int64
 	FlippedBackends []string
+	// Warnings name what the rollback could not set right and the operator
+	// has to (issue #651, point 15): from_model, the model that serves now,
+	// without a calibration that reads — the guard batch and the verdict pass
+	// decide nothing until one is written.
+	Warnings []string
 }
 
 // cutoverColumnRenames is the §4.8 (3) column choreography IN ORDER (the
@@ -789,8 +795,8 @@ func runConfirmSwapTx(ctx context.Context, db *pgxpool.Pool, migrationID string,
 		// write after this waits for the commit. SHARE ROW EXCLUSIVE conflicts
 		// with every row write and with itself, not with reads; the pool's
 		// reloads go on. lock_timeout bounds the wait like the renames'.
-		if _, err := tx.Exec(ctx, `LOCK TABLE context_backends IN SHARE ROW EXCLUSIVE MODE`); err != nil {
-			return fmt.Errorf("embed-cutover: lock context_backends: %w", err)
+		if err := lockSwapTables(ctx, tx); err != nil {
+			return err
 		}
 		again, err := confirmEmbedRows(ctx, tx, row.toModel)
 		if err != nil {
@@ -807,6 +813,15 @@ func runConfirmSwapTx(ctx context.Context, db *pgxpool.Pool, migrationID string,
 			return err
 		}
 		if err := probedRowsUnchanged(ctx, tx, probed, probes, row); err != nil {
+			return err
+		}
+		// (0c) The first move of the serving pointer binds the values in
+		// effect until now to from_model (migration 202). Before the swap
+		// touches context_blocks (issue #651, point 3): a type delete locks
+		// its type row and then reads context_blocks
+		// (store.DeleteBlockType), so the swap waits for the row while it
+		// holds nothing on context_blocks, and the delete goes through.
+		if err := bindFirstSwitch(ctx, tx, row.fromModel); err != nil {
 			return err
 		}
 		// (1) Cache flush FIRST (§4.9): the up-to-50k row deletes must not run
@@ -865,10 +880,7 @@ func runConfirmSwapTx(ctx context.Context, db *pgxpool.Pool, migrationID string,
 			return fmt.Errorf("%w (%d of %d)", ErrConfirmFlipRowCountMismatch, tag.RowsAffected(), len(targets))
 		}
 		// (4b) The serving pointer with the space (migration 202); the
-		// first move binds the values in effect until now to from_model.
-		if err := bindFirstSwitch(ctx, tx, row.fromModel); err != nil {
-			return err
-		}
+		// values of before were bound in (0c).
 		if err := embedmigration.SwitchServing(ctx, tx, row.toModel); err != nil {
 			return fmt.Errorf("embed-cutover: %w", err)
 		}
@@ -1005,10 +1017,48 @@ func RollbackEmbedMigration(ctx context.Context, db *pgxpool.Pool, bpool *backen
 	if res.SweepCleared, err = sweepForeignServingVectors(ctx, db, row.fromModel); err != nil {
 		postErrs = append(postErrs, err)
 	}
+	// An environment value of a cosine-scale key on this instance (issue
+	// #651, point 5): the confirm refuses it, the way back is not refused,
+	// but the answer names it — bound to no model, it applies to
+	// from_model's space now. Other instances' environments are not seen.
+	if vars := config.CosineEnvOverrides(); len(vars) > 0 {
+		w := fmt.Sprintf("%s set on this instance: a cosine bound to no model, it applies to %s's space after the rollback — "+
+			"write the value as a setting (it is bound to the serving model) and remove the variable on every instance", strings.Join(vars, ", "), row.fromModel)
+		res.Warnings = append(res.Warnings, w)
+		slog.Warn("embed-cutover: rollback with a cosine-scale environment value", "migration_id", migrationID, "variables", vars)
+	}
+	if w, err := rollbackCalibrationWarning(ctx, db, row.fromModel); err != nil {
+		postErrs = append(postErrs, err)
+	} else if w != "" {
+		res.Warnings = append(res.Warnings, w)
+		slog.Warn("embed-cutover: rollback onto a model without calibration — the guard decides nothing until one is written",
+			"migration_id", migrationID, "from_model", row.fromModel, "warning", w)
+	}
 	slog.Warn("embed-cutover: ROLLED BACK — serving space restored",
 		"migration_id", migrationID, "from_model", row.fromModel,
 		"reason", reason, "sweep_cleared", res.SweepCleared)
 	return res, errors.Join(postErrs...)
+}
+
+// rollbackCalibrationWarning names a from_model without a calibration that
+// reads, after the rollback made it the serving model (issue #651, point 15):
+// the guard batch and the verdict pass decide nothing until one is written. A
+// rollback is the way back and is not refused for it — a model confirmed
+// onto by a binary before 202, or one whose calibration was removed by hand,
+// has none. "" when it has one.
+func rollbackCalibrationWarning(ctx context.Context, q embedmigration.Querier, fromModel string) (string, error) {
+	cal, err := embedmigration.ReadCalibration(ctx, q, fromModel)
+	switch {
+	case errors.Is(err, embedmigration.ErrCalibrationUnreadable):
+		return fmt.Sprintf("%s serves again, and its calibration does not read (%v): the guard decides nothing until it is written again "+
+			"(ctx admin embed-migration calibrate %s --file <calibration.json>; docs/operations.md, migration 202)", fromModel, err, fromModel), nil
+	case err != nil:
+		return "", fmt.Errorf("embed-cutover: rollback: calibration of from_model: %w", err)
+	case cal == nil:
+		return fmt.Sprintf("%s serves again and has no calibration: the guard decides nothing until one is written "+
+			"(ctx admin embed-migration calibrate %s --file <calibration.json>; docs/operations.md, migration 202)", fromModel, fromModel), nil
+	}
+	return "", nil
 }
 
 // rollbackPreflight runs every §4.10 fail-closed precondition read-only:
@@ -1144,6 +1194,33 @@ func embedRowsOffModelAfterUnflip(ctx context.Context, q embedmigration.Querier,
 	return out, nil
 }
 
+// lockSwapTables takes a swap transaction's table locks before it touches
+// context_blocks: context_backends (the embed rows are read again under it,
+// N5/N7) and graph_cluster_centroid (lockSpaceCentroids).
+func lockSwapTables(ctx context.Context, tx pgx.Tx) error {
+	if _, err := tx.Exec(ctx, `LOCK TABLE context_backends IN SHARE ROW EXCLUSIVE MODE`); err != nil {
+		return fmt.Errorf("embed-cutover: lock context_backends: %w", err)
+	}
+	return lockSpaceCentroids(ctx, tx)
+}
+
+// lockSpaceCentroids takes, at the start of a swap transaction beside its
+// lock on context_backends, the lock dropSpaceCentroids' DELETE takes on
+// graph_cluster_centroid (issue #651, point 4). The centroid arm builds the
+// table's HNSW index with a plain CREATE INDEX, which holds SHARE and keeps
+// writers out; taken only at the DELETE, after the column renames, the swap
+// waited for such a build while it held context_blocks exclusively, and every
+// reader of context_blocks waited behind it up to the lock timeout. Taken
+// here, the swap waits before it holds context_blocks, within the same
+// lock_timeout, and a build that keeps the lock longer fails the swap with
+// 55P03 before it touched anything; confirm again.
+func lockSpaceCentroids(ctx context.Context, tx pgx.Tx) error {
+	if _, err := tx.Exec(ctx, `LOCK TABLE graph_cluster_centroid IN ROW EXCLUSIVE MODE`); err != nil {
+		return fmt.Errorf("embed-cutover: lock graph_cluster_centroid: %w", err)
+	}
+	return nil
+}
+
 // dropSpaceCentroids empties graph_cluster_centroid inside a swap
 // (migration 202): every centroid is a mean of vectors of the space the swap
 // leaves, and the cluster arm would compare queries of the new space with it.
@@ -1151,7 +1228,8 @@ func embedRowsOffModelAfterUnflip(ctx context.Context, q embedmigration.Querier,
 // build reads context_blocks in its upsert, so one in flight has committed
 // before and one after reads the new space. An empty table is "no arm" to the
 // reader (rrf cluster probe), and the next build computes every partition
-// again (a partition without a row is in its work list).
+// again (a partition without a row is in its work list). The table's lock is
+// held since the start of the swap (lockSpaceCentroids).
 func dropSpaceCentroids(ctx context.Context, tx pgx.Tx) error {
 	if _, err := tx.Exec(ctx, `DELETE FROM graph_cluster_centroid`); err != nil {
 		return fmt.Errorf("embed-cutover: drop the old space's centroids: %w", err)
@@ -1172,8 +1250,8 @@ func runRollbackSwapTx(ctx context.Context, db *pgxpool.Pool, migrationID, reaso
 		// write between the preflight and here is seen, a write after this
 		// waits for the commit. Taken before the cache flush and the catalog
 		// writes on context_blocks, in the confirm's order.
-		if _, err := tx.Exec(ctx, `LOCK TABLE context_backends IN SHARE ROW EXCLUSIVE MODE`); err != nil {
-			return fmt.Errorf("embed-cutover: lock context_backends: %w", err)
+		if err := lockSwapTables(ctx, tx); err != nil {
+			return err
 		}
 		again, err := rollbackEmbedRows(ctx, tx, row.fromModel, row.toModel)
 		if err != nil {
@@ -1182,6 +1260,13 @@ func runRollbackSwapTx(ctx context.Context, db *pgxpool.Pool, migrationID, reaso
 		if !slices.Equal(targetIDs(again), targetIDs(targets)) {
 			return fmt.Errorf("%w (validated %s, now %s)", ErrRollbackTargetsChanged,
 				strings.Join(targetNames(targets), ","), strings.Join(targetNames(again), ","))
+		}
+		// A rollback that is the first move of the pointer (a confirm by a
+		// binary before 202) binds the values of before to to_model, before
+		// the swap touches context_blocks (issue #651, point 3; the
+		// confirm's step 0c).
+		if err := bindFirstSwitch(ctx, tx, row.toModel); err != nil {
+			return err
 		}
 		if _, err := tx.Exec(ctx, `DELETE FROM context_embed_cache`); err != nil {
 			return fmt.Errorf("embed-cutover: rollback cache flush: %w", err)
@@ -1231,9 +1316,6 @@ func runRollbackSwapTx(ctx context.Context, db *pgxpool.Pool, migrationID, reaso
 			if tag.RowsAffected() != int64(len(targets)) {
 				return fmt.Errorf("%w (%d of %d)", ErrRollbackUnflipRowCountMismatch, tag.RowsAffected(), len(targets))
 			}
-		}
-		if err := bindFirstSwitch(ctx, tx, row.toModel); err != nil {
-			return err
 		}
 		if err := embedmigration.SwitchServing(ctx, tx, row.fromModel); err != nil {
 			return fmt.Errorf("embed-cutover: rollback: %w", err)

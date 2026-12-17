@@ -90,4 +90,36 @@ func TestEmbedMigrationCalibrateRendersTheValues(t *testing.T) {
 	if !strings.Contains(out.String(), "no calibration: a confirm onto this model is refused") {
 		t.Errorf("uncalibrated output: %s", out.String())
 	}
+	// The server's warnings — a type name no row registers, a typo most
+	// likely — reach the terminal (issue #651, point 16).
+	out.Reset()
+	if err := renderEmbedCalibration(&out, []byte(`{"success":true,"written":true,"model":{"model_key":"m","serving":false,`+
+		`"calibration":{"guard":{"threshold_duplicate":0.99,"threshold_review":0.93,"types":{"isue":{"threshold_duplicate":0.98}}}}},`+
+		`"warnings":["calibration.guard.types: no block type \"isue\" is registered — its values apply once one is"]}`)); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), `warning: calibration.guard.types: no block type "isue" is registered`) {
+		t.Errorf("output drops the server's warning:\n%s", out.String())
+	}
+}
+
+// TestTypesSetNamesTheDisplacedThresholds (issue #651, review L3 of point 2):
+// a type write that restamped its row answers the thresholds it took off;
+// the terminal view names them and where they went.
+func TestTypesSetNamesTheDisplacedThresholds(t *testing.T) {
+	var out bytes.Buffer
+	if err := renderTypesSet(&out, []byte(`{"success":true,"type":{"name":"tuned","source":"tenant",`+
+		`"displaced_thresholds":{"model":"qwen3-embedding-8b","threshold_duplicate":0.95,"threshold_review":0.9,"moved_to_calibration":false}}}`)); err != nil {
+		t.Fatal(err)
+	}
+	if got := out.String(); !strings.Contains(got, "displaced thresholds of qwen3-embedding-8b: duplicate 0.95, review 0.9 — named here only") {
+		t.Errorf("output: %s", got)
+	}
+	out.Reset()
+	if err := renderTypesSet(&out, []byte(`{"success":true,"type":{"name":"plain","source":"global"}}`)); err != nil {
+		t.Fatal(err)
+	}
+	if got := out.String(); got != "set plain (global)\n" {
+		t.Errorf("output without displaced thresholds: %q", got)
+	}
 }

@@ -24,6 +24,7 @@ func TestRunGuardBatch_RoutesByCandidateCircle(t *testing.T) {
 	defer mock.Close()
 
 	mock.ExpectBeginTx(pgxdb.WriteTxOptions)
+	expectBatchBind(mock)
 	expectPickIndexReady(mock, true)
 	mock.ExpectExec(`^` + regexp.QuoteMeta("SAVEPOINT "+guardPickSavepoint+"; "+guardPickNoSort) + `$`).
 		WillReturnResult(pgxmock.NewResult("SET", 0))
@@ -36,7 +37,6 @@ func TestRunGuardBatch_RoutesByCandidateCircle(t *testing.T) {
 			AddRow("(0,4)", blockD, "knowledge"))
 	mock.ExpectExec(`^` + regexp.QuoteMeta(guardPickRestoreSort+"; RELEASE SAVEPOINT "+guardPickSavepoint) + `$`).
 		WillReturnResult(pgxmock.NewResult("RELEASE", 0))
-	expectServingBind(mock)
 
 	mock.ExpectExec(`^` + regexp.QuoteMeta(guardSearchSQL) + `$`).
 		WithArgs("321").
@@ -117,6 +117,7 @@ func TestRunGuardBatch_ExactLimitZeroReadsNoCircles(t *testing.T) {
 	defer mock.Close()
 
 	mock.ExpectBeginTx(pgxdb.WriteTxOptions)
+	expectBatchBind(mock)
 	expectPickIndexReady(mock, true)
 	mock.ExpectExec(`^` + regexp.QuoteMeta("SAVEPOINT "+guardPickSavepoint+"; "+guardPickNoSort) + `$`).
 		WillReturnResult(pgxmock.NewResult("SET", 0))
@@ -125,7 +126,6 @@ func TestRunGuardBatch_ExactLimitZeroReadsNoCircles(t *testing.T) {
 		WillReturnRows(mock.NewRows([]string{"tid", "id", "type_name"}).AddRow("(0,1)", blockA, "knowledge"))
 	mock.ExpectExec(`^` + regexp.QuoteMeta(guardPickRestoreSort+"; RELEASE SAVEPOINT "+guardPickSavepoint) + `$`).
 		WillReturnResult(pgxmock.NewResult("RELEASE", 0))
-	expectServingBind(mock)
 	mock.ExpectExec(`^` + regexp.QuoteMeta(guardSearchSQL) + `$`).
 		WithArgs("800").
 		WillReturnResult(pgxmock.NewResult("SELECT", 1))

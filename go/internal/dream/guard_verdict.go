@@ -142,10 +142,10 @@ func RunGuardVerdicts(ctx context.Context, pool *pgxpool.Pool, r *Router, set *b
 	// blocks wait. Read again before each block — a swap during the pass
 	// moves the space the block's neighbours are read from.
 	bound, err := bindVerdictSet(ctx, pool, set)
-	if err != nil || !bound.GuardCalibrated() {
+	if err != nil || !bound.GuardCalibrated() || !bound.GuardTypesCurrent() {
 		return st, err
 	}
-	ids, err := guard.PickVerdictPending(ctx, pool, scopes, set.GuardCheckTypes(), opts.Batch)
+	ids, err := guard.PickVerdictPending(ctx, pool, scopes, bound, opts.Batch)
 	if err != nil {
 		return st, err
 	}
@@ -153,7 +153,7 @@ func RunGuardVerdicts(ctx context.Context, pool *pgxpool.Pool, r *Router, set *b
 		if err := ctx.Err(); err != nil {
 			return st, err
 		}
-		if bound, err = bindVerdictSet(ctx, pool, set); err != nil || !bound.GuardCalibrated() {
+		if bound, err = bindVerdictSet(ctx, pool, set); err != nil || !bound.GuardCalibrated() || !bound.GuardTypesCurrent() {
 			return st, err
 		}
 		st.Picked++
@@ -251,7 +251,7 @@ func judgeWaitingBlock(ctx context.Context, pool *pgxpool.Pool, r *Router, set *
 	if err != nil {
 		return err
 	}
-	plan := guard.VerdictPlan{BlockID: id, Block: n.State(), ContentHash: n.ContentHash, Archive: -1}
+	plan := guard.VerdictPlan{BlockID: id, Block: n.State(), ContentHash: n.ContentHash, Archive: -1, Model: set.GuardServingModel()}
 	if len(cands) > 0 {
 		cids := make([]string, len(cands))
 		for i, c := range cands {
