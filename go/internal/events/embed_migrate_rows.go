@@ -42,8 +42,10 @@ import (
 // enough that a hold does not go unnoticed.
 const migrationRowMisses = 20
 
-// migrationRowOwnCap bounds the blocks a configuration's record keeps of its
-// own stores while it is not checked.
+// migrationRowOwnCap bounds the blocks to_backend stores before its check
+// (accepts): the record keeps every one of them, so its check never takes
+// its own vector for an anchor — a record cut short did, after a first batch
+// larger than it (review of #644).
 const migrationRowOwnCap = 64
 
 // migrationRowChecks is that record, per process and migration.
@@ -93,14 +95,14 @@ func (c *migrationRowChecks) row(b *backends.Backend, model string) *migrationRo
 
 // accepts reports whether the arm may store a vector served by b under
 // model: a checked configuration may, and to_backend's while the migration
-// has stored nothing; otherwise the configuration is wanted for the next
-// cycle's check and the block waits.
+// has stored nothing, up to migrationRowOwnCap blocks; otherwise the
+// configuration is wanted for the next cycle's check and the block waits.
 func (c *migrationRowChecks) accepts(migID string, b *backends.Backend, model string) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.forMigration(migID)
 	r := c.row(b, model)
-	if r.checked || (!c.anchors && b.Name == c.toBackend) {
+	if r.checked || (!c.anchors && b.Name == c.toBackend && len(r.own) < migrationRowOwnCap) {
 		return true
 	}
 	r.wanted = true
@@ -108,12 +110,12 @@ func (c *migrationRowChecks) accepts(migID string, b *backends.Backend, model st
 }
 
 // stored records a vector the arm stored for blockID, served by b under
-// model.
+// model: every one an unchecked configuration stored, until its check.
 func (c *migrationRowChecks) stored(migID string, b *backends.Backend, model, blockID string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.forMigration(migID)
-	if r := c.row(b, model); !r.checked && len(r.own) < migrationRowOwnCap {
+	if r := c.row(b, model); !r.checked {
 		r.own = append(r.own, blockID)
 	}
 }
