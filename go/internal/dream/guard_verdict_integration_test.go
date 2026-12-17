@@ -5,6 +5,7 @@ package dream
 import (
 	"context"
 	"errors"
+	"net/http"
 	"strings"
 	"sync"
 	"testing"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/GottZ/ctx/internal/blocktype"
 	"github.com/GottZ/ctx/internal/guard"
+	"github.com/GottZ/ctx/internal/httpx"
 	"github.com/GottZ/ctx/internal/llm"
 	"github.com/GottZ/ctx/internal/store"
 	"github.com/GottZ/ctx/internal/testdb"
@@ -87,12 +89,17 @@ func gvSeam(t *testing.T, answers ...*llm.ChatResponse) (*[]gvCall, *sync.Mutex)
 			i = len(answers) - 1
 		}
 		if answers[i] == nil {
-			return nil, errors.New("backend down")
+			return nil, gvDown()
 		}
 		return answers[i], nil
 	})
 	return calls, &mu
 }
+
+// gvDown is a failed call a model may have got (a server fault, HTTP 500):
+// it counts as an attempt. A refused connection or a 4xx reaches no model
+// and is only a wait (guard_verdict_r4 tests).
+func gvDown() error { return &httpx.StatusError{Code: http.StatusInternalServerError} }
 
 func gvLetter(l string) *llm.ChatResponse {
 	return &llm.ChatResponse{Message: llm.Message{Role: "assistant", Content: l}, Thought: true,
