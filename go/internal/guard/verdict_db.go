@@ -696,13 +696,21 @@ const verdictLinkSQL = `INSERT INTO context_dream_links AS l
 // applyVerdictKeep keeps N: links for the pairs that link, status clean.
 func applyVerdictKeep(ctx context.Context, tx pgx.Tx, set *blocktype.Set, plan VerdictPlan, scope, typeName string) error {
 	linkable := func(name string) bool { p, ok := set.Resolve(name); return ok && p.Dream.Linkable }
+	// The link is a topical dream link, so N's type must allow that class
+	// (dream.link_classes; empty allows all), as for a link dream writes
+	// (dream.WriteLinks): a type without it gets no link, the verdict stands
+	// (the form of #642).
+	topical := func(name string) bool {
+		p, ok := set.Resolve(name)
+		return ok && (len(p.Dream.LinkClasses) == 0 || slices.Contains(p.Dream.LinkClasses, "topical"))
+	}
 	verdict, action, candidate, source := VerdictDistinct, VerdictActionNone, "", VerdictSourceLLM
 	var summary PairVerdict
 	for _, p := range plan.Pairs {
 		if summary.Verdict == "" || verdictRank(p.Verdict) > verdictRank(summary.Verdict) {
 			summary = p
 		}
-		if p.Action != VerdictActionLink || !linkable(typeName) {
+		if p.Action != VerdictActionLink || !linkable(typeName) || !topical(typeName) {
 			continue
 		}
 		var cScope, cType string

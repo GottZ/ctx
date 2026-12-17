@@ -39,3 +39,21 @@ func TestGuardVerdictR4_UpperCaseIDs(t *testing.T) {
 		}
 	})
 }
+
+// TestGuardVerdictR4_AWrappedIDIsNoID (the form of #642): uuid.Parse takes
+// any 38 characters for a braced id; "X<id>Y" must stay an invalid id, while
+// the braced form names the block.
+func TestGuardVerdictR4_AWrappedIDIsNoID(t *testing.T) {
+	ctx := context.Background()
+	pool := testdb.SetupTestDB(t)
+	gvSeed(t, pool)
+	wrapped := "X" + gvNew + "Y"
+	resolved, skipped, err := store.GuardResolveBatch(ctx, pool, []string{wrapped}, "keep", []string{"private"})
+	if err != nil || len(resolved) != 0 || len(skipped) != 1 || skipped[0].Reason != "invalid_id" {
+		t.Fatalf("batch keep of %q: resolved %+v skipped %+v (%v) — want invalid_id", wrapped, resolved, skipped, err)
+	}
+	resolved, _, err = store.GuardResolveBatch(ctx, pool, []string{"{" + gvNew + "}"}, "keep", []string{"private"})
+	if err != nil || len(resolved) != 1 {
+		t.Fatalf("batch keep of the braced id: resolved %+v (%v) — want the block", resolved, err)
+	}
+}

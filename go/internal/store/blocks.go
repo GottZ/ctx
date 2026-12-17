@@ -3675,7 +3675,10 @@ func dedupeGuardBatchIDs(ids []string) (valid []string, skipped []GuardSkip) {
 	valid = make([]string, 0, len(ids))
 	seen := make(map[string]bool, len(ids))
 	for _, id := range ids {
-		u, err := uuid.Parse(id)
+		// uuid.Validate decides what an id is: uuid.Parse alone takes any 38
+		// characters for a braced id and reads the UUID inside them, so
+		// "X<id>Y" would name the block <id> (the form of #642).
+		err := uuid.Validate(id)
 		if err != nil {
 			if !seen[id] {
 				seen[id] = true
@@ -3686,7 +3689,7 @@ func dedupeGuardBatchIDs(ids []string) (valid []string, skipped []GuardSkip) {
 		// The canonical text (lower case, hyphenated): the batches key the
 		// rows they read by id::text, so an id in upper case or in another
 		// accepted form is the same block, not "not_found" (review of #641).
-		c := u.String()
+		c := uuid.MustParse(id).String()
 		if seen[c] {
 			continue
 		}
