@@ -7,6 +7,7 @@ package chat
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -136,5 +137,38 @@ func TestRunStreamBusyPeerHintsThePool(t *testing.T) {
 	}
 	if peerHits > 1 || busyLeft <= 0 {
 		t.Fatalf("busy peer: %d hits in %d turns, busy_remaining_s %d — want at most the one hit that found it busy, and the hint set", peerHits, turns, busyLeft)
+	}
+}
+
+// A turn whose walk met a busy peer and has no row left ends with the
+// saturation event — the peer-busy refusal, retryable —, also when another
+// row failed before it (the second review of F-W10, N1: the turn ended with
+// the busy answer as a row error, "busy", not retryable, naming the row).
+func TestRunStreamBusyAfterAGatewayFailureIsTheRefusal(t *testing.T) {
+	failover.SetPolicySource(nil)
+	mk := func(status int, body string) *httptest.Server {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Retry-After", "2")
+			w.WriteHeader(status)
+			_, _ = fmt.Fprint(w, body)
+		}))
+		t.Cleanup(srv.Close)
+		return srv
+	}
+	down := mk(http.StatusServiceUnavailable, `{"error":{"message":"upstream down"}}`)
+	busy := mk(http.StatusTooManyRequests, `{"error":{"type":"rate_limit_error","code":"server_busy","message":"The server is busy."}}`)
+	ra, rb := streamBackend("a", down.URL), streamBackend("b", busy.URL)
+	ra.ProviderClass, ra.Locality, ra.Priority = backends.ProviderCtx, backends.LocalityLAN, 80
+	rb.ProviderClass, rb.Locality, rb.Priority = backends.ProviderCtx, backends.LocalityLAN, 70
+	d := dispatch.New(nil, dispatch.DefaultSettings())
+	t.Cleanup(d.Close)
+	adm := interactiveStreamAdmission(t, d)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	so := streamEngine().runStream(ctx, []backends.Backend{ra, rb}, []llm.ChatMsg{{Role: "user", Content: "hi"}}, false, false, 0, 1,
+		"sess", "key-s", backends.SensPublic, adm, newEventSink())
+	if so.served || !llm.IsAdmissionError(so.err) || !errors.Is(so.err, dispatch.ErrPeerBusy) {
+		t.Fatalf("a gateway failure, then a busy peer: served %v, err %v — want the peer-busy refusal (the saturation event)", so.served, so.err)
 	}
 }

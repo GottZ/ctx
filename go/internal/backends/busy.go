@@ -74,9 +74,6 @@ type Onward struct {
 	// busy rows takes load again.
 	busy       *busyTarget
 	retryAfter time.Duration
-	// quiet: every failure of the walk so far was busy or loop — answers
-	// about capacity and topology, none about a row's health.
-	quiet bool
 }
 
 // busyTarget is the row a busy answer came from, as the refusal names it.
@@ -85,7 +82,7 @@ type busyTarget struct{ name, host string }
 // NewOnward starts the rule for a walk resolving models under key (the
 // role; the re-embed migration's "embed_next") in admission class class.
 func NewOnward(key string, class dispatch.Class) *Onward {
-	return &Onward{key: key, urgent: class.Urgent(), quiet: true}
+	return &Onward{key: key, urgent: class.Urgent()}
 }
 
 // After decides how the walk goes on after the attempt on chain[i] failed
@@ -97,13 +94,9 @@ func NewOnward(key string, class dispatch.Class) *Onward {
 //   - a class with Next() (transport, gateway, rate limit, loop, …) goes on
 //     over the whole rest;
 //   - busy goes on over what AfterBusy keeps; with nothing kept the walk
-//     runs out, and Exhausted decides how it ends — the same for a busy
-//     answer at the last row as for one before other failures;
+//     runs out, and Exhausted ends it with the peer-busy refusal;
 //   - every other class (server fault, timeout, canceled, quota) stops with err.
 func (o *Onward) After(chain []Backend, i int, c ErrClass, err error) (next []Backend, stop error) {
-	if c != ClassBusy && c != ClassLoop {
-		o.quiet = false
-	}
 	if c.Next() {
 		return chain, nil
 	}
@@ -129,19 +122,22 @@ func RetryAfterOf(err error) time.Duration {
 
 // Exhausted is the error a walk that ran out of rows ends with — also when a
 // busy answer left nothing to go on to: the peer-busy refusal (BusyError)
-// when every failure was busy or loop and at least one was busy — the
-// request may be served once a peer has room —, else walkErr, the walker's
-// own error as before (a failure about a row's health was among them,
-// wherever it stood).
+// when at least one peer answered busy, whatever else failed and in which
+// order — every row the walk could still use is either busy or failed, so
+// the request may be served once a busy peer has room, and the answer says
+// when (Retry-After); the failures of the other rows are reported to the
+// pool and logged per attempt as before —, else walkErr, the walker's own
+// error. One decision for every walker and every order: the web chat's
+// saturation event, the model API's 429, the next run of background work.
 func (o *Onward) Exhausted(walkErr error) error {
-	if o.busy != nil && o.quiet {
+	if o.busy != nil {
 		return o.BusyError()
 	}
 	return walkErr
 }
 
-// BusyError is the refusal of a walk that every peer it may ask refused as
-// busy: an admission error of the walk (dispatch.AdmissionError, so every
+// BusyError is the refusal of a walk that met a busy peer and has no row
+// left to go on to (Exhausted): an admission error of the walk (dispatch.AdmissionError, so every
 // caller's handling of a refusal applies — 429 for a person, the next run
 // for background work, no health report), its cause a RejectionError with
 // dispatch.ErrPeerBusy and as Retry-After the smallest busy hint of the busy

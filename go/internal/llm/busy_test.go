@@ -186,6 +186,44 @@ func TestWalkChainGoesOnAfterABusyPeer(t *testing.T) {
 	}
 }
 
+// A walk that met a busy peer and has no row left ends with the peer-busy
+// refusal, whatever else failed on the way and in whichever order — on the
+// chat walk and on the gateway walk alike (the second review of F-W10: with
+// a gateway failure before the busy answer the walk ended with the busy
+// answer as its own error, after it with the gateway's; the web chat showed
+// "busy, not retryable" or "gateway").
+func TestWalkersEndWithTheRefusalAfterABusyPeerWhateverElseFailed(t *testing.T) {
+	withPolicy(t, failover.PolicyCtx)
+	gateway := &httpx.StatusError{Code: 503}
+	for _, order := range [][2]string{{"gateway", "busy"}, {"busy", "gateway"}} {
+		chain := []backends.Backend{
+			chatRow("peer-a", 80, backends.ProviderCtx, backends.LocalityLAN),
+			chatRow("peer-b", 70, backends.ProviderCtx, backends.LocalityLAN),
+		}
+		answer := map[string]error{"peer-a": gateway, "peer-b": busyPeerAnswer(3 * time.Second)}
+		if order[0] == "busy" {
+			answer = map[string]error{"peer-a": busyPeerAnswer(3 * time.Second), "peer-b": gateway}
+		}
+		call := func(_ context.Context, b backends.Backend, _, _ string, _ Options, _ time.Duration) (*ChatResponse, error) {
+			return nil, answer[b.Name]
+		}
+		adm := Admission{Admitter: slotDispatcher(t, 4, "http://peer-a:1", "http://peer-b:1"), Class: dispatch.ClassInteractive}
+		_, _, _, err := ChatChainVia(context.Background(), call, chain, "chat", "s", "u", Options{}, time.Minute, nil, adm)
+		var re *dispatch.RejectionError
+		if !IsAdmissionError(err) || !errors.Is(err, dispatch.ErrPeerBusy) || !errors.As(err, &re) || re.RetryAfter != 3*time.Second {
+			t.Errorf("chat walk, %s then %s: %v — want the peer-busy refusal with the peer's 3s", order[0], order[1], err)
+		}
+		attempt := func(_ context.Context, b *backends.Backend, _ *dispatch.Lease, _ time.Duration) (dispatch.Usage, bool, error) {
+			return dispatch.Usage{}, false, answer[b.Name]
+		}
+		rules := WalkRules{AllowedClasses: []dispatch.Class{dispatch.ClassBackground}}
+		_, _, err = WalkChain(context.Background(), chain, "chat", stepAcquirer{Admission{Admitter: passThrough(t), Class: dispatch.ClassBackground}}, nil, rules, attempt)
+		if !IsAdmissionError(err) || !errors.Is(err, dispatch.ErrPeerBusy) {
+			t.Errorf("gateway walk, %s then %s: %v — want the peer-busy refusal", order[0], order[1], err)
+		}
+	}
+}
+
 // passThrough is a dispatcher without a policy: every acquire is admitted at once.
 func passThrough(t *testing.T) *dispatch.Dispatcher {
 	t.Helper()

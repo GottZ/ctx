@@ -411,7 +411,8 @@ func ChatChainVia(ctx context.Context, call ChatFunc, chain []backends.Backend, 
 		// STOP classes: 500 (the server RAN the request — often
 		// deterministic per prompt, the doctrine anchor) and the attempt
 		// timeout (slow-but-alive is not down); after busy the rest the
-		// busy rule keeps (nothing kept: the walk runs out, Exhausted below).
+		// busy rule keeps (nothing kept: the walk runs out, and Exhausted
+		// below ends it with the peer-busy refusal).
 		var stop error
 		if chain, stop = onward.After(chain, i, class, err); stop != nil {
 			return nil, nil, attempts, stop
