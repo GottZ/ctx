@@ -637,6 +637,12 @@ func (h *SettingsHandler) writeSetting(r *http.Request, key string, value json.R
 			meta, _ := json.Marshal(map[string]int{mcpInstructionsBaseField: history[len(history)-1].ID})
 			return struct{}{}, store.UpsertSettingWithMetadata(r.Context(), tx, key, scope, value, meta, actorID(r))
 		}
+		if config.IsCosineScale(key) {
+			// A cosine of the serving embedding model's space: the row is
+			// stamped with that model and counts only while it serves
+			// (migration 202).
+			return struct{}{}, store.UpsertSettingStamped(r.Context(), tx, key, scope, value, actorID(r))
+		}
 		return struct{}{}, store.UpsertSetting(r.Context(), tx, key, scope, value, actorID(r))
 	})
 	return err

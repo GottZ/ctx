@@ -171,6 +171,7 @@ func embedMigrationCmd(getClient func() (*Client, error)) *cobra.Command {
 	cmd.AddCommand(embedMigrationRegisterCmd(getClient))
 	cmd.AddCommand(embedMigrationModelsCmd(getClient))
 	cmd.AddCommand(embedMigrationQueryPrefixCmd(getClient))
+	cmd.AddCommand(embedMigrationCalibrateCmd(getClient))
 	return cmd
 }
 

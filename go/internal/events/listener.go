@@ -384,8 +384,16 @@ func (h *SettingsWriteHandler) HandleNotification(ctx context.Context, notificat
 	}
 	// Disable-profile and embedding model register entity branches
 	// (poolEntity): both live in the backend-pool snapshot beside the rows.
+	// A register write can move the serving pointer (a confirm, a rollback),
+	// which the cosine-scale settings are bound to (migration 202,
+	// settings.bindCosineRows): it rebuilds the config snapshot too — the
+	// full _global reload of the branch below, which also drops every tenant
+	// generation.
 	if h.poolEntity(ctx, p.Entity) {
-		return nil
+		if p.Entity != "context_embed_models" {
+			return nil
+		}
+		p.Scope = ""
 	}
 	// Block-type registry entity branch (WF T3, design 01 §4.3): the 072
 	// notify trigger rides the same channel; without this branch the write

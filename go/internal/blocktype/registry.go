@@ -208,6 +208,13 @@ func (r *Registry) snapshotForScope(ctx context.Context, tenantScope string) *Se
 	return res.(*Set)
 }
 
+// thresholdsModelCol reads a registry row's stamp: the embedding model its
+// guard thresholds were set under (metadata.embed_model, migration 202;
+// GuardPolicy.ThresholdsModel). In metadata, not in config: an older binary
+// decodes config strictly and would refuse a key it does not know. The
+// column exists on every schema since the baseline; empty = no stamp.
+const thresholdsModelCol = `COALESCE(metadata->>'embed_model', '')`
+
 // buildTenantSet resolves the effective per-tenant *Set: the base policies with
 // the tenant's own context_block_types rows merged over them (D6 — the tenant
 // row WINS on a name collision; NO monotonic narrowing in v1). A tenant with no
@@ -217,7 +224,7 @@ func (r *Registry) snapshotForScope(ctx context.Context, tenantScope string) *Se
 // the caller falls back to base (fail-safe, self-healing) — never a partial set.
 func (r *Registry) buildTenantSet(ctx context.Context, base *Set, pool *pgxpool.Pool, scope string) (*Set, error) {
 	rows, err := pool.Query(ctx,
-		`SELECT name, scope, builtin, is_default, config
+		`SELECT name, scope, builtin, is_default, config, `+thresholdsModelCol+`
 		   FROM context_block_types
 		  WHERE scope = $1
 		  ORDER BY name`, scope)
@@ -239,14 +246,16 @@ func (r *Registry) buildTenantSet(ctx context.Context, base *Set, pool *pgxpool.
 			name, sc           string
 			builtin, isDefault bool
 			rawConfig          []byte
+			thresholdsModel    string
 		)
-		if err := rows.Scan(&name, &sc, &builtin, &isDefault, &rawConfig); err != nil {
+		if err := rows.Scan(&name, &sc, &builtin, &isDefault, &rawConfig, &thresholdsModel); err != nil {
 			return nil, fmt.Errorf("blocktype: scan tenant registry row: %w", err)
 		}
 		p, err := DecodePolicy(name, sc, builtin, isDefault, rawConfig)
 		if err != nil {
 			return nil, err // corrupt tenant row: caller falls back to base
 		}
+		p.Guard.ThresholdsModel = thresholdsModel
 		warnWorkflowForgeMap(p)
 		tenantPolicies = append(tenantPolicies, p)
 	}
@@ -433,7 +442,7 @@ func (r *Registry) Reload(ctx context.Context, pool *pgxpool.Pool) error {
 	r.pool.Store(pool)
 
 	rows, err := pool.Query(ctx,
-		`SELECT name, scope, builtin, is_default, config
+		`SELECT name, scope, builtin, is_default, config, `+thresholdsModelCol+`
 		   FROM context_block_types
 		  WHERE scope = $1
 		  ORDER BY name`, globalScope)
@@ -454,14 +463,16 @@ func (r *Registry) Reload(ctx context.Context, pool *pgxpool.Pool) error {
 			name, scope        string
 			builtin, isDefault bool
 			rawConfig          []byte
+			thresholdsModel    string
 		)
-		if err := rows.Scan(&name, &scope, &builtin, &isDefault, &rawConfig); err != nil {
+		if err := rows.Scan(&name, &scope, &builtin, &isDefault, &rawConfig, &thresholdsModel); err != nil {
 			return fmt.Errorf("blocktype: scan registry row: %w", err)
 		}
 		p, err := DecodePolicy(name, scope, builtin, isDefault, rawConfig)
 		if err != nil {
 			return err // corrupt row: whole reload fails, previous snapshot stays
 		}
+		p.Guard.ThresholdsModel = thresholdsModel
 		warnWorkflowForgeMap(p)
 		warnUntrustedDropped(p, compiled)
 		merged[p.Name] = p
