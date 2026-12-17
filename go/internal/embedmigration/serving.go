@@ -283,14 +283,17 @@ func AddTypeCalibrationIfNone(ctx context.Context, q Querier, model, typeName st
 	}
 	// Written as one entry into the stored document, not as the decoded
 	// calibration encoded again: a key this release does not know (written
-	// by SQL, or by a later release during a rolling deploy) stays.
+	// by SQL, or by a later release during a rolling deploy) stays. A types
+	// member of JSON null (written by SQL; it decodes as none) is none here
+	// too: null || {…} is an array, which no read decodes (issue #660,
+	// point 3).
 	entry, err := json.Marshal(tc)
 	if err != nil {
 		return false, fmt.Errorf("embedmigration: calibration: %w", err)
 	}
 	if _, err := q.Exec(ctx, `UPDATE context_embed_models
 		   SET calibration = jsonb_set(calibration, '{guard,types}',
-		         COALESCE(calibration->'guard'->'types', '{}'::jsonb) || jsonb_build_object($2::text, $3::jsonb))
+		         COALESCE(NULLIF(calibration->'guard'->'types', 'null'::jsonb), '{}'::jsonb) || jsonb_build_object($2::text, $3::jsonb))
 		 WHERE model_key = $1`, model, typeName, string(entry)); err != nil {
 		return false, fmt.Errorf("embedmigration: calibration: update %s: %w", model, err)
 	}
