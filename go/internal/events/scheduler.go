@@ -360,7 +360,12 @@ type Scheduler struct {
 
 	// Graceful shutdown: tracks running dream cycles and scheduler lifecycle.
 	dreamWg sync.WaitGroup
-	runDone chan struct{}
+	// migrationWg tracks the re-embed migration arm's goroutine: Run returns
+	// only after its cycle has ended and flushed its counters (review of
+	// #657, round 2, finding 6 — until part B the cycle ran inside Run's
+	// select, which Wait covered).
+	migrationWg sync.WaitGroup
+	runDone     chan struct{}
 
 	// dreamCycleCancel cancels the currently-running dream cycle (nil when idle).
 	// Guarded by dreamCycleMu. SetDreamMode(Off) calls it to abort in-flight work
@@ -960,7 +965,7 @@ func (s *Scheduler) Run(ctx context.Context) {
 	// cycle is followed by the next at once, which a case of this select
 	// would hold guard and digest for. Inert per cheap catalog probe while no
 	// migration is active.
-	go s.runEmbedMigrationLoop(ctx)
+	s.migrationWg.Go(func() { s.runEmbedMigrationLoop(ctx) })
 
 	// The dedicated embed-backfill arm (tracking issue: force-push.me/damienmoon/ctx/issues/1): pending
 	// embeddings used to be backfilled only at the top of the dream loop, so
@@ -1044,6 +1049,7 @@ func (s *Scheduler) Run(ctx context.Context) {
 		case <-ctx.Done():
 			slog.Info("scheduler: shutting down, waiting for active dream cycle...")
 			s.dreamWg.Wait()
+			s.migrationWg.Wait()
 			slog.Info("scheduler: shutdown complete")
 			return
 

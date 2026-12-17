@@ -145,6 +145,10 @@ func modelMismatchAttempt(attempts []embedcache.WireAttempt) string {
 // guard failure: pause with last_error, never store.
 var errMigrationServedModelMismatch = errors.New("embed-migrate: served backend resolved a foreign model under embed_next")
 
+// migrateFlushTimeout bounds a cycle's counter flush when the cycle's
+// context has ended (a shutdown): long enough for one UPDATE of one row.
+const migrateFlushTimeout = 10 * time.Second
+
 // runEmbedMigrationLoop is the migration arm's own goroutine (embed-parallel
 // part B; until then a case of Run()'s select): a cycle whose rounds took
 // their full quota is followed by the next one at once, every other cycle
@@ -176,7 +180,13 @@ func (s *Scheduler) runEmbedMigration(ctx context.Context) (full bool) {
 	cfg := s.cfg.SnapshotForTenant(ctx, store.GlobalScope)
 	router := s.newRouter(cfg, store.GlobalScope)
 	full, err := s.embedMigrationCycle(ctx, router, cfg)
-	if err != nil {
+	switch {
+	case err != nil && ctx.Err() != nil && errors.Is(err, context.Canceled):
+		// The shutdown ended the cycle: its rounds in flight rolled back, what
+		// committed is counted (the flush outlives the cancel) — a stop, not a
+		// fault (deploy.sh counts every ERROR line after a deploy).
+		slog.Info("scheduler: embed migration cycle ended by the shutdown", "error", err)
+	case err != nil:
 		slog.Error("scheduler: embed migration cycle error", "error", err)
 	}
 	return full && err == nil
@@ -276,7 +286,13 @@ func (s *Scheduler) embedMigrationCycle(ctx context.Context, router *dream.Route
 	// that HAPPENED is counted (§6.3: the counters are bookkeeping of past
 	// writes, not a progress promise).
 	if b.dirty || b.migrated+b.failed+b.skipped > 0 {
-		if err := embedmigration.ApplyCycleDelta(ctx, s.pool, mig.ID, b.migrated, b.failed, b.skipped, b.cursor); err != nil {
+		// The flush outlives a cancel of ctx (a shutdown in the middle of the
+		// cycle, review of #657, round 2, finding 6): the rounds that
+		// committed are counted, bounded by migrateFlushTimeout.
+		flushCtx, cancelFlush := context.WithTimeout(context.WithoutCancel(ctx), migrateFlushTimeout)
+		err := embedmigration.ApplyCycleDelta(flushCtx, s.pool, mig.ID, b.migrated, b.failed, b.skipped, b.cursor)
+		cancelFlush()
+		if err != nil {
 			if cycleErr == nil {
 				cycleErr = err
 			} else {

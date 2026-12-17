@@ -8,6 +8,10 @@ package events
 
 import (
 	"context"
+	"log/slog"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -98,4 +102,81 @@ func TestEmbedMigrateBatchedReview2_Integration(t *testing.T) {
 			t.Fatalf("counters (m/f/s) %d/%d/%d, want 3/0/1: the three blocks with a chain migrated, the credential skipped", st.Migrated, st.Failed, st.Skipped)
 		}
 	})
+}
+
+// TestRunWaitsForTheMigrationCycle_Integration (review of #657, round 2,
+// finding 6): the migration arm runs in its own goroutine since part B, and
+// Run — with it the scheduler's Wait — returns only after the cycle in
+// flight has ended and flushed its counters. A shutdown in the middle of a
+// cycle rolls back the round in flight and counts the round that committed
+// before it (the flush outlives the cancel), and it is no ERROR line.
+func TestRunWaitsForTheMigrationCycle_Integration(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test")
+	}
+	logs := &lockedBuf{}
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelInfo})))
+	defer slog.SetDefault(prev)
+
+	pool := ctxdSizedPool(t, testdb.SetupTestDB(t))
+	ctx := context.Background()
+	migID := seedMigrationRow(t, pool, "running")
+	seedMarkedBlocks(t, func(title, content string, age time.Duration) string {
+		return seedMigratableBlock(t, pool, title, content, "internal", age)
+	}, 2, 40)
+	srv := newListEmbedServer(t, nil)
+	bpool := backends.NewPool(nil, nil) // no querier: the listener's reload keeps this snapshot
+	bpool.SeedSnapshotForTest([]backends.Backend{embedNextPoolRow("embed-a", srv.srv.URL, 100)})
+	d := slotDispatcher(t, map[string]int{srv.srv.URL: 2}) // a share of one unit: one block per round, one round at a time
+
+	cfg := config.Defaults()
+	cfg.EmbedMigration = migCfg(8, 0).EmbedMigration
+	cfg.EmbedBackfill.Interval = 0 // the backfill arm stays out of it
+	s := NewScheduler(pool, config.NewStore(cfg), bpool, StartupConfig{})
+	s.embedVerifySync = true
+	s.SetDispatcher(d)
+
+	runCtx, stop := context.WithCancel(ctx)
+	defer stop()
+	stopped := make(chan struct{})
+	var once sync.Once
+	var hookDone atomic.Int64
+	migrateBeforeCommitHook = func(rows []migrateRow) {
+		for _, r := range rows {
+			if r.title == "blk-001" {
+				// The second round's vector is in its transaction: the
+				// shutdown comes now, and the round ends 400 ms later.
+				once.Do(func() {
+					stop()
+					close(stopped)
+					time.Sleep(400 * time.Millisecond)
+					hookDone.Store(time.Now().UnixNano())
+				})
+			}
+		}
+	}
+	t.Cleanup(func() { migrateBeforeCommitHook = nil })
+
+	go s.Run(runCtx)
+	select {
+	case <-stopped:
+	case <-time.After(60 * time.Second):
+		t.Fatalf("the second round never reached its commit (wire calls %v)", srv.recorded())
+	}
+	s.Wait()
+	waited := time.Now().UnixNano()
+
+	if done := hookDone.Load(); done == 0 || waited < done {
+		t.Fatalf("Wait returned before the cycle's round in flight ended (round done %d, wait returned %d)", done, waited)
+	}
+	st := readMigrationRow(t, pool, migID)
+	if got := countNextEmbedded(t, pool); got != 1 || st.Migrated != 1 {
+		t.Fatalf("embedding_next %d, migrated %d — want the first round counted (1 and 1), the round in flight rolled back", got, st.Migrated)
+	}
+	for line := range strings.SplitSeq(logs.String(), "\n") {
+		if strings.Contains(line, "level=ERROR") && strings.Contains(line, "embed migration") {
+			t.Errorf("the shutdown left an ERROR line: %s", line)
+		}
+	}
 }
