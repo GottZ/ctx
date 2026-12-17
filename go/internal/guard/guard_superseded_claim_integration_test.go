@@ -534,6 +534,17 @@ func TestGuardSupersededDefinitionMatchesTheQuery(t *testing.T) {
 		}
 		return out
 	}
+	// The one definition of "counts as replaced" (store.SupersededSQL, which
+	// the LLM verdict reads since #645): for a checked block that supersedes
+	// nothing, the check excludes exactly what it counts as replaced.
+	replaced := func(tg target) bool {
+		var out bool
+		if err := f.pool.QueryRow(ctx, `SELECT `+store.SupersededSQL("cb")+` FROM context_blocks cb WHERE cb.id = $1::uuid`,
+			tg.id).Scan(&out); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
 	excluded := func(tg target, x string) bool {
 		var out bool
 		if err := f.pool.QueryRow(ctx, `SELECT NOT (`+guard.GuardNotSupersededSQLForTest+`)
@@ -565,6 +576,11 @@ func TestGuardSupersededDefinitionMatchesTheQuery(t *testing.T) {
 			t.Logf("%s, checked by %s: superseded=%v, pinned pair=%v", name, f.roles[x], want, pair)
 			if x == checked && want != tg.want {
 				t.Errorf("%s: the query side reads it superseded=%v, the fixture means %v", name, want, tg.want)
+			}
+			if x == checked {
+				if got, shared := excluded(tg, x), replaced(tg); got != shared {
+					t.Errorf("%s, checked by %s: the check excludes it=%v, store.SupersededSQL counts it replaced=%v", name, f.roles[x], got, shared)
+				}
 			}
 			if got := excluded(tg, x); got != (want && !pair) {
 				t.Errorf("%s, checked by %s: the check excludes it=%v, the query side reads it superseded=%v, pinned pair=%v",

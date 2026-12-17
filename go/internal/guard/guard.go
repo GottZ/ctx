@@ -743,14 +743,14 @@ const archiveLockSQL = `SELECT CASE WHEN $1::uuid < $2::uuid
 // the same neighbour take the same shared locks and go on side by side. A
 // writer of these rows waits for the batch's commit, as a writer of a picked
 // block does; the run itself waits for nobody.
-const (
+var (
 	archiveNeighbourSQL = `SELECT scope, superseded_by IS NULL OR superseded_by = $2::uuid
 	  FROM context_blocks
 	 WHERE id = $1::uuid AND NOT is_archived
 	   FOR SHARE SKIP LOCKED`
 	archiveNeighbourGuessSQL = `SELECT pg_try_advisory_xact_lock_shared(hashtext('ctx:supersedes-guess'), hashtext($1::text))`
 	archiveNeighbourLinksSQL = `WITH held AS (
-	    SELECT dl.source_block_id, dl.raw_confidence, dl.pinned
+	    SELECT dl.source_block_id, dl.relationship, dl.raw_confidence, dl.pinned
 	      FROM context_dream_links dl
 	     WHERE dl.target_block_id = $1::uuid AND dl.relationship = 'supersedes'
 	       FOR KEY SHARE SKIP LOCKED)
@@ -758,7 +758,7 @@ const (
 	                                       WHERE target_block_id = $1::uuid AND relationship = 'supersedes'),
 	       EXISTS (SELECT 1 FROM held
 	                 JOIN context_blocks src ON src.id = held.source_block_id
-	                WHERE (held.raw_confidence >= 0.7 OR held.pinned)
+	                WHERE ` + store.SupersedesHidesSQL("held") + `
 	                  AND held.source_block_id <> $2::uuid
 	                  AND NOT src.is_archived
 	                  AND src.scope = $3)`

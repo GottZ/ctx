@@ -237,18 +237,20 @@ const guardCheckSourceIndex = `ctx_guard_check($1::uuid, $2::real, $3::real, $4:
 // BitmapAnd with idx_dream_links_supersedes, the partial index of every
 // supersedes link keyed by source, was chosen only in a small store whose
 // statistics counted a twentieth of its supersedes links.
-// ctx_guard_check (migration 201) carries
-// the same text with p_block_id for $1; TestGuardSupersededDefinitionMatchesTheQuery
-// and TestGuardExactSourceMatchesFunction hold the two and the query side
-// alike.
-const guardNotSupersededSQL = `(
+// The link condition is store.SupersedesHidesSQL, the one the query side and
+// the LLM verdict (store.SupersededSQL) read. ctx_guard_check (migration 201)
+// spells out the same condition, with p_block_id for $1 (SQL cannot call
+// the Go helper); TestGuardSupersededDefinitionMatchesTheQuery holds this
+// predicate against dream.SupersedesMap and store.SupersededSQL, and
+// TestGuardExactSourceMatchesFunction the function against the exact
+// statement.
+var guardNotSupersededSQL = `(
 	             ((cb.superseded_by IS NULL OR cb.superseded_by = $1::uuid)
 	              AND NOT EXISTS (
 	                    SELECT 1 FROM context_dream_links dl
 	                      JOIN context_blocks src ON src.id = dl.source_block_id
 	                     WHERE dl.target_block_id = cb.id
-	                       AND dl.relationship = 'supersedes'
-	                       AND (dl.raw_confidence >= 0.7 OR dl.pinned)
+	                       AND ` + store.SupersedesHidesSQL("dl") + `
 	                       AND dl.source_block_id <> $1::uuid
 	                       AND NOT src.is_archived
 	                       AND src.scope = cb.scope
@@ -283,7 +285,7 @@ const guardNotSupersededSQL = `(
 // candidate has) counts as no candidate: clean, similarity 0, no match — the
 // rule the function follows since migration 188 (issue #396). The guard sits
 // on the one row LIMIT 1 keeps, so it adds nothing per candidate.
-const guardCheckSourceExact = `(SELECT
+var guardCheckSourceExact = `(SELECT
 	    CASE WHEN h.id IS NULL THEN 'clean'
 	         WHEN h.sim >= $2::real THEN 'near_duplicate'
 	         WHEN h.sim >= $3::real THEN 'needs_review'
