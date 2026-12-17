@@ -571,7 +571,10 @@ POST /api/manage {"action":"backend-list"}                 # rows + live status 
 POST /api/manage {"action":"backend-create","data":{…}}    # full validation, see below
 POST /api/manage {"action":"backend-update","id":…,"data":{…}}   # single-field patch
 POST /api/manage {"action":"backend-delete","id":…}        # hard delete (llmlog history stays readable)
-POST /api/manage {"action":"backend-test","id":…,"data":{"probe":"chat"}}  # reachability dry-run
+POST /api/manage {"action":"backend-test","id":…}           # reachability dry-run
+POST /api/manage {"action":"backend-test","id":…,"data":{"probe":"chat"}}    # + a 1-token chat of the chat model
+POST /api/manage {"action":"backend-test","id":…,"data":{"probe":"models"}}  # + one real request per model, and the chat window
+POST /api/manage {"action":"backend-test","data":{"probe":"window",…spec}}   # the chat model's window, id or unsaved spec
 POST /api/manage {"action":"backend-test","data":{"probe":"embed-equivalence",…spec}}  # cosine proof, id optional
 POST /api/manage {"action":"backend-reorder","data":{"order":[id…],"expected":{id:prio…}}}  # atomic priority ladder
 ```
@@ -587,6 +590,31 @@ answers `409 {error:"stale", current:{…}}` instead of being overwritten; a
 foreign/unknown id or a partial order is a 422. This is what the admin table's
 drag-reorder and ▲▼ ride on — the per-row `priority` patch stays for direct
 numeric placement (the prio cell's click-to-edit).
+
+**Model and window probes (issue #701).** `probe:"models"` sends, per model the
+row resolves for its roles, the smallest real request: a chat of one token for
+`synthesis`, `translate`, `chat`, `digest`, `dream` and `classify` (the call
+`probe:"chat"` makes; on an `ollama` row bounded at 90 s, since Ollama loads a
+model on its first request), the embedding of one word for `embed` and
+`dream-embed` (the call a query makes). The answer keeps every field of the
+reachability test (`checks` also gets `model_<m>` per chat model, as with
+`probe:"chat"`) and adds `models`: `[{model, kind, roles, check}]`, `check` `ok`
+or `error: <class>` (an answer ctx cannot store names its reason, e.g. a vector
+shorter than the column); a failed request whose server lists its models adds
+`served` and, when the model is not among them, `served_models`. A row with the
+`synthesis` role also gets `window`: `declared` (its `num_ctx`), what the server
+reports (`tokens` and `source`, or `reason`, and `limit` where the server names
+the model's trained maximum) and `fallback` (`pool.external_num_ctx_fallback`).
+`probe:"window"` answers that `window` alone, with `model`, for a row (`id`) or
+an **unsaved** spec (`base_url`, `protocol`, `provider_class`, `model_map`,
+`api_key_ref`, `scope`): the seed and `ctx init` ask it before they write a
+chat row. What is read per engine, and why the trained maximum is never the
+window, is in [operations — the chat row's window](operations.md#the-chat-rows-window).
+On an `ollama` row whose model is not loaded the probe loads it with the
+one-token chat first and adds its outcome as `check`. `backend-create` and
+`backend-update` answer a warning for a row that serves `synthesis` without a
+window, where neither its class (`openrouter`) nor `pool.external_num_ctx_fallback`
+resolves one: every question through it would end in `synthesis failed`.
 
 **Embed-equivalence probe.** `probe:"embed-equivalence"` embeds a fixed canonical
 sample set (both asymmetric prefixes, Umlaute, code, symbol noise) on the local
