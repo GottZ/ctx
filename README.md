@@ -196,9 +196,12 @@ Below v4.19.0, v5 refuses the database. Path and rollback:
    the server rejects it, init says so and asks again; it never saves such a key. Then it asks for your model host,
    its protocol, a chat model and an embedding model, seeds the backend pool and tests what it wrote. Give the
    host as the ctx container reaches it: `localhost` there is the container itself. `ctx init` also offers two
-   Claude Code hooks for subagents and the statusline; `ctx init --remove` takes them out again. For
-   harrier-oss-v1-0.6b, take the steps before `ctx init` in [Operations](docs/operations.md#setting-it-up) first:
-   its query prefix cannot be added once a backend serves it.
+   Claude Code hooks for subagents and the statusline; `ctx init --remove` takes them out again. On the `openai`
+   protocol init asks for no context window, and a chat row without one answers every question with
+   `synthesis failed`: give it one with `ctx backends update <id> '{"num_ctx": 32768}'` (the model's window in
+   tokens; `ctx backends` lists the ids). For harrier-oss-v1-0.6b, take the steps before `ctx init` in
+   [Operations](docs/operations.md#setting-it-up) first: they register harrier, name it the serving model before
+   its first vector and seed the pool with harrier on its own host.
 
    ```bash
    ctx init
