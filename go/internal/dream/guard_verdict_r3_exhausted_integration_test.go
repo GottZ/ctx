@@ -4,7 +4,6 @@ package dream
 
 import (
 	"context"
-	"errors"
 	"testing"
 
 	"github.com/GottZ/ctx/internal/backends"
@@ -64,7 +63,7 @@ func TestGuardVerdictR3_C3_AnExhaustedBlockIsVisibleAndComesBack(t *testing.T) {
 	ctx := context.Background()
 	scopes := []string{"private"}
 	gvSeed(t, pool)
-	down := gvR2Seam(t, func(int, string) (*llm.ChatResponse, error) { return nil, errors.New("down") })
+	down := gvR2Seam(t, func(int, string) (*llm.ChatResponse, error) { return nil, gvDown() })
 	for i := 0; i < 20; i++ {
 		gvRun(t, pool)
 		gvR2Due(t, pool, gvNew)

@@ -4,7 +4,6 @@ package dream
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -56,7 +55,7 @@ func TestGuardVerdictR2_B5_EveryFailurePauses(t *testing.T) {
 		if _, err := pool.Exec(ctx, `UPDATE context_blocks SET metadata = (metadata || '{"guard_verdict_attempts": 34}') - 'guard_verdict_retry_at' WHERE id = $1::uuid`, gvNew); err != nil {
 			t.Fatal(err)
 		}
-		calls := gvR2Seam(t, func(int, string) (*llm.ChatResponse, error) { return nil, errors.New("down") })
+		calls := gvR2Seam(t, func(int, string) (*llm.ChatResponse, error) { return nil, gvDown() })
 		for i := 0; i < 5; i++ {
 			gvRun(t, pool)
 		}
@@ -73,7 +72,7 @@ func TestGuardVerdictR2_B5_EveryFailurePauses(t *testing.T) {
 			mu.Lock()
 			hits++
 			mu.Unlock()
-			w.WriteHeader(400)
+			w.WriteHeader(500)
 			_, _ = io.WriteString(w, "x"+strings.Repeat("ü", 1000))
 		}))
 		defer srv.Close()
