@@ -53,7 +53,8 @@ type Call struct {
 	Scopes []string
 	// BlockIDs are the ids of every block whose text or title the prompt
 	// shows. The recorder writes the row only while all of them exist, and
-	// a scope purge that deletes one of them takes the row.
+	// a hard delete of one of them (a scope purge, a tenant delete) takes
+	// the row, whatever scope it names.
 	BlockIDs []string
 	// Sensitivity is the sensitivity the call's chain resolved at.
 	Sensitivity string

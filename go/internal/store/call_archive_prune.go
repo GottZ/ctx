@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -43,13 +44,13 @@ func pruneCallArchive(ctx context.Context, pool *pgxpool.Pool, tenantID string, 
 }
 
 // purgeCallArchiveSQL deletes up to $3 rows of the call archive that name the
-// scope $1 and show a block that no longer exists — the rows a scope purge
-// leaves without their source. A row names the blocks of its prompt in
-// block_ids; a row without them (none is written so) that predates the
-// purge ($2) goes on every purge of its scope, its blocks unknown. The
-// recorder writes a row only while every block of it exists, under a
-// key-share lock the purge's delete waits for (callarchive/record), so a
-// row committed after this pass names no deleted block.
+// scope $1 and show a block that no longer exists. The rows of the blocks a
+// purge deletes went with them in their batch (deleteArchiveOfBlocks); this
+// pass is for the rest: a row without block_ids (none is written so) that
+// predates the purge ($2) goes on every purge of its scope, its blocks
+// unknown. The recorder writes a row only while every block of it exists,
+// under a key-share lock the purge's delete waits for (callarchive/record),
+// so a row committed after this pass names no deleted block.
 const purgeCallArchiveSQL = `DELETE FROM context_call_archive WHERE (id, created_at) IN (
  SELECT a.id, a.created_at FROM context_call_archive a
   WHERE a.scopes @> ARRAY[$1::text]
@@ -96,3 +97,36 @@ func ClearCallArchive(ctx context.Context, pool *pgxpool.Pool, scopes []string) 
 // clearCallArchiveSQL deletes up to $2 rows that name one of the scopes $1.
 const clearCallArchiveSQL = `DELETE FROM context_call_archive WHERE (id, created_at) IN (
  SELECT a.id, a.created_at FROM context_call_archive a WHERE a.scopes && $1::text[] LIMIT $2)`
+
+// archiveOfBlocksSQL deletes every call archive row that shows one of the
+// blocks $1 — whichever scopes the row names: a block recorded in one scope
+// and moved to another before its delete is found by its id
+// (idx_call_archive_block_ids, GIN).
+const archiveOfBlocksSQL = `DELETE FROM context_call_archive WHERE block_ids && $1::uuid[]`
+
+// deleteArchiveOfBlocks is the hard block delete's own pass over the call
+// archive (migration 204), in the delete's transaction: every row that shows
+// one of ids goes with them (store.PurgeScope's batches, the tenant delete's
+// block batches). The recorder writes a row under a key-share lock on every
+// block it shows (callarchive/record), which the block DELETE waits for: a
+// row committed before the delete is visible to this statement, which runs
+// after it in the same READ COMMITTED transaction; a row after it finds a
+// block gone and is not written. A schema before migration 204 has no
+// archive. It returns the rows deleted.
+func deleteArchiveOfBlocks(ctx context.Context, tx pgx.Tx, ids []string) (int64, error) {
+	if len(ids) == 0 {
+		return 0, nil
+	}
+	have, err := pruneExisting(ctx, tx, []string{"context_call_archive"})
+	if err != nil {
+		return 0, err
+	}
+	if !have["context_call_archive"] {
+		return 0, nil
+	}
+	tag, err := tx.Exec(ctx, archiveOfBlocksSQL, ids)
+	if err != nil {
+		return 0, fmt.Errorf("store: delete the call archive rows of deleted blocks: %w", err)
+	}
+	return tag.RowsAffected(), nil
+}

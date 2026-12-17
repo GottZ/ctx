@@ -99,8 +99,8 @@ func TestMigration204WayBack(t *testing.T) {
 	}
 	var idx int
 	if err := pool.QueryRow(ctx, `SELECT count(*)::int FROM pg_indexes WHERE schemaname = current_schema() AND tablename = 'context_call_archive'
-	  AND indexname IN ('idx_call_archive_scopes', 'idx_call_archive_call', 'idx_call_archive_pipeline')`).Scan(&idx); err != nil || idx != 3 {
-		t.Errorf("indexes %d (err %v), want 3", idx, err)
+	  AND indexname IN ('idx_call_archive_scopes', 'idx_call_archive_block_ids', 'idx_call_archive_call', 'idx_call_archive_pipeline')`).Scan(&idx); err != nil || idx != 4 {
+		t.Errorf("indexes %d (err %v), want 4", idx, err)
 	}
 	// A row in it, so the way back drops chunks too.
 	if _, err := pool.Exec(ctx, `INSERT INTO context_call_archive (pipeline, scopes) VALUES ('m204', ARRAY['private'])`); err != nil {

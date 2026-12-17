@@ -24,7 +24,7 @@
 --       call        pipeline, prompt_id, prompt_version, prompt_variant,
 --                   wire, path, backend_name, model, scopes, sensitivity,
 --                   block_ids (every block whose text or title the prompt
---                   shows: a purge of one of them takes the row),
+--                   shows: a hard delete of one of them takes the row),
 --                   ctx_version, client_request_id (reserved)
 --       request     request_key (sha256 over wire, path and the messages
 --                   with the call's own nonces replaced by the null nonce),
@@ -42,15 +42,18 @@
 --                   columns, what the budget (archive.max_bytes) counts.
 --     No tenant column (model C: the scope is the discriminator), and no
 --     foreign key: a row outlives nothing it names — a tenant's delete
---     drains the rows whose scopes it owned (store.PruneTenant), a scope
---     purge the rows that show a block it deleted (store.PurgeScope), and
---     the writer writes a row only while every scope of it belongs to an
---     active tenant that has recording on, under that tenant's run gate,
---     and while every block of block_ids still exists (a key-share lock on
---     them, which a purge's delete waits for).
+--     drains the rows whose scopes it owned (store.PruneTenant), every hard
+--     block delete (a scope purge, a tenant delete) the rows that show a
+--     block it deleted, in its own transaction and whatever scope the row
+--     names, and the writer writes a row only while every scope of it
+--     belongs to an active tenant that has recording on, under that
+--     tenant's run gate, and while every block of block_ids still exists
+--     (a key-share lock on them, which a block's delete waits for).
 -- (2) Indexes: the time index create_hypertable makes (created_at DESC:
 --     the janitor's oldest row and the export's window), the scopes (GIN:
---     the prune's "scopes && the tenant's scopes"), the call id, and the
+--     the prune's "scopes && the tenant's scopes"), the block ids (GIN: a
+--     hard block delete takes every row that shows the block, "block_ids &&
+--     the deleted ids", whatever scope the row names), the call id, and the
 --     pipeline with the time (the export's filter).
 --
 -- Not in the backups: backup.sh leaves the data of this table's chunks out
@@ -125,6 +128,8 @@ SELECT create_hypertable(
 
 CREATE INDEX IF NOT EXISTS idx_call_archive_scopes
     ON context_call_archive USING gin (scopes);
+CREATE INDEX IF NOT EXISTS idx_call_archive_block_ids
+    ON context_call_archive USING gin (block_ids);
 CREATE INDEX IF NOT EXISTS idx_call_archive_call
     ON context_call_archive (call_id);
 CREATE INDEX IF NOT EXISTS idx_call_archive_pipeline

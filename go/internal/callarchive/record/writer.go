@@ -297,8 +297,9 @@ const stillOwnedSQL = `SELECT count(*)::int FROM context_tenant_scopes ts
  WHERE ts.scope = ANY($1::text[]) AND ts.tenant_id = ANY($2::uuid[])`
 
 // blocksHeldSQL takes a key-share lock on every block the row names, in id
-// order, and returns them: a scope purge's DELETE of one of them waits for
-// this insert to commit (and then drains the row), and a block it already
+// order, and returns them: a hard DELETE of one of them (a scope purge, a
+// tenant delete) waits for this insert to commit and then takes the row in
+// its own transaction (store.deleteArchiveOfBlocks), and a block it already
 // deleted is missing here (the row is not written). Fewer rows than ids: a
 // block of the prompt is gone.
 const blocksHeldSQL = `SELECT b.id FROM context_blocks b WHERE b.id = ANY($1::uuid[]) ORDER BY b.id FOR KEY SHARE`

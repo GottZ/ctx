@@ -563,3 +563,58 @@ func TestJanitorReadsYoungAndChangedChunks(t *testing.T) {
 		t.Errorf("retention 0 dropped %d chunks", s.ChunksDropped)
 	}
 }
+
+// move puts block id into scope to (store.UpdateBlock, the production path
+// of a scope move).
+func (f *fixture) move(t *testing.T, id, from, to string) {
+	t.Helper()
+	if _, _, err := store.UpdateBlock(context.Background(), f.pool, id, store.UpdateBlockData{Scope: &to}, []string{from, to}); err != nil {
+		t.Fatalf("move %s to %s: %v", id, to, err)
+	}
+}
+
+// TestRecordHardDeleteTakesTheRowsOfAMovedBlock (review of #689, bot Nr.
+// 22): a block recorded in one scope and moved to another before its hard
+// delete takes its archive rows with it — through a scope purge of the
+// scope it moved to (counted in deleted.call_archive) and through the delete
+// of the tenant it moved to, whatever scope the row names.
+func TestRecordHardDeleteTakesTheRowsOfAMovedBlock(t *testing.T) {
+	f := newFixture(t, record.Options{})
+	ctx := context.Background()
+	a := f.tenant(t, "arch-mv", "arch-mv1", "arch-mv2")
+	b := f.tenant(t, "arch-mv-b", "arch-mv-b1")
+	f.setPolicy(func(p *record.Policy) { p.Tenants = map[string]bool{a: true, b: true} })
+
+	// Within a tenant: recorded in mv1, moved to mv2, mv2 purged.
+	x := f.block(t, "arch-mv1", "moved", "moved block")
+	stay := f.block(t, "arch-mv1", "kept", "kept block")
+	f.callShowing(t, "guard-verdict", []string{x, stay}, "arch-mv1")
+	f.callShowing(t, "guard-verdict", []string{stay}, "arch-mv1")
+	f.settle(t)
+	f.move(t, x, "arch-mv1", "arch-mv2")
+	res := purge(t, f.pool, "arch-mv2", store.PurgeFilter{})
+	if res.Deleted == nil || res.Deleted.Blocks != 1 || res.Deleted.CallArchive != 1 {
+		t.Errorf("purge of the scope the block moved to deleted %+v, want 1 block and its 1 row", res.Deleted)
+	}
+	if n := f.rows(t, `block_ids @> ARRAY[$1::uuid]`, x); n != 0 {
+		t.Errorf("%d rows still show the purged block", n)
+	}
+	if n := f.rows(t, `block_ids = ARRAY[$1::uuid]`, stay); n != 1 {
+		t.Errorf("the row of the kept block: %d, want 1", n)
+	}
+
+	// Across tenants: recorded in A's scope, moved into B's, B deleted.
+	y := f.block(t, "arch-mv1", "moved", "block that changes tenant")
+	f.callShowing(t, "guard-verdict", []string{y}, "arch-mv1")
+	f.settle(t)
+	f.move(t, y, "arch-mv1", "arch-mv-b1")
+	if err := store.PruneTenant(ctx, f.pool, b, store.AuditStamp{}); err != nil {
+		t.Fatal(err)
+	}
+	if n := f.rows(t, `block_ids @> ARRAY[$1::uuid]`, y); n != 0 {
+		t.Errorf("%d rows still show the block the tenant delete took", n)
+	}
+	if n := f.rows(t, `block_ids = ARRAY[$1::uuid]`, stay); n != 1 {
+		t.Errorf("the tenant delete took a row of another tenant's block: %d left, want 1", n)
+	}
+}
