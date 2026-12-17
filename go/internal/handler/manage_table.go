@@ -217,6 +217,7 @@ var manageActions = map[string]manageAction{
 	"eject-mode":               {tierFn: gamingModeTier, handle: dropAuth((*ManageHandler).handleGamingMode)},
 	"embed-backfill-release":   {tier: tierTenantAdmin, handle: (*ManageHandler).handleEmbedBackfillRelease},
 	"embed-migration-abort":    {tier: tierServerAdmin, handle: dropAuth((*ManageHandler).handleEmbedMigrationAbort)},
+	"embed-migration-calibrate": {tier: tierServerAdmin, handle: dropAuth((*ManageHandler).handleEmbedMigrationCalibrate)},
 	"embed-migration-cleanup":  {tier: tierServerAdmin, handle: dropAuth((*ManageHandler).handleEmbedMigrationCleanup)},
 	"embed-migration-confirm":  {tier: tierServerAdmin, handle: dropAuth((*ManageHandler).handleEmbedMigrationConfirm)},
 	"embed-migration-create":   {tier: tierServerAdmin, handle: dropAuth((*ManageHandler).handleEmbedMigrationCreate)},

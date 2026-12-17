@@ -310,6 +310,8 @@ func envelopeInventory() map[string]inventoryEntry {
 		"admin embed-migration register": e1(-1, "admin", "embed-migration", "register", "m", "--family", "f", "--native-dims", "1024", "--stored-dims", "1024"),
 		"admin embed-migration models":   e1(-1, "admin", "embed-migration", "models"),
 		"admin embed-migration query-prefix": e1(-1, "admin", "embed-migration", "query-prefix", "m", "--builtin"),
+		// migration 202: a model's calibration (shown without --file).
+		"admin embed-migration calibrate": e1(-1, "admin", "embed-migration", "calibrate", "m"),
 
 		// ── #318: ingest leaves the silent group, 0 → 1 ────────────────────
 		// It never ran in a hook. The vault is the one TestEnvelopeContractPerCommand
