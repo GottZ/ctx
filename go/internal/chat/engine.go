@@ -50,6 +50,16 @@ type BackendProvider interface {
 	ChatChain(ctx context.Context, required backends.Sensitivity, tenant string) ([]backends.Backend, error)
 }
 
+// BusyHinter is the optional part of a BackendProvider that takes a ctx
+// peer's busy answer (design/04 §4.4, F-W10): the row carries the busy hint
+// for the answer's Retry-After (backends.Pool.ReportFailure with ClassBusy),
+// so the choice of the next turns passes it over while an equal row is free.
+// The chat walk reports nothing else to the pool. A provider without it (a
+// test fake) takes no hint.
+type BusyHinter interface {
+	HintBusy(backendID string, retryAfter time.Duration)
+}
+
 // Config carries the web-chat knobs (filled from the F1 snapshot by the handler;
 // tests fill it directly). The engine is config-package agnostic.
 type Config struct {
@@ -642,6 +652,7 @@ chainLoop:
 			class := backends.Classify(err, b.ProviderClass)
 			slog.Warn("chat: stream attempt failed", "backend", b.Name, "iteration", iter,
 				"class", class.String(), "error", err)
+			e.hintBusy(b.ID, class, err)
 			if !started {
 				// Failover only before the first byte reached the client: the
 				// class's Next, after a busy answer the rest the busy rule
@@ -660,6 +671,17 @@ chainLoop:
 	// carries its name (§3.5 — code + backend name, never the raw URL) — or
 	// the peer-busy refusal when only busy peers answered (F-W10).
 	return streamOutcome{backend: lastBackend, err: onward.Exhausted(lastErr), spent: spent}
+}
+
+// hintBusy hands a failed attempt of row id to the provider's pool when it
+// was a busy answer (class busy; BusyHinter), with the answer's Retry-After.
+func (e *Engine) hintBusy(id string, class backends.ErrClass, err error) {
+	if class != backends.ClassBusy {
+		return
+	}
+	if h, ok := e.provider.(BusyHinter); ok {
+		h.HintBusy(id, backends.RetryAfterOf(err))
+	}
 }
 
 // toolsFor decides the tool definitions one attempt sends. Tools run only on
@@ -1059,4 +1081,12 @@ func (p *PoolProvider) ChatChain(_ context.Context, required backends.Sensitivit
 		}
 	}
 	return gated, nil
+}
+
+var _ BusyHinter = (*PoolProvider)(nil)
+
+// HintBusy is the BusyHinter of the production provider: the busy hint on
+// the pool's row (a busy answer is no failure — no streak, no cooldown).
+func (p *PoolProvider) HintBusy(backendID string, retryAfter time.Duration) {
+	p.pool.ReportFailure(backendID, backends.ClassBusy, retryAfter)
 }
