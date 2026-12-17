@@ -3,6 +3,7 @@ package dispatch
 import (
 	"context"
 	"log/slog"
+	"math/rand/v2"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -174,6 +175,10 @@ type targetState struct {
 	// §4.9): finish − admitted of every lease end, accessed ONLY through
 	// leaseRing — the published p50/p90 feed the external prediction.
 	leases [numClasses]waitRing
+	// foreign holds the in-house waiters queued on ANOTHER target that this
+	// target may admit as well (AcquireAny, any.go): a wake that leaves a
+	// unit free hands it to the oldest of them (seatFreedLocked).
+	foreign map[*waiter]struct{}
 }
 
 // Dispatcher is the process-wide admission layer (I-D1: exactly one). Policy
@@ -236,6 +241,11 @@ type Dispatcher struct {
 	// closed is set by Close (A03-W10): no settle timer starts after it —
 	// a release then ends its lease at once (settle.go). Guarded by mu.
 	closed bool
+
+	// rot is the rotating start of the choice among several targets
+	// (chooseLocked, any.go): a tie goes to the next target each time.
+	// Seeded at random, so instances do not choose in step. Guarded by mu.
+	rot uint64
 }
 
 // New constructs the dispatcher and starts its two goroutines: the reaper
@@ -251,6 +261,7 @@ func New(logger *slog.Logger, s Settings) *Dispatcher {
 		targets:   make(map[string]*targetState),
 		spellings: make(map[string]*targetState),
 		stopLoops: make(chan struct{}),
+		rot:       rand.Uint64(), //nolint:gosec // a tie-break start, not security material
 	}
 	s.RankOrder = d.resolveRankOrder(s.RankOrder)
 	s.ExternalRetryAfterSteps = d.resolveRetryAfterSteps(s.ExternalRetryAfterSteps)
@@ -331,15 +342,28 @@ func (d *Dispatcher) InteractiveDemand() int {
 // downgraded, A03-W1), then the principal gate (ErrPrincipalConflict,
 // ErrClassUnauthorized — I-K10, W01-7), then the B8 class authorization.
 func (d *Dispatcher) Acquire(ctx context.Context, req Request) (*Lease, context.Context, error) {
+	_, l, runCtx, err := d.acquire(ctx, []Candidate{{Request: req}})
+	return l, runCtx, err
+}
+
+// acquire is Acquire over one or more candidates (AcquireAny, any.go): the
+// door checks on the request the candidates share, the choice of the target
+// (chooseLocked) and the admission or the wait on it in ONE mutex section,
+// so concurrent callers never choose the same free unit. With one candidate
+// it is Acquire as it always was. idx names the candidate the answer is
+// about: the admitting one, or the one the refusal or the wait concerned
+// (0 for a refusal at the door).
+func (d *Dispatcher) acquire(ctx context.Context, cands []Candidate) (int, *Lease, context.Context, error) {
+	req := cands[0].Request
 	if err := ctx.Err(); err != nil {
-		return nil, nil, err // canceled ctx never takes a wait slot
+		return 0, nil, nil, err // canceled ctx never takes a wait slot
 	}
 	if !req.Class.valid() {
-		return nil, nil, d.refuseInvalidClass("acquire", req.Class, req.Target.Origin, req.Role)
+		return 0, nil, nil, d.refuseInvalidClass("acquire", req.Class, req.Target.Origin, req.Role)
 	}
 	principal := principalFromContext(ctx)
 	if err := d.refusePrincipal("acquire", principal, req); err != nil {
-		return nil, nil, err
+		return 0, nil, nil, err
 	}
 	class := req.Class
 	if class == ClassInteractive && principal.ApiKeyID == "" {
@@ -360,33 +384,22 @@ func (d *Dispatcher) Acquire(ctx context.Context, req Request) (*Lease, context.
 	}
 	now := time.Now()
 	runCtx, cancel := context.WithCancelCause(ctx)
-	w := &waiter{
-		class:      class,
-		principal:  principal,
-		role:       req.Role,
-		enqueued:   now,
-		reapRef:    reapReference(req.Deadline, ctx),
-		deadlineIn: req.DeadlineIn,
-		weight:     requestWeight(class, req.Weight),
-		cont:       req.Continuation && class.External(),
-		stream:     req.Stream,
-		runCtx:     runCtx,
-		cancel:     cancel,
-		admitCh:    make(chan struct{}),
-	}
 
 	d.mu.Lock()
 	opStart := time.Now()
-	st := d.targetLocked(canonicalOrigin(req.Target.Origin))
+	ch := d.chooseLocked(ctx, cands, class, principal, now)
+	idx, st, w := ch.idx, ch.sts[ch.idx], ch.ws[ch.idx]
+	w.runCtx, w.cancel, w.admitCh = runCtx, cancel, make(chan struct{})
+	req = cands[idx].Request
 	l, err := d.admitNowLocked(st, w, now)
 	if l != nil || err != nil {
 		d.opDone(opStart)
 		d.mu.Unlock()
 		if err != nil {
 			cancel(context.Canceled)
-			return nil, nil, err
+			return idx, nil, nil, err
 		}
-		return l, runCtx, nil
+		return idx, l, runCtx, nil
 	}
 	// The wait budget (A03-W5, waitbudget.go): external only, resolved
 	// before the enqueue — a budget already ≤ 0 is ErrWaitExpired at once; a
@@ -409,6 +422,11 @@ func (d *Dispatcher) Acquire(ctx context.Context, req Request) (*Lease, context.
 				d.wakeLocked(st)
 			}
 		}
+		if err == nil {
+			// An in-house waiter of several candidates may be admitted by
+			// whichever of them frees a unit first (any.go).
+			d.joinAltsLocked(ch, st, w)
+		}
 	}
 	if err != nil {
 		// A refusal without an enqueue wake (a spent or predicted wait
@@ -419,14 +437,16 @@ func (d *Dispatcher) Acquire(ctx context.Context, req Request) (*Lease, context.
 	if err == nil && class == ClassInteractive {
 		// Preempt trigger (MW18, design/02 §4.2.1): only an interactive
 		// acquire that has to WAIT may open a preempt on a preempt-enabled
-		// target — never a background acquire, never the herald alone.
+		// target — never a background acquire, never the herald alone. With
+		// several candidates it waits only when none of them had a free
+		// unit (chooseLocked), and opens the preempt on its home target only.
 		d.maybePreemptLocked(st, d.slotsLocked(st.origin))
 	}
 	d.opDone(opStart)
 	d.mu.Unlock()
 	if err != nil {
 		cancel(context.Canceled)
-		return nil, nil, err
+		return idx, nil, nil, err
 	}
 	expiry, stopTimer := waitTimer(budget, now) // nil channel without a budget
 	defer stopTimer()
@@ -437,9 +457,11 @@ func (d *Dispatcher) Acquire(ctx context.Context, req Request) (*Lease, context.
 			// Ended without an admission (A03-W3 waiter error channel): the
 			// target stopped offering the external class.
 			cancel(context.Canceled)
-			return nil, nil, w.err
+			return idx, nil, nil, w.err
 		}
-		return w.lease, runCtx, nil
+		// chosen is written under the mutex before admitCh closes: the
+		// candidate whose target admitted the waiter (any.go).
+		return w.chosen, w.lease, runCtx, nil
 	case <-ctx.Done():
 		d.mu.Lock()
 		if w.admitted {
@@ -451,14 +473,14 @@ func (d *Dispatcher) Acquire(ctx context.Context, req Request) (*Lease, context.
 		}
 		d.mu.Unlock()
 		cancel(context.Canceled)
-		return nil, nil, waitAbandoned{err: ctx.Err()}
+		return idx, nil, nil, waitAbandoned{err: ctx.Err()}
 	case <-expiry:
 		lease, werr := d.expireWaiter(st, w)
 		if werr != nil {
 			cancel(context.Canceled)
-			return nil, nil, werr
+			return idx, nil, nil, werr
 		}
-		return lease, runCtx, nil
+		return idx, lease, runCtx, nil
 	}
 }
 
@@ -653,6 +675,7 @@ func (d *Dispatcher) admitLocked(st *targetState, w *waiter, now time.Time, slot
 // "free" for newcomers while the wait queue is non-empty (structural
 // no-barging, design/01 §4.4).
 func (d *Dispatcher) handoffLocked(st *targetState, w *waiter, slotHeld bool) {
+	d.leaveAltsLocked(w) // admitted here: no other target may admit it any more
 	w.lease = d.admitLocked(st, w, time.Now(), slotHeld)
 	w.admitted = true
 	close(w.admitCh)
@@ -738,6 +761,7 @@ func (d *Dispatcher) wakeLocked(st *targetState) {
 				d.handoffLocked(st, w, true)
 			}
 		}
+		d.seatFreedLocked(st, slots)
 		return
 	}
 scan:
@@ -747,8 +771,14 @@ scan:
 				d.handoffLocked(st, w, true)
 				continue scan
 			}
+			// A waiter of several targets queued elsewhere takes the unit in
+			// its class's rank (AcquireAny, any.go).
+			if w := d.foreignPickLocked(st, c, slots); w != nil {
+				d.seatLocked(st, w, true)
+				continue scan
+			}
 		}
-		return
+		break
 	}
 }
 
@@ -791,6 +821,7 @@ func (d *Dispatcher) wakeAll() {
 // in-house drop changes no head's admissibility (weight 1, the head of each
 // class was already inadmissible), so it needs no wake.
 func (d *Dispatcher) dropWaiterLocked(st *targetState, w *waiter) {
+	d.leaveAltsLocked(w)
 	switch w.class {
 	case ClassInteractive:
 		st.interactive.remove(w)
@@ -883,6 +914,7 @@ func (d *Dispatcher) targetLocked(origin string) *targetState {
 			external:     newExternalQueue(ClassExternal, fair),
 			externalBulk: newExternalQueue(ClassExternalBulk, fair),
 			usage:        make(map[string]*usageWindow),
+			foreign:      make(map[*waiter]struct{}),
 		}
 		d.targets[origin] = st
 	}

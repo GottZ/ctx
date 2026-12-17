@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"slices"
 	"regexp"
 	"sort"
 	"strconv"
@@ -51,7 +52,7 @@ const (
 // RerankConfig parameterizes the post-RRF rerank stage. Enabled is the master
 // gate for BOTH paths; the DISPATCH between them is not in here and never was
 // in practice — the caller resolves a rerank-role backend from the F3 pool and
-// passes its base_url, key and model to RerankCrossEncoder directly
+// passes its base_url, key and model to RerankCrossEncoderChain directly
 // (handler/query.go), falling back to the LLM-as-judge path when the pool
 // serves no such role. The Host/APIKey/Model fields carried the same values a
 // second time from the config side, were filled but never read, and retired
@@ -248,7 +249,7 @@ func buildCrossEncoderDocs(docsToRerank []SearchResult) []string {
 	return docs
 }
 
-// RerankCrossEncoder re-scores RRF results with a local cross-encoder reranker
+// RerankCrossEncoderChain re-scores RRF results with a local cross-encoder reranker
 // (rerank.Score against a llama.cpp --reranking sidecar) and blends the result
 // back into RRFScore via blendWeight, reusing the same blend+sort machinery as
 // the LLM judge.
@@ -296,7 +297,7 @@ type RerankWire struct {
 // Classify, no health report, no llmlog row). The sidecar's reported
 // usage.prompt_tokens charge into the lease (MW22/C1); a server without
 // counts stays uncharged.
-// b is the resolved rerank row: its Host/APIKey address the wire, its scope
+// The row the pick admits is the resolved rerank row: its Host/APIKey address the wire, its scope
 // picks the (guarded) client, and its ScoreDomain() is the rerank dialect
 // slot handed to rerank.Score (auto keeps the wire-container coupling,
 // logit/probability override it).
@@ -306,13 +307,25 @@ type RerankWire struct {
 // below rerank.Timeout, the wire deadline from admission on. A call it ends
 // fails open like every other failure here — pre-rerank order, the error for
 // the caller.
-func RerankCrossEncoder(ctx context.Context, b backends.Backend, model string, maxDocs int, blendWeight float64, timeout time.Duration, query string, results []SearchResult, adm llm.Admission) ([]SearchResult, RerankWire, error) {
+//
+// RerankCrossEncoderChain is the cross-encoder call on the head of a rerank
+// chain: the rows of the head's equal-priority group share the calls
+// (balance.md) — the dispatcher picks the member, served names it (nil when
+// no call was made). Each member's model is its own ModelFor(rerank), which
+// is the head's by the group rule. No failover beyond the pick, as before.
+func RerankCrossEncoderChain(ctx context.Context, chain []backends.Backend, maxDocs int, blendWeight float64, timeout time.Duration, query string, results []SearchResult, adm llm.Admission) ([]SearchResult, RerankWire, *backends.Backend, error) {
+	return rerankCrossEncoder(ctx, slices.Clone(chain), func(b *backends.Backend) string { return b.ModelFor(backends.RoleRerank).Model },
+		maxDocs, blendWeight, timeout, query, results, adm)
+}
+
+// rerankCrossEncoder is the one body: chain[0] (after the pick) is the row.
+func rerankCrossEncoder(ctx context.Context, chain []backends.Backend, modelOf func(*backends.Backend) string, maxDocs int, blendWeight float64, timeout time.Duration, query string, results []SearchResult, adm llm.Admission) ([]SearchResult, RerankWire, *backends.Backend, error) {
 	if len(results) < RerankMinResults {
 		slog.Debug("cross-encoder rerank: skipping, fewer than min results",
 			"result_count", len(results),
 			"min_required", RerankMinResults,
 		)
-		return results, RerankWire{}, nil
+		return results, RerankWire{}, nil, nil
 	}
 	if maxDocs <= 0 {
 		maxDocs = RerankCrossEncoderMaxDocs
@@ -328,10 +341,13 @@ func RerankCrossEncoder(ctx context.Context, b backends.Backend, model string, m
 	docs := buildCrossEncoderDocs(docsToRerank)
 
 	wireTimeout := crossEncoderTimeout(timeout)
-	lease, runCtx, admErr := adm.Acquire(ctx, &b, backends.RoleRerank, wireTimeout)
+	lease, runCtx, admErr := adm.AcquireAt(ctx, chain, 0, backends.RoleRerank,
+		func(*backends.Backend) bool { return true }, func(*backends.Backend) time.Duration { return wireTimeout })
 	if admErr != nil {
-		return results, RerankWire{}, admErr // terminal doctrine §4.3: not an attempt — caller skips Classify/health/llmlog
+		return results, RerankWire{}, nil, admErr // terminal doctrine §4.3: not an attempt — caller skips Classify/health/llmlog
 	}
+	b := chain[0] // the member the pick admitted
+	model := modelOf(&b)
 	// Lease wait captured before the wire call; the clock below starts
 	// AFTER admission so WireDur is wait-free (design/05 §4.4a, MW11).
 	tel := RerankWire{Wired: true, WaitMs: lease.WaitDur().Milliseconds()}
@@ -357,10 +373,10 @@ func RerankCrossEncoder(ctx context.Context, b backends.Backend, model string, m
 	}()
 	tel.WireDur = time.Since(start)
 	if err != nil {
-		return results, tel, fmt.Errorf("cross-encoder rerank: %w", err)
+		return results, tel, &b, fmt.Errorf("cross-encoder rerank: %w", err)
 	}
 	if len(logits) != len(docsToRerank) {
-		return results, tel, fmt.Errorf("cross-encoder rerank: score count %d != doc count %d", len(logits), len(docsToRerank))
+		return results, tel, &b, fmt.Errorf("cross-encoder rerank: score count %d != doc count %d", len(logits), len(docsToRerank))
 	}
 
 	// Raw logits -> (0,1) via sigmoid before the shared blend.
@@ -369,7 +385,7 @@ func RerankCrossEncoder(ctx context.Context, b backends.Backend, model string, m
 		scores[i] = 1.0 / (1.0 + math.Exp(-l))
 	}
 
-	return applyRerankScores(results, scores, len(docsToRerank), blendWeight), tel, nil
+	return applyRerankScores(results, scores, len(docsToRerank), blendWeight), tel, &b, nil
 }
 
 // crossEncoderTimeout resolves the configured cross-encoder deadline (#223):

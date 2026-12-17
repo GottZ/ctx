@@ -829,6 +829,16 @@ type Acquirer interface {
 	Continue(ctx context.Context, b *backends.Backend, role string, timeout time.Duration) (*dispatch.Lease, context.Context, error)
 }
 
+// StepAcquirer is the OPTIONAL side of an Acquirer that chooses among equal
+// rows (balance.md): FirstAt and NextAt are First and Next for step i of the
+// walk over the members of chain[i]'s group (llm.Admission.AcquireWithAt /
+// TryAcquireAt); the admitted member stands at chain[i] afterwards. An
+// Acquirer without it walks the chain row by row as before.
+type StepAcquirer interface {
+	FirstAt(ctx context.Context, chain []backends.Backend, i int, role string, usable func(*backends.Backend) bool, timeoutOf func(*backends.Backend) time.Duration) (*dispatch.Lease, context.Context, error)
+	NextAt(ctx context.Context, chain []backends.Backend, i int, role string, usable func(*backends.Backend) bool, timeoutOf func(*backends.Backend) time.Duration) (*dispatch.Lease, context.Context, error)
+}
+
 // WalkRules parameterize WalkChain per gateway path.
 type WalkRules struct {
 	// WindowRule enables K27 for bad_request (see WalkChain).
@@ -939,6 +949,10 @@ func WalkChain(ctx context.Context, chain []backends.Backend, role string, acq A
 	}
 	var lastErr error
 	acquired, floored, floor := false, false, 0
+	// The walk may move a row forward (equal-priority balance, StepAcquirer):
+	// it walks its own copy, never the caller's slice.
+	chain = slices.Clone(chain)
+	timeoutOf := func(b *backends.Backend) time.Duration { return rules.timeoutFor(b, role) }
 	for i := range chain {
 		b := &chain[i]
 		if b.ModelFor(role).Model == "" {
@@ -953,11 +967,12 @@ func WalkChain(ctx context.Context, chain []backends.Backend, role string, acq A
 			slog.Error("llm: gateway walk refused before acquire", "role", role, "backend", b.Name, "error", err)
 			return nil, attempts, err
 		}
-		timeout := rules.timeoutFor(b, role)
-		lease, runCtx, aerr := acquireFor(ctx, acq, &rules, acquired, b, role, timeout)
+		lease, runCtx, aerr := acquireStep(ctx, acq, &rules, acquired, chain, i, role, gatewayUsable(role, floored, floor), timeoutOf)
 		if aerr != nil {
 			return nil, attempts, aerr
 		}
+		b = &chain[i] // the member the choice admitted (acquireStep)
+		timeout := timeoutOf(b)
 		acquired = true
 		waitMs := lease.WaitDur().Milliseconds()
 
@@ -1017,6 +1032,35 @@ func logSafeError(err error) string {
 	return fmt.Sprintf("upstream status %d (body %d bytes, sha256 %x)", se.Code, len(se.Body), sum[:8])
 }
 
+// gatewayUsable is the gateway walk's rule for a row it would attempt at
+// this step: a model for the role, and past a window floor a larger (or
+// unknown) window — the rows the loop itself skips are no candidates.
+func gatewayUsable(role string, floored bool, floor int) func(*backends.Backend) bool {
+	return func(b *backends.Backend) bool {
+		return b.ModelFor(role).Model != "" && (!floored || windowAbove(b.NumCtx, floor))
+	}
+}
+
+// acquireStep leases step i: through the StepAcquirer doors when acq has
+// them (the member the choice admitted then stands at chain[i]), else
+// acquireFor on chain[i] — with the same hull, contract checks and class
+// assert either way.
+func acquireStep(ctx context.Context, acq Acquirer, rules *WalkRules, acquired bool, chain []backends.Backend, i int, role string,
+	usable func(*backends.Backend) bool, timeoutOf func(*backends.Backend) time.Duration,
+) (*dispatch.Lease, context.Context, error) {
+	sa, ok := acq.(StepAcquirer)
+	if !ok {
+		return acquireFor(ctx, acq, rules, acquired, &chain[i], role, timeoutOf(&chain[i]))
+	}
+	acquire := sa.FirstAt
+	if acquired {
+		acquire = sa.NextAt
+	}
+	before := chain[i]
+	lease, runCtx, err := acquire(ctx, chain, i, role, usable, timeoutOf)
+	return checkLease(lease, runCtx, err, acq, rules, &before, &chain[i], role)
+}
+
 // acquireFor leases one attempt: First for the walk's first acquire, Next
 // for every later one. Any failure is terminal and comes back as an
 // AdmissionError (an Acquirer's bare sentinel gets wrapped, so the
@@ -1029,6 +1073,14 @@ func acquireFor(ctx context.Context, acq Acquirer, rules *WalkRules, acquired bo
 		acquire = acq.Next
 	}
 	lease, runCtx, err := acquire(ctx, b, role, timeout)
+	return checkLease(lease, runCtx, err, acq, rules, b, b, role)
+}
+
+// checkLease is the hull of every gateway acquire: a failure comes back as an
+// AdmissionError (on the row the acquire concerned — asked, the step's row
+// before the choice), a lease without run context is refused and released, and
+// a lease outside the walk's classes is handed back (on the admitted row b).
+func checkLease(lease *dispatch.Lease, runCtx context.Context, err error, acq Acquirer, rules *WalkRules, asked, b *backends.Backend, role string) (*dispatch.Lease, context.Context, error) {
 	if err == nil && (lease == nil || runCtx == nil) {
 		err = errors.New("llm: acquirer returned no lease")
 	}
@@ -1037,7 +1089,7 @@ func acquireFor(ctx context.Context, acq Acquirer, rules *WalkRules, acquired bo
 			lease.Release() // a contract breach must not leak the slot
 		}
 		if !IsAdmissionError(err) {
-			err = &AdmissionError{Err: err, Backend: b.Name, Host: b.Host}
+			err = &AdmissionError{Err: err, Backend: asked.Name, Host: asked.Host}
 		}
 		return nil, nil, err
 	}
