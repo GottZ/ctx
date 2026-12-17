@@ -367,9 +367,12 @@ func TestBackendsSeedCLI_SealboxUnconfigured(t *testing.T) {
 // re-run adds exactly the missing row and leaves the present one alone.
 func TestBackendsSeedCLI_PartialSeedCompletes(t *testing.T) {
 	sh := newSeedHarness(t, seedTestKeyHex, false)
+	// The partial row carries a window, as every chat row a seed writes does
+	// since #701; a chat row without one is a blocker of its own
+	// (TestSeedWindowNamesAPresentChatRowWithoutAWindow).
 	if _, err := sh.pool.Exec(sh.ctx,
-		`INSERT INTO context_backends (name, base_url, scope, roles, model_map, trust, priority)
-		 VALUES ('chat-primary','http://gpu-host:11434','_global','{synthesis,chat}','{"default":"qwen3"}','full-trust',100)`); err != nil {
+		`INSERT INTO context_backends (name, base_url, scope, roles, model_map, trust, priority, num_ctx)
+		 VALUES ('chat-primary','http://gpu-host:11434','_global','{synthesis,chat}','{"default":"qwen3"}','full-trust',100,32768)`); err != nil {
 		t.Fatalf("insert partial row: %v", err)
 	}
 	// See the note in the foreign-row probe: NOTIFY stands in as an explicit
@@ -474,7 +477,7 @@ func TestBackendsSeedCLI_PresentButUnservedFails(t *testing.T) {
 func TestBackendsSeedCLI_SealsAPIKeyIntoSecret(t *testing.T) {
 	sh := newSeedHarness(t, seedTestKeyHex, false)
 	spec := `{
-	  "chat":  {"host":"http://gpu-host:11434","model":"qwen3","api_key":"sk-live-value"},
+	  "chat":  {"host":"http://gpu-host:11434","model":"qwen3","api_key":"sk-live-value","num_ctx":32768},
 	  "embed": {"host":"http://gpu-host:11434","model":"qwen3-embed"}
 	}`
 	if _, err := sh.seed("--file", sh.specFile(spec)); err != nil {
