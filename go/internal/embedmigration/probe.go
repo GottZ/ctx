@@ -109,18 +109,23 @@ type EndpointProbe struct {
 	// TargetCosine: for a row other than to_backend, its vector of the
 	// stored block against to_backend's vector of it — the stored block may
 	// be one this row stored itself, and to_backend, which create probed
-	// under the operator's declaration, is the reference. nil when
-	// to_backend may not see the block. A row that may see no stored block
-	// (StoredBlock empty) is compared on a fixed text without any block's
-	// content instead, at the confirm and in the status of a migration that
-	// stored (review of #644).
+	// under the operator's declaration, is the reference. A row that may see
+	// no stored block (StoredBlock empty, review of #644), or whose stored
+	// block to_backend may not see (issue #650), is compared on a fixed text
+	// without any block's content instead (TargetOnText), at the confirm and
+	// in the status of a migration that stored; nil elsewhere.
 	TargetCosine *float64 `json:"target_cosine,omitempty"`
-	// TargetID, TargetHost and TargetProtocol are the row the probe tested;
-	// the confirm compares them, with both model names, with the row in the
-	// database under its swap lock (ProbedRowChanged).
+	// TargetOnText: TargetCosine compares the fixed text, not StoredBlock.
+	TargetOnText bool `json:"-"`
+	// TargetID, TargetHost, TargetProtocol and TargetKeyRef are the row the
+	// probe tested — TargetKeyRef the name of the credential it sent, never
+	// the secret, and never in an answer; create under its insert lock and
+	// the confirm under its swap lock compare them, with both model names,
+	// with the row in the database (ProbedRowChanged).
 	TargetID       string `json:"-"`
 	TargetHost     string `json:"-"`
 	TargetProtocol string `json:"-"`
+	TargetKeyRef   string `json:"-"`
 }
 
 // ProbeReferenceModel is the old name the probe embeds on target b: the
@@ -140,17 +145,22 @@ func ProbeReferenceModel(b *backends.Backend, fromModel string) string {
 }
 
 // ProbedRowChanged reports how row b of the database differs from the row
-// the probe tested, "" when it does not: another base_url or protocol, or
-// another new or old name. The confirm calls it under its swap lock (PR #638
-// review: a host change on another instance, its NOTIFY not seen, left the
-// probe on the snapshot's old host, and the swap committed for a host nobody
-// had probed).
+// the probe tested, "" when it does not: another base_url, protocol or
+// credential reference, or another new or old name. The confirm calls it
+// under its swap lock (PR #638 review: a host change on another instance, its
+// NOTIFY not seen, left the probe on the snapshot's old host, and the swap
+// committed for a host nobody had probed). The credential reference is part
+// of a configuration's identity as the arm counts it (issue #650): an
+// endpoint may answer another key with other vectors. The answer names no
+// reference.
 func (p *EndpointProbe) ProbedRowChanged(b *backends.Backend, fromModel string) string {
 	switch {
 	case b.Host != p.TargetHost:
 		return "its base_url changed"
 	case string(b.Protocol) != p.TargetProtocol:
 		return "its protocol changed"
+	case b.APIKeyRef != p.TargetKeyRef:
+		return "its key reference changed"
 	case b.ModelFor(ModelMapKeyEmbedNext).Model != p.TargetModel: // as MigrationVectorRows and the arm resolve it
 		return "its embed_next model changed"
 	case ProbeReferenceModel(b, fromModel) != p.ReferenceModel:
@@ -175,8 +185,11 @@ func (p *EndpointProbe) Refuse(sameWeights bool) error {
 	}
 	if p.TargetCosine != nil && !SameSpace(*p.TargetCosine) {
 		on := "block " + p.StoredBlock
-		if p.StoredBlock == "" {
+		switch {
+		case p.StoredBlock == "":
 			on = "the space check text (it may see no stored block)"
+		case p.TargetOnText:
+			on = "the space check text (to_backend may not see block " + p.StoredBlock + ")"
 		}
 		return fmt.Errorf("%w (%s: %s at cosine %.5f against to_backend's vector of it)", ErrEndpointNotStoredSpace, p.Target, on, *p.TargetCosine)
 	}
@@ -320,7 +333,7 @@ func MigrationVectorRows(rows []backends.Backend, toModel string) []backends.Bac
 // cannot match a probed row.
 func ReadVectorRows(ctx context.Context, q Querier, toModel string) ([]backends.Backend, error) {
 	rows, err := q.Query(ctx,
-		`SELECT id::text, name, base_url, protocol, roles, model_map, scope, enabled FROM context_backends
+		`SELECT id::text, name, base_url, protocol, COALESCE(api_key_ref, ''), roles, model_map, scope, enabled FROM context_backends
 		 WHERE enabled AND (scope = $1 OR scope = '') AND roles && $2::text[] ORDER BY name`,
 		backends.GlobalScope, []string{backends.RoleEmbed, backends.RoleDreamEmbed})
 	if err != nil {
@@ -332,7 +345,7 @@ func ReadVectorRows(ctx context.Context, q Querier, toModel string) ([]backends.
 		var b backends.Backend
 		var protocol string
 		var raw []byte
-		if err := rows.Scan(&b.ID, &b.Name, &b.Host, &protocol, &b.Roles, &raw, &b.Scope, &b.Enabled); err != nil {
+		if err := rows.Scan(&b.ID, &b.Name, &b.Host, &protocol, &b.APIKeyRef, &b.Roles, &raw, &b.Scope, &b.Enabled); err != nil {
 			return nil, fmt.Errorf("embedmigration: read the rows that supply the migration's vectors: %w", err)
 		}
 		b.Protocol = backends.Protocol(protocol)
@@ -349,14 +362,15 @@ func ReadVectorRows(ctx context.Context, q Querier, toModel string) ([]backends.
 
 // ErrProbedRowsChanged refuses a create whose rows that supply the
 // migration's vectors changed between the endpoint probes and the insert's
-// lock (another set, or a probed row's base_url, protocol or model names).
+// lock (another set, or a probed row's base_url, protocol, credential
+// reference or model names).
 var ErrProbedRowsChanged = errors.New("embedmigration: create: the rows that supply the migration's vectors changed since the endpoint probe — create again")
 
 // ProbedRowsChanged reports how current (MigrationVectorRows read under the
 // caller's lock on context_backends) differs from the rows the probes tested,
 // "" when it does not: a row that supplies the migration's vectors now and
 // was not probed (armed or enabled since), or a probed row with another
-// base_url, protocol or model name (ProbedRowChanged). Every row that can
+// base_url, protocol, credential reference or model name (ProbedRowChanged). Every row that can
 // supply the migration's vectors must be one the probes tested, in the form
 // they tested it; a probed row that supplies none any more (disarmed,
 // disabled) is no concern of the binding.

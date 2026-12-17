@@ -93,4 +93,31 @@ func TestEmbedConfirmHoldsTheProbedRows(t *testing.T) {
 			t.Fatalf("confirm error = %v, want ErrConfirmTargetsChanged naming the base_url", err)
 		}
 	})
+
+	// Issue #650 point 12: the comparison left the credential reference out;
+	// a probed row whose reference changed before the swap lock passed as
+	// unchanged, and an endpoint that answers another key with other vectors
+	// served a space the confirm did not probe.
+	t.Run("a_probed_rows_key_reference_changed_after_the_probe_refuses", func(t *testing.T) {
+		defer resetCutoverFixture(t, pool)
+		defer func() { confirmBeforeSwapHook = nil }()
+		migID := seedConfirmReady(t, pool, 0)
+		probes := []*embedmigration.EndpointProbe{probedRowsProbe(t, pool, cutoverBackendName)}
+		confirmBeforeSwapHook = func() {
+			if _, err := pool.Exec(ctx, `UPDATE context_backends SET api_key_ref = 'rotated-key' WHERE name = $1`, cutoverBackendName); err != nil {
+				t.Error(err)
+			}
+		}
+		_, err := ConfirmEmbedMigration(ctx, pool, newBPool(), migID,
+			WithEndpointProbes(func(context.Context) ([]*embedmigration.EndpointProbe, error) { return probes, nil }))
+		if !errors.Is(err, ErrConfirmTargetsChanged) || !strings.Contains(err.Error(), "key reference changed") {
+			t.Fatalf("confirm error = %v, want ErrConfirmTargetsChanged naming the key reference", err)
+		}
+		if strings.Contains(err.Error(), "rotated-key") {
+			t.Errorf("the refusal names the reference itself: %v", err)
+		}
+		if columnExistsT(t, pool, "embedding_old") {
+			t.Error("the refused confirm swapped the columns")
+		}
+	})
 }

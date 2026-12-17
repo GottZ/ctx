@@ -111,7 +111,9 @@ const (
 // a row other than to_backend then embeds spaceCheckText beside to_backend
 // when whole (the confirm, and the status of a migration that stored):
 // unchecked, the confirm would flip it, and after the swap it embeds the
-// blocks its trust admits into the serving column (review of #644).
+// blocks its trust admits into the serving column (review of #644). The same
+// when to_backend may not see the row's stored block (issue #650): that
+// vector can be the row's own, and nothing else held the row to to_backend.
 func (h *ManageHandler) probeStoredSpace(ctx context.Context, p *embedmigration.EndpointProbe, row backends.Backend, target *backends.Backend, toModel string, whole bool) error {
 	var floor func(backends.Sensitivity, string) backends.Sensitivity
 	if h.cfg != nil {
@@ -129,13 +131,7 @@ func (h *ManageHandler) probeStoredSpace(ctx context.Context, p *embedmigration.
 		if target == nil || !whole {
 			return nil
 		}
-		pctx, cancel := context.WithTimeout(ctx, endpointProbeTimeout)
-		defer cancel()
-		vec, err := h.admittedDocumentEmbed(pctx, b, spaceCheckText)
-		if err != nil {
-			return fmt.Errorf("embedmigration: endpoint probe: %s does not embed the space check text: %w", row.Name, err)
-		}
-		return h.probeTargetCosine(ctx, p, *target, spaceCheckText, vec, "the space check text")
+		return h.probeSpaceCheckText(ctx, p, b, *target)
 	}
 	pctx, cancel := context.WithTimeout(ctx, endpointProbeTimeout)
 	defer cancel()
@@ -145,10 +141,29 @@ func (h *ManageHandler) probeStoredSpace(ctx context.Context, p *embedmigration.
 	}
 	c := embedmigration.SpaceCosine(a, vec)
 	p.StoredBlock, p.StoredCosine = a.BlockID, &c
-	if target == nil || !target.Trust.Allows(a.Required) {
+	switch {
+	case target == nil:
+		return nil
+	case target.Trust.Allows(a.Required):
+		return h.probeTargetCosine(ctx, p, *target, a.Text, vec, "the stored block "+a.BlockID)
+	case !whole:
 		return nil
 	}
-	return h.probeTargetCosine(ctx, p, *target, a.Text, vec, "the stored block "+a.BlockID)
+	return h.probeSpaceCheckText(ctx, p, b, *target)
+}
+
+// probeSpaceCheckText embeds spaceCheckText on b (the row, its embed_next
+// model set) and on to_backend (target) and records the cosine of the two
+// (EndpointProbe.TargetCosine, TargetOnText).
+func (h *ManageHandler) probeSpaceCheckText(ctx context.Context, p *embedmigration.EndpointProbe, b, target backends.Backend) error {
+	pctx, cancel := context.WithTimeout(ctx, endpointProbeTimeout)
+	defer cancel()
+	vec, err := h.admittedDocumentEmbed(pctx, b, spaceCheckText)
+	if err != nil {
+		return fmt.Errorf("embedmigration: endpoint probe: %s does not embed the space check text: %w", b.Name, err)
+	}
+	p.TargetOnText = true
+	return h.probeTargetCosine(ctx, p, target, spaceCheckText, vec, "the space check text")
 }
 
 // spaceCheckText is what a row that may see no stored block and to_backend
@@ -205,7 +220,7 @@ func (h *ManageHandler) probeRow(ctx context.Context, row backends.Backend, from
 	if err != nil {
 		return nil, err
 	}
-	p.TargetID, p.TargetHost, p.TargetProtocol = row.ID, row.Host, string(row.Protocol)
+	p.TargetID, p.TargetHost, p.TargetProtocol, p.TargetKeyRef = row.ID, row.Host, string(row.Protocol), row.APIKeyRef
 	return p, nil
 }
 
