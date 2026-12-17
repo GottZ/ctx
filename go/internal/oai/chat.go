@@ -1009,7 +1009,13 @@ func (c *chatCall) walk(chain []backends.Backend, spec llm.UpstreamSpec) {
 
 	var st walkState
 	rules := llm.WalkRules{WindowRule: true, AllowedClasses: c.d.Planner.AllowedClasses(), Timeout: c.attemptTimeout}
-	served, attempts, werr := llm.WalkChain(c.ctx, plan.Chain, c.alias.Role, plan.Acquirer, llm.PoolReporter(c.d.Pool), rules,
+	// The turns of one conversation home on one of equal rows (prefix cache,
+	// balance.md §2.4); the key is the walk's only, never sent upstream.
+	walkCtx := c.ctx
+	if key := conversationAffinity(c.ca.ConsumerID, c.req.messages); key != "" {
+		walkCtx = backends.WithAffinity(walkCtx, key)
+	}
+	served, attempts, werr := llm.WalkChain(walkCtx, plan.Chain, c.alias.Role, plan.Acquirer, llm.PoolReporter(c.d.Pool), rules,
 		func(runCtx context.Context, b *backends.Backend, lease *dispatch.Lease, timeout time.Duration) (dispatch.Usage, bool, error) {
 			if !c.recording.ready() {
 				return dispatch.Usage{}, false, &llm.AdmissionError{Err: errRecordingUnavailable, Backend: b.Name, Host: b.Host}

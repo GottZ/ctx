@@ -16,7 +16,7 @@ import (
 // code missing there would be dropped from every answer, a code missing here
 // could never be written.
 func TestVerdictDeferReasonsAreTheStoreCodes(t *testing.T) {
-	ours := []string{string(VerdictDeferBackend), string(VerdictDeferCut), string(VerdictDeferNoLetter), string(VerdictDeferStale), string(VerdictDeferStore), string(VerdictDeferNoBackend)}
+	ours := []string{string(VerdictDeferBackend), string(VerdictDeferCut), string(VerdictDeferNoLetter), string(VerdictDeferStale), string(VerdictDeferStore), string(VerdictDeferNoBackend), string(VerdictDeferRejected)}
 	theirs := slices.Clone(store.GuardVerdictDeferCodes)
 	slices.Sort(ours)
 	slices.Sort(theirs)

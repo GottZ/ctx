@@ -213,6 +213,11 @@ type Backend struct {
 	// test rows): every model then embeds with ctx's built-in prefixes.
 	// Read-only; never serialized.
 	EmbedProfiles EmbedProfiles `json:"-"`
+
+	// Route is what Pool.Chain knew about the row's health when it put the
+	// row into a chain (RouteMark, balance.go); the zero value outside a
+	// chain. Never serialized.
+	Route RouteMark `json:"-"`
 }
 
 // EmbedProfile is one embedding model's register row as the pool loads it
