@@ -145,6 +145,18 @@ func (c Class) External() bool {
 	return c.valid() && classTable[c].external
 }
 
+// Urgent reports whether a person waits on a request of class c: the
+// in-house interactive class and the external class (XU); background and
+// external bulk do not, and neither does a value outside the class table
+// (fail-closed). The zero value is ClassInteractive, so an empty Admission
+// reads as urgent; the busy rule never sees one, since every admission door
+// refuses a walk without an admitter before its first wire attempt (I-D1).
+// The busy rule of a chain walk keys on it (failover.Policy.Keeps): only an
+// urgent walk may go on to rows beyond the ctx peers after a busy answer.
+func (c Class) Urgent() bool {
+	return c == ClassInteractive || c == ClassExternal
+}
+
 // GlobalScope is the shared-backend sentinel on context_backends.scope.
 // Mirrors backends.GlobalScope without the import (leaf rule) — the value is
 // a DDL constant anchored in migration 062. It carries the K2 limits
@@ -382,6 +394,16 @@ var (
 	// counted per target (ExternalRejectStats); the /v1 mapping is 429 server_busy
 	// (A03-W8). The in-house classes never get it.
 	ErrWaitExpired = errors.New("dispatch: external wait budget expired")
+	// ErrPeerBusy — another admission owner refused the request: a ctx peer
+	// answered busy and no row the busy rule keeps was left to try
+	// (backends.Onward, design/04 §4.4 AfterBusy, wave F-W10). It is the
+	// peer's admission answer carried over the hop, so it ends the walk like
+	// this dispatcher's own refusals: 429 for a person with the Retry-After
+	// of RejectionError — when the first of the busy peers takes load again
+	// (backends.Onward.BusyError: their smallest busy hint) —, the next run for background
+	// work, and no health report on any row. Unlike the four above the walk
+	// had wire attempts — their llmlog row is written as for any walk.
+	ErrPeerBusy = errors.New("dispatch: every peer the walk may ask is busy")
 )
 
 // ErrInvalidClass is both admission doors' answer to a Request.Class outside
@@ -424,8 +446,8 @@ var (
 var ErrExternalNotOffered = errors.New("dispatch: target does not offer the external class")
 
 // IsRejection is the ONE check point for handler mapping (429/SSE): true for
-// every Deckel-Staffel sentinel, ErrQueueFull and ErrWaitExpired (A03-W5),
-// false for everything else
+// every Deckel-Staffel sentinel, ErrQueueFull, ErrWaitExpired (A03-W5) and
+// ErrPeerBusy (F-W10), false for everything else
 // (in particular ctx.Err(), ErrInvalidClass, ErrClassUnauthorized,
 // ErrPrincipalConflict and ErrExternalNotOffered). It exists so no handler ever matches error
 // STRINGS — string comparisons are the drift source that would collide the
@@ -435,7 +457,8 @@ func IsRejection(err error) bool {
 		errors.Is(err, ErrPrincipalSaturated) ||
 		errors.Is(err, ErrTenantSaturated) ||
 		errors.Is(err, ErrTargetSaturated) ||
-		errors.Is(err, ErrWaitExpired)
+		errors.Is(err, ErrWaitExpired) ||
+		errors.Is(err, ErrPeerBusy)
 }
 
 // Admitter is the consumer-facing surface: blocking acquire with ctx, no

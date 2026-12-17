@@ -137,15 +137,21 @@ var (
 // and runs the generating path once.
 var errDecideFallback = errors.New("dream: decide fallback")
 
-// decideIncapable remembers, per backend NAME, when a decide call last came
-// back without a readable decision (no logprobs). A router lives for one
-// cycle, so the memo is process-wide: without it a dream chain whose first
-// eligible row cannot report logprobs (Ollama) would pay one wasted prefill,
-// one error-marked llmlog row and one Info line PER BLOCK, forever. With it
-// the decide attempt is skipped while the chain's FIRST row is memoised,
-// re-probed after decideIncapableTTL so an upgraded backend is picked up
-// again without a restart. Only the no-logprobs signal memoises — a
-// no-label-mass answer is a property of one prompt, not of the backend.
+// decideIncapable remembers, per backend row (Backend.ID), when a decide call
+// last came back without a readable decision (no logprobs). A router lives
+// for one cycle, so the memo is process-wide: without it a dream chain whose
+// first eligible row cannot report logprobs (Ollama) would pay one wasted
+// prefill, one error-marked llmlog row and one Info line PER BLOCK, forever.
+// With it the decide attempt is skipped while every row the call may go to
+// first is memoised (decideCapable), re-probed after decideIncapableTTL so an
+// upgraded backend is picked up again without a restart. Only the no-logprobs
+// signal memoises — a no-label-mass answer is a property of one prompt, not
+// of the backend.
+//
+// The key is the row's ID, not its name: names are unique per scope only, and
+// the memo is process-wide — keyed by name, one tenant's row without logprobs
+// skipped decide for every other tenant whose row of the same name never
+// answered.
 var decideIncapable = struct {
 	mu   sync.Mutex
 	seen map[string]time.Time
@@ -153,22 +159,25 @@ var decideIncapable = struct {
 
 const decideIncapableTTL = 15 * time.Minute
 
-// noteDecideIncapable records the fallback for the backend that answered.
+// noteDecideIncapable records the fallback for the backend row that answered.
 func noteDecideIncapable(served *backends.Backend, err error) {
 	if served == nil || !errors.Is(err, llm.ErrNoLogprobs) {
 		return
 	}
 	decideIncapable.mu.Lock()
-	decideIncapable.seen[served.Name] = time.Now()
+	decideIncapable.seen[served.ID] = time.Now()
 	decideIncapable.mu.Unlock()
 }
 
 // decideCapable reports whether a decide attempt is worth making: the chain
-// the call would walk must exist, and no row the call may go to first — the
-// first row, and with it the rows of its equal-priority group, which share
-// its calls (backends.Balanced, balance.md) — may be memoised as incapable
-// within the TTL. A chain error is left to the call itself (its error path
-// is the ordinary one).
+// the call would walk must exist, and at least one row the call may go to
+// first — the first row, and with it the rows of its equal-priority group,
+// which share its calls (backends.Balanced, balance.md) — must not be
+// memoised as incapable within the TTL. A member's memo stands for that row
+// only: a peer that never answered without logprobs keeps decide open for
+// the group (a call the dispatcher sends to the memoised member falls back
+// for its block, as without the memo). A chain error is left to the call
+// itself (its error path is the ordinary one).
 func decideCapable(r *Router, role string, required backends.Sensitivity) bool {
 	chain, err := r.Pool.Chain(role, required, r.Tenant)
 	if err != nil || len(chain) == 0 {
@@ -181,18 +190,17 @@ func decideCapable(r *Router, role string, required backends.Sensitivity) bool {
 	decideIncapable.mu.Lock()
 	defer decideIncapable.mu.Unlock()
 	for _, j := range first {
-		name := chain[j].Name
-		at, ok := decideIncapable.seen[name]
+		id := chain[j].ID
+		at, ok := decideIncapable.seen[id]
+		if ok && time.Since(at) > decideIncapableTTL {
+			delete(decideIncapable.seen, id)
+			ok = false
+		}
 		if !ok {
-			continue
+			return true
 		}
-		if time.Since(at) > decideIncapableTTL {
-			delete(decideIncapable.seen, name)
-			continue
-		}
-		return false
 	}
-	return true
+	return false
 }
 
 // decideStage names the two classifiers for wantDecide.

@@ -66,3 +66,29 @@ func TestConversationAffinityScansEscapes(t *testing.T) {
 		t.Fatalf("escaped content changed the key: %q vs %q", ka, kb)
 	}
 }
+
+// The first user message is found by its top-level "role" member, compared
+// as encoding/json reads it (review of #646, T9): a content value "role"
+// before the key, a nested object with a role, an escaped key or an escaped
+// value no longer hide it — otherwise the key hashed the later turns too and
+// moved with every turn.
+func TestConversationAffinityReadsTheTopLevelRole(t *testing.T) {
+	for _, first := range []string{
+		`{"content":"role","role":"user"}`,
+		`{"content":{"role":"system"},"role":"user"}`,
+		`{"r\u006fle":"user","content":"q"}`,
+		`{"role":"\u0075ser","content":"q"}`,
+	} {
+		turn1 := json.RawMessage(`[{"role":"system","content":"S"},` + first + `]`)
+		turn2 := json.RawMessage(`[{"role":"system","content":"S"},` + first + `,{"role":"assistant","content":"a"},{"role":"user","content":"q2"}]`)
+		if k1, k2 := conversationAffinity("c", turn1), conversationAffinity("c", turn2); k1 == "" || k1 != k2 {
+			t.Errorf("first user message %s: the turns key apart (%q vs %q)", first, k1, k2)
+		}
+	}
+	// A role named only inside content is no user message: the key reads on.
+	sys := json.RawMessage(`[{"role":"system","content":"\"role\":\"user\""},{"role":"user","content":"q"}]`)
+	sysOther := json.RawMessage(`[{"role":"system","content":"\"role\":\"user\""},{"role":"user","content":"other"}]`)
+	if conversationAffinity("c", sys) == conversationAffinity("c", sysOther) {
+		t.Error("a role inside a content string ended the key early")
+	}
+}

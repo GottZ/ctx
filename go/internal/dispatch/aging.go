@@ -61,12 +61,21 @@ func hasInteractiveRole(group []BackendRow) bool {
 // Interactive precedence is NOT re-checked here — the caller (wakeLocked)
 // only reaches the background branch when the interactive queue is empty.
 func (d *Dispatcher) agingEscapeLocked(st *targetState, now time.Time) bool {
+	return d.agedOnLocked(st, st.background.oldest(), now)
+}
+
+// agedOnLocked is agingEscapeLocked for a background waiter enqueued at
+// enqueued that st would admit (Dispatcher.mu held): the escape is armed,
+// the waiter has waited at least background_aging_after, and st's coupling
+// invariant holds. agingEscapeLocked asks it for st's own head,
+// foreignPickLocked (any.go) for the oldest background waiter of several
+// targets queued on another one.
+func (d *Dispatcher) agedOnLocked(st *targetState, enqueued, now time.Time) bool {
 	aging := d.currentSettings().BackgroundAgingAfter
 	if aging <= 0 {
 		return false // default off: herald term unweakened (E-F5/K6)
 	}
-	head := st.background.oldest()
-	if head.IsZero() || now.Sub(head) < aging {
+	if enqueued.IsZero() || now.Sub(enqueued) < aging {
 		return false
 	}
 	tp := d.policy.Load().Targets[st.origin]

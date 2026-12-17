@@ -1,7 +1,6 @@
 package oai
 
 import (
-	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 )
@@ -95,20 +94,27 @@ func elementEnd(b []byte, i int) int {
 	return -1
 }
 
-var roleKey = []byte(`"role"`)
-
-// roleIsUser reports whether the message object elem carries "role":"user"
-// (any white space around the colon). A key of that spelling inside a
-// content string could mislead it; the answer only steers the affinity.
+// roleIsUser reports whether the message object elem has a top-level member
+// "role" whose value is the string "user", both read as encoding/json reads
+// them (escapes resolved; the last of repeated members counts): a role
+// inside a content string or a nested object does not count. It walks the
+// members in place (memberIter, cmpKeyName) and copies nothing.
 func roleIsUser(elem []byte) bool {
-	k := bytes.Index(elem, roleKey)
-	if k < 0 {
+	it, ok := newMemberIter(elem)
+	if !ok {
 		return false
 	}
-	j := skipSpace(elem, k+len(roleKey))
-	if j >= len(elem) || elem[j] != ':' {
-		return false
+	user := false
+	for {
+		k, v, more := it.next()
+		if !more {
+			break
+		}
+		if cmpKeyName(k, "role") != 0 {
+			continue
+		}
+		s, isString := stringContent(v)
+		user = isString && cmpKeyName(s, "user") == 0
 	}
-	j = skipSpace(elem, j+1)
-	return bytes.HasPrefix(elem[j:], []byte(`"user"`))
+	return user && !it.bad
 }

@@ -3,8 +3,10 @@ package fedhop
 // The answer side of a wire call on the sender (design/04 §4.4): Observe
 // reads the response headers of a peer and reports what it learned to the
 // Observer of the context. It only reads and only excludes — learned values
-// are unauthenticated, they never admit anything. The learned state itself
-// (Pool, self-loop exclusion, reset on reload) is F-W11's.
+// are unauthenticated, they never admit anything. The learned state lives
+// with the observer: the backend pool shows a row answering as a ctx
+// instance and takes a self-loop row out of every chain (backends
+// Pool.MarkSelfLoop, failover.Loops).
 
 import (
 	"context"
@@ -20,6 +22,10 @@ type Observer interface {
 	NotePeerInstance(backendID, instance string)
 	// MarkSelfLoop: the row leads back to this instance.
 	MarkSelfLoop(backendID string)
+	// NoteServed: the row answered a call with 2xx without naming this
+	// instance — it leads somewhere that serves (a self-loop mark of it is
+	// taken back).
+	NoteServed(backendID string)
 }
 
 // ErrEmbedSpaceMismatch: a row with a pinned embed space answered without
@@ -58,9 +64,13 @@ func observerFrom(ctx context.Context) Observer {
 // noticed too):
 //
 //   - Ctx-Instance (one canonical UUID) ⇒ NotePeerInstance; the own instance
-//     id ⇒ MarkSelfLoop;
+//     id ⇒ MarkSelfLoop, a 2xx answer included (the call came back here and
+//     was served here);
 //   - status 508 with an own Ctx-Loop-Token ⇒ MarkSelfLoop — the row leads
 //     back here, whatever kind of consumer this instance is on the other side;
+//   - any other 2xx answer ⇒ NoteServed: the row leads somewhere that serves.
+//     The take-back reads the answer itself, so a 2xx that is the proof never
+//     takes itself back (the walker's success report does not touch the mark);
 //   - a 2xx answer to a target with a pinned embed space that does not echo
 //     it in Ctx-Embed-Space ⇒ ErrEmbedSpaceMismatch (an error status is
 //     classified by its status, not here).
@@ -79,8 +89,11 @@ func Observe(ctx context.Context, t Target, status int, resp http.Header) error 
 				self = true
 			}
 		}
-		if self {
+		switch {
+		case self:
 			obs.MarkSelfLoop(t.BackendID)
+		case status >= 200 && status < 300:
+			obs.NoteServed(t.BackendID)
 		}
 	}
 	if t.EmbedSpace != "" && status >= 200 && status < 300 {

@@ -411,6 +411,7 @@ func TestRegistryEnvNamespace(t *testing.T) {
 		"tenant.allow_cross_tenant_block_grant": true, // MT T43 (07-W6): operator-set per-tenant cross-tenant block-grant opt-in (global-only)
 		"federation.max_depth":                  true, // F-W8: federation topology is settings-only (design/04 §3.1), like every federation.* key
 		"federation.require_peer_hop":           true, // F-W12: the pathless-peer switch, settings-only like every federation.* key (design/04 §3.1)
+		"federation.busy_failover":              true, // F-W10: where a request goes after a busy peer, settings-only like every federation.* key (design/04 §3.1)
 		"tenant.devmode":                        true, // C6-C: developer-transparency umbrella; settings-only ON PURPOSE — an env would let the privacy default fall without an audit row
 		"mcp.instructions_enabled":              true, // #315: settings-only like its text — one surface for what every connecting agent is told
 		"mcp.instructions":                      true, // #315: settings-only ON PURPOSE — only the settings PUT records the shipped wording a custom text was based on, and the audit row

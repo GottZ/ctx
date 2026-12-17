@@ -978,6 +978,15 @@ func (h *ManageHandler) handleBackendList(w http.ResponseWriter, r *http.Request
 			if len(s.FixedOrder) > 0 {
 				v["fixed_order"] = s.FixedOrder
 			}
+			// A row that proved to lead back to this instance is out of
+			// every chain for this many more seconds (F-W11); a busy peer's
+			// hint keeps it out of its group's choice (F-W10).
+			if s.SelfLoopRemaining > 0 {
+				v["self_loop_remaining_s"] = s.SelfLoopRemaining
+			}
+			if s.BusyRemaining > 0 {
+				v["busy_remaining_s"] = s.BusyRemaining
+			}
 		}
 		list = append(list, v)
 	}

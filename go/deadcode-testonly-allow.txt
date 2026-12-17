@@ -119,6 +119,7 @@ internal/evalscore/diversity.go	rankedAlphaDCG	# Nur Aufrufer AlphaNDCG:113, das
 internal/evalscore/diversity.go	serveFacets	# Nur über rankedAlphaDCG:173/idealAlphaDCG:207 unter AlphaNDCG — kein eigener Testaufrufer
 internal/events/distill_block.go	distillShardOrdinal	# Prod nutzt die Basis-Form distillShardOrdinalFrom (:1742, W-L1 #6); den Wrapper nur 5 Tests
 internal/events/scheduler.go	Scheduler.backgroundTenantScopes	# Live-Pipeline liest backgroundTenantsFn direkt; Projektion nur für tenant_iteration_integration_test.go
+internal/failover/failover.go	Policy.String	# Name der Einstellung zu einem Policy-Wert (ctx|local|any): lesbare Fälle in den Testausgaben der Regel; die Einstellung selbst liest ParsePolicy aus dem String, ein Produktions-Leser fehlt (F-W10)
 internal/fedhop/grammar.go	ReasonFrom	# wartet: F-W10 (StatusError.CtxReason auf B; SetReason in den Fehler-Writern auf A, 02/03)
 internal/fedhop/merge.go	ClassVocabulary	# Vokabular-Pin: einziger Leser ist internal/dispatch/fedhop_vocab_test.go (fedhop ist Leaf, der Pin liegt außerhalb); A03-W3/A03-W9 ergänzen dort
 internal/fedhop/merge.go	SensitivityVocabulary	# Vokabular-Pin: einziger Leser ist internal/backends/fedhop_vocab_test.go (fedhop ist Leaf, der Pin liegt außerhalb)

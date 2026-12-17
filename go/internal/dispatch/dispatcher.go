@@ -179,6 +179,13 @@ type targetState struct {
 	// target may admit as well (AcquireAny, any.go): a wake that leaves a
 	// unit free hands it to the oldest of them (seatFreedLocked).
 	foreign map[*waiter]struct{}
+	// lastChosen is the Dispatcher.choices value of the last choice among
+	// several targets that chose this target (chooseLocked, any.go): a tie
+	// goes to the candidate whose target was chosen least recently. It
+	// starts at a random value below every value a choice hands out, so a
+	// target never chosen goes before every chosen one, and instances
+	// starting together do not choose in step.
+	lastChosen uint64
 }
 
 // Dispatcher is the process-wide admission layer (I-D1: exactly one). Policy
@@ -242,10 +249,12 @@ type Dispatcher struct {
 	// a release then ends its lease at once (settle.go). Guarded by mu.
 	closed bool
 
-	// rot is the rotating start of the choice among several targets
-	// (chooseLocked, any.go): a tie goes to the next target each time.
-	// Seeded at random, so instances do not choose in step. Guarded by mu.
-	rot uint64
+	// choices is the sequence of the choices among several targets
+	// (chooseLocked, any.go): the chosen target keeps the value as its
+	// lastChosen, and a tie goes to the target chosen least recently. It
+	// starts at 1<<63, above every target's random initial stamp
+	// (targetLocked). Guarded by mu.
+	choices uint64
 }
 
 // New constructs the dispatcher and starts its two goroutines: the reaper
@@ -261,7 +270,7 @@ func New(logger *slog.Logger, s Settings) *Dispatcher {
 		targets:   make(map[string]*targetState),
 		spellings: make(map[string]*targetState),
 		stopLoops: make(chan struct{}),
-		rot:       rand.Uint64(), //nolint:gosec // a tie-break start, not security material
+		choices:   1 << 63,
 	}
 	s.RankOrder = d.resolveRankOrder(s.RankOrder)
 	s.ExternalRetryAfterSteps = d.resolveRetryAfterSteps(s.ExternalRetryAfterSteps)
@@ -915,6 +924,7 @@ func (d *Dispatcher) targetLocked(origin string) *targetState {
 			externalBulk: newExternalQueue(ClassExternalBulk, fair),
 			usage:        make(map[string]*usageWindow),
 			foreign:      make(map[*waiter]struct{}),
+			lastChosen:   rand.Uint64() >> 1, //nolint:gosec // a tie-break order, not security material
 		}
 		d.targets[origin] = st
 	}
