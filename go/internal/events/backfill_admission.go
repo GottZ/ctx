@@ -277,48 +277,14 @@ func acquireBackfillUnits(ctx context.Context, adm embedcache.Admission, chain [
 		// dispatcher picks the member, and the walk under the tx finds the
 		// lease on that member's origin (AcquireAny above).
 		members, stages := backends.Balanced(chain, i, role, usable, "")
-		var (
-			member int
-			lease  *dispatch.Lease
-			runCtx context.Context
-		)
-		for {
-			var open []int // indexes into members whose share has room
-			for k, j := range members {
-				if budget.room(originKey(chain[j].Host), slotsOf(chain[j].Host)) {
-					open = append(open, k)
-				}
-			}
-			if len(open) == 0 {
-				select {
-				case <-budget.waitRoom():
-					continue
-				case <-ctx.Done():
-					return embedcache.Admission{}, nil, nil, ctx.Err()
-				}
-			}
-			cands := make([]dispatch.Candidate, len(open))
-			for n, k := range open {
-				cands[n] = dispatch.Candidate{Stage: stages[k], Request: dispatch.Request{
-					Target: dispatch.Target{Origin: chain[members[k]].Host}, // Acquire normalizes defensively (design/01 §4.3)
-					Class:  adm.Class,
-					Role:   role,
-				}}
-			}
-			n, l, rc, err := dispatch.AcquireAmong(ctx, try, cands)
-			if err != nil {
-				// Admission errors are terminal, not attempts (doctrine §4.3).
-				return embedcache.Admission{}, nil, nil, err
-			}
-			member = members[open[n]]
-			if !budget.take(originKey(chain[member].Host), slotsOf(chain[member].Host)) {
-				// Another round of the process took the share's last unit
-				// while this one waited: give the lease back and choose again.
-				l.Release()
-				continue
-			}
-			lease, runCtx = l, rc
-			break
+		member, slots, lease, runCtx, err := admitFirstUnit(ctx, try, adm.Class, role, chain, members, stages, budget, slotsOf)
+		if err != nil {
+			// Admission errors are terminal, not attempts (doctrine §4.3).
+			return embedcache.Admission{}, nil, nil, err
+		}
+		counted := 0
+		if budget != nil && budgetCap(slots) > 0 {
+			counted = 1
 		}
 		origin, nerr := dispatch.NormalizeOrigin(chain[member].Host)
 		if nerr != nil {
@@ -326,37 +292,99 @@ func acquireBackfillUnits(ctx context.Context, adm embedcache.Admission, chain [
 			// lease would leak as "pre" — settle it and let the walk go
 			// through TryAcquire (the wire attempt will fail on its own).
 			lease.Release()
-			budget.give(originKey(chain[member].Host), min(1, budgetCap(slotsOf(chain[member].Host))))
+			budget.give(originKey(chain[member].Host), counted)
 			break
 		}
-		units := &batchUnits{origin: origin, member: member, leases: []*dispatch.Lease{lease}, runCtxs: []context.Context{runCtx}, budget: budget}
-		slots := slotsOf(chain[member].Host)
-		if budgetCap(slots) > 0 {
-			units.budgeted = 1
-		}
+		units := &batchUnits{origin: origin, member: member, leases: []*dispatch.Lease{lease}, runCtxs: []context.Context{runCtx},
+			budget: budget, budgeted: counted}
 		if want > 1 && slots > 0 {
-			limit := min(want, slots)
-			if budget != nil {
-				limit = min(want, budgetCap(slots))
-			}
-			for len(units.leases) < limit && budget.take(origin, slots) {
-				l, rc, err := try.TryAcquire(ctx, dispatch.Request{Target: dispatch.Target{Origin: chain[member].Host}, Class: adm.Class, Role: role})
-				if err != nil {
-					budget.give(origin, 1) // none free now: the round goes with what it holds
-					break
-				}
-				units.leases = append(units.leases, l)
-				units.runCtxs = append(units.runCtxs, rc)
-				if budget != nil {
-					units.budgeted++
-				}
-			}
+			takeExtraUnits(ctx, try, adm.Class, role, chain[member].Host, units, want, slots)
 		}
 		guard.preOrigin, guard.units = origin, units
 		release = units.release
 		break
 	}
 	return embedcache.Admission{Admitter: guard, Class: adm.Class}, guard.units, release, nil
+}
+
+// admitFirstUnit admits a round's first unit by the blocking door among the
+// members whose share of the process budget has room, and counts it in that
+// share; when every share is full it waits — no transaction open — until a
+// round of the process gives units back. It returns the admitted member, the
+// slots of its target as read once for the take (review of part B, finding
+// 7: two reads across a policy reload counted a unit that was never given
+// back), and the lease.
+func admitFirstUnit(ctx context.Context, try tryAdmitter, class dispatch.Class, role string, chain []backends.Backend,
+	members, stages []int, budget *unitBudget, slotsOf func(string) int) (member, slots int, lease *dispatch.Lease, runCtx context.Context, err error) {
+	for {
+		// The wake channel is taken BEFORE the look at the shares: a give
+		// between the look and the wait closes it (review of part B,
+		// finding 1 — taken after the look, such a give woke nobody).
+		var wake <-chan struct{}
+		if budget != nil {
+			wake = budget.waitRoom()
+		}
+		var open []int // indexes into members whose share has room
+		for k, j := range members {
+			if budget.room(originKey(chain[j].Host), slotsOf(chain[j].Host)) {
+				open = append(open, k)
+			}
+		}
+		if len(open) == 0 {
+			if unitBudgetWaitHook != nil {
+				unitBudgetWaitHook()
+			}
+			select {
+			case <-wake:
+				continue
+			case <-ctx.Done():
+				return 0, 0, nil, nil, ctx.Err()
+			}
+		}
+		cands := make([]dispatch.Candidate, len(open))
+		for n, k := range open {
+			cands[n] = dispatch.Candidate{Stage: stages[k], Request: dispatch.Request{
+				Target: dispatch.Target{Origin: chain[members[k]].Host}, // Acquire normalizes defensively (design/01 §4.3)
+				Class:  class,
+				Role:   role,
+			}}
+		}
+		n, l, rc, err := dispatch.AcquireAmong(ctx, try, cands)
+		if err != nil {
+			return 0, 0, nil, nil, err
+		}
+		member = members[open[n]]
+		slots = slotsOf(chain[member].Host)
+		if !budget.take(originKey(chain[member].Host), slots) {
+			// Another round of the process took the share's last unit
+			// while this one waited: give the lease back and choose again.
+			l.Release()
+			continue
+		}
+		return member, slots, l, rc, nil
+	}
+}
+
+// takeExtraUnits adds non-blocking units on host to units while the target
+// has one free, up to want and the process's share of its slots (all slots
+// without a budget).
+func takeExtraUnits(ctx context.Context, try tryAdmitter, class dispatch.Class, role, host string, units *batchUnits, want, slots int) {
+	limit := min(want, slots)
+	if units.budget != nil {
+		limit = min(want, budgetCap(slots))
+	}
+	for len(units.leases) < limit && units.budget.take(units.origin, slots) {
+		l, rc, err := try.TryAcquire(ctx, dispatch.Request{Target: dispatch.Target{Origin: host}, Class: class, Role: role})
+		if err != nil {
+			units.budget.give(units.origin, 1) // none free now: the round goes with what it holds
+			return
+		}
+		units.leases = append(units.leases, l)
+		units.runCtxs = append(units.runCtxs, rc)
+		if units.budget != nil && budgetCap(slots) > 0 {
+			units.budgeted++
+		}
+	}
 }
 
 // originKey is the process share's key of a target: its normalized origin,
@@ -367,3 +395,7 @@ func originKey(host string) string {
 	}
 	return host
 }
+
+// unitBudgetWaitHook, when set (tests), runs when a round finds no member
+// with room in its share, right before it waits.
+var unitBudgetWaitHook func()

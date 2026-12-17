@@ -13,8 +13,8 @@ func TestMigratePeekSQL_CursorVariants(t *testing.T) {
 	with := migratePeekSQL(true)
 	without := migratePeekSQL(false)
 
-	if !strings.Contains(with, "created_at > $2") {
-		t.Errorf("with-cursor peek lacks the range condition:\n%s", with)
+	if !strings.Contains(with, "created_at >= $2") {
+		t.Errorf("with-cursor peek lacks the range condition (from the cursor on, ties included):\n%s", with)
 	}
 	if strings.Contains(without, "created_at >") {
 		t.Errorf("cursor-less peek must not carry a range condition:\n%s", without)
@@ -45,7 +45,7 @@ func TestMigratePickSQL_LocksAndMatchesPeek(t *testing.T) {
 	if !strings.Contains(pick, "FOR UPDATE SKIP LOCKED") {
 		t.Errorf("pick lacks FOR UPDATE SKIP LOCKED:\n%s", pick)
 	}
-	if !strings.Contains(pick, "created_at > $2") ||
+	if !strings.Contains(pick, "created_at >= $2") ||
 		!strings.Contains(pick, "f.migration_id = $1::uuid") {
 		t.Errorf("pick predicate diverges from the peek contract:\n%s", pick)
 	}

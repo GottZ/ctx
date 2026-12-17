@@ -6,12 +6,15 @@ package events
 
 import (
 	"context"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/dispatch"
 	"github.com/GottZ/ctx/internal/dream"
+	"github.com/GottZ/ctx/internal/embedcache"
 )
 
 func TestPickLedgerCursor(t *testing.T) {
@@ -218,4 +221,86 @@ func TestUnitBudget(t *testing.T) {
 		t.Fatal("a nil budget refused")
 	}
 	nilBudget.give(o, 1)
+}
+
+// slotsFlip is a dispatcher whose slot report for a target changes after
+// the first two reads (a policy reload in the middle of an admission).
+type slotsFlip struct {
+	*dispatch.Dispatcher
+	reads atomic.Int32
+}
+
+func (f *slotsFlip) SlotsOf(string) int {
+	if f.reads.Add(1) <= 2 {
+		return 2
+	}
+	return 0
+}
+
+func budgetChain(t *testing.T, host string) []backends.Backend {
+	t.Helper()
+	p := backends.NewPool(nil, nil)
+	p.SeedSnapshotForTest([]backends.Backend{{
+		ID: "gpu", Name: "gpu", Host: host, Protocol: backends.ProtocolOllama,
+		Trust: backends.TrustFull, Locality: "lan", Roles: []string{backends.RoleEmbed},
+		ModelMap: map[string]backends.ModelSpec{"default": {Model: "m"}}, Priority: 5, Enabled: true,
+	}})
+	chain, err := p.Chain(backends.RoleEmbed, backends.SensPublic, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return chain
+}
+
+// TestUnitBudgetWaitMissesNoGive (review of part B, finding 1): a round that
+// found every share full and waits must be woken by a give that comes after
+// its look and before its wait — before, the wake channel was taken only
+// after the look, and such a give woke nobody: the round slept until the
+// next give of any arm, for good when it was the last.
+func TestUnitBudgetWaitMissesNoGive(t *testing.T) {
+	const host = "http://gpu:1"
+	d := dispatch.New(nil, dispatch.DefaultSettings())
+	t.Cleanup(d.Close)
+	o, _ := dispatch.NormalizeOrigin(host)
+	d.UpdatePolicy(dispatch.Policy{Targets: map[string]dispatch.TargetPolicy{o: {Slots: 2}}})
+	var b unitBudget
+	if !b.take(o, 2) { // the share of a two-slot target (one unit) is held
+		t.Fatal("seed take refused")
+	}
+	var once sync.Once
+	unitBudgetWaitHook = func() { once.Do(func() { b.give(o, 1) }) } // the other round lets go right now
+	t.Cleanup(func() { unitBudgetWaitHook = nil })
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	_, units, release, err := acquireBackfillUnits(ctx, embedcache.Admission{Admitter: d, Class: dispatch.ClassBackground},
+		budgetChain(t, host), "embed", 1, &b)
+	if err != nil {
+		t.Fatalf("the round slept through the give between its look and its wait: %v", err)
+	}
+	release()
+	if units.count() != 1 || !b.room(o, 2) {
+		t.Fatalf("units %d, room after release %v — want 1 and the share free again", units.count(), b.room(o, 2))
+	}
+}
+
+// TestUnitBudgetCountsWhatItTook (review of part B, finding 7): the share a
+// round took is given back in full, also when the target's slots change
+// between two reads of the admission (a policy reload, the dispatcher's
+// emergency stop) — before, the take counted under the first read and the
+// round's account under the second, and the unit stayed counted for good.
+func TestUnitBudgetCountsWhatItTook(t *testing.T) {
+	const host = "http://gpu:2"
+	f := &slotsFlip{Dispatcher: dispatch.New(nil, dispatch.DefaultSettings())}
+	t.Cleanup(f.Close)
+	var b unitBudget
+	o, _ := dispatch.NormalizeOrigin(host)
+	_, _, release, err := acquireBackfillUnits(context.Background(), embedcache.Admission{Admitter: f, Class: dispatch.ClassBackground},
+		budgetChain(t, host), "embed", 1, &b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	release()
+	if !b.room(o, 2) {
+		t.Fatalf("after the release the share still holds %d unit(s) — a unit leaked", b.held[o])
+	}
 }

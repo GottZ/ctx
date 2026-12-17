@@ -61,10 +61,14 @@ const migratePendingWhere = `embedding IS NOT NULL AND embedding_next IS NULL AN
 // EmbedMigrationFailureExcludedPredicate), $2 = cursor (only when
 // withCursor), then the blocks other rounds of the cycle hold (uuid[], left
 // out: the peek does not see their row locks) and the limit. The cursor
-// clause is emitted conditionally instead of an `($2 IS NULL OR created_at >
+// clause is emitted conditionally instead of an `($2 IS NULL OR created_at >=
 // $2)` OR-form: the OR defeats the index range condition — at 10M the peek
 // MUST start its index scan AT the cursor (design §4.3 "Peek-Kosten
-// O(Batch), nicht O(#Skips)"). Besides the id it reads what the round plans
+// O(Batch), nicht O(#Skips)"). The range includes the cursor itself (review
+// of part B, finding 3): blocks that share the cursor's created_at and were
+// not picked yet are taken in this pass, not left for the next; a block done
+// at that time is no longer pending (embedding_next set, or a memo excludes
+// it), so the cursor's own block is not taken twice. Besides the id it reads what the round plans
 // with: sensitivity and scope (the chain), created_at (the cursor) and the
 // byte length of the embedded text (the token budget of a list).
 func migratePeekSQL(withCursor bool) string {
@@ -73,7 +77,7 @@ func migratePeekSQL(withCursor bool) string {
 	n := 2
 	if withCursor {
 		sql += `
-		AND created_at > $2`
+		AND created_at >= $2`
 		n = 3
 	}
 	return sql + fmt.Sprintf(`
@@ -93,7 +97,7 @@ func migratePickSQL(withCursor bool) string {
 	n := 2
 	if withCursor {
 		sql += `
-		AND created_at > $2`
+		AND created_at >= $2`
 		n = 3
 	}
 	return sql + fmt.Sprintf(`

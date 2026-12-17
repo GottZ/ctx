@@ -801,7 +801,7 @@ func TestEmbedMigrate_Integration(t *testing.T) {
 		if !strings.Contains(planText, "Index Scan using "+migrationPendingIndexName) {
 			t.Errorf("peek plan does not use %s:\n%s", migrationPendingIndexName, planText)
 		}
-		if !strings.Contains(planText, "Index Cond: (created_at > ") {
+		if !strings.Contains(planText, "Index Cond: (created_at >= ") {
 			t.Errorf("peek plan has no created_at range condition from the cursor:\n%s", planText)
 		}
 

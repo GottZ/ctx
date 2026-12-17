@@ -180,15 +180,20 @@ type migrateRun struct {
 	maxItems int       // the most units one round may take (the largest slots of the head group)
 	deadline time.Time // no round starts after it
 
-	mu        sync.Mutex
-	ledger    *pickLedger
-	quota     int // blocks the cycle may still do
-	migrated  int64
-	failed    int64
-	skipped   int64
-	stop      migrateStop
-	err       error
-	sawEmpty  bool // a peek found nothing past the cursor that no round held
+	mu       sync.Mutex
+	ledger   *pickLedger
+	quota    int // blocks the cycle may still do
+	migrated int64
+	failed   int64
+	skipped  int64
+	stop     migrateStop
+	err      error
+	sawEmpty bool // a peek found nothing past the cursor that no round held
+	// lost: a pick under the transaction found nothing of what was peeked
+	// (held by a foreign transaction, gone): no full cycle — the loop waits
+	// its interval instead of starting the next cycle at once (review of
+	// part B, finding 2).
+	lost      bool
 	pauseOnce sync.Once
 
 	// gate orders the commits against a halt: a round commits under the
@@ -215,13 +220,20 @@ func (r *migrateRun) stopWith(why migrateStop, err error) {
 	}
 }
 
-// halt is the first refused answer: no round commits after it, the wire
-// calls in flight end, and the migration pauses with msg (once).
-func (r *migrateRun) halt(ctx context.Context, msg string) {
+// raiseHalt is the moment of the first refused answer: no round commits
+// after it (a round in its commit finishes first — the gate's write lock
+// waits for it), and the wire calls in flight end.
+func (r *migrateRun) raiseHalt() {
 	r.gate.Lock()
 	r.halted.Store(true)
 	r.gate.Unlock()
 	r.cancelWire()
+}
+
+// halt is the first refused answer after its round rolled back: raiseHalt,
+// the cycle stops, and the migration pauses with msg (once).
+func (r *migrateRun) halt(ctx context.Context, msg string) {
+	r.raiseHalt()
 	r.stopWith(stopHalted, nil)
 	r.pauseOnce.Do(func() { r.s.pauseMigrationModelGuard(ctx, r.mig, msg) })
 }
@@ -240,7 +252,7 @@ func (r *migrateRun) claim(n int) (got int, cursor *time.Time, held []string, ok
 	return got, r.ledger.cursor(), r.ledger.held(), true
 }
 
-// migrateArmWorkerCap bounds the workers of one cycle by the database pool:
+// armWorkerCap bounds the workers of one cycle by the database pool:
 // every worker holds one connection over its wire call (Welle-49: the pick's
 // transaction holds the row locks over the embed), and a quarter of the pool
 // leaves the rest to requests and the other arms.
@@ -334,7 +346,7 @@ func (s *Scheduler) runMigrationRounds(ctx context.Context, router *dream.Router
 			b.cursor, b.dirty = nil, true
 		}
 	}
-	b.full = run.stop == stopNone && !run.sawEmpty && run.err == nil
+	b.full = run.stop == stopNone && !run.sawEmpty && !run.lost && run.err == nil
 	return b
 }
 
@@ -447,8 +459,14 @@ func (s *Scheduler) migrateRound(ctx context.Context, run *migrateRun) bool {
 	var units *batchUnits
 	release := func() {}
 	if chain, _, cerr := run.router.EmbedChain(required); cerr == nil {
-		guarded, units, release, err = acquireBackfillUnits(ctx, run.router.EmbedAdmit(), chain, embedmigration.ModelMapKeyEmbedNext, n, &s.bgUnits)
+		// Under the cycle's wire context (review of part B, finding 5): a
+		// halt ends the units' run contexts — a single in flight on a unit
+		// ends with the lists — and a wait for a unit.
+		guarded, units, release, err = acquireBackfillUnits(run.wire, run.router.EmbedAdmit(), chain, embedmigration.ModelMapKeyEmbedNext, n, &s.bgUnits)
 		if err != nil {
+			if run.wire.Err() != nil {
+				return false // the cycle halted or ends: no admission error
+			}
 			run.stopWith(stopError, fmt.Errorf("embed-migrate: admission: %w", err))
 			return false
 		}
@@ -483,7 +501,11 @@ func (s *Scheduler) settleRound(ctx context.Context, run *migrateRun, rows []mig
 		}
 		if errors.Is(err, errPickReleased) {
 			// Nothing picked (another worker or a foreign lock holds what was
-			// peeked): this worker is done, the others go on.
+			// peeked): this worker is done, the others go on, and the cycle
+			// is not full.
+			run.mu.Lock()
+			run.lost = true
+			run.mu.Unlock()
 			return false
 		}
 		run.stopWith(stopError, err)
@@ -579,6 +601,11 @@ func (s *Scheduler) migrateRoundTx(ctx context.Context, run *migrateRun, cursor 
 			return errPickReleased
 		}
 		if err := s.migrateRows(ctx, tx, run, rows, guarded, units); err != nil {
+			if errors.Is(err, errMigrationServedModelMismatch) {
+				// Halt at the finding, before this round's rollback (review
+				// of part B, finding 6): from here on no round commits.
+				run.raiseHalt()
+			}
 			return err
 		}
 		wrote := false
@@ -587,6 +614,9 @@ func (s *Scheduler) migrateRoundTx(ctx context.Context, run *migrateRun, cursor 
 		}
 		if !wrote {
 			return errPickReleased // nothing to commit: every block goes back
+		}
+		if migrateBeforeCommitHook != nil {
+			migrateBeforeCommitHook(rows)
 		}
 		// Commit under the gate (migrateRun.gate): after a halt nothing of
 		// this round is stored.
@@ -828,7 +858,12 @@ func (s *Scheduler) migrateList(ctx context.Context, tx pgx.Tx, run *migrateRun,
 			if err := s.migrateSingle(ctx, tx, run, &rows[i], required, chain, guarded); err != nil {
 				return err
 			}
-			if rows[i].fate == fateDeferred {
+			if rows[i].fate == fateDeferred || rows[i].fate == fateFailed {
+				// Deferred, or the endpoint that failed the whole list failed
+				// this block alone as well (a wire-class failure, not an
+				// oversize one): it is down — the other blocks wait for a
+				// later cycle instead of each earning a failure memo (review
+				// of part B, finding 8).
 				for _, j := range list {
 					if rows[j].fate == fateReturned {
 						rows[j].fate = fateDeferred
@@ -976,3 +1011,7 @@ func (s *Scheduler) migrateSingle(ctx context.Context, tx pgx.Tx, run *migrateRu
 	}
 	return nil
 }
+
+// migrateBeforeCommitHook, when set (tests), runs in a round's transaction
+// after its vectors are written and before the commit gate.
+var migrateBeforeCommitHook func(rows []migrateRow)

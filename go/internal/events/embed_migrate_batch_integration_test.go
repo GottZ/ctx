@@ -449,3 +449,179 @@ func TestEmbedMigrateBatched_Integration(t *testing.T) {
 		}
 	})
 }
+
+// TestEmbedMigrateBatchedReview_Integration pins the findings of the
+// independent review of part B.
+func TestEmbedMigrateBatchedReview_Integration(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test")
+	}
+	pool := testdb.SetupTestDB(t)
+	ctx := context.Background()
+	s := NewScheduler(pool, config.NewStore(&config.Config{}), backends.NewPool(nil, nil), StartupConfig{})
+	s.embedVerifySync = true
+	seed := func(title, content string, age time.Duration) string {
+		return seedMigratableBlock(t, pool, title, content, "internal", age)
+	}
+	oneRow := func(url string) *backends.Pool {
+		row := embedNextPoolRow("embed-a", url, 100)
+		row.EmbedProfiles = backends.EmbedProfiles{migFromModel: {NativeDims: 1024, StoredDims: 1024}, migToModel: {NativeDims: 1024, StoredDims: 1024}}
+		bp := backends.NewPool(nil, nil)
+		bp.SeedSnapshotForTest([]backends.Backend{row})
+		return bp
+	}
+
+	// Finding 2: a cycle whose picks found nothing — every pending block
+	// held by a foreign transaction — is no full cycle; the loop waits its
+	// interval instead of starting the next cycle at once (a loop of reads,
+	// admissions and empty transactions for as long as the locks hold).
+	t.Run("a_cycle_of_empty_picks_is_not_full", func(t *testing.T) {
+		defer resetMigrationFixture(t, pool)
+		migID := seedMigrationRow(t, pool, "running")
+		seedMarkedBlocks(t, seed, 3, 40)
+		srv := newListEmbedServer(t, nil)
+		d := slotDispatcher(t, map[string]int{srv.srv.URL: 4})
+		// The runtime index first: its CREATE INDEX CONCURRENTLY would wait
+		// for the foreign transaction below.
+		if err := s.ensureMigrationPendingIndex(ctx, migID); err != nil {
+			t.Fatalf("pending index: %v", err)
+		}
+		release := lockAllBlocks(t, pool)
+		defer release()
+		full, err := s.embedMigrationCycle(ctx, backfillRouter(oneRow(srv.srv.URL), d), migCfg(8, 0))
+		if err != nil {
+			t.Fatalf("cycle: %v", err)
+		}
+		if full || len(srv.recorded()) != 0 {
+			t.Fatalf("full=%v after %d wire calls with every block locked elsewhere — want a cycle that is not full", full, len(srv.recorded()))
+		}
+	})
+
+	// Finding 3: blocks with one created_at are all taken in one pass — the
+	// pick reads created_at >= cursor, so a block that ties with the cursor
+	// is not left for the next pass.
+	t.Run("ties_of_created_at_in_one_cycle", func(t *testing.T) {
+		defer resetMigrationFixture(t, pool)
+		migID := seedMigrationRow(t, pool, "running")
+		seedMarkedBlocks(t, seed, 6, 40)
+		if _, err := pool.Exec(ctx, `UPDATE context_blocks SET created_at = '2026-12-01 00:00:00+00'`); err != nil {
+			t.Fatal(err)
+		}
+		srv := newListEmbedServer(t, nil)
+		d := slotDispatcher(t, map[string]int{srv.srv.URL: 2}) // a share of one unit: rounds of one block
+		if err := s.runEmbedMigrationCycle(ctx, backfillRouter(oneRow(srv.srv.URL), d), migCfg(16, 0)); err != nil {
+			t.Fatalf("cycle: %v", err)
+		}
+		if st := readMigrationRow(t, pool, migID); st.Migrated != 6 {
+			t.Fatalf("migrated %d of 6 blocks of one created_at in one cycle (wire calls %v)", st.Migrated, srv.recorded())
+		}
+	})
+
+	// Finding 4: the commit gate alone keeps a round from storing after a
+	// halt — a single whose answer came before the halt reaches its commit
+	// after it and is rolled back.
+	t.Run("commit_gate_refuses_a_round_after_the_halt", func(t *testing.T) {
+		defer resetMigrationFixture(t, pool)
+		migID := seedMigrationRow(t, pool, "running")
+		seedMarkedBlocks(t, seed, 2, 400) // ≈ 100 estimated tokens each
+		srv := newListEmbedServer(t, func(blocks []string) (int, int, time.Duration) {
+			if slices.Contains(blocks, "blk-001") {
+				return 0, 4096, 150 * time.Millisecond // another model under to_model's name
+			}
+			return 0, embed.TargetDims, 0
+		})
+		d := slotDispatcher(t, map[string]int{srv.srv.URL: 5})
+		paused := make(chan struct{})
+		var once sync.Once
+		migrateBeforeCommitHook = func(rows []migrateRow) {
+			for _, r := range rows {
+				if r.title == "blk-000" {
+					// Its vector is in the transaction; it commits only
+					// after the other round's refusal halted the cycle.
+					deadline := time.Now().Add(10 * time.Second)
+					for time.Now().Before(deadline) {
+						if readMigrationRow(t, pool, migID).Status == "paused" {
+							once.Do(func() { close(paused) })
+							return
+						}
+						time.Sleep(10 * time.Millisecond)
+					}
+				}
+			}
+		}
+		t.Cleanup(func() { migrateBeforeCommitHook = nil })
+		if err := s.runEmbedMigrationCycle(ctx, backfillRouter(oneRow(srv.srv.URL), d), migCfg(8, 150)); err != nil {
+			t.Fatalf("cycle: %v", err)
+		}
+		select {
+		case <-paused:
+		default:
+			t.Fatalf("fixture: the round of blk-000 never saw the halt (wire calls %v)", srv.recorded())
+		}
+		if got := countNextEmbedded(t, pool); got != 0 {
+			t.Fatalf("%d vector(s) stored — the round of blk-000 committed after the halt", got)
+		}
+	})
+
+	// Finding 5: the halt ends a single in flight too — its unit runs under
+	// the cycle's wire context, not only the list.
+	t.Run("halt_ends_a_single_in_flight", func(t *testing.T) {
+		defer resetMigrationFixture(t, pool)
+		seedMigrationRow(t, pool, "running")
+		seedMarkedBlocks(t, seed, 2, 400)
+		var canceled atomic.Bool
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var req struct {
+				Input string `json:"input"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			dims, delay := embed.TargetDims, 3*time.Second
+			if strings.Contains(req.Input, "blk-001") {
+				dims, delay = 4096, 100*time.Millisecond
+			}
+			select {
+			case <-time.After(delay):
+			case <-r.Context().Done():
+				canceled.Store(true)
+				return
+			}
+			vec := make([]float64, dims)
+			for i := range vec {
+				vec[i] = float64((i % 2) * 2)
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"embeddings": [][]float64{vec}, "prompt_eval_count": 3})
+		}))
+		t.Cleanup(srv.Close)
+		d := slotDispatcher(t, map[string]int{srv.URL: 5})
+		start := time.Now()
+		if err := s.runEmbedMigrationCycle(ctx, backfillRouter(oneRow(srv.URL), d), migCfg(8, 150)); err != nil {
+			t.Fatalf("cycle: %v", err)
+		}
+		if !canceled.Load() || time.Since(start) > 2500*time.Millisecond {
+			t.Fatalf("canceled=%v after %v: the single of blk-000 ran on after the halt", canceled.Load(), time.Since(start))
+		}
+	})
+
+	// Finding 8: a list the endpoint failed as a whole, and then the first
+	// block alone as well, means the endpoint is down — the other blocks wait
+	// for a later cycle instead of each earning a failure memo.
+	t.Run("endpoint_down_after_a_failed_list_defers_the_rest", func(t *testing.T) {
+		defer resetMigrationFixture(t, pool)
+		migID := seedMigrationRow(t, pool, "running")
+		seedMarkedBlocks(t, seed, 3, 40)
+		srv := newListEmbedServer(t, func([]string) (int, int, time.Duration) { return http.StatusInternalServerError, 0, 0 })
+		d := slotDispatcher(t, map[string]int{srv.srv.URL: 4})
+		if err := s.runEmbedMigrationCycle(ctx, backfillRouter(oneRow(srv.srv.URL), d), migCfg(3, 0)); err != nil {
+			t.Fatalf("cycle: %v", err)
+		}
+		var memos int
+		if err := pool.QueryRow(ctx, `SELECT count(*) FROM context_embed_failures`).Scan(&memos); err != nil {
+			t.Fatal(err)
+		}
+		st := readMigrationRow(t, pool, migID)
+		t.Logf("wire calls %v, memos %d, counters (m/f/s) %d/%d/%d", srv.recorded(), memos, st.Migrated, st.Failed, st.Skipped)
+		if memos != 1 || st.Failed != 1 {
+			t.Fatalf("%d memo(s), failed %d — want one (the first block alone), the others deferred", memos, st.Failed)
+		}
+	})
+}

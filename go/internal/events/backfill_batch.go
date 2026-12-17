@@ -286,6 +286,13 @@ func (s *Scheduler) backfillList(ctx context.Context, tx pgx.Tx, router *dream.R
 			if err := s.backfillSingle(ctx, tx, router, cfg, &rows[i], required, chain, role, guarded, refused); err != nil {
 				return err
 			}
+			if o := rows[i].outcome; o == backfillFailed || o == backfillFailedShared {
+				// The endpoint that failed the whole list failed this block
+				// alone as well (a wire-class failure): it is down — the
+				// other blocks wait for a later pick instead of each earning
+				// a failure memo (review of part B, finding 8).
+				break
+			}
 		}
 		return nil
 	}
