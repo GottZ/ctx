@@ -10,10 +10,8 @@ import (
 	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/config"
 	"github.com/GottZ/ctx/internal/dream"
-	"github.com/GottZ/ctx/internal/embed"
 	"github.com/GottZ/ctx/internal/embedcache"
 	"github.com/GottZ/ctx/internal/embedmigration"
-	"github.com/GottZ/ctx/internal/llm"
 	"github.com/GottZ/ctx/internal/pgxdb"
 	"github.com/GottZ/ctx/internal/store"
 	"github.com/jackc/pgx/v5"
@@ -58,69 +56,71 @@ const (
 // the peek from the partial index.
 const migratePendingWhere = `embedding IS NOT NULL AND embedding_next IS NULL AND NOT is_archived`
 
-// migratePeekSQL builds the lock-free peek (backfillOneEmbedding sibling).
+// migratePeekSQL builds the lock-free peek of a round (embed_migrate_batch.go).
 // POSITIONAL CONTRACT: $1 = migration id (store.
 // EmbedMigrationFailureExcludedPredicate), $2 = cursor (only when
-// withCursor). The cursor clause is emitted conditionally instead of an
-// `($2 IS NULL OR created_at > $2)` OR-form: the OR defeats the index range
-// condition — at 10M the peek MUST start its index scan AT the cursor
-// (design §4.3 "Peek-Kosten O(Batch), nicht O(#Skips)").
+// withCursor), then the blocks other rounds of the cycle hold (uuid[], left
+// out: the peek does not see their row locks) and the limit. The cursor
+// clause is emitted conditionally instead of an `($2 IS NULL OR created_at >=
+// $2)` OR-form: the OR defeats the index range condition — at 10M the peek
+// MUST start its index scan AT the cursor (design §4.3 "Peek-Kosten
+// O(Batch), nicht O(#Skips)"). The range includes the cursor itself (review
+// of part B, finding 3): blocks that share the cursor's created_at and were
+// not picked yet are taken in this pass, not left for the next; a block done
+// at that time is no longer pending (embedding_next set, or a memo excludes
+// it), so the cursor's own block is not taken twice. Besides the id it reads what the round plans
+// with: sensitivity and scope (the chain), created_at (the cursor) and the
+// byte length of the embedded text (the token budget of a list).
 func migratePeekSQL(withCursor bool) string {
-	sql := `SELECT id, sensitivity, scope, created_at FROM context_blocks
+	sql := `SELECT id, sensitivity, scope, created_at, octet_length(title) + octet_length(content) + 2 FROM context_blocks
 		WHERE ` + migratePendingWhere + store.EmbedMigrationFailureExcludedPredicate
+	n := 2
 	if withCursor {
 		sql += `
-		AND created_at > $2`
+		AND created_at >= $2`
+		n = 3
 	}
-	return sql + `
+	return sql + fmt.Sprintf(`
+		AND id <> ALL($%d::uuid[])
 		ORDER BY created_at ASC
-		LIMIT 1`
+		LIMIT $%d`, n, n+1)
 }
 
-// migratePickSQL is the in-tx pick: identical predicate + FOR UPDATE SKIP
-// LOCKED (Welle-49 tx-wrap doctrine — the row lock holds over the wire call
-// so a concurrent picker lands on a distinct row). Same positional contract
-// as migratePeekSQL.
+// migratePickSQL is the in-tx pick of a round: identical predicate + FOR
+// UPDATE SKIP LOCKED (Welle-49 tx-wrap doctrine — the row locks hold over the
+// wire call so a concurrent picker lands on distinct rows). Same positional
+// contract for $1/$2 as migratePeekSQL; the limit follows (a round picks as
+// many blocks as it holds units, embed_migrate_batch.go).
 func migratePickSQL(withCursor bool) string {
 	sql := `SELECT id, title, content, sensitivity, scope, created_at FROM context_blocks
 		WHERE ` + migratePendingWhere + store.EmbedMigrationFailureExcludedPredicate
+	n := 2
 	if withCursor {
 		sql += `
-		AND created_at > $2`
+		AND created_at >= $2`
+		n = 3
 	}
-	return sql + `
+	return sql + fmt.Sprintf(`
 		ORDER BY created_at ASC
-		LIMIT 1
-		FOR UPDATE SKIP LOCKED`
+		LIMIT $%d
+		FOR UPDATE SKIP LOCKED`, n)
 }
 
-// migrateOutcome classifies one migrateOneEmbedding round for the cycle's
-// batch accounting (§6.3) and cursor movement (§4.3: the cursor advances
-// with EVERY pick — success, skip AND failure; a failed block's retry
-// happens after the wrap-around, its memo backoff keeps it excluded until
-// then).
+// migrateOutcome classifies one migrateOneEmbedding round (one block):
+// migrated, skipped (infinity memo), failed (backoff memo), the end of the
+// queue, or deferred (nothing done — a later cycle retries).
 type migrateOutcome int
 
 const (
-	// migrateOutcomeMigrated: embedding_next stored; migrated_count++.
 	migrateOutcomeMigrated migrateOutcome = iota
-	// migrateOutcomeSkipped: oversize / sensitivity_ineligible memo with
-	// next_attempt_at='infinity'; skipped_count++ (design §4.4).
 	migrateOutcomeSkipped
-	// migrateOutcomeFailed: transient wire failure memoized with backoff;
-	// failed_count++.
 	migrateOutcomeFailed
-	// migrateOutcomeQueueEnd: no pending block past the cursor — the cycle
-	// ends and the cursor wraps to NULL for the next pass (§4.3).
 	migrateOutcomeQueueEnd
-	// migrateOutcomeDeferred: busy follow-up target under the held tx
-	// (Q-I3) or a lost pick race — end the cycle WITHOUT advancing the
-	// cursor; a later cycle retries the same spot.
 	migrateOutcomeDeferred
 )
 
 // migrateResult carries one round's outcome plus the picked block's
-// created_at (the cursor high-water, §4.3).
+// created_at.
 type migrateResult struct {
 	kind     migrateOutcome
 	pickedAt time.Time
@@ -145,44 +145,72 @@ func modelMismatchAttempt(attempts []embedcache.WireAttempt) string {
 // guard failure: pause with last_error, never store.
 var errMigrationServedModelMismatch = errors.New("embed-migrate: served backend resolved a foreign model under embed_next")
 
-// runEmbedMigration is the ticker entry (Run()'s select): panic isolation +
-// interactive-demand defer (runDigest pattern — the whole cycle yields to
-// interactive load, design §4.3 Takt) + per-cycle config/router derivation,
-// then the actual cycle. Global scope: the vector space is global and
-// scope-free (§5 Bruchpfad 9) — the migration is never a per-tenant
-// iteration.
-func (s *Scheduler) runEmbedMigration(ctx context.Context) {
+// migrateFlushTimeout bounds a cycle's counter flush when the cycle's
+// context has ended (a shutdown): long enough for one UPDATE of one row.
+const migrateFlushTimeout = 10 * time.Second
+
+// runEmbedMigrationLoop is the migration arm's own goroutine (embed-parallel
+// part B; until then a case of Run()'s select): a cycle whose rounds took
+// their full quota is followed by the next one at once, every other cycle
+// (idle, deferred, stopped by interactive demand, an error) by
+// embedMigrateInterval. The cycle takes its rounds in parallel and no longer
+// holds the scheduler's select, so guard and digest run beside it.
+func (s *Scheduler) runEmbedMigrationLoop(ctx context.Context) {
+	for ctx.Err() == nil {
+		if !s.runEmbedMigration(ctx) && !sleepUnlessDone(ctx, embedMigrateInterval) {
+			return
+		}
+	}
+}
+
+// runEmbedMigration is one cycle of the loop: panic isolation +
+// interactive-demand yield (the cycle starts only once interactive demand has
+// cleared — under Enforcing the herald holds its units back anyway, without
+// it the loop waits here, yieldToInteractive) + per-cycle config/router
+// derivation, then the actual cycle. Global scope: the vector space is global
+// and scope-free (§5 Bruchpfad 9) — the migration is never a per-tenant
+// iteration. Reports whether the cycle was full (the next one starts at once).
+func (s *Scheduler) runEmbedMigration(ctx context.Context) (full bool) {
 	defer guardPanic("embed migration")
 
-	if demand := s.interactiveDemand(); demand > 0 {
-		slog.Debug("scheduler: embed migration deferred, interactive demand", "count", demand)
-		return
+	if !s.yieldToInteractive(ctx, time.Time{}) {
+		return false
 	}
 
 	cfg := s.cfg.SnapshotForTenant(ctx, store.GlobalScope)
 	router := s.newRouter(cfg, store.GlobalScope)
-	if err := s.runEmbedMigrationCycle(ctx, router, cfg); err != nil {
+	full, err := s.embedMigrationCycle(ctx, router, cfg)
+	switch {
+	case err != nil && ctx.Err() != nil && errors.Is(err, context.Canceled):
+		// The shutdown ended the cycle: its rounds in flight rolled back, what
+		// committed is counted (the flush outlives the cancel) — a stop, not a
+		// fault (deploy.sh counts every ERROR line after a deploy).
+		slog.Info("scheduler: embed migration cycle ended by the shutdown", "error", err)
+	case err != nil:
 		slog.Error("scheduler: embed migration cycle error", "error", err)
 	}
+	return full && err == nil
 }
 
-// runEmbedMigrationCycle is one worker cycle: status read (§4.1 — active in
+// embedMigrationCycle is one worker cycle: status read (§4.1 — active in
 // running AND verifying, the drain semantics; paused/pending idle; terminal
 // or absent drops the runtime index), runtime index ensure (CIC + INVALID
 // recovery, §3.3), Model-Guard (§4.2, before EVERY cycle), then up to
 // batch_per_cycle migrateOneEmbedding rounds and ONE counter/cursor UPDATE
 // (§6.3). Split from runEmbedMigration so tests drive it with an injected
 // router/config (backfillOneEmbedding test convention).
-func (s *Scheduler) runEmbedMigrationCycle(ctx context.Context, router *dream.Router, cfg *config.Config) error {
+// Reports whether the cycle was full: its rounds ended on the quota or the
+// cycle's time, with blocks left to pick and nothing that stopped them.
+func (s *Scheduler) embedMigrationCycle(ctx context.Context, router *dream.Router, cfg *config.Config) (bool, error) {
 	mig, err := embedmigration.Active(ctx, s.pool)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if mig == nil {
 		// No active migration (none ever, or the last one went terminal):
 		// the runtime index must not survive into normal operation
 		// (design §3.3 "Terminal-Status → Index droppen"; E-04-5).
-		return s.dropMigrationPendingIndex(ctx)
+		return false, s.dropMigrationPendingIndex(ctx)
 	}
 
 	switch mig.Status {
@@ -194,7 +222,7 @@ func (s *Scheduler) runEmbedMigrationCycle(ctx context.Context, router *dream.Ro
 		// pending/paused: idle. The index intentionally STAYS — a pause is
 		// a resume candidate, and rebuilding a 10M-row index per
 		// pause/resume round-trip would be pure churn.
-		return nil
+		return false, nil
 	}
 
 	// Model-Guard, fail-closed, VOR JEDEM Zyklus (§4.2, §5 Bruchpfad 2):
@@ -210,13 +238,13 @@ func (s *Scheduler) runEmbedMigrationCycle(ctx context.Context, router *dream.Ro
 	// unambiguous (there it can only mean the BLOCK's sensitivity).
 	if msg, ok := migrationModelGuard(router, mig); !ok {
 		s.pauseMigrationModelGuard(ctx, mig, msg)
-		return nil
+		return false, nil
 	}
 	// The rows that supply the vectors, checked against the stored ones
 	// (embed_migrate_rows.go).
 	if msg, ok := s.checkMigrationRows(ctx, router, mig); !ok {
 		s.pauseMigrationModelGuard(ctx, mig, msg)
-		return nil
+		return false, nil
 	}
 
 	if err := s.ensureMigrationPendingIndex(ctx, mig.ID); err != nil {
@@ -226,21 +254,21 @@ func (s *Scheduler) runEmbedMigrationCycle(ctx context.Context, router *dream.Ro
 			// nor picks without the index; the next tick asks again.
 			slog.Info("scheduler: embed migration cycle deferred — another session is building a runtime index on context_blocks",
 				"migration_id", mig.ID, "index", migrationPendingIndexName)
-			return nil
+			return false, nil
 		}
 		if errors.Is(err, errRuntimeIndexUnwanted) {
 			// The migration was confirmed after this cycle read it: no build,
 			// no batch; the next tick finds no active migration.
 			slog.Info("scheduler: embed migration cycle ends — the migration was confirmed after the cycle read it",
 				"migration_id", mig.ID)
-			return nil
+			return false, nil
 		}
-		return fmt.Errorf("embed-migrate: ensure pending index: %w", err)
+		return false, fmt.Errorf("embed-migrate: ensure pending index: %w", err)
 	}
 
 	batch := cfg.EmbedMigration.BatchPerCycle
 	if batch <= 0 {
-		return nil // explicit opt-out (config doc), arm inert
+		return false, nil // explicit opt-out (config doc), arm inert
 	}
 
 	// W04-5: kick the verify run when the row sits in verifying WITHOUT a
@@ -251,14 +279,20 @@ func (s *Scheduler) runEmbedMigrationCycle(ctx context.Context, router *dream.Ro
 	// harmless.
 	s.maybeStartVerifyRunner(ctx, mig, cfg)
 
-	b := s.runEmbedMigrationBatch(ctx, router, cfg, mig, batch)
+	b := s.runMigrationRounds(ctx, router, cfg, mig, batch)
 	cycleErr := b.err
 
 	// Flush the batch delta even when the loop broke on an error — work
 	// that HAPPENED is counted (§6.3: the counters are bookkeeping of past
 	// writes, not a progress promise).
 	if b.dirty || b.migrated+b.failed+b.skipped > 0 {
-		if err := embedmigration.ApplyCycleDelta(ctx, s.pool, mig.ID, b.migrated, b.failed, b.skipped, b.cursor); err != nil {
+		// The flush outlives a cancel of ctx (a shutdown in the middle of the
+		// cycle, review of #657, round 2, finding 6): the rounds that
+		// committed are counted, bounded by migrateFlushTimeout.
+		flushCtx, cancelFlush := context.WithTimeout(context.WithoutCancel(ctx), migrateFlushTimeout)
+		err := embedmigration.ApplyCycleDelta(flushCtx, s.pool, mig.ID, b.migrated, b.failed, b.skipped, b.cursor)
+		cancelFlush()
+		if err != nil {
 			if cycleErr == nil {
 				cycleErr = err
 			} else {
@@ -277,76 +311,20 @@ func (s *Scheduler) runEmbedMigrationCycle(ctx context.Context, router *dream.Ro
 			cycleErr = err
 		}
 	}
-	return cycleErr
+	return b.full && cycleErr == nil, cycleErr
 }
 
-// migrateBatchState is one cycle's batch bookkeeping (counter deltas, the
-// in-memory cursor high-water, wrap/queue-end signals) — carried out of the
-// loop in one piece so the cycle body stays a readable pipeline.
+// migrateBatchState is one cycle's account (counter deltas, the cursor that
+// follows from its picks, wrap/queue-end signals, whether it was full) —
+// carried out of the rounds in one piece so the cycle body stays a readable
+// pipeline (runMigrationRounds, embed_migrate_batch.go).
 type migrateBatchState struct {
 	migrated, failed, skipped int64
 	cursor                    *time.Time
 	dirty                     bool
 	sawQueueEnd               bool
+	full                      bool
 	err                       error
-}
-
-// runEmbedMigrationBatch runs up to batch migrateOneEmbedding rounds and
-// accumulates their outcomes (§4.3 cursor doctrine: the cursor advances
-// with every pick — success, skip AND failure — and wraps to NULL at queue
-// end; §6.3: deltas land in ONE update, done by the caller).
-func (s *Scheduler) runEmbedMigrationBatch(ctx context.Context, router *dream.Router, cfg *config.Config, mig *embedmigration.Migration, batch int) migrateBatchState {
-	b := migrateBatchState{cursor: mig.CursorCreatedAt}
-
-	for i := 0; i < batch; i++ {
-		// Mid-cycle demand defer (wie Guard/Digest, §4.3): an interactive
-		// burst arriving between two blocks ends the batch early — the
-		// per-attempt BACKGROUND admission already lets single queries
-		// overtake, this stops the arm from queueing MORE background work
-		// behind them.
-		if s.interactiveDemand() > 0 {
-			break
-		}
-
-		out, err := s.migrateOneEmbedding(ctx, router, cfg, mig, b.cursor)
-		if err != nil {
-			if errors.Is(err, errMigrationServedModelMismatch) {
-				s.pauseMigrationModelGuard(ctx, mig, err.Error())
-				break
-			}
-			b.err = err
-			break
-		}
-
-		advance := func(at time.Time) {
-			c := at
-			b.cursor = &c
-			b.dirty = true
-		}
-		switch out.kind {
-		case migrateOutcomeMigrated:
-			b.migrated++
-			advance(out.pickedAt)
-		case migrateOutcomeSkipped:
-			b.skipped++
-			advance(out.pickedAt)
-		case migrateOutcomeFailed:
-			b.failed++
-			advance(out.pickedAt)
-		case migrateOutcomeQueueEnd:
-			b.sawQueueEnd = true
-			if b.cursor != nil {
-				b.cursor = nil // wrap-around: next pass starts from the top (§4.3)
-				b.dirty = true
-			}
-		case migrateOutcomeDeferred:
-			// End the cycle without advancing — a later cycle retries.
-		}
-		if out.kind == migrateOutcomeQueueEnd || out.kind == migrateOutcomeDeferred {
-			break
-		}
-	}
-	return b
 }
 
 // maybeEnterVerifying counts the CURRENT pending set (the §4.7 Stufe-1
@@ -434,239 +412,29 @@ func (s *Scheduler) pauseMigrationModelGuard(ctx context.Context, mig *embedmigr
 	}
 }
 
-// migrateOneEmbedding processes ONE pending block of the active migration —
-// the structural sibling of backfillOneEmbedding with the design §4.3 seam
-// deviations. Doctrine inherited 1:1: lock-free peek → lease BEFORE tx
-// (MW9/Q-I3, acquireBackfillLease) → tx pick FOR UPDATE SKIP LOCKED →
-// per-block chain re-resolve with FloorSens (sensitivity gate stays binding
-// per block, §5 Bruchpfad 3) → EmbedChain with pool=nil (document embeds
-// never enter the query cache) → store in the SAME tx → commit. Deviations:
-// migration pending predicate from the persistent cursor, model resolution
-// via model_map key embed_next, failure memos migration-scoped, skips with
-// infinity semantics, StoreEmbeddingNext instead of StoreEmbedding,
-// pipeline label embed-migrate.
-func (s *Scheduler) migrateOneEmbedding(ctx context.Context, router *dream.Router, cfg *config.Config, mig *embedmigration.Migration, cursor *time.Time) (migrateResult, error) {
-	deferred := migrateResult{kind: migrateOutcomeDeferred}
-
-	args := []any{mig.ID}
-	if cursor != nil {
-		args = append(args, *cursor)
-	}
-
-	var peekID, peekSens, peekScope string
-	var peekAt time.Time
-	err := s.pool.QueryRow(ctx, migratePeekSQL(cursor != nil), args...).
-		Scan(&peekID, &peekSens, &peekScope, &peekAt)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return migrateResult{kind: migrateOutcomeQueueEnd}, nil
-	}
-	if err != nil {
-		return deferred, fmt.Errorf("embed-migrate: peek: %w", err)
-	}
-
-	// Lease BEFORE tx (MW9): resolve the peeked block's chain and block on
-	// its background admission while no tx is open. A chain error here is
-	// NOT the skip path yet — the pick below re-resolves for the actually
-	// picked block and writes the memo inside the held tx; without a chain
-	// there is no wire call, so proceeding lease-less is safe.
-	guarded := embedcache.Admission{}
-	release := func() {}
-	peekChain, _, peekChainErr := router.EmbedChain(router.FloorSens(backends.Sensitivity(peekSens), peekScope))
-	if peekChainErr == nil {
-		guarded, release, err = acquireBackfillLease(ctx, router.EmbedAdmit(), peekChain, embedmigration.ModelMapKeyEmbedNext)
-		if err != nil {
-			return deferred, fmt.Errorf("embed-migrate: admission: %w", err)
-		}
-	}
-	// Idempotent (B1): settles the pre-lease on every path where EmbedChain
-	// never claims it (lost pick, skip memo, pre-wire error).
-	defer release()
-
-	var (
-		tail txTail
-		res  = deferred
-	)
-	err = pgxdb.Write(ctx, s.pool, pgxdb.Stages{Begin: "embed-migrate: begin tx"}, func(tx pgx.Tx) error {
-		var blockID, title, content, sens, scope string
-		var pickedAt time.Time
-		err := tx.QueryRow(ctx, migratePickSQL(cursor != nil), args...).
-			Scan(&blockID, &title, &content, &sens, &scope, &pickedAt)
-		if errors.Is(err, pgx.ErrNoRows) {
-			// The peeked block vanished under us (concurrent InvalidateEmbeddingTx /
-			// archive / lock) — defer, don't advance.
-			return errPickReleased
-		}
-		if err != nil {
-			return fmt.Errorf("embed-migrate: pick: %w", err)
-		}
-		// The migration must not be confirmed yet (issue #370): a confirm that
-		// committed after this cycle read the row has swapped the columns, and
-		// the pick above then read the swapped table — a write now would land
-		// in the fresh embedding_next pair, which the rollback requires empty.
-		// Read after the pick: a confirm in flight holds ACCESS EXCLUSIVE on
-		// context_blocks until its commit, so the pick waited for it and this
-		// read sees its status; a confirm that starts after the pick waits for
-		// this transaction and swaps the column written here.
-		unswapped, err := migrationUnswapped(ctx, tx, mig.ID)
-		if err != nil {
-			return err
-		}
-		if !unswapped {
-			return errPickReleased
-		}
-
-		// Chain re-resolve for THE picked block with its floor-adjusted
-		// sensitivity (identical to backfill — the gate table binds the chain
-		// to the block, never the peek). An empty chain is the
-		// sensitivity_ineligible skip (§4.4/§5 Bruchpfad 3): memo with
-		// infinity, NEVER escalation across the trust border. The pool-outage
-		// look-alike ("no backend at all") cannot reach this branch in
-		// production: the per-cycle Model-Guard resolves the SensPublic chain
-		// first and pauses the migration when even that is empty — so an empty
-		// chain HERE is genuinely the block's sensitivity.
-		required := router.FloorSens(backends.Sensitivity(sens), scope)
-		chain, _, chainErr := router.EmbedChain(required)
-		if chainErr != nil {
-			msg := store.NormalizeEmbedError(store.EmbedFailureSensitivityIneligible,
-				fmt.Sprintf("no eligible embed backend for sensitivity %q", required))
-			if ferr := store.RecordEmbedFailureForMigration(ctx, tx, blockID, mig.ID,
-				store.EmbedFailureSensitivityIneligible, msg,
-				cfg.EmbedMigration.BackoffBase, cfg.EmbedMigration.BackoffCap); ferr != nil {
-				return fmt.Errorf("embed-migrate: sensitivity memo: %w", ferr)
-			}
-			res = migrateResult{kind: migrateOutcomeSkipped, pickedAt: pickedAt}
-			return tail.end("embed-migrate: commit sensitivity memo", func() {
-				slog.Warn("scheduler: embed migration skip — no eligible backend for block sensitivity, memoized",
-					"block_id", blockID, "sensitivity", string(required))
-			})
-		}
-
-		embedText := title + "\n\n" + content
-
-		// Oversize-Gate VOR dem Wire-Call (§4.4): conservative len/4 estimate,
-		// skip WITHOUT spending a wire call, memo with infinity. MaxTokens<=0
-		// disables (explicit opt-out).
-		if maxTokens := cfg.EmbedMigration.MaxTokens; maxTokens > 0 {
-			if estimated := len(embedText) / 4; estimated > maxTokens {
-				msg := store.NormalizeEmbedError(store.EmbedFailureOversize,
-					store.OversizeEstimateMessage(estimated, maxTokens))
-				if ferr := store.RecordEmbedFailureForMigration(ctx, tx, blockID, mig.ID,
-					store.EmbedFailureOversize, msg,
-					cfg.EmbedMigration.BackoffBase, cfg.EmbedMigration.BackoffCap); ferr != nil {
-					return fmt.Errorf("embed-migrate: oversize memo: %w", ferr)
-				}
-				res = migrateResult{kind: migrateOutcomeSkipped, pickedAt: pickedAt}
-				return tail.end("embed-migrate: commit oversize memo", func() {
-					slog.Warn("scheduler: embed migration oversize pre-check — skipped, memoized",
-						"block_id", blockID, "estimated_tokens", estimated, "max_tokens", maxTokens)
-				})
-			}
-		}
-
-		// pool=nil: document embeddings never enter the query cache (§4.3).
-		// Role parameter is the model_map KEY embed_next — the chain itself was
-		// resolved over RoleEmbed above (§4.2 Rollensemantik).
-		vec, served, attempts, wired, err := embedcache.EmbedChain(
-			ctx, nil, chain, embedmigration.ModelMapKeyEmbedNext, embedText, embed.PrefixDocument,
-			embedcache.ReportFunc(router.Report), guarded)
-		if wired {
-			// "" → NULL: background, no request-bound caller (T35b).
-			llm.LogEmbedWire(s.pool, "embed-migrate", embedmigration.ModelMapKeyEmbedNext, required, served, attempts,
-				[]string{blockID}, err, "", guarded.Class)
-		} else if err != nil {
-			llm.RecordRejection(s.pool, "embed-migrate", err, guarded.Class)
-		}
-		if errors.Is(err, embed.ErrRegisterDimensions) {
-			// The endpoint answered with another model under to_model's name
-			// (H1a): no memo per block — every block would meet the same
-			// endpoint — but the guard's pause, with the answer's length.
-			return fmt.Errorf("%w: model guard: %w", errMigrationServedModelMismatch, err)
-		}
-		if refused := modelMismatchAttempt(attempts); refused != "" {
-			// The same refusal on an earlier link: the chain went on past it
-			// (model_mismatch is a failover class, review finding M2) and a
-			// later row answered or failed otherwise. The arm does not take
-			// that way round — the vector of a fallback row would hide a
-			// broken arming until the confirm — it pauses as above and stores
-			// nothing.
-			return fmt.Errorf("%w: model guard: backend %s answered %q with a length its register row rules out (attempt class %s) — "+
-				"the endpoint serves another model under this name; nothing of this block was stored",
-				errMigrationServedModelMismatch, refused, mig.ToModel, backends.ClassModelMismatch)
-		}
-		if err != nil {
-			var werr error
-			res, werr = s.migrateWireFailure(ctx, tx, &tail, cfg, mig, blockID, pickedAt, err)
-			return werr
-		}
-
-		servedModel := served.ModelFor(embedmigration.ModelMapKeyEmbedNext).Model
-		if servedModel != mig.ToModel {
-			// Per-block net behind the per-cycle guard: a FAILOVER link that
-			// resolves a foreign model under embed_next (the cycle guard only
-			// pins the chain head). Never store — the cycle pauses the
-			// migration with this message (fail-closed, §4.2).
-			return fmt.Errorf("%w: model guard: resolved %q, expected %q (serving backend %s)",
-				errMigrationServedModelMismatch, servedModel, mig.ToModel, served.Name)
-		}
-		if _, ok := served.EmbedProfile(servedModel); !ok {
-			// The same net for the register (migration 200): the chain of
-			// this block came from a snapshot without to_model's row, so the
-			// document went out under the built-in prefix — never store it.
-			return fmt.Errorf("%w: %s", errMigrationServedModelMismatch,
-				migrationRegisterGuardMessage(servedModel, served.Name))
-		}
-
-		// StoreEmbeddingNext within the pick tx (pgxdb.Execer), from a
-		// configuration checked against the stored vectors only
-		// (embed_migrate_rows.go; errPickReleased: the block waits). The
-		// serving pair (embedding/embed_model) is untouched — the live space
-		// stays byte-identical until the cutover (§4.5 option c).
-		if err := s.storeMigrated(ctx, tx, mig, blockID, served, servedModel, vec); err != nil {
-			return err
-		}
-		res = migrateResult{kind: migrateOutcomeMigrated, pickedAt: pickedAt}
-		return tail.end("embed-migrate: commit", func() {
-			slog.Info("scheduler: embedding migrated", "block_id", blockID, "model", servedModel)
-		})
-	})
-	if errors.Is(err, errPickReleased) {
-		return deferred, nil
-	}
-	if err != nil {
-		return deferred, tail.wrap(err)
-	}
-	tail.done()
-	return res, nil
-}
-
 // migrateWireFailure handles a failed EmbedChain walk under the held pick
 // tx: Q-I3 defer on a busy follow-up target or when every peer answered
-// busy (F-W10), otherwise Fehler-Memo statt
-// Blind-Retry (§4.4) — the memo lands in the SAME tx that holds the row
-// lock and the path ends on a COMMIT (never on a rollback) so it persists
-// although the embed failed. exceed_context_size 400s classify as oversize →
-// infinity park + skipped outcome (the estimate gate's net); everything
-// else is a transient wire failure → exponential backoff + failed outcome.
-func (s *Scheduler) migrateWireFailure(ctx context.Context, tx pgx.Tx, tail *txTail, cfg *config.Config, mig *embedmigration.Migration, blockID string, pickedAt time.Time, wireErr error) (migrateResult, error) {
-	deferred := migrateResult{kind: migrateOutcomeDeferred}
+// busy (F-W10, deferredEmbed: fateDeferred, nothing written), otherwise
+// Fehler-Memo statt Blind-Retry (§4.4) — the memo lands in the SAME tx that
+// holds the row lock and the round ends on a COMMIT (never on a rollback) so
+// it persists although the embed failed. exceed_context_size 400s classify
+// as oversize → infinity park + skipped; everything else is a transient wire
+// failure → exponential backoff + failed.
+func (s *Scheduler) migrateWireFailure(ctx context.Context, tx pgx.Tx, cfg *config.Config, mig *embedmigration.Migration, blockID string, wireErr error) (migrateFate, error) {
 	if why := deferredEmbed(wireErr); why != "" {
 		// Retry in a later cycle, no memo (deferredEmbed).
 		slog.Info("scheduler: embed migration deferred — "+why, "block_id", blockID)
-		return deferred, errPickReleased
+		return fateDeferred, nil
 	}
 	class, normalized := store.ClassifyEmbedError(wireErr)
 	if ferr := store.RecordEmbedFailureForMigration(ctx, tx, blockID, mig.ID, class, normalized,
 		cfg.EmbedMigration.BackoffBase, cfg.EmbedMigration.BackoffCap); ferr != nil {
-		return deferred, fmt.Errorf("embed-migrate: embed: %w (memo write also failed: %w)", wireErr, ferr)
+		return fateReturned, fmt.Errorf("embed-migrate: embed: %w (memo write also failed: %w)", wireErr, ferr)
 	}
-	out := migrateResult{kind: migrateOutcomeFailed, pickedAt: pickedAt}
 	if class == store.EmbedFailureOversize {
-		out = migrateResult{kind: migrateOutcomeSkipped, pickedAt: pickedAt}
+		return fateSkipped, nil
 	}
-	return out, tail.end("embed-migrate: commit failure memo", func() {
-		slog.Warn("scheduler: embed migration embed failed — memoized",
-			"block_id", blockID, "class", class, "error", wireErr)
-	})
+	return fateFailed, nil
 }
 
 // ensureConcurrentIndexValid is the shared CIC lifecycle helper (design

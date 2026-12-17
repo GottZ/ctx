@@ -783,7 +783,7 @@ func TestEmbedMigrate_Integration(t *testing.T) {
 		if _, err := tx.Exec(ctx, `SET LOCAL enable_seqscan = off`); err != nil {
 			t.Fatalf("disable seqscan: %v", err)
 		}
-		rows, err := tx.Query(ctx, `EXPLAIN (ANALYZE, COSTS OFF) `+migratePeekSQL(true), migID, *st.Cursor)
+		rows, err := tx.Query(ctx, `EXPLAIN (ANALYZE, COSTS OFF) `+migratePeekSQL(true), migID, *st.Cursor, []string{}, 1)
 		if err != nil {
 			t.Fatalf("explain peek: %v", err)
 		}
@@ -801,7 +801,7 @@ func TestEmbedMigrate_Integration(t *testing.T) {
 		if !strings.Contains(planText, "Index Scan using "+migrationPendingIndexName) {
 			t.Errorf("peek plan does not use %s:\n%s", migrationPendingIndexName, planText)
 		}
-		if !strings.Contains(planText, "Index Cond: (created_at > ") {
+		if !strings.Contains(planText, "Index Cond: (created_at >= ") {
 			t.Errorf("peek plan has no created_at range condition from the cursor:\n%s", planText)
 		}
 
