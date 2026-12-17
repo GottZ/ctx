@@ -33,7 +33,9 @@ main.
   cache) Hermes writes no good copy of a file that cache answers for, and in the process that applied that is every
   later load: the newest copy stayed the file from before the plugin prepared it, and a fresh process gave members
   the platform's default tools. Apply now has Hermes write that copy of every member profile's file it prepared
-  that parses (`hermes_cli/config_backups.backup_config`), and notes it when the copy is not the file.
+  that parses (`hermes_cli/config_backups.backup_config`), and notes it when the copy is not the file. It reads the
+  file once, parses those bytes and compares Hermes' copy with them: a version saved in between that parses is
+  named in the report, and one that does not parse is followed by the file as soon as that parses, or named.
 - **New keys of Hermes' `DEFAULT_CONFIG`, each read at Hermes' code:** allowed are `agent.audio_input_mode` and
   `agent.video_input_mode` (the member's own audio and video attachments as media or as a note, as
   `agent.image_input_mode`), `display.answer_wrap` (CLI only), `display.prompt_suggestions` (composers of the CLI,

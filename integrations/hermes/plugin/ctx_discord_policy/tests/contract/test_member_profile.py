@@ -1835,6 +1835,101 @@ def test_an_apply_that_writes_nothing_into_a_member_profile_still_makes_the_file
     assert newest and newest[0].read_bytes() == before, newest
 
 
+BROKEN_CONFIG = "platform_toolsets: [\n"
+
+
+def _after_first_call(owner, name: str, then, monkeypatch) -> None:
+    """``owner.name`` replaced by a wrapper that runs ``then()`` once, right after the first call returned (an editor
+    saving the file at that moment). ``raising=False``: a name this version of the plugin does not have stays unused."""
+    original = getattr(owner, name, None)
+    done = []
+
+    def wrapper(*args, **kwargs):
+        result = original(*args, **kwargs)
+        if not done:
+            done.append(True)
+            then()
+        return result
+
+    if original is not None:
+        monkeypatch.setattr(owner, name, wrapper)
+
+
+def _newest_good_copy(path: Path) -> bytes:
+    from hermes_cli.config_backups import list_config_backups
+
+    newest = list_config_backups(path, "good")[:1]
+    assert newest, "no good copy"
+    return newest[0].read_bytes()
+
+
+def _parses(data: bytes) -> bool:
+    from hermes_yaml import safe_load
+
+    try:
+        return isinstance(safe_load(data.decode("utf-8")), dict)
+    except Exception:  # noqa: BLE001 -- does not parse
+        return False
+
+
+def test_a_member_config_saved_broken_after_the_plugin_parsed_it_never_passes_as_hermes_good_copy(hermes, tmp_path,
+                                                                                                   monkeypatch):
+    """The member profile's file is saved broken right after the plugin parsed it, before Hermes copies it: Hermes'
+    writer copies the file as it is on disk, so its newest good copy is a version nobody parsed, which leaves a process
+    that finds the file broken without its configuration. The plugin compares the copy with the bytes it parsed and says
+    so; it deletes nothing in Hermes' folder. (Red before: the plugin parsed the file, then read it again for the
+    comparison, and the broken bytes passed as checked.)"""
+    _test_home(tmp_path, monkeypatch)
+    w = build_world(hermes, tmp_path, monkeypatch)
+    member = w.root / "profiles" / "members"
+    path = member / "config.yaml"
+    from dsp import hermes_api
+
+    copies = sorted(p.name for p in (member / "backups" / "config").glob("config.yaml.good.*"))
+    path.write_text(path.read_text(encoding="utf-8") + "# saved again\n", encoding="utf-8")   # a copy is owed
+    save_broken = lambda: path.write_text(BROKEN_CONFIG, encoding="utf-8")                    # noqa: E731
+    _after_first_call(hermes_api, "_yaml_mapping", save_broken, monkeypatch)                  # this version
+    _after_first_call(hermes_api, "read_config_plain", save_broken, monkeypatch)              # 4.2.1 as first built
+    try:
+        why = hermes_api.keep_good_copy(member)
+    finally:
+        _forget_plugin_modules()
+    newest = _newest_good_copy(path)
+    assert why is not None and "does not parse" in why, why                                   # never a silent pass
+    assert not _parses(newest)                                                 # Hermes copied the broken file
+    kept = {p.name for p in (member / "backups" / "config").glob("config.yaml.good.*")}
+    assert set(copies) <= kept, (copies, kept)                                 # the plugin deleted none
+
+
+def test_a_broken_copy_of_a_version_saved_meanwhile_is_followed_by_the_file_once_it_parses(hermes, tmp_path,
+                                                                                          monkeypatch):
+    """The file is saved broken after the plugin parsed it, and complete again right after Hermes copied the broken
+    one (an editor's truncate-then-write): the plugin has Hermes copy the file as it is then, so the newest good copy
+    parses, and says that it is a version this run did not check."""
+    _test_home(tmp_path, monkeypatch)
+    w = build_world(hermes, tmp_path, monkeypatch)
+    member = w.root / "profiles" / "members"
+    path = member / "config.yaml"
+    from hermes_cli import config_backups
+
+    from dsp import hermes_api
+
+    complete = path.read_text(encoding="utf-8") + "# saved again, complete\n"
+    path.write_text(path.read_text(encoding="utf-8") + "# saved again\n", encoding="utf-8")   # a copy is owed
+    save_broken = lambda: path.write_text(BROKEN_CONFIG, encoding="utf-8")                    # noqa: E731
+    _after_first_call(hermes_api, "_yaml_mapping", save_broken, monkeypatch)
+    _after_first_call(hermes_api, "read_config_plain", save_broken, monkeypatch)
+    save_complete = lambda: path.write_text(complete, encoding="utf-8")                       # noqa: E731
+    _after_first_call(config_backups, "backup_config", save_complete, monkeypatch)
+    try:
+        why = hermes_api.keep_good_copy(member)
+    finally:
+        _forget_plugin_modules()
+    newest = _newest_good_copy(path)
+    assert newest == complete.encode("utf-8") and _parses(newest), newest[:200]
+    assert why is not None and "saved while the plugin applied" in why, why
+
+
 def test_red_a_wide_good_copy_newer_than_the_prepared_file_is_what_hermes_serves(hermes, tmp_path, monkeypatch):
     from hermes_cli import config_effective
     from hermes_cli.config_effective import load_user_config_effective
