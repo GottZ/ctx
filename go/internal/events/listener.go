@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"maps"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/GottZ/ctx/internal/backends"
@@ -162,6 +163,8 @@ type SettingsWriteHandler struct {
 	// migration 168), reloaded on context_gateway_limits NOTIFYs and on every
 	// backlog. nil (tests, pre-wire) leaves the limits entity branch inert.
 	gatewayLimits *gatewaylimits.Registry
+	// settingsRetry retries a failed settings reload (retrySettingsReload).
+	settingsRetry settingsRetry
 }
 
 // NewSettingsWriteHandler creates the hot-reload notification handler.
@@ -475,10 +478,14 @@ func (h *SettingsWriteHandler) HandleNotification(ctx context.Context, notificat
 		}
 		return nil
 	}
-	if err := settings.Reload(ctx, h.pool, h.cfg); err != nil {
+	if err := settingsReload(ctx, h.pool, h.cfg); err != nil {
 		// Reload already logged the cause; the previous snapshot stays active.
 		// Never propagate: pgxlisten treats handler errors as connection-level.
-		slog.Warn("listener: settings reload failed — previous snapshot stays active", "error", err)
+		// Tried again in the background (retrySettingsReload): the write that
+		// asked for it — a register write that moved the serving pointer
+		// among them — sends no second NOTIFY.
+		slog.Warn("listener: settings reload failed — previous snapshot stays active, tried again", "error", err)
+		h.retrySettingsReload(ctx)
 	}
 	// Re-map the dispatch.* keys from the now-active snapshot (design/01
 	// §3.1). Only on this _global branch: the keys are global-only, so a
@@ -493,6 +500,79 @@ func (h *SettingsWriteHandler) HandleNotification(ctx context.Context, notificat
 		h.modelAliases.Trigger(ctx)
 	}
 	return nil
+}
+
+// settingsReload is settings.Reload behind a seam (issue #651, point 14).
+var settingsReload = settings.Reload
+
+// settingsRetryBase is the first pause before a failed settings reload is
+// tried again; it doubles up to settingsRetryCap.
+var settingsRetryBase = time.Second
+
+// settingsRetryCap is the longest pause between two tries.
+const settingsRetryCap = time.Minute
+
+// settingsRetry is the state of the retry after a failed settings reload:
+// one loop per handler, and a failure reported while it reloads makes it go
+// on.
+type settingsRetry struct {
+	mu               sync.Mutex
+	running, pending bool
+}
+
+// retrySettingsReload tries a failed settings reload again in the background
+// until one succeeds or ctx (the listener's) ends, with a pause that doubles
+// from settingsRetryBase to settingsRetryCap (issue #651, point 14). A
+// register write moves the serving pointer and the settings reload it starts
+// rebinds the cosine-scale values (settings.bindCosineRows); one that failed
+// left the old model's semantic floor and epsilon in force until the next
+// settings write or reconnect. A failure reported while a try runs (another
+// NOTIFY's) makes the loop try once more after it, so the last try reads
+// after the last failed one. The successful try refreshes what the listener's
+// own reload refreshes.
+func (h *SettingsWriteHandler) retrySettingsReload(ctx context.Context) {
+	r := &h.settingsRetry
+	r.mu.Lock()
+	r.pending = true
+	start := !r.running
+	r.running = true
+	r.mu.Unlock()
+	if !start {
+		return
+	}
+	go func() {
+		pause := settingsRetryBase
+		for {
+			select {
+			case <-ctx.Done():
+				r.mu.Lock()
+				r.running = false
+				r.mu.Unlock()
+				return
+			case <-time.After(pause):
+			}
+			r.mu.Lock()
+			r.pending = false
+			r.mu.Unlock()
+			err := settingsReload(ctx, h.pool, h.cfg)
+			r.mu.Lock()
+			if err == nil && !r.pending {
+				r.running = false
+				r.mu.Unlock()
+				slog.Info("listener: settings reload succeeded on a retry")
+				h.refreshDispatchSettings()
+				if h.modelAliases != nil {
+					h.modelAliases.Trigger(ctx)
+				}
+				return
+			}
+			r.mu.Unlock()
+			if err != nil {
+				slog.Warn("listener: settings reload retry failed — previous snapshot stays active", "error", err, "next_in", min(2*pause, settingsRetryCap))
+				pause = min(2*pause, settingsRetryCap)
+			}
+		}
+	}()
 }
 
 // refreshDispatchSettings pushes the current snapshot's dispatch.* keys into
@@ -524,8 +604,9 @@ func (h *SettingsWriteHandler) refreshDispatchPolicy() {
 // §4.3 and design/02 §4.4).
 func (h *SettingsWriteHandler) HandleBacklog(ctx context.Context, channel string, conn *pgx.Conn) error {
 	slog.Info("listener: processing settings backlog, reloading snapshots")
-	if err := settings.Reload(ctx, h.pool, h.cfg); err != nil {
-		slog.Warn("listener: settings backlog reload failed — previous snapshot stays active", "error", err)
+	if err := settingsReload(ctx, h.pool, h.cfg); err != nil {
+		slog.Warn("listener: settings backlog reload failed — previous snapshot stays active, tried again", "error", err)
+		h.retrySettingsReload(ctx)
 	}
 	h.refreshDispatchSettings()
 	if h.backendPool != nil {
