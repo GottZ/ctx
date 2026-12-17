@@ -357,9 +357,11 @@ func UpsertSettingWithMetadata(ctx context.Context, tx pgx.Tx, key, scope string
 
 // UpsertSettingStamped is UpsertSetting for a cosine-scale key (migration
 // 202, config.IsCosineScale): in the same statement the row is stamped with
-// the serving embedding model read in tx (metadata.embed_model), or loses its
-// stamp when no model is named — the value counts only for the model it was
-// written under. One statement, so the write leaves one audit row.
+// the serving embedding model read in tx (metadata.embed_model) — the value
+// counts only for the model it was written under. While no model serves the
+// stamp is left as it is: a write that read "none" and commits after a first
+// confirm stamped the row keeps that stamp (the value was written for the
+// model the column held). One statement, so the write leaves one audit row.
 func UpsertSettingStamped(ctx context.Context, tx pgx.Tx, key, scope string, value json.RawMessage, by *string) error {
 	s, err := embedmigration.ReadServing(ctx, tx)
 	if err != nil {
@@ -385,8 +387,8 @@ func SettingMetadata(ctx context.Context, pool *pgxpool.Pool, key, scope string)
 }
 
 // upsertSetting writes one override row. metadata (non-nil) replaces the
-// row's metadata as UpsertSettingWithMetadata describes; stamp (non-nil) sets
-// or removes its embed_model stamp and keeps the rest (UpsertSettingStamped).
+// row's metadata as UpsertSettingWithMetadata describes; stamp (non-nil, not
+// empty) sets its embed_model stamp and keeps the rest (UpsertSettingStamped).
 func upsertSetting(ctx context.Context, tx pgx.Tx, key, scope string, value, metadata json.RawMessage, stamp *string, by *string) error {
 	if key == "" {
 		return fmt.Errorf("settings: key is required")
@@ -416,7 +418,7 @@ func upsertSetting(ctx context.Context, tx pgx.Tx, key, scope string, value, met
 			         $4::uuid, (SELECT k.principal_id FROM context_api_keys k WHERE k.id = $4::uuid))
 			 ON CONFLICT (key, scope) DO UPDATE
 			 SET value = EXCLUDED.value,
-			     metadata = CASE WHEN $5::text = '' THEN context_settings.metadata - 'embed_model'
+			     metadata = CASE WHEN $5::text = '' THEN context_settings.metadata
 			                     ELSE context_settings.metadata || jsonb_build_object('embed_model', $5::text) END,
 			     updated_at = now(),
 			     updated_by = EXCLUDED.updated_by,

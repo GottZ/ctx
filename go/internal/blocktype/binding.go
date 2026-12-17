@@ -111,14 +111,23 @@ func (s *Set) GuardUnboundTypes() []string {
 // cutover does not carry another model's thresholds over. A config that is
 // not a JSON object names nothing (DecodePolicy refuses it anyway).
 func NamesGuardThresholds(raw []byte) bool {
+	dup, rev := GuardThresholdNames(raw)
+	return dup || rev
+}
+
+// GuardThresholdNames reports which of the two thresholds a type write's
+// config — the request's own part — names. An update that names one under
+// another model than the row was stamped with drops the other from the row
+// (store.UpdateBlockType): it was set for that model.
+func GuardThresholdNames(raw []byte) (duplicate, review bool) {
 	var env struct {
 		Guard map[string]json.RawMessage `json:"guard"`
 	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	if err := dec.Decode(&env); err != nil {
-		return false
+		return false, false
 	}
-	_, dup := env.Guard["threshold_duplicate"]
-	_, rev := env.Guard["threshold_review"]
-	return dup || rev
+	_, duplicate = env.Guard["threshold_duplicate"]
+	_, review = env.Guard["threshold_review"]
+	return duplicate, review
 }

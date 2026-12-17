@@ -26,6 +26,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"strings"
 	"testing"
 	"time"
 
@@ -188,20 +189,41 @@ func TestGuardBatchDecidesByTheServingModel(t *testing.T) {
 		want(t, tu, false, "needs_review", 0.995, 0.935)
 	})
 
-	// A write that names a threshold under the next model stamps the row
-	// with it; the field it leaves out stays as stored and counts with it.
-	cfg := json.RawMessage(`{"v":1,"guard":{"check":true,"candidate":true,"threshold_duplicate":0.989,"threshold_review":0.95}}`)
+	// A write that names one threshold under the next model stamps the row
+	// with it, and the other, set before any model was named, leaves the
+	// row: carried over, the old 0.985 would archive a 0.99 pair of the
+	// next model's space (review B1). The handlers merge the request over
+	// the stored config; this is that merge.
+	cfg := json.RawMessage(`{"v":1,"guard":{"check":true,"candidate":true,"threshold_duplicate":0.985,"threshold_review":0.96}}`)
 	if _, err := store.UpdateBlockType(ctx, pool, rowID(t, pool, "bind-tuned"), []string{store.GlobalScope},
-		store.BlockTypeUpdate{Config: cfg, StampGuardThresholds: true}, nil, ""); err != nil {
+		store.BlockTypeUpdate{Config: cfg, GuardThresholdsNamed: store.GuardThresholdNames{Review: true}}, nil, ""); err != nil {
 		t.Fatal(err)
 	}
 	if s := rowStamp(t, pool, "bind-tuned"); s != "bind-next" {
 		t.Fatalf("stamp after a threshold write under bind-next = %q", s)
 	}
-	t.Run("the next model: a type's own thresholds set under it", func(t *testing.T) {
+	var stored string
+	if err := pool.QueryRow(ctx, `SELECT config->'guard'::text FROM context_block_types WHERE name = 'bind-tuned' AND scope = '_global'`).Scan(&stored); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(stored, "threshold_duplicate") || !strings.Contains(stored, `"threshold_review": 0.96`) {
+		t.Errorf("guard config after a review write under a new model = %s, want the review only (the duplicate threshold was set under another model)", stored)
+	}
+	t.Run("the next model: a type's own threshold set under it, the other from the calibration", func(t *testing.T) {
 		k, tu, _, _ := round(t)
 		want(t, k, false, "needs_review", 0.995, 0.935)
-		want(t, tu, true, "near_duplicate", 0.989, 0.95)
+		want(t, tu, false, "needs_review", 0.995, 0.96)
+	})
+	// A second write under the same model keeps what it does not name.
+	cfg = json.RawMessage(`{"v":1,"guard":{"check":true,"candidate":true,"threshold_duplicate":0.989,"threshold_review":0.96}}`)
+	if _, err := store.UpdateBlockType(ctx, pool, rowID(t, pool, "bind-tuned"), []string{store.GlobalScope},
+		store.BlockTypeUpdate{Config: cfg, GuardThresholdsNamed: store.GuardThresholdNames{Duplicate: true}}, nil, ""); err != nil {
+		t.Fatal(err)
+	}
+	t.Run("the next model: both thresholds of the type set under it", func(t *testing.T) {
+		k, tu, _, _ := round(t)
+		want(t, k, false, "needs_review", 0.995, 0.935)
+		want(t, tu, true, "near_duplicate", 0.989, 0.96)
 	})
 
 	servingSwitch(t, pool, "bind-eight")

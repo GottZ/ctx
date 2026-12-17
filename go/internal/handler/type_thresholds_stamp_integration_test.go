@@ -58,6 +58,16 @@ func stampOf(t *testing.T, pool *pgxpool.Pool, reg *blocktype.Registry, name str
 	return row, p.Guard.ThresholdsModel
 }
 
+func dupStored(t *testing.T, pool *pgxpool.Pool, name string) bool {
+	t.Helper()
+	var has bool
+	if err := pool.QueryRow(context.Background(),
+		`SELECT config->'guard' ? 'threshold_duplicate' FROM context_block_types WHERE name = $1 AND scope = '_global'`, name).Scan(&has); err != nil {
+		t.Fatal(err)
+	}
+	return has
+}
+
 func TestTypeWritesStampTheServingModel(t *testing.T) {
 	pool, reg, serverAdmin, _ := t565Fixture(t)
 	mh := NewManageHandler(pool, nil, nil, nil, nil, nil, nil, reg)
@@ -107,15 +117,25 @@ func TestTypeWritesStampTheServingModel(t *testing.T) {
 				ok(t, up.send(t, serverAdmin, name, `{"v":1,"retrieval":{"policy":"damped","damping_factor":0.5}}`))
 				want(t, name, "stamp-eight")
 			}
-			for _, up := range updates {
+			for i, up := range updates {
 				stampServe(t, pool, "stamp-eight")
 				ok(t, up.send(t, serverAdmin, name, `{"v":1,"guard":{"threshold_review":0.95}}`))
 				want(t, name, "stamp-eight")
+				// Under the model the row was stamped with, a write keeps the
+				// threshold it does not name (the first round: set at the
+				// create under stamp-eight).
+				if hasDup := dupStored(t, pool, name); hasDup != (i == 0) {
+					t.Errorf("%s round %d under its own model: threshold_duplicate stored %v", name, i, hasDup)
+				}
 				stampServe(t, pool, "stamp-next")
 				// Naming a threshold, also with the value it has, binds the
-				// row to the model serving now.
+				// row to the model serving now; the threshold it does not
+				// name was set under the other model and leaves the row.
 				ok(t, up.send(t, serverAdmin, name, `{"v":1,"guard":{"threshold_review":0.95}}`))
 				want(t, name, "stamp-next")
+				if dupStored(t, pool, name) {
+					t.Errorf("%s: threshold_duplicate set under stamp-eight survived a review write under stamp-next", name)
+				}
 			}
 		})
 	}

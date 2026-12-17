@@ -288,7 +288,8 @@ func (h *ManageHandler) handleTypeUpdate(w http.ResponseWriter, r *http.Request,
 		upd.ExpectConfig = cur.Config // written only over the config it was merged with
 		// The request's own config, not the merge: only a write that names
 		// the thresholds binds them to the serving model (migration 202).
-		upd.StampGuardThresholds = blocktype.NamesGuardThresholds(p.Config)
+		dup, rev := blocktype.GuardThresholdNames(p.Config)
+		upd.GuardThresholdsNamed = store.GuardThresholdNames{Duplicate: dup, Review: rev}
 	}
 
 	bt, err := store.UpdateBlockType(ctx, h.pool, cur.ID, typeVisibleScopes(ar), upd, &ar.ApiKeyID, reqID)
