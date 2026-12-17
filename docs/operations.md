@@ -987,7 +987,7 @@ On the written questions harrier found 1.5 to 4.4 points less than the 8B, and e
 - **harrier on a CPU**, its speed and memory there.
 - **The router with both models beside a chat model on one machine, as a measurement.** The production switch ran that way on two machines (harrier with one slot of 24 576 tokens beside the 8B and a running chat model) and embedded its 3 487 vectors without a failure; its token throughput was not recorded, and its memory was only read after loading and after the run. The figures beside a chat model above are for llama.cpp b10380 and a test server with one model.
 - **The quality measurement through the HNSW index, beyond one store.** The semantic channel above was ranked exactly. Through the index, recall against the exact search was measured once, on the production store after its switch ([below](#switching-an-existing-store)); the full search used the index.
-- **The LLM verdict of the guard** (`guard.verdict = llm`) with harrier, and on any production store.
+- **The LLM verdict of the guard** (`guard.verdict = llm`) over time and on a production store. On the rehearsal copy one pass under harrier judged 262 pairs and archived none; 206 of them had a new block over 6 000 characters, which the verdict does not archive.
 - **The guard on new writes over time.** Measured were pairs read blind and one full pass over the existing blocks ([below](#guard-thresholds-and-where-harrier-marks-more)).
 - **Search quality at quantizations other than Q8_0**, and the other harrier sizes (270m, 27b).
 
