@@ -8,6 +8,7 @@ package embedmigration_test
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -95,5 +96,51 @@ func TestFindAnchorJudgesTheTextItReads(t *testing.T) {
 	}
 	if a.BlockID != next || a.Required != backends.SensInternal {
 		t.Errorf("anchor = %s at %q, want %s at internal", a.BlockID, a.Required, next)
+	}
+}
+
+// floorTestScope's blocks rise to credentials under floorTest.
+const floorTestScope = "floored"
+
+func floorTest(s backends.Sensitivity, scope string) backends.Sensitivity {
+	if scope == floorTestScope {
+		return backends.SensCredentials
+	}
+	return s
+}
+
+// T2: the lookups read the 32 oldest candidates the trust admits before
+// the scope floor and stopped there. When those are in a scope whose floor
+// the row's trust does not admit, a block it may see behind them was never
+// reached — in the window and in the whole table, which read the same 32
+// again — and the row's check paused after 20 cycles though one exists.
+func TestFindAnchorGoesOnPastTheBlocksAFloorRejects(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test")
+	}
+	pool := testdb.SetupTestDB(t)
+	ctx := context.Background()
+	const behind = 40
+	for i := range behind {
+		insertStoredBlock(t, pool, fmt.Sprintf("floored-%02d", i), "public", floorTestScope, time.Duration(1000-i)*time.Minute)
+	}
+	admitted := insertStoredBlock(t, pool, "admitted", "public", "shared", time.Minute)
+	pub := &backends.Backend{Name: "embed-public", Trust: backends.TrustPublic}
+	other := &backends.Backend{Name: "embed-public-2", Trust: backends.TrustPublic}
+	for _, whole := range []bool{false, true} {
+		a, err := embedmigration.FindAnchor(ctx, pool, anchorTestModel, whole, pub, floorTest, nil)
+		if err != nil {
+			t.Fatalf("FindAnchor(whole=%t): %v", whole, err)
+		}
+		if a == nil || a.BlockID != admitted {
+			t.Errorf("FindAnchor(whole=%t) = %v, want %s behind %d blocks the floor rejects", whole, a, admitted, behind)
+		}
+	}
+	blk, err := embedmigration.FindSharedBlock(ctx, pool, pub, other, floorTest)
+	if err != nil {
+		t.Fatalf("FindSharedBlock: %v", err)
+	}
+	if blk == nil || blk.BlockID != admitted {
+		t.Errorf("FindSharedBlock = %v, want %s behind %d blocks the floor rejects", blk, admitted, behind)
 	}
 }
