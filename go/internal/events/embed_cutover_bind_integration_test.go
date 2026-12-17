@@ -327,6 +327,24 @@ func TestEmbedCutoverBindsTheCosineSettings(t *testing.T) {
 		if stamped != 3 {
 			t.Errorf("rows stamped with %s by the first confirm = %d, want 3", migFromModel, stamped)
 		}
+		// The audit rows the stamps left say what wrote them: the value is
+		// unchanged, the swap stamped the row (issue #651, point 8).
+		var vias []string
+		rows, err := pool.Query(ctx, `SELECT DISTINCT COALESCE(metadata->>'via', '') FROM context_settings_audit
+			WHERE entity_type = 'setting' AND action = 'set' AND old_value = new_value`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for rows.Next() {
+			var v string
+			if err := rows.Scan(&v); err != nil {
+				t.Fatal(err)
+			}
+			vias = append(vias, v)
+		}
+		if rows.Close(); len(vias) != 1 || vias[0] != firstSwitchAuditVia {
+			t.Errorf("audit rows of the first confirm's stamps with an unchanged value: via %q, want only %q", vias, firstSwitchAuditVia)
+		}
 	})
 	t.Run("a value written under the new model applies to it", func(t *testing.T) {
 		write(t, "query.semantic_floor", "fs-other", `0.485`)

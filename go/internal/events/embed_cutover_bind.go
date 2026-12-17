@@ -17,6 +17,13 @@ import (
 // first move of the serving pointer writes it (bindFirstSwitch).
 const firstSwitchSource = "the guard thresholds in effect before the first re-embed cutover that named a serving model: the values ctx ships, measured on qwen3-embedding-8b — measure and write the model's own (docs/operations.md, migration 202)"
 
+// firstSwitchAuditVia is what the settings audit records as the writer of
+// the stamps the first switch puts on the cosine-scale rows (metadata.via):
+// the row's value does not change, the audit trigger still writes a "set"
+// row with the same old and new value (issue #651, point 8), and without it
+// that row read like a write by SQL.
+const firstSwitchAuditVia = "embed-cutover-stamp"
+
 // bindFirstSwitch binds, inside a swap transaction and before the pointer
 // moves (migration 202), the cosine values that were in effect while no
 // model was named to the model the swap leaves. It runs before the swap
@@ -55,11 +62,22 @@ func bindFirstSwitch(ctx context.Context, tx pgx.Tx, leaving string) error {
 		   AND NOT metadata ? 'embed_model'`, leaving); err != nil {
 		return fmt.Errorf("embed-cutover: stamp the type thresholds of the first switch: %w", err)
 	}
+	// The audit trigger writes a "set" row per stamped settings row, with the
+	// same old and new value; the via marks it as this stamp (point 8), and
+	// the transaction's own via is put back after it.
+	var via string
+	if err := tx.QueryRow(ctx, `SELECT COALESCE(current_setting('ctx.audit_via', true), ''), set_config('ctx.audit_via', $1, true)`,
+		firstSwitchAuditVia).Scan(&via, new(string)); err != nil {
+		return fmt.Errorf("embed-cutover: audit via of the first switch: %w", err)
+	}
 	if _, err := tx.Exec(ctx, `UPDATE context_settings
 		   SET metadata = metadata || jsonb_build_object('embed_model', $1::text)
 		 WHERE key = ANY($2::text[])
 		   AND NOT metadata ? 'embed_model'`, leaving, config.CosineScaleKeys()); err != nil {
 		return fmt.Errorf("embed-cutover: stamp the cosine-scale settings of the first switch: %w", err)
+	}
+	if _, err := tx.Exec(ctx, `SELECT set_config('ctx.audit_via', $1, true)`, via); err != nil {
+		return fmt.Errorf("embed-cutover: audit via of the first switch: %w", err)
 	}
 	return nil
 }
