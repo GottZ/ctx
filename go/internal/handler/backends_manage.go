@@ -680,8 +680,9 @@ func isBrakeOnly(spec *backendSpec, keys map[string]json.RawMessage) bool {
 // gateBackendCreate runs the whole-row gates of backend-create on b:
 // ValidateBackend, the embed-equivalence claim, the api_key_ref gate, the
 // plaintext model-key confirm (B24; confirmed = confirm_plaintext_credential)
-// and the embed space check (checkEmbedSpace). Returns the warnings, or false
-// after writing the 422/400.
+// and the embed space check (checkEmbedSpace), and names a chat row without a
+// window (windowlessSynthesisWarning). Returns the warnings, or false after
+// writing the 422/400.
 func (h *ManageHandler) gateBackendCreate(w http.ResponseWriter, r *http.Request, ar *auth.AuthResult, b *backends.Backend, confirmed bool) ([]string, bool) {
 	warnings, fieldErrs := backends.ValidateBackend(b)
 	if len(fieldErrs) > 0 {
@@ -697,6 +698,8 @@ func (h *ManageHandler) gateBackendCreate(w http.ResponseWriter, r *http.Request
 	for _, check := range []func() (string, bool){
 		func() (string, bool) { return h.checkPlaintextModelKey(w, r, b, b.Scope, true, confirmed) },
 		func() (string, bool) { return h.checkEmbedSpace(w, r, b) },
+		// A row that cannot answer a question is named, not created silently (#701).
+		func() (string, bool) { return h.windowlessSynthesisWarning(r.Context(), b), true },
 	} {
 		warn, ok := check()
 		if !ok {
@@ -712,7 +715,8 @@ func (h *ManageHandler) gateBackendCreate(w http.ResponseWriter, r *http.Request
 // gateBackendUpdate runs the whole-row gates of backend-update on next:
 // ValidateBackend, the embed-equivalence claim, the api_key_ref gate, the
 // plaintext model-key confirm (B24; confirmed = confirm_plaintext_credential)
-// and the embed space check (checkEmbedSpace).
+// and the embed space check (checkEmbedSpace), and names a chat row without a
+// window (windowlessSynthesisWarning).
 // Returns the warnings, or false after writing the 422/400.
 func (h *ManageHandler) gateBackendUpdate(w http.ResponseWriter, r *http.Request, ar *auth.AuthResult, prev, next *backends.Backend, confirmed bool) ([]string, bool) {
 	warnings, fieldErrs := backends.ValidateBackend(next)
@@ -743,6 +747,9 @@ func (h *ManageHandler) gateBackendUpdate(w http.ResponseWriter, r *http.Request
 		return nil, false
 	}
 	if warn != "" {
+		warnings = append(warnings, warn)
+	}
+	if warn = h.windowlessSynthesisWarning(r.Context(), next); warn != "" {
 		warnings = append(warnings, warn)
 	}
 	return warnings, true
@@ -1007,6 +1014,11 @@ func (h *ManageHandler) handleBackendTest(w http.ResponseWriter, r *http.Request
 	if spec := equivSpecFromRequest(req.Data); spec.Probe == "embed-equivalence" {
 		h.handleEmbedEquivalence(w, r, ar, req, spec)
 		return
+	} else if spec.Probe == probeWindow {
+		// The window of a row or of an unsaved spec, before the seed writes
+		// a chat row (backends_probe_models.go).
+		h.handleWindowProbe(w, r, req, spec)
+		return
 	}
 	if req.ID == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": "id required"})
@@ -1027,15 +1039,27 @@ func (h *ManageHandler) handleBackendTest(w http.ResponseWriter, r *http.Request
 	reachable := probeBackendURL(ctx, b, checks)
 	latency := time.Since(start).Milliseconds()
 
-	if reachable && spec.Probe == "chat" {
+	var models []modelCheck
+	var window *windowReport
+	switch {
+	case reachable && spec.Probe == "chat":
 		// The admin's principal derives from ctx inside Acquire (MW4,
 		// design/03 §4.1.1) — ctx is the authenticated request context.
 		probeChat(ctx, h.admitter, b, checks)
+	case reachable && spec.Probe == probeModels:
+		// One real request per model of the row, and its window (#701).
+		models, window = h.probeModelsOf(ctx, b, checks)
 	}
 
 	result := map[string]any{
 		"success": true, "reachable": reachable,
 		"latency_ms": latency, "checks": checks,
+	}
+	if spec.Probe == probeModels {
+		result["models"] = models
+		if window != nil {
+			result["window"] = window
+		}
 	}
 	if reachable && b.ProviderClass == backends.ProviderOpenRouter {
 		if det := openRouterDetails(ctx, b); len(det) > 0 {
@@ -1270,33 +1294,7 @@ func probeChat(ctx context.Context, adm dispatch.Admitter, b *backends.Backend, 
 		checks["chat"] = "error: no model in model_map"
 		return
 	}
-	probe := *b
-	probe.Model = spec.Model
-	key := "model_" + spec.Model
-	if adm == nil {
-		// No unadmitted wire call (I-D1) — fail loudly instead.
-		checks[key] = "error: dispatch admitter not wired"
-		return
-	}
-	lease, runCtx, err := adm.Acquire(ctx, dispatch.Request{
-		Target:     dispatch.Target{Origin: b.Host}, // Acquire normalizes defensively
-		Class:      dispatch.ClassInteractive,
-		Role:       backends.RoleChat,
-		DeadlineIn: probeChatTimeout, // admission-anchored hint (rule V1)
-	})
-	if err != nil {
-		// Acquire-error doctrine (§4.3): no attempt, no Classify, no health
-		// report — the probe result stays generic.
-		checks[key] = "error: admission rejected"
-		return
-	}
-	defer lease.Release()
-	_, err = chatProbe(runCtx, probe)
-	if err != nil {
-		checks[key] = "error: " + backends.Classify(err, b.ProviderClass).String()
-		return
-	}
-	checks[key] = "ok"
+	checks["model_"+spec.Model] = chatCheck(ctx, adm, b, spec.Model)
 }
 
 // trustRankRose reports an elevation: the new trust admits MORE sensitive

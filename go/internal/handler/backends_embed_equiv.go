@@ -146,26 +146,23 @@ func (h *ManageHandler) handleEmbedEquivalence(w http.ResponseWriter, r *http.Re
 
 // equivCandidate builds the candidate Backend: from the submitted spec when it
 // carries a base_url (dialog case, possibly unsaved), else from the pool row
-// (table case). Secret resolution failure keeps the candidate keyless — the
-// 401 then surfaces as the probe's wire verdict (pool Reload doctrine).
+// (table case) — probeCandidate — with the model an embed call on it uses.
 func (h *ManageHandler) equivCandidate(ctx context.Context, req manageRequest, spec *backendSpec) (*backends.Backend, string) {
-	if spec.BaseURL == nil || *spec.BaseURL == "" {
-		if req.ID == "" {
-			return nil, "id or a spec with base_url required"
-		}
-		b := h.poolBackendByID(req.ID)
-		if b == nil {
-			return nil, "backend not found"
-		}
-		cand := *b
-		cand.Model = embedModelOf(&cand)
-		return &cand, ""
+	cand, failure := h.probeCandidate(ctx, req, spec)
+	if failure != "" {
+		return nil, failure
 	}
+	cand.Model = embedModelOf(cand)
+	return cand, ""
+}
 
-	// The unsaved candidate embeds under the prefixes its model has in the
-	// register the pool rows of this moment were loaded with: the probe
-	// compares the vectors the row WOULD produce once saved (a pool row's
-	// copy carries the register by itself).
+// unsavedCandidate builds the Backend an unsaved spec describes, the way its
+// row WOULD be loaded: the register of the pool rows of this moment (an embed
+// probe compares the vectors the row would produce once saved; a pool row's
+// copy carries the register by itself) and its key resolved like the pool
+// resolves it. A secret resolution failure keeps the candidate keyless — the
+// 401 then surfaces as the probe's wire verdict (pool Reload doctrine).
+func (h *ManageHandler) unsavedCandidate(ctx context.Context, spec *backendSpec) (*backends.Backend, string) {
 	cand := backends.Backend{
 		Name:          "(unsaved)",
 		Host:          *spec.BaseURL,
@@ -191,7 +188,6 @@ func (h *ManageHandler) equivCandidate(ctx context.Context, req manageRequest, s
 		}
 		cand.ModelMap = mm
 	}
-	cand.Model = embedModelOf(&cand)
 	if spec.Scope != nil {
 		cand.Scope = *spec.Scope
 	}

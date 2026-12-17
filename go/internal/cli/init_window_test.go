@@ -1,0 +1,337 @@
+package cli
+
+import (
+	"strings"
+	"testing"
+)
+
+// Issue #701 from the wizard's side. The server half — what a model server
+// says about its window, the probes of backend-test, the seed against the real
+// manage surface and the question answered afterwards — is tested in
+// internal/backends (window_test.go) and internal/handler
+// (backends_probe_models_test.go, backends_seed_window_integration_test.go);
+// here the mock ctxd answers the probes the way that code does.
+
+func createdByName(m *initMock) map[string]map[string]any {
+	out := map[string]map[string]any{}
+	for _, c := range m.creates {
+		name, _ := c["name"].(string)
+		out[name] = c
+	}
+	return out
+}
+
+func numberOf(v any) int {
+	switch n := v.(type) {
+	case float64:
+		return int(n)
+	case int:
+		return n
+	}
+	return 0
+}
+
+// init on the ollama and the openai wire: the window the server names is the
+// question's default, and the chat row is written with it — before #701 the
+// row was written without one and init said ready.
+func TestInitBackendsStepDeclaresTheServersWindow(t *testing.T) {
+	for _, c := range []struct {
+		protocol, source string
+		tokens           int
+	}{
+		{"", "ollama:/api/ps context_length", 4096},
+		{"openai", "llamacpp:/props default_generation_settings.n_ctx", 24576},
+	} {
+		t.Run("protocol_"+c.protocol, func(t *testing.T) {
+			t.Setenv("NO_COLOR", "1")
+			m := newInitMock(t, serverAdmin, nil)
+			m.window = map[string]any{"tokens": c.tokens, "source": c.source}
+			var questions []string
+			answers := []string{"http://gpu:8000", c.protocol, "qwen3", "qwen3-embedding", "", "n", ""}
+			ask := backendsAsk{line: func(q string) string {
+				questions = append(questions, q)
+				if len(answers) == 0 {
+					return ""
+				}
+				a := answers[0]
+				answers = answers[1:]
+				return a
+			}, secret: func(string) (string, error) { return "", nil }}
+
+			var outcome backendsOutcome
+			out := captureStdout(t, func() { outcome = runBackendsStep(m.client(), ask) })
+			if outcome != backendsServing {
+				t.Fatalf("outcome %v; output:\n%s", outcome, out)
+			}
+			chat := createdByName(m)[seedChatName]
+			if chat == nil || numberOf(chat["num_ctx"]) != c.tokens {
+				t.Fatalf("chat row = %v, want num_ctx %d", chat, c.tokens)
+			}
+			if _, has := createdByName(m)[seedEmbedName]["num_ctx"]; has {
+				t.Errorf("the embed row got a window: %v", createdByName(m)[seedEmbedName])
+			}
+			last := questions[len(questions)-1]
+			if !strings.Contains(last, "Context window of qwen3") || !strings.Contains(last, "[") {
+				t.Errorf("the window question must show the server's value as its default: %q", last)
+			}
+			if !strings.Contains(out, "Backends") || !strings.Contains(out, "[ok]") {
+				t.Errorf("output:\n%s", out)
+			}
+		})
+	}
+}
+
+// A server that names no window: init asks without a default, takes no empty
+// answer, and writes what the operator gives — or nothing.
+func TestInitBackendsStepAsksAWindowTheServerDoesNotName(t *testing.T) {
+	m := newInitMock(t, serverAdmin, nil)
+	m.window = map[string]any{"tokens": 0, "reason": "no_field"}
+	ask, _ := scriptedAsk([]string{"http://gpu:8000", "openai", "qwen3", "qwen3-embedding", "", "n",
+		"",     // empty: asked again
+		"8192", // the operator's window
+	}, "")
+	var outcome backendsOutcome
+	out := captureStdout(t, func() { outcome = runBackendsStep(m.client(), ask) })
+	if outcome != backendsServing {
+		t.Fatalf("outcome %v; output:\n%s", outcome, out)
+	}
+	if got := numberOf(createdByName(m)[seedChatName]["num_ctx"]); got != 8192 {
+		t.Errorf("num_ctx = %d, want the operator's 8192", got)
+	}
+	if !strings.Contains(out, "names no context window") || !strings.Contains(out, "a context window is required") {
+		t.Errorf("the missing window and the empty answer must be named:\n%s", out)
+	}
+
+	m2 := newInitMock(t, serverAdmin, nil)
+	m2.window = map[string]any{"tokens": 0, "reason": "no_field"}
+	ask2, _ := scriptedAsk([]string{"http://gpu:8000", "openai", "qwen3", "qwen3-embedding", "", "n"}, "")
+	out = captureStdout(t, func() { outcome = runBackendsStep(m2.client(), ask2) })
+	if outcome != backendsBroken || len(m2.creates) != 0 {
+		t.Errorf("no window given: outcome %v, creates %v — want broken and nothing written:\n%s", outcome, m2.creates, out)
+	}
+	if !strings.Contains(out, "nothing was written") {
+		t.Errorf("output:\n%s", out)
+	}
+}
+
+// The probe's third point: the embedding model on a host of its own.
+func TestInitBackendsStepAsksAnEmbeddingHost(t *testing.T) {
+	m := newInitMock(t, serverAdmin, nil)
+	ask, secretCalls := scriptedAsk([]string{"http://chat:30000", "openai", "qwen4", "harrier-oss-v1-0.6b",
+		"http://harrier:8081", // embedding host
+		"",                    // embedding protocol → openai, the chat host's
+		"n",                   // chat host key
+		"y",                   // embedding host key
+		"",                    // window → the server's
+	}, "sk-embed")
+	var outcome backendsOutcome
+	out := captureStdout(t, func() { outcome = runBackendsStep(m.client(), ask) })
+	if outcome != backendsServing {
+		t.Fatalf("outcome %v; output:\n%s", outcome, out)
+	}
+	rows := createdByName(m)
+	chat, embed := rows[seedChatName], rows[seedEmbedName]
+	if chat["base_url"] != "http://chat:30000" || embed["base_url"] != "http://harrier:8081" {
+		t.Errorf("hosts: chat %v, embed %v", chat["base_url"], embed["base_url"])
+	}
+	if embed["protocol"] != "openai" || chat["protocol"] != "openai" {
+		t.Errorf("protocols: chat %v, embed %v", chat["protocol"], embed["protocol"])
+	}
+	if *secretCalls != 1 || embed["api_key_ref"] == nil || chat["api_key_ref"] != nil {
+		t.Errorf("the embedding host's key belongs to the embed row only: chat %v, embed %v (%d secret prompts)",
+			chat["api_key_ref"], embed["api_key_ref"], *secretCalls)
+	}
+}
+
+// A model the server does not serve is named, with what it serves, and the
+// step is broken — not ready.
+func TestInitBackendsStepNamesAnUnservedModel(t *testing.T) {
+	rows := []map[string]any{
+		{"id": "id-chat", "name": "chat-primary", "scope": "_global", "enabled": true, "num_ctx": 32768,
+			"base_url": "http://harrier:8081", "roles": []string{"synthesis", "chat"}},
+		{"id": "id-embed", "name": "embed-primary", "scope": "_global", "enabled": true,
+			"base_url": "http://harrier:8081", "roles": []string{"embed"}},
+	}
+	m := newInitMock(t, serverAdmin, rows)
+	m.reachable["id-chat"], m.reachable["id-embed"] = true, true
+	m.models = map[string][]map[string]any{"id-chat": {{"model": "Qwen4-35B-A3B-Spark", "roles": []string{"synthesis", "chat"},
+		"check": "error: bad_request", "served": false, "served_models": []string{"harrier-oss-v1-0.6b"}}}}
+	ask, _ := scriptedAsk(nil, "")
+	var outcome backendsOutcome
+	out := captureStdout(t, func() { outcome = runBackendsStep(m.client(), ask) })
+	if outcome != backendsBroken {
+		t.Errorf("outcome %v, want broken", outcome)
+	}
+	for _, want := range []string{"model Qwen4-35B-A3B-Spark not served", "does not serve Qwen4-35B-A3B-Spark", "it serves: harrier-oss-v1-0.6b"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("output lacks %q:\n%s", want, out)
+		}
+	}
+	for _, p := range m.probes {
+		if p["probe"] != "models" && p["probe"] != "window" {
+			t.Errorf("init probed without the model request: %v", p)
+		}
+	}
+}
+
+// A pool init finds with a chat row that declares no window (seeded before
+// #701): the window is asked with the server's value and written with
+// backend-update, then the pool serves.
+func TestInitBackendsStepRepairsAChatRowWithoutAWindow(t *testing.T) {
+	rows := func() []map[string]any {
+		return []map[string]any{
+			{"id": "id-chat", "name": "chat-primary", "scope": "_global", "enabled": true, "protocol": "ollama",
+				"base_url": "http://gpu:11434", "roles": []string{"synthesis", "chat"}},
+			{"id": "id-embed", "name": "embed-primary", "scope": "_global", "enabled": true,
+				"base_url": "http://gpu:11434", "roles": []string{"embed"}},
+		}
+	}
+	m := newInitMock(t, serverAdmin, rows())
+	m.reachable["id-chat"], m.reachable["id-embed"] = true, true
+	ask, _ := scriptedAsk([]string{""}, "")
+	var outcome backendsOutcome
+	out := captureStdout(t, func() { outcome = runBackendsStep(m.client(), ask) })
+	if outcome != backendsServing {
+		t.Fatalf("outcome %v; output:\n%s", outcome, out)
+	}
+	if len(m.creates) != 0 {
+		t.Errorf("a populated pool is not seeded over: %v", m.creates)
+	}
+	if len(m.updates) != 1 || m.updates[0]["id"] != "id-chat" || numberOf(m.updates[0]["data"].(map[string]any)["num_ctx"]) != 32768 {
+		t.Errorf("updates = %v, want chat-primary's num_ctx 32768", m.updates)
+	}
+	if !strings.Contains(out, "declares no context window") || !strings.Contains(out, "32768 tokens declared") {
+		t.Errorf("output:\n%s", out)
+	}
+
+	// Declined: the step says so and is not ready.
+	m2 := newInitMock(t, serverAdmin, rows())
+	m2.reachable["id-chat"], m2.reachable["id-embed"] = true, true
+	m2.window = map[string]any{"tokens": 0, "reason": "no_field"}
+	ask2, _ := scriptedAsk(nil, "")
+	out = captureStdout(t, func() { outcome = runBackendsStep(m2.client(), ask2) })
+	if outcome != backendsBroken || len(m2.updates) != 0 {
+		t.Errorf("no window given: outcome %v, updates %v:\n%s", outcome, m2.updates, out)
+	}
+	if !strings.Contains(out, "chat: chat-primary (no window)") || !strings.Contains(out, `'{"num_ctx":<tokens>}'`) {
+		t.Errorf("output:\n%s", out)
+	}
+}
+
+// The shorthand's two new flags.
+func TestLoadSeedSpecShorthandWindowAndEmbedHost(t *testing.T) {
+	spec, err := loadSeedSpec(nil, "", seedShorthand{host: "http://gpu:8000", embedHost: "http://cpu:8081",
+		model: "qwen3", embedModel: "e", numCtx: 32768})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if spec.Chat.Host != "http://gpu:8000" || spec.Embed.Host != "http://cpu:8081" || spec.Chat.NumCtx != 32768 || spec.Embed.NumCtx != 0 {
+		t.Errorf("spec = %+v", spec)
+	}
+	spec, _ = loadSeedSpec(nil, "", seedShorthand{host: "http://gpu:8000", model: "qwen3", embedModel: "e"})
+	if spec.Embed.Host != "http://gpu:8000" || spec.Chat.NumCtx != 0 {
+		t.Errorf("defaults: %+v", spec)
+	}
+	if _, err := loadSeedSpec(nil, "", seedShorthand{numCtx: 8192}); err == nil {
+		t.Error("--num-ctx alone is no spec")
+	}
+	if _, err := loadSeedSpec(nil, "", seedShorthand{host: "h", model: "m", embedModel: "e", numCtx: -1}); err != nil {
+		t.Errorf("a negative window is the spec check's to refuse, not the loader's: %v", err)
+	} else if _, err := buildSeedRows(seedSpec{Chat: seedBackend{Host: "h", Model: "m", NumCtx: -1}, Embed: seedBackend{Host: "h", Model: "e"}}); err == nil {
+		t.Error("buildSeedRows must refuse a negative num_ctx")
+	}
+}
+
+// The non-interactive seed against the mock: a window the server names is
+// declared, none refuses before anything is written.
+func TestSeedChatWindowNonInteractive(t *testing.T) {
+	spec := seedSpec{Chat: seedBackend{Host: "http://gpu:8000", Protocol: "openai", Model: "qwen3"},
+		Embed: seedBackend{Host: "http://gpu:8000", Protocol: "openai", Model: "e"}}
+	m := newInitMock(t, serverAdmin, nil)
+	m.window = map[string]any{"tokens": 24576, "source": "llamacpp:/props default_generation_settings.n_ctx"}
+	var err error
+	stderr := captureStderr(t, func() {
+		_ = captureStdout(t, func() { err = runBackendsSeed(func() (*Client, error) { return m.client(), nil }, spec, false, nil) })
+	})
+	if err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	if got := numberOf(createdByName(m)[seedChatName]["num_ctx"]); got != 24576 {
+		t.Errorf("num_ctx = %d", got)
+	}
+	if !strings.Contains(stderr, "chat-primary: context window 24576 tokens (llamacpp:/props") {
+		t.Errorf("stderr:\n%s", stderr)
+	}
+
+	m2 := newInitMock(t, serverAdmin, nil)
+	m2.window = map[string]any{"tokens": 0, "reason": "not_listed", "served_models": []string{"harrier-oss-v1-0.6b"}}
+	_ = captureStderr(t, func() {
+		_ = captureStdout(t, func() { err = runBackendsSeed(func() (*Client, error) { return m2.client(), nil }, spec, false, nil) })
+	})
+	if err == nil || len(m2.creates) != 0 {
+		t.Fatalf("no window must refuse with nothing written: err %v, creates %v", err, m2.creates)
+	}
+	for _, want := range []string{"no context window", "does not list qwen3", "it serves: harrier-oss-v1-0.6b", "--num-ctx", "Nothing was written"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("refusal lacks %q: %v", want, err)
+		}
+	}
+
+	// A given window asks the server nothing.
+	m3 := newInitMock(t, serverAdmin, nil)
+	given := spec
+	given.Chat.NumCtx = 8192
+	_ = captureStderr(t, func() {
+		_ = captureStdout(t, func() { err = runBackendsSeed(func() (*Client, error) { return m3.client(), nil }, given, false, nil) })
+	})
+	if err != nil || len(m3.probes) != 0 || numberOf(createdByName(m3)[seedChatName]["num_ctx"]) != 8192 {
+		t.Errorf("given window: err %v, probes %v, row %v", err, m3.probes, createdByName(m3)[seedChatName])
+	}
+}
+
+// A re-run of the seed over a chat row without a window names it with the
+// update that repairs it — the window its server reports — and fails; a row
+// whose window the operator floor plans, or that declares one, passes.
+func TestSeedNamesAPresentChatRowWithoutAWindow(t *testing.T) {
+	rows := func(numCtx any) []map[string]any {
+		return []map[string]any{
+			{"id": "id-chat", "name": seedChatName, "scope": "_global", "enabled": true, "protocol": "openai", "num_ctx": numCtx,
+				"base_url": "http://gpu:8000", "roles": []string{"synthesis", "translate", "chat", "digest", "dream"}},
+			{"id": "id-embed", "name": seedEmbedName, "scope": "_global", "enabled": true,
+				"base_url": "http://gpu:8000", "roles": []string{"embed", "dream-embed"}},
+		}
+	}
+	spec := seedSpec{Chat: seedBackend{Host: "http://gpu:8000", Protocol: "openai", Model: "qwen3"},
+		Embed: seedBackend{Host: "http://gpu:8000", Protocol: "openai", Model: "e"}}
+	run := func(m *initMock) (string, error) {
+		var err error
+		stderr := captureStderr(t, func() {
+			_ = captureStdout(t, func() { err = runBackendsSeed(func() (*Client, error) { return m.client(), nil }, spec, false, nil) })
+		})
+		return stderr, err
+	}
+
+	m := newInitMock(t, serverAdmin, rows(nil))
+	m.reachable["id-chat"] = true
+	stderr, err := run(m)
+	if err == nil || !strings.Contains(err.Error(), seedChatName) {
+		t.Fatalf("a chat row without a window passed as seeded: %v", err)
+	}
+	if !strings.Contains(stderr, "declares no context window") || !strings.Contains(stderr, `ctx backends update id-chat '{"num_ctx":32768}'`) {
+		t.Errorf("stderr:\n%s", stderr)
+	}
+	if len(m.creates) != 0 {
+		t.Errorf("present rows are never rewritten: %v", m.creates)
+	}
+
+	floored := newInitMock(t, serverAdmin, rows(nil))
+	floored.window = map[string]any{"tokens": 0, "reason": "no_field", "fallback": 8192}
+	floored.reachable["id-chat"] = true
+	if _, err := run(floored); err != nil {
+		t.Errorf("the operator floor plans the row: %v", err)
+	}
+	declared := newInitMock(t, serverAdmin, rows(32768))
+	if _, err := run(declared); err != nil || len(declared.probes) != 0 {
+		t.Errorf("a declared window asks nothing: err %v, probes %v", err, declared.probes)
+	}
+}

@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -122,13 +123,19 @@ func displayConfigPath(path string) string {
 // ── Step 1: Config check ───────────────────────────────────────────.
 
 type initResult struct {
-	ConfigOK     bool
-	ServerOK     bool
-	KeyOK        bool
-	BackendsOK   bool
-	VersionOK    bool
-	HooksOK      bool
-	StatuslineOK bool
+	ConfigOK   bool
+	ServerOK   bool
+	KeyOK      bool
+	BackendsOK bool
+	// BackendsBroken: the step read the pool with a server-admin key and a
+	// role it needs cannot be served — no row, a dead one, a model its server
+	// does not serve, a chat row without a window. Unlike a step that could not
+	// verify the pool (a key below server-admin), this is a store that answers
+	// no question, and "ready" over it would be false (#701).
+	BackendsBroken bool
+	VersionOK      bool
+	HooksOK        bool
+	StatuslineOK   bool
 }
 
 // initSummaryOK is the wizard's closing verdict. Backends and Version are
@@ -137,10 +144,11 @@ type initResult struct {
 // offline GitHub — and neither invalidates what init actually configures.
 // The key verdict IS summed: a key the server does not accept makes every
 // later call fail with a bare "unauthorized", so "ready" on top of it would be
-// exactly the false green of #40 Bug 8b.
+// exactly the false green of #40 Bug 8b. So is a pool init verified and found
+// unable to answer (BackendsBroken, #701): the same false green one step later.
 // init exits 0 regardless; the per-step line carries the detail.
 func initSummaryOK(r initResult) bool {
-	return r.ConfigOK && r.ServerOK && r.KeyOK && r.HooksOK && r.StatuslineOK
+	return r.ConfigOK && r.ServerOK && r.KeyOK && r.HooksOK && r.StatuslineOK && !r.BackendsBroken
 }
 
 func stepConfig() (Config, bool) {
@@ -491,11 +499,22 @@ func promptSecret(question string) (string, error) {
 	return strings.TrimSpace(string(value)), nil
 }
 
-func stepBackends(cfg Config) bool {
+// backendsOutcome is the backends step's verdict: serving, not verified (the
+// step could not read the pool — none of init's business), or broken (it read
+// the pool, and a role cannot be served).
+type backendsOutcome int
+
+const (
+	backendsUnverified backendsOutcome = iota
+	backendsServing
+	backendsBroken
+)
+
+func stepBackends(cfg Config) backendsOutcome {
 	return runBackendsStep(NewClient(cfg), terminalAsk())
 }
 
-func runBackendsStep(c *Client, ask backendsAsk) bool {
+func runBackendsStep(c *Client, ask backendsAsk) backendsOutcome {
 	// Pre-check first, list second: a key below server-admin must never reach a
 	// write, and the reason it cannot is the same one the seed states.
 	if err := requireServerAdminForSeed(c); err != nil {
@@ -510,18 +529,28 @@ func runBackendsStep(c *Client, ask backendsAsk) bool {
 		if err != nil {
 			fmt.Println(label("Backends", "not seeded %s", failMark()))
 			fmt.Println(indentHint(err.Error()))
-			return false
+			return backendsBroken
 		}
-		if err := runBackendsSeed(func() (*Client, error) { return c, nil }, spec, false); err != nil {
+		if err := runBackendsSeed(func() (*Client, error) { return c, nil }, spec, false, initAskWindow(ask)); err != nil {
 			fmt.Println(label("Backends", "seed failed %s", failMark()))
 			fmt.Println(indentHint(err.Error()))
-			return false
+			return backendsBroken
 		}
 		// Re-read: backend-list renders the pool SNAPSHOT, which the create
 		// refreshed through reloadAfterMutation — so the probe below sees the
 		// rows that were just written.
 		if rows, err = backendsStepPool(c); err != nil {
 			return backendsStepDegraded(err)
+		}
+	}
+	// A pool init finds — seeded before #701, or by hand — can hold a chat row
+	// without a window: it is asked here, as a first seed asks it.
+	if row, found := poolRowForRole(rows, backends.RoleSynthesis); found &&
+		!windowSettled(row.NumCtx, row.ProviderClass, 0) && row.Protocol != string(backends.ProtocolAnthropic) {
+		if declareChatWindow(c, ask, row) {
+			if rows, err = backendsStepPool(c); err != nil {
+				return backendsStepDegraded(err)
+			}
 		}
 	}
 	return probeSeedRoles(c, rows)
@@ -531,11 +560,11 @@ func runBackendsStep(c *Client, ask backendsAsk) bool {
 // verified — a key below server-admin, or a pool read that failed — init keeps
 // going, and the line says how to seed later. The reason comes from the seed's
 // own gate, so both paths give the operator the same sentence.
-func backendsStepDegraded(err error) bool {
+func backendsStepDegraded(err error) backendsOutcome {
 	fmt.Println(label("Backends", "not verified %s", failMark()))
 	fmt.Println(indentHint(firstLine(err)))
 	fmt.Println(indentHint("seed the pool later via `ctx backends seed` (server-admin key) — docs/operations.md#backends"))
-	return false
+	return backendsUnverified
 }
 
 func indentHint(s string) string {
@@ -605,13 +634,16 @@ func missingSeedRoles(rows []backendRow) []string {
 	return missing
 }
 
-// askSeedSpec collects the single-host topology the wizard can express. Both
-// legs get the same host, protocol and key — anything beyond that (split
-// hosts, separate credentials, dream-only rows) is normal pool management
-// through `ctx backends create`, not a first seed.
+// askSeedSpec collects the topology the wizard can express: a chat host and
+// an embedding host (the same one by default), a protocol each, the two models
+// and a key per host. Anything beyond that (separate credentials per role,
+// dream-only rows) is normal pool management through `ctx backends create`,
+// not a first seed. The chat model's window is asked after this, once its
+// server has been asked for it (initAskWindow); on the anthropic wire, which
+// names none, it is asked here.
 func askSeedSpec(ask backendsAsk, missing []string) (seedSpec, error) {
 	fmt.Println(indentHint("no serving backend for: " + strings.Join(missing, ", ")))
-	host := ask.line("  ? Backend host (e.g. http://localhost:11434): ")
+	host := ask.line("  ? Chat model host (e.g. http://localhost:11434): ")
 	if host == "" {
 		return seedSpec{}, errors.New("no host given — nothing was written")
 	}
@@ -635,10 +667,7 @@ func askSeedSpec(ask backendsAsk, missing []string) (seedSpec, error) {
 		if embed.Host == "" {
 			return seedSpec{}, errors.New("no embedding host given — the anthropic wire serves no embeddings, nothing was written")
 		}
-		embed.Protocol = ask.line("  ? Embedding protocol, ollama or openai [ollama]: ")
-		if embed.Protocol == "" {
-			embed.Protocol = string(backends.ProtocolOllama)
-		}
+		embed.Protocol = askEmbedProtocol(ask, string(backends.ProtocolOllama))
 		if answerIsYes(ask.line("  ? Does the embedding host need an API key? [y/N]: ")) {
 			v, err := ask.secret("  ? Embedding API key (not echoed): ")
 			if err != nil {
@@ -653,6 +682,27 @@ func askSeedSpec(ask backendsAsk, missing []string) (seedSpec, error) {
 		chat.APIKey = v
 		return seedSpec{Chat: chat, Embed: embed}, nil
 	}
+	// A server that serves only an embedding model (llama.cpp with
+	// --embeddings, harrier on its own host) is a host of its own (#701).
+	if h := ask.line(fmt.Sprintf("  ? Embedding host [%s]: ", host)); h != "" && h != host {
+		embed.Host = h
+		embed.Protocol = askEmbedProtocol(ask, protocol)
+		if answerIsYes(ask.line("  ? Does the chat host need an API key? [y/N]: ")) {
+			v, err := ask.secret("  ? Chat API key (not echoed): ")
+			if err != nil {
+				return seedSpec{}, err
+			}
+			chat.APIKey = v
+		}
+		if answerIsYes(ask.line("  ? Does the embedding host need an API key? [y/N]: ")) {
+			v, err := ask.secret("  ? Embedding API key (not echoed): ")
+			if err != nil {
+				return seedSpec{}, err
+			}
+			embed.APIKey = v
+		}
+		return seedSpec{Chat: chat, Embed: embed}, nil
+	}
 	if answerIsYes(ask.line("  ? Does the host need an API key? [y/N]: ")) {
 		v, err := ask.secret("  ? API key (not echoed): ")
 		if err != nil {
@@ -663,20 +713,12 @@ func askSeedSpec(ask backendsAsk, missing []string) (seedSpec, error) {
 	return seedSpec{Chat: chat, Embed: embed}, nil
 }
 
-// askNumCtx reads a positive integer answer, the default for the empty
-// line. Anything else is an error, not a silent fallback: a typo'd window
-// ("100k") would otherwise seed a 100000-token prompt budget on a model
-// whose window the operator meant to declare as ten times that.
-func askNumCtx(ask backendsAsk, question string, def int) (int, error) {
-	answer := strings.TrimSpace(ask.line(question))
-	if answer == "" {
-		return def, nil
+// askEmbedProtocol asks the embedding host's protocol, def for the empty line.
+func askEmbedProtocol(ask backendsAsk, def string) string {
+	if p := ask.line(fmt.Sprintf("  ? Embedding protocol, ollama or openai [%s]: ", def)); p != "" {
+		return p
 	}
-	n, err := strconv.Atoi(answer)
-	if err != nil || n <= 0 {
-		return 0, fmt.Errorf("context window %q is not a positive integer (tokens, e.g. 100000) — nothing was written", answer)
-	}
-	return n, nil
+	return def
 }
 
 func answerIsYes(answer string) bool {
@@ -684,11 +726,20 @@ func answerIsYes(answer string) bool {
 }
 
 // probeSeedRoles is the functional check the step ends on: one backend-test
-// per role against the row that would serve it. Everything short of a
-// reachable row is a named hint, never an abort — a dead backend is an
-// operational fact, and init's job is to make it visible.
-func probeSeedRoles(c *Client, rows []backendRow) bool {
-	ok := true
+// per role against the row that would serve it, probe "models" — a real
+// request with the row's model (a chat of one token, the embedding of one
+// word), not only the question whether its base URL answers (#701: a chat row
+// on a server that serves only an embedding model passed that question). The
+// chat row is also judged by its window. Everything short of a serving row is
+// a named hint, never an abort — a dead backend is an operational fact, and
+// init's job is to make it visible.
+func probeSeedRoles(c *Client, rows []backendRow) backendsOutcome {
+	outcome := backendsServing
+	worse := func(o backendsOutcome) {
+		if o == backendsBroken || outcome == backendsServing {
+			outcome = o
+		}
+	}
 	parts := make([]string, 0, len(seedRoleProbes))
 	var hints []string
 	for _, want := range seedRoleProbes {
@@ -697,49 +748,122 @@ func probeSeedRoles(c *Client, rows []backendRow) bool {
 			parts = append(parts, want.label+": none")
 			hints = append(hints, fmt.Sprintf("no serving %s backend in %s — `ctx backends seed` writes one",
 				want.role, backends.GlobalScope))
-			ok = false
+			worse(backendsBroken)
 			continue
 		}
-		reachable, err := probeBackendRow(c, row)
+		res, err := probeBackendRow(c, row)
 		switch {
 		case err != nil:
 			parts = append(parts, fmt.Sprintf("%s: %s (unprobed)", want.label, row.Name))
 			hints = append(hints, fmt.Sprintf("%s could not be probed: %s", row.Name, firstLine(err)))
-			ok = false
-		case reachable:
-			parts = append(parts, fmt.Sprintf("%s: %s", want.label, row.Name))
-		default:
+			worse(backendsUnverified)
+		case !res.Reachable:
 			parts = append(parts, fmt.Sprintf("%s: %s (unreachable)", want.label, row.Name))
 			hints = append(hints, deadRowHint(row))
-			ok = false
+			worse(backendsBroken)
+		default:
+			if m := res.modelFor(want.role); m != nil && m.Check != "ok" {
+				parts = append(parts, fmt.Sprintf("%s: %s (%s)", want.label, row.Name, modelPart(m)))
+				hints = append(hints, modelHint(row, m))
+				worse(backendsBroken)
+				continue
+			}
+			if want.role == backends.RoleSynthesis && res.Window != nil &&
+				!windowSettled(res.Window.Declared, row.ProviderClass, res.Window.Fallback) {
+				parts = append(parts, fmt.Sprintf("%s: %s (no window)", want.label, row.Name))
+				hints = append(hints, noWindowHint(row, *res.Window))
+				worse(backendsBroken)
+				continue
+			}
+			parts = append(parts, fmt.Sprintf("%s: %s", want.label, row.Name))
 		}
 	}
 	mark := okMark()
-	if !ok {
+	if outcome != backendsServing {
 		mark = warnMark()
 	}
 	fmt.Println(label("Backends", "%s %s", strings.Join(parts, ", "), mark))
 	for _, h := range hints {
 		fmt.Println(indentHint(h))
 	}
-	return ok
+	return outcome
 }
 
-func probeBackendRow(c *Client, row backendRow) (bool, error) {
-	resp, _, err := c.Do(http.MethodPost, "/api/manage", map[string]any{"action": "backend-test", "id": row.ID})
+// rowProbe is the part of a backend-test probe "models" answer init reads.
+// Models and Window are absent on a server before #701 — the probe is then the
+// reachability check it was.
+type rowProbe struct {
+	Reachable bool          `json:"reachable"`
+	Models    []rowModel    `json:"models"`
+	Window    *windowAnswer `json:"window"`
+}
+
+// rowModel is one entry of models (handler modelCheck).
+type rowModel struct {
+	Model        string   `json:"model"`
+	Roles        []string `json:"roles"`
+	Check        string   `json:"check"`
+	Served       *bool    `json:"served"`
+	ServedModels []string `json:"served_models"`
+}
+
+// modelFor is the probed model that serves role, nil when none was probed.
+func (p rowProbe) modelFor(role string) *rowModel {
+	for i := range p.Models {
+		if slices.Contains(p.Models[i].Roles, role) {
+			return &p.Models[i]
+		}
+	}
+	return nil
+}
+
+func modelPart(m *rowModel) string {
+	if m.Served != nil && !*m.Served {
+		return "model " + m.Model + " not served"
+	}
+	return "model " + m.Model + ": " + m.Check
+}
+
+// modelHint names the row's model the server did not answer: not served
+// (with what it serves), or the failed request's class.
+func modelHint(row backendRow, m *rowModel) string {
+	if m.Served != nil && !*m.Served {
+		h := fmt.Sprintf("%s (%s) does not serve %s", row.Name, row.BaseURL, m.Model)
+		if len(m.ServedModels) > 0 {
+			h += " — it serves: " + strings.Join(m.ServedModels, ", ")
+		}
+		return h + fmt.Sprintf(". Point the row at the server of that model (`ctx backends update %s '{\"base_url\":\"…\"}'`) or name a served one in its model_map", row.ID)
+	}
+	return fmt.Sprintf("%s (%s) answered the request for %s with %s — `ctx backends test %s` shows every check",
+		row.Name, row.BaseURL, m.Model, m.Check, row.ID)
+}
+
+// noWindowHint names a chat row without a window and the update that gives
+// it one.
+func noWindowHint(row backendRow, w windowAnswer) string {
+	n := "<tokens>"
+	if w.Tokens > 0 {
+		n = strconv.Itoa(w.Tokens)
+	}
+	return fmt.Sprintf("%s declares no context window — every question it is asked ends in `synthesis failed`: "+
+		"`ctx backends update %s '{\"num_ctx\":%s}'`", row.Name, row.ID, n)
+}
+
+func probeBackendRow(c *Client, row backendRow) (rowProbe, error) {
+	resp, _, err := c.Do(http.MethodPost, "/api/manage", map[string]any{
+		"action": "backend-test", "id": row.ID, "data": map[string]any{"probe": "models"},
+	})
 	if err != nil {
-		return false, err
+		return rowProbe{}, err
 	}
 	if err := checkEnvelope(resp, envelopeRequired); err != nil {
-		return false, err
+		return rowProbe{}, err
 	}
-	var out struct {
-		Reachable bool `json:"reachable"`
-	}
+	var out rowProbe
 	if err := json.Unmarshal(resp, &out); err != nil {
-		return false, fmt.Errorf("unparseable backend-test response: %s", truncateForError(resp))
+		return rowProbe{}, fmt.Errorf("unparseable backend-test response: %s", truncateForError(resp))
 	}
-	return out.Reachable, nil
+	return out, nil
 }
 
 // deadRowHint names the repair. The legacy-default fingerprint gets its own
@@ -1428,7 +1552,8 @@ func runInit(noUpdateCheck bool) error {
 	case !result.KeyOK:
 		fmt.Println(label("Backends", "skipped (key not verified) %s", skipMark()))
 	default:
-		result.BackendsOK = stepBackends(cfg)
+		outcome := stepBackends(cfg)
+		result.BackendsOK, result.BackendsBroken = outcome == backendsServing, outcome == backendsBroken
 	}
 	// Step 4's closing line: does the server run Dream on that pool?
 	if result.ConfigOK && result.ServerOK {

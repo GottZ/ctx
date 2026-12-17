@@ -5,7 +5,7 @@
 //	ctx backends create -     # JSON spec via stdin (or as argument)
 //	ctx backends update <id> '{"enabled":false}'
 //	ctx backends delete <id>
-//	ctx backends test <id> [--probe-chat]
+//	ctx backends test <id> [--reachability-only]
 //	ctx backends seed --file seed.json   # first seed of an empty pool
 //
 // Every subcommand parses the response envelope: success:false (422
@@ -37,7 +37,13 @@ type backendRow struct {
 	// wizard needs it to tell "a role is served" from "a role is served for
 	// some tenant" (the table below stays scope-free — a tenant-admin sees only
 	// its own rows anyway).
-	Scope          string   `json:"scope"`
+	Scope string `json:"scope"`
+	// Protocol, ProviderClass and NumCtx tell init and the seed whether a
+	// chat row has a window: one it declares, or one its class resolves per
+	// request (openrouter) — without either it answers no question (#701).
+	Protocol       string   `json:"protocol"`
+	ProviderClass  string   `json:"provider_class"`
+	NumCtx         int      `json:"num_ctx"`
 	Trust          string   `json:"trust"`
 	Locality       string   `json:"locality"`
 	Roles          []string `json:"roles"`
@@ -120,7 +126,7 @@ func backendsCmd(getClient func() (*Client, error)) *cobra.Command {
 		Example: `  ctx backends                       # table (TTY) or JSON (pipe)
   echo '{"name":"openrouter",...}' | ctx backends create -
   ctx backends update 019e… '{"enabled":false}'
-  ctx backends test 019e… --probe-chat`,
+  ctx backends test 019e…`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runBackendsList(getClient)
 		},
@@ -164,20 +170,28 @@ func backendsCmd(getClient func() (*Client, error)) *cobra.Command {
 			return runBackendsMutate(getClient, "backend-delete", args[0], nil)
 		},
 	})
-	var probeChat bool
+	var probeChat, reachabilityOnly bool
 	testCmd := &cobra.Command{
 		Use:   "test <id>",
-		Short: "Probe reachability (and optionally a 1-token chat) without settings effect",
-		Args:  cobra.ExactArgs(1),
+		Short: "Probe the row: reachability, one real request per model (1 chat token, 1 embedded word) and the chat model's window",
+		Long: "Probes one backend row without settings effect. Beyond reachability it sends, per model\n" +
+			"the row resolves for its roles, the smallest real request — a chat of one token, the\n" +
+			"embedding of one word — and names a model the server does not serve. A row with the\n" +
+			"synthesis role also gets its window: declared, reported by its server, and the\n" +
+			"pool's fallback. On a metered backend the chat costs one completion token per model;\n" +
+			"--reachability-only asks the base URL alone.",
+		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			var data json.RawMessage
-			if probeChat {
-				data = json.RawMessage(`{"probe":"chat"}`)
+			data := json.RawMessage(`{"probe":"models"}`)
+			if reachabilityOnly {
+				data = nil
 			}
 			return runBackendsMutate(getClient, "backend-test", args[0], data)
 		},
 	}
-	testCmd.Flags().BoolVar(&probeChat, "probe-chat", false, "additionally run a 1-token chat against the default model")
+	testCmd.Flags().BoolVar(&probeChat, "probe-chat", false, "kept for scripts: the default already sends the one-token chat")
+	testCmd.Flags().BoolVar(&reachabilityOnly, "reachability-only", false, "ask only whether the base URL answers (no model request, no window)")
+	testCmd.MarkFlagsMutuallyExclusive("probe-chat", "reachability-only")
 	cmd.AddCommand(testCmd)
 	cmd.AddCommand(backendsSeedCmd(getClient))
 	return cmd

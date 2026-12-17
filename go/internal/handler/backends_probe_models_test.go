@@ -1,0 +1,267 @@
+package handler
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/GottZ/ctx/internal/backends"
+	"github.com/GottZ/ctx/internal/config"
+	"github.com/GottZ/ctx/internal/dispatch"
+)
+
+// probeTestAnswer is the part of a backend-test answer these tests read —
+// decoded from the wire, as a client reads it.
+type probeTestAnswer struct {
+	Success   bool              `json:"success"`
+	Reachable bool              `json:"reachable"`
+	Checks    map[string]string `json:"checks"`
+	Models    []struct {
+		Model        string   `json:"model"`
+		Kind         string   `json:"kind"`
+		Roles        []string `json:"roles"`
+		Check        string   `json:"check"`
+		Served       *bool    `json:"served"`
+		ServedModels []string `json:"served_models"`
+	} `json:"models"`
+	Window *struct {
+		Declared     int      `json:"declared"`
+		Tokens       int      `json:"tokens"`
+		Source       string   `json:"source"`
+		Reason       string   `json:"reason"`
+		Limit        int      `json:"limit"`
+		Fallback     int      `json:"fallback"`
+		ServedModels []string `json:"served_models"`
+	} `json:"window"`
+	Probe   string `json:"probe"`
+	Model   string `json:"model"`
+	Check   string `json:"check"`
+	Failure string `json:"failure"`
+}
+
+// probeManage runs one manage request through a handler WITH a dispatch
+// admitter (the probes' wire calls are admitted, I-D1) and an optional config
+// store.
+func probeManage(t *testing.T, bp *backends.Pool, cfg ConfigStore, body any) probeTestAnswer {
+	t.Helper()
+	jsonBody, err := json.Marshal(body)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	h := NewManageHandler(nil, cfg, nil, bp, nil, nil, nil, nil)
+	d := dispatch.New(nil, dispatch.DefaultSettings())
+	t.Cleanup(d.Close)
+	h.SetAdmitter(d)
+	req := httptest.NewRequest(http.MethodPost, "/api/manage", bytes.NewReader(jsonBody))
+	req = req.WithContext(context.WithValue(req.Context(), authResultKey, adminAR()))
+	rec := httptest.NewRecorder()
+	h.HandleManage(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status %d: %s", rec.Code, rec.Body.String())
+	}
+	var out probeTestAnswer
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatalf("answer: %v (%s)", err, rec.Body.String())
+	}
+	return out
+}
+
+func standInPool(rows ...backends.Backend) *backends.Pool {
+	bp := backends.NewPool(nil, nil)
+	bp.SeedSnapshotForTest(rows)
+	return bp
+}
+
+func chatRow(id, host string, protocol backends.Protocol, model string) backends.Backend {
+	return backends.Backend{ID: id, Name: id, Host: host, Protocol: protocol, ProviderClass: backends.ProviderGeneric,
+		Trust: backends.TrustFull, Enabled: true, Scope: backends.GlobalScope,
+		Roles:    []string{backends.RoleSynthesis, backends.RoleTranslate, backends.RoleChat, backends.RoleDigest, backends.RoleDream},
+		ModelMap: map[string]backends.ModelSpec{"default": {Model: model}}}
+}
+
+// The probe of #701's third finding: a chat row on a server that serves only
+// an embedding model answered reachable with base_url ok. probe "models" sends
+// the one-token chat with the row's model and names it as not served, with
+// what the server serves; the window it reports alongside says the same.
+func TestBackendTestModelsNamesAModelTheServerDoesNotServe(t *testing.T) {
+	router := newModelStandIn(t, "openai", nil, []string{"harrier-oss-v1-0.6b"})
+	bp := standInPool(chatRow("chat-primary", router.URL(), backends.ProtocolOpenAI, "Qwen4-35B-A3B-Spark"))
+
+	got := probeManage(t, bp, nil, map[string]any{"action": "backend-test", "id": "chat-primary", "data": map[string]any{"probe": "models"}})
+	if !got.Reachable || got.Checks["base_url"] != "ok" {
+		t.Fatalf("fixture: the base URL must answer: %+v", got)
+	}
+	if len(got.Models) != 1 {
+		t.Fatalf("models = %+v, want one chat model for the five chat roles", got.Models)
+	}
+	m := got.Models[0]
+	if m.Model != "Qwen4-35B-A3B-Spark" || m.Kind != "chat" || len(m.Roles) != 5 {
+		t.Errorf("model entry = %+v", m)
+	}
+	if m.Check != "error: bad_request" || m.Served == nil || *m.Served || !slices.Equal(m.ServedModels, []string{"harrier-oss-v1-0.6b"}) {
+		t.Errorf("model entry = %+v, want the failed chat named as not served, with the served list", m)
+	}
+	if got.Checks["model_Qwen4-35B-A3B-Spark"] != "error: bad_request" {
+		t.Errorf("checks = %v, want the probe-chat key next to the new field", got.Checks)
+	}
+	if got.Window == nil || got.Window.Declared != 0 || got.Window.Tokens != 0 || got.Window.Reason != "not_listed" ||
+		!slices.Equal(got.Window.ServedModels, []string{"harrier-oss-v1-0.6b"}) {
+		t.Errorf("window = %+v, want no window, not_listed, with the served list", got.Window)
+	}
+	if !slices.Contains(router.seen(), "POST /v1/chat/completions Qwen4-35B-A3B-Spark") {
+		t.Errorf("the chat request was not sent with the row's model: %v", router.seen())
+	}
+}
+
+// A serving row: one chat and one embed request, both ok, no served list, and
+// the chat row's window as its server reports it next to the declared one.
+func TestBackendTestModelsServingRow(t *testing.T) {
+	srv := newModelStandIn(t, "openai", []string{"qwen3"}, []string{"qwen3-embedding"})
+	srv.propsNCtx["qwen3"] = 24576
+	chat := chatRow("chat", srv.URL(), backends.ProtocolOpenAI, "qwen3")
+	chat.NumCtx = 16384
+	embedRow := backends.Backend{ID: "embed", Name: "embed", Host: srv.URL(), Protocol: backends.ProtocolOpenAI,
+		Trust: backends.TrustFull, Enabled: true, Roles: []string{backends.RoleEmbed, backends.RoleDreamEmbed},
+		ModelMap: map[string]backends.ModelSpec{"default": {Model: "qwen3-embedding"}}}
+	bp := standInPool(chat, embedRow)
+
+	got := probeManage(t, bp, nil, map[string]any{"action": "backend-test", "id": "chat", "data": map[string]any{"probe": "models"}})
+	if len(got.Models) != 1 || got.Models[0].Check != "ok" || got.Models[0].Served != nil {
+		t.Errorf("chat models = %+v", got.Models)
+	}
+	if got.Window == nil || got.Window.Declared != 16384 || got.Window.Tokens != 24576 || got.Window.Source != backends.WindowSourceLlamaCpp {
+		t.Errorf("window = %+v, want declared 16384 next to the server's 24576", got.Window)
+	}
+
+	got = probeManage(t, bp, nil, map[string]any{"action": "backend-test", "id": "embed", "data": map[string]any{"probe": "models"}})
+	if len(got.Models) != 1 || got.Models[0].Kind != "embed" || got.Models[0].Check != "ok" ||
+		!slices.Equal(got.Models[0].Roles, []string{backends.RoleEmbed, backends.RoleDreamEmbed}) {
+		t.Errorf("embed models = %+v", got.Models)
+	}
+	if got.Window != nil {
+		t.Errorf("an embed row has no chat window: %+v", got.Window)
+	}
+	if !slices.Contains(srv.seen(), "POST /v1/embeddings qwen3-embedding") {
+		t.Errorf("no embedding request with the row's model: %v", srv.seen())
+	}
+
+	// The plain test is what it was: reachability, no model request.
+	before := len(srv.seen())
+	got = probeManage(t, bp, nil, map[string]any{"action": "backend-test", "id": "chat"})
+	if got.Models != nil || got.Window != nil || len(srv.seen()) != before+1 {
+		t.Errorf("plain backend-test changed: %+v, requests %v", got, srv.seen()[before:])
+	}
+}
+
+// probe "window" on an UNSAVED spec, the seed's question before it writes the
+// chat row. On the ollama wire a model Ollama has not loaded names no window:
+// the probe loads it with the one-token chat a first call would send — with
+// no num_ctx, so Ollama runs its own default — and reads /api/ps again.
+func TestBackendTestWindowOfAnUnsavedOllamaSpec(t *testing.T) {
+	ollama := newModelStandIn(t, "ollama", []string{"qwen3:latest"}, nil)
+	ollama.runCtx = 4096
+	got := probeManage(t, standInPool(), nil, map[string]any{"action": "backend-test", "data": map[string]any{
+		"probe": "window", "base_url": ollama.URL(), "protocol": "ollama",
+		"model_map": map[string]any{"default": map[string]any{"model": "qwen3"}},
+	}})
+	if got.Failure != "" || got.Model != "qwen3" || got.Window == nil {
+		t.Fatalf("answer = %+v", got)
+	}
+	if got.Window.Tokens != 4096 || got.Window.Source != backends.WindowSourceOllamaPS || got.Window.Limit != 40960 {
+		t.Errorf("window = %+v, want 4096 from /api/ps with the trained 40960 as the limit", got.Window)
+	}
+	if got.Check != "ok" {
+		t.Errorf("check = %q, want the loading chat's outcome", got.Check)
+	}
+	if sent := ollama.numCtxSent(); len(sent) != 1 || sent[0] != 0 {
+		t.Errorf("num_ctx sent with the loading chat = %v, want none (Ollama's own default is what is read)", sent)
+	}
+
+	// A Modelfile window is read without loading anything.
+	ollama2 := newModelStandIn(t, "ollama", []string{"qwen3:latest"}, nil)
+	ollama2.modelfileNumCtx["qwen3:latest"] = 16384
+	got = probeManage(t, standInPool(), nil, map[string]any{"action": "backend-test", "data": map[string]any{
+		"probe": "window", "base_url": ollama2.URL(), "protocol": "ollama",
+		"model_map": map[string]any{"default": map[string]any{"model": "qwen3"}},
+	}})
+	if got.Window == nil || got.Window.Tokens != 16384 || got.Window.Source != backends.WindowSourceOllamaRun || got.Check != "" {
+		t.Errorf("answer = %+v, want the Modelfile's 16384 and no chat", got)
+	}
+	if slices.ContainsFunc(ollama2.seen(), func(s string) bool { return strings.HasPrefix(s, "POST /api/chat") }) {
+		t.Errorf("a chat was sent although the Modelfile names the window: %v", ollama2.seen())
+	}
+
+	// A model Ollama does not have: not served, with what it has, no chat.
+	got = probeManage(t, standInPool(), nil, map[string]any{"action": "backend-test", "data": map[string]any{
+		"probe": "window", "base_url": ollama2.URL(), "protocol": "ollama",
+		"model_map": map[string]any{"default": map[string]any{"model": "qwen9"}},
+	}})
+	if got.Window == nil || got.Window.Tokens != 0 || got.Window.Reason != "not_served" ||
+		!slices.Equal(got.Window.ServedModels, []string{"qwen3:latest"}) {
+		t.Errorf("answer = %+v, want not_served with the served list", got)
+	}
+}
+
+// probe "window" of a pool row, and the operator floor next to it.
+func TestBackendTestWindowOfARowCarriesTheFallback(t *testing.T) {
+	srv := newModelStandIn(t, "openai", []string{"m"}, nil)
+	srv.maxModelLen["m"] = 32768
+	bp := standInPool(chatRow("chat", srv.URL(), backends.ProtocolOpenAI, "m"))
+	cfg := config.NewStore(&config.Config{Pool: config.PoolConfig{ExternalNumCtxFallback: 8192}})
+	got := probeManage(t, bp, cfg, map[string]any{"action": "backend-test", "id": "chat", "data": map[string]any{"probe": "window"}})
+	if got.Window == nil || got.Window.Tokens != 32768 || got.Window.Source != backends.WindowSourceModelList || got.Window.Fallback != 8192 {
+		t.Errorf("window = %+v, want 32768 from /v1/models and the 8192 fallback", got.Window)
+	}
+	got = probeManage(t, bp, nil, map[string]any{"action": "backend-test", "id": "nope", "data": map[string]any{"probe": "window"}})
+	if got.Failure != "backend not found" {
+		t.Errorf("unknown id: %+v", got)
+	}
+}
+
+// The create/update warning (#701 point 3): a row that serves synthesis
+// without a window, where nothing resolves one, is named.
+func TestWindowlessSynthesisWarning(t *testing.T) {
+	h := NewManageHandler(nil, nil, nil, nil, nil, nil, nil, nil)
+	ctx := context.Background()
+	row := chatRow("chat-primary", "http://gpu:8000", backends.ProtocolOpenAI, "m")
+	if w := h.windowlessSynthesisWarning(ctx, &row); !strings.Contains(w, "chat-primary") || !strings.Contains(w, "synthesis failed") ||
+		!strings.Contains(w, "num_ctx") {
+		t.Errorf("warning = %q", w)
+	}
+	declared := row
+	declared.NumCtx = 32768
+	openrouter := row
+	openrouter.ProviderClass = backends.ProviderOpenRouter
+	embedOnly := row
+	embedOnly.Roles = []string{backends.RoleEmbed}
+	translateOnly := row
+	translateOnly.Roles = []string{backends.RoleTranslate, backends.RoleChat}
+	for name, b := range map[string]backends.Backend{"declared": declared, "openrouter": openrouter, "embed": embedOnly, "no synthesis role": translateOnly} {
+		if w := h.windowlessSynthesisWarning(ctx, &b); w != "" {
+			t.Errorf("%s: warning %q, want none", name, w)
+		}
+	}
+	floored := NewManageHandler(nil, config.NewStore(&config.Config{Pool: config.PoolConfig{ExternalNumCtxFallback: 8192}}), nil, nil, nil, nil, nil, nil)
+	if w := floored.windowlessSynthesisWarning(ctx, &row); w != "" {
+		t.Errorf("with pool.external_num_ctx_fallback set: warning %q, want none", w)
+	}
+}
+
+func TestEmbedCheckNamesCtxsOwnRefusal(t *testing.T) {
+	if got := embedCheck(nil, ""); got != "ok" {
+		t.Errorf("nil: %q", got)
+	}
+	short := errors.New("embed: embedding too short: got 384, need >= 1024")
+	if got := embedCheck(short, ""); got != "error: server_fault: embed: embedding too short: got 384, need >= 1024" {
+		t.Errorf("own refusal: %q", got)
+	}
+	if got := embedCheck(errAdmitterNotWired, ""); got != "error: dispatch admitter not wired" {
+		t.Errorf("no admitter: %q", got)
+	}
+}

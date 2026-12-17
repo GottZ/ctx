@@ -34,6 +34,7 @@ import (
 	"github.com/GottZ/ctx/internal/auth"
 	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/config"
+	"github.com/GottZ/ctx/internal/dispatch"
 	"github.com/GottZ/ctx/internal/sealbox"
 	"github.com/GottZ/ctx/internal/settings"
 	"github.com/GottZ/ctx/internal/store"
@@ -53,6 +54,11 @@ type seedHarness struct {
 	bp   *backends.Pool
 	srv  *httptest.Server
 	ctx  context.Context
+	// cfg and adm are the installation's settings and dispatch admitter: the
+	// window and model probes of backend-test are admitted wire calls, and a
+	// question is synthesized with the settings a query takes (#701).
+	cfg *config.Store
+	adm *dispatch.Dispatcher
 }
 
 // newSeedHarness builds the installation. sealboxKey "" is the unconfigured
@@ -117,6 +123,9 @@ func newSeedHarness(t *testing.T, sealboxKey string, tenantAdmin bool) *seedHarn
 
 	reload := func(ctx context.Context) error { return settings.Reload(ctx, pool, cfgStore) }
 	mh := NewManageHandler(pool, cfgStore, nil, bp, nil, reload, nil, nil)
+	adm := dispatch.New(nil, dispatch.DefaultSettings())
+	t.Cleanup(adm.Close)
+	mh.SetAdmitter(adm)
 	r := chi.NewRouter()
 	r.Use(func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, rq *http.Request) {
@@ -129,7 +138,7 @@ func newSeedHarness(t *testing.T, sealboxKey string, tenantAdmin bool) *seedHarn
 	srv := httptest.NewServer(r)
 	t.Cleanup(srv.Close)
 
-	return &seedHarness{t: t, pool: pool, bp: bp, srv: srv, ctx: ctx}
+	return &seedHarness{t: t, pool: pool, bp: bp, srv: srv, ctx: ctx, cfg: cfgStore, adm: adm}
 }
 
 // specFile writes a SeedSpec to a 0600 temp file and returns its path.
