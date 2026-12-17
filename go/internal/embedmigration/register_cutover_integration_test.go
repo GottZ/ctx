@@ -18,6 +18,7 @@ import (
 	"testing"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/pgvector/pgvector-go"
 
@@ -110,6 +111,14 @@ func TestCheckStoredVectorsHoldsAcrossACutover(t *testing.T) {
 	})
 	if !db.fired {
 		t.Fatal("precondition: the swap did not run beside the look")
+	}
+	// The swap waited for the look's ACCESS SHARE lock until its own
+	// lock_timeout: any other failure of the swap also leaves the vectors in
+	// embedding, and the check below would pass without the lock (issue #650
+	// point 13).
+	var pgErr *pgconn.PgError
+	if !errors.As(db.swapErr, &pgErr) || pgErr.Code != "55P03" {
+		t.Fatalf("swap error = %v, want lock_timeout (55P03) while the look holds ACCESS SHARE", db.swapErr)
 	}
 	if !errors.Is(err, embedmigration.ErrModelHasStoredVectors) {
 		t.Fatalf("CheckStoredVectors = %v, want ErrModelHasStoredVectors: the model's vectors are stored (in embedding_old after the swap committed, in embedding if it waited)", err)
