@@ -17,6 +17,7 @@ import (
 	"github.com/GottZ/ctx/internal/embedcache"
 	"github.com/GottZ/ctx/internal/embedmigration"
 	"github.com/GottZ/ctx/internal/llm"
+	"github.com/GottZ/ctx/internal/llmlog"
 	"github.com/GottZ/ctx/internal/pgxdb"
 	"github.com/GottZ/ctx/internal/store"
 	"github.com/jackc/pgx/v5"
@@ -1085,6 +1086,14 @@ func (s *Scheduler) migrateSingle(ctx context.Context, tx pgx.Tx, run *migrateRu
 			r.fate = fateDeferred // the cycle halted beside this call
 			return nil
 		}
+		if taken := unitTaken(attempts); taken != "" {
+			// The dispatcher took the unit (issue #661): the block waits for
+			// a later cycle as the blocks of a list whose unit was taken do
+			// (migrateList) — no memo, no failed count.
+			slog.Info("scheduler: embed migration single aborted — the block waits for a later cycle", "block_id", r.id, "class", taken, "error", err)
+			r.fate = fateDeferred
+			return nil
+		}
 		fate, werr := s.migrateWireFailure(ctx, tx, cfg, mig, r.id, err)
 		r.fate = fate
 		if fate == fateSkipped || fate == fateFailed {
@@ -1118,6 +1127,26 @@ func (s *Scheduler) migrateSingle(ctx context.Context, tx pgx.Tx, run *migrateRu
 		r.logDone = func() { slog.Info("scheduler: embedding migrated", "block_id", id, "model", servedModel) }
 	}
 	return nil
+}
+
+// unitTaken names the dispatcher's abort that ended a single's embed walk:
+// "preempted" (its unit went to interactive work) or "reaped" (the unit
+// outlived lease_max_age); "" when the walk ended otherwise. EmbedChain makes
+// such an attempt the walk's last (the §4.4c abort rule). It is no failure of
+// the block, whether the unit was taken in flight or while it waited idle for
+// a retry after a failed list: the round's guard hands its units out without
+// reading their state (txGuardAdmitter), and an idle unit of a later retry is
+// the youngest background lease of its target, the first one a preempt takes
+// (issue #661). Both arms defer the block on it.
+func unitTaken(attempts []embedcache.WireAttempt) string {
+	if len(attempts) == 0 {
+		return ""
+	}
+	switch c := attempts[len(attempts)-1].Class; c {
+	case llmlog.AbortPreempted, llmlog.AbortReaped:
+		return c
+	}
+	return ""
 }
 
 // migrateBeforeCommitHook, when set (tests), runs in a round's transaction
