@@ -118,6 +118,11 @@ var (
 	// classProvenanceProtected — the write would overwrite a block carrying a
 	// derived provenance object (I7/S3). 403 for the same reason.
 	classProvenanceProtected = rejectClass{http.StatusForbidden, "provenance_protected"}
+	// classPackProtected — the write would overwrite, delete, re-type or
+	// supersede a block carrying the pack mark (migration 204). 403 for the
+	// same reason: the payload is well-formed, the
+	// caller is simply not authorised for a block an operator imported.
+	classPackProtected = rejectClass{http.StatusForbidden, "pack_protected"}
 	// classReservedMetadata — the write carries the derived layer's provenance
 	// key in its own metadata (I7/S3, second half). 403, and deliberately NOT a
 	// silent strip: a client that believes it wrote provenance and got a 200

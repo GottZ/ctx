@@ -129,6 +129,15 @@ var catalogPatterns = []string{
 // and an arm window slot (a property of every damped type, not of this factor).
 const sessionDigestDamping = 0.8
 
+// packDamping is 0.8 for the same reason sessionDigestDamping is (M196's
+// measurement, above), and it is deliberately NOT re-swept here: an imported
+// pack block is foreign text an operator filed, so it has to stay visible
+// (excluded would make the import useless) and it must not displace a block a
+// person wrote. 0.8 is the highest factor at which no foreign block took a
+// first-party block's place in the first five. Without intent patterns, for
+// the same measured reason: a lifted type leaves the damping entirely.
+const packDamping = 0.8
+
 // toolEvidenceDamping is sharper than auditTrailDamping: the tool-index
 // population grows with every compaction and is near-duplicate BY
 // CONSTRUCTION. toolOverviewDamping is milder because the overview axis is
@@ -139,10 +148,10 @@ const (
 	toolOverviewDamping = 0.35
 )
 
-// builtinPolicies returns fresh copies of the twelve builtin type policies (the
-// four M035 enum classes + the issue/comment workflow types, Welle I-C +
+// builtinPolicies returns fresh copies of the thirteen builtin type policies
+// (the four M035 enum classes + the issue/comment workflow types, Welle I-C +
 // checkpoint, M107 + the two tool-evidence axes, M136 + the two derived
-// knowledge layers, M143 + session-digest, M196). Fresh
+// knowledge layers, M143 + session-digest, M196 + pack, M204). Fresh
 // slices per call: Policies end up in immutable
 // Sets — shared backing arrays between generations would let one Set's
 // consumer observe another's mutation.
@@ -510,6 +519,54 @@ func builtinPolicies() []Policy {
 			Digest:   DigestPolicy{Include: false},
 			Overview: OverviewPolicy{Include: false},
 			Parent:   ParentPolicy{Mode: ParentModeNone},
+			Classify: ClassifyRules{Priority: DefaultClassifyPriority},
+		},
+		// ── Imported foreign blocks (M204) ────────
+		// pack: a block an operator imported from another instance — runbooks,
+		// notes, procedures somebody else wrote. It is knowledge in THIS
+		// instance and it is foreign text at the same time, so it carries the
+		// whole trust model on its own type instead of sharing
+		// `knowledge` with what a person here wrote:
+		//
+		//   damped 0.8, no intent patterns — visible (excluded would make the
+		//   import useless), never lifting above first-party text (see
+		//   packDamping).
+		//   untrusted=true — the block's content was shaped by whoever wrote
+		//   the pack, exactly the tool-evidence reasoning: summarising
+		//   attacker-shapable text does not launder it, so the synthesis prompt
+		//   frames it and the read surfaces mark it.
+		//   guard/dream/digest/overview all off — imported text must neither
+		//   archive a block a person wrote nor shape the dream graph or the
+		//   topic map, and a pack is regenerated wholesale, not deduplicated.
+		//   parent.mode none — a pack block has no structural parent.
+		//   write.internal_only=true — the REGISTRY half of the write lock: a
+		//   client that could name the type would own a corpus channel that
+		//   never enters the dedup queue and never gets archived, and it could
+		//   dress its own text as an imported block. The claim gate answers
+		//   422 reserved_type (stage_gates.go), and NarrowingViolation refuses
+		//   a tenant overlay that drops the flag (N11) — a tenant admin cannot
+		//   switch the unclaimability off.
+		//   no classify rule — a block becomes a pack only when its writer
+		//   names the type. A title rule would file blocks a person wrote as
+		//   foreign, and a re-type back would leave untrusted_origin on them
+		//   for good (174); pack blocks are named by the import path.
+		//
+		// The type is additive: no existing type changes, and the migration
+		// half (204) inserts the same config as a row so the registry reload
+		// keeps it — TestRegistryGolden_Integration diffs the two.
+		{
+			Name: "pack", Scope: globalScope, Builtin: true,
+			Retrieval: RetrievalPolicy{
+				Kind:          RetrievalDamped,
+				DampingFactor: packDamping,
+				Untrusted:     true,
+			},
+			Guard:    GuardPolicy{Check: false, Candidate: false, Mode: GuardModeArchive, Candidates: GuardCandidatesAll},
+			Dream:    DreamPolicy{Linkable: false},
+			Digest:   DigestPolicy{Include: false},
+			Overview: OverviewPolicy{Include: false},
+			Parent:   ParentPolicy{Mode: ParentModeNone},
+			Write:    WritePolicy{InternalOnly: true},
 			Classify: ClassifyRules{Priority: DefaultClassifyPriority},
 		},
 	}

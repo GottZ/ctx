@@ -66,8 +66,9 @@ func InsertChunk(ctx context.Context, pool *pgxpool.Pool, sourceID string, chunk
 	}
 	sens, metadata, _ := ApplyWriteDetector(content, SensitivityWrite{}, metadata)
 	// The guard's keys are not the caller's (stripGuardKeys, issue #238); a
-	// rewrite of the chunk keeps the stored ones (keptGuardKeysSQL).
-	metadata = stripGuardKeys(metadata)
+	// rewrite of the chunk keeps the stored ones (keptGuardKeysSQL). The pack
+	// mark is the server's as well (stripPackKeys, migration 204).
+	metadata = stripPackKeys(stripGuardKeys(metadata))
 
 	insertCols := "category, tags, title, content, metadata, scope, source_id, chunk_index, lifecycle_state"
 	selectVals := "$1::text, $2::text[], $3::text, $4::text, $5::jsonb, $6::text, $7::uuid, $8::int, 'chunk'"
@@ -113,6 +114,13 @@ func InsertChunk(ctx context.Context, pool *pgxpool.Pool, sourceID string, chunk
 	var b *Block
 	err := pgxdb.Write(ctx, pool, pgxdb.At("store: insert chunk"), func(tx pgx.Tx) error {
 		if err := holdRequestKey(ctx, tx); err != nil { // issue #555
+			return err
+		}
+		// A chunk insert/upsert is a client write onto the block identity
+		// (category, title, scope); an archived pack block still owns that
+		// identity even though the partial unique index no longer covers it.
+		// Same probe (and convention shortcut) as UpsertBlock's INSERT half.
+		if err := guardPackInsertPath(ctx, tx, category, title, scope); err != nil {
 			return err
 		}
 		b = &Block{}

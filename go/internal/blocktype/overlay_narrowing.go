@@ -11,7 +11,7 @@ import (
 // '_global' — may only NARROW the '_global' base policy of the same name.
 // Widening is refused at the write path.
 //
-// The rule is exactly the ten axes listed below, and no more. It does NOT say
+// The rule is exactly the eleven axes listed below, and no more. It does NOT say
 // "a tenant can never widen anything": the axes outside the list (the full
 // enumeration is under WHAT IS DELIBERATELY NOT AN AXIS) stay freely
 // overlayable in BOTH directions — a dream.link_classes allowlist can be
@@ -72,6 +72,14 @@ import (
 //	N10 retrieval.intent_patterns   a pattern LIFTS the damping to 1.0 for a
 //	                                matching query (rrf.MatchesAny), so a new
 //	                                pattern widens N9 without touching it
+//	N11 write.internal_only         the registry half of the write lock: a
+//	                                type marked write.internal_only is one no
+//	                                client may claim (422 reserved_type). An
+//	                                overlay that drops the flag makes the type
+//	                                claimable again, so a tenant admin could
+//	                                hand its keys a corpus channel the server
+//	                                reserved for itself — `pack` (M204), an
+//	                                imported foreign block, is exactly that.
 //
 // WHAT IS DELIBERATELY NOT AN AXIS. guard.mode, guard.candidates, the guard
 // thresholds, dream.link_classes, parent.*, workflow.*, structural_link_classes
@@ -108,7 +116,7 @@ func BuiltinPolicy(name string) (Policy, bool) {
 // base, as a message carrying the field path and both values. Empty string =
 // overlay only narrows (or matches) the base and is admissible.
 //
-// Order is N1..N10 as documented above; the first violation is reported, the
+// Order is N1..N11 as documented above; the first violation is reported, the
 // same shape validatePolicy uses for its cross-field rules.
 func NarrowingViolation(base, overlay Policy) string {
 	for _, c := range []struct {
@@ -129,6 +137,12 @@ func NarrowingViolation(base, overlay Policy) string {
 			base.Retrieval.ShadowMeasurable, overlay.Retrieval.ShadowMeasurable},
 		{"retrieval.policy", !retrievalNarrows(base.Retrieval.Kind, overlay.Retrieval.Kind),
 			base.Retrieval.Kind, overlay.Retrieval.Kind},
+		// N11, the same shape as untrusted: TRUE is the narrow value here as
+		// well. write.internal_only marks a type the server writes and no
+		// client may claim (422 reserved_type); dropping it hands the type
+		// back to every key of the tenant.
+		{"write.internal_only", base.Write.InternalOnly && !overlay.Write.InternalOnly,
+			base.Write.InternalOnly, overlay.Write.InternalOnly},
 	} {
 		if c.widened {
 			return fmt.Sprintf("%s: a tenant overlay may only narrow the '%s' base (base=%v, overlay=%v)",

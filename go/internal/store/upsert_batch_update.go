@@ -128,7 +128,7 @@ func lockBatchUpdate(ctx context.Context, tx pgx.Tx, u *blockUpdate, held []stri
 		args := append(slices.Clone(u.args), held)
 		err = tx.QueryRow(ctx, fmt.Sprintf(
 			`SELECT id::text, scope, category, title, %s FROM context_blocks
-			  WHERE id = $%d AND scope = ANY($%d::text[]) AND NOT is_archived AND `+notDerivedSQL+`%s AND scope = ANY($%d::text[])
+			  WHERE id = $%d AND scope = ANY($%d::text[]) AND NOT is_archived AND `+notServerMarkedSQL+`%s AND scope = ANY($%d::text[])
 			  FOR NO KEY UPDATE`,
 			u.changedSQL(), u.idIdx, u.scopeIdx, u.pinSQL(), len(args)), args...,
 		).Scan(&rowID, &ident.scope, &ident.category, &ident.title, &changed)
@@ -141,7 +141,7 @@ func lockBatchUpdate(ctx context.Context, tx pgx.Tx, u *blockUpdate, held []stri
 		}
 		err = tx.QueryRow(ctx,
 			`SELECT id::text, scope, category, title, content, sensitivity FROM context_blocks
-			  WHERE id = $1 AND scope = ANY($2::text[]) AND NOT is_archived AND `+notDerivedSQL+pin+` AND scope = ANY($3::text[])
+			  WHERE id = $1 AND scope = ANY($2::text[]) AND NOT is_archived AND `+notServerMarkedSQL+pin+` AND scope = ANY($3::text[])
 			  FOR NO KEY UPDATE`, args...,
 		).Scan(&rowID, &ident.scope, &ident.category, &ident.title, &content, &sens)
 	}
@@ -205,17 +205,19 @@ func lockBatchUpdate(ctx context.Context, tx pgx.Tx, u *blockUpdate, held []stri
 // and finds it where it is.
 func batchUpdateMiss(ctx context.Context, tx pgx.Tx, u *blockUpdate, held []string) error {
 	var scope string
-	var notDerived bool
+	var notDerived, notPack bool
 	var updatedAt time.Time
 	err := tx.QueryRow(ctx,
-		`SELECT scope, `+notDerivedSQL+`, updated_at FROM context_blocks
+		`SELECT scope, `+notDerivedSQL+`, `+notPackSQL+`, updated_at FROM context_blocks
 		  WHERE id = $1 AND scope = ANY($2::text[]) AND NOT is_archived`,
-		u.id, u.writeScopes).Scan(&scope, &notDerived, &updatedAt)
+		u.id, u.writeScopes).Scan(&scope, &notDerived, &notPack, &updatedAt)
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):
 		return ErrBlockNotFound
 	case err != nil:
 		return fmt.Errorf("store: upsert block batch: update target: %w", err)
+	case !notPack:
+		return ErrPackProtected
 	case !notDerived:
 		return ErrProvenanceProtected
 	case !slices.Contains(held, scope):

@@ -435,6 +435,10 @@ func provenanceRejectOr(err error, fallback *writeReject) *writeReject {
 	if rej := writeConflictReject(err); rej != nil {
 		return rej
 	}
+	if errors.Is(err, store.ErrPackProtected) {
+		return classPackProtected.reject(
+			"block carries a pack mark — an imported block is written by the import path, not by a client")
+	}
 	if errors.Is(err, store.ErrProvenanceProtected) {
 		return classProvenanceProtected.reject(
 			"block carries derived provenance — a client write cannot replace its content or metadata")
@@ -453,6 +457,12 @@ func provenanceRejectOr(err error, fallback *writeReject) *writeReject {
 func derivativeTargetReject(target *store.Block) *writeReject {
 	if _, derivative := target.Metadata[derived.MetadataKey]; derivative {
 		return provenanceRejectOr(store.ErrProvenanceProtected, nil)
+	}
+	// A pack block is the second server-marked target (migration 204): a card
+	// that promised an update or an archive of it could only be refused at
+	// confirm, with the token spent.
+	if _, packed := target.Metadata[store.PackNameKey]; packed {
+		return provenanceRejectOr(store.ErrPackProtected, nil)
 	}
 	return nil
 }

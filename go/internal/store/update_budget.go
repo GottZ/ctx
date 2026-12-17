@@ -47,7 +47,7 @@ func (u blockUpdate) charge(ctx context.Context, tx pgx.Tx, budget *WriteBudget)
 	var changed bool
 	err := tx.QueryRow(ctx, fmt.Sprintf(
 		`SELECT %s FROM context_blocks
-		  WHERE id = $%d AND scope = ANY($%d::text[]) AND NOT is_archived AND `+notDerivedSQL+`%s
+		  WHERE id = $%d AND scope = ANY($%d::text[]) AND NOT is_archived AND `+notServerMarkedSQL+`%s
 		  FOR NO KEY UPDATE`,
 		u.changedSQL(), u.idIdx, u.scopeIdx, u.pinSQL()), u.args...).Scan(&changed)
 	if errors.Is(err, pgx.ErrNoRows) {

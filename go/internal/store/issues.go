@@ -242,7 +242,7 @@ func InsertIssueBlock(ctx context.Context, tx pgx.Tx, f IssueFields, writableSco
 	if err != nil {
 		return nil, err
 	}
-	meta := stripGuardKeys(f.Metadata) // the guard's keys are not the caller's (issue #238)
+	meta := stripPackKeys(stripGuardKeys(f.Metadata)) // the guard's and the pack mark's keys are not the caller's (issue #238, migration 204)
 	if meta == nil {
 		meta = map[string]any{}
 	}
@@ -252,6 +252,18 @@ func InsertIssueBlock(ctx context.Context, tx pgx.Tx, f IssueFields, writableSco
 		tags = []string{}
 	}
 	title := fmt.Sprintf("#L%d %s", seq, f.Title)
+	// The fresh insert must not take the (category, title, scope) slot of
+	// a derivative or of a pack block, live or archived — the partial unique
+	// index only covers live rows, so an archived block would otherwise let a
+	// client issue plant itself on the slot a re-import or the derived layer
+	// owns. guardInsertPath (provenance) + guardPackInsertPath (pack) are the
+	// same pair UpsertBlock's INSERT half carries.
+	if err := guardInsertPath(ctx, tx, provenanceIdentity{}, false, IssueTypeName, title, f.Scope); err != nil {
+		return nil, err
+	}
+	if err := guardPackInsertPath(ctx, tx, IssueTypeName, title, f.Scope); err != nil {
+		return nil, err
+	}
 	var status any
 	if f.Status != "" {
 		status = f.Status
@@ -316,7 +328,7 @@ func InsertCommentBlock(ctx context.Context, tx pgx.Tx, parentID string, f Comme
 	if m := issuePrefixRe.FindStringSubmatch(parentTitle); m != nil {
 		prefix = m[1]
 	}
-	meta := stripGuardKeys(f.Metadata) // the guard's keys are not the caller's (issue #238)
+	meta := stripPackKeys(stripGuardKeys(f.Metadata)) // the guard's and the pack mark's keys are not the caller's (issue #238, migration 204)
 	if meta == nil {
 		meta = map[string]any{}
 	}
@@ -513,7 +525,7 @@ func UpdateIssueBlock(ctx context.Context, tx pgx.Tx, id string, u IssueUpdate, 
 		set2.bind("tags = %s", u.Tags)
 	}
 	if u.Metadata != nil {
-		set2.bind("metadata = metadata || %s::jsonb", stripGuardKeys(u.Metadata)) // issue #238
+		set2.bind("metadata = metadata || %s::jsonb", stripPackKeys(stripGuardKeys(u.Metadata))) // issue #238, migration 204
 	}
 	if len(set2.clauses) == 0 {
 		return nil, fmt.Errorf("store: update issue: no fields to update")

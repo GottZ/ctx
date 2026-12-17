@@ -88,11 +88,12 @@ type storeRequest struct {
 
 // parentNotLinkableMsg is the ONE answer to every parent_id this route cannot
 // hang a block under — unknown id, archived block, block in another scope,
-// malformed uuid, and the write's own identity — and it is deliberately the same
-// sentence for all five: told apart, they would answer "does this uuid exist"
-// and "is it yours" for any id a caller cares to try. It is the /api/store
-// wording of the rule the issue arms keep with their uniform 404
-// (store.ErrLinkScopeViolation, structlinks.go).
+// malformed uuid, a marked pack block (parent_id is ON DELETE CASCADE, so a
+// pack purge must not carry a client block with it) and the write's own
+// identity — and it is deliberately the same sentence for all of them: told
+// apart, they would answer "does this uuid exist" and "is it yours" for any id
+// a caller cares to try. It is the /api/store wording of the rule the issue
+// arms keep with their uniform 404 (store.ErrLinkScopeViolation, structlinks.go).
 const parentNotLinkableMsg = "parent_id: no parent of this write's scope with that id — unknown, " +
 	"archived, foreign-scope, malformed and self-referencing ids answer alike, so the field is no " +
 	"existence oracle"
@@ -313,11 +314,12 @@ func (h *StoreHandler) reject(w http.ResponseWriter, ctx context.Context, ar *au
 // hang under.
 //
 // It answers the routine refusals — a typo, a parent in another scope, an
-// archived one — before the write's transaction takes its scope lock and row
+// archived one, a marked pack block (store.ParentLinkable refuses the mark too)
+// — before the write's transaction takes its scope lock and row
 // locks. It grants nothing: the transaction checks the parent again, locked
 // (upsertStoreBlockWithParent), and store.ParentLinkable answers unknown,
-// archived, foreign-scope, malformed and self-referencing ids with ONE error,
-// so the pre-check cannot become an existence oracle either. The
+// archived, foreign-scope, malformed, marked-pack and self-referencing ids with
+// ONE error, so the pre-check cannot become an existence oracle either. The
 // self-reference is why it takes the whole request: (category, title, scope)
 // is the upsert key, so a parent carrying that identity IS the row this write
 // is about, and only a check that knows both can refuse it before the upsert.
@@ -341,7 +343,7 @@ func parentPreflight(ctx context.Context, pool *pgxpool.Pool, req storeRequest, 
 // the halves of a block batch — store.UpsertBlocks with this one item and no
 // budget (a single store books after its commit, as it always has). The
 // transaction locks the parent FOR SHARE and checks it again (unknown,
-// archived, another scope, the write's own identity), refuses a parent that
+// archived, another scope, a marked pack block, the write's own identity), refuses a parent that
 // would close a parent cycle (store.LinkBlockParent), and links through
 // store.PutBlockParent, the ONE parent_id write path. Any refusal is
 // store.ErrLinkScopeViolation and writes nothing (issue #211): until then the
@@ -446,17 +448,17 @@ func contains(slice []string, val string) bool {
 // manage delete and guard-resolve all use it, so a key can mutate exactly the
 // scopes this formula yields. The formula (078, E4b) is:
 //
-//	[home_scope] ∪ (write_scopes ∩ (allowed_scopes ∪ {home_scope})) ∪ {shared-if-allowed}
+//		[home_scope] ∪ (write_scopes ∩ (allowed_scopes ∪ {home_scope})) ∪ {shared-if-allowed}
 //
-//   - home_scope is always writable and always element [0] (the minimal view, never
-//     empty) — a read-only grant never widens it (v4.0.1 line).
-//   - 'shared' stays writable only when it is in allowed_scopes (the collaboration
-//     scope of the default tenant) — unchanged from pre-078.
-//   - write_scopes widen the set, but ONLY intersected with what the key may READ
-//     (allowed ∪ home). This is enforcement path (b) of the double invariant: a
-//     write_scope left STALE by a later allowed_scopes shrink falls out of the
-//     intersection HERE — fail-closed at one eval point, not re-checked at N write
-//     sites. Other allowed_scopes with no matching write_scope stay read-only.
+//	  - home_scope is always writable and always element [0] (the minimal view, never
+//	    empty) — a read-only grant never widens it (v4.0.1 line).
+//	  - 'shared' stays writable only when it is in allowed_scopes (the collaboration
+//	    scope of the default tenant) — unchanged from pre-078.
+//	  - write_scopes widen the set, but ONLY intersected with what the key may READ
+//	    (allowed ∪ home). This is enforcement path (b) of the double invariant: a
+//	    write_scope left STALE by a later allowed_scopes shrink falls out of the
+//	    intersection HERE — fail-closed at one eval point, not re-checked at N write
+//	    sites. Other allowed_scopes with no matching write_scope stay read-only.
 //
 // A narrowed request (Achse 02 C-1) writes exactly its narrowing's write
 // scope and nothing else: its set is Narrowed.Writable ([Write], or empty

@@ -418,17 +418,29 @@ func lockSupersedesPair(ctx context.Context, tx pgx.Tx, category, title, scope, 
 		return supersedesTarget{}, "", fmt.Errorf("store: supersedes: lock source: %w", err)
 	}
 
+	var packed bool
 	err = tx.QueryRow(ctx,
-		`SELECT type_name, lifecycle_state = 'chunk' OR (source_id IS NOT NULL AND chunk_index IS NOT NULL)
+		`SELECT type_name, lifecycle_state = 'chunk' OR (source_id IS NOT NULL AND chunk_index IS NOT NULL),
+		        COALESCE(metadata ? '`+packNameKey+`', false)
 		   FROM context_blocks
 		  WHERE id = $1::uuid AND scope = $2 AND NOT is_archived
 		  FOR NO KEY UPDATE`,
-		tgt.id, scope).Scan(&tgt.typeName, &tgt.chunk)
+		tgt.id, scope).Scan(&tgt.typeName, &tgt.chunk, &packed)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return supersedesTarget{}, "", ErrSupersedesTarget
 	}
 	if err != nil {
 		return supersedesTarget{}, "", fmt.Errorf("store: supersedes: lock target: %w", err)
+	}
+	// A block that came out of a pack is not supersedable by a client
+	// (migration 204): the declaration would settle a
+	// foreign, imported block as replaced by client text, and the reconcile
+	// would mark it a snapshot. Refused here, inside the same transaction that
+	// locked the row, so the class is the store's and every surface answers
+	// 403 pack_protected — the type's dream.linkable=false refuses it too, but
+	// as a 422 about the type rather than about the mark.
+	if packed {
+		return supersedesTarget{}, "", ErrPackProtected
 	}
 	if tgt.id == sourceID {
 		return supersedesTarget{}, "", ErrSupersedesTarget

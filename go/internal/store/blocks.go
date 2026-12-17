@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/GottZ/ctx/internal/backends"
@@ -454,6 +455,80 @@ func stripGuardKeys(m map[string]any) map[string]any {
 	return m
 }
 
+// PackMarkKeys is the ONE list of the pack mark's metadata keys. The server
+// owns exactly these six keys — no
+// other "pack_"-prefixed key is a mark. migration 204, stripPackKeys, the
+// metadata reservation in docs/api.md and every reader of a mark read this
+// list; the pack mark's writers below name the same constants.
+var PackMarkKeys = [...]string{
+	packNameKey,
+	packUUIDKey,
+	packVersionKey,
+	packIDKey,
+	packSHA256Key,
+	packManifestSHA256Key,
+}
+
+// packNameKey is the mark's own key: packGateSQL, notPackSQL and
+// trg_block_a_pack_type read it to recognise a block that came out of a pack.
+// packUUIDKey is the pack identity the server assigned at the first import;
+// the import path binds every later write of the pack to it.
+// PackNameKey is the exported spelling the handler reads on a target it is
+// about to promise a write for (derivativeTargetReject), like
+// derived.MetadataKey: a literal "pack_name" in a second package is a typo
+// waiting to happen.
+const (
+	packNameKey = "pack_name"
+	packUUIDKey = "pack_uuid"
+
+	PackNameKey = packNameKey
+)
+
+// isPackMarkKey reports whether k is one of the six reserved mark keys.
+func isPackMarkKey(k string) bool {
+	for _, mark := range PackMarkKeys {
+		if k == mark {
+			return true
+		}
+	}
+	return false
+}
+
+// stripPackKeys returns m without the six mark keys in PackMarkKeys — the
+// metadata a client write may store (migration 204). The
+// import path writes the mark with a statement of its own; every writer of a
+// caller's metadata document drops exactly those six keys from it, at the
+// same call sites stripGuardKeys runs (prepareUpsert, identicalContentCompare,
+// UpdateBlock's updateMetadataExpr, InsertChunk and the issue domain's three
+// writers). A client key that merely starts with "pack_" (pack_size,
+// pack_manager, package, …) is ordinary metadata and is kept — dropping it
+// was silent data loss.
+//
+// The stored keys stay: no client path can reach a marked row to replace its
+// metadata (packGateSQL refuses the upsert, notPackSQL excludes the by-id
+// writes), so "drop the caller's, keep the stored" needs no carry here — the
+// mark is simply unreachable, not re-applied. A caller that sends a document
+// it read (get, then update) sends the mark back; it is dropped, not refused,
+// so such a write keeps working and changes nothing of it.
+//
+// A copy, never an edit of the caller's map; m itself when it carries no such
+// key, and nil stays nil.
+func stripPackKeys(m map[string]any) map[string]any {
+	for k := range m {
+		if !isPackMarkKey(k) {
+			continue
+		}
+		out := make(map[string]any, len(m))
+		for k, v := range m {
+			if !isPackMarkKey(k) {
+				out[k] = v
+			}
+		}
+		return out
+	}
+	return m
+}
+
 // keptGuardKeysSQL is the metadata a client write stores in place of the
 // document stored: incoming, which carries no guard key (stripGuardKeys), with
 // the stored guard keys on top (guardVerdictSQL). Without them a write that
@@ -625,7 +700,7 @@ func identicalContentCompare(content, scope, category, title string,
 		tags = []string{}
 	}
 	sens, md, _ := ApplyWriteDetector(content, sens, maps.Clone(metadata))
-	md = stripGuardKeys(md)
+	md = stripPackKeys(stripGuardKeys(md))
 	if md == nil {
 		md = map[string]any{}
 	}
@@ -666,6 +741,29 @@ var ErrProvenanceProtected = errors.New("store: block carries derived provenance
 // and a block that is no derivative answered "not found" to a key that may
 // write it (and a staged write was carded and then failed at confirm).
 const notDerivedSQL = `NOT COALESCE(metadata ? '` + derived.MetadataKey + `', false)`
+
+// ErrPackProtected is the pack refusal (migration 204):
+// the write would replace a block that carries the pack mark. A SENTINEL for
+// the reason ErrProvenanceProtected is one — the write surfaces answer it as
+// 403 pack_protected instead of the generic 500 of an unexpected store error,
+// and errors.Is is what keeps that mapping out of string matching.
+var ErrPackProtected = errors.New("store: block carries a pack mark — not client-writable")
+
+// notPackSQL is the pack exclusion the by-id client writes carry in their
+// WHERE (UpdateBlock, DeleteBlock, GuardResolve archive, the edits' target
+// reads, the booked update): the row carries no pack mark. metadata is
+// nullable (DEFAULT '{}'), and a NULL holds no mark — so the test is COALESCEd
+// to false, exactly as notDerivedSQL is. Without the COALESCE the statement
+// would match nothing on such a row and a block that is no pack answered "not
+// found" to a key that may write it.
+const notPackSQL = `NOT COALESCE(metadata ? '` + packNameKey + `', false)`
+
+// notServerMarkedSQL is what a by-id client write excludes: a block carrying
+// the derived layer's provenance AND a block carrying the pack mark. Both are
+// server-written marks, both make the row untouchable for a client, and both
+// have to be decided inside the statement rather than in a read ahead of it
+// (no overwrite on any path).
+const notServerMarkedSQL = `(` + notDerivedSQL + ` AND ` + notPackSQL + `)`
 
 // ProvenanceClaimed reports whether the upsert identity (category, title, scope)
 // is claimed by a derivative — INCLUDING an archived one.
@@ -910,6 +1008,184 @@ func guardInsertPath(ctx context.Context, tx pgx.Tx, writer provenanceIdentity, 
 	return nil
 }
 
+// conflictRowPackSQL is the pack test on the row an upsert's DO UPDATE meets:
+// qualified, because EXCLUDED is in scope there as well, and COALESCEd for the
+// reason notPackSQL is — a NULL metadata holds no mark.
+const conflictRowPackSQL = `COALESCE(context_blocks.metadata ? '` + packNameKey + `', false)`
+
+// packGateSQL is the CONFLICT half of the pack gate (migration 204): the
+// WHERE of the upsert's DO UPDATE, next to provenanceGateSQL. A write onto a
+// row that carries the pack mark updates nothing and returns no row; execHeld
+// answers ErrPackProtected. It is the SAME construction as the provenance gate
+// and it exists for the same reason: PostgreSQL evaluates the WHERE on the
+// conflicting row after locking it, in its latest committed version — also on
+// a row another transaction created while this statement waited for it on the
+// unique index, a row no read before the statement can see. A handler gate
+// alone would protect nothing here.
+//
+// There is deliberately no badged branch: the pack mark is not reachable from
+// a client write at all (stripPackKeys drops the six reserved mark keys), so a caller
+// that reaches this function either carries no mark (and is refused) or is the
+// import path, which writes its own blocks with a statement of its own
+// and does not go through this upsert. When the import path needs to replace a pack block
+// it re-imports, the seam is a badge there — the shape provenanceWriter's
+// SensitivityWrite.Derived has — not a metadata key, which is exactly what
+// made this path open in the first draft.
+func packGateSQL(args []any) (string, []any) {
+	return "NOT " + conflictRowPackSQL, args
+}
+
+// packScopeConvention reports whether scope has the shape of a pack scope,
+// "<tenant-slug>:pack-<name>" — the ONLY scope a pack-marked block can exist
+// in, and therefore the shortcut that keeps the pack claim probe off every
+// non-pack write:
+//
+//   - The import path is the sole writer of the pack mark (pack_import.go),
+//     and its begin refuses a scope that is not its tenant's slug + ":pack-"
+//   - manifest name (handler.packScopeReject, store.ScopeTenantSlug).
+//   - No Go path moves a marked block to another scope: every by-id move
+//     (UpdateBlock, UpdateIssueBlock, the block batch) excludes the mark in
+//     its WHERE (notServerMarkedSQL); the unique index behind the upsert key
+//     is partial on NOT is_archived, so an upsert onto a marked row is caught
+//     by packGateSQL / guardPackInsertPath, not moved. A tenant's slug is
+//     immutable once created (handler/tenant_manage.go slugPattern; the
+//     tenant update path touches limits/status only), and a scope row
+//     re-hung to another tenant (AssignTenantScope) keeps its scope string,
+//     so a block under the convention cannot leave it by a rename either.
+//   - Raw SQL can still plant a mark anywhere; that is outside the client
+//     write trust boundary every mark gate already assumes.
+//
+// The parse is deliberately permissive on the parts it does not need:
+// exactly one colon, a non-empty slug, the literal "pack-" prefix and a
+// non-empty name with no further colon. A scope that does not have that
+// shape cannot be an import scope, so skipping the probe cannot miss a pack
+// block; a scope that merely looks like one is probed (and answers false).
+func packScopeConvention(scope string) bool {
+	slug, rest, ok := strings.Cut(scope, ":")
+	if !ok || slug == "" || !strings.HasPrefix(rest, "pack-") {
+		return false
+	}
+	name := strings.TrimPrefix(rest, "pack-")
+	return name != "" && !strings.ContainsRune(rest, ':')
+}
+
+// packIdentityIndexReadySQL tells whether idx_context_pack_identity stands as
+// migration 204 builds it (valid, ready, the deparsed definition it adopts).
+// Migration 204 keeps the build inline below 500 000 rows and WARNs above;
+// without the index the C-collated title comparison of the pack probe has no
+// title index and packTitleEq falls back to the default-collated form served
+// by the trigram GiST (the provenance probe's pre-187 fallback).
+const packIdentityIndexReadySQL = `SELECT EXISTS (SELECT 1 FROM pg_index
+		WHERE indexrelid = to_regclass('public.idx_context_pack_identity') AND indisvalid AND indisready
+		  AND pg_get_indexdef(indexrelid) = 'CREATE INDEX idx_context_pack_identity ON public.context_blocks USING btree (scope, category, title COLLATE "C") WHERE (metadata ? ''pack_name''::text)')`
+
+// packIdentityReadings caches the readiness reading per database for
+// derivedIdentityProbeInterval, like derivedIdentityReadings does for the
+// provenance probe: the probe runs on every fresh insert and identity move,
+// and the catalog read is more expensive than the probe it gates.
+var packIdentityReadings = struct {
+	sync.Mutex
+	m map[string]derivedIdentityReading
+}{m: map[string]derivedIdentityReading{}}
+
+func packIdentityIndexReady(ctx context.Context, q pgxdb.Rower) (bool, error) {
+	key, keep := databaseKey(q)
+	if keep {
+		packIdentityReadings.Lock()
+		r, ok := packIdentityReadings.m[key]
+		packIdentityReadings.Unlock()
+		if ok && time.Since(r.at) < derivedIdentityProbeInterval {
+			return r.ready, nil
+		}
+	}
+	var ready bool
+	if err := q.QueryRow(ctx, packIdentityIndexReadySQL).Scan(&ready); err != nil {
+		return false, fmt.Errorf("store: pack identity index probe: %w", err)
+	}
+	if keep {
+		packIdentityReadings.Lock()
+		packIdentityReadings.m[key] = derivedIdentityReading{ready: ready, at: time.Now()}
+		packIdentityReadings.Unlock()
+	}
+	return ready, nil
+}
+
+// packTitleEq is the title comparison of the pack claim probe ($2 = title).
+// With idx_context_pack_identity standing it compares under the C collation,
+// which that index (title COLLATE "C") serves in one btree descent whatever
+// the size of the archive; the trigram GiST (default collation) cannot serve
+// it. Without the index (migration 204 above its row threshold, or an
+// operator's aborted build) the default-collation form is served by the
+// trigram GiST, the cost the pack probe had before the index.
+func packTitleEq(ctx context.Context, q pgxdb.Rower) (string, error) {
+	ready, err := packIdentityIndexReady(ctx, q)
+	if err != nil {
+		return "", err
+	}
+	if ready {
+		return `title COLLATE "C" = $2`, nil
+	}
+	return `title = $2`, nil
+}
+
+// packClaimed reports whether the upsert identity (category, title, scope) is
+// claimed — live or ARCHIVED — by a block that carries the pack mark.
+//
+// The archived half is the INSERT half of the gate, as it is for provenance:
+// the unique index behind the ON CONFLICT target is partial on NOT is_archived,
+// so archiving a pack block frees its identity, and an unguarded insert would
+// create a fresh block wearing it — a client write that plants its content
+// where the operator's imported block stood. The same probe guards the identity
+// moves that land on an archived pack slot (guardIdentityMove) and the ingest
+// pre-flight and chunk insert.
+//
+// Cost: the probe only runs for a scope of the import convention
+// (packScopeConvention), because a pack-marked block cannot exist outside it;
+// every other fresh insert and identity move answers false without a
+// statement. Inside a convention scope it is one btree descent of
+// idx_context_pack_identity (migration 204, partial on metadata ? 'pack_name',
+// title COLLATE "C") while that index stands, and the default-collation title
+// comparison served by idx_trgm_title_gist otherwise (packTitleEq).
+func packClaimed(ctx context.Context, q pgxdb.Rower, category, title, scope string) (bool, error) {
+	if !packScopeConvention(scope) {
+		return false, nil
+	}
+	titleEq, err := packTitleEq(ctx, q)
+	if err != nil {
+		return false, fmt.Errorf("store: pack claim probe: %w", err)
+	}
+	var claimed bool
+	if err := q.QueryRow(ctx,
+		`SELECT EXISTS (
+		   SELECT 1 FROM context_blocks
+		    WHERE metadata ? '`+packNameKey+`'
+		      AND category = $1 AND `+titleEq+` AND scope = $3
+		 )`, category, title, scope).Scan(&claimed); err != nil {
+		return false, fmt.Errorf("store: pack claim probe: %w", err)
+	}
+	return claimed, nil
+}
+
+// PackClaimed is packClaimed for callers outside the store (the ingest
+// pre-flight in handler/ingest.go): the same probe, convention shortcut and
+// index, never a copy.
+func PackClaimed(ctx context.Context, q pgxdb.Rower, category, title, scope string) (bool, error) {
+	return packClaimed(ctx, q, category, title, scope)
+}
+
+// guardPackInsertPath is the INSERT half of the pack gate: the identity must
+// not be claimed by a pack block, live or archived.
+func guardPackInsertPath(ctx context.Context, tx pgx.Tx, category, title, scope string) error {
+	claimed, err := packClaimed(ctx, tx, category, title, scope)
+	if err != nil {
+		return err
+	}
+	if claimed {
+		return ErrPackProtected
+	}
+	return nil
+}
+
 // UpsertBlock inserts or updates a block by (category, title).
 // content_hash is a GENERATED COLUMN and must not be set manually.
 // If scopeExplicit is true, scope is included in the ON CONFLICT UPDATE.
@@ -1006,6 +1282,10 @@ func prepareUpsert(category, title, content string, tags []string, metadata map[
 	// on every client write, but guard_checked_at: the next guard batch
 	// re-checks the new vector, and its verdict replaces the keys it writes.
 	metadata = stripGuardKeys(metadata)
+	// The pack mark is the server's too (migration 204): a client write
+	// may not set pack_name/pack_uuid/… — it would otherwise claim to be an
+	// imported block, or overwrite the mark of one (stripPackKeys).
+	metadata = stripPackKeys(metadata)
 	insertCols := "category, tags, title, content, metadata, scope"
 	insertVals := "$1, $2, $3, $4, $5::jsonb, $6"
 	args := []any{category, tags, title, content, metadata, scope}
@@ -1068,6 +1348,10 @@ func prepareUpsert(category, title, content string, tags []string, metadata map[
 	// the statement writes (after the detector above).
 	writer, badged := provenanceWriter(sens, metadata)
 	gate, args := provenanceGateSQL(writer, badged, args)
+	// The pack gate is the second WHERE of the same DO UPDATE (migration 204,
+	// see packGateSQL): a row that carries the mark is never replaced.
+	packGate, args := packGateSQL(args)
+	gate = "(" + gate + ") AND (" + packGate + ")"
 
 	// The last RETURNING column is the statement's own answer to "did this
 	// write replace the content of an existing row" (issue #281): old.* is the
@@ -1160,6 +1444,11 @@ func (u upsertStatement) execHeld(ctx context.Context, tx pgx.Tx, hadRow bool) (
 		if err := guardInsertPath(ctx, tx, u.writer, u.badged, u.category, u.title, u.scope); err != nil {
 			return nil, err
 		}
+		// The pack INSERT half: an archived pack block still owns its identity
+		// (see packClaimed).
+		if err := guardPackInsertPath(ctx, tx, u.category, u.title, u.scope); err != nil {
+			return nil, err
+		}
 	}
 
 	b := &Block{}
@@ -1169,12 +1458,14 @@ func (u upsertStatement) execHeld(ctx context.Context, tx pgx.Tx, hadRow bool) (
 		&b.Sensitivity, &b.SensitivitySource, &b.TypeName, &b.LifecycleState, &b.TypeSource, &b.CreatedAt, &b.UpdatedAt,
 		&contentReplaced,
 	); err != nil {
-		// No row: the conflict branch met a row the S3 gate does not admit
-		// (the WHERE of the DO UPDATE). It is the only way this statement
-		// returns none — an insert always returns its row, and no BEFORE
-		// trigger on context_blocks skips one.
+		// No row: the conflict branch met a row the gates do not admit (the
+		// WHERE of the DO UPDATE). It is the only way this statement returns
+		// none — an insert always returns its row, and no BEFORE trigger on
+		// context_blocks skips one. Which gate turned it away is read off the
+		// row once, on this refusal path only: provenance and pack both refuse
+		// with their own sentinel, and the surfaces answer different codes.
 		if errors.Is(err, pgx.ErrNoRows) {
-			return nil, ErrProvenanceProtected
+			return nil, u.conflictGateRefusal(ctx, tx)
 		}
 		// An explicit type on the conflict row of a comment or an issue
 		// (trg_block_retype, issue #280).
@@ -1214,6 +1505,28 @@ func (u upsertStatement) execHeld(ctx context.Context, tx pgx.Tx, hadRow bool) (
 		b.written = &writtenDates{content: b.Content, times: u.written.times}
 	}
 	return b, nil
+}
+
+// conflictGateRefusal names the gate that turned the upsert's conflict branch
+// away: the row it met carries the pack mark (ErrPackProtected) or the derived
+// layer's provenance (ErrProvenanceProtected). It runs on the 0-row path only,
+// after the statement wrote nothing, so the ordinary upsert pays no read. A
+// read fault leaves the previous answer (provenance): the outcome was already
+// decided by the WHERE, this decides the word for it.
+func (u upsertStatement) conflictGateRefusal(ctx context.Context, tx pgx.Tx) error {
+	var pack, derivedMark bool
+	if err := tx.QueryRow(ctx,
+		`SELECT COALESCE(metadata ? '`+packNameKey+`', false),
+		        COALESCE(metadata ? '`+derived.MetadataKey+`', false)
+		   FROM context_blocks
+		  WHERE category = $1 AND title = $2 AND scope = $3 AND NOT is_archived`,
+		u.category, u.title, u.scope).Scan(&pack, &derivedMark); err != nil {
+		return ErrProvenanceProtected //nolint:nilerr // a read fault keeps the previous answer
+	}
+	if pack {
+		return ErrPackProtected
+	}
+	return ErrProvenanceProtected
 }
 
 // StoreEmbeddingFrom updates the embedding vector for a block, together with
@@ -1764,7 +2077,7 @@ func DeleteBlock(ctx context.Context, pool *pgxpool.Pool, id string, writeScopes
 	found, err := archiveSupersedesSource(ctx, pool, "store: delete block", id, writeScopes,
 		`UPDATE context_blocks SET is_archived = true, updated_at = now()
 		 WHERE id = $1 AND scope = ANY($2::text[]) AND NOT is_archived
-		   AND `+notDerivedSQL+`
+		   AND `+notServerMarkedSQL+`
 		 RETURNING id, category, title, scope, created_at, updated_at`,
 		&b.ID, &b.Category, &b.Title, &b.Scope, &b.CreatedAt, &b.UpdatedAt)
 	if err != nil {
@@ -2021,6 +2334,13 @@ func guardIdentityMove(ctx context.Context, tx pgx.Tx, b *Block) error {
 	if claimed {
 		return ErrProvenanceProtected
 	}
+	packed, err := packClaimed(ctx, tx, b.Category, b.Title, b.Scope)
+	if err != nil {
+		return fmt.Errorf("store: update block: %w", err)
+	}
+	if packed {
+		return ErrPackProtected
+	}
 	return nil
 }
 
@@ -2039,8 +2359,9 @@ func guardIdentityMove(ctx context.Context, tx pgx.Tx, b *Block) error {
 // active block — a title rename, a category change or a scope move onto an
 // identity in use — writes nothing and returns *BlockIdentityTakenError
 // (issue #227). One that moves the block onto an identity an archived
-// derivative holds writes nothing and returns ErrProvenanceProtected
-// (guardIdentityMove). A re-type of an issue or a comment writes nothing and returns
+// derivative holds writes nothing and returns ErrProvenanceProtected, and one
+// that moves it onto the identity of an archived pack block writes nothing and
+// returns ErrPackProtected (guardIdentityMove). A re-type of an issue or a comment writes nothing and returns
 // ErrRetypeBound; a re-type out of a type
 // marked untrusted records that type in untrusted_origin, which the answer
 // carries (both trg_block_retype, issue #280).
@@ -2274,7 +2595,7 @@ func prepareUpdate(id string, data UpdateBlockData, writeScopes []string) (block
 	u.query = fmt.Sprintf(
 		`UPDATE context_blocks SET %s
 		 WHERE id = $%d AND scope = ANY($%d::text[]) AND NOT is_archived
-		   AND `+notDerivedSQL+`%s
+		   AND `+notServerMarkedSQL+`%s
 		 RETURNING id, category, tags, title, content, %s, scope, sensitivity, sensitivity_source, type_name, lifecycle_state, type_source, created_at, updated_at,
 		           `+untrustedOriginCol+`,
 		           (old.title IS DISTINCT FROM new.title OR old.content IS DISTINCT FROM new.content)%s`,
@@ -2332,16 +2653,20 @@ func pinnedUpdateMissReason(ctx context.Context, pool *pgxpool.Pool, id string, 
 // fail-open direction here on purpose: this function decides the MESSAGE, never
 // the outcome — the write itself was already refused by the WHERE.
 func updateBlockMissReason(ctx context.Context, pool *pgxpool.Pool, id string, writeScopes []string) error {
-	var protected bool
+	var protected, packMarked bool
 	if err := pool.QueryRow(ctx,
-		`SELECT metadata ? '`+derived.MetadataKey+`' FROM context_blocks
+		`SELECT COALESCE(metadata ? '`+derived.MetadataKey+`', false),
+		        COALESCE(metadata ? '`+packNameKey+`', false) FROM context_blocks
 		 WHERE id = $1 AND scope = ANY($2::text[]) AND NOT is_archived`,
 		id, writeScopes,
-	).Scan(&protected); err != nil {
+	).Scan(&protected, &packMarked); err != nil {
 		// No row (the ordinary miss) or a read fault: both leave the pre-wave
 		// answer in place. Not an error return — the outcome was already
 		// decided by the UPDATE that wrote nothing.
-		protected = false
+		protected, packMarked = false, false
+	}
+	if packMarked {
+		return ErrPackProtected
 	}
 	if protected {
 		return ErrProvenanceProtected
@@ -3622,7 +3947,7 @@ func GuardResolve(ctx context.Context, pool *pgxpool.Pool, id, resolution string
 			),
 			updated_at = now()
 		WHERE id = $1 AND scope = ANY($2::text[]) AND NOT is_archived
-		  AND ` + notDerivedSQL + `
+		  AND ` + notServerMarkedSQL + `
 		RETURNING id, title, category, scope, guard_status, created_at, updated_at`
 	case "keep":
 		query = `UPDATE context_blocks SET
@@ -3633,6 +3958,7 @@ func GuardResolve(ctx context.Context, pool *pgxpool.Pool, id, resolution string
 			),
 			updated_at = now()
 		WHERE id = $1 AND scope = ANY($2::text[]) AND NOT is_archived
+		  AND ` + notPackSQL + `
 		RETURNING id, title, category, scope, guard_status, created_at, updated_at`
 	default:
 		return nil, fmt.Errorf("store: guard resolve: invalid resolution %q (must be 'archive' or 'keep')", resolution)
@@ -3656,9 +3982,11 @@ func GuardResolve(ctx context.Context, pool *pgxpool.Pool, id, resolution string
 		return nil, err
 	}
 	if !found {
-		// 'keep' cannot be refused by the S3 conjunct (it does not carry one),
-		// so this diagnosis only ever fires for 'archive' — the same shape
-		// UpdateBlock and DeleteBlock use.
+		// Both resolutions exclude pack-marked rows (keep/batch exclude the
+		// pack mark only; the archive branch also excludes derived rows since
+		// I7/S3), so a miss is diagnosed by updateBlockMissReason into
+		// ErrPackProtected (or ErrProvenanceProtected on archive, or nil = not
+		// found) — the same shape UpdateBlock and DeleteBlock use.
 		return nil, updateBlockMissReason(ctx, pool, id, writeScopes)
 	}
 	return b, nil
@@ -3793,7 +4121,8 @@ func dedupeGuardBatchIDs(ids []string) (valid []string, skipped []GuardSkip) {
 // audit row through, which FOR UPDATE refused while the inserter held the next
 // block the batch wanted (issue #284). requested tells the batch's rows from
 // the targets.
-const guardBatchLockSQL = `SELECT b.id::text, b.is_archived, COALESCE(b.guard_status, ''), b.id = ANY($1::uuid[])
+const guardBatchLockSQL = `SELECT b.id::text, b.is_archived, COALESCE(b.guard_status, ''), b.id = ANY($1::uuid[]),
+	        NOT (` + notPackSQL + `)
 	   FROM context_blocks b
 	  WHERE b.id = ANY($1::uuid[] || ARRAY(
 	          SELECT dl.target_block_id
@@ -3880,18 +4209,19 @@ func classifyGuardBatch(ctx context.Context, tx pgx.Tx, valid, writeScopes []str
 	type rowState struct {
 		archived bool
 		status   string
+		marked   bool
 	}
 	states := make(map[string]rowState, len(valid))
 	var locked []string
 	for rows.Next() {
 		var id, status string
-		var archived, requested bool
-		if err := rows.Scan(&id, &archived, &status, &requested); err != nil {
+		var archived, requested, marked bool
+		if err := rows.Scan(&id, &archived, &status, &requested, &marked); err != nil {
 			return nil, nil, nil, fmt.Errorf("store: guard resolve batch: scan: %w", err)
 		}
 		locked = append(locked, id)
 		if requested {
-			states[id] = rowState{archived: archived, status: status}
+			states[id] = rowState{archived: archived, status: status, marked: marked}
 		}
 	}
 	if err := rows.Err(); err != nil {
@@ -3911,6 +4241,13 @@ func classifyGuardBatch(ctx context.Context, tx pgx.Tx, valid, writeScopes []str
 			skipped = append(skipped, GuardSkip{ID: id, Reason: "not_found"})
 		case st.archived:
 			skipped = append(skipped, GuardSkip{ID: id, Reason: "already_archived"})
+		case st.marked:
+			// A pack-marked block is not a
+			// client-resolvable row; not_found keeps the id accounted for
+			// without becoming an existence oracle for the mark. Derived
+			// rows stay resolvable here (only the archive verb excludes
+			// them, I7/S3).
+			skipped = append(skipped, GuardSkip{ID: id, Reason: "not_found"})
 		case !slices.Contains(guardBatchResolvable, st.status):
 			skipped = append(skipped, GuardSkip{ID: id, Reason: "not_flagged"})
 		default:
@@ -3941,9 +4278,13 @@ func execGuardBatchUpdate(ctx context.Context, tx pgx.Tx, resolvable, writeScope
 			),
 			updated_at = now()
 		WHERE id = ANY($1::uuid[]) AND scope = ANY($2::text[])
+		  AND `+notPackSQL+`
 		RETURNING id, title, category, scope, guard_status, created_at, updated_at`,
 		resolvable, writeScopes, resolution,
 	)
+	// Defense in depth: classification already skips a marked row; the
+	// statement itself excludes it as the single-id paths do, so a row that
+	// acquired a mark between the lock and this UPDATE still writes nothing.
 	if err != nil {
 		return nil, fmt.Errorf("store: guard resolve batch: update: %w", err)
 	}

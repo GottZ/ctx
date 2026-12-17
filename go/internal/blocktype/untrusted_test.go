@@ -102,6 +102,9 @@ func TestSet_UntrustedLookup(t *testing.T) {
 		"catalog": false,
 		// M196: the plugin's digests and facts quote the session transcript.
 		"session-digest": true,
+		// M204: a pack block's text was written by whoever wrote the pack —
+		// foreign text by definition, exactly the tool-evidence reasoning.
+		"pack": true,
 		// Unknown names resolve to false, mirroring GuardSameScopeOnly: an
 		// unregistered name cannot reach the prompt in the first place (the
 		// visibility allowlist comes from the SAME snapshot, fail-closed), and
@@ -116,7 +119,7 @@ func TestSet_UntrustedLookup(t *testing.T) {
 	}
 
 	got := s.UntrustedTypes()
-	want := []string{"checkpoint", "insight", "session-digest", "tool-evidence", "tool-overview"}
+	want := []string{"checkpoint", "insight", "pack", "session-digest", "tool-evidence", "tool-overview"}
 	if !slices.Equal(got, want) {
 		t.Errorf("UntrustedTypes() = %v, want %v (sorted, derived at NewSet)", got, want)
 	}

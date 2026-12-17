@@ -307,13 +307,13 @@ func TestWriteInternalOnly(t *testing.T) {
 			   FROM context_block_types WHERE builtin = true`).Scan(&locked, &total); err != nil {
 			t.Fatalf("count: %v", err)
 		}
-		if locked != 2 {
-			t.Errorf("%d builtin rows carry write.internal_only, want exactly 2 (insight, catalog)", locked)
+		if locked != 3 {
+			t.Errorf("%d builtin rows carry write.internal_only, want exactly 3 (insight, catalog, pack — M204)", locked)
 		}
-		if total != 12 {
-			t.Errorf("%d builtin rows, want 12 — the population this sweep is over", total)
+		if total != 13 {
+			t.Errorf("%d builtin rows, want 13 — the population this sweep is over", total)
 		}
-		// Negative sweep over the ten others, by name: a flag on `checkpoint`
+		// Negative sweep over the other ten, by name: a flag on `checkpoint`
 		// would lock out the plugin that legitimately writes it.
 		rows, err := pool.Query(ctx,
 			`SELECT name FROM context_block_types
@@ -330,8 +330,11 @@ func TestWriteInternalOnly(t *testing.T) {
 			}
 			withWrite = append(withWrite, n)
 		}
-		if len(withWrite) != 2 || withWrite[0] != derived.TypeCatalog || withWrite[1] != derived.TypeInsight {
-			t.Errorf("rows carrying a write section = %v, want [catalog insight]", withWrite)
+		// pack joined them in M204: the import path
+		// writes it, no client may claim it, and its row carries the section
+		// for exactly that reason.
+		if len(withWrite) != 3 || withWrite[0] != derived.TypeCatalog || withWrite[1] != derived.TypeInsight || withWrite[2] != "pack" {
+			t.Errorf("rows carrying a write section = %v, want [catalog insight pack]", withWrite)
 		}
 	})
 

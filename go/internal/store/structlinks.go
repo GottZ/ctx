@@ -56,28 +56,39 @@ type StructuralLink struct {
 	Metadata  map[string]any `json:"metadata,omitempty"`
 }
 
-// blockScopes fetches id→scope for the given block ids with FOR SHARE, so the
-// rows cannot be deleted between validation and the dependent write inside the
-// same Tx (FK race guard), and their scope cannot move either: a scope move
-// (UpdateBlock) takes the row FOR NO KEY UPDATE — a scope is no key column —
-// which waits for FOR SHARE but not for FOR KEY SHARE, and its link sweep then
-// finds the committed link (issue #503). Missing ids are simply absent from
-// the map.
-func blockScopes(ctx context.Context, tx pgx.Tx, ids []string) (map[string]string, error) {
+// blockScopeInfo is what blockScopes reads for one locked block: its scope
+// and whether it carries the server-owned pack mark.
+type blockScopeInfo struct {
+	scope      string
+	packMarked bool
+}
+
+// blockScopes fetches id→(scope, pack mark) for the given block ids with FOR
+// SHARE, so the rows cannot be deleted between validation and the dependent
+// write inside the same Tx (FK race guard), and their scope cannot move
+// either: a scope move (UpdateBlock) takes the row FOR NO KEY UPDATE — a scope
+// is no key column — which waits for FOR SHARE but not for FOR KEY SHARE, and
+// its link sweep then finds the committed link (issue #503). Missing ids are
+// simply absent from the map. The pack mark travels in the SAME locked read
+// (guard of PutBlockParent, cost): a parent link adds no second
+// primary-key read to every user write.
+func blockScopes(ctx context.Context, tx pgx.Tx, ids []string) (map[string]blockScopeInfo, error) {
 	rows, err := tx.Query(ctx,
-		`SELECT id::text, scope FROM context_blocks WHERE id = ANY($1::uuid[]) FOR SHARE`,
+		`SELECT id::text, scope, COALESCE(metadata ? '`+packNameKey+`', false)
+		   FROM context_blocks WHERE id = ANY($1::uuid[]) FOR SHARE`,
 		ids)
 	if err != nil {
 		return nil, fmt.Errorf("structural link: lock blocks: %w", err)
 	}
 	defer rows.Close()
-	out := make(map[string]string, len(ids))
+	out := make(map[string]blockScopeInfo, len(ids))
 	for rows.Next() {
-		var id, scope string
-		if err := rows.Scan(&id, &scope); err != nil {
+		var id string
+		var info blockScopeInfo
+		if err := rows.Scan(&id, &info.scope, &info.packMarked); err != nil {
 			return nil, fmt.Errorf("structural link: scan block scope: %w", err)
 		}
-		out[id] = scope
+		out[id] = info
 	}
 	return out, rows.Err()
 }
@@ -136,10 +147,10 @@ func PutStructuralLink(ctx context.Context, tx pgx.Tx, l StructuralLink, allowed
 	if err != nil {
 		return err
 	}
-	srcScope, srcOK := scopes[l.SourceID]
-	tgtScope, tgtOK := scopes[l.TargetID]
+	src, srcOK := scopes[l.SourceID]
+	tgt, tgtOK := scopes[l.TargetID]
 	// Unknown source/target, cross-scope, or source not writable ⇒ ONE error.
-	if !srcOK || !tgtOK || srcScope != tgtScope || !scopeWritable(srcScope, allowedWriteScopes) {
+	if !srcOK || !tgtOK || src.scope != tgt.scope || !scopeWritable(src.scope, allowedWriteScopes) {
 		return ErrLinkScopeViolation
 	}
 
@@ -156,7 +167,7 @@ func PutStructuralLink(ctx context.Context, tx pgx.Tx, l StructuralLink, allowed
 		   (source_block_id, target_block_id, link_class, scope, origin, metadata)
 		 VALUES ($1::uuid, $2::uuid, $3, $4, $5, $6::jsonb)
 		 ON CONFLICT (source_block_id, target_block_id, link_class) DO NOTHING`,
-		l.SourceID, l.TargetID, l.LinkClass, srcScope, origin, meta)
+		l.SourceID, l.TargetID, l.LinkClass, src.scope, origin, meta)
 	if err != nil {
 		return fmt.Errorf("structural link: insert: %w", err)
 	}
@@ -174,8 +185,8 @@ func DeleteStructuralLink(ctx context.Context, tx pgx.Tx, sourceID, targetID, cl
 	if err != nil {
 		return err
 	}
-	srcScope, ok := scopes[sourceID]
-	if !ok || !scopeWritable(srcScope, allowedWriteScopes) {
+	src, ok := scopes[sourceID]
+	if !ok || !scopeWritable(src.scope, allowedWriteScopes) {
 		return ErrLinkScopeViolation
 	}
 	_, err = tx.Exec(ctx,
@@ -201,9 +212,21 @@ func PutBlockParent(ctx context.Context, tx pgx.Tx, childID, parentID string, al
 	if err != nil {
 		return err
 	}
-	childScope, cOK := scopes[childID]
-	parentScope, pOK := scopes[parentID]
-	if !cOK || !pOK || childScope != parentScope || !scopeWritable(childScope, allowedWriteScopes) {
+	child, cOK := scopes[childID]
+	parent, pOK := scopes[parentID]
+	if !cOK || !pOK || child.scope != parent.scope || !scopeWritable(child.scope, allowedWriteScopes) {
+		return ErrLinkScopeViolation
+	}
+	// parent_id is ON DELETE CASCADE. A marked pack block is foreign text
+	// owned by the operator; hanging a client block under it would let a purge
+	// of the pack scope cascade the client block away with it. The mark was
+	// read in the SAME locked FOR SHARE row as the scope (blockScopes — no
+	// second primary-key read per link); the same uniform
+	// ErrLinkScopeViolation (handler: unknown_parent) keeps the mark from
+	// becoming an existence oracle. parentLinkable refuses it earlier on the
+	// client surfaces; this is the authoritative write path (also reached by
+	// InsertCommentBlock, whose own lookup does not know the mark).
+	if parent.packMarked {
 		return ErrLinkScopeViolation
 	}
 	_, err = tx.Exec(ctx,
@@ -217,8 +240,10 @@ func PutBlockParent(ctx context.Context, tx pgx.Tx, childID, parentID string, al
 
 // ParentLinkable reports whether parentID may become the parent of the block a
 // write addresses — the row its upsert key (childCategory, childTitle,
-// childScope) resolves to. nil = linkable. Unknown id, archived block, foreign
-// scope, a malformed uuid and the write's OWN identity ALL collapse into
+// childScope) resolves to. nil = linkable. Unknown id, archived block, a
+// marked pack block (parent_id is ON DELETE CASCADE, so a purge of the
+// pack scope must not carry a client block with it), foreign scope, a
+// malformed uuid and the write's OWN identity ALL collapse into
 // ErrLinkScopeViolation — the same uniform verdict PutBlockParent gives, so the
 // difference cannot be used to probe a foreign block id for existence
 // (§4.3/§5.2).
@@ -267,7 +292,7 @@ func parentLinkable(ctx context.Context, q pgxdb.Rower, lockClause, parentID, ch
 	}
 	var parentCategory, parentTitle string
 	err := q.QueryRow(ctx,
-		`SELECT category, title FROM context_blocks WHERE id = $1::uuid AND scope = $2 AND NOT is_archived`+lockClause,
+		`SELECT category, title FROM context_blocks WHERE id = $1::uuid AND scope = $2 AND NOT is_archived AND `+notPackSQL+lockClause,
 		parentID, childScope).Scan(&parentCategory, &parentTitle)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ErrLinkScopeViolation
