@@ -428,7 +428,7 @@ func (r epRow) String() string {
 	return fmt.Sprintf("%s|%s|%s|%q|%s|%v|%s", r.decision, r.sim, s(r.matched), s(r.title), s(r.scope), r.cross, r.err)
 }
 
-func epCheck(ctx context.Context, tx pgx.Tx, source, id string, dup, rev float64, types []string, sso any) epRow {
+func epCheck(ctx context.Context, tx pgx.Tx, source, id string, dup, rev float64, types []string, sso any, more ...any) epRow {
 	var r epRow
 	if _, err := tx.Exec(ctx, "SAVEPOINT ep"); err != nil {
 		r.err = err.Error()
@@ -436,7 +436,7 @@ func epCheck(ctx context.Context, tx pgx.Tx, source, id string, dup, rev float64
 	}
 	err := tx.QueryRow(ctx,
 		`SELECT g.decision, g.top_similarity::text, g.matched_id::text, g.matched_title, g.matched_scope, g.is_cross_scope FROM `+source+` g`,
-		id, dup, rev, types, sso).Scan(&r.decision, &r.sim, &r.matched, &r.title, &r.scope, &r.cross)
+		append([]any{id, dup, rev, types, sso}, more...)...).Scan(&r.decision, &r.sim, &r.matched, &r.title, &r.scope, &r.cross)
 	if err != nil {
 		var pe *pgconn.PgError
 		if errors.As(err, &pe) {
@@ -630,6 +630,59 @@ func TestGuardExactSourceMatchesFunction(t *testing.T) {
 	for _, k := range []string{"near_duplicate/", "needs_review/", "clean/", "title over 255", "cross", "zero-norm checked", "zero-norm candidate"} {
 		if seen[k] == 0 {
 			t.Errorf("no case %q in the corpus; the comparison does not reach it", k)
+		}
+	}
+
+	// The forms bound to an embedding model (migration 203, issue #651 point
+	// 1): a third of the corpus labelled with another model, then both forms
+	// compared for either model, a model no block carries and none (NULL:
+	// no candidate, fail-closed).
+	if _, err := tx.Exec(ctx, `UPDATE context_blocks SET embed_model = 'ep381-other'
+		WHERE embedding IS NOT NULL AND abs(hashtext(id::text)) % 3 = 0`); err != nil {
+		t.Fatal(err)
+	}
+	const fnModelSource = `ctx_guard_check($1::uuid, $2::real, $3::real, $4::text[], $5::boolean, $6::text[])`
+	exModelSource := guard.GuardCheckSourceExactModelForTest
+	mseen := map[string]int{}
+	for _, id := range ids {
+		for _, model := range []any{[]string{"ep381-model"}, []string{"ep381-other"}, []string{"ep381-none"}, nil, []string{"ep381-model", "ep381-other"}} {
+			for _, sso := range []any{false, true} {
+				a := epCheck(ctx, tx, fnModelSource, id, 0.97, 0.90, cand, sso, model)
+				b := epCheck(ctx, tx, exModelSource, id, 0.97, 0.90, cand, sso, model)
+				if a.String() != b.String() {
+					t.Errorf("block %s model=%v same_scope=%v:\n function %s\n exact    %s", id[:8], model, sso, a, b)
+				}
+				all := epCheck(ctx, tx, fnSource, id, 0.97, 0.90, cand, sso)
+				switch {
+				case model == nil || slices.Equal(model.([]string), []string{"ep381-none"}):
+					if a.matched != nil {
+						t.Errorf("block %s model=%v: a match %s, want none (no block carries the model)", id[:8], model, *a.matched)
+					}
+				case len(model.([]string)) == 2:
+					if a.String() != all.String() {
+						t.Errorf("block %s, both labels: %s, want the answer of the unbound form %s", id[:8], a, all)
+					}
+				case a.String() != all.String():
+					mseen["differs from the unbound form"]++
+				default:
+					mseen["same as the unbound form"]++
+				}
+				if a.matched != nil {
+					var label string
+					if err := tx.QueryRow(ctx, `SELECT embed_model FROM context_blocks WHERE id = $1::uuid`, *a.matched).Scan(&label); err != nil {
+						t.Fatal(err)
+					}
+					if !slices.Contains(model.([]string), label) {
+						t.Errorf("block %s model=%v: matched %s of %s", id[:8], model, *a.matched, label)
+					}
+				}
+			}
+		}
+	}
+	t.Logf("model cases: %v", mseen)
+	for _, k := range []string{"differs from the unbound form", "same as the unbound form"} {
+		if mseen[k] == 0 {
+			t.Errorf("no model case %q in the corpus; the comparison does not reach it", k)
 		}
 	}
 }

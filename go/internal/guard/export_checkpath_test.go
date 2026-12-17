@@ -1,15 +1,40 @@
 package guard
 
+import (
+	"context"
+
+	"github.com/jackc/pgx/v5"
+)
+
 // Test-only exports for the external integration tests (issue #381).
 
 // GuardCheckSourceExactForTest is the exact check source the batch runs for a
 // small candidate circle.
 var GuardCheckSourceExactForTest = guardCheckSourceExact
 
-// CheckBlockForTest is the batch's check of one block, through
-// ctx_guard_check (exact false) or the exact statement (exact true), issue
-// #396.
-var CheckBlockForTest = checkBlock
+// GuardCheckSourceExactModelForTest is the exact check source of a batch
+// bound to a serving model, $6 the model (issue #651, point 1).
+var GuardCheckSourceExactModelForTest = guardCheckSourceExactModel
+
+// CheckBlockOfForTest is checkBlock of a batch bound to a serving model.
+var CheckBlockOfForTest = checkBlockOf
+
+// PickPendingOfForTest is the pick of a batch bound to a serving model ("" =
+// none), for the cost measurement.
+var PickPendingOfForTest = pickPendingOf
+
+// CheckBlockForTest is the batch's check of one block without a serving
+// model, through ctx_guard_check (exact false) or the exact statement (exact
+// true), issue #396.
+func CheckBlockForTest(ctx context.Context, tx pgx.Tx, blockID string, thresholdDuplicate, thresholdReview float64, candidateTypes []string, sameScopeOnly, exact bool) (*GuardResult, error) {
+	return checkBlockOf(ctx, tx, blockID, thresholdDuplicate, thresholdReview, candidateTypes, sameScopeOnly, exact, nil)
+}
+
+// pickPending is the batch's pick without a serving model, for the tests of
+// this package.
+func pickPending(ctx context.Context, tx pgx.Tx, checkTypes []string, limit int) ([]pendingBlock, error) {
+	return pickPendingOf(ctx, tx, checkTypes, nil, limit)
+}
 
 // SearchDefaultForTest is the guard.ef_search and guard.exact_max_candidates
 // defaults, for the tests of this package (internal/config may not be

@@ -614,7 +614,7 @@ func (s *Scheduler) verifySampleQueries(ctx context.Context, wm time.Time, cfg *
 // the guard reservoir (Stufe 5).
 type verifyPassStats struct {
 	rows      int64
-	seen      int64 // rows offered to the reservoir (valid-dims only)
+	seen      int64 // rows offered to the reservoir (valid dims, labelled to_model)
 	dims      int64
 	norm      int64
 	model     int64
@@ -725,8 +725,11 @@ func (s *Scheduler) runVerifyScanPass(ctx context.Context, mig *embedmigration.M
 			q.newTop.offer(id, dot32(next, q.newVec))
 		}
 
-		// Stufe 5 reservoir (uniform without knowing the total up front).
-		if resCap > 0 {
+		// Stufe 5 reservoir (uniform without knowing the total up front),
+		// of to_model's vectors only: one labelled with another model has
+		// no cosine in to_model's space (issue #651, point 1) — it is an
+		// integrity offender above.
+		if resCap > 0 && model != nil && *model == mig.ToModel {
 			stats.seen++
 			if len(stats.reservoir) < resCap {
 				stats.reservoir = append(stats.reservoir, next)

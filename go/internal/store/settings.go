@@ -37,7 +37,7 @@ type SettingOverride struct {
 	UpdatedBy *string         `json:"updated_by,omitempty"`
 	// EmbedModel is the row's stamp, metadata.embed_model: the embedding
 	// model a cosine-scale value was written under (migration 202,
-	// UpsertSettingStamped); "" = none. The override layer reads it
+	// UpsertSettingStampedDisplacing); "" = none. The override layer reads it
 	// (settings.bindCosineRows); not part of the API shape.
 	EmbedModel string `json:"-"`
 }
@@ -355,19 +355,46 @@ func UpsertSettingWithMetadata(ctx context.Context, tx pgx.Tx, key, scope string
 	return upsertSetting(ctx, tx, key, scope, value, metadata, nil, by)
 }
 
-// UpsertSettingStamped is UpsertSetting for a cosine-scale key (migration
-// 202, config.IsCosineScale): in the same statement the row is stamped with
-// the serving embedding model read in tx (metadata.embed_model) — the value
-// counts only for the model it was written under. While no model serves the
-// stamp is left as it is: a write that read "none" and commits after a first
-// confirm stamped the row keeps that stamp (the value was written for the
-// model the column held). One statement, so the write leaves one audit row.
-func UpsertSettingStamped(ctx context.Context, tx pgx.Tx, key, scope string, value json.RawMessage, by *string) error {
+// DisplacedSetting is the value a stamped write replaced that counted for
+// another model (issue #651, point 2): Value was a cosine of Model's space.
+type DisplacedSetting struct {
+	Value json.RawMessage
+	// Model is the model the value was written under.
+	Model string
+}
+
+// UpsertSettingStampedDisplacing is UpsertSetting for a cosine-scale key
+// (migration 202, config.IsCosineScale): in the same statement the row is
+// stamped with the serving embedding model read in tx (metadata.embed_model)
+// — the value counts only for the model it was written under. While no model
+// serves the stamp is left as it is: a write that read "none" and commits
+// after a first confirm stamped the row keeps that stamp (the value was
+// written for the model the column held). One statement, so the write leaves
+// one audit row. It returns the value it replaced when that was written under
+// another model than the one it stamps now: a row holds one value per (key,
+// scope), so that model's value is gone from it — after a rollback to the
+// model the key's default applies — and the caller names it in its answer
+// (issue #651, point 2). nil when there was none, it had no stamp, or no
+// model serves. The row is locked for the read.
+func UpsertSettingStampedDisplacing(ctx context.Context, tx pgx.Tx, key, scope string, value json.RawMessage, by *string) (*DisplacedSetting, error) {
 	model, err := embedmigration.ReadServingModel(ctx, tx)
 	if err != nil {
-		return fmt.Errorf("settings: serving model for the stamp of %s: %w", key, err)
+		return nil, fmt.Errorf("settings: serving model for the stamp of %s: %w", key, err)
 	}
-	return upsertSetting(ctx, tx, key, scope, value, nil, &model, by)
+	var displaced *DisplacedSetting
+	if model != "" {
+		var d DisplacedSetting
+		err := tx.QueryRow(ctx, `SELECT value, COALESCE(metadata->>'embed_model', '') FROM context_settings
+			WHERE key = $1 AND scope = $2 FOR UPDATE`, key, scope).Scan(&d.Value, &d.Model)
+		switch {
+		case errors.Is(err, pgx.ErrNoRows):
+		case err != nil:
+			return nil, fmt.Errorf("settings: prior value of %s: %w", key, err)
+		case d.Model != "" && d.Model != model:
+			displaced = &d
+		}
+	}
+	return displaced, upsertSetting(ctx, tx, key, scope, value, nil, &model, by)
 }
 
 // SettingMetadata returns the metadata object of one override row, nil when
@@ -388,7 +415,7 @@ func SettingMetadata(ctx context.Context, pool *pgxpool.Pool, key, scope string)
 
 // upsertSetting writes one override row. metadata (non-nil) replaces the
 // row's metadata as UpsertSettingWithMetadata describes; stamp (non-nil, not
-// empty) sets its embed_model stamp and keeps the rest (UpsertSettingStamped).
+// empty) sets its embed_model stamp and keeps the rest (UpsertSettingStampedDisplacing).
 func upsertSetting(ctx context.Context, tx pgx.Tx, key, scope string, value, metadata json.RawMessage, stamp *string, by *string) error {
 	if key == "" {
 		return fmt.Errorf("settings: key is required")

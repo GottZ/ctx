@@ -677,6 +677,7 @@ func renderConfirmTable(resp []byte) error {
 		FlippedBackends      []string           `json:"flipped_backends"`
 		GatewayAliases       []gatewayAliasView `json:"gateway_aliases"`
 		TenantEmbedRows      []string           `json:"tenant_embed_rows"`
+		Warnings             []string           `json:"warnings"`
 	}
 	if err := json.Unmarshal(resp, &r); err != nil {
 		PrintJSON(resp)
@@ -694,6 +695,9 @@ func renderConfirmTable(resp []byte) error {
 	}
 	_ = w.Flush()
 	printGatewayAliases(os.Stdout, r.GatewayAliases)
+	for _, warning := range r.Warnings {
+		_, _ = fmt.Fprintf(os.Stdout, "warning: %s\n", sanitizeTerminal(warning))
+	}
 	return nil
 }
 

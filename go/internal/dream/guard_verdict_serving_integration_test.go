@@ -24,7 +24,7 @@ import (
 //	go test -tags=integration ./internal/dream/ -run TestGuardVerdictServingModel -count=1 -v
 
 // gvServe registers model (with cal when given) and makes it the serving
-// model through the swap's own call.
+// model through the swap's own call, the stored vectors labelled with it.
 func gvServe(t *testing.T, pool *pgxpool.Pool, model string, cal *embedmigration.GuardCalibration) {
 	t.Helper()
 	ctx := context.Background()
@@ -46,6 +46,12 @@ func gvServe(t *testing.T, pool *pgxpool.Pool, model string, cal *embedmigration
 		t.Fatal(err)
 	}
 	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// The vectors of the serving column carry the model the pointer now
+	// names, as a swap leaves them (issue #651, point 1: the pass reads in
+	// that model's space only).
+	if _, err := pool.Exec(ctx, `UPDATE context_blocks SET embed_model = $1 WHERE embedding IS NOT NULL`, model); err != nil {
 		t.Fatal(err)
 	}
 }

@@ -469,9 +469,17 @@ func (h *SettingsHandler) HandlePut(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if err := h.writeSetting(r, key, normalized, ws); err != nil {
+	displaced, err := h.writeSetting(r, key, normalized, ws)
+	if err != nil {
 		internalError(w, r.Context(), "settings: persist failed", err)
 		return
+	}
+	if displaced != nil {
+		// A cosine of another model's space left the row (issue #651,
+		// point 2): named, since the row holds one value per scope.
+		warnings = append(warnings, fmt.Sprintf(
+			"replaced %s = %s, written under the embedding model %s: it counted only while that model serves, and after a rollback to it the key's default applies — write it again then",
+			key, string(displaced.Value), displaced.Model))
 	}
 	if err := h.reload(r); err != nil {
 		// Persisted but not live — never report that as plain success.
@@ -630,22 +638,22 @@ func (h *SettingsHandler) checkSecretRef(r *http.Request, key, raw string, ar *a
 // A write of mcp.instructions also records, in the row's metadata, which
 // shipped wording was current when the text was written (#315): the base the
 // settings view compares the newest shipped wording against after an update.
-func (h *SettingsHandler) writeSetting(r *http.Request, key string, value json.RawMessage, scope string) error {
-	_, err := attributedTx(r.Context(), h.pool, func(tx pgx.Tx) (struct{}, error) {
+func (h *SettingsHandler) writeSetting(r *http.Request, key string, value json.RawMessage, scope string) (*store.DisplacedSetting, error) {
+	return attributedTx(r.Context(), h.pool, func(tx pgx.Tx) (*store.DisplacedSetting, error) {
 		if key == mcpInstructionsKey {
 			history := mcpInstructionsHistory()
 			meta, _ := json.Marshal(map[string]int{mcpInstructionsBaseField: history[len(history)-1].ID})
-			return struct{}{}, store.UpsertSettingWithMetadata(r.Context(), tx, key, scope, value, meta, actorID(r))
+			return nil, store.UpsertSettingWithMetadata(r.Context(), tx, key, scope, value, meta, actorID(r))
 		}
 		if config.IsCosineScale(key) {
 			// A cosine of the serving embedding model's space: the row is
 			// stamped with that model and counts only while it serves
-			// (migration 202).
-			return struct{}{}, store.UpsertSettingStamped(r.Context(), tx, key, scope, value, actorID(r))
+			// (migration 202); the value of another model it replaces is
+			// returned, for the answer (issue #651, point 2).
+			return store.UpsertSettingStampedDisplacing(r.Context(), tx, key, scope, value, actorID(r))
 		}
-		return struct{}{}, store.UpsertSetting(r.Context(), tx, key, scope, value, actorID(r))
+		return nil, store.UpsertSetting(r.Context(), tx, key, scope, value, actorID(r))
 	})
-	return err
 }
 
 // deleteSetting removes one override in an attributed transaction. scope is

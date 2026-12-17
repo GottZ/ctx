@@ -80,20 +80,31 @@ func rowStamp(t *testing.T, pool *pgxpool.Pool, name string) string {
 }
 
 // servingPair inserts an older anchor, checked already, and a newer block at
-// cosine 0.99 to it on two fresh axes, both of typ; returns the newer
-// block's id, the one the batch checks.
+// cosine 0.99 to it on two fresh axes, both of typ, their vectors labelled
+// with the model serving now (as the store's vector write labels them;
+// issue #651 point 1: with a pointer set the guard compares only vectors of
+// the serving model); returns the newer block's id, the one the batch checks.
 func servingPair(t *testing.T, pool *pgxpool.Pool, typ string, axis int, at time.Time) string {
 	t.Helper()
+	ctx := context.Background()
 	anchor := fmt.Sprintf("019f3000-0000-7000-9000-%012d", 2*axis)
 	block := fmt.Sprintf("019f3000-0000-7000-9000-%012d", 2*axis+1)
 	t7Insert(t, pool, anchor, anchor, typ, "learnings", "private", unitVec1024(axis, 1), at)
-	if _, err := pool.Exec(context.Background(),
+	if _, err := pool.Exec(ctx,
 		`UPDATE context_blocks SET guard_status = 'clean', metadata = metadata || '{"guard_status":"clean","guard_checked_at":"2026-12-01T00:00:00Z"}'
 		  WHERE id = $1::uuid`, anchor); err != nil {
 		t.Fatal(err)
 	}
 	t7Insert(t, pool, block, block, typ, "learnings", "private",
 		blendedVec1024(axis, axis+1, 0.99, float32(math.Sqrt(1-0.99*0.99))), at.Add(time.Minute))
+	model, err := embedmigration.ReadServingModel(ctx, pool)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE context_blocks SET embed_model = NULLIF($1, '') WHERE id = ANY($2::uuid[])`,
+		model, []string{anchor, block}); err != nil {
+		t.Fatal(err)
+	}
 	return block
 }
 

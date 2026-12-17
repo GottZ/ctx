@@ -72,7 +72,7 @@ func TestPrepareChecksWindowReachesTheFunction(t *testing.T) {
 			t.Fatal(err)
 		}
 		dup, rev := set.GuardThresholds("knowledge")
-		if _, err := checkBlock(ctx, tx, id, dup, rev, set.GuardCandidateTypes(), false, false); err != nil {
+		if _, err := checkBlockOf(ctx, tx, id, dup, rev, set.GuardCandidateTypes(), false, false, nil); err != nil {
 			t.Fatalf("check (ef %d): %v", ef, err)
 		}
 		if err := tx.QueryRow(ctx, `SELECT pg_stat_get_xact_blocks_fetched('idx_embedding_hnsw'::regclass)`).Scan(&h1); err != nil {

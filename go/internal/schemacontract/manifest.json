@@ -1,9 +1,9 @@
 {
   "manifest_version": 1,
   "generated_against": {
-    "migration_max": 202,
-    "migration_count": 90,
-    "migration_chain_sha256": "779814c27b43c884109d49e74a7937045cb0542101b017c7b37c2f0ce0e474e0",
+    "migration_max": 203,
+    "migration_count": 91,
+    "migration_chain_sha256": "9ce9c2b499994427c02952a64563edfd69cdf91a7a017b391813a1dcf90af136",
     "pg_major": 18,
     "image": "pgvector-timescaledb:pg18"
   },
@@ -6354,6 +6354,9 @@
     },
     "ctx_guard_check(p_block_id uuid, p_threshold_duplicate real, p_threshold_review real, p_candidate_types text[], p_same_scope_only boolean)": {
       "src_hash": "2a85de9ec3d6f3e2835eed2bab42a269337b06416ac197a793625b476f0b4f61"
+    },
+    "ctx_guard_check(p_block_id uuid, p_threshold_duplicate real, p_threshold_review real, p_candidate_types text[], p_same_scope_only boolean, p_embed_models text[])": {
+      "src_hash": "395dfa6ab3dae7ee2115a5257c79de8905135cddc796fc1cbf43a6f7fa6408a8"
     },
     "ctx_migration_rows(p_rel regclass, p_threshold bigint)": {
       "src_hash": "4029c6b45395dcdc3f8fd2886d8feff0a5b51d82b4a78358278a34f397c1add0"

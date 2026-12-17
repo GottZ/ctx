@@ -56,6 +56,18 @@ type GuardBinding struct {
 	Model string
 	// Calibration is Model's guard calibration; nil = it has none.
 	Calibration *embedmigration.GuardCalibration
+	// Labels are the embed_model labels whose vectors lie in Model's space:
+	// Model itself and the models an equivalence proof measured against it
+	// (a proven alias writes into the serving column under its own name).
+	// The guard compares only vectors carrying one of them (issue #651,
+	// point 1). Empty with a Model set means Model alone.
+	Labels []string
+	// StaleTypes names the types whose registry row carries another stamp
+	// (metadata.embed_model) than this Set's policy for it: the Set was
+	// loaded before a write or a swap restamped the row, and which of its
+	// thresholds count is not known until it reloads (issue #651, point 11).
+	// A consumer decides nothing while it is not empty (GuardTypesCurrent).
+	StaleTypes []string
 }
 
 // uncalibratedThreshold is what a Set bound to a model without calibration
@@ -84,6 +96,29 @@ func (s *Set) GuardCalibrated() bool {
 
 // GuardServingModel is the model the Set is bound to; "" when none is named.
 func (s *Set) GuardServingModel() string { return s.guard.Model }
+
+// GuardTypesCurrent reports whether the Set's type stamps are those of the
+// registry rows the binding read (GuardBinding.StaleTypes empty). The guard
+// batch and the verdict pass decide nothing on a Set that is not current; the
+// next tick, after the registry reloaded, decides.
+func (s *Set) GuardTypesCurrent() bool { return len(s.guard.StaleTypes) == 0 }
+
+// GuardStaleTypes names the types GuardTypesCurrent found restamped.
+func (s *Set) GuardStaleTypes() []string { return s.guard.StaleTypes }
+
+// GuardServingLabels are the embed_model labels of the vectors the guard may
+// compare on this Set (GuardBinding.Labels): nil when no model is named — the
+// labels play no part then, as before migration 202 —, else the model and
+// its proven aliases.
+func (s *Set) GuardServingLabels() []string {
+	switch {
+	case s.guard.Model == "":
+		return nil
+	case len(s.guard.Labels) == 0:
+		return []string{s.guard.Model}
+	}
+	return s.guard.Labels
+}
 
 // GuardUnboundTypes names the types whose own thresholds do not count on this
 // Set: set under another model than the bound one (or before any was named).

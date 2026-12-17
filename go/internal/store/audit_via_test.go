@@ -20,9 +20,10 @@ func TestAuditViaPin(t *testing.T) {
 		ViaMigration:    "migration",
 		ViaSQL:          "sql",
 		AuditViaGateway: "gateway",
+		ViaCutover:      "cutover",
 	}
-	if len(want) != 7 {
-		t.Fatalf("via constants are not pairwise distinct: %d distinct of 7", len(want))
+	if len(want) != 8 {
+		t.Fatalf("via constants are not pairwise distinct: %d distinct of 8", len(want))
 	}
 	if AuditViaGateway != "gateway" {
 		t.Errorf("AuditViaGateway = %q, want \"gateway\" (usageevents.Via, W06-18)", AuditViaGateway)

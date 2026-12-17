@@ -17,7 +17,7 @@ import (
 // the first switch or migration 202 otherwise), and the override layer drops
 // a row stamped with another model than the serving one
 // (settings.bindCosineRows). An environment value carries no model: a confirm
-// refuses while one is set (events.confirmNoCosineEnv).
+// refuses while one is set (events.confirmPreflightBinding).
 
 // ScaleCosine is the scale tag of a cosine-scale key.
 const ScaleCosine = "cosine"

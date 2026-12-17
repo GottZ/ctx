@@ -171,10 +171,14 @@ func guardCheckSQL(source string) string {
 }
 
 // The two forms of checkBlock's statement: through the index, and exact for
-// a small candidate circle (candidateCircle.exact).
+// a small candidate circle (candidateCircle.exact) — and the same two of a
+// batch bound to a serving model ($6, issue #651 point 1), whose candidates
+// are the blocks with a vector of that model only.
 var (
-	guardCheckIndexSQL = guardCheckSQL(guardCheckSourceIndex)
-	guardCheckExactSQL = guardCheckSQL(guardCheckSourceExact)
+	guardCheckIndexSQL      = guardCheckSQL(guardCheckSourceIndex)
+	guardCheckExactSQL      = guardCheckSQL(guardCheckSourceExact)
+	guardCheckIndexModelSQL = guardCheckSQL(guardCheckSourceIndexModel)
+	guardCheckExactModelSQL = guardCheckSQL(guardCheckSourceExactModel)
 )
 
 // guardIndexPlanOn and guardIndexPlanOff bracket the check through
@@ -198,6 +202,13 @@ const (
 // guardCheckSourceIndex is the check through the HNSW index: the function
 // itself, with all five parameters (design/02 §4.7 enumeration rule).
 const guardCheckSourceIndex = `ctx_guard_check($1::uuid, $2::real, $3::real, $4::text[], $5::boolean)`
+
+// guardCheckSourceIndexModel is the check through the HNSW index among the
+// blocks of one embedding model ($6): the six parameter form of the function
+// (migration 203), which takes as candidates only blocks whose embed_model is
+// $6. The five parameter form above stays the check of a batch without a
+// serving pointer, and of every binary before 203.
+const guardCheckSourceIndexModel = `ctx_guard_check($1::uuid, $2::real, $3::real, $4::text[], $5::boolean, $6::text[])`
 
 // guardNotSupersededSQL is the candidate predicate of migration 201, over a
 // candidate row aliased cb and the checked block's id as $1: the candidate is
@@ -286,7 +297,17 @@ var guardNotSupersededSQL = `(
 // candidate has) counts as no candidate: clean, similarity 0, no match — the
 // rule the function follows since migration 188 (issue #396). The guard sits
 // on the one row LIMIT 1 keeps, so it adds nothing per candidate.
-var guardCheckSourceExact = `(SELECT
+var guardCheckSourceExact = guardCheckSourceExactWith("")
+
+// guardCheckSourceExactModel is guardCheckSourceExact among the blocks of one
+// embedding model ($6), the exact twin of guardCheckSourceIndexModel.
+var guardCheckSourceExactModel = guardCheckSourceExactWith(`
+	       AND cb.embed_model = ANY($6::text[])`)
+
+// guardCheckSourceExactWith is the exact statement with cond (code-owned
+// SQL, "" or a line that starts with AND) among the candidate predicates.
+func guardCheckSourceExactWith(cond string) string {
+	return `(SELECT
 	    CASE WHEN h.id IS NULL THEN 'clean'
 	         WHEN h.sim >= $2::real THEN 'near_duplicate'
 	         WHEN h.sim >= $3::real THEN 'needs_review'
@@ -319,7 +340,8 @@ var guardCheckSourceExact = `(SELECT
 	       AND cb.lifecycle_state != 'chunk'
 	       AND cb.type_name = ANY($4::text[])
 	       AND cb.scope = ANY(b.circle)
-	       AND ` + guardNotSupersededSQL + `
+	       AND ` + guardNotSupersededSQL + cond + `
 	     ORDER BY (cb.embedding::halfvec(1024) <=> b.embedding::halfvec(1024)) + 0
 	     LIMIT 1
 	  ) h ON b.embedding IS NOT NULL AND h.sim <> 'NaN')`
+}

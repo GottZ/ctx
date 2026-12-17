@@ -413,8 +413,13 @@ func reconcileCentroidIndex(ctx context.Context, pool *pgxpool.Pool, threshold i
 	switch {
 	case rows > threshold && !exists:
 		// Plain CREATE INDEX, not CONCURRENTLY: it takes a SHARE lock, which
-		// blocks writers — and the ONLY writer of this table is this arm, which
-		// is right here. Readers (the retrieval path) are unaffected.
+		// blocks writers. Besides this arm, which is right here, the table
+		// has two: the swap of a re-embed migration, which empties it
+		// (events.dropSpaceCentroids) and takes its lock at its start, before
+		// it holds context_blocks, so it waits for the build without holding
+		// up the readers of context_blocks (issue #651, point 4); and a
+		// tenant prune, which deletes the tenant's rows. Both wait for the
+		// build. Readers (the retrieval path) are unaffected.
 		if _, err := pool.Exec(ctx,
 			`CREATE INDEX IF NOT EXISTS `+centroidHNSWIndex+
 				` ON graph_cluster_centroid USING hnsw (centroid halfvec_cosine_ops)`); err != nil {

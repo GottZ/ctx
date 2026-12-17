@@ -634,6 +634,7 @@ func (h *ManageHandler) handleEmbedMigrationRollback(w http.ResponseWriter, r *h
 		"to_model":         res.ToModel,
 		"sweep_cleared":    res.SweepCleared,
 		"flipped_backends": res.FlippedBackends,
+		"warnings":         res.Warnings,
 	})
 }
 
