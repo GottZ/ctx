@@ -107,6 +107,7 @@ func renderEmbedCalibration(out io.Writer, resp []byte) error {
 				Source string `json:"source"`
 			} `json:"calibration"`
 		} `json:"model"`
+		Warnings []string `json:"warnings"`
 	}
 	if err := json.Unmarshal(resp, &r); err != nil {
 		PrintJSON(resp)
@@ -127,6 +128,13 @@ func renderEmbedCalibration(out io.Writer, resp []byte) error {
 		b.WriteString(" — calibration written")
 	}
 	b.WriteString("\n")
+	// The server's warnings (a type name no row registers) — issue #651,
+	// point 16: the answer carried them, the terminal dropped them.
+	defer func() {
+		for _, w := range r.Warnings {
+			_, _ = fmt.Fprintf(out, "warning: %s\n", sanitizeTerminal(w))
+		}
+	}()
 	c := r.Model.Calibration
 	if c == nil || c.Guard == nil {
 		b.WriteString("  no calibration: a confirm onto this model is refused; as the serving model it decides nothing\n")

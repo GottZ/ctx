@@ -90,4 +90,15 @@ func TestEmbedMigrationCalibrateRendersTheValues(t *testing.T) {
 	if !strings.Contains(out.String(), "no calibration: a confirm onto this model is refused") {
 		t.Errorf("uncalibrated output: %s", out.String())
 	}
+	// The server's warnings — a type name no row registers, a typo most
+	// likely — reach the terminal (issue #651, point 16).
+	out.Reset()
+	if err := renderEmbedCalibration(&out, []byte(`{"success":true,"written":true,"model":{"model_key":"m","serving":false,`+
+		`"calibration":{"guard":{"threshold_duplicate":0.99,"threshold_review":0.93,"types":{"isue":{"threshold_duplicate":0.98}}}}},`+
+		`"warnings":["calibration.guard.types: no block type \"isue\" is registered — its values apply once one is"]}`)); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), `warning: calibration.guard.types: no block type "isue" is registered`) {
+		t.Errorf("output drops the server's warning:\n%s", out.String())
+	}
 }
