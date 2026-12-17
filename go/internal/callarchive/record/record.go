@@ -124,7 +124,11 @@ type Stats struct {
 	ChunksDropped      int64      `json:"chunks_dropped"`
 	StrataLost         int64      `json:"strata_lost"`
 	LastJanitor        *time.Time `json:"last_janitor,omitempty"`
-	JanitorError       string     `json:"janitor_error,omitempty"`
+	// Chunks and ChunksRead: the archive's chunks at the janitor's last
+	// measurement and how many it read (the rest came from its cache).
+	Chunks       int    `json:"chunks"`
+	ChunksRead   int    `json:"chunks_read"`
+	JanitorError string `json:"janitor_error,omitempty"`
 }
 
 type counters struct {
@@ -154,9 +158,13 @@ type Recorder struct {
 	running int
 	pending atomic.Int64
 
-	jmu      sync.Mutex
-	jstats   janitorStats
-	lastWarn atomic.Int64
+	jmu    sync.Mutex
+	jstats janitorStats
+	// janitorRun serializes janitor runs; chunkCache holds the per-pipeline
+	// sums of the chunks a run read (measure), under it.
+	janitorRun sync.Mutex
+	chunkCache map[string]chunkSums
+	lastWarn   atomic.Int64
 }
 
 // New returns a recorder; Install makes it the process's tap.
@@ -236,6 +244,8 @@ func (r *Recorder) Stats() Stats {
 		StrataLost:         r.cnt.strataLost.Load(),
 		Bytes:              r.budget.total(),
 		JanitorError:       j.err,
+		Chunks:             j.chunks,
+		ChunksRead:         j.chunksRead,
 	}
 	if !j.oldest.IsZero() {
 		o := j.oldest

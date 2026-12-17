@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"testing"
 	"time"
 
@@ -111,4 +112,57 @@ func TestMeasureArchiveOverhead(t *testing.T) {
 			c.name, len(req), len(answer), reqZ, respZ, stored, rows)
 	}
 	t.Logf("stats %+v", f.rec.Stats())
+}
+
+// TestMeasureJanitorReads measures what one janitor run reads of the table
+// (review F7 of #689): heap and TOAST blocks of the archive's chunks
+// (pg_statio_all_tables, hits and reads) and the time, for the first run
+// (every chunk) and a second one (the young chunk only), over rows of
+// decide size spread over 30 daily chunks, retention 0. Skipped without
+// CTX_ARCHIVE_MEASURE.
+//
+//	CTX_ARCHIVE_MEASURE=60000 go test -tags=integration ./internal/callarchive/record/ -run TestMeasureJanitorReads -count=1 -v
+func TestMeasureJanitorReads(t *testing.T) {
+	nStr := os.Getenv("CTX_ARCHIVE_MEASURE")
+	if nStr == "" {
+		t.Skip("CTX_ARCHIVE_MEASURE not set")
+	}
+	n, err := strconv.Atoi(nStr)
+	if err != nil || n < 30 {
+		t.Fatalf("CTX_ARCHIVE_MEASURE=%q: want a row count of at least 30", nStr)
+	}
+	f := newFixture(t, record.Options{})
+	ctx := context.Background()
+	a := f.tenant(t, "arch-mj", "arch-mj1")
+	f.setPolicy(func(p *record.Policy) { p.Tenants = map[string]bool{a: true}; p.RetentionDays, p.MaxBytes = 0, 100<<30 })
+	for d := range 30 {
+		f.insertOld(t, time.Duration(d)*24*time.Hour+time.Hour, n/30, 2200, "arch-mj1")
+	}
+	if _, err := f.pool.Exec(ctx, `ANALYZE context_call_archive`); err != nil {
+		t.Fatal(err)
+	}
+	blocks := func() int64 {
+		var b int64
+		if err := f.pool.QueryRow(ctx, `SELECT coalesce(sum(coalesce(s.heap_blks_read,0)+coalesce(s.heap_blks_hit,0)+coalesce(s.toast_blks_read,0)+coalesce(s.toast_blks_hit,0)),0)::bigint
+		  FROM timescaledb_information.chunks c JOIN pg_statio_all_tables s ON s.schemaname = c.chunk_schema AND s.relname = c.chunk_name
+		 WHERE c.hypertable_name = 'context_call_archive'`).Scan(&b); err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	run := func(label string) {
+		time.Sleep(1500 * time.Millisecond) // let the statistics of the last statements flush
+		before := blocks()
+		start := time.Now()
+		if err := f.rec.Janitor(ctx); err != nil {
+			t.Fatal(err)
+		}
+		took := time.Since(start)
+		time.Sleep(1500 * time.Millisecond)
+		s := f.rec.Stats()
+		t.Logf("%s: %d of %d chunks read, %d blocks (%.1f MB at 8 KiB), %s, bytes %d", label, s.ChunksRead, s.Chunks,
+			blocks()-before, float64(blocks()-before)*8192/1e6, took.Round(time.Millisecond), s.Bytes)
+	}
+	run("first run")
+	run("second run")
 }

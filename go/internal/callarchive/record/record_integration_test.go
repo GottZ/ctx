@@ -491,3 +491,75 @@ func TestRecordClearOfATenant(t *testing.T) {
 		t.Errorf("clear: %d (err %v), %d rows left, want 1 deleted and B's row kept", n, err, f.rows(t, `true`))
 	}
 }
+
+// insertOld puts n rows of pipeline into the archive at created_at = ago
+// before now, with the writer's shape and stored_bytes each (the writer
+// stamps a call's start, never a past day: old rows need a fixture).
+func (f *fixture) insertOld(t *testing.T, ago time.Duration, n, stored int, scope string) {
+	t.Helper()
+	if _, err := f.pool.Exec(context.Background(), `INSERT INTO context_call_archive (created_at, call_id, pipeline, scopes, request_z, stored_bytes)
+	  SELECT now() - $1::interval, uuidv7(), 'dream-eval', ARRAY[$4::text], decode(repeat(md5(g::text), 24), 'hex'), $3
+	    FROM generate_series(1, $2) g`, ago.String(), n, stored, scope); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestJanitorReadsYoungAndChangedChunks (review F7 of #689): with
+// archive.retention_days 0 nothing is dropped, and a janitor run reads only
+// the young chunks and the chunks whose counters moved since its last read;
+// the budget's sum stays the table's.
+func TestJanitorReadsYoungAndChangedChunks(t *testing.T) {
+	f := newFixture(t, record.Options{})
+	ctx := context.Background()
+	a := f.tenant(t, "arch-jc", "arch-jc1", "arch-jc-old")
+	f.setPolicy(func(p *record.Policy) {
+		p.Tenants = map[string]bool{a: true}
+		p.RetentionDays, p.MaxBytes = 0, 100<<30
+	})
+	f.insertOld(t, 10*24*time.Hour, 100, 1000, "arch-jc1")
+	f.insertOld(t, 20*24*time.Hour, 100, 1000, "arch-jc1")
+	f.insertOld(t, 40*24*time.Hour, 50, 1000, "arch-jc-old")
+	f.call(t, "guard-verdict", "arch-jc1")
+	f.settle(t)
+	total := f.sum(t, `true`)
+
+	if err := f.rec.Janitor(ctx); err != nil {
+		t.Fatal(err)
+	}
+	s := f.rec.Stats()
+	if s.Chunks != 4 || s.ChunksRead != 4 || s.Bytes != total || s.ChunksDropped != 0 {
+		t.Fatalf("first run: %+v, want 4 chunks read, bytes %d, none dropped", s, total)
+	}
+	if err := f.rec.Janitor(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if s := f.rec.Stats(); s.ChunksRead != 1 || s.Bytes != total {
+		t.Errorf("second run read %d chunks (want only today's), bytes %d want %d", s.ChunksRead, s.Bytes, total)
+	}
+
+	// A clear in the oldest chunk moves its counters: a later run reads it
+	// again and the sum follows.
+	if _, err := store.ClearCallArchive(ctx, f.pool, []string{"arch-jc-old"}); err != nil {
+		t.Fatal(err)
+	}
+	want := total - 50*1000
+	deadline := time.Now().Add(15 * time.Second)
+	for {
+		if err := f.rec.Janitor(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if s := f.rec.Stats(); s.Bytes == want {
+			if s.ChunksRead < 2 {
+				t.Errorf("the run that saw the clear read %d chunks", s.ChunksRead)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("bytes %d, want %d after the clear (the changed chunk was not read again)", f.rec.Stats().Bytes, want)
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	if s := f.rec.Stats(); s.ChunksDropped != 0 {
+		t.Errorf("retention 0 dropped %d chunks", s.ChunksDropped)
+	}
+}
