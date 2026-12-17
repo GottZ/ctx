@@ -349,6 +349,40 @@ func TestEmbedMigrateRowsAreCheckedAgainstTheStoredVectors(t *testing.T) {
 		}
 	})
 
+	// Review of #644 (CodeRabbit T8): the record starts empty at a restart.
+	// A row of restricted trust that may see none of the stored blocks is
+	// checked beside a checked row — and to_backend, which had stored them
+	// all before the restart, has no record in the new process, is never due
+	// and so never checked: the restricted row paused after 20 cycles, and
+	// again after every resume.
+	t.Run("a_restricted_row_is_checked_beside_to_backend_after_a_restart", func(t *testing.T) {
+		defer resetMigrationFixture(t, pool)
+		migID := seedMigrationRow(t, pool, "running")
+		for i := 0; i < 12; i++ {
+			sens := "internal"
+			if i >= 8 {
+				sens = "public"
+			}
+			seedMigratableBlock(t, pool, fmt.Sprintf("restart-%02d", i), fmt.Sprintf("content %d", i), sens, time.Duration(100-i)*time.Minute)
+		}
+		a, c := newSpaceServer(t, 1, 0), newSpaceServer(t, 1, 0)
+		cycle(newSched(), router(embedNextPoolRow("embed-a", a.url, 100)), 8) // the internal blocks, then the process ends
+		rowC := embedNextPoolRow("embed-c", c.url, 200)
+		rowC.Trust = backends.TrustPublic
+		s := newSched()
+		r := router(embedNextPoolRow("embed-a", a.url, 100), rowC)
+		for i := 0; i < migrationRowMisses+2; i++ {
+			cycle(s, r, 4)
+		}
+		st := readMigrationRow(t, pool, migID)
+		if st.Status == "paused" && st.LastErr != nil {
+			t.Fatalf("paused: %s", *st.LastErr)
+		}
+		if got := countNextEmbedded(t, pool); got != 12 {
+			t.Errorf("stored = %d of 12, want all (the restricted row checked beside to_backend)", got)
+		}
+	})
+
 	// Review of #644 (CodeRabbit T7): the record of to_backend's own stores
 	// before its check kept 64 blocks. A first batch of more stored the 65th
 	// unrecorded, the check took it as to_backend's anchor — its own vector —
