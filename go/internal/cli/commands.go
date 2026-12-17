@@ -769,6 +769,7 @@ func guardStatsCmd(getClient func() (*Client, error)) *cobra.Command {
 			fmt.Printf("  Archived (dup):   %v\n", fmtVal("archived_dups"))
 			fmt.Printf("    by the verdict: %v\n", fmtVal("verdict_archived"))
 			fmt.Printf("  Verdict exhausted: %v\n", fmtVal("verdict_exhausted"))
+			fmt.Printf("  Verdict waiting:  %v\n", fmtVal("verdict_waiting"))
 			fmt.Printf("  Write log:        %v\n", fmtVal("write_log_entries"))
 			fmt.Printf("  Pending:          %v\n", fmtVal("pending_count"))
 			if dv, ok := d["deferred_verdicts"].(map[string]any); ok {
@@ -780,6 +781,12 @@ func guardStatsCmd(getClient func() (*Client, error)) *cobra.Command {
 			}
 			if gl, ok := d["last_guard_at"]; ok && gl != nil {
 				fmt.Printf("  Last guard run:   %v\n", gl)
+			}
+			if vl, ok := d["verdict_last_pass_at"]; ok && vl != nil {
+				fmt.Printf("  Last verdict pass: %v\n", vl)
+			}
+			if vs, ok := d["verdict_skipped_passes"].(float64); ok && vs > 0 {
+				fmt.Printf("  Verdict passes skipped: %v in a row (interactive demand)\n", vs)
 			}
 			return nil
 		},
