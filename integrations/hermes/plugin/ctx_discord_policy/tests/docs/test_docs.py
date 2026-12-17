@@ -176,12 +176,22 @@ def test_readme_names_the_reads_outside_the_published_api():
                "from hermes_cli.managed_scope import load_managed_env": "`hermes_cli.managed_scope.load_managed_env`",
                "from hermes_cli.tools_config import _get_plugin_toolset_keys":
                    "`hermes_cli.tools_config._get_plugin_toolset_keys`",
-               "from toolsets import TOOLSETS": "`toolsets.TOOLSETS`"}
+               "from toolsets import TOOLSETS": "`toolsets.TOOLSETS`",
+               "from speech.transcription.settings import BUILTIN_STT_PROVIDERS":
+                   "`speech.transcription.settings.BUILTIN_STT_PROVIDERS`",
+               "from speech.command_provider import BUILTIN_TTS_PROVIDERS":
+                   "`speech.command_provider.BUILTIN_TTS_PROVIDERS`",
+               "from tools.transcription_common import BUILTIN_STT_PROVIDERS":
+                   "`tools.transcription_common.BUILTIN_STT_PROVIDERS`",
+               "from tools.tts_tool import BUILTIN_TTS_PROVIDERS": "`tools.tts_tool.BUILTIN_TTS_PROVIDERS`",
+               "from hermes_cli.config_backups import backup_config, list_config_backups":
+                   "`hermes_cli.config_backups.backup_config`"}
     for statement, named in private.items():
         assert statement in sources, statement
         assert named in section, named
-    # the count the README gives is the number of names (the install contract test pins the same seven)
-    assert "Seven reads outside Hermes' published plugin API" in section
+    assert "`hermes_cli.config_backups.list_config_backups`" in section
+    # the count the README gives is the number of names (the install contract test pins the same thirteen)
+    assert "Thirteen names outside Hermes' published plugin API" in section
 
 
 def test_readme_names_every_environment_key_the_plugin_reads():

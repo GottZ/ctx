@@ -46,12 +46,12 @@ from ..store.file import _file_lock
 from . import docpath
 from . import ledger as ledger_mod
 from . import workspace
-from .desired import (TOOLSETS_OFF_KEY, Desired, FileWish, Server, default_wish, is_own_route, member_wish,
-                      members_route_name, owner_wish, route_name, routes, scheme_parts)
+from .desired import (PLUGINS_OFF_KEY, TOOLSETS_OFF_KEY, Desired, FileWish, Server, default_wish, is_own_route,
+                      member_wish, members_route_name, owner_wish, route_name, routes, scheme_parts)
 from .liveness import GatewayStart, gateway_start, in_force, retired_targets, routed_profiles, still_routed
 from .reconcile import Change, _lists, _record_path, own_routes, reconcile, verify
 from .restricted import (ProfileCheck, bundled_platform_plugins, check as check_profile, check_with_config,
-                         toolsets_off_form_problem, toolsets_to_disable)
+                         defaults_to_turn_off, toolsets_off_form_problem, toolsets_to_disable)
 
 BACKFILL_ENV = "DISCORD_HISTORY_BACKFILL"
 # Environment variables that win over config.yaml for the keys the plugin writes (``adapter.py:_gate_raw``,
@@ -270,7 +270,23 @@ def _member_wish(profile: str, home: Path, doc: Any, entry: dict) -> FileWish:
     off = toolsets_to_disable(home, plain)
     if off is None:
         off = frozenset(((entry.get("lists") or {}).get(TOOLSETS_OFF_KEY) or {}).get("added") or ())
-    return member_wish(profile, home, hermes_api.skill_names(home) or (), off)
+    return member_wish(profile, home, hermes_api.skill_names(home) or (), off, plugins_off(home, entry))
+
+
+def plugins_off(home: Path, entry: dict) -> frozenset[str]:
+    """The plugins the member profile's ``plugins.disabled`` gets (``member_wish``): those Hermes' default installer
+    put there that are no quiet platform plugin (``restricted.defaults_to_turn_off``), and those the plugin named there
+    before whose folder is still in the profile's plugins folder (a later Hermes catalog that no longer makes one a
+    default does not turn it on again here; turning a plugin off is never wrong in a member profile)."""
+    before = ((entry.get("lists") or {}).get(PLUGINS_OFF_KEY) or {}).get("added") or ()
+    kept = set()
+    for name in before:
+        try:
+            if isinstance(name, str) and (Path(home) / "plugins" / name).exists():
+                kept.add(name)
+        except (OSError, ValueError):
+            kept.add(name)           # cannot be looked at: stays turned off
+    return defaults_to_turn_off(home) | frozenset(kept)
 
 
 def configuration_lock(root: Optional[Path] = None):
@@ -666,6 +682,15 @@ def apply(desired: Desired, *, root: Optional[Path] = None, dry_run: bool = Fals
             if isinstance(failure, hermes_api.ConfigNotWritable):
                 raise hermes_api.ConfigNotWritable("; ".join([str(failure)] + notes)) from failure
             raise Refused([f"profile {writing!r}: {_problem_text(failure)}"] + notes) from failure
+        # What a process that finds a member profile's config.yaml broken falls back to: Hermes' newest good copy of
+        # it, which Hermes 1.0.1 and newer no longer write in this process (hermes_api.keep_good_copy). For every member
+        # profile this run prepared, written now or already as wished.
+        for profile in sorted(member_names - set(unprepared)):
+            if hermes_api.valid_profile_name(profile) and hermes_api.profile_exists(profile, root):
+                why = hermes_api.keep_good_copy(hermes_api.profile_home(profile, root))
+                if why:
+                    report.notes.append(f"{profile}: {why}; should its config.yaml break, Hermes may serve an older "
+                                        "copy of it until the file is fixed")
         stamp = now()
         # The routes stand in the file as this run wants them: a former target without a time gets this write's (a
         # gateway started after it no longer has the route); those the running gateway may still have stay.

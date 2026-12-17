@@ -193,9 +193,11 @@ def owner_wish(profile: str) -> FileWish:
 
 SKILLS_OFF_KEY = "skills.platform_disabled.discord"
 SKILLS_DISABLED_KEY = "skills.disabled"
+PLUGINS_OFF_KEY = "plugins.disabled"
 
 
-def member_wish(profile: str, home: Any, skills: Iterable[str] = (), toolsets_off: Iterable[str] = ()) -> FileWish:
+def member_wish(profile: str, home: Any, skills: Iterable[str] = (), toolsets_off: Iterable[str] = (),
+                plugins_off: Iterable[str] = ()) -> FileWish:
     """A member profile's file: the values the allowlist requires (``allowed.REQUIRED_VALUES``), its working
     directory being ``home``'s (``workspace.path``; the configuration manager creates the folder), every skill of
     the profile (``skills``) disabled, in Hermes' global list and in its list for Discord, and every toolset Hermes
@@ -209,11 +211,17 @@ def member_wish(profile: str, home: Any, skills: Iterable[str] = (), toolsets_of
     gate by admin rights (``gateway/run_inbound.py:_hm_skill_slash_rewrite``, ``_hm_bundle_slash_rewrite``). Only
     the global list reliably stops Hermes' essential skill (``hermes-agent``): the loader (``tools/skills_tool.py:
     _is_skill_disabled``) reads it always, the per-platform list only for a platform bound at that point. The
-    Discord list stays as a second barrier for every other skill."""
+    Discord list stays as a second barrier for every other skill.
+
+    Plugins: every plugin Hermes' default installer put into the profile that is no quiet platform plugin
+    (``plugins_off``, ``restricted.defaults_to_turn_off``: since Hermes 1.0.0 the Google model provider and Hermes
+    Mobile) is named in ``plugins.disabled``, which wins over ``plugins.enabled`` in every loader of Hermes; the plugin
+    never names itself there."""
     from . import allowed, workspace
 
     names = {str(s) for s in skills if str(s).strip()}
     off = {str(t) for t in toolsets_off if str(t).strip()} - set(ALLOWED_TOOLSETS)
+    plugins = {str(p).strip() for p in plugins_off if str(p).strip()} - {PLUGIN}
     return FileWish(profile, lists={SKILLS_DISABLED_KEY: set(names), SKILLS_OFF_KEY: set(names),
-                                    TOOLSETS_OFF_KEY: off},
+                                    TOOLSETS_OFF_KEY: off, PLUGINS_OFF_KEY: plugins},
                     scalars=allowed.required_values(workspace.path(home)))
