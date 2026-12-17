@@ -36,7 +36,8 @@ type row struct {
 	errClass string
 	start    time.Time
 	dur      time.Duration
-	booked   int64 // bytes of this row on the memory account
+	booked   int64    // bytes of this row on the memory account
+	keys     []string // the pool's keys when the attempt began (Options.Keys)
 }
 
 // enqueue hands a finished attempt to the writer; a full queue drops it
@@ -117,7 +118,7 @@ var errSkipTenant = errors.New("call archive: a scope's tenant does not record")
 // process blanks the keys, compresses, books the budget and inserts one row.
 func (r *Recorder) process(rw *row) {
 	pol := r.policy()
-	keys := r.keys()
+	keys := blankKeys(rw.keys, r.keys())
 	req := blank(rw.req, keys)
 	resp := blank(rw.resp, keys)
 	rw.path = blankString(rw.path, keys)
@@ -171,6 +172,24 @@ func (r *Recorder) keys() []string {
 		return nil
 	}
 	return r.opts.Keys()
+}
+
+// blankKeys are the keys a row is blanked with: those of the pool when its
+// attempt began, then those of the pool when it is written that were not
+// there yet — a key that left the pool in between (a reload after a 401, a
+// rotated secret) was the one the attempt sent and the one its answer may
+// echo.
+func blankKeys(begin, now []string) []string {
+	if len(begin) == 0 {
+		return now
+	}
+	out := slices.Clone(begin)
+	for _, k := range now {
+		if !slices.Contains(begin, k) {
+			out = append(out, k)
+		}
+	}
+	return out
 }
 
 // minKeyLen keeps a trivially short "key" from blanking ordinary text: a

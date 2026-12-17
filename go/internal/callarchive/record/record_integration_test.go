@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -23,6 +24,7 @@ import (
 	"github.com/GottZ/ctx/internal/callarchive/record"
 	"github.com/GottZ/ctx/internal/httpx"
 	"github.com/GottZ/ctx/internal/pgxdb"
+	"github.com/GottZ/ctx/internal/redact"
 	"github.com/GottZ/ctx/internal/store"
 	"github.com/GottZ/ctx/internal/testdb"
 )
@@ -616,5 +618,60 @@ func TestRecordHardDeleteTakesTheRowsOfAMovedBlock(t *testing.T) {
 	}
 	if n := f.rows(t, `block_ids = ARRAY[$1::uuid]`, stay); n != 1 {
 		t.Errorf("the tenant delete took a row of another tenant's block: %d left, want 1", n)
+	}
+}
+
+// TestRecordKeyThatLeftThePool (review of #689, bot Nr. 1): a key that is in
+// the pool when the attempt begins and gone before its row is written — a
+// pool reload while the attempt runs, after a 401 or a rotated secret — is
+// blanked all the same, in the request the attempt sent and in the answer
+// that echoes it; a key that joined the pool in between is blanked too (the
+// list at the write).
+func TestRecordKeyThatLeftThePool(t *testing.T) {
+	const key, joined = "sk-archive-left-0123456789", "sk-archive-joined-9876543210"
+	var keys atomic.Pointer[[]string]
+	keys.Store(&[]string{key})
+	f := newFixture(t, record.Options{Keys: func() []string { return *keys.Load() }})
+	a := f.tenant(t, "arch-kl", "arch-kl1")
+	f.setPolicy(func(p *record.Policy) { p.Tenants = map[string]bool{a: true} })
+	echo := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		keys.Store(&[]string{joined}) // the pool reloads without the key while the attempt runs
+		raw, _ := io.ReadAll(r.Body)
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = fmt.Fprintf(w, `{"error":"bad key %q, try %s","request":%q}`, r.Header.Get("Authorization"), joined, raw)
+	}))
+	defer echo.Close()
+	c := callarchive.NewCall("guard-verdict")
+	c.Scopes, c.Sensitivity = []string{"arch-kl1"}, "credentials"
+	body := []byte(`{"messages":[{"role":"user","content":"the key is ` + key + `"}]}`)
+	req, _ := http.NewRequestWithContext(callarchive.WithCall(context.Background(), c), http.MethodPost, echo.URL, bytes.NewReader(body))
+	req.Header.Set("Authorization", "Bearer "+key)
+	resp, err := httpx.DoRetryOnce(http.DefaultClient, req, body, httpx.WireOpenAIChat)
+	if err != nil {
+		t.Fatal(err)
+	}
+	errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+	_ = resp.Body.Close()
+	if !bytes.Contains(errBody, []byte(key)) || !bytes.Contains(errBody, []byte(joined)) || slices.Contains(*keys.Load(), key) {
+		t.Fatal("the backend did not echo the key, or the pool still holds it — the test would prove nothing")
+	}
+	f.settle(t)
+	var reqZ, respZ []byte
+	if err := f.pool.QueryRow(context.Background(), `SELECT request_z, response_z FROM context_call_archive`).Scan(&reqZ, &respZ); err != nil {
+		t.Fatal(err)
+	}
+	dec, _ := zstd.NewReader(nil)
+	defer dec.Close()
+	for name, z := range map[string][]byte{"request_z": reqZ, "response_z": respZ} {
+		raw, err := dec.DecodeAll(z, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if bytes.Contains(raw, []byte(key)) || !bytes.Contains(raw, []byte(redact.Redacted)) {
+			t.Errorf("%s keeps the key that left the pool: %s", name, raw)
+		}
+		if bytes.Contains(raw, []byte(joined)) {
+			t.Errorf("%s keeps the key that joined the pool: %s", name, raw)
+		}
 	}
 }
