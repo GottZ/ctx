@@ -62,6 +62,11 @@ var (
 	ErrBackendExternal         = errors.New("embedmigration: create: to_backend locality is \"external\" — a migration target must be \"local\" or \"lan\"")
 	ErrBackendNotGlobalScoped  = errors.New("embedmigration: create: to_backend is tenant-scoped, not global — invisible to the scheduler router (VisibleTo)")
 	ErrBackendMissingEmbedNext = errors.New("embedmigration: create: to_backend's model_map has no \"embed_next\" entry resolving to to_model")
+	// ErrBackendDisabled refuses a to_backend with enabled = false (issue
+	// #650): the first vectors come from it alone, and the arm's rows leave a
+	// disabled row out — every other row would wait for it until the
+	// migration paused.
+	ErrBackendDisabled = errors.New("embedmigration: create: to_backend is disabled — the migration's first vectors come from it; enable it, or create the migration for an enabled row")
 	ErrRestEmbeddingNextData   = errors.New("embedmigration: create: context_blocks has leftover embedding_next data from a prior migration — pass ReuseExisting or purge it first")
 	ErrReuseModelMismatch      = errors.New("embedmigration: create: ReuseExisting set but leftover embedding_next data's embed_model_next does not match to_model")
 	ErrReuseAfterRollback      = errors.New("embedmigration: create: ReuseExisting set but the last migration ended rolled_back — rollback data is never silently reused (§4.10)")
@@ -154,8 +159,9 @@ func StatfsChecker(path string) DiskChecker {
 //     constraint-violation message).
 //  2. both models registered in context_embed_models.
 //  3. stored_dims equal (§6.4/E-04-6: v1 rejects dimension changes).
-//  4. to_backend exists, Locality local or lan (not external), globally
-//     scoped, carries model_map["embed_next"].Model == to_model (§4.2).
+//  4. to_backend exists, is enabled, Locality local or lan (not external),
+//     globally scoped, carries model_map["embed_next"].Model == to_model
+//     (§4.2).
 //  5. no leftover embedding_next data unless ReuseExisting — and if reused,
 //     the leftover data's embed_model_next matches to_model AND the prior
 //     migration did not end rolled_back (§4.10).
@@ -281,10 +287,12 @@ func storedDims(ctx context.Context, q Querier, modelKey string) (int, error) {
 	return dims, nil
 }
 
-// validateToBackend enforces §4.2's create-time anchor: existence, a locality
-// other than external, global scope (VisibleTo — tenant-private backends are
-// invisible to the scheduler router), and a model_map["embed_next"] entry
-// resolving to toModel.
+// validateToBackend enforces §4.2's create-time anchor: existence, enabled
+// (the first vectors come from it alone; create checks it again under the
+// insert's lock, so a disable after the probe refuses too — issue #650), a
+// locality other than external, global scope (VisibleTo — tenant-private
+// backends are invisible to the scheduler router), and a
+// model_map["embed_next"] entry resolving to toModel.
 //
 // Why not external (design/04 §4.2, "Externes Ziel-Backend"): an embed role on
 // an external row is admitted only with metadata.embed_equivalence_verified
@@ -299,15 +307,19 @@ func storedDims(ctx context.Context, q Querier, modelKey string) (int, error) {
 // stays binding for every block, design §5 Bruchpfad 3).
 func validateToBackend(ctx context.Context, q Querier, backendName, toModel string) error {
 	var locality, scope string
+	var enabled bool
 	var modelMapRaw []byte
 	err := q.QueryRow(ctx,
-		`SELECT locality, scope, model_map FROM context_backends WHERE name = $1`, backendName,
-	).Scan(&locality, &scope, &modelMapRaw)
+		`SELECT locality, scope, enabled, model_map FROM context_backends WHERE name = $1`, backendName,
+	).Scan(&locality, &scope, &enabled, &modelMapRaw)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ErrBackendNotFound
 	}
 	if err != nil {
 		return fmt.Errorf("embedmigration: create: lookup backend %q: %w", backendName, err)
+	}
+	if !enabled {
+		return ErrBackendDisabled
 	}
 	if locality != backends.LocalityLocal && locality != backends.LocalityLAN {
 		return ErrBackendExternal
