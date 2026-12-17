@@ -3225,34 +3225,63 @@ func (r *spaceRefusal) reload(ctx context.Context, bpool *backends.Pool) {
 // store.ErrServingSpaceMoved (harrier W1d): the swap of a confirm or a
 // rollback committed after the caller chose its backend from bpool's
 // snapshot, so the snapshot is older than the swap. Its reload — normally the
-// NOTIFY's — happens here at once, after the write's transaction ended: an
-// instance whose notification is late or lost would otherwise embed and be
-// refused until it arrives. A refusal that arrives while such a reload of the
-// same pool is in flight leaves it to that one (spaceMovedReloading): every
-// write chosen from the stale snapshot is refused alike, and Pool.Reload
-// queues reloads one behind the other rather than merging them, so a burst
-// of refused requests would each wait for all reloads before its own.
+// NOTIFY's — starts here at once, in the background: an instance whose
+// notification is late or lost would otherwise embed and be refused until it
+// arrives. The refused writer does not wait for it (a request holds nothing
+// for it), and the reload does not end with the writer's context (a client
+// that went away must not take the instance's reload with it).
+//
+// Refusals of one pool share one drain (spaceReload): Pool.Reload queues
+// reloads one behind the other rather than merging them, so a burst of
+// refusals in the window would each queue a reload. A refusal while the drain
+// runs marks one more reload instead — never none: a reload that read before
+// a second swap (a rollback right after a confirm) is followed by one that
+// reads after it.
 func ReloadAfterSpaceMoved(ctx context.Context, bpool *backends.Pool, who, blockID string, refused error) {
 	if bpool == nil {
 		slog.Warn(who+": the serving vector column holds another model than this instance's pool snapshot chose — vector discarded, block stays pending",
 			"block_id", blockID, "error", refused)
 		return
 	}
-	v, _ := spaceMovedReloading.LoadOrStore(bpool, new(atomic.Bool))
-	inFlight := v.(*atomic.Bool)
-	if !inFlight.CompareAndSwap(false, true) {
-		slog.Info(who+": the serving vector column holds another model than this instance's pool snapshot chose — vector discarded, block stays pending, the pool reload is in flight",
+	v, _ := spaceReloads.LoadOrStore(bpool, new(spaceReload))
+	r := v.(*spaceReload)
+	r.pending.Store(true)
+	if !r.running.CompareAndSwap(false, true) {
+		slog.Info(who+": the serving vector column holds another model than this instance's pool snapshot chose — vector discarded, block stays pending, the pool reload in flight runs once more",
 			"block_id", blockID, "error", refused)
 		return
 	}
-	defer inFlight.Store(false)
-	slog.Warn(who+": the serving vector column holds another model than this instance's pool snapshot chose — vector discarded, pool reloaded, block stays pending",
+	slog.Warn(who+": the serving vector column holds another model than this instance's pool snapshot chose — vector discarded, pool reloads, block stays pending",
 		"block_id", blockID, "error", refused)
-	if err := bpool.Reload(ctx); err != nil {
-		slog.Warn(who+": pool reload after a refused vector failed — the NOTIFY reload is the fallback", "error", err)
+	go r.drain(context.WithoutCancel(ctx), bpool, who)
+}
+
+// spaceReload is the reload drain of one backend pool: running while a drain
+// goroutine owns it, pending while a refusal waits for a reload that starts
+// after it.
+type spaceReload struct {
+	running atomic.Bool
+	pending atomic.Bool
+}
+
+// drain reloads bpool as long as refusals are pending. A refusal that comes
+// between the drain's last look and its end left its mark while the drain
+// still ran: the drain takes it up again, unless that refusal's own call
+// already started the next drain.
+func (r *spaceReload) drain(ctx context.Context, bpool *backends.Pool, who string) {
+	for {
+		for r.pending.Swap(false) {
+			if err := bpool.Reload(ctx); err != nil {
+				slog.Warn(who+": pool reload after a refused vector failed — the next refusal or the NOTIFY reload retries", "error", err)
+			}
+		}
+		r.running.Store(false)
+		if !r.pending.Load() || !r.running.CompareAndSwap(false, true) {
+			return
+		}
 	}
 }
 
-// spaceMovedReloading holds, per backend pool, whether ReloadAfterSpaceMoved
-// is reloading it (*backends.Pool → *atomic.Bool).
-var spaceMovedReloading sync.Map
+// spaceReloads holds the reload drain of each backend pool
+// (*backends.Pool → *spaceReload).
+var spaceReloads sync.Map

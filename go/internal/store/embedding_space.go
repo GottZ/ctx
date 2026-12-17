@@ -143,9 +143,11 @@ const servingSpaceLockSQL = `LOCK TABLE context_blocks IN ROW EXCLUSIVE MODE`
 // embedmigration.ServingModel reads, under servingSpaceLockSQL. Without a
 // migration (ServingModel not known) and for a tenant's row nothing is
 // refused — what the column holds then is whatever the embed rows name, as
-// before W1d; the lock and the isolation read still run (one round trip), the
-// isolation is held against the transaction only once there is a column
-// model to compare with.
+// before W1d — with one exception that no writer of this tree meets (both
+// open READ COMMITTED): a transaction with one snapshot for its whole length
+// (REPEATABLE READ, SERIALIZABLE) is refused before the read, migration or
+// not, since that snapshot could predate a swap or the first migration that
+// committed since (review of W1d, F3 against N2).
 func checkServingSpace(ctx context.Context, tx pgx.Tx, src EmbeddingSource) error {
 	if src.tenant {
 		return nil
@@ -165,17 +167,14 @@ func checkServingSpace(ctx context.Context, tx pgx.Tx, src EmbeddingSource) erro
 	if err != nil {
 		return fmt.Errorf("store: store embedding: lock context_blocks: %w", err)
 	}
+	if iso != "read committed" && iso != "read uncommitted" {
+		return fmt.Errorf("store: store embedding: the serving space check needs a READ COMMITTED transaction, this one is %s — its snapshot could predate a swap, or the first migration, that committed since", iso)
+	}
 	serving, known, err := embedmigration.ServingModel(ctx, tx)
 	if err != nil {
 		return fmt.Errorf("store: store embedding: %w", err)
 	}
-	if !known {
-		return nil
-	}
-	if iso != "read committed" && iso != "read uncommitted" {
-		return fmt.Errorf("store: store embedding: the serving space check needs a READ COMMITTED transaction, this one is %s — its snapshot could predate a swap that committed since", iso)
-	}
-	if src.model == serving || src.provenAs == serving {
+	if !known || src.model == serving || src.provenAs == serving {
 		return nil
 	}
 	if src.provenAs != "" {

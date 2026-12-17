@@ -170,6 +170,20 @@ func onlyServing(t *testing.T, pool *pgxpool.Pool, want, when string) {
 	}
 }
 
+// waitSnapshotModel waits until the instance's snapshot resolves the embed
+// role of the flip target to want — the reload after a refusal runs in the
+// background — and returns what it names last.
+func waitSnapshotModel(t *testing.T, bp *backends.Pool, want string) string {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		if m := snapshotModel(t, bp); m == want || time.Now().After(deadline) {
+			return m
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
 // snapshotModel is the model the instance's snapshot resolves for the embed
 // role of the flip target.
 func snapshotModel(t *testing.T, bp *backends.Pool) string {
@@ -219,7 +233,7 @@ func TestEmbedSwapWindow_Integration(t *testing.T) {
 		if n := pendingCount(t, pool); n != 1 {
 			t.Fatalf("pending blocks after the refusal = %d, want 1 (the block waits for the next cycle)", n)
 		}
-		if m := snapshotModel(t, poolB); m != migToModel {
+		if m := waitSnapshotModel(t, poolB, migToModel); m != migToModel {
 			t.Fatalf("after the refusal B's snapshot names %q, want %q: the refusal reloads the pool", m, migToModel)
 		}
 
@@ -258,7 +272,7 @@ func TestEmbedSwapWindow_Integration(t *testing.T) {
 		if err != nil || embedded {
 			t.Fatalf("B's stale backfill: embedded=%v err=%v, want the write refused without an error", embedded, err)
 		}
-		if m := snapshotModel(t, poolB); m != migFromModel {
+		if m := waitSnapshotModel(t, poolB, migFromModel); m != migFromModel {
 			t.Fatalf("after the refusal B's snapshot names %q, want %q", m, migFromModel)
 		}
 		embedded, err = s.backfillOneEmbedding(ctx, backfillRouter(poolB, d), cfg, nil)

@@ -206,6 +206,10 @@ func TestBackfillPending_SwapWindow(t *testing.T) {
 		if memos != 0 {
 			t.Fatalf("the refused block carries %d memo(s), want none: the refusal is not the block's fault", memos)
 		}
+		deadline := time.Now().Add(10 * time.Second) // the reload after a refusal runs in the background
+		for swapSnapshotModel(t, bp) != serving && time.Now().Before(deadline) {
+			time.Sleep(10 * time.Millisecond)
+		}
 		if m := swapSnapshotModel(t, bp); m != serving {
 			t.Fatalf("after the refusal the instance's snapshot names %q, want %q", m, serving)
 		}

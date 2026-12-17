@@ -49,8 +49,11 @@ import (
 // itself, internal/events/embed_cutover.go), and writes of embedding_next,
 // which is not the serving column (the migration arm guards it with
 // migrationUnswapped). Not seen: SQL text assembled from pieces none of which
-// names the column, an ALTER COLUMN embedding TYPE … USING …, and a caller
-// that changes the tenant field of a source inside this package.
+// names the column (|| in dynamic PL/pgSQL, a table name in a variable for
+// CopyFrom), an ALTER COLUMN embedding TYPE … USING …, a PL/pgSQL variable
+// named embedding, a backend row built field by field before
+// EmbeddingSourceOf, and a caller that changes the tenant field of a source
+// inside this package.
 func TestServingVectorWritesCensus(t *testing.T) {
 	root := servingCensusRoot(t)
 	fset := token.NewFileSet()
@@ -119,7 +122,7 @@ func TestServingVectorWritesCensus(t *testing.T) {
 		"storeEmbeddingSet used in writeServingVectors",
 		"EmbeddingSource literal in EmbeddingSourceOf",
 		"EmbeddingSource literal in StoreEmbedding",
-		`"embedding" in internal/events/embed_cutover.go`,
+		`"embedding" in cutoverColumnRenames`,
 		"NULL assignment in internal/events/embed_cutover.go",
 		"CASE keep assignment in internal/store/blocks.go",
 		"migration NULL assignment",
@@ -132,8 +135,8 @@ func TestServingVectorWritesCensus(t *testing.T) {
 }
 
 // TestServingVectorCensusDetects probes the census itself: a census that
-// cannot see a write passes forever. The second half are the forms an
-// independent review of W1d found the first census blind for.
+// cannot see a write passes forever. The later groups are the forms two
+// independent reviews of W1d found the census blind for.
 func TestServingVectorCensusDetects(t *testing.T) {
 	const x = "internal/x/x.go"
 	for _, tc := range []struct {
@@ -167,6 +170,15 @@ func TestServingVectorCensusDetects(t *testing.T) {
 		{"an assignment split over two literals", x, "package x\nvar q = `UPDATE context_blocks SET embedding ` + `= $2 WHERE id = $1`", 1},
 		{"the SET list joined with a WHERE stays sanctioned only in the checked write", servingWriteFile,
 			"package store\nconst storeEmbeddingSet = `embedding = $2`\nfunc writeServingVectors() { _ = `UPDATE context_blocks SET ` + storeEmbeddingSet + ` WHERE id = $1` }", 0},
+		// Forms of the second review of W1d (2026-12-17).
+		{"a comment marker inside a string literal", x, "package x\nconst q = `UPDATE context_blocks SET title = 'a--b', embedding = $2 WHERE id = $1`", 1},
+		{"a block comment opened inside one literal", x, "package x\nconst q = `UPDATE context_blocks SET title = '/*', embedding = $2, content = '*/' WHERE id = $1`", 1},
+		{"a CASE whose second branch follows THEN(", x, "package x\nconst q = `UPDATE context_blocks SET embedding = CASE WHEN v.id IS NOT NULL THEN(v.vec) WHEN true THEN embedding END`", 1},
+		{"a tuple after another assignment", x, "package x\nconst q = `UPDATE context_blocks SET embed_model = $3, (embedding, embedding_stale) = ($2, false) WHERE id = $1`", 1},
+		{"the column name in capitals", x, "package x\nvar col = \"Embedding\"", 1},
+		{"the column name with a blank", x, "package x\nvar col = \"embedding \"", 1},
+		{"a source of a row made up on the spot", x, "package x\nimport (\n\"github.com/GottZ/ctx/internal/backends\"\n\"github.com/GottZ/ctx/internal/store\"\n)\nvar s = store.EmbeddingSourceOf(&backends.Backend{Scope: \"t1\"}, \"embed\")", 1},
+		{"the column name elsewhere in the cutover", servingSwapFile, "package events\nvar col = \"embedding\"", 1},
 		// What stays quiet.
 		{"the checked write itself", servingWriteFile,
 			"package store\nconst storeEmbeddingSet = `embedding = $2`\nfunc writeServingVectors() { _ = `UPDATE context_blocks SET ` + storeEmbeddingSet }", 0},
@@ -178,7 +190,8 @@ func TestServingVectorCensusDetects(t *testing.T) {
 		{"JSON field names are no column", x, "package x\ntype T struct{ E []float32 `json:\"embedding\"` }", 0},
 		{"a JSON answer built from pieces", x, "package x\nvar s = `{\"object\":\"embedding\",\"index\":` + \"1\" + `,\"embedding\":`", 0},
 		{"the model alias kind in SQL", x, "package x\nconst q = `SELECT 1 FROM context_model_aliases a WHERE a.kind = 'embedding'`", 0},
-		{"the cutover's renames", "internal/events/embed_cutover.go", "package events\nvar r = [][2]string{{\"embedding\", \"embedding_old\"}}", 0},
+		{"the cutover's renames", servingSwapFile, "package events\nvar cutoverColumnRenames = [][2]string{{\"embedding\", \"embedding_old\"}}", 0},
+		{"a string literal with an apostrophe and a comment", x, "package x\nconst q = `UPDATE context_blocks SET title = 'it''s' -- embedding = $2\n WHERE id = $1`", 0},
 		{"the source of a row", servingWriteFile, "package store\nfunc EmbeddingSourceOf() EmbeddingSource { return EmbeddingSource{model: \"m\"} }", 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -201,6 +214,7 @@ func TestServingVectorCensusDetects(t *testing.T) {
 		{"a quoted data fix", "UPDATE context_blocks SET \"embedding\" = embedding_old;", 1},
 		{"dynamic SQL in PL/pgSQL", "EXECUTE format('UPDATE context_blocks SET %I = $1 WHERE id = $2', 'embedding') USING v, id;", 1},
 		{"a row from a document", "NEW := jsonb_populate_record(NEW, jsonb_build_object('embedding', NEW.embedding_next));", 2},
+		{"a SELECT INTO the new row", "SELECT v INTO NEW.embedding FROM staged WHERE id = NEW.id;", 1},
 		{"a trigger dropping it", "BEGIN\n  NEW.embedding        := NULL;\nEND", 0},
 		{"a comment naming an assignment", "-- the backfill sets embedding = $2 later\nSELECT 1;", 0},
 	} {
@@ -220,6 +234,8 @@ const (
 	servingSourceFunc = "EmbeddingSourceOf"
 	servingSeedFile   = "internal/store/blocks.go"
 	servingSeedFunc   = "StoreEmbedding"
+	servingSwapFile   = "internal/events/embed_cutover.go"
+	servingRenamesVar = "cutoverColumnRenames"
 	// servingJoinHole stands for a non-literal operand of a joined string.
 	servingJoinHole = " \x00 "
 	// servingDataFinding opens the finding of the column name as SQL data.
@@ -245,7 +261,9 @@ var (
 	// content change (InvalidateEmbeddingTx) with exactly one branch.
 	servingNullValue      = regexp.MustCompile(`^null\b`)
 	servingKeepValue      = regexp.MustCompile(`^case\s+when\s+[^;]*?\s+then\s+embedding\s+end\b`)
-	servingTupleSet       = regexp.MustCompile(`set\s*\(([^)]*)\)\s*=`)
+	servingWhen           = regexp.MustCompile(`\bwhen\b`)
+	servingElse           = regexp.MustCompile(`\belse\b`)
+	servingTupleSet       = regexp.MustCompile(`(?:\bset|,)\s*\(([^)]*)\)\s*=`)
 	servingInsert         = regexp.MustCompile(`insert\s+into\s+(?:public\.)?context_blocks\b\s*(\([^)]*\))?`)
 	servingMerge          = regexp.MustCompile(`\bmerge\s+into\s+(?:public\.)?context_blocks\b`)
 	servingCopy           = regexp.MustCompile(`\bcopy\s+(?:public\.)?context_blocks\b`)
@@ -253,9 +271,8 @@ var (
 	servingColumnData     = regexp.MustCompile(`'embedding'`)
 	servingAliasKind      = regexp.MustCompile(`kind\s*=\s*$`)
 	servingPopulateRecord = regexp.MustCompile(`\bjsonb?_populate_record`)
+	servingIntoNew        = regexp.MustCompile(`\binto\s+new\.embedding\b`)
 	servingColumnWord     = regexp.MustCompile(`\bembedding\b`)
-	servingBlockComment   = regexp.MustCompile(`(?s)/\*.*?\*/`)
-	servingLineComment    = regexp.MustCompile(`--[^\n]*`)
 	servingSpaces         = regexp.MustCompile(`\s+`)
 	// servingNullAssignment is the dropped form, for the census's proof that
 	// it read the sites it knows.
@@ -263,12 +280,48 @@ var (
 )
 
 // servingNormalize folds SQL text to the form the rules read: comments
-// removed, identifier quotes dropped, lower case, whitespace collapsed.
+// outside string literals removed, identifier quotes dropped, lower case,
+// whitespace collapsed.
 func servingNormalize(text string) string {
-	s := servingBlockComment.ReplaceAllString(text, " ")
-	s = servingLineComment.ReplaceAllString(s, " ")
-	s = strings.ReplaceAll(s, `"`, "")
+	s := strings.ReplaceAll(servingStripComments(text), `"`, "")
 	return servingSpaces.ReplaceAllString(strings.ToLower(s), " ")
+}
+
+// servingStripComments removes -- and /* */ comments outside '…' literals
+// (a doubled apostrophe inside one closes and reopens it, which reads the
+// same). Inside a literal they are text: `title = 'a--b', embedding = $2`
+// keeps its assignment.
+func servingStripComments(text string) string {
+	var b strings.Builder
+	quoted := false
+	for i := 0; i < len(text); i++ {
+		c := text[i]
+		switch {
+		case quoted:
+			b.WriteByte(c)
+			quoted = c != '\''
+		case c == '\'':
+			quoted = true
+			b.WriteByte(c)
+		case c == '-' && i+1 < len(text) && text[i+1] == '-':
+			end := strings.IndexByte(text[i:], '\n')
+			if end < 0 {
+				return b.String()
+			}
+			i += end - 1
+			b.WriteByte(' ')
+		case c == '/' && i+1 < len(text) && text[i+1] == '*':
+			end := strings.Index(text[i+2:], "*/")
+			if end < 0 {
+				return b.String()
+			}
+			i += end + 3
+			b.WriteByte(' ')
+		default:
+			b.WriteByte(c)
+		}
+	}
+	return b.String()
 }
 
 // servingVectorSQLWrites names each way text writes a vector into the
@@ -279,7 +332,7 @@ func servingVectorSQLWrites(text string) []string {
 	for _, m := range servingAssignment.FindAllStringIndex(s, -1) {
 		value := s[m[1]:]
 		keep := servingKeepValue.FindString(value)
-		if keep != "" && (strings.Count(keep, " then ") != 1 || strings.Contains(keep, " else ")) {
+		if keep != "" && (len(servingWhen.FindAllString(keep, -1)) != 1 || servingElse.MatchString(keep)) {
 			keep = ""
 		}
 		if !servingNullValue.MatchString(value) && keep == "" {
@@ -307,6 +360,7 @@ func servingVectorSQLWrites(text string) []string {
 		{servingCopy, "a COPY into context_blocks"},
 		{servingRenameOnto, "renames a column to embedding"},
 		{servingPopulateRecord, "writes a row from a document"},
+		{servingIntoNew, "selects into NEW.embedding"},
 	} {
 		for _, m := range re.re.FindAllString(s, -1) {
 			out = append(out, re.what+": "+m)
@@ -369,6 +423,7 @@ func servingVectorGoWrites(fset *token.FileSet, f *ast.File, rel string, seen ma
 	// the checked write. Its literal, its declaration and its uses inside the
 	// checked write are the one way in.
 	sanctioned := map[*ast.BasicLit]bool{}
+	renames := map[*ast.BasicLit]bool{}
 	decls := map[*ast.Ident]bool{}
 	for _, decl := range f.Decls {
 		gd, ok := decl.(*ast.GenDecl)
@@ -381,6 +436,14 @@ func servingVectorGoWrites(fset *token.FileSet, f *ast.File, rel string, seen ma
 				continue
 			}
 			for i, name := range vs.Names {
+				if rel == servingSwapFile && name.Name == servingRenamesVar && i < len(vs.Values) {
+					ast.Inspect(vs.Values[i], func(m ast.Node) bool {
+						if lit, ok := m.(*ast.BasicLit); ok {
+							renames[lit] = true
+						}
+						return true
+					})
+				}
 				if name.Name != servingSetConst {
 					continue
 				}
@@ -426,12 +489,12 @@ func servingVectorGoWrites(fset *token.FileSet, f *ast.File, rel string, seen ma
 	}
 	joinedLits := map[*ast.BasicLit]bool{}
 	chains := map[*ast.BinaryExpr]bool{}
-	scan := func(pos token.Pos, v string) {
-		if v == "embedding" {
-			switch rel {
-			case "internal/events/embed_cutover.go":
-				seen[`"embedding" in `+rel]++
-			case "internal/modelalias/registry.go": // the alias kind, not a column
+	scan := func(lit *ast.BasicLit, pos token.Pos, v string) {
+		if strings.EqualFold(strings.TrimSpace(v), "embedding") {
+			switch {
+			case lit != nil && renames[lit]:
+				seen[`"embedding" in cutoverColumnRenames`]++
+			case rel == "internal/modelalias/registry.go" && v == "embedding": // the alias kind, not a column
 			default:
 				at(pos, `names the column "embedding" for SQL built at run time`)
 			}
@@ -459,6 +522,9 @@ func servingVectorGoWrites(fset *token.FileSet, f *ast.File, rel string, seen ma
 				at(n.Pos(), "builds an EmbeddingSource by hand — take it from the answering row (EmbeddingSourceOf)")
 			}
 		case *ast.CallExpr:
+			if servingCalls(n.Fun, servingSourceFunc, inStore) && len(n.Args) > 0 && servingMadeUp(n.Args[0]) {
+				at(n.Pos(), "takes the source of a row made up on the spot — EmbeddingSourceOf names the row that answered")
+			}
 			if servingCalls(n.Fun, servingSeedFunc, inStore) {
 				at(n.Pos(), "calls the seeding form StoreEmbedding in production code — StoreEmbeddingFrom with EmbeddingSourceOf")
 			}
@@ -480,14 +546,14 @@ func servingVectorGoWrites(fset *token.FileSet, f *ast.File, rel string, seen ma
 				return true
 			}
 			if v, ok := servingJoined(n, joinedLits, chains); ok {
-				scan(n.Pos(), strings.TrimSpace(v))
+				scan(nil, n.Pos(), strings.TrimSpace(v))
 			}
 		case *ast.BasicLit:
 			if n.Kind != token.STRING || sanctioned[n] || joinedLits[n] {
 				return true
 			}
 			if v, err := strconv.Unquote(n.Value); err == nil {
-				scan(n.Pos(), v)
+				scan(n, n.Pos(), v)
 			}
 		}
 		return true
@@ -505,6 +571,16 @@ func servingIsSource(typ ast.Expr, inStore bool) bool {
 		return t.Sel.Name == servingSourceType
 	}
 	return false
+}
+
+// servingMadeUp reports whether e is a composite literal or its address — a
+// backend row written into the call instead of the one that answered.
+func servingMadeUp(e ast.Expr) bool {
+	if u, ok := e.(*ast.UnaryExpr); ok && u.Op == token.AND {
+		e = u.X
+	}
+	_, ok := e.(*ast.CompositeLit)
+	return ok
 }
 
 // servingCalls reports whether fun names the function name of this package

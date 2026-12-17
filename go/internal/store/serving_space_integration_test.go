@@ -126,10 +126,10 @@ func TestServingSpaceSource_Integration(t *testing.T) {
 	})
 
 	// The check needs one snapshot per statement: a transaction that keeps
-	// one for its whole length could have read before a swap that committed
-	// since, and is refused once there is a column model to compare with.
-	// Without a migration nothing is refused, whatever the isolation.
-	t.Run("repeatable_read_is_refused_once_a_migration_exists", func(t *testing.T) {
+	// one for its whole length could have read before a swap — or before the
+	// first migration — that committed since. It is refused with and without
+	// a migration (no writer of this tree opens one).
+	t.Run("repeatable_read_is_refused", func(t *testing.T) {
 		f.reset()
 		id := f.block("w1d repeatable read")
 		write := func() error {
@@ -140,12 +140,29 @@ func TestServingSpaceSource_Integration(t *testing.T) {
 			defer func() { _ = tx.Rollback(ctx) }()
 			return store.StoreEmbedding(ctx, tx, id, w1dFrom, w1dVec())
 		}
-		if err := write(); err != nil {
-			t.Fatalf("without a migration a REPEATABLE READ write is refused: %v", err)
+		if err := write(); err == nil {
+			t.Fatal("without a migration a write in a REPEATABLE READ transaction passed the serving space check")
 		}
 		f.migration("verifying")
 		if err := write(); err == nil {
 			t.Fatal("with a migration a write in a REPEATABLE READ transaction passed the serving space check")
+		}
+		// The snapshot of before the first migration: taken while there was
+		// none, the write comes after the migration committed (review N2).
+		f.reset()
+		id = f.block("w1d repeatable read, old snapshot")
+		tx, err := pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = tx.Rollback(ctx) }()
+		var n int
+		if err := tx.QueryRow(ctx, `SELECT count(*) FROM context_embed_migrations`).Scan(&n); err != nil || n != 0 {
+			t.Fatalf("snapshot before the first migration: %d rows, err %v", n, err)
+		}
+		f.migration("done")
+		if err := store.StoreEmbedding(ctx, tx, id, w1dFrom, w1dVec()); err == nil {
+			t.Fatalf("a REPEATABLE READ snapshot of before the first migration wrote %q while the column holds %q", w1dFrom, w1dTo)
 		}
 	})
 }
