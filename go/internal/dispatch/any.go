@@ -21,7 +21,9 @@ import (
 //     immediate half, without its side effects): of the lowest stage that
 //     has one, the candidate with the lowest relative load (held + weight) /
 //     slots — on a target without slots (pass-through) the count of its
-//     running leases. A tie goes to the next target in a rotating order.
+//     running leases. A tie goes to the target chosen least recently, so
+//     ties go round within each group of targets however the calls of
+//     several groups interleave (ahead).
 //  2. Otherwise the request waits where it is expected to wait least: of
 //     the lowest stage, the lowest (held + queued + weight) / slots, times
 //     the mean lease duration of the class there when every candidate has
@@ -199,55 +201,75 @@ func (d *Dispatcher) chooseLocked(ctx context.Context, cands []Candidate, class 
 		return ch
 	}
 	ch.distinct = distinctTargets(cands, ch.sts)
-	m := len(ch.distinct)
-	start := int(d.rot % uint64(m))
-	d.rot++
 
 	// 1. A unit free now.
 	best, bestLoad := -1, 0.0
-	for k := 0; k < m; k++ {
-		i := ch.distinct[(start+k)%m]
+	for _, i := range ch.distinct {
 		if !d.freeNowLocked(ch.sts[i], ch.ws[i]) {
 			continue
 		}
 		load := d.relativeLoadLocked(ch.sts[i], ch.ws[i])
-		if best < 0 || cands[i].Stage < cands[best].Stage ||
-			(cands[i].Stage == cands[best].Stage && load < bestLoad) {
+		if ch.ahead(cands, i, best, load, bestLoad) {
 			best, bestLoad = i, load
 		}
 	}
-	if best >= 0 {
-		ch.idx = best
+	if best < 0 {
+		// 2. The shortest expected wait.
+		best = d.waitChoiceLocked(cands, ch, class)
+	}
+	if best < 0 {
+		// No candidate could admit it or queue it (an external request no
+		// target offers, every in-house queue at its cap): the first
+		// candidate gives the refusal Acquire gives.
+		ch.idx = 0
 		return ch
 	}
+	ch.idx = best
+	ch.sts[best].lastChosen = d.choices
+	d.choices++
+	return ch
+}
 
-	// 2. The shortest expected wait.
+// waitChoiceLocked is step 2 of the choice (no candidate has a unit free
+// now): of the candidates that could admit the request and whose queue has
+// room for it, the one of the lowest stage with the shortest expected wait;
+// -1 when there is none.
+func (d *Dispatcher) waitChoiceLocked(cands []Candidate, ch choice, class Class) int {
 	timed := true
 	for _, i := range ch.distinct {
 		if d.waitableLocked(ch.sts[i], ch.ws[i]) && ch.sts[i].leaseRing(class).mean() <= 0 {
 			timed = false
 		}
 	}
-	bestWait := 0.0
-	for k := 0; k < m; k++ {
-		i := ch.distinct[(start+k)%m]
+	best, bestWait := -1, 0.0
+	for _, i := range ch.distinct {
 		if !d.waitableLocked(ch.sts[i], ch.ws[i]) || !d.queueRoomLocked(ch.sts[i], ch.ws[i]) {
 			continue
 		}
 		wait := d.expectedWaitLocked(ch.sts[i], ch.ws[i], timed)
-		if best < 0 || cands[i].Stage < cands[best].Stage ||
-			(cands[i].Stage == cands[best].Stage && wait < bestWait) {
+		if ch.ahead(cands, i, best, wait, bestWait) {
 			best, bestWait = i, wait
 		}
 	}
-	if best < 0 {
-		// No candidate could admit it or queue it (an external request no
-		// target offers, every in-house queue at its cap): the first
-		// candidate gives the refusal Acquire gives.
-		best = 0
+	return best
+}
+
+// ahead reports whether candidate i goes before the best so far (best < 0:
+// none yet): the lower stage, then the lower value v (the relative load, or
+// the expected wait), then the target chosen less recently (lastChosen). The
+// tie-break lives on the targets, not on the group: a tie goes round within
+// whichever group meets it, however the calls of several groups interleave,
+// and its state is one stamp per target, whatever the number of groups.
+func (ch *choice) ahead(cands []Candidate, i, best int, v, bestV float64) bool {
+	switch {
+	case best < 0:
+		return true
+	case cands[i].Stage != cands[best].Stage:
+		return cands[i].Stage < cands[best].Stage
+	case v != bestV:
+		return v < bestV
 	}
-	ch.idx = best
-	return ch
+	return ch.sts[i].lastChosen < ch.sts[best].lastChosen
 }
 
 // distinctTargets is one candidate per target, in the order the targets

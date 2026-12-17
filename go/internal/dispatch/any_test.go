@@ -704,3 +704,50 @@ func TestAcquireAnySameTargetKeepsItsLowestStage(t *testing.T) {
 		}
 	})
 }
+
+// Ties rotate within each group (CodeRabbit on #646): calls that alternate
+// between two disjoint groups of two targets, each released before the next
+// call, use every target of both groups. One counter shared by all groups
+// advanced by two between a group's calls, so modulo two each group started
+// on the same target every time and its other target never served. Three
+// targets of one group take turns as well.
+func TestAcquireAnyTiesRotatePerGroup(t *testing.T) {
+	const anyOriginD = "http://gpu-d:8089"
+	t.Run("two groups alternate", func(t *testing.T) {
+		d, _ := newTestDispatcher(t, DefaultSettings(), slotsPolicy(map[string]int{testOrigin: 2, anyOriginB: 2, anyOriginC: 2, anyOriginD: 2}))
+		groups := [][]Candidate{bgCands(testOrigin, anyOriginB), bgCands(anyOriginC, anyOriginD)}
+		seen := map[string]int{}
+		for i := 0; i < 8; i++ {
+			cands := groups[i%2]
+			idx, l, _, err := d.AcquireAny(context.Background(), cands)
+			if err != nil {
+				t.Fatal(err)
+			}
+			seen[originOf(cands, idx)]++
+			l.Release()
+		}
+		for _, o := range []string{testOrigin, anyOriginB, anyOriginC, anyOriginD} {
+			if seen[o] != 2 {
+				t.Fatalf("idle ties of two alternating groups = %v, want 2 on each target", seen)
+			}
+		}
+	})
+	t.Run("three targets", func(t *testing.T) {
+		d, _ := newTestDispatcher(t, DefaultSettings(), slotsPolicy(map[string]int{testOrigin: 2, anyOriginB: 2, anyOriginC: 2}))
+		cands := bgCands(testOrigin, anyOriginB, anyOriginC)
+		seen := map[string]int{}
+		for i := 0; i < 9; i++ {
+			idx, l, _, err := d.AcquireAny(context.Background(), cands)
+			if err != nil {
+				t.Fatal(err)
+			}
+			seen[originOf(cands, idx)]++
+			l.Release()
+		}
+		for _, o := range []string{testOrigin, anyOriginB, anyOriginC} {
+			if seen[o] != 3 {
+				t.Fatalf("idle ties over three targets = %v, want 3 on each", seen)
+			}
+		}
+	})
+}
