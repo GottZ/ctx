@@ -23,12 +23,20 @@ func (r *recObserver) NotePeerInstance(backendID, instance string) {
 	r.calls = append(r.calls, "note:"+backendID+":"+instance)
 }
 
-func (r *recObserver) MarkSelfLoop(backendID string) {
-	r.calls = append(r.calls, "self:"+backendID)
+func (r *recObserver) MarkSelfLoop(backendID, config string) {
+	r.calls = append(r.calls, "self:"+backendID+withConfig(config))
 }
 
-func (r *recObserver) NoteServed(backendID string) {
-	r.calls = append(r.calls, "served:"+backendID)
+func (r *recObserver) NoteServed(backendID, config string) {
+	r.calls = append(r.calls, "served:"+backendID+withConfig(config))
+}
+
+// withConfig is the record suffix of a target's Config ("" without one).
+func withConfig(config string) string {
+	if config == "" {
+		return ""
+	}
+	return "@" + config
 }
 
 func resetDefaultObserver(t *testing.T) {
@@ -99,6 +107,22 @@ func TestObserve(t *testing.T) {
 	_ = Observe(WithObserver(t.Context(), zero), Target{BackendID: "z"}, 508, hdr(HeaderLoopToken, own, HeaderInstance, uid(2)))
 	if !slices.Equal(zero.calls, []string{"note:z:" + uid(2)}) {
 		t.Errorf("zero identity: %v", zero.calls)
+	}
+}
+
+// The configuration a call was made under (Target.Config) reaches the
+// observer with the proof and with the take-back (#655, point 1): the
+// observer binds both to it.
+func TestObservePassesTheTargetConfig(t *testing.T) {
+	resetDefaultObserver(t)
+	self := NewIdentity(testID, testSecret)
+	obs := &recObserver{}
+	ctx := WithObserver(WithIdentity(t.Context(), self), obs)
+	target := Target{BackendID: "b", Tier: TierLoop, Config: "http://a:1|ctx"}
+	_ = Observe(ctx, target, 508, hdr(HeaderLoopToken, self.MintToken()))
+	_ = Observe(ctx, target, 200, http.Header{})
+	if want := []string{"self:b@http://a:1|ctx", "served:b@http://a:1|ctx"}; !slices.Equal(obs.calls, want) {
+		t.Fatalf("observer calls %v, want %v", obs.calls, want)
 	}
 }
 

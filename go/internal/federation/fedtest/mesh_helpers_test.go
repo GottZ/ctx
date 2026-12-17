@@ -445,7 +445,7 @@ func (i *Instance) attempt(required backends.Sensitivity, forceLocal bool) llm.A
 		wire := timeout
 		target := b.HopTarget(fedhop.WireChat)
 		if b.ProviderClass == backends.ProviderCtx {
-			target = fedhop.Target{BackendID: b.ID, Tier: fedhop.TierFederation, Required: string(required), EgressLocal: forceLocal || !transit}
+			target.Tier, target.Required, target.EgressLocal = fedhop.TierFederation, string(required), forceLocal || !transit
 			fedhop.Stamp(runCtx, h, target)
 			wire = fedhop.WireTimeout(runCtx, target, timeout)
 		} else {

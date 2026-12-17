@@ -7,7 +7,9 @@ package dispatch
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -663,26 +665,10 @@ func TestAcquireAnySameTargetKeepsItsLowestStage(t *testing.T) {
 	})
 	t.Run("full", func(t *testing.T) {
 		d, _ := newTestDispatcher(t, DefaultSettings(), slotsPolicy(map[string]int{testOrigin: 1, anyOriginB: 1}))
-		hA, _, err := d.Acquire(context.Background(), Request{Target: Target{Origin: testOrigin}, Class: ClassBackground, Role: "embed"})
-		if err != nil {
-			t.Fatal(err)
-		}
-		hB, _, err := d.Acquire(context.Background(), Request{Target: Target{Origin: anyOriginB}, Class: ClassBackground, Role: "embed"})
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer hB.Release()
+		hA := holdBackground(t, d, testOrigin)
+		holdBackground(t, d, anyOriginB)
 		cands := staged()
-		type res struct {
-			idx int
-			l   *Lease
-			err error
-		}
-		got := make(chan res, 1)
-		go func() {
-			idx, l, _, err := d.AcquireAny(context.Background(), cands)
-			got <- res{idx, l, err}
-		}()
+		w := startAcquireAny(t, d, cands)
 		waitFor(t, "the waiter queued", func() bool {
 			return backgroundWaiting(d, testOrigin)+backgroundWaiting(d, anyOriginB) == 1
 		})
@@ -690,24 +676,89 @@ func TestAcquireAnySameTargetKeepsItsLowestStage(t *testing.T) {
 			t.Fatalf("the waiter queued on %s (stage 1), want %s: the home row's target (stage 0) is the lowest stage", anyOriginB, testOrigin)
 		}
 		hA.Release()
-		select {
-		case r := <-got:
-			if r.err != nil {
-				t.Fatal(r.err)
-			}
-			if r.idx != 1 {
-				t.Fatalf("admitted on candidate %d, want 1 (the home row)", r.idx)
-			}
-			r.l.Release()
-		case <-time.After(3 * time.Second):
+		r, ok := w.result(t, 3*time.Second)
+		if !ok {
 			t.Fatal("the release on the home row's target did not admit the waiter")
+		}
+		if r.err != nil {
+			t.Fatal(r.err)
+		}
+		if r.idx != 1 {
+			t.Fatalf("admitted on candidate %d, want 1 (the home row)", r.idx)
 		}
 	})
 }
 
-// Ties rotate within each group (CodeRabbit on #646): calls that alternate
-// between two disjoint groups of two targets, each released before the next
-// call, use every target of both groups. One counter shared by all groups
+// holdBackground acquires a background lease on origin that the test holds;
+// the test's cleanup releases it at the latest (#655, point 6: a failed
+// assertion leaves no unit held).
+func holdBackground(t *testing.T, d *Dispatcher, origin string) *Lease {
+	t.Helper()
+	l, _, err := d.Acquire(context.Background(), Request{Target: Target{Origin: origin}, Class: ClassBackground, Role: "embed"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(l.Release)
+	return l
+}
+
+// anyResult is the outcome of one AcquireAny of a worker.
+type anyResult struct {
+	idx int
+	l   *Lease
+	err error
+}
+
+// anyWorker is an AcquireAny running in a goroutine of the test.
+type anyWorker struct{ got chan anyResult }
+
+// startAcquireAny runs AcquireAny(cands) in a worker under a context the
+// test's cleanup cancels; the cleanup then joins the worker and releases a
+// lease it got that the test never took (#655, point 6: a failed assertion
+// leaves neither a waiter on a context that never ends nor a lease nobody
+// reads).
+func startAcquireAny(t *testing.T, d *Dispatcher, cands []Candidate) anyWorker {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	w := anyWorker{got: make(chan anyResult, 1)}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		idx, l, _, err := d.AcquireAny(ctx, cands)
+		w.got <- anyResult{idx, l, err}
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+		select {
+		case r := <-w.got:
+			if r.l != nil {
+				r.l.Release()
+			}
+		default:
+		}
+	})
+	return w
+}
+
+// result is the worker's outcome within wait (false: still waiting); a lease
+// it returns is released by the test's cleanup at the latest.
+func (w anyWorker) result(t *testing.T, wait time.Duration) (anyResult, bool) {
+	t.Helper()
+	select {
+	case r := <-w.got:
+		if r.l != nil {
+			t.Cleanup(r.l.Release)
+		}
+		return r, true
+	case <-time.After(wait):
+		return anyResult{}, false
+	}
+}
+
+// Ties rotate within disjoint groups (CodeRabbit on #646): calls that
+// alternate between two disjoint groups of two targets, each released before
+// the next call, use every target of both groups. One counter shared by all groups
 // advanced by two between a group's calls, so modulo two each group started
 // on the same target every time and its other target never served. Three
 // targets of one group take turns as well.
@@ -926,71 +977,312 @@ func TestAcquireAnyForeignBackgroundTakesTheAgingEscape(t *testing.T) {
 // dispatcher.go reapNow: with the escape armed every tick wakes every
 // target), as for the target's own aged head. Admitted there within one
 // reap interval (5 s) of aging, counted as an aged admission.
+//
+// The explicit tick is timed from the observed enqueue, not from the test's
+// start (#655, point 7): the waiter is queued by the time the test sees it,
+// so at observed + aging it has aged whatever the worker's start took. The
+// slow start (the worker calls 150 ms late) put a tick timed from the start
+// before the waiter had aged, and the test failed on the periodic tick.
 func TestAcquireAnyForeignBackgroundAgedOnAnIdleTargetTakesTheReapTick(t *testing.T) {
-	const aging = 300 * time.Millisecond
-	s := DefaultSettings()
-	s.BackgroundAgingAfter = aging
-	d, _ := newTestDispatcher(t, s, slotsPolicy(map[string]int{testOrigin: 1, anyOriginB: 1}))
-	bg := func(o string) Request { return Request{Target: Target{Origin: o}, Class: ClassBackground, Role: "embed"} }
-	hA, _, err := d.Acquire(context.Background(), bg(testOrigin))
-	if err != nil {
-		t.Fatal(err)
+	for _, tc := range []struct {
+		name  string
+		delay time.Duration
+	}{{"prompt start", 0}, {"slow start", 150 * time.Millisecond}} {
+		t.Run(tc.name, func(t *testing.T) {
+			const aging = 300 * time.Millisecond
+			s := DefaultSettings()
+			s.BackgroundAgingAfter = aging
+			d, _ := newTestDispatcher(t, s, slotsPolicy(map[string]int{testOrigin: 1, anyOriginB: 1}))
+			bg := func(o string) Request { return Request{Target: Target{Origin: o}, Class: ClassBackground, Role: "embed"} }
+			hA, _, err := d.Acquire(context.Background(), bg(testOrigin))
+			if err != nil {
+				t.Fatal(err)
+			}
+			hB, _, err := d.Acquire(context.Background(), bg(anyOriginB))
+			if err != nil {
+				t.Fatal(err)
+			}
+			done := d.InteractiveArrived() // sustained demand: the herald holds background
+			defer done()
+			cands := bgCands(testOrigin, anyOriginB)
+			type res struct {
+				idx int
+				l   *Lease
+				err error
+			}
+			waitCtx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			got := make(chan res, 1)
+			called := make(chan time.Time, 1)
+			go func() {
+				time.Sleep(tc.delay)
+				called <- time.Now() // the enqueue is not before this
+				idx, l, _, err := d.AcquireAny(waitCtx, cands)
+				got <- res{idx, l, err}
+			}()
+			waitFor(t, "the waiter queued", func() bool {
+				return backgroundWaiting(d, testOrigin)+backgroundWaiting(d, anyOriginB) == 1
+			})
+			queued := time.Now() // the enqueue is not after this
+			// Free the target the waiter is NOT queued on while it is still young.
+			other, keep, want := hB, hA, anyOriginB
+			if backgroundWaiting(d, anyOriginB) == 1 {
+				other, keep, want = hA, hB, testOrigin
+			}
+			defer keep.Release()
+			other.Release()
+			if young := time.Since(<-called); young >= aging {
+				t.Skipf("the host took %v from the call to free the other target, past the aging of %v: the case needs a free target before the waiter ages", young, aging)
+			}
+			select {
+			case r := <-got:
+				if r.l != nil {
+					r.l.Release()
+				}
+				t.Fatalf("admitted on %s (err %v) before the reap tick, under interactive demand", originOf(cands, r.idx), r.err)
+			case <-time.After(time.Until(queued.Add(aging + 100*time.Millisecond))):
+			}
+			d.ReapForTest(time.Now()) // the reaper's tick, the waiter aged
+			select {
+			case r := <-got:
+				if r.err != nil {
+					t.Fatal(r.err)
+				}
+				defer r.l.Release()
+				if originOf(cands, r.idx) != want {
+					t.Fatalf("admitted on %s, want %s (the free one)", originOf(cands, r.idx), want)
+				}
+				if !r.l.agedAdmit {
+					t.Fatal("the lease is not marked as an aged admission")
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatalf("the aged background waiter stayed queued after the reap tick while %s was free", want)
+			}
+		})
 	}
-	hB, _, err := d.Acquire(context.Background(), bg(anyOriginB))
-	if err != nil {
-		t.Fatal(err)
+}
+
+// A row a target cannot take does not hide another row of that target (#655,
+// point 3; CodeRabbit on #654): the external capacity of A is 1, its stage-0
+// row asks for weight 2 and its stage-1 row for weight 1; B is full. The
+// lowest stage among A's rows that pass is the stage-1 row, admitted on A at
+// once — by both doors. Picking the stage-0 row for A before its weight was
+// checked passed A over: the blocking door queued on the full B, the
+// non-blocking one answered would-block. With A full as well (the wait step)
+// the request waits on A, the stage-1 row ahead of B's stage-2 row, and is
+// admitted there when A frees; the old pick passed A over there too and
+// queued on B.
+func TestAcquireAnyARowTheTargetCannotTakeHidesNoOtherRow(t *testing.T) {
+	newRig := func(t *testing.T) (*Dispatcher, []Candidate) {
+		pol := Policy{Targets: map[string]TargetPolicy{
+			testOrigin: {Slots: 2, InternalReserved: 1}, // external capacity 1
+			anyOriginB: {Slots: 2, InternalReserved: 1},
+		}}
+		d, _ := newTestDispatcher(t, DefaultSettings(), pol)
+		ext := func(o string, stage, weight int) Candidate {
+			return Candidate{Stage: stage, Request: Request{Target: Target{Origin: o}, Class: ClassExternal, Role: "test", Weight: weight}}
+		}
+		full := mustAcquire(t, d, xctx(context.Background(), "holder", "tenant-a"), Request{Target: Target{Origin: anyOriginB}, Class: ClassExternal, Role: "test"})
+		t.Cleanup(full.Release)
+		return d, []Candidate{ext(testOrigin, 1, 1), ext(testOrigin, 0, 2), ext(anyOriginB, 1, 1)}
 	}
-	done := d.InteractiveArrived() // sustained demand: the herald holds background
-	defer done()
-	cands := bgCands(testOrigin, anyOriginB)
-	type res struct {
-		idx int
-		l   *Lease
-		err error
-	}
-	waitCtx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	got := make(chan res, 1)
-	start := time.Now()
-	go func() {
-		idx, l, _, err := d.AcquireAny(waitCtx, cands)
-		got <- res{idx, l, err}
-	}()
-	waitFor(t, "the waiter queued", func() bool {
-		return backgroundWaiting(d, testOrigin)+backgroundWaiting(d, anyOriginB) == 1
+	t.Run("non-blocking", func(t *testing.T) {
+		d, cands := newRig(t)
+		idx, l, _, err := d.TryAcquireAny(xctx(context.Background(), "c1", "tenant-a"), cands)
+		if err != nil {
+			t.Fatalf("TryAcquireAny = %v, want the admission of candidate 0 on %s's free unit", err, testOrigin)
+		}
+		defer l.Release()
+		if idx != 0 {
+			t.Fatalf("admitted on candidate %d, want 0 (the row of A whose weight fits)", idx)
+		}
 	})
-	// Free the target the waiter is NOT queued on while it is still young.
-	other, keep, want := hB, hA, anyOriginB
-	if backgroundWaiting(d, anyOriginB) == 1 {
-		other, keep, want = hA, hB, testOrigin
+	t.Run("blocking", func(t *testing.T) {
+		d, cands := newRig(t)
+		ctx, cancel := context.WithCancel(xctx(context.Background(), "c1", "tenant-a"))
+		defer cancel()
+		got := make(chan anyResult, 1)
+		go func() {
+			idx, l, _, err := d.AcquireAny(ctx, cands)
+			got <- anyResult{idx, l, err}
+		}()
+		select {
+		case r := <-got:
+			if r.err != nil {
+				t.Fatal(r.err)
+			}
+			defer r.l.Release()
+			if r.idx != 0 {
+				t.Fatalf("admitted on candidate %d, want 0 (the row of A whose weight fits)", r.idx)
+			}
+		case <-time.After(2 * time.Second):
+			cancel()
+			if r := <-got; r.l != nil {
+				r.l.Release()
+			}
+			t.Fatalf("AcquireAny waited (on the full %s) while %s had a free unit for its stage-1 row", anyOriginB, testOrigin)
+		}
+	})
+	t.Run("both full: the wait step", func(t *testing.T) {
+		d, cands := newRig(t)
+		cands[2].Stage = 2
+		hA := mustAcquire(t, d, xctx(context.Background(), "holder-a", "tenant-a"), Request{Target: Target{Origin: testOrigin}, Class: ClassExternal, Role: "test"})
+		t.Cleanup(hA.Release)
+		externalWaiting := func(o string) int {
+			for _, ts := range d.Snapshot().Targets {
+				if ts.Origin == canonicalOrigin(o) {
+					return ts.External.Waiting
+				}
+			}
+			return 0
+		}
+		ctx, cancel := context.WithCancel(xctx(context.Background(), "c1", "tenant-a"))
+		defer cancel()
+		got := make(chan anyResult, 1)
+		go func() {
+			idx, l, _, err := d.AcquireAny(ctx, cands)
+			got <- anyResult{idx, l, err}
+		}()
+		waitFor(t, "the waiter queued", func() bool { return externalWaiting(testOrigin)+externalWaiting(anyOriginB) == 1 })
+		if externalWaiting(testOrigin) != 1 {
+			cancel()
+			if r := <-got; r.l != nil {
+				r.l.Release()
+			}
+			t.Fatalf("the waiter queued on %s (stage 2), want %s: its stage-1 row may wait there", anyOriginB, testOrigin)
+		}
+		hA.Release()
+		select {
+		case r := <-got:
+			if r.err != nil {
+				t.Fatal(r.err)
+			}
+			defer r.l.Release()
+			if r.idx != 0 {
+				t.Fatalf("admitted on candidate %d, want 0 (the row of A whose weight fits)", r.idx)
+			}
+		case <-time.After(2 * time.Second):
+			cancel()
+			if r := <-got; r.l != nil {
+				r.l.Release()
+			}
+			t.Fatalf("the release on %s did not admit the waiter", testOrigin)
+		}
+	})
+}
+
+// Ties go to the target chosen least recently by any choice: the recency is
+// the target's, not the group's (#655, point 4; CodeRabbit on #654). With
+// overlapping idle groups [A,B] and [B,C], calls [B,C], [B,C], [A,B]
+// repeated take C, B, A — each target a third of the calls, so the spread
+// over the targets stays even, while the group [A,B] never takes its idle
+// member B (the docs promise no rotation within a group). Recency per group
+// would take B for half of the calls.
+func TestAcquireAnyTiesGoToTheTargetChosenLeastRecently(t *testing.T) {
+	d, _ := newTestDispatcher(t, DefaultSettings(), slotsPolicy(map[string]int{testOrigin: 2, anyOriginB: 2, anyOriginC: 2}))
+	ab, bc := bgCands(testOrigin, anyOriginB), bgCands(anyOriginB, anyOriginC)
+	call := func(cands []Candidate) string {
+		idx, l, _, err := d.AcquireAny(context.Background(), cands)
+		if err != nil {
+			t.Fatal(err)
+		}
+		l.Release()
+		return originOf(cands, idx)
 	}
-	defer keep.Release()
-	other.Release()
-	if time.Since(start) >= aging {
-		t.Skipf("the host took %v to free the other target, past the aging of %v: the case needs a free target before the waiter ages", time.Since(start), aging)
+	// Prime: B by [B,C], then A by [A,B] — every stamp is then a choice's.
+	prime := func(cands []Candidate, want string) {
+		t.Helper()
+		for k := 0; k < 2; k++ {
+			if call(cands) == want {
+				return
+			}
+		}
+		t.Fatalf("two idle calls of a group of two never took %s", want)
 	}
-	select {
-	case r := <-got:
-		if r.l != nil {
-			r.l.Release()
+	prime(bc, anyOriginB)
+	prime(ab, testOrigin)
+	seen := map[string]int{}
+	abTookB := 0
+	for k := 0; k < 30; k++ {
+		seen[call(bc)]++
+		seen[call(bc)]++
+		o := call(ab)
+		seen[o]++
+		if o == anyOriginB {
+			abTookB++
 		}
-		t.Fatalf("admitted on %s (err %v) before it aged, under interactive demand", originOf(cands, r.idx), r.err)
-	case <-time.After(aging - time.Since(start) + 100*time.Millisecond):
 	}
-	d.ReapForTest(time.Now()) // the reaper's tick
-	select {
-	case r := <-got:
-		if r.err != nil {
-			t.Fatal(r.err)
+	for _, o := range []string{testOrigin, anyOriginB, anyOriginC} {
+		if seen[o] != 30 {
+			t.Fatalf("idle ties of overlapping groups = %v, want 30 on each target: ties go to the target chosen least recently by any group", seen)
 		}
-		defer r.l.Release()
-		if originOf(cands, r.idx) != want {
-			t.Fatalf("admitted on %s, want %s (the free one)", originOf(cands, r.idx), want)
-		}
-		if !r.l.agedAdmit {
-			t.Fatal("the lease is not marked as an aged admission")
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatalf("the aged background waiter stayed queued after the reap tick while %s was free", want)
+	}
+	if abTookB != 0 {
+		t.Fatalf("[A,B] took B %d times: the recency is per target, which this pattern keeps off B for [A,B]", abTookB)
+	}
+}
+
+// The wait choice reads the queue caps once (#655, point 5; CodeRabbit on
+// #654): the timing and the pick are decided over one evaluation of the
+// candidates' queue room, under one read of the settings. A: nobody queued,
+// leases of 1 s; B: one queued, leases of 10 ms; C: queue at its cap of 2,
+// no samples. Under the cap of 2 the timed choice is B. The cap is raised to
+// 3 during the choice, at the fourth look at a queue's room (after the first
+// pass of a choice that looks twice: the second look let C, without
+// samples, into the pick after the timing was decided without it, and C's
+// wait read zero) and at the second (in the middle of the one pass: a read
+// per candidate let C in and turned the timing off, and the depth chose A).
+func TestAcquireAnyWaitChoiceReadsTheQueueCapsOnce(t *testing.T) {
+	for _, raiseAt := range []int32{4, 2} {
+		t.Run(fmt.Sprintf("raised at look %d", raiseAt), func(t *testing.T) {
+			s := DefaultSettings()
+			s.BackgroundQueueMax = 2
+			d, _ := newTestDispatcher(t, s, slotsPolicy(map[string]int{testOrigin: 1, anyOriginB: 1, anyOriginC: 1}))
+			d.SeedLeaseSamplesForTest(testOrigin, ClassBackground, 8, time.Second)
+			d.SeedLeaseSamplesForTest(anyOriginB, ClassBackground, 8, 10*time.Millisecond)
+			for _, o := range []string{testOrigin, anyOriginB, anyOriginC} {
+				holdBackground(t, d, o)
+			}
+			waitCtx, cancel := context.WithCancel(context.Background())
+			var wg sync.WaitGroup
+			t.Cleanup(wg.Wait)
+			t.Cleanup(cancel)
+			queue := func(o string) {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					if l, _, err := d.Acquire(waitCtx, Request{Target: Target{Origin: o}, Class: ClassBackground, Role: "embed"}); err == nil {
+						l.Release()
+					}
+				}()
+			}
+			queue(anyOriginB)
+			queue(anyOriginC)
+			queue(anyOriginC)
+			waitFor(t, "B with one waiter, C at its cap", func() bool {
+				return backgroundWaiting(d, anyOriginB) == 1 && backgroundWaiting(d, anyOriginC) == 2
+			})
+			var looks atomic.Int32
+			raised := d.currentSettings() // the stored, resolved settings
+			raised.BackgroundQueueMax = 3
+			d.queueRoomHook = func() {
+				if looks.Add(1) == raiseAt {
+					d.settings.Store(&raised) // a hot settings change, mid-choice
+				}
+			}
+			startAcquireAny(t, d, bgCands(testOrigin, anyOriginB, anyOriginC))
+			waitFor(t, "the waiter queued", func() bool {
+				return backgroundWaiting(d, testOrigin)+backgroundWaiting(d, anyOriginB)+backgroundWaiting(d, anyOriginC) == 4
+			})
+			if c := backgroundWaiting(d, anyOriginC); c != 2 {
+				t.Fatalf("the waiter queued on %s (no samples, its wait read zero): the pick saw a queue cap the timing did not", anyOriginC)
+			}
+			if b := backgroundWaiting(d, anyOriginB); b != 2 {
+				t.Fatalf("the waiter queued on %s (by depth, the timing off), want %s (3 × 10 ms): the choice read the caps more than once", testOrigin, anyOriginB)
+			}
+			if n := looks.Load(); n != 3 {
+				t.Fatalf("%d looks at a queue's room for one choice over three targets, want 3 (one per candidate)", n)
+			}
+		})
 	}
 }
