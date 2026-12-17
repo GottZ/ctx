@@ -8,8 +8,13 @@ package handler
 
 import (
 	"errors"
+	"fmt"
+	"log/slog"
+	"maps"
 	"net/http"
+	"slices"
 
+	"github.com/GottZ/ctx/internal/blocktype"
 	"github.com/GottZ/ctx/internal/embedmigration"
 )
 
@@ -51,7 +56,30 @@ func (h *ManageHandler) handleEmbedMigrationCalibrate(w http.ResponseWriter, r *
 		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": "embed-migration-calibrate: model_key is required"})
 		return
 	}
+	var warnings []string
 	if d.Calibration != nil {
+		// A type name the register could never hold is a misspelling, not a
+		// type yet to come (review B9): refused like an unknown key. A
+		// well-formed name no type carries yet is written — the calibration
+		// may come first — and named in a warning.
+		if g := d.Calibration.Guard; g != nil {
+			var known *blocktype.Set
+			if h.blocktypes != nil {
+				known = h.blocktypes.Snapshot()
+			}
+			for _, name := range slices.Sorted(maps.Keys(g.Types)) {
+				if !blocktype.ValidName(name) {
+					writeJSON(w, http.StatusBadRequest, map[string]any{"success": false,
+						"error": fmt.Sprintf("embed-migration-calibrate: calibration.guard.types: %q is no block type name (^[a-z0-9][a-z0-9-]{0,49}$)", name)})
+					return
+				}
+				if known != nil {
+					if _, ok := known.Resolve(name); !ok {
+						warnings = append(warnings, fmt.Sprintf("calibration.guard.types: no block type %q is registered — its values apply once one is", name))
+					}
+				}
+			}
+		}
 		if err := embedmigration.SetCalibration(ctx, h.pool, d.ModelKey, d.Calibration); err != nil {
 			switch {
 			case errors.Is(err, embedmigration.ErrCalibrationModelNotRegistered):
@@ -63,6 +91,12 @@ func (h *ManageHandler) handleEmbedMigrationCalibrate(w http.ResponseWriter, r *
 			}
 			return
 		}
+		// The values decide every tenant's automatic archive from the
+		// guard's next batch on: a line names them (review B10).
+		slog.InfoContext(ctx, "manage: embed model calibration written",
+			"model", d.ModelKey, "threshold_duplicate", d.Calibration.Guard.ThresholdDuplicate,
+			"threshold_review", d.Calibration.Guard.ThresholdReview, "types", len(d.Calibration.Guard.Types),
+			"source", d.Calibration.Source, "request_id", RequestIDFromContext(ctx))
 	}
 	view := embedModelCalibrationView{ModelKey: d.ModelKey, Calibration: d.Calibration}
 	if d.Calibration == nil {
@@ -91,5 +125,9 @@ func (h *ManageHandler) handleEmbedMigrationCalibrate(w http.ResponseWriter, r *
 	} else {
 		logRequestError(ctx, "manage: "+req.Action+": calibration written, serving model not read", "error", err)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"success": true, "model": view, "written": d.Calibration != nil})
+	resp := map[string]any{"success": true, "model": view, "written": d.Calibration != nil}
+	if len(warnings) > 0 {
+		resp["warnings"] = warnings
+	}
+	writeJSON(w, http.StatusOK, resp)
 }

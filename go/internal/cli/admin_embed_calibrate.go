@@ -82,6 +82,9 @@ func readCalibrationFile(path string) (json.RawMessage, error) {
 	if err := json.Unmarshal(raw, &obj); err != nil {
 		return nil, fmt.Errorf("calibration file: not a JSON object: %w", err)
 	}
+	if obj == nil { // the literal null: decodes into no map, writes nothing
+		return nil, fmt.Errorf("calibration file: not a JSON object: null")
+	}
 	return raw, nil
 }
 

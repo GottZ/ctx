@@ -198,8 +198,8 @@ func fixtureActionNames() map[string]struct{} {
 	return names
 }
 
-// TestManageActionFixture_Shape guards the fixture itself: 120 distinct actions
-// in 123 rows, alphabetically ordered so a merge conflict is a real conflict.
+// TestManageActionFixture_Shape guards the fixture itself: 121 distinct actions
+// in 124 rows, alphabetically ordered so a merge conflict is a real conflict.
 func TestManageActionFixture_Shape(t *testing.T) {
 	if got := len(manageActionFixture); got != 124 {
 		t.Fatalf("fixture rows = %d, want 124 (121 actions, three of them twice)", got)

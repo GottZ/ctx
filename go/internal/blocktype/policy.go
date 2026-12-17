@@ -115,6 +115,11 @@ const (
 // logs/UI, bind-parameter-only in SQL (§5.5).
 var nameFormat = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,49}$`)
 
+// ValidName reports whether name has the format of a block type's name — the
+// check DecodePolicy makes, for a name that arrives elsewhere (a model's
+// calibration names types).
+func ValidName(name string) bool { return nameFormat.MatchString(name) }
+
 // statusFormat gates workflow status tokens (§5.5 line, same rationale as
 // nameFormat): trivial identifiers, no quoting potential in logs/UI/board, and
 // they land in the VARCHAR(50) workflow_status column — bind-parameter-only in

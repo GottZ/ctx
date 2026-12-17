@@ -52,12 +52,14 @@ func TestEmbedMigrationCalibrateSendsTheFile(t *testing.T) {
 			t.Errorf("ctx %v: data %v", strings.Join(args, " "), data)
 		}
 	}
-	bad := filepath.Join(t.TempDir(), "bad.json")
-	if err := os.WriteFile(bad, []byte(`[0.995, 0.935]`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if _, _, err := runCLI(t, nil, "admin", "embed-migration", "calibrate", "m", "--file", bad); err == nil || !strings.Contains(err.Error(), "not a JSON object") {
-		t.Errorf("a file that is no JSON object: %v, want a refusal", err)
+	for _, content := range []string{`[0.995, 0.935]`, `null`} {
+		bad := filepath.Join(t.TempDir(), "bad.json")
+		if err := os.WriteFile(bad, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := runCLI(t, nil, "admin", "embed-migration", "calibrate", "m", "--file", bad); err == nil || !strings.Contains(err.Error(), "not a JSON object") {
+			t.Errorf("a file holding %s: %v, want a refusal", content, err)
+		}
 	}
 	if n := len(rs.requests()); n != 3 {
 		t.Errorf("requests after the refused file = %d, want 3 (none sent)", n)

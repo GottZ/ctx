@@ -15,6 +15,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/GottZ/ctx/internal/backends"
+	"github.com/GottZ/ctx/internal/blocktype"
+	"github.com/GottZ/ctx/internal/config"
 	"github.com/GottZ/ctx/internal/embedmigration"
 	"github.com/GottZ/ctx/internal/testdb"
 )
@@ -22,7 +25,9 @@ import (
 func TestEmbedMigrationCalibrate(t *testing.T) {
 	pool := testdb.SetupTestDB(t)
 	ctx := context.Background()
-	h := emcHandler(pool)
+	reg := blocktype.NewRegistry() // the type names of a calibration are checked against it
+	reg.Boot(ctx, pool)
+	h := NewManageHandler(pool, config.NewStore(&config.Config{}), nil, backends.NewPool(pool, nil), nil, nil, nil, reg)
 	if _, err := embedmigration.RegisterModel(ctx, pool, embedmigration.ModelParams{
 		ModelKey: "cal-model", Family: "test", NativeDims: 1024, StoredDims: 1024}, nil); err != nil {
 		t.Fatal(err)
@@ -85,6 +90,8 @@ func TestEmbedMigrationCalibrate(t *testing.T) {
 		{"a misspelt key", map[string]any{"model_key": "cal-model", "calibration": map[string]any{"guard": map[string]any{"threshold_duplicate": 0.99, "threshold_review": 0.9,
 			"types": map[string]any{"issue": map[string]any{"threshold_dupe": 0.5}}}}}, http.StatusBadRequest, "threshold_dupe"},
 		{"no model_key", map[string]any{"calibration": cal}, http.StatusBadRequest, "model_key is required"},
+		{"a type name no type can carry", map[string]any{"model_key": "cal-model", "calibration": map[string]any{"guard": map[string]any{"threshold_duplicate": 0.99, "threshold_review": 0.9,
+			"types": map[string]any{"Issue": map[string]any{"threshold_review": 0.95}}}}}, http.StatusBadRequest, `"Issue" is no block type name`},
 		{"an unknown model", map[string]any{"model_key": "no-such-model", "calibration": cal}, http.StatusNotFound, "not registered"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -92,11 +99,22 @@ func TestEmbedMigrationCalibrate(t *testing.T) {
 			if code != c.code || !strings.Contains(a.Error, c.msg) {
 				t.Errorf("%d %q, want %d naming %q", code, a.Error, c.code, c.msg)
 			}
-			if s := stored(t); s == nil || s.Guard.ThresholdDuplicate != 0.995 {
+			if s := stored(t); s == nil || s.Guard.ThresholdDuplicate != 0.995 || s.Guard.Types["Issue"].ThresholdReview != nil {
 				t.Errorf("a refused request changed the stored calibration: %+v", s)
 			}
 		})
 	}
+	t.Run("a type not registered yet is written, with a warning", func(t *testing.T) {
+		rec := manageAdmin(t, h, map[string]any{"action": "embed-migration-calibrate", "data": map[string]any{"model_key": "cal-model",
+			"calibration": map[string]any{"guard": map[string]any{"threshold_duplicate": 0.995, "threshold_review": 0.935,
+				"types": map[string]any{"chat-archive": map[string]any{"threshold_review": 0.99}}}}}})
+		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `no block type \"chat-archive\" is registered`) {
+			t.Errorf("%d %s, want 200 with a warning naming the type", rec.Code, rec.Body.String())
+		}
+		if s := stored(t); s == nil || s.Guard.Types["chat-archive"].ThresholdReview == nil {
+			t.Errorf("stored %+v, want the type's entry written", s)
+		}
+	})
 	t.Run("show the serving model", func(t *testing.T) {
 		stampServe(t, pool, "cal-model")
 		code, a := call(t, map[string]any{"model_key": "cal-model"})

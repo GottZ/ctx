@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"sync"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
@@ -41,13 +42,26 @@ func bindCosineRowsTo(model string, rows []store.SettingOverride) []store.Settin
 	out := rows[:0:0]
 	for _, r := range rows {
 		if config.IsCosineScale(r.Key) && r.EmbedModel != model {
-			slog.Info("settings: cosine-scale override written under another embedding model — not applied while this one serves",
-				"key", r.Key, "scope", r.Scope, "written_under", r.EmbedModel, "serving", model)
+			noteUnboundRow(r, model)
 			continue
 		}
 		out = append(out, r)
 	}
 	return out
+}
+
+// unboundRowsNoted holds the rows left out already logged, per process: the
+// override layer runs at every reload and every tenant overlay build, and a
+// row of the other model stays left out as long as this one serves.
+var unboundRowsNoted sync.Map
+
+// noteUnboundRow logs a left-out row once per row, stamp and serving model.
+func noteUnboundRow(r store.SettingOverride, serving string) {
+	if _, seen := unboundRowsNoted.LoadOrStore(r.Key+"\x00"+r.Scope+"\x00"+r.EmbedModel+"\x00"+serving, struct{}{}); seen {
+		return
+	}
+	slog.Info("settings: cosine-scale override written under another embedding model — not applied while this one serves",
+		"key", r.Key, "scope", r.Scope, "written_under", r.EmbedModel, "serving", serving)
 }
 
 // warnCosineEnv names the environment variables that set a cosine-scale key
