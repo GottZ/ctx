@@ -107,13 +107,40 @@ type VerdictNeighbour struct {
 const verdictLinksShown = 8
 
 // verdictPendingSQL picks the blocks that wait for a verdict ($1 scopes, $2 the
-// checked types, $3 limit), fewest tries first — counted attempts and
-// uncounted waits together (DeferVerdict) — then oldest flag: flagged by the batch, not
-// archived, a current vector, never resolved by a person (guard-resolve's
-// guard_resolution wins for good), not inside a retry pause, and below
-// VerdictAttemptsMax attempts. The flag time
-// is guard_checked_at (FlaggedSQL's reading; a text that is no timestamp sorts
-// first). idx_guard_status (guard_status <> 'active') carries the status test.
+// checked types, $3 limit): flagged by the batch, not archived, a current
+// vector, never resolved by a person (guard-resolve's guard_resolution wins
+// for good), not inside a retry pause, and below VerdictAttemptsMax attempts.
+//
+// They are two groups. The fresh ones no pass has tried yet, oldest flag
+// first; and the deferred ones, whose pause has ended, fewest tries first —
+// counted attempts and uncounted waits together (DeferVerdict) — then oldest
+// flag. A pick holds a share for each: verdictDeferredShare of the limit for
+// the deferred, the rest for the fresh. A share binds only while both groups
+// compete for it: what one group leaves of its share goes to the other, so a
+// pick is full whenever enough blocks wait. From a batch of two on, a steady
+// inflow of fresh blocks therefore never keeps a due deferred block from its
+// next try — a pass finishes its pick (issue #673: the scheduler waits for
+// a gap before a block, it does not cut the pass); a pick of one holds no
+// share and takes a fresh block first. In one order — fewest tries
+// first, as before #645's follow-up — every fresh block went before every
+// deferred one: with a steady inflow of a batch of fresh blocks a deferred
+// block whose pause had long ended was never picked again, during a mass
+// import for days (review of #642, follow-up of #645).
+//
+// The fresh come first in the answer, the deferred after them: a block that
+// keeps being deferred never heads a pick, it stays bound to its pause and
+// inside its share (review F3 of the C1–C6 wave). The flag time is
+// guard_checked_at (FlaggedSQL's reading; a text that is no timestamp sorts
+// first). Each order ends at the id: the flag time is cut to the second and a
+// batch store gives its blocks one created_at, so blocks tie, and without a
+// last key the pick of unchanged data differed between calls once the
+// statement's plan changed (review of #675). idx_guard_status (guard_status <> 'active') carries the status
+// test, once per group: each group is a top-$3 sort of its own, so the
+// statement reads the waiting blocks twice and holds no more than twice the
+// limit, whatever their number. Measured on 100 000 waiting blocks of one
+// scope (40 000 of them deferred and due), in a test container: about 235 ms
+// a pick, against about 170 ms for the one order it replaces; a pass picks
+// once.
 var verdictPendingSQL = verdictPendingQuery("")
 
 // verdictPendingModelSQL is verdictPendingSQL of a pass bound to a serving
@@ -122,23 +149,50 @@ var verdictPendingSQL = verdictPendingQuery("")
 // read in its space.
 var verdictPendingModelSQL = verdictPendingQuery(" AND embed_model = ANY($4::text[])")
 
+// verdictDeferredShare is the part of a verdict pick held for the deferred
+// blocks whose pause has ended, while fresh blocks compete for the pick: one
+// in verdictDeferredShare of the limit, at least one from a limit of two on.
+// A pick of one has no share to hold and takes a fresh block first.
+const verdictDeferredShare = 4
+
 // verdictPendingQuery is verdictPendingSQL with cond (code-owned SQL) after
 // the vector conditions.
 func verdictPendingQuery(cond string) string {
-	return `SELECT id::text FROM context_blocks
-	WHERE guard_status = 'needs_review'
-	  AND NOT is_archived
-	  AND embedding IS NOT NULL AND NOT embedding_stale` + cond + `
-	  AND scope = ANY($1::text[])
-	  AND type_name = ANY($2::text[])
-	  AND NOT (COALESCE(metadata, '{}'::jsonb) ? 'guard_resolution')
-	  AND (CASE WHEN pg_input_is_valid(metadata->>'guard_verdict_retry_at', 'timestamptz')
-	            THEN (metadata->>'guard_verdict_retry_at')::timestamptz <= now() ELSE true END)
-	  AND NOT (` + store.GuardVerdictExhaustedSQL("metadata") + `)
-	ORDER BY ` + store.GuardVerdictAttemptsSQL("metadata") + ` + ` + store.GuardVerdictWaitsSQL("metadata") + `,
-	         CASE WHEN pg_input_is_valid(metadata->>'guard_checked_at', 'timestamptz')
-	              THEN (metadata->>'guard_checked_at')::timestamptz END NULLS FIRST, created_at
-	LIMIT $3`
+	tries := `(` + store.GuardVerdictAttemptsSQL("metadata") + ` + ` + store.GuardVerdictWaitsSQL("metadata") + `)`
+	// One group of the waiting blocks: its top $3 in its own order (a top-N
+	// sort, bounded by the limit whatever the number of waiting blocks),
+	// numbered in that order.
+	group := func(deferred bool) string {
+		op, order := `=`, `flagged NULLS FIRST, created_at, id`
+		if deferred {
+			op, order = `>`, `tries, flagged NULLS FIRST, created_at, id`
+		}
+		return `(SELECT t.id, ` + strconv.FormatBool(deferred) + ` AS deferred, row_number() OVER (ORDER BY ` + order + `) AS rn
+		   FROM (SELECT id, created_at, ` + tries + ` AS tries,
+		                CASE WHEN pg_input_is_valid(metadata->>'guard_checked_at', 'timestamptz')
+		                     THEN (metadata->>'guard_checked_at')::timestamptz END AS flagged
+		           FROM context_blocks
+		          WHERE guard_status = 'needs_review'
+		            AND NOT is_archived
+		            AND embedding IS NOT NULL AND NOT embedding_stale` + cond + `
+		            AND scope = ANY($1::text[])
+		            AND type_name = ANY($2::text[])
+		            AND NOT (COALESCE(metadata, '{}'::jsonb) ? 'guard_resolution')
+		            AND (CASE WHEN pg_input_is_valid(metadata->>'guard_verdict_retry_at', 'timestamptz')
+		                      THEN (metadata->>'guard_verdict_retry_at')::timestamptz <= now() ELSE true END)
+		            AND NOT (` + store.GuardVerdictExhaustedSQL("metadata") + `)
+		            AND ` + tries + ` ` + op + ` 0
+		          ORDER BY ` + order + `
+		          LIMIT $3::int) t)`
+	}
+	return `WITH share AS (SELECT CASE WHEN $3::int >= 2 THEN greatest($3::int / ` + strconv.Itoa(verdictDeferredShare) + `, 1) ELSE 0 END AS deferred)
+	SELECT p.id::text
+	  FROM (SELECT g.id, g.deferred, g.rn
+	          FROM (` + group(false) + ` UNION ALL ` + group(true) + `) g, share
+	         ORDER BY g.rn > CASE WHEN g.deferred THEN share.deferred ELSE $3::int - share.deferred END,
+	                  g.deferred, g.rn
+	         LIMIT $3::int) p
+	 ORDER BY p.deferred, p.rn`
 }
 
 // PickVerdictPending returns the ids of up to limit blocks within scopes that
@@ -953,6 +1007,10 @@ const (
 	// counted (review C3 of #635, round 3; F2 of its follow-up), but it
 	// doubles the pause as a wait (DeferVerdict).
 	VerdictDeferNoBackend VerdictDeferReason = "no_backend"
+	// VerdictDeferPreempted: the dispatcher took the call's unit for
+	// interactive work while the model answered (issue #673). Written by
+	// PreemptVerdict alone: neither an attempt nor a wait.
+	VerdictDeferPreempted VerdictDeferReason = "preempted"
 )
 
 // DeferVerdict leaves a block waiting and pauses it (review M5): the model
@@ -1000,6 +1058,32 @@ func DeferVerdict(ctx context.Context, q pgxdb.Execer, blockID string, base time
 		WHERE id = $1::uuid AND guard_status = 'needs_review' AND NOT is_archived`,
 		blockID, base.String(), verdictPauseMax.String(), string(reason), verdictPauseDoublings, VerdictAttemptsMax, counted, verdictWaitsMax); err != nil {
 		return fmt.Errorf("guard: defer verdict: %w", err)
+	}
+	return nil
+}
+
+// PreemptVerdict leaves a block waiting after a call the dispatcher
+// preempted for interactive work (issue #673): it writes the reason
+// (VerdictDeferPreempted) and a pause of exactly pause, and no count. Not an
+// attempt — the block is not at fault, and counted, sixteen preempts on a
+// busy instance used a healthy block up for good — and not a wait either:
+// DeferVerdict doubles every later pause by attempts and waits together, so
+// a few preempts would have stretched the pause after the block's next real
+// failure to hours. The pause is fixed, never doubled: the block keeps its
+// counts and its group in the pick (#675: a fresh block stays fresh, a
+// deferred one deferred) and its flag time, so without a pause a block that
+// keeps being preempted — a long text, many candidates, steady load on a
+// target with preempt_background — would head its group in every pass, and
+// with guard.verdict_batch = 1 hold the whole queue. A block no longer
+// waiting is left alone.
+func PreemptVerdict(ctx context.Context, q pgxdb.Execer, blockID string, pause time.Duration) error {
+	if _, err := q.Exec(ctx, `UPDATE context_blocks
+		SET metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object(
+			'guard_verdict_deferred', $2::text,
+			'guard_verdict_retry_at', to_char((now() + $3::interval) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"'))
+		WHERE id = $1::uuid AND guard_status = 'needs_review' AND NOT is_archived`,
+		blockID, string(VerdictDeferPreempted), pause.String()); err != nil {
+		return fmt.Errorf("guard: preempt verdict: %w", err)
 	}
 	return nil
 }

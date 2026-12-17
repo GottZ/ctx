@@ -405,3 +405,67 @@ def test_the_website_blocklist_is_allowed_but_its_host_files_are_not_classified(
     cfg = base(security={"website_blocklist": {"shared_files": ["/etc/blocklist.txt"]}})
     assert paths(findings(cfg, context=CTX)) == [("security.website_blocklist.shared_files", UNCLASSIFIED)]
     assert paths(findings(cfg, context=CTX, unlocked=["security.website_blocklist.shared_files"])) == []
+
+
+# ── the keys Hermes 1.0.1 to 1.0.4 and main added to DEFAULT_CONFIG (issue #602), one decision each ────
+
+@pytest.mark.parametrize("path", [
+    "agent.audio_input_mode", "agent.video_input_mode",          # the member's own attachments, media or note
+    "display.answer_wrap", "display.prompt_suggestions",           # CLI wrapping; composer ghost text, not Discord
+    "security.require_https_downloads",                            # only narrows Hermes' package downloads
+    "worktree_min_free_gb",                                        # a disk margin; no member's turn creates a worktree
+    "stt.gemini", "stt.gemini.model", "stt.gemini.language", "stt.gemini.mode",
+])
+def test_keys_hermes_1_0_added_that_open_nothing_are_allowed(path):
+    assert classify(path) == ALLOWED
+
+
+def test_the_gemini_speech_to_text_address_is_left_to_the_operator():
+    """Where the member's audio and the profile's Google key would go instead of Google: not classified, a finding
+    unless the operator allows it."""
+    assert classify("stt.gemini.base_url") == UNCLASSIFIED
+    found = findings(base(stt={"gemini": {"model": "gemini-transcribe-1", "base_url": "http://10.0.0.1"}}), context=CTX)
+    assert paths(found) == [("stt.gemini.base_url", UNCLASSIFIED)]
+    assert findings(base(stt={"gemini": {"base_url": "http://10.0.0.1"}}), context=CTX,
+                    unlocked=["stt.gemini.base_url"]) == []
+
+
+@pytest.mark.parametrize("value, finding", [(0, False), ("0", False), (None, False), ("", False), (8642, True),
+                                            ("8642", True), (False, True), (0.0, True)])
+def test_the_gateways_private_port_passes_only_unpinned(value, finding):
+    """``gateway.api_port`` (Hermes 1.0.1): only Hermes' default, an ephemeral port, passes; no entry opens it."""
+    assert classify("gateway.api_port") == LOCKED
+    assert allowed.unlock_problem("gateway.api_port") is not None
+    found = paths(findings(base(gateway={"api_port": value}), context=CTX))
+    assert (("gateway.api_port", LOCKED) in found) is finding, found
+
+
+@pytest.mark.parametrize("shipped, name, ok", [
+    (None, "gemini", True),                                       # Hermes cannot say: the reviewed list
+    (frozenset({"local", "openai", "gemini", "local_command"}), "gemini", True),
+    (frozenset({"local", "openai", "local_command"}), "gemini", False),   # a Hermes that does not ship it
+    (frozenset({"local", "openai", "local_command", "newcomer"}), "newcomer", False),   # not reviewed
+    (frozenset({"local", "openai", "local_command"}), "local_command", False),
+])
+def test_a_speech_to_text_provider_counts_where_it_is_reviewed_and_the_running_hermes_ships_it(shipped, name, ok):
+    context = Context(workspace=WS, stt_providers=shipped)
+    found = paths(findings(base(stt={"provider": name}), context=context))
+    assert (("stt.provider", LOCKED) not in found) is ok, found
+
+
+def test_a_plugin_hermes_installed_by_default_may_stay_listed_only_while_plugins_disabled_names_it():
+    context = Context(workspace=WS, defaults_off=frozenset({"google"}))
+    listed = base(plugins={"enabled": ["ctx_discord_policy", "google"]})
+    found = findings(listed, context=context)
+    assert [f.path for f in found] == ["plugins.enabled"] and "apply adds it to plugins.disabled" in found[0].text
+    assert findings(base(plugins={"enabled": ["ctx_discord_policy", "google"], "disabled": ["google"]}),
+                    context=context) == []
+    # not one Hermes installed by default: plugins.disabled does not make it pass
+    other = findings(base(plugins={"enabled": ["ctx_discord_policy", "someones"], "disabled": ["someones"]}),
+                     context=context)
+    assert [f.path for f in other] == ["plugins.enabled"] and "another plugin's tools" in other[0].text
+    # a text is no list of names for Hermes, and Hermes compares the names exactly
+    for disabled in ("google", ["google "], [" google"], ["Google"]):
+        assert [f.path for f in findings(base(plugins={"enabled": ["ctx_discord_policy", "google"],
+                                                       "disabled": disabled}), context=context)] == \
+            ["plugins.enabled"], disabled

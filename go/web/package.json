@@ -29,7 +29,7 @@
     "@types/node": "26.6.5",
     "@types/three": "0.186.0",
     "@typescript/native": "npm:typescript@7.0.2",
-    "dompurify": "3.4.17",
+    "dompurify": "3.5.0",
     "eventsource-parser": "4.1.2",
     "graphology": "0.26.0",
     "graphology-layout-forceatlas2": "0.10.1",
@@ -45,7 +45,7 @@
     "svelte": "5.57.2",
     "svelte-check": "4.7.7",
     "typescript": "6.0.3",
-    "vite": "8.3.5",
+    "vite": "8.3.7",
     "vite-plugin-compression2": "2.5.3",
     "vitest": "5.0.5"
   },

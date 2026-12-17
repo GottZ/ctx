@@ -27,7 +27,7 @@ the tested Hermes' ``DEFAULT_CONFIG`` (and every subkey of a mixed block) is cla
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Iterable, Mapping, Optional
 
 from .desired import MEMBER_TOOLSETS, PLUGIN
@@ -54,13 +54,24 @@ def dotted(path: Iterable[str]) -> str:
 class Context:
     """What the rules need to know besides the file: the profile's working directory (``terminal.cwd``), the
     plugins that may be enabled (the plugin, Hermes' bundled platform adapters and the platform plugins Hermes
-    installed into the profile by default), Hermes' platform names, and the toolsets ``agent.disabled_toolsets``
-    must name (``restricted.toolsets_to_disable``: every toolset Hermes could give a member's Discord turn but the
-    plugin's; empty without Hermes, None where Hermes cannot say)."""
+    installed into the profile by default), the other plugins Hermes' default installer put into the profile, which
+    may stay in ``plugins.enabled`` only while the file's ``plugins.disabled`` names them (``defaults_off``:
+    ``restricted.defaults_to_turn_off``; Hermes' disable wins), Hermes' platform names, the toolsets
+    ``agent.disabled_toolsets`` must name (``restricted.toolsets_to_disable``: every toolset Hermes could give a
+    member's Discord turn but the plugin's; empty without Hermes, None where Hermes cannot say), and Hermes' own
+    speech providers (``stt_providers``, ``tts_providers``: None where Hermes cannot say, then the plugin's reviewed
+    lists alone count)."""
     workspace: Optional[str] = None
     platform_plugins: frozenset[str] = frozenset()
     platforms: frozenset[str] = frozenset()
     toolsets_off: Optional[frozenset[str]] = frozenset()
+    defaults_off: frozenset[str] = frozenset()
+    stt_providers: Optional[frozenset[str]] = None
+    tts_providers: Optional[frozenset[str]] = None
+    # the names in ``plugins.disabled`` of the configuration being checked (a YAML list; Hermes reads nothing else
+    # as one): set by :func:`findings` from that configuration, so the file as written and as Hermes loads it are
+    # each read with their own list
+    plugins_disabled: frozenset[str] = frozenset()
 
 
 # ── value tests ──────────────────────────────────────────────────────────────────────────────────────
@@ -154,24 +165,52 @@ def _isolation(path: Path_, value: Any, _ctx: Context) -> Optional[str]:
 def _enabled_plugins(path: Path_, value: Any, ctx: Context) -> Optional[str]:
     if not isinstance(value, list):
         return "is not a list"
-    allowed = {PLUGIN} | set(ctx.platform_plugins)
+    # A plugin Hermes' default installer put into the profile may stay listed while plugins.disabled names it too:
+    # Hermes' disable wins over plugins.enabled for every loader (hermes_cli/plugins_discovery.py:gate_manifest,
+    # providers/__init__.py:_plugin_disabled), so none of its code runs for the profile.
+    allowed = {PLUGIN} | set(ctx.platform_plugins) | (set(ctx.defaults_off) & set(ctx.plugins_disabled))
     others = [str(p).strip() for p in value if str(p).strip() not in allowed]
-    # hermes_cli/plugins.py:801-916 (the plugin manager reads the routed home's list)
-    return (f"has {', '.join(others)}: another plugin's tools would reach members (disable it in this profile: "
-            f"hermes -p <profile> plugins disable {others[0]})") if others else None
+    if not others:
+        return None
+    defaults = [p for p in others if p in ctx.defaults_off]
+    rest = [p for p in others if p not in ctx.defaults_off]
+    parts = []
+    if rest:
+        # hermes_cli/plugins.py:801-916 (the plugin manager reads the routed home's list)
+        parts.append(f"has {', '.join(rest)}: another plugin's tools would reach members (disable it in this profile: "
+                     f"hermes -p <profile> plugins disable {rest[0]})")
+    if defaults:
+        parts.append(f"{'also ' if rest else ''}has {', '.join(defaults)}, which Hermes installed by default, while "
+                     "plugins.disabled does not name it: its code would run for members' turns; apply adds it to "
+                     "plugins.disabled")
+    return "; ".join(parts)
 
 
-# Hermes' own speech providers (``speech/transcription/settings.py:65-66``, ``speech/command_provider.py:339-341``,
-# the same on 0.23.2 and 0.23.5). ``local_command`` is a command and stays out.
-STT_PROVIDERS = frozenset({"local", "groq", "openai", "mistral", "xai", "elevenlabs", "deepinfra"})
+# Hermes' own speech providers, as reviewed here (``speech/transcription/settings.py:BUILTIN_STT_LABELS``,
+# ``speech/command_provider.py:339-341``; ``tools/transcription_common.py``, ``tools/tts_tool.py`` on 0.23.2).
+# ``local_command`` is a command and stays out. ``gemini`` for speech-to-text is Hermes' own since 1.0.3 (Hermes
+# 0d0f1d66743, ``speech/transcription/cloud.py:_transcribe_gemini``: a REST call to Google with the profile's
+# GEMINI_API_KEY or GOOGLE_API_KEY, no command, no tool). A name counts only where the running Hermes ships it as
+# its own too (``Context.stt_providers``/``tts_providers``): on an older Hermes the same name is no built-in, and
+# Hermes would look for a command or a plugin of that name (``speech/transcription/transcriber.py:
+# _route_stt_provider``). A provider a newer Hermes adds is refused until it is reviewed and listed here (the
+# contract suite reports it: ``tests/contract/test_config_keys.py``).
+STT_PROVIDERS = frozenset({"local", "groq", "openai", "mistral", "xai", "elevenlabs", "deepinfra", "gemini"})
 TTS_PROVIDERS = frozenset({"edge", "elevenlabs", "openai", "minimax", "xai", "mistral", "gemini", "neutts",
                            "kittentts", "piper", "deepinfra"})
 
 
-def _speech_provider(names: frozenset[str]) -> Callable[[Path_, Any, Context], Optional[str]]:
-    def rule(path: Path_, value: Any, _ctx: Context) -> Optional[str]:
+def speech_providers(reviewed: frozenset[str], shipped: Optional[frozenset[str]]) -> frozenset[str]:
+    """The provider names a member profile may choose: those reviewed here that the running Hermes ships as its own
+    (``shipped``; None where Hermes cannot say: the reviewed ones)."""
+    return reviewed if shipped is None else reviewed & shipped
+
+
+def _speech_provider(names: frozenset[str], kind: str) -> Callable[[Path_, Any, Context], Optional[str]]:
+    def rule(path: Path_, value: Any, ctx: Context) -> Optional[str]:
         # speech/command_provider.py:284-316
-        return None if empty(value) or _text(value) in names else \
+        allowed = speech_providers(names, ctx.stt_providers if kind == "stt" else ctx.tts_providers)
+        return None if empty(value) or _text(value) in allowed else \
             (f"names {str(value)[:40]!r}, which is not one of Hermes' own providers: a provider of the profile's own "
              "can be a command that runs on the host with the member's audio or text")
     return rule
@@ -249,6 +288,10 @@ RULES += _rules(ALLOWED, "doctor goals hosted_rooms kanban logging loops max_con
                          "prefill_messages_file privacy runtime updates voice wake_word webapp worktrees",
                 f"{_N}: read by the launch profile, CLI or a slash command, not in a routed member turn",
                 "gateway/run_runtime_init.py:9-34; gateway/run_startup.py:964-969")
+# Hermes 1.0.4 (c757d2f35a7): the free disk space Hermes keeps before it creates a git worktree (CLI, TUI, Desktop,
+# a subagent's worktree); a number, and a member's turn has no tool that creates a worktree.
+RULES += _rules(ALLOWED, "worktree_min_free_gb", f"{_N}: a disk margin for worktrees, which no member's turn creates",
+                "hermes_cli/worktree_space.py:_floor_bytes; agent/subagents/worktree.py")
 RULES += _rules(ALLOWED, "personalities platform_hints", "the operator's text for the member's system prompt",
                 "hermes_cli/personality.py:58-124; agent/agent_init.py:1270-1271")
 RULES += _rules(ALLOWED, "profile_routes multiplex_profiles stt_enabled stt_echo_transcripts group_sessions_per_user "
@@ -277,6 +320,13 @@ RULES += _rules(ALLOWED, _under("agent", "agent_cache api_max_retries auto_recov
                                          "verify_guidance verify_on_stop prefill_messages_file"),
                 f"{_N}: timing, retries, prompt guidance, cost",
                 "agent/agent_init.py:1105-1284; gateway/run_turn.py:425-430")
+# Hermes 1.0.4 (d569a99e186, agent/media_input.py, gateway/run_inbound_native_media.py): auto, native or text, as
+# agent.image_input_mode for images. Either way only the attachments of the member's own message are concerned:
+# native sends them to the model as media parts, text gives the model the cached file's path (a turn without tools
+# can do nothing with it, and the plugin keeps paths out of members' answers). No path, address or tool is chosen.
+RULES += _rules(ALLOWED, _under("agent", "audio_input_mode video_input_mode"),
+                f"{_N}: whether the member's own audio and video attachments reach the model as media or as a note",
+                "agent/media_input.py:decide_media_input_mode; gateway/run_inbound_native_media.py")
 RULES += _rules(ALLOWED, "agent.system_prompt", "the operator's text for the member's system prompt",
                 "gateway/run_config_loaders.py:183-191,307-326")
 RULES += _rules(ALLOWED, "agent.coding_context", f"{_N} for auto, focus and off: Discord is no coding surface",
@@ -318,6 +368,19 @@ RULES += _rules(ALLOWED, _under("gateway", "trust_recent_files_seconds message_t
                                            "standalone parked telemetry relay_url"),
                 f"{_N}: zero while trust_recent_files is false, or read from the launch profile only",
                 "gateway/platforms/base.py:835-842; gateway/config_loader.py:446-454; gateway/run.py:1810-1839")
+
+
+def _ephemeral_port(value: Any) -> bool:
+    """``gateway.api_port`` as Hermes reads "no pinned port" (``gateway/run_runtime_listener.py:
+    private_listener_port``): absent, empty, ``"0"`` or the integer 0."""
+    return value in (None, "", "0") or (type(value) is int and value == 0)
+
+
+# Hermes 1.0.1 (b791b43724e): the port of the gateway's private loopback listener, read when a gateway starts in this
+# profile (gateway/run_bootstrap.py, never in a routed member turn). It names a port, so only Hermes' default (0, an
+# ephemeral port) passes.
+RULES += _rules(LOCKED, "gateway.api_port", "pins the port of a gateway's private listener started in this profile",
+                "gateway/run_runtime_listener.py:private_listener_port", ok=_ephemeral_port)
 RULES += _rules(LOCKED, "gateway.media_delivery_allow_dirs",
                 "answers could attach files from those folders", "gateway/media_policy.py:65-114,141-152")
 RULES += _rules(LOCKED, "gateway.proxy_url",
@@ -374,6 +437,10 @@ RULES += [Rule(("security", "website_blocklist"), ALLOWED, f"{_N}: narrows what 
                exact=True)]
 RULES += _rules(ALLOWED, _under("security.website_blocklist", "enabled domains"), f"{_N}: narrows what is fetched",
                 "tools/website_policy.py:120-135")
+# Hermes 1.0.4 (c6f26285fdc): true refuses even a plain-http npm mirror for Hermes' package downloads; false is
+# Hermes' default. Only narrows, and no download runs for a member's turn.
+RULES += _rules(ALLOWED, "security.require_https_downloads", f"{_N}: only narrows Hermes' package downloads",
+                "pm/downloader.py:_https_required")
 RULES += _rules(ALLOWED, "security.allow_lazy_installs",
                 f"{_N}: true is Hermes' default; it installs only packages Hermes names for a feature",
                 "pm/install.py:185-214")
@@ -401,13 +468,21 @@ RULES += _rules(ALLOWED, _under("stt", "enabled echo_transcripts language stream
                                        "cloud_trim_threshold_db cloud_trim_keep_ms local groq openai mistral xai "
                                        "elevenlabs deepinfra"),
                 f"{_N}: settings of Hermes' own speech-to-text providers", "speech/transcription/transcriber.py:86-98")
+# Gemini speech-to-text (Hermes 1.0.3, 0d0f1d66743): model, language and mode (verbatim or smart) only. Its
+# base_url, where the member's audio and the profile's Google key would go instead of Google, is not classified:
+# the operator may allow it (an address, the same class as a model provider's base_url).
+RULES += [Rule(("stt", "gemini"), ALLOWED, f"{_N}: settings of Hermes' own Gemini speech-to-text",
+               "speech/transcription/cloud.py:_transcribe_gemini", exact=True)]
+RULES += _rules(ALLOWED, _under("stt.gemini", "model language mode"),
+                f"{_N}: model, language and transcription mode of Hermes' own Gemini speech-to-text",
+                "speech/transcription/cloud.py:_transcribe_gemini; hermes_cli/config_defaults.py (stt.gemini)")
 RULES += _rules(ALLOWED, "stt.provider", "one of Hermes' own providers", "speech/transcription/settings.py:65-66",
-                refuse=_speech_provider(STT_PROVIDERS))
+                refuse=_speech_provider(STT_PROVIDERS, "stt"))
 RULES += _rules(ALLOWED, _under("tts", "keep_warm_seconds streaming edge elevenlabs openai gemini xai mistral "
                                        "minimax kittentts neutts piper deepinfra"),
                 f"{_N}: settings of Hermes' own text-to-speech providers", "tools/tts_tool.py:123-127")
 RULES += _rules(ALLOWED, "tts.provider", "one of Hermes' own providers", "speech/command_provider.py:339-341",
-                refuse=_speech_provider(TTS_PROVIDERS))
+                refuse=_speech_provider(TTS_PROVIDERS, "tts"))
 RULES += _rules(LOCKED, "stt.providers tts.providers",
                 "a provider of the profile's own can be a command run on the host with the member's audio or text",
                 "speech/command_provider.py:284-316,336-386")
@@ -446,6 +521,13 @@ RULES += _rules(ALLOWED, _under("display", "background_process_notifications bat
                                            "tui_status_indicator turn_completion_explainer turn_summary "
                                            "user_message_preview vim_mode"),
                 f"{_N}: display only, no file or host access", "gateway/display_config.py:3-38,100-120")
+# Hermes 1.0.2 (855147e50bc) and main (78d70a1a1ff): how the CLI wraps answer rows; the next-prompt ghost text of the
+# CLI, TUI and Desktop composers (one text-only request on the session's model, only for those surfaces: a Discord
+# turn has no composer).
+RULES += _rules(ALLOWED, "display.answer_wrap", f"{_N}: how the CLI wraps answer rows",
+                "hermes_cli/cli_modern_layout.py:answer_wrap_from_config")
+RULES += _rules(ALLOWED, "display.prompt_suggestions", f"{_N}: next-prompt suggestions for the CLI, TUI and Desktop "
+                "composers, not for Discord", "agent/prompt_suggestion.py:_COMPOSER_PLATFORMS,_worth_predicting")
 
 # platform_toolsets of other platforms: only with that platform's own adapter, whose enabling is locked
 RULES += _rules(ALLOWED, "platform_toolsets.*", f"{_N}: only for a platform adapter of the profile's own",
@@ -850,6 +932,15 @@ def _same(value: Any, wanted: Any, as_set: bool) -> bool:
     return value == wanted
 
 
+def disabled_plugins(config: Any) -> frozenset[str]:
+    """The names ``config``'s ``plugins.disabled`` holds, as Hermes compares them: a YAML list only, its text entries
+    exactly as written (``hermes_cli/plugins_discovery.py:_get_disabled_plugins``, ``hermes_cli/plugin_identity.py:
+    plugin_listed``; ``"google "`` disables no plugin named ``google``)."""
+    section = config.get("plugins") if isinstance(config, Mapping) else None
+    value = section.get("disabled") if isinstance(section, Mapping) else None
+    return frozenset(v for v in value if isinstance(v, str)) if isinstance(value, list) else frozenset()
+
+
 def findings(config: Mapping[str, Any], *, context: Context = Context(),
              unlocked: Iterable[str] = ()) -> list[Finding]:
     """Every way ``config`` (plain data) is not a member profile's configuration, sorted by path.
@@ -857,6 +948,8 @@ def findings(config: Mapping[str, Any], *, context: Context = Context(),
     ``unlocked``: the operator's additional paths (``member_profile_keys``); each lets the paths at and below it
     that are not classified through, never a locked or required one, nor a value a rule refuses. A ``${...}``
     reference outside a provider's key or address is a finding too (:func:`env_ref_findings`)."""
+    if isinstance(config, Mapping):
+        context = replace(context, plugins_disabled=disabled_plugins(config))
     rules = rules_for(context.platforms)
     entries = [split(e) for e in unlocked
                if not str(e).startswith(ENV_PREFIX) and unlock_problem(e, platforms=context.platforms) is None]

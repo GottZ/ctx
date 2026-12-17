@@ -200,7 +200,7 @@ def test_every_command_in_the_readme_parses(hermes, anchor):
 def test_every_hermes_name_the_plugin_imports_is_published_or_named_as_an_exception(hermes):
     """``dsp/hermes_api.py`` is the plugin's only door into Hermes. Each Hermes name it imports is on this
     Hermes' published plugin API (``hermes_cli/data/plugin_api.json``) or is one of the exceptions its module
-    docstring names (read-only, explained where used)."""
+    docstring names (explained where used; read-only but for Hermes' writer of a good copy of a config file)."""
     import ast
     import json
 
@@ -214,7 +214,7 @@ def test_every_hermes_name_the_plugin_imports_is_published_or_named_as_an_except
     for node in ast.walk(ast.parse(source)):
         if isinstance(node, ast.ImportFrom) and node.module and node.module.split(".")[0] in (
                 "hermes_constants", "hermes_cli", "hermes_yaml", "gateway", "agent", "tools", "plugins", "toolsets",
-                "model_tools"):
+                "model_tools", "speech", "providers"):
             for alias in node.names:
                 if not {f"{node.module}:{alias.name}", node.module, f"{node.module}.{alias.name}"} & published:
                     unpublished.add(f"{node.module}.{alias.name}")
@@ -223,5 +223,9 @@ def test_every_hermes_name_the_plugin_imports_is_published_or_named_as_an_except
     assert unpublished == {"hermes_cli.config_effective.load_user_config_effective",
                            "hermes_cli.tools_config._get_platform_tools", "gateway.profile_routing",
                            "hermes_cli.config_effective._effective", "hermes_cli.managed_scope.load_managed_env",
-                           "hermes_cli.tools_config._get_plugin_toolset_keys", "toolsets.TOOLSETS"}
+                           "hermes_cli.tools_config._get_plugin_toolset_keys", "toolsets.TOOLSETS",
+                           "speech.transcription.settings.BUILTIN_STT_PROVIDERS",
+                           "speech.command_provider.BUILTIN_TTS_PROVIDERS",
+                           "tools.transcription_common.BUILTIN_STT_PROVIDERS", "tools.tts_tool.BUILTIN_TTS_PROVIDERS",
+                           "hermes_cli.config_backups.backup_config", "hermes_cli.config_backups.list_config_backups"}
     assert all(f"``{name}``" in named for name in unpublished)

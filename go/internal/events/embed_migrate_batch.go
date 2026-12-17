@@ -652,7 +652,15 @@ func (s *Scheduler) migrateRoundTx(ctx context.Context, run *migrateRun, cursor 
 	var tail txTail
 	gateHeld := false
 	err := pgxdb.Write(ctx, s.pool, pgxdb.Stages{Begin: "embed-migrate: begin tx"}, func(tx pgx.Tx) error {
-		var err error
+		// A swap holds the arms' rounds back (issue #666, point 1): no pick
+		// while one waits for them or runs.
+		may, err := armRoundMayPick(ctx, tx)
+		if err != nil {
+			return err
+		}
+		if !may {
+			return errPickReleased
+		}
 		rows, err = s.migratePick(ctx, tx, run, cursor, limit)
 		if err != nil {
 			return err
@@ -664,7 +672,9 @@ func (s *Scheduler) migrateRoundTx(ctx context.Context, run *migrateRun, cursor 
 		// Read after the pick: a confirm in flight holds ACCESS EXCLUSIVE on
 		// context_blocks until its commit, so the pick waited for it and this
 		// read sees its status; a confirm that starts after the pick waits for
-		// this transaction and swaps the column written here.
+		// this transaction and swaps the column written here. (A confirm of
+		// this release holds the rounds back before its swap, armRoundMayPick
+		// above; the read stays for a swap by an instance of an older one.)
 		unswapped, err := migrationUnswapped(ctx, tx, run.mig.ID)
 		if err != nil {
 			return err

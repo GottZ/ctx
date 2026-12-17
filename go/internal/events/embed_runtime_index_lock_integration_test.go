@@ -982,7 +982,7 @@ func TestEmbedVerifyRunBinding_Integration(t *testing.T) {
 		}
 		reenter(t, pool, migID, *row.watermark)
 
-		_, err = runConfirmSwapTx(ctx, pool, migID, row, targets, nil, false, false, nil, nil, false)
+		_, _, err = runConfirmSwapTx(ctx, pool, migID, row, targets, nil, false, false, nil, nil, false)
 		st := readVerifyRow(t, pool, migID)
 		t.Logf("swap on run 1's preflight: %v; status=%s", err, st.Status)
 		if st.Status != "verifying" {

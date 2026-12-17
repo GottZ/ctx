@@ -124,7 +124,15 @@ func (s *Scheduler) backfillRoundTx(ctx context.Context, router *dream.Router, c
 	var locked []string
 	defer func() { s.bfHeld.drop(locked) }()
 	err := pgxdb.Write(ctx, s.pool, pgxdb.Stages{Begin: "backfill: begin tx"}, func(tx pgx.Tx) error {
-		var err error
+		// A swap holds the arms' rounds back (issue #666, point 1): no pick
+		// while one waits for them or runs.
+		may, err := armRoundMayPick(ctx, tx)
+		if err != nil {
+			return err
+		}
+		if !may {
+			return errPickReleased
+		}
 		rows, err = lockBackfillPicks(ctx, tx, classes, limit, held)
 		if errors.Is(err, pgx.ErrNoRows) {
 			// Another worker took the peeked block during the admission wait.

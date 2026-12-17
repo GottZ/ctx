@@ -90,9 +90,13 @@ def test_every_platform_hermes_names_is_known_to_the_allowlist():
     assert all(allowed.classify(f"{name}.enabled") == allowed.LOCKED for name in names)
 
 
-def test_hermes_speech_providers_are_the_allowlists():
-    """The providers ``stt.provider``/``tts.provider`` may name are Hermes' built-in ones, without a command."""
-    from dsp.managed import allowed
+def test_hermes_speech_providers_are_reviewed_and_count_only_where_the_running_hermes_ships_them(hermes):
+    """The providers ``stt.provider``/``tts.provider`` may name are exactly the tested Hermes' built-in ones, without
+    a command: each one is on the plugin's reviewed list (a provider a newer Hermes adds turns this red until it is
+    reviewed), and a reviewed one this Hermes does not ship is refused here (Hermes 1.0.3 made ``gemini`` a built-in
+    speech-to-text provider; on an older Hermes the name would be looked up as a command or a plugin)."""
+    from dsp import hermes_api
+    from dsp.managed import allowed, restricted
 
     try:
         from speech.transcription.settings import BUILTIN_STT_PROVIDERS
@@ -103,8 +107,16 @@ def test_hermes_speech_providers_are_the_allowlists():
     except ImportError:
         from tools.tts_tool import BUILTIN_TTS_PROVIDERS  # type: ignore[no-redef]
 
-    assert allowed.STT_PROVIDERS == frozenset(BUILTIN_STT_PROVIDERS) - {"local_command"}
-    assert allowed.TTS_PROVIDERS == frozenset(BUILTIN_TTS_PROVIDERS)
+    stt, tts = frozenset(BUILTIN_STT_PROVIDERS) - {"local_command"}, frozenset(BUILTIN_TTS_PROVIDERS)
+    assert stt <= allowed.STT_PROVIDERS, sorted(stt - allowed.STT_PROVIDERS)
+    assert tts <= allowed.TTS_PROVIDERS, sorted(tts - allowed.TTS_PROVIDERS)
+    assert hermes_api.builtin_speech_providers() == (frozenset(BUILTIN_STT_PROVIDERS), tts)
+    context = restricted.context(None)
+    for kind, own, reviewed in (("stt", stt, allowed.STT_PROVIDERS), ("tts", tts, allowed.TTS_PROVIDERS)):
+        for name in sorted(reviewed | {"local_command", "someones_command"}):
+            refused = {f.path for f in allowed.findings({kind: {"provider": name}}, context=context)
+                       if f.kind == allowed.LOCKED}
+            assert (f"{kind}.provider" not in refused) is (name in own), (kind, name)
 
 
 def test_the_settings_page_suggests_only_what_the_operator_may_allow(hermes, tmp_path):

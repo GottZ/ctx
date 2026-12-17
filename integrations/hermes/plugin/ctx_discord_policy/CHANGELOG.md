@@ -2,6 +2,65 @@
 
 Changes of the plugin from 3.0.3 on. Earlier versions are described in the commit history of this directory.
 
+## 4.2.1
+
+The plugin follows Hermes 1.0.x and Hermes main again (GitHub issue #602, the daily compatibility run): a profile
+Hermes 1.0.0 or newer creates can be a member profile once more, the keys Hermes 1.0.1 to 1.0.4 and main added are
+classified, a broken member `config.yaml` falls back to the prepared file again, and the contract suite states per
+Hermes release what Hermes now closes itself. Run against Hermes 0.23.2, 0.23.6, 1.0.0, 1.0.4, 1.0.5, 1.0.6 and
+main.
+
+### Security
+
+- **The plugins Hermes installs into every new profile are turned off in a member profile.** Since Hermes 1.0.0
+  (catalog commits 47798b5f76c and 47f0cf8b44d) every new home gets Hermes Mobile (`hermes-mobile-app-connector`:
+  tools for a paired phone, hooks in every turn) and the Google model provider (`google`: code that runs whenever the
+  profile is served) installed and enabled. 4.2.0 refused such a profile, so no profile Hermes 1.0.x creates could
+  be chosen for members until an operator removed both by hand. Apply now names each plugin Hermes' default
+  installer put into a member profile that is no quiet platform plugin in that profile's `plugins.disabled`, which
+  wins over `plugins.enabled` in every loader of Hermes (`hermes_cli/plugins_discovery.py:gate_manifest`,
+  `providers/__init__.py:_plugin_disabled`). The check accepts such a plugin in `plugins.enabled` and its folder
+  only while `plugins.disabled` names it, in the file as written and as Hermes loads it, and only where Hermes'
+  shipped catalog makes it a default and Hermes' install record ties the folder to that entry; a plugin placed or
+  installed by anyone else stays a finding. Only member profiles are written; the plugin keeps an entry it wrote
+  while the folder is there, and gives its entries back like every other (`release`, `uninstall`). A member profile
+  whose model runs through `google` (Gemini, which left Hermes' core in 1.0.0) gets no answer from it then; 4.2.0
+  refused such a profile. `hermes doctor` notes that both plugin lists name them, which is meant. Executed: no
+  tool of theirs reaches a member's turn, none of their hooks runs for it, Hermes' provider loader skips their
+  folders; without the entries their hooks run in a member's turn (red twin).
+- **A broken member `config.yaml` falls back to the prepared file again.** A process that finds the file broken
+  serves Hermes' newest good copy of it. Since Hermes 1.0.1 (6dde8a83c84, its skill readers fill the shared parse
+  cache) Hermes writes no good copy of a file that cache answers for, and in the process that applied that is every
+  later load: the newest copy stayed the file from before the plugin prepared it, and a fresh process gave members
+  the platform's default tools. Apply now has Hermes write that copy of every member profile's file it prepared
+  that parses (`hermes_cli/config_backups.backup_config`), and notes it when the copy is not the file. It reads the
+  file once, parses those bytes and compares Hermes' copy with them: a version saved in between that parses is
+  named in the report, and one that does not parse is followed by the file as soon as that parses, or named.
+- **New keys of Hermes' `DEFAULT_CONFIG`, each read at Hermes' code:** allowed are `agent.audio_input_mode` and
+  `agent.video_input_mode` (the member's own audio and video attachments as media or as a note, as
+  `agent.image_input_mode`), `display.answer_wrap` (CLI only), `display.prompt_suggestions` (composers of the CLI,
+  TUI and Desktop, not Discord), `security.require_https_downloads` (only narrows Hermes' package downloads),
+  `worktree_min_free_gb` (no member's turn creates a worktree) and `stt.gemini` with its `model`, `language` and
+  `mode`; `stt.gemini.base_url`, where the member's audio and the profile's Google key would go, is not classified
+  (the operator may allow it). `gateway.api_port` is locked: only Hermes' default, an ephemeral port, passes.
+- **Speech providers count only where the running Hermes ships them.** `gemini` is Hermes' own speech-to-text
+  provider since 1.0.3 and is on the plugin's reviewed list; a reviewed name the running Hermes does not ship as its
+  own is refused (on such a Hermes the name would be looked up as a command or a plugin), and a provider a newer
+  Hermes adds stays refused until it is reviewed.
+
+### Changed
+
+- The contract suite states per Hermes release what Hermes 1.0.1 and newer close themselves, read at Hermes' own
+  objects instead of version numbers: Hermes expands `@` references only in the sender's own text
+  (NousResearch/hermes-agent#165870), refuses a member's routed turn another profile's files, the root's Desktop
+  pastes included (3ca143154a4), and refuses `@diff` from a repository that holds other profiles (da54787ac75). The
+  `@diff` tests also cover a repository that holds only the member profile's home, which Hermes lets through on
+  every release and only the plugin's empty repository keeps out. The plugin's hooks still drop and end those
+  messages on every Hermes.
+- The workflow of the plugin's own suites tests the latest release v1.0.6 instead of v0.23.6.
+- README: what Hermes 1.0.1 changed (above), `plugins.disabled` among the keys the plugin writes, the Hermes
+  releases the contract suite was run on.
+
 ## 4.2.0
 
 Taking members out always works, and the plugin does it by itself when a member profile loses what holds its

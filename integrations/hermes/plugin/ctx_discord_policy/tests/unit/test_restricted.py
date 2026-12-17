@@ -219,18 +219,69 @@ def test_platform_plugins_hermes_installed_by_default_pass(world, catalog):
     assert set(restricted.default_platform_plugins(world.home("members"))) == {"qqbot", "weixin"}
 
 
-@pytest.mark.parametrize("spoil, needle", [
-    (dict(record=False), "qqbot"),                          # not one Hermes installed by default: the user's own
-    (dict(kind="standalone"), "qqbot"),                     # not a platform
-    (dict(kind="model-provider"), "qqbot"),
-    (dict(hooks="[pre_llm_call]"), "qqbot"),                # declares a hook
-    (dict(label="other"), "qqbot"),                         # the manifest names another plugin
+@pytest.mark.parametrize("spoil", [
+    dict(record=False),                                     # not one Hermes installed by default: the user's own
+    dict(label="other"),                                    # the manifest names another plugin
 ])
-def test_a_default_plugin_that_is_not_a_quiet_platform_stays_a_finding(world, catalog, spoil, needle):
+def test_a_plugin_hermes_did_not_install_by_default_stays_a_finding_also_once_prepared(world, catalog, spoil):
     _default_platform(world, "qqbot", **spoil)
     result = check(world)
-    assert not result.ok and any(needle in p and "plugins.enabled" in p for p in result.problems), result.problems
+    assert not result.ok and any("qqbot" in p and "plugins.enabled" in p for p in result.problems), result.problems
     assert any("may hold only ctx_discord_policy" in p for p in result.problems), result.problems
+    assert "qqbot" not in restricted.defaults_to_turn_off(world.home("members"))
+    prepared = check(world, prepared=True)
+    assert not prepared.ok and any("may hold only ctx_discord_policy" in p and "qqbot" in p
+                                   for p in prepared.problems), prepared.problems
+
+
+@pytest.mark.parametrize("spoil", [
+    dict(kind="standalone"),                                # not a platform
+    dict(kind="model-provider"),
+    dict(hooks="[pre_llm_call]"),                           # declares a hook
+])
+def test_a_default_plugin_that_is_not_a_quiet_platform_is_a_finding_until_the_plugin_turns_it_off(world, catalog,
+                                                                                                  spoil):
+    """Installed by Hermes' default installer, but no quiet platform plugin: a finding as found (its code would run
+    for members' turns), and the plugin's preparation names it in plugins.disabled, which wins over plugins.enabled
+    in Hermes; then the profile passes, the folder kept."""
+    _default_platform(world, "qqbot", **spoil)
+    home = world.home("members")
+    assert "qqbot" not in restricted.default_platform_plugins(home)
+    assert restricted.defaults_to_turn_off(home) == {"qqbot"}
+    result = check(world)
+    assert not result.ok
+    assert any(p.startswith("plugins.enabled has qqbot, which Hermes installed by default") and
+               p.endswith("apply adds it to plugins.disabled") for p in result.problems), result.problems
+    assert any("holds qqbot, which Hermes installed by default" in p for p in result.problems), result.problems
+    assert check(world, prepared=True).ok, check(world, prepared=True).problems
+    apply(desired(), root=world.root, now=world.now)
+    world.restart()
+    report = apply(desired(), root=world.root, now=world.now)                   # after the restart: let in
+    assert report.admitted == [GUILD], (report.pending, report.problems)
+    doc = world.read("members")
+    assert "qqbot" in doc["plugins"]["disabled"] and "qqbot" in doc["plugins"]["enabled"]
+    assert (home / "plugins" / "qqbot" / "plugin.yaml").is_file()
+    assert check(world).ok, check(world).problems
+
+
+def test_a_default_plugin_turned_off_by_the_plugin_is_a_finding_again_when_plugins_disabled_loses_it(world, catalog):
+    """The operator (or Hermes) takes the plugin's entry out of plugins.disabled: Hermes would load it again, the
+    profile fails; the next apply names it again. An entry the plugin wrote stays while its folder is there, also
+    where Hermes' catalog no longer makes the plugin a default."""
+    _default_platform(world, "qqbot", kind="model-provider")
+    apply(desired(), root=world.root, now=world.now)
+    doc = world.read("members")
+    doc["plugins"]["disabled"] = [n for n in doc["plugins"]["disabled"] if n != "qqbot"]
+    world.write("members", doc)
+    result = check(world)
+    assert not result.ok and any("holds qqbot, which Hermes installed by default" in p for p in result.problems)
+    apply(desired(), root=world.root, now=world.now)
+    assert "qqbot" in world.read("members")["plugins"]["disabled"] and check(world).ok
+    (catalog / "plugin-catalog" / "qqbot.yaml").write_text(f"name: qqbot\nrepo: {CATALOG_REPO}\ntier: official\n"
+                                                           "default: false\ncategory: models\n", encoding="utf-8")
+    apply(desired(), root=world.root, now=world.now)
+    assert "qqbot" in world.read("members")["plugins"]["disabled"]                 # turned off, kept off
+    assert not check(world).ok                                                     # and no default any more: a finding
 
 
 def test_a_default_plugin_folder_that_is_a_link_stays_a_finding(world, catalog, tmp_path):
@@ -251,8 +302,19 @@ def test_a_default_platforms_credentials_stay_locked_whatever_the_operator_allow
     assert {f.path for f in result.findings if f.kind == "locked"} >= {"env:QQ_APP_ID", "env:QQ_CLIENT_SECRET"}
 
 
+def test_a_catalog_default_that_is_no_platform_counts_as_one_to_turn_off(world, catalog):
+    """A default of another category (Hermes 1.0.0: the Google model provider, ``category: models``) is no quiet
+    platform plugin; installed by Hermes' default installer, the plugin turns it off in a member profile."""
+    (catalog / "plugin-catalog" / "qqbot.yaml").write_text(f"name: qqbot\nrepo: {CATALOG_REPO}\ncategory: tools\n"
+                                                           'default: ">=0.24.0"\ntier: official\n', encoding="utf-8")
+    _default_platform(world, "qqbot")
+    home = world.home("members")
+    assert "qqbot" not in restricted.default_platform_plugins(home)
+    assert restricted.defaults_to_turn_off(home) == {"qqbot"}
+    assert not check(world).ok and check(world, prepared=True).ok
+
+
 @pytest.mark.parametrize("entry", [
-    'category: tools\ndefault: ">=0.24.0"\ntier: official\n',            # not a platform
     "category: platform\ntier: official\n",                               # no default
     "category: platform\ndefault: false\ntier: official\n",
     'category: platform\ndefault: ">=0.24.0"\ntier: community\n',         # a tier Hermes installs nothing of

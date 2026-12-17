@@ -39,7 +39,8 @@ var (
 	ErrModelFamilyInvalid     = errors.New("embedmigration: register: family is required, at most 256 bytes")
 	ErrModelDimsInvalid       = errors.New("embedmigration: register: native_dims and stored_dims must be positive and stored_dims at most native_dims")
 	ErrModelPrefixTooLong     = errors.New("embedmigration: register: a prefix is at most 4096 bytes")
-	ErrModelAlreadyRegistered = errors.New("embedmigration: register: model_key is already registered — a registered model's prefixes are part of its vector space and are not changed; register the other prefixes under a new model name and migrate to it (create and confirm with same_weights: the endpoint probe then expects one model under both names)")
+	ErrModelAlreadyRegistered = errors.New("embedmigration: register: model_key is already registered — a registered model's prefixes are part of its vector space and are not changed; register the other prefixes under a new model name and migrate to it (create and confirm with same_weights: the endpoint probe then expects one model under both names). " +
+		"Its quantization and notes are corrected by a register that names the row's family, dimensions, Matryoshka flag and prefixes as they are (ctx admin embed-migration models shows them)")
 	// ErrModelServedWithBuiltinPrefixes refuses prefixes for a model an
 	// enabled backend serves today under an embed role: its stored vectors
 	// were made with the built-in prefixes, and new ones would be made with
@@ -135,6 +136,45 @@ func RegisterModel(ctx context.Context, q Querier, p ModelParams, servedBy []str
 		return nil, fmt.Errorf("embedmigration: register: insert: %w", err)
 	}
 	return &m, nil
+}
+
+// CorrectRegisteredModel is register on a model that is registered already
+// (issue #666, point 7): when the request names the row's identity — family,
+// both dimensions, the Matryoshka flag and both prefixes, NULL for NULL — it
+// writes the descriptive fields the request gives (quantization, notes) where
+// they differ, and returns the row with corrected true. Nothing it writes
+// touches the vector space: ctx reads neither field when it embeds, compares
+// or migrates. The register keeps what migration 114 seeded for
+// qwen3-embedding-8b (Q4_K_M, the CPU sidecar of the time) until the
+// operator corrects it. A request of another identity, or one that changes
+// nothing, corrects nothing (false, nil): RegisterModel then refuses it as
+// before (ErrModelAlreadyRegistered). The caller runs it in the register's
+// transaction, like RegisterModel; invalid params are refused first.
+func CorrectRegisteredModel(ctx context.Context, q Querier, p ModelParams) (*RegisteredModel, bool, error) {
+	if err := p.validate(); err != nil {
+		return nil, false, err
+	}
+	if p.Quantization == nil && p.Notes == nil {
+		return nil, false, nil
+	}
+	var m RegisteredModel
+	err := q.QueryRow(ctx,
+		`UPDATE context_embed_models
+		    SET quantization = COALESCE($6, quantization), notes = COALESCE($7, notes)
+		  WHERE model_key = $1 AND family = $2 AND native_dims = $3 AND stored_dims = $4 AND matryoshka = $5
+		    AND query_prefix IS NOT DISTINCT FROM $8 AND document_prefix IS NOT DISTINCT FROM $9
+		    AND ((($6)::text IS NOT NULL AND quantization IS DISTINCT FROM $6)
+		      OR (($7)::text IS NOT NULL AND notes IS DISTINCT FROM $7))
+		 RETURNING `+registeredModelCols,
+		p.ModelKey, p.Family, p.NativeDims, p.StoredDims, p.Matryoshka, p.Quantization, p.Notes, p.QueryPrefix, p.DocumentPrefix,
+	).Scan(m.scanTargets()...)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, fmt.Errorf("embedmigration: register: correct: %w", err)
+	}
+	return &m, true, nil
 }
 
 // CheckStoredVectors is register's look at the vectors stored under the
@@ -245,9 +285,10 @@ func (m *RegisteredModel) scanTargets() []any {
 }
 
 // ServingModel is the model the serving vector column holds: the register's
-// serving pointer (migration 202, written only by the swap transactions,
-// SwitchServing). Without a pointer — an installation that never confirmed a
-// migration since 202, or a schema before it — the latest migration row as
+// serving pointer (migration 202, written by the swap transactions and, on a
+// store without vectors, by NameServing). Without a pointer — an installation
+// that never confirmed a migration since 202 nor named its model, or a schema
+// before it — the latest migration row as
 // before: its to_model once it is done, its from_model in every other status
 // (pending to verifying: the swap has not happened; aborted, rolled_back: it
 // did not stay). ok is false when neither says: the column's model is then
