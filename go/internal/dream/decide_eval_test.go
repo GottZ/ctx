@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/llm"
 )
 
@@ -227,6 +228,68 @@ func TestDecideEval_IncapableBackendMemo_SkipsDecideNextBlock(t *testing.T) {
 	}
 	if decideCapable(r, "dream", srcBlock(uuidA).Sensitivity) {
 		t.Fatal("memo must report the chain's first row as incapable")
+	}
+}
+
+// decideRow is a dream row of model m at priority 100 in scope.
+func decideRow(id, name, scope string) backends.Backend {
+	return backends.Backend{
+		ID: id, Name: name, Host: "h-" + id, APIKey: "k",
+		Trust: backends.TrustFull, Locality: "lan", Scope: scope,
+		Roles:    []string{backends.RoleDream},
+		ModelMap: map[string]backends.ModelSpec{"default": {Model: "m"}},
+		Priority: 100, Enabled: true,
+	}
+}
+
+// The memo is bound to the row that answered, not to its name: names are
+// unique per scope only, so a row of another tenant with the same name never
+// answered for the row that failed.
+func TestDecideCapable_MemoIsTheRowsNotItsNames(t *testing.T) {
+	resetDecideIncapable()
+	t.Cleanup(resetDecideIncapable)
+	p := backends.NewPool(nil, nil)
+	p.SeedSnapshotForTest([]backends.Backend{decideRow("row-a", "spark", "tenant-a"), decideRow("row-b", "spark", "tenant-b")})
+	ra := &Router{Pool: p, Admit: testAdmit(), Tenant: "tenant-a", DecideMode: DecideModeEval}
+	rb := &Router{Pool: p, Admit: testAdmit(), Tenant: "tenant-b", DecideMode: DecideModeEval}
+	decideSeam(t,
+		&llm.ChatResponse{Message: llm.Message{Role: "assistant", Content: "D"}, EvalCount: 1, PromptTokens: 300}, // no logprobs
+		&llm.ChatResponse{Message: llm.Message{Role: "assistant", Content: "[]"}, EvalCount: 2, PromptTokens: 500},
+	)
+	if _, err := EvaluateRelationships(context.Background(), nil, ra, DreamOptions(), srcBlock(uuidA), []BlockInfo{candBlock(uuidB)}); err != nil {
+		t.Fatalf("tenant-a block: %v", err)
+	}
+	if decideCapable(ra, backends.RoleDream, srcBlock(uuidA).Sensitivity) {
+		t.Fatal("tenant-a: its row answered without logprobs, the memo must skip decide there")
+	}
+	if !decideCapable(rb, backends.RoleDream, srcBlock(uuidA).Sensitivity) {
+		t.Fatal("tenant-b: its own row of the same name never answered — the memo of tenant-a's row must not skip decide here")
+	}
+}
+
+// Among the rows of the first equal-priority group, which share the calls,
+// a member's failure says nothing about the others: decide is skipped only
+// when every row the call may go to first is memoised.
+func TestDecideCapable_PeerFailureDoesNotStandForTheGroup(t *testing.T) {
+	resetDecideIncapable()
+	t.Cleanup(resetDecideIncapable)
+	p := backends.NewPool(nil, nil)
+	p.SeedSnapshotForTest([]backends.Backend{decideRow("id-1", "p1", backends.GlobalScope), decideRow("id-2", "p2", backends.GlobalScope)})
+	r := &Router{Pool: p, Admit: testAdmit(), DecideMode: DecideModeEval}
+	chain, err := p.Chain(backends.RoleDream, srcBlock(uuidA).Sensitivity, "")
+	if err != nil || len(chain) != 2 {
+		t.Fatalf("chain = %v, %v", chain, err)
+	}
+	if members, _ := backends.Balanced(chain, 0, backends.RoleDream, func(*backends.Backend) bool { return true }, ""); len(members) != 2 {
+		t.Fatalf("fixture: p1 and p2 must form one group, got members %v", members)
+	}
+	noteDecideIncapable(&chain[1], llm.ErrNoLogprobs)
+	if !decideCapable(r, backends.RoleDream, srcBlock(uuidA).Sensitivity) {
+		t.Fatal("one member without logprobs vetoed decide for its peer that never failed")
+	}
+	noteDecideIncapable(&chain[0], llm.ErrNoLogprobs)
+	if decideCapable(r, backends.RoleDream, srcBlock(uuidA).Sensitivity) {
+		t.Fatal("every member of the first group is memoised: decide must be skipped")
 	}
 }
 

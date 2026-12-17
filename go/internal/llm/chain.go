@@ -300,7 +300,11 @@ func ChatChainVia(ctx context.Context, call ChatFunc, chain []backends.Backend, 
 	chain = slices.Clone(chain)
 	usable := func(b *backends.Backend) bool { return b.ModelFor(role).Model != "" }
 	timeoutOf := func(b *backends.Backend) time.Duration { return b.TimeoutFor(role, defTimeout) }
-	for i := range chain {
+	// How the walk goes on after a failed attempt — the class's Next, and
+	// after a busy answer the busy rule over the rest (backends.Onward,
+	// F-W10). The rest can shrink: the loop reads len(chain) every step.
+	onward := backends.NewOnward(role, adm.Class)
+	for i := 0; i < len(chain); i++ {
 		if !usable(&chain[i]) {
 			// Validation guarantees coverage; a row edited via psql can
 			// still miss it. Skip — a model-less attempt cannot succeed.
@@ -392,7 +396,7 @@ func ChatChainVia(ctx context.Context, call ChatFunc, chain []backends.Backend, 
 		class := backends.Classify(err, b.ProviderClass)
 		attempts = append(attempts, ChainAttempt{Backend: b.Name, Class: class.String(), Ms: elapsed.Milliseconds(), WaitMs: waitMs, PromptVariant: variant})
 		lastErr = err
-		if report != nil && class != backends.ClassCanceled {
+		if report != nil && class.Reports() {
 			report(b.ID, class, retryAfterOf(err))
 		}
 		// Full error (URLs, provider bodies) goes to slog only.
@@ -404,14 +408,17 @@ func ChatChainVia(ctx context.Context, call ChatFunc, chain []backends.Backend, 
 			// (today's semantics — the caller's time budget is spent).
 			return nil, nil, attempts, lastErr
 		}
-		if !class.Next() {
-			// STOP classes: 500 (the server RAN the request — often
-			// deterministic per prompt, the doctrine anchor) and the
-			// attempt timeout (slow-but-alive is not down).
-			return nil, nil, attempts, lastErr
+		// STOP classes: 500 (the server RAN the request — often
+		// deterministic per prompt, the doctrine anchor) and the attempt
+		// timeout (slow-but-alive is not down); after busy the rest the
+		// busy rule keeps (nothing kept: the walk runs out, and Exhausted
+		// below ends it with the peer-busy refusal).
+		var stop error
+		if chain, stop = onward.After(chain, i, class, err); stop != nil {
+			return nil, nil, attempts, stop
 		}
 	}
-	return nil, nil, attempts, fmt.Errorf("llm: chain exhausted for role %q: %w", role, lastErr)
+	return nil, nil, attempts, onward.Exhausted(fmt.Errorf("llm: chain exhausted for role %q: %w", role, lastErr))
 }
 
 // applyDispatchTelemetry derives the MW10 telemetry columns of one llmlog

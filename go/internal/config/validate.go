@@ -16,6 +16,7 @@ import (
 	"github.com/GottZ/ctx/internal/derived"
 	"github.com/GottZ/ctx/internal/dispatch"
 	"github.com/GottZ/ctx/internal/dream"
+	"github.com/GottZ/ctx/internal/failover"
 	"github.com/GottZ/ctx/internal/fedhop"
 	"github.com/GottZ/ctx/internal/guard"
 	"github.com/GottZ/ctx/internal/httpx"
@@ -127,6 +128,8 @@ func Validate(c *Config) []Issue {
 	issues = append(issues, validateQueryTranslate(c)...)
 	// V66 (#381): guard.ef_search in [guard.EfSearchMin, guard.EfSearchMax].
 	issues = append(issues, validateGuardEfSearch(c)...)
+	// V77 (F-W10): federation.busy_failover is ctx, local or any.
+	issues = append(issues, validateBusyFailover(c)...)
 	// V75: guard.verdict is off or llm; V76: guard.verdict_batch and
 	// guard.verdict_candidates within their bounds.
 	issues = append(issues, validateGuardVerdict(c)...)
@@ -1615,6 +1618,22 @@ func validateFederation(c *Config) []Issue {
 	return []Issue{{Field: "federation.max_depth", Severity: SeverityError,
 		Msg: fmt.Sprintf("federation.max_depth (%d) must be between 1 and %d (the Ctx-Hop parse limit) — 0 refuses every request, a larger value is never reached",
 			d, fedhop.MaxHopEntries)}}
+}
+
+// validateBusyFailover is V77 (wave F-W10, design/04 §3.1, E-04-12):
+// federation.busy_failover in the V21 shape (trim + lower in place) and one
+// of failover.PolicyNameCtx, PolicyNameLocal, PolicyNameAny; empty reads as
+// ctx. Fatal: a typo must not be read as a wider value — the failover
+// package reads an unknown value as ctx, the narrowest, but the settings page
+// would show the operator's choice while the rule held another.
+func validateBusyFailover(c *Config) []Issue {
+	c.Federation.BusyFailover = strings.ToLower(strings.TrimSpace(c.Federation.BusyFailover))
+	if _, ok := failover.ParsePolicy(c.Federation.BusyFailover); ok {
+		return nil
+	}
+	return []Issue{{Field: "federation.busy_failover", Severity: SeverityError,
+		Msg: fmt.Sprintf("federation.busy_failover %q must be %q (further ctx peers only), %q (also this instance's own engines) or %q (every row, a paid one included) — empty reads as %q",
+			c.Federation.BusyFailover, failover.PolicyNameCtx, failover.PolicyNameLocal, failover.PolicyNameAny, failover.PolicyNameCtx)}}
 }
 
 // validateGuardEfSearch is V66 (#381): guard.ef_search lies in

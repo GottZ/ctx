@@ -1,6 +1,7 @@
 package oai_test
 
 import (
+	"net/http"
 	"net/http/httptest"
 	"testing"
 	"time"
@@ -20,7 +21,11 @@ func (e *streamErr) ProviderErrorType() string { return e.code }
 // ctxOverrides are the codes a ctx row classifies differently from every
 // other provider class (masterplan K15; design/04 R-02-16; design/06
 // K-06-26). Every other code takes, on every provider class, the class its
-// own status gets on the status path.
+// own status gets on the status path — except the federation codes of a 508
+// (F-W10): a loop on every provider class, inside a stream and as the body
+// of their error answer, where the bare 508 of a row that is no ctx row is
+// an unknown 5xx (gateway) — another server's 508 says nothing about a
+// circle of the request.
 var ctxOverrides = map[string]backends.ErrClass{
 	oai.CodeServerBusy:               backends.ClassBusy,
 	oai.CodeConcurrencyLimitExceeded: backends.ClassBusy,
@@ -51,6 +56,12 @@ func TestClassifierTotality(t *testing.T) {
 
 		for _, pc := range providers {
 			want := byStatus
+			if spec.Status == http.StatusLoopDetected {
+				if byStatus != backends.ClassGateway {
+					t.Errorf("a bare 508 of a generic row classifies as %s, want gateway", byStatus)
+				}
+				want = backends.ClassLoop
+			}
 			if o, ok := ctxOverrides[spec.Code]; ok && pc == backends.ProviderCtx {
 				want = o
 			}
@@ -66,9 +77,9 @@ func TestClassifierTotality(t *testing.T) {
 				t.Errorf("%s: mid-stream %q classifies as %s, want %s", pc, spec.Code, got, want)
 			}
 			// The body is read on ctx rows only; everyone else keeps the
-			// status mapping byte for byte.
+			// status mapping byte for byte, but for a 508's federation code.
 			wantAnswer := byStatus
-			if pc == backends.ProviderCtx {
+			if pc == backends.ProviderCtx || spec.Status == http.StatusLoopDetected {
 				wantAnswer = want
 			}
 			if got := backends.Classify(answer, pc); got != wantAnswer {

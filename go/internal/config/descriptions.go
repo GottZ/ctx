@@ -347,6 +347,7 @@ var keyDescriptions = map[string]string{ //nolint:gosec // G101-Fehlalarm: Schl�
 	"gateway.consumer_audit_trail_max": "Most audit rows one model-consumer-get returns for a consumer and its keys (newest first); at least 1",
 	// F-W8 (design/04 §3.1, §4.6): the federation depth limit.
 	"federation.max_depth":        "Longest incoming Ctx-Hop chain this instance serves: a request whose chain already holds this many entries is refused with a loop-detected federation_depth error; at least 1, at most the Ctx-Hop parse limit",
+	"federation.busy_failover":    "Where a request a person waits on may go after a ctx peer answered busy: ctx (further ctx peers only), local (also this instance's own local and LAN engines) or any (every row, a paid cloud row included); background work goes on to ctx peers only — apart from the busy row's own equal-priority rows, which stay for every request (an external one only under any, for a person)",
 	"federation.require_peer_hop": "Refuse a ctx-peer request that carries no Ctx-Path with a federation_hop_required error instead of serving it without hints; switch on only after the federation_peer_without_path counter stayed at zero",
 	"mcp.read_log_types":          "Block types whose rows the MCP search and recent tools book in the access log (one row per answered block of these types; get books every block it answers)",
 	"mcp.instructions_enabled":    "Send the instructions text to every agent that connects over MCP (initialize); false sends none",
