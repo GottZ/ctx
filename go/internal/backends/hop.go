@@ -80,8 +80,9 @@ func (p *Pool) NotePeerInstance(backendID, instance string) {
 // The row leaves every chain (Pool.Chain, TrustCeilings) for
 // failover.LoopHold under its current fingerprint — origin and provider
 // class — and shows HintSelfLoop in the status; the take-back rules are
-// failover.Loops'. Only the server behind the row can produce either proof
-// for it, so no foreign server can take another row out. The first mark of
+// failover.Loops'. Only the server that answers on the row can produce
+// either proof for it (a proof is read from an answer, for the row it came
+// on), so no foreign server can take another row out. The first mark of
 // a row logs one WARN; a backend id that names no row is ignored.
 func (p *Pool) MarkSelfLoop(backendID string) {
 	b, ok := p.rowByID(backendID)

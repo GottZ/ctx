@@ -17,9 +17,14 @@ const LoopHold = 10 * time.Minute
 // Loops remembers the rows that proved to lead back to this instance
 // (design/04 §4.5 "Self-Loop", wave F-W11): a 508 that echoes one of this
 // instance's own hop tokens, or an answer that names this instance's own id
-// in Ctx-Instance. Only the server behind a row can produce either proof for
-// it — a hop token is fresh per call and sent to that server alone — so a
-// foreign server can take its own row out of the chains, never another one.
+// in Ctx-Instance. Only the server that answers on a row can produce either
+// proof for it: a proof is read only from an answer, for the row that answer
+// came on, and no answer header of a later hop reaches this instance (the
+// walkers and the model API pass on none). A hop token is no secret of one
+// hop — the Ctx-Hop chain travels on to every later hop, and every token
+// this instance ever minted stays its own — so a server further down a path
+// may hold one; it can still put it into its own answer only. A foreign
+// server can take its own row out of the chains, never another one.
 //
 // A mark is taken back (the row is in the chains again) when
 //

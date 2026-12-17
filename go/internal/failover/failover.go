@@ -20,8 +20,8 @@ import (
 // Policy is federation.busy_failover (design/04 §3.1, E-04-12): which rows an
 // URGENT walk — a person waits: the in-house interactive class and the
 // external class of the model API — may still try after a peer answered
-// busy. A background walk never goes further than Peer rows, whatever the
-// policy says (Keeps).
+// busy. Outside the busy row's own group (GroupKeeps) a background walk never
+// goes further than Peer rows, whatever the policy says (Keeps).
 type Policy uint8
 
 // The policies, narrowest first. The zero value is the default.
