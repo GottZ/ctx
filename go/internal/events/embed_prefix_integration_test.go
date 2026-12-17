@@ -236,6 +236,12 @@ func TestEmbedPrefixMigrationEndToEnd(t *testing.T) {
 	}, nil); err != nil {
 		t.Fatalf("register %s: %v", prefixToModel, err)
 	}
+	// Register, then calibrate: the confirm refuses a model without one
+	// (migration 202).
+	if err := embedmigration.SetCalibration(ctx, pool, prefixToModel, &embedmigration.Calibration{
+		Guard: &embedmigration.GuardCalibration{ThresholdDuplicate: 0.995, ThresholdReview: 0.935}}); err != nil {
+		t.Fatalf("calibrate %s: %v", prefixToModel, err)
+	}
 	bpool := backends.NewPool(pool, nil)
 	if err := bpool.Reload(ctx); err != nil {
 		t.Fatalf("pool reload: %v", err)

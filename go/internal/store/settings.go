@@ -10,6 +10,8 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/GottZ/ctx/internal/embedmigration"
 )
 
 // GlobalScope is the sentinel scope for server-global settings and secrets
@@ -33,6 +35,11 @@ type SettingOverride struct {
 	Value     json.RawMessage `json:"value"`
 	UpdatedAt time.Time       `json:"updated_at"`
 	UpdatedBy *string         `json:"updated_by,omitempty"`
+	// EmbedModel is the row's stamp, metadata.embed_model: the embedding
+	// model a cosine-scale value was written under (migration 202,
+	// UpsertSettingStamped); "" = none. The override layer reads it
+	// (settings.bindCosineRows); not part of the API shape.
+	EmbedModel string `json:"-"`
 }
 
 // LoadSettingOverrides returns all overrides for one scope, ordered by key.
@@ -43,7 +50,7 @@ func LoadSettingOverrides(ctx context.Context, pool *pgxpool.Pool, scope string)
 	}
 
 	rows, err := pool.Query(ctx,
-		`SELECT key, scope, value, updated_at, updated_by::text
+		`SELECT key, scope, value, updated_at, updated_by::text, COALESCE(metadata->>'embed_model', '')
 		 FROM context_settings
 		 WHERE scope = $1
 		 ORDER BY key`,
@@ -56,7 +63,7 @@ func LoadSettingOverrides(ctx context.Context, pool *pgxpool.Pool, scope string)
 	var overrides []SettingOverride
 	for rows.Next() {
 		var o SettingOverride
-		if err := rows.Scan(&o.Key, &o.Scope, &o.Value, &o.UpdatedAt, &o.UpdatedBy); err != nil {
+		if err := rows.Scan(&o.Key, &o.Scope, &o.Value, &o.UpdatedAt, &o.UpdatedBy, &o.EmbedModel); err != nil {
 			return nil, fmt.Errorf("settings: scan override: %w", err)
 		}
 		overrides = append(overrides, o)
@@ -88,7 +95,7 @@ func LoadSettingOverridesMulti(ctx context.Context, pool *pgxpool.Pool, scopes [
 	}
 
 	rows, err := pool.Query(ctx,
-		`SELECT key, scope, value, updated_at, updated_by::text
+		`SELECT key, scope, value, updated_at, updated_by::text, COALESCE(metadata->>'embed_model', '')
 		 FROM context_settings
 		 WHERE scope = ANY($1::text[])
 		 ORDER BY key, array_position($1::text[], scope) DESC`,
@@ -101,7 +108,7 @@ func LoadSettingOverridesMulti(ctx context.Context, pool *pgxpool.Pool, scopes [
 	var overrides []SettingOverride
 	for rows.Next() {
 		var o SettingOverride
-		if err := rows.Scan(&o.Key, &o.Scope, &o.Value, &o.UpdatedAt, &o.UpdatedBy); err != nil {
+		if err := rows.Scan(&o.Key, &o.Scope, &o.Value, &o.UpdatedAt, &o.UpdatedBy, &o.EmbedModel); err != nil {
 			return nil, fmt.Errorf("settings: scan override: %w", err)
 		}
 		overrides = append(overrides, o)
@@ -332,7 +339,7 @@ func SetTxRequestID(ctx context.Context, tx pgx.Tx, requestID string) error {
 // (nullable — nil means an unattributed/system write). The row's metadata is
 // left as it is ('{}' on a new row).
 func UpsertSetting(ctx context.Context, tx pgx.Tx, key, scope string, value json.RawMessage, by *string) error {
-	return upsertSetting(ctx, tx, key, scope, value, nil, by)
+	return upsertSetting(ctx, tx, key, scope, value, nil, nil, by)
 }
 
 // UpsertSettingWithMetadata is UpsertSetting that also writes the row's
@@ -345,7 +352,22 @@ func UpsertSettingWithMetadata(ctx context.Context, tx pgx.Tx, key, scope string
 	if !json.Valid(metadata) || !strings.HasPrefix(strings.TrimSpace(string(metadata)), "{") {
 		return fmt.Errorf("settings: metadata must be a JSON object")
 	}
-	return upsertSetting(ctx, tx, key, scope, value, metadata, by)
+	return upsertSetting(ctx, tx, key, scope, value, metadata, nil, by)
+}
+
+// UpsertSettingStamped is UpsertSetting for a cosine-scale key (migration
+// 202, config.IsCosineScale): in the same statement the row is stamped with
+// the serving embedding model read in tx (metadata.embed_model) — the value
+// counts only for the model it was written under. While no model serves the
+// stamp is left as it is: a write that read "none" and commits after a first
+// confirm stamped the row keeps that stamp (the value was written for the
+// model the column held). One statement, so the write leaves one audit row.
+func UpsertSettingStamped(ctx context.Context, tx pgx.Tx, key, scope string, value json.RawMessage, by *string) error {
+	model, err := embedmigration.ReadServingModel(ctx, tx)
+	if err != nil {
+		return fmt.Errorf("settings: serving model for the stamp of %s: %w", key, err)
+	}
+	return upsertSetting(ctx, tx, key, scope, value, nil, &model, by)
 }
 
 // SettingMetadata returns the metadata object of one override row, nil when
@@ -364,7 +386,10 @@ func SettingMetadata(ctx context.Context, pool *pgxpool.Pool, key, scope string)
 	return raw, nil
 }
 
-func upsertSetting(ctx context.Context, tx pgx.Tx, key, scope string, value, metadata json.RawMessage, by *string) error {
+// upsertSetting writes one override row. metadata (non-nil) replaces the
+// row's metadata as UpsertSettingWithMetadata describes; stamp (non-nil, not
+// empty) sets its embed_model stamp and keeps the rest (UpsertSettingStamped).
+func upsertSetting(ctx context.Context, tx pgx.Tx, key, scope string, value, metadata json.RawMessage, stamp *string, by *string) error {
 	if key == "" {
 		return fmt.Errorf("settings: key is required")
 	}
@@ -384,7 +409,22 @@ func upsertSetting(ctx context.Context, tx pgx.Tx, key, scope string, value, met
 	}
 
 	var err error
-	if metadata == nil {
+	switch {
+	case stamp != nil:
+		_, err = tx.Exec(ctx,
+			`INSERT INTO context_settings (key, scope, value, metadata, updated_by, updated_by_principal)
+			 VALUES ($1, $2, $3::jsonb,
+			         CASE WHEN $5::text = '' THEN '{}'::jsonb ELSE jsonb_build_object('embed_model', $5::text) END,
+			         $4::uuid, (SELECT k.principal_id FROM context_api_keys k WHERE k.id = $4::uuid))
+			 ON CONFLICT (key, scope) DO UPDATE
+			 SET value = EXCLUDED.value,
+			     metadata = CASE WHEN $5::text = '' THEN context_settings.metadata
+			                     ELSE context_settings.metadata || jsonb_build_object('embed_model', $5::text) END,
+			     updated_at = now(),
+			     updated_by = EXCLUDED.updated_by,
+			     updated_by_principal = EXCLUDED.updated_by_principal`,
+			key, scope, string(value), by, *stamp)
+	case metadata == nil:
 		_, err = tx.Exec(ctx,
 			`INSERT INTO context_settings (key, scope, value, updated_by, updated_by_principal)
 			 VALUES ($1, $2, $3::jsonb, $4::uuid,
@@ -395,7 +435,7 @@ func upsertSetting(ctx context.Context, tx pgx.Tx, key, scope string, value, met
 			     updated_by = EXCLUDED.updated_by,
 			     updated_by_principal = EXCLUDED.updated_by_principal`,
 			key, scope, string(value), by)
-	} else {
+	default:
 		_, err = tx.Exec(ctx,
 			`INSERT INTO context_settings (key, scope, value, metadata, updated_by, updated_by_principal)
 			 VALUES ($1, $2, $3::jsonb, $5::jsonb, $4::uuid,

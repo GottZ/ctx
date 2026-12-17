@@ -992,7 +992,11 @@ type QueryConfig struct {
 	//
 	// tenant-overridable like the two thresholds above and for the same reason:
 	// it changes only how that tenant's OWN queries are answered.
-	SemanticFloor float64 `key:"query.semantic_floor" env:"CTX_SEMANTIC_FLOOR" default:"0" mut:"hot" tenancy:"tenant-overridable"`
+	//
+	// A cosine of the serving embedding model's space (scale:"cosine",
+	// migration 202): a settings row counts only for the model it was written
+	// under (settings.bindCosineRows).
+	SemanticFloor float64 `key:"query.semantic_floor" env:"CTX_SEMANTIC_FLOOR" default:"0" mut:"hot" tenancy:"tenant-overridable" scale:"cosine"`
 	// LowConfidenceMaxSources is how many sources a low_confidence answer's
 	// synthesis prompt carries (#226; llm.LowConfidenceMaxSources is the
 	// default). The response still lists every source; the ones the cut kept
@@ -2109,7 +2113,9 @@ type RecallCheckConfig struct {
 	// (§4.2.3: hit = dist(a) <= d_ref + epsilon). Default 0; stamped into
 	// meta.epsilon of every row. A config key, not a code constant — the
 	// doctrine "kein Schwellwert hart kodiert" applies to the tie window too.
-	Epsilon float64 `key:"recall_check.epsilon" env:"CTX_RECALL_CHECK_EPSILON" default:"0" mut:"hot" tenancy:"global-only"`
+	// A cosine distance of the serving embedding model's space
+	// (scale:"cosine", migration 202), bound like query.semantic_floor.
+	Epsilon float64 `key:"recall_check.epsilon" env:"CTX_RECALL_CHECK_EPSILON" default:"0" mut:"hot" tenancy:"global-only" scale:"cosine"`
 	// RetentionDays is the janitor delete horizon for context_recall_runs
 	// (§3.3, W01-3 janitor line).
 	RetentionDays int `key:"recall_check.retention_days" env:"CTX_RECALL_CHECK_RETENTION_DAYS" default:"365" mut:"hot" tenancy:"global-only"`

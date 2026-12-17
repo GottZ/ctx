@@ -244,13 +244,18 @@ func (m *RegisteredModel) scanTargets() []any {
 		&m.Quantization, &m.Notes, &m.QueryPrefix, &m.DocumentPrefix, &m.RegisteredAt}
 }
 
-// ServingModel is the model the serving vector column holds, as the migration
-// rows record it: the latest migration's to_model once it is done, its
-// from_model in every other status (pending to verifying: the swap has not
-// happened; aborted, rolled_back: it did not stay). ok is false when no
-// migration exists: the column's model is then whatever the embed rows name,
-// and nothing here knows it.
+// ServingModel is the model the serving vector column holds: the register's
+// serving pointer (migration 202, written only by the swap transactions,
+// SwitchServing). Without a pointer — an installation that never confirmed a
+// migration since 202, or a schema before it — the latest migration row as
+// before: its to_model once it is done, its from_model in every other status
+// (pending to verifying: the swap has not happened; aborted, rolled_back: it
+// did not stay). ok is false when neither says: the column's model is then
+// whatever the embed rows name, and nothing here knows it.
 func ServingModel(ctx context.Context, q Querier) (string, bool, error) {
+	if model, ok, err := servingPointer(ctx, q); err != nil || ok {
+		return model, ok, err
+	}
 	var status, from, to string
 	err := q.QueryRow(ctx,
 		`SELECT status, from_model, to_model FROM context_embed_migrations ORDER BY created_at DESC LIMIT 1`,

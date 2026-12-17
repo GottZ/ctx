@@ -189,6 +189,7 @@ internal/rrf/graph.go	fuseNeighbors	# rep=nil-Fassade über fuseNeighborsReport 
 internal/schemacontract/diff.go	Diff	# Signatur laut design/03 §4.1 verbindlich; Prod ruft diffDetailed, Nullbeweis in diff_test.go:58
 internal/schemacontract/recheck.go	CheckRunCountForTest	# Test-only-Accessor auf den Single-Flight-Zähler; Doc sagt es (recheck.go:73), contract_integration_test.go:63
 internal/store/api_keys.go	CreateApiKey	# E02-3 A: Fixture-Fassade über insertApiKeyTx; 73 Aufrufe in 44 Testdateien, Prod mintet über den Tx-Kern
+internal/store/blocks.go	StoreEmbedding	# W1d: Fixture-Fassade über StoreEmbeddingFrom (Quelle: globale Zeile ohne Nachweis, geprüft wie jeder Schreibweg); ~100 Testaufrufe säen Vektoren, Prod schreibt über StoreEmbeddingFrom/StoreEmbeddingIfUnchanged
 internal/store/graph.go	EgoGraph	# Cache-lose Fassade über EgoGraphCached (Prod-Pfad); 59 Aufrufe in 12 Integrationstests als SQL-Orakel
 internal/store/graph.go	takeHop	# Legacy-Fassade über takeHopMerged (Prod: graph.go:336); graph_test.go:105 ff. pinnt die alte Trunkierung
 internal/store/project_sync.go	SetProjectSyncCursor	# Prod schreibt nur MergeProjectSyncCursor (forge/sync.go:355/436/498); Set nur project_sync_it:117

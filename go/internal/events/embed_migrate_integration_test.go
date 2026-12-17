@@ -41,6 +41,7 @@ import (
 	"github.com/GottZ/ctx/internal/config"
 	"github.com/GottZ/ctx/internal/dispatch"
 	"github.com/GottZ/ctx/internal/embed"
+	"github.com/GottZ/ctx/internal/embedmigration"
 	"github.com/GottZ/ctx/internal/store"
 	"github.com/GottZ/ctx/internal/testdb"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -134,7 +135,10 @@ func embedNextPoolRow(name, host string, priority int) backends.Backend {
 	return b
 }
 
-// seedMigrationModels registers the two registry rows (idempotent).
+// seedMigrationModels registers the two registry rows (idempotent) and
+// writes the calibration of migToModel (migration 202: a confirm refuses a
+// model without one). migFromModel stays without: its values are bound by
+// the first switch (bindFirstSwitch).
 func seedMigrationModels(t *testing.T, pool *pgxpool.Pool) {
 	t.Helper()
 	for _, m := range []string{migFromModel, migToModel} {
@@ -143,6 +147,10 @@ func seedMigrationModels(t *testing.T, pool *pgxpool.Pool) {
 			 VALUES ($1, 'test', 1024, 1024) ON CONFLICT (model_key) DO NOTHING`, m); err != nil {
 			t.Fatalf("seed model %s: %v", m, err)
 		}
+	}
+	if err := embedmigration.SetCalibration(context.Background(), pool, migToModel, &embedmigration.Calibration{
+		Guard: &embedmigration.GuardCalibration{ThresholdDuplicate: 0.995, ThresholdReview: 0.935}, Source: "test fixture"}); err != nil {
+		t.Fatalf("calibrate %s: %v", migToModel, err)
 	}
 }
 

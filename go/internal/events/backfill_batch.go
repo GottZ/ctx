@@ -119,6 +119,7 @@ func (s *Scheduler) backfillRoundTx(ctx context.Context, router *dream.Router, c
 	limit int, guarded embedcache.Admission, units *batchUnits) (backfillOutcome, error) {
 	var tail txTail
 	var rows []backfillRow
+	var refused spaceRefusal
 	held := s.bfHeld.list()
 	var locked []string
 	defer func() { s.bfHeld.drop(locked) }()
@@ -136,7 +137,7 @@ func (s *Scheduler) backfillRoundTx(ctx context.Context, router *dream.Router, c
 			locked = append(locked, rows[i].id)
 		}
 		s.bfHeld.add(locked)
-		if err := s.backfillRows(ctx, tx, router, cfg, rows, guarded, units); err != nil {
+		if err := s.backfillRows(ctx, tx, router, cfg, rows, guarded, units, &refused); err != nil {
 			return err
 		}
 		wrote := false
@@ -155,6 +156,10 @@ func (s *Scheduler) backfillRoundTx(ctx context.Context, router *dream.Router, c
 		})
 	})
 	if errors.Is(err, errPickReleased) {
+		// A vector the serving space check refused rolled the whole pick
+		// back (no memo: the blocks are not at fault); the pool reloads so
+		// that the next pick embeds with the rows' model (harrier W1d).
+		refused.reload(ctx, router.Pool)
 		return backfillIdle, nil
 	}
 	if err != nil {
@@ -184,7 +189,7 @@ func backfillPickOutcome(rows []backfillRow) backfillOutcome {
 // transaction (the per-block steps of backfillStep before part B): chain
 // re-resolve per block, the oversize gate, then one list or the single path.
 func (s *Scheduler) backfillRows(ctx context.Context, tx pgx.Tx, router *dream.Router, cfg *config.Config, rows []backfillRow,
-	guarded embedcache.Admission, units *batchUnits) error {
+	guarded embedcache.Admission, units *batchUnits, refused *spaceRefusal) error {
 	var list []int
 	var listReq backends.Sensitivity
 	var listChain []backends.Backend
@@ -241,9 +246,9 @@ func (s *Scheduler) backfillRows(ctx context.Context, tx pgx.Tx, router *dream.R
 	}
 	units.trim(len(list))
 	if len(list) == 1 {
-		return s.backfillSingle(ctx, tx, router, cfg, &rows[list[0]], listReq, listChain, listRole, guarded)
+		return s.backfillSingle(ctx, tx, router, cfg, &rows[list[0]], listReq, listChain, listRole, guarded, refused)
 	}
-	return s.backfillList(ctx, tx, router, cfg, rows, list, listReq, listChain, listRole, member, guarded, units)
+	return s.backfillList(ctx, tx, router, cfg, rows, list, listReq, listChain, listRole, member, guarded, units, refused)
 }
 
 // backfillList embeds the blocks rows[list] in ONE wire call on chain[member]
@@ -251,7 +256,8 @@ func (s *Scheduler) backfillRows(ctx context.Context, tx pgx.Tx, router *dream.R
 // block by block (backfillSingle) under the same units, an abort of a unit
 // leaves the blocks to a later pick.
 func (s *Scheduler) backfillList(ctx context.Context, tx pgx.Tx, router *dream.Router, cfg *config.Config, rows []backfillRow, list []int,
-	required backends.Sensitivity, chain []backends.Backend, role string, member int, guarded embedcache.Admission, units *batchUnits) error {
+	required backends.Sensitivity, chain []backends.Backend, role string, member int, guarded embedcache.Admission, units *batchUnits,
+	refused *spaceRefusal) error {
 	texts := make([]string, len(list))
 	ids := make([]string, len(list))
 	for k, i := range list {
@@ -275,18 +281,20 @@ func (s *Scheduler) backfillList(ctx context.Context, tx pgx.Tx, router *dream.R
 			return nil //nolint:nilerr // an abort is no failure of the blocks: nothing is written for them, a later pick takes them
 		}
 		for _, i := range list {
-			if err := s.backfillSingle(ctx, tx, router, cfg, &rows[i], required, chain, role, guarded); err != nil {
+			if err := s.backfillSingle(ctx, tx, router, cfg, &rows[i], required, chain, role, guarded, refused); err != nil {
 				return err
 			}
 		}
 		return nil
 	}
-	model := served.ModelFor(role).Model
+	src := store.EmbeddingSourceOf(served, role)
 	for k, i := range list {
-		// Model is the ACTUALLY SERVING backend's role model (served, not the
-		// configured/requested one — W04-1 provenance).
-		if err := store.StoreEmbedding(ctx, tx, rows[i].id, model, vecs[k]); err != nil {
-			return fmt.Errorf("backfill: store: %w", err)
+		// The source is the ACTUALLY SERVING backend's role model (served,
+		// not the configured/requested one — W04-1 provenance), as this
+		// instance's snapshot names it; a write the serving space check
+		// refuses rolls the whole pick back (spaceRefusal, harrier W1d).
+		if err := refused.write(ctx, tx, rows[i].id, src, vecs[k]); err != nil {
+			return err
 		}
 		id, title := rows[i].id, rows[i].title
 		rows[i].outcome, rows[i].written = backfillEmbedded, true
@@ -301,7 +309,7 @@ func (s *Scheduler) backfillList(ctx context.Context, tx pgx.Tx, router *dream.R
 // backfill before part B, per block): EmbedChain with the pick's guard, the
 // memo of a failed walk, or the vector.
 func (s *Scheduler) backfillSingle(ctx context.Context, tx pgx.Tx, router *dream.Router, cfg *config.Config, r *backfillRow,
-	required backends.Sensitivity, chain []backends.Backend, role string, guarded embedcache.Admission) error {
+	required backends.Sensitivity, chain []backends.Backend, role string, guarded embedcache.Admission, refused *spaceRefusal) error {
 	// pool=nil: document embeddings land in the block row, not the cache.
 	// MW5: background admission per attempt (design/01 §4.6 N3) — the
 	// scheduler backfill waits AT THE TARGET and any interactive embed
@@ -364,12 +372,18 @@ func (s *Scheduler) backfillSingle(ctx context.Context, tx pgx.Tx, router *dream
 		return nil
 	}
 
-	// StoreEmbedding within tx (pgxdb.Execer: pgx.Tx satisfies it too).
+	// StoreEmbeddingFrom within tx (pgxdb.Execer: pgx.Tx satisfies it too).
 	// Atomic with the FOR UPDATE SKIP LOCKED pick: lock holds until commit.
 	// Model is the ACTUALLY SERVING backend's role model (served, not the
-	// configured/requested one — W04-1 provenance).
-	if err := store.StoreEmbedding(ctx, tx, r.id, served.ModelFor(role).Model, vec); err != nil {
-		return fmt.Errorf("backfill: store: %w", err)
+	// configured/requested one — W04-1 provenance), as this instance's
+	// snapshot names it. A confirm or rollback that committed before the
+	// pick, its NOTIFY not yet seen here, moved the serving column to
+	// another model (harrier W1d): the write is refused, the pick rolls
+	// back without a memo (the block is not at fault), and the pool is
+	// reloaded after the rollback (backfillRoundTx) so that the next pick
+	// embeds with the rows' model.
+	if err := refused.write(ctx, tx, r.id, store.EmbeddingSourceOf(served, role), vec); err != nil {
+		return err
 	}
 	r.outcome, r.written = backfillEmbedded, true
 	id, title := r.id, r.title
