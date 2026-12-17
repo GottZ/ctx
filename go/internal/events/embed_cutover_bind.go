@@ -2,6 +2,7 @@ package events
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/jackc/pgx/v5"
@@ -53,6 +54,28 @@ func bindFirstSwitch(ctx context.Context, tx pgx.Tx, leaving string) error {
 		 WHERE (config->'guard' ? 'threshold_duplicate' OR config->'guard' ? 'threshold_review')
 		   AND NOT metadata ? 'embed_model'`, leaving); err != nil {
 		return fmt.Errorf("embed-cutover: stamp the type thresholds of the first switch: %w", err)
+	}
+	return nil
+}
+
+// ErrConfirmModelNotCalibrated refuses a confirm onto a model without
+// calibration (migration 202): after the swap every cosine value ctx decides
+// on would have to come from another model's space. The guard would decide
+// nothing until one is written; the confirm asks for it before.
+var ErrConfirmModelNotCalibrated = errors.New("embed-cutover: confirm: to_model has no calibration — the guard thresholds of the new space have not been measured and written; " +
+	"write them first (ctx admin embed-migration calibrate <model> --file <calibration.json>, or manage embed-migration-calibrate; docs/operations.md, migration 202), then confirm again")
+
+// confirmToModelCalibrated requires a calibration of the model the confirm
+// moves the serving pointer to. The from_model needs none: while no model is
+// named its values are bound by the first switch (bindFirstSwitch), and once
+// one is named it is the serving model, bound already.
+func confirmToModelCalibrated(ctx context.Context, q embedmigration.Querier, toModel string) error {
+	cal, err := embedmigration.ReadCalibration(ctx, q, toModel)
+	if err != nil {
+		return fmt.Errorf("embed-cutover: confirm: calibration of to_model: %w", err)
+	}
+	if cal == nil {
+		return fmt.Errorf("%w (to_model %q)", ErrConfirmModelNotCalibrated, toModel)
 	}
 	return nil
 }

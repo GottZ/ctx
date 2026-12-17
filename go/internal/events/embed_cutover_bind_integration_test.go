@@ -18,8 +18,10 @@ package events
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
+	"strings"
 	"testing"
 	"time"
 
@@ -191,4 +193,43 @@ func TestEmbedCutoverBindsTheValuesOfTheFirstSwitch(t *testing.T) {
 			t.Errorf("a 0.99 pair after the rollback: archived %v, status %q; want archived under 0.98", archived, status)
 		}
 	})
+}
+
+// A confirm onto a model without calibration is refused before any write,
+// with the way to calibrate it in the message; the pointer and the space stay.
+// Once a calibration is written the same migration confirms.
+func TestEmbedConfirmRefusesAModelWithoutCalibration(t *testing.T) {
+	pool := testdb.SetupTestDB(t)
+	ctx := context.Background()
+	newBPool := func() *backends.Pool { return backends.NewPool(pool, nil) }
+	defer resetCutoverFixture(t, pool)
+
+	migID := seedConfirmReady(t, pool, 0)
+	// Registered without calibration: the state a model is in after
+	// register and before calibrate (the fixture calibrates migToModel).
+	if _, err := pool.Exec(ctx, `UPDATE context_embed_models SET calibration = NULL WHERE model_key = $1`, migToModel); err != nil {
+		t.Fatal(err)
+	}
+	_, err := ConfirmEmbedMigration(ctx, pool, newBPool(), migID)
+	if !errors.Is(err, ErrConfirmModelNotCalibrated) || !strings.Contains(err.Error(), migToModel) ||
+		!strings.Contains(err.Error(), "ctx admin embed-migration calibrate") {
+		t.Fatalf("confirm onto an uncalibrated model: %v, want ErrConfirmModelNotCalibrated naming the model and the command", err)
+	}
+	var status string
+	if err := pool.QueryRow(ctx, `SELECT status FROM context_embed_migrations WHERE id = $1::uuid`, migID).Scan(&status); err != nil {
+		t.Fatal(err)
+	}
+	if status != "verifying" || pointerOf(t, pool) != "" || columnExistsT(t, pool, "embedding_old") {
+		t.Fatalf("after the refusal: status %q, pointer %q; want verifying, no pointer, the space unswapped", status, pointerOf(t, pool))
+	}
+	if err := embedmigration.SetCalibration(ctx, pool, migToModel, &embedmigration.Calibration{
+		Guard: &embedmigration.GuardCalibration{ThresholdDuplicate: 0.995, ThresholdReview: 0.935}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ConfirmEmbedMigration(ctx, pool, newBPool(), migID); err != nil {
+		t.Fatalf("confirm after the calibration: %v", err)
+	}
+	if p := pointerOf(t, pool); p != migToModel {
+		t.Errorf("pointer after the confirm = %q, want %q", p, migToModel)
+	}
 }
