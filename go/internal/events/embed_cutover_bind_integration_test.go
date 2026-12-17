@@ -1,0 +1,194 @@
+//go:build integration
+
+// Migration 202, end to end through the swap transactions: the first confirm
+// binds the values in effect until then to the model it leaves (whatever its
+// name: here test-embed, not qwen3-embedding-8b) — the shipped thresholds as
+// its calibration, its stamp on every type row with its own thresholds — and
+// the guard then decides with the calibration of the model confirmed onto; a
+// rollback restores exactly the thresholds of before, type rows included,
+// without a write.
+//
+// Fixtures on the production writers: the type rows through
+// store.CreateBlockType, the calibration through embedmigration.SetCalibration,
+// the pointer only through ConfirmEmbedMigration / RollbackEmbedMigration.
+//
+//	go test -tags=integration ./internal/events/ -run TestEmbedCutoverBindsTheValuesOfTheFirstSwitch -count=1 -v
+package events
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"math"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+	pgvec "github.com/pgvector/pgvector-go"
+
+	"github.com/GottZ/ctx/internal/backends"
+	"github.com/GottZ/ctx/internal/blocktype"
+	"github.com/GottZ/ctx/internal/embedmigration"
+	"github.com/GottZ/ctx/internal/guard"
+	"github.com/GottZ/ctx/internal/store"
+	"github.com/GottZ/ctx/internal/testdb"
+)
+
+// fsThresholds resolves the thresholds of names as the guard batch does:
+// the registry as loaded, bound to the serving model.
+func fsThresholds(t *testing.T, pool *pgxpool.Pool, reg *blocktype.Registry, names ...string) map[string][2]float64 {
+	t.Helper()
+	ctx := context.Background()
+	if err := reg.Reload(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	set, err := guard.BindServing(ctx, pool, reg.Snapshot())
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := map[string][2]float64{}
+	for _, n := range names {
+		d, r := set.GuardThresholds(n)
+		out[n] = [2]float64{d, r}
+	}
+	return out
+}
+
+// fsPair writes an older, checked knowledge block and a newer one at cosine
+// 0.99 to it into the serving column on two fresh axes, and returns the
+// newer one's id.
+func fsPair(t *testing.T, pool *pgxpool.Pool, axis int) string {
+	t.Helper()
+	ctx := context.Background()
+	unit := make([]float32, 1024)
+	unit[axis] = 1
+	near := make([]float32, 1024)
+	near[axis], near[axis+1] = 0.99, float32(math.Sqrt(1-0.99*0.99))
+	t0 := time.Date(2026, 12, 17, 9, 0, 0, 0, time.UTC).Add(time.Duration(axis) * time.Hour)
+	var older, newer string
+	for i, v := range [][]float32{unit, near} {
+		id := &older
+		meta := `{"guard_status":"clean","guard_checked_at":"2026-12-01T00:00:00Z"}`
+		if i == 1 {
+			id, meta = &newer, `{}`
+		}
+		if err := pool.QueryRow(ctx,
+			`INSERT INTO context_blocks (category, title, content, scope, sensitivity, embedding, lifecycle_state, type_name, metadata, created_at, updated_at)
+			 VALUES ('learnings', $1, 'body', 'private', 'internal', $2, 'knowledge', 'knowledge', $3::jsonb, $4, $4) RETURNING id::text`,
+			fmt.Sprintf("fs-%d-%d", axis, i), pgvec.NewVector(v), meta, t0.Add(time.Duration(i)*time.Minute)).Scan(id); err != nil {
+			t.Fatalf("insert pair %d: %v", axis, err)
+		}
+	}
+	return newer
+}
+
+func fsVerdict(t *testing.T, pool *pgxpool.Pool, reg *blocktype.Registry, id string) (archived bool, status string) {
+	t.Helper()
+	ctx := context.Background()
+	if err := reg.Reload(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := guard.RunGuardBatch(ctx, pool, reg.Snapshot(), 50, guard.Search{EfSearch: 800, ExactMaxCandidates: 400}); err != nil {
+		t.Fatalf("guard batch: %v", err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT is_archived, COALESCE(metadata->>'guard_status', '') FROM context_blocks WHERE id = $1::uuid`, id).
+		Scan(&archived, &status); err != nil {
+		t.Fatal(err)
+	}
+	return archived, status
+}
+
+func TestEmbedCutoverBindsTheValuesOfTheFirstSwitch(t *testing.T) {
+	pool := testdb.SetupTestDB(t)
+	ctx := context.Background()
+	newBPool := func() *backends.Pool { return backends.NewPool(pool, nil) }
+	defer resetCutoverFixture(t, pool)
+
+	migID := seedConfirmReady(t, pool, 0)
+	if err := embedmigration.SetCalibration(ctx, pool, migToModel, &embedmigration.Calibration{
+		Guard: &embedmigration.GuardCalibration{ThresholdDuplicate: 0.995, ThresholdReview: 0.935}, Source: "test"}); err != nil {
+		t.Fatal(err)
+	}
+	if cal, err := embedmigration.ReadCalibration(ctx, pool, migFromModel); err != nil || cal != nil {
+		t.Fatalf("fixture: %s has calibration %+v (%v), want none", migFromModel, cal, err)
+	}
+	// A type with its own thresholds, globally and in a tenant's scope,
+	// written while no model is named: no stamp.
+	for _, scope := range []string{store.GlobalScope, "fs-tenant"} {
+		if _, err := store.CreateBlockType(ctx, pool, store.BlockTypeWrite{Name: "fs-tuned", Scope: scope,
+			Config:               json.RawMessage(`{"v":1,"guard":{"threshold_duplicate":0.985,"threshold_review":0.95}}`),
+			StampGuardThresholds: true}, nil, ""); err != nil {
+			t.Fatalf("create fs-tuned in %s: %v", scope, err)
+		}
+	}
+	stamps := func() map[string]string {
+		rows, err := pool.Query(ctx, `SELECT name || '@' || scope, COALESCE(metadata->>'embed_model', '') FROM context_block_types
+			WHERE (name = 'fs-tuned' OR name = 'issue' OR name = 'knowledge')`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+		out := map[string]string{}
+		for rows.Next() {
+			var k, v string
+			if err := rows.Scan(&k, &v); err != nil {
+				t.Fatal(err)
+			}
+			out[k] = v
+		}
+		return out
+	}
+	reg := blocktype.NewRegistry()
+	names := []string{"knowledge", "issue", "fs-tuned"}
+	before := fsThresholds(t, pool, reg, names...)
+	want := map[string][2]float64{"knowledge": {0.98, 0.92}, "issue": {0.97, 0.90}, "fs-tuned": {0.985, 0.95}}
+	for n, w := range want {
+		if before[n] != w {
+			t.Fatalf("fixture: %s before the first confirm = %v, want %v", n, before[n], w)
+		}
+	}
+
+	if _, err := ConfirmEmbedMigration(ctx, pool, newBPool(), migID); err != nil {
+		t.Fatalf("confirm: %v", err)
+	}
+	t.Run("the confirm binds the values of before to the model it leaves", func(t *testing.T) {
+		cal, err := embedmigration.ReadCalibration(ctx, pool, migFromModel)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cal == nil || !sameGuardCalibration(cal.Guard, blocktype.ShippedGuardCalibration()) || cal.Source != firstSwitchSource {
+			t.Errorf("calibration of %s after the first confirm = %+v, want the shipped values with the first switch's source", migFromModel, cal)
+		}
+		for k, v := range map[string]string{"fs-tuned@_global": migFromModel, "fs-tuned@fs-tenant": migFromModel, "issue@_global": migFromModel, "knowledge@_global": ""} {
+			if got := stamps()[k]; got != v {
+				t.Errorf("stamp of %s = %q, want %q", k, got, v)
+			}
+		}
+	})
+	t.Run("after the confirm: the thresholds of the model confirmed onto", func(t *testing.T) {
+		got := fsThresholds(t, pool, reg, names...)
+		for _, n := range names {
+			if got[n] != [2]float64{0.995, 0.935} {
+				t.Errorf("%s = %v, want 0.995 / 0.935", n, got[n])
+			}
+		}
+		if archived, status := fsVerdict(t, pool, reg, fsPair(t, pool, 10)); archived || status != "needs_review" {
+			t.Errorf("a 0.99 pair after the confirm: archived %v, status %q; want needs_review under 0.995", archived, status)
+		}
+	})
+
+	if _, err := RollbackEmbedMigration(ctx, pool, newBPool(), migID, "first switch test"); err != nil {
+		t.Fatalf("rollback: %v", err)
+	}
+	t.Run("after the rollback: exactly the thresholds of before", func(t *testing.T) {
+		got := fsThresholds(t, pool, reg, names...)
+		for _, n := range names {
+			if got[n] != before[n] {
+				t.Errorf("%s = %v, want %v as before the confirm", n, got[n], before[n])
+			}
+		}
+		if archived, status := fsVerdict(t, pool, reg, fsPair(t, pool, 20)); !archived || status != "near_duplicate" {
+			t.Errorf("a 0.99 pair after the rollback: archived %v, status %q; want archived under 0.98", archived, status)
+		}
+	})
+}

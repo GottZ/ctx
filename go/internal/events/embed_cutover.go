@@ -742,7 +742,11 @@ func runConfirmSwapTx(ctx context.Context, db *pgxpool.Pool, migrationID string,
 		if tag.RowsAffected() != int64(len(targets)) {
 			return fmt.Errorf("%w (%d of %d)", ErrConfirmFlipRowCountMismatch, tag.RowsAffected(), len(targets))
 		}
-		// (4b) The serving pointer with the space (migration 202).
+		// (4b) The serving pointer with the space (migration 202); the
+		// first move binds the values in effect until now to from_model.
+		if err := bindFirstSwitch(ctx, tx, row.fromModel); err != nil {
+			return err
+		}
 		if err := embedmigration.SwitchServing(ctx, tx, row.toModel); err != nil {
 			return fmt.Errorf("embed-cutover: %w", err)
 		}
@@ -1081,6 +1085,9 @@ func runRollbackSwapTx(ctx context.Context, db *pgxpool.Pool, migrationID, reaso
 			if tag.RowsAffected() != int64(len(targets)) {
 				return fmt.Errorf("%w (%d of %d)", ErrRollbackUnflipRowCountMismatch, tag.RowsAffected(), len(targets))
 			}
+		}
+		if err := bindFirstSwitch(ctx, tx, row.toModel); err != nil {
+			return err
 		}
 		if err := embedmigration.SwitchServing(ctx, tx, row.fromModel); err != nil {
 			return fmt.Errorf("embed-cutover: rollback: %w", err)
