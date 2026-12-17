@@ -3,7 +3,8 @@ package fedhop
 // Gates of F-W3 on the Observe scaffold (design/04 §4.4): it reads the
 // response headers on every tier — None included — and calls the Observer of
 // the context (else the default): Ctx-Instance ⇒ NotePeerInstance, the own
-// instance id or a 508 echoing an own Ctx-Loop-Token ⇒ MarkSelfLoop. It only
+// instance id or a 508 echoing an own Ctx-Loop-Token ⇒ MarkSelfLoop, any
+// other 2xx answer ⇒ NoteServed (the take-back of a mark, F-W11). It only
 // reads and only excludes; the learned state is F-W11's. A pinned embed space
 // (Target.EmbedSpace) that the 2xx answer does not echo ⇒ ErrEmbedSpaceMismatch.
 //
@@ -26,6 +27,10 @@ func (r *recObserver) MarkSelfLoop(backendID string) {
 	r.calls = append(r.calls, "self:"+backendID)
 }
 
+func (r *recObserver) NoteServed(backendID string) {
+	r.calls = append(r.calls, "served:"+backendID)
+}
+
 func resetDefaultObserver(t *testing.T) {
 	t.Helper()
 	defaultObserver.Store(nil)
@@ -45,20 +50,23 @@ func TestObserve(t *testing.T) {
 		resp   http.Header
 		want   []string
 	}{
-		{"peer instance on tier F", TierFederation, 200, hdr(HeaderInstance, uid(2)), []string{"note:b:" + uid(2)}},
-		{"peer instance on tier L", TierLoop, 200, hdr(HeaderInstance, uid(2)), []string{"note:b:" + uid(2)}},
+		{"peer instance on tier F", TierFederation, 200, hdr(HeaderInstance, uid(2)), []string{"note:b:" + uid(2), "served:b"}},
+		{"peer instance on tier L", TierLoop, 200, hdr(HeaderInstance, uid(2)), []string{"note:b:" + uid(2), "served:b"}},
 		{"peer instance on tier None", TierNone, 500, hdr(HeaderInstance, uid(2)), []string{"note:b:" + uid(2)}},
 		{"own instance id", TierLoop, 200, hdr(HeaderInstance, testID), []string{"note:b:" + testID, "self:b"}},
-		{"instance upper case", TierLoop, 200, hdr(HeaderInstance, "6F1C2C9E-4D0B-4A52-9A43-0C3F5E1D2B7A"), nil},
-		{"instance garbage", TierLoop, 200, hdr(HeaderInstance, "x"), nil},
-		{"instance two lines", TierLoop, 200, hdr(HeaderInstance, uid(2), HeaderInstance, uid(3)), nil},
+		{"instance upper case", TierLoop, 200, hdr(HeaderInstance, "6F1C2C9E-4D0B-4A52-9A43-0C3F5E1D2B7A"), []string{"served:b"}},
+		{"instance garbage", TierLoop, 200, hdr(HeaderInstance, "x"), []string{"served:b"}},
+		{"instance two lines", TierLoop, 200, hdr(HeaderInstance, uid(2), HeaderInstance, uid(3)), []string{"served:b"}},
 		{"508 own loop token", TierLoop, 508, hdr(HeaderLoopToken, own), []string{"self:b"}},
 		{"508 foreign loop token", TierLoop, 508, hdr(HeaderLoopToken, foreign), nil},
 		{"508 without token", TierLoop, 508, hdr(HeaderReason, "loop"), nil},
-		{"own loop token without 508", TierLoop, 200, hdr(HeaderLoopToken, own), nil},
+		{"own loop token without 508", TierLoop, 200, hdr(HeaderLoopToken, own), []string{"served:b"}},
 		{"508 own token and own id", TierLoop, 508, hdr(HeaderLoopToken, own, HeaderInstance, testID), []string{"note:b:" + testID, "self:b"}},
-		{"nothing", TierFederation, 200, http.Header{}, nil},
-		{"nil header", TierFederation, 200, nil, nil},
+		{"nothing", TierFederation, 200, http.Header{}, []string{"served:b"}},
+		{"nil header", TierFederation, 200, nil, []string{"served:b"}},
+		{"204 nothing", TierNone, 204, http.Header{}, []string{"served:b"}},
+		{"error status nothing", TierLoop, 503, http.Header{}, nil},
+		{"300 nothing", TierLoop, 300, http.Header{}, nil},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			obs := &recObserver{}
@@ -78,12 +86,12 @@ func TestObserve(t *testing.T) {
 	def := &recObserver{}
 	SetDefaultObserver(def)
 	_ = Observe(WithIdentity(t.Context(), self), Target{BackendID: "d"}, 200, hdr(HeaderInstance, uid(4)))
-	if !slices.Equal(def.calls, []string{"note:d:" + uid(4)}) {
+	if !slices.Equal(def.calls, []string{"note:d:" + uid(4), "served:d"}) {
 		t.Errorf("default observer calls %v", def.calls)
 	}
 	ctxObs := &recObserver{}
 	_ = Observe(WithObserver(WithIdentity(t.Context(), self), ctxObs), Target{BackendID: "c"}, 200, hdr(HeaderInstance, uid(4)))
-	if len(def.calls) != 1 || len(ctxObs.calls) != 1 {
+	if len(def.calls) != 2 || len(ctxObs.calls) != 2 {
 		t.Errorf("context observer did not take precedence: default %v, context %v", def.calls, ctxObs.calls)
 	}
 	// The zero Identity never takes a foreign answer for a self-loop.

@@ -358,6 +358,14 @@ func (o *hopObserver) MarkSelfLoop(backendID string) {
 	}
 }
 
+// NoteServed is passed on uncounted: the take-back of a self-loop mark is no
+// subject of these pins.
+func (o *hopObserver) NoteServed(backendID string) {
+	if o.next != nil {
+		o.next.NoteServed(backendID)
+	}
+}
+
 func (o *hopObserver) counts(backendID string) (peers, selfLoops int) {
 	o.mu.Lock()
 	defer o.mu.Unlock()

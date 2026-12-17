@@ -14,12 +14,19 @@ import (
 
 // RouteMark is what Pool.Chain knew about a row's health when it built the
 // chain: Cooled — the row is in a class cooldown and sorted behind every
-// row that is not (as before); SitsOut — the row's last attempt failed for
-// its health without a cooldown long enough to cool it (a 500, a timeout, a
+// row that is not (as before); SitsOut — an attempt failed for the row's
+// health without a cooldown long enough to cool it (a 500, a timeout, a
 // failure whose cooldown already ran out), and within its group it takes no
-// load until its sit-out window has passed (sitOutFor) or it succeeded.
+// load until its sit-out window has passed (sitOutFor) or it succeeded; a
+// request-specific failure after it (a bad request) changes neither.
 // Without the sit-out a row that fails fast would always show free units
 // and draw ever more requests onto itself.
+//
+// Busy marks a row whose peer answered busy (ReportFailure, ClassBusy) and
+// whose hint — its Retry-After, busyHintFor — still runs: like a row that
+// sits out it takes no load over its group's choice while a member is free
+// of both, and it is a member again when none is. No failure: its streak,
+// cooldown and order are untouched (design/04 §4.4, F-W10).
 //
 // Pooled marks a row that came out of Pool.Chain (or PinChain): only such
 // rows share load. A chain built by hand — a config-derived tuple, a test
@@ -28,14 +35,15 @@ type RouteMark struct {
 	Pooled  bool
 	Cooled  bool
 	SitsOut bool
+	Busy    bool
 }
 
 // sitsOutAfter reports whether a failure of class c is one about the row's
 // health: every failure except the request-specific bad request, the
-// capacity signal busy and a cancel of the caller's own.
+// capacity signal busy, a loop of the request and a cancel of the caller's own.
 func sitsOutAfter(c ErrClass) bool {
 	switch c {
-	case ClassOK, ClassBadRequest, ClassBusy, ClassCanceled:
+	case ClassOK, ClassBadRequest, ClassBusy, ClassLoop, ClassCanceled:
 		return false
 	}
 	return true
@@ -58,9 +66,9 @@ func sitOutFor(n int) time.Duration {
 // state, same priority, same scope and the same model under key (the role,
 // for the re-embed migration "embed_next") — that usable admits, in chain
 // order; and per member its stage for dispatch.Candidate. A member that
-// sits out is left out while another member does not (it stays in the chain
-// for a later step, as a fallback); when all of them sit out, all are
-// members. Without an affinity key every stage is 0 (the dispatcher chooses
+// sits out or carries a busy hint is left out while another member does
+// neither (it stays in the chain for a later step, as a fallback); when
+// every member does, all are members. Without an affinity key every stage is 0 (the dispatcher chooses
 // by load); with one, the members are ranked by rendezvous hashing of the
 // key and the row ID — stage 0 is the key's home, which stays the same for
 // the key as long as the row stays a member, and a member that leaves moves
@@ -86,7 +94,7 @@ func Balanced(chain []Backend, i int, key string, usable func(*Backend) bool, af
 			continue
 		}
 		all = append(all, j)
-		if !b.Route.SitsOut {
+		if !b.Route.SitsOut && !b.Route.Busy {
 			healthy = append(healthy, j)
 		}
 	}
