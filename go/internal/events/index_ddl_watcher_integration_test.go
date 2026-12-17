@@ -30,10 +30,15 @@ import (
 // its own until then (PR #638 review: a build timed by pg_sleep could end
 // between waitActive and the watcher's query). The DDL runs in a
 // rolled-back transaction on its own pool; done delivers its end. Cleanup
-// releases a build a failed subtest left held.
+// releases a build a failed subtest left held. The build's pool comes first:
+// cleanups run last in, first out, so release runs before that pool's Close,
+// which waits for the builder's connection — the other way round a subtest
+// that failed before its release hung there until the binary's timeout (PR
+// #638 review).
 func heldIndexBuild(t *testing.T, pool *pgxpool.Pool, table, index string) (release func(), done <-chan error) {
 	t.Helper()
 	ctx := context.Background()
+	p := instancePool(t, pool, 1)
 	holder, err := pool.Acquire(ctx)
 	if err != nil {
 		t.Fatalf("lock holder: %v", err)
@@ -50,7 +55,6 @@ func heldIndexBuild(t *testing.T, pool *pgxpool.Pool, table, index string) (rele
 		})
 	}
 	t.Cleanup(release)
-	p := instancePool(t, pool, 1)
 	ch := make(chan error, 1)
 	go func() {
 		tx, err := p.Begin(ctx)

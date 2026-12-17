@@ -1,0 +1,147 @@
+//go:build integration
+
+// PR #638 review (CodeRabbit, embed_migration_probe.go) and review finding M3
+// (c): the endpoint probe tested to_backend only. Every enabled _global row
+// with an embed role whose embed_next resolves to to_model supplies the
+// migration's vectors — the head of the arm's chain is whichever has the
+// highest priority and is not cooled down — and one that answers to_model's
+// name with the old model's vector put old-space vectors under the new label
+// unprobed. create, status and confirm now probe every such row, and create's
+// insert and the confirm's swap hold the probes against the rows in the
+// database under their lock on context_backends.
+//
+//	go test -tags=integration ./internal/handler/ -run TestEmbedMigrationProbesEveryRowThatSuppliesVectors -count=1 -v
+package handler
+
+import (
+	"context"
+	"net/http"
+	"strings"
+	"testing"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/GottZ/ctx/internal/backends"
+	"github.com/GottZ/ctx/internal/store"
+	"github.com/GottZ/ctx/internal/testdb"
+)
+
+// probeRowsSecondRow writes a second enabled _global embed row armed with
+// emcToModel at host, priority above the target's.
+func probeRowsSecondRow(t *testing.T, pool *pgxpool.Pool, name, host string) {
+	t.Helper()
+	ctx := context.Background()
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := store.CreateBackend(ctx, tx, &backends.Backend{
+		Name: name, Host: host, Protocol: backends.ProtocolOllama,
+		ProviderClass: backends.ProviderGeneric, Trust: backends.TrustFull, Locality: backends.LocalityLocal,
+		Roles: []string{backends.RoleEmbed}, Priority: 200,
+		ModelMap: map[string]backends.ModelSpec{
+			"default":    {Model: emcFromModel},
+			"embed":      {Model: emcFromModel},
+			"embed_next": {Model: emcToModel},
+		},
+		Enabled: true, Scope: backends.GlobalScope,
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestEmbedMigrationProbesEveryRowThatSuppliesVectors(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test")
+	}
+	ctx := context.Background()
+	create := map[string]any{"action": "embed-migration-create",
+		"data": map[string]any{"from_model": emcFromModel, "to_model": emcToModel, "to_backend": emcBackendName}}
+	setup := func(t *testing.T) (*pgxpool.Pool, *ManageHandler) {
+		t.Helper()
+		pool := testdb.SetupTestDB(t)
+		h := emcHandler(pool)
+		emcSeedModels(t, pool)
+		emcSeedBackend(t, pool) // to_backend: routes by name
+		createFromSeedVectors(t, pool, emcFromModel, 2)
+		return pool, h
+	}
+	migrations := func(t *testing.T, pool *pgxpool.Pool) int {
+		t.Helper()
+		var n int
+		if err := pool.QueryRow(ctx, `SELECT count(*) FROM context_embed_migrations`).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+
+	t.Run("create_refuses_a_second_armed_row_on_one_model", func(t *testing.T) {
+		pool, h := setup(t)
+		probeRowsSecondRow(t, pool, "fallback-one-model", emcEmbedEndpoint(t, false).URL)
+		rec := manageAdmin(t, h, create)
+		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "fallback-one-model") ||
+			!strings.Contains(rec.Body.String(), "does not route by model name") {
+			t.Fatalf("create beside an armed row on a one-model endpoint = %d %s, want 400 naming that row", rec.Code, rec.Body.String())
+		}
+		if n := migrations(t, pool); n != 0 {
+			t.Errorf("migration rows = %d, want none", n)
+		}
+	})
+
+	t.Run("create_lists_the_probe_of_every_row", func(t *testing.T) {
+		pool, h := setup(t)
+		probeRowsSecondRow(t, pool, "fallback-routes", emcEmbedEndpoint(t, true).URL)
+		m := mustSuccess(t, manageAdmin(t, h, create))
+		ps, _ := m["endpoint_probes"].([]any)
+		var names []string
+		for _, p := range ps {
+			pm, _ := p.(map[string]any)
+			names = append(names, pm["target_backend"].(string))
+		}
+		if strings.Join(names, ",") != emcBackendName+",fallback-routes" {
+			t.Errorf("endpoint_probes = %v, want to_backend first, then fallback-routes", names)
+		}
+		if n := migrations(t, pool); n != 1 {
+			t.Errorf("migration rows = %d, want 1", n)
+		}
+	})
+
+	t.Run("a_row_armed_after_the_probe_refuses_create", func(t *testing.T) {
+		pool, h := setup(t)
+		host := emcEmbedEndpoint(t, true).URL
+		defer func() { createBeforeLockHook = nil }()
+		createBeforeLockHook = func() { probeRowsSecondRow(t, pool, "armed-late", host) }
+		rec := manageAdmin(t, h, create)
+		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "armed-late was not probed") {
+			t.Fatalf("create with a row armed after the probe = %d %s, want 400 naming armed-late as unprobed", rec.Code, rec.Body.String())
+		}
+		if n := migrations(t, pool); n != 0 {
+			t.Errorf("migration rows = %d, want none", n)
+		}
+	})
+
+	t.Run("confirm_refuses_a_row_armed_on_one_model_after_create", func(t *testing.T) {
+		pool, h := setup(t)
+		emcNextIndexes(t, pool)
+		mustSuccess(t, manageAdmin(t, h, create))
+		probeRowsSecondRow(t, pool, "fallback-one-model", emcEmbedEndpoint(t, false).URL)
+		// The watermark before the seeded blocks: the completeness re-check
+		// of the swap has nothing to count, the probe is what decides.
+		if _, err := pool.Exec(ctx, `UPDATE context_embed_migrations SET status = 'verifying', verify_started_at = now() - interval '1 day',
+			verify_report = '{"result":"green","completeness":{"result":"green","visibility_loss":0}}'::jsonb`); err != nil {
+			t.Fatal(err)
+		}
+		rec := manageAdmin(t, h, map[string]any{"action": "embed-migration-confirm"})
+		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "fallback-one-model") {
+			t.Fatalf("confirm with an armed row on a one-model endpoint = %d %s, want 400 naming it", rec.Code, rec.Body.String())
+		}
+		var status string
+		if err := pool.QueryRow(ctx, `SELECT status FROM context_embed_migrations`).Scan(&status); err != nil || status != "verifying" {
+			t.Errorf("status = %q (%v), want verifying", status, err)
+		}
+	})
+}

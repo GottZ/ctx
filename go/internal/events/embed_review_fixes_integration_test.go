@@ -128,7 +128,10 @@ func TestEmbedReviewFixes(t *testing.T) {
 		seedScopedEmbedRow(t, pool, cutoverBackendName, tenantScope, tenantMap)
 		before := scopedModelMap(t, pool, cutoverBackendName, tenantScope)
 
-		res, err := ConfirmEmbedMigration(ctx, pool, newBPool(), migID)
+		// The tenant row embeds another model: the confirm names it (M3,
+		// TestEmbedCutoverTenantEmbedRows); confirmed here, the swap must
+		// still leave it alone.
+		res, err := ConfirmEmbedMigration(ctx, pool, newBPool(), migID, WithTenantEmbedRowsConfirmed())
 		if err != nil {
 			t.Fatalf("confirm with a same-named tenant row: %v", err)
 		}

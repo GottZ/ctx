@@ -122,6 +122,10 @@ type dreamCycleFunc func(ctx context.Context, pool *pgxpool.Pool, r *dream.Route
 // Scheduler orchestrates Guard + Digest as background jobs.
 // Reacts to LISTEN/NOTIFY events via pgxlisten and uses time-based fallbacks.
 type Scheduler struct {
+	// migRows: the configurations of the rows that supply the re-embed
+	// migration's vectors this instance has checked (embed_migrate_rows.go).
+	migRows migrationRowChecks
+
 	pool        *pgxpool.Pool
 	cfg         *config.Store       // hot config: one Snapshot per cycle/run
 	backendPool *backends.Pool      // F3 pool; listener reloads it on context_backends NOTIFYs

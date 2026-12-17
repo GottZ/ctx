@@ -212,6 +212,12 @@ func (s *Scheduler) runEmbedMigrationCycle(ctx context.Context, router *dream.Ro
 		s.pauseMigrationModelGuard(ctx, mig, msg)
 		return nil
 	}
+	// The rows that supply the vectors, checked against the stored ones
+	// (embed_migrate_rows.go).
+	if msg, ok := s.checkMigrationRows(ctx, router, mig); !ok {
+		s.pauseMigrationModelGuard(ctx, mig, msg)
+		return nil
+	}
 
 	if err := s.ensureMigrationPendingIndex(ctx, mig.ID); err != nil {
 		if errors.Is(err, errRuntimeIndexBusy) {
@@ -610,11 +616,13 @@ func (s *Scheduler) migrateOneEmbedding(ctx context.Context, router *dream.Route
 				migrationRegisterGuardMessage(servedModel, served.Name))
 		}
 
-		// StoreEmbeddingNext within the pick tx (pgxdb.Execer). The serving
-		// pair (embedding/embed_model) is untouched — the live space stays
-		// byte-identical until the cutover (§4.5 option c).
-		if err := store.StoreEmbeddingNext(ctx, tx, blockID, servedModel, vec); err != nil {
-			return fmt.Errorf("embed-migrate: store: %w", err)
+		// StoreEmbeddingNext within the pick tx (pgxdb.Execer), from a
+		// configuration checked against the stored vectors only
+		// (embed_migrate_rows.go; errPickReleased: the block waits). The
+		// serving pair (embedding/embed_model) is untouched — the live space
+		// stays byte-identical until the cutover (§4.5 option c).
+		if err := s.storeMigrated(ctx, tx, mig, blockID, served, servedModel, vec); err != nil {
+			return err
 		}
 		res = migrateResult{kind: migrateOutcomeMigrated, pickedAt: pickedAt}
 		return tail.end("embed-migrate: commit", func() {
