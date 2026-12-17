@@ -218,6 +218,15 @@ func TestEmbedConfirmRefusesAModelWithoutCalibration(t *testing.T) {
 		!strings.Contains(err.Error(), "ctx admin embed-migration calibrate") {
 		t.Fatalf("confirm onto an uncalibrated model: %v, want ErrConfirmModelNotCalibrated naming the model and the command", err)
 	}
+	// A calibration written past SetCalibration that does not validate is
+	// none either (review B2).
+	if _, err := pool.Exec(ctx, `UPDATE context_embed_models SET calibration = '{"guard":{"threshold_duplicate":0.5,"threshold_review":0.9}}'::jsonb
+		WHERE model_key = $1`, migToModel); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ConfirmEmbedMigration(ctx, pool, newBPool(), migID); !errors.Is(err, ErrConfirmModelNotCalibrated) || !strings.Contains(err.Error(), "does not read") {
+		t.Fatalf("confirm onto a model with an unreadable calibration: %v, want ErrConfirmModelNotCalibrated saying it does not read", err)
+	}
 	var status string
 	if err := pool.QueryRow(ctx, `SELECT status FROM context_embed_migrations WHERE id = $1::uuid`, migID).Scan(&status); err != nil {
 		t.Fatal(err)

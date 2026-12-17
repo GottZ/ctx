@@ -28,6 +28,9 @@ func BindServing(ctx context.Context, q embedmigration.Querier, set *blocktype.S
 	if err != nil {
 		return nil, fmt.Errorf("guard: serving model: %w", err)
 	}
+	if s.Unreadable != nil {
+		warnUnreadable(s.Model, s.Unreadable)
+	}
 	b := blocktype.GuardBinding{Model: s.Model}
 	if s.Calibration != nil {
 		b.Calibration = s.Calibration.Guard
@@ -68,4 +71,20 @@ func (l *BindingLog) Note(consumer string, set *blocktype.Set) {
 			"consumer", consumer, "model", model,
 			"types_with_thresholds_of_another_model", set.GuardUnboundTypes())
 	}
+}
+
+// unreadableSeen holds the last unreadable calibration warned about, per
+// process: the batch and the verdict pass bind every tick.
+var unreadableSeen atomic.Pointer[string]
+
+// warnUnreadable logs a serving model's calibration that does not read, once
+// per model and reason: the model counts as uncalibrated, nothing is decided.
+func warnUnreadable(model string, err error) {
+	key := model + "\x00" + err.Error()
+	if prev := unreadableSeen.Swap(&key); prev != nil && *prev == key {
+		return
+	}
+	slog.Warn("guard: the serving embedding model's calibration does not read — the model counts as uncalibrated, nothing is decided until it is written again",
+		"model", model, "error", err,
+		"remedy", "ctx admin embed-migration calibrate <model> --file <calibration.json> (docs/operations.md, migration 202)")
 }

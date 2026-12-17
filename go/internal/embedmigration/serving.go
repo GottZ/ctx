@@ -71,11 +71,29 @@ func servingColumns(ctx context.Context, q Querier) (bool, error) {
 // servingPointer reads the pointer; ok is false when no row is set or the
 // schema predates migration 202 (then the caller derives as before).
 func servingPointer(ctx context.Context, q Querier) (model string, ok bool, err error) {
-	s, err := ReadServing(ctx, q)
-	if err != nil {
-		return "", false, err
+	model, err = ReadServingModel(ctx, q)
+	return model, model != "", err
+}
+
+// ReadServingModel reads the serving pointer alone: the model whose vectors
+// the serving column holds, "" when none is named or the schema predates
+// migration 202. The readers that need the name only — the stamps of the type
+// and settings writes, the settings override layer, ServingModel — read
+// nothing else, so a calibration that does not read cannot fail them.
+func ReadServingModel(ctx context.Context, q Querier) (string, error) {
+	ok, err := servingColumns(ctx, q)
+	if err != nil || !ok {
+		return "", err
 	}
-	return s.Model, s.Model != "", nil
+	var model string
+	err = q.QueryRow(ctx, `SELECT model_key FROM context_embed_models WHERE serving`).Scan(&model)
+	switch {
+	case errors.Is(err, pgx.ErrNoRows):
+		return "", nil
+	case err != nil:
+		return "", fmt.Errorf("embedmigration: serving pointer: %w", err)
+	}
+	return model, nil
 }
 
 // Serving is the serving pointer and the calibration of the model it names.
@@ -84,12 +102,19 @@ type Serving struct {
 	// installation that never confirmed a migration since 202, or a schema
 	// before it).
 	Model string
-	// Calibration is the model's calibration; nil = it has none.
+	// Calibration is the model's calibration; nil = it has none, or the
+	// stored one does not read (Unreadable).
 	Calibration *Calibration
+	// Unreadable says why a stored calibration of Model is not used: it does
+	// not decode or validate (written past SetCalibration — by SQL, or by a
+	// release of another shape). The guard treats the model as uncalibrated.
+	Unreadable error
 }
 
 // ReadServing reads the pointer and the pointed model's calibration in one
-// statement (after the catalog check), so the two come from one snapshot.
+// statement (after the catalog check), so the two come from one snapshot. A
+// stored calibration that does not read is no error here: it is reported in
+// Unreadable and the model counts as uncalibrated.
 func ReadServing(ctx context.Context, q Querier) (Serving, error) {
 	ok, err := servingColumns(ctx, q)
 	if err != nil || !ok {
@@ -105,7 +130,7 @@ func ReadServing(ctx context.Context, q Querier) (Serving, error) {
 		return Serving{}, fmt.Errorf("embedmigration: serving pointer: %w", err)
 	}
 	if s.Calibration, err = decodeCalibration(s.Model, raw); err != nil {
-		return Serving{}, err
+		s.Calibration, s.Unreadable = nil, err
 	}
 	return s, nil
 }
@@ -194,20 +219,48 @@ func ReadCalibration(ctx context.Context, q Querier, model string) (*Calibration
 	return decodeCalibration(model, raw)
 }
 
+// ErrCalibrationUnreadable marks a stored calibration that does not decode or
+// does not validate — written past SetCalibration (by SQL, or by a release of
+// another shape). It is never used: no threshold the guard decides by comes
+// from it.
+var ErrCalibrationUnreadable = errors.New("embedmigration: the stored calibration does not read — write it again (ctx admin embed-migration calibrate)")
+
 // decodeCalibration reads a calibration column; NULL is no calibration, and
-// so is an object without a guard section (a row written past
-// SetCalibration): nothing the guard could use.
+// so is an object without a guard section: nothing the guard could use. A
+// value that does not decode, or whose thresholds SetCalibration would have
+// refused, is ErrCalibrationUnreadable: a threshold of 0.1 written by hand
+// must not archive.
 func decodeCalibration(model string, raw []byte) (*Calibration, error) {
 	if raw == nil {
 		return nil, nil
 	}
 	var c Calibration
 	if err := json.Unmarshal(raw, &c); err != nil {
-		return nil, fmt.Errorf("embedmigration: calibration of %q: %w", model, err)
+		return nil, fmt.Errorf("%w (%q: %w)", ErrCalibrationUnreadable, model, err)
 	}
 	if c.Guard == nil {
 		return nil, nil
 	}
+	if err := c.Validate(); err != nil {
+		return nil, fmt.Errorf("%w (%q: %w)", ErrCalibrationUnreadable, model, err)
+	}
 	return &c, nil
 }
 
+// SetCalibrationIfNone writes c as model's calibration only where the model
+// has none, in one statement — a calibration an operator writes at the same
+// moment is never overwritten. written reports whether it wrote.
+func SetCalibrationIfNone(ctx context.Context, q Querier, model string, c *Calibration) (written bool, err error) {
+	if err := c.Validate(); err != nil {
+		return false, err
+	}
+	body, err := json.Marshal(c)
+	if err != nil {
+		return false, fmt.Errorf("embedmigration: calibration: %w", err)
+	}
+	tag, err := q.Exec(ctx, `UPDATE context_embed_models SET calibration = $2::jsonb WHERE model_key = $1 AND calibration IS NULL`, model, string(body))
+	if err != nil {
+		return false, fmt.Errorf("embedmigration: calibration: update: %w", err)
+	}
+	return tag.RowsAffected() == 1, nil
+}

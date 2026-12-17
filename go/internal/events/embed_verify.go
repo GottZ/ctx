@@ -819,6 +819,10 @@ func (s *Scheduler) runVerifyQualityStage(cfg *config.Config, queries []verifyQu
 func (s *Scheduler) verifyGuardStage(ctx context.Context, toModel string, cfg *config.Config, reservoir [][]float32) (verifyGuardSection, error) {
 	sec := verifyGuardSection{Result: verifyInformative, Model: toModel, SampleSize: len(reservoir)}
 	cal, err := embedmigration.ReadCalibration(ctx, s.pool, toModel)
+	if errors.Is(err, embedmigration.ErrCalibrationUnreadable) {
+		sec.Result, sec.Note = verifySkipped, "to_model's calibration does not read: "+err.Error()
+		return sec, nil
+	}
 	if err != nil {
 		return sec, fmt.Errorf("embed verify: guard stage: %w", err)
 	}

@@ -248,6 +248,19 @@ func TestGuardBatchDecidesByTheServingModel(t *testing.T) {
 			}
 		}
 	})
+	t.Run("a calibration that does not read: nothing is decided, no error", func(t *testing.T) {
+		if _, err := pool.Exec(ctx, `UPDATE context_embed_models SET calibration = '{"guard":{"threshold_duplicate":0.1,"threshold_review":0.9}}'::jsonb
+			WHERE model_key = 'bind-bare'`); err != nil {
+			t.Fatal(err)
+		}
+		processed, waiting, err := guard.RunGuardBatchDeferring(ctx, pool, reg.Snapshot(), 50, guard.SearchIndexForTest)
+		if err != nil || processed != 0 || waiting == 0 {
+			t.Errorf("batch on a hand-written calibration: processed %d, waiting %d, err %v; want nothing decided, no error", processed, waiting, err)
+		}
+		if _, err := pool.Exec(ctx, `UPDATE context_embed_models SET calibration = NULL WHERE model_key = 'bind-bare'`); err != nil {
+			t.Fatal(err)
+		}
+	})
 	t.Run("the calibration written: the waiting blocks are decided with it", func(t *testing.T) {
 		if err := embedmigration.SetCalibration(ctx, pool, "bind-bare", &embedmigration.Calibration{
 			Guard: &embedmigration.GuardCalibration{ThresholdDuplicate: 0.999, ThresholdReview: 0.97}}); err != nil {

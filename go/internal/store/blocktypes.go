@@ -212,11 +212,11 @@ type BlockTypeWrite struct {
 // The stamp lives in the row's metadata, not in its config: an older binary
 // decodes config strictly (blocktype.DecodePolicy) and would refuse the key.
 func stampThresholdsModel(ctx context.Context, tx pgx.Tx) (string, error) {
-	s, err := embedmigration.ReadServing(ctx, tx)
+	model, err := embedmigration.ReadServingModel(ctx, tx)
 	if err != nil {
 		return "", fmt.Errorf("store: block type: serving model for the thresholds stamp: %w", err)
 	}
-	return s.Model, nil
+	return model, nil
 }
 
 // CreateBlockType inserts a non-builtin registry row inside an attributed

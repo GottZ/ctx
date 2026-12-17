@@ -363,11 +363,11 @@ func UpsertSettingWithMetadata(ctx context.Context, tx pgx.Tx, key, scope string
 // confirm stamped the row keeps that stamp (the value was written for the
 // model the column held). One statement, so the write leaves one audit row.
 func UpsertSettingStamped(ctx context.Context, tx pgx.Tx, key, scope string, value json.RawMessage, by *string) error {
-	s, err := embedmigration.ReadServing(ctx, tx)
+	model, err := embedmigration.ReadServingModel(ctx, tx)
 	if err != nil {
 		return fmt.Errorf("settings: serving model for the stamp of %s: %w", key, err)
 	}
-	return upsertSetting(ctx, tx, key, scope, value, nil, &s.Model, by)
+	return upsertSetting(ctx, tx, key, scope, value, nil, &model, by)
 }
 
 // SettingMetadata returns the metadata object of one override row, nil when

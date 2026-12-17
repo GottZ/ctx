@@ -26,11 +26,11 @@ import (
 // The rows stay in the table and in the API: a cutover back to the model they
 // were written under brings them back without a write.
 func bindCosineRows(ctx context.Context, pool *pgxpool.Pool, rows []store.SettingOverride) ([]store.SettingOverride, error) {
-	s, err := embedmigration.ReadServing(ctx, pool)
+	model, err := embedmigration.ReadServingModel(ctx, pool)
 	if err != nil {
 		return nil, fmt.Errorf("settings: serving model for the cosine-scale keys: %w", err)
 	}
-	return bindCosineRowsTo(s.Model, rows), nil
+	return bindCosineRowsTo(model, rows), nil
 }
 
 // bindCosineRowsTo is bindCosineRows for a known serving model ("" = none).

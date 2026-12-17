@@ -29,6 +29,9 @@ type embedModelCalibrationView struct {
 	ModelKey    string                      `json:"model_key"`
 	Serving     *bool                       `json:"serving,omitempty"`
 	Calibration *embedmigration.Calibration `json:"calibration"`
+	// Unreadable says why a stored calibration is shown as null: it does
+	// not decode or validate (written past this action); it is not used.
+	Unreadable string `json:"unreadable,omitempty"`
 }
 
 // handleEmbedMigrationCalibrate validates and writes a model's calibration
@@ -68,6 +71,9 @@ func (h *ManageHandler) handleEmbedMigrationCalibrate(w http.ResponseWriter, r *
 			writeJSON(w, http.StatusNotFound, map[string]any{"success": false, "error": err.Error()})
 			return
 		}
+		if errors.Is(err, embedmigration.ErrCalibrationUnreadable) {
+			view.Unreadable, err = err.Error(), nil
+		}
 		if err != nil {
 			internalError(w, ctx, "manage: "+req.Action+": read calibration", err)
 			return
@@ -76,8 +82,8 @@ func (h *ManageHandler) handleEmbedMigrationCalibrate(w http.ResponseWriter, r *
 	}
 	// Whether the model serves: after a committed write a failed read leaves
 	// the field out rather than answer the write as failed.
-	if s, err := embedmigration.ReadServing(ctx, h.pool); err == nil {
-		serving := s.Model == d.ModelKey
+	if model, err := embedmigration.ReadServingModel(ctx, h.pool); err == nil {
+		serving := model == d.ModelKey
 		view.Serving = &serving
 	} else if d.Calibration == nil {
 		internalError(w, ctx, "manage: "+req.Action+": read serving model", err)

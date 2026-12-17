@@ -36,22 +36,16 @@ const firstSwitchSource = "the guard thresholds in effect before the first re-em
 //
 // confirm: leaving = from_model; rollback: leaving = to_model.
 func bindFirstSwitch(ctx context.Context, tx pgx.Tx, leaving string) error {
-	s, err := embedmigration.ReadServing(ctx, tx)
+	model, err := embedmigration.ReadServingModel(ctx, tx)
 	if err != nil {
 		return fmt.Errorf("embed-cutover: bind the values of the first switch: %w", err)
 	}
-	if s.Model != "" {
+	if model != "" {
 		return nil
 	}
-	cal, err := embedmigration.ReadCalibration(ctx, tx, leaving)
-	if err != nil {
+	if _, err := embedmigration.SetCalibrationIfNone(ctx, tx, leaving, &embedmigration.Calibration{
+		Guard: blocktype.ShippedGuardCalibration(), Source: firstSwitchSource}); err != nil {
 		return fmt.Errorf("embed-cutover: bind the values of the first switch: %w", err)
-	}
-	if cal == nil {
-		if err := embedmigration.SetCalibration(ctx, tx, leaving, &embedmigration.Calibration{
-			Guard: blocktype.ShippedGuardCalibration(), Source: firstSwitchSource}); err != nil {
-			return fmt.Errorf("embed-cutover: bind the values of the first switch: %w", err)
-		}
 	}
 	if _, err := tx.Exec(ctx, `UPDATE context_block_types
 		   SET metadata = metadata || jsonb_build_object('embed_model', $1::text)
@@ -93,6 +87,9 @@ func confirmPreflightBinding(ctx context.Context, q embedmigration.Querier, toMo
 		return fmt.Errorf("%w (%s)", ErrConfirmCosineEnv, strings.Join(vars, ", "))
 	}
 	cal, err := embedmigration.ReadCalibration(ctx, q, toModel)
+	if errors.Is(err, embedmigration.ErrCalibrationUnreadable) {
+		return fmt.Errorf("%w: %w", ErrConfirmModelNotCalibrated, err)
+	}
 	if err != nil {
 		return fmt.Errorf("embed-cutover: confirm: calibration of to_model: %w", err)
 	}
