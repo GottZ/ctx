@@ -1072,10 +1072,30 @@ The query prefix is 92 characters with one real line break before `Query: ` (`$'
 
 1. Serve the model under the string `harrier-oss-v1-0.6b` ([below](#serving-harrier-with-llamacpp)) and start ctx (README, *Install*).
 2. Before `ctx init`, with the bootstrap key: register and calibrate as above. The CLI takes `CTX_BASE_URL` and `CTX_KEY` from the environment, for example `CTX_BASE_URL=http://127.0.0.1:8080 CTX_KEY=<bootstrap key> ctx admin embed-migration register …`.
-3. Name harrier the serving model before the first vector is stored: `ctx admin embed-migration serving harrier-oss-v1-0.6b` ([a new installation names its serving model](#a-new-installation-names-its-serving-model)). From then on the guard reads harrier's calibration, and an enabled `_global` embed row or a vector of another model is refused; the answer lists the thresholds that decide. Before `ctx init` there is no backend row, so nothing is probed; every later embed call is held to the register row's length.
-4. Run `ctx init` and give `harrier-oss-v1-0.6b` as the embedding model.
+3. Name harrier the serving model before the first vector is stored: `ctx admin embed-migration serving harrier-oss-v1-0.6b` ([a new installation names its serving model](#a-new-installation-names-its-serving-model)). From then on the guard reads harrier's calibration, and an enabled `_global` embed row or a vector of another model is refused; the answer lists the thresholds that decide. No backend row exists yet, so nothing is probed; every later embed call is held to the register row's length.
+4. Seed the backend pool from a file, with the bootstrap key as in step 2: `ctx backends seed --file seed.json` ([backends](#backends)). `ctx init` asks for one host for the chat and the embedding model (except on the `anthropic` protocol), and the server of [the next section](#serving-harrier-with-llamacpp) serves harrier alone. Give the chat leg the model's context window in `num_ctx`. A chat row on the `openai` protocol without it answers every question with `synthesis failed`, and ctxd logs `promptguard: chain member without a declared context window`.
 
-This order has not been rehearsed; the switch of an existing store has (next section). Without step 3 the guard archives by the 8B's values.
+   ```json
+   {
+     "chat":  {"host": "http://chat-host:8000", "protocol": "openai", "model": "<chat model>", "num_ctx": 32768},
+     "embed": {"host": "http://harrier-host:8081", "protocol": "openai", "model": "harrier-oss-v1-0.6b"}
+   }
+   ```
+
+5. Run `ctx init`. It finds the pool seeded, probes both rows and goes on with the config, the hooks and the statusline.
+
+**Rehearsed on 2026-12-17.** The order above ran on an empty store, with ctx built from `root` after v5.100.3 (commit `88eb7c80`, which has `serving`), the repository's compose file, and the chat model and harrier on servers of their own. Every vector had 1 024 dimensions and harrier's label. The guard decided with 0.995 / 0.935; it writes the values it applied into each block it checks (`guard_threshold_duplicate` and `guard_threshold_review` in `metadata`). Two blocks at a cosine of 0.9942 and 0.9871 to an earlier one went to review. `/health` answered `ok`, and `ctx query` answered from the blocks. On a second empty store without step 3, the guard decided the same blocks with 0.98 / 0.92 and archived both: without step 3 the guard archives by the 8B's values. A first run took the old step 4, `ctx init` with harrier as the embedding model. Asked for one host, it put the chat row on harrier's server, which serves no chat model, and printed `ready`; every question failed. Its probe, like `ctx backends test`, checks that the base URL answers, not that the server serves the row's model.
+
+Not rehearsed: a llama.cpp server started with the command of the next section (the rehearsal used the maintainers' running router), the `ollama` and `anthropic` protocols, Dream and the guard's LLM verdict (both were off), a store of more than a dozen blocks, and hosts other than Linux.
+
+**When a vector came first.** `serving` then refuses with *vectors are stored* and names the first confirm of a re-embed migration as the way. That way is closed here: `create` refuses a migration from harrier to harrier (*from_model and to_model are identical*). The rehearsal named harrier with the statement for a pointer left behind ([older binary](#migration-202-the-register-names-the-serving-model-and-a-model-carries-its-cosine-values)), run as a superuser of the database. The store had never run a re-embed migration, and every vector carried harrier's label (`SELECT embed_model, count(*) FROM context_blocks WHERE embedding IS NOT NULL GROUP BY 1` gave one row):
+
+```sql
+UPDATE context_embed_models SET serving = false WHERE serving;
+UPDATE context_embed_models SET serving = true WHERE model_key = 'harrier-oss-v1-0.6b';
+```
+
+ctxd reloaded its snapshots at once, `serving` then showed harrier's thresholds with `changed: false`, and the next guard run decided a new block with 0.995 / 0.935. The statement runs none of the checks of `serving`. Blocks the guard had archived before stay archived.
 
 ### Serving harrier with llama.cpp
 
@@ -2942,7 +2962,7 @@ It checks before any wire call and refuses with HTTP 400 and the reason: while a
 
 The write runs as one transaction. It waits for the embed arms' rounds in flight, as a swap does (up to 30 s; a round still in flight then refuses it, nothing written), and runs one at a time with a swap and with another naming. It checks again under its locks: from that check to its commit it holds the writes of `context_blocks` and `graph_cluster_centroid` (a vector write in flight is waited for and seen, a later one waits and is then held to the named model; readers go on), and for the write itself it holds `context_blocks` exclusively, as a swap's renames do, so a guard batch that bound itself to no model before is waited for. A lock that is not free within 5 s ends it with HTTP 500 and nothing written, as for a swap; run it again. Without a vector the check reads the whole table while block writes wait; on a new installation that is a small table.
 
-**A store that holds vectors keeps the values of before** until the first confirm of a re-embed migration names the model of its column, as without this command.
+**A store that holds vectors keeps the values of before** until the first confirm of a re-embed migration names the model of its column, as without this command. A migration cannot name the model whose vectors the column already holds: `create` refuses the same model on both sides. [Setting it up](#setting-it-up) has the way a rehearsal took for harrier.
 
 ### A class of blocks the guard should not compare
 
