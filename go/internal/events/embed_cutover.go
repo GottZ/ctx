@@ -789,8 +789,8 @@ func runConfirmSwapTx(ctx context.Context, db *pgxpool.Pool, migrationID string,
 		// write after this waits for the commit. SHARE ROW EXCLUSIVE conflicts
 		// with every row write and with itself, not with reads; the pool's
 		// reloads go on. lock_timeout bounds the wait like the renames'.
-		if _, err := tx.Exec(ctx, `LOCK TABLE context_backends IN SHARE ROW EXCLUSIVE MODE`); err != nil {
-			return fmt.Errorf("embed-cutover: lock context_backends: %w", err)
+		if err := lockSwapTables(ctx, tx); err != nil {
+			return err
 		}
 		again, err := confirmEmbedRows(ctx, tx, row.toModel)
 		if err != nil {
@@ -1150,6 +1150,33 @@ func embedRowsOffModelAfterUnflip(ctx context.Context, q embedmigration.Querier,
 	return out, nil
 }
 
+// lockSwapTables takes a swap transaction's table locks before it touches
+// context_blocks: context_backends (the embed rows are read again under it,
+// N5/N7) and graph_cluster_centroid (lockSpaceCentroids).
+func lockSwapTables(ctx context.Context, tx pgx.Tx) error {
+	if _, err := tx.Exec(ctx, `LOCK TABLE context_backends IN SHARE ROW EXCLUSIVE MODE`); err != nil {
+		return fmt.Errorf("embed-cutover: lock context_backends: %w", err)
+	}
+	return lockSpaceCentroids(ctx, tx)
+}
+
+// lockSpaceCentroids takes, at the start of a swap transaction beside its
+// lock on context_backends, the lock dropSpaceCentroids' DELETE takes on
+// graph_cluster_centroid (issue #651, point 4). The centroid arm builds the
+// table's HNSW index with a plain CREATE INDEX, which holds SHARE and keeps
+// writers out; taken only at the DELETE, after the column renames, the swap
+// waited for such a build while it held context_blocks exclusively, and every
+// reader of context_blocks waited behind it up to the lock timeout. Taken
+// here, the swap waits before it holds context_blocks, within the same
+// lock_timeout, and a build that keeps the lock longer fails the swap with
+// 55P03 before it touched anything; confirm again.
+func lockSpaceCentroids(ctx context.Context, tx pgx.Tx) error {
+	if _, err := tx.Exec(ctx, `LOCK TABLE graph_cluster_centroid IN ROW EXCLUSIVE MODE`); err != nil {
+		return fmt.Errorf("embed-cutover: lock graph_cluster_centroid: %w", err)
+	}
+	return nil
+}
+
 // dropSpaceCentroids empties graph_cluster_centroid inside a swap
 // (migration 202): every centroid is a mean of vectors of the space the swap
 // leaves, and the cluster arm would compare queries of the new space with it.
@@ -1157,7 +1184,8 @@ func embedRowsOffModelAfterUnflip(ctx context.Context, q embedmigration.Querier,
 // build reads context_blocks in its upsert, so one in flight has committed
 // before and one after reads the new space. An empty table is "no arm" to the
 // reader (rrf cluster probe), and the next build computes every partition
-// again (a partition without a row is in its work list).
+// again (a partition without a row is in its work list). The table's lock is
+// held since the start of the swap (lockSpaceCentroids).
 func dropSpaceCentroids(ctx context.Context, tx pgx.Tx) error {
 	if _, err := tx.Exec(ctx, `DELETE FROM graph_cluster_centroid`); err != nil {
 		return fmt.Errorf("embed-cutover: drop the old space's centroids: %w", err)
@@ -1178,8 +1206,8 @@ func runRollbackSwapTx(ctx context.Context, db *pgxpool.Pool, migrationID, reaso
 		// write between the preflight and here is seen, a write after this
 		// waits for the commit. Taken before the cache flush and the catalog
 		// writes on context_blocks, in the confirm's order.
-		if _, err := tx.Exec(ctx, `LOCK TABLE context_backends IN SHARE ROW EXCLUSIVE MODE`); err != nil {
-			return fmt.Errorf("embed-cutover: lock context_backends: %w", err)
+		if err := lockSwapTables(ctx, tx); err != nil {
+			return err
 		}
 		again, err := rollbackEmbedRows(ctx, tx, row.fromModel, row.toModel)
 		if err != nil {
