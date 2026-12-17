@@ -285,9 +285,10 @@ func (m *RegisteredModel) scanTargets() []any {
 }
 
 // ServingModel is the model the serving vector column holds: the register's
-// serving pointer (migration 202, written only by the swap transactions,
-// SwitchServing). Without a pointer — an installation that never confirmed a
-// migration since 202, or a schema before it — the latest migration row as
+// serving pointer (migration 202, written by the swap transactions and, on a
+// store without vectors, by NameServing). Without a pointer — an installation
+// that never confirmed a migration since 202 nor named its model, or a schema
+// before it — the latest migration row as
 // before: its to_model once it is done, its from_model in every other status
 // (pending to verifying: the swap has not happened; aborted, rolled_back: it
 // did not stay). ok is false when neither says: the column's model is then

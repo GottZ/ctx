@@ -13,12 +13,13 @@ import (
 // The serving pointer and the calibration of a model (migration 202).
 //
 // context_embed_models.serving names the model whose vectors the serving
-// column context_blocks.embedding holds. Only the swap transactions of a
-// re-embed migration write it (SwitchServing, from events.runConfirmSwapTx and
+// column context_blocks.embedding holds. The swap transactions of a re-embed
+// migration write it (SwitchServing, from events.runConfirmSwapTx and
 // runRollbackSwapTx), in the transaction that renames the columns and flips
-// the backends, so the pointer never stands apart from the vectors. Migration
-// 202 set it once from the migration rows; an installation that never
-// migrated has none (not known).
+// the backends, so the pointer never stands apart from the vectors; on a
+// store that holds no vector the operator names it (NameServing, issue
+// #669). Migration 202 set it once from the migration rows; an installation
+// that never migrated has none (not known) until one of the two writes it.
 //
 // context_embed_models.calibration holds the cosine values measured for a
 // model (Calibration). Every decision on an absolute cosine reads the values

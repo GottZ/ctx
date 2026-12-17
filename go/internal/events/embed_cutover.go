@@ -95,6 +95,15 @@ func holdEmbedArmRounds(ctx context.Context, tx pgx.Tx) error {
 	return nil
 }
 
+// HoldEmbedArmRounds is holdEmbedArmRounds for the one transaction outside
+// the swaps that holds the writes of context_blocks: the naming of the
+// serving model (embedmigration.NameServing, issue #669). It waits for the
+// rounds in flight on the advisory lock, so its SHARE lock on context_blocks
+// does not queue behind a round's wire call with every writer behind it, and
+// it runs one at a time with a swap. ErrCutoverArmsBusy when a round outlasts
+// the wait; lock_timeout is 5 s for the statements after it.
+func HoldEmbedArmRounds(ctx context.Context, tx pgx.Tx) error { return holdEmbedArmRounds(ctx, tx) }
+
 // armRoundMayPick is a round's first statement under its transaction: the
 // arms' round lock, shared and tried. false while a swap holds it or waits
 // for it — the round picks nothing and its arm waits its interval.

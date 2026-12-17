@@ -231,6 +231,7 @@ var manageActions = map[string]manageAction{
 	"embed-migration-register": {tier: tierServerAdmin, handle: dropAuth((*ManageHandler).handleEmbedMigrationRegister)},
 	"embed-migration-resume":   {tier: tierServerAdmin, handle: dropAuth((*ManageHandler).handleEmbedMigrationResume)},
 	"embed-migration-rollback": {tier: tierServerAdmin, handle: dropAuth((*ManageHandler).handleEmbedMigrationRollback)},
+	"embed-migration-serving":  {tier: tierServerAdmin, handle: dropAuth((*ManageHandler).handleEmbedMigrationServing)},
 	"embed-migration-status":   {tier: tierServerAdmin, handle: dropAuth((*ManageHandler).handleEmbedMigrationStatus)},
 	"forge-conflict-list":      {tier: tierTenantAdmin, handle: forgeResolverGated((*ManageHandler).handleForgeConflictList)},
 	"forge-conflict-resolve":   {tier: tierTenantAdmin, handle: forgeResolverGated((*ManageHandler).handleForgeConflictResolve)},
