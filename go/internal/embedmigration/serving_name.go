@@ -4,24 +4,39 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sort"
+	"strings"
 
 	"github.com/jackc/pgx/v5"
 )
 
-// Naming the serving model of a store that holds no vector (issue #669).
+// Naming the serving model of a store (issues #669 and #702).
 //
 // The serving pointer moves with the vectors: the swap of a confirm or a
 // rollback writes it (SwitchServing). Before the first confirm an
 // installation has none, and every decision on an absolute cosine resolves
 // with the values ctx ships, measured on qwen3-embedding-8b — also on an
 // installation that embeds with another model from the start. NameServing
-// names the model while the store holds no vector at all: the serving column
-// holds no space yet, so naming it moves no vector and binds nothing that
-// was in effect for one (events.bindFirstSwitch binds the values of before to
-// the model whose vectors the column held; with no vector there is none).
-// From the commit on the model's calibration decides, a backend write and a
-// vector write are held to the model (ServingModel), and a store that holds
-// vectors is refused: its pointer moves only with a swap.
+// names the model while the serving column holds no space but the model's:
+// while the store holds no vector at all (#669, a new installation), or
+// while every vector in the serving column carries the model's label (#702,
+// an installation that stored a block before it named its model). Every
+// vector write records the model that made it (context_blocks.embed_model,
+// written by store.writeServingVectors; the guard compares by it since
+// migration 203), so the labels are what the column holds. A vector of
+// another model or without a label is a space of another or of unknown
+// origin, and stays refused: its pointer moves only with a swap.
+//
+// Naming the model moves no vector and binds nothing that was in effect
+// before it (events.bindFirstSwitch binds the values of before to the model
+// a first swap leaves): a type row's own threshold or a cosine-scale setting
+// written while no model was named was written for no model — on a new
+// installation the shipped issue row holds the 8B's 0.97 / 0.90 — and does
+// not count once the model serves; the caller's answer lists them. From the
+// commit on a backend write and a _global row's vector write are held to the
+// model (ServingModel), and the guard decides with the model's calibration
+// from its next batch (a tenant's embed row writes its tenant's blocks with
+// its own model, as after a confirm: store.checkServingSpace).
 //
 // The caller holds, before it calls NameServing in its transaction, the
 // embed arms' rounds (events.HoldEmbedArmRounds: no round of the migration
@@ -54,11 +69,29 @@ var (
 	// pointer): backend and vector writes are held to that model today.
 	ErrNameServingMigrationNames = errors.New("embedmigration: serving: the newest re-embed migration names another model as the one the vector column holds — " +
 		"backend and vector writes are held to it; the serving model moves by the confirm or the rollback of a re-embed migration")
-	// ErrNameServingVectorsStored refuses while any vector is stored: the
-	// column then holds a space, and the values of before were in effect for
-	// it. Such a store keeps them until a confirm names its model.
-	ErrNameServingVectorsStored = errors.New("embedmigration: serving: vectors are stored — a model is named the serving one this way only while the store holds no vector; " +
-		"a store with vectors keeps the values of before until the first confirm of a re-embed migration names the serving model (docs/operations.md, migration 202)")
+	// ErrNameServingVectorsOfAnother refuses a serving column that holds a
+	// vector of another model or one without a model label, archived blocks
+	// and every scope and tenant included: the column then holds another
+	// model's space beside or instead of the model's, or a vector whose model
+	// nothing records, and the guard would compare it under the model's
+	// values. The refusal counts the vectors per label and names the way
+	// there is for such a store.
+	ErrNameServingVectorsOfAnother = errors.New("embedmigration: serving: the serving column holds vectors of another model or without a model label — " +
+		"a store with vectors is named this way only while every vector in it carries the model's label")
+	// ErrNameServingMigrationColumns refuses while embedding_next or
+	// embedding_old holds a vector, whatever the serving column holds: the
+	// columns of a re-embed migration that did not end, or the rollback
+	// anchor of a confirmed one before its cleanup.
+	ErrNameServingMigrationColumns = errors.New("embedmigration: serving: the columns of a re-embed migration hold vectors — " +
+		"a model is named this way only while embedding_next and embedding_old hold none")
+	// ErrNameServingCentroidsAlone refuses centroids of the cluster arm while
+	// no vector is stored (as #669 did): they are means of vectors that are
+	// gone, and nothing records their model. Beside vectors that all carry
+	// the model's label they are kept: the centroid build averages the
+	// vectors of the serving column, which holds the model's alone, and the
+	// naming changes nothing about how the cluster arm uses them.
+	ErrNameServingCentroidsAlone = errors.New("embedmigration: serving: graph_cluster_centroid holds centroids while no vector is stored — " +
+		"means of vectors that are gone, whose model nothing records")
 )
 
 // NamedServing is what NameServing did, or what CheckNameServing found.
@@ -73,6 +106,10 @@ type NamedServing struct {
 	// stored).
 	Calibration *Calibration
 	Unreadable  error
+	// Vectors is the number of vectors in the serving column, every one of
+	// Model, that the check found (0: a store without vectors). Read only
+	// when Changed.
+	Vectors int64
 }
 
 // CheckNameServing runs NameServing's checks on q without its locks and
@@ -84,40 +121,54 @@ func CheckNameServing(ctx context.Context, q Querier, model string) (*NamedServi
 	return nameServingChecks(ctx, q, model, false)
 }
 
-// NameServing names model the serving one in tx when the store holds no
-// vector (see the head of this file for the locks the caller holds first).
-// It refuses, before it writes and in this order: a model the register does
-// not hold (ErrServingModelNotRegistered); a register that names another
-// model (ErrNameServingOtherNamed; one that names model already answers
-// Changed false and writes nothing); a model without a calibration that
-// reads (ErrNameServingNotCalibrated); an active migration
-// (ErrNameServingMigrationActive); a newest migration row that names another
-// model for the column (ErrNameServingMigrationNames); a stored vector or
-// centroid (ErrNameServingVectorsStored, naming where and of which model).
+// NameServing names model the serving one in tx while the serving column
+// holds no space but model's (see the head of this file for the locks the
+// caller holds first). It refuses, before it writes and in this order: a
+// model the register does not hold (ErrServingModelNotRegistered); a
+// register that names another model (ErrNameServingOtherNamed; one that
+// names model already answers Changed false and writes nothing); a model
+// without a calibration that reads (ErrNameServingNotCalibrated); an active
+// migration (ErrNameServingMigrationActive); a newest migration row that
+// names another model for the column (ErrNameServingMigrationNames); a
+// vector of another model or without a label in the serving column
+// (ErrNameServingVectorsOfAnother), a vector in embedding_next or
+// embedding_old (ErrNameServingMigrationColumns), and centroids while no
+// vector is stored (ErrNameServingCentroidsAlone), each naming what it found.
 // underLock, when set, runs after these checks with every lock held and may
-// refuse (the caller's check of the embed rows). Then it takes
-// context_blocks in ACCESS EXCLUSIVE mode, as a swap's renames do, and
-// writes the pointer (SwitchServing); the register's NOTIFY reloads every
-// instance's settings on commit.
+// refuse (the caller's check of the embed rows). Then it writes the pointer
+// (SwitchServing); the register's NOTIFY reloads every instance's settings
+// on commit.
 //
 // The vector check holds graph_cluster_centroid and context_blocks in SHARE
 // mode from before its read to the commit: every vector write takes ROW
-// EXCLUSIVE first (store.writeServingVectors, the migration arm's
-// embedding_next write, a centroid build's write), so a write that holds its
-// lock is waited for and its vector seen, and a write that comes later waits
-// for the commit and then reads the pointer this writes. Readers go on. Cost:
-// one scan of context_blocks that stops at the first vector; without one it
-// reads the whole heap (about 13 GB at 10 million blocks of today's row
-// width) while writes of blocks wait. A store without vectors is a new one,
-// or one that never had an embed backend.
+// EXCLUSIVE first (store.writeServingVectors before it reads the pointer, a
+// tenant row's or an older binary's write with its UPDATE, the migration
+// arm's embedding_next write, a centroid build's write), so a write that
+// holds its lock is waited for and its vector seen, and a write that comes
+// later waits for the commit — a _global row's then reads the pointer this
+// writes and is held to the model; a tenant row's is not checked
+// (store.checkServingSpace), as after a confirm. Readers go on. Cost: one scan of context_blocks that reads every
+// row, while writes of blocks wait — the labels of a store with vectors are
+// proven only by reading all of them, and no index carries embed_model
+// (docs/operations.md, "A new installation names its serving model", has
+// the time measured per million blocks).
 //
-// The exclusive lock before the write is held only for the write and the
-// commit. A guard batch binds itself to the pointer after a lock every read
-// of context_blocks takes (ACCESS SHARE, guard.guardBindLockSQL) and keeps
-// that binding for the whole batch; SHARE does not wait for it, so a batch
-// bound to no model could otherwise pick the first vectors of the named one
-// and compare them with the shipped thresholds. The exclusive lock waits for
-// such a batch, as a swap does; a batch that starts later binds to the model.
+// On a store without vectors it takes context_blocks in ACCESS EXCLUSIVE
+// mode for the write and the commit, as a swap's renames do (#669): a guard
+// batch binds itself to the pointer after a lock every read of
+// context_blocks takes (ACCESS SHARE, guard.guardBindLockSQL) and keeps that
+// binding for the whole batch; SHARE does not wait for it, so a batch bound
+// to no model could otherwise pick the first vectors of the named one and
+// compare them with the shipped thresholds. On a store whose vectors are the
+// model's it does not: every batch before the naming has compared them with
+// the values of before, and a guard batch, or a verdict pass
+// (guard.servingUnmoved), that bound itself before the commit decides the
+// blocks it picked as they all were and writes after the commit. The
+// exclusive lock would gain nothing and would end the naming on a busy
+// store: a transaction that read context_blocks before the SHARE lock and
+// writes during the scan waits for it, and the exclusive request and that
+// write wait for each other — a deadlock (40P01) PostgreSQL ends at once,
+// for the naming when the other's write waits already.
 func NameServing(ctx context.Context, tx pgx.Tx, model string, underLock func(pgx.Tx) error) (*NamedServing, error) {
 	res, err := nameServingChecks(ctx, tx, model, true)
 	if err != nil || !res.Changed {
@@ -128,8 +179,10 @@ func NameServing(ctx context.Context, tx pgx.Tx, model string, underLock func(pg
 			return nil, err
 		}
 	}
-	if _, err := tx.Exec(ctx, `LOCK TABLE context_blocks IN ACCESS EXCLUSIVE MODE`); err != nil {
-		return nil, fmt.Errorf("embedmigration: serving: hold context_blocks for the write: %w", err)
+	if res.Vectors == 0 {
+		if _, err := tx.Exec(ctx, `LOCK TABLE context_blocks IN ACCESS EXCLUSIVE MODE`); err != nil {
+			return nil, fmt.Errorf("embedmigration: serving: hold context_blocks for the write: %w", err)
+		}
 	}
 	if err := SwitchServing(ctx, tx, model); err != nil {
 		return nil, err
@@ -178,10 +231,14 @@ func nameServingChecks(ctx context.Context, q Querier, model string, locked bool
 	if err := noMigrationNamesAnother(ctx, q, model); err != nil {
 		return nil, err
 	}
-	if err := noVectorStored(ctx, q, locked); err != nil {
+	space, err := readStoredSpace(ctx, q, model, locked)
+	if err != nil {
 		return nil, err
 	}
-	return &NamedServing{Model: model, Changed: true, Calibration: cal}, nil
+	if err := space.refusal(model); err != nil {
+		return nil, err
+	}
+	return &NamedServing{Model: model, Changed: true, Calibration: cal, Vectors: space.own}, nil
 }
 
 // noMigrationNamesAnother refuses an active migration, and a newest
@@ -209,64 +266,149 @@ func noMigrationNamesAnother(ctx context.Context, q Querier, model string) error
 	return nil
 }
 
-// noVectorStored refuses while a centroid or a block's vector is stored —
-// in the serving column, in embedding_next, or in embedding_old while that
-// column exists (between a confirm and its cleanup); every block counts,
-// archived or not, of every scope and tenant. locked takes the SHARE locks
-// first, the centroids before the blocks as the swap takes them; one scan of
-// context_blocks for the three columns.
-func noVectorStored(ctx context.Context, q Querier, locked bool) error {
+// storedSpace is what the vector columns of context_blocks and the cluster
+// arm's centroids hold, read by readStoredSpace.
+type storedSpace struct {
+	// own counts the vectors in the serving column labelled with the model;
+	// other the vectors of each other label; unlabelled the vectors without
+	// one.
+	own        int64
+	other      map[string]int64
+	unlabelled int64
+	// next and old count the vectors in embedding_next and in embedding_old
+	// (0 while that column does not exist).
+	next, old int64
+	centroids int64
+}
+
+// readStoredSpace reads, in one scan of context_blocks, the vectors of the
+// serving column per label and the vectors of embedding_next and
+// embedding_old (while that column exists, between a confirm and its
+// cleanup); every block counts, archived or not, of every scope and tenant.
+// locked takes the SHARE locks first, the centroids before the blocks as the
+// swap takes them. The scan reads every row that holds a vector: whether all
+// of them carry the model's label is told by no shorter read, since no index
+// carries embed_model.
+func readStoredSpace(ctx context.Context, q Querier, model string, locked bool) (storedSpace, error) {
+	s := storedSpace{other: map[string]int64{}}
 	if locked {
 		for _, table := range []string{"graph_cluster_centroid", "context_blocks"} {
 			if _, err := q.Exec(ctx, `LOCK TABLE `+table+` IN SHARE MODE`); err != nil {
-				return fmt.Errorf("embedmigration: serving: hold the writes of %s: %w", table, err)
+				return s, fmt.Errorf("embedmigration: serving: hold the writes of %s: %w", table, err)
 			}
 		}
 	}
-	var centroids bool
-	if err := q.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM graph_cluster_centroid)`).Scan(&centroids); err != nil {
-		return fmt.Errorf("embedmigration: serving: read the centroids: %w", err)
-	}
-	if centroids {
-		return fmt.Errorf("%w (graph_cluster_centroid holds centroids, means of the vectors of a space)", ErrNameServingVectorsStored)
+	if err := q.QueryRow(ctx, `SELECT count(*) FROM graph_cluster_centroid`).Scan(&s.centroids); err != nil {
+		return s, fmt.Errorf("embedmigration: serving: read the centroids: %w", err)
 	}
 	var hasOld bool
 	if err := q.QueryRow(ctx,
 		`SELECT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = 'context_blocks'::regclass
 		   AND attname = 'embed_model_old' AND attnum > 0 AND NOT attisdropped)`).Scan(&hasOld); err != nil {
-		return fmt.Errorf("embedmigration: serving: column probe: %w", err)
+		return s, fmt.Errorf("embedmigration: serving: column probe: %w", err)
 	}
-	// The column comes back as its place in storedVectorColumns: the name of
-	// the serving column as SQL data is what the serving vector census
-	// (store.TestServingVectorWritesCensus) refuses.
-	column := `CASE WHEN embedding IS NOT NULL THEN 0 ELSE 1 END`
-	label := `CASE WHEN embedding IS NOT NULL THEN embed_model ELSE embed_model_next END`
+	old := `0::bigint`
 	where := `embedding IS NOT NULL OR embedding_next IS NOT NULL`
 	if hasOld {
-		column = `CASE WHEN embedding IS NOT NULL THEN 0 WHEN embedding_next IS NOT NULL THEN 1 ELSE 2 END`
-		label = `CASE WHEN embedding IS NOT NULL THEN embed_model WHEN embedding_next IS NOT NULL THEN embed_model_next ELSE embed_model_old END`
+		old = `count(*) FILTER (WHERE embedding_old IS NOT NULL)`
 		where += ` OR embedding_old IS NOT NULL`
 	}
-	var col int
-	var model *string
-	err := q.QueryRow(ctx, `SELECT `+column+`, `+label+` FROM context_blocks WHERE `+where+` LIMIT 1`).Scan(&col, &model)
-	switch {
-	case errors.Is(err, pgx.ErrNoRows):
-		return nil
-	case err != nil:
-		return fmt.Errorf("embedmigration: serving: read the stored vectors: %w", err)
+	rows, err := q.Query(ctx, `SELECT embed_model, count(*) FILTER (WHERE embedding IS NOT NULL),
+		       count(*) FILTER (WHERE embedding_next IS NOT NULL), `+old+`
+		  FROM context_blocks WHERE `+where+` GROUP BY embed_model`)
+	if err != nil {
+		return s, fmt.Errorf("embedmigration: serving: read the stored vectors: %w", err)
 	}
-	of := "without a model label"
-	if model != nil {
-		of = fmt.Sprintf("of %q", *model)
+	defer rows.Close()
+	for rows.Next() {
+		var label *string
+		var n, next, oldN int64
+		if err := rows.Scan(&label, &n, &next, &oldN); err != nil {
+			return s, fmt.Errorf("embedmigration: serving: read the stored vectors: %w", err)
+		}
+		s.next += next
+		s.old += oldN
+		switch {
+		case n == 0:
+		case label == nil || *label == "":
+			// An empty label names no model either (create reads it as
+			// none, checkColumnModel).
+			s.unlabelled += n
+		case *label == model:
+			s.own += n
+		default:
+			s.other[*label] += n
+		}
 	}
-	return fmt.Errorf("%w (%s holds a vector %s)", ErrNameServingVectorsStored, storedVectorColumns[col], of)
+	if err := rows.Err(); err != nil {
+		return s, fmt.Errorf("embedmigration: serving: read the stored vectors: %w", err)
+	}
+	return s, nil
 }
 
-// storedVectorColumns names the columns noVectorStored reads, in the order
-// of its CASE.
-var storedVectorColumns = [...]string{
-	"the serving column, context_blocks.embedding",
-	"context_blocks.embedding_next",
-	"context_blocks.embedding_old",
+// refusal is the refusal s calls for when model is named, nil when it may be:
+// a vector of another label or without one first, then the columns of a
+// migration, then centroids while no vector is stored.
+func (s storedSpace) refusal(model string) error {
+	switch {
+	case len(s.other) > 0 || s.unlabelled > 0:
+		return fmt.Errorf("%w (context_blocks.embedding holds %s) — %s", ErrNameServingVectorsOfAnother, s.labels(model), s.wayOfAnother(model))
+	case s.next > 0 || s.old > 0:
+		var held, ways []string
+		if s.next > 0 {
+			held = append(held, fmt.Sprintf("embedding_next %d", s.next))
+			ways = append(ways, "embedding_next is what a migration that did not end left: ctx admin embed-migration purge nulls it")
+		}
+		if s.old > 0 {
+			held = append(held, fmt.Sprintf("embedding_old %d", s.old))
+			ways = append(ways, "embedding_old is the rollback anchor of a confirmed migration: ctx admin embed-migration cleanup drops it")
+		}
+		return fmt.Errorf("%w (vectors in %s) — %s; then name the model", ErrNameServingMigrationColumns, strings.Join(held, ", "), strings.Join(ways, "; "))
+	case s.own == 0 && s.centroids > 0:
+		return fmt.Errorf("%w (%d centroid(s)) — the overview rebuild (ctx manage overview-rebuild-start) removes a centroid whose partition is gone "+
+			"and builds one again from the vectors of its partition once that holds vectors; beside vectors that all carry the model's label the naming "+
+			"keeps them", ErrNameServingCentroidsAlone, s.centroids)
+	}
+	return nil
+}
+
+// labels counts the vectors of the serving column per label: the other
+// labels in order, those without a label, the model's.
+func (s storedSpace) labels(model string) string {
+	keys := make([]string, 0, len(s.other))
+	for k := range s.other {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	parts := make([]string, 0, len(keys)+2)
+	for _, k := range keys {
+		parts = append(parts, fmt.Sprintf("%d vector(s) of %q", s.other[k], k))
+	}
+	if s.unlabelled > 0 {
+		parts = append(parts, fmt.Sprintf("%d vector(s) without a model label", s.unlabelled))
+	}
+	if s.own > 0 {
+		parts = append(parts, fmt.Sprintf("%d vector(s) of %q", s.own, model))
+	}
+	return strings.Join(parts, ", ")
+}
+
+// wayOfAnother names the way there is for a column that holds a vector of
+// another label or without one. A column of one other model is that model's
+// space: it is named, or moved to model by a re-embed migration whose
+// confirm names model (create holds from_model against the labels of the
+// live blocks, ErrFromModelNotStored). A column of several labels, or with a
+// vector whose model is not recorded, is named by no command, and a re-embed
+// migration does not take a column whose live blocks hold vectors of two
+// registered models either.
+func (s storedSpace) wayOfAnother(model string) string {
+	if s.own == 0 && s.unlabelled == 0 && len(s.other) == 1 {
+		for other := range s.other {
+			return fmt.Sprintf("every vector is %q's: name that model (once registered and calibrated), or move the column to %q by a re-embed migration from it "+
+				"(ctx admin embed-migration create --from %s --to %s --backend <row>), whose confirm names %q (docs/operations.md, migration 202)", other, model, other, model, model)
+		}
+	}
+	return "no command names a serving model over vectors of more than one label, or over a vector whose model is not recorded, and a re-embed migration " +
+		"refuses a column whose live blocks hold vectors of two registered models; a live block is embedded again by the embed rows when its title or " +
+		"content changes, an archived one keeps its vector until a purge removes the block (docs/operations.md, \"A new installation names its serving model\")"
 }
