@@ -728,6 +728,11 @@ func runConfirmSwapTx(ctx context.Context, db *pgxpool.Pool, migrationID string,
 			`ALTER TABLE context_blocks ALTER COLUMN embedding_next SET STORAGE EXTERNAL`); err != nil {
 			return fmt.Errorf("embed-cutover: fresh _next storage: %w", err)
 		}
+		// (3c) The cluster centroids are means of old-space vectors
+		// (migration 202): gone with the space, rebuilt from the new one.
+		if err := dropSpaceCentroids(ctx, tx); err != nil {
+			return err
+		}
 		// (4) model_map flip as a data write IN the tx (§4.8 choreography
 		// decision — no operator-paced mixed-space window).
 		tag, err := tx.Exec(ctx, flipEmbedModelMapSQL, targetIDs(targets), row.toModel)
@@ -736,6 +741,10 @@ func runConfirmSwapTx(ctx context.Context, db *pgxpool.Pool, migrationID string,
 		}
 		if tag.RowsAffected() != int64(len(targets)) {
 			return fmt.Errorf("%w (%d of %d)", ErrConfirmFlipRowCountMismatch, tag.RowsAffected(), len(targets))
+		}
+		// (4b) The serving pointer with the space (migration 202).
+		if err := embedmigration.SwitchServing(ctx, tx, row.toModel); err != nil {
+			return fmt.Errorf("embed-cutover: %w", err)
 		}
 		// (5) Statemachine CAS — 0 rows = a concurrent transition won; the
 		// deferred rollback aborts the whole cutover (§4.8). Bound to the
@@ -985,6 +994,21 @@ func embedRowsOffModelAfterUnflip(ctx context.Context, q embedmigration.Querier,
 	return out, nil
 }
 
+// dropSpaceCentroids empties graph_cluster_centroid inside a swap
+// (migration 202): every centroid is a mean of vectors of the space the swap
+// leaves, and the cluster arm would compare queries of the new space with it.
+// After the column renames, under their lock on context_blocks: a centroid
+// build reads context_blocks in its upsert, so one in flight has committed
+// before and one after reads the new space. An empty table is "no arm" to the
+// reader (rrf cluster probe), and the next build computes every partition
+// again (a partition without a row is in its work list).
+func dropSpaceCentroids(ctx context.Context, tx pgx.Tx) error {
+	if _, err := tx.Exec(ctx, `DELETE FROM graph_cluster_centroid`); err != nil {
+		return fmt.Errorf("embed-cutover: drop the old space's centroids: %w", err)
+	}
+	return nil
+}
+
 // runRollbackSwapTx is the §4.10 mirror transaction of runConfirmSwapTx.
 func runRollbackSwapTx(ctx context.Context, db *pgxpool.Pool, migrationID, reason string, row *cutoverRow, targets []cutoverTarget) error {
 	return pgxdb.Write(ctx, db, pgxdb.Stages{
@@ -1046,6 +1070,9 @@ func runRollbackSwapTx(ctx context.Context, db *pgxpool.Pool, migrationID, reaso
 				return err
 			}
 		}
+		if err := dropSpaceCentroids(ctx, tx); err != nil {
+			return err
+		}
 		if len(targets) > 0 {
 			tag, err := tx.Exec(ctx, unflipEmbedModelMapSQL, targetIDs(targets), row.fromModel, row.toModel)
 			if err != nil {
@@ -1054,6 +1081,9 @@ func runRollbackSwapTx(ctx context.Context, db *pgxpool.Pool, migrationID, reaso
 			if tag.RowsAffected() != int64(len(targets)) {
 				return fmt.Errorf("%w (%d of %d)", ErrRollbackUnflipRowCountMismatch, tag.RowsAffected(), len(targets))
 			}
+		}
+		if err := embedmigration.SwitchServing(ctx, tx, row.fromModel); err != nil {
+			return fmt.Errorf("embed-cutover: rollback: %w", err)
 		}
 		if err := embedmigration.Transition(ctx, tx, migrationID,
 			embedmigration.StatusDone, embedmigration.StatusRolledBack,
