@@ -148,7 +148,7 @@ func gamingModeTier(req manageRequest) adminTier {
 	return tierOpen
 }
 
-// manageActions is the dispatch table: 122 actions (89 pre-table + the four model alias actions of W02-04 + the eight model consumer actions of W01-5 + the three gateway limits actions of W06-15 + model-alias-preview of W05-04 + purge of #202 + stats-reconcile of #266 + the three forge conflict actions of #509 + embed-backfill-release of #236 + the five model-recording actions of #575 + keyset-provision of Achse 02 C-3 + the three embed model register actions of harrier wave 1 + embed-migration-calibrate of migration 202 + call-archive-clear of #677), alphabetical, one row each.
+// manageActions is the dispatch table: 123 actions (89 pre-table + the four model alias actions of W02-04 + the eight model consumer actions of W01-5 + the three gateway limits actions of W06-15 + model-alias-preview of W05-04 + purge of #202 + stats-reconcile of #266 + the three forge conflict actions of #509 + embed-backfill-release of #236 + the five model-recording actions of #575 + keyset-provision of Achse 02 C-3 + the three embed model register actions of harrier wave 1 + embed-migration-calibrate of migration 202 + embed-migration-serving of #669 + call-archive-clear of #677), alphabetical, one row each.
 //
 // The tiers are the pre-table behaviour, action for action — this wave routes
 // differently, it does not re-cut permissions.
@@ -234,6 +234,7 @@ var manageActions = map[string]manageAction{
 	"embed-migration-register":     {tier: tierServerAdmin, handle: dropAuth((*ManageHandler).handleEmbedMigrationRegister)},
 	"embed-migration-resume":       {tier: tierServerAdmin, handle: dropAuth((*ManageHandler).handleEmbedMigrationResume)},
 	"embed-migration-rollback":     {tier: tierServerAdmin, handle: dropAuth((*ManageHandler).handleEmbedMigrationRollback)},
+	"embed-migration-serving":      {tier: tierServerAdmin, handle: dropAuth((*ManageHandler).handleEmbedMigrationServing)},
 	"embed-migration-status":       {tier: tierServerAdmin, handle: dropAuth((*ManageHandler).handleEmbedMigrationStatus)},
 	"forge-conflict-list":          {tier: tierTenantAdmin, handle: forgeResolverGated((*ManageHandler).handleForgeConflictList)},
 	"forge-conflict-resolve":       {tier: tierTenantAdmin, handle: forgeResolverGated((*ManageHandler).handleForgeConflictResolve)},

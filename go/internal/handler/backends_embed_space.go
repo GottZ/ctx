@@ -35,8 +35,8 @@ func embedRolesOf(b *backends.Backend) (roles, models []string) {
 // embedSpaceRefusals judges an enabled _global row with an embed role inside
 // the transaction that writes it: one whose embed role resolves to another
 // model than the vector column holds (embedmigration.ServingModel: known once
-// a re-embed migration exists) is refused — it would write that model's space
-// into the column. The legitimate exception is a row proven equivalent to the
+// a re-embed migration exists or the register names the serving model) is
+// refused — it would write that model's space into the column. The legitimate exception is a row proven equivalent to the
 // column's model by the equivalence probe (its proof names that model as
 // reference and the row's model as candidate): an alias of the same model,
 // embedded under the same prefixes. Tenant rows embed their own tenant's
@@ -77,7 +77,7 @@ func embedSpaceRefusals(ctx context.Context, tx pgx.Tx, b *backends.Backend) ([]
 	for i, m := range models {
 		if m != serving && !provenEquivalentTo(b, m, serving, digests) {
 			errs = append(errs, backends.FieldError{Field: "model_map", Message: fmt.Sprintf(
-				"role %s embeds with %q, but the vector column holds %q (the latest re-embed migration) — this row would write another space into it; "+
+				"role %s embeds with %q, but the vector column holds %q (the serving model: the register's pointer, else the newest re-embed migration) — this row would write another space into it; "+
 					"serve %q under that name, or prove the row equivalent to it (backend-test probe embed-equivalence)", roles[i], m, serving, serving)})
 		}
 	}
