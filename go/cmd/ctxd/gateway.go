@@ -18,6 +18,7 @@ import (
 	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/config"
 	"github.com/GottZ/ctx/internal/dispatch"
+	"github.com/GottZ/ctx/internal/failover"
 	"github.com/GottZ/ctx/internal/federation"
 	"github.com/GottZ/ctx/internal/fedhop"
 	"github.com/GottZ/ctx/internal/gatewaylimits"
@@ -84,6 +85,19 @@ func federationMaxDepthGetter(cfgStore *config.Store) func() int {
 func federationRequirePeerHopGetter(cfgStore *config.Store) func() bool {
 	return func() bool {
 		return cfgStore.Snapshot().Federation.RequirePeerHop //nolint:forbidigo // MT 06 BLIND: federation.require_peer_hop is global-only (one federation topology per process); the PeerIngress runs before any tenant is resolved.
+	}
+}
+
+// busyFailoverPolicy is the federation.busy_failover source of every chain
+// walk's busy rule (F-W10, design/04 §4.4, E-04-12; failover.SetPolicySource
+// at boot): one snapshot per busy answer, so the hot key applies from the
+// next one on. An unreadable value — V77 keeps it out of a snapshot — reads
+// as ctx, the narrowest. Global-only: the policy is the federation topology
+// of the process, and a background walk carries no tenant.
+func busyFailoverPolicy(cfgStore *config.Store) func() failover.Policy {
+	return func() failover.Policy {
+		p, _ := failover.ParsePolicy(cfgStore.Snapshot().Federation.BusyFailover) //nolint:forbidigo // MT 06 BLIND: federation.busy_failover is global-only (one federation topology per process); a background walk has no tenant.
+		return p
 	}
 }
 

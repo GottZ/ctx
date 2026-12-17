@@ -33,13 +33,18 @@ const (
 	ClassCanceled             // parent ctx canceled → STOP immediately
 
 	// ctx peer classes (W02-11, masterplan K15), appended: iota continues.
-	ClassBusy           // ctx peer refused admission (server_busy, concurrency_limit_exceeded) → STOP, NO cooldown
+	ClassBusy           // ctx peer refused admission (server_busy, concurrency_limit_exceeded) → the busy rule (Onward), NO cooldown, a busy hint
 	ClassQuotaExhausted // ctx peer: insufficient_quota → STOP, Retry-After|1h, cap 24h
 
 	// ClassModelMismatch: an embed answer whose length the model's register
 	// row rules out — the endpoint serves another model under the name
 	// (embed.ErrRegisterDimensions, migration 200) → next, 30s. Appended.
 	ClassModelMismatch
+
+	// ClassLoop: the request ran in a circle or over the depth limit — HTTP
+	// 508 (federation_loop, federation_depth) of any provider class → next,
+	// NO cooldown, no health report. Appended.
+	ClassLoop
 )
 
 // String renders the class for slog/status output.
@@ -73,6 +78,8 @@ func (c ErrClass) String() string {
 		return "quota_exhausted"
 	case ClassModelMismatch:
 		return "model_mismatch"
+	case ClassLoop:
+		return "loop"
 	default:
 		return "unknown"
 	}
@@ -92,18 +99,26 @@ func (c ErrClass) Next() bool {
 		// class off the attempts and pauses (events, migrateOneEmbedding).
 		return true
 	case ClassBusy, ClassQuotaExhausted:
-		// Fail-closed until their walk rules land: after busy the chain may
-		// go on to further ctx rows only (design/04 §4.4 AfterBusy, F-W10),
-		// after quota to non-billable rows only (design/06 K-06-26, W06-14).
-		// Until then neither goes on at all — the next row being a cloud row
-		// is exactly the spill both classes exist to prevent. This holds
-		// per request: the quota cooldown still sorts the row behind the
-		// others for the following requests (Pool.Chain), which the
-		// successor rule of W06-14 has to cover as well.
+		// Neither goes on over the WHOLE rest — the next row being a cloud
+		// row is exactly the spill both classes exist to prevent. After busy
+		// the walk goes on over what the busy rule keeps (Onward, AfterBusy:
+		// design/04 §4.4, F-W10); a walker that reads Next alone stops there,
+		// fail-closed. After quota the chain may go on to non-billable rows
+		// only once that rule lands (design/06 K-06-26, W06-14); until then it
+		// stops. This holds per request: the quota cooldown still sorts the
+		// row behind the others for the following requests (Pool.Chain),
+		// which the successor rule of W06-14 has to cover as well.
 		return false
 	default: // ServerFault, Timeout, Canceled, OK
 		return false
 	}
+}
+
+// Reports reports whether an attempt that failed with this class is a health
+// signal of its row — whether the walker hands it to the pool (ReportFunc).
+// A cancel of the caller's own is none.
+func (c ErrClass) Reports() bool {
+	return c != ClassCanceled
 }
 
 // Cooldown returns the base cooldown this class earns the backend.

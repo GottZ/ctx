@@ -953,7 +953,10 @@ func WalkChain(ctx context.Context, chain []backends.Backend, role string, acq A
 	// it walks its own copy, never the caller's slice.
 	chain = slices.Clone(chain)
 	timeoutOf := func(b *backends.Backend) time.Duration { return rules.timeoutFor(b, role) }
-	for i := range chain {
+	// How the walk goes on after a failed attempt (backends.Onward, F-W10):
+	// the rest can shrink after a busy answer, so the loop reads len(chain).
+	onward := backends.NewOnward(role, acq.Class())
+	for i := 0; i < len(chain); i++ {
 		b := &chain[i]
 		if b.ModelFor(role).Model == "" {
 			slog.Error("llm: gateway chain backend has no model for role — skipping", "backend", b.Name, "role", role)
@@ -993,13 +996,17 @@ func WalkChain(ctx context.Context, chain []backends.Backend, role string, acq A
 		class := backends.Classify(err, b.ProviderClass)
 		attempts = append(attempts, ChainAttempt{Backend: b.Name, Class: class.String(), Ms: elapsed.Milliseconds(), WaitMs: waitMs})
 		lastErr = err
-		if report != nil && class != backends.ClassCanceled {
+		if report != nil && class.Reports() {
 			report(b.ID, class, retryAfterOf(err))
 		}
 		slog.Warn("llm: gateway attempt failed", "role", role, "backend", b.Name,
 			"attempt", len(attempts), "class", class.String(), "committed", committed, "error", logSafeError(err))
-		if ctx.Err() != nil || committed || !class.Next() {
+		if ctx.Err() != nil || committed {
 			return nil, attempts, lastErr
+		}
+		var stop error
+		if chain, stop = onward.After(chain, i, class, err); stop != nil {
+			return nil, attempts, stop
 		}
 		// Only a KNOWN window raises the floor: an unknown row's refusal says
 		// nothing about how large a known window would have to be (the
@@ -1015,7 +1022,7 @@ func WalkChain(ctx context.Context, chain []backends.Backend, role string, acq A
 	if lastErr == nil {
 		return nil, attempts, fmt.Errorf("llm: no chain backend serves role %q", role)
 	}
-	return nil, attempts, fmt.Errorf("llm: chain exhausted for role %q: %w", role, lastErr)
+	return nil, attempts, onward.Exhausted(fmt.Errorf("llm: chain exhausted for role %q: %w", role, lastErr))
 }
 
 // logSafeError is the log form of a gateway attempt error (design/02 B20):

@@ -2920,6 +2920,23 @@ func wireFailedOnShared(chain []backends.Backend, attempts []embedcache.WireAtte
 	return false
 }
 
+// deferredEmbed names why a failed embed walk under the held pick tx is
+// deferred to a later cycle instead of memoized as a failure of the block,
+// "" when it is not: the mechanical Q-I3 defer (design/03 §4.4) — a
+// follow-up target under the held tx is busy, never wait here —, or every
+// ctx peer the walk may ask answered busy (F-W10, design/04 §4.4): a
+// capacity answer, no failure of the block, no memo, no back-off. The
+// backfill and the re-embed migration share it.
+func deferredEmbed(err error) string {
+	switch {
+	case errors.Is(err, dispatch.ErrWouldBlock):
+		return "follow-up embed target busy under held tx (Q-I3)"
+	case errors.Is(err, dispatch.ErrPeerBusy):
+		return "every embed peer the walk may ask is busy"
+	}
+	return ""
+}
+
 // backfillOneEmbedding is backfillStep for callers that only need to know
 // whether a block was embedded — the dream loop, which keeps its pre-m3
 // pacing (a memo falls through to the dream cycle), and the pick tests.
@@ -3115,14 +3132,12 @@ func (s *Scheduler) backfillStep(ctx context.Context, router *dream.Router, cfg 
 			llm.RecordRejection(s.pool, "embed-backfill", err, guarded.Class)
 		}
 		if err != nil {
-			if errors.Is(err, dispatch.ErrWouldBlock) {
-				// Mechanical Q-I3 defer (design/03 §4.4): a follow-up target
-				// under the held tx is busy — never wait here. Roll back and
-				// let a later cycle (or the query-path backfill) retry the
-				// block; not an error, so the loop proceeds to the dream cycle
-				// instead of hot-looping on the busy target.
-				slog.Info("scheduler: backfill deferred — follow-up embed target busy under held tx (Q-I3)",
-					"block_id", blockID)
+			if why := deferredEmbed(err); why != "" {
+				// Not an error (deferredEmbed): roll back and let a later
+				// cycle (or the query-path backfill) retry the block; the
+				// loop proceeds to the dream cycle instead of hot-looping on
+				// the busy target.
+				slog.Info("scheduler: backfill deferred — "+why, "block_id", blockID)
 				return errPickReleased
 			}
 			// Fehler-Memo statt Blind-Retry (Achse 04 W04-2, design/04 §4.3/§4.4):

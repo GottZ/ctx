@@ -57,6 +57,18 @@ func admissionHost(err error) string {
 // committed (net/http drops late header writes) — call it before writing the
 // status.
 func setRejectRetryAfter(w http.ResponseWriter, adm dispatch.Admitter, err error, class dispatch.Class) {
+	if errors.Is(err, dispatch.ErrPeerBusy) {
+		// Every ctx peer the walk may ask refused as busy (F-W10): the
+		// smallest Retry-After the peers named, or none — this dispatcher's
+		// estimate for a peer's origin knows nothing of the peer's queue.
+		var re *dispatch.RejectionError
+		if errors.As(err, &re) {
+			if secs := retryAfterSeconds(re.RetryAfter); secs > 0 {
+				w.Header().Set("Retry-After", strconv.Itoa(secs))
+			}
+		}
+		return
+	}
 	hinter, ok := adm.(dispatch.RetryHinter)
 	if !ok {
 		return

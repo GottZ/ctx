@@ -59,6 +59,11 @@ type healthState struct {
 	// peerInstance is the last Ctx-Instance the row answered with ("" =
 	// never; NotePeerInstance, F-W4) — the source of HintAnswersAsCtxInstance.
 	peerInstance string
+	// busyUntil is the busy hint (RouteMark.Busy): the row's peer answered
+	// busy, and until then its group's choice passes it over while an equal
+	// row is free. No failure: it touches neither the streak nor the
+	// cooldown nor the last error class (ReportFailure).
+	busyUntil time.Time
 }
 
 // Profile is one row of context_disable_profiles (092, Web-UX U01-W1): a named,
@@ -750,14 +755,17 @@ func (p *Pool) chainWhere(role string, required Sensitivity, tenant string, memb
 		return nil, err
 	}
 
-	cooled, sitOut := p.routeMarks(eligible, now)
+	marks := p.routeMarks(eligible, now)
 	for i := range eligible {
 		// The copy in the chain carries what the walk's balance reads
-		// (Balanced): the cooldown that sorts it and the sit-out in its group.
-		eligible[i].Route = RouteMark{Pooled: true, Cooled: cooled[eligible[i].ID], SitsOut: sitOut[eligible[i].ID]}
+		// (Balanced): the cooldown that sorts it, the sit-out in its group
+		// and the busy hint of its last busy answer.
+		eligible[i].Route = marks[eligible[i].ID]
+		eligible[i].Route.Pooled = true
 	}
+	cooled := func(id string) bool { return marks[id].Cooled }
 	sort.SliceStable(eligible, func(i, j int) bool {
-		ci, cj := cooled[eligible[i].ID], cooled[eligible[j].ID]
+		ci, cj := cooled(eligible[i].ID), cooled(eligible[j].ID)
 		if ci != cj {
 			return !ci // not-cooled first
 		}
@@ -894,14 +902,13 @@ func (p *Pool) PrimaryModel(role string) string {
 	return model
 }
 
-// routeMarks snapshots, under one health lock, which of the given backends
-// are in cooldown at now and which sit out in their equal-priority group
-// (RouteMark): a last failure about the row's health, its window
-// (sitOutFor) not yet over, and no cooldown — a cooled row is sorted
-// behind the others anyway.
-func (p *Pool) routeMarks(list []Backend, now time.Time) (cooled, sitOut map[string]bool) {
-	cooled = make(map[string]bool, len(list))
-	sitOut = make(map[string]bool)
+// routeMarks snapshots, under one health lock, the RouteMark of each of the
+// given backends at now: in cooldown; sitting out in its equal-priority
+// group (a last failure about the row's health, its window (sitOutFor) not
+// yet over, and no cooldown — a cooled row is sorted behind the others
+// anyway); busy (a busy answer's hint still running, whatever else holds).
+func (p *Pool) routeMarks(list []Backend, now time.Time) map[string]RouteMark {
+	marks := make(map[string]RouteMark, len(list))
 	p.healthM.Lock()
 	defer p.healthM.Unlock()
 	for i := range list {
@@ -909,15 +916,18 @@ func (p *Pool) routeMarks(list []Backend, now time.Time) (cooled, sitOut map[str
 		if !ok {
 			continue
 		}
+		var m RouteMark
 		switch {
 		case h.cooldownUntil.After(now):
-			cooled[list[i].ID] = true
+			m.Cooled = true
 		case h.consecutiveFails > 0 && sitsOutAfter(h.lastErrClass) &&
 			now.Before(h.lastErrAt.Add(sitOutFor(h.consecutiveFails))):
-			sitOut[list[i].ID] = true
+			m.SitsOut = true
 		}
+		m.Busy = h.busyUntil.After(now)
+		marks[list[i].ID] = m
 	}
-	return cooled, sitOut
+	return marks
 }
 
 // failBackoffCap bounds the doubling of ReportFailure — the back-off, never
@@ -931,6 +941,10 @@ const failBackoffCap = 10 * time.Minute
 // keep their hour, auth its 15 minutes, a peer's spent quota its full
 // Retry-After (design/06 K-06-26). Full error strings (URLs, provider bodies)
 // exist in slog only — never here, never in status.
+//
+// A busy answer (ClassBusy: a ctx peer refused admission) is no failure: it
+// sets the row's busy hint for its Retry-After (busyHintFor) and nothing
+// else — no streak, no cooldown, no error class (design/04 §4.4, F-W10).
 func (p *Pool) ReportFailure(backendID string, class ErrClass, retryAfter time.Duration) {
 	p.healthM.Lock()
 	defer p.healthM.Unlock()
@@ -938,6 +952,10 @@ func (p *Pool) ReportFailure(backendID string, class ErrClass, retryAfter time.D
 	if !ok {
 		h = &healthState{}
 		p.health[backendID] = h
+	}
+	if class == ClassBusy {
+		h.busyUntil = time.Now().Add(busyHintFor(retryAfter))
+		return
 	}
 	h.consecutiveFails++
 	h.lastErrClass = class
@@ -984,6 +1002,10 @@ type BackendStatus struct {
 	// the precedence, so the admin surface still sees the profile membership.
 	DisabledByProfiles []string `json:"disabled_by_profiles,omitempty"`
 	CooldownRemaining  int      `json:"cooldown_remaining_s"`
+	// BusyRemaining is how long the row's busy hint still runs (seconds,
+	// rounded down; omitted when none): its peer answered busy, and its
+	// group's choice passes it over while an equal row is free (F-W10).
+	BusyRemaining int `json:"busy_remaining_s,omitempty"`
 	ConsecutiveFails   int      `json:"consecutive_fails"`
 	LastErrorClass     string   `json:"last_error_class,omitempty"`
 	LastOK             string   `json:"last_ok,omitempty"`
@@ -1086,6 +1108,9 @@ func (p *Pool) Status() []BackendStatus {
 			}
 			if !h.lastOK.IsZero() {
 				s.LastOK = h.lastOK.UTC().Format(time.RFC3339)
+			}
+			if h.busyUntil.After(now) {
+				s.BusyRemaining = int(h.busyUntil.Sub(now).Seconds())
 			}
 			if b.Enabled && s.EffectiveState == "active" && h.cooldownUntil.After(now) {
 				s.EffectiveState = "cooldown"

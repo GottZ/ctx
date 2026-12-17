@@ -493,8 +493,11 @@ func (e *Engine) runStream(ctx context.Context, chain []backends.Backend, msgs [
 	// conversation prefix in the server's prompt cache (balance.md §2.4).
 	chain = slices.Clone(chain)
 	ctx = withSessionAffinity(ctx, sessID)
+	// How the walk goes on after a failed attempt (backends.Onward, F-W10):
+	// the rest can shrink after a busy answer, so the loop reads len(chain).
+	onward := backends.NewOnward("chat", adm.Class)
 chainLoop:
-	for i := range chain {
+	for i := 0; i < len(chain); i++ {
 		if !hasChatModel(&chain[i]) {
 			lastBackend = chain[i]
 			lastErr = fmt.Errorf("backend %q has no chat model", chain[i].Name)
@@ -636,18 +639,27 @@ chainLoop:
 				return streamOutcome{backend: b, model: model, partial: partial.String(), durationMs: dur, err: err, canceled: true, spent: spent}
 			}
 			lastErr = err
+			class := backends.Classify(err, b.ProviderClass)
 			slog.Warn("chat: stream attempt failed", "backend", b.Name, "iteration", iter,
-				"class", backends.Classify(err, b.ProviderClass).String(), "error", err)
-			if backends.Classify(err, b.ProviderClass).Next() && !started {
-				continue chainLoop // failover, no bytes emitted yet
+				"class", class.String(), "error", err)
+			if !started {
+				// Failover only before the first byte reached the client: the
+				// class's Next, after a busy answer the rest the busy rule
+				// keeps (backends.Onward) — or its refusal.
+				var stop error
+				if chain, stop = onward.After(chain, i, class, err); stop == nil {
+					continue chainLoop
+				}
+				err = stop
 			}
 			return streamOutcome{backend: b, model: model, partial: partial.String(), durationMs: dur, err: err, spent: spent}
 		}
 	}
 	// Chain exhausted (every backend failed a Next()-class error before its
 	// first byte): keep the LAST attempted backend so the error event still
-	// carries its name (§3.5 — code + backend name, never the raw URL).
-	return streamOutcome{backend: lastBackend, err: lastErr, spent: spent}
+	// carries its name (§3.5 — code + backend name, never the raw URL) — or
+	// the peer-busy refusal when only busy peers answered (F-W10).
+	return streamOutcome{backend: lastBackend, err: onward.Exhausted(lastErr), spent: spent}
 }
 
 // toolsFor decides the tool definitions one attempt sends. Tools run only on

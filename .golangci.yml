@@ -322,6 +322,21 @@ linters:
             - pkg: "math/rand/v2$"
               desc: "the hop token's nonce and the instance key are secrets: their only randomness source is crypto/rand — math/rand/v2 (also ChaCha8/PCG) is seedable and therefore predictable, and no test can tell its output from crypto/rand's"
 
+        # internal/failover (F-W10): the routing rules of a chain walk that a
+        # router needs without the rest of ctx — the busy policy and the
+        # self-loop marks. Its router is meant to become a repository of its
+        # own and come back as a dependency, so the rules and their state
+        # depend on nothing of ctx: no database, no blocks, no dream, no
+        # config (failover.go package comment). Tests are included.
+        failover-leaf:
+          files:
+            - "**/go/internal/failover/**"
+          allow:
+            - "$gostd"
+          deny:
+            - pkg: "github.com/GottZ/ctx"
+              desc: "internal/failover is the stdlib-only leaf of the routing rules (busy policy, self-loop marks) — backends, llm, embedcache, chat and config import it, and its router is meant to move into a repository of its own (failover.go package comment)"
+
         # internal/clientkey (#423): the one rule that attaches the API key of
         # a ctx client to a request, bound to the origin of its base URL —
         # internal/cli and internal/armsweep both send through it. A leaf below
