@@ -34,6 +34,9 @@ type Set struct {
 	// structural_link_classes — the request-snapshot vocabulary for the
 	// link_class partition (GB5, design/02 §4.2/§4.5).
 	structuralClasses []string
+	// guard is the serving model the guard thresholds resolve for
+	// (BindGuard, migration 202); zero = none named, as before.
+	guard GuardBinding
 }
 
 // dampedEntry holds the per-type damping data for DampedTypesFor. Matching
@@ -265,19 +268,52 @@ func (s *Set) GuardCheckTypes() []string { return s.guardCheck }
 // GuardCandidateTypes returns the types admissible as guard match candidates.
 func (s *Set) GuardCandidateTypes() []string { return s.guardCandidate }
 
-// GuardThresholds resolves the per-type guard thresholds; null config fields
-// and unknown names fall back to the global 0.98/0.92 defaults.
+// GuardThresholds resolves the per-type guard thresholds.
+//
+// On a Set no model is bound to (BindGuard; also a binding without a model:
+// no serving pointer) null config fields and unknown names fall back to the
+// global 0.98/0.92 defaults — the behaviour before migration 202.
+//
+// Bound to a model, the thresholds are cosines of that model's space
+// (migration 202): the model's calibration answers — its value for the type,
+// else its default — and a type's own threshold overrides it only when the
+// row was stamped with this model (GuardPolicy.ThresholdsModel), field by
+// field. A threshold set under another model, or before any was named, does
+// not count: after a cutover the new model's values apply, after a rollback
+// the old model's own again, without a write in between. A model without
+// calibration resolves to uncalibratedThreshold (GuardCalibrated is false).
 func (s *Set) GuardThresholds(name string) (dup, review float64) {
-	dup, review = DefaultThresholdDuplicate, DefaultThresholdReview
 	p, ok := s.policies[name]
-	if !ok {
+	if s.guard.Model == "" {
+		dup, review = DefaultThresholdDuplicate, DefaultThresholdReview
+		if ok && p.Guard.ThresholdDuplicate != nil {
+			dup = *p.Guard.ThresholdDuplicate
+		}
+		if ok && p.Guard.ThresholdReview != nil {
+			review = *p.Guard.ThresholdReview
+		}
 		return dup, review
 	}
-	if p.Guard.ThresholdDuplicate != nil {
-		dup = *p.Guard.ThresholdDuplicate
+	c := s.guard.Calibration
+	if c == nil {
+		return uncalibratedThreshold, uncalibratedThreshold
 	}
-	if p.Guard.ThresholdReview != nil {
-		review = *p.Guard.ThresholdReview
+	dup, review = c.ThresholdDuplicate, c.ThresholdReview
+	if t, has := c.Types[name]; has {
+		if t.ThresholdDuplicate != nil {
+			dup = *t.ThresholdDuplicate
+		}
+		if t.ThresholdReview != nil {
+			review = *t.ThresholdReview
+		}
+	}
+	if ok && p.Guard.ThresholdsModel == s.guard.Model {
+		if p.Guard.ThresholdDuplicate != nil {
+			dup = *p.Guard.ThresholdDuplicate
+		}
+		if p.Guard.ThresholdReview != nil {
+			review = *p.Guard.ThresholdReview
+		}
 	}
 	return dup, review
 }

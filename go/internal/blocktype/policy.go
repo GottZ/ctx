@@ -185,6 +185,13 @@ type GuardPolicy struct {
 	// Per-type thresholds; nil = global defaults 0.98/0.92.
 	ThresholdDuplicate *float64
 	ThresholdReview    *float64
+	// ThresholdsModel is the embedding model the thresholds above were set
+	// under: the registry row's stamp (metadata.embed_model, migration 202),
+	// written with them by the type write paths. Not part of the config
+	// envelope — an older binary decodes the row's config strictly and must
+	// not meet a key it does not know. A bound Set (BindGuard) counts the
+	// thresholds only for this model.
+	ThresholdsModel string
 }
 
 // DreamPolicy — participation in the dream loop. Linkable acts on BOTH sides

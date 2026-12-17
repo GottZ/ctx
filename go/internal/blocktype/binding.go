@@ -1,6 +1,8 @@
 package blocktype
 
 import (
+	"bytes"
+	"encoding/json"
 	"sort"
 
 	"github.com/GottZ/ctx/internal/embedmigration"
@@ -43,4 +45,80 @@ func ShippedGuardCalibration() *embedmigration.GuardCalibration {
 		}
 	}
 	return c
+}
+
+// GuardBinding is the serving model and its guard calibration, as one guard
+// batch, one verdict pass or one verify report reads them
+// (embedmigration.ReadServing).
+type GuardBinding struct {
+	// Model is the model whose vectors the serving column holds; "" = no
+	// model is named (no pointer): the thresholds resolve as before 202.
+	Model string
+	// Calibration is Model's guard calibration; nil = it has none.
+	Calibration *embedmigration.GuardCalibration
+}
+
+// uncalibratedThreshold is what a Set bound to a model without calibration
+// resolves every threshold to: above every cosine, so a check against it
+// finds neither a duplicate nor a pair to review. The consumers do not get
+// that far — they ask GuardCalibrated first and decide nothing — this is the
+// floor under a consumer that forgets.
+const uncalibratedThreshold = 2.0
+
+// BindGuard returns the Set bound to the serving model: GuardThresholds then
+// resolves through b. A new Set sharing every precomputed list; the receiver,
+// a snapshot shared with every other holder, is not changed.
+func (s *Set) BindGuard(b GuardBinding) *Set {
+	c := *s
+	c.guard = b
+	return &c
+}
+
+// GuardCalibrated reports whether the guard may decide on this Set: no model
+// is named, or the named one has a calibration. A model without calibration
+// never leads to an automatic archive — the guard batch and the verdict pass
+// leave their blocks waiting until an operator writes one.
+func (s *Set) GuardCalibrated() bool {
+	return s.guard.Model == "" || s.guard.Calibration != nil
+}
+
+// GuardServingModel is the model the Set is bound to; "" when none is named.
+func (s *Set) GuardServingModel() string { return s.guard.Model }
+
+// GuardUnboundTypes names the types whose own thresholds do not count on this
+// Set: set under another model than the bound one (or before any was named).
+// Sorted; nil without a named model. For the guard's log line.
+func (s *Set) GuardUnboundTypes() []string {
+	if s.guard.Model == "" {
+		return nil
+	}
+	var out []string
+	for name, p := range s.policies {
+		if (p.Guard.ThresholdDuplicate != nil || p.Guard.ThresholdReview != nil) && p.Guard.ThresholdsModel != s.guard.Model {
+			out = append(out, name)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// NamesGuardThresholds reports whether a type write's config — the request's
+// own part, before it is merged over the stored one — names
+// guard.threshold_duplicate or guard.threshold_review, with a value or null.
+// Such a write sets the thresholds under the serving model and stamps the
+// row with it (store.CreateBlockType, store.UpdateBlockType); a write that
+// leaves them out keeps the stamp, so changing a damping factor after a
+// cutover does not carry another model's thresholds over. A config that is
+// not a JSON object names nothing (DecodePolicy refuses it anyway).
+func NamesGuardThresholds(raw []byte) bool {
+	var env struct {
+		Guard map[string]json.RawMessage `json:"guard"`
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	if err := dec.Decode(&env); err != nil {
+		return false
+	}
+	_, dup := env.Guard["threshold_duplicate"]
+	_, rev := env.Guard["threshold_review"]
+	return dup || rev
 }
