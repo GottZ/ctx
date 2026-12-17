@@ -117,7 +117,11 @@ const verdictLinksShown = 8
 // flag. A pick holds a share for each: verdictDeferredShare of the limit for
 // the deferred, the rest for the fresh. A share binds only while both groups
 // compete for it: what one group leaves of its share goes to the other, so a
-// pick is full whenever enough blocks wait. In one order — fewest tries
+// pick is full whenever enough blocks wait. From a batch of two on, a steady
+// inflow of fresh blocks therefore never keeps a due deferred block from its
+// next try — a pass finishes its pick (issue #673: the scheduler waits for
+// a gap before a block, it does not cut the pass); a pick of one holds no
+// share and takes a fresh block first. In one order — fewest tries
 // first, as before #645's follow-up — every fresh block went before every
 // deferred one: with a steady inflow of a batch of fresh blocks a deferred
 // block whose pause had long ended was never picked again, during a mass
@@ -1003,6 +1007,10 @@ const (
 	// counted (review C3 of #635, round 3; F2 of its follow-up), but it
 	// doubles the pause as a wait (DeferVerdict).
 	VerdictDeferNoBackend VerdictDeferReason = "no_backend"
+	// VerdictDeferPreempted: the dispatcher took the call's unit for
+	// interactive work while the model answered (issue #673). Written by
+	// PreemptVerdict alone: neither an attempt nor a wait.
+	VerdictDeferPreempted VerdictDeferReason = "preempted"
 )
 
 // DeferVerdict leaves a block waiting and pauses it (review M5): the model
@@ -1050,6 +1058,32 @@ func DeferVerdict(ctx context.Context, q pgxdb.Execer, blockID string, base time
 		WHERE id = $1::uuid AND guard_status = 'needs_review' AND NOT is_archived`,
 		blockID, base.String(), verdictPauseMax.String(), string(reason), verdictPauseDoublings, VerdictAttemptsMax, counted, verdictWaitsMax); err != nil {
 		return fmt.Errorf("guard: defer verdict: %w", err)
+	}
+	return nil
+}
+
+// PreemptVerdict leaves a block waiting after a call the dispatcher
+// preempted for interactive work (issue #673): it writes the reason
+// (VerdictDeferPreempted) and a pause of exactly pause, and no count. Not an
+// attempt — the block is not at fault, and counted, sixteen preempts on a
+// busy instance used a healthy block up for good — and not a wait either:
+// DeferVerdict doubles every later pause by attempts and waits together, so
+// a few preempts would have stretched the pause after the block's next real
+// failure to hours. The pause is fixed, never doubled: the block keeps its
+// counts and its group in the pick (#675: a fresh block stays fresh, a
+// deferred one deferred) and its flag time, so without a pause a block that
+// keeps being preempted — a long text, many candidates, steady load on a
+// target with preempt_background — would head its group in every pass, and
+// with guard.verdict_batch = 1 hold the whole queue. A block no longer
+// waiting is left alone.
+func PreemptVerdict(ctx context.Context, q pgxdb.Execer, blockID string, pause time.Duration) error {
+	if _, err := q.Exec(ctx, `UPDATE context_blocks
+		SET metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object(
+			'guard_verdict_deferred', $2::text,
+			'guard_verdict_retry_at', to_char((now() + $3::interval) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"'))
+		WHERE id = $1::uuid AND guard_status = 'needs_review' AND NOT is_archived`,
+		blockID, string(VerdictDeferPreempted), pause.String()); err != nil {
+		return fmt.Errorf("guard: preempt verdict: %w", err)
 	}
 	return nil
 }

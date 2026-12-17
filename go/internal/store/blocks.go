@@ -372,8 +372,15 @@ type GuardStats struct {
 	// VerdictExhausted counts the blocks that wait for the LLM verdict with
 	// their attempts used up (GuardVerdictExhaustedSQL); NeedsReview
 	// includes them.
-	VerdictExhausted int        `json:"verdict_exhausted"`
-	WriteLogEntries  int        `json:"write_log_entries"`
+	VerdictExhausted int `json:"verdict_exhausted"`
+	// VerdictWaiting counts the blocks that still wait for the LLM verdict
+	// (issue #673): needs_review, not exhausted, no person's resolution. It
+	// reads the flag, the attempts and the resolution only, so it includes
+	// the blocks inside a retry pause and those the pass cannot take yet (no
+	// current vector, a vector of another model than the serving one, a type
+	// whose check is off). NeedsReview includes them.
+	VerdictWaiting  int        `json:"verdict_waiting"`
+	WriteLogEntries int        `json:"write_log_entries"`
 	LastGuardAt     *time.Time `json:"last_guard_at"`
 }
 
@@ -3491,13 +3498,19 @@ func GetGuardStats(ctx context.Context, pool *pgxpool.Pool, readScopes []string)
 	if err != nil {
 		return nil, fmt.Errorf("store: guard stats: %w", err)
 	}
-	// The exhausted blocks are needs_review: the statement reads the waiting
-	// blocks of the read scopes (idx_guard_status), not the store — under
-	// guard.verdict=llm the queue the verdict pass works off.
-	if err := pool.QueryRow(ctx, `SELECT count(*)::int FROM context_blocks
-		WHERE guard_status = 'needs_review' AND NOT is_archived AND scope = ANY($1::text[])
-		  AND `+GuardVerdictExhaustedSQL("metadata"), readScopes).Scan(&gs.VerdictExhausted); err != nil {
-		return nil, fmt.Errorf("store: guard stats: verdict exhausted: %w", err)
+	// The exhausted and the waiting blocks are needs_review: the statement
+	// reads the waiting blocks of the read scopes (idx_guard_status), not the
+	// store — under guard.verdict=llm the queue the verdict pass works off.
+	// Waiting reads the flag, the attempts and a person's resolution only
+	// (GuardStats.VerdictWaiting), not the rest of the pick's predicate.
+	if err := pool.QueryRow(ctx, `SELECT
+			count(*) FILTER (WHERE `+GuardVerdictExhaustedSQL("metadata")+`)::int,
+			count(*) FILTER (WHERE NOT (`+GuardVerdictExhaustedSQL("metadata")+`)
+			                   AND NOT (COALESCE(metadata, '{}'::jsonb) ? 'guard_resolution'))::int
+		  FROM context_blocks
+		WHERE guard_status = 'needs_review' AND NOT is_archived AND scope = ANY($1::text[])`, readScopes).
+		Scan(&gs.VerdictExhausted, &gs.VerdictWaiting); err != nil {
+		return nil, fmt.Errorf("store: guard stats: verdict queue: %w", err)
 	}
 	return gs, nil
 }

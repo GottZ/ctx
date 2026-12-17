@@ -108,6 +108,11 @@ const (
 	guardVerdictStalePause = 2 * time.Minute
 	// guardVerdictTimeout bounds one call.
 	guardVerdictTimeout = 5 * time.Minute
+	// guardVerdictPreemptPause is the fixed pause after a call the
+	// dispatcher preempted for interactive work (guard.PreemptVerdict, issue
+	// #673): two passes, so a block that keeps being preempted lets the
+	// blocks behind it go first, never longer — the block is not at fault.
+	guardVerdictPreemptPause = 2 * time.Minute
 )
 
 // GuardVerdictOptions are the pass's settings (guard.verdict_*,
@@ -115,11 +120,20 @@ const (
 // live blocks is searched exactly for candidates).
 type GuardVerdictOptions struct {
 	Batch, Candidates, EfSearch, ExactMaxCandidates int
+	// Gap, when set, is asked before each block whether the pass may go on
+	// (issue #673): the scheduler waits there for a gap in interactive demand
+	// where the dispatcher does not hold background calls at their targets.
+	// false ends the pass; the blocks it did not reach stay as they were. The
+	// pick answers its deferred blocks last (#675), so a Gap that ends passes
+	// under load leaves them out: the scheduler's answers false only for the
+	// key switched off and for a shutdown.
+	Gap func(context.Context) bool
 }
 
-// GuardVerdictStats count one pass.
+// GuardVerdictStats count one pass. Preempted counts the blocks whose call
+// the dispatcher took for interactive work; they are among Deferred.
 type GuardVerdictStats struct {
-	Picked, Archived, Kept, Deferred, Stale int
+	Picked, Archived, Kept, Deferred, Stale, Preempted int
 }
 
 // RunGuardVerdicts gives the verdict on up to opts.Batch waiting blocks within
@@ -129,9 +143,13 @@ type GuardVerdictStats struct {
 // failed to read the pair or to write the verdict — stays waiting and
 // visible, counted and paused with its reason (guard.DeferVerdict, review B5
 // of #635, round 2: every one of these ways out pauses, so no pass after it
-// asks the model about the block at once). Only a shutdown (ctx done) leaves
-// a block as it was. Errors of one block never stop the pass; the error
-// return is for the pick and the shutdown only.
+// asks the model about the block at once). A call the dispatcher preempted
+// for interactive work is neither an attempt nor a wait (issue #673,
+// guard.PreemptVerdict): the block keeps its counts and waits a fixed two
+// minutes. Only a shutdown (ctx done) leaves a block as it was,
+// and so do the blocks after opts.Gap ended the pass. Errors of one block
+// never stop the pass; the error return is for the pick and the shutdown
+// only.
 func RunGuardVerdicts(ctx context.Context, pool *pgxpool.Pool, r *Router, set *blocktype.Set, scopes []string, opts GuardVerdictOptions) (GuardVerdictStats, error) {
 	var st GuardVerdictStats
 	if set == nil || r == nil {
@@ -153,6 +171,9 @@ func RunGuardVerdicts(ctx context.Context, pool *pgxpool.Pool, r *Router, set *b
 		if err := ctx.Err(); err != nil {
 			return st, err
 		}
+		if opts.Gap != nil && !opts.Gap(ctx) {
+			return st, ctx.Err()
+		}
 		if bound, err = bindVerdictSet(ctx, pool, set); err != nil || !bound.GuardCalibrated() || !bound.GuardTypesCurrent() {
 			return st, err
 		}
@@ -167,6 +188,16 @@ func RunGuardVerdicts(ctx context.Context, pool *pgxpool.Pool, r *Router, set *b
 			st.Archived++
 		case ctx.Err() != nil:
 			return st, ctx.Err() // shutdown: no attempt is counted against the block
+		case errors.Is(err, errVerdictPreempted):
+			// Interactive work took the call's unit (issue #673): neither an
+			// attempt nor a wait, whatever an earlier call of the block asked;
+			// a fixed short pause (guard.PreemptVerdict).
+			st.Deferred++
+			st.Preempted++
+			slog.Info("dream: guard verdict preempted for interactive work", "block_id", id)
+			if err := guard.PreemptVerdict(ctx, pool, id, guardVerdictPreemptPause); err != nil {
+				slog.Error("dream: guard verdict: reason not written", "block_id", id, "reason", string(guard.VerdictDeferPreempted), "error", err)
+			}
 		case errors.Is(err, guard.ErrVerdictStale):
 			st.Stale++
 			deferVerdict(ctx, pool, id, guardVerdictStalePause, guard.VerdictDeferStale, counted, err)
@@ -319,8 +350,13 @@ type verdictAsked bool
 
 // modelAsked reports whether a model may have got the call: an attempt
 // that ended in an answer (ok), a timeout, a server fault (the server ran
-// the request, the failover doctrine's own reading of a 500), or an abort
-// after admission (preempted, reaped). A refused connection, an answer 401,
+// the request, the failover doctrine's own reading of a 500), or a lease the
+// reaper ended past the call's own timeout and grace (reaped: the model had
+// the call for longer than any answer may take, a timeout by another
+// hand). A call the dispatcher preempted for interactive work is no attempt
+// (issue #673, errVerdictPreempted): the block is not at fault — on an
+// instance that answers queries all the time it would be used up by load
+// alone. A refused connection, an answer 401,
 // 403, 404 or 400, a rate limit, a gateway error or a busy backend reached
 // no model (review F2 of the C1–C6 wave: they counted, and nine days of a
 // wrong key used a block up); nor did a row skipped for want of a model, a
@@ -341,8 +377,17 @@ var verdictAskedClasses = map[string]bool{
 	backends.ClassOK.String():          true,
 	backends.ClassTimeout.String():     true,
 	backends.ClassServerFault.String(): true,
-	llmlog.AbortPreempted:              true,
 	llmlog.AbortReaped:                 true,
+}
+
+// errVerdictPreempted: the dispatcher took the call's unit for interactive
+// work while the model answered (the walk's last attempt is preempted).
+var errVerdictPreempted = errors.New("dream: guard verdict: the call was preempted for interactive work")
+
+// preemptedWalk reports whether a failed walk ended with the dispatcher
+// preempting its attempt (llm.ChatChainVia makes such an attempt terminal).
+func preemptedWalk(attempts []llm.ChainAttempt) bool {
+	return len(attempts) > 0 && attempts[len(attempts)-1].Class == llmlog.AbortPreempted
 }
 
 // chainSent reports whether a chain walk tried a backend at all (an attempt
@@ -550,6 +595,9 @@ func askVerdict(ctx context.Context, pool *pgxpool.Pool, r *Router, n, c *guard.
 	}
 	if rejected {
 		return verdictAnswer{}, fmt.Errorf("%w: %w", errVerdictRejected, err)
+	}
+	if err != nil && preemptedWalk(attempts) {
+		return verdictAnswer{}, fmt.Errorf("%w: %w", errVerdictPreempted, err)
 	}
 	if err != nil {
 		return verdictAnswer{}, fmt.Errorf("dream: guard verdict: %w", err)

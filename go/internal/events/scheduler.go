@@ -34,10 +34,19 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-const (
-	// guardInterval is the fallback interval for guard checks.
-	guardInterval = 60 * time.Second
+// guardInterval is the fallback interval for guard checks. A var, not a
+// const, for the dreamYieldWait reason: the guard arm's demand gate (issue
+// #673) is observable in the scheduler's own loop only on a short tick.
+var guardInterval = 60 * time.Second
 
+// guardYieldWait is how soon the guard arm looks again after interactive
+// demand turned a pending batch away, and how often a verdict pass in the
+// dispatcher's fallback looks for a gap (issue #673): the dreamYieldWait
+// cadence, in a var of its own so the gate suite shortens it without writing
+// a value that unjoined arms of an earlier test's loop still read.
+var guardYieldWait = 2 * time.Second
+
+const (
 	// digestDebounce is the debounce duration after last write before running digest.
 	digestDebounce = 60 * time.Second
 
@@ -325,6 +334,14 @@ type Scheduler struct {
 	lastWriteAt   time.Time
 	guardPending  bool
 	digestPending bool
+	// guardDemandTurns counts the turns interactive demand turned a pending
+	// guard batch away since it last ran, from guardDemandSince (issue #673):
+	// the stretch is logged once, when the batch runs (runGuard).
+	guardDemandTurns int64
+	guardDemandSince time.Time
+	// verdictInterval overrides guardVerdictInterval for the gate suite
+	// (verdictEvery); 0 in production.
+	verdictInterval time.Duration
 	// writeGen counts the block writes the digest reads (NotifyBlockWrite,
 	// NotifyWrite): the corpus state a held digest failed in (digestHold,
 	// issue #518). A write of the digest's own topic map does not count.
@@ -1054,13 +1071,7 @@ func (s *Scheduler) Run(ctx context.Context) {
 			return
 
 		case <-guardTicker.C:
-			s.mu.Lock()
-			pending := s.guardPending
-			s.mu.Unlock()
-
-			if pending {
-				s.runGuard(ctx)
-			}
+			guardTicker.Reset(s.guardTick(ctx))
 
 		case <-digestTicker.C:
 			s.digestTick(ctx)
@@ -1993,14 +2004,49 @@ func (s *Scheduler) runPendingWriteEviction(ctx context.Context) {
 		}, "retention_hours", hours)
 }
 
-// runGuard executes a guard batch, yielding if queries are active.
-func (s *Scheduler) runGuard(ctx context.Context) {
+// guardTick is one turn of the guard arm on the scheduler's loop (Run): a
+// batch when a write left the guard pending. It returns the wait until the
+// next turn — guardInterval, or guardYieldWait while interactive demand turns
+// a pending batch away (issue #673): with one look per minute, an instance
+// whose queries came back to back met one at every tick, and new blocks went
+// unchecked for as long as the queries lasted. The look stays a read of the
+// demand, never a wait, so the loop's other arms (digest, inbox, janitors)
+// keep their ticks; a batch that ran, or deferred its blocks for a lock
+// (#555), comes back a whole guardInterval later as before.
+func (s *Scheduler) guardTick(ctx context.Context) time.Duration {
+	s.mu.Lock()
+	pending := s.guardPending
+	s.mu.Unlock()
+	if pending && !s.runGuard(ctx) {
+		return guardYieldWait
+	}
+	return guardInterval
+}
+
+// runGuard executes a guard batch unless interactive demand stands; it
+// reports false when the demand turned it away (guardTick looks again soon).
+// A stretch of such turns is logged once, at info, when the batch runs.
+func (s *Scheduler) runGuard(ctx context.Context) (ran bool) {
 	defer guardPanic("guard")
 
-	// Demand interruption: wait if interactive demand is present.
-	if demand := s.interactiveDemand(); demand > 0 {
-		slog.Debug("scheduler: guard deferred, interactive demand", "count", demand)
-		return
+	// Demand interruption: the batch is database work of the whole store's
+	// new blocks, and queries come first.
+	if s.interactiveDemand() > 0 {
+		s.mu.Lock()
+		if s.guardDemandTurns == 0 {
+			s.guardDemandSince = time.Now()
+		}
+		s.guardDemandTurns++
+		s.mu.Unlock()
+		return false
+	}
+	ran = true // a panic below ends the turn like a run: no quick look again
+	s.mu.Lock()
+	turns, since := s.guardDemandTurns, s.guardDemandSince
+	s.guardDemandTurns = 0
+	s.mu.Unlock()
+	if turns > 0 {
+		slog.Info("scheduler: guard batch runs after interactive demand turned it away", "turns", turns, "since", since)
 	}
 
 	// Stamp the actual-run marker PAST the demand defer (MW12/§4.5): a deferred
@@ -2014,16 +2060,16 @@ func (s *Scheduler) runGuard(ctx context.Context) {
 	// run with a stale policy.
 	if s.blocktypes == nil {
 		slog.Error("scheduler: guard batch skipped — block-type registry not wired")
-		return
+		return ran
 	}
 	search := s.cfg.Snapshot().GuardSearch() //nolint:forbidigo // MT 06 background: the guard batch is ONE process-wide run over every tenant's blocks; how it searches is global-only (#381).
 	processed, deferred, err := guard.RunGuardBatchDeferring(ctx, s.pool, s.blocktypes.Snapshot(), guardBatchLimit, search)
 	if err != nil {
 		if ctx.Err() != nil {
-			return
+			return ran
 		}
 		slog.Error("scheduler: guard batch error", "error", err)
-		return
+		return ran
 	}
 
 	// A run that deferred a verdict (its block's neighbour held by a purge, a
@@ -2039,15 +2085,26 @@ func (s *Scheduler) runGuard(ctx context.Context) {
 	s.mu.Unlock()
 
 	slog.Info("scheduler: guard batch complete", "processed", processed, "deferred", deferred)
+	return ran
 }
 
 // guardVerdictInterval is the pause between two verdict passes.
 const guardVerdictInterval = 60 * time.Second
 
-// runGuardVerdictLoop runs a verdict pass every guardVerdictInterval until
-// shutdown.
+// verdictEvery is the scheduler's verdict interval: guardVerdictInterval, or
+// the gate suite's verdictInterval (issue #673) — a field, not a package
+// var: the verdict loop of a scheduler loop an earlier test started is not
+// joined, and it reads the interval.
+func (s *Scheduler) verdictEvery() time.Duration {
+	if s.verdictInterval > 0 {
+		return s.verdictInterval
+	}
+	return guardVerdictInterval
+}
+
+// runGuardVerdictLoop runs a verdict pass every verdictEvery until shutdown.
 func (s *Scheduler) runGuardVerdictLoop(ctx context.Context) {
-	t := time.NewTicker(guardVerdictInterval)
+	t := time.NewTicker(s.verdictEvery())
 	defer t.Stop()
 	for {
 		select {
@@ -2063,22 +2120,60 @@ func (s *Scheduler) runGuardVerdictLoop(ctx context.Context) {
 // background tenant: that tenant's window of scopes, its router — the dream
 // role's chain filtered to the backends the tenant may reach, its scope
 // sensitivity floor — and the BASE block-type registry the guard batch
-// flagged by. It yields to interactive demand like the guard batch, and does
-// nothing while guard.verdict is off. A pass that judges nothing costs one
-// pick query per tenant.
+// flagged by. It does nothing while guard.verdict is off. A pass that judges
+// nothing costs one pick query per tenant.
+//
+// Interactive demand (issue #673): the pass used to look once per tick and
+// return for the whole tick when a request was in the house, so an instance
+// that answered queries all the time judged nothing. Now verdictGap decides,
+// before the pass and before each block: under an enforcing dispatcher the
+// pass goes on and its calls wait at their target; otherwise it waits for a
+// gap within its interval, and a pass whose interval passes without one is
+// skipped — counted (guard.NoteVerdictPassSkipped, guard-stats) and logged
+// once per stretch, at info, when the next pass starts. A pass that started
+// waits for a gap before each block without a bound and finishes its pick.
 func (s *Scheduler) runGuardVerdicts(ctx context.Context) {
 	defer guardPanic("guard verdict")
 	base := s.cfg.Snapshot() //nolint:forbidigo // MT 06 background: guard.verdict* and guard.ef_search are global-only; the per-tenant parts come from SnapshotForTenant below.
 	if base.Guard.Verdict != guard.VerdictLLM || s.blocktypes == nil {
+		guard.NoteVerdictPassOff()
 		return
 	}
-	if demand := s.interactiveDemand(); demand > 0 {
-		slog.Debug("scheduler: guard verdict deferred, interactive demand", "count", demand)
+	if !s.verdictGap(ctx, s.verdictEvery()) {
+		if ctx.Err() == nil {
+			guard.NoteVerdictPassSkipped(time.Now())
+		}
 		return
+	}
+	if skipped, since := guard.NoteVerdictPass(time.Now()); skipped > 0 {
+		slog.Info("scheduler: guard verdict pass runs after skipped passes, interactive demand",
+			"skipped", skipped, "since", since)
 	}
 	set := s.blocktypes.Snapshot()
 	opts := dream.GuardVerdictOptions{Batch: base.Guard.VerdictBatch, Candidates: base.Guard.VerdictCandidates, EfSearch: base.Guard.EfSearch,
 		ExactMaxCandidates: base.Guard.ExactMaxCandidates}
+	// Before each block: the key switched off ends the pass (a pass can wait
+	// long at its target), and in the fallback the pass waits for a gap — for
+	// as long as it takes, as a call waits at its target under an enforcing
+	// dispatcher. A pass that has picked finishes its pick: the pick answers
+	// the deferred blocks it holds a quarter for (the guard package's share,
+	// #675) after the fresh ones, so a pass cut by its wait would leave
+	// exactly them out, and under interactive load that kept cutting passes a
+	// due deferred block was never judged again.
+	opts.Gap = func(ctx context.Context) bool {
+		on := func() bool {
+			return s.cfg.Snapshot().Guard.Verdict == guard.VerdictLLM //nolint:forbidigo // MT 06 background: guard.verdict is global-only.
+		}
+		for on() {
+			if s.verdictGap(ctx, s.verdictEvery()) {
+				return on() // the key read after the wait, not only before it
+			}
+			if ctx.Err() != nil {
+				return false
+			}
+		}
+		return false
+	}
 	for _, bt := range s.backgroundTenantsFn(ctx) {
 		if ctx.Err() != nil {
 			return
@@ -2094,9 +2189,45 @@ func (s *Scheduler) runGuardVerdicts(ctx context.Context) {
 		}
 		if st.Picked > 0 {
 			slog.Info("scheduler: guard verdict pass", "tenant_scope", bt.scope, "picked", st.Picked,
-				"archived", st.Archived, "kept", st.Kept, "deferred", st.Deferred, "stale", st.Stale)
+				"archived", st.Archived, "kept", st.Kept, "deferred", st.Deferred, "stale", st.Stale, "preempted", st.Preempted)
 		}
 	}
+}
+
+// verdictGap reports whether the verdict pass may go on now (issue #673).
+//
+// Under an enforcing dispatcher at once: each call of the pass waits at its
+// target in a background lease, which the dispatcher admits the moment no
+// interactive request is in the house (the herald term, woken when demand
+// drops to zero — no gap is missed between two looks) and, on a target with
+// preempt_background, preempts for interactive work that has to wait for the
+// target; without it such work waits for the one call. A look of its own would
+// protect nothing the lease does not, and its sampling missed the gaps: the
+// pick is a read without a claim (unlike dream's PickBlock), so a pass whose
+// call waits at the target changes nothing meanwhile.
+//
+// Otherwise — the dispatcher switched off, its policy empty or not covering
+// every background target, so Acquire passes through and nothing holds the
+// call back — the pass waits here until no interactive request is in the
+// house, looking every guardYieldWait (the fallback loop of audit and dream),
+// for at most wait. false: wait passed without a gap, or ctx ended. Before
+// the pass a false skips it; before each block (opts.Gap) the pass waits on,
+// so a pass that found a gap does not run on through the requests that come
+// after it, and still finishes its pick.
+func (s *Scheduler) verdictGap(ctx context.Context, wait time.Duration) bool {
+	deadline := time.Now().Add(wait)
+	for !s.enforcing() && s.interactiveDemand() > 0 {
+		left := time.Until(deadline)
+		if left <= 0 {
+			return false
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(min(guardYieldWait, left)):
+		}
+	}
+	return ctx.Err() == nil
 }
 
 // runDreamLoop runs dream cycles continuously in its own goroutine.
