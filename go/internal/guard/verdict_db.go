@@ -669,18 +669,29 @@ func applyVerdictArchive(ctx context.Context, tx pgx.Tx, set *blocktype.Set, pla
 
 // verdictLinkSQL writes the verdict's link ($1 N, $2 C, $3 scope, $4 the
 // confidence, $5 metadata): pinned, so a dream batch's replace sweep keeps
-// it. An existing link of the pair keeps its relationship and confidence: a
-// pinned one (a person's, a declaration, the verdict's own) is left as it
-// is, a supersedes guess too (pinned, it would hide C); any other dream
-// link is pinned and marked as the verdict's (review F4 of the C1–C6 wave:
-// left unpinned, the next dream cycle without the pair swept the only link
-// away).
-const verdictLinkSQL = `INSERT INTO context_dream_links
+// it. A link the pair already has stays as it is when it is someone's
+// statement — pinned: a writer's declaration, a person's confirm, an earlier
+// verdict — or a supersedes guess (pinned, it would hide C). Any other row is
+// a dream guess, and the verdict takes it over as its own link (review F4 of
+// the C1–C6 wave, the form of #642): left unpinned, the next dream cycle
+// without the pair swept the only link away; pinned with the guess's
+// confidence (0.3), it stayed below the graph's gate (graph.min_confidence
+// 0.75) and showed nothing. The row becomes the verdict's topical link with
+// the verdict's probability, never lower than the guess had. The guess's
+// relationship goes: the verdict's probability is about an update or a
+// conflict, and carried over to a causal or factual guess it would turn an
+// unconfirmed claim into a strong one.
+const verdictLinkSQL = `INSERT INTO context_dream_links AS l
 		(source_block_id, target_block_id, relationship, confidence, raw_confidence, scope, metadata, pinned)
 	VALUES ($1::uuid, $2::uuid, 'topical', $4::real, $4::real, $3, $5::jsonb, true)
-	ON CONFLICT (source_block_id, target_block_id) DO UPDATE SET pinned = true,
-		metadata = COALESCE(context_dream_links.metadata, '{}'::jsonb) || EXCLUDED.metadata
-	WHERE NOT context_dream_links.pinned AND context_dream_links.relationship <> 'supersedes'`
+	ON CONFLICT (source_block_id, target_block_id) DO UPDATE SET
+		relationship = EXCLUDED.relationship,
+		confidence = GREATEST(l.confidence, EXCLUDED.confidence),
+		raw_confidence = GREATEST(l.raw_confidence, EXCLUDED.raw_confidence),
+		metadata = EXCLUDED.metadata,
+		pinned = true,
+		created_at = now()
+	WHERE NOT l.pinned AND l.relationship <> 'supersedes'`
 
 // applyVerdictKeep keeps N: links for the pairs that link, status clean.
 func applyVerdictKeep(ctx context.Context, tx pgx.Tx, set *blocktype.Set, plan VerdictPlan, scope, typeName string) error {

@@ -200,7 +200,9 @@ func judgeWaitingBlock(ctx context.Context, pool *pgxpool.Pool, r *Router, set *
 	if n == nil {
 		return guard.ErrVerdictStale
 	}
-	near, err := guard.VerdictNeighbours(ctx, pool, set, id, opts.Candidates+guardVerdictNeighbours, opts.EfSearch)
+	// The prompt shows guardVerdictNeighbours neighbours without the pair's
+	// candidate: one row more is all a pair can need (the form of #642).
+	near, err := guard.VerdictNeighbours(ctx, pool, set, id, guardVerdictNeighbours+1, opts.EfSearch)
 	if err != nil {
 		return err
 	}
