@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -22,9 +23,11 @@ import (
 // TestArchiveHoldsNoRequestOrHeader is the AST census of #677 (ENTWURF §E2):
 // no file of the call archive's packages names net/http's Request, Header
 // or Response. The tap's signature gives the recorder the wire, the path,
-// the body, the status, the response headers and the bytes read — never
-// the request, whose headers carry Authorization, a row's extra_headers and
-// the hop stamp. A file that names one of them is red here.
+// the body, the status, the response headers, the bytes read and the header
+// fields each request wrote (httpx.SentRequest, #697) — as name/value pairs,
+// never the request or an http.Header, so what the archive keeps is what
+// went on the wire and nothing a later change of the request could add. A
+// file that names one of them is red here.
 func TestArchiveHoldsNoRequestOrHeader(t *testing.T) {
 	root := filepath.Join("..") // internal/callarchive
 	fset := token.NewFileSet()
@@ -262,8 +265,16 @@ func TestFullQueueAndAccountLeaveTheCall(t *testing.T) {
 		if len(r.queue) != 1 || r.queue[0].complete || r.queue[0].resp != nil || !r.queue[0].teeOff {
 			t.Fatalf("queued row: %d rows; want one incomplete row without the response", len(r.queue))
 		}
-		if used := r.account.used.Load(); used != int64(len(body)) {
-			t.Errorf("account holds %d B, want only the request's %d", used, len(body))
+		q := r.queue[0]
+		want := int64(len(body)) + pairBytes(q.headers)
+		for _, rq := range q.sent {
+			want += int64(len(rq.Method)+len(rq.Target)) + pairBytes(rq.Header)
+		}
+		if len(q.sent) != 1 || len(q.headers) == 0 {
+			t.Fatalf("queued row: %d requests, %d response headers — want the request and the answer's headers", len(q.sent), len(q.headers))
+		}
+		if used := r.account.used.Load(); used != want {
+			t.Errorf("account holds %d B, want the request's %d and the headers' %d", used, len(body), want-int64(len(body)))
 		}
 	})
 }
@@ -365,5 +376,86 @@ func TestWriterPanicLosesTheRowNotTheProcess(t *testing.T) {
 	}
 	if s := r.Stats(); s.Failed != 1 || s.Recorded != 0 {
 		t.Errorf("stats %+v, want 1 failed", s)
+	}
+}
+
+// TestRowHeadersAtEachLevel (#697): the level of archive.headers applied to
+// one attempt's headers. all keeps every header with its value and names the
+// credential-carrying ones; no-credentials keeps every header in its place,
+// null for the value of each credential-carrying one, and names them; none
+// keeps nothing. An empty or unknown level reads as all, the default.
+func TestRowHeadersAtEachLevel(t *testing.T) {
+	sent := []httpx.SentRequest{
+		{Method: "POST", Target: "/v1/old", Header: [][2]string{{"Host", "b:1"}, {"Authorization", "Bearer sk-1"}, {"X-Title", "ctx"}}},
+		{Method: "POST", Target: "/v1/new", Header: [][2]string{{"Host", "b:1"}, {"Authorization", "Bearer sk-1"},
+			{"Anthropic-Version", "2023-06-01"}, {"X-Api-Key", "sk-2"}, {"Ctx-Hop", "v1.tok"}, {"X-Upstream-Token", "t"}, {"Cookie", "a=1"}}},
+	}
+	resp := [][2]string{{"Content-Type", "application/json"}, {"Set-Cookie", "s=1"}, {"Set-Cookie", "t=2"}, {"Retry-After", "3"}}
+	for _, c := range []struct {
+		level, want          string
+		credential, withheld []string
+		request, response    string
+	}{
+		{"all", "all", []string{"Authorization", "Cookie", "Set-Cookie", "X-Api-Key", "X-Upstream-Token"}, nil,
+			`[{"method":"POST","target":"/v1/old","headers":[["Host","b:1"],["Authorization","Bearer sk-1"],["X-Title","ctx"]]},` +
+				`{"method":"POST","target":"/v1/new","headers":[["Host","b:1"],["Authorization","Bearer sk-1"],["Anthropic-Version","2023-06-01"],["X-Api-Key","sk-2"],["Ctx-Hop","v1.tok"],["X-Upstream-Token","t"],["Cookie","a=1"]]}]`,
+			`{"Content-Type":["application/json"],"Retry-After":["3"],"Set-Cookie":["s=1","t=2"]}`},
+		{"", "all", []string{"Authorization", "Cookie", "Set-Cookie", "X-Api-Key", "X-Upstream-Token"}, nil, "", ""},
+		{"redacted", "all", []string{"Authorization", "Cookie", "Set-Cookie", "X-Api-Key", "X-Upstream-Token"}, nil, "", ""},
+		{"no-credentials", "no-credentials", nil, []string{"Authorization", "Cookie", "Set-Cookie", "X-Api-Key", "X-Upstream-Token"},
+			`[{"method":"POST","target":"/v1/old","headers":[["Host","b:1"],["Authorization",null],["X-Title","ctx"]]},` +
+				`{"method":"POST","target":"/v1/new","headers":[["Host","b:1"],["Authorization",null],["Anthropic-Version","2023-06-01"],["X-Api-Key",null],["Ctx-Hop","v1.tok"],["X-Upstream-Token",null],["Cookie",null]]}]`,
+			`{"Content-Type":["application/json"],"Retry-After":["3"],"Set-Cookie":null}`},
+		{"none", "none", nil, nil, "", ""},
+	} {
+		h := rowHeaders(c.level, sent, resp)
+		if h.level != c.want || !slices.Equal(h.credential, c.credential) || !slices.Equal(h.withheld, c.withheld) {
+			t.Errorf("%q: level %q credential %v withheld %v, want %q %v %v", c.level, h.level, h.credential, h.withheld, c.want, c.credential, c.withheld)
+		}
+		if c.request != "" && string(h.request) != c.request {
+			t.Errorf("%q: request_headers\n\t%s\nwant\n\t%s", c.level, h.request, c.request)
+		}
+		if c.response != "" && string(h.response) != c.response {
+			t.Errorf("%q: headers %s, want %s", c.level, h.response, c.response)
+		}
+		if c.want == "none" && (h.request != nil || h.response != nil) {
+			t.Errorf("none kept headers: %s %s", h.request, h.response)
+		}
+	}
+	if h := rowHeaders("all", nil, nil); h.request != nil || h.response != nil || h.credential != nil {
+		t.Errorf("an attempt without headers: %+v", h)
+	}
+}
+
+// TestHeadersThatDoNotFitLoseTheRow (#697): the headers of an attempt are
+// booked against the memory account like its bodies; a row whose headers
+// find no room is not written (tee_off_memory) and gives back what it
+// booked — the recorder leaves no header out on its own.
+func TestHeadersThatDoNotFitLoseTheRow(t *testing.T) {
+	pol := testPolicy()
+	body := []byte(`{"messages":[]}`)
+	srv := serve(t, []byte(`{}`))
+	for _, room := range []int64{int64(len(body)) + 8, int64(len(body)) + 64<<10} {
+		r := New(Options{Policy: func() Policy { return pol }, AccountBytes: room, MaxQueue: 4, Slots: 1})
+		r.running = 1 // keep a written row in the queue to look at it
+		Install(r)
+		got := doCall(t, callarchive.WithCall(context.Background(), testCall("s1")), srv.URL, body)
+		Install(nil)
+		if string(got) != "{}" {
+			t.Fatalf("the call got %q", got)
+		}
+		fits := room > int64(len(body))+8
+		if fits {
+			if len(r.queue) != 1 || len(r.queue[0].sent) != 1 || r.Stats().TeeOffMemory != 0 {
+				t.Errorf("room %d: queue %d tee_off_memory %d, want the row with its headers", room, len(r.queue), r.Stats().TeeOffMemory)
+			}
+			continue
+		}
+		if len(r.queue) != 0 || r.Stats().TeeOffMemory != 1 {
+			t.Errorf("room %d: queue %d tee_off_memory %d, want no row and one loss", room, len(r.queue), r.Stats().TeeOffMemory)
+		}
+		if used := r.account.used.Load(); used != 0 {
+			t.Errorf("room %d: the lost row left %d B on the account", room, used)
+		}
 	}
 }

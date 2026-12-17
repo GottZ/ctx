@@ -56,6 +56,7 @@ func archivePolicySource(cfg *config.Store) func() record.Policy {
 			PipelineShare:  c.Archive.PipelineShare,
 			RowsPerMinute:  c.Archive.RowsPerMinute,
 			RetentionDays:  c.Archive.RetentionDays,
+			Headers:        c.Archive.Headers,
 		}}
 		cache.Store(b)
 		return b.pol

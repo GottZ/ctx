@@ -32,6 +32,8 @@ type fakeAttempt struct {
 	read     int64
 	complete bool
 	done     bool
+	sent     []SentRequest
+	sentN    int // calls of Sent
 }
 
 func (t *fakeTap) Begin(_ context.Context, wire Wire, path string, body []byte) TapAttempt {
@@ -62,6 +64,11 @@ func (a *fakeAttempt) Response(status int, headers [][2]string) io.Writer {
 
 func (a *fakeAttempt) Done(read int64, complete bool) {
 	a.read, a.complete, a.done = read, complete, true
+}
+
+func (a *fakeAttempt) Sent(reqs []SentRequest) {
+	a.sent = reqs
+	a.sentN++
 }
 
 type writerFunc func([]byte) (int, error)
@@ -182,7 +189,7 @@ func TestTapErrorBodyAsRead(t *testing.T) {
 // as it came — headers no list names, the key a backend echoes, a value
 // with a tab, a header set twice with both values in their order — sorted
 // by name, so two equal answers give equal lists. The request's headers
-// never do (the signature has no place for them).
+// come separately (Sent, tap_sent_test.go).
 func TestTapPassesEveryResponseHeader(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Date", "Thu, 17 Dec 2026 12:00:00 GMT")

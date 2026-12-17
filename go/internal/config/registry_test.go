@@ -427,6 +427,7 @@ func TestRegistryEnvNamespace(t *testing.T) {
 		"archive.pipeline_share":  true,
 		"archive.rows_per_minute": true,
 		"archive.max_sensitivity": true,
+		"archive.headers":         true, // #697: which headers a row keeps — settings-only like every archive.* key
 	}
 	seen := map[string]string{}
 	for _, e := range registry() {

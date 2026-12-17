@@ -34,3 +34,30 @@ func TestValidateArchive(t *testing.T) {
 		})
 	}
 }
+
+// TestValidateArchiveHeaders is V78 for archive.headers (#697): one of the
+// three levels, trimmed and lowered in place; empty reads as all and is
+// written back; anything else is fatal.
+func TestValidateArchiveHeaders(t *testing.T) {
+	for _, c := range []struct {
+		in, want string
+		bad      bool
+	}{
+		{"", "all", false},
+		{"all", "all", false},
+		{" No-Credentials ", "no-credentials", false},
+		{"NONE", "none", false},
+		{"redacted", "redacted", true},
+		{"no_credentials", "no_credentials", true},
+	} {
+		cfg := &Config{}
+		cfg.Archive.Headers, cfg.Archive.PipelineShare = c.in, 0.6
+		got := validateArchive(cfg)
+		if c.bad != (len(got) == 1 && got[0].Field == "archive.headers" && got[0].Severity == SeverityError) || (!c.bad && len(got) != 0) {
+			t.Errorf("%q: issues %v, want bad=%v", c.in, got, c.bad)
+		}
+		if cfg.Archive.Headers != c.want {
+			t.Errorf("%q: written back as %q, want %q", c.in, cfg.Archive.Headers, c.want)
+		}
+	}
+}
