@@ -14,10 +14,11 @@ import (
 
 // RouteMark is what Pool.Chain knew about a row's health when it built the
 // chain: Cooled — the row is in a class cooldown and sorted behind every
-// row that is not (as before); SitsOut — the row's last attempt failed for
-// its health without a cooldown long enough to cool it (a 500, a timeout, a
+// row that is not (as before); SitsOut — an attempt failed for the row's
+// health without a cooldown long enough to cool it (a 500, a timeout, a
 // failure whose cooldown already ran out), and within its group it takes no
-// load until its sit-out window has passed (sitOutFor) or it succeeded.
+// load until its sit-out window has passed (sitOutFor) or it succeeded; a
+// request-specific failure after it (a bad request) changes neither.
 // Without the sit-out a row that fails fast would always show free units
 // and draw ever more requests onto itself.
 //

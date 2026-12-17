@@ -114,6 +114,58 @@ func TestBalancedFailedRowSitsOut(t *testing.T) {
 	}
 }
 
+// ageRow lets d pass for the health of row id: every instant it holds moves
+// back by d.
+func ageRow(p *Pool, id string, d time.Duration) {
+	p.healthM.Lock()
+	defer p.healthM.Unlock()
+	h := p.health[id]
+	for _, at := range []*time.Time{&h.cooldownUntil, &h.lastErrAt, &h.lastOK, &h.busyUntil, &h.sitOutUntil} {
+		if !at.IsZero() {
+			*at = at.Add(-d)
+		}
+	}
+}
+
+// A sit-out is the row's own state: a bad request that ends an attempt
+// already running on the row (or a fallback through it) says nothing about
+// the row's health and neither ends nor stretches the window the health
+// failure opened; only a success or the window's end does.
+func TestSitOutHoldsThroughALaterBadRequest(t *testing.T) {
+	p := seedPool([]Backend{embedRow("1", "a", 50, "m"), embedRow("2", "b", 50, "m")})
+	p.ReportFailure("1", ClassServerFault, 0) // health failure, no cooldown: sits out 30 s
+	p.ReportFailure("1", ClassBadRequest, 0)  // an attempt that was already running
+	chain, _ := p.Chain(RoleEmbed, SensPublic, "")
+	if chain[0].Name != "a" || !chain[0].Route.SitsOut || chain[0].Route.Cooled {
+		t.Fatalf("a after a 500 and a later bad request: %+v, want still sitting out", chain[0].Route)
+	}
+	if members, _ := Balanced(chain, 0, RoleEmbed, hasModel(RoleEmbed), ""); !slices.Equal(namesAt(chain, members), []string{"b"}) {
+		t.Fatalf("group = %v, want [b] while a sits out", namesAt(chain, members))
+	}
+	ageRow(p, "1", 20*time.Second)
+	if chain, _ = p.Chain(RoleEmbed, SensPublic, ""); !chain[0].Route.SitsOut {
+		t.Fatal("20 s after the 500 the sit-out of its 30-s window is over")
+	}
+	ageRow(p, "1", 11*time.Second)
+	if chain, _ = p.Chain(RoleEmbed, SensPublic, ""); chain[0].Route.SitsOut {
+		t.Fatal("the sit-out outlived the window of the 500 (a bad request must not stretch it)")
+	}
+	if s := p.Status()[0]; s.ConsecutiveFails != 2 || s.LastErrorClass != ClassBadRequest.String() {
+		t.Fatalf("status = fails %d, class %q; want the streak and the last class as before (2, bad_request)",
+			s.ConsecutiveFails, s.LastErrorClass)
+	}
+
+	p.ReportFailure("1", ClassTimeout, 0)
+	p.ReportFailure("1", ClassBadRequest, 0)
+	if chain, _ = p.Chain(RoleEmbed, SensPublic, ""); !chain[0].Route.SitsOut {
+		t.Fatal("a timeout and a later bad request: the sit-out ended early")
+	}
+	p.ReportSuccess("1")
+	if chain, _ = p.Chain(RoleEmbed, SensPublic, ""); chain[0].Route.SitsOut {
+		t.Fatal("a success did not end the sit-out")
+	}
+}
+
 // The sit-out ends by itself: 30 s after the first failure, doubled per
 // further failure up to the back-off cap.
 func TestSitOutWindow(t *testing.T) {
@@ -128,9 +180,7 @@ func TestSitOutWindow(t *testing.T) {
 	}
 	p := seedPool([]Backend{embedRow("1", "a", 50, "m"), embedRow("2", "b", 50, "m")})
 	p.ReportFailure("1", ClassTimeout, 0)
-	p.healthM.Lock()
-	p.health["1"].lastErrAt = time.Now().Add(-31 * time.Second)
-	p.healthM.Unlock()
+	ageRow(p, "1", 31*time.Second)
 	chain, _ := p.Chain(RoleEmbed, SensPublic, "")
 	if chain[0].Route.SitsOut {
 		t.Fatal("the sit-out outlived its window")

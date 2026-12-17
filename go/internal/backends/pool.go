@@ -65,6 +65,12 @@ type healthState struct {
 	// row is free. No failure: it touches neither the streak nor the
 	// cooldown nor the last error class (ReportFailure).
 	busyUntil time.Time
+	// sitOutUntil ends the sit-out (RouteMark.SitsOut): set by a failure
+	// about the row's health (sitsOutAfter) to its window (sitOutFor of the
+	// streak), cleared by a success. Its own state, not read off the last
+	// error class: a later request-specific failure (a bad request of an
+	// attempt already running on the row) neither ends nor stretches it.
+	sitOutUntil time.Time
 }
 
 // Profile is one row of context_disable_profiles (092, Web-UX U01-W1): a named,
@@ -921,8 +927,8 @@ func (p *Pool) PrimaryModel(role string) string {
 
 // routeMarks snapshots, under one health lock, the RouteMark of each of the
 // given backends at now: in cooldown; sitting out in its equal-priority
-// group (a last failure about the row's health, its window (sitOutFor) not
-// yet over, and no cooldown — a cooled row is sorted behind the others
+// group (the window a failure about the row's health opened, sitOutUntil,
+// not yet over, and no cooldown — a cooled row is sorted behind the others
 // anyway); busy (a busy answer's hint still running, whatever else holds).
 func (p *Pool) routeMarks(list []Backend, now time.Time) map[string]RouteMark {
 	marks := make(map[string]RouteMark, len(list))
@@ -937,8 +943,7 @@ func (p *Pool) routeMarks(list []Backend, now time.Time) map[string]RouteMark {
 		switch {
 		case h.cooldownUntil.After(now):
 			m.Cooled = true
-		case h.consecutiveFails > 0 && sitsOutAfter(h.lastErrClass) &&
-			now.Before(h.lastErrAt.Add(sitOutFor(h.consecutiveFails))):
+		case h.sitOutUntil.After(now):
 			m.SitsOut = true
 		}
 		m.Busy = h.busyUntil.After(now)
@@ -953,15 +958,18 @@ const failBackoffCap = 10 * time.Minute
 
 // ReportFailure records one failed attempt: class cooldown (doubled after
 // ≥3 consecutive fails up to 10 minutes — cheap backoff, no circuit breaker
-// state machine) and the sanitized error class. The doubling never shortens
-// a class cooldown longer than its cap (W02-11): billing and no_providers
-// keep their hour, auth its 15 minutes, a peer's spent quota its full
-// Retry-After (design/06 K-06-26). Full error strings (URLs, provider bodies)
-// exist in slog only — never here, never in status.
+// state machine), the sanitized error class and, for a failure about the
+// row's health (sitsOutAfter), the sit-out window (sitOutFor of the streak;
+// a request-specific failure leaves a running window as it is). The
+// doubling never shortens a class cooldown longer than its cap (W02-11):
+// billing and no_providers keep their hour, auth its 15 minutes, a peer's
+// spent quota its full Retry-After (design/06 K-06-26). Full error strings
+// (URLs, provider bodies) exist in slog only — never here, never in status.
 //
 // A busy answer (ClassBusy: a ctx peer refused admission) is no failure: it
 // sets the row's busy hint for its Retry-After (busyHintFor) and nothing
-// else — no streak, no cooldown, no error class (design/04 §4.4, F-W10).
+// else — no streak, no cooldown, no sit-out, no error class (design/04
+// §4.4, F-W10).
 func (p *Pool) ReportFailure(backendID string, class ErrClass, retryAfter time.Duration) {
 	if !class.Reports() {
 		// A loop or a cancel says nothing about the row (ErrClass.Reports):
@@ -982,6 +990,9 @@ func (p *Pool) ReportFailure(backendID string, class ErrClass, retryAfter time.D
 	h.consecutiveFails++
 	h.lastErrClass = class
 	h.lastErrAt = time.Now()
+	if sitsOutAfter(class) {
+		h.sitOutUntil = h.lastErrAt.Add(sitOutFor(h.consecutiveFails))
+	}
 	cd := class.Cooldown(retryAfter)
 	if h.consecutiveFails >= 3 && cd > 0 {
 		cd = max(cd, min(2*cd, failBackoffCap))
@@ -991,7 +1002,8 @@ func (p *Pool) ReportFailure(backendID string, class ErrClass, retryAfter time.D
 	}
 }
 
-// ReportSuccess clears the failure streak and stamps lastOK.
+// ReportSuccess clears the failure streak, the cooldown and the sit-out and
+// stamps lastOK.
 func (p *Pool) ReportSuccess(backendID string) {
 	p.healthM.Lock()
 	defer p.healthM.Unlock()
@@ -1002,6 +1014,7 @@ func (p *Pool) ReportSuccess(backendID string) {
 	}
 	h.consecutiveFails = 0
 	h.cooldownUntil = time.Time{}
+	h.sitOutUntil = time.Time{}
 	h.lastOK = time.Now()
 	// A self-loop mark is not touched here: a 2xx answer that names this
 	// instance is the proof itself, and its take-back reads the answer
