@@ -24,10 +24,11 @@ import (
 //     running leases. A tie goes to the target chosen least recently, so
 //     ties go round within each group of targets however the calls of
 //     several groups interleave (ahead).
-//  2. Otherwise the request waits where it is expected to wait least: of
-//     the lowest stage, the lowest (held + queued + weight) / slots, times
-//     the mean lease duration of the class there when every candidate has
-//     one. An in-house waiter (interactive, background) is admitted by
+//  2. Otherwise the request waits where it is expected to wait least: among
+//     the candidates that could admit it and whose queue has room for it
+//     (queueableLocked), of the lowest stage, the lowest (held + queued +
+//     weight) / slots, times the mean lease duration of the class there when
+//     every one of those candidates has one. An in-house waiter (interactive, background) is admitted by
 //     whichever of its targets frees a unit first (seatFreedLocked); an
 //     external waiter keeps the one target its wait budget was computed
 //     for.
@@ -232,18 +233,20 @@ func (d *Dispatcher) chooseLocked(ctx context.Context, cands []Candidate, class 
 
 // waitChoiceLocked is step 2 of the choice (no candidate has a unit free
 // now): of the candidates that could admit the request and whose queue has
-// room for it, the one of the lowest stage with the shortest expected wait;
-// -1 when there is none.
+// room for it (queueableLocked), the one of the lowest stage with the
+// shortest expected wait; -1 when there is none. The wait is timed when
+// every one of those candidates has a mean lease duration of the class: a
+// candidate the choice skips does not turn the timing off for the others.
 func (d *Dispatcher) waitChoiceLocked(cands []Candidate, ch choice, class Class) int {
 	timed := true
 	for _, i := range ch.distinct {
-		if d.waitableLocked(ch.sts[i], ch.ws[i]) && ch.sts[i].leaseRing(class).mean() <= 0 {
+		if d.queueableLocked(ch.sts[i], ch.ws[i]) && ch.sts[i].leaseRing(class).mean() <= 0 {
 			timed = false
 		}
 	}
 	best, bestWait := -1, 0.0
 	for _, i := range ch.distinct {
-		if !d.waitableLocked(ch.sts[i], ch.ws[i]) || !d.queueRoomLocked(ch.sts[i], ch.ws[i]) {
+		if !d.queueableLocked(ch.sts[i], ch.ws[i]) {
 			continue
 		}
 		wait := d.expectedWaitLocked(ch.sts[i], ch.ws[i], timed)
@@ -338,6 +341,13 @@ func (d *Dispatcher) queueRoomLocked(st *targetState, w *waiter) bool {
 		return set.BackgroundQueueMax <= 0 || st.background.len() < set.BackgroundQueueMax
 	}
 	return true
+}
+
+// queueableLocked is the filter of the wait choice: the target could admit
+// the request (waitableLocked) and its queue has room for it
+// (queueRoomLocked).
+func (d *Dispatcher) queueableLocked(st *targetState, w *waiter) bool {
+	return d.waitableLocked(st, w) && d.queueRoomLocked(st, w)
 }
 
 // relativeLoadLocked is the load of a target with a free unit as the

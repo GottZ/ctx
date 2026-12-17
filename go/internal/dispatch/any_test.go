@@ -751,3 +751,59 @@ func TestAcquireAnyTiesRotatePerGroup(t *testing.T) {
 		}
 	})
 }
+
+// The timing of the wait choice is decided over the candidates the choice
+// may queue on (CodeRabbit on #646): a candidate whose queue is at its cap
+// is skipped by the choice, so its missing lease samples do not turn the
+// duration weighting off for the others. A: nobody queued, leases of 1 s;
+// B: one queued, leases of 10 ms; C: queue at its cap, no samples. Timed, B
+// is the shorter wait (3 × 10 ms against 2 × 1 s); by depth alone it is A.
+func TestAcquireAnyWaitTimingIgnoresACappedCandidate(t *testing.T) {
+	s := DefaultSettings()
+	s.BackgroundQueueMax = 2
+	d, _ := newTestDispatcher(t, s, slotsPolicy(map[string]int{testOrigin: 1, anyOriginB: 1, anyOriginC: 1}))
+	d.SeedLeaseSamplesForTest(testOrigin, ClassBackground, 8, time.Second)
+	d.SeedLeaseSamplesForTest(anyOriginB, ClassBackground, 8, 10*time.Millisecond)
+	req := func(o string) Request {
+		return Request{Target: Target{Origin: o}, Class: ClassBackground, Role: "embed"}
+	}
+	for _, o := range []string{testOrigin, anyOriginB, anyOriginC} {
+		h, _, err := d.Acquire(context.Background(), req(o))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer h.Release()
+	}
+	waitCtx, cancel := context.WithCancel(context.Background())
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	defer cancel()
+	queue := func(o string) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if l, _, err := d.Acquire(waitCtx, req(o)); err == nil {
+				l.Release()
+			}
+		}()
+	}
+	queue(anyOriginB)
+	queue(anyOriginC)
+	queue(anyOriginC)
+	waitFor(t, "B with one waiter, C at its cap", func() bool {
+		return backgroundWaiting(d, anyOriginB) == 1 && backgroundWaiting(d, anyOriginC) == 2
+	})
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		if _, l, _, err := d.AcquireAny(waitCtx, bgCands(testOrigin, anyOriginB, anyOriginC)); err == nil {
+			l.Release()
+		}
+	}()
+	waitFor(t, "the waiter queued", func() bool {
+		return backgroundWaiting(d, testOrigin)+backgroundWaiting(d, anyOriginB) == 2
+	})
+	if a := backgroundWaiting(d, testOrigin); a != 0 {
+		t.Fatalf("the waiter queued on %s (2 × 1 s) by depth, want %s (3 × 10 ms): the capped %s turned the timing off", testOrigin, anyOriginB, anyOriginC)
+	}
+}
