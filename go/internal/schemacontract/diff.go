@@ -262,7 +262,7 @@ func describeIndexDiff(spec, liveI IndexSpec) string {
 			parts = append(parts, fmt.Sprintf("reloptions %s: manifest=%s live=%s", k, mv, lv))
 		}
 	}
-	if spec.DefHash != liveI.DefHash && len(parts) == 0 {
+	if !spec.definedAs(liveI.DefHash) && len(parts) == 0 {
 		parts = append(parts, "indexdef hash differs")
 	}
 	return strings.Join(parts, "; ")
@@ -309,7 +309,7 @@ func diffTriggers(m Manifest, live LiveSnapshot) []Drift {
 			})
 			continue
 		}
-		if spec.DefHash != liveT.DefHash {
+		if !spec.definedAs(liveT.DefHash) {
 			drifts = append(drifts, Drift{
 				Class: ClassDefinitionDrift, Severity: SeverityParam,
 				Object: "trigger:" + key, Detail: "trigger definition hash differs",

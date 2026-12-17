@@ -161,6 +161,20 @@ type TableSpec struct {
 type IndexSpec struct {
 	DefHash    string            `json:"def_hash"`
 	RelOptions map[string]string `json:"rel_options,omitempty"`
+	// RestoreHash is the hash of the definition a restore makes of this
+	// index where it differs from DefHash (issue #666, point 6): pg_dump
+	// writes pg_get_indexdef, pg_restore parses that text again, and
+	// PostgreSQL deparses some definitions differently the second time (an
+	// IN list over a varchar column: the array cast moves into its
+	// elements). Set by the generator from a second deparse; a live hash
+	// equal to either is the declared index. Empty: both deparses agree.
+	RestoreHash string `json:"restore_hash,omitempty"`
+}
+
+// definedAs reports whether a live index definition hash is the declared
+// definition: as the migrations build it, or as a restore of it reads.
+func (s IndexSpec) definedAs(liveHash string) bool {
+	return liveHash == s.DefHash || (s.RestoreHash != "" && liveHash == s.RestoreHash)
 }
 
 // FuncSpec is one function's pg_get_functiondef hash. Keyed by
@@ -174,6 +188,16 @@ type FuncSpec struct {
 // "table.trigger".
 type TriggerSpec struct {
 	DefHash string `json:"def_hash"`
+	// RestoreHash as in IndexSpec (issue #666, point 6): a WHEN clause of a
+	// row comparison (ROW(...) IS DISTINCT FROM ROW(...)) is stored as nested
+	// ORs and deparsed with their parentheses; parsed again, the ORs are one
+	// flat list.
+	RestoreHash string `json:"restore_hash,omitempty"`
+}
+
+// definedAs as IndexSpec.definedAs.
+func (s TriggerSpec) definedAs(liveHash string) bool {
+	return liveHash == s.DefHash || (s.RestoreHash != "" && liveHash == s.RestoreHash)
 }
 
 // RuleSpec is one rewrite rule's definition hash. Keyed by "table.rulename".
