@@ -40,10 +40,14 @@ const (
 	// usageevents.Via, the same literal (that package is a leaf over pgxdb
 	// and does not import store).
 	AuditViaGateway AuditVia = "gateway"
+	// ViaCutover: the stamps the first switch of a re-embed cutover puts on
+	// the settings rows of a cosine-scale key (events.bindFirstSwitch, issue
+	// #651 point 8): the value stays, the audit row says what wrote it.
+	ViaCutover AuditVia = "cutover"
 )
 
 // auditVias is the closed set, pinned by TestAuditViaPin.
-var auditVias = [...]AuditVia{ViaAPI, ViaBootstrap, ViaProvision, ViaOffboarding, ViaMigration, ViaSQL, AuditViaGateway}
+var auditVias = [...]AuditVia{ViaAPI, ViaBootstrap, ViaProvision, ViaOffboarding, ViaMigration, ViaSQL, AuditViaGateway, ViaCutover}
 
 // valid reports whether v is one of the pinned channels.
 func (v AuditVia) valid() bool {

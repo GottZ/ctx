@@ -139,6 +139,10 @@ func Bootstrap(ctx context.Context, pool *pgxpool.Pool, envCfg *config.Config, e
 // the pool write path fingerprints (host, protocol) over the serving-eligible
 // embed rows and flushes on change (α5, events/listener.go coupledSet).
 func Reload(ctx context.Context, pool *pgxpool.Pool, st *config.Store) error {
+	// One reload of st at a time, from the read of the rows to the publish
+	// (config.Store.LockReload, issue #651 point 13): the HTTP handlers' and
+	// the listener's reloads otherwise publish in an order of their own.
+	defer st.LockReload()()
 	var rows []store.SettingOverride
 	if Disabled() {
 		slog.Info("settings: reload with override layer disabled (" + EnvDisable + "=1) — rebuilding env-only snapshot")
@@ -151,6 +155,9 @@ func Reload(ctx context.Context, pool *pgxpool.Pool, st *config.Store) error {
 		}
 	}
 
+	if reloadAfterLoadHook != nil {
+		reloadAfterLoadHook()
+	}
 	cfg, issues := BuildFromRows(ctx, pool, rows, []string{store.GlobalScope})
 	logIssues(issues)
 
@@ -171,6 +178,11 @@ func Reload(ctx context.Context, pool *pgxpool.Pool, st *config.Store) error {
 	logApplied(cfg, rows)
 	return nil
 }
+
+// reloadAfterLoadHook runs in Reload between the read of the override rows
+// and the build — a test seam for a reload that a swap overtakes there
+// (issue #651, point 13); nil in production.
+var reloadAfterLoadHook func()
 
 // loadOverrideRows reads the global-scope override rows.
 //

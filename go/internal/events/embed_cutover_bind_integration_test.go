@@ -60,11 +60,16 @@ func fsThresholds(t *testing.T, pool *pgxpool.Pool, reg *blocktype.Registry, nam
 }
 
 // fsPair writes an older, checked knowledge block and a newer one at cosine
-// 0.99 to it into the serving column on two fresh axes, and returns the
-// newer one's id.
+// 0.99 to it into the serving column on two fresh axes, labelled with the
+// model serving now as the store's vector write labels them (issue #651,
+// point 1), and returns the newer one's id.
 func fsPair(t *testing.T, pool *pgxpool.Pool, axis int) string {
 	t.Helper()
 	ctx := context.Background()
+	model, err := embedmigration.ReadServingModel(ctx, pool)
+	if err != nil {
+		t.Fatal(err)
+	}
 	unit := make([]float32, 1024)
 	unit[axis] = 1
 	near := make([]float32, 1024)
@@ -78,9 +83,9 @@ func fsPair(t *testing.T, pool *pgxpool.Pool, axis int) string {
 			id, meta = &newer, `{}`
 		}
 		if err := pool.QueryRow(ctx,
-			`INSERT INTO context_blocks (category, title, content, scope, sensitivity, embedding, lifecycle_state, type_name, metadata, created_at, updated_at)
-			 VALUES ('learnings', $1, 'body', 'private', 'internal', $2, 'knowledge', 'knowledge', $3::jsonb, $4, $4) RETURNING id::text`,
-			fmt.Sprintf("fs-%d-%d", axis, i), pgvec.NewVector(v), meta, t0.Add(time.Duration(i)*time.Minute)).Scan(id); err != nil {
+			`INSERT INTO context_blocks (category, title, content, scope, sensitivity, embedding, embed_model, lifecycle_state, type_name, metadata, created_at, updated_at)
+			 VALUES ('learnings', $1, 'body', 'private', 'internal', $2, NULLIF($5, ''), 'knowledge', 'knowledge', $3::jsonb, $4, $4) RETURNING id::text`,
+			fmt.Sprintf("fs-%d-%d", axis, i), pgvec.NewVector(v), meta, t0.Add(time.Duration(i)*time.Minute), model).Scan(id); err != nil {
 			t.Fatalf("insert pair %d: %v", axis, err)
 		}
 	}
@@ -271,7 +276,7 @@ func TestEmbedCutoverBindsTheCosineSettings(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer func() { _ = tx.Rollback(ctx) }()
-		if err := store.UpsertSettingStamped(ctx, tx, key, scope, json.RawMessage(value), nil); err != nil {
+		if _, err := store.UpsertSettingStampedDisplacing(ctx, tx, key, scope, json.RawMessage(value), nil); err != nil {
 			t.Fatalf("write %s@%s: %v", key, scope, err)
 		}
 		if err := tx.Commit(ctx); err != nil {
@@ -321,6 +326,24 @@ func TestEmbedCutoverBindsTheCosineSettings(t *testing.T) {
 		}
 		if stamped != 3 {
 			t.Errorf("rows stamped with %s by the first confirm = %d, want 3", migFromModel, stamped)
+		}
+		// The audit rows the stamps left say what wrote them: the value is
+		// unchanged, the swap stamped the row (issue #651, point 8).
+		var vias []string
+		rows, err := pool.Query(ctx, `SELECT DISTINCT COALESCE(metadata->>'via', '') FROM context_settings_audit
+			WHERE entity_type = 'setting' AND action = 'set' AND old_value = new_value`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for rows.Next() {
+			var v string
+			if err := rows.Scan(&v); err != nil {
+				t.Fatal(err)
+			}
+			vias = append(vias, v)
+		}
+		if rows.Close(); len(vias) != 1 || vias[0] != firstSwitchAuditVia {
+			t.Errorf("audit rows of the first confirm's stamps with an unchanged value: via %q, want only %q", vias, firstSwitchAuditVia)
 		}
 	})
 	t.Run("a value written under the new model applies to it", func(t *testing.T) {

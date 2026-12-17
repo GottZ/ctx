@@ -247,6 +247,56 @@ func decodeCalibration(model string, raw []byte) (*Calibration, error) {
 	return &c, nil
 }
 
+// AddTypeCalibrationIfNone adds tc as the values of typeName to model's guard
+// calibration when the calibration has none for the type (issue #651, point
+// 2), in q's transaction, with the register row locked for the read and the
+// write: a calibration an operator writes at the same moment is never lost.
+// It adds nothing — added false, no error — when the model is not
+// registered, has no calibration (a type's values are no calibration by
+// themselves) or one that does not read, already holds values for the type,
+// or would not validate with them.
+func AddTypeCalibrationIfNone(ctx context.Context, q Querier, model, typeName string, tc TypeCalibration) (added bool, err error) {
+	var raw []byte
+	err = q.QueryRow(ctx, `SELECT calibration FROM context_embed_models WHERE model_key = $1 FOR UPDATE`, model).Scan(&raw)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("embedmigration: calibration: read %s: %w", model, err)
+	}
+	c, derr := decodeCalibration(model, raw)
+	// A calibration that does not read is the operator's to rewrite
+	// (ReadServing reports it); none, or none for the guard, takes no type
+	// values by themselves.
+	if usable := derr == nil && c != nil && c.Guard != nil; !usable {
+		return false, nil
+	}
+	if _, has := c.Guard.Types[typeName]; has {
+		return false, nil
+	}
+	if c.Guard.Types == nil {
+		c.Guard.Types = map[string]TypeCalibration{}
+	}
+	c.Guard.Types[typeName] = tc
+	if valid := c.Validate() == nil; !valid {
+		return false, nil // values the calibration cannot hold stay named in the answer only
+	}
+	// Written as one entry into the stored document, not as the decoded
+	// calibration encoded again: a key this release does not know (written
+	// by SQL, or by a later release during a rolling deploy) stays.
+	entry, err := json.Marshal(tc)
+	if err != nil {
+		return false, fmt.Errorf("embedmigration: calibration: %w", err)
+	}
+	if _, err := q.Exec(ctx, `UPDATE context_embed_models
+		   SET calibration = jsonb_set(calibration, '{guard,types}',
+		         COALESCE(calibration->'guard'->'types', '{}'::jsonb) || jsonb_build_object($2::text, $3::jsonb))
+		 WHERE model_key = $1`, model, typeName, string(entry)); err != nil {
+		return false, fmt.Errorf("embedmigration: calibration: update %s: %w", model, err)
+	}
+	return true, nil
+}
+
 // SetCalibrationIfNone writes c as model's calibration only where the model
 // has none, in one statement — a calibration an operator writes at the same
 // moment is never overwritten. written reports whether it wrote.
