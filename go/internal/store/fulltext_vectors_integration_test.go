@@ -438,12 +438,30 @@ func TestFullTextVectorsIgnoreTheSessionSearchPath(t *testing.T) {
 // leave out (migration 145): an update of a ranked block that is not HOT also
 // enters every lexeme of its vectors into those indexes again, a cost that
 // grows with the text as well and that migration 178 does not change.
+//
+// The measure is this database's WAL of the archives alone. The WAL position
+// is the cluster's, and right after the test's CHECKPOINT every page any
+// process dirties costs a full-page image — with data checksums on, also a
+// page whose hint bits are set. Autovacuum analyzing context_blocks after the
+// test's 80 writes reads the wide blocks' TOAST pages and sets their hint bits
+// in the window of a pass: 1.6 MB of FPI_FOR_HINT records in one, a ratio of
+// 9.2 (issue #369; CI failures at 5.4, 10.0 and 9.3). Autovacuum of another
+// database of the shared test cluster added its own. So autovacuum stays off
+// context_blocks and its TOAST table in this database, and a pass counts only
+// the WAL records of this database (pg_walinspect), plus the ones that name
+// no relation (commits).
 func TestFullTextVectorsUpdateCost(t *testing.T) {
 	if testing.Short() {
 		t.Skip("integration test")
 	}
 	ctx := context.Background()
 	pool := testdb.SetupTestDB(t)
+	if _, err := pool.Exec(ctx, `ALTER TABLE context_blocks SET (autovacuum_enabled = false, toast.autovacuum_enabled = false)`); err != nil {
+		t.Fatalf("autovacuum off: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `CREATE EXTENSION IF NOT EXISTS pg_walinspect`); err != nil {
+		t.Fatalf("pg_walinspect: %v", err)
+	}
 	scopes := []string{"private"}
 	const k = 40
 	write := func(prefix string, wide bool) []string {
@@ -478,7 +496,11 @@ func TestFullTextVectorsUpdateCost(t *testing.T) {
 			}
 		}
 		var wal int64
-		if err := pool.QueryRow(ctx, `SELECT pg_wal_lsn_diff(pg_current_wal_insert_lsn(), $1::pg_lsn)::bigint`, lsn).Scan(&wal); err != nil {
+		if err := pool.QueryRow(ctx, `SELECT coalesce(sum(record_length), 0)::bigint
+			   FROM pg_get_wal_records_info($1::pg_lsn, pg_current_wal_insert_lsn())
+			  WHERE block_ref IS NULL
+			     OR block_ref ~ ('rel [0-9]+/' || (SELECT oid FROM pg_database WHERE datname = current_database()) || '/')`,
+			lsn).Scan(&wal); err != nil {
 			t.Fatal(err)
 		}
 		return wal
