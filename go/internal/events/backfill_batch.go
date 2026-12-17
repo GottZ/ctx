@@ -352,6 +352,13 @@ func (s *Scheduler) backfillSingle(ctx context.Context, tx pgx.Tx, router *dream
 			slog.Info("scheduler: backfill deferred — "+why, "block_id", r.id)
 			return nil //nolint:nilerr // a deferral is no failure of the block: nothing is written, a later pick takes it
 		}
+		if taken := unitTaken(attempts); taken != "" {
+			// The dispatcher took the unit, in flight or while it waited for
+			// a retry after a failed list (issue #661): no failure of the
+			// block either, as for a list whose unit was taken.
+			slog.Info("scheduler: backfill deferred — the dispatcher took the unit", "block_id", r.id, "class", taken)
+			return nil //nolint:nilerr // a taken unit is no failure of the block: nothing is written, a later pick takes it
+		}
 		// Fehler-Memo statt Blind-Retry (Achse 04 W04-2, design/04 §4.3/§4.4):
 		// the memo is written IN THE SAME tx that holds the row lock (so no
 		// other worker can grab the row between the failed attempt and the
