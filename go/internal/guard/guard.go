@@ -1003,7 +1003,7 @@ func rollbackToSavepoint(ctx context.Context, tx pgx.Tx, sp string) {
 // With labels (a batch bound to a serving model, migration 202) only blocks
 // whose vector carries one of them (the model and its proven aliases) are
 // candidates (issue #651, point 1) — the six parameter form of
-// ctx_guard_check through the index (migration 204),
+// ctx_guard_check through the index (migration 203),
 // guardCheckSourceExactModel exactly. nil runs the five parameter statements
 // of before.
 func checkBlockOf(ctx context.Context, tx pgx.Tx, blockID string, thresholdDuplicate, thresholdReview float64, candidateTypes []string, sameScopeOnly, exact bool, labels []string) (*GuardResult, error) {

@@ -1,11 +1,11 @@
 //go:build integration
 
-// Migration 204 adds the form of ctx_guard_check bound to an embedding model
+// Migration 203 adds the form of ctx_guard_check bound to an embedding model
 // beside the form of 201 (issue #651, point 1). On a database at 202, with
 // the fixture written through the production path (store.UpsertBlock,
 // store.StoreEmbedding): next to an open guard transaction that has run the
 // five parameter form (prepared on its connection by pgx's statement cache,
-// as every binary before 204 has it) and holds a block row as a verdict
+// as every binary before 203 has it) and holds a block row as a verdict
 // does, the migration finishes within its lock_timeout; the next transaction
 // on that connection runs the same prepared call and gets the answer of
 // before, and the six parameter form takes only candidates of its model.
@@ -25,20 +25,20 @@ import (
 
 // migrationGuardModel is the number of the migration that adds the form
 // bound to a model; the one place the tests name it.
-const migrationGuardModel = 204
+const migrationGuardModel = 203
 
-func TestMigration204AddsTheModelFormBesideThe201Form(t *testing.T) {
+func TestMigration203AddsTheModelFormBesideThe201Form(t *testing.T) {
 	pool := testdb.SetupTestDBUpTo(t, 202)
 	ctx := context.Background()
 	set := blocktype.NewRegistry().Snapshot()
 	rng := rand.New(rand.NewSource(2041))
-	epTenant(t, pool, "m204", "m204")
+	epTenant(t, pool, "m203", "m203")
 	v := epVec(rng)
 	// c: the nearest, of another model; d: further, of the model asked for.
-	c := epWrite(t, pool, "m204", "knowledge", "m204-c", epNear(rng, v, 0.99))
-	d := epWrite(t, pool, "m204", "knowledge", "m204-d", epNear(rng, v, 0.95))
-	n := epWrite(t, pool, "m204", "knowledge", "m204-n", v)
-	if _, err := pool.Exec(ctx, `UPDATE context_blocks SET embed_model = 'm204-other' WHERE id = $1::uuid`, c); err != nil {
+	c := epWrite(t, pool, "m203", "knowledge", "m203-c", epNear(rng, v, 0.99))
+	d := epWrite(t, pool, "m203", "knowledge", "m203-d", epNear(rng, v, 0.95))
+	n := epWrite(t, pool, "m203", "knowledge", "m203-n", v)
+	if _, err := pool.Exec(ctx, `UPDATE context_blocks SET embed_model = 'm203-other' WHERE id = $1::uuid`, c); err != nil {
 		t.Fatal(err)
 	}
 	var exists bool
@@ -105,7 +105,7 @@ func TestMigration204AddsTheModelFormBesideThe201Form(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck
-	for _, m := range []struct{ model, want string }{{"ep381-model", d}, {"m204-other", c}} {
+	for _, m := range []struct{ model, want string }{{"ep381-model", d}, {"m203-other", c}} {
 		r, err := guard.CheckBlockOfForTest(ctx, tx, n, dup, rev, set.GuardCandidateTypes(), false, false, []string{m.model})
 		if err != nil {
 			t.Fatalf("model form %s: %v", m.model, err)

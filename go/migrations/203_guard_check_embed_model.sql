@@ -1,5 +1,5 @@
 -- =============================================================================
--- 204_guard_check_embed_model.sql — ctx_guard_check with the embedding model
+-- 203_guard_check_embed_model.sql — ctx_guard_check with the embedding model
 -- of its candidates: a guard bound to a serving model compares only vectors
 -- of that model
 -- Part of ctx by GottZ (https://github.com/GottZ/ctx)
@@ -47,14 +47,14 @@
 -- checked one are passed over by the iterative index scan
 -- (hnsw.iterative_scan = relaxed_order) within hnsw.max_scan_tuples, like
 -- every other filter of the query. Measured before and after on the same
--- store (docs/operations.md, "Migration 204").
+-- store (docs/operations.md, "Migration 203").
 --
 -- LOCKS. CREATE OR REPLACE FUNCTION writes a pg_proc row and takes no lock on
 -- a table. Two instances of this release booting together take turns under
 -- the runner's migration lock (issue #398).
 --
 -- OLDER BINARY. It calls the five parameter form, unchanged, and gets the
--- answers of 201. Its schema-contract check finds _migrations:204 without an
+-- answers of 201. Its schema-contract check finds _migrations:203 without an
 -- embedded file and a function it does not know (both breaking): in mode
 -- warn (the default) it starts and /health reports schema_contract
 -- attention; in mode enforce it refuses to start until CTX_CONTRACT_MODE=warn
@@ -63,7 +63,7 @@
 -- WAY BACK (forward-only tree; to undo temporarily): first stop every
 -- instance of a release that embeds this file, then
 -- DROP FUNCTION ctx_guard_check(uuid, real, real, text[], boolean, text[]),
--- then DELETE FROM _migrations WHERE version = 204, and only then start the
+-- then DELETE FROM _migrations WHERE version = 203, and only then start the
 -- rollback image.
 --
 -- No table, column, index or trigger changes. The schema-contract manifest

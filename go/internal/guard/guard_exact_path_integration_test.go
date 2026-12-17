@@ -633,7 +633,7 @@ func TestGuardExactSourceMatchesFunction(t *testing.T) {
 		}
 	}
 
-	// The forms bound to an embedding model (migration 204, issue #651 point
+	// The forms bound to an embedding model (migration 203, issue #651 point
 	// 1): a third of the corpus labelled with another model, then both forms
 	// compared for either model, a model no block carries and none (NULL:
 	// no candidate, fail-closed).

@@ -205,9 +205,9 @@ const guardCheckSourceIndex = `ctx_guard_check($1::uuid, $2::real, $3::real, $4:
 
 // guardCheckSourceIndexModel is the check through the HNSW index among the
 // blocks of one embedding model ($6): the six parameter form of the function
-// (migration 204), which takes as candidates only blocks whose embed_model is
+// (migration 203), which takes as candidates only blocks whose embed_model is
 // $6. The five parameter form above stays the check of a batch without a
-// serving pointer, and of every binary before 204.
+// serving pointer, and of every binary before 203.
 const guardCheckSourceIndexModel = `ctx_guard_check($1::uuid, $2::real, $3::real, $4::text[], $5::boolean, $6::text[])`
 
 // guardNotSupersededSQL is the candidate predicate of migration 201, over a

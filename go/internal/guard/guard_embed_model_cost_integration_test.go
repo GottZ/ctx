@@ -1,7 +1,7 @@
 //go:build integration
 
 // The cost of the guard bound to a serving model (issue #651, point 1;
-// migration 204, docs/operations.md "Migration 204"): what the condition
+// migration 203, docs/operations.md "Migration 203"): what the condition
 // "the vector is of the serving model" costs a check through the index and
 // a pick, on the store of TestGuardSupersededCost. Measurements, not gates:
 //
@@ -12,9 +12,9 @@
 // fillfactor 50 so that a relabel is a HOT update and adds no index entry),
 // all of one model, and measures per share of blocks of another model (0,
 // 10, 50 %): the check through the index with the form of 201 (five
-// parameters, every model a candidate) against the form of 204 (six, the
+// parameters, every model a candidate) against the form of 203 (six, the
 // serving model only), ABBA over four rounds, on probes of the serving
-// model; then the agreement of the form of 204 through the index with the
+// model; then the agreement of the form of 203 through the index with the
 // exact statement of the same model (guardCheckSourceExactModel) on a part of
 // the probes. Then a crowd: probes with k blocks of another model nearer
 // than their duplicate V of the serving model, through the index — whether
@@ -210,7 +210,7 @@ func TestGuardEmbedModelCost(t *testing.T) {
 			}
 		}
 		summary(fmt.Sprintf("%2d %% other, index, form of 201", share), a)
-		summary(fmt.Sprintf("%2d %% other, index, form of 204", share), b)
+		summary(fmt.Sprintf("%2d %% other, index, form of 203", share), b)
 		differ := 0
 		for i := range probes {
 			if a[i].match != b[i].match {
@@ -218,7 +218,7 @@ func TestGuardEmbedModelCost(t *testing.T) {
 			}
 		}
 		t.Logf("%2d %% other: %d of %d probes answered differently by the two forms (a match of another model)", share, differ, len(probes))
-		// Agreement of the index route of 204 with the exact statement of
+		// Agreement of the index route of 203 with the exact statement of
 		// the same model, on the first 40 probes (an exact check reads the
 		// tenant's whole circle).
 		part := probes[:min(40, len(probes))]
@@ -230,8 +230,8 @@ func TestGuardEmbedModelCost(t *testing.T) {
 				agree++
 			}
 		}
-		summary(fmt.Sprintf("%2d %% other, exact, form of 204", share), ex)
-		t.Logf("%2d %% other: the index route of 204 agrees with the exact statement on %d of %d probes", share, agree, len(part))
+		summary(fmt.Sprintf("%2d %% other, exact, form of 203", share), ex)
+		t.Logf("%2d %% other: the index route of 203 agrees with the exact statement on %d of %d probes", share, agree, len(part))
 	}
 
 	// The crowd: k blocks of another model nearer to the probe N than its
@@ -309,7 +309,7 @@ func TestGuardEmbedModelCost(t *testing.T) {
 		for i := range ns {
 			answers[i] = strings.Fields(ix[i].match)[0]
 		}
-		summary(fmt.Sprintf("crowd %5d other, index, form of 204", c.k), ix)
+		summary(fmt.Sprintf("crowd %5d other, index, form of 203", c.k), ix)
 		t.Logf("crowd %5d other (max_scan_tuples %s, seeded in %s): the index route found V on %d of %d probes, the exact statement on %d (index answers %v)",
 			c.k, maxScan, seeded.Round(time.Second), hitIx, len(ns), hitEx, answers)
 	}

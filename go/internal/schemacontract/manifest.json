@@ -1,9 +1,9 @@
 {
   "manifest_version": 1,
   "generated_against": {
-    "migration_max": 204,
+    "migration_max": 203,
     "migration_count": 91,
-    "migration_chain_sha256": "1a2570eb42615c0cdca11b6eab1b3937a1346f53c4e027f8af2cd369eaf7988e",
+    "migration_chain_sha256": "9ce9c2b499994427c02952a64563edfd69cdf91a7a017b391813a1dcf90af136",
     "pg_major": 18,
     "image": "pgvector-timescaledb:pg18"
   },
