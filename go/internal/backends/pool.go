@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/GottZ/ctx/internal/failover"
 	"github.com/GottZ/ctx/internal/pgxdb"
 	"github.com/GottZ/ctx/internal/prompts"
 	"github.com/jackc/pgx/v5"
@@ -134,6 +135,10 @@ type Pool struct {
 
 	healthM sync.Mutex
 	health  map[string]*healthState // key = Backend.ID
+
+	// loops are the rows that proved to lead back to this instance
+	// (MarkSelfLoop): out of every chain while a mark holds. Lock-free reads.
+	loops failover.Loops
 
 	// Capability probe state (FOLGE-Z Z1, capability.go): the last result
 	// per row (key = Backend.ID; survives a reload of an unchanged row like
@@ -741,6 +746,10 @@ func (p *Pool) chainWhere(role string, required Sensitivity, tenant string, memb
 			// single source of truth.
 			excluded = append(excluded, ExclusionReason{b.Name,
 				"disabled by profile " + snap.disabledBy[b.ID]})
+		case p.isSelfLooped(b, now):
+			// The row proved to lead back to this instance (MarkSelfLoop):
+			// every call on it would be a loop.
+			excluded = append(excluded, ExclusionReason{b.Name, "self-loop: the row leads back to this instance"})
 		case !b.Trust.Allows(required):
 			excluded = append(excluded, ExclusionReason{b.Name,
 				fmt.Sprintf("trust %s < required %s", b.Trust, required)})
@@ -775,6 +784,13 @@ func (p *Pool) chainWhere(role string, required Sensitivity, tenant string, memb
 		return eligible[i].Name < eligible[j].Name
 	})
 	return eligible, nil
+}
+
+// isSelfLooped is selfLooped (hop.go) as one bool, for the gates of Chain
+// and TrustCeilings.
+func (p *Pool) isSelfLooped(b *Backend, now time.Time) bool {
+	_, out := p.selfLooped(b, now)
+	return out
 }
 
 // RoleConfiguredFor reports whether any row VISIBLE to tenant carries the
@@ -834,10 +850,11 @@ func (c TrustCeilings) For(tenant string) int {
 // TestTrustCeilingsMatchChain holds the two against each other.
 func (p *Pool) TrustCeilings(role string) TrustCeilings {
 	snap := p.snap.Load()
+	now := time.Now()
 	c := TrustCeilings{Shared: -1}
 	for i := range snap.backends {
 		b := &snap.backends[i]
-		if !b.HasRole(role) || !b.Enabled || snap.disabledBy[b.ID] != "" {
+		if !b.HasRole(role) || !b.Enabled || snap.disabledBy[b.ID] != "" || p.isSelfLooped(b, now) {
 			continue
 		}
 		r := b.Trust.Rank()
@@ -986,6 +1003,9 @@ func (p *Pool) ReportSuccess(backendID string) {
 	h.consecutiveFails = 0
 	h.cooldownUntil = time.Time{}
 	h.lastOK = time.Now()
+	// A row that answered a call leads somewhere that serves: a self-loop
+	// mark of it is taken back (failover.Loops).
+	p.loops.Clear(backendID)
 }
 
 // BackendStatus is the per-backend detail for the ADMIN-GATED backend-list
@@ -1010,10 +1030,14 @@ type BackendStatus struct {
 	// BusyRemaining is how long the row's busy hint still runs (seconds,
 	// rounded down; omitted when none): its peer answered busy, and its
 	// group's choice passes it over while an equal row is free (F-W10).
-	BusyRemaining    int    `json:"busy_remaining_s,omitempty"`
-	ConsecutiveFails int    `json:"consecutive_fails"`
-	LastErrorClass   string `json:"last_error_class,omitempty"`
-	LastOK           string `json:"last_ok,omitempty"`
+	BusyRemaining int `json:"busy_remaining_s,omitempty"`
+	// SelfLoopRemaining is how long the row stays out of every chain after
+	// it proved to lead back to this instance (seconds, rounded down;
+	// omitted when it does not; hint HintSelfLoop) — failover.Loops.
+	SelfLoopRemaining int    `json:"self_loop_remaining_s,omitempty"`
+	ConsecutiveFails  int    `json:"consecutive_fails"`
+	LastErrorClass    string `json:"last_error_class,omitempty"`
+	LastOK            string `json:"last_ok,omitempty"`
 	// Hints are machine codes of what the wire learned about the row and the
 	// admin should act on (F-W4: HintAnswersAsCtxInstance); omitted when none.
 	// Codes only — no instance id, no URL.
@@ -1126,6 +1150,10 @@ func (p *Pool) Status() []BackendStatus {
 			if h.peerInstance != "" && b.ProviderClass != ProviderCtx {
 				s.Hints = []string{HintAnswersAsCtxInstance}
 			}
+		}
+		if left, out := p.selfLooped(b, now); out {
+			s.Hints = append(s.Hints, HintSelfLoop)
+			s.SelfLoopRemaining = int(left.Seconds())
 		}
 		out = append(out, s)
 	}

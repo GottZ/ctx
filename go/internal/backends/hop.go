@@ -6,7 +6,10 @@ package backends
 
 import (
 	"log/slog"
+	"time"
 
+	"github.com/GottZ/ctx/internal/dispatch"
+	"github.com/GottZ/ctx/internal/failover"
 	"github.com/GottZ/ctx/internal/fedhop"
 )
 
@@ -39,6 +42,11 @@ func (b *Backend) HopTarget(kind fedhop.WireKind) fedhop.Target {
 // a provider_class ctx row: that row already says so (F-W5).
 const HintAnswersAsCtxInstance = "answers_as_ctx_instance"
 
+// HintSelfLoop is the BackendStatus hint of a row that proved to lead back
+// to this instance (MarkSelfLoop): it is out of every chain for
+// SelfLoopRemaining more seconds. A machine code — the admin UI words it.
+const HintSelfLoop = "self_loop"
+
 // NotePeerInstance is the fedhop.Observer half that learns from answers: a
 // row whose backend answered with a valid Ctx-Instance carries the
 // HintAnswersAsCtxInstance status hint from then on (until the process
@@ -67,6 +75,57 @@ func (p *Pool) NotePeerInstance(backendID, instance string) {
 }
 
 // MarkSelfLoop is the fedhop.Observer half that reports a row leading back
-// to this instance. Without effect until the self-loop exclusion (F-W11):
-// the hint above already shows a row that answers as a ctx instance.
-func (p *Pool) MarkSelfLoop(string) {}
+// to this instance: a 508 that echoed one of this instance's own hop tokens,
+// or an answer naming this instance's own id in Ctx-Instance (fedhop.Observe).
+// The row leaves every chain (Pool.Chain, TrustCeilings) for
+// failover.LoopHold under its current fingerprint — origin and provider
+// class — and shows HintSelfLoop in the status; the take-back rules are
+// failover.Loops'. Only the server behind the row can produce either proof
+// for it, so no foreign server can take another row out. The first mark of
+// a row logs one WARN; a backend id that names no row is ignored.
+func (p *Pool) MarkSelfLoop(backendID string) {
+	b, ok := p.rowByID(backendID)
+	if !ok {
+		return
+	}
+	now := time.Now()
+	fp := loopFingerprint(&b)
+	_, already := p.loops.Holds(backendID, fp, now)
+	p.loops.Mark(backendID, fp, now)
+	if !already {
+		slog.Warn("backends: row leads back to this instance — out of every chain until its URL or provider class changes, it answers a call, or the hold runs out",
+			"backend", b.Name, "hold", failover.LoopHold)
+	}
+}
+
+// rowByID is the row of the current snapshot with id.
+func (p *Pool) rowByID(id string) (Backend, bool) {
+	if id == "" {
+		return Backend{}, false
+	}
+	for _, b := range p.snap.Load().backends {
+		if b.ID == id {
+			return b, true
+		}
+	}
+	return Backend{}, false
+}
+
+// loopFingerprint is what a self-loop mark of b is taken under: its origin
+// and its provider class — a reload that changes either takes the mark back.
+func loopFingerprint(b *Backend) string {
+	origin, err := dispatch.NormalizeOrigin(b.Host)
+	if err != nil {
+		origin = b.Host
+	}
+	return origin + "|" + b.ProviderClass
+}
+
+// selfLooped reports whether b is out of the chains at now as a self-loop,
+// and for how much longer. Free for an unmarked row (one atomic load).
+func (p *Pool) selfLooped(b *Backend, now time.Time) (time.Duration, bool) {
+	if !p.loops.Marked(b.ID) {
+		return 0, false
+	}
+	return p.loops.Holds(b.ID, loopFingerprint(b), now)
+}

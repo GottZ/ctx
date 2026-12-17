@@ -3,8 +3,10 @@ package fedhop
 // The answer side of a wire call on the sender (design/04 §4.4): Observe
 // reads the response headers of a peer and reports what it learned to the
 // Observer of the context. It only reads and only excludes — learned values
-// are unauthenticated, they never admit anything. The learned state itself
-// (Pool, self-loop exclusion, reset on reload) is F-W11's.
+// are unauthenticated, they never admit anything. The learned state lives
+// with the observer: the backend pool shows a row answering as a ctx
+// instance and takes a self-loop row out of every chain (backends
+// Pool.MarkSelfLoop, failover.Loops).
 
 import (
 	"context"

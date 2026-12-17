@@ -45,7 +45,12 @@ type backendRow struct {
 	Enabled        bool     `json:"enabled"`
 	EffectiveState string   `json:"effective_state"`
 	CooldownS      int      `json:"cooldown_remaining_s"`
-	LastError      string   `json:"last_error"`
+	// SelfLoopS: the row leads back to this instance and is out of every
+	// chain for this many more seconds (F-W11); BusyS: its peer answered
+	// busy, its group passes it over for this many more seconds (F-W10).
+	SelfLoopS int    `json:"self_loop_remaining_s"`
+	BusyS     int    `json:"busy_remaining_s"`
+	LastError string `json:"last_error"`
 	// DisabledByProfiles names the ACTIVE disable-profiles holding this row
 	// (backends_manage.go handleBackendList, omitted when none). It is what
 	// turns "profile-disabled" from a state into a repair instruction.
@@ -222,6 +227,12 @@ func runBackendsList(getClient func() (*Client, error)) error {
 			state := b.EffectiveState
 			if b.CooldownS > 0 {
 				state = fmt.Sprintf("%s(%ds)", state, b.CooldownS)
+			}
+			if b.SelfLoopS > 0 {
+				state = fmt.Sprintf("%s(self-loop %ds)", state, b.SelfLoopS)
+			}
+			if b.BusyS > 0 {
+				state = fmt.Sprintf("%s(busy %ds)", state, b.BusyS)
 			}
 			if b.LastError != "" {
 				state += " !" + b.LastError

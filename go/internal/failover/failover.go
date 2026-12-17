@@ -1,8 +1,9 @@
 // Package failover holds the routing rules of a chain walk that do not need
 // the rest of ctx: where a request may go on after a peer answered "busy"
-// (Policy, Reach, Policy.Keeps). The chain walkers apply them through
-// backends.Onward; the rules themselves know rows only by what the rule
-// reads of them.
+// (Policy, Reach, Policy.Keeps) and which rows proved to lead back to this
+// instance (Loops, loops.go). The chain walkers apply the first through
+// backends.Onward, the backend pool keeps the second (Pool.MarkSelfLoop);
+// the rules themselves know rows only by what the rule reads of them.
 //
 // It is a leaf on the standard library alone (.golangci.yml rule
 // failover-leaf): no database, no blocks, no dream, no config. The router of
