@@ -387,13 +387,16 @@ type Source struct {
 	// credentials inside the gate, fail-closed).
 	Sensitivity backends.Sensitivity `json:"-"`
 
-	// Untrusted marks the block as FOREIGN TEXT — its registry type carries
-	// retrieval.untrusted (W02-4). BuildPrompt then renders the element with
+	// Untrusted marks the block as FOREIGN TEXT — either its registry type
+	// carries retrieval.untrusted (W02-4) OR the block bears the server-owned
+	// pack mark metadata.pack_name (second anchor independent of the
+	// type). BuildPrompt then renders the element with
 	// trust="untrusted" and splices one framing sentence into the system
-	// prompt. Resolved by the caller from the type registry snapshot
-	// (handler/query.go: blocktype.Set.IsUntrusted), never from a type-name
-	// list here: the framing belongs to the type, so a second foreign-text
-	// type must not require a change in this package.
+	// prompt. Resolved by the caller's ONE rule
+	// (handler/query_trust.go: sourceUntrusted — blocktype.Set.IsUntrusted OR
+	// the pack mark), never from a type-name list here: the framing belongs
+	// to the type and the mark, so a second foreign-text type must not
+	// require a change in this package.
 	//
 	// The type NAME deliberately does not travel with it. The prompt renders
 	// only the trust class — a type name in an attribute would be registry

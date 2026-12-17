@@ -616,10 +616,10 @@ type sourceResponse struct {
 	// and this field keeps the one it carried where the pipeline put it.
 	// Absent on every other source.
 	TitleFloorScore *float64 `json:"title_floor_score,omitempty"`
-	// Untrusted is retrieval.untrusted of the source block's TYPE (V-11,
-	// design/02 §5.1 BA7 layer 3): the source is FOREIGN TEXT — captured tool
-	// output or a session transcript — and a consumer must read it as
-	// observation data, never as instruction.
+	// Untrusted is the source's foreign-text flag (V-11): retrieval.untrusted of
+	// the block's TYPE OR the
+	// server-owned pack mark (metadata.pack_name). A consumer must read such
+	// a source as observation data, never as instruction.
 	//
 	// It is a field of its own rather than a passthrough of llm.Source, because
 	// llm.Source never reaches the wire: buildSourceResponses maps into THIS
@@ -1494,6 +1494,10 @@ func (h *QueryHandler) HandleQuery(w http.ResponseWriter, r *http.Request) {
 	// result (sourceOrigins).
 	origins := h.sourceOrigins(ctx, results, requestID)
 
+	// The server-owned pack
+	// mark is the second, type-independent anchor of the untrusted framing.
+	packMarked := h.packMarkedIDs(ctx, results, requestID)
+
 	// Step 7: Convert RRF results to LLM source format.
 	now = time.Now()
 	sources := make([]llm.Source, len(results))
@@ -1516,7 +1520,9 @@ func (h *QueryHandler) HandleQuery(w http.ResponseWriter, r *http.Request) {
 			// snapshot that produced the visibility allowlist this result came
 			// through — so the flag and the type's admission to retrieval can
 			// never come from two generations.
-			Untrusted:       typeSet.IsUntrusted(r.TypeName),
+			// The pack mark (metadata.pack_name) is the second,
+			// type-independent anchor — sourceUntrusted is the ONE rule.
+			Untrusted:       sourceUntrusted(typeSet, r.TypeName, packMarked[r.ID]),
 			UntrustedOrigin: origins[r.ID],
 		}
 	}

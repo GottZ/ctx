@@ -9,14 +9,23 @@
 //	TestPackImportRetainsRaisedLevelWithoutDetectorHit_Integration a detector-raised row keeps its
 //	                                            level when N+1 no longer hits and
 //	                                            drops the stale metadata marker
+//	TestPackMarkedBlockIDsFailClosed_Integration packMarkedIDs marks the marked
+//	                                            rows and frames every row when
+//	                                            the read fails (fail-closed)
 //	TestPackRefusedBlockLeavesFinishIncomplete_Integration a refusal in N+1 leaves finish
 //	                                            incomplete and archives nothing
 package handler
 
 import (
+	"context"
+	"strings"
 	"testing"
 
+	"github.com/GottZ/ctx/internal/backends"
+	"github.com/GottZ/ctx/internal/packfmt"
+	"github.com/GottZ/ctx/internal/rrf"
 	"github.com/GottZ/ctx/internal/store"
+	"github.com/GottZ/ctx/internal/testdb"
 )
 
 func TestPackImportSwapsSlotsWithinWindow_Integration(t *testing.T) {
@@ -217,6 +226,61 @@ func TestPackImportRetainsRaisedLevelWithoutDetectorHit_Integration(t *testing.T
 	}
 	if a := actionsByID(win3)["alpha"]; a["action"] != "unchanged" {
 		t.Errorf("v2 re-import action = %v, want unchanged", a["action"])
+	}
+}
+
+func TestPackMarkedBlockIDsFailClosed_Integration(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test")
+	}
+	pool := testdb.SetupTestDB(t)
+	ctx := context.Background()
+	const scope = "acme:fixture"
+	contentSHA := strings.Repeat("a", 64)
+	entries := []packfmt.ManifestEntry{{File: "blocks/0001-marked.md", SHA256: contentSHA}}
+	begin, err := store.BeginPackImport(ctx, pool, store.PackBeginInput{
+		Scope: scope, Name: "fixture", Version: 1, ManifestSHA256: "manifest-fixture",
+		Manifest: entries, WindowsTotal: 1, BlocksExpected: 1, Sensitivity: "public",
+	})
+	if err != nil || begin.Refusal != nil || begin.UUID == "" {
+		t.Fatalf("begin marked fixture: %+v err=%v", begin, err)
+	}
+	res, err := store.ImportBlocks(ctx, pool,
+		store.PackMark{Name: "fixture", UUID: begin.UUID, Version: 1, ManifestSHA256: "manifest-fixture"},
+		store.SensitivityWrite{Value: backends.SensPublic, Manual: true},
+		[]store.ImportBlock{{
+			File: entries[0].File, SHA256: contentSHA, PackID: "marked",
+			Category: "reference", Title: "marked", Content: "body", Scope: scope,
+		}}, entries, nil)
+	if err != nil || len(res) != 1 || res[0].Action != store.ImportCreated || res[0].Block == nil {
+		t.Fatalf("import marked fixture: results=%+v err=%v", res, err)
+	}
+	packID := res[0].Block.ID
+	plain, err := store.UpsertBlock(ctx, pool, "reference", "plain", "body", nil, nil, scope, true,
+		store.SensitivityWrite{}, "knowledge")
+	if err != nil {
+		t.Fatalf("seed plain block: %v", err)
+	}
+	plainID := plain.ID
+	qh := &QueryHandler{pool: pool}
+	results := []rrf.SearchResult{{ID: packID}, {ID: plainID}}
+
+	marked := qh.packMarkedIDs(ctx, results, "marked-ok")
+	if len(marked) != 1 || !marked[packID] || marked[plainID] {
+		t.Fatalf("packMarkedIDs = %v, want only %s marked", marked, packID)
+	}
+
+	// A read fault must fail CLOSED: every id is framed, never silently
+	// unframed. Closing the pool makes the query fail without a DB fault.
+	pool.Close()
+	all := qh.packMarkedIDs(ctx, results, "marked-error")
+	if len(all) != len(results) {
+		t.Fatalf("packMarkedIDs on read error = %v, want every one of %d ids framed", all, len(results))
+	}
+	for _, r := range results {
+		if !all[r.ID] {
+			t.Errorf("packMarkedIDs on read error left %s unframed: %v", r.ID, all)
+		}
 	}
 }
 
