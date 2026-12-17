@@ -9,7 +9,8 @@
 // pinned, from a live block of its scope — what the query hides it for
 // (dream.SupersedesMap, filterSuperseded) — also where the weighted
 // confidence leaves the pointer unset. A block the checked block supersedes
-// itself stays its candidate (issue #197: the pair is recorded clean).
+// itself stays its candidate (issue #197: the pair is recorded clean) —
+// through a pinned link also when another block supersedes it as well.
 //
 // Pinned here, on both routes of the batch (ctx_guard_check through its HNSW
 // index, and the exact check of a small circle) and statement by statement
@@ -18,7 +19,10 @@
 //   - TestGuardSupersededRoutesAnswerAlike: the cases above, the live
 //     duplicate behind a superseded twin, a weak guess (no supersede), an
 //     archived superseder, flag mode, the LLM verdict's batch, the own
-//     predecessor;
+//     predecessor — alone, superseded by another block's guess as well,
+//     with the pointer on another superseder — and the edge of that
+//     exception (an unpinned own guess keeps no predecessor another block
+//     supersedes);
 //   - TestGuardSupersededCrowd: a live duplicate behind more superseded
 //     blocks than the search window holds is found through the index.
 //
@@ -172,6 +176,7 @@ type sp201Case struct {
 	name  string
 	typ   string // the type of every block of the case
 	llm   bool   // the batch of guard.verdict = llm
+	pair  bool   // the match is the other end of a pinned supersedes link (issue #197)
 	build func(f *sp201Fixture, typ string) string
 	want  sp201Want
 }
@@ -295,7 +300,7 @@ func sp201Cases() []sp201Case {
 		{
 			// The own predecessor stays a candidate: the pinned pair is
 			// recorded clean (issue #197), as before migration 201.
-			name: "the checked block's own predecessor", typ: "knowledge",
+			name: "the checked block's own predecessor", typ: "knowledge", pair: true,
 			build: func(f *sp201Fixture, typ string) string {
 				v := epVec(f.rng)
 				c := f.write("C", typ, v)
@@ -303,6 +308,83 @@ func sp201Cases() []sp201Case {
 				return f.mustDeclare("N", typ, c, epNear(f.rng, v, 0.995))
 			},
 			want: clean("C"),
+		},
+		{
+			// The own predecessor another block supersedes as well: D's guess
+			// at raw 0.9 hides C on the query side and does not refuse N's
+			// declaration (only a settled superseder does), which moves the
+			// pointer to N. The pinned link N → C keeps C N's candidate, and
+			// the pair is recorded clean — not N archived against the live
+			// duplicate V behind C.
+			name: "own predecessor another block's guess supersedes as well", typ: "knowledge", pair: true,
+			build: func(f *sp201Fixture, typ string) string {
+				v := epVec(f.rng)
+				c := f.write("C", typ, v)
+				f.run(guard.SearchDefaultForTest)
+				d := f.write("D", typ, far(f))
+				f.mustGuess(d, c, 0.9, 0.75)
+				f.run(guard.SearchDefaultForTest)
+				f.write("V", typ, epNear(f.rng, v, 0.99))
+				f.run(guard.SearchDefaultForTest)
+				n := f.mustDeclare("N", typ, c, v)
+				if p, _ := f.pointer(c); p != n {
+					f.t.Fatalf("fixture: C's pointer %q after N's declaration, want N", p)
+				}
+				return n
+			},
+			want: clean("C"),
+		},
+		{
+			// The pointer stays with the first superseder (the reconcile's
+			// stay arm): D's guess at weighted 0.9 set it, N's guess confirmed
+			// later leaves it on D. The pinned link N → C keeps C N's
+			// candidate all the same.
+			name: "own predecessor whose pointer names another superseder", typ: "knowledge", pair: true,
+			build: func(f *sp201Fixture, typ string) string {
+				v := epVec(f.rng)
+				c := f.write("C", typ, v)
+				f.run(guard.SearchDefaultForTest)
+				d := f.write("D", typ, far(f))
+				f.mustGuess(d, c, 0.9, 1)
+				f.run(guard.SearchDefaultForTest)
+				f.write("V", typ, epNear(f.rng, v, 0.99))
+				f.run(guard.SearchDefaultForTest)
+				n := f.write("N", typ, v)
+				f.mustGuess(n, c, 0.9, 1)
+				if err := f.confirm(f.pool, n, c); err != nil {
+					f.t.Fatalf("confirm: %v", err)
+				}
+				if p, _ := f.pointer(c); p != d {
+					f.t.Fatalf("fixture: C's pointer %q after N's confirmed guess, want D", p)
+				}
+				return n
+			},
+			want: clean("C"),
+		},
+		{
+			// The boundary of the exception: an unpinned guess N → C is no
+			// pair the guard records clean, even where it carries C's pointer.
+			// C, which D supersedes as well, stays out, and N is checked
+			// against the live duplicate behind it — taking C would answer N
+			// near_duplicate against a block another block supersedes.
+			name: "own unpinned guess, another block's guess supersedes as well", typ: "knowledge",
+			build: func(f *sp201Fixture, typ string) string {
+				v := epVec(f.rng)
+				c := f.write("C", typ, v)
+				f.run(guard.SearchDefaultForTest)
+				d := f.write("D", typ, far(f))
+				f.mustGuess(d, c, 0.9, 0.75)
+				f.run(guard.SearchDefaultForTest)
+				f.write("V", typ, epNear(f.rng, v, 0.99))
+				f.run(guard.SearchDefaultForTest)
+				n := f.write("N", typ, v)
+				f.mustGuess(n, c, 0.9, 1)
+				if p, _ := f.pointer(c); p != n {
+					f.t.Fatalf("fixture: C's pointer %q after N's guess at weighted 0.9, want N", p)
+				}
+				return n
+			},
+			want: archived("V"),
 		},
 	}
 }
@@ -343,10 +425,30 @@ func (f *sp201Fixture) statements(id, typ string, llm bool) map[string]string {
 	return out
 }
 
+// verdict reads the guard's audit row of id (the one row with the thresholds
+// in its metadata — a block that guessed a supersede carries dream's rows as
+// well) and the block's guard_status and archive flag.
 func (f *sp201Fixture) verdict(id string) sp201Want {
 	f.t.Helper()
-	v := epVerdictOf(f.t, f.pool, id)
-	return sp201Want{decision: v.decision, match: f.roles[v.matched], status: v.status, archived: v.archived}
+	var (
+		v    sp201Want
+		m    string
+		rows int
+	)
+	if err := f.pool.QueryRow(context.Background(),
+		`SELECT coalesce(max(wl.decision), ''), coalesce(max(wl.matched_block_id::text), ''), count(wl.*)::int,
+		        coalesce(cb.guard_status, ''), cb.is_archived
+		   FROM context_blocks cb
+		   LEFT JOIN context_write_log wl ON wl.block_id = cb.id AND wl.metadata ? 'threshold_duplicate'
+		  WHERE cb.id = $1::uuid
+		  GROUP BY cb.id`, id).Scan(&v.decision, &m, &rows, &v.status, &v.archived); err != nil {
+		f.t.Fatalf("verdict of %s: %v", id, err)
+	}
+	if rows != 1 {
+		f.t.Fatalf("verdict of %s: %d audit rows of the guard, want 1", f.roles[id], rows)
+	}
+	v.match = f.roles[m]
+	return v
 }
 
 // TestGuardSupersededRoutesAnswerAlike: per case, on a database of its own
@@ -355,10 +457,9 @@ func (f *sp201Fixture) verdict(id string) sp201Want {
 func TestGuardSupersededRoutesAnswerAlike(t *testing.T) {
 	for ci, c := range sp201Cases() {
 		t.Run(c.name, func(t *testing.T) {
-			pair := c.name == "the checked block's own predecessor"
 			// The statements answer the decision; flag mode and the verdict's
 			// batch change only what the batch persists.
-			wantStmt := fmt.Sprintf("%s vs %q pair=%v", c.want.decision, c.want.match, pair)
+			wantStmt := fmt.Sprintf("%s vs %q pair=%v", c.want.decision, c.want.match, c.pair)
 			for _, route := range []struct {
 				name   string
 				search guard.Search

@@ -714,8 +714,15 @@ const archiveLockSQL = `SELECT CASE WHEN $1::uuid < $2::uuid
 // of the batch transaction by locks taken without waiting. It must still
 // stand as a candidate: not archived, and superseded by no block other than
 // the checked one — the definition of the check (guardNotSupersededSQL,
-// migration 201). Every way a block becomes superseded goes through one of
-// three locks, so the read holds to the commit:
+// migration 201) without its second arm. That arm keeps a predecessor
+// another block supersedes as well as the candidate of a block that
+// supersedes it through a pinned link, and the pair rule records that pair
+// clean (checkBlock): no archive verdict names it. One the claim meets
+// anyway — a pin committed between the snapshot of checkBlock's statement
+// and the later one of the function's search on the index route — is refused
+// as superseded, and the next run records the pair clean. Every way a block
+// becomes superseded goes through one of three locks, so the read holds to
+// the commit:
 //
 //   - archiveNeighbourSQL locks the neighbour's row FOR SHARE: the
 //     supersedes reconcile locks its target FOR NO KEY UPDATE (a
@@ -879,7 +886,8 @@ func checkBlock(ctx context.Context, tx pgx.Tx, blockID string, thresholdDuplica
 	// predecessor is not looked for. Since migration 201 a block another
 	// block supersedes is no candidate, except for the block that supersedes
 	// it (guardNotSupersededSQL): the checked block still meets its own
-	// predecessor here, and the pair rule still decides it.
+	// predecessor here, and the pair rule still decides it — through a pinned
+	// link also when another block supersedes the predecessor as well.
 	var supersedesPair bool
 	stmt := guardCheckExactSQL
 	if !exact {

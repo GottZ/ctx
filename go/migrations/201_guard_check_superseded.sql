@@ -32,7 +32,8 @@
 --     confirmed.
 --
 -- The rule. A block superseded by another block than the checked one is no
--- candidate, on both routes. It falls out of the neighbour search as a
+-- candidate, on both routes — unless the checked block supersedes it through
+-- a pinned link (below). It falls out of the neighbour search as a
 -- whole, not only out of the archive decision: the nearest live candidate
 -- behind it is found and decides (a superseded top-1 that only blocked the
 -- archive would leave a real duplicate behind it unseen, and still flag N
@@ -46,6 +47,17 @@
 -- blocks, and once archived against a third one it would hand the
 -- predecessor back to the query (an archived block supersedes nothing, issue
 -- #284) — a stale statement back where both are kept today.
+-- Superseded by another block as well, the predecessor stays a candidate
+-- only through the checked block's pinned link — a declaration, or a guess
+-- an operator confirmed — whatever the pointer names: a declaration
+-- outranks an unpinned guess of another block (only a settled superseder
+-- refuses it), and a confirm leaves the pointer on the first superseder.
+-- The pair rule records that pair clean. The checked block's pointer or
+-- unpinned guess alone does not keep it then: the pair rule records no
+-- unpinned pair clean, so the check would answer near_duplicate against a
+-- block another block supersedes — the defect above — and the archive's
+-- claim, which refuses such a neighbour, would leave the block pending in
+-- every run.
 --
 -- The link test is a subquery behind OFFSET 0: it stays a per-row probe for
 -- the candidate rows that pass the cheaper predicates, never a join over
@@ -70,7 +82,9 @@
 --
 -- COST. The candidate query and its plan are unchanged; the new work is a
 -- column test and one index probe per candidate row that passes the other
--- predicates, and the rows of the superseded blocks a scan passes over.
+-- predicates, a primary-key probe of the checked block's own link for a row
+-- that probe finds superseded by another block, and the rows of the
+-- superseded blocks a scan passes over.
 -- Measured before and after on the same store (docs/operations.md,
 -- "Migration 201").
 --
@@ -192,18 +206,29 @@ BEGIN
                 SELECT ts2.scope FROM context_tenant_scopes ts2 WHERE ts2.tenant_id = v_tenant))
       )
       -- superseded by no block other than the checked one (201): neither the
-      -- pointer nor a supersedes link the query side hides the block for
-      AND (cb.superseded_by IS NULL OR cb.superseded_by = p_block_id)
-      AND NOT EXISTS (
-            SELECT 1 FROM context_dream_links dl
-              JOIN context_blocks src ON src.id = dl.source_block_id
-             WHERE dl.target_block_id = cb.id
-               AND dl.relationship = 'supersedes'
-               AND (dl.raw_confidence >= 0.7 OR dl.pinned)
-               AND dl.source_block_id <> p_block_id
-               AND NOT src.is_archived
-               AND src.scope = cb.scope
-            OFFSET 0)
+      -- pointer nor a supersedes link the query side hides the block for —
+      -- or the checked block supersedes it through a pinned link, the pair
+      -- the pair rule records clean (issue #197), whoever else supersedes it
+      AND (
+            ((cb.superseded_by IS NULL OR cb.superseded_by = p_block_id)
+             AND NOT EXISTS (
+                   SELECT 1 FROM context_dream_links dl
+                     JOIN context_blocks src ON src.id = dl.source_block_id
+                    WHERE dl.target_block_id = cb.id
+                      AND dl.relationship = 'supersedes'
+                      AND (dl.raw_confidence >= 0.7 OR dl.pinned)
+                      AND dl.source_block_id <> p_block_id
+                      AND NOT src.is_archived
+                      AND src.scope = cb.scope
+                   OFFSET 0))
+         OR EXISTS (
+                   SELECT 1 FROM context_dream_links dl
+                    WHERE dl.source_block_id = p_block_id
+                      AND dl.target_block_id = cb.id
+                      AND dl.relationship = 'supersedes'
+                      AND dl.pinned
+                   OFFSET 0)
+      )
     ORDER BY cb.embedding::halfvec(1024) <=> v_embedding::halfvec(1024)
     LIMIT 1;
 
