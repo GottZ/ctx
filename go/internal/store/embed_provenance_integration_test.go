@@ -96,7 +96,7 @@ func TestEmbedProvenance_Integration(t *testing.T) {
 		if err := store.StoreEmbedding(ctx, pool, id, "", vec(0.9)); err == nil {
 			t.Fatalf("StoreEmbedding with model=\"\" succeeded, want fail-closed error")
 		}
-		if _, err := store.StoreEmbeddingIfUnchanged(ctx, pool, id, "w04-1-provenance", "body", "", vec(0.9)); err == nil {
+		if _, err := store.StoreEmbeddingIfUnchanged(ctx, pool, id, "w04-1-provenance", "body", store.EmbeddingSource{}, vec(0.9)); err == nil {
 			t.Fatalf("StoreEmbeddingIfUnchanged with model=\"\" succeeded, want fail-closed error")
 		}
 		if sameVec, model, stale := readState("post-failclosed"); !sameVec || model != "served-model-x" || !stale {
