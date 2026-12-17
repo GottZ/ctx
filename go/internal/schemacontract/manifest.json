@@ -1,9 +1,9 @@
 {
   "manifest_version": 1,
   "generated_against": {
-    "migration_max": 203,
-    "migration_count": 91,
-    "migration_chain_sha256": "9ce9c2b499994427c02952a64563edfd69cdf91a7a017b391813a1dcf90af136",
+    "migration_max": 204,
+    "migration_count": 92,
+    "migration_chain_sha256": "7f015cab2867a7d5b6d4b5bed05a5acda6efd0617e3a5f62acaa37f03d659e83",
     "pg_major": 18,
     "image": "pgvector-timescaledb:pg18"
   },
@@ -999,6 +999,233 @@
         {
           "name": "embed_excluded",
           "type": "boolean",
+          "not_null": true,
+          "storage": "p"
+        }
+      ],
+      "row_security": false
+    },
+    "context_call_archive": {
+      "columns": [
+        {
+          "name": "id",
+          "type": "uuid",
+          "not_null": true,
+          "storage": "p"
+        },
+        {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "not_null": true,
+          "storage": "p"
+        },
+        {
+          "name": "kind",
+          "type": "text",
+          "not_null": true,
+          "storage": "x"
+        },
+        {
+          "name": "run_id",
+          "type": "uuid",
+          "not_null": false,
+          "storage": "p"
+        },
+        {
+          "name": "call_seq",
+          "type": "integer",
+          "not_null": false,
+          "storage": "p"
+        },
+        {
+          "name": "call_id",
+          "type": "uuid",
+          "not_null": false,
+          "storage": "p"
+        },
+        {
+          "name": "group_id",
+          "type": "uuid",
+          "not_null": false,
+          "storage": "p"
+        },
+        {
+          "name": "attempt",
+          "type": "smallint",
+          "not_null": false,
+          "storage": "p"
+        },
+        {
+          "name": "retry",
+          "type": "boolean",
+          "not_null": true,
+          "storage": "p"
+        },
+        {
+          "name": "pipeline",
+          "type": "text",
+          "not_null": true,
+          "storage": "x"
+        },
+        {
+          "name": "prompt_id",
+          "type": "text",
+          "not_null": false,
+          "storage": "x"
+        },
+        {
+          "name": "prompt_version",
+          "type": "text",
+          "not_null": false,
+          "storage": "x"
+        },
+        {
+          "name": "prompt_variant",
+          "type": "text",
+          "not_null": false,
+          "storage": "x"
+        },
+        {
+          "name": "wire",
+          "type": "text",
+          "not_null": false,
+          "storage": "x"
+        },
+        {
+          "name": "path",
+          "type": "text",
+          "not_null": false,
+          "storage": "x"
+        },
+        {
+          "name": "backend_name",
+          "type": "text",
+          "not_null": false,
+          "storage": "x"
+        },
+        {
+          "name": "model",
+          "type": "text",
+          "not_null": false,
+          "storage": "x"
+        },
+        {
+          "name": "scopes",
+          "type": "text[]",
+          "not_null": true,
+          "storage": "x"
+        },
+        {
+          "name": "sensitivity",
+          "type": "text",
+          "not_null": false,
+          "storage": "x"
+        },
+        {
+          "name": "request_key",
+          "type": "bytea",
+          "not_null": false,
+          "storage": "x"
+        },
+        {
+          "name": "request_z",
+          "type": "bytea",
+          "not_null": false,
+          "storage": "x"
+        },
+        {
+          "name": "request_bytes",
+          "type": "integer",
+          "not_null": false,
+          "storage": "p"
+        },
+        {
+          "name": "status",
+          "type": "smallint",
+          "not_null": false,
+          "storage": "p"
+        },
+        {
+          "name": "response_z",
+          "type": "bytea",
+          "not_null": false,
+          "storage": "x"
+        },
+        {
+          "name": "response_bytes",
+          "type": "integer",
+          "not_null": false,
+          "storage": "p"
+        },
+        {
+          "name": "response_complete",
+          "type": "boolean",
+          "not_null": true,
+          "storage": "p"
+        },
+        {
+          "name": "headers",
+          "type": "jsonb",
+          "not_null": false,
+          "storage": "x"
+        },
+        {
+          "name": "error_class",
+          "type": "text",
+          "not_null": false,
+          "storage": "x"
+        },
+        {
+          "name": "duration_ms",
+          "type": "integer",
+          "not_null": false,
+          "storage": "p"
+        },
+        {
+          "name": "decode",
+          "type": "jsonb",
+          "not_null": false,
+          "storage": "x"
+        },
+        {
+          "name": "inputs_z",
+          "type": "bytea",
+          "not_null": false,
+          "storage": "x"
+        },
+        {
+          "name": "nonces",
+          "type": "text[]",
+          "not_null": false,
+          "storage": "x"
+        },
+        {
+          "name": "ctx_version",
+          "type": "text",
+          "not_null": false,
+          "storage": "x"
+        },
+        {
+          "name": "codec",
+          "type": "text",
+          "not_null": true,
+          "storage": "x"
+        },
+        {
+          "name": "trace",
+          "type": "jsonb",
+          "not_null": false,
+          "storage": "x"
+        },
+        {
+          "name": "client_request_id",
+          "type": "text",
+          "not_null": false,
+          "storage": "x"
+        },
+        {
+          "name": "stored_bytes",
+          "type": "integer",
           "not_null": true,
           "storage": "p"
         }
@@ -5401,6 +5628,12 @@
     "context_blocks_pkey": {
       "def_hash": "4000194f82c719f914999715ffa4714b07c9a15ea9a69ea2f384a3f0c83d7e3e"
     },
+    "context_call_archive_created_at_idx": {
+      "def_hash": "5fa003d7000009d7cc4b5891656897c25c8a6c51ea7607d46444283250cd1680"
+    },
+    "context_call_archive_pkey": {
+      "def_hash": "28ad70ca739d6a960d25033e76c865a06767eb673950f2ae4d54d664fae4c4e4"
+    },
     "context_chat_messages_pkey": {
       "def_hash": "7566dec432d98f353e75f28aab1a66e2527184d177b691e82d79b4bd4a5c7959"
     },
@@ -5713,6 +5946,15 @@
     },
     "idx_blocks_workflow_created": {
       "def_hash": "71f4fd1b721c325c93a095d2f83ee15aa8f6b3e0ca98de4a1b368dff03e94696"
+    },
+    "idx_call_archive_call": {
+      "def_hash": "acabf9b3faaa1a77e52c3b8f38280d98591136960c62354d0fdaff8101b875f0"
+    },
+    "idx_call_archive_pipeline": {
+      "def_hash": "3f9fd3d16412fa7aadcf071cfde8e83eed7e017a4c02949649b6fb31b36fe929"
+    },
+    "idx_call_archive_scopes": {
+      "def_hash": "67eb746eb055be216fb7fb7c38b3c861b38177684a144d205f895d9da3efe026"
     },
     "idx_chat_sessions_created_by": {
       "def_hash": "2e90ad595e574fd0094b3cafe3bf930c0ec2abbdd3a4a17c11c58fc0f8017991"
@@ -6621,6 +6863,7 @@
   },
   "rules": {},
   "hypertables": [
+    "context_call_archive",
     "context_llm_log",
     "context_pending_writes"
   ],

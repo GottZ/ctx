@@ -414,6 +414,9 @@ func judgePair(ctx context.Context, pool *pgxpool.Pool, r *Router, n, c *guard.V
 		return p, nil
 	}
 	p.Source = guard.VerdictSourceLLM
+	// Both orders of the pair are one group in the call archive (#677): the
+	// archive decision reads them together (archiveDecision).
+	ctx = archiveSeries(ctx)
 	first, err := askVerdict(ctx, pool, r, n, c, true, asked)
 	if err != nil {
 		return p, err
@@ -527,6 +530,8 @@ func askVerdict(ctx context.Context, pool *pgxpool.Pool, r *Router, n, c *guard.
 			llmlog.Record(pool, entry.Slimmed(r.Devmode))
 		}
 	}()
+	ctx = archiveCall(ctx, GuardVerdictPipeline, promptGuardVerdict,
+		guardVerdictInputs{N: n, C: c, NFirst: nFirst}, nonce, verdictScopes(n, c), required, entry)
 
 	opts := llm.DecideThinkingOptions(guardVerdictMaxTokens)
 	opts.Caller = GuardVerdictPipeline

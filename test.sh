@@ -424,8 +424,10 @@ T="T07 SCHEMA_INTEGRITY"
 # Tabelle hinzu; 192 fügt context_install hinzu → 72 Tabellen, Spalten
 # unverändert; 197 fügt context_llm_recordings hinzu → 73 Tabellen,
 # context_blocks-Spalten unverändert; 198 fügt context_api_keys.scope_narrowing
-# hinzu → 73 Tabellen, context_blocks-Spalten unverändert).
-T07_EXPECT_TABLES=73
+# hinzu → 73 Tabellen, context_blocks-Spalten unverändert; 204 fügt
+# context_call_archive hinzu → 74 Tabellen, context_blocks-Spalten
+# unverändert).
+T07_EXPECT_TABLES=74
 T07_EXPECT_COLUMNS=45
 
 t07_count_fallback() {
@@ -436,7 +438,7 @@ t07_count_fallback() {
   if [[ "$tc" == "$T07_EXPECT_TABLES" ]] && [[ "$col" == "$T07_EXPECT_COLUMNS" ]]; then
     pass "$T (contract-CLI nicht verfügbar — Zähl-Fallback (Prä-Deploy); tables=$tc, columns=$col; $reason)"
   else
-    fail "$T" "Zähl-Fallback (Prä-Deploy, $reason): expected $T07_EXPECT_TABLES tables + $T07_EXPECT_COLUMNS columns (Stand Mig 198), got tables=$tc columns=$col"
+    fail "$T" "Zähl-Fallback (Prä-Deploy, $reason): expected $T07_EXPECT_TABLES tables + $T07_EXPECT_COLUMNS columns (Stand Mig 204), got tables=$tc columns=$col"
   fi
 }
 

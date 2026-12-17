@@ -131,6 +131,7 @@ type Config struct {
 	MCP            MCPServerConfig
 	Search         SearchConfig
 	Guard          GuardConfig
+	Archive        ArchiveConfig
 
 	// sources records the origin per registry key ("env" | "default"; F2 adds
 	// "settings"). Written once by the loader, read-only afterwards.
@@ -3525,4 +3526,77 @@ func (c *Config) DSN() string {
 		dsn += fmt.Sprintf("&connect_timeout=%d", int(DefaultDBConnectTimeout/time.Second))
 	}
 	return dsn
+}
+
+// ArchiveConfig is the call archive (issue #677, migration 204,
+// internal/callarchive/record): the wire of the decide family's model calls
+// with the prompt builder's inputs and the decode options, written
+// asynchronously into context_call_archive as test material for local
+// development (docs/operations.md, "The call archive").
+//
+// Every key is settings-only (env:"-"): an env would switch recording on or
+// widen it by a compose edit that leaves no audit row. All but opt_out are
+// global-only: they bound a process-wide writer and a server-wide table.
+//
+// Recording a tenant needs THREE things — archive.record on, the tenant's id
+// in archive.tenants, and no archive.opt_out = true for it. The per-tenant
+// switch is a list of tenant ids in a global-only key and not a row in the
+// tenant's scope, because the default tenant's configuration scope IS
+// _global: a row "on" for it would switch on every tenant without a row of
+// its own. Only a server-admin writes archive.tenants (global-only); a
+// tenant-admin can only switch its tenant off (archive.opt_out, guard
+// GuardTowardOff).
+type ArchiveConfig struct {
+	// Record is the main switch; off by default, nothing is recorded.
+	Record bool `key:"archive.record" env:"-" default:"false" mut:"hot" tenancy:"global-only"`
+	// Tenants lists the ids of the tenants a server-admin switched on,
+	// comma-separated (V78: each a uuid). Ids, not slugs: a slug comes back
+	// with the next tenant of that name, an id never.
+	Tenants string `key:"archive.tenants" env:"-" default:"" mut:"hot" tenancy:"global-only"`
+	// OptOut switches recording off: at _global for every tenant (the
+	// server-admin's value), in a tenant's scope for that tenant. A
+	// tenant-admin may write true; false only while the _global value is
+	// false (GuardTowardOff) — it can never record more than the server-admin
+	// switched on.
+	OptOut bool `key:"archive.opt_out" env:"-" default:"false" mut:"hot" guard:"toward-off" tenancy:"tenant-overridable"`
+	// Pipelines are the pipelines recorded, comma-separated (the decide
+	// family by default; a pipeline without a call context records nothing
+	// whatever this says).
+	Pipelines string `key:"archive.pipelines" env:"-" default:"guard-verdict,dream-eval,dream-recurrence" mut:"hot" tenancy:"global-only"`
+	// RetentionDays drops a day's chunk once it is older (0: no time limit,
+	// the budget alone bounds the table).
+	RetentionDays int `key:"archive.retention_days" env:"-" default:"30" mut:"hot" tenancy:"global-only"`
+	// MaxBytes bounds the stored (compressed) bytes of the whole archive,
+	// enforced when a row is admitted; 0: no byte limit.
+	MaxBytes int `key:"archive.max_bytes" env:"-" default:"8589934592" mut:"hot" tenancy:"global-only"`
+	// PipelineShare is the part of max_bytes one pipeline may hold (V78:
+	// 0 to 1; 0 is no share of its own): a backlog of one pipeline cannot
+	// push the others' history out.
+	PipelineShare float64 `key:"archive.pipeline_share" env:"-" default:"0.6" mut:"hot" tenancy:"global-only"`
+	// RowsPerMinute bounds the rows one caller (an api key, a consumer, a
+	// background pipeline) makes per minute; 0: no limit.
+	RowsPerMinute int `key:"archive.rows_per_minute" env:"-" default:"600" mut:"hot" tenancy:"global-only"`
+	// MaxSensitivity is the most sensitive call recorded; a call above it
+	// writes no row (counted). credentials records every call.
+	MaxSensitivity backends.Sensitivity `key:"archive.max_sensitivity" env:"-" default:"personal" mut:"hot" tenancy:"global-only"`
+}
+
+// ArchiveTenants is archive.tenants as a set of ids (V78 has checked them).
+func (c *Config) ArchiveTenants() map[string]bool {
+	return csvSet(c.Archive.Tenants)
+}
+
+// ArchivePipelines is archive.pipelines as a set.
+func (c *Config) ArchivePipelines() map[string]bool {
+	return csvSet(c.Archive.Pipelines)
+}
+
+func csvSet(s string) map[string]bool {
+	out := map[string]bool{}
+	for _, f := range strings.Split(s, ",") {
+		if f = strings.TrimSpace(f); f != "" {
+			out[strings.ToLower(f)] = true
+		}
+	}
+	return out
 }

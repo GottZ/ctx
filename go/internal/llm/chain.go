@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/GottZ/ctx/internal/backends"
+	"github.com/GottZ/ctx/internal/callarchive"
 	"github.com/GottZ/ctx/internal/dispatch"
 	"github.com/GottZ/ctx/internal/httpx"
 	"github.com/GottZ/ctx/internal/llmlog"
@@ -346,11 +347,23 @@ func ChatChainVia(ctx context.Context, call ChatFunc, chain []backends.Backend, 
 		// call; the pass-through state yields a real 0.
 		waitMs := lease.WaitDur().Milliseconds()
 
+		// The call archive (#677): a call whose site set a call context
+		// gets the attempt's row and decode options next to it — what the
+		// recorder at httpx.DoRetryOnce stores with the wire, and what an
+		// answer needs to be decoded again the same way.
+		callCtx := runCtx
+		if callarchive.CallFrom(ctx) != nil {
+			callCtx = callarchive.WithAttempt(runCtx, &callarchive.Attempt{
+				Backend: b.Name, Index: i, ProviderClass: b.ProviderClass,
+				Model: resolved.Model, Decode: opts.archiveDecode(variant),
+			})
+		}
+
 		start := time.Now()
 		resp, err := func() (*ChatResponse, error) {
 			// defer is the only allowed release form (B1: panic-safe).
 			defer lease.Release()
-			resp, err := call(runCtx, resolved, system, user, opts, timeout)
+			resp, err := call(callCtx, resolved, system, user, opts, timeout)
 			if resp != nil {
 				// MW22 meter feed: backend-reported usage in the llmlog
 				// dimensions, booked into the fairness window at Release.

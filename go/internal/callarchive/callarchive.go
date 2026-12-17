@@ -1,0 +1,174 @@
+// Package callarchive carries what the call archive (issue #677, ENTWURF
+// §E1–§E3 of the plan) needs to know about a model call beyond its wire: the
+// call context a call site sets (call id, group, pipeline, prompt identity,
+// the prompt builder's inputs, the nonces, the scopes whose content the
+// prompt shows, the sensitivity) and the attempt context the chain walk sets
+// per attempt (backend, chain index, provider class, model, the decode
+// options that never go on the wire). Both ride the context.Context of the
+// call down to httpx.DoRetryOnce, where the recorder (package
+// callarchive/record) reads them.
+//
+// This package is a leaf: the standard library and the uuid module, nothing
+// of ctx. The llm package and the model-facing packages that import it must
+// not pull the corpus or the store in through it.
+//
+// Source: https://github.com/GottZ/ctx
+package callarchive
+
+import (
+	"context"
+	"encoding/json"
+	"sync/atomic"
+
+	"github.com/google/uuid"
+)
+
+// Call is one call site's call: one logical model call, which the chain walk
+// may make as several physical attempts (one archive row each). A call site
+// builds it only while Enabled() says recording is on; the recorder decides
+// per row whether it is written.
+type Call struct {
+	// ID is the call's own id (uuid v7), stamped into the llmlog row's
+	// metadata.call_id: the bridge from the archive to the llmlog row.
+	ID string
+	// Group ties calls that are read together: both orders of a guard
+	// verdict pair, the pairs of a decide series. "" for none.
+	Group string
+	// Pipeline is the llmlog pipeline the call logs under.
+	Pipeline string
+	// The prompt identity of the system prompt (prompts.Identity).
+	PromptID, PromptVersion, PromptVariant string
+	// Inputs are the prompt builder's inputs, JSON, in the form the
+	// package's bench shims take them: what a later build of the builder
+	// renders the same case from. Marshalled by the call site at the call,
+	// so a later change of the caller's values does not reach the row.
+	Inputs json.RawMessage
+	// Nonces are the promptguard nonces the build used. The recorder
+	// replaces exactly these with the null nonce for the row's request key,
+	// never a pattern (a user's own "id=<16 hex>" stays as written).
+	Nonces []string
+	// Scopes are the scopes of every block whose text or title the prompt
+	// shows. The recorder resolves the tenant of each, and writes the row
+	// only when every one of them has recording on; empty: no row.
+	Scopes []string
+	// Sensitivity is the sensitivity the call's chain resolved at.
+	Sensitivity string
+	// Caller is who the call is attributed to for the per-caller row limit:
+	// an api key id or consumer id, "" for a background run.
+	Caller string
+
+	tries atomic.Int32 // physical attempts begun without an Attempt context
+}
+
+// NewCall returns a call with a fresh id for pipeline.
+func NewCall(pipeline string) *Call {
+	c := &Call{ID: NewID()}
+	c.Pipeline = pipeline // assigned, not keyed: no prompt is built here (promptguard's call-site census)
+	return c
+}
+
+// NewID is a fresh uuid v7 as text ("" if the random source failed, which
+// the recorder reads as a call without an id).
+func NewID() string {
+	id, err := uuid.NewV7()
+	if err != nil {
+		return ""
+	}
+	return id.String()
+}
+
+// Attempt is one attempt of the chain walk (llm.ChatChainVia): the row the
+// attempt went to and the options it decoded its answer with.
+type Attempt struct {
+	Backend       string
+	Index         int
+	ProviderClass string
+	Model         string
+	// Decode holds the decode options of the attempt that are not on the
+	// wire (llm.Options.DecideAfterThinking, whether a reasoning trace may
+	// stand in for the answer, the thinking stage, the prompt variant): the
+	// options an answer has to be decoded with again to read the same.
+	Decode map[string]any
+
+	tries atomic.Int32
+}
+
+// Try counts one physical attempt under a and reports whether it repeats
+// an earlier one (httpx.DoRetryOnce's retry after a transport error).
+func (a *Attempt) Try() (retry bool) { return a.tries.Add(1) > 1 }
+
+// Try counts one physical attempt of a call made without an Attempt context.
+func (c *Call) Try() (retry bool) { return c.tries.Add(1) > 1 }
+
+type callKey struct{}
+type attemptKey struct{}
+type groupKey struct{}
+
+// WithGroup returns ctx naming the group (Call.Group) of the calls made
+// under it: a decide series sets one for its pairs, a verdict pair one for
+// its two orders.
+func WithGroup(ctx context.Context, id string) context.Context {
+	return context.WithValue(ctx, groupKey{}, id)
+}
+
+// GroupFrom is the group WithGroup put into ctx, "" for none.
+func GroupFrom(ctx context.Context) string {
+	g, _ := ctx.Value(groupKey{}).(string)
+	return g
+}
+
+// WithCall returns ctx carrying c (nil: ctx unchanged).
+func WithCall(ctx context.Context, c *Call) context.Context {
+	if c == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, callKey{}, c)
+}
+
+// CallFrom is the call WithCall put into ctx, nil for none.
+func CallFrom(ctx context.Context) *Call {
+	c, _ := ctx.Value(callKey{}).(*Call)
+	return c
+}
+
+// WithAttempt returns ctx carrying a.
+func WithAttempt(ctx context.Context, a *Attempt) context.Context {
+	return context.WithValue(ctx, attemptKey{}, a)
+}
+
+// AttemptFrom is the attempt WithAttempt put into ctx, nil for none.
+func AttemptFrom(ctx context.Context) *Attempt {
+	a, _ := ctx.Value(attemptKey{}).(*Attempt)
+	return a
+}
+
+// enabled reports whether recording is on at all (archive.record); ctxd
+// installs it from the settings. nil: off.
+var enabled atomic.Pointer[func() bool]
+
+// SetEnabled installs the switch Enabled reads (nil: always off).
+func SetEnabled(f func() bool) {
+	if f == nil {
+		enabled.Store(nil)
+		return
+	}
+	enabled.Store(&f)
+}
+
+// Enabled reports whether a call site should build its Call: recording is
+// on in this process. One atomic load and the installed check; false costs
+// a call site nothing more.
+func Enabled() bool {
+	f := enabled.Load()
+	return f != nil && (*f)()
+}
+
+// MarshalInputs is the JSON of v for Call.Inputs; nil when v does not
+// marshal (the row then carries no inputs).
+func MarshalInputs(v any) json.RawMessage {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return nil
+	}
+	return b
+}

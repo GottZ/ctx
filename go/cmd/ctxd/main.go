@@ -17,6 +17,7 @@ import (
 
 	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/blocktype"
+	"github.com/GottZ/ctx/internal/callarchive/record"
 	"github.com/GottZ/ctx/internal/config"
 	"github.com/GottZ/ctx/internal/dispatch"
 	"github.com/GottZ/ctx/internal/events"
@@ -743,6 +744,8 @@ func main() {
 	// from the hot snapshot, installed before any wire call like the
 	// observer (failover.CurrentPolicy is ctx, the narrowest, without it).
 	failover.SetPolicySource(busyFailoverPolicy(cfgStore))
+	// #677: the call archive's tap, before any wire call (as the observer).
+	startCallArchive(ctx, pool, cfgStore, backendPool)
 	// A04-W4 (design/04 §3.2b): the reconcile below is the boot half of the
 	// embed-cache coupled diff. The listener's diff rides the NOTIFY funnel and
 	// therefore only sees edits made while this process runs; a pool row or
@@ -983,7 +986,16 @@ func shutdownSequence(srv *http.Server, sched drainer, pool *pgxpool.Pool, force
 	slog.Info("waiting for scheduler shutdown")
 	sched.Wait()
 
+	// The call archive's queue (#677) is written by model calls of both
+	// sides; it settles once, alongside the second llmlog settle and bounded
+	// by the same timeout, so it adds nothing to the sum.
+	archiveSettled := make(chan struct{})
+	go func() {
+		defer close(archiveSettled)
+		settleCallArchive(record.Installed(), llmlogSettleTimeout)
+	}()
 	settleLLMLog(pool, llmlogSettleTimeout, "scheduler")
+	<-archiveSettled
 }
 
 // settleLLMLog waits up to timeout for the pool's pending llmlog inserts and

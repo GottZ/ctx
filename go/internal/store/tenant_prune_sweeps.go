@@ -71,6 +71,9 @@ var pruneScopeSweeps = []struct{ table, rel, sql string }{
 	{"graph_cluster_topic", "graph_cluster_topic", `DELETE FROM graph_cluster_topic WHERE scope IN ` + pruneOwnedSQL},
 	{"graph_overview_meta", "graph_overview_meta", `DELETE FROM graph_overview_meta WHERE scope IN ` + pruneOwnedSQL},
 	{"graph_overview_run", "graph_overview_run", `DELETE FROM graph_overview_run WHERE scope_set && $1::text[] AND scope_set && ARRAY` + pruneOwnedSQL},
+	// The call archive (issue #677) after its batched pass (pruneCallArchive):
+	// in a closing round it finds what a writer without the run gate wrote.
+	{"context_call_archive", "context_call_archive", `DELETE FROM context_call_archive WHERE scopes && $1::text[] AND scopes && ARRAY` + pruneOwnedSQL},
 	{"context_settings_audit", "context_settings_audit", `DELETE FROM context_settings_audit WHERE entity_type = 'setting' AND scope IN ` + pruneOwnedSQL},
 }
 

@@ -1,0 +1,414 @@
+//go:build integration
+
+package dream
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/klauspost/compress/zstd"
+
+	"github.com/GottZ/ctx/internal/backends"
+	"github.com/GottZ/ctx/internal/blocktype"
+	"github.com/GottZ/ctx/internal/callarchive"
+	"github.com/GottZ/ctx/internal/callarchive/record"
+	"github.com/GottZ/ctx/internal/guard"
+	"github.com/GottZ/ctx/internal/llmlog"
+	"github.com/GottZ/ctx/internal/store"
+	"github.com/GottZ/ctx/internal/testdb"
+)
+
+// The call archive (#677) on the real verdict path: a block flagged by the
+// guard batch is judged by RunGuardVerdicts through the dream router, the
+// production wire (chatOpenAI, httpx.DoRetryOnce) and the installed recorder,
+// against a backend that answers in SGLang's shape — a reasoning trace, a
+// visible letter and logprobs.content with 20 alternatives per position. The
+// archive must then hold everything a later replay needs: the request as the
+// backend received it (thinking overlay, logprobs, the row's extra_body), the
+// answer as it was sent, the builder inputs, the nonce, the decode options,
+// the scopes, and the call_id of the llmlog row.
+//
+//	go test -tags=integration ./internal/dream/ -run TestCallArchive -count=1 -v
+
+// sglangVerdict is a synthetic answer of the verdict's form: the trace's
+// tokens, "</think>", then the letter; every position with 20 alternatives.
+func sglangVerdict(letter string) []byte {
+	type alt struct {
+		Token   string  `json:"token"`
+		Logprob float64 `json:"logprob"`
+	}
+	type pos struct {
+		Token       string  `json:"token"`
+		Logprob     float64 `json:"logprob"`
+		TopLogprobs []alt   `json:"top_logprobs"`
+	}
+	var content []pos
+	for i, tok := range []string{"N", " und", " C", " sagen", " dasselbe", ".", "</think>", "\n\n", letter} {
+		p := pos{Token: tok, Logprob: -0.001 * float64(i)}
+		p.TopLogprobs = append(p.TopLogprobs, alt{Token: tok, Logprob: -0.001})
+		for j := 0; len(p.TopLogprobs) < 20; j++ {
+			c := string(rune('A' + j))
+			if c == tok {
+				continue
+			}
+			p.TopLogprobs = append(p.TopLogprobs, alt{Token: c, Logprob: -8 - float64(j)})
+		}
+		content = append(content, p)
+	}
+	b, _ := json.Marshal(map[string]any{
+		"id": "synthetic-verdict", "object": "chat.completion", "model": "synthetic-model",
+		"choices": []any{map[string]any{
+			"index": 0, "finish_reason": "stop",
+			"message":  map[string]any{"role": "assistant", "content": letter, "reasoning_content": "N und C sagen dasselbe."},
+			"logprobs": map[string]any{"content": content},
+		}},
+		"usage": map[string]any{"prompt_tokens": 1200, "completion_tokens": len(content)},
+	})
+	return b
+}
+
+// archiveTestRecorder installs a recorder that records every decide-family
+// call of the default tenant, and turns it off again at the end.
+func archiveTestRecorder(t *testing.T, pol record.Policy, opts record.Options) *record.Recorder {
+	t.Helper()
+	opts.Policy = func() record.Policy { return pol }
+	rec := record.New(opts)
+	record.Install(rec)
+	callarchive.SetEnabled(func() bool { return pol.Record })
+	t.Cleanup(func() {
+		record.Install(nil)
+		callarchive.SetEnabled(nil)
+	})
+	return rec
+}
+
+func defaultTenantPolicy() record.Policy {
+	return record.Policy{
+		Record: true, Tenants: map[string]bool{store.DefaultTenantID: true},
+		Pipelines:      map[string]bool{GuardVerdictPipeline: true, "dream-eval": true, "dream-recurrence": true},
+		MaxSensitivity: string(backends.SensCredentials), MaxBytes: 1 << 30, PipelineShare: 1,
+	}
+}
+
+type archRow struct {
+	callID, groupID, pipeline, wire, path, backend, model, sensitivity, promptID string
+	scopes, nonces                                                               []string
+	attempt                                                                      int
+	status                                                                       *int
+	complete                                                                     bool
+	reqZ, respZ, inZ, reqKey                                                     []byte
+	decode                                                                       map[string]any
+	headers                                                                      map[string]string
+	reqBytes, respBytes, stored                                                  int
+}
+
+func unz(t *testing.T, b []byte) []byte {
+	t.Helper()
+	if b == nil {
+		return nil
+	}
+	dec, err := zstd.NewReader(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dec.Close()
+	out, err := dec.DecodeAll(b, nil)
+	if err != nil {
+		t.Fatalf("zstd: %v", err)
+	}
+	return out
+}
+
+func TestCallArchiveRecordsTheGuardVerdict(t *testing.T) {
+	ctx := context.Background()
+	pool := testdb.SetupTestDB(t)
+	gvSeed(t, pool)
+
+	const key = "sk-archive-test-0123456789"
+	answer := sglangVerdict("A")
+	var mu sync.Mutex
+	var received [][]byte
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		received = append(received, raw)
+		mu.Unlock()
+		if r.Header.Get("Authorization") != "Bearer "+key {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(answer)
+	}))
+	defer srv.Close()
+
+	row := thinkingDreamRow(srv.URL, map[string]string{GuardVerdictPipeline: "low"})
+	row.APIKey = key
+	p := backends.NewPool(nil, nil)
+	p.SeedSnapshotForTest([]backends.Backend{row})
+	r := &Router{Pool: p, Admit: testAdmit()}
+
+	rec := archiveTestRecorder(t, defaultTenantPolicy(), record.Options{Pool: pool, Keys: func() []string { return []string{key} }, Version: "test"})
+
+	st, err := RunGuardVerdicts(ctx, pool, r, blocktype.NewRegistry().Snapshot(),
+		[]string{"private", "shared", "work"}, GuardVerdictOptions{Batch: 10, Candidates: 3, EfSearch: 800})
+	if err != nil {
+		t.Fatalf("RunGuardVerdicts: %v", err)
+	}
+	t.Logf("verdict stats: %+v", st)
+	sctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	if err := rec.Settle(sctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := llmlog.Settle(sctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	sent := append([][]byte(nil), received...)
+	mu.Unlock()
+	if len(sent) != 2 {
+		t.Fatalf("the backend got %d calls, want 2 (both orders of the pair)", len(sent))
+	}
+
+	rows, err := pool.Query(ctx, `SELECT call_id::text, coalesce(group_id::text,''), pipeline, wire, path, backend_name, model,
+	    scopes, sensitivity, prompt_id, nonces, attempt, status, response_complete, request_z, response_z, inputs_z,
+	    request_key, decode, headers, request_bytes, response_bytes, stored_bytes
+	  FROM context_call_archive ORDER BY created_at, id`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []archRow
+	for rows.Next() {
+		var a archRow
+		var attempt int16
+		var status *int16
+		if err := rows.Scan(&a.callID, &a.groupID, &a.pipeline, &a.wire, &a.path, &a.backend, &a.model,
+			&a.scopes, &a.sensitivity, &a.promptID, &a.nonces, &attempt, &status, &a.complete, &a.reqZ, &a.respZ, &a.inZ,
+			&a.reqKey, &a.decode, &a.headers, &a.reqBytes, &a.respBytes, &a.stored); err != nil {
+			t.Fatal(err)
+		}
+		a.attempt = int(attempt)
+		if status != nil {
+			s := int(*status)
+			a.status = &s
+		}
+		got = append(got, a)
+	}
+	rows.Close()
+	if len(got) != 2 {
+		t.Fatalf("archive rows = %d, want 2", len(got))
+	}
+	if got[0].groupID == "" || got[0].groupID != got[1].groupID {
+		t.Errorf("group ids %q / %q, want one group for both orders", got[0].groupID, got[1].groupID)
+	}
+	for i, a := range got {
+		req := unz(t, a.reqZ)
+		resp := unz(t, a.respZ)
+		if !bytes.Equal(req, sent[i]) {
+			t.Errorf("row %d: archived request differs from the body the backend received", i)
+		}
+		if !bytes.Equal(resp, answer) {
+			t.Errorf("row %d: archived answer differs from the bytes sent", i)
+		}
+		if a.status == nil || *a.status != 200 || !a.complete || a.reqBytes != len(req) || a.respBytes != len(resp) {
+			t.Errorf("row %d: status %v complete %v sizes %d/%d", i, a.status, a.complete, a.reqBytes, a.respBytes)
+		}
+		if a.pipeline != GuardVerdictPipeline || a.wire != "openai-chat" || a.path != "/v1/chat/completions" ||
+			a.backend != "dream-row" || a.model != "m" || a.promptID != promptGuardVerdict.ID {
+			t.Errorf("row %d: identity %+v", i, a)
+		}
+		if strings.Join(a.scopes, ",") != "private" || a.sensitivity != "internal" {
+			t.Errorf("row %d: scopes %v sensitivity %q", i, a.scopes, a.sensitivity)
+		}
+		// The parameters on the wire: the thinking overlay of the row's
+		// stage for the caller, logprobs, and what the row's extra_body adds.
+		var wire map[string]any
+		if err := json.Unmarshal(req, &wire); err != nil {
+			t.Fatal(err)
+		}
+		if wire["logprobs"] != true || wire["top_logprobs"] != float64(20) {
+			t.Errorf("row %d: logprobs on the wire %v/%v", i, wire["logprobs"], wire["top_logprobs"])
+		}
+		if ctk, _ := wire["chat_template_kwargs"].(map[string]any); ctk["reasoning_effort"] != "low" {
+			t.Errorf("row %d: the thinking overlay is not in the archived request: %v", i, wire["chat_template_kwargs"])
+		}
+		// The answer: trace and the whole logprob list.
+		if !bytes.Contains(resp, []byte(`"reasoning_content"`)) || bytes.Count(resp, []byte(`"top_logprobs"`)) != 9 {
+			t.Errorf("row %d: the answer lacks the trace or the logprob list", i)
+		}
+		// The decode options that are not on the wire.
+		if a.decode["decide_after_thinking"] != true || a.decode["thinking_on"] != true || a.decode["trace_is_no_answer"] != true {
+			t.Errorf("row %d: decode %v", i, a.decode)
+		}
+		// The nonce: in the prompt, named on the row.
+		if len(a.nonces) != 1 || !bytes.Contains(req, []byte("id="+a.nonces[0])) {
+			t.Errorf("row %d: nonces %v not those of the request", i, a.nonces)
+		}
+		// The builder inputs render the archived prompt again.
+		var in guardVerdictInputs
+		if err := json.Unmarshal(unz(t, a.inZ), &in); err != nil || in.N == nil || in.C == nil {
+			t.Fatalf("row %d: inputs %v", i, err)
+		}
+		sys, usr := BenchBuildGuardVerdictPrompt(in.N, in.C, in.NFirst, a.nonces[0])
+		msgs, _ := wire["messages"].([]any)
+		if len(msgs) != 2 || msgs[0].(map[string]any)["content"] != sys || msgs[1].(map[string]any)["content"] != usr {
+			t.Errorf("row %d: the archived inputs do not render the archived prompt", i)
+		}
+		if in.NFirst != (i == 0) {
+			t.Errorf("row %d: n_first %v", i, in.NFirst)
+		}
+		// The key never reaches a column.
+		for name, b := range map[string][]byte{"request": req, "response": resp, "inputs": unz(t, a.inZ)} {
+			if bytes.Contains(b, []byte(key)) {
+				t.Errorf("row %d: the backend key is in %s", i, name)
+			}
+		}
+		if a.headers["Content-Type"] != "application/json" || len(a.headers) != 1 {
+			t.Errorf("row %d: headers %v", i, a.headers)
+		}
+		// The bridge to the llmlog row.
+		var n int
+		if err := pool.QueryRow(ctx, `SELECT count(*) FROM context_llm_log WHERE pipeline = $1 AND metadata->>'call_id' = $2`,
+			GuardVerdictPipeline, a.callID).Scan(&n); err != nil || n != 1 {
+			t.Errorf("row %d: llmlog rows with call_id %s = %d (err %v), want 1", i, a.callID, n, err)
+		}
+	}
+	if s := rec.Stats(); s.Recorded != 2 || s.Failed != 0 {
+		t.Errorf("stats %+v, want 2 recorded", s)
+	}
+}
+
+// TestCallArchiveSkipsAnUnlistedTenantOfABackgroundRun is acceptance 3 of
+// #677 on the real verdict path: tenant A is listed, tenant B is not; a
+// verdict pass with a router bound to no tenant (Router.Tenant "", the
+// background's shared-only view) judges a pair of B's blocks. The backend
+// gets the calls; the archive gets no row, and the recorder counts them.
+func TestCallArchiveSkipsAnUnlistedTenantOfABackgroundRun(t *testing.T) {
+	ctx := context.Background()
+	pool := testdb.SetupTestDB(t)
+	tenantOf := func(slug, scope string) string {
+		tn, err := store.CreateTenant(ctx, pool, slug, slug)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.AssignTenantScope(ctx, pool, tn.ID, scope, nil); err != nil {
+			t.Fatal(err)
+		}
+		return tn.ID
+	}
+	a := tenantOf("arch-dream-a", "arch-dream-a1")
+	tenantOf("arch-dream-b", "arch-dream-b1")
+	t0 := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	const bOld, bNew = "019f0000-0000-7000-8000-0000000000b1", "019f0000-0000-7000-8000-0000000000b2"
+	gvInsert(t, pool, bOld, "arch-dream-b1", "Messung B", "Die Schwelle liegt bei 0,98; gemessen am 1. Dezember.", gvVec(1), t0)
+	gvInsert(t, pool, bNew, "arch-dream-b1", "Messung B neu", "Gemessen am 1. Dezember: Schwelle 0,98. Neu: 0,995.", gvVec(1), t0.Add(24*time.Hour))
+	if _, err := guard.RunGuardBatch(ctx, pool, blocktype.NewRegistry().Snapshot(), 10,
+		guard.Search{EfSearch: 800, ExactMaxCandidates: 400, LLMVerdict: true}); err != nil {
+		t.Fatalf("guard batch: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE context_blocks SET metadata = metadata || '{"guard_resolution":"keep"}' WHERE id = $1::uuid`, bOld); err != nil {
+		t.Fatal(err)
+	}
+
+	var calls atomic.Int64
+	answer := sglangVerdict("C")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		calls.Add(1)
+		_, _ = w.Write(answer)
+	}))
+	defer srv.Close()
+	p := backends.NewPool(nil, nil)
+	p.SeedSnapshotForTest([]backends.Backend{thinkingDreamRow(srv.URL, map[string]string{GuardVerdictPipeline: "low"})})
+	r := &Router{Pool: p, Admit: testAdmit()} // Tenant "": bound to no tenant
+
+	pol := defaultTenantPolicy()
+	pol.Tenants = map[string]bool{a: true}
+	rec := archiveTestRecorder(t, pol, record.Options{Pool: pool})
+	if _, err := RunGuardVerdicts(ctx, pool, r, blocktype.NewRegistry().Snapshot(),
+		[]string{"arch-dream-b1"}, GuardVerdictOptions{Batch: 10, Candidates: 3, EfSearch: 800}); err != nil {
+		t.Fatalf("RunGuardVerdicts: %v", err)
+	}
+	sctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	if err := rec.Settle(sctx); err != nil {
+		t.Fatal(err)
+	}
+	if calls.Load() == 0 {
+		t.Fatal("the backend got no call — the test would prove nothing")
+	}
+	var n int
+	if err := pool.QueryRow(ctx, `SELECT count(*)::int FROM context_call_archive`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 0 {
+		t.Errorf("%d archive rows of a tenant that is not listed", n)
+	}
+	if s := rec.Stats(); s.SkippedTenant != calls.Load() || s.Recorded != 0 {
+		t.Errorf("stats %+v, want %d skipped for the tenant", s, calls.Load())
+	}
+}
+
+// TestCallArchiveScopesOfANeighbourInASecondScope is acceptance 3 of #677
+// at the call site: a verdict whose prompt shows a neighbour from a second
+// scope of the same tenant records both scopes (verdictScopes), so the
+// tenant decision and the offboarding see every scope the prompt carries.
+func TestCallArchiveScopesOfANeighbourInASecondScope(t *testing.T) {
+	ctx := context.Background()
+	pool := testdb.SetupTestDB(t)
+	gvSeed(t, pool)
+	// Far enough from the pair (cosine 0.6) to be no candidate, near enough
+	// to be one of the neighbours the prompt lists; in the default tenant's
+	// second scope.
+	far := make([]float32, 1024)
+	far[0], far[2] = 0.6, 0.8
+	gvInsert(t, pool, "019f0000-0000-7000-8000-0000000000c1", "shared", "Lüfter Notiz", "Eine Notiz über Lüfter.", far,
+		time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC))
+
+	var mu sync.Mutex
+	var users []string
+	answer := sglangVerdict("C")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		users = append(users, string(raw))
+		mu.Unlock()
+		_, _ = w.Write(answer)
+	}))
+	defer srv.Close()
+	p := backends.NewPool(nil, nil)
+	p.SeedSnapshotForTest([]backends.Backend{thinkingDreamRow(srv.URL, map[string]string{GuardVerdictPipeline: "low"})})
+	r := &Router{Pool: p, Admit: testAdmit()}
+	rec := archiveTestRecorder(t, defaultTenantPolicy(), record.Options{Pool: pool})
+	if _, err := RunGuardVerdicts(ctx, pool, r, blocktype.NewRegistry().Snapshot(),
+		[]string{"private", "shared", "work"}, GuardVerdictOptions{Batch: 10, Candidates: 3, EfSearch: 800}); err != nil {
+		t.Fatalf("RunGuardVerdicts: %v", err)
+	}
+	sctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	if err := rec.Settle(sctx); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(users) != 1 || !strings.Contains(users[0], "Lüfter Notiz") {
+		t.Fatalf("calls %d; the prompt does not show the neighbour of the second scope — the test would prove nothing", len(users))
+	}
+	var scopes []string
+	if err := pool.QueryRow(ctx, `SELECT scopes FROM context_call_archive`).Scan(&scopes); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(scopes, ",") != "private,shared" {
+		t.Errorf("scopes %v, want both scopes the prompt shows: private,shared", scopes)
+	}
+}

@@ -357,6 +357,8 @@ func evaluateRelationshipsDecide(ctx context.Context, pool *pgxpool.Pool, r *Rou
 	// the source block, the part of the prefix after the system prompt (the
 	// nonce stays inside the prompts, promptguard's scope rule).
 	ctx = backends.WithAffinity(ctx, "dream-decide:"+source.ID)
+	// The series is one group in the call archive (#677), like its nonce.
+	ctx = archiveSeries(ctx)
 	links := make([]Link, 0, len(candidates))
 	for i := range candidates {
 		link, ok, err := decideOnePair(ctx, pool, r, source, candidates[i], capped, nonce)
@@ -430,6 +432,9 @@ func decideOnePair(ctx context.Context, pool *pgxpool.Pool, r *Router, source, c
 	}
 	entry.Metadata["decide"] = true
 	defer func() { llmlog.Record(pool, entry.Slimmed(r.Devmode)) }()
+	ctx = archiveCall(ctx, "dream-eval", promptDecideEval,
+		decideEvalInputs{Source: decideInput(source), Candidate: decideInput(cand)},
+		nonce, archiveScopes(source.Scope, cand.Scope), required, entry)
 
 	start := time.Now()
 	// chatPlain: a JSON-mode grammar would forbid the bare letter. The
