@@ -270,7 +270,7 @@ type lockedPick struct {
 	block pendingBlock
 }
 
-// pickPending takes the guard batch in tx: the oldest waiting blocks over all
+// pickPendingOf takes the guard batch in tx: the oldest waiting blocks over all
 // checked types, at most limit, locked FOR NO KEY UPDATE until tx ends, in
 // created_at order; blocks another transaction holds are passed over (SKIP
 // LOCKED), so runs side by side split the waiting blocks (issue #360).
@@ -290,14 +290,11 @@ type lockedPick struct {
 // While idx_guard_pending_type does not stand as migration 182 builds it,
 // the pick is the one statement of the releases before 182
 // (guardPickBefore182SQL), at their cost.
-func pickPending(ctx context.Context, tx pgx.Tx, checkTypes []string, limit int) ([]pendingBlock, error) {
-	return pickPendingOf(ctx, tx, checkTypes, nil, limit)
-}
-
-// pickPendingOf is pickPending of a batch bound to a serving model: only
-// blocks whose vector carries one of labels (the model and its proven
-// aliases, blocktype.Set.GuardServingLabels) wait for it
-// (pickStatementsFor); nil is pickPending.
+//
+// With labels (a batch bound to a serving model) only blocks whose vector
+// carries one of them — the model and its proven aliases,
+// blocktype.Set.GuardServingLabels — wait for it (pickStatementsFor); nil
+// is the pick of before, the labels play no part.
 func pickPendingOf(ctx context.Context, tx pgx.Tx, checkTypes, labels []string, limit int) ([]pendingBlock, error) {
 	stmts := pickStatementsFor(labels)
 	var ready bool
@@ -987,7 +984,7 @@ func rollbackToSavepoint(ctx context.Context, tx pgx.Tx, sp string) {
 	}
 }
 
-// checkBlock calls the ctx_guard_check PG function for a single block with
+// checkBlockOf calls the ctx_guard_check PG function for a single block with
 // the resolved policy parameters (M074 signature — NO defaults for the
 // thresholds/candidates on the SQL side, and Go passes ALL FIVE parameters
 // explicitly at this single call site (design/02 §4.7 enumeration rule:
@@ -1002,16 +999,13 @@ func rollbackToSavepoint(ctx context.Context, tx pgx.Tx, sp string) {
 // the HNSW index, for a block whose candidate circle is small; otherwise the
 // call runs with its plan pinned to the index (guardIndexPlanOn, checkpath.go,
 // issue #381). Both forms take the same five parameters.
-func checkBlock(ctx context.Context, tx pgx.Tx, blockID string, thresholdDuplicate, thresholdReview float64, candidateTypes []string, sameScopeOnly, exact bool) (*GuardResult, error) {
-	return checkBlockOf(ctx, tx, blockID, thresholdDuplicate, thresholdReview, candidateTypes, sameScopeOnly, exact, nil)
-}
-
-// checkBlockOf is checkBlock of a batch bound to a serving model (migration
-// 202): with labels set, only blocks whose vector carries one of them (the
-// model and its proven aliases) are candidates (issue #651, point 1) — the
-// six parameter form of ctx_guard_check through the index (migration 204),
-// guardCheckSourceExactModel exactly. nil is checkBlock, the statements of
-// before.
+//
+// With labels (a batch bound to a serving model, migration 202) only blocks
+// whose vector carries one of them (the model and its proven aliases) are
+// candidates (issue #651, point 1) — the six parameter form of
+// ctx_guard_check through the index (migration 204),
+// guardCheckSourceExactModel exactly. nil runs the five parameter statements
+// of before.
 func checkBlockOf(ctx context.Context, tx pgx.Tx, blockID string, thresholdDuplicate, thresholdReview float64, candidateTypes []string, sameScopeOnly, exact bool, labels []string) (*GuardResult, error) {
 	var (
 		decision      string

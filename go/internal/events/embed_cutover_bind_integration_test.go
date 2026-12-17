@@ -276,7 +276,7 @@ func TestEmbedCutoverBindsTheCosineSettings(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer func() { _ = tx.Rollback(ctx) }()
-		if err := store.UpsertSettingStamped(ctx, tx, key, scope, json.RawMessage(value), nil); err != nil {
+		if _, err := store.UpsertSettingStampedDisplacing(ctx, tx, key, scope, json.RawMessage(value), nil); err != nil {
 			t.Fatalf("write %s@%s: %v", key, scope, err)
 		}
 		if err := tx.Commit(ctx); err != nil {

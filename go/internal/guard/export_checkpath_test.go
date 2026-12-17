@@ -1,5 +1,11 @@
 package guard
 
+import (
+	"context"
+
+	"github.com/jackc/pgx/v5"
+)
+
 // Test-only exports for the external integration tests (issue #381).
 
 // GuardCheckSourceExactForTest is the exact check source the batch runs for a
@@ -17,10 +23,18 @@ var CheckBlockOfForTest = checkBlockOf
 // none), for the cost measurement.
 var PickPendingOfForTest = pickPendingOf
 
-// CheckBlockForTest is the batch's check of one block, through
-// ctx_guard_check (exact false) or the exact statement (exact true), issue
-// #396.
-var CheckBlockForTest = checkBlock
+// CheckBlockForTest is the batch's check of one block without a serving
+// model, through ctx_guard_check (exact false) or the exact statement (exact
+// true), issue #396.
+func CheckBlockForTest(ctx context.Context, tx pgx.Tx, blockID string, thresholdDuplicate, thresholdReview float64, candidateTypes []string, sameScopeOnly, exact bool) (*GuardResult, error) {
+	return checkBlockOf(ctx, tx, blockID, thresholdDuplicate, thresholdReview, candidateTypes, sameScopeOnly, exact, nil)
+}
+
+// pickPending is the batch's pick without a serving model, for the tests of
+// this package.
+func pickPending(ctx context.Context, tx pgx.Tx, checkTypes []string, limit int) ([]pendingBlock, error) {
+	return pickPendingOf(ctx, tx, checkTypes, nil, limit)
+}
 
 // SearchDefaultForTest is the guard.ef_search and guard.exact_max_candidates
 // defaults, for the tests of this package (internal/config may not be
