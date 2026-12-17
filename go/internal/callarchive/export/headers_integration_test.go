@@ -59,10 +59,15 @@ func TestExportCredentialHeaders(t *testing.T) {
 	record.Install(rec)
 	t.Cleanup(func() { record.Install(nil) })
 	ids := map[string]string{}
-	for _, l := range []string{callarchive.HeadersAll, callarchive.HeadersNoCredentials, callarchive.HeadersNone} {
-		level = l
+	// One row per level at sensitivity internal, and one at the level all
+	// at sensitivity credentials: it counts under both.
+	for _, l := range []string{callarchive.HeadersAll, callarchive.HeadersNoCredentials, callarchive.HeadersNone, "all+credentials"} {
+		level = strings.TrimSuffix(l, "+credentials")
 		c := callarchive.NewCall("guard-verdict")
 		c.Scopes, c.Sensitivity = []string{"arch-x1"}, "internal"
+		if l == "all+credentials" {
+			c.Sensitivity = "credentials"
+		}
 		body := []byte(`{"messages":[]}`)
 		req, err := http.NewRequestWithContext(callarchive.WithCall(ctx, c), http.MethodPost, srv.URL+"/v1/chat/completions", bytes.NewReader(body))
 		if err != nil {
@@ -96,8 +101,8 @@ func TestExportCredentialHeaders(t *testing.T) {
 		}
 		_, rows, trailer, raw := readArchive(t, buf.Bytes())
 		c := counts(t, trailer)
-		if len(rows) != 2 || c.Rows != 2 || c.SkippedCredentialHeaders != 2 || c.IncludedCredentialHeaders != 0 || c != sum.Counts {
-			t.Fatalf("rows %d counts %+v summary %+v; want the no-credentials and the none row, 2 held back", len(rows), c, sum.Counts)
+		if len(rows) != 2 || c.Rows != 2 || c.SkippedCredentialHeaders != 3 || c.SkippedCredentials != 1 || c.IncludedCredentialHeaders != 0 || c != sum.Counts {
+			t.Fatalf("rows %d counts %+v summary %+v; want the no-credentials and the none row, 3 held back for their headers, 1 of them for its sensitivity too", len(rows), c, sum.Counts)
 		}
 		if bytes.Contains(raw, []byte(exportKey)) {
 			t.Fatal("the backend key left the database without -include-credentials")
@@ -119,8 +124,8 @@ func TestExportCredentialHeaders(t *testing.T) {
 		}
 		_, rows, trailer, raw := readArchive(t, buf.Bytes())
 		c := counts(t, trailer)
-		if len(rows) != 4 || c.Rows != 4 || c.IncludedCredentialHeaders != 2 || c.SkippedCredentialHeaders != 0 || c != sum.Counts {
-			t.Fatalf("rows %d counts %+v; want 4 rows, 2 with credential-carrying headers", len(rows), c)
+		if len(rows) != 5 || c.Rows != 5 || c.IncludedCredentialHeaders != 3 || c.IncludedCredentials != 1 || c.SkippedCredentialHeaders != 0 || c != sum.Counts {
+			t.Fatalf("rows %d counts %+v; want 5 rows, 3 with credential-carrying headers, 1 of them at credentials", len(rows), c)
 		}
 		if !bytes.Contains(raw, []byte(`"Bearer `+exportKey+`"`)) {
 			t.Fatal("the file lacks the request header of the level-all row")
@@ -134,7 +139,7 @@ func TestExportCredentialHeaders(t *testing.T) {
 			t.Fatal(err)
 		}
 		s := out.String()
-		if sum.Counts.Rows != 4 || strings.Contains(s, exportKey) || strings.Contains(s, "lb=1") {
+		if sum.Counts.Rows != 5 || strings.Contains(s, exportKey) || strings.Contains(s, "lb=1") {
 			t.Fatalf("show without -content: rows %d, or a header value printed:\n%s", sum.Counts.Rows, s)
 		}
 		for _, part := range []string{

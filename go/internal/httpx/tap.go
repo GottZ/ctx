@@ -64,7 +64,9 @@ type TapAttempt interface {
 	// Sent: the requests the attempt wrote, in order (SentRequest) — one,
 	// or one per hop of a followed redirect and per write the transport
 	// repeated on another connection; none when nothing was written (a
-	// dial that failed). Called once, right before Failed or Done.
+	// dial that failed). Called once, right before Response or Failed:
+	// the client returned, every request of the attempt is written, and the
+	// tap holds the headers before the response copy starts.
 	Sent(requests []SentRequest)
 }
 
@@ -107,15 +109,15 @@ func doTapped(c *http.Client, req *http.Request, body []byte, wire Wire) (*http.
 	if at == nil {
 		return resp, err
 	}
+	reqs := sent.take()
+	safeTap(func() { at.Sent(reqs) })
 	if err != nil {
-		reqs := sent.take()
-		safeTap(func() { at.Sent(reqs) })
 		safeTap(func() { at.Failed(errKind(err)) })
 		return resp, err
 	}
 	var w io.Writer
 	safeTap(func() { w = at.Response(resp.StatusCode, responseHeaders(resp.Header)) })
-	resp.Body = &tapBody{rc: resp.Body, w: w, at: at, want: resp.ContentLength, sent: sent}
+	resp.Body = &tapBody{rc: resp.Body, w: w, at: at, want: resp.ContentLength}
 	return resp, nil
 }
 
@@ -149,7 +151,6 @@ type tapBody struct {
 	w    io.Writer
 	at   TapAttempt
 	want int64
-	sent *sentLog
 	read atomic.Int64
 	eof  atomic.Bool
 	done atomic.Bool
@@ -175,8 +176,6 @@ func (b *tapBody) Close() error {
 	if b.done.CompareAndSwap(false, true) {
 		read := b.read.Load()
 		complete := b.eof.Load() || (b.want >= 0 && read == b.want)
-		reqs := b.sent.take()
-		safeTap(func() { b.at.Sent(reqs) })
 		safeTap(func() { b.at.Done(read, complete) })
 	}
 	return err

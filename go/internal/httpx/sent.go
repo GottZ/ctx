@@ -20,12 +20,13 @@ import (
 // The names and values are those net/http handed to the wire
 // (httptrace.ClientTrace.WroteHeaderField): on HTTP/1.1 the names as
 // written, in the order written — net/http writes Host, User-Agent and the
-// framing headers first and the rest sorted by name, so two equal requests
-// write equal lists; on HTTP/2 the lower-case names of the HEADERS frame,
-// the pseudo-header fields first in their order and the other fields sorted
-// by name, since net/http writes those from a map in no fixed order. A
-// header set more than once appears once per value, in the order of its
-// values.
+// framing headers (Content-Length, Transfer-Encoding) first, then the
+// request's own headers sorted by name, then what the transport adds itself
+// (Accept-Encoding, Connection), so two equal requests write equal lists;
+// on HTTP/2 the lower-case names of the HEADERS frame, the pseudo-header
+// fields first in their order and the other fields sorted by name, since
+// net/http writes those from a map in no fixed order. A header set more
+// than once appears once per value, in the order of its values.
 type SentRequest struct {
 	Method string
 	Target string
@@ -35,8 +36,9 @@ type SentRequest struct {
 // sentLog collects the requests one attempt writes. The trace hooks run on
 // the transport's own goroutines (HTTP/1.1's write loop, HTTP/2's stream
 // writer), the request boundaries on the caller's: everything is under mu,
-// and take ends the log — a hook that fires after it (a write loop that
-// lags behind an early answer) changes nothing that was handed on.
+// and take ends the log when the client returned — a hook that fires after
+// it (a backend that answers before it read the request, and a write loop
+// that lags behind that answer) changes nothing that was handed on.
 type sentLog struct {
 	mu    sync.Mutex
 	reqs  []SentRequest

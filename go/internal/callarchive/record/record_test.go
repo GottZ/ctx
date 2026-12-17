@@ -459,3 +459,81 @@ func TestHeadersThatDoNotFitLoseTheRow(t *testing.T) {
 		}
 	}
 }
+
+// TestRequestHeadersThatDoNotFitLoseTheRow (#697): the request headers are
+// booked when httpx hands them over (Sent, before Response). Headers that
+// find no room lose the row — never a row written without them — counted
+// once; the account gets back what the attempt booked. With room, the row
+// keeps them, and a response copy that stops later leaves the row with its
+// headers and response_complete = false, counted once.
+func TestRequestHeadersThatDoNotFitLoseTheRow(t *testing.T) {
+	pol := testPolicy()
+	body := []byte(`{"messages":[]}`)
+	sent := []httpx.SentRequest{{Method: "POST", Target: "/v1/chat/completions", Header: [][2]string{
+		{"Host", "backend:8000"}, {"User-Agent", "Go-http-client/1.1"}, {"Authorization", "Bearer " + strings.Repeat("k", 200)}}}}
+	var sentBytes int64
+	for _, rq := range sent {
+		sentBytes += int64(len(rq.Method)+len(rq.Target)) + pairBytes(rq.Header)
+	}
+	resp := [][2]string{{"Content-Type", "application/json"}}
+	for _, c := range []struct {
+		name      string
+		room      int64
+		writes    int // bytes of answer copied after the headers
+		queued    bool
+		teeOff    int64
+		withSent  bool
+		completes bool
+	}{
+		{"no room for the request headers", int64(len(body)) + sentBytes - 1, 0, false, 1, false, false},
+		{"room for all", int64(len(body)) + sentBytes + pairBytes(resp) + 8192, 100, true, 0, true, true},
+		{"the copy stops after the headers", int64(len(body)) + sentBytes + pairBytes(resp) + 100, 100, true, 1, true, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			r := New(Options{Policy: func() Policy { return pol }, AccountBytes: c.room, MaxQueue: 4, Slots: 1})
+			r.running = 1 // keep a queued row in the queue to look at it
+			at := r.Begin(callarchive.WithCall(context.Background(), testCall("s1")), httpx.WireOpenAIChat, "/v1/chat/completions", body)
+			if at == nil {
+				t.Fatal("not admitted")
+			}
+			at.Sent(sent)
+			w := at.Response(200, resp)
+			if c.writes > 0 {
+				_, _ = w.Write(bytes.Repeat([]byte("x"), c.writes))
+			}
+			at.Done(int64(c.writes), true)
+			if got := len(r.queue) == 1; got != c.queued {
+				t.Fatalf("queued %v, want %v", got, c.queued)
+			}
+			if s := r.Stats(); s.TeeOffMemory != c.teeOff {
+				t.Errorf("tee_off_memory %d, want %d", s.TeeOffMemory, c.teeOff)
+			}
+			if !c.queued {
+				if used := r.account.used.Load(); used != 0 {
+					t.Errorf("the lost row left %d B on the account", used)
+				}
+				return
+			}
+			q := r.queue[0]
+			if (len(q.sent) == 1) != c.withSent || len(q.headers) != 1 || q.complete != c.completes {
+				t.Errorf("row: %d requests, %d response headers, complete %v; want the headers and complete %v", len(q.sent), len(q.headers), q.complete, c.completes)
+			}
+		})
+	}
+}
+
+// TestRowHeadersNameListsAreCanonical (#697): HTTP/2 writes the names in
+// lower case; request_headers keeps them as written, the two name lists
+// hold the canonical names.
+func TestRowHeadersNameListsAreCanonical(t *testing.T) {
+	sent := []httpx.SentRequest{{Method: "POST", Target: "/v1/messages", Header: [][2]string{
+		{":authority", "api.example"}, {":method", "POST"}, {"authorization", "Bearer a"}, {"x-api-key", "k"}, {"x-title", "ctx"}}}}
+	h := rowHeaders("all", sent, nil)
+	if !slices.Equal(h.credential, []string{"Authorization", "X-Api-Key"}) || !strings.Contains(string(h.request), `["authorization","Bearer a"]`) {
+		t.Errorf("all: credential_headers %v request_headers %s", h.credential, h.request)
+	}
+	h = rowHeaders("no-credentials", sent, nil)
+	if !slices.Equal(h.withheld, []string{"Authorization", "X-Api-Key"}) || !strings.Contains(string(h.request), `["x-api-key",null]`) {
+		t.Errorf("no-credentials: headers_withheld %v request_headers %s", h.withheld, h.request)
+	}
+}

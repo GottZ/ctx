@@ -34,6 +34,8 @@ type fakeAttempt struct {
 	done     bool
 	sent     []SentRequest
 	sentN    int // calls of Sent
+	// sentAtResponse and sentAtFailed are sentN when Response or Failed came.
+	sentAtResponse, sentAtFailed int
 }
 
 func (t *fakeTap) Begin(_ context.Context, wire Wire, path string, body []byte) TapAttempt {
@@ -47,13 +49,13 @@ func (t *fakeTap) Begin(_ context.Context, wire Wire, path string, body []byte) 
 	return a
 }
 
-func (a *fakeAttempt) Failed(kind string) { a.failed = kind }
+func (a *fakeAttempt) Failed(kind string) { a.failed, a.sentAtFailed = kind, a.sentN }
 
 func (a *fakeAttempt) Response(status int, headers [][2]string) io.Writer {
 	if a.tap.panicAt == "response" {
 		panic("tap response")
 	}
-	a.status, a.headers = status, headers
+	a.status, a.headers, a.sentAtResponse = status, headers, a.sentN
 	return writerFunc(func(p []byte) (int, error) {
 		if a.tap.panicAt == "write" {
 			panic("tap write")

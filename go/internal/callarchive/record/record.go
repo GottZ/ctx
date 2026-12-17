@@ -392,7 +392,10 @@ func (a *tapAttempt) Response(status int, headers [][2]string) io.Writer {
 }
 
 // Sent books the request headers the attempt wrote (httpx.SentRequest) and
-// keeps them for the row; no room on the account loses the row.
+// keeps them for the row; no room on the account loses the row. httpx calls
+// it before Response, so the headers are booked before the response copy
+// takes its room: a copy that stops later leaves a row with its headers and
+// response_complete = false.
 func (a *tapAttempt) Sent(reqs []httpx.SentRequest) {
 	a.mu.Lock()
 	defer a.mu.Unlock()

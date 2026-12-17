@@ -170,7 +170,7 @@ func readAll(t *testing.T, resp *http.Response) {
 // and value byte for byte: the Authorization value, the row's headers, a
 // header set twice with both values, and what net/http writes itself (Host,
 // User-Agent, Content-Length, Accept-Encoding). Two equal requests give
-// equal lists. Sent comes once, before Done.
+// equal lists. Sent comes once, before Response.
 func TestTapSentIsTheWire(t *testing.T) {
 	srv := newRawServer(t, func(rawHead) []byte { return []byte(rawOK) })
 	tap := &fakeTap{}
@@ -189,8 +189,8 @@ func TestTapSentIsTheWire(t *testing.T) {
 		t.Fatalf("received %d requests, the tap %d attempts; want 2 and 2", len(got), len(tap.attempts))
 	}
 	for i, a := range tap.attempts {
-		if a.sentN != 1 || len(a.sent) != 1 {
-			t.Fatalf("attempt %d: Sent called %d times with %d requests, want once with 1", i, a.sentN, len(a.sent))
+		if a.sentN != 1 || len(a.sent) != 1 || a.sentAtResponse != 1 {
+			t.Fatalf("attempt %d: Sent called %d times (%d before Response) with %d requests, want once before Response with 1", i, a.sentN, a.sentAtResponse, len(a.sent))
 		}
 		if want := asSent(got[i]); !sentEqual(a.sent[0], want) {
 			t.Errorf("attempt %d: the tap got\n\t%q\nthe backend received\n\t%q", i, a.sent[0], want)
@@ -301,8 +301,8 @@ func TestTapSentOnTheRetry(t *testing.T) {
 			t.Errorf("attempt %d: X-Try %q, want %d (the request of this attempt)", i, v, i+1)
 		}
 	}
-	if tap.attempts[0].failed == "" || tap.attempts[0].sentN != 1 {
-		t.Errorf("first attempt: failed %q, Sent called %d times", tap.attempts[0].failed, tap.attempts[0].sentN)
+	if tap.attempts[0].failed == "" || tap.attempts[0].sentN != 1 || tap.attempts[0].sentAtFailed != 1 {
+		t.Errorf("first attempt: failed %q, Sent called %d times (%d before Failed)", tap.attempts[0].failed, tap.attempts[0].sentN, tap.attempts[0].sentAtFailed)
 	}
 }
 

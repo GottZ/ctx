@@ -346,6 +346,46 @@ func TestRecordHeaderLevelOfTheWrite(t *testing.T) {
 	}
 }
 
+// TestRecordHeaderLevelOfAQueuedRow (#697): the level is read when the
+// writer takes the row, not when the attempt ended. With one insert slot and
+// the tenant's run gate held, the first row waits in its insert and the
+// second waits in the queue; the level switched while the second is queued
+// is the level of the second row.
+func TestRecordHeaderLevelOfAQueuedRow(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t, record.Options{Slots: 1})
+	a := f.tenant(t, "arch-q", "arch-q1")
+	f.setPolicy(func(p *record.Policy) { p.Tenants = map[string]bool{a: true}; p.Headers = "all" })
+	b := newHeaderBackend(t, false)
+	gate, err := f.pool.Begin(ctx) //nolint:forbidigo // test: the tenant's run gate held open on purpose
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = gate.Rollback(ctx) }()
+	if _, err := gate.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('ctx:run-tenant'), hashtext($1::uuid::text))`, a); err != nil {
+		t.Fatal(err)
+	}
+	first := headerCall(t, http.DefaultClient, b.srv.URL+"/v1/chat/completions", "arch-q1")
+	second := headerCall(t, http.DefaultClient, b.srv.URL+"/v1/chat/completions", "arch-q1")
+	// Both attempts ended under all; the second row waits behind the first.
+	f.setPolicy(func(p *record.Policy) { p.Headers = "none" })
+	if err := gate.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	f.settle(t)
+	if rows := f.headerRows(t, first); len(rows) != 1 {
+		t.Fatalf("first call: %d rows", len(rows))
+	}
+	rows := f.headerRows(t, second)
+	if len(rows) != 1 {
+		t.Fatalf("second call: %d rows, want 1", len(rows))
+	}
+	if deref(rows[0].level) != "none" || rows[0].requestRaw != nil || rows[0].responseRaw != nil {
+		t.Errorf("the queued row: level %q request_headers %s headers %s, want the level of the write (none) and no header",
+			deref(rows[0].level), rows[0].requestRaw, rows[0].responseRaw)
+	}
+}
+
 // tryCounter sets X-Try to the number of its call below the tap's own
 // transport: each physical request carries its own value.
 type tryCounter struct {

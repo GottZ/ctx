@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/textproto"
 	"slices"
 	"strings"
 	"time"
@@ -433,11 +434,14 @@ func rowHeaders(level string, sent []httpx.SentRequest, resp [][2]string) header
 		if !credentialHeader(name) {
 			return v
 		}
+		// The two name lists hold canonical names, whatever the wire wrote
+		// (HTTP/2 writes them in lower case): a query finds Authorization
+		// whichever protocol carried it.
 		if level == callarchive.HeadersNoCredentials {
-			withheld = append(withheld, name)
+			withheld = append(withheld, textproto.CanonicalMIMEHeaderKey(name))
 			return nil
 		}
-		credential = append(credential, name)
+		credential = append(credential, textproto.CanonicalMIMEHeaderKey(name))
 		return v
 	}
 	if len(sent) > 0 {
