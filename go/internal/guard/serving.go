@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"strings"
 	"sync/atomic"
 
 	"github.com/GottZ/ctx/internal/blocktype"
@@ -42,8 +43,49 @@ func BindServing(ctx context.Context, q embedmigration.Querier, set *blocktype.S
 		if b.Labels, err = ServingLabels(ctx, q, s.Model); err != nil {
 			return nil, err
 		}
+		if b.StaleTypes, err = staleTypes(ctx, q, set); err != nil {
+			return nil, err
+		}
 	}
 	return set.BindGuard(b), nil
+}
+
+// typeStampsSQL reads the stamps of the _global type rows that set a
+// threshold ($1 = the _global scope): the rows whose thresholds count only
+// for the model they were stamped with (migration 202).
+const typeStampsSQL = `SELECT name, COALESCE(metadata->>'embed_model', '') FROM context_block_types
+	WHERE scope = $1 AND (config->'guard' ? 'threshold_duplicate' OR config->'guard' ? 'threshold_review')
+	ORDER BY name`
+
+// staleTypes compares the stamps of the type rows, read in the binding's
+// transaction (after the batch's lock that a swap waits for), with the
+// stamps of set — a registry snapshot loaded before. A swap's first move
+// stamps every unstamped row (events.bindFirstSwitch) and a type write
+// restamps its row; until the snapshot reloads (the register NOTIFY), it
+// shows the old stamp, and a threshold that counts for the serving model
+// could be passed over for the model's default, or one of another model
+// counted (issue #651, point 11). The names of such types, sorted; nil when
+// the snapshot is current.
+func staleTypes(ctx context.Context, q embedmigration.Querier, set *blocktype.Set) ([]string, error) {
+	rows, err := q.Query(ctx, typeStampsSQL, store.GlobalScope)
+	if err != nil {
+		return nil, fmt.Errorf("guard: type stamps: %w", err)
+	}
+	defer rows.Close()
+	var stale []string
+	for rows.Next() {
+		var name, stamp string
+		if err := rows.Scan(&name, &stamp); err != nil {
+			return nil, fmt.Errorf("guard: type stamps: %w", err)
+		}
+		if p, ok := set.Resolve(name); ok && p.Guard.ThresholdsModel != stamp {
+			stale = append(stale, name)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("guard: type stamps: %w", err)
+	}
+	return stale, nil
 }
 
 // servingAliasesSQL names the models whose vectors lie in the space of the
@@ -109,10 +151,16 @@ func (l *BindingLog) Note(consumer string, set *blocktype.Set) {
 	if !set.GuardCalibrated() {
 		state += "\x00uncalibrated"
 	}
+	if stale := set.GuardStaleTypes(); len(stale) > 0 {
+		state += "\x00stale\x00" + strings.Join(stale, ",")
+	}
 	if prev := l.last.Swap(&state); prev != nil && *prev == state {
 		return
 	}
 	switch {
+	case !set.GuardTypesCurrent():
+		slog.Warn("guard: the block-type snapshot predates the stamps of its type rows — nothing is decided until the registry reloads; the blocks wait",
+			"consumer", consumer, "model", model, "types", set.GuardStaleTypes())
 	case !set.GuardCalibrated():
 		slog.Warn("guard: the serving embedding model has no calibration — no verdict and no archive until one is written; the blocks wait",
 			"consumer", consumer, "model", model,

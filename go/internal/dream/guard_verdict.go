@@ -142,7 +142,7 @@ func RunGuardVerdicts(ctx context.Context, pool *pgxpool.Pool, r *Router, set *b
 	// blocks wait. Read again before each block — a swap during the pass
 	// moves the space the block's neighbours are read from.
 	bound, err := bindVerdictSet(ctx, pool, set)
-	if err != nil || !bound.GuardCalibrated() {
+	if err != nil || !bound.GuardCalibrated() || !bound.GuardTypesCurrent() {
 		return st, err
 	}
 	ids, err := guard.PickVerdictPending(ctx, pool, scopes, bound, opts.Batch)
@@ -153,7 +153,7 @@ func RunGuardVerdicts(ctx context.Context, pool *pgxpool.Pool, r *Router, set *b
 		if err := ctx.Err(); err != nil {
 			return st, err
 		}
-		if bound, err = bindVerdictSet(ctx, pool, set); err != nil || !bound.GuardCalibrated() {
+		if bound, err = bindVerdictSet(ctx, pool, set); err != nil || !bound.GuardCalibrated() || !bound.GuardTypesCurrent() {
 			return st, err
 		}
 		st.Picked++

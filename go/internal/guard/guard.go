@@ -568,7 +568,7 @@ func RunGuardBatchDeferring(ctx context.Context, pool interface {
 		blocks    []pendingBlock
 		processed int
 		deferred  int64
-		waiting   int64 // left for a calibration of the serving model
+		waiting   int64 // left for a calibration of the serving model, or a type set that reloaded
 	)
 	err := pgxdb.Write(ctx, pool, pgxdb.Stages{
 		Begin:  "guard: begin tx",
@@ -616,7 +616,7 @@ func RunGuardBatchDeferring(ctx context.Context, pool interface {
 			return nil
 		}
 		batchBindingLog.Note("guard batch", set)
-		if !set.GuardCalibrated() {
+		if !set.GuardCalibrated() || !set.GuardTypesCurrent() {
 			waiting = int64(len(blocks))
 			return nil // commits nothing but the end of the pick's locks
 		}

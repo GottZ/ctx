@@ -19,6 +19,7 @@ package guard_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"math"
 	"strings"
@@ -31,6 +32,7 @@ import (
 	"github.com/GottZ/ctx/internal/blocktype"
 	"github.com/GottZ/ctx/internal/embedmigration"
 	"github.com/GottZ/ctx/internal/guard"
+	"github.com/GottZ/ctx/internal/store"
 	"github.com/GottZ/ctx/internal/testdb"
 )
 
@@ -261,5 +263,61 @@ func TestGuardServingLabelsTakeTheProvenAliases(t *testing.T) {
 	n, _, err := guard.PendingOtherModel(ctx, pool, []string{"private"}, set.GuardCheckTypes())
 	if err != nil || n != 1 {
 		t.Errorf("PendingOtherModel = %d, %v; want 1 (q)", n, err)
+	}
+}
+
+// TestGuardBatchRefusesATypeSetOfAnotherStamp (issue #651, point 11): the
+// batch's type set is a registry snapshot loaded before the batch; a swap
+// that stamps the type rows (the first confirm, bindFirstSwitch) changes
+// which thresholds count, and until the snapshot reloads it shows a row
+// unstamped. Read with a fresh pointer, its own threshold was passed over and
+// the model's default archived a pair the row would only send to review. The
+// batch reads the stamps with the binding and decides nothing while the
+// snapshot differs from them; once reloaded it decides with the row's own.
+func TestGuardBatchRefusesATypeSetOfAnotherStamp(t *testing.T) {
+	pool := testdb.SetupTestDB(t)
+	ctx := context.Background()
+	shipped := &embedmigration.Calibration{Guard: blocktype.ShippedGuardCalibration(), Source: "test"}
+	servingRegister(t, pool, "em-left", shipped)
+	if _, err := store.CreateBlockType(ctx, pool, store.BlockTypeWrite{Name: "em-tuned", Scope: store.GlobalScope,
+		Config:               json.RawMessage(`{"v":1,"guard":{"check":true,"candidate":true,"threshold_duplicate":0.99,"threshold_review":0.95}}`),
+		StampGuardThresholds: true}, nil, ""); err != nil {
+		t.Fatal(err)
+	}
+	reg := blocktype.NewRegistry()
+	if err := reg.Reload(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	stale := reg.Snapshot() // the row unstamped
+
+	// What the first swap writes: the stamp of the model it leaves on every
+	// unstamped row with thresholds (events.bindFirstSwitch), and the pointer
+	// — here straight onto that model, as after a confirm and its rollback.
+	if _, err := pool.Exec(ctx, `UPDATE context_block_types SET metadata = metadata || '{"embed_model":"em-left"}'::jsonb
+		WHERE name = 'em-tuned' AND scope = '_global'`); err != nil {
+		t.Fatal(err)
+	}
+	servingSwitch(t, pool, "em-left")
+	block := servingPair(t, pool, "em-tuned", 900, time.Date(2026, 12, 17, 13, 0, 0, 0, time.UTC))
+	if _, err := pool.Exec(ctx, `UPDATE context_blocks SET embedding = $2 WHERE id = $1::uuid`, block,
+		pgvec.NewVector(blendedVec1024(900, 901, 0.985, float32(math.Sqrt(1-0.985*0.985))))); err != nil {
+		t.Fatal(err)
+	}
+
+	processed, waiting, err := guard.RunGuardBatchDeferring(ctx, pool, stale, 50, guard.SearchIndexForTest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if o := servingRead(t, pool, block); o.checked || processed != 0 || waiting == 0 {
+		t.Errorf("batch on a snapshot of another stamp: processed %d, waiting %d, block %+v; want nothing decided, the block waiting", processed, waiting, o)
+	}
+	if err := reg.Reload(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := guard.RunGuardBatchDeferring(ctx, pool, reg.Snapshot(), 50, guard.SearchIndexForTest); err != nil {
+		t.Fatal(err)
+	}
+	if o := servingRead(t, pool, block); !o.checked || o.archived || o.status != "needs_review" || o.dup != 0.99 {
+		t.Errorf("batch on the reloaded snapshot: %+v, want needs_review under the row's own 0.99 / 0.95", o)
 	}
 }
