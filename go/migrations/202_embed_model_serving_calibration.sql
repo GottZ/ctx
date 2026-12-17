@@ -41,6 +41,20 @@
 --     model has none until an operator writes them (docs/operations.md,
 --     migration 202); a re-embed migration does not confirm onto a model
 --     without them.
+-- (3) A block type's own guard thresholds (context_block_types.config ->
+--     guard.threshold_duplicate / threshold_review) are cosines of the model
+--     they were set under. The row carries that model as a stamp in its
+--     metadata (metadata.embed_model — not in config, which an older binary
+--     decodes strictly and would refuse with a key it does not know), and a
+--     guard bound to a serving model counts the row's thresholds only while
+--     the stamp names it (blocktype.Set.GuardThresholds). The type writes
+--     stamp a row with the serving model when they name a threshold. Here:
+--     where this migration sets the pointer, every row that sets a threshold
+--     and has no stamp is stamped with the pointed model — they were in
+--     effect for it, the issue row's 0.97 / 0.90 included. Without a pointer
+--     no row is stamped: an unstamped threshold counts while no model is
+--     named, and the first confirm stamps the rows with the model it leaves
+--     (events.bindFirstSwitch).
 --
 -- No row of context_blocks is touched. An older binary reads the register by
 -- column name and neither of the two new columns: it keeps working, derives
@@ -95,3 +109,11 @@ UPDATE context_embed_models
                  jsonb_build_object('threshold_duplicate', 0.97, 'threshold_review', 0.90))),
          'source', 'the guard thresholds in effect for this model when migration 202 named it the serving model: the values ctx ships, measured on qwen3-embedding-8b — measure and write the model''s own (docs/operations.md, migration 202)')
  WHERE serving AND calibration IS NULL;
+
+-- (3) The type rows' own thresholds were in effect for the model the pointer
+-- now names: stamped with it.
+UPDATE context_block_types
+   SET metadata = metadata || jsonb_build_object('embed_model', (SELECT model_key FROM context_embed_models WHERE serving))
+ WHERE EXISTS (SELECT 1 FROM context_embed_models WHERE serving)
+   AND (config->'guard' ? 'threshold_duplicate' OR config->'guard' ? 'threshold_review')
+   AND NOT metadata ? 'embed_model';

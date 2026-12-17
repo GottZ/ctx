@@ -284,7 +284,12 @@ type verifyQualitySection struct {
 }
 
 type verifyGuardSection struct {
-	Result             string  `json:"result"` // informative | skipped
+	Result string `json:"result"` // informative | skipped
+	// Model is the model whose thresholds the section compares with: the
+	// migration's to_model (migration 202) — the new space's own values.
+	Model string `json:"model,omitempty"`
+	// Note says why the section was skipped.
+	Note               string  `json:"note,omitempty"`
 	SampleSize         int     `json:"sample_size"`
 	Pairs              int64   `json:"pairs"`
 	ThresholdDuplicate float64 `json:"threshold_duplicate"`
@@ -417,7 +422,9 @@ func (s *Scheduler) runEmbedVerifyLocked(ctx context.Context, mig *embedmigratio
 	}
 	rep.Integrity = pass.integritySection()
 	rep.Quality = s.runVerifyQualityStage(cfg, queries)
-	rep.Guard = s.verifyGuardStage(cfg, pass.reservoir)
+	if rep.Guard, err = s.verifyGuardStage(ctx, mig.ToModel, cfg, pass.reservoir); err != nil {
+		return err
+	}
 
 	if rep.Completeness.Result == verifyRed || rep.Integrity.Result == verifyRed {
 		rep.Index = verifyIndexSection{Result: verifySkipped,
@@ -799,21 +806,32 @@ func (s *Scheduler) runVerifyQualityStage(cfg *config.Config, queries []verifyQu
 
 // verifyGuardStage is Stufe 5 (§4.6, E-04-4, report-only): the cosine
 // distribution of known non-duplicates in the NEW space against the
-// strictest live guard thresholds. "Known non-duplicates" = pairs of
-// coexisting live blocks — the old-space guard let them coexist, so any
-// pair crossing p_threshold_duplicate in the new space signals that the
-// thresholds need recalibration BEFORE the cutover. Cosine == dot product:
-// the integrity stage enforces unit norm (±1%) on every vector entering
-// the reservoir's pass.
-func (s *Scheduler) verifyGuardStage(cfg *config.Config, reservoir [][]float32) verifyGuardSection {
-	dup, review := s.guardThresholdBounds()
-	sec := verifyGuardSection{
-		Result: verifyInformative, SampleSize: len(reservoir),
-		ThresholdDuplicate: dup, ThresholdReview: review,
+// strictest guard thresholds of the NEW model, toModel (migration 202: the
+// thresholds the guard applies once the cutover points the serving model at
+// it — its calibration, and a type's own values stamped with it). "Known
+// non-duplicates" = pairs of coexisting live blocks — the old-space guard
+// let them coexist, so any pair crossing p_threshold_duplicate in the new
+// space signals that the new model's calibration is too low BEFORE the
+// cutover. A model without calibration is skipped with a note: there is
+// nothing to compare with, and the confirm refuses it. Cosine == dot
+// product: the integrity stage enforces unit norm (±1%) on every vector
+// entering the reservoir's pass.
+func (s *Scheduler) verifyGuardStage(ctx context.Context, toModel string, cfg *config.Config, reservoir [][]float32) (verifyGuardSection, error) {
+	sec := verifyGuardSection{Result: verifyInformative, Model: toModel, SampleSize: len(reservoir)}
+	cal, err := embedmigration.ReadCalibration(ctx, s.pool, toModel)
+	if err != nil {
+		return sec, fmt.Errorf("embed verify: guard stage: %w", err)
 	}
+	if cal == nil {
+		sec.Result = verifySkipped
+		sec.Note = "to_model has no calibration: nothing to compare the new space with, and the confirm refuses a model without one (docs/operations.md, migration 202)"
+		return sec, nil
+	}
+	sec.ThresholdDuplicate, sec.ThresholdReview = s.guardThresholdBounds(toModel, cal.Guard)
+	dup, review := sec.ThresholdDuplicate, sec.ThresholdReview
 	if cfg.EmbedMigration.VerifySampleN <= 0 || len(reservoir) < 2 {
 		sec.Result = verifySkipped
-		return sec
+		return sec, nil
 	}
 	cos := make([]float64, 0, len(reservoir)*(len(reservoir)-1)/2)
 	for i := 0; i < len(reservoir); i++ {
@@ -837,20 +855,22 @@ func (s *Scheduler) verifyGuardStage(cfg *config.Config, reservoir [][]float32) 
 		}
 		break // sorted ascending: everything below is below both thresholds
 	}
-	return sec
+	return sec, nil
 }
 
-// guardThresholdBounds resolves the strictest (lowest) guard thresholds
-// across all guard-checked block types — the most sensitive live policy is
+// guardThresholdBounds resolves the strictest (lowest) guard thresholds of
+// model across all guard-checked block types — the most sensitive policy is
 // the right comparison line for a report that exists to catch threshold
-// drift early. Falls back to the blocktype seed defaults when no registry
-// is wired (tests, pre-boot).
-func (s *Scheduler) guardThresholdBounds() (dup, review float64) {
-	dup, review = blocktype.DefaultThresholdDuplicate, blocktype.DefaultThresholdReview
-	if s.blocktypes == nil {
-		return dup, review
+// drift early. The registry Set is bound to model and its calibration cal,
+// as the guard binds it once model serves (blocktype.Set.BindGuard); the
+// compiled-in set stands in when no registry is wired (tests, pre-boot).
+func (s *Scheduler) guardThresholdBounds(model string, cal *embedmigration.GuardCalibration) (dup, review float64) {
+	set := blocktype.NewRegistry().Snapshot()
+	if s.blocktypes != nil {
+		set = s.blocktypes.Snapshot()
 	}
-	set := s.blocktypes.Snapshot()
+	set = set.BindGuard(blocktype.GuardBinding{Model: model, Calibration: cal})
+	dup, review = cal.ThresholdDuplicate, cal.ThresholdReview
 	for _, t := range set.GuardCheckTypes() {
 		d, r := set.GuardThresholds(t)
 		if d < dup {

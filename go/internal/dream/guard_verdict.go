@@ -131,6 +131,14 @@ func RunGuardVerdicts(ctx context.Context, pool *pgxpool.Pool, r *Router, set *b
 	if set == nil || r == nil {
 		return st, fmt.Errorf("dream: guard verdict: nil policy set or router")
 	}
+	// The candidate floor is a cosine of the serving embedding model
+	// (migration 202): a model without calibration judges nothing, its
+	// blocks wait. Read again before each block — a swap during the pass
+	// moves the space the block's neighbours are read from.
+	bound, err := bindVerdictSet(ctx, pool, set)
+	if err != nil || !bound.GuardCalibrated() {
+		return st, err
+	}
 	ids, err := guard.PickVerdictPending(ctx, pool, scopes, set.GuardCheckTypes(), opts.Batch)
 	if err != nil {
 		return st, err
@@ -139,9 +147,12 @@ func RunGuardVerdicts(ctx context.Context, pool *pgxpool.Pool, r *Router, set *b
 		if err := ctx.Err(); err != nil {
 			return st, err
 		}
+		if bound, err = bindVerdictSet(ctx, pool, set); err != nil || !bound.GuardCalibrated() {
+			return st, err
+		}
 		st.Picked++
 		var asked verdictAsked
-		err := judgeWaitingBlock(ctx, pool, r, set, id, opts, &asked)
+		err := judgeWaitingBlock(ctx, pool, r, bound, id, opts, &asked)
 		counted := bool(asked) // only an attempt that asked a model counts (review C3, round 3)
 		switch {
 		case err == nil:
@@ -169,6 +180,20 @@ func RunGuardVerdicts(ctx context.Context, pool *pgxpool.Pool, r *Router, set *b
 		}
 	}
 	return st, nil
+}
+
+// verdictBindingLog is the verdict pass's (guard.BindingLog).
+var verdictBindingLog guard.BindingLog
+
+// bindVerdictSet binds set to the serving embedding model and logs a change
+// of the binding (guard.BindServing).
+func bindVerdictSet(ctx context.Context, pool *pgxpool.Pool, set *blocktype.Set) (*blocktype.Set, error) {
+	bound, err := guard.BindServing(ctx, pool, set)
+	if err != nil {
+		return nil, err
+	}
+	verdictBindingLog.Note("guard verdict", bound)
+	return bound, nil
 }
 
 // deferVerdict pauses a block without a verdict (guard.DeferVerdict) and logs

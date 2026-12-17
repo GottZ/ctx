@@ -74,11 +74,37 @@ func TestMigration202WritesTheShippedGuardThresholds(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+			// Type rows written before 202 by the type write path (on this
+			// schema it reads no pointer and writes no stamp, without
+			// aborting its transaction): one with its own thresholds, one
+			// without.
+			for name, cfg := range map[string]string{
+				"m202-tuned": `{"v":1,"guard":{"threshold_duplicate":0.985}}`,
+				"m202-plain": `{"v":1,"guard":{"check":true}}`,
+			} {
+				if _, err := store.CreateBlockType(ctx, pool, store.BlockTypeWrite{Name: name, Scope: store.GlobalScope,
+					Config: []byte(cfg), StampGuardThresholds: true}, nil, ""); err != nil {
+					t.Fatalf("create %s on schema 201: %v", name, err)
+				}
+			}
 			if err := store.RunMigrationsUpTo(ctx, pool, 202); err != nil {
 				t.Fatalf("migration 202: %v", err)
 			}
 			if p := pointerOf(t, pool); p != c.want {
 				t.Errorf("pointer = %q, want %q", p, c.want)
+			}
+			// The rows with their own thresholds carry the pointed model:
+			// those were in effect for it. Without a pointer no row is
+			// stamped (the first confirm stamps them).
+			for name, want := range map[string]string{"m202-tuned": c.want, "issue": c.want, "m202-plain": ""} {
+				var stamp string
+				if err := pool.QueryRow(ctx, `SELECT COALESCE(metadata->>'embed_model', '') FROM context_block_types
+					WHERE name = $1 AND scope = '_global'`, name).Scan(&stamp); err != nil {
+					t.Fatal(err)
+				}
+				if stamp != want {
+					t.Errorf("stamp of %s = %q, want %q", name, stamp, want)
+				}
 			}
 			shipped := blocktype.ShippedGuardCalibration()
 			cal, err := embedmigration.ReadCalibration(ctx, pool, "qwen3-embedding-8b")

@@ -358,6 +358,9 @@ func (h *TypesHandler) putCreate(w http.ResponseWriter, r *http.Request, ar *aut
 		Description: strOrEmpty(p.Description),
 		IsDefault:   isDefault,
 		Config:      cfg,
+		// Thresholds named in the request are cosines of the serving model
+		// (migration 202): the row is stamped with it.
+		StampGuardThresholds: blocktype.NamesGuardThresholds(cfg),
 	}, &ar.ApiKeyID, reqID)
 	if err != nil {
 		writeBlockTypeStoreError(w, "types put-create", err, reqID)
@@ -408,6 +411,9 @@ func (h *TypesHandler) putUpdate(w http.ResponseWriter, r *http.Request, ar *aut
 		}
 		upd.Config = merged
 		upd.ExpectConfig = cur.Config // written only over the config it was merged with
+		// The request's own config, not the merge: only a write that names
+		// the thresholds binds them to the serving model (migration 202).
+		upd.StampGuardThresholds = blocktype.NamesGuardThresholds(p.Config)
 	}
 	bt, err := store.UpdateBlockType(ctx, h.pool, cur.ID, typeVisibleScopes(ar), upd, &ar.ApiKeyID, reqID)
 	if err != nil {
