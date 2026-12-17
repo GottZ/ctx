@@ -87,6 +87,9 @@ var manageActionFixture = []manageActionFixtureRow{
 	{"embed-migration-register", "", tierServerAdmin, "handleEmbedMigrationRegister"},
 	{"embed-migration-resume", "", tierServerAdmin, "handleEmbedMigrationResume"},
 	{"embed-migration-rollback", "", tierServerAdmin, "handleEmbedMigrationRollback"},
+	// #669: the serving model of a store without vectors — NEW surface,
+	// server-admin like the embed-migration family.
+	{"embed-migration-serving", "", tierServerAdmin, "handleEmbedMigrationServing"},
 	{"embed-migration-status", "", tierServerAdmin, "handleEmbedMigrationStatus"},
 	// #509: the way out of a conflict flag and of a forge stamp that went
 	// back — NEW surface, tenant-admin like the sync family.
@@ -182,14 +185,16 @@ var manageActionFixture = []manageActionFixtureRow{
 	{"update", "", tierOpen, "handleUpdate"},
 }
 
-// fixtureActionNames is the deduplicated enumeration (120 names: the 89 of the
+// fixtureActionNames is the deduplicated enumeration (122 names: the 89 of the
 // pre-table tree plus the four model alias actions of W02-04, the eight model
 // consumer actions of W01-5, the three gateway limits actions of W06-15,
 // model-alias-preview of W05-04, purge of #202, stats-reconcile of #266, the
 // three forge conflict actions of #509, embed-backfill-release of #236 and
 // the five model-recording actions of #575, server-admin only, and
 // keyset-provision of Achse 02 C-3, the three embed model register actions of
-// harrier wave 1; three actions carry two rows for their two data shapes).
+// harrier wave 1, embed-migration-calibrate of migration 202 and
+// embed-migration-serving of #669; three actions carry two rows for their two
+// data shapes).
 func fixtureActionNames() map[string]struct{} {
 	names := make(map[string]struct{}, len(manageActionFixture))
 	for _, row := range manageActionFixture {
@@ -198,14 +203,14 @@ func fixtureActionNames() map[string]struct{} {
 	return names
 }
 
-// TestManageActionFixture_Shape guards the fixture itself: 121 distinct actions
-// in 124 rows, alphabetically ordered so a merge conflict is a real conflict.
+// TestManageActionFixture_Shape guards the fixture itself: 122 distinct actions
+// in 125 rows, alphabetically ordered so a merge conflict is a real conflict.
 func TestManageActionFixture_Shape(t *testing.T) {
-	if got := len(manageActionFixture); got != 124 {
-		t.Fatalf("fixture rows = %d, want 124 (121 actions, three of them twice)", got)
+	if got := len(manageActionFixture); got != 125 {
+		t.Fatalf("fixture rows = %d, want 125 (122 actions, three of them twice)", got)
 	}
-	if got := len(fixtureActionNames()); got != 121 {
-		t.Fatalf("fixture actions = %d, want 121", got)
+	if got := len(fixtureActionNames()); got != 122 {
+		t.Fatalf("fixture actions = %d, want 122", got)
 	}
 	for i := 1; i < len(manageActionFixture); i++ {
 		if manageActionFixture[i-1].action > manageActionFixture[i].action {
