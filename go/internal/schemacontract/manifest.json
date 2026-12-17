@@ -3,7 +3,7 @@
   "generated_against": {
     "migration_max": 202,
     "migration_count": 90,
-    "migration_chain_sha256": "096443f31721ad190d9c6f38f74303f0483a6edda76677c05e0092af04acd20a",
+    "migration_chain_sha256": "779814c27b43c884109d49e74a7937045cb0542101b017c7b37c2f0ce0e474e0",
     "pg_major": 18,
     "image": "pgvector-timescaledb:pg18"
   },

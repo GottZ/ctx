@@ -20,13 +20,16 @@
 --     from_model), in the transaction that renames the columns, flips the
 --     backends' model_map and moves the migration's status — so the vectors,
 --     the backend that embeds new ones and the pointer change together and a
---     reader sees all of them or none. Set here once, where the derivation of
---     before names a model (the newest migration's to_model when it is done,
---     its from_model otherwise). Without a migration row nothing says which
---     model the column holds, and no row is set: ServingModel answers "not
---     known" as before, and every value falls back to what the code ships
---     (the values of qwen3-embedding-8b) — an installation that never
---     migrated keeps exactly its behaviour. The first confirm sets it.
+--     reader sees all of them or none. Set here once from the newest
+--     migration that swapped the columns: to_model of a done one, from_model
+--     of a rolled-back one. A migration that never swapped (pending to
+--     verifying, aborted) proves nothing about the column — its from_model
+--     was never checked against it — and is not read. Without a swapped
+--     migration nothing says which model the column holds, and no row is
+--     set: ServingModel answers from the migration rows as before, and every
+--     value falls back to what the code ships (the values of
+--     qwen3-embedding-8b) — an installation that never migrated keeps
+--     exactly its behaviour. The first confirm sets it.
 -- (2) calibration JSONB, NULL = not calibrated: the cosine values measured for
 --     the model, validated by embedmigration.SetCalibration when written —
 --     {"guard": {"threshold_duplicate": d, "threshold_review": r,
@@ -101,6 +104,7 @@ UPDATE context_embed_models
  WHERE NOT EXISTS (SELECT 1 FROM context_embed_models WHERE serving)
    AND model_key = (SELECT CASE WHEN m.status = 'done' THEN m.to_model ELSE m.from_model END
                       FROM context_embed_migrations m
+                     WHERE m.status IN ('done', 'rolled_back')
                      ORDER BY m.created_at DESC
                      LIMIT 1);
 

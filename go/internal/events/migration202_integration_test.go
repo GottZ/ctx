@@ -58,20 +58,29 @@ func TestMigration202WritesTheShippedGuardThresholds(t *testing.T) {
 		{"no migration row", "", ""},
 		{"a done migration", "done", "test-embed-next"},
 		{"a rolled-back migration", "rolled_back", "test-embed"},
-		{"an aborted migration", "aborted", "test-embed"},
+		// A migration that never swapped proves nothing about the column
+		// (review B5): its from_model was never checked against it.
+		{"an aborted migration", "aborted", ""},
+		{"a done migration, then an aborted one from another model", "done,aborted", "test-embed-next"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			pool := testdb.SetupTestDBUpTo(t, 201)
 			if c.status != "" {
-				for _, m := range []string{"test-embed", "test-embed-next"} {
+				for _, m := range []string{"test-embed", "test-embed-next", "test-embed-other"} {
 					if _, err := pool.Exec(ctx, `INSERT INTO context_embed_models (model_key, family, native_dims, stored_dims)
 						VALUES ($1, 'test', 1024, 1024)`, m); err != nil {
 						t.Fatal(err)
 					}
 				}
-				if _, err := pool.Exec(ctx, `INSERT INTO context_embed_migrations (from_model, to_model, to_backend, status)
-					VALUES ('test-embed', 'test-embed-next', 'embed-a', $1)`, c.status); err != nil {
-					t.Fatal(err)
+				for i, status := range strings.Split(c.status, ",") {
+					from, to := "test-embed", "test-embed-next"
+					if i > 0 {
+						from, to = "test-embed-other", "test-embed" // a from_model nobody checked
+					}
+					if _, err := pool.Exec(ctx, `INSERT INTO context_embed_migrations (from_model, to_model, to_backend, status, created_at)
+						VALUES ($1, $2, 'embed-a', $3, now() + make_interval(secs => $4))`, from, to, status, i); err != nil {
+						t.Fatal(err)
+					}
 				}
 			}
 			// Type rows written before 202 by the type write path (on this
@@ -137,7 +146,7 @@ func TestMigration202WritesTheShippedGuardThresholds(t *testing.T) {
 			if cal == nil || !sameGuardCalibration(cal.Guard, shipped) {
 				t.Errorf("calibration of qwen3-embedding-8b = %+v, want the shipped %+v", cal, shipped)
 			}
-			for _, m := range []string{"test-embed", "test-embed-next"} {
+			for _, m := range []string{"test-embed", "test-embed-next", "test-embed-other"} {
 				if c.status == "" {
 					continue
 				}
