@@ -28,6 +28,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/GottZ/ctx/internal/blocktype"
+	"github.com/GottZ/ctx/internal/embedmigration"
 	"github.com/GottZ/ctx/internal/pgxdb"
 	"github.com/GottZ/ctx/internal/store"
 )
@@ -147,17 +148,23 @@ const (
 // blocks of the type, find them held and skip them, so a second run got
 // nothing while more blocks of the type wait). DISTINCT keeps a type named
 // twice from returning its blocks twice.
-var guardPickLockSQL = `SELECT x.tid::text, x.id, x.type_name
+var guardPickLockSQL = pickLockSQL("")
+
+// pickLockSQL is guardPickLockSQL with cond (code-owned SQL, "" or one that
+// starts with a line break and AND) after the pending predicate of a branch.
+func pickLockSQL(cond string) string {
+	return `SELECT x.tid::text, x.id, x.type_name
 	  FROM (SELECT DISTINCT unnest($1::text[])) AS t(name)
 	 CROSS JOIN LATERAL (
 		SELECT ctid AS tid, id, type_name, ` + guardPickKey + ` AS k
 		  FROM context_blocks
 		 WHERE type_name = t.name
-		   AND ` + guardPendingIndexWhere + `
+		   AND ` + guardPendingIndexWhere + cond + `
 		 ORDER BY ` + guardPickKey + `
 		 LIMIT $2
 		   FOR NO KEY UPDATE SKIP LOCKED) x
 	 ORDER BY x.k`
+}
 
 // guardPickRelockSQL is step 2 of the pick ($1 = the row versions of the
 // blocks step 1 kept, $2 = the allowlist, $3 = their ids): it locks those
@@ -176,14 +183,20 @@ var guardPickLockSQL = `SELECT x.tid::text, x.id, x.type_name
 // recheck of the scan returns that version and waiting holds there. A
 // locked row with waiting false stays locked to the end of the batch
 // transaction and is not processed.
-var guardPickRelockSQL = `SELECT id, type_name,
+var guardPickRelockSQL = pickRelockSQL("")
+
+// pickRelockSQL is guardPickRelockSQL with cond (as pickLockSQL's) in the
+// column waiting.
+func pickRelockSQL(cond string) string {
+	return `SELECT id, type_name,
 	       COALESCE(` + guardPendingWhere("$2") + `
-		  AND id = ANY($3::uuid[]), false) AS waiting
+		  AND id = ANY($3::uuid[])` + cond + `, false) AS waiting
 	  FROM context_blocks
 	 WHERE ctid = ANY($1::tid[])
 	   AND id = ANY($3::uuid[])
 	 ORDER BY created_at
 	   FOR NO KEY UPDATE SKIP LOCKED`
+}
 
 // guardPickIndexReadySQL tells whether idx_guard_pending_type stands as
 // migration 182 builds it (valid, ready, the deparsed definition the
@@ -205,11 +218,51 @@ const guardPickIndexReadySQL = `SELECT EXISTS (SELECT 1 FROM pg_index
 // stands, so this statement keeps its index (without it, it walks
 // idx_context_created through the store, docs/operations.md "Migration
 // 183"); should idx_guard_pending_type be lost after 183, rebuild it.
-var guardPickBefore182SQL = `SELECT id, type_name FROM context_blocks
-	WHERE ` + guardPendingWhere("$1") + `
+var guardPickBefore182SQL = pickBefore182SQL("")
+
+// pickBefore182SQL is guardPickBefore182SQL with cond (as pickLockSQL's)
+// after the pending predicate.
+func pickBefore182SQL(cond string) string {
+	return `SELECT id, type_name FROM context_blocks
+	WHERE ` + guardPendingWhere("$1") + cond + `
 	ORDER BY created_at ASC
 	LIMIT $2
 	FOR NO KEY UPDATE SKIP LOCKED`
+}
+
+// The pick of a batch bound to a serving model (migration 202, issue #651
+// point 1): the same statements, with the block's vector of that model as one
+// more condition — a block whose vector another model made waits (its cosine
+// to a candidate means nothing in the serving model's space), counted by
+// PendingOtherModel. The condition is a filter on the row each statement
+// reads anyway: no index carries embed_model, so the plans stay those of the
+// statements without it, and a branch of step 1 reads past the waiting blocks
+// of another model in its type's range. The model is the last parameter.
+// Without a pointer the statements above run, unchanged.
+var (
+	guardPickLockModelSQL      = pickLockSQL("\n\t\t   AND embed_model = ANY($3::text[])")
+	guardPickRelockModelSQL    = pickRelockSQL(" AND embed_model = ANY($4::text[])")
+	guardPickBefore182ModelSQL = pickBefore182SQL("\n\t  AND embed_model = ANY($3::text[])")
+)
+
+// pickStatements are the pick's three statements for labels (nil = no
+// serving pointer: the statements of before).
+type pickStatements struct{ lock, relock, before182 string }
+
+func pickStatementsFor(labels []string) pickStatements {
+	if labels == nil {
+		return pickStatements{guardPickLockSQL, guardPickRelockSQL, guardPickBefore182SQL}
+	}
+	return pickStatements{guardPickLockModelSQL, guardPickRelockModelSQL, guardPickBefore182ModelSQL}
+}
+
+// pickArgs appends labels to a statement's arguments when a model is bound.
+func pickArgs(labels []string, args ...any) []any {
+	if labels == nil {
+		return args
+	}
+	return append(args, labels)
+}
 
 // lockedPick is one row of step 1: the block and the row version it locked.
 type lockedPick struct {
@@ -238,17 +291,26 @@ type lockedPick struct {
 // the pick is the one statement of the releases before 182
 // (guardPickBefore182SQL), at their cost.
 func pickPending(ctx context.Context, tx pgx.Tx, checkTypes []string, limit int) ([]pendingBlock, error) {
+	return pickPendingOf(ctx, tx, checkTypes, nil, limit)
+}
+
+// pickPendingOf is pickPending of a batch bound to a serving model: only
+// blocks whose vector carries one of labels (the model and its proven
+// aliases, blocktype.Set.GuardServingLabels) wait for it
+// (pickStatementsFor); nil is pickPending.
+func pickPendingOf(ctx context.Context, tx pgx.Tx, checkTypes, labels []string, limit int) ([]pendingBlock, error) {
+	stmts := pickStatementsFor(labels)
 	var ready bool
 	if err := tx.QueryRow(ctx, guardPickIndexReadySQL).Scan(&ready); err != nil {
 		return nil, fmt.Errorf("guard: pick index probe: %w", err)
 	}
 	if !ready {
-		return pickBefore182(ctx, tx, checkTypes, limit)
+		return pickBefore182(ctx, tx, stmts, checkTypes, labels, limit)
 	}
 	if _, err := tx.Exec(ctx, "SAVEPOINT "+guardPickSavepoint+"; "+guardPickNoSort); err != nil {
 		return nil, fmt.Errorf("guard: pick savepoint: %w", err)
 	}
-	locked, err := lockOldestPerType(ctx, tx, checkTypes, limit)
+	locked, err := lockOldestPerType(ctx, tx, stmts, checkTypes, labels, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -266,12 +328,12 @@ func pickPending(ctx context.Context, tx pgx.Tx, checkTypes []string, limit int)
 	if _, err := tx.Exec(ctx, "ROLLBACK TO SAVEPOINT "+guardPickSavepoint+"; RELEASE SAVEPOINT "+guardPickSavepoint); err != nil {
 		return nil, fmt.Errorf("guard: pick rollback: %w", err)
 	}
-	return relockKept(ctx, tx, kept, checkTypes)
+	return relockKept(ctx, tx, stmts, kept, checkTypes, labels)
 }
 
 // pickBefore182 runs guardPickBefore182SQL.
-func pickBefore182(ctx context.Context, tx pgx.Tx, checkTypes []string, limit int) ([]pendingBlock, error) {
-	rows, err := tx.Query(ctx, guardPickBefore182SQL, checkTypes, limit)
+func pickBefore182(ctx context.Context, tx pgx.Tx, stmts pickStatements, checkTypes, labels []string, limit int) ([]pendingBlock, error) {
+	rows, err := tx.Query(ctx, stmts.before182, pickArgs(labels, checkTypes, limit)...)
 	if err != nil {
 		return nil, fmt.Errorf("guard: fetch pending: %w", err)
 	}
@@ -291,8 +353,8 @@ func pickBefore182(ctx context.Context, tx pgx.Tx, checkTypes []string, limit in
 }
 
 // lockOldestPerType runs step 1 of the pick.
-func lockOldestPerType(ctx context.Context, tx pgx.Tx, checkTypes []string, limit int) ([]lockedPick, error) {
-	rows, err := tx.Query(ctx, guardPickLockSQL, checkTypes, limit)
+func lockOldestPerType(ctx context.Context, tx pgx.Tx, stmts pickStatements, checkTypes, labels []string, limit int) ([]lockedPick, error) {
+	rows, err := tx.Query(ctx, stmts.lock, pickArgs(labels, checkTypes, limit)...)
 	if err != nil {
 		return nil, fmt.Errorf("guard: fetch pending: %w", err)
 	}
@@ -313,13 +375,13 @@ func lockOldestPerType(ctx context.Context, tx pgx.Tx, checkTypes []string, limi
 
 // relockKept runs step 2 of the pick and returns the kept blocks it locked
 // that still wait, in created_at order.
-func relockKept(ctx context.Context, tx pgx.Tx, kept []lockedPick, checkTypes []string) ([]pendingBlock, error) {
+func relockKept(ctx context.Context, tx pgx.Tx, stmts pickStatements, kept []lockedPick, checkTypes, labels []string) ([]pendingBlock, error) {
 	tids := make([]string, len(kept))
 	ids := make([]string, len(kept))
 	for i, k := range kept {
 		tids[i], ids[i] = k.tid, k.block.id
 	}
-	rows, err := tx.Query(ctx, guardPickRelockSQL, tids, checkTypes, ids)
+	rows, err := tx.Query(ctx, stmts.relock, pickArgs(labels, tids, checkTypes, ids)...)
 	if err != nil {
 		return nil, fmt.Errorf("guard: relock pending: %w", err)
 	}
@@ -340,6 +402,15 @@ func relockKept(ctx context.Context, tx pgx.Tx, kept []lockedPick, checkTypes []
 	}
 	return blocks, nil
 }
+
+// guardBindLockSQL is the batch's first statement: the lock every read of
+// context_blocks takes, taken before the serving binding is read
+// (BindServing) so that the binding holds for the whole batch. It conflicts
+// only with ACCESS EXCLUSIVE — the column renames of a swap, which move the
+// pointer in the same transaction (events.runConfirmSwapTx,
+// runRollbackSwapTx) —, and the pick takes a stronger table lock right after
+// it anyway.
+const guardBindLockSQL = `LOCK TABLE context_blocks IN ACCESS SHARE MODE`
 
 // lastGuardAtSQL stamps the end of a committed guard run. It is the guard's
 // only write of context_guard_state left (issue #341, migration 181); the
@@ -379,6 +450,38 @@ func PendingStats(ctx context.Context, q pgxdb.Rower, readScopes, checkTypes []s
 		return 0, nil, fmt.Errorf("guard: pending stats: %w", err)
 	}
 	return n, oldest, nil
+}
+
+// pendingOtherModelSQL counts, within the read scopes in $1 ($2 = the
+// allowlist), the waiting blocks whose vector carries none of the labels of
+// the serving model in $3 (ServingLabels) — the pass of pendingStatsSQL with
+// the label as one more filter.
+var pendingOtherModelSQL = `SELECT count(*)::int FROM context_blocks
+	WHERE scope = ANY($1::text[])
+	  AND ` + guardPendingWhere("$2") + `
+	  AND NOT COALESCE(embed_model = ANY($3::text[]), false)`
+
+// PendingOtherModel returns how many of the blocks PendingStats counts wait
+// because their vector is of another model than the serving one or its
+// proven aliases (issue #651, point 1): the guard batch neither checks them
+// nor takes them as candidates while the pointer names another model — after
+// a rollback to their model, or once a vector of the serving model replaces
+// theirs, they are checked. model is the serving model; without a pointer
+// (or on a schema before migration 202) it is "" and nothing is counted,
+// since every waiting block is checked. It backs manage guard-stats'
+// pending_other_model.
+func PendingOtherModel(ctx context.Context, q embedmigration.Querier, readScopes, checkTypes []string) (n int, model string, err error) {
+	if model, err = embedmigration.ReadServingModel(ctx, q); err != nil || model == "" {
+		return 0, model, err
+	}
+	labels, err := ServingLabels(ctx, q, model)
+	if err != nil {
+		return 0, model, err
+	}
+	if err := q.QueryRow(ctx, pendingOtherModelSQL, readScopes, checkTypes, labels).Scan(&n); err != nil {
+		return 0, model, fmt.Errorf("guard: pending other model: %w", err)
+	}
+	return n, model, nil
 }
 
 // RunGuardBatch processes pending blocks through the duplicate detection guard.
@@ -428,7 +531,10 @@ func RunGuardBatch(ctx context.Context, pool interface {
 // verdict at a later tick without waiting for another write (issue #555).
 //
 // The thresholds are cosines of the serving embedding model (migration 202,
-// BindServing). When that model has no calibration the run decides nothing:
+// BindServing), and while a pointer names it the run compares only vectors
+// of its space (issue #651, point 1): it picks and takes as candidates only
+// blocks whose embed_model is one of its labels (ServingLabels); a block of
+// another model waits (PendingOtherModel). When that model has no calibration the run decides nothing:
 // it leaves every block it picked waiting, counts them as deferred — the
 // scheduler comes back once per tick and decides once a calibration is
 // written — and stamps no last_guard_at, since it did not check.
@@ -483,24 +589,31 @@ func RunGuardBatchDeferring(ctx context.Context, pool interface {
 		// (matched_block_id); under FOR UPDATE that insert waited for this
 		// whole batch, and two runs holding each other's neighbours waited
 		// for each other until PostgreSQL aborted one insert with 40P01.
+		//
+		// The thresholds of the serving model (migration 202) and the model
+		// whose vectors alone the batch compares (issue #651, point 1), read
+		// before the pick and after guardBindLockSQL: a swap — which renames
+		// the vector columns under ACCESS EXCLUSIVE and moves the pointer in
+		// the same transaction — waits for this one from here on, while a
+		// swap that committed before the lock is seen. With a pointer the
+		// pick takes only blocks of the pointed model, and only those are
+		// candidates (checkBlock): every check of the batch compares vectors
+		// of the space the thresholds belong to.
+		if _, err := tx.Exec(ctx, guardBindLockSQL); err != nil {
+			return fmt.Errorf("guard: lock context_blocks: %w", err)
+		}
 		var err error
-		if blocks, err = pickPending(ctx, tx, checkTypes, limit); err != nil {
+		if set, err = BindServing(ctx, tx, set); err != nil {
+			return err
+		}
+		labels := set.GuardServingLabels()
+		if blocks, err = pickPendingOf(ctx, tx, checkTypes, labels, limit); err != nil {
 			return err
 		}
 
 		if len(blocks) == 0 {
 			// Nothing to process: a nil return closes the transaction.
 			return nil
-		}
-
-		// The thresholds of the serving model (migration 202), read after
-		// the pick: the batch holds row locks on context_blocks now, and a
-		// swap — which renames the vector columns under ACCESS EXCLUSIVE and
-		// moves the pointer in the same transaction — waits for this one,
-		// while a swap that committed before the pick is seen. Every check of
-		// the batch compares vectors of the space the thresholds belong to.
-		if set, err = BindServing(ctx, tx, set); err != nil {
-			return err
 		}
 		batchBindingLog.Note("guard batch", set)
 		if !set.GuardCalibrated() {
@@ -520,7 +633,7 @@ func RunGuardBatchDeferring(ctx context.Context, pool interface {
 		// Deferred blocks stay at the front of the next pick (issue #547):
 		// as many blocks again, past this run's, so the newer ones get their
 		// verdict while the older wait for what holds them (pickPast).
-		more, err := pickPast(ctx, tx, checkTypes, blocks, len(blocks)-processed, int(deferred))
+		more, err := pickPast(ctx, tx, checkTypes, labels, blocks, len(blocks)-processed, int(deferred))
 		if err != nil || len(more) == 0 {
 			return err
 		}
@@ -610,7 +723,7 @@ func processBlock(ctx context.Context, tx pgx.Tx, block pendingBlock, set *block
 	}
 	sameScopeOnly := set.GuardSameScopeOnly(block.typeName)
 	mode := set.GuardMode(block.typeName)
-	result, err := checkBlock(ctx, tx, blockID, dup, review, set.GuardCandidateTypes(), sameScopeOnly, block.exact)
+	result, err := checkBlockOf(ctx, tx, blockID, dup, review, set.GuardCandidateTypes(), sameScopeOnly, block.exact, set.GuardServingLabels())
 	if err != nil {
 		slog.Error("guard: check block failed", "block_id", blockID, "error", err)
 		rollbackToSavepoint(ctx, tx, sp)
@@ -890,6 +1003,16 @@ func rollbackToSavepoint(ctx context.Context, tx pgx.Tx, sp string) {
 // call runs with its plan pinned to the index (guardIndexPlanOn, checkpath.go,
 // issue #381). Both forms take the same five parameters.
 func checkBlock(ctx context.Context, tx pgx.Tx, blockID string, thresholdDuplicate, thresholdReview float64, candidateTypes []string, sameScopeOnly, exact bool) (*GuardResult, error) {
+	return checkBlockOf(ctx, tx, blockID, thresholdDuplicate, thresholdReview, candidateTypes, sameScopeOnly, exact, nil)
+}
+
+// checkBlockOf is checkBlock of a batch bound to a serving model (migration
+// 202): with labels set, only blocks whose vector carries one of them (the
+// model and its proven aliases) are candidates (issue #651, point 1) — the
+// six parameter form of ctx_guard_check through the index (migration 204),
+// guardCheckSourceExactModel exactly. nil is checkBlock, the statements of
+// before.
+func checkBlockOf(ctx context.Context, tx pgx.Tx, blockID string, thresholdDuplicate, thresholdReview float64, candidateTypes []string, sameScopeOnly, exact bool, labels []string) (*GuardResult, error) {
 	var (
 		decision      string
 		topSimilarity float64
@@ -915,15 +1038,24 @@ func checkBlock(ctx context.Context, tx pgx.Tx, blockID string, thresholdDuplica
 	// link also when another block supersedes the predecessor as well.
 	var supersedesPair bool
 	stmt := guardCheckExactSQL
+	if labels != nil {
+		stmt = guardCheckExactModelSQL
+	}
 	if !exact {
 		stmt = guardCheckIndexSQL
+		if labels != nil {
+			stmt = guardCheckIndexModelSQL
+		}
 		if _, err := tx.Exec(ctx, guardIndexPlanOn); err != nil {
 			return nil, fmt.Errorf("guard: index plan: %w", err)
 		}
 	}
-	err := tx.QueryRow(ctx, stmt,
-		blockID, thresholdDuplicate, thresholdReview, candidateTypes, sameScopeOnly,
-	).Scan(&decision, &topSimilarity, &matchedID, &matchedTitle, &matchedScope, &isCrossScope, &supersedesPair)
+	args := []any{blockID, thresholdDuplicate, thresholdReview, candidateTypes, sameScopeOnly}
+	if labels != nil {
+		args = append(args, labels)
+	}
+	err := tx.QueryRow(ctx, stmt, args...).
+		Scan(&decision, &topSimilarity, &matchedID, &matchedTitle, &matchedScope, &isCrossScope, &supersedesPair)
 	if err != nil {
 		return nil, fmt.Errorf("guard: ctx_guard_check: %w", err)
 	}

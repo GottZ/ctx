@@ -666,7 +666,7 @@ func TestGuardVerdict_FailuresPauseLongerAndNeverStarveNewBlocks(t *testing.T) {
 	if _, err := pool.Exec(ctx, `UPDATE context_blocks SET guard_status = 'needs_review', metadata = '{"guard_status":"needs_review"}' WHERE id = $1::uuid`, gvOther); err != nil {
 		t.Fatal(err)
 	}
-	ids, err := guard.PickVerdictPending(ctx, pool, []string{"private"}, blocktype.NewRegistry().Snapshot().GuardCheckTypes(), 1)
+	ids, err := guard.PickVerdictPending(ctx, pool, []string{"private"}, blocktype.NewRegistry().Snapshot(), 1)
 	if err != nil || len(ids) != 1 || ids[0] != gvOther {
 		t.Fatalf("pick of one = %v (%v), want the new block %s before the failing one", ids, err, gvOther)
 	}

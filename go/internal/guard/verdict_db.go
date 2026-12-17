@@ -113,10 +113,21 @@ const verdictLinksShown = 8
 // VerdictAttemptsMax attempts. The flag time
 // is guard_checked_at (FlaggedSQL's reading; a text that is no timestamp sorts
 // first). idx_guard_status (guard_status <> 'active') carries the status test.
-var verdictPendingSQL = `SELECT id::text FROM context_blocks
+var verdictPendingSQL = verdictPendingQuery("")
+
+// verdictPendingModelSQL is verdictPendingSQL of a pass bound to a serving
+// model ($4 its labels, issue #651 point 1): only blocks whose vector is of
+// that model (or a proven alias) wait for its verdict — their candidates are
+// read in its space.
+var verdictPendingModelSQL = verdictPendingQuery(" AND embed_model = ANY($4::text[])")
+
+// verdictPendingQuery is verdictPendingSQL with cond (code-owned SQL) after
+// the vector conditions.
+func verdictPendingQuery(cond string) string {
+	return `SELECT id::text FROM context_blocks
 	WHERE guard_status = 'needs_review'
 	  AND NOT is_archived
-	  AND embedding IS NOT NULL AND NOT embedding_stale
+	  AND embedding IS NOT NULL AND NOT embedding_stale` + cond + `
 	  AND scope = ANY($1::text[])
 	  AND type_name = ANY($2::text[])
 	  AND NOT (COALESCE(metadata, '{}'::jsonb) ? 'guard_resolution')
@@ -127,14 +138,22 @@ var verdictPendingSQL = `SELECT id::text FROM context_blocks
 	         CASE WHEN pg_input_is_valid(metadata->>'guard_checked_at', 'timestamptz')
 	              THEN (metadata->>'guard_checked_at')::timestamptz END NULLS FIRST, created_at
 	LIMIT $3`
+}
 
 // PickVerdictPending returns the ids of up to limit blocks within scopes that
-// wait for a verdict. Empty scopes pick nothing (fail-closed).
-func PickVerdictPending(ctx context.Context, q pgxdb.Querier, scopes, checkTypes []string, limit int) ([]string, error) {
+// wait for a verdict, of the types set checks. Empty scopes pick nothing
+// (fail-closed). On a set bound to a serving model (BindServing) only blocks
+// whose vector is of that model wait (issue #651, point 1).
+func PickVerdictPending(ctx context.Context, q pgxdb.Querier, scopes []string, set *blocktype.Set, limit int) ([]string, error) {
+	checkTypes := set.GuardCheckTypes()
 	if len(scopes) == 0 || len(checkTypes) == 0 || limit <= 0 {
 		return nil, nil
 	}
-	rows, err := q.Query(ctx, verdictPendingSQL, scopes, checkTypes, limit)
+	stmt, args := verdictPendingSQL, []any{scopes, checkTypes, limit}
+	if labels := set.GuardServingLabels(); labels != nil {
+		stmt, args = verdictPendingModelSQL, append(args, labels)
+	}
+	rows, err := q.Query(ctx, stmt, args...)
 	if err != nil {
 		return nil, fmt.Errorf("guard: verdict pick: %w", err)
 	}
@@ -222,13 +241,22 @@ func LoadVerdictBlocks(ctx context.Context, q pgxdb.Querier, ids []string) (map[
 // types, $5 same scope only, $6 n): not archived, a current vector, no chunk,
 // a candidate type, the own scope or a scope of the own tenant
 // (migration 156) — the verdict never sees a block of another tenant.
-var verdictNeighboursSQL = `SELECT c.id::text, c.scope, c.title, COALESCE(c.sensitivity, ''), c.created_at,
+var verdictNeighboursSQL = verdictNeighboursQuery("")
+
+// verdictNeighboursModelSQL is verdictNeighboursSQL among the blocks of one
+// embedding model ($7 its labels, issue #651 point 1).
+var verdictNeighboursModelSQL = verdictNeighboursQuery("\n\t   AND c.embed_model = ANY($7::text[])")
+
+// verdictNeighboursQuery is verdictNeighboursSQL with cond (code-owned SQL)
+// after the vector conditions.
+func verdictNeighboursQuery(cond string) string {
+	return `SELECT c.id::text, c.scope, c.title, COALESCE(c.sensitivity, ''), c.created_at,
 	       round((1 - (c.embedding::halfvec(1024) <=> $1::vector(1024)::halfvec(1024)))::numeric, 4)::float8
 	  FROM context_blocks c
 	 WHERE c.id != $2::uuid
 	   AND NOT c.is_archived
 	   AND c.embedding IS NOT NULL
-	   AND NOT c.embedding_stale
+	   AND NOT c.embedding_stale` + cond + `
 	   AND c.lifecycle_state != 'chunk'
 	   AND c.type_name = ANY($4::text[])
 	   AND (NOT $5::boolean OR c.scope = $3)
@@ -237,6 +265,7 @@ var verdictNeighboursSQL = `SELECT c.id::text, c.scope, c.title, COALESCE(c.sens
 	          WHERE ts2.tenant_id = (SELECT ts.tenant_id FROM context_tenant_scopes ts WHERE ts.scope = $3)))
 	 ORDER BY c.embedding::halfvec(1024) <=> $1::vector(1024)::halfvec(1024)
 	 LIMIT $6`
+}
 
 // verdictCandidatesSQL is the verdict's candidate query ($1 the block's
 // vector as text, $2 its id, $3 its scope, $4 the candidate types, $5 the
@@ -258,17 +287,28 @@ var verdictNeighboursSQL = `SELECT c.id::text, c.scope, c.title, COALESCE(c.sens
 // C. For a scope of at most guard.exact_max_candidates live blocks the
 // statement therefore runs exactly (verdictCandidatesExactSQL, the distance
 // order no index serves), as the guard batch does for a small circle.
-var verdictCandidatesSQL = verdictCandidatesQuery(`c.embedding::halfvec(1024) <=> $1::vector(1024)::halfvec(1024)`)
+var verdictCandidatesSQL = verdictCandidatesQuery(`c.embedding::halfvec(1024) <=> $1::vector(1024)::halfvec(1024)`, "")
 
 // verdictCandidatesExactSQL is verdictCandidatesSQL computed exactly: "+ 0"
 // keeps every index from serving the order (guardCheckSourceExact's device).
-var verdictCandidatesExactSQL = verdictCandidatesQuery(`(c.embedding::halfvec(1024) <=> $1::vector(1024)::halfvec(1024)) + 0`)
+var verdictCandidatesExactSQL = verdictCandidatesQuery(`(c.embedding::halfvec(1024) <=> $1::vector(1024)::halfvec(1024)) + 0`, "")
+
+// verdictCandidatesModelSQL and verdictCandidatesExactModelSQL are the two
+// among the blocks of one embedding model ($8 its labels, issue #651 point
+// 1).
+var (
+	verdictCandidatesModelSQL      = verdictCandidatesQuery(`c.embedding::halfvec(1024) <=> $1::vector(1024)::halfvec(1024)`, verdictModelCond)
+	verdictCandidatesExactModelSQL = verdictCandidatesQuery(`(c.embedding::halfvec(1024) <=> $1::vector(1024)::halfvec(1024)) + 0`, verdictModelCond)
+)
+
+// verdictModelCond is the candidates' condition of a pass bound to a model.
+const verdictModelCond = "\n\t   AND c.embed_model = ANY($8::text[])"
 
 // verdictScopeLiveSQL counts the live blocks of a scope from the block
 // counters (migration 170): the size of the verdict's candidate circle.
 var verdictScopeLiveSQL = `SELECT COALESCE(sum(k.n), 0)::bigint FROM ` + store.BlockCountRowsSQL + ` k WHERE NOT k.is_archived AND k.scope = $1`
 
-func verdictCandidatesQuery(order string) string {
+func verdictCandidatesQuery(order, cond string) string {
 	return `SELECT x.id, x.scope, x.title, x.sensitivity, x.created_at, x.sim FROM (
 	SELECT c.id::text AS id, c.scope, c.title, COALESCE(c.sensitivity, '') AS sensitivity, c.created_at,
 	       round((1 - (c.embedding::halfvec(1024) <=> $1::vector(1024)::halfvec(1024)))::numeric, 4)::float8 AS sim
@@ -277,7 +317,7 @@ func verdictCandidatesQuery(order string) string {
 	   AND c.scope = $3
 	   AND NOT c.is_archived
 	   AND c.embedding IS NOT NULL
-	   AND NOT c.embedding_stale
+	   AND NOT c.embedding_stale` + cond + `
 	   AND c.lifecycle_state != 'chunk'
 	   AND c.type_name = ANY($4::text[])
 	   AND c.id <> ALL($5::uuid[])
@@ -298,19 +338,24 @@ func VerdictCandidates(ctx context.Context, pool pgxdb.Beginner, set *blocktype.
 	if exclude == nil {
 		exclude = []string{}
 	}
-	return verdictNearest(ctx, pool, "guard: verdict candidates", id, efSearch, func(tx pgx.Tx, vec, scope, _ string) (pgx.Rows, error) {
+	labels := set.GuardServingLabels()
+	return verdictNearest(ctx, pool, "guard: verdict candidates", id, labels, efSearch, func(tx pgx.Tx, vec, scope, _ string) (pgx.Rows, error) {
 		var live int64
 		if err := tx.QueryRow(ctx, verdictScopeLiveSQL, scope).Scan(&live); err != nil {
 			return nil, err
 		}
-		stmt := verdictCandidatesSQL
+		stmt, exactStmt := verdictCandidatesSQL, verdictCandidatesExactSQL
+		args := []any{vec, id, scope, set.GuardCandidateTypes(), exclude, n, floor}
+		if labels != nil {
+			stmt, exactStmt, args = verdictCandidatesModelSQL, verdictCandidatesExactModelSQL, append(args, labels)
+		}
 		if live <= int64(exactMax) {
 			if _, err := tx.Exec(ctx, guardIndexPlanOff); err != nil {
 				return nil, err
 			}
-			stmt = verdictCandidatesExactSQL
+			stmt = exactStmt
 		}
-		return tx.Query(ctx, stmt, vec, id, scope, set.GuardCandidateTypes(), exclude, n, floor)
+		return tx.Query(ctx, stmt, args...)
 	})
 }
 
@@ -319,25 +364,35 @@ func VerdictCandidates(ctx context.Context, pool pgxdb.Beginner, set *blocktype.
 // read-only transaction of its own with the guard's search window
 // (efSearch) and the index plan the batch pins (guardIndexPlanOn).
 func VerdictNeighbours(ctx context.Context, pool pgxdb.Beginner, set *blocktype.Set, id string, n, efSearch int) ([]VerdictNeighbour, error) {
-	return verdictNearest(ctx, pool, "guard: verdict neighbours", id, efSearch, func(tx pgx.Tx, vec, scope, typeName string) (pgx.Rows, error) {
+	labels := set.GuardServingLabels()
+	return verdictNearest(ctx, pool, "guard: verdict neighbours", id, labels, efSearch, func(tx pgx.Tx, vec, scope, typeName string) (pgx.Rows, error) {
+		if labels != nil {
+			return tx.Query(ctx, verdictNeighboursModelSQL, vec, id, scope, set.GuardCandidateTypes(), set.GuardSameScopeOnly(typeName), n, labels)
+		}
 		return tx.Query(ctx, verdictNeighboursSQL, vec, id, scope, set.GuardCandidateTypes(), set.GuardSameScopeOnly(typeName), n)
 	})
 }
 
 // verdictNearest runs a nearest-neighbour query of block id (query, given
 // the block's vector, scope and type) in a read-only transaction with the
-// guard's search window, the iterative scan and the pinned index plan.
-func verdictNearest(ctx context.Context, pool pgxdb.Beginner, at, id string, efSearch int, query func(tx pgx.Tx, vec, scope, typeName string) (pgx.Rows, error)) ([]VerdictNeighbour, error) {
+// guard's search window, the iterative scan and the pinned index plan. With
+// labels set (a pass bound to a serving model) the block's own vector must
+// carry one of them: one of another model has no neighbours in its space,
+// and the block is stale for this pass (ErrVerdictStale, issue #651 point 1).
+func verdictNearest(ctx context.Context, pool pgxdb.Beginner, at, id string, labels []string, efSearch int, query func(tx pgx.Tx, vec, scope, typeName string) (pgx.Rows, error)) ([]VerdictNeighbour, error) {
 	var out []VerdictNeighbour
 	err := pgxdb.WriteOpts(ctx, pool, pgx.TxOptions{IsoLevel: pgx.ReadCommitted, AccessMode: pgx.ReadOnly},
 		pgxdb.At(at), func(tx pgx.Tx) error {
-			var vec, scope, typeName string
-			if err := tx.QueryRow(ctx, `SELECT embedding::text, scope, type_name FROM context_blocks WHERE id = $1::uuid AND embedding IS NOT NULL`, id).
-				Scan(&vec, &scope, &typeName); err != nil {
+			var vec, scope, typeName, label string
+			if err := tx.QueryRow(ctx, `SELECT embedding::text, scope, type_name, COALESCE(embed_model, '') FROM context_blocks WHERE id = $1::uuid AND embedding IS NOT NULL`, id).
+				Scan(&vec, &scope, &typeName, &label); err != nil {
 				if errors.Is(err, pgx.ErrNoRows) {
 					return nil
 				}
 				return err
+			}
+			if labels != nil && !slices.Contains(labels, label) {
+				return fmt.Errorf("%w: the block's vector is of %q, the pass is bound to %v", ErrVerdictStale, label, labels)
 			}
 			if _, err := tx.Exec(ctx, guardSearchSQL, strconv.Itoa(efSearch)); err != nil {
 				return err

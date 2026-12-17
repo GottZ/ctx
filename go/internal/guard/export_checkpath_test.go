@@ -6,6 +6,17 @@ package guard
 // small candidate circle.
 var GuardCheckSourceExactForTest = guardCheckSourceExact
 
+// GuardCheckSourceExactModelForTest is the exact check source of a batch
+// bound to a serving model, $6 the model (issue #651, point 1).
+var GuardCheckSourceExactModelForTest = guardCheckSourceExactModel
+
+// CheckBlockOfForTest is checkBlock of a batch bound to a serving model.
+var CheckBlockOfForTest = checkBlockOf
+
+// PickPendingOfForTest is the pick of a batch bound to a serving model ("" =
+// none), for the cost measurement.
+var PickPendingOfForTest = pickPendingOf
+
 // CheckBlockForTest is the batch's check of one block, through
 // ctx_guard_check (exact false) or the exact statement (exact true), issue
 // #396.

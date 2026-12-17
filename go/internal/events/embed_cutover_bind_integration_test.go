@@ -60,11 +60,16 @@ func fsThresholds(t *testing.T, pool *pgxpool.Pool, reg *blocktype.Registry, nam
 }
 
 // fsPair writes an older, checked knowledge block and a newer one at cosine
-// 0.99 to it into the serving column on two fresh axes, and returns the
-// newer one's id.
+// 0.99 to it into the serving column on two fresh axes, labelled with the
+// model serving now as the store's vector write labels them (issue #651,
+// point 1), and returns the newer one's id.
 func fsPair(t *testing.T, pool *pgxpool.Pool, axis int) string {
 	t.Helper()
 	ctx := context.Background()
+	model, err := embedmigration.ReadServingModel(ctx, pool)
+	if err != nil {
+		t.Fatal(err)
+	}
 	unit := make([]float32, 1024)
 	unit[axis] = 1
 	near := make([]float32, 1024)
@@ -78,9 +83,9 @@ func fsPair(t *testing.T, pool *pgxpool.Pool, axis int) string {
 			id, meta = &newer, `{}`
 		}
 		if err := pool.QueryRow(ctx,
-			`INSERT INTO context_blocks (category, title, content, scope, sensitivity, embedding, lifecycle_state, type_name, metadata, created_at, updated_at)
-			 VALUES ('learnings', $1, 'body', 'private', 'internal', $2, 'knowledge', 'knowledge', $3::jsonb, $4, $4) RETURNING id::text`,
-			fmt.Sprintf("fs-%d-%d", axis, i), pgvec.NewVector(v), meta, t0.Add(time.Duration(i)*time.Minute)).Scan(id); err != nil {
+			`INSERT INTO context_blocks (category, title, content, scope, sensitivity, embedding, embed_model, lifecycle_state, type_name, metadata, created_at, updated_at)
+			 VALUES ('learnings', $1, 'body', 'private', 'internal', $2, NULLIF($5, ''), 'knowledge', 'knowledge', $3::jsonb, $4, $4) RETURNING id::text`,
+			fmt.Sprintf("fs-%d-%d", axis, i), pgvec.NewVector(v), meta, t0.Add(time.Duration(i)*time.Minute), model).Scan(id); err != nil {
 			t.Fatalf("insert pair %d: %v", axis, err)
 		}
 	}

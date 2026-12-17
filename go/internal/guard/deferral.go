@@ -117,8 +117,8 @@ func checkBlocks(ctx context.Context, tx pgx.Tx, blocks []pendingBlock, set *blo
 // transaction's), the ones with a verdict no longer wait, so a pick of
 // waiting+n returns the run's own still waiting blocks and n more, which are
 // kept. No lock beyond the pick's own.
-func pickPast(ctx context.Context, tx pgx.Tx, checkTypes []string, taken []pendingBlock, waiting, n int) ([]pendingBlock, error) {
-	picked, err := pickPending(ctx, tx, checkTypes, waiting+n)
+func pickPast(ctx context.Context, tx pgx.Tx, checkTypes, labels []string, taken []pendingBlock, waiting, n int) ([]pendingBlock, error) {
+	picked, err := pickPendingOf(ctx, tx, checkTypes, labels, waiting+n)
 	if err != nil {
 		return nil, err
 	}

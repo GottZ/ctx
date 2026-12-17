@@ -421,7 +421,7 @@ func TestGuardPickRelockTakesOnlyKeptBlocksThatWait(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	got, err := relockKept(ctx, tx, kept, f.types)
+	got, err := relockKept(ctx, tx, pickStatementsFor(nil), kept, f.types, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -8,6 +8,7 @@ import (
 
 	"github.com/GottZ/ctx/internal/blocktype"
 	"github.com/GottZ/ctx/internal/embedmigration"
+	"github.com/GottZ/ctx/internal/store"
 )
 
 // The guard's thresholds and the serving embedding model (migration 202).
@@ -22,7 +23,9 @@ import (
 
 // BindServing reads the serving pointer and its model's calibration
 // (embedmigration.ReadServing, one statement on q) and returns set bound to
-// them. Without a pointer the Set resolves as before migration 202.
+// them, with the labels of the vectors in the model's space
+// (ServingLabels). Without a pointer the Set resolves as before migration
+// 202, and the labels play no part.
 func BindServing(ctx context.Context, q embedmigration.Querier, set *blocktype.Set) (*blocktype.Set, error) {
 	s, err := embedmigration.ReadServing(ctx, q)
 	if err != nil {
@@ -35,7 +38,55 @@ func BindServing(ctx context.Context, q embedmigration.Querier, set *blocktype.S
 	if s.Calibration != nil {
 		b.Calibration = s.Calibration.Guard
 	}
+	if s.Model != "" {
+		if b.Labels, err = ServingLabels(ctx, q, s.Model); err != nil {
+			return nil, err
+		}
+	}
 	return set.BindGuard(b), nil
+}
+
+// servingAliasesSQL names the models whose vectors lie in the space of the
+// model $1 by an equivalence proof on a _global backend row ($2): the
+// probe's metadata.embed_equivalence_proof measured model against ref_model
+// $1, behind embed_equivalence_verified — backends.Backend.EquivalenceProvenAs
+// read in SQL. A row with such a proof writes into the serving column under
+// its own model name (store.EmbeddingSourceOf, checkServingSpace), so those
+// names label vectors of the serving space. Enabled or not: a proof is about
+// the vectors the row wrote, which stay when it is disabled. A tenant's row
+// is left out: its tenant's writes are not held to the serving space
+// (store.EmbeddingSource.tenant), and one tenant's rows do not decide which
+// labels count for every scope. Only a server-admin's equivalence probe
+// writes the proof (handler checkEmbedEquivalenceClaim).
+const servingAliasesSQL = `SELECT DISTINCT metadata->'embed_equivalence_proof'->>'model' FROM context_backends
+	WHERE scope = $2
+	  AND metadata->'embed_equivalence_verified' = 'true'::jsonb
+	  AND metadata->'embed_equivalence_proof'->>'ref_model' = $1
+	  AND COALESCE(metadata->'embed_equivalence_proof'->>'model', '') NOT IN ('', $1)
+	ORDER BY 1`
+
+// ServingLabels returns the embed_model labels whose vectors lie in model's
+// space: model first, then the models a _global row's equivalence proof
+// measured against it (servingAliasesSQL), sorted. The guard compares only
+// vectors carrying one of them while model serves (issue #651, point 1).
+func ServingLabels(ctx context.Context, q embedmigration.Querier, model string) ([]string, error) {
+	rows, err := q.Query(ctx, servingAliasesSQL, model, store.GlobalScope)
+	if err != nil {
+		return nil, fmt.Errorf("guard: serving labels: %w", err)
+	}
+	defer rows.Close()
+	labels := []string{model}
+	for rows.Next() {
+		var l string
+		if err := rows.Scan(&l); err != nil {
+			return nil, fmt.Errorf("guard: serving labels: %w", err)
+		}
+		labels = append(labels, l)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("guard: serving labels: %w", err)
+	}
+	return labels, nil
 }
 
 // BindingLog logs one consumer's binding when it changes — once per model and

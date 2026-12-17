@@ -255,6 +255,12 @@ func TestEmbedVerify_Integration(t *testing.T) {
 		if st.LastErr == nil || !containsAll(*st.LastErr, "verify red", "embed_model_next") {
 			t.Errorf("last_error = %v, want a verify-red summary naming the model defect", st.LastErr)
 		}
+		// Stufe 5 samples to_model's vectors only (issue #651, point 1): a
+		// vector labelled with another model has no cosine in to_model's
+		// space, so the wrong-model row is no sample of it.
+		if rep.Guard.SampleSize != 2 {
+			t.Errorf("guard sample_size = %d, want 2 (the two rows of to_model, not the wrong-model row)", rep.Guard.SampleSize)
+		}
 	})
 
 	// red_missing_block is G-Rot (c): a live block before the watermark

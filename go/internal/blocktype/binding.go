@@ -56,6 +56,12 @@ type GuardBinding struct {
 	Model string
 	// Calibration is Model's guard calibration; nil = it has none.
 	Calibration *embedmigration.GuardCalibration
+	// Labels are the embed_model labels whose vectors lie in Model's space:
+	// Model itself and the models an equivalence proof measured against it
+	// (a proven alias writes into the serving column under its own name).
+	// The guard compares only vectors carrying one of them (issue #651,
+	// point 1). Empty with a Model set means Model alone.
+	Labels []string
 }
 
 // uncalibratedThreshold is what a Set bound to a model without calibration
@@ -84,6 +90,20 @@ func (s *Set) GuardCalibrated() bool {
 
 // GuardServingModel is the model the Set is bound to; "" when none is named.
 func (s *Set) GuardServingModel() string { return s.guard.Model }
+
+// GuardServingLabels are the embed_model labels of the vectors the guard may
+// compare on this Set (GuardBinding.Labels): nil when no model is named — the
+// labels play no part then, as before migration 202 —, else the model and
+// its proven aliases.
+func (s *Set) GuardServingLabels() []string {
+	switch {
+	case s.guard.Model == "":
+		return nil
+	case len(s.guard.Labels) == 0:
+		return []string{s.guard.Model}
+	}
+	return s.guard.Labels
+}
 
 // GuardUnboundTypes names the types whose own thresholds do not count on this
 // Set: set under another model than the bound one (or before any was named).

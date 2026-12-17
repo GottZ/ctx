@@ -1022,11 +1022,20 @@ func (h *ManageHandler) handleGuardStats(w http.ResponseWriter, r *http.Request,
 	// ever logged.
 	stats, err := store.GetGuardStats(ctx, h.pool, ar.ReadScopes)
 	var (
-		pending    int
-		dirtySince *time.Time
+		pending, otherModel int
+		dirtySince          *time.Time
 	)
 	if err == nil {
 		pending, dirtySince, err = guard.PendingStats(ctx, h.pool, ar.ReadScopes, h.guardCheckTypes())
+	}
+	// pending_other_model: of those, the blocks that wait because their
+	// vector is of another model than the one the serving pointer names
+	// (issue #651, point 1) — the guard neither checks them nor takes them
+	// as candidates until a vector of the serving model replaces theirs or
+	// a rollback makes their model the serving one again. 0 without a
+	// pointer.
+	if err == nil {
+		otherModel, _, err = guard.PendingOtherModel(ctx, h.pool, ar.ReadScopes, h.guardCheckTypes())
 	}
 	if err != nil {
 		logRequestError(ctx, "manage: guard-stats error", "error", err, "request_id", reqID)
@@ -1043,21 +1052,22 @@ func (h *ManageHandler) handleGuardStats(w http.ResponseWriter, r *http.Request,
 	// as the only trace.
 	deferredSinceStart, deferredLastRun := guard.DeferredVerdicts()
 	resp := map[string]any{
-		"action":            "guard-stats",
-		"success":           true,
-		"total_blocks":      stats.TotalBlocks,
-		"active":            stats.Active,
-		"clean":             stats.Clean,
-		"needs_review":      stats.NeedsReview,
-		"near_duplicate":    stats.NearDuplicate,
-		"unchecked":         stats.Unchecked,
-		"archived_dups":     stats.ArchivedDups,
-		"verdict_archived":  stats.VerdictArchived,
-		"verdict_exhausted": stats.VerdictExhausted,
-		"write_log_entries": stats.WriteLogEntries,
-		"dirty_since":       dirtySince,
-		"last_guard_at":     stats.LastGuardAt,
-		"pending_count":     pending,
+		"action":              "guard-stats",
+		"success":             true,
+		"total_blocks":        stats.TotalBlocks,
+		"active":              stats.Active,
+		"clean":               stats.Clean,
+		"needs_review":        stats.NeedsReview,
+		"near_duplicate":      stats.NearDuplicate,
+		"unchecked":           stats.Unchecked,
+		"archived_dups":       stats.ArchivedDups,
+		"verdict_archived":    stats.VerdictArchived,
+		"verdict_exhausted":   stats.VerdictExhausted,
+		"write_log_entries":   stats.WriteLogEntries,
+		"dirty_since":         dirtySince,
+		"last_guard_at":       stats.LastGuardAt,
+		"pending_count":       pending,
+		"pending_other_model": otherModel,
 		"deferred_verdicts": map[string]any{
 			"since_start": deferredSinceStart,
 			"last_run":    deferredLastRun,

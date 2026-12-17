@@ -145,7 +145,7 @@ func RunGuardVerdicts(ctx context.Context, pool *pgxpool.Pool, r *Router, set *b
 	if err != nil || !bound.GuardCalibrated() {
 		return st, err
 	}
-	ids, err := guard.PickVerdictPending(ctx, pool, scopes, set.GuardCheckTypes(), opts.Batch)
+	ids, err := guard.PickVerdictPending(ctx, pool, scopes, bound, opts.Batch)
 	if err != nil {
 		return st, err
 	}
