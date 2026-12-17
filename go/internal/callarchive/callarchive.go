@@ -51,6 +51,10 @@ type Call struct {
 	// shows. The recorder resolves the tenant of each, and writes the row
 	// only when every one of them has recording on; empty: no row.
 	Scopes []string
+	// BlockIDs are the ids of every block whose text or title the prompt
+	// shows. The recorder writes the row only while all of them exist, and
+	// a scope purge that deletes one of them takes the row.
+	BlockIDs []string
 	// Sensitivity is the sensitivity the call's chain resolved at.
 	Sensitivity string
 	// Caller is who the call is attributed to for the per-caller row limit:

@@ -380,3 +380,34 @@ func TestWriterPanicLosesTheRowNotTheProcess(t *testing.T) {
 		t.Errorf("stats %+v, want 1 failed", s)
 	}
 }
+
+// TestBlankForms (#677, review F4): the forms of an echoed key that are
+// blanked — byte for byte, any ASCII letter case, slashes JSON-escaped —
+// and the ones that are not, stated: a key under minKeyLen, an encoded form.
+func TestBlankForms(t *testing.T) {
+	const key = "sk-Live/Key0123456789"
+	keys := []string{key, "short7x"}
+	for name, in := range map[string]string{
+		"as is":        `{"error":"bad key sk-Live/Key0123456789"}`,
+		"upper case":   `{"error":"BAD KEY SK-LIVE/KEY0123456789"}`,
+		"lower case":   `{"error":"bad key sk-live/key0123456789"}`,
+		"json escaped": `{"error":"bad key sk-Live\/Key0123456789"}`,
+		"twice":        `sk-Live/Key0123456789 and sk-live/key0123456789`,
+	} {
+		out := blank([]byte(in), keys)
+		if bytes.Contains(lowerASCII(out), []byte("live/key0123456789")) || bytes.Contains(lowerASCII(out), []byte(`live\/key0123456789`)) ||
+			!bytes.Contains(out, []byte("[redacted]")) {
+			t.Errorf("%s: %s", name, out)
+		}
+	}
+	if out := blank([]byte("echo short7x"), keys); !bytes.Contains(out, []byte("short7x")) {
+		t.Error("a key under minKeyLen was blanked — the doc says it never is")
+	}
+	if got := blankString("/v1/sk-Live/Key0123456789/chat", keys); strings.Contains(got, "Key0123456789") {
+		t.Errorf("path: %s", got)
+	}
+	mixed := []byte("Ünïcödé before sk-LIVE/key0123456789 after")
+	if out := blank(mixed, keys); !bytes.HasPrefix(out, []byte("Ünïcödé before [redacted] after")) {
+		t.Errorf("non-ASCII around the key: %s", out)
+	}
+}

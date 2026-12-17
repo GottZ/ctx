@@ -576,7 +576,7 @@ func askVerdict(ctx context.Context, pool *pgxpool.Pool, r *Router, n, c *guard.
 		}
 	}()
 	ctx = archiveCall(ctx, GuardVerdictPipeline, promptGuardVerdict,
-		guardVerdictInputs{N: n, C: c, NFirst: nFirst}, nonce, verdictScopes(n, c), required, entry)
+		guardVerdictInputs{N: n, C: c, NFirst: nFirst}, nonce, verdictScopes(n, c), verdictBlockIDs(n, c), required, entry)
 
 	opts := llm.DecideThinkingOptions(guardVerdictMaxTokens)
 	opts.Caller = GuardVerdictPipeline

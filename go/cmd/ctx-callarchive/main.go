@@ -18,7 +18,9 @@
 // -into-git-tree says so. A failed export removes its file.
 //
 // Rows at sensitivity 'credentials', NULL or unknown are neither shown nor
-// exported without -include-credentials; the summary counts them.
+// exported without -include-credentials; the summary counts them. -tenant
+// keeps the rows whose every scope the tenant owns, -scope the rows whose
+// every scope is listed; the summary names how many tenants the rows span.
 //
 // Exit codes: 0 = done · 1 = anything else (usage, perimeter, config, DB,
 // I/O). The summary goes to stderr as one JSON line once the database was
@@ -55,7 +57,7 @@ func main() {
 
 const usage = `usage: ctx-callarchive show   [filters] [-content] [-content-max N]
        ctx-callarchive export [filters] -out <file.ctxarc> [-into-git-tree]
-filters: -pipeline a,b  -since RFC3339  -until RFC3339  -call <uuid>  -limit N  -include-credentials`
+filters: -pipeline a,b  -since RFC3339  -until RFC3339  -call <uuid>  -tenant <uuid>  -scope a,b  -limit N  -include-credentials`
 
 // run carries the whole CLI behind its own flag sets, so that the exit code
 // contract is testable without a database: every check that needs none
@@ -80,9 +82,9 @@ func run(args []string, stdout, stderr io.Writer) int {
 
 // filterFlags are the flags both commands share.
 type filterFlags struct {
-	pipelines, since, until, call *string
-	limit                         *int
-	includeCredentials            *bool
+	pipelines, since, until, call, tenant, scopes *string
+	limit                                         *int
+	includeCredentials                            *bool
 }
 
 func addFilters(fs *flag.FlagSet, defaultLimit int) filterFlags {
@@ -91,6 +93,8 @@ func addFilters(fs *flag.FlagSet, defaultLimit int) filterFlags {
 		since:              fs.String("since", "", "created_at >= (RFC3339; empty: no lower edge)"),
 		until:              fs.String("until", "", "created_at < (RFC3339; empty or later: the database's now() at the start)"),
 		call:               fs.String("call", "", "call_id (uuid; empty: all)"),
+		tenant:             fs.String("tenant", "", "tenant id (uuid): only rows whose every scope the tenant owns (empty: all tenants)"),
+		scopes:             fs.String("scope", "", "CSV of scopes: only rows whose every scope is one of them (empty: all)"),
 		limit:              fs.Int("limit", defaultLimit, "rows to show or export (0: all)"),
 		includeCredentials: fs.Bool("include-credentials", false, "also rows at sensitivity 'credentials', NULL or unknown (left out and counted by default)"),
 	}
@@ -114,6 +118,17 @@ func (f filterFlags) options() (export.Options, error) {
 			return opts, fmt.Errorf("-call: %w", err)
 		}
 		opts.CallID = *f.call
+	}
+	if *f.tenant != "" {
+		if _, err := uuid.Parse(*f.tenant); err != nil {
+			return opts, fmt.Errorf("-tenant: %w", err)
+		}
+		opts.TenantID = *f.tenant
+	}
+	for s := range strings.SplitSeq(*f.scopes, ",") {
+		if s = strings.TrimSpace(s); s != "" {
+			opts.Scopes = append(opts.Scopes, s)
+		}
 	}
 	if *f.limit < 0 {
 		return opts, errors.New("-limit: must not be negative")

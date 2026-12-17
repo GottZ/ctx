@@ -81,8 +81,15 @@ func (f *fixture) tenant(t *testing.T, slug string, scopes ...string) string {
 // pipeline over scopes and returns the answer.
 func (f *fixture) call(t *testing.T, pipeline string, scopes ...string) []byte {
 	t.Helper()
+	return f.callShowing(t, pipeline, nil, scopes...)
+}
+
+// callShowing is call for a prompt that shows the blocks blockIDs.
+func (f *fixture) callShowing(t *testing.T, pipeline string, blockIDs []string, scopes ...string) []byte {
+	t.Helper()
 	c := callarchive.NewCall(pipeline)
 	c.Scopes, c.Sensitivity, c.Nonces = scopes, "internal", []string{"0123456789abcdef"}
+	c.BlockIDs = blockIDs
 	c.Inputs = json.RawMessage(`{"n":"x"}`)
 	ctx := callarchive.WithCall(context.Background(), c)
 	body := []byte(`{"messages":[{"role":"user","content":"id=0123456789abcdef"}]}`)
@@ -394,4 +401,93 @@ func (f *fixture) sum(t *testing.T, where string) int64 {
 		t.Fatal(err)
 	}
 	return n
+}
+
+func (f *fixture) block(t *testing.T, scope, category, title string) string {
+	t.Helper()
+	b, err := store.UpsertBlock(context.Background(), f.pool, category, title, "content of "+title, nil, nil, scope, true, store.SensitivityWrite{}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b.ID
+}
+
+func purge(t *testing.T, pool *pgxpool.Pool, scope string, filter store.PurgeFilter) *store.PurgeResult {
+	t.Helper()
+	ctx := context.Background()
+	dry, err := store.PurgeScope(ctx, pool, store.PurgeQuery{Scope: scope, AllTenants: true, Filter: filter})
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := dry.Counted.Blocks
+	res, err := store.PurgeScope(ctx, pool, store.PurgeQuery{Scope: scope, AllTenants: true, Filter: filter, ConfirmBlocks: &n})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return res
+}
+
+// TestRecordScopePurgeTakesTheRows: a scope purge (store.PurgeScope, the
+// production path of manage purge) takes, in the same run, every archive row
+// that showed a block it deleted — a filtered purge only those, an unfiltered
+// one all of the scope's —, and a call whose block a purge deleted before its
+// row was written writes none (the writer holds the blocks it names).
+func TestRecordScopePurgeTakesTheRows(t *testing.T) {
+	f := newFixture(t, record.Options{})
+	a := f.tenant(t, "arch-pu", "arch-pu1")
+	f.setPolicy(func(p *record.Policy) { p.Tenants = map[string]bool{a: true} })
+	keep := f.block(t, "arch-pu1", "keep", "kept block")
+	drop := f.block(t, "arch-pu1", "drop", "dropped block")
+	f.callShowing(t, "guard-verdict", []string{keep}, "arch-pu1")
+	f.callShowing(t, "guard-verdict", []string{drop}, "arch-pu1")
+	f.callShowing(t, "guard-verdict", []string{keep, drop}, "arch-pu1")
+	f.settle(t)
+	if n := f.rows(t, `true`); n != 3 {
+		t.Fatalf("rows before the purge %d, want 3", n)
+	}
+
+	res := purge(t, f.pool, "arch-pu1", store.PurgeFilter{Category: "drop"})
+	if res.Deleted == nil || res.Deleted.Blocks != 1 || res.Deleted.CallArchive != 2 {
+		t.Fatalf("filtered purge deleted %+v, want 1 block and the 2 rows that showed it", res.Deleted)
+	}
+	if n := f.rows(t, `true`); n != 1 || f.rows(t, `block_ids = ARRAY[$1::uuid]`, keep) != 1 {
+		t.Errorf("after the filtered purge %d rows, want only the one of the kept block", n)
+	}
+
+	// A call whose block is gone by the time its row is written writes none.
+	gone := f.block(t, "arch-pu1", "drop", "gone block")
+	purge(t, f.pool, "arch-pu1", store.PurgeFilter{Category: "drop"})
+	f.callShowing(t, "guard-verdict", []string{keep, gone}, "arch-pu1")
+	f.settle(t)
+	if n := f.rows(t, `true`); n != 1 || f.rec.Stats().SkippedGone != 1 {
+		t.Errorf("a call that showed a purged block: rows %d skipped_gone %d, want 1 and 1", n, f.rec.Stats().SkippedGone)
+	}
+
+	res = purge(t, f.pool, "arch-pu1", store.PurgeFilter{})
+	if res.Deleted == nil || res.Deleted.CallArchive != 1 || f.rows(t, `true`) != 0 {
+		t.Errorf("unfiltered purge deleted %+v, %d rows left — want the last row gone", res.Deleted, f.rows(t, `true`))
+	}
+}
+
+// TestRecordClearOfATenant: store.ClearCallArchive (manage
+// call-archive-clear) empties a tenant's rows; an opt-out alone deletes
+// nothing.
+func TestRecordClearOfATenant(t *testing.T) {
+	f := newFixture(t, record.Options{})
+	a := f.tenant(t, "arch-cl", "arch-cl1")
+	b := f.tenant(t, "arch-cl-b", "arch-cl2")
+	f.setPolicy(func(p *record.Policy) { p.Tenants = map[string]bool{a: true, b: true} })
+	f.call(t, "guard-verdict", "arch-cl1")
+	f.call(t, "guard-verdict", "arch-cl2")
+	f.settle(t)
+	f.setting(t, "arch-cl1", "true")
+	f.call(t, "guard-verdict", "arch-cl1")
+	f.settle(t)
+	if n := f.rows(t, `scopes = ARRAY['arch-cl1']`); n != 1 {
+		t.Fatalf("after the opt-out %d rows of the tenant, want its one old row (the opt-out deletes nothing)", n)
+	}
+	n, err := store.ClearCallArchive(context.Background(), f.pool, []string{"arch-cl1"})
+	if err != nil || n != 1 || f.rows(t, `true`) != 1 || f.rows(t, `scopes = ARRAY['arch-cl2']`) != 1 {
+		t.Errorf("clear: %d (err %v), %d rows left, want 1 deleted and B's row kept", n, err, f.rows(t, `true`))
+	}
 }

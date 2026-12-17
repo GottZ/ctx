@@ -128,7 +128,7 @@ func confirmRecurrenceDecide(ctx context.Context, pool *pgxpool.Pool, r *Router,
 	ctx = archiveCall(ctx, "dream-recurrence", promptDecideRecurrence,
 		decideRecurrenceInputs{Source: decideInput(source), TargetID: c.TargetID,
 			TargetTitle: c.TargetTitle, TargetText: c.TargetText, TitleSim: c.TitleSim},
-		nonce, archiveScopes(source.Scope), required, entry)
+		nonce, archiveScopes(source.Scope), []string{source.ID, c.TargetID}, required, entry)
 
 	start := time.Now()
 	resp, served, attempts, err := r.chatPlain(ctx, backends.RoleDream, required,

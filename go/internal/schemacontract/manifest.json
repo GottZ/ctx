@@ -3,7 +3,7 @@
   "generated_against": {
     "migration_max": 204,
     "migration_count": 92,
-    "migration_chain_sha256": "7f015cab2867a7d5b6d4b5bed05a5acda6efd0617e3a5f62acaa37f03d659e83",
+    "migration_chain_sha256": "a83b9f1cf1943c037ce1319180b53521c05502972fed06337b836aee193322c1",
     "pg_major": 18,
     "image": "pgvector-timescaledb:pg18"
   },
@@ -1113,6 +1113,12 @@
           "name": "scopes",
           "type": "text[]",
           "not_null": true,
+          "storage": "x"
+        },
+        {
+          "name": "block_ids",
+          "type": "uuid[]",
+          "not_null": false,
           "storage": "x"
         },
         {

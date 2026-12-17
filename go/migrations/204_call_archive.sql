@@ -23,6 +23,8 @@
 --                   try of httpx.DoRetryOnce after a transport error)
 --       call        pipeline, prompt_id, prompt_version, prompt_variant,
 --                   wire, path, backend_name, model, scopes, sensitivity,
+--                   block_ids (every block whose text or title the prompt
+--                   shows: a purge of one of them takes the row),
 --                   ctx_version, client_request_id (reserved)
 --       request     request_key (sha256 over wire, path and the messages
 --                   with the call's own nonces replaced by the null nonce),
@@ -40,9 +42,12 @@
 --                   columns, what the budget (archive.max_bytes) counts.
 --     No tenant column (model C: the scope is the discriminator), and no
 --     foreign key: a row outlives nothing it names — a tenant's delete
---     drains the rows whose scopes it owned (store.PruneTenant), and the
---     writer writes a row only while every scope of it belongs to an active
---     tenant that has recording on, under that tenant's run gate.
+--     drains the rows whose scopes it owned (store.PruneTenant), a scope
+--     purge the rows that show a block it deleted (store.PurgeScope), and
+--     the writer writes a row only while every scope of it belongs to an
+--     active tenant that has recording on, under that tenant's run gate,
+--     and while every block of block_ids still exists (a key-share lock on
+--     them, which a purge's delete waits for).
 -- (2) Indexes: the time index create_hypertable makes (created_at DESC:
 --     the janitor's oldest row and the export's window), the scopes (GIN:
 --     the prune's "scopes && the tenant's scopes"), the call id, and the
@@ -88,6 +93,7 @@ CREATE TABLE IF NOT EXISTS context_call_archive (
     backend_name      TEXT,
     model             TEXT,
     scopes            TEXT[]      NOT NULL CHECK (cardinality(scopes) > 0),
+    block_ids         UUID[],
     sensitivity       TEXT,
     request_key       BYTEA,
     request_z         BYTEA,

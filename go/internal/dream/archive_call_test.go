@@ -106,7 +106,7 @@ func TestArchiveCallOffCostsNothing(t *testing.T) {
 	calls := seamCalls(t, &llm.ChatResponse{Message: llm.Message{Content: "A"}, EvalCount: 1,
 		TopLogprobs: logprobsFor(map[string]float64{"A": 0.9})})
 	entry := &llmlog.Entry{}
-	ctx := archiveCall(context.Background(), "dream-eval", promptDecideEval, nil, "n", []string{"private"}, "internal", entry)
+	ctx := archiveCall(context.Background(), "dream-eval", promptDecideEval, nil, "n", []string{"private"}, nil, "internal", entry)
 	if callarchive.CallFrom(ctx) != nil || entry.Metadata != nil {
 		t.Error("recording off built a call context or stamped the row")
 	}
@@ -140,6 +140,6 @@ func BenchmarkArchiveCallVerdict(b *testing.B) {
 	for b.Loop() {
 		entry := &llmlog.Entry{}
 		_ = archiveCall(context.Background(), GuardVerdictPipeline, promptGuardVerdict,
-			guardVerdictInputs{N: n, C: c, NFirst: true}, "0123456789abcdef", verdictScopes(n, c), "internal", entry)
+			guardVerdictInputs{N: n, C: c, NFirst: true}, "0123456789abcdef", verdictScopes(n, c), verdictBlockIDs(n, c), "internal", entry)
 	}
 }

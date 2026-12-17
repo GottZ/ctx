@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -40,3 +41,58 @@ func pruneCallArchive(ctx context.Context, pool *pgxpool.Pool, tenantID string, 
 	}
 	return nil
 }
+
+// purgeCallArchiveSQL deletes up to $3 rows of the call archive that name the
+// scope $1 and show a block that no longer exists — the rows a scope purge
+// leaves without their source. A row names the blocks of its prompt in
+// block_ids; a row without them (none is written so) that predates the
+// purge ($2) goes on every purge of its scope, its blocks unknown. The
+// recorder writes a row only while every block of it exists, under a
+// key-share lock the purge's delete waits for (callarchive/record), so a
+// row committed after this pass names no deleted block.
+const purgeCallArchiveSQL = `DELETE FROM context_call_archive WHERE (id, created_at) IN (
+ SELECT a.id, a.created_at FROM context_call_archive a
+  WHERE a.scopes @> ARRAY[$1::text]
+    AND CASE WHEN a.block_ids IS NULL THEN a.created_at <= $2
+             ELSE EXISTS (SELECT 1 FROM unnest(a.block_ids) AS x(id)
+                           WHERE NOT EXISTS (SELECT 1 FROM context_blocks b WHERE b.id = x.id)) END
+  LIMIT $3)`
+
+// purgeCallArchive is the scope purge's pass over the call archive, after
+// its blocks: it removes, in batches, every row that showed a block the
+// purge deleted, and returns how many. A filtered purge leaves the rows of
+// the scope's other blocks. A schema before migration 204 has no archive.
+func purgeCallArchive(ctx context.Context, pool *pgxpool.Pool, scope string, asOf time.Time) (int64, error) {
+	have, err := pruneExisting(ctx, pool, []string{"context_call_archive"})
+	if err != nil {
+		return 0, err
+	}
+	if !have["context_call_archive"] {
+		return 0, nil
+	}
+	return drainBatched(ctx, pool, purgeCallArchiveSQL, scope, asOf, pruneBatchSize)
+}
+
+// ClearCallArchive deletes every call archive row that names one of scopes
+// and returns how many — the explicit way to empty a tenant's or a scope's
+// recorded calls (ctx-callarchive clear). An opt-out (archive.opt_out) only
+// stops new rows; this removes the old ones. It does not stop recording: a
+// tenant still listed in archive.tenants records again from its next call.
+// Batched, so no lock or WAL burst spans the whole table.
+func ClearCallArchive(ctx context.Context, pool *pgxpool.Pool, scopes []string) (int64, error) {
+	if len(scopes) == 0 {
+		return 0, nil
+	}
+	have, err := pruneExisting(ctx, pool, []string{"context_call_archive"})
+	if err != nil {
+		return 0, err
+	}
+	if !have["context_call_archive"] {
+		return 0, nil
+	}
+	return drainBatched(ctx, pool, clearCallArchiveSQL, scopes, pruneBatchSize)
+}
+
+// clearCallArchiveSQL deletes up to $2 rows that name one of the scopes $1.
+const clearCallArchiveSQL = `DELETE FROM context_call_archive WHERE (id, created_at) IN (
+ SELECT a.id, a.created_at FROM context_call_archive a WHERE a.scopes && $1::text[] LIMIT $2)`

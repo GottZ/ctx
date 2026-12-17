@@ -43,6 +43,11 @@ func Show(ctx context.Context, pool *pgxpool.Pool, w io.Writer, opts Options, vi
 	sum.Filters = wk.filters
 	bw := bufio.NewWriter(w)
 	err = wk.run(ctx, func(r *Row) error { return showRow(bw, r, view) })
+	if err == nil {
+		if terr := wk.tallyTenants(ctx); terr != nil {
+			err = fmt.Errorf("call archive show: tenants: %w", terr)
+		}
+	}
 	if ferr := bw.Flush(); ferr != nil && err == nil {
 		err = fmt.Errorf("call archive show: write: %w", ferr)
 	}

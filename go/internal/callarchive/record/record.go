@@ -117,6 +117,7 @@ type Stats struct {
 	SkippedTenant      int64      `json:"skipped_tenant"`
 	SkippedUnlisted    int64      `json:"skipped_pipeline"`
 	SkippedOff         int64      `json:"skipped_off"`
+	SkippedGone        int64      `json:"skipped_gone"`
 	TeeOffMemory       int64      `json:"tee_off_memory"`
 	Bytes              int64      `json:"bytes"`
 	Oldest             *time.Time `json:"oldest,omitempty"`
@@ -130,6 +131,7 @@ type counters struct {
 	recorded, droppedQueue, failed                      atomic.Int64
 	skippedSensitivity, skippedBudget, skippedNoContext atomic.Int64
 	skippedTenant, skippedPipeline, skippedOff          atomic.Int64
+	skippedGone                                         atomic.Int64
 	teeOffMemory, chunksDropped, strataLost             atomic.Int64
 }
 
@@ -228,6 +230,7 @@ func (r *Recorder) Stats() Stats {
 		SkippedTenant:      r.cnt.skippedTenant.Load(),
 		SkippedUnlisted:    r.cnt.skippedPipeline.Load(),
 		SkippedOff:         r.cnt.skippedOff.Load(),
+		SkippedGone:        r.cnt.skippedGone.Load(),
 		TeeOffMemory:       r.cnt.teeOffMemory.Load(),
 		ChunksDropped:      r.cnt.chunksDropped.Load(),
 		StrataLost:         r.cnt.strataLost.Load(),

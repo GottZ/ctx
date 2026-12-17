@@ -3553,11 +3553,12 @@ type ArchiveConfig struct {
 	// comma-separated (V78: each a uuid). Ids, not slugs: a slug comes back
 	// with the next tenant of that name, an id never.
 	Tenants string `key:"archive.tenants" env:"-" default:"" mut:"hot" tenancy:"global-only"`
-	// OptOut switches recording off: at _global for every tenant (the
-	// server-admin's value), in a tenant's scope for that tenant. A
-	// tenant-admin may write true; false only while the _global value is
-	// false (GuardTowardOff) — it can never record more than the server-admin
-	// switched on.
+	// OptOut stops new rows: at _global for every tenant (the server-admin's
+	// value), in a tenant's scope for that tenant. It deletes nothing — the
+	// rows written before stay until RetentionDays (with 0 until the budget
+	// or manage call-archive-clear removes them). A tenant-admin may write
+	// true; false only while the _global value is false (GuardTowardOff) —
+	// it can never record more than the server-admin switched on.
 	OptOut bool `key:"archive.opt_out" env:"-" default:"false" mut:"hot" guard:"toward-off" tenancy:"tenant-overridable"`
 	// Pipelines are the pipelines recorded, comma-separated (the decide
 	// family by default; a pipeline without a call context records nothing

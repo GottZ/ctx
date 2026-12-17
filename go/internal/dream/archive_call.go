@@ -21,7 +21,7 @@ import (
 // sensitivity the chain resolves at. Off, it returns ctx as it is and costs
 // one atomic load.
 func archiveCall(ctx context.Context, pipeline string, prompt prompts.Identity, inputs any,
-	nonce string, scopes []string, required backends.Sensitivity, entry *llmlog.Entry,
+	nonce string, scopes, blockIDs []string, required backends.Sensitivity, entry *llmlog.Entry,
 ) context.Context {
 	if !callarchive.Enabled() {
 		return ctx
@@ -32,6 +32,7 @@ func archiveCall(ctx context.Context, pipeline string, prompt prompts.Identity, 
 	c.Inputs = callarchive.MarshalInputs(inputs)
 	c.Nonces = []string{nonce}
 	c.Scopes = archiveScopes(scopes...)
+	c.BlockIDs = sortedSet(blockIDs...)
 	c.Sensitivity = string(required)
 	if entry.Metadata == nil {
 		entry.Metadata = map[string]any{}
@@ -50,15 +51,34 @@ func archiveSeries(ctx context.Context) context.Context {
 }
 
 // archiveScopes is the sorted set of the non-empty scopes.
-func archiveScopes(scopes ...string) []string {
-	out := make([]string, 0, len(scopes))
-	for _, s := range scopes {
+func archiveScopes(scopes ...string) []string { return sortedSet(scopes...) }
+
+// sortedSet is the sorted set of the non-empty strings.
+func sortedSet(xs ...string) []string {
+	out := make([]string, 0, len(xs))
+	for _, s := range xs {
 		if s != "" {
 			out = append(out, s)
 		}
 	}
 	slices.Sort(out)
 	return slices.Compact(out)
+}
+
+// verdictBlockIDs are the ids of every block a verdict prompt shows text or
+// a title of: N, C, their neighbours and their linked blocks.
+func verdictBlockIDs(n, c *guard.VerdictBlock) []string {
+	var ids []string
+	for _, b := range []*guard.VerdictBlock{n, c} {
+		ids = append(ids, b.ID)
+		for _, nb := range b.Neighbours {
+			ids = append(ids, nb.ID)
+		}
+		for _, l := range b.Links {
+			ids = append(ids, l.OtherID)
+		}
+	}
+	return ids
 }
 
 // verdictScopes are the scopes of every block a verdict prompt shows text or

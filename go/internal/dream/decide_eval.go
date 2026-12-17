@@ -434,7 +434,7 @@ func decideOnePair(ctx context.Context, pool *pgxpool.Pool, r *Router, source, c
 	defer func() { llmlog.Record(pool, entry.Slimmed(r.Devmode)) }()
 	ctx = archiveCall(ctx, "dream-eval", promptDecideEval,
 		decideEvalInputs{Source: decideInput(source), Candidate: decideInput(cand)},
-		nonce, archiveScopes(source.Scope, cand.Scope), required, entry)
+		nonce, archiveScopes(source.Scope, cand.Scope), []string{source.ID, cand.ID}, required, entry)
 
 	start := time.Now()
 	// chatPlain: a JSON-mode grammar would forbid the bare letter. The

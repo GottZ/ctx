@@ -262,7 +262,7 @@ func TestExportCredentialsAndBytes(t *testing.T) {
 			t.Fatalf("header filters: %+v", filters)
 		}
 		c := counts(t, trailer)
-		want := export.Counts{Rows: 2, SkippedCredentials: 1, SkippedUnclassified: 2}
+		want := export.Counts{Rows: 2, SkippedCredentials: 1, SkippedUnclassified: 2, Tenants: 1} // every fixture row is in a scope of the default tenant
 		if c != want || sum.Counts != want {
 			t.Fatalf("counts: trailer %+v, summary %+v, want %+v", c, sum.Counts, want)
 		}
@@ -313,7 +313,7 @@ func TestExportCredentialsAndBytes(t *testing.T) {
 		}
 		_, rows, trailer, _ := readArchive(t, out.Bytes())
 		c := counts(t, trailer)
-		want := export.Counts{Rows: 5, IncludedCredentials: 3}
+		want := export.Counts{Rows: 5, IncludedCredentials: 3, Tenants: 1}
 		if c != want || sum.Counts != want {
 			t.Fatalf("counts: trailer %+v, summary %+v, want %+v", c, sum.Counts, want)
 		}

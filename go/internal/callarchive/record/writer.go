@@ -120,6 +120,10 @@ func (r *Recorder) process(rw *row) {
 	keys := r.keys()
 	req := blank(rw.req, keys)
 	resp := blank(rw.resp, keys)
+	rw.path = blankString(rw.path, keys)
+	for i := range rw.headers {
+		rw.headers[i][1] = blankString(rw.headers[i][1], keys)
+	}
 	reqKey := requestKey(rw.wire, rw.path, req, rw.call.Nonces)
 	reqZ := r.enc.EncodeAll(req, nil)
 	var respZ, inZ []byte
@@ -151,6 +155,9 @@ func (r *Recorder) process(rw *row) {
 	case errors.Is(err, errSkipTenant):
 		r.budget.refund(rw.call.Pipeline, stored)
 		r.cnt.skippedTenant.Add(1)
+	case errors.Is(err, errSkipGone):
+		r.budget.refund(rw.call.Pipeline, stored)
+		r.cnt.skippedGone.Add(1)
 	default:
 		r.budget.refund(rw.call.Pipeline, stored)
 		r.cnt.failed.Add(1)
@@ -166,22 +173,74 @@ func (r *Recorder) keys() []string {
 	return r.opts.Keys()
 }
 
-// minKeyLen keeps a trivially short "key" from blanking ordinary text.
+// minKeyLen keeps a trivially short "key" from blanking ordinary text: a
+// key shorter than this is never blanked.
 const minKeyLen = 8
 
 // redacted replaces a blanked key (the redaction marker of the register).
 var redacted = []byte(redact.Redacted)
 
-// blank returns b with every key of keys replaced, a copy when anything was
-// replaced (b itself is the caller's and is never written).
+// blank returns b with every key of keys replaced by redacted, in the forms
+// a backend echoes a key in without encoding it: byte for byte, in any ASCII
+// letter case, and with its slashes JSON-escaped (\/). An encoded echo
+// (base64, URL encoding, \u escapes) or a part of a key is not found. b
+// itself is the caller's and is never written; a copy is returned when
+// anything was replaced.
 func blank(b []byte, keys []string) []byte {
 	for _, k := range keys {
-		if len(k) < minKeyLen || !bytes.Contains(b, []byte(k)) {
+		if len(k) < minKeyLen {
 			continue
 		}
-		b = bytes.ReplaceAll(b, []byte(k), redacted)
+		forms := []string{k}
+		if strings.Contains(k, "/") {
+			forms = append(forms, strings.ReplaceAll(k, "/", `\/`))
+		}
+		for _, f := range forms {
+			b = replaceFoldASCII(b, []byte(f))
+		}
 	}
 	return b
+}
+
+// blankString is blank for a string (the path, a header value).
+func blankString(s string, keys []string) string {
+	return string(blank([]byte(s), keys))
+}
+
+// replaceFoldASCII replaces every occurrence of key in b, ASCII letters
+// compared without case, by redacted; b is returned as it is when there is
+// none. The search runs on an ASCII-lowered copy of the same length, so the
+// positions are b's.
+func replaceFoldASCII(b, key []byte) []byte {
+	lk := lowerASCII(key)
+	lb := lowerASCII(b)
+	i := bytes.Index(lb, lk)
+	if i < 0 {
+		return b
+	}
+	var out bytes.Buffer
+	out.Grow(len(b))
+	from := 0
+	for i >= 0 {
+		out.Write(b[from : from+i])
+		out.Write(redacted)
+		from += i + len(key)
+		i = bytes.Index(lb[from:], lk)
+	}
+	out.Write(b[from:])
+	return out.Bytes()
+}
+
+// lowerASCII is b with A-Z lowered, the same length; other bytes unchanged.
+func lowerASCII(b []byte) []byte {
+	out := make([]byte, len(b))
+	for i, c := range b {
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		out[i] = c
+	}
+	return out
 }
 
 // nullNonce replaces a call's nonces in the request key (promptguard's zero
@@ -237,6 +296,13 @@ const tenantsOfSQL = `SELECT ts.scope::text, ts.tenant_id::text FROM context_ten
 const stillOwnedSQL = `SELECT count(*)::int FROM context_tenant_scopes ts
  WHERE ts.scope = ANY($1::text[]) AND ts.tenant_id = ANY($2::uuid[])`
 
+// blocksHeldSQL takes a key-share lock on every block the row names, in id
+// order, and returns them: a scope purge's DELETE of one of them waits for
+// this insert to commit (and then drains the row), and a block it already
+// deleted is missing here (the row is not written). Fewer rows than ids: a
+// block of the prompt is gone.
+const blocksHeldSQL = `SELECT b.id FROM context_blocks b WHERE b.id = ANY($1::uuid[]) ORDER BY b.id FOR KEY SHARE`
+
 // optedOutSQL: archive.opt_out = true at _global (the server admin's value
 // for every tenant) or in a scope of one of the tenants.
 const optedOutSQL = `SELECT EXISTS (SELECT 1 FROM context_settings s
@@ -245,11 +311,11 @@ const optedOutSQL = `SELECT EXISTS (SELECT 1 FROM context_settings s
 
 const insertSQL = `INSERT INTO context_call_archive
  (call_id, group_id, attempt, retry, pipeline, prompt_id, prompt_version, prompt_variant,
-  wire, path, backend_name, model, scopes, sensitivity,
+  wire, path, backend_name, model, scopes, block_ids, sensitivity,
   request_key, request_z, request_bytes, status, response_z, response_bytes, response_complete,
   headers, error_class, duration_ms, decode, inputs_z, nonces, ctx_version, stored_bytes, created_at)
  VALUES ($1::uuid, $2::uuid, $3, $4, $5, $6, $7, $8,
-  $9, $10, $11, $12, $13, $14,
+  $9, $10, $11, $12, $13, $31::uuid[], $14,
   $15, $16, $17, $18, $19, $20, $21,
   $22, $23, $24, $25, $26, $27, $28, $29, $30)`
 
@@ -295,8 +361,39 @@ func (r *Recorder) insert(rw *row, pol Policy, reqKey, reqZ []byte, reqBytes int
 		if out {
 			return errSkipTenant
 		}
+		if err := r.holdBlocks(ctx, tx, rw.call.BlockIDs); err != nil {
+			return err
+		}
 		return r.insertRow(ctx, tx, rw, scopes, reqKey, reqZ, reqBytes, respZ, respBytes, inZ, stored)
 	})
+}
+
+// errSkipGone: a block the prompt showed no longer exists (a purge deleted
+// it) — the row is not written.
+var errSkipGone = errors.New("call archive: a block of the prompt is gone")
+
+// holdBlocks locks the row's blocks against a purge's delete until the
+// insert commits; errSkipGone when one of them is already gone.
+func (r *Recorder) holdBlocks(ctx context.Context, tx pgx.Tx, ids []string) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	rows, err := tx.Query(ctx, blocksHeldSQL, ids)
+	if err != nil {
+		return err
+	}
+	n := 0
+	for rows.Next() {
+		n++
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if n != len(ids) {
+		return errSkipGone
+	}
+	return nil
 }
 
 // tenantsOf is the sorted tenants of scopes; errSkipTenant when a scope has
@@ -368,7 +465,7 @@ func (r *Recorder) insertRow(ctx context.Context, tx pgx.Tx, rw *row, scopes []s
 		nullStr(rw.wire), nullStr(rw.path), backend, model, scopes, nullStr(c.Sensitivity),
 		reqKey, reqZ, int32(min(reqBytes, 1<<31-1)), status, respZ, respSize, rw.complete, //nolint:gosec // G115: clamped
 		headers, nullStr(rw.errClass), dur, decode, inZ, c.Nonces, nullStr(r.opts.Version),
-		int32(min(stored, 1<<31-1)), rw.start.UTC()) //nolint:gosec // G115: clamped
+		int32(min(stored, 1<<31-1)), rw.start.UTC(), nullIDs(c.BlockIDs)) //nolint:gosec // G115: clamped
 	return err
 }
 
@@ -379,6 +476,14 @@ func withKey(m map[string]any, k string, v any) map[string]any {
 	}
 	out[k] = v
 	return out
+}
+
+// nullIDs is ids, or NULL for none.
+func nullIDs(ids []string) []string {
+	if len(ids) == 0 {
+		return nil
+	}
+	return ids
 }
 
 func nullStr(s string) *string {

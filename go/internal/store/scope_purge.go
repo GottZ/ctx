@@ -130,6 +130,9 @@ type PurgeDeleted struct {
 	Blocks     int64 `json:"blocks"`
 	DreamLinks int64 `json:"dream_links"`
 	Blobs      int64 `json:"blobs"`
+	// CallArchive: rows of the call archive (migration 204) that showed a
+	// block the run deleted (purgeCallArchive).
+	CallArchive int64 `json:"call_archive"`
 }
 
 // PurgeResult answers a purge. Deleted is nil for a dry run and for a run
@@ -309,7 +312,12 @@ func PurgeScope(ctx context.Context, pool *pgxpool.Pool, q PurgeQuery) (*PurgeRe
 		}
 		del.Blobs = n
 	}
+	n, err := purgeCallArchive(ctx, pool, q.Scope, res.AsOf)
+	del.CallArchive = n
 	res.Deleted = del
+	if err != nil {
+		return res, fmt.Errorf("store: purge call archive: %w", err)
+	}
 	return res, nil
 }
 

@@ -88,7 +88,12 @@ type Options struct {
 	Since     time.Time // created_at >= Since; zero: no lower edge
 	Until     time.Time // created_at < Until; zero (or later than the DB's now()): the DB's now() at the start
 	CallID    string    // call_id; "": all
-	Limit     int       // rows to show or export; <= 0: all
+	// TenantID keeps the rows whose every scope the tenant owns: a row that
+	// also shows a block of another tenant is left out. "": all tenants.
+	TenantID string
+	// Scopes keeps the rows whose every scope is one of them. Empty: all.
+	Scopes []string
+	Limit  int // rows to show or export; <= 0: all
 	// IncludeCredentials lets rows at 'credentials', NULL or an unknown
 	// sensitivity through. Without it they stay in the database and are
 	// counted.
@@ -98,6 +103,9 @@ type Options struct {
 
 // ErrCallID reports a call id that is not a uuid.
 var ErrCallID = errors.New("call archive export: -call is not a uuid")
+
+// ErrTenantID reports a tenant id that is not a uuid.
+var ErrTenantID = errors.New("call archive export: -tenant is not a tenant id (uuid)")
 
 // ErrFilterBreach reports a row the SQL filter should have held back.
 var ErrFilterBreach = errors.New("call archive export: a credentials row passed the filter")
@@ -111,6 +119,8 @@ type Filters struct {
 	Since              *time.Time `json:"since,omitempty"`
 	Until              time.Time  `json:"until"`
 	CallID             string     `json:"call_id,omitempty"`
+	TenantID           string     `json:"tenant_id,omitempty"`
+	Scopes             []string   `json:"scopes,omitempty"`
 	Limit              int        `json:"limit,omitempty"`
 	IncludeCredentials bool       `json:"include_credentials"`
 	Order              string     `json:"order"`
@@ -130,6 +140,11 @@ type Counts struct {
 	SkippedUnclassified int64 `json:"skipped_unclassified"`
 	// LimitReached: the walk stopped at Limit; the window may hold more.
 	LimitReached bool `json:"limit_reached"`
+	// Tenants is how many tenants own the scopes of the rows shown or
+	// exported — more than 1 means the file mixes tenants' contents.
+	// ScopesWithoutTenant counts their scopes no tenant owns (any more).
+	Tenants             int64 `json:"tenants"`
+	ScopesWithoutTenant int64 `json:"scopes_without_tenant"`
 }
 
 // Summary is the account of one command (the CLI's stderr line).
@@ -180,6 +195,8 @@ type walker struct {
 	filters Filters
 	counts  Counts
 	dec     *zstd.Decoder
+	// scopes are the scopes of the rows handed on, for Counts.Tenants.
+	scopes map[string]bool
 }
 
 // open validates the options, pins the window's right edge to the
@@ -188,6 +205,11 @@ func open(ctx context.Context, pool *pgxpool.Pool, opts Options, desc bool) (*wa
 	if opts.CallID != "" {
 		if _, err := uuid.Parse(opts.CallID); err != nil {
 			return nil, fmt.Errorf("%w: %w", ErrCallID, err)
+		}
+	}
+	if opts.TenantID != "" {
+		if _, err := uuid.Parse(opts.TenantID); err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrTenantID, err)
 		}
 	}
 	if opts.BatchSize <= 0 {
@@ -205,7 +227,7 @@ func open(ctx context.Context, pool *pgxpool.Pool, opts Options, desc bool) (*wa
 	}
 	w := &walker{pool: pool, opts: opts, desc: desc}
 	w.filters = Filters{
-		Pipelines: opts.Pipelines, Until: until, CallID: opts.CallID,
+		Pipelines: opts.Pipelines, Until: until, CallID: opts.CallID, TenantID: opts.TenantID, Scopes: opts.Scopes,
 		Limit: max(opts.Limit, 0), IncludeCredentials: opts.IncludeCredentials, Order: "oldest first",
 	}
 	if desc {
@@ -239,6 +261,39 @@ func open(ctx context.Context, pool *pgxpool.Pool, opts Options, desc bool) (*wa
 
 func (w *walker) close() { w.dec.Close() }
 
+// noteScopes remembers the scopes of a row handed on.
+func (w *walker) noteScopes(meta json.RawMessage) {
+	var m struct {
+		Scopes []string `json:"scopes"`
+	}
+	if json.Unmarshal(meta, &m) != nil {
+		return
+	}
+	if w.scopes == nil {
+		w.scopes = map[string]bool{}
+	}
+	for _, s := range m.Scopes {
+		w.scopes[s] = true
+	}
+}
+
+// tallyTenants sets Counts.Tenants and ScopesWithoutTenant from the scopes
+// of the rows handed on.
+func (w *walker) tallyTenants(ctx context.Context) error {
+	if len(w.scopes) == 0 {
+		return nil
+	}
+	scopes := make([]string, 0, len(w.scopes))
+	for s := range w.scopes {
+		scopes = append(scopes, s)
+	}
+	return pgxdb.Read(ctx, w.pool, pgxdb.Stages{Begin: "call archive export: tenants: begin"}, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, `SELECT count(DISTINCT ts.tenant_id), count(*) FILTER (WHERE ts.tenant_id IS NULL)
+		  FROM unnest($1::text[]) AS s(scope) LEFT JOIN context_tenant_scopes ts ON ts.scope = s.scope`, scopes).
+			Scan(&w.counts.Tenants, &w.counts.ScopesWithoutTenant)
+	})
+}
+
 // windowClauses is the window predicate as one clause list with its
 // arguments, without the sensitivity filter: the count of the skipped rows
 // and the pages read the same window.
@@ -256,6 +311,15 @@ func windowClauses(opts Options, until time.Time) (string, []any) {
 	if opts.CallID != "" {
 		args = append(args, opts.CallID)
 		clauses = append(clauses, fmt.Sprintf("t.call_id = $%d::uuid", len(args)))
+	}
+	if opts.TenantID != "" {
+		args = append(args, opts.TenantID)
+		clauses = append(clauses, fmt.Sprintf(
+			"t.scopes <@ ARRAY(SELECT ts.scope::text FROM context_tenant_scopes ts WHERE ts.tenant_id = $%d::uuid)", len(args)))
+	}
+	if len(opts.Scopes) > 0 {
+		args = append(args, opts.Scopes)
+		clauses = append(clauses, fmt.Sprintf("t.scopes <@ $%d::text[]", len(args)))
 	}
 	return strings.Join(clauses, " AND "), args
 }
@@ -317,6 +381,7 @@ func (w *walker) run(ctx context.Context, emit func(*Row) error) error {
 				return err
 			}
 			w.counts.Rows++
+			w.noteScopes(row.Meta)
 			lastTS, lastID = page[i].createdAt, page[i].id
 		}
 		cursor = true
@@ -439,6 +504,9 @@ func Export(ctx context.Context, pool *pgxpool.Pool, w io.Writer, opts Options) 
 		return nil
 	}); err != nil {
 		return sum, err
+	}
+	if err := wk.tallyTenants(ctx); err != nil {
+		return sum, fmt.Errorf("call archive export: tenants: %w", err)
 	}
 	if err := enc.Encode(trailer{Trailer: true, Counts: wk.counts}); err != nil {
 		return sum, fmt.Errorf("call archive export: trailer: %w", err)
