@@ -4,7 +4,7 @@ package guard
 
 // GuardCheckSourceExactForTest is the exact check source the batch runs for a
 // small candidate circle.
-const GuardCheckSourceExactForTest = guardCheckSourceExact
+var GuardCheckSourceExactForTest = guardCheckSourceExact
 
 // CheckBlockForTest is the batch's check of one block, through
 // ctx_guard_check (exact false) or the exact statement (exact true), issue
@@ -22,3 +22,11 @@ var SearchDefaultForTest = Search{EfSearch: 800, ExactMaxCandidates: 400}
 // plan pinned around it included; the exact statement is pinned by
 // guard_exact_path_integration_test.go.
 var SearchIndexForTest = Search{EfSearch: 800, ExactMaxCandidates: 0}
+
+// GuardNotSupersededSQLForTest is the candidate predicate of migration 201
+// over a row aliased cb, the checked block's id as $1.
+var GuardNotSupersededSQLForTest = guardNotSupersededSQL
+
+// ClaimArchivePairForTest is the archive verdict's claim of a block against
+// its matched neighbour (issue #359, migration 201).
+var ClaimArchivePairForTest = claimArchivePair

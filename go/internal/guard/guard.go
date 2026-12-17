@@ -653,15 +653,16 @@ func processBlock(ctx context.Context, tx pgx.Tx, block pendingBlock, set *block
 // targets of its supersedes links), returning those targets for the reconcile
 // after the archive. ok=false leaves the block pending for the next run — the
 // caller rolls back to its savepoint, which releases every lock taken here —
-// when another verdict claims one of the two blocks, the neighbour is gone,
-// or another transaction holds the guess lock exclusively or a target (a
+// when another verdict claims one of the two blocks, the neighbour is gone or
+// superseded by now or a writer holds what could supersede it (migration
+// 201), or another transaction holds the guess lock exclusively or a target (a
 // dream batch with a supersedes guess of the scope, an update of a target):
 // the next run decides on what that transaction left, no half verdict stays
 // behind (issue #284). failed=true marks an error (logged) rather than a
 // deferral.
 func claimArchive(ctx context.Context, tx pgx.Tx, blockID string, result *GuardResult) (targets []string, ok, failed bool) {
 	if result.MatchedID != nil {
-		claimed, err := claimArchivePair(ctx, tx, blockID, *result.MatchedID)
+		claimed, why, err := claimArchivePair(ctx, tx, blockID, *result.MatchedID)
 		if err != nil {
 			slog.Error("guard: claim archive failed", "block_id", blockID, "error", err)
 			return nil, false, true
@@ -669,8 +670,8 @@ func claimArchive(ctx context.Context, tx pgx.Tx, blockID string, result *GuardR
 		if !claimed {
 			// Not an error: the block stays pending and the next run checks
 			// it against what the concurrent decision left.
-			slog.Info("guard: archive verdict meets a concurrent one, block left for the next run",
-				"block_id", blockID, "matched_id", *result.MatchedID)
+			slog.Info("guard: archive verdict left for the next run",
+				"block_id", blockID, "matched_id", *result.MatchedID, "reason", why)
 			return nil, false, false
 		}
 	}
@@ -708,9 +709,60 @@ const archiveLockSQL = `SELECT CASE WHEN $1::uuid < $2::uuid
 		ELSE false END
 	END`
 
-// archiveNeighbourLiveSQL reads, in a statement of its own after the locks,
-// whether the matched neighbour still stands.
-const archiveNeighbourLiveSQL = `SELECT EXISTS (SELECT 1 FROM context_blocks WHERE id = $1 AND NOT is_archived)`
+// The matched neighbour of an archive verdict is read again after the pair's
+// locks (claimArchivePair), in statements of their own, and held to the end
+// of the batch transaction by locks taken without waiting. It must still
+// stand as a candidate: not archived, and superseded by no block other than
+// the checked one — the definition of the check (guardNotSupersededSQL,
+// migration 201) without its second arm. That arm keeps a predecessor
+// another block supersedes as well as the candidate of a block that
+// supersedes it through a pinned link, and the pair rule records that pair
+// clean (checkBlock): no archive verdict names it. One the claim meets
+// anyway — a pin committed between the snapshot of checkBlock's statement
+// and the later one of the function's search on the index route — is refused
+// as superseded, and the next run records the pair clean. Every way a block
+// becomes superseded goes through one of three locks, so the read holds to
+// the commit:
+//
+//   - archiveNeighbourSQL locks the neighbour's row FOR SHARE: the
+//     supersedes reconcile locks its target FOR NO KEY UPDATE (a
+//     declaration, a dream batch's guess, the archive, move or comeback of a
+//     superseder in another block's lock pass);
+//   - archiveNeighbourGuessSQL takes the guess lock of the neighbour's scope
+//     shared: a dream batch that writes or raises a supersedes guess holds it
+//     exclusively (store.LockSupersedesGuesses), also for a link whose
+//     weighted confidence stays below the reconcile's;
+//   - archiveNeighbourLinksSQL takes the key-share lock of every supersedes
+//     link into the neighbour: the confirm of a link (pinning it) locks the
+//     link row FOR UPDATE, without touching the neighbour's row.
+//
+// A lock another transaction holds (a writer of the row, a dream batch of the
+// scope, a confirm in flight) and a neighbour superseded by then leave the
+// block pending: the next run checks it on what that transaction left,
+// without the neighbour once it is superseded. Other runs archiving against
+// the same neighbour take the same shared locks and go on side by side. A
+// writer of these rows waits for the batch's commit, as a writer of a picked
+// block does; the run itself waits for nobody.
+var (
+	archiveNeighbourSQL = `SELECT scope, superseded_by IS NULL OR superseded_by = $2::uuid
+	  FROM context_blocks
+	 WHERE id = $1::uuid AND NOT is_archived
+	   FOR SHARE SKIP LOCKED`
+	archiveNeighbourGuessSQL = `SELECT pg_try_advisory_xact_lock_shared(hashtext('ctx:supersedes-guess'), hashtext($1::text))`
+	archiveNeighbourLinksSQL = `WITH held AS (
+	    SELECT dl.source_block_id, dl.relationship, dl.raw_confidence, dl.pinned
+	      FROM context_dream_links dl
+	     WHERE dl.target_block_id = $1::uuid AND dl.relationship = 'supersedes'
+	       FOR KEY SHARE SKIP LOCKED)
+	SELECT (SELECT count(*) FROM held) = (SELECT count(*) FROM context_dream_links
+	                                       WHERE target_block_id = $1::uuid AND relationship = 'supersedes'),
+	       EXISTS (SELECT 1 FROM held
+	                 JOIN context_blocks src ON src.id = held.source_block_id
+	                WHERE ` + store.SupersedesHidesSQL("held") + `
+	                  AND held.source_block_id <> $2::uuid
+	                  AND NOT src.is_archived
+	                  AND src.scope = $3)`
+)
 
 // claimArchivePair makes archive verdicts that share a block mutually
 // exclusive across concurrent guard runs (issue #359): archiving blockID
@@ -732,28 +784,59 @@ const archiveNeighbourLiveSQL = `SELECT EXISTS (SELECT 1 FROM context_blocks WHE
 // It returns false, and the caller leaves the block pending for the next run,
 // when another transaction holds a conflicting lock (it is deciding an
 // archive that involves one of the two blocks; the decision becomes visible
-// with its commit) or when the neighbour no longer stands. The read comes
-// AFTER the locks, in a statement of its own: the check's snapshot predates
-// them, and an archive committed in between is visible only to a later
+// with its commit), when the neighbour no longer stands, or when another
+// block supersedes it by now or a writer holds what could make it superseded
+// (archiveNeighbourSQL and the two statements after it: migration 201, a
+// superseded block is no candidate, and the next run checks the block
+// without it); why names which, for the log. The reads come AFTER the locks,
+// in statements of their own: the check's snapshot predates them, and an
+// archive or a supersede committed in between is visible only to a later
 // statement — under READ COMMITTED, the isolation the batch transaction runs
 // at (pgxdb.Write opens it with the server default); a snapshot that lasted
 // the whole transaction would read the neighbour as of the batch start. The
 // locks never wait, so they add no edge a lock cycle could run through; they
 // are held to the end of the batch transaction, when its archives become
 // visible (a rolled-back savepoint releases them earlier).
-func claimArchivePair(ctx context.Context, tx pgx.Tx, blockID, matchedID string) (bool, error) {
+func claimArchivePair(ctx context.Context, tx pgx.Tx, blockID, matchedID string) (claimed bool, why string, err error) {
 	var locked bool
 	if err := tx.QueryRow(ctx, archiveLockSQL, blockID, matchedID).Scan(&locked); err != nil {
-		return false, fmt.Errorf("archive locks: %w", err)
+		return false, "", fmt.Errorf("archive locks: %w", err)
 	}
 	if !locked {
-		return false, nil
+		return false, "a concurrent archive verdict on the pair", nil
 	}
-	var live bool
-	if err := tx.QueryRow(ctx, archiveNeighbourLiveSQL, matchedID).Scan(&live); err != nil {
-		return false, fmt.Errorf("archive neighbour: %w", err)
+	var (
+		scope    string
+		unmarked bool
+	)
+	err = tx.QueryRow(ctx, archiveNeighbourSQL, matchedID, blockID).Scan(&scope, &unmarked)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, "the neighbour archived, gone or held by a writer", nil
 	}
-	return live, nil
+	if err != nil {
+		return false, "", fmt.Errorf("archive neighbour: %w", err)
+	}
+	if !unmarked {
+		return false, "the neighbour superseded since the check", nil
+	}
+	var guess bool
+	if err := tx.QueryRow(ctx, archiveNeighbourGuessSQL, scope).Scan(&guess); err != nil {
+		return false, "", fmt.Errorf("archive neighbour guess lock: %w", err)
+	}
+	if !guess {
+		return false, "a dream batch with a supersedes guess in the neighbour's scope", nil
+	}
+	var allHeld, hidden bool
+	if err := tx.QueryRow(ctx, archiveNeighbourLinksSQL, matchedID, blockID, scope).Scan(&allHeld, &hidden); err != nil {
+		return false, "", fmt.Errorf("archive neighbour links: %w", err)
+	}
+	switch {
+	case !allHeld:
+		return false, "a supersedes link into the neighbour held by a writer", nil
+	case hidden:
+		return false, "the neighbour superseded since the check", nil
+	}
+	return true, "", nil
 }
 
 // rollbackToSavepoint rolls the tx back to the given savepoint. After
@@ -798,9 +881,13 @@ func checkBlock(ctx context.Context, tx pgx.Tx, blockID string, thresholdDuplica
 	// by construction, and the guard alone cannot tell which of the two
 	// stands: it archived the NEWER statement against the older one. The link
 	// tells it. Both directions, two primary-key probes; a dream guess
-	// (unpinned) changes nothing here, as it changes nothing in the query
-	// filter. The check stays top-1: the pair is recorded clean, and a second,
-	// unrelated near-duplicate behind the predecessor is not looked for.
+	// (unpinned) changes nothing here. The check stays top-1: the pair is
+	// recorded clean, and a second, unrelated near-duplicate behind the
+	// predecessor is not looked for. Since migration 201 a block another
+	// block supersedes is no candidate, except for the block that supersedes
+	// it (guardNotSupersededSQL): the checked block still meets its own
+	// predecessor here, and the pair rule still decides it — through a pinned
+	// link also when another block supersedes the predecessor as well.
 	var supersedesPair bool
 	stmt := guardCheckExactSQL
 	if !exact {

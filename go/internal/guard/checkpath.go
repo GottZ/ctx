@@ -199,9 +199,76 @@ const (
 // itself, with all five parameters (design/02 §4.7 enumeration rule).
 const guardCheckSourceIndex = `ctx_guard_check($1::uuid, $2::real, $3::real, $4::text[], $5::boolean)`
 
+// guardNotSupersededSQL is the candidate predicate of migration 201, over a
+// candidate row aliased cb and the checked block's id as $1: the candidate is
+// superseded by no block other than the checked one. A block counts as
+// superseded when either holds:
+//
+//   - its pointer superseded_by is set (the supersedes reconcile made it a
+//     snapshot: a declaration, or a dream guess at the weighted snapshot
+//     confidence; the pointer stays while any live superseder of its scope
+//     is left);
+//   - a supersedes link points at it at raw confidence 0.7 or more, or
+//     pinned, from a live block of its scope — what the query side hides it
+//     for (dream.SupersedesMap's link set with filterSuperseded's live,
+//     same-scope source), also where the weighted confidence leaves the
+//     pointer unset (a guess at raw 0.9 from a source of quality 0.75, a
+//     weak guess an operator confirmed).
+//
+// A block the checked block itself supersedes stays its candidate: the check
+// then meets the pair, which a pinned link records clean (issue #197,
+// checkBlock), as before migration 201. Superseded by another block as well,
+// it stays the candidate only through the checked block's pinned link (the
+// second arm, whatever the pointer names): the pair rule records that pair
+// clean. The checked block's pointer or unpinned guess alone keeps no such
+// block — the pair rule records no unpinned pair clean, the check would
+// answer near_duplicate against a block another block supersedes, and the
+// claim (claimArchivePair) would refuse that archive in every run. The second
+// arm depends on $1 alone: the plan hashes it once per statement (a hashed
+// SubPlan over the primary key's source prefix), built when a row the first
+// arm leaves out first reaches it; every later row is a lookup in memory, so
+// a crowd of superseded blocks the scan passes over costs no probe per row.
+// The first arm's link test is a subquery behind OFFSET 0: it stays a
+// per-row probe for the rows that pass the cheaper predicates, never a join
+// over every supersedes link of the table. Through the index it runs with
+// bitmap scans off (guardIndexPlanOn) and reads
+// idx_dream_links_target; the exact check leaves the planner its choice, as
+// before 201: measured at 200 000 rows, the exact check took 20.2 ms before
+// and 20.3 ms after with the planner's choice, which read the probe through
+// idx_dream_links_target alone, and 64.8 ms with bitmap scans off (one run,
+// the same blocks of context_blocks read, the cause not isolated). A
+// BitmapAnd with idx_dream_links_supersedes, the partial index of every
+// supersedes link keyed by source, was chosen only in a small store whose
+// statistics counted a twentieth of its supersedes links.
+// The link condition is store.SupersedesHidesSQL, the one the query side and
+// the LLM verdict (store.SupersededSQL) read. ctx_guard_check (migration 201)
+// spells out the same condition, with p_block_id for $1 (SQL cannot call
+// the Go helper); TestGuardSupersededDefinitionMatchesTheQuery holds this
+// predicate against dream.SupersedesMap and store.SupersededSQL, and
+// TestGuardExactSourceMatchesFunction the function against the exact
+// statement.
+var guardNotSupersededSQL = `(
+	             ((cb.superseded_by IS NULL OR cb.superseded_by = $1::uuid)
+	              AND NOT EXISTS (
+	                    SELECT 1 FROM context_dream_links dl
+	                      JOIN context_blocks src ON src.id = dl.source_block_id
+	                     WHERE dl.target_block_id = cb.id
+	                       AND ` + store.SupersedesHidesSQL("dl") + `
+	                       AND dl.source_block_id <> $1::uuid
+	                       AND NOT src.is_archived
+	                       AND src.scope = cb.scope
+	                    OFFSET 0))
+	          OR cb.id IN (
+	                    SELECT dl.target_block_id FROM context_dream_links dl
+	                     WHERE dl.source_block_id = $1::uuid
+	                       AND dl.relationship = 'supersedes'
+	                       AND dl.pinned)
+	       )`
+
 // guardCheckSourceExact is the same check computed exactly, with the same
 // parameters and the same six output columns as the function of migration
-// 188: the same candidate predicates (the scope disjunction as the array of
+// 201: the same candidate predicates (no block another block supersedes,
+// guardNotSupersededSQL, since that migration; the scope disjunction as the array of
 // the circle's scopes: the own scope, plus the tenant's scopes unless
 // p_same_scope_only is not false), the same similarity expression and
 // thresholds compared with the same types, clean with similarity 0 and no
@@ -219,7 +286,7 @@ const guardCheckSourceIndex = `ctx_guard_check($1::uuid, $2::real, $3::real, $4:
 // candidate has) counts as no candidate: clean, similarity 0, no match — the
 // rule the function follows since migration 188 (issue #396). The guard sits
 // on the one row LIMIT 1 keeps, so it adds nothing per candidate.
-const guardCheckSourceExact = `(SELECT
+var guardCheckSourceExact = `(SELECT
 	    CASE WHEN h.id IS NULL THEN 'clean'
 	         WHEN h.sim >= $2::real THEN 'near_duplicate'
 	         WHEN h.sim >= $3::real THEN 'needs_review'
@@ -252,6 +319,7 @@ const guardCheckSourceExact = `(SELECT
 	       AND cb.lifecycle_state != 'chunk'
 	       AND cb.type_name = ANY($4::text[])
 	       AND cb.scope = ANY(b.circle)
+	       AND ` + guardNotSupersededSQL + `
 	     ORDER BY (cb.embedding::halfvec(1024) <=> b.embedding::halfvec(1024)) + 0
 	     LIMIT 1
 	  ) h ON b.embedding IS NOT NULL AND h.sim <> 'NaN')`
