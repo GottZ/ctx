@@ -83,8 +83,8 @@
 -- COST. The candidate query and its plan are unchanged; the new work is a
 -- column test and one index probe per candidate row that passes the other
 -- predicates, a primary-key probe of the checked block's own link for a row
--- that probe finds superseded by another block, and the rows of the
--- superseded blocks a scan passes over.
+-- the first two tests leave out (one another block supersedes), and the rows
+-- of the superseded blocks a scan passes over.
 -- Measured before and after on the same store (docs/operations.md,
 -- "Migration 201").
 --
