@@ -946,6 +946,11 @@ const failBackoffCap = 10 * time.Minute
 // sets the row's busy hint for its Retry-After (busyHintFor) and nothing
 // else — no streak, no cooldown, no error class (design/04 §4.4, F-W10).
 func (p *Pool) ReportFailure(backendID string, class ErrClass, retryAfter time.Duration) {
+	if !class.Reports() {
+		// A loop or a cancel says nothing about the row (ErrClass.Reports):
+		// a reporter that hands one over anyway leaves no trace.
+		return
+	}
 	p.healthM.Lock()
 	defer p.healthM.Unlock()
 	h, ok := p.health[backendID]
@@ -1005,10 +1010,10 @@ type BackendStatus struct {
 	// BusyRemaining is how long the row's busy hint still runs (seconds,
 	// rounded down; omitted when none): its peer answered busy, and its
 	// group's choice passes it over while an equal row is free (F-W10).
-	BusyRemaining int `json:"busy_remaining_s,omitempty"`
-	ConsecutiveFails   int      `json:"consecutive_fails"`
-	LastErrorClass     string   `json:"last_error_class,omitempty"`
-	LastOK             string   `json:"last_ok,omitempty"`
+	BusyRemaining    int    `json:"busy_remaining_s,omitempty"`
+	ConsecutiveFails int    `json:"consecutive_fails"`
+	LastErrorClass   string `json:"last_error_class,omitempty"`
+	LastOK           string `json:"last_ok,omitempty"`
 	// Hints are machine codes of what the wire learned about the row and the
 	// admin should act on (F-W4: HintAnswersAsCtxInstance); omitted when none.
 	// Codes only — no instance id, no URL.

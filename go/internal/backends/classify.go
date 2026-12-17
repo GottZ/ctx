@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"strings"
 	"time"
 
@@ -98,6 +99,10 @@ func (c ErrClass) Next() bool {
 		// re-embed migration arm does not take that way round — it reads the
 		// class off the attempts and pauses (events, migrateOneEmbedding).
 		return true
+	case ClassLoop:
+		// The request is circular through this row (or too deep), not the
+		// row sick: the next row may be another way (design/04 §4.4).
+		return true
 	case ClassBusy, ClassQuotaExhausted:
 		// Neither goes on over the WHOLE rest — the next row being a cloud
 		// row is exactly the spill both classes exist to prevent. After busy
@@ -114,11 +119,14 @@ func (c ErrClass) Next() bool {
 	}
 }
 
-// Reports reports whether an attempt that failed with this class is a health
-// signal of its row — whether the walker hands it to the pool (ReportFunc).
-// A cancel of the caller's own is none.
+// Reports reports whether a walker hands an attempt that failed with this
+// class to the pool (ReportFunc). A cancel of the caller's own is no signal
+// about the row, and neither is a loop: the request ran in a circle, the
+// row answered — before F-W10 a 508 cooled the row for every caller of this
+// instance (security.md "Federation loop guard"). Busy is handed over and
+// taken as a hint only (Pool.ReportFailure).
 func (c ErrClass) Reports() bool {
-	return c != ClassCanceled
+	return c != ClassCanceled && c != ClassLoop
 }
 
 // Cooldown returns the base cooldown this class earns the backend.
@@ -224,25 +232,7 @@ func classify(err error, providerClass string) ErrClass {
 		if class, ok := ctxAnswerClass(providerClass, se.Body); ok {
 			return class
 		}
-		switch se.Code {
-		case 500:
-			return ClassServerFault
-		case 502, 503, 504:
-			return ClassGateway
-		case 429:
-			return ClassRateLimit
-		case 402:
-			return ClassBilling
-		case 401, 403:
-			return ClassAuth
-		case 400, 404, 413:
-			return ClassBadRequest
-		default:
-			if se.Code >= 500 {
-				return ClassGateway // unknown 5xx: infrastructure said no
-			}
-			return ClassBadRequest // unknown 4xx: request-specific, no cooldown
-		}
+		return statusClass(se.Code)
 	}
 	// A mid-stream error event (HTTP 200, error object inside the SSE
 	// stream) carries the provider's error TYPE instead of a status code.
@@ -281,6 +271,33 @@ func classify(err error, providerClass string) ErrClass {
 	return ClassServerFault
 }
 
+// statusClass is the class of an HTTP error status (every provider class;
+// the ctx column and OpenRouter's no-providers body are read before it).
+func statusClass(code int) ErrClass {
+	switch code {
+	case http.StatusLoopDetected:
+		// 508 (federation_loop, federation_depth): whatever the provider
+		// class — a server that says so is no failure of the row.
+		return ClassLoop
+	case 500:
+		return ClassServerFault
+	case 502, 503, 504:
+		return ClassGateway
+	case 429:
+		return ClassRateLimit
+	case 402:
+		return ClassBilling
+	case 401, 403:
+		return ClassAuth
+	case 400, 404, 413:
+		return ClassBadRequest
+	}
+	if code >= 500 {
+		return ClassGateway // unknown 5xx: infrastructure said no
+	}
+	return ClassBadRequest // unknown 4xx: request-specific, no cooldown
+}
+
 // isNoProvidersBody matches OpenRouter's configuration-permanent failure
 // ("No allowed providers are available for the selected model", e.g.
 // zdr:true without a ZDR endpoint, inventory A6). Retrying is pointless —
@@ -299,15 +316,14 @@ func isNoProvidersBody(body string) bool {
 // and concurrency_limit_exceeded are 429 codes). Data, not a switch cascade:
 // internal/oai TestClassifierTotality checks it against the vocabulary, and
 // a code without an entry turns that test red. The federation codes (508)
-// are an unknown 5xx on the status path today; their own class (ClassLoop)
-// arrives with F-W10.
+// are ClassLoop, on the status path as in the table (F-W10).
 var gatewayCodeClasses = map[string]ErrClass{
 	// 429
 	"rate_limit_exceeded":        ClassRateLimit,
 	"server_busy":                ClassRateLimit,
 	"concurrency_limit_exceeded": ClassRateLimit,
 	"insufficient_quota":         ClassRateLimit,
-	// 503, 504, 508
+	// 503, 504
 	"upstream_unavailable": ClassGateway,
 	"server_overloaded":    ClassGateway,
 	"internal_error":       ClassGateway,
@@ -315,8 +331,9 @@ var gatewayCodeClasses = map[string]ErrClass{
 	"no_eligible_backend":  ClassGateway,
 	"service_unavailable":  ClassGateway,
 	"upstream_timeout":     ClassGateway,
-	"federation_loop":      ClassGateway,
-	"federation_depth":     ClassGateway,
+	// 508
+	"federation_loop":  ClassLoop,
+	"federation_depth": ClassLoop,
 	// the model-key door's 503s (W01-6, in the vocabulary since W02-05)
 	"proxy_misconfigured": ClassGateway,
 	"auth_overloaded":     ClassGateway,

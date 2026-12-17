@@ -42,6 +42,7 @@ const (
 	contextLengthMessage       = "This model's maximum context length is %d tokens; reduce the length of the messages."
 	contextLengthNoNumber      = "This model's maximum context length was exceeded; reduce the length of the messages."
 	reapedMessage              = "The request was ended by the server's admission control; retry."
+	upstreamLoopMessage        = "The request would pass a server it already passed."
 )
 
 // failedAttempt is one failed wire attempt as the route saw it: the row and
@@ -123,6 +124,13 @@ func mapAttemptFailure(last failedAttempt, failed []failedAttempt, lastClass str
 	case class == backends.ClassBadRequest && se != nil && se.Code != http.StatusNotFound && se.Code >= 400:
 		a.code, a.message = rejectedAnswer(se, ac)
 		a.rejected = true
+	case class == backends.ClassLoop && allLoops(failed):
+		// Every attempt met a loop (508): the request is circular wherever
+		// this instance can send it. 508 federation_loop tells the instance
+		// before it so — it passes this row by without a cooldown (ClassLoop),
+		// where upstream_unavailable (503) would cool the row for every
+		// caller there (F-W10).
+		a.code, a.message = CodeFederationLoop, upstreamLoopMessage
 	case class == backends.ClassBadRequest && se == nil:
 		// A request-specific provider error event without a status: the
 		// client's request, not the row (window rule, §4.11.1).
@@ -189,6 +197,20 @@ func contextLength(a modelalias.Alias, chain []backends.Backend) int {
 		}
 	}
 	return n
+}
+
+// allLoops reports whether every failed attempt was a loop (and there was one).
+func allLoops(failed []failedAttempt) bool {
+	for _, f := range failed {
+		pc := ""
+		if f.b != nil {
+			pc = f.b.ProviderClass
+		}
+		if backends.Classify(f.err, pc) != backends.ClassLoop {
+			return false
+		}
+	}
+	return len(failed) > 0
 }
 
 // smallestRetryAfter is the smallest positive upstream Retry-After of the
