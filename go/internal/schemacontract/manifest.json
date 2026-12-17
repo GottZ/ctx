@@ -1,9 +1,9 @@
 {
   "manifest_version": 1,
   "generated_against": {
-    "migration_max": 204,
-    "migration_count": 92,
-    "migration_chain_sha256": "444a14312901f28712369caecf8ebb8ca9e06632b93e579e0f41b3f91c25da97",
+    "migration_max": 205,
+    "migration_count": 93,
+    "migration_chain_sha256": "6126d712e27c7cfd07e68ec77219a84a002845a81d912ed34b516786b47b6414",
     "pg_major": 18,
     "image": "pgvector-timescaledb:pg18"
   },
@@ -1234,6 +1234,30 @@
           "type": "integer",
           "not_null": true,
           "storage": "p"
+        },
+        {
+          "name": "request_headers",
+          "type": "jsonb",
+          "not_null": false,
+          "storage": "x"
+        },
+        {
+          "name": "header_level",
+          "type": "text",
+          "not_null": false,
+          "storage": "x"
+        },
+        {
+          "name": "credential_headers",
+          "type": "text[]",
+          "not_null": false,
+          "storage": "x"
+        },
+        {
+          "name": "headers_withheld",
+          "type": "text[]",
+          "not_null": false,
+          "storage": "x"
         }
       ],
       "row_security": false
