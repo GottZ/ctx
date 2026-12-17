@@ -10,6 +10,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/GottZ/ctx/internal/embed"
+	"github.com/GottZ/ctx/internal/pgxdb"
 )
 
 // The embedding model register (context_embed_models, migrations 114 and
@@ -155,28 +156,42 @@ func RegisterModel(ctx context.Context, q Querier, p ModelParams, servedBy []str
 // other than the built-in one. A row that started serving the model after
 // this read and stored a vector before the register's lock is seen there by
 // the served-by check, unless it was gone again by then.
-func CheckStoredVectors(ctx context.Context, q Querier, p ModelParams) error {
+//
+// The look is one read-only transaction that holds context_blocks in ACCESS
+// SHARE mode from its first statement on (review of #644): the probe of
+// embedding_old and the scan see one set of columns, and a confirm's or a
+// rollback's column swap (ACCESS EXCLUSIVE) waits for its end — on the pool,
+// a swap that committed between the two statements moved the model's
+// vectors to a column the scan did not read. It takes no other lock and
+// ends before the register's transaction.
+func CheckStoredVectors(ctx context.Context, db pgxdb.Beginner, p ModelParams) error {
 	if err := p.validate(); err != nil {
 		return err
 	}
 	if p.DocumentPrefix == nil || *p.DocumentPrefix == embed.PrefixDocument.Builtin() {
 		return nil
 	}
-	var registered bool
-	if err := q.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM context_embed_models WHERE model_key = $1)`, p.ModelKey).Scan(&registered); err != nil {
-		return fmt.Errorf("embedmigration: register: read the register: %w", err)
-	}
-	if registered {
+	return pgxdb.Read(ctx, db, pgxdb.Stages{Begin: "embedmigration: register: begin the look at the stored vectors",
+		Commit: "embedmigration: register: end the look at the stored vectors"}, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `LOCK TABLE context_blocks IN ACCESS SHARE MODE`); err != nil {
+			return fmt.Errorf("embedmigration: register: hold the columns of context_blocks: %w", err)
+		}
+		var registered bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM context_embed_models WHERE model_key = $1)`, p.ModelKey).Scan(&registered); err != nil {
+			return fmt.Errorf("embedmigration: register: read the register: %w", err)
+		}
+		if registered {
+			return nil
+		}
+		stored, err := vectorsStoredUnder(ctx, tx, p.ModelKey)
+		if err != nil {
+			return err
+		}
+		if stored {
+			return ErrModelHasStoredVectors
+		}
 		return nil
-	}
-	stored, err := vectorsStoredUnder(ctx, q, p.ModelKey)
-	if err != nil {
-		return err
-	}
-	if stored {
-		return ErrModelHasStoredVectors
-	}
-	return nil
+	})
 }
 
 // vectorsStoredUnder reports whether a block carries a vector labeled model

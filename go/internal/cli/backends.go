@@ -17,8 +17,10 @@ package cli
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"text/tabwriter"
 
@@ -48,6 +50,27 @@ type backendRow struct {
 	// (backends_manage.go handleBackendList, omitted when none). It is what
 	// turns "profile-disabled" from a state into a repair instruction.
 	DisabledByProfiles []string `json:"disabled_by_profiles"`
+	// SharesLoad / FixedOrder: per role, the rows of the same priority that
+	// share the load (same model) or keep a fixed order (another model) —
+	// the BALANCE column (balance.md).
+	SharesLoad map[string][]string `json:"shares_load"`
+	FixedOrder map[string][]string `json:"fixed_order"`
+}
+
+// balanceCell renders the BALANCE column: "role: shares a,b" and
+// "role: fixed order with c", roles sorted, "-" when neither.
+func balanceCell(b backendRow) string {
+	var parts []string
+	for _, role := range slices.Sorted(maps.Keys(b.SharesLoad)) {
+		parts = append(parts, role+": shares "+strings.Join(b.SharesLoad[role], ","))
+	}
+	for _, role := range slices.Sorted(maps.Keys(b.FixedOrder)) {
+		parts = append(parts, role+": fixed order with "+strings.Join(b.FixedOrder[role], ","))
+	}
+	if len(parts) == 0 {
+		return "-"
+	}
+	return strings.Join(parts, "; ")
 }
 
 // The effective_state values backends.Pool.Status() emits (pool.go). Only these
@@ -194,7 +217,7 @@ func runBackendsList(getClient func() (*Client, error)) error {
 			return err
 		}
 		w := tabwriter.NewWriter(os.Stdout, 2, 4, 2, ' ', 0)
-		_, _ = fmt.Fprintln(w, "NAME\tSTATE\tTRUST\tLOCALITY\tPRIO\tROLES\tID")
+		_, _ = fmt.Fprintln(w, "NAME\tSTATE\tTRUST\tLOCALITY\tPRIO\tROLES\tID\tBALANCE")
 		for _, b := range payload.Backends {
 			state := b.EffectiveState
 			if b.CooldownS > 0 {
@@ -203,8 +226,8 @@ func runBackendsList(getClient func() (*Client, error)) error {
 			if b.LastError != "" {
 				state += " !" + b.LastError
 			}
-			_, _ = fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%d\t%s\t%s\n",
-				b.Name, state, b.Trust, b.Locality, b.Priority, strings.Join(b.Roles, ","), b.ID)
+			_, _ = fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%d\t%s\t%s\t%s\n",
+				b.Name, state, b.Trust, b.Locality, b.Priority, strings.Join(b.Roles, ","), b.ID, balanceCell(b))
 		}
 		_ = w.Flush()
 		return nil

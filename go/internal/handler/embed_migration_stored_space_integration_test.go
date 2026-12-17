@@ -212,3 +212,103 @@ func TestEmbedMigrationConfirmHoldsRowsToToBackend(t *testing.T) {
 		t.Fatalf("confirm with a restricted row in another space = %d %s, want 400 naming it against to_backend's vector", rec.Code, rec.Body.String())
 	}
 }
+
+// Review of #644 (CodeRabbit T9): a row whose trust admits none of the
+// stored blocks got no comparison at all at the confirm — no stored_cosine,
+// no target_cosine — and its two distinct names passed the probe. The
+// confirm flipped it, and after the swap it embeds the blocks its trust
+// admits into the serving column under to_model with nothing that held its
+// space to the stored one. Without a stored block it may see, such a row and
+// to_backend embed a fixed text that carries no block's content, and must
+// agree.
+//
+//	go test -tags=integration ./internal/handler/ -run TestEmbedMigrationConfirmHoldsARowThatSeesNoStoredBlock -count=1 -v
+func TestEmbedMigrationConfirmHoldsARowThatSeesNoStoredBlock(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test")
+	}
+	ctx := context.Background()
+	pool := testdb.SetupTestDB(t)
+	h := emcHandler(pool)
+	emcSeedModels(t, pool)
+	emcSeedBackendAt(t, pool, spaceEndpoint(t, 2))
+	emcNextIndexes(t, pool)
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := store.CreateBackend(ctx, tx, &backends.Backend{
+		Name: "public-row", Host: spaceEndpoint(t, 5), Protocol: backends.ProtocolOllama,
+		ProviderClass: backends.ProviderGeneric, Trust: backends.TrustPublic, Locality: backends.LocalityLocal,
+		Roles: []string{backends.RoleEmbed}, Priority: 200,
+		ModelMap: map[string]backends.ModelSpec{"default": {Model: emcFromModel}, "embed": {Model: emcFromModel}, "embed_next": {Model: emcToModel}},
+		Enabled: true, Scope: backends.GlobalScope,
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	mustSuccess(t, manageAdmin(t, h, map[string]any{"action": "embed-migration-create",
+		"data": map[string]any{"from_model": emcFromModel, "to_model": emcToModel, "to_backend": emcBackendName}}))
+	if err := h.backendPool.Reload(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var target backends.Backend
+	for _, r := range h.backendPool.Snapshot() {
+		if r.Name == emcBackendName {
+			target = r
+		}
+	}
+	target.Model = emcToModel
+	// What the arm stored: one internal block, from to_backend. The public
+	// row's trust admits none of the stored blocks.
+	b, err := store.UpsertBlock(ctx, pool, "learnings", "internal block", "text of internal block", nil, nil, "private", true, store.SensitivityWrite{}, "knowledge")
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := make([]float32, 1024)
+	old[0] = 1
+	if err := store.StoreEmbedding(ctx, pool, b.ID, emcFromModel, old); err != nil {
+		t.Fatal(err)
+	}
+	next, _, err := embed.Embed(ctx, target, "internal block\n\ntext of internal block", embed.PrefixDocument)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.StoreEmbeddingNext(ctx, pool, b.ID, emcToModel, next); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE context_embed_migrations SET status = 'verifying', verify_started_at = now(), migrated_count = 1,
+		verify_report = '{"result":"green","completeness":{"result":"green","visibility_loss":0}}'::jsonb`); err != nil {
+		t.Fatal(err)
+	}
+	rec := manageAdmin(t, h, map[string]any{"action": "embed-migration-confirm"})
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "public-row") || !strings.Contains(rec.Body.String(), "to_backend's vector") {
+		t.Fatalf("confirm with a row in another space that sees no stored block = %d %s, want 400 naming it against to_backend's vector", rec.Code, rec.Body.String())
+	}
+	var status string
+	if err := pool.QueryRow(ctx, `SELECT status FROM context_embed_migrations`).Scan(&status); err != nil || status != "verifying" {
+		t.Errorf("status = %q (%v), want verifying", status, err)
+	}
+
+	// The row on an endpoint in to_backend's space: the confirm goes through
+	// and shows the comparison.
+	if _, err := pool.Exec(ctx, `UPDATE context_backends SET base_url = $1, updated_at = now() WHERE name = 'public-row'`, spaceEndpoint(t, 2)); err != nil {
+		t.Fatal(err)
+	}
+	m := mustSuccess(t, manageAdmin(t, h, map[string]any{"action": "embed-migration-confirm"}))
+	ps, _ := m["endpoint_probes"].([]any)
+	for _, raw := range ps {
+		p, _ := raw.(map[string]any)
+		if p["target_backend"] != "public-row" {
+			continue
+		}
+		if c, _ := p["target_cosine"].(float64); c < 0.999 || p["stored_block"] != nil {
+			t.Errorf("public-row probe = %v, want target_cosine 1 and no stored_block", p)
+		}
+		return
+	}
+	t.Errorf("endpoint_probes = %v, want an entry for public-row", ps)
+}

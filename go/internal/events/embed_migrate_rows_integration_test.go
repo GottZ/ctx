@@ -33,6 +33,7 @@ import (
 	"github.com/GottZ/ctx/internal/embed"
 	"github.com/GottZ/ctx/internal/testdb"
 	"github.com/jackc/pgx/v5/pgxpool"
+	pgvec "github.com/pgvector/pgvector-go"
 )
 
 // spaceServer answers every embed request with one vector of its space
@@ -345,6 +346,73 @@ func TestEmbedMigrateRowsAreCheckedAgainstTheStoredVectors(t *testing.T) {
 		}
 		if got := countNextEmbedded(t, pool); got != 40 {
 			t.Errorf("stored = %d of 40, want all", got)
+		}
+	})
+
+	// Review of #644 (CodeRabbit T8): the record starts empty at a restart.
+	// A row of restricted trust that may see none of the stored blocks is
+	// checked beside a checked row — and to_backend, which had stored them
+	// all before the restart, has no record in the new process, is never due
+	// and so never checked: the restricted row paused after 20 cycles, and
+	// again after every resume.
+	t.Run("a_restricted_row_is_checked_beside_to_backend_after_a_restart", func(t *testing.T) {
+		defer resetMigrationFixture(t, pool)
+		migID := seedMigrationRow(t, pool, "running")
+		for i := 0; i < 12; i++ {
+			sens := "internal"
+			if i >= 8 {
+				sens = "public"
+			}
+			seedMigratableBlock(t, pool, fmt.Sprintf("restart-%02d", i), fmt.Sprintf("content %d", i), sens, time.Duration(100-i)*time.Minute)
+		}
+		a, c := newSpaceServer(t, 1, 0), newSpaceServer(t, 1, 0)
+		cycle(newSched(), router(embedNextPoolRow("embed-a", a.url, 100)), 8) // the internal blocks, then the process ends
+		rowC := embedNextPoolRow("embed-c", c.url, 200)
+		rowC.Trust = backends.TrustPublic
+		s := newSched()
+		r := router(embedNextPoolRow("embed-a", a.url, 100), rowC)
+		for i := 0; i < migrationRowMisses+2; i++ {
+			cycle(s, r, 4)
+		}
+		st := readMigrationRow(t, pool, migID)
+		if st.Status == "paused" && st.LastErr != nil {
+			t.Fatalf("paused: %s", *st.LastErr)
+		}
+		if got := countNextEmbedded(t, pool); got != 12 {
+			t.Errorf("stored = %d of 12, want all (the restricted row checked beside to_backend)", got)
+		}
+	})
+
+	// Review of #644 (CodeRabbit T7): the record of to_backend's own stores
+	// before its check kept 64 blocks. A first batch of more stored the 65th
+	// unrecorded, the check took it as to_backend's anchor — its own vector —
+	// and a newer block another configuration stored in another space (an
+	// instance that loaded to_backend at another address) was never compared.
+	t.Run("to_backend_is_never_its_own_anchor_after_a_large_first_batch", func(t *testing.T) {
+		defer resetMigrationFixture(t, pool)
+		migID := seedMigrationRow(t, pool, "running")
+		n := migrationRowOwnCap + 4
+		ids := make([]string, n)
+		for i := range n {
+			ids[i] = seedMigratableBlock(t, pool, fmt.Sprintf("own-%03d", i), fmt.Sprintf("content %d", i), "internal", time.Duration(1000-i)*time.Minute)
+		}
+		a := newSpaceServer(t, 1, 0)
+		s := newSched()
+		r := router(embedNextPoolRow("embed-a", a.url, 100))
+		cycle(s, r, migrationRowOwnCap+1) // the first batch: nothing stored yet, to_backend stores
+		// Another configuration stored a newer block, in another space.
+		other := make([]float32, embed.TargetDims)
+		for i := range other {
+			other[i] = float32(math.Sin(float64(i*7)) + 0.01)
+		}
+		if _, err := pool.Exec(ctx, `UPDATE context_blocks SET embedding_next = $2, embed_model_next = $3 WHERE id = $1::uuid`,
+			ids[migrationRowOwnCap+1], pgvec.NewVector(other), migToModel); err != nil {
+			t.Fatal(err)
+		}
+		cycle(s, r, 1)
+		st := readMigrationRow(t, pool, migID)
+		if st.Status != "paused" || st.LastErr == nil || !strings.Contains(*st.LastErr, "another space") {
+			t.Fatalf("status = %q, last_error = %v, want paused naming another space (to_backend compared with the block another configuration stored)", st.Status, st.LastErr)
 		}
 	})
 }

@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/GottZ/ctx/internal/backends"
+	"github.com/GottZ/ctx/internal/llmlog"
 	"github.com/GottZ/ctx/internal/testdb"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -99,6 +100,103 @@ func TestEmbedCutoverGatewayConsumers(t *testing.T) {
 		}
 	})
 
+	// Review of #644 (CodeRabbit T5, architecture finding 1): the aliases
+	// were read once, before the endpoint probes and the swap, and the swap
+	// did not read them again. A consumer whose first call in the window
+	// came between that read and the swap was not refused, and the result
+	// reported the earlier read. The swap reads them again under its lock,
+	// as the tenant rows: without the statement an active alias refuses, a
+	// statement covers the consumers the preflight named, and the result
+	// carries what the swap read.
+	confirmOrRollBack := func(t *testing.T, migID string, opts ...ConfirmOption) (*EmbedCutoverResult, error) {
+		t.Helper()
+		res, err := ConfirmEmbedMigration(ctx, pool, newBPool(), migID, opts...)
+		if err == nil {
+			if _, rerr := RollbackEmbedMigration(ctx, pool, newBPool(), migID, "back for the next case"); rerr != nil {
+				t.Errorf("rollback: %v", rerr)
+			}
+		}
+		return res, err
+	}
+	t.Run("a_consumer_that_calls_after_the_preflight_refuses_under_the_lock", func(t *testing.T) {
+		defer reset()
+		seedEmbeddingAlias(t, pool, "embed", "embed", true)
+		migID := seedConfirmReady(t, pool, 0)
+		defer func() { confirmBeforeSwapHook = nil }()
+		confirmBeforeSwapHook = func() { seedGatewayUse(t, pool, tenant, "late-caller", "embed", 2, 0) }
+		_, err := confirmOrRollBack(t, migID)
+		if !errors.Is(err, ErrConfirmGatewayConsumers) || !strings.Contains(err.Error(), "late-caller 2") {
+			t.Fatalf("confirm error = %v, want ErrConfirmGatewayConsumers naming late-caller", err)
+		}
+		if st := readMigrationRow(t, pool, migID); st.Status != "verifying" {
+			t.Errorf("status = %q, want verifying", st.Status)
+		}
+	})
+	t.Run("a_statement_covers_the_consumers_the_preflight_named", func(t *testing.T) {
+		defer reset()
+		seedEmbeddingAlias(t, pool, "embed", "embed", true)
+		seedGatewayUse(t, pool, tenant, "known-caller", "embed", 5, time.Hour)
+		migID := seedConfirmReady(t, pool, 0)
+		defer func() { confirmBeforeSwapHook = nil }()
+		confirmBeforeSwapHook = func() { seedGatewayUse(t, pool, tenant, "new-caller", "embed", 1, 0) }
+		_, err := confirmOrRollBack(t, migID, WithGatewayConsumersConfirmed())
+		if !errors.Is(err, ErrConfirmTargetsChanged) || !strings.Contains(err.Error(), "new-caller") {
+			t.Fatalf("confirm error = %v, want ErrConfirmTargetsChanged naming new-caller", err)
+		}
+		// More calls of the consumers it named: the statement holds, and the
+		// result carries the swap's read.
+		confirmBeforeSwapHook = func() { seedGatewayUse(t, pool, tenant, "known-caller", "embed", 2, 0) }
+		res, err := confirmOrRollBack(t, migID, WithGatewayConsumersConfirmed())
+		if err != nil {
+			t.Fatalf("confirm: %v", err)
+		}
+		if len(res.GatewayAliases) != 1 || res.GatewayAliases[0].Calls30d != 8 {
+			t.Errorf("result gateway aliases = %+v, want embed with the 8 calls the swap read", res.GatewayAliases)
+		}
+	})
+
+	// Review of #644 (architecture finding 2): the rollup records an alias
+	// by name, and the read gave every alias the calls of its name — a
+	// _global alias without a consumer of its own was shown with the
+	// consumers of a tenant alias of the same name, and refused. A
+	// consumer's calls go to the alias the name resolves to for it (the
+	// gateway's rule: its tenant scope's alias when one is present, else the
+	// _global one; a ctx peer sees _global only).
+	t.Run("a_tenant_alias_and_a_global_alias_of_one_name_count_their_own_consumers", func(t *testing.T) {
+		defer reset()
+		seedEmbeddingAlias(t, pool, "embed", "embed", true)
+		if _, err := pool.Exec(ctx, `INSERT INTO context_model_aliases (scope, name, kind, role, enabled) VALUES ('gw-scope', 'embed', 'embedding', 'embed', true)`); err != nil {
+			t.Fatal(err)
+		}
+		var consumer string
+		if err := pool.QueryRow(ctx,
+			`INSERT INTO context_model_consumers (tenant_id, label, tenant_scope) VALUES ($1::uuid, 'tenant-caller', 'gw-scope') RETURNING id::text`, tenant).Scan(&consumer); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := pool.Exec(ctx,
+			`INSERT INTO context_llm_usage_hourly (bucket_start, consumer_id, pipeline, backend_name, model, model_alias, calls)
+			 VALUES (date_trunc('hour', now() - interval '1 hour'), $1::uuid, 'gateway-embeddings', 'b', 'm', 'embed', 4)`, consumer); err != nil {
+			t.Fatal(err)
+		}
+		migID := seedConfirmReady(t, pool, 0)
+		aliases, err := GatewayEmbedAliases(ctx, pool)
+		if err != nil {
+			t.Fatalf("GatewayEmbedAliases: %v", err)
+		}
+		calls := map[string]int64{}
+		for _, a := range aliases {
+			calls[a.Scope] = a.Calls30d
+		}
+		if len(aliases) != 2 || calls["_global"] != 0 || calls["gw-scope"] != 4 {
+			t.Errorf("aliases = %+v, want _global embed without calls and gw-scope embed with tenant-caller's 4", aliases)
+		}
+		_, err = confirmOrRollBack(t, migID)
+		if !errors.Is(err, ErrConfirmGatewayConsumers) || !strings.Contains(err.Error(), "embed (gw-scope, role embed): tenant-caller 4") ||
+			strings.Contains(err.Error(), "embed (_global") {
+			t.Fatalf("confirm error = %v, want ErrConfirmGatewayConsumers naming the tenant alias only", err)
+		}
+	})
+
 	t.Run("an_active_alias_refuses_and_is_named", func(t *testing.T) {
 		defer reset()
 		seedEmbeddingAlias(t, pool, "embed", "embed", true)
@@ -141,6 +239,38 @@ func TestEmbedCutoverGatewayConsumers(t *testing.T) {
 		}
 		if len(res.GatewayAliases) != 1 || res.GatewayAliases[0].Alias != "embed" {
 			t.Errorf("result gateway aliases = %+v", res.GatewayAliases)
+		}
+	})
+
+	// Review of #644 (CodeRabbit T6): an alias name has up to 128
+	// characters, the usage rollup keeps the first 100 of it (migration
+	// 159). The calls of a longer name were never found, and its consumers
+	// passed the confirm unnamed. The call goes in through the request log,
+	// as the gateway writes it.
+	t.Run("an_alias_name_longer_than_the_rollup_keeps_counts_its_calls", func(t *testing.T) {
+		defer reset()
+		long := strings.Repeat("a", 101)
+		seedEmbeddingAlias(t, pool, long, "embed", true)
+		var consumer string
+		if err := pool.QueryRow(ctx, `INSERT INTO context_model_consumers (tenant_id, label) VALUES ($1::uuid, 'long-caller') RETURNING id::text`, tenant).Scan(&consumer); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := pool.Exec(ctx,
+			`INSERT INTO context_llm_log (pipeline, model, host, metadata, consumer_id)
+			 VALUES ($1, 'm', 'h', jsonb_build_object('gw', jsonb_build_object('alias', $2::text)), $3::uuid)`,
+			llmlog.PipelineGatewayEmbeddings, long, consumer); err != nil {
+			t.Fatal(err)
+		}
+		migID := seedConfirmReady(t, pool, 0)
+		aliases, err := GatewayEmbedAliases(ctx, pool)
+		if err != nil {
+			t.Fatalf("GatewayEmbedAliases: %v", err)
+		}
+		if len(aliases) != 1 || aliases[0].Calls30d != 1 {
+			t.Errorf("aliases = %+v, want the long alias with its one call", aliases)
+		}
+		if _, err := ConfirmEmbedMigration(ctx, pool, newBPool(), migID); !errors.Is(err, ErrConfirmGatewayConsumers) || !strings.Contains(err.Error(), "long-caller 1") {
+			t.Fatalf("confirm error = %v, want ErrConfirmGatewayConsumers naming long-caller", err)
 		}
 	})
 }

@@ -42,8 +42,10 @@ import (
 // enough that a hold does not go unnoticed.
 const migrationRowMisses = 20
 
-// migrationRowOwnCap bounds the blocks a configuration's record keeps of its
-// own stores while it is not checked.
+// migrationRowOwnCap bounds the blocks to_backend stores before its check
+// (accepts): the record keeps every one of them, so its check never takes
+// its own vector for an anchor — a record cut short did, after a first batch
+// larger than it (review of #644).
 const migrationRowOwnCap = 64
 
 // migrationRowChecks is that record, per process and migration.
@@ -93,14 +95,14 @@ func (c *migrationRowChecks) row(b *backends.Backend, model string) *migrationRo
 
 // accepts reports whether the arm may store a vector served by b under
 // model: a checked configuration may, and to_backend's while the migration
-// has stored nothing; otherwise the configuration is wanted for the next
-// cycle's check and the block waits.
+// has stored nothing, up to migrationRowOwnCap blocks; otherwise the
+// configuration is wanted for the next cycle's check and the block waits.
 func (c *migrationRowChecks) accepts(migID string, b *backends.Backend, model string) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.forMigration(migID)
 	r := c.row(b, model)
-	if r.checked || (!c.anchors && b.Name == c.toBackend) {
+	if r.checked || (!c.anchors && b.Name == c.toBackend && len(r.own) < migrationRowOwnCap) {
 		return true
 	}
 	r.wanted = true
@@ -108,12 +110,12 @@ func (c *migrationRowChecks) accepts(migID string, b *backends.Backend, model st
 }
 
 // stored records a vector the arm stored for blockID, served by b under
-// model.
+// model: every one an unchecked configuration stored, until its check.
 func (c *migrationRowChecks) stored(migID string, b *backends.Backend, model, blockID string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.forMigration(migID)
-	if r := c.row(b, model); !r.checked && len(r.own) < migrationRowOwnCap {
+	if r := c.row(b, model); !r.checked {
 		r.own = append(r.own, blockID)
 	}
 }
@@ -275,44 +277,80 @@ func (s *Scheduler) rootPresent(rows []backends.Backend) (string, bool) {
 // agree.
 func (s *Scheduler) checkMigrationRow(ctx context.Context, router *dream.Router, mig *embedmigration.Migration,
 	rows []backends.Backend, b backends.Backend, model string, own []string, toBackend string) (rowSpaceVerdict, string) {
+	if verdict, detail, ok := s.checkMigrationRowOnAnchor(ctx, router, mig, b, model, own, toBackend); ok {
+		return verdict, detail
+	}
+	return s.checkMigrationRowBeside(ctx, router, mig, rows, b, model, toBackend)
+}
+
+// checkMigrationRowOnAnchor is the check against a block another
+// configuration stored that b may see, and to_backend's verdict as the
+// reference while there is none; ok is false for another row without such a
+// block — its check is the one beside a checked row.
+func (s *Scheduler) checkMigrationRowOnAnchor(ctx context.Context, router *dream.Router, mig *embedmigration.Migration,
+	b backends.Backend, model string, own []string, toBackend string) (rowSpaceVerdict, string, bool) {
 	a, err := embedmigration.FindAnchor(ctx, s.pool, mig.ToModel, true, &b, router.FloorSens, own)
 	if err != nil {
-		return rowSpaceUnmade, "anchor: " + err.Error()
+		return rowSpaceUnmade, "anchor: " + err.Error(), true
 	}
 	if a != nil {
 		vec, err := s.embedOn(ctx, router, b, a.BlockID, a.Required, a.Text)
 		if err != nil {
-			return rowSpaceUnmade, "embed: " + err.Error()
+			return rowSpaceUnmade, "embed: " + err.Error(), true
 		}
 		if cos := embedmigration.SpaceCosine(a, vec); !embedmigration.SameSpace(cos) {
 			return rowSpaceOther, fmt.Sprintf("model guard: backend %s embeds block %s under %q at cosine %.5f against the vector this migration stored for it from another configuration "+
 				"(from %.3f on is one space): one of the two answers in another space — check this row and the row that stored the block, fix or disarm the wrong one and resume; "+
 				"if the wrong one stored vectors, abort the migration, purge and create it again",
-				b.Name, a.BlockID, model, cos, backends.EmbedEquivalenceThreshold)
+				b.Name, a.BlockID, model, cos, backends.EmbedEquivalenceThreshold), true
 		}
-		return rowSpaceSame, "block " + a.BlockID
+		return rowSpaceSame, "block " + a.BlockID, true
 	}
 	if b.Name == toBackend {
-		return rowSpaceSame, "to_backend, the reference: no block it may see was stored by another configuration"
+		return rowSpaceSame, "to_backend, the reference: no block it may see was stored by another configuration", true
 	}
-	return s.checkMigrationRowBeside(ctx, router, rows, b, model)
+	return rowSpaceUnmade, "", false
 }
 
 // checkMigrationRowBeside is the check of a row no stored block of another
 // configuration is admitted to: it and a checked configuration embed the
-// oldest live block both may see, and the two vectors must agree.
-func (s *Scheduler) checkMigrationRowBeside(ctx context.Context, router *dream.Router, rows []backends.Backend, b backends.Backend, model string) (rowSpaceVerdict, string) {
+// oldest live block both may see, and the two vectors must agree. A row of
+// the instance that is not checked yet — after a restart the record is
+// empty, and to_backend, which stored everything before it, serves nothing
+// a restricted row cannot (review of #644) — is checked on its anchor first
+// and, passing, serves as the checked one.
+func (s *Scheduler) checkMigrationRowBeside(ctx context.Context, router *dream.Router, mig *embedmigration.Migration,
+	rows []backends.Backend, b backends.Backend, model, toBackend string) (rowSpaceVerdict, string) {
 	c := &s.migRows
 	self := migrationRowKey(&b, model)
 	for i := range rows {
 		q := rows[i]
-		qKey := migrationRowKey(&q, q.ModelFor(embedmigration.ModelMapKeyEmbedNext).Model)
+		qModel := q.ModelFor(embedmigration.ModelMapKeyEmbedNext).Model
+		qKey := migrationRowKey(&q, qModel)
+		if qKey == self {
+			continue
+		}
 		c.mu.Lock()
 		qr := c.rows[qKey]
 		checked := qr != nil && qr.checked
+		var qOwn []string
+		if qr != nil {
+			qOwn = append(qOwn, qr.own...)
+		}
 		c.mu.Unlock()
-		if !checked || qKey == self {
-			continue
+		if !checked {
+			verdict, detail, ok := s.checkMigrationRowOnAnchor(ctx, router, mig, q, qModel, qOwn, toBackend)
+			if verdict == rowSpaceOther {
+				return verdict, detail
+			}
+			if !ok || verdict != rowSpaceSame {
+				continue
+			}
+			c.mu.Lock()
+			qr = c.row(&q, qModel)
+			qr.checked, qr.wanted, qr.own, qr.misses = true, false, nil, 0
+			c.mu.Unlock()
+			slog.Info("scheduler: embed migration row checked against the stored vectors", "migration_id", mig.ID, "backend", q.Name, "detail", detail)
 		}
 		blk, err := embedmigration.FindSharedBlock(ctx, s.pool, &b, &q, router.FloorSens)
 		if err != nil {

@@ -66,6 +66,10 @@ type waitRing struct {
 	// gen counts the samples ever added and copied is gen at the last
 	// publication copy — a window republishes only when they differ.
 	gen, copied uint64
+	// sum is the sum of the filled entries (nanoseconds), kept by add in
+	// O(1): the mean of the window without a sort (mean, read by the
+	// choice among several targets, any.go).
+	sum int64
 	// pub is the last published aggregate (nil before the first
 	// publication) — written by the publication pass, read lock-free.
 	pub atomic.Pointer[waitAgg]
@@ -85,12 +89,25 @@ func (r *waitRing) add(wait time.Duration) {
 	if r == nil {
 		return
 	}
+	if r.count == waitRingK {
+		r.sum -= r.samples[r.pos] // the displaced sample leaves the sum
+	}
 	r.samples[r.pos] = int64(wait)
+	r.sum += int64(wait)
 	r.pos = (r.pos + 1) % waitRingK
 	if r.count < waitRingK {
 		r.count++
 	}
 	r.gen++
+}
+
+// mean is the mean of the window, 0 without a sample (or for a nil ring) —
+// O(1) under the mutex, so the admission path may read it (any.go).
+func (r *waitRing) mean() time.Duration {
+	if r == nil || r.count == 0 {
+		return 0
+	}
+	return time.Duration(r.sum / int64(r.count))
 }
 
 // statsInto fills the window aggregates of one class view: p95 (nearest-rank

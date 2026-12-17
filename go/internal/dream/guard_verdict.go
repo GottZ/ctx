@@ -5,6 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
+	"maps"
+	"slices"
 	"strings"
 	"time"
 
@@ -13,6 +16,7 @@ import (
 	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/blocktype"
 	"github.com/GottZ/ctx/internal/guard"
+	"github.com/GottZ/ctx/internal/httpx"
 	"github.com/GottZ/ctx/internal/llm"
 	"github.com/GottZ/ctx/internal/llmlog"
 	"github.com/GottZ/ctx/internal/promptguard"
@@ -106,9 +110,11 @@ const (
 	guardVerdictTimeout = 5 * time.Minute
 )
 
-// GuardVerdictOptions are the pass's settings (guard.verdict_*, guard.ef_search).
+// GuardVerdictOptions are the pass's settings (guard.verdict_*,
+// guard.ef_search, guard.exact_max_candidates: a scope of at most that many
+// live blocks is searched exactly for candidates).
 type GuardVerdictOptions struct {
-	Batch, Candidates, EfSearch int
+	Batch, Candidates, EfSearch, ExactMaxCandidates int
 }
 
 // GuardVerdictStats count one pass.
@@ -196,7 +202,9 @@ func judgeWaitingBlock(ctx context.Context, pool *pgxpool.Pool, r *Router, set *
 	if n == nil {
 		return guard.ErrVerdictStale
 	}
-	near, err := guard.VerdictNeighbours(ctx, pool, set, id, opts.Candidates+guardVerdictNeighbours, opts.EfSearch)
+	// The prompt shows guardVerdictNeighbours neighbours without the pair's
+	// candidate: one row more is all a pair can need (the form of #642).
+	near, err := guard.VerdictNeighbours(ctx, pool, set, id, guardVerdictNeighbours+1, opts.EfSearch)
 	if err != nil {
 		return err
 	}
@@ -208,15 +216,15 @@ func judgeWaitingBlock(ctx context.Context, pool *pgxpool.Pool, r *Router, set *
 	// A candidate is a block of N's own scope (an archive or a link across
 	// scopes would hide N from, or show a link to, readers who cannot read
 	// the other side — review H3/N5) that no supersedes chain joins to N
-	// (review H2) and that no block replaces (review C1, round 3: N saying
-	// what a superseded C said is a return to that statement, not a
-	// duplicate — archived against C, it would be gone, since only the
-	// replacing block stands).
-	var cands []guard.VerdictNeighbour
-	for _, c := range near {
-		if c.Similarity >= floor && c.Scope == n.Scope && !family[c.ID] && !c.Superseded && len(cands) < opts.Candidates {
-			cands = append(cands, c)
-		}
+	// (review H2) and that does not count as replaced (review C1, round 3,
+	// and F1: N saying what a replaced C said is a return to that
+	// statement, not a duplicate — archived against C, it would be gone,
+	// since only the replacing block stands). The query selects them before
+	// its limit (guard.VerdictCandidates): filtered after the limit of the
+	// neighbour list, a circle of ineligible neighbours hid an eligible one.
+	cands, err := guard.VerdictCandidates(ctx, pool, set, id, opts.Candidates, opts.EfSearch, opts.ExactMaxCandidates, floor, slices.Collect(maps.Keys(family)))
+	if err != nil {
+		return err
 	}
 	plan := guard.VerdictPlan{BlockID: id, Block: n.State(), ContentHash: n.ContentHash, Archive: -1}
 	if len(cands) > 0 {
@@ -284,12 +292,40 @@ func without(list []guard.VerdictNeighbour, id string) []guard.VerdictNeighbour 
 // round 3).
 type verdictAsked bool
 
-// modelAsked reports whether a chain walk sent the call to a backend: an
-// attempt other than a row skipped for want of a model ("no_model", which
-// llm.ChatChainVia records without a wire call). A chain that came up empty
-// (no backend the sensitivity admits) or an admission that refused the first
-// attempt records none.
+// modelAsked reports whether a model may have got the call: an attempt
+// that ended in an answer (ok), a timeout, a server fault (the server ran
+// the request, the failover doctrine's own reading of a 500), or an abort
+// after admission (preempted, reaped). A refused connection, an answer 401,
+// 403, 404 or 400, a rate limit, a gateway error or a busy backend reached
+// no model (review F2 of the C1–C6 wave: they counted, and nine days of a
+// wrong key used a block up); nor did a row skipped for want of a model, a
+// chain that came up empty (no backend the sensitivity admits) or an
+// admission that refused the call — those record no attempt at all.
 func modelAsked(attempts []llm.ChainAttempt) bool {
+	for _, a := range attempts {
+		if verdictAskedClasses[a.Class] {
+			return true
+		}
+	}
+	return false
+}
+
+// verdictAskedClasses are the attempt classes after which a model may have
+// got the call (modelAsked).
+var verdictAskedClasses = map[string]bool{
+	backends.ClassOK.String():          true,
+	backends.ClassTimeout.String():     true,
+	backends.ClassServerFault.String(): true,
+	llmlog.AbortPreempted:              true,
+	llmlog.AbortReaped:                 true,
+}
+
+// chainSent reports whether a chain walk tried a backend at all (an attempt
+// other than a row skipped for want of a model): only then does the call get
+// an llmlog row. A chain that came up empty or an admission that refused it
+// writes none (review F3 of the C1–C6 wave: a block no backend may see wrote
+// a row on every pass).
+func chainSent(attempts []llm.ChainAttempt) bool {
 	for _, a := range attempts {
 		if a.Class != "no_model" {
 			return true
@@ -302,6 +338,8 @@ func modelAsked(attempts []llm.ChainAttempt) bool {
 // (guard.VerdictDeferReason): never the error's text.
 func verdictDeferReason(err error) guard.VerdictDeferReason {
 	switch {
+	case errors.Is(err, errVerdictRejected):
+		return guard.VerdictDeferRejected
 	case errors.Is(err, errVerdictCut):
 		return guard.VerdictDeferCut
 	case errors.Is(err, errVerdictNoAnswer):
@@ -309,6 +347,29 @@ func verdictDeferReason(err error) guard.VerdictDeferReason {
 	default:
 		return guard.VerdictDeferBackend
 	}
+}
+
+// errVerdictRejected: the backend refused the request itself (blockRejected).
+var errVerdictRejected = errors.New("dream: guard verdict: the backend refused the request")
+
+// blockRejected reports whether the call failed because of what it sent: an
+// HTTP 400, 413 or 422 — a malformed or too long request, the same on every
+// retry of this pair. The failover class does not tell it apart from a
+// misconfigured backend (bad_request covers 404 as well), so the status
+// decides; the sealed error keeps it (llm.SealedChatFunc). Such an attempt
+// counts — the block is given up visibly after guard.VerdictAttemptsMax —
+// while a refusal of the backend's own (401, 403, 404, a refused
+// connection, 429) only waits (review of #642's comparison).
+func blockRejected(err error) bool {
+	var se *httpx.StatusError
+	if !errors.As(err, &se) {
+		return false
+	}
+	switch se.Code {
+	case http.StatusBadRequest, http.StatusRequestEntityTooLarge, http.StatusUnprocessableEntity:
+		return true
+	}
+	return false
 }
 
 // errVerdictCut: the answer stopped at the token cap — no verdict.
@@ -435,13 +496,20 @@ func askVerdict(ctx context.Context, pool *pgxpool.Pool, r *Router, n, c *guard.
 	}
 	entry.Metadata["decide"] = true
 	entry.Metadata["order"] = map[bool]string{true: "nc", false: "cn"}[nFirst]
-	defer func() { llmlog.Record(pool, entry.Slimmed(r.Devmode)) }()
+	sent := false
+	defer func() {
+		if sent {
+			llmlog.Record(pool, entry.Slimmed(r.Devmode))
+		}
+	}()
 
 	opts := llm.DecideThinkingOptions(guardVerdictMaxTokens)
 	opts.Caller = GuardVerdictPipeline
 	start := time.Now()
 	resp, served, attempts, err := r.chatSealed(ctx, backends.RoleDream, required, system, user, opts, guardVerdictTimeout)
-	if err == nil || modelAsked(attempts) {
+	sent = err == nil || chainSent(attempts)
+	rejected := blockRejected(err)
+	if err == nil || modelAsked(attempts) || rejected {
 		*asked = true
 	}
 	entry.Duration = time.Since(start)
@@ -454,6 +522,9 @@ func askVerdict(ctx context.Context, pool *pgxpool.Pool, r *Router, n, c *guard.
 		if resp.FinishReason != "" {
 			entry.Metadata["finish_reason"] = resp.FinishReason
 		}
+	}
+	if rejected {
+		return verdictAnswer{}, fmt.Errorf("%w: %w", errVerdictRejected, err)
 	}
 	if err != nil {
 		return verdictAnswer{}, fmt.Errorf("dream: guard verdict: %w", err)

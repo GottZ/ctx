@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/pgvector/pgvector-go"
@@ -30,10 +31,19 @@ import (
 // first, so the stored vectors of a running migration lie among them.
 const AnchorWindow = 20000
 
-// anchorCandidates bounds the blocks FindAnchor and FindSharedBlock look
-// through for one the rows' trust admits after the scope floor (the SQL
-// already keeps to the sensitivities the trust admits before the floor).
-const anchorCandidates = 32
+// The lookups read their candidates (id, sensitivity, scope — no text) in
+// pages, oldest first: candidatePage at first, each further page
+// candidatePageGrowth times larger up to candidatePageMax. The SQL keeps to
+// the sensitivities the rows' trust admits before the scope floor; the
+// floor is applied to each candidate, and the lookups go on past the ones
+// it rejects (review of #644: they stopped after the first 32, and a run of
+// old blocks in a floored scope hid every admitted block behind it). The
+// first page is the common case; a long run costs a few statements.
+const (
+	candidatePage       = 32
+	candidatePageGrowth = 8
+	candidatePageMax    = 16384
+)
 
 // anchorMaxBytes bounds the text of a block the checks embed (title and
 // content): a few thousand tokens, which every embedding endpoint takes —
@@ -78,10 +88,67 @@ var (
 		 WHERE b.embedding_next IS NOT NULL AND b.embed_model_next = $1 AND NOT b.is_archived`
 	anchorWholeFrom = `context_blocks b
 		 WHERE b.embedding_next IS NOT NULL AND b.embed_model_next = $1 AND NOT b.is_archived`
-	// anchorFit keeps a candidate to the sensitivities the trust admits ($4)
+	// anchorFit keeps a candidate to the sensitivities the trust admits ($3)
 	// and to a text the checks can send (anchorMaxBytes).
-	anchorFit = ` AND b.sensitivity = ANY($4) AND octet_length(b.title) + octet_length(b.content) <= ` + strconv.Itoa(anchorMaxBytes)
+	anchorFit = ` AND b.sensitivity = ANY($3) AND octet_length(b.title) + octet_length(b.content) <= ` + strconv.Itoa(anchorMaxBytes)
 )
+
+// firstAdmitted pages through the candidates sql selects — b.id::text,
+// b.sensitivity, b.scope, b.created_at of context_blocks b, filtered by its
+// WHERE; args are its parameters $1..$n, the page size is $n+1 and the
+// keyset ($n+2, $n+3) — oldest first, and returns the id of the first one
+// whose sensitivity after floor admit takes; "" when none is.
+func firstAdmitted(ctx context.Context, q Querier, sql string, args []any,
+	floor func(backends.Sensitivity, string) backends.Sensitivity, admit func(backends.Sensitivity) bool) (string, error) {
+	n := len(args)
+	first := sql + fmt.Sprintf(` ORDER BY b.created_at, b.id LIMIT $%d`, n+1)
+	next := sql + fmt.Sprintf(` AND (b.created_at, b.id) > ($%d::timestamptz, $%d::uuid) ORDER BY b.created_at, b.id LIMIT $%d`, n+2, n+3, n+1)
+	var afterAt time.Time
+	var afterID string
+	for page := candidatePage; ; page = min(page*candidatePageGrowth, candidatePageMax) {
+		stmt, pargs := first, append(append([]any{}, args...), page)
+		if afterID != "" {
+			stmt, pargs = next, append(pargs, afterAt, afterID)
+		}
+		id, read, err := admittedOnPage(ctx, q, stmt, pargs, floor, admit, &afterAt, &afterID)
+		if err != nil || id != "" || read < page {
+			return id, err
+		}
+	}
+}
+
+// admittedOnPage reads one page of firstAdmitted: the admitted id, if any,
+// and how many candidates it read; the last one read becomes the keyset.
+func admittedOnPage(ctx context.Context, q Querier, stmt string, args []any,
+	floor func(backends.Sensitivity, string) backends.Sensitivity, admit func(backends.Sensitivity) bool,
+	afterAt *time.Time, afterID *string) (string, int, error) {
+	rows, err := q.Query(ctx, stmt, args...)
+	if err != nil {
+		return "", 0, fmt.Errorf("embedmigration: candidate blocks: %w", err)
+	}
+	defer rows.Close()
+	read := 0
+	for rows.Next() {
+		var id, sens, scope string
+		var at time.Time
+		if err := rows.Scan(&id, &sens, &scope, &at); err != nil {
+			return "", read, fmt.Errorf("embedmigration: candidate blocks: %w", err)
+		}
+		read++
+		*afterAt, *afterID = at, id
+		s := backends.Sensitivity(sens)
+		if floor != nil {
+			s = floor(s, scope)
+		}
+		if admit(s) {
+			return id, read, nil
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return "", read, fmt.Errorf("embedmigration: candidate blocks: %w", err)
+	}
+	return "", read, nil
+}
 
 // AnchorsExist reports whether the migration stored a vector of toModel —
 // in the window, and with whole in the whole table. It reads no vector (a
@@ -108,58 +175,80 @@ func AnchorsExist(ctx context.Context, q Querier, toModel string, whole bool) (b
 // left out. It looks at the window first, with whole at the whole table when
 // the window has none the row admits; it reads the text and the vector of
 // that one block only. nil when there is none.
+//
+// The text is judged by the read that supplies it (review of #644): that
+// read takes the block's sensitivity and scope with its text and vector and
+// applies the trust check again, so a sensitivity raised or a scope moved
+// after the lookup never sends text the row's trust does not admit. A block
+// that changed so — or lost its vector — between the lookup and the read is
+// passed over, and the lookup runs again; anchorRereads such blocks in a row
+// are an error (the check is not made this time).
 func FindAnchor(ctx context.Context, q Querier, toModel string, whole bool, b *backends.Backend,
 	floor func(backends.Sensitivity, string) backends.Sensitivity, exclude []string) (*Anchor, error) {
-	if exclude == nil {
-		exclude = []string{}
-	}
-	notOwn := ` AND NOT (b.id::text = ANY($3))` + anchorFit + ` ORDER BY b.created_at LIMIT $2`
-	id, required, err := admittedAnchor(ctx, q, `SELECT b.id::text, b.sensitivity, b.scope FROM `+anchorWindowFrom+notOwn, toModel, exclude, b, floor)
-	if err != nil || (id == "" && !whole) {
-		return nil, err
-	}
-	if id == "" {
-		if id, required, err = admittedAnchor(ctx, q, `SELECT b.id::text, b.sensitivity, b.scope FROM `+anchorWholeFrom+notOwn, toModel, exclude, b, floor); err != nil || id == "" {
+	skip := append([]string{}, exclude...)
+	notOwn := ` AND NOT (b.id::text = ANY($2))` + anchorFit
+	for range anchorRereads {
+		id, err := admittedAnchor(ctx, q, anchorWindowFrom+notOwn, toModel, skip, b, floor)
+		if err != nil || (id == "" && !whole) {
 			return nil, err
 		}
-	}
-	var title, content string
-	var v pgvector.Vector
-	if err := q.QueryRow(ctx,
-		`SELECT title, content, embedding_next FROM context_blocks WHERE id = $1::uuid AND embedding_next IS NOT NULL`, id,
-	).Scan(&title, &content, &v); err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return nil, nil // changed a moment ago: the next look finds another
+		if id == "" {
+			if id, err = admittedAnchor(ctx, q, anchorWholeFrom+notOwn, toModel, skip, b, floor); err != nil || id == "" {
+				return nil, err
+			}
 		}
-		return nil, fmt.Errorf("embedmigration: anchor %s: %w", id, err)
+		a, err := readAnchor(ctx, q, id, toModel, b, floor)
+		if err != nil || a != nil {
+			return a, err
+		}
+		skip = append(skip, id)
 	}
-	return &Anchor{BlockID: id, Required: required, Text: title + "\n\n" + content, Vec: v.Slice()}, nil
+	return nil, fmt.Errorf("embedmigration: anchor: %d blocks changed between their lookup and the read of their text — the check is made at the next look", anchorRereads)
 }
 
-// admittedAnchor is the first of up to anchorCandidates candidate blocks
-// (id, sensitivity, scope) b's trust admits, with its floored sensitivity;
-// "" when none.
-func admittedAnchor(ctx context.Context, q Querier, sql, toModel string, exclude []string, b *backends.Backend,
-	floor func(backends.Sensitivity, string) backends.Sensitivity) (string, backends.Sensitivity, error) {
-	rows, err := q.Query(ctx, sql, toModel, anchorCandidates, exclude, trustedSensitivities(b))
+// anchorRereads bounds how many blocks FindAnchor passes over because they
+// changed between its lookup and the read of their text.
+const anchorRereads = 3
+
+// readAnchor reads block id's text and vector with the sensitivity and scope
+// they are judged by, in one statement; nil when the block no longer carries
+// a live vector of toModel or b's trust no longer admits it after floor.
+func readAnchor(ctx context.Context, q Querier, id, toModel string, b *backends.Backend,
+	floor func(backends.Sensitivity, string) backends.Sensitivity) (*Anchor, error) {
+	var sens, scope, title, content string
+	var v pgvector.Vector
+	err := q.QueryRow(ctx,
+		`SELECT sensitivity, scope, title, content, embedding_next FROM context_blocks
+		  WHERE id = $1::uuid AND embedding_next IS NOT NULL AND embed_model_next = $2 AND NOT is_archived`, id, toModel,
+	).Scan(&sens, &scope, &title, &content, &v)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
 	if err != nil {
-		return "", "", fmt.Errorf("embedmigration: anchors: %w", err)
+		return nil, fmt.Errorf("embedmigration: anchor %s: %w", id, err)
 	}
-	defer rows.Close()
-	for rows.Next() {
-		var id, sens, scope string
-		if err := rows.Scan(&id, &sens, &scope); err != nil {
-			return "", "", fmt.Errorf("embedmigration: anchors: %w", err)
-		}
-		s := backends.Sensitivity(sens)
-		if floor != nil {
-			s = floor(s, scope)
-		}
-		if b.Trust.Allows(s) {
-			return id, s, nil
-		}
+	s := backends.Sensitivity(sens)
+	if floor != nil {
+		s = floor(s, scope)
 	}
-	return "", "", rows.Err()
+	if !b.Trust.Allows(s) {
+		return nil, nil
+	}
+	return &Anchor{BlockID: id, Required: s, Text: title + "\n\n" + content, Vec: v.Slice()}, nil
+}
+
+// admittedAnchor is the oldest candidate block of from (stored vectors of
+// toModel, not in exclude, of a sensitivity b's trust admits before the
+// floor and a size the checks send) b's trust admits after floor; "" when
+// none.
+func admittedAnchor(ctx context.Context, q Querier, from, toModel string, exclude []string, b *backends.Backend,
+	floor func(backends.Sensitivity, string) backends.Sensitivity) (string, error) {
+	id, err := firstAdmitted(ctx, q, `SELECT b.id::text, b.sensitivity, b.scope, b.created_at FROM `+from,
+		[]any{toModel, exclude, trustedSensitivities(b)}, floor, b.Trust.Allows)
+	if err != nil {
+		return "", fmt.Errorf("embedmigration: anchors: %w", err)
+	}
+	return id, nil
 }
 
 // SharedBlock is a live block two rows may both see, with what the arm
@@ -175,45 +264,65 @@ type SharedBlock struct {
 // whose text the checks can send — the block two rows embed to compare their
 // spaces when no stored block of another configuration is one the row to
 // check may see. It looks at the AnchorWindow oldest blocks first, then at
-// the whole table; nil when there is none.
+// the whole table; nil when there is none. Its candidates carry no text; the
+// text is read with the sensitivity and scope it is judged by, as
+// FindAnchor's.
 func FindSharedBlock(ctx context.Context, q Querier, a, b *backends.Backend,
 	floor func(backends.Sensitivity, string) backends.Sensitivity) (*SharedBlock, error) {
-	sens := trustedSensitivities(a, b)
-	where := ` WHERE b.embedding IS NOT NULL AND NOT b.is_archived AND b.sensitivity = ANY($2)
-		   AND octet_length(b.title) + octet_length(b.content) <= ` + strconv.Itoa(anchorMaxBytes) + ` ORDER BY b.created_at LIMIT $1`
-	for _, from := range []string{
-		`(SELECT id FROM context_blocks ORDER BY created_at LIMIT ` + strconv.Itoa(AnchorWindow) + `) w JOIN context_blocks b ON b.id = w.id`,
-		`context_blocks b`,
-	} {
-		blk, err := sharedBlock(ctx, q, `SELECT b.id::text, b.sensitivity, b.scope, b.title, b.content FROM `+from+where, sens, a, b, floor)
+	both := func(s backends.Sensitivity) bool { return a.Trust.Allows(s) && b.Trust.Allows(s) }
+	where := ` WHERE b.embedding IS NOT NULL AND NOT b.is_archived AND b.sensitivity = ANY($1)
+		   AND NOT (b.id::text = ANY($2)) AND octet_length(b.title) + octet_length(b.content) <= ` + strconv.Itoa(anchorMaxBytes)
+	skip := []string{}
+	for range anchorRereads {
+		var id string
+		for _, from := range []string{
+			`(SELECT id FROM context_blocks ORDER BY created_at LIMIT ` + strconv.Itoa(AnchorWindow) + `) w JOIN context_blocks b ON b.id = w.id`,
+			`context_blocks b`,
+		} {
+			var err error
+			if id, err = firstAdmitted(ctx, q, `SELECT b.id::text, b.sensitivity, b.scope, b.created_at FROM `+from+where,
+				[]any{trustedSensitivities(a, b), skip}, floor, both); err != nil {
+				return nil, fmt.Errorf("embedmigration: shared block: %w", err)
+			}
+			if id != "" {
+				break
+			}
+		}
+		if id == "" {
+			return nil, nil
+		}
+		blk, err := readSharedBlock(ctx, q, id, floor, both)
 		if err != nil || blk != nil {
 			return blk, err
 		}
+		skip = append(skip, id)
 	}
-	return nil, nil
+	return nil, fmt.Errorf("embedmigration: shared block: %d blocks changed between their lookup and the read of their text — the check is made at the next look", anchorRereads)
 }
 
-func sharedBlock(ctx context.Context, q Querier, sql string, sens []string, a, b *backends.Backend,
-	floor func(backends.Sensitivity, string) backends.Sensitivity) (*SharedBlock, error) {
-	rows, err := q.Query(ctx, sql, anchorCandidates, sens)
+// readSharedBlock reads block id's text with the sensitivity and scope it is
+// judged by, in one statement; nil when the block lost its vector or both no
+// longer admit it after floor.
+func readSharedBlock(ctx context.Context, q Querier, id string,
+	floor func(backends.Sensitivity, string) backends.Sensitivity, both func(backends.Sensitivity) bool) (*SharedBlock, error) {
+	var sens, scope, title, content string
+	err := q.QueryRow(ctx,
+		`SELECT sensitivity, scope, title, content FROM context_blocks WHERE id = $1::uuid AND embedding IS NOT NULL AND NOT is_archived`, id,
+	).Scan(&sens, &scope, &title, &content)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
 	if err != nil {
-		return nil, fmt.Errorf("embedmigration: shared block: %w", err)
+		return nil, fmt.Errorf("embedmigration: shared block %s: %w", id, err)
 	}
-	defer rows.Close()
-	for rows.Next() {
-		var id, raw, scope, title, content string
-		if err := rows.Scan(&id, &raw, &scope, &title, &content); err != nil {
-			return nil, fmt.Errorf("embedmigration: shared block: %w", err)
-		}
-		s := backends.Sensitivity(raw)
-		if floor != nil {
-			s = floor(s, scope)
-		}
-		if a.Trust.Allows(s) && b.Trust.Allows(s) {
-			return &SharedBlock{BlockID: id, Required: s, Text: title + "\n\n" + content}, nil
-		}
+	s := backends.Sensitivity(sens)
+	if floor != nil {
+		s = floor(s, scope)
 	}
-	return nil, rows.Err()
+	if !both(s) {
+		return nil, nil
+	}
+	return &SharedBlock{BlockID: id, Required: s, Text: title + "\n\n" + content}, nil
 }
 
 // SpaceCosine is the cosine between a row's vector of an anchor's text and

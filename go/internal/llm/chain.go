@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"time"
 
 	"github.com/GottZ/ctx/internal/backends"
@@ -147,6 +148,88 @@ func (a Admission) admit(ctx context.Context, b *backends.Backend, role string, 
 	return lease, runCtx, nil
 }
 
+// AcquireAt leases step i of a chain walk (balance.md): the members of
+// chain[i]'s group (backends.Balanced — same priority, model under role and
+// scope, rows that sit out left aside, ranked by the affinity key ctx
+// carries) are the candidates of one dispatch.AcquireAmong, each with its
+// own admission-anchored deadline timeoutOf(row); the admitted member is
+// moved to chain[i] (backends.MoveTo). A group of one is Acquire itself.
+// chain must be the walk's own copy; usable is the walk's rule for a row it
+// would attempt at all.
+func (a Admission) AcquireAt(ctx context.Context, chain []backends.Backend, i int, role string,
+	usable func(*backends.Backend) bool, timeoutOf func(*backends.Backend) time.Duration,
+) (*dispatch.Lease, context.Context, error) {
+	return a.admitAt(ctx, chain, i, role, usable, func(b *backends.Backend) (time.Duration, AdmitOptions) {
+		return timeoutOf(b), AdmitOptions{}
+	}, doorBlocking)
+}
+
+// AcquireWithAt is AcquireAt with per-row AdmitOptions (the /v1 First door:
+// a row's weight plan depends on its target's capacity).
+func (a Admission) AcquireWithAt(ctx context.Context, chain []backends.Backend, i int, role string,
+	usable func(*backends.Backend) bool, termsOf func(*backends.Backend) (time.Duration, AdmitOptions),
+) (*dispatch.Lease, context.Context, error) {
+	return a.admitAt(ctx, chain, i, role, usable, termsOf, doorBlocking)
+}
+
+// TryAcquireAt is the non-blocking AcquireWithAt (the /v1 Next door):
+// admitted on a member with a free unit at once, else ErrWouldBlock.
+func (a Admission) TryAcquireAt(ctx context.Context, chain []backends.Backend, i int, role string,
+	usable func(*backends.Backend) bool, termsOf func(*backends.Backend) (time.Duration, AdmitOptions),
+) (*dispatch.Lease, context.Context, error) {
+	return a.admitAt(ctx, chain, i, role, usable, termsOf, doorTry)
+}
+
+// admitAt is the one body of the three step doors above.
+func (a Admission) admitAt(ctx context.Context, chain []backends.Backend, i int, role string,
+	usable func(*backends.Backend) bool, termsOf func(*backends.Backend) (time.Duration, AdmitOptions), door admitDoor,
+) (*dispatch.Lease, context.Context, error) {
+	members, stages := backends.Balanced(chain, i, role, usable, backends.AffinityFrom(ctx))
+	if len(members) == 1 && members[0] == i {
+		timeout, opts := termsOf(&chain[i])
+		return a.admit(ctx, &chain[i], role, timeout, opts, door)
+	}
+	if a.Admitter == nil {
+		return nil, nil, &AdmissionError{Err: fmt.Errorf("llm: %s call site without dispatch admitter (I-D1)", role)}
+	}
+	cands := make([]dispatch.Candidate, len(members))
+	for k, j := range members {
+		timeout, opts := termsOf(&chain[j])
+		cands[k] = dispatch.Candidate{Stage: stages[k], Request: dispatch.Request{
+			Target:     dispatch.Target{Origin: chain[j].Host},
+			Class:      a.Class,
+			Role:       role,
+			DeadlineIn: timeout,
+			Weight:     opts.Weight,
+			MaxWait:    opts.MaxWait,
+			ServeBy:    opts.ServeBy,
+			Stream:     opts.Stream,
+		}}
+	}
+	enqueued := time.Now()
+	var (
+		k      int
+		lease  *dispatch.Lease
+		runCtx context.Context
+		err    error
+	)
+	if door == doorTry {
+		try, ok := a.Admitter.(dispatch.TryAdmitter)
+		if !ok {
+			return nil, nil, &AdmissionError{Err: fmt.Errorf("%w: %T (role %s)", ErrNoTryAdmitter, a.Admitter, role)}
+		}
+		k, lease, runCtx, err = dispatch.TryAcquireAmong(ctx, try, cands)
+	} else {
+		k, lease, runCtx, err = dispatch.AcquireAmong(ctx, a.Admitter, cands)
+	}
+	if err != nil {
+		b := &chain[members[max(k, 0)]]
+		return nil, nil, &AdmissionError{Err: err, Backend: b.Name, Host: b.Host, WaitMs: time.Since(enqueued).Milliseconds()}
+	}
+	backends.MoveTo(chain, members[k], i)
+	return lease, runCtx, nil
+}
+
 // AdmissionError marks a chain walk ended by a failed Acquire — see
 // dispatch.AdmissionError for the acquire-error doctrine (design/01 §4.3)
 // and the K9 telemetry payload. The embed sequence raises the SAME type, so
@@ -212,17 +295,34 @@ func ChatChainVia(ctx context.Context, call ChatFunc, chain []backends.Backend, 
 
 	var attempts []ChainAttempt
 	var lastErr error
+	// The walk may move a row forward (equal-priority balance, AcquireAt):
+	// it walks its own copy, never the caller's slice.
+	chain = slices.Clone(chain)
+	usable := func(b *backends.Backend) bool { return b.ModelFor(role).Model != "" }
+	timeoutOf := func(b *backends.Backend) time.Duration { return b.TimeoutFor(role, defTimeout) }
 	for i := range chain {
-		b := &chain[i]
-		spec := b.ModelFor(role)
-		if spec.Model == "" {
+		if !usable(&chain[i]) {
 			// Validation guarantees coverage; a row edited via psql can
 			// still miss it. Skip — a model-less attempt cannot succeed.
 			slog.Error("llm: chain backend has no model for role — skipping",
-				"backend", b.Name, "role", role)
-			attempts = append(attempts, ChainAttempt{Backend: b.Name, Class: "no_model"})
+				"backend", chain[i].Name, "role", role)
+			attempts = append(attempts, ChainAttempt{Backend: chain[i].Name, Class: "no_model"})
 			continue
 		}
+
+		// MW3 admission: one lease per attempt on the attempt's physical
+		// origin, acquired immediately before the wire call (design/01 §4.6
+		// N1); the resolved timeout doubles as the admission-anchored
+		// deadline hint. Among equal rows the dispatcher picks the member,
+		// which then stands at chain[i] (AcquireAt, balance.md). A failed
+		// acquire ends the walk terminally per the AdmissionError doctrine —
+		// the continue/Classify machinery below never sees it.
+		lease, runCtx, admErr := adm.AcquireAt(ctx, chain, i, role, usable, timeoutOf)
+		if admErr != nil {
+			return nil, nil, attempts, admErr
+		}
+		b := &chain[i]
+		spec := b.ModelFor(role)
 
 		resolved := *b // copy: never mutate the pool snapshot
 		opts, think := applyModelParams(baseOpts, spec.Params, &resolved)
@@ -235,18 +335,8 @@ func ChatChainVia(ctx context.Context, call ChatFunc, chain []backends.Backend, 
 		// call's body (opts.Variants), else the call's own — a fallback to a
 		// row without a pick sends that row the body, not the variant.
 		system, user, variant := opts.Variants.pick(spec, systemPrompt, userPrompt)
-		timeout := b.TimeoutFor(role, defTimeout)
+		timeout := timeoutOf(b)
 
-		// MW3 admission: one lease per attempt on the attempt's physical
-		// origin, acquired immediately before the wire call (design/01 §4.6
-		// N1); the resolved timeout doubles as the admission-anchored
-		// deadline hint. A failed acquire ends the walk terminally per the
-		// AdmissionError doctrine — the continue/Classify machinery below
-		// never sees it.
-		lease, runCtx, admErr := adm.Acquire(ctx, b, role, timeout)
-		if admErr != nil {
-			return nil, nil, attempts, admErr
-		}
 		// Lease wait of THIS attempt (admitted − enqueued, the single
 		// queue_wait_ms source — design/05 §3.2). Captured before the wire
 		// call; the pass-through state yields a real 0.
