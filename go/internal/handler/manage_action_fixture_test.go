@@ -53,6 +53,9 @@ var manageActionFixture = []manageActionFixtureRow{
 	{"blocks-audit-status", "", tierServerAdmin, "handleBlocksAuditStatus"},
 	{"blocks-classify-start", "", tierServerAdmin, "handleBlocksClassifyStart"},
 	{"blocks-classify-status", "", tierServerAdmin, "handleBlocksClassifyStatus"},
+	// call-archive-clear (#677): own tenant or owned scope, by the purge's
+	// reader rule; a server-admin any.
+	{"call-archive-clear", "", tierTenantAdmin, "handleCallArchiveClear"},
 	{"delete", "", tierOpen, "handleDelete"},
 	{"disable-profile-create", "", tierTenantAdmin, "handleDisableProfileCreate"},
 	{"disable-profile-delete", "", tierTenantAdmin, "handleDisableProfileDelete"},
@@ -203,14 +206,14 @@ func fixtureActionNames() map[string]struct{} {
 	return names
 }
 
-// TestManageActionFixture_Shape guards the fixture itself: 122 distinct actions
-// in 125 rows, alphabetically ordered so a merge conflict is a real conflict.
+// TestManageActionFixture_Shape guards the fixture itself: 123 distinct actions
+// in 126 rows, alphabetically ordered so a merge conflict is a real conflict.
 func TestManageActionFixture_Shape(t *testing.T) {
-	if got := len(manageActionFixture); got != 125 {
-		t.Fatalf("fixture rows = %d, want 125 (122 actions, three of them twice)", got)
+	if got := len(manageActionFixture); got != 126 {
+		t.Fatalf("fixture rows = %d, want 126 (123 actions, three of them twice)", got)
 	}
-	if got := len(fixtureActionNames()); got != 122 {
-		t.Fatalf("fixture actions = %d, want 122", got)
+	if got := len(fixtureActionNames()); got != 123 {
+		t.Fatalf("fixture actions = %d, want 123", got)
 	}
 	for i := 1; i < len(manageActionFixture); i++ {
 		if manageActionFixture[i-1].action > manageActionFixture[i].action {

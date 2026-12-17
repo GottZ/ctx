@@ -70,7 +70,7 @@ func TestGuardedPooledClient(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { hits.Add(1) }))
 	defer srv.Close()
 	body := []byte(`{}`)
-	_, err := DoRetryOnce(c, newReq(t, context.Background(), srv.URL, body), body) //nolint:bodyclose // error path, no body
+	_, err := DoRetryOnce(c, newReq(t, context.Background(), srv.URL, body), body, WireOpenAIChat) //nolint:bodyclose // error path, no body
 	if err == nil || !strings.Contains(err.Error(), "SSRF guard") {
 		t.Fatalf("guarded loopback call error = %v, want SSRF guard refusal", err)
 	}
@@ -84,7 +84,7 @@ func TestGuardedPooledClient(t *testing.T) {
 	// A NAME that resolves internally must not have its address echoed: the
 	// error reaches a tenant-admin through /api/llmlog.
 	byName := strings.Replace(srv.URL, "127.0.0.1", "localhost", 1)
-	_, err = DoRetryOnce(c, newReq(t, context.Background(), byName, body), body) //nolint:bodyclose // error path, no body
+	_, err = DoRetryOnce(c, newReq(t, context.Background(), byName, body), body, WireOpenAIChat) //nolint:bodyclose // error path, no body
 	if err == nil || !strings.Contains(err.Error(), "SSRF guard") {
 		t.Fatalf("guarded localhost call error = %v, want SSRF guard refusal", err)
 	}

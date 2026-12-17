@@ -413,7 +413,7 @@ func chatStreamAnthropic(ctx context.Context, b backends.Backend, model string,
 	setAnthropicWireHeaders(httpReq, &b, hop)
 	httpReq.Header.Set("Accept", "text/event-stream")
 
-	resp, err := httpx.DoRetryOnce(httpClients.For(b.EgressGuarded()), httpReq, body)
+	resp, err := httpx.DoRetryOnce(httpClients.For(b.EgressGuarded()), httpReq, body, httpx.WireAnthropicStream)
 	if err != nil {
 		return nil, fmt.Errorf("llm: request failed: %w", err)
 	}
