@@ -991,12 +991,12 @@ The usage view shows pinned requests under their pinned name (`model_alias` equa
 
 ## Models & hardware
 
-ctx is **engine-agnostic**: every LLM role speaks the OpenAI-compatible or the Ollama wire protocol (per-backend `protocol`), and the chat-class roles (synthesis, translate, dream, digest, chat) can also run on the native Anthropic Messages API (`anthropic`, hosted Claude — no embeddings or rerank there), so any provider serving one of those works — local llama.cpp / Ollama or a remote API. Models are configuration, not code: each `context_backends` row carries a per-role `model_map` (see [architecture — backend pool](architecture.md#backend-pool-f3-migrations-053055)). The models below are the **tested production reference**, not hard requirements. Beyond the LLM backends, ctx itself is a single Go daemon plus PostgreSQL 18 + pgvector — no GPU needs of its own.
+ctx is **engine-agnostic**: every LLM role speaks the OpenAI-compatible or the Ollama wire protocol (per-backend `protocol`), and the chat-class roles (synthesis, translate, dream, digest, chat) can also run on the native Anthropic Messages API (`anthropic`, hosted Claude — no embeddings or rerank there), so any provider serving one of those works — local llama.cpp / Ollama or a remote API. Models are configuration, not code: each `context_backends` row carries a per-role `model_map` (see [architecture — backend pool](architecture.md#backend-pool-f3-migrations-053055)). The models below are **tested references**, not hard requirements. Since 2026-12-17 harrier-oss-v1-0.6b serves the maintainers' production store (as Q8_0 on a GPU); Qwen3-Embedding-8B served it before, also as Q8_0 on a GPU. Beyond the LLM backends, ctx itself is a single Go daemon plus PostgreSQL 18 + pgvector — no GPU needs of its own.
 
 | Role(s) | Reference model | Host type | Purpose |
 |---|---|---|---|
 | `synthesis` / `chat` / `translate` / `digest` — `dream` inherits chat unless split | qwen3.6:27b (Q4_K_M MTP GGUF, non-thinking — `model_map` params `think: false` on the serving row) | GPU llama.cpp; CPU fallback via the `llama-cpu` compose sidecar | Query answer synthesis, web chat, query translation, digest, Dream evaluation |
-| `embed` / `dream-embed` | Qwen3-Embedding-8B (Q4_K_M GGUF), 1024-dim vectors | CPU llama.cpp sidecar (`llama-embed`) — deliberately CPU-sized | Block + query embeddings for the semantic RRF channel |
+| `embed` / `dream-embed` | **Recommended:** harrier-oss-v1-0.6b (Q8_0 GGUF), 1024-dim native vectors, with the query prefix of its model card ([tested and recommended](#embedding-model-harrier-oss-v1-06b-tested-and-recommended)). **Supported, the reference so far:** Qwen3-Embedding-8B (Q4_K_M GGUF), 1024-dim vectors | harrier: GPU llama.cpp (not measured on CPU). The 8B: CPU llama.cpp sidecar (`llama-embed`), deliberately CPU-sized | Block + query embeddings for the semantic RRF channel |
 | `rerank` | bge-reranker-v2-m3 (Q8_0 GGUF, multilingual de+en cross-encoder) | CPU llama.cpp sidecar (`ctx-rerank`, 4 GB mem limit) | Post-RRF cross-encoder rerank; with no rerank host set, LLM-as-judge on the chat model |
 
 **Minimal setup — CPU-only works.** Nothing requires a GPU; the trade is latency. Embeddings are CPU by design (~23 tok/s prefill on a Xeon E-2176G with the tuning below, ~8 GB projected memory for the sidecar). The rerank sidecar is CPU by design too (~0.85 s/doc — the query body-heartbeat keeps proxies alive on the long path). Chat/synthesis is where a GPU pays off: the same 27B GGUF answers in ≤60 s on GPU vs ≈4.5–5.5 min per answer on CPU (`llama-cpu` fallback). Fallback chains are first-class: the backend pool walks priority-ordered rows per role, so a CPU backend can back a GPU one; rows of one priority and one model share the load ([equal priority shares the load](#equal-priority-shares-the-load)).
@@ -1004,6 +1004,137 @@ ctx is **engine-agnostic**: every LLM role speaks the OpenAI-compatible or the O
 **Bring your own model.** Backends are configured in the pool and nowhere else: `context_backends` is the source of truth, and hosts, roles, model maps, timeouts and priorities are managed through `ctx backends` (or web `/settings/backends`), never through env edits. On a fresh installation seed it directly — [`ctx backends seed`](#backends) or [`ctx init`](#first-run-ctx-init). The `CTX_{CHAT,CHAT_FALLBACK,EMBED,DREAM,DREAM_EMBED,RERANK}_*` connection vars that used to bootstrap those rows are [retired](#environment-variables) and read by nothing.
 
 **Changing the embed model changes the vector space.** Every stored vector must be regenerated before the new model can serve queries — that is a supervised re-embed migration (`ctx admin embed-migration`, state machine below), not a config flip. A runtime write to the embed model is rejected (409, env-/migration-only); the chat/dream/rerank models carry no such coupling. The instruction prefixes ctx puts in front of a query and a document belong to the model as well: its row in the model register carries them ([instruction prefixes are the model's](#instruction-prefixes-are-the-models-migration-200)).
+
+## Embedding model: harrier-oss-v1-0.6b, tested and recommended
+
+For a new installation the recommended embedding model is **harrier-oss-v1-0.6b** by Microsoft. Its [model card](https://huggingface.co/microsoft/harrier-oss-v1-0.6b) states an MIT licence, 1 024 dimensions and up to 32 768 tokens per text. On the store it was measured on (below), it found slightly less than Qwen3-Embedding-8B in the semantic channel alone and answered as many questions in the full search. At the same context size it needs about a third of the 8B's memory, and it embedded faster in each comparison below. Qwen3-Embedding-8B stays supported: ctx ships its guard thresholds, and a store on it does not have to move.
+
+**What is tested.** On 2026-12-17 a copy of a production store was switched from Qwen3-Embedding-8B to harrier with ctx v5.100.0, twice and in full: register, calibrate, create, catch-up, verify, confirm, then rollback, purge, a second run and a second confirm. The copy held 12 464 blocks, 3 476 of them live with a vector. Both runs embedded all 3 476 without a failure, the verify gate was green both times, and after each confirm and after the rollback the hand check of the serving column showed one model label in the copy's one scope. On the same day the maintainers' own production store was switched with ctx v5.100.3: 3 487 vectors, embedded over two machines in about four and a half minutes, none failed and none skipped. After the confirm `eval.sh` passed 43 of 47 twice at pgvector's default search depth and 46 of 47 twice once the database's search depth had been raised ([below](#switching-an-existing-store)); the 8B had passed 46 of 47 earlier that day.
+
+### What was measured
+
+**Search quality in the semantic channel.** Measured on 2026-12-16 on a frozen copy of the maintainers' store: 3 437 live blocks with a vector, mostly German, about a fifth English. The ranking is the exact cosine, without the HNSW index and without the other channels. Both models ran as Q8_0 GGUF on llama.cpp. The 8B used ctx's built-in prefixes, with every block embedded fresh. harrier used the query prefix of its card and no document prefix. The ranking ran over all 3 437 blocks, checkpoints included, which the standard search leaves out. Differences are paired per question, with 95 % bootstrap intervals.
+
+| Questions | n | Qwen3-Embedding-8B | harrier-oss-v1-0.6b | harrier minus 8B [95 %] |
+|---|---|---|---|---|
+| Real questions from the access log, nDCG@10 | 287 | 0.702 | 0.700 | −0.002 [−0.027; +0.023] |
+| Questions a language model wrote from one block each, recall@10 | 200 | 0.850 | 0.815 | −0.035 [−0.075; 0.000] |
+| The same questions in the other language, recall@10 | 182 | 0.841 | 0.797 | −0.044 [−0.088; 0.000] |
+| 600 more questions written the same way, recall@10 | 600 | 0.840 | 0.825 | −0.015 [−0.040; +0.010] |
+| The same 600 in the other language, recall@10 | 600 | 0.835 | 0.817 | −0.018 [−0.043; +0.007] |
+
+On the written questions harrier found 1.5 to 4.4 points less than the 8B, and every interval reaches 0. Without the checkpoints the 600 questions read 0.850 against 0.825 (−0.025 [−0.050; 0.000]) and, in the other language, 0.842 against 0.820 (−0.022 [−0.045; +0.002]). On the real questions the difference was near 0. A rule fixed before the measurement calls a model equivalent when the lower bounds of the first three rows all lie above −0.03. By that rule the result is undecided, not equivalent. The relevance of the real questions was judged by a language model that did not know which embedding model had found the block. A second, different language model re-read 180 of its judgments blind and agreed with 75.6 % of them (Cohen's kappa 0.51), so the first row alone does not carry the result.
+
+**The prefixes matter.** With ctx's built-in prefixes instead of its card's, harrier reached 0.750 on the written questions and 0.698 in the other language, against 0.815 and 0.797 with the card's prefix. [Registering the model](#setting-it-up) gives it the card's prefix.
+
+**Full search.** On the rehearsal copy (12 464 blocks, 3 476 of them live with a vector, ctx v5.100.0, all four channels fused over the HNSW index, the same chat model answering) the repository's `eval.sh` ran twice before the switch, twice after it and twice after the rollback. Its 47 questions were written for the maintainers' store. The 8B passed 45 of 47 in both runs before the switch and 46 of 47 in both runs after the rollback, harrier 46 of 47 in both runs. One question failed in all six runs. The question that failed before the switch passed after the rollback as well, once with the same five top blocks as before; the rehearsal traced the change to the language model's answer and its rewrite of the question, not to the vector space, and so counts no difference between the two models in the full search. The five blocks ranked first were the same set in 11 of the 47 questions, and on average 3.53 of the 5 were the same. The 8B ran on the vectors the store held: 200 of them, compared with a fresh embedding of the same text, had a median cosine of 0.990 and a minimum of 0.61, and all 111 below 0.999 were last written before September 2026. The semantic-channel table above compares against a fresh embedding instead.
+
+**Memory and speed.**
+
+| | Qwen3-Embedding-8B | harrier-oss-v1-0.6b | Conditions |
+|---|---|---|---|
+| Memory of the server process | 12 817 MiB | 4 711 MiB | Q8_0, llama.cpp b10380, 32 768 tokens of context shared by 2 slots, on a DGX Spark (GB10, 128 GB unified memory) beside a running chat model; the 8B was then the production server, harrier a test server |
+| Embedding the whole measured store once (6.2 million tokens) | 1 854 tokens/s, 56 min | 6 336 tokens/s, 16 min | not the same machine: harrier on the test server of the first row; the 8B on the running embedding server of a second machine of that class, whose release, settings and other load were not recorded (a second pass on it: 1 259 tokens/s) |
+| Short query embeds, P50 / P95 | 120 / 177 ms | 97 / 102 ms | one request at a time; the 8B on the production server of that time while it served other requests, harrier on the test server of the first row |
+| harrier with the settings [below](#serving-harrier-with-llamacpp) | | 20 400 to 21 100 tokens/s | llama.cpp v1.2.0, one machine of that class with an idle image model loaded, synthetic texts with the length distribution of all blocks of the store, about 5 000 tokens on average (the 3 476 blocks the rehearsal embedded: about 1 790) |
+| The switch of the rehearsal copy | | 6 min 05 s and 5 min 49 s for 3 476 blocks and 6 206 075 tokens (17 008 and 17 764 tokens/s), 0 failures | ctx's migration arm against one router serving both models, harrier with 4 slots, llama.cpp v1.2.0 |
+
+### What was not measured
+
+- **A store of millions of blocks.** The stores measured here had about 3 500 live blocks with a vector; the server measurements used synthetic texts.
+- **Languages other than German and English.** The store is mostly German, about a fifth English. The questions were asked in both languages and across them.
+- **harrier on a CPU**, its speed and memory there.
+- **The router with both models beside a chat model on one machine, as a measurement.** The production switch ran that way on two machines (harrier with one slot of 24 576 tokens beside the 8B and a running chat model) and embedded its 3 487 vectors without a failure; its token throughput was not recorded, and its memory was only read after loading and after the run. The figures beside a chat model above are for llama.cpp b10380 and a test server with one model.
+- **The quality measurement through the HNSW index, beyond one store.** The semantic channel above was ranked exactly. Through the index, recall against the exact search was measured once, on the production store after its switch ([below](#switching-an-existing-store)); the full search used the index.
+- **The LLM verdict of the guard** (`guard.verdict = llm`) over time and on a production store. On the rehearsal copy one pass under harrier judged 262 pairs and archived none; 206 of them had a new block over 6 000 characters, which the verdict does not archive.
+- **The guard on new writes over time.** Measured were pairs read blind and one full pass over the existing blocks ([below](#guard-thresholds-and-where-harrier-marks-more)).
+- **Search quality at quantizations other than Q8_0**, and the other harrier sizes (270m, 27b).
+
+### Setting it up
+
+**The model file.** The measured file was a Q8_0 GGUF converted from the original weights. Against the original weights (transformers, float32) it reached a cosine of at least 0.999 on 12 texts: short German and English ones, code, and five blocks of the store up to a long one. Check your own conversion the same way.
+
+**The register row.** Register the model under the model string your backend rows will send, with the query prefix of its card and no document prefix ([instruction prefixes are the model's](#instruction-prefixes-are-the-models-migration-200)). harrier's 1 024 dimensions are its native length, so ctx stores them as they come, with no Matryoshka cut:
+
+```bash
+ctx admin embed-migration register harrier-oss-v1-0.6b --family harrier \
+  --native-dims 1024 --stored-dims 1024 --quantization Q8_0 \
+  --query-prefix $'Instruct: Given a web search query, retrieve relevant passages that answer the query\nQuery: ' \
+  --document-prefix ''
+ctx admin embed-migration models
+```
+
+The query prefix is 92 characters with one real line break before `Query: ` (`$'…'` in bash and zsh). `models` shows it Go-quoted, with the line break as `\n`, and the document prefix as `""`. The document prefix of a registered model never changes: it is part of the stored vectors' space. The query prefix can be changed only while no backend row serves the model (`ctx admin embed-migration query-prefix`). Registration refuses prefixes while an enabled backend row serves the model under an embed role, and a document prefix other than ctx's built-in one while stored vectors carry the model's name. So register it before its first use.
+
+**The guard thresholds.** Write harrier's calibration with `ctx admin embed-migration calibrate harrier-oss-v1-0.6b --file <calibration.json>`. The file with the values (0.995 / 0.935 measured; 0.99 / 0.925 for `issue` carried over from the 8B's distance to its default, not measured) and how they were measured are in [migration 202](#migration-202-the-register-names-the-serving-model-and-a-model-carries-its-cosine-values). They come from one store. Check them on yours: after the verify gate of a switch, `verify_report.guard` shows how many sampled pairs of the new space lie above them, and after the switch `ctx guard stats` and `ctx guard list --status needs_review` show what the guard marks.
+
+**A new installation.** No model is named the serving one until the first confirm of a re-embed migration, or until the operator names one on a store without vectors. Until then the guard decides with the thresholds of the type rows, else with the values ctx ships, 0.98 / 0.92, and a calibration is not read. Those values were measured on the 8B. On the calibration pairs, harrier at 0.98 would have archived 14.3 % of the pairs that were no duplicates, at 0.995 2.8 %. The order for a new installation on harrier is therefore:
+
+1. Serve the model under the string `harrier-oss-v1-0.6b` ([below](#serving-harrier-with-llamacpp)) and start ctx (README, *Install*).
+2. Before `ctx init`, with the bootstrap key: register and calibrate as above. The CLI takes `CTX_BASE_URL` and `CTX_KEY` from the environment, for example `CTX_BASE_URL=http://127.0.0.1:8080 CTX_KEY=<bootstrap key> ctx admin embed-migration register …`.
+3. Name harrier the serving model before the first vector is stored: `ctx admin embed-migration serving harrier-oss-v1-0.6b` ([a new installation names its serving model](#a-new-installation-names-its-serving-model)). From then on the guard reads harrier's calibration, and an enabled `_global` embed row or a vector of another model is refused; the answer lists the thresholds that decide. Before `ctx init` there is no backend row, so nothing is probed; every later embed call is held to the register row's length.
+4. Run `ctx init` and give `harrier-oss-v1-0.6b` as the embedding model.
+
+This order has not been rehearsed; the switch of an existing store has (next section). Without step 3 the guard archives by the 8B's values.
+
+### Serving harrier with llama.cpp
+
+The settings below ran with the official `server-cuda` image of llama.cpp v1.2.0 in both rehearsal runs and in 32 minutes of continuous load (39 million tokens), without an error:
+
+```bash
+llama-server -m /models/harrier-oss-v1-0.6b-Q8_0.gguf --alias harrier-oss-v1-0.6b \
+  --embedding --pooling last --n-gpu-layers 99 --flash-attn on --cache-ram 0 \
+  --no-kv-unified --parallel 4 --ctx-size 98304 --batch-size 2048 --ubatch-size 2048 \
+  --host 0.0.0.0 --port 8081
+```
+
+- **24 576 tokens per slot, no shared KV cache.** With `--no-kv-unified` every slot gets `ctx-size / parallel`, so set `--ctx-size` to slots × 24 576. That held the longest block measured on the store (19 484 tokens). A longer text is refused with HTTP 400 `exceed_context_size` for that request alone, and ctx parks such a block as oversize. Each slot holds about 2.8 GB of KV cache; with 4 slots the server process used 11 767 MiB. With a shared cache smaller than slots × the longest text (2 slots sharing 16 384 tokens), 21 of 220 requests failed with HTTP 500, and a list that failed lost all its texts (64 of 384 blocks without a vector). That was measured with release b10380. That setting was not run with v1.2.0; one v1.2.0 run with 2 slots sharing 32 768 tokens under long texts, which failed with HTTP 500 on b10380, showed none.
+- **Slots.** 2, 4 and 8 slots gave the same throughput (20 400 to 21 100 tokens/s with v1.2.0, conditions in the table above). One request in flight already used the whole engine, so more slots cost memory only. 2 slots (`--parallel 2 --ctx-size 49152`) gave the same throughput with half the KV cache, measured on the same machine without a chat model beside it. Give the backend row `limits.slots` equal to `--parallel`.
+- **`--batch-size` = `--ubatch-size` = 2048** was the fastest of 512, 1024, 2048 and 4096 with v1.2.0.
+- **Releases before b11597 and large ubatches.** In embedding mode these releases also compute the model's output head for every token, and a CUDA kernel computes its write offset in 32 bits. From about 14 134 tokens in one ubatch it writes outside its buffer. compute-sanitizer on b10380 with `--ubatch-size 16384` found no error at 14 000 tokens and 30 invalid writes at 14 600. That can end the server, or change memory without ending it. Upstream, [#30445](https://github.com/ggml-org/llama.cpp/pull/30445) (b11597) stops computing the head for pooled embeddings, and [#32374](https://github.com/ggml-org/llama.cpp/pull/32374) (b12533) makes the offsets 64-bit. v1.2.0, the release the settings above ran with, contains both: under the load that ended b10380, also with `--ubatch-size 16384`, it ran without an error. On an older release keep `--ubatch-size` well below the limit, for example at 2048 (the default is 512).
+
+To serve harrier and the 8B at one address during a switch, use the router ([routing two embedding models at one base_url](#routing-two-embedding-models-at-one-base_url)) with these settings in harrier's section.
+
+### Guard thresholds and where harrier marks more
+
+harrier lays block pairs higher and closer together than the 8B. Texts of one form and one source come out close to near-duplicates, although they differ: chat archive blocks of one import, for example ([a class of blocks the guard should not compare](#a-class-of-blocks-the-guard-should-not-compare)). The calibrated values archive less than the 8B's and mark more for review. On the calibration pairs ([migration 202](#migration-202-the-register-names-the-serving-model-and-a-model-carries-its-cosine-values)) harrier at 0.995 would have archived 2.8 % of the pairs that were no duplicates and 40.7 % of the duplicates, the 8B at 0.98 5.2 % and 67.0 %. At the review thresholds harrier marked 75.6 % of the duplicate and overlapping pairs, the 8B 77.1 %. On the rehearsal copy the guard checked all 2 177 blocks of its checked types once per model, with `guard.verdict = off`:
+
+| | Qwen3-Embedding-8B at 0.98 / 0.92 | harrier at 0.995 / 0.935 |
+|---|---|---|
+| Newly archived | 0 | 0 |
+| Newly marked `needs_review` | 23 | 102, of them 53 chat archive blocks |
+| Earlier marks that no longer applied | 2 | 28 (similarity 0.89 to 0.92, below harrier's review threshold) |
+| Marked `needs_review` among the 2 177, before and after | 63 and 84 | 63 and 137 |
+
+Ways to handle it, as the docs describe them: give such a class a type of its own without the guard ([recipe](#a-class-of-blocks-the-guard-should-not-compare)); let a language model decide the marks (`guard.verdict = llm`, [architecture](architecture.md#guard-deduplication)), which has been switched on in the maintainers' production store since 2026-12-17 but has not been evaluated there; or resolve the marks by hand (`ctx guard list`, `ctx guard resolve`). The query floor `query.semantic_floor` is off by default; its measured reference for harrier is 0.485 (the 8B: 0.42), see [migration 202](#migration-202-the-register-names-the-serving-model-and-a-model-carries-its-cosine-values).
+
+### Switching an existing store
+
+The switch is a supervised re-embed migration. Its steps are the numbered list *Re-embed migration operator surface* under [embedding backend tuning](#embedding-backend-tuning-cpu-llamacpp). In short, for Qwen3-Embedding-8B to harrier:
+
+1. Serve both models at one address that routes by model name, harrier with the settings above ([router](#routing-two-embedding-models-at-one-base_url)). A request for a model string the server does not serve must fail.
+2. If other programs use ctx's embedding gateway, move every one that stores vectors to the 8B's real name first ([pinned model names](#pinned-model-names-moving-a-model-without-moving-its-consumers), [giving the embedding gateway to others](#giving-the-embedding-gateway-to-others)). After the confirm the alias answers with harrier's vectors under the same name, with no error; a consumer that stores them mixes two spaces. In the rehearsal the confirm refused while an alias had a consumer with calls in the last 30 days, until `--confirm-gateway-consumers`.
+3. Register and calibrate harrier ([setting it up](#setting-it-up)).
+4. Arm every enabled embed row with `"embed_next": {"model": "harrier-oss-v1-0.6b"}` and an explicit `model_map` entry for each embed role it carries (`embed`, `dream-embed`), or disable it ([several machines](#several-machines-for-one-re-embed-migration)).
+5. `ctx admin embed-migration create --from qwen3-embedding-8b --to harrier-oss-v1-0.6b --backend <row>`, then `resume`. Every entry of `endpoint_probes` must say `distinct`.
+6. Wait for the green verify gate, read `verify_report.guard`, then `confirm`, and check the serving column by hand.
+7. The way back is `rollback` while the `_old` columns exist, before `cleanup`.
+
+**Shared memory for the verify gate's index build.** When PostgreSQL builds the verify gate's HNSW index with parallel workers, it asks for a shared memory segment of about the size of `maintenance_work_mem`. In the production switch `maintenance_work_mem` was 4 GB and the database container's `shm_size` `4gb` (the value in the compose file), and the build failed with SQLSTATE 53100 (*could not resize shared memory segment … No space left on device*); completeness and integrity were green, and the migration paused. At 3 GB, after `resume`, the second verify was green (issue #695; the migration's `last_error` still showed the first run's text afterwards, issue #696). Keep `maintenance_work_mem` well below `shm_size`, with room for PostgreSQL's other shared memory (3 GB against `4gb` passed), and raise both together for a large store.
+
+**`/health` after the confirm.** Until `cleanup`, the schema contract reports the rollback anchor, the `_old` columns and indexes, as objects it does not know (ten `unknown_object` entries in the production switch), and `/health` answers `degraded` (issue #693). In the default contract mode `warn` that stops no start. It is the way back, not a fault.
+
+**Check the search after the confirm.** The semantic channel reads the HNSW index at pgvector's default search depth, `hnsw.ef_search = 40`; ctx has no setting of its own for that depth (issue #694). After the production switch, harrier's query vectors missed near neighbours there. Measured on that one store (3 487 vectors), for the 72 query vectors in its embedding cache against the exact search: recall@10 0.910 at 40, 0.989 at 100 and 1.000 at 400; at 40 the best match was missing for 6 of the 72, at 100 for none. `eval.sh` passed 43 of 47 at 40 and 46 of 47 at 100, both twice. With block vectors as queries the same index was sound (recall@10 0.9987). The rehearsal had passed 46 of 47 at 40, on an index built in another run. So run your own evaluation after the confirm, and if it lost questions, raise the database's search depth and restart ctxd, so that its connections take it up:
+
+```sql
+ALTER DATABASE <database> SET hnsw.ef_search = 100;
+```
+
+The way back is `ALTER DATABASE <database> RESET hnsw.ef_search;` and a restart. The value applies to every search of ctx that does not set its own depth: `guard.ef_search` and `cluster.centroid_ef_search` set theirs, and `recall_check.ef_search` at 0 measures at the database's value. On that store one search with a block vector as the query, unfiltered, `LIMIT 20` and warm, took 0.50 to 0.61 ms at 40, 0.77 to 0.80 ms at 100 and 1.69 to 2.06 ms at 400; filtered searches as ctx runs them and larger stores were not measured.
+
+The migration section has the details of each step and what to do right after a confirm or a rollback, corrected after the rehearsal (issue #666). Measured duration: the switch of the rehearsal copy in the table above, 6 min 05 s and 5 min 49 s for 3 476 blocks on one GPU machine; the production switch, about four and a half minutes for 3 487 blocks on two such machines with one harrier slot each. A larger store or other hardware takes another time; neither was measured.
+
+What a switch gives: the speed in the table above for every later embedding, less memory at the same context size (the settings above give harrier more context per slot and use more), and every vector embedded fresh by one model. What it costs: one migration run, the guard marks above, and the switch of every program that uses the embedding gateway.
 
 ## Embedding backend tuning (CPU llama.cpp)
 
@@ -1104,7 +1235,7 @@ One label per scope, the column's model (or an alias with a proof that names it)
 
 The re-embed migration arm sends to_model's requests to the base_url of the row that carries `embed_next`, the row that serves the old model too, so that endpoint has to serve both models, each under its model string, and refuse a string it does not serve (the endpoint probe checks the first, step 2 of the operator surface; the length check holds every answer). A `llama-server` with one loaded model does neither: it answers every model string with its one model.
 
-**llama.cpp router mode** (measured with release 10380 on a DGX Spark, Qwen3-Embedding-8B and harrier-oss-v1-0.6b side by side): one `llama-server` process, one address, started without `-m` and with
+**llama.cpp router mode** (measured with release 10380 on a DGX Spark, Qwen3-Embedding-8B and harrier-oss-v1-0.6b side by side; the preset below is the one the rehearsed switch of 2026-12-17 ran with release v1.2.0): one `llama-server` process, one address, started without `-m` and with
 
 ```bash
 llama-server --models-preset /presets.ini --models-max 2 --host 0.0.0.0 --port 8081 --metrics
@@ -1112,30 +1243,38 @@ llama-server --models-preset /presets.ini --models-max 2 --host 0.0.0.0 --port 8
 
 ```ini
 ; /presets.ini — [*] holds the switches every model gets, one section per model
+version = 1
+
 [*]
 embedding = true
 pooling = last
-kv-unified = true
 cache-ram = 0
-parallel = 2
+flash-attn = on
 n-gpu-layers = 99
 
 [qwen3-embedding-8b]
-model = /models/Qwen3-Embedding-8B-Q4_K_M.gguf
+model = /models/Qwen3-Embedding-8B-Q8_0.gguf
+ctx-size = 32768
+kv-unified = true
+parallel = 2
 load-on-startup = true
 
 [harrier-oss-v1-0.6b]
-model = /models/harrier-oss-v1-0.6b.gguf
-ctx-size = 16384
+model = /models/harrier-oss-v1-0.6b-Q8_0.gguf
+kv-unified = false
+ctx-size = 98304
+parallel = 4
+batch-size = 2048
+ubatch-size = 2048
 load-on-startup = true
 ```
 
-A preset key is a long option name of `llama-server` without its dashes; take the switches and values of your own one-model start command into `[*]` (the measured setup also ran with Flash Attention), and the model path and per-model sizes into the model's section. The section names are the model strings the backend rows send. Measured: `qwen3-embedding-8b` answers 4096 components, `harrier-oss-v1-0.6b` 1024, an unknown or empty model string HTTP 400 (the endpoint probe counts a 400 or 404 for a name as routing). Memory: about 12.8 GB for the 8B, 2.9 GB for harrier at `ctx-size = 16384` (4.7 GB at 32768); both load in about 18 s. `--models-max` must hold both for the migration's whole run (the arm and the query path alternate between them).
+A preset key is a long option name of `llama-server` without its dashes; take the switches and values of your own one-model start command into `[*]` or into the model's section, and the model path and per-model sizes into the model's section. harrier's section carries the settings of [serving harrier with llama.cpp](#serving-harrier-with-llamacpp): no shared KV cache, 24 576 tokens per slot, batch and ubatch 2048. The section names are the model strings the backend rows send. Measured: `qwen3-embedding-8b` answers 4096 components, `harrier-oss-v1-0.6b` 1024, an unknown or empty model string HTTP 400 (the endpoint probe counts a 400 or 404 for a name as routing). Memory with release 10380, both models as Q8_0 and an earlier preset (a shared KV cache for both, harrier at `ctx-size = 16384`): about 12.8 GB for the 8B, 2.9 GB for harrier (4.7 GB at 32768); both loaded in about 18 s. With the preset above and v1.2.0 both loaded in 30 s and took 27 GB of the machine's memory together. That earlier harrier section failed 21 of 220 requests with HTTP 500 under long texts with release 10380; do not use a shared KV cache for harrier. `--models-max` must hold both for the migration's whole run (the arm and the query path alternate between them).
 
 What changes with the router:
 
 - **Keep the default `--models-autoload`.** A model process that dies (measured with `kill -9`) is loaded again within about a second while the other keeps serving; with `--no-models-autoload` it stays gone.
-- **`/health` answers ok while a model is missing.** A health check has to read `/v1/models` and see each model `loaded`.
+- **`/health` answers ok while a model is missing.** A health check has to read `/v1/models` and see each model `loaded`. The health check built into the official `server-cuda` image (v1.2.0) asks port 8080; a router on 8081 shows `unhealthy` there while it works.
 - **`/metrics` needs `?model=<name>`** (without it: 400); a dashboard that reads one endpoint's metrics needs one request per model.
 - **A wrong model string now fails** (400) where the one-model server answered it. Before the switch, check every caller of the endpoint — the pool rows' `model_map` entries (`ctx admin embed-migration models` lists the models the rows name), and any other client of the embedding server.
 
@@ -2779,7 +2918,7 @@ Every value ctx decides on by an absolute cosine was measured on one embedding m
 
 Thresholds lie in (0, 1], the review threshold at most the duplicate threshold, for the model and for every type (a type entry may give one of the two; the other is the model's). An unregistered model answers `404`, invalid values `400`. Writing the serving model's calibration changes its thresholds from the guard's next batch on. Measure the values on your own corpus before a cutover: the verify gate's guard stage reports how the new space's known non-duplicates lie against them (`verify_report.guard`).
 
-**harrier-oss-v1-0.6b, measured on the ctx corpus (2026-12-16).** These numbers are a measurement on one corpus — the ctx maintainers' store, 3 437 blocks, read pairs judged blind by human readers — not values ctx ships; no model but `qwen3-embedding-8b` gets a calibration from the code. harrier (Q8_0, document without a prefix, query with its card's prefix) lays block pairs higher and closer together than `qwen3-embedding-8b` (the 8B below): the median pair cosine is 0.516 against 0.395, the median nearest neighbour 0.842 against 0.784. Against the 8B at 0.98 / 0.92, on 455 read pairs of the store, 33 archived blocks re-embedded as new arrivals and 191 synthetic variants:
+**harrier-oss-v1-0.6b, measured on the ctx corpus (2026-12-16).** These numbers are a measurement on one corpus — the ctx maintainers' store, 3 437 blocks, read pairs judged blind by readers (language models) that saw neither the cosine nor the model — not values ctx ships; no model but `qwen3-embedding-8b` gets a calibration from the code. harrier (Q8_0, document without a prefix, query with its card's prefix) lays block pairs higher and closer together than `qwen3-embedding-8b` (the 8B below): the median pair cosine is 0.516 against 0.395, the median nearest neighbour 0.842 against 0.784. Against the 8B at 0.98 / 0.92, on 455 read pairs of the store, 33 archived blocks re-embedded as new arrivals and 191 synthetic variants:
 
 | | 8B | harrier | harrier at the 8B's values |
 |---|---|---|---|
