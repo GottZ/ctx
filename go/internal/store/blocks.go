@@ -1436,7 +1436,7 @@ func InvalidateEmbeddingTx(ctx context.Context, q pgxdb.Execer, blockID string) 
 		     embedding_next = NULL, embed_model_next = NULL,
 		     embed_excluded = NOT embed_excluded,
 		     dream_keywords = NULL, dream_keywords_generated_at = NULL,
-		     metadata = CASE WHEN metadata ?| array['guard_checked_at', 'guard_verdict', 'guard_verdict_attempts', 'guard_verdict_retry_at', 'guard_verdict_deferred']
+		     metadata = CASE WHEN metadata ?| array['guard_checked_at', 'guard_verdict', 'guard_verdict_attempts', 'guard_verdict_waits', 'guard_verdict_retry_at', 'guard_verdict_deferred']
 		                     THEN metadata - 'guard_checked_at' - `+GuardVerdictTextKeysSQL+` ELSE metadata END
 		 FROM r
 		 WHERE id = $1`,
@@ -3675,15 +3675,26 @@ func dedupeGuardBatchIDs(ids []string) (valid []string, skipped []GuardSkip) {
 	valid = make([]string, 0, len(ids))
 	seen := make(map[string]bool, len(ids))
 	for _, id := range ids {
-		if seen[id] {
+		// uuid.Validate decides what an id is: uuid.Parse alone takes any 38
+		// characters for a braced id and reads the UUID inside them, so
+		// "X<id>Y" would name the block <id> (the form of #642).
+		err := uuid.Validate(id)
+		if err != nil {
+			if !seen[id] {
+				seen[id] = true
+				skipped = append(skipped, GuardSkip{ID: id, Reason: "invalid_id"})
+			}
 			continue
 		}
-		seen[id] = true
-		if _, err := uuid.Parse(id); err != nil {
-			skipped = append(skipped, GuardSkip{ID: id, Reason: "invalid_id"})
+		// The canonical text (lower case, hyphenated): the batches key the
+		// rows they read by id::text, so an id in upper case or in another
+		// accepted form is the same block, not "not_found" (review of #641).
+		c := uuid.MustParse(id).String()
+		if seen[c] {
 			continue
 		}
-		valid = append(valid, id)
+		seen[c] = true
+		valid = append(valid, c)
 	}
 	return valid, skipped
 }
