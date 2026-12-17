@@ -656,7 +656,8 @@ chainLoop:
 			if !started {
 				// Failover only before the first byte reached the client: the
 				// class's Next, after a busy answer the rest the busy rule
-				// keeps (backends.Onward) — or its refusal.
+				// keeps (backends.Onward; nothing kept: the walk runs out,
+				// Exhausted below).
 				var stop error
 				if chain, stop = onward.After(chain, i, class, err); stop == nil {
 					continue chainLoop

@@ -95,7 +95,8 @@ func NewOnward(key string, class dispatch.Class) *Onward {
 //   - a class with Next() (transport, gateway, rate limit, loop, …) goes on
 //     over the whole rest;
 //   - busy goes on over what AfterBusy keeps; with nothing kept the walk
-//     ends with the peer-busy refusal (BusyError);
+//     runs out, and Exhausted decides how it ends — the same for a busy
+//     answer at the last row as for one before other failures;
 //   - every other class (server fault, timeout, canceled, quota) stops with err.
 func (o *Onward) After(chain []Backend, i int, c ErrClass, err error) (next []Backend, stop error) {
 	if c != ClassBusy && c != ClassLoop {
@@ -111,11 +112,7 @@ func (o *Onward) After(chain []Backend, i int, c ErrClass, err error) (next []Ba
 	if ra := RetryAfterOf(err); ra > 0 && (o.retryAfter == 0 || ra < o.retryAfter) {
 		o.retryAfter = ra
 	}
-	next = AfterBusy(chain, i, o.key, failover.CurrentPolicy(), o.urgent)
-	if len(next) == i+1 {
-		return next, o.BusyError()
-	}
-	return next, nil
+	return AfterBusy(chain, i, o.key, failover.CurrentPolicy(), o.urgent), nil
 }
 
 // RetryAfterOf is the parsed Retry-After of a status answer (0 = none) —
@@ -128,10 +125,12 @@ func RetryAfterOf(err error) time.Duration {
 	return 0
 }
 
-// Exhausted is the error a walk that ran out of rows ends with: the
-// peer-busy refusal (BusyError) when every failure was busy or loop and at
-// least one was busy — the request may be served once a peer has room —,
-// else walkErr, the walker's own error as before.
+// Exhausted is the error a walk that ran out of rows ends with — also when a
+// busy answer left nothing to go on to: the peer-busy refusal (BusyError)
+// when every failure was busy or loop and at least one was busy — the
+// request may be served once a peer has room —, else walkErr, the walker's
+// own error as before (a failure about a row's health was among them,
+// wherever it stood).
 func (o *Onward) Exhausted(walkErr error) error {
 	if o.busy != nil && o.quiet {
 		return o.BusyError()

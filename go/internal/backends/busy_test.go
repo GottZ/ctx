@@ -93,8 +93,8 @@ func busyAnswer(retryAfter time.Duration) error {
 }
 
 // Onward: after busy the walk goes on over what the rule keeps; with nothing
-// kept it ends with the peer-busy refusal — an admission error, a rejection,
-// the smallest Retry-After the busy peers named.
+// kept it runs out and ends with the peer-busy refusal — an admission error,
+// a rejection, the smallest Retry-After the busy peers named.
 func TestOnwardAfterBusy(t *testing.T) {
 	failover.SetPolicySource(nil) // the default: ctx
 	chain := []Backend{
@@ -107,12 +107,14 @@ func TestOnwardAfterBusy(t *testing.T) {
 	if stop != nil || !slices.Equal(names(next), []string{"peer-a", "peer-b"}) {
 		t.Fatalf("after the first busy peer: rest %v, stop %v — want [peer-a peer-b], go on", names(next), stop)
 	}
-	_, stop = on.After(next, 1, Classify(busyAnswer(3*time.Second), ProviderCtx), busyAnswer(3*time.Second))
+	next, stop = on.After(next, 1, Classify(busyAnswer(3*time.Second), ProviderCtx), busyAnswer(3*time.Second))
+	if stop != nil || len(next) != 2 {
+		t.Fatalf("every peer busy, nothing kept: rest %v, stop %v — want the walk to run out (no rest, no stop)", names(next), stop)
+	}
+	stop = on.Exhausted(errors.New("walker's own error"))
 	var ae *dispatch.AdmissionError
 	var re *dispatch.RejectionError
 	switch {
-	case stop == nil:
-		t.Fatal("every peer busy, nothing kept: the walk went on")
 	case !errors.As(stop, &ae) || !errors.Is(stop, dispatch.ErrPeerBusy) || !dispatch.IsRejection(stop):
 		t.Fatalf("stop %v: want an admission error, a rejection, ErrPeerBusy", stop)
 	case !errors.As(stop, &re) || re.RetryAfter != 3*time.Second:
@@ -136,6 +138,52 @@ func TestOnwardAfterBusy(t *testing.T) {
 	_, _ = on.After(chain, 1, ClassGateway, &httpx.StatusError{Code: 503})
 	if err := on.Exhausted(own); !errors.Is(err, own) {
 		t.Fatalf("a gateway failure among the answers: %v, want the walker's own error", err)
+	}
+}
+
+// walkOutcomes runs a walk over chain the way every walker asks Onward —
+// After on each failed attempt (stop ends the walk), Exhausted when the rows
+// run out — with outcome per row name, and returns the walk's error.
+func walkOutcomes(on *Onward, chain []Backend, outcome map[string]error, own error) error {
+	for i := 0; i < len(chain); i++ {
+		err := outcome[chain[i].Name]
+		next, stop := on.After(chain, i, Classify(err, chain[i].ProviderClass), err)
+		if stop != nil {
+			return stop
+		}
+		chain = next
+	}
+	return on.Exhausted(own)
+}
+
+// The end of a walk does not depend on the order of its answers (the review
+// of F-W10, finding 11): with a failure about a row's health among them the
+// walk ends with the walker's own error — whether the busy peer answered
+// before or after it —, and with busy and loop answers only it ends with the
+// peer-busy refusal, wherever the busy answer stood.
+func TestOnwardEndsTheSameInEitherOrder(t *testing.T) {
+	failover.SetPolicySource(nil)
+	a, b := busyRow("peer-a", 80, ProviderCtx, LocalityLAN, "m"), busyRow("peer-b", 70, ProviderCtx, LocalityLAN, "m")
+	own := errors.New("walker's own error")
+	gateway := &httpx.StatusError{Code: 503}
+	loop := &httpx.StatusError{Code: 508, Body: `{"error":{"code":"federation_loop"}}`}
+	for _, tc := range []struct {
+		name      string
+		first     error
+		second    error
+		wantOwn   bool
+		wantStage string
+	}{
+		{"gateway, then busy", gateway, busyAnswer(time.Second), true, "own"},
+		{"busy, then gateway", busyAnswer(time.Second), gateway, true, "own"},
+		{"loop, then busy", loop, busyAnswer(time.Second), false, "refusal"},
+		{"busy, then loop", busyAnswer(time.Second), loop, false, "refusal"},
+	} {
+		err := walkOutcomes(NewOnward(RoleChat, dispatch.ClassInteractive), []Backend{a, b},
+			map[string]error{"peer-a": tc.first, "peer-b": tc.second}, own)
+		if tc.wantOwn != errors.Is(err, own) || tc.wantOwn == errors.Is(err, dispatch.ErrPeerBusy) {
+			t.Errorf("%s: the walk ended with %v, want the %s", tc.name, err, tc.wantStage)
+		}
 	}
 }
 
