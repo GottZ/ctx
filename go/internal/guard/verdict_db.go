@@ -13,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/GottZ/ctx/internal/blocktype"
+	"github.com/GottZ/ctx/internal/embedmigration"
 	"github.com/GottZ/ctx/internal/pgxdb"
 	"github.com/GottZ/ctx/internal/store"
 )
@@ -339,7 +340,7 @@ func VerdictCandidates(ctx context.Context, pool pgxdb.Beginner, set *blocktype.
 		exclude = []string{}
 	}
 	labels := set.GuardServingLabels()
-	return verdictNearest(ctx, pool, "guard: verdict candidates", id, labels, efSearch, func(tx pgx.Tx, vec, scope, _ string) (pgx.Rows, error) {
+	return verdictNearest(ctx, pool, "guard: verdict candidates", id, set.GuardServingModel(), labels, efSearch, func(tx pgx.Tx, vec, scope, _ string) (pgx.Rows, error) {
 		var live int64
 		if err := tx.QueryRow(ctx, verdictScopeLiveSQL, scope).Scan(&live); err != nil {
 			return nil, err
@@ -365,7 +366,7 @@ func VerdictCandidates(ctx context.Context, pool pgxdb.Beginner, set *blocktype.
 // (efSearch) and the index plan the batch pins (guardIndexPlanOn).
 func VerdictNeighbours(ctx context.Context, pool pgxdb.Beginner, set *blocktype.Set, id string, n, efSearch int) ([]VerdictNeighbour, error) {
 	labels := set.GuardServingLabels()
-	return verdictNearest(ctx, pool, "guard: verdict neighbours", id, labels, efSearch, func(tx pgx.Tx, vec, scope, typeName string) (pgx.Rows, error) {
+	return verdictNearest(ctx, pool, "guard: verdict neighbours", id, set.GuardServingModel(), labels, efSearch, func(tx pgx.Tx, vec, scope, typeName string) (pgx.Rows, error) {
 		if labels != nil {
 			return tx.Query(ctx, verdictNeighboursModelSQL, vec, id, scope, set.GuardCandidateTypes(), set.GuardSameScopeOnly(typeName), n, labels)
 		}
@@ -379,7 +380,11 @@ func VerdictNeighbours(ctx context.Context, pool pgxdb.Beginner, set *blocktype.
 // labels set (a pass bound to a serving model) the block's own vector must
 // carry one of them: one of another model has no neighbours in its space,
 // and the block is stale for this pass (ErrVerdictStale, issue #651 point 1).
-func verdictNearest(ctx context.Context, pool pgxdb.Beginner, at, id string, labels []string, efSearch int, query func(tx pgx.Tx, vec, scope, typeName string) (pgx.Rows, error)) ([]VerdictNeighbour, error) {
+// The serving model is read again after the block (whose read takes the lock
+// a swap's renames wait for, held to the end of this transaction): when it is
+// not model, the pass was bound before a swap, its floor and labels belong to
+// the other space, and the block is stale too (points 6 and 12).
+func verdictNearest(ctx context.Context, pool pgxdb.Beginner, at, id, model string, labels []string, efSearch int, query func(tx pgx.Tx, vec, scope, typeName string) (pgx.Rows, error)) ([]VerdictNeighbour, error) {
 	var out []VerdictNeighbour
 	err := pgxdb.WriteOpts(ctx, pool, pgx.TxOptions{IsoLevel: pgx.ReadCommitted, AccessMode: pgx.ReadOnly},
 		pgxdb.At(at), func(tx pgx.Tx) error {
@@ -389,6 +394,9 @@ func verdictNearest(ctx context.Context, pool pgxdb.Beginner, at, id string, lab
 				if errors.Is(err, pgx.ErrNoRows) {
 					return nil
 				}
+				return err
+			}
+			if err := servingUnmoved(ctx, tx, model); err != nil {
 				return err
 			}
 			if labels != nil && !slices.Contains(labels, label) {
@@ -463,6 +471,26 @@ type VerdictPlan struct {
 	Pairs []PairVerdict
 	// Archive is the index into Pairs of the pair that archives N, -1 for none.
 	Archive int
+	// Model is the serving model the pass was bound to when it read the
+	// candidates (blocktype.Set.GuardServingModel; "" = none named).
+	Model string
+}
+
+// servingUnmoved reads the serving model in tx and refuses with
+// ErrVerdictStale when it is not model — the one a verdict pass was bound to
+// ("" = none named): a swap moved the pointer since the binding, and what the
+// pass read or decided belongs to the other space (issue #651, points 6 and
+// 12). The caller has taken a lock on context_blocks first, which the swap's
+// renames wait for, so the answer holds to its commit.
+func servingUnmoved(ctx context.Context, tx pgx.Tx, model string) error {
+	now, err := embedmigration.ReadServingModel(ctx, tx)
+	if err != nil {
+		return fmt.Errorf("guard: verdict: serving model: %w", err)
+	}
+	if now != model {
+		return fmt.Errorf("%w: the serving model is %q now, the pass was bound to %q", ErrVerdictStale, now, model)
+	}
+	return nil
 }
 
 // ErrVerdictStale: the block no longer waits with the content the verdict was
@@ -568,6 +596,12 @@ func ApplyVerdict(ctx context.Context, pool interface {
 		}
 		if lockedScope != scope {
 			return ErrVerdictStale // moved between the two reads: the next pass decides in its new scope
+		}
+		// The plan was made in the space of plan.Model; a swap since makes it
+		// stale (issue #651, point 12). Read after the block's row lock,
+		// which a swap's renames wait for.
+		if err := servingUnmoved(ctx, tx, plan.Model); err != nil {
+			return err
 		}
 		// Every judged candidate as it was judged, in N's scope (review H3).
 		superseded := make([]bool, len(plan.Pairs))

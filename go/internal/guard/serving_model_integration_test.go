@@ -321,3 +321,54 @@ func TestGuardBatchRefusesATypeSetOfAnotherStamp(t *testing.T) {
 		t.Errorf("batch on the reloaded snapshot: %+v, want needs_review under the row's own 0.99 / 0.95", o)
 	}
 }
+
+// TestVerdictRefusesAPlanOfAnotherBinding (issue #651, points 6 and 12): the
+// verdict pass binds the serving model before a block and reads the
+// candidates and writes the verdict in transactions of their own; a swap in
+// between applied the old floor to cosines of the new space and wrote a plan
+// made in it. The candidate read and the write check the pointer against the
+// binding the pass made, in their own transaction after the lock a swap
+// waits for, and are stale when it moved.
+func TestVerdictRefusesAPlanOfAnotherBinding(t *testing.T) {
+	pool := testdb.SetupTestDB(t)
+	ctx := context.Background()
+	shipped := &embedmigration.Calibration{Guard: blocktype.ShippedGuardCalibration(), Source: "test"}
+	servingRegister(t, pool, "em-left", shipped)
+	servingRegister(t, pool, "em-serving", shipped)
+	servingSwitch(t, pool, "em-left")
+	at := time.Date(2026, 12, 17, 14, 0, 0, 0, time.UTC)
+	const (
+		n = "019f3651-0000-7000-9000-c00000000001"
+		c = "019f3651-0000-7000-9000-c00000000002"
+	)
+	emInsert(t, pool, c, "em-left", unitVec1024(800, 1), at, true)
+	emInsert(t, pool, n, "em-left", blendedVec1024(800, 801, 0.95, float32(math.Sqrt(1-0.95*0.95))), at.Add(time.Minute), false)
+	if _, err := pool.Exec(ctx, `UPDATE context_blocks SET guard_status = 'needs_review',
+		metadata = metadata || '{"guard_status":"needs_review","guard_checked_at":"2026-12-17T14:30:00Z"}' WHERE id = $1::uuid`, n); err != nil {
+		t.Fatal(err)
+	}
+	bound, err := guard.BindServing(ctx, pool, blocktype.NewRegistry().Snapshot())
+	if err != nil {
+		t.Fatal(err)
+	}
+	blocks, err := guard.LoadVerdictBlocks(ctx, pool, []string{n})
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan := guard.VerdictPlan{BlockID: n, Block: blocks[n].State(), ContentHash: blocks[n].ContentHash, Archive: -1, Model: bound.GuardServingModel()}
+
+	// The swap commits after the pass bound em-left.
+	servingSwitch(t, pool, "em-serving")
+	if _, err := pool.Exec(ctx, `UPDATE context_blocks SET embed_model = 'em-serving' WHERE id = ANY($1::uuid[])`, []string{n, c}); err != nil {
+		t.Fatal(err)
+	}
+	if cands, err := guard.VerdictCandidates(ctx, pool, bound, n, 5, 800, 400, 0.92, nil); !errors.Is(err, guard.ErrVerdictStale) {
+		t.Errorf("candidates read with the binding of before the swap = %+v, %v; want ErrVerdictStale", cands, err)
+	}
+	if _, err := guard.ApplyVerdict(ctx, pool, bound, plan); !errors.Is(err, guard.ErrVerdictStale) {
+		t.Errorf("a plan made under em-left written under em-serving: %v, want ErrVerdictStale", err)
+	}
+	if b := emRead(t, pool, n); b.status != "needs_review" {
+		t.Errorf("n after the refused write: %+v, want still waiting", b)
+	}
+}
