@@ -918,3 +918,79 @@ func TestAcquireAnyForeignBackgroundTakesTheAgingEscape(t *testing.T) {
 		})
 	}
 }
+
+// A foreign background waiter whose other target freed BEFORE it aged (the
+// independent review of F-W10, finding 2): no release follows on that
+// target, so no wake asks for it when the waiter passes
+// background_aging_after — the reaper's tick does (FA trigger (b),
+// dispatcher.go reapNow: with the escape armed every tick wakes every
+// target), as for the target's own aged head. Admitted there within one
+// reap interval (5 s) of aging, counted as an aged admission.
+func TestAcquireAnyForeignBackgroundAgedOnAnIdleTargetTakesTheReapTick(t *testing.T) {
+	const aging = 300 * time.Millisecond
+	s := DefaultSettings()
+	s.BackgroundAgingAfter = aging
+	d, _ := newTestDispatcher(t, s, slotsPolicy(map[string]int{testOrigin: 1, anyOriginB: 1}))
+	bg := func(o string) Request { return Request{Target: Target{Origin: o}, Class: ClassBackground, Role: "embed"} }
+	hA, _, err := d.Acquire(context.Background(), bg(testOrigin))
+	if err != nil {
+		t.Fatal(err)
+	}
+	hB, _, err := d.Acquire(context.Background(), bg(anyOriginB))
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := d.InteractiveArrived() // sustained demand: the herald holds background
+	defer done()
+	cands := bgCands(testOrigin, anyOriginB)
+	type res struct {
+		idx int
+		l   *Lease
+		err error
+	}
+	waitCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	got := make(chan res, 1)
+	start := time.Now()
+	go func() {
+		idx, l, _, err := d.AcquireAny(waitCtx, cands)
+		got <- res{idx, l, err}
+	}()
+	waitFor(t, "the waiter queued", func() bool {
+		return backgroundWaiting(d, testOrigin)+backgroundWaiting(d, anyOriginB) == 1
+	})
+	// Free the target the waiter is NOT queued on while it is still young.
+	other, keep, want := hB, hA, anyOriginB
+	if backgroundWaiting(d, anyOriginB) == 1 {
+		other, keep, want = hA, hB, testOrigin
+	}
+	defer keep.Release()
+	other.Release()
+	if time.Since(start) >= aging {
+		t.Skipf("the host took %v to free the other target, past the aging of %v: the case needs a free target before the waiter ages", time.Since(start), aging)
+	}
+	select {
+	case r := <-got:
+		if r.l != nil {
+			r.l.Release()
+		}
+		t.Fatalf("admitted on %s (err %v) before it aged, under interactive demand", originOf(cands, r.idx), r.err)
+	case <-time.After(aging - time.Since(start) + 100*time.Millisecond):
+	}
+	d.ReapForTest(time.Now()) // the reaper's tick
+	select {
+	case r := <-got:
+		if r.err != nil {
+			t.Fatal(r.err)
+		}
+		defer r.l.Release()
+		if originOf(cands, r.idx) != want {
+			t.Fatalf("admitted on %s, want %s (the free one)", originOf(cands, r.idx), want)
+		}
+		if !r.l.agedAdmit {
+			t.Fatal("the lease is not marked as an aged admission")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("the aged background waiter stayed queued after the reap tick while %s was free", want)
+	}
+}

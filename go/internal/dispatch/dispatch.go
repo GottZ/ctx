@@ -148,9 +148,11 @@ func (c Class) External() bool {
 // Urgent reports whether a person waits on a request of class c: the
 // in-house interactive class and the external class (XU); background and
 // external bulk do not, and neither does a value outside the class table
-// (fail-closed). The busy rule of a chain walk keys on it
-// (failover.Policy.Keeps): only an urgent walk may go on to rows beyond the
-// ctx peers after a busy answer.
+// (fail-closed). The zero value is ClassInteractive, so an empty Admission
+// reads as urgent; the busy rule never sees one, since every admission door
+// refuses a walk without an admitter before its first wire attempt (I-D1).
+// The busy rule of a chain walk keys on it (failover.Policy.Keeps): only an
+// urgent walk may go on to rows beyond the ctx peers after a busy answer.
 func (c Class) Urgent() bool {
 	return c == ClassInteractive || c == ClassExternal
 }
