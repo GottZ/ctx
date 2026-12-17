@@ -1,9 +1,9 @@
 {
   "manifest_version": 1,
   "generated_against": {
-    "migration_max": 201,
-    "migration_count": 89,
-    "migration_chain_sha256": "6fb52ade22963fee1a36130468fb2ff70b2d7ef297573355334e12f5cde8797b",
+    "migration_max": 202,
+    "migration_count": 90,
+    "migration_chain_sha256": "ff0cba63ddf020ff0dbed5895815b712d25b23d4a9dffec832f62da1a7ef4431",
     "pg_major": 18,
     "image": "pgvector-timescaledb:pg18"
   },
@@ -1671,6 +1671,18 @@
         {
           "name": "document_prefix",
           "type": "text",
+          "not_null": false,
+          "storage": "x"
+        },
+        {
+          "name": "serving",
+          "type": "boolean",
+          "not_null": true,
+          "storage": "p"
+        },
+        {
+          "name": "calibration",
+          "type": "jsonb",
           "not_null": false,
           "storage": "x"
         }
@@ -6163,6 +6175,9 @@
     },
     "uq_context_category_title_scope": {
       "def_hash": "e9e33e3c080e0e6827b109a512a902c9b0c3e107b095db96360e78fd34856494"
+    },
+    "uq_context_embed_models_serving": {
+      "def_hash": "c5222d29b79489aff2ba78e85b359fd1b922a463810eb7c8c227846451e7db62"
     },
     "uq_disable_profiles_scope_name": {
       "def_hash": "4b9cd6b34bb3bd4afa96eb95b3c99f8c4c70c9c8d72d5425aa3b93f2280562ab"

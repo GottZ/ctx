@@ -1,0 +1,76 @@
+-- =============================================================================
+-- 202_embed_model_serving_calibration.sql — the register names the model whose
+-- vectors the serving column holds (context_embed_models.serving), and a
+-- model carries the cosine values measured for it (calibration)
+-- Part of ctx by GottZ (https://github.com/GottZ/ctx)
+-- =============================================================================
+-- What. Every value ctx decides on by an absolute cosine (the duplicate
+-- guard's thresholds first) was measured on one embedding model and means
+-- nothing on another: the same pair of texts lies at 0.98 under one model and
+-- at 0.995 under the next. Until this migration no row said which model's
+-- vectors context_blocks.embedding holds — embedmigration.ServingModel derived
+-- it from the newest migration row, taking its from_model as true whenever the
+-- row was not done, also for a row that was aborted and whose from_model was
+-- never checked — and no row held a model's values.
+--
+-- (1) serving BOOLEAN NOT NULL DEFAULT false, at most one row true
+--     (uq_context_embed_models_serving, a unique index on a constant over the
+--     true rows). Written only by the two swap transactions of a re-embed
+--     migration (events.runConfirmSwapTx: to_model, runRollbackSwapTx:
+--     from_model), in the transaction that renames the columns, flips the
+--     backends' model_map and moves the migration's status — so the vectors,
+--     the backend that embeds new ones and the pointer change together and a
+--     reader sees all of them or none. Set here once, where the derivation of
+--     before names a model (the newest migration's to_model when it is done,
+--     its from_model otherwise). Without a migration row nothing says which
+--     model the column holds, and no row is set: ServingModel answers "not
+--     known" as before, and every value falls back to what the code ships
+--     (the values of qwen3-embedding-8b) — an installation that never
+--     migrated keeps exactly its behaviour. The first confirm sets it.
+-- (2) calibration JSONB, NULL = not calibrated: the cosine values measured for
+--     the model, validated by embedmigration.SetCalibration when written —
+--     {"guard": {"threshold_duplicate": d, "threshold_review": r,
+--                "types": {"<type>": {"threshold_duplicate": …, "threshold_review": …}}},
+--      "source": "<where the numbers come from>"}. The row of
+--     qwen3-embedding-8b gets the guard thresholds ctx shipped for it (0.98 /
+--     0.92, the 011 line; blocktype.DefaultThresholdDuplicate and
+--     DefaultThresholdReview): nothing changes for it. Another model has none
+--     until an operator writes them (docs/operations.md, migration 202); a
+--     re-embed migration does not confirm onto a model without them.
+--
+-- No row of context_blocks is touched. An older binary reads the register by
+-- column name and neither of the two new columns: it keeps working, derives
+-- the serving model as before and never writes the pointer — a cutover or
+-- rollback it confirms leaves the pointer on the model it replaced; the next
+-- binary of this line corrects nothing by itself (docs/operations.md,
+-- migration 202, has the statement). Its schema-contract check finds 202
+-- without a file (breaking drift): it starts in contract mode warn, not in
+-- enforce.
+-- =============================================================================
+
+SET LOCAL lock_timeout = '3s';
+
+ALTER TABLE context_embed_models
+    ADD COLUMN IF NOT EXISTS serving     BOOLEAN NOT NULL DEFAULT false,
+    ADD COLUMN IF NOT EXISTS calibration JSONB;
+
+ALTER TABLE context_embed_models DROP CONSTRAINT IF EXISTS chk_context_embed_models_calibration_object;
+ALTER TABLE context_embed_models ADD CONSTRAINT chk_context_embed_models_calibration_object
+    CHECK (calibration IS NULL OR jsonb_typeof(calibration) = 'object');
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_context_embed_models_serving
+    ON context_embed_models ((true)) WHERE serving;
+
+UPDATE context_embed_models
+   SET calibration = jsonb_build_object(
+         'guard', jsonb_build_object('threshold_duplicate', 0.98, 'threshold_review', 0.92),
+         'source', 'the guard thresholds ctx shipped for this model before migration 202 (the 011 line)')
+ WHERE model_key = 'qwen3-embedding-8b' AND calibration IS NULL;
+
+UPDATE context_embed_models
+   SET serving = true
+ WHERE NOT EXISTS (SELECT 1 FROM context_embed_models WHERE serving)
+   AND model_key = (SELECT CASE WHEN m.status = 'done' THEN m.to_model ELSE m.from_model END
+                      FROM context_embed_migrations m
+                     ORDER BY m.created_at DESC
+                     LIMIT 1);
