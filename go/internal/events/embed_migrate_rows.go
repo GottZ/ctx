@@ -71,7 +71,11 @@ type migrationRowCheck struct {
 	checked bool
 	wanted  bool     // served a block before its check
 	own     []string // blocks it stored before its check (never its own anchor)
-	misses  int
+	// parked: how many of own are archived (keepLiveOwn) — their vectors
+	// stand and stay excluded as anchors, but no lookup takes them, so they
+	// do not count toward the cap of accepts.
+	parked int
+	misses int
 }
 
 // migrationRowKey is a configuration: the row by id with what decides which
@@ -108,7 +112,7 @@ func (c *migrationRowChecks) accepts(migID string, b *backends.Backend, model st
 	defer c.mu.Unlock()
 	c.forMigration(migID)
 	r := c.row(b, model)
-	if r.checked || (c.none && b.Name == c.toBackend && len(r.own) < migrationRowOwnCap) {
+	if r.checked || (c.none && b.Name == c.toBackend && len(r.own)-r.parked < migrationRowOwnCap) {
 		return true
 	}
 	r.wanted = true
@@ -166,9 +170,8 @@ func (s *Scheduler) checkMigrationRows(ctx context.Context, router *dream.Router
 	c.none = false
 	c.mu.Unlock()
 	var toBackend string
-	var migrated int64
-	if err := s.pool.QueryRow(ctx, `SELECT to_backend, migrated_count FROM context_embed_migrations WHERE id = $1::uuid`, mig.ID).
-		Scan(&toBackend, &migrated); err != nil {
+	if err := s.pool.QueryRow(ctx, `SELECT to_backend FROM context_embed_migrations WHERE id = $1::uuid`, mig.ID).
+		Scan(&toBackend); err != nil {
 		slog.Warn("scheduler: embed migration row check: read the migration", "migration_id", mig.ID, "error", err)
 		return "", true
 	}
@@ -178,7 +181,12 @@ func (s *Scheduler) checkMigrationRows(ctx context.Context, router *dream.Router
 	anchors := c.anchors
 	c.mu.Unlock()
 	if !anchors {
-		exist, err := embedmigration.AnchorsExist(ctx, s.pool, mig.ToModel, migrated > 0)
+		// The whole table when the oldest blocks hold none: a migration that
+		// counted nothing yet (a reused abort, a cycle whose count was not
+		// written) can hold vectors past them, and only a read that saw none
+		// anywhere lets to_backend store unchecked (review of #650). It costs
+		// a scan in the cycles in which nothing is stored at all.
+		exist, err := embedmigration.AnchorsExist(ctx, s.pool, mig.ToModel, true)
 		if err != nil {
 			slog.Warn("scheduler: embed migration row check: anchors — nothing stores before its check this cycle", "migration_id", mig.ID, "error", err)
 			return "", true
@@ -242,11 +250,13 @@ func (s *Scheduler) checkMigrationRows(ctx context.Context, router *dream.Router
 
 // keepLiveOwn reconciles the records of the stores before a check with the
 // stored vectors: a block that no longer carries a vector of toModel (an
-// edit cleared it) leaves the record, a block that does stays in it — so the
-// cap of accepts counts what is stored, and a row is still never its own
-// anchor (issue #650: edits cleared all of to_backend's first vectors, no
-// check ran without a stored vector, and the full record refused every store,
-// also after a resume). A read that fails keeps the records as they are.
+// edit cleared it) leaves the record, a block that does stays in it — so a
+// row is still never its own anchor —, and an archived one, which no lookup
+// takes for an anchor while it is archived, stays without counting toward
+// the cap of accepts (issue #650: edits or archives took all of to_backend's
+// first vectors, no check ran without a stored vector, and the full record
+// refused every store, also after a resume). A read that fails keeps the
+// records as they are.
 func (c *migrationRowChecks) keepLiveOwn(ctx context.Context, q embedmigration.Querier, toModel string) {
 	c.mu.Lock()
 	var ids []string
@@ -257,21 +267,22 @@ func (c *migrationRowChecks) keepLiveOwn(ctx context.Context, q embedmigration.Q
 	if len(ids) == 0 {
 		return
 	}
-	rows, err := q.Query(ctx, `SELECT id::text FROM context_blocks
+	rows, err := q.Query(ctx, `SELECT id::text, is_archived FROM context_blocks
 		 WHERE id = ANY($1::uuid[]) AND embedding_next IS NOT NULL AND embed_model_next = $2`, ids, toModel)
 	if err != nil {
 		slog.Warn("scheduler: embed migration row check: read the first vectors", "error", err)
 		return
 	}
-	live := map[string]bool{}
+	live := map[string]bool{} // id → archived
 	for rows.Next() {
 		var id string
-		if err := rows.Scan(&id); err != nil {
+		var archived bool
+		if err := rows.Scan(&id, &archived); err != nil {
 			rows.Close()
 			slog.Warn("scheduler: embed migration row check: read the first vectors", "error", err)
 			return
 		}
-		live[id] = true
+		live[id] = archived
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
@@ -281,13 +292,16 @@ func (c *migrationRowChecks) keepLiveOwn(ctx context.Context, q embedmigration.Q
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for _, r := range c.rows {
-		kept := r.own[:0]
+		kept, parked := r.own[:0], 0
 		for _, id := range r.own {
-			if live[id] {
+			if archived, ok := live[id]; ok {
 				kept = append(kept, id)
+				if archived {
+					parked++
+				}
 			}
 		}
-		r.own = kept
+		r.own, r.parked = kept, parked
 	}
 }
 
@@ -386,8 +400,9 @@ func (s *Scheduler) checkMigrationRowOnAnchor(ctx context.Context, router *dream
 // empty, and to_backend, which stored everything before it, serves nothing
 // a restricted row cannot (review of #644) — is checked on its anchor first
 // and, passing, serves as the checked one. A reference whose embed of the
-// shared block fails on the wire leaves the check to the next one; the check
-// is unmade, with the last such failure, only when none completes it.
+// shared block fails on the wire, or whose own check cannot be made, leaves
+// the check to the next one; the check is unmade, with the last such
+// failure, only when none completes it.
 func (s *Scheduler) checkMigrationRowBeside(ctx context.Context, router *dream.Router, mig *embedmigration.Migration,
 	rows []backends.Backend, b backends.Backend, model, toBackend string) (rowSpaceVerdict, string) {
 	c := &s.migRows
@@ -414,6 +429,9 @@ func (s *Scheduler) checkMigrationRowBeside(ctx context.Context, router *dream.R
 				return verdict, detail
 			}
 			if !ok || verdict != rowSpaceSame {
+				if ok && detail != "" {
+					wireErr = q.Name + ": " + detail
+				}
 				continue
 			}
 			c.mu.Lock()

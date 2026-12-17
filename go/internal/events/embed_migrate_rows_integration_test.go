@@ -31,6 +31,7 @@ import (
 	"github.com/GottZ/ctx/internal/dispatch"
 	"github.com/GottZ/ctx/internal/dream"
 	"github.com/GottZ/ctx/internal/embed"
+	"github.com/GottZ/ctx/internal/embedmigration"
 	"github.com/GottZ/ctx/internal/store"
 	"github.com/GottZ/ctx/internal/testdb"
 	"github.com/jackc/pgx/v5"
@@ -599,6 +600,101 @@ func TestEmbedMigrateRowsAreCheckedAgainstTheStoredVectors(t *testing.T) {
 		st := readMigrationRow(t, pool, migID)
 		if st.Status != "paused" || st.LastErr == nil || !strings.Contains(*st.LastErr, "another space") {
 			t.Fatalf("status = %q, last_error = %v, want paused naming another space (to_backend compared with the block another configuration stored, not with its own restored one)", st.Status, st.LastErr)
+		}
+	})
+
+	// Review of point 4: archiving (not editing) every first vector left them
+	// in the record — their vectors stand, so they stay excluded as anchors —
+	// and they kept the cap full: nothing live was stored, no check ran, and
+	// every store waited until a restart. Archived first vectors stay in the
+	// record without counting toward the cap.
+	t.Run("archived_first_vectors_do_not_hold_the_cap", func(t *testing.T) {
+		defer resetMigrationFixture(t, pool)
+		migID := seedMigrationRow(t, pool, "running")
+		ids := make([]string, migrationRowOwnCap+4)
+		for i := range ids {
+			ids[i] = seedMigratableBlock(t, pool, fmt.Sprintf("arch-%03d", i), fmt.Sprintf("content %d", i), "internal", time.Duration(1000-i)*time.Minute)
+		}
+		a := newSpaceServer(t, 1, 0)
+		s := newSched()
+		r := router(embedNextPoolRow("embed-a", a.url, 100))
+		cycle(s, r, migrationRowOwnCap)
+		if _, err := pool.Exec(ctx, `UPDATE context_blocks SET is_archived = true WHERE id = ANY($1::uuid[])`, ids[:migrationRowOwnCap]); err != nil {
+			t.Fatal(err)
+		}
+		cycle(s, r, 2)
+		var live int64
+		if err := pool.QueryRow(ctx, `SELECT count(*) FROM context_blocks WHERE embedding_next IS NOT NULL AND NOT is_archived`).Scan(&live); err != nil {
+			t.Fatal(err)
+		}
+		if live == 0 {
+			t.Fatalf("live vectors after the first vectors were archived = 0, want to_backend storing again")
+		}
+		if st := readMigrationRow(t, pool, migID); st.Status == "paused" {
+			t.Errorf("paused: %v", st.LastErr)
+		}
+	})
+
+	// Review of point 2: a migration that counted nothing (migrated_count 0
+	// — a reused abort, a cycle whose count was not written) read only the
+	// oldest blocks; vectors stored past them went unseen, and to_backend at
+	// another address stored beside them unchecked. "Nothing stored" is read
+	// over the whole table when the oldest blocks hold none.
+	t.Run("vectors_past_the_oldest_blocks_are_seen_with_nothing_counted", func(t *testing.T) {
+		defer resetMigrationFixture(t, pool)
+		seedMigrationRow(t, pool, "running")
+		if _, err := pool.Exec(ctx, `INSERT INTO context_blocks (category, title, content, scope, is_archived, created_at, updated_at)
+			SELECT 'learnings', 'old-' || g, 'x', 'shared', true, now() - interval '3000 days' + g * interval '1 second', now()
+			  FROM generate_series(1, $1::int + 1) g`, embedmigration.AnchorWindow); err != nil {
+			t.Fatal(err)
+		}
+		stored := make([]float32, embed.TargetDims)
+		for i := range stored {
+			stored[i] = float32(math.Sin(float64(i)) + 0.01)
+		}
+		var ids []string
+		for i := 0; i < 6; i++ {
+			ids = append(ids, seedMigratableBlock(t, pool, fmt.Sprintf("past-window-%02d", i), fmt.Sprintf("content %d", i), "internal", time.Duration(100-i)*time.Minute))
+		}
+		for _, id := range ids[:2] {
+			if _, err := pool.Exec(ctx, `UPDATE context_blocks SET embedding_next = $2, embed_model_next = $3 WHERE id = $1::uuid`, id, pgvec.NewVector(stored), migToModel); err != nil {
+				t.Fatal(err)
+			}
+		}
+		cycle(newSched(), router(embedNextPoolRow("embed-a", newSpaceServer(t, 7, 0).url, 100)), 2)
+		if got, n := countNextEmbedded(t, pool), distinctNextVectors(t, pool); got != 2 || n != 1 {
+			t.Fatalf("stored %d in %d spaces, want 2 in 1 (to_backend at another address stores nothing before its check)", got, n)
+		}
+	})
+
+	// Review of point 5: a reference not yet checked whose own check failed on
+	// the wire left no trace; when every reference failed so, the pause named
+	// a missing block instead of the failure.
+	t.Run("a_reference_that_fails_its_own_check_is_named", func(t *testing.T) {
+		defer resetMigrationFixture(t, pool)
+		migID := seedMigrationRow(t, pool, "running")
+		for i := 0; i < 12; i++ {
+			sens := "internal"
+			if i >= 8 {
+				sens = "public"
+			}
+			seedMigratableBlock(t, pool, fmt.Sprintf("named-%02d", i), fmt.Sprintf("content %d", i), sens, time.Duration(100-i)*time.Minute)
+		}
+		cycle(newSched(), router(embedNextPoolRow("embed-a", newSpaceServer(t, 1, 0).url, 100)), 8) // the internal blocks, then the process ends
+		down := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			http.Error(w, "boom", http.StatusInternalServerError)
+		}))
+		defer down.Close()
+		rowC := embedNextPoolRow("embed-c", newSpaceServer(t, 1, 0).url, 300)
+		rowC.Trust = backends.TrustPublic
+		s := newSched()
+		r := router(embedNextPoolRow("embed-a", down.URL, 100), rowC)
+		for i := 0; i < migrationRowMisses+2; i++ {
+			cycle(s, r, 2)
+		}
+		st := readMigrationRow(t, pool, migID)
+		if st.Status != "paused" || st.LastErr == nil || !strings.Contains(*st.LastErr, "embed-a") || !strings.Contains(*st.LastErr, "500") {
+			t.Fatalf("status = %q, last_error = %v, want paused naming embed-a's failure", st.Status, st.LastErr)
 		}
 	})
 
