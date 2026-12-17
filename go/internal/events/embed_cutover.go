@@ -254,6 +254,11 @@ type EmbedRollbackResult struct {
 	// labeled != from_model after the rename back).
 	SweepCleared    int64
 	FlippedBackends []string
+	// Warnings name what the rollback could not set right and the operator
+	// has to (issue #651, point 15): from_model, the model that serves now,
+	// without a calibration that reads — the guard batch and the verdict pass
+	// decide nothing until one is written.
+	Warnings []string
 }
 
 // cutoverColumnRenames is the §4.8 (3) column choreography IN ORDER (the
@@ -1011,10 +1016,38 @@ func RollbackEmbedMigration(ctx context.Context, db *pgxpool.Pool, bpool *backen
 	if res.SweepCleared, err = sweepForeignServingVectors(ctx, db, row.fromModel); err != nil {
 		postErrs = append(postErrs, err)
 	}
+	if w, err := rollbackCalibrationWarning(ctx, db, row.fromModel); err != nil {
+		postErrs = append(postErrs, err)
+	} else if w != "" {
+		res.Warnings = append(res.Warnings, w)
+		slog.Warn("embed-cutover: rollback onto a model without calibration — the guard decides nothing until one is written",
+			"migration_id", migrationID, "from_model", row.fromModel, "warning", w)
+	}
 	slog.Warn("embed-cutover: ROLLED BACK — serving space restored",
 		"migration_id", migrationID, "from_model", row.fromModel,
 		"reason", reason, "sweep_cleared", res.SweepCleared)
 	return res, errors.Join(postErrs...)
+}
+
+// rollbackCalibrationWarning names a from_model without a calibration that
+// reads, after the rollback made it the serving model (issue #651, point 15):
+// the guard batch and the verdict pass decide nothing until one is written. A
+// rollback is the way back and is not refused for it — a model confirmed
+// onto by a binary before 202, or one whose calibration was removed by hand,
+// has none. "" when it has one.
+func rollbackCalibrationWarning(ctx context.Context, q embedmigration.Querier, fromModel string) (string, error) {
+	cal, err := embedmigration.ReadCalibration(ctx, q, fromModel)
+	switch {
+	case errors.Is(err, embedmigration.ErrCalibrationUnreadable):
+		return fmt.Sprintf("%s serves again, and its calibration does not read (%v): the guard decides nothing until it is written again "+
+			"(ctx admin embed-migration calibrate %s --file <calibration.json>; docs/operations.md, migration 202)", fromModel, err, fromModel), nil
+	case err != nil:
+		return "", fmt.Errorf("embed-cutover: rollback: calibration of from_model: %w", err)
+	case cal == nil:
+		return fmt.Sprintf("%s serves again and has no calibration: the guard decides nothing until one is written "+
+			"(ctx admin embed-migration calibrate %s --file <calibration.json>; docs/operations.md, migration 202)", fromModel, fromModel), nil
+	}
+	return "", nil
 }
 
 // rollbackPreflight runs every §4.10 fail-closed precondition read-only:
