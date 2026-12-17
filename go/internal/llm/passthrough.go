@@ -20,6 +20,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/GottZ/ctx/internal/backends"
@@ -970,12 +971,17 @@ func WalkChain(ctx context.Context, chain []backends.Backend, role string, acq A
 			slog.Error("llm: gateway walk refused before acquire", "role", role, "backend", b.Name, "error", err)
 			return nil, attempts, err
 		}
-		lease, runCtx, aerr := acquireStep(ctx, acq, &rules, acquired, chain, i, role, gatewayUsable(role, floored, floor), timeoutOf)
+		// One resolution per row and step: the timeout the admission was
+		// asked with is the one the wire attempt gets (WalkRules) — a
+		// time-remaining cap resolved again after a queue wait would hand
+		// the wire a shorter one than the lease hint.
+		resolved := newStepTimeouts(timeoutOf)
+		lease, runCtx, aerr := acquireStep(ctx, acq, &rules, acquired, chain, i, role, gatewayUsable(role, floored, floor), resolved.of)
 		if aerr != nil {
 			return nil, attempts, aerr
 		}
 		b = &chain[i] // the member the choice admitted (acquireStep)
-		timeout := timeoutOf(b)
+		timeout := resolved.of(b)
 		acquired = true
 		waitMs := lease.WaitDur().Milliseconds()
 
@@ -1023,6 +1029,37 @@ func WalkChain(ctx context.Context, chain []backends.Backend, role string, acq A
 		return nil, attempts, fmt.Errorf("llm: no chain backend serves role %q", role)
 	}
 	return nil, attempts, onward.Exhausted(fmt.Errorf("llm: chain exhausted for role %q: %w", role, lastErr))
+}
+
+// stepTimeouts resolves each row's timeout once for one step of the gateway
+// walk: the admission (every candidate of the step's group) and the wire
+// attempt of the admitted row read the same value. Rows are told apart by
+// ID, name and host (a hand-built chain may leave the ID empty); the step's
+// choice may move the admitted row within the chain, so its address is no
+// key. Safe for a dispatcher that resolves from another goroutine.
+type stepTimeouts struct {
+	resolve func(*backends.Backend) time.Duration
+	mu      sync.Mutex
+	got     map[stepRowKey]time.Duration
+}
+
+type stepRowKey struct{ id, name, host string }
+
+func newStepTimeouts(resolve func(*backends.Backend) time.Duration) *stepTimeouts {
+	return &stepTimeouts{resolve: resolve, got: map[stepRowKey]time.Duration{}}
+}
+
+// of is the timeout of b for this step: the first resolution, every time.
+func (s *stepTimeouts) of(b *backends.Backend) time.Duration {
+	k := stepRowKey{b.ID, b.Name, b.Host}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if t, ok := s.got[k]; ok {
+		return t
+	}
+	t := s.resolve(b)
+	s.got[k] = t
+	return t
 }
 
 // logSafeError is the log form of a gateway attempt error (design/02 B20):
