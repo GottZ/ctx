@@ -261,7 +261,7 @@ func (s *Scheduler) rootPresent(rows []backends.Backend) (string, bool) {
 	for i := range rows {
 		if rows[i].Name == c.toBackend {
 			return fmt.Sprintf("model guard: the first vectors of the migration come from its to_backend %s, which has supplied none for %d cycles while other rows wait "+
-				"(a lower priority or a later name than the rows that serve, its trust, a disable profile, a cooldown or a failing endpoint keeps it from the blocks) — "+
+				"(a lower priority than the rows that serve, its trust, a disable profile, a cooldown or a failing endpoint keeps it from the blocks) — "+
 				"the other rows are checked against what it stored; let it serve the first blocks, then resume",
 				c.toBackend, misses), false
 		}

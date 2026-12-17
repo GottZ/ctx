@@ -301,8 +301,11 @@ func TestEmbedMigrateRowsAreCheckedAgainstTheStoredVectors(t *testing.T) {
 		seedBlocks(2)
 		x, a := newSpaceServer(t, 1, 0), newSpaceServer(t, 1, 0)
 		s := newSched()
-		// equal priority: embed-0 sorts before embed-a (to_backend) and heads the chain
-		r := router(embedNextPoolRow("embed-0", x.url, 100), embedNextPoolRow("embed-a", a.url, 100))
+		// embed-a (to_backend) is among the rows but below embed-0, which heads
+		// the chain and takes every block. Not at equal priority: rows of one
+		// priority and one embed_next model share the load since #646, and
+		// to_backend would serve its share.
+		r := router(embedNextPoolRow("embed-0", x.url, 200), embedNextPoolRow("embed-a", a.url, 100))
 		for i := 0; i < migrationRowMisses+1; i++ {
 			cycle(s, r, 2)
 		}
