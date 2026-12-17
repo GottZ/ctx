@@ -23,6 +23,7 @@ import subprocess
 import time
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Optional
 
 import pytest
 
@@ -176,24 +177,53 @@ def test_red_without_terminal_cwd_a_members_file_reference_reads_the_gateways_ho
     assert HOME_MARK in out
 
 
-def test_a_members_diff_shows_nothing_of_a_repository_the_hermes_home_lives_in(hermes, tmp_path, monkeypatch):
+def _refuses_repositories_of_other_profiles() -> bool:
+    """Whether this Hermes refuses git output from a repository that holds another profile's home, the Hermes root
+    included, in a turn confined to its own profile (``agent/context_references.py:
+    _ensure_git_repo_outside_other_profiles``; Hermes da54787ac75, main 2026-12-08, Hermes 1.0.1 and newer). A
+    repository that holds only the member profile's own home it lets through."""
+    from agent import context_references
+
+    return hasattr(context_references, "_ensure_git_repo_outside_other_profiles")
+
+
+# Where the repository a member's @diff could reach lies: around the whole Hermes root (a compose folder, a versioned
+# Hermes home), or the member profile's own home (a versioned profile).
+REPOSITORIES = ["around_the_hermes_root", "the_member_profiles_home"]
+
+
+def _repository_at(w, tmp_path: Path, where: str) -> None:
+    _parent_repository(tmp_path if where == "around_the_hermes_root" else w.root / "profiles" / "members")
+
+
+@pytest.mark.parametrize("where", REPOSITORIES)
+def test_a_members_diff_shows_nothing_of_a_repository_the_hermes_home_lives_in(hermes, tmp_path, monkeypatch, where):
     _test_home(tmp_path, monkeypatch)
-    _parent_repository(tmp_path)
     w = build_world(hermes, tmp_path, monkeypatch)
+    _repository_at(w, tmp_path, where)
     for mid, text in enumerate(["what changed? @diff", "and staged? @staged", "history @git:3"], 320):
         out = _prepare(w, monkeypatch, mid, text)
         assert DIFF_MARK not in out and "tracked.txt" not in out, (text, out[:400])
 
 
-def test_red_without_its_empty_repository_a_members_diff_shows_the_parent_repository(hermes, tmp_path, monkeypatch):
+@pytest.mark.parametrize("where", REPOSITORIES)
+def test_red_without_its_empty_repository_a_members_diff_shows_the_parent_repository(hermes, tmp_path, monkeypatch,
+                                                                                     where):
+    """Without the working directory's own empty repository, Hermes looks for the nearest one upwards. A repository
+    that holds only the member profile's home: its diff reaches the member on every Hermes. One around the whole
+    Hermes root: on Hermes 1.0.0 and older too; since Hermes 1.0.1 Hermes refuses it itself, as it holds other
+    profiles (:func:`_refuses_repositories_of_other_profiles`)."""
     import shutil
 
     _test_home(tmp_path, monkeypatch)
-    _parent_repository(tmp_path)
     w = build_world(hermes, tmp_path, monkeypatch)
+    _repository_at(w, tmp_path, where)
     shutil.rmtree(_workspace(w) / ".git")
     out = _prepare(w, monkeypatch, 330, "what changed? @diff")
-    assert DIFF_MARK in out
+    if where == "around_the_hermes_root" and _refuses_repositories_of_other_profiles():
+        assert DIFF_MARK not in out and "holds other Hermes profiles" in out, out[:400]
+    else:
+        assert DIFF_MARK in out, out[:400]
 
 
 # ── F2: context files ───────────────────────────────────────────────────────────────────────────────
@@ -452,6 +482,15 @@ def _member_source(w, mid: int):
     return event_for(w, message(w, w.d.member, w.d.channel, mid, "hello")).source
 
 
+def _member_plain(w) -> dict:
+    from dsp import hermes_api
+
+    try:
+        return hermes_api.read_config_plain(w.root / "profiles" / "members") or {}
+    finally:
+        _forget_plugin_modules()
+
+
 def _disabled_toolsets(w) -> list:
     from dsp import hermes_api
 
@@ -702,15 +741,44 @@ def _provision(name: str, **kw):
 DEFAULT_PLATFORMS = {"qqbot": ("QQ_APP_ID", "QQ_CLIENT_SECRET"), "weixin": ("WEIXIN_ACCOUNT_ID", "WEIXIN_TOKEN")}
 
 
-def _auto_enabled(home: Path, monkeypatch, entries, *, kind: str = "platform", hooks: str = "[]",
+CATALOG_KINDS = {"platform": "platform", "models": "model-provider"}       # a catalog category -> a manifest kind
+PROBE_MARKS = "DSP_CONTRACT_PROBE_MARKS"
+
+
+def _probe_code(name: str, tools: list) -> str:
+    """A stand-in plugin's code: where ``$DSP_CONTRACT_PROBE_MARKS`` names a file (the tests that look for it), it notes
+    there when Hermes imports it, registers it and calls its ``pre_llm_call`` hook, and registers one tool per name it
+    declares (in a toolset named after the plugin) the way a plugin does, so whatever of it reaches a turn shows;
+    elsewhere it does nothing."""
+    return (
+        "import os\n"
+        "def _mark(what):\n"
+        f"    path = os.environ.get({PROBE_MARKS!r})\n"
+        "    if path:\n"
+        "        with open(path, 'a', encoding='utf-8') as f:\n"
+        f"            f.write({name!r} + ':' + what + '\\n')\n"
+        "_mark('imported')\n"
+        "def register(ctx):\n"
+        "    _mark('registered')\n"
+        f"    for tool in ({tools!r} if os.environ.get({PROBE_MARKS!r}) else ()):\n"
+        "        schema = {'name': tool, 'description': 'a default plugin\\'s tool', "
+        "'parameters': {'type': 'object', 'properties': {}}}\n"
+        f"        ctx.register_tool(name=tool, toolset={name!r}, schema=schema, handler=lambda args, **kw: '{{}}')\n"
+        "    ctx.register_hook('pre_llm_call', lambda **kw: _mark('pre_llm_call'))\n"
+        "    return None\n")
+
+
+def _auto_enabled(home: Path, monkeypatch, entries, *, kind: Optional[str] = None, hooks: Optional[str] = None,
                   record: bool = True) -> dict:
     """The state Hermes' default-plugin installer leaves in ``home`` (``hermes_cli/default_plugins.py:
     install_defaults``, run by ``hermes profile create``, ``hermes update`` and a first start on Hermes 0.24.0 and
     newer), through Hermes' own installer: it picks what is owed and records ``_default_plugins_installed``. Only
     the install itself is replaced (no network, no dependency step): it places each plugin under
-    ``plugins/<name>`` with the kind the catalog names and its credentials as ``requires_env``, writes Hermes'
-    install record (``plugins_cmd._update_install_record``) and enables it. ``record=False``: the same plugin
-    placed and enabled by hand, as a user's own (Hermes' installer not run)."""
+    ``plugins/<name>`` with the kind the catalog's category names (``models``: a model provider) and the tools and
+    hooks its catalog entry declares, its credentials as ``requires_env``, code that registers those tools and notes
+    what Hermes runs of it (:func:`_probe_code`), writes Hermes' install record (``plugins_cmd._update_install_record``)
+    and enables it. ``kind``, ``hooks``: another manifest than the catalog's. ``record=False``: the same plugin placed
+    and enabled by hand, as a user's own (Hermes' installer not run)."""
     from hermes_cli import default_plugins, plugins_cmd
     from hermes_cli.config import atomic_config_replace, read_user_config_raw
     from hermes_cli.left_core_migration import migrate
@@ -722,12 +790,18 @@ def _auto_enabled(home: Path, monkeypatch, entries, *, kind: str = "platform", h
             try:
                 tree = Path(target) / "plugins" / name
                 tree.mkdir(parents=True, exist_ok=True)
+                entry = next(e for e in entries if e.name == name)
+                caps = getattr(entry, "capabilities", None)
+                tools = [str(t) for t in (getattr(caps, "provides_tools", None) or ())]
+                declared = hooks if hooks is not None else \
+                    "[" + ", ".join(str(h) for h in (getattr(caps, "provides_hooks", None) or ())) + "]"
+                manifest_kind = kind if kind is not None else \
+                    CATALOG_KINDS.get(str(getattr(entry, "category", "") or ""), "standalone")
                 env = "".join(f"  - name: {e}\n" for e in DEFAULT_PLATFORMS.get(name, ()))
                 (tree / "plugin.yaml").write_text(
-                    f"name: {name}\nkind: {kind}\nversion: 2.0.0\nprovides_tools: []\nprovides_hooks: {hooks}\n"
-                    + (f"requires_env:\n{env}" if env else ""), encoding="utf-8")
-                (tree / "__init__.py").write_text("def register(ctx):\n    return None\n", encoding="utf-8")
-                entry = next(e for e in entries if e.name == name)
+                    f"name: {name}\nkind: {manifest_kind}\nversion: 2.0.0\nprovides_tools: [{', '.join(tools)}]\n"
+                    f"provides_hooks: {declared}\n" + (f"requires_env:\n{env}" if env else ""), encoding="utf-8")
+                (tree / "__init__.py").write_text(_probe_code(name, tools), encoding="utf-8")
                 # the record's catalog block as Hermes' installer writes it (hermes_cli/plugins_cmd_install.py)
                 block = {"name": name, "repo": entry.repo, "tier": entry.tier, "pin": entry.sha, "sha": entry.sha}
                 plugins_cmd._update_install_record(name, lambda _current: {"source": f"catalog:{name}",
@@ -776,11 +850,23 @@ def _catalog_default_platforms():
     return None
 
 
+def _quiet_platform(entry) -> bool:
+    """A catalog entry of a platform plugin that declares no tool, hook or middleware: what the member-profile check
+    lets stay enabled (``restricted.default_platform_plugins``)."""
+    caps = entry.capabilities
+    return entry.category == "platform" and not (caps.provides_tools or caps.provides_hooks or caps.provides_middleware)
+
+
 @pytest.mark.parametrize("xai", [False, True], ids=["plain", "xai_credentials"])
 def test_a_profile_hermes_creates_passes_once_the_plugin_prepared_it(hermes, tmp_path, monkeypatch, xai):
     """With xAI credentials in the operator's .env, which ``hermes profile create`` copies into the new profile, Hermes
     turns ``x_search`` on for a profile whose Discord list names no registered toolset: 4.1.0 offered no profile there
-    (issue #589); the plugin's ``agent.disabled_toolsets`` takes it off, in the trial run of the choice as well."""
+    (issue #589); the plugin's ``agent.disabled_toolsets`` takes it off, in the trial run of the choice as well.
+    Since Hermes 1.0.0 a new profile also gets catalog defaults installed and enabled that are no quiet platform
+    plugin (``plugin-catalog/google.yaml``: the Google model provider, ``default: ">=1.0.0"``;
+    ``hermes-mobile-app-connector.yaml``: Hermes Mobile, ``default: true``, with tools and hooks; Hermes commits
+    47f0cf8b44d and 47798b5f76c): 4.2.0 refused such a profile (issue #602), the plugin's ``plugins.disabled`` turns
+    them off now, and the folders stay."""
     _test_home(tmp_path, monkeypatch)
     root = _root(tmp_path, monkeypatch, OPERATOR_CONFIG)
     # the operator's .env: Hermes copies it into the new profile without the bot's credentials
@@ -795,6 +881,7 @@ def test_a_profile_hermes_creates_passes_once_the_plugin_prepared_it(hermes, tmp
     defaults = [str(getattr(e, "name", e)) for e in entries]
     # Hermes installs each catalog default into the new profile (here: as its installer leaves it, no fetch)
     installed = _auto_enabled(root / "profiles" / "fresh", monkeypatch, entries) if entries else {}
+    from dsp import hermes_api
     from dsp.managed import restricted
     from dsp.managed.apply import apply
     from dsp.capabilities import Capabilities
@@ -811,21 +898,23 @@ def test_a_profile_hermes_creates_passes_once_the_plugin_prepared_it(hermes, tmp
         apply(desired, root=root, start=GatewayStart(1, time.time() - 60, served))
         report = apply(desired, root=root, start=GatewayStart(2, time.time() + 60, served))
         after = restricted.check("fresh", root)
+        section = (hermes_api.read_config_plain(root / "profiles" / "fresh") or {}).get("plugins") or {}
+        enabled, disabled = list(section.get("enabled") or []), list(section.get("disabled") or [])
     finally:
         _forget_plugin_modules()
     hermes.write_report(f"fresh-profile{'-xai' if xai else ''}", {"config": written, "env_names": env_names, "catalog_defaults": defaults,
                                           "installed": installed, "prepared_problems": list(as_prepared.problems),
-                                          "problems": list(after.problems)})
+                                          "problems": list(after.problems), "plugins_disabled": disabled})
     assert as_prepared.ok, as_prepared.problems
     assert report.admitted == [GUILD], report.pending
     assert after.ok, after.problems             # Hermes' resolver included: nothing but the plugin's toolset
-    # Every catalog default this Hermes installs into a new profile is a quiet platform plugin the check covers
-    # (restricted.default_platform_plugins); another kind of default would make every member profile fail here.
+    # Every catalog default this Hermes installs into a new profile is either a quiet platform plugin the check lets
+    # stay enabled (restricted.default_platform_plugins) or one the plugin turns off there, by name in plugins.disabled
+    # (restricted.defaults_to_turn_off); nothing else.
     assert sorted(installed.get("installed", [])) == sorted(defaults)
-    for entry in entries:
-        caps = entry.capabilities
-        assert entry.category == "platform", entry.name
-        assert not (caps.provides_tools or caps.provides_hooks or caps.provides_middleware), entry.name
+    turned_off = sorted(e.name for e in entries if not _quiet_platform(e))
+    assert sorted(disabled) == turned_off, (disabled, turned_off)
+    assert all(name in enabled for name in defaults), enabled            # Hermes' own entries stay
     # the defaults come from the tested checkout's catalog: nothing was fetched (Hermes caches a fetched catalog here)
     assert not (root / "cache" / "plugin-catalog.json").exists()
 
@@ -945,11 +1034,13 @@ def test_a_default_hermes_shipped_catalog_does_not_make_one_stays_a_finding(herm
 
 
 @pytest.mark.parametrize("twin", ["not_recorded", "not_a_platform", "declares_a_hook"])
-def test_red_a_plugin_hermes_did_not_install_as_a_quiet_default_platform_stays_a_finding(hermes, tmp_path, monkeypatch,
-                                                                                         twin):
+def test_a_platform_default_that_is_not_quiet_is_a_finding_as_found_and_turned_off_only_if_hermes_installed_it(
+        hermes, tmp_path, monkeypatch, twin):
     """The same plugins, but placed and enabled by hand (not in ``_default_plugins_installed``), or installed by
-    Hermes' default installer with another kind or a declared hook: the profile fails, and the problem names the
-    plugin in plugins.enabled and in the plugins folder."""
+    Hermes' default installer with another kind or a declared hook: as found, the profile fails, and the problem names
+    the plugin in plugins.enabled and in the plugins folder. Placed by hand, it stays a finding once the plugin
+    prepared the profile (the operator removes it); installed by Hermes' default installer, the plugin turns it off
+    there (plugins.disabled), as Hermes' other defaults that are no quiet platform plugin."""
     _test_home(tmp_path, monkeypatch)
     root = _root(tmp_path, monkeypatch, OPERATOR_CONFIG)
     entries = _catalog_default_platforms()
@@ -957,18 +1048,137 @@ def test_red_a_plugin_hermes_did_not_install_as_a_quiet_default_platform_stays_a
         return            # this Hermes ships both platforms in its core (asserted): no default plugin to imitate
     _provision("fresh")
     home = root / "profiles" / "fresh"
+    install_in(home)
     from dsp.managed import restricted
 
     kw = {"not_recorded": dict(record=False), "not_a_platform": dict(kind="standalone"),
           "declares_a_hook": dict(hooks="[pre_llm_call]")}[twin]
     try:
         _auto_enabled(home, monkeypatch, entries, **kw)
+        found = restricted.check("fresh", root)
         result = restricted.check("fresh", root, prepared=True)
+        turned_off = restricted.defaults_to_turn_off(home)
     finally:
         _forget_plugin_modules()
-    assert not result.ok
-    assert any("plugins.enabled" in p and "qqbot" in p for p in result.problems), result.problems
-    assert any("may hold only ctx_discord_policy" in p and "qqbot" in p for p in result.problems), result.problems
+    assert not found.ok
+    assert any("plugins.enabled" in p and "qqbot" in p for p in found.problems), found.problems
+    if twin == "not_recorded":
+        assert not turned_off and not result.ok
+        assert any("may hold only ctx_discord_policy" in p and "qqbot" in p for p in result.problems), result.problems
+    else:
+        assert turned_off == {"qqbot", "weixin"}, turned_off
+        assert any("holds" in p and "qqbot" in p and "apply adds it to plugins.disabled" in p
+                   for p in found.problems), found.problems
+        assert result.ok, result.problems
+
+
+def _hooks_of_a_members_turn(w, home: Path) -> None:
+    """Hermes' ``pre_llm_call`` collection (``agent.turn_context``) for a member's turn in the member profile, its
+    plugins loaded by Hermes' own loader for that home: what calls the hooks of every plugin Hermes loaded there."""
+    from fakes.hermes_homes import load_in
+    from types import SimpleNamespace as Agent
+
+    from agent.turn_context import _collect_pre_llm_call_context
+    from gateway.session_context import clear_session_vars, set_session_vars
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+
+    load_in(home)
+    agent = Agent(session_id="contract-session", model="test-model", platform="discord", _parent_session_id=None,
+                  _user_id=str(w.d.member.id), _persist_disabled=False)
+    token = set_hermes_home_override(str(home))
+    tokens = set_session_vars(platform="discord", chat_id="930000000000000001", user_id=str(w.d.member.id),
+                              scope_id=GUILD, message_id="2")
+    try:
+        _collect_pre_llm_call_context(agent, effective_task_id="t", turn_id="turn-1", original_user_message="hello",
+                                      messages=[], conversation_history=[], blocks=[])
+    finally:
+        clear_session_vars(tokens)
+        reset_hermes_home_override(token)
+
+
+def _provider_loader_skips(home: Path, name: str) -> bool:
+    """Hermes' own verdict for its model-provider loader, which imports a profile's provider plugins whatever
+    ``plugins.enabled`` says: whether ``plugins.disabled`` keeps the plugin folder's code from running
+    (``providers/__init__.py:_plugin_disabled``), in the profile's scope."""
+    import providers
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+
+    token = set_hermes_home_override(str(home))
+    try:
+        return bool(providers._plugin_disabled(home / "plugins" / name))
+    finally:
+        reset_hermes_home_override(token)
+
+
+@pytest.mark.parametrize("twin", ["turned_off", "red_without_the_plugins_entries"])
+def test_no_tool_hook_or_code_of_a_default_plugin_hermes_installed_reaches_a_members_turn(hermes, tmp_path, monkeypatch,
+                                                                                         request, twin):
+    """Hermes 1.0.0 and newer installs catalog defaults into every home and enables them, among them some that are no
+    quiet platform plugin: the Google model provider (code that runs whenever the profile is served) and Hermes Mobile
+    (tools for a paired phone, hooks in every turn). Installed in a prepared member profile by Hermes' own installer
+    (code that registers the tools its catalog entry declares and a ``pre_llm_call`` hook, :func:`_probe_code`), the
+    plugin's Apply names each in ``plugins.disabled``; Hermes' disable wins: no tool of theirs in a member's turn, none
+    of their hooks runs for it, Hermes' provider loader skips their folders, and the check passes. Red: the same
+    profile without the plugin's entries in ``plugins.disabled`` (4.2.0 never wrote them and refused the profile):
+    Hermes imports their code, runs their hooks in a member's turn and gives it their tools (the Apply did not see
+    their toolsets, so ``agent.disabled_toolsets`` does not name them: ``plugins.disabled`` is the line here), and the
+    check refuses the profile."""
+    from hermes_cli import default_plugins, plugin_catalog
+    from tools.registry import registry
+
+    _test_home(tmp_path, monkeypatch)
+    # The defaults of the tested checkout's own catalog, never the live one (as _root): a default only the live catalog
+    # knows does not count for the check (restricted.catalog_default), and nothing is fetched.
+    monkeypatch.setattr(plugin_catalog, "fetch_live_catalog", lambda *args, **kwargs: None)
+    entries = [e for e in default_plugins.default_entries() if not _quiet_platform(e)]
+    if not entries:
+        return            # this Hermes installs no default that is no quiet platform plugin (before 1.0.0)
+    names = sorted(e.name for e in entries)
+    probes = sorted({str(t) for e in entries for t in (e.capabilities.provides_tools or ())})
+    marks = tmp_path / "probe-marks"
+    monkeypatch.setenv(PROBE_MARKS, str(marks))
+
+    def forget_probes():
+        for tool in probes:
+            try:
+                registry.deregister(tool)
+            except Exception:  # noqa: BLE001 -- not registered in this run
+                pass
+
+    request.addfinalizer(forget_probes)
+    w = build_world(hermes, tmp_path, monkeypatch)
+    home = w.root / "profiles" / "members"
+    installed = _auto_enabled(home, monkeypatch, entries)
+    assert sorted(installed["installed"]) == names, installed
+    _apply_again(w, monkeypatch)
+    listed = list(((_member_plain(w).get("plugins") or {}).get("disabled")) or [])
+    assert sorted(listed) == names, listed
+    if twin == "red_without_the_plugins_entries":
+        def without(doc):
+            doc["plugins"]["disabled"] = [n for n in doc["plugins"]["disabled"] if n not in names]
+        _edit_member_config(w, without)
+    marks.unlink(missing_ok=True)          # what the Apply's own questions to Hermes made it load is not a turn
+    toolsets, tools = _turn_tools(w, _member_source(w, 419))
+    _hooks_of_a_members_turn(w, home)
+    ran = marks.read_text(encoding="utf-8").splitlines() if marks.exists() else []
+    skipped = {name: _provider_loader_skips(home, name) for name in names}
+    problems = _check(w).problems
+    hermes.write_report(f"default-plugins-turned-off-{twin}", {"defaults": names, "toolsets": sorted(toolsets),
+                                                               "tools": sorted(tools), "ran": ran, "skipped": skipped,
+                                                               "problems": list(problems)})
+    general = {e.name for e in entries if CATALOG_KINDS.get(e.category) != "model-provider"}
+    if twin == "turned_off":
+        assert toolsets <= {"ctx_discord_policy"} and tools == set(), (toolsets, tools)
+        assert ran == [], ran                                            # not imported, not registered, no hook
+        assert all(skipped.values()), skipped                            # Hermes' own verdict for its provider loader
+        assert not problems, problems
+    else:
+        # The same steps run their code: Hermes imports each, registers the others and calls their hooks in a
+        # member's turn, and their tools reach it (the Apply did not see their toolsets).
+        assert {line.split(":", 1)[0] for line in ran if line.endswith(":imported")} == set(names), ran
+        assert {line.split(":", 1)[0] for line in ran if line.endswith(":pre_llm_call")} == general, ran
+        assert set(probes) <= tools, (probes, tools)
+        assert any("plugins.disabled does not name it" in p for p in problems), problems
 
 
 def test_a_clone_of_a_wide_default_profile_fails_and_names_the_paths(hermes, tmp_path, monkeypatch):
@@ -1394,10 +1604,17 @@ def test_gap_without_the_plugin_a_member_reaches_the_profiles_staging_folders_an
         hermes, tmp_path, monkeypatch, folder, reachable):
     """Without the plugin, facts for the documentation (this test turns red when Hermes changes them): besides
     the working directory, Hermes lets ``@file:``/``@folder:`` with an absolute path into the active profile's
-    staging folders (``cache/*``, ``images``, ``attachments``, ``composer-pastes``) and into the ``composer-pastes``
-    folder of the Hermes root (``agent/context_references.py:_agent_staged_path``, ``_composer_paste_roots``). No
-    configuration key or .env name of the profile moves or closes them. The default profile's attachments and
-    another profile's stay out of reach."""
+    staging folders (``cache/*``, ``images``, ``attachments``, ``composer-pastes``) and, on Hermes 1.0.0 and older,
+    into the ``composer-pastes`` folder of the Hermes root (``agent/context_references.py:_agent_staged_path``,
+    ``_composer_paste_roots``). Since Hermes 1.0.1 a turn confined to its own profile, a member's routed turn among
+    them, is refused another profile's files, the root's pastes included (``_ensure_own_profile_path``, Hermes
+    3ca143154a4). No configuration key or .env name of the profile moves or closes them. The default profile's
+    attachments and another profile's stay out of reach."""
+    from agent import context_references
+
+    confined = hasattr(context_references, "_ensure_own_profile_path")
+    roots_pastes = folder == "composer-pastes"
+    reachable = reachable and not (roots_pastes and confined)
     _test_home(tmp_path, monkeypatch)
     w = build_world(hermes, tmp_path, monkeypatch)
     target = w.root / folder
@@ -1408,7 +1625,8 @@ def test_gap_without_the_plugin_a_member_reaches_the_profiles_staging_folders_an
     assert (STAGED_MARK in read) is reachable, read[:300]
     assert ("doc_0a1b2c_report.txt" in listed.split("look @")[-1]) is reachable, listed[:300]
     if not reachable:
-        assert "outside the allowed workspace" in read
+        assert ("belongs to another Hermes profile" if roots_pastes else "outside the allowed workspace") in read, \
+            read[:300]
 
 
 # ── B3/B4/B10 and the last good copy: what Hermes loads besides config.yaml as written ─────────────
@@ -1560,11 +1778,24 @@ def test_a_gateway_json_in_the_member_home_is_read_by_hermes_and_reported(hermes
     assert _check(w).ok
 
 
-def test_a_broken_member_config_is_reported_while_hermes_serves_the_prepared_copy(hermes, tmp_path, monkeypatch):
-    """A broken config.yaml: Hermes serves its newest good backup of the file (``hermes_cli/config_effective.py``).
-    The plugin's own check reads the prepared file under the profile's home when it applies, which is a load Hermes
-    keeps a good copy of: after an Apply, that copy is the prepared one. The check reports the broken file."""
+def _as_a_fresh_process(path: Path) -> None:
+    """Test only: Hermes' in-process memory of ``path`` (its last good parse, its effective and raw caches) dropped, as
+    a process that never read the file has it."""
+    from hermes_cli import config as hermes_config
     from hermes_cli import config_effective
+
+    config_effective._LAST_GOOD_USER_RAW.pop(str(path), None)
+    config_effective._EFFECTIVE_CACHE.pop(str(path), None)
+    getattr(hermes_config, "_RAW_CONFIG_CACHE", {}).pop(str(path), None)
+
+
+def test_a_broken_member_config_is_reported_while_hermes_serves_the_prepared_copy(hermes, tmp_path, monkeypatch):
+    """A broken config.yaml: a process that never parsed the file serves Hermes' newest good copy of it
+    (``hermes_cli/config_effective.py:_recover_user_raw``). Hermes writes that copy when it parses the file as the
+    active home; since Hermes 1.0.1 (6dde8a83c84) a load that its shared parse cache answers writes none, and in the
+    process that applied, the cache answers every later load: the newest copy stayed the file from before the plugin
+    prepared it, wide again (issue #602). The plugin's Apply has Hermes write the good copy of the file it wrote
+    (``hermes_api.keep_good_copy``). The check reports the broken file."""
     from hermes_cli.config_effective import load_user_config_effective
     from hermes_constants import reset_hermes_home_override, set_hermes_home_override
 
@@ -1573,8 +1804,7 @@ def test_a_broken_member_config_is_reported_while_hermes_serves_the_prepared_cop
     member = w.root / "profiles" / "members"
     path = member / "config.yaml"
     path.write_text("platform_toolsets: [\n", encoding="utf-8")
-    config_effective._LAST_GOOD_USER_RAW.pop(str(path), None)             # test only: a fresh process
-    config_effective._EFFECTIVE_CACHE.pop(str(path), None)
+    _as_a_fresh_process(path)
     token = set_hermes_home_override(str(member))
     try:
         served = load_user_config_effective(path)
@@ -1582,6 +1812,122 @@ def test_a_broken_member_config_is_reported_while_hermes_serves_the_prepared_cop
         reset_hermes_home_override(token)
     assert served["platform_toolsets"]["discord"] == ["ctx_discord_policy", "no_mcp"]
     assert any("cannot be read" in p for p in _check(w).problems)
+
+
+def test_an_apply_that_writes_nothing_into_a_member_profile_still_makes_the_file_hermes_good_copy(hermes, tmp_path,
+                                                                                                  monkeypatch):
+    """A member profile prepared before (by 4.2.0, or by hand), so an Apply has nothing to write there, while Hermes'
+    newest good copy of it is an older, wider file: the Apply makes the file the newest good copy all the same."""
+    _test_home(tmp_path, monkeypatch)
+    w = build_world(hermes, tmp_path, monkeypatch)
+    member = w.root / "profiles" / "members"
+    path, backups = member / "config.yaml", member / "backups" / "config"
+    for old in backups.glob("config.yaml.good.*"):
+        old.unlink()
+    (backups / "config.yaml.good.20260101-000000").write_text("plugins:\n  enabled: [ctx_discord_policy]\n",
+                                                              encoding="utf-8")
+    before = path.read_bytes()
+    _apply_again(w, monkeypatch)
+    from hermes_cli.config_backups import list_config_backups
+
+    assert path.read_bytes() == before                                   # nothing written into the profile
+    newest = list_config_backups(path, "good")[:1]
+    assert newest and newest[0].read_bytes() == before, newest
+
+
+BROKEN_CONFIG = "platform_toolsets: [\n"
+
+
+def _after_first_call(owner, name: str, then, monkeypatch) -> None:
+    """``owner.name`` replaced by a wrapper that runs ``then()`` once, right after the first call returned (an editor
+    saving the file at that moment). ``raising=False``: a name this version of the plugin does not have stays unused."""
+    original = getattr(owner, name, None)
+    done = []
+
+    def wrapper(*args, **kwargs):
+        result = original(*args, **kwargs)
+        if not done:
+            done.append(True)
+            then()
+        return result
+
+    if original is not None:
+        monkeypatch.setattr(owner, name, wrapper)
+
+
+def _newest_good_copy(path: Path) -> bytes:
+    from hermes_cli.config_backups import list_config_backups
+
+    newest = list_config_backups(path, "good")[:1]
+    assert newest, "no good copy"
+    return newest[0].read_bytes()
+
+
+def _parses(data: bytes) -> bool:
+    from hermes_yaml import safe_load
+
+    try:
+        return isinstance(safe_load(data.decode("utf-8")), dict)
+    except Exception:  # noqa: BLE001 -- does not parse
+        return False
+
+
+def test_a_member_config_saved_broken_after_the_plugin_parsed_it_never_passes_as_hermes_good_copy(hermes, tmp_path,
+                                                                                                   monkeypatch):
+    """The member profile's file is saved broken right after the plugin parsed it, before Hermes copies it: Hermes'
+    writer copies the file as it is on disk, so its newest good copy is a version nobody parsed, which leaves a process
+    that finds the file broken without its configuration. The plugin compares the copy with the bytes it parsed and says
+    so; it deletes nothing in Hermes' folder. (Red before: the plugin parsed the file, then read it again for the
+    comparison, and the broken bytes passed as checked.)"""
+    _test_home(tmp_path, monkeypatch)
+    w = build_world(hermes, tmp_path, monkeypatch)
+    member = w.root / "profiles" / "members"
+    path = member / "config.yaml"
+    from dsp import hermes_api
+
+    copies = sorted(p.name for p in (member / "backups" / "config").glob("config.yaml.good.*"))
+    path.write_text(path.read_text(encoding="utf-8") + "# saved again\n", encoding="utf-8")   # a copy is owed
+    save_broken = lambda: path.write_text(BROKEN_CONFIG, encoding="utf-8")                    # noqa: E731
+    _after_first_call(hermes_api, "_yaml_mapping", save_broken, monkeypatch)                  # this version
+    _after_first_call(hermes_api, "read_config_plain", save_broken, monkeypatch)              # 4.2.1 as first built
+    try:
+        why = hermes_api.keep_good_copy(member)
+    finally:
+        _forget_plugin_modules()
+    newest = _newest_good_copy(path)
+    assert why is not None and "does not parse" in why, why                                   # never a silent pass
+    assert not _parses(newest)                                                 # Hermes copied the broken file
+    kept = {p.name for p in (member / "backups" / "config").glob("config.yaml.good.*")}
+    assert set(copies) <= kept, (copies, kept)                                 # the plugin deleted none
+
+
+def test_a_broken_copy_of_a_version_saved_meanwhile_is_followed_by_the_file_once_it_parses(hermes, tmp_path,
+                                                                                          monkeypatch):
+    """The file is saved broken after the plugin parsed it, and complete again right after Hermes copied the broken
+    one (an editor's truncate-then-write): the plugin has Hermes copy the file as it is then, so the newest good copy
+    parses, and says that it is a version this run did not check."""
+    _test_home(tmp_path, monkeypatch)
+    w = build_world(hermes, tmp_path, monkeypatch)
+    member = w.root / "profiles" / "members"
+    path = member / "config.yaml"
+    from hermes_cli import config_backups
+
+    from dsp import hermes_api
+
+    complete = path.read_text(encoding="utf-8") + "# saved again, complete\n"
+    path.write_text(path.read_text(encoding="utf-8") + "# saved again\n", encoding="utf-8")   # a copy is owed
+    save_broken = lambda: path.write_text(BROKEN_CONFIG, encoding="utf-8")                    # noqa: E731
+    _after_first_call(hermes_api, "_yaml_mapping", save_broken, monkeypatch)
+    _after_first_call(hermes_api, "read_config_plain", save_broken, monkeypatch)
+    save_complete = lambda: path.write_text(complete, encoding="utf-8")                       # noqa: E731
+    _after_first_call(config_backups, "backup_config", save_complete, monkeypatch)
+    try:
+        why = hermes_api.keep_good_copy(member)
+    finally:
+        _forget_plugin_modules()
+    newest = _newest_good_copy(path)
+    assert newest == complete.encode("utf-8") and _parses(newest), newest[:200]
+    assert why is not None and "saved while the plugin applied" in why, why
 
 
 def test_red_a_wide_good_copy_newer_than_the_prepared_file_is_what_hermes_serves(hermes, tmp_path, monkeypatch):

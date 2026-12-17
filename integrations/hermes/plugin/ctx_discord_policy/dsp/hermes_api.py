@@ -15,8 +15,15 @@ not Hermes. Some names are not on that API, each imported read-only where it is 
 (:func:`effective_discord_toolsets`: what a member profile's turn really gets), ``toolsets.TOOLSETS`` and
 ``hermes_cli.tools_config._get_plugin_toolset_keys`` (:func:`toolset_names`: the toolsets Hermes knows),
 ``hermes_cli.config_effective._effective`` (:func:`effective_config`: the configuration as Hermes loads it),
-``hermes_cli.managed_scope.load_managed_env`` (:func:`managed_env_values`: the administrator's managed .env), and
-``gateway.profile_routing`` (:func:`route_capabilities`: which route fields Hermes knows).
+``hermes_cli.managed_scope.load_managed_env`` (:func:`managed_env_values`: the administrator's managed .env),
+``gateway.profile_routing`` (:func:`route_capabilities`: which route fields Hermes knows), and
+``speech.transcription.settings.BUILTIN_STT_PROVIDERS``, ``speech.command_provider.BUILTIN_TTS_PROVIDERS``,
+``tools.transcription_common.BUILTIN_STT_PROVIDERS`` and ``tools.tts_tool.BUILTIN_TTS_PROVIDERS``
+(:func:`builtin_speech_providers`: Hermes' own speech providers). One writes:
+``hermes_cli.config_backups.backup_config`` with ``hermes_cli.config_backups.list_config_backups``
+(:func:`keep_good_copy`: the good copy of a member profile's file the plugin wrote, which Hermes writes itself of a
+file it parses as the active home and falls back to when the file breaks; nothing else of Hermes' backups is
+touched).
 
 Nothing here assigns to a Hermes object, wraps a Hermes function or reads a private attribute of one.
 """
@@ -202,6 +209,92 @@ def write_config_raw(home: os.PathLike | str, document: dict[str, Any]) -> None:
         path.chmod(0o600)
 
 
+def keep_good_copy(home: os.PathLike | str) -> Optional[str]:
+    """Make ``config.yaml`` of ``home`` Hermes' newest good copy of the file (``hermes_cli.config_backups.backup_config
+    (path, "good")``, Hermes' own writer: it skips a copy identical to the newest, moves older backup files of the home
+    into ``backups/config/`` and keeps the newest copies, as for its own). A process that finds the file broken serves
+    the last parse it made, else the newest good copy (``hermes_cli/config_effective.py:_recover_user_raw``); a newest
+    copy that does not parse leaves it nothing (``config_backups.load_newest_good_backup``: older copies are not tried).
+    Hermes writes that copy when it parses the file as the active home; since Hermes 1.0.1 (``6dde8a83c84``: the skill
+    readers fill the shared parse cache) a load that the shared cache answers writes none, and in the process that
+    applied, every later load is answered from it, so the newest good copy on disk stayed the file from before the
+    plugin prepared it.
+
+    The file is read once, and those bytes must parse as a mapping (else nothing is copied: a broken file must never
+    become the copy Hermes falls back to). Hermes' writer copies the file as it is on disk, so the copy is compared with
+    those bytes afterwards: equal, the copy is what was parsed. The file can change in between (an editor saving it; the
+    same window as Hermes' own parse and copy, ``config_effective._record_parsed_user_raw``): then the copy is a version
+    the plugin did not parse. One that parses is the file as it is now, and the text says so; one that does not parse is
+    replaced, through Hermes' writer in the next second, by the file as it is then if that parses, and otherwise named:
+    the plugin deletes nothing in Hermes' folder. Hermes names a copy after the second it is made and writes none under
+    a name that exists: when the newest copy was made in the last two seconds and holds an older version, the plugin
+    tries once more in the next second. None when the newest good copy holds exactly the bytes the plugin parsed, and
+    without Hermes (the plugin's unit tests; every Hermes the plugin supports has the writer); else why not."""
+    try:
+        from hermes_cli.config_backups import backup_config, list_config_backups
+    except ImportError:
+        return None
+    path = config_path(home)
+    try:
+        data = read_small(path)
+        if _yaml_mapping(data) is None:
+            return f"{path} does not parse; Hermes' good copy of it was left as it is"
+        checked = True                     # ``data`` is what this run parsed (False: a version saved meanwhile)
+        with home_override(home):
+            for attempt in range(3):
+                if attempt:
+                    time.sleep(1.05 - time.time() % 1)
+                backup_config(path, "good")
+                newest = list_config_backups(path, "good")[:1]
+                if not newest:
+                    return f"Hermes keeps no good copy of {path}"
+                copied = newest[0].read_bytes()
+                saved_meanwhile = (f"Hermes' newest good copy of {path} is a version of the file saved while the "
+                                   "plugin applied, not the one this run checked; the next check reads it")
+                if copied == data:
+                    return None if checked else saved_meanwhile
+                now = read_small(path)
+                if _yaml_mapping(copied) is None:
+                    # A version saved between the read and Hermes' copy, which does not parse, is the newest copy now:
+                    # copy the file as it is now if that parses, else say so.
+                    if _yaml_mapping(now) is None:
+                        return (f"Hermes' newest good copy of {path} ({newest[0].name}) is a version of the file saved "
+                                "while the plugin applied that does not parse, like the file now: a process that finds "
+                                "config.yaml broken would start without its configuration; fix config.yaml, then apply "
+                                "again")
+                    data, checked = now, now == data and checked
+                    continue
+                if copied == now:
+                    return saved_meanwhile      # a version saved meanwhile that parses: Hermes copied it
+                if not _made_just_now(newest[0].name):
+                    break
+    except Exception as exc:
+        return f"Hermes' good copy of {path} could not be written ({exc.__class__.__name__})"
+    return f"Hermes' newest good copy of {path} is not the file the plugin wrote"
+
+
+def _yaml_mapping(data: bytes) -> Optional[dict[str, Any]]:
+    """``data`` parsed by Hermes' safe loader (``hermes_yaml.safe_load``, published plugin API) when it is a mapping,
+    else None (also when it does not parse, or is no UTF-8)."""
+    try:
+        from hermes_yaml import safe_load
+
+        loaded = safe_load(data.decode("utf-8-sig"))
+    except Exception:
+        return None
+    return loaded if isinstance(loaded, dict) else None
+
+
+def _made_just_now(name: str) -> bool:
+    """Whether a backup named ``<file>.<reason>.<%Y%m%d-%H%M%S>`` (Hermes' local time) was made in the last two
+    seconds: a copy in the same second would have got the same name."""
+    try:
+        made = time.mktime(time.strptime(name.rsplit(".", 1)[-1], "%Y%m%d-%H%M%S"))
+    except (ValueError, OverflowError):
+        return False
+    return 0 <= time.time() - made < 2
+
+
 def read_config_plain(home: os.PathLike | str) -> Optional[dict[str, Any]]:
     """``config.yaml`` of ``home`` as plain data, or None when it is missing, unreadable or no mapping
     (used by checks that must treat every such case as 'not configured')."""
@@ -335,6 +428,42 @@ def platform_names() -> frozenset[str]:
         return frozenset(str(p.value) for p in Platform)
     except Exception:
         return frozenset()
+
+
+def builtin_speech_providers() -> tuple[Optional[frozenset[str]], Optional[frozenset[str]]]:
+    """Hermes' own speech-to-text and text-to-speech providers (``BUILTIN_STT_PROVIDERS``,
+    ``BUILTIN_TTS_PROVIDERS``: under ``speech/`` on newer Hermes, ``tools/`` on 0.23.2); not on the published plugin
+    API, read-only. None for a list it cannot read."""
+    def frozen(names: Any) -> Optional[frozenset[str]]:
+        try:
+            return frozenset(str(n) for n in names)
+        except TypeError:
+            return None
+
+    stt = tts = None
+    try:
+        from speech.transcription.settings import BUILTIN_STT_PROVIDERS
+        stt = frozen(BUILTIN_STT_PROVIDERS)
+    except ImportError:
+        try:
+            from tools.transcription_common import BUILTIN_STT_PROVIDERS as OLD_STT
+            stt = frozen(OLD_STT)
+        except Exception:
+            stt = None
+    except Exception:
+        stt = None
+    try:
+        from speech.command_provider import BUILTIN_TTS_PROVIDERS
+        tts = frozen(BUILTIN_TTS_PROVIDERS)
+    except ImportError:
+        try:
+            from tools.tts_tool import BUILTIN_TTS_PROVIDERS as OLD_TTS
+            tts = frozen(OLD_TTS)
+        except Exception:
+            tts = None
+    except Exception:
+        tts = None
+    return stt, tts
 
 
 def project_root() -> Optional[Path]:
