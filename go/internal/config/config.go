@@ -3032,6 +3032,16 @@ type FederationConfig struct {
 	// counter stayed 0 over the observation window (§7.2 no. 5). No
 	// validation rule (a bool has no invalid value; V56 stays reserved).
 	RequirePeerHop bool `key:"federation.require_peer_hop" env:"-" default:"false" mut:"hot" tenancy:"global-only"`
+	// BusyFailover decides where an urgent walk — a person waits: the
+	// interactive and the external class — may still go after a ctx peer
+	// answered busy (design/04 §3.1, §4.4, E-04-12; wave F-W10):
+	// "ctx" (default) further ctx peers only, "local" also this instance's
+	// own engines (locality local or LAN), "any" every row, an external and
+	// a paid one included. Background work goes on to ctx peers only,
+	// whatever the value; the rows of the busy row's own balance group stay
+	// except its external ones (failover.Policy). Read at every busy answer
+	// (failover.SetPolicySource at boot). V77: one of the three values.
+	BusyFailover string `key:"federation.busy_failover" env:"-" default:"ctx" mut:"hot" tenancy:"global-only"`
 }
 
 // MCPServerConfig is what the MCP server tells a connecting agent at

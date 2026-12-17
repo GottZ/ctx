@@ -225,3 +225,25 @@ func TestIsRejectionRouting(t *testing.T) {
 		}
 	}
 }
+
+// F-W10: a walk every ctx peer refused as busy (backends.Onward.BusyError)
+// answers with the refusal's Retry-After (the peers' smallest busy hint) —
+// not this dispatcher's estimate for the peer's origin, which knows nothing
+// of the peer's queue — and a refusal without one with no header at all.
+func TestSetRejectRetryAfterPeerBusy(t *testing.T) {
+	adm := hintAdmitter{origin: "http://peer:1", hint: 30 * time.Second}
+	err := &llm.AdmissionError{Err: &dispatch.RejectionError{Err: dispatch.ErrPeerBusy, RetryAfter: 4 * time.Second}, Host: "http://peer:1"}
+	if !dispatch.IsRejection(err) {
+		t.Fatal("the peer-busy refusal is no rejection: the query path would answer 500")
+	}
+	rr := httptest.NewRecorder()
+	setRejectRetryAfter(rr, adm, err, dispatch.ClassInteractive)
+	if got := rr.Header().Get("Retry-After"); got != "4" {
+		t.Fatalf("Retry-After = %q, want \"4\" (the peers' smallest)", got)
+	}
+	rr = httptest.NewRecorder()
+	setRejectRetryAfter(rr, adm, &llm.AdmissionError{Err: &dispatch.RejectionError{Err: dispatch.ErrPeerBusy}, Host: "http://peer:1"}, dispatch.ClassInteractive)
+	if got := rr.Header().Get("Retry-After"); got != "" {
+		t.Fatalf("Retry-After = %q, want none (no peer named one)", got)
+	}
+}

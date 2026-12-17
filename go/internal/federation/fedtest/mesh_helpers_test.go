@@ -222,6 +222,17 @@ type Instance struct {
 	ctxRows   []CtxRow
 	engine    *Leaf
 	consumers map[string]*auth.ConsumerAuth
+
+	// balanced is the production-near mode of BalancedInstance (busy_mesh):
+	// the chain comes from Pool.Chain (equal rows share the load), every
+	// step is admitted through the dispatcher's group doors, every attempt
+	// is reported to the pool and observed (fedhop.Observe).
+	balanced bool
+	// slots are the dispatcher slots per origin of a balanced instance.
+	slots map[string]int
+	// refusals counts the 429 answers of a balanced instance by kind and
+	// Retry-After ("peer-busy|2", "own-door|2"; refusalKey).
+	refusals map[string]int
 }
 
 // CtxRow is a ctx row of an instance and the instance it leads to.
@@ -317,6 +328,9 @@ func (i *Instance) addRow(b backends.Backend, transit bool) {
 	defer i.mu.Unlock()
 	i.rows = append(i.rows, b)
 	i.transit[b.ID] = transit
+	if i.balanced {
+		i.Pool.SeedSnapshotForTest(append([]backends.Backend(nil), i.rows...))
+	}
 }
 
 // CtxRow appends a ctx row (provider class ctx, LAN) to the instance to, and
@@ -348,6 +362,13 @@ func (i *Instance) Row(id, providerClass, locality string, l *Leaf) {
 }
 
 func (i *Instance) chain() []backends.Backend {
+	if i.balanced {
+		chain, err := i.Pool.Chain(role, backends.SensCredentials, "")
+		if err != nil {
+			return nil
+		}
+		return chain
+	}
 	i.mu.RLock()
 	defer i.mu.RUnlock()
 	return append([]backends.Backend(nil), i.rows...)
@@ -377,12 +398,23 @@ func (i *Instance) serve(w http.ResponseWriter, r *http.Request) {
 		oai.Write(w, oai.Error{Status: http.StatusServiceUnavailable, Type: oai.TypeServiceUnavailable, Code: oai.CodeNoEligibleBackend, Message: "No backend can serve the request."})
 		return
 	}
-	served, _, err := i.walk(ctx, chain, pol.Required, false)
+	served, attempts, err := i.walk(ctx, chain, pol.Required, false)
 	var se *httpx.StatusError
 	switch {
 	case served != nil:
 		writeStatus(w, http.StatusOK)
+	case i.balanced && allLoop(attempts) && !llm.IsAdmissionError(err):
+		// The route's mapping of a walk that met loops only (oai
+		// mapAttemptFailure, F-W10): 508 federation_loop. A stand-in, like
+		// the 429 below: the mesh is no /v1 route, and the production
+		// mapping is pinned where it lives (oai TestMapAttemptFailureAllLoops,
+		// handler TestWriteAdmissionErrorTable, TestSetRejectRetryAfterPeerBusy).
+		oai.Write(w, oai.Error{Status: http.StatusLoopDetected, Type: oai.TypeServer, Code: oai.CodeFederationLoop, Message: "The request would pass a server it already passed."})
 	case llm.IsAdmissionError(err):
+		if i.balanced {
+			setRetryAfter(w, err)
+			i.noteRefusal(err, w.Header().Get("Retry-After"))
+		}
 		oai.Write(w, oai.Error{Status: http.StatusTooManyRequests, Type: oai.TypeRateLimit, Code: oai.CodeServerBusy, Message: "The server is busy."})
 	case errors.As(err, &se) && se.Code == http.StatusTooManyRequests:
 		writeStatus(w, http.StatusTooManyRequests)
@@ -396,6 +428,9 @@ func (i *Instance) walk(ctx context.Context, chain []backends.Backend, required 
 		AllowedClasses: []dispatch.Class{dispatch.ClassBackground},
 		Timeout:        func(*backends.Backend) time.Duration { return i.m.opt.AttemptTimeout },
 	}
+	if i.balanced {
+		return llm.WalkChain(ctx, chain, role, stepAcquirer{acquirer{i}}, llm.PoolReporter(i.Pool), rules, i.attempt(required, forceLocal))
+	}
 	return llm.WalkChain(ctx, chain, role, acquirer{i}, nil, rules, i.attempt(required, forceLocal))
 }
 
@@ -408,12 +443,13 @@ func (i *Instance) attempt(required backends.Sensitivity, forceLocal bool) llm.A
 		i.mu.RUnlock()
 		h := http.Header{}
 		wire := timeout
+		target := b.HopTarget(fedhop.WireChat)
 		if b.ProviderClass == backends.ProviderCtx {
-			t := fedhop.Target{BackendID: b.ID, Tier: fedhop.TierFederation, Required: string(required), EgressLocal: forceLocal || !transit}
-			fedhop.Stamp(runCtx, h, t)
-			wire = fedhop.WireTimeout(runCtx, t, timeout)
+			target = fedhop.Target{BackendID: b.ID, Tier: fedhop.TierFederation, Required: string(required), EgressLocal: forceLocal || !transit}
+			fedhop.Stamp(runCtx, h, target)
+			wire = fedhop.WireTimeout(runCtx, target, timeout)
 		} else {
-			fedhop.Stamp(runCtx, h, b.HopTarget(fedhop.WireChat))
+			fedhop.Stamp(runCtx, h, target)
 		}
 		cctx, cancel := context.WithTimeout(runCtx, wire)
 		defer cancel()
@@ -433,8 +469,16 @@ func (i *Instance) attempt(required backends.Sensitivity, forceLocal bool) llm.A
 			return dispatch.Usage{}, false, err
 		}
 		defer func() { _ = resp.Body.Close() }()
+		if i.balanced {
+			// What the production wire sites do with every answer (F-W4):
+			// the pool learns the peer instance and a self-loop.
+			_ = fedhop.Observe(fedhop.WithObserver(runCtx, i.Pool), target, resp.StatusCode, resp.Header)
+		}
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, errorBodyLimit))
 		if resp.StatusCode != http.StatusOK {
+			if i.balanced {
+				return dispatch.Usage{}, false, httpx.NewStatusError(resp, body)
+			}
 			return dispatch.Usage{}, false, &httpx.StatusError{Code: resp.StatusCode, Body: string(body)}
 		}
 		return dispatch.Usage{}, true, nil

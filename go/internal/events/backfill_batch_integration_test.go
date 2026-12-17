@@ -12,6 +12,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"slices"
 	"sync/atomic"
 	"testing"
@@ -194,5 +195,89 @@ func TestBackfillBatched_Integration(t *testing.T) {
 		if len(ok) != 24 {
 			t.Fatalf("%d blocks embedded, want 24", len(ok))
 		}
+	})
+}
+
+// TestBatchedArmsBookNoFailureForABusyPeer (busy failover #654 beside part
+// B): a ctx peer that answers busy (429 server_busy) gives a capacity answer,
+// no failure of the blocks — a list it refuses so leaves no memo, no failed
+// count and no failure of the row, in the backfill and in the migration.
+func TestBatchedArmsBookNoFailureForABusyPeer(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test")
+	}
+	pool := testdb.SetupTestDB(t)
+	ctx := context.Background()
+	s := NewScheduler(pool, config.NewStore(&config.Config{}), backends.NewPool(nil, nil), StartupConfig{})
+	s.embedVerifySync = true
+	busyServer := func(t *testing.T) *httptest.Server {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Retry-After", "2")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"error":{"type":"rate_limit_error","code":"server_busy","message":"The server is busy."}}`))
+		}))
+		t.Cleanup(srv.Close)
+		return srv
+	}
+	memos := func(t *testing.T) int {
+		var n int
+		if err := pool.QueryRow(ctx, `SELECT count(*) FROM context_embed_failures`).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	rowFailed := func(t *testing.T, bp *backends.Pool) {
+		for _, st := range bp.Status() {
+			if st.ConsecutiveFails != 0 {
+				t.Fatalf("peer row after busy: %+v, want no failure", st)
+			}
+		}
+	}
+
+	t.Run("backfill", func(t *testing.T) {
+		defer clearBlocks(t, pool)
+		seedMarkedPending(t, s, 4)
+		srv := busyServer(t)
+		row := embedPoolRow("peer", srv.URL, 100)
+		row.ProviderClass = backends.ProviderCtx
+		bpool := backends.NewPool(nil, nil)
+		bpool.SeedSnapshotForTest([]backends.Backend{row})
+		d := slotDispatcher(t, map[string]int{srv.URL: 5})
+		if _, err := s.backfillStep(ctx, backfillRouter(bpool, d), bfCfg(0, 0), nil); err != nil {
+			t.Fatalf("backfill: %v", err)
+		}
+		if n := memos(t); n != 0 {
+			t.Fatalf("%d memo(s) after a busy peer, want 0", n)
+		}
+		if got := pendingCount(t, pool); got != 4 {
+			t.Fatalf("pending %d, want 4 (deferred, not lost)", got)
+		}
+		rowFailed(t, bpool)
+	})
+
+	t.Run("migration", func(t *testing.T) {
+		defer resetMigrationFixture(t, pool)
+		migID := seedMigrationRow(t, pool, "running")
+		seedMarkedBlocks(t, func(title, content string, age time.Duration) string {
+			return seedMigratableBlock(t, pool, title, content, "internal", age)
+		}, 4, 40)
+		srv := busyServer(t)
+		row := embedNextPoolRow("embed-a", srv.URL, 100)
+		row.ProviderClass = backends.ProviderCtx
+		bpool := backends.NewPool(nil, nil)
+		bpool.SeedSnapshotForTest([]backends.Backend{row})
+		d := slotDispatcher(t, map[string]int{srv.URL: 5})
+		if err := s.runEmbedMigrationCycle(ctx, backfillRouter(bpool, d), migCfg(8, 0)); err != nil {
+			t.Fatalf("cycle: %v", err)
+		}
+		st := readMigrationRow(t, pool, migID)
+		if n := memos(t); n != 0 || st.Failed != 0 || st.Skipped != 0 || st.Migrated != 0 {
+			t.Fatalf("after a busy peer: %d memo(s), counters (m/f/s) %d/%d/%d — want none", n, st.Migrated, st.Failed, st.Skipped)
+		}
+		if st.Status != "running" {
+			t.Fatalf("status %q, want running (busy is no reason to pause)", st.Status)
+		}
+		rowFailed(t, bpool)
 	})
 }

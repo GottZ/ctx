@@ -9,7 +9,6 @@ import (
 
 	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/config"
-	"github.com/GottZ/ctx/internal/dispatch"
 	"github.com/GottZ/ctx/internal/dream"
 	"github.com/GottZ/ctx/internal/embedcache"
 	"github.com/GottZ/ctx/internal/embedmigration"
@@ -394,18 +393,17 @@ func (s *Scheduler) pauseMigrationModelGuard(ctx context.Context, mig *embedmigr
 }
 
 // migrateWireFailure handles a failed EmbedChain walk under the held pick
-// tx: Q-I3 defer on a busy follow-up target (fateDeferred, nothing written),
-// otherwise Fehler-Memo statt Blind-Retry (§4.4) — the memo lands in the SAME
-// tx that holds the row lock and the round ends on a COMMIT (never on a
-// rollback) so it persists although the embed failed. exceed_context_size
-// 400s classify as oversize → infinity park + skipped; everything else is a
-// transient wire failure → exponential backoff + failed.
+// tx: Q-I3 defer on a busy follow-up target or when every peer answered
+// busy (F-W10, deferredEmbed: fateDeferred, nothing written), otherwise
+// Fehler-Memo statt Blind-Retry (§4.4) — the memo lands in the SAME tx that
+// holds the row lock and the round ends on a COMMIT (never on a rollback) so
+// it persists although the embed failed. exceed_context_size 400s classify
+// as oversize → infinity park + skipped; everything else is a transient wire
+// failure → exponential backoff + failed.
 func (s *Scheduler) migrateWireFailure(ctx context.Context, tx pgx.Tx, cfg *config.Config, mig *embedmigration.Migration, blockID string, wireErr error) (migrateFate, error) {
-	if errors.Is(wireErr, dispatch.ErrWouldBlock) {
-		// Mechanical Q-I3 defer: busy follow-up target under the held tx —
-		// never wait here, retry in a later cycle.
-		slog.Info("scheduler: embed migration deferred — follow-up embed target busy under held tx (Q-I3)",
-			"block_id", blockID)
+	if why := deferredEmbed(wireErr); why != "" {
+		// Retry in a later cycle, no memo (deferredEmbed).
+		slog.Info("scheduler: embed migration deferred — "+why, "block_id", blockID)
 		return fateDeferred, nil
 	}
 	class, normalized := store.ClassifyEmbedError(wireErr)

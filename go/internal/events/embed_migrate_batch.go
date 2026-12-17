@@ -810,9 +810,11 @@ func (s *Scheduler) migrateList(ctx context.Context, tx pgx.Tx, run *migrateRun,
 		return fmt.Errorf("%w: model guard: %w", errMigrationServedModelMismatch, err)
 	}
 	if err != nil {
-		if att.Class == "preempted" || att.Class == "reaped" || run.wire.Err() != nil || ctx.Err() != nil {
-			// A unit was taken away (interactive work), or the cycle ends:
-			// the blocks wait for a later cycle, nothing is memoized.
+		if att.Class == "preempted" || att.Class == "reaped" || att.Class == backends.ClassBusy.String() || run.wire.Err() != nil || ctx.Err() != nil {
+			// A unit was taken away (interactive work), a ctx peer answered
+			// busy (a capacity answer, F-W10 — no failure of the blocks), or
+			// the cycle ends: the blocks wait for a later cycle, nothing is
+			// memoized.
 			slog.Info("scheduler: embed migration list aborted — its blocks wait for a later cycle", "blocks", len(ids), "class", att.Class, "error", err)
 			for _, i := range list {
 				rows[i].fate = fateDeferred

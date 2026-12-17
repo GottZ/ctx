@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/GottZ/ctx/internal/failover"
 	"github.com/GottZ/ctx/internal/pgxdb"
 	"github.com/GottZ/ctx/internal/prompts"
 	"github.com/jackc/pgx/v5"
@@ -59,6 +60,17 @@ type healthState struct {
 	// peerInstance is the last Ctx-Instance the row answered with ("" =
 	// never; NotePeerInstance, F-W4) — the source of HintAnswersAsCtxInstance.
 	peerInstance string
+	// busyUntil is the busy hint (RouteMark.Busy): the row's peer answered
+	// busy, and until then its group's choice passes it over while an equal
+	// row is free. No failure: it touches neither the streak nor the
+	// cooldown nor the last error class (ReportFailure).
+	busyUntil time.Time
+	// sitOutUntil ends the sit-out (RouteMark.SitsOut): set by a failure
+	// about the row's health (sitsOutAfter) to its window (sitOutFor of the
+	// streak), cleared by a success. Its own state, not read off the last
+	// error class: a later request-specific failure (a bad request of an
+	// attempt already running on the row) neither ends nor stretches it.
+	sitOutUntil time.Time
 }
 
 // Profile is one row of context_disable_profiles (092, Web-UX U01-W1): a named,
@@ -129,6 +141,10 @@ type Pool struct {
 
 	healthM sync.Mutex
 	health  map[string]*healthState // key = Backend.ID
+
+	// loops are the rows that proved to lead back to this instance
+	// (MarkSelfLoop): out of every chain while a mark holds. Lock-free reads.
+	loops failover.Loops
 
 	// Capability probe state (FOLGE-Z Z1, capability.go): the last result
 	// per row (key = Backend.ID; survives a reload of an unchanged row like
@@ -736,6 +752,10 @@ func (p *Pool) chainWhere(role string, required Sensitivity, tenant string, memb
 			// single source of truth.
 			excluded = append(excluded, ExclusionReason{b.Name,
 				"disabled by profile " + snap.disabledBy[b.ID]})
+		case p.isSelfLooped(b, now):
+			// The row proved to lead back to this instance (MarkSelfLoop):
+			// every call on it would be a loop.
+			excluded = append(excluded, ExclusionReason{b.Name, "self-loop: the row leads back to this instance"})
 		case !b.Trust.Allows(required):
 			excluded = append(excluded, ExclusionReason{b.Name,
 				fmt.Sprintf("trust %s < required %s", b.Trust, required)})
@@ -750,14 +770,17 @@ func (p *Pool) chainWhere(role string, required Sensitivity, tenant string, memb
 		return nil, err
 	}
 
-	cooled, sitOut := p.routeMarks(eligible, now)
+	marks := p.routeMarks(eligible, now)
 	for i := range eligible {
 		// The copy in the chain carries what the walk's balance reads
-		// (Balanced): the cooldown that sorts it and the sit-out in its group.
-		eligible[i].Route = RouteMark{Pooled: true, Cooled: cooled[eligible[i].ID], SitsOut: sitOut[eligible[i].ID]}
+		// (Balanced): the cooldown that sorts it, the sit-out in its group
+		// and the busy hint of its last busy answer.
+		eligible[i].Route = marks[eligible[i].ID]
+		eligible[i].Route.Pooled = true
 	}
+	cooled := func(id string) bool { return marks[id].Cooled }
 	sort.SliceStable(eligible, func(i, j int) bool {
-		ci, cj := cooled[eligible[i].ID], cooled[eligible[j].ID]
+		ci, cj := cooled(eligible[i].ID), cooled(eligible[j].ID)
 		if ci != cj {
 			return !ci // not-cooled first
 		}
@@ -767,6 +790,13 @@ func (p *Pool) chainWhere(role string, required Sensitivity, tenant string, memb
 		return eligible[i].Name < eligible[j].Name
 	})
 	return eligible, nil
+}
+
+// isSelfLooped is selfLooped (hop.go) as one bool, for the gates of Chain
+// and TrustCeilings.
+func (p *Pool) isSelfLooped(b *Backend, now time.Time) bool {
+	_, out := p.selfLooped(b, now)
+	return out
 }
 
 // RoleConfiguredFor reports whether any row VISIBLE to tenant carries the
@@ -826,10 +856,11 @@ func (c TrustCeilings) For(tenant string) int {
 // TestTrustCeilingsMatchChain holds the two against each other.
 func (p *Pool) TrustCeilings(role string) TrustCeilings {
 	snap := p.snap.Load()
+	now := time.Now()
 	c := TrustCeilings{Shared: -1}
 	for i := range snap.backends {
 		b := &snap.backends[i]
-		if !b.HasRole(role) || !b.Enabled || snap.disabledBy[b.ID] != "" {
+		if !b.HasRole(role) || !b.Enabled || snap.disabledBy[b.ID] != "" || p.isSelfLooped(b, now) {
 			continue
 		}
 		r := b.Trust.Rank()
@@ -894,14 +925,13 @@ func (p *Pool) PrimaryModel(role string) string {
 	return model
 }
 
-// routeMarks snapshots, under one health lock, which of the given backends
-// are in cooldown at now and which sit out in their equal-priority group
-// (RouteMark): a last failure about the row's health, its window
-// (sitOutFor) not yet over, and no cooldown — a cooled row is sorted
-// behind the others anyway.
-func (p *Pool) routeMarks(list []Backend, now time.Time) (cooled, sitOut map[string]bool) {
-	cooled = make(map[string]bool, len(list))
-	sitOut = make(map[string]bool)
+// routeMarks snapshots, under one health lock, the RouteMark of each of the
+// given backends at now: in cooldown; sitting out in its equal-priority
+// group (the window a failure about the row's health opened, sitOutUntil,
+// not yet over, and no cooldown — a cooled row is sorted behind the others
+// anyway); busy (a busy answer's hint still running, whatever else holds).
+func (p *Pool) routeMarks(list []Backend, now time.Time) map[string]RouteMark {
+	marks := make(map[string]RouteMark, len(list))
 	p.healthM.Lock()
 	defer p.healthM.Unlock()
 	for i := range list {
@@ -909,15 +939,17 @@ func (p *Pool) routeMarks(list []Backend, now time.Time) (cooled, sitOut map[str
 		if !ok {
 			continue
 		}
+		var m RouteMark
 		switch {
 		case h.cooldownUntil.After(now):
-			cooled[list[i].ID] = true
-		case h.consecutiveFails > 0 && sitsOutAfter(h.lastErrClass) &&
-			now.Before(h.lastErrAt.Add(sitOutFor(h.consecutiveFails))):
-			sitOut[list[i].ID] = true
+			m.Cooled = true
+		case h.sitOutUntil.After(now):
+			m.SitsOut = true
 		}
+		m.Busy = h.busyUntil.After(now)
+		marks[list[i].ID] = m
 	}
-	return cooled, sitOut
+	return marks
 }
 
 // failBackoffCap bounds the doubling of ReportFailure — the back-off, never
@@ -926,12 +958,24 @@ const failBackoffCap = 10 * time.Minute
 
 // ReportFailure records one failed attempt: class cooldown (doubled after
 // ≥3 consecutive fails up to 10 minutes — cheap backoff, no circuit breaker
-// state machine) and the sanitized error class. The doubling never shortens
-// a class cooldown longer than its cap (W02-11): billing and no_providers
-// keep their hour, auth its 15 minutes, a peer's spent quota its full
-// Retry-After (design/06 K-06-26). Full error strings (URLs, provider bodies)
-// exist in slog only — never here, never in status.
+// state machine), the sanitized error class and, for a failure about the
+// row's health (sitsOutAfter), the sit-out window (sitOutFor of the streak;
+// a request-specific failure leaves a running window as it is). The
+// doubling never shortens a class cooldown longer than its cap (W02-11):
+// billing and no_providers keep their hour, auth its 15 minutes, a peer's
+// spent quota its full Retry-After (design/06 K-06-26). Full error strings
+// (URLs, provider bodies) exist in slog only — never here, never in status.
+//
+// A busy answer (ClassBusy: a ctx peer refused admission) is no failure: it
+// sets the row's busy hint for its Retry-After (busyHintFor) and nothing
+// else — no streak, no cooldown, no sit-out, no error class (design/04
+// §4.4, F-W10).
 func (p *Pool) ReportFailure(backendID string, class ErrClass, retryAfter time.Duration) {
+	if !class.Reports() {
+		// A loop or a cancel says nothing about the row (ErrClass.Reports):
+		// a reporter that hands one over anyway leaves no trace.
+		return
+	}
 	p.healthM.Lock()
 	defer p.healthM.Unlock()
 	h, ok := p.health[backendID]
@@ -939,9 +983,16 @@ func (p *Pool) ReportFailure(backendID string, class ErrClass, retryAfter time.D
 		h = &healthState{}
 		p.health[backendID] = h
 	}
+	if class == ClassBusy {
+		h.busyUntil = time.Now().Add(busyHintFor(retryAfter))
+		return
+	}
 	h.consecutiveFails++
 	h.lastErrClass = class
 	h.lastErrAt = time.Now()
+	if sitsOutAfter(class) {
+		h.sitOutUntil = h.lastErrAt.Add(sitOutFor(h.consecutiveFails))
+	}
 	cd := class.Cooldown(retryAfter)
 	if h.consecutiveFails >= 3 && cd > 0 {
 		cd = max(cd, min(2*cd, failBackoffCap))
@@ -951,7 +1002,8 @@ func (p *Pool) ReportFailure(backendID string, class ErrClass, retryAfter time.D
 	}
 }
 
-// ReportSuccess clears the failure streak and stamps lastOK.
+// ReportSuccess clears the failure streak, the cooldown and the sit-out and
+// stamps lastOK.
 func (p *Pool) ReportSuccess(backendID string) {
 	p.healthM.Lock()
 	defer p.healthM.Unlock()
@@ -962,7 +1014,11 @@ func (p *Pool) ReportSuccess(backendID string) {
 	}
 	h.consecutiveFails = 0
 	h.cooldownUntil = time.Time{}
+	h.sitOutUntil = time.Time{}
 	h.lastOK = time.Now()
+	// A self-loop mark is not touched here: a 2xx answer that names this
+	// instance is the proof itself, and its take-back reads the answer
+	// (NoteServed, fedhop.Observe), not the walker's report of it.
 }
 
 // BackendStatus is the per-backend detail for the ADMIN-GATED backend-list
@@ -984,9 +1040,17 @@ type BackendStatus struct {
 	// the precedence, so the admin surface still sees the profile membership.
 	DisabledByProfiles []string `json:"disabled_by_profiles,omitempty"`
 	CooldownRemaining  int      `json:"cooldown_remaining_s"`
-	ConsecutiveFails   int      `json:"consecutive_fails"`
-	LastErrorClass     string   `json:"last_error_class,omitempty"`
-	LastOK             string   `json:"last_ok,omitempty"`
+	// BusyRemaining is how long the row's busy hint still runs (seconds,
+	// rounded down; omitted when none): its peer answered busy, and its
+	// group's choice passes it over while an equal row is free (F-W10).
+	BusyRemaining int `json:"busy_remaining_s,omitempty"`
+	// SelfLoopRemaining is how long the row stays out of every chain after
+	// it proved to lead back to this instance (seconds, rounded down;
+	// omitted when it does not; hint HintSelfLoop) — failover.Loops.
+	SelfLoopRemaining int    `json:"self_loop_remaining_s,omitempty"`
+	ConsecutiveFails  int    `json:"consecutive_fails"`
+	LastErrorClass    string `json:"last_error_class,omitempty"`
+	LastOK            string `json:"last_ok,omitempty"`
 	// Hints are machine codes of what the wire learned about the row and the
 	// admin should act on (F-W4: HintAnswersAsCtxInstance); omitted when none.
 	// Codes only — no instance id, no URL.
@@ -996,14 +1060,20 @@ type BackendStatus struct {
 	// share the role's load with it (balance.md). FixedOrder names per role
 	// the routable rows of its scope with the same priority and ANOTHER model
 	// for the role: they are not interchangeable and keep the fixed order by
-	// name. Both omitted when empty; both stay inside the row's scope, so a
-	// tenant-admin who sees the row sees only rows it may see.
+	// name. A row that resolves no model for a role is in neither, for that
+	// role, on either side (the walkers skip it). Both omitted when empty;
+	// both stay inside the row's scope, so a tenant-admin who sees the row
+	// sees only rows it may see.
 	SharesLoad map[string][]string `json:"shares_load,omitempty"`
 	FixedOrder map[string][]string `json:"fixed_order,omitempty"`
 }
 
 // balanceNotes fills SharesLoad and FixedOrder of the rows of one snapshot:
-// routable rows (enabled, not profile-disabled) only.
+// routable rows (enabled, not profile-disabled) only, and per role only rows
+// that resolve a model for it — the walkers skip a row without one (the
+// usable they hand to Balanced: llm.ChatChainVia, the embed walks, the /v1
+// walk, the web chat), so it neither shares the role's load nor keeps an
+// order with the rows that have one.
 func balanceNotes(snap *snapshot, out []BackendStatus) {
 	routable := func(b *Backend) bool { return b.Enabled && snap.disabledBy[b.ID] == "" }
 	for i := range snap.backends {
@@ -1013,9 +1083,13 @@ func balanceNotes(snap *snapshot, out []BackendStatus) {
 		}
 		for _, role := range b.Roles {
 			model := b.ModelFor(role).Model
+			if model == "" {
+				continue
+			}
 			for j := range snap.backends {
 				o := &snap.backends[j]
-				if j == i || !routable(o) || o.Scope != b.Scope || o.Priority != b.Priority || !o.HasRole(role) {
+				if j == i || !routable(o) || o.Scope != b.Scope || o.Priority != b.Priority || !o.HasRole(role) ||
+					o.ModelFor(role).Model == "" {
 					continue
 				}
 				if o.ModelFor(role).Model == model {
@@ -1087,6 +1161,9 @@ func (p *Pool) Status() []BackendStatus {
 			if !h.lastOK.IsZero() {
 				s.LastOK = h.lastOK.UTC().Format(time.RFC3339)
 			}
+			if h.busyUntil.After(now) {
+				s.BusyRemaining = int(h.busyUntil.Sub(now).Seconds())
+			}
 			if b.Enabled && s.EffectiveState == "active" && h.cooldownUntil.After(now) {
 				s.EffectiveState = "cooldown"
 				s.CooldownRemaining = int(time.Until(h.cooldownUntil).Seconds())
@@ -1096,6 +1173,10 @@ func (p *Pool) Status() []BackendStatus {
 			if h.peerInstance != "" && b.ProviderClass != ProviderCtx {
 				s.Hints = []string{HintAnswersAsCtxInstance}
 			}
+		}
+		if left, out := p.selfLooped(b, now); out {
+			s.Hints = append(s.Hints, HintSelfLoop)
+			s.SelfLoopRemaining = int(left.Seconds())
 		}
 		out = append(out, s)
 	}

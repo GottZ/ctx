@@ -221,8 +221,8 @@ func cacheable(b *backends.Backend) bool {
 // field). wired=false on a cache hit — a hit contacts no backend, is no
 // egress, and must produce NO llmlog row (§2.7.3 row semantics: one row per
 // actual WIRE call). served names the answering backend; attempts counts wire
-// tries for llmlog. Retry-After precision is not extracted here (local embed
-// backends don't rate-limit; a 429 earns the class default cooldown).
+// tries for llmlog. A 429's Retry-After reaches the pool with its failure,
+// as on the chat walks (F-W10).
 //
 // MW5 admission (design/01 §4.6 N3): each wire attempt runs under its own
 // lease on the attempt's physical origin, acquired immediately before the
@@ -278,7 +278,10 @@ func EmbedChain(ctx context.Context, pool *pgxpool.Pool, chain []backends.Backen
 	chain = slices.Clone(chain)
 	affinity := backends.AffinityFrom(ctx)
 	var lastErr error
-	for i := range chain {
+	// How the walk goes on after a failed attempt (backends.Onward, F-W10):
+	// the rest can shrink after a busy answer, so the loop reads len(chain).
+	onward := backends.NewOnward(role, adm.Class)
+	for i := 0; i < len(chain); i++ {
 		if chain[i].ModelFor(role).Model == "" {
 			attempts = append(attempts, WireAttempt{Backend: chain[i].Name, Class: "no_model"})
 			lastErr = fmt.Errorf("embedcache: backend %s has no model for role %s", chain[i].Name, role)
@@ -342,14 +345,21 @@ func EmbedChain(ctx context.Context, pool *pgxpool.Pool, chain []backends.Backen
 		}
 		class := backends.Classify(werr, b.ProviderClass)
 		attempts = append(attempts, WireAttempt{Backend: b.Name, Class: class.String(), Ms: elapsed, WaitMs: waitMs})
-		if report != nil && class != backends.ClassCanceled {
-			report(b.ID, class, 0)
+		if report != nil && class.Reports() {
+			// The Retry-After of a 429 sets the cooldown (a busy peer's its
+			// busy hint) like on the chat walks — not the class default
+			// (design/04 §4.4 "Embed-Walk").
+			report(b.ID, class, backends.RetryAfterOf(werr))
 		}
-		if ctx.Err() != nil || !class.Next() {
+		if ctx.Err() != nil {
 			return nil, nil, attempts, true, lastErr
 		}
+		var stop error
+		if chain, stop = onward.After(chain, i, class, werr); stop != nil {
+			return nil, nil, attempts, true, stop
+		}
 	}
-	return nil, nil, attempts, wired, fmt.Errorf("embedcache: chain exhausted: %w", lastErr)
+	return nil, nil, attempts, wired, onward.Exhausted(fmt.Errorf("embedcache: chain exhausted: %w", lastErr))
 }
 
 // Flush drops the ENTIRE cache. Called when an embed-cache-coupled config

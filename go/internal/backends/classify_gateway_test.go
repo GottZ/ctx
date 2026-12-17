@@ -28,7 +28,7 @@ var gatewayGenericCases = []struct {
 	{"server_busy", ClassRateLimit},
 	{"concurrency_limit_exceeded", ClassRateLimit},
 	{"insufficient_quota", ClassRateLimit},
-	// 503, 504, 508 (unknown 5xx on the status path)
+	// 503, 504
 	{"upstream_unavailable", ClassGateway},
 	{"server_overloaded", ClassGateway},
 	{"internal_error", ClassGateway},
@@ -36,8 +36,9 @@ var gatewayGenericCases = []struct {
 	{"no_eligible_backend", ClassGateway},
 	{"service_unavailable", ClassGateway},
 	{"upstream_timeout", ClassGateway},
-	{"federation_loop", ClassGateway},
-	{"federation_depth", ClassGateway},
+	// 508: the request is circular, not the row sick (ClassLoop, F-W10)
+	{"federation_loop", ClassLoop},
+	{"federation_depth", ClassLoop},
 	// 500
 	{"upstream_error", ClassServerFault},
 	// 401, 403

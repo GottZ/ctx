@@ -53,8 +53,10 @@ func EmbedBatchOn(ctx context.Context, b *backends.Backend, role string, texts [
 		return nil, WireAttempt{Backend: bb.Name, Class: abort, Ms: elapsed, WaitMs: waitMs}, werr
 	}
 	class := backends.Classify(werr, bb.ProviderClass)
-	if report != nil && class != backends.ClassCanceled {
-		report(bb.ID, class, 0)
+	if report != nil && class.Reports() {
+		// As on the walks (F-W10): a 429's Retry-After sets the cooldown, a
+		// busy peer's busy hint is a mark, not a failure.
+		report(bb.ID, class, backends.RetryAfterOf(werr))
 	}
 	return nil, WireAttempt{Backend: bb.Name, Class: class.String(), Ms: elapsed, WaitMs: waitMs}, werr
 }

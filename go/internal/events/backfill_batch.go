@@ -274,9 +274,11 @@ func (s *Scheduler) backfillList(ctx context.Context, tx pgx.Tx, router *dream.R
 	// (T35b); one row for the one wire call, every block id attached.
 	llm.LogEmbedWire(s.pool, "embed-backfill", role, required, logServed, []embedcache.WireAttempt{att}, ids, err, "", guarded.Class)
 	if err != nil {
-		if att.Class == "preempted" || att.Class == "reaped" || ctx.Err() != nil {
-			// A unit was taken away (interactive work) or the arm stops: the
-			// blocks wait for a later pick, nothing is memoized.
+		if att.Class == "preempted" || att.Class == "reaped" || att.Class == backends.ClassBusy.String() || ctx.Err() != nil {
+			// A unit was taken away (interactive work), a ctx peer answered
+			// busy (a capacity answer, F-W10 — no failure of the blocks), or
+			// the arm stops: the blocks wait for a later pick, nothing is
+			// memoized.
 			slog.Info("scheduler: backfill list aborted — its blocks wait for a later pick", "blocks", len(ids), "class", att.Class, "error", err)
 			return nil //nolint:nilerr // an abort is no failure of the blocks: nothing is written for them, a later pick takes them
 		}
@@ -335,14 +337,13 @@ func (s *Scheduler) backfillSingle(ctx context.Context, tx pgx.Tx, router *dream
 		llm.RecordRejection(s.pool, "embed-backfill", err, guarded.Class)
 	}
 	if err != nil {
-		if errors.Is(err, dispatch.ErrWouldBlock) {
-			// Mechanical Q-I3 defer (design/03 §4.4): a follow-up target
-			// under the held tx is busy — never wait here. Nothing is
-			// written for the block; a later pick (or the query-path
-			// backfill) retries it.
-			slog.Info("scheduler: backfill deferred — follow-up embed target busy under held tx (Q-I3)",
-				"block_id", r.id)
-			return nil
+		if why := deferredEmbed(err); why != "" {
+			// Not a failure of the block (deferredEmbed: a follow-up target
+			// busy under the held tx, Q-I3, or every peer the walk may ask
+			// answered busy, F-W10): nothing is written for it, a later pick
+			// (or the query-path backfill) retries it.
+			slog.Info("scheduler: backfill deferred — "+why, "block_id", r.id)
+			return nil //nolint:nilerr // a deferral is no failure of the block: nothing is written, a later pick takes it
 		}
 		// Fehler-Memo statt Blind-Retry (Achse 04 W04-2, design/04 §4.3/§4.4):
 		// the memo is written IN THE SAME tx that holds the row lock (so no

@@ -124,3 +124,33 @@ func TestNoFederationInboundKeys(t *testing.T) {
 		}
 	}
 }
+
+// TestFederationBusyFailover is the registry entry and V77 of
+// federation.busy_failover (F-W10, design/04 §3.1, E-04-12): a string, default
+// ctx, hot, global-only, settings-only; ctx, local and any in any case and
+// with surrounding space are kept (normalized), anything else is an error —
+// a typo must not read as a wider policy while the settings page shows it.
+func TestFederationBusyFailover(t *testing.T) {
+	const key = "federation.busy_failover"
+	info, ok := KeyByName(key)
+	if !ok {
+		t.Fatal(key + " is not in the registry")
+	}
+	if info.Type != "string" || info.Mutability != "hot" || info.Tenancy != TenancyGlobalOnly || info.EnvVar != "" || info.Default != "ctx" {
+		t.Errorf("%s = %+v, want string, default ctx, hot, global-only, settings-only", key, info)
+	}
+	for in, want := range map[string]string{"ctx": "ctx", " LOCAL ": "local", "Any": "any", "": ""} {
+		c := validCfg(t, map[string]string{key: in})
+		if got := issuesOn(Validate(c), key); len(got) != 0 {
+			t.Errorf("%q: %v, want no issue", in, got)
+		}
+		if c.Federation.BusyFailover != want {
+			t.Errorf("%q normalized to %q, want %q", in, c.Federation.BusyFailover, want)
+		}
+	}
+	for _, in := range []string{"cloud", "ctx,local", "anything"} {
+		if got := issuesOn(Validate(validCfg(t, map[string]string{key: in})), key); len(got) != 1 || got[0].Severity != SeverityError {
+			t.Errorf("%q: %v, want exactly one SeverityError", in, got)
+		}
+	}
+}

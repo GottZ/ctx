@@ -1402,10 +1402,7 @@ func (h *QueryHandler) HandleQuery(w http.ResponseWriter, r *http.Request) {
 				// The head's equal-priority group shares the calls
 				// (balance.md): served is the row the dispatcher picked.
 				reranked, rerankTel, served, rerr := rrf.RerankCrossEncoderChain(ctx, chain, maxDocs, rerankCfg.BlendWeight, rerankCfg.Timeout, originalQuery, results, h.admission())
-				b := chain[0]
-				if served != nil {
-					b = *served
-				}
+				b, booked := reportRerankOutcome(h.backendPool, chain, served, rerr)
 				model := b.ModelFor(backends.RoleRerank).Model
 				if llm.IsAdmissionError(rerr) {
 					// Acquire-error doctrine (MW5, design/01 §4.3): a rejected
@@ -1417,12 +1414,10 @@ func (h *QueryHandler) HandleQuery(w http.ResponseWriter, r *http.Request) {
 					// As at the translation: a wait the client gave up is
 					// marked for the 499 line (issue #453).
 					markAbandonedWait(loggedRequest(ctx), rerr)
-				} else {
+				} else if booked {
 					if rerr == nil {
 						results = reranked
-						h.backendPool.ReportSuccess(b.ID)
 					} else {
-						h.backendPool.ReportFailure(b.ID, backends.Classify(rerr, b.ProviderClass), 0)
 						slog.Warn("rerank failed, using original order",
 							"error", rerr, "request_id", requestID)
 					}
@@ -2700,4 +2695,26 @@ func filterSuperseded(results []rrf.SearchResult, supersedesMap map[string][]str
 		}
 	}
 	return filtered
+}
+
+// reportRerankOutcome books the outcome of one cross-encoder rerank call on
+// the pool's health and returns the row it is booked on (the row the
+// dispatcher picked; the chain head for the caller's log lines when none
+// was) and whether a call was booked — the health report here, the llmlog
+// row at the caller: a success clears the row's failure state, a failure is
+// classified and reported. Nothing is booked when no row was asked (served
+// nil): fewer results than rrf.RerankMinResults return before any call, and
+// an admission refusal is no attempt (MW5) — a success booked on the head
+// would clear the state of a row that may be sitting out (review of #646).
+func reportRerankOutcome(pool *backends.Pool, chain []backends.Backend, served *backends.Backend, rerr error) (backends.Backend, bool) {
+	if served == nil || llm.IsAdmissionError(rerr) {
+		return chain[0], false
+	}
+	b := *served
+	if rerr == nil {
+		pool.ReportSuccess(b.ID)
+	} else {
+		pool.ReportFailure(b.ID, backends.Classify(rerr, b.ProviderClass), 0)
+	}
+	return b, true
 }

@@ -20,6 +20,7 @@ import (
 	"github.com/GottZ/ctx/internal/config"
 	"github.com/GottZ/ctx/internal/dispatch"
 	"github.com/GottZ/ctx/internal/events"
+	"github.com/GottZ/ctx/internal/failover"
 	"github.com/GottZ/ctx/internal/fedhop"
 	"github.com/GottZ/ctx/internal/handler"
 	"github.com/GottZ/ctx/internal/llmlog"
@@ -738,6 +739,10 @@ func main() {
 	// detached contexts carry no observer of their own (boot happens-before,
 	// as SetDefaultIdentity; TestMainInstallsPoolObserverBeforeScheduler).
 	fedhop.SetDefaultObserver(backendPool)
+	// F-W10: the busy rule of every chain walk reads federation.busy_failover
+	// from the hot snapshot, installed before any wire call like the
+	// observer (failover.CurrentPolicy is ctx, the narrowest, without it).
+	failover.SetPolicySource(busyFailoverPolicy(cfgStore))
 	// A04-W4 (design/04 §3.2b): the reconcile below is the boot half of the
 	// embed-cache coupled diff. The listener's diff rides the NOTIFY funnel and
 	// therefore only sees edits made while this process runs; a pool row or

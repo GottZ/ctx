@@ -82,10 +82,12 @@ func TestPoolObserverNotePeerInstanceHint(t *testing.T) {
 	if h := hintsOf(p, "quiet"); h != nil {
 		t.Fatalf("a row that never answered as a ctx instance carries hints %v", h)
 	}
-	// MarkSelfLoop has no effect before F-W11 (learning and exclusion).
+	// MarkSelfLoop takes the row out of the chains and says so in the
+	// status (TestSelfLoopRowLeavesTheChains has the rules); it carries no
+	// answers_as_ctx_instance hint of its own.
 	obs.MarkSelfLoop("quiet")
-	if h := hintsOf(p, "quiet"); h != nil {
-		t.Fatalf("MarkSelfLoop changed the status before F-W11: %v", h)
+	if h := hintsOf(p, "quiet"); !slices.Equal(h, []string{HintSelfLoop}) {
+		t.Fatalf("hints after MarkSelfLoop = %v, want [%s]", h, HintSelfLoop)
 	}
 	// A row without an id (not from the pool) is not tracked.
 	obs.NotePeerInstance("", "0c1d2e3f-4a5b-4c6d-8e7f-9a0b1c2d3e4f")
