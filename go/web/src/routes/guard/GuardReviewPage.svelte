@@ -97,7 +97,8 @@
     try {
       // A verdict archive is archived: only the archive-aware read finds it.
       const left = await getBlock(item.id, item.guard_status === 'archived_verdict' || undefined)
-      const right = item.matched_id ? await getBlock(item.matched_id) : null
+      // A partner that cannot be read (archived meanwhile) leaves its pane empty.
+      const right = item.matched_id ? await getBlock(item.matched_id).catch(() => null) : null
       // Only publish when this row is still the expanded one (stale-response guard).
       if (expanded === item.id) pair = { left: left.block, right: right?.block ?? null }
     } catch (e) {

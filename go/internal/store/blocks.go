@@ -3675,14 +3675,17 @@ var guardBatchResolvable = []string{"needs_review", "near_duplicate", "possible_
 // up under its own spelling and answered not_found (review of #641). Two
 // spellings of one id are one entry. A skip of a valid id names the
 // canonical spelling, a skip as invalid_id the entry as it was sent.
+// uuid.Validate decides what an id is: uuid.Parse alone takes any 38
+// characters for a braced id and reads the UUID inside them, so "X<id>Y"
+// would name the block <id>.
 func dedupeGuardBatchIDs(ids []string) (valid []string, skipped []GuardSkip) {
 	skipped = make([]GuardSkip, 0)
 	valid = make([]string, 0, len(ids))
 	seen := make(map[string]bool, len(ids))
 	for _, id := range ids {
-		parsed, err := uuid.Parse(id)
+		err := uuid.Validate(id)
 		if err == nil {
-			id = parsed.String()
+			id = uuid.MustParse(id).String()
 		}
 		if seen[id] {
 			continue
