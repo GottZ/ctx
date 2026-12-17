@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sort"
+	"strings"
 
 	"github.com/jackc/pgx/v5"
 
@@ -32,6 +34,20 @@ type CreateParams struct {
 	// write: the endpoint probe of the operator surface (ProbeEndpoint,
 	// review finding H1b). An error refuses the create.
 	Probe func(ctx context.Context) error
+	// UnderLock, when set, runs in the insert's transaction after LOCK
+	// TABLE context_backends IN SHARE ROW EXCLUSIVE MODE and before the
+	// INSERT: the operator surface's checks of the backend rows that must
+	// still hold when the row is written — the enabled embed rows against
+	// from_model (ErrFromModelNotServed) and the rows the probe tested. An
+	// error refuses the create; no backend write lands until the commit.
+	UnderLock func(ctx context.Context, tx pgx.Tx) error
+}
+
+// CreateDB is what Create runs on: reads, and the transaction of the insert
+// (*pgxpool.Pool).
+type CreateDB interface {
+	Querier
+	pgxdb.Beginner
 }
 
 // Validation errors — each names the exact §-anchored rule it enforces so a
@@ -53,6 +69,22 @@ var (
 	ErrActiveMigrationExists   = errors.New("embedmigration: create: another migration is already active (idx_embed_migration_single_active)")
 	ErrDiskCheckFailed         = errors.New("embedmigration: create: disk pre-flight check itself failed — fail-closed, refusing to start blind")
 	ErrDiskInsufficient        = errors.New("embedmigration: create: disk pre-flight estimate exceeds free space")
+	// ErrFromModelNotStored refuses a from_model the stored vectors do not
+	// name as the column's model (PR #638 review): ServingModel takes the
+	// migration's from_model for the model the vector column holds — from
+	// the create on, through an abort, until the next migration — and every
+	// backend write is judged by it. A column that holds vectors carries
+	// from_model's label on at least one of them and no label of another
+	// registered model; labels of unregistered models (an alias the
+	// equivalence probe proved, a vector from before the label) stay.
+	ErrFromModelNotStored = errors.New("embedmigration: create: the stored vectors do not name from_model as the model of the vector column")
+	// ErrFromModelNotServed refuses a from_model the enabled _global embed
+	// rows do not embed with: a row whose embed or dream-embed role resolves
+	// to another model without an equivalence proof that names from_model
+	// would be refused by every write once the migration records from_model
+	// — and it writes another space into the column today. The operator
+	// surface checks it under the lock of the insert (CreateParams.UnderLock).
+	ErrFromModelNotServed = errors.New("embedmigration: create: an enabled _global embed row embeds with another model than from_model, without an equivalence proof that names from_model")
 )
 
 // DiskEstimate is the Fehler payload for ErrDiskInsufficient — a caller can
@@ -127,13 +159,24 @@ func StatfsChecker(path string) DiskChecker {
 //  5. no leftover embedding_next data unless ReuseExisting — and if reused,
 //     the leftover data's embed_model_next matches to_model AND the prior
 //     migration did not end rolled_back (§4.10).
-//  6. disk pre-flight (§6.1): estimated temp+index bytes for the eligible
+//  6. the stored vectors name from_model as the column's model
+//     (ErrFromModelNotStored) — read in the same scan that counts the
+//     eligible blocks for total_blocks.
+//  7. disk pre-flight (§6.1): estimated temp+index bytes for the eligible
 //     block count against disk's free bytes. A disk-check ERROR is
 //     fail-closed (ErrDiskCheckFailed), not silently skipped.
-//  7. INSERT — a concurrent second active migration surfaces as
+//  8. one transaction: LOCK TABLE context_backends IN SHARE ROW EXCLUSIVE
+//     MODE (the swap's lock: no backend write lands until the commit, and
+//     a backend write that holds its lock is waited for and seen), to_backend
+//     again, CreateParams.UnderLock (the embed rows against from_model, the
+//     probed rows), then the INSERT — a backend write's embed space check
+//     reads ServingModel after its own lock, so it sees either no migration
+//     or this one with a from_model checked against the rows it ran beside.
+//     A concurrent second active migration surfaces as
 //     ErrActiveMigrationExists (the single-active partial-unique index is
-//     the actual race-proof gate; steps 1-6 are advisory/fast-fail).
-func Create(ctx context.Context, q Querier, p CreateParams, disk DiskChecker) (id string, err error) {
+//     the actual race-proof gate; steps 1-7 are advisory/fast-fail).
+func Create(ctx context.Context, db CreateDB, p CreateParams, disk DiskChecker) (id string, err error) {
+	q := Querier(db)
 	if p.FromModel == p.ToModel {
 		return "", ErrModelsIdentical
 	}
@@ -169,9 +212,12 @@ func Create(ctx context.Context, q Querier, p CreateParams, disk DiskChecker) (i
 		return "", err
 	}
 
-	totalBlocks, err := countEligibleBlocks(ctx, q)
+	labels, totalBlocks, err := eligibleBlockLabels(ctx, q)
 	if err != nil {
 		return "", fmt.Errorf("embedmigration: create: count eligible blocks: %w", err)
+	}
+	if err := checkColumnModel(ctx, q, p.FromModel, labels); err != nil {
+		return "", err
 	}
 	if disk != nil {
 		free, derr := disk()
@@ -184,16 +230,35 @@ func Create(ctx context.Context, q Querier, p CreateParams, disk DiskChecker) (i
 		}
 	}
 
-	err = q.QueryRow(ctx,
-		`INSERT INTO context_embed_migrations (from_model, to_model, to_backend, total_blocks)
-		 VALUES ($1, $2, $3, $4) RETURNING id::text`,
-		p.FromModel, p.ToModel, p.ToBackend, totalBlocks,
-	).Scan(&id)
-	if err != nil {
-		if pgxdb.UniqueViolation(err) {
-			return "", ErrActiveMigrationExists
+	err = pgxdb.Write(ctx, db, pgxdb.Stages{Begin: "embedmigration: create: begin", Commit: "embedmigration: create: commit"}, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `SET LOCAL lock_timeout = '5s'`); err != nil {
+			return fmt.Errorf("embedmigration: create: set lock_timeout: %w", err)
 		}
-		return "", fmt.Errorf("embedmigration: create: insert: %w", err)
+		if _, err := tx.Exec(ctx, `LOCK TABLE context_backends IN SHARE ROW EXCLUSIVE MODE`); err != nil {
+			return fmt.Errorf("embedmigration: create: lock context_backends: %w", err)
+		}
+		if err := validateToBackend(ctx, tx, p.ToBackend, p.ToModel); err != nil {
+			return err
+		}
+		if p.UnderLock != nil {
+			if err := p.UnderLock(ctx, tx); err != nil {
+				return err
+			}
+		}
+		if err := tx.QueryRow(ctx,
+			`INSERT INTO context_embed_migrations (from_model, to_model, to_backend, total_blocks)
+			 VALUES ($1, $2, $3, $4) RETURNING id::text`,
+			p.FromModel, p.ToModel, p.ToBackend, totalBlocks,
+		).Scan(&id); err != nil {
+			if pgxdb.UniqueViolation(err) {
+				return ErrActiveMigrationExists
+			}
+			return fmt.Errorf("embedmigration: create: insert: %w", err)
+		}
+		return nil
+	})
+	if err != nil {
+		return "", err
 	}
 	return id, nil
 }
@@ -310,14 +375,93 @@ func validateNoLeftoverNextData(ctx context.Context, q Querier, p CreateParams) 
 	return nil
 }
 
-// countEligibleBlocks mirrors the migration-backfill pending universe's base
+// eligibleBlockLabels mirrors the migration-backfill pending universe's base
 // set (§3.3, before subtracting already-migrated rows — Create wants the
 // TOTAL denominator for total_blocks, not the current pending count): live,
-// non-archived blocks that currently carry a from-space vector.
-func countEligibleBlocks(ctx context.Context, q Querier) (int64, error) {
-	var n int64
-	err := q.QueryRow(ctx,
-		`SELECT count(*) FROM context_blocks WHERE embedding IS NOT NULL AND NOT is_archived`,
-	).Scan(&n)
-	return n, err
+// non-archived blocks that currently carry a from-space vector — counted per
+// label (embed_model, "" for a vector without one) in the one scan, which
+// is the stored side's witness of the column's model (checkColumnModel).
+// Without an index on the labels this reads the heap, as the count alone
+// did before.
+func eligibleBlockLabels(ctx context.Context, q Querier) (map[string]int64, int64, error) {
+	rows, err := q.Query(ctx,
+		`SELECT COALESCE(embed_model, ''), count(*) FROM context_blocks
+		 WHERE embedding IS NOT NULL AND NOT is_archived GROUP BY 1`)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+	labels := map[string]int64{}
+	var total int64
+	for rows.Next() {
+		var label string
+		var n int64
+		if err := rows.Scan(&label, &n); err != nil {
+			return nil, 0, err
+		}
+		labels[label] = n
+		total += n
+	}
+	return labels, total, rows.Err()
+}
+
+// checkColumnModel holds from_model against the labels of the stored vectors
+// (ErrFromModelNotStored): a column without vectors says nothing; one with
+// vectors must carry from_model's label on one of them and no label of
+// another registered model (to_model's among them: a row that already
+// embeds with it). An unregistered label stays — an alias of the column's
+// model on a row the equivalence probe proved (lonius-style rows), which the
+// migration re-embeds like every other block.
+func checkColumnModel(ctx context.Context, q Querier, fromModel string, labels map[string]int64) error {
+	if len(labels) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(labels))
+	for k := range labels {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	registered := map[string]bool{}
+	rows, err := q.Query(ctx, `SELECT model_key FROM context_embed_models WHERE model_key = ANY($1)`, keys)
+	if err != nil {
+		return fmt.Errorf("embedmigration: create: read the register: %w", err)
+	}
+	for rows.Next() {
+		var k string
+		if err := rows.Scan(&k); err != nil {
+			rows.Close()
+			return fmt.Errorf("embedmigration: create: read the register: %w", err)
+		}
+		registered[k] = true
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("embedmigration: create: read the register: %w", err)
+	}
+	var foreign []string
+	for _, k := range keys {
+		if k != fromModel && registered[k] {
+			foreign = append(foreign, k)
+		}
+	}
+	if labels[fromModel] > 0 && len(foreign) == 0 {
+		return nil
+	}
+	held := make([]string, 0, len(keys))
+	for _, k := range keys {
+		name := fmt.Sprintf("%q", k)
+		if k == "" {
+			name = "(no label)"
+		}
+		if registered[k] {
+			name += " registered"
+		}
+		held = append(held, fmt.Sprintf("%s: %d", name, labels[k]))
+	}
+	why := "no stored vector carries it"
+	if len(foreign) > 0 {
+		why = "vectors of another registered model are stored (" + strings.Join(foreign, ", ") + ")"
+	}
+	return fmt.Errorf("%w (%q: %s; the column holds %s) — create the migration from the model the column holds; "+
+		"vectors of another registered model in the column are a mixed space already: re-embed them first", ErrFromModelNotStored, fromModel, why, strings.Join(held, ", "))
 }

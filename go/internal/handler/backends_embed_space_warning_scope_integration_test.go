@@ -43,6 +43,11 @@ func TestBackendEmbedSpaceWarningKeepsToTheScope(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Ends the transaction when the setup fails before the commit: the
+	// test database's cleanup closes the pool, which waits for the
+	// connection a transaction still holds (PR #638 review). After the
+	// commit it is a no-op.
+	defer func() { _ = tx.Rollback(ctx) }()
 	if _, err := store.CreateBackend(ctx, tx, &backends.Backend{
 		Name: "warn-b-embed", Host: "https://embed.example.org", Protocol: backends.ProtocolOpenAI,
 		ProviderClass: backends.ProviderGeneric, Trust: backends.TrustFull, Locality: backends.LocalityExternal,
