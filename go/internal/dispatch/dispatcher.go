@@ -771,12 +771,15 @@ scan:
 				d.handoffLocked(st, w, true)
 				continue scan
 			}
+			// A waiter of several targets queued elsewhere takes the unit in
+			// its class's rank (AcquireAny, any.go).
+			if w := d.foreignPickLocked(st, c, slots); w != nil {
+				d.seatLocked(st, w, true)
+				continue scan
+			}
 		}
 		break
 	}
-	// Units its own queues leave free go to a waiter of several targets
-	// queued elsewhere (AcquireAny, any.go).
-	d.seatFreedLocked(st, slots)
 }
 
 // drainExternalLocked ends the waiters of each external class that can

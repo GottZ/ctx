@@ -538,3 +538,100 @@ func TestAcquireAnyInteractivePreemptsOnlyWhenAllAreFull(t *testing.T) {
 	}
 	l.Release()
 }
+
+// The wait choice skips a target whose queue cap would refuse the request
+// while another candidate has room (review finding 3).
+func TestAcquireAnyWaitChoiceRespectsTheQueueCap(t *testing.T) {
+	s := DefaultSettings()
+	s.BackgroundQueueMax = 2
+	d, _ := newTestDispatcher(t, s, slotsPolicy(map[string]int{testOrigin: 4, anyOriginB: 1}))
+	reqA := Request{Target: Target{Origin: testOrigin}, Class: ClassBackground, Role: "embed"}
+	reqB := Request{Target: Target{Origin: anyOriginB}, Class: ClassBackground, Role: "embed"}
+	for i := 0; i < 4; i++ {
+		l, _, _ := d.Acquire(context.Background(), reqA)
+		defer l.Release()
+	}
+	hB, _, _ := d.Acquire(context.Background(), reqB)
+	waitCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	for i := 0; i < 2; i++ {
+		go func() {
+			if l, _, err := d.Acquire(waitCtx, reqA); err == nil {
+				l.Release()
+			}
+		}()
+	}
+	waitFor(t, "A's queue at its cap", func() bool { return backgroundWaiting(d, testOrigin) == 2 })
+	got := make(chan error, 1)
+	go func() {
+		_, l, _, err := d.AcquireAny(context.Background(), bgCands(testOrigin, anyOriginB))
+		if err == nil {
+			l.Release()
+		}
+		got <- err
+	}()
+	waitFor(t, "the waiter queued on B", func() bool { return backgroundWaiting(d, anyOriginB) == 1 })
+	hB.Release()
+	if err := <-got; err != nil {
+		t.Fatalf("AcquireAny = %v, want admission on B (A's queue was full)", err)
+	}
+}
+
+// A foreign interactive waiter keeps its class rank on the target that
+// frees: it goes before that target's own aged background head (review
+// finding 4).
+func TestAcquireAnyForeignInteractiveBeforeAgedBackground(t *testing.T) {
+	s := DefaultSettings()
+	s.BackgroundAgingAfter = 30 * time.Millisecond
+	d, _ := newTestDispatcher(t, s, slotsPolicy(map[string]int{testOrigin: 1, anyOriginB: 1}))
+	bg := func(o string) Request { return Request{Target: Target{Origin: o}, Class: ClassBackground, Role: "chat"} }
+	hA, _, _ := d.Acquire(context.Background(), bg(testOrigin))
+	defer hA.Release()
+	hB, _, _ := d.Acquire(context.Background(), bg(anyOriginB))
+	done := d.InteractiveArrived() // demand: background waits behind the herald
+	defer done()
+	bgDone := make(chan *Lease, 1)
+	go func() {
+		l, _, err := d.Acquire(context.Background(), bg(anyOriginB))
+		if err != nil {
+			bgDone <- nil
+			return
+		}
+		bgDone <- l
+	}()
+	waitFor(t, "B's background head queued", func() bool { return backgroundWaiting(d, anyOriginB) == 1 })
+	time.Sleep(60 * time.Millisecond) // the head ages past BackgroundAgingAfter
+	ireq := func(o string) Request { return Request{Target: Target{Origin: o}, Class: ClassInteractive, Role: "chat"} }
+	type res struct {
+		idx int
+		l   *Lease
+		err error
+	}
+	got := make(chan res, 1)
+	go func() {
+		idx, l, _, err := d.AcquireAny(ictx(principal("p")), []Candidate{{Request: ireq(testOrigin)}, {Request: ireq(anyOriginB)}})
+		got <- res{idx, l, err}
+	}()
+	waitFor(t, "the interactive waiter queued on A", func() bool {
+		for _, ts := range d.Snapshot().Targets {
+			if ts.Origin == canonicalOrigin(testOrigin) && ts.Interactive.Waiting == 1 {
+				return true
+			}
+		}
+		return false
+	})
+	hB.Release()
+	select {
+	case r := <-got:
+		if r.err != nil || r.idx != 1 {
+			t.Fatalf("interactive = (%d, %v), want admission on B", r.idx, r.err)
+		}
+		r.l.Release()
+	case <-time.After(2 * time.Second):
+		t.Fatal("B's aged background head took the unit before the waiting interactive request")
+	}
+	done()
+	if l := <-bgDone; l != nil {
+		l.Release()
+	}
+}

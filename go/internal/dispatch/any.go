@@ -35,8 +35,9 @@ import (
 // Candidate is one target of a request that more than one target may serve
 // (the equal-priority rows of a backend chain): the request for that target
 // and its stage. A lower stage is asked first — the pool puts the home
-// target of a prompt-cache affinity, or the rows without a recent failure,
-// on a lower stage; within a stage the dispatcher chooses.
+// target of a prompt-cache affinity on the lowest stage (a row that sits out
+// after a failure is no candidate at all, backends.Balanced); within a stage
+// the dispatcher chooses.
 type Candidate struct {
 	Request Request
 	Stage   int
@@ -239,7 +240,7 @@ func (d *Dispatcher) chooseLocked(ctx context.Context, cands []Candidate, class 
 	bestWait := 0.0
 	for k := 0; k < m; k++ {
 		i := ch.distinct[(start+k)%m]
-		if !d.waitableLocked(ch.sts[i], ch.ws[i]) {
+		if !d.waitableLocked(ch.sts[i], ch.ws[i]) || !d.queueRoomLocked(ch.sts[i], ch.ws[i]) {
 			continue
 		}
 		wait := d.expectedWaitLocked(ch.sts[i], ch.ws[i], timed)
@@ -249,8 +250,9 @@ func (d *Dispatcher) chooseLocked(ctx context.Context, cands []Candidate, class 
 		}
 	}
 	if best < 0 {
-		// No candidate could ever admit it (an external request no target
-		// offers): the first candidate gives the refusal Acquire gives.
+		// No candidate could admit it or queue it (an external request no
+		// target offers, every in-house queue at its cap): the first
+		// candidate gives the refusal Acquire gives.
 		best = 0
 	}
 	ch.idx = best
@@ -289,6 +291,22 @@ func (d *Dispatcher) waitableLocked(st *targetState, w *waiter) bool {
 	}
 	capacity := d.externalWeightCap(st.origin)
 	return capacity > 0 && w.weight >= 1 && w.weight <= capacity
+}
+
+// queueRoomLocked reports whether an in-house waiter would pass the caps of
+// the queue it would wait in (enqueueLocked's checks without the push), so
+// the wait choice never picks a target that refuses it with a cap while
+// another candidate has room. The external classes keep their one target
+// and their own ladder (always true here).
+func (d *Dispatcher) queueRoomLocked(st *targetState, w *waiter) bool {
+	set := d.currentSettings()
+	switch w.class {
+	case ClassInteractive:
+		return capLadder(st.interactive, w, set.InteractiveQueuePerPrincipal, set.InteractiveQueuePerTenant, set.InteractiveQueueMax) == nil
+	case ClassBackground:
+		return set.BackgroundQueueMax <= 0 || st.background.len() < set.BackgroundQueueMax
+	}
+	return true
 }
 
 // relativeLoadLocked is the load of a target with a free unit as the
@@ -351,6 +369,46 @@ func (d *Dispatcher) leaveAltsLocked(w *waiter) {
 	w.alts = nil
 }
 
+// foreignPickLocked is the oldest in-house waiter of class c queued on
+// another target that st may admit now (a newcomer of c would be admitted:
+// eligibleNowLocked — free unit, herald term, no higher-ranked head waiting,
+// no own waiter of c ahead), nil when there is none. The wake scan asks it
+// for each in-house class right after st's own queue of that class, so a
+// foreign waiter keeps its class rank against st's own lower classes (an
+// aged background head of st never overtakes a foreign interactive waiter).
+func (d *Dispatcher) foreignPickLocked(st *targetState, c Class, slots int) *waiter {
+	if len(st.foreign) == 0 || c.External() || (slots > 0 && !d.eligibleNowLocked(st, c, 1, slots)) {
+		return nil
+	}
+	var pick *waiter
+	for w := range st.foreign {
+		if w.class == c && (pick == nil || w.enqueued.Before(pick.enqueued)) {
+			pick = w
+		}
+	}
+	return pick
+}
+
+// seatLocked admits the foreign waiter w on st: out of its home queue, with
+// this candidate's index, reap reference and deadline, then the handoff
+// (which leaves every other target's foreign set).
+func (d *Dispatcher) seatLocked(st *targetState, w *waiter, slotHeld bool) {
+	var seat altSeat
+	for _, a := range w.alts {
+		if a.st == st {
+			seat = a
+		}
+	}
+	switch w.class {
+	case ClassInteractive:
+		w.home.interactive.remove(w)
+	case ClassBackground:
+		w.home.background.remove(w)
+	}
+	w.chosen, w.reapRef, w.deadlineIn = seat.idx, seat.reapRef, seat.deadlineIn
+	d.handoffLocked(st, w, slotHeld)
+}
+
 // seatFreedLocked hands the units st's own queues left free to the in-house
 // waiters of several candidates queued on another target (oldest first, in
 // class rank order): each is taken out of its home queue and admitted here
@@ -362,35 +420,13 @@ func (d *Dispatcher) seatFreedLocked(st *targetState, slots int) {
 	for len(st.foreign) > 0 {
 		var pick *waiter
 		for _, c := range d.currentSettings().RankOrder {
-			if c.External() || (slots > 0 && !d.eligibleNowLocked(st, c, 1, slots)) {
-				continue
-			}
-			for w := range st.foreign {
-				if w.class == c && (pick == nil || w.enqueued.Before(pick.enqueued) ||
-					(w.enqueued.Equal(pick.enqueued) && w.seq < pick.seq)) {
-					pick = w
-				}
-			}
-			if pick != nil {
+			if pick = d.foreignPickLocked(st, c, slots); pick != nil {
 				break
 			}
 		}
 		if pick == nil {
 			return
 		}
-		var seat altSeat
-		for _, a := range pick.alts {
-			if a.st == st {
-				seat = a
-			}
-		}
-		switch pick.class {
-		case ClassInteractive:
-			pick.home.interactive.remove(pick)
-		case ClassBackground:
-			pick.home.background.remove(pick)
-		}
-		pick.chosen, pick.reapRef, pick.deadlineIn = seat.idx, seat.reapRef, seat.deadlineIn
-		d.handoffLocked(st, pick, slots > 0)
+		d.seatLocked(st, pick, slots > 0)
 	}
 }

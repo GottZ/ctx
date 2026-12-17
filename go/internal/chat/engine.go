@@ -504,6 +504,12 @@ chainLoop:
 		// backend event: the dispatcher picks the row (acquireQueuedAt). A
 		// row without peers keeps the order of before — the event, then the
 		// acquire inside the run loop.
+		// A turn whose budget is spent ends before any lease (it would wait in
+		// the queue only to give the lease back unused): asked on chain[i],
+		// whose model every row of its group shares.
+		if _, left := e.budgetFor(chain[i], budgetLeft, spent); !left {
+			return streamOutcome{backend: chain[i], model: chain[i].ModelFor("chat").Model, err: errEmptyAnswer, spent: spent}
+		}
 		pre, failed := e.stepLease(ctx, adm, chain, i, iter, sink, spent)
 		if failed != nil {
 			return *failed
