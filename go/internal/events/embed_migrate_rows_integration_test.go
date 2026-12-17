@@ -31,6 +31,7 @@ import (
 	"github.com/GottZ/ctx/internal/dispatch"
 	"github.com/GottZ/ctx/internal/dream"
 	"github.com/GottZ/ctx/internal/embed"
+	"github.com/GottZ/ctx/internal/store"
 	"github.com/GottZ/ctx/internal/testdb"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -433,6 +434,83 @@ func TestEmbedMigrateRowsAreCheckedAgainstTheStoredVectors(t *testing.T) {
 		st := readMigrationRow(t, pool, migID)
 		if st.Status != "paused" || st.LastErr == nil || !strings.Contains(*st.LastErr, "another space") {
 			t.Fatalf("status = %q, last_error = %v, want paused naming another space (to_backend compared with the block another configuration stored)", st.Status, st.LastErr)
+		}
+	})
+
+	// Issue #650 point 4: to_backend's first batch filled the record of its
+	// stores before the check (the cap of migrationRowOwnCap), and edits
+	// cleared every one of those vectors before the next cycle. Nothing was
+	// stored any more, so no check ran, and the cap refused every new store —
+	// also after a pause and a resume. The record keeps only the blocks that
+	// still carry a vector the row stored.
+	t.Run("first_vectors_cleared_by_edits_leave_no_cap_behind", func(t *testing.T) {
+		defer resetMigrationFixture(t, pool)
+		migID := seedMigrationRow(t, pool, "running")
+		ids := make([]string, migrationRowOwnCap+2)
+		for i := range ids {
+			ids[i] = seedMigratableBlock(t, pool, fmt.Sprintf("cleared-%03d", i), fmt.Sprintf("content %d", i), "internal", time.Duration(1000-i)*time.Minute)
+		}
+		a := newSpaceServer(t, 1, 0)
+		s := newSched()
+		r := router(embedNextPoolRow("embed-a", a.url, 100))
+		cycle(s, r, migrationRowOwnCap)
+		if got := countNextEmbedded(t, pool); got != migrationRowOwnCap {
+			t.Fatalf("precondition: first batch stored %d, want %d", got, migrationRowOwnCap)
+		}
+		for _, id := range ids[:migrationRowOwnCap] {
+			if err := store.InvalidateEmbeddingTx(ctx, pool, id); err != nil { // an edit of the block's text
+				t.Fatal(err)
+			}
+		}
+		cycle(s, r, 2)
+		if got := countNextEmbedded(t, pool); got == 0 {
+			t.Fatalf("stored after the first vectors were cleared = 0, want to_backend storing again")
+		}
+		if st := readMigrationRow(t, pool, migID); st.Status == "paused" {
+			t.Errorf("paused: %v", st.LastErr)
+		}
+	})
+
+	// The same reconciliation keeps a block whose first vector still stands —
+	// here an archived one, which no lookup takes for an anchor until it is
+	// restored: to_backend is never its own anchor once it is.
+	t.Run("a_first_vector_that_still_stands_stays_in_the_record", func(t *testing.T) {
+		defer resetMigrationFixture(t, pool)
+		migID := seedMigrationRow(t, pool, "running")
+		ids := make([]string, migrationRowOwnCap+2)
+		for i := range ids {
+			ids[i] = seedMigratableBlock(t, pool, fmt.Sprintf("kept-%03d", i), fmt.Sprintf("content %d", i), "internal", time.Duration(1000-i)*time.Minute)
+		}
+		a := newSpaceServer(t, 1, 0)
+		s := newSched()
+		r := router(embedNextPoolRow("embed-a", a.url, 100))
+		cycle(s, r, migrationRowOwnCap)
+		if _, err := pool.Exec(ctx, `UPDATE context_blocks SET is_archived = true WHERE id = $1::uuid`, ids[0]); err != nil {
+			t.Fatal(err)
+		}
+		for _, id := range ids[1:migrationRowOwnCap] {
+			if err := store.InvalidateEmbeddingTx(ctx, pool, id); err != nil {
+				t.Fatal(err)
+			}
+		}
+		cycle(s, r, 2) // nothing live is stored: to_backend stores again
+		if _, err := pool.Exec(ctx, `UPDATE context_blocks SET is_archived = false WHERE id = $1::uuid`, ids[0]); err != nil {
+			t.Fatal(err)
+		}
+		// Another configuration stored a block in another space, newer than
+		// the restored one.
+		other := make([]float32, embed.TargetDims)
+		for i := range other {
+			other[i] = float32(math.Sin(float64(i*7)) + 0.01)
+		}
+		if _, err := pool.Exec(ctx, `UPDATE context_blocks SET embedding_next = $2, embed_model_next = $3 WHERE id = $1::uuid`,
+			ids[10], pgvec.NewVector(other), migToModel); err != nil {
+			t.Fatal(err)
+		}
+		cycle(s, r, 1)
+		st := readMigrationRow(t, pool, migID)
+		if st.Status != "paused" || st.LastErr == nil || !strings.Contains(*st.LastErr, "another space") {
+			t.Fatalf("status = %q, last_error = %v, want paused naming another space (to_backend compared with the block another configuration stored, not with its own restored one)", st.Status, st.LastErr)
 		}
 	})
 

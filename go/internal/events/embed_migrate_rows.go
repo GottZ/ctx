@@ -184,6 +184,7 @@ func (s *Scheduler) checkMigrationRows(ctx context.Context, router *dream.Router
 			return "", true
 		}
 		if !exist {
+			c.keepLiveOwn(ctx, s.pool, mig.ToModel)
 			c.mu.Lock()
 			c.none = true
 			c.mu.Unlock()
@@ -237,6 +238,57 @@ func (s *Scheduler) checkMigrationRows(ctx context.Context, router *dream.Router
 		}
 	}
 	return "", true
+}
+
+// keepLiveOwn reconciles the records of the stores before a check with the
+// stored vectors: a block that no longer carries a vector of toModel (an
+// edit cleared it) leaves the record, a block that does stays in it — so the
+// cap of accepts counts what is stored, and a row is still never its own
+// anchor (issue #650: edits cleared all of to_backend's first vectors, no
+// check ran without a stored vector, and the full record refused every store,
+// also after a resume). A read that fails keeps the records as they are.
+func (c *migrationRowChecks) keepLiveOwn(ctx context.Context, q embedmigration.Querier, toModel string) {
+	c.mu.Lock()
+	var ids []string
+	for _, r := range c.rows {
+		ids = append(ids, r.own...)
+	}
+	c.mu.Unlock()
+	if len(ids) == 0 {
+		return
+	}
+	rows, err := q.Query(ctx, `SELECT id::text FROM context_blocks
+		 WHERE id = ANY($1::uuid[]) AND embedding_next IS NOT NULL AND embed_model_next = $2`, ids, toModel)
+	if err != nil {
+		slog.Warn("scheduler: embed migration row check: read the first vectors", "error", err)
+		return
+	}
+	live := map[string]bool{}
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			slog.Warn("scheduler: embed migration row check: read the first vectors", "error", err)
+			return
+		}
+		live[id] = true
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		slog.Warn("scheduler: embed migration row check: read the first vectors", "error", err)
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, r := range c.rows {
+		kept := r.own[:0]
+		for _, id := range r.own {
+			if live[id] {
+				kept = append(kept, id)
+			}
+		}
+		r.own = kept
+	}
 }
 
 // resetWaits starts the counts over: called with a pause, so that a resume
