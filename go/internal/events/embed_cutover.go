@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/GottZ/ctx/internal/backends"
+	"github.com/GottZ/ctx/internal/config"
 	"github.com/GottZ/ctx/internal/embedmigration"
 	"github.com/GottZ/ctx/internal/pgxdb"
 	"github.com/jackc/pgx/v5"
@@ -1015,6 +1016,16 @@ func RollbackEmbedMigration(ctx context.Context, db *pgxpool.Pool, bpool *backen
 	}
 	if res.SweepCleared, err = sweepForeignServingVectors(ctx, db, row.fromModel); err != nil {
 		postErrs = append(postErrs, err)
+	}
+	// An environment value of a cosine-scale key on this instance (issue
+	// #651, point 5): the confirm refuses it, the way back is not refused,
+	// but the answer names it — bound to no model, it applies to
+	// from_model's space now. Other instances' environments are not seen.
+	if vars := config.CosineEnvOverrides(); len(vars) > 0 {
+		w := fmt.Sprintf("%s set on this instance: a cosine bound to no model, it applies to %s's space after the rollback — "+
+			"write the value as a setting (it is bound to the serving model) and remove the variable on every instance", strings.Join(vars, ", "), row.fromModel)
+		res.Warnings = append(res.Warnings, w)
+		slog.Warn("embed-cutover: rollback with a cosine-scale environment value", "migration_id", migrationID, "variables", vars)
 	}
 	if w, err := rollbackCalibrationWarning(ctx, db, row.fromModel); err != nil {
 		postErrs = append(postErrs, err)

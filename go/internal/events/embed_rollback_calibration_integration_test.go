@@ -42,3 +42,30 @@ func TestRollbackNamesAnUncalibratedDestination(t *testing.T) {
 		t.Errorf("rollback onto %s without calibration: warnings %q, want one naming the model and its missing calibration", migFromModel, res.Warnings)
 	}
 }
+
+// TestRollbackNamesACosineEnvironmentValue (issue #651, point 5, this
+// instance's part): the confirm refuses while an environment variable of its
+// instance sets a cosine-scale key, the rollback did not look. The way back
+// is not refused for it, but its answer names the variable: bound to no
+// model, it applies to from_model's space after the rollback.
+func TestRollbackNamesACosineEnvironmentValue(t *testing.T) {
+	pool := testdb.SetupTestDB(t)
+	ctx := context.Background()
+	defer resetCutoverFixture(t, pool)
+	migID := seedConfirmReady(t, pool, 0)
+	if err := embedmigration.SetCalibration(ctx, pool, migToModel, &embedmigration.Calibration{
+		Guard: &embedmigration.GuardCalibration{ThresholdDuplicate: 0.995, ThresholdReview: 0.935}, Source: "test"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ConfirmEmbedMigration(ctx, pool, backends.NewPool(pool, nil), migID); err != nil {
+		t.Fatalf("confirm: %v", err)
+	}
+	t.Setenv("CTX_SEMANTIC_FLOOR", "0.42")
+	res, err := RollbackEmbedMigration(ctx, pool, backends.NewPool(pool, nil), migID, "cosine environment test")
+	if err != nil {
+		t.Fatalf("rollback: %v", err)
+	}
+	if len(res.Warnings) != 1 || !strings.Contains(res.Warnings[0], "CTX_SEMANTIC_FLOOR") {
+		t.Errorf("rollback with CTX_SEMANTIC_FLOOR set: warnings %q, want one naming the variable", res.Warnings)
+	}
+}
