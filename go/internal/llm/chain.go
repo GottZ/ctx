@@ -353,10 +353,21 @@ func ChatChainVia(ctx context.Context, call ChatFunc, chain []backends.Backend, 
 		// answer needs to be decoded again the same way.
 		callCtx := runCtx
 		if callarchive.CallFrom(ctx) != nil {
-			callCtx = callarchive.WithAttempt(runCtx, &callarchive.Attempt{
+			att := &callarchive.Attempt{
 				Backend: b.Name, Index: i, ProviderClass: b.ProviderClass,
 				Model: resolved.Model, Decode: opts.archiveDecode(variant),
-			})
+			}
+			// The variant this row sends is the attempt's prompt identity in
+			// the archive, with the variant's own version — as
+			// StampSentVariant makes it the llmlog row's; a row without a
+			// pick sends the body and its row carries the call's identity.
+			if variant != "" {
+				att.PromptID, att.PromptVariant = opts.Variants.ID, variant
+				if ident, ok := prompts.LookupVariant(opts.Variants.ID, variant); ok {
+					att.PromptID, att.PromptVersion, att.PromptVariant = ident.ID, ident.Version, ident.Variant
+				}
+			}
+			callCtx = callarchive.WithAttempt(runCtx, att)
 		}
 
 		start := time.Now()

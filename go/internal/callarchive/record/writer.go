@@ -435,6 +435,12 @@ func (r *Recorder) insertRow(ctx context.Context, tx pgx.Tx, rw *row, scopes []s
 	var attempt *int16
 	var backend, model *string
 	var decode map[string]any
+	// The prompt identity is the one the attempt sent: a variant its row
+	// picked, else the call's own.
+	promptID, promptVersion, promptVariant := c.PromptID, c.PromptVersion, c.PromptVariant
+	if a := rw.att; a != nil && a.PromptVariant != "" {
+		promptID, promptVersion, promptVariant = a.PromptID, a.PromptVersion, a.PromptVariant
+	}
 	if a := rw.att; a != nil {
 		i := int16(min(a.Index, 32767)) //nolint:gosec // G115: clamped
 		attempt = &i
@@ -462,7 +468,7 @@ func (r *Recorder) insertRow(ctx context.Context, tx pgx.Tx, rw *row, scopes []s
 	dur := int32(min(rw.dur.Milliseconds(), 1<<31-1)) //nolint:gosec // G115: clamped
 	_, err := tx.Exec(ctx, insertSQL,
 		nullStr(c.ID), nullStr(c.Group), attempt, rw.retry, c.Pipeline,
-		nullStr(c.PromptID), nullStr(c.PromptVersion), nullStr(c.PromptVariant),
+		nullStr(promptID), nullStr(promptVersion), nullStr(promptVariant),
 		nullStr(rw.wire), nullStr(rw.path), backend, model, scopes, nullStr(c.Sensitivity),
 		reqKey, reqZ, int32(min(reqBytes, 1<<31-1)), status, respZ, respSize, rw.complete, //nolint:gosec // G115: clamped
 		headers, nullStr(rw.errClass), dur, decode, inZ, c.Nonces, nullStr(r.opts.Version),

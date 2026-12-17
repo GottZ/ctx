@@ -23,6 +23,7 @@ import (
 	"github.com/GottZ/ctx/internal/callarchive/record"
 	"github.com/GottZ/ctx/internal/guard"
 	"github.com/GottZ/ctx/internal/llmlog"
+	"github.com/GottZ/ctx/internal/prompts"
 	"github.com/GottZ/ctx/internal/store"
 	"github.com/GottZ/ctx/internal/testdb"
 )
@@ -410,5 +411,115 @@ func TestCallArchiveScopesOfANeighbourInASecondScope(t *testing.T) {
 	}
 	if strings.Join(scopes, ",") != "private,shared" {
 		t.Errorf("scopes %v, want both scopes the prompt shows: private,shared", scopes)
+	}
+}
+
+// TestCallArchivePromptIdentityPerAttempt (review of #689, bot Nr. 21): the
+// prompt columns of a row name what THIS attempt sent. The chain picks the
+// wording per backend row (a model_map entry's prompts), so a dream-eval
+// decide on a row that picks none-by-default sends that variant and its row
+// says so, with the variant's own version; a fallback from that row to one
+// without a pick sends the body, and that attempt's row names the body
+// again. The call site stamps the body's identity once per call — without
+// the attempt's own, every row would name the body.
+func TestCallArchivePromptIdentityPerAttempt(t *testing.T) {
+	ctx := context.Background()
+	pool := testdb.SetupTestDB(t)
+	const srcID, candID = "019f0000-0000-7000-8000-0000000021a1", "019f0000-0000-7000-8000-0000000021a2"
+	t0 := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	gvInsert(t, pool, srcID, "private", "Quelle", "Die Schwelle liegt bei 0,98.", gvVec(2), t0)
+	gvInsert(t, pool, candID, "private", "Kandidat", "Gemessen: Schwelle 0,98.", gvVec(3), t0)
+	src := BlockInfo{ID: srcID, Title: "Quelle", Content: "Die Schwelle liegt bei 0,98.", Scope: "private", Sensitivity: backends.SensInternal}
+	cand := BlockInfo{ID: candID, Title: "Kandidat", Content: "Gemessen: Schwelle 0,98.", Scope: "private", Sensitivity: backends.SensInternal}
+
+	variant, ok := prompts.LookupVariant(promptDecideEval.ID, "none-by-default")
+	if !ok || variant.Version == promptDecideEval.Version {
+		t.Fatalf("fixture: variant %+v (found %v) must have a version of its own beside the body's %s", variant, ok, promptDecideEval.Version)
+	}
+	var calls atomic.Int64
+	// A decide's answer: the bare letter, its logprobs with the runner-up.
+	answer := []byte(`{"id":"synthetic-decide","object":"chat.completion","model":"m","choices":[{"index":0,"finish_reason":"length",
+	  "message":{"role":"assistant","content":"E"},
+	  "logprobs":{"content":[{"token":"E","logprob":-0.105,"top_logprobs":[{"token":"E","logprob":-0.105},{"token":"D","logprob":-2.303}]}]}}],
+	  "usage":{"prompt_tokens":100,"completion_tokens":1}}`)
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		calls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(answer)
+	}))
+	defer up.Close()
+	down := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		calls.Add(1)
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer down.Close()
+	row := func(name, host string, prio int, picks map[string]string) backends.Backend {
+		return backends.Backend{ID: name, Name: name, Host: host, Protocol: backends.ProtocolOpenAI,
+			Trust: backends.TrustFull, Locality: "lan", Roles: []string{backends.RoleDream}, Priority: prio, Enabled: true,
+			ModelMap: map[string]backends.ModelSpec{"default": {Model: "m-" + name, Params: map[string]any{"think": false}, Prompts: picks}}}
+	}
+	router := func(rows ...backends.Backend) *Router {
+		p := backends.NewPool(nil, nil)
+		p.SeedSnapshotForTest(rows)
+		return &Router{Pool: p, Admit: testAdmit(), DecideMode: DecideModeEval}
+	}
+	rec := archiveTestRecorder(t, defaultTenantPolicy(), record.Options{Pool: pool})
+	pick := map[string]string{promptDecideEval.ID: "none-by-default"}
+
+	// One row that picks the variant; then a walk whose picking row fails
+	// (503) and whose second row, without a pick, answers.
+	if _, err := EvaluateRelationships(ctx, pool, router(row("pick", up.URL, 100, pick)), DreamOptions(), src, []BlockInfo{cand}); err != nil {
+		t.Fatalf("decide on the picking row: %v", err)
+	}
+	if _, err := EvaluateRelationships(ctx, pool, router(row("down", down.URL, 100, pick), row("body", up.URL, 50, nil)),
+		DreamOptions(), src, []BlockInfo{cand}); err != nil {
+		t.Fatalf("decide with the fallback: %v", err)
+	}
+	sctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	if err := rec.Settle(sctx); err != nil {
+		t.Fatal(err)
+	}
+	if calls.Load() != 3 {
+		t.Fatalf("the backends got %d calls, want 3 (pick; down, then body)", calls.Load())
+	}
+
+	rows, err := pool.Query(ctx, `SELECT backend_name, attempt, coalesce(prompt_id, ''), coalesce(prompt_version, ''),
+	    coalesce(prompt_variant, ''), coalesce(decode->>'prompt_variant', '')
+	  FROM context_call_archive WHERE pipeline = 'dream-eval'`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	type ident struct {
+		attempt                             int16
+		id, version, variant, decodeVariant string
+	}
+	got := map[string]ident{}
+	for rows.Next() {
+		var name string
+		var r ident
+		if err := rows.Scan(&name, &r.attempt, &r.id, &r.version, &r.variant, &r.decodeVariant); err != nil {
+			t.Fatal(err)
+		}
+		if _, dup := got[name]; dup {
+			t.Errorf("two rows of backend %s", name)
+		}
+		got[name] = r
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	sent := ident{id: promptDecideEval.ID, version: variant.Version, variant: "none-by-default", decodeVariant: "none-by-default"}
+	body := ident{id: promptDecideEval.ID, version: promptDecideEval.Version, attempt: 1}
+	want := map[string]ident{"pick": sent, "down": sent, "body": body}
+	if len(got) != len(want) {
+		t.Errorf("rows %+v, want one per attempt: %+v", got, want)
+	}
+	for name, w := range want {
+		if got[name] != w {
+			t.Errorf("row of backend %s: %+v, want %+v", name, got[name], w)
+		}
 	}
 }

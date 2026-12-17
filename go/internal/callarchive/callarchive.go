@@ -89,6 +89,11 @@ type Attempt struct {
 	Index         int
 	ProviderClass string
 	Model         string
+	// PromptID, PromptVersion and PromptVariant are the identity of the
+	// variant of the call's prompt this attempt's row picked and sent
+	// (llm.PromptVariants); empty when the attempt sent the call's own
+	// prompt, whose identity the Call carries.
+	PromptID, PromptVersion, PromptVariant string
 	// Decode holds the decode options of the attempt that are not on the
 	// wire (llm.Options.DecideAfterThinking, whether a reasoning trace may
 	// stand in for the answer, the thinking stage, the prompt variant): the
