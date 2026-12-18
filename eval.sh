@@ -133,8 +133,10 @@ negative_conf_ok() {
 # December 7 / Dec 7th, 7 December / 7th of December. A day is matched as a
 # whole: "17.12." does not name the 7th, and neither does the "7.12." inside
 # "v5.7.12." or "v7.12.". A month name is a whole word ("7 mayors" names no
-# day). A year beside the day belongs to the date: "07.12.2025" and "December
-# 7, 2025" do not name a day of a week in 2026; a date without a year does.
+# day), and a day ends where its number ends ("December 7zip" names none). A
+# year beside the day belongs to the date, however it is set off ("07.12.2025",
+# "7.12. 2025", "December 7,2025", "7 Dec. 2025" do not name a day of a week in
+# 2026); a date without a year does.
 #
 # The server computes the week on its own clock. A ctxd container runs on UTC
 # unless the operator sets a zone, which is at most 14 hours off. Within 14
@@ -163,11 +165,13 @@ for shift in (-14, 0, 14):
     monday = (t - dt.timedelta(days=t.isoweekday() - 1 + 7)).date()
     days.update(monday + dt.timedelta(days=i) for i in range(7))
 
-def named(pattern, year, short_year=False):
-    """Whether the answer carries the pattern with no year beside it, or with the year of the day."""
+def named(pattern, year):
+    """Whether the answer carries the pattern with no year beside it, or with the year of the day
+    (group y: four digits or, written into the date, two; group z: four digits)."""
     for m in re.finditer(pattern, answer):
-        got = m.group("y")
-        if not got or got == "%04d" % year or (short_year and got == "%02d" % (year % 100)):
+        groups = m.groupdict()
+        got = groups.get("y") or groups.get("z")
+        if not got or got == "%04d" % year or (groups.get("y") and got == "%02d" % (year % 100)):
             return True
     return False
 
@@ -175,12 +179,16 @@ for d in sorted(days):
     de = r"(?:%s|%s)\b" % (DE[d.month - 1], DE[d.month - 1][:3])
     en = r"(?:%s|%s)\b" % (EN[d.month - 1], EN[d.month - 1][:3])
     day = r"(?<![\w.])0?%d" % d.day
-    after = r"(?:,?\s+(?P<y>\d{4})(?!\d))?"
+    # A year beside a month name or an English day: "2026", ", 2026", ",2026", ". 2026".
+    after = r"(?:\.?,?\s*(?P<z>\d{4})(?!\d))?"
+    # After "7.12.": the year written into the date ("7.12.2026", "7.12.26"), a year after a
+    # space, or no digit at all. Digits that are no year ("7.12.5") are no date.
+    numeric_year = r"(?:(?P<y>\d+)(?!\.\d)|\s(?P<z>\d{4})(?!\d)|(?!\d))"
     if (
-        named(r"(?<!\d)%04d-%02d-%02d(?!\d)(?P<y>)" % (d.year, d.month, d.day), d.year)
-        or named(day + r"\.\s?0?%d\.(?P<y>\d*)(?!\.\d)" % d.month, d.year, short_year=True)
-        or named(day + r"\.\s?" + de + r"\.?" + after, d.year)
-        or named(r"\b" + en + r"\.?\s+0?%d(?:st|nd|rd|th)?(?!\d)(?!\.\d)" % d.day + after, d.year)
+        named(r"(?<!\d)%04d-%02d-%02d(?!\d)" % (d.year, d.month, d.day), d.year)
+        or named(day + r"\.\s?0?%d\." % d.month + numeric_year, d.year)
+        or named(day + r"\.\s?" + de + after, d.year)
+        or named(r"\b" + en + r"\.?\s+0?%d(?:st|nd|rd|th)?(?!\w)(?!\.\d)" % d.day + after, d.year)
         or named(day + r"(?:st|nd|rd|th)?\s+(?:of\s+)?" + en + after, d.year)
     ):
         sys.exit(0)

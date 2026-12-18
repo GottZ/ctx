@@ -203,12 +203,27 @@ check_week ok  "German month name with the week's year"              "$FRI" "am 
 check_week ok  "English month first with the week's year"            "$FRI" "released on december 7, 2026."
 check_week ok  "English day first with the week's year"              "$FRI" "released on 7 december 2026."
 check_week ok  "a number after the month that is no year"            "$FRI" "am 7. dezember 20 blöcke geändert."
+# The year is read wherever it stands beside the day: after a space, after a
+# comma without a space, after a dotted month abbreviation.
+check_week nok "German numeric, a space before another year"         "$FRI" "am 7.12. 2025 wurde v5 veröffentlicht."
+check_week nok "English, a comma without a space before the year"    "$FRI" "released on december 7,2025."
+check_week nok "English day first, dotted month, another year"       "$FRI" "released on 7 dec. 2025."
+check_week nok "German dotted month, another year"                   "$FRI" "am 7. dez. 2025 wurde v5 veröffentlicht."
+check_week nok "English month first, no comma, another year"         "$FRI" "released on december 7 2025."
+check_week ok  "German numeric, a space before the week's year"      "$FRI" "am 7.12. 2026 wurde v5.95.3 veröffentlicht."
+check_week ok  "English, comma without space, the week's year"       "$FRI" "released on december 7,2026."
+check_week ok  "English day first, dotted month, the week's year"    "$FRI" "released on 7 dec. 2026."
+check_week ok  "German numeric, then a count that is no year"        "$FRI" "am 7.12. 20 blöcke geändert."
+# A day ends where its number ends.
+check_week nok "a letter attached to the English day"                "$FRI" "in december 7zip was updated."
+check_week ok  "an ordinal attached to the English day"              "$FRI" "released on december 7th."
 # The end of a sentence is no continuation of the number.
 check_week ok  "English day at the end of a sentence"                "$FRI" "the context store changed on december 7."
 check_week ok  "German numeric with year at the end of a sentence"   "$FRI" "die grenze gilt seit dem 07.12.2026."
 check_week nok "English month before a decimal number"               "$FRI" "in december 7.5 gb were written."
 check_week nok "a version number with a letter in front"             "$FRI" "v7.12. ist die neue version."
 check_week nok "a longer version number"                             "$FRI" "die version 7.12.5 ist neu."
+check_week nok "a version number with four parts"                    "$FRI" "die version 7.12.5.3 ist neu."
 # A month name is a whole word. Friday 2026-05-15: last week is 05-04 to 05-10.
 MAY="2026-05-15T12:00:00Z"
 check_week ok  "German: 7. mai"                                      "$MAY" "am 7. mai kam der release."
