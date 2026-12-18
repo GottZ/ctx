@@ -4018,6 +4018,9 @@ var ErrGuardKeepTwin = errors.New("store: guard resolve keep: a live block holds
 // scope's supersedes lock exclusive first, then the block and its targets in
 // id order, then the statement and the reconcile. A cosine archive or a
 // person's (archived_dup) is not brought back here: found=false as before.
+// Neither is a block that carries the pack mark: a pack block leaves and
+// returns through the import and RemovePack only, so both statements carry
+// notPackSQL and such a block answers not found, as the batch answers it.
 func keepVerdictArchive(ctx context.Context, pool *pgxpool.Pool, id string, writeScopes []string, dest ...any) (found bool, err error) {
 	if _, perr := uuid.Parse(id); perr != nil {
 		return false, nil //nolint:nilerr // a malformed id matches no block: not found, as the live path answers it
@@ -4025,7 +4028,8 @@ func keepVerdictArchive(ctx context.Context, pool *pgxpool.Pool, id string, writ
 	err = pgxdb.Write(ctx, pool, pgxdb.At("store: guard resolve keep (verdict archive)"), func(tx pgx.Tx) error {
 		var scope string
 		if err := tx.QueryRow(ctx, `SELECT scope FROM context_blocks
-			WHERE id = $1::uuid AND scope = ANY($2::text[]) AND is_archived AND guard_status = '`+GuardStatusArchivedVerdict+`'`,
+			WHERE id = $1::uuid AND scope = ANY($2::text[]) AND is_archived AND guard_status = '`+GuardStatusArchivedVerdict+`'
+			  AND `+notPackSQL,
 			id, writeScopes).Scan(&scope); err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
 				return pgxdb.ErrRollback
@@ -4059,6 +4063,7 @@ func keepVerdictArchive(ctx context.Context, pool *pgxpool.Pool, id string, writ
 					'guard_resolved_at', now()::text, 'guard_resolution', 'keep'),
 				updated_at = now()
 			WHERE id = $1::uuid AND scope = $2 AND is_archived AND guard_status = '`+GuardStatusArchivedVerdict+`'
+			  AND `+notPackSQL+`
 			RETURNING id, title, category, scope, guard_status, created_at, updated_at`, id, scope).Scan(dest...)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return pgxdb.ErrRollback

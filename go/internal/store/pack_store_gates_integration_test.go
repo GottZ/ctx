@@ -3,7 +3,7 @@
 // Store-side halves of the pack write-path gates (cost, classification and
 // migration 206 index/trigger order):
 //
-//	TestPackGuardResolveProtectsMark     guard-resolve keep and the batch
+//	TestPackGuardResolveProtectsMark     guard-resolve keep (live and verdict-archived) and the batch
 //	                                     resolve (keep + archive) leave a
 //	                                     marked block untouched and account
 //	                                     for it as a skip.
@@ -89,6 +89,44 @@ func TestPackGuardResolveProtectsMark(t *testing.T) {
 	if status, archived, resolution := readState(t, keepID); status != "needs_review" || archived || resolution != nil {
 		t.Errorf("marked block touched by GuardResolve keep: status=%q archived=%v resolution=%v", status, archived, resolution)
 	}
+
+	// 'keep' on a block the guard's verdict archived brings it back
+	// (keepVerdictArchive). A marked block in that state — stamped directly,
+	// no guard writer produces it — stays archived, single and batch alike.
+	archiveVerdict := func(t *testing.T, id string) {
+		t.Helper()
+		if _, err := pool.Exec(ctx,
+			`UPDATE context_blocks SET is_archived = true, guard_status = $2 WHERE id = $1::uuid`,
+			id, store.GuardStatusArchivedVerdict); err != nil {
+			t.Fatalf("archive marked block %s by verdict: %v", id, err)
+		}
+	}
+	t.Run("keep_verdict_archive", func(t *testing.T) {
+		id := seed(t, "pack verdict keep", "needs_review")
+		archiveVerdict(t, id)
+		// Not found, as for any archived block 'keep' does not bring back:
+		// no block and no error.
+		if b, err := store.GuardResolve(ctx, pool, id, "keep", []string{scope}); err != nil || b != nil {
+			t.Errorf("GuardResolve keep on a verdict-archived marked block: block=%+v err=%v, want neither", b, err)
+		}
+		if status, archived, resolution := readState(t, id); status != store.GuardStatusArchivedVerdict || !archived || resolution != nil {
+			t.Errorf("verdict-archived marked block touched by GuardResolve keep: status=%q archived=%v resolution=%v", status, archived, resolution)
+		}
+	})
+	t.Run("batch_keep_verdict_archive", func(t *testing.T) {
+		id := seed(t, "pack verdict batch keep", "needs_review")
+		archiveVerdict(t, id)
+		resolved, _, err := store.GuardResolveBatch(ctx, pool, []string{id}, "keep", []string{scope})
+		if err != nil {
+			t.Fatalf("GuardResolveBatch keep: %v", err)
+		}
+		if len(resolved) != 0 {
+			t.Errorf("resolved = %d, want 0 for a verdict-archived marked block", len(resolved))
+		}
+		if status, archived, resolution := readState(t, id); status != store.GuardStatusArchivedVerdict || !archived || resolution != nil {
+			t.Errorf("verdict-archived marked block touched by batch keep: status=%q archived=%v resolution=%v", status, archived, resolution)
+		}
+	})
 
 	for _, resolution := range []string{"keep", "archive"} {
 		t.Run("batch_"+resolution, func(t *testing.T) {
