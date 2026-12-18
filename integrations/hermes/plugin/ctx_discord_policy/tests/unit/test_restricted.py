@@ -1907,67 +1907,43 @@ def test_a_shipped_platform_plugin_is_named_by_its_parsed_manifest(monkeypatch, 
 
 
 # The review bot's point 2 on PR #714 at 118a66f9: Hermes makes a catalog entry a default only for the boolean ``true``
-# or a version spec the running Hermes satisfies (``plugin_catalog._default_here``, 1.0.4 to main), and only in a tier
-# it installs defaults of; the check locked the names of every entry with a truthy ``default``.
+# or a version spec (``plugin_catalog._default_here``, 1.0.4 to main), and only in a tier it installs defaults of; the
+# check locked the names of every entry with a truthy ``default``. A spec counts whatever the running version: Hermes
+# judges the spec of the catalog it reads (live, or its cached copy), which the plugin does not read.
 DEFAULT_CASES = [
-    # default as written in YAML, tier, running version, whether Hermes makes it a default
-    ("true", "official", "1.0.5", True),
-    ("true", "verified", "1.0.5", True),
-    ("true", "community", "1.0.5", False),
-    ("true", None, "1.0.5", False),                                    # no tier is "community"
-    ("1", "official", "1.0.5", False),
-    ("'true'", "official", "1.0.5", False),
-    ("yes", "official", "1.0.5", True),                               # YAML 1.1: the boolean true
-    ("'yes please'", "official", "1.0.5", False),
-    ("'>=0.24.0'", "official", "1.0.5", True),
-    ("'>=99.0'", "official", "1.0.5", False),
-    ("'<1.0.0'", "official", "1.0.5", False),
-    ("'>=1.0.0,<1.0.6'", "official", "1.0.5", True),
-    ("'>=1.0.0,<1.0.5'", "official", "1.0.5", False),
-    ("'>=1.0.0,'", "official", "1.0.5", False),                        # an empty clause: not the spec form
-    ("'1.0.0'", "official", "1.0.5", False),                           # no operator: not the spec form
-    ("'>= 1.0.4rc1'", "official", "1.0.5", False),                     # a suffix: not the spec form
-    ("'>=99.0'", "official", "unknown", True),                         # Hermes: an unknown version passes
-    ("'>=99.0'", "official", "1.0.5rc2", False),                       # the suffix dropped: 1.0.5
-    ("'>=99.0'", "official", None, True),                              # the plugin cannot read it: closed
-    ("false", "official", None, False),
+    # default as written in YAML, tier, whether the check counts the entry as a default
+    ("true", "official", True),
+    ("true", "verified", True),
+    ("true", "community", False),
+    ("true", None, False),                                             # no tier is "community"
+    ("1", "official", False),
+    ("'true'", "official", False),
+    ("yes", "official", True),                                         # YAML 1.1: the boolean true
+    ("'yes please'", "official", False),
+    ("'>=0.24.0'", "official", True),
+    ("'>=99.0'", "official", True),                                    # whatever the running version
+    ("'<1.0.0'", "official", True),
+    ("'>=1.0.0,<1.0.5'", "official", True),
+    ("'>=1.0.0,'", "official", False),                                 # an empty clause: not the spec form
+    ("'1.0.0'", "official", False),                                    # no operator: not the spec form
+    ("'>= 1.0.4rc1'", "official", False),                              # a suffix: not the spec form
+    ("false", "official", False),
+    ("null", "official", False),
 ]
 
 
-@pytest.mark.parametrize("default, tier, version, expected", DEFAULT_CASES,
-                         ids=[f"{d}-{t}-{v}" for d, t, v, _e in DEFAULT_CASES])
-def test_a_catalog_platform_entry_counts_as_a_default_as_hermes_judges_it(monkeypatch, tmp_path, default, tier,
-                                                                          version, expected):
-    """Only an entry Hermes makes a default on the running Hermes has its ``.env`` names locked: the boolean
-    ``true``, or a version spec the running version satisfies (read through ``hermes_cli.version_info.
-    hermes_user_agent``), in tier official or verified. Where the plugin cannot read the version, a spec counts.
-    Red before: every truthy ``default`` counted, in any tier (``1``, ``"true"``, ``">=99.0"``)."""
+@pytest.mark.parametrize("default, tier, expected", DEFAULT_CASES, ids=[f"{d}-{t}" for d, t, _e in DEFAULT_CASES])
+def test_a_catalog_platform_entry_counts_as_a_default_as_hermes_reads_one(monkeypatch, tmp_path, default, tier,
+                                                                         expected):
+    """Only an entry whose ``default`` Hermes reads as a default (the boolean ``true``, or a version spec in its form)
+    in tier official or verified has its ``.env`` names locked; a spec whatever the running version. Red before:
+    every truthy ``default`` counted, in any tier (``1``, ``"true"``, a community entry)."""
     catalog = tmp_path / "plugin-catalog"
     catalog.mkdir()
     (catalog / "chatbot.yaml").write_text(
         f"name: chatbot\ncategory: platform\ndefault: {default}\n" + (f"tier: {tier}\n" if tier else "")
         + "capabilities:\n  requires_env: [CATALOG_KEY]\n", encoding="utf-8")
-    monkeypatch.setattr(hermes_api, "project_root", lambda: tmp_path)
-    module = types.ModuleType("hermes_cli.version_info")
-    module.hermes_user_agent = lambda product="hermes-cli": f"{product}/{version}"
-    package = types.ModuleType("hermes_cli")
-    package.__path__ = []
-    monkeypatch.setitem(sys.modules, "hermes_cli", package)
-    monkeypatch.setitem(sys.modules, "hermes_cli.version_info", module if version is not None else None)
-    monkeypatch.setitem(sys.modules, "hermes_cli.config", None)
-    monkeypatch.setitem(sys.modules, "hermes_cli.left_core_migration", None)
     assert ("CATALOG_KEY" in hermes_api._catalog_platform_default_env(catalog)) is expected
-    assert hermes_api.running_hermes_version() == version
-
-
-@pytest.mark.parametrize("spec, current, expected", [
-    (">=1.0.0", "1.0.5", True), (">1.0.5", "1.0.5", False), ("==1.0", "1.0.0", True), ("!=1.0.5", "1.0.5", False),
-    ("<=1.0.5", "v1.0.5-rc1", True), ("<1", "0.23.2", True), (">=1.0.0,<1.0.5", "1.0.5", False),
-    (">=1.0.0", "garbage", True), ("1.0.6", "1.0.5", False), (">=x", "1.0.5", True), (">=1.0.0.9", "1.0.0", True)])
-def test_the_version_spec_is_judged_as_hermes_judges_it(spec, current, expected):
-    """``plugins_manifest.version_satisfies``: comma = and, a bare version means ``>=``, three parts by their leading
-    digits, a version or target that cannot be read passes."""
-    assert hermes_api.version_satisfies(spec, current) is expected
 
 
 @pytest.mark.parametrize("entry, counts", [
@@ -1975,14 +1951,16 @@ def test_the_version_spec_is_judged_as_hermes_judges_it(spec, current, expected)
     ("tier: official\ndefault: 1\ncategory: platform\n", False),
     ("tier: official\ndefault: 'true'\ncategory: platform\n", False),
     ("tier: ' official'\ndefault: true\ncategory: platform\n", False),
-    ("tier: official\ndefault: true\ncategory: ' platform'\n", True),        # a default, but not a quiet platform
+    ("tier: official\ndefault: true\ncategory: ' platform'\n", False),       # no category of Hermes': dropped
+    ("tier: official\ndefault: true\n", True),                              # no category: desktop
 ])
 def test_a_default_of_hermes_catalog_is_one_hermes_reads_as_a_default_on_some_release(world, tmp_path, monkeypatch,
                                                                                       entry, counts):
     """``catalog_default`` (which default plugins a member profile's plugins folder may hold): ``default`` as Hermes'
     ``_default_here`` reads it on some release (``true`` or a version spec; the version is not judged, a home may
-    hold what an earlier release installed), tier and category compared as Hermes compares them. Red before: any
-    text or truthy ``default`` and a stripped tier counted, and a stripped category made a quiet platform."""
+    hold what an earlier release installed), tier and category compared as Hermes compares them, an entry whose
+    category is none of Hermes' dropped as Hermes drops it. Red before: any text or truthy ``default`` and a stripped
+    tier counted, and a stripped category made a quiet platform."""
     project = tmp_path / "hermes-src"
     (project / "plugin-catalog").mkdir(parents=True)
     (project / "plugin-catalog" / "qqbot.yaml").write_text(f"name: qqbot\nrepo: {CATALOG_REPO}\n{entry}",
@@ -1990,7 +1968,6 @@ def test_a_default_of_hermes_catalog_is_one_hermes_reads_as_a_default_on_some_re
     monkeypatch.setattr(hermes_api, "project_root", lambda: project)
     found = restricted.catalog_default("qqbot")
     assert (found is not None) is counts, found
-    assert restricted.catalog_platform_default("qqbot") is None or "' platform'" not in entry
 
 
 def test_a_platform_adapter_hermes_ships_outside_its_project_folder_may_be_enabled(world, tmp_path, monkeypatch):
@@ -2195,3 +2172,17 @@ def test_the_skills_of_a_member_home_are_looked_at_as_hermes_walks_them(tmp_path
     paths = hermes_api.home_paths(home)
     assert home / "skills" / "a" / "SKILL.md" in paths and home / "skills" / "linked" / "SKILL.md" in paths
     assert [what for _p, what in hermes_api.home_unreadable(home)] == ["a FIFO"]
+
+
+def test_a_catalog_entry_larger_than_the_plugin_reads_of_a_profile_file_is_read_whole(monkeypatch, tmp_path):
+    """The independent review of these commits (M47): Hermes reads a catalog file whole, whatever its size; so does the
+    check, beyond the 1 MiB it reads of a profile's file."""
+    catalog = tmp_path / "plugin-catalog"
+    catalog.mkdir()
+    padding = "# " + "x" * 1000 + "\n"
+    (catalog / "chatbot.yaml").write_text(
+        padding * (hermes_api.SMALL_FILE_LIMIT // len(padding) + 10)
+        + "name: chatbot\ncategory: platform\ndefault: true\ntier: official\ncapabilities:\n"
+        "  requires_env: [BIG_CATALOG_KEY]\n", encoding="utf-8")
+    assert (catalog / "chatbot.yaml").stat().st_size > hermes_api.SMALL_FILE_LIMIT
+    assert "BIG_CATALOG_KEY" in hermes_api._catalog_platform_default_env(catalog)

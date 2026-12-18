@@ -9,9 +9,7 @@ API (``hermes_cli/data/plugin_api.json``): ``hermes_constants``, ``hermes_cli.co
 ``tools.skills_tool:skill_search_dirs`` and ``tools.skill_usage:read_skill_name`` (the skills of a member
 profile), ``agent.context_references`` (the ``@`` references Hermes would expand in a
 message), ``gateway.platforms.helpers:tag_safe_display_name`` (a display name as Hermes labels a message with it),
-``hermes_yaml:safe_load`` (skill bundles), ``hermes_cli.version_info:hermes_user_agent`` (the running version, for a
-catalog default's version spec: :func:`running_hermes_version`; published from Hermes 1.0.4 on, so on 0.23.2
-``hermes_cli.version_info.hermes_user_agent`` is a name outside that API); ``psutil`` is a library Hermes depends on,
+``hermes_yaml:safe_load`` (skill bundles); ``psutil`` is a library Hermes depends on,
 not Hermes. Some names are not on that API, each imported read-only where it is used and explained there:
 ``hermes_cli.config_effective.load_user_config_effective`` and ``hermes_cli.tools_config._get_platform_tools``
 (:func:`effective_discord_toolsets`: what a member profile's turn really gets), ``toolsets.TOOLSETS`` and
@@ -598,23 +596,20 @@ _WHOLE_FILE = sys.maxsize
 
 
 def _catalog_platform_default_env(folder: Path) -> frozenset[str]:
-    """``capabilities.requires_env`` of every entry of Hermes' shipped plugin catalog that is a platform default on the
-    running Hermes (category ``platform``, :func:`catalog_default_here`), read from the entry as Hermes parses it
-    (:func:`_catalog_entry_env`). Whether an entry is a default is decided on each call (the running version is read
-    once per call, and only for an entry with a version spec), from what the file says.
-    The catalog holds thousands of files: each is read again only when its signature changes (modification and change
-    time, size, inode, as :func:`read_yaml_cached` keys it). A file rewritten in place changes its change time (an
-    operator's write, not only a replacement by rename, which changes the inode and the folder), so the next call sees
-    it, as Hermes' own reader of its catalog does (``hermes_cli/plugin_catalog.py:_read_yaml``, keyed by each file's
-    signature); the cost is one ``stat`` per file and call (about 9 ms for 3171 files on Hermes 1.0.5). The files are
-    the ones Hermes reads (``*.yaml`` of the folder, ``load_catalog``)."""
+    """``capabilities.requires_env`` of every entry of Hermes' shipped plugin catalog that is a platform default
+    (category ``platform``, :func:`catalog_default_here`), read from the entry as Hermes parses it
+    (:func:`_catalog_entry_env`). The catalog holds thousands of files: each is read again only when its signature
+    changes (modification and change time, size, inode, as :func:`read_yaml_cached` keys it). A file rewritten in place
+    changes its change time (an operator's write, not only a replacement by rename, which changes the inode and the
+    folder), so the next call sees it, as Hermes' own reader of its catalog does (``hermes_cli/plugin_catalog.py:
+    _read_yaml``, keyed by each file's signature); the cost is one ``stat`` per file and call (about 9 ms for 3171 files
+    on Hermes 1.0.5). The files are the ones Hermes reads (``*.yaml`` of the folder, ``load_catalog``)."""
     try:
         with os.scandir(folder) as found:
             entries = sorted(entry.path for entry in found if entry.name.endswith(".yaml"))
     except OSError:
         return frozenset()
     names: set[str] = set()
-    version: list[Optional[str]] = []
     for path in entries:
         try:
             st = os.stat(path)
@@ -629,9 +624,7 @@ def _catalog_platform_default_env(folder: Path) -> frozenset[str]:
         if cached[1] is None:
             continue
         default, tier, found = cached[1]
-        if isinstance(default, str) and not version:
-            version.append(running_hermes_version())
-        if catalog_default_here(default, tier, version[0] if version else None):
+        if catalog_default_here(default, tier):
             names |= found
     return frozenset(names)
 
@@ -661,29 +654,27 @@ def _catalog_entry_env(entry: Path) -> Optional[tuple[Any, Any, frozenset[str]]]
     return data.get("default"), data.get("tier"), frozenset(n for name in names for n in (name, name.strip()) if n)
 
 
-# The tiers whose entries Hermes installs as defaults (``hermes_cli/plugin_catalog.py:DEFAULT_TIERS``, 0.23.2 to main).
+# The tiers whose entries Hermes installs as defaults, and its catalog categories (``hermes_cli/plugin_catalog.py:
+# DEFAULT_TIERS``, ``CATALOG_CATEGORIES``, 0.23.2 to main).
 CATALOG_DEFAULT_TIERS = frozenset({"official", "verified"})
-# One clause of a ``default:`` version spec and the comparator of each clause, as Hermes writes them
-# (``plugin_catalog._DEFAULT_SPEC_CLAUSE_RE``, ``plugins_manifest._VERSION_COMPARATOR_RE`` and
-# ``_VERSION_SEGMENT_RE``, 1.0.4 to main).
+CATALOG_CATEGORIES = frozenset({"desktop", "memory", "platform", "web", "tools", "voice", "automation", "models",
+                                "general"})
+# One clause of a ``default:`` version spec, as Hermes writes it (``plugin_catalog._DEFAULT_SPEC_CLAUSE_RE``, 1.0.4 to
+# main).
 _DEFAULT_SPEC_CLAUSE = re.compile(r"^\s*(>=|<=|==|!=|>|<)\s*\d+(\.\d+)*\s*$")
-_VERSION_COMPARATOR = re.compile(r"^\s*(>=|<=|==|!=|>|<)\s*(.+?)\s*$")
-_VERSION_SEGMENT = re.compile(r"^\d+")
 
 
-def catalog_default_here(default: Any, tier: Any, version: Optional[str]) -> bool:
-    """Whether Hermes makes a catalog entry with ``default`` and ``tier`` (as the parsed file holds them) a default on
-    the Hermes whose version is ``version`` (:func:`running_hermes_version`), as ``entry_from_mapping`` decides:
-    ``plugin_catalog._default_here`` (1.0.4 to main) takes the boolean ``true``, or a text whose every comma-separated
-    clause is ``<operator><version>`` and which the running Hermes satisfies (``requires_hermes_error``, an unknown
-    version passes); anything else (``1``, ``"true"``, ``">=99.0"`` on 1.0.5) is no default. A tier Hermes installs
-    defaults of is needed too. Where the plugin cannot read the running version (a Hermes without the name), a version
-    spec counts as a default: closed, not judged; so does one the running version satisfies on Hermes 0.23.2, which
-    reads only ``true`` (a name the check locks that Hermes would not install for). Mirrored from Hermes' code:
-    ``_default_here`` is a private name the plugin does not read."""
-    if str(tier or "community") not in CATALOG_DEFAULT_TIERS or not catalog_default_written(default):
-        return False
-    return default is True or version is None or version_satisfies(default, version)
+def catalog_default_here(default: Any, tier: Any) -> bool:
+    """Whether the check counts a catalog entry with ``default`` and ``tier`` (as the parsed file holds them) as a
+    default of the running Hermes: ``default`` is one Hermes reads as a default on some release
+    (:func:`catalog_default_written`: the boolean ``true``, or a version spec) and the tier one Hermes installs defaults
+    of. ``1``, ``"true"`` or ``"yes please"`` Hermes never reads as a default (``plugin_catalog._default_here``, 1.0.4
+    to main; 0.23.2 takes only ``true``), and an entry of another tier it never installs. A version spec counts
+    whatever the running version is: Hermes judges the spec of the catalog it reads, which is its live catalog or the
+    cached copy of it where it has one (``plugin_catalog.load_catalog_live``, ``catalog_platforms._catalog_entries``),
+    not this file, and a later spec there can make the entry a default of this release. Closed, not judged. Mirrored
+    from Hermes' code: ``_default_here`` is a private name the plugin does not read."""
+    return str(tier or "community") in CATALOG_DEFAULT_TIERS and catalog_default_written(default)
 
 
 def catalog_default_written(default: Any) -> bool:
@@ -692,53 +683,6 @@ def catalog_default_written(default: Any) -> bool:
     ``<operator><version>``). ``1``, ``"true"``, ``"yes"`` or ``">= one"`` are none on any release."""
     return default is True or (isinstance(default, str) and bool(default.strip())
                                and all(_DEFAULT_SPEC_CLAUSE.match(clause) for clause in default.split(",")))
-
-
-def _version_tuple(version: str) -> Optional[tuple[int, ...]]:
-    """``plugins_manifest._version_tuple``: the first three dot-separated parts of ``version`` (a leading ``v`` and a
-    ``-``/``+`` suffix dropped, missing parts 0), each by its leading digits; None where a part has none."""
-    parts = re.split(r"[-+]", str(version).strip().lstrip("v"), maxsplit=1)[0].split(".")
-    parts += ["0"] * (3 - len(parts))
-    out = []
-    for part in parts[:3]:
-        digits = _VERSION_SEGMENT.match(part.strip())
-        if digits is None:
-            return None
-        out.append(int(digits.group(0)))
-    return tuple(out)
-
-
-def version_satisfies(spec: str, current: str) -> bool:
-    """``plugins_manifest.version_satisfies``: every comma-separated clause of ``spec`` holds for ``current`` (a bare
-    version means ``>=``); a version that cannot be read passes, as Hermes lets it."""
-    now = _version_tuple(current)
-    if now is None:
-        return True
-    ops = {">=": now.__ge__, "<=": now.__le__, "==": now.__eq__, "!=": now.__ne__, ">": now.__gt__, "<": now.__lt__}
-    for clause in filter(None, (c.strip() for c in spec.split(","))):
-        match = _VERSION_COMPARATOR.match(clause)
-        op, target = (match.group(1), match.group(2)) if match else (">=", clause)
-        wanted = _version_tuple(target)
-        if wanted is not None and not ops[op](wanted):
-            return False
-    return True
-
-
-def running_hermes_version() -> Optional[str]:
-    """The base version of the running Hermes, as its catalog and manifests judge a version spec
-    (``plugins_manifest.running_hermes_version``: ``version_info.get_version_info().base_version``), read through
-    ``hermes_cli.version_info.hermes_user_agent`` (``<product>/<base version>``; on the published plugin API from 1.0.4
-    on, present on 0.23.2 too). None where that name is missing or fails."""
-    try:
-        from hermes_cli.version_info import hermes_user_agent
-    except ImportError:
-        return None
-    try:
-        agent = str(hermes_user_agent("ctx_discord_policy"))
-    except Exception:
-        return None
-    prefix = "ctx_discord_policy/"
-    return agent[len(prefix):] if agent.startswith(prefix) else None
 
 
 class LeftCoreUnknown(RuntimeError):

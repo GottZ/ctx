@@ -190,9 +190,7 @@ def test_readme_names_the_reads_outside_the_published_api():
                    "`hermes_cli.left_core_migration.feature_in_use`",
                "from hermes_cli.left_core_migration import retired_platform_keys":
                    "`hermes_cli.left_core_migration.retired_platform_keys`",
-               "from hermes_cli.left_core_migration import migrate": "`hermes_cli.left_core_migration.migrate`",
-               # published from Hermes 1.0.4 on; named for 0.23.2
-               "from hermes_cli.version_info import hermes_user_agent": "`hermes_cli.version_info.hermes_user_agent`"}
+               "from hermes_cli.left_core_migration import migrate": "`hermes_cli.left_core_migration.migrate`"}
     for statement, named in private.items():
         assert statement in sources, statement
         assert named in section, named

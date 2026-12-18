@@ -247,7 +247,8 @@ def catalog_default(name: str) -> Optional[tuple[str, str]]:
     installs, ``hermes_cli/default_plugins.py:_filter_defaults``, and a home may hold what an earlier release installed:
     the check asks only whether Hermes' catalog makes the name a default at all), a tier Hermes installs by default
     (:data:`DEFAULT_TIERS`, ``str(tier or "community")``), and the category ``str(category or "desktop")``, both
-    compared as written. None without Hermes or without its shipped catalog (a Hermes installed without
+    compared as written; an entry whose category is none of Hermes' (``hermes_api.CATALOG_CATEGORIES``) Hermes drops,
+    so it is none either. None without Hermes or without its shipped catalog (a Hermes installed without
     ``plugin-catalog/``: no default counts then), for a name the catalog does not list so, and for an entry the plugin
     cannot read. ``name`` must be a catalog name (:data:`_PLUGIN_NAME`)."""
     root = hermes_api.project_root()
@@ -258,10 +259,10 @@ def catalog_default(name: str) -> Optional[tuple[str, str]]:
         return None
     if not hermes_api.catalog_default_written(data.get("default")):
         return None
-    repo = data.get("repo")
-    if not (isinstance(repo, str) and repo.strip()):
+    repo, category = data.get("repo"), str(data.get("category") or "desktop")
+    if not (isinstance(repo, str) and repo.strip()) or category not in hermes_api.CATALOG_CATEGORIES:
         return None
-    return repo.strip(), str(data.get("category") or "desktop")
+    return repo.strip(), category
 
 
 def _install_records(home: Path) -> dict[str, Any]:

@@ -109,13 +109,14 @@ Hermes main, 0.23.2 and 1.0.6 (executed).
   manifests of the platform plugins Hermes ships are parsed the same way for the names a member profile may enable
   them by (a raw line `name:` was taken before). The first check of a process parses about 500 of the 3171 catalog
   files of Hermes 1.0.5 (about 0.3 s, 0.2 s before); a file that cannot hold the category `platform` is not parsed.
-- A catalog platform is a default for the check as Hermes judges it (`plugin_catalog._default_here`, mirrored: a
-  private name the plugin does not read): the boolean `true`, or a version spec every clause of which is
-  `<operator><version>` and which the running Hermes satisfies (read through `hermes_user_agent`), in tier official
-  or verified. Before, any truthy `default` in any tier counted: `default: 1` or `">=99.0"` locked `.env` names of a
-  platform Hermes never installs. Where the plugin cannot read the running version, a version spec counts. The
-  default plugins a member profile's plugins folder may hold count by the same reading of `default` (on any release:
-  a home may hold what an earlier one installed), with tier and category compared exactly as Hermes compares them.
+- A catalog platform is a default for the check only with a `default` Hermes reads as one (the boolean `true`, or a
+  version spec every clause of which is `<operator><version>`: `plugin_catalog._default_here`, mirrored, a private
+  name the plugin does not read) and in tier official or verified. Before, any truthy `default` in any tier counted:
+  `default: 1`, `"true"` or a community entry locked `.env` names of a platform Hermes never installs from that entry.
+  A version spec counts whatever the running version: Hermes judges the spec of the catalog it reads, its live
+  catalog or the cached copy where it has one, and that can differ from the shipped file. The default plugins a member
+  profile's plugins folder may hold count by the same reading of `default`, with tier and category compared exactly
+  as Hermes compares them; an entry whose category is none of Hermes' does not count.
 - The platform adapters Hermes ships that a member profile may enable, and the file the `ambient_silence` probe looks
   for, are read in Hermes' bundled plugins folder where Hermes finds it, `HERMES_BUNDLED_PLUGINS` included (a Nix
   wrapper, a packaged install), as the platform names and their `.env` names already were. Before, they were read

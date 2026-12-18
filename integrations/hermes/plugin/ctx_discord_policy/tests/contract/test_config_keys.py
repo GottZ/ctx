@@ -381,13 +381,15 @@ CATALOG_DEFAULTS = ["true", "1", "'true'", "yes", "'>=0.1'", "'>=99.0'", "'<0.1'
                     "false", "'0.1'", "'>=0.1,'", "'>= 0.1rc1'"]
 
 
-def test_a_catalog_platform_entry_is_a_default_for_the_check_only_where_hermes_makes_it_one(hermes, tmp_path):
+def test_a_catalog_platform_entry_is_a_default_for_the_check_only_where_hermes_reads_one(hermes, tmp_path):
     """The review bot's point 2 on PR #714 at 118a66f9: Hermes' loader makes an entry a default only for the boolean
     ``true`` or a version spec the running Hermes satisfies, in tier official or verified (``entry_from_mapping``:
-    ``_default_here`` and the tier; 0.23.2 takes only ``true``). The check locks the ``.env`` names of exactly those
-    where it can read the running version (``hermes_api.running_hermes_version``, 1.0.4 to main), and never fewer:
-    where it cannot (0.23.2) a version spec counts. Red before: every truthy ``default`` counted, in any tier."""
+    ``_default_here`` and the tier; 0.23.2 takes only ``true``). The check locks the ``.env`` names of every entry
+    Hermes' loader makes a default, and beyond those only of an entry with a version spec in such a tier (Hermes
+    judges the spec of the catalog it reads, live or cached, which the check does not read). Red before: every truthy
+    ``default`` counted, in any tier."""
     from hermes_cli.plugin_catalog import load_catalog
+    from hermes_yaml import safe_load
 
     from dsp import hermes_api
 
@@ -405,18 +407,12 @@ def test_a_catalog_platform_entry_is_a_default_for_the_check_only_where_hermes_m
     hermes_defaults = {env for e in entries if e.category == "platform" and e.default
                        for env in e.capabilities.requires_env}
     ours = set(hermes_api._catalog_platform_default_env(catalog))
-    version = hermes_api.running_hermes_version()
-    hermes.write_report("catalog-defaults", {"version": version, "hermes": sorted(hermes_defaults),
-                                             "check": sorted(ours)})
+    written = {f"KEY_{n}_OFFICIAL" for n, d in enumerate(CATALOG_DEFAULTS)
+               if (value := safe_load(f"d: {d}")["d"]) is True
+               or (isinstance(value, str) and hermes_api.catalog_default_written(value))}
+    hermes.write_report("catalog-defaults", {"hermes": sorted(hermes_defaults), "check": sorted(ours)})
     assert hermes_defaults <= ours, sorted(hermes_defaults - ours)             # never a default left unlocked
-    from hermes_yaml import safe_load
-
-    specs = {f"KEY_{n}_OFFICIAL" for n, d in enumerate(CATALOG_DEFAULTS)
-             if isinstance(safe_load(f"d: {d}")["d"], str) and hermes_api.catalog_default_written(safe_load(f"d: {d}")["d"])}
-    # beyond Hermes' own: only a version spec (Hermes 0.23.2 reads none; a version the plugin cannot read: not judged)
-    assert ours - hermes_defaults <= specs, sorted(ours - hermes_defaults - specs)
-    if version is not None and "KEY_4_OFFICIAL" in hermes_defaults:          # this Hermes judges a spec: the same
-        assert ours == hermes_defaults, sorted(ours - hermes_defaults)
+    assert ours == written, sorted(ours ^ written)                             # true or a spec, official tier
 
 
 def test_a_shipped_platform_adapter_may_be_enabled_by_the_names_hermes_gives_it(hermes, tmp_path, monkeypatch):
