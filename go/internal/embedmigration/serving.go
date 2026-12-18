@@ -17,9 +17,10 @@ import (
 // migration write it (SwitchServing, from events.runConfirmSwapTx and
 // runRollbackSwapTx), in the transaction that renames the columns and flips
 // the backends, so the pointer never stands apart from the vectors; on a
-// store that holds no vector the operator names it (NameServing, issue
-// #669). Migration 202 set it once from the migration rows; an installation
-// that never migrated has none (not known) until one of the two writes it.
+// store that holds no vector, or whose vectors all carry one model's label,
+// the operator names it (NameServing, issues #669 and #702). Migration 202
+// set it once from the migration rows; an installation that never migrated
+// has none (not known) until a swap or a naming writes it.
 //
 // context_embed_models.calibration holds the cosine values measured for a
 // model (Calibration). Every decision on an absolute cosine reads the values
