@@ -786,6 +786,7 @@ TOO_LARGE = "too large"                         # a file Hermes reads whole, lar
 TOO_MUCH = "too much to read"                   # beyond HOME_READ_BYTES or HOME_YAML_BYTES, together
 TOO_NESTED = "nested too deep"                  # a YAML document nested deeper than HOME_YAML_DEPTH
 TOO_MANY_VALUES = "too many values"             # a YAML document, more than HOME_VALUES values with its aliases expanded
+VIRTUAL = "a link into /proc, /sys or /dev"     # a file Hermes reads whole that a link takes there
 
 
 class HomeTooLarge(RuntimeError):
@@ -1023,7 +1024,23 @@ def _unreadable(paths: list[Path], whole: Any) -> list[tuple[Path, str]]:
             out.append((path, next((what for test, what in _KINDS if test(mode)), "no regular file")))
         elif info.st_size > SMALL_FILE_LIMIT and whole(path):
             out.append((path, TOO_LARGE))
+        elif os.path.islink(path) and whole(path) and _virtual(path):
+            out.append((path, VIRTUAL))
     return out
+
+
+# Where a link may lead to a file that looks regular and is none: ``/proc``, ``/sys`` and ``/dev`` show regular files of
+# size 0 whose read never ends or waits (``/proc/kmsg`` waits for the kernel's next message).
+_VIRTUAL_ROOTS = ("/proc", "/sys", "/dev")
+
+
+def _virtual(path: Path) -> bool:
+    """Whether ``path`` resolves (links followed) into :data:`_VIRTUAL_ROOTS`."""
+    try:
+        real = os.path.realpath(path)
+    except (OSError, ValueError):
+        return True
+    return any(real == root or real.startswith(root + os.sep) for root in _VIRTUAL_ROOTS)
 
 
 def _beyond(paths: list[Path], whole: Any, config: Optional[Path], plugins: Optional[Path]) -> list[tuple[Path, str]]:

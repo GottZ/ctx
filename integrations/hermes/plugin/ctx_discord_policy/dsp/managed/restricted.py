@@ -469,6 +469,10 @@ def _blocked_text(path: Path, what: str, reading: str) -> str:
     if what == hermes_api.TOO_LARGE:
         return (f"{shown} is larger than {hermes_api.SMALL_FILE_LIMIT} bytes: Hermes reads it whole when it reads the "
                 f"profile's home{reading}, so the profile cannot be checked; make it smaller or remove it")
+    if what == hermes_api.VIRTUAL:
+        return (f"{shown} is {what}: what looks like a regular file there can be read without end or wait for a "
+                f"writer, and Hermes reads it whole when it reads the profile's home{reading}, so the profile cannot be "
+                "checked; make it a regular file or remove it")
     if what == hermes_api.TOO_MUCH:
         return (f"{shown} is where the files Hermes reads whole pass {hermes_api.HOME_READ_BYTES} bytes together, or "
                 f"their YAML {hermes_api.HOME_YAML_BYTES} bytes: Hermes reads them when it reads the profile's "

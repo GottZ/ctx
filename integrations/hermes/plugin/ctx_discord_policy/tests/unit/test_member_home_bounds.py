@@ -669,3 +669,24 @@ def test_the_yaml_the_look_parses_is_bounded_together_and_hermes_skill_folders_s
     assert hermes_api.skill_roots_unreadable(home) == [(two, hermes_api.TOO_MANY)]
     monkeypatch.setattr(hermes_api, "_skill_roots", lambda home_: [one])
     assert hermes_api.skill_roots_unreadable(home) == []
+
+
+@pytest.mark.parametrize("target", ["/proc/self/status", "/sys/kernel/mm/transparent_hugepage/enabled", "/dev/null"])
+def test_a_file_hermes_reads_whole_that_a_link_takes_into_proc_sys_or_dev_is_a_finding(tmp_path, target):
+    """Re-sweep after the review: a link from a file Hermes reads whole into ``/proc``, ``/sys`` or ``/dev`` reaches
+    files that look regular and can be read without end or wait (``/proc/kmsg`` waits for the kernel's next message,
+    a link to it passed the look as a regular file of size 0). A finding of its own; other files of a skill may link
+    anywhere."""
+    if not os.path.exists(target):
+        pytest.skip(f"{target} is not on this system")
+    home = tmp_path / "members"
+    home.mkdir()
+    (home / "auth.json").symlink_to(target)
+    found = hermes_api.home_unreadable(home)
+    assert len(found) == 1 and found[0][0] == home / "auth.json", found
+    assert found[0][1] in (hermes_api.VIRTUAL, "a character device"), found
+    os.unlink(home / "auth.json")
+    if found[0][1] == hermes_api.VIRTUAL:            # a regular file there; a device is no regular file anywhere
+        (home / "skills" / "s" / "references").mkdir(parents=True)
+        (home / "skills" / "s" / "references" / "x.md").symlink_to(target)
+        assert hermes_api.home_unreadable(home) == []
