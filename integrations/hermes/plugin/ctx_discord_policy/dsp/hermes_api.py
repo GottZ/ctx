@@ -286,10 +286,12 @@ def _yaml_mapping(data: bytes) -> Optional[dict[str, Any]]:
     return yaml_mapping(data)
 
 
-def yaml_mapping(data: bytes) -> Optional[dict[str, Any]]:
+def yaml_mapping(data: bytes, *, nested: bool = True) -> Optional[dict[str, Any]]:
     """``data`` as UTF-8 (a byte order mark dropped, as Hermes reads its YAML files) parsed by Hermes' safe loader
     (``hermes_yaml.safe_load``, published plugin API; PyYAML's where Hermes is not importable, the plugin's unit tests)
-    when it is a mapping, else None (also when it does not parse, or is no UTF-8)."""
+    when it is a mapping, else None (also when it does not parse, is no UTF-8, or, with ``nested``, is nested deeper
+    than Hermes' loader, written in C, takes without ending the process on Python 3.11 to 3.13: :func:`_yaml_shape`;
+    Hermes' own catalog is read without that look, as Hermes reads it)."""
     try:
         try:
             from hermes_yaml import safe_load
@@ -297,7 +299,10 @@ def yaml_mapping(data: bytes) -> Optional[dict[str, Any]]:
             import yaml  # type: ignore
 
             safe_load = yaml.safe_load
-        loaded = safe_load(data.decode("utf-8-sig"))
+        text = data.decode("utf-8-sig")
+        if nested and _yaml_shape(text) == TOO_NESTED:
+            return None
+        loaded = safe_load(text)
     except Exception:
         return None
     return loaded if isinstance(loaded, dict) else None
@@ -406,7 +411,9 @@ def read_yaml_cached(path: os.PathLike | str, limit: Optional[int] = None) -> Op
 
         safe_load = yaml.safe_load
     try:
-        data = safe_load(read_small(path, limit=_WHOLE_FILE if limit is None else limit).decode("utf-8"))
+        text = read_small(path, limit=_WHOLE_FILE if limit is None else limit).decode("utf-8")
+        # Hermes' loader is written in C and ends the process on a document nested too deep (Python 3.11 to 3.13)
+        data = None if _yaml_shape(text) == TOO_NESTED else safe_load(text)
         value = to_plain(data) if isinstance(data, dict) else None
     except Exception:
         value = None
@@ -688,7 +695,7 @@ def _catalog_entry_env(entry: Path) -> Optional[tuple[Any, Any, frozenset[str]]]
         return None
     if not _PLATFORM_CANDIDATE.search(raw) and b"\\" not in raw:
         return None
-    data = yaml_mapping(raw)
+    data = yaml_mapping(raw, nested=False)
     if data is None or str(data.get("category") or "desktop") != "platform":
         return None
     capabilities = data.get("capabilities") if isinstance(data.get("capabilities"), dict) else {}
@@ -753,14 +760,19 @@ LEFT_CORE_FOLDERS = ("weixin/accounts",)
 # How far the check looks into a member profile's home before it asks Hermes anything (:func:`home_unreadable`).
 # Hermes walks, opens and parses what is there without a bound of its own (its skill finder walks ``skills/`` with links
 # followed: on 0.23.2 without a guard against a loop of links, from 1.0.4 on without one against links that fan out; it
-# reads each file whole; it expands YAML aliases when it loads ``config.yaml``), and the check waits for it, and with it
-# an apply, which holds the configuration lock, and every member's message to that profile. Each bound is far above a
-# real profile: the profiles of a gateway in use held 399 to 909 entries under ``skills/``, at most 8 folders deep,
-# ``SKILL.md`` files up to 104 KB and ``config.yaml`` files of a few hundred values; Hermes' own bundled and optional
-# skills are about 1 600 entries, 7 deep (measured 2026-12-18).
+# reads each file whole; it expands YAML aliases when it loads ``config.yaml`` and when it reads a skill's frontmatter;
+# its YAML loader is written in C and, on Python 3.11 to 3.13, ends the whole process on a document nested about 50 000
+# deep), and the check waits for it, and with it an apply, which holds the configuration lock, and every member's
+# message to that profile. Each bound is far above a real profile: the profiles of a gateway in use held 399 to 909
+# entries under ``skills/``, at most 8 folders deep, ``SKILL.md`` and ``DESCRIPTION.md`` files of up to 1.3 MB together
+# and up to 104 KB each with frontmatter of up to 861 bytes, ``config.yaml`` files of up to 579 values and an
+# ``auth.json`` of 18 KB; Hermes' own bundled and optional skills are about 1 600 entries, 7 deep (measured 2026-12-18).
 HOME_ENTRIES = 10_000      # entries of skills/ (walked, links followed), plugins/ and weixin/accounts/ together
 HOME_DEPTH = 32            # folders below skills/
-HOME_VALUES = 100_000      # values of config.yaml with its YAML aliases expanded (:func:`to_plain` counts the same way)
+HOME_READ_BYTES = 32 << 20     # bytes of the files Hermes reads whole, together
+HOME_YAML_BYTES = 4 << 20      # YAML the look parses, together: config.yaml, the manifests under plugins/, frontmatter
+HOME_YAML_DEPTH = 100          # nesting of the collections of one YAML document
+HOME_VALUES = 100_000      # values of one YAML document with its aliases expanded (:func:`to_plain` counts the same way)
 # The files Hermes reads under skills/ while the check runs (its skill finder; DESCRIPTION.md when it builds a prompt):
 # the others there (references, scripts, assets) it does not open, so their size is no bound.
 SKILL_INDEX_FILES = ("SKILL.md", "DESCRIPTION.md")
@@ -771,7 +783,9 @@ TOO_MANY = "too many entries"                   # more than HOME_ENTRIES
 TOO_DEEP = "too deep"                           # a folder more than HOME_DEPTH below skills/
 LOOP = "a loop of links"                        # a link under skills/ to a folder it is in
 TOO_LARGE = "too large"                         # a file Hermes reads whole, larger than SMALL_FILE_LIMIT
-TOO_MANY_VALUES = "too many values"             # config.yaml, more than HOME_VALUES values with its aliases expanded
+TOO_MUCH = "too much to read"                   # beyond HOME_READ_BYTES or HOME_YAML_BYTES, together
+TOO_NESTED = "nested too deep"                  # a YAML document nested deeper than HOME_YAML_DEPTH
+TOO_MANY_VALUES = "too many values"             # a YAML document, more than HOME_VALUES values with its aliases expanded
 
 
 class HomeTooLarge(RuntimeError):
@@ -914,14 +928,55 @@ def home_unreadable(home: Path) -> list[tuple[Path, str]]:
     :data:`TOO_DEEP`, :data:`LOOP`), else of each file of :func:`home_paths` that is no regular file
     (:func:`left_core_unreadable`; a FIFO in place of ``.env`` or ``auth.json`` stalled Hermes' toolset resolver, one in
     place of a ``SKILL.md`` its skill finder, executed on 1.0.5) or a file Hermes reads whole that is larger than
-    :data:`SMALL_FILE_LIMIT` (:data:`TOO_LARGE`), else ``config.yaml`` when its values, YAML aliases expanded, are more
-    than :data:`HOME_VALUES` (:data:`TOO_MANY_VALUES`)."""
+    :data:`SMALL_FILE_LIMIT` (:data:`TOO_LARGE`), else :func:`_beyond` (the files Hermes reads whole together, and the
+    YAML of ``config.yaml``, of the manifests under ``plugins/`` and of each skill's frontmatter)."""
     home = Path(home)
     try:
         paths = home_paths(home)
     except HomeTooLarge as exc:
         return [(exc.path, exc.what)]
-    return _unreadable(paths, lambda path: read_whole(home, path)) or _config_values(home)
+
+    def whole(path: Path) -> bool:
+        return read_whole(home, path)
+    return _unreadable(paths, whole) or _beyond(paths, whole, config_path(home), home / "plugins")
+
+
+def skill_roots_unreadable(home: Path) -> list[tuple[Path, str]]:
+    """:func:`home_unreadable` for every folder Hermes' skill finder walks for the profile whose home is ``home``, as
+    Hermes names them (``tools.skills_tool.skill_search_dirs``, published plugin API: the home's ``skills/``, a project's
+    skills, ``skills.external_dirs`` of its configuration, which may lie anywhere), each walked with links followed under
+    one bound of :data:`HOME_ENTRIES`: the look at the home covers ``skills/`` only (the review of PR #714 at
+    ``fdf723d1``: a folder of links that fan out named in ``skills.external_dirs`` held the check and the apply). Asked
+    only after :func:`home_unreadable` found nothing, since Hermes reads the configuration to answer. ``[]`` where Hermes
+    cannot be asked (the skill list then fails on its own)."""
+    roots = _skill_roots(home)
+    if not roots:
+        return []
+    budget = _Budget()
+    files: list[Path] = []
+    try:
+        for root in roots:
+            files += _skill_files(root, budget)
+    except HomeTooLarge as exc:
+        return [(exc.path, exc.what)]
+
+    def whole(path: Path) -> bool:
+        return path.name in SKILL_INDEX_FILES
+    return _unreadable(files, whole) or _beyond(files, whole, None, None)
+
+
+def _skill_roots(home: Path) -> Optional[list[Path]]:
+    """The folders Hermes' skill finder walks for the profile whose home is ``home`` (``skill_search_dirs``), or None."""
+    try:
+        from tools.skills_tool import skill_search_dirs
+    except ImportError:
+        return None
+    try:
+        with home_override(home):
+            roots, _active = skill_search_dirs()
+        return [Path(folder) for _tier, folder in roots]
+    except Exception:
+        return None
 
 
 def read_whole(home: Path, path: Path) -> bool:
@@ -971,47 +1026,109 @@ def _unreadable(paths: list[Path], whole: Any) -> list[tuple[Path, str]]:
     return out
 
 
-def _config_values(home: Path) -> list[tuple[Path, str]]:
-    """``[(config.yaml, TOO_MANY_VALUES)]`` when ``config.yaml`` of ``home`` parses (Hermes' YAML loader,
-    :func:`yaml_mapping`) to more than :data:`HOME_VALUES` values with its aliases expanded, or holds itself; else []
-    (also when it is not there or does not parse: other findings name that). Hermes' parser keeps one copy of what an
-    alias repeats; Hermes' load of the file (``load_user_config_effective``) and the plugin's copy (:func:`to_plain`)
-    expand it."""
-    path = config_path(home)
+def _beyond(paths: list[Path], whole: Any, config: Optional[Path], plugins: Optional[Path]) -> list[tuple[Path, str]]:
+    """``[(path, what)]`` where the regular files of ``paths`` Hermes reads whole (``whole(path)``) hold more than
+    :data:`HOME_READ_BYTES` together (:data:`TOO_MUCH`, the file where they pass it), else of the first YAML document
+    among them beyond what the check lets Hermes parse (:func:`_yaml_shape`): ``config`` (``config.yaml``), the manifests
+    of the folders of ``plugins`` and the frontmatter of each of :data:`SKILL_INDEX_FILES`, read as Hermes reads it
+    (``agent/skill_utils.py:parse_frontmatter``); the YAML parsed together is bounded by :data:`HOME_YAML_BYTES`. Each
+    document is read without blocking and parsed by a parser written in Python that builds nothing (events only): it
+    neither crashes on deep nesting nor expands an alias. ``[]`` when none is."""
+    total = 0
+    for path in paths:
+        if whole(path):
+            try:
+                info = os.stat(path)
+            except OSError:
+                continue
+            if stat.S_ISREG(info.st_mode):
+                total += info.st_size
+                if total > HOME_READ_BYTES:
+                    return [(path, TOO_MUCH)]
+    parsed = 0
+    for path in paths:
+        if path == config or (plugins is not None and path.name in MANIFESTS and path.parent.parent == plugins):
+            front = False
+        elif path.name in SKILL_INDEX_FILES:
+            front = True
+        else:
+            continue
+        try:
+            text = read_small(path).decode("utf-8-sig", errors="replace")
+        except (OSError, ValueError):
+            continue                     # not there, or named above
+        if front:
+            end = re.search(r"\n---\s*\n", text[3:]) if text.startswith("---") else None
+            if end is None:
+                continue                 # no frontmatter: Hermes parses nothing
+            text = text[3:end.start() + 3]
+        parsed += len(text)
+        if parsed > HOME_YAML_BYTES:
+            return [(path, TOO_MUCH)]
+        what = _yaml_shape(text)
+        if what is not None:
+            return [(path, what)]
+    return []
+
+
+def _yaml_events(text: str) -> Iterator[Any]:
+    """The events of the YAML ``text`` from a parser written in Python, as Hermes' loader decides what parses
+    (``hermes_yaml.safe_load``: ruamel's pure parser, YAML 1.1); PyYAML's where ruamel is not importable (the plugin's
+    unit tests). It builds no document, so neither deep nesting nor an alias costs more than the text."""
     try:
-        loaded = yaml_mapping(read_small(path))
-    except (OSError, ValueError):
-        return []
-    return [(path, TOO_MANY_VALUES)] if loaded is not None and _values_beyond(loaded, HOME_VALUES) else []
+        from ruamel.yaml import YAML
+    except ImportError:
+        import yaml  # type: ignore
+
+        return yaml.parse(text, Loader=yaml.SafeLoader)
+    parser = YAML(typ="safe", pure=True)
+    parser.version = (1, 1)
+    return parser.parse(text)
 
 
-def _values_beyond(value: Any, limit: int) -> bool:
-    """Whether ``value`` (parsed YAML) holds more than ``limit`` values once what its aliases repeat is counted each time
-    (each mapping, list, key and item counts), or holds itself. Linear in the parsed size: each container is summed once,
-    without recursion."""
-    sizes: dict[int, int] = {}
-    active: set[int] = set()             # the containers above the one being summed
-    stack: list[tuple[Any, bool]] = [(value, False)]
-    while stack:
-        node, done = stack.pop()
-        if not isinstance(node, (dict, list)):
-            continue
-        children = [*node.keys(), *node.values()] if isinstance(node, dict) else list(node)
-        if done:
-            total = 1 + sum(sizes.get(id(c), 1) if isinstance(c, (dict, list)) else 1 for c in children)
-            if total > limit:
-                return True
-            sizes[id(node)] = total
-            active.discard(id(node))
-            continue
-        if id(node) in sizes:
-            continue
-        if id(node) in active:
-            return True                  # holds itself: expands without end
-        active.add(id(node))
-        stack.append((node, True))
-        stack.extend((c, False) for c in children if isinstance(c, (dict, list)))
-    return False
+def _yaml_shape(text: str) -> Optional[str]:
+    """:data:`TOO_NESTED` when a collection of the YAML ``text`` is nested deeper than :data:`HOME_YAML_DEPTH`,
+    :data:`TOO_MANY_VALUES` when a document holds more than :data:`HOME_VALUES` values once what its aliases repeat is
+    counted each time it stands (each mapping, list, key and item counts), or holds itself (an alias inside its own
+    anchor); else None, also for text that does not parse (Hermes' load fails on it too, and other findings name that).
+    Counted from the parser's events, in one pass: the size of an anchored node is known when it ends."""
+    anchors: dict[Any, int] = {}
+    stack: list[list[Any]] = []      # [values so far, anchor] of each open collection
+    total = 0
+    try:
+        for event in _yaml_events(text):
+            kind = type(event).__name__
+            if kind in ("MappingStartEvent", "SequenceStartEvent"):
+                if len(stack) >= HOME_YAML_DEPTH:
+                    return TOO_NESTED
+                stack.append([1, getattr(event, "anchor", None)])
+                continue
+            if kind in ("MappingEndEvent", "SequenceEndEvent"):
+                size, anchor = stack.pop()
+            elif kind == "ScalarEvent":
+                size, anchor = 1, getattr(event, "anchor", None)
+            elif kind == "AliasEvent":
+                name = getattr(event, "anchor", None)
+                if any(frame[1] is not None and frame[1] == name for frame in stack):
+                    return TOO_MANY_VALUES       # an alias inside its own anchor: expands without end
+                size, anchor = anchors.get(name, 1), None
+            else:
+                if kind == "DocumentEndEvent":
+                    total = 0
+                continue
+            if anchor is not None:
+                anchors[anchor] = size
+            if stack:
+                stack[-1][0] += size
+                if stack[-1][0] > HOME_VALUES:
+                    return TOO_MANY_VALUES
+            else:
+                total += size
+                if total > HOME_VALUES:
+                    return TOO_MANY_VALUES
+    except Exception:
+        return None
+    return None
 
 
 def shown(path: Any) -> str:
@@ -1399,11 +1516,14 @@ def skill_names(home: os.PathLike | str) -> Optional[frozenset[str]]:
     loads them by (``tools.skills_tool.find_all_skills(skip_disabled=True)``) and the ``name:`` of every
     ``SKILL.md`` under its skill folders (``skill_search_dirs``, ``tools.skill_usage.read_skill_name``: the name
     the gateway's disabled check compares, also for a duplicate the catalog names by path); all on the published
-    plugin API. None when it cannot be asked."""
+    plugin API. None when it cannot be asked, and without asking where a folder it would walk is beyond what the check
+    looks at (:func:`skill_roots_unreadable`: Hermes' finder and the plugin's own walk would take without a bound)."""
     try:
         from tools.skill_usage import read_skill_name
         from tools.skills_tool import find_all_skills, skill_search_dirs
     except ImportError:
+        return None
+    if skill_roots_unreadable(Path(home)):
         return None
     try:
         with home_override(home):

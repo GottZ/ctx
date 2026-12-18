@@ -137,13 +137,17 @@ adds keeps member profiles closed until it is classified. A profile passes only 
   bounded time** (`config.yaml`, `.env`, `auth.json`, `auth.lock`, `gateway.json`, `cron/jobs.json`, a saved Weixin
   login, the manifests under `plugins/`, the files under `skills/`): Hermes opens them without looking at what they
   are, and a FIFO there would stall its reading and the check with it, which runs before members' turns. Hermes also
-  walks `skills/` with links followed, reads those files whole and expands the YAML aliases of `config.yaml`, each
-  without a bound of its own, so the check looks first: more than 10 000 entries under `skills/` (each path a link
-  makes counted), `plugins/` and `weixin/accounts/` together, folders more than 32 deep or a loop of links under
-  `skills/`, a file Hermes reads whole that is larger than 1 MiB, and a `config.yaml` whose aliases expand to more
-  than 100 000 values are findings too (a real profile holds a few hundred entries). The check names such a file or
-  folder and asks Hermes nothing about the profile. Whatever else fails while one profile is checked fails that
-  profile only: an apply, `/policy`, `status`, the settings page and the runtime hook go on with the others;
+  walks its skill folders with links followed, reads those files whole and parses their YAML (its loader, written in
+  C, ends the whole process on a document nested about 50 000 deep on Python 3.11 to 3.13) and expands YAML aliases,
+  each without a bound of its own, so the check looks first: more than 10 000 entries under `skills/` (each path a
+  link makes counted), `plugins/` and `weixin/accounts/` together, folders more than 32 deep or a loop of links under
+  `skills/`, a file Hermes reads whole that is larger than 1 MiB or such files over 32 MiB together, and YAML
+  (`config.yaml`, the manifests under `plugins/`, a skill's frontmatter) nested more than 100 deep or whose aliases
+  expand to more than 100 000 values are findings too (a real profile holds a few hundred entries and values). The
+  same holds for every other folder Hermes' skill finder walks for the profile (`skills.external_dirs`, which is locked
+  anyway). The check names such a file or folder and asks Hermes nothing about it. Whatever else fails while one
+  profile is checked fails that profile only: an apply, `/policy`, `status`, the settings page and the runtime hook go
+  on with the others;
 - **Hermes installs no feature that left its core into it by itself**: for a feature that left Hermes' core for a catalog plugin (Camofox,
   Spotify, Home Assistant, GitHub Copilot, Gemini, the agent importers, QQ Bot, Weixin, Feishu, ...), Hermes counts a
   home as using it by its own reading of the home's `config.yaml`, `.env`, `auth.json` and files (a provider in one of

@@ -104,7 +104,7 @@ def test_red_links_under_skills_hold_hermes_skill_finder_and_the_check_names_the
     if case == "links that fan out":
         assert held, "Hermes' skill finder did not take long on links that fan out: this case shows nothing"   # the gap
     result, took = _check_in_time(w)
-    words = "holds more than" if case == "links that fan out" else "is a link to a folder it is in"
+    words = "holds more entries than the check looks at" if case == "links that fan out" else "is a link to a folder it is in"
     assert len(result.problems) == 1 and words in result.problems[0], result.problems
     assert took < 30, took
 
@@ -185,3 +185,94 @@ def test_every_file_hermes_opens_in_the_whole_check_is_one_the_check_bounds_in_s
     hermes.write_report("whole-check-read", {"opened": inside, "unbounded": unbounded})
     assert {".env", "auth.json", "skills/notes/SKILL.md"} <= set(inside), inside       # the hook saw Hermes read
     assert not unbounded, unbounded
+
+
+# ── the independent review of the fourth round (at fdf723d1) ────────────────────────────────────────────
+
+def test_red_a_skill_folder_named_in_the_configuration_holds_hermes_and_the_check_and_apply_answer_at_once(
+        hermes, tmp_path, monkeypatch):
+    """``skills.external_dirs`` of the member profile (a locked key, a finding of its own) names a folder of the home
+    outside ``skills/`` with links that fan out: Hermes' skill finder walks it without end (the review executed it on
+    main and 1.0.5), and the check asked it, and so did an apply, whose pause of a server was never written. Now every
+    folder Hermes' finder walks for the profile is looked at first: the check names it at once, and an apply that pauses
+    the server writes the pause."""
+    import time as clock
+
+    from contract.test_member_profile import _edit_member_config
+    from contract.test_without_plugin import GUILD, OP
+    from dsp.capabilities import Capabilities
+    from dsp.managed.apply import apply
+    from dsp.managed.desired import Desired, Server
+    from dsp.managed.liveness import GatewayStart
+
+    _test_home(tmp_path, monkeypatch)
+    w = build_world(hermes, tmp_path, monkeypatch)
+    home = w.root / "profiles" / "members"
+    _fan_out(home / "notes-tree")
+    _edit_member_config(w, lambda doc: doc.setdefault("skills", {}).update(external_dirs=["notes-tree"]))
+    held = _hermes_time(hermes, home, "skills", 60) is None
+    hermes.write_report("skills-external-dirs", {"hermes_held": held})
+    assert held, "Hermes' skill finder did not take long on the external folder: this case shows nothing"   # the gap
+    result, took = _check_in_time(w)
+    assert any("for its skills" in p and "holds more entries than the check looks at" in p for p in result.problems), \
+        result.problems
+    assert took < 30, took
+    before = (w.root / "config.yaml").read_text(encoding="utf-8")
+    desired = Desired(operators=(OP,), general_profile="members", caps=Capabilities(),
+                      servers=(Server(GUILD, "paused", "members", member_roles=("1",), conversation_channels=()),))
+    box: dict = {}
+    thread = threading.Thread(target=lambda: box.update(value=apply(
+        desired, root=w.root, start=GatewayStart(2, clock.time() - 600, ("default", "members")))), daemon=True)
+    thread.start()
+    thread.join(60)
+    _forget_plugin_modules()
+    assert not thread.is_alive(), "the apply did not end within 60 s"
+    assert "value" in box
+    assert (w.root / "config.yaml").read_text(encoding="utf-8") != before, "the apply wrote nothing"
+
+
+def test_red_a_skill_frontmatter_whose_aliases_expand_holds_hermes_and_the_check_names_it_at_once(
+        hermes, tmp_path, monkeypatch):
+    """A ``SKILL.md`` of 514 bytes whose frontmatter lists aliases of a part of 100 million values under ``platforms``:
+    Hermes' skill finder writes each platform as text and expands them (the review: 20 s and more on main, 1.0.5 and
+    0.23.2, after which the check passed). The check counts the frontmatter's values from the parser's events and
+    answers at once; Hermes is not asked."""
+    _test_home(tmp_path, monkeypatch)
+    w = build_world(hermes, tmp_path, monkeypatch)
+    home = w.root / "profiles" / "members"
+    baseline = _hermes_time(hermes, home, "skills", 120)
+    assert baseline is not None
+    lines = ["---", "name: notes", "description: d", "a0: &a0 [x, x, x, x, x, x, x, x, x, x]"]
+    lines += [f"a{i}: &a{i} [" + ", ".join([f"*a{i - 1}"] * 10) + "]" for i in range(1, 8)]
+    lines += ["platforms: [*a7, *a7]", "---", "body"]
+    (home / "skills" / "notes").mkdir(parents=True, exist_ok=True)
+    (home / "skills" / "notes" / "SKILL.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    took_hermes = _hermes_time(hermes, home, "skills", baseline + 120)
+    hermes.write_report("skill-frontmatter-aliases", {"hermes_s": took_hermes, "baseline_s": baseline})
+    assert took_hermes is None or took_hermes > 2 * baseline + 3, (took_hermes, baseline)          # the gap
+    result, took = _check_in_time(w)
+    assert len(result.problems) == 1 and "holds more than 100000 values once its YAML aliases are expanded" \
+        in result.problems[0], result.problems
+    assert took < 30, took
+
+
+def test_yaml_nested_too_deep_for_hermes_loader_is_named_before_the_loader_sees_it(hermes, tmp_path, monkeypatch):
+    """A ``config.yaml`` nested 50 000 deep: Hermes' YAML loader (C) ends the process on Python 3.11 to 3.13 (the
+    review executed it; this suite runs on 3.14, where the loader raises instead, recorded). The check names it from a
+    parser written in Python that stops at 100 levels, before any loader of Hermes reads the file."""
+    from hermes_yaml import safe_load
+
+    _test_home(tmp_path, monkeypatch)
+    w = build_world(hermes, tmp_path, monkeypatch)
+    home = w.root / "profiles" / "members"
+    deep = "x: " + "[" * 50_000 + "]" * 50_000 + "\n"
+    (home / "config.yaml").write_text((home / "config.yaml").read_text(encoding="utf-8") + deep, encoding="utf-8")
+    try:
+        safe_load(deep)
+        loader = "parsed"
+    except BaseException as exc:          # noqa: BLE001 -- recorded: what Hermes' loader does on this interpreter
+        loader = type(exc).__name__
+    hermes.write_report("yaml-nested", {"python": sys.version.split()[0], "hermes_loader": loader})
+    result, took = _check_in_time(w)
+    assert len(result.problems) == 1 and "holds YAML nested more than 100 deep" in result.problems[0], result.problems
+    assert took < 30, took

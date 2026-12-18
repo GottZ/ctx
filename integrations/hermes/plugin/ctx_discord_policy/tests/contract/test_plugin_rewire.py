@@ -3,7 +3,8 @@
 The README and the changelog say: from Hermes 1.0.4 on, an update that reaches the running gateway (``hermes plugins
 update``, Hermes' own auto-update) wires the new version's platform handler, and with it the plugin's ``/policy``, its
 message listener and its timer, and takes the old one's listener off; on 0.23.2 the old handler stays until the
-restart. The third round on PR #714 executed this with a stand-in plugin; this pins it on every tested Hermes. A
+restart. This pins the handler and its listener only; that the old version's timer keeps running beside the new one
+is read, not covered here. The third round on PR #714 executed this with a stand-in plugin; this pins it on every tested Hermes. A
 stand-in in a child process (Hermes' plugin manager is process-wide): version 1 wired to a Discord client, version 2
 written over it, Hermes' forced re-discovery (``discover_plugins(force=True)``, what the reload runs), then the
 adapter's ``rewire_plugin_handlers`` where Hermes has it.

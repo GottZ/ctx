@@ -90,14 +90,14 @@ def _large(path):
 # name -> (how the home is spoiled, the words its finding has)
 CASES = {
     "deep skills tree": (lambda h: _deep(h / "skills", 1200), "folders more than 32 deep"),
-    "wide skills folder": (lambda h: _wide(h / "skills" / "many", hermes_api.HOME_ENTRIES + 1), "holds more than"),
+    "wide skills folder": (lambda h: _wide(h / "skills" / "many", hermes_api.HOME_ENTRIES + 1), "holds more entries than the check looks at"),
     "wide plugins folder": (lambda h: [(h / "plugins" / f"p{i}").mkdir()
-                                       for i in range(hermes_api.HOME_ENTRIES + 1)], "holds more than"),
-    "wide weixin logins": (lambda h: _wide(h / "weixin" / "accounts", hermes_api.HOME_ENTRIES + 1), "holds more than"),
+                                       for i in range(hermes_api.HOME_ENTRIES + 1)], "holds more entries than the check looks at"),
+    "wide weixin logins": (lambda h: _wide(h / "weixin" / "accounts", hermes_api.HOME_ENTRIES + 1), "holds more entries than the check looks at"),
     "loop of links": (lambda h: ((h / "skills" / "a").mkdir(parents=True),
                                  (h / "skills" / "a" / "up").symlink_to(h / "skills", target_is_directory=True)),
                       "is a link to a folder it is in"),
-    "links that fan out": (lambda h: _fan_out(h / "skills"), "holds more than"),
+    "links that fan out": (lambda h: _fan_out(h / "skills"), "holds more entries than the check looks at"),
     "link to the root folder": (lambda h: ((h / "skills").mkdir(exist_ok=True),
                                            (h / "skills" / "all").symlink_to("/", target_is_directory=True)),
                                 "skills"),
@@ -493,3 +493,179 @@ def test_the_settings_page_reads_nothing_of_a_home_the_check_does_not_ask_hermes
     body = _in_time(lambda: member_profiles.key_suggestions(world.root))
     assert "suggestions" in body
     assert str(world.home("members")) not in read and str(world.home("members2")) in read, read
+
+
+# ── the independent review of the fourth round (at fdf723d1) ────────────────────────────────────────────
+
+def _c_loader(monkeypatch):
+    """Hermes' YAML loader (``hermes_yaml.safe_load``) as it behaves on Python 3.11 to 3.13: its C parser ends the
+    process on a document nested about 50 000 deep (executed: exit 139). Here: SystemExit beyond 1 000 brackets in a
+    row, which no ``except Exception`` catches, so a test fails where the check hands it such a document."""
+    import types
+
+    import yaml
+
+    def safe_load(text):
+        text = text.decode("utf-8-sig") if isinstance(text, bytes) else text
+        depth = run = 0
+        for ch in text:
+            run = run + 1 if ch in "[{" else 0
+            depth = max(depth, run)
+        if depth > 1000:
+            raise SystemExit("the C parser ended the process (simulated)")
+        return yaml.safe_load(text)
+    module = types.ModuleType("hermes_yaml")
+    module.safe_load = safe_load
+    monkeypatch.setitem(sys.modules, "hermes_yaml", module)
+
+
+DEEP = "[" * 50_000 + "]" * 50_000
+
+
+@pytest.mark.parametrize("where", ["config.yaml", "manifest", "SKILL.md", "DESCRIPTION.md"])
+def test_yaml_nested_deeper_than_the_check_lets_hermes_parse_is_a_finding_before_any_c_parser_sees_it(
+        world, monkeypatch, where):
+    """The independent review of this round (finding 1, blocker on 3.11 to 3.13): ``x: [[[...]]]`` 50 000 deep in a
+    file of the member profile's home that Hermes' loader parses ended the whole process (executed on 3.11.15, 3.12.13,
+    3.13.14 with ruamel's C parser), and the look at ``config.yaml`` of this round handed it to that loader first. The
+    look now reads each such document with a parser written in Python, events only, and stops at 100 levels; the check
+    and the apply answer with the finding, and no C parser sees the document. Red before: the simulated C parser ended
+    the test."""
+    _c_loader(monkeypatch)
+    home = world.home("members")
+    if where == "config.yaml":
+        path, text = home / "config.yaml", (home / "config.yaml").read_text(encoding="utf-8") + "x: " + DEEP + "\n"
+    elif where == "manifest":
+        path, text = home / "plugins" / "other" / "plugin.yaml", "name: other\nx: " + DEEP + "\n"
+    else:
+        path, text = home / "skills" / "notes" / where, "---\nname: notes\nx: " + DEEP + "\n---\nbody\n"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    result = _in_time(lambda: manage.check_member_profile("members", world.root))
+    assert result.problems == (restricted._blocked_text(path, hermes_api.TOO_NESTED, ""),), result.problems
+    assert "nested more than 100 deep" in result.problems[0]
+    report = _in_time(lambda: manage.reconcile(BOT, root=world.root, dry_run=True))
+    assert report.checks.get("members") is None or not report.checks["members"].ok
+
+
+def test_a_skill_frontmatter_whose_aliases_expand_is_a_finding_and_hermes_skill_finder_is_not_asked(world, monkeypatch):
+    """Finding 3 of the review: 514 bytes of frontmatter with anchors ten wide over eight levels made Hermes' skill finder
+    take 20 s and more (``skill_matches_platform`` writes each platform as text, expanding the aliases), after which the
+    check passed. Every frontmatter Hermes reads is counted like ``config.yaml``; Hermes is not asked."""
+    asked = []
+    monkeypatch.setattr(hermes_api, "skill_names", lambda *a, **k: asked.append("skills"))
+    lines = ["---", "name: notes", "description: d", "a0: &a0 [x, x, x, x, x, x, x, x, x, x]"]
+    lines += [f"a{i}: &a{i} [" + ", ".join([f"*a{i - 1}"] * 10) + "]" for i in range(1, 8)]
+    lines += ["platforms: [*a7, *a7, *a7, *a7]", "---", "body"]
+    path = world.home("members") / "skills" / "notes" / "SKILL.md"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    result = _in_time(lambda: restricted.check("members", world.root))
+    assert result.problems == (restricted._blocked_text(path, hermes_api.TOO_MANY_VALUES, ""),), result.problems
+    assert asked == []
+
+
+def test_many_aliases_of_a_part_under_the_bound_are_counted_without_expanding_them(tmp_path):
+    """Twenty aliases of a part of 49 000 values: a million values expanded, counted from the parser's events in one
+    pass (the review's mutant without the reuse of a counted part survived the earlier tests); the part and one alias
+    of it, 98 000 values, pass."""
+    home = tmp_path / "members"
+    home.mkdir()
+    part = "p: &p [" + ", ".join(["x"] * 49_000) + "]\n"
+    (home / "config.yaml").write_text(part + "q: [" + ", ".join(["*p"] * 20) + "]\n", encoding="utf-8")
+    started = time.monotonic()
+    assert hermes_api.home_unreadable(home) == [(home / "config.yaml", hermes_api.TOO_MANY_VALUES)]
+    assert time.monotonic() - started < 30
+    (home / "config.yaml").write_text(part + "q: [*p]\n", encoding="utf-8")
+    assert hermes_api.home_unreadable(home) == []
+
+
+def test_a_skill_folder_hermes_walks_outside_the_home_is_looked_at_before_hermes_is_asked(world, monkeypatch, tmp_path):
+    """Finding 2 of the review: ``skills.external_dirs`` (a locked key, a finding of its own) named a folder of links
+    that fan out; the check still asked Hermes' skill finder, which walked it without end, and so did the apply: a
+    pause in the same run was never written (executed on main and 1.0.5). Every folder Hermes' finder walks for the
+    profile (``skill_search_dirs``, here stood in for) is looked at under the same bound first; the skill list is not
+    asked, the profile fails, and the run goes on."""
+    _three_servers(world)
+    tree = tmp_path / "notes-tree"
+    _fan_out(tree)
+    monkeypatch.setattr(hermes_api, "_skill_roots",
+                        lambda home: [home / "skills", tree] if home == world.home("members") else [home / "skills"])
+    result = _in_time(lambda: restricted.check("members", world.root))
+    assert any("holds more entries than the check looks at" in p and "for its skills" in p
+               for p in result.problems), result.problems
+    report = _in_time(lambda: manage.pause(BOT, GUILD3, by=OP, root=world.root))
+    assert ROLE3 not in roles(world) and ROLE2 in roles(world) and ROLE not in roles(world), roles(world)
+    assert not report.checks["members"].ok
+
+
+def test_the_files_hermes_reads_whole_are_bounded_together(tmp_path):
+    """Hermes reads every SKILL.md whole: thousands of files of a megabyte each are minutes of reading although each is
+    within its own bound. Together they may hold 32 MiB (a real profile: 1.3 MB)."""
+    home = tmp_path / "members"
+    for i in range(hermes_api.HOME_READ_BYTES // hermes_api.SMALL_FILE_LIMIT + 1):
+        _large(home / "skills" / f"s{i}" / "SKILL.md")
+        os.truncate(home / "skills" / f"s{i}" / "SKILL.md", hermes_api.SMALL_FILE_LIMIT)
+    found = hermes_api.home_unreadable(home)
+    assert len(found) == 1 and found[0][1] == hermes_api.TOO_MUCH, found
+
+
+def test_the_depth_bound_is_exact_and_the_saved_logins_are_bounded_on_their_own_look(tmp_path):
+    """32 folders below skills/ pass, 33 do not (a mutant one off survived the earlier tests); the left-core reading's
+    own look (``left_core_unreadable``, asked again before Hermes' left-core predicate) names a folder of saved logins
+    beyond the bound instead of raising."""
+    home = tmp_path / "members"
+    _deep(home / "skills", hermes_api.HOME_DEPTH + 1)
+    assert hermes_api.home_unreadable(home) == [(home / "skills", hermes_api.TOO_DEEP)]
+    other = tmp_path / "other"
+    _wide(other / "weixin" / "accounts", hermes_api.HOME_ENTRIES + 1)
+    assert hermes_api.left_core_unreadable(other) == [(other / "weixin" / "accounts", hermes_api.TOO_MANY)]
+
+
+def test_a_large_description_md_is_a_finding_and_a_config_that_holds_itself_reads_as_unreadable(world):
+    """``DESCRIPTION.md`` is read whole by Hermes when it builds a prompt: bounded like ``SKILL.md`` (the review's
+    mutant without it survived). ``read_config_plain`` answers None for a ``config.yaml`` that holds itself, as for any
+    file it cannot read, instead of raising (a mutant without that survived)."""
+    home = world.home("members")
+    _large(home / "skills" / "cat" / "DESCRIPTION.md")
+    assert hermes_api.home_unreadable(home) == [(home / "skills" / "cat" / "DESCRIPTION.md", hermes_api.TOO_LARGE)]
+    os.unlink(home / "skills" / "cat" / "DESCRIPTION.md")
+    (home / "config.yaml").write_text("model: {default: m}\na: &a [1, *a]\n", encoding="utf-8")
+    assert hermes_api.read_config_plain(home) is None
+
+
+def test_the_plugin_hands_hermes_loader_no_yaml_nested_too_deep(tmp_path, monkeypatch):
+    """``read_yaml_cached`` (the runtime hook, the member profile's own copy of the plugin, the manifests the check
+    reads) and ``yaml_mapping`` (the good copy an apply keeps of a member profile's file) answer None for YAML nested
+    deeper than Hermes' loader takes on Python 3.11 to 3.13, without handing it to that loader."""
+    _c_loader(monkeypatch)
+    path = tmp_path / "config.yaml"
+    path.write_text("x: " + DEEP + "\n", encoding="utf-8")
+    assert hermes_api.read_yaml_cached(path) is None
+    assert hermes_api.yaml_mapping(path.read_bytes()) is None
+    path.write_text("x: [[1]]\n", encoding="utf-8")
+    assert hermes_api.read_yaml_cached(path) == {"x": [[1]]}
+
+
+def test_the_yaml_the_look_parses_is_bounded_together_and_hermes_skill_folders_share_one_bound(world, monkeypatch,
+                                                                                              tmp_path):
+    """The YAML the look parses (``config.yaml``, manifests, frontmatter) is bounded together (``HOME_YAML_BYTES``;
+    each document on its own is within 1 MiB), and the folders Hermes' skill finder walks share one bound of entries."""
+    home = world.home("members")
+    parsed = [home / "config.yaml"] + sorted((home / "plugins").glob("*/plugin.y*ml"))
+    real = hermes_api.HOME_YAML_BYTES
+    monkeypatch.setattr(hermes_api, "HOME_YAML_BYTES", sum(len(p.read_text(encoding="utf-8")) for p in parsed) + 10)
+    path = home / "skills" / "notes" / "SKILL.md"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("---\nname: notes\ndescription: " + "d" * 40 + "\n---\nbody\n", encoding="utf-8")
+    assert hermes_api.home_unreadable(home) == [(path, hermes_api.TOO_MUCH)]
+    monkeypatch.setattr(hermes_api, "HOME_YAML_BYTES", real)
+    assert hermes_api.home_unreadable(home) == []
+    monkeypatch.setattr(hermes_api, "HOME_ENTRIES", 10)
+    one, two = tmp_path / "one", tmp_path / "two"
+    _wide(one, 6)
+    _wide(two, 6)
+    monkeypatch.setattr(hermes_api, "_skill_roots", lambda home_: [one, two])
+    assert hermes_api.skill_roots_unreadable(home) == [(two, hermes_api.TOO_MANY)]
+    monkeypatch.setattr(hermes_api, "_skill_roots", lambda home_: [one])
+    assert hermes_api.skill_roots_unreadable(home) == []

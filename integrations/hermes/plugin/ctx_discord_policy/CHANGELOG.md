@@ -88,8 +88,8 @@ Hermes main, 0.23.2 and 1.0.6 (executed).
 - An apply in a process that loaded the plugin before an update (a gateway that has not restarted, on Hermes 0.23.2
   or after an update that did not reach it) says so in its first note, also in `/policy`'s preview and in the notice
   of Apply configuration: it runs the old version's code, and after the restart the installed version takes nobody
-  out until it has applied; check the member profiles with the installed version, restart the gateway, then apply. The
-  apply still goes ahead and records the running
+  out until it has applied; check the member profiles with the installed version and fix what it finds until they
+  pass, restart the gateway, then apply. The apply still goes ahead and records the running
   version, whose check runs in that process until the restart. From Hermes 1.0.4 on, an update that reaches the
   running gateway also wires the new version's `/policy` (executed with a stand-in plugin), so there it applies the
   new version.
@@ -140,11 +140,16 @@ Hermes main, 0.23.2 and 1.0.6 (executed).
   review bot on PR #714; executed). Swept as a class: the look at the home needs no recursion and is bounded (10 000
   entries under `skills/` with each path a link makes counted, `plugins/` and `weixin/accounts/` together; 32 folders
   below `skills/`; a loop of links there is a finding, since Hermes 0.23.2 walks one without end, and from 1.0.4 on
-  Hermes walks links that fan out without end, executed). A file Hermes reads whole that is larger than 1 MiB, and a
-  `config.yaml` whose YAML aliases expand to more than 100 000 values, are findings before Hermes is asked (400 bytes
-  of aliases took Hermes' load 8.4 s, tenfold per level, executed on main). A `config.yaml` that holds itself through
-  an alias ended the whole apply with RecursionError on every interpreter, and `gateway.json` or `cron/jobs.json`
-  nested too deep ended the check: both are findings now. Whatever else fails while one profile is read or checked
+  Hermes walks links that fan out without end, executed); the same for every other folder Hermes' skill finder walks
+  for the profile (`skills.external_dirs`, locked anyway, held the check and an apply before). A file Hermes reads whole
+  that is larger than 1 MiB, such files over 32 MiB together, and YAML of `config.yaml`, of the manifests under
+  `plugins/` or of a skill's frontmatter whose aliases expand to more than 100 000 values (400 bytes of aliases took
+  Hermes' load of `config.yaml` 8.4 s, tenfold per level; a skill's frontmatter held Hermes' skill finder 20 s and
+  more, executed) or that is nested more than 100 deep (Hermes' YAML loader, written in C, ends the whole process on a
+  document nested 50 000 deep on Python 3.11 to 3.13, executed) are findings before Hermes is asked; the plugin's own
+  YAML readers hand no such document to that loader either. A `config.yaml` that holds itself through an alias ended
+  the whole apply with RecursionError on every interpreter, and `gateway.json` or `cron/jobs.json` nested too deep
+  ended the check: both are findings now. Whatever else fails while one profile is read or checked
   fails that profile only: an apply leaves it unprepared and goes on to the default profile's removals, and `/policy`,
   `status`, the settings page and the runtime hook get a failed check for it. A file name that is no UTF-8 is shown as
   `\xNN` in findings: printed as it was, it ended the CLI under a UTF-8 locale such as `en_US.UTF-8` (executed). Only

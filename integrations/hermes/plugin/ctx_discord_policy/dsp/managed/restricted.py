@@ -452,25 +452,35 @@ def _blocked_text(path: Path, what: str, reading: str) -> str:
                 "and a FIFO there would stall that reading, so the profile cannot be checked; let the gateway's user "
                 "list the folder, or remove it")
     if what == hermes_api.TOO_MANY:
-        return (f"{shown} holds more than the check looks at (with skills/ walked, links followed, plugins/ and "
-                f"weixin/accounts/ hold more than {hermes_api.HOME_ENTRIES} entries): Hermes walks or reads them when it "
-                "reads the profile's home, without a bound, so the profile cannot be checked; take out what a member "
-                "profile does not need (its skills are disabled for members anyway)")
+        return (f"{shown} holds more entries than the check looks at (more than {hermes_api.HOME_ENTRIES} with links "
+                "followed, together with plugins/ and weixin/accounts/ of the home): Hermes' skill finder and the check "
+                f"walk them without a bound of their own when they read the profile's home{reading}, so the profile "
+                "cannot be checked; take out what a member profile does not need (its skills are disabled for members "
+                "anyway)")
     if what == hermes_api.TOO_DEEP:
-        return (f"{shown} holds folders more than {hermes_api.HOME_DEPTH} deep (links followed): Hermes walks them "
-                "when it reads the profile's home, without a bound, so the profile cannot be checked; take out what a "
-                "member profile does not need (its skills are disabled for members anyway)")
+        return (f"{shown} holds folders more than {hermes_api.HOME_DEPTH} deep (links followed): Hermes' skill finder "
+                f"and the check walk them without a bound of their own when they read the profile's home{reading}, so "
+                "the profile cannot be checked; take out what a member profile does not need (its skills are disabled "
+                "for members anyway)")
     if what == hermes_api.LOOP:
-        return (f"{shown} is a link to a folder it is in (a loop): Hermes walks skills/ with links followed, and a "
-                "release without a guard against loops walks it without end, so the profile cannot be checked; remove "
-                "the link")
+        return (f"{shown} is a link to a folder it is in (a loop): Hermes walks skills with links followed, and a "
+                f"release without a guard against loops walks it without end{reading}, so the profile cannot be "
+                "checked; remove the link")
     if what == hermes_api.TOO_LARGE:
         return (f"{shown} is larger than {hermes_api.SMALL_FILE_LIMIT} bytes: Hermes reads it whole when it reads the "
                 f"profile's home{reading}, so the profile cannot be checked; make it smaller or remove it")
+    if what == hermes_api.TOO_MUCH:
+        return (f"{shown} is where the files Hermes reads whole pass {hermes_api.HOME_READ_BYTES} bytes together, or "
+                f"their YAML {hermes_api.HOME_YAML_BYTES} bytes: Hermes reads them when it reads the profile's "
+                f"home{reading}, so the profile cannot be checked; take out what a member profile does not need")
+    if what == hermes_api.TOO_NESTED:
+        return (f"{shown} holds YAML nested more than {hermes_api.HOME_YAML_DEPTH} deep: Hermes' YAML loader, written "
+                f"in C, ends the whole process on such a document on Python 3.11 to 3.13 when it reads the profile's "
+                f"home{reading}, so the profile cannot be checked; write it flatter")
     if what == hermes_api.TOO_MANY_VALUES:
         return (f"{shown} holds more than {hermes_api.HOME_VALUES} values once its YAML aliases are expanded (or an "
-                "alias inside its own anchor): Hermes expands them each time it loads the file, so the profile cannot "
-                "be checked; write the file without such aliases")
+                f"alias inside its own anchor): Hermes expands them each time it reads the file{reading}, so the "
+                "profile cannot be checked; write it without such aliases")
     return (f"{shown} is {what}, not a regular file: Hermes opens it when it reads the profile's home{reading}, and a "
             "FIFO there stalls that reading, so the profile cannot be checked; make it a regular file or remove it")
 
@@ -798,6 +808,9 @@ def _skill_problems(home: Path, config: dict[str, Any]) -> list[str]:
     it (``tools/skills_tool.py:_is_skill_disabled``, asked by ``skill_view``) reads the per-platform list only for a
     platform it finds in the environment or the session, while it reads the global list always, as loaded
     (``load_config``). Where Hermes cannot say how it loads the file, :func:`effective_findings` reports that."""
+    blocked = hermes_api.skill_roots_unreadable(home)
+    if blocked:
+        return [_blocked_text(path, what, " for its skills") for path, what in blocked]
     skills = hermes_api.skill_names(home)
     if skills is None:
         return ["Hermes cannot list the profile's skills: whether a member could load one by typing /<skill> "
