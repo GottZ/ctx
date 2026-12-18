@@ -92,6 +92,8 @@ class Report:
     # the plugin did not write, or DISCORD_ALLOWED_ROLES): server -> those roles. From the file, not the ledger.
     allowlisted: dict[str, list[str]] = field(default_factory=dict)
     written: list[str] = field(default_factory=list)       # profiles whose config.yaml was written
+    # the plugin version installed beside the running code when it differs from the running one (:func:`version_note`)
+    installed_version: Optional[str] = None
     restart_needed: bool = False
     dry_run: bool = False
     checks: dict[str, ProfileCheck] = field(default_factory=dict)
@@ -99,6 +101,31 @@ class Report:
 
     def lines(self) -> list[str]:
         return [c.line() for c in self.changes]
+
+
+# The plugin's folder: ``plugin.yaml`` beside the code this process runs (``dsp/managed/apply.py`` is two folders down).
+PLUGIN_ROOT = Path(__file__).parents[2]
+
+
+def installed_version() -> Optional[str]:
+    """The plugin version installed where the code this process runs was loaded from: ``version`` of the
+    ``plugin.yaml`` beside it, as it is on disk now (a docs test pins it to ``__version__`` in every release; the path
+    is the one the process imported, so a folder an update replaced or a link it points elsewhere is read anew). A
+    process that loaded the plugin before an update runs the old code with the new one on disk; a new process (the
+    CLI, the gateway after a restart) loads what this reads. None where it cannot be read."""
+    try:
+        data = hermes_api.yaml_mapping(hermes_api.read_small(PLUGIN_ROOT / "plugin.yaml"))
+    except (OSError, ValueError):
+        return None
+    value = data.get("version") if data is not None else None
+    return str(value).strip() or None if value is not None else None
+
+
+def version_note(running: str, installed: str) -> str:
+    """What an apply in a process that runs version ``running`` says while ``installed`` is on disk."""
+    return (f"this process runs version {running} of the plugin, {installed} is installed: an apply here runs "
+            f"{running}'s code, and after the restart {installed} takes no member out when their profile loses the "
+            f"plugin until {installed} has applied. Restart the gateway, then apply")
 
 
 def _merge(wishes: list[FileWish]) -> dict[str, FileWish]:
@@ -358,6 +385,14 @@ def apply(desired: Desired, *, root: Optional[Path] = None, dry_run: bool = Fals
     root = Path(root) if root is not None else hermes_api.default_root()
     now = now or hermes_api.now
     report = Report(dry_run=dry_run)
+    installed = installed_version()
+    if installed is not None and installed != __version__:
+        # An update after this process loaded the plugin (the gateway, before its restart): the run goes ahead, so an
+        # operator's change takes effect now, and stamps the running version (whose check runs in this process until
+        # the restart); after the restart the installed version's check waits for its own apply. Said first: /policy
+        # shows the first notes of a report.
+        report.installed_version = installed
+        report.notes.append(version_note(__version__, installed))
     if not dry_run:
         system = hermes_api.managed_system()
         if system:
@@ -705,7 +740,9 @@ def apply(desired: Desired, *, root: Optional[Path] = None, dry_run: bool = Fals
             work["routes_removed_at"] = stamp
         work["let_in"] = sorted(admitted)
         # A run of this version went through: the withdrawal of dsp.managed.withdraw may act from now on. A server
-        # it withdrew that this run lets in again, or that is no longer configured, leaves its record.
+        # it withdrew that this run lets in again, or that is no longer configured, leaves its record. The running
+        # version, also where another is installed (report.installed_version): its check runs here until the restart;
+        # the installed version's code has not applied, so its check must not act on this run.
         work[ledger_mod.ARMED_AFTER] = {"version": __version__, "at": stamp}
         configured = {s.guild_id for s in desired.servers}
         withdrawn = {g: r for g, r in ledger_mod.withdrawn(work).items() if g in configured and g not in admitted}

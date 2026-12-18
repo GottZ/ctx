@@ -1,8 +1,9 @@
 """What ``status`` says about the withdrawal (DP-05) after a plugin update.
 
-Hermes reloads an updated plugin's hooks at once but wires the bot's platform handler once per connection: the
-timer of ``dsp.managed.withdraw`` that runs in the gateway stays the one of the version the gateway started with,
-until it restarts, and a timer of an older version stays silent once the new version's apply has run
+Hermes reloads an updated plugin's hooks at once; the bot's platform handler is wired anew from the new version only
+where the update reaches the running gateway on Hermes 1.0.4 or newer: otherwise the timer of
+``dsp.managed.withdraw`` that runs in the gateway stays the one of the version the gateway started with, until it
+restarts, and a timer of an older version stays silent once the new version's apply has run
 (``ledger.armed`` asks for the version). ``status`` says "on" only when the running gateway runs this version's
 check, and "after the next gateway restart" otherwise. The test process plays the gateway: the timer's check
 (``withdraw._check``) runs here, and the world's running gateway is this process."""
@@ -106,3 +107,84 @@ def test_the_gateway_log_says_once_that_the_check_stands_still_after_an_update_w
         withdraw._check(world.root)
         withdraw._check(world.root)
     assert len(told()) == 2 and "9.9.10" in told()[1], told()
+
+
+# The review bot's major point on README.md:645 at 118a66f9 (PR #714): an apply from /policy in a gateway that loaded
+# the plugin before an update runs the old version's code and stamps that version; after the restart the new version's
+# check waits for an apply of its own. The apply says so now (the stamp stays the running version's).
+
+def _installed(monkeypatch, tmp_path, version: str) -> None:
+    """The plugin on disk at ``version``: ``plugin.yaml`` beside the code this process runs."""
+    from dsp.managed import apply as apply_mod
+
+    folder = tmp_path / f"installed-{version}"
+    folder.mkdir(exist_ok=True)
+    (folder / "plugin.yaml").write_text(f"name: ctx_discord_policy\nversion: {version}\n", encoding="utf-8")
+    monkeypatch.setattr(apply_mod, "PLUGIN_ROOT", folder)
+
+
+def test_an_apply_in_a_process_that_runs_an_older_version_than_is_installed_says_restart_then_apply(world, monkeypatch,
+                                                                                                tmp_path):
+    """The gateway runs 4.2.4 (it loaded the plugin before the update), 4.2.5 is on disk. A run from /policy goes ahead
+    (an operator's change takes effect now), stamps 4.2.4 (whose check runs in this process until the restart: the
+    stamp arms it), and its first note, also in the dry run the panel shows, says that after the restart 4.2.5 takes
+    nobody out until it has applied: restart the gateway, then apply. After the restart (4.2.5 runs and is installed)
+    the note is gone and the apply stamps 4.2.5. Red before: nothing was said."""
+    from dsp.managed import apply as apply_mod
+    from dsp.managed import ledger
+
+    _let_in(world)
+    monkeypatch.setattr(apply_mod, "__version__", "4.2.4")
+    _installed(monkeypatch, tmp_path, "4.2.5")
+    preview = manage.reconcile(BOT, root=world.root, dry_run=True)
+    report = manage.reconcile(BOT, root=world.root)
+    for shown in (preview, report):
+        assert shown.installed_version == "4.2.5"
+        assert shown.notes[0] == apply_mod.version_note("4.2.4", "4.2.5"), shown.notes
+        assert "4.2.5 takes no member out" in shown.notes[0] and shown.notes[0].endswith("Restart the gateway, "
+                                                                                          "then apply")
+    led = ledger.load(world.root / "plugin-data" / "ctx_discord_policy")
+    assert led[ledger.ARMED_AFTER]["version"] == "4.2.4"                 # the running version's check is armed
+    monkeypatch.setattr(apply_mod, "__version__", "4.2.5")               # the gateway restarted with 4.2.5
+    report = manage.reconcile(BOT, root=world.root)
+    assert report.installed_version is None and not any("is installed" in n for n in report.notes), report.notes
+    assert ledger.load(world.root / "plugin-data" / "ctx_discord_policy")[ledger.ARMED_AFTER]["version"] == "4.2.5"
+
+
+def test_the_installed_version_is_read_from_the_plugin_yaml_beside_the_running_code(monkeypatch, tmp_path):
+    """``installed_version``: the ``plugin.yaml`` of the folder the running code was loaded from, as it is on disk now
+    (the shipped one names ``dsp.__version__``); None where it cannot be read, also for a FIFO in its place, which is
+    not waited on."""
+    from dsp.managed import apply as apply_mod
+
+    assert apply_mod.installed_version() == dsp.__version__
+    _installed(monkeypatch, tmp_path, "9.9.9")
+    assert apply_mod.installed_version() == "9.9.9"
+    (apply_mod.PLUGIN_ROOT / "plugin.yaml").unlink()
+    assert apply_mod.installed_version() is None
+    os.mkfifo(apply_mod.PLUGIN_ROOT / "plugin.yaml")
+    assert apply_mod.installed_version() is None
+
+
+def test_the_apply_button_of_policy_says_restart_then_apply_when_another_version_is_installed(monkeypatch):
+    """``/policy`` → Apply configuration: the notice that the configuration was written carries the note."""
+    import asyncio
+    import types
+
+    from dsp.managed import apply as apply_mod
+    from dsp.ui import panels
+
+    shown: list[str] = []
+    note = apply_mod.version_note("4.2.4", "4.2.5")
+
+    class Ctx:
+        binding = types.SimpleNamespace(bot_id=BOT, root=None)
+
+        async def run_config(self, setting, job, *, precheck, page):
+            return apply_mod.Report(changes=[], notes=[note, "another note"], installed_version="4.2.5")
+
+        async def show_page(self, page, notice=""):
+            shown.append(notice)
+
+    asyncio.run(panels._cfg_apply(Ctx()))
+    assert len(shown) == 1 and shown[0].endswith("\n⚠️ " + note), shown

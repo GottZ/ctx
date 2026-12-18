@@ -57,10 +57,13 @@ a platform on or stand for a locked key.
 
 ### For operators: what you see after the update
 
-Apply once and restart the gateway after the update, also where every member profile passes and nothing changes:
+Restart the gateway after the update, then apply once, also where every member profile passes and nothing changes:
 the check that takes a server's members out when their member profile loses the plugin acts only once an apply of
 the running version has completed, and only in a gateway that runs that version's check. Until then it is off;
-`status` says so, and from 4.2.4 on the gateway's log says so once. This holds after every update of the plugin.
+`status` says so, and from 4.2.4 on the gateway's log says so once. This holds after every update of the plugin, in
+this order: an apply from `/policy` before the restart can run 4.2.3's code (on Hermes 0.23.2, or after an update
+that did not reach the running gateway), and what it records does not hold for 4.2.4; then apply again after the
+restart. `hermes ctx-discord-policy apply` runs the installed version.
 The apply writes nothing new for 4.2.4 into the member profiles. A member profile that passed under 4.2.3
 fails its check only where it carries one of the above, also where an entry in `member_profile_keys` allowed it:
 a key of a platform block that is not a reviewed setting, a platform the plugin did not count before, a
@@ -77,6 +80,13 @@ Hermes main, 0.23.2 and 1.0.6 (executed).
 - The gateway's log says once per process when the check that takes members out stands still because no apply of
   the running version has completed (after an update of the plugin without an apply), and again only after it acted
   in between. Before, only `status` said so.
+- An apply in a process that loaded the plugin before an update (a gateway that has not restarted, on Hermes 0.23.2
+  or after an update that did not reach it) says so in its first note, also in `/policy`'s preview and in the notice
+  of Apply configuration: it runs the old version's code, and after the restart the installed version takes nobody
+  out until it has applied; restart the gateway, then apply. The apply still goes ahead and records the running
+  version, whose check runs in that process until the restart. From Hermes 1.0.4 on, an update that reaches the
+  running gateway also wires the new version's `/policy` (executed with a stand-in plugin), so there it applies the
+  new version.
 - A manifest of a platform plugin Hermes ships is read as Hermes reads it, `plugin.yaml`, else `plugin.yml`, by every
   reader of the check: the platform names, the `.env` names the plugin declares (locked) and the adapters a member
   profile may enable. Two of them read `plugin.yaml` only, so the `.env` names of a plugin with a `plugin.yml` would

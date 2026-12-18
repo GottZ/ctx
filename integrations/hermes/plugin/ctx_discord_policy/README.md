@@ -267,10 +267,14 @@ taken out only once no member role of the plugin's for it is left in the allowli
 `notify_operators` is on), and `status` names the server. Restore the profile, then apply: the members are let in
 again once the profile passes its check. Any other finding of the check takes nobody out (the copy in the member
 profile refuses those turns itself). Nothing is taken out before an apply of the installed plugin version has run
-once (update the member profiles first, then the default profile, then apply) and the gateway has restarted with
-that version (Hermes reloads an updated plugin's hooks at once, but the bot's platform handler of the new version,
-with `/policy`, the message listener and this check's timer, starts only when the gateway connects the bot again;
-a timer of the version before stays silent once the new version's apply has run), while
+once, in a gateway that runs that version (update the member profiles first, then the default profile, restart the
+gateway, then apply). Hermes reloads an updated plugin's hooks at once. From Hermes 1.0.4 on, an update that reaches
+the running gateway (`hermes plugins update`, Hermes' own auto-update) also wires the bot's platform handler of the
+new version, with `/policy`, the message listener and this check's timer (executed with a stand-in plugin:
+`gateway/run_plugin_rewire.py:wire_platform_handlers`); on 0.23.2, and after an update that does not reach the
+gateway, the old one stays until the restart, and an apply from `/policy` then runs the old version's code. The
+apply says so and has to run again after the restart. A timer of the version before stays silent once the new
+version's apply has run. Nothing is taken out either while
 `withdraw_on_lost_second_line` is off, in a package-managed Hermes (the gateway's log and one direct message name
 the server), or under `plugins.isolation: host` (no listener, no timer). `status` says which holds: "on" only while
 the running gateway runs this version's check (its timer records version and process in `managed.json`), "on after
@@ -556,14 +560,18 @@ hermes -p <profile> plugins install GottZ/ctx/integrations/hermes/plugin/ctx_dis
 ```
 
 `--ref <commit>` (the full 40-character commit) installs one exact commit everywhere. Restart the gateway
-afterwards. After every update of the plugin, apply once and restart the gateway, also when nothing else changes:
-the check of "When a member profile loses the plugin" stays off until an apply of the installed version has run
-(`status` and the gateway's log say so). `hermes plugins install` (and `hermes plugins update`) also has a running
+afterwards. After every update of the plugin, restart the gateway, then apply once (`/policy` → Apply
+configuration, or `hermes ctx-discord-policy apply`), also when nothing else changes: the check of "When a member
+profile loses the plugin" stays off until an apply of the installed version has run in a gateway that runs it
+(`status` and the gateway's log say so). An apply from `/policy` in a gateway that still runs the version before the
+update runs that version's code; it says so, and its stamp does not hold after the restart. The CLI runs the
+installed version. `hermes plugins install` (and `hermes plugins update`) also has a running
 gateway reload the profile's
 plugins at once (read: `hermes_cli/plugins_activation.py`, `gateway/run_plugin_rewire.py`): the plugin's hooks are
-active from then on, before the restart. The bot's platform handler (`/policy`, the message listener, the timer of
-"When a member profile loses the plugin") of a version installed into a running gateway starts with the restart:
-Hermes wires a plugin's handler factory once per connection (`gateway/platforms/base.py:_wire_plugin_handlers`).
+active from then on, before the restart. From Hermes 1.0.4 on the reload also wires the bot's platform handler of
+the new version (`/policy`, the message listener, the timer of "When a member profile loses the plugin"); on 0.23.2,
+and where the update does not reach the running gateway, that handler starts with the restart
+(`gateway/platforms/base.py:_wire_plugin_handlers`).
 For the settings page, turn on the plugin's desktop half in Hermes Desktop.
 
 ## Set up once
@@ -642,11 +650,12 @@ Hermes' configuration beyond the plugin's own settings.
 ## Upgrading from 4.2.3
 
 Update the plugin in every member profile and in the bot's profile, then run `check-profile` for each member
-profile (or look at `status`). Then apply (`/policy` → Apply configuration, or `hermes ctx-discord-policy apply`)
-and restart the gateway, also where every member profile passes and nothing changes: the check that takes members
-out when their member profile loses the plugin acts only after an apply of the installed version, in a gateway
-that runs it ("When a member profile loses the plugin"); until then it is off, and `status` and the gateway's log
-say so. The apply writes nothing new for 4.2.4 into the member profiles, so a member profile that passed before fails
+profile (or look at `status`). Then restart the gateway, and only then apply (`/policy` → Apply configuration, or
+`hermes ctx-discord-policy apply`), also where every member profile passes and nothing changes: the check that takes
+members out when their member profile loses the plugin acts only after an apply of the installed version, in a
+gateway that runs it ("When a member profile loses the plugin"); until then it is off, and `status` and the
+gateway's log say so. An apply from `/policy` before the restart can run 4.2.3's code (Hermes 0.23.2, or an update
+that did not reach the running gateway), which records 4.2.3 and does not say so: apply again after the restart. The apply writes nothing new for 4.2.4 into the member profiles, so a member profile that passed before fails
 only where it carries one of the following; each finding names the key or the feature. Remove it there, then apply:
 
 1. A key in a platform block of the member profile that is not one of the reviewed settings (for Discord, Slack,
