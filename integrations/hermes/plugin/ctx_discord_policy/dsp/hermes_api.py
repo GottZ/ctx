@@ -19,13 +19,20 @@ not Hermes. Some names are not on that API, each imported read-only where it is 
 ``gateway.profile_routing`` (:func:`route_capabilities`: which route fields Hermes knows), and
 ``speech.transcription.settings.BUILTIN_STT_PROVIDERS``, ``speech.command_provider.BUILTIN_TTS_PROVIDERS``,
 ``tools.transcription_common.BUILTIN_STT_PROVIDERS`` and ``tools.tts_tool.BUILTIN_TTS_PROVIDERS``
-(:func:`builtin_speech_providers`: Hermes' own speech providers). One writes:
+(:func:`builtin_speech_providers`: Hermes' own speech providers), and ``hermes_cli.left_core_migration.LEFT_CORE``,
+``hermes_cli.left_core_migration.feature_in_use`` and ``hermes_cli.left_core_migration.retired_platform_keys``
+(:func:`left_core_installs`, :func:`platform_names`, :func:`platform_env_names`: the features that left Hermes' core,
+which Hermes installs into a home that uses one, and the platforms among them), and
+``hermes_cli.left_core_migration.migrate`` (on 0.23.2 the module above: its ``_read_config``, ``_marked``,
+``_predates_split``, ``_INSTALLED_KEY``, ``_DEFAULT_INSTALLED_KEY`` and the names ``_pending``'s code refers to;
+:func:`_left_core_ruled_out`: the records Hermes' installer reads before it installs). One writes:
 ``hermes_cli.config_backups.backup_config`` with ``hermes_cli.config_backups.list_config_backups``
 (:func:`keep_good_copy`: the good copy of a member profile's file the plugin wrote, which Hermes writes itself of a
 file it parses as the active home and falls back to when the file breaks; nothing else of Hermes' backups is
 touched).
 
-Nothing here assigns to a Hermes object, wraps a Hermes function or reads a private attribute of one.
+Nothing here assigns to a Hermes object or wraps a Hermes function. Private names of Hermes are read only where
+listed above (of ``_pending`` only the names its code refers to, :func:`_left_core_ruled_out`; it is never called).
 """
 
 from __future__ import annotations
@@ -36,6 +43,7 @@ import errno
 import os
 import re
 import stat
+import sys
 import time
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Optional
@@ -274,12 +282,27 @@ def keep_good_copy(home: os.PathLike | str) -> Optional[str]:
 
 
 def _yaml_mapping(data: bytes) -> Optional[dict[str, Any]]:
-    """``data`` parsed by Hermes' safe loader (``hermes_yaml.safe_load``, published plugin API) when it is a mapping,
-    else None (also when it does not parse, or is no UTF-8)."""
-    try:
-        from hermes_yaml import safe_load
+    """:func:`yaml_mapping`, as :func:`keep_good_copy` parses a file."""
+    return yaml_mapping(data)
 
-        loaded = safe_load(data.decode("utf-8-sig"))
+
+def yaml_mapping(data: bytes, *, nested: bool = True) -> Optional[dict[str, Any]]:
+    """``data`` as UTF-8 (a byte order mark dropped, as Hermes reads its YAML files) parsed by Hermes' safe loader
+    (``hermes_yaml.safe_load``, published plugin API; PyYAML's where Hermes is not importable, the plugin's unit tests)
+    when it is a mapping, else None (also when it does not parse, is no UTF-8, or, with ``nested``, is nested deeper
+    than Hermes' loader, written in C, takes without ending the process on Python 3.11 to 3.13: :func:`_yaml_shape`;
+    Hermes' own catalog is read without that look, as Hermes reads it)."""
+    try:
+        try:
+            from hermes_yaml import safe_load
+        except ImportError:
+            import yaml  # type: ignore
+
+            safe_load = yaml.safe_load
+        text = data.decode("utf-8-sig")
+        if nested and _yaml_shape(text) == TOO_NESTED:
+            return None
+        loaded = safe_load(text)
     except Exception:
         return None
     return loaded if isinstance(loaded, dict) else None
@@ -296,8 +319,8 @@ def _made_just_now(name: str) -> bool:
 
 
 def read_config_plain(home: os.PathLike | str) -> Optional[dict[str, Any]]:
-    """``config.yaml`` of ``home`` as plain data, or None when it is missing, unreadable or no mapping
-    (used by checks that must treat every such case as 'not configured')."""
+    """``config.yaml`` of ``home`` as plain data, or None when it is missing, unreadable or no mapping, or holds more
+    values than :func:`to_plain` copies (used by checks that must treat every such case as 'not configured')."""
     path = config_path(home)
     try:
         if not path.is_file():
@@ -306,18 +329,60 @@ def read_config_plain(home: os.PathLike | str) -> Optional[dict[str, Any]]:
         return None
     try:
         data = read_config_raw(home)
-    except (ConfigNotWritable, HermesUnavailable):
+        return to_plain(data) if isinstance(data, dict) else None
+    except (ConfigNotWritable, HermesUnavailable, ValueError):
         return None
-    return to_plain(data) if isinstance(data, dict) else None
 
 
-def to_plain(value: Any) -> Any:
-    """Plain dict/list/scalar copy of a (ruamel) document."""
-    if isinstance(value, dict):
-        return {str(k): to_plain(v) for k, v in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [to_plain(v) for v in value]
-    return value
+# The most values :func:`to_plain` copies. A YAML alias repeats a part of the document wherever it stands, and Hermes'
+# parser keeps one copy of it (393 bytes of aliases made 10 million values, which took the copy 2.6 s and Hermes' own
+# load of the file 8.4 s, executed on Hermes main). No real file of the plugin's comes near: 1 million values is about
+# 30 000 Discord servers' routes in the default profile's file.
+PLAIN_VALUES = 1_000_000
+
+
+def to_plain(value: Any, limit: int = PLAIN_VALUES) -> Any:
+    """Plain dict/list/scalar copy of a (ruamel) document. Raises ``ValueError`` where the copy would hold more than
+    ``limit`` values (each mapping, list and item counts; a part an alias repeats counts each time) or where the
+    document holds itself (a YAML alias inside its own anchor): no file the plugin reads is that, and the copy would
+    not end. Without recursion, so a deep document cannot end it either."""
+    if not isinstance(value, (dict, list, tuple)):
+        return value
+    out: Any = {} if isinstance(value, dict) else []
+    count = 1
+    active = {id(value)}                 # the containers above the one being copied
+    stack: list[tuple[Any, Any, Iterator[Any]]] = [(value, out, _items(value))]
+    while stack:
+        source, target, items = stack[-1]
+        item = next(items, _END)
+        if item is _END:
+            active.discard(id(source))
+            stack.pop()
+            continue
+        key, child = item if isinstance(source, dict) else (None, item)
+        count += 1
+        if count > limit:
+            raise ValueError(f"the document holds more than {limit} values (YAML aliases expanded)")
+        if isinstance(child, (dict, list, tuple)):
+            if id(child) in active:
+                raise ValueError("the document holds itself (a YAML alias inside its own anchor)")
+            copied: Any = {} if isinstance(child, dict) else []
+            active.add(id(child))
+            stack.append((child, copied, _items(child)))
+        else:
+            copied = child
+        if key is None and not isinstance(source, dict):
+            target.append(copied)
+        else:
+            target[str(key)] = copied
+    return out
+
+
+_END = object()
+
+
+def _items(value: Any) -> Iterator[Any]:
+    return iter(value.items()) if isinstance(value, dict) else iter(value)
 
 
 _YAML_CACHE: dict[str, tuple[Any, Any]] = {}
@@ -325,8 +390,9 @@ _YAML_CACHE: dict[str, tuple[Any, Any]] = {}
 
 def read_yaml_cached(path: os.PathLike | str, limit: Optional[int] = None) -> Optional[dict[str, Any]]:
     """A YAML mapping parsed by Hermes' safe loader (``hermes_yaml.safe_load``), cached by the file's signature
-    (mtime, ctime, size, inode); None when missing, unreadable, larger than ``limit`` bytes (when given) or no
-    mapping. For hot paths (hooks)."""
+    (mtime, ctime, size, inode); None when missing, unreadable, no regular file, larger than ``limit`` bytes (when
+    given), no mapping, or more values than :func:`to_plain` copies. Read without blocking (:func:`read_small`), so a
+    FIFO put in its place after the signature was taken cannot stall the caller. For hot paths (hooks)."""
     path = Path(path)
     try:
         st = path.stat()
@@ -345,10 +411,12 @@ def read_yaml_cached(path: os.PathLike | str, limit: Optional[int] = None) -> Op
 
         safe_load = yaml.safe_load
     try:
-        data = safe_load(path.read_text(encoding="utf-8"))
+        text = read_small(path, limit=_WHOLE_FILE if limit is None else limit).decode("utf-8")
+        # Hermes' loader is written in C and ends the process on a document nested too deep (Python 3.11 to 3.13)
+        data = None if _yaml_shape(text) == TOO_NESTED else safe_load(text)
+        value = to_plain(data) if isinstance(data, dict) else None
     except Exception:
-        data = None
-    value = to_plain(data) if isinstance(data, dict) else None
+        value = None
     _YAML_CACHE[str(path)] = (signature, value)
     return value
 
@@ -419,15 +487,817 @@ def hermes_available() -> bool:
 
 
 def platform_names() -> frozenset[str]:
-    """Hermes' platform names (``gateway.config.Platform``); empty when it cannot be read."""
+    """Every name the running Hermes takes as a platform (as ``Platform(key)`` compares keys: stripped, lower case),
+    read anew on each call: ``gateway.config.Platform``'s members, the bundled platform plugins its ``_missing_``
+    accepts by directory and by manifest name (:func:`bundled_platforms`), the platforms that left core and the keys
+    they were configured under (``hermes_cli.left_core_migration``: ``LEFT_CORE``, ``retired_platform_keys``) and the
+    names Hermes' platform registry knows in this process's scope (``registered_names``). Each source is read alone,
+    and one that cannot be read adds nothing (the allowlist keeps its own reviewed list and locks ``enabled``,
+    ``token``, ``api_key`` and a ``gateway.<name>`` block of a name it does not know). Empty without Hermes."""
     try:
         from gateway.config import Platform
     except ImportError:
         return frozenset()
+    names: set[str] = set()
     try:
-        return frozenset(str(p.value) for p in Platform)
+        names |= {str(m.value) for m in Platform.__members__.values()}
     except Exception:
+        pass
+    dirs, aliases = bundled_platforms()
+    names |= set(dirs) | set(aliases)
+    names |= _left_core_platform_names()
+    try:
+        from gateway.platform_registry import platform_registry
+        names |= {str(n) for n in platform_registry.registered_names()}
+    except Exception:
+        pass
+    return frozenset(n.strip().lower() for n in names if isinstance(n, str) and n.strip())
+
+
+def bundled_plugins_dir() -> Optional[Path]:
+    """Hermes' bundled ``plugins/`` folder as Hermes finds it (``hermes_cli/plugin_identity.py:bundled_plugins_dir``,
+    ``hermes_cli/plugins.py:get_bundled_plugins_dir`` on 0.23.2): ``HERMES_BUNDLED_PLUGINS`` (Nix wrapper, packaged
+    installs), else ``plugins`` beside its code. None without Hermes."""
+    override = os.environ.get("HERMES_BUNDLED_PLUGINS", "")
+    if override:
+        return Path(override)
+    root = project_root()
+    return root / "plugins" if root is not None else None
+
+
+MANIFESTS = ("plugin.yaml", "plugin.yml")      # a plugin's manifest, in the order Hermes looks for it
+
+
+def plugin_manifest(folder: os.PathLike | str, *, regular: bool = False) -> Optional[Path]:
+    """The manifest Hermes reads for the plugin in ``folder``: ``plugin.yaml``, else ``plugin.yml``. Without
+    ``regular`` the first that exists, as Hermes finds a plugin and its platform name
+    (``hermes_cli/plugins_discovery.py``, ``gateway/config.py:Platform._scan_bundled_plugin_platforms`` and
+    ``_bundled_platform_manifest_name``); with ``regular`` the first that is a regular file, as Hermes reads the
+    ``.env`` names a platform plugin declares (``hermes_cli/config.py:_platform_manifest_paths``). The same on 0.23.2,
+    1.0.4 to 1.0.6 and main. None without one. The one selection for every reader of a manifest here."""
+    for name in MANIFESTS:
+        path = Path(folder) / name
+        try:
+            if path.is_file() if regular else path.exists():
+                return path
+        except OSError:
+            continue
+    return None
+
+
+def bundled_platforms() -> tuple[frozenset[str], dict[str, str]]:
+    """``(directories, manifest name -> directory)`` of the platform plugins Hermes ships, as
+    ``gateway.config.Platform._missing_`` takes them (``_scan_bundled_plugin_platforms``): each folder of the bundled
+    ``plugins/platforms`` (:func:`bundled_plugins_dir`) with an ``__init__.py`` and a manifest (:func:`plugin_manifest`),
+    by its name, and by the ``name:`` of its manifest where that differs (``irc-platform`` names ``irc``); lower case.
+    Empty without Hermes."""
+    plugins = bundled_plugins_dir()
+    dirs: set[str] = set()
+    aliases: dict[str, str] = {}
+    if plugins is None:
+        return frozenset(), {}
+    try:
+        folders = sorted(p for p in (plugins / "platforms").iterdir()
+                         if p.is_dir() and (p / "__init__.py").exists() and plugin_manifest(p) is not None)
+    except OSError:
+        return frozenset(), {}
+    dirs = {p.name.lower() for p in folders}
+    for folder in folders:
+        manifest = plugin_manifest(folder)
+        data = (read_yaml_cached(manifest, limit=SMALL_FILE_LIMIT) if manifest is not None else None) or {}
+        name = str(data.get("name") or "").strip().lower()
+        if name and name not in dirs:
+            aliases.setdefault(name, folder.name.lower())
+    return frozenset(dirs), aliases
+
+
+def _left_core_platform_names() -> set[str]:
+    """The platforms of Hermes' left-core rows and the keys they were configured under while bundled."""
+    names: set[str] = set()
+    try:
+        from hermes_cli.left_core_migration import LEFT_CORE
+        names |= {str(f.platform) for f in LEFT_CORE if getattr(f, "platform", "")}
+    except Exception:
+        pass
+    try:
+        from hermes_cli.left_core_migration import retired_platform_keys
+        for key, value in retired_platform_keys().items():
+            names |= {str(key), str(value)}
+    except Exception:
+        pass
+    return names
+
+
+def platform_env_names() -> frozenset[str]:
+    """The ``.env`` names Hermes takes as a platform adapter's setting or credential, whatever category its own list
+    files them under (``hermes_cli.config.OPTIONAL_ENV_VARS`` files ``RAFT_PROFILE`` under ``setting``, and the names of
+    platforms that left core under none): what each bundled platform plugin's manifest declares (``requires_env``,
+    ``optional_env``), the platform registry's ``required_env_names`` (this process's scope), the env of Hermes'
+    left-core rows that ship a platform (``enable_env``, ``secret_env``, ``private_env``) and what a default catalog
+    platform plugin requires (the gateway installs one whose names are all set: ``hermes_cli/catalog_platforms.py``).
+    Read anew on each call; empty without Hermes."""
+    root, plugins = project_root(), bundled_plugins_dir()
+    if root is None or plugins is None:
         return frozenset()
+    names: set[str] = set()
+    try:
+        folders = sorted(p for p in (plugins / "platforms").iterdir()
+                         if p.is_dir() and not (p.name.startswith("__") and p.name.endswith("__")))
+    except OSError:
+        folders = []
+    for folder in folders:
+        manifest = plugin_manifest(folder, regular=True)
+        data = (read_yaml_cached(manifest, limit=SMALL_FILE_LIMIT) if manifest is not None else None) or {}
+        for key in ("requires_env", "optional_env"):
+            for item in data.get(key) if isinstance(data.get(key), list) else ():
+                value = item.get("name") if isinstance(item, dict) else item
+                if isinstance(value, str) and value.strip():
+                    names.add(value.strip())
+    try:
+        from gateway.platform_registry import platform_registry
+        names |= {str(n) for n in platform_registry.required_env_names() if isinstance(n, str)}
+    except Exception:
+        pass
+    try:
+        from hermes_cli.left_core_migration import LEFT_CORE
+        for row in LEFT_CORE:
+            if getattr(row, "platform", ""):
+                for key in ("enable_env", "secret_env", "private_env"):
+                    names |= {str(n) for n in (getattr(row, key, None) or ()) if isinstance(n, str)}
+    except Exception:
+        pass
+    return frozenset(names | _catalog_platform_default_env(root / "plugin-catalog"))
+
+
+# entry file -> (its signature, (its ``default:`` and tier as written, the .env names it contributes, or None for an
+# entry that is no platform)); one per file of Hermes' shipped catalog
+_CATALOG_ENV: dict[str, tuple[tuple[int, int, int, int], Optional[tuple[Any, Any, frozenset[str]]]]] = {}
+# A catalog file whose parsed category can be ``platform``: it holds those eight characters followed by anything but
+# ``s``, or a backslash. A YAML scalar is ``platform`` only where its characters are written as they are (a plain or
+# quoted scalar, a block scalar, an anchor an alias repeats), which puts them in the file followed by a character that
+# is not part of the scalar (a following ``s`` would be: ``platforms`` is another value), or where an escape of a
+# double-quoted scalar writes one of them (``\x66``, ``\u0070``, a line break escaped away), which takes a backslash.
+# Line folding without an escape puts a space or a line break between two parts. Hermes reads the file as UTF-8, so the
+# characters are those bytes. This is no reading of the entry: it only spares parsing the files that cannot be one
+# (about 500 of the 3171 files of Hermes 1.0.5 and main pass it).
+_PLATFORM_CANDIDATE = re.compile(rb"platform(?!s)")
+# Hermes reads a catalog file whole, whatever its size (``plugin_catalog._read_yaml``); so does the plugin.
+_WHOLE_FILE = sys.maxsize
+
+
+def _catalog_platform_default_env(folder: Path) -> frozenset[str]:
+    """``capabilities.requires_env`` of every entry of Hermes' shipped plugin catalog that is a platform default
+    (category ``platform``, :func:`catalog_default_here`), read from the entry as Hermes parses it
+    (:func:`_catalog_entry_env`). The catalog holds thousands of files: each is read again only when its signature
+    changes (modification and change time, size, inode, as :func:`read_yaml_cached` keys it). A file rewritten in place
+    changes its change time (an operator's write, not only a replacement by rename, which changes the inode and the
+    folder), so the next call sees it, as Hermes' own reader of its catalog does (``hermes_cli/plugin_catalog.py:
+    _read_yaml``, keyed by each file's signature); the cost is one ``stat`` per file and call (about 9 ms for 3171 files
+    on Hermes 1.0.5). The files are the ones Hermes reads (``*.yaml`` of the folder, ``load_catalog``)."""
+    try:
+        with os.scandir(folder) as found:
+            entries = sorted(entry.path for entry in found if entry.name.endswith(".yaml"))
+    except OSError:
+        return frozenset()
+    names: set[str] = set()
+    for path in entries:
+        try:
+            st = os.stat(path)
+        except OSError:
+            _CATALOG_ENV.pop(path, None)
+            continue
+        signature = (st.st_mtime_ns, st.st_ctime_ns, st.st_size, st.st_ino)
+        cached = _CATALOG_ENV.get(path)
+        if cached is None or cached[0] != signature:
+            cached = (signature, _catalog_entry_env(Path(path)))
+            _CATALOG_ENV[path] = cached
+        if cached[1] is None:
+            continue
+        default, tier, found = cached[1]
+        if catalog_default_here(default, tier):
+            names |= found
+    return frozenset(names)
+
+
+def _catalog_entry_env(entry: Path) -> Optional[tuple[Any, Any, frozenset[str]]]:
+    """``(default, tier, .env names)`` of one catalog entry for :func:`_catalog_platform_default_env`, None for one that
+    is no platform. Read as Hermes reads the entry: the whole file as UTF-8 (a byte order mark dropped) parsed by
+    Hermes' YAML loader (``plugin_catalog._read_yaml``; :func:`yaml_mapping`), whatever spelling the YAML uses (a quoted
+    key, a flow mapping, an anchor, an escape), and its fields taken from the parsed mapping as ``entry_from_mapping``
+    takes them: the category ``str(category or "desktop")``, compared exactly, ``default`` and ``tier`` as written
+    (:func:`catalog_default_here` judges them), ``capabilities.requires_env`` as ``_str_list`` reads it (every text or
+    number, as text; each also stripped, which can only add a name). Only a file that cannot hold the category
+    ``platform`` is left unparsed (:data:`_PLATFORM_CANDIDATE`). Opened without blocking, so a FIFO in the folder cannot
+    stall the caller (it contributes nothing)."""
+    try:
+        raw = read_small(entry, limit=_WHOLE_FILE)
+    except (OSError, ValueError):
+        return None
+    if not _PLATFORM_CANDIDATE.search(raw) and b"\\" not in raw:
+        return None
+    data = yaml_mapping(raw, nested=False)
+    if data is None or str(data.get("category") or "desktop") != "platform":
+        return None
+    capabilities = data.get("capabilities") if isinstance(data.get("capabilities"), dict) else {}
+    required = capabilities.get("requires_env")
+    names = [str(n) for n in required if isinstance(n, (str, int, float))] if isinstance(required, list) else []
+    return data.get("default"), data.get("tier"), frozenset(n for name in names for n in (name, name.strip()) if n)
+
+
+# The tiers whose entries Hermes installs as defaults, and its catalog categories (``hermes_cli/plugin_catalog.py:
+# DEFAULT_TIERS``, ``CATALOG_CATEGORIES``, 0.23.2 to main).
+CATALOG_DEFAULT_TIERS = frozenset({"official", "verified"})
+CATALOG_CATEGORIES = frozenset({"desktop", "memory", "platform", "web", "tools", "voice", "automation", "models",
+                                "general"})
+# One clause of a ``default:`` version spec, as Hermes writes it (``plugin_catalog._DEFAULT_SPEC_CLAUSE_RE``, 1.0.4 to
+# main).
+_DEFAULT_SPEC_CLAUSE = re.compile(r"^\s*(>=|<=|==|!=|>|<)\s*\d+(\.\d+)*\s*$")
+
+
+def catalog_default_here(default: Any, tier: Any) -> bool:
+    """Whether the check counts a catalog entry with ``default`` and ``tier`` (as the parsed file holds them) as a
+    default of the running Hermes: ``default`` is one Hermes reads as a default on some release
+    (:func:`catalog_default_written`: the boolean ``true``, or a version spec) and the tier one Hermes installs defaults
+    of. ``1``, ``"true"`` or ``"yes please"`` Hermes never reads as a default (``plugin_catalog._default_here``, 1.0.4
+    to main; 0.23.2 takes only ``true``), and an entry of another tier it never installs. A version spec counts
+    whatever the running version is: Hermes judges the spec of the catalog it reads, which is its live catalog or the
+    cached copy of it where it has one (``plugin_catalog.load_catalog_live``, ``catalog_platforms._catalog_entries``),
+    not this file, and a later spec there can make the entry a default of this release. Closed, not judged. Mirrored
+    from Hermes' code: ``_default_here`` is a private name the plugin does not read."""
+    return str(tier or "community") in CATALOG_DEFAULT_TIERS and catalog_default_written(default)
+
+
+def catalog_default_written(default: Any) -> bool:
+    """Whether a catalog entry's ``default`` (as the parsed file holds it) is one Hermes reads as a default on some
+    release: the boolean ``true``, or a version spec in ``_default_here``'s form (every comma-separated clause
+    ``<operator><version>``). ``1``, ``"true"``, ``"yes"`` or ``">= one"`` are none on any release."""
+    return default is True or (isinstance(default, str) and bool(default.strip())
+                               and all(_DEFAULT_SPEC_CLAUSE.match(clause) for clause in default.split(",")))
+
+
+class LeftCoreUnknown(RuntimeError):
+    """Hermes has a left-core migration and :func:`left_core_installs` cannot say what it would install into a home:
+    ``api`` where this plugin version does not fit that Hermes (a name it imports is missing, the predicate's
+    signature differs, a row lacks its fields, or the module does not import), else Hermes' own predicate failed
+    reading the home. ``cause`` is the exception (for the log; the finding names its type only)."""
+
+    def __init__(self, api: bool, cause: BaseException) -> None:
+        super().__init__(f"{type(cause).__name__}: {cause}")
+        self.api = api
+        self.cause = cause
+
+
+# The files of a home Hermes' left-core reading opens (``feature_in_use`` of every row, the installer's
+# ``_read_config`` and ``_predates_split``; 0.23.2, 1.0.4 to main): config.yaml (``config_backend.read_config_doc``,
+# ``gateway.config_loader.read_yaml_layers``), gateway.json (``config_loader.load_legacy_gateway_json``), .env
+# (``env_loader.resolve_home_dotenv``, ``agent.secret_scope.load_env_file``), auth.json (``utils.read_json_or_empty``),
+# cron/jobs.json (the model routes of cron jobs), and in :data:`LEFT_CORE_FOLDERS` the saved Weixin logins
+# (``weixin/accounts/<account>.json``). A contract test records every file the reading opens and fails on one not
+# named here.
+LEFT_CORE_FILES = ("config.yaml", "gateway.json", ".env", "auth.json", "cron/jobs.json")
+LEFT_CORE_FOLDERS = ("weixin/accounts",)
+
+# How far the check looks into a member profile's home before it asks Hermes anything (:func:`home_unreadable`).
+# Hermes walks, opens and parses what is there without a bound of its own (its skill finder walks ``skills/`` with links
+# followed: on 0.23.2 without a guard against a loop of links, from 1.0.4 on without one against links that fan out; it
+# reads each file whole; it expands YAML aliases when it loads ``config.yaml`` and when it reads a skill's frontmatter;
+# its YAML loader is written in C and, on Python 3.11 to 3.13, ends the whole process on a document nested about 50 000
+# deep), and the check waits for it, and with it an apply, which holds the configuration lock, and every member's
+# message to that profile. Each bound is far above a real profile: the profiles of a gateway in use held 399 to 909
+# entries under ``skills/``, at most 8 folders deep, ``SKILL.md`` and ``DESCRIPTION.md`` files of up to 1.3 MB together
+# and up to 104 KB each with frontmatter of up to 861 bytes, ``config.yaml`` files of up to 579 values and an
+# ``auth.json`` of 18 KB; Hermes' own bundled and optional skills are about 1 600 entries, 7 deep (measured 2026-12-18).
+HOME_ENTRIES = 10_000      # entries of skills/ (walked, links followed), plugins/ and weixin/accounts/ together
+HOME_DEPTH = 32            # folders below skills/
+HOME_READ_BYTES = 32 << 20     # bytes of the files Hermes reads whole, together
+HOME_YAML_BYTES = 4 << 20      # YAML the look parses, together: config.yaml, the manifests under plugins/, frontmatter
+HOME_YAML_DEPTH = 100          # nesting of the collections of one YAML document
+HOME_VALUES = 100_000      # values of one YAML document with its aliases expanded (:func:`to_plain` counts the same way)
+# The files Hermes reads under skills/ while the check runs (its skill finder; DESCRIPTION.md when it builds a prompt):
+# the others there (references, scripts, assets) it does not open, so their size is no bound.
+SKILL_INDEX_FILES = ("SKILL.md", "DESCRIPTION.md")
+
+# What :func:`home_unreadable` says beside the kind of a file that is no regular file.
+UNLISTED = "a folder the check cannot list"     # a folder of LEFT_CORE_FOLDERS
+TOO_MANY = "too many entries"                   # more than HOME_ENTRIES
+TOO_DEEP = "too deep"                           # a folder more than HOME_DEPTH below skills/
+LOOP = "a loop of links"                        # a link under skills/ to a folder it is in
+TOO_LARGE = "too large"                         # a file Hermes reads whole, larger than SMALL_FILE_LIMIT
+TOO_MUCH = "too much to read"                   # beyond HOME_READ_BYTES or HOME_YAML_BYTES, together
+TOO_NESTED = "nested too deep"                  # a YAML document nested deeper than HOME_YAML_DEPTH
+TOO_MANY_VALUES = "too many values"             # a YAML document, more than HOME_VALUES values with its aliases expanded
+VIRTUAL = "a link into /proc, /sys or /dev"     # a file Hermes reads whole that a link takes there
+
+
+class HomeTooLarge(RuntimeError):
+    """The look at a member profile's home (:func:`home_paths`) went beyond :data:`HOME_ENTRIES` or
+    :data:`HOME_DEPTH`, or found a loop of links: ``path`` and ``what`` (:data:`TOO_MANY`, :data:`TOO_DEEP`,
+    :data:`LOOP`)."""
+
+    def __init__(self, path: Path, what: str) -> None:
+        super().__init__(f"{shown(path)}: {what}")
+        self.path = path
+        self.what = what
+
+
+class _Budget:
+    """The entries a look at one home may still list (:data:`HOME_ENTRIES`)."""
+
+    def __init__(self) -> None:
+        self.left = HOME_ENTRIES
+
+    def take(self, top: Path) -> None:
+        self.left -= 1
+        if self.left < 0:
+            raise HomeTooLarge(top, TOO_MANY)
+
+
+def _listing(folder: Path, budget: _Budget, top: Path) -> list[tuple[str, bool]]:
+    """``(name, whether it is a folder, links followed)`` of each entry of ``folder``, each one taken from ``budget``
+    (``top``: the folder the finding names); what was listed until a listing fails, [] where it cannot be listed (not
+    there, no folder, not allowed), as Hermes' own walk passes such a folder over. An entry that cannot be looked at
+    counts as no folder (a file whose look fails later)."""
+    found: list[tuple[str, bool]] = []
+    try:
+        with os.scandir(folder) as entries:
+            for entry in entries:
+                budget.take(top)
+                try:
+                    is_dir = entry.is_dir()
+                except OSError:
+                    is_dir = False
+                found.append((entry.name, is_dir))
+    except OSError:
+        pass
+    return found
+
+
+def left_core_paths(home: Path, budget: Optional[_Budget] = None) -> list[Path]:
+    """The files of ``home`` Hermes' left-core reading may open (:data:`LEFT_CORE_FILES`, and each ``*.json`` of
+    :data:`LEFT_CORE_FOLDERS` whose name Hermes takes as an account: not starting with a dot), whether they exist or
+    not. A folder of :data:`LEFT_CORE_FOLDERS` that is there and cannot be listed is given itself
+    (:func:`left_core_unreadable` names it): Hermes opens an account's file in it by its name, which a process that may
+    search the folder but not list it can do, so what is there cannot be looked at. Each entry listed is taken from
+    ``budget`` (a new one of :data:`HOME_ENTRIES` without): raises :class:`HomeTooLarge` beyond it."""
+    home = Path(home)
+    budget = budget if budget is not None else _Budget()
+    paths = [home / name for name in LEFT_CORE_FILES]
+    paths += [home / name for name in LEFT_CORE_FOLDERS if _unlisted(home / name)]
+    for name in LEFT_CORE_FOLDERS:
+        folder = home / name
+        paths += sorted(folder / entry for entry, _is_dir in _listing(folder, budget, folder)
+                        if entry.endswith(".json") and not entry.startswith("."))
+    return paths
+
+
+def _unlisted(folder: Path) -> bool:
+    """Whether ``folder`` is there, a folder, and cannot be listed by this process."""
+    try:
+        if not stat.S_ISDIR(os.stat(folder).st_mode):
+            return False
+        with os.scandir(folder):
+            return False
+    except OSError:
+        return os.path.isdir(folder)
+
+
+# Files of a member profile's home the rest of the member-profile check has Hermes open, beside those of
+# :data:`LEFT_CORE_FILES` (``.env`` and ``auth.json`` again: Hermes' toolset resolver looks for xAI credentials there,
+# ``_composite_toolsets``): ``auth.lock`` (a lock Hermes opens beside ``auth.json``, never reads); and in
+# :func:`home_paths` the manifests under ``plugins/`` and every file under ``skills/`` (Hermes' skill finder walks that
+# tree, links followed, and reads each ``SKILL.md``). A contract test records every file the whole check opens with a
+# blocking open and fails on one not named here.
+HOME_FILES = ("auth.lock",)
+
+
+def home_paths(home: Path) -> list[Path]:
+    """Every file of ``home`` the member-profile check has Hermes open, or opens itself with a blocking read:
+    :func:`left_core_paths`, :data:`HOME_FILES`, ``plugin.yaml`` and ``plugin.yml`` of each folder under ``plugins/``
+    and every file under ``skills/``, walked as Hermes walks it, links followed, every path a link makes counted (each
+    path Hermes' walk can take is one of these; a folder that cannot be listed is passed over, as Hermes' walk passes it
+    over). Without recursion. Raises :class:`HomeTooLarge` where the entries listed exceed :data:`HOME_ENTRIES`, a
+    folder is more than :data:`HOME_DEPTH` below ``skills/``, or a link under ``skills/`` leads to a folder it is in."""
+    home = Path(home)
+    budget = _Budget()
+    paths = left_core_paths(home, budget) + [home / name for name in HOME_FILES]
+    plugins = home / "plugins"
+    folders = sorted(name for name, is_dir in _listing(plugins, budget, plugins) if is_dir)
+    paths += [plugins / name / manifest for name in folders for manifest in MANIFESTS]
+    # Hermes also reads the manifests of platform plugins under plugins/platforms/ of the home, as its resolver lists the
+    # platforms' toolsets (hermes_cli/config.py:_platform_manifest_paths; the second review of this round)
+    if "platforms" in folders:
+        platforms = plugins / "platforms"
+        found = sorted(name for name, is_dir in _listing(platforms, budget, platforms) if is_dir)
+        paths += [platforms / name / manifest for name in found for manifest in MANIFESTS]
+    return paths + _skill_files(home / "skills", budget)
+
+
+def _skill_files(root: Path, budget: _Budget) -> list[Path]:
+    """Every file under ``root``, folders first in name order, links to folders followed (:func:`home_paths`)."""
+    try:
+        info = os.stat(root)
+    except OSError:
+        return []
+    if not stat.S_ISDIR(info.st_mode):
+        return []
+    files: list[Path] = []
+    # (folder, how deep below root, the (device, inode) of root and every folder down to it)
+    stack: list[tuple[Path, int, tuple[tuple[int, int], ...]]] = [(root, 0, ((info.st_dev, info.st_ino),))]
+    while stack:
+        folder, depth, chain = stack.pop()
+        below = []
+        for name, is_dir in sorted(_listing(folder, budget, root)):
+            path = folder / name
+            if not is_dir:
+                files.append(path)
+                continue
+            try:
+                info = os.stat(path)
+            except OSError:
+                continue                  # gone, or cannot be looked at: Hermes' walk cannot enter it either
+            node = (info.st_dev, info.st_ino)
+            if node in chain:
+                raise HomeTooLarge(path, LOOP)
+            if depth + 1 > HOME_DEPTH:
+                raise HomeTooLarge(root, TOO_DEEP)
+            below.append((path, depth + 1, chain + (node,)))
+        stack.extend(reversed(below))
+    return files
+
+
+_KINDS = ((stat.S_ISFIFO, "a FIFO"), (stat.S_ISCHR, "a character device"), (stat.S_ISBLK, "a block device"),
+          (stat.S_ISSOCK, "a socket"), (stat.S_ISDIR, "a folder"))
+
+
+def home_unreadable(home: Path) -> list[tuple[Path, str]]:
+    """What keeps the member-profile check from asking Hermes about the profile whose home is ``home``, before it asks
+    anything: ``(path, what)`` of a home beyond what the check walks (:func:`home_paths`: :data:`TOO_MANY`,
+    :data:`TOO_DEEP`, :data:`LOOP`), else of each file of :func:`home_paths` that is no regular file
+    (:func:`left_core_unreadable`; a FIFO in place of ``.env`` or ``auth.json`` stalled Hermes' toolset resolver, one in
+    place of a ``SKILL.md`` its skill finder, executed on 1.0.5) or a file Hermes reads whole that is larger than
+    :data:`SMALL_FILE_LIMIT` (:data:`TOO_LARGE`), else :func:`_beyond` (the files Hermes reads whole together, and the
+    YAML of ``config.yaml``, of the manifests under ``plugins/`` and of each skill's frontmatter)."""
+    home = Path(home)
+    try:
+        paths = home_paths(home)
+    except HomeTooLarge as exc:
+        return [(exc.path, exc.what)]
+
+    def whole(path: Path) -> bool:
+        return read_whole(home, path)
+    return _unreadable(paths, whole) or _beyond(paths, whole, config_path(home), home / "plugins")
+
+
+def skill_roots_unreadable(home: Path) -> list[tuple[Path, str]]:
+    """:func:`home_unreadable` for every folder Hermes' skill finder walks for the profile whose home is ``home``, as
+    Hermes names them (``tools.skills_tool.skill_search_dirs``, published plugin API: the home's ``skills/``, a project's
+    skills, ``skills.external_dirs`` of its configuration, which may lie anywhere), each walked with links followed under
+    one bound of :data:`HOME_ENTRIES`: the look at the home covers ``skills/`` only (the review of PR #714 at
+    ``fdf723d1``: a folder of links that fan out named in ``skills.external_dirs`` held the check and the apply). Asked
+    only after :func:`home_unreadable` found nothing, since Hermes reads the configuration to answer. ``[]`` where Hermes
+    cannot be asked (the skill list then fails on its own)."""
+    roots = _skill_roots(home)
+    if not roots:
+        return []
+    budget = _Budget()
+    files: list[Path] = []
+    try:
+        for root in roots:
+            files += _skill_files(root, budget)
+    except HomeTooLarge as exc:
+        return [(exc.path, exc.what)]
+
+    def whole(path: Path) -> bool:
+        return path.name in SKILL_INDEX_FILES
+    return _unreadable(files, whole) or _beyond(files, whole, None, None)
+
+
+def _skill_roots(home: Path) -> Optional[list[Path]]:
+    """The folders Hermes' skill finder walks for the profile whose home is ``home`` (``skill_search_dirs``), or None."""
+    try:
+        from tools.skills_tool import skill_search_dirs
+    except ImportError:
+        return None
+    try:
+        with home_override(home):
+            roots, _active = skill_search_dirs()
+        return [Path(folder) for _tier, folder in roots]
+    except Exception:
+        return None
+
+
+def read_whole(home: Path, path: Path) -> bool:
+    """Whether Hermes reads ``path``, a file of :func:`home_paths` of ``home``, whole while the check runs: every one
+    but ``auth.lock`` (a lock it opens, never reads) and, under ``skills/``, all but :data:`SKILL_INDEX_FILES`. A
+    contract test records the files Hermes opens and fails on one this does not name."""
+    home, path = Path(home), Path(path)
+    if path == home / "auth.lock":
+        return False
+    return path.name in SKILL_INDEX_FILES or home / "skills" not in path.parents
+
+
+def left_core_unreadable(home: Path) -> list[tuple[Path, str]]:
+    """``(path, what it is)`` of each file of ``home`` Hermes' left-core reading opens (:func:`left_core_paths`) that
+    is there but no regular file (a link is followed, as Hermes follows it), is larger than :data:`SMALL_FILE_LIMIT`
+    (Hermes reads each whole), or cannot be looked at; or the folder of saved logins when it holds more than
+    :data:`HOME_ENTRIES`. Hermes opens these files without such a check: a FIFO without a writer stalls its reading,
+    and :func:`left_core_installs` with it (executed on 1.0.5 for .env, auth.json, config.yaml, gateway.json and
+    cron/jobs.json), a device is read without end. Asked before :func:`left_core_installs`, so that a check never waits
+    on the home."""
+    try:
+        paths = left_core_paths(home)
+    except HomeTooLarge as exc:
+        return [(exc.path, exc.what)]
+    return _unreadable(paths, lambda _path: True)
+
+
+def _unreadable(paths: list[Path], whole: Any) -> list[tuple[Path, str]]:
+    """``(path, what it is)`` of each of ``paths`` that is there and no regular file (a link followed), or for which
+    ``whole(path)`` (Hermes reads it whole) and that is larger than :data:`SMALL_FILE_LIMIT`. One that cannot be looked
+    at (a folder above it this process may not search, a loop of links) is passed over: Hermes' open fails there too,
+    and nothing waits. A folder of :data:`LEFT_CORE_FOLDERS` among ``paths`` is :data:`UNLISTED`."""
+    out: list[tuple[Path, str]] = []
+    for path in paths:
+        try:
+            info = os.stat(path)
+        except OSError:
+            continue
+        mode = info.st_mode
+        if stat.S_ISDIR(mode) and any(path.parts[-len(Path(f).parts):] == Path(f).parts for f in LEFT_CORE_FOLDERS) \
+                and _unlisted(path):
+            out.append((path, UNLISTED))
+        elif not stat.S_ISREG(mode):
+            out.append((path, next((what for test, what in _KINDS if test(mode)), "no regular file")))
+        elif info.st_size > SMALL_FILE_LIMIT and whole(path):
+            out.append((path, TOO_LARGE))
+        elif whole(path) and _virtual(path):
+            out.append((path, VIRTUAL))
+    return out
+
+
+# Where a link may lead to a file that looks regular and is none: ``/proc``, ``/sys`` and ``/dev`` show regular files of
+# size 0 whose read never ends or waits (``/proc/kmsg`` waits for the kernel's next message).
+_VIRTUAL_ROOTS = ("/proc", "/sys", "/dev")
+
+
+def _virtual(path: Path) -> bool:
+    """Whether ``path`` resolves (every link on the way followed, a folder above it too) into :data:`_VIRTUAL_ROOTS`."""
+    try:
+        real = os.path.realpath(path)
+    except (OSError, ValueError):
+        return True
+    return any(real == root or real.startswith(root + os.sep) for root in _VIRTUAL_ROOTS)
+
+
+def _beyond(paths: list[Path], whole: Any, config: Optional[Path], plugins: Optional[Path]) -> list[tuple[Path, str]]:
+    """``[(path, what)]`` where the regular files of ``paths`` Hermes reads whole (``whole(path)``) hold more than
+    :data:`HOME_READ_BYTES` together (:data:`TOO_MUCH`, the file where they pass it), else of the first YAML document
+    among them beyond what the check lets Hermes parse (:func:`_yaml_shape`): ``config`` (``config.yaml``), the manifests
+    of the folders of ``plugins`` and the frontmatter of each of :data:`SKILL_INDEX_FILES`, read as Hermes reads it
+    (``agent/skill_utils.py:parse_frontmatter``); the YAML parsed together is bounded by :data:`HOME_YAML_BYTES`. Each
+    document is read without blocking and parsed by a parser written in Python that builds nothing (events only): it
+    neither crashes on deep nesting nor expands an alias. ``[]`` when none is."""
+    total = 0
+    for path in paths:
+        if whole(path):
+            try:
+                info = os.stat(path)
+            except OSError:
+                continue
+            if stat.S_ISREG(info.st_mode):
+                total += info.st_size
+                if total > HOME_READ_BYTES:
+                    return [(path, TOO_MUCH)]
+    parsed = 0
+    for path in paths:
+        if path == config or (plugins is not None and path.name in MANIFESTS and plugins in path.parents):
+            front = False
+        elif path.name in SKILL_INDEX_FILES:
+            front = True
+        else:
+            continue
+        try:
+            text = read_small(path).decode("utf-8-sig", errors="replace")
+        except (OSError, ValueError):
+            continue                     # not there, or named above
+        # line ends as Hermes reads the file (``Path.read_text``: universal newlines), so the frontmatter's fence is found
+        # where Hermes finds it (the second review of this round: a SKILL.md with only CR line ends hid it)
+        text = text.replace("\r\n", "\n").replace("\r", "\n")
+        if front:
+            end = re.search(r"\n---\s*\n", text[3:]) if text.startswith("---") else None
+            if end is None:
+                continue                 # no frontmatter: Hermes parses nothing
+            text = text[3:end.start() + 3]
+        parsed += len(text)
+        if parsed > HOME_YAML_BYTES:
+            return [(path, TOO_MUCH)]
+        what = _yaml_shape(text)
+        if what is not None:
+            return [(path, what)]
+    return []
+
+
+def _yaml_events(text: str) -> Iterator[Any]:
+    """The events of the YAML ``text`` from a parser written in Python, as Hermes' loader decides what parses
+    (``hermes_yaml.safe_load``: ruamel's pure parser, YAML 1.1); PyYAML's where ruamel is not importable (the plugin's
+    unit tests). It builds no document, so neither deep nesting nor an alias costs more than the text."""
+    try:
+        from ruamel.yaml import YAML
+    except ImportError:
+        import yaml  # type: ignore
+
+        return yaml.parse(text, Loader=yaml.SafeLoader)
+    parser = YAML(typ="safe", pure=True)
+    parser.version = (1, 1)
+    return parser.parse(text)
+
+
+def _yaml_shape(text: str) -> Optional[str]:
+    """:data:`TOO_NESTED` when a collection of the YAML ``text`` is nested deeper than :data:`HOME_YAML_DEPTH`,
+    :data:`TOO_MANY_VALUES` when a document holds more than :data:`HOME_VALUES` values once what its aliases repeat is
+    counted each time it stands (each mapping, list, key and item counts), or holds itself (an alias inside its own
+    anchor); else None, also for text that does not parse (Hermes' load fails on it too, and other findings name that).
+    Counted from the parser's events, in one pass: the size of an anchored node is known when it ends."""
+    # The pure reader refuses a whole text with one character YAML calls not printable before its first event, where
+    # Hermes' loader, written in C, reads on and parses the nesting before it (the second review of this round): such
+    # characters are read as spaces here, which changes no collection.
+    text = _NOT_PRINTABLE.sub(" ", text)
+    anchors: dict[Any, int] = {}
+    stack: list[list[Any]] = []      # [values so far, anchor] of each open collection
+    total = 0
+    try:
+        for event in _yaml_events(text):
+            kind = type(event).__name__
+            if kind in ("MappingStartEvent", "SequenceStartEvent"):
+                if len(stack) >= HOME_YAML_DEPTH:
+                    return TOO_NESTED
+                stack.append([1, getattr(event, "anchor", None)])
+                continue
+            if kind in ("MappingEndEvent", "SequenceEndEvent"):
+                size, anchor = stack.pop()
+            elif kind == "ScalarEvent":
+                size, anchor = 1, getattr(event, "anchor", None)
+            elif kind == "AliasEvent":
+                name = getattr(event, "anchor", None)
+                if any(frame[1] is not None and frame[1] == name for frame in stack):
+                    return TOO_MANY_VALUES       # an alias inside its own anchor: expands without end
+                size, anchor = anchors.get(name, 1), None
+            else:
+                if kind == "DocumentEndEvent":
+                    total = 0
+                continue
+            if anchor is not None:
+                anchors[anchor] = size
+            if stack:
+                stack[-1][0] += size
+                if stack[-1][0] > HOME_VALUES:
+                    return TOO_MANY_VALUES
+            else:
+                total += size
+                if total > HOME_VALUES:
+                    return TOO_MANY_VALUES
+    except Exception:
+        # The parser stopped where Hermes' loader, written in C, may read on: closed by the count of what can open a
+        # collection, which bounds the nesting (a text this parser cannot read holds no real profile's settings).
+        opening = text.count("[") + text.count("{") + text.count("- ") + text.count("? ")
+        return TOO_NESTED if opening > 10 * HOME_YAML_DEPTH else None
+    return None
+
+
+# Characters YAML 1.1 does not take as printable (ruamel's and PyYAML's ``Reader.NON_PRINTABLE``).
+_NOT_PRINTABLE = re.compile("[^\x09\x0A\x0D\x20-\x7E\x85\xA0-\uD7FF\uE000-\uFFFD\U00010000-\U0010FFFF]")
+
+
+def config_unreadable(home: Path) -> list[tuple[Path, str]]:
+    """:func:`home_unreadable` for ``config.yaml`` of ``home`` alone (no regular file, too large, a link into
+    :data:`_VIRTUAL_ROOTS`, YAML nested too deep or expanding too far): for a reader of only that file, such as the
+    withdrawal's timer, before it has Hermes' reader parse it."""
+    path = config_path(home)
+
+    def whole(_path: Path) -> bool:
+        return True
+    return _unreadable([path], whole) or _beyond([path], whole, path, None)
+
+
+def shown(path: Any) -> str:
+    """``path`` (or a name) as text that can be printed, logged and sent anywhere: the bytes of a file name that are no
+    UTF-8 (Python keeps them as lone surrogates, which no UTF-8 writer takes) are shown as ``\\xNN``."""
+    text = os.fsdecode(path) if isinstance(path, (bytes, os.PathLike)) else str(path)
+    try:
+        return text.encode("utf-8", "surrogateescape").decode("utf-8", "backslashreplace")
+    except UnicodeError:
+        return text.encode("utf-8", "backslashreplace").decode("utf-8")
+
+
+class LeftCoreBlocked(RuntimeError):
+    """Hermes has a left-core migration, and a file of the home its reading opens is no regular file
+    (:func:`left_core_unreadable`, in ``unreadable``): Hermes is not asked, since its reading would wait on it."""
+
+    def __init__(self, unreadable: list[tuple[Path, str]]) -> None:
+        super().__init__(", ".join(f"{path} is {what}" for path, what in unreadable))
+        self.unreadable = unreadable
+
+
+def left_core_installs(home: Path) -> list[tuple[str, str]]:
+    """``(plugin, label)`` of every feature that left Hermes' core whose catalog plugin Hermes would install into the
+    profile whose home is ``home`` by itself: one Hermes counts the profile as using
+    (``hermes_cli.left_core_migration.feature_in_use``, read-only, the home's files only, never the process
+    environment) where Hermes' own records in the home do not rule the install out (:func:`_left_core_ruled_out`).
+    Hermes installs such a plugin at the next agent start there (``agent/agent_init.py:_load_tools``, also in a
+    member's routed turn) and for every served profile at gateway start (``gateway/run_startup.py:
+    recover_left_core_in``). ``[]`` where this Hermes has no such mechanism (or no Hermes). Raises
+    :class:`LeftCoreBlocked`, before Hermes is asked, where a file of the home its reading opens is no regular file
+    (:func:`left_core_unreadable`), and :class:`LeftCoreUnknown` where it has one and cannot answer, by cause."""
+    try:
+        from hermes_cli.left_core_migration import LEFT_CORE, feature_in_use
+    except ModuleNotFoundError as exc:
+        # only the module itself missing means this Hermes has no such mechanism; a name it lacks, or an import of its
+        # own that fails, is a Hermes that has one and cannot answer
+        if exc.name in ("hermes_cli", "hermes_cli.left_core_migration"):
+            return []
+        raise LeftCoreUnknown(True, exc) from exc
+    except Exception as exc:
+        raise LeftCoreUnknown(True, exc) from exc
+    unreadable = left_core_unreadable(Path(home))
+    if unreadable:
+        raise LeftCoreBlocked(unreadable)
+    try:
+        rows = [(row, str(row.plugin), str(getattr(row, "label", "") or row.plugin)) for row in LEFT_CORE]
+        try:
+            import inspect
+
+            signature: Any = inspect.signature(feature_in_use)
+        except (TypeError, ValueError):       # no signature to read (a builtin): the call itself says
+            signature = None
+        if signature is not None and rows:
+            signature.bind(rows[0][0], Path(home), process_env=False)
+    except Exception as exc:
+        raise LeftCoreUnknown(True, exc) from exc
+    ruled_out = _left_core_ruled_out(Path(home))
+    found: set[tuple[str, str]] = set()
+    for row, plugin, label in rows:
+        try:
+            used = feature_in_use(row, Path(home), process_env=False)
+        except Exception as exc:
+            raise LeftCoreUnknown(False, exc) from exc
+        if used and not ruled_out(row):
+            found.add((plugin, label))
+    return sorted(found)
+
+
+def _left_core_ruled_out(home: Path) -> Any:
+    """``row -> bool``: whether Hermes' own records in ``home`` rule out that Hermes ever installs that left-core row's
+    plugin there by itself, read as Hermes' installer decides before it installs
+    (``hermes_cli/left_core_migration/migrate.py:_pending``, on 0.23.2 the module itself; every path that installs
+    such a plugin goes through it). Ruled out, by the home's config.yaml as Hermes reads it (``_read_config``):
+
+    * the plugin is marked installed (``_left_core_installed``: Hermes installs each such plugin into a home at most
+      once, and a removal afterwards sticks);
+    * Hermes' default installer recorded it (``_default_plugins_installed``: likewise; Hermes 0.23.2's installer does
+      not read this record);
+    * the home never ran the feature in Hermes' core (``_predates_split`` is false: the row has a ``left_at`` and the
+      config is stamped at or above it without a record of core-era use, or it is a Hermes Labs row and the config is
+      unstamped).
+
+    Each holds once it holds: Hermes adds to the two records and never takes from them, raises the stamp and never
+    lowers it, and records core-era use only while the stamp is below ``left_at``. A condition counts only where
+    ``_pending``'s code refers to what it reads (``_marked`` with ``_INSTALLED_KEY`` or ``_DEFAULT_INSTALLED_KEY``,
+    ``_predates_split``), so a Hermes whose installer decides another way rules nothing out; a name that is missing,
+    a call that raises or answers other than ``True``/``False`` rules nothing out either (the finding stays). Not
+    taken, because each changes without the home's config.yaml: the plugin's folder in the home (a finding of its own
+    while it is there), a marker of a placed copy under ``cache/``, a recent failed install, a catalog that lacks the
+    plugin, ``security.allow_lazy_installs``."""
+    def nothing(_row: Any) -> bool:
+        return False
+
+    try:
+        try:
+            from hermes_cli.left_core_migration import migrate
+        except ImportError:
+            # 0.23.2: one module, no migrate in it; anywhere else the module has no _pending (nothing ruled out)
+            import hermes_cli.left_core_migration as migrate      # type: ignore[no-redef]
+        decides = frozenset(migrate._pending.__code__.co_names)
+        marked, predates = migrate._marked, migrate._predates_split
+        keys = []
+        for name in ("_INSTALLED_KEY", "_DEFAULT_INSTALLED_KEY"):
+            key = getattr(migrate, name, None)
+            if "_marked" in decides and name in decides and isinstance(key, str):
+                keys.append(key)
+        stamped = "_predates_split" in decides
+        config = migrate._read_config(home)
+        if not isinstance(config, dict):
+            return nothing
+    except Exception:
+        return nothing
+
+    def ruled_out(row: Any) -> bool:
+        try:
+            if any(marked(config, key, row) is True for key in keys):
+                return True
+            return stamped and predates(home, row) is False
+        except Exception:
+            return False
+    return ruled_out
 
 
 def builtin_speech_providers() -> tuple[Optional[frozenset[str]], Optional[frozenset[str]]]:
@@ -694,11 +1564,14 @@ def skill_names(home: os.PathLike | str) -> Optional[frozenset[str]]:
     loads them by (``tools.skills_tool.find_all_skills(skip_disabled=True)``) and the ``name:`` of every
     ``SKILL.md`` under its skill folders (``skill_search_dirs``, ``tools.skill_usage.read_skill_name``: the name
     the gateway's disabled check compares, also for a duplicate the catalog names by path); all on the published
-    plugin API. None when it cannot be asked."""
+    plugin API. None when it cannot be asked, and without asking where a folder it would walk is beyond what the check
+    looks at (:func:`skill_roots_unreadable`: Hermes' finder and the plugin's own walk would take without a bound)."""
     try:
         from tools.skill_usage import read_skill_name
         from tools.skills_tool import find_all_skills, skill_search_dirs
     except ImportError:
+        return None
+    if skill_roots_unreadable(Path(home)):
         return None
     try:
         with home_override(home):
@@ -882,6 +1755,13 @@ def ships_file(*parts: str) -> bool:
     behaviour that has no configuration key; nothing is imported."""
     root = project_root()
     return bool(root) and root.joinpath(*parts).is_file()
+
+
+def ships_plugin_file(*parts: str) -> bool:
+    """:func:`ships_file` for a file of a plugin Hermes ships: ``parts`` relative to its bundled plugins folder where
+    Hermes finds it (:func:`bundled_plugins_dir`, ``HERMES_BUNDLED_PLUGINS`` included)."""
+    plugins = bundled_plugins_dir()
+    return plugins is not None and plugins.joinpath(*parts).is_file()
 
 
 # ── the settings page (dashboard backend) ────────────────────────────────────────────────────────────

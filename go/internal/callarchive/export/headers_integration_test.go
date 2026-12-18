@@ -65,6 +65,7 @@ func TestExportCredentialHeaders(t *testing.T) {
 		level = strings.TrimSuffix(l, "+credentials")
 		c := callarchive.NewCall("guard-verdict")
 		c.Scopes, c.Sensitivity = []string{"arch-x1"}, "internal"
+		c.HomeScope, c.HomeTenant = "arch-x1", tn.ID // a caller's anchor: the prompt shows no block
 		if l == "all+credentials" {
 			c.Sensitivity = "credentials"
 		}

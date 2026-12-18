@@ -62,7 +62,7 @@ var ErrAuditRunning = errors.New("sensitivity audit already running")
 // binding (MW3, design/01 §4.6 N1: classify is the one ChainCall consumer
 // classified background).
 type classifyFunc func(ctx context.Context, db *pgxpool.Pool, bpool *backends.Pool,
-	question, title, content, blockID string, adm llm.Admission) (bool, error)
+	question, title, content, blockID, scope string, adm llm.Admission) (bool, error)
 
 // AuditSample is one dry-run verdict for the N=30 gate: what the model
 // answered and what the run WOULD have written.
@@ -300,8 +300,11 @@ func clampVerdict(v backends.Sensitivity, content string, floor backends.Sensiti
 // exactly the security-relevant seam (design 04 §4.5-c).
 func (s *Scheduler) auditOneBlock(ctx context.Context, cfg *config.Config, blk store.AuditBlock, dryRun bool) (AuditSample, bool) {
 	sample := AuditSample{ID: blk.ID, Title: blk.Title}
+	// The two questions about one block are one group in the call archive
+	// (#680).
+	ctx = archiveGroup(ctx)
 
-	cred, err := s.classify(ctx, s.pool, s.backendPool, llm.QuestionCredentials, blk.Title, blk.Content, blk.ID, s.backgroundAdmission())
+	cred, err := s.classify(ctx, s.pool, s.backendPool, llm.QuestionCredentials, blk.Title, blk.Content, blk.ID, blk.Scope, s.backgroundAdmission())
 	verdict, noVerdict := backends.SensCredentials, false
 	switch {
 	case err != nil && !isParseFailure(err):
@@ -313,7 +316,7 @@ func (s *Scheduler) auditOneBlock(ctx context.Context, cfg *config.Config, blk s
 		sample.Credentials = &cred
 	default:
 		sample.Credentials = &cred
-		pers, perr := s.classify(ctx, s.pool, s.backendPool, llm.QuestionPersonal, blk.Title, blk.Content, blk.ID, s.backgroundAdmission())
+		pers, perr := s.classify(ctx, s.pool, s.backendPool, llm.QuestionPersonal, blk.Title, blk.Content, blk.ID, blk.Scope, s.backgroundAdmission())
 		switch {
 		case perr != nil && !isParseFailure(perr):
 			s.auditAbort(fmt.Sprintf("classify chain: %v", perr))

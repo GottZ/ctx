@@ -168,9 +168,10 @@ func buildClassifyUser(question, title, content string) string {
 // chain. required is ALWAYS credentials: the prompt carries unclassified
 // block content, which is potential credentials by definition — no floor
 // lookup, no trust shortcut. LocalOnly drops external rows even if a psql
-// edit smuggled one past the 422 validation (defense in depth).
+// edit smuggled one past the 422 validation (defense in depth). scope is the
+// block's scope, the scope of the call archive's row (#680).
 func ClassifyBlockBool(ctx context.Context, db *pgxpool.Pool, bpool *backends.Pool,
-	question, title, content, blockID string, adm Admission,
+	question, title, content, blockID, scope string, adm Admission,
 ) (bool, error) {
 	user := buildClassifyUser(question, title, content)
 	// TENANT-DECISION(classify-attribution): no APIKeyID set — the only caller
@@ -191,6 +192,10 @@ func ClassifyBlockBool(ctx context.Context, db *pgxpool.Pool, bpool *backends.Po
 		Format:     "json",
 		DefTimeout: ClassifyTimeout,
 		BlockIDs:   []string{blockID},
+		// The row's sensitivity is the chain's credentials (above): the
+		// block is unclassified, its content may be anything.
+		Archive: &Archive{Inputs: classifyInputs{Question: question, Title: title, Content: content},
+			Scopes: []string{scope}},
 	}.Do(ctx, db, adm)
 	if err != nil {
 		return false, err

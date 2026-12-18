@@ -85,6 +85,7 @@ func headerCall(t *testing.T, client *http.Client, url, scope string) string {
 	t.Helper()
 	c := callarchive.NewCall("guard-verdict")
 	c.Scopes, c.Sensitivity = []string{scope}, "internal"
+	anchor(t, c)
 	body := []byte(`{"messages":[{"role":"user","content":"x"}]}`)
 	req, err := http.NewRequestWithContext(callarchive.WithCall(context.Background(), c), http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {

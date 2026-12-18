@@ -19,6 +19,7 @@ import (
 	"unicode"
 
 	"github.com/GottZ/ctx/internal/backends"
+	"github.com/GottZ/ctx/internal/callarchive"
 	"github.com/GottZ/ctx/internal/llm"
 	"github.com/GottZ/ctx/internal/llmlog"
 	"github.com/GottZ/ctx/internal/promptguard"
@@ -107,19 +108,30 @@ func GenerateKeywords(ctx context.Context, pool *pgxpool.Pool, r *Router, block 
 	// Longest valid-but-short keyword list seen across the attempts; feeds
 	// the deterministic fill once the retries are exhausted.
 	var bestShort []string
+	// The attempts of one block are one group in the call archive (#680).
+	ctx = archiveSeries(ctx)
 	for attempt := 1; attempt <= KeywordsMaxRetries; attempt++ {
 		// Honour parent cancellation between retries.
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
 
+		// Built before the call (it was right after it): the call archive's
+		// call id goes on it (#680); nothing else of the row changes.
+		entry := newDreamEntry("dream-keywords", keywordSystemPrompt, userPrompt, []string{block.ID},
+			promptKeywords)
+		callCtx := ctx
+		if callarchive.Enabled() { // the inputs only while the archive records
+			callCtx = archiveCall(ctx, "dream-keywords", promptKeywords,
+				keywordInputs{Title: block.Title, Content: block.Content}, "",
+				archiveScopes(block.Scope), []string{block.ID}, block.Sensitivity, entry)
+		}
+
 		start := time.Now()
-		resp, served, attempts, err := r.chat(ctx, backends.RoleDream, block.Sensitivity,
+		resp, served, attempts, err := r.chat(callCtx, backends.RoleDream, block.Sensitivity,
 			keywordSystemPrompt, userPrompt, asCaller(opts, "dream-keywords"), KeywordsTimeout)
 		duration := time.Since(start)
 
-		entry := newDreamEntry("dream-keywords", keywordSystemPrompt, userPrompt, []string{block.ID},
-			promptKeywords)
 		entry.Duration = duration
 		entry.Err = err
 		// BEFORE applyChainTelemetry, which writes metadata.chain into whatever

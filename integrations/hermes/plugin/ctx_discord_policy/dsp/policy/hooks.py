@@ -160,14 +160,26 @@ def _gateway_record(path: Any) -> Any:
 
 
 def _entries(folder: Any, *inner: str) -> tuple:
-    """``(name, signature)`` of every entry of ``folder``, and of each entry's ``inner`` file or folder."""
+    """``(name, signature)`` of every entry of ``folder``, and of each entry's ``inner`` file or folder; of the first
+    ``hermes_api.HOME_ENTRIES`` only, with a marker after them where there are more. The check fails such a home
+    (``hermes_api.home_unreadable``), and it stays failed while the marker stands; the folder is listed with every
+    message, so its cost is bounded too."""
+    from .. import hermes_api
+
+    names = []
     try:
         with os.scandir(folder) as found:
-            names = sorted(entry.name for entry in found)
+            for entry in found:
+                if len(names) >= hermes_api.HOME_ENTRIES:
+                    names.append(None)
+                    break
+                names.append(entry.name)
     except OSError:
         return ()
+    more = names[-1:] == [None]
+    names = sorted(name for name in names if name is not None)
     return tuple((name, _stat(os.path.join(folder, name)), *(_stat(os.path.join(folder, name, i)) for i in inner))
-                 for name in names)
+                 for name in names) + ((("more",),) if more else ())
 
 
 def check_inputs(name: str, root: Any) -> Any:

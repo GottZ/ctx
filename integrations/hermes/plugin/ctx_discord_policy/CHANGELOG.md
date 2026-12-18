@@ -2,6 +2,177 @@
 
 Changes of the plugin from 3.0.3 on. Earlier versions are described in the commit history of this directory.
 
+## 4.2.4
+
+Three gaps the independent review of 4.2.3 named, each closed as a class: the member-profile check now knows every
+platform the running Hermes takes and every key it reads a platform block under; it refuses what makes Hermes install
+the plugin of a feature that left its core into a member profile by itself; and it locks the `.env` names that switch
+a platform on or stand for a locked key.
+
+### Security
+
+- **Every platform Hermes takes, by every key it reads.** The check took its platform names from Hermes' `Platform`
+  members. From Hermes 1.0 on these lack every platform plugin Hermes ships (irc, teams, line, google_chat, a2a, buzz,
+  ntfy, photon, raft, simplex) and the platforms that left its core, while `Platform(key)` takes them, also by their
+  manifest names (`irc-platform`) and in any case. So `irc.enabled` or `gateway.irc` were not classified, and an
+  entry in `member_profile_keys` let them through; `gateway.Discord: {enabled: true}` passed the same way and switched
+  Discord on in the member profile (executed on Hermes main). The names now come from every source Hermes reads
+  (members, its shipped platform plugins by folder and manifest name, the platforms that left core and their old keys,
+  the platform registry), with the plugin's reviewed list beside them, and `gateway.<key>` is compared as Hermes does.
+  A top-level platform block is locked as a whole, but for `channel_overrides` and the reviewed settings of Discord,
+  Slack, Telegram, Matrix and Mattermost: Hermes switches a platform plugin on when its adapter finds its credentials
+  in the block, without `enabled` or a token (`teams: {client_id, client_secret, tenant_id}` switched Teams on in the
+  gateway configuration Hermes loads for the profile, executed). For a name nobody knows at check time (a platform a
+  plugin may register later), a top-level block's `enabled`, `token` and `api_key` and a `gateway.<name>` block with
+  settings are locked; Hermes' own gateway settings (`gateway.streaming`, `gateway.stt`, ...) keep their class.
+- **Nothing that makes Hermes install a plugin into a member profile by itself.** For a feature that left Hermes'
+  core for a catalog plugin, Hermes reads each home and, when it counts the home as using the feature, installs and
+  enables the plugin there at the next agent start (a member's routed turn included) and for every served profile at
+  gateway start (`hermes_cli/left_core_migration`, on 0.23.2, 1.0.4 to 1.0.6 and main), before any check of the
+  plugin runs. It does so unless the home's `config.yaml` rules it out: the plugin was installed there once before,
+  by this installer (`_left_core_installed`) or by Hermes' default installer (`_default_plugins_installed`; not on
+  0.23.2), or the home never ran the feature in core (a stamp at or above the feature's `left_at`; only Camofox,
+  DingTalk and WeCom have one). Before 4.2.4 the check allowed most of what counts as use: `browser.cloud_provider: camofox` (in a home
+  without a config stamp or one below 52), `CAMOFOX_URL` with an operator's entry, a toolset of such a feature in
+  another platform's `platform_toolsets` row or in `toolsets` (`spotify`, `homeassistant`, `hermes-qqbot`, ...), the
+  credentials of a platform that left core with an entry, a Spotify login in `auth.json`, `import-sync.json`, and a
+  GitHub Copilot or Gemini provider in a model route. Those config keys are refused now, the `.env` names locked, and
+  the check asks Hermes' own predicate for the home (`feature_in_use`, read-only) and names every feature Hermes
+  counts as used where the records its installer reads (`migrate.py:_pending`) do not rule the install out, also one
+  a later Hermes moves out of its core. A record counts only where `_pending`'s code refers to it; otherwise, and
+  where a read fails, the finding stays. A member profile as the plugin prepares it uses none (executed on Hermes
+  main). A profile Hermes 1.0 created with its default plugins has Google recorded by the default installer: a Google
+  key without a pinned main provider, or a Gemini side route, is no finding there, as under 4.2.3 (executed on 1.0.5: Hermes' installer
+  installs nothing there).
+- **`.env` names that switch a platform on or stand for a locked key are locked.** Every name a platform plugin, a
+  platform that left core or a default catalog platform declares is locked like a platform's credential, whatever
+  Hermes' own list files it under (`RAFT_PROFILE` is a setting there; the platforms that left core list none);
+  `MSGRAPH_WEBHOOK_ENABLED`, read through the member profile's secret scope, switched the Microsoft Graph webhook on
+  for the member profile (executed). The environment spellings of locked and required keys are locked like
+  `HERMES_ACCEPT_HOOKS`: `HERMES_ALLOW_PRIVATE_URLS`, `HERMES_MEDIA_DELIVERY_STRICT`, `HERMES_MEDIA_TRUST_RECENT_FILES`,
+  `HERMES_MEDIA_ALLOW_DIRS`, `HERMES_LOCAL_STT_COMMAND`, `HERMES_IGNORE_USER_CONFIG`. Hermes reads these from the
+  process environment, which a member's routed turn does not take from the member profile's `.env` (executed for
+  `HERMES_ALLOW_PRIVATE_URLS`: off in the routed scope); a run of Hermes in the member profile alone loads that file
+  into the process environment.
+
+### For operators: what you see after the update
+
+After the update, and before the restart, check each member profile with the installed version (`hermes
+ctx-discord-policy check-profile <profile>`; the CLI runs it) and fix what it finds, then check again until it passes:
+the gateway's start acts on some of what a finding names (with `platform_toolsets.discord: [spotify]` in a member
+profile, Hermes installs the Spotify plugin into it as the gateway starts, before an apply can refuse the profile).
+Then restart the gateway, then apply once, also where every member profile passes and nothing changes:
+the check that takes a server's members out when their member profile loses the plugin acts only once an apply of
+the running version has completed, and only in a gateway that runs that version's check. Until then it is off;
+`status` says so, and from 4.2.4 on the gateway's log says so once. This holds after every update of the plugin, in
+this order: an apply from `/policy` before the restart can run 4.2.3's code (on Hermes 0.23.2, or after an update
+that did not reach the running gateway), and what it records does not hold for 4.2.4; then apply again after the
+restart. `hermes ctx-discord-policy apply` runs the installed version.
+The apply writes nothing new for 4.2.4 into the member profiles. A member profile that passed under 4.2.3
+fails its check only where it carries one of the above, also where an entry in `member_profile_keys` allowed it:
+a key of a platform block that is not a reviewed setting, a platform the plugin did not count before, a
+`gateway.<name>` block under another case or name, `browser.cloud_provider: camofox`, a toolset of a feature that
+left Hermes' core, one of the `.env` names above, or anything Hermes counts as use of such a feature where it would
+install the plugin (the finding names it with what selects it). Remove it from the member profile and check again,
+before the restart; for a Google key Hermes picks by itself because no main provider is set, set `model.provider` to
+the main provider (not `auto`). If Hermes already installed such a plugin, remove its folder too (`hermes -p <profile>
+plugins remove <name>`). A profile Hermes creates passes, on Hermes main, 0.23.2 and 1.0.6 (executed).
+
+### Changed
+
+- The gateway's log says once per process when the check that takes members out stands still because no apply of
+  the running version has completed (after an update of the plugin without an apply), and again only after it acted
+  in between. Before, only `status` said so.
+- An apply in a process that loaded the plugin before an update (a gateway that has not restarted, on Hermes 0.23.2
+  or after an update that did not reach it) says so in its first note, also in `/policy`'s preview and in the notice
+  of Apply configuration: it runs the old version's code, and after the restart the installed version takes nobody
+  out until it has applied; check the member profiles with the installed version and fix what it finds until they
+  pass, restart the gateway, then apply. The apply still goes ahead and records the running
+  version, whose check runs in that process until the restart. From Hermes 1.0.4 on, an update that reaches the
+  running gateway also wires the new version's `/policy` (executed with a stand-in plugin), so there it applies the
+  new version.
+- A manifest of a platform plugin Hermes ships is read as Hermes reads it, `plugin.yaml`, else `plugin.yml`, by every
+  reader of the check: the platform names, the `.env` names the plugin declares (locked) and the adapters a member
+  profile may enable. Two of them read `plugin.yaml` only, so the `.env` names of a plugin with a `plugin.yml` would
+  not have been locked; no Hermes release ships one today (0.23.2, 1.0.4 to 1.0.6, main).
+- Where Hermes cannot say what it would install into a member profile, the finding says why: its left-core migration
+  does not fit this plugin version (a name or signature the plugin reads is missing or changed), or it failed reading
+  the home. The log has the exception with its traceback, once per process and cause. The profile still fails.
+- A toolset list saved as text (`platform_toolsets.<platform>`, `toolsets`) is read as Hermes reads it, a Python
+  literal with adjacent literals joined and escapes decoded, together with every name-like part of the text:
+  `'["spot" "ify"]'` names Spotify. Text Hermes' parser fails on otherwise than with "no list" is refused as a whole.
+  Before, the key's rule found only the name-like parts; Hermes' own reading of the home refused the profile anyway.
+- The `.env` names of Hermes' default catalog platforms are read again for each catalog file whose signature
+  changed (modification and change time, size, inode), as Hermes reads its catalog, not only when the catalog
+  folder's modification time changes: a file rewritten in place is seen at the next check. The cost is one `stat` per
+  catalog file and check, about 9 ms for the 3171 files of Hermes 1.0.5.
+- An entry of Hermes' shipped catalog is read as Hermes reads it: the whole file parsed with Hermes' YAML loader, its
+  category taken from the parsed mapping. Before, the check parsed only an entry with a raw line `category:
+  platform`. Hermes loads `"category": platform`, a flow mapping, an alias or an escaped value as a platform default
+  all the same, and the `.env` names of such an entry were not locked: an `env:<NAME>` entry let them through. The
+  manifests of the platform plugins Hermes ships are parsed the same way for the names a member profile may enable
+  them by (a raw line `name:` was taken before). The first check of a process parses about 500 of the 3171 catalog
+  files of Hermes 1.0.5 (about 0.3 s, 0.2 s before); a file that cannot hold the category `platform` is not parsed.
+- A catalog platform is a default for the check only with a `default` Hermes reads as one (the boolean `true`, or a
+  version spec every clause of which is `<operator><version>`: `plugin_catalog._default_here`, mirrored, a private
+  name the plugin does not read) and in tier official or verified. Before, any truthy `default` in any tier counted:
+  `default: 1`, `"true"` or a community entry locked `.env` names of a platform Hermes never installs from that entry.
+  A version spec counts whatever the running version: Hermes judges the spec of the catalog it reads, its live
+  catalog or the cached copy where it has one, and that can differ from the shipped file. The default plugins a member
+  profile's plugins folder may hold count by the same reading of `default`, with tier and category compared exactly
+  as Hermes compares them; an entry whose category is none of Hermes' does not count.
+- The platform adapters Hermes ships that a member profile may enable, and the file the `ambient_silence` probe looks
+  for, are read in Hermes' bundled plugins folder where Hermes finds it, `HERMES_BUNDLED_PLUGINS` included (a Nix
+  wrapper, a packaged install), as the platform names and their `.env` names already were. Before, they were read
+  beside Hermes' code only: there a member profile that enabled a shipped adapter failed its check.
+- A file of the member profile's home that the check has Hermes open (`config.yaml`, `gateway.json`, `.env`,
+  `auth.json`, `auth.lock`, `cron/jobs.json`, a saved Weixin login, the manifests under `plugins/`, every file under
+  `skills/`) and that is no regular file is the profile's only finding, and Hermes is asked nothing about the profile;
+  an apply leaves such a profile unprepared. Hermes opens these files without looking at what they are: a FIFO
+  without a writer stalled its left-core reading, its toolset resolver (xAI credentials in `.env` and `auth.json`)
+  and its skill finder, and with them the member-profile check, which runs before members' turns (executed on 1.0.5).
+  The contract suite records every file the whole check opens and fails on one it does not look at first.
+- **What a member profile's home holds fails that profile, never the run.** On Python 3.11 a `skills/` tree deeper than
+  the interpreter's recursion limit ended the look at the home with RecursionError, outside the apply's handling of one
+  profile: the whole apply ended before the default profile's file took out the members of a paused server (the review
+  bot on PR #714; executed). Swept as a class: the look at the home needs no recursion and is bounded (10 000 entries
+  under `skills/` with each path a link makes counted, `plugins/` and `weixin/accounts/` together; 32 folders below
+  `skills/`; a loop of links there is a finding, since Hermes 0.23.2 walks one without end, and from 1.0.4 on Hermes
+  walks links that fan out without end, executed); the same for every other folder Hermes' skill finder walks for the
+  profile (`skills.external_dirs`, locked anyway, held the check and an apply before). A file Hermes reads whole that is
+  larger than 1 MiB or that a link takes into `/proc`, `/sys` or `/dev`, such files over 32 MiB together, and YAML of
+  `config.yaml`, of the manifests under `plugins/` or of a skill's frontmatter whose aliases expand to more than 100 000
+  values (400 bytes of aliases took Hermes' load of `config.yaml` 8.4 s, tenfold per level; a skill's frontmatter held
+  Hermes' skill finder 20 s and more, executed) or that is nested more than 100 deep (Hermes' YAML loader, written in C,
+  ends the whole process on a document nested 50 000 deep on Python 3.11 to 3.13, executed) are findings before Hermes
+  is asked; the plugin's own YAML readers hand no such document to that loader either. A `config.yaml` that holds itself
+  through an alias ended the whole apply with RecursionError on every interpreter, and `gateway.json` or
+  `cron/jobs.json` nested too deep ended the check: both are findings now. Whatever else fails while one profile is read
+  or checked fails that profile only: an apply leaves it unprepared and goes on to the default profile's removals, and
+  `/policy`, `status`, the settings page and the runtime hook get a failed check for it. A file name that is no UTF-8 is
+  shown as `\xNN` in findings: printed as it was, it ended the CLI under a UTF-8 locale such as `en_US.UTF-8`
+  (executed). Only an operator, or a process that can write the profile's home, can make any of these: a member's turn
+  has no tool that writes there.
+- A feature that left Hermes' core selected by the member profile's own `platform_toolsets.discord` on disk
+  (`[spotify]`): the finding now says to take the name out of that list by hand. Apply would replace the list, but the
+  check reads the home as it is on disk, where Hermes would install the plugin at its next start (executed on 1.0.5:
+  Hermes' installer installs Spotify there before any apply), so the first apply refuses before it writes anything.
+  Once the name is out, Hermes installs nothing and the apply lets the members in (executed).
+- The check reads four more names outside Hermes' published plugin API, all from `hermes_cli.left_core_migration`:
+  `LEFT_CORE`, `feature_in_use`, `retired_platform_keys`, and its installer module `migrate` (the records it reads
+  before it installs); the README lists them.
+- The contract suite reports a platform name Hermes takes that the plugin's list lacks, and a toolset Hermes counts
+  as use of a feature that left its core that the allowlist does not refuse.
+- The contract suite pins that Hermes reads a top-level platform block only under the platform's own key, exactly as
+  written: a block under another case, with spaces or under a manifest name (`Teams:`, `TEAMS:`, ` teams `,
+  `teams-platform:`, `Teams-Platform:`, `Discord:`, and such a spelling of every platform name) switches no platform
+  on, in the member profile's routed scope and in a run of the profile alone, and Hermes' reader of saved blocks finds
+  none; should a Hermes read one, the suite fails. The check lets a block through only under a key no rule knows
+  (`Teams:`, `TEAMS:`, `Teams-Platform:`, `Discord:`) and only with an operator's entry for that key, and even then
+  not its `enabled`, `token` or `api_key`. A manifest name as written (`teams-platform:`) is a platform's key to the
+  check and locked as a whole. A key with spaces (` teams `) stays not classified: an operator's entry is trimmed
+  before it is compared, so none names it.
+
 ## 4.2.3
 
 The review of Hermes' `DEFAULT_CONFIG` between the commit the allowlist was built on (Hermes main 1c995639) and
