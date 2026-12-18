@@ -27,6 +27,7 @@ package handler
 import (
 	"context"
 	"errors"
+	"maps"
 	"net/http"
 	"slices"
 	"strings"
@@ -291,10 +292,33 @@ func admittedChatCheck(ctx context.Context, adm dispatch.Admitter, b *backends.B
 	defer lease.Release()
 	probe := *b
 	probe.Model = model
+	probe.ExtraBody = probeExtraBody(b.ExtraBody)
 	if _, err := send(runCtx, probe); err != nil {
 		return "error: " + backends.Classify(err, b.ProviderClass).String()
 	}
 	return "ok"
+}
+
+// probeAnswerCapKeys are the extra_body keys that set the length of an
+// answer. The row's extra_body is merged over the wire's own fields
+// (llm.applyOpenAIBodyExtras, llm.buildAnthropicBody), and a numeric
+// max_tokens there is the documented per-row cap: kept on the probe, it would
+// lift the probe's one token to the row's cap (#704 review).
+var probeAnswerCapKeys = []string{"max_tokens", "max_completion_tokens"}
+
+// probeExtraBody is the extra_body a probe's chat carries: the row's, without
+// the answer-length keys, so the wire's one token (llm.ProbeOptions) is the
+// cap. Every other key — provider routing, privacy, thinking switches — stays.
+// The row's map is never written (it is the pool snapshot's).
+func probeExtraBody(extra map[string]any) map[string]any {
+	if !slices.ContainsFunc(probeAnswerCapKeys, func(k string) bool { _, ok := extra[k]; return ok }) {
+		return extra
+	}
+	out := maps.Clone(extra)
+	for _, k := range probeAnswerCapKeys {
+		delete(out, k)
+	}
+	return out
 }
 
 // embedCheck renders an embed probe's outcome. A refusal of ctx itself — the

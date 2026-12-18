@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/GottZ/ctx/internal/backends"
@@ -374,5 +375,58 @@ func TestBackendTestModelsRunsWhenTheRootAnswersWithAStatus(t *testing.T) {
 		map[string]any{"action": "backend-test", "id": "dead", "data": map[string]any{"probe": "models"}})
 	if got.Reachable || len(got.Models) != 0 || got.Checks["base_url"] != "error: unreachable" {
 		t.Errorf("dead host: %+v, want unreachable and no model request", got)
+	}
+}
+
+// #704 review, point D1: a row's extra_body max_tokens (the documented per-row
+// cap, merged over the wire's own fields) and max_completion_tokens do not
+// lift the probe's one token — probe "models" and probe "chat" alike — while
+// the row's other extra_body keys still reach the wire, and the row's map in
+// the pool snapshot stays as it was.
+func TestBackendTestProbeChatKeepsItsOneTokenOverTheRowsExtraBody(t *testing.T) {
+	var mu sync.Mutex
+	var bodies []map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1/chat/completions":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			bodies = append(bodies, body)
+			mu.Unlock()
+			_, _ = w.Write([]byte(`{"choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],` +
+				`"usage":{"prompt_tokens":5,"completion_tokens":1}}`))
+		case "/v1/models":
+			_, _ = w.Write([]byte(`{"data":[{"id":"qwen3","max_model_len":32768}]}`))
+		default:
+			_, _ = w.Write([]byte(`{}`))
+		}
+	}))
+	defer srv.Close()
+	row := chatRow("chat", srv.URL, backends.ProtocolOpenAI, "qwen3")
+	row.ExtraBody = map[string]any{"max_tokens": 1024, "max_completion_tokens": 2048,
+		"chat_template_kwargs": map[string]any{"enable_thinking": false}}
+	bp := standInPool(row)
+	for _, probe := range []string{"models", "chat"} {
+		got := probeManage(t, bp, nil, map[string]any{"action": "backend-test", "id": "chat", "data": map[string]any{"probe": probe}})
+		if got.Checks["model_qwen3"] != "ok" {
+			t.Fatalf("probe %s: %+v", probe, got)
+		}
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(bodies) != 2 {
+		t.Fatalf("chat requests = %d, want one per probe", len(bodies))
+	}
+	for i, b := range bodies {
+		if b["max_tokens"] != float64(1) || b["max_completion_tokens"] != nil || b["chat_template_kwargs"] == nil {
+			t.Errorf("probe chat %d body: max_tokens %v, max_completion_tokens %v, chat_template_kwargs %v — want 1, none, kept",
+				i, b["max_tokens"], b["max_completion_tokens"], b["chat_template_kwargs"])
+		}
+	}
+	snap := bp.Snapshot()
+	if len(snap) != 1 || snap[0].ExtraBody["max_tokens"] != 1024 || snap[0].ExtraBody["max_completion_tokens"] != 2048 {
+		t.Errorf("the row's extra_body changed: %v", snap[0].ExtraBody)
 	}
 }

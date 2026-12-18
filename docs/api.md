@@ -595,7 +595,9 @@ numeric placement (the prio cell's click-to-edit).
 row resolves for its roles, the smallest real request: a chat of one token for
 `synthesis`, `translate`, `chat`, `digest`, `dream` and `classify` (the call
 `probe:"chat"` makes; on an `ollama` row bounded at 90 s, since Ollama loads a
-model on its first request), the embedding of one word for `embed` and
+model on its first request; the row's `extra_body` goes along without
+`max_tokens` and `max_completion_tokens`, so the answer stays one token), the
+embedding of one word for `embed` and
 `dream-embed` (the call a query makes). The requests go out also when the base
 URL answers with an HTTP error, as a vLLM server does at its root (`404`, and a
 llama.cpp server without its web UI likewise): only a host that does not answer
