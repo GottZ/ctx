@@ -7,8 +7,10 @@ import (
 	"go/token"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -170,7 +172,31 @@ var wireCallers = map[string]string{
 // httpx.DoRetryOnce is listed with its family, and every listed one still
 // calls it.
 func TestEveryDoRetryOnceCallerHasItsFamily(t *testing.T) {
-	root := censusModuleRoot(t)
+	found := scanRetryCallers(t, censusModuleRoot(t))
+	var bad []string
+	for key := range found {
+		if _, ok := wireCallers[key]; !ok {
+			bad = append(bad, key+": calls httpx.DoRetryOnce, not in the census — name its family")
+		}
+	}
+	for key := range wireCallers {
+		if found[key] == 0 {
+			bad = append(bad, key+": listed, but calls httpx.DoRetryOnce no more — a stale line")
+		}
+	}
+	slices.Sort(bad)
+	if len(bad) > 0 {
+		t.Errorf("DoRetryOnce caller census:\n\t%s", strings.Join(bad, "\n\t"))
+	}
+	if len(found) < 10 {
+		t.Errorf("only %d callers found — the census lost its anchor", len(found))
+	}
+}
+
+// scanRetryCallers returns, per "<file>:<function>", the references to
+// httpx.DoRetryOnce under root, by whatever name the file imports httpx.
+func scanRetryCallers(t *testing.T, root string) map[string]int {
+	t.Helper()
 	fset := token.NewFileSet()
 	found := map[string]int{}
 	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
@@ -193,14 +219,24 @@ func TestEveryDoRetryOnceCallerHasItsFamily(t *testing.T) {
 		}
 		rel, _ := filepath.Rel(root, path)
 		rel = filepath.ToSlash(rel)
+		named, dot := fileImports(f)
+		dotHTTPX := slices.Contains(dot, "internal/httpx")
 		for _, decl := range f.Decls {
 			fd, ok := decl.(*ast.FuncDecl)
 			if !ok || fd.Body == nil {
 				continue
 			}
+			// A selector's name is no unqualified reference.
+			notRef := map[*ast.Ident]bool{}
 			ast.Inspect(fd.Body, func(n ast.Node) bool {
-				if sel, ok := n.(*ast.SelectorExpr); ok && sel.Sel.Name == "DoRetryOnce" {
-					if x, ok := sel.X.(*ast.Ident); ok && x.Name == "httpx" {
+				switch v := n.(type) {
+				case *ast.SelectorExpr:
+					notRef[v.Sel] = true
+					if x, ok := v.X.(*ast.Ident); ok && v.Sel.Name == "DoRetryOnce" && named[x.Name] == "internal/httpx" {
+						found[rel+":"+funcName(fd)]++
+					}
+				case *ast.Ident:
+					if dotHTTPX && !notRef[v] && v.Name == "DoRetryOnce" {
 						found[rel+":"+funcName(fd)]++
 					}
 				}
@@ -212,24 +248,41 @@ func TestEveryDoRetryOnceCallerHasItsFamily(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var bad []string
-	for key := range found {
-		if _, ok := wireCallers[key]; !ok {
-			bad = append(bad, key+": calls httpx.DoRetryOnce, not in the census — name its family")
+	return found
+}
+
+// censusModule is the module's path; the census reads the imports of the
+// module's own packages.
+const censusModule = "github.com/GottZ/ctx/"
+
+// fileImports maps the names a file refers to the module's packages by (the
+// import's name, else the package's own, its directory's last element) to
+// the package's directory, and lists the directories it imports with ".": an
+// import under another name or a dot import does not hide a reference from
+// the census.
+func fileImports(f *ast.File) (named map[string]string, dot []string) {
+	named = map[string]string{}
+	for _, im := range f.Imports {
+		p, err := strconv.Unquote(im.Path.Value)
+		if err != nil || !strings.HasPrefix(p, censusModule) {
+			continue
 		}
-	}
-	for key := range wireCallers {
-		if found[key] == 0 {
-			bad = append(bad, key+": listed, but calls httpx.DoRetryOnce no more — a stale line")
+		dir := strings.TrimPrefix(p, censusModule)
+		name := path.Base(dir)
+		if im.Name != nil {
+			switch im.Name.Name {
+			case "_":
+				continue
+			case ".":
+				dot = append(dot, dir)
+				continue
+			default:
+				name = im.Name.Name
+			}
 		}
+		named[name] = dir
 	}
-	slices.Sort(bad)
-	if len(bad) > 0 {
-		t.Errorf("DoRetryOnce caller census:\n\t%s", strings.Join(bad, "\n\t"))
-	}
-	if len(found) < 10 {
-		t.Errorf("only %d callers found — the census lost its anchor", len(found))
-	}
+	return named, dot
 }
 
 func TestEveryModelCallSiteCarriesACallContext(t *testing.T) {
@@ -283,14 +336,11 @@ func mapKeys[V any](m map[string]V) func(func(string) bool) {
 func scanSites(t *testing.T, root string) (found, constructors map[string]int, literals map[string][]bool) {
 	t.Helper()
 	found, constructors, literals = map[string]int{}, map[string]int{}, map[string][]bool{}
-	qualified := map[string]map[string]bool{} // qualifier → names
+	entries := map[string]map[string]bool{} // package directory → entry names
 	for dir, names := range wireEntries {
-		q := filepath.Base(dir)
-		if qualified[q] == nil {
-			qualified[q] = map[string]bool{}
-		}
+		entries[dir] = map[string]bool{}
 		for _, n := range names {
-			qualified[q][n] = true
+			entries[dir][n] = true
 		}
 	}
 	fset := token.NewFileSet()
@@ -322,6 +372,21 @@ func scanSites(t *testing.T, root string) (found, constructors map[string]int, l
 		ownLit := map[string]bool{}
 		for _, n := range chainLiterals[dir] {
 			ownLit[n] = true
+		}
+		// The file's names of the module's packages, and what a dot import
+		// brings in unqualified.
+		named, dot := fileImports(f)
+		dotRef := map[string]bool{}
+		for _, d := range dot {
+			if d == dir {
+				continue
+			}
+			for _, n := range wireEntries[d] {
+				dotRef[n] = true
+			}
+			for _, n := range chainLiterals[d] {
+				ownLit[n] = true
+			}
 		}
 		// The functions of the file: its declarations and the function
 		// values of its package-level variables (a test seam such as
@@ -363,13 +428,13 @@ func scanSites(t *testing.T, root string) (found, constructors map[string]int, l
 						notRef[id] = true
 					}
 				case *ast.CompositeLit:
-					if isChainLiteral(v.Type, ownLit) {
+					if isChainLiteral(v.Type, ownLit, named) {
 						found[key]++
 						literals[key] = append(literals[key], hasKey(v, "Archive"))
 					}
 				case *ast.SelectorExpr:
 					notRef[v.Sel] = true
-					if x, ok := v.X.(*ast.Ident); ok && qualified[x.Name][v.Sel.Name] && dirOf(x.Name) != dir {
+					if x, ok := v.X.(*ast.Ident); ok && entries[named[x.Name]][v.Sel.Name] && named[x.Name] != dir {
 						found[key]++
 						return false
 					}
@@ -380,7 +445,7 @@ func scanSites(t *testing.T, root string) (found, constructors map[string]int, l
 						return false
 					}
 					if slices.Contains(contextConstructors, v.Sel.Name) {
-						if x, ok := v.X.(*ast.Ident); ok && x.Name == "callarchive" {
+						if x, ok := v.X.(*ast.Ident); ok && named[x.Name] == "internal/callarchive" {
 							constructors[key]++
 						}
 					}
@@ -396,6 +461,8 @@ func scanSites(t *testing.T, root string) (found, constructors map[string]int, l
 						found[key]++
 					} else if own[v.Name] && dir == "internal/dream" && v.Name == "dreamChat" {
 						found[key]++
+					} else if dotRef[v.Name] {
+						found[key]++
 					}
 				}
 				return true
@@ -409,16 +476,10 @@ func scanSites(t *testing.T, root string) (found, constructors map[string]int, l
 	return found, constructors, literals
 }
 
-func dirOf(qualifier string) string {
-	for dir := range wireEntries {
-		if filepath.Base(dir) == qualifier {
-			return dir
-		}
-	}
-	return ""
-}
-
-func isChainLiteral(e ast.Expr, own map[string]bool) bool {
+// isChainLiteral reports whether a composite literal's type is a chain
+// call: own holds the names the file uses unqualified (its package's own and
+// a dot import's), named the file's names of the module's packages.
+func isChainLiteral(e ast.Expr, own map[string]bool, named map[string]string) bool {
 	switch v := e.(type) {
 	case *ast.Ident:
 		return own[v.Name]
@@ -427,11 +488,7 @@ func isChainLiteral(e ast.Expr, own map[string]bool) bool {
 		if !ok {
 			return false
 		}
-		for dir, names := range chainLiterals {
-			if filepath.Base(dir) == x.Name && slices.Contains(names, v.Sel.Name) {
-				return true
-			}
-		}
+		return slices.Contains(chainLiterals[named[x.Name]], v.Sel.Name)
 	}
 	return false
 }
@@ -522,6 +579,75 @@ func TestEveryRecordedPipelineIsInTheDefaultList(t *testing.T) {
 	for p := range listed {
 		if !recorded[p] {
 			t.Errorf("archive.pipelines lists %s by default, but no call site of it sets a call context", p)
+		}
+	}
+}
+
+// TestCensusReadsEveryImportName (#716 round 2, P8; the reviewer's H-3): a
+// file that imports a wire's package under another name, or with a dot,
+// still has its references counted, and so does a ChainCall literal and a
+// DoRetryOnce call reached that way.
+func TestCensusReadsEveryImportName(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "internal", "zz")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	files := map[string]string{
+		"alias.go": `package zz
+
+import (
+	ollm "github.com/GottZ/ctx/internal/llm"
+	h "github.com/GottZ/ctx/internal/httpx"
+)
+
+func Aliased() {
+	_ = ollm.ChatChain
+	_ = ollm.ChainCall{}
+	_, _ = h.DoRetryOnce(nil, nil, nil, "")
+}
+`,
+		"dot.go": `package zz
+
+import (
+	. "github.com/GottZ/ctx/internal/httpx"
+	. "github.com/GottZ/ctx/internal/llm"
+)
+
+func Dotted() {
+	_ = ChatChain
+	_ = ChainCall{Archive: nil}
+	_, _ = DoRetryOnce(nil, nil, nil, "")
+}
+`,
+		"plain.go": `package zz
+
+import "github.com/GottZ/ctx/internal/llm"
+
+func Plain() { _ = llm.ChatChain }
+`,
+	}
+	for name, src := range files {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(src), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	found, _, literals := scanSites(t, root)
+	want := map[string]int{"internal/zz/alias.go:Aliased": 2, "internal/zz/dot.go:Dotted": 2, "internal/zz/plain.go:Plain": 1}
+	for key, n := range want {
+		if found[key] != n {
+			t.Errorf("%s: %d reference(s) found, want %d (all found: %v)", key, found[key], n, found)
+		}
+	}
+	for _, key := range []string{"internal/zz/alias.go:Aliased", "internal/zz/dot.go:Dotted"} {
+		if len(literals[key]) != 1 || literals[key][0] {
+			t.Errorf("%s: ChainCall literals %v, want one without Archive", key, literals[key])
+		}
+	}
+	retry := scanRetryCallers(t, root)
+	for _, key := range []string{"internal/zz/alias.go:Aliased", "internal/zz/dot.go:Dotted"} {
+		if retry[key] != 1 {
+			t.Errorf("%s: %d DoRetryOnce call(s) found, want 1 (all found: %v)", key, retry[key], retry)
 		}
 	}
 }

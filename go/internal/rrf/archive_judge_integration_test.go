@@ -172,4 +172,29 @@ func TestArchiveJudgeShowsItsDocumentsScopes(t *testing.T) {
 	if s := rec.Stats(); s.SkippedTenant != 1 {
 		t.Errorf("stats %+v, want one skipped for the tenant", s)
 	}
+
+	// A judged document without a known scope (#716 round 2, P8; the
+	// reviewer's H-1): the row would name fewer scopes than the prompt shows
+	// text of, so the call gets no call context and writes no row, though
+	// its other documents are the listed tenant's.
+	noScope := docsA[2]
+	noScope.Scope = ""
+	before = calls.Load()
+	if _, err := rrf.Rerank(caller, pool, bpool, nil, "rr-a1", backends.SensInternal, "Welcher Port?",
+		[]rrf.SearchResult{docsA[0], docsA[1], noScope}, "", adm); err != nil {
+		t.Fatalf("Rerank: %v", err)
+	}
+	settle()
+	if calls.Load() != before+1 {
+		t.Fatal("the backend got no call for the documents with one scope unknown")
+	}
+	if err := pool.QueryRow(ctx, `SELECT count(*)::int FROM context_call_archive`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 1 {
+		t.Errorf("%d rows, want no row for a judged document without a scope", n)
+	}
+	if s := rec.Stats(); s.SkippedNoContext != 1 || s.Recorded != 1 {
+		t.Errorf("stats %+v, want the call without a call context", s)
+	}
 }
