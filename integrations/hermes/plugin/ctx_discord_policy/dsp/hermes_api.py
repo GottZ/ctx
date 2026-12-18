@@ -1305,6 +1305,13 @@ def ships_file(*parts: str) -> bool:
     return bool(root) and root.joinpath(*parts).is_file()
 
 
+def ships_plugin_file(*parts: str) -> bool:
+    """:func:`ships_file` for a file of a plugin Hermes ships: ``parts`` relative to its bundled plugins folder where
+    Hermes finds it (:func:`bundled_plugins_dir`, ``HERMES_BUNDLED_PLUGINS`` included)."""
+    plugins = bundled_plugins_dir()
+    return plugins is not None and plugins.joinpath(*parts).is_file()
+
+
 # ── the settings page (dashboard backend) ────────────────────────────────────────────────────────────
 
 class SettingsNotStored(ConfigNotWritable):

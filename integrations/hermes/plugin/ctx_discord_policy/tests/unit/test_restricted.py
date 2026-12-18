@@ -1991,3 +1991,32 @@ def test_a_default_of_hermes_catalog_is_one_hermes_reads_as_a_default_on_some_re
     found = restricted.catalog_default("qqbot")
     assert (found is not None) is counts, found
     assert restricted.catalog_platform_default("qqbot") is None or "' platform'" not in entry
+
+
+def test_a_platform_adapter_hermes_ships_outside_its_project_folder_may_be_enabled(world, tmp_path, monkeypatch):
+    """The review bot's point 3 on PR #714 at 118a66f9: Hermes finds its shipped plugins in ``HERMES_BUNDLED_PLUGINS``
+    where that is set (a Nix wrapper, a packaged install), outside its project folder. The adapters a member profile
+    may enable are read there too, as Hermes' platform names and ``.env`` names already were; so is the file the
+    ``ambient_silence`` probe looks for. Red before: ``bundled_platform_plugins`` and the probe read
+    ``<project>/plugins`` only, and a member profile that enables a shipped adapter failed its check."""
+    from dsp import capabilities
+
+    project = tmp_path / "hermes-src"
+    (project / "plugins" / "platforms").mkdir(parents=True)                      # the project's own folder: empty
+    bundled = tmp_path / "store" / "plugins"
+    (bundled / "platforms" / "xmpp").mkdir(parents=True)
+    (bundled / "platforms" / "xmpp" / "__init__.py").write_text("", encoding="utf-8")
+    (bundled / "platforms" / "xmpp" / "plugin.yaml").write_text("name: xmpp-platform\nkind: platform\n",
+                                                                 encoding="utf-8")
+    (bundled / "platforms" / "discord").mkdir(parents=True)
+    (bundled / "platforms" / "discord" / "reply_policy.py").write_text("", encoding="utf-8")
+    monkeypatch.setattr(hermes_api, "project_root", lambda: project)
+    monkeypatch.setenv("HERMES_BUNDLED_PLUGINS", str(bundled))
+    assert restricted.bundled_platform_plugins() == {"platforms/xmpp", "xmpp-platform"}
+    assert capabilities.probe().ambient_silence is True
+    assert check(world).ok
+    config = world.read("members")
+    config["plugins"]["enabled"] = [*config["plugins"]["enabled"], "xmpp-platform", "platforms/xmpp"]
+    world.write("members", config)
+    result = check(world)
+    assert result.ok, result.problems

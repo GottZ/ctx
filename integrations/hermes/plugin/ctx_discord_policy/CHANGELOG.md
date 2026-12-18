@@ -106,6 +106,10 @@ Hermes main, 0.23.2 and 1.0.6 (executed).
   platform Hermes never installs. Where the plugin cannot read the running version, a version spec counts. The
   default plugins a member profile's plugins folder may hold count by the same reading of `default` (on any release:
   a home may hold what an earlier one installed), with tier and category compared exactly as Hermes compares them.
+- The platform adapters Hermes ships that a member profile may enable, and the file the `ambient_silence` probe looks
+  for, are read in Hermes' bundled plugins folder where Hermes finds it, `HERMES_BUNDLED_PLUGINS` included (a Nix
+  wrapper, a packaged install), as the platform names and their `.env` names already were. Before, they were read
+  beside Hermes' code only: there a member profile that enabled a shipped adapter failed its check.
 - The check reads four more names outside Hermes' published plugin API, all from `hermes_cli.left_core_migration`:
   `LEFT_CORE`, `feature_in_use`, `retired_platform_keys`, and its installer module `migrate` (the records it reads
   before it installs); the README lists them.

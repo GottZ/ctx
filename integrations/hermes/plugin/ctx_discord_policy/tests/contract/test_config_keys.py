@@ -453,6 +453,46 @@ def test_a_shipped_platform_adapter_may_be_enabled_by_the_names_hermes_gives_it(
     assert restricted.bundled_platform_plugins() == hermes_names(root)
 
 
+def _hermes_bundled_plugins_dir() -> Path:
+    """Hermes' own resolver of its shipped plugins folder (``plugin_identity.bundled_plugins_dir``; on 0.23.2
+    ``plugins.get_bundled_plugins_dir``)."""
+    try:
+        from hermes_cli.plugin_identity import bundled_plugins_dir
+    except ImportError:
+        from hermes_cli.plugins import get_bundled_plugins_dir as bundled_plugins_dir
+    return Path(bundled_plugins_dir())
+
+
+def test_a_platform_adapter_hermes_ships_outside_its_project_folder_is_found_where_hermes_finds_it(hermes, tmp_path,
+                                                                                                  monkeypatch):
+    """The review bot's point 3 on PR #714 at 118a66f9: with ``HERMES_BUNDLED_PLUGINS`` (a Nix wrapper, a packaged
+    install) Hermes finds its shipped plugins outside its project folder, and a member profile may name an adapter
+    there in ``plugins.enabled``. The check reads the adapters, and the file of its ``ambient_silence`` probe, where
+    Hermes' own resolver points. Red before: the project folder was read."""
+    import shutil
+
+    from dsp import capabilities
+    from dsp.managed import restricted
+
+    store = tmp_path / "store" / "plugins"
+    shutil.copytree(_hermes_bundled_plugins_dir() / "platforms", store / "platforms", symlinks=True)
+    (store / "platforms" / "xmpp").mkdir()
+    (store / "platforms" / "xmpp" / "__init__.py").write_text("", encoding="utf-8")
+    (store / "platforms" / "xmpp" / "plugin.yaml").write_text("name: xmpp-platform\nkind: platform\n",
+                                                               encoding="utf-8")
+    monkeypatch.setenv("HERMES_BUNDLED_PLUGINS", str(store))
+    assert _hermes_bundled_plugins_dir() == store                              # Hermes looks there now
+    from hermes_cli.plugins_manifest import parse_manifest_file
+
+    parsed = parse_manifest_file(store / "platforms" / "xmpp" / "plugin.yaml", store / "platforms" / "xmpp",
+                                 "bundled", "platforms")
+    assert {getattr(parsed, "key", "") or "platforms/xmpp", parsed.name} <= restricted.bundled_platform_plugins()
+    shipped_silence = (store / "platforms" / "discord" / "reply_policy.py").is_file()
+    assert capabilities.probe().ambient_silence is shipped_silence
+    shutil.rmtree(store / "platforms" / "discord")                             # gone from where Hermes looks
+    assert capabilities.probe().ambient_silence is False
+
+
 def test_hermes_speech_providers_are_reviewed_and_count_only_where_the_running_hermes_ships_them(hermes):
     """The providers ``stt.provider``/``tts.provider`` may name are exactly the tested Hermes' built-in ones, without
     a command: each one is on the plugin's reviewed list (a provider a newer Hermes adds turns this red until it is

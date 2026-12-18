@@ -105,19 +105,21 @@ class ProfileCheck:
 
 
 def bundled_platform_plugins() -> frozenset[str]:
-    """The entries of ``plugins.enabled`` that name a platform adapter Hermes ships (``plugins/platforms/<name>`` with a
-    manifest, ``hermes_api.plugin_manifest``: ``plugin.yaml``, else ``plugin.yml``), as Hermes names the plugin: its
+    """The entries of ``plugins.enabled`` that name a platform adapter Hermes ships (``platforms/<name>`` with a
+    manifest, ``hermes_api.plugin_manifest``: ``plugin.yaml``, else ``plugin.yml``, in Hermes' bundled plugins folder
+    where Hermes finds it, ``HERMES_BUNDLED_PLUGINS`` included: ``hermes_api.bundled_plugins_dir``), as Hermes names
+    the plugin: its
     registry key ``platforms/<name>`` and its manifest's ``name`` (the folder's name without one), read from the
     manifest as Hermes parses it (``hermes_cli/plugins_manifest.py:parse_manifest_file``: the whole file, Hermes'
     YAML loader, ``data.get("name", <folder>)``), whatever spelling the YAML uses. Hermes compares the entries exactly
     (``plugin_identity.plugin_listed``). A manifest the plugin cannot read or parse as a mapping leaves the folder out:
     Hermes loads no plugin from it either."""
-    root = hermes_api.project_root()
-    if root is None:
+    plugins = hermes_api.bundled_plugins_dir()
+    if plugins is None:
         return frozenset()
     names: set[str] = set()
     try:
-        folders = sorted(p for p in (root / "plugins" / "platforms").iterdir() if p.is_dir())
+        folders = sorted(p for p in (plugins / "platforms").iterdir() if p.is_dir())
     except OSError:
         folders = []
     for folder in folders:
