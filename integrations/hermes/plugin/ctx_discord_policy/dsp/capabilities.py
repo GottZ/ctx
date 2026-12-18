@@ -37,5 +37,5 @@ def probe() -> Capabilities:
         routes_follow_config=routes_live,
         mention_patterns="mention_patterns" in discord_keys,
         shared_session_channels="shared_session_channels" in discord_keys,
-        ambient_silence=hermes_api.ships_file("plugins", "platforms", "discord", "reply_policy.py"),
+        ambient_silence=hermes_api.ships_plugin_file("platforms", "discord", "reply_policy.py"),
     )

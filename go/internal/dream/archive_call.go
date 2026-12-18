@@ -2,8 +2,13 @@ package dream
 
 import (
 	"context"
+	"errors"
+	"log/slog"
 	"slices"
 	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/callarchive"
@@ -12,14 +17,14 @@ import (
 	"github.com/GottZ/ctx/internal/prompts"
 )
 
-// archiveCall puts the call context of one decide-family call into ctx
-// while the call archive records (issue #677): a fresh call id — stamped
-// into the llmlog row as metadata.call_id, the bridge from an archive row to
-// it —, the group of ctx (a decide series, a verdict pair), the prompt
-// identity, the prompt builder's inputs as the bench shims take them, the
-// build's nonce, the scopes whose content the prompt shows and the
-// sensitivity the chain resolves at. Off, it returns ctx as it is and costs
-// one atomic load.
+// archiveCall puts the call context of one dream call into ctx while the
+// call archive records (issues #677, #680): a fresh call id — stamped into
+// the llmlog row as metadata.call_id, the bridge from an archive row to it
+// —, the group of ctx (a decide series, a verdict pair, a retry series),
+// the prompt identity, the prompt builder's inputs as the bench shims take
+// them, the build's nonce ("" for a builder without one), the scopes whose
+// content the prompt shows and the sensitivity of the call. Off, it returns
+// ctx as it is and costs one atomic load.
 func archiveCall(ctx context.Context, pipeline string, prompt prompts.Identity, inputs any,
 	nonce string, scopes, blockIDs []string, required backends.Sensitivity, entry *llmlog.Entry,
 ) context.Context {
@@ -30,10 +35,13 @@ func archiveCall(ctx context.Context, pipeline string, prompt prompts.Identity, 
 	c.Group = callarchive.GroupFrom(ctx)
 	c.PromptID, c.PromptVersion, c.PromptVariant = prompt.ID, prompt.Version, prompt.Variant
 	c.Inputs = callarchive.MarshalInputs(inputs)
-	c.Nonces = []string{nonce}
+	if nonce != "" {
+		c.Nonces = []string{nonce}
+	}
 	c.Scopes = archiveScopes(scopes...)
 	c.BlockIDs = sortedSet(blockIDs...)
 	c.Sensitivity = string(required)
+	c.Own(ctx) // a request's caller, when a request makes the call (none today)
 	if entry.Metadata == nil {
 		entry.Metadata = map[string]any{}
 	}
@@ -127,6 +135,116 @@ type decideRecurrenceInputs struct {
 	TargetTitle string           `json:"target_title"`
 	TargetText  string           `json:"target_text"`
 	TitleSim    float64          `json:"title_sim"`
+}
+
+// evalInputs are the inputs of buildEvalPromptWith (BenchBuildEvalPrompt).
+type evalInputs struct {
+	Source     decideBlockInput   `json:"source"`
+	Candidates []decideBlockInput `json:"candidates"`
+}
+
+func evalInputsOf(source BlockInfo, candidates []BlockInfo) evalInputs {
+	in := evalInputs{Source: decideInput(source), Candidates: make([]decideBlockInput, len(candidates))}
+	for i, c := range candidates {
+		in.Candidates[i] = decideInput(c)
+	}
+	return in
+}
+
+// evalScopes are the scopes of the source and every candidate.
+func evalScopes(source BlockInfo, candidates []BlockInfo) []string {
+	s := []string{source.Scope}
+	for _, c := range candidates {
+		s = append(s, c.Scope)
+	}
+	return s
+}
+
+// keywordInputs are the inputs of buildKeywordPrompt (BenchBuildKeywordPrompt).
+type keywordInputs struct {
+	Title   string `json:"title"`
+	Content string `json:"content"`
+}
+
+// temporalReviewInputs are the fields of the block buildTemporalReviewPrompt
+// reads (BenchBuildTemporalReviewPrompt).
+type temporalReviewInputs struct {
+	Title     string    `json:"title"`
+	Content   string    `json:"content"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+// dailyInputs are the inputs of buildDailyPrompt and of the system prompt:
+// dailySynthesisPromptFor(Language), or the variant an attempt's row
+// picked. The language is not in the prompt identity: every language but
+// German sends the English body, which names the language (#716).
+type dailyInputs struct {
+	Language    string                    `json:"language"`
+	Date        string                    `json:"date"`
+	Decisions   []dailyDecisionStat       `json:"decisions,omitempty"`
+	DreamLinks  []dailyDreamLinkStat      `json:"dream_links,omitempty"`
+	StructLinks []dailyStructuralLinkStat `json:"structural_links,omitempty"`
+	NewBlocks   []dailyNewBlock           `json:"new_blocks,omitempty"`
+	GuardQueue  *dailyGuardStat           `json:"guard_queue,omitempty"`
+}
+
+// dailyReportOwner names the report's scope and the tenant it belongs to,
+// read now, as the owner of the daily report's call while the archive
+// records (#680): a day whose prompt shows no new block shows only the
+// scope's counts, and nothing else ties the row to its tenant
+// (callarchive.Call.Anchored; the writer checks that the scope still
+// belongs to that tenant). The report calls it before its first read of
+// the scope's data, so a scope that changes hands during the reads writes
+// no row (#716). It reads whether the archive records or not:
+// archive.record is hot, and a report whose call starts after it was
+// switched on must not go without its anchor (one indexed read per report).
+// A scope of no tenant, or a failed read, names the scope without a tenant:
+// the call is not anchored and writes no row (callarchive.Call.Anchored),
+// also on a day whose prompt shows new blocks. Those blocks anchor only
+// their titles; the counts beside them were read for a tenant nobody named,
+// and a scope that changed hands during the reads would give them, through
+// the next owner's blocks, to the next owner (#716 round 3).
+func dailyReportOwner(ctx context.Context, pool *pgxpool.Pool, scope string) context.Context {
+	// Bounded: a slow read costs the report at most this, and then only
+	// its archive row (the call goes on as it would without the archive).
+	lctx, cancel := context.WithTimeout(ctx, dailyOwnerTimeout)
+	defer cancel()
+	var tenant string
+	if err := pool.QueryRow(lctx, `SELECT tenant_id::text FROM context_tenant_scopes WHERE scope = $1`, scope).Scan(&tenant); err != nil {
+		tenant = ""
+		// A scope of no tenant is a state; a failed read loses a row the
+		// archive would have kept (counted as skipped_tenant), so say why.
+		if !errors.Is(err, pgx.ErrNoRows) && callarchive.Enabled() {
+			slog.Warn("dream: the daily report's scope tenant could not be read; its call writes no archive row",
+				"scope", scope, "error", err)
+		}
+	}
+	return callarchive.WithOwner(ctx, callarchive.Owner{Tenant: tenant, HomeScope: scope})
+}
+
+// dailyOwnerTimeout bounds dailyReportOwner's read.
+const dailyOwnerTimeout = 2 * time.Second
+
+// dailyBlockIDs are the ids of the new blocks whose titles the daily prompt
+// shows.
+func dailyBlockIDs(blocks []dailyNewBlock) []string {
+	ids := make([]string, len(blocks))
+	for i, b := range blocks {
+		ids[i] = b.ID
+	}
+	return ids
+}
+
+// dailyArchiveSensitivity is the sensitivity of a daily report's archive
+// row: the chain's constant internal (E6) or, above it, the most sensitive
+// title the prompt shows, with the scope's floor — a zero value counts as
+// credentials (backends.MaxSensitivity).
+func dailyArchiveSensitivity(r *Router, scope string, blocks []dailyNewBlock) backends.Sensitivity {
+	parts := []backends.Sensitivity{backends.SensInternal}
+	for _, b := range blocks {
+		parts = append(parts, r.FloorSens(b.Sensitivity, scope))
+	}
+	return backends.MaxSensitivity(parts...)
 }
 
 // guardVerdictInputs are the inputs of BenchBuildGuardVerdictUser.

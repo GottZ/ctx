@@ -72,15 +72,16 @@ def inspect(home: os.PathLike | str) -> tuple[str, Optional[str]]:
             return MISSING, None
         if not stat.S_ISDIR(st.st_mode):
             return BAD, f"{folder} is not a folder (a symbolic link or a file)"
-        entries = set(os.listdir(folder))
+        entries = _first_names(folder, 5)
         if entries != {".git"}:
             extra = sorted(entries - {".git"})
-            return BAD, (f"{folder} is not empty ({', '.join(extra[:3])}{', ...' if len(extra) > 3 else ''}): "
+            shown = ", ".join(hermes_api.shown(name) for name in extra[:3])
+            return BAD, (f"{folder} is not empty ({shown}{', ...' if len(extra) > 3 else ''}): "
                          "members' messages could reach it; empty it (or remove it, the next apply recreates it)"
                          if extra else f"{folder} lacks its empty git repository; remove the folder, the next apply "
                          "recreates it")
         git = folder / ".git"
-        if not _real_dir(git) or set(os.listdir(git)) != _GIT_ENTRIES:
+        if not _real_dir(git) or _first_names(git, len(_GIT_ENTRIES) + 1) != _GIT_ENTRIES:
             return BAD, (f"{git} is not the plugin's empty repository; remove the folder, the next apply "
                          "recreates it")
         head = git / "HEAD"
@@ -88,11 +89,23 @@ def inspect(home: os.PathLike | str) -> tuple[str, Optional[str]]:
         if st is None or not stat.S_ISREG(st.st_mode) or _head_text(head) != HEAD:
             return BAD, f"{head} was changed; remove the folder, the next apply recreates it"
         for name in ("objects", "refs"):
-            if not _real_dir(git / name) or os.listdir(git / name):
+            if not _real_dir(git / name) or _first_names(git / name, 1):
                 return BAD, f"{git / name} was changed; remove the folder, the next apply recreates it"
     except (OSError, ValueError) as exc:
         return BAD, f"{folder} cannot be read ({exc})"
     return OK, None
+
+
+def _first_names(folder: Path, most: int) -> set[str]:
+    """The names of the first ``most`` entries of ``folder`` (in the order the file system lists them): enough to tell
+    whether it holds what the plugin left there, without listing a folder someone filled without end."""
+    names: set[str] = set()
+    with os.scandir(folder) as entries:
+        for entry in entries:
+            names.add(entry.name)
+            if len(names) >= most:
+                break
+    return names
 
 
 def _head_text(head: Path) -> Optional[str]:

@@ -137,7 +137,8 @@ func Rerank(ctx context.Context, db *pgxpool.Pool, bpool *backends.Pool, quota *
 	for i, r := range docsToRerank {
 		blockIDs[i] = r.ID
 	}
-	system, user := buildRerankJudgePrompt(query, docsToRerank)
+	nonce := promptguard.NewNonce()
+	system, user := buildRerankJudgePromptWith(nonce, query, docsToRerank)
 
 	// Call the LLM over the synthesis chain (fail-open on any error).
 	resp, err := llm.ChainCall{
@@ -154,6 +155,10 @@ func Rerank(ctx context.Context, db *pgxpool.Pool, bpool *backends.Pool, quota *
 		APIKeyID:   apiKeyID, // T35b: foreground caller attribution
 		Quota:      quota,
 		QuotaScope: scope,
+		// The call archive (#680): the judged documents as the builder reads
+		// them, the nonce, and their scopes (the caller's home scope joins
+		// from the request's owner).
+		Archive: judgeArchive(nonce, query, docsToRerank),
 	}.Do(ctx, db, adm)
 	if err != nil {
 		slog.Warn("rerank: LLM call failed, returning original order", "error", err)
@@ -212,8 +217,13 @@ func truncRunes(s string, n int) string {
 // against the original text and not against a CGJ-inflated one, and no later
 // step can rejoin a control token across the cut.
 func buildRerankJudgePrompt(query string, docsToRerank []SearchResult) (system, user string) {
-	nonce := promptguard.NewNonce()
+	return buildRerankJudgePromptWith(promptguard.NewNonce(), query, docsToRerank)
+}
 
+// buildRerankJudgePromptWith is buildRerankJudgePrompt with the nonce handed
+// in: a pure function of its arguments, which the call archive keeps as the
+// call's inputs (#680) so a later build renders the same prompt.
+func buildRerankJudgePromptWith(nonce, query string, docsToRerank []SearchResult) (system, user string) {
 	var sb strings.Builder
 	sb.WriteString("Query: ")
 	sb.WriteString(promptguard.GuardLine(query))

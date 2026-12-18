@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/GottZ/ctx/internal/backends"
+	"github.com/GottZ/ctx/internal/callarchive"
 	"github.com/GottZ/ctx/internal/llm"
 	"github.com/GottZ/ctx/internal/llmlog"
 	"github.com/GottZ/ctx/internal/promptguard"
@@ -161,6 +162,7 @@ var ErrOutputCapHit = errors.New("dream: eval output cap hit")
 // re-planning, so the retry isolates the cap as the single variable.
 type evalRequest struct {
 	system, user string
+	nonce        string
 	blockIDs     []string
 	required     backends.Sensitivity
 	source       BlockInfo
@@ -239,6 +241,8 @@ func evaluateRelationships(ctx context.Context, pool *pgxpool.Pool, r *Router, o
 	}
 
 	req := buildEvalRequest(source, candidates, capped)
+	// The call and its cap retry are one group in the call archive (#680).
+	ctx = archiveSeries(ctx)
 
 	res := evalAttempt(ctx, pool, r, req, opts, false)
 	if !res.capHit {
@@ -288,7 +292,8 @@ func foldSensitivity(source BlockInfo, candidates []BlockInfo) backends.Sensitiv
 }
 
 func buildEvalRequest(source BlockInfo, candidates []BlockInfo, capped int) *evalRequest {
-	system, user := buildEvalPrompt(source, candidates)
+	nonce := promptguard.NewNonce()
+	system, user := buildEvalPromptWith(nonce, source, candidates)
 	blockIDs := make([]string, 0, 1+len(candidates))
 	blockIDs = append(blockIDs, source.ID)
 	sensParts := make([]backends.Sensitivity, 0, 1+len(candidates))
@@ -300,7 +305,7 @@ func buildEvalRequest(source BlockInfo, candidates []BlockInfo, capped int) *eva
 		candidateIDs[c.ID] = true
 	}
 	return &evalRequest{
-		system: system, user: user,
+		system: system, user: user, nonce: nonce,
 		blockIDs:     blockIDs,
 		required:     backends.MaxSensitivity(sensParts...),
 		source:       source,
@@ -336,6 +341,10 @@ func evalAttempt(ctx context.Context, pool *pgxpool.Pool, r *Router, req *evalRe
 		entry.Metadata["cap_retry"] = true
 	}
 	defer func() { llmlog.Record(pool, entry.Slimmed(r.Devmode)) }()
+	if callarchive.Enabled() { // the inputs' copy only while the archive records
+		ctx = archiveCall(ctx, "dream-eval", promptEval, evalInputsOf(req.source, req.candidates),
+			req.nonce, evalScopes(req.source, req.candidates), req.blockIDs, req.required, entry)
+	}
 
 	start := time.Now()
 	resp, served, attempts, err := r.chat(ctx, backends.RoleDream, req.required,
@@ -618,8 +627,13 @@ func capHit(entry *llmlog.Entry, resp *llm.ChatResponse, opts llm.Options) bool 
 // re-checks them against the candidate set anyway (filterValidCandidates) —
 // the guard reduces the surface, that filter is the defence.
 func buildEvalPrompt(source BlockInfo, candidates []BlockInfo) (system, user string) {
-	nonce := promptguard.NewNonce()
+	return buildEvalPromptWith(promptguard.NewNonce(), source, candidates)
+}
 
+// buildEvalPromptWith is buildEvalPrompt with the nonce handed in: a pure
+// function of its arguments, which the call archive keeps as the call's
+// inputs (#680).
+func buildEvalPromptWith(nonce string, source BlockInfo, candidates []BlockInfo) (system, user string) {
 	var b strings.Builder
 	b.WriteString("<source>\n")
 	fmt.Fprintf(&b, "ID: %s\nTitle: %s\nCategory: %s\nUpdated: %s\n",

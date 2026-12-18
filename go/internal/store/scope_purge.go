@@ -68,7 +68,12 @@ import (
 // 'purge') records the filter and the counts, stamped with the caller's actor
 // and request id; metadata.tenant_id is the scope's owner, so the tenant-admin
 // sees its own purges on GET /api/audit. The audit insert fails ⇒ nothing is
-// deleted.
+// deleted. A run without a filter writes it even when it counted nothing:
+// a scope without blocks and blobs can still hold call archive rows without
+// block ids (#680), which such a run deletes, and the row is the mark the
+// call archive's writer reads (HoldArchiveScopes): a row without block
+// ids that began before the run's as_of and reaches the writer after it is
+// not written.
 
 // PurgeFilter narrows a scope purge. Every set field narrows (AND); the zero
 // value drains the scope.
@@ -123,6 +128,12 @@ type PurgeCounts struct {
 	// DerivedChildren: derivatives below matched blocks. The cascade would
 	// take them with their parent, so a run refuses while it is not 0.
 	DerivedChildren int64 `json:"derived_children"`
+	// CallArchive: the scope's call archive rows without block ids (a
+	// query's translation, a daily report of counts, #680) that the run
+	// deletes; always 0 for a filtered purge. The rows that show a block
+	// the run deletes go with that block and are not counted here. The
+	// confirm stays bound to Blocks.
+	CallArchive int64 `json:"call_archive"`
 }
 
 // PurgeDeleted is what a run removed.
@@ -132,8 +143,8 @@ type PurgeDeleted struct {
 	Blobs      int64 `json:"blobs"`
 	// CallArchive: rows of the call archive (migration 204) that showed a
 	// block the run deleted — whatever scope the row names, taken with the
-	// block in its batch (deleteArchiveOfBlocks) — and rows of the scope
-	// without block ids (purgeCallArchive).
+	// block in its batch (deleteArchiveOfBlocks) — and, without a filter,
+	// the rows of the scope without block ids (purgeCallArchive).
 	CallArchive int64 `json:"call_archive"`
 }
 
@@ -266,6 +277,9 @@ func PurgeScope(ctx context.Context, pool *pgxpool.Pool, q PurgeQuery) (*PurgeRe
 			Scan(&c.Blobs); err != nil {
 			return nil, fmt.Errorf("store: purge count blobs: %w", err)
 		}
+		if c.CallArchive, err = countCallArchiveWithoutBlocks(ctx, pool, q.Scope, res.AsOf); err != nil {
+			return nil, err
+		}
 	}
 	if res.DryRun {
 		return res, nil
@@ -279,7 +293,11 @@ func PurgeScope(ctx context.Context, pool *pgxpool.Pool, q PurgeQuery) (*PurgeRe
 	if c.DerivedChildren > 0 {
 		return res, ErrPurgeDerivedChild
 	}
-	if c.Blocks == 0 && c.Blobs == 0 {
+	// A filtered purge with no block to delete has nothing to do. A purge
+	// of the whole scope goes on: it deletes the scope's archive rows
+	// without block ids, whether or not it counted any, and its audit row
+	// marks the cutoff for the rows still on their way to the writer.
+	if !unfiltered && c.Blocks == 0 && c.Blobs == 0 {
 		res.Deleted = &PurgeDeleted{}
 		return res, nil
 	}
@@ -314,7 +332,15 @@ func PurgeScope(ctx context.Context, pool *pgxpool.Pool, q PurgeQuery) (*PurgeRe
 		}
 		del.Blobs = n
 	}
-	n, err := purgeCallArchive(ctx, pool, q.Scope, res.AsOf)
+	if unfiltered {
+		// The inserts of archive rows without block ids that hold the
+		// scope's gate commit before the pass below reads the table.
+		if err := waitArchiveScope(ctx, pool, q.Scope); err != nil {
+			res.Deleted = del
+			return res, err
+		}
+	}
+	n, err := purgeCallArchive(ctx, pool, q.Scope, res.AsOf, unfiltered)
 	del.CallArchive += n
 	res.Deleted = del
 	if err != nil {

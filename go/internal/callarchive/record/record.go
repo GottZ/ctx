@@ -16,7 +16,10 @@
 //     credentials).
 //   - Only when every scope of the call belongs to an active tenant that
 //     archive.tenants lists and that has not opted out (archive.opt_out in
-//     _global or in one of its scopes). The writer decides this per row at
+//     _global or in one of its scopes), and the call is anchored to the
+//     tenants of its scopes: by the blocks its prompt shows, or by the
+//     caller's home scope still belonging to the caller's tenant
+//     (callarchive.Call.Anchored). The writer decides this per row at
 //     the insert, under the tenant's run gate (store.HoldRunTenant) that a
 //     tenant's delete takes exclusively before it drains the archive — never
 //     from the settings of the run that made the call.
@@ -160,6 +163,12 @@ type Recorder struct {
 	running int
 	pending atomic.Int64
 
+	// now is the recorder's clock for an attempt's start and duration
+	// (time.Now; a test sets a clock off the database's), and dbClock maps
+	// it onto the database's for the writer.
+	now     func() time.Time
+	dbClock dbClock
+
 	jmu    sync.Mutex
 	jstats janitorStats
 	// janitorRun serializes janitor runs; chunkCache holds the per-pipeline
@@ -191,7 +200,7 @@ func New(opts Options) *Recorder {
 		// Only invalid options fail here; the options above are constant.
 		panic("record: zstd encoder: " + err.Error())
 	}
-	r := &Recorder{opts: opts, enc: enc}
+	r := &Recorder{opts: opts, enc: enc, now: time.Now}
 	r.account.limit = opts.AccountBytes
 	r.budget.base = map[string]int64{}
 	r.budget.since = map[string]int64{}
@@ -288,7 +297,9 @@ func (r *Recorder) Begin(ctx context.Context, wire httpx.Wire, path string, body
 		r.cnt.skippedSensitivity.Add(1)
 		return nil
 	}
-	if len(call.Scopes) == 0 || r.knownOff(call.Scopes, pol) {
+	// A call no block and no caller ties to its tenants writes no row
+	// (callarchive.Call.Anchored, #698 point 11).
+	if len(call.Scopes) == 0 || !call.Anchored() || r.knownOff(call.Scopes, pol) {
 		r.cnt.skippedTenant.Add(1)
 		return nil
 	}
@@ -305,7 +316,7 @@ func (r *Recorder) Begin(ctx context.Context, wire httpx.Wire, path string, body
 		return nil
 	}
 	a := &tapAttempt{r: r, row: &row{
-		call: call, wire: string(wire), path: path, req: body, booked: n, start: time.Now(),
+		call: call, wire: string(wire), path: path, req: body, booked: n, start: r.now(),
 	}}
 	if att := callarchive.AttemptFrom(ctx); att != nil {
 		a.row.att = att
@@ -375,7 +386,7 @@ func (a *tapAttempt) Failed(kind string) {
 	}
 	a.done = true
 	a.row.errClass = kind
-	a.row.dur = time.Since(a.row.start)
+	a.row.dur = a.r.now().Sub(a.row.start)
 	a.finish()
 }
 
@@ -488,7 +499,7 @@ func (a *tapAttempt) Done(read int64, complete bool) {
 		return
 	}
 	a.done = true
-	a.row.dur = time.Since(a.row.start)
+	a.row.dur = a.r.now().Sub(a.row.start)
 	a.row.complete = complete && !a.teeOff && int64(len(a.row.resp)) == read
 	a.finish()
 }

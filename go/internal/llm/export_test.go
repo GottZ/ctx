@@ -2,6 +2,7 @@ package llm
 
 import (
 	"context"
+	"fmt"
 	"time"
 )
 
@@ -28,3 +29,23 @@ func DayDatesForTest(s string) []time.Time {
 // year may name as a window's edge (maxYearsAhead) to the external test that
 // holds the years of a year edge against the write side's window.
 const MaxYearsAheadForTest = maxYearsAhead
+
+// TemporalSystemForTest is the temporal normalisation's system prompt for
+// now (NormalizeTemporal's builder), for the call archive's tests (#680):
+// the archived inputs render the prompt the call sent.
+func TemporalSystemForTest(now time.Time) string {
+	return fmt.Sprintf(temporalPromptTemplate, buildCalendar(now))
+}
+
+// RenderSynthesisForTest renders a synthesis prompt with the body of
+// settings' prompt version from archived inputs (buildPromptWith, #680).
+func RenderSynthesisForTest(s SynthesisSettings, nonce string, now time.Time, query string, sources []Source, dates []TemporalDate, cut int) (system, user string) {
+	body, _ := selectSystemPrompt(s)
+	return buildPromptWith(synthesisVariant{body: body}, nonce, now, query, sources, dates, cut)
+}
+
+// ClassifyPromptForTest is the audit question's prompt (classifySystemPrompt
+// and buildClassifyUser) for the call archive's tests (#680).
+func ClassifyPromptForTest(question, title, content string) (system, user string) {
+	return classifySystemPrompt, buildClassifyUser(question, title, content)
+}

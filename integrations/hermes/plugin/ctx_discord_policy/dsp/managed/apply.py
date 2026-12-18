@@ -16,7 +16,8 @@ Order of one :func:`apply`:
    whose former profile fails stays out while it fails (until the restart, or a later run that finds it passing).
 
 A member or operators' profile that cannot be prepared (its file unreadable, a value the plugin cannot write
-around, such as ``approvals: off``, or a member profile's working directory that cannot be created) is not
+around, such as ``approvals: off``, a member profile's working directory that cannot be created, a member profile's
+home that the check cannot look at, ``restricted.home_blocked``, or any error while it is read or checked) is not
 written: the servers that use it are not let in and no new route leads there, while the run goes on, so the
 default profile's file can always take members out. Where the run cannot go on (a new or changed route into a
 member profile that fails its check is refused; a member or operators' profile's write fails or does not read
@@ -51,7 +52,7 @@ from .desired import (PLUGINS_OFF_KEY, TOOLSETS_OFF_KEY, Desired, FileWish, Serv
 from .liveness import GatewayStart, gateway_start, in_force, retired_targets, routed_profiles, still_routed
 from .reconcile import Change, _lists, _record_path, own_routes, reconcile, verify
 from .restricted import (ProfileCheck, bundled_platform_plugins, check as check_profile, check_with_config,
-                         defaults_to_turn_off, toolsets_off_form_problem, toolsets_to_disable)
+                         defaults_to_turn_off, home_blocked, toolsets_off_form_problem, toolsets_to_disable)
 
 BACKFILL_ENV = "DISCORD_HISTORY_BACKFILL"
 # Environment variables that win over config.yaml for the keys the plugin writes (``adapter.py:_gate_raw``,
@@ -92,6 +93,8 @@ class Report:
     # the plugin did not write, or DISCORD_ALLOWED_ROLES): server -> those roles. From the file, not the ledger.
     allowlisted: dict[str, list[str]] = field(default_factory=dict)
     written: list[str] = field(default_factory=list)       # profiles whose config.yaml was written
+    # the plugin version installed beside the running code when it differs from the running one (:func:`version_note`)
+    installed_version: Optional[str] = None
     restart_needed: bool = False
     dry_run: bool = False
     checks: dict[str, ProfileCheck] = field(default_factory=dict)
@@ -99,6 +102,32 @@ class Report:
 
     def lines(self) -> list[str]:
         return [c.line() for c in self.changes]
+
+
+# The plugin's folder: ``plugin.yaml`` beside the code this process runs (``dsp/managed/apply.py`` is two folders down).
+PLUGIN_ROOT = Path(__file__).parents[2]
+
+
+def installed_version() -> Optional[str]:
+    """The plugin version installed where the code this process runs was loaded from: ``version`` of the
+    ``plugin.yaml`` beside it, as it is on disk now (a docs test pins it to ``__version__`` in every release; the path
+    is the one the process imported, so a folder an update replaced or a link it points elsewhere is read anew). A
+    process that loaded the plugin before an update runs the old code with the new one on disk; a new process (the
+    CLI, the gateway after a restart) loads what this reads. None where it cannot be read."""
+    try:
+        data = hermes_api.yaml_mapping(hermes_api.read_small(PLUGIN_ROOT / "plugin.yaml"))
+    except (OSError, ValueError):
+        return None
+    value = data.get("version") if data is not None else None
+    return str(value).strip() or None if value is not None else None
+
+
+def version_note(running: str, installed: str) -> str:
+    """What an apply in a process that runs version ``running`` says while ``installed`` is on disk."""
+    return (f"this process runs plugin version {running}, {installed} is installed: an apply here runs {running}'s "
+            f"code, and after the restart {installed} takes no member out when their profile loses the plugin until it "
+            "has applied. Fix what `hermes ctx-discord-policy check-profile` finds, then restart the gateway, then "
+            "apply")
 
 
 def _merge(wishes: list[FileWish]) -> dict[str, FileWish]:
@@ -358,6 +387,14 @@ def apply(desired: Desired, *, root: Optional[Path] = None, dry_run: bool = Fals
     root = Path(root) if root is not None else hermes_api.default_root()
     now = now or hermes_api.now
     report = Report(dry_run=dry_run)
+    installed = installed_version()
+    if installed is not None and installed != __version__:
+        # An update after this process loaded the plugin (the gateway, before its restart): the run goes ahead, so an
+        # operator's change takes effect now, and stamps the running version (whose check runs in this process until
+        # the restart); after the restart the installed version's check waits for its own apply. Said first: /policy
+        # shows the first notes of a report.
+        report.installed_version = installed
+        report.notes.append(version_note(__version__, installed))
     if not dry_run:
         system = hermes_api.managed_system()
         if system:
@@ -404,20 +441,46 @@ def apply(desired: Desired, *, root: Optional[Path] = None, dry_run: bool = Fals
                 continue
             home = hermes_api.profile_home(profile, root)
             try:
+                blocked = home_blocked(home) if is_member else []
+            except Exception as exc:  # noqa: BLE001 -- fail closed for the profile, not for the whole run
+                blocked = [f"its home cannot be looked at ({type(exc).__name__}: {hermes_api.shown(exc)})"]
+            if blocked:
+                # Hermes' reader of the file, and the check, would wait on it, or walk or expand without a bound (a FIFO,
+                # a tree beyond what the check looks at, a file too large): nothing of the profile is read. Whatever
+                # fails while one profile is read or checked fails that profile only, and the run goes on, so the
+                # default profile's file can still take members out (a pause, a removal).
+                unprepared[profile] = "; ".join(blocked)
+                report.problems.append(f"profile {profile!r}: {unprepared[profile]}; nothing written there, the "
+                                       "servers that use it are not let in and no new route leads there")
+                checks[profile] = ProfileCheck(profile, tuple(blocked))
+                continue
+            try:
                 path_exists = hermes_api.config_path(home).is_file()
                 doc = hermes_api.read_config_raw(home)
                 entry = copy.deepcopy(ledger_mod.file_entry(work, profile))
                 wish = _member_wish(profile, home, doc, entry) if is_member else owner_wishes[profile]
                 changes = reconcile(doc, entry, wish)
-            except (hermes_api.ConfigNotWritable, ValueError, OSError) as exc:   # docpath.Conflict: a ValueError
-                why = f"config.yaml cannot be prepared: {exc}"
+            except Exception as exc:  # noqa: BLE001 -- fail closed for the profile, not for the whole run
+                # docpath.Conflict is a ValueError; anything else (a failure of Hermes' reader or resolver) is named
+                why = (f"config.yaml cannot be prepared: {hermes_api.shown(exc)}"
+                       if isinstance(exc, (hermes_api.ConfigNotWritable, ValueError, OSError))
+                       else f"config.yaml cannot be prepared ({type(exc).__name__}: {hermes_api.shown(exc)})")
                 unprepared[profile] = why
                 report.problems.append(f"profile {profile!r}: {why}; nothing written there, the servers that use "
                                        "it are not let in and no new route leads there")
                 if is_member:
                     checks[profile] = ProfileCheck(profile, (why,))
                 continue
-            if is_member and workspace.inspect(home)[0] == workspace.MISSING:
+            try:
+                missing = is_member and workspace.inspect(home)[0] == workspace.MISSING
+            except Exception as exc:  # noqa: BLE001 -- fail closed for the profile, not for the whole run
+                why = f"its working directory cannot be looked at ({type(exc).__name__}: {hermes_api.shown(exc)})"
+                unprepared[profile] = why
+                report.problems.append(f"profile {profile!r}: {why}; nothing written there, the servers that use it "
+                                       "are not let in and no new route leads there")
+                checks[profile] = ProfileCheck(profile, (why,))
+                continue
+            if missing:
                 # The working directory comes before the file that names it and before anything is decided: a run
                 # that writes creates it now, claimed in the ledger first. One that cannot be created leaves the
                 # profile unprepared like an unreadable file, and the run goes on, so the default profile's file can
@@ -441,7 +504,6 @@ def apply(desired: Desired, *, root: Optional[Path] = None, dry_run: bool = Fals
                 changes.append(Change(profile, "workspace", "mkdir", after=workspace.path(home)))
             work["files"][profile] = entry
             if is_member:
-                prepared = hermes_api.to_plain(doc) if (path_exists or changes) else None
                 # The same composition as the check everywhere else (the file as written and as Hermes loads it,
                 # the .env, the home), of the file this run writes: Hermes' resolver is asked about the prepared
                 # data (pending), not the old file on disk, so a server is let in (step 2) and a route written (step
@@ -449,6 +511,7 @@ def apply(desired: Desired, *, root: Optional[Path] = None, dry_run: bool = Fals
                 # directory and counts a missing one as created.
                 written = any(c.key != "workspace" for c in changes)
                 try:
+                    prepared = hermes_api.to_plain(doc) if (path_exists or changes) else None
                     checks[profile] = check_with_config(profile, home, prepared, unlocked=desired.unlocked,
                                                         platform_plugins=platform_plugins, pending=written,
                                                         workspace_pending=profile in workspaces)
@@ -705,7 +768,9 @@ def apply(desired: Desired, *, root: Optional[Path] = None, dry_run: bool = Fals
             work["routes_removed_at"] = stamp
         work["let_in"] = sorted(admitted)
         # A run of this version went through: the withdrawal of dsp.managed.withdraw may act from now on. A server
-        # it withdrew that this run lets in again, or that is no longer configured, leaves its record.
+        # it withdrew that this run lets in again, or that is no longer configured, leaves its record. The running
+        # version, also where another is installed (report.installed_version): its check runs here until the restart;
+        # the installed version's code has not applied, so its check must not act on this run.
         work[ledger_mod.ARMED_AFTER] = {"version": __version__, "at": stamp}
         configured = {s.guild_id for s in desired.servers}
         withdrawn = {g: r for g, r in ledger_mod.withdrawn(work).items() if g in configured and g not in admitted}
@@ -943,7 +1008,8 @@ def _failed_check(name: str, exc: Exception) -> ProfileCheck:
     """A member-profile check that ended in an error (a folder of the profile's home that cannot be read, say)
     counts as failed for that profile: its servers stay out and no new route leads there, while the run goes on, so
     the default profile's file can still take members out."""
-    return ProfileCheck(name, (f"the check could not be completed ({type(exc).__name__}: {exc})",))
+    return ProfileCheck(name, (f"the check could not be completed ({type(exc).__name__}: "
+                               f"{hermes_api.shown(exc)})",))
 
 
 def _to_create(home: Path) -> list[str]:
