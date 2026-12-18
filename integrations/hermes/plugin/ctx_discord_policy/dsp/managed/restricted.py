@@ -239,27 +239,27 @@ def catalog_platform_default(name: str) -> Optional[str]:
 def catalog_default(name: str) -> Optional[tuple[str, str]]:
     """``(repository, category)`` Hermes' shipped plugin catalog names for ``name`` when its entry marks ``name`` a
     default, else None. Read as a file (``<Hermes>/plugin-catalog/<name>.yaml``, what Hermes falls back to without
-    its live catalog): ``name`` as written there, ``default:`` set (``true`` or a version range: whether this Hermes
-    release installs it, and whether its core still ships a platform, is Hermes' to judge when it installs,
-    ``hermes_cli/default_plugins.py:_filter_defaults``; the check asks only whether Hermes' catalog makes the name a
-    default at all) and a tier Hermes installs by default (:data:`DEFAULT_TIERS`). None without Hermes or without its
-    shipped catalog (a Hermes installed without ``plugin-catalog/``: no default counts then), for a name the catalog
-    does not list so, and for an entry the plugin cannot read. ``name`` must be a catalog name
-    (:data:`_PLUGIN_NAME`)."""
+    its live catalog), its fields as Hermes' ``entry_from_mapping`` takes them: ``name`` exactly as written there, ``default``
+    one Hermes reads as a default on some release (``hermes_api.catalog_default_written``: ``true`` or a version spec;
+    whether this Hermes release installs it, and whether its core still ships a platform, is Hermes' to judge when it
+    installs, ``hermes_cli/default_plugins.py:_filter_defaults``, and a home may hold what an earlier release installed:
+    the check asks only whether Hermes' catalog makes the name a default at all), a tier Hermes installs by default
+    (:data:`DEFAULT_TIERS`, ``str(tier or "community")``), and the category ``str(category or "desktop")``, both
+    compared as written. None without Hermes or without its shipped catalog (a Hermes installed without
+    ``plugin-catalog/``: no default counts then), for a name the catalog does not list so, and for an entry the plugin
+    cannot read. ``name`` must be a catalog name (:data:`_PLUGIN_NAME`)."""
     root = hermes_api.project_root()
     if root is None or not _PLUGIN_NAME.fullmatch(name):
         return None
     data = hermes_api.read_yaml_cached(root / "plugin-catalog" / f"{name}.yaml", limit=hermes_api.SMALL_FILE_LIMIT)
-    if not data or str(data.get("name") or "").strip() != name \
-            or str(data.get("tier") or "").strip() not in DEFAULT_TIERS:
+    if not data or str(data.get("name") or "") != name or str(data.get("tier") or "community") not in DEFAULT_TIERS:
         return None
-    default = data.get("default")
-    if default is not True and not (isinstance(default, str) and default.strip()):
+    if not hermes_api.catalog_default_written(data.get("default")):
         return None
-    repo, category = data.get("repo"), data.get("category")
+    repo = data.get("repo")
     if not (isinstance(repo, str) and repo.strip()):
         return None
-    return repo.strip(), category.strip() if isinstance(category, str) else ""
+    return repo.strip(), str(data.get("category") or "desktop")
 
 
 def _install_records(home: Path) -> dict[str, Any]:

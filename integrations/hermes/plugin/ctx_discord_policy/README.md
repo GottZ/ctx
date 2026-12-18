@@ -169,7 +169,8 @@ adds keeps member profiles closed until it is classified. A profile passes only 
 
 **Default platform plugins.** A plugin folder counts as one of the platform plugins Hermes installs by default only
 when Hermes' own shipped plugin catalog (`plugin-catalog/<name>.yaml` of the running Hermes, read as a file) makes it
-a platform default (`category: platform`, `default:` set, tier official or verified), Hermes' install record in the
+a platform default (`category: platform`, a `default` Hermes reads as one on some release: `true` or a version spec
+such as `">=0.24.0"`; tier official or verified), Hermes' install record in the
 profile's plugins folder names that catalog entry, its repository and a catalog pin (an install with `--ref` off the
 pin records none; Hermes' default installer always installs at the pin), and its manifest is a quiet platform plugin
 (it declares no tools, hooks or middleware). A name only the profile itself lists in `_default_plugins_installed`, or
@@ -994,6 +995,8 @@ the plugin").
     which Hermes 1.0.1 and newer do not write in the process that applied ("Holds without the plugin"). Hermes'
     writer does there what it does for its own copies (it moves older backup files of the profile into
     `backups/config/` and keeps the newest copies); the plugin writes nothing else there.
+  On Hermes 0.23.2 an eighteenth: `hermes_cli.version_info.hermes_user_agent` (the running version, against which a
+  catalog default's version spec is judged), which Hermes publishes from 1.0.4 on.
 - **Writes:** the `config.yaml` keys above, the plugin's own settings among them
   (`plugins.entries.ctx_discord_policy.settings.*` in the default profile's `config.yaml`, from the settings
   page), each file it writes left readable by its owner only; in each member profile's home its working directory
