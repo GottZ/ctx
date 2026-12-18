@@ -221,23 +221,19 @@ func scanRetryCallers(t *testing.T, root string) map[string]int {
 		rel = filepath.ToSlash(rel)
 		named, dot := fileImports(f)
 		dotHTTPX := slices.Contains(dot, "internal/httpx")
-		for _, decl := range f.Decls {
-			fd, ok := decl.(*ast.FuncDecl)
-			if !ok || fd.Body == nil {
-				continue
-			}
+		for _, b := range fileBodies(f) {
 			// A selector's name is no unqualified reference.
 			notRef := map[*ast.Ident]bool{}
-			ast.Inspect(fd.Body, func(n ast.Node) bool {
+			ast.Inspect(b.node, func(n ast.Node) bool {
 				switch v := n.(type) {
 				case *ast.SelectorExpr:
 					notRef[v.Sel] = true
 					if x, ok := v.X.(*ast.Ident); ok && v.Sel.Name == "DoRetryOnce" && named[x.Name] == "internal/httpx" {
-						found[rel+":"+funcName(fd)]++
+						found[rel+":"+b.name]++
 					}
 				case *ast.Ident:
 					if dotHTTPX && !notRef[v] && v.Name == "DoRetryOnce" {
-						found[rel+":"+funcName(fd)]++
+						found[rel+":"+b.name]++
 					}
 				}
 				return true
@@ -249,6 +245,59 @@ func scanRetryCallers(t *testing.T, root string) map[string]int {
 		t.Fatal(err)
 	}
 	return found
+}
+
+// censusBody is a function of a file the census reads: a declaration's
+// body, or the value of a package-level variable (a test seam such as
+// handler's chatProbe, or a function literal).
+type censusBody struct {
+	name string
+	node ast.Node
+}
+
+// fileBodies are the file's functions: its declarations and the values of
+// its package-level variables.
+func fileBodies(f *ast.File) []censusBody {
+	var bodies []censusBody
+	for _, decl := range f.Decls {
+		switch dd := decl.(type) {
+		case *ast.FuncDecl:
+			if dd.Body != nil {
+				bodies = append(bodies, censusBody{funcName(dd), dd.Body})
+			}
+		case *ast.GenDecl:
+			for _, spec := range dd.Specs {
+				vs, ok := spec.(*ast.ValueSpec)
+				if !ok {
+					continue
+				}
+				for i, v := range vs.Values {
+					if i < len(vs.Names) {
+						bodies = append(bodies, censusBody{vs.Names[i].Name, v})
+					}
+				}
+			}
+		}
+	}
+	return bodies
+}
+
+// elementType is the element type of a slice, array or map literal's type
+// (a pointer element unwrapped), nil for any other.
+func elementType(e ast.Expr) ast.Expr {
+	var elt ast.Expr
+	switch v := e.(type) {
+	case *ast.ArrayType:
+		elt = v.Elt
+	case *ast.MapType:
+		elt = v.Value
+	default:
+		return nil
+	}
+	if p, ok := elt.(*ast.StarExpr); ok {
+		elt = p.X
+	}
+	return elt
 }
 
 // censusModule is the module's path; the census reads the imports of the
@@ -388,39 +437,14 @@ func scanSites(t *testing.T, root string) (found, constructors map[string]int, l
 				ownLit[n] = true
 			}
 		}
-		// The functions of the file: its declarations and the function
-		// values of its package-level variables (a test seam such as
-		// handler's chatProbe).
-		type body struct {
-			name string
-			node ast.Node
-		}
-		var bodies []body
-		for _, decl := range f.Decls {
-			switch dd := decl.(type) {
-			case *ast.FuncDecl:
-				if dd.Body != nil {
-					bodies = append(bodies, body{funcName(dd), dd.Body})
-				}
-			case *ast.GenDecl:
-				for _, spec := range dd.Specs {
-					vs, ok := spec.(*ast.ValueSpec)
-					if !ok {
-						continue
-					}
-					for i, v := range vs.Values {
-						if i < len(vs.Names) {
-							bodies = append(bodies, body{vs.Names[i].Name, v})
-						}
-					}
-				}
-			}
-		}
-		for _, b := range bodies {
+		for _, b := range fileBodies(f) {
 			key := rel + ":" + b.name
 			// Identifiers that are a selector's name or a literal's key are
 			// no reference to a package-level entry point.
 			notRef := map[*ast.Ident]bool{}
+			// Literals whose type an enclosing slice, array or map literal
+			// of ChainCall elides ([]llm.ChainCall{{…}}).
+			elided := map[*ast.CompositeLit]bool{}
 			ast.Inspect(b.node, func(n ast.Node) bool {
 				switch v := n.(type) {
 				case *ast.KeyValueExpr:
@@ -428,7 +452,20 @@ func scanSites(t *testing.T, root string) (found, constructors map[string]int, l
 						notRef[id] = true
 					}
 				case *ast.CompositeLit:
-					if isChainLiteral(v.Type, ownLit, named) {
+					if elt := elementType(v.Type); elt != nil && isChainLiteral(elt, ownLit, named) {
+						for _, e := range v.Elts {
+							if kv, ok := e.(*ast.KeyValueExpr); ok {
+								e = kv.Value
+							}
+							if u, ok := e.(*ast.UnaryExpr); ok {
+								e = u.X
+							}
+							if lit, ok := e.(*ast.CompositeLit); ok && lit.Type == nil {
+								elided[lit] = true
+							}
+						}
+					}
+					if isChainLiteral(v.Type, ownLit, named) || elided[v] {
 						found[key]++
 						literals[key] = append(literals[key], hasKey(v, "Archive"))
 					}
@@ -586,7 +623,9 @@ func TestEveryRecordedPipelineIsInTheDefaultList(t *testing.T) {
 // TestCensusReadsEveryImportName (#716 round 2, P8; the reviewer's H-3): a
 // file that imports a wire's package under another name, or with a dot,
 // still has its references counted, and so does a ChainCall literal and a
-// DoRetryOnce call reached that way.
+// DoRetryOnce call reached that way; so does a ChainCall literal whose type
+// a slice literal elides and a DoRetryOnce call in a package-level function
+// value.
 func TestCensusReadsEveryImportName(t *testing.T) {
 	root := t.TempDir()
 	dir := filepath.Join(root, "internal", "zz")
@@ -626,6 +665,24 @@ import "github.com/GottZ/ctx/internal/llm"
 
 func Plain() { _ = llm.ChatChain }
 `,
+		// A slice literal that elides its elements' ChainCall type, and a
+		// package-level function value that calls DoRetryOnce (the
+		// independent review of round 2).
+		"elided.go": `package zz
+
+import (
+	"github.com/GottZ/ctx/internal/httpx"
+	"github.com/GottZ/ctx/internal/llm"
+)
+
+func Elided() {
+	calls := []llm.ChainCall{{System: "s"}, {System: "t", Archive: nil}}
+	_ = calls
+	_ = []*llm.ChainCall{{System: "u"}}
+}
+
+var post = func() { _, _ = httpx.DoRetryOnce(nil, nil, nil, "") }
+`,
 	}
 	for name, src := range files {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte(src), 0o644); err != nil {
@@ -644,8 +701,11 @@ func Plain() { _ = llm.ChatChain }
 			t.Errorf("%s: ChainCall literals %v, want one without Archive", key, literals[key])
 		}
 	}
+	if found["internal/zz/elided.go:Elided"] != 3 || !slices.Equal(literals["internal/zz/elided.go:Elided"], []bool{false, false, false}) {
+		t.Errorf("elided ChainCall literals: %d found, literals %v, want 3 without Archive", found["internal/zz/elided.go:Elided"], literals["internal/zz/elided.go:Elided"])
+	}
 	retry := scanRetryCallers(t, root)
-	for _, key := range []string{"internal/zz/alias.go:Aliased", "internal/zz/dot.go:Dotted"} {
+	for _, key := range []string{"internal/zz/alias.go:Aliased", "internal/zz/dot.go:Dotted", "internal/zz/elided.go:post"} {
 		if retry[key] != 1 {
 			t.Errorf("%s: %d DoRetryOnce call(s) found, want 1 (all found: %v)", key, retry[key], retry)
 		}
