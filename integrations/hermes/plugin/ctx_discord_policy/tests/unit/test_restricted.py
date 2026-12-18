@@ -2082,3 +2082,29 @@ def test_the_saved_weixin_logins_are_looked_at_as_hermes_names_them(tmp_path):
     assert hermes_api.left_core_paths(home)[len(hermes_api.LEFT_CORE_FILES):] == [home / "weixin" / "accounts" /
                                                                                     "a.json"]
     assert hermes_api.left_core_unreadable(home) == []
+
+
+@pytest.mark.parametrize("row, named", [
+    (["spotify"], "spotify"),
+    ('["spot" "ify"]', "spotify"),                                         # text, as Hermes reads a saved list
+    (["ctx_discord_policy", "no_mcp"], None),                              # the plugin's own: nothing to take out
+])
+def test_a_left_core_finding_from_the_discord_row_on_disk_says_to_take_it_out_by_hand(world, monkeypatch, row, named):
+    """The review bot's point 5 on PR #714 at 118a66f9: ``platform_toolsets.discord: [spotify]`` on disk is Spotify to
+    Hermes, which installs the plugin at its next start (executed on 1.0.5), so the check refuses the first apply,
+    which would replace that list, before it writes anything. Until an apply that writes the list first, the finding
+    names the list and says to take the name out by hand. Red before: the hint named platform_toolsets in general."""
+    home = world.home("members")
+    config = world.read("members")
+    config["platform_toolsets"] = {"discord": row}
+    world.write("members", config)
+    module = _left_core_module(monkeypatch)
+    module.feature_in_use = lambda feature, home_, process_env=False: feature.plugin == "spotify"
+    problems = restricted.left_core_problems(home)
+    assert len(problems) == 1 and "'spotify' plugin" in problems[0], problems
+    if named:
+        assert problems[0].endswith(f"; its config.yaml's platform_toolsets.discord names {named}: apply writes the "
+                                    "plugin's own list there, but not while that list makes Hermes install the plugin, "
+                                    f"so take {named} out of that list in config.yaml by hand, then apply"), problems
+    else:
+        assert "by hand" not in problems[0], problems

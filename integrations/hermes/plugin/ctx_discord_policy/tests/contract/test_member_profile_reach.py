@@ -776,3 +776,46 @@ def test_every_file_hermes_left_core_reading_opens_is_looked_at_before_it_is_ask
     hermes.write_report("left-core-opened", {"opened": inside, "looked_at": sorted(looked_at)})
     assert inside, "the audit hook saw no file of the home opened: this test shows nothing"
     assert set(inside) <= looked_at, sorted(set(inside) - looked_at)
+
+
+def test_red_a_left_core_toolset_in_the_discord_row_on_disk_refuses_the_first_apply_with_the_remedy(hermes, tmp_path,
+                                                                                                  monkeypatch):
+    """The review bot's point 5 on PR #714 at 118a66f9: a profile whose ``platform_toolsets.discord`` names
+    ``spotify`` on disk. Hermes' installer installs Spotify into it now (``_pending``, before any apply), so the
+    check's finding holds while the row is there, and the first apply, which would replace the row, refuses before it
+    writes anything. The finding names the row and says to take the name out by hand; once that is done, Hermes
+    installs nothing and the apply lets the members in. Not built here: an apply that writes the row first."""
+    from contract.test_member_profile import _provision, _root
+    from hermes_cli.config import atomic_config_replace, read_user_config_raw
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+
+    from dsp import hermes_api
+
+    if "spotify" not in _rows():
+        pytest.skip("Spotify has not left this Hermes' core")
+    _test_home(tmp_path, monkeypatch)
+    root = _root(tmp_path, monkeypatch, "model:\n  default: test-model\n  provider: anthropic\n")
+    _provision("fresh")
+    home = root / "profiles" / "fresh"
+    install_in(home)
+
+    def edit(change):
+        token = set_hermes_home_override(str(home))
+        try:
+            doc = read_user_config_raw(home / "config.yaml")
+            change(doc)
+            atomic_config_replace(home / "config.yaml", doc)
+        finally:
+            reset_hermes_home_override(token)
+    edit(lambda doc: doc.setdefault("platform_toolsets", {}).update(discord=["spotify"]))
+    assert "spotify" in _hermes_installs(home, tmp_path, monkeypatch)        # the gap: Hermes installs it now
+    admitted, why = _apply_members(root)
+    assert admitted == [] and "'spotify' plugin" in why, why
+    assert ("its config.yaml's platform_toolsets.discord names spotify: apply writes the plugin's own list there, "
+            "but not while that list makes Hermes install the plugin, so take spotify out of that list in config.yaml "
+            "by hand, then apply") in why, why
+    assert (hermes_api.read_config_plain(home) or {})["platform_toolsets"]["discord"] == ["spotify"]   # not written
+    edit(lambda doc: doc["platform_toolsets"].update(discord=["ctx_discord_policy", "no_mcp"]))       # the remedy
+    assert _hermes_installs(home, tmp_path, monkeypatch) == set()
+    admitted, why = _apply_members(root)
+    assert admitted and not why, why

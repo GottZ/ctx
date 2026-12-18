@@ -578,11 +578,31 @@ def left_core_problems(home: Path) -> list[str]:
         return [f"Hermes cannot say whether it installs a plugin into the profile by itself: its left-core migration "
                 f"failed reading the profile's home ({cause}; the log has the details): what a member's turn would "
                 "run cannot be known"]
+    in_row = _discord_row_left_core(home) if found else {}
     return [f"Hermes counts the profile as using {label}, which left its core, and its config.yaml does not rule out "
             f"the install: at the next agent or gateway start Hermes installs the '{plugin}' plugin into the profile by "
             f"itself (hermes_cli/left_core_migration), code and tools no operator moved there; take out what selects it"
             + (f" ({LEFT_CORE_HINTS[plugin]})" if plugin in LEFT_CORE_HINTS else "")
+            + (f"; its config.yaml's platform_toolsets.discord names {', '.join(in_row[plugin])}: apply writes the "
+               "plugin's own list there, but not while that list makes Hermes install the plugin, so take "
+               f"{', '.join(in_row[plugin])} out of that list in config.yaml by hand, then apply" if plugin in in_row
+               else "")
             for plugin, label in found]
+
+
+def _discord_row_left_core(home: Path) -> dict[str, list[str]]:
+    """plugin -> the toolsets of the profile's ``platform_toolsets.discord`` as it is on disk that Hermes counts as use
+    of that feature which left its core (``allowed.LEFT_CORE_TOOLSETS``, read as Hermes reads a saved list:
+    ``allowed._toolset_names``). Apply replaces that list with the plugin's, but checks the home as it is on disk
+    (:func:`left_core_problems`), where Hermes would install the plugin at its next start; until the operator takes
+    such a name out, a first apply refuses, and the finding says so."""
+    config = hermes_api.read_config_plain(home) or {}
+    section = config.get("platform_toolsets") if isinstance(config.get("platform_toolsets"), dict) else {}
+    out: dict[str, list[str]] = {}
+    for name in allowed._toolset_names(section.get("discord")) or ():
+        if name in allowed.LEFT_CORE_TOOLSETS and name not in out.get(allowed.LEFT_CORE_TOOLSETS[name] or name, []):
+            out.setdefault(allowed.LEFT_CORE_TOOLSETS[name] or name, []).append(name)
+    return out
 
 
 _LEFT_CORE_LOGGED: set[tuple[bool, str, str]] = set()   # (api, the cause's type, home)

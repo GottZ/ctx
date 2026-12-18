@@ -125,6 +125,11 @@ Hermes main, 0.23.2 and 1.0.6 (executed).
   Hermes is not asked. Hermes opens these files without looking at what they are: a FIFO without a writer stalled
   its reading, and with it the member-profile check, which runs before members' turns (executed on 1.0.5). The
   contract suite records every file Hermes' reading opens and fails on one the check does not look at first.
+- A feature that left Hermes' core selected by the member profile's own `platform_toolsets.discord` on disk
+  (`[spotify]`): the finding now says to take the name out of that list by hand. Apply would replace the list, but the
+  check reads the home as it is on disk, where Hermes would install the plugin at its next start (executed on 1.0.5:
+  Hermes' installer installs Spotify there before any apply), so the first apply refuses before it writes anything.
+  Once the name is out, Hermes installs nothing and the apply lets the members in (executed).
 - The check reads four more names outside Hermes' published plugin API, all from `hermes_cli.left_core_migration`:
   `LEFT_CORE`, `feature_in_use`, `retired_platform_keys`, and its installer module `migrate` (the records it reads
   before it installs); the README lists them.

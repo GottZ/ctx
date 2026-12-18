@@ -664,7 +664,10 @@ only where it carries one of the following; each finding names the key or the fe
    yuanbao), and a `gateway.<name>` block under another case or a manifest name (`gateway.Discord`). An entry in
    `member_profile_keys` no longer opens one: Hermes switches such a platform on from its credentials there.
 2. `browser.cloud_provider: camofox`, `CAMOFOX_URL` in the `.env`, or a toolset Hermes reads as use of a feature that
-   left its core in `platform_toolsets` or `toolsets`.
+   left its core in `platform_toolsets` or `toolsets`. Also in the member profile's own `platform_toolsets.discord`,
+   which an apply replaces with the plugin's list: while that list is on disk Hermes would install the feature's
+   plugin at its next start, so the apply refuses before it writes anything. Take the name out of that list by hand
+   (the finding names it), then apply.
 3. A `.env` name that switches a platform on (`RAFT_PROFILE`, `QQ_APP_ID`, `HASS_TOKEN`, `MSGRAPH_WEBHOOK_ENABLED`,
    ...) or an environment spelling of a locked or required key (`HERMES_ALLOW_PRIVATE_URLS`, ...), even where an
    `env:<NAME>` entry allowed it before.
