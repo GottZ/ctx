@@ -3,6 +3,8 @@ package handler
 import (
 	"context"
 	"encoding/json"
+	"log/slog"
+	"maps"
 	"math"
 	"net/http"
 	"sort"
@@ -64,6 +66,9 @@ func (h *ManageHandler) handleEmbedEquivalence(w http.ResponseWriter, r *http.Re
 	ctx := r.Context()
 
 	cand, failure := h.equivCandidate(ctx, req, spec)
+	if probeRefused(w, failure) {
+		return
+	}
 	if failure == "" && cand.ProviderClass == backends.ProviderCtx {
 		// The write refuses every embed role on a ctx row (validateCtx); a
 		// proof for one would arm nothing the write accepts (F-W5).
@@ -146,26 +151,32 @@ func (h *ManageHandler) handleEmbedEquivalence(w http.ResponseWriter, r *http.Re
 
 // equivCandidate builds the candidate Backend: from the submitted spec when it
 // carries a base_url (dialog case, possibly unsaved), else from the pool row
-// (table case). Secret resolution failure keeps the candidate keyless — the
-// 401 then surfaces as the probe's wire verdict (pool Reload doctrine).
+// (table case) — probeCandidate — with the model an embed call on it uses.
 func (h *ManageHandler) equivCandidate(ctx context.Context, req manageRequest, spec *backendSpec) (*backends.Backend, string) {
-	if spec.BaseURL == nil || *spec.BaseURL == "" {
-		if req.ID == "" {
-			return nil, "id or a spec with base_url required"
-		}
-		b := h.poolBackendByID(req.ID)
-		if b == nil {
-			return nil, "backend not found"
-		}
-		cand := *b
-		cand.Model = embedModelOf(&cand)
-		return &cand, ""
+	cand, failure := h.probeCandidate(ctx, req, spec)
+	if failure != "" {
+		return nil, failure
 	}
+	cand.Model = embedModelOf(cand)
+	return cand, ""
+}
 
-	// The unsaved candidate embeds under the prefixes its model has in the
-	// register the pool rows of this moment were loaded with: the probe
-	// compares the vectors the row WOULD produce once saved (a pool row's
-	// copy carries the register by itself).
+// unsavedCandidate builds the Backend an unsaved spec describes, the way its
+// row WOULD be loaded: the register of the pool rows of this moment (an embed
+// probe compares the vectors the row would produce once saved; a pool row's
+// copy carries the register by itself) and its key resolved like the pool
+// resolves it. A secret resolution failure keeps the candidate keyless — the
+// 401 then surfaces as the probe's wire verdict (pool Reload doctrine).
+//
+// The key passes B24 before it may be sent: a ctx model key for a plain
+// http:// base_url needs the spec's confirm_plaintext_credential, exactly as
+// the write of the row would; without it the failure is the write's refusal
+// text (probeRefused answers it with the write's 400). armed is the write's
+// arming (probeCandidate): always for a create, for an edit only when the
+// draft moves the key. Before the review of #704 the probe sent such a key
+// unconfirmed — the dialog's equivalence probe since B24 existed, the seed's
+// window probe since #704.
+func (h *ManageHandler) unsavedCandidate(ctx context.Context, spec *backendSpec, armed bool) (*backends.Backend, string) {
 	cand := backends.Backend{
 		Name:          "(unsaved)",
 		Host:          *spec.BaseURL,
@@ -191,9 +202,21 @@ func (h *ManageHandler) equivCandidate(ctx context.Context, req manageRequest, s
 		}
 		cand.ModelMap = mm
 	}
-	cand.Model = embedModelOf(&cand)
 	if spec.Scope != nil {
 		cand.Scope = *spec.Scope
+	}
+	if len(spec.ExtraHeaders) > 0 {
+		// The row's routing headers go along as its saved probe sends them
+		// (#704 review): a proxy that routes on one answers the unsaved probe
+		// too. The create's header rule applies first — a credential carrier
+		// or a federation header is refused, not sent.
+		_, errs := backends.ValidateBackend(&backends.Backend{ExtraHeaders: spec.ExtraHeaders})
+		for _, e := range errs {
+			if e.Field == "extra_headers" {
+				return nil, "extra_headers: " + e.Message
+			}
+		}
+		cand.ExtraHeaders = maps.Clone(spec.ExtraHeaders)
 	}
 	if spec.APIKeyRef != nil && *spec.APIKeyRef != "" {
 		// Same scope rule as the pool resolver (store.BackendSecretScopes): an
@@ -206,6 +229,13 @@ func (h *ManageHandler) equivCandidate(ctx context.Context, req manageRequest, s
 			if scopes, err := store.BackendSecretScopes(ctx, h.pool, cand.Scope, *spec.APIKeyRef, cand.Host); err == nil {
 				for _, s := range scopes {
 					if plaintext, err := store.ResolveRefSecret(ctx, h.pool, box, *spec.APIKeyRef, s); err == nil {
+						if armed && plaintextModelKeyValue(cand.Host, plaintext) {
+							if !spec.ConfirmPlaintextCredential {
+								clear(plaintext)
+								return nil, plaintextModelKeyRefusal
+							}
+							slog.Warn("backends: confirmed plaintext model-key transport", "backend", cand.Name, "scope", s, "probe", true)
+						}
 						cand.APIKey = string(plaintext)
 						break
 					}

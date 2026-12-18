@@ -13,6 +13,7 @@ package backends
 // (Pool.ImageCapable). Nothing is ever guessed true.
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -544,9 +545,22 @@ func fetchModelList(ctx context.Context, b *Backend, url string) (map[string][]s
 // the request an inference call of the row would carry, to the row's own
 // origin only.
 func capGET(ctx context.Context, b *Backend, url string, bodyCap int64, dst any) string {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	return capRequest(ctx, b, http.MethodGet, url, nil, bodyCap, dst)
+}
+
+// capRequest is capGET with a method and a JSON body (nil = none): the
+// window discovery's Ollama /api/show is a POST (window.go).
+func capRequest(ctx context.Context, b *Backend, method, url string, body []byte, bodyCap int64, dst any) string {
+	var rd io.Reader
+	if body != nil {
+		rd = bytes.NewReader(body)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, url, rd)
 	if err != nil {
 		return "bad_url"
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
 	}
 	for k, v := range b.ExtraHeaders {
 		req.Header.Set(k, v)
@@ -562,14 +576,14 @@ func capGET(ctx context.Context, b *Backend, url string, bodyCap int64, dst any)
 	if resp.StatusCode != http.StatusOK {
 		return "http_status_" + strconv.Itoa(resp.StatusCode)
 	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, bodyCap+1))
+	answer, err := io.ReadAll(io.LimitReader(resp.Body, bodyCap+1))
 	if err != nil {
 		return capTransportReason(ctx, err)
 	}
-	if int64(len(body)) > bodyCap {
+	if int64(len(answer)) > bodyCap {
 		return "body_too_large"
 	}
-	if err := json.Unmarshal(body, dst); err != nil {
+	if err := json.Unmarshal(answer, dst); err != nil {
 		return "bad_body"
 	}
 	return ""

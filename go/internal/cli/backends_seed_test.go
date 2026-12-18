@@ -181,7 +181,7 @@ func TestSeedRowsHonorNameOverride(t *testing.T) {
 }
 
 func TestLoadSeedSpecShorthand(t *testing.T) {
-	spec, err := loadSeedSpec(nil, "", "http://gpu:11434", "qwen3", "qwen3-embed")
+	spec, err := loadSeedSpec(nil, "", seedShorthand{host: "http://gpu:11434", model: "qwen3", embedModel: "qwen3-embed"})
 	if err != nil {
 		t.Fatalf("shorthand: %v", err)
 	}
@@ -191,10 +191,10 @@ func TestLoadSeedSpecShorthand(t *testing.T) {
 	if spec.Chat.Model != "qwen3" || spec.Embed.Model != "qwen3-embed" {
 		t.Errorf("models = %q/%q", spec.Chat.Model, spec.Embed.Model)
 	}
-	if _, err := loadSeedSpec(nil, "", "http://gpu:11434", "qwen3", ""); err == nil {
+	if _, err := loadSeedSpec(nil, "", seedShorthand{host: "http://gpu:11434", model: "qwen3"}); err == nil {
 		t.Error("an incomplete shorthand must be refused, not half-applied")
 	}
-	if _, err := loadSeedSpec(nil, "", "", "", ""); err == nil {
+	if _, err := loadSeedSpec(nil, "", seedShorthand{}); err == nil {
 		t.Error("an empty invocation must name the three input ways")
 	}
 }
@@ -206,21 +206,21 @@ func TestLoadSeedSpecFromFile(t *testing.T) {
 	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
 		t.Fatalf("write: %v", err)
 	}
-	spec, err := loadSeedSpec(nil, path, "", "", "")
+	spec, err := loadSeedSpec(nil, path, seedShorthand{})
 	if err != nil {
 		t.Fatalf("file: %v", err)
 	}
 	if spec.Chat.Model != "qwen3" {
 		t.Errorf("chat model = %q", spec.Chat.Model)
 	}
-	if _, err := loadSeedSpec(nil, path, "http://other", "", ""); err == nil {
+	if _, err := loadSeedSpec(nil, path, seedShorthand{host: "http://other"}); err == nil {
 		t.Error("--file plus shorthand must be refused — the effective spec would be unreadable from the command line")
 	}
 	bad := filepath.Join(dir, "typo.json")
 	if err := os.WriteFile(bad, []byte(`{"chat":{"hosts":"http://x","model":"m"},"embed":{}}`), 0o600); err != nil {
 		t.Fatalf("write: %v", err)
 	}
-	if _, err := loadSeedSpec(nil, bad, "", "", ""); err == nil {
+	if _, err := loadSeedSpec(nil, bad, seedShorthand{}); err == nil {
 		t.Error("an unknown field must fail the parse — a typo would silently seed an incomplete row")
 	}
 }
@@ -404,7 +404,7 @@ func TestSeedShowsTheServersWarnings(t *testing.T) {
 	var stdout string
 	stderr := captureStderr(t, func() {
 		stdout = captureStdout(t, func() {
-			runErr = runBackendsSeed(func() (*Client, error) { return m.client(), nil }, spec, false)
+			runErr = runBackendsSeed(func() (*Client, error) { return m.client(), nil }, spec, false, nil)
 		})
 	})
 	if runErr != nil {

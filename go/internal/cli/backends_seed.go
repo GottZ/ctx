@@ -8,6 +8,7 @@
 //	ctx backends seed --file seed.json
 //	ctx backends seed -                       # SeedSpec via stdin
 //	ctx backends seed --host http://gpu:11434 --model qwen3 --embed-model qwen3-embed
+//	ctx backends seed --host http://gpu:8000 --embed-host http://gpu:8081 --model qwen3 --embed-model e --num-ctx 32768
 //
 // Posture, all deliberate and all fail-closed:
 //
@@ -30,6 +31,11 @@
 //     be completable: existing target rows are skipped, missing ones are
 //     added. Only rows OUTSIDE the target set trip the guard, and --force
 //     skips exactly that guard, nothing else.
+//   - a chat row is written with a context window or not at all (#701). A spec
+//     without num_ctx takes the window the row's server names (backend-test
+//     probe "window", read by ctxd before any row is written); where the
+//     server names none, the seed refuses and says how to give one. Without a
+//     window every question ends in `synthesis failed` (promptguard, E10).
 
 package cli
 
@@ -37,8 +43,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 
 	"github.com/GottZ/ctx/internal/backends"
@@ -129,6 +137,16 @@ type seedResult struct {
 	// seed is a fresh installation's first contact with its pool; a warning it
 	// swallowed reached nobody (issue #495).
 	Warnings map[string][]string `json:"warnings,omitempty"`
+	// Windows names the context window this run declared on a chat row it
+	// wrote, and where it came from (the server's source, or "operator" for an
+	// answer of init's question). A window the spec gave is not repeated here.
+	Windows map[string]seedWindow `json:"windows,omitempty"`
+}
+
+// seedWindow is one declared window of the result document.
+type seedWindow struct {
+	Tokens int    `json:"tokens"`
+	Source string `json:"source"`
 }
 
 // seedBlocker is a present target row that cannot serve the leg it occupies.
@@ -149,11 +167,9 @@ func (b seedBlocker) String() string {
 
 func backendsSeedCmd(getClient func() (*Client, error)) *cobra.Command {
 	var (
-		file       string
-		host       string
-		model      string
-		embedModel string
-		force      bool
+		file      string
+		shorthand seedShorthand
+		force     bool
 	)
 	cmd := &cobra.Command{
 		Use:   "seed [-]",
@@ -165,34 +181,47 @@ func backendsSeedCmd(getClient func() (*Client, error)) *cobra.Command {
 			"the target set abort the run unless --force is given.",
 		Example: `  ctx backends seed --file seed.json
   cat seed.json | ctx backends seed -
-  ctx backends seed --host http://gpu:11434 --model qwen3 --embed-model qwen3-embedding`,
+  ctx backends seed --host http://gpu:11434 --model qwen3 --embed-model qwen3-embedding
+  ctx backends seed --host http://gpu:11434 --embed-host http://cpu:11434 --model qwen3 --embed-model qwen3-embedding --num-ctx 32768`,
 		Args: cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			spec, err := loadSeedSpec(args, file, host, model, embedModel)
+			spec, err := loadSeedSpec(args, file, shorthand)
 			if err != nil {
 				return err
 			}
-			return runBackendsSeed(getClient, spec, force)
+			return runBackendsSeed(getClient, spec, force, nil)
 		},
 	}
 	cmd.Flags().StringVar(&file, "file", "", "SeedSpec JSON file (\"-\" or omitted = stdin)")
-	cmd.Flags().StringVar(&host, "host", "", "shorthand: base URL for BOTH backends (single-host case)")
-	cmd.Flags().StringVar(&model, "model", "", "shorthand: chat model")
-	cmd.Flags().StringVar(&embedModel, "embed-model", "", "shorthand: embedding model")
+	cmd.Flags().StringVar(&shorthand.host, "host", "", "shorthand: base URL of the chat backend, and of the embedding backend without --embed-host")
+	cmd.Flags().StringVar(&shorthand.embedHost, "embed-host", "", "shorthand: base URL of the embedding backend (default: --host)")
+	cmd.Flags().StringVar(&shorthand.model, "model", "", "shorthand: chat model")
+	cmd.Flags().StringVar(&shorthand.embedModel, "embed-model", "", "shorthand: embedding model")
+	cmd.Flags().IntVar(&shorthand.numCtx, "num-ctx", 0, "shorthand: context window of the chat model in tokens (default: the window its server names; without one the seed refuses)")
 	cmd.Flags().BoolVar(&force, "force", false, "seed even though the pool holds rows outside the target set")
 	return cmd
 }
 
+// seedShorthand is the flag form of a SeedSpec.
+type seedShorthand struct {
+	host, embedHost, model, embedModel string
+	numCtx                             int
+}
+
+func (f seedShorthand) given() bool {
+	return f.host != "" || f.embedHost != "" || f.model != "" || f.embedModel != "" || f.numCtx != 0
+}
+
 // loadSeedSpec resolves the input document from --file, stdin or the
-// single-host shorthand flags. The two input styles are mutually exclusive:
-// silently letting a flag override a file field would make the effective spec
+// shorthand flags. The two input styles are mutually exclusive: silently
+// letting a flag override a file field would make the effective spec
 // unreadable from the command line alone.
-func loadSeedSpec(args []string, file, host, model, embedModel string) (seedSpec, error) {
-	shorthand := host != "" || model != "" || embedModel != ""
+func loadSeedSpec(args []string, file string, flags seedShorthand) (seedSpec, error) {
+	shorthand := flags.given()
 	fromArg := len(args) > 0 && args[0] == "-"
 	if file != "" && file != "-" {
 		if shorthand {
-			return seedSpec{}, errors.New("--file and the --host/--model/--embed-model shorthand are mutually exclusive")
+			return seedSpec{}, errors.New("--file and the --host/--embed-host/--model/--embed-model/--num-ctx shorthand are mutually exclusive")
 		}
 		warnSeedFilePermissions(file)
 		raw, err := os.ReadFile(file) //nolint:gosec // operator-supplied path, that is the point
@@ -203,7 +232,7 @@ func loadSeedSpec(args []string, file, host, model, embedModel string) (seedSpec
 	}
 	if raw, ok := ReadStdin(); ok && strings.TrimSpace(raw) != "" {
 		if shorthand {
-			return seedSpec{}, errors.New("stdin spec and the --host/--model/--embed-model shorthand are mutually exclusive")
+			return seedSpec{}, errors.New("stdin spec and the --host/--embed-host/--model/--embed-model/--num-ctx shorthand are mutually exclusive")
 		}
 		return parseSeedSpec([]byte(raw))
 	}
@@ -213,12 +242,16 @@ func loadSeedSpec(args []string, file, host, model, embedModel string) (seedSpec
 	if !shorthand {
 		return seedSpec{}, errors.New("no SeedSpec given — use --file <path>, pipe it on stdin, or the --host/--model/--embed-model shorthand")
 	}
-	if host == "" || model == "" || embedModel == "" {
+	if flags.host == "" || flags.model == "" || flags.embedModel == "" {
 		return seedSpec{}, errors.New("the shorthand needs all three of --host, --model and --embed-model")
 	}
+	embedHost := flags.embedHost
+	if embedHost == "" {
+		embedHost = flags.host
+	}
 	return seedSpec{
-		Chat:  seedBackend{Host: host, Model: model},
-		Embed: seedBackend{Host: host, Model: embedModel},
+		Chat:  seedBackend{Host: flags.host, Model: flags.model, NumCtx: flags.numCtx},
+		Embed: seedBackend{Host: embedHost, Model: flags.embedModel},
 	}, nil
 }
 
@@ -370,7 +403,10 @@ type seedWhoami struct {
 	HomeScope string `json:"home_scope"`
 }
 
-func runBackendsSeed(getClient func() (*Client, error), spec seedSpec, force bool) error {
+// runBackendsSeed seeds the pool. askWindow is init's window question; nil
+// is the non-interactive seed, which takes the window the server names and
+// refuses without one.
+func runBackendsSeed(getClient func() (*Client, error), spec seedSpec, force bool, askWindow askWindowFunc) error {
 	rows, err := buildSeedRows(spec)
 	if err != nil {
 		return err
@@ -394,14 +430,20 @@ func runBackendsSeed(getClient func() (*Client, error), spec seedSpec, force boo
 	var missing []seedRow
 	res := seedResult{Success: true, Scope: backends.GlobalScope}
 	for _, r := range rows {
-		if b, bad := blocked[r.name]; bad {
+		have, isPresent := present[r.name]
+		b, bad := blocked[r.name]
+		if !bad && isPresent && r.leadRole() == backends.RoleSynthesis {
+			// A present chat row without a window serves no question either.
+			b, bad = seedWindowBlocker(c, have)
+		}
+		if bad {
 			// Still skipped — see seedPoolState — but never as a success.
 			Errorf("%s", b)
 			res.Unserved = append(res.Unserved, r.name)
 			res.Success = false
 			continue
 		}
-		if present[r.name] {
+		if isPresent {
 			Errorf("%s: already present — skipped", r.name)
 			res.Skipped = append(res.Skipped, r.name)
 			continue
@@ -414,6 +456,11 @@ func runBackendsSeed(getClient func() (*Client, error), spec seedSpec, force boo
 	// silently rotate a live key).
 	if err := seedSecrets(c, missing, &res); err != nil {
 		return err
+	}
+	// The chat row's window, before ANY row is written: a refusal leaves the
+	// pool as it was, and a re-run with a window completes it.
+	if err := seedChatWindow(c, missing, &res, askWindow); err != nil {
+		return withOrphanSecretNote(err, res.Secrets)
 	}
 	for _, r := range missing {
 		created, warnings, err := seedCreateRow(c, r)
@@ -491,7 +538,7 @@ func requireServerAdminForSeed(c *Client) error {
 // no-op and exit 0 while the role stayed dead. The row is still SKIPPED — the
 // name is taken, a second row would be a duplicate and rewriting the found row
 // would silently rotate live topology — but it is named, and the run fails.
-func seedPoolState(c *Client, rows []seedRow, force bool) (map[string]bool, map[string]seedBlocker, error) {
+func seedPoolState(c *Client, rows []seedRow, force bool) (map[string]backendRow, map[string]seedBlocker, error) {
 	resp, _, err := c.Do(http.MethodPost, "/api/manage", map[string]any{"action": "backend-list"})
 	if err != nil {
 		return nil, nil, err
@@ -509,7 +556,7 @@ func seedPoolState(c *Client, rows []seedRow, force bool) (map[string]bool, map[
 	for _, r := range rows {
 		targets[r.name] = r
 	}
-	present := map[string]bool{}
+	present := map[string]backendRow{}
 	blocked := map[string]seedBlocker{}
 	var foreign []string
 	for _, b := range payload.Backends {
@@ -518,7 +565,7 @@ func seedPoolState(c *Client, rows []seedRow, force bool) (map[string]bool, map[
 			foreign = append(foreign, b.Name)
 			continue
 		}
-		present[b.Name] = true
+		present[b.Name] = b
 		if blocker, bad := seedRowBlocker(target, b); bad {
 			blocked[b.Name] = blocker
 		}
@@ -556,6 +603,98 @@ func seedRowBlocker(target seedRow, have backendRow) (seedBlocker, bool) {
 		return seedBlocker{}, false
 	}
 	return b, true
+}
+
+// seedWindowBlocker judges a present chat target row by its window: one that
+// declares none, where nothing resolves one at runtime, answers no question —
+// the same class as a disabled row, and the same posture: named with the
+// repair, never rewritten. The server is asked only for such a row, for the
+// operator floor and the window it would name.
+func seedWindowBlocker(c *Client, have backendRow) (seedBlocker, bool) {
+	if windowSettled(have.NumCtx, have.ProviderClass, 0) || have.Protocol == string(backends.ProtocolAnthropic) {
+		return seedBlocker{}, false
+	}
+	b := seedBlocker{name: have.Name, role: backends.RoleSynthesis,
+		reason: "it declares no context window (num_ctx), so every question it is asked ends in `synthesis failed`"}
+	a, err := probeWindow(c, have.ID, nil)
+	switch {
+	case err != nil:
+		b.repair = fmt.Sprintf("ctx backends update %s '{\"num_ctx\":<tokens>}' with the chat model's window (reading it failed: %s)", have.ID, firstLine(err))
+	case windowSettled(0, have.ProviderClass, a.Window.Fallback):
+		return seedBlocker{}, false
+	case a.Window.Tokens > 0:
+		b.repair = fmt.Sprintf("ctx backends update %s '{\"num_ctx\":%d}' — the window its server runs (%s)", have.ID, a.Window.Tokens, a.Window.Source)
+	default:
+		b.repair = fmt.Sprintf("ctx backends update %s '{\"num_ctx\":<tokens>}' with the chat model's window — its server names none: %s",
+			have.ID, describeWindowGap(a.Model, a))
+	}
+	return b, true
+}
+
+// seedChatWindow gives the chat row about to be written its window: the
+// spec's num_ctx, else the window its server names (probe "window" on the
+// unsaved row, its key already sealed), confirmed by init's question where
+// askWindow is set. Without one the non-interactive seed refuses before any
+// row is written. A row whose window resolves otherwise is left as it is:
+// openrouter-class (AUTO, per request), anthropic (the spec check demands
+// num_ctx), or a pool whose operator floor (pool.external_num_ctx_fallback)
+// is set.
+func seedChatWindow(c *Client, missing []seedRow, res *seedResult, askWindow askWindowFunc) error {
+	for _, r := range missing {
+		if r.leadRole() != backends.RoleSynthesis {
+			continue
+		}
+		pc, _ := r.payload["provider_class"].(string)
+		if _, declared := r.payload["num_ctx"]; declared || windowSettled(0, pc, 0) {
+			continue
+		}
+		model := ""
+		if mm, ok := r.payload["model_map"].(map[string]any); ok {
+			if d, ok := mm["default"].(map[string]any); ok {
+				model, _ = d["model"].(string)
+			}
+		}
+		a, err := probeWindow(c, "", r.payload)
+		var refused windowProbeRefusal
+		if errors.As(err, &refused) {
+			// The create would refuse the row for the same reason: no window
+			// given by hand gets it written.
+			return fmt.Errorf("%s: %w. Nothing was written to the pool", r.name, err)
+		}
+		if err != nil {
+			return fmt.Errorf("%s: the context window of %s could not be read: %w. Give it with --num-ctx <tokens> "+
+				"(shorthand) or \"num_ctx\" in the chat leg of the SeedSpec. Nothing was written to the pool", r.name, model, err)
+		}
+		if a.Window.Tokens == 0 && a.Window.Fallback > 0 {
+			Errorf("%s: no context window from its server (%s); pool.external_num_ctx_fallback (%d tokens) plans it",
+				r.name, describeWindowGap(model, a), a.Window.Fallback)
+			continue
+		}
+		tokens, source := a.Window.Tokens, a.Window.Source
+		switch {
+		case askWindow != nil:
+			n, err := askWindow(model, a)
+			if err != nil {
+				return err
+			}
+			if n != tokens {
+				source = "operator"
+			}
+			tokens = n
+		case tokens == 0:
+			return fmt.Errorf("%s: no context window — the spec gives no num_ctx, and %s names none for %s: %s. "+
+				"A chat row without one answers every question with `synthesis failed`. Give it with --num-ctx <tokens> "+
+				"(shorthand) or \"num_ctx\" in the chat leg of the SeedSpec. Nothing was written to the pool",
+				r.name, r.payload["base_url"], model, describeWindowGap(model, a))
+		}
+		r.payload["num_ctx"] = tokens
+		Errorf("%s: context window %d tokens (%s)", r.name, tokens, source)
+		if res.Windows == nil {
+			res.Windows = map[string]seedWindow{}
+		}
+		res.Windows[r.name] = seedWindow{Tokens: tokens, Source: source}
+	}
+	return nil
 }
 
 // seedSecrets seals every pending api_key and then verifies, through the
@@ -711,6 +850,9 @@ func printSeedResultHuman(res seedResult) error {
 	}
 	if len(res.Secrets) > 0 {
 		fmt.Printf("  sealed:  %s\n", strings.Join(res.Secrets, ", "))
+	}
+	for _, name := range slices.Sorted(maps.Keys(res.Windows)) {
+		fmt.Printf("  window:  %s %d tokens (%s)\n", name, res.Windows[name].Tokens, res.Windows[name].Source)
 	}
 	if len(res.Unserved) > 0 {
 		fmt.Printf("  UNSERVED: %s — present rows that do not serve their role (see above)\n",

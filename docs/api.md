@@ -571,7 +571,10 @@ POST /api/manage {"action":"backend-list"}                 # rows + live status 
 POST /api/manage {"action":"backend-create","data":{…}}    # full validation, see below
 POST /api/manage {"action":"backend-update","id":…,"data":{…}}   # single-field patch
 POST /api/manage {"action":"backend-delete","id":…}        # hard delete (llmlog history stays readable)
-POST /api/manage {"action":"backend-test","id":…,"data":{"probe":"chat"}}  # reachability dry-run
+POST /api/manage {"action":"backend-test","id":…}           # reachability dry-run
+POST /api/manage {"action":"backend-test","id":…,"data":{"probe":"chat"}}    # + a 1-token chat of the chat model
+POST /api/manage {"action":"backend-test","id":…,"data":{"probe":"models"}}  # + one real request per model, and the chat window
+POST /api/manage {"action":"backend-test","data":{"probe":"window",…spec}}   # the chat model's window, id or unsaved spec
 POST /api/manage {"action":"backend-test","data":{"probe":"embed-equivalence",…spec}}  # cosine proof, id optional
 POST /api/manage {"action":"backend-reorder","data":{"order":[id…],"expected":{id:prio…}}}  # atomic priority ladder
 ```
@@ -587,6 +590,42 @@ answers `409 {error:"stale", current:{…}}` instead of being overwritten; a
 foreign/unknown id or a partial order is a 422. This is what the admin table's
 drag-reorder and ▲▼ ride on — the per-row `priority` patch stays for direct
 numeric placement (the prio cell's click-to-edit).
+
+**Model and window probes (issue #701).** `probe:"models"` sends, per model the
+row resolves for its roles, the smallest real request: a chat of one token for
+`synthesis`, `translate`, `chat`, `digest`, `dream` and `classify` (the call
+`probe:"chat"` makes; on an `ollama` row bounded at 90 s, since Ollama loads a
+model on its first request; the row's `extra_body` goes along without
+`max_tokens` and `max_completion_tokens`, so the answer stays one token), the
+embedding of one word for `embed` and
+`dream-embed` (the call a query makes). The requests go out also when the base
+URL answers with an HTTP error, as a vLLM server does at its root (`404`, and a
+llama.cpp server without its web UI likewise): only a host that does not answer
+skips them, and a request that succeeds makes the row `reachable` while
+`checks.base_url` keeps the root's status. The answer keeps every field of the
+reachability test (`checks` also gets `model_<m>` per chat model, as with
+`probe:"chat"`) and adds `models`: `[{model, kind, roles, check}]`, `check` `ok`
+or `error: <class>` (an answer ctx cannot store names its reason, e.g. a vector
+shorter than the column); a failed request whose server lists its models adds
+`served` and, when the model is not among them, `served_models`. A row with the
+`synthesis` role also gets `window`: `declared` (its `num_ctx`), what the server
+reports (`tokens` and `source`, or `reason`, and `limit` where the server names
+the model's trained maximum) and `fallback` (`pool.external_num_ctx_fallback`).
+`probe:"window"` answers that `window` alone, with `model`, for a row (`id`) or
+an **unsaved** spec (`base_url`, `protocol`, `provider_class`, `model_map`,
+`api_key_ref`, `scope`, `extra_headers`): the seed and `ctx init` ask it before
+they write a chat row. The spec's `extra_headers` go along as the saved row's
+would, after the create's header rule (a credential carrier or a federation
+header is the probe's `failure`, not sent). What is read per engine, and why the trained maximum is never the
+window, is in [operations — the chat row's window](operations.md#the-chat-rows-window).
+On an `ollama` row whose model is not loaded the probe loads it with the
+one-token chat first and adds its outcome as `check`. On an `ollama` row that
+declares `num_ctx`, the probe's chat carries it, as a question's does (Ollama
+reloads a model whose window changes), so the reported window is the declared
+one: Ollama runs what ctx sends. `backend-create` and
+`backend-update` answer a warning for a row that serves `synthesis` without a
+window, where neither its class (`openrouter`) nor `pool.external_num_ctx_fallback`
+resolves one: every question through it would end in `synthesis failed`.
 
 **Embed-equivalence probe.** `probe:"embed-equivalence"` embeds a fixed canonical
 sample set (both asymmetric prefixes, Umlaute, code, symbol noise) on the local
@@ -669,7 +708,7 @@ prefixes of its own it fails the probe, as it would serve another space.
 - **Record.** The row of a call that sent a variant carries `metadata.prompt_variant` next to `prompt_id`, and `prompt_version` is the variant's own version; each attempt of `metadata.chain` names the variant it sent (`prompt_variant`, absent for the body), and a row with bodies carries the system prompt actually sent. A month of rows can be read back per wording: `GROUP BY metadata->>'prompt_id', metadata->>'prompt_variant', metadata->>'prompt_version'`.
 - **Goldbench.** `ctx-goldbench -prompts '{"dream.decideEvalSystemPrompt":"none-by-default"}'` takes the same object (for the bodies its axes send: `links-decide`, `translate`, `synthesis`) and builds exactly the prompt production sends to a row with it; the report stamps `prompt_variants`.
 
-**Plaintext model keys (every provider class, B24).** A `backend-create`, or a `backend-update` that changes `base_url` or `api_key_ref`, whose `base_url` is plain `http://` — loopback and `localhost` included, one rule — and whose `api_key_ref` resolves (in the row's scopes, like the pool) to a value starting with `ctxm_` (a model key of a ctx instance, after any invisible characters in front) needs `confirm_plaintext_credential:true`: the key would travel unencrypted on every call. Without it the write is a `400` whose text names neither the secret nor any part of its value; with it the write succeeds with a warning and one `WARN` log line (backend and scope only). A re-save that changes neither field, re-enabling a row (`enabled:true`) and the brake need no confirm — so a row written past the check (`psql`, or before this release) is asked only when one of the two fields changes; a ref that resolves nowhere is no model key here (the existence check above stays the truth). The check runs on the backend write only — a later `PUT /api/secrets/{name}` that puts a model key behind an existing `http://` row is not checked ([security](security.md#model-api-key-format)).
+**Plaintext model keys (every provider class, B24).** A `backend-create`, or a `backend-update` that changes `base_url` or `api_key_ref`, whose `base_url` is plain `http://` — loopback and `localhost` included, one rule — and whose `api_key_ref` resolves (in the row's scopes, like the pool) to a value starting with `ctxm_` (a model key of a ctx instance, after any invisible characters in front) needs `confirm_plaintext_credential:true`: the key would travel unencrypted on every call. Without it the write is a `400` whose text names neither the secret nor any part of its value; with it the write succeeds with a warning and one `WARN` log line (backend and scope only). A re-save that changes neither field, re-enabling a row (`enabled:true`) and the brake need no confirm — so a row written past the check (`psql`, or before this release) is asked only when one of the two fields changes; a ref that resolves nowhere is no model key here (the existence check above stays the truth). The probes that send a row's key before the row exists — `backend-test` probe `window` and probe `embed-equivalence` on an unsaved spec, the seed's and the dialog's order — apply the same check to the key they resolved, with the same `confirm_plaintext_credential`: without it they answer the same `400` and send nothing (before the #704 review they sent it). A draft that carries a row's `id` (the dialog's edit) resolves its key in that row's scope and asks the confirm only when it moves the key to another host or names another `api_key_ref`, as `backend-update` does. The check runs on the backend write and those probes only — a later `PUT /api/secrets/{name}` that puts a model key behind an existing `http://` row is not checked ([security](security.md#model-api-key-format)).
 
 **Pin-only entries (`model_map."pin/<role>"`).** A `model_map` key `pin/<role>` offers its model to `/v1` consumers [pinned](#pinned-model-names) under that role — and serves the role for nobody: not ctx's own calls (embedding, dream, search), not the role's aliases, not the embed cutover (which rewrites `embed`/`dream-embed`/`embed_next` of the `_global` rows carrying an embed role). The way to keep a model for the consumers that pinned it after its role moved: `{"embed": "harrier-oss-v1-0.6b", "pin/embed": "qwen3-embedding-8b"}` on a row whose endpoint serves both models, or a row of its own with `"roles": []` and only `{"pin/embed": "qwen3-embedding-8b"}`. When a row serves the role with the same model, the pin-only entry's spec (its `params`, `thinking`) is what a pinned request gets — set it before the switch and nothing changes for those consumers at the switch. `422` (`model_map`) for a role outside `^[a-z0-9][a-z0-9:_-]{0,63}$` or `default`, a model outside the pinnable-name grammar, a `ctx` row, or `embed`/`dream-embed`/`rerank` on an `anthropic` row. Settable through `backend-create`/`-update`, `ctx backends update` and the web editor's model map (type `pin/embed` into the role field). A release before pinned names reads the key as a role nobody asks for.
 
