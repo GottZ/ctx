@@ -14,13 +14,14 @@ import (
 // Issue #669: `ctx admin embed-migration serving <model>` sends manage
 // embed-migration-serving with the model and shows what decides while it
 // serves — the calibration's thresholds, the type and settings rows whose own
-// value counts or not, the rows probed.
+// value counts or not, the rows probed; and (issue #702) the vectors of the
+// model it found and what the guard decided before, kept as it is.
 func TestEmbedMigrationServingSendsTheModelAndShowsTheThresholds(t *testing.T) {
 	answer := `{"success":true,"model":"harrier-oss-v1-0.6b","changed":true,` +
 		`"calibration":{"guard":{"threshold_duplicate":0.995,"threshold_review":0.935,"types":{"issue":{"threshold_duplicate":0.99,"threshold_review":0.925}}},"source":"measured"},` +
 		`"type_thresholds":[{"scope":"_global","name":"issue","threshold_duplicate":0.97,"threshold_review":0.9,"written_under":"","applies":false}],` +
 		`"cosine_settings":[{"key":"query.semantic_floor","scope":"_global","written_under":"","applies":false}],` +
-		`"probed_backends":[]}`
+		`"probed_backends":[],"stored_vectors":11,"guard_decisions_kept":{"archived_dups":2,"flagged":4}}`
 	var got map[string]any
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
@@ -59,6 +60,8 @@ func TestEmbedMigrationServingSendsTheModelAndShowsTheThresholds(t *testing.T) {
 		"_global/issue: duplicate 0.97, review 0.9 (written while no model was named)",
 		"query.semantic_floor@_global",
 		"probed: none",
+		"stored vectors: 11, every one of the model",
+		"kept as decided: 2 archived as duplicates, 4 flagged for review",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("output lacks %q:\n%s", want, out)

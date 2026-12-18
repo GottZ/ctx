@@ -12,23 +12,27 @@ import (
 )
 
 // embedMigrationServingCmd is `ctx admin embed-migration serving <model>` over
-// manage embed-migration-serving (issue #669): it names a registered,
-// calibrated model the serving one while the store holds no vector — a new
-// installation on another model than qwen3-embedding-8b — so the guard and
-// every other decision on an absolute cosine take that model's values from
-// the first vector on. A store with vectors is refused: its serving model
-// moves with a confirm or a rollback.
+// manage embed-migration-serving (issues #669 and #702): it names a
+// registered, calibrated model the serving one while the store holds no
+// vector — a new installation on another model than qwen3-embedding-8b — or
+// while every stored vector carries the model's label, so the guard and
+// every other decision on an absolute cosine take that model's values. A
+// store with a vector of another model or without a label is refused: its
+// serving model moves with a confirm or a rollback.
 func embedMigrationServingCmd(getClient func() (*Client, error)) *cobra.Command {
 	return &cobra.Command{
 		Use:   "serving <model>",
-		Short: "Name the serving embedding model of a store that holds no vector yet (a new installation)",
-		Long: "Name a registered model with a calibration the serving one, before the store holds any vector: from then on the\n" +
-			"duplicate guard and every other decision on an absolute cosine use its values, and backend and vector writes are held\n" +
-			"to it. Refused while any vector or centroid is stored, while a re-embed migration is active or names another model,\n" +
-			"while another model serves, for a model without a calibration (calibrate it first), and while an enabled embed row\n" +
-			"embeds with another model; every enabled row that embeds with it embeds one fixed text first. The answer shows the\n" +
-			"thresholds that decide while it serves. Run it again to see them: for a model that serves already nothing is probed,\n" +
-			"locked or written. Refused as well while an environment variable sets query.semantic_floor or recall_check.epsilon.",
+		Short: "Name the serving embedding model of a store whose vectors are all of it, or that holds none yet (a new installation)",
+		Long: "Name a registered model with a calibration the serving one, before the store holds any vector or while every stored\n" +
+			"vector carries the model's label: from then on the duplicate guard and every other decision on an absolute cosine use\n" +
+			"its values, and backend and vector writes are held to it. Refused while a vector of another model or without a label is\n" +
+			"stored, while embedding_next or embedding_old holds one, while centroids are stored without any vector, while a re-embed\n" +
+			"migration is active or names another model, while another model serves, for a model without a calibration (calibrate\n" +
+			"it first), and while an enabled embed row embeds with another model; every enabled row that embeds with it embeds one\n" +
+			"fixed text first. The check reads every block that holds a vector while block writes wait. The answer shows the\n" +
+			"thresholds that decide while it serves, and what the guard decided before with the values then in effect (kept as it\n" +
+			"is). Run it again to see the thresholds: for a model that serves already nothing is probed, locked or written. Refused\n" +
+			"as well while an environment variable sets query.semantic_floor or recall_check.epsilon.",
 		Example: `  ctx admin embed-migration register harrier-oss-v1-0.6b --family harrier --native-dims 1024 --stored-dims 1024 ...
   ctx admin embed-migration calibrate harrier-oss-v1-0.6b --file harrier-calibration.json
   ctx admin embed-migration serving harrier-oss-v1-0.6b`,
@@ -77,7 +81,12 @@ func renderEmbedServing(out io.Writer, resp []byte) error {
 			WrittenUnder string `json:"written_under"`
 			Applies      bool   `json:"applies"`
 		} `json:"cosine_settings"`
-		Probed []string `json:"probed_backends"`
+		Probed  []string `json:"probed_backends"`
+		Vectors int64    `json:"stored_vectors"`
+		Kept    struct {
+			ArchivedDups int64 `json:"archived_dups"`
+			Flagged      int64 `json:"flagged"`
+		} `json:"guard_decisions_kept"`
 	}
 	if err := json.Unmarshal(resp, &r); err != nil {
 		PrintJSON(resp)
@@ -150,6 +159,9 @@ func renderEmbedServing(out io.Writer, resp []byte) error {
 		}
 		fmt.Fprintf(&b, "  %s@%s (%s)\n", sanitizeTerminal(s.Key), sanitizeTerminal(s.Scope), under(s.WrittenUnder))
 	}
+	if r.Changed {
+		renderServingKept(&b, r.Vectors, r.Kept.ArchivedDups, r.Kept.Flagged)
+	}
 	switch {
 	case !r.Changed:
 	case len(r.Probed) > 0:
@@ -159,4 +171,17 @@ func renderEmbedServing(out io.Writer, resp []byte) error {
 	}
 	_, err := io.WriteString(out, b.String())
 	return err
+}
+
+// renderServingKept shows what a naming that wrote found and kept (issue
+// #702): the vectors of the model in the serving column, and what the guard
+// decided before with the values then in effect.
+func renderServingKept(b *strings.Builder, vectors, archivedDups, flagged int64) {
+	if vectors > 0 {
+		fmt.Fprintf(b, "stored vectors: %d, every one of the model (the naming moves none of them)\n", vectors)
+	}
+	if archivedDups > 0 || flagged > 0 {
+		fmt.Fprintf(b, "decided by the guard before the naming, with the values then in effect, and kept as decided: %d archived as duplicates, "+
+			"%d flagged for review (ctx guard list) — the naming decides none of them again\n", archivedDups, flagged)
+	}
 }

@@ -1,10 +1,12 @@
-// The serving model of a store without vectors on the manage surface (issue
-// #669): embed-migration-serving names a registered, calibrated model the
-// serving one while no vector is stored (embedmigration.NameServing), so a
-// new installation on another model than qwen3-embedding-8b decides with its
-// own values from the first vector on, not with the ones ctx ships. Server-
-// admin like the rest of the embed-migration family: the pointer decides for
-// the whole vector space, every tenant's blocks included.
+// The serving model of a store on the manage surface (issues #669 and #702):
+// embed-migration-serving names a registered, calibrated model the serving
+// one while no vector is stored, or while every stored vector carries the
+// model's label (embedmigration.NameServing), so an installation on another
+// model than qwen3-embedding-8b decides with its own values, not with the
+// ones ctx ships — from the first vector on, or from the naming on when a
+// block came first. Server-admin like the rest of the embed-migration family:
+// the pointer decides for the whole vector space, every tenant's blocks
+// included.
 package handler
 
 import (
@@ -22,6 +24,7 @@ import (
 	"github.com/GottZ/ctx/internal/embedmigration"
 	"github.com/GottZ/ctx/internal/events"
 	"github.com/GottZ/ctx/internal/pgxdb"
+	"github.com/GottZ/ctx/internal/store"
 )
 
 // embedModelServingData is the req.Data of embed-migration-serving.
@@ -86,19 +89,41 @@ type embedServingSettingRow struct {
 	Applies      bool   `json:"applies"`
 }
 
+// embedServingGuardKept is what the guard decided while no model was named,
+// with the values then in effect, and keeps after the naming (issue #702):
+// the blocks archived as duplicates (archived_dup, the LLM verdict's
+// archived_verdict; a person's archive of a flagged block is archived_dup as
+// well) and the live blocks flagged for review (the statuses guard-list
+// shows). The naming decides none of them again. Read from the block
+// counters (migration 170), as guard-stats reads them: no row of
+// context_blocks is read, however many blocks are archived.
+type embedServingGuardKept struct {
+	ArchivedDups int64 `json:"archived_dups"`
+	Flagged      int64 `json:"flagged"`
+}
+
+// servingGuardKeptSQL counts embedServingGuardKept over every scope.
+const servingGuardKeptSQL = `SELECT
+		COALESCE(sum(c.n) FILTER (WHERE c.guard_status IN ('archived_dup', '` + store.GuardStatusArchivedVerdict + `')), 0)::bigint,
+		COALESCE(sum(c.n) FILTER (WHERE NOT c.is_archived AND c.guard_status IN ('needs_review', 'near_duplicate', 'possible_duplicate')), 0)::bigint
+	  FROM ` + store.BlockCountRowsSQL + ` c`
+
 // handleEmbedMigrationServing names the serving model of a store without
-// vectors. It checks first without a lock (embedmigration.CheckNameServing),
-// so a refusal comes with its own reason before any wire call; a model that
-// serves already is only shown — nothing is probed, locked or written. Then
-// it refuses an environment value of a cosine-scale key, probes every enabled
-// _global row that embeds with the model (servingProbes), and runs
+// vectors, or of one whose vectors all carry the model's label. It checks
+// first without a lock (embedmigration.CheckNameServing), so a refusal comes
+// with its own reason before any wire call; a model that serves already is
+// only shown — nothing is probed, locked or written. Then it refuses an
+// environment value of a cosine-scale key, probes every enabled _global row
+// that embeds with the model (servingProbes), and runs
 // embedmigration.NameServing in one transaction after the embed arms' rounds
 // (events.HoldEmbedArmRounds) and the lock on context_backends, with the
 // embed rows checked under that lock. It answers the values that decide while
 // the model serves: its calibration and every type and settings row that
-// sets a cosine, with whether it counts. The register's NOTIFY reloads the
-// settings of every instance; the guard and every write read the pointer in
-// their own transaction.
+// sets a cosine, with whether it counts; and, when it wrote, the vectors of
+// the model it found (stored_vectors) and what the guard decided before with
+// the values then in effect (guard_decisions_kept). The register's NOTIFY
+// reloads the settings of every instance; the guard and every write read the
+// pointer in their own transaction.
 func (h *ManageHandler) handleEmbedMigrationServing(w http.ResponseWriter, r *http.Request, req manageRequest) {
 	ctx := r.Context()
 	var d embedModelServingData
@@ -114,6 +139,7 @@ func (h *ManageHandler) handleEmbedMigrationServing(w http.ResponseWriter, r *ht
 	var probed []string
 	var types []embedServingTypeRow
 	var sets []embedServingSettingRow
+	var kept embedServingGuardKept
 	switch {
 	case err != nil:
 	case !res.Changed:
@@ -149,8 +175,13 @@ func (h *ManageHandler) handleEmbedMigrationServing(w http.ResponseWriter, r *ht
 			}); err != nil {
 				return err
 			}
-			types, sets, err = servingValuesRead(ctx, tx, d.ModelKey)
-			return err
+			if types, sets, err = servingValuesRead(ctx, tx, d.ModelKey); err != nil {
+				return err
+			}
+			if err := tx.QueryRow(ctx, servingGuardKeptSQL).Scan(&kept.ArchivedDups, &kept.Flagged); err != nil {
+				return fmt.Errorf("embed serving: read the guard's decisions of before: %w", err)
+			}
+			return nil
 		})
 	}
 	if err != nil {
@@ -163,7 +194,9 @@ func (h *ManageHandler) handleEmbedMigrationServing(w http.ResponseWriter, r *ht
 			errors.Is(err, embedmigration.ErrNameServingOtherNamed),
 			errors.Is(err, embedmigration.ErrNameServingMigrationActive),
 			errors.Is(err, embedmigration.ErrNameServingMigrationNames),
-			errors.Is(err, embedmigration.ErrNameServingVectorsStored),
+			errors.Is(err, embedmigration.ErrNameServingVectorsOfAnother),
+			errors.Is(err, embedmigration.ErrNameServingMigrationColumns),
+			errors.Is(err, embedmigration.ErrNameServingCentroidsAlone),
 			errors.Is(err, errNameServingCosineEnv),
 			errors.Is(err, errNameServingRowsOff),
 			errors.Is(err, errNameServingProbe):
@@ -183,6 +216,8 @@ func (h *ManageHandler) handleEmbedMigrationServing(w http.ResponseWriter, r *ht
 		"calibration": res.Calibration, "type_thresholds": types, "cosine_settings": sets}
 	if res.Changed {
 		resp["probed_backends"] = probed
+		resp["stored_vectors"] = res.Vectors
+		resp["guard_decisions_kept"] = kept
 	}
 	if res.Unreadable != nil {
 		resp["calibration_unreadable"] = res.Unreadable.Error()

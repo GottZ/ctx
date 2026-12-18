@@ -6,9 +6,11 @@
 // the guard and every other decision on an absolute cosine read that model's
 // calibration from the first vector on. Without it the pointer was set only
 // by a confirm or a rollback, and until then the guard decided with the
-// values ctx ships for the 8B. A store that holds a vector anywhere is
-// refused with the reason; the checks and the write hold against a vector
-// write, a second naming and a swap at the same time.
+// values ctx ships for the 8B. A vector of another model, anywhere, is
+// refused with the reason (a store whose vectors are all the model's is
+// named as well, issue #702: embed_model_serving_own_integration_test.go);
+// the checks and the write hold against a vector write, a second naming and
+// a swap at the same time.
 //
 //	go test -tags=integration ./internal/handler/ -run 'TestEmbedMigrationServing' -count=1 -v
 package handler
@@ -291,7 +293,8 @@ func TestEmbedMigrationServingRefusals(t *testing.T) {
 		// A row on the model whose endpoint is gone: the stored vector is
 		// the reason, before any wire call.
 		servSeedRow(t, pool, "row-gone", servDeadEndpoint(t), servModel)
-		refused(t, pool, h, servModel, http.StatusBadRequest, "vectors are stored", `the serving column, context_blocks.embedding holds a vector of \"serv-other\"`)
+		refused(t, pool, h, servModel, http.StatusBadRequest, "holds vectors of another model or without a model label",
+			`context_blocks.embedding holds 1 vector(s) of \"serv-other\"`, `every vector is \"serv-other\"'s`, "create --from serv-other --to serv-harrier")
 	})
 	t.Run("a vector in embedding_next", func(t *testing.T) {
 		pool, h := servSetup(t)
@@ -299,7 +302,7 @@ func TestEmbedMigrationServingRefusals(t *testing.T) {
 		if err := store.StoreEmbeddingNext(ctx, pool, id, servOther, servVec(3)); err != nil {
 			t.Fatal(err)
 		}
-		refused(t, pool, h, servModel, http.StatusBadRequest, "vectors are stored", "context_blocks.embedding_next")
+		refused(t, pool, h, servModel, http.StatusBadRequest, "the columns of a re-embed migration hold vectors", "embedding_next 1", "embed-migration purge")
 	})
 	t.Run("a vector in embedding_old", func(t *testing.T) {
 		pool, h := servSetup(t)
@@ -313,7 +316,7 @@ func TestEmbedMigrationServingRefusals(t *testing.T) {
 			id, "["+strings.TrimSuffix(strings.Repeat("0.03,", 1024), ",")+"]", servOther); err != nil {
 			t.Fatal(err)
 		}
-		refused(t, pool, h, servModel, http.StatusBadRequest, "vectors are stored", "context_blocks.embedding_old")
+		refused(t, pool, h, servModel, http.StatusBadRequest, "the columns of a re-embed migration hold vectors", "embedding_old 1", "embed-migration cleanup")
 	})
 	t.Run("a centroid", func(t *testing.T) {
 		pool, h := servSetup(t)
@@ -324,7 +327,7 @@ func TestEmbedMigrationServingRefusals(t *testing.T) {
 			        3, 3, '\x00'::bytea FROM t`); err != nil {
 			t.Fatal(err)
 		}
-		refused(t, pool, h, servModel, http.StatusBadRequest, "vectors are stored", "graph_cluster_centroid")
+		refused(t, pool, h, servModel, http.StatusBadRequest, "graph_cluster_centroid holds centroids while no vector is stored", "1 centroid(s)")
 	})
 	t.Run("an active migration", func(t *testing.T) {
 		pool, h := servSetup(t)
@@ -486,8 +489,8 @@ func TestEmbedMigrationServingHoldsAgainstConcurrentWrites(t *testing.T) {
 			t.Fatal(err)
 		}
 		rec := <-res
-		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "vectors are stored") {
-			t.Errorf("naming after the vector write committed = %d %s, want 400 vectors are stored", rec.Code, rec.Body.String())
+		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), `holds 1 vector(s) of \"serv-other\"`) {
+			t.Errorf("naming after the vector write committed = %d %s, want 400 naming the vector of %s", rec.Code, rec.Body.String(), servOther)
 		}
 		if p := servPointer(t, pool); p != "" {
 			t.Errorf("pointer = %q beside a vector of %s, want none", p, servOther)
@@ -596,8 +599,8 @@ func TestEmbedMigrationServingHoldsAgainstConcurrentWrites(t *testing.T) {
 		if err := round.Commit(ctx); err != nil {
 			t.Fatal(err)
 		}
-		if rec := <-res; rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "vectors are stored") {
-			t.Errorf("naming after the round committed its vector = %d %s, want 400 vectors are stored", rec.Code, rec.Body.String())
+		if rec := <-res; rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), `holds 1 vector(s) of \"serv-other\"`) {
+			t.Errorf("naming after the round committed its vector = %d %s, want 400 naming the vector of %s", rec.Code, rec.Body.String(), servOther)
 		}
 	})
 
@@ -674,7 +677,7 @@ func TestEmbedMigrationServingHoldsAgainstConcurrentWrites(t *testing.T) {
 		if err := tx.Commit(ctx); err != nil {
 			t.Fatal(err)
 		}
-		if rec := <-res; rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "graph_cluster_centroid") {
+		if rec := <-res; rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "graph_cluster_centroid holds centroids while no vector is stored") {
 			t.Errorf("naming after the centroid committed = %d %s, want 400 naming graph_cluster_centroid", rec.Code, rec.Body.String())
 		}
 	})
