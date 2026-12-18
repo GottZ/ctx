@@ -464,12 +464,32 @@ def bundled_plugins_dir() -> Optional[Path]:
     return root / "plugins" if root is not None else None
 
 
+MANIFESTS = ("plugin.yaml", "plugin.yml")      # a plugin's manifest, in the order Hermes looks for it
+
+
+def plugin_manifest(folder: os.PathLike | str, *, regular: bool = False) -> Optional[Path]:
+    """The manifest Hermes reads for the plugin in ``folder``: ``plugin.yaml``, else ``plugin.yml``. Without
+    ``regular`` the first that exists, as Hermes finds a plugin and its platform name
+    (``hermes_cli/plugins_discovery.py``, ``gateway/config.py:Platform._scan_bundled_plugin_platforms`` and
+    ``_bundled_platform_manifest_name``); with ``regular`` the first that is a regular file, as Hermes reads the
+    ``.env`` names a platform plugin declares (``hermes_cli/config.py:_platform_manifest_paths``). The same on 0.23.2,
+    1.0.4 to 1.0.6 and main. None without one. The one selection for every reader of a manifest here."""
+    for name in MANIFESTS:
+        path = Path(folder) / name
+        try:
+            if path.is_file() if regular else path.exists():
+                return path
+        except OSError:
+            continue
+    return None
+
+
 def bundled_platforms() -> tuple[frozenset[str], dict[str, str]]:
     """``(directories, manifest name -> directory)`` of the platform plugins Hermes ships, as
     ``gateway.config.Platform._missing_`` takes them (``_scan_bundled_plugin_platforms``): each folder of the bundled
-    ``plugins/platforms`` (:func:`bundled_plugins_dir`) with an ``__init__.py`` and a ``plugin.yaml``, by its name, and
-    by the ``name:`` of its
-    manifest where that differs (``irc-platform`` names ``irc``); lower case. Empty without Hermes."""
+    ``plugins/platforms`` (:func:`bundled_plugins_dir`) with an ``__init__.py`` and a manifest (:func:`plugin_manifest`),
+    by its name, and by the ``name:`` of its manifest where that differs (``irc-platform`` names ``irc``); lower case.
+    Empty without Hermes."""
     plugins = bundled_plugins_dir()
     dirs: set[str] = set()
     aliases: dict[str, str] = {}
@@ -477,14 +497,13 @@ def bundled_platforms() -> tuple[frozenset[str], dict[str, str]]:
         return frozenset(), {}
     try:
         folders = sorted(p for p in (plugins / "platforms").iterdir()
-                         if p.is_dir() and (p / "__init__.py").is_file()
-                         and ((p / "plugin.yaml").is_file() or (p / "plugin.yml").is_file()))
+                         if p.is_dir() and (p / "__init__.py").exists() and plugin_manifest(p) is not None)
     except OSError:
         return frozenset(), {}
     dirs = {p.name.lower() for p in folders}
     for folder in folders:
-        manifest = folder / "plugin.yaml" if (folder / "plugin.yaml").is_file() else folder / "plugin.yml"
-        data = read_yaml_cached(manifest, limit=SMALL_FILE_LIMIT) or {}
+        manifest = plugin_manifest(folder)
+        data = (read_yaml_cached(manifest, limit=SMALL_FILE_LIMIT) if manifest is not None else None) or {}
         name = str(data.get("name") or "").strip().lower()
         if name and name not in dirs:
             aliases.setdefault(name, folder.name.lower())
@@ -520,8 +539,14 @@ def platform_env_names() -> frozenset[str]:
     if root is None or plugins is None:
         return frozenset()
     names: set[str] = set()
-    for manifest in sorted((plugins / "platforms").glob("*/plugin.yaml")):
-        data = read_yaml_cached(manifest, limit=SMALL_FILE_LIMIT) or {}
+    try:
+        folders = sorted(p for p in (plugins / "platforms").iterdir()
+                         if p.is_dir() and not (p.name.startswith("__") and p.name.endswith("__")))
+    except OSError:
+        folders = []
+    for folder in folders:
+        manifest = plugin_manifest(folder, regular=True)
+        data = (read_yaml_cached(manifest, limit=SMALL_FILE_LIMIT) if manifest is not None else None) or {}
         for key in ("requires_env", "optional_env"):
             for item in data.get(key) if isinstance(data.get(key), list) else ():
                 value = item.get("name") if isinstance(item, dict) else item

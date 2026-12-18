@@ -277,7 +277,17 @@ def test_every_env_name_hermes_declares_for_a_platform_is_locked(hermes):
     from dsp.managed import allowed, restricted
 
     declared: set[str] = set()
-    for manifest in sorted((hermes.src / "plugins" / "platforms").glob("*/plugin.yaml")):
+    # the manifests as Hermes selects them (plugin.yaml, else plugin.yml: hermes_cli/config.py:_platform_manifest_paths)
+    try:
+        from hermes_cli.config import _platform_manifest_paths
+
+        manifests = sorted(path for _name, path, _kind, _st in _platform_manifest_paths(source="bundled") if path)
+    except (ImportError, TypeError):
+        manifests = sorted(m for folder in (hermes.src / "plugins" / "platforms").iterdir() if folder.is_dir()
+                           for m in [next((folder / n for n in ("plugin.yaml", "plugin.yml")
+                                           if (folder / n).is_file()), None)] if m is not None)
+    assert manifests, "Hermes ships no platform plugin manifest: the comparison would show nothing"
+    for manifest in manifests:
         data = fast_safe_load(manifest.read_text(encoding="utf-8")) or {}
         for key in ("requires_env", "optional_env"):
             for item in data.get(key) or ():

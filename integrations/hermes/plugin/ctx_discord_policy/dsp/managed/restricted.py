@@ -101,12 +101,20 @@ class ProfileCheck:
 
 
 def bundled_platform_plugins() -> frozenset[str]:
-    """Names (and keys) of the platform adapters Hermes ships (``plugins/platforms/*/plugin.yaml``)."""
+    """Names (and keys) of the platform adapters Hermes ships (``plugins/platforms/<name>`` with a manifest,
+    ``hermes_api.plugin_manifest``: ``plugin.yaml``, else ``plugin.yml``)."""
     root = hermes_api.project_root()
     if root is None:
         return frozenset()
     names: set[str] = set()
-    for manifest in sorted((root / "plugins" / "platforms").glob("*/plugin.yaml")):
+    try:
+        folders = sorted(p for p in (root / "plugins" / "platforms").iterdir() if p.is_dir())
+    except OSError:
+        folders = []
+    for folder in folders:
+        manifest = hermes_api.plugin_manifest(folder)
+        if manifest is None:
+            continue
         try:
             text = hermes_api.read_small(manifest).decode("utf-8")
         except (OSError, ValueError):     # left out: its name is no platform adapter a member profile may enable

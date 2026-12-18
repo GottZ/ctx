@@ -1654,6 +1654,38 @@ def test_hermes_left_core_reading_that_fails_is_unknown_not_unused(monkeypatch, 
     assert hermes_api.left_core_installs(tmp_path) == []
 
 
+def test_a_shipped_platform_plugin_with_a_plugin_yml_manifest_counts_in_every_reader_as_hermes_reads_it(monkeypatch,
+                                                                                                        tmp_path):
+    """Hermes takes ``plugin.yaml``, else ``plugin.yml`` (``hermes_cli/plugins_discovery.py``,
+    ``gateway/config.py:Platform._scan_bundled_plugin_platforms``, ``hermes_cli/config.py:_platform_manifest_paths``,
+    0.23.2 to main): a platform plugin whose manifest is ``plugin.yml`` gives its platform name, its manifest name and
+    the ``.env`` names it declares (locked like every platform's) in each of the three readers, and with both files
+    there ``plugin.yaml`` is the one read. Red before: ``platform_env_names`` and ``bundled_platform_plugins`` read
+    ``plugin.yaml`` only, so ``XMPP_HOST`` was not locked and an ``env:XMPP_HOST`` entry let it through."""
+    platforms = tmp_path / "plugins" / "platforms"
+    for folder, files in (("xmpp", {"plugin.yml": "name: xmpp-platform\nrequires_env: [XMPP_JID]\n"
+                                                  "optional_env:\n  - name: XMPP_HOST\n"}),
+                          ("both", {"plugin.yaml": "name: both-platform\nrequires_env: [BOTH_YAML_KEY]\n",
+                                    "plugin.yml": "name: both-other\nrequires_env: [BOTH_YML_KEY]\n"})):
+        (platforms / folder).mkdir(parents=True)
+        (platforms / folder / "__init__.py").write_text("", encoding="utf-8")
+        for name, text in files.items():
+            (platforms / folder / name).write_text(text, encoding="utf-8")
+    monkeypatch.setattr(hermes_api, "project_root", lambda: tmp_path)
+    assert hermes_api.bundled_platforms() == (frozenset({"xmpp", "both"}),
+                                              {"xmpp-platform": "xmpp", "both-platform": "both"})
+    assert hermes_api.platform_env_names() == {"XMPP_JID", "XMPP_HOST", "BOTH_YAML_KEY"}
+    assert restricted.bundled_platform_plugins() == {"platforms/xmpp", "xmpp-platform", "platforms/both",
+                                                     "both-platform"}
+    from dsp.managed import allowed
+
+    context = allowed.EnvContext(*restricted.env_categories())
+    found = allowed.env_findings({"XMPP_HOST": "x"}, context=context, unlocked=["env:XMPP_HOST"])
+    assert [(f.path, f.kind) for f in found] == [("env:XMPP_HOST", allowed.LOCKED)], found
+    assert hermes_api.plugin_manifest(platforms / "xmpp") == platforms / "xmpp" / "plugin.yml"
+    assert hermes_api.plugin_manifest(platforms / "both") == platforms / "both" / "plugin.yaml"
+
+
 def test_hermes_platform_names_take_the_shipped_platform_plugins_by_folder_and_manifest_name(monkeypatch, tmp_path):
     """``hermes_api.platform_names``: ``Platform``'s members and every folder of ``plugins/platforms`` with an
     ``__init__.py`` and a manifest, by its name and by the manifest's ``name:`` (as ``Platform._missing_`` takes

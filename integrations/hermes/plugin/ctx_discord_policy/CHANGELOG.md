@@ -76,6 +76,10 @@ Hermes main, 0.23.2 and 1.0.6 (executed).
 - The gateway's log says once per process when the check that takes members out stands still because no apply of
   the running version has completed (after an update of the plugin without an apply), and again only after it acted
   in between. Before, only `status` said so.
+- A manifest of a platform plugin Hermes ships is read as Hermes reads it, `plugin.yaml`, else `plugin.yml`, by every
+  reader of the check: the platform names, the `.env` names the plugin declares (locked) and the adapters a member
+  profile may enable. Two of them read `plugin.yaml` only, so the `.env` names of a plugin with a `plugin.yml` would
+  not have been locked; no Hermes release ships one today (0.23.2, 1.0.4 to 1.0.6, main).
 - The check reads four more names outside Hermes' published plugin API, all from `hermes_cli.left_core_migration`:
   `LEFT_CORE`, `feature_in_use`, `retired_platform_keys`, and its installer module `migrate` (the records it reads
   before it installs); the README lists them.
