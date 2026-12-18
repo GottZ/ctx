@@ -74,6 +74,11 @@ key; and the daily compatibility run now also reports a key Hermes adds below a 
 - **The private-value scan skips its two generic id rules for that file only.** Hermes ships an id among its defaults
   (`tts.mistral.voice_id`), which the rules for any UUID and shortened id would report there and in every earlier
   version of the file. The keyed rules, private UUIDs among them, and the path rules still read it.
+- **The scan's exemptions hold for the plugin's own files only.** They were looked up by the file's path as the scan
+  labels it, which for a file added with `--also` is its path from the repository top: a file named
+  `tests/contract/hermes_defaults.json`, `ci/private_scan.py` or `ci/private_patterns.txt` at the top of the
+  repository got the plugin file's exemption, in the tree and in its earlier versions, and the plugin's own fixture
+  lost it when `--also` named it. Each file is now looked up by its path inside the plugin.
 
 ## 4.2.2
 

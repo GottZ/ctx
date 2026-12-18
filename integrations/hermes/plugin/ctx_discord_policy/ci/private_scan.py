@@ -65,8 +65,12 @@ GENERIC_RULES = (
     # Shortened ids as they get quoted in notes ("0123abcd-4567"): 8 hex, dash, 4 hex.
     ("id-prefix", re.compile(r"(?<![0-9A-Za-z])[0-9a-f]{8}-[0-9a-f]{4}(?![0-9A-Za-z])")),
 )
+# The exemptions below name files of the plugin by their path inside it, and hold for those files only (looked up by
+# plugin_name()): a file of the same name elsewhere in the repository, added with --also, gets none of them.
+SCANNER_FILE = "ci/private_scan.py"
+PATTERN_FILE = "ci/private_patterns.txt"
 # The scanner spells its own plain generic rules; keyed rules still apply to it.
-GENERIC_EXEMPT = {"ci/private_scan.py"}
+GENERIC_EXEMPT = {SCANNER_FILE}
 # Hermes' public DEFAULT_CONFIG as the contract suite reviewed it: Hermes ships ids among its defaults (a voice id of
 # a speech provider), which the generic id rules would report in this file and in every earlier version of it. Only
 # those two rules are skipped there; the keyed rules (private UUIDs among them) and the path rules still apply.
@@ -289,6 +293,13 @@ def also_files(root: Path, also: list[str]) -> list[str]:
     return files
 
 
+def plugin_name(name: str, prefix: str) -> str | None:
+    """The path inside the plugin of a file given by its path from the repository top (``prefix``: the plugin's,
+    :func:`repo_prefix`), or None for a file outside it: the one name the exemptions are looked up by, for the
+    plugin's own files and an ``--also`` file alike."""
+    return name[len(prefix):] if name.startswith(prefix) else None
+
+
 def _in_also(name: str, also: list[str]) -> bool:
     return any(name == path.rstrip("/") or name.startswith(path.rstrip("/") + "/") for path in also)
 
@@ -319,30 +330,36 @@ def commit_messages(root: Path, also: list[str] = ()) -> list[tuple[str, str]]:
             for sha in shas]
 
 
-def history_blobs(root: Path, current: set[str], also: list[str] = ()) -> list[tuple[str, str]]:
+def history_blobs(root: Path, current: set[str], also: list[str] = ()) -> list[tuple[str, str, str | None]]:
     """Every version of a file under ``root`` (or an ``--also`` path) reachable from HEAD that is not in the
-    current tree: (label relative to ``root``, or from the repository top for an ``--also`` path; blob id)."""
+    current tree: (label relative to ``root``, or from the repository top for an ``--also`` path; blob id; the path
+    inside the plugin, None for a file outside it or for content a file outside it also had)."""
     if subprocess.run(["git", "-C", str(root), "rev-parse", "--verify", "-q", "HEAD"],
                       capture_output=True).returncode != 0:
         return []
     prefix = repo_prefix(root)
-    seen: dict[str, str] = {}
+    seen: dict[str, tuple[str, str | None]] = {}
     walk = _git(root, "rev-list", "--objects", "HEAD", *_scope(root, also)).decode("utf-8", "replace")
     for line in walk.splitlines():
         sha, _, name = line.partition(" ")
+        own = plugin_name(name, prefix)
         if _in_also(name, also):
             pass  # a file of the plugin elsewhere in the repository: labelled from the top
-        elif not name.startswith(prefix):
+        elif own is None:
             continue  # the trees above root, which the path-limited walk passes through
         else:
-            name = name[len(prefix):]
-        if name and sha not in current and sha not in seen:
-            seen[sha] = name
+            name = own
+        if not name or sha in current:
+            continue
+        if sha not in seen:
+            seen[sha] = (name, own)
+        elif seen[sha][1] != own:
+            seen[sha] = (seen[sha][0], None)  # the same content under another name: no exemption
     blobs = []
-    for sha, name in seen.items():
+    for sha, (name, own) in seen.items():
         kind = _git(root, "cat-file", "-t", sha).decode().strip()
         if kind == "blob":
-            blobs.append((f"{name}@{sha[:12]}", sha))
+            blobs.append((f"{name}@{sha[:12]}", sha, own))
     return blobs
 
 
@@ -416,17 +433,19 @@ def main(argv: list[str] | None = None) -> int:
         files = tracked_files(args.root)
         extra = also_files(args.root, args.also) if args.also else []
         top = repo_top(args.root) if extra else args.root
+        prefix = repo_prefix(args.root) if extra else ""
         findings: list[str] = []
-        for name, path in [(n, args.root / n) for n in files] + [(n, top / n) for n in extra]:
+        for name, path, own in ([(n, args.root / n, n) for n in files]
+                                + [(n, top / n, plugin_name(n, prefix)) for n in extra]):
             if not (path.is_file() or path.is_symlink()):
                 continue
             for text, short in _file_texts(path):
-                if name == "ci/private_patterns.txt":
+                if own == PATTERN_FILE:
                     # Only comments can carry prose; hash lines are validated by load_patterns().
                     text = "\n".join(line if line.startswith("#") else "" for line in text.splitlines())
                 findings += scan_text(name, text, key, patterns, contexts=contexts,
-                                      generic=name not in GENERIC_EXEMPT, short_words=short,
-                                      skip=GENERIC_SKIP.get(name, frozenset()))
+                                      generic=own not in GENERIC_EXEMPT, short_words=short,
+                                      skip=GENERIC_SKIP.get(own, frozenset()))
             findings += scan_text(f"{name} (file name)", name, key, patterns, contexts=contexts)
         messages = [] if args.no_commits else commit_messages(args.root, args.also)
         for sha, body in messages:
@@ -436,13 +455,13 @@ def main(argv: list[str] | None = None) -> int:
             listed = _git(top, "ls-files", "-s", "--", *(f":(top,literal){n}" for n in extra)).decode()
             current |= {line.split()[1] for line in listed.splitlines() if line}
         history = [] if args.no_history else history_blobs(args.root, current, args.also)
-        for label, sha in history:
-            if label.startswith("ci/private_patterns.txt@") or label.startswith("ci/private_scan.py@"):
+        for label, sha, own in history:
+            if own in (PATTERN_FILE, SCANNER_FILE):
                 continue  # superseded pattern files carry digests by design; the scanner spells generic rules
             name = label.rsplit("@", 1)[0]
             for text, short in blob_texts(name, _git(args.root, "cat-file", "-p", sha)):
                 findings += scan_text(f"history {label}", text, key, patterns, contexts=contexts, short_words=short,
-                                      skip=GENERIC_SKIP.get(name, frozenset()))
+                                      skip=GENERIC_SKIP.get(own, frozenset()))
         for name in args.text_env:
             findings += scan_text(f"${name}", os.environ.get(name, ""), key, patterns, contexts=contexts)
     except (ScanError, OSError) as exc:

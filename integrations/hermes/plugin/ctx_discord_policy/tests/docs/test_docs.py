@@ -481,6 +481,55 @@ def test_files_of_the_plugin_outside_its_directory_are_scanned_with_also(tmp_pat
     assert run("e", "--also", "assets/missing.webp") == 2
 
 
+def test_the_scanners_exemptions_hold_for_the_plugins_own_files_only(tmp_path, monkeypatch):
+    """The exemptions name files of the plugin (``GENERIC_SKIP``, ``GENERIC_EXEMPT``, the pattern file's hash lines,
+    the skipped history of the scanner and its pattern file). A file of the same name elsewhere in the repository,
+    added with ``--also``, gets none of them: neither as it is nor in its earlier versions."""
+    scan = _scanner()
+    repo = tmp_path / "repo"
+    plugin = repo / "integrations" / "plug"
+    key_file = tmp_path / "key"
+    key_file.write_text(KEY.decode(), encoding="utf-8")
+    patterns = scan.pattern_line(KEY, "key-check", "-") + "\n" + scan.pattern_line(KEY, "word", "zebraquokka") + "\n"
+    public = "-".join(SYNTHETIC_UUID_PARTS)       # no pattern names it: only the generic uuid rule reports it
+    fixture, scanner = "tests/contract/hermes_defaults.json", "ci/private_scan.py"
+    pattern_file = "ci/private_patterns.txt"
+    steps = (  # (branch, message, {path: text}); each branch continues the one before it
+        ("a", "start", {f"integrations/plug/{pattern_file}": patterns,
+                        f"integrations/plug/{fixture}": f'{{"voice_id": ["{public}"]}}\n',
+                        fixture: f'{{"id": "{public}"}}\n', scanner: f"ID = '{public}'\n",
+                        pattern_file: "word 11 zebraquokka\n"}),
+        ("b", "clean", {fixture: "{}\n", scanner: "ID = ''\n", pattern_file: "# nothing\n"}),
+    )
+    stream = []
+    for mark, (branch, message, files) in enumerate(steps, 1):
+        body = [f"commit refs/heads/{branch}", f"mark :{mark}", "committer Test <test@example.invalid> 0 +0000",
+                f"data {len(message.encode())}", message]
+        if mark > 1:
+            body.append(f"from :{mark - 1}")
+        for name, data in files.items():
+            raw = data.encode("utf-8")
+            body += [f"M 100644 inline {name}", f"data {len(raw)}", data]
+        stream.append("\n".join(body) + "\n")
+    _git_repo(repo, "".join(stream))
+    monkeypatch.setattr(scan, "PATTERNS", plugin / "ci" / "private_patterns.txt")
+
+    def run(branch, *extra):
+        _checkout(repo, branch)
+        return scan.main(["--root", str(plugin), "--key-file", str(key_file), "--no-commits", *extra])
+
+    got, wanted = {}, {}
+    for outside in (fixture, scanner, pattern_file):
+        got[outside, "as it is"] = run("a", "--no-history", "--also", outside)
+        got[outside, "removed"] = run("b", "--no-history", "--also", outside)
+        got[outside, "earlier version"] = run("b", "--also", outside)
+        wanted.update({(outside, "as it is"): 1, (outside, "removed"): 0, (outside, "earlier version"): 1})
+    # the plugin's own fixture keeps its exemption, also when --also names it from the repository top
+    got["own fixture"], got["own fixture with --also"] = run("a"), run("a", "--also", f"integrations/plug/{fixture}")
+    wanted.update({"own fixture": 0, "own fixture with --also": 0})
+    assert got == wanted
+
+
 def test_binary_files_are_scanned_whole_and_short_words_only_in_their_text_fields(tmp_path):
     """An image is read whole (latin-1) for every rule but the short words: its compressed data holds short letter
     pairs at random, which the short-word rule would report. Short words are looked for in its text fields:
