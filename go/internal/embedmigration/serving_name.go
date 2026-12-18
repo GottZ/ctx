@@ -160,15 +160,20 @@ func CheckNameServing(ctx context.Context, q Querier, model string) (*NamedServi
 // binding for the whole batch; SHARE does not wait for it, so a batch bound
 // to no model could otherwise pick the first vectors of the named one and
 // compare them with the shipped thresholds. On a store whose vectors are the
-// model's it does not: every batch before the naming has compared them with
-// the values of before, and a guard batch, or a verdict pass
-// (guard.servingUnmoved), that bound itself before the commit decides the
-// blocks it picked as they all were and writes after the commit. The
-// exclusive lock would gain nothing and would end the naming on a busy
-// store: a transaction that read context_blocks before the SHARE lock and
-// writes during the scan waits for it, and the exclusive request and that
-// write wait for each other — a deadlock (40P01) PostgreSQL ends at once,
-// for the naming when the other's write waits already.
+// model's it does not, and that case stays open there (issue #706): a guard
+// batch that bound itself before the commit — also one that starts while the
+// naming holds its SHARE lock, which neither ACCESS SHARE nor the pick's row
+// locks wait for — decides the blocks it picked, up to one batch per
+// instance, with the values of before and writes after the commit; the
+// counters of the answer are read before the commit and do not count them. A
+// verdict pass reads the pointer again under the block's row lock
+// (guard.servingUnmoved): after the commit it is stale and writes nothing,
+// except the one block whose read came before the commit. The exclusive lock
+// would close the case and cannot be taken here: a transaction that read
+// context_blocks before the SHARE lock and writes during the scan waits for
+// it, and the exclusive request and that write wait for each other — a
+// deadlock (40P01) PostgreSQL ends at once, for the naming when the other's
+// write waits already.
 func NameServing(ctx context.Context, tx pgx.Tx, model string, underLock func(pgx.Tx) error) (*NamedServing, error) {
 	res, err := nameServingChecks(ctx, tx, model, true)
 	if err != nil || !res.Changed {
