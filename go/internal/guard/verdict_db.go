@@ -532,10 +532,14 @@ type VerdictPlan struct {
 
 // servingUnmoved reads the serving model in tx and refuses with
 // ErrVerdictStale when it is not model — the one a verdict pass was bound to
-// ("" = none named): a swap moved the pointer since the binding, and what the
-// pass read or decided belongs to the other space (issue #651, points 6 and
-// 12). The caller has taken a lock on context_blocks first, which the swap's
-// renames wait for, so the answer holds to its commit.
+// ("" = none named): a swap or a naming moved the pointer since the binding,
+// and what the pass read or decided belongs to the other space or the
+// values of before (issue #651, points 6 and 12; issue #706). The caller has
+// taken a lock on context_blocks first, which the swap's renames wait for,
+// so the answer holds to its commit; a writer takes the lock its writes
+// take (ApplyVerdict), which a naming's SHARE lock waits for as well. A
+// reader's ACCESS SHARE (verdictNearest) does not hold a naming back: what
+// it reads is a plan, and its write checks again.
 func servingUnmoved(ctx context.Context, tx pgx.Tx, model string) error {
 	now, err := embedmigration.ReadServingModel(ctx, tx)
 	if err != nil {
@@ -581,9 +585,10 @@ var verdictCandidateLockSQL = `SELECT ` + store.SupersededSQL("cb") + ` FROM con
 const verdictMetaSQL = `jsonb_build_object('verdict', $3::text, 'action', $4::text, 'candidate', $5::text,
 	'source', $6::text, 'at', ` + flagStampSQL + `, 'pairs', $7::int) || $8::jsonb`
 
-// ApplyVerdict writes plan in one short transaction. Lock order, every lock
-// after the first without a wait: the scope's supersedes lock — SHARED, or
-// EXCLUSIVE when a pair of the plan links (below) — then the block row (SKIP
+// ApplyVerdict writes plan in one short transaction. Lock order: the scope's
+// supersedes lock — SHARED, or EXCLUSIVE when a pair of the plan links (below)
+// — then context_blocks in ROW EXCLUSIVE mode, both waited for; every lock
+// after the table lock without a wait: the block row (SKIP
 // LOCKED: ErrVerdictStale when held, gone or changed), the judged candidates
 // (FOR SHARE SKIP LOCKED), then by plan:
 //   - archive: the guard batch's own claim (claimArchive — pair advisory locks,
@@ -604,8 +609,14 @@ const verdictMetaSQL = `jsonb_build_object('verdict', $3::text, 'action', $4::te
 //     key-share lock taken without waiting (a candidate held otherwise loses
 //     its link, never the verdict) — and status clean.
 //
-// The scope lock is the first lock and the only one waited for. A dream link
-// batch holds it shared while it inserts link rows and then locks their
+// The advisory locks of lockVerdictScope come first, then context_blocks in
+// ROW EXCLUSIVE mode (guardBindLockSQL, the lock the writes take anyway,
+// taken before the pointer is read): the only locks waited for. The table
+// lock waits behind a holder of SHARE or stronger (a naming of the serving
+// model, a swap's renames, a migration's CREATE INDEX) and behind a request
+// for one queued before it; the verdict's first UPDATE waited for the same
+// before issue #706, later and with the block's row held. A dream link
+// batch holds the scope lock shared while it inserts link rows and then locks their
 // targets for the reconcile; a verdict that held a candidate FOR SHARE and
 // then inserted the same link row closed a cycle with it (40P01, review B8 of
 // #635, round 2). A plan that links therefore takes the scope lock
@@ -639,6 +650,13 @@ func ApplyVerdict(ctx context.Context, pool interface {
 		if err := lockVerdictScope(ctx, tx, scope, plan); err != nil {
 			return err
 		}
+		// The lock the verdict's writes take, before the pointer is read
+		// (servingUnmoved): a swap's renames and a naming of the serving
+		// model (SHARE, issue #706) wait for this write from here on, and
+		// one in progress is waited for here.
+		if _, err := tx.Exec(ctx, guardBindLockSQL); err != nil {
+			return fmt.Errorf("guard: apply verdict: lock context_blocks: %w", err)
+		}
 		var lockedScope, typeName string
 		b := plan.Block
 		if err := tx.QueryRow(ctx, verdictLockSQL, plan.BlockID, plan.ContentHash, b.Title, b.TypeName, b.Scope, b.Category).
@@ -651,9 +669,9 @@ func ApplyVerdict(ctx context.Context, pool interface {
 		if lockedScope != scope {
 			return ErrVerdictStale // moved between the two reads: the next pass decides in its new scope
 		}
-		// The plan was made in the space of plan.Model; a swap since makes it
-		// stale (issue #651, point 12). Read after the block's row lock,
-		// which a swap's renames wait for.
+		// The plan was made in the space of plan.Model; a swap or a naming
+		// since makes it stale (issue #651, point 12; issue #706). Read after
+		// the lock above, which both wait for.
 		if err := servingUnmoved(ctx, tx, plan.Model); err != nil {
 			return err
 		}

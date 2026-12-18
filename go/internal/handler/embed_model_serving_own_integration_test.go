@@ -19,12 +19,17 @@ package handler
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"math"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/GottZ/ctx/internal/backends"
@@ -103,6 +108,129 @@ func servGuardRun(t *testing.T, pool *pgxpool.Pool) {
 	if _, err := guard.RunGuardBatch(ctx, pool, reg.Snapshot(), 50, config.Defaults().GuardSearch()); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// servBatchPool is the pool surface guard.RunGuardBatch takes.
+type servBatchPool interface {
+	BeginTx(ctx context.Context, opts pgx.TxOptions) (pgx.Tx, error)
+	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
+}
+
+// servBatchAsync runs one guard batch as the scheduler runs it (its batch
+// limit, the shipped search) on p, in the background.
+func servBatchAsync(t *testing.T, pool *pgxpool.Pool, p servBatchPool) <-chan error {
+	t.Helper()
+	ctx := context.Background()
+	reg := blocktype.NewRegistry()
+	if err := reg.Reload(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	set := reg.Snapshot()
+	out := make(chan error, 1)
+	go func() {
+		_, err := guard.RunGuardBatch(ctx, p, set, 100, config.Defaults().GuardSearch())
+		out <- err
+	}()
+	return out
+}
+
+// servPausedPool hands a guard batch a transaction that stops before its
+// first statement that begins with at, until resume: with "SAVEPOINT " a
+// batch that holds its bind lock and its binding and has picked nothing yet
+// (the pick's savepoint comes first, then each block's).
+type servPausedPool struct {
+	*pgxpool.Pool
+	at       string
+	once     sync.Once
+	paused   chan struct{}
+	release  chan struct{}
+	released sync.Once
+}
+
+func servPause(t *testing.T, pool *pgxpool.Pool, at string) *servPausedPool {
+	t.Helper()
+	p := &servPausedPool{Pool: pool, at: at, paused: make(chan struct{}), release: make(chan struct{})}
+	t.Cleanup(p.resume)
+	return p
+}
+
+func (p *servPausedPool) resume() { p.released.Do(func() { close(p.release) }) }
+
+func (p *servPausedPool) BeginTx(ctx context.Context, opts pgx.TxOptions) (pgx.Tx, error) {
+	tx, err := p.Pool.BeginTx(ctx, opts)
+	if err != nil {
+		return nil, err
+	}
+	return &servPausedTx{Tx: tx, p: p}, nil
+}
+
+type servPausedTx struct {
+	pgx.Tx
+	p *servPausedPool
+}
+
+func (t *servPausedTx) Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
+	if strings.HasPrefix(sql, t.p.at) {
+		t.p.once.Do(func() {
+			close(t.p.paused)
+			<-t.p.release
+		})
+	}
+	return t.Tx.Exec(ctx, sql, args...)
+}
+
+// servAwaitPaused waits until the batch stopped at its pause; a batch that
+// ends before it got there fails the test at once.
+func servAwaitPaused(t *testing.T, p *servPausedPool, batch <-chan error) {
+	t.Helper()
+	select {
+	case <-p.paused:
+	case err := <-batch:
+		t.Fatalf("the guard batch ended (%v) before it reached %q", err, p.at)
+	}
+}
+
+// servAwaitLockWait waits until a transaction of this database waits for a
+// lock on context_blocks in mode (pg_locks: "RowExclusiveLock" for a guard
+// batch's bind lock or a write, "ShareLock" for a naming's check), so the
+// test releases what it holds only once the other side is queued behind it.
+// No such wait within 10 s fails the test.
+func servAwaitLockWait(t *testing.T, pool *pgxpool.Pool, mode string) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		var n int
+		if err := pool.QueryRow(context.Background(), `SELECT count(*) FROM pg_locks
+			WHERE locktype = 'relation' AND NOT granted AND mode = $1
+			  AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
+			  AND relation = 'context_blocks'::regclass`, mode).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		if n > 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("no transaction waits for %s on context_blocks after 10 s", mode)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// servNearStore is a store of the model's vectors in which three blocks wait
+// for the guard at cosine 0.99 to three checked ones: the shipped 0.98
+// archives them, the model's calibration (0.995) sends them to review.
+func servNearStore(t *testing.T) (*pgxpool.Pool, *ManageHandler, []string) {
+	t.Helper()
+	pool, h := servSetup(t)
+	for i := 0; i < 3; i++ {
+		servOwnBlock(t, pool, fmt.Sprintf("anchor %d", i), "private", servModel, servOwnVec(30+2*i, -1, 1))
+	}
+	servGuardRun(t, pool)
+	near := make([]string, 3)
+	for i := range near {
+		near[i] = servOwnBlock(t, pool, fmt.Sprintf("near %d", i), "private", servModel, servOwnVec(30+2*i, 31+2*i, 0.99))
+	}
+	return pool, h, near
 }
 
 type servGuardState struct {
@@ -320,6 +448,24 @@ func TestEmbedMigrationServingRefusesWhatIsNotOwnBesideOwnVectors(t *testing.T) 
 		}
 		refused(t, pool, h, "the columns of a re-embed migration hold vectors", "embedding_old 1", "embed-migration cleanup")
 	})
+	t.Run("a label that only differs in case or a space is another model's", func(t *testing.T) {
+		pool, h := servOwnStore(t)
+		// The labels are compared as written: the register, the guard
+		// (embed_model = ANY of the serving model's labels) and create do
+		// so, and a writer that labels its vectors with another spelling of
+		// the name is another model to all of them.
+		for i, label := range []string{"Serv-Harrier", "serv-harrier "} {
+			servOwnBlock(t, pool, "spelt "+label, "private", label, servOwnVec(25+i, -1, 1))
+		}
+		refused(t, pool, h, other, `1 vector(s) of \"Serv-Harrier\"`, `1 vector(s) of \"serv-harrier \"`, `1 vector(s) of \"serv-harrier\"`, mixed)
+	})
+	t.Run("an enabled _global embed row on another model", func(t *testing.T) {
+		pool, h := servOwnStore(t)
+		// Every vector is the model's; the row would write the next ones with
+		// another model, which the named pointer then refuses.
+		createFromSeedRow(t, pool, "row-on-other", servOther)
+		refused(t, pool, h, "embeds with another model", "row-on-other", "move the row to the model or disable it first")
+	})
 	t.Run("an active migration", func(t *testing.T) {
 		pool, h := servOwnStore(t)
 		if _, err := pool.Exec(ctx, `INSERT INTO context_embed_migrations (from_model, to_model, to_backend, total_blocks) VALUES ($1, $2, 'x', 1)`, servModel, servOther); err != nil {
@@ -496,52 +642,147 @@ func TestEmbedMigrationServingOwnVectorsHoldAgainstConcurrentWrites(t *testing.T
 		}
 	})
 
-	t.Run("a guard batch bound before the naming writes after it and the naming ends", func(t *testing.T) {
-		pool, h := servOwnStore(t)
-		target := servOwnBlock(t, pool, "decided by the batch", "private", servModel, servOwnVec(23, -1, 1))
-		// A guard batch's first statements — the lock every read takes, the
-		// binding (no model yet) — then its verdict's write while the naming
-		// holds the writes of context_blocks: the write waits for the naming.
-		batch, err := pool.Begin(ctx)
+	// Issue #706: a guard batch binds the serving model after the lock its
+	// writes take (ROW EXCLUSIVE, guard.guardBindLockSQL), which the naming's
+	// SHARE lock conflicts with. Before, it bound after ACCESS SHARE, which
+	// SHARE does not wait for: a batch that bound itself to no model before
+	// the commit decided its blocks with the values of before and wrote them
+	// after the commit, uncounted by the answer.
+	t.Run("a guard batch bound before the naming is waited for, and what it decided is counted", func(t *testing.T) {
+		pool, h, near := servNearStore(t)
+		// A real batch, stopped after its bind lock and its binding (no model
+		// yet), before its pick.
+		pp := servPause(t, pool, "SAVEPOINT ")
+		batch := servBatchAsync(t, pool, pp)
+		servAwaitPaused(t, pp, batch)
+		held, release := servHold(t)
+		res := servAsync(t, h, servModel)
+		select {
+		case <-held:
+			t.Fatal("the naming took its locks while a guard batch bound to no model ran, want it to wait for the batch")
+		case rec := <-res:
+			t.Fatalf("the naming answered %d %s while a guard batch bound to no model ran, want it to wait for the batch", rec.Code, rec.Body.String())
+		case <-time.After(servQuiet):
+		}
+		servAwaitLockWait(t, pool, "ShareLock")
+		pp.resume()
+		if err := <-batch; err != nil {
+			t.Fatalf("the batch bound before the naming = %v", err)
+		}
+		servAwaitHeld(t, held, res)
+		release()
+		rec := <-res
+		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"guard_decisions_kept":{"archived_dups":3,"flagged":0}`) {
+			t.Fatalf("naming after a batch bound before it = %d %s, want 200 counting the batch's three archives", rec.Code, rec.Body.String())
+		}
+		// Decided before the naming, with the values in effect then.
+		for _, id := range near {
+			if s := servGuardOf(t, pool, id); !s.archived || s.status != "archived_dup" {
+				t.Errorf("a block at 0.99 the batch bound before the naming decided = %+v, want archived by the shipped 0.98 before the commit", s)
+			}
+		}
+		if got, want := servThresholds(t, pool, "knowledge"), [2]float64{0.995, 0.935}; got != want {
+			t.Errorf("the next batch binds %v, want the calibration's %v", got, want)
+		}
+	})
+
+	t.Run("a guard batch that holds the writes past the lock timeout is named in the answer", func(t *testing.T) {
+		pool, h, near := servNearStore(t)
+		pp := servPause(t, pool, "SAVEPOINT ")
+		batch := servBatchAsync(t, pool, pp)
+		servAwaitPaused(t, pp, batch)
+		// The naming's lock_timeout is 5 s; the batch holds its bind lock past it.
+		rec := <-servAsync(t, h, servModel)
+		pp.resume()
+		if err := <-batch; err != nil {
+			t.Fatalf("the batch = %v", err)
+		}
+		body := rec.Body.String()
+		if rec.Code != http.StatusInternalServerError || !strings.Contains(body, "the writes were not free within the lock timeout, nothing was written (context_blocks)") ||
+			!strings.Contains(body, "a guard batch holds them from its first statement to its commit") || !strings.Contains(body, "55P03") {
+			t.Errorf("naming behind a guard batch past the lock timeout = %d %s, want 500 naming the guard batch", rec.Code, body)
+		}
+		if p := servPointer(t, pool); p != "" {
+			t.Errorf("pointer after the lock timeout = %q, want none", p)
+		}
+		for _, id := range near {
+			if s := servGuardOf(t, pool, id); !s.archived || s.status != "archived_dup" {
+				t.Errorf("a block the batch decided while no model was named = %+v, want archived by the shipped 0.98", s)
+			}
+		}
+	})
+
+	t.Run("a guard batch that starts during the naming waits and decides with the model's calibration", func(t *testing.T) {
+		pool, h, near := servNearStore(t)
+		held, release := servHold(t)
+		res := servAsync(t, h, servModel)
+		servAwaitHeld(t, held, res)
+		batch := servBatchAsync(t, pool, pool)
+		servAwaitLockWait(t, pool, "RowExclusiveLock")
+		select {
+		case err := <-batch:
+			t.Fatalf("a guard batch ended (%v) while the naming held its locks, want it to wait", err)
+		default:
+		}
+		release()
+		rec := <-res
+		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"guard_decisions_kept":{"archived_dups":0,"flagged":0}`) {
+			t.Fatalf("naming = %d %s, want 200 with nothing decided before it", rec.Code, rec.Body.String())
+		}
+		if err := <-batch; err != nil {
+			t.Fatalf("the batch that waited for the naming = %v", err)
+		}
+		for _, id := range near {
+			if s := servGuardOf(t, pool, id); s.archived || s.status != "needs_review" || s.duplicate != 0.995 {
+				t.Errorf("a block at 0.99 decided by the batch that started during the naming = %+v, want needs_review under the model's 0.995 (the shipped 0.98 archives it)", s)
+			}
+		}
+	})
+
+	t.Run("a verdict planned before the naming and written during it writes nothing", func(t *testing.T) {
+		pool, h := servSetup(t)
+		a := servOwnBlock(t, pool, "a", "private", servModel, servOwnVec(40, -1, 1))
+		servGuardRun(t, pool)
+		n := servOwnBlock(t, pool, "n at 0.95 to a", "private", servModel, servOwnVec(40, 41, 0.95))
+		servGuardRun(t, pool)
+		if s := servGuardOf(t, pool, n); s.archived || s.status != "needs_review" {
+			t.Fatalf("fixture: n at 0.95 = %+v, want needs_review", s)
+		}
+		// The pass bound itself to no model and judged n the same as a.
+		bound, err := guard.BindServing(ctx, pool, blocktype.NewRegistry().Snapshot())
+		if err != nil || bound.GuardServingModel() != "" {
+			t.Fatalf("verdict binding = %q (%v), want no model", bound.GuardServingModel(), err)
+		}
+		bl, err := guard.LoadVerdictBlocks(ctx, pool, []string{n, a})
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer func() { _ = batch.Rollback(ctx) }()
-		if _, err := batch.Exec(ctx, `LOCK TABLE context_blocks IN ACCESS SHARE MODE`); err != nil {
-			t.Fatal(err)
-		}
-		set, err := guard.BindServing(ctx, batch, blocktype.NewRegistry().Snapshot())
-		if err != nil || set.GuardServingModel() != "" {
-			t.Fatalf("batch binding = %q (%v), want no model", set.GuardServingModel(), err)
-		}
+		plan := guard.VerdictPlan{BlockID: n, Block: bl[n].State(), ContentHash: bl[n].ContentHash, Archive: 0, Model: bound.GuardServingModel(),
+			Pairs: []guard.PairVerdict{{CandidateID: a, Candidate: bl[a].State(), Similarity: 0.95, Verdict: guard.VerdictSame,
+				Action: guard.VerdictActionArchive, Source: guard.VerdictSourceLLM, Detail: map[string]any{}}}}
 		held, release := servHold(t)
 		res := servAsync(t, h, servModel)
 		servAwaitHeld(t, held, res)
 		wrote := make(chan error, 1)
 		go func() {
-			_, err := batch.Exec(ctx, `UPDATE context_blocks SET guard_status = 'clean' WHERE id = $1`, target)
+			_, err := guard.ApplyVerdict(ctx, pool, bound, plan)
 			wrote <- err
 		}()
+		servAwaitLockWait(t, pool, "RowExclusiveLock")
 		select {
 		case err := <-wrote:
-			t.Fatalf("the batch's write ended (%v) while the naming held the writes, want it to wait", err)
-		case <-time.After(servQuiet):
+			t.Fatalf("the verdict's write ended (%v) while the naming held its locks, want it to wait", err)
+		default:
 		}
-		// Released, the naming writes the pointer and commits — an exclusive
-		// lock here would wait for the batch's ACCESS SHARE while the batch
-		// waits for the naming's SHARE: a deadlock the naming loses.
 		release()
 		if rec := <-res; rec.Code != http.StatusOK {
-			t.Fatalf("naming beside a batch bound before it = %d %s, want 200", rec.Code, rec.Body.String())
+			t.Fatalf("naming = %d %s, want 200", rec.Code, rec.Body.String())
 		}
-		if err := <-wrote; err != nil {
-			t.Errorf("the batch's write after the naming = %v, want it through", err)
+		if err := <-wrote; !errors.Is(err, guard.ErrVerdictStale) {
+			t.Errorf("the verdict planned with no model, written after the naming = %v, want ErrVerdictStale", err)
 		}
-		if err := batch.Commit(ctx); err != nil {
-			t.Errorf("the batch's commit = %v", err)
-		}
-		if got, want := servThresholds(t, pool, "knowledge"), [2]float64{0.995, 0.935}; got != want {
-			t.Errorf("the next batch binds %v, want the calibration's %v", got, want)
+		if s := servGuardOf(t, pool, n); s.archived || s.status != "needs_review" {
+			t.Errorf("n after the stale verdict = %+v, want needs_review as before", s)
 		}
 	})
 }

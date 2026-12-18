@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // Naming the serving model of a store (issues #669 and #702).
@@ -92,7 +93,27 @@ var (
 	// naming changes nothing about how the cluster arm uses them.
 	ErrNameServingCentroidsAlone = errors.New("embedmigration: serving: graph_cluster_centroid holds centroids while no vector is stored — " +
 		"means of vectors that are gone, whose model nothing records")
+	// ErrNameServingWritesHeld: a transaction that writes context_blocks or
+	// graph_cluster_centroid held its lock past the naming's lock_timeout
+	// (55P03); nothing was written. The wrap names what holds such a lock
+	// for longer than a statement (writesHeldBy). A 500, as before.
+	ErrNameServingWritesHeld = errors.New("embedmigration: serving: the writes were not free within the lock timeout, nothing was written")
 )
+
+// writesHeldBy names, per table the vector check holds, what most often keeps
+// its writes for longer than a statement: a guard batch holds those of
+// context_blocks from its first statement to its commit (issue #706;
+// docs/operations.md, "A new installation names its serving model", has the
+// time measured per batch), a centroid build those of the centroids. The
+// naming knows the SQLSTATE and the table, not the holder: the text names the
+// likely one and says so (review of #710).
+var writesHeldBy = map[string]string{
+	"context_blocks": "the holder is not read; most often a guard batch holds them from its first statement to its commit " +
+		"(seconds for a batch of 100 blocks; ctx guard stats shows in pending_count the blocks it still has to check), " +
+		"else another transaction that wrote a block and is still open, or VACUUM, ANALYZE or CREATE INDEX CONCURRENTLY on the table — " +
+		"run it again, or while pending_count is 0",
+	"graph_cluster_centroid": "the holder is not read; most often a centroid build of the cluster arm — run it again",
+}
 
 // NamedServing is what NameServing did, or what CheckNameServing found.
 type NamedServing struct {
@@ -133,7 +154,9 @@ func CheckNameServing(ctx context.Context, q Querier, model string) (*NamedServi
 // vector of another model or without a label in the serving column
 // (ErrNameServingVectorsOfAnother), a vector in embedding_next or
 // embedding_old (ErrNameServingMigrationColumns), and centroids while no
-// vector is stored (ErrNameServingCentroidsAlone), each naming what it found.
+// vector is stored (ErrNameServingCentroidsAlone), each naming what it found;
+// a lock of the vector check not free within the caller's lock_timeout is
+// ErrNameServingWritesHeld, naming what holds it.
 // underLock, when set, runs after these checks with every lock held and may
 // refuse (the caller's check of the embed rows). Then it writes the pointer
 // (SwitchServing); the register's NOTIFY reloads every instance's settings
@@ -153,27 +176,22 @@ func CheckNameServing(ctx context.Context, q Querier, model string) (*NamedServi
 // (docs/operations.md, "A new installation names its serving model", has
 // the time measured per million blocks).
 //
-// On a store without vectors it takes context_blocks in ACCESS EXCLUSIVE
-// mode for the write and the commit, as a swap's renames do (#669): a guard
-// batch binds itself to the pointer after a lock every read of
-// context_blocks takes (ACCESS SHARE, guard.guardBindLockSQL) and keeps that
-// binding for the whole batch; SHARE does not wait for it, so a batch bound
-// to no model could otherwise pick the first vectors of the named one and
-// compare them with the shipped thresholds. On a store whose vectors are the
-// model's it does not, and that case stays open there (issue #706): a guard
-// batch that bound itself before the commit — also one that starts while the
-// naming holds its SHARE lock, which neither ACCESS SHARE nor the pick's row
-// locks wait for — decides the blocks it picked, up to one batch per
-// instance, with the values of before and writes after the commit; the
-// counters of the answer are read before the commit and do not count them. A
-// verdict pass reads the pointer again under the block's row lock
-// (guard.servingUnmoved): after the commit it is stale and writes nothing,
-// except the one block whose read came before the commit. The exclusive lock
-// would close the case and cannot be taken here: a transaction that read
-// context_blocks before the SHARE lock and writes during the scan waits for
-// it, and the exclusive request and that write wait for each other — a
-// deadlock (40P01) PostgreSQL ends at once, for the naming when the other's
-// write waits already.
+// A guard batch binds itself to the pointer after it takes context_blocks in
+// ROW EXCLUSIVE mode, the lock its writes take (guard.guardBindLockSQL), and
+// a verdict's write reads the pointer after the same lock (guard.
+// ApplyVerdict): SHARE waits for a batch or a verdict write that holds it,
+// so what that decided with the values of before commits before the check
+// and is counted by the caller's answer, and one that starts until the
+// commit waits at that lock and then reads the pointer this writes (issue
+// #706). A guard batch of a release before #706 binds after ACCESS SHARE,
+// which SHARE does not wait for. No lock beyond SHARE is
+// taken for the write: beside instances with #706 an exclusive lock there
+// would gain nothing over it (it would wait for the ACCESS SHARE of an older
+// instance's batch), and it would meet every transaction that read context_blocks before the
+// SHARE lock and writes during it, each waiting for the other — a deadlock
+// (40P01) PostgreSQL ends at once, for the naming when the other's write
+// waits already (#669 took it on a store without vectors, #702 left it out
+// beside the model's vectors for that reason).
 func NameServing(ctx context.Context, tx pgx.Tx, model string, underLock func(pgx.Tx) error) (*NamedServing, error) {
 	res, err := nameServingChecks(ctx, tx, model, true)
 	if err != nil || !res.Changed {
@@ -182,11 +200,6 @@ func NameServing(ctx context.Context, tx pgx.Tx, model string, underLock func(pg
 	if underLock != nil {
 		if err := underLock(tx); err != nil {
 			return nil, err
-		}
-	}
-	if res.Vectors == 0 {
-		if _, err := tx.Exec(ctx, `LOCK TABLE context_blocks IN ACCESS EXCLUSIVE MODE`); err != nil {
-			return nil, fmt.Errorf("embedmigration: serving: hold context_blocks for the write: %w", err)
 		}
 	}
 	if err := SwitchServing(ctx, tx, model); err != nil {
@@ -299,6 +312,10 @@ func readStoredSpace(ctx context.Context, q Querier, model string, locked bool) 
 	if locked {
 		for _, table := range []string{"graph_cluster_centroid", "context_blocks"} {
 			if _, err := q.Exec(ctx, `LOCK TABLE `+table+` IN SHARE MODE`); err != nil {
+				var pgErr *pgconn.PgError
+				if errors.As(err, &pgErr) && pgErr.Code == "55P03" {
+					return s, fmt.Errorf("%w (%s): %s: %w", ErrNameServingWritesHeld, table, writesHeldBy[table], err)
+				}
 				return s, fmt.Errorf("embedmigration: serving: hold the writes of %s: %w", table, err)
 			}
 		}

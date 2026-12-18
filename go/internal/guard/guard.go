@@ -400,14 +400,23 @@ func relockKept(ctx context.Context, tx pgx.Tx, stmts pickStatements, kept []loc
 	return blocks, nil
 }
 
-// guardBindLockSQL is the batch's first statement: the lock every read of
-// context_blocks takes, taken before the serving binding is read
-// (BindServing) so that the binding holds for the whole batch. It conflicts
-// only with ACCESS EXCLUSIVE — the column renames of a swap, which move the
-// pointer in the same transaction (events.runConfirmSwapTx,
-// runRollbackSwapTx) —, and the pick takes a stronger table lock right after
-// it anyway.
-const guardBindLockSQL = `LOCK TABLE context_blocks IN ACCESS SHARE MODE`
+// guardBindLockSQL is the batch's first statement, taken before the serving
+// binding is read (BindServing) so that the binding holds for the whole
+// batch: the lock the batch's writes take anyway, as a vector write takes it
+// before it reads the pointer (store.servingSpaceLockSQL). Both commands
+// that move the pointer hold a lock this one waits for and that waits for
+// it until their commit: the column renames of a swap (ACCESS EXCLUSIVE,
+// events.runConfirmSwapTx, runRollbackSwapTx) and the naming of a serving
+// model (SHARE from its check to its commit, embedmigration.NameServing;
+// issue #706); migration 202 and the statement by hand for a pointer left
+// behind take none. ROW EXCLUSIVE is the weakest mode SHARE conflicts with: under ACCESS
+// SHARE, as before #706, a batch that started while a naming held its locks
+// bound itself to no model and decided its blocks with the values of before
+// after the commit. Readers of context_blocks and other batches do not wait
+// for it; a holder of SHARE or stronger (a naming, a swap, CREATE INDEX or
+// CREATE TRIGGER of a migration) waits for the batch's commit, and a batch
+// that starts meanwhile waits here, holding no row.
+const guardBindLockSQL = `LOCK TABLE context_blocks IN ROW EXCLUSIVE MODE`
 
 // lastGuardAtSQL stamps the end of a committed guard run. It is the guard's
 // only write of context_guard_state left (issue #341, migration 181); the
@@ -591,8 +600,9 @@ func RunGuardBatchDeferring(ctx context.Context, pool interface {
 		// whose vectors alone the batch compares (issue #651, point 1), read
 		// before the pick and after guardBindLockSQL: a swap — which renames
 		// the vector columns under ACCESS EXCLUSIVE and moves the pointer in
-		// the same transaction — waits for this one from here on, while a
-		// swap that committed before the lock is seen. With a pointer the
+		// the same transaction — and a naming of the serving model (SHARE,
+		// issue #706) wait for this one from here on, while one that
+		// committed before the lock is seen. With a pointer the
 		// pick takes only blocks of the pointed model, and only those are
 		// candidates (checkBlock): every check of the batch compares vectors
 		// of the space the thresholds belong to.
