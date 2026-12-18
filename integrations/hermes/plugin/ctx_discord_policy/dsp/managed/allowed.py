@@ -486,7 +486,7 @@ RULES += _rules(ALLOWED, _under("agent", "agent_cache api_max_retries auto_recov
                                          "gateway_startup_restore_drain_timeout gateway_startup_warmup_timeout "
                                          "gateway_timeout gateway_timeout_warning gateway_turn_lease_timeout "
                                          "image_input_mode intent_ack_continuation local_stream_stale_timeout "
-                                         "max_turns "
+                                         "max_turns offline_wait_minutes "
                                          "max_verify_nudges parallel_tool_call_guidance reasoning_overrides "
                                          "reconnect_attention_after restart_after_turn_timeout restart_drain_timeout "
                                          "run_budget_seconds sanitizer_heal_escalation_threshold service_tier "

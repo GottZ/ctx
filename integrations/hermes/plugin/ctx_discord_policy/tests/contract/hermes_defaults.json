@@ -1,4 +1,4 @@
-{"refs": ["1c995639c1", "v0.23.2", "v1.0.4", "v1.0.5", "v1.0.6", "6e1207a8890b", "ce0338f6e0d3"],
+{"refs": ["1c995639c1", "v0.23.2", "v1.0.4", "v1.0.5", "v1.0.6", "6e1207a8890b", "ce0338f6e0d3", "c317008c173a"],
  "defaults": {
   "_config_version": [55, 53, 59],
   "agent.agent_cache.idle_ttl_secs": [3600],
@@ -37,6 +37,7 @@
   "agent.local_stream_stale_timeout": [900],
   "agent.max_turns": [null],
   "agent.max_verify_nudges": [3],
+  "agent.offline_wait_minutes": [360],
   "agent.parallel_tool_call_guidance": [true],
   "agent.reasoning_echo": [false],
   "agent.reasoning_overrides": [{}],
