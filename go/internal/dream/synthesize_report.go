@@ -377,7 +377,7 @@ func generateDailyReportWindow(ctx context.Context, pool *pgxpool.Pool, r *Route
 	// title.
 	if callarchive.Enabled() { // the copies only while the archive records
 		ctx = archiveCall(ctx, "dream-daily-synthesis", sysPromptID,
-			dailyInputs{Date: date, Decisions: decisions, DreamLinks: dreamLinks, StructLinks: structLinks,
+			dailyInputs{Language: r.Language, Date: date, Decisions: decisions, DreamLinks: dreamLinks, StructLinks: structLinks,
 				NewBlocks: newBlocks, GuardQueue: guardQueue},
 			"", archiveScopes(scope), dailyBlockIDs(newBlocks), dailyArchiveSensitivity(r, scope, newBlocks), entry)
 	}

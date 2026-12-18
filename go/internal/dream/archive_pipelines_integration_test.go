@@ -517,7 +517,7 @@ func TestArchivePipelineDailySynthesis(t *testing.T) {
 			t.Fatalf("inputs show %d new blocks, want %d", len(in.NewBlocks), len(blocks))
 		}
 		sys, usr := aplMessages(t, sent[0])
-		if want, _ := dailySynthesisPromptFor(r.Language); sys != want {
+		if want, _ := dailySynthesisPromptFor(in.Language); sys != want || in.Language != r.Language {
 			t.Errorf("system prompt on the wire is not the daily body")
 		}
 		if got := buildDailyPrompt(in.Date, in.Decisions, in.DreamLinks, in.StructLinks, in.NewBlocks, in.GuardQueue); got != usr {
@@ -566,6 +566,37 @@ func TestArchivePipelineDailySynthesis(t *testing.T) {
 			map[string]backends.Sensitivity{"Notiz Router": backends.SensPublic, "Notiz Lüfter": backends.SensPublic})
 		listed(t, ctx, pool, r, w, rec, blocks, backends.SensPersonal)
 	})
+
+	// The report language picks the system prompt (dailySynthesisPromptFor):
+	// "en" and "tr" send two different texts under the one identity of the
+	// English body. The inputs carry the language, so they render the
+	// system prompt on the wire again (#716 round 2, P4).
+	for _, lang := range []string{"en", "tr"} {
+		t.Run("the report language is in the inputs, "+lang, func(t *testing.T) {
+			ctx, pool, a, _ := aplSetup(t)
+			w := aplBackend(t, answer)
+			r := aplRouter(t, ctx, pool, w.srv.URL)
+			r.Language = lang
+			run(t, ctx, pool, r, w, aplScopeA1, aplPolicy(a, "dream-daily-synthesis"),
+				map[string]backends.Sensitivity{"Notiz Router": backends.SensInternal})
+			sent, _ := w.calls()
+			rows := aplRows(t, ctx, pool)
+			if len(rows) != 1 {
+				t.Fatalf("archive rows = %d, want 1", len(rows))
+			}
+			if rows[0].promptID != promptDailySynthesisIntl.ID {
+				t.Errorf("prompt %q, want the English body %q", rows[0].promptID, promptDailySynthesisIntl.ID)
+			}
+			var in struct {
+				Language string `json:"language"`
+			}
+			aplInputs(t, rows[0], &in)
+			sys, _ := aplMessages(t, sent[0])
+			if want, _ := dailySynthesisPromptFor(in.Language); want != sys {
+				t.Errorf("the archived inputs (language %q) do not render the system prompt on the wire:\n got %q\nwant %q", in.Language, want, sys)
+			}
+		})
+	}
 
 	t.Run("max_sensitivity personal skips a credentials title", func(t *testing.T) {
 		ctx, pool, a, _ := aplSetup(t)

@@ -171,10 +171,12 @@ type temporalReviewInputs struct {
 	CreatedAt time.Time `json:"created_at"`
 }
 
-// dailyInputs are the inputs of buildDailyPrompt; the system prompt is the
-// one the call's prompt identity names (dailySynthesisPromptFor), or the
-// variant an attempt's row picked.
+// dailyInputs are the inputs of buildDailyPrompt and of the system prompt:
+// dailySynthesisPromptFor(Language), or the variant an attempt's row
+// picked. The language is not in the prompt identity: every language but
+// German sends the English body, which names the language (#716).
 type dailyInputs struct {
+	Language    string                    `json:"language"`
 	Date        string                    `json:"date"`
 	Decisions   []dailyDecisionStat       `json:"decisions,omitempty"`
 	DreamLinks  []dailyDreamLinkStat      `json:"dream_links,omitempty"`
