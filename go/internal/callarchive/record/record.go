@@ -163,6 +163,12 @@ type Recorder struct {
 	running int
 	pending atomic.Int64
 
+	// now is the recorder's clock for an attempt's start (time.Now; a test
+	// sets a clock off the database's), and dbClock maps it onto the
+	// database's for the writer.
+	now     func() time.Time
+	dbClock dbClock
+
 	jmu    sync.Mutex
 	jstats janitorStats
 	// janitorRun serializes janitor runs; chunkCache holds the per-pipeline
@@ -194,7 +200,7 @@ func New(opts Options) *Recorder {
 		// Only invalid options fail here; the options above are constant.
 		panic("record: zstd encoder: " + err.Error())
 	}
-	r := &Recorder{opts: opts, enc: enc}
+	r := &Recorder{opts: opts, enc: enc, now: time.Now}
 	r.account.limit = opts.AccountBytes
 	r.budget.base = map[string]int64{}
 	r.budget.since = map[string]int64{}
@@ -310,7 +316,7 @@ func (r *Recorder) Begin(ctx context.Context, wire httpx.Wire, path string, body
 		return nil
 	}
 	a := &tapAttempt{r: r, row: &row{
-		call: call, wire: string(wire), path: path, req: body, booked: n, start: time.Now(),
+		call: call, wire: string(wire), path: path, req: body, booked: n, start: r.now(),
 	}}
 	if att := callarchive.AttemptFrom(ctx); att != nil {
 		a.row.att = att

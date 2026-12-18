@@ -50,11 +50,12 @@ func pruneCallArchive(ctx context.Context, pool *pgxpool.Pool, tenantID string, 
 // purgeCallArchiveSQL deletes up to $3 rows of the call archive that name the
 // scope $1 and show a block that no longer exists. The rows of the blocks a
 // purge deletes went with them in their batch (deleteArchiveOfBlocks); this
-// pass is for the rest. A row without block_ids that predates the purge ($2)
-// goes only when the purge takes the whole scope ($4): such a row is a call
-// whose prompt shows no block (a query's translation or temporal check, a
-// daily report of counts, #680), so a filtered purge has deleted nothing it
-// shows. The recorder writes a row only while every block of it exists,
+// pass is for the rest. A row without block_ids that predates the purge ($2,
+// the database's now(); a row's created_at is its start on the same clock,
+// callarchive/record's dbClock) goes only when the purge takes the whole
+// scope ($4): such a row is a call whose prompt shows no block (a query's
+// translation or temporal check, a daily report of counts, #680), so a
+// filtered purge has deleted nothing it shows. The recorder writes a row only while every block of it exists,
 // under a key-share lock the purge's delete waits for (callarchive/record),
 // so a row committed after this pass names no deleted block.
 const purgeCallArchiveSQL = `DELETE FROM context_call_archive WHERE (id, created_at) IN (
@@ -200,10 +201,11 @@ var ErrArchiveScopePurged = errors.New("store: an unfiltered purge of the row's 
 
 // HoldArchiveScopes takes, in tx, the archive gate of each of scopes
 // (shared, in name order) for the insert of a call archive row without
-// block ids whose call began at start, and answers ErrArchiveScopePurged
-// when an unfiltered purge of one of them counted at or after start (the
-// row predates its as_of, and the purge's pass deletes such rows). The
-// gates hold until tx ends.
+// block ids whose call began at start (on the database's clock, the clock
+// of a purge's as_of: callarchive/record's dbClock), and answers
+// ErrArchiveScopePurged when an unfiltered purge of one of them counted at
+// or after start (the row predates its as_of, and the purge's pass deletes
+// such rows). The gates hold until tx ends.
 func HoldArchiveScopes(ctx context.Context, tx pgx.Tx, scopes []string, start time.Time) error {
 	sorted := slices.Sorted(slices.Values(scopes))
 	sorted = slices.Compact(sorted)
