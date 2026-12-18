@@ -440,6 +440,53 @@ def test_the_gateways_private_port_passes_only_unpinned(value, finding):
     assert (("gateway.api_port", LOCKED) in found) is finding, found
 
 
+# ── the keys Hermes main added after 1.0.6 (9b57a85c8ff, NousResearch/hermes-agent#172209), one decision each ───
+
+@pytest.mark.parametrize("value", [True, False])
+@pytest.mark.parametrize("key", ["ssh_sync_files", "ssh_passthrough_env"])
+def test_the_ssh_terminals_transfer_switches_are_allowed_while_the_backend_stays_local(key, value):
+    """``terminal.ssh_sync_files`` (uploads the profile's skills, credential files and caches to the SSH host and
+    copies changes back) and ``terminal.ssh_passthrough_env`` (forwards the variables a skill or
+    ``terminal.env_passthrough`` names to that host): Hermes reads them only when it builds an SSH terminal, which a
+    member profile, whose backend must be local, never does. Either value passes, in ``config.yaml`` and as the
+    ``TERMINAL_SSH_*`` name of the profile's ``.env`` Hermes projects onto the key; the backend they act on stays
+    refused."""
+    assert classify(f"terminal.{key}") == ALLOWED
+    assert findings(base(terminal={key: value}), context=CTX) == []
+    name = f"TERMINAL_{key.upper()}"
+    env = allowed.EnvContext(terminal={name: key, "TERMINAL_ENV": "backend"})
+    assert allowed.env_findings({name: str(value).lower()}, context=env) == []
+    assert paths(findings(base(terminal={key: value, "backend": "ssh"}), context=CTX)) == \
+        [("terminal.backend", LOCKED)]
+    assert paths(allowed.env_findings({name: str(value).lower(), "TERMINAL_ENV": "ssh"}, context=env)) == \
+        [("env:TERMINAL_ENV", LOCKED)]
+
+
+@pytest.mark.parametrize("unlocked", [[], ["terminal.env_type"], ["terminal"]])
+def test_the_legacy_terminal_env_type_is_held_to_local_like_the_backend_whatever_the_operator_allows(unlocked):
+    """Hermes reads ``terminal.env_type`` as the backend when ``terminal.backend`` is absent
+    (``hermes_cli/terminal_env.py:81-88``): another value than ``local`` is refused, also when the operator's
+    ``member_profile_keys`` names the key or the ``terminal`` block; ``local`` and no value pass."""
+    for value in ("ssh", "docker", " SSH"):
+        assert paths(findings(base(terminal={"env_type": value}), context=CTX, unlocked=unlocked)) == \
+            [("terminal.env_type", LOCKED)], value
+    for value in ("local", " Local", None):
+        assert findings(base(terminal={"env_type": value}), context=CTX, unlocked=unlocked) == [], value
+    assert classify("terminal.env_type") == ALLOWED
+
+
+@pytest.mark.parametrize("backend, env_type, found", [
+    ("local", "local", []),
+    # Hermes takes backend when it is there; a legacy key that names another backend is refused all the same
+    ("local", "ssh", [("terminal.env_type", LOCKED)]),
+    ("ssh", "local", [("terminal.backend", LOCKED)]),
+    ("ssh", "ssh", [("terminal.backend", LOCKED), ("terminal.env_type", LOCKED)]),
+])
+def test_with_both_terminal_backend_and_env_type_each_is_held_to_local(backend, env_type, found):
+    cfg = base(terminal={"backend": backend, "env_type": env_type})
+    assert paths(findings(cfg, context=CTX, unlocked=["terminal.env_type"])) == found
+
+
 @pytest.mark.parametrize("shipped, name, ok", [
     (None, "gemini", True),                                       # Hermes cannot say: the reviewed list
     (frozenset({"local", "openai", "gemini", "local_command"}), "gemini", True),

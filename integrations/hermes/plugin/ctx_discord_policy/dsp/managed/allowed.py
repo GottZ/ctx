@@ -19,9 +19,10 @@ while ``hooks.output_spill.enabled`` is allowed. A list is one value, read whole
 empty (``null``, ``""``, ``[]``, ``{}``) are what Hermes does without the key and are not findings, nor is
 ``false`` under a locked key, except where a required value is missing.
 
-The source references (``file:line``) are to Hermes main ``1c995639``; the per-key reasoning is in the four
-classification reports of the 4.1.0 design. ``tests/contract/test_config_keys.py`` checks that every key of
-the tested Hermes' ``DEFAULT_CONFIG`` (and every subkey of a mixed block) is classified here.
+The source references (``file:line``) are to Hermes main ``1c995639`` unless a rule's comment names a later
+commit; the per-key reasoning is in the four classification reports of the 4.1.0 design.
+``tests/contract/test_config_keys.py`` checks that every key of the tested Hermes' ``DEFAULT_CONFIG`` (and every
+subkey of a mixed block) is classified here.
 """
 
 from __future__ import annotations
@@ -489,6 +490,12 @@ RULES += _rules(LOCKED, "stt.providers tts.providers",
 
 # terminal
 RULES += _rules(ALLOWED, "terminal.backend", "local", "gateway/cwd_placeholder.py:15-37", refuse=_backend)
+# The legacy name of terminal.backend: Hermes reads it as the backend when terminal.backend is absent (main
+# 6e1207a8890: hermes_cli/terminal_env.py:81-88, applied to a served profile through
+# terminal_backends/terminal_scope.py:158). Without a rule an operator's entry for it, or for the terminal block, let
+# another backend through. Held to local like terminal.backend, also beside it (where Hermes takes terminal.backend).
+RULES += _rules(ALLOWED, "terminal.env_type", "local (the legacy name of terminal.backend)",
+                "hermes_cli/terminal_env.py:81-88", refuse=_backend)
 RULES += _rules(ALLOWED, _under("terminal", "auto_source_bashrc client_env_passthrough container_cpu container_disk "
                                             "container_memory container_persistent daemon_term_grace_seconds "
                                             "daytona_image degraded_mode docker_env docker_extra_args "
@@ -500,6 +507,19 @@ RULES += _rules(ALLOWED, _under("terminal", "auto_source_bashrc client_env_passt
                                             "process_wait_auto_notify shell_init_files sync_back_max_bytes temp_dir "
                                             "timeout vercel_image vercel_runtime"),
                 f"{_N}: only with the terminal, process or code tools", "tools/terminal_scope.py:169-271")
+# Hermes main (9b57a85c8ff, NousResearch/hermes-agent#172209; lines at main 6e1207a8890): whether an SSH terminal
+# uploads the profile's skills, credential files and caches to the SSH host and copies changes back
+# (terminal_backends/ssh.py:174-180), and whether it forwards the variables a skill or terminal.env_passthrough
+# names to that host (terminal_backends/ssh.py:381-390). Both default to true, which is what Hermes did before the
+# keys existed, and false only narrows. Hermes acts on them only when it builds an SSH terminal
+# (terminal_backends/backends.py:57-60,82-84,212-220; terminal_backends/lifecycle.py:39-44;
+# tools/code_execution_tool.py:450-453; the prompt's backend probe only for a remote TERMINAL_ENV,
+# agent/prompt_builder.py:1034-1036), and a member profile's backend must be local (terminal.backend above,
+# TERMINAL_ENV in its .env). Neither names a host; a named machine sets both off itself
+# (tools/user_device/machines.py:85-96).
+RULES += _rules(ALLOWED, _under("terminal", "ssh_sync_files ssh_passthrough_env"),
+                f"{_N}: only for an SSH terminal, which a member profile's local backend never builds",
+                "terminal_backends/backends.py:57-60,82-84,212-220; terminal_backends/ssh.py:174-180,381-390")
 
 # display
 RULES += _rules(ALLOWED, _under("display", "background_process_notifications battery bell_on_complete bell_on_prompt "
