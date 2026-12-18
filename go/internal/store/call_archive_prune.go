@@ -2,11 +2,15 @@ package store
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/GottZ/ctx/internal/pgxdb"
 )
 
 // pruneCallArchiveSQL deletes up to $2 rows of the call archive (migration
@@ -66,7 +70,10 @@ const purgeCallArchiveSQL = `DELETE FROM context_call_archive WHERE (id, created
 // purge deleted, and with unfiltered (the whole scope) the scope's rows that
 // show no block; it returns how many. A filtered purge leaves the rows of
 // the scope's other blocks and the rows that show none. A schema before
-// migration 204 has no archive.
+// migration 204 has no archive. A row without block ids still on its way to
+// the writer when the pass runs is not written: the writer reads the
+// purge's audit row under the scope's gate (HoldArchiveScopes), which the
+// purge took exclusively before this pass (waitArchiveScope).
 func purgeCallArchive(ctx context.Context, pool *pgxpool.Pool, scope string, asOf time.Time, unfiltered bool) (int64, error) {
 	have, err := pruneExisting(ctx, pool, []string{"context_call_archive"})
 	if err != nil {
@@ -133,4 +140,96 @@ func deleteArchiveOfBlocks(ctx context.Context, tx pgx.Tx, ids []string) (int64,
 		return 0, fmt.Errorf("store: delete the call archive rows of deleted blocks: %w", err)
 	}
 	return tag.RowsAffected(), nil
+}
+
+// countArchiveWithoutBlocksSQL counts the rows of the scope $1 without block
+// ids that predate $2: what an unfiltered purge's pass deletes beyond the
+// rows of its blocks (GIN idx_call_archive_scopes).
+const countArchiveWithoutBlocksSQL = `SELECT count(*) FROM context_call_archive a
+ WHERE a.scopes @> ARRAY[$1::text] AND a.block_ids IS NULL AND a.created_at <= $2`
+
+// countCallArchiveWithoutBlocks is the dry run's count of the rows above
+// (PurgeCounts.CallArchive); 0 on a schema before migration 204.
+func countCallArchiveWithoutBlocks(ctx context.Context, pool *pgxpool.Pool, scope string, asOf time.Time) (int64, error) {
+	have, err := pruneExisting(ctx, pool, []string{"context_call_archive"})
+	if err != nil {
+		return 0, err
+	}
+	if !have["context_call_archive"] {
+		return 0, nil
+	}
+	var n int64
+	if err := pool.QueryRow(ctx, countArchiveWithoutBlocksSQL, scope, asOf).Scan(&n); err != nil {
+		return 0, fmt.Errorf("store: purge count call archive: %w", err)
+	}
+	return n, nil
+}
+
+// The archive gate of a scope (#716): an advisory lock per scope name that
+// orders an unfiltered scope purge against the inserts of call archive rows
+// without block ids. A row that shows blocks needs none: the writer holds
+// its blocks (key share) and a purge's delete of one of them waits for it.
+// A row without block ids holds nothing a purge deletes, so before this
+// gate a row that began before the purge's as_of and reached the writer
+// after the purge's archive pass stayed. The writer takes the gate shared
+// for each scope of such a row (HoldArchiveScopes) and then reads, in a
+// statement of its own, whether an unfiltered purge of one of them counted
+// at or after the row's start; the purge writes that audit row before its
+// first delete and takes the gate exclusively once (waitArchiveScope)
+// before its archive pass. An insert that held the gate before commits
+// before the pass and the pass deletes its row; an insert after it reads
+// the audit row and is not written. A hash collision of two scopes costs
+// waiting, not a wrong answer.
+const (
+	archiveScopeSharedSQL    = `SELECT pg_advisory_xact_lock_shared(hashtext('ctx:archive-scope'), hashtext($1::text))`
+	archiveScopeExclusiveSQL = `SELECT pg_advisory_xact_lock(hashtext('ctx:archive-scope'), hashtext($1::text))`
+)
+
+// archiveScopePurgedSQL: an unfiltered purge (its audit row's filter is
+// empty) of one of the scopes $1 counted at or after $2. The audit row is
+// written after the count, so its created_at bounds the range of
+// idx_settings_audit_key (entity_key, created_at).
+const archiveScopePurgedSQL = `SELECT EXISTS (SELECT 1 FROM context_settings_audit a
+ WHERE a.entity_key = ANY($1::text[]) AND a.entity_type = 'scope_purge' AND a.action = 'purge'
+   AND a.created_at >= $2 AND a.new_value->'filter' = '{}'::jsonb
+   AND (a.new_value->>'as_of')::timestamptz >= $2)`
+
+// ErrArchiveScopePurged: an unfiltered purge of a scope of the row counted
+// after the row's call began; the row is not written.
+var ErrArchiveScopePurged = errors.New("store: an unfiltered purge of the row's scope ran after its call began")
+
+// HoldArchiveScopes takes, in tx, the archive gate of each of scopes
+// (shared, in name order) for the insert of a call archive row without
+// block ids whose call began at start, and answers ErrArchiveScopePurged
+// when an unfiltered purge of one of them counted at or after start (the
+// row predates its as_of, and the purge's pass deletes such rows). The
+// gates hold until tx ends.
+func HoldArchiveScopes(ctx context.Context, tx pgx.Tx, scopes []string, start time.Time) error {
+	sorted := slices.Sorted(slices.Values(scopes))
+	sorted = slices.Compact(sorted)
+	for _, sc := range sorted {
+		if _, err := tx.Exec(ctx, archiveScopeSharedSQL, sc); err != nil {
+			return fmt.Errorf("store: archive scope gate: %w", err)
+		}
+	}
+	var purged bool
+	if err := tx.QueryRow(ctx, archiveScopePurgedSQL, sorted, start).Scan(&purged); err != nil {
+		return fmt.Errorf("store: archive scope purged: %w", err)
+	}
+	if purged {
+		return ErrArchiveScopePurged
+	}
+	return nil
+}
+
+// waitArchiveScope takes the scope's archive gate exclusively and lets it go:
+// every insert that held it shared has committed (or rolled back) when it
+// returns, and every later one reads the purge's audit row.
+func waitArchiveScope(ctx context.Context, pool *pgxpool.Pool, scope string) error {
+	return pgxdb.Write(ctx, pool, pgxdb.At("store: purge archive gate"), func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, archiveScopeExclusiveSQL, scope); err != nil {
+			return fmt.Errorf("store: purge archive gate: %w", err)
+		}
+		return nil
+	})
 }

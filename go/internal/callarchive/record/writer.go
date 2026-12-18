@@ -247,10 +247,14 @@ const insertSQL = `INSERT INTO context_call_archive
   $22::jsonb, $23, $24, $25, $26, $27, $28, $29, $30,
   $32::jsonb, $33, $34::text[], $35::text[])`
 
-// insert writes the row in one transaction: the tenants of its scopes, each
+// insert writes the row in one transaction: the tenants of its scopes, for
+// a row without block ids its scopes' archive gates (shared, sorted —
+// store.HoldArchiveScopes, which an unfiltered scope purge takes
+// exclusively before its archive pass; errSkipGone after such a purge), each
 // tenant's run gate (shared, sorted — store.HoldRunTenant, which a tenant's
 // delete takes exclusively before it drains the archive), the scopes still
-// theirs, nobody opted out, then the insert. Any "no" is errSkipTenant.
+// theirs, nobody opted out, the blocks it shows, then the insert. Any other
+// "no" is errSkipTenant.
 func (r *Recorder) insert(rw *row, pol Policy, hdr headerCols, reqKey, reqZ []byte, reqBytes int, respZ []byte, respBytes int, inZ []byte, stored int64) error {
 	ctx, cancel := context.WithTimeout(context.Background(), r.opts.InsertTimeout)
 	defer cancel()
@@ -274,6 +278,19 @@ func (r *Recorder) insert(rw *row, pol Policy, hdr headerCols, reqKey, reqZ []by
 		for _, t := range tenants {
 			if !pol.Tenants[t] {
 				return errSkipTenant
+			}
+		}
+		// A row without block ids holds no block a purge deletes: it
+		// holds its scopes' archive gates instead, and an unfiltered purge
+		// of one of them that counted after the call began (the row
+		// predates its cutoff, and the purge's pass is done or waits for
+		// this insert) means no row (#716).
+		if len(rw.call.BlockIDs) == 0 {
+			if err := store.HoldArchiveScopes(ctx, tx, scopes, rw.start); err != nil {
+				if errors.Is(err, store.ErrArchiveScopePurged) {
+					return errSkipGone
+				}
+				return err
 			}
 		}
 		for _, t := range tenants {
@@ -306,7 +323,8 @@ func (r *Recorder) insert(rw *row, pol Policy, hdr headerCols, reqKey, reqZ []by
 }
 
 // errSkipGone: a block the prompt showed no longer exists (a purge deleted
-// it) — the row is not written.
+// it), or an unfiltered purge of a scope of a row without block ids ran
+// after its call began — the row is not written.
 var errSkipGone = errors.New("call archive: a block of the prompt is gone")
 
 // holdBlocks locks the row's blocks against a purge's delete until the
