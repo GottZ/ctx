@@ -29,12 +29,18 @@ func atJSONOffset(t *testing.T, now time.Time) time.Time {
 	if err := json.Unmarshal(raw, &back); err != nil {
 		t.Fatal(err)
 	}
-	_, offset := back.Zone()
-	fixed := back.In(time.FixedZone("", offset))
+	fixed := atItsOffset(back)
 	if !fixed.Equal(now) || fixed.Location() == now.Location() {
 		t.Fatalf("premise: %s at its JSON offset is %s", now, fixed)
 	}
 	return fixed
+}
+
+// atItsOffset is t in a zone fixed at t's offset: what a decoded reading
+// carries without the zone's rules, whatever time.Local is.
+func atItsOffset(t time.Time) time.Time {
+	_, offset := t.Zone()
+	return t.In(time.FixedZone("", offset))
 }
 
 // TestArchiveTemporalInputsKeepTheClocksZone (#716 round 2, P5): the
@@ -83,7 +89,13 @@ func TestArchiveTemporalInputsKeepTheClocksZone(t *testing.T) {
 	if err := json.Unmarshal(rows[0].inputs, &in); err != nil {
 		t.Fatal(err)
 	}
-	clock := in.Now
+	// The archived reading as a replay gets it: at its offset only (under
+	// TZ=America/Santiago json.Unmarshal would hand the zone's rules back by
+	// itself), then in the zone the inputs name.
+	if in.Zone != loc.String() {
+		t.Errorf("inputs zone %q, want %q", in.Zone, loc.String())
+	}
+	clock := atItsOffset(in.Now)
 	if in.Zone != "" {
 		z, err := time.LoadLocation(in.Zone)
 		if err != nil {
