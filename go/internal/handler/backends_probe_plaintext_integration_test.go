@@ -190,3 +190,55 @@ func TestProbePlaintextEmbedEquivalenceOfAnUnsavedSpec(t *testing.T) {
 		t.Errorf("the confirmed probe must carry the key as the row will: %v", auths)
 	}
 }
+
+// The backend dialog's edit sends its draft with the row's id: the write it
+// precedes is backend-update, whose check arms only when the draft moves the
+// key to another host or names another credential. A row confirmed at create
+// is probed again without a second confirm; a draft that moves its key is
+// refused as its update would be.
+func TestProbePlaintextEditOfARowArmsAsTheUpdateDoes(t *testing.T) {
+	sh := newSeedHarness(t, seedTestKeyHex, false)
+	ref := newModelStandIn(t, "openai", nil, []string{"embed"})
+	cand := newModelStandIn(t, "openai", nil, []string{"embed"})
+	other := newModelStandIn(t, "openai", nil, []string{"embed"})
+	key := newModelKey(t)
+	sh.sealSecret("peer-key", key)
+	sh.sealSecret("peer-key-2", newModelKey(t))
+	for _, row := range []map[string]any{
+		{"name": "embed-local", "base_url": ref.URL()},
+		{"name": "embed-peer", "base_url": cand.URL(), "api_key_ref": "peer-key", "confirm_plaintext_credential": true},
+	} {
+		for k, v := range map[string]any{"protocol": "openai", "trust": "full-trust", "confirm_trust_elevation": true,
+			"roles": []string{"embed"}, "locality": "local", "model_map": map[string]any{"default": map[string]any{"model": "embed"}}} {
+			row[k] = v
+		}
+		sh.manage(map[string]any{"action": "backend-create", "data": row})
+	}
+	id := sh.idOf("embed-peer")
+	probe := func(baseURL, keyRef string) (int, map[string]any) {
+		return sh.manageRaw(map[string]any{"action": "backend-test", "id": id, "data": map[string]any{
+			"probe": "embed-equivalence", "name": "embed-peer", "base_url": baseURL, "protocol": "openai",
+			"model_map": map[string]any{"default": map[string]any{"model": "embed"}}, "api_key_ref": keyRef,
+		}})
+	}
+
+	if status, answer := probe(cand.URL(), "peer-key"); status != http.StatusOK || answer["verified"] != true {
+		t.Fatalf("unchanged transport of a confirmed row: status %d, answer %v — want the probe to run", status, answer)
+	}
+	if auths := cand.authHeaders(); len(auths) == 0 || auths[0] != "Bearer "+key {
+		t.Errorf("the edit's probe carries the row's key as its calls do: %v", auths)
+	}
+	for _, c := range []struct{ name, baseURL, ref string }{
+		{"moved_to_another_host", other.URL(), "peer-key"},
+		{"another_credential", cand.URL(), "peer-key-2"},
+	} {
+		before := len(cand.seen())
+		status, answer := probe(c.baseURL, c.ref)
+		if status != http.StatusBadRequest || answer["error"] != plaintextModelKeyRefusal {
+			t.Errorf("%s: status %d, answer %v — want the update's 400 refusal", c.name, status, answer)
+		}
+		if len(other.seen()) != 0 || len(cand.seen()) != before {
+			t.Errorf("%s: the refused probe sent requests", c.name)
+		}
+	}
+}

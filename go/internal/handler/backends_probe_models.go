@@ -395,5 +395,17 @@ func (h *ManageHandler) probeCandidate(ctx context.Context, req manageRequest, s
 		cand := *b
 		return &cand, ""
 	}
-	return h.unsavedCandidate(ctx, spec)
+	// The backend dialog's edit sends its draft WITH the row's id: the write
+	// it precedes is backend-update, whose plaintext check arms only when the
+	// draft moves the key to another host or names another credential
+	// (gateBackendUpdate). The probe arms the same way; a spec without an id
+	// precedes a create and always arms.
+	armed := true
+	if req.ID != "" {
+		if prev := h.poolBackendByID(req.ID); prev != nil && prev.Host == *spec.BaseURL &&
+			spec.APIKeyRef != nil && prev.APIKeyRef == *spec.APIKeyRef {
+			armed = false
+		}
+	}
+	return h.unsavedCandidate(ctx, spec, armed)
 }

@@ -170,11 +170,13 @@ func (h *ManageHandler) equivCandidate(ctx context.Context, req manageRequest, s
 //
 // The key passes B24 before it may be sent: a ctx model key for a plain
 // http:// base_url needs the spec's confirm_plaintext_credential, exactly as
-// backend-create of the row would; without it the failure is the create's
-// refusal text (probeRefused answers it with the create's 400). Before the
-// review of #704 the probe sent such a key unconfirmed — the dialog's
-// equivalence probe since B24 existed, the seed's window probe since #704.
-func (h *ManageHandler) unsavedCandidate(ctx context.Context, spec *backendSpec) (*backends.Backend, string) {
+// the write of the row would; without it the failure is the write's refusal
+// text (probeRefused answers it with the write's 400). armed is the write's
+// arming (probeCandidate): always for a create, for an edit only when the
+// draft moves the key. Before the review of #704 the probe sent such a key
+// unconfirmed — the dialog's equivalence probe since B24 existed, the seed's
+// window probe since #704.
+func (h *ManageHandler) unsavedCandidate(ctx context.Context, spec *backendSpec, armed bool) (*backends.Backend, string) {
 	cand := backends.Backend{
 		Name:          "(unsaved)",
 		Host:          *spec.BaseURL,
@@ -227,7 +229,7 @@ func (h *ManageHandler) unsavedCandidate(ctx context.Context, spec *backendSpec)
 			if scopes, err := store.BackendSecretScopes(ctx, h.pool, cand.Scope, *spec.APIKeyRef, cand.Host); err == nil {
 				for _, s := range scopes {
 					if plaintext, err := store.ResolveRefSecret(ctx, h.pool, box, *spec.APIKeyRef, s); err == nil {
-						if plaintextModelKeyValue(cand.Host, plaintext) {
+						if armed && plaintextModelKeyValue(cand.Host, plaintext) {
 							if !spec.ConfirmPlaintextCredential {
 								clear(plaintext)
 								return nil, plaintextModelKeyRefusal
