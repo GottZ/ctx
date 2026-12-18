@@ -24,3 +24,15 @@ func archiveGroup(ctx context.Context) context.Context {
 type distillInputs struct {
 	Items []distillsource.Item `json:"items"`
 }
+
+// distillItemBlocks are the ctx blocks the items came from ("" for an item
+// of a source without blocks is left out).
+func distillItemBlocks(items []distillsource.Item) []string {
+	out := make([]string, 0, len(items))
+	for _, it := range items {
+		if it.Origin.BlockID != "" {
+			out = append(out, it.Origin.BlockID)
+		}
+	}
+	return out
+}
