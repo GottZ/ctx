@@ -490,6 +490,12 @@ RULES += _rules(LOCKED, "stt.providers tts.providers",
 
 # terminal
 RULES += _rules(ALLOWED, "terminal.backend", "local", "gateway/cwd_placeholder.py:15-37", refuse=_backend)
+# The legacy name of terminal.backend: Hermes reads it as the backend when terminal.backend is absent (main
+# 6e1207a8890: hermes_cli/terminal_env.py:81-88, applied to a served profile through
+# terminal_backends/terminal_scope.py:158). Without a rule an operator's entry for it, or for the terminal block, let
+# another backend through. Held to local like terminal.backend, also beside it (where Hermes takes terminal.backend).
+RULES += _rules(ALLOWED, "terminal.env_type", "local (the legacy name of terminal.backend)",
+                "hermes_cli/terminal_env.py:81-88", refuse=_backend)
 RULES += _rules(ALLOWED, _under("terminal", "auto_source_bashrc client_env_passthrough container_cpu container_disk "
                                             "container_memory container_persistent daemon_term_grace_seconds "
                                             "daytona_image degraded_mode docker_env docker_extra_args "

@@ -64,7 +64,8 @@ adds keeps member profiles closed until it is classified. A profile passes only 
   have, and your text for members' system prompt (`agent.system_prompt`, `personalities`, `platform_hints`). Some
   allowed keys refuse values: a context engine other than Hermes' compressor, an external memory provider, a
   Codex app-server runtime, a provider command (`key_cmd`), a speech provider that is not one of Hermes' own, a
-  terminal backend other than `local`, phone numbers left unmasked, a plugin other than this one, Hermes'
+  terminal backend other than `local` (`terminal.backend`, or its legacy name `terminal.env_type`), phone numbers
+  left unmasked, a plugin other than this one, Hermes'
   platform adapters and the platform plugins Hermes installs into every profile by default (from Hermes 0.24.0 QQ
   Bot and Weixin, recorded in `_default_plugins_installed`: each registers a platform and nothing else, stays idle
   without its credentials, and those stay locked in the `.env`) in `plugins.enabled`, unless it is one of the other
@@ -599,7 +600,9 @@ Hermes' configuration beyond the plugin's own settings.
 Update the plugin in every member profile and in the bot's profile. A member profile that sets
 `terminal.ssh_sync_files` or `terminal.ssh_passthrough_env` (Hermes main after 1.0.6) passes its check now; 4.2.1
 named both as not classified. Where that kept a server's members out, an apply lets them in (`/policy` → Apply
-configuration, or `hermes ctx-discord-policy apply`).
+configuration, or `hermes ctx-discord-policy apply`). `terminal.env_type`, which Hermes reads as the backend when
+`terminal.backend` is absent, now passes only as `local`: an entry for it (or for `terminal`) in
+`member_profile_keys` no longer lets another value through, and a member profile that carries one fails its check.
 
 ## Upgrading from 4.2.0
 

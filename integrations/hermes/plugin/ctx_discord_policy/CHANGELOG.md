@@ -5,9 +5,18 @@ Changes of the plugin from 3.0.3 on. Earlier versions are described in the commi
 ## 4.2.2
 
 The plugin follows Hermes main again (the daily compatibility run of 2026-12-18): the two keys Hermes main added to
-`DEFAULT_CONFIG` after 1.0.6 are classified. Nothing else changes. Run against Hermes main (6e1207a8890).
+`DEFAULT_CONFIG` after 1.0.6 are classified, and the legacy name of the terminal backend is held to `local` like
+the backend. Run against Hermes main (6e1207a8890).
 
 ### Security
+
+- **`terminal.env_type` is held to `local`, whatever the operator allows.** Hermes (main 6e1207a8890) reads this
+  legacy name of `terminal.backend` as the backend when `terminal.backend` is absent
+  (`hermes_cli/terminal_env.py:81-88`). The
+  allowlist did not classify it, so an operator's `member_profile_keys` entry for it, or for the whole `terminal`
+  block, let `env_type: ssh` (or any other backend) through. It now has the rule of `terminal.backend`: only `local`
+  passes, and no entry opens another value. A value other than `local` is refused also beside `terminal.backend`,
+  where Hermes would take `terminal.backend`.
 
 - **New keys of Hermes' `DEFAULT_CONFIG`, each read at Hermes' code (Hermes 9b57a85c8ff,
   NousResearch/hermes-agent#172209):** allowed, with either value, are `terminal.ssh_sync_files` (whether an SSH
