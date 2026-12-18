@@ -430,3 +430,44 @@ func TestBackendTestProbeChatKeepsItsOneTokenOverTheRowsExtraBody(t *testing.T) 
 		t.Errorf("the row's extra_body changed: %v", snap[0].ExtraBody)
 	}
 }
+
+// #704 review, point D2: probe "window" on an unsaved spec carries the spec's
+// extra_headers, as the saved row's probe does — a proxy that routes on a
+// header answers it — and the create's header rule applies first: a
+// credential carrier is refused, not sent.
+func TestBackendTestWindowOfAnUnsavedSpecCarriesItsHeaders(t *testing.T) {
+	var mu sync.Mutex
+	var seen []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		seen = append(seen, r.URL.Path)
+		mu.Unlock()
+		if r.Header.Get("X-Deployment") != "blue" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		_, _ = w.Write([]byte(`{"data":[{"id":"qwen3","max_model_len":32768}]}`))
+	}))
+	defer srv.Close()
+	spec := func(headers map[string]string) map[string]any {
+		return map[string]any{"action": "backend-test", "data": map[string]any{
+			"probe": "window", "base_url": srv.URL, "protocol": "openai", "extra_headers": headers,
+			"model_map": map[string]any{"default": map[string]any{"model": "qwen3"}}}}
+	}
+	got := probeManage(t, standInPool(), nil, spec(map[string]string{"X-Deployment": "blue"}))
+	if got.Failure != "" || got.Window == nil || got.Window.Tokens != 32768 {
+		t.Errorf("routed probe: %+v, want the window behind the routing header", got)
+	}
+	mu.Lock()
+	before := len(seen)
+	mu.Unlock()
+	got = probeManage(t, standInPool(), nil, spec(map[string]string{"Authorization": "Bearer typed-in"}))
+	if !strings.Contains(got.Failure, "extra_headers") || !strings.Contains(got.Failure, "credential carrier") {
+		t.Errorf("a credential header must be refused as the create refuses it: %+v", got)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(seen) != before {
+		t.Errorf("the refused probe sent %v", seen[before:])
+	}
+}

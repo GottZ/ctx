@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"log/slog"
+	"maps"
 	"math"
 	"net/http"
 	"sort"
@@ -201,6 +202,19 @@ func (h *ManageHandler) unsavedCandidate(ctx context.Context, spec *backendSpec)
 	}
 	if spec.Scope != nil {
 		cand.Scope = *spec.Scope
+	}
+	if len(spec.ExtraHeaders) > 0 {
+		// The row's routing headers go along as its saved probe sends them
+		// (#704 review): a proxy that routes on one answers the unsaved probe
+		// too. The create's header rule applies first — a credential carrier
+		// or a federation header is refused, not sent.
+		_, errs := backends.ValidateBackend(&backends.Backend{ExtraHeaders: spec.ExtraHeaders})
+		for _, e := range errs {
+			if e.Field == "extra_headers" {
+				return nil, "extra_headers: " + e.Message
+			}
+		}
+		cand.ExtraHeaders = maps.Clone(spec.ExtraHeaders)
 	}
 	if spec.APIKeyRef != nil && *spec.APIKeyRef != "" {
 		// Same scope rule as the pool resolver (store.BackendSecretScopes): an

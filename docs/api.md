@@ -613,8 +613,10 @@ reports (`tokens` and `source`, or `reason`, and `limit` where the server names
 the model's trained maximum) and `fallback` (`pool.external_num_ctx_fallback`).
 `probe:"window"` answers that `window` alone, with `model`, for a row (`id`) or
 an **unsaved** spec (`base_url`, `protocol`, `provider_class`, `model_map`,
-`api_key_ref`, `scope`): the seed and `ctx init` ask it before they write a
-chat row. What is read per engine, and why the trained maximum is never the
+`api_key_ref`, `scope`, `extra_headers`): the seed and `ctx init` ask it before
+they write a chat row. The spec's `extra_headers` go along as the saved row's
+would, after the create's header rule (a credential carrier or a federation
+header is the probe's `failure`, not sent). What is read per engine, and why the trained maximum is never the
 window, is in [operations — the chat row's window](operations.md#the-chat-rows-window).
 On an `ollama` row whose model is not loaded the probe loads it with the
 one-token chat first and adds its outcome as `check`. On an `ollama` row that

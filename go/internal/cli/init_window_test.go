@@ -462,6 +462,20 @@ func TestRunInitIsNotReadyOverAPoolThatCannotAnswer(t *testing.T) {
 	}
 }
 
+// #704 review, point D2: the window probe of an unsaved row carries the
+// payload's routing headers, as the row will.
+func TestProbeWindowCarriesTheRowsHeaders(t *testing.T) {
+	m := newInitMock(t, serverAdmin, nil)
+	if _, err := probeWindow(m.client(), "", map[string]any{"base_url": "http://gpu:8000",
+		"extra_headers": map[string]any{"X-Deployment": "blue"}, "trust": "full-trust"}); err != nil {
+		t.Fatal(err)
+	}
+	h, _ := m.probes[0]["extra_headers"].(map[string]any)
+	if len(m.probes) != 1 || h["X-Deployment"] != "blue" || m.probes[0]["trust"] != nil {
+		t.Errorf("probe data = %v, want the headers along and nothing the probe does not read", m.probes)
+	}
+}
+
 // #704 review, point C: a row whose base URL answers 404 at its root (vLLM)
 // is reachable=false, but its model request was sent and answered. init names
 // the request — here a model the server does not serve — not a dead host.

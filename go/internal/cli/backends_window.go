@@ -56,13 +56,14 @@ func (e windowProbeRefusal) Error() string { return e.reason }
 // probeWindow asks the server for the window of a chat row: id names a pool
 // row, otherwise spec is the unsaved row (the backend-create payload). The
 // row's server is asked by ctxd, not by this CLI — the base URL is the one the
-// server reaches (`localhost` there is the ctx container). The operator's
-// confirm of a plaintext model key goes along where the payload carries it,
-// so the probe and the create judge the key alike.
+// server reaches (`localhost` there is the ctx container). The row's routing
+// headers and the operator's confirm of a plaintext model key go along where
+// the payload carries them, so the probe reaches the server as the row will
+// and the probe and the create judge the key alike.
 func probeWindow(c *Client, id string, spec map[string]any) (windowProbeAnswer, error) {
 	data := map[string]any{"probe": "window"}
 	for _, k := range []string{"base_url", "protocol", "provider_class", "model_map", "api_key_ref", "scope", "name",
-		"confirm_plaintext_credential"} {
+		"extra_headers", "confirm_plaintext_credential"} {
 		if v, ok := spec[k]; ok {
 			data[k] = v
 		}
