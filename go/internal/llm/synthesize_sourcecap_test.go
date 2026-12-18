@@ -145,7 +145,7 @@ func TestBuildPromptSourceCutFollowsSetting(t *testing.T) {
 // TestFitSourcesToBudgetChargesTheGivenCut: the budget pass charges each
 // source at the cut the builder will render it at. Three 9000-rune sources at a
 // 6000-rune cut do not fit a 10 080-rune budget, so the pass must cut — read off
-// the surviving content, which is what the builder renders.
+// the sources as the builder renders them with the rooms the pass handed it.
 //
 // Falsifying implementation: fitSourcesToBudget charging MaxBlockChars while
 // the builder renders the raised cut — the pass sees three 1500-rune sources,
@@ -153,13 +153,14 @@ func TestBuildPromptSourceCutFollowsSetting(t *testing.T) {
 func TestFitSourcesToBudgetChargesTheGivenCut(t *testing.T) {
 	budget := promptguard.RuneBudget(5600)
 	sys, _ := selectSystemPrompt(budgetSettings(0))
-	kept, rep := fitSourcesToBudget(sys, "q", sourceCapSources(3, 9000), budget, 6000)
+	kept, rooms, rep := fitSourcesToBudget(sys, "q", sourceCapSources(3, 9000), budget, 6000)
 	if rep.Err != nil {
 		t.Fatalf("budget pass: %v", rep.Err)
 	}
+	_, user := buildPromptWith(synthesisVariant{body: sys}, oneCutNonce, "q", kept, rooms, nil, 6000)
 	total := 0
-	for _, s := range kept {
-		total += min(len([]rune(s.Content)), 6000)
+	for i := range kept {
+		total += len([]rune(renderedSource(t, user, i+1)))
 	}
 	if total > budget {
 		t.Errorf("sources the builder would render carry %d runes against a %d-rune budget — the pass measured a shorter cut than the builder renders", total, budget)

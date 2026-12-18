@@ -347,11 +347,11 @@ func TestSynthesisVariantIsTheMeasuredText(t *testing.T) {
 	const measuredNonce = "1b3767ee43e4602a"
 	v := synthesisVariants[promptSynthesisV52.ID]["plain-text"]
 	sources := []Source{{ID: "1", Title: "t", Category: "c", Content: "content", Score: 0.5}}
-	system, user := buildPromptWith(v, measuredNonce, "q", sources, nil, MaxBlockChars)
+	system, user := buildPromptWith(v, measuredNonce, "q", sources, nil, nil, MaxBlockChars)
 	if system != string(want) {
 		t.Errorf("plain-text is not the measured text:\n got %q\nwant %q", system, want)
 	}
-	bodySystem, bodyUser := buildPromptWith(synthesisVariant{body: systemPromptV52}, measuredNonce, "q", sources, nil, MaxBlockChars)
+	bodySystem, bodyUser := buildPromptWith(synthesisVariant{body: systemPromptV52}, measuredNonce, "q", sources, nil, nil, MaxBlockChars)
 	if bodyUser != user {
 		t.Error("the variant moved the user prompt")
 	}
@@ -359,7 +359,7 @@ func TestSynthesisVariantIsTheMeasuredText(t *testing.T) {
 		t.Error("the body carries the variant's text")
 	}
 	end := "2026-12-31"
-	withContext, _ := buildPromptWith(v, measuredNonce, "q", sources, []TemporalDate{{Ref: "gestern", Date: "2026-12-13", End: &end}}, MaxBlockChars)
+	withContext, _ := buildPromptWith(v, measuredNonce, "q", sources, nil, []TemporalDate{{Ref: "gestern", Date: "2026-12-13", End: &end}}, MaxBlockChars)
 	if !strings.HasSuffix(withContext, "</context>"+plainTextFormat) {
 		t.Errorf("the tail does not come after the temporal context: …%q", withContext[max(0, len(withContext)-200):])
 	}
