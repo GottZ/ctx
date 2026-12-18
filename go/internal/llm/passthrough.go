@@ -978,11 +978,9 @@ func WalkChain(ctx context.Context, chain []backends.Backend, role string, acq A
 	}
 	var lastErr error
 	acquired, floored, floor := false, false, 0
-	// refused names the rows of unknown window that refused the prompt
-	// (K27): they set no floor, and they will not take the prompt either
-	// (windowEnd). all is the chain as the caller gave it.
-	var refused []stepRowKey
-	all := chain
+	// How the walk ends when the window floor leaves no row: over the chain
+	// as the caller gave it (windowEnd).
+	ends := &windowEnd{all: chain, rules: &rules, role: role}
 	// The walk may move a row forward (equal-priority balance, StepAcquirer):
 	// it walks its own copy, never the caller's slice.
 	chain = slices.Clone(chain)
@@ -999,7 +997,7 @@ func WalkChain(ctx context.Context, chain []backends.Backend, role string, acq A
 		if skip, ended := gatewaySkip(&rules, chain, i, role, &floored, &floor); skip {
 			if ended {
 				over := fmt.Errorf("%w (num_ctx %d)", ErrPromptOverWindow, floor)
-				return nil, attempts, windowEnd(all, role, floor, refused, over, lastErr, onward)
+				return nil, attempts, ends.end(floor, over, lastErr, onward)
 			}
 			continue
 		}
@@ -1053,16 +1051,17 @@ func WalkChain(ctx context.Context, chain []backends.Backend, role string, acq A
 		// Only a KNOWN window raises the floor: an unknown row's refusal says
 		// nothing about how large a known window would have to be (the
 		// briefing's "NumCtx > the failed row's" with 0 admits every known
-		// window), only that this row will not take the prompt. b passed the
-		// floor, so its window is never lower.
-		if class == backends.ClassBadRequest && rules.WindowRule && windowBound(err) {
-			if b.NumCtx <= 0 {
-				refused = append(refused, stepRowKey{b.ID, b.Name, b.Host})
+		// window), only that this row will not take the prompt — nor will a
+		// row that does not know the model (404, 3xx). b passed the floor, so
+		// its window is never lower.
+		if class == backends.ClassBadRequest {
+			if !rules.WindowRule || !windowBound(err) || b.NumCtx <= 0 {
+				ends.ruledOut = append(ends.ruledOut, stepRowKey{b.ID, b.Name, b.Host})
 				continue
 			}
 			floored, floor = true, b.NumCtx
 			if !laterWindowAbove(chain[i+1:], role, floor) {
-				return nil, attempts, windowEnd(all, role, floor, refused, lastErr, lastErr, onward)
+				return nil, attempts, ends.end(floor, lastErr, lastErr, onward)
 			}
 		}
 	}
@@ -1094,25 +1093,39 @@ func gatewaySkip(rules *WalkRules, chain []backends.Backend, i int, role string,
 
 // windowEnd is how a gateway walk ends when no row left in it can take the
 // prompt (the K27 floor, raised by a refusal or by the check before the
-// call). With refusal — the prompt, not a row, is at fault — when no row of
-// all (the chain as the caller gave it) could still serve the prompt: every
-// row that serves role has a known window at or below the floor, or refused
-// the prompt itself (refused). Otherwise a row of a larger or unknown
-// window failed for another reason (busy, a 5xx, a dead connection) or was
-// left out after a busy answer, and the prompt may fit it on a retry: the
-// walk ends as one that ran out of rows (onward.Exhausted over lastErr, the
-// last wire attempt's error — the busy refusal after a busy answer), as it
+// call): all is the chain as the caller gave it, ruledOut the rows whose own
+// answer ruled them out for this request — a refusal of the prompt by a row
+// of unknown window (it sets no floor), a 404 or 3xx (the row does not know
+// the model).
+type windowEnd struct {
+	all      []backends.Backend
+	rules    *WalkRules
+	role     string
+	ruledOut []stepRowKey
+}
+
+// end is the walk's error at floor. refusal — the prompt, not a row, is at
+// fault — when no row of all could still serve the prompt: every row that
+// serves the role has a known window at or below the floor, is proven over
+// its window by the check before the call, or is ruled out. Otherwise a row
+// of a larger or unknown window failed for another reason (busy, a 5xx, a
+// dead connection) or was left out after a busy answer, and the prompt may
+// fit it on a retry: the walk ends as one that ran out of rows
+// (onward.Exhausted over lastErr, the last wire attempt's error — the busy
+// refusal after a busy answer; after a refusal the refusal itself), as it
 // would have without the floor. Without a wire attempt every row was passed
 // over by the floor or the check: the refusal.
-func windowEnd(all []backends.Backend, role string, floor int, refused []stepRowKey, refusal, lastErr error, onward *backends.Onward) error {
+func (w *windowEnd) end(floor int, refusal, lastErr error, onward *backends.Onward) error {
 	if lastErr == nil {
 		return refusal
 	}
-	for i := range all {
-		b := &all[i]
-		if b.ModelFor(role).Model != "" && windowAbove(b.NumCtx, floor) && !slices.Contains(refused, stepRowKey{b.ID, b.Name, b.Host}) {
-			return onward.Exhausted(fmt.Errorf("llm: chain exhausted for role %q: %w", role, lastErr))
+	for i := range w.all {
+		b := &w.all[i]
+		if b.ModelFor(w.role).Model == "" || !windowAbove(b.NumCtx, floor) || w.rules.overWindow(b) ||
+			slices.Contains(w.ruledOut, stepRowKey{b.ID, b.Name, b.Host}) {
+			continue
 		}
+		return onward.Exhausted(fmt.Errorf("llm: chain exhausted for role %q: %w", w.role, lastErr))
 	}
 	return refusal
 }

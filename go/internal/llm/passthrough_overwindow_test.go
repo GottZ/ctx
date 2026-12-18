@@ -163,6 +163,10 @@ func TestWalkWindowEndAnswersAnOpenRow(t *testing.T) {
 			map[string]ptStep{"peer": busy}, []string{"peer"}, wantOver},
 		{"a row of unknown window that refused the prompt", overWindowRules(), []backends.Backend{ptChainRow("open", 0), ptChainRow("small", 1000)},
 			map[string]ptStep{"open": {status: 400}}, []string{"open"}, wantOver},
+		{"a row of unknown window that does not know the model", overWindowRules(), []backends.Backend{ptChainRow("open", 0), ptChainRow("small", 1000)},
+			map[string]ptStep{"open": {status: 404}}, []string{"open"}, wantOver},
+		{"a row the busy rule left out and the check rules out", overWindowRules(), []backends.Backend{peerChainRow("peer", 500), ptChainRow("smallfar", 2000), peerChainRow("small", 1000)},
+			map[string]ptStep{"peer": busy}, []string{"peer"}, wantOver},
 		{"a row without a model for the role", overWindowRules(), []backends.Backend{ptChainRow("narrow", 500), {Name: "other", Host: "http://other.invalid:1", ModelMap: map[string]backends.ModelSpec{"embed": {Model: "e"}}}, ptChainRow("small", 1000)},
 			map[string]ptStep{"narrow": {status: 503}}, []string{"narrow"}, wantOver},
 		// A refusal ends the walk (K27).
