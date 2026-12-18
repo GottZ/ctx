@@ -83,18 +83,27 @@ func queueAt(t *testing.T, d *Dispatcher, ctx context.Context, origin, consumer,
 }
 
 // TestPredictiveSheddingRejectsWithoutEnqueue is gate (a), design/03 §7
-// A03-W6 (a): E = 2, L = 5 s, external_max_wait 5 s, 20 simultaneous
-// acquires of 20 consumers. Before A03-W6 18 of them queue and wait the 5 s
-// out (ErrWaitExpired after waiting); now the prediction
-// ŵ = r̂ + (⌈(Σw + w) · n_w / E⌉ − 1) · L_p50 refuses at least 15 of them at
-// once, without a lasting enqueue and without a timer, and each refusal
-// carries the Retry-After of its own position (n_w = 3 ⇒ r̂ + 5 s ≈ 10 s,
-// the two leases just started). Since the hardening after review 2 (F-1) the
-// prediction runs after the push: a predicted acquire is pushed and removed
-// again inside its own mutex section, before any wake, so the arrival
-// counter counts it — the lasting enqueues are the pushes minus the
-// predicted refusals (every refusal here is one: the budget is never ≤ 0 at
-// the door).
+// A03-W6 (a): E = 2, L = 5 s, external_max_wait 5 s, 20 acquires of 20
+// consumers: two hold E, the other 18 arrive together. Before A03-W6 all 18
+// queue and wait the 5 s out (ErrWaitExpired after waiting); now the
+// prediction ŵ = r̂ + (⌈(Σw + w) · n_w / E⌉ − 1) · L_p50 refuses at least 15
+// of them at once, without a lasting enqueue and without a timer, and each
+// refusal carries the Retry-After of its own position (n_w = 3 ⇒ r̂ + 5 s ≈
+// 10 s, the two leases just started). Since the hardening after review 2
+// (F-1) the prediction runs after the push: a predicted acquire is pushed and
+// removed again inside its own mutex section, before any wake, so the arrival
+// counter counts it — the lasting enqueues are the pushes minus the predicted
+// refusals (every refusal here is one: the budget is never ≤ 0 at the door).
+//
+// The two leases are admitted before the 18 start, so every decided acquire
+// arrived after both admissions, the position the 10 s are computed for.
+// While all 20 started together (issue #369, CI run 50208616096 on
+// 2026-12-18), an acquire could read its arrival before the first admission
+// and reach the dispatcher mutex after the second (Acquire reads the clock
+// before it takes the mutex): its wait budget then ends before the first
+// lease's predicted end, and with no waiter ahead it is refused at position
+// one with Retry-After Q(r̂) = 5 s (r̂ < 5 s). That is its own position, as
+// the product means, but not the one this gate pins.
 func TestPredictiveSheddingRejectsWithoutEnqueue(t *testing.T) {
 	s := budgetSettings(5 * time.Second)
 	s.ExternalQueuePerConsumer, s.ExternalQueuePerTenant = 0, 0
@@ -103,16 +112,21 @@ func TestPredictiveSheddingRejectsWithoutEnqueue(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	seq0 := targetSeq(d)
+	held := []*Lease{
+		mustAcquire(t, d, xctx(ctx, "a00", "tenant-a"), externalReq()),
+		mustAcquire(t, d, xctx(ctx, "a01", "tenant-a"), externalReq()),
+	}
 
 	type outcome struct {
 		l   *Lease
 		err error
 		el  time.Duration
 	}
-	out := make(chan outcome, 20)
+	const burst = 18
+	out := make(chan outcome, burst)
 	var gate sync.WaitGroup
 	gate.Add(1)
-	for i := 0; i < 20; i++ {
+	for i := 2; i < 2+burst; i++ {
 		go func(i int) {
 			gate.Wait()
 			start := time.Now()
@@ -125,7 +139,7 @@ func TestPredictiveSheddingRejectsWithoutEnqueue(t *testing.T) {
 	var refused []outcome
 	deadline := time.After(time.Second)
 collect:
-	for len(leases)+len(refused) < 20 {
+	for len(leases)+len(refused) < burst {
 		select {
 		case o := <-out:
 			if o.l != nil {
@@ -140,14 +154,15 @@ collect:
 	ts := target(t, d)
 	pushes := targetSeq(d) - seq0
 	enqueued := pushes - uint64(ts.ExternalRejects.Predicted)
-	t.Logf("20 acquires: %d admitted, %d refused within 1 s, %d pushes, %d enqueued (pushes − predicted), waiting %d, rejects %+v",
-		len(leases), len(refused), pushes, enqueued, ts.External.Waiting, ts.ExternalRejects)
+	t.Logf("2 leases held, %d acquires: %d admitted, %d refused within 1 s, %d pushes, %d enqueued (pushes − predicted), waiting %d, rejects %+v",
+		burst, len(leases), len(refused), pushes, enqueued, ts.External.Waiting, ts.ExternalRejects)
 	cancel()
-	for i := len(leases) + len(refused); i < 20; i++ {
+	for i := len(leases) + len(refused); i < burst; i++ {
 		if o := <-out; o.l != nil {
 			leases = append(leases, o.l)
 		}
 	}
+	leases = append(leases, held...)
 	for _, l := range leases {
 		l.Release()
 	}

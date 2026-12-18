@@ -244,7 +244,10 @@ func writeOutcome(err error) string {
 // that fired after the statement's last interrupt check is reported after
 // the commit of a single statement, or as the answer to the bracket's
 // COMMIT, which then never ran — only the localized message tells it from a
-// cancel. ctx sets statement_timeout on read paths only. lock_timeout's 55P03
+// cancel, and not even that for a timer that fires inside
+// disable_statement_timeout: disable_timeout clears its indicator, and the
+// held error reads as a cancel by user request (issue #632, PostgreSQL 18.6).
+// ctx sets statement_timeout on read paths only. lock_timeout's 55P03
 // can follow a commit the same way (issue #519, executed on PostgreSQL 18.6):
 // ProcSleep keeps the lock timeout's indicator when it disarms the timer
 // after the grant, and the waits at the commit — PreCommit_Notify's lock,
