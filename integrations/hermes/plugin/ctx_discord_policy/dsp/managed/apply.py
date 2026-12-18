@@ -16,7 +16,8 @@ Order of one :func:`apply`:
    whose former profile fails stays out while it fails (until the restart, or a later run that finds it passing).
 
 A member or operators' profile that cannot be prepared (its file unreadable, a value the plugin cannot write
-around, such as ``approvals: off``, or a member profile's working directory that cannot be created) is not
+around, such as ``approvals: off``, a member profile's working directory that cannot be created, a member profile's
+home that the check cannot look at, ``restricted.home_blocked``, or any error while it is read or checked) is not
 written: the servers that use it are not let in and no new route leads there, while the run goes on, so the
 default profile's file can always take members out. Where the run cannot go on (a new or changed route into a
 member profile that fails its check is refused; a member or operators' profile's write fails or does not read
@@ -439,9 +440,15 @@ def apply(desired: Desired, *, root: Optional[Path] = None, dry_run: bool = Fals
                     checks[profile] = ProfileCheck(profile, ("the profile does not exist",))
                 continue
             home = hermes_api.profile_home(profile, root)
-            blocked = home_blocked(home) if is_member else []
+            try:
+                blocked = home_blocked(home) if is_member else []
+            except Exception as exc:  # noqa: BLE001 -- fail closed for the profile, not for the whole run
+                blocked = [f"its home cannot be looked at ({type(exc).__name__}: {hermes_api.shown(exc)})"]
             if blocked:
-                # Hermes' reader of the file, and the check, would wait on a FIFO there: nothing of the profile is read
+                # Hermes' reader of the file, and the check, would wait on it, or walk or expand without a bound (a FIFO,
+                # a tree beyond what the check looks at, a file too large): nothing of the profile is read. Whatever
+                # fails while one profile is read or checked fails that profile only, and the run goes on, so the
+                # default profile's file can still take members out (a pause, a removal).
                 unprepared[profile] = "; ".join(blocked)
                 report.problems.append(f"profile {profile!r}: {unprepared[profile]}; nothing written there, the "
                                        "servers that use it are not let in and no new route leads there")
@@ -453,15 +460,27 @@ def apply(desired: Desired, *, root: Optional[Path] = None, dry_run: bool = Fals
                 entry = copy.deepcopy(ledger_mod.file_entry(work, profile))
                 wish = _member_wish(profile, home, doc, entry) if is_member else owner_wishes[profile]
                 changes = reconcile(doc, entry, wish)
-            except (hermes_api.ConfigNotWritable, ValueError, OSError) as exc:   # docpath.Conflict: a ValueError
-                why = f"config.yaml cannot be prepared: {exc}"
+            except Exception as exc:  # noqa: BLE001 -- fail closed for the profile, not for the whole run
+                # docpath.Conflict is a ValueError; anything else (a failure of Hermes' reader or resolver) is named
+                why = (f"config.yaml cannot be prepared: {hermes_api.shown(exc)}"
+                       if isinstance(exc, (hermes_api.ConfigNotWritable, ValueError, OSError))
+                       else f"config.yaml cannot be prepared ({type(exc).__name__}: {hermes_api.shown(exc)})")
                 unprepared[profile] = why
                 report.problems.append(f"profile {profile!r}: {why}; nothing written there, the servers that use "
                                        "it are not let in and no new route leads there")
                 if is_member:
                     checks[profile] = ProfileCheck(profile, (why,))
                 continue
-            if is_member and workspace.inspect(home)[0] == workspace.MISSING:
+            try:
+                missing = is_member and workspace.inspect(home)[0] == workspace.MISSING
+            except Exception as exc:  # noqa: BLE001 -- fail closed for the profile, not for the whole run
+                why = f"its working directory cannot be looked at ({type(exc).__name__}: {hermes_api.shown(exc)})"
+                unprepared[profile] = why
+                report.problems.append(f"profile {profile!r}: {why}; nothing written there, the servers that use it "
+                                       "are not let in and no new route leads there")
+                checks[profile] = ProfileCheck(profile, (why,))
+                continue
+            if missing:
                 # The working directory comes before the file that names it and before anything is decided: a run
                 # that writes creates it now, claimed in the ledger first. One that cannot be created leaves the
                 # profile unprepared like an unreadable file, and the run goes on, so the default profile's file can
@@ -485,7 +504,6 @@ def apply(desired: Desired, *, root: Optional[Path] = None, dry_run: bool = Fals
                 changes.append(Change(profile, "workspace", "mkdir", after=workspace.path(home)))
             work["files"][profile] = entry
             if is_member:
-                prepared = hermes_api.to_plain(doc) if (path_exists or changes) else None
                 # The same composition as the check everywhere else (the file as written and as Hermes loads it,
                 # the .env, the home), of the file this run writes: Hermes' resolver is asked about the prepared
                 # data (pending), not the old file on disk, so a server is let in (step 2) and a route written (step
@@ -493,6 +511,7 @@ def apply(desired: Desired, *, root: Optional[Path] = None, dry_run: bool = Fals
                 # directory and counts a missing one as created.
                 written = any(c.key != "workspace" for c in changes)
                 try:
+                    prepared = hermes_api.to_plain(doc) if (path_exists or changes) else None
                     checks[profile] = check_with_config(profile, home, prepared, unlocked=desired.unlocked,
                                                         platform_plugins=platform_plugins, pending=written,
                                                         workspace_pending=profile in workspaces)
@@ -989,7 +1008,8 @@ def _failed_check(name: str, exc: Exception) -> ProfileCheck:
     """A member-profile check that ended in an error (a folder of the profile's home that cannot be read, say)
     counts as failed for that profile: its servers stay out and no new route leads there, while the run goes on, so
     the default profile's file can still take members out."""
-    return ProfileCheck(name, (f"the check could not be completed ({type(exc).__name__}: {exc})",))
+    return ProfileCheck(name, (f"the check could not be completed ({type(exc).__name__}: "
+                               f"{hermes_api.shown(exc)})",))
 
 
 def _to_create(home: Path) -> list[str]:

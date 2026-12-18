@@ -1,0 +1,438 @@
+"""What a member profile's home holds can fail that profile's check, never stall it, run it without bound or end the
+run for every other profile (the review bot on PR #714 at 280af5c4, swept as a class).
+
+The bot's case: on Python 3.11 ``os.walk`` recurses, and a ``skills/`` tree deeper than the interpreter's recursion
+limit raised ``RecursionError`` in the look at the home, which ``apply`` ran outside its handling of one profile: the
+whole run ended before the default profile's file took out the members of a paused server (executed on 3.11 at
+280af5c4; on 3.14 the same tree took 16 s to look at, quadratic in its depth). The class: whatever the home holds
+(very deep or very wide trees, loops of links and links that fan out, files that are no regular file, too large, or
+named in bytes that are no UTF-8, YAML that expands without end, JSON nested too deep), the check of that profile ends
+with a finding, Hermes is not asked where it would walk, read or expand it without a bound, and every other profile's
+check and the default profile's removals go on. No Hermes needed; the contract suite repeats the Hermes side.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+import threading
+import time
+
+import pytest
+from fakes.managed_world import member_profile_config
+from unit.test_manage import BOT, GUILD, OP, ROLE, roles, world  # noqa: F401  (fixture)
+
+from dsp import hermes_api, manage
+from dsp.managed import restricted, workspace
+
+GUILD2, ROLE2 = "200000000000000002", "300000000000000002"
+GUILD3, ROLE3 = "200000000000000003", "300000000000000003"
+LIMIT = 120.0           # seconds a case may take before it counts as stalled (each takes about a second)
+
+
+def _in_time(fn, limit=LIMIT):
+    """``fn()`` in a thread; its result, or the error it raised. Fails when it has not ended after ``limit`` seconds."""
+    box: dict = {}
+
+    def run():
+        try:
+            box["value"] = fn()
+        except BaseException as exc:     # noqa: BLE001 -- handed to the test
+            box["error"] = exc
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    thread.join(limit)
+    assert not thread.is_alive(), f"still running after {limit} s: the check stalled"
+    if "error" in box:
+        raise box["error"]
+    return box.get("value")
+
+
+def _deep(base, depth):
+    """``depth`` folders, one in the other, under ``base`` (``os.makedirs`` recurses itself)."""
+    path = str(base)
+    os.makedirs(path, exist_ok=True)
+    for _ in range(depth):
+        path = os.path.join(path, "d")
+        os.mkdir(path)
+    return path
+
+
+def _bomb(levels=7, fan=10) -> str:
+    """YAML whose aliases repeat a list ``fan`` times per level: 393 bytes, 10 million values expanded."""
+    lines = ["model:", "  default: m", "a0: &a0 [x, x, x, x, x, x, x, x, x, x]"]
+    lines += [f"a{i}: &a{i} [" + ", ".join([f"*a{i - 1}"] * fan) + "]" for i in range(1, levels)]
+    return "\n".join(lines) + "\n"
+
+
+def _fan_out(skills, levels=24):
+    """Folders that link twice to the next one: no loop, but 2**levels paths through links."""
+    for i in range(levels):
+        (skills / f"f{i}").mkdir(parents=True, exist_ok=True)
+    for i in range(levels - 1):
+        for name in ("l1", "l2"):
+            (skills / f"f{i}" / name).symlink_to(skills / f"f{i + 1}", target_is_directory=True)
+
+
+def _wide(folder, count):
+    folder.mkdir(parents=True, exist_ok=True)
+    for i in range(count):
+        (folder / f"e{i}").touch()
+
+
+def _large(path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "wb") as out:          # sparse: no disk space
+        out.truncate(hermes_api.SMALL_FILE_LIMIT + 1)
+
+
+# name -> (how the home is spoiled, the words its finding has)
+CASES = {
+    "deep skills tree": (lambda h: _deep(h / "skills", 1200), "folders more than 32 deep"),
+    "wide skills folder": (lambda h: _wide(h / "skills" / "many", hermes_api.HOME_ENTRIES + 1), "holds more than"),
+    "wide plugins folder": (lambda h: [(h / "plugins" / f"p{i}").mkdir()
+                                       for i in range(hermes_api.HOME_ENTRIES + 1)], "holds more than"),
+    "wide weixin logins": (lambda h: _wide(h / "weixin" / "accounts", hermes_api.HOME_ENTRIES + 1), "holds more than"),
+    "loop of links": (lambda h: ((h / "skills" / "a").mkdir(parents=True),
+                                 (h / "skills" / "a" / "up").symlink_to(h / "skills", target_is_directory=True)),
+                      "is a link to a folder it is in"),
+    "links that fan out": (lambda h: _fan_out(h / "skills"), "holds more than"),
+    "link to the root folder": (lambda h: ((h / "skills").mkdir(exist_ok=True),
+                                           (h / "skills" / "all").symlink_to("/", target_is_directory=True)),
+                                "skills"),
+    "large SKILL.md": (lambda h: _large(h / "skills" / "notes" / "SKILL.md"), "is larger than 1048576 bytes"),
+    "large auth.json": (lambda h: _large(h / "auth.json"), "is larger than 1048576 bytes"),
+    "FIFO SKILL.md": (lambda h: ((h / "skills" / "notes").mkdir(parents=True),
+                                 os.mkfifo(h / "skills" / "notes" / "SKILL.md")), "is a FIFO"),
+    "alias bomb config.yaml": (lambda h: (h / "config.yaml").write_text(_bomb(), encoding="utf-8"),
+                               "holds more than 100000 values once its YAML aliases are expanded"),
+    "config.yaml holds itself": (lambda h: (h / "config.yaml").write_text("model: {default: m}\na: &a [*a]\n",
+                                                                         encoding="utf-8"),
+                                 "values once its YAML aliases are expanded"),
+    "deep gateway.json": (lambda h: (h / "gateway.json").write_text("[" * 200_000 + "]" * 200_000,
+                                                                    encoding="utf-8"),
+                          "gateway.json cannot be read (RecursionError)"),
+    "deep cron/jobs.json": (lambda h: ((h / "cron").mkdir(exist_ok=True),
+                                       (h / "cron" / "jobs.json").write_text("[" * 200_000 + "]" * 200_000,
+                                                                             encoding="utf-8")),
+                            "jobs.json cannot be read"),
+}
+
+
+def _three_servers(world):
+    """GUILD on ``members`` (spoiled by a case), GUILD2 on ``members2`` (sound, the general member profile: the first
+    activated), GUILD3 on ``fresh``; all let in."""
+    world.make_profile("members2", member_profile_config())
+    world.make_profile("fresh", member_profile_config())
+    for guild, role, profile in ((GUILD2, ROLE2, "members2"), (GUILD, ROLE, "members"), (GUILD3, ROLE3, "fresh")):
+        manage.activate(BOT, guild, by=OP, member_role=role, members_profile=profile, root=world.root)
+    world.restart()
+    for guild in (GUILD, GUILD2, GUILD3):
+        manage.finish(BOT, guild, by=OP, root=world.root)
+    assert {ROLE, ROLE2, ROLE3} <= set(roles(world))
+
+
+@pytest.mark.parametrize("case", sorted(CASES))
+def test_a_spoiled_member_home_fails_its_profile_and_the_run_still_takes_members_out(world, case):
+    """A member profile spoiled by ``case`` beside a sound one and beside a server whose pause is due: the pause takes
+    its server's members out, the sound profile's members stay, the spoiled profile fails with a finding that names
+    what is wrong (its server's members are taken out, fail closed), and nothing stalls or raises. Red before
+    (280af5c4): on 3.11 the deep tree ended the run with RecursionError and the pause's members stayed; on both
+    interpreters most cases were no finding, or took without bound, or ended the check with an error."""
+    _three_servers(world)
+    make, words = CASES[case]
+    make(world.home("members"))
+    started = time.monotonic()
+    report = _in_time(lambda: manage.pause(BOT, GUILD3, by=OP, root=world.root))
+    took = time.monotonic() - started
+    assert ROLE3 not in roles(world), "the pause of another server did not take its members out"
+    assert ROLE2 in roles(world), "a server on a sound member profile lost its members"
+    assert ROLE not in roles(world), "the spoiled member profile's server stayed let in"
+    found = report.checks["members"].problems
+    assert any(words in p for p in found), found
+    assert report.checks["members2"].ok, report.checks["members2"].problems
+    assert took < 60, f"the run took {took:.1f} s"
+    for text in found:
+        text.encode("utf-8")                # every finding can be printed and sent
+
+
+@pytest.mark.parametrize("case", sorted(CASES))
+def test_a_spoiled_member_home_fails_its_check_in_time_and_hermes_is_not_asked(world, monkeypatch, case):
+    """The check alone (the CLI's check-profile, /policy, the settings page, the runtime hook all ask it): a finding,
+    in time, and where the look at the home finds the case, Hermes' resolver and skill finder are not asked."""
+    asked = []
+    monkeypatch.setattr(hermes_api, "effective_discord_toolsets", lambda *a, **k: asked.append("resolver"))
+    monkeypatch.setattr(hermes_api, "skill_names", lambda *a, **k: asked.append("skills"))
+    make, words = CASES[case]
+    make(world.home("members"))
+    for prepared in (False, True):
+        result = _in_time(lambda: manage.check_member_profile("members", world.root, prepared=prepared))
+        assert not result.ok and any(words in p for p in result.problems), result.problems
+    if not case.startswith("deep ") or case == "deep skills tree":
+        assert asked == [], asked
+
+
+def test_a_check_that_ends_in_an_error_fails_that_profile_only(world, monkeypatch):
+    """Whatever the check of one profile raises, every reader through ``manage.check_member_profile`` gets a failed
+    check for it and goes on: the profiles that can be chosen still lists the others."""
+    world.make_profile("members2", member_profile_config())
+    real = restricted.check
+
+    def check(name, *args, **kwargs):
+        if name == "members":
+            raise RecursionError("maximum recursion depth exceeded")
+        return real(name, *args, **kwargs)
+    monkeypatch.setattr(restricted, "check", check)
+    result = manage.check_member_profile("members", world.root)
+    assert result.problems == ("the check could not be completed (RecursionError: maximum recursion depth exceeded)",)
+    choice = manage.eligible_profiles(world.root)
+    assert "members2" in choice.eligible and "members" not in choice.eligible, choice
+    assert any(name == "members" and "RecursionError" in why for name, why, _n in choice.others), choice
+
+
+def test_an_error_in_the_look_at_one_home_fails_that_profile_and_the_run_goes_on(world, monkeypatch):
+    """Anything the look at a member's home raises in an apply (here: as the bot's case did on 3.11) leaves that
+    profile unprepared and the run goes on to the default profile's removals."""
+    _three_servers(world)
+    real = restricted.home_blocked
+
+    def blocked(home):
+        if home == world.home("members"):
+            raise RecursionError("maximum recursion depth exceeded")
+        return real(home)
+    from dsp.managed import apply as apply_mod
+
+    monkeypatch.setattr(apply_mod, "home_blocked", blocked)
+    monkeypatch.setattr(restricted, "home_blocked", blocked)
+    report = manage.pause(BOT, GUILD3, by=OP, root=world.root)
+    assert ROLE3 not in roles(world) and ROLE2 in roles(world) and ROLE not in roles(world), roles(world)
+    assert any("its home cannot be looked at (RecursionError" in p for p in report.checks["members"].problems), \
+        report.checks["members"].problems
+
+
+@pytest.mark.parametrize("where", ["prepare", "working directory"])
+def test_an_error_while_one_profile_is_prepared_fails_that_profile_and_the_run_goes_on(world, monkeypatch, where):
+    """An apply prepares each member profile (its wish: Hermes' resolver and skill list) and looks at its working
+    directory before it decides anything: an error there other than the plugin's own refusals (here RecursionError,
+    as Hermes' readers raise on a nested file) leaves that profile unprepared, and the run goes on to the default
+    profile's removals. Red before: only ConfigNotWritable, ValueError and OSError were caught while preparing, and
+    nothing around the look at the working directory: the run ended."""
+    from dsp.managed import apply as apply_mod
+
+    _three_servers(world)
+    home = world.home("members")
+    if where == "prepare":
+        real = apply_mod._member_wish
+
+        def wish(profile, home_, doc, entry):
+            if profile == "members":
+                raise RecursionError("maximum recursion depth exceeded")
+            return real(profile, home_, doc, entry)
+        monkeypatch.setattr(apply_mod, "_member_wish", wish)
+        words = "config.yaml cannot be prepared (RecursionError"
+    else:
+        real = workspace.inspect
+
+        def inspect(home_):
+            if home_ == home:
+                raise RecursionError("maximum recursion depth exceeded")
+            return real(home_)
+        monkeypatch.setattr(workspace, "inspect", inspect)
+        monkeypatch.setattr(restricted.workspace, "inspect", inspect)
+        words = "its working directory cannot be looked at (RecursionError"
+    report = manage.pause(BOT, GUILD3, by=OP, root=world.root)
+    assert ROLE3 not in roles(world) and ROLE2 in roles(world) and ROLE not in roles(world), roles(world)
+    assert any(words in p for p in report.checks["members"].problems), report.checks["members"].problems
+
+
+def test_the_look_at_a_home_is_bounded_and_needs_no_recursion(tmp_path):
+    """A tree as deep as a path can name is no recursion and no quadratic cost: the walk stops at 33 folders. Red
+    before: ``os.walk`` recursed (RecursionError on 3.11) and the walk took 16 s for 1 200 folders on 3.14."""
+    home = tmp_path / "members"
+    _deep(home / "skills", 1500)
+    started = time.monotonic()
+    found = _in_time(lambda: hermes_api.home_unreadable(home))
+    assert found == [(home / "skills", hermes_api.TOO_DEEP)], found
+    assert time.monotonic() - started < 5
+    _deep(tmp_path / "ok" / "skills", hermes_api.HOME_DEPTH)
+    assert hermes_api.home_unreadable(tmp_path / "ok") == []
+
+
+def test_every_path_a_link_makes_is_counted_and_each_entry_listed_once(tmp_path, monkeypatch):
+    """Hermes' walk follows a link to a folder each time it meets one (from 1.0.4 on it skips only a link to a folder
+    it is in), so the look counts each path through links, and lists each folder entry against the bound; a folder
+    two links reach is walked twice."""
+    home = tmp_path / "members"
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    (shared / "SKILL.md").write_text("x", encoding="utf-8")
+    (home / "skills").mkdir(parents=True)
+    for name in ("a", "b"):
+        (home / "skills" / name).symlink_to(shared, target_is_directory=True)
+    paths = hermes_api.home_paths(home)
+    assert home / "skills" / "a" / "SKILL.md" in paths and home / "skills" / "b" / "SKILL.md" in paths
+    monkeypatch.setattr(hermes_api, "HOME_ENTRIES", 3)       # skills/a, skills/b, a/SKILL.md: the fourth is too many
+    assert hermes_api.home_unreadable(home) == [(home / "skills", hermes_api.TOO_MANY)]
+
+
+def test_a_folder_that_vanishes_or_cannot_be_listed_while_it_is_walked_is_passed_over(tmp_path, monkeypatch):
+    """As Hermes' walk passes over a folder it cannot list (gone meanwhile, or not allowed), so does the look: no
+    error, no finding from it."""
+    home = tmp_path / "members"
+    (home / "skills" / "gone").mkdir(parents=True)
+    (home / "skills" / "kept" / "notes").mkdir(parents=True)
+    (home / "skills" / "kept" / "notes" / "SKILL.md").write_text("x", encoding="utf-8")
+    real = os.scandir
+
+    def scandir(path="."):
+        if str(path).endswith("gone"):
+            raise FileNotFoundError(2, "No such file or directory", str(path))
+        if str(path).endswith("kept"):
+            raise PermissionError(13, "Permission denied", str(path))
+        return real(path)
+    monkeypatch.setattr(os, "scandir", scandir)
+    assert hermes_api.home_unreadable(home) == []
+    assert all("notes" not in str(p) for p in hermes_api.home_paths(home))
+
+
+def test_large_files_hermes_does_not_read_are_no_finding(tmp_path):
+    """Only files Hermes reads whole count against the size bound: a skill's reference or asset may be large (one of
+    Hermes' optional skills ships a 1.03 MB reference)."""
+    home = tmp_path / "members"
+    _large(home / "skills" / "unsloth" / "references" / "llms-full.md")
+    _large(home / "auth.lock")
+    assert hermes_api.home_unreadable(home) == []
+
+
+def test_a_name_that_is_no_utf8_is_shown_so_that_every_writer_takes_it(world):
+    """A file name in bytes that are no UTF-8 is a string with lone surrogates in Python, which a UTF-8 writer refuses
+    (the CLI's print, a Discord message): every finding that names one shows its bytes as ``\\xNN``. Red before:
+    ``UnicodeEncodeError`` when the finding was printed."""
+    home = world.home("members")
+    (home / "skills").mkdir(exist_ok=True)
+    os.mkfifo(os.path.join(os.fsencode(home / "skills"), b"bad\xffname"))
+    os.mkdir(os.path.join(os.fsencode(home / "plugins"), b"plug\xfe"))
+    for result in (restricted.check("members", world.root), manage.check_member_profile("members", world.root)):
+        assert result.problems and any("bad\\xffname is a FIFO" in p for p in result.problems), result.problems
+        for text in result.problems:
+            text.encode("utf-8")
+    os.unlink(os.path.join(os.fsencode(home / "skills"), b"bad\xffname"))
+    found = restricted.check("members", world.root).problems
+    assert any("plug\\xfe" in p for p in found), found
+    for text in found:
+        text.encode("utf-8")
+    folder = workspace.path(home)
+    os.mkdir(os.path.join(os.fsencode(folder), b"x\xff"))
+    state, why = workspace.inspect(home)
+    assert state == workspace.BAD and "x\\xff" in why, why
+    why.encode("utf-8")
+
+
+def test_the_working_directory_is_not_listed_whole(world, monkeypatch):
+    """A working directory filled with entries is not listed whole to find that it is not empty. Red before: all 500
+    names were read."""
+    folder = workspace.path(world.home("members"))
+    for i in range(500):
+        os.mkdir(os.path.join(folder, f"e{i}"))
+    listed = []
+    real = os.scandir
+
+    class Counting:
+        def __init__(self, path):
+            self.inner = real(path)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            self.inner.close()
+
+        def __iter__(self):
+            for entry in self.inner:
+                listed.append(entry.name)
+                yield entry
+    real_listdir = os.listdir
+
+    def listdir(path="."):
+        names = real_listdir(path)
+        listed.extend(names)
+        return names
+    monkeypatch.setattr(os, "scandir", Counting)
+    monkeypatch.setattr(os, "listdir", listdir)
+    state, why = workspace.inspect(world.home("members"))
+    assert state == workspace.BAD and ", ..." in why, why
+    assert len(listed) <= 5, len(listed)
+
+
+def test_the_runtime_hook_does_not_list_a_folder_whole_for_its_cache_key(tmp_path, monkeypatch):
+    """The runtime hook's key for reusing a check (``check_inputs``) lists ``plugins/`` and ``skills/`` with every
+    message: of the first entries only, with a marker where there are more (the check fails such a home)."""
+    from dsp.policy import hooks
+
+    monkeypatch.setattr(hermes_api, "HOME_ENTRIES", 5)
+    folder = tmp_path / "plugins"
+    _wide(folder, 9)
+    found = hooks._entries(folder)
+    assert len(found) == 6 and found[-1] == ("more",), found
+    _wide(tmp_path / "few", 3)
+    assert len(hooks._entries(tmp_path / "few")) == 3
+
+
+def test_the_plain_copy_of_a_document_is_bounded_and_needs_no_recursion():
+    """``to_plain`` copies what an alias repeats each time it stands (as Hermes' own load does), so a few hundred bytes
+    of aliases would be millions of values: it stops at ``PLAIN_VALUES`` and on a document that holds itself, and a
+    deep document needs no recursion. Red before: the bomb took 2.6 s at 10 million values and grew tenfold per level;
+    a document that holds itself, or nests deeper than the recursion limit, raised RecursionError."""
+    import yaml
+
+    bomb = yaml.safe_load(_bomb(levels=9))                      # a billion values
+    with pytest.raises(ValueError, match="more than"):
+        _in_time(lambda: hermes_api.to_plain(bomb), limit=30)
+    selfish = yaml.safe_load("a: &a [1, *a]\n")
+    with pytest.raises(ValueError, match="holds itself"):
+        hermes_api.to_plain(selfish)
+    deep: list = []
+    node = deep
+    for _ in range(sys.getrecursionlimit() * 3):
+        node.append([])
+        node = node[0]
+    assert isinstance(hermes_api.to_plain({"a": deep}), dict)
+    shared = [1, 2]
+    assert hermes_api.to_plain({"x": shared, "y": shared, 3: (4, {"z": None})}) == \
+        {"x": [1, 2], "y": [1, 2], "3": [4, {"z": None}]}
+
+
+def test_a_member_file_the_hook_reads_cannot_stall_it(tmp_path):
+    """``read_yaml_cached`` (the runtime hook, the copy of the plugin in a member profile, the manifests the check
+    reads) opens without blocking: a FIFO answers None at once. Red before: it waited for a writer."""
+    fifo = tmp_path / "config.yaml"
+    os.mkfifo(fifo)
+    assert _in_time(lambda: hermes_api.read_yaml_cached(fifo), limit=10) is None
+    (tmp_path / "bomb.yaml").write_text(_bomb(levels=9), encoding="utf-8")
+    assert _in_time(lambda: hermes_api.read_yaml_cached(tmp_path / "bomb.yaml"), limit=30) is None
+
+
+def test_json_files_nested_too_deep_are_findings_not_errors(tmp_path):
+    """``gateway.json`` and ``cron/jobs.json`` nested deeper than the parser takes: a finding each, not an error that
+    ends the check. Red before: RecursionError out of the check."""
+    home = tmp_path / "members"
+    (home / "cron").mkdir(parents=True)
+    for name in ("gateway.json", "cron/jobs.json"):
+        (home / name).write_text("[" * 200_000 + "]" * 200_000, encoding="utf-8")
+    assert "cannot be read (RecursionError)" in restricted._gateway_json_problems(home)[0]
+    assert "cannot be read" in restricted._cron_problems(home)[0]
+
+
+def test_the_bounds_hold_a_real_profile_with_room(tmp_path):
+    """The profiles of a gateway in use held up to 909 entries under skills/, 8 deep (measured 2026-12-18); Hermes'
+    bundled and optional skills about 1 600: well inside the bounds."""
+    assert hermes_api.HOME_ENTRIES >= 10 * 909 and hermes_api.HOME_DEPTH >= 4 * 8
+    home = tmp_path / "members"
+    for i in range(1600):
+        (home / "skills" / f"s{i % 40}" / "references").mkdir(parents=True, exist_ok=True)
+        (home / "skills" / f"s{i % 40}" / "references" / f"r{i}.md").write_text("x", encoding="utf-8")
+    assert hermes_api.home_unreadable(home) == []
+    (home / "config.yaml").write_text(json.dumps({"model": {"default": "m"}, "x": list(range(5000))}),
+                                      encoding="utf-8")
+    assert hermes_api.home_unreadable(home) == []

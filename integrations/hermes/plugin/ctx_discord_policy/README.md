@@ -133,11 +133,17 @@ adds keeps member profiles closed until it is classified. A profile passes only 
   directory exists and is empty but for its empty git repository, and every skill Hermes finds for the profile is
   in `skills.disabled`, in the file as written and as Hermes loads it (only that list stops Hermes' own skill
   `hermes-agent`, and Hermes' loader reads it with the managed overlay laid over it);
-- **every file of its home that the check has Hermes read is a regular file** (`config.yaml`, `.env`, `auth.json`,
-  `auth.lock`, `gateway.json`, `cron/jobs.json`, a saved Weixin login, the manifests under `plugins/`, the files under
-  `skills/`): Hermes opens them without looking at what they are, and a FIFO there would stall its reading and the
-  check with it, which runs before members' turns. The check names such a file and asks Hermes nothing about the
-  profile;
+- **every file of its home that the check has Hermes read is a regular file, and the home is one Hermes reads in
+  bounded time** (`config.yaml`, `.env`, `auth.json`, `auth.lock`, `gateway.json`, `cron/jobs.json`, a saved Weixin
+  login, the manifests under `plugins/`, the files under `skills/`): Hermes opens them without looking at what they
+  are, and a FIFO there would stall its reading and the check with it, which runs before members' turns. Hermes also
+  walks `skills/` with links followed, reads those files whole and expands the YAML aliases of `config.yaml`, each
+  without a bound of its own, so the check looks first: more than 10 000 entries under `skills/` (each path a link
+  makes counted), `plugins/` and `weixin/accounts/` together, folders more than 32 deep or a loop of links under
+  `skills/`, a file Hermes reads whole that is larger than 1 MiB, and a `config.yaml` whose aliases expand to more
+  than 100 000 values are findings too (a real profile holds a few hundred entries). The check names such a file or
+  folder and asks Hermes nothing about the profile. Whatever else fails while one profile is checked fails that
+  profile only: an apply, `/policy`, `status`, the settings page and the runtime hook go on with the others;
 - **Hermes installs no feature that left its core into it by itself**: for a feature that left Hermes' core for a catalog plugin (Camofox,
   Spotify, Home Assistant, GitHub Copilot, Gemini, the agent importers, QQ Bot, Weixin, Feishu, ...), Hermes counts a
   home as using it by its own reading of the home's `config.yaml`, `.env`, `auth.json` and files (a provider in one of

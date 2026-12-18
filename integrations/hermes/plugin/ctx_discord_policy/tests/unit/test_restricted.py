@@ -2159,8 +2159,8 @@ def test_a_file_of_the_member_home_hermes_would_open_that_is_a_fifo_ends_the_che
 
 
 def test_the_skills_of_a_member_home_are_looked_at_as_hermes_walks_them(tmp_path):
-    """Every file under ``skills/``, links to folders followed (each real folder once, a loop ends), as Hermes' skill
-    finder walks the tree; a folder that cannot be listed is passed over, as Hermes passes it over."""
+    """Every file under ``skills/``, links to folders followed, as Hermes' skill finder walks the tree; a folder that
+    cannot be listed is passed over, as Hermes passes it over. A loop of links is a finding of its own (below)."""
     home = tmp_path / "members"
     (home / "skills" / "a").mkdir(parents=True)
     (home / "skills" / "a" / "SKILL.md").write_text("x", encoding="utf-8")
@@ -2168,7 +2168,6 @@ def test_the_skills_of_a_member_home_are_looked_at_as_hermes_walks_them(tmp_path
     elsewhere.mkdir()
     os.mkfifo(elsewhere / "SKILL.md")
     (home / "skills" / "linked").symlink_to(elsewhere, target_is_directory=True)
-    (home / "skills" / "a" / "loop").symlink_to(home / "skills", target_is_directory=True)
     paths = hermes_api.home_paths(home)
     assert home / "skills" / "a" / "SKILL.md" in paths and home / "skills" / "linked" / "SKILL.md" in paths
     assert [what for _p, what in hermes_api.home_unreadable(home)] == ["a FIFO"]

@@ -434,18 +434,44 @@ def home_blocked(home: Path) -> list[str]:
     folder): Hermes opens these files without looking at what they are, and its reading would wait on a FIFO without
     a writer, the check with it, which runs before members' turns (the review bot's question on PR #714; executed on
     Hermes 1.0.5 for ``.env``, ``auth.json``, ``config.yaml``, ``gateway.json``, ``cron/jobs.json`` and a
-    ``SKILL.md``). The check then asks Hermes nothing about the profile: it fails."""
+    ``SKILL.md``). The same for what Hermes would walk, read or expand without a bound (the review bot on PR #714 at
+    280af5c4, swept as a class): more entries under ``skills/``, ``plugins/`` and ``weixin/accounts/`` than the check
+    looks at, folders too deep or a loop of links under ``skills/``, a file Hermes reads whole that is too large, a
+    ``config.yaml`` that expands too far. The check then asks Hermes nothing about the profile: it fails."""
     return [_blocked_text(path, what, "") for path, what in hermes_api.home_unreadable(home)]
 
 
 def _blocked_text(path: Path, what: str, reading: str) -> str:
-    """The finding for a file of the home Hermes would open that is no regular file (``reading``: which reading of
-    Hermes, "" for the whole check)."""
+    """The finding for what keeps the check from asking Hermes about the home (``hermes_api.home_unreadable``: a file
+    Hermes would open that is no regular file or too large, a home beyond what the check walks, a config.yaml that
+    expands too far; ``reading``: which reading of Hermes, "" for the whole check). The path as text any writer takes
+    (``hermes_api.shown``: a file name that is no UTF-8)."""
+    shown = hermes_api.shown(path)
     if what == hermes_api.UNLISTED:
-        return (f"{path} is {what}: Hermes opens a file in it by its name when it reads the profile's home{reading}, "
+        return (f"{shown} is {what}: Hermes opens a file in it by its name when it reads the profile's home{reading}, "
                 "and a FIFO there would stall that reading, so the profile cannot be checked; let the gateway's user "
                 "list the folder, or remove it")
-    return (f"{path} is {what}, not a regular file: Hermes opens it when it reads the profile's home{reading}, and a "
+    if what == hermes_api.TOO_MANY:
+        return (f"{shown} holds more than the check looks at (with skills/ walked, links followed, plugins/ and "
+                f"weixin/accounts/ hold more than {hermes_api.HOME_ENTRIES} entries): Hermes walks or reads them when it "
+                "reads the profile's home, without a bound, so the profile cannot be checked; take out what a member "
+                "profile does not need (its skills are disabled for members anyway)")
+    if what == hermes_api.TOO_DEEP:
+        return (f"{shown} holds folders more than {hermes_api.HOME_DEPTH} deep (links followed): Hermes walks them "
+                "when it reads the profile's home, without a bound, so the profile cannot be checked; take out what a "
+                "member profile does not need (its skills are disabled for members anyway)")
+    if what == hermes_api.LOOP:
+        return (f"{shown} is a link to a folder it is in (a loop): Hermes walks skills/ with links followed, and a "
+                "release without a guard against loops walks it without end, so the profile cannot be checked; remove "
+                "the link")
+    if what == hermes_api.TOO_LARGE:
+        return (f"{shown} is larger than {hermes_api.SMALL_FILE_LIMIT} bytes: Hermes reads it whole when it reads the "
+                f"profile's home{reading}, so the profile cannot be checked; make it smaller or remove it")
+    if what == hermes_api.TOO_MANY_VALUES:
+        return (f"{shown} holds more than {hermes_api.HOME_VALUES} values once its YAML aliases are expanded (or an "
+                "alias inside its own anchor): Hermes expands them each time it loads the file, so the profile cannot "
+                "be checked; write the file without such aliases")
+    return (f"{shown} is {what}, not a regular file: Hermes opens it when it reads the profile's home{reading}, and a "
             "FIFO there stalls that reading, so the profile cannot be checked; make it a regular file or remove it")
 
 
@@ -793,7 +819,8 @@ def _disabled_skills(config: dict[str, Any]) -> set[str]:
 
 
 def _skill_text(missing: list[str], where: str, remedy: str) -> str:
-    shown = ", ".join(missing[:5]) + (f" and {len(missing) - 5} more" if len(missing) > 5 else "")
+    shown = ", ".join(hermes_api.shown(name) for name in missing[:5]) \
+        + (f" and {len(missing) - 5} more" if len(missing) > 5 else "")
     return (f"skill {shown} {'is' if len(missing) == 1 else 'are'} not disabled {where}: a member could load it by "
             f"typing /<skill> or a bundle's /<name>; {remedy}")
 
@@ -805,7 +832,7 @@ def _gateway_json_problems(home: Path) -> list[str]:
     try:
         text = hermes_api.read_small(path).decode("utf-8-sig")
         data = json.loads(text) if text.strip() else {}
-    except (OSError, ValueError) as exc:  # also no regular file (a FIFO), or larger than the plugin reads
+    except (OSError, ValueError, RecursionError) as exc:  # also a FIFO, too large, or nested too deep to parse
         if isinstance(exc, FileNotFoundError) and not os.path.islink(path):
             return []
         return [f"{path} cannot be read ({exc.__class__.__name__}): Hermes reads it as the base of the profile's gateway "
@@ -824,7 +851,7 @@ def _cron_problems(home: Path) -> list[str]:
         jobs = data.get("jobs") if isinstance(data, dict) else data
     except (FileNotFoundError, NotADirectoryError):
         return []
-    except (OSError, ValueError):         # also no regular file (a FIFO), or larger than the plugin reads
+    except (OSError, ValueError, RecursionError):   # also a FIFO, too large, or nested too deep to parse
         return [f"{jobs_file} cannot be read: whether the gateway runs cron jobs in this profile cannot be known"]
     if jobs:
         return [f"{jobs_file} holds cron jobs: the gateway runs them in this profile, with its configuration and "
@@ -884,13 +911,15 @@ def _folder_problems(home: Path, config: Optional[dict[str, Any]] = None) -> lis
             pending = sorted(set(others) & off)
             others = [name for name in others if name not in pending]
             if pending:
-                problems.append(f"{plugins} holds {', '.join(pending)}, which Hermes installed by default, while "
+                problems.append(f"{plugins} holds {', '.join(hermes_api.shown(p) for p in pending)}, which Hermes "
+                                "installed by default, while "
                                 "plugins.disabled does not name it (in config.yaml as written and as Hermes loads it): "
                                 "Hermes loads model-provider plugins from there whatever plugins.enabled says, and "
                                 "an enabled plugin's tools and hooks reach members' turns; apply adds it to "
                                 "plugins.disabled")
             if others:
-                problems.append(f"{plugins} holds {', '.join(others[:5])}{', ...' if len(others) > 5 else ''}: "
+                problems.append(f"{plugins} holds {', '.join(hermes_api.shown(o) for o in others[:5])}"
+                                f"{', ...' if len(others) > 5 else ''}: "
                                 "Hermes loads model-provider plugins from there whatever plugins.enabled says; a "
                                 f"member profile's plugins folder may hold only {PLUGIN}, Hermes' install records "
                                 "and the plugins Hermes installed by default, quiet platform plugins and, turned off "

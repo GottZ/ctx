@@ -314,8 +314,8 @@ def _made_just_now(name: str) -> bool:
 
 
 def read_config_plain(home: os.PathLike | str) -> Optional[dict[str, Any]]:
-    """``config.yaml`` of ``home`` as plain data, or None when it is missing, unreadable or no mapping
-    (used by checks that must treat every such case as 'not configured')."""
+    """``config.yaml`` of ``home`` as plain data, or None when it is missing, unreadable or no mapping, or holds more
+    values than :func:`to_plain` copies (used by checks that must treat every such case as 'not configured')."""
     path = config_path(home)
     try:
         if not path.is_file():
@@ -324,18 +324,60 @@ def read_config_plain(home: os.PathLike | str) -> Optional[dict[str, Any]]:
         return None
     try:
         data = read_config_raw(home)
-    except (ConfigNotWritable, HermesUnavailable):
+        return to_plain(data) if isinstance(data, dict) else None
+    except (ConfigNotWritable, HermesUnavailable, ValueError):
         return None
-    return to_plain(data) if isinstance(data, dict) else None
 
 
-def to_plain(value: Any) -> Any:
-    """Plain dict/list/scalar copy of a (ruamel) document."""
-    if isinstance(value, dict):
-        return {str(k): to_plain(v) for k, v in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [to_plain(v) for v in value]
-    return value
+# The most values :func:`to_plain` copies. A YAML alias repeats a part of the document wherever it stands, and Hermes'
+# parser keeps one copy of it (393 bytes of aliases made 10 million values, which took the copy 2.6 s and Hermes' own
+# load of the file 8.4 s, executed on Hermes main). No real file of the plugin's comes near: 1 million values is about
+# 30 000 Discord servers' routes in the default profile's file.
+PLAIN_VALUES = 1_000_000
+
+
+def to_plain(value: Any, limit: int = PLAIN_VALUES) -> Any:
+    """Plain dict/list/scalar copy of a (ruamel) document. Raises ``ValueError`` where the copy would hold more than
+    ``limit`` values (each mapping, list and item counts; a part an alias repeats counts each time) or where the
+    document holds itself (a YAML alias inside its own anchor): no file the plugin reads is that, and the copy would
+    not end. Without recursion, so a deep document cannot end it either."""
+    if not isinstance(value, (dict, list, tuple)):
+        return value
+    out: Any = {} if isinstance(value, dict) else []
+    count = 1
+    active = {id(value)}                 # the containers above the one being copied
+    stack: list[tuple[Any, Any, Iterator[Any]]] = [(value, out, _items(value))]
+    while stack:
+        source, target, items = stack[-1]
+        item = next(items, _END)
+        if item is _END:
+            active.discard(id(source))
+            stack.pop()
+            continue
+        key, child = item if isinstance(source, dict) else (None, item)
+        count += 1
+        if count > limit:
+            raise ValueError(f"the document holds more than {limit} values (YAML aliases expanded)")
+        if isinstance(child, (dict, list, tuple)):
+            if id(child) in active:
+                raise ValueError("the document holds itself (a YAML alias inside its own anchor)")
+            copied: Any = {} if isinstance(child, dict) else []
+            active.add(id(child))
+            stack.append((child, copied, _items(child)))
+        else:
+            copied = child
+        if key is None and not isinstance(source, dict):
+            target.append(copied)
+        else:
+            target[str(key)] = copied
+    return out
+
+
+_END = object()
+
+
+def _items(value: Any) -> Iterator[Any]:
+    return iter(value.items()) if isinstance(value, dict) else iter(value)
 
 
 _YAML_CACHE: dict[str, tuple[Any, Any]] = {}
@@ -343,8 +385,9 @@ _YAML_CACHE: dict[str, tuple[Any, Any]] = {}
 
 def read_yaml_cached(path: os.PathLike | str, limit: Optional[int] = None) -> Optional[dict[str, Any]]:
     """A YAML mapping parsed by Hermes' safe loader (``hermes_yaml.safe_load``), cached by the file's signature
-    (mtime, ctime, size, inode); None when missing, unreadable, larger than ``limit`` bytes (when given) or no
-    mapping. For hot paths (hooks)."""
+    (mtime, ctime, size, inode); None when missing, unreadable, no regular file, larger than ``limit`` bytes (when
+    given), no mapping, or more values than :func:`to_plain` copies. Read without blocking (:func:`read_small`), so a
+    FIFO put in its place after the signature was taken cannot stall the caller. For hot paths (hooks)."""
     path = Path(path)
     try:
         st = path.stat()
@@ -363,10 +406,10 @@ def read_yaml_cached(path: os.PathLike | str, limit: Optional[int] = None) -> Op
 
         safe_load = yaml.safe_load
     try:
-        data = safe_load(path.read_text(encoding="utf-8"))
+        data = safe_load(read_small(path, limit=_WHOLE_FILE if limit is None else limit).decode("utf-8"))
+        value = to_plain(data) if isinstance(data, dict) else None
     except Exception:
-        data = None
-    value = to_plain(data) if isinstance(data, dict) else None
+        value = None
     _YAML_CACHE[str(path)] = (signature, value)
     return value
 
@@ -707,23 +750,88 @@ class LeftCoreUnknown(RuntimeError):
 LEFT_CORE_FILES = ("config.yaml", "gateway.json", ".env", "auth.json", "cron/jobs.json")
 LEFT_CORE_FOLDERS = ("weixin/accounts",)
 
+# How far the check looks into a member profile's home before it asks Hermes anything (:func:`home_unreadable`).
+# Hermes walks, opens and parses what is there without a bound of its own (its skill finder walks ``skills/`` with links
+# followed: on 0.23.2 without a guard against a loop of links, from 1.0.4 on without one against links that fan out; it
+# reads each file whole; it expands YAML aliases when it loads ``config.yaml``), and the check waits for it, and with it
+# an apply, which holds the configuration lock, and every member's message to that profile. Each bound is far above a
+# real profile: the profiles of a gateway in use held 399 to 909 entries under ``skills/``, at most 8 folders deep,
+# ``SKILL.md`` files up to 104 KB and ``config.yaml`` files of a few hundred values; Hermes' own bundled and optional
+# skills are about 1 600 entries, 7 deep (measured 2026-12-18).
+HOME_ENTRIES = 10_000      # entries of skills/ (walked, links followed), plugins/ and weixin/accounts/ together
+HOME_DEPTH = 32            # folders below skills/
+HOME_VALUES = 100_000      # values of config.yaml with its YAML aliases expanded (:func:`to_plain` counts the same way)
+# The files Hermes reads under skills/ while the check runs (its skill finder; DESCRIPTION.md when it builds a prompt):
+# the others there (references, scripts, assets) it does not open, so their size is no bound.
+SKILL_INDEX_FILES = ("SKILL.md", "DESCRIPTION.md")
 
-def left_core_paths(home: Path) -> list[Path]:
+# What :func:`home_unreadable` says beside the kind of a file that is no regular file.
+UNLISTED = "a folder the check cannot list"     # a folder of LEFT_CORE_FOLDERS
+TOO_MANY = "too many entries"                   # more than HOME_ENTRIES
+TOO_DEEP = "too deep"                           # a folder more than HOME_DEPTH below skills/
+LOOP = "a loop of links"                        # a link under skills/ to a folder it is in
+TOO_LARGE = "too large"                         # a file Hermes reads whole, larger than SMALL_FILE_LIMIT
+TOO_MANY_VALUES = "too many values"             # config.yaml, more than HOME_VALUES values with its aliases expanded
+
+
+class HomeTooLarge(RuntimeError):
+    """The look at a member profile's home (:func:`home_paths`) went beyond :data:`HOME_ENTRIES` or
+    :data:`HOME_DEPTH`, or found a loop of links: ``path`` and ``what`` (:data:`TOO_MANY`, :data:`TOO_DEEP`,
+    :data:`LOOP`)."""
+
+    def __init__(self, path: Path, what: str) -> None:
+        super().__init__(f"{shown(path)}: {what}")
+        self.path = path
+        self.what = what
+
+
+class _Budget:
+    """The entries a look at one home may still list (:data:`HOME_ENTRIES`)."""
+
+    def __init__(self) -> None:
+        self.left = HOME_ENTRIES
+
+    def take(self, top: Path) -> None:
+        self.left -= 1
+        if self.left < 0:
+            raise HomeTooLarge(top, TOO_MANY)
+
+
+def _listing(folder: Path, budget: _Budget, top: Path) -> list[tuple[str, bool]]:
+    """``(name, whether it is a folder, links followed)`` of each entry of ``folder``, each one taken from ``budget``
+    (``top``: the folder the finding names); what was listed until a listing fails, [] where it cannot be listed (not
+    there, no folder, not allowed), as Hermes' own walk passes such a folder over. An entry that cannot be looked at
+    counts as no folder (a file whose look fails later)."""
+    found: list[tuple[str, bool]] = []
+    try:
+        with os.scandir(folder) as entries:
+            for entry in entries:
+                budget.take(top)
+                try:
+                    is_dir = entry.is_dir()
+                except OSError:
+                    is_dir = False
+                found.append((entry.name, is_dir))
+    except OSError:
+        pass
+    return found
+
+
+def left_core_paths(home: Path, budget: Optional[_Budget] = None) -> list[Path]:
     """The files of ``home`` Hermes' left-core reading may open (:data:`LEFT_CORE_FILES`, and each ``*.json`` of
     :data:`LEFT_CORE_FOLDERS` whose name Hermes takes as an account: not starting with a dot), whether they exist or
     not. A folder of :data:`LEFT_CORE_FOLDERS` that is there and cannot be listed is given itself
     (:func:`left_core_unreadable` names it): Hermes opens an account's file in it by its name, which a process that may
-    search the folder but not list it can do, so what is there cannot be looked at."""
-    paths = [Path(home) / name for name in LEFT_CORE_FOLDERS if _unlisted(Path(home) / name)]
-    paths = [Path(home) / name for name in LEFT_CORE_FILES] + paths
+    search the folder but not list it can do, so what is there cannot be looked at. Each entry listed is taken from
+    ``budget`` (a new one of :data:`HOME_ENTRIES` without): raises :class:`HomeTooLarge` beyond it."""
+    home = Path(home)
+    budget = budget if budget is not None else _Budget()
+    paths = [home / name for name in LEFT_CORE_FILES]
+    paths += [home / name for name in LEFT_CORE_FOLDERS if _unlisted(home / name)]
     for name in LEFT_CORE_FOLDERS:
-        folder = Path(home) / name
-        try:
-            with os.scandir(folder) as found:
-                paths += sorted(folder / e.name for e in found
-                                if e.name.endswith(".json") and not e.name.startswith("."))
-        except OSError:
-            continue
+        folder = home / name
+        paths += sorted(folder / entry for entry, _is_dir in _listing(folder, budget, folder)
+                        if entry.endswith(".json") and not entry.startswith("."))
     return paths
 
 
@@ -740,74 +848,180 @@ def _unlisted(folder: Path) -> bool:
 
 # Files of a member profile's home the rest of the member-profile check has Hermes open, beside those of
 # :data:`LEFT_CORE_FILES` (``.env`` and ``auth.json`` again: Hermes' toolset resolver looks for xAI credentials there,
-# ``_composite_toolsets``): ``auth.lock`` (a lock Hermes opens beside ``auth.json``); and in :func:`home_paths` the
-# manifests under ``plugins/`` and every file under ``skills/`` (Hermes' skill finder walks that tree, links followed,
-# and reads each ``SKILL.md``). A contract test records every file the whole check opens with a blocking open and
-# fails on one not named here.
+# ``_composite_toolsets``): ``auth.lock`` (a lock Hermes opens beside ``auth.json``, never reads); and in
+# :func:`home_paths` the manifests under ``plugins/`` and every file under ``skills/`` (Hermes' skill finder walks that
+# tree, links followed, and reads each ``SKILL.md``). A contract test records every file the whole check opens with a
+# blocking open and fails on one not named here.
 HOME_FILES = ("auth.lock",)
 
 
 def home_paths(home: Path) -> list[Path]:
     """Every file of ``home`` the member-profile check has Hermes open, or opens itself with a blocking read:
     :func:`left_core_paths`, :data:`HOME_FILES`, ``plugin.yaml`` and ``plugin.yml`` of each folder under ``plugins/``
-    and every file under ``skills/`` (walked as Hermes walks it, links followed, each real folder once; a folder that
-    cannot be listed is passed over, as Hermes' walk passes it over)."""
+    and every file under ``skills/``, walked as Hermes walks it, links followed, every path a link makes counted (each
+    path Hermes' walk can take is one of these; a folder that cannot be listed is passed over, as Hermes' walk passes it
+    over). Without recursion. Raises :class:`HomeTooLarge` where the entries listed exceed :data:`HOME_ENTRIES`, a
+    folder is more than :data:`HOME_DEPTH` below ``skills/``, or a link under ``skills/`` leads to a folder it is in."""
     home = Path(home)
-    paths = left_core_paths(home) + [home / name for name in HOME_FILES]
+    budget = _Budget()
+    paths = left_core_paths(home, budget) + [home / name for name in HOME_FILES]
+    plugins = home / "plugins"
+    folders = sorted(name for name, is_dir in _listing(plugins, budget, plugins) if is_dir)
+    paths += [plugins / name / manifest for name in folders for manifest in MANIFESTS]
+    return paths + _skill_files(home / "skills", budget)
+
+
+def _skill_files(root: Path, budget: _Budget) -> list[Path]:
+    """Every file under ``root``, folders first in name order, links to folders followed (:func:`home_paths`)."""
     try:
-        with os.scandir(home / "plugins") as found:
-            folders = sorted(e.name for e in found if e.is_dir())
+        info = os.stat(root)
     except OSError:
-        folders = []
-    paths += [home / "plugins" / name / manifest for name in folders for manifest in MANIFESTS]
-    seen: set[str] = set()
-    for root, dirs, files in os.walk(home / "skills", followlinks=True):
-        real = os.path.realpath(root)
-        if real in seen:
-            dirs[:] = []
-            continue
-        seen.add(real)
-        paths += [Path(root) / name for name in sorted(files)]
-    return paths
+        return []
+    if not stat.S_ISDIR(info.st_mode):
+        return []
+    files: list[Path] = []
+    # (folder, how deep below root, the (device, inode) of root and every folder down to it)
+    stack: list[tuple[Path, int, tuple[tuple[int, int], ...]]] = [(root, 0, ((info.st_dev, info.st_ino),))]
+    while stack:
+        folder, depth, chain = stack.pop()
+        below = []
+        for name, is_dir in sorted(_listing(folder, budget, root)):
+            path = folder / name
+            if not is_dir:
+                files.append(path)
+                continue
+            try:
+                info = os.stat(path)
+            except OSError:
+                continue                  # gone, or cannot be looked at: Hermes' walk cannot enter it either
+            node = (info.st_dev, info.st_ino)
+            if node in chain:
+                raise HomeTooLarge(path, LOOP)
+            if depth + 1 > HOME_DEPTH:
+                raise HomeTooLarge(root, TOO_DEEP)
+            below.append((path, depth + 1, chain + (node,)))
+        stack.extend(reversed(below))
+    return files
 
 
 _KINDS = ((stat.S_ISFIFO, "a FIFO"), (stat.S_ISCHR, "a character device"), (stat.S_ISBLK, "a block device"),
           (stat.S_ISSOCK, "a socket"), (stat.S_ISDIR, "a folder"))
-UNLISTED = "a folder the check cannot list"     # what :func:`_unreadable` says of a folder of LEFT_CORE_FOLDERS
 
 
 def home_unreadable(home: Path) -> list[tuple[Path, str]]:
-    """:func:`left_core_unreadable` for every file of :func:`home_paths`: the member-profile check looks at these
-    before it asks Hermes anything about the profile (a FIFO in place of ``.env`` or ``auth.json`` stalled Hermes' toolset
-    resolver, one in place of a ``SKILL.md`` its skill finder, executed on 1.0.5)."""
-    return _unreadable(home_paths(home))
+    """What keeps the member-profile check from asking Hermes about the profile whose home is ``home``, before it asks
+    anything: ``(path, what)`` of a home beyond what the check walks (:func:`home_paths`: :data:`TOO_MANY`,
+    :data:`TOO_DEEP`, :data:`LOOP`), else of each file of :func:`home_paths` that is no regular file
+    (:func:`left_core_unreadable`; a FIFO in place of ``.env`` or ``auth.json`` stalled Hermes' toolset resolver, one in
+    place of a ``SKILL.md`` its skill finder, executed on 1.0.5) or a file Hermes reads whole that is larger than
+    :data:`SMALL_FILE_LIMIT` (:data:`TOO_LARGE`), else ``config.yaml`` when its values, YAML aliases expanded, are more
+    than :data:`HOME_VALUES` (:data:`TOO_MANY_VALUES`)."""
+    home = Path(home)
+    try:
+        paths = home_paths(home)
+    except HomeTooLarge as exc:
+        return [(exc.path, exc.what)]
+    return _unreadable(paths, lambda path: read_whole(home, path)) or _config_values(home)
+
+
+def read_whole(home: Path, path: Path) -> bool:
+    """Whether Hermes reads ``path``, a file of :func:`home_paths` of ``home``, whole while the check runs: every one
+    but ``auth.lock`` (a lock it opens, never reads) and, under ``skills/``, all but :data:`SKILL_INDEX_FILES`. A
+    contract test records the files Hermes opens and fails on one this does not name."""
+    home, path = Path(home), Path(path)
+    if path == home / "auth.lock":
+        return False
+    return path.name in SKILL_INDEX_FILES or home / "skills" not in path.parents
 
 
 def left_core_unreadable(home: Path) -> list[tuple[Path, str]]:
     """``(path, what it is)`` of each file of ``home`` Hermes' left-core reading opens (:func:`left_core_paths`) that
-    is there but no regular file (a link is followed, as Hermes follows it), or cannot be looked at. Hermes opens these
-    files without such a check: a FIFO without a writer stalls its reading, and :func:`left_core_installs` with it
-    (executed on 1.0.5 for .env, auth.json, config.yaml, gateway.json and cron/jobs.json), a device is read without
-    end. Asked before :func:`left_core_installs`, so that a check never waits on the home."""
-    return _unreadable(left_core_paths(home))
+    is there but no regular file (a link is followed, as Hermes follows it), is larger than :data:`SMALL_FILE_LIMIT`
+    (Hermes reads each whole), or cannot be looked at; or the folder of saved logins when it holds more than
+    :data:`HOME_ENTRIES`. Hermes opens these files without such a check: a FIFO without a writer stalls its reading,
+    and :func:`left_core_installs` with it (executed on 1.0.5 for .env, auth.json, config.yaml, gateway.json and
+    cron/jobs.json), a device is read without end. Asked before :func:`left_core_installs`, so that a check never waits
+    on the home."""
+    try:
+        paths = left_core_paths(home)
+    except HomeTooLarge as exc:
+        return [(exc.path, exc.what)]
+    return _unreadable(paths, lambda _path: True)
 
 
-def _unreadable(paths: list[Path]) -> list[tuple[Path, str]]:
-    """``(path, what it is)`` of each of ``paths`` that is there and no regular file (a link followed). One that cannot
-    be looked at (a folder above it this process may not search, a loop of links) is passed over: Hermes' open fails
-    there too, and nothing waits. A folder of :data:`LEFT_CORE_FOLDERS` among ``paths`` is :data:`UNLISTED`."""
+def _unreadable(paths: list[Path], whole: Any) -> list[tuple[Path, str]]:
+    """``(path, what it is)`` of each of ``paths`` that is there and no regular file (a link followed), or for which
+    ``whole(path)`` (Hermes reads it whole) and that is larger than :data:`SMALL_FILE_LIMIT`. One that cannot be looked
+    at (a folder above it this process may not search, a loop of links) is passed over: Hermes' open fails there too,
+    and nothing waits. A folder of :data:`LEFT_CORE_FOLDERS` among ``paths`` is :data:`UNLISTED`."""
     out: list[tuple[Path, str]] = []
     for path in paths:
         try:
-            mode = os.stat(path).st_mode
+            info = os.stat(path)
         except OSError:
             continue
+        mode = info.st_mode
         if stat.S_ISDIR(mode) and any(path.parts[-len(Path(f).parts):] == Path(f).parts for f in LEFT_CORE_FOLDERS) \
                 and _unlisted(path):
             out.append((path, UNLISTED))
         elif not stat.S_ISREG(mode):
             out.append((path, next((what for test, what in _KINDS if test(mode)), "no regular file")))
+        elif info.st_size > SMALL_FILE_LIMIT and whole(path):
+            out.append((path, TOO_LARGE))
     return out
+
+
+def _config_values(home: Path) -> list[tuple[Path, str]]:
+    """``[(config.yaml, TOO_MANY_VALUES)]`` when ``config.yaml`` of ``home`` parses (Hermes' YAML loader,
+    :func:`yaml_mapping`) to more than :data:`HOME_VALUES` values with its aliases expanded, or holds itself; else []
+    (also when it is not there or does not parse: other findings name that). Hermes' parser keeps one copy of what an
+    alias repeats; Hermes' load of the file (``load_user_config_effective``) and the plugin's copy (:func:`to_plain`)
+    expand it."""
+    path = config_path(home)
+    try:
+        loaded = yaml_mapping(read_small(path))
+    except (OSError, ValueError):
+        return []
+    return [(path, TOO_MANY_VALUES)] if loaded is not None and _values_beyond(loaded, HOME_VALUES) else []
+
+
+def _values_beyond(value: Any, limit: int) -> bool:
+    """Whether ``value`` (parsed YAML) holds more than ``limit`` values once what its aliases repeat is counted each time
+    (each mapping, list, key and item counts), or holds itself. Linear in the parsed size: each container is summed once,
+    without recursion."""
+    sizes: dict[int, int] = {}
+    active: set[int] = set()             # the containers above the one being summed
+    stack: list[tuple[Any, bool]] = [(value, False)]
+    while stack:
+        node, done = stack.pop()
+        if not isinstance(node, (dict, list)):
+            continue
+        children = [*node.keys(), *node.values()] if isinstance(node, dict) else list(node)
+        if done:
+            total = 1 + sum(sizes.get(id(c), 1) if isinstance(c, (dict, list)) else 1 for c in children)
+            if total > limit:
+                return True
+            sizes[id(node)] = total
+            active.discard(id(node))
+            continue
+        if id(node) in sizes:
+            continue
+        if id(node) in active:
+            return True                  # holds itself: expands without end
+        active.add(id(node))
+        stack.append((node, True))
+        stack.extend((c, False) for c in children if isinstance(c, (dict, list)))
+    return False
+
+
+def shown(path: Any) -> str:
+    """``path`` (or a name) as text that can be printed, logged and sent anywhere: the bytes of a file name that are no
+    UTF-8 (Python keeps them as lone surrogates, which no UTF-8 writer takes) are shown as ``\\xNN``."""
+    text = os.fsdecode(path) if isinstance(path, (bytes, os.PathLike)) else str(path)
+    try:
+        return text.encode("utf-8", "surrogateescape").decode("utf-8", "backslashreplace")
+    except UnicodeError:
+        return text.encode("utf-8", "backslashreplace").decode("utf-8")
 
 
 class LeftCoreBlocked(RuntimeError):

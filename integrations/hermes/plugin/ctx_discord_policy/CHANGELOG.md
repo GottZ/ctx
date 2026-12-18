@@ -134,6 +134,22 @@ Hermes main, 0.23.2 and 1.0.6 (executed).
   without a writer stalled its left-core reading, its toolset resolver (xAI credentials in `.env` and `auth.json`)
   and its skill finder, and with them the member-profile check, which runs before members' turns (executed on 1.0.5).
   The contract suite records every file the whole check opens and fails on one it does not look at first.
+- **What a member profile's home holds fails that profile, never the run.** On Python 3.11 a `skills/` tree deeper
+  than the interpreter's recursion limit ended the look at the home with RecursionError, outside the apply's handling
+  of one profile: the whole apply ended before the default profile's file took out the members of a paused server (the
+  review bot on PR #714; executed). Swept as a class: the look at the home needs no recursion and is bounded (10 000
+  entries under `skills/` with each path a link makes counted, `plugins/` and `weixin/accounts/` together; 32 folders
+  below `skills/`; a loop of links there is a finding, since Hermes 0.23.2 walks one without end, and from 1.0.4 on
+  Hermes walks links that fan out without end, executed). A file Hermes reads whole that is larger than 1 MiB, and a
+  `config.yaml` whose YAML aliases expand to more than 100 000 values, are findings before Hermes is asked (400 bytes
+  of aliases took Hermes' load 8.4 s, tenfold per level, executed on main). A `config.yaml` that holds itself through
+  an alias ended the whole apply with RecursionError on every interpreter, and `gateway.json` or `cron/jobs.json`
+  nested too deep ended the check: both are findings now. Whatever else fails while one profile is read or checked
+  fails that profile only: an apply leaves it unprepared and goes on to the default profile's removals, and `/policy`,
+  `status`, the settings page and the runtime hook get a failed check for it. A file name that is no UTF-8 is shown as
+  `\xNN` in findings: printed as it was, it ended the CLI under a UTF-8 locale such as `en_US.UTF-8` (executed). Only
+  an operator, or a process that can write the profile's home, can make any of these: a member's turn has no tool
+  that writes there.
 - A feature that left Hermes' core selected by the member profile's own `platform_toolsets.discord` on disk
   (`[spotify]`): the finding now says to take the name out of that list by hand. Apply would replace the list, but the
   check reads the home as it is on disk, where Hermes would install the plugin at its next start (executed on 1.0.5:
