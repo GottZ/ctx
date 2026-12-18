@@ -119,6 +119,39 @@ func TestDiscoverWindowReadsTheServersWindow(t *testing.T) {
 				"GET /props?model=qwen3": `{"default_generation_settings":{"n_ctx":8192},"total_slots":4,"model_alias":"qwen3"}`,
 			},
 			WindowDiscovery{Tokens: 8192, Source: WindowSourceLlamaCpp}},
+		// #704 review: without a model list (404, or an empty one) a /props
+		// that names ANOTHER model is that model's window, never the row's;
+		// one that names the row's model, or names none, still counts.
+		{"no_model_list_props_names_another_model", ProtocolOpenAI, "qwen3",
+			map[string]string{
+				"GET /v1/models":        `404:{"error":{"code":404,"message":"File Not Found","type":"not_found_error"}}`,
+				"GET /props?model=qwen3": `{"default_generation_settings":{"n_ctx":24576},"total_slots":1,"model_alias":"harrier-oss-v1-0.6b"}`,
+			},
+			WindowDiscovery{Reason: "not_listed"}},
+		{"empty_model_list_props_names_another_model", ProtocolOpenAI, "qwen3",
+			map[string]string{
+				"GET /v1/models":        `{"object":"list","data":[]}`,
+				"GET /props?model=qwen3": `{"default_generation_settings":{"n_ctx":24576},"total_slots":1,"model_alias":"harrier-oss-v1-0.6b"}`,
+			},
+			WindowDiscovery{Reason: "not_listed"}},
+		{"listed_but_props_names_another_model", ProtocolOpenAI, "qwen3",
+			map[string]string{
+				"GET /v1/models":        `{"data":[{"id":"qwen3"}]}`,
+				"GET /props?model=qwen3": `{"default_generation_settings":{"n_ctx":24576},"total_slots":1,"model_alias":"harrier-oss-v1-0.6b"}`,
+			},
+			WindowDiscovery{Reason: "not_listed"}},
+		{"no_model_list_props_names_the_model", ProtocolOpenAI, "qwen3",
+			map[string]string{
+				"GET /v1/models":        `404:{"error":"not found"}`,
+				"GET /props?model=qwen3": `{"default_generation_settings":{"n_ctx":8192},"total_slots":1,"model_alias":"qwen3"}`,
+			},
+			WindowDiscovery{Tokens: 8192, Source: WindowSourceLlamaCpp}},
+		{"no_model_list_props_without_alias", ProtocolOpenAI, "qwen3",
+			map[string]string{
+				"GET /v1/models":        `404:{"error":"not found"}`,
+				"GET /props?model=qwen3": `{"default_generation_settings":{"n_ctx":8192},"total_slots":1}`,
+			},
+			WindowDiscovery{Tokens: 8192, Source: WindowSourceLlamaCpp}},
 		{"router_props_without_model_is_no_window", ProtocolOpenAI, "harrier-oss-v1-0.6b",
 			map[string]string{
 				"GET /v1/models":                      llamaRouterModels,

@@ -24,8 +24,9 @@ package backends
 //     selects the model on a router and is IGNORED by a single-model server,
 //     which answers with the window of the one model it runs: the answer
 //     counts only when /v1/models lists the row's model (or lists nothing),
-//     or /props names it as model_alias. A chat row pointed at a server that
-//     runs only harrier would otherwise be declared with harrier's window.
+//     or /props names it as model_alias — and never when /props names
+//     another model as model_alias. A chat row pointed at a server that runs
+//     only harrier would otherwise be declared with harrier's window.
 //   - ollama wire: POST /api/show — the num_ctx the model's Modelfile sets
 //     (serving_context_length, or the num_ctx line of parameters); else
 //     GET /api/ps, context_length of the loaded model — what Ollama runs it
@@ -71,7 +72,8 @@ type WindowDiscovery struct {
 	// without a source: anthropic, a ctx peer, openrouter — whose windows the
 	// runtime resolves per request), not_served (the server does not know the
 	// model), not_loaded (Ollama names no window until the model runs),
-	// not_listed, no_field, unreachable, timeout, http_status_<n>, bad_body,
+	// not_listed (the server's list or its /props names other models than
+	// the row's), no_field, unreachable, timeout, http_status_<n>, bad_body,
 	// body_too_large, no_model. Never a URL or a body excerpt.
 	Reason string `json:"reason,omitempty"`
 	// Limit is the model's trained maximum where the server names it next to
@@ -131,8 +133,12 @@ func engineWindow(ctx context.Context, b *Backend, base, model string) WindowDis
 	}
 	propsReason := capGET(ctx, b, base+"/props?model="+url.QueryEscape(model), capEngineBodyCap, &props)
 	// The model the window belongs to is the row's: listed by the server, or
-	// named by /props itself, or the server lists nothing to tell.
-	ownModel := listed || props.ModelAlias == model || listReason != "" || len(list.Data) == 0
+	// named by /props itself, or the server lists nothing to tell. A /props
+	// that names ANOTHER model speaks for that model, whatever the list says
+	// or fails to say (#704 review: /v1/models answering 404 let harrier's
+	// window through as a chat model's).
+	otherModel := props.ModelAlias != "" && props.ModelAlias != model
+	ownModel := !otherModel && (listed || props.ModelAlias == model || listReason != "" || len(list.Data) == 0)
 	switch {
 	case propsReason == "" && props.Settings.NCtx > 0 && ownModel:
 		return WindowDiscovery{Tokens: props.Settings.NCtx, Source: WindowSourceLlamaCpp}
