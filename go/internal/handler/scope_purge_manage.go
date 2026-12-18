@@ -128,6 +128,7 @@ func (h *ManageHandler) handlePurge(w http.ResponseWriter, r *http.Request, ar *
 		body["deleted"] = res.Deleted
 		slog.Info("manage: scope purged", "scope", spec.Scope, "blocks", res.Deleted.Blocks,
 			"dream_links", res.Deleted.DreamLinks, "blobs", res.Deleted.Blobs,
+			"call_archive", res.Deleted.CallArchive,
 			"api_key_id", ar.ApiKeyID, "request_id", reqID)
 	}
 	writeJSON(w, http.StatusOK, body)
@@ -141,7 +142,7 @@ func (h *ManageHandler) handlePurge(w http.ResponseWriter, r *http.Request, ar *
 // writeOutcome does, and a failure inside a batch that did not reach its
 // commit stays unknown where writeOutcome would say rolled_back.
 func purgeOutcome(done *store.PurgeDeleted, err error) string {
-	if done != nil && done.Blocks+done.DreamLinks+done.Blobs > 0 {
+	if done != nil && done.Blocks+done.DreamLinks+done.Blobs+done.CallArchive > 0 {
 		return writeCommitted
 	}
 	return statementOutcome(err)

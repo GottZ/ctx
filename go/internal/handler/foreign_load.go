@@ -33,8 +33,8 @@ package handler
 //	    so calls in flight across the hour boundary land in the same hour on
 //	    both sides — the arrival counter http_requests_total would not.
 //
-// Activation is data: metadata.foreign_load_probe = "sglang" on a '_global'
-// backend row (backends.ForeignLoadProbe). The detector runs on its OWN
+// Activation is data: metadata.foreign_load_probe = <probe kind> ("sglang",
+// "q4_batch") on a '_global' backend row (backends.ForeignLoadProbe). The detector runs on its OWN
 // cadence (RunForeignLoad, status.foreign_load_interval, W06-8b), not on
 // status reads: it is A-E5's standard observation — ctx decides the priority
 // order, so it has to watch for load past that order whether or not anyone
@@ -54,6 +54,7 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -69,39 +70,62 @@ import (
 )
 
 // foreignLoadProfile is the /metrics vocabulary of one probe kind — data, not
-// logic: a second engine (vLLM, llama.cpp) is a second row here plus its kind
-// in backends.ForeignLoadProbe, no parser change.
+// logic: a further engine is a further row here plus its kind in
+// backends.ForeignLoadProbe, no parser change.
 type foreignLoadProfile struct {
 	// running is the scheduler gauge of requests the engine runs right now,
 	// summed over every label set (one per TP/PP/EP rank on SGLang).
 	running string
-	// active is the gauge of in-flight HTTP requests by endpoint: one per
-	// HTTP request — the unit of a dispatcher lease — from arrival to the
-	// response, queued ones included. Optional: an engine build without it
-	// is compared on running alone.
-	active string
-	// responses is the counter of finished HTTP responses by endpoint, the
-	// hourly side: it counts a call when it ends, like ctx's llmlog row.
+	// active are the gauges whose sum is the requests in flight on the model
+	// endpoints: one per HTTP request — the unit of a dispatcher lease — from
+	// arrival (or the engine's admission) to the response, queued ones
+	// included. One family where the engine counts queued requests in it
+	// (sglang:http_requests_active), two where it counts them apart (the
+	// running gauge plus the waiting gauge). Optional: an engine build that
+	// lacks any of them is compared on running alone — a partial sum would
+	// read the queue as empty.
+	active []string
+	// responses is the counter of finished requests, the hourly side: it
+	// counts a call when it ends, like ctx's llmlog row.
 	responses string
 	// endpointLabel names the endpoint label of active and responses; only
 	// modelEndpoints count — /health, /metrics (this probe's own GET) and the
 	// info routes never reach the model and are not in the rollup either.
-	// Unknown endpoints are ignored, never counted.
+	// Unknown endpoints are ignored, never counted. Empty: the families carry
+	// no endpoint dimension because they count model requests only, and
+	// every label set counts.
 	endpointLabel  string
 	modelEndpoints map[string]bool
 }
 
-// foreignLoadProfiles is pinned against the live Spark body of 2026-11-03:
+// foreignLoadProfiles: the sglang row is pinned against the live Spark body of 2026-11-03:
 // `sglang:num_running_reqs{engine_type="unified",model_name="qwen38-27b",…} 0.0`,
 // `sglang:http_requests_active{endpoint="/v1/chat/completions",method="POST"} 0.0`
 // and `sglang:http_responses_total{endpoint="/v1/chat/completions",method="POST",status_code="200"}`
 // next to /health, /metrics, /model_info, /get_server_info, /server_info,
 // /freeze_gc. (sglang:http_requests_total counts on ARRIVAL — 20389 requests
 // against 20388 responses with one /metrics GET in flight — and is not read.)
+//
+// The q4_batch row is pinned against a body captured from a running engine on
+// 2026-12-18 (testdata/foreign_load_q4_batch_*.txt) and read against the
+// engine's HTTP server: q4_batch:active_requests counts the requests that
+// hold one of the engine's batch slots (taken right before the engine
+// generates, given back when it is done), q4_batch:waiting_requests those
+// queued for a slot — together the requests inside the engine, each one HTTP
+// request (the engine runs one sequence per request). Requests the server
+// refuses before generation (bad parameters, a prompt over its window) never
+// enter either gauge. q4_batch:completed_requests_total counts a request when
+// its generation has ended, right before the answer is written, streamed or
+// not, and an answer the server then rejects (a failed JSON validation)
+// included; a refused, failed or aborted request is never counted, and no
+// route that does not generate (/metrics, /health, /v1/models, /tokenize)
+// counts at all — ctx's row of such a call reads as a deficit, never as an
+// excess. The family has no endpoint label. The vllm: counters next to it
+// count tokens, not requests, and are not read.
 var foreignLoadProfiles = map[string]foreignLoadProfile{
 	backends.ForeignLoadProbeSGLang: {
 		running:       "sglang:num_running_reqs",
-		active:        "sglang:http_requests_active",
+		active:        []string{"sglang:http_requests_active"},
 		responses:     "sglang:http_responses_total",
 		endpointLabel: "endpoint",
 		modelEndpoints: map[string]bool{
@@ -113,6 +137,11 @@ var foreignLoadProfiles = map[string]foreignLoadProfile{
 			"/encode":              true,
 			"/classify":            true,
 		},
+	},
+	backends.ForeignLoadProbeQ4Batch: {
+		running:   "q4_batch:active_requests",
+		active:    []string{"q4_batch:active_requests", "q4_batch:waiting_requests"},
+		responses: "q4_batch:completed_requests_total",
 	},
 }
 
@@ -163,8 +192,9 @@ type foreignLoadRow struct {
 	Hourly          *foreignLoadHour `json:"hourly"`
 	// ProbeError is the failure class of the last round ("timeout",
 	// "unreachable", "http status 401", "metric family absent: …",
-	// "api_key_ref unresolved", …) — a closed vocabulary, never request
-	// material or a secret; null after a successful round.
+	// "api_key_ref unresolved", "probe kinds differ on this origin", …) — a
+	// closed vocabulary, never request material or a secret; null after a
+	// successful round.
 	ProbeError *string    `json:"probe_error"`
 	ProbedAt   *time.Time `json:"probed_at"`
 }
@@ -193,6 +223,10 @@ type foreignLoadTarget struct {
 	// 401 that hides the real cause.
 	unresolvedRef bool
 	guarded       bool
+	// conflict: rows on this origin name different probe kinds. One engine
+	// speaks one vocabulary, so one of them is wrong; the round reports it
+	// instead of reading the body with whichever kind came first.
+	conflict bool
 }
 
 // foreignLoadTargets derives the probed origins from one pool snapshot: every
@@ -215,6 +249,8 @@ func foreignLoadTargets(rows []backends.Backend, disabledBy map[string]string) [
 		if t == nil {
 			t = &foreignLoadTarget{origin: origin, kind: kind, guarded: b.EgressGuarded()}
 			byOrigin[origin] = t
+		} else if t.kind != kind {
+			t.conflict = true
 		}
 		// The first keyed marked row (pool order: scope, name) with a resolved
 		// secret supplies the Bearer; none at all ⇒ no Authorization header.
@@ -465,10 +501,26 @@ func (d *foreignLoadDetector) syncLocked(targets []foreignLoadTarget) {
 	for _, t := range targets {
 		keep[t.origin] = true
 		d.order = append(d.order, t.origin)
-		if st := d.states[t.origin]; st != nil {
-			st.target = t
-		} else {
+		st := d.states[t.origin]
+		switch {
+		case st == nil:
 			d.states[t.origin] = &foreignLoadState{target: t}
+		case st.target.kind != t.kind:
+			// Another probe kind reads other counter families: nothing the
+			// state holds compares with them (an sglang sample is no start
+			// for a q4_batch hour). The target starts over; a round of the
+			// old kind still in flight writes nothing (round).
+			st.retire(t.kind, d.log())
+			d.states[t.origin] = &foreignLoadState{target: t}
+		default:
+			if !coversKeys(t.rollupKeys, st.target.rollupKeys) {
+				// A row left the origin (renamed, moved, deleted): the read of
+				// an hour it served would miss its calls and read ctx's side
+				// short, an excess no foreign client made. The hour boundary
+				// sample and a pending hour go; the next boundary starts over.
+				st.mark, st.pending = foreignLoadMark{}, nil
+			}
+			st.target = t
 		}
 	}
 	for origin := range d.states {
@@ -477,6 +529,33 @@ func (d *foreignLoadDetector) syncLocked(targets []foreignLoadTarget) {
 		}
 	}
 	d.publishLocked()
+}
+
+// retire ends a state whose target changed its probe kind to kind: the
+// change is logged — it also ends a probe or read failure of the old kind,
+// which the fresh state does not carry — and a suspicion the state holds is
+// cleared in the log, so every suspicion WARN keeps its pair, before a fresh
+// state takes the target over.
+func (s *foreignLoadState) retire(kind string, log *slog.Logger) {
+	log.Info("status: foreign load probe kind changed", "target", s.target.origin, "from", s.target.kind, "to", kind)
+	if s.suspected {
+		log.Warn("status: foreign load cleared", "target", s.target.origin, "reason", "probe kind changed", "kind", kind)
+	}
+	if s.suspectedHourly {
+		log.Warn("status: foreign load hourly mismatch cleared", "target", s.target.origin, "reason", "probe kind changed", "kind", kind)
+	}
+}
+
+// coversKeys reports whether every key of old is in keys: no row left the
+// origin's rollup keys (rows that join only add keys — they had no calls on
+// the origin before).
+func coversKeys(keys, old []string) bool {
+	for _, k := range old {
+		if !slices.Contains(keys, k) {
+			return false
+		}
+	}
+	return true
 }
 
 // round is one probe pass over every target: the dispatcher's held view
@@ -526,8 +605,10 @@ func (d *foreignLoadDetector) round(ctx context.Context, targets []foreignLoadTa
 	}
 	for i, t := range targets {
 		st := d.states[t.origin]
-		if st == nil {
-			continue // unmarked while the round ran
+		if st == nil || st.target.kind != t.kind {
+			// Unmarked while the round ran, or marked with another kind: the
+			// body was read with the vocabulary the target no longer has.
+			continue
 		}
 		held, weight, known := mergeHeld(before, after, wired, t.origin)
 		st.observe(now, probes[i], held, weight, known, set, log)
@@ -794,6 +875,11 @@ func (d *foreignLoadDetector) section() *[]foreignLoadRow {
 
 // fetchForeignLoad is one GET <origin>/metrics under the probe timeout.
 func fetchForeignLoad(ctx context.Context, t foreignLoadTarget, timeout time.Duration) foreignLoadProbe {
+	// The conflict comes first: with it no key and no kind would let the
+	// probe read the body, so it is the fault to name.
+	if t.conflict {
+		return foreignLoadProbe{errText: "probe kinds differ on this origin"}
+	}
 	prof, ok := foreignLoadProfiles[t.kind]
 	if !ok {
 		return foreignLoadProbe{errText: "unknown probe kind"}
@@ -845,18 +931,23 @@ func transportClass(ctx context.Context, err error) string {
 // text body. Contract: only lines whose metric name equals one of the family
 // names are parsed; every other line — other families, comments, garbage, a
 // malformed sample — is skipped. Values are summed over every label set (the
-// running gauge) or over the model-endpoint label sets (active, responses);
-// NaN/Inf samples are skipped. A family counts as present once a
-// "# TYPE <name>" line or a sample names it, so an engine that declared its
-// counter but has not served a request yet reads 0. Values are taken as the
-// engine reports them: a sample beyond ±2^63 (never sent by a sane engine)
-// converts to an undefined int64 and is not guarded against. running and responses are
-// required — an engine that does not speak this vocabulary is an error naming
-// the missing family; active is optional (hasActive).
+// running gauge, and every family of a profile without an endpoint label) or
+// over the model-endpoint label sets (active, responses); the active gauges
+// are summed with each other. NaN/Inf samples are skipped. A family counts as
+// present once a "# TYPE <name>" line or a sample names it, so an engine that
+// declared its counter but has not served a request yet reads 0. Values are
+// taken as the engine reports them: a sample beyond ±2^63 (never sent by a
+// sane engine) converts to an undefined int64 and is not guarded against.
+// running and responses are required — an engine that does not speak this
+// vocabulary is an error naming the missing family; active is optional
+// (hasActive, only when every one of its families is present).
 func parseForeignLoadMetrics(body []byte, prof foreignLoadProfile) (foreignLoadReading, error) {
 	sums := map[string]float64{}
 	seen := map[string]bool{}
-	wanted := map[string]bool{prof.running: true, prof.active: true, prof.responses: true}
+	wanted := map[string]bool{prof.running: true, prof.responses: true}
+	for _, f := range prof.active {
+		wanted[f] = true
+	}
 	for len(body) > 0 {
 		var line []byte
 		if i := bytes.IndexByte(body, '\n'); i >= 0 {
@@ -884,7 +975,7 @@ func parseForeignLoadMetrics(body []byte, prof foreignLoadProfile) (foreignLoadR
 			continue
 		}
 		seen[name] = true
-		if name != prof.running {
+		if name != prof.running && prof.endpointLabel != "" {
 			if ep, ok := metricLabel(labels, prof.endpointLabel); !ok || !prof.modelEndpoints[ep] {
 				continue
 			}
@@ -900,10 +991,16 @@ func parseForeignLoadMetrics(body []byte, prof foreignLoadProfile) (foreignLoadR
 	if len(missing) > 0 {
 		return foreignLoadReading{}, fmt.Errorf("metric family absent: %s", strings.Join(missing, ", "))
 	}
+	hasActive := len(prof.active) > 0
+	active := 0.0
+	for _, f := range prof.active {
+		hasActive = hasActive && seen[f]
+		active += sums[f]
+	}
 	return foreignLoadReading{
 		running:   int64(math.Round(sums[prof.running])),
-		active:    int64(math.Round(sums[prof.active])),
-		hasActive: seen[prof.active],
+		active:    int64(math.Round(active)),
+		hasActive: hasActive,
 		responses: int64(math.Round(sums[prof.responses])),
 	}, nil
 }

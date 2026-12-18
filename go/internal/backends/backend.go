@@ -16,6 +16,7 @@ package backends
 import (
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 	"time"
 )
@@ -333,11 +334,23 @@ func (b *Backend) ScoreDomain() string {
 // server operator, not a wire-merge field, and no migration.
 const foreignLoadProbeKey = "foreign_load_probe"
 
-// ForeignLoadProbeSGLang is the one probe kind today: an SGLang engine
-// (sglang:num_running_reqs, sglang:http_requests_active,
-// sglang:http_responses_total — the vocabulary lives in the status
-// collector's profile table).
-const ForeignLoadProbeSGLang = "sglang"
+// The probe kinds, each named after the /metrics vocabulary the detector reads
+// (the families themselves live in the status collector's profile table):
+//
+//   - ForeignLoadProbeSGLang: an SGLang engine (sglang:num_running_reqs,
+//     sglang:http_requests_active, sglang:http_responses_total, by endpoint).
+//   - ForeignLoadProbeQ4Batch: an engine that exposes the q4_batch family
+//     (q4_batch:active_requests, q4_batch:waiting_requests,
+//     q4_batch:completed_requests_total, without an endpoint label) next to
+//     vLLM-style token counters that carry no request gauge.
+const (
+	ForeignLoadProbeSGLang  = "sglang"
+	ForeignLoadProbeQ4Batch = "q4_batch"
+)
+
+// foreignLoadProbeKinds is every known kind, sorted: the one list the
+// resolution and the write-time validation (and its message) read.
+var foreignLoadProbeKinds = []string{ForeignLoadProbeQ4Batch, ForeignLoadProbeSGLang}
 
 // ForeignLoadProbe resolves the probe kind of the row: the metadata value when
 // it is a known kind AND the row is server-shared ('_global', or an unscoped
@@ -350,7 +363,41 @@ func (b *Backend) ForeignLoadProbe() string {
 	if b.EgressGuarded() {
 		return ""
 	}
-	if v, ok := b.Metadata[foreignLoadProbeKey].(string); ok && v == ForeignLoadProbeSGLang {
+	if v, ok := b.Metadata[foreignLoadProbeKey].(string); ok && slices.Contains(foreignLoadProbeKinds, v) {
+		return v
+	}
+	return ""
+}
+
+// promptFloorKey is the metadata slot that lets the /v1 gateway refuse a
+// prompt that cannot fit the row's window (num_ctx) before it calls the row:
+// the value names a counter whose count of the prompt's text is a proven
+// lower bound of the row's own token count. Metadata, for the score_domain
+// reason: a property of the engine behind the row, not a wire-merge field,
+// and no migration.
+const promptFloorKey = "prompt_floor"
+
+// PromptFloorWordDigitSplit declares an engine whose tokenizer is a
+// byte-level BPE that never puts two ASCII letters with an ASCII non-letter
+// between them into one token, gives every ASCII digit a token of its own and
+// writes its special tokens as <…> (no whitespace inside), and whose chat
+// template renders the text of system, developer, user and tool messages into
+// the prompt as it was sent. The Qwen 2 to 4 tokenizers are of this kind (a
+// pre-tokenizer that splits letters, single digits and punctuation apart);
+// tokenizers that keep up to three digits in one token (cl100k, o200k,
+// Llama 3) or that have no such pre-tokenizer (SentencePiece) are not. The
+// counter lives in the gateway (oai.promptFloor).
+const PromptFloorWordDigitSplit = "word_digit_split"
+
+// promptFloorKinds is every known counter, sorted.
+var promptFloorKinds = []string{PromptFloorWordDigitSplit}
+
+// PromptFloor resolves the row's prompt counter: the metadata value when it
+// is a known kind, "" otherwise (no check before the call). An unknown stored
+// value resolves to "" rather than to a guess; ValidateBackend refuses it at
+// write time.
+func (b *Backend) PromptFloor() string {
+	if v, ok := b.Metadata[promptFloorKey].(string); ok && slices.Contains(promptFloorKinds, v) {
 		return v
 	}
 	return ""

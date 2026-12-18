@@ -105,7 +105,7 @@ type fakeChat struct {
 	budgets []time.Duration
 }
 
-func (f *fakeChat) fn(ctx context.Context, _ Deps, required backends.Sensitivity, _, user string, _ []string) (string, string, error) {
+func (f *fakeChat) fn(ctx context.Context, _ Deps, required backends.Sensitivity, _, user string, _ []string, _ *llm.Archive) (string, string, error) {
 	if f.before != nil {
 		f.before()
 	}

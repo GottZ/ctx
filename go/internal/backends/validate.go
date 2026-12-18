@@ -161,6 +161,7 @@ func ValidateBackend(b *Backend) (warnings []string, errs []FieldError) {
 	errs = append(errs, validatePins(b)...)
 	errs = append(errs, validateAnthropic(b)...)
 	errs = append(errs, validateForeignLoadProbe(b)...)
+	errs = append(errs, validatePromptFloor(b)...)
 	errs = append(errs, validateDispatchExternalLimits(b)...)
 	w, e = validateCtx(b)
 	warnings = append(warnings, w...)
@@ -274,8 +275,24 @@ func validateForeignLoadProbe(b *Backend) []FieldError {
 		return []FieldError{{"metadata.foreign_load_probe",
 			"foreign load probing observes the GPU host and is reserved to _global (server-admin) backends"}}
 	}
-	if v, isStr := raw.(string); !isStr || v != ForeignLoadProbeSGLang {
-		return []FieldError{{"metadata.foreign_load_probe", "must be one of: sglang"}}
+	if v, isStr := raw.(string); !isStr || !slices.Contains(foreignLoadProbeKinds, v) {
+		return []FieldError{{"metadata.foreign_load_probe", "must be one of: " + strings.Join(foreignLoadProbeKinds, ", ")}}
+	}
+	return nil
+}
+
+// validatePromptFloor guards metadata.prompt_floor (#721): the value must
+// name a known counter. A typo would otherwise switch the check off
+// silently. Any scope may carry it: the check only ever decides about the
+// row that declares it, and the most a wrong declaration does is make the
+// gateway pass that row over.
+func validatePromptFloor(b *Backend) []FieldError {
+	raw, ok := b.Metadata[promptFloorKey]
+	if !ok {
+		return nil
+	}
+	if v, isStr := raw.(string); !isStr || !slices.Contains(promptFloorKinds, v) {
+		return []FieldError{{"metadata.prompt_floor", "must be one of: " + strings.Join(promptFloorKinds, ", ")}}
 	}
 	return nil
 }

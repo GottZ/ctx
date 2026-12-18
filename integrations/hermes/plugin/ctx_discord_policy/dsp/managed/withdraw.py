@@ -10,9 +10,10 @@ direct message per check, and the next apply lets the members in again once the 
 
 Narrow on purpose: only a lost second line withdraws (:func:`lost_second_line`); any other finding of the check
 is the copy in the member profile's business. Nothing happens before an apply of the running plugin version has
-completed (``ledger.armed``), while the setting ``withdraw_on_lost_second_line`` is off, under
-``plugins.isolation: host`` (no platform handler: no listener, no timer), in a package-managed Hermes (nothing is
-written there; the report says so), or for a server :func:`skip` names.
+completed (``ledger.armed``; the gateway's log says so once, :func:`_tell_idle`), while the setting
+``withdraw_on_lost_second_line`` is off, under ``plugins.isolation: host`` (no platform handler: no listener, no
+timer), in a package-managed Hermes (nothing is written there; the report says so), or for a server :func:`skip`
+names.
 
 Who asks for a check: the bot profile's timer (:func:`start`, every :data:`INTERVAL` seconds, in its own thread,
 started by the platform handler when the bot connects), and :func:`nudge` (the platform handler when the bot
@@ -59,6 +60,9 @@ class WithdrawReport:
     skipped: dict[str, str] = field(default_factory=dict)    # server -> why it was left as it is
     armed: bool = False                                        # an apply of the running version has completed
     written: bool = False                                      # the default profile's config.yaml was written
+    # servers are let in, and no apply of the running version has completed: nothing is checked until one has
+    # (after an update of the plugin without an apply)
+    idle: bool = False
 
 
 def skip(guild_id: str, root: Optional[Path] = None) -> bool:
@@ -85,8 +89,14 @@ def lost_second_line(profile: str, root: Optional[Path] = None) -> Optional[str]
         return f"{profile!r} is no profile name Hermes accepts"
     home = hermes_api.profile_home(profile, base)
     try:
-        if not hermes_api.config_path(home).is_file():
+        path = hermes_api.config_path(home)
+        if not path.is_file():
             return "its config.yaml is missing"
+        # Hermes' reader reads it whole and parses it with a loader written in C, every interval: what the check would
+        # not hand it (too large, nested too deep, aliases expanding too far) counts as a file it cannot read
+        unsafe = hermes_api.config_unreadable(home)
+        if unsafe:
+            return f"its config.yaml cannot be read ({unsafe[0][1]}), more than the check reads"
         doc = hermes_api.read_config_raw(home)
     except (OSError, hermes_api.ConfigNotWritable) as exc:
         return f"its config.yaml cannot be read ({exc})"
@@ -147,6 +157,7 @@ def _lost(base: Path, led: dict, report: WithdrawReport) -> list[tuple[str, str,
 
     report.armed = ledger.armed(led, __version__)
     guilds = sorted(ledger.let_in(led))
+    report.idle = not report.armed and bool(guilds)
     if not report.armed or not guilds:
         return []
     servers = _servers(base)
@@ -371,6 +382,7 @@ _GUARD = threading.Lock()
 _TIMERS: dict[str, _Timer] = {}
 _MESSENGERS: dict[str, Callable[[str], None]] = {}
 _TOLD: set[tuple[str, str, str]] = set()     # (home, server, why) of a server left as it is, told already
+_IDLE_TOLD: set[str] = set()                 # homes whose idle check (``WithdrawReport.idle``) was logged, until it acts
 
 
 def _stamp(base: Path) -> None:
@@ -407,6 +419,7 @@ def _check(base: Path) -> None:
         logger.exception("ctx_discord_policy: checking whether a member profile lost the second line failed; the "
                          "next check runs in %.0f s", INTERVAL)
         return
+    _tell_idle(base, report)
     for item in report.withdrawn:
         logger.warning("ctx_discord_policy: took the members of server %s out of Hermes' Discord allowlist: member "
                        "profile %s: %s", item.guild_id, item.profile, item.reason)
@@ -433,6 +446,28 @@ def _check(base: Path) -> None:
         send(text)
     except Exception:
         logger.warning("ctx_discord_policy: telling the operators about the withdrawal failed", exc_info=True)
+
+
+def _tell_idle(base: Path, report: WithdrawReport) -> None:
+    """Log once per process and home when the check stands still (``report.idle``: servers are let in and no apply
+    of the running version has completed, as after an update of the plugin without an apply), and again only after it
+    acted in between: the timer checks every :data:`INTERVAL` seconds, and a line per check would flood the log."""
+    from .. import __version__
+
+    key = str(base)
+    with _GUARD:
+        if not report.idle:
+            _IDLE_TOLD.discard(key)
+            return
+        if key in _IDLE_TOLD:
+            return
+        _IDLE_TOLD.add(key)
+    logger.warning("ctx_discord_policy: members are not taken out when their member profile loses the plugin: no "
+                   "apply of version %s has completed. Apply once (`hermes ctx-discord-policy apply`, or Apply "
+                   "configuration in /policy); after every update of the plugin, check each member profile "
+                   "(`hermes ctx-discord-policy check-profile <profile>`) and fix what it finds until it passes again, "
+                   "then restart the gateway, then apply (`hermes ctx-discord-policy status` shows the state)",
+                   __version__)
 
 
 def set_messenger(root: Optional[Path], messenger: Optional[Callable[[str], None]]) -> None:

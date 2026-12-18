@@ -1227,6 +1227,8 @@ async def _cfg_apply(ctx: Ctx) -> None:
         notice = f"✅ Hermes' configuration written ({written} entr{'ies' if written != 1 else 'y'})."
         if report.restart_needed:
             notice += " Some of them take effect after the next gateway restart."
+        if report.installed_version:
+            notice += "\n⚠️ " + clean(report.notes[0], 300, escape=False)
         await ctx.show_page("status", notice=notice)
 
 

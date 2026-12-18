@@ -1,0 +1,68 @@
+# HELP vllm:prompt_tokens_total Number of prefill tokens processed.
+# TYPE vllm:prompt_tokens_total counter
+vllm:prompt_tokens_total{model_name="Qwen/Qwen4-35B-A3B"} 1575686.0
+# HELP vllm:generation_tokens_total Number of generation tokens processed.
+# TYPE vllm:generation_tokens_total counter
+vllm:generation_tokens_total{model_name="Qwen/Qwen4-35B-A3B"} 73893.0
+# HELP vllm:prefix_cache_queries_total Number of prefix cache token queries.
+# TYPE vllm:prefix_cache_queries_total counter
+vllm:prefix_cache_queries_total{model_name="Qwen/Qwen4-35B-A3B"} 1575686.0
+# HELP vllm:prefix_cache_hits_total Number of prefix cache token hits.
+# TYPE vllm:prefix_cache_hits_total counter
+vllm:prefix_cache_hits_total{model_name="Qwen/Qwen4-35B-A3B"} 12187.0
+# HELP vllm:spec_decode_num_drafts_total Number of speculative decoding draft steps.
+# TYPE vllm:spec_decode_num_drafts_total counter
+vllm:spec_decode_num_drafts_total{model_name="Qwen/Qwen4-35B-A3B"} 15205.0
+# HELP vllm:spec_decode_num_draft_tokens_total Number of speculative draft tokens proposed.
+# TYPE vllm:spec_decode_num_draft_tokens_total counter
+vllm:spec_decode_num_draft_tokens_total{model_name="Qwen/Qwen4-35B-A3B"} 285781.0
+# HELP vllm:spec_decode_num_accepted_tokens_total Number of speculative draft tokens accepted.
+# TYPE vllm:spec_decode_num_accepted_tokens_total counter
+vllm:spec_decode_num_accepted_tokens_total{model_name="Qwen/Qwen4-35B-A3B"} 56499.0
+# HELP vllm:spec_decode_num_accepted_tokens_per_pos_total Accepted tokens per draft position.
+# TYPE vllm:spec_decode_num_accepted_tokens_per_pos_total counter
+vllm:spec_decode_num_accepted_tokens_per_pos_total{model_name="Qwen/Qwen4-35B-A3B",position="0"} 13144.0
+vllm:spec_decode_num_accepted_tokens_per_pos_total{model_name="Qwen/Qwen4-35B-A3B",position="1"} 10520.0
+vllm:spec_decode_num_accepted_tokens_per_pos_total{model_name="Qwen/Qwen4-35B-A3B",position="2"} 8415.0
+vllm:spec_decode_num_accepted_tokens_per_pos_total{model_name="Qwen/Qwen4-35B-A3B",position="3"} 6751.0
+vllm:spec_decode_num_accepted_tokens_per_pos_total{model_name="Qwen/Qwen4-35B-A3B",position="4"} 5326.0
+vllm:spec_decode_num_accepted_tokens_per_pos_total{model_name="Qwen/Qwen4-35B-A3B",position="5"} 4109.0
+vllm:spec_decode_num_accepted_tokens_per_pos_total{model_name="Qwen/Qwen4-35B-A3B",position="6"} 3144.0
+vllm:spec_decode_num_accepted_tokens_per_pos_total{model_name="Qwen/Qwen4-35B-A3B",position="7"} 2412.0
+vllm:spec_decode_num_accepted_tokens_per_pos_total{model_name="Qwen/Qwen4-35B-A3B",position="8"} 1640.0
+vllm:spec_decode_num_accepted_tokens_per_pos_total{model_name="Qwen/Qwen4-35B-A3B",position="9"} 111.0
+vllm:spec_decode_num_accepted_tokens_per_pos_total{model_name="Qwen/Qwen4-35B-A3B",position="10"} 104.0
+vllm:spec_decode_num_accepted_tokens_per_pos_total{model_name="Qwen/Qwen4-35B-A3B",position="11"} 103.0
+vllm:spec_decode_num_accepted_tokens_per_pos_total{model_name="Qwen/Qwen4-35B-A3B",position="12"} 99.0
+vllm:spec_decode_num_accepted_tokens_per_pos_total{model_name="Qwen/Qwen4-35B-A3B",position="13"} 96.0
+vllm:spec_decode_num_accepted_tokens_per_pos_total{model_name="Qwen/Qwen4-35B-A3B",position="14"} 93.0
+vllm:spec_decode_num_accepted_tokens_per_pos_total{model_name="Qwen/Qwen4-35B-A3B",position="15"} 87.0
+vllm:spec_decode_num_accepted_tokens_per_pos_total{model_name="Qwen/Qwen4-35B-A3B",position="16"} 75.0
+vllm:spec_decode_num_accepted_tokens_per_pos_total{model_name="Qwen/Qwen4-35B-A3B",position="17"} 64.0
+vllm:spec_decode_num_accepted_tokens_per_pos_total{model_name="Qwen/Qwen4-35B-A3B",position="18"} 56.0
+vllm:spec_decode_num_accepted_tokens_per_pos_total{model_name="Qwen/Qwen4-35B-A3B",position="19"} 48.0
+vllm:spec_decode_num_accepted_tokens_per_pos_total{model_name="Qwen/Qwen4-35B-A3B",position="20"} 44.0
+vllm:spec_decode_num_accepted_tokens_per_pos_total{model_name="Qwen/Qwen4-35B-A3B",position="21"} 33.0
+vllm:spec_decode_num_accepted_tokens_per_pos_total{model_name="Qwen/Qwen4-35B-A3B",position="22"} 25.0
+vllm:spec_decode_num_accepted_tokens_per_pos_total{model_name="Qwen/Qwen4-35B-A3B",position="23"} 0.0
+# HELP q4_engine:sam_bypass_steps_total Dual-SAM suffix bypass steps.
+# TYPE q4_engine:sam_bypass_steps_total counter
+q4_engine:sam_bypass_steps_total{model_name="Qwen/Qwen4-35B-A3B"} 387.0
+# HELP q4_batch:max_batch Configured maximum continuous batch size.
+# TYPE q4_batch:max_batch gauge
+q4_batch:max_batch{model_name="Qwen/Qwen4-35B-A3B"} 8.0
+# HELP q4_batch:active_requests Currently active concurrent IPC requests.
+# TYPE q4_batch:active_requests gauge
+q4_batch:active_requests{model_name="Qwen/Qwen4-35B-A3B"} 0.0
+# HELP q4_batch:waiting_requests Queued HTTP requests waiting for a free batch slot.
+# TYPE q4_batch:waiting_requests gauge
+q4_batch:waiting_requests{model_name="Qwen/Qwen4-35B-A3B"} 0.0
+# HELP q4_batch:peak_concurrency Peak observed concurrent IPC requests.
+# TYPE q4_batch:peak_concurrency gauge
+q4_batch:peak_concurrency{model_name="Qwen/Qwen4-35B-A3B"} 2.0
+# HELP q4_batch:completed_requests_total Completed HTTP requests.
+# TYPE q4_batch:completed_requests_total counter
+q4_batch:completed_requests_total{model_name="Qwen/Qwen4-35B-A3B"} 1018.0
+# HELP q4_batch:batched_requests_total Requests executed concurrently (B >= 2).
+# TYPE q4_batch:batched_requests_total counter
+q4_batch:batched_requests_total{model_name="Qwen/Qwen4-35B-A3B"} 238.0

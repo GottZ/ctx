@@ -17,6 +17,7 @@ import (
 	"github.com/GottZ/ctx/internal/auth"
 	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/blocktype"
+	"github.com/GottZ/ctx/internal/callarchive"
 	"github.com/GottZ/ctx/internal/config"
 	"github.com/GottZ/ctx/internal/dispatch"
 	"github.com/GottZ/ctx/internal/dream"
@@ -768,6 +769,12 @@ func (h *QueryHandler) HandleQuery(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
 		return
 	}
+	// The call archive (#680): every model call of this request acts for the
+	// caller — its home scope joins each archived call's scopes and anchors
+	// it to the caller's tenant (callarchive.Call.Own). Set whether the
+	// archive records now or not: archive.record is hot, and a call of this
+	// request after it was switched on must not go without its caller.
+	ctx = callarchive.WithOwner(ctx, callarchive.Owner{Tenant: ar.TenantID, HomeScope: ar.HomeScope})
 
 	// Step 2b: B-W2 measurement gates (design/04 §4.4). Fail-closed and BEFORE
 	// any work — ahead of the rate-limit roundtrip, the sensitivity scan and
@@ -1511,6 +1518,7 @@ func (h *QueryHandler) HandleQuery(w http.ResponseWriter, r *http.Request) {
 			RerankScore:      r.RerankScore,
 			RRFScoreOriginal: r.RRFScoreOriginal,
 			AgeDays:          ageDays,
+			Scope:            r.Scope,
 			Sensitivity:      r.Sensitivity,
 			// W02-4: foreign-text framing, resolved from the SAME registry
 			// snapshot that produced the visibility allowlist this result came

@@ -141,9 +141,16 @@ def check_member_profile(name: str, root: Optional[Path] = None, *, prepared: bo
     the configuration manager: the runtime hook, the CLI, ``/policy`` and the settings page. It takes the
     operator's ``member_profile_keys`` from the default profile's settings, as :func:`plan_for` does for a run of
     the configuration manager, so no caller can check a profile without them. ``prepared``: as the profile would
-    be once the plugin has prepared it (whether it can be chosen as a member profile at all)."""
+    be once the plugin has prepared it (whether it can be chosen as a member profile at all). A check that ends in an
+    error fails for that profile (its first finding names the error), so a reader that checks several profiles (the
+    profiles that can be chosen, the settings page) goes on with the others."""
     base = root or hermes_api.default_root()
-    return restricted.check(name, base, unlocked=config.member_profile_keys(base), prepared=prepared)
+    unlocked = config.member_profile_keys(base)
+    try:
+        return restricted.check(name, base, unlocked=unlocked, prepared=prepared)
+    except Exception as exc:  # noqa: BLE001 -- fail closed for the profile, not for every reader of it
+        return ProfileCheck(str(name), (f"the check could not be completed ({type(exc).__name__}: "
+                                        f"{hermes_api.shown(exc)})",))
 
 
 @dataclass(frozen=True)
