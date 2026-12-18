@@ -58,7 +58,15 @@ func abortRoute(t *testing.T, pool *pgxpool.Pool, h http.HandlerFunc) (*httptest
 }
 
 // waitLockWaiters polls pg_stat_activity until n backends of this database
-// wait on a lock (heavyweight or advisory) — the moment the route is parked.
+// wait on a lock (heavyweight or advisory) that another backend holds — the
+// moment the route is parked.
+//
+// A waiter nobody blocks does not count. The backend of an aborted request
+// stays in its lock wait until the cancel reaches it, after the handler
+// returned and the test released the lock; on a busy runner the next run saw
+// that backend, took it for its own request and aborted before the route was
+// parked (#707). pg_blocking_pids is empty for it, the lock it waited for is
+// free.
 func waitLockWaiters(t *testing.T, pool *pgxpool.Pool, n int) {
 	t.Helper()
 	deadline := time.Now().Add(10 * time.Second)
@@ -66,7 +74,8 @@ func waitLockWaiters(t *testing.T, pool *pgxpool.Pool, n int) {
 		var got int
 		if err := pool.QueryRow(context.Background(),
 			`SELECT count(*)::int FROM pg_stat_activity
-			  WHERE datname = current_database() AND wait_event_type = 'Lock'`).Scan(&got); err != nil {
+			  WHERE datname = current_database() AND wait_event_type = 'Lock'
+			    AND cardinality(pg_blocking_pids(pid)) > 0`).Scan(&got); err != nil {
 			t.Fatalf("read pg_stat_activity: %v", err)
 		}
 		if got >= n {
