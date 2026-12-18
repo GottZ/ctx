@@ -92,6 +92,11 @@ Hermes main, 0.23.2 and 1.0.6 (executed).
   before it installs); the README lists them.
 - The contract suite reports a platform name Hermes takes that the plugin's list lacks, and a toolset Hermes counts
   as use of a feature that left its core that the allowlist does not refuse.
+- The contract suite pins that Hermes reads a top-level platform block only under the platform's own key: a block
+  under another case, with spaces or under a manifest name (`Teams:`, `TEAMS:`, ` teams `, `Teams-Platform:`,
+  `Discord:`, and such a spelling of every platform name) switches no platform on, in the member profile's routed
+  scope and in a run of the profile alone, and Hermes' reader of saved blocks finds none. The check lets such a block
+  through but for `enabled`, `token` and `api_key`; should a Hermes read one, the suite fails.
 
 ## 4.2.3
 

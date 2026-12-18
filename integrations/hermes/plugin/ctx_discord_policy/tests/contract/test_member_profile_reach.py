@@ -92,6 +92,117 @@ def test_red_a_platform_block_switches_a_bot_on_by_any_key_hermes_reads_and_the_
     assert {(f.path, f.kind) for f in result.findings} == {(p, "locked") for p in paths}, result.problems
 
 
+# ── top-level blocks under a key Hermes does not read ─────────────────────────────────────────────────────
+# Hermes reads a top-level platform block only under the platform's own key, exactly as written
+# (gateway/config_loader.py:platform_section, yaml_cfg.get(name); _merge_yaml_platform_blocks bridges a bundled
+# platform's block by its folder name, exactly). The check lets such a block through except for its enabled, token and
+# api_key (_UNKNOWN_HEAD_RULES), and a manifest name is a platform head of its own (locked as a whole). These cases pin
+# that Hermes switches nothing on from them: red here is a gap, and the block is then to be locked.
+
+TEAMS_CREDENTIALS = {"client_id": "a", "client_secret": "b", "tenant_id": "c"}
+
+
+def _enabled_alone(home: Path) -> set[str]:
+    """The platforms Hermes' gateway loader enables for a run of Hermes in this profile alone (its home bound as
+    Hermes' home, ``load_gateway_config``). The loader bridges settings into the process environment: restored."""
+    from gateway.config import load_gateway_config
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+
+    before = dict(os.environ)
+    token = set_hermes_home_override(str(home))
+    try:
+        return {p.value for p, c in load_gateway_config().platforms.items() if c.enabled}
+    finally:
+        reset_hermes_home_override(token)
+        for key in [k for k in os.environ if k not in before]:
+            del os.environ[key]
+        os.environ.update(before)
+
+
+def _blocks(home: Path):
+    """The platforms Hermes' one reader of a saved platform block outside the gateway finds a block for
+    (``gateway.config_loader.platform_blocks``: cron, the left-core migration); None where this Hermes has no such
+    reader (0.23.2)."""
+    try:
+        from gateway.config_loader import platform_blocks
+    except ImportError:
+        return None
+    return set(platform_blocks(home))
+
+
+TOP_LEVEL_SPELLINGS = [
+    # key, block, platform, whether the check lets the block through with the operator's entry for the key
+    ("teams_capitalised", "Teams", TEAMS_CREDENTIALS, "teams", True),
+    ("teams_upper_case", "TEAMS", TEAMS_CREDENTIALS, "teams", True),
+    ("teams_with_spaces", " teams ", TEAMS_CREDENTIALS, "teams", False),
+    ("teams_by_manifest_name", "teams-platform", TEAMS_CREDENTIALS, "teams", False),
+    ("teams_by_manifest_name_capitalised", "Teams-Platform", TEAMS_CREDENTIALS, "teams", True),
+    ("discord_capitalised", "Discord", {"enabled": True, "token": "t"}, "discord", False),
+    ("discord_with_spaces", " discord ", {"enabled": True, "token": "t"}, "discord", False),
+]
+
+
+@pytest.mark.parametrize("key, block, platform, passes", [c[1:] for c in TOP_LEVEL_SPELLINGS],
+                         ids=[c[0] for c in TOP_LEVEL_SPELLINGS])
+def test_a_top_level_block_under_another_spelling_switches_no_platform_on(hermes, tmp_path, monkeypatch, key, block,
+                                                                         platform, passes):
+    """W4-NERF's question on PR #714: ``Teams: {client_id, client_secret, tenant_id}`` with the operator's entry
+    ``Teams`` passes the check, ``teams:`` is locked. Hermes switches no platform on from such a block, in the routed
+    scope of the member profile (the loader a multiplexing gateway runs for it) and in a run of Hermes in the profile
+    alone, and finds no block for the platform in it; the same block under the platform's own key does (the control)."""
+    _test_home(tmp_path, monkeypatch)
+    w = build_world(hermes, tmp_path, monkeypatch)
+    home = _home(w)
+    if platform not in hermes_api_platform_names():
+        pytest.skip(f"this Hermes takes no platform {platform}")
+    routed, alone, blocks = _enabled_platforms(w, 440), _enabled_alone(home), _blocks(home)
+    assert platform not in routed | alone
+    _edit_member_config(w, lambda doc: doc.update({key: dict(block)}))
+    assert platform not in _enabled_platforms(w, 441)                   # not in the member profile's routed scope
+    assert platform not in _enabled_alone(home)                         # nor in a run of the profile alone
+    assert _blocks(home) == blocks, (_blocks(home), blocks)               # nor a block Hermes' reader finds
+    result = _check(w, [key])
+    found = {(f.path, f.kind) for f in result.findings}
+    if passes:
+        assert not {f for f in found if f[0] == key or f[0].startswith(key + ".")}, result.problems
+    _edit_member_config(w, lambda doc: (doc.pop(key, None), doc.update({platform: dict(block)})))
+    on = _enabled_platforms(w, 442) | _enabled_alone(home)
+    if platform == "teams" or platform in on:                           # the control: the platform's own key reads it
+        assert platform in on and (blocks is None or platform in _blocks(home)), (on, _blocks(home))
+    slug = "".join(c if c.isalnum() else "_" for c in key)
+    hermes.write_report(f"top-level-{slug}", {"key": key, "routed": sorted(routed), "control_enabled": sorted(on)})
+
+
+def hermes_api_platform_names() -> frozenset:
+    from dsp import hermes_api
+
+    try:
+        return hermes_api.platform_names()
+    finally:
+        _forget_plugin_modules()
+
+
+def test_no_top_level_block_under_another_spelling_of_any_platform_name_is_read(hermes, tmp_path, monkeypatch):
+    """The class: for every name Hermes takes as a platform (and every manifest name), a top-level block under that
+    name in another case or with spaces, holding a switch, a token and credentials, switches nothing on in either
+    loader and is no block Hermes' reader finds."""
+    from gateway.config import Platform
+
+    _test_home(tmp_path, monkeypatch)
+    w = build_world(hermes, tmp_path, monkeypatch)
+    home = _home(w)
+    names = set(hermes_api_platform_names())
+    aliases = set(Platform._scan_bundled_plugin_platforms()[1])
+    spellings = {s for n in names | aliases for s in (n.title(), n.upper(), f" {n} ", f"{n} ") if s != n} - names
+    blocks = {"enabled": True, "token": "t", "api_key": "k", **TEAMS_CREDENTIALS}
+    routed, alone, found = _enabled_platforms(w, 443), _enabled_alone(home), _blocks(home)
+    _edit_member_config(w, lambda doc: doc.update({s: dict(blocks) for s in sorted(spellings)}))
+    assert _enabled_platforms(w, 444) == routed
+    assert _enabled_alone(home) == alone
+    assert _blocks(home) == found, (_blocks(home), found)
+    hermes.write_report("top-level-spellings", {"spellings": len(spellings), "names": len(names)})
+
+
 def test_red_the_microsoft_graph_webhook_switch_in_the_member_env_turns_the_platform_on_and_is_locked(
         hermes, tmp_path, monkeypatch):
     """``MSGRAPH_WEBHOOK_ENABLED`` is read through the profile's secret scope (``gateway/config_env.py:_msgraph_webhook``,
