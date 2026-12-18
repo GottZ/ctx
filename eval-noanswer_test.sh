@@ -52,6 +52,7 @@ TEST_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 python3 -I - "$TEST_DIR" <<'PY'
 import csv
+import datetime
 import http.server
 import json
 import os
@@ -105,7 +106,12 @@ with open(os.path.join(REPO, "eval.sh")) as f:
             CASES.append(dict(zip(("id", "type", "query", "conf", "keywords"), m.groups())))
 QUERY_OF = {c["id"]: c["query"] for c in CASES}
 NEGATIVE = {c["query"] for c in CASES if c["type"] == "synthesis" and c["conf"] == "none"}
-WORDS = " ".join(alt for c in CASES for group in c["keywords"].split(",") for alt in group.split("~") if alt)
+WORDS = " ".join(alt for c in CASES for group in c["keywords"].split(",") for alt in group.split("~")
+                 if alt and not alt.startswith("@"))
+# "@last-week" (T01) is no word but a check for a day of last week: the answer names last week's Monday
+# (UTC, as eval.sh's answer_names_last_week counts; around a week's turn that check takes both weeks).
+_UTC_NOW = datetime.datetime.now(datetime.timezone.utc)
+WORDS += " " + (_UTC_NOW - datetime.timedelta(days=_UTC_NOW.isoweekday() - 1 + 7)).date().isoformat()
 N_TESTS = len(CASES)
 STATS = (200, body({"success": True, "action": "stats", "stats": {"total_blocks": 500}}))
 SEARCH = (200, body({"success": True, "count": 1, "results": [{"id": "b1", "title": WORDS, "content_preview": ""}]}))

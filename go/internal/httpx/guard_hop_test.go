@@ -42,6 +42,18 @@ func guardedWithStandIn(t *testing.T, standIn string) *http.Client {
 	return c
 }
 
+// hostHasIPv6 reports whether this host can open an IPv6 socket at all. A
+// container without the address family fails every dial of [::1] with
+// "address family not supported by protocol", whoever dials.
+func hostHasIPv6() bool {
+	ln, err := net.Listen("tcp6", "[::]:0")
+	if err != nil {
+		return false
+	}
+	_ = ln.Close()
+	return true
+}
+
 func TestGuardedPoolRedirectToInternalAddress(t *testing.T) {
 	internal := newRedirectSink(t, false, nil)
 	_, port, _ := net.SplitHostPort(internal.addr())
@@ -53,6 +65,12 @@ func TestGuardedPoolRedirectToInternalAddress(t *testing.T) {
 		"http://10.0.0.1/",
 	}
 	for _, loc := range targets {
+		if strings.Contains(loc, "[::1]") && !hostHasIPv6() {
+			// Without the address family the kernel refuses the socket before
+			// the guard is asked, so layer 2 has no verdict to show here.
+			t.Logf("%s: left out, this host has no IPv6", loc)
+			continue
+		}
 		row := newRedirectSink(t, false, redirectTo(http.StatusTemporaryRedirect, loc))
 
 		// Layer 1, the production client: the hop leaves the row's origin
