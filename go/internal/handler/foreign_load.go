@@ -531,10 +531,13 @@ func (d *foreignLoadDetector) syncLocked(targets []foreignLoadTarget) {
 	d.publishLocked()
 }
 
-// retire ends a state whose target changed its probe kind to kind: a
-// suspicion it holds is cleared in the log, so every WARN of it keeps its
-// pair, before a fresh state takes the target over.
+// retire ends a state whose target changed its probe kind to kind: the
+// change is logged — it also ends a probe or read failure of the old kind,
+// which the fresh state does not carry — and a suspicion the state holds is
+// cleared in the log, so every suspicion WARN keeps its pair, before a fresh
+// state takes the target over.
 func (s *foreignLoadState) retire(kind string, log *slog.Logger) {
+	log.Info("status: foreign load probe kind changed", "target", s.target.origin, "from", s.target.kind, "to", kind)
 	if s.suspected {
 		log.Warn("status: foreign load cleared", "target", s.target.origin, "reason", "probe kind changed", "kind", kind)
 	}

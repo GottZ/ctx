@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/GottZ/ctx/internal/backends"
+	"github.com/GottZ/ctx/internal/dispatch"
 )
 
 // kindEngine is one engine on one origin whose /metrics speaks the sglang or
@@ -31,6 +32,7 @@ type kindEngine struct {
 	mu        sync.Mutex
 	q4        bool
 	responses int64
+	running   int64
 	q4body    []byte
 	hold      chan struct{}
 	entered   chan struct{}
@@ -46,7 +48,7 @@ func (e *kindEngine) set(q4 bool, responses int64) {
 
 func (e *kindEngine) serve(w http.ResponseWriter, _ *http.Request) {
 	e.mu.Lock()
-	q4, resp, hold, entered := e.q4, e.responses, e.hold, e.entered
+	q4, resp, run, hold, entered := e.q4, e.responses, e.running, e.hold, e.entered
 	e.hold, e.entered = nil, nil
 	e.mu.Unlock()
 	if hold != nil {
@@ -57,8 +59,8 @@ func (e *kindEngine) serve(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write(q4CompletedLine.ReplaceAll(e.q4body, []byte(fmt.Sprintf("${1} %d.0", resp))))
 		return
 	}
-	fmt.Fprintf(w, "sglang:num_running_reqs{tp_rank=\"0\"} 0\n")
-	fmt.Fprintf(w, "sglang:http_requests_active{endpoint=\"/v1/chat/completions\",method=\"POST\"} 0\n")
+	fmt.Fprintf(w, "sglang:num_running_reqs{tp_rank=\"0\"} %d\n", run)
+	fmt.Fprintf(w, "sglang:http_requests_active{endpoint=\"/v1/chat/completions\",method=\"POST\"} %d\n", run)
 	fmt.Fprintf(w, "sglang:http_responses_total{endpoint=\"/v1/chat/completions\",method=\"POST\",status_code=\"200\"} %d\n", resp)
 }
 
@@ -272,5 +274,62 @@ func TestForeignLoadKindChangeClearsASuspicion(t *testing.T) {
 	}
 	if n := r.logs.count("WARN status: foreign load hourly mismatch cleared"); n != 1 {
 		t.Fatalf("cleared WARNs after the kind change = %d, want 1", n)
+	}
+}
+
+// A row that leaves the origin after the boundary round, while the hour
+// waits for its read (grace), drops the pending hour too: the read would
+// take the keys without the row.
+func TestForeignLoadRowLeavingWhileTheHourIsPending(t *testing.T) {
+	r := newKindRig(t)
+	two := []backends.Backend{r.row("engine-a", "q4_batch"), r.row("engine-b", "q4_batch")}
+	one := two[:1]
+	r.rollup["engine-a"], r.rollup["engine-b"] = 50, 50
+
+	r.round("10:00:03", two, true, 1000)
+	r.round("11:00:02", two, true, 1100) // hour 10 pending: 100 engine requests
+	r.round("11:00:04", one, true, 1100) // engine-b leaves inside the grace
+	got := r.round("11:00:10", one, true, 1100)
+	if got.Hourly != nil || got.SuspectedHourly || r.readHours() != "" {
+		t.Fatalf("pending hour 10 after a row left: %s, reads %q — want it dropped, not read over engine-a alone",
+			kindHourly(got), r.readHours())
+	}
+}
+
+// The round check (a) has its suspicion cleared in the log by a kind change
+// too, and the change itself is logged once: it also ends a probe failure of
+// the old kind, which the fresh state does not carry.
+func TestForeignLoadKindChangeClearsARoundSuspicion(t *testing.T) {
+	r := newKindRig(t)
+	disp := dispatch.New(slog.New(slog.DiscardHandler), dispatch.DefaultSettings())
+	t.Cleanup(disp.Close)
+	origin, err := dispatch.NormalizeOrigin(r.srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	disp.UpdatePolicy(dispatch.Policy{Targets: map[string]dispatch.TargetPolicy{origin: {Slots: 6, InternalReserved: 1}}})
+	r.d.dispatch = disp
+	sg := []backends.Backend{r.row("engine-chat", "sglang")}
+	q4 := []backends.Backend{r.row("engine-chat", "q4_batch")}
+
+	r.eng.mu.Lock()
+	r.eng.running = 1 // one request ctx holds no lease for
+	r.eng.mu.Unlock()
+	r.round("10:10:00", sg, false, 100)
+	if got := r.round("10:10:05", sg, false, 100); !got.Suspected {
+		t.Fatalf("precondition: one foreign request for two rounds is suspected (delta %s)", deref64(got.Delta))
+	}
+	if got := r.round("10:10:10", q4, true, 1000); got.Suspected || got.Since != nil {
+		t.Fatalf("the new kind inherited the round verdict: suspected %v since %v", got.Suspected, got.Since)
+	}
+	if n := r.logs.count("WARN status: foreign load cleared"); n != 1 {
+		t.Fatalf("cleared WARNs after the kind change = %d, want 1", n)
+	}
+	if n := r.logs.count("INFO status: foreign load probe kind changed"); n != 1 {
+		t.Fatalf("kind change INFO lines = %d, want 1", n)
+	}
+	r.round("10:10:15", q4, true, 1000)
+	if n := r.logs.count("INFO status: foreign load probe kind changed"); n != 1 {
+		t.Fatalf("kind change INFO lines after a sync of the same kind = %d, want still 1", n)
 	}
 }

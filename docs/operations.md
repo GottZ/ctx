@@ -963,7 +963,7 @@ These families carry no endpoint label: only requests that generate enter them, 
 | `probe_error` | `null`, or the failure class of the last round: `timeout`, `unreachable`, `http status <code>`, `metric family absent: <name>`, `api_key_ref unresolved`, `probe kinds differ on this origin` (rows on one origin name different kinds; one engine speaks one vocabulary), `metrics body over <n> bytes` — never request material or a secret |
 | `probed_at` | when the last round landed |
 
-**Log lines.** Each state change logs one WARN, never one per tick: `status: foreign load suspected` / `… cleared`, `status: foreign load hourly mismatch` / `… cleared`, `status: foreign load probe failed` and `status: foreign load hourly rollup read failed` (both WARN on entering the failure; their counterparts `… probe recovered` and `… read recovered` log at INFO). The detector exports nothing — ctx still has no metrics endpoint of its own; it only reads the engine's.
+**Log lines.** Each state change logs one WARN, never one per tick: `status: foreign load suspected` / `… cleared`, `status: foreign load hourly mismatch` / `… cleared`, `status: foreign load probe failed` and `status: foreign load hourly rollup read failed` (both WARN on entering the failure; their counterparts `… probe recovered` and `… read recovered` log at INFO). A change of a target's probe kind logs `status: foreign load probe kind changed` at INFO, with a `… cleared` WARN for each suspicion the old kind held; a failure of the old kind ends there without a `… recovered` line. The detector exports nothing — ctx still has no metrics endpoint of its own; it only reads the engine's.
 
 **Settings** (all `global-only`, hot):
 
