@@ -54,6 +54,7 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -500,10 +501,26 @@ func (d *foreignLoadDetector) syncLocked(targets []foreignLoadTarget) {
 	for _, t := range targets {
 		keep[t.origin] = true
 		d.order = append(d.order, t.origin)
-		if st := d.states[t.origin]; st != nil {
-			st.target = t
-		} else {
+		st := d.states[t.origin]
+		switch {
+		case st == nil:
 			d.states[t.origin] = &foreignLoadState{target: t}
+		case st.target.kind != t.kind:
+			// Another probe kind reads other counter families: nothing the
+			// state holds compares with them (an sglang sample is no start
+			// for a q4_batch hour). The target starts over; a round of the
+			// old kind still in flight writes nothing (round).
+			st.retire(t.kind, d.log())
+			d.states[t.origin] = &foreignLoadState{target: t}
+		default:
+			if !coversKeys(t.rollupKeys, st.target.rollupKeys) {
+				// A row left the origin (renamed, moved, deleted): the read of
+				// an hour it served would miss its calls and read ctx's side
+				// short, an excess no foreign client made. The hour boundary
+				// sample and a pending hour go; the next boundary starts over.
+				st.mark, st.pending = foreignLoadMark{}, nil
+			}
+			st.target = t
 		}
 	}
 	for origin := range d.states {
@@ -512,6 +529,30 @@ func (d *foreignLoadDetector) syncLocked(targets []foreignLoadTarget) {
 		}
 	}
 	d.publishLocked()
+}
+
+// retire ends a state whose target changed its probe kind to kind: a
+// suspicion it holds is cleared in the log, so every WARN of it keeps its
+// pair, before a fresh state takes the target over.
+func (s *foreignLoadState) retire(kind string, log *slog.Logger) {
+	if s.suspected {
+		log.Warn("status: foreign load cleared", "target", s.target.origin, "reason", "probe kind changed", "kind", kind)
+	}
+	if s.suspectedHourly {
+		log.Warn("status: foreign load hourly mismatch cleared", "target", s.target.origin, "reason", "probe kind changed", "kind", kind)
+	}
+}
+
+// coversKeys reports whether every key of old is in keys: no row left the
+// origin's rollup keys (rows that join only add keys — they had no calls on
+// the origin before).
+func coversKeys(keys, old []string) bool {
+	for _, k := range old {
+		if !slices.Contains(keys, k) {
+			return false
+		}
+	}
+	return true
 }
 
 // round is one probe pass over every target: the dispatcher's held view
@@ -561,8 +602,10 @@ func (d *foreignLoadDetector) round(ctx context.Context, targets []foreignLoadTa
 	}
 	for i, t := range targets {
 		st := d.states[t.origin]
-		if st == nil {
-			continue // unmarked while the round ran
+		if st == nil || st.target.kind != t.kind {
+			// Unmarked while the round ran, or marked with another kind: the
+			// body was read with the vocabulary the target no longer has.
+			continue
 		}
 		held, weight, known := mergeHeld(before, after, wired, t.origin)
 		st.observe(now, probes[i], held, weight, known, set, log)
