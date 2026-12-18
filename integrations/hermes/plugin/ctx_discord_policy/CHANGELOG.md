@@ -135,11 +135,15 @@ Hermes main, 0.23.2 and 1.0.6 (executed).
   before it installs); the README lists them.
 - The contract suite reports a platform name Hermes takes that the plugin's list lacks, and a toolset Hermes counts
   as use of a feature that left its core that the allowlist does not refuse.
-- The contract suite pins that Hermes reads a top-level platform block only under the platform's own key: a block
-  under another case, with spaces or under a manifest name (`Teams:`, `TEAMS:`, ` teams `, `Teams-Platform:`,
-  `Discord:`, and such a spelling of every platform name) switches no platform on, in the member profile's routed
-  scope and in a run of the profile alone, and Hermes' reader of saved blocks finds none. The check lets such a block
-  through but for `enabled`, `token` and `api_key`; should a Hermes read one, the suite fails.
+- The contract suite pins that Hermes reads a top-level platform block only under the platform's own key, exactly as
+  written: a block under another case, with spaces or under a manifest name (`Teams:`, `TEAMS:`, ` teams `,
+  `teams-platform:`, `Teams-Platform:`, `Discord:`, and such a spelling of every platform name) switches no platform
+  on, in the member profile's routed scope and in a run of the profile alone, and Hermes' reader of saved blocks finds
+  none; should a Hermes read one, the suite fails. The check lets a block through only under a key no rule knows
+  (`Teams:`, `TEAMS:`, `Teams-Platform:`, `Discord:`) and only with an operator's entry for that key, and even then
+  not its `enabled`, `token` or `api_key`. A manifest name as written (`teams-platform:`) is a platform's key to the
+  check and locked as a whole. A key with spaces (` teams `) stays not classified: an operator's entry is trimmed
+  before it is compared, so none names it.
 
 ## 4.2.3
 
