@@ -2106,11 +2106,13 @@ def test_red_without_auto_apply_off_hermes_follows_its_default(hermes, tmp_path,
     assert [f.path for f in _check(w).findings] == ["plugins.auto_apply"]
 
 
+@pytest.mark.parametrize("value", [True, {"enabled": False}], ids=["true", "a_mapping"])
 def test_red_grok_voice_in_voice_channels_follows_the_member_profile_and_the_check_refuses_it(hermes, tmp_path,
-                                                                                               monkeypatch):
+                                                                                               monkeypatch, value):
     """``voice.grok_live.discord`` (Hermes 1.0.3): a ``/voice join`` runs in the scope of the profile the message is
     routed to, and the adapter starts a Grok Voice session when that profile's switch is on
-    (``GrokVoiceCalls.load_config``, read in the join). For a member's join that is the member profile's file."""
+    (``GrokVoiceCalls.load_config``, read in the join). For a member's join that is the member profile's file. Hermes
+    reads the switch with ``is_truthy_value``, so a non-empty mapping there is on as well (``{enabled: false}``)."""
     from hermes_cli.config import DEFAULT_CONFIG
 
     from gateway.run import _profile_runtime_scope
@@ -2126,11 +2128,51 @@ def test_red_grok_voice_in_voice_channels_follows_the_member_profile_and_the_che
     home = w.runner._resolve_profile_home_for_source(event.source)
     with _profile_runtime_scope(home):
         assert GrokVoiceCalls.load_config() is None
-    _edit_member_config(w, lambda doc: doc.setdefault("voice", {}).setdefault("grok_live", {}).update(discord=True))
+    _edit_member_config(w, lambda doc: doc.setdefault("voice", {}).setdefault("grok_live", {}).update(discord=value))
     with _profile_runtime_scope(home):
         assert GrokVoiceCalls.load_config() is not None                 # the gap the rule closes
     result = _check(w)
     assert [(f.path, f.kind) for f in result.findings] == [("voice.grok_live.discord", "locked")], result.problems
+
+
+def _switch_on(key: str, home) -> bool:
+    """Whether Hermes reads a locked switch of the member profile as on, in that profile's routed scope, where its
+    reader reads it: the skill loader (``agent/skill_preprocessing.py``, ``inline_shell`` by truthiness) and the SSRF
+    guard (``url_safety._resolve_allow_private_urls``: the profile's own ``security`` and legacy ``browser`` keys)."""
+    from gateway.run import _profile_runtime_scope
+
+    with _profile_runtime_scope(home):
+        if key == "skills.inline_shell":
+            from agent.skill_preprocessing import load_skills_config
+
+            return bool(load_skills_config().get("inline_shell", False))
+        try:
+            from utils import url_safety
+        except ImportError:                                            # before Hermes 1.0: tools/url_safety.py
+            from tools import url_safety
+        return url_safety._resolve_allow_private_urls()
+
+
+@pytest.mark.parametrize("key, value", [("skills.inline_shell", {"enabled": False}),
+                                        ("security.allow_private_urls", {"enabled": False}),
+                                        ("browser.allow_private_urls", True)],
+                         ids=["inline_shell_as_a_mapping", "allow_private_urls_as_a_mapping", "the_legacy_spelling"])
+def test_red_a_locked_switch_on_through_a_mapping_or_its_legacy_spelling_is_refused(hermes, tmp_path, monkeypatch,
+                                                                                    key, value):
+    """A mapping at a locked switch is on for Hermes, read in a member's routed scope where Hermes reads it, and so is
+    ``browser.allow_private_urls``, which Hermes reads as ``security.allow_private_urls``. With the member profile as
+    the plugin prepared it each is off; the check reports each such value as locked."""
+    monkeypatch.delenv("HERMES_ALLOW_PRIVATE_URLS", raising=False)
+    _test_home(tmp_path, monkeypatch)
+    w = build_world(hermes, tmp_path, monkeypatch)
+    event = event_for(w, message(w, w.d.member, w.d.channel, 415, "hi"))
+    home = w.runner._resolve_profile_home_for_source(event.source)
+    assert _switch_on(key, home) is False
+    section, name = key.split(".")
+    _edit_member_config(w, lambda doc: doc.setdefault(section, {}).update({name: value}))
+    assert _switch_on(key, home) is True                                # the gap the reading closes
+    result = _check(w)
+    assert [(f.path, f.kind) for f in result.findings] == [(key, "locked")], result.problems
 
 
 # ── choosing a profile: the dry run and the real preparation agree ─────────────────────────────────

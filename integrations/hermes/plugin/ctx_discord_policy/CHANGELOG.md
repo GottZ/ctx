@@ -29,6 +29,25 @@ key; and the daily compatibility run now also reports a key Hermes adds below a 
   The join reads the profile the message is routed to (`plugins/platforms/discord/adapter.py:3123-3137`), so a
   member's `/voice join` read the member profile's switch. Members can run `/voice` only where the operator names it
   in `user_allowed_commands`; the switch is locked either way, and only off passes. Executed on Hermes main.
+- **A locked key holds for the value Hermes reads, a mapping included.** The check read a mapping key by key
+  everywhere, so below a locked key `{enabled: false}` or `{x: null}` passed while every value in it was off. Hermes
+  reads most locked keys as one value: a switch with `bool()` or `is_truthy_value`, where a non-empty mapping is on,
+  or a list or command, where it takes the mapping's keys. Executed on Hermes main: `voice.grok_live.discord:
+  {enabled: false}` starts Grok Voice in a member's `/voice join`; the same form turns on `skills.inline_shell` (the
+  shell lines of a skill run), `security.allow_private_urls`, a platform's `enabled` (also inside `platforms`,
+  `gateway.platforms` and `gateway.<platform>`), each secret manager's `enabled` in `secrets` and the deprecated
+  `allow_*` capability switches under `plugins.entries`; `plugins.host.launcher` takes the mapping's keys as its
+  argv; and the text of a mapping at `providers.*.key_cmd` runs through a shell when Hermes mints a declared
+  provider's key. A mapping below a locked key is now read whole, like a list, except where Hermes reads a block of
+  settings (`hooks`, `secrets` and each manager's block, a platform block, `plugins.mcp_tools` and its servers,
+  `plugins.host`, `skills.config`, the speech providers): only an empty one passes, and the finding names the key.
+  A profile that carries such a mapping fails its check.
+- **`browser.allow_private_urls` is locked, and the browser block is read key by key.** Hermes' guard reads it as
+  `security.allow_private_urls` (its legacy spelling, every release since 0.23.2): either one lets the gateway fetch
+  private addresses for the profile. It was allowed with the rest of `browser` as a block only browser tools read.
+  The other keys Hermes has there (and `cloud_provider`, `use_gateway`) are read by its browser tools' sessions, the
+  CLI and the dashboard, and stay allowed one by one; a key Hermes adds to the block is a finding until it is read,
+  as in `voice`.
 - **The voice block is read key by key.** It was allowed as a whole, as a block only the CLI, TUI and Desktop read.
   Hermes 1.0.3 added a Discord switch to it, and Hermes now also reads `voice.concise_responses` and
   `voice.instructions` in a member's spoken turn (`agent/voice_turn_route.py:207-231`, the brief-reply guidance and

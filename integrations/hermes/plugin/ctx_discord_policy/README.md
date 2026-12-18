@@ -83,10 +83,15 @@ adds keeps member profiles closed until it is classified. A profile passes only 
   `hooks_auto_accept`, secret managers (`secrets`), `gateway.proxy_url`, `gateway.media_delivery_allow_dirs`, a
   platform block and any platform's `enabled` or `token` (a bot of the profile's own), `model.codex_bin`,
   `providers.*.key_cmd`, `plugins.host`, the keys under `plugins.entries.*` that widen what a plugin may do,
-  the switches and tool filters of plugins' MCP servers (`plugins.mcp_tools`), `security.allow_private_urls`,
-  `security.fake_ip_ranges`, `skills.inline_shell`, further skill sources, speech command providers, and Grok Voice
-  in Discord voice channels (`voice.grok_live.discord`: a live voice model of xAI would answer the speakers in a
-  voice channel by itself, outside Hermes' turns and the plugin's checks);
+  the switches and tool filters of plugins' MCP servers (`plugins.mcp_tools`), `security.allow_private_urls` and its
+  legacy spelling `browser.allow_private_urls`, `security.fake_ip_ranges`, `skills.inline_shell`, further skill
+  sources, speech command providers, and Grok Voice in Discord voice channels (`voice.grok_live.discord`: a live
+  voice model of xAI would answer the speakers in a voice channel by itself, outside Hermes' turns and the plugin's
+  checks). A mapping at a locked key is read whole, like a list, and passes only while it is empty, except where
+  Hermes reads a block of settings (`hooks`, `secrets` and each secret manager's block, a platform block,
+  `plugins.mcp_tools`, `skills.config`): Hermes reads a switch such as `voice.grok_live.discord` with `bool()` or its
+  truthy-value test, so `{enabled: false}` there is on, and the keys of a mapping where it expects a list or a
+  command can be what it runs;
 - **the values the plugin writes are there** (above), and nothing allows them away;
 - **every other key is one you allowed** in the setting `member_profile_keys` (below). Everything else, a key no
   one classified included, is a finding: `hermes ctx-discord-policy check-profile <profile>` names each;
@@ -619,6 +624,9 @@ Hermes' configuration beyond the plugin's own settings.
 2. A member profile that sets `voice.grok_live.discord: true` (for example because `hermes profile create` copied
    your `voice` settings into it) fails its check: remove the key there or set it to `false`. A `voice` key the
    plugin does not know (one a newer Hermes adds) is a finding now, as everywhere else; `check-profile` names it.
+3. A member profile that sets `browser.allow_private_urls` to anything but `false`, or a mapping at a locked key
+   (`skills.inline_shell: {…}`, `secrets.<manager>.enabled: {…}`), fails its check too: remove the key there. A
+   `browser` key the plugin does not know is a finding now, as in `voice`.
 
 ## Upgrading from 4.2.1
 

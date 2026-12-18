@@ -15,9 +15,12 @@ in it either reaches that turn or does not. Each dotted key path is in one of fo
 
 Paths are dotted, ``*`` stands for one key. A rule covers the node it names and everything below it; the most
 specific rule wins (more segments, then fewer ``*``, then *locked* over *allowed*), so ``hooks`` can be locked
-while ``hooks.output_spill.enabled`` is allowed. A list is one value, read whole by its rule. Values that are
-empty (``null``, ``""``, ``[]``, ``{}``) are what Hermes does without the key and are not findings, nor is
-``false`` under a locked key, except where a required value is missing.
+while ``hooks.output_spill.enabled`` is allowed. A list is one value, read whole by its rule. So is a mapping below
+a locked rule, except where Hermes reads a block of settings there (``Rule.blocks``: ``hooks``, ``secrets`` and
+``secrets.<manager>``, a platform block, ...): everywhere else Hermes reads one value, a switch, a text, a number or a
+list, and a non-empty mapping is on for it (``is_truthy_value``, ``bool``) or its keys are what it reads (a
+launcher's argv). Values that are empty (``null``, ``""``, ``[]``, ``{}``) are what Hermes does without the key and
+are not findings, nor is ``false`` at a locked switch, except where a required value is missing.
 
 The source references (``file:line``) are to Hermes main ``1c995639`` unless a rule's comment names a later
 commit; the per-key reasoning is in the four classification reports of the 4.1.0 design.
@@ -233,6 +236,23 @@ class Rule:
     refuse: Optional[Check] = None            # allowed: a value it refuses (then a locked finding), with why
     ok: Callable[[Any], bool] = off           # locked: a value that does no harm (what Hermes does without it)
     exact: bool = False                       # the node itself only, not what is below it
+    # locked: the nodes at and below the rule's own where Hermes reads a block of settings, relative to the rule's
+    # node (() the node itself, * any one key, ** as the last segment any depth). Everywhere else below a locked rule
+    # Hermes reads one value, so a mapping there is read whole, like a list: off only while it is empty.
+    blocks: tuple[Path_, ...] = ()
+
+    def reads_block_at(self, path: Path_) -> bool:
+        """Whether Hermes reads a block of settings at ``path``, a node at or below this rule's."""
+        below = tuple(path[len(self.pattern):])
+        return any(_matches(b[:-1], below, False) if b[-1:] == ("**",) else _matches(b, below, True)
+                   for b in self.blocks)
+
+
+# Where Hermes reads a platform block (gateway/config.py:PlatformConfig.from_dict, after
+# gateway/config_loader.py:merge_platform_sections): the block, its ``extra``, ``channel_overrides`` (one block per
+# channel) and ``home_channel``. Its ``enabled`` is a switch (``_gateway_bool``: ``bool`` of anything but text).
+_PLATFORM_BLOCKS: tuple[Path_, ...] = ((), ("extra",), ("channel_overrides",), ("channel_overrides", "*"),
+                                       ("home_channel",))
 
 
 def _rules(cls: str, paths: str, why: str, where: str = "", **kw: Any) -> list[Rule]:
@@ -277,10 +297,22 @@ RULES += _rules(ALLOWED, "bedrock vertex nous openrouter prompt_caching credenti
                          "model_overrides models_dev fallback",
                 f"{_N}: provider access, model metadata, cost",
                 "agent/bedrock_adapter.py:438; agent/models_dev.py:668-732")
-RULES += _rules(ALLOWED, "browser code_execution command_allowlist computer_use file_read_max_chars lsp delegation "
+RULES += _rules(ALLOWED, "code_execution command_allowlist computer_use file_read_max_chars lsp delegation "
                          "vault web x_search checkpoints proxy",
                 f"{_N}: only with a tool the member's turn does not have",
-                "tools/browser_url_policy.py:123-150; tools/code_execution_tool.py:703; tools/file_tools.py:63")
+                "tools/code_execution_tool.py:703; tools/file_tools.py:63")
+# browser: key by key since the review of 4.2.3 (lines at Hermes main 6e1207a8890). Hermes reads the block in its
+# browser tools' sessions (browser/session_cloud.py:browser_section,browser_cfg; browser/session_cdp.py:108-126), the
+# CLI's /browser connect, doctor and tools setup, and the dashboard; a member's turn has no browser tool. One key is
+# read beside them, by the gateway's private-address guard: allow_private_urls (locked below), so a key Hermes adds
+# here is a finding until it is read. camofox is the block of a browser engine that left Hermes' core for a plugin.
+RULES += _rules(ALLOWED, _under("browser", "auto_local_for_private_urls camofox cdp_url chromium_args cloud_provider "
+                                           "command_timeout dialog_policy dialog_timeout_s engine executable_path "
+                                           "headed inactivity_timeout real_profile_autoclose real_profile_pin "
+                                           "use_gateway use_real_profile user_data_dir"),
+                f"{_N}: only with a browser tool the member's turn does not have, or read by the CLI and dashboard",
+                "browser/session_cloud.py:browser_cfg; tools/browser_url_policy.py:123-150; "
+                "hermes_cli/browser_connect.py:575-585")
 RULES += _rules(ALLOWED, "compression tool_loop_guardrails tool_output database sessions session human_delay "
                          "streaming timezone context_file_max_chars context_file_read_timeout tools toolsets vision",
                 f"{_N}: compaction, limits, timing, display",
@@ -433,12 +465,15 @@ RULES += _rules(LOCKED, "gateway.proxy_url",
                 "gateway/run_turn.py:536-549")
 RULES += _rules(LOCKED, "gateway.platforms platforms",
                 "a platform block of the profile can start a bot of its own with this profile's command rules",
-                "gateway/config_loader.py:148-181; gateway/run_adapters.py:1383-1411")
+                "gateway/config_loader.py:148-181; gateway/run_adapters.py:1383-1411",
+                blocks=((),) + tuple(("*",) + b for b in _PLATFORM_BLOCKS))
 
-# hooks
+# hooks: one list per event and ``outbound`` (agent/shell_hooks.py:_parse_hooks, agent/outbound_webhooks.py:
+# iter_configured_targets), and the block ``output_spill``
 RULES += _rules(LOCKED, "hooks",
                 "hooks of the profile run commands or post members' text to URLs in members' turns",
-                "agent/shell_hooks.py:87-107,484-540; agent/outbound_webhooks.py:72-108")
+                "agent/shell_hooks.py:87-107,484-540; agent/outbound_webhooks.py:72-108",
+                blocks=((), ("output_spill",)))
 RULES += _rules(ALLOWED, _under("hooks.output_spill", "enabled max_chars preview_head preview_tail"),
                 f"{_N}: size of a hook's context in the prompt", "tools/hook_output_spill.py:30-61")
 RULES += _rules(LOCKED, "hooks_auto_accept", "accepts every hook of the profile without asking",
@@ -456,20 +491,26 @@ RULES += _rules(ALLOWED, f"plugins.entries.{PLUGIN}.settings", "the plugin's own
 RULES += _rules(ALLOWED, "plugins.isolation", f"{_N} in process", "hermes_cli/plugin_isolation.py:105-115",
                 refuse=_isolation)
 RULES += _rules(LOCKED, "plugins.host", "an argv prefix the plugin host process runs under",
-                "hermes_cli/plugin_isolation.py:118-142")
+                "hermes_cli/plugin_isolation.py:118-142", blocks=((),))
+# The deprecated allow_* switches are read with bool() (hermes_cli/plugin_capabilities.py:_legacy_gate_set);
+# llm is the block of the allow_* switches for a plugin's model calls.
 RULES += _rules(LOCKED, _under("plugins.entries.*", "allow_tool_override granted_capabilities fork_tools "
-                                                    "mcp_allowlist llm allow_gateway_injection allow_platform_actions"),
+                                                    "mcp_allowlist allow_gateway_injection allow_platform_actions"),
                 "widens what a loaded plugin may do", "hermes_cli/plugins.py:82; hermes_cli/plugins_injection.py:38")
+RULES += _rules(LOCKED, "plugins.entries.*.llm", "widens what a loaded plugin may do",
+                "hermes_cli/plugin_capabilities.py:_CAPABILITY_ROWS,_legacy_gate_set", blocks=((),))
 # enabled, include and exclude per MCP server of the profile's plugins, laid over them in each served profile's MCP
 # discovery. A member profile enables no plugin that brings a server; false (a server turned off) does no harm.
 RULES += _rules(LOCKED, "plugins.mcp_tools",
                 "switches the MCP servers of the profile's plugins on and chooses which of their tools Hermes registers",
                 "hermes_cli/mcp_config.py:apply_portable_server_overrides; tools/mcp/transport.py:_portable_mcp_servers; "
-                "gateway/run.py:_discover_gateway_mcp_tools")
+                "gateway/run.py:_discover_gateway_mcp_tools", blocks=((), ("*",)))
 
-# secrets
+# secrets: one block per secret manager, its ``enabled`` a switch read with bool() (agent/secret_sources/base.py:
+# is_enabled); Bitwarden's ``encrypted_cache`` and 1Password's ``env`` (name -> reference) are blocks
 RULES += _rules(LOCKED, "secrets", "runs a secret manager's command on the host when the profile is entered",
-                "agent/runtime_scope.py:120-127; agent/secret_sources/onepassword.py:115-120,187")
+                "agent/runtime_scope.py:120-127; agent/secret_sources/onepassword.py:115-120,187",
+                blocks=((), ("*",), ("*", "encrypted_cache"), ("*", "env")))
 
 # security
 RULES += _rules(ALLOWED, _under("security", "approval protected_instruction_files "
@@ -493,6 +534,11 @@ RULES += _rules(ALLOWED, "security.redact_phone_numbers", "phone numbers stay ma
                 "agent/redact_phone_policy.py:20-45", refuse=_phone_numbers)
 RULES += _rules(LOCKED, "security.allow_private_urls security.fake_ip_ranges",
                 "lets the gateway fetch private addresses for the profile", "utils/url_safety.py:128-164")
+# The legacy spelling: Hermes' guard reads the profile's own security and browser keys and opts out of blocking
+# private addresses when either is on (utils/url_safety.py:159-181, main 6e1207a8890; tools/url_safety.py on 0.23.2).
+# The rest of browser acts only with a browser tool.
+RULES += _rules(LOCKED, "browser.allow_private_urls", "lets the gateway fetch private addresses for the profile",
+                "utils/url_safety.py:_resolve_allow_private_urls")
 
 # skills
 RULES += _rules(ALLOWED, _under("skills", "inline_shell_timeout auto_load index_desc_limit guard_agent_created "
@@ -504,9 +550,12 @@ RULES += _rules(ALLOWED, "skills.project_discovery",
                 "agent/skill_utils.py:597-612")
 RULES += _rules(LOCKED, "skills.inline_shell", "runs the shell lines of a skill a member loads with /<skill>",
                 "agent/skill_preprocessing.py:47-75,145-159", ok=_is_false)
-RULES += _rules(LOCKED, _under("skills", "external_dirs create_dir trusted_project_dirs config"),
+RULES += _rules(LOCKED, _under("skills", "external_dirs create_dir trusted_project_dirs"),
                 "more skill sources, or host paths and values put into a member's turn",
                 "agent/skill_utils.py:402-428,513-591,828-840; agent/skill_commands.py:218-233")
+# skills.config holds the skills' variables by dotted name, at any depth (agent/skill_utils.py:_resolve_dotpath)
+RULES += _rules(LOCKED, "skills.config", "more skill sources, or host paths and values put into a member's turn",
+                "agent/skill_utils.py:759-800; agent/skill_commands.py:218-233", blocks=((), ("**",)))
 
 # speech
 RULES += _rules(ALLOWED, _under("stt", "enabled echo_transcripts language streaming cloud_trim_silence "
@@ -530,7 +579,7 @@ RULES += _rules(ALLOWED, "tts.provider", "one of Hermes' own providers", "speech
                 refuse=_speech_provider(TTS_PROVIDERS, "tts"))
 RULES += _rules(LOCKED, "stt.providers tts.providers",
                 "a provider of the profile's own can be a command run on the host with the member's audio or text",
-                "speech/command_provider.py:284-316,336-386")
+                "speech/command_provider.py:284-316,336-386", blocks=((), ("*",)))
 
 # terminal
 RULES += _rules(ALLOWED, "terminal.backend", "local", "gateway/cwd_placeholder.py:15-37", refuse=_backend)
@@ -627,7 +676,7 @@ def _platform_rules(names: Iterable[str]) -> list[Rule]:
                 Rule((name, "channel_overrides"), ALLOWED, f"{_N}: model, provider and the operator's prompt per "
                      "channel", "gateway/run_config_loaders.py:42-71,224-232"),
                 Rule(("gateway", name), LOCKED, "a platform block of the profile can start a bot of its own",
-                     "gateway/config_loader.py:148-181")]
+                     "gateway/config_loader.py:148-181", blocks=_PLATFORM_BLOCKS)]
     return out
 
 
@@ -1043,11 +1092,13 @@ def findings(config: Mapping[str, Any], *, context: Context = Context(),
                 out.append(Finding(dotted(path), REQUIRED,
                                    f"{dotted(path)} is {_shown(value)}, not {_shown(wanted)}: {spec.why}"))
             return
-        if isinstance(value, dict) and value:
+        rule = rules.best(path)
+        # A mapping is a block of settings, read key by key, except below a locked rule where Hermes reads one value
+        # (a switch, a text, a number, a list): there it is that value, read whole like a list (``Rule.blocks``).
+        if isinstance(value, dict) and value and (rule is None or rule.cls != LOCKED or rule.reads_block_at(path)):
             for key, item in value.items():
                 visit(path + (str(key),), item)
             return
-        rule = rules.best(path)
         if rule is None:
             if empty(value) or _unlocked(path, entries):
                 return
@@ -1056,7 +1107,9 @@ def findings(config: Mapping[str, Any], *, context: Context = Context(),
             return
         if rule.cls == LOCKED:
             if not rule.ok(value):
-                out.append(Finding(dotted(path), LOCKED, f"{dotted(path)} is set: {rule.why}"))
+                how = (" to a mapping, which Hermes reads as one value there (a non-empty one as on)"
+                       if isinstance(value, dict) else "")
+                out.append(Finding(dotted(path), LOCKED, f"{dotted(path)} is set{how}: {rule.why}"))
             return
         if rule.refuse is not None and not empty(value):
             why = rule.refuse(path, value, context)
