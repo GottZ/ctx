@@ -305,6 +305,26 @@ def test_scanner_finds_disguised_values(tmp_path):
         assert not scan.scan_text("t", text, KEY, pats, generic=False), text
 
 
+def test_hermes_defaults_skip_only_the_generic_id_rules(tmp_path):
+    """``tests/contract/hermes_defaults.json`` holds Hermes' public defaults, ids among them (a voice id of a speech
+    provider): the generic uuid and id-prefix rules skip that file, in the tree and in its earlier versions; the keyed
+    rules and the path rules still read it, and every other file still gets the id rules."""
+    scan = _scanner()
+    pats = _patterns(scan, tmp_path, ("uuid", "-".join(SYNTHETIC_UUID_PARTS)))
+    name = "tests/contract/hermes_defaults.json"
+    assert (ROOT / name).is_file() and scan.GENERIC_SKIP == {name: {"uuid", "id-prefix"}}
+    public = "-".join(("c0ffee00", "1234", "4abc", "8def", "0123456789ab"))   # assembled, like the synthetic one
+    host_path = "/" + "root" + "/notes"
+    text = f'"tts.x.voice_id": ["{public}"], "y": ["{host_path}"]'
+    kinds = [f.split(": ", 1)[1].split(" ", 1)[0] for f in scan.scan_text(name, text, KEY, pats,
+                                                                          skip=scan.GENERIC_SKIP[name])]
+    assert kinds == ["internal-path"], kinds
+    assert {"uuid", "id-prefix"} <= {f.split(": ", 1)[1].split(" ", 1)[0] for f in scan.scan_text("other", text, KEY,
+                                                                                                  pats)}
+    private = f'"tts.x.voice_id": ["{"-".join(SYNTHETIC_UUID_PARTS)}"]'
+    assert any("keyed match" in f for f in scan.scan_text(name, private, KEY, pats, skip=scan.GENERIC_SKIP[name]))
+
+
 def test_hash_refuses_values_the_scanner_cannot_find():
     scan = _scanner()
     for kind, value in (("word", "Zebra Quokka"), ("snowflake", "abc"), ("path", "opt/zz"), ("word", "!!")):
@@ -459,6 +479,55 @@ def test_files_of_the_plugin_outside_its_directory_are_scanned_with_also(tmp_pat
     assert run("e", "--no-history", "--no-commits", "--also", banner) == 1  # metadata in the banner
     assert run("e", "--no-history", "--no-commits", "--also", workflow) == 0
     assert run("e", "--also", "assets/missing.webp") == 2
+
+
+def test_the_scanners_exemptions_hold_for_the_plugins_own_files_only(tmp_path, monkeypatch):
+    """The exemptions name files of the plugin (``GENERIC_SKIP``, ``GENERIC_EXEMPT``, the pattern file's hash lines,
+    the skipped history of the scanner and its pattern file). A file of the same name elsewhere in the repository,
+    added with ``--also``, gets none of them: neither as it is nor in its earlier versions."""
+    scan = _scanner()
+    repo = tmp_path / "repo"
+    plugin = repo / "integrations" / "plug"
+    key_file = tmp_path / "key"
+    key_file.write_text(KEY.decode(), encoding="utf-8")
+    patterns = scan.pattern_line(KEY, "key-check", "-") + "\n" + scan.pattern_line(KEY, "word", "zebraquokka") + "\n"
+    public = "-".join(SYNTHETIC_UUID_PARTS)       # no pattern names it: only the generic uuid rule reports it
+    fixture, scanner = "tests/contract/hermes_defaults.json", "ci/private_scan.py"
+    pattern_file = "ci/private_patterns.txt"
+    steps = (  # (branch, message, {path: text}); each branch continues the one before it
+        ("a", "start", {f"integrations/plug/{pattern_file}": patterns,
+                        f"integrations/plug/{fixture}": f'{{"voice_id": ["{public}"]}}\n',
+                        fixture: f'{{"id": "{public}"}}\n', scanner: f"ID = '{public}'\n",
+                        pattern_file: "word 11 zebraquokka\n"}),
+        ("b", "clean", {fixture: "{}\n", scanner: "ID = ''\n", pattern_file: "# nothing\n"}),
+    )
+    stream = []
+    for mark, (branch, message, files) in enumerate(steps, 1):
+        body = [f"commit refs/heads/{branch}", f"mark :{mark}", "committer Test <test@example.invalid> 0 +0000",
+                f"data {len(message.encode())}", message]
+        if mark > 1:
+            body.append(f"from :{mark - 1}")
+        for name, data in files.items():
+            raw = data.encode("utf-8")
+            body += [f"M 100644 inline {name}", f"data {len(raw)}", data]
+        stream.append("\n".join(body) + "\n")
+    _git_repo(repo, "".join(stream))
+    monkeypatch.setattr(scan, "PATTERNS", plugin / "ci" / "private_patterns.txt")
+
+    def run(branch, *extra):
+        _checkout(repo, branch)
+        return scan.main(["--root", str(plugin), "--key-file", str(key_file), "--no-commits", *extra])
+
+    got, wanted = {}, {}
+    for outside in (fixture, scanner, pattern_file):
+        got[outside, "as it is"] = run("a", "--no-history", "--also", outside)
+        got[outside, "removed"] = run("b", "--no-history", "--also", outside)
+        got[outside, "earlier version"] = run("b", "--also", outside)
+        wanted.update({(outside, "as it is"): 1, (outside, "removed"): 0, (outside, "earlier version"): 1})
+    # the plugin's own fixture keeps its exemption, also when --also names it from the repository top
+    got["own fixture"], got["own fixture with --also"] = run("a"), run("a", "--also", f"integrations/plug/{fixture}")
+    wanted.update({"own fixture": 0, "own fixture with --also": 0})
+    assert got == wanted
 
 
 def test_binary_files_are_scanned_whole_and_short_words_only_in_their_text_fields(tmp_path):

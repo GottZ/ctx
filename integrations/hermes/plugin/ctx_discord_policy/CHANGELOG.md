@@ -2,6 +2,87 @@
 
 Changes of the plugin from 3.0.3 on. Earlier versions are described in the commit history of this directory.
 
+## 4.2.3
+
+The review of Hermes' `DEFAULT_CONFIG` between the commit the allowlist was built on (Hermes main 1c995639) and
+Hermes main 6e1207a8890 is complete: each of the 44 keys Hermes added and each of the 13 defaults it changed was read
+at Hermes' code. Two change what a member profile does and are now held by the plugin; the voice block is read key by
+key; and the daily compatibility run now also reports a key Hermes adds below a rule and a changed default.
+
+### Security
+
+- **A member profile no longer updates its plugins by itself.** Since Hermes 1.0.4 (3250cf5eae1,
+  NousResearch/hermes-agent#169001) `plugins.auto_apply` is on for a profile without the key: the gateway's daily
+  plugin check runs once per served profile, applies the updates it finds (the plugin's own copy, the other plugins
+  installed there) and loads the new code into the running gateway (`gateway/run.py:4209-4212`,
+  `hermes_cli/plugins_cadence.py:122-130,385-390`, `hermes_cli/plugins_auto_update.py:95-114`). Members' turns then
+  ran plugin code no operator moved there, outside the order the upgrade notes give. 4.2.2 listed the key as not
+  classified, which let it pass while it was absent. The plugin now writes `plugins.auto_apply: false` into every
+  member profile, and the check requires exactly that value; no entry of the operator opens it. Executed on Hermes
+  main: Hermes' own switch, read in a member's routed scope, is off with the prepared file and on without the key.
+  Hermes refuses an unattended update that adds tools, hooks or capabilities (`unattended_gate`), so no tool reached
+  members' turns that way.
+- **Grok Voice in Discord voice channels is locked in a member profile.** `voice.grok_live.discord` (Hermes 1.0.3)
+  makes a `/voice join` start a live voice model of xAI in the voice channel: it hears the channel's speakers, sends
+  their speech to xAI with the profile's xAI credential and answers them itself, outside Hermes' turns and the
+  plugin's checks of them; only its hand-offs become Hermes turns (`gateway/voice_realtime/calls.py:51-59,93-124`).
+  The join reads the profile the message is routed to (`plugins/platforms/discord/adapter.py:3123-3137`), so a
+  member's `/voice join` read the member profile's switch. Members can run `/voice` only where the operator names it
+  in `user_allowed_commands`; the switch is locked either way, and only off passes. Executed on Hermes main.
+- **A locked key holds for the value Hermes reads, a mapping included.** The check read a mapping key by key
+  everywhere, so below a locked key `{enabled: false}` or `{x: null}` passed while every value in it was off. Hermes
+  reads most locked keys as one value: a switch with `bool()` or `is_truthy_value`, where a non-empty mapping is on,
+  or a list or command, where it takes the mapping's keys. Executed on Hermes main: `voice.grok_live.discord:
+  {enabled: false}` starts Grok Voice in a member's `/voice join`; the same form turns on `skills.inline_shell` (the
+  shell lines of a skill run), `security.allow_private_urls`, a platform's `enabled` (also inside `platforms`,
+  `gateway.platforms` and `gateway.<platform>`), each secret manager's `enabled` in `secrets` and the deprecated
+  `allow_*` capability switches under `plugins.entries`; `plugins.host.launcher` takes the mapping's keys as its
+  argv; and the text of a mapping at `providers.*.key_cmd` runs through a shell when Hermes mints a declared
+  provider's key. A mapping below a locked key is now read whole, like a list, except where Hermes reads a block of
+  settings (`hooks`, `secrets` and each manager's block, a platform block, `plugins.mcp_tools` and its servers,
+  `plugins.host`, `plugins.entries.*.llm`, `skills.config` itself, the speech providers): only an empty one passes,
+  and the finding names the key. A skill's variable below `skills.config` is read whole too: a skill reads it at
+  whatever depth it names, and a mapping there reaches the skill's message as text, keys included. A profile that
+  carries such a mapping fails its check.
+- **`browser.allow_private_urls` is locked, and the browser block is read key by key.** Hermes' guard reads it as
+  `security.allow_private_urls` (its legacy spelling, every release since 0.23.2): either one lets the gateway fetch
+  private addresses for the profile. It was allowed with the rest of `browser` as a block only browser tools read.
+  The other keys Hermes has there (and `cloud_provider`, `use_gateway`) are read by its browser tools' sessions, the
+  CLI and the dashboard, and stay allowed one by one; a key Hermes adds to the block is a finding until it is read,
+  as in `voice`.
+- **The voice block is read key by key.** It was allowed as a whole, as a block only the CLI, TUI and Desktop read.
+  Hermes 1.0.3 added a Discord switch to it, and Hermes now also reads `voice.concise_responses` and
+  `voice.instructions` in a member's spoken turn (`agent/voice_turn_route.py:207-231`, the brief-reply guidance and
+  your text). Every key of the block that Hermes 0.23.2, 1.0.4 to 1.0.6 and main have is allowed one by one, with the
+  credential keys Hermes' comments name for the live engines; a key Hermes adds there, also below a live engine, is
+  a finding until it is read. The live engines of the Desktop (`gpt_live`, `gemini_live`, `elevenlabs_live`) are
+  allowed: no member's turn starts one.
+- **The other new keys and changed defaults keep their class**, each read at Hermes' code (the pull request lists
+  them with their source lines). None of the other changed defaults widens what a member's turn reaches when the key
+  is absent: `compression.prepare_ahead: true` runs the same summariser earlier, `compression.codex_responses_native:
+  auto` compacts on the Codex route's own provider, the MoA preset swaps a model of the same provider, and
+  `tts.openai.voice`, `voice.voice_chat_mode`, `goals.max_turns`, `delegation.max_iterations`,
+  `tools.tool_search.defer` and `model_catalog.url` act only where members have no tool or surface.
+
+### Tests
+
+- **The contract suite reports drift below a rule.** `tests/contract/hermes_defaults.json` holds every key and default
+  value of Hermes `DEFAULT_CONFIG` the allowlist was checked against (Hermes main 1c995639 and 6e1207a8890, 0.23.2,
+  1.0.4, 1.0.5, 1.0.6). A key of the tested Hermes that is not in it, or a default that is none of the values in it,
+  turns `test_every_default_of_hermes_is_one_the_allowlist_was_checked_against` red with the list; the daily run
+  reports that as a security finding, like a key the allowlist does not classify. A key Hermes drops is not listed
+  (it narrows; a renamed key shows up under its new name). Against the file as it stood for 1c995639 alone, the test
+  lists the 57 entries this review read.
+- **The private-value scan skips its two generic id rules for that file only.** Hermes ships an id among its defaults
+  (`tts.mistral.voice_id`), which the rules for any UUID and shortened id would report there and in every earlier
+  version of the file. The keyed rules, private UUIDs among them, and the path rules still read it.
+- **The scan's exemptions hold for the plugin's own files only.** They were looked up by the file's path as the scan
+  labels it, which for a file added with `--also` is its path from the repository top: a file named
+  `tests/contract/hermes_defaults.json`, `ci/private_scan.py` or `ci/private_patterns.txt` at the top of the
+  repository got the plugin file's exemption, in the tree and in its earlier versions, and the plugin's own fixture
+  lost it when `--also` named it. Each file is now looked up by its path inside the plugin. An earlier version is
+  named once, by the first path git's walk finds it under.
+
 ## 4.2.2
 
 The plugin follows Hermes main again (the daily compatibility run of 2026-12-18): the two keys Hermes main added to

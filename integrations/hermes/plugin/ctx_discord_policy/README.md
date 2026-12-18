@@ -61,7 +61,8 @@ adds keeps member profiles closed until it is classified. A profile passes only 
 
 - **every key path of its `config.yaml` is allowed**: keys that only choose the model and provider, shape display,
   timing, cost or compaction, are read from the bot's profile only, or act only with a tool members' turns do not
-  have, and your text for members' system prompt (`agent.system_prompt`, `personalities`, `platform_hints`). Some
+  have, and your text for members' system prompt (`agent.system_prompt`, `personalities`, `platform_hints`) and
+  their spoken turns (`voice.instructions`). Some
   allowed keys refuse values: a context engine other than Hermes' compressor, an external memory provider, a
   Codex app-server runtime, a provider command (`key_cmd`), a speech provider that is not one of Hermes' own, a
   terminal backend other than `local` (`terminal.backend`, or its legacy name `terminal.env_type`), phone numbers
@@ -82,8 +83,16 @@ adds keeps member profiles closed until it is classified. A profile passes only 
   `hooks_auto_accept`, secret managers (`secrets`), `gateway.proxy_url`, `gateway.media_delivery_allow_dirs`, a
   platform block and any platform's `enabled` or `token` (a bot of the profile's own), `model.codex_bin`,
   `providers.*.key_cmd`, `plugins.host`, the keys under `plugins.entries.*` that widen what a plugin may do,
-  the switches and tool filters of plugins' MCP servers (`plugins.mcp_tools`), `security.allow_private_urls`,
-  `security.fake_ip_ranges`, `skills.inline_shell`, further skill sources, and speech command providers;
+  the switches and tool filters of plugins' MCP servers (`plugins.mcp_tools`), `security.allow_private_urls` and its
+  legacy spelling `browser.allow_private_urls`, `security.fake_ip_ranges`, `skills.inline_shell`, further skill
+  sources, speech command providers, and Grok Voice in Discord voice channels (`voice.grok_live.discord`: a live
+  voice model of xAI would answer the speakers in a voice channel by itself, outside Hermes' turns and the plugin's
+  checks). A mapping at a locked key is read whole, like a list, and passes only while it is empty, except where
+  Hermes reads a block of settings (`hooks` and `hooks.output_spill`, `secrets` and each secret manager's block, a
+  platform block, `plugins.host`, `plugins.mcp_tools` and each server's block, `plugins.entries.*.llm`,
+  `skills.config` itself, the speech providers' blocks): Hermes reads a switch such as `voice.grok_live.discord` with
+  `bool()` or its truthy-value test, so `{enabled: false}` there is on, and the keys of a mapping where it expects a
+  list, a command or a skill's variable can be what it runs or puts into the turn;
 - **the values the plugin writes are there** (above), and nothing allows them away;
 - **every other key is one you allowed** in the setting `member_profile_keys` (below). Everything else, a key no
   one classified included, is a finding: `hermes ctx-discord-policy check-profile <profile>` names each;
@@ -274,6 +283,7 @@ operator action runs.
 | | `terminal.cwd` | the profile's own working directory `<profile home>/ctx_discord_policy/workspace` |
 | | `memory.memory_enabled: false`, `memory.user_profile_enabled: false` | the profile's `MEMORY.md` and `USER.md` stay out of members' system prompt |
 | | `display.credits_notices: false` | Hermes' notices about the provider account (with a Nous provider: credits used of the cap, a spent grant, depletion) are not sent into members' chats |
+| | `plugins.auto_apply: false` | Hermes does not update the profile's plugins by itself: without the key, Hermes 1.0.4 and newer apply each update the gateway's daily check finds for the profile and load the new code into the running gateway. Update the member profile's plugins yourself (`hermes -p <profile> plugins update ctx_discord_policy`, in the order the upgrade notes give) |
 | | `skills.disabled`, `skills.platform_disabled.discord` | every skill Hermes finds for the profile (a member who types `/<skill>` or a skill bundle's `/<name>` would load it; only the first list stops Hermes' own skill `hermes-agent`) |
 | | `agent.disabled_toolsets` | every toolset Hermes could give a member's Discord turn but the plugin's own: the toolsets Hermes knows and what its resolver adds for the profile (`x_search` with xAI credentials, other plugins' toolsets, newly shipped ones), computed anew on every apply; your own entries stay |
 | | `plugins.disabled` | every plugin Hermes' default installer put into the profile that is not a quiet platform plugin (since Hermes 1.0.0 the Google model provider `google` and Hermes Mobile `hermes-mobile-app-connector`, which a new profile gets installed and enabled): Hermes' disable wins over `plugins.enabled`, so none of their code runs for members' turns. Hermes keeps them in `plugins.enabled` and `hermes doctor` notes that both lists name them: in a member profile, do not follow its advice to enable them. A member profile whose model runs through `google` (Gemini since Hermes 1.0.0) then gets no answer from it: give member profiles another provider. Your own entries stay |
@@ -594,6 +604,30 @@ applies it (`/policy` → Apply configuration, or `hermes ctx-discord-policy app
 configuration (a server's state, member role, channels, wake names) it shows read-only, and its import leaves the
 profiles and those out; activating, finishing and pausing are in `/policy` and on the CLI. The page never writes
 Hermes' configuration beyond the plugin's own settings.
+
+## Upgrading from 4.2.2
+
+1. **Update the plugin in every member profile first, then in the bot's profile, and apply at once** (`/policy` →
+   Apply configuration, or `hermes ctx-discord-policy apply`):
+
+   ```bash
+   hermes -p <profile> plugins update ctx_discord_policy
+   hermes plugins update ctx_discord_policy
+   hermes ctx-discord-policy apply
+   ```
+
+   A member profile prepared by 4.2.2 fails the check until the apply has written `plugins.auto_apply: false`, and
+   members get no answer until then. On Hermes 1.0.4 and newer Hermes may install this version by itself (its
+   auto-update is on wherever `plugins.auto_apply` is not set, member profiles prepared by 4.2.2 included): then
+   members get no answer from the moment their profile runs 4.2.3 until you apply. From then on Hermes no longer
+   updates a member profile's plugins by itself: update them yourself, in this order, whenever you update the
+   plugin.
+2. A member profile that sets `voice.grok_live.discord: true` (for example because `hermes profile create` copied
+   your `voice` settings into it) fails its check: remove the key there or set it to `false`. A `voice` key the
+   plugin does not know (one a newer Hermes adds) is a finding now, as everywhere else; `check-profile` names it.
+3. A member profile that sets `browser.allow_private_urls` to anything but `false`, or a mapping at a locked key
+   (`skills.inline_shell: {…}`, `secrets.<manager>.enabled: {…}`), fails its check too: remove the key there. A
+   `browser` key the plugin does not know is a finding now, as in `voice`.
 
 ## Upgrading from 4.2.1
 

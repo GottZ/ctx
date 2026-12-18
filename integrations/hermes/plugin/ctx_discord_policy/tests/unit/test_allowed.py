@@ -40,7 +40,8 @@ def test_required_values_are_what_the_table_asks_for():
     values = allowed.required_values(WS)
     assert values == {"platform_toolsets.discord": ["ctx_discord_policy", "no_mcp"], "gateway.strict": True,
                       "gateway.trust_recent_files": False, "terminal.cwd": WS, "memory.memory_enabled": False,
-                      "memory.user_profile_enabled": False, "display.credits_notices": False}
+                      "memory.user_profile_enabled": False, "display.credits_notices": False,
+                      "plugins.auto_apply": False}
     values["platform_toolsets.discord"].append("x")                       # a copy, not the table's list
     assert allowed.required_values(WS)["platform_toolsets.discord"] == ["ctx_discord_policy", "no_mcp"]
 
@@ -176,6 +177,8 @@ def test_bundled_platform_plugins_may_be_enabled():
     ({"memory": {"user_profile_enabled": "false"}}, "memory.user_profile_enabled", "USER.md"),   # a string
     ({"gateway": {"strict": False}}, "gateway.strict", "trusted folders"),
     ({"display": {"credits_notices": True}}, "display.credits_notices", "members' chats"),
+    ({"plugins": {"auto_apply": True}}, "plugins.auto_apply", "no operator moved there"),
+    ({"plugins": {"auto_apply": "false"}}, "plugins.auto_apply", "no operator moved there"),     # a string
     ({"platform_toolsets": {"discord": ["ctx_discord_policy", "no_mcp", "terminal"]}}, "platform_toolsets.discord",
      "no MCP"),
     ({"platform_toolsets": {"discord": ["ctx_discord_policy"]}}, "platform_toolsets.discord", "no MCP"),
@@ -186,7 +189,7 @@ def test_bundled_platform_plugins_may_be_enabled():
 def test_a_required_value_that_differs(change, path, needle):
     config = base()
     for key, value in change.items():
-        config[key] = {**config[key], **value}
+        config[key] = {**config.get(key, {}), **value}
     found = findings(config, context=CTX)
     assert paths(found) == [(path, REQUIRED)] and needle in found[0].text, found
     assert findings(config, context=CTX, unlocked=[path, path.split(".")[0]]) == found
@@ -516,3 +519,252 @@ def test_a_plugin_hermes_installed_by_default_may_stay_listed_only_while_plugins
         assert [f.path for f in findings(base(plugins={"enabled": ["ctx_discord_policy", "google"],
                                                        "disabled": disabled}), context=context)] == \
             ["plugins.enabled"], disabled
+
+
+# ── Hermes main 6e1207a8890 against 1c995639: every new key and changed default reviewed (4.2.3) ─────────
+
+def test_hermes_does_not_update_the_plugins_of_a_member_profile_by_itself():
+    """``plugins.auto_apply``: Hermes 1.0.4 (3250cf5eae1) applies the updates its daily check finds for a profile
+    without the key and loads the new code into the running gateway. The plugin writes ``false``; the check asks for
+    exactly that (absent, ``true`` or text fail), and no entry of the operator opens it."""
+    assert classify("plugins.auto_apply") == REQUIRED
+    assert allowed.required_values(WS)["plugins.auto_apply"] is False
+    assert not allowed.is_known_unclassified("plugins.auto_apply")
+    assert "set by the plugin" in allowed.unlock_problem("plugins.auto_apply")
+    assert findings(base(), context=CTX) == []
+    config = base()
+    del config["plugins"]["auto_apply"]
+    found = findings(config, context=CTX)
+    assert paths(found) == [("plugins.auto_apply", REQUIRED)], found
+    assert "is not set (the plugin sets it to False)" in found[0].text
+    assert findings(config, context=CTX, unlocked=["plugins", "plugins.auto_apply"]) == found
+
+
+@pytest.mark.parametrize("value", [True, "true", 1, "yes"])
+@pytest.mark.parametrize("unlocked", [[], ["voice.grok_live.discord"], ["voice.grok_live"], ["voice"]])
+def test_grok_voice_in_discord_voice_channels_is_locked(value, unlocked):
+    """``voice.grok_live.discord`` (Hermes 1.0.3): on, a ``/voice join`` routed to the profile starts a live voice
+    model in the voice channel that answers the speakers itself, outside Hermes' turns and the plugin's checks. Only
+    off passes, and no entry of the operator opens it."""
+    assert classify("voice.grok_live.discord") == LOCKED
+    assert "locked" in allowed.unlock_problem("voice.grok_live.discord")
+    found = findings(base(voice={"grok_live": {"discord": value}}), context=CTX, unlocked=unlocked)
+    assert paths(found) == [("voice.grok_live.discord", LOCKED)] and "outside Hermes' turns" in found[0].text
+    for off in (False, None, ""):
+        assert findings(base(voice={"grok_live": {"discord": off}}), context=CTX, unlocked=unlocked) == [], off
+
+
+# Every key of the voice block of Hermes 0.23.2, 1.0.4 to 1.0.6 and main 6e1207a8890
+# (tests/contract/hermes_defaults.json), with the keys Hermes' comments name for the live engines (api_key, GPT-Live's
+# base_url).
+VOICE_KEYS = (
+    "auto_tts auto_tts_mode barge_in barge_in_grace_seconds barge_in_threshold_multiplier beep_enabled beep_volume "
+    "client_direct concise_responses endpoint_max_ms endpoint_ms greeting input_device instructions "
+    "max_recording_seconds output_device record_key silence_duration silence_threshold stop_phrases streaming_stt "
+    "submit_mode thinking_sound voice_chat_mode "
+    "gpt_live.auth gpt_live.model gpt_live.voice gpt_live.instructions gpt_live.api_key gpt_live.base_url "
+    "grok_live.auth grok_live.model grok_live.voice grok_live.instructions grok_live.api_key grok_live.full_duplex "
+    "grok_live.idle_pause_seconds grok_live.require_wake_name grok_live.wake_names grok_live.discord_text_mirror "
+    "gemini_live.model gemini_live.voice gemini_live.instructions gemini_live.google_search "
+    "gemini_live.turn_detection gemini_live.api_key "
+    "elevenlabs_live.model elevenlabs_live.voice elevenlabs_live.instructions elevenlabs_live.api_key").split()
+
+
+@pytest.mark.parametrize("key", VOICE_KEYS)
+def test_the_voice_keys_hermes_has_are_allowed_one_by_one(key):
+    assert classify(f"voice.{key}") == ALLOWED
+
+
+@pytest.mark.parametrize("path", ["voice.brand_new", "voice.grok_live.brand_new", "voice.gemini_live.discord",
+                                  "voice.gpt_live.discord", "voice.elevenlabs_live.base_url"])
+def test_a_voice_key_hermes_adds_is_not_classified(path):
+    """The voice block is read key by key: a key Hermes adds there, also below a live engine, is a finding until it is
+    read (the operator may allow it), not allowed by the block."""
+    assert classify(path) == UNCLASSIFIED
+    leaf = path.split(".")
+    config = base(voice={leaf[1]: {leaf[2]: True}} if len(leaf) == 3 else {leaf[1]: True})
+    assert paths(findings(config, context=CTX)) == [(path, UNCLASSIFIED)]
+    assert findings(config, context=CTX, unlocked=[path]) == []
+
+
+# ── a mapping where Hermes reads one value (review of 4.2.3): read whole, like a list ───────────────────────
+
+def _at(path: str, value) -> dict:
+    """``base()`` with ``value`` at the dotted ``path``."""
+    config = base()
+    node = config
+    parts = path.split(".")
+    for part in parts[:-1]:
+        node = node.setdefault(part, {})
+    node[parts[-1]] = value
+    return config
+
+
+# Locked switches, each read by Hermes as one value (lines at Hermes main 6e1207a8890): with ``is_truthy_value``
+# (utils/env.py:11-17, ``bool(value)`` for anything but text and None), ``bool()`` or truthiness, so a non-empty
+# mapping or list is on there whatever it holds. The last three groups are switches inside a locked block.
+LOCKED_SWITCHES = [
+    "voice.grok_live.discord",                                    # speech/voice/grok_live_client.py:118
+    "skills.inline_shell",                                        # agent/skill_preprocessing.py:157
+    "security.allow_private_urls", "browser.allow_private_urls",  # utils/url_safety.py:175-178
+    "hooks_auto_accept",                                          # agent/shell_hooks.py:827-828
+    "discord.enabled", "telegram.enabled",                        # gateway/config.py:156-160,570
+    "platforms.telegram.enabled", "gateway.platforms.telegram.enabled", "gateway.telegram.enabled",
+    "secrets.onepassword.enabled", "secrets.bitwarden.enabled",   # agent/secret_sources/base.py:168
+    "plugins.entries.ctx_discord_policy.allow_tool_override",     # hermes_cli/plugin_capabilities.py:_legacy_gate_set
+    "plugins.entries.ctx_discord_policy.allow_platform_actions",
+    "plugins.entries.ctx_discord_policy.llm.allow_model_override",
+]
+MAPPINGS = [{"enabled": False}, {"x": None}, {"x": {}}, {"x": {"y": ""}}, {"x": {"y": {"z": False}}}, {"x": []}]
+# Every other value but false and null: what Hermes reads as on (a number other than 0, a non-empty list, the texts
+# is_truthy_value takes in any case and with blanks, and any text for bool()), and, as before, 0 and texts the check
+# does not interpret.
+SET = [True, 1, 2, -1, 0.5, 0, "1", "yes", "on", "true", " TRUE ", "Yes", " On\n", "false", "0", "no", "off",
+       [0], [""], [None], [False], [{}]]
+
+
+@pytest.mark.parametrize("value", MAPPINGS, ids=repr)
+@pytest.mark.parametrize("path", LOCKED_SWITCHES)
+def test_a_mapping_at_a_locked_switch_is_a_finding_there(path, value):
+    """Hermes reads the switch as one value, and a non-empty mapping is on there whatever it holds
+    (``voice.grok_live.discord: {enabled: false}`` starts Grok Voice in a voice channel). The check reads it whole,
+    as it reads a list, and reports the switch itself; no entry of the operator opens it."""
+    found = findings(_at(path, value), context=CTX)
+    assert paths(found) == [(path, LOCKED)], found
+    assert "to a mapping, which Hermes reads as one value there" in found[0].text
+    assert findings(_at(path, value), context=CTX, unlocked=[path, path.split(".")[0]]) == found
+
+
+@pytest.mark.parametrize("value", SET, ids=repr)
+@pytest.mark.parametrize("path", LOCKED_SWITCHES)
+def test_every_other_value_at_a_locked_switch_but_false_and_null_is_a_finding(path, value):
+    assert paths(findings(_at(path, value), context=CTX)) == [(path, LOCKED)]
+
+
+@pytest.mark.parametrize("value", [False, None])
+@pytest.mark.parametrize("path", LOCKED_SWITCHES)
+def test_false_and_null_at_a_locked_switch_pass(path, value):
+    assert findings(_at(path, value), context=CTX) == []
+
+
+# Locked texts, numbers and lists Hermes reads as one value, and what it makes of a mapping there.
+LOCKED_VALUES = [
+    # str() of the mapping, minted through a shell: a key that closes the quoting runs its command
+    # (hermes_cli/auth_declared_providers.py:90, agent/command_token_source.py:60)
+    ("providers.corp.key_cmd", {"\"x'; touch marker; #": None}),
+    ("plugins.host.launcher", {"/usr/bin/sandbox-run": None}),    # its keys are the argv prefix (_launcher_in)
+    ("model.codex_bin", {"x": None}), ("gateway.api_port", {"x": 0}), ("gateway.proxy_url", {"x": None}),
+    ("gateway.media_delivery_allow_dirs", {"/srv": None}), ("security.fake_ip_ranges", {"10.0.0.0/8": None}),
+    ("skills.external_dirs", {"/srv/skills": None}), ("skills.create_dir", {"x": None}),
+    ("skills.trusted_project_dirs", {"/srv": None}), ("telegram.token", {"x": None}),
+    ("hooks.pre_llm_call", {"command": None}), ("hooks.outbound", {"url": None}),
+    ("plugins.mcp_tools.worker.enabled", {"x": None}), ("plugins.mcp_tools.worker.include", {"a": None}),
+    ("stt.providers.mine.command", {"x": None}), ("secrets.mine.command", {"x": None}),
+    ("plugins.entries.ctx_discord_policy.granted_capabilities", {"tools.override": None}),
+    ("plugins.entries.ctx_discord_policy.fork_tools", {"terminal": None}),
+    ("plugins.entries.ctx_discord_policy.mcp_allowlist", {"x": None}),
+    ("plugins.entries.ctx_discord_policy.allow_gateway_injection", {"x": None}),
+    # a skill's variable at any depth: its keys reach the skill's message as text (agent/skill_commands.py:227-241)
+    ("skills.config.wiki", {"/srv/private-notes": None}),
+]
+
+
+@pytest.mark.parametrize("path, value", LOCKED_VALUES)
+def test_a_mapping_where_hermes_reads_a_locked_text_number_or_list_is_a_finding_there(path, value):
+    """Not a switch, but one value all the same: a mapping there is no block of settings, and its keys can be what
+    Hermes reads (a launcher's argv, a command's text). Read whole, as a list is."""
+    assert paths(findings(_at(path, value), context=CTX)) == [(path, LOCKED)]
+
+
+@pytest.mark.parametrize("extra", [
+    {"hooks": {"output_spill": {"enabled": True, "max_chars": 4000}, "pre_llm_call": [], "outbound": None}},
+    {"secrets": {"bitwarden": {"enabled": False, "encrypted_cache": {"enabled": False}},
+                 "onepassword": {"enabled": False, "env": {"X": None}}}},
+    {"platforms": {"telegram": {"enabled": False, "token": None, "extra": {"x": None},
+                                "channel_overrides": {"1": {"model": None}}, "home_channel": {"chat_id": None}}}},
+    {"gateway": {"platforms": {"telegram": {"enabled": False, "extra": {"x": None}}},
+                 "telegram": {"enabled": False, "extra": {"x": None}, "channel_overrides": {"1": {"model": None}}}}},
+    {"plugins": {"host": {"launcher": []}, "mcp_tools": {"worker": {"enabled": False, "include": []}},
+                 "entries": {"ctx_discord_policy": {"llm": {"allow_model_override": False}}}}},
+    {"skills": {"config": {"wiki_path": None, "notes": ""}}},
+    {"stt": {"providers": {"mine": {"type": None, "command": ""}}},
+     "tts": {"providers": {"mine": {"command": None}}}},
+])
+def test_blocks_hermes_reads_below_a_locked_rule_are_still_read_key_by_key(extra):
+    """Where Hermes reads a block of settings below a locked rule (``Rule.blocks``), the check goes on key by key:
+    a block that sets nothing passes, as before."""
+    assert findings(base(**extra), context=CTX) == []
+
+
+@pytest.mark.parametrize("extra, path", [
+    ({"secrets": {"bitwarden": {"encrypted_cache": {"enabled": True}}}}, "secrets.bitwarden.encrypted_cache.enabled"),
+    ({"skills": {"config": {"wiki_path": "~/wiki"}}}, "skills.config.wiki_path"),
+    ({"platforms": {"telegram": {"channel_overrides": {"1": {"model": "m"}}}}},
+     "platforms.telegram.channel_overrides.1.model"),
+    ({"hooks": {"output_spill": {"directory": "/srv"}}}, "hooks.output_spill.directory"),
+])
+def test_a_value_set_inside_a_block_below_a_locked_rule_is_reported_where_it_is(extra, path):
+    assert paths(findings(base(**extra), context=CTX)) == [(path, LOCKED)]
+
+
+def test_every_rule_below_a_locked_rule_lies_in_a_block_of_it():
+    """A rule below a locked one names a key Hermes reads inside a block (``hooks.output_spill.enabled``): every node
+    from the locked rule's down to that key's parent is a block of the locked rule, or the check would read the
+    mapping there whole and never reach the rule."""
+    every = allowed.RULES + allowed._platform_rules(allowed.PLATFORMS)
+    for lock in (r for r in every if r.cls == LOCKED):
+        for rule in every:
+            below = len(rule.pattern) > len(lock.pattern) and allowed._matches(lock.pattern, rule.pattern, False)
+            for size in range(len(lock.pattern), len(rule.pattern)) if below else ():
+                assert lock.reads_block_at(rule.pattern[:size]), (lock.pattern, rule.pattern)
+
+
+def test_every_mapping_hermes_defaults_hold_below_a_locked_rule_is_a_block_of_it():
+    """Hermes' own ``DEFAULT_CONFIG`` (every version the allowlist was checked against): where it holds a mapping below
+    a locked rule (``secrets.bitwarden.encrypted_cache``), the check reads that mapping key by key, so a block Hermes
+    writes with nothing set passes."""
+    import json
+    from pathlib import Path
+
+    reviewed = Path(__file__).resolve().parents[1] / "contract" / "hermes_defaults.json"
+    rules = allowed.rules_for()
+    blocks = 0
+    for path in json.loads(reviewed.read_text(encoding="utf-8"))["defaults"]:
+        parts = tuple(path.split("."))
+        for size in range(1, len(parts)):
+            rule = rules.best(parts[:size])
+            if rule is not None and rule.cls == LOCKED:
+                assert rule.reads_block_at(parts[:size]), path
+                blocks += 1
+    assert blocks                                      # secrets, plugins.host, gateway.api_server
+
+
+def test_the_legacy_spelling_of_allow_private_urls_is_locked_like_the_key():
+    """Hermes reads ``browser.allow_private_urls`` as ``security.allow_private_urls`` when the latter is not on
+    (``utils/url_safety.py:159-181``, the profile's own keys): either one lets the gateway fetch private addresses
+    for the profile. The rest of ``browser`` stays allowed."""
+    assert classify("browser.allow_private_urls") == LOCKED and classify("browser.cdp_url") == ALLOWED
+    assert "locked" in allowed.unlock_problem("browser.allow_private_urls")
+    found = findings(base(browser={"allow_private_urls": True, "engine": "auto"}), context=CTX,
+                     unlocked=["browser", "browser.allow_private_urls"])
+    assert paths(found) == [("browser.allow_private_urls", LOCKED)] and "private addresses" in found[0].text
+    assert findings(base(browser={"allow_private_urls": False, "engine": "auto"}), context=CTX) == []
+
+
+@pytest.mark.parametrize("key", ["auto_local_for_private_urls", "camofox", "camofox.anything", "cdp_url",
+                                 "chromium_args", "cloud_provider", "command_timeout", "dialog_policy",
+                                 "dialog_timeout_s", "engine", "executable_path", "headed", "inactivity_timeout",
+                                 "real_profile_autoclose", "real_profile_pin", "use_gateway", "use_real_profile",
+                                 "user_data_dir"])
+def test_the_browser_keys_hermes_reads_in_its_browser_tools_are_allowed_one_by_one(key):
+    """``browser`` is read key by key, as ``voice`` is: besides the locked ``allow_private_urls`` Hermes reads its keys
+    in the sessions of its browser tools, the CLI and the dashboard (every key of the block in Hermes 0.23.2, 1.0.4 to
+    1.0.6 and main, with ``cloud_provider`` and ``use_gateway``, which Hermes reads without a default)."""
+    assert classify(f"browser.{key}") == ALLOWED
+
+
+def test_a_browser_key_hermes_adds_is_not_classified():
+    assert classify("browser") == UNCLASSIFIED and classify("browser.brand_new") == UNCLASSIFIED
+    found = findings(base(browser={"brand_new": True, "headed": True}), context=CTX)
+    assert paths(found) == [("browser.brand_new", UNCLASSIFIED)]
+    assert findings(base(browser={"brand_new": True}), context=CTX, unlocked=["browser.brand_new"]) == []
