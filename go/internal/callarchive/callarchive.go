@@ -99,7 +99,9 @@ func (c *Call) Anchored() bool {
 // that scope and the tenant it belongs to, read by the call site. A call
 // site that builds a Call under it adds the home scope to the call's scopes
 // and anchors the call to the tenant (Call.HomeScope, Call.HomeTenant). A
-// background run over blocks has none: its blocks anchor it.
+// background run over blocks has none: its blocks anchor it. An owner with
+// a home scope and no tenant (its tenant could not be read) anchors
+// nothing, whatever blocks the call shows: the call writes no row.
 type Owner struct {
 	Tenant, HomeScope string
 }

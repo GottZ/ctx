@@ -373,7 +373,8 @@ func generateDailyReportWindow(ctx context.Context, pool *pgxpool.Pool, r *Route
 	defer func() { llmlog.Record(pool, entry.Slimmed(r.Devmode)) }()
 	// The call archive (#680): the prompt shows the titles of the new blocks
 	// of the report's scope and counts; the scope's tenant, read before the
-	// reads above, anchors the row (also on a day without a new block), and
+	// reads above, anchors the row (also on a day without a new block; a
+	// tenant it could not read: no row, dailyReportOwner), and
 	// the row is as sensitive as the chain's internal or the most sensitive
 	// title.
 	if callarchive.Enabled() { // the copies only while the archive records

@@ -195,16 +195,20 @@ type dailyInputs struct {
 // no row (#716). It reads whether the archive records or not:
 // archive.record is hot, and a report whose call starts after it was
 // switched on must not go without its anchor (one indexed read per report).
-// A scope of no tenant, or a failed read, leaves ctx as it is: the call
-// records only through the blocks it shows.
+// A scope of no tenant, or a failed read, names the scope without a tenant:
+// the call is not anchored and writes no row (callarchive.Call.Anchored),
+// also on a day whose prompt shows new blocks. Those blocks anchor only
+// their titles; the counts beside them were read for a tenant nobody named,
+// and a scope that changed hands during the reads would give them, through
+// the next owner's blocks, to the next owner (#716 round 3).
 func dailyReportOwner(ctx context.Context, pool *pgxpool.Pool, scope string) context.Context {
 	// Bounded: a slow read costs the report at most this, and then only
-	// the anchor (the call goes on as it would without the archive).
+	// its archive row (the call goes on as it would without the archive).
 	lctx, cancel := context.WithTimeout(ctx, dailyOwnerTimeout)
 	defer cancel()
 	var tenant string
 	if err := pool.QueryRow(lctx, `SELECT tenant_id::text FROM context_tenant_scopes WHERE scope = $1`, scope).Scan(&tenant); err != nil {
-		return ctx
+		tenant = ""
 	}
 	return callarchive.WithOwner(ctx, callarchive.Owner{Tenant: tenant, HomeScope: scope})
 }
