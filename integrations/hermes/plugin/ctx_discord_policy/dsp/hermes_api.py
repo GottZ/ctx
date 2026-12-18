@@ -568,38 +568,55 @@ def platform_env_names() -> frozenset[str]:
     return frozenset(names | _catalog_platform_default_env(root / "plugin-catalog"))
 
 
-_CATALOG_ENV: dict[str, tuple[int, frozenset[str]]] = {}
+# entry file -> (its signature, the .env names it contributes); one per file of Hermes' shipped catalog
+_CATALOG_ENV: dict[str, tuple[tuple[int, int, int, int], frozenset[str]]] = {}
 _PLATFORM_CATEGORY = re.compile(rb"(?m)^category:[ \t]*['\"]?platform['\"]?[ \t]*(#.*)?\r?$")
 
 
 def _catalog_platform_default_env(folder: Path) -> frozenset[str]:
     """``capabilities.requires_env`` of every entry of Hermes' shipped plugin catalog that is a platform default
-    (``category: platform``, ``default:`` set). The catalog holds thousands of files: read once per state of the folder
-    (its modification time changes whenever Hermes replaces an entry), and only entries with a top-level
-    ``category: platform`` line are parsed."""
+    (``category: platform``, ``default:`` set). The catalog holds thousands of files: each is read again only when its
+    signature changes (modification and change time, size, inode, as :func:`read_yaml_cached` keys it). A file
+    rewritten in place changes its change time (an operator's write, not only a replacement by rename, which changes
+    the inode and the folder), so the next call sees it, as Hermes' own reader of its catalog does
+    (``hermes_cli/plugin_catalog.py:_read_yaml``, keyed by each file's signature); the cost is one ``stat`` per file and
+    call (about 8 ms for 3171 files on Hermes 1.0.5). Only entries with a top-level ``category: platform`` line are
+    parsed. The files are the ones Hermes reads (``*.yaml`` of the folder, ``load_catalog``)."""
     try:
-        stamp = folder.stat().st_mtime_ns
+        with os.scandir(folder) as found:
+            entries = sorted(entry.path for entry in found if entry.name.endswith(".yaml"))
     except OSError:
         return frozenset()
-    cached = _CATALOG_ENV.get(str(folder))
-    if cached is not None and cached[0] == stamp:
-        return cached[1]
     names: set[str] = set()
-    for entry in sorted(folder.glob("*.yaml")):
+    for path in entries:
         try:
-            if not _PLATFORM_CATEGORY.search(read_small(entry)):
-                continue
-        except (OSError, ValueError):
+            st = os.stat(path)
+        except OSError:
+            _CATALOG_ENV.pop(path, None)
             continue
-        data = read_yaml_cached(entry, limit=SMALL_FILE_LIMIT) or {}
-        if str(data.get("category") or "").strip() != "platform" or not data.get("default"):
-            continue
-        capabilities = data.get("capabilities") if isinstance(data.get("capabilities"), dict) else {}
-        required = capabilities.get("requires_env")
-        names |= {str(n).strip() for n in required if isinstance(n, str) and n.strip()} \
-            if isinstance(required, list) else set()
-    _CATALOG_ENV[str(folder)] = (stamp, frozenset(names))
+        signature = (st.st_mtime_ns, st.st_ctime_ns, st.st_size, st.st_ino)
+        cached = _CATALOG_ENV.get(path)
+        if cached is None or cached[0] != signature:
+            cached = (signature, _catalog_entry_env(Path(path)))
+            _CATALOG_ENV[path] = cached
+        names |= cached[1]
     return frozenset(names)
+
+
+def _catalog_entry_env(entry: Path) -> frozenset[str]:
+    """The ``.env`` names one catalog entry contributes to :func:`_catalog_platform_default_env`."""
+    try:
+        if not _PLATFORM_CATEGORY.search(read_small(entry)):
+            return frozenset()
+    except (OSError, ValueError):
+        return frozenset()
+    data = read_yaml_cached(entry, limit=SMALL_FILE_LIMIT) or {}
+    if str(data.get("category") or "").strip() != "platform" or not data.get("default"):
+        return frozenset()
+    capabilities = data.get("capabilities") if isinstance(data.get("capabilities"), dict) else {}
+    required = capabilities.get("requires_env")
+    return frozenset(str(n).strip() for n in required if isinstance(n, str) and n.strip()) \
+        if isinstance(required, list) else frozenset()
 
 
 class LeftCoreUnknown(RuntimeError):

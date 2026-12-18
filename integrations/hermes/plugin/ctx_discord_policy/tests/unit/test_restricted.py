@@ -1774,3 +1774,28 @@ def test_hermes_platform_names_take_the_shipped_platform_plugins_by_folder_and_m
     monkeypatch.setitem(sys.modules, "gateway.platform_registry", registry_module)
     assert hermes_api.platform_names() == {"discord", "local", "irc", "teams", "irc-platform", "xmpp"}
     assert "XMPP_JID" in hermes_api.platform_env_names()
+
+
+def test_a_catalog_entry_rewritten_in_place_is_read_again(monkeypatch, tmp_path):
+    """W4-NERF's point 4 on PR #714: the names of Hermes' default catalog platforms were read again only when the
+    catalog folder's modification time changed, which a file rewritten in place does not change (an operator's edit;
+    Hermes' own reader keys each file by its signature, ``hermes_cli/plugin_catalog.py:_read_yaml``). Each file is
+    keyed by its own signature now: an entry made a default in place, with the folder's and the file's modification
+    time put back, is seen at the next call (red before: the old answer stayed)."""
+    catalog = tmp_path / "plugin-catalog"
+    catalog.mkdir()
+    entry = catalog / "chatbot.yaml"
+    entry.write_text("name: chatbot\ncategory: platform\ncapabilities:\n  requires_env: [CHAT_KEY]\n",
+                     encoding="utf-8")
+    (catalog / "other.yaml").write_text("name: other\ncategory: tools\n", encoding="utf-8")
+    monkeypatch.setattr(hermes_api, "project_root", lambda: tmp_path)
+    assert "CHAT_KEY" not in hermes_api.platform_env_names()                        # no default: never installed
+    folder, file = catalog.stat(), entry.stat()
+    with entry.open("r+", encoding="utf-8") as f:                                   # in place: same inode
+        f.write("name: chatbot\ncategory: platform\ndefault: '1'\ncapabilities:\n  requires_env: [CHAT_KEY]\n")
+    os.utime(entry, ns=(file.st_atime_ns, file.st_mtime_ns))
+    os.utime(catalog, ns=(folder.st_atime_ns, folder.st_mtime_ns))
+    assert catalog.stat().st_mtime_ns == folder.st_mtime_ns and entry.stat().st_ino == file.st_ino
+    assert "CHAT_KEY" in hermes_api.platform_env_names()
+    entry.unlink()                                                                  # gone: its names go too
+    assert "CHAT_KEY" not in hermes_api.platform_env_names()

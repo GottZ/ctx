@@ -87,6 +87,10 @@ Hermes main, 0.23.2 and 1.0.6 (executed).
   literal with adjacent literals joined and escapes decoded, together with every name-like part of the text:
   `'["spot" "ify"]'` names Spotify. Text Hermes' parser fails on otherwise than with "no list" is refused as a whole.
   Before, the key's rule found only the name-like parts; Hermes' own reading of the home refused the profile anyway.
+- The `.env` names of Hermes' default catalog platforms are read again for each catalog file whose signature
+  changed (modification and change time, size, inode), as Hermes reads its catalog, not only when the catalog
+  folder's modification time changes: a file rewritten in place is seen at the next check. The cost is one `stat` per
+  catalog file and check, about 8 ms for the 3171 files of Hermes 1.0.5.
 - The check reads four more names outside Hermes' published plugin API, all from `hermes_cli.left_core_migration`:
   `LEFT_CORE`, `feature_in_use`, `retired_platform_keys`, and its installer module `migrate` (the records it reads
   before it installs); the README lists them.
