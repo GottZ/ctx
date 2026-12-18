@@ -753,6 +753,70 @@ class LeftCoreUnknown(RuntimeError):
         self.cause = cause
 
 
+# The files of a home Hermes' left-core reading opens (``feature_in_use`` of every row, the installer's
+# ``_read_config`` and ``_predates_split``; 0.23.2, 1.0.4 to main): config.yaml (``config_backend.read_config_doc``,
+# ``gateway.config_loader.read_yaml_layers``), gateway.json (``config_loader.load_legacy_gateway_json``), .env
+# (``env_loader.resolve_home_dotenv``, ``agent.secret_scope.load_env_file``), auth.json (``utils.read_json_or_empty``),
+# cron/jobs.json (the model routes of cron jobs), and in :data:`LEFT_CORE_FOLDERS` the saved Weixin logins
+# (``weixin/accounts/<account>.json``). A contract test records every file the reading opens and fails on one not
+# named here.
+LEFT_CORE_FILES = ("config.yaml", "gateway.json", ".env", "auth.json", "cron/jobs.json")
+LEFT_CORE_FOLDERS = ("weixin/accounts",)
+
+
+def left_core_paths(home: Path) -> list[Path]:
+    """The files of ``home`` Hermes' left-core reading may open (:data:`LEFT_CORE_FILES`, and each ``*.json`` of
+    :data:`LEFT_CORE_FOLDERS` whose name Hermes takes as an account: not starting with a dot), whether they exist or
+    not. A folder of :data:`LEFT_CORE_FOLDERS` that cannot be listed is given itself."""
+    paths = [Path(home) / name for name in LEFT_CORE_FILES]
+    for name in LEFT_CORE_FOLDERS:
+        folder = Path(home) / name
+        try:
+            if not stat.S_ISDIR(os.stat(folder).st_mode):
+                continue
+            with os.scandir(folder) as found:
+                paths += sorted(folder / e.name for e in found
+                                if e.name.endswith(".json") and not e.name.startswith("."))
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError:
+            paths.append(folder)
+    return paths
+
+
+_KINDS = ((stat.S_ISFIFO, "a FIFO"), (stat.S_ISCHR, "a character device"), (stat.S_ISBLK, "a block device"),
+          (stat.S_ISSOCK, "a socket"), (stat.S_ISDIR, "a folder"))
+
+
+def left_core_unreadable(home: Path) -> list[tuple[Path, str]]:
+    """``(path, what it is)`` of each file of ``home`` Hermes' left-core reading opens (:func:`left_core_paths`) that
+    is there but no regular file (a link is followed, as Hermes follows it), or cannot be looked at. Hermes opens these
+    files without such a check: a FIFO without a writer stalls its reading, and :func:`left_core_installs` with it
+    (executed on 1.0.5 for .env, auth.json, config.yaml, gateway.json and cron/jobs.json), a device is read without
+    end. Asked before :func:`left_core_installs`, so that a check never waits on the home."""
+    out: list[tuple[Path, str]] = []
+    for path in left_core_paths(home):
+        try:
+            mode = os.stat(path).st_mode
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError as exc:
+            out.append((path, f"not to be looked at ({exc.__class__.__name__})"))
+            continue
+        if not stat.S_ISREG(mode):
+            out.append((path, next((what for test, what in _KINDS if test(mode)), "no regular file")))
+    return out
+
+
+class LeftCoreBlocked(RuntimeError):
+    """Hermes has a left-core migration, and a file of the home its reading opens is no regular file
+    (:func:`left_core_unreadable`, in ``unreadable``): Hermes is not asked, since its reading would wait on it."""
+
+    def __init__(self, unreadable: list[tuple[Path, str]]) -> None:
+        super().__init__(", ".join(f"{path} is {what}" for path, what in unreadable))
+        self.unreadable = unreadable
+
+
 def left_core_installs(home: Path) -> list[tuple[str, str]]:
     """``(plugin, label)`` of every feature that left Hermes' core whose catalog plugin Hermes would install into the
     profile whose home is ``home`` by itself: one Hermes counts the profile as using
@@ -761,7 +825,8 @@ def left_core_installs(home: Path) -> list[tuple[str, str]]:
     Hermes installs such a plugin at the next agent start there (``agent/agent_init.py:_load_tools``, also in a
     member's routed turn) and for every served profile at gateway start (``gateway/run_startup.py:
     recover_left_core_in``). ``[]`` where this Hermes has no such mechanism (or no Hermes). Raises
-    :class:`LeftCoreUnknown` where it has one and cannot answer, by cause."""
+    :class:`LeftCoreBlocked`, before Hermes is asked, where a file of the home its reading opens is no regular file
+    (:func:`left_core_unreadable`), and :class:`LeftCoreUnknown` where it has one and cannot answer, by cause."""
     try:
         from hermes_cli.left_core_migration import LEFT_CORE, feature_in_use
     except ModuleNotFoundError as exc:
@@ -772,6 +837,9 @@ def left_core_installs(home: Path) -> list[tuple[str, str]]:
         raise LeftCoreUnknown(True, exc) from exc
     except Exception as exc:
         raise LeftCoreUnknown(True, exc) from exc
+    unreadable = left_core_unreadable(Path(home))
+    if unreadable:
+        raise LeftCoreBlocked(unreadable)
     try:
         rows = [(row, str(row.plugin), str(getattr(row, "label", "") or row.plugin)) for row in LEFT_CORE]
         try:

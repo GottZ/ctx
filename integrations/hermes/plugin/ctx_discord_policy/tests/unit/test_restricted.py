@@ -2020,3 +2020,65 @@ def test_a_platform_adapter_hermes_ships_outside_its_project_folder_may_be_enabl
     world.write("members", config)
     result = check(world)
     assert result.ok, result.problems
+
+
+# The review bot's open question on PR #714 at 118a66f9: Hermes' left-core reading opens files of the member
+# profile's home without looking at what they are; a FIFO without a writer stalled it, and the member-profile check
+# with it (executed on Hermes 1.0.5 for .env, auth.json, config.yaml, gateway.json and cron/jobs.json).
+LEFT_CORE_FILES = [".env", "auth.json", "config.yaml", "gateway.json", "cron/jobs.json", "weixin/accounts/acc.json"]
+
+
+@pytest.mark.parametrize("name", LEFT_CORE_FILES)
+def test_a_file_hermes_left_core_reading_opens_that_is_a_fifo_is_a_finding_and_hermes_is_not_asked(monkeypatch,
+                                                                                                 tmp_path, name):
+    """Before Hermes' predicates read the home, every file they open is looked at (``os.stat``, a link followed): one
+    that is a FIFO is a finding that names it, and Hermes is not asked. Red before: Hermes' predicate was called (here
+    a stand-in that opens the files as Hermes does, and would wait on the FIFO)."""
+    home = tmp_path / "members"
+    (home / Path(name).parent).mkdir(parents=True, exist_ok=True)
+    os.mkfifo(home / name)
+    asked = []
+    module = _left_core_module(monkeypatch)
+    module.feature_in_use = lambda row, home_, process_env=False: asked.append(row.plugin)
+    problems = restricted.left_core_problems(home)
+    assert asked == []
+    assert len(problems) == 1 and f"{home / name} is a FIFO, not a regular file" in problems[0], problems
+
+
+@pytest.mark.parametrize("make, what", [
+    (lambda p: p.mkdir(), "a folder"),
+    (lambda p: p.symlink_to("/dev/zero"), "a character device"),
+])
+def test_a_file_hermes_left_core_reading_opens_that_is_no_regular_file_is_a_finding(monkeypatch, tmp_path, make,
+                                                                                   what):
+    """A folder in its place, or a link to a device (read without end), is named the same way."""
+    home = tmp_path / "members"
+    home.mkdir()
+    make(home / "auth.json")
+    _left_core_module(monkeypatch)
+    problems = restricted.left_core_problems(home)
+    assert problems == [f"{home / 'auth.json'} is {what}, not a regular file: Hermes opens it when it reads the "
+                        "profile's home for the features that left its core, and a FIFO there stalls that reading, "
+                        "so whether Hermes installs a plugin into the profile by itself cannot be known; make it a "
+                        "regular file or remove it"], problems
+
+
+def test_the_files_of_hermes_left_core_reading_are_only_looked_at_where_hermes_has_one(monkeypatch, tmp_path):
+    """Without Hermes' left-core module nothing reads those files: no finding (``.env`` has a check of its own)."""
+    home = tmp_path / "members"
+    home.mkdir()
+    os.mkfifo(home / "auth.json")
+    monkeypatch.setitem(sys.modules, "hermes_cli.left_core_migration", None)
+    assert restricted.left_core_problems(home) == []
+
+
+def test_the_saved_weixin_logins_are_looked_at_as_hermes_names_them(tmp_path):
+    """``weixin/accounts/<account>.json`` for an account Hermes takes (no leading dot); a folder that cannot be listed
+    is given itself."""
+    home = tmp_path / "members"
+    (home / "weixin" / "accounts").mkdir(parents=True)
+    for name in ("a.json", ".hidden.json", "b.txt"):
+        (home / "weixin" / "accounts" / name).write_text("{}", encoding="utf-8")
+    assert hermes_api.left_core_paths(home)[len(hermes_api.LEFT_CORE_FILES):] == [home / "weixin" / "accounts" /
+                                                                                    "a.json"]
+    assert hermes_api.left_core_unreadable(home) == []

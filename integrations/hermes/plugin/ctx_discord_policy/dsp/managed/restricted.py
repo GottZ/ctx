@@ -554,9 +554,19 @@ def left_core_problems(home: Path) -> list[str]:
     the feature in core). Hermes then installs and enables the plugin in the home at the next agent start there and
     for every served profile at gateway start, before any check of the plugin runs, and a member's turn runs code,
     hooks and tools no operator moved there (and the profile fails its check from then on). The home as it is on disk:
-    what the plugin writes into config.yaml never selects such a feature and never changes those records."""
+    what the plugin writes into config.yaml never selects such a feature and never changes those records.
+
+    A file of the home Hermes would open for that reading that is no regular file (a FIFO, a device:
+    ``hermes_api.left_core_unreadable``) is a finding of its own, and Hermes is not asked
+    (``hermes_api.LeftCoreBlocked``): its reading would wait on a FIFO without a writer, and the check runs before
+    members' turns."""
     try:
         found = hermes_api.left_core_installs(home)
+    except hermes_api.LeftCoreBlocked as exc:
+        return [f"{path} is {what}, not a regular file: Hermes opens it when it reads the profile's home for the "
+                "features that left its core, and a FIFO there stalls that reading, so whether Hermes installs a "
+                "plugin into the profile by itself cannot be known; make it a regular file or remove it"
+                for path, what in exc.unreadable]
     except hermes_api.LeftCoreUnknown as exc:
         _log_left_core_unknown(exc, home)
         cause = type(exc.cause).__name__

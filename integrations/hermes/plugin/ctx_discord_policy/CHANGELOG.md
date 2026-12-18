@@ -110,6 +110,11 @@ Hermes main, 0.23.2 and 1.0.6 (executed).
   for, are read in Hermes' bundled plugins folder where Hermes finds it, `HERMES_BUNDLED_PLUGINS` included (a Nix
   wrapper, a packaged install), as the platform names and their `.env` names already were. Before, they were read
   beside Hermes' code only: there a member profile that enabled a shipped adapter failed its check.
+- A file of the member profile's home that Hermes' left-core reading opens (`config.yaml`, `gateway.json`, `.env`,
+  `auth.json`, `cron/jobs.json`, a saved Weixin login) and that is no regular file is a finding that names it, and
+  Hermes is not asked. Hermes opens these files without looking at what they are: a FIFO without a writer stalled
+  its reading, and with it the member-profile check, which runs before members' turns (executed on 1.0.5). The
+  contract suite records every file Hermes' reading opens and fails on one the check does not look at first.
 - The check reads four more names outside Hermes' published plugin API, all from `hermes_cli.left_core_migration`:
   `LEFT_CORE`, `feature_in_use`, `retired_platform_keys`, and its installer module `migrate` (the records it reads
   before it installs); the README lists them.
