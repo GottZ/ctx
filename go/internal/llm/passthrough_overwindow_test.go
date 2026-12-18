@@ -16,6 +16,7 @@ import (
 
 	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/dispatch"
+	"github.com/GottZ/ctx/internal/httpx"
 )
 
 // overWindowRules proves the prompt over the window of every row named
@@ -46,8 +47,8 @@ func TestWalkOverWindowPassesRowsOver(t *testing.T) {
 			[]string{"open"}, "open", false, 1},
 		{"an unchecked row is tried as before", []backends.Backend{ptChainRow("fits", 5000), ptChainRow("small", 1000)}, nil,
 			[]string{"fits"}, "fits", false, 1},
-		{"the last word is the window after a failed attempt", []backends.Backend{ptChainRow("open", 0), ptChainRow("small", 1000)},
-			map[string]ptStep{"open": {status: 503}}, []string{"open"}, "", true, 1},
+		{"the last word is the window after a failed row the floor rules out", []backends.Backend{ptChainRow("narrow", 500), ptChainRow("small", 1000)},
+			map[string]ptStep{"narrow": {status: 503}}, []string{"narrow"}, "", true, 1},
 		{"a refusal floor and the check together", []backends.Backend{ptChainRow("mid", 2000), ptChainRow("small", 1000), ptChainRow("large", 100000)},
 			map[string]ptStep{"mid": {status: 400}}, []string{"mid", "large"}, "large", false, 2},
 		{"a checked row above a refusal floor raises it", []backends.Backend{ptChainRow("mid", 2000), ptChainRow("small", 4000), ptChainRow("wide", 3000), ptChainRow("open", 0)},
@@ -111,5 +112,93 @@ func TestWalkOverWindowEqualRowsChooseOnlyRowsThatFit(t *testing.T) {
 	served, _, err := WalkChain(ctx, []backends.Backend{large, small}, "chat", stepAcquirer{adm}, nil, rules, attempt)
 	if err != nil || served == nil || served.Name != "large" || !reflect.DeepEqual(wired, []string{"large"}) {
 		t.Fatalf("served %v err %v wired %v, want the larger row once it is free", served, err, wired)
+	}
+}
+
+// peerChainRow is a ctx peer of window numCtx: a row the busy rule keeps
+// after a busy answer (failover.ReachPeer), and one that can answer busy.
+func peerChainRow(name string, numCtx int) backends.Backend {
+	b := ptChainRow(name, numCtx)
+	b.ProviderClass, b.Locality = backends.ProviderCtx, backends.LocalityLAN
+	return b
+}
+
+// The walk ends because no row left can take the prompt (the window floor
+// of K27, raised by a refusal or by the check before the call). That is the
+// prompt's fault only when no row of the chain could still serve it: each
+// row that serves the role has a known window at or below the floor, or
+// refused the prompt itself. A row of a larger or unknown window that
+// failed for another reason — busy, a 5xx, a dead connection — or that the
+// busy rule left out may take the prompt on a retry: the walk then ends as
+// one that ran out of rows (the busy refusal after a busy answer, else the
+// last attempt's error), never with a refusal of the prompt (#726 review).
+func TestWalkWindowEndAnswersAnOpenRow(t *testing.T) {
+	type want int
+	const (
+		wantOver  want = iota // ErrPromptOverWindow
+		wantBusy              // the peer-busy refusal (an admission error)
+		want503               // the last attempt's 503, wrapped
+		want400               // the refusal of the row that set the floor
+	)
+	busy := ptStep{err: busyPeerAnswer(4 * time.Second)}
+	k27 := ptRules // the window rule alone, no check before the call
+	cases := []struct {
+		name   string
+		rules  WalkRules
+		chain  []backends.Backend
+		script map[string]ptStep
+		calls  []string
+		want   want
+	}{
+		// The check before the call ends the walk.
+		{"a failed row of unknown window", overWindowRules(), []backends.Backend{ptChainRow("open", 0), ptChainRow("small", 1000)},
+			map[string]ptStep{"open": {status: 503}}, []string{"open"}, want503},
+		{"a failed row of a larger window", overWindowRules(), []backends.Backend{ptChainRow("wide", 5000), ptChainRow("small", 1000)},
+			map[string]ptStep{"wide": {status: 503}}, []string{"wide"}, want503},
+		{"a busy peer of unknown window", overWindowRules(), []backends.Backend{peerChainRow("peer", 0), peerChainRow("small", 1000)},
+			map[string]ptStep{"peer": busy}, []string{"peer"}, wantBusy},
+		{"a row the busy rule left out", overWindowRules(), []backends.Backend{peerChainRow("peer", 500), ptChainRow("far", 0), peerChainRow("small", 1000)},
+			map[string]ptStep{"peer": busy}, []string{"peer"}, wantBusy},
+		{"a busy peer the floor rules out", overWindowRules(), []backends.Backend{peerChainRow("peer", 500), peerChainRow("small", 1000)},
+			map[string]ptStep{"peer": busy}, []string{"peer"}, wantOver},
+		{"a row of unknown window that refused the prompt", overWindowRules(), []backends.Backend{ptChainRow("open", 0), ptChainRow("small", 1000)},
+			map[string]ptStep{"open": {status: 400}}, []string{"open"}, wantOver},
+		{"a row without a model for the role", overWindowRules(), []backends.Backend{ptChainRow("narrow", 500), {Name: "other", Host: "http://other.invalid:1", ModelMap: map[string]backends.ModelSpec{"embed": {Model: "e"}}}, ptChainRow("small", 1000)},
+			map[string]ptStep{"narrow": {status: 503}}, []string{"narrow"}, wantOver},
+		// A refusal ends the walk (K27).
+		{"K27: a busy peer of unknown window before the refusal", k27, []backends.Backend{peerChainRow("peer", 0), peerChainRow("spark", 262144), ptChainRow("cpu", 98304)},
+			map[string]ptStep{"peer": busy, "spark": {status: 400}}, []string{"peer", "spark"}, wantBusy},
+		{"K27: a failed row of a larger window before the refusal", k27, []backends.Backend{ptChainRow("wide", 500000), ptChainRow("spark", 262144)},
+			map[string]ptStep{"wide": {status: 503}, "spark": {status: 400}}, []string{"wide", "spark"}, want400},
+		{"K27: a busy peer the floor rules out", k27, []backends.Backend{peerChainRow("peer", 100000), peerChainRow("spark", 262144)},
+			map[string]ptStep{"peer": busy, "spark": {status: 400}}, []string{"peer", "spark"}, want400},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			w, served, _, err := ptRun(t, newPTAcquirer(t), c.chain, c.rules, c.script)
+			if served != nil || !reflect.DeepEqual(w.calls, c.calls) {
+				t.Fatalf("served %v calls %v, want no row served after %v", served, w.calls, c.calls)
+			}
+			var se *httpx.StatusError
+			over, peerBusy := errors.Is(err, ErrPromptOverWindow), IsAdmissionError(err) && errors.Is(err, dispatch.ErrPeerBusy)
+			switch c.want {
+			case wantOver:
+				if !over {
+					t.Fatalf("err = %v, want ErrPromptOverWindow: no row of the chain can take the prompt", err)
+				}
+			case wantBusy:
+				if !peerBusy || over {
+					t.Fatalf("err = %v, want the peer-busy refusal: the busy row may take the prompt once it has room", err)
+				}
+			case want503:
+				if over || !errors.As(err, &se) || se.Code != 503 {
+					t.Fatalf("err = %v, want the 503 of the failed row: it may take the prompt on a retry", err)
+				}
+			case want400:
+				if over || peerBusy || !errors.As(err, &se) || se.Code != 400 {
+					t.Fatalf("err = %v, want the 400 of the refusal", err)
+				}
+			}
+		})
 	}
 }

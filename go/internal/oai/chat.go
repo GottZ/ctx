@@ -1332,10 +1332,13 @@ func (c *chatCall) outcomeError(plan Plan, attempts []llm.ChainAttempt, err erro
 	}
 	if errors.Is(err, llm.ErrPromptOverWindow) {
 		// The window check before the call ended the walk (#721): the
-		// prompt cannot fit the row it would have called, nor a later one —
-		// the answer an upstream's refusal of the prompt gets. Without a
-		// wire attempt the request writes no row (book) and its reservation
-		// goes back (close: Abort).
+		// prompt cannot fit the row it would have called, nor any other row
+		// of the chain (llm.WalkChain, windowEnd) — the answer an upstream's
+		// refusal of the prompt gets. Without a wire attempt the request
+		// writes no row (book) and its reservation goes back (close: Abort);
+		// after one (a smaller row refused the prompt before the check) the
+		// row of that attempt is written and the reservation ends by the
+		// wire contact (book: endMeter), as after any refusal.
 		code, msg := contextLengthAnswer(c.alias, plan.Chain)
 		c.rec.Reason = code
 		c.reply(func(w http.ResponseWriter) { WriteCode(w, code, msg, false) })

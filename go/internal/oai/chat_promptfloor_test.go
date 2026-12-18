@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 	"testing"
@@ -83,6 +84,51 @@ func TestChatWindowCheckBeforeTheCall(t *testing.T) {
 		}
 		if small.hits.Load() != 0 || smaller.hits.Load() != 0 {
 			t.Fatalf("hits %d/%d, want no row called", small.hits.Load(), smaller.hits.Load())
+		}
+	})
+	t.Run("a failed row of unknown window before it: the failure is the answer", func(t *testing.T) {
+		// The row in front of the declaring one has no known window and
+		// failed with a 503: the prompt may fit it on a retry, so the walk
+		// ends as one that ran out of rows, not with a refusal of the prompt
+		// (#726 review).
+		open, engine := newUpstream(t, answerSGLang), newUpstream(t, answerSGLang)
+		open.setRespond(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusServiceUnavailable) })
+		r := newChatRig(t, []backends.Backend{floorRow(open, "open", 20, 0, false), floorRow(engine, "engine", 10, 1000, true)}, 4, 1)
+		a := r.post(t, wordsBody("chat", 1500))
+		if code, _, _ := a.envelope(t); code != oai.CodeUpstreamUnavailable {
+			t.Fatalf("%d %s, want upstream_unavailable (the open row may serve the prompt on a retry), not context_length_exceeded", a.status, a.body)
+		}
+		if open.hits.Load() != 1 || engine.hits.Load() != 0 {
+			t.Fatalf("hits open %d engine %d, want 1/0", open.hits.Load(), engine.hits.Load())
+		}
+	})
+	t.Run("after a refusal by a smaller row: the refusal's row stands", func(t *testing.T) {
+		// A wire attempt before the check: the smaller row refused the
+		// prompt (it sets the floor), the check passes the declaring row
+		// over, no row of the chain is left. The answer is the refusal of
+		// the prompt; the request's row carries the refused attempt, and
+		// its reservation ends by the wire contact (Keep), never a refund.
+		narrow, engine := newUpstream(t, answerSGLang), newUpstream(t, answerSGLang)
+		narrow.setRespond(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = io.WriteString(w, `{"error":{"message":"This model's maximum context length is 800 tokens."}}`)
+		})
+		r := newChatRig(t, []backends.Backend{floorRow(narrow, "narrow", 20, 800, false), floorRow(engine, "engine", 10, 1000, true)}, 4, 1)
+		a := r.post(t, wordsBody("chat", 1500))
+		if code, _, _ := a.envelope(t); a.status != http.StatusBadRequest || code != oai.CodeContextLengthExceeded {
+			t.Fatalf("%d %s, want 400 context_length_exceeded", a.status, a.body)
+		}
+		if narrow.hits.Load() != 1 || engine.hits.Load() != 0 {
+			t.Fatalf("hits narrow %d engine %d, want 1/0", narrow.hits.Load(), engine.hits.Load())
+		}
+		rows := r.rows.all()
+		if len(rows) != 1 || len(rows[0].Attempts) != 1 || rows[0].Attempts[0].Backend != "narrow" ||
+			rows[0].Err == nil || rows[0].Err.Code != oai.CodeContextLengthExceeded {
+			t.Fatalf("llmlog rows %+v, want one row with the refused attempt on narrow and context_length_exceeded", rows)
+		}
+		if ab, kp := r.limiter.aborts.Load(), r.limiter.keeps.Load(); ab != 0 || kp != 1 {
+			t.Fatalf("reservation aborts %d keeps %d, want 0/1: a request with wire contact is never refunded", ab, kp)
 		}
 	})
 	t.Run("without an alias context_length the chain's smallest window is named", func(t *testing.T) {
