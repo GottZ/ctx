@@ -207,16 +207,32 @@ var ErrArchiveScopePurged = errors.New("store: an unfiltered purge of the row's 
 func HoldArchiveScopes(ctx context.Context, tx pgx.Tx, scopes []string, start time.Time) error {
 	sorted := slices.Sorted(slices.Values(scopes))
 	sorted = slices.Compact(sorted)
+	// One round trip (HoldRunTenant's form): the gates, then the read in a
+	// statement of its own, whose snapshot is taken after every gate was
+	// granted.
+	b := &pgx.Batch{}
 	for _, sc := range sorted {
-		if _, err := tx.Exec(ctx, archiveScopeSharedSQL, sc); err != nil {
-			return fmt.Errorf("store: archive scope gate: %w", err)
+		b.Queue(archiveScopeSharedSQL, sc)
+	}
+	b.Queue(archiveScopePurgedSQL, sorted, start)
+	br := tx.SendBatch(ctx, b)
+	var lockErr error
+	for range sorted {
+		if _, err := br.Exec(); err != nil && lockErr == nil {
+			lockErr = err
 		}
 	}
 	var purged bool
-	if err := tx.QueryRow(ctx, archiveScopePurgedSQL, sorted, start).Scan(&purged); err != nil {
-		return fmt.Errorf("store: archive scope purged: %w", err)
-	}
-	if purged {
+	readErr := br.QueryRow().Scan(&purged)
+	closeErr := br.Close()
+	switch {
+	case lockErr != nil:
+		return fmt.Errorf("store: archive scope gate: %w", lockErr)
+	case readErr != nil:
+		return fmt.Errorf("store: archive scope purged: %w", readErr)
+	case closeErr != nil:
+		return fmt.Errorf("store: archive scope gate: %w", closeErr)
+	case purged:
 		return ErrArchiveScopePurged
 	}
 	return nil
