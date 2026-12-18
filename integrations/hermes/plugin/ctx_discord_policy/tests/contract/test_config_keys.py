@@ -315,6 +315,102 @@ def test_every_env_name_hermes_declares_for_a_platform_is_locked(hermes):
         assert [(f.path, f.kind) for f in found] == [(f"env:{name}", allowed.LOCKED)], name
 
 
+# One platform default in YAML spellings Hermes' catalog loader takes (the review bot's point 1 on PR #714 at 118a66f9:
+# the check looked for a raw line ``category: platform`` and parsed only entries that had one).
+CATALOG_SPELLINGS = {
+    "plain": "category: platform\n",
+    "quoted_key": '"category": platform\n',
+    "single_quoted_key_and_value": "'category': 'platform'\n",
+    "space_before_colon": "category : platform\n",
+    "anchor_and_alias": "kind_of: &kind platform\ncategory: *kind\n",
+    "hex_escape": 'category: "plat\\x66orm"\n',
+    "unicode_escape": 'category: "\\u0070latform"\n',
+    "escaped_line_break": 'category: "plat\\\n  form"\n',
+    "complex_key": "? category\n: platform\n",
+    "merge_key": "<<: {category: platform}\n",
+    "byte_order_mark_first_line": "\ufeffcategory: platform\n",
+    "flow_mapping": None,
+}
+
+
+def _catalog_entry(name: str, spelling: str) -> str:
+    env = f"{name.upper().replace('-', '_')}_KEY"
+    if spelling == "flow_mapping":
+        return (f"{{name: {name}, repo: 'https://example.invalid/{name}', sha: {'a' * 40}, tier: official, "
+                f"category: platform, default: true, capabilities: {{requires_env: [{env}]}}}}\n")
+    body = (f"name: {name}\nrepo: https://example.invalid/{name}\nsha: {'a' * 40}\ntier: official\ndefault: true\n"
+            f"capabilities:\n  requires_env: [{env}]\n")
+    text = CATALOG_SPELLINGS[spelling]
+    return text + body if text.startswith("\ufeff") else body + text
+
+
+def test_every_platform_default_hermes_catalog_loader_takes_has_its_env_names_locked(hermes, tmp_path, monkeypatch):
+    """The ``.env`` names of a catalog platform default (the gateway installs it into a profile that sets them,
+    ``hermes_cli/catalog_platforms.py``) as Hermes' own loader reads the entries (``plugin_catalog.load_catalog``:
+    parse, then ``entry_from_mapping``): in the shipped catalog, and in a catalog of one entry per YAML spelling that
+    loader takes. Each one Hermes loads as a platform default is one the check's reading finds and locks, also with
+    an operator's entry. Red before: the check parsed only entries with a raw line ``category: platform``."""
+    from hermes_cli.plugin_catalog import load_catalog
+
+    from dsp import hermes_api
+    from dsp.managed import allowed, restricted
+
+    shipped = {name for entry in load_catalog() if entry.category == "platform" and entry.default
+               for name in entry.capabilities.requires_env}
+    hermes.write_report("catalog-platform-default-env", {"shipped": sorted(shipped)})
+    assert shipped <= hermes_api.platform_env_names(), sorted(shipped - hermes_api.platform_env_names())
+    catalog = tmp_path / "plugin-catalog"
+    catalog.mkdir()
+    for spelling in CATALOG_SPELLINGS:
+        name = f"chat-{spelling.replace('_', '-')}"
+        (catalog / f"{name}.yaml").write_text(_catalog_entry(name, spelling), encoding="utf-8")
+    loaded = {entry.name: entry for entry in load_catalog(catalog)}
+    assert set(loaded) == {f"chat-{s.replace('_', '-')}" for s in CATALOG_SPELLINGS}, sorted(loaded)
+    monkeypatch.setattr(hermes_api, "project_root", lambda: tmp_path)      # the catalog above as Hermes' own
+    monkeypatch.delenv("HERMES_BUNDLED_PLUGINS", raising=False)
+    context = allowed.EnvContext(*restricted.env_categories())
+    for name, entry in sorted(loaded.items()):
+        assert entry.category == "platform" and entry.default, name          # Hermes: a platform default
+        assert entry.capabilities.requires_env, name
+        for env in entry.capabilities.requires_env:
+            found = allowed.env_findings({env: "x"}, context=context, unlocked=[f"env:{env}"])
+            assert [(f.path, f.kind) for f in found] == [(f"env:{env}", allowed.LOCKED)], (name, env)
+
+
+def test_a_shipped_platform_adapter_may_be_enabled_by_the_names_hermes_gives_it(hermes, tmp_path, monkeypatch):
+    """The ``plugins.enabled`` entries that name a platform adapter Hermes ships are its registry key and its
+    manifest's name, as Hermes parses the manifest (``plugins_manifest.parse_manifest_file``, under the ``platforms``
+    prefix): for every shipped one, and for manifests in other YAML spellings, the check allows exactly those."""
+    from hermes_cli.plugins_manifest import parse_manifest_file
+
+    from dsp import hermes_api
+    from dsp.managed import restricted
+
+    def hermes_names(root: Path) -> set[str]:
+        out: set[str] = set()
+        for folder in sorted(p for p in (root / "plugins" / "platforms").iterdir() if p.is_dir()):
+            manifest = hermes_api.plugin_manifest(folder)
+            parsed = parse_manifest_file(manifest, folder, "bundled", "platforms") if manifest else None
+            if parsed is not None:
+                out |= {getattr(parsed, "key", "") or f"platforms/{folder.name}", parsed.name}
+        return out
+
+    shipped = hermes_names(hermes.src)
+    assert shipped and shipped == restricted.bundled_platform_plugins(), \
+        sorted(shipped ^ restricted.bundled_platform_plugins())
+    root = tmp_path / "hermes"
+    for folder, text in (("quoted", '"name": quoted-platform\nkind: platform\n'),
+                         ("flow", "{name: flow-platform, kind: platform}\n"),
+                         ("escaped", 'name: "esc\\x61ped-platform"\n'),
+                         ("nameless", "kind: platform\n"),
+                         ("two_documents", "name: first-platform\n---\nname: second-platform\n")):
+        (root / "plugins" / "platforms" / folder).mkdir(parents=True)
+        (root / "plugins" / "platforms" / folder / "plugin.yaml").write_text(text, encoding="utf-8")
+    monkeypatch.setattr(hermes_api, "project_root", lambda: root)
+    monkeypatch.delenv("HERMES_BUNDLED_PLUGINS", raising=False)
+    assert restricted.bundled_platform_plugins() == hermes_names(root)
+
+
 def test_hermes_speech_providers_are_reviewed_and_count_only_where_the_running_hermes_ships_them(hermes):
     """The providers ``stt.provider``/``tts.provider`` may name are exactly the tested Hermes' built-in ones, without
     a command: each one is on the plugin's reviewed list (a provider a newer Hermes adds turns this red until it is

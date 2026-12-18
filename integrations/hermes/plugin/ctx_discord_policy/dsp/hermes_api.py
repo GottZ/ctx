@@ -43,6 +43,7 @@ import errno
 import os
 import re
 import stat
+import sys
 import time
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Optional
@@ -281,11 +282,21 @@ def keep_good_copy(home: os.PathLike | str) -> Optional[str]:
 
 
 def _yaml_mapping(data: bytes) -> Optional[dict[str, Any]]:
-    """``data`` parsed by Hermes' safe loader (``hermes_yaml.safe_load``, published plugin API) when it is a mapping,
-    else None (also when it does not parse, or is no UTF-8)."""
-    try:
-        from hermes_yaml import safe_load
+    """:func:`yaml_mapping`, as :func:`keep_good_copy` parses a file."""
+    return yaml_mapping(data)
 
+
+def yaml_mapping(data: bytes) -> Optional[dict[str, Any]]:
+    """``data`` as UTF-8 (a byte order mark dropped, as Hermes reads its YAML files) parsed by Hermes' safe loader
+    (``hermes_yaml.safe_load``, published plugin API; PyYAML's where Hermes is not importable, the plugin's unit tests)
+    when it is a mapping, else None (also when it does not parse, or is no UTF-8)."""
+    try:
+        try:
+            from hermes_yaml import safe_load
+        except ImportError:
+            import yaml  # type: ignore
+
+            safe_load = yaml.safe_load
         loaded = safe_load(data.decode("utf-8-sig"))
     except Exception:
         return None
@@ -570,18 +581,28 @@ def platform_env_names() -> frozenset[str]:
 
 # entry file -> (its signature, the .env names it contributes); one per file of Hermes' shipped catalog
 _CATALOG_ENV: dict[str, tuple[tuple[int, int, int, int], frozenset[str]]] = {}
-_PLATFORM_CATEGORY = re.compile(rb"(?m)^category:[ \t]*['\"]?platform['\"]?[ \t]*(#.*)?\r?$")
+# A catalog file whose parsed category can be ``platform``: it holds those eight characters followed by anything but
+# ``s``, or a backslash. A YAML scalar is ``platform`` only where its characters are written as they are (a plain or
+# quoted scalar, a block scalar, an anchor an alias repeats), which puts them in the file followed by a character that
+# is not part of the scalar (a following ``s`` would be: ``platforms`` is another value), or where an escape of a
+# double-quoted scalar writes one of them (``\x66``, ``\u0070``, a line break escaped away), which takes a backslash.
+# Line folding without an escape puts a space or a line break between two parts. Hermes reads the file as UTF-8, so the
+# characters are those bytes. This is no reading of the entry: it only spares parsing the files that cannot be one
+# (about 500 of the 3171 files of Hermes 1.0.5 and main pass it).
+_PLATFORM_CANDIDATE = re.compile(rb"platform(?!s)")
+# Hermes reads a catalog file whole, whatever its size (``plugin_catalog._read_yaml``); so does the plugin.
+_WHOLE_FILE = sys.maxsize
 
 
 def _catalog_platform_default_env(folder: Path) -> frozenset[str]:
     """``capabilities.requires_env`` of every entry of Hermes' shipped plugin catalog that is a platform default
-    (``category: platform``, ``default:`` set). The catalog holds thousands of files: each is read again only when its
-    signature changes (modification and change time, size, inode, as :func:`read_yaml_cached` keys it). A file
-    rewritten in place changes its change time (an operator's write, not only a replacement by rename, which changes
-    the inode and the folder), so the next call sees it, as Hermes' own reader of its catalog does
-    (``hermes_cli/plugin_catalog.py:_read_yaml``, keyed by each file's signature); the cost is one ``stat`` per file and
-    call (about 9 ms for 3171 files on Hermes 1.0.5). Only entries with a top-level ``category: platform`` line are
-    parsed. The files are the ones Hermes reads (``*.yaml`` of the folder, ``load_catalog``)."""
+    (category ``platform``, ``default:`` set), read from the entry as Hermes parses it (:func:`_catalog_entry_env`).
+    The catalog holds thousands of files: each is read again only when its signature changes (modification and change
+    time, size, inode, as :func:`read_yaml_cached` keys it). A file rewritten in place changes its change time (an
+    operator's write, not only a replacement by rename, which changes the inode and the folder), so the next call sees
+    it, as Hermes' own reader of its catalog does (``hermes_cli/plugin_catalog.py:_read_yaml``, keyed by each file's
+    signature); the cost is one ``stat`` per file and call (about 9 ms for 3171 files on Hermes 1.0.5). The files are
+    the ones Hermes reads (``*.yaml`` of the folder, ``load_catalog``)."""
     try:
         with os.scandir(folder) as found:
             entries = sorted(entry.path for entry in found if entry.name.endswith(".yaml"))
@@ -604,19 +625,27 @@ def _catalog_platform_default_env(folder: Path) -> frozenset[str]:
 
 
 def _catalog_entry_env(entry: Path) -> frozenset[str]:
-    """The ``.env`` names one catalog entry contributes to :func:`_catalog_platform_default_env`."""
+    """The ``.env`` names one catalog entry contributes to :func:`_catalog_platform_default_env`, read as Hermes reads
+    the entry: the whole file as UTF-8 (a byte order mark dropped) parsed by Hermes' YAML loader
+    (``plugin_catalog._read_yaml``; :func:`yaml_mapping`), whatever spelling the YAML uses (a quoted key, a flow
+    mapping, an anchor, an escape), and its fields taken from the parsed mapping as ``entry_from_mapping`` takes them:
+    the category ``str(category or "desktop")``, compared exactly, ``capabilities.requires_env`` as ``_str_list``
+    reads it (every text or number, as text; each also stripped, which can only add a name). Only a file that cannot
+    hold the category ``platform`` is left unparsed (:data:`_PLATFORM_CANDIDATE`). Opened without blocking, so a FIFO
+    in the folder cannot stall the caller (it contributes nothing)."""
     try:
-        if not _PLATFORM_CATEGORY.search(read_small(entry)):
-            return frozenset()
+        raw = read_small(entry, limit=_WHOLE_FILE)
     except (OSError, ValueError):
         return frozenset()
-    data = read_yaml_cached(entry, limit=SMALL_FILE_LIMIT) or {}
-    if str(data.get("category") or "").strip() != "platform" or not data.get("default"):
+    if not _PLATFORM_CANDIDATE.search(raw) and b"\\" not in raw:
+        return frozenset()
+    data = yaml_mapping(raw)
+    if data is None or str(data.get("category") or "desktop") != "platform" or not data.get("default"):
         return frozenset()
     capabilities = data.get("capabilities") if isinstance(data.get("capabilities"), dict) else {}
     required = capabilities.get("requires_env")
-    return frozenset(str(n).strip() for n in required if isinstance(n, str) and n.strip()) \
-        if isinstance(required, list) else frozenset()
+    names = [str(n) for n in required if isinstance(n, (str, int, float))] if isinstance(required, list) else []
+    return frozenset(n for name in names for n in (name, name.strip()) if n)
 
 
 class LeftCoreUnknown(RuntimeError):

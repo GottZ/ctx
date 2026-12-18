@@ -105,8 +105,13 @@ class ProfileCheck:
 
 
 def bundled_platform_plugins() -> frozenset[str]:
-    """Names (and keys) of the platform adapters Hermes ships (``plugins/platforms/<name>`` with a manifest,
-    ``hermes_api.plugin_manifest``: ``plugin.yaml``, else ``plugin.yml``)."""
+    """The entries of ``plugins.enabled`` that name a platform adapter Hermes ships (``plugins/platforms/<name>`` with a
+    manifest, ``hermes_api.plugin_manifest``: ``plugin.yaml``, else ``plugin.yml``), as Hermes names the plugin: its
+    registry key ``platforms/<name>`` and its manifest's ``name`` (the folder's name without one), read from the
+    manifest as Hermes parses it (``hermes_cli/plugins_manifest.py:parse_manifest_file``: the whole file, Hermes'
+    YAML loader, ``data.get("name", <folder>)``), whatever spelling the YAML uses. Hermes compares the entries exactly
+    (``plugin_identity.plugin_listed``). A manifest the plugin cannot read or parse as a mapping leaves the folder out:
+    Hermes loads no plugin from it either."""
     root = hermes_api.project_root()
     if root is None:
         return frozenset()
@@ -120,14 +125,15 @@ def bundled_platform_plugins() -> frozenset[str]:
         if manifest is None:
             continue
         try:
-            text = hermes_api.read_small(manifest).decode("utf-8")
+            data = hermes_api.yaml_mapping(hermes_api.read_small(manifest))
         except (OSError, ValueError):     # left out: its name is no platform adapter a member profile may enable
             continue
-        names.add(f"platforms/{manifest.parent.name}")
-        for line in text.splitlines():
-            if line.startswith("name:"):
-                names.add(line.split(":", 1)[1].strip().strip("\"'"))
-                break
+        if data is None:
+            continue
+        names.add(f"platforms/{folder.name}")
+        name = data.get("name", folder.name)
+        if isinstance(name, str):
+            names.add(name)
     return frozenset(n for n in names if n)
 
 

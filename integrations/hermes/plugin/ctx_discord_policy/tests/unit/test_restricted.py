@@ -1810,3 +1810,96 @@ def test_a_catalog_entry_rewritten_in_place_is_read_again(monkeypatch, tmp_path)
     assert "CHAT_KEY" in hermes_api.platform_env_names()
     entry.unlink()                                                                  # gone: its names go too
     assert "CHAT_KEY" not in hermes_api.platform_env_names()
+
+
+# The review bot's point 1 on PR #714 at 118a66f9: Hermes parses a catalog entry, then reads its category
+# (``plugin_catalog.load_catalog``, ``entry_from_mapping``); the plugin decided on a line of the raw text first. Every
+# spelling below is a platform default with CATALOG_KEY to Hermes (the contract test asks Hermes' own loader).
+CATALOG_SPELLINGS = {
+    "quoted_key": '"category": platform\n',
+    "single_quoted_key_and_value": "'category': 'platform'\n",
+    "space_before_colon": "category : platform\n",
+    "flow_mapping": None,                                       # the whole entry as one flow mapping
+    "anchor_and_alias": "kind_of: &kind platform\ncategory: *kind\n",
+    "hex_escape": 'category: "plat\\x66orm"\n',
+    "unicode_escape": 'category: "\\u0070latform"\n',
+    "escaped_line_break": 'category: "plat\\\n  form"\n',
+    "complex_key": "? category\n: platform\n",
+    "merge_key": "<<: {category: platform}\n",
+    "byte_order_mark_first_line": "\ufeffcategory: platform\n",
+}
+
+
+def _catalog_entry(spelling: str) -> str:
+    body = ("name: chatbot\nrepo: https://example.invalid/chatbot\nsha: " + "a" * 40 + "\ntier: official\n"
+            "default: true\ncapabilities:\n  requires_env: [CATALOG_KEY]\n")
+    if spelling == "flow_mapping":
+        return ("{name: chatbot, repo: 'https://example.invalid/chatbot', sha: " + "a" * 40 + ", tier: official, "
+                "category: platform, default: true, capabilities: {requires_env: [CATALOG_KEY]}}\n")
+    text = CATALOG_SPELLINGS[spelling]
+    return text + body if text.startswith("\ufeff") else body + text
+
+
+@pytest.mark.parametrize("spelling", sorted(CATALOG_SPELLINGS))
+def test_a_catalog_platform_default_is_read_from_the_parsed_entry_whatever_its_yaml_spelling(monkeypatch, tmp_path,
+                                                                                            spelling):
+    """Hermes reads the category from the parsed mapping, so ``"category": platform`` (or a flow mapping, an alias, an
+    escape, a merge key) is a platform default whose ``.env`` names the gateway installs it for; they are locked, also
+    where an ``env:`` entry allows them. Red before: a line ``category: platform`` was looked for in the raw text, the
+    entry was never parsed, and ``env:CATALOG_KEY`` let the name through."""
+    catalog = tmp_path / "plugin-catalog"
+    catalog.mkdir()
+    (catalog / "chatbot.yaml").write_text(_catalog_entry(spelling), encoding="utf-8")
+    monkeypatch.setattr(hermes_api, "project_root", lambda: tmp_path)
+    assert "CATALOG_KEY" in hermes_api.platform_env_names()
+    from dsp.managed import allowed
+
+    context = allowed.EnvContext(*restricted.env_categories())
+    found = allowed.env_findings({"CATALOG_KEY": "x"}, context=context, unlocked=["env:CATALOG_KEY"])
+    assert [(f.path, f.kind) for f in found] == [("env:CATALOG_KEY", allowed.LOCKED)], found
+
+
+@pytest.mark.parametrize("category", ["platforms", "Platform", " platform", "platform-x", "[platform]"])
+def test_a_catalog_entry_hermes_does_not_read_as_a_platform_contributes_no_names(monkeypatch, tmp_path, category):
+    """The category as Hermes compares it: exactly ``platform`` (``entry_from_mapping`` takes ``str(category or
+    "desktop")`` and drops an entry whose category is no catalog category)."""
+    catalog = tmp_path / "plugin-catalog"
+    catalog.mkdir()
+    entry = _catalog_entry("quoted_key").replace('"category": platform', f'"category": {json.dumps(category)}')
+    (catalog / "chatbot.yaml").write_text(entry, encoding="utf-8")
+    monkeypatch.setattr(hermes_api, "project_root", lambda: tmp_path)
+    assert "CATALOG_KEY" not in hermes_api.platform_env_names()
+
+
+def test_a_catalog_entry_names_its_env_as_hermes_lists_them(monkeypatch, tmp_path):
+    """``capabilities.requires_env`` as Hermes' ``_str_list`` reads it: every text or number, as text (each also
+    stripped); a mapping or a list in it names nothing."""
+    catalog = tmp_path / "plugin-catalog"
+    catalog.mkdir()
+    (catalog / "chatbot.yaml").write_text(
+        _catalog_entry("quoted_key").replace("[CATALOG_KEY]", "[CATALOG_KEY, ' SPACED_KEY ', 7, {a: b}, [c]]"),
+        encoding="utf-8")
+    monkeypatch.setattr(hermes_api, "project_root", lambda: tmp_path)
+    names = hermes_api.platform_env_names()
+    assert {"CATALOG_KEY", " SPACED_KEY ", "SPACED_KEY", "7"} <= names
+    assert not {"a", "b", "c"} & names
+
+
+def test_a_shipped_platform_plugin_is_named_by_its_parsed_manifest(monkeypatch, tmp_path):
+    """The names under which a member profile may enable a platform adapter Hermes ships: its key and its manifest's
+    ``name`` as Hermes parses the manifest (``parse_manifest_file``: ``data.get("name", <folder>)``), whatever the YAML
+    spelling. Red before: a line starting with ``name:`` was looked for in the raw text, so a quoted key, a flow
+    mapping or an escape gave no name (or the text of a line Hermes does not read as the name)."""
+    platforms = tmp_path / "plugins" / "platforms"
+    for folder, text in (("quoted", '"name": quoted-platform\nkind: platform\n'),
+                         ("flow", "{name: flow-platform, kind: platform}\n"),
+                         ("escaped", 'name: "esc\\x61ped-platform"\n'),
+                         ("nameless", "kind: platform\n"),
+                         ("indented", "kind: platform\nlabels:\nname: indented-platform\n"),
+                         ("two_documents", "name: first-platform\n---\nname: second-platform\n")):
+        (platforms / folder).mkdir(parents=True)
+        (platforms / folder / "plugin.yaml").write_text(text, encoding="utf-8")
+    monkeypatch.setattr(hermes_api, "project_root", lambda: tmp_path)
+    assert restricted.bundled_platform_plugins() == {
+        "platforms/quoted", "quoted-platform", "platforms/flow", "flow-platform", "platforms/escaped",
+        "escaped-platform", "platforms/nameless", "nameless", "platforms/indented", "indented-platform"}

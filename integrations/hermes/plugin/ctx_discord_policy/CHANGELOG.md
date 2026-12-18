@@ -92,6 +92,13 @@ Hermes main, 0.23.2 and 1.0.6 (executed).
   changed (modification and change time, size, inode), as Hermes reads its catalog, not only when the catalog
   folder's modification time changes: a file rewritten in place is seen at the next check. The cost is one `stat` per
   catalog file and check, about 9 ms for the 3171 files of Hermes 1.0.5.
+- An entry of Hermes' shipped catalog is read as Hermes reads it: the whole file parsed with Hermes' YAML loader, its
+  category taken from the parsed mapping. Before, the check parsed only an entry with a raw line `category:
+  platform`. Hermes loads `"category": platform`, a flow mapping, an alias or an escaped value as a platform default
+  all the same, and the `.env` names of such an entry were not locked: an `env:<NAME>` entry let them through. The
+  manifests of the platform plugins Hermes ships are parsed the same way for the names a member profile may enable
+  them by (a raw line `name:` was taken before). The first check of a process parses about 500 of the 3171 catalog
+  files of Hermes 1.0.5 (about 0.3 s, 0.2 s before); a file that cannot hold the category `platform` is not parsed.
 - The check reads four more names outside Hermes' published plugin API, all from `hermes_cli.left_core_migration`:
   `LEFT_CORE`, `feature_in_use`, `retired_platform_keys`, and its installer module `migrate` (the records it reads
   before it installs); the README lists them.
