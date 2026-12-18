@@ -1688,8 +1688,11 @@ def test_a_left_core_migration_that_cannot_answer_is_a_finding_that_names_the_ca
     elif break_it == "other_signature":
         module.feature_in_use = lambda row, home: True
     else:
-        def fails(row, home, process_env=False):
-            raise OSError("permission denied")
+        calls = []
+
+        def fails(row, home, process_env=False):            # its message changes from call to call
+            calls.append(1)
+            raise OSError(f"permission denied ({len(calls)})")
         module.feature_in_use = fails
     monkeypatch.setattr(restricted, "_LEFT_CORE_LOGGED", set(), raising=False)
     caplog.set_level(logging.ERROR, logger="ctx_discord_policy")
@@ -1713,15 +1716,19 @@ def test_a_shipped_platform_plugin_with_a_plugin_yml_manifest_counts_in_every_re
     for folder, files in (("xmpp", {"plugin.yml": "name: xmpp-platform\nrequires_env: [XMPP_JID]\n"
                                                   "optional_env:\n  - name: XMPP_HOST\n"}),
                           ("both", {"plugin.yaml": "name: both-platform\nrequires_env: [BOTH_YAML_KEY]\n",
-                                    "plugin.yml": "name: both-other\nrequires_env: [BOTH_YML_KEY]\n"})):
+                                    "plugin.yml": "name: both-other\nrequires_env: [BOTH_YML_KEY]\n"}),
+                          ("odd", {"plugin.yml": "name: odd-platform\nrequires_env: [ODD_KEY]\n"})):
         (platforms / folder).mkdir(parents=True)
         (platforms / folder / "__init__.py").write_text("", encoding="utf-8")
         for name, text in files.items():
             (platforms / folder / name).write_text(text, encoding="utf-8")
+    # plugin.yaml a folder beside a plugin.yml: Hermes finds the plugin and its platform by the folder that exists
+    # (and reads no name from it), but takes the declared .env names from the first regular file, plugin.yml
+    (platforms / "odd" / "plugin.yaml").mkdir()
     monkeypatch.setattr(hermes_api, "project_root", lambda: tmp_path)
-    assert hermes_api.bundled_platforms() == (frozenset({"xmpp", "both"}),
+    assert hermes_api.bundled_platforms() == (frozenset({"xmpp", "both", "odd"}),
                                               {"xmpp-platform": "xmpp", "both-platform": "both"})
-    assert hermes_api.platform_env_names() == {"XMPP_JID", "XMPP_HOST", "BOTH_YAML_KEY"}
+    assert hermes_api.platform_env_names() == {"XMPP_JID", "XMPP_HOST", "BOTH_YAML_KEY", "ODD_KEY"}
     assert restricted.bundled_platform_plugins() == {"platforms/xmpp", "xmpp-platform", "platforms/both",
                                                      "both-platform"}
     from dsp.managed import allowed
@@ -1731,6 +1738,8 @@ def test_a_shipped_platform_plugin_with_a_plugin_yml_manifest_counts_in_every_re
     assert [(f.path, f.kind) for f in found] == [("env:XMPP_HOST", allowed.LOCKED)], found
     assert hermes_api.plugin_manifest(platforms / "xmpp") == platforms / "xmpp" / "plugin.yml"
     assert hermes_api.plugin_manifest(platforms / "both") == platforms / "both" / "plugin.yaml"
+    assert hermes_api.plugin_manifest(platforms / "odd") == platforms / "odd" / "plugin.yaml"
+    assert hermes_api.plugin_manifest(platforms / "odd", regular=True) == platforms / "odd" / "plugin.yml"
 
 
 def test_hermes_platform_names_take_the_shipped_platform_plugins_by_folder_and_manifest_name(monkeypatch, tmp_path):
@@ -1785,17 +1794,19 @@ def test_a_catalog_entry_rewritten_in_place_is_read_again(monkeypatch, tmp_path)
     catalog = tmp_path / "plugin-catalog"
     catalog.mkdir()
     entry = catalog / "chatbot.yaml"
-    entry.write_text("name: chatbot\ncategory: platform\ncapabilities:\n  requires_env: [CHAT_KEY]\n",
+    entry.write_text("name: chatbot\ncategory: platform\ndefault: 0\ncapabilities:\n  requires_env: [CHAT_KEY]\n",
                      encoding="utf-8")
     (catalog / "other.yaml").write_text("name: other\ncategory: tools\n", encoding="utf-8")
     monkeypatch.setattr(hermes_api, "project_root", lambda: tmp_path)
     assert "CHAT_KEY" not in hermes_api.platform_env_names()                        # no default: never installed
     folder, file = catalog.stat(), entry.stat()
     with entry.open("r+", encoding="utf-8") as f:                                   # in place: same inode
-        f.write("name: chatbot\ncategory: platform\ndefault: '1'\ncapabilities:\n  requires_env: [CHAT_KEY]\n")
+        f.write("name: chatbot\ncategory: platform\ndefault: 1\ncapabilities:\n  requires_env: [CHAT_KEY]\n")
     os.utime(entry, ns=(file.st_atime_ns, file.st_mtime_ns))
     os.utime(catalog, ns=(folder.st_atime_ns, folder.st_mtime_ns))
-    assert catalog.stat().st_mtime_ns == folder.st_mtime_ns and entry.stat().st_ino == file.st_ino
+    now = entry.stat()                                        # only the change time tells the files apart
+    assert catalog.stat().st_mtime_ns == folder.st_mtime_ns
+    assert (now.st_ino, now.st_size, now.st_mtime_ns) == (file.st_ino, file.st_size, file.st_mtime_ns)
     assert "CHAT_KEY" in hermes_api.platform_env_names()
     entry.unlink()                                                                  # gone: its names go too
     assert "CHAT_KEY" not in hermes_api.platform_env_names()

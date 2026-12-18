@@ -530,7 +530,8 @@ LEFT_CORE_HINTS = {
     "github-copilot": "a Copilot provider in one of its model routes (model, fallbacks, auxiliary, delegation, moa, "
                       "cron, auth.json's active provider, HERMES_INFERENCE_PROVIDER) or a route at githubcopilot.com",
     "google": "a Gemini or Google provider in one of its model routes, a route at Gemini's own API, or a Google key in "
-              "its .env that Hermes picks by itself while model.provider names no provider: set model.provider",
+              "its .env that Hermes picks by itself while model.provider names no provider: set model.provider to the "
+              "main provider (not auto)",
     "singularity": "terminal.backend or TERMINAL_ENV singularity",
     "langfuse": "the plugin in plugins.enabled", "google-meet": "the plugin in plugins.enabled",
     "teams-pipeline": "the plugin in plugins.enabled",
@@ -549,7 +550,7 @@ def left_core_problems(home: Path) -> list[str]:
     try:
         found = hermes_api.left_core_installs(home)
     except hermes_api.LeftCoreUnknown as exc:
-        _log_left_core_unknown(exc)
+        _log_left_core_unknown(exc, home)
         cause = type(exc.cause).__name__
         if exc.api:
             return [f"Hermes cannot say whether it installs a plugin into the profile by itself: its left-core "
@@ -566,14 +567,15 @@ def left_core_problems(home: Path) -> list[str]:
             for plugin, label in found]
 
 
-_LEFT_CORE_LOGGED: set[tuple[bool, str, str]] = set()
+_LEFT_CORE_LOGGED: set[tuple[bool, str, str]] = set()   # (api, the cause's type, home)
 _LEFT_CORE_LOCK = threading.Lock()
 
 
-def _log_left_core_unknown(exc: hermes_api.LeftCoreUnknown) -> None:
-    """Log the failure behind a finding of :func:`left_core_problems` with its traceback, once per process, cause and
-    message: the check runs for every member profile at least every few seconds, and the finding repeats it."""
-    key = (exc.api, type(exc.cause).__name__, str(exc.cause)[:200])
+def _log_left_core_unknown(exc: hermes_api.LeftCoreUnknown, home: Path) -> None:
+    """Log the failure behind a finding of :func:`left_core_problems` with its traceback, once per process, cause, type
+    of exception and home (not by its message, which may change from call to call): the check runs for every member
+    profile at least every few seconds, and the finding repeats it."""
+    key = (exc.api, type(exc.cause).__name__, str(home))
     with _LEFT_CORE_LOCK:
         if key in _LEFT_CORE_LOGGED:
             return

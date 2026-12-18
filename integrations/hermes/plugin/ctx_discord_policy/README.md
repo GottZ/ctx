@@ -140,11 +140,11 @@ adds keeps member profiles closed until it is classified. A profile passes only 
   enables that plugin there at the next agent start (a member's turn included) and for every served profile at
   gateway start, before any check of the plugin runs, unless the home's `config.yaml` rules that out: the plugin was
   installed there once before, by this installer (`_left_core_installed`) or by Hermes' default installer
-  (`_default_plugins_installed`, which every profile Hermes 1.0 creates has for Google), or the home never ran the
-  feature in Hermes' core (its config is stamped at or above the version the feature left core at, for the few
-  features that have one). A plugin folder in the home, a failed install or `security.allow_lazy_installs` do not
-  count: each can change without the file. The check asks Hermes (`hermes_cli/left_core_migration`) and names each
-  feature it would install with what selects it;
+  (`_default_plugins_installed`, which a profile Hermes 1.0 created with its default plugins has for Google), or the
+  home never ran the feature in Hermes' core (for the few features with a version they left core at: a config stamped
+  at or above it, or for a Hermes Labs feature no stamp). A plugin folder in the home, a failed install or
+  `security.allow_lazy_installs` do not count: each can change without the file. The check asks Hermes
+  (`hermes_cli/left_core_migration`) and names each feature it would install with what selects it;
 - **the plugin itself runs there**: its copy is installed in the member profile's home (`plugins/ctx_discord_policy`
   with its `plugin.yaml` and `__init__.py`, as `hermes -p <profile> plugins install` places it, or a link to such a
   folder) and enabled there (`plugins.enabled` names it exactly as written, `plugins.disabled` does not), in the file
@@ -274,7 +274,8 @@ a timer of the version before stays silent once the new version's apply has run)
 the server), or under `plugins.isolation: host` (no listener, no timer). `status` says which holds: "on" only while
 the running gateway runs this version's check (its timer records version and process in `managed.json`), "on after
 the next gateway restart" when the gateway still runs an older version's, and "on from the next apply" before
-that; the gateway's log says once that it stands still while servers are let in and no apply of its version has run. Messages that arrive before the check still run with the lost
+that; the gateway's log says once that it stands still while servers are let in and no apply of its version has
+run. Messages that arrive before the check still run with the lost
 profile's settings, and where the lost profile is the general member profile, so does everyone else the catch-all
 route takes there (users on Hermes' allowlist, pairing, allowed bots): no member role lets them in. The
 last member role is not taken out where Hermes would then let everyone in (`allow_all_users`, allowed channels,
@@ -556,7 +557,8 @@ hermes -p <profile> plugins install GottZ/ctx/integrations/hermes/plugin/ctx_dis
 `--ref <commit>` (the full 40-character commit) installs one exact commit everywhere. Restart the gateway
 afterwards. After every update of the plugin, apply once and restart the gateway, also when nothing else changes:
 the check of "When a member profile loses the plugin" stays off until an apply of the installed version has run
-(`status` and the gateway's log say so). `hermes plugins install` (and `hermes plugins update`) also has a running gateway reload the profile's
+(`status` and the gateway's log say so). `hermes plugins install` (and `hermes plugins update`) also has a running
+gateway reload the profile's
 plugins at once (read: `hermes_cli/plugins_activation.py`, `gateway/run_plugin_rewire.py`): the plugin's hooks are
 active from then on, before the restart. The bot's platform handler (`/policy`, the message listener, the timer of
 "When a member profile loses the plugin") of a version installed into a running gateway starts with the restart:
@@ -658,10 +660,10 @@ only where it carries one of the following; each finding names the key or the fe
    `env:<NAME>` entry allowed it before.
 4. Anything Hermes counts as use of a feature that left its core (a Copilot or Gemini provider in a model route, a
    Spotify login in `auth.json`, `import-sync.json`, ...), where the profile's `config.yaml` does not rule out that
-   Hermes installs the feature's plugin (Hermes installs it once per home: a profile Hermes 1.0 created records
-   Google as installed, so a Google key or a Gemini side route there is no finding). Hermes would install that
-   plugin into the profile by itself. For a Google key Hermes picks by itself because no main provider is set,
-   set `model.provider`. If Hermes already installed such a plugin, its folder is a finding as well:
+   Hermes installs the feature's plugin (Hermes installs it once per home: a profile Hermes 1.0 created with its
+   default plugins records Google as installed, so a Google key or a Gemini side route there is no finding). Hermes
+   would install that plugin into the profile by itself. For a Google key Hermes picks by itself because no main
+   provider is set, set `model.provider` to the main provider (not `auto`). If Hermes already installed such a plugin, its folder is a finding as well:
    `hermes -p <profile> plugins remove <name>`.
 
 ## Upgrading from 4.2.2

@@ -41,8 +41,8 @@ a platform on or stand for a locked key.
   counts as used where the records its installer reads (`migrate.py:_pending`) do not rule the install out, also one
   a later Hermes moves out of its core. A record counts only where `_pending`'s code refers to it; otherwise, and
   where a read fails, the finding stays. A member profile as the plugin prepares it uses none (executed on Hermes
-  main). A profile Hermes 1.0 created has Google recorded by the default installer: a Google key without a pinned
-  main provider, or a Gemini side route, is no finding there, as under 4.2.3 (executed on 1.0.5: Hermes' installer
+  main). A profile Hermes 1.0 created with its default plugins has Google recorded by the default installer: a Google
+  key without a pinned main provider, or a Gemini side route, is no finding there, as under 4.2.3 (executed on 1.0.5: Hermes' installer
   installs nothing there).
 - **`.env` names that switch a platform on or stand for a locked key are locked.** Every name a platform plugin, a
   platform that left core or a default catalog platform declares is locked like a platform's credential, whatever
@@ -67,7 +67,8 @@ a key of a platform block that is not a reviewed setting, a platform the plugin 
 `gateway.<name>` block under another case or name, `browser.cloud_provider: camofox`, a toolset of a feature that
 left Hermes' core, one of the `.env` names above, or anything Hermes counts as use of such a feature where it would
 install the plugin (the finding names it with what selects it). Remove it from the member profile, then apply; for a
-Google key Hermes picks by itself because no main provider is set, set `model.provider`. If Hermes already installed
+Google key Hermes picks by itself because no main provider is set, set `model.provider` to the main provider (not
+`auto`). If Hermes already installed
 such a plugin, remove its folder too (`hermes -p <profile> plugins remove <name>`). A profile Hermes creates passes, on
 Hermes main, 0.23.2 and 1.0.6 (executed).
 
@@ -90,7 +91,7 @@ Hermes main, 0.23.2 and 1.0.6 (executed).
 - The `.env` names of Hermes' default catalog platforms are read again for each catalog file whose signature
   changed (modification and change time, size, inode), as Hermes reads its catalog, not only when the catalog
   folder's modification time changes: a file rewritten in place is seen at the next check. The cost is one `stat` per
-  catalog file and check, about 8 ms for the 3171 files of Hermes 1.0.5.
+  catalog file and check, about 9 ms for the 3171 files of Hermes 1.0.5.
 - The check reads four more names outside Hermes' published plugin API, all from `hermes_cli.left_core_migration`:
   `LEFT_CORE`, `feature_in_use`, `retired_platform_keys`, and its installer module `migrate` (the records it reads
   before it installs); the README lists them.

@@ -10,9 +10,10 @@ direct message per check, and the next apply lets the members in again once the 
 
 Narrow on purpose: only a lost second line withdraws (:func:`lost_second_line`); any other finding of the check
 is the copy in the member profile's business. Nothing happens before an apply of the running plugin version has
-completed (``ledger.armed``; the gateway's log says so once, :func:`_tell_idle`), while the setting ``withdraw_on_lost_second_line`` is off, under
-``plugins.isolation: host`` (no platform handler: no listener, no timer), in a package-managed Hermes (nothing is
-written there; the report says so), or for a server :func:`skip` names.
+completed (``ledger.armed``; the gateway's log says so once, :func:`_tell_idle`), while the setting
+``withdraw_on_lost_second_line`` is off, under ``plugins.isolation: host`` (no platform handler: no listener, no
+timer), in a package-managed Hermes (nothing is written there; the report says so), or for a server :func:`skip`
+names.
 
 Who asks for a check: the bot profile's timer (:func:`start`, every :data:`INTERVAL` seconds, in its own thread,
 started by the platform handler when the bot connects), and :func:`nudge` (the platform handler when the bot

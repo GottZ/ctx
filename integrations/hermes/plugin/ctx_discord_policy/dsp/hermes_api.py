@@ -31,8 +31,8 @@ which Hermes installs into a home that uses one, and the platforms among them), 
 file it parses as the active home and falls back to when the file breaks; nothing else of Hermes' backups is
 touched).
 
-Nothing here assigns to a Hermes object, wraps a Hermes function or reads a private attribute of one (of
-``_pending`` only the names its code refers to are read, :func:`_left_core_ruled_out`).
+Nothing here assigns to a Hermes object or wraps a Hermes function. Private names of Hermes are read only where
+listed above (of ``_pending`` only the names its code refers to, :func:`_left_core_ruled_out`; it is never called).
 """
 
 from __future__ import annotations
@@ -580,7 +580,7 @@ def _catalog_platform_default_env(folder: Path) -> frozenset[str]:
     rewritten in place changes its change time (an operator's write, not only a replacement by rename, which changes
     the inode and the folder), so the next call sees it, as Hermes' own reader of its catalog does
     (``hermes_cli/plugin_catalog.py:_read_yaml``, keyed by each file's signature); the cost is one ``stat`` per file and
-    call (about 8 ms for 3171 files on Hermes 1.0.5). Only entries with a top-level ``category: platform`` line are
+    call (about 9 ms for 3171 files on Hermes 1.0.5). Only entries with a top-level ``category: platform`` line are
     parsed. The files are the ones Hermes reads (``*.yaml`` of the folder, ``load_catalog``)."""
     try:
         with os.scandir(folder) as found:

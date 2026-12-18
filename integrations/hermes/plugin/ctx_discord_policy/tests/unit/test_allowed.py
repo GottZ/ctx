@@ -883,7 +883,7 @@ def test_a_toolset_hermes_reads_as_use_of_a_left_core_feature_is_refused(name, r
 # Text Hermes reads as a list of toolsets (hermes_cli/toolset_validation.py:parse_platform_toolsets_value, 1.0.4 to
 # main: ast.literal_eval of text starting with "["): adjacent literals are joined, escapes decoded.
 SPOTIFY_AS_HERMES_READS_IT = ['["spot" "ify"]', r'["\x73potify"]', r'["\u0073potify"]', "['spot' 'ify', 'web']",
-                              '[u"spotify"]', '["""spotify"""]']
+                              '[u"spotify"]', '["""spotify"""]', ' ["spot" "ify"]', '\n\t["spot" "ify"] ']
 
 
 @pytest.mark.parametrize("text", SPOTIFY_AS_HERMES_READS_IT)
@@ -893,7 +893,7 @@ def test_a_toolset_list_saved_as_text_is_read_as_hermes_reads_it(text):
     allows (red before: the name-like parts were "spot" and "ify", "x73potify", "u0073potify": no finding)."""
     import ast
 
-    assert "spotify" in ast.literal_eval(text)                  # what Hermes' parser reads
+    assert "spotify" in ast.literal_eval(text.strip())          # what Hermes' parser reads (it strips the text)
     config = base(platform_toolsets={"telegram": text})
     found = findings(config, context=CTX, unlocked=["platform_toolsets.telegram", "platform_toolsets"])
     assert paths(found) == [("platform_toolsets.telegram", LOCKED)] and "spotify" in found[0].text, found
