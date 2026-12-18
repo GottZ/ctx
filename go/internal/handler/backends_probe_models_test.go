@@ -334,3 +334,45 @@ func TestBackendTestModelsSendsTheRefusedChatOnce(t *testing.T) {
 		t.Errorf("window = %+v, want not_loaded", got.Window)
 	}
 }
+
+// #704 review, point C: a server whose base URL answers 404 at its root —
+// vLLM (FastAPI, no "/" route), a llama.cpp server built or started without
+// its web UI — and serves /v1/chat/completions. The generic row's
+// reachability GET reads the 404 as unreachable; probe "models" still sends
+// the model requests, and a request that succeeds makes the row reachable,
+// with the root's status kept in checks. A host that does not answer at all
+// is asked nothing more.
+func TestBackendTestModelsRunsWhenTheRootAnswersWithAStatus(t *testing.T) {
+	vllm := newModelStandIn(t, "openai", []string{"qwen3"}, nil)
+	vllm.rootStatus = http.StatusNotFound
+	vllm.maxModelLen["qwen3"] = 32768
+	bp := standInPool(chatRow("served", vllm.URL(), backends.ProtocolOpenAI, "qwen3"),
+		chatRow("unserved", vllm.URL(), backends.ProtocolOpenAI, "other"))
+
+	got := probeManage(t, bp, nil, map[string]any{"action": "backend-test", "id": "served", "data": map[string]any{"probe": "models"}})
+	if !got.Reachable || got.Checks["base_url"] != "error: status 404" || len(got.Models) != 1 || got.Models[0].Check != "ok" {
+		t.Errorf("served model behind a 404 root: %+v, want reachable with the model ok and the root's status kept", got)
+	}
+	if got.Window == nil || got.Window.Tokens != 32768 {
+		t.Errorf("window = %+v, want the server's 32768", got.Window)
+	}
+
+	got = probeManage(t, bp, nil, map[string]any{"action": "backend-test", "id": "unserved", "data": map[string]any{"probe": "models"}})
+	if got.Reachable || len(got.Models) != 1 || got.Models[0].Check == "ok" || got.Models[0].Served == nil || *got.Models[0].Served {
+		t.Errorf("unserved model behind a 404 root: %+v, want the failed request named as not served", got)
+	}
+
+	// The plain reachability test reads the root as before.
+	if got = probeManage(t, bp, nil, map[string]any{"action": "backend-test", "id": "served"}); got.Reachable || got.Models != nil {
+		t.Errorf("plain test: %+v, want the root's verdict alone", got)
+	}
+
+	dead := httptest.NewServer(http.NotFoundHandler())
+	deadURL := dead.URL
+	dead.Close()
+	got = probeManage(t, standInPool(chatRow("dead", deadURL, backends.ProtocolOpenAI, "qwen3")), nil,
+		map[string]any{"action": "backend-test", "id": "dead", "data": map[string]any{"probe": "models"}})
+	if got.Reachable || len(got.Models) != 0 || got.Checks["base_url"] != "error: unreachable" {
+		t.Errorf("dead host: %+v, want unreachable and no model request", got)
+	}
+}

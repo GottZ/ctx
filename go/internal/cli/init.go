@@ -757,7 +757,10 @@ func probeSeedRoles(c *Client, rows []backendRow) backendsOutcome {
 			parts = append(parts, fmt.Sprintf("%s: %s (unprobed)", want.label, row.Name))
 			hints = append(hints, fmt.Sprintf("%s could not be probed: %s", row.Name, firstLine(err)))
 			worse(backendsUnverified)
-		case !res.Reachable:
+		case !res.Reachable && res.modelFor(want.role) == nil:
+			// No model was probed: the base URL did not answer. A model
+			// request that failed on a host whose root answers 404 (vLLM) is
+			// named below, by the request (#704 review).
 			parts = append(parts, fmt.Sprintf("%s: %s (unreachable)", want.label, row.Name))
 			hints = append(hints, deadRowHint(row))
 			worse(backendsBroken)

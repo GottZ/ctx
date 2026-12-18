@@ -462,6 +462,30 @@ func TestRunInitIsNotReadyOverAPoolThatCannotAnswer(t *testing.T) {
 	}
 }
 
+// #704 review, point C: a row whose base URL answers 404 at its root (vLLM)
+// is reachable=false, but its model request was sent and answered. init names
+// the request — here a model the server does not serve — not a dead host.
+func TestInitBackendsStepNamesTheModelBehindARootThatAnswers404(t *testing.T) {
+	rows := []map[string]any{
+		{"id": "id-chat", "name": "chat-primary", "scope": "_global", "enabled": true, "num_ctx": 32768,
+			"base_url": "http://vllm:8000", "roles": []string{"synthesis", "chat"}},
+		{"id": "id-embed", "name": "embed-primary", "scope": "_global", "enabled": true,
+			"base_url": "http://gpu:8081", "roles": []string{"embed"}},
+	}
+	m := newInitMock(t, serverAdmin, rows)
+	m.reachable["id-embed"] = true
+	served := false
+	m.models = map[string][]map[string]any{"id-chat": {{"model": "qwen3", "roles": []string{"synthesis", "chat"},
+		"check": "error: bad_request", "served": served, "served_models": []string{"Qwen4-35B-A3B"}}}}
+	ask, _ := scriptedAsk(nil, "")
+	var outcome backendsOutcome
+	out := captureStdout(t, func() { outcome = runBackendsStep(m.client(), ask) })
+	if outcome != backendsBroken || !strings.Contains(out, "chat: chat-primary (model qwen3 not served)") ||
+		!strings.Contains(out, "it serves: Qwen4-35B-A3B") || strings.Contains(out, "(unreachable)") {
+		t.Errorf("outcome %v:\n%s", outcome, out)
+	}
+}
+
 // A second synthesis row of the chain without a window: the budget refuses
 // the whole chain, so init names it although the head serves.
 func TestInitBackendsStepNamesAChainRowWithoutAWindow(t *testing.T) {

@@ -439,6 +439,11 @@ func (m *initMock) manage(w http.ResponseWriter, r *http.Request) {
 			writeMockJSON(w, map[string]any{"success": true, "probe": "window", "model": "the-model", "window": window})
 		case "models":
 			answer := map[string]any{"success": true, "reachable": ok, "latency_ms": 1}
+			if !ok && m.models[req.ID] != nil {
+				// A base URL that answers 404 at its root: the server still
+				// sends the model requests (#704 review).
+				answer["models"] = m.models[req.ID]
+			}
 			if ok {
 				models := m.models[req.ID]
 				if models == nil && row != nil {

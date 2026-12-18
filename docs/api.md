@@ -596,7 +596,11 @@ row resolves for its roles, the smallest real request: a chat of one token for
 `synthesis`, `translate`, `chat`, `digest`, `dream` and `classify` (the call
 `probe:"chat"` makes; on an `ollama` row bounded at 90 s, since Ollama loads a
 model on its first request), the embedding of one word for `embed` and
-`dream-embed` (the call a query makes). The answer keeps every field of the
+`dream-embed` (the call a query makes). The requests go out also when the base
+URL answers with an HTTP error, as a vLLM server does at its root (`404`, and a
+llama.cpp server without its web UI likewise): only a host that does not answer
+skips them, and a request that succeeds makes the row `reachable` while
+`checks.base_url` keeps the root's status. The answer keeps every field of the
 reachability test (`checks` also gets `model_<m>` per chat model, as with
 `probe:"chat"`) and adds `models`: `[{model, kind, roles, check}]`, `check` `ok`
 or `error: <class>` (an answer ctx cannot store names its reason, e.g. a vector

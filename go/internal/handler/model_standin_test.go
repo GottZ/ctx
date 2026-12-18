@@ -38,6 +38,10 @@ type modelStandIn struct {
 	// requireKey, when set, answers 401 to every request without
 	// "Authorization: Bearer <requireKey>", as a keyed engine does.
 	requireKey string
+	// rootStatus, when set, is the status of GET / — a vLLM server answers
+	// 404 there (FastAPI, no route), as does a llama.cpp server without its
+	// web UI.
+	rootStatus int
 
 	mu       sync.Mutex
 	loaded   map[string]bool
@@ -209,6 +213,11 @@ func (m *modelStandIn) route(w http.ResponseWriter, r *http.Request) {
 		standInWrite(w, map[string]any{"data": []map[string]any{{"index": 0, "embedding": standInVector()}},
 			"usage": map[string]any{"prompt_tokens": 1}})
 	case "ollama GET /", "openai GET /":
+		if m.rootStatus != 0 {
+			w.WriteHeader(m.rootStatus)
+			_, _ = w.Write([]byte(`{"detail":"Not Found"}`))
+			return
+		}
 		_, _ = w.Write([]byte(`{}`))
 	default:
 		w.WriteHeader(http.StatusNotFound)

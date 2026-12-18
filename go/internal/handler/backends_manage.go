@@ -1046,9 +1046,15 @@ func (h *ManageHandler) handleBackendTest(w http.ResponseWriter, r *http.Request
 		// The admin's principal derives from ctx inside Acquire (MW4,
 		// design/03 §4.1.1) — ctx is the authenticated request context.
 		probeChat(ctx, h.admitter, b, checks)
-	case reachable && spec.Probe == probeModels:
-		// One real request per model of the row, and its window (#701).
+	case spec.Probe == probeModels && (reachable || baseURLAnswered(checks)):
+		// One real request per model of the row, and its window (#701). A
+		// base URL that answers with an HTTP error is a host that answers: a
+		// vLLM server, or a llama.cpp server without its web UI, answers 404
+		// at its root and serves /v1/chat/completions (#704 review). Only a
+		// host that does not answer at all skips the requests, and a model
+		// request that succeeds makes the row reachable.
 		models, window = h.probeModelsOf(ctx, b, checks)
+		reachable = reachable || slices.ContainsFunc(models, func(m modelCheck) bool { return m.Check == "ok" })
 	}
 
 	result := map[string]any{
@@ -1256,7 +1262,7 @@ func probeBackendURL(ctx context.Context, b *backends.Backend, checks map[string
 		return true
 	}
 	if resp.StatusCode >= 400 {
-		checks["base_url"] = fmt.Sprintf("error: status %d", resp.StatusCode)
+		checks["base_url"] = fmt.Sprintf(baseURLStatusError+"%d", resp.StatusCode)
 		return false
 	}
 	checks["base_url"] = "ok"
@@ -1274,6 +1280,18 @@ func probeBackendURL(ctx context.Context, b *backends.Backend, checks map[string
 		checks["auth"] = "ok"
 	}
 	return true
+}
+
+// baseURLStatusError prefixes checks["base_url"] when the base URL answered
+// with an HTTP status probeBackendURL does not count as reachable (400 and
+// above, but 401/403).
+const baseURLStatusError = "error: status "
+
+// baseURLAnswered reports whether probeBackendURL got such an answer: the
+// host answers, at least on the path probed — probe "models" then still asks
+// the model requests (handleBackendTest).
+func baseURLAnswered(checks map[string]string) bool {
+	return strings.HasPrefix(checks["base_url"], baseURLStatusError)
 }
 
 // probeChat runs the 1-token connectivity chat under a dispatch lease (MW3,
