@@ -21,11 +21,16 @@ type translateInputs struct {
 }
 
 // temporalInputs are the inputs of the temporal normalisation: the system
-// prompt is fmt.Sprintf(temporalPromptTemplate, buildCalendar(Now)), the
-// user prompt the query as it is.
+// prompt is fmt.Sprintf(temporalPromptTemplate, buildCalendar(Now in Zone)),
+// the user prompt the query as it is. Zone is the name of Now's location
+// (query.timezone, time.LoadLocation): JSON keeps Now's offset, not its
+// zone, and buildCalendar's AddDate steps over a change of the zone's
+// offset by the zone's rules — a reading a week before such a change at
+// midnight renders another calendar at the fixed offset (#716).
 type temporalInputs struct {
 	Query string    `json:"query"`
 	Now   time.Time `json:"now"`
+	Zone  string    `json:"zone"`
 }
 
 // classifyInputs are the inputs of buildClassifyUser (the system prompt is
@@ -41,7 +46,8 @@ type classifyInputs struct {
 // and per rendering — "" for the body, else the variant's name — the
 // sources its budget pass kept and their cut. The body's text is the one
 // the call's prompt identity names (selectSystemPrompt), a variant's the
-// one its name does (synthesisVariants).
+// one its name does (synthesisVariants). Now needs no zone: the builder
+// only formats its date, which the offset JSON keeps decides.
 type synthesisInputs struct {
 	Query         string                        `json:"query"`
 	TemporalDates []TemporalDate                `json:"temporal_dates,omitempty"`
