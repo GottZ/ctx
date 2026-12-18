@@ -222,6 +222,11 @@ func (f *failFirst) TraceQueryEnd(ctx context.Context, c *pgx.Conn, d pgx.TraceQ
 // not read writes no archive row at all: its inputs hold counts of the scope
 // that no block anchors, both tenants listed.
 func TestArchivePipelineDailySynthesisOwnerUnreadScopeGivenAway(t *testing.T) {
+	// A window of its own around the test (the report's shared core with
+	// explicit bounds): the fixture's decision and B's block written during
+	// the reads both lie in it, whatever the hour.
+	from := time.Now().Add(-time.Hour)
+	to := from.Add(2 * time.Hour)
 	ctx, pool, a, b := aplSetup(t)
 	w := aplBackend(t, aplCompletion("Ein Link, ein Block.", "stop"))
 	r := aplRouter(t, ctx, pool, w.srv.URL)
@@ -257,12 +262,9 @@ func TestArchivePipelineDailySynthesisOwnerUnreadScopeGivenAway(t *testing.T) {
 	}
 	defer traced.Close()
 
-	// A window around now (the backfill's form: [day-1 03:00, day 03:00)
-	// UTC), so B's block written during the reads is a block of the day.
-	day := time.Now().UTC().Add(-3 * time.Hour).Add(24 * time.Hour)
 	// The report's own write after the call may fail on the scope's new
 	// owner; the archive is what this test reads.
-	_, _ = GenerateDailyReportFor(ctx, traced, r, aplScopeA1, day)
+	_, _ = generateDailyReportWindow(ctx, traced, r, aplScopeA1, from, to, from.UTC().Format("2006-01-02"), false, false)
 	aplSettle(t, ctx, pool, rec)
 	if !owner.failed.Load() || !hookRan(after) {
 		t.Fatalf("premise: the owner read failed %v, the scope changed hands %v", owner.failed.Load(), hookRan(after))
