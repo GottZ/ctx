@@ -2,9 +2,12 @@ package dream
 
 import (
 	"context"
+	"errors"
+	"log/slog"
 	"slices"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/GottZ/ctx/internal/backends"
@@ -209,6 +212,12 @@ func dailyReportOwner(ctx context.Context, pool *pgxpool.Pool, scope string) con
 	var tenant string
 	if err := pool.QueryRow(lctx, `SELECT tenant_id::text FROM context_tenant_scopes WHERE scope = $1`, scope).Scan(&tenant); err != nil {
 		tenant = ""
+		// A scope of no tenant is a state; a failed read loses a row the
+		// archive would have kept (counted as skipped_tenant), so say why.
+		if !errors.Is(err, pgx.ErrNoRows) && callarchive.Enabled() {
+			slog.Warn("dream: the daily report's scope tenant could not be read; its call writes no archive row",
+				"scope", scope, "error", err)
+		}
 	}
 	return callarchive.WithOwner(ctx, callarchive.Owner{Tenant: tenant, HomeScope: scope})
 }
