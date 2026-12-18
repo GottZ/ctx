@@ -369,6 +369,40 @@ func (b *Backend) ForeignLoadProbe() string {
 	return ""
 }
 
+// promptFloorKey is the metadata slot that lets the /v1 gateway refuse a
+// prompt that cannot fit the row's window (num_ctx) before it calls the row:
+// the value names a counter whose count of the prompt's text is a proven
+// lower bound of the row's own token count. Metadata, for the score_domain
+// reason: a property of the engine behind the row, not a wire-merge field,
+// and no migration.
+const promptFloorKey = "prompt_floor"
+
+// PromptFloorWordDigitSplit declares an engine whose tokenizer is a
+// byte-level BPE that never puts two ASCII letters with an ASCII non-letter
+// between them into one token, gives every ASCII digit a token of its own and
+// writes its special tokens as <…> (no whitespace inside), and whose chat
+// template renders the text of system, developer, user and tool messages into
+// the prompt as it was sent. The Qwen 2 to 4 tokenizers are of this kind (a
+// pre-tokenizer that splits letters, single digits and punctuation apart);
+// tokenizers that keep up to three digits in one token (cl100k, o200k,
+// Llama 3) or that have no such pre-tokenizer (SentencePiece) are not. The
+// counter lives in the gateway (oai.promptFloor).
+const PromptFloorWordDigitSplit = "word_digit_split"
+
+// promptFloorKinds is every known counter, sorted.
+var promptFloorKinds = []string{PromptFloorWordDigitSplit}
+
+// PromptFloor resolves the row's prompt counter: the metadata value when it
+// is a known kind, "" otherwise (no check before the call). An unknown stored
+// value resolves to "" rather than to a guess; ValidateBackend refuses it at
+// write time.
+func (b *Backend) PromptFloor() string {
+	if v, ok := b.Metadata[promptFloorKey].(string); ok && slices.Contains(promptFloorKinds, v) {
+		return v
+	}
+	return ""
+}
+
 // TimeoutFor resolves the per-role timeout override, falling back to def.
 func (b *Backend) TimeoutFor(role string, def time.Duration) time.Duration {
 	if secs, ok := b.Timeouts[role]; ok && secs > 0 {

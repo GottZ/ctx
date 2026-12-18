@@ -856,3 +856,37 @@ func TestValidateDispatchExternalLimits(t *testing.T) {
 		}
 	}
 }
+
+// TestValidatePromptFloor (#721): metadata.prompt_floor must name a known
+// counter (a typo would switch the gateway's window check off silently);
+// any scope may carry it.
+func TestValidatePromptFloor(t *testing.T) {
+	for _, scope := range []string{GlobalScope, "acme"} {
+		b := validBackend()
+		b.Scope = scope
+		b.Host = "https://gpu.example.com"
+		b.Metadata = map[string]any{"prompt_floor": "word_digit_split"}
+		if _, errs := ValidateBackend(&b); fieldHit(errs, "metadata.prompt_floor") {
+			t.Errorf("scope %s: prompt_floor=word_digit_split rejected: %+v", scope, errs)
+		}
+		if got := b.PromptFloor(); got != PromptFloorWordDigitSplit {
+			t.Errorf("scope %s: PromptFloor() = %q", scope, got)
+		}
+	}
+	for _, bad := range []any{"cl100k", "", 1, nil, map[string]any{"kind": "word_digit_split"}} {
+		b := validBackend()
+		b.Metadata = map[string]any{"prompt_floor": bad}
+		_, errs := ValidateBackend(&b)
+		if !fieldHit(errs, "metadata.prompt_floor") {
+			t.Errorf("prompt_floor=%#v passed, want a FieldError", bad)
+		}
+		for _, e := range errs {
+			if e.Field == "metadata.prompt_floor" && e.Message != "must be one of: word_digit_split" {
+				t.Errorf("prompt_floor=%#v refused with %q, want the known kinds named", bad, e.Message)
+			}
+		}
+		if b.PromptFloor() != "" {
+			t.Errorf("prompt_floor=%#v resolves to %q, want no check", bad, b.PromptFloor())
+		}
+	}
+}

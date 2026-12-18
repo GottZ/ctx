@@ -1008,7 +1008,11 @@ func (c *chatCall) walk(chain []backends.Backend, spec llm.UpstreamSpec) {
 	defer stop()
 
 	var st walkState
-	rules := llm.WalkRules{WindowRule: true, AllowedClasses: c.d.Planner.AllowedClasses(), Timeout: c.attemptTimeout}
+	// The window check before the call (#721, promptfloor.go): a row whose
+	// declared counter proves the prompt over its window is passed over as
+	// if it had refused it.
+	floors := &promptFloors{messages: c.req.messages}
+	rules := llm.WalkRules{WindowRule: true, AllowedClasses: c.d.Planner.AllowedClasses(), Timeout: c.attemptTimeout, OverWindow: floors.over}
 	// The turns of one conversation home on one of equal rows (prefix cache,
 	// balance.md §2.4); the key is the walk's only, never sent upstream.
 	walkCtx := c.ctx
@@ -1325,6 +1329,17 @@ func (c *chatCall) outcomeError(plan Plan, attempts []llm.ChainAttempt, err erro
 		}
 		c.admissionRefused(err, waited, c.wired.Load())
 		return chatOutcome{finish: llmlog.FinishError, redacted: &llmlog.RedactedErr{Class: "admission", Code: c.rec.Reason}}
+	}
+	if errors.Is(err, llm.ErrPromptOverWindow) {
+		// The window check before the call ended the walk (#721): the
+		// prompt cannot fit the row it would have called, nor a later one —
+		// the answer an upstream's refusal of the prompt gets. Without a
+		// wire attempt the request writes no row (book) and its reservation
+		// goes back (close: Abort).
+		code, msg := contextLengthAnswer(c.alias, plan.Chain)
+		c.rec.Reason = code
+		c.reply(func(w http.ResponseWriter) { WriteCode(w, code, msg, false) })
+		return chatOutcome{finish: llmlog.FinishError, redacted: &llmlog.RedactedErr{Class: backends.ClassBadRequest.String(), Code: code}}
 	}
 	if len(attempts) == 0 {
 		// The walk ended without one wire attempt and without an admission
