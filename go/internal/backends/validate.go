@@ -274,8 +274,8 @@ func validateForeignLoadProbe(b *Backend) []FieldError {
 		return []FieldError{{"metadata.foreign_load_probe",
 			"foreign load probing observes the GPU host and is reserved to _global (server-admin) backends"}}
 	}
-	if v, isStr := raw.(string); !isStr || v != ForeignLoadProbeSGLang {
-		return []FieldError{{"metadata.foreign_load_probe", "must be one of: sglang"}}
+	if v, isStr := raw.(string); !isStr || !slices.Contains(foreignLoadProbeKinds, v) {
+		return []FieldError{{"metadata.foreign_load_probe", "must be one of: " + strings.Join(foreignLoadProbeKinds, ", ")}}
 	}
 	return nil
 }

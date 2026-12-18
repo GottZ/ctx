@@ -16,6 +16,7 @@ package backends
 import (
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 	"time"
 )
@@ -333,11 +334,23 @@ func (b *Backend) ScoreDomain() string {
 // server operator, not a wire-merge field, and no migration.
 const foreignLoadProbeKey = "foreign_load_probe"
 
-// ForeignLoadProbeSGLang is the one probe kind today: an SGLang engine
-// (sglang:num_running_reqs, sglang:http_requests_active,
-// sglang:http_responses_total — the vocabulary lives in the status
-// collector's profile table).
-const ForeignLoadProbeSGLang = "sglang"
+// The probe kinds, each named after the /metrics vocabulary the detector reads
+// (the families themselves live in the status collector's profile table):
+//
+//   - ForeignLoadProbeSGLang: an SGLang engine (sglang:num_running_reqs,
+//     sglang:http_requests_active, sglang:http_responses_total, by endpoint).
+//   - ForeignLoadProbeQ4Batch: an engine that exposes the q4_batch family
+//     (q4_batch:active_requests, q4_batch:waiting_requests,
+//     q4_batch:completed_requests_total, without an endpoint label) next to
+//     vLLM-style token counters that carry no request gauge.
+const (
+	ForeignLoadProbeSGLang  = "sglang"
+	ForeignLoadProbeQ4Batch = "q4_batch"
+)
+
+// foreignLoadProbeKinds is every known kind, sorted: the one list the
+// resolution and the write-time validation (and its message) read.
+var foreignLoadProbeKinds = []string{ForeignLoadProbeQ4Batch, ForeignLoadProbeSGLang}
 
 // ForeignLoadProbe resolves the probe kind of the row: the metadata value when
 // it is a known kind AND the row is server-shared ('_global', or an unscoped
@@ -350,7 +363,7 @@ func (b *Backend) ForeignLoadProbe() string {
 	if b.EgressGuarded() {
 		return ""
 	}
-	if v, ok := b.Metadata[foreignLoadProbeKey].(string); ok && v == ForeignLoadProbeSGLang {
+	if v, ok := b.Metadata[foreignLoadProbeKey].(string); ok && slices.Contains(foreignLoadProbeKinds, v) {
 		return v
 	}
 	return ""

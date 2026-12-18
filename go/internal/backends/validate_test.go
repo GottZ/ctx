@@ -739,13 +739,35 @@ func TestTenantBackendDeniedLiteralIP(t *testing.T) {
 // foreign_load_probe turns the status collector's /metrics pull on for the
 // row's origin. It is a server-admin observation of the GPU host, so it is
 // legal on a '_global' row only — a tenant row carrying it is a FieldError
-// (422), as is any value outside the probe vocabulary ({sglang}).
+// (422), as is any value outside the probe vocabulary ({q4_batch, sglang}),
+// and the refusal names every known kind (#721).
 func TestValidateForeignLoadProbe(t *testing.T) {
+	for _, kind := range []string{"sglang", "q4_batch"} {
+		b := validBackend()
+		b.Scope = GlobalScope
+		b.Metadata = map[string]any{"foreign_load_probe": kind}
+		if _, errs := ValidateBackend(&b); fieldHit(errs, "metadata.foreign_load_probe") {
+			t.Errorf("_global row with foreign_load_probe=%s rejected: %+v", kind, errs)
+		}
+		if got := b.ForeignLoadProbe(); got != kind {
+			t.Errorf("_global row with foreign_load_probe=%s resolves to %q", kind, got)
+		}
+	}
 	b := validBackend()
 	b.Scope = GlobalScope
-	b.Metadata = map[string]any{"foreign_load_probe": "sglang"}
-	if _, errs := ValidateBackend(&b); fieldHit(errs, "metadata.foreign_load_probe") {
-		t.Errorf("_global row with foreign_load_probe=sglang rejected: %+v", errs)
+	b.Metadata = map[string]any{"foreign_load_probe": "vllm"}
+	_, errs := ValidateBackend(&b)
+	found := false
+	for _, e := range errs {
+		if e.Field == "metadata.foreign_load_probe" {
+			found = true
+			if e.Message != "must be one of: q4_batch, sglang" {
+				t.Errorf("unknown kind refused with %q, want every known kind named", e.Message)
+			}
+		}
+	}
+	if !found {
+		t.Errorf("foreign_load_probe=vllm passed, want a FieldError naming the known kinds")
 	}
 
 	b = validBackend()
