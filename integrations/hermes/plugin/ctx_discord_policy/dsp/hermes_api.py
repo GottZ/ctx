@@ -883,6 +883,12 @@ def home_paths(home: Path) -> list[Path]:
     plugins = home / "plugins"
     folders = sorted(name for name, is_dir in _listing(plugins, budget, plugins) if is_dir)
     paths += [plugins / name / manifest for name in folders for manifest in MANIFESTS]
+    # Hermes also reads the manifests of platform plugins under plugins/platforms/ of the home, as its resolver lists the
+    # platforms' toolsets (hermes_cli/config.py:_platform_manifest_paths; the second review of this round)
+    if "platforms" in folders:
+        platforms = plugins / "platforms"
+        found = sorted(name for name, is_dir in _listing(platforms, budget, platforms) if is_dir)
+        paths += [platforms / name / manifest for name in found for manifest in MANIFESTS]
     return paths + _skill_files(home / "skills", budget)
 
 
@@ -1024,7 +1030,7 @@ def _unreadable(paths: list[Path], whole: Any) -> list[tuple[Path, str]]:
             out.append((path, next((what for test, what in _KINDS if test(mode)), "no regular file")))
         elif info.st_size > SMALL_FILE_LIMIT and whole(path):
             out.append((path, TOO_LARGE))
-        elif os.path.islink(path) and whole(path) and _virtual(path):
+        elif whole(path) and _virtual(path):
             out.append((path, VIRTUAL))
     return out
 
@@ -1035,7 +1041,7 @@ _VIRTUAL_ROOTS = ("/proc", "/sys", "/dev")
 
 
 def _virtual(path: Path) -> bool:
-    """Whether ``path`` resolves (links followed) into :data:`_VIRTUAL_ROOTS`."""
+    """Whether ``path`` resolves (every link on the way followed, a folder above it too) into :data:`_VIRTUAL_ROOTS`."""
     try:
         real = os.path.realpath(path)
     except (OSError, ValueError):
@@ -1064,7 +1070,7 @@ def _beyond(paths: list[Path], whole: Any, config: Optional[Path], plugins: Opti
                     return [(path, TOO_MUCH)]
     parsed = 0
     for path in paths:
-        if path == config or (plugins is not None and path.name in MANIFESTS and path.parent.parent == plugins):
+        if path == config or (plugins is not None and path.name in MANIFESTS and plugins in path.parents):
             front = False
         elif path.name in SKILL_INDEX_FILES:
             front = True
@@ -1074,6 +1080,9 @@ def _beyond(paths: list[Path], whole: Any, config: Optional[Path], plugins: Opti
             text = read_small(path).decode("utf-8-sig", errors="replace")
         except (OSError, ValueError):
             continue                     # not there, or named above
+        # line ends as Hermes reads the file (``Path.read_text``: universal newlines), so the frontmatter's fence is found
+        # where Hermes finds it (the second review of this round: a SKILL.md with only CR line ends hid it)
+        text = text.replace("\r\n", "\n").replace("\r", "\n")
         if front:
             end = re.search(r"\n---\s*\n", text[3:]) if text.startswith("---") else None
             if end is None:
@@ -1109,6 +1118,10 @@ def _yaml_shape(text: str) -> Optional[str]:
     counted each time it stands (each mapping, list, key and item counts), or holds itself (an alias inside its own
     anchor); else None, also for text that does not parse (Hermes' load fails on it too, and other findings name that).
     Counted from the parser's events, in one pass: the size of an anchored node is known when it ends."""
+    # The pure reader refuses a whole text with one character YAML calls not printable before its first event, where
+    # Hermes' loader, written in C, reads on and parses the nesting before it (the second review of this round): such
+    # characters are read as spaces here, which changes no collection.
+    text = _NOT_PRINTABLE.sub(" ", text)
     anchors: dict[Any, int] = {}
     stack: list[list[Any]] = []      # [values so far, anchor] of each open collection
     total = 0
@@ -1144,8 +1157,26 @@ def _yaml_shape(text: str) -> Optional[str]:
                 if total > HOME_VALUES:
                     return TOO_MANY_VALUES
     except Exception:
-        return None
+        # The parser stopped where Hermes' loader, written in C, may read on: closed by the count of what can open a
+        # collection, which bounds the nesting (a text this parser cannot read holds no real profile's settings).
+        opening = text.count("[") + text.count("{") + text.count("- ") + text.count("? ")
+        return TOO_NESTED if opening > 10 * HOME_YAML_DEPTH else None
     return None
+
+
+# Characters YAML 1.1 does not take as printable (ruamel's and PyYAML's ``Reader.NON_PRINTABLE``).
+_NOT_PRINTABLE = re.compile("[^\x09\x0A\x0D\x20-\x7E\x85\xA0-\uD7FF\uE000-\uFFFD\U00010000-\U0010FFFF]")
+
+
+def config_unreadable(home: Path) -> list[tuple[Path, str]]:
+    """:func:`home_unreadable` for ``config.yaml`` of ``home`` alone (no regular file, too large, a link into
+    :data:`_VIRTUAL_ROOTS`, YAML nested too deep or expanding too far): for a reader of only that file, such as the
+    withdrawal's timer, before it has Hermes' reader parse it."""
+    path = config_path(home)
+
+    def whole(_path: Path) -> bool:
+        return True
+    return _unreadable([path], whole) or _beyond([path], whole, path, None)
 
 
 def shown(path: Any) -> str:

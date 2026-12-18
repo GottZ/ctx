@@ -896,7 +896,11 @@ def test_every_file_of_the_member_home_the_whole_check_opens_is_looked_at_first(
     _edit_member_config(w, lambda doc: doc.update(WEIXIN_WAITING))
     for name, text in ((".env", "HASS_TOKEN=\nXAI_API_KEY=\n"), ("auth.json", "{}"), ("gateway.json", "{}"),
                        ("cron/jobs.json", '{"jobs": []}'), ("weixin/accounts/acc.json", "{}"), ("import-sync.json", "{}"),
-                       ("skills/notes/SKILL.md", "---\nname: notes\ndescription: d\n---\nbody\n")):
+                       ("skills/notes/SKILL.md", "---\nname: notes\ndescription: d\n---\nbody\n"),
+                       # Hermes' resolver also reads platform manifests under the home's plugins/platforms/ (the second
+                       # review of the fourth round), and a skin a later Hermes might read
+                       ("plugins/platforms/xmpp/plugin.yaml", "name: xmpp\nkind: platform\n"),
+                       ("plugins/platforms/xmpp/__init__.py", ""), ("skins/plain.yaml", "name: plain\n")):
         (home / name).parent.mkdir(parents=True, exist_ok=True)
         (home / name).write_text(text, encoding="utf-8")
     opened: list[str] = []

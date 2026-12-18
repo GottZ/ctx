@@ -464,7 +464,7 @@ def test_the_timer_does_not_read_a_member_config_larger_than_the_check_reads(wor
     assert withdraw.lost_second_line("members", world.root) is None
     path.write_text("# " + "x" * hermes_api.SMALL_FILE_LIMIT + "\n" + text, encoding="utf-8")
     why = withdraw.lost_second_line("members", world.root)
-    assert why == "its config.yaml is larger than 1048576 bytes, more than the check reads", why
+    assert why == "its config.yaml cannot be read (too large), more than the check reads", why
 
 
 def test_the_settings_page_reads_nothing_of_a_home_the_check_does_not_ask_hermes_about(world, monkeypatch):
@@ -690,3 +690,48 @@ def test_a_file_hermes_reads_whole_that_a_link_takes_into_proc_sys_or_dev_is_a_f
         (home / "skills" / "s" / "references").mkdir(parents=True)
         (home / "skills" / "s" / "references" / "x.md").symlink_to(target)
         assert hermes_api.home_unreadable(home) == []
+
+
+# ── the second independent review of this round (at 7bf32e34) ──────────────────────────────────────────
+
+@pytest.mark.parametrize("trick", ["a control character", "CR line ends", "plugins/platforms", "a directive"])
+def test_yaml_the_look_could_not_read_before_is_still_named_before_any_c_parser_sees_it(world, monkeypatch, trick):
+    """The second review: (1) one character YAML calls not printable anywhere in a document made the pure reader
+    refuse it whole before its first event, so the look saw nothing, while Hermes' C loader reads on and ends the process
+    in the nesting; (2) a SKILL.md with only CR line ends hid its frontmatter from the look, which Hermes finds after
+    its universal newlines; (3) Hermes also parses ``plugins/platforms/<name>/plugin.yaml`` of the home, which the look
+    did not list; and a document the pure parser cannot read at all is bounded by what can open a collection. Each is
+    named now, and no C parser sees it. Red before: no finding, or the simulated C parser ended the test."""
+    _c_loader(monkeypatch)
+    home = world.home("members")
+    deep = "[" * 50_000 + "]" * 50_000
+    if trick == "a control character":
+        path, text = home / "config.yaml", (home / "config.yaml").read_text(encoding="utf-8") + f"x: {deep}\n# \x01\n"
+    elif trick == "CR line ends":
+        path, text = home / "skills" / "notes" / "SKILL.md", f"---\rname: notes\rx: {deep}\r---\rbody\r"
+    elif trick == "plugins/platforms":
+        path, text = home / "plugins" / "platforms" / "xmpp" / "plugin.yaml", f"name: xmpp\nkind: platform\nx: {deep}\n"
+    else:
+        path, text = home / "config.yaml", f"%YAML 1.3\n---\nx: {deep}\n"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(text.encode("utf-8"))
+    result = _in_time(lambda: manage.check_member_profile("members", world.root))
+    assert result.problems == (restricted._blocked_text(path, hermes_api.TOO_NESTED, ""),), result.problems
+
+
+def test_the_timer_hands_hermes_reader_no_config_it_would_not_end_on(world, monkeypatch):
+    """The second review (4): the withdrawal's timer reads a let-in server's member ``config.yaml`` with Hermes' reader,
+    whose loader is written in C, every 30 s: a file nested too deep ended the process there (executed on 3.11 with
+    Hermes' loader; on 3.14 a stack overflow error). It counts now as a file the timer cannot read; Hermes' reader is
+    not run on it."""
+    from dsp.managed import withdraw
+
+    _c_loader(monkeypatch)
+    read = []
+    real = hermes_api.read_config_raw
+    monkeypatch.setattr(hermes_api, "read_config_raw", lambda home: (read.append(home), real(home))[1])
+    path = world.home("members") / "config.yaml"
+    path.write_text(path.read_text(encoding="utf-8") + "x: " + DEEP + "\n", encoding="utf-8")
+    why = withdraw.lost_second_line("members", world.root)
+    assert why == "its config.yaml cannot be read (nested too deep), more than the check reads", why
+    assert read == []

@@ -92,8 +92,11 @@ def lost_second_line(profile: str, root: Optional[Path] = None) -> Optional[str]
         path = hermes_api.config_path(home)
         if not path.is_file():
             return "its config.yaml is missing"
-        if path.stat().st_size > hermes_api.SMALL_FILE_LIMIT:     # Hermes' reader reads it whole, every interval
-            return f"its config.yaml is larger than {hermes_api.SMALL_FILE_LIMIT} bytes, more than the check reads"
+        # Hermes' reader reads it whole and parses it with a loader written in C, every interval: what the check would
+        # not hand it (too large, nested too deep, aliases expanding too far) counts as a file it cannot read
+        unsafe = hermes_api.config_unreadable(home)
+        if unsafe:
+            return f"its config.yaml cannot be read ({unsafe[0][1]}), more than the check reads"
         doc = hermes_api.read_config_raw(home)
     except (OSError, hermes_api.ConfigNotWritable) as exc:
         return f"its config.yaml cannot be read ({exc})"
