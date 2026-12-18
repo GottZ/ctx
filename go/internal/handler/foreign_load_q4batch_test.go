@@ -230,4 +230,19 @@ func TestForeignLoadTargetsConflictingKinds(t *testing.T) {
 	if p := fetchForeignLoad(context.Background(), got[0], time.Second); p.errText != "probe kinds differ on this origin" {
 		t.Fatalf("probe of a conflicting target = %q, want the conflict named and no request", p.errText)
 	}
+	// Both rows keyed by a reference that does not resolve: the target is a
+	// conflict and its Bearer is unresolved. The conflict is named first —
+	// fixing the key alone would leave a probe that cannot read the body.
+	keyed := func(id, kind string) backends.Backend {
+		b := row(id, kind)
+		b.APIKeyRef = "secret:engine"
+		return b
+	}
+	both := foreignLoadTargets([]backends.Backend{keyed("a", "sglang"), keyed("b", "q4_batch")}, nil)
+	if len(both) != 1 || !both[0].conflict || !both[0].unresolvedRef {
+		t.Fatalf("two kinds, unresolved key: %+v, want one target with both marks", both)
+	}
+	if p := fetchForeignLoad(context.Background(), both[0], time.Second); p.errText != "probe kinds differ on this origin" {
+		t.Fatalf("probe of a conflicting target with an unresolved key = %q, want the conflict named first", p.errText)
+	}
 }

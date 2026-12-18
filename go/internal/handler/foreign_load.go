@@ -829,15 +829,17 @@ func (d *foreignLoadDetector) section() *[]foreignLoadRow {
 
 // fetchForeignLoad is one GET <origin>/metrics under the probe timeout.
 func fetchForeignLoad(ctx context.Context, t foreignLoadTarget, timeout time.Duration) foreignLoadProbe {
+	// The conflict comes first: with it no key and no kind would let the
+	// probe read the body, so it is the fault to name.
+	if t.conflict {
+		return foreignLoadProbe{errText: "probe kinds differ on this origin"}
+	}
 	prof, ok := foreignLoadProfiles[t.kind]
 	if !ok {
 		return foreignLoadProbe{errText: "unknown probe kind"}
 	}
 	if t.unresolvedRef {
 		return foreignLoadProbe{errText: "api_key_ref unresolved"}
-	}
-	if t.conflict {
-		return foreignLoadProbe{errText: "probe kinds differ on this origin"}
 	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
