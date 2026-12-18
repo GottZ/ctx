@@ -4,8 +4,10 @@ package dream
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/jackc/pgx/v5"
@@ -13,6 +15,7 @@ import (
 
 	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/blocktype"
+	"github.com/GottZ/ctx/internal/callarchive"
 	"github.com/GottZ/ctx/internal/callarchive/record"
 	"github.com/GottZ/ctx/internal/store"
 )
@@ -114,4 +117,62 @@ func hookRan(a *afterQuery) bool {
 	ran := true
 	a.once.Do(func() { ran = false })
 	return ran
+}
+
+// TestArchivePipelineDailySynthesisArchiveSwitchedOnWhileTheReportReads (#716
+// round 2, independent review F4): archive.record is hot. It is switched on
+// while the report reads its scope's data; the call goes out after it, so its
+// row is written, and on a day without a new block only the owner anchors
+// it. The owner is read whether the archive records or not.
+func TestArchivePipelineDailySynthesisArchiveSwitchedOnWhileTheReportReads(t *testing.T) {
+	ctx, pool, a, _ := aplSetup(t)
+	w := aplBackend(t, aplCompletion("Ein Link.", "stop"))
+	r := aplRouter(t, ctx, pool, w.srv.URL)
+	src := aplBlock(t, ctx, pool, r, aplScopeA1, "Notiz Router", "Inhalt.", backends.SensInternal)
+	dst := aplBlock(t, ctx, pool, r, aplScopeA1, "Notiz Embedding", "Inhalt.", backends.SensInternal)
+	if n, err := WriteLinks(ctx, pool, blocktype.NewRegistry().Snapshot(), src.ID, aplScopeA1, 1,
+		[]Link{{TargetID: dst.ID, Relationship: "topical", Confidence: 0.9}}); err != nil || n != 1 {
+		t.Fatalf("WriteLinks: %d, %v", n, err)
+	}
+	for _, id := range []string{src.ID, dst.ID} {
+		if _, err := store.DeleteBlock(ctx, pool, id, []string{aplScopeA1}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var on atomic.Bool
+	pol := aplPolicy(a, "dream-daily-synthesis")
+	rec := record.New(record.Options{Pool: pool, Version: "test", Policy: func() record.Policy {
+		p := pol
+		p.Record = on.Load()
+		return p
+	}})
+	record.Install(rec)
+	callarchive.SetEnabled(on.Load)
+	t.Cleanup(func() {
+		record.Install(nil)
+		callarchive.SetEnabled(nil)
+	})
+
+	cfg := pool.Config()
+	cfg.ConnConfig.Tracer = &afterQuery{match: "FROM context_dream_links", do: func() { on.Store(true) }}
+	traced, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer traced.Close()
+
+	if _, err := GenerateDailyReport(ctx, traced, r, aplScopeA1); err != nil {
+		t.Fatalf("GenerateDailyReport: %v", err)
+	}
+	aplSettle(t, ctx, pool, rec)
+	if sent, _ := w.calls(); len(sent) != 1 {
+		t.Fatalf("the backend got %d calls, want 1", len(sent))
+	}
+	rows := aplRows(t, ctx, pool)
+	if len(rows) != 1 {
+		t.Fatalf("archive rows = %d, want 1 (stats %+v)", len(rows), rec.Stats())
+	}
+	if len(rows[0].blockIDs) != 0 || !slices.Equal(rows[0].scopes, []string{aplScopeA1}) {
+		t.Errorf("row scopes %v block_ids %v, want the report's scope and no block", rows[0].scopes, rows[0].blockIDs)
+	}
 }

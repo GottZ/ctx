@@ -317,8 +317,9 @@ func generateDailyReportWindow(ctx context.Context, pool *pgxpool.Pool, r *Route
 	// tenant deleted in between and the scope's name given to another
 	// tenant would make the next owner the home of the deleted tenant's
 	// counts; read first, the writer finds the scope changed hands and
-	// writes no row (#716). One lookup per report while the archive
-	// records, on a day without activity too; nothing while it does not.
+	// writes no row (#716). One indexed lookup per report, on a day without
+	// activity too, whether the archive records or not (archive.record is
+	// hot).
 	ctx = dailyReportOwner(ctx, pool, scope)
 	decisions, err := fetchDailyDecisions(ctx, pool, scope, from, to, evictionGate)
 	if err != nil {

@@ -192,12 +192,12 @@ type dailyInputs struct {
 // (callarchive.Call.Anchored; the writer checks that the scope still
 // belongs to that tenant). The report calls it before its first read of
 // the scope's data, so a scope that changes hands during the reads writes
-// no row (#716). A scope of no tenant, or a failed read, leaves ctx as it
-// is: the call records only through the blocks it shows.
+// no row (#716). It reads whether the archive records or not:
+// archive.record is hot, and a report whose call starts after it was
+// switched on must not go without its anchor (one indexed read per report).
+// A scope of no tenant, or a failed read, leaves ctx as it is: the call
+// records only through the blocks it shows.
 func dailyReportOwner(ctx context.Context, pool *pgxpool.Pool, scope string) context.Context {
-	if !callarchive.Enabled() {
-		return ctx
-	}
 	// Bounded: a slow read costs the report at most this, and then only
 	// the anchor (the call goes on as it would without the archive).
 	lctx, cancel := context.WithTimeout(ctx, dailyOwnerTimeout)
