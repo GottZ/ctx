@@ -18,6 +18,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/GottZ/ctx/internal/backends"
+	"github.com/GottZ/ctx/internal/derived"
 	"github.com/GottZ/ctx/internal/dispatch"
 	"github.com/GottZ/ctx/internal/distillsource"
 	"github.com/GottZ/ctx/internal/promptguard"
@@ -340,6 +341,52 @@ func TestDistillCutChunkStaysInItsRoom(t *testing.T) {
 		}
 		if n := utf8.RuneCountInString(c.system) + utf8.RuneCountInString(c.user); n > promptguard.BudgetDistill {
 			t.Errorf("%s: the rendered prompt has %d runes, budget %d", c.name, n, promptguard.BudgetDistill)
+		}
+	}
+
+	// #722, point 2: a chunk that will be cut needs room for one admissible
+	// quote BESIDE the marker. Two chunks; the budget pass leaves the second
+	// a room of its markup plus `space` runes. For space 32 to 46 a cut chunk
+	// would keep 17 to 31 runes of text, too short for any quote (G2), so it
+	// is left out and counted dropped; from 47 on it is rendered with at least
+	// one quote's text and counted truncated. A chunk of `space` runes that
+	// fits whole stays in: its floor is one quote, without the marker.
+	for space := derived.MinQuoteRunes; space <= derived.MinQuoteRunes+utf8.RuneCountInString(redact.Truncated); space++ {
+		items := dvItems(2, 1000)
+		attrs := func(i int) []promptguard.Attr {
+			return []promptguard.Attr{{Name: "block", Value: strconv.Itoa(i + 1)}, {Name: "chunk", Value: strconv.Itoa(items[i].Origin.ChunkIndex)}}
+		}
+		m0 := utf8.RuneCountInString(promptguard.Wrap(dvNonce, distillWrapKind, "", attrs(0)...))
+		m1 := utf8.RuneCountInString(promptguard.Wrap(dvNonce, distillWrapKind, "", attrs(1)...))
+		rule := utf8.RuneCountInString(distillSystemPrompt + promptguard.CanonicalRule())
+		// Assemble takes over = total - budget from the last part, leaving it
+		// m1 + space: the first chunk's length sets that.
+		items[0].Text = dvItems(1, promptguard.BudgetDistill-space-rule-2*len("\n\n")-m0-m1)[0].Text
+		_, _, shown, rep, err := distillBuildPromptWith(items, distillSystemPrompt, dvNonce)
+		if err != nil {
+			t.Fatalf("space %d: %v", space, err)
+		}
+		if room := drChunkRooms(rep)[1]; room != m1+space {
+			t.Fatalf("space %d: the second chunk got a room of %d, want %d — the fixture measures nothing", space, room, m1+space)
+		}
+		text, ok := shown.text[distillChunkKey{block: "2", chunk: items[1].Origin.ChunkIndex}]
+		kept := utf8.RuneCountInString(strings.TrimSuffix(text, redact.Truncated))
+		switch {
+		case space < derived.MinQuoteRunes+utf8.RuneCountInString(redact.Truncated) && (ok || rep.Dropped != 1 || rep.Truncated != 0):
+			t.Errorf("space %d: the cut chunk is rendered %v with %d runes of text beside the marker, below one quote (%d); report %d dropped, %d truncated, want 1, 0",
+				space, ok, kept, derived.MinQuoteRunes, rep.Dropped, rep.Truncated)
+		case space == derived.MinQuoteRunes+utf8.RuneCountInString(redact.Truncated) && (!ok || kept != derived.MinQuoteRunes || rep.Dropped != 0 || rep.Truncated != 1):
+			t.Errorf("space %d: the cut chunk is in the prompt %v with %d runes of text, want it with %d; report %d dropped, %d truncated, want 0, 1",
+				space, ok, kept, derived.MinQuoteRunes, rep.Dropped, rep.Truncated)
+		}
+
+		whole := dvItems(1, space)
+		_, _, shown, _, err = distillBuildPromptWith(whole, distillSystemPrompt, dvNonce)
+		if err != nil {
+			t.Fatalf("space %d, whole: %v", space, err)
+		}
+		if got := shown.text[distillChunkKey{block: "1", chunk: whole[0].Origin.ChunkIndex}]; got != whole[0].Text {
+			t.Errorf("space %d: a chunk of %d runes that fits whole is rendered as %q, want it whole", space, space, got)
 		}
 	}
 }
