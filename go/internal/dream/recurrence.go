@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/GottZ/ctx/internal/backends"
+	"github.com/GottZ/ctx/internal/callarchive"
 	"github.com/GottZ/ctx/internal/dispatch"
 	"github.com/GottZ/ctx/internal/llm"
 	"github.com/GottZ/ctx/internal/llmlog"
@@ -217,12 +218,21 @@ func pickRecurrenceCandidates(ctx context.Context, pool *pgxpool.Pool, r *Router
 func confirmRecurrence(ctx context.Context, pool *pgxpool.Pool, r *Router, opts llm.Options, source BlockInfo, c recurrenceCandidate) (recurrenceVerdict, error) {
 	// The nonce lives inside the pair: system prompt and user prompt are built
 	// together so the rule can never name a different id than the markers do.
-	systemPrompt, userPrompt := buildRecurrencePrompt(source, c)
+	nonce := promptguard.NewNonce()
+	systemPrompt, userPrompt := buildRecurrencePromptWith(nonce, source, c)
 	required := backends.MaxSensitivity(source.Sensitivity, c.TargetSens)
 
 	entry := newDreamEntry("dream-recurrence", systemPrompt, userPrompt, []string{source.ID, c.TargetID},
 		promptRecurrence)
 	defer func() { llmlog.Record(pool, entry.Slimmed(r.Devmode)) }()
+	// The call archive (#680): the candidates of phase 1 lie in the source's
+	// scope (pickRecurrenceCandidates).
+	if callarchive.Enabled() { // the inputs only while the archive records
+		ctx = archiveCall(ctx, "dream-recurrence", promptRecurrence,
+			decideRecurrenceInputs{Source: decideInput(source), TargetID: c.TargetID,
+				TargetTitle: c.TargetTitle, TargetText: c.TargetText, TitleSim: c.TitleSim},
+			nonce, archiveScopes(source.Scope), []string{source.ID, c.TargetID}, required, entry)
+	}
 
 	start := time.Now()
 	resp, served, attempts, err := r.chat(ctx, backends.RoleDream, required,
@@ -264,8 +274,13 @@ func confirmRecurrence(ctx context.Context, pool *pgxpool.Pool, r *Router, opts 
 // forged. The payloads are pre-neutralised, so the Neutralize inside Wrap is
 // a no-op by construction.
 func buildRecurrencePrompt(source BlockInfo, c recurrenceCandidate) (system, user string) {
-	nonce := promptguard.NewNonce()
+	return buildRecurrencePromptWith(promptguard.NewNonce(), source, c)
+}
 
+// buildRecurrencePromptWith is buildRecurrencePrompt with the nonce handed
+// in: a pure function of its arguments, which the call archive keeps as the
+// call's inputs (#680).
+func buildRecurrencePromptWith(nonce string, source BlockInfo, c recurrenceCandidate) (system, user string) {
 	var b strings.Builder
 	fmt.Fprintf(&b, "block_a: id=%s title=\"%s\" updated=\"%s\"\n",
 		source.ID, promptguard.GuardLine(source.Title), source.UpdatedAt.Format("2006-01-02"))

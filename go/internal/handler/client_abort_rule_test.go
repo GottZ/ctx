@@ -416,6 +416,9 @@ func TestPurgeOutcome(t *testing.T) {
 	}{
 		{"blocks removed before the failure", &store.PurgeDeleted{Blocks: 2}, cut, writeCommitted},
 		{"only blobs removed before the failure", &store.PurgeDeleted{Blobs: 1}, cut, writeCommitted},
+		// A purge of a scope without blocks deletes only call archive rows
+		// (#716): a batch of them that committed before the failure counts.
+		{"only call archive rows removed before the failure", &store.PurgeDeleted{CallArchive: 3}, cut, writeCommitted},
 		{"nothing removed, the statement was cut", &store.PurgeDeleted{}, cut, writeUnknown},
 		{"refused before the first delete", nil, &pgconn.PgError{Code: "42501"}, writeRolledBack},
 		// A purge batch commits on its own: a 57014 may be a cancel PostgreSQL
