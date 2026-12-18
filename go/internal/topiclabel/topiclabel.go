@@ -483,7 +483,7 @@ func runBatch(ctx context.Context, d Deps, batch []candidate, st *Stats) {
 // labelOne runs the whole per-topic path and returns the wire latency of the
 // model call (zero when no call happened).
 func labelOne(ctx context.Context, d Deps, c candidate, st *Stats) time.Duration {
-	core, sensitive, required, err := loadCore(ctx, d, c)
+	core, shown, sensitive, required, err := loadCore(ctx, d, c)
 	if err != nil {
 		slog.Warn("topiclabel: core read failed", "error", err, "topic", c.topicID, "scope", c.scope)
 		st.Failed++
@@ -509,14 +509,16 @@ func labelOne(ctx context.Context, d Deps, c candidate, st *Stats) time.Duration
 	user := buildUser(nonce, core)
 
 	// The call archive (#680): the builder's inputs, the nonce and the
-	// topic's scope (loadCore reads the core within it). The row's blocks
-	// are the core's, as on the llmlog row.
+	// topic's scope (loadCore reads the core within it). The row's blocks,
+	// as the llmlog row's, are the ones whose titles the prompt shows
+	// (loadCore's), not the whole core (#716): a core block past
+	// PromptMaxTitles, archived or of a hidden type is not in the prompt.
 	arch := &llm.Archive{Inputs: labelInputs{Language: d.Cfg.Language, Core: core},
 		Nonces: []string{nonce}, Scopes: []string{c.scope}}
 
 	callCtx, cancel := context.WithTimeout(ctx, callTimeoutOf(d.Cfg))
 	wire := time.Now()
-	answer, model, err := d.Chat(callCtx, d, required, system, user, c.coreBlocks, arch)
+	answer, model, err := d.Chat(callCtx, d, required, system, user, shown, arch)
 	took := time.Since(wire)
 	cancel()
 	if err != nil {
@@ -586,20 +588,22 @@ func (d Deps) exec(ctx context.Context, sql string, args ...any) {
 	}
 }
 
-// loadCore reads the core blocks of one topic and folds their sensitivity.
+// loadCore reads the core blocks of one topic and folds their sensitivity;
+// shown are the ids of the blocks it read, the ones whose titles the prompt
+// shows.
 //
 // The fold is the B5 egress rule: MaxSensitivity over the core, then the scope
 // floor (raise-only). An empty parts list folds to credentials — a topic
 // without readable core blocks gets the strictest requirement and therefore, in
 // case of doubt, no chain at all. Fail-closed without a special case.
-func loadCore(ctx context.Context, d Deps, c candidate) (core promptCore, sensitive []string, required backends.Sensitivity, err error) {
+func loadCore(ctx context.Context, d Deps, c candidate) (core promptCore, shown, sensitive []string, required backends.Sensitivity, err error) {
 	limit := d.Cfg.PromptMaxTitles
 	if limit <= 0 {
 		limit = 24
 	}
 	rows, err := d.Pool.Query(ctx, coreTitlesSQL, c.coreBlocks, c.scope, d.Cfg.VisibleTypes, limit)
 	if err != nil {
-		return core, nil, backends.SensCredentials, err
+		return core, nil, nil, backends.SensCredentials, err
 	}
 	defer rows.Close()
 
@@ -609,9 +613,10 @@ func loadCore(ctx context.Context, d Deps, c candidate) (core promptCore, sensit
 		var id, title, sens string
 		var tags []string
 		if err := rows.Scan(&id, &title, &sens, &tags); err != nil {
-			return core, nil, backends.SensCredentials, err
+			return core, nil, nil, backends.SensCredentials, err
 		}
 		core.Titles = append(core.Titles, title)
+		shown = append(shown, id)
 		parts = append(parts, backends.Sensitivity(sens))
 		// The echo gate only indexes the titles that can carry substance.
 		if sens == string(backends.SensCredentials) || sens == string(backends.SensPersonal) {
@@ -624,7 +629,7 @@ func loadCore(ctx context.Context, d Deps, c candidate) (core promptCore, sensit
 		}
 	}
 	if err := rows.Err(); err != nil {
-		return core, nil, backends.SensCredentials, err
+		return core, nil, nil, backends.SensCredentials, err
 	}
 
 	core.Tags = topN(tagCount, 3)
@@ -633,7 +638,7 @@ func loadCore(ctx context.Context, d Deps, c candidate) (core promptCore, sensit
 	if d.Floor != nil {
 		required = d.Floor(required, c.scope)
 	}
-	return core, sensitive, required, nil
+	return core, shown, sensitive, required, nil
 }
 
 // topN returns the n most frequent keys, ties broken alphabetically so the
