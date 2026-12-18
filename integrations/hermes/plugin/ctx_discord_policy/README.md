@@ -594,6 +594,13 @@ configuration (a server's state, member role, channels, wake names) it shows rea
 profiles and those out; activating, finishing and pausing are in `/policy` and on the CLI. The page never writes
 Hermes' configuration beyond the plugin's own settings.
 
+## Upgrading from 4.2.1
+
+Update the plugin in every member profile and in the bot's profile. A member profile that sets
+`terminal.ssh_sync_files` or `terminal.ssh_passthrough_env` (Hermes main after 1.0.6) passes its check now; 4.2.1
+named both as not classified. Where that kept a server's members out, an apply lets them in (`/policy` → Apply
+configuration, or `hermes ctx-discord-policy apply`).
+
 ## Upgrading from 4.2.0
 
 Update the plugin in every member profile and in the bot's profile, then apply (`/policy` → Apply configuration, or

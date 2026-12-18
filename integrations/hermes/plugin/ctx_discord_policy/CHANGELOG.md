@@ -2,6 +2,23 @@
 
 Changes of the plugin from 3.0.3 on. Earlier versions are described in the commit history of this directory.
 
+## 4.2.2
+
+The plugin follows Hermes main again (the daily compatibility run of 2026-12-18): the two keys Hermes main added to
+`DEFAULT_CONFIG` after 1.0.6 are classified. Nothing else changes. Run against Hermes main (6e1207a8890).
+
+### Security
+
+- **New keys of Hermes' `DEFAULT_CONFIG`, each read at Hermes' code (Hermes 9b57a85c8ff,
+  NousResearch/hermes-agent#172209):** allowed, with either value, are `terminal.ssh_sync_files` (whether an SSH
+  terminal uploads the profile's skills, credential files and caches to the SSH host and copies changes back) and
+  `terminal.ssh_passthrough_env` (whether it forwards the variables a skill or `terminal.env_passthrough` names to
+  that host), in `config.yaml` and, on a Hermes that maps them onto these keys (main after 1.0.6), as
+  `TERMINAL_SSH_SYNC_FILES` and `TERMINAL_SSH_PASSTHROUGH_ENV` in the profile's `.env`; on an older Hermes, which
+  does not read them, those names stay findings. Hermes acts on the keys only when it builds an SSH terminal, which a
+  member profile never does: its terminal backend must be `local`, which the check still requires. Neither key names
+  a host; both default to `true`, which is what Hermes did before they existed, and `false` only narrows.
+
 ## 4.2.1
 
 The plugin follows Hermes 1.0.x and Hermes main again (GitHub issue #602, the daily compatibility run): a profile
