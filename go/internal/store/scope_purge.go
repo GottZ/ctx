@@ -314,7 +314,7 @@ func PurgeScope(ctx context.Context, pool *pgxpool.Pool, q PurgeQuery) (*PurgeRe
 		}
 		del.Blobs = n
 	}
-	n, err := purgeCallArchive(ctx, pool, q.Scope, res.AsOf)
+	n, err := purgeCallArchive(ctx, pool, q.Scope, res.AsOf, unfiltered)
 	del.CallArchive += n
 	res.Deleted = del
 	if err != nil {

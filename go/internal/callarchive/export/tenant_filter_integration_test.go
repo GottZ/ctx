@@ -42,6 +42,9 @@ func TestExportOfOneTenant(t *testing.T) {
 	}
 	a := tenant("xp-a", "xp-a1", "xp-a2")
 	b := tenant("xp-b", "xp-b1")
+	// The calls show no block: each is anchored by a caller whose home is its
+	// first scope (callarchive.Call.Anchored).
+	homeTenant := map[string]string{"xp-a1": a, "xp-a2": a, "xp-b1": b}
 	pol := record.Policy{Record: true, Tenants: map[string]bool{a: true, b: true}, Pipelines: map[string]bool{"guard-verdict": true},
 		MaxSensitivity: "credentials", MaxBytes: 1 << 30, PipelineShare: 1}
 	rec := record.New(record.Options{Pool: pool, Policy: func() record.Policy { return pol }})
@@ -56,6 +59,7 @@ func TestExportOfOneTenant(t *testing.T) {
 		t.Helper()
 		c := callarchive.NewCall("guard-verdict")
 		c.Scopes, c.Sensitivity = scopes, "internal"
+		c.HomeScope, c.HomeTenant = scopes[0], homeTenant[scopes[0]]
 		body := []byte(`{"messages":[{"role":"user","content":"` + text + `"}]}`)
 		req, _ := http.NewRequestWithContext(callarchive.WithCall(ctx, c), http.MethodPost, srv.URL+"/v1/chat/completions", bytes.NewReader(body))
 		resp, err := httpx.DoRetryOnce(srv.Client(), req, body, httpx.WireOpenAIChat)

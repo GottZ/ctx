@@ -37,9 +37,30 @@ type fixture struct {
 	rec  *record.Recorder
 }
 
+// fixtureTenants maps each scope the running test's fixture assigned to the
+// tenant it assigned it to; anchor reads it. The package's tests do not run
+// in parallel.
+var fixtureTenants sync.Map
+
+// anchor ties a call that shows no block to the tenant of its first scope,
+// as a request's caller does (callarchive.Call.Own): its home scope is that
+// scope, its tenant the one the fixture gave the scope — a scope the
+// fixture never assigned leaves the call unanchored, and Begin refuses it.
+func anchor(t *testing.T, c *callarchive.Call) {
+	t.Helper()
+	if len(c.BlockIDs) > 0 || len(c.Scopes) == 0 {
+		return
+	}
+	c.HomeScope = c.Scopes[0]
+	if v, ok := fixtureTenants.Load(c.HomeScope); ok {
+		c.HomeTenant = v.(string)
+	}
+}
+
 func newFixture(t *testing.T, opts record.Options) *fixture {
 	t.Helper()
 	f := &fixture{pool: testdb.SetupTestDB(t)}
+	fixtureTenants.Clear()
 	f.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		raw, _ := io.ReadAll(r.Body)
 		w.Header().Set("Content-Type", "application/json")
@@ -74,6 +95,7 @@ func (f *fixture) tenant(t *testing.T, slug string, scopes ...string) string {
 		if _, err := store.AssignTenantScope(ctx, f.pool, tn.ID, s, nil); err != nil {
 			t.Fatal(err)
 		}
+		fixtureTenants.Store(s, tn.ID)
 	}
 	return tn.ID
 }
@@ -91,6 +113,7 @@ func (f *fixture) callShowing(t *testing.T, pipeline string, blockIDs []string, 
 	c := callarchive.NewCall(pipeline)
 	c.Scopes, c.Sensitivity, c.Nonces = scopes, "internal", []string{"0123456789abcdef"}
 	c.BlockIDs = blockIDs
+	anchor(t, c)
 	c.Inputs = json.RawMessage(`{"n":"x"}`)
 	ctx := callarchive.WithCall(context.Background(), c)
 	body := []byte(`{"messages":[{"role":"user","content":"id=0123456789abcdef"}]}`)
@@ -310,6 +333,7 @@ func TestRecordKeepsTheWireAsItCame(t *testing.T) {
 	defer echo.Close()
 	c := callarchive.NewCall("guard-verdict")
 	c.Scopes, c.Sensitivity = []string{"arch-k1"}, "credentials"
+	anchor(t, c)
 	c.Inputs = json.RawMessage(`{"block":"the key is ` + key + `"}`)
 	body := []byte(`{"messages":[{"role":"user","content":"the key is ` + key + `"}]}`)
 	req, _ := http.NewRequestWithContext(callarchive.WithCall(context.Background(), c), http.MethodPost, echo.URL+"/v1/chat/completions", bytes.NewReader(body))
@@ -469,17 +493,20 @@ func TestRecordScopePurgeTakesTheRows(t *testing.T) {
 	f.callShowing(t, "guard-verdict", []string{keep}, "arch-pu1")
 	f.callShowing(t, "guard-verdict", []string{drop}, "arch-pu1")
 	f.callShowing(t, "guard-verdict", []string{keep, drop}, "arch-pu1")
+	// A call whose prompt shows no block (a query's translation, #680),
+	// anchored by its caller's home scope.
+	f.call(t, "guard-verdict", "arch-pu1")
 	f.settle(t)
-	if n := f.rows(t, `true`); n != 3 {
-		t.Fatalf("rows before the purge %d, want 3", n)
+	if n := f.rows(t, `true`); n != 4 {
+		t.Fatalf("rows before the purge %d, want 4", n)
 	}
 
 	res := purge(t, f.pool, "arch-pu1", store.PurgeFilter{Category: "drop"})
 	if res.Deleted == nil || res.Deleted.Blocks != 1 || res.Deleted.CallArchive != 2 {
 		t.Fatalf("filtered purge deleted %+v, want 1 block and the 2 rows that showed it", res.Deleted)
 	}
-	if n := f.rows(t, `true`); n != 1 || f.rows(t, `block_ids = ARRAY[$1::uuid]`, keep) != 1 {
-		t.Errorf("after the filtered purge %d rows, want only the one of the kept block", n)
+	if n := f.rows(t, `true`); n != 2 || f.rows(t, `block_ids = ARRAY[$1::uuid]`, keep) != 1 || f.rows(t, `block_ids IS NULL`) != 1 {
+		t.Errorf("after the filtered purge %d rows, want the one of the kept block and the one that shows no block", n)
 	}
 
 	// A call whose block is gone by the time its row is written writes none.
@@ -487,13 +514,14 @@ func TestRecordScopePurgeTakesTheRows(t *testing.T) {
 	purge(t, f.pool, "arch-pu1", store.PurgeFilter{Category: "drop"})
 	f.callShowing(t, "guard-verdict", []string{keep, gone}, "arch-pu1")
 	f.settle(t)
-	if n := f.rows(t, `true`); n != 1 || f.rec.Stats().SkippedGone != 1 {
-		t.Errorf("a call that showed a purged block: rows %d skipped_gone %d, want 1 and 1", n, f.rec.Stats().SkippedGone)
+	if n := f.rows(t, `true`); n != 2 || f.rec.Stats().SkippedGone != 1 {
+		t.Errorf("a call that showed a purged block: rows %d skipped_gone %d, want 2 and 1", n, f.rec.Stats().SkippedGone)
 	}
 
+	// The whole scope: the row of the kept block and the one without a block.
 	res = purge(t, f.pool, "arch-pu1", store.PurgeFilter{})
-	if res.Deleted == nil || res.Deleted.CallArchive != 1 || f.rows(t, `true`) != 0 {
-		t.Errorf("unfiltered purge deleted %+v, %d rows left — want the last row gone", res.Deleted, f.rows(t, `true`))
+	if res.Deleted == nil || res.Deleted.CallArchive != 2 || f.rows(t, `true`) != 0 {
+		t.Errorf("unfiltered purge deleted %+v, %d rows left — want the last two rows gone", res.Deleted, f.rows(t, `true`))
 	}
 }
 
@@ -644,5 +672,60 @@ func TestRecordHardDeleteTakesTheRowsOfAMovedBlock(t *testing.T) {
 	}
 	if n := f.rows(t, `block_ids = ARRAY[$1::uuid]`, stay); n != 1 {
 		t.Errorf("the tenant delete took a row of another tenant's block: %d left, want 1", n)
+	}
+}
+
+// TestRecordHomeScopeGivenToAnotherTenant is #698 point 11, closed with
+// #680: a request-bound call whose prompt shows no block is held to its
+// tenant by the caller's home scope and tenant. Tenant A's call begins, A is
+// deleted and its scope's name is given to tenant B — both listed — before
+// the row reaches the writer: the row is not written under B. A call of B
+// over the same scope after the hand-over is.
+func TestRecordHomeScopeGivenToAnotherTenant(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t, record.Options{})
+	a := f.tenant(t, "arch-ha", "arch-ha1")
+	b := f.tenant(t, "arch-hb", "arch-hb1")
+	f.setPolicy(func(p *record.Policy) { p.Tenants = map[string]bool{a: true, b: true} })
+
+	begin := func(tenant string) httpx.TapAttempt {
+		t.Helper()
+		c := callarchive.NewCall("guard-verdict")
+		c.Scopes, c.Sensitivity = []string{"arch-ha1"}, "internal"
+		c.HomeScope, c.HomeTenant = "arch-ha1", tenant
+		at := f.rec.Begin(callarchive.WithCall(ctx, c), httpx.WireOpenAIChat, "/v1/chat/completions", []byte(`{"messages":[{"role":"user","content":"a query of A"}]}`))
+		if at == nil {
+			t.Fatal("the call was not admitted")
+		}
+		return at
+	}
+	finish := func(at httpx.TapAttempt) {
+		at.Sent(nil)
+		if w := at.Response(http.StatusOK, nil); w != nil {
+			_, _ = w.Write([]byte(`{"choices":[]}`))
+		}
+		at.Done(14, true)
+	}
+
+	inFlight := begin(a)
+	if err := store.PruneTenant(ctx, f.pool, a, store.AuditStamp{}); err != nil {
+		t.Fatalf("PruneTenant: %v", err)
+	}
+	if _, err := store.AssignTenantScope(ctx, f.pool, b, "arch-ha1", nil); err != nil {
+		t.Fatalf("the scope's name to B: %v", err)
+	}
+	finish(inFlight)
+	f.settle(t)
+	if n := f.rows(t, `true`); n != 0 {
+		t.Fatalf("%d row(s) of tenant A's call written under tenant B, which holds the scope's name now", n)
+	}
+	if s := f.rec.Stats(); s.SkippedTenant != 1 || s.Recorded != 0 {
+		t.Errorf("stats %+v, want the call skipped for its tenant", s)
+	}
+
+	finish(begin(b))
+	f.settle(t)
+	if n := f.rows(t, `scopes = ARRAY['arch-ha1']`); n != 1 {
+		t.Errorf("B's own call over the scope: %d rows, want 1", n)
 	}
 }

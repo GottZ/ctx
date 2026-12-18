@@ -18,6 +18,7 @@ package callarchive
 import (
 	"context"
 	"encoding/json"
+	"slices"
 	"sync/atomic"
 
 	"github.com/google/uuid"
@@ -56,13 +57,91 @@ type Call struct {
 	// a hard delete of one of them (a scope purge, a tenant delete) takes
 	// the row, whatever scope it names.
 	BlockIDs []string
-	// Sensitivity is the sensitivity the call's chain resolved at.
+	// Sensitivity is the sensitivity of what the prompt shows: the one the
+	// call's chain resolved at, or higher where the chain resolves below the
+	// blocks it shows (the daily report reads titles at a constant
+	// internal). archive.max_sensitivity is held against it.
 	Sensitivity string
 	// Caller is who the call is attributed to for the per-caller row limit:
 	// an api key id or consumer id, "" for a background run.
 	Caller string
+	// HomeScope and HomeTenant anchor a request-bound call to the caller it
+	// acts for (Owner): the caller's home scope, which is one of Scopes,
+	// and the tenant that scope belonged to when the call was made. The
+	// recorder writes the row only while HomeScope still belongs to
+	// HomeTenant, so a home scope handed to another tenant after the
+	// caller's tenant was deleted does not take the row over (#698 point
+	// 11). A call whose prompt shows no block (BlockIDs empty) is held to
+	// its scopes by this pair alone, and without it the recorder refuses
+	// the call. Both "" for a background run.
+	HomeScope, HomeTenant string
 
 	tries atomic.Int32 // physical attempts begun without an Attempt context
+}
+
+// Anchored reports whether the recorder can tie every scope of c to the
+// tenant it belonged to when the call was made: through the blocks the
+// prompt shows (a hard delete of one of them takes the row, and a block of
+// a deleted tenant is gone) or through the caller's home scope and tenant.
+// A home scope without its tenant is no anchor. An unanchored call writes
+// no row: a scope that changed hands between the call and the insert would
+// otherwise give its row to the next owner.
+func (c *Call) Anchored() bool {
+	if c.HomeScope != "" && c.HomeTenant == "" {
+		return false
+	}
+	return len(c.BlockIDs) > 0 || c.HomeTenant != ""
+}
+
+// Owner is who a model call acts for: for a request the tenant of the
+// authenticated caller and the caller's home scope, set once by the handler
+// that serves it; for a background call about one scope (the daily report)
+// that scope and the tenant it belongs to, read by the call site. A call
+// site that builds a Call under it adds the home scope to the call's scopes
+// and anchors the call to the tenant (Call.HomeScope, Call.HomeTenant). A
+// background run over blocks has none: its blocks anchor it.
+type Owner struct {
+	Tenant, HomeScope string
+}
+
+type ownerKey struct{}
+
+// WithOwner returns ctx naming o as the owner of the calls made under it.
+// An owner without a home scope leaves ctx unchanged.
+func WithOwner(ctx context.Context, o Owner) context.Context {
+	if o.HomeScope == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, ownerKey{}, o)
+}
+
+// OwnerFrom is the owner WithOwner put into ctx; false for none.
+func OwnerFrom(ctx context.Context) (Owner, bool) {
+	o, ok := ctx.Value(ownerKey{}).(Owner)
+	return o, ok
+}
+
+// Own adds the owner of ctx to c: its home scope to the scopes and the
+// anchor pair. Without an owner c stays as it is (a background call).
+func (c *Call) Own(ctx context.Context) {
+	o, ok := OwnerFrom(ctx)
+	if !ok {
+		return
+	}
+	c.Scopes = SortedSet(append(c.Scopes, o.HomeScope)...)
+	c.HomeScope, c.HomeTenant = o.HomeScope, o.Tenant
+}
+
+// SortedSet is the sorted set of the non-empty strings of xs.
+func SortedSet(xs ...string) []string {
+	out := make([]string, 0, len(xs))
+	for _, s := range xs {
+		if s != "" {
+			out = append(out, s)
+		}
+	}
+	slices.Sort(out)
+	return slices.Compact(out)
 }
 
 // NewCall returns a call with a fresh id for pipeline.

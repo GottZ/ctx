@@ -63,6 +63,7 @@ func TestMeasureArchiveOverhead(t *testing.T) {
 			if on {
 				call := callarchive.NewCall("guard-verdict")
 				call.Scopes, call.Sensitivity = []string{"arch-m1"}, "internal"
+				call.HomeScope, call.HomeTenant = "arch-m1", a
 				ctx = callarchive.WithCall(ctx, call)
 			}
 			start := time.Now()

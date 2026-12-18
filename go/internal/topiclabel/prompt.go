@@ -86,9 +86,17 @@ var promptClusterLabel = prompts.Register(
 
 // promptCore is everything the model sees about one topic.
 type promptCore struct {
-	Titles     []string
-	Tags       []string
-	Categories []string
+	Titles     []string `json:"titles"`
+	Tags       []string `json:"tags"`
+	Categories []string `json:"categories"`
+}
+
+// labelInputs are the inputs of systemPromptFor and buildUser that the call
+// archive keeps (#680): the label language and the core, rendered with the
+// call's nonce.
+type labelInputs struct {
+	Language string     `json:"language"`
+	Core     promptCore `json:"core"`
 }
 
 // buildUser assembles the user message: the task line, the separator, and then

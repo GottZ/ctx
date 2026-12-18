@@ -884,6 +884,12 @@ type ChainCall struct {
 	// leave Quota nil (operator cost, never gated).
 	Quota      *backends.QuotaAccountant
 	QuotaScope string
+	// Archive is what the call archive keeps of the call beyond its wire
+	// (issue #680): the builder's inputs, the nonces and the scopes of the
+	// blocks the prompt shows. Every non-test ChainCall sets it or stands
+	// as an exemption with its reason in the call-site census
+	// (internal/callarchive); nil records nothing.
+	Archive *Archive
 }
 
 // GateQuota applies the tenant quota of scope to a resolved chain (T36; GHSA
@@ -947,6 +953,14 @@ func (c ChainCall) Do(ctx context.Context, db *pgxpool.Pool, adm Admission) (*Ch
 
 	opts := c.Opts
 	opts.Caller = c.Pipeline // the identity a row's thinking.callers keys on
+	// The call archive (#680): the call context over every rendering's
+	// blocks, after every gate above (a call refused before the wire sent
+	// nothing to record).
+	var callID string
+	if c.Archive != nil && callarchive.Enabled() {
+		ctx, callID = archiveCall(ctx, c.Archive, c.Pipeline, c.Prompt,
+			variantBlockIDs(c.BlockIDs, c.Opts.Variants), c.Required, c.APIKeyID)
+	}
 	resp, served, attempts, err := ChatChainVia(ctx, c.chatFunc(), chain, c.Role,
 		c.System, c.User, opts, c.DefTimeout, PoolReporter(c.Pool), adm)
 
@@ -964,6 +978,7 @@ func (c ChainCall) Do(ctx context.Context, db *pgxpool.Pool, adm Admission) (*Ch
 		entry.Err = sealedRowError(err)
 	}
 	entry.Metadata = map[string]any{"chain": attempts}
+	stampCallID(&entry, callID)
 	// AFTER the never-admitted early return above: a call that never reached
 	// the wire sent no prompt, and the K9 rejection line must not claim one.
 	entry.StampPrompt(c.Prompt)

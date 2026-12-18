@@ -140,8 +140,9 @@ type Deps struct {
 }
 
 // ChatFunc is one label call: system + user prompt in, the raw model answer and
-// the serving model's name out.
-type ChatFunc func(ctx context.Context, d Deps, required backends.Sensitivity, system, user string, blockIDs []string) (answer, model string, err error)
+// the serving model's name out. arch is what the call archive keeps of the
+// call beyond its wire (#680).
+type ChatFunc func(ctx context.Context, d Deps, required backends.Sensitivity, system, user string, blockIDs []string, arch *llm.Archive) (answer, model string, err error)
 
 // Stats is one tick's ledger.
 type Stats struct {
@@ -507,9 +508,15 @@ func labelOne(ctx context.Context, d Deps, c candidate, st *Stats) time.Duration
 	system := systemPromptFor(d.Cfg.Language, nonce)
 	user := buildUser(nonce, core)
 
+	// The call archive (#680): the builder's inputs, the nonce and the
+	// topic's scope (loadCore reads the core within it). The row's blocks
+	// are the core's, as on the llmlog row.
+	arch := &llm.Archive{Inputs: labelInputs{Language: d.Cfg.Language, Core: core},
+		Nonces: []string{nonce}, Scopes: []string{c.scope}}
+
 	callCtx, cancel := context.WithTimeout(ctx, callTimeoutOf(d.Cfg))
 	wire := time.Now()
-	answer, model, err := d.Chat(callCtx, d, required, system, user, c.coreBlocks)
+	answer, model, err := d.Chat(callCtx, d, required, system, user, c.coreBlocks, arch)
 	took := time.Since(wire)
 	cancel()
 	if err != nil {
@@ -673,7 +680,7 @@ func percentiles(lat []time.Duration) (p50, p95 int64) {
 // the daily report — a short abstraction over corpus text — and a new role
 // would need its own backend assignment in every deployment before the feature
 // could do anything at all.
-func ChainCall(ctx context.Context, d Deps, required backends.Sensitivity, system, user string, blockIDs []string) (string, string, error) {
+func ChainCall(ctx context.Context, d Deps, required backends.Sensitivity, system, user string, blockIDs []string, arch *llm.Archive) (string, string, error) {
 	var served string
 	resp, err := llm.ChainCall{
 		Pool:     d.Backends,
@@ -698,6 +705,7 @@ func ChainCall(ctx context.Context, d Deps, required backends.Sensitivity, syste
 		// Provenance: label_model has to name the model that ANSWERED, not the
 		// one the pool would have picked.
 		OnServed: func(_, model string) { served = model },
+		Archive:  arch,
 	}.Do(ctx, d.Pool, d.Adm)
 	if err != nil {
 		return "", "", err

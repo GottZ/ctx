@@ -16,7 +16,10 @@
 //     credentials).
 //   - Only when every scope of the call belongs to an active tenant that
 //     archive.tenants lists and that has not opted out (archive.opt_out in
-//     _global or in one of its scopes). The writer decides this per row at
+//     _global or in one of its scopes), and the call is anchored to the
+//     tenants of its scopes: by the blocks its prompt shows, or by the
+//     caller's home scope still belonging to the caller's tenant
+//     (callarchive.Call.Anchored). The writer decides this per row at
 //     the insert, under the tenant's run gate (store.HoldRunTenant) that a
 //     tenant's delete takes exclusively before it drains the archive — never
 //     from the settings of the run that made the call.
@@ -288,7 +291,9 @@ func (r *Recorder) Begin(ctx context.Context, wire httpx.Wire, path string, body
 		r.cnt.skippedSensitivity.Add(1)
 		return nil
 	}
-	if len(call.Scopes) == 0 || r.knownOff(call.Scopes, pol) {
+	// A call no block and no caller ties to its tenants writes no row
+	// (callarchive.Call.Anchored, #698 point 11).
+	if len(call.Scopes) == 0 || !call.Anchored() || r.knownOff(call.Scopes, pol) {
 		r.cnt.skippedTenant.Add(1)
 		return nil
 	}

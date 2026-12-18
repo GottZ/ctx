@@ -46,24 +46,28 @@ func pruneCallArchive(ctx context.Context, pool *pgxpool.Pool, tenantID string, 
 // purgeCallArchiveSQL deletes up to $3 rows of the call archive that name the
 // scope $1 and show a block that no longer exists. The rows of the blocks a
 // purge deletes went with them in their batch (deleteArchiveOfBlocks); this
-// pass is for the rest: a row without block_ids (none is written so) that
-// predates the purge ($2) goes on every purge of its scope, its blocks
-// unknown. The recorder writes a row only while every block of it exists,
+// pass is for the rest. A row without block_ids that predates the purge ($2)
+// goes only when the purge takes the whole scope ($4): such a row is a call
+// whose prompt shows no block (a query's translation or temporal check, a
+// daily report of counts, #680), so a filtered purge has deleted nothing it
+// shows. The recorder writes a row only while every block of it exists,
 // under a key-share lock the purge's delete waits for (callarchive/record),
 // so a row committed after this pass names no deleted block.
 const purgeCallArchiveSQL = `DELETE FROM context_call_archive WHERE (id, created_at) IN (
  SELECT a.id, a.created_at FROM context_call_archive a
   WHERE a.scopes @> ARRAY[$1::text]
-    AND CASE WHEN a.block_ids IS NULL THEN a.created_at <= $2
+    AND CASE WHEN a.block_ids IS NULL THEN $4::bool AND a.created_at <= $2
              ELSE EXISTS (SELECT 1 FROM unnest(a.block_ids) AS x(id)
                            WHERE NOT EXISTS (SELECT 1 FROM context_blocks b WHERE b.id = x.id)) END
   LIMIT $3)`
 
 // purgeCallArchive is the scope purge's pass over the call archive, after
 // its blocks: it removes, in batches, every row that showed a block the
-// purge deleted, and returns how many. A filtered purge leaves the rows of
-// the scope's other blocks. A schema before migration 204 has no archive.
-func purgeCallArchive(ctx context.Context, pool *pgxpool.Pool, scope string, asOf time.Time) (int64, error) {
+// purge deleted, and with unfiltered (the whole scope) the scope's rows that
+// show no block; it returns how many. A filtered purge leaves the rows of
+// the scope's other blocks and the rows that show none. A schema before
+// migration 204 has no archive.
+func purgeCallArchive(ctx context.Context, pool *pgxpool.Pool, scope string, asOf time.Time, unfiltered bool) (int64, error) {
 	have, err := pruneExisting(ctx, pool, []string{"context_call_archive"})
 	if err != nil {
 		return 0, err
@@ -71,7 +75,7 @@ func purgeCallArchive(ctx context.Context, pool *pgxpool.Pool, scope string, asO
 	if !have["context_call_archive"] {
 		return 0, nil
 	}
-	return drainBatched(ctx, pool, purgeCallArchiveSQL, scope, asOf, pruneBatchSize)
+	return drainBatched(ctx, pool, purgeCallArchiveSQL, scope, asOf, pruneBatchSize, unfiltered)
 }
 
 // ClearCallArchive deletes every call archive row that names one of scopes

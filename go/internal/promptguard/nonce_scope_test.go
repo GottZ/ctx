@@ -33,7 +33,9 @@ var nonceScopes = map[string]string{
 
 	// One prompt build each.
 	"dream.buildEvalPrompt":           "build: the generating link evaluation, also as decide fallback",
+	"dream.buildEvalRequest":          "build: the generating link evaluation — its call and the cap retry send the one rendering (#680: the nonce goes to the call archive)",
 	"dream.buildRecurrencePrompt":     "build: the generating recurrence confirm, also as decide fallback",
+	"dream.confirmRecurrence":         "build: one generating recurrence confirm (#680: the nonce goes to the call archive)",
 	"dream.askVerdict":                "build: one guard-verdict call — each order of each pair draws its own",
 	"events.Scheduler.distillOneCall": "build: one distill call — the body and its variants render with it",
 	"llm.Synthesize":                  "build: one synthesis — the body and the variants its chain picks",
@@ -41,6 +43,7 @@ var nonceScopes = map[string]string{
 	"llm.BuildPromptVariant":          "build: the goldbench's variant rendering",
 	"llm.TranslateRecordingBlock":     "build: one recording chunk",
 	"rrf.buildRerankJudgePrompt":      "build: one rerank judge prompt",
+	"rrf.Rerank":                      "build: one rerank judge prompt (#680: the nonce goes to the call archive)",
 	"topiclabel.labelOne":             "build: one cluster label prompt",
 	"goldbench.axisClusterLabel":      "bench: one case",
 	"goldbench.axisLinksDecide":       "bench: one case = one decide series, as production sends it",
@@ -49,7 +52,9 @@ var nonceScopes = map[string]string{
 
 // takesNonce are the builders that must NOT draw a nonce: they render one
 // pair of a series and get the series' nonce handed in.
-var takesNonce = []string{"dream.buildDecideEvalPrompt", "dream.buildDecideRecurrencePrompt"}
+var takesNonce = []string{"dream.buildDecideEvalPrompt", "dream.buildDecideRecurrencePrompt",
+	// The pure builders whose inputs the call archive keeps (#680).
+	"dream.buildEvalPromptWith", "dream.buildRecurrencePromptWith", "rrf.buildRerankJudgePromptWith", "llm.buildPromptWith"}
 
 func TestNewNonceCallSitesHaveAKnownScope(t *testing.T) {
 	root, err := filepath.Abs("../..")
@@ -149,7 +154,7 @@ func TestNewNonceCallSitesHaveAKnownScope(t *testing.T) {
 	}
 	for _, n := range takesNonce {
 		if pos, ok := found[n]; ok {
-			t.Errorf("%s: %s draws its own nonce — it renders one pair of a decide series and takes the series' nonce", pos, n)
+			t.Errorf("%s: %s draws its own nonce — it takes the one its caller drew (a pair of a decide series, or a pure builder whose inputs the call archive keeps)", pos, n)
 		}
 	}
 }

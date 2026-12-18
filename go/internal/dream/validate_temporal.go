@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/GottZ/ctx/internal/backends"
+	"github.com/GottZ/ctx/internal/callarchive"
 	"github.com/GottZ/ctx/internal/llm"
 	"github.com/GottZ/ctx/internal/llmlog"
 	"github.com/GottZ/ctx/internal/promptguard"
@@ -227,6 +228,11 @@ func ValidateTemporal(ctx context.Context, pool *pgxpool.Pool, r *Router, opts l
 	entry := newDreamEntry("dream-temporal", temporalValidationPrompt, userPrompt, []string{block.ID},
 		promptTemporalReview)
 	defer func() { llmlog.Record(pool, entry.Slimmed(r.Devmode)) }()
+	if callarchive.Enabled() { // the inputs only while the archive records
+		ctx = archiveCall(ctx, "dream-temporal", promptTemporalReview,
+			temporalReviewInputs{Title: block.Title, Content: block.Content, CreatedAt: block.CreatedAt}, "",
+			archiveScopes(block.Scope), []string{block.ID}, block.Sensitivity, entry)
+	}
 
 	start := time.Now()
 	resp, served, attempts, err := r.temporalReview(ctx, block, userPrompt, validateOpts)

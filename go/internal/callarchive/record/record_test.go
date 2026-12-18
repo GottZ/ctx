@@ -86,10 +86,13 @@ func testPolicy() Policy {
 	}
 }
 
+// testCall is a call over scopes whose prompt shows a block (the anchor
+// Begin requires, callarchive.Call.Anchored).
 func testCall(scopes ...string) *callarchive.Call {
 	c := callarchive.NewCall("guard-verdict")
 	c.Scopes = scopes
 	c.Sensitivity = "internal"
+	c.BlockIDs = []string{"019f0000-0000-7000-8000-0000000000aa"}
 	return c
 }
 
@@ -119,6 +122,21 @@ func TestBeginAdmission(t *testing.T) {
 	if a := r.Begin(callarchive.WithCall(ctx, testCall()), httpx.WireOpenAIChat, "/", []byte("{}")); a != nil {
 		t.Error("a call without scopes was admitted")
 	}
+	// #698 point 11: a call no block and no caller ties to its tenants.
+	c = testCall("s1")
+	c.BlockIDs = nil
+	if a := r.Begin(callarchive.WithCall(ctx, c), httpx.WireOpenAIChat, "/", []byte("{}")); a != nil {
+		t.Error("a call without blocks and without a caller's anchor was admitted")
+	}
+	c.HomeScope = "s1"
+	if a := r.Begin(callarchive.WithCall(ctx, c), httpx.WireOpenAIChat, "/", []byte("{}")); a != nil {
+		t.Error("a call whose home scope names no tenant was admitted")
+	}
+	c = testCall("s1")
+	c.BlockIDs, c.HomeScope, c.HomeTenant = nil, "s1", "t-on"
+	if a := r.Begin(callarchive.WithCall(ctx, c), httpx.WireOpenAIChat, "/", []byte("{}")); a == nil {
+		t.Error("a call anchored by its caller's home scope and tenant was refused")
+	}
 	r.tenantOf.Store("s-off", tenantSeen{tenant: "t-off", at: time.Now()})
 	r.tenantOf.Store("s-stale", tenantSeen{tenant: "t-off", at: time.Now().Add(-2 * tenantCacheTTL)})
 	if a := r.Begin(callarchive.WithCall(ctx, testCall("s-stale")), httpx.WireOpenAIChat, "/", []byte("{}")); a == nil {
@@ -131,7 +149,7 @@ func TestBeginAdmission(t *testing.T) {
 		t.Error("an admissible call was refused")
 	}
 	s := r.Stats()
-	if s.SkippedNoContext != 1 || s.SkippedSensitivity != 2 || s.SkippedUnlisted != 1 || s.SkippedTenant != 2 {
+	if s.SkippedNoContext != 1 || s.SkippedSensitivity != 2 || s.SkippedUnlisted != 1 || s.SkippedTenant != 4 {
 		t.Errorf("counters %+v", s)
 	}
 	pol.Record = false

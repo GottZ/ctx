@@ -1309,7 +1309,10 @@ func distillCoverage(claim, chunk string) float64 {
 // variants are the prompt's variants for the rows that pick one
 // (distillVariantPrompts); variant names the one the answering row got, ""
 // for the body.
-func (s *Scheduler) distillCall(ctx context.Context, d distillCallOpts, system, user string, variants *llm.PromptVariants, blockIDs []string) (answer, backend, model, variant string, err error) {
+//
+// arch is what the call archive keeps of the call beyond its wire (#680):
+// the items, the nonce and the arm's one scope.
+func (s *Scheduler) distillCall(ctx context.Context, d distillCallOpts, system, user string, variants *llm.PromptVariants, blockIDs []string, arch *llm.Archive) (answer, backend, model, variant string, err error) {
 	var served, servedModel string
 	resp, err := llm.ChainCall{
 		Pool:     s.backendPool,
@@ -1334,6 +1337,7 @@ func (s *Scheduler) distillCall(ctx context.Context, d distillCallOpts, system, 
 		// the same value on its own row (chain.go:700-701), so the block and
 		// the log row can be read against each other.
 		OnServed: func(name, m string) { served, servedModel = name, m },
+		Archive:  arch,
 	}.Do(ctx, s.pool, s.backgroundAdmission())
 	if err != nil {
 		return "", served, servedModel, "", err
@@ -1587,7 +1591,11 @@ func (s *Scheduler) distillOneCall(ctx context.Context, t distillTick, group []d
 	}
 
 	started := time.Now()
-	answer, backend, model, variant, err := s.distillCall(ctx, t.opts, system, user, variants, shown.blockIDs)
+	// The call archive (#680): the items, rendered with this nonce, all read
+	// from the arm's one scope (distillScope; the source reads nothing
+	// else). The row's sensitivity is the call's fixed credentials.
+	arch := &llm.Archive{Inputs: distillInputs{Items: group}, Nonces: []string{nonce}, Scopes: []string{t.scope}}
+	answer, backend, model, variant, err := s.distillCall(ctx, t.opts, system, user, variants, shown.blockIDs, arch)
 	t.gpu.add(time.Since(started))
 	t.calls.add()
 	res.calls++

@@ -828,6 +828,9 @@ func TranslateQuery(ctx context.Context, db *pgxpool.Pool, bpool *backends.Pool,
 		APIKeyID:   apiKeyID, // T35b: foreground caller attribution
 		Quota:      quota,
 		QuotaScope: quotaScope,
+		// The prompt shows no block: the caller's home scope (the request's
+		// owner) is the row's scope and its anchor (#680).
+		Archive: &Archive{Inputs: translateInputs{Query: query}},
 	}.Do(ctx, db, adm)
 	if err != nil {
 		return query, fmt.Errorf("llm: translate: %w", err)

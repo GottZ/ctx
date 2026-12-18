@@ -11,6 +11,7 @@ import (
 
 	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/blocktype"
+	"github.com/GottZ/ctx/internal/callarchive"
 	"github.com/GottZ/ctx/internal/guard"
 	"github.com/GottZ/ctx/internal/llm"
 	"github.com/GottZ/ctx/internal/llmlog"
@@ -240,9 +241,14 @@ func (g *dailyGuardStat) total() int {
 // content into the synthesis prompt. ID feeds the deterministic report→source
 // structural edges (writeReportSourceLinks), never the prompt.
 type dailyNewBlock struct {
-	ID       string
-	Title    string
-	Category string
+	ID       string `json:"id"`
+	Title    string `json:"title"`
+	Category string `json:"category"`
+	// Sensitivity is the block's as stored: the call archive's row is as
+	// sensitive as the most sensitive title it shows, scope floor applied
+	// (dailyArchiveSensitivity, #680), whatever the chain resolves at.
+	// Never part of the prompt.
+	Sensitivity backends.Sensitivity `json:"sensitivity"`
 }
 
 // dailySynthesisHourUTC mirrors the scheduler's dailySynthesisHour (events
@@ -356,6 +362,17 @@ func generateDailyReportWindow(ctx context.Context, pool *pgxpool.Pool, r *Route
 	// row, so the daily-synthesis entry is constructed WITHOUT the field.
 	entry := newDreamEntry("dream-daily-synthesis", sysPrompt, userPrompt, nil, sysPromptID)
 	defer func() { llmlog.Record(pool, entry.Slimmed(r.Devmode)) }()
+	// The call archive (#680): the prompt shows the titles of the new blocks
+	// of the report's scope and counts; the scope's tenant anchors the row
+	// (also on a day without a new block), and the row is as sensitive as
+	// the chain's internal or the most sensitive title.
+	if callarchive.Enabled() { // the lookup and the copies only while the archive records
+		ctx = dailyReportOwner(ctx, pool, scope)
+		ctx = archiveCall(ctx, "dream-daily-synthesis", sysPromptID,
+			dailyInputs{Date: date, Decisions: decisions, DreamLinks: dreamLinks, StructLinks: structLinks,
+				NewBlocks: newBlocks, GuardQueue: guardQueue},
+			"", archiveScopes(scope), dailyBlockIDs(newBlocks), dailyArchiveSensitivity(r, scope, newBlocks), entry)
+	}
 
 	variants := dailySynthesisVariants(sysPromptID)
 	opts := asCaller(dailySynthesisOptions(), "dream-daily-synthesis")
@@ -547,7 +564,7 @@ func scanDailyDecisions(rows pgx.Rows, err error) ([]dailyDecisionStat, error) {
 // appears in a re-synthesized report.
 func fetchDailyNewBlocks(ctx context.Context, pool *pgxpool.Pool, scope string, from, to time.Time) ([]dailyNewBlock, error) {
 	rows, err := pool.Query(ctx,
-		`SELECT id::text, title, category FROM context_blocks
+		`SELECT id::text, title, category, sensitivity FROM context_blocks
 		 WHERE NOT is_archived
 		   AND created_at >= $2 AND created_at < $3
 		   AND scope = $1
@@ -563,9 +580,11 @@ func fetchDailyNewBlocks(ctx context.Context, pool *pgxpool.Pool, scope string, 
 	var out []dailyNewBlock
 	for rows.Next() {
 		var b dailyNewBlock
-		if err := rows.Scan(&b.ID, &b.Title, &b.Category); err != nil {
+		var sens string
+		if err := rows.Scan(&b.ID, &b.Title, &b.Category, &sens); err != nil {
 			return nil, fmt.Errorf("scan new block: %w", err)
 		}
+		b.Sensitivity = backends.Sensitivity(sens)
 		out = append(out, b)
 	}
 	return out, rows.Err()

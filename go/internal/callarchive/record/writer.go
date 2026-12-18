@@ -258,9 +258,18 @@ func (r *Recorder) insert(rw *row, pol Policy, hdr headerCols, reqKey, reqZ []by
 	slices.Sort(scopes)
 	scopes = slices.Compact(scopes)
 	return pgxdb.Write(ctx, r.opts.Pool, pgxdb.At("call archive: insert"), func(tx pgx.Tx) error {
-		tenants, err := r.tenantsOf(ctx, tx, scopes)
+		tenants, owner, err := r.tenantsOf(ctx, tx, scopes)
 		if err != nil {
 			return err
+		}
+		// A request-bound call: its home scope still belongs to the
+		// caller's tenant (callarchive.Call.HomeTenant). A home scope that
+		// changed hands since the call — its tenant deleted, the name given
+		// to another — writes no row under the next owner (#698 point 11);
+		// the gate below then holds that tenant, so its delete waits for
+		// this insert or comes first.
+		if h := rw.call.HomeScope; h != "" && (owner[h] == "" || !strings.EqualFold(owner[h], rw.call.HomeTenant)) {
+			return errSkipTenant
 		}
 		for _, t := range tenants {
 			if !pol.Tenants[t] {
@@ -324,37 +333,35 @@ func (r *Recorder) holdBlocks(ctx context.Context, tx pgx.Tx, ids []string) erro
 	return nil
 }
 
-// tenantsOf is the sorted tenants of scopes; errSkipTenant when a scope has
-// none. It refreshes the early-skip cache.
-func (r *Recorder) tenantsOf(ctx context.Context, tx pgx.Tx, scopes []string) ([]string, error) {
+// tenantsOf is the sorted tenants of scopes and the tenant of each scope;
+// errSkipTenant when a scope has none. It refreshes the early-skip cache.
+func (r *Recorder) tenantsOf(ctx context.Context, tx pgx.Tx, scopes []string) ([]string, map[string]string, error) {
 	rows, err := tx.Query(ctx, tenantsOfSQL, scopes)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer rows.Close()
-	seen := map[string]bool{}
+	owner := make(map[string]string, len(scopes))
 	var tenants []string
-	mapped := 0
 	for rows.Next() {
 		var scope, tenant string
 		if err := rows.Scan(&scope, &tenant); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		r.tenantOf.Store(scope, tenantSeen{tenant: tenant, at: time.Now()})
-		mapped++
-		if !seen[tenant] {
-			seen[tenant] = true
+		owner[scope] = tenant
+		if !slices.Contains(tenants, tenant) {
 			tenants = append(tenants, tenant)
 		}
 	}
 	if err := rows.Err(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	if mapped != len(scopes) {
-		return nil, errSkipTenant
+	if len(owner) != len(scopes) {
+		return nil, nil, errSkipTenant
 	}
 	slices.Sort(tenants)
-	return tenants, nil
+	return tenants, owner, nil
 }
 
 func (r *Recorder) insertRow(ctx context.Context, tx pgx.Tx, rw *row, hdr headerCols, scopes []string, reqKey, reqZ []byte, reqBytes int, respZ []byte, respBytes int, inZ []byte, stored int64) error {

@@ -1,0 +1,110 @@
+package llm
+
+import (
+	"maps"
+	"slices"
+	"time"
+
+	"github.com/GottZ/ctx/internal/callarchive"
+)
+
+// The builder inputs the call archive keeps of the llm package's chain
+// calls (issue #680): per call site the arguments its builder renders the
+// prompt from, so that a later build renders the same case again. Each type
+// names its builder.
+
+// translateInputs are the inputs of the query translation: the system
+// prompt is the constant translationSystemPrompt (or a variant's body,
+// named on the attempt), the user prompt is the query as it is.
+type translateInputs struct {
+	Query string `json:"query"`
+}
+
+// temporalInputs are the inputs of the temporal normalisation: the system
+// prompt is fmt.Sprintf(temporalPromptTemplate, buildCalendar(Now)), the
+// user prompt the query as it is.
+type temporalInputs struct {
+	Query string    `json:"query"`
+	Now   time.Time `json:"now"`
+}
+
+// classifyInputs are the inputs of buildClassifyUser (the system prompt is
+// the constant classifySystemPrompt).
+type classifyInputs struct {
+	Question string `json:"question"`
+	Title    string `json:"title"`
+	Content  string `json:"content"`
+}
+
+// synthesisInputs are the inputs of buildPromptWith for every rendering a
+// synthesis call may send: the query, the temporal dates, the clock reading,
+// and per rendering — "" for the body, else the variant's name — the
+// sources its budget pass kept and their cut. The body's text is the one
+// the call's prompt identity names (selectSystemPrompt), a variant's the
+// one its name does (synthesisVariants).
+type synthesisInputs struct {
+	Query         string                        `json:"query"`
+	TemporalDates []TemporalDate                `json:"temporal_dates,omitempty"`
+	Now           time.Time                     `json:"now"`
+	Renderings    map[string]synthesisRendering `json:"renderings"`
+}
+
+// synthesisRendering is one rendering's part of synthesisInputs.
+type synthesisRendering struct {
+	Sources   []synthesisSourceInput `json:"sources"`
+	SourceCut int                    `json:"source_cut"`
+}
+
+// synthesisSourceInput is a Source as buildPromptWith reads it, with its id
+// and scope for the reader.
+type synthesisSourceInput struct {
+	ID        string  `json:"id"`
+	Scope     string  `json:"scope"`
+	Title     string  `json:"title"`
+	Category  string  `json:"category"`
+	Content   string  `json:"content"`
+	Score     float64 `json:"score"`
+	AgeDays   int     `json:"age_days"`
+	Untrusted bool    `json:"untrusted,omitempty"`
+}
+
+// synthesisArchive is the call archive's part of a synthesis call over
+// builds (the body "" and every variant the chain's rows pick); nil while
+// the archive does not record (the copy costs a call nothing then), and nil
+// when a source's scope is unknown: a row must name the scope of every
+// block it shows, or the tenant decision and the offboarding would miss
+// one.
+func synthesisArchive(query string, dates []TemporalDate, now time.Time, nonce string, builds map[string]synthesisBuild) *Archive {
+	if !callarchive.Enabled() {
+		return nil
+	}
+	in := synthesisInputs{Query: query, TemporalDates: dates, Now: now,
+		Renderings: make(map[string]synthesisRendering, len(builds))}
+	var scopes []string
+	for _, name := range slices.Sorted(maps.Keys(builds)) {
+		b := builds[name]
+		r := synthesisRendering{SourceCut: b.cut, Sources: make([]synthesisSourceInput, len(b.sources))}
+		for i, s := range b.sources {
+			if s.Scope == "" {
+				return nil
+			}
+			r.Sources[i] = synthesisSourceInput{ID: s.ID, Scope: s.Scope, Title: s.Title, Category: s.Category,
+				Content: s.Content, Score: s.Score, AgeDays: s.AgeDays, Untrusted: s.Untrusted}
+			scopes = append(scopes, s.Scope)
+		}
+		in.Renderings[name] = r
+	}
+	return &Archive{Inputs: in, Nonces: []string{nonce}, Scopes: scopes}
+}
+
+// synthesisBlockIDs are the ids of every source any rendering of builds
+// carries.
+func synthesisBlockIDs(builds map[string]synthesisBuild) []string {
+	var ids []string
+	for _, b := range builds {
+		for _, s := range b.sources {
+			ids = append(ids, s.ID)
+		}
+	}
+	return ids
+}
