@@ -110,6 +110,72 @@ negative_conf_ok() {
 }
 
 # =====================================================================
+# A keyword the question forces: a date of last week (#709)
+# =====================================================================
+#
+# T01 asks what changed last week. Its answer changes every week by design, so
+# no fixed word holds: the case failed a correct answer that named the week and
+# its release without saying "block", "store" or "context". What the question
+# does force is the week. The server resolves "letzte Woche" by rule to the
+# Monday and the Sunday before this week's Monday (matchRelativeWeek and
+# isoWeekBounds, go/internal/llm/temporal_rules.go) and the model answers about
+# that range, so an answer to the question names a day of it.
+#
+# The keyword alternative "@last-week" stands for that check in the KEYWORDS
+# column. It is defined up here, above the sourcing guard, so
+# eval-matcher_test.sh reaches it without .env and without a server.
+
+# answer_names_last_week <answer> [now] — true when the answer names a day of
+# last week (Monday to Sunday). now is "YYYY-MM-DDTHH:MM:SSZ" (UTC) and
+# defaults to the clock; the tests pin it.
+#
+# Spellings: 2026-12-07, 7.12. / 07.12.2026, 7. Dezember / 7. Dez., December 7 /
+# Dec 7th, 7 December / 7th of December. A day is matched as a whole: "17.12."
+# does not name the 7th, and neither does the "7.12." inside "v5.7.12.".
+#
+# The server computes the week on its own clock. A ctxd container runs on UTC
+# unless the operator sets a zone, which is at most 14 hours off. Within 14
+# hours of a week's turn the check therefore takes the days of both weeks the
+# server may mean; at every other time that is one week.
+answer_names_last_week() {
+  local answer="$1" now="${2:-}"
+  printf '%s' "$answer" | EVAL_NOW="$now" python3 -c '
+import datetime as dt, os, re, sys
+
+answer = sys.stdin.read().lower()
+raw = os.environ.get("EVAL_NOW", "")
+if raw:
+    now = dt.datetime.strptime(raw, "%Y-%m-%dT%H:%M:%SZ")
+else:
+    now = dt.datetime.now(dt.timezone.utc).replace(tzinfo=None)
+
+DE = ["januar", "februar", "märz", "april", "mai", "juni", "juli", "august",
+      "september", "oktober", "november", "dezember"]
+EN = ["january", "february", "march", "april", "may", "june", "july", "august",
+      "september", "october", "november", "december"]
+
+days = set()
+for shift in (-14, 0, 14):
+    t = now + dt.timedelta(hours=shift)
+    monday = (t - dt.timedelta(days=t.isoweekday() - 1 + 7)).date()
+    days.update(monday + dt.timedelta(days=i) for i in range(7))
+
+for d in sorted(days):
+    de, en = DE[d.month - 1], EN[d.month - 1]
+    forms = (
+        r"(?<!\d)%04d-%02d-%02d(?!\d)" % (d.year, d.month, d.day),
+        r"(?<![\d.])0?%d\.\s?0?%d\.(?!\d{1,2}\.)" % (d.day, d.month),
+        r"(?<![\d.])0?%d\.\s?(?:%s|%s\b)" % (d.day, de, de[:3]),
+        r"\b(?:%s|%s)\.?\s+0?%d(?:st|nd|rd|th)?(?![\d.])" % (en, en[:3], d.day),
+        r"(?<![\d.])0?%d(?:st|nd|rd|th)?\s+(?:of\s+)?(?:%s|%s\b)" % (d.day, en, en[:3]),
+    )
+    if any(re.search(f, answer) for f in forms):
+        sys.exit(0)
+sys.exit(1)
+'
+}
+
+# =====================================================================
 # Instrumentation (Welle M-W6)
 # =====================================================================
 #
@@ -573,6 +639,8 @@ except:
 # KEYWORDS: comma-separated strings that MUST appear in the answer (case-insensitive)
 #           OR-alternatives: use ~ separator (e.g. "german~deutsch" matches either)
 #           For retrieval tests: keywords that must appear in result titles/previews
+#           Synthesis tests only: the alternative "@last-week" is no word but the
+#           check answer_names_last_week (a day of last week, in any spelling)
 # SOURCE_TITLES: comma-separated substrings that must appear in at least one source title
 #                (case-insensitive, INFORMATIONAL only — does not affect PASS/FAIL)
 
@@ -629,7 +697,7 @@ I07|synthesis|Liste alle Kategorien im Context Store auf|confident|infrastructur
 I08|synthesis|Explain the blob storage authentication|confident|key,hash,blob|EN imperative, blob auth
 
 # --- TEMPORAL (queries with temporal references — tests FTS expansion + Gravity Boost) ---
-T01|synthesis|Was wurde letzte Woche im Context Store geändert?|confident|block~store~context|Relative week reference
+T01|synthesis|Was wurde letzte Woche im Context Store geändert?|confident|@last-week|Relative week reference
 T02|synthesis|Welche Architektur-Entscheidungen wurden im März 2026 getroffen?|confident|rrf~guard~embedding~scope|Month+year reference
 T03|synthesis|What embedding changes happened recently?|confident|embedding~embed|EN temporal, recent
 T04|synthesis|What happened at night during the infrastructure work?|any||LLM fallback: night triggers intent but escapes all matchers (confidence varies)
@@ -724,6 +792,16 @@ for s in d.get('sources',[]):
       IFS='~' read -ra KW_ALTS <<< "$kw_group"
       local found=false
       for alt in "${KW_ALTS[@]}"; do
+        if [[ "$alt" == "@last-week" ]]; then
+          # Not a word: a day of last week in any spelling (#709). It reads the
+          # answer as given, not answer_kw, whose decimal dots would turn
+          # "7,12" into a date.
+          if answer_names_last_week "$answer"; then
+            found=true
+            break
+          fi
+          continue
+        fi
         if echo "$answer_kw" | grep -qiF "$alt"; then
           found=true
           break

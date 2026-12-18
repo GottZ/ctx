@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 #
-# Gate for eval.sh's negative-case matcher (Welle V-W2).
+# Gate for eval.sh's negative-case matcher (Welle V-W2) and its "@last-week"
+# keyword check (#709).
 #
 # Usage: bash eval-matcher_test.sh
 #
-# Sources eval.sh for negative_conf_ok/answer_is_refusal only — eval.sh returns
+# Sources eval.sh for negative_conf_ok, answer_is_refusal and
+# answer_names_last_week only — eval.sh returns
 # before its .env preflight when it is sourced rather than executed, so this
 # test needs neither .env nor a running server and fires no query.
 #
@@ -113,6 +115,82 @@ check ok  "confident + rejection text in body (regex rescue)"          "confiden
 check ok  "confident + 'keine relevanten' (pre-V-W2 marker kept)"      "confident" "es gibt keine relevanten quellen dazu."
 check nok "confident + real answer"                                    "confident" "$REAL_ANSWER"
 check nok "confident + empty answer"                                   "confident" ""
+
+# =====================================================================
+# The "@last-week" keyword of T01 (#709)
+# =====================================================================
+#
+# answer_names_last_week mirrors the server's rule for "letzte Woche": Monday
+# to Sunday before this week's Monday (matchRelativeWeek, isoWeekBounds in
+# go/internal/llm/temporal_rules.go). The clock is pinned per case.
+
+if ! declare -F answer_names_last_week >/dev/null; then
+  echo "[FATAL] answer_names_last_week is not defined after sourcing eval.sh"
+  exit 1
+fi
+
+# check_week <expected: ok|nok> <name> <now> <answer>
+check_week() {
+  local expected="$1" name="$2" now="$3" answer="$4"
+  local got
+  if answer_names_last_week "$answer" "$now"; then got="ok"; else got="nok"; fi
+  if [[ "$got" == "$expected" ]]; then
+    T_PASS=$(( T_PASS + 1 ))
+    printf '[OK]   %-58s expected=%-3s got=%s\n' "$name" "$expected" "$got"
+  else
+    T_FAIL=$(( T_FAIL + 1 ))
+    printf '[FAIL] %-58s expected=%-3s got=%s\n' "$name" "$expected" "$got"
+  fi
+}
+
+echo ""
+echo "--- @last-week (T01) ---"
+
+# Friday 2026-12-18: last week is 2026-12-07 (Monday) to 2026-12-13 (Sunday).
+FRI="2026-12-18T11:00:00Z"
+# The shape of the answer #709 reports as failed: right, and without "block",
+# "store" or "context".
+check_week ok  "week range in ISO dates (the answer of #709)"        "$FRI" "letzte woche (2026-12-07 bis 2026-12-13) wurde ctx v5.95.3 veröffentlicht."
+check_week ok  "one day, German month name"                          "$FRI" "am 11. dezember wurde v5.95.3 deployed."
+check_week ok  "one day, German numeric"                             "$FRI" "die änderung kam am 11.12. auf den server."
+check_week ok  "German numeric with zero and year"                   "$FRI" "seit dem 07.12.2026 gilt die neue grenze."
+check_week ok  "German range, the day before the month name"         "$FRI" "vom 7. bis 13. dezember gab es zwei releases."
+check_week ok  "English month first, ordinal"                        "$FRI" "it was released on december 9th."
+check_week ok  "English day first"                                   "$FRI" "released on 9 december after review."
+check_week ok  "English short month"                                 "$FRI" "deployed dec 13, late in the evening."
+check_week ok  "last day of the week (Sunday)"                       "$FRI" "stand 2026-12-13."
+# MANDATORY negative probes: the old keywords alone no longer pass, and a date
+# of another week is no date of last week.
+check_week nok "old keywords, no date (block, store, context)"       "$FRI" "im context store wurde ein block geändert."
+check_week nok "empty answer"                                        "$FRI" ""
+check_week nok "this week's Monday"                                  "$FRI" "am 2026-12-14 wurde v5.96.0 veröffentlicht."
+check_week nok "the Sunday before last week"                         "$FRI" "am 2026-12-06 wurde v5.95.0 veröffentlicht."
+check_week nok "17.12. does not name the 7th"                        "$FRI" "am 17.12. wurde v5.100.0 deployed."
+check_week nok "17. dezember does not name the 7th"                  "$FRI" "am 17. dezember wurde v5.100.0 deployed."
+check_week nok "december 70 is no day"                               "$FRI" "december 70 items were moved."
+check_week nok "a version number that ends like a date"              "$FRI" "v5.7.12. ist die neue version."
+check_week nok "the same day of another month"                       "$FRI" "am 11. november wurde v5.60.0 deployed."
+check_week nok "a decimal comma is no date"                          "$FRI" "die tabelle wuchs um 7,12 gb."
+
+# Month and year turn. Wednesday 2027-01-06: last week is 2026-12-28 to 2027-01-03.
+WED="2027-01-06T12:00:00Z"
+check_week ok  "year turn: 31. dezember"                             "$WED" "am 31. dezember kam der letzte release des jahres."
+check_week ok  "year turn: 1.1."                                     "$WED" "am 1.1. lief nur der nachtlauf."
+check_week ok  "year turn: Sunday in ISO"                            "$WED" "stand 2027-01-03."
+check_week nok "year turn: this week's Monday"                       "$WED" "stand 2027-01-04."
+
+# The week's turn. Monday 2026-12-14 05:00 UTC: a server up to 14 hours behind
+# UTC is still on Sunday and means 11-30 to 12-06; one on UTC means 12-07 to
+# 12-13. Both pass, this week does not.
+MON="2026-12-14T05:00:00Z"
+check_week ok  "week turn: the week a server on UTC means"           "$MON" "stand 2026-12-08."
+check_week ok  "week turn: the week a server behind UTC means"       "$MON" "stand 2026-12-01."
+check_week nok "week turn: this week"                                "$MON" "stand 2026-12-15."
+check_week nok "week turn: three weeks back"                         "$MON" "stand 2026-11-29."
+# Away from the turn there is one week only.
+MID="2026-12-16T12:00:00Z"
+check_week ok  "mid-week: last week"                                 "$MID" "stand 2026-12-08."
+check_week nok "mid-week: the week before last"                      "$MID" "stand 2026-12-01."
 
 echo ""
 echo "-----------------------------------------------------------------"
