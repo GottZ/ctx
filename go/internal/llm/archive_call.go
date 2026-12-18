@@ -2,7 +2,6 @@ package llm
 
 import (
 	"context"
-	"slices"
 
 	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/callarchive"
@@ -30,12 +29,15 @@ type Archive struct {
 	// Scopes are the scopes of every block whose text or title the prompt
 	// shows.
 	Scopes []string
-	// BlockIDs are the blocks whose text the inputs hold beyond the ones a
-	// rendering shows (the call's BlockIDs and its variants'): a builder
-	// whose budget pass can leave a block out of every rendering keeps it
-	// in its inputs, so that they render the prompt again. The row names
-	// them too, and a hard delete of one takes the row (#716). The llmlog
-	// row stays the egress trace and does not name them.
+	// BlockIDs, when not nil, are the blocks the archive row names in place
+	// of the call's BlockIDs and its variants' (the llmlog row's): every
+	// block whose text or title the prompt or the inputs hold, no more. A
+	// call site sets it where the llmlog row's list is another one: the
+	// distill call keeps its whole group in its inputs, also the items its
+	// budget pass leaves out of every rendering; the cluster label's llmlog
+	// row names the topic's whole core (ctx-armcost joins on it), its prompt
+	// at most PromptMaxTitles of it (#716). A hard delete of a named block
+	// takes the row.
 	BlockIDs []string
 }
 
@@ -43,7 +45,8 @@ type Archive struct {
 // call archive records, and returns its id for the llmlog row's
 // metadata.call_id (the bridge from an archive row to it): a fresh id, the
 // group of ctx, the prompt identity, a's inputs, nonces and scopes, the
-// block ids with a's, the sensitivity the chain resolves at, the caller, and the
+// block ids (a's when it names them), the sensitivity the chain resolves at,
+// the caller, and the
 // request's owner (its home scope joins the scopes and anchors the call,
 // callarchive.Call.Own). Off, or without a, it returns ctx as it is and
 // costs one atomic load; ChainCall.Do and Synthesize call it only while the
@@ -69,7 +72,10 @@ func archiveCall(ctx context.Context, a *Archive, pipeline string, prompt prompt
 	c.Inputs = callarchive.MarshalInputs(a.Inputs)
 	c.Nonces = callarchive.SortedSet(a.Nonces...)
 	c.Scopes = callarchive.SortedSet(a.Scopes...)
-	c.BlockIDs = callarchive.SortedSet(append(slices.Clone(blockIDs), a.BlockIDs...)...)
+	if a.BlockIDs != nil {
+		blockIDs = a.BlockIDs
+	}
+	c.BlockIDs = callarchive.SortedSet(blockIDs...)
 	c.Sensitivity = string(required)
 	c.Caller = apiKeyID
 	c.Own(ctx)

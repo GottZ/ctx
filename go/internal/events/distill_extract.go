@@ -1595,8 +1595,9 @@ func (s *Scheduler) distillOneCall(ctx context.Context, t distillTick, group []d
 	// from the arm's one scope (distillScope; the source reads nothing
 	// else). The row's sensitivity is the call's fixed credentials. The
 	// inputs hold the whole group, also the items the prompt budget left
-	// out of every rendering, so the row names every block of the group
-	// (#716); the llmlog row names the shown ones.
+	// out of every rendering, so the archive row names every block of the
+	// group (#716), a superset of every rendering's; the llmlog row names
+	// the shown ones.
 	arch := &llm.Archive{Inputs: distillInputs{Items: group}, Nonces: []string{nonce}, Scopes: []string{t.scope},
 		BlockIDs: distillItemBlocks(group)}
 	answer, backend, model, variant, err := s.distillCall(ctx, t.opts, system, user, variants, shown.blockIDs, arch)

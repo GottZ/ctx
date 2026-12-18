@@ -17,11 +17,12 @@ import (
 
 // TestArchivePipelineClusterLabelNamesTheBlocksItShows (#716 round 2, P6;
 // the bot and the reviewer's H-2): the prompt shows at most PromptMaxTitles
-// titles of the core (loadCore). The row names exactly the blocks whose
-// titles the prompt shows, not the whole core: a block the prompt leaves out
-// neither ties the row to it (a filtered purge of it would take the row)
-// nor drops the row when it is deleted before the insert. The llmlog row
-// names the same blocks.
+// titles of the core (loadCore). The archive row names exactly the blocks
+// whose titles the prompt shows, not the whole core: a block the prompt
+// leaves out neither ties the row to it (a filtered purge of it would take
+// the row) nor drops the row when it is deleted before the insert. The
+// llmlog row keeps the whole core (ctx-armcost joins a call to its topic by
+// it).
 func TestArchivePipelineClusterLabelNamesTheBlocksItShows(t *testing.T) {
 	ctx := context.Background()
 	pool := testdb.SetupTestDB(t)
@@ -77,7 +78,7 @@ func TestArchivePipelineClusterLabelNamesTheBlocksItShows(t *testing.T) {
 		  WHERE pipeline = $1 AND metadata->>'call_id' = $2`, Pipeline, got[0].callID).Scan(&logBlocks); err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Equal(arcTLSorted(logBlocks), shown) {
-		t.Errorf("llmlog block_ids %v, want the shown blocks %v", logBlocks, shown)
+	if !slices.Equal(arcTLSorted(logBlocks), core) {
+		t.Errorf("llmlog block_ids %v, want the whole core %v", logBlocks, core)
 	}
 }

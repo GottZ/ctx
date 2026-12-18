@@ -509,16 +509,17 @@ func labelOne(ctx context.Context, d Deps, c candidate, st *Stats) time.Duration
 	user := buildUser(nonce, core)
 
 	// The call archive (#680): the builder's inputs, the nonce and the
-	// topic's scope (loadCore reads the core within it). The row's blocks,
-	// as the llmlog row's, are the ones whose titles the prompt shows
-	// (loadCore's), not the whole core (#716): a core block past
-	// PromptMaxTitles, archived or of a hidden type is not in the prompt.
+	// topic's scope (loadCore reads the core within it). The archive row's
+	// blocks are the ones whose titles the prompt shows (loadCore's), not
+	// the whole core (#716): a core block past PromptMaxTitles, archived or
+	// of a hidden type is not in the prompt. The llmlog row keeps the whole
+	// core, which ctx-armcost joins a call to its topic by.
 	arch := &llm.Archive{Inputs: labelInputs{Language: d.Cfg.Language, Core: core},
-		Nonces: []string{nonce}, Scopes: []string{c.scope}}
+		Nonces: []string{nonce}, Scopes: []string{c.scope}, BlockIDs: shown}
 
 	callCtx, cancel := context.WithTimeout(ctx, callTimeoutOf(d.Cfg))
 	wire := time.Now()
-	answer, model, err := d.Chat(callCtx, d, required, system, user, shown, arch)
+	answer, model, err := d.Chat(callCtx, d, required, system, user, c.coreBlocks, arch)
 	took := time.Since(wire)
 	cancel()
 	if err != nil {
