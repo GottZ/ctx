@@ -1708,6 +1708,7 @@ OVERLAID_REQUIRED = {
     "memory.user_profile_enabled": "memory:\n  user_profile_enabled: true\n",
     "display.credits_notices": "display:\n  credits_notices: true\n",
     "agent.disabled_toolsets": "agent:\n  disabled_toolsets: [memory]\n",
+    "plugins.auto_apply": "plugins:\n  auto_apply: true\n",
 }
 
 
@@ -2072,6 +2073,64 @@ def test_red_without_credits_notices_off_members_get_the_operators_account_figur
     _edit_member_config(w, lambda doc: doc.get("display", {}).pop("credits_notices", None))
     notices = _credits_notices(w, monkeypatch, 411)
     assert notices and any("$" in n for n in notices), notices
+
+
+def _auto_apply(w, mid: int) -> bool:
+    """Whether Hermes' plugin update tick would apply updates for the profile a member's message is routed to: Hermes'
+    own switch (``hermes_cli/plugins_cadence.py:auto_apply_enabled``) read in that profile's scope, as the gateway's
+    housekeeping runs it once per served profile (``gateway/run.py``, ``profile_scoped_chore``)."""
+    from hermes_cli.plugins_cadence import auto_apply_enabled
+
+    from gateway.run import _profile_runtime_scope
+
+    event = event_for(w, message(w, w.d.member, w.d.channel, mid, "hello"))
+    with _profile_runtime_scope(w.runner._resolve_profile_home_for_source(event.source)):
+        return auto_apply_enabled()
+
+
+def test_a_member_profile_does_not_update_its_plugins_by_itself(hermes, tmp_path, monkeypatch):
+    _test_home(tmp_path, monkeypatch)
+    w = build_world(hermes, tmp_path, monkeypatch)
+    assert _auto_apply(w, 412) is False
+    assert _check(w).ok
+
+
+def test_red_without_auto_apply_off_hermes_follows_its_default(hermes, tmp_path, monkeypatch):
+    """Without the key Hermes' default decides: on from Hermes 1.0.4 (3250cf5eae1), off before."""
+    from hermes_cli.config import DEFAULT_CONFIG
+
+    _test_home(tmp_path, monkeypatch)
+    w = build_world(hermes, tmp_path, monkeypatch)
+    _edit_member_config(w, lambda doc: doc.get("plugins", {}).pop("auto_apply", None))
+    assert _auto_apply(w, 413) is bool(DEFAULT_CONFIG["plugins"].get("auto_apply"))
+    assert [f.path for f in _check(w).findings] == ["plugins.auto_apply"]
+
+
+def test_red_grok_voice_in_voice_channels_follows_the_member_profile_and_the_check_refuses_it(hermes, tmp_path,
+                                                                                               monkeypatch):
+    """``voice.grok_live.discord`` (Hermes 1.0.3): a ``/voice join`` runs in the scope of the profile the message is
+    routed to, and the adapter starts a Grok Voice session when that profile's switch is on
+    (``GrokVoiceCalls.load_config``, read in the join). For a member's join that is the member profile's file."""
+    from hermes_cli.config import DEFAULT_CONFIG
+
+    from gateway.run import _profile_runtime_scope
+
+    _test_home(tmp_path, monkeypatch)
+    w = build_world(hermes, tmp_path, monkeypatch)
+    try:
+        from gateway.voice_realtime.calls import GrokVoiceCalls
+    except ImportError:                    # before Hermes 1.0.3: no live voice in voice channels, and no such key
+        assert "grok_live" not in (DEFAULT_CONFIG.get("voice") or {})
+        return
+    event = event_for(w, message(w, w.d.member, w.d.channel, 414, "/voice join"))
+    home = w.runner._resolve_profile_home_for_source(event.source)
+    with _profile_runtime_scope(home):
+        assert GrokVoiceCalls.load_config() is None
+    _edit_member_config(w, lambda doc: doc.setdefault("voice", {}).setdefault("grok_live", {}).update(discord=True))
+    with _profile_runtime_scope(home):
+        assert GrokVoiceCalls.load_config() is not None                 # the gap the rule closes
+    result = _check(w)
+    assert [(f.path, f.kind) for f in result.findings] == [("voice.grok_live.discord", "locked")], result.problems
 
 
 # ── choosing a profile: the dry run and the real preparation agree ─────────────────────────────────

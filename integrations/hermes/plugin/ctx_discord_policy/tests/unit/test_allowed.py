@@ -40,7 +40,8 @@ def test_required_values_are_what_the_table_asks_for():
     values = allowed.required_values(WS)
     assert values == {"platform_toolsets.discord": ["ctx_discord_policy", "no_mcp"], "gateway.strict": True,
                       "gateway.trust_recent_files": False, "terminal.cwd": WS, "memory.memory_enabled": False,
-                      "memory.user_profile_enabled": False, "display.credits_notices": False}
+                      "memory.user_profile_enabled": False, "display.credits_notices": False,
+                      "plugins.auto_apply": False}
     values["platform_toolsets.discord"].append("x")                       # a copy, not the table's list
     assert allowed.required_values(WS)["platform_toolsets.discord"] == ["ctx_discord_policy", "no_mcp"]
 
@@ -176,6 +177,8 @@ def test_bundled_platform_plugins_may_be_enabled():
     ({"memory": {"user_profile_enabled": "false"}}, "memory.user_profile_enabled", "USER.md"),   # a string
     ({"gateway": {"strict": False}}, "gateway.strict", "trusted folders"),
     ({"display": {"credits_notices": True}}, "display.credits_notices", "members' chats"),
+    ({"plugins": {"auto_apply": True}}, "plugins.auto_apply", "no operator moved there"),
+    ({"plugins": {"auto_apply": "false"}}, "plugins.auto_apply", "no operator moved there"),     # a string
     ({"platform_toolsets": {"discord": ["ctx_discord_policy", "no_mcp", "terminal"]}}, "platform_toolsets.discord",
      "no MCP"),
     ({"platform_toolsets": {"discord": ["ctx_discord_policy"]}}, "platform_toolsets.discord", "no MCP"),
@@ -186,7 +189,7 @@ def test_bundled_platform_plugins_may_be_enabled():
 def test_a_required_value_that_differs(change, path, needle):
     config = base()
     for key, value in change.items():
-        config[key] = {**config[key], **value}
+        config[key] = {**config.get(key, {}), **value}
     found = findings(config, context=CTX)
     assert paths(found) == [(path, REQUIRED)] and needle in found[0].text, found
     assert findings(config, context=CTX, unlocked=[path, path.split(".")[0]]) == found
@@ -516,3 +519,69 @@ def test_a_plugin_hermes_installed_by_default_may_stay_listed_only_while_plugins
         assert [f.path for f in findings(base(plugins={"enabled": ["ctx_discord_policy", "google"],
                                                        "disabled": disabled}), context=context)] == \
             ["plugins.enabled"], disabled
+
+
+# ── Hermes main 6e1207a8890 against 1c995639: every new key and changed default reviewed (4.2.3) ─────────
+
+def test_hermes_does_not_update_the_plugins_of_a_member_profile_by_itself():
+    """``plugins.auto_apply``: Hermes 1.0.4 (3250cf5eae1) applies the updates its daily check finds for a profile
+    without the key and loads the new code into the running gateway. The plugin writes ``false``; the check asks for
+    exactly that (absent, ``true`` or text fail), and no entry of the operator opens it."""
+    assert classify("plugins.auto_apply") == REQUIRED
+    assert allowed.required_values(WS)["plugins.auto_apply"] is False
+    assert not allowed.is_known_unclassified("plugins.auto_apply")
+    assert "set by the plugin" in allowed.unlock_problem("plugins.auto_apply")
+    assert findings(base(), context=CTX) == []
+    config = base()
+    del config["plugins"]["auto_apply"]
+    found = findings(config, context=CTX)
+    assert paths(found) == [("plugins.auto_apply", REQUIRED)], found
+    assert "is not set (the plugin sets it to False)" in found[0].text
+    assert findings(config, context=CTX, unlocked=["plugins", "plugins.auto_apply"]) == found
+
+
+@pytest.mark.parametrize("value", [True, "true", 1, "yes"])
+@pytest.mark.parametrize("unlocked", [[], ["voice.grok_live.discord"], ["voice.grok_live"], ["voice"]])
+def test_grok_voice_in_discord_voice_channels_is_locked(value, unlocked):
+    """``voice.grok_live.discord`` (Hermes 1.0.3): on, a ``/voice join`` routed to the profile starts a live voice
+    model in the voice channel that answers the speakers itself, outside Hermes' turns and the plugin's checks. Only
+    off passes, and no entry of the operator opens it."""
+    assert classify("voice.grok_live.discord") == LOCKED
+    assert "locked" in allowed.unlock_problem("voice.grok_live.discord")
+    found = findings(base(voice={"grok_live": {"discord": value}}), context=CTX, unlocked=unlocked)
+    assert paths(found) == [("voice.grok_live.discord", LOCKED)] and "outside Hermes' turns" in found[0].text
+    for off in (False, None, ""):
+        assert findings(base(voice={"grok_live": {"discord": off}}), context=CTX, unlocked=unlocked) == [], off
+
+
+# Every key of the voice block of Hermes 0.23.2, 1.0.4 to 1.0.6 and main 6e1207a8890
+# (tests/contract/hermes_defaults.json), with the keys Hermes' comments name for the live engines (api_key, GPT-Live's
+# base_url).
+VOICE_KEYS = (
+    "auto_tts auto_tts_mode barge_in barge_in_grace_seconds barge_in_threshold_multiplier beep_enabled beep_volume "
+    "client_direct concise_responses endpoint_max_ms endpoint_ms greeting input_device instructions "
+    "max_recording_seconds output_device record_key silence_duration silence_threshold stop_phrases streaming_stt "
+    "submit_mode thinking_sound voice_chat_mode "
+    "gpt_live.auth gpt_live.model gpt_live.voice gpt_live.instructions gpt_live.api_key gpt_live.base_url "
+    "grok_live.auth grok_live.model grok_live.voice grok_live.instructions grok_live.api_key grok_live.full_duplex "
+    "grok_live.idle_pause_seconds grok_live.require_wake_name grok_live.wake_names grok_live.discord_text_mirror "
+    "gemini_live.model gemini_live.voice gemini_live.instructions gemini_live.google_search "
+    "gemini_live.turn_detection gemini_live.api_key "
+    "elevenlabs_live.model elevenlabs_live.voice elevenlabs_live.instructions elevenlabs_live.api_key").split()
+
+
+@pytest.mark.parametrize("key", VOICE_KEYS)
+def test_the_voice_keys_hermes_has_are_allowed_one_by_one(key):
+    assert classify(f"voice.{key}") == ALLOWED
+
+
+@pytest.mark.parametrize("path", ["voice.brand_new", "voice.grok_live.brand_new", "voice.gemini_live.discord",
+                                  "voice.gpt_live.discord", "voice.elevenlabs_live.base_url"])
+def test_a_voice_key_hermes_adds_is_not_classified(path):
+    """The voice block is read key by key: a key Hermes adds there, also below a live engine, is a finding until it is
+    read (the operator may allow it), not allowed by the block."""
+    assert classify(path) == UNCLASSIFIED
+    leaf = path.split(".")
+    config = base(voice={leaf[1]: {leaf[2]: True}} if len(leaf) == 3 else {leaf[1]: True})
+    assert paths(findings(config, context=CTX)) == [(path, UNCLASSIFIED)]
+    assert findings(config, context=CTX, unlocked=[path]) == []

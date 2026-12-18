@@ -305,6 +305,26 @@ def test_scanner_finds_disguised_values(tmp_path):
         assert not scan.scan_text("t", text, KEY, pats, generic=False), text
 
 
+def test_hermes_defaults_skip_only_the_generic_id_rules(tmp_path):
+    """``tests/contract/hermes_defaults.json`` holds Hermes' public defaults, ids among them (a voice id of a speech
+    provider): the generic uuid and id-prefix rules skip that file, in the tree and in its earlier versions; the keyed
+    rules and the path rules still read it, and every other file still gets the id rules."""
+    scan = _scanner()
+    pats = _patterns(scan, tmp_path, ("uuid", "-".join(SYNTHETIC_UUID_PARTS)))
+    name = "tests/contract/hermes_defaults.json"
+    assert (ROOT / name).is_file() and scan.GENERIC_SKIP == {name: {"uuid", "id-prefix"}}
+    public = "-".join(("c0ffee00", "1234", "4abc", "8def", "0123456789ab"))   # assembled, like the synthetic one
+    host_path = "/" + "root" + "/notes"
+    text = f'"tts.x.voice_id": ["{public}"], "y": ["{host_path}"]'
+    kinds = [f.split(": ", 1)[1].split(" ", 1)[0] for f in scan.scan_text(name, text, KEY, pats,
+                                                                          skip=scan.GENERIC_SKIP[name])]
+    assert kinds == ["internal-path"], kinds
+    assert {"uuid", "id-prefix"} <= {f.split(": ", 1)[1].split(" ", 1)[0] for f in scan.scan_text("other", text, KEY,
+                                                                                                  pats)}
+    private = f'"tts.x.voice_id": ["{"-".join(SYNTHETIC_UUID_PARTS)}"]'
+    assert any("keyed match" in f for f in scan.scan_text(name, private, KEY, pats, skip=scan.GENERIC_SKIP[name]))
+
+
 def test_hash_refuses_values_the_scanner_cannot_find():
     scan = _scanner()
     for kind, value in (("word", "Zebra Quokka"), ("snowflake", "abc"), ("path", "opt/zz"), ("word", "!!")):

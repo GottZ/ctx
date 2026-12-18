@@ -22,7 +22,9 @@ empty (``null``, ``""``, ``[]``, ``{}``) are what Hermes does without the key an
 The source references (``file:line``) are to Hermes main ``1c995639`` unless a rule's comment names a later
 commit; the per-key reasoning is in the four classification reports of the 4.1.0 design.
 ``tests/contract/test_config_keys.py`` checks that every key of the tested Hermes' ``DEFAULT_CONFIG`` (and every
-subkey of a mixed block) is classified here.
+subkey of a mixed block) is classified here, and that every key and default value of it, at any depth, is one this
+classification was checked against (``tests/contract/hermes_defaults.json``: Hermes main 1c995639 and 6e1207a8890,
+0.23.2, 1.0.4 to 1.0.6).
 """
 
 from __future__ import annotations
@@ -286,9 +288,51 @@ RULES += _rules(ALLOWED, "compression tool_loop_guardrails tool_output database 
 RULES += _rules(ALLOWED, "doctor goals hosted_rooms kanban logging loops max_concurrent_sessions mcp "
                          "mcp_discovery_timeout mcp_single_query_discovery_timeout monitoring network "
                          "paste_collapse_char_threshold paste_collapse_threshold paste_collapse_threshold_fallback "
-                         "prefill_messages_file privacy runtime updates voice wake_word webapp worktrees",
+                         "prefill_messages_file privacy runtime updates wake_word webapp worktrees",
                 f"{_N}: read by the launch profile, CLI or a slash command, not in a routed member turn",
                 "gateway/run_runtime_init.py:9-34; gateway/run_startup.py:964-969")
+# voice: key by key since 4.2.3 (lines at Hermes main 6e1207a8890; the live engines since Hermes 1.0.3). A blanket
+# rule covered the block before; Hermes 1.0.3 added a switch to it that puts a live voice model into Discord voice
+# channels, so a key Hermes adds here is a finding until it is read. A Discord voice channel reads the profile a
+# /voice join is routed to (gateway/run_adapters.py:1745-1751, gateway/run_voice.py:247-269,
+# plugins/platforms/discord/adapter.py:3123-3137, gateway/voice_realtime/calls.py:80-84); the bot's own speech
+# settings come from its own profile (gateway/run_voice.py:53-64,173-175).
+RULES += _rules(ALLOWED, _under("voice", "auto_tts auto_tts_mode barge_in barge_in_grace_seconds "
+                                         "barge_in_threshold_multiplier beep_enabled beep_volume client_direct "
+                                         "endpoint_max_ms endpoint_ms greeting input_device max_recording_seconds "
+                                         "output_device record_key silence_duration silence_threshold stop_phrases "
+                                         "streaming_stt submit_mode thinking_sound voice_chat_mode"),
+                f"{_N}: the voice of the profile's CLI, TUI and Desktop, or the bot's own profile's setting",
+                "speech/voice/mode.py; hermes_cli/web_routers/audio.py:153-245; gateway/run_voice.py:53-64,173-175")
+RULES += _rules(ALLOWED, _under("voice", "concise_responses instructions"),
+                "the brief-reply guidance and the operator's text for a member's spoken turn",
+                "agent/voice_turn_route.py:207-231; speech/voice/live_policy.py:149-161")
+# The live engines of the Desktop's voice chat (hermes_cli/web_routers/audio.py:184-245, speech/voice/live_engines.py):
+# model, voice, persona text, credential and, for GPT-Live, its address; no member's turn starts one.
+RULES += [Rule(("voice", engine), ALLOWED, f"{_N}: a live voice engine of the profile's own",
+               "speech/voice/live_engines.py", exact=True)
+          for engine in ("gpt_live", "grok_live", "gemini_live", "elevenlabs_live")]
+RULES += _rules(ALLOWED, _under("voice.gpt_live", "auth model voice instructions api_key base_url")
+                + " " + _under("voice.gemini_live", "model voice instructions google_search turn_detection api_key")
+                + " " + _under("voice.elevenlabs_live", "model voice instructions api_key"),
+                f"{_N}: the Desktop's live voice of the profile, which no member's turn starts",
+                "hermes_cli/web_routers/audio.py:184-245; speech/voice/live_engines.py:115-159")
+# Grok Voice (Hermes 1.0.3): the engine's settings, and those a session in a Discord voice channel reads (the wake-name
+# gate for hand-offs in a crowded channel, whether hand-off replies are also posted to the bound text channel; mic
+# policy and idle pause are fixed there, gateway/voice_realtime/calls.py:51-59).
+RULES += _rules(ALLOWED, _under("voice.grok_live", "auth model voice instructions api_key full_duplex "
+                                                   "idle_pause_seconds require_wake_name wake_names "
+                                                   "discord_text_mirror"),
+                f"{_N}: settings of a Grok Voice session of the profile's own, which it cannot start in Discord",
+                "speech/voice/grok_live.py:89-146; speech/voice/grok_live_client.py:91-122; "
+                "gateway/voice_realtime/calls.py:51-59,171-184")
+# true: a /voice join routed to this profile starts a Grok Voice session in the voice channel. The voice model hears
+# the channel's speakers, sends their speech to xAI with the profile's xAI credential and answers them itself; only
+# its hand-offs become Hermes turns (gateway/voice_realtime/calls.py:16-20,93-124; speech/voice/live_policy.py:30-100).
+RULES += _rules(LOCKED, "voice.grok_live.discord",
+                "a live voice model would answer members in a voice channel by itself, outside Hermes' turns and the "
+                "plugin's checks of them, with their speech going to xAI",
+                "gateway/voice_realtime/calls.py:51-59,93-124; plugins/platforms/discord/adapter.py:3123-3137")
 # Hermes 1.0.4 (c757d2f35a7): the free disk space Hermes keeps before it creates a git worktree (CLI, TUI, Desktop,
 # a subagent's worktree); a number, and a member's turn has no tool that creates a worktree.
 RULES += _rules(ALLOWED, "worktree_min_free_gb", f"{_N}: a disk margin for worktrees, which no member's turn creates",
@@ -629,6 +673,14 @@ REQUIRED_VALUES: dict[Path_, Required] = {
         "with xAI credentials, plugin toolsets, newly shipped ones); it takes this list off last, on every path",
         "hermes_cli/tools_config.py:_get_platform_tools; gateway/run_turn.py:_resolve_turn_toolsets; "
         "model_tools.py:_select_tool_names", as_set=True, at_least=True),
+    # Hermes 1.0.4 (3250cf5eae1, lines at main 6e1207a8890): without the key Hermes applies every update its daily
+    # check finds, per served profile (gateway/run.py:4209-4212), and loads the new code into the running gateway.
+    ("plugins", "auto_apply"): Required(
+        False, "Hermes does not update the member profile's plugins by itself: with the key absent, Hermes 1.0.4 and "
+        "newer apply each update the gateway's daily check finds for the profile (the plugin's own copy, the other "
+        "plugins installed there) and load the new code into the running gateway, so members' turns would run code "
+        "no operator moved there, outside the order the upgrade notes give",
+        "hermes_cli/plugins_cadence.py:122-130,385-390; hermes_cli/plugins_auto_update.py:95-114"),
 }
 
 
@@ -661,8 +713,9 @@ UNCLASSIFIED_KNOWN: dict[str, str] = {
                                "stay redacted",
     "security.website_blocklist.shared_files": "rule files read from host paths; a refused fetch names the matching "
                                                "rule and its file (tools/website_policy.py:120-135)",
-    "plugins.auto_apply": "updates the code of the profile's plugins in the background",
-    "plugins.auto_update_check_hours": "updates the code of the profile's plugins in the background",
+    "plugins.auto_update_check_hours": "how often the gateway checks the profile's plugins for updates (a network "
+                                       "fetch and a receipt); with plugins.auto_apply false, which the plugin "
+                                       "writes, it applies none",
     **{f"gateway.{name}": "process and adapter settings, read from the launch profile; not examined one by one"
        for name in ("bot_loop_guard delivery_ledger loop_watchdog loop_watchdog_max_strikes "
                     "loop_watchdog_probe_interval_s loop_watchdog_probe_timeout_s max_inbound_media_bytes "

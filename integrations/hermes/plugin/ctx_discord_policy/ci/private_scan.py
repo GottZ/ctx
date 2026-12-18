@@ -67,6 +67,10 @@ GENERIC_RULES = (
 )
 # The scanner spells its own plain generic rules; keyed rules still apply to it.
 GENERIC_EXEMPT = {"ci/private_scan.py"}
+# Hermes' public DEFAULT_CONFIG as the contract suite reviewed it: Hermes ships ids among its defaults (a voice id of
+# a speech provider), which the generic id rules would report in this file and in every earlier version of it. Only
+# those two rules are skipped there; the keyed rules (private UUIDs among them) and the path rules still apply.
+GENERIC_SKIP = {"tests/contract/hermes_defaults.json": frozenset({"uuid", "id-prefix"})}
 BINARY_SUFFIXES = {".png", ".jpg", ".jpeg", ".gif", ".ico", ".webp", ".zip", ".gz", ".whl", ".pdf"}
 # A binary file (image, archive) is no text. Read as latin-1, its compressed data holds letter pairs at random,
 # which the short-word rule reports (22 matches in the banner of 193 KB). Every other rule reads the whole file that
@@ -196,7 +200,7 @@ def _line_of(text: str, offset: int) -> int:
 
 
 def scan_text(label: str, text: str, key: bytes, patterns: Patterns, *, contexts=(), generic: bool = True,
-              short_words: bool = True) -> list[str]:
+              short_words: bool = True, skip: frozenset[str] = frozenset()) -> list[str]:
     findings: set[str] = set()
     masked = _mask(text, contexts)
 
@@ -250,6 +254,8 @@ def scan_text(label: str, text: str, key: bytes, patterns: Patterns, *, contexts
     out = sorted(findings)
     if generic:
         for kind, rule in GENERIC_RULES:
+            if kind in skip:
+                continue
             for match in rule.finditer(masked):
                 out.append(f"{label}:{_line_of(masked, match.start())}: {kind} {match.group(0)!r}")
     return out
@@ -419,7 +425,8 @@ def main(argv: list[str] | None = None) -> int:
                     # Only comments can carry prose; hash lines are validated by load_patterns().
                     text = "\n".join(line if line.startswith("#") else "" for line in text.splitlines())
                 findings += scan_text(name, text, key, patterns, contexts=contexts,
-                                      generic=name not in GENERIC_EXEMPT, short_words=short)
+                                      generic=name not in GENERIC_EXEMPT, short_words=short,
+                                      skip=GENERIC_SKIP.get(name, frozenset()))
             findings += scan_text(f"{name} (file name)", name, key, patterns, contexts=contexts)
         messages = [] if args.no_commits else commit_messages(args.root, args.also)
         for sha, body in messages:
@@ -432,8 +439,10 @@ def main(argv: list[str] | None = None) -> int:
         for label, sha in history:
             if label.startswith("ci/private_patterns.txt@") or label.startswith("ci/private_scan.py@"):
                 continue  # superseded pattern files carry digests by design; the scanner spells generic rules
-            for text, short in blob_texts(label.rsplit("@", 1)[0], _git(args.root, "cat-file", "-p", sha)):
-                findings += scan_text(f"history {label}", text, key, patterns, contexts=contexts, short_words=short)
+            name = label.rsplit("@", 1)[0]
+            for text, short in blob_texts(name, _git(args.root, "cat-file", "-p", sha)):
+                findings += scan_text(f"history {label}", text, key, patterns, contexts=contexts, short_words=short,
+                                      skip=GENERIC_SKIP.get(name, frozenset()))
         for name in args.text_env:
             findings += scan_text(f"${name}", os.environ.get(name, ""), key, patterns, contexts=contexts)
     except (ScanError, OSError) as exc:
