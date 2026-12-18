@@ -292,7 +292,8 @@ func TestRecordDatabaseGone(t *testing.T) {
 // a response header, and answers with headers no list names, one of them
 // set twice — the row holds the request and the response byte for byte as
 // they went and came, the key included, and every response header with all
-// its values. A request header is not recorded (the tap gets none).
+// its values. The request's headers have their own column (#697,
+// TestRecordRequestHeadersAtEachLevel); headers stays the response side.
 func TestRecordKeepsTheWireAsItCame(t *testing.T) {
 	const key = "sk-archive-echo-0123456789"
 	f := newFixture(t, record.Options{})
@@ -362,7 +363,7 @@ func TestRecordKeepsTheWireAsItCame(t *testing.T) {
 		t.Errorf("row headers %v, want every header of the answer %v", headers, resp.Header)
 	}
 	if _, ok := headers["Authorization"]; ok {
-		t.Error("a request header reached the row")
+		t.Error("a request header reached the response side")
 	}
 	if status != 401 {
 		t.Errorf("status %d, want 401", status)

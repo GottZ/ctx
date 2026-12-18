@@ -9,16 +9,19 @@
 //	CONTEXT_DB_HOST=<db-ip> ctx-callarchive export -out <dir>/guard.ctxarc -since 2026-12-17T00:00:00Z
 //
 // show lists rows newest first: metadata and, per content, its length and a
-// sha256 prefix. -content prints the decompressed contents too, every
-// control character escaped (export.EscapeTerminal) and cut at
+// sha256 prefix, and per header its name and length, never its value.
+// -content prints the decompressed contents and the header values too,
+// every control character escaped (export.EscapeTerminal) and cut at
 // -content-max bytes. export writes a .ctxarc file, the format the package
 // comment of internal/callarchive/export describes: 0600, never over an
 // existing file, never under a shared temp root or in a group- or
 // other-readable directory, and never inside a git working tree unless
 // -into-git-tree says so. A failed export removes its file.
 //
-// Rows at sensitivity 'credentials', NULL or unknown are neither shown nor
-// exported without -include-credentials; the summary counts them. -tenant
+// Rows at sensitivity 'credentials', NULL or unknown, and rows whose headers
+// carry a credential (the backend key, recorded at archive.headers = all),
+// are neither shown nor exported without -include-credentials; the summary
+// counts them. -tenant
 // keeps the rows whose every scope the tenant owns, -scope the rows whose
 // every scope is listed; the summary names how many tenants the rows span.
 //
@@ -96,7 +99,7 @@ func addFilters(fs *flag.FlagSet, defaultLimit int) filterFlags {
 		tenant:             fs.String("tenant", "", "tenant id (uuid): only rows whose every scope the tenant owns (empty: all tenants)"),
 		scopes:             fs.String("scope", "", "CSV of scopes: only rows whose every scope is one of them (empty: all)"),
 		limit:              fs.Int("limit", defaultLimit, "rows to show or export (0: all)"),
-		includeCredentials: fs.Bool("include-credentials", false, "also rows at sensitivity 'credentials', NULL or unknown (left out and counted by default)"),
+		includeCredentials: fs.Bool("include-credentials", false, "also rows at sensitivity 'credentials', NULL or unknown, and rows whose headers carry a credential (left out and counted by default)"),
 	}
 }
 
@@ -147,7 +150,7 @@ func runShow(args []string, stdout, stderr io.Writer, say func(...any)) int {
 	fs := flag.NewFlagSet(name+" show", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	filters := addFilters(fs, 50)
-	content := fs.Bool("content", false, "print the decompressed contents, every control character escaped as \\xNN")
+	content := fs.Bool("content", false, "print the decompressed contents and the header values, every control character escaped as \\xNN")
 	contentMax := fs.Int("content-max", 4096, "bytes of each content -content prints")
 	if err := fs.Parse(args); err != nil {
 		return 1

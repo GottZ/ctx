@@ -13,6 +13,7 @@ import (
 
 	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/blocktype"
+	"github.com/GottZ/ctx/internal/callarchive"
 	"github.com/GottZ/ctx/internal/derived"
 	"github.com/GottZ/ctx/internal/dispatch"
 	"github.com/GottZ/ctx/internal/dream"
@@ -145,7 +146,7 @@ func Validate(c *Config) []Issue {
 	// V73 (#519): server.db with a percent escape the DSN decoded before.
 	issues = append(issues, validateDBNameEscape(c)...)
 	// V78 (#677): archive.tenants names tenant ids, archive.pipeline_share
-	// in [0, 1].
+	// in [0, 1]; archive.headers is one of the three levels (#697).
 	issues = append(issues, validateArchive(c)...)
 	// V35 runs LAST, and the position is the mechanism, not a style choice.
 	// Three of the int keys are served by NORMALIZING passes that write the
@@ -2366,8 +2367,23 @@ func gatewayAddSat(a, b int64) int64 {
 // pipeline may hold the whole budget). Both fatal: a list that names
 // something else would read as "on" for nobody, a share outside the range
 // is no share. Negative ints are V35's.
+//
+// archive.headers (issue #697) in the V42 shape — trim + lower IN PLACE,
+// then one of callarchive's levels (callarchive.ValidHeaderLevel: config
+// validates against the consumer's vocabulary); empty reads as all and is
+// written back as all. Fatal: a typo must not keep a level the operator did
+// not choose, in either direction.
 func validateArchive(c *Config) []Issue {
 	var issues []Issue
+	c.Archive.Headers = strings.ToLower(strings.TrimSpace(c.Archive.Headers))
+	if c.Archive.Headers == "" {
+		c.Archive.Headers = callarchive.HeadersAll
+	}
+	if !callarchive.ValidHeaderLevel(c.Archive.Headers) {
+		issues = append(issues, Issue{Field: "archive.headers", Severity: SeverityError,
+			Msg: fmt.Sprintf("archive.headers %q must be %q (every header with its value), %q (the values of credential-carrying headers left out) or %q (no headers) — empty reads as %q",
+				c.Archive.Headers, callarchive.HeadersAll, callarchive.HeadersNoCredentials, callarchive.HeadersNone, callarchive.HeadersAll)})
+	}
 	for id := range c.ArchiveTenants() {
 		if !archiveTenantID.MatchString(id) {
 			issues = append(issues, Issue{Field: "archive.tenants", Severity: SeverityError,

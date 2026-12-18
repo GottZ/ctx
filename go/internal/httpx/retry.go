@@ -74,8 +74,9 @@ func IsBackendUnavailable(err error) bool {
 //
 // wire names the model call for the call archive (Tap, issue #677): each
 // physical attempt — the retry included — is reported to the installed tap,
-// which sees the wire, the URL path, the body, the status, the allowlisted
-// response headers and what the caller reads, never the request's headers.
+// which sees the wire, the URL path, the body, the status, the response
+// headers, what the caller reads and the header fields each request of the
+// attempt wrote (SentRequest, issue #697).
 func DoRetryOnce(c *http.Client, req *http.Request, body []byte, wire Wire) (*http.Response, error) {
 	resp, err := doTapped(c, req, body, wire)
 	if err == nil || !IsTransientNetErr(err) || req.Context().Err() != nil {

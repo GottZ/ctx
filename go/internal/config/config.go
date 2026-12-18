@@ -3580,6 +3580,13 @@ type ArchiveConfig struct {
 	// MaxSensitivity is the most sensitive call recorded; a call above it
 	// writes no row (counted). credentials records every call.
 	MaxSensitivity backends.Sensitivity `key:"archive.max_sensitivity" env:"-" default:"personal" mut:"hot" tenancy:"global-only"`
+	// Headers is which request and response headers a row keeps (issue
+	// #697; V78: one of callarchive's three levels): all of them with their
+	// values, the credential-carrying ones included (all, the default — a
+	// replay needs the whole call); all of them with the values of the
+	// credential-carrying ones left out and named (no-credentials); none.
+	// The writer reads it per row; the row stores the level it applied.
+	Headers string `key:"archive.headers" env:"-" default:"all" mut:"hot" tenancy:"global-only"`
 }
 
 // ArchiveTenants is archive.tenants as a set of ids (V78 has checked them).

@@ -173,6 +173,26 @@ func Enabled() bool {
 	return f != nil && (*f)()
 }
 
+// The levels of archive.headers (issue #697): which headers a row keeps.
+// The level that applied when the writer wrote a row is stored in it
+// (header_level).
+const (
+	// HeadersAll keeps every request and response header with its value,
+	// the ones that carry a credential included (the default).
+	HeadersAll = "all"
+	// HeadersNoCredentials keeps every header and leaves out the values of
+	// those that carry a credential; the row names them.
+	HeadersNoCredentials = "no-credentials"
+	// HeadersNone keeps no header.
+	HeadersNone = "none"
+)
+
+// ValidHeaderLevel reports whether s is one of the levels of
+// archive.headers.
+func ValidHeaderLevel(s string) bool {
+	return s == HeadersAll || s == HeadersNoCredentials || s == HeadersNone
+}
+
 // MarshalInputs is the JSON of v for Call.Inputs; nil when v does not
 // marshal (the row then carries no inputs).
 func MarshalInputs(v any) json.RawMessage {

@@ -65,6 +65,10 @@ type Policy struct {
 	RowsPerMinute int
 	// RetentionDays is archive.retention_days; <= 0: no time limit.
 	RetentionDays int
+	// Headers is archive.headers (callarchive.HeadersAll, HeadersNoCredentials,
+	// HeadersNone), read by the writer for each row; "" or an unknown value
+	// reads as HeadersAll, the setting's default.
+	Headers string
 }
 
 // Options configure a Recorder.
@@ -358,18 +362,92 @@ type tapAttempt struct {
 	mu     sync.Mutex
 	teeOff bool
 	done   bool
+	// lost: the headers found no room on the memory account; the row is
+	// not written.
+	lost bool
 }
 
 func (a *tapAttempt) Failed(kind string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.done {
+		return
+	}
+	a.done = true
 	a.row.errClass = kind
 	a.row.dur = time.Since(a.row.start)
+	a.finish()
+}
+
+// Response books the response headers against the memory account (they
+// stay referenced until the writer stored the row); no room loses the row.
+func (a *tapAttempt) Response(status int, headers [][2]string) io.Writer {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.row.status = status
+	if a.bookHeaders(pairBytes(headers)) {
+		a.row.headers = headers
+	}
+	return a
+}
+
+// Sent books the request headers the attempt wrote (httpx.SentRequest) and
+// keeps them for the row; no room on the account loses the row. httpx calls
+// it before Response, so the headers are booked before the response copy
+// takes its room: a copy that stops later leaves a row with its headers and
+// response_complete = false.
+func (a *tapAttempt) Sent(reqs []httpx.SentRequest) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.done {
+		return
+	}
+	var n int64
+	for _, rq := range reqs {
+		n += int64(len(rq.Method)+len(rq.Target)) + pairBytes(rq.Header)
+	}
+	if a.bookHeaders(n) {
+		a.row.sent = reqs
+	}
+}
+
+// bookHeaders books n bytes of headers for the row. A row whose headers do
+// not fit is not written at all (counted as tee_off_memory, like a request
+// body that does not fit at Begin): the recorder leaves no header out on its
+// own, only archive.headers does.
+func (a *tapAttempt) bookHeaders(n int64) bool {
+	if a.lost {
+		return false
+	}
+	if !a.r.account.take(n) {
+		a.lost = true
+		return false
+	}
+	a.row.booked += n
+	return true
+}
+
+// finish hands the row to the writer, or gives back what a lost row booked.
+// Under a.mu.
+func (a *tapAttempt) finish() {
+	if a.lost {
+		a.r.account.give(a.row.booked)
+		a.row.booked = 0
+		a.row.req, a.row.resp, a.row.headers, a.row.sent = nil, nil, nil, nil
+		a.r.cnt.teeOffMemory.Add(1)
+		a.r.warnLoss("call archive: memory account full, attempt not recorded", a.row.call.Pipeline)
+		return
+	}
 	a.r.enqueue(a.row)
 }
 
-func (a *tapAttempt) Response(status int, headers [][2]string) io.Writer {
-	a.row.status = status
-	a.row.headers = headers
-	return a
+// pairBytes is the bytes of the names and values of a header list.
+func pairBytes(h [][2]string) int64 {
+	var n int64
+	for _, p := range h {
+		n += int64(len(p[0]) + len(p[1]))
+	}
+	return n
 }
 
 // Write copies p into the response buffer, or nothing once the account had
@@ -377,7 +455,7 @@ func (a *tapAttempt) Response(status int, headers [][2]string) io.Writer {
 func (a *tapAttempt) Write(p []byte) (int, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.teeOff || a.done {
+	if a.teeOff || a.done || a.lost {
 		return len(p), nil
 	}
 	buf := a.row.resp
@@ -412,7 +490,7 @@ func (a *tapAttempt) Done(read int64, complete bool) {
 	a.done = true
 	a.row.dur = time.Since(a.row.start)
 	a.row.complete = complete && !a.teeOff && int64(len(a.row.resp)) == read
-	a.r.enqueue(a.row)
+	a.finish()
 }
 
 // warnLoss logs a loss at WARN at most once per lossWarnInterval.

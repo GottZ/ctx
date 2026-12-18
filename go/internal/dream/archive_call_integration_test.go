@@ -21,6 +21,7 @@ import (
 	"github.com/GottZ/ctx/internal/blocktype"
 	"github.com/GottZ/ctx/internal/callarchive"
 	"github.com/GottZ/ctx/internal/callarchive/record"
+	"github.com/GottZ/ctx/internal/fedhop"
 	"github.com/GottZ/ctx/internal/guard"
 	"github.com/GottZ/ctx/internal/llmlog"
 	"github.com/GottZ/ctx/internal/prompts"
@@ -268,8 +269,9 @@ func TestCallArchiveRecordsTheGuardVerdict(t *testing.T) {
 		if in.NFirst != (i == 0) {
 			t.Errorf("row %d: n_first %v", i, in.NFirst)
 		}
-		// The key travels only in the request's Authorization header, and
-		// request headers are not recorded: it is in no column.
+		// The key travels only in the request's Authorization header: it is
+		// in no body (the request headers hold it, #697 —
+		// TestCallArchiveRecordsTheRequestHeaders).
 		for name, b := range map[string][]byte{"request": req, "response": resp, "inputs": unz(t, a.inZ)} {
 			if bytes.Contains(b, []byte(key)) {
 				t.Errorf("row %d: the backend key is in %s", i, name)
@@ -524,5 +526,128 @@ func TestCallArchivePromptIdentityPerAttempt(t *testing.T) {
 		if got[name] != w {
 			t.Errorf("row of backend %s: %+v, want %+v", name, got[name], w)
 		}
+	}
+}
+
+// TestCallArchiveRecordsTheRequestHeaders (#697) on the real verdict path:
+// a backend row with a key (api_key_ref's value), extra_headers in the
+// shape of OpenRouter's attribution and a hop stamp (the instance's
+// identity in the run's context). The stand-in reads its request heads; each
+// archive row holds every header the backend received for that call, byte
+// for byte — the Authorization value, the row's extra headers and the
+// Ctx-Hop token included — and names the credential-carrying ones. It also
+// logs the size of the header columns of a real decide call.
+func TestCallArchiveRecordsTheRequestHeaders(t *testing.T) {
+	ctx := context.Background()
+	pool := testdb.SetupTestDB(t)
+	gvSeed(t, pool)
+
+	const key = "sk-archive-header-test-0123456789"
+	answer := sglangVerdict("A")
+	type head struct {
+		host   string
+		header http.Header
+	}
+	var mu sync.Mutex
+	var heads []head
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.ReadAll(r.Body)
+		mu.Lock()
+		heads = append(heads, head{r.Host, r.Header.Clone()})
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(answer)
+	}))
+	defer srv.Close()
+
+	row := thinkingDreamRow(srv.URL, map[string]string{GuardVerdictPipeline: "low"})
+	row.APIKey = key
+	row.ExtraHeaders = map[string]string{"HTTP-Referer": "https://ctx.example", "X-Title": "ctx archive"}
+	p := backends.NewPool(nil, nil)
+	p.SeedSnapshotForTest([]backends.Backend{row})
+	r := &Router{Pool: p, Admit: testAdmit()}
+	rec := archiveTestRecorder(t, defaultTenantPolicy(), record.Options{Pool: pool, Version: "test"})
+
+	id := fedhop.NewIdentity("5e0c7a3b-9d2f-4b8e-a1c6-3f4d5e6a7b8c", bytes.Repeat([]byte{0x3c}, 32))
+	if _, err := RunGuardVerdicts(fedhop.WithIdentity(ctx, id), pool, r, blocktype.NewRegistry().Snapshot(),
+		[]string{"private", "shared", "work"}, GuardVerdictOptions{Batch: 10, Candidates: 3, EfSearch: 800}); err != nil {
+		t.Fatalf("RunGuardVerdicts: %v", err)
+	}
+	sctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	if err := rec.Settle(sctx); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	got := append([]head(nil), heads...)
+	mu.Unlock()
+	if len(got) != 2 {
+		t.Fatalf("the backend got %d calls, want 2", len(got))
+	}
+	rows, err := pool.Query(ctx, `SELECT request_headers, header_level, credential_headers, stored_bytes,
+	    octet_length(request_z) + octet_length(response_z) + coalesce(octet_length(inputs_z), 0), headers
+	  FROM context_call_archive ORDER BY created_at, id`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	type sent struct {
+		Method  string       `json:"method"`
+		Target  string       `json:"target"`
+		Headers [][2]*string `json:"headers"`
+	}
+	i := 0
+	for rows.Next() {
+		var raw, respRaw []byte
+		var level string
+		var cred []string
+		var stored, compressed int64
+		if err := rows.Scan(&raw, &level, &cred, &stored, &compressed, &respRaw); err != nil {
+			t.Fatal(err)
+		}
+		var reqs []sent
+		if err := json.Unmarshal(raw, &reqs); err != nil || len(reqs) != 1 {
+			t.Fatalf("row %d: request_headers %s (%v)", i, raw, err)
+		}
+		fields := map[string][]string{}
+		for _, f := range reqs[0].Headers {
+			fields[*f[0]] = append(fields[*f[0]], *f[1])
+		}
+		want := map[string][]string{"Host": {got[i].host}}
+		for k, vs := range got[i].header {
+			want[k] = vs
+		}
+		if len(fields) != len(want) {
+			t.Errorf("row %d: %d header names in the row, %d received:\n\t%v\n\t%v", i, len(fields), len(want), fields, want)
+		}
+		for k, vs := range want {
+			if strings.Join(fields[k], "\x00") != strings.Join(vs, "\x00") {
+				t.Errorf("row %d: %s = %q in the row, %q received", i, k, fields[k], vs)
+			}
+		}
+		for k, v := range map[string]string{"Authorization": "Bearer " + key, "Http-Referer": "https://ctx.example", "X-Title": "ctx archive"} {
+			if len(fields[k]) != 1 || fields[k][0] != v {
+				t.Errorf("row %d: %s = %q, want %q", i, k, fields[k], v)
+			}
+		}
+		if hop := fields["Ctx-Hop"]; len(hop) != 1 || hop[0] == "" {
+			t.Errorf("row %d: no hop stamp in the row (%q)", i, hop)
+		}
+		if level != "all" || strings.Join(cred, ",") != "Authorization" || reqs[0].Method != "POST" || reqs[0].Target != "/v1/chat/completions" {
+			t.Errorf("row %d: level %q credential_headers %v %s %s", i, level, cred, reqs[0].Method, reqs[0].Target)
+		}
+		reqJSON, _ := json.Marshal(reqs)
+		var respM map[string]*[]string
+		_ = json.Unmarshal(respRaw, &respM)
+		respJSON, _ := json.Marshal(respM)
+		t.Logf("row %d: request headers %d fields, %d B as JSON; response headers %d B; stored_bytes %d (compressed columns %d)",
+			i, len(reqs[0].Headers), len(reqJSON), len(respJSON), stored, compressed)
+		if stored != compressed+int64(len(reqJSON)+len(respJSON)) {
+			t.Errorf("row %d: stored_bytes %d, want %d + %d + %d", i, stored, compressed, len(reqJSON), len(respJSON))
+		}
+		i++
+	}
+	rows.Close()
+	if i != 2 {
+		t.Fatalf("%d archive rows, want 2", i)
 	}
 }

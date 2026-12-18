@@ -13,9 +13,16 @@
 // never leaves the database; a count over the same window reports how many
 // were left out (Counts.SkippedCredentials, Counts.SkippedUnclassified). NULL
 // and unknown read as credentials, the fail-closed reading of
-// internal/backends (sensRank). Every row the walk hands on is checked once
-// more in Go; a row the SQL filter should have held back is an error, not a
-// line of output.
+// internal/backends (sensRank). The same switch holds back a row whose
+// headers carry a credential (migration 205, issue #697): one that holds the
+// value of a credential-carrying header (credential_headers, written at
+// archive.headers = all — the backend key in Authorization or x-api-key),
+// and one written before 205 that holds headers nobody classified
+// (header_level NULL); Counts.SkippedCredentialHeaders and
+// IncludedCredentialHeaders count them, and a row can count there and under
+// its sensitivity. Every row the walk hands on is checked once more in Go;
+// a row the SQL filter should have held back is an error, not a line of
+// output.
 //
 // # The .ctxarc file
 //
@@ -30,6 +37,11 @@
 //	            NULL) and request_sha256, response_sha256, inputs_sha256
 //	            (lower-case hex over the decompressed bytes, null likewise).
 //	last line   the trailer: {"trailer":true,"counts":{…}}
+//
+// From migration 205 on a row line carries the request headers too
+// (request_headers, header_level, credential_headers, headers_withheld): at
+// archive.headers = all the values of every header as they went on the
+// wire, the backend key in Authorization or x-api-key included.
 //
 // The header carries the filters because they are known at the start, with
 // until as the walk pinned it. The counts are known only at the end, so they
@@ -82,6 +94,14 @@ var admittedSensitivities = []string{"public", "internal", "personal"}
 
 const admittedSQL = `t.sensitivity IN ('public', 'internal', 'personal')`
 
+// credentialHeadersSQL: the row holds the value of a credential-carrying
+// header, or headers written before migration 205 that were never
+// classified. Never NULL.
+//
+//nolint:gosec // G101: a SQL predicate over column names, no credential.
+const credentialHeadersSQL = `(coalesce(cardinality(t.credential_headers), 0) > 0
+  OR (t.header_level IS NULL AND (t.headers IS NOT NULL OR t.request_headers IS NOT NULL)))`
+
 // Options select the rows of a walk.
 type Options struct {
 	Pipelines []string  // pipeline = ANY; empty: all
@@ -95,7 +115,8 @@ type Options struct {
 	Scopes []string
 	Limit  int // rows to show or export; <= 0: all
 	// IncludeCredentials lets rows at 'credentials', NULL or an unknown
-	// sensitivity through. Without it they stay in the database and are
+	// sensitivity through, and rows whose headers carry a credential
+	// (credentialHeadersSQL). Without it they stay in the database and are
 	// counted.
 	IncludeCredentials bool
 	BatchSize          int // keyset page; <= 0: 100
@@ -138,6 +159,13 @@ type Counts struct {
 	// 'credentials', and NULL or unknown. The whole window, not cut by Limit.
 	SkippedCredentials  int64 `json:"skipped_credentials"`
 	SkippedUnclassified int64 `json:"skipped_unclassified"`
+	// IncludedCredentialHeaders counts the rows among Rows whose headers
+	// carry a credential (only with IncludeCredentials): the file holds the
+	// backend key of each. SkippedCredentialHeaders counts those of the
+	// window left in the database without it (the whole window, not cut by
+	// Limit). A row counts here and under its sensitivity alike.
+	IncludedCredentialHeaders int64 `json:"included_credential_headers"`
+	SkippedCredentialHeaders  int64 `json:"skipped_credential_headers"`
 	// LimitReached: the walk stopped at Limit; the window may hold more.
 	LimitReached bool `json:"limit_reached"`
 	// Tenants is how many tenants own the scopes of the rows shown or
@@ -172,6 +200,9 @@ type Row struct {
 	// Request, Response and Inputs are the decompressed columns; nil where
 	// the column is NULL.
 	Request, Response, Inputs []byte
+	// CredentialHeaders: the row's headers carry a credential (Options.
+	// IncludeCredentials let it through).
+	CredentialHeaders bool
 }
 
 // rawRow is a row as one page read it, before decompression: the page's
@@ -241,14 +272,15 @@ func open(ctx context.Context, pool *pgxpool.Pool, opts Options, desc bool) (*wa
 	if !opts.IncludeCredentials {
 		q := `SELECT count(*) FILTER (WHERE t.sensitivity = 'credentials'),
 		             count(*) FILTER (WHERE t.sensitivity IS NULL
-		                 OR t.sensitivity NOT IN ('public', 'internal', 'personal', 'credentials'))
+		                 OR t.sensitivity NOT IN ('public', 'internal', 'personal', 'credentials')),
+		             count(*) FILTER (WHERE ` + credentialHeadersSQL + `)
 		      FROM context_call_archive t WHERE ` + window
 		if err := pgxdb.Read(ctx, pool, pgxdb.Stages{Begin: "call archive export: count: begin"}, func(tx pgx.Tx) error {
-			return tx.QueryRow(ctx, q, args...).Scan(&w.counts.SkippedCredentials, &w.counts.SkippedUnclassified)
+			return tx.QueryRow(ctx, q, args...).Scan(&w.counts.SkippedCredentials, &w.counts.SkippedUnclassified, &w.counts.SkippedCredentialHeaders)
 		}); err != nil {
 			return nil, fmt.Errorf("call archive export: count skipped: %w", err)
 		}
-		window += " AND " + admittedSQL
+		window += " AND " + admittedSQL + " AND NOT " + credentialHeadersSQL
 	}
 	w.where, w.args = window, args
 	dec, err := zstd.NewReader(nil, zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxMemory(maxDecoded))
@@ -381,6 +413,9 @@ func (w *walker) run(ctx context.Context, emit func(*Row) error) error {
 				return err
 			}
 			w.counts.Rows++
+			if row.CredentialHeaders {
+				w.counts.IncludedCredentialHeaders++
+			}
 			w.noteScopes(row.Meta)
 			lastTS, lastID = page[i].createdAt, page[i].id
 		}
@@ -423,11 +458,17 @@ func (w *walker) decode(r *rawRow) (*Row, error) {
 		}
 		w.counts.IncludedCredentials++
 	}
+	held, err := credentialHeaders(r.meta)
+	if err != nil {
+		return nil, fmt.Errorf("call archive export: row %s: header columns: %w", r.id, err)
+	}
+	if held && !w.opts.IncludeCredentials {
+		return nil, fmt.Errorf("%w: row %s (credential-carrying headers)", ErrFilterBreach, r.id)
+	}
 	if r.codec != "zstd" {
 		return nil, fmt.Errorf("%w %q: row %s", ErrCodec, r.codec, r.id)
 	}
-	out := &Row{CreatedAt: r.createdAt, ID: r.id, Sensitivity: r.sensitivity, Meta: r.meta}
-	var err error
+	out := &Row{CreatedAt: r.createdAt, ID: r.id, Sensitivity: r.sensitivity, Meta: r.meta, CredentialHeaders: held}
 	if out.Request, err = w.unz(r.reqZ); err != nil {
 		return nil, fmt.Errorf("call archive export: row %s: request: %w", r.id, err)
 	}
@@ -446,6 +487,23 @@ func (w *walker) unz(z []byte) ([]byte, error) {
 		return nil, nil
 	}
 	return w.dec.DecodeAll(z, make([]byte, 0, min(len(z)*4, maxDecoded)))
+}
+
+// credentialHeaders is the Go reading of credentialHeadersSQL over the row's
+// columns: credential_headers names a header, or the row was written before
+// migration 205 (no header_level) and holds headers.
+func credentialHeaders(meta []byte) (bool, error) {
+	var m struct {
+		CredentialHeaders []string        `json:"credential_headers"`
+		HeaderLevel       *string         `json:"header_level"`
+		Headers           json.RawMessage `json:"headers"`
+		RequestHeaders    json.RawMessage `json:"request_headers"`
+	}
+	if err := json.Unmarshal(meta, &m); err != nil {
+		return false, err
+	}
+	present := func(raw json.RawMessage) bool { return len(raw) > 0 && string(raw) != "null" }
+	return len(m.CredentialHeaders) > 0 || (m.HeaderLevel == nil && (present(m.Headers) || present(m.RequestHeaders))), nil
 }
 
 func admitted(sensitivity *string) bool {

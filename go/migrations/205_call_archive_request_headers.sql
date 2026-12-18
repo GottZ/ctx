@@ -1,0 +1,91 @@
+-- =============================================================================
+-- 205_call_archive_request_headers.sql — context_call_archive keeps the
+-- request headers of an attempt, and the level they were kept at (issue #697,
+-- part of #676)
+-- Part of ctx by GottZ (https://github.com/GottZ/ctx)
+-- =============================================================================
+-- What. Migration 204's rows hold the request body, the path, the response
+-- and its headers, but not the headers the request carried: what a backend
+-- row adds (extra_headers), the protocol headers of a wire (Content-Type,
+-- anthropic-version), the hop stamp, the credential from api_key_ref and
+-- what net/http writes itself (Host, User-Agent, Content-Length,
+-- Accept-Encoding; on HTTP/2 the pseudo-header fields). From this migration
+-- on the writer stores them, taken from the wire (httpx.SentRequest: the
+-- header fields net/http wrote, httptrace WroteHeaderField), in four new
+-- columns:
+--
+--   request_headers     JSONB: the requests the attempt wrote, in order —
+--                       one, or one per hop of a followed redirect (and per
+--                       write the transport repeated on another
+--                       connection): [{"method", "target" (path and query
+--                       of the request line), "headers": [[name, value],
+--                       ...]}], the fields in the order they were written
+--                       (HTTP/2: the pseudo-header fields first, the rest
+--                       sorted by name). A value left out by the level
+--                       no-credentials is JSON null in its place. NULL: no
+--                       request header was kept (level none, or nothing
+--                       was written — a dial that failed).
+--   header_level        TEXT: archive.headers as the writer read it for the
+--                       row — 'all', 'no-credentials' or 'none'. NULL on a
+--                       row written before this migration (by a release
+--                       that kept the response headers only, unclassified).
+--   credential_headers  TEXT[]: the names of the credential-carrying headers
+--                       (request and response) whose values the row holds:
+--                       Authorization, Proxy-Authorization, x-api-key,
+--                       Cookie, Set-Cookie and every name the backend
+--                       validation refuses in extra_headers as a credential
+--                       carrier (backends.CredentialHeader). NULL: none.
+--   headers_withheld    TEXT[]: the names of the headers whose values the
+--                       level no-credentials left out. NULL: none.
+--
+-- The column headers (204) stays the response side: name -> its values;
+-- under no-credentials a left-out header is name -> null. Under none both
+-- header columns are NULL.
+--
+-- At the level all (the default) a row holds the backend's credential —
+-- the key a row's api_key_ref resolves to, in Authorization or x-api-key —
+-- and every export of the row carries it. Whoever can read the table (the
+-- database roles of ctxd, an operator with the DSN and ctx-callarchive)
+-- reads the key. The rows stay out of backup.sh's dumps (204). How to
+-- rotate a key that left the host in an export: docs/operations.md, "The
+-- call archive".
+--
+-- stored_bytes counts from this migration on the JSON text of both header
+-- columns as well as the three compressed columns: archive.max_bytes
+-- bounds what a row holds, and the headers of a small decide row are a part
+-- of it that a budget cannot leave out (numbers in docs/operations.md,
+-- "Migration 205").
+--
+-- Cost and locks. ADD COLUMN of a nullable column without a default writes
+-- the catalog only, no row; on a hypertable TimescaleDB adds the column to
+-- every chunk. It takes ACCESS EXCLUSIVE on the hypertable and on each chunk,
+-- so it waits for an insert into the archive that is still open (the
+-- writer's insert transactions end within its 5 s deadline) and, while it
+-- waits, the inserts behind it wait too; the lock_timeout below ends the
+-- wait after 3 s with nothing applied, and the next boot tries again.
+-- Measured in docs/operations.md ("Migration 205"). No CHECK on
+-- header_level: a constraint on an added column is verified against every
+-- existing row under that lock.
+--
+-- Older binaries. A release with 204 and without this file inserts with
+-- its own column list and leaves the four columns NULL (its rows read as
+-- written before 205); its schema-contract check reports the unknown
+-- migration and columns (mode warn starts, enforce refuses).
+--
+-- Way back (docs/operations.md, "Migration 205"): stop every instance of a
+-- release that embeds this file, then
+--   ALTER TABLE context_call_archive DROP COLUMN request_headers,
+--     DROP COLUMN header_level, DROP COLUMN credential_headers,
+--     DROP COLUMN headers_withheld;
+--   DELETE FROM _migrations WHERE version = 205;
+-- TestMigration205WayBack runs exactly these and compares the catalog with
+-- 204's.
+-- =============================================================================
+
+SET LOCAL lock_timeout = '3s';
+
+ALTER TABLE context_call_archive
+    ADD COLUMN IF NOT EXISTS request_headers    JSONB,
+    ADD COLUMN IF NOT EXISTS header_level       TEXT,
+    ADD COLUMN IF NOT EXISTS credential_headers TEXT[],
+    ADD COLUMN IF NOT EXISTS headers_withheld   TEXT[];
