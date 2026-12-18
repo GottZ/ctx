@@ -436,3 +436,60 @@ def test_the_bounds_hold_a_real_profile_with_room(tmp_path):
     (home / "config.yaml").write_text(json.dumps({"model": {"default": "m"}, "x": list(range(5000))}),
                                       encoding="utf-8")
     assert hermes_api.home_unreadable(home) == []
+
+
+@pytest.mark.parametrize("folder", ["plugins", "weixin/accounts"])
+def test_the_bound_holds_for_skills_plugins_and_saved_logins_together(tmp_path, monkeypatch, folder):
+    """One bound for the whole look: entries of ``plugins/`` or ``weixin/accounts/`` count with those under
+    ``skills/``, so a home cannot spread its entries over the folders. (Mutants of the fourth round's review: either
+    folder counted on its own budget passed the other tests.)"""
+    monkeypatch.setattr(hermes_api, "HOME_ENTRIES", 10)
+    home = tmp_path / "members"
+    _wide(home / folder, 6)
+    _wide(home / "skills" / "many", 4)               # skills/many and 4 files: 5 entries, 11 with the other folder
+    found = hermes_api.home_unreadable(home)
+    assert found == [(home / "skills", hermes_api.TOO_MANY)], found
+    monkeypatch.setattr(hermes_api, "HOME_ENTRIES", 11)
+    assert hermes_api.home_unreadable(home) == []
+
+
+def test_the_timer_does_not_read_a_member_config_larger_than_the_check_reads(world):
+    """The withdrawal's timer reads a let-in server's member profile with Hermes' reader at every interval: a
+    ``config.yaml`` larger than the check reads counts as one it cannot read (the server's members are taken out,
+    as for a missing file), and Hermes' reader is not run on it. Red before: the file was read whole every interval."""
+    from dsp.managed import withdraw
+
+    path = world.home("members") / "config.yaml"
+    text = path.read_text(encoding="utf-8")
+    assert withdraw.lost_second_line("members", world.root) is None
+    path.write_text("# " + "x" * hermes_api.SMALL_FILE_LIMIT + "\n" + text, encoding="utf-8")
+    why = withdraw.lost_second_line("members", world.root)
+    assert why == "its config.yaml is larger than 1048576 bytes, more than the check reads", why
+
+
+def test_the_settings_page_reads_nothing_of_a_home_the_check_does_not_ask_hermes_about(world, monkeypatch):
+    """The settings page's suggestions read each member profile's configuration and ``.env``: a home the check stops
+    at (here: aliases that expand to more values than the check lets Hermes read) is passed over, and an error in one
+    profile leaves the others' suggestions. Red before: the page read and expanded the file, and an error ended the
+    page."""
+    from dsp.web import member_profiles
+
+    _three_servers(world)
+    (world.home("members") / "config.yaml").write_text(_bomb(levels=5), encoding="utf-8")   # 111 111 values
+    read = []
+    real = restricted.effective_findings
+
+    def effective(config, home, *args, **kwargs):
+        read.append(str(home))
+        return real(config, home, *args, **kwargs)
+    monkeypatch.setattr(restricted, "effective_findings", effective)
+    real_env = restricted.env_check
+
+    def env_check(home, *args, **kwargs):
+        if home == world.home("fresh"):
+            raise RecursionError("maximum recursion depth exceeded")
+        return real_env(home, *args, **kwargs)
+    monkeypatch.setattr(restricted, "env_check", env_check)
+    body = _in_time(lambda: member_profiles.key_suggestions(world.root))
+    assert "suggestions" in body
+    assert str(world.home("members")) not in read and str(world.home("members2")) in read, read
