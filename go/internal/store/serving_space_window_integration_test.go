@@ -14,6 +14,7 @@ package store_test
 
 import (
 	"context"
+	"sync"
 	"testing"
 	"time"
 
@@ -195,12 +196,18 @@ func TestServingSpaceWindow_Integration(t *testing.T) {
 			mig := f.migration(tc.before)
 			id := f.block("w1d " + tc.name)
 			release := make(chan struct{})
+			// The release is registered before the probes (issue #653, point
+			// 4): a probe that fails ends the subtest before the release
+			// below, and the held swap would keep context_blocks locked —
+			// the next subtest's reset waited for it until the test timed out.
+			letGo := sync.OnceFunc(func() { close(release) })
+			t.Cleanup(letGo)
 			swapped := f.swap(mig, tc.after, release)
 			w1dWaitForSwapLock(t, pool)
 			wrote := make(chan error, 1)
 			go func() { wrote <- store.StoreEmbedding(context.Background(), pool, id, tc.stale, w1dVec()) }()
 			w1dWaitForLock(t, pool)
-			close(release)
+			letGo()
 			if err := <-swapped; err != nil {
 				t.Fatalf("swap: %v", err)
 			}

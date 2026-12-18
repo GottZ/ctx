@@ -433,7 +433,7 @@ func lockSupersedesPair(ctx context.Context, tx pgx.Tx, category, title, scope, 
 		return supersedesTarget{}, "", fmt.Errorf("store: supersedes: lock target: %w", err)
 	}
 	// A block that came out of a pack is not supersedable by a client
-	// (migration 204): the declaration would settle a
+	// (migration 206): the declaration would settle a
 	// foreign, imported block as replaced by client text, and the reconcile
 	// would mark it a snapshot. Refused here, inside the same transaction that
 	// locked the row, so the class is the store's and every surface answers

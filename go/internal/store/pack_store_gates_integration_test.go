@@ -1,7 +1,7 @@
 //go:build integration
 
 // Store-side halves of the pack write-path gates (cost, classification and
-// migration 204 index/trigger order):
+// migration 206 index/trigger order):
 //
 //	TestPackGuardResolveProtectsMark     guard-resolve keep and the batch
 //	                                     resolve (keep + archive) leave a

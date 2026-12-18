@@ -33,7 +33,9 @@ func TestHopTargetTierByProviderClass(t *testing.T) {
 		for _, kind := range []fedhop.WireKind{fedhop.WireChat, fedhop.WireEmbed, fedhop.WireRerank, fedhop.WireProbe} {
 			b := Backend{ID: "row-1", ProviderClass: c.class, Protocol: ProtocolAnthropic}
 			got := b.HopTarget(kind)
-			want := fedhop.Target{BackendID: "row-1", Tier: c.want}
+			// Config: the row's loop fingerprint, what an observation of the
+			// answer is bound to (#655).
+			want := fedhop.Target{BackendID: "row-1", Tier: c.want, Config: loopFingerprint(&b)}
 			if got != want {
 				t.Errorf("class %q kind %d: HopTarget = %+v, want %+v", c.class, kind, got, want)
 			}
@@ -85,7 +87,7 @@ func TestPoolObserverNotePeerInstanceHint(t *testing.T) {
 	// MarkSelfLoop takes the row out of the chains and says so in the
 	// status (TestSelfLoopRowLeavesTheChains has the rules); it carries no
 	// answers_as_ctx_instance hint of its own.
-	obs.MarkSelfLoop("quiet")
+	obs.MarkSelfLoop("quiet", p.Snapshot()[1].HopTarget(fedhop.WireChat).Config)
 	if h := hintsOf(p, "quiet"); !slices.Equal(h, []string{HintSelfLoop}) {
 		t.Fatalf("hints after MarkSelfLoop = %v, want [%s]", h, HintSelfLoop)
 	}

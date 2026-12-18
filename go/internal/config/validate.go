@@ -13,6 +13,7 @@ import (
 
 	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/blocktype"
+	"github.com/GottZ/ctx/internal/callarchive"
 	"github.com/GottZ/ctx/internal/derived"
 	"github.com/GottZ/ctx/internal/dispatch"
 	"github.com/GottZ/ctx/internal/dream"
@@ -144,6 +145,9 @@ func Validate(c *Config) []Issue {
 	issues = append(issues, validateEmbedBackfillReleaseHold(c)...)
 	// V73 (#519): server.db with a percent escape the DSN decoded before.
 	issues = append(issues, validateDBNameEscape(c)...)
+	// V78 (#677): archive.tenants names tenant ids, archive.pipeline_share
+	// in [0, 1]; archive.headers is one of the three levels (#697).
+	issues = append(issues, validateArchive(c)...)
 	// V35 runs LAST, and the position is the mechanism, not a style choice.
 	// Three of the int keys are served by NORMALIZING passes that write the
 	// value back into the struct (v6 for dream.backoff_grace and
@@ -2356,3 +2360,43 @@ func gatewayAddSat(a, b int64) int64 {
 	}
 	return a + b
 }
+
+// validateArchive is V78 (issue #677): every entry of archive.tenants is a
+// tenant id (a uuid; a slug would switch on the next tenant of that name),
+// and archive.pipeline_share lies in [0, 1] (0: no share of its own, a
+// pipeline may hold the whole budget). Both fatal: a list that names
+// something else would read as "on" for nobody, a share outside the range
+// is no share. Negative ints are V35's.
+//
+// archive.headers (issue #697) in the V42 shape — trim + lower IN PLACE,
+// then one of callarchive's levels (callarchive.ValidHeaderLevel: config
+// validates against the consumer's vocabulary); empty reads as all and is
+// written back as all. Fatal: a typo must not keep a level the operator did
+// not choose, in either direction.
+func validateArchive(c *Config) []Issue {
+	var issues []Issue
+	c.Archive.Headers = strings.ToLower(strings.TrimSpace(c.Archive.Headers))
+	if c.Archive.Headers == "" {
+		c.Archive.Headers = callarchive.HeadersAll
+	}
+	if !callarchive.ValidHeaderLevel(c.Archive.Headers) {
+		issues = append(issues, Issue{Field: "archive.headers", Severity: SeverityError,
+			Msg: fmt.Sprintf("archive.headers %q must be %q (every header with its value), %q (the values of credential-carrying headers left out) or %q (no headers) — empty reads as %q",
+				c.Archive.Headers, callarchive.HeadersAll, callarchive.HeadersNoCredentials, callarchive.HeadersNone, callarchive.HeadersAll)})
+	}
+	for id := range c.ArchiveTenants() {
+		if !archiveTenantID.MatchString(id) {
+			issues = append(issues, Issue{Field: "archive.tenants", Severity: SeverityError,
+				Msg: fmt.Sprintf("archive.tenants: %q is not a tenant id (a uuid, as tenant-list shows it)", id)})
+		}
+	}
+	if s := c.Archive.PipelineShare; !(s >= 0 && s <= 1) {
+		issues = append(issues, Issue{Field: "archive.pipeline_share", Severity: SeverityError,
+			Msg: fmt.Sprintf("archive.pipeline_share (%v) must be between 0 and 1 (0: no share of its own)", s)})
+	}
+	return issues
+}
+
+// archiveTenantID is the canonical text of a uuid (lower case: csvSet
+// lowers the entries).
+var archiveTenantID = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)

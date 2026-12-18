@@ -13,6 +13,7 @@ import (
 
 	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/blocktype"
+	"github.com/GottZ/ctx/internal/callarchive/record"
 	"github.com/GottZ/ctx/internal/config"
 	"github.com/GottZ/ctx/internal/dispatch"
 	"github.com/GottZ/ctx/internal/dream"
@@ -249,6 +250,14 @@ type statusResponse struct {
 	// too; ABSENT on the per-tenant path (SnapshotForTenant never sets it —
 	// one window over every tenant's syntheses is a server-global figure).
 	QuerySynthesize *querySynthesizeStatus `json:"query_synthesize,omitempty"`
+	// CallArchive is the server-admin-only call archive section (#677,
+	// callarchive/record.Stats): the recorder's counters since start and the
+	// janitor's last measurement. Pointer + omitempty, the LLMLog
+	// convention: PRESENT on the server-admin path whenever a recorder is
+	// installed (always in ctxd), with every counter at 0 too; ABSENT on the
+	// per-tenant path (the counters sum every tenant's rows) and without a
+	// recorder (a collector literal in a test).
+	CallArchive *record.Stats `json:"call_archive,omitempty"`
 	// Gateway, UsageSplit24h and Federation are the model API's sections
 	// (W06-16, status_gateway.go): gateway on both paths (tenant path: own
 	// consumers only), the other two server-admin only. Per caller like
@@ -788,6 +797,12 @@ type StatusCollector struct {
 	// the section.
 	querySynthesize func() querySynthesizeStatus
 
+	// callArchive reads the call archive's counters (#677) — process
+	// memory, no I/O, read per call like llmlogStats. Defaults to
+	// record.CurrentStats (false: no recorder installed, the section is
+	// absent); nil (a collector literal in a test) omits the section.
+	callArchive func() (record.Stats, bool)
+
 	// foreignLoad is the W06-8 foreign-load detector (foreign_load.go): its
 	// own ticker (RunForeignLoad, W06-8b) kicks the async single-flight
 	// rounds, assemble reads its last published rows (process memory, like
@@ -819,6 +834,7 @@ func NewStatusCollector(pool *pgxpool.Pool, backendPool *backends.Pool, dreams d
 		guardGenBuild:   buildGuardReviewGeneration,
 		llmlogStats:     readLLMLogWriteStatus,
 		querySynthesize: readQuerySynthesizeStatus,
+		callArchive:     record.CurrentStats,
 		foreignLoad:     newForeignLoadDetector(pool, dispatchSrc),
 	}
 }
@@ -1579,6 +1595,12 @@ func (c *StatusCollector) assemble(cheap *cheapSnapshot, qs *dream.QueueStats, d
 		v := c.querySynthesize()
 		qsyn = &v
 	}
+	var carc *record.Stats
+	if c.callArchive != nil {
+		if v, ok := c.callArchive(); ok {
+			carc = &v
+		}
+	}
 	return statusResponse{
 		Success:        true,
 		AsOf:           cheap.asOf,
@@ -1634,6 +1656,8 @@ func (c *StatusCollector) assemble(cheap *cheapSnapshot, qs *dream.QueueStats, d
 		// SnapshotForTenant never calls assemble, so its field stays nil →
 		// absent (one window over every tenant's syntheses).
 		QuerySynthesize: qsyn,
+		// call_archive (#677): server-admin only, like llmlog.
+		CallArchive: carc,
 	}
 }
 

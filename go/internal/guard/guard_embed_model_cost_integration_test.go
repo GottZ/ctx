@@ -101,6 +101,10 @@ func TestGuardEmbedModelCost(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Released on every way out: a seed step that fails ends the test
+	// (t.Fatalf) before the release below, and the fixture's pool.Close
+	// waits for every acquired connection (issue #660, point 9).
+	defer conn.Release()
 	emCostExec(t, ctx, conn,
 		`SET maintenance_work_mem = '2GB'`, `SET max_parallel_maintenance_workers = 0`,
 		`ALTER TABLE context_blocks SET (fillfactor = 50)`,
@@ -325,6 +329,7 @@ func TestGuardPickOtherModelCost(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer conn.Release() // a failed step ends the test before the release below (issue #660, point 9)
 	emCostExec(t, ctx, conn, `DROP INDEX idx_embedding_hnsw`)
 	conn.Release()
 	vec := `(SELECT ARRAY(SELECT 0.03125::real FROM generate_series(1, 1024))::vector(1024))`
@@ -357,6 +362,10 @@ func TestGuardPickOtherModelCost(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
+				// A failed statistics read ends the test before the rollback
+				// below; the open transaction would hold its connection and
+				// the fixture's pool.Close with it (issue #660, point 9).
+				defer func() { _ = tx.Rollback(ctx) }()
 				read := func() (h, i int64) {
 					if err := tx.QueryRow(ctx, `SELECT pg_stat_get_xact_blocks_fetched('context_blocks'::regclass),
 						pg_stat_get_xact_blocks_fetched('idx_guard_pending_type'::regclass)`).Scan(&h, &i); err != nil {

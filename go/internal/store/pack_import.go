@@ -3,7 +3,7 @@
 //
 // This file is the ONE place in the tree that writes the pack mark
 // (metadata.pack_name/pack_uuid/pack_version/pack_id/pack_sha256/
-// pack_manifest_sha256, migration 204) and type_name='pack'. Every client
+// pack_manifest_sha256, migration 206) and type_name='pack'. Every client
 // write path drops those keys (stripPackKeys) and packGateSQL refuses a client
 // upsert onto a row that carries them — so the mark is server-owned by
 // construction, and this statement is the seam the pack write-gate comment on
@@ -129,7 +129,7 @@ const (
 )
 
 // PackMark is the server-owned mark every imported block carries (migration
-// 204). Name and UUID are the pack identity, Version the manifest version,
+// 206). Name and UUID are the pack identity, Version the manifest version,
 // ManifestSHA256 the root hash of the blocks array (rule 4) — the
 // value a later update compares to prove it sees the same block list.
 type PackMark struct {

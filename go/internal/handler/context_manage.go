@@ -1051,23 +1051,36 @@ func (h *ManageHandler) handleGuardStats(w http.ResponseWriter, r *http.Request,
 	// in its last committed run; per process, like the log lines they replace
 	// as the only trace.
 	deferredSinceStart, deferredLastRun := guard.DeferredVerdicts()
+	// verdict_last_pass_at, verdict_skipped_passes: when this process's
+	// verdict pass last started, and how many passes in a row it has skipped
+	// since for interactive demand (issue #673, guard.VerdictPasses) — per
+	// process, like deferred_verdicts. null before the first pass.
+	verdictLast, verdictSkipped := guard.VerdictPasses()
+	var verdictLastAt *time.Time
+	if !verdictLast.IsZero() {
+		at := verdictLast.UTC()
+		verdictLastAt = &at
+	}
 	resp := map[string]any{
-		"action":              "guard-stats",
-		"success":             true,
-		"total_blocks":        stats.TotalBlocks,
-		"active":              stats.Active,
-		"clean":               stats.Clean,
-		"needs_review":        stats.NeedsReview,
-		"near_duplicate":      stats.NearDuplicate,
-		"unchecked":           stats.Unchecked,
-		"archived_dups":       stats.ArchivedDups,
-		"verdict_archived":    stats.VerdictArchived,
-		"verdict_exhausted":   stats.VerdictExhausted,
-		"write_log_entries":   stats.WriteLogEntries,
-		"dirty_since":         dirtySince,
-		"last_guard_at":       stats.LastGuardAt,
-		"pending_count":       pending,
-		"pending_other_model": otherModel,
+		"action":                 "guard-stats",
+		"success":                true,
+		"total_blocks":           stats.TotalBlocks,
+		"active":                 stats.Active,
+		"clean":                  stats.Clean,
+		"needs_review":           stats.NeedsReview,
+		"near_duplicate":         stats.NearDuplicate,
+		"unchecked":              stats.Unchecked,
+		"archived_dups":          stats.ArchivedDups,
+		"verdict_archived":       stats.VerdictArchived,
+		"verdict_exhausted":      stats.VerdictExhausted,
+		"verdict_waiting":        stats.VerdictWaiting,
+		"write_log_entries":      stats.WriteLogEntries,
+		"dirty_since":            dirtySince,
+		"last_guard_at":          stats.LastGuardAt,
+		"pending_count":          pending,
+		"pending_other_model":    otherModel,
+		"verdict_last_pass_at":   verdictLastAt,
+		"verdict_skipped_passes": verdictSkipped,
 		"deferred_verdicts": map[string]any{
 			"since_start": deferredSinceStart,
 			"last_run":    deferredLastRun,

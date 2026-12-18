@@ -1,5 +1,5 @@
 -- =============================================================================
--- 205_pack_import.sql — the import state of a ctx-pack/1 window import
+-- 207_pack_import.sql — the import state of a ctx-pack/1 window import
 -- (sensitivity binding included).
 -- Part of ctx by GottZ (https://github.com/GottZ/ctx)
 -- =============================================================================
@@ -102,7 +102,7 @@ CREATE TABLE IF NOT EXISTS pack_imports (
 );
 
 COMMENT ON TABLE pack_imports IS
-    'pack_imports (migration 205): the server-side state of a ctx-pack/1 window import — the accepted manifest, its window count and the delivered windows. Written by /api/pack/import/{begin,window,finish} only.';
+    'pack_imports (migration 207): the server-side state of a ctx-pack/1 window import — the accepted manifest, its window count and the delivered windows. Written by /api/pack/import/{begin,window,finish} only.';
 COMMENT ON COLUMN pack_imports.pack_uuid IS
     'The pack identity the server assigned at the first import and bound to every later write of the pack. A later import in the same scope must carry it; a differing identity is 409 pack_identity_mismatch.';
 COMMENT ON COLUMN pack_imports.manifest IS

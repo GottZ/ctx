@@ -759,9 +759,26 @@ def test_a_follow_up_past_the_gateway_hook_is_ended_before_the_model_sees_the_ca
     assert _pre_llm_blocks(loaded, text, actor=OP) == []                  # not a member's turn
 
 
+def _references_only_in_the_senders_own_text() -> bool:
+    """Whether this Hermes expands ``@`` references only in the text the sender typed (``event.text``) and keeps
+    everything it puts around it literal: the sender label of a shared session, an image's description, a transcript,
+    channel history (``gateway/session_context_refs.py:authored_reference_context``, NousResearch/hermes-agent#165870,
+    main 2026-12-09, Hermes 1.0.1 and newer). Before, it expanded them in the whole assembled text."""
+    import importlib
+
+    try:
+        module = importlib.import_module("gateway.session_context_refs")
+    except ImportError:
+        return False
+    return hasattr(module, "authored_reference_context")
+
+
 def test_a_description_hermes_adds_after_the_gateway_hook_is_ended_before_the_model_sees_it(loaded, monkeypatch):
     """An image's description is written after ``pre_gateway_dispatch`` and before the expansion; a picture of a
-    reference becomes one (the description is stubbed: no vision model runs here)."""
+    reference becomes one (the description is stubbed: no vision model runs here). Hermes 1.0.0 and older expands
+    it and reads the cached file into the turn; since Hermes 1.0.1 it keeps the description literal
+    (:func:`_references_only_in_the_senders_own_text`). Either way the member profile's ``pre_llm_call`` ends the
+    turn that names the profile's cache before the model runs."""
     _store_activate(loaded)
     target = _cached_document(loaded)
     event = event_for(loaded, message(loaded, loaded.d.member, loaded.d.channel, 233, "what does it say?"))
@@ -773,7 +790,10 @@ def test_a_description_hermes_adds_after_the_gateway_hook_is_ended_before_the_mo
     monkeypatch.setattr(loaded.runner, "_enrich_inbound_images", described, raising=False)
     event.media_urls, event.media_types = [str(target.with_suffix(".png"))], ["image/png"]
     text = _prepared(loaded, monkeypatch, event)
-    assert CACHE_MARK in text
+    literal = _references_only_in_the_senders_own_text()
+    assert (CACHE_MARK in text) is not literal, text[:600]
+    if literal:
+        assert f"@file:{target}" in text, text[:600]                     # the reference reaches the turn as text
     blocks = _pre_llm_blocks(loaded, text)
     assert blocks and "not passed on" in blocks[0], blocks
 
@@ -836,10 +856,12 @@ NAME_FORMS = ["@[file:{t}", "@|file:{t}", "@]file:{t}", "@[url:https://example.i
 def test_a_display_name_hermes_labels_into_a_reference_is_dropped_before_hermes_reads_or_fetches(loaded, monkeypatch,
                                                                                                 form):
     """In a session Hermes shares (a thread), it labels a member's message ``[name] text`` with the display name
-    after deleting its ``[``, ``]`` and ``|`` (``gateway/platforms/helpers.py:tag_safe_display_name``), then expands
-    references: ``@[file:…`` becomes ``@file:…``, and a name ending in ``@folder:`` takes the label's ``]`` as its
-    value. Hermes' inbound step alone reads the cached attachment, fetches the page or lists the folder; with the
-    plugin loaded, Hermes' own ingress call drops the message first, and the fetcher is not called."""
+    after deleting its ``[``, ``]`` and ``|`` (``gateway/platforms/helpers.py:tag_safe_display_name``):
+    ``@[file:…`` becomes ``@file:…``, and a name ending in ``@folder:`` takes the label's ``]`` as its value. Hermes
+    1.0.0 and older then expands references in the labelled text: its inbound step alone reads the cached attachment,
+    fetches the page or lists the folder. Since Hermes 1.0.1 it expands only the sender's own text and keeps the label
+    literal (:func:`_references_only_in_the_senders_own_text`). With the plugin loaded, Hermes' own ingress call drops
+    the message first on every Hermes, and the fetcher is not called."""
     from agent import context_references as refs
 
     calls = []
@@ -861,7 +883,10 @@ def test_a_display_name_hermes_labels_into_a_reference_is_dropped_before_hermes_
 
     control = _prepared(loaded, monkeypatch, member(262))              # Hermes' inbound step, no gateway hook
     expected = FETCHED_MARK if "url:" in form else CACHE_MARK if "{t}" in form else "--- Attached Context ---"
-    assert expected in control, (form, control[:600])
+    literal = _references_only_in_the_senders_own_text()
+    assert (expected in control) is not literal, (form, control[:600])
+    if literal:
+        assert calls == [], calls                                        # nothing fetched for the label either
     calls.clear()
     result, sent = _dispatch_and_replies(loaded, member(263), monkeypatch)
     assert result is None and len(sent) == 1, (form, result, sent)

@@ -157,9 +157,11 @@ func embedModelServedBy(rows []backends.Backend, model string) []string {
 	return out
 }
 
-// handleEmbedMigrationRegister registers one model (insert only) and reloads
-// this instance's backend pool, so its next embed call of the model takes
-// the prefixes; the row's NOTIFY reloads every other ctxd.
+// handleEmbedMigrationRegister registers one model (insert only; a registered
+// model named with its identity gets its quantization and notes corrected,
+// corrected: true in the answer) and reloads this instance's backend pool, so
+// its next embed call of the model takes the prefixes; the row's NOTIFY
+// reloads every other ctxd.
 func (h *ManageHandler) handleEmbedMigrationRegister(w http.ResponseWriter, r *http.Request, req manageRequest) {
 	ctx := r.Context()
 	var d embedModelRegisterData
@@ -170,6 +172,7 @@ func (h *ManageHandler) handleEmbedMigrationRegister(w http.ResponseWriter, r *h
 		}
 	}
 	var m *embedmigration.RegisteredModel
+	var corrected bool
 	params := embedmigration.ModelParams{
 		ModelKey: d.ModelKey, Family: d.Family, NativeDims: d.NativeDims, StoredDims: d.StoredDims,
 		Matryoshka: d.Matryoshka, Quantization: d.Quantization, Notes: d.Notes,
@@ -185,6 +188,12 @@ func (h *ManageHandler) handleEmbedMigrationRegister(w http.ResponseWriter, r *h
 			registerAfterScanHook()
 		}
 		err = registerWrite(ctx, h.pool, d.ModelKey, func(tx pgx.Tx, servedBy []string) (err error) {
+			// A registered model named with its identity: the descriptive
+			// fields are corrected (issue #666, point 7); anything else is
+			// the insert, which refuses a registered model as before.
+			if m, corrected, err = embedmigration.CorrectRegisteredModel(ctx, tx, params); err != nil || corrected {
+				return err
+			}
 			m, err = embedmigration.RegisterModel(ctx, tx, params, servedBy)
 			return err
 		})
@@ -208,7 +217,7 @@ func (h *ManageHandler) handleEmbedMigrationRegister(w http.ResponseWriter, r *h
 		return
 	}
 	h.reloadAfterMutation(ctx, req.Action)
-	resp := map[string]any{"success": true, "model": m}
+	resp := map[string]any{"success": true, "model": m, "corrected": corrected}
 	if warns := embedmigration.PrefixWarnings(m.QueryPrefix, m.DocumentPrefix); len(warns) > 0 {
 		resp["warnings"] = warns
 	}

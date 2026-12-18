@@ -119,7 +119,7 @@ func postWithCredentials(t *testing.T, c *http.Client, url string) (int, error) 
 	req := newReq(t, context.Background(), url, body)
 	req.Header.Set("Authorization", "Bearer row-key")
 	req.Header.Set("X-Api-Key", "row-key")
-	resp, err := DoRetryOnce(c, req, body)
+	resp, err := DoRetryOnce(c, req, body, WireOpenAIChat)
 	if err != nil {
 		return 0, err
 	}

@@ -141,13 +141,18 @@ func Bootstrap(ctx context.Context, pool *pgxpool.Pool, envCfg *config.Config, e
 func Reload(ctx context.Context, pool *pgxpool.Pool, st *config.Store) error {
 	// One reload of st at a time, from the read of the rows to the publish
 	// (config.Store.LockReload, issue #651 point 13): the HTTP handlers' and
-	// the listener's reloads otherwise publish in an order of their own.
-	defer st.LockReload()()
+	// the listener's reloads otherwise publish in an order of their own. The
+	// wait for another reload ends with ctx (issue #660, point 5).
+	unlock, err := st.LockReload(ctx)
+	if err != nil {
+		slog.Warn("settings: reload context ended while it waited for another reload — keeping the active snapshot", "error", err)
+		return fmt.Errorf("settings: reload: %w", err)
+	}
+	defer unlock()
 	var rows []store.SettingOverride
 	if Disabled() {
 		slog.Info("settings: reload with override layer disabled (" + EnvDisable + "=1) — rebuilding env-only snapshot")
 	} else {
-		var err error
 		rows, err = loadOverrideRows(ctx, pool)
 		if err != nil {
 			slog.Warn("settings: reload failed to load overrides — keeping the active snapshot", "error", err)

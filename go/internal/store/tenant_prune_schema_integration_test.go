@@ -99,7 +99,7 @@ var tpsColumns = map[string]tpsEntry{
 	"context_chat_sessions.read_scopes": {tpsDrained, "a session reading a scope of the tenant reads the next owner of that name"},
 	"context_secrets.scope":             {tpsDrained, "sealed secrets of the tenant (forge tokens, backend keys)"},
 	"context_pending_writes.scope":      {tpsDrained, "staged block content in a scope of the tenant, whoever's key staged it"},
-	"pack_imports.scope":                {tpsDrained, "pack import state (migration 205): the next owner of the scope name would inherit the pack_uuid binding and version history"},
+	"pack_imports.scope":                {tpsDrained, "pack import state (migration 207): the next owner of the scope name would inherit the pack_uuid binding and version history"},
 	"context_block_counts.scope":        {tpsDrained, "per-scope counters; stats read them by scope"},
 	"context_block_count_deltas.scope":  {tpsDrained, "per-scope counter deltas; stats read them by scope"},
 	// Per-scope configuration.
@@ -126,8 +126,9 @@ var tpsColumns = map[string]tpsEntry{
 	"context_projects.scope":     {tpsDrained, "projects of the tenant"},
 	"context_projects.tenant_id": {tpsDrained, "projects of the tenant"},
 	// Measurements and logs.
-	"context_recall_runs.scope": {tpsDrained, "a recall measurement of a scope of the tenant; /api/status lists the latest per (stratum, scope, k) (handler/status.go:1368), so the next owner of the name would show it"},
-	"context_write_log.scope":   {tpsDrained, "the guard's and the dream's decisions with the blocks' titles; the daily report counts a scope's decisions of the day by scope (dream/synthesize_report.go:419), so the next owner's report would count the tenant's"},
+	"context_recall_runs.scope":   {tpsDrained, "a recall measurement of a scope of the tenant; /api/status lists the latest per (stratum, scope, k) (handler/status.go:1368), so the next owner of the name would show it"},
+	"context_call_archive.scopes": {tpsDrained, "the recorded wire of the tenant's model calls (#677): prompts with its blocks in them, and their builder inputs"},
+	"context_write_log.scope":     {tpsDrained, "the guard's and the dream's decisions with the blocks' titles; the daily report counts a scope's decisions of the day by scope (dream/synthesize_report.go:419), so the next owner's report would count the tenant's"},
 	// Graph overview: written only by the overview run.
 	"graph_cluster_node.scope":                  {tpsDrained, "graph aggregate of the tenant's blocks"},
 	"graph_cluster_member.scope":                {tpsDrained, "graph aggregate of the tenant's blocks"},
@@ -444,7 +445,7 @@ func tpsFill(t *testing.T, f *p547Fixture, o *tpsOwner, defaultBlock string) {
 	if _, err := store.InsertChunk(ctx, pool, sourceID, 0, "learnings", o.slug+" chunk", "chunk content", nil, nil, s0); err != nil {
 		t.Fatalf("chunk: %v", err)
 	}
-	// Pack import state (migration 205): an open import in a scope of the
+	// Pack import state (migration 207): an open import in a scope of the
 	// owner, through the real begin writer (the same path the pack routes
 	// call); what the prune must drain is the row.
 	if begin, err := store.BeginPackImport(ctx, pool, store.PackBeginInput{
@@ -561,6 +562,14 @@ func tpsFill(t *testing.T, f *p547Fixture, o *tpsOwner, defaultBlock string) {
 		VALUES ($1::uuid, $2::uuid, 'query', 'tps', jsonb_build_object('score', 0.5, 'scope', $3::text, 'source', 'agent'),
 		        (SELECT k.principal_id FROM context_api_keys k WHERE k.id = $1::uuid))`, o.keyID, b1, s0); err != nil {
 		t.Fatalf("access log: %v", err)
+	}
+	// The call archive (#677): its one writer is the recorder at a model
+	// call's tap (callarchive/record, whose integration tests prune through
+	// that path), so the row is inserted here with its insert's shape — a
+	// call whose prompt showed blocks of both scopes.
+	if _, err := pool.Exec(ctx, `INSERT INTO context_call_archive (call_id, pipeline, wire, scopes, request_z, stored_bytes)
+		VALUES (uuidv7(), 'guard-verdict', 'openai-chat', $1::text[], '\x00'::bytea, 1)`, []string{s0, s1}); err != nil {
+		t.Fatalf("call archive: %v", err)
 	}
 
 	// Rows of the default tenant that point at the owner: a key homed in its

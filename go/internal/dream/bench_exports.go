@@ -10,7 +10,11 @@
 // Source: https://github.com/GottZ/ctx
 package dream
 
-import "github.com/GottZ/ctx/internal/llm"
+import (
+	"github.com/GottZ/ctx/internal/guard"
+	"github.com/GottZ/ctx/internal/llm"
+	"github.com/GottZ/ctx/internal/promptguard"
+)
 
 // BenchTemporalValidationPrompt liefert den System-Prompt der
 // dream-temporal-Pipeline (validate_temporal.go:40).
@@ -164,4 +168,12 @@ func BenchDecideRecurrenceVerdict(d llm.Decision, gates WriteGates) (verdict str
 	default:
 		return v.Verdict, v.Confidence, false
 	}
+}
+
+// BenchBuildGuardVerdictPrompt baut System- und User-Prompt eines
+// guard-verdict-Aufrufs (askVerdict, buildGuardVerdictUser) aus dem Paar in
+// der Reihenfolge nFirst (N vor C) mit der Nonce des Aufrufs — die Form, in
+// der das Aufrufarchiv (#677) die Eingaben des Urteils festhält.
+func BenchBuildGuardVerdictPrompt(n, c *guard.VerdictBlock, nFirst bool, nonce string) (system, user string) {
+	return guardVerdictSystemPrompt + "\n\n" + promptguard.Rule(nonce), buildGuardVerdictUser(n, c, nFirst, nonce)
 }

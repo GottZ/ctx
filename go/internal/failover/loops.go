@@ -26,19 +26,27 @@ const LoopHold = 10 * time.Minute
 // may hold one; it can still put it into its own answer only. A foreign
 // server can take its own row out of the chains, never another one.
 //
-// A mark is taken back (the row is in the chains again) when
+// A mark is taken under the fingerprint of the row's configuration the
+// proving call was made with (its origin and its provider class), and only
+// that configuration can take it back. It is taken back (the row is in the
+// chains again) when
 //
 //   - its hold has run out (LoopHold after the last proof),
-//   - the row answered a call with 2xx without naming this instance (Clear;
-//     an answer that names it is the proof, not a take-back),
-//   - the row's fingerprint changed — its origin or its provider class,
-//     whatever the reload that changed it: a corrected URL is in at once
-//     (Holds compares the fingerprint the mark was taken under),
+//   - the row answered a call made under the mark's fingerprint with 2xx
+//     without naming this instance (Clear; an answer that names it is the
+//     proof, not a take-back) — the late success of a call made before a
+//     change of the row takes back nothing,
+//   - the row's fingerprint changed — its origin or its provider class: the
+//     configuration change drops the mark (Retain), so a corrected URL is in
+//     at once, and a row that moves away and back within the hold comes back
+//     without its old mark (Holds still compares the fingerprint, for a
+//     snapshot no Retain saw),
 //   - the process restarts (the marks live in memory only).
 //
 // Reads are lock-free (one atomic load of a copy-on-write map): Holds runs
-// for every row of every chain. Writes are rare — a proof, or a success of a
-// marked row — and take a mutex, copy the map and drop expired marks.
+// for every row of every chain. Writes are rare — a proof, a success of a
+// marked row, a configuration change while a mark runs — and take a mutex,
+// copy the map and drop expired marks.
 type Loops struct {
 	mu  sync.Mutex
 	cur atomic.Pointer[map[string]loopMark]
@@ -62,18 +70,43 @@ func (l *Loops) Mark(row, fingerprint string, now time.Time) {
 	l.cur.Store(&next)
 }
 
-// Clear takes row's mark back (a successful answer of the row). Free when
-// the row carries no mark: one atomic load.
-func (l *Loops) Clear(row string) {
+// Clear takes row's mark back (a successful answer of the row) when the
+// mark was taken under fingerprint — the configuration the serving call was
+// made with; a mark of another configuration stays. Free when the row
+// carries no mark: one atomic load.
+func (l *Loops) Clear(row, fingerprint string) {
 	if m := l.cur.Load(); m == nil {
 		return
-	} else if _, ok := (*m)[row]; !ok {
+	} else if e, ok := (*m)[row]; !ok || e.fingerprint != fingerprint {
 		return
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	next := l.liveCopyLocked(time.Now())
-	delete(next, row)
+	if e, ok := next[row]; ok && e.fingerprint == fingerprint {
+		delete(next, row)
+	}
+	l.cur.Store(&next)
+}
+
+// Retain drops the mark of every row whose configuration changed: current
+// names the fingerprint each row has now (ok false: the row is gone), and a
+// mark survives only under the fingerprint it was taken under. The caller
+// runs it at every change of the rows (the backend pool after each reload),
+// so a row that moves away and back within the hold is not excluded again
+// without a new proof. Free when no mark is stored: one atomic load.
+func (l *Loops) Retain(current func(row string) (fingerprint string, ok bool)) {
+	if m := l.cur.Load(); m == nil || len(*m) == 0 {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	next := l.liveCopyLocked(time.Now())
+	for row, e := range next {
+		if fp, ok := current(row); !ok || fp != e.fingerprint {
+			delete(next, row)
+		}
+	}
 	l.cur.Store(&next)
 }
 

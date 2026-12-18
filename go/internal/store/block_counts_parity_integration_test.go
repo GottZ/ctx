@@ -44,7 +44,9 @@ func refStats(t *testing.T, pool *pgxpool.Pool, scopes []string) store.Stats {
 // refGuardStats is GetGuardStats' pre-#266 statement, without pending_count
 // and dirty_since: since migration 181 (issue #341) they are no columns of
 // context_guard_state that GetGuardStats reads but guard.PendingStats'
-// count (pinned by internal/handler's TestGuardStatsPending*).
+// count (pinned by internal/handler's TestGuardStatsPending*). The verdict's
+// queue (verdict_exhausted, verdict_waiting, issue #673) is counted on the
+// blocks directly.
 func refGuardStats(t *testing.T, pool *pgxpool.Pool, scopes []string) store.GuardStats {
 	t.Helper()
 	var gs store.GuardStats
@@ -58,10 +60,14 @@ func refGuardStats(t *testing.T, pool *pgxpool.Pool, scopes []string) store.Guar
 			COALESCE((SELECT count(*)::int FROM context_blocks WHERE scope = ANY($1::text[]) AND NOT is_archived AND guard_status IS NULL), 0),
 			COALESCE((SELECT count(*)::int FROM context_blocks WHERE scope = ANY($1::text[]) AND guard_status = 'archived_dup'), 0),
 			COALESCE((SELECT count(*)::int FROM context_write_log), 0),
-			(SELECT last_guard_at FROM context_guard_state WHERE id = true)`, scopes,
+			(SELECT last_guard_at FROM context_guard_state WHERE id = true),
+			(SELECT count(*)::int FROM context_blocks WHERE scope = ANY($1::text[]) AND NOT is_archived AND guard_status = 'needs_review'
+			    AND `+store.GuardVerdictExhaustedSQL("metadata")+`),
+			(SELECT count(*)::int FROM context_blocks WHERE scope = ANY($1::text[]) AND NOT is_archived AND guard_status = 'needs_review'
+			    AND NOT (`+store.GuardVerdictExhaustedSQL("metadata")+`) AND NOT (COALESCE(metadata, '{}'::jsonb) ? 'guard_resolution'))`, scopes,
 	).Scan(&gs.TotalBlocks, &gs.Active, &gs.Clean, &gs.NeedsReview, &gs.NearDuplicate,
 		&gs.Unchecked, &gs.ArchivedDups, &gs.WriteLogEntries,
-		&gs.LastGuardAt); err != nil {
+		&gs.LastGuardAt, &gs.VerdictExhausted, &gs.VerdictWaiting); err != nil {
 		t.Fatalf("ref guard stats: %v", err)
 	}
 	return gs

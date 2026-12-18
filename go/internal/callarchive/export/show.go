@@ -1,0 +1,332 @@
+package export
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+	"unicode"
+	"unicode/utf8"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+// ShowOptions shape the listing of show.
+type ShowOptions struct {
+	// Content prints the decompressed contents under each row, escaped
+	// (EscapeTerminal) and cut at ContentMax bytes, and the value of every
+	// header. Without it a row shows only the length and a sha256 prefix of
+	// each content, and the name and length of each header — never a value.
+	Content    bool
+	ContentMax int // <= 0: 4096
+}
+
+// hashPrefix is how many hex digits of a sha256 the listing prints.
+const hashPrefix = 16
+
+// Show lists the window on w, newest first, one line per row: the row's
+// metadata and, per content, its length and sha256 prefix. Every value that
+// comes from the database passes EscapeTerminal before it reaches w.
+func Show(ctx context.Context, pool *pgxpool.Pool, w io.Writer, opts Options, view ShowOptions) (sum Summary, err error) {
+	if view.ContentMax <= 0 {
+		view.ContentMax = 4096
+	}
+	wk, err := open(ctx, pool, opts, true)
+	if err != nil {
+		return sum, err
+	}
+	defer wk.close()
+	sum.Filters = wk.filters
+	bw := bufio.NewWriter(w)
+	err = wk.run(ctx, func(r *Row) error { return showRow(bw, r, view) })
+	if err == nil {
+		if terr := wk.tallyTenants(ctx); terr != nil {
+			err = fmt.Errorf("call archive show: tenants: %w", terr)
+		}
+	}
+	if ferr := bw.Flush(); ferr != nil && err == nil {
+		err = fmt.Errorf("call archive show: write: %w", ferr)
+	}
+	sum.Counts = wk.counts
+	return sum, err
+}
+
+// showMeta is the part of a row's columns the listing prints.
+type showMeta struct {
+	Kind        string          `json:"kind"`
+	Pipeline    string          `json:"pipeline"`
+	Wire        *string         `json:"wire"`
+	Status      *int            `json:"status"`
+	CallID      *string         `json:"call_id"`
+	GroupID     *string         `json:"group_id"`
+	Attempt     *int            `json:"attempt"`
+	Retry       bool            `json:"retry"`
+	Scopes      []string        `json:"scopes"`
+	BackendName *string         `json:"backend_name"`
+	Model       *string         `json:"model"`
+	Decode      json.RawMessage `json:"decode"`
+	ErrorClass  *string         `json:"error_class"`
+	DurationMS  *int            `json:"duration_ms"`
+	// The header columns (migration 205).
+	HeaderLevel       *string              `json:"header_level"`
+	RequestHeaders    []sentShow           `json:"request_headers"`
+	ResponseHeaders   map[string]*[]string `json:"headers"`
+	CredentialHeaders []string             `json:"credential_headers"`
+	HeadersWithheld   []string             `json:"headers_withheld"`
+}
+
+// sentShow is one request of request_headers: a value left out is nil.
+type sentShow struct {
+	Method  string       `json:"method"`
+	Target  string       `json:"target"`
+	Headers [][2]*string `json:"headers"`
+}
+
+func showRow(w io.Writer, r *Row, view ShowOptions) error {
+	var m showMeta
+	if err := json.Unmarshal(r.Meta, &m); err != nil {
+		return fmt.Errorf("call archive show: row %s: columns: %w", r.ID, err)
+	}
+	scopes := esc(strings.Join(m.Scopes, ","))
+	var b strings.Builder
+	b.WriteString(r.CreatedAt.UTC().Format(time.RFC3339Nano))
+	field(&b, "id", esc(r.ID))
+	field(&b, "kind", esc(m.Kind))
+	field(&b, "pipeline", esc(m.Pipeline))
+	field(&b, "wire", optStr(m.Wire))
+	field(&b, "status", optInt(m.Status))
+	field(&b, "error", optStr(m.ErrorClass))
+	field(&b, "call", optStr(m.CallID))
+	field(&b, "group", optStr(m.GroupID))
+	field(&b, "attempt", optInt(m.Attempt))
+	field(&b, "retry", strconv.FormatBool(m.Retry))
+	field(&b, "scopes", scopes)
+	field(&b, "sensitivity", optStr(r.Sensitivity))
+	field(&b, "backend", optStr(m.BackendName))
+	field(&b, "model", optStr(m.Model))
+	field(&b, "duration_ms", optInt(m.DurationMS))
+	field(&b, "decode", compactJSON(m.Decode))
+	field(&b, "header_level", optStr(m.HeaderLevel))
+	field(&b, "sent", sentSummary(m.RequestHeaders))
+	field(&b, "response_headers", responseSummary(m.ResponseHeaders))
+	field(&b, "credential_headers", nameList(m.CredentialHeaders))
+	field(&b, "headers_withheld", nameList(m.HeadersWithheld))
+	for _, c := range []struct {
+		name string
+		data []byte
+	}{{"request", r.Request}, {"response", r.Response}, {"inputs", r.Inputs}} {
+		field(&b, c.name, digest(c.data))
+	}
+	b.WriteByte('\n')
+	if view.Content {
+		for _, c := range []struct {
+			name string
+			data []byte
+		}{{"request", r.Request}, {"response", r.Response}, {"inputs", r.Inputs}} {
+			fmt.Fprintf(&b, "  scope=%s %s: %s\n", scopes, c.name, capped(c.data, view.ContentMax))
+		}
+		for i, rq := range m.RequestHeaders {
+			for _, h := range rq.Headers {
+				fmt.Fprintf(&b, "  scope=%s sent[%d] %s: %s\n", scopes, i+1, headerName(h[0]), headerValue(h[1], view.ContentMax))
+			}
+		}
+		for _, name := range sortedKeys(m.ResponseHeaders) {
+			vs := m.ResponseHeaders[name]
+			if vs == nil {
+				fmt.Fprintf(&b, "  scope=%s response_header %s: %s\n", scopes, esc(name), headerValue(nil, view.ContentMax))
+				continue
+			}
+			for _, v := range *vs {
+				fmt.Fprintf(&b, "  scope=%s response_header %s: %s\n", scopes, esc(name), headerValue(&v, view.ContentMax))
+			}
+		}
+	}
+	_, err := io.WriteString(w, b.String())
+	return err
+}
+
+// sentSummary is the requests of request_headers without a value: per
+// request "METHOD:target{Name:length,...}", a left-out value as
+// "Name:withheld", requests joined by "|"; "-" for none.
+func sentSummary(reqs []sentShow) string {
+	if len(reqs) == 0 {
+		return "-"
+	}
+	parts := make([]string, 0, len(reqs))
+	for _, rq := range reqs {
+		fields := make([]string, 0, len(rq.Headers))
+		for _, h := range rq.Headers {
+			fields = append(fields, headerName(h[0])+":"+headerLength(h[1]))
+		}
+		parts = append(parts, esc(rq.Method)+":"+esc(rq.Target)+"{"+strings.Join(fields, ",")+"}")
+	}
+	return strings.Join(parts, "|")
+}
+
+// responseSummary is the response headers without a value: "{Name:length,
+// ...}" by name, one entry per value; "-" for none.
+func responseSummary(m map[string]*[]string) string {
+	if len(m) == 0 {
+		return "-"
+	}
+	var fields []string
+	for _, name := range sortedKeys(m) {
+		vs := m[name]
+		if vs == nil {
+			fields = append(fields, esc(name)+":withheld")
+			continue
+		}
+		for _, v := range *vs {
+			fields = append(fields, esc(name)+":"+strconv.Itoa(len(v)))
+		}
+	}
+	return "{" + strings.Join(fields, ",") + "}"
+}
+
+func sortedKeys(m map[string]*[]string) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func headerName(n *string) string {
+	if n == nil {
+		return "-"
+	}
+	return esc(*n)
+}
+
+func headerLength(v *string) string {
+	if v == nil {
+		return "withheld"
+	}
+	return strconv.Itoa(len(*v))
+}
+
+// headerValue is a header's value for -content, escaped and cut like a
+// content; "<withheld>" for a value the level left out.
+func headerValue(v *string, maxBytes int) string {
+	if v == nil {
+		return "<withheld>"
+	}
+	return capped([]byte(*v), maxBytes)
+}
+
+func nameList(names []string) string {
+	if len(names) == 0 {
+		return "-"
+	}
+	return esc(strings.Join(names, ","))
+}
+
+func field(b *strings.Builder, k, v string) {
+	b.WriteByte(' ')
+	b.WriteString(k)
+	b.WriteByte('=')
+	b.WriteString(v)
+}
+
+func esc(s string) string { return EscapeTerminal([]byte(s)) }
+
+func optStr(s *string) string {
+	if s == nil {
+		return "-"
+	}
+	return esc(*s)
+}
+
+func optInt(i *int) string {
+	if i == nil {
+		return "-"
+	}
+	return strconv.Itoa(*i)
+}
+
+func compactJSON(raw json.RawMessage) string {
+	if len(raw) == 0 || string(raw) == "null" {
+		return "-"
+	}
+	var buf bytes.Buffer
+	if err := json.Compact(&buf, raw); err != nil {
+		return esc(string(raw))
+	}
+	return esc(buf.String())
+}
+
+// digest is "<n>B:sha256:<prefix>" for a content, "-" for NULL.
+func digest(b []byte) string {
+	h := sha256Hex(b)
+	if h == nil {
+		return "-"
+	}
+	return strconv.Itoa(len(b)) + "B:sha256:" + (*h)[:hashPrefix]
+}
+
+// capped is the content escaped and cut at max bytes of the original, on a
+// rune boundary where the cut falls inside a valid rune.
+func capped(b []byte, maxBytes int) string {
+	if b == nil {
+		return "<null>"
+	}
+	if len(b) <= maxBytes {
+		return EscapeTerminal(b)
+	}
+	cut := maxBytes
+	for cut > 0 && cut > maxBytes-utf8.UTFMax && !utf8.RuneStart(b[cut]) {
+		cut--
+	}
+	if !utf8.RuneStart(b[cut]) {
+		cut = maxBytes
+	}
+	return EscapeTerminal(b[:cut]) + fmt.Sprintf(" [cut: %d of %d bytes]", cut, len(b))
+}
+
+// EscapeTerminal renders b so that no byte of it can act on a terminal:
+// every control character (C0 including newline and tab, DEL, and the C1
+// range U+0080 to U+009F), every bidirectional control (U+061C, U+200E,
+// U+200F, U+202A to U+202E, U+2066 to U+2069), the line and paragraph
+// separators U+2028 and U+2029, and every byte that is not valid UTF-8 is
+// written as \xNN per byte. The backslash is doubled, so the escape reads
+// back without ambiguity. Valid UTF-8 text outside these stays as it is.
+func EscapeTerminal(b []byte) string {
+	var sb strings.Builder
+	sb.Grow(len(b))
+	for i := 0; i < len(b); {
+		r, size := utf8.DecodeRune(b[i:])
+		switch {
+		case r == utf8.RuneError && size <= 1:
+			hexByte(&sb, b[i])
+			size = 1
+		case r == '\\':
+			sb.WriteString(`\\`)
+		case unsafeRune(r):
+			for _, c := range b[i : i+size] {
+				hexByte(&sb, c)
+			}
+		default:
+			sb.Write(b[i : i+size])
+		}
+		i += size
+	}
+	return sb.String()
+}
+
+func unsafeRune(r rune) bool {
+	return unicode.IsControl(r) || unicode.Is(unicode.Bidi_Control, r) || r == '\u2028' || r == '\u2029'
+}
+
+func hexByte(sb *strings.Builder, c byte) {
+	const digits = "0123456789abcdef"
+	sb.WriteString(`\x`)
+	sb.WriteByte(digits[c>>4])
+	sb.WriteByte(digits[c&0x0f])
+}

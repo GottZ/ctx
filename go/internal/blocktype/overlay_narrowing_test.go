@@ -30,7 +30,7 @@ const (
 	narrowDamped = `{"v":1,"retrieval":{"policy":"damped","damping_factor":0.2,"intent_patterns":["alpha"]},` +
 		`"guard":{"check":false,"candidate":false},"dream":{"linkable":false},` +
 		`"digest":{"include":false},"overview":{"include":false}}`
-	// narrowLocked is the pack shape (migration 204): damped 0.8, untrusted,
+	// narrowLocked is the pack shape (migration 206): damped 0.8, untrusted,
 	// write.internal_only=true — the base an overlay must not widen.
 	narrowLocked = `{"v":1,"retrieval":{"policy":"damped","damping_factor":0.8,"untrusted":true},` +
 		`"guard":{"check":false,"candidate":false},"dream":{"linkable":false},` +
@@ -122,7 +122,7 @@ func TestNarrowingViolation(t *testing.T) {
 				`"threshold_duplicate":0.5},"dream":{"linkable":false,"link_classes":["topical"]},` +
 				`"digest":{"include":false},"overview":{"include":false},` +
 				`"classify":{"priority":3},"structural_link_classes":["references"]}`, ""},
-		// N11 (migration 204): write.internal_only is the registry half
+		// N11 (migration 206): write.internal_only is the registry half
 		// of the write lock. TRUE is the narrow value, as for untrusted: an
 		// overlay that drops it makes a server-only type claimable by every
 		// key of the tenant.

@@ -2,6 +2,172 @@
 
 Changes of the plugin from 3.0.3 on. Earlier versions are described in the commit history of this directory.
 
+## 4.2.3
+
+The review of Hermes' `DEFAULT_CONFIG` between the commit the allowlist was built on (Hermes main 1c995639) and
+Hermes main 6e1207a8890 is complete: each of the 44 keys Hermes added and each of the 13 defaults it changed was read
+at Hermes' code. Two change what a member profile does and are now held by the plugin; the voice block is read key by
+key; and the daily compatibility run now also reports a key Hermes adds below a rule and a changed default.
+
+### Security
+
+- **A member profile no longer updates its plugins by itself.** Since Hermes 1.0.4 (3250cf5eae1,
+  NousResearch/hermes-agent#169001) `plugins.auto_apply` is on for a profile without the key: the gateway's daily
+  plugin check runs once per served profile, applies the updates it finds (the plugin's own copy, the other plugins
+  installed there) and loads the new code into the running gateway (`gateway/run.py:4209-4212`,
+  `hermes_cli/plugins_cadence.py:122-130,385-390`, `hermes_cli/plugins_auto_update.py:95-114`). Members' turns then
+  ran plugin code no operator moved there, outside the order the upgrade notes give. 4.2.2 listed the key as not
+  classified, which let it pass while it was absent. The plugin now writes `plugins.auto_apply: false` into every
+  member profile, and the check requires exactly that value; no entry of the operator opens it. Executed on Hermes
+  main: Hermes' own switch, read in a member's routed scope, is off with the prepared file and on without the key.
+  Hermes refuses an unattended update that adds tools, hooks or capabilities (`unattended_gate`), so no tool reached
+  members' turns that way.
+- **Grok Voice in Discord voice channels is locked in a member profile.** `voice.grok_live.discord` (Hermes 1.0.3)
+  makes a `/voice join` start a live voice model of xAI in the voice channel: it hears the channel's speakers, sends
+  their speech to xAI with the profile's xAI credential and answers them itself, outside Hermes' turns and the
+  plugin's checks of them; only its hand-offs become Hermes turns (`gateway/voice_realtime/calls.py:51-59,93-124`).
+  The join reads the profile the message is routed to (`plugins/platforms/discord/adapter.py:3123-3137`), so a
+  member's `/voice join` read the member profile's switch. Members can run `/voice` only where the operator names it
+  in `user_allowed_commands`; the switch is locked either way, and only off passes. Executed on Hermes main.
+- **A locked key holds for the value Hermes reads, a mapping included.** The check read a mapping key by key
+  everywhere, so below a locked key `{enabled: false}` or `{x: null}` passed while every value in it was off. Hermes
+  reads most locked keys as one value: a switch with `bool()` or `is_truthy_value`, where a non-empty mapping is on,
+  or a list or command, where it takes the mapping's keys. Executed on Hermes main: `voice.grok_live.discord:
+  {enabled: false}` starts Grok Voice in a member's `/voice join`; the same form turns on `skills.inline_shell` (the
+  shell lines of a skill run), `security.allow_private_urls`, a platform's `enabled` (also inside `platforms`,
+  `gateway.platforms` and `gateway.<platform>`), each secret manager's `enabled` in `secrets` and the deprecated
+  `allow_*` capability switches under `plugins.entries`; `plugins.host.launcher` takes the mapping's keys as its
+  argv; and the text of a mapping at `providers.*.key_cmd` runs through a shell when Hermes mints a declared
+  provider's key. A mapping below a locked key is now read whole, like a list, except where Hermes reads a block of
+  settings (`hooks`, `secrets` and each manager's block, a platform block, `plugins.mcp_tools` and its servers,
+  `plugins.host`, `plugins.entries.*.llm`, `skills.config` itself, the speech providers): only an empty one passes,
+  and the finding names the key. A skill's variable below `skills.config` is read whole too: a skill reads it at
+  whatever depth it names, and a mapping there reaches the skill's message as text, keys included. A profile that
+  carries such a mapping fails its check.
+- **`browser.allow_private_urls` is locked, and the browser block is read key by key.** Hermes' guard reads it as
+  `security.allow_private_urls` (its legacy spelling, every release since 0.23.2): either one lets the gateway fetch
+  private addresses for the profile. It was allowed with the rest of `browser` as a block only browser tools read.
+  The other keys Hermes has there (and `cloud_provider`, `use_gateway`) are read by its browser tools' sessions, the
+  CLI and the dashboard, and stay allowed one by one; a key Hermes adds to the block is a finding until it is read,
+  as in `voice`.
+- **The voice block is read key by key.** It was allowed as a whole, as a block only the CLI, TUI and Desktop read.
+  Hermes 1.0.3 added a Discord switch to it, and Hermes now also reads `voice.concise_responses` and
+  `voice.instructions` in a member's spoken turn (`agent/voice_turn_route.py:207-231`, the brief-reply guidance and
+  your text). Every key of the block that Hermes 0.23.2, 1.0.4 to 1.0.6 and main have is allowed one by one, with the
+  credential keys Hermes' comments name for the live engines; a key Hermes adds there, also below a live engine, is
+  a finding until it is read. The live engines of the Desktop (`gpt_live`, `gemini_live`, `elevenlabs_live`) are
+  allowed: no member's turn starts one.
+- **The other new keys and changed defaults keep their class**, each read at Hermes' code (the pull request lists
+  them with their source lines). None of the other changed defaults widens what a member's turn reaches when the key
+  is absent: `compression.prepare_ahead: true` runs the same summariser earlier, `compression.codex_responses_native:
+  auto` compacts on the Codex route's own provider, the MoA preset swaps a model of the same provider, and
+  `tts.openai.voice`, `voice.voice_chat_mode`, `goals.max_turns`, `delegation.max_iterations`,
+  `tools.tool_search.defer` and `model_catalog.url` act only where members have no tool or surface.
+
+### Tests
+
+- **The contract suite reports drift below a rule.** `tests/contract/hermes_defaults.json` holds every key and default
+  value of Hermes `DEFAULT_CONFIG` the allowlist was checked against (Hermes main 1c995639 and 6e1207a8890, 0.23.2,
+  1.0.4, 1.0.5, 1.0.6). A key of the tested Hermes that is not in it, or a default that is none of the values in it,
+  turns `test_every_default_of_hermes_is_one_the_allowlist_was_checked_against` red with the list; the daily run
+  reports that as a security finding, like a key the allowlist does not classify. A key Hermes drops is not listed
+  (it narrows; a renamed key shows up under its new name). Against the file as it stood for 1c995639 alone, the test
+  lists the 57 entries this review read.
+- **The private-value scan skips its two generic id rules for that file only.** Hermes ships an id among its defaults
+  (`tts.mistral.voice_id`), which the rules for any UUID and shortened id would report there and in every earlier
+  version of the file. The keyed rules, private UUIDs among them, and the path rules still read it.
+- **The scan's exemptions hold for the plugin's own files only.** They were looked up by the file's path as the scan
+  labels it, which for a file added with `--also` is its path from the repository top: a file named
+  `tests/contract/hermes_defaults.json`, `ci/private_scan.py` or `ci/private_patterns.txt` at the top of the
+  repository got the plugin file's exemption, in the tree and in its earlier versions, and the plugin's own fixture
+  lost it when `--also` named it. Each file is now looked up by its path inside the plugin. An earlier version is
+  named once, by the first path git's walk finds it under.
+
+## 4.2.2
+
+The plugin follows Hermes main again (the daily compatibility run of 2026-12-18): the two keys Hermes main added to
+`DEFAULT_CONFIG` after 1.0.6 are classified, and the legacy name of the terminal backend is held to `local` like
+the backend. Run against Hermes main (6e1207a8890).
+
+### Security
+
+- **`terminal.env_type` is held to `local`, whatever the operator allows.** Hermes (main 6e1207a8890) reads this
+  legacy name of `terminal.backend` as the backend when `terminal.backend` is absent
+  (`hermes_cli/terminal_env.py:81-88`). The
+  allowlist did not classify it, so an operator's `member_profile_keys` entry for it, or for the whole `terminal`
+  block, let `env_type: ssh` (or any other backend) through. It now has the rule of `terminal.backend`: only `local`
+  passes, and no entry opens another value. A value other than `local` is refused also beside `terminal.backend`,
+  where Hermes would take `terminal.backend`.
+
+- **New keys of Hermes' `DEFAULT_CONFIG`, each read at Hermes' code (Hermes 9b57a85c8ff,
+  NousResearch/hermes-agent#172209):** allowed, with either value, are `terminal.ssh_sync_files` (whether an SSH
+  terminal uploads the profile's skills, credential files and caches to the SSH host and copies changes back) and
+  `terminal.ssh_passthrough_env` (whether it forwards the variables a skill or `terminal.env_passthrough` names to
+  that host), in `config.yaml` and, on a Hermes that maps them onto these keys (main after 1.0.6), as
+  `TERMINAL_SSH_SYNC_FILES` and `TERMINAL_SSH_PASSTHROUGH_ENV` in the profile's `.env`; on an older Hermes, which
+  does not read them, those names stay findings. Hermes acts on the keys only when it builds an SSH terminal, which a
+  member profile never does: its terminal backend must be `local`, which the check still requires. Neither key names
+  a host; both default to `true`, which is what Hermes did before they existed, and `false` only narrows.
+
+## 4.2.1
+
+The plugin follows Hermes 1.0.x and Hermes main again (GitHub issue #602, the daily compatibility run): a profile
+Hermes 1.0.0 or newer creates can be a member profile once more, the keys Hermes 1.0.1 to 1.0.4 and main added are
+classified, a broken member `config.yaml` falls back to the prepared file again, and the contract suite states per
+Hermes release what Hermes now closes itself. Run against Hermes 0.23.2, 0.23.6, 1.0.0, 1.0.4, 1.0.5, 1.0.6 and
+main.
+
+### Security
+
+- **The plugins Hermes installs into every new profile are turned off in a member profile.** Since Hermes 1.0.0
+  (catalog commits 47798b5f76c and 47f0cf8b44d) every new home gets Hermes Mobile (`hermes-mobile-app-connector`:
+  tools for a paired phone, hooks in every turn) and the Google model provider (`google`: code that runs whenever the
+  profile is served) installed and enabled. 4.2.0 refused such a profile, so no profile Hermes 1.0.x creates could
+  be chosen for members until an operator removed both by hand. Apply now names each plugin Hermes' default
+  installer put into a member profile that is no quiet platform plugin in that profile's `plugins.disabled`, which
+  wins over `plugins.enabled` in every loader of Hermes (`hermes_cli/plugins_discovery.py:gate_manifest`,
+  `providers/__init__.py:_plugin_disabled`). The check accepts such a plugin in `plugins.enabled` and its folder
+  only while `plugins.disabled` names it, in the file as written and as Hermes loads it, and only where Hermes'
+  shipped catalog makes it a default and Hermes' install record ties the folder to that entry; a plugin placed or
+  installed by anyone else stays a finding. Only member profiles are written; the plugin keeps an entry it wrote
+  while the folder is there, and gives its entries back like every other (`release`, `uninstall`). A member profile
+  whose model runs through `google` (Gemini, which left Hermes' core in 1.0.0) gets no answer from it then; 4.2.0
+  refused such a profile. `hermes doctor` notes that both plugin lists name them, which is meant. Executed: no
+  tool of theirs reaches a member's turn, none of their hooks runs for it, Hermes' provider loader skips their
+  folders; without the entries their hooks run in a member's turn (red twin).
+- **A broken member `config.yaml` falls back to the prepared file again.** A process that finds the file broken
+  serves Hermes' newest good copy of it. Since Hermes 1.0.1 (6dde8a83c84, its skill readers fill the shared parse
+  cache) Hermes writes no good copy of a file that cache answers for, and in the process that applied that is every
+  later load: the newest copy stayed the file from before the plugin prepared it, and a fresh process gave members
+  the platform's default tools. Apply now has Hermes write that copy of every member profile's file it prepared
+  that parses (`hermes_cli/config_backups.backup_config`), and notes it when the copy is not the file. It reads the
+  file once, parses those bytes and compares Hermes' copy with them: a version saved in between that parses is
+  named in the report, and one that does not parse is followed by the file as soon as that parses, or named.
+- **New keys of Hermes' `DEFAULT_CONFIG`, each read at Hermes' code:** allowed are `agent.audio_input_mode` and
+  `agent.video_input_mode` (the member's own audio and video attachments as media or as a note, as
+  `agent.image_input_mode`), `display.answer_wrap` (CLI only), `display.prompt_suggestions` (composers of the CLI,
+  TUI and Desktop, not Discord), `security.require_https_downloads` (only narrows Hermes' package downloads),
+  `worktree_min_free_gb` (no member's turn creates a worktree) and `stt.gemini` with its `model`, `language` and
+  `mode`; `stt.gemini.base_url`, where the member's audio and the profile's Google key would go, is not classified
+  (the operator may allow it). `gateway.api_port` is locked: only Hermes' default, an ephemeral port, passes.
+- **Speech providers count only where the running Hermes ships them.** `gemini` is Hermes' own speech-to-text
+  provider since 1.0.3 and is on the plugin's reviewed list; a reviewed name the running Hermes does not ship as its
+  own is refused (on such a Hermes the name would be looked up as a command or a plugin), and a provider a newer
+  Hermes adds stays refused until it is reviewed.
+
+### Changed
+
+- The contract suite states per Hermes release what Hermes 1.0.1 and newer close themselves, read at Hermes' own
+  objects instead of version numbers: Hermes expands `@` references only in the sender's own text
+  (NousResearch/hermes-agent#165870), refuses a member's routed turn another profile's files, the root's Desktop
+  pastes included (3ca143154a4), and refuses `@diff` from a repository that holds other profiles (da54787ac75). The
+  `@diff` tests also cover a repository that holds only the member profile's home, which Hermes lets through on
+  every release and only the plugin's empty repository keeps out. The plugin's hooks still drop and end those
+  messages on every Hermes.
+- The workflow of the plugin's own suites tests the latest release v1.0.6 instead of v0.23.6.
+- README: what Hermes 1.0.1 changed (above), `plugins.disabled` among the keys the plugin writes, the Hermes
+  releases the contract suite was run on.
+
 ## 4.2.0
 
 Taking members out always works, and the plugin does it by itself when a member profile loses what holds its

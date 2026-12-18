@@ -1,11 +1,11 @@
 //go:build integration
 
-// Migration 204: before the pack block type existed, a client
+// Migration 206: before the pack block type existed, a client
 // could write any metadata key, including the six that became the pack mark.
 // A pre-existing row with metadata.pack_name would be forced to type 'pack' by
 // trg_block_a_pack_type on its next metadata UPDATE and would then be refused
 // as a marked foreign block (packGateSQL) — an ordinary client block turned
-// into an unclaimable pack by the migration. Migration 204 therefore renames
+// into an unclaimable pack by the migration. Migration 206 therefore renames
 // the six keys to legacy_<key> on pre-existing rows BEFORE it creates the
 // trigger.
 package store_test
@@ -24,7 +24,7 @@ import (
 	"github.com/GottZ/ctx/migrations"
 )
 
-const migration201File = "204_pack_block_type.sql"
+const migration201File = "206_pack_block_type.sql"
 
 func m201Meta(t *testing.T, ctx context.Context, pool *pgxpool.Pool, id string) map[string]any {
 	t.Helper()
@@ -50,7 +50,7 @@ func m201Type(t *testing.T, ctx context.Context, pool *pgxpool.Pool, id string) 
 
 func m201Seed(t *testing.T, ctx context.Context, pool *pgxpool.Pool, title string, meta map[string]any) string {
 	t.Helper()
-	// Raw fixture by necessity: the rows must exist BEFORE migration 204
+	// Raw fixture by necessity: the rows must exist BEFORE migration 206
 	// (schema 199), where no pack write path and no mark-key gate exist yet —
 	// they are the legacy client rows the migration has to rename.
 	raw, err := json.Marshal(meta)
@@ -64,12 +64,12 @@ func m201Seed(t *testing.T, ctx context.Context, pool *pgxpool.Pool, title strin
 		 VALUES ('m201', $1, 'legacy client body', 'private', $2::jsonb, 'knowledge', 'manual', 'internal', 'manual')
 		 RETURNING id::text`,
 		title, raw).Scan(&id); err != nil {
-		t.Fatalf("seed %q before migration 204: %v", title, err)
+		t.Fatalf("seed %q before migration 206: %v", title, err)
 	}
 	return id
 }
 
-func TestMigration204_LegacyPackKeys_Integration(t *testing.T) {
+func TestMigration206_LegacyPackKeys_Integration(t *testing.T) {
 	if testing.Short() {
 		t.Skip("integration test")
 	}
@@ -102,8 +102,8 @@ func TestMigration204_LegacyPackKeys_Integration(t *testing.T) {
 		t.Fatalf("read plain metadata before: %v", err)
 	}
 
-	if err := store.RunMigrationsUpTo(ctx, pool, 204); err != nil {
-		t.Fatalf("apply migration 204: %v", err)
+	if err := store.RunMigrationsUpTo(ctx, pool, 206); err != nil {
+		t.Fatalf("apply migration 206: %v", err)
 	}
 
 	if typ := m201Type(t, ctx, pool, legacyID); typ == "pack" {
@@ -112,7 +112,7 @@ func TestMigration204_LegacyPackKeys_Integration(t *testing.T) {
 	gotLegacy := m201Meta(t, ctx, pool, legacyID)
 	for _, k := range []string{"pack_name", "pack_uuid", "pack_version", "pack_id", "pack_sha256", "pack_manifest_sha256"} {
 		if v, ok := gotLegacy[k]; ok {
-			t.Errorf("legacy row still carries mark key %q = %v after migration 204", k, v)
+			t.Errorf("legacy row still carries mark key %q = %v after migration 206", k, v)
 		}
 	}
 	for _, k := range []string{"pack_name", "pack_uuid", "pack_version", "pack_id", "pack_sha256", "pack_manifest_sha256"} {
@@ -139,7 +139,7 @@ func TestMigration204_LegacyPackKeys_Integration(t *testing.T) {
 		t.Fatalf("read plain metadata after: %v", err)
 	}
 	if plainAfter != plainBefore {
-		t.Errorf("plain client metadata changed by migration 204: before=%s after=%s", plainBefore, plainAfter)
+		t.Errorf("plain client metadata changed by migration 206: before=%s after=%s", plainBefore, plainAfter)
 	}
 
 	// Single-shot migration must be idempotent: re-running the file on a
@@ -170,7 +170,7 @@ func TestMigration204_LegacyPackKeys_Integration(t *testing.T) {
 		t.Fatalf("fingerprint after re-run: %v", err)
 	}
 	if fpAfter != fpBefore {
-		t.Fatalf("re-running migration 204 changed rows: fingerprint %s -> %s", fpBefore, fpAfter)
+		t.Fatalf("re-running migration 206 changed rows: fingerprint %s -> %s", fpBefore, fpAfter)
 	}
 
 	// The legacy block is normally editable now: the client write path neither
@@ -178,7 +178,7 @@ func TestMigration204_LegacyPackKeys_Integration(t *testing.T) {
 	edited, err := store.UpsertBlock(ctx, pool, "m201", "m201 legacy pack_name", "edited body", nil,
 		nil, "private", true, store.SensitivityWrite{}, "")
 	if err != nil {
-		t.Fatalf("legacy block is not normally editable after migration 204: %v", err)
+		t.Fatalf("legacy block is not normally editable after migration 206: %v", err)
 	}
 	if edited.ID != legacyID {
 		t.Errorf("edit created a new block %s instead of updating legacy %s", edited.ID, legacyID)

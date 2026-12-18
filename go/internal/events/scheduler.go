@@ -20,7 +20,6 @@ import (
 	"github.com/GottZ/ctx/internal/digest"
 	"github.com/GottZ/ctx/internal/dispatch"
 	"github.com/GottZ/ctx/internal/dream"
-	"github.com/GottZ/ctx/internal/embed"
 	"github.com/GottZ/ctx/internal/embedcache"
 	"github.com/GottZ/ctx/internal/gatewaylimits"
 	"github.com/GottZ/ctx/internal/graphcache"
@@ -29,17 +28,25 @@ import (
 	"github.com/GottZ/ctx/internal/llmlog"
 	"github.com/GottZ/ctx/internal/modelalias"
 	"github.com/GottZ/ctx/internal/overview"
-	"github.com/GottZ/ctx/internal/pgxdb"
 	"github.com/GottZ/ctx/internal/rootmap"
 	"github.com/GottZ/ctx/internal/store"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-const (
-	// guardInterval is the fallback interval for guard checks.
-	guardInterval = 60 * time.Second
+// guardInterval is the fallback interval for guard checks. A var, not a
+// const, for the dreamYieldWait reason: the guard arm's demand gate (issue
+// #673) is observable in the scheduler's own loop only on a short tick.
+var guardInterval = 60 * time.Second
 
+// guardYieldWait is how soon the guard arm looks again after interactive
+// demand turned a pending batch away, and how often a verdict pass in the
+// dispatcher's fallback looks for a gap (issue #673): the dreamYieldWait
+// cadence, in a var of its own so the gate suite shortens it without writing
+// a value that unjoined arms of an earlier test's loop still read.
+var guardYieldWait = 2 * time.Second
+
+const (
 	// digestDebounce is the debounce duration after last write before running digest.
 	digestDebounce = 60 * time.Second
 
@@ -125,6 +132,17 @@ type Scheduler struct {
 	// migRows: the configurations of the rows that supply the re-embed
 	// migration's vectors this instance has checked (embed_migrate_rows.go).
 	migRows migrationRowChecks
+	// bfHeld are the blocks the backfill picks of this process hold under
+	// their transactions (backfill_batch.go): a peek leaves them out.
+	bfHeld backfillHeld
+	// bgUnits is the share of each target's slots the batched embed rounds
+	// of this process hold together (unitBudget, backfill_admission.go).
+	bgUnits unitBudget
+	// armTx bounds the batched embed rounds of this process in a
+	// transaction, all arms together (armTxSlots, embed_migrate_batch.go);
+	// armCapLogged remembers per arm the bound it last logged (armCapNote).
+	armTx        armTxSlots
+	armCapLogged sync.Map
 
 	pool        *pgxpool.Pool
 	cfg         *config.Store       // hot config: one Snapshot per cycle/run
@@ -316,6 +334,14 @@ type Scheduler struct {
 	lastWriteAt   time.Time
 	guardPending  bool
 	digestPending bool
+	// guardDemandTurns counts the turns interactive demand turned a pending
+	// guard batch away since it last ran, from guardDemandSince (issue #673):
+	// the stretch is logged once, when the batch runs (runGuard).
+	guardDemandTurns int64
+	guardDemandSince time.Time
+	// verdictInterval overrides guardVerdictInterval for the gate suite
+	// (verdictEvery); 0 in production.
+	verdictInterval time.Duration
 	// writeGen counts the block writes the digest reads (NotifyBlockWrite,
 	// NotifyWrite): the corpus state a held digest failed in (digestHold,
 	// issue #518). A write of the digest's own topic map does not count.
@@ -351,7 +377,12 @@ type Scheduler struct {
 
 	// Graceful shutdown: tracks running dream cycles and scheduler lifecycle.
 	dreamWg sync.WaitGroup
-	runDone chan struct{}
+	// migrationWg tracks the re-embed migration arm's goroutine: Run returns
+	// only after its cycle has ended and flushed its counters (review of
+	// #657, round 2, finding 6 — until part B the cycle ran inside Run's
+	// select, which Wait covered).
+	migrationWg sync.WaitGroup
+	runDone     chan struct{}
 
 	// dreamCycleCancel cancels the currently-running dream cycle (nil when idle).
 	// Guarded by dreamCycleMu. SetDreamMode(Off) calls it to abort in-flight work
@@ -945,11 +976,13 @@ func (s *Scheduler) Run(ctx context.Context) {
 	pendingWriteTicker := time.NewTicker(pendingWriteEvictInterval)
 	defer pendingWriteTicker.Stop()
 
-	// Achse 04 W04-4: the re-embed migration arm (design/04 §4.3 Takt —
-	// its own ticker case, BACKGROUND class, batch per cycle from hot
-	// config). Inert per cheap catalog probe while no migration is active.
-	embedMigrateTicker := time.NewTicker(embedMigrateInterval)
-	defer embedMigrateTicker.Stop()
+	// Achse 04 W04-4: the re-embed migration arm (design/04 §4.3 Takt,
+	// BACKGROUND class, batch per cycle from hot config). Its own goroutine
+	// since embed-parallel part B: its rounds run in parallel and a full
+	// cycle is followed by the next at once, which a case of this select
+	// would hold guard and digest for. Inert per cheap catalog probe while no
+	// migration is active.
+	s.migrationWg.Go(func() { s.runEmbedMigrationLoop(ctx) })
 
 	// The dedicated embed-backfill arm (tracking issue: force-push.me/damienmoon/ctx/issues/1): pending
 	// embeddings used to be backfilled only at the top of the dream loop, so
@@ -1033,17 +1066,12 @@ func (s *Scheduler) Run(ctx context.Context) {
 		case <-ctx.Done():
 			slog.Info("scheduler: shutting down, waiting for active dream cycle...")
 			s.dreamWg.Wait()
+			s.migrationWg.Wait()
 			slog.Info("scheduler: shutdown complete")
 			return
 
 		case <-guardTicker.C:
-			s.mu.Lock()
-			pending := s.guardPending
-			s.mu.Unlock()
-
-			if pending {
-				s.runGuard(ctx)
-			}
+			guardTicker.Reset(s.guardTick(ctx))
 
 		case <-digestTicker.C:
 			s.digestTick(ctx)
@@ -1057,8 +1085,6 @@ func (s *Scheduler) Run(ctx context.Context) {
 		case <-pendingWriteTicker.C:
 			s.runPendingWriteEviction(ctx)
 
-		case <-embedMigrateTicker.C:
-			s.runEmbedMigration(ctx)
 		}
 	}
 }
@@ -1978,14 +2004,49 @@ func (s *Scheduler) runPendingWriteEviction(ctx context.Context) {
 		}, "retention_hours", hours)
 }
 
-// runGuard executes a guard batch, yielding if queries are active.
-func (s *Scheduler) runGuard(ctx context.Context) {
+// guardTick is one turn of the guard arm on the scheduler's loop (Run): a
+// batch when a write left the guard pending. It returns the wait until the
+// next turn — guardInterval, or guardYieldWait while interactive demand turns
+// a pending batch away (issue #673): with one look per minute, an instance
+// whose queries came back to back met one at every tick, and new blocks went
+// unchecked for as long as the queries lasted. The look stays a read of the
+// demand, never a wait, so the loop's other arms (digest, inbox, janitors)
+// keep their ticks; a batch that ran, or deferred its blocks for a lock
+// (#555), comes back a whole guardInterval later as before.
+func (s *Scheduler) guardTick(ctx context.Context) time.Duration {
+	s.mu.Lock()
+	pending := s.guardPending
+	s.mu.Unlock()
+	if pending && !s.runGuard(ctx) {
+		return guardYieldWait
+	}
+	return guardInterval
+}
+
+// runGuard executes a guard batch unless interactive demand stands; it
+// reports false when the demand turned it away (guardTick looks again soon).
+// A stretch of such turns is logged once, at info, when the batch runs.
+func (s *Scheduler) runGuard(ctx context.Context) (ran bool) {
 	defer guardPanic("guard")
 
-	// Demand interruption: wait if interactive demand is present.
-	if demand := s.interactiveDemand(); demand > 0 {
-		slog.Debug("scheduler: guard deferred, interactive demand", "count", demand)
-		return
+	// Demand interruption: the batch is database work of the whole store's
+	// new blocks, and queries come first.
+	if s.interactiveDemand() > 0 {
+		s.mu.Lock()
+		if s.guardDemandTurns == 0 {
+			s.guardDemandSince = time.Now()
+		}
+		s.guardDemandTurns++
+		s.mu.Unlock()
+		return false
+	}
+	ran = true // a panic below ends the turn like a run: no quick look again
+	s.mu.Lock()
+	turns, since := s.guardDemandTurns, s.guardDemandSince
+	s.guardDemandTurns = 0
+	s.mu.Unlock()
+	if turns > 0 {
+		slog.Info("scheduler: guard batch runs after interactive demand turned it away", "turns", turns, "since", since)
 	}
 
 	// Stamp the actual-run marker PAST the demand defer (MW12/§4.5): a deferred
@@ -1999,16 +2060,16 @@ func (s *Scheduler) runGuard(ctx context.Context) {
 	// run with a stale policy.
 	if s.blocktypes == nil {
 		slog.Error("scheduler: guard batch skipped — block-type registry not wired")
-		return
+		return ran
 	}
 	search := s.cfg.Snapshot().GuardSearch() //nolint:forbidigo // MT 06 background: the guard batch is ONE process-wide run over every tenant's blocks; how it searches is global-only (#381).
 	processed, deferred, err := guard.RunGuardBatchDeferring(ctx, s.pool, s.blocktypes.Snapshot(), guardBatchLimit, search)
 	if err != nil {
 		if ctx.Err() != nil {
-			return
+			return ran
 		}
 		slog.Error("scheduler: guard batch error", "error", err)
-		return
+		return ran
 	}
 
 	// A run that deferred a verdict (its block's neighbour held by a purge, a
@@ -2024,15 +2085,26 @@ func (s *Scheduler) runGuard(ctx context.Context) {
 	s.mu.Unlock()
 
 	slog.Info("scheduler: guard batch complete", "processed", processed, "deferred", deferred)
+	return ran
 }
 
 // guardVerdictInterval is the pause between two verdict passes.
 const guardVerdictInterval = 60 * time.Second
 
-// runGuardVerdictLoop runs a verdict pass every guardVerdictInterval until
-// shutdown.
+// verdictEvery is the scheduler's verdict interval: guardVerdictInterval, or
+// the gate suite's verdictInterval (issue #673) — a field, not a package
+// var: the verdict loop of a scheduler loop an earlier test started is not
+// joined, and it reads the interval.
+func (s *Scheduler) verdictEvery() time.Duration {
+	if s.verdictInterval > 0 {
+		return s.verdictInterval
+	}
+	return guardVerdictInterval
+}
+
+// runGuardVerdictLoop runs a verdict pass every verdictEvery until shutdown.
 func (s *Scheduler) runGuardVerdictLoop(ctx context.Context) {
-	t := time.NewTicker(guardVerdictInterval)
+	t := time.NewTicker(s.verdictEvery())
 	defer t.Stop()
 	for {
 		select {
@@ -2048,22 +2120,60 @@ func (s *Scheduler) runGuardVerdictLoop(ctx context.Context) {
 // background tenant: that tenant's window of scopes, its router — the dream
 // role's chain filtered to the backends the tenant may reach, its scope
 // sensitivity floor — and the BASE block-type registry the guard batch
-// flagged by. It yields to interactive demand like the guard batch, and does
-// nothing while guard.verdict is off. A pass that judges nothing costs one
-// pick query per tenant.
+// flagged by. It does nothing while guard.verdict is off. A pass that judges
+// nothing costs one pick query per tenant.
+//
+// Interactive demand (issue #673): the pass used to look once per tick and
+// return for the whole tick when a request was in the house, so an instance
+// that answered queries all the time judged nothing. Now verdictGap decides,
+// before the pass and before each block: under an enforcing dispatcher the
+// pass goes on and its calls wait at their target; otherwise it waits for a
+// gap within its interval, and a pass whose interval passes without one is
+// skipped — counted (guard.NoteVerdictPassSkipped, guard-stats) and logged
+// once per stretch, at info, when the next pass starts. A pass that started
+// waits for a gap before each block without a bound and finishes its pick.
 func (s *Scheduler) runGuardVerdicts(ctx context.Context) {
 	defer guardPanic("guard verdict")
 	base := s.cfg.Snapshot() //nolint:forbidigo // MT 06 background: guard.verdict* and guard.ef_search are global-only; the per-tenant parts come from SnapshotForTenant below.
 	if base.Guard.Verdict != guard.VerdictLLM || s.blocktypes == nil {
+		guard.NoteVerdictPassOff()
 		return
 	}
-	if demand := s.interactiveDemand(); demand > 0 {
-		slog.Debug("scheduler: guard verdict deferred, interactive demand", "count", demand)
+	if !s.verdictGap(ctx, s.verdictEvery()) {
+		if ctx.Err() == nil {
+			guard.NoteVerdictPassSkipped(time.Now())
+		}
 		return
+	}
+	if skipped, since := guard.NoteVerdictPass(time.Now()); skipped > 0 {
+		slog.Info("scheduler: guard verdict pass runs after skipped passes, interactive demand",
+			"skipped", skipped, "since", since)
 	}
 	set := s.blocktypes.Snapshot()
 	opts := dream.GuardVerdictOptions{Batch: base.Guard.VerdictBatch, Candidates: base.Guard.VerdictCandidates, EfSearch: base.Guard.EfSearch,
 		ExactMaxCandidates: base.Guard.ExactMaxCandidates}
+	// Before each block: the key switched off ends the pass (a pass can wait
+	// long at its target), and in the fallback the pass waits for a gap — for
+	// as long as it takes, as a call waits at its target under an enforcing
+	// dispatcher. A pass that has picked finishes its pick: the pick answers
+	// the deferred blocks it holds a quarter for (the guard package's share,
+	// #675) after the fresh ones, so a pass cut by its wait would leave
+	// exactly them out, and under interactive load that kept cutting passes a
+	// due deferred block was never judged again.
+	opts.Gap = func(ctx context.Context) bool {
+		on := func() bool {
+			return s.cfg.Snapshot().Guard.Verdict == guard.VerdictLLM //nolint:forbidigo // MT 06 background: guard.verdict is global-only.
+		}
+		for on() {
+			if s.verdictGap(ctx, s.verdictEvery()) {
+				return on() // the key read after the wait, not only before it
+			}
+			if ctx.Err() != nil {
+				return false
+			}
+		}
+		return false
+	}
 	for _, bt := range s.backgroundTenantsFn(ctx) {
 		if ctx.Err() != nil {
 			return
@@ -2079,9 +2189,45 @@ func (s *Scheduler) runGuardVerdicts(ctx context.Context) {
 		}
 		if st.Picked > 0 {
 			slog.Info("scheduler: guard verdict pass", "tenant_scope", bt.scope, "picked", st.Picked,
-				"archived", st.Archived, "kept", st.Kept, "deferred", st.Deferred, "stale", st.Stale)
+				"archived", st.Archived, "kept", st.Kept, "deferred", st.Deferred, "stale", st.Stale, "preempted", st.Preempted)
 		}
 	}
+}
+
+// verdictGap reports whether the verdict pass may go on now (issue #673).
+//
+// Under an enforcing dispatcher at once: each call of the pass waits at its
+// target in a background lease, which the dispatcher admits the moment no
+// interactive request is in the house (the herald term, woken when demand
+// drops to zero — no gap is missed between two looks) and, on a target with
+// preempt_background, preempts for interactive work that has to wait for the
+// target; without it such work waits for the one call. A look of its own would
+// protect nothing the lease does not, and its sampling missed the gaps: the
+// pick is a read without a claim (unlike dream's PickBlock), so a pass whose
+// call waits at the target changes nothing meanwhile.
+//
+// Otherwise — the dispatcher switched off, its policy empty or not covering
+// every background target, so Acquire passes through and nothing holds the
+// call back — the pass waits here until no interactive request is in the
+// house, looking every guardYieldWait (the fallback loop of audit and dream),
+// for at most wait. false: wait passed without a gap, or ctx ended. Before
+// the pass a false skips it; before each block (opts.Gap) the pass waits on,
+// so a pass that found a gap does not run on through the requests that come
+// after it, and still finishes its pick.
+func (s *Scheduler) verdictGap(ctx context.Context, wait time.Duration) bool {
+	deadline := time.Now().Add(wait)
+	for !s.enforcing() && s.interactiveDemand() > 0 {
+		left := time.Until(deadline)
+		if left <= 0 {
+			return false
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(min(guardYieldWait, left)):
+		}
+	}
+	return ctx.Err() == nil
 }
 
 // runDreamLoop runs dream cycles continuously in its own goroutine.
@@ -2594,8 +2740,11 @@ const backfillLockSQL = `SELECT id, title, content, sensitivity, scope FROM cont
 // longer matches, is skipped and the pick runs again without it; each round
 // costs one pick, and there are as many rounds as candidates other workers
 // hold. pgx.ErrNoRows: nothing is left.
-func lockBackfillPick(ctx context.Context, tx pgx.Tx, cl store.PendingClasses) (id, title, content, sens, scope string, err error) {
-	skip := []string{}
+//
+// held are blocks the pick leaves out from the start: blocks this pick or
+// another of this process already holds (backfill_batch.go).
+func lockBackfillPick(ctx context.Context, tx pgx.Tx, cl store.PendingClasses, held []string) (id, title, content, sens, scope string, err error) {
+	skip := append([]string{}, held...)
 	for {
 		var candID, candSens, candScope string
 		err = tx.QueryRow(ctx, backfillPickSQL, append(cl.Args(), skip)...).Scan(&candID, &candSens, &candScope)
@@ -2660,6 +2809,10 @@ const backfillArmErrorWait = 10 * time.Second
 // old (plus the yield to interactive demand before it, as before); a tenant
 // that joins, is suspended or gains a scope is seen within that bound.
 type backfillArmPace struct {
+	// mu guards the pace for the arm's parallel workers (embed-parallel part
+	// B): a turn chooses its tenant and records its outcome under it, the
+	// pick itself runs outside.
+	mu sync.Mutex
 	// tenants is the list the turns work from; nil before the first turn.
 	tenants  []backgroundTenant
 	listedAt time.Time
@@ -2804,12 +2957,33 @@ func (p *backfillArmPace) untilDue(now time.Time, iv time.Duration) time.Duratio
 func (s *Scheduler) runEmbedBackfillLoop(ctx context.Context) {
 	slog.Info("scheduler: embed backfill arm started", "poll", backfillArmPoll)
 	pace := newBackfillArmPace()
+	// Parallel workers (embed-parallel part B): as many as the embed chain's
+	// head group keeps busy (backfillArmWorkers); worker 0 always runs, the
+	// others take turns only while the arm's parallelism reaches them, and
+	// look again every backfillWorkerIdle otherwise.
+	// The workers the arm runs now — and the note when the pool holds it
+	// below what its rows would keep busy (armCapNote), at the arm's start.
+	s.backfillArmWorkers(ctx)
+	var wg sync.WaitGroup
+	for w := range s.armWorkerCap() {
+		wg.Go(func() { s.backfillArmWorker(ctx, pace, w) })
+	}
+	wg.Wait()
+}
+
+// backfillArmWorker is one worker of the arm: turns on the shared pace while
+// the arm's parallelism reaches its number.
+func (s *Scheduler) backfillArmWorker(ctx context.Context, pace *backfillArmPace, w int) {
 	for ctx.Err() == nil {
 		// The key is global-only, so the base snapshot carries the value
 		// every tenant's snapshot carries.
 		iv := s.cfg.SnapshotForTenant(ctx, store.GlobalScope).EmbedBackfill.Interval
 		sleep := backfillArmPoll
-		if iv > 0 {
+		switch {
+		case iv <= 0:
+		case w > 0 && w >= s.backfillArmWorkers(ctx):
+			sleep = min(backfillWorkerIdle, backfillArmPoll)
+		default:
 			sleep = s.backfillArmTurn(ctx, pace, iv)
 		}
 		if sleep > 0 && !sleepUnlessDone(ctx, sleep) {
@@ -2824,9 +2998,11 @@ func (s *Scheduler) runEmbedBackfillLoop(ctx context.Context) {
 // than min(iv, backfillArmPoll) and a tenant is due, and on the first turn.
 // Returns how long the arm sleeps before the next turn: 0 after a pick, the
 // time until a tenant is due when none is, backfillArmErrorWait after an
-// error.
+// error. The arm's workers share the pace: the choice and the record are
+// made under its lock, the pick outside it.
 func (s *Scheduler) backfillArmTurn(ctx context.Context, pace *backfillArmPace, iv time.Duration) time.Duration {
 	now := time.Now()
+	pace.mu.Lock()
 	pace.begin(now, iv)
 	i, ok := pace.nextDue(now, iv)
 	if pace.tenants == nil || (ok && now.Sub(pace.listedAt) >= min(iv, backfillArmPoll)) {
@@ -2834,10 +3010,13 @@ func (s *Scheduler) backfillArmTurn(ctx context.Context, pace *backfillArmPace, 
 		i, ok = pace.nextDue(now, iv)
 	}
 	if !ok {
-		return pace.untilDue(now, iv)
+		wait := pace.untilDue(now, iv)
+		pace.mu.Unlock()
+		return wait
 	}
 	bt := pace.tenants[i]
 	pace.cursor = i + 1
+	pace.mu.Unlock()
 	for !s.enforcing() && s.interactiveDemand() > 0 {
 		if !sleepUnlessDone(ctx, dreamYieldWait) {
 			return 0
@@ -2848,7 +3027,9 @@ func (s *Scheduler) backfillArmTurn(ctx context.Context, pace *backfillArmPace, 
 		slog.Error("scheduler: embed backfill arm error", "error", err)
 		return backfillArmErrorWait
 	}
+	pace.mu.Lock()
 	pace.record(bt.scope, outcome, time.Now())
+	pace.mu.Unlock()
 	return 0
 }
 
@@ -3020,7 +3201,9 @@ func (s *Scheduler) backfillOneEmbedding(ctx context.Context, router *dream.Rout
 // next one. Shared by the dream loop and the dedicated arm.
 func (s *Scheduler) backfillStep(ctx context.Context, router *dream.Router, cfg *config.Config, owned []string) (backfillOutcome, error) {
 	peek := func(cl store.PendingClasses) (id, sens, scope string, err error) {
-		err = s.pool.QueryRow(ctx, backfillPickSQL, append(cl.Args(), []string{})...).Scan(&id, &sens, &scope)
+		// The blocks other picks of this process hold are left out: their
+		// row locks are invisible to this lock-free read (backfillHeld).
+		err = s.pool.QueryRow(ctx, backfillPickSQL, append(cl.Args(), s.bfHeld.list())...).Scan(&id, &sens, &scope)
 		return id, sens, scope, err
 	}
 	ceiling := router.EmbedCeiling()
@@ -3055,154 +3238,27 @@ func (s *Scheduler) backfillStep(ctx context.Context, router *dream.Router, cfg 
 			"block_id", peekID, "error", err)
 		return backfillIdle, nil
 	}
-	guarded, releaseLease, err := acquireBackfillLease(ctx, router.EmbedAdmit(), peekChain, peekRole)
+	// The units of the pick (embed-parallel part B, backfill_batch.go): one
+	// by the blocking door, more by the non-blocking door on the same target
+	// when it counts slots — a list of as many blocks as are pending, one
+	// text per unit.
+	want := s.backfillUnitsWanted(peekChain, peekRole, router.EmbedAdmit().Admitter)
+	guarded, units, releaseUnits, err := acquireBackfillUnits(ctx, router.EmbedAdmit(), peekChain, peekRole, want, &s.bgUnits)
 	if err != nil {
 		return backfillIdle, fmt.Errorf("backfill: admission: %w", err)
 	}
-	// Idempotent (B1): settles the pre-lease on every path where EmbedChain
-	// never claims it (empty pick, chain mismatch, pre-wire error).
-	defer releaseLease()
-
-	var (
-		tail    txTail
-		outcome backfillOutcome
-		refused spaceRefusal
-	)
-	err = pgxdb.Write(ctx, s.pool, pgxdb.Stages{Begin: "backfill: begin tx"}, func(tx pgx.Tx) error {
-		blockID, title, content, sens, scope, err := lockBackfillPick(ctx, tx, classes)
-		if errors.Is(err, pgx.ErrNoRows) {
-			// Another worker took the peeked block during the admission wait.
-			return errPickReleased
-		}
-		if err != nil {
-			return err
-		}
-
-		slog.Info("scheduler: backfilling embedding", "block_id", blockID, "title", title)
-
-		// Re-resolve for THE picked block (it may differ from the peeked one):
-		// the gate table (design 03, embed-backfill row) binds the chain to the
-		// block's floor-adjusted sensitivity, never the peek's.
-		required := router.FloorSens(backends.Sensitivity(sens), scope)
-		chain, role, err := router.EmbedChain(required)
-		if err != nil {
-			slog.Warn("scheduler: backfill has no eligible embed backend — block stays unembedded",
-				"block_id", blockID, "error", err)
-			return errPickReleased
-		}
-
-		embedText := title + "\n\n" + content
-
-		// Oversize-Gate (Achse 04 W04-2, design/04 §4.4): a conservative
-		// pre-wire token estimate skips a block that cannot fit the backend's
-		// slot window WITHOUT spending a wire call — memoized with
-		// next_attempt_at='infinity' (permanently parked, never a blind
-		// 24h-in-slow-motion retry; see store.RecordEmbedFailure). MaxTokens<=0
-		// disables the check (explicit opt-out, same convention as SyncCap).
-		if maxTokens := cfg.EmbedBackfill.MaxTokens; maxTokens > 0 {
-			if estimated := len(embedText) / 4; estimated > maxTokens {
-				msg := store.NormalizeEmbedError(store.EmbedFailureOversize, store.OversizeEstimateMessage(estimated, maxTokens))
-				slog.Warn("scheduler: backfill oversize pre-check — skipped, memoized",
-					"block_id", blockID, "estimated_tokens", estimated, "max_tokens", maxTokens)
-				if ferr := store.RecordEmbedFailure(ctx, tx, blockID, store.EmbedFailureOversize, msg,
-					cfg.EmbedBackfill.BackoffBase, cfg.EmbedBackfill.BackoffCap); ferr != nil {
-					return fmt.Errorf("backfill: oversize memo: %w", ferr)
-				}
-				outcome = backfillParked
-				return tail.end("backfill: commit oversize memo", nil)
-			}
-		}
-
-		// pool=nil: document embeddings land in the block row, not the cache.
-		// MW5: background admission per attempt (design/01 §4.6 N3) — the
-		// scheduler backfill waits AT THE TARGET and any interactive embed
-		// enqueued meanwhile overtakes it between two blocks (fresh seq per
-		// acquire, E-U5(a) structural relief). MW9: the wait happens in
-		// acquireBackfillLease above; under the tx the guard hands the held
-		// lease through and answers follow-ups non-blocking (Q-I3). MW11: the
-		// telemetry rows below take their class from the SAME guarded admission.
-		vec, served, attempts, wired, err := embedcache.EmbedChain(
-			ctx, nil, chain, role, embedText, embed.PrefixDocument,
-			embedcache.ReportFunc(router.Report), guarded)
-		if wired {
-			// "" → NULL: scheduler backfill is background, no request-bound caller (T35b).
-			// MW11: duration/queue_wait derive from the attempts (§4.4a).
-			llm.LogEmbedWire(s.pool, "embed-backfill", role, required, served, attempts,
-				[]string{blockID}, err, "", guarded.Class)
-		} else if err != nil {
-			// K9 rejection line (MW11, design/05 §3.2): a never-admitted
-			// background acquire (queue_full/acquire_expired) persists its
-			// futile wait — without it, backfill starvation under permanent
-			// interactive demand would produce exactly zero rows. Every other
-			// no-wire failure is filtered inside RecordRejection (doctrine §4.3).
-			llm.RecordRejection(s.pool, "embed-backfill", err, guarded.Class)
-		}
-		if err != nil {
-			if why := deferredEmbed(err); why != "" {
-				// Not an error (deferredEmbed): roll back and let a later
-				// cycle (or the query-path backfill) retry the block; the
-				// loop proceeds to the dream cycle instead of hot-looping on
-				// the busy target.
-				slog.Info("scheduler: backfill deferred — "+why, "block_id", blockID)
-				return errPickReleased
-			}
-			// Fehler-Memo statt Blind-Retry (Achse 04 W04-2, design/04 §4.3/§4.4):
-			// pre-W04-2 this returned the raw error and let the deferred
-			// tx.Rollback discard the pick — the NEXT cycle's peek re-picked the
-			// SAME oldest block (Vorfall 2026-07-10, an oversize block looped
-			// every cycle and starved every younger pending block behind it).
-			// The memo is written IN THE SAME tx that holds the row lock (so no
-			// other worker can grab the row between the failed attempt and the
-			// memo commit) and the path ends on a COMMIT — never on a rollback
-			// — so the memo persists even though the embed itself failed.
-			class, normalized := store.ClassifyEmbedError(err)
-			if ferr := store.RecordEmbedFailure(ctx, tx, blockID, class, normalized,
-				cfg.EmbedBackfill.BackoffBase, cfg.EmbedBackfill.BackoffCap); ferr != nil {
-				return fmt.Errorf("backfill: embed: %w (memo write also failed: %w)", err, ferr)
-			}
-			// An HTTP 400 exceed_context_size is block-specific (parked, the
-			// arm goes on); every other class is a backend suspect (m3).
-			switch {
-			case class == store.EmbedFailureOversize:
-				outcome = backfillParked
-			case wireFailedOnShared(chain, attempts):
-				outcome = backfillFailedShared
-			default:
-				outcome = backfillFailed
-			}
-			return tail.end("backfill: commit failure memo", func() {
-				slog.Warn("scheduler: backfill embed failed — memoized",
-					"block_id", blockID, "class", class, "error", err)
-			})
-		}
-
-		// StoreEmbeddingFrom within tx (pgxdb.Execer: pgx.Tx satisfies it too).
-		// Atomic with the FOR UPDATE SKIP LOCKED pick: lock holds until commit.
-		// Model is the ACTUALLY SERVING backend's role model (served, not the
-		// configured/requested one — W04-1 provenance), as this instance's
-		// snapshot names it. A confirm or rollback that committed before the
-		// pick, its NOTIFY not yet seen here, moved the serving column to
-		// another model (harrier W1d): the write is refused, the pick rolls
-		// back without a memo (the block is not at fault), and the pool is
-		// reloaded below so that the next cycle embeds with the rows' model.
-		if err := refused.write(ctx, tx, blockID, store.EmbeddingSourceOf(served, role), vec); err != nil {
-			return err
-		}
-
-		outcome = backfillEmbedded
-		return tail.end("backfill: commit", func() {
-			slog.Info("scheduler: embedding backfilled", "block_id", blockID, "title", title)
-		})
-	})
-	if errors.Is(err, errPickReleased) {
-		refused.reload(ctx, router.Pool)
-		return backfillIdle, nil
-	}
+	// Idempotent (B1): settles the units on every path where a wire attempt
+	// never claims them (empty pick, chain mismatch, pre-wire error).
+	defer releaseUnits()
+	// The instance's slot for the pick's transaction (armTxSlots), after the
+	// units: the backfill's picks count with the migration's rounds.
+	releaseTx, err := s.takeArmTx(ctx)
 	if err != nil {
-		return backfillIdle, tail.wrap(err)
+		return backfillIdle, fmt.Errorf("backfill: transaction slot: %w", err)
 	}
-	tail.done()
-	return outcome, nil
+	defer releaseTx()
+
+	return s.backfillRoundTx(ctx, router, cfg, classes, max(1, units.count()), guarded, units)
 }
 
 // spaceRefusal carries a vector write of the backfill that the serving space
@@ -3283,10 +3339,35 @@ type spaceReload struct {
 // between the drain's last look and its end left its mark while the drain
 // still ran: the drain takes it up again, unless that refusal's own call
 // already started the next drain.
+//
+// Each attempt runs under spaceReloadTimeout (issue #653, point 1): without
+// it a database read that blocks held Pool.Reload's slot for as long as it
+// blocked, every later reload waited behind it, and the instance kept its old
+// snapshot and refused every write meanwhile. An attempt that ran out of its
+// time — a stalled read, or a secret lookup the deadline cut (Pool.Reload then
+// publishes nothing and returns the deadline; review bot on #657) — gives the
+// slot back and leaves the refusal pending: the drain tries again after
+// spaceReloadRetry. Any other failure (the database refuses, a secret does not
+// resolve) ends the drain as before — the next refusal or the NOTIFY reload
+// retries.
 func (r *spaceReload) drain(ctx context.Context, bpool *backends.Pool, who string) {
 	for {
 		for r.pending.Swap(false) {
-			if err := bpool.Reload(ctx); err != nil {
+			attempt, cancel := context.WithTimeout(ctx, spaceReloadTimeout)
+			err := bpool.Reload(attempt)
+			stalled := errors.Is(attempt.Err(), context.DeadlineExceeded)
+			cancel()
+			switch {
+			case err == nil:
+			case stalled:
+				slog.Warn(who+": pool reload after a refused vector ran out of its time — the drain tries again", "error", err,
+					"timeout", spaceReloadTimeout, "retry_in", spaceReloadRetry)
+				r.pending.Store(true)
+				if !sleepUnlessDone(ctx, spaceReloadRetry) {
+					r.running.Store(false)
+					return
+				}
+			default:
 				slog.Warn(who+": pool reload after a refused vector failed — the next refusal or the NOTIFY reload retries", "error", err)
 			}
 		}
@@ -3296,6 +3377,18 @@ func (r *spaceReload) drain(ctx context.Context, bpool *backends.Pool, who strin
 		}
 	}
 }
+
+// spaceReloadTimeout bounds one reload attempt of the drain. A reload reads
+// the backend rows, the disable profiles and the embedding model register in
+// one read-only transaction and resolves the rows' secrets — milliseconds on
+// a healthy database; 30 s is far above that and short enough that a stalled
+// read does not hold the instance on its old snapshot for long.
+// spaceReloadRetry is the pause before the next attempt after one failed. Vars,
+// not consts: the tests shorten them.
+var (
+	spaceReloadTimeout = 30 * time.Second
+	spaceReloadRetry   = time.Second
+)
 
 // spaceReloads holds the reload drain of each backend pool
 // (*backends.Pool → *spaceReload).

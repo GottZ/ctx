@@ -14,7 +14,7 @@ import (
 // registry type carries retrieval.untrusted (W02-4) OR the block bears the
 // server-owned pack mark (metadata.pack_name). Two independent anchors:
 // a lost type factor (an unregistered type on an instance without migration
-// 204, an operator re-type) cannot un-frame a pack block. Every source builder
+// 206, an operator re-type) cannot un-frame a pack block. Every source builder
 // of the query path calls this one predicate.
 func sourceUntrusted(set *blocktype.Set, typeName string, packMarked bool) bool {
 	return packMarked || set.IsUntrusted(typeName)

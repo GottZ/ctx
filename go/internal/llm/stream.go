@@ -374,7 +374,7 @@ func ChatStream(ctx context.Context, b backends.Backend, model string,
 	setChatHeaders(req, &b, hop)
 	req.Header.Set("Accept", "text/event-stream")
 
-	resp, err := httpx.DoRetryOnce(httpClients.For(b.EgressGuarded()), req, body)
+	resp, err := httpx.DoRetryOnce(httpClients.For(b.EgressGuarded()), req, body, httpx.WireOpenAIChatStream)
 	if err != nil {
 		return nil, fmt.Errorf("llm: request failed: %w", err)
 	}

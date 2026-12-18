@@ -511,24 +511,39 @@ func TestGuardSupersededCrowd(t *testing.T) {
 		d := f.write(fmt.Sprintf("D%03d", i), "knowledge", epVec(f.rng))
 		f.mustGuess(d, c, 0.9, 0.75)
 	}
-	f.write("V", "knowledge", epNear(f.rng, v, 0.985))
-	for i := 0; ; i++ {
-		if n, _ := f.run(guard.SearchDefaultForTest); n == 0 {
-			break
-		}
-		if i > 40 {
-			t.Fatal("the fixture's blocks never left the queue")
+	drain := func() {
+		for i := 0; ; i++ {
+			if n, _ := f.run(guard.SearchDefaultForTest); n == 0 {
+				return
+			}
+			if i > 40 {
+				t.Fatal("the fixture's blocks never left the queue")
+			}
 		}
 	}
-	var pointers, links int
-	if err := f.pool.QueryRow(ctx, `SELECT count(*) FILTER (WHERE superseded_by IS NOT NULL)::int,
-		       count(*) FILTER (WHERE superseded_by IS NULL AND EXISTS (SELECT 1 FROM context_dream_links dl
-		                 WHERE dl.target_block_id = cb.id AND dl.relationship = 'supersedes'))::int
-		  FROM context_blocks cb WHERE id = ANY($1::uuid[])`, crowd).Scan(&pointers, &links); err != nil {
+	// The crowd leaves the queue before V is written. A crowd block with a
+	// link only stays knowledge and pending; checked with V already embedded,
+	// it was archived during the drain (all 120 of them before issue #648,
+	// point 3), and the probe below passed over it as archived.
+	// V, checked after the crowd, finds every crowd block superseded and the
+	// superseders far away: clean.
+	drain()
+	f.write("V", "knowledge", epNear(f.rng, v, 0.985))
+	drain()
+	// Before N is written: every crowd block is live and superseded, half by
+	// the pointer, half by a link alone that hides it (store.SupersededSQL),
+	// so the probe passes over it as superseded, not as archived (issue #648,
+	// point 3).
+	var archived, pointers, links int
+	if err := f.pool.QueryRow(ctx, `SELECT count(*) FILTER (WHERE cb.is_archived)::int,
+		       count(*) FILTER (WHERE NOT cb.is_archived AND cb.superseded_by IS NOT NULL)::int,
+		       count(*) FILTER (WHERE NOT cb.is_archived AND cb.superseded_by IS NULL AND `+store.SupersededSQL("cb")+`)::int
+		  FROM context_blocks cb WHERE cb.id = ANY($1::uuid[])`, crowd).Scan(&archived, &pointers, &links); err != nil {
 		t.Fatal(err)
 	}
-	if pointers != k/2 || links != k/2 {
-		t.Fatalf("fixture: %d crowd blocks with a pointer and %d with a link only, want %d each", pointers, links, k/2)
+	if archived != 0 || pointers != k/2 || links != k/2 {
+		t.Fatalf("fixture: %d crowd blocks archived, %d live with a pointer, %d live with a hiding link only; want 0, %d, %d",
+			archived, pointers, links, k/2, k/2)
 	}
 	n := f.write("N", "knowledge", v)
 

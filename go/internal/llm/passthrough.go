@@ -489,7 +489,7 @@ func ChatRaw(ctx context.Context, b backends.Backend, body []byte, timeout time.
 	}
 	hop := b.HopTarget(fedhop.WireChat)
 	setChatHeaders(req, &b, hop)
-	resp, err := httpx.DoRetryOnce(httpClients.For(b.EgressGuarded()), req, body)
+	resp, err := httpx.DoRetryOnce(httpClients.For(b.EgressGuarded()), req, body, httpx.WireOpenAIChatRaw)
 	if err != nil {
 		return nil, fmt.Errorf("llm: request failed: %w", err)
 	}
@@ -627,7 +627,7 @@ func ChatRawStream(ctx context.Context, b backends.Backend, body []byte, timeout
 	hop := b.HopTarget(fedhop.WireChat)
 	setChatHeaders(req, &b, hop)
 	req.Header.Set("Accept", "text/event-stream")
-	resp, err := httpx.DoRetryOnce(httpClients.For(b.EgressGuarded()), req, body)
+	resp, err := httpx.DoRetryOnce(httpClients.For(b.EgressGuarded()), req, body, httpx.WireOpenAIChatRawStrm)
 	if err != nil {
 		return nil, fmt.Errorf("llm: request failed: %w", err)
 	}

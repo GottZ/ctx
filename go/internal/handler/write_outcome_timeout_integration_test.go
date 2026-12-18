@@ -29,7 +29,13 @@ package handler
 //     a statement-level AFTER trigger whose last expression runs without an
 //     interrupt check while the timer fires, and at the edge with a plain
 //     INSERT. In the extended protocol the implicit commit waits for Sync and
-//     the held cancel is reported before it.
+//     the held cancel is reported before it. A timer that fires inside
+//     disable_statement_timeout, after its get_timeout_active check and
+//     before disable_timeout disarms the alarm, sets the query cancel and
+//     its indicator, and disable_timeout then clears the indicator: the
+//     held error after the commit reads as a cancel by user request (the
+//     cancel's line, issue #632; reproduced with the backend stopped there
+//     under gdb).
 //   - Of a 57014's PgError fields only Message (localized) and Line (the
 //     server's source line, which moves between releases) tell a statement
 //     timeout from a pg_cancel_backend; Routine and File are the same.
@@ -339,6 +345,9 @@ func TestWriteOutcomeTimeout(t *testing.T) {
 	}
 
 	var heldTimeout *pgconn.PgError // the 57014 of a timeout held across a commit
+	// The 57014s of a statement timeout and of a pg_cancel_backend that cut
+	// a statement: their raise sites, which tell the held errors apart.
+	var timeoutCut, cancelCut *pgconn.PgError
 
 	t.Run("statement_timeout held across the implicit commit", func(t *testing.T) {
 		i505Held(t, 10, func(id int) string {
@@ -443,7 +452,7 @@ func TestWriteOutcomeTimeout(t *testing.T) {
 		tconn := i505Connect(t, i505Config(t, dsn, map[string]string{"statement_timeout": "100"}))
 		_, err := tconn.Exec(ctx, `SELECT pg_sleep(5)`)
 		wantPgError(t, err, "ERROR", "57014")
-		timeoutCut := i505PgError(t, err)
+		timeoutCut = i505PgError(t, err)
 
 		cconn := i505Connect(t, i505Config(t, dsn, map[string]string{"application_name": fatalAppName}))
 		err = signalAt(t, direct, "pg_cancel_backend", `wait_event = 'PgSleep'`, `SELECT pg_sleep(30)`, func() error {
@@ -451,7 +460,7 @@ func TestWriteOutcomeTimeout(t *testing.T) {
 			return err
 		})
 		wantPgError(t, err, "ERROR", "57014")
-		cancelCut := i505PgError(t, err)
+		cancelCut = i505PgError(t, err)
 
 		err = signalAt(t, direct, "pg_cancel_backend", inCommitDelay, `INSERT INTO i505_timeout VALUES (5)`, func() error {
 			_, err := cconn.Exec(ctx, `INSERT INTO i505_timeout VALUES (5)`)
@@ -658,6 +667,13 @@ func TestWriteOutcomeTimeout(t *testing.T) {
 		t.Logf("spin: %v per iteration, start n=%d, step %d down to %d", perIter, n, step, minStep)
 		conn := i505Connect(t, i505Config(t, dsn, map[string]string{"statement_timeout": "30"}))
 		tally := newI505Tally("57014 edge, staircase (timeout 30 ms, sleep 25 ms + spin)")
+		// A 57014 after the commit is the statement timer's: nothing else
+		// cancels this connection. It reads as the timeout (the timer fired
+		// after the statement's last interrupt check, before
+		// disable_statement_timeout) or as a cancel (it fired inside it,
+		// which clears the timeout's indicator; the file's head) — any other
+		// raise site fails.
+		var atTimeout, atCancel int
 		for i := range runs {
 			id := 400000 + i
 			_, err := conn.Exec(ctx, fmt.Sprintf(`INSERT INTO i505_timeout (id) SELECT %d WHERE i505_spin(%.3f, %d) = 1`, id, pause, n))
@@ -666,8 +682,16 @@ func TestWriteOutcomeTimeout(t *testing.T) {
 			switch {
 			case err != nil && row:
 				t.Logf("run %d (n=%d): %s after the commit", i, n, i505Kind(err))
-				if e := i505PgError(t, err); heldTimeout != nil && e.Line != heldTimeout.Line {
-					t.Errorf("run %d: line %d, want the statement timeout's %d", i, e.Line, heldTimeout.Line)
+				switch e := i505PgError(t, err); {
+				case timeoutCut == nil || cancelCut == nil:
+					// The 57014 fields subtest did not run: no raise sites.
+				case e.Routine == timeoutCut.Routine && e.Line == timeoutCut.Line:
+					atTimeout++
+				case e.Routine == cancelCut.Routine && e.Line == cancelCut.Line:
+					atCancel++
+				default:
+					t.Errorf("run %d: raised at %s:%d, want the statement timeout's %d or, for a timer that fired inside disable_statement_timeout, the cancel's %d",
+						i, e.Routine, e.Line, timeoutCut.Line, cancelCut.Line)
 				}
 			case err != nil:
 				turn(false)
@@ -676,6 +700,7 @@ func TestWriteOutcomeTimeout(t *testing.T) {
 			}
 		}
 		t.Logf("spin: end n=%d, step %d", n, step)
+		t.Logf("after the commit: %d at the statement timeout's line, %d at the cancel's (timer inside disable_statement_timeout)", atTimeout, atCancel)
 		tally.log(t)
 	})
 }

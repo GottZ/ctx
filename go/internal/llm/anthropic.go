@@ -480,7 +480,7 @@ func chatAnthropic(ctx context.Context, b backends.Backend, systemPrompt, userPr
 	hop := b.HopTarget(fedhop.WireChat)
 	setAnthropicWireHeaders(httpReq, &b, hop)
 
-	resp, err := httpx.DoRetryOnce(httpClients.For(b.EgressGuarded()), httpReq, body)
+	resp, err := httpx.DoRetryOnce(httpClients.For(b.EgressGuarded()), httpReq, body, httpx.WireAnthropic)
 	if err != nil {
 		return nil, fmt.Errorf("llm: request failed: %w", err)
 	}

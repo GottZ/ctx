@@ -458,7 +458,7 @@ func derivativeTargetReject(target *store.Block) *writeReject {
 	if _, derivative := target.Metadata[derived.MetadataKey]; derivative {
 		return provenanceRejectOr(store.ErrProvenanceProtected, nil)
 	}
-	// A pack block is the second server-marked target (migration 204): a card
+	// A pack block is the second server-marked target (migration 206): a card
 	// that promised an update or an archive of it could only be refused at
 	// confirm, with the token spent.
 	if _, packed := target.Metadata[store.PackNameKey]; packed {

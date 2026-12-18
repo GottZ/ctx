@@ -184,11 +184,15 @@ func renderTypesSet(w io.Writer, resp []byte) error {
 			}
 			return fmt.Sprintf("%g", *v)
 		}
+		// Values that did not move are in no calibration: a rollback does not
+		// bring them back, and without a model there is none to roll back to
+		// (issue #660, point 6).
 		model := d.Model
+		where := "named here only, not saved into its calibration: a rollback to that model does not bring them back"
 		if model == "" {
 			model = "no model"
+			where = "named here only, not saved into a calibration"
 		}
-		where := "named here only: after a rollback to that model its calibration applies to the type"
 		if d.Moved {
 			where = "moved into that model's calibration"
 		}

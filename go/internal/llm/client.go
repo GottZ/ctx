@@ -354,7 +354,7 @@ func chatOllama(ctx context.Context, b backends.Backend, systemPrompt, userPromp
 	hop := b.HopTarget(fedhop.WireChat)
 	setChatHeaders(req, &b, hop)
 
-	resp, err := httpx.DoRetryOnce(httpClients.For(b.EgressGuarded()), req, body)
+	resp, err := httpx.DoRetryOnce(httpClients.For(b.EgressGuarded()), req, body, httpx.WireOllamaChat)
 	if err != nil {
 		return nil, fmt.Errorf("llm: request failed: %w", err)
 	}
@@ -448,7 +448,7 @@ func chatOpenAI(ctx context.Context, b backends.Backend, systemPrompt, userPromp
 	hop := b.HopTarget(fedhop.WireChat)
 	setChatHeaders(req, &b, hop)
 
-	resp, err := httpx.DoRetryOnce(httpClients.For(b.EgressGuarded()), req, body)
+	resp, err := httpx.DoRetryOnce(httpClients.For(b.EgressGuarded()), req, body, httpx.WireOpenAIChat)
 	if err != nil {
 		return nil, fmt.Errorf("llm: request failed: %w", err)
 	}

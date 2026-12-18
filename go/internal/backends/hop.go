@@ -25,8 +25,12 @@ import (
 //
 // kind selects the embed-space pin of a federation embed target; no tier
 // derived here uses it yet.
+//
+// The target carries the row's loop fingerprint (origin and provider class)
+// as its Config: what fedhop.Observe learns from the answer applies to the
+// row only while it still has that configuration (MarkSelfLoop, NoteServed).
 func (b *Backend) HopTarget(kind fedhop.WireKind) fedhop.Target {
-	t := fedhop.Target{BackendID: b.ID}
+	t := fedhop.Target{BackendID: b.ID, Config: loopFingerprint(b)}
 	if b.ProviderClass == ProviderOpenRouter {
 		t.Tier = fedhop.TierNone
 	} else {
@@ -78,21 +82,29 @@ func (p *Pool) NotePeerInstance(backendID, instance string) {
 // to this instance: a 508 that echoed one of this instance's own hop tokens,
 // or an answer naming this instance's own id in Ctx-Instance (fedhop.Observe).
 // The row leaves every chain (Pool.Chain, TrustCeilings) for
-// failover.LoopHold under its current fingerprint — origin and provider
-// class — and shows HintSelfLoop in the status; the take-back rules are
-// failover.Loops'. Only the server that answers on the row can produce
+// failover.LoopHold under its fingerprint — origin and provider class — and
+// shows HintSelfLoop in the status; the take-back rules are
+// failover.Loops'. config is the fingerprint the proving call was made
+// under (fedhop.Target.Config, HopTarget): a proof of a call made before the
+// row's origin or provider class changed is ignored — it says nothing about
+// the row as it is now. Only the server that answers on the row can produce
 // either proof for it (a proof is read from an answer, for the row it came
-// on), so no foreign server can take another row out. The first mark of
-// a row logs one WARN; a backend id that names no row is ignored.
-func (p *Pool) MarkSelfLoop(backendID string) {
+// on), so no foreign server can take another row out. The first mark of a
+// row logs one WARN; a backend id that names no row is ignored.
+//
+// The look at the row and the mark are one step against the drop of the
+// reload that changes it (loopM, retainLoops): a mark either lands before
+// that drop and goes with it, or sees the new configuration and is ignored.
+func (p *Pool) MarkSelfLoop(backendID, config string) {
+	p.loopM.Lock()
+	defer p.loopM.Unlock()
 	b, ok := p.rowByID(backendID)
-	if !ok {
+	if !ok || loopFingerprint(&b) != config {
 		return
 	}
 	now := time.Now()
-	fp := loopFingerprint(&b)
-	_, already := p.loops.Holds(backendID, fp, now)
-	p.loops.Mark(backendID, fp, now)
+	_, already := p.loops.Holds(backendID, config, now)
+	p.loops.Mark(backendID, config, now)
 	if !already {
 		slog.Warn("backends: row leads back to this instance — out of every chain until its URL or provider class changes, it serves a call without naming this instance, or the hold runs out",
 			"backend", b.Name, "hold", failover.LoopHold)
@@ -101,13 +113,35 @@ func (p *Pool) MarkSelfLoop(backendID string) {
 
 // NoteServed is the fedhop.Observer half that reads a 2xx answer of a row
 // that did not name this instance: the row leads somewhere that serves, a
-// self-loop mark of it is taken back (failover.Loops.Clear; free without a
-// mark). A backend id that names no row is ignored.
-func (p *Pool) NoteServed(backendID string) {
+// self-loop mark taken under config — the fingerprint the serving call was
+// made under — is taken back (failover.Loops.Clear; free without a mark). The
+// late success of a call made before the row changed leaves a mark of its
+// new configuration alone. A backend id that names no row is ignored.
+func (p *Pool) NoteServed(backendID, config string) {
 	if backendID == "" {
 		return
 	}
-	p.loops.Clear(backendID)
+	p.loops.Clear(backendID, config)
+}
+
+// retainLoops drops the self-loop marks of the rows a reload changed: a row
+// whose origin or provider class moved, or that is gone (failover.Loops.
+// Retain). Reload runs it after it published rows, under loopM, so no mark
+// of the configuration it replaced is written after it (MarkSelfLoop).
+func (p *Pool) retainLoops(rows []Backend) {
+	p.loopM.Lock()
+	defer p.loopM.Unlock()
+	var fps map[string]string
+	p.loops.Retain(func(row string) (string, bool) {
+		if fps == nil {
+			fps = make(map[string]string, len(rows))
+			for i := range rows {
+				fps[rows[i].ID] = loopFingerprint(&rows[i])
+			}
+		}
+		fp, ok := fps[row]
+		return fp, ok
+	})
 }
 
 // rowByID is the row of the current snapshot with id.

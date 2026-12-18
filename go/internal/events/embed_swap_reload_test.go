@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/store"
@@ -108,4 +110,56 @@ func TestReloadAfterSpaceMovedLeavesItToTheReloadInFlight(t *testing.T) {
 	if src.canceled != 0 {
 		t.Fatalf("%d load(s) ran on the context of a request that had gone away — the instance's reload ended with it", src.canceled)
 	}
+}
+
+// stallFirstLoad is a pool source whose first read blocks until its context
+// ends (a stalled database read); every later read answers with no rows.
+type stallFirstLoad struct{ calls atomic.Int32 }
+
+func (s *stallFirstLoad) Query(ctx context.Context, _ string, _ ...any) (pgx.Rows, error) {
+	if s.calls.Add(1) == 1 {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	return noRows{}, nil
+}
+
+// noRows is an empty result.
+type noRows struct{}
+
+func (noRows) Close()                                       {}
+func (noRows) Err() error                                   { return nil }
+func (noRows) CommandTag() pgconn.CommandTag                { return pgconn.CommandTag{} }
+func (noRows) FieldDescriptions() []pgconn.FieldDescription { return nil }
+func (noRows) Next() bool                                   { return false }
+func (noRows) Scan(...any) error                            { return errors.New("no rows") }
+func (noRows) Values() ([]any, error)                       { return nil, nil }
+func (noRows) RawValues() [][]byte                          { return nil }
+func (noRows) Conn() *pgx.Conn                              { return nil }
+func (noRows) TypeMap() *pgtype.Map                         { return pgtype.NewMap() }
+
+// TestReloadAfterSpaceMovedOutlivesAStalledRead (issue #653, point 1): the
+// drain reloads with a deadline per attempt. A read that blocks ends with its
+// attempt, the attempt gives Pool.Reload's slot back, and the drain tries
+// again while the refusal is still pending — the instance does not keep its
+// old snapshot (and keep refusing every write) for as long as the read
+// stalls.
+func TestReloadAfterSpaceMovedOutlivesAStalledRead(t *testing.T) {
+	oldTimeout, oldPause := spaceReloadTimeout, spaceReloadRetry
+	spaceReloadTimeout, spaceReloadRetry = 100*time.Millisecond, 10*time.Millisecond
+	t.Cleanup(func() { spaceReloadTimeout, spaceReloadRetry = oldTimeout, oldPause })
+
+	src := &stallFirstLoad{}
+	bp := backends.NewPool(src, nil)
+	returnsAtOnce(t, "the refusal", func() {
+		ReloadAfterSpaceMoved(context.Background(), bp, "test", "block-1", store.ErrServingSpaceMoved)
+	})
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if v, ok := spaceReloads.Load(bp); ok && src.calls.Load() > 1 && !v.(*spaceReload).running.Load() {
+			return // a later attempt reloaded, and the drain ended
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("reads %d after 3 s: the drain stayed in the stalled reload and never tried again", src.calls.Load())
 }

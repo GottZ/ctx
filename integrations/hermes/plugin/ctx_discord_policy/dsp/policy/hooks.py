@@ -287,7 +287,11 @@ def message_texts(event: Any) -> list[str]:
     (``_prefix_inbound_sender_context``): ``[name] text``, after the channel history and ``[New message]``, once
     per form of the name, so a reference that only the joining makes (a name ending in ``@folder:`` before the
     label's ``]``) is read too. What Hermes adds after this hook (an image's description, a voice message's
-    transcript) is :func:`member_turn_refusal`'s."""
+    transcript) is :func:`member_turn_refusal`'s. This is how Hermes 1.0.0 and older (and ``main`` before 2026-12-09)
+    expand; since NousResearch/hermes-agent#165870 Hermes expands only the sender's own text
+    (``gateway/session_context_refs.py:authored_reference_context``) and keeps the rest literal. The hook reads all
+    of it on every Hermes: the releases it supports include the older ones, and a dropped message is the closed
+    side."""
     source = getattr(event, "source", None)
     text = str(getattr(event, "text", None) or "")
     context = getattr(event, "channel_context", None)

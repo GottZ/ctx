@@ -52,9 +52,12 @@ type Store struct {
 	// later wave; nil means single-tenant operation (SnapshotFor* == Snapshot()).
 	overlay TenantOverlay
 
-	// reloadMu serializes the rebuilds of the base generation from the
-	// database (LockReload, settings.Reload).
-	reloadMu sync.Mutex
+	// reloadLock serializes the rebuilds of the base generation from the
+	// database (LockReload, settings.Reload): a semaphore of one, so a waiter
+	// can give up with its context. Made on first use (reloadLockOnce), so a
+	// Store not built by NewStore locks like the zero sync.Mutex it replaces.
+	reloadLock     chan struct{}
+	reloadLockOnce sync.Once
 }
 
 // LockReload takes the store's reload lock and returns its release. A reload
@@ -64,9 +67,20 @@ type Store struct {
 // the swap's NOTIFY started, brought that model's value back until the next
 // reload (issue #651, point 13). Held across the read, the build and the
 // publish, it makes the reload that publishes last the one that read last.
-func (s *Store) LockReload() (unlock func()) {
-	s.reloadMu.Lock()
-	return s.reloadMu.Unlock
+//
+// The wait ends with ctx: it answers ctx's error and takes no lock (issue
+// #660, point 5). A settings write's follow-up reload is bounded (10 s, inside
+// the shutdown's drain), and the reload it waits for may be the listener's,
+// whose context lives as long as the process — held by a table lock on its
+// read of the rows, it kept the follow-up past its bound.
+func (s *Store) LockReload(ctx context.Context) (unlock func(), err error) {
+	s.reloadLockOnce.Do(func() { s.reloadLock = make(chan struct{}, 1) })
+	select {
+	case s.reloadLock <- struct{}{}:
+		return func() { <-s.reloadLock }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 // TenantOverlay builds the effective per-tenant Config for tenantScope from the

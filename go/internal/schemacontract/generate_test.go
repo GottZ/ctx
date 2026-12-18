@@ -105,6 +105,23 @@ func TestGenerateManifest(t *testing.T) {
 	if err != nil {
 		t.Fatalf("generator: introspect: %v", err)
 	}
+	// The definitions a restore makes where they differ (issue #666, point
+	// 6): a store restored from a dump declares the same objects.
+	restoredIdx, restoredTrg, err := restoreForms(ctx, pool)
+	if err != nil {
+		t.Fatalf("generator: restore forms: %v", err)
+	}
+	for name, h := range restoredIdx {
+		spec := live.Indexes[name]
+		spec.RestoreHash = h
+		live.Indexes[name] = spec
+	}
+	for key, h := range restoredTrg {
+		spec := live.Triggers[key]
+		spec.RestoreHash = h
+		live.Triggers[key] = spec
+	}
+	t.Logf("generator: %d index(es) and %d trigger(s) read differently after a restore", len(restoredIdx), len(restoredTrg))
 
 	embedded, err := embeddedMigrationFiles()
 	if err != nil {

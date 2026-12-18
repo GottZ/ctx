@@ -83,7 +83,9 @@ func TestHealthLinesPerMinute(t *testing.T) {
 		{
 			name: "seeded and healthy",
 			prepare: func(t *testing.T) {
-				spec := `{"chat":{"host":"` + chat + `","model":"i504-chat"},"embed":{"host":"` + embed + `","model":"i504-embed"}}`
+				// The chat leg names its window: the seed reads none from this
+				// stand-in and would refuse the row (#701).
+				spec := `{"chat":{"host":"` + chat + `","model":"i504-chat","num_ctx":32768},"embed":{"host":"` + embed + `","model":"i504-embed"}}`
 				if out, err := sh.seed("--file", sh.specFile(spec)); err != nil {
 					t.Fatalf("seed: %v (%s)", err, out)
 				}

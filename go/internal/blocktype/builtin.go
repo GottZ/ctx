@@ -552,7 +552,7 @@ func builtinPolicies() []Policy {
 		//   for good (174); pack blocks are named by the import path.
 		//
 		// The type is additive: no existing type changes, and the migration
-		// half (204) inserts the same config as a row so the registry reload
+		// half (206) inserts the same config as a row so the registry reload
 		// keeps it — TestRegistryGolden_Integration diffs the two.
 		{
 			Name: "pack", Scope: globalScope, Builtin: true,

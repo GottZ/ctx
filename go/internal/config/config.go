@@ -131,6 +131,7 @@ type Config struct {
 	MCP            MCPServerConfig
 	Search         SearchConfig
 	Guard          GuardConfig
+	Archive        ArchiveConfig
 
 	// sources records the origin per registry key ("env" | "default"; F2 adds
 	// "settings"). Written once by the loader, read-only afterwards.
@@ -2006,15 +2007,18 @@ type EmbedBackfillConfig struct {
 // versa). global-only for the same reason: one shared embed pool, one
 // system-wide migration (idx_embed_migration_single_active).
 type EmbedMigrationConfig struct {
-	// BatchPerCycle bounds how many blocks one scheduler tick migrates
-	// (design §4.3 Takt: BACKGROUND class + per-attempt admission make the
-	// DURATION harmless — this cap bounds how long a single tick can hold
-	// the scheduler loop and how much counter delta a crash can lose).
-	// <=0 disables the arm's per-cycle work entirely (explicit opt-out,
-	// SyncCap convention — a raw &Config{} in a unit test does nothing
-	// rather than silently running an 8er batch against a half-built
-	// fixture).
-	BatchPerCycle int `key:"embed_migration.batch_per_cycle" env:"CTX_EMBED_MIGRATION_BATCH_PER_CYCLE" default:"8" mut:"hot" tenancy:"global-only"`
+	// BatchPerCycle bounds how many blocks one cycle of the migration arm
+	// does (design §4.3 Takt; embed-parallel part B): the cycle's workers
+	// stop taking rounds at it, or 15 s after the cycle began, whichever
+	// comes first, and a cycle that ended so is followed by the next one at
+	// once — the cap bounds how much counter delta a crash can lose and how
+	// many blocks pass between two model guards, no longer how long a tick
+	// holds the scheduler (the arm has its own goroutine). Until part B the
+	// default was 8 per 15-s tick, at most 32 blocks a minute. <=0 disables
+	// the arm's per-cycle work entirely (explicit opt-out, SyncCap
+	// convention — a raw &Config{} in a unit test does nothing rather than
+	// silently running a batch against a half-built fixture).
+	BatchPerCycle int `key:"embed_migration.batch_per_cycle" env:"CTX_EMBED_MIGRATION_BATCH_PER_CYCLE" default:"256" mut:"hot" tenancy:"global-only"`
 	// MaxTokens is the migration worker's pre-wire Oversize-Gate threshold
 	// (design §4.4) — same len/4 estimate, same infinity-park semantics as
 	// embed_backfill.max_tokens, same 24000 default (32k kv-unified pool
@@ -3522,4 +3526,85 @@ func (c *Config) DSN() string {
 		dsn += fmt.Sprintf("&connect_timeout=%d", int(DefaultDBConnectTimeout/time.Second))
 	}
 	return dsn
+}
+
+// ArchiveConfig is the call archive (issue #677, migration 204,
+// internal/callarchive/record): the wire of the decide family's model calls
+// with the prompt builder's inputs and the decode options, written
+// asynchronously into context_call_archive as test material for local
+// development (docs/operations.md, "The call archive").
+//
+// Every key is settings-only (env:"-"): an env would switch recording on or
+// widen it by a compose edit that leaves no audit row. All but opt_out are
+// global-only: they bound a process-wide writer and a server-wide table.
+//
+// Recording a tenant needs THREE things — archive.record on, the tenant's id
+// in archive.tenants, and no archive.opt_out = true for it. The per-tenant
+// switch is a list of tenant ids in a global-only key and not a row in the
+// tenant's scope, because the default tenant's configuration scope IS
+// _global: a row "on" for it would switch on every tenant without a row of
+// its own. Only a server-admin writes archive.tenants (global-only); a
+// tenant-admin can only switch its tenant off (archive.opt_out, guard
+// GuardTowardOff).
+type ArchiveConfig struct {
+	// Record is the main switch; off by default, nothing is recorded.
+	Record bool `key:"archive.record" env:"-" default:"false" mut:"hot" tenancy:"global-only"`
+	// Tenants lists the ids of the tenants a server-admin switched on,
+	// comma-separated (V78: each a uuid). Ids, not slugs: a slug comes back
+	// with the next tenant of that name, an id never.
+	Tenants string `key:"archive.tenants" env:"-" default:"" mut:"hot" tenancy:"global-only"`
+	// OptOut stops new rows: at _global for every tenant (the server-admin's
+	// value), in a tenant's scope for that tenant. It deletes nothing — the
+	// rows written before stay until RetentionDays (with 0 until the budget
+	// or manage call-archive-clear removes them). A tenant-admin may write
+	// true; false only while the _global value is false (GuardTowardOff) —
+	// it can never record more than the server-admin switched on.
+	OptOut bool `key:"archive.opt_out" env:"-" default:"false" mut:"hot" guard:"toward-off" tenancy:"tenant-overridable"`
+	// Pipelines are the pipelines recorded, comma-separated (the decide
+	// family by default; a pipeline without a call context records nothing
+	// whatever this says).
+	Pipelines string `key:"archive.pipelines" env:"-" default:"guard-verdict,dream-eval,dream-recurrence" mut:"hot" tenancy:"global-only"`
+	// RetentionDays drops a day's chunk once it is older (0: no time limit,
+	// the budget alone bounds the table).
+	RetentionDays int `key:"archive.retention_days" env:"-" default:"30" mut:"hot" tenancy:"global-only"`
+	// MaxBytes bounds the stored (compressed) bytes of the whole archive,
+	// enforced when a row is admitted; 0: no byte limit.
+	MaxBytes int `key:"archive.max_bytes" env:"-" default:"8589934592" mut:"hot" tenancy:"global-only"`
+	// PipelineShare is the part of max_bytes one pipeline may hold (V78:
+	// 0 to 1; 0 is no share of its own): a backlog of one pipeline cannot
+	// push the others' history out.
+	PipelineShare float64 `key:"archive.pipeline_share" env:"-" default:"0.6" mut:"hot" tenancy:"global-only"`
+	// RowsPerMinute bounds the rows one caller (an api key, a consumer, a
+	// background pipeline) makes per minute; 0: no limit.
+	RowsPerMinute int `key:"archive.rows_per_minute" env:"-" default:"600" mut:"hot" tenancy:"global-only"`
+	// MaxSensitivity is the most sensitive call recorded; a call above it
+	// writes no row (counted). credentials records every call.
+	MaxSensitivity backends.Sensitivity `key:"archive.max_sensitivity" env:"-" default:"personal" mut:"hot" tenancy:"global-only"`
+	// Headers is which request and response headers a row keeps (issue
+	// #697; V78: one of callarchive's three levels): all of them with their
+	// values, the credential-carrying ones included (all, the default — a
+	// replay needs the whole call); all of them with the values of the
+	// credential-carrying ones left out and named (no-credentials); none.
+	// The writer reads it per row; the row stores the level it applied.
+	Headers string `key:"archive.headers" env:"-" default:"all" mut:"hot" tenancy:"global-only"`
+}
+
+// ArchiveTenants is archive.tenants as a set of ids (V78 has checked them).
+func (c *Config) ArchiveTenants() map[string]bool {
+	return csvSet(c.Archive.Tenants)
+}
+
+// ArchivePipelines is archive.pipelines as a set.
+func (c *Config) ArchivePipelines() map[string]bool {
+	return csvSet(c.Archive.Pipelines)
+}
+
+func csvSet(s string) map[string]bool {
+	out := map[string]bool{}
+	for _, f := range strings.Split(s, ",") {
+		if f = strings.TrimSpace(f); f != "" {
+			out[strings.ToLower(f)] = true
+		}
+	}
+	return out
 }

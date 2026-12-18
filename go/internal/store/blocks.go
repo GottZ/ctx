@@ -373,8 +373,15 @@ type GuardStats struct {
 	// VerdictExhausted counts the blocks that wait for the LLM verdict with
 	// their attempts used up (GuardVerdictExhaustedSQL); NeedsReview
 	// includes them.
-	VerdictExhausted int        `json:"verdict_exhausted"`
-	WriteLogEntries  int        `json:"write_log_entries"`
+	VerdictExhausted int `json:"verdict_exhausted"`
+	// VerdictWaiting counts the blocks that still wait for the LLM verdict
+	// (issue #673): needs_review, not exhausted, no person's resolution. It
+	// reads the flag, the attempts and the resolution only, so it includes
+	// the blocks inside a retry pause and those the pass cannot take yet (no
+	// current vector, a vector of another model than the serving one, a type
+	// whose check is off). NeedsReview includes them.
+	VerdictWaiting  int        `json:"verdict_waiting"`
+	WriteLogEntries int        `json:"write_log_entries"`
 	LastGuardAt     *time.Time `json:"last_guard_at"`
 }
 
@@ -457,7 +464,7 @@ func stripGuardKeys(m map[string]any) map[string]any {
 
 // PackMarkKeys is the ONE list of the pack mark's metadata keys. The server
 // owns exactly these six keys — no
-// other "pack_"-prefixed key is a mark. migration 204, stripPackKeys, the
+// other "pack_"-prefixed key is a mark. migration 206, stripPackKeys, the
 // metadata reservation in docs/api.md and every reader of a mark read this
 // list; the pack mark's writers below name the same constants.
 var PackMarkKeys = [...]string{
@@ -495,7 +502,7 @@ func isPackMarkKey(k string) bool {
 }
 
 // stripPackKeys returns m without the six mark keys in PackMarkKeys — the
-// metadata a client write may store (migration 204). The
+// metadata a client write may store (migration 206). The
 // import path writes the mark with a statement of its own; every writer of a
 // caller's metadata document drops exactly those six keys from it, at the
 // same call sites stripGuardKeys runs (prepareUpsert, identicalContentCompare,
@@ -742,7 +749,7 @@ var ErrProvenanceProtected = errors.New("store: block carries derived provenance
 // write it (and a staged write was carded and then failed at confirm).
 const notDerivedSQL = `NOT COALESCE(metadata ? '` + derived.MetadataKey + `', false)`
 
-// ErrPackProtected is the pack refusal (migration 204):
+// ErrPackProtected is the pack refusal (migration 206):
 // the write would replace a block that carries the pack mark. A SENTINEL for
 // the reason ErrProvenanceProtected is one — the write surfaces answer it as
 // 403 pack_protected instead of the generic 500 of an unexpected store error,
@@ -1013,7 +1020,7 @@ func guardInsertPath(ctx context.Context, tx pgx.Tx, writer provenanceIdentity, 
 // reason notPackSQL is — a NULL metadata holds no mark.
 const conflictRowPackSQL = `COALESCE(context_blocks.metadata ? '` + packNameKey + `', false)`
 
-// packGateSQL is the CONFLICT half of the pack gate (migration 204): the
+// packGateSQL is the CONFLICT half of the pack gate (migration 206): the
 // WHERE of the upsert's DO UPDATE, next to provenanceGateSQL. A write onto a
 // row that carries the pack mark updates nothing and returns no row; execHeld
 // answers ErrPackProtected. It is the SAME construction as the provenance gate
@@ -1070,8 +1077,8 @@ func packScopeConvention(scope string) bool {
 }
 
 // packIdentityIndexReadySQL tells whether idx_context_pack_identity stands as
-// migration 204 builds it (valid, ready, the deparsed definition it adopts).
-// Migration 204 keeps the build inline below 500 000 rows and WARNs above;
+// migration 206 builds it (valid, ready, the deparsed definition it adopts).
+// Migration 206 keeps the build inline below 500 000 rows and WARNs above;
 // without the index the C-collated title comparison of the pack probe has no
 // title index and packTitleEq falls back to the default-collated form served
 // by the trigram GiST (the provenance probe's pre-187 fallback).
@@ -1114,7 +1121,7 @@ func packIdentityIndexReady(ctx context.Context, q pgxdb.Rower) (bool, error) {
 // With idx_context_pack_identity standing it compares under the C collation,
 // which that index (title COLLATE "C") serves in one btree descent whatever
 // the size of the archive; the trigram GiST (default collation) cannot serve
-// it. Without the index (migration 204 above its row threshold, or an
+// it. Without the index (migration 206 above its row threshold, or an
 // operator's aborted build) the default-collation form is served by the
 // trigram GiST, the cost the pack probe had before the index.
 func packTitleEq(ctx context.Context, q pgxdb.Rower) (string, error) {
@@ -1143,7 +1150,7 @@ func packTitleEq(ctx context.Context, q pgxdb.Rower) (string, error) {
 // (packScopeConvention), because a pack-marked block cannot exist outside it;
 // every other fresh insert and identity move answers false without a
 // statement. Inside a convention scope it is one btree descent of
-// idx_context_pack_identity (migration 204, partial on metadata ? 'pack_name',
+// idx_context_pack_identity (migration 206, partial on metadata ? 'pack_name',
 // title COLLATE "C") while that index stands, and the default-collation title
 // comparison served by idx_trgm_title_gist otherwise (packTitleEq).
 func packClaimed(ctx context.Context, q pgxdb.Rower, category, title, scope string) (bool, error) {
@@ -1282,7 +1289,7 @@ func prepareUpsert(category, title, content string, tags []string, metadata map[
 	// on every client write, but guard_checked_at: the next guard batch
 	// re-checks the new vector, and its verdict replaces the keys it writes.
 	metadata = stripGuardKeys(metadata)
-	// The pack mark is the server's too (migration 204): a client write
+	// The pack mark is the server's too (migration 206): a client write
 	// may not set pack_name/pack_uuid/… — it would otherwise claim to be an
 	// imported block, or overwrite the mark of one (stripPackKeys).
 	metadata = stripPackKeys(metadata)
@@ -1348,7 +1355,7 @@ func prepareUpsert(category, title, content string, tags []string, metadata map[
 	// the statement writes (after the detector above).
 	writer, badged := provenanceWriter(sens, metadata)
 	gate, args := provenanceGateSQL(writer, badged, args)
-	// The pack gate is the second WHERE of the same DO UPDATE (migration 204,
+	// The pack gate is the second WHERE of the same DO UPDATE (migration 206,
 	// see packGateSQL): a row that carries the mark is never replaced.
 	packGate, args := packGateSQL(args)
 	gate = "(" + gate + ") AND (" + packGate + ")"
@@ -3901,13 +3908,19 @@ func GetGuardStats(ctx context.Context, pool *pgxpool.Pool, readScopes []string)
 	if err != nil {
 		return nil, fmt.Errorf("store: guard stats: %w", err)
 	}
-	// The exhausted blocks are needs_review: the statement reads the waiting
-	// blocks of the read scopes (idx_guard_status), not the store — under
-	// guard.verdict=llm the queue the verdict pass works off.
-	if err := pool.QueryRow(ctx, `SELECT count(*)::int FROM context_blocks
-		WHERE guard_status = 'needs_review' AND NOT is_archived AND scope = ANY($1::text[])
-		  AND `+GuardVerdictExhaustedSQL("metadata"), readScopes).Scan(&gs.VerdictExhausted); err != nil {
-		return nil, fmt.Errorf("store: guard stats: verdict exhausted: %w", err)
+	// The exhausted and the waiting blocks are needs_review: the statement
+	// reads the waiting blocks of the read scopes (idx_guard_status), not the
+	// store — under guard.verdict=llm the queue the verdict pass works off.
+	// Waiting reads the flag, the attempts and a person's resolution only
+	// (GuardStats.VerdictWaiting), not the rest of the pick's predicate.
+	if err := pool.QueryRow(ctx, `SELECT
+			count(*) FILTER (WHERE `+GuardVerdictExhaustedSQL("metadata")+`)::int,
+			count(*) FILTER (WHERE NOT (`+GuardVerdictExhaustedSQL("metadata")+`)
+			                   AND NOT (COALESCE(metadata, '{}'::jsonb) ? 'guard_resolution'))::int
+		  FROM context_blocks
+		WHERE guard_status = 'needs_review' AND NOT is_archived AND scope = ANY($1::text[])`, readScopes).
+		Scan(&gs.VerdictExhausted, &gs.VerdictWaiting); err != nil {
+		return nil, fmt.Errorf("store: guard stats: verdict queue: %w", err)
 	}
 	return gs, nil
 }

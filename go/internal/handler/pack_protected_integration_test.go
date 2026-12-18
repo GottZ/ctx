@@ -3,7 +3,7 @@
 // The trust model of an imported foreign block.
 //
 // A pack block carries a server-written mark in its metadata (pack_name,
-// pack_uuid, …) and the type `pack` (migration 204, write.internal_only). The
+// pack_uuid, …) and the type `pack` (migration 206, write.internal_only). The
 // mark is what makes the block untouchable for a client: the block is foreign
 // text that an operator imported, so no client write may replace its content,
 // its metadata or its type — on ANY surface, not only on the one the first
@@ -18,7 +18,7 @@
 //	                      keys are dropped at the write, the stored mark of
 //	                      another block is untouched.
 //	c_ClientClaimsType    client `type:"pack"` ⇒ 422 reserved_type
-//	                      (write.internal_only, migration 204).
+//	                      (write.internal_only, migration 206).
 //	d_ManageReType        manage update with type:"knowledge" on a marked
 //	                      block ⇒ 403 pack_protected, type stays `pack`.
 //	e_ManageUpdate        manage update of the content ⇒ 403, content stays.
@@ -95,11 +95,11 @@ func TestPackProtected(t *testing.T) {
 		t.Fatalf("registry boot degraded: %s", reg.Health())
 	}
 	// Premise of the whole file, asserted rather than assumed: the type exists
-	// and it is write.internal_only. Without migration 204 the 422 of (c) would
+	// and it is write.internal_only. Without migration 206 the 422 of (c) would
 	// fire for the wrong reason (unknown type) and prove nothing.
 	pol, ok := reg.Snapshot().Resolve("pack")
 	if !ok {
-		t.Fatalf("registry does not carry %q — migration 204 is the premise of the import path", "pack")
+		t.Fatalf("registry does not carry %q — migration 206 is the premise of the import path", "pack")
 	}
 	if !pol.Write.InternalOnly {
 		t.Fatalf("pack policy = %+v, want write.internal_only=true", pol.Write)
@@ -623,7 +623,7 @@ func TestPackProtected(t *testing.T) {
 		}
 	})
 
-	// Trigger order (migration 204): trg_block_embed_excluded (migration 176)
+	// Trigger order (migration 206): trg_block_embed_excluded (migration 176)
 	// must compute its marker on the type the pack trigger forces, not on the
 	// type the raw statement named. A re-type of a marked block to a
 	// never-embedded type must leave type=pack AND embed_excluded=false —

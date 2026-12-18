@@ -455,8 +455,10 @@ def test_a_member_profile_without_config_runs_with_the_platform_default_tools(wo
 
 
 def test_a_member_profile_with_a_broken_config(world):
-    """A broken config.yaml: Hermes serves the last copy it parsed (in this process, else a ``*.good.*``
-    backup) and only without one an empty config, i.e. the platform's default tools."""
+    """A broken config.yaml: Hermes serves the last copy it parsed (in this process, else the newest ``*.good.*``
+    backup) and only without one an empty config, i.e. the platform's default tools. The newest good copy is the
+    file the plugin's Apply wrote: the Apply has Hermes write it (``hermes_api.keep_good_copy``), as Hermes 1.0.1 and
+    newer keeps none of a file its shared parse cache answers for (Hermes 6dde8a83c84)."""
     from hermes_cli import config_effective
 
     path = world.root / "profiles" / "members" / "config.yaml"
@@ -468,7 +470,7 @@ def test_a_member_profile_with_a_broken_config(world):
     assert tools == set()                                                  # the last good copy is served
     config_effective._LAST_GOOD_USER_RAW.pop(str(path), None)             # test only: a fresh process
     backups = world.root / "profiles" / "members" / "backups" / "config"
-    assert list(backups.glob("config.yaml.good.*"))                       # Hermes kept a good copy
+    assert list(backups.glob("config.yaml.good.*"))                       # a good copy of the prepared file
     _toolsets, tools = turn_toolsets(world, event.source)
     assert tools == set()                                                  # ... and serves it
     import shutil

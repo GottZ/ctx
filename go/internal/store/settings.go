@@ -339,7 +339,8 @@ func SetTxRequestID(ctx context.Context, tx pgx.Tx, requestID string) error {
 // (nullable — nil means an unattributed/system write). The row's metadata is
 // left as it is ('{}' on a new row).
 func UpsertSetting(ctx context.Context, tx pgx.Tx, key, scope string, value json.RawMessage, by *string) error {
-	return upsertSetting(ctx, tx, key, scope, value, nil, nil, by)
+	_, err := upsertSetting(ctx, tx, key, scope, value, nil, nil, by)
+	return err
 }
 
 // UpsertSettingWithMetadata is UpsertSetting that also writes the row's
@@ -352,7 +353,8 @@ func UpsertSettingWithMetadata(ctx context.Context, tx pgx.Tx, key, scope string
 	if !json.Valid(metadata) || !strings.HasPrefix(strings.TrimSpace(string(metadata)), "{") {
 		return fmt.Errorf("settings: metadata must be a JSON object")
 	}
-	return upsertSetting(ctx, tx, key, scope, value, metadata, nil, by)
+	_, err := upsertSetting(ctx, tx, key, scope, value, metadata, nil, by)
+	return err
 }
 
 // DisplacedSetting is the value a stamped write replaced that counted for
@@ -373,28 +375,23 @@ type DisplacedSetting struct {
 // one audit row. It returns the value it replaced when that was written under
 // another model than the one it stamps now: a row holds one value per (key,
 // scope), so that model's value is gone from it — after a rollback to the
-// model the key's default applies — and the caller names it in its answer
-// (issue #651, point 2). nil when there was none, it had no stamp, or no
-// model serves. The row is locked for the read.
+// model this scope's row no longer counts for it, and the key falls back as
+// for any row of another model: to the next scope's row written under it,
+// else to the environment value or the default — and the caller names it in
+// its answer (issue #651, point 2). nil when there was none, it had no stamp,
+// or no model serves. The replaced value is the upsert's own (RETURNING
+// old.*): the row the upsert met, also one another write inserted after this
+// one read the serving model (issue #660, point 4).
 func UpsertSettingStampedDisplacing(ctx context.Context, tx pgx.Tx, key, scope string, value json.RawMessage, by *string) (*DisplacedSetting, error) {
 	model, err := embedmigration.ReadServingModel(ctx, tx)
 	if err != nil {
 		return nil, fmt.Errorf("settings: serving model for the stamp of %s: %w", key, err)
 	}
-	var displaced *DisplacedSetting
-	if model != "" {
-		var d DisplacedSetting
-		err := tx.QueryRow(ctx, `SELECT value, COALESCE(metadata->>'embed_model', '') FROM context_settings
-			WHERE key = $1 AND scope = $2 FOR UPDATE`, key, scope).Scan(&d.Value, &d.Model)
-		switch {
-		case errors.Is(err, pgx.ErrNoRows):
-		case err != nil:
-			return nil, fmt.Errorf("settings: prior value of %s: %w", key, err)
-		case d.Model != "" && d.Model != model:
-			displaced = &d
-		}
+	prior, err := upsertSetting(ctx, tx, key, scope, value, nil, &model, by)
+	if err != nil || model == "" || prior == nil || prior.Model == "" || prior.Model == model {
+		return nil, err
 	}
-	return displaced, upsertSetting(ctx, tx, key, scope, value, nil, &model, by)
+	return prior, nil
 }
 
 // SettingMetadata returns the metadata object of one override row, nil when
@@ -416,29 +413,34 @@ func SettingMetadata(ctx context.Context, pool *pgxpool.Pool, key, scope string)
 // upsertSetting writes one override row. metadata (non-nil) replaces the
 // row's metadata as UpsertSettingWithMetadata describes; stamp (non-nil, not
 // empty) sets its embed_model stamp and keeps the rest (UpsertSettingStampedDisplacing).
-func upsertSetting(ctx context.Context, tx pgx.Tx, key, scope string, value, metadata json.RawMessage, stamp *string, by *string) error {
+// With a stamp it returns the value and stamp of the row it replaced, read by
+// the upsert itself (RETURNING old.*, PostgreSQL 18), nil when it inserted.
+func upsertSetting(ctx context.Context, tx pgx.Tx, key, scope string, value, metadata json.RawMessage, stamp *string, by *string) (*DisplacedSetting, error) {
 	if key == "" {
-		return fmt.Errorf("settings: key is required")
+		return nil, fmt.Errorf("settings: key is required")
 	}
 	if scope == "" {
-		return fmt.Errorf("settings: scope is required")
+		return nil, fmt.Errorf("settings: scope is required")
 	}
 	if len(value) == 0 || !json.Valid(value) {
-		return fmt.Errorf("settings: value must be valid JSON")
+		return nil, fmt.Errorf("settings: value must be valid JSON")
 	}
 	// The request's key first (issue #555, holdRequestKey): the row names a scope.
 	if err := holdRequestKey(ctx, tx); err != nil {
-		return err
+		return nil, err
 	}
 
 	if err := setTxActor(ctx, tx, by); err != nil {
-		return err
+		return nil, err
 	}
 
 	var err error
+	var prior *DisplacedSetting
 	switch {
 	case stamp != nil:
-		_, err = tx.Exec(ctx,
+		var oldValue *string
+		var oldModel string
+		err = tx.QueryRow(ctx,
 			`INSERT INTO context_settings (key, scope, value, metadata, updated_by, updated_by_principal)
 			 VALUES ($1, $2, $3::jsonb,
 			         CASE WHEN $5::text = '' THEN '{}'::jsonb ELSE jsonb_build_object('embed_model', $5::text) END,
@@ -449,8 +451,12 @@ func upsertSetting(ctx context.Context, tx pgx.Tx, key, scope string, value, met
 			                     ELSE context_settings.metadata || jsonb_build_object('embed_model', $5::text) END,
 			     updated_at = now(),
 			     updated_by = EXCLUDED.updated_by,
-			     updated_by_principal = EXCLUDED.updated_by_principal`,
-			key, scope, string(value), by, *stamp)
+			     updated_by_principal = EXCLUDED.updated_by_principal
+			 RETURNING old.value::text, COALESCE(old.metadata->>'embed_model', '')`,
+			key, scope, string(value), by, *stamp).Scan(&oldValue, &oldModel)
+		if err == nil && oldValue != nil {
+			prior = &DisplacedSetting{Value: json.RawMessage(*oldValue), Model: oldModel}
+		}
 	case metadata == nil:
 		_, err = tx.Exec(ctx,
 			`INSERT INTO context_settings (key, scope, value, updated_by, updated_by_principal)
@@ -479,9 +485,9 @@ func upsertSetting(ctx context.Context, tx pgx.Tx, key, scope string, value, met
 			key, scope, string(value), by, string(metadata))
 	}
 	if err != nil {
-		return fmt.Errorf("settings: upsert %s: %w", key, err)
+		return nil, fmt.Errorf("settings: upsert %s: %w", key, err)
 	}
-	return nil
+	return prior, nil
 }
 
 // DeleteSetting removes one override row (revert to env/default). Returns

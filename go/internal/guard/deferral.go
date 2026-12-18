@@ -17,8 +17,9 @@ import (
 // A deferred verdict is a block the run checked and then left pending, with no
 // verdict and no audit row, because writing the verdict would have meant
 // waiting for another transaction (issues #284, #547): an archive verdict
-// that meets a concurrent one on its pair, a writer of its neighbour or a
-// neighbour superseded since the check (claimArchivePair, migration 201) or a
+// that meets a concurrent one on its pair, a writer of its neighbour, a
+// neighbour superseded since the check (claimArchivePair, migration 201), a
+// supersedes link between the two pinned since the check (issue #648) or a
 // supersedes write of its scope or target (store.TryLockSupersedesSource), and an audit
 // row whose matched neighbour another transaction holds in a mode that
 // refuses the foreign key's key-share lock (neighbourKeyShare). The block

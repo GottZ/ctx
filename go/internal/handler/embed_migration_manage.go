@@ -211,6 +211,8 @@ func embedMigrationMechErr(w http.ResponseWriter, r *http.Request, action string
 		errors.Is(err, events.ErrConfirmNextIndexNotReady),
 		errors.Is(err, events.ErrConfirmIncomplete),
 		errors.Is(err, events.ErrConfirmRuntimeIndexBusy),
+		errors.Is(err, events.ErrCutoverArmsBusy),
+		errors.Is(err, events.ErrCutoverNotNewestConfirmed),
 		errors.Is(err, events.ErrConfirmFlipRowCountMismatch),
 		errors.Is(err, events.ErrRollbackReasonRequired),
 		errors.Is(err, events.ErrRollbackNotDone),
@@ -349,6 +351,57 @@ func (h *ManageHandler) resolveMigrationID(w http.ResponseWriter, r *http.Reques
 	return m.ID, true
 }
 
+// resolveConfirmedMigrationID is resolveMigrationID for the actions on a
+// confirmed migration, rollback and cleanup (issue #666, point 2): with no id
+// and no active migration it takes the newest confirmed one
+// (events.NewestConfirmedMigration). That is the only migration the rollback
+// anchor can belong to: a confirm renames the serving column onto
+// embedding_old and fails while that column exists, so no later confirm
+// succeeds before a cleanup or a rollback took the anchor away; the mechanics
+// refuse any other (ErrCutoverNotNewestConfirmed). Every precondition of the
+// action still holds for it (status done, no active migration, the _old
+// anchor, the empty _next pair). defaulted reports that the id was not given:
+// the action's answer names it. An active migration is still taken first —
+// the action refuses it with its status, as before.
+func (h *ManageHandler) resolveConfirmedMigrationID(w http.ResponseWriter, r *http.Request, req manageRequest) (id string, defaulted, ok bool) {
+	if req.ID != "" {
+		id, ok = h.resolveMigrationID(w, r, req)
+		return id, false, ok
+	}
+	m, err := embedmigration.Active(r.Context(), h.pool)
+	if err != nil {
+		adminWriteFailed(r, "manage: "+req.Action+" failed", err, writeRolledBack)
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": err.Error()})
+		return "", false, false
+	}
+	if m != nil {
+		return m.ID, false, true
+	}
+	id, err = events.NewestConfirmedMigration(r.Context(), h.pool)
+	if err != nil {
+		adminWriteFailed(r, "manage: "+req.Action+" failed", err, writeRolledBack)
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": err.Error()})
+		return "", false, false
+	}
+	if id == "" {
+		writeJSON(w, http.StatusNotFound, map[string]any{
+			"success": false, "error": "embed-migration: no active migration, no confirmed one, and no id given",
+		})
+		return "", false, false
+	}
+	return id, true, true
+}
+
+// defaultedIDError names the migration an action without an id took in its
+// refusal (resolveConfirmedMigrationID); errors.Is still sees the mechanics'
+// error.
+func defaultedIDError(err error, id string, defaulted bool) error {
+	if !defaulted {
+		return err
+	}
+	return fmt.Errorf("migration %s (the newest confirmed one; no id given): %w", id, err)
+}
+
 // handleEmbedMigrationStatus reads the target row (req.ID, else the active one)
 // and renders the rich view: arithmetic pending (§6.3), both infinity sets,
 // verify_report WITH block-IDs, and — only on data.exact — the true index count.
@@ -470,21 +523,58 @@ func arithmeticPending(total, migrated, failed, skipped int64) int64 {
 	return p
 }
 
-// handleEmbedMigrationTransition drives the fixed-from CAS transitions pause
-// (running→paused) and resume (paused→running). Transition's CAS surfaces a lost
-// race (status already moved) verbatim — fail-closed, no silent no-op.
+// handleEmbedMigrationTransition drives the fixed-from CAS transition pause
+// (running→paused). A migration in another status is refused with the status
+// it is in (issue #666, point 1): the CAS alone answered "lost the race",
+// which reads like a transient error, also for a migration in verifying that
+// no retry would pause. A race the CAS does lose is answered the same way,
+// with the status read after it; fail-closed, no silent no-op.
 func (h *ManageHandler) handleEmbedMigrationTransition(w http.ResponseWriter, r *http.Request, req manageRequest, from, to embedmigration.Status) {
 	ctx := r.Context()
 	id, ok := h.resolveMigrationID(w, r, req)
 	if !ok {
 		return
 	}
-	if err := embedmigration.Transition(ctx, h.pool, id, from, to); err != nil {
-		// Transition is one UPDATE.
-		embedMigrationMechErr(w, r, req.Action, err, statementOutcome(err))
+	cur, ok := h.loadMigrationStatus(w, r, req.Action, id)
+	if !ok {
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"success": true, "id": id, "status": string(to)})
+	if cur == from {
+		err := embedmigration.Transition(ctx, h.pool, id, from, to)
+		if errors.Is(err, embedmigration.ErrTransitionRaceLost) {
+			if cur, ok = h.loadMigrationStatus(w, r, req.Action, id); !ok {
+				return
+			}
+		}
+		if err != nil && cur == from {
+			// Transition is one UPDATE.
+			embedMigrationMechErr(w, r, req.Action, err, statementOutcome(err))
+			return
+		}
+		if err == nil {
+			writeJSON(w, http.StatusOK, map[string]any{"success": true, "id": id, "status": string(to)})
+			return
+		}
+	}
+	writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "id": id, "status": string(cur),
+		"error": transitionStatusRefusal(req.Action, cur, from, to)})
+}
+
+// transitionStatusRefusal is the refusal of a fixed-from transition (pause)
+// on a migration in another status: the status, the one transition the
+// action makes, and for verifying and done what the operator asked the pause
+// for (issue #666, point 1) — the confirm and the rollback hold the embed
+// arms' rounds back themselves.
+func transitionStatusRefusal(action string, cur, from, to embedmigration.Status) string {
+	msg := fmt.Sprintf("%s: the migration is in status %s; %s takes a migration in status %s (%s → %s)",
+		action, cur, strings.TrimPrefix(action, "embed-migration-"), from, from, to)
+	switch cur {
+	case embedmigration.StatusVerifying:
+		msg += " — in verifying the arm drains the writes after the watermark until the confirm, and the confirm holds the embed arms' rounds back itself before its swap: confirm without a pause"
+	case embedmigration.StatusDone:
+		msg += " — a confirmed migration has no arm to pause; the rollback holds the embed arms' rounds back itself before its swap"
+	}
+	return msg
 }
 
 // handleEmbedMigrationResume transitions the active migration to running from
@@ -609,6 +699,8 @@ func (h *ManageHandler) handleEmbedMigrationConfirm(w http.ResponseWriter, r *ht
 		"endpoint_probes":        res.EndpointProbes,
 		"gateway_aliases":        res.GatewayAliases,
 		"tenant_embed_rows":      res.TenantEmbedRows,
+		"centroids_cleared":      res.CentroidsCleared,
+		"next_steps":             nonNilSteps(res.NextSteps),
 	})
 }
 
@@ -618,24 +710,34 @@ func (h *ManageHandler) handleEmbedMigrationConfirm(w http.ResponseWriter, r *ht
 func (h *ManageHandler) handleEmbedMigrationRollback(w http.ResponseWriter, r *http.Request, req manageRequest) {
 	ctx := r.Context()
 	d := parseEmbedMigrationData(req)
-	id, ok := h.resolveMigrationID(w, r, req)
+	id, defaulted, ok := h.resolveConfirmedMigrationID(w, r, req)
 	if !ok {
 		return
 	}
 	res, err := events.RollbackEmbedMigration(ctx, h.pool, h.backendPool, id, d.Reason)
 	if err != nil {
-		embedMigrationMechErr(w, r, req.Action, err, cutoverOutcome(res != nil, err))
+		embedMigrationMechErr(w, r, req.Action, defaultedIDError(err, id, defaulted), cutoverOutcome(res != nil, err))
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"success":          true,
-		"id":               res.MigrationID,
-		"from_model":       res.FromModel,
-		"to_model":         res.ToModel,
-		"sweep_cleared":    res.SweepCleared,
-		"flipped_backends": res.FlippedBackends,
-		"warnings":         res.Warnings,
+		"success":           true,
+		"id":                res.MigrationID,
+		"from_model":        res.FromModel,
+		"to_model":          res.ToModel,
+		"sweep_cleared":     res.SweepCleared,
+		"flipped_backends":  res.FlippedBackends,
+		"warnings":          res.Warnings,
+		"centroids_cleared": res.CentroidsCleared,
+		"next_steps":        nonNilSteps(res.NextSteps),
 	})
+}
+
+// nonNilSteps renders an absent next step as [] on the wire, never null.
+func nonNilSteps(steps []string) []string {
+	if steps == nil {
+		return []string{}
+	}
+	return steps
 }
 
 // handleEmbedMigrationCleanup drops the _old rollback anchor
@@ -643,13 +745,13 @@ func (h *ManageHandler) handleEmbedMigrationRollback(w http.ResponseWriter, r *h
 // a new migration in the opposite direction (§4.10).
 func (h *ManageHandler) handleEmbedMigrationCleanup(w http.ResponseWriter, r *http.Request, req manageRequest) {
 	ctx := r.Context()
-	id, ok := h.resolveMigrationID(w, r, req)
+	id, defaulted, ok := h.resolveConfirmedMigrationID(w, r, req)
 	if !ok {
 		return
 	}
 	if err := events.CleanupEmbedMigration(ctx, h.pool, id); err != nil {
 		// One labeled bracket after read-only checks.
-		embedMigrationMechErr(w, r, req.Action, err, writeOutcome(err))
+		embedMigrationMechErr(w, r, req.Action, defaultedIDError(err, id, defaulted), writeOutcome(err))
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"success": true, "id": id, "cleaned": true})

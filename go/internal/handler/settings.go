@@ -389,8 +389,8 @@ func (h *SettingsHandler) HandlePut(w http.ResponseWriter, r *http.Request) {
 	ar := AuthResultFromContext(r.Context())
 	ws := mutationScope(ar)
 	rs := readScopes(ar)
-	if msg, blocked := globalOnlyTenantWrite(key, ws); blocked {
-		writeJSON(w, http.StatusUnprocessableEntity, map[string]any{"success": false, "error": msg})
+	if code, msg := h.tenantWriteBlock(info, ws, raw); msg != "" {
+		writeJSON(w, code, map[string]any{"success": false, "error": msg})
 		return
 	}
 	allowShared := false
@@ -476,9 +476,13 @@ func (h *SettingsHandler) HandlePut(w http.ResponseWriter, r *http.Request) {
 	}
 	if displaced != nil {
 		// A cosine of another model's space left the row (issue #651,
-		// point 2): named, since the row holds one value per scope.
+		// point 2): named, since the row holds one value per scope. After a
+		// rollback the key falls back as for any row of another model — to
+		// the next scope's row written under that model, else to the
+		// environment value or the default — not to the default alone
+		// (issue #660, point 7).
 		warnings = append(warnings, fmt.Sprintf(
-			"replaced %s = %s, written under the embedding model %s: it counted only while that model serves, and after a rollback to it the key's default applies — write it again then",
+			"replaced %s = %s, written under the embedding model %s: it counted only while that model serves; after a rollback to it this scope has no value for it, and the key falls back to the next scope's value written under that model, else to the environment value or the default — write it again then",
 			key, string(displaced.Value), displaced.Model))
 	}
 	if err := h.reload(r); err != nil {
@@ -780,6 +784,25 @@ func newWarnings(cand, base []config.Issue) []string {
 // so it let a tenant-scope row through with a 200 — a row the overlay ignores,
 // but one that store.TenantAllowsSharedSecrets reads directly at the tenant
 // scope.
+// tenantWriteBlock refuses what a tenant-scope write may not do before any
+// database work: a global-only key (422, globalOnlyTenantWrite), and a
+// toward-off key set back to false while the server-admin's _global value
+// is true (403, archive.opt_out, #677) — a tenant may switch it off, and on
+// again only where the server-admin left it on for every tenant. ""
+// passes.
+func (h *SettingsHandler) tenantWriteBlock(info config.KeyInfo, ws, raw string) (int, string) {
+	if msg, blocked := globalOnlyTenantWrite(info.Key, ws); blocked {
+		return http.StatusUnprocessableEntity, msg
+	}
+	if info.Guard != config.GuardTowardOff || ws == store.GlobalScope || raw != "false" {
+		return 0, ""
+	}
+	if v, ok := config.RenderValue(h.cfg.Snapshot(), info.Key); ok && v == true { //nolint:forbidigo // MT 06 OWNER: the settings API reads the _global value a tenant write would override (toward-off guard), never a tenant generation.
+		return http.StatusForbidden, fmt.Sprintf("%s: the server admin set it true for every tenant — only a server admin switches it back", info.Key)
+	}
+	return 0, ""
+}
+
 func globalOnlyTenantWrite(key, writeScope string) (string, bool) {
 	if writeScope == store.GlobalScope || !config.IsGlobalOnly(key) {
 		return "", false

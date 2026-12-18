@@ -92,8 +92,11 @@ There are four ways in:
 - **A chat model and an embedding model** that ctx can reach over HTTP: Ollama, an OpenAI-compatible server or a
   hosted API. Chat also works through the Anthropic Messages API, which serves no embeddings. The embedding model
   must return at least 1024 dimensions. ctx keeps the first 1024, so pick a model whose first 1024 dimensions work
-  on their own, such as the reference Qwen3-Embedding-8B. The tested reference for chat is qwen3.6:27b, with an
-  optional bge-reranker-v2-m3 reranker. None of them is required.
+  on their own. The tested and recommended embedding model is harrier-oss-v1-0.6b, with 1024 dimensions of its
+  own. Register its query prefix before its first use; the measurements, their limits and the setup are in
+  [Operations](docs/operations.md#embedding-model-harrier-oss-v1-06b-tested-and-recommended). Qwen3-Embedding-8B,
+  the reference so far, stays supported. The tested reference for chat is qwen3.6:27b, with an optional
+  bge-reranker-v2-m3 reranker. None of them is required.
 - **For the CLI:** Linux or macOS on amd64 or arm64, or Windows on amd64. To check the download, the GitHub CLI
   (`gh`), signed in with `gh auth login`, or the provenance file of the release (below). Building from source
   needs Go 1.27.
@@ -120,7 +123,8 @@ What does not work, or only partly:
   included, and ctx keeps no revision of the old one. Deleting a block archives it; `ctx get --include-archived`
   still reads it by its full id.
 - **Changing the embedding model is a migration.** Every stored vector has to be computed again in a supervised
-  re-embedding run (`ctx admin embed-migration`); it is not a setting you flip.
+  re-embedding run (`ctx admin embed-migration`); it is not a setting you flip. The way from Qwen3-Embedding-8B to
+  harrier-oss-v1-0.6b is [in Operations](docs/operations.md#switching-an-existing-store).
 
 ## Install
 
@@ -189,10 +193,18 @@ Below v4.19.0, v5 refuses the database. Path and rollback:
 
 1. **Point the CLI at the server and give it models.** Run `ctx init` with the server's address (with the
    override above: `http://127.0.0.1:8080`) and the key from `CTX_BOOTSTRAP_ADMIN_KEY`. If the key is mistyped or
-   the server rejects it, init says so and asks again; it never saves such a key. Then it asks for your model host,
-   its protocol, a chat model and an embedding model, seeds the backend pool and tests what it wrote. Give the
-   host as the ctx container reaches it: `localhost` there is the container itself. `ctx init` also offers two
-   Claude Code hooks for subagents and the statusline; `ctx init --remove` takes them out again.
+   the server rejects it, init says so and asks again; it never saves such a key. Then it asks for the host of your
+   chat model, its protocol, a chat model, an embedding model and the embedding model's host (the same host unless
+   you name another; a server that serves only embeddings is a host of its own). It asks the chat model's server
+   for the context window it runs the model with and offers that as the answer to its next question; where the
+   server names none, you give it. A chat row without a window would answer every question with
+   `synthesis failed`. Then init seeds the backend pool and tests what it wrote with one request per model, a chat
+   of one token and the embedding of one word, so a model the server does not serve is named. Give the hosts as
+   the ctx container reaches them: `localhost` there is the container itself. `ctx init` also offers two Claude
+   Code hooks for subagents and the statusline; `ctx init --remove` takes them out again. It ends in `ready` only
+   when the pool it tested can answer. For harrier-oss-v1-0.6b, take the steps before `ctx init` in
+   [Operations](docs/operations.md#setting-it-up) first: they register harrier and name it the serving model before
+   its first vector.
 
    ```bash
    ctx init
@@ -200,7 +212,9 @@ Below v4.19.0, v5 refuses the database. Path and rollback:
    ```
 
    `ctx health` shows the database and the model backends. For scripts, the backend step alone runs without
-   questions: `ctx backends seed --host http://gpu-host:11434 --model qwen3 --embed-model qwen3-embedding`.
+   questions: `ctx backends seed --host http://gpu-host:11434 --model qwen3 --embed-model qwen3-embedding`. It
+   reads the chat model's window from the server as init does, and where the server names none it writes nothing
+   and says so: `--num-ctx 32768` gives the window, `--embed-host` puts the embedding model on a server of its own.
 
 2. **Make keys.** The bootstrap key is a server-admin key. Keep it in your password manager, remove its line from
    `.env`, and give the CLI an everyday key in its config file afterwards. The first line below makes an everyday

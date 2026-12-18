@@ -13,12 +13,14 @@ import (
 // The serving pointer and the calibration of a model (migration 202).
 //
 // context_embed_models.serving names the model whose vectors the serving
-// column context_blocks.embedding holds. Only the swap transactions of a
-// re-embed migration write it (SwitchServing, from events.runConfirmSwapTx and
+// column context_blocks.embedding holds. The swap transactions of a re-embed
+// migration write it (SwitchServing, from events.runConfirmSwapTx and
 // runRollbackSwapTx), in the transaction that renames the columns and flips
-// the backends, so the pointer never stands apart from the vectors. Migration
-// 202 set it once from the migration rows; an installation that never
-// migrated has none (not known).
+// the backends, so the pointer never stands apart from the vectors; on a
+// store that holds no vector, or whose vectors all carry one model's label,
+// the operator names it (NameServing, issues #669 and #702). Migration 202
+// set it once from the migration rows; an installation that never migrated
+// has none (not known) until a swap or a naming writes it.
 //
 // context_embed_models.calibration holds the cosine values measured for a
 // model (Calibration). Every decision on an absolute cosine reads the values
@@ -283,14 +285,17 @@ func AddTypeCalibrationIfNone(ctx context.Context, q Querier, model, typeName st
 	}
 	// Written as one entry into the stored document, not as the decoded
 	// calibration encoded again: a key this release does not know (written
-	// by SQL, or by a later release during a rolling deploy) stays.
+	// by SQL, or by a later release during a rolling deploy) stays. A types
+	// member of JSON null (written by SQL; it decodes as none) is none here
+	// too: null || {…} is an array, which no read decodes (issue #660,
+	// point 3).
 	entry, err := json.Marshal(tc)
 	if err != nil {
 		return false, fmt.Errorf("embedmigration: calibration: %w", err)
 	}
 	if _, err := q.Exec(ctx, `UPDATE context_embed_models
 		   SET calibration = jsonb_set(calibration, '{guard,types}',
-		         COALESCE(calibration->'guard'->'types', '{}'::jsonb) || jsonb_build_object($2::text, $3::jsonb))
+		         COALESCE(NULLIF(calibration->'guard'->'types', 'null'::jsonb), '{}'::jsonb) || jsonb_build_object($2::text, $3::jsonb))
 		 WHERE model_key = $1`, model, typeName, string(entry)); err != nil {
 		return false, fmt.Errorf("embedmigration: calibration: update %s: %w", model, err)
 	}

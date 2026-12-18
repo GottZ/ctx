@@ -386,7 +386,7 @@ func embedOllama[T floatElem](ctx context.Context, client *http.Client, hop fedh
 		req.Header.Set("Authorization", "Bearer "+apiKey)
 	}
 
-	resp, err := httpx.DoRetryOnce(client, req, body)
+	resp, err := httpx.DoRetryOnce(client, req, body, httpx.WireOllamaEmbed)
 	if err != nil {
 		return nil, 0, fmt.Errorf("embed: request failed: %w", err)
 	}
@@ -434,7 +434,7 @@ func embedOpenAI[T floatElem](ctx context.Context, client *http.Client, hop fedh
 		req.Header.Set("Authorization", "Bearer "+apiKey)
 	}
 
-	resp, err := httpx.DoRetryOnce(client, req, body)
+	resp, err := httpx.DoRetryOnce(client, req, body, httpx.WireOpenAIEmbed)
 	if err != nil {
 		return nil, 0, fmt.Errorf("embed: request failed: %w", err)
 	}

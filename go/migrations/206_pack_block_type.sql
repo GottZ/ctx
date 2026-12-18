@@ -1,5 +1,5 @@
 -- =============================================================================
--- 204_pack_block_type.sql — block type 'pack': an imported foreign block an
+-- 206_pack_block_type.sql — block type 'pack': an imported foreign block an
 -- operator filed, recalled damped and framed untrusted, unclaimable by a
 -- client and pinned to its type by the mark
 -- Part of ctx by GottZ (https://github.com/GottZ/ctx)
@@ -8,7 +8,7 @@
 -- 136, 143 and 196) plus ONE trigger and ONE partial index on context_blocks,
 -- and a one-time rename of the six reserved pack_* keys in pre-existing rows
 -- (LEGACY ROWS below). No column is added. The file CAN write context_blocks
--- rows on an upgrade of an instance before migration 204: every row carrying one of the six
+-- rows on an upgrade of an instance before migration 206: every row carrying one of the six
 -- keys is a client legacy row and gets its keys renamed to legacy_pack_*.
 --
 -- WHY A TYPE: a pack is foreign text — runbooks, notes, procedures an operator
@@ -70,7 +70,7 @@
 -- untrusted_origin is recorded — which is correct, the block never stopped
 -- being foreign text.
 --
--- LEGACY ROWS. Before migration 204 a client
+-- LEGACY ROWS. Before migration 206 a client
 -- could write ANY metadata key, and the upstream metadata validation did not
 -- reserve "pack_" — so an existing block of an upstream instance can carry
 -- metadata.pack_name (or pack_uuid, pack_version, pack_id, pack_sha256,
@@ -83,7 +83,7 @@
 -- the trigger and re-adds each present value under the neutral key
 -- legacy_<key> (legacy_pack_name, legacy_pack_uuid, …, legacy_pack_manifest_
 -- sha256); every other metadata key stays, and the row's type is untouched.
--- On the supported chain this file runs before 205: pack_imports does not
+-- On the supported chain this file runs before 207: pack_imports does not
 -- exist yet, so no genuine imported pack block can be in the table and every
 -- row carrying one of the six keys is a legacy client row. The rename is a
 -- no-op on a second run (the reserved keys are already gone) and does not
@@ -96,7 +96,7 @@
 -- (live or archived — the unique index behind ON CONFLICT is partial on NOT
 -- is_archived) holds (category, title, scope). It runs on every fresh write
 -- whose scope has the import convention "<tenant-slug>:pack-<name>" (and is
--- skipped for every other scope), and before migration 204 its title test used
+-- skipped for every other scope), and before migration 206 its title test used
 -- the provenance probe's C-collated comparison, which the provenance index
 -- (predicate metadata ? 'provenance') cannot serve and the default-collation
 -- trigram GiST cannot serve either — so the probe read the category's rows.
@@ -178,7 +178,7 @@ DROP TRIGGER IF EXISTS trg_block_a_pack_type ON context_blocks;
 -- LEGACY ROWS: rename the six
 -- reserved pack_* keys to legacy_pack_* on pre-existing rows before the
 -- trigger is created. See the header, LEGACY ROWS. On the supported chain
--- pack_imports (205) does not exist yet, so every matching row is a legacy
+-- pack_imports (207) does not exist yet, so every matching row is a legacy
 -- client row; the six keys are gone after the first run, so a re-run updates
 -- 0 rows.
 DO $legacy$
@@ -208,7 +208,7 @@ BEGIN
                              'pack_manifest_sha256'];
     GET DIAGNOSTICS v_rows = ROW_COUNT;
     IF v_rows > 0 THEN
-        RAISE NOTICE 'migration 204: renamed the six reserved pack_* metadata keys to legacy_pack_* on % pre-existing block(s); no row became a pack block', v_rows;
+        RAISE NOTICE 'migration 206: renamed the six reserved pack_* metadata keys to legacy_pack_* on % pre-existing block(s); no row became a pack block', v_rows;
     END IF;
 END
 $legacy$;
@@ -239,7 +239,7 @@ END;
 $$;
 
 COMMENT ON FUNCTION context_blocks_pack_type() IS
-    'trg_block_a_pack_type (migration 204): a block whose metadata carries pack_name is of type pack — a re-type or an INSERT that would give it another type is forced back. The mark is written by the import path only. The a_ prefix orders it before trg_block_embed_excluded (176), so 176 computes embed_excluded on the forced type.';
+    'trg_block_a_pack_type (migration 206): a block whose metadata carries pack_name is of type pack — a re-type or an INSERT that would give it another type is forced back. The mark is written by the import path only. The a_ prefix orders it before trg_block_embed_excluded (176), so 176 computes embed_excluded on the forced type.';
 
 -- The old name of the unpublished draft may exist on a development database;
 -- drop it so the trigger fires under the new, earlier-sorting name only.
@@ -272,14 +272,14 @@ BEGIN
         IF v_kind = 'i' AND v_valid AND v_def = c_def THEN
             RETURN;                 -- usable, nothing to do
         END IF;
-        RAISE WARNING 'idx_context_pack_identity exists but is not the pack identity index of migration 204 (valid=%): %. Nothing built or dropped; until it is replaced the pack claim probe falls back to its default-collation form at the trigram cost. Runbook in the header of 204_pack_block_type.sql; the schema-contract manifest stays red until then.',
+        RAISE WARNING 'idx_context_pack_identity exists but is not the pack identity index of migration 206 (valid=%): %. Nothing built or dropped; until it is replaced the pack claim probe falls back to its default-collation form at the trigram cost. Runbook in the header of 206_pack_block_type.sql; the schema-contract manifest stays red until then.',
             COALESCE(v_valid, false), COALESCE(v_def, format('a relation of relkind %s, not an index', v_kind));
         RETURN;
     END IF;
 
     v_rows := ctx_migration_rows('public.context_blocks', inline_rows);
     IF v_rows >= inline_rows THEN
-        RAISE WARNING 'idx_context_pack_identity is missing at % rows: build it out of band (CREATE INDEX CONCURRENTLY, runbook in the header of 204_pack_block_type.sql). Until then the pack claim probe falls back to its default-collation form at the trigram cost; the schema-contract manifest stays red.',
+        RAISE WARNING 'idx_context_pack_identity is missing at % rows: build it out of band (CREATE INDEX CONCURRENTLY, runbook in the header of 206_pack_block_type.sql). Until then the pack claim probe falls back to its default-collation form at the trigram cost; the schema-contract manifest stays red.',
             v_rows;
         RETURN;
     END IF;

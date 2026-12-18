@@ -107,9 +107,52 @@ echo "[INFO]  Hooks dir:  $HOOKS_DIR"
 echo "==========================================================================="
 
 # ---------------------------------------------------------------------------
-# 1. Backup context_store database
+# 1. Backup context_store database — without the rows of the call archive
+#
+# context_call_archive (migration 204) holds the request and response bodies
+# of real model calls: prompts with the block content of every recorded
+# tenant. Its rows stay out of the rotating dumps; its definition stays in, so
+# a restore creates the table and its chunks empty. A hypertable keeps its
+# rows in chunk tables (_timescaledb_internal._hyper_<id>_<n>_chunk, and
+# <chunk>_compressed for a compressed one), not in the parent: the data of
+# the parent and of every table under the hypertable's chunk prefix is left
+# out. The prefix is a pattern, so a chunk created between this lookup and the
+# dump falls under it too. Before 204 there is no table and nothing is left
+# out. A failed lookup skips this run's dump (fail-closed): a dump without the
+# exclusions would carry the archive into the backups.
 # ---------------------------------------------------------------------------
-backup_dump context_store "$CONTEXT_DB_USER" "$CONTEXT_DB_PASSWORD" "$CONTEXT_DB"
+# One pg_dump argument per line; any schema, so that a search_path that does
+# not name the table's schema cannot turn the lookup into "no table".
+CALL_ARCHIVE_SQL="
+SELECT format('--exclude-table-data=%I.%I', n.nspname, c.relname)
+  FROM pg_catalog.pg_class c
+  JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+ WHERE c.relname = 'context_call_archive' AND c.relkind IN ('r', 'p')
+UNION ALL
+SELECT format('--exclude-table-data=%I.%I_*', h.associated_schema_name, h.associated_table_prefix)
+  FROM _timescaledb_catalog.hypertable h
+ WHERE h.table_name = 'context_call_archive'"
+
+if CALL_ARCHIVE_OUT=$(PGPASSWORD="$CONTEXT_DB_PASSWORD" docker exec -e PGPASSWORD "$CONTAINER" \
+        psql -X -A -t -q -v ON_ERROR_STOP=1 -U "$CONTEXT_DB_USER" -d "$CONTEXT_DB" \
+        -c "$CALL_ARCHIVE_SQL" 2>/dev/null); then
+    CALL_ARCHIVE_EXCLUDE=()
+    while IFS= read -r arg; do
+        if [[ -n "$arg" ]]; then
+            CALL_ARCHIVE_EXCLUDE+=("$arg")
+        fi
+    done <<< "$CALL_ARCHIVE_OUT"
+    if [[ ${#CALL_ARCHIVE_EXCLUDE[@]} -gt 0 ]]; then
+        echo ""
+        echo "[INFO]  context_store: leaving out the rows of the call archive (${CALL_ARCHIVE_EXCLUDE[*]})"
+    fi
+    backup_dump context_store "$CONTEXT_DB_USER" "$CONTEXT_DB_PASSWORD" "$CONTEXT_DB" \
+        "${CALL_ARCHIVE_EXCLUDE[@]}"
+else
+    echo ""
+    echo "[ERROR] context_store: call archive lookup failed — dump skipped (its rows must not reach a dump)"
+    ERRORS=$((ERRORS + 1))
+fi
 
 # ---------------------------------------------------------------------------
 # 2. Backup n8n database

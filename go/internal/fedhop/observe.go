@@ -20,12 +20,13 @@ import (
 type Observer interface {
 	// NotePeerInstance: the row answered with Ctx-Instance.
 	NotePeerInstance(backendID, instance string)
-	// MarkSelfLoop: the row leads back to this instance.
-	MarkSelfLoop(backendID string)
-	// NoteServed: the row answered a call with 2xx without naming this
-	// instance — it leads somewhere that serves (a self-loop mark of it is
-	// taken back).
-	NoteServed(backendID string)
+	// MarkSelfLoop: the row, under the configuration config the call was
+	// made with (Target.Config), leads back to this instance.
+	MarkSelfLoop(backendID, config string)
+	// NoteServed: the row answered a call made under config with 2xx
+	// without naming this instance — it leads somewhere that serves (a
+	// self-loop mark taken under that configuration is taken back).
+	NoteServed(backendID, config string)
 }
 
 // ErrEmbedSpaceMismatch: a row with a pinned embed space answered without
@@ -71,6 +72,8 @@ func observerFrom(ctx context.Context) Observer {
 //   - any other 2xx answer ⇒ NoteServed: the row leads somewhere that serves.
 //     The take-back reads the answer itself, so a 2xx that is the proof never
 //     takes itself back (the walker's success report does not touch the mark);
+//   - both carry t.Config, the row's configuration the call was made under:
+//     the observer applies them only while the row still has it;
 //   - a 2xx answer to a target with a pinned embed space that does not echo
 //     it in Ctx-Embed-Space ⇒ ErrEmbedSpaceMismatch (an error status is
 //     classified by its status, not here).
@@ -91,9 +94,9 @@ func Observe(ctx context.Context, t Target, status int, resp http.Header) error 
 		}
 		switch {
 		case self:
-			obs.MarkSelfLoop(t.BackendID)
+			obs.MarkSelfLoop(t.BackendID, t.Config)
 		case status >= 200 && status < 300:
-			obs.NoteServed(t.BackendID)
+			obs.NoteServed(t.BackendID, t.Config)
 		}
 	}
 	if t.EmbedSpace != "" && status >= 200 && status < 300 {

@@ -67,7 +67,7 @@ func InsertChunk(ctx context.Context, pool *pgxpool.Pool, sourceID string, chunk
 	sens, metadata, _ := ApplyWriteDetector(content, SensitivityWrite{}, metadata)
 	// The guard's keys are not the caller's (stripGuardKeys, issue #238); a
 	// rewrite of the chunk keeps the stored ones (keptGuardKeysSQL). The pack
-	// mark is the server's as well (stripPackKeys, migration 204).
+	// mark is the server's as well (stripPackKeys, migration 206).
 	metadata = stripPackKeys(stripGuardKeys(metadata))
 
 	insertCols := "category, tags, title, content, metadata, scope, source_id, chunk_index, lifecycle_state"

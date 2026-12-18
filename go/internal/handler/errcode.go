@@ -119,7 +119,7 @@ var (
 	// derived provenance object (I7/S3). 403 for the same reason.
 	classProvenanceProtected = rejectClass{http.StatusForbidden, "provenance_protected"}
 	// classPackProtected — the write would overwrite, delete, re-type or
-	// supersede a block carrying the pack mark (migration 204). 403 for the
+	// supersede a block carrying the pack mark (migration 206). 403 for the
 	// same reason: the payload is well-formed, the
 	// caller is simply not authorised for a block an operator imported.
 	classPackProtected = rejectClass{http.StatusForbidden, "pack_protected"}

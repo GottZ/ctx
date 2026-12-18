@@ -23,7 +23,7 @@ type entry struct {
 	// no third value — buildEntry rejects anything else, because entry has
 	// nowhere to put it (parsetag_test.go pins both halves).
 	Strict  bool   // parse:"strict" — malformed value is a boot abort
-	Guard   string // "" | "sensitivity-downgrade" — lowering needs a confirm flag (F3 §3.5) | "federation-ingress" (bool) — turning it on needs the registered federation ingress (F-W8)
+	Guard   string // "" | "sensitivity-downgrade" — lowering needs a confirm flag (F3 §3.5) | "federation-ingress" (bool) — turning it on needs the registered federation ingress (F-W8) | "toward-off" (bool) — a tenant may only switch it off past the _global value (#677)
 	Tenancy string // tenant-overridable | global-only — MT3-W2: may a tenant override this key on top of _global?
 	Scale   string // "" | "cosine": the value is a cosine (or cosine distance) of the serving embedding model's space (migration 202, cosine.go)
 
@@ -169,6 +169,22 @@ const shippedDefaultTag = "@shipped"
 // true without it (cmd/ctxd gatewayIngressAssert).
 const GuardFederationIngress = "federation-ingress"
 
+// GuardTowardOff is the guard of a tenant-overridable bool key that switches
+// something OFF when true (archive.opt_out, issue #677): a tenant-scope
+// write may set it to true; false only while the key's _global value is
+// false — a tenant-admin cannot undo the server-admin's "off" for every
+// tenant (handler/settings.go: 403).
+const GuardTowardOff = "toward-off"
+
+// guardNeedsBool lists the valid guard tags ("" for none) and whether the
+// guard needs a bool field.
+var guardNeedsBool = map[string]bool{
+	"":                      false,
+	"sensitivity-downgrade": false,
+	GuardFederationIngress:  true,
+	GuardTowardOff:          true,
+}
+
 func buildEntry(owner string, f reflect.StructField, key string, path []int) (entry, error) {
 	loc := fmt.Sprintf("%s.%s (%s)", owner, f.Name, key)
 
@@ -204,10 +220,10 @@ func buildEntry(owner string, f reflect.StructField, key string, path []int) (en
 		return entry{}, fmt.Errorf("%s: invalid parse tag %q", loc, parse)
 	}
 	guard := f.Tag.Get("guard")
-	if guard != "" && guard != "sensitivity-downgrade" && guard != GuardFederationIngress {
+	if _, ok := guardNeedsBool[guard]; !ok {
 		return entry{}, fmt.Errorf("%s: invalid guard tag %q", loc, guard)
 	}
-	if guard == GuardFederationIngress && f.Type != typBool {
+	if guardNeedsBool[guard] && f.Type != typBool {
 		return entry{}, fmt.Errorf("%s: guard %q needs a bool field, not %s", loc, guard, f.Type)
 	}
 	scale := f.Tag.Get("scale")

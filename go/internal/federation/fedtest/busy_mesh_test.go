@@ -325,8 +325,20 @@ func TestBusyMeshSelfRowLeavesTheChain(t *testing.T) {
 // cap on the ctx rows (`slots`, a duty for a ctx row with a background role)
 // ends the circle at the first instance it passes twice; (3) without one,
 // only the outermost attempt timeout (the disconnect cascade) ends it.
+//
+// The two bounded cases hold each request's end as well as its hops (#655,
+// point 8): every request ends — no transport error, no client deadline —
+// with the refusal for capacity of the busy mesh (429 with a Retry-After)
+// after at most the bound of proxied calls, and the first one, on a mesh
+// without busy hints, after at least one (its entry's group takes the free
+// ctx row before the busy engine; a later request may be refused at its
+// entry while a busy answer of the first still holds its rows). A request
+// refused before any proxy saw it, or one that died on the way, no longer
+// passes as a short one.
 func TestBusyMeshHeaderStrippingProxy(t *testing.T) {
-	run := func(t *testing.T, kind auth.ConsumerKind, ctxSlots int, opt Options) (int64, []sendResult, time.Duration) {
+	// run sends one request at a time to A, B and C: each request's answer,
+	// the proxied calls it caused on its own, and the longest it took.
+	run := func(t *testing.T, kind auth.ConsumerKind, ctxSlots int, opt Options) ([]sendResult, []int64, time.Duration) {
 		t.Helper()
 		var proxyHits []func() int64
 		via := func(m *Mesh, _, to *Instance) string {
@@ -343,38 +355,59 @@ func TestBusyMeshHeaderStrippingProxy(t *testing.T) {
 				}
 			}
 		}
-		// One request at a time: the hops each request causes on its own,
-		// and the longest any of them took.
+		proxied := func() int64 {
+			var n int64
+			for _, h := range proxyHits {
+				n += h()
+			}
+			return n
+		}
 		var res []sendResult
+		var hops []int64
 		var longest time.Duration
 		for k := 0; k < 3; k++ {
 			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-			start := time.Now()
+			start, before := time.Now(), proxied()
 			res = append(res, bm.m.SendCtx(ctx, bm.instances()[k], busyClient))
 			longest = max(longest, time.Since(start))
+			hops = append(hops, proxied()-before)
 			cancel()
 		}
-		var n int64
-		for _, h := range proxyHits {
-			n += h()
+		return res, hops, longest
+	}
+	// refusedAfterHops: every request ended with 429 and a Retry-After after
+	// at most most proxied calls of its own, the first after at least one.
+	refusedAfterHops := func(t *testing.T, res []sendResult, hops []int64, most int64) {
+		t.Helper()
+		for k, r := range res {
+			switch {
+			case r.err != nil:
+				t.Errorf("request %d did not end: %v", k, r.err)
+			case r.status != http.StatusTooManyRequests || r.retryAfter == "":
+				t.Errorf("request %d ended with %d (Retry-After %q), want the refusal for capacity: 429 with a Retry-After", k, r.status, r.retryAfter)
+			}
+			if hops[k] > most {
+				t.Errorf("request %d caused %d proxied calls, want at most %d", k, hops[k], most)
+			}
 		}
-		return n, res, longest
+		if hops[0] < 1 {
+			t.Error("the first request caused no proxied call: on a mesh without busy hints it never left its entry")
+		}
 	}
 	t.Run("peer keys: pathless peer is egress local", func(t *testing.T) {
-		hops, res, _ := run(t, auth.KindCtxPeer, 0, Options{})
-		t.Logf("peer keys behind stripping proxies: %d proxied hops for 3 requests, answers %+v", hops, res)
-		if hops > 3*3 {
-			t.Fatalf("%d proxied hops for 3 requests, want at most one per ctx row of the entry (3 each)", hops)
-		}
+		res, hops, _ := run(t, auth.KindCtxPeer, 0, Options{})
+		t.Logf("peer keys behind stripping proxies: proxied hops per request %v, answers %+v", hops, res)
+		// At most one per ctx row of the entry: the receiver serves a
+		// pathless peer egress local and hands it on nowhere.
+		refusedAfterHops(t, res, hops, 3)
 	})
 	t.Run("app keys with slots on the ctx rows", func(t *testing.T) {
-		hops, res, _ := run(t, auth.KindApp, 1, Options{})
-		t.Logf("app keys, slots 1 on every ctx row: %d proxied hops for 3 requests, answers %+v", hops, res)
+		res, hops, _ := run(t, auth.KindApp, 1, Options{})
+		t.Logf("app keys, slots 1 on every ctx row: proxied hops per request %v, answers %+v", hops, res)
 		// Each instance passes a request on over a row whose one slot it
-		// holds; the circle ends at the first instance it reaches twice.
-		if hops > 3*4 {
-			t.Fatalf("%d proxied hops for 3 requests: the slot cap did not end the circle (at most the 4 rows each)", hops)
-		}
+		// holds; the circle ends at the first instance it reaches twice —
+		// at most the 4 rows of the mesh.
+		refusedAfterHops(t, res, hops, 4)
 	})
 	t.Run("app keys without a cap: only the attempt timeout", func(t *testing.T) {
 		// Nothing in the headers bounds the circle: the count of proxied
@@ -388,8 +421,8 @@ func TestBusyMeshHeaderStrippingProxy(t *testing.T) {
 		// upstream_timeout), the later ones refused for capacity (429)
 		// while the circle's busy answers still mark the rows.
 		const attempt = time.Second
-		hops, res, longest := run(t, auth.KindApp, 0, Options{AttemptTimeout: attempt})
-		t.Logf("app keys, no cap, attempt timeout 1s: %d proxied hops for 3 requests in at most %v each, answers %+v", hops, longest, res)
+		res, hops, longest := run(t, auth.KindApp, 0, Options{AttemptTimeout: attempt})
+		t.Logf("app keys, no cap, attempt timeout 1s: proxied hops per request %v in at most %v each, answers %+v", hops, longest, res)
 		for k, r := range res {
 			switch {
 			case r.err != nil:

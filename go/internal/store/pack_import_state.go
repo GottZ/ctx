@@ -1,4 +1,4 @@
-// The server-side state of a ctx-pack/1 window import (migration 205,
+// The server-side state of a ctx-pack/1 window import (migration 207,
 //
 // `begin` accepts a manifest, decides the pack identity and writes one
 // pack_imports row; every `window` reads that row (which manifest, how many
@@ -48,7 +48,7 @@ func unmarshalManifest(raw []byte, out *[]packfmt.ManifestEntry) error {
 	return nil
 }
 
-// PackImport states (pack_imports.state, migration 205).
+// PackImport states (pack_imports.state, migration 207).
 const (
 	PackImportOpen     = "open"
 	PackImportComplete = "complete"
@@ -491,7 +491,7 @@ func packMarkVersionHash(ctx context.Context, q pgxdb.Rower, scope, uuid string)
 }
 
 // PackTypeRegistered reports whether the receiver instance has the `pack` block
-// type registered (migration 204, the `_global` row of context_block_types) —
+// type registered (migration 206, the `_global` row of context_block_types) —
 // the type-registration gate: without it begin must refuse 422 unknown_type before anything
 // is written.
 func PackTypeRegistered(ctx context.Context, q pgxdb.Rower) (bool, error) {

@@ -113,6 +113,8 @@ func confirmRecurrences(ctx context.Context, pool *pgxpool.Pool, r *Router, opts
 	// One series, one home among equal rows (balance.md §2.4), keyed on the
 	// source block like the decide series.
 	ctx = backends.WithAffinity(ctx, "dream-decide:"+source.ID)
+	// One group in the call archive (#677), like the nonce.
+	ctx = archiveSeries(ctx)
 	gates := r.writeGates()
 	links := make([]Link, 0, len(candidates))
 	for _, c := range candidates {

@@ -274,7 +274,7 @@ func (h *PackImportHandler) beginGates(ctx context.Context, ar *auth.AuthResult,
 		return store.SensitivityWrite{}, rej, nil
 	}
 	// The type-registration gate: the receiver must have the `pack` block type registered
-	// (migration 204) before a single block or import row is written. A pack
+	// (migration 206) before a single block or import row is written. A pack
 	// imported into an instance without the type would land as a type-less /
 	// untrusted row or be re-typed by the classifier — refusing 422
 	// unknown_type here is fail-closed and comes before dry-run too.
@@ -461,7 +461,7 @@ func (h *PackImportHandler) HandleWindow(w http.ResponseWriter, r *http.Request)
 		writeJSONReject(w, rej)
 		return
 	}
-	// The sensitivity is bound to begin (migration 205): a window that names
+	// The sensitivity is bound to begin (migration 207): a window that names
 	// another level is 409 import_state and writes nothing; a window that omits
 	// it takes the level begin stored — never the instance default. ONE stored
 	// level means the blocks of one import cannot silently drift to a different

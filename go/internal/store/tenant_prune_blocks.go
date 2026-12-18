@@ -174,7 +174,8 @@ func pruneBatchTx(ctx context.Context, tx pgx.Tx, tenantID string, scopes, block
 //     (ErrPurgeChildOutsideScope) — a purge names one scope and may refuse;
 //     an archive cascades nothing. Neither removes a row of another scope;
 //  4. the dream links that name a block of the closure, whatever their scope;
-//  5. the blocks — the cascade takes the rest of the closure.
+//  5. the blocks — the cascade takes the rest of the closure;
+//  6. the call archive's rows that show a block of the closure.
 //
 // It returns the blocks of step 1 (0 ends the pass).
 func pruneBlockBatch(ctx context.Context, tx pgx.Tx, tenantID string, scopes, blockScopes, held []string) (int64, error) {
@@ -209,6 +210,12 @@ func pruneBlockBatch(ctx context.Context, tx pgx.Tx, tenantID string, scopes, bl
 	}
 	tag, err := tx.Exec(ctx, pruneBlocksSQL, ids)
 	if err != nil {
+		return 0, err
+	}
+	// 6. the call archive's rows that show a block of the closure, whatever
+	// scope they name — a block moved in from another tenant's scope since
+	// it was recorded included (deleteArchiveOfBlocks).
+	if _, err := deleteArchiveOfBlocks(ctx, tx, closure); err != nil {
 		return 0, err
 	}
 	return tag.RowsAffected(), nil

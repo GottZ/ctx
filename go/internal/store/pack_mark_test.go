@@ -1,6 +1,6 @@
 package store
 
-// The pack mark's client-side half without a database (migration 204).
+// The pack mark's client-side half without a database (migration 206).
 // The end-to-end proof is
 // handler/pack_protected_integration_test.go, which drives the real write
 // surfaces; this file pins the two primitives they rest on so they stay
