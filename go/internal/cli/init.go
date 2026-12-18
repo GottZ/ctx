@@ -860,7 +860,7 @@ func modelHint(row backendRow, m *rowModel) string {
 	if m.Served != nil && !*m.Served {
 		h := fmt.Sprintf("%s (%s) does not serve %s", row.Name, row.BaseURL, m.Model)
 		if len(m.ServedModels) > 0 {
-			h += " — it serves: " + strings.Join(m.ServedModels, ", ")
+			h += " — it serves: " + sanitizeTerminal(strings.Join(m.ServedModels, ", "))
 		}
 		return h + fmt.Sprintf(". Point the row at the server of that model (`ctx backends update %s '{\"base_url\":\"…\"}'`) or name a served one in its model_map", row.ID)
 	}

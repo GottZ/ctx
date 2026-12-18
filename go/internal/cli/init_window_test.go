@@ -476,6 +476,21 @@ func TestProbeWindowCarriesTheRowsHeaders(t *testing.T) {
 	}
 }
 
+// #704 review, point D3: the model names a server lists reach the operator's
+// terminal in init's and the seed's lines; an escape sequence among them is
+// dropped there (sanitizeTerminal), the names stay readable.
+func TestServedModelNamesAreSanitizedForTheTerminal(t *testing.T) {
+	hostile := []string{"harrier\x1b[2J\x1b]0;owned\x07", "qwen3\u009b31m"}
+	gap := describeWindowGap("m", windowProbeAnswer{Window: windowAnswer{Reason: "not_listed", ServedModels: hostile}})
+	hint := modelHint(backendRow{Name: "chat-primary", ID: "id", BaseURL: "http://gpu:8000"},
+		&rowModel{Model: "m", Check: "error: bad_request", Served: new(bool), ServedModels: hostile})
+	for _, s := range []string{gap, hint} {
+		if strings.ContainsAny(s, "\x1b\x07\u009b") || !strings.Contains(s, "harrier[2J") || !strings.Contains(s, "qwen331m") {
+			t.Errorf("not sanitized for the terminal: %q", s)
+		}
+	}
+}
+
 // #704 review, point C: a row whose base URL answers 404 at its root (vLLM)
 // is reachable=false, but its model request was sent and answered. init names
 // the request — here a model the server does not serve — not a dead host.

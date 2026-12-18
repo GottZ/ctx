@@ -119,7 +119,9 @@ func describeWindowGap(model string, a windowProbeAnswer) string {
 		why = "it did not answer (" + w.Reason + ")"
 	}
 	if len(w.ServedModels) > 0 {
-		why += "; it serves: " + strings.Join(w.ServedModels, ", ")
+		// The names come from the model server: no escape sequence of theirs
+		// reaches the operator's terminal (#704 review).
+		why += "; it serves: " + sanitizeTerminal(strings.Join(w.ServedModels, ", "))
 	}
 	if w.Limit > 0 {
 		why += fmt.Sprintf("; the model allows up to %d tokens", w.Limit)
