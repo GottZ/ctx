@@ -2,9 +2,12 @@ package httpx
 
 import (
 	"context"
+	"errors"
 	"net"
 	"net/http"
+	"os"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -42,16 +45,22 @@ func guardedWithStandIn(t *testing.T, standIn string) *http.Client {
 	return c
 }
 
-// hostHasIPv6 reports whether this host can open an IPv6 socket at all. A
-// container without the address family fails every dial of [::1] with
-// "address family not supported by protocol", whoever dials.
-func hostHasIPv6() bool {
-	ln, err := net.Listen("tcp6", "[::]:0")
-	if err != nil {
-		return false
+// errControlReached ends the probe dial in its Control hook.
+var errControlReached = errors.New("control hook reached")
+
+// ipv6ControlProbe dials [::1] and reports nil when the dial gets as far as
+// the dialer's Control hook, the step where the guard judges the address, and
+// the dial's error when it does not. A container without the IPv6 address
+// family fails the socket call before that step ("address family not
+// supported by protocol"), so the guard is never asked. The probe stops in
+// the hook itself: nothing is bound or connected.
+func ipv6ControlProbe() error {
+	d := net.Dialer{Control: func(string, string, syscall.RawConn) error { return errControlReached }}
+	_, err := d.Dial("tcp6", "[::1]:1")
+	if errors.Is(err, errControlReached) {
+		return nil
 	}
-	_ = ln.Close()
-	return true
+	return err
 }
 
 func TestGuardedPoolRedirectToInternalAddress(t *testing.T) {
@@ -61,24 +70,39 @@ func TestGuardedPoolRedirectToInternalAddress(t *testing.T) {
 		"http://127.0.0.1:" + port + "/v1/chat/completions",
 		"http://localhost:" + port + "/v1/chat/completions",
 		"http://[::1]:" + port + "/v1/chat/completions",
+		// An IPv6 literal URL the dialer sends over IPv4 (the guard sees
+		// 127.0.0.1): it keeps an IPv6 literal in this test on a host without
+		// the IPv6 address family.
+		"http://[::ffff:127.0.0.1]:" + port + "/v1/chat/completions",
 		"http://169.254.169.254/latest/meta-data/",
 		"http://10.0.0.1/",
 	}
+	noIPv6 := ipv6ControlProbe()
 	for _, loc := range targets {
-		if strings.Contains(loc, "[::1]") && !hostHasIPv6() {
-			// Without the address family the kernel refuses the socket before
-			// the guard is asked, so layer 2 has no verdict to show here.
-			t.Logf("%s: left out, this host has no IPv6", loc)
-			continue
-		}
 		row := newRedirectSink(t, false, redirectTo(http.StatusTemporaryRedirect, loc))
 
 		// Layer 1, the production client: the hop leaves the row's origin
-		// and is not followed; the caller gets the 307 itself.
+		// and is not followed; the caller gets the 307 itself. It never
+		// dials the target, so it runs on every host.
 		c := guardedWithStandIn(t, row.addr())
 		code, err := postWithCredentials(t, c, "http://"+publicStandIn+"/v1/chat/completions")
 		if err != nil || code != http.StatusTemporaryRedirect {
 			t.Errorf("%s: status %d, err %v; want the 307 itself", loc, code, err)
+		}
+
+		if strings.Contains(loc, "[::1]") && noIPv6 != nil {
+			// Without the address family the kernel refuses the socket before
+			// the guard is asked, so layer 2 has no verdict to show here. The
+			// CI step runs without -v and would not print the log line.
+			if os.Getenv("CI") != "" {
+				t.Errorf("%s: a dial of [::1] does not reach the guard on this host (%v); on CI layer 2 must run for every target", loc, noIPv6)
+				continue
+			}
+			t.Logf("%s: layer 2 left out, a dial of [::1] does not reach the guard on this host: %v", loc, noIPv6)
+			if row.hits() != 1 {
+				t.Errorf("%s: the row's server saw %d requests, want 1 (layer 1 only)", loc, row.hits())
+			}
+			continue
 		}
 
 		// Layer 2, the same transport without the origin rule (a client
