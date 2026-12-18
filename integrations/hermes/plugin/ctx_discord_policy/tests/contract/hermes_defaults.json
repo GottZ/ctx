@@ -1,4 +1,4 @@
-{"refs": ["1c995639c1", "v0.23.2", "v1.0.4", "v1.0.5", "v1.0.6", "6e1207a8890b"],
+{"refs": ["1c995639c1", "v0.23.2", "v1.0.4", "v1.0.5", "v1.0.6", "6e1207a8890b", "ce0338f6e0d3"],
  "defaults": {
   "_config_version": [55, 53, 59],
   "agent.agent_cache.idle_ttl_secs": [3600],
@@ -603,7 +603,7 @@
   "lsp.enabled": [true],
   "lsp.exclude_roots": [[]],
   "lsp.idle_timeout": [600.0],
-  "lsp.install_strategy": ["auto"],
+  "lsp.install_strategy": ["auto", "manual"],
   "lsp.package_manager": ["npm"],
   "lsp.servers": [{}],
   "lsp.trusted_workspaces": [[]],
