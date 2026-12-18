@@ -141,7 +141,8 @@ adds keeps member profiles closed until it is classified. A profile passes only 
   C, ends the whole process on a document nested about 50 000 deep on Python 3.11 to 3.13) and expands YAML aliases,
   each without a bound of its own, so the check looks first: more than 10 000 entries under `skills/` (each path a
   link makes counted), `plugins/` and `weixin/accounts/` together, folders more than 32 deep or a loop of links under
-  `skills/`, a file Hermes reads whole that is larger than 1 MiB or such files over 32 MiB together, and YAML
+  `skills/`, a file Hermes reads whole that is larger than 1 MiB, a link from one into `/proc`, `/sys` or `/dev`, such
+  files over 32 MiB together, and YAML
   (`config.yaml`, the manifests under `plugins/`, a skill's frontmatter) nested more than 100 deep or whose aliases
   expand to more than 100 000 values are findings too (a real profile holds a few hundred entries and values). The
   same holds for every other folder Hermes' skill finder walks for the profile (`skills.external_dirs`, which is locked

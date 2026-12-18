@@ -73,12 +73,10 @@ fails its check only where it carries one of the above, also where an entry in `
 a key of a platform block that is not a reviewed setting, a platform the plugin did not count before, a
 `gateway.<name>` block under another case or name, `browser.cloud_provider: camofox`, a toolset of a feature that
 left Hermes' core, one of the `.env` names above, or anything Hermes counts as use of such a feature where it would
-install the plugin (the finding names it with what selects it). Remove it from the member profile and check again, before
-the restart; for a
-Google key Hermes picks by itself because no main provider is set, set `model.provider` to the main provider (not
-`auto`). If Hermes already installed
-such a plugin, remove its folder too (`hermes -p <profile> plugins remove <name>`). A profile Hermes creates passes, on
-Hermes main, 0.23.2 and 1.0.6 (executed).
+install the plugin (the finding names it with what selects it). Remove it from the member profile and check again,
+before the restart; for a Google key Hermes picks by itself because no main provider is set, set `model.provider` to
+the main provider (not `auto`). If Hermes already installed such a plugin, remove its folder too (`hermes -p <profile>
+plugins remove <name>`). A profile Hermes creates passes, on Hermes main, 0.23.2 and 1.0.6 (executed).
 
 ### Changed
 
@@ -134,27 +132,27 @@ Hermes main, 0.23.2 and 1.0.6 (executed).
   without a writer stalled its left-core reading, its toolset resolver (xAI credentials in `.env` and `auth.json`)
   and its skill finder, and with them the member-profile check, which runs before members' turns (executed on 1.0.5).
   The contract suite records every file the whole check opens and fails on one it does not look at first.
-- **What a member profile's home holds fails that profile, never the run.** On Python 3.11 a `skills/` tree deeper
-  than the interpreter's recursion limit ended the look at the home with RecursionError, outside the apply's handling
-  of one profile: the whole apply ended before the default profile's file took out the members of a paused server (the
-  review bot on PR #714; executed). Swept as a class: the look at the home needs no recursion and is bounded (10 000
-  entries under `skills/` with each path a link makes counted, `plugins/` and `weixin/accounts/` together; 32 folders
-  below `skills/`; a loop of links there is a finding, since Hermes 0.23.2 walks one without end, and from 1.0.4 on
-  Hermes walks links that fan out without end, executed); the same for every other folder Hermes' skill finder walks
-  for the profile (`skills.external_dirs`, locked anyway, held the check and an apply before). A file Hermes reads whole
-  that is larger than 1 MiB, such files over 32 MiB together, and YAML of `config.yaml`, of the manifests under
-  `plugins/` or of a skill's frontmatter whose aliases expand to more than 100 000 values (400 bytes of aliases took
-  Hermes' load of `config.yaml` 8.4 s, tenfold per level; a skill's frontmatter held Hermes' skill finder 20 s and
-  more, executed) or that is nested more than 100 deep (Hermes' YAML loader, written in C, ends the whole process on a
-  document nested 50 000 deep on Python 3.11 to 3.13, executed) are findings before Hermes is asked; the plugin's own
-  YAML readers hand no such document to that loader either. A `config.yaml` that holds itself through an alias ended
-  the whole apply with RecursionError on every interpreter, and `gateway.json` or `cron/jobs.json` nested too deep
-  ended the check: both are findings now. Whatever else fails while one profile is read or checked
-  fails that profile only: an apply leaves it unprepared and goes on to the default profile's removals, and `/policy`,
-  `status`, the settings page and the runtime hook get a failed check for it. A file name that is no UTF-8 is shown as
-  `\xNN` in findings: printed as it was, it ended the CLI under a UTF-8 locale such as `en_US.UTF-8` (executed). Only
-  an operator, or a process that can write the profile's home, can make any of these: a member's turn has no tool
-  that writes there.
+- **What a member profile's home holds fails that profile, never the run.** On Python 3.11 a `skills/` tree deeper than
+  the interpreter's recursion limit ended the look at the home with RecursionError, outside the apply's handling of one
+  profile: the whole apply ended before the default profile's file took out the members of a paused server (the review
+  bot on PR #714; executed). Swept as a class: the look at the home needs no recursion and is bounded (10 000 entries
+  under `skills/` with each path a link makes counted, `plugins/` and `weixin/accounts/` together; 32 folders below
+  `skills/`; a loop of links there is a finding, since Hermes 0.23.2 walks one without end, and from 1.0.4 on Hermes
+  walks links that fan out without end, executed); the same for every other folder Hermes' skill finder walks for the
+  profile (`skills.external_dirs`, locked anyway, held the check and an apply before). A file Hermes reads whole that is
+  larger than 1 MiB or that a link takes into `/proc`, `/sys` or `/dev`, such files over 32 MiB together, and YAML of
+  `config.yaml`, of the manifests under `plugins/` or of a skill's frontmatter whose aliases expand to more than 100 000
+  values (400 bytes of aliases took Hermes' load of `config.yaml` 8.4 s, tenfold per level; a skill's frontmatter held
+  Hermes' skill finder 20 s and more, executed) or that is nested more than 100 deep (Hermes' YAML loader, written in C,
+  ends the whole process on a document nested 50 000 deep on Python 3.11 to 3.13, executed) are findings before Hermes
+  is asked; the plugin's own YAML readers hand no such document to that loader either. A `config.yaml` that holds itself
+  through an alias ended the whole apply with RecursionError on every interpreter, and `gateway.json` or
+  `cron/jobs.json` nested too deep ended the check: both are findings now. Whatever else fails while one profile is read
+  or checked fails that profile only: an apply leaves it unprepared and goes on to the default profile's removals, and
+  `/policy`, `status`, the settings page and the runtime hook get a failed check for it. A file name that is no UTF-8 is
+  shown as `\xNN` in findings: printed as it was, it ended the CLI under a UTF-8 locale such as `en_US.UTF-8`
+  (executed). Only an operator, or a process that can write the profile's home, can make any of these: a member's turn
+  has no tool that writes there.
 - A feature that left Hermes' core selected by the member profile's own `platform_toolsets.discord` on disk
   (`[spotify]`): the finding now says to take the name out of that list by hand. Apply would replace the list, but the
   check reads the home as it is on disk, where Hermes would install the plugin at its next start (executed on 1.0.5:
