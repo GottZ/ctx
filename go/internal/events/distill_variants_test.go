@@ -10,16 +10,19 @@ import (
 	"os"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/dispatch"
 	"github.com/GottZ/ctx/internal/distillsource"
 	"github.com/GottZ/ctx/internal/promptguard"
 	"github.com/GottZ/ctx/internal/prompts"
+	"github.com/GottZ/ctx/internal/redact"
 )
 
 const dvNonce = "0123456789abcdef"
@@ -282,5 +285,61 @@ func TestDistillVariantCarriesTheBlockIDsOfItsPass(t *testing.T) {
 	}
 	if !slices.Contains(shown.blockIDs, dropped) {
 		t.Errorf("the body's ids %v lost %s", shown.blockIDs, dropped)
+	}
+}
+
+// TestDistillCutChunkStaysInItsRoom: a chunk the budget pass shortened is
+// rendered no longer than the room Assemble left it, truncation marker
+// included, so the rendered prompt stays at or below BudgetDistill — for the
+// body and for a variant with a longer system prompt (#633).
+func TestDistillCutChunkStaysInItsRoom(t *testing.T) {
+	items := dvItems(5, 4700)
+	system, user, shown, rep, err := distillBuildPromptWith(items, distillSystemPrompt, dvNonce)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v, builds := distillVariantPrompts(items, dvNonce, user, shown.blockIDs)
+	vb, ok := builds["source-language"]
+	if !ok || v.Users["source-language"] == "" {
+		t.Fatal("the source-language variant has no rendering of its own")
+	}
+	for _, c := range []struct {
+		name         string
+		system, user string
+		shown        distillShown
+		rep          promptguard.Report
+	}{
+		{"body", system, user, shown, rep},
+		{"source-language", v.Systems["source-language"], v.Users["source-language"], vb.shown, vb.rep},
+	} {
+		if !c.rep.Cut() || c.rep.Truncated == 0 {
+			t.Fatalf("%s: the budget pass shortened no chunk — the fixture measures nothing", c.name)
+		}
+		cut := 0
+		for i, it := range items {
+			text, ok := c.shown.text[distillChunkKey{block: strconv.Itoa(i + 1), chunk: it.Origin.ChunkIndex}]
+			if !ok || !strings.HasSuffix(text, redact.Truncated) {
+				continue
+			}
+			cut++
+			room := 0
+			for _, p := range c.rep.Parts {
+				if p.Priority == promptguard.PriorityContent && p.Ref == strconv.Itoa(i) {
+					room = utf8.RuneCountInString(p.Payload)
+				}
+			}
+			wrapped := utf8.RuneCountInString(promptguard.Wrap(dvNonce, distillWrapKind, text,
+				promptguard.Attr{Name: "block", Value: strconv.Itoa(i + 1)},
+				promptguard.Attr{Name: "chunk", Value: strconv.Itoa(it.Origin.ChunkIndex)}))
+			if wrapped > room {
+				t.Errorf("%s: cut chunk %d renders %d runes into a room of %d", c.name, i, wrapped, room)
+			}
+		}
+		if cut == 0 {
+			t.Fatalf("%s: no shown chunk carries the truncation marker", c.name)
+		}
+		if n := utf8.RuneCountInString(c.system) + utf8.RuneCountInString(c.user); n > promptguard.BudgetDistill {
+			t.Errorf("%s: the rendered prompt has %d runes, budget %d", c.name, n, promptguard.BudgetDistill)
+		}
 	}
 }
