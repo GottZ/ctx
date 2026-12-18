@@ -476,6 +476,43 @@ func TestProbeWindowCarriesTheRowsHeaders(t *testing.T) {
 	}
 }
 
+// #704 review, point D4: a chat row without a window on a server that has no
+// window endpoint (404 on /v1/models and /props) is asked its window by hand,
+// without a default, as a first seed asks it — before, init named the row and
+// left the repair to `ctx backends update`. A server that does not answer at
+// all is still not asked (its probe names that).
+func TestInitBackendsStepAsksAWindowWhereTheEndpointsAreMissing(t *testing.T) {
+	rows := func() []map[string]any {
+		return []map[string]any{
+			{"id": "id-chat", "name": "chat-primary", "scope": "_global", "enabled": true, "protocol": "openai",
+				"base_url": "http://gpu:8000", "roles": []string{"synthesis", "chat"}},
+			{"id": "id-embed", "name": "embed-primary", "scope": "_global", "enabled": true,
+				"base_url": "http://gpu:8000", "roles": []string{"embed"}},
+		}
+	}
+	m := newInitMock(t, serverAdmin, rows())
+	m.reachable["id-chat"], m.reachable["id-embed"] = true, true
+	m.window = map[string]any{"tokens": 0, "reason": "http_status_404"}
+	var questions []string
+	ask := backendsAsk{line: func(q string) string { questions = append(questions, q); return "16384" }}
+	var outcome backendsOutcome
+	out := captureStdout(t, func() { outcome = runBackendsStep(m.client(), ask) })
+	if outcome != backendsServing || len(m.updates) != 1 || numberOf(m.updates[0]["data"].(map[string]any)["num_ctx"]) != 16384 {
+		t.Fatalf("outcome %v, updates %v:\n%s", outcome, m.updates, out)
+	}
+	if len(questions) != 1 || strings.Contains(questions[0], "[") || !strings.Contains(out, "no endpoint that names a window") {
+		t.Errorf("want one question without a default and the reason named; questions %q:\n%s", questions, out)
+	}
+
+	dead := newInitMock(t, serverAdmin, rows())
+	dead.reachable["id-embed"] = true
+	ask2, _ := scriptedAsk([]string{"16384"}, "")
+	_ = captureStdout(t, func() { outcome = runBackendsStep(dead.client(), ask2) })
+	if len(dead.updates) != 0 {
+		t.Errorf("an unreachable server's row is not repaired by hand: %v", dead.updates)
+	}
+}
+
 // #704 review, point D3: the model names a server lists reach the operator's
 // terminal in init's and the seed's lines; an escape sequence among them is
 // dropped there (sanitizeTerminal), the names stay readable.

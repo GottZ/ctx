@@ -113,6 +113,8 @@ func describeWindowGap(model string, a windowProbeAnswer) string {
 		why = "it answers, but names no window for " + model
 	case "no_discovery":
 		why = "this protocol has no window discovery"
+	case windowEndpointsMissing:
+		why = "it has no endpoint that names a window (404)"
 	case "":
 		why = "it named none for " + model
 	default:
@@ -128,6 +130,11 @@ func describeWindowGap(model string, a windowProbeAnswer) string {
 	}
 	return why
 }
+
+// windowEndpointsMissing is the window reason of a server that answers 404
+// where the window is read (/v1/models and /props on the openai wire): it
+// serves no discovery, which says nothing about whether it serves the model.
+const windowEndpointsMissing = "http_status_404"
 
 // windowSettled reports whether a chat row needs no window from the
 // operator: it declares one, its class resolves one per request (openrouter
@@ -192,10 +199,13 @@ func declareChatWindow(c *Client, ask backendsAsk, row backendRow) bool {
 	switch {
 	case windowSettled(0, row.ProviderClass, a.Window.Fallback):
 		return true
-	case a.Window.Tokens == 0 && a.Window.Reason != "no_field" && a.Window.Reason != "not_listed" && a.Window.Reason != "no_discovery":
+	case a.Window.Tokens == 0 && a.Window.Reason != "no_field" && a.Window.Reason != "not_listed" &&
+		a.Window.Reason != "no_discovery" && a.Window.Reason != windowEndpointsMissing:
 		// The server did not answer about the model (unreachable, a model it
 		// does not serve or cannot load): the probe after this names that, and
-		// a window for a row that answers nothing is no repair.
+		// a window for a row that answers nothing is no repair. A server
+		// without the endpoints that name a window (404) is asked by hand,
+		// as a first seed asks it (#704 review).
 		return false
 	}
 	model := a.Model
