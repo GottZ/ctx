@@ -33,6 +33,7 @@ classification was checked against (``tests/contract/hermes_defaults.json``: Her
 
 from __future__ import annotations
 
+import ast
 import re
 from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Iterable, Mapping, Optional
@@ -245,20 +246,43 @@ LEFT_CORE_TOOLSETS: dict[str, str] = {
 _NAME_PART = re.compile(r"[A-Za-z0-9_.-]+")
 
 
-def _toolset_names(value: Any) -> list[str]:
-    """The names a saved toolset list holds: a YAML list, or for text (older builds saved a list as its literal,
-    ``hermes_cli/toolset_validation.py:parse_platform_toolsets_value``) every name-like part of it (fail closed)."""
+def _toolset_names(value: Any) -> Optional[list[str]]:
+    """The names a saved toolset list holds as Hermes reads them, and more (fail closed): a YAML list as it is; text
+    as Hermes reads a list older builds saved as its literal (``hermes_cli/toolset_validation.py:
+    parse_platform_toolsets_value``, 1.0.4 to main: text starting with ``[``, read by ``ast.literal_eval`` with its
+    escapes and adjacent literals joined, ``'["spot" "ify"]'`` is ``spotify``; 0.23.2 reads no text), together with
+    every name-like part of the text, so that a reader that takes the text another way still finds a name. None for
+    text starting with ``[`` that Hermes' parser fails on with anything but the ``ValueError`` or ``SyntaxError`` it
+    turns into "no list" (a literal nested too deep): what Hermes makes of it cannot be known, and the value is
+    refused as a whole."""
     if isinstance(value, (list, tuple)):
         return [str(v) for v in value]
-    return _NAME_PART.findall(value) if isinstance(value, str) else []
+    if not isinstance(value, str):
+        return []
+    names = _NAME_PART.findall(value)
+    text = value.strip()
+    if text.startswith("["):
+        try:
+            parsed = ast.literal_eval(text)
+        except (ValueError, SyntaxError):
+            parsed = None                       # Hermes reads no list there
+        except Exception:                       # RecursionError, MemoryError, ...: Hermes' parser raises too
+            return None
+        if isinstance(parsed, list):
+            names += [str(item) for item in parsed]
+    return names
 
 
 def _left_core_toolsets(path: Path_, value: Any, _ctx: Context) -> Optional[str]:
     # hermes_cli/left_core_migration/homes.py:_toolset_listed; feature_use.py:spotify_in_use;
     # platform_use.py:homeassistant_in_use, platform_in_use
     row = path[1] if len(path) > 1 and path[0] == "platform_toolsets" else None
-    hit = sorted({n for n in (_text(v) for v in _toolset_names(value))
-                  if n in LEFT_CORE_TOOLSETS and LEFT_CORE_TOOLSETS[n] != row})
+    names = _toolset_names(value)
+    if names is None:
+        return ("is text Hermes' toolset parser cannot take apart (a list literal it fails on): whether it names a "
+                "toolset of a feature that left Hermes' core, whose plugin Hermes then installs into the profile by "
+                "itself, cannot be known; write it as a YAML list")
+    hit = sorted({n for n in (_text(v) for v in names) if n in LEFT_CORE_TOOLSETS and LEFT_CORE_TOOLSETS[n] != row})
     return f"names {', '.join(hit)}: {_INSTALLS}" if hit else None
 
 

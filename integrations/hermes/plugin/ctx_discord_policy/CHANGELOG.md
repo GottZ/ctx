@@ -80,6 +80,13 @@ Hermes main, 0.23.2 and 1.0.6 (executed).
   reader of the check: the platform names, the `.env` names the plugin declares (locked) and the adapters a member
   profile may enable. Two of them read `plugin.yaml` only, so the `.env` names of a plugin with a `plugin.yml` would
   not have been locked; no Hermes release ships one today (0.23.2, 1.0.4 to 1.0.6, main).
+- Where Hermes cannot say what it would install into a member profile, the finding says why: its left-core migration
+  does not fit this plugin version (a name or signature the plugin reads is missing or changed), or it failed reading
+  the home. The log has the exception with its traceback, once per process and cause. The profile still fails.
+- A toolset list saved as text (`platform_toolsets.<platform>`, `toolsets`) is read as Hermes reads it, a Python
+  literal with adjacent literals joined and escapes decoded, together with every name-like part of the text:
+  `'["spot" "ify"]'` names Spotify. Text Hermes' parser fails on otherwise than with "no list" is refused as a whole.
+  Before, the key's rule found only the name-like parts; Hermes' own reading of the home refused the profile anyway.
 - The check reads four more names outside Hermes' published plugin API, all from `hermes_cli.left_core_migration`:
   `LEFT_CORE`, `feature_in_use`, `retired_platform_keys`, and its installer module `migrate` (the records it reads
   before it installs); the README lists them.

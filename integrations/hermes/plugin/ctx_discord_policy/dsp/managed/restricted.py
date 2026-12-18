@@ -77,8 +77,10 @@ from __future__ import annotations
 
 import copy
 import json
+import logging
 import os
 import re
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable, Optional
@@ -86,6 +88,8 @@ from typing import Any, Iterable, Optional
 from .. import hermes_api
 from . import allowed, workspace
 from .desired import ALLOWED_TOOLSETS, MEMBER_TOOLSETS, NO_MCP, PLUGIN, TOOLSETS_OFF_KEY
+
+logger = logging.getLogger("ctx_discord_policy")
 
 
 @dataclass(frozen=True)
@@ -542,15 +546,41 @@ def left_core_problems(home: Path) -> list[str]:
     for every served profile at gateway start, before any check of the plugin runs, and a member's turn runs code,
     hooks and tools no operator moved there (and the profile fails its check from then on). The home as it is on disk:
     what the plugin writes into config.yaml never selects such a feature and never changes those records."""
-    found = hermes_api.left_core_installs(home)
-    if found is None:
-        return ["Hermes cannot say whether it installs a plugin into the profile by itself (its left-core migration "
-                "failed to read the home): what a member's turn would run cannot be known"]
+    try:
+        found = hermes_api.left_core_installs(home)
+    except hermes_api.LeftCoreUnknown as exc:
+        _log_left_core_unknown(exc)
+        cause = type(exc.cause).__name__
+        if exc.api:
+            return [f"Hermes cannot say whether it installs a plugin into the profile by itself: its left-core "
+                    f"migration does not fit this version of the plugin ({cause}: a name the plugin reads is missing "
+                    "or changed; update the plugin, the log has the details): what a member's turn would run cannot "
+                    "be known"]
+        return [f"Hermes cannot say whether it installs a plugin into the profile by itself: its left-core migration "
+                f"failed reading the profile's home ({cause}; the log has the details): what a member's turn would "
+                "run cannot be known"]
     return [f"Hermes counts the profile as using {label}, which left its core, and its config.yaml does not rule out "
             f"the install: at the next agent or gateway start Hermes installs the '{plugin}' plugin into the profile by "
             f"itself (hermes_cli/left_core_migration), code and tools no operator moved there; take out what selects it"
             + (f" ({LEFT_CORE_HINTS[plugin]})" if plugin in LEFT_CORE_HINTS else "")
             for plugin, label in found]
+
+
+_LEFT_CORE_LOGGED: set[tuple[bool, str, str]] = set()
+_LEFT_CORE_LOCK = threading.Lock()
+
+
+def _log_left_core_unknown(exc: hermes_api.LeftCoreUnknown) -> None:
+    """Log the failure behind a finding of :func:`left_core_problems` with its traceback, once per process, cause and
+    message: the check runs for every member profile at least every few seconds, and the finding repeats it."""
+    key = (exc.api, type(exc.cause).__name__, str(exc.cause)[:200])
+    with _LEFT_CORE_LOCK:
+        if key in _LEFT_CORE_LOGGED:
+            return
+        _LEFT_CORE_LOGGED.add(key)
+    logger.error("ctx_discord_policy: %s: Hermes' left-core migration cannot say what it would install into a member "
+                 "profile", "this plugin version does not fit it" if exc.api else "it failed reading the home",
+                 exc_info=exc.cause)
 
 
 # How the README installs the plugin into a profile; a finding names it with the profile's name.

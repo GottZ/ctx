@@ -1513,7 +1513,6 @@ def test_an_env_name_hermes_takes_as_a_platforms_is_locked_whatever_its_own_list
     ([("spotify", "Spotify")], "auth.json"),
     ([("google", "Google (Gemini & Google AI Ultra)")], "set model.provider"),
     ([("someone-new", "Something New")], "'someone-new' plugin"),
-    (None, "cannot say whether it installs a plugin"),
 ])
 def test_a_feature_that_left_hermes_core_whose_plugin_hermes_would_install_is_a_problem(world, monkeypatch, found,
                                                                                         needle):
@@ -1631,9 +1630,7 @@ def test_hermes_records_that_cannot_be_read_as_its_installer_reads_them_rule_not
     assert sorted(p for p, _ in hermes_api.left_core_installs(tmp_path)) == sorted(expected)
 
 
-def test_hermes_left_core_reading_that_fails_is_unknown_not_unused(monkeypatch, tmp_path):
-    """``hermes_api.left_core_installs``: the rows Hermes counts as used, ``[]`` where this Hermes has no left-core
-    mechanism, None where its predicate fails (the check then reports that it cannot know)."""
+def _left_core_module(monkeypatch):
     module = types.ModuleType("hermes_cli.left_core_migration")
     module.LEFT_CORE = (types.SimpleNamespace(plugin="camofox", label="Camofox"),
                         types.SimpleNamespace(plugin="spotify", label="Spotify"))
@@ -1642,16 +1639,66 @@ def test_hermes_left_core_reading_that_fails_is_unknown_not_unused(monkeypatch, 
     package.__path__ = []
     monkeypatch.setitem(sys.modules, "hermes_cli", sys.modules.get("hermes_cli") or package)
     monkeypatch.setitem(sys.modules, "hermes_cli.left_core_migration", module)
+    return module
+
+
+def _unknown(home) -> hermes_api.LeftCoreUnknown:
+    with pytest.raises(hermes_api.LeftCoreUnknown) as caught:
+        hermes_api.left_core_installs(home)
+    return caught.value
+
+
+def test_hermes_left_core_reading_that_fails_is_unknown_not_unused_and_says_why(monkeypatch, tmp_path):
+    """``hermes_api.left_core_installs``: the rows Hermes counts as used, ``[]`` where this Hermes has no left-core
+    mechanism, and :class:`LeftCoreUnknown` where it has one and cannot answer: ``api`` for a name it lacks, a
+    predicate of another signature, a row without its fields; not for a predicate that raises reading the home."""
+    module = _left_core_module(monkeypatch)
     assert hermes_api.left_core_installs(tmp_path) == [("camofox", "Camofox")]
 
     def fails(row, home, process_env=False):
         raise RuntimeError("unreadable")
     module.feature_in_use = fails
-    assert hermes_api.left_core_installs(tmp_path) is None
+    assert not _unknown(tmp_path).api and isinstance(_unknown(tmp_path).cause, RuntimeError)
+    module.feature_in_use = lambda row, home: True                               # another signature
+    assert _unknown(tmp_path).api
+    module.feature_in_use = lambda row, home, process_env=False: True
+    module.LEFT_CORE = (types.SimpleNamespace(label="no plugin field"),)          # a row of another shape
+    assert _unknown(tmp_path).api
     del module.feature_in_use                                                     # the module without the name
-    assert hermes_api.left_core_installs(tmp_path) is None
+    assert _unknown(tmp_path).api and isinstance(_unknown(tmp_path).cause, ImportError)
     monkeypatch.setitem(sys.modules, "hermes_cli.left_core_migration", None)        # no such module
     assert hermes_api.left_core_installs(tmp_path) == []
+
+
+@pytest.mark.parametrize("break_it, needle", [
+    ("missing_name", "does not fit this version of the plugin (ImportError"),
+    ("other_signature", "does not fit this version of the plugin (TypeError"),
+    ("predicate_raises", "failed reading the profile's home (OSError"),
+])
+def test_a_left_core_migration_that_cannot_answer_is_a_finding_that_names_the_cause_and_is_logged_once(
+        monkeypatch, tmp_path, caplog, break_it, needle):
+    """N1 of PR #714's review: the finding tells a Hermes whose API does not fit this plugin version from one that
+    failed reading the home, and the exception is logged with its traceback once per process and cause, not at every
+    check (red before: one text for both, "failed to read the home", and nothing logged)."""
+    import logging
+
+    module = _left_core_module(monkeypatch)
+    if break_it == "missing_name":
+        del module.feature_in_use
+    elif break_it == "other_signature":
+        module.feature_in_use = lambda row, home: True
+    else:
+        def fails(row, home, process_env=False):
+            raise OSError("permission denied")
+        module.feature_in_use = fails
+    monkeypatch.setattr(restricted, "_LEFT_CORE_LOGGED", set(), raising=False)
+    caplog.set_level(logging.ERROR, logger="ctx_discord_policy")
+    for _ in range(3):                                                           # three checks
+        problems = restricted.left_core_problems(tmp_path)
+        assert len(problems) == 1 and needle in problems[0], problems
+        assert "cannot say whether it installs a plugin" in problems[0]
+    logged = [r for r in caplog.records if "left-core migration cannot say" in r.getMessage()]
+    assert len(logged) == 1 and logged[0].exc_info is not None, logged
 
 
 def test_a_shipped_platform_plugin_with_a_plugin_yml_manifest_counts_in_every_reader_as_hermes_reads_it(monkeypatch,

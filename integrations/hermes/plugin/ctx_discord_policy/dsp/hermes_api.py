@@ -602,31 +602,58 @@ def _catalog_platform_default_env(folder: Path) -> frozenset[str]:
     return frozenset(names)
 
 
-def left_core_installs(home: Path) -> Optional[list[tuple[str, str]]]:
+class LeftCoreUnknown(RuntimeError):
+    """Hermes has a left-core migration and :func:`left_core_installs` cannot say what it would install into a home:
+    ``api`` where this plugin version does not fit that Hermes (a name it imports is missing, the predicate's
+    signature differs, a row lacks its fields, or the module does not import), else Hermes' own predicate failed
+    reading the home. ``cause`` is the exception (for the log; the finding names its type only)."""
+
+    def __init__(self, api: bool, cause: BaseException) -> None:
+        super().__init__(f"{type(cause).__name__}: {cause}")
+        self.api = api
+        self.cause = cause
+
+
+def left_core_installs(home: Path) -> list[tuple[str, str]]:
     """``(plugin, label)`` of every feature that left Hermes' core whose catalog plugin Hermes would install into the
     profile whose home is ``home`` by itself: one Hermes counts the profile as using
     (``hermes_cli.left_core_migration.feature_in_use``, read-only, the home's files only, never the process
     environment) where Hermes' own records in the home do not rule the install out (:func:`_left_core_ruled_out`).
     Hermes installs such a plugin at the next agent start there (``agent/agent_init.py:_load_tools``, also in a
     member's routed turn) and for every served profile at gateway start (``gateway/run_startup.py:
-    recover_left_core_in``). ``[]`` where this Hermes has no such mechanism (or no Hermes); None where it has one and
-    cannot answer."""
+    recover_left_core_in``). ``[]`` where this Hermes has no such mechanism (or no Hermes). Raises
+    :class:`LeftCoreUnknown` where it has one and cannot answer, by cause."""
     try:
         from hermes_cli.left_core_migration import LEFT_CORE, feature_in_use
     except ModuleNotFoundError as exc:
         # only the module itself missing means this Hermes has no such mechanism; a name it lacks, or an import of its
         # own that fails, is a Hermes that has one and cannot answer
-        return [] if exc.name in ("hermes_cli", "hermes_cli.left_core_migration") else None
-    except Exception:
-        return None
+        if exc.name in ("hermes_cli", "hermes_cli.left_core_migration"):
+            return []
+        raise LeftCoreUnknown(True, exc) from exc
+    except Exception as exc:
+        raise LeftCoreUnknown(True, exc) from exc
+    try:
+        rows = [(row, str(row.plugin), str(getattr(row, "label", "") or row.plugin)) for row in LEFT_CORE]
+        try:
+            import inspect
+
+            signature: Any = inspect.signature(feature_in_use)
+        except (TypeError, ValueError):       # no signature to read (a builtin): the call itself says
+            signature = None
+        if signature is not None and rows:
+            signature.bind(rows[0][0], Path(home), process_env=False)
+    except Exception as exc:
+        raise LeftCoreUnknown(True, exc) from exc
     ruled_out = _left_core_ruled_out(Path(home))
     found: set[tuple[str, str]] = set()
-    try:
-        for row in LEFT_CORE:
-            if feature_in_use(row, Path(home), process_env=False) and not ruled_out(row):
-                found.add((str(row.plugin), str(getattr(row, "label", "") or row.plugin)))
-    except Exception:
-        return None
+    for row, plugin, label in rows:
+        try:
+            used = feature_in_use(row, Path(home), process_env=False)
+        except Exception as exc:
+            raise LeftCoreUnknown(False, exc) from exc
+        if used and not ruled_out(row):
+            found.add((plugin, label))
     return sorted(found)
 
 

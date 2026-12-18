@@ -212,6 +212,34 @@ def test_red_what_hermes_counts_as_use_of_a_feature_that_left_its_core_is_refuse
     assert any(f"'{plugin}' plugin" in p for p in result.problems), result.problems
 
 
+SPOTIFY_TEXTS = ['["spot" "ify"]', r'["\x73potify"]', r'["\u0073potify"]']
+
+
+@pytest.mark.parametrize("text", SPOTIFY_TEXTS, ids=["adjacent_literals", "hex_escape", "unicode_escape"])
+def test_red_a_toolset_list_saved_as_text_names_spotify_as_hermes_reads_it_and_the_key_is_refused(
+        hermes, tmp_path, monkeypatch, text):
+    """``platform_toolsets.telegram`` saved as text: Hermes parses it as a Python literal
+    (``hermes_cli/toolset_validation.py:parse_platform_toolsets_value``), joins adjacent literals and decodes escapes,
+    and counts Spotify as selected (``spotify_in_use``). The allowlist's rule for the key reads it the same way and
+    refuses it, whatever the operator allows (red before: it found the name-like parts only, "spot", "ify",
+    "x73potify", and the key passed; only Hermes' own reading of the home caught it)."""
+    _test_home(tmp_path, monkeypatch)
+    w = build_world(hermes, tmp_path, monkeypatch)
+    rows = _rows()
+    if "spotify" not in rows:
+        pytest.skip("spotify has not left this Hermes' core")
+    _edit_member_config(w, lambda doc: doc.setdefault("platform_toolsets", {}).update(telegram=text))
+    try:
+        from hermes_cli.toolset_validation import parse_platform_toolsets_value
+    except ImportError:
+        parse_platform_toolsets_value = None
+    if parse_platform_toolsets_value is not None:                        # 1.0.4 and newer read a list from text
+        assert "spotify" in parse_platform_toolsets_value(text)
+        assert "spotify" in _in_use(_home(w))                           # Hermes counts Spotify as selected
+    result = _check(w, ["platform_toolsets.telegram", "platform_toolsets"])
+    assert ("platform_toolsets.telegram", "locked") in {(f.path, f.kind) for f in result.findings}, result.problems
+
+
 def test_red_camofox_selected_in_a_home_from_before_the_split_is_one_hermes_installs_the_plugin_into(
         hermes, tmp_path, monkeypatch):
     """Camofox left core at config version 52: Hermes installs its plugin into a home stamped below that, or without a

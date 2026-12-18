@@ -880,6 +880,38 @@ def test_a_toolset_hermes_reads_as_use_of_a_left_core_feature_is_refused(name, r
         assert findings(base(platform_toolsets={row: [name]}), context=CTX) == []     # its own platform's row
 
 
+# Text Hermes reads as a list of toolsets (hermes_cli/toolset_validation.py:parse_platform_toolsets_value, 1.0.4 to
+# main: ast.literal_eval of text starting with "["): adjacent literals are joined, escapes decoded.
+SPOTIFY_AS_HERMES_READS_IT = ['["spot" "ify"]', r'["\x73potify"]', r'["\u0073potify"]', "['spot' 'ify', 'web']",
+                              '[u"spotify"]', '["""spotify"""]']
+
+
+@pytest.mark.parametrize("text", SPOTIFY_AS_HERMES_READS_IT)
+def test_a_toolset_list_saved_as_text_is_read_as_hermes_reads_it(text):
+    """Hermes counts ``platform_toolsets.telegram: '["spot" "ify"]'`` (and the escaped spellings) as Spotify selected,
+    use of a feature that left its core; the check reads the text the same way and refuses it, whatever the operator
+    allows (red before: the name-like parts were "spot" and "ify", "x73potify", "u0073potify": no finding)."""
+    import ast
+
+    assert "spotify" in ast.literal_eval(text)                  # what Hermes' parser reads
+    config = base(platform_toolsets={"telegram": text})
+    found = findings(config, context=CTX, unlocked=["platform_toolsets.telegram", "platform_toolsets"])
+    assert paths(found) == [("platform_toolsets.telegram", LOCKED)] and "spotify" in found[0].text, found
+
+
+@pytest.mark.parametrize("text, refused", [
+    ('["web", "notify"]', False),                               # no name of such a toolset
+    ("spotify", True),                                          # Hermes reads no list; every name-like part counts
+    ('["spotify"', True),                                       # no literal Hermes parses; the name-like parts count
+    ("[" * 1000 + "]" * 1000, False),                           # too deep: Hermes' parser reads no list, no name
+    ("[" + "-" * 100000 + "1]", True),                          # Hermes' parser raises (MemoryError): refused whole
+])
+def test_toolset_text_hermes_reads_no_list_from_is_read_fail_closed(text, refused):
+    found = findings(base(platform_toolsets={"telegram": text}), context=CTX,
+                     unlocked=["platform_toolsets.telegram", "platform_toolsets"])
+    assert paths(found) == ([("platform_toolsets.telegram", LOCKED)] if refused else []), found
+
+
 def test_toolsets_that_are_no_left_core_feature_pass():
     assert dict(LEFT_CORE_TOOLSET_ROWS) == allowed.LEFT_CORE_TOOLSETS
     assert findings(base(platform_toolsets={"telegram": ["web", "terminal"]}, toolsets=["web"]), context=CTX) == []
