@@ -44,13 +44,25 @@ type windowProbeAnswer struct {
 	Window  windowAnswer `json:"window"`
 }
 
+// windowProbeRefusal is the server's refusal of the window probe itself: a
+// 400 with the reason backend-create gives the same row (B24 — a ctx model key
+// on a plain http:// base_url without confirm_plaintext_credential). Nothing
+// was sent to the row's server, and a window given by hand does not get past
+// it: the create refuses the row the same way.
+type windowProbeRefusal struct{ reason string }
+
+func (e windowProbeRefusal) Error() string { return e.reason }
+
 // probeWindow asks the server for the window of a chat row: id names a pool
 // row, otherwise spec is the unsaved row (the backend-create payload). The
 // row's server is asked by ctxd, not by this CLI — the base URL is the one the
-// server reaches (`localhost` there is the ctx container).
+// server reaches (`localhost` there is the ctx container). The operator's
+// confirm of a plaintext model key goes along where the payload carries it,
+// so the probe and the create judge the key alike.
 func probeWindow(c *Client, id string, spec map[string]any) (windowProbeAnswer, error) {
 	data := map[string]any{"probe": "window"}
-	for _, k := range []string{"base_url", "protocol", "provider_class", "model_map", "api_key_ref", "scope", "name"} {
+	for _, k := range []string{"base_url", "protocol", "provider_class", "model_map", "api_key_ref", "scope", "name",
+		"confirm_plaintext_credential"} {
 		if v, ok := spec[k]; ok {
 			data[k] = v
 		}
@@ -59,13 +71,16 @@ func probeWindow(c *Client, id string, spec map[string]any) (windowProbeAnswer, 
 	if id != "" {
 		body["id"] = id
 	}
-	resp, _, err := c.Do(http.MethodPost, "/api/manage", body)
+	resp, status, err := c.Do(http.MethodPost, "/api/manage", body)
 	if err != nil {
 		return windowProbeAnswer{}, err
 	}
 	if err := checkEnvelope(resp, envelopeRequired); err != nil {
+		if status == http.StatusBadRequest && err.Error() != "id required" {
+			return windowProbeAnswer{}, windowProbeRefusal{reason: err.Error()}
+		}
 		// A server before #701 treats the unknown probe as a plain backend-test
-		// without an id.
+		// without an id ("id required").
 		return windowProbeAnswer{}, fmt.Errorf("the server cannot read the window of a backend (%w) — an older ctxd than this CLI", err)
 	}
 	var out windowProbeAnswer

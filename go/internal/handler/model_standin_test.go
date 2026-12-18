@@ -42,6 +42,9 @@ type modelStandIn struct {
 	mu       sync.Mutex
 	loaded   map[string]bool
 	requests []string
+	// auths is the Authorization header of every request ("" = none), in
+	// the order of requests.
+	auths []string
 	// chatNumCtx is options.num_ctx of every /api/chat (0 = none sent).
 	chatNumCtx []int
 }
@@ -68,6 +71,12 @@ func (m *modelStandIn) seen() []string {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return append([]string(nil), m.requests...)
+}
+
+func (m *modelStandIn) authHeaders() []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append([]string(nil), m.auths...)
 }
 
 func (m *modelStandIn) numCtxSent() []int {
@@ -104,6 +113,7 @@ func (m *modelStandIn) route(w http.ResponseWriter, r *http.Request) {
 	}
 	m.mu.Lock()
 	m.requests = append(m.requests, r.Method+" "+r.URL.Path+" "+req.Model)
+	m.auths = append(m.auths, r.Header.Get("Authorization"))
 	m.mu.Unlock()
 	w.Header().Set("Content-Type", "application/json")
 	if m.requireKey != "" && r.Header.Get("Authorization") != "Bearer "+m.requireKey {

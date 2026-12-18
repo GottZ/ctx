@@ -3,6 +3,7 @@ package handler
 import (
 	"context"
 	"encoding/json"
+	"log/slog"
 	"math"
 	"net/http"
 	"sort"
@@ -64,6 +65,9 @@ func (h *ManageHandler) handleEmbedEquivalence(w http.ResponseWriter, r *http.Re
 	ctx := r.Context()
 
 	cand, failure := h.equivCandidate(ctx, req, spec)
+	if probeRefused(w, failure) {
+		return
+	}
 	if failure == "" && cand.ProviderClass == backends.ProviderCtx {
 		// The write refuses every embed role on a ctx row (validateCtx); a
 		// proof for one would arm nothing the write accepts (F-W5).
@@ -162,6 +166,13 @@ func (h *ManageHandler) equivCandidate(ctx context.Context, req manageRequest, s
 // copy carries the register by itself) and its key resolved like the pool
 // resolves it. A secret resolution failure keeps the candidate keyless — the
 // 401 then surfaces as the probe's wire verdict (pool Reload doctrine).
+//
+// The key passes B24 before it may be sent: a ctx model key for a plain
+// http:// base_url needs the spec's confirm_plaintext_credential, exactly as
+// backend-create of the row would; without it the failure is the create's
+// refusal text (probeRefused answers it with the create's 400). Before the
+// review of #704 the probe sent such a key unconfirmed — the dialog's
+// equivalence probe since B24 existed, the seed's window probe since #704.
 func (h *ManageHandler) unsavedCandidate(ctx context.Context, spec *backendSpec) (*backends.Backend, string) {
 	cand := backends.Backend{
 		Name:          "(unsaved)",
@@ -202,6 +213,13 @@ func (h *ManageHandler) unsavedCandidate(ctx context.Context, spec *backendSpec)
 			if scopes, err := store.BackendSecretScopes(ctx, h.pool, cand.Scope, *spec.APIKeyRef, cand.Host); err == nil {
 				for _, s := range scopes {
 					if plaintext, err := store.ResolveRefSecret(ctx, h.pool, box, *spec.APIKeyRef, s); err == nil {
+						if plaintextModelKeyValue(cand.Host, plaintext) {
+							if !spec.ConfirmPlaintextCredential {
+								clear(plaintext)
+								return nil, plaintextModelKeyRefusal
+							}
+							slog.Warn("backends: confirmed plaintext model-key transport", "backend", cand.Name, "scope", s, "probe", true)
+						}
 						cand.APIKey = string(plaintext)
 						break
 					}

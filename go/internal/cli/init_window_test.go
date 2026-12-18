@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -219,6 +220,73 @@ func TestInitBackendsStepRepairsAChatRowWithoutAWindow(t *testing.T) {
 	}
 	if !strings.Contains(out, "chat: chat-primary (no window)") || !strings.Contains(out, `'{"num_ctx":<tokens>}'`) {
 		t.Errorf("output:\n%s", out)
+	}
+}
+
+// B24 at the window probe (#704 review, point A): the server refuses the
+// probe of an unsaved chat row whose key is a ctx model key on plain http://
+// without the confirm, with backend-create's 400. init then writes nothing,
+// asks no window (a window given by hand meets the same refusal at the
+// create) and prints the refusal; the payload's confirm, where it carries
+// one, goes along with the probe.
+func TestInitBackendsStepStopsAtTheWindowProbesRefusal(t *testing.T) {
+	const refusal = "base_url is plain http:// and the secret named by api_key_ref holds a ctx model key (ctxm_) — every call would carry the key unencrypted; requires confirm_plaintext_credential:true (or an https:// base_url)"
+	m := newInitMock(t, serverAdmin, nil)
+	m.windowRefusal = refusal
+	var questions []string
+	answers := []string{"http://peer:8080", "openai", "qwen3", "e", "", "y"}
+	ask := backendsAsk{
+		line: func(q string) string {
+			questions = append(questions, q)
+			if len(answers) == 0 {
+				return ""
+			}
+			a := answers[0]
+			answers = answers[1:]
+			return a
+		},
+		secret: func(string) (string, error) { return "ctxm_not-a-real-key", nil },
+	}
+	var outcome backendsOutcome
+	out := captureStdout(t, func() {
+		_ = captureStderr(t, func() { outcome = runBackendsStep(m.client(), ask) })
+	})
+	if outcome != backendsBroken || len(m.creates) != 0 {
+		t.Fatalf("outcome %v, creates %v:\n%s", outcome, m.creates, out)
+	}
+	if !strings.Contains(out, "seed failed") || !strings.Contains(out, "confirm_plaintext_credential") ||
+		strings.Contains(out, "older ctxd") || strings.Contains(out, "--num-ctx") {
+		t.Errorf("init must print the create's refusal, not an older-server note or a window hint:\n%s", out)
+	}
+	for _, q := range questions {
+		if strings.Contains(q, "Context window") {
+			t.Errorf("a refused probe asks no window: %q", q)
+		}
+	}
+
+	// The confirm, where the payload carries it, reaches the probe.
+	m2 := newInitMock(t, serverAdmin, nil)
+	m2.windowRefusal = refusal
+	a, err := probeWindow(m2.client(), "", map[string]any{"base_url": "http://peer:8080", "api_key_ref": "k",
+		"confirm_plaintext_credential": true})
+	if err != nil || a.Window.Tokens != 32768 {
+		t.Errorf("confirmed probe: %+v, %v", a, err)
+	}
+	if len(m2.probes) != 1 || m2.probes[0]["confirm_plaintext_credential"] != true {
+		t.Errorf("probe data = %v, want the confirm along", m2.probes)
+	}
+
+	// A ctxd before #701 answers the unknown probe as a test without an id:
+	// that stays the older-server note, not a refusal.
+	old := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		writeMockJSON(w, map[string]any{"success": false, "error": "id required"})
+	}))
+	defer old.Close()
+	_, err = probeWindow(NewClient(Config{BaseURL: old.URL, Key: "k"}), "", map[string]any{"base_url": "http://h"})
+	var refused windowProbeRefusal
+	if err == nil || errors.As(err, &refused) || !strings.Contains(err.Error(), "older ctxd") {
+		t.Errorf("older server: %v", err)
 	}
 }
 

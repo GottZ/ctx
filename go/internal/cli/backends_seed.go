@@ -655,6 +655,12 @@ func seedChatWindow(c *Client, missing []seedRow, res *seedResult, askWindow ask
 			}
 		}
 		a, err := probeWindow(c, "", r.payload)
+		var refused windowProbeRefusal
+		if errors.As(err, &refused) {
+			// The create would refuse the row for the same reason: no window
+			// given by hand gets it written.
+			return fmt.Errorf("%s: %w. Nothing was written to the pool", r.name, err)
+		}
 		if err != nil {
 			return fmt.Errorf("%s: the context window of %s could not be read: %w. Give it with --num-ctx <tokens> "+
 				"(shorthand) or \"num_ctx\" in the chat leg of the SeedSpec. Nothing was written to the pool", r.name, model, err)

@@ -327,6 +327,9 @@ type initMock struct {
 	// models replaces the "models" answer of probe "models" for a row id
 	// (default: every role of the row ok).
 	models map[string][]map[string]any
+	// windowRefusal, when set, is the 400 probe "window" answers an unsaved
+	// spec without confirm_plaintext_credential (B24, the #704 review).
+	windowRefusal string
 
 	mu      sync.Mutex
 	creates []map[string]any
@@ -428,6 +431,11 @@ func (m *initMock) manage(w http.ResponseWriter, r *http.Request) {
 		}
 		switch req.Data["probe"] {
 		case "window":
+			if m.windowRefusal != "" && req.ID == "" && req.Data["confirm_plaintext_credential"] != true {
+				w.WriteHeader(http.StatusBadRequest)
+				writeMockJSON(w, map[string]any{"success": false, "error": m.windowRefusal})
+				return
+			}
 			writeMockJSON(w, map[string]any{"success": true, "probe": "window", "model": "the-model", "window": window})
 		case "models":
 			answer := map[string]any{"success": true, "reachable": ok, "latency_ms": 1}

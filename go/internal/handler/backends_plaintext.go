@@ -23,6 +23,12 @@ import (
 // One rule, fail-closed: EVERY http:// base_url counts, loopback and
 // localhost included — no exception list to keep right. The texts carry no
 // secret value, name or hint.
+//
+// The probes that run before a write (backend-test probe "window" and
+// "embed-equivalence" on an unsaved spec, the seed's and the dialog's order)
+// apply the same rule to the key they would send, with the same refusal and
+// the same confirm (unsavedCandidate): a probe must not send what the write
+// would refuse to store.
 const (
 	plaintextModelKeyRefusal = "base_url is plain http:// and the secret named by api_key_ref holds a ctx model key (ctxm_) — every call would carry the key unencrypted; requires confirm_plaintext_credential:true (or an https:// base_url)"
 	plaintextModelKeyWarning = "base_url is plain http:// and api_key_ref holds a ctx model key — the key travels unencrypted on every call (confirmed with confirm_plaintext_credential)"
@@ -56,11 +62,19 @@ func (h *ManageHandler) plaintextModelKey(ctx context.Context, b *backends.Backe
 		if err != nil {
 			continue
 		}
-		isKey := modelkey.HasPrefix(string(plaintext))
+		isKey := plaintextModelKeyValue(b.Host, plaintext)
 		clear(plaintext)
 		return isKey, nil
 	}
 	return false, nil
+}
+
+// plaintextModelKeyValue is B24's one predicate over a resolved key: value,
+// sent to host, would travel as a ctx model key without TLS. A backend write
+// asks it through plaintextModelKey; a probe of an unsaved row asks it of the
+// very value it resolved to send (unsavedCandidate, #704 review).
+func plaintextModelKeyValue(host string, value []byte) bool {
+	return plainHTTP(host) && modelkey.HasPrefix(string(value))
 }
 
 // checkPlaintextModelKey gates one backend write on B24. armed says whether

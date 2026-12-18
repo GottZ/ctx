@@ -91,6 +91,9 @@ var (
 func (h *ManageHandler) handleWindowProbe(w http.ResponseWriter, r *http.Request, req manageRequest, spec *backendSpec) {
 	ctx := r.Context()
 	cand, failure := h.probeCandidate(ctx, req, spec)
+	if probeRefused(w, failure) {
+		return
+	}
 	if failure != "" {
 		writeJSON(w, http.StatusOK, map[string]any{"success": true, "probe": probeWindow, "failure": failure})
 		return
@@ -336,6 +339,19 @@ func (h *ManageHandler) windowlessSynthesisWarning(ctx context.Context, b *backe
 	return b.Name + " serves synthesis and declares no context window (num_ctx), and pool.external_num_ctx_fallback " +
 		"is unset: every question it is asked ends in `synthesis failed`. `ctx backends test <id>` reads the window " +
 		"its server reports; declare it with num_ctx"
+}
+
+// probeRefused answers a probe that its row's backend-create would refuse —
+// a ctx model key on a plain http:// base_url without
+// confirm_plaintext_credential (unsavedCandidate, B24) — the way the create
+// answers it: a 400 with the same text. It is a refusal of the request, not a
+// probe outcome, and nothing was sent. false = not refused.
+func probeRefused(w http.ResponseWriter, failure string) bool {
+	if failure != plaintextModelKeyRefusal {
+		return false
+	}
+	writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": failure})
+	return true
 }
 
 // probeCandidate is the backend a probe runs against: the pool row of
