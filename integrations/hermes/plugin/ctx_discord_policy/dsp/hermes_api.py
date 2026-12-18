@@ -19,7 +19,10 @@ not Hermes. Some names are not on that API, each imported read-only where it is 
 ``gateway.profile_routing`` (:func:`route_capabilities`: which route fields Hermes knows), and
 ``speech.transcription.settings.BUILTIN_STT_PROVIDERS``, ``speech.command_provider.BUILTIN_TTS_PROVIDERS``,
 ``tools.transcription_common.BUILTIN_STT_PROVIDERS`` and ``tools.tts_tool.BUILTIN_TTS_PROVIDERS``
-(:func:`builtin_speech_providers`: Hermes' own speech providers). One writes:
+(:func:`builtin_speech_providers`: Hermes' own speech providers), and ``hermes_cli.left_core_migration.LEFT_CORE``,
+``hermes_cli.left_core_migration.feature_in_use`` and ``hermes_cli.left_core_migration.retired_platform_keys``
+(:func:`left_core_in_use`, :func:`platform_names`, :func:`platform_env_names`: the features that left Hermes' core,
+which Hermes installs into a home that uses one, and the platforms among them). One writes:
 ``hermes_cli.config_backups.backup_config`` with ``hermes_cli.config_backups.list_config_backups``
 (:func:`keep_good_copy`: the good copy of a member profile's file the plugin wrote, which Hermes writes itself of a
 file it parses as the active home and falls back to when the file breaks; nothing else of Hermes' backups is
@@ -419,15 +422,180 @@ def hermes_available() -> bool:
 
 
 def platform_names() -> frozenset[str]:
-    """Hermes' platform names (``gateway.config.Platform``); empty when it cannot be read."""
+    """Every name the running Hermes takes as a platform (as ``Platform(key)`` compares keys: stripped, lower case),
+    read anew on each call: ``gateway.config.Platform``'s members, the bundled platform plugins its ``_missing_``
+    accepts by directory and by manifest name (:func:`bundled_platforms`), the platforms that left core and the keys
+    they were configured under (``hermes_cli.left_core_migration``: ``LEFT_CORE``, ``retired_platform_keys``) and the
+    names Hermes' platform registry knows in this process's scope (``registered_names``). Each source is read alone,
+    and one that cannot be read adds nothing (the allowlist keeps its own reviewed list and locks ``enabled``,
+    ``token``, ``api_key`` and a ``gateway.<name>`` block of a name it does not know). Empty without Hermes."""
     try:
         from gateway.config import Platform
     except ImportError:
         return frozenset()
+    names: set[str] = set()
     try:
-        return frozenset(str(p.value) for p in Platform)
+        names |= {str(m.value) for m in Platform.__members__.values()}
     except Exception:
+        pass
+    dirs, aliases = bundled_platforms()
+    names |= set(dirs) | set(aliases)
+    names |= _left_core_platform_names()
+    try:
+        from gateway.platform_registry import platform_registry
+        names |= {str(n) for n in platform_registry.registered_names()}
+    except Exception:
+        pass
+    return frozenset(n.strip().lower() for n in names if isinstance(n, str) and n.strip())
+
+
+def bundled_plugins_dir() -> Optional[Path]:
+    """Hermes' bundled ``plugins/`` folder as Hermes finds it (``hermes_cli/plugin_identity.py:bundled_plugins_dir``,
+    ``hermes_cli/plugins.py:get_bundled_plugins_dir`` on 0.23.2): ``HERMES_BUNDLED_PLUGINS`` (Nix wrapper, packaged
+    installs), else ``plugins`` beside its code. None without Hermes."""
+    override = os.environ.get("HERMES_BUNDLED_PLUGINS", "")
+    if override:
+        return Path(override)
+    root = project_root()
+    return root / "plugins" if root is not None else None
+
+
+def bundled_platforms() -> tuple[frozenset[str], dict[str, str]]:
+    """``(directories, manifest name -> directory)`` of the platform plugins Hermes ships, as
+    ``gateway.config.Platform._missing_`` takes them (``_scan_bundled_plugin_platforms``): each folder of the bundled
+    ``plugins/platforms`` (:func:`bundled_plugins_dir`) with an ``__init__.py`` and a ``plugin.yaml``, by its name, and
+    by the ``name:`` of its
+    manifest where that differs (``irc-platform`` names ``irc``); lower case. Empty without Hermes."""
+    plugins = bundled_plugins_dir()
+    dirs: set[str] = set()
+    aliases: dict[str, str] = {}
+    if plugins is None:
+        return frozenset(), {}
+    try:
+        folders = sorted(p for p in (plugins / "platforms").iterdir()
+                         if p.is_dir() and (p / "__init__.py").is_file()
+                         and ((p / "plugin.yaml").is_file() or (p / "plugin.yml").is_file()))
+    except OSError:
+        return frozenset(), {}
+    dirs = {p.name.lower() for p in folders}
+    for folder in folders:
+        manifest = folder / "plugin.yaml" if (folder / "plugin.yaml").is_file() else folder / "plugin.yml"
+        data = read_yaml_cached(manifest, limit=SMALL_FILE_LIMIT) or {}
+        name = str(data.get("name") or "").strip().lower()
+        if name and name not in dirs:
+            aliases.setdefault(name, folder.name.lower())
+    return frozenset(dirs), aliases
+
+
+def _left_core_platform_names() -> set[str]:
+    """The platforms of Hermes' left-core rows and the keys they were configured under while bundled."""
+    names: set[str] = set()
+    try:
+        from hermes_cli.left_core_migration import LEFT_CORE
+        names |= {str(f.platform) for f in LEFT_CORE if getattr(f, "platform", "")}
+    except Exception:
+        pass
+    try:
+        from hermes_cli.left_core_migration import retired_platform_keys
+        for key, value in retired_platform_keys().items():
+            names |= {str(key), str(value)}
+    except Exception:
+        pass
+    return names
+
+
+def platform_env_names() -> frozenset[str]:
+    """The ``.env`` names Hermes takes as a platform adapter's setting or credential, whatever category its own list
+    files them under (``hermes_cli.config.OPTIONAL_ENV_VARS`` files ``RAFT_PROFILE`` under ``setting``, and the names of
+    platforms that left core under none): what each bundled platform plugin's manifest declares (``requires_env``,
+    ``optional_env``), the platform registry's ``required_env_names`` (this process's scope), the env of Hermes'
+    left-core rows that ship a platform (``enable_env``, ``secret_env``, ``private_env``) and what a default catalog
+    platform plugin requires (the gateway installs one whose names are all set: ``hermes_cli/catalog_platforms.py``).
+    Read anew on each call; empty without Hermes."""
+    root, plugins = project_root(), bundled_plugins_dir()
+    if root is None or plugins is None:
         return frozenset()
+    names: set[str] = set()
+    for manifest in sorted((plugins / "platforms").glob("*/plugin.yaml")):
+        data = read_yaml_cached(manifest, limit=SMALL_FILE_LIMIT) or {}
+        for key in ("requires_env", "optional_env"):
+            for item in data.get(key) if isinstance(data.get(key), list) else ():
+                value = item.get("name") if isinstance(item, dict) else item
+                if isinstance(value, str) and value.strip():
+                    names.add(value.strip())
+    try:
+        from gateway.platform_registry import platform_registry
+        names |= {str(n) for n in platform_registry.required_env_names() if isinstance(n, str)}
+    except Exception:
+        pass
+    try:
+        from hermes_cli.left_core_migration import LEFT_CORE
+        for row in LEFT_CORE:
+            if getattr(row, "platform", ""):
+                for key in ("enable_env", "secret_env", "private_env"):
+                    names |= {str(n) for n in (getattr(row, key, None) or ()) if isinstance(n, str)}
+    except Exception:
+        pass
+    return frozenset(names | _catalog_platform_default_env(root / "plugin-catalog"))
+
+
+_CATALOG_ENV: dict[str, tuple[int, frozenset[str]]] = {}
+_PLATFORM_CATEGORY = re.compile(rb"(?m)^category:[ \t]*['\"]?platform['\"]?[ \t]*(#.*)?\r?$")
+
+
+def _catalog_platform_default_env(folder: Path) -> frozenset[str]:
+    """``capabilities.requires_env`` of every entry of Hermes' shipped plugin catalog that is a platform default
+    (``category: platform``, ``default:`` set). The catalog holds thousands of files: read once per state of the folder
+    (its modification time changes whenever Hermes replaces an entry), and only entries with a top-level
+    ``category: platform`` line are parsed."""
+    try:
+        stamp = folder.stat().st_mtime_ns
+    except OSError:
+        return frozenset()
+    cached = _CATALOG_ENV.get(str(folder))
+    if cached is not None and cached[0] == stamp:
+        return cached[1]
+    names: set[str] = set()
+    for entry in sorted(folder.glob("*.yaml")):
+        try:
+            if not _PLATFORM_CATEGORY.search(read_small(entry)):
+                continue
+        except (OSError, ValueError):
+            continue
+        data = read_yaml_cached(entry, limit=SMALL_FILE_LIMIT) or {}
+        if str(data.get("category") or "").strip() != "platform" or not data.get("default"):
+            continue
+        capabilities = data.get("capabilities") if isinstance(data.get("capabilities"), dict) else {}
+        required = capabilities.get("requires_env")
+        names |= {str(n).strip() for n in required if isinstance(n, str) and n.strip()} \
+            if isinstance(required, list) else set()
+    _CATALOG_ENV[str(folder)] = (stamp, frozenset(names))
+    return frozenset(names)
+
+
+def left_core_in_use(home: Path) -> Optional[list[tuple[str, str]]]:
+    """``(plugin, label)`` of every feature that left Hermes' core which Hermes counts the profile whose home is
+    ``home`` as using (``hermes_cli.left_core_migration.feature_in_use``, read-only, the home's files only, never the
+    process environment): for such a feature Hermes installs its catalog plugin into the home by itself, at the next
+    agent start there (``agent/agent_init.py:_load_tools``, also in a member's routed turn) and for every served
+    profile at gateway start (``gateway/run_startup.py:recover_left_core_in``), once per home. ``[]`` where this Hermes
+    has no such mechanism (or no Hermes); None where it has one and cannot answer."""
+    try:
+        from hermes_cli.left_core_migration import LEFT_CORE, feature_in_use
+    except ModuleNotFoundError as exc:
+        # only the module itself missing means this Hermes has no such mechanism; a name it lacks, or an import of its
+        # own that fails, is a Hermes that has one and cannot answer
+        return [] if exc.name in ("hermes_cli", "hermes_cli.left_core_migration") else None
+    except Exception:
+        return None
+    found: set[tuple[str, str]] = set()
+    try:
+        for row in LEFT_CORE:
+            if feature_in_use(row, Path(home), process_env=False):
+                found.add((str(row.plugin), str(getattr(row, "label", "") or row.plugin)))
+    except Exception:
+        return None
+    return sorted(found)
 
 
 def builtin_speech_providers() -> tuple[Optional[frozenset[str]], Optional[frozenset[str]]]:

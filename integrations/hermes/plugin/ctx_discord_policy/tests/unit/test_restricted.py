@@ -1487,3 +1487,106 @@ def test_a_member_config_that_cannot_be_looked_at_leaves_the_profile_unprepared_
     report = apply(wanted, root=world.root, now=world.now)
     assert report.admitted == [] and ROLE not in (world.read("default").get("discord") or {}).get("allowed_roles", [])
     assert not report.checks["members"].ok
+
+
+# ── 4.2.4: what the running Hermes takes as a platform's .env, and features that left its core ───────────────
+
+def test_an_env_name_hermes_takes_as_a_platforms_is_locked_whatever_its_own_list_files_it_under(world, classified,
+                                                                                                monkeypatch):
+    """``hermes_api.platform_env_names``: the names a platform plugin's manifest or registry entry, a left-core row
+    with a platform or a default catalog platform declares (``RAFT_PROFILE`` is a ``setting`` in Hermes' list and
+    switches Raft on). The check and the operator's list read them the same way."""
+    monkeypatch.setattr(hermes_api, "platform_env_names", lambda: frozenset({"XMPP_JID", "TAVILY_API_KEY"}),
+                        raising=False)
+    _dotenv(world, "XMPP_JID=me@example.invalid\nTAVILY_API_KEY=k\nSOME_NEW_NAME=x\n")
+    result = check(world, unlocked=["env:XMPP_JID", "env:TAVILY_API_KEY", "env:SOME_NEW_NAME"])
+    assert [(f.path, f.kind) for f in result.findings] == [("env:TAVILY_API_KEY", "locked"),
+                                                           ("env:XMPP_JID", "locked")], result.problems
+    from dsp import config
+
+    keys = config.split_keys(["env:XMPP_JID", "env:SOME_NEW_NAME"])
+    assert keys.entries == ("env:SOME_NEW_NAME",) and "locked" in keys.ignored[0][1], keys
+
+
+@pytest.mark.parametrize("found, needle", [
+    ([("camofox", "Camofox browser backend")], "browser.cloud_provider: camofox"),
+    ([("spotify", "Spotify")], "auth.json"),
+    ([("someone-new", "Something New")], "'someone-new' plugin"),
+    (None, "cannot say whether it installs a plugin"),
+])
+def test_a_feature_that_left_hermes_core_which_hermes_counts_the_profile_as_using_is_a_problem(world, monkeypatch,
+                                                                                               found, needle):
+    """``hermes_api.left_core_in_use``: Hermes' own reading of the home (``feature_in_use`` of each left-core row).
+    For such a feature Hermes installs its plugin into the home by itself at the next agent or gateway start."""
+    assert check(world).ok
+    monkeypatch.setattr(hermes_api, "left_core_in_use", lambda home: found, raising=False)
+    result = check(world)
+    assert not result.ok and any(needle in p for p in result.problems), result.problems
+
+
+def test_hermes_left_core_reading_that_fails_is_unknown_not_unused(monkeypatch, tmp_path):
+    """``hermes_api.left_core_in_use``: the rows Hermes counts as used, ``[]`` where this Hermes has no left-core
+    mechanism, None where its predicate fails (the check then reports that it cannot know)."""
+    import types
+
+    module = types.ModuleType("hermes_cli.left_core_migration")
+    module.LEFT_CORE = (types.SimpleNamespace(plugin="camofox", label="Camofox"),
+                        types.SimpleNamespace(plugin="spotify", label="Spotify"))
+    module.feature_in_use = lambda row, home, process_env=False: row.plugin == "camofox" and not process_env
+    package = types.ModuleType("hermes_cli")
+    package.__path__ = []
+    monkeypatch.setitem(sys.modules, "hermes_cli", sys.modules.get("hermes_cli") or package)
+    monkeypatch.setitem(sys.modules, "hermes_cli.left_core_migration", module)
+    assert hermes_api.left_core_in_use(tmp_path) == [("camofox", "Camofox")]
+
+    def fails(row, home, process_env=False):
+        raise RuntimeError("unreadable")
+    module.feature_in_use = fails
+    assert hermes_api.left_core_in_use(tmp_path) is None
+    del module.feature_in_use                                                     # the module without the name
+    assert hermes_api.left_core_in_use(tmp_path) is None
+    monkeypatch.setitem(sys.modules, "hermes_cli.left_core_migration", None)        # no such module
+    assert hermes_api.left_core_in_use(tmp_path) == []
+
+
+def test_hermes_platform_names_take_the_shipped_platform_plugins_by_folder_and_manifest_name(monkeypatch, tmp_path):
+    """``hermes_api.platform_names``: ``Platform``'s members and every folder of ``plugins/platforms`` with an
+    ``__init__.py`` and a manifest, by its name and by the manifest's ``name:`` (as ``Platform._missing_`` takes
+    them); lower case."""
+    import enum
+    import types
+
+    for folder, name in (("irc", "irc-platform"), ("Teams", "teams")):
+        (tmp_path / "plugins" / "platforms" / folder).mkdir(parents=True)
+        (tmp_path / "plugins" / "platforms" / folder / "__init__.py").write_text("", encoding="utf-8")
+        (tmp_path / "plugins" / "platforms" / folder / "plugin.yaml").write_text(
+            f"name: {name}\nrequires_env:\n  - name: {folder.upper()}_TOKEN\noptional_env: [{folder.upper()}_HOST]\n",
+            encoding="utf-8")
+    (tmp_path / "plugins" / "platforms" / "half").mkdir()                          # no __init__.py: none
+    (tmp_path / "plugins" / "platforms" / "half" / "plugin.yaml").write_text("name: half-platform\n",
+                                                                            encoding="utf-8")
+    catalog = tmp_path / "plugin-catalog"
+    catalog.mkdir()
+    (catalog / "chatbot.yaml").write_text("name: chatbot\ncategory: platform\ndefault: '>=1.0.0'\ncapabilities:\n"
+                                          "  requires_env:\n    - CHATBOT_KEY\n", encoding="utf-8")
+    (catalog / "other.yaml").write_text("name: other\ncategory: platform\ncapabilities:\n  requires_env: [OTHER_KEY]\n",
+                                        encoding="utf-8")                        # not a default: never installed
+    monkeypatch.setattr(hermes_api, "project_root", lambda: tmp_path)
+    assert hermes_api.bundled_platforms() == (frozenset({"irc", "teams"}), {"irc-platform": "irc"})
+    assert hermes_api.platform_env_names() == {"IRC_TOKEN", "IRC_HOST", "TEAMS_TOKEN", "TEAMS_HOST", "CHATBOT_KEY"}
+
+    platform = enum.Enum("Platform", {"DISCORD": "discord", "LOCAL": "local"})
+    package = types.ModuleType("gateway")
+    package.__path__ = []
+    config_module = types.ModuleType("gateway.config")
+    config_module.Platform = platform
+    monkeypatch.setitem(sys.modules, "gateway", package)
+    monkeypatch.setitem(sys.modules, "gateway.config", config_module)
+    monkeypatch.setitem(sys.modules, "gateway.platform_registry", None)
+    assert hermes_api.platform_names() == {"discord", "local", "irc", "teams", "irc-platform"}
+    registry_module = types.ModuleType("gateway.platform_registry")             # a name a loaded plugin registered
+    registry_module.platform_registry = types.SimpleNamespace(registered_names=lambda: {"XMPP"},
+                                                              required_env_names=lambda: {"XMPP_JID"})
+    monkeypatch.setitem(sys.modules, "gateway.platform_registry", registry_module)
+    assert hermes_api.platform_names() == {"discord", "local", "irc", "teams", "irc-platform", "xmpp"}
+    assert "XMPP_JID" in hermes_api.platform_env_names()

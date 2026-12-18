@@ -30,7 +30,11 @@ A member's turn runs in the routed profile's home with that profile's configurat
   which have no admin list), ``GATEWAY_PROXY_URL``/``GATEWAY_PROXY_KEY`` (``gateway/run_turn.py:536-549``: the
   turn would run on another Hermes server), ``HERMES_ACCEPT_HOOKS``, ``HERMES_ENABLE_PROJECT_PLUGINS``, or a
   terminal backend other than local; any other name only where the operator allowed it (``env:<NAME>``); the
-  same for the administrator's managed ``.env``, which Hermes lays over every profile's secret scope;
+  same for the administrator's managed ``.env``, which Hermes lays over every profile's secret scope. A name the
+  running Hermes takes as a platform adapter's setting or credential counts as one whatever its own list files it
+  under (:func:`env_categories`);
+* Hermes counts the home as using no feature that left its core (:func:`left_core_problems`): for such a home it
+  installs and enables the feature's catalog plugin there by itself, at the next agent or gateway start;
 * its home holds no ``gateway.json`` with settings: Hermes reads it as the base of the profile's gateway
   configuration and starts a platform it enables (``gateway/config_loader.py:26-38``,
   ``gateway/run_adapters.py:1145-1157,1383-1411``);
@@ -420,17 +424,26 @@ def effective_findings(config: Optional[dict[str, Any]], home: Optional[Path], r
                  for f in allowed.findings(loaded, context=ctx, unlocked=unlocked) if f.path not in seen)
 
 
+def env_categories(home: Optional[Path] = None) -> tuple[dict[str, str], dict[str, str]]:
+    """Hermes' classification of ``.env`` names (``hermes_api.env_classification``) with every name the running
+    Hermes takes as a platform adapter's setting or credential filed under messaging, whatever its own list says
+    (``hermes_api.platform_env_names``: ``RAFT_PROFILE`` is a ``setting`` there and switches Raft on, the platforms
+    that left core list none), and those of the home's default platform plugins: locked, whatever is allowed. One
+    reading for the check (:func:`env_check`) and the operator's list (``dsp.config.split_keys``)."""
+    categories, terminal = hermes_api.env_classification()
+    defaults = default_platform_plugins(home).values() if home is not None else ()
+    categories = {**categories, **{name: allowed.ENV_MESSAGING for name in hermes_api.platform_env_names()},
+                  **{name: allowed.ENV_MESSAGING for names in defaults for name in names}}
+    return categories, terminal
+
+
 def env_check(home: Path, unlocked: Iterable[str] = ()) -> tuple[allowed.Finding, ...]:
     """The findings for the names the profile's ``.env`` sets (names only, never values)."""
     values = hermes_api.dotenv_values(home)
     if values is None:
         return (allowed.Finding(allowed.ENV_PREFIX, allowed.LOCKED,
                                 "its .env cannot be read: what it sets for members' turns cannot be known"),)
-    categories, terminal = hermes_api.env_classification()
-    # A default platform plugin's names are a platform adapter's settings and credentials, also where the running
-    # Hermes no longer files them under messaging (the platform left its core): locked, whatever is allowed.
-    categories = {**categories, **{name: allowed.ENV_MESSAGING for names in default_platform_plugins(home).values()
-                                   for name in names}}
+    categories, terminal = env_categories(home)
     context_ = allowed.EnvContext(categories, terminal)
     found = list(allowed.env_findings(values, context=context_, unlocked=unlocked))
     managed = hermes_api.managed_env_values()
@@ -483,7 +496,7 @@ def home_problems(name: str, home: Path, *, pending: bool = False, workspace_pen
     if config is not None:
         problems += _skill_problems(home, config)
     if name != "default":
-        problems += second_line_problems(home, config)
+        problems += second_line_problems(home, config) + left_core_problems(home)
     written = pending and config is not None
     try:
         present = written or hermes_api.config_path(home).is_file()
@@ -492,6 +505,41 @@ def home_problems(name: str, home: Path, *, pending: bool = False, workspace_pen
     if name != "default" and present:
         problems += _resolver_problems(home, config if written else None)
     return problems
+
+
+# What makes Hermes count a home as using a feature that left its core, by plugin (hermes_cli/left_core_migration:
+# feature_use.py, platform_use.py, provider_use.py at main 6e1207a8890); a feature not named here is named by Hermes'
+# own label.
+LEFT_CORE_HINTS = {
+    "camofox": "browser.cloud_provider: camofox, or CAMOFOX_URL in its .env without a browser provider",
+    "spotify": "a Spotify login in its auth.json, or the spotify toolset in platform_toolsets or toolsets",
+    "agent-importers": "its import-sync.json",
+    "github-copilot": "a Copilot provider in one of its model routes (model, fallbacks, auxiliary, delegation, moa, "
+                      "cron, auth.json's active provider, HERMES_INFERENCE_PROVIDER) or a route at githubcopilot.com",
+    "google": "a Gemini or Google provider in one of its model routes, a route at Gemini's own API, or a Google key in "
+              "its .env that Hermes picks by itself",
+    "singularity": "terminal.backend or TERMINAL_ENV singularity",
+    "langfuse": "the plugin in plugins.enabled", "google-meet": "the plugin in plugins.enabled",
+    "teams-pipeline": "the plugin in plugins.enabled",
+}
+
+
+def left_core_problems(home: Path) -> list[str]:
+    """A feature that left Hermes' core which Hermes counts the member profile as using
+    (:func:`hermes_api.left_core_in_use`, Hermes' own reading of the home's config.yaml, .env, auth.json and files):
+    Hermes installs and enables its catalog plugin in the home by itself, at the next agent start there and for every
+    served profile at gateway start, before any check of the plugin runs, and a member's turn then runs code, hooks and
+    tools no operator moved there (and the profile fails its check from then on). The home as it is on disk: what the
+    plugin writes into config.yaml never selects such a feature."""
+    found = hermes_api.left_core_in_use(home)
+    if found is None:
+        return ["Hermes cannot say whether it installs a plugin into the profile by itself (its left-core migration "
+                "failed to read the home): what a member's turn would run cannot be known"]
+    return [f"Hermes counts the profile as using {label}, which left its core: at the next agent or gateway start it "
+            f"installs the '{plugin}' plugin into the profile by itself (hermes_cli/left_core_migration), code and "
+            f"tools no operator moved there; take out what selects it"
+            + (f" ({LEFT_CORE_HINTS[plugin]})" if plugin in LEFT_CORE_HINTS else "")
+            for plugin, label in found]
 
 
 # How the README installs the plugin into a profile; a finding names it with the profile's name.

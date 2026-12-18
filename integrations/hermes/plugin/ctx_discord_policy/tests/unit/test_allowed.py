@@ -157,11 +157,14 @@ def test_values_that_do_no_harm(extra):
 
 
 def test_platform_names_from_hermes_extend_the_platform_rules():
-    config = base(newchat={"enabled": True})
-    assert paths(findings(config, context=CTX)) == [("newchat.enabled", UNCLASSIFIED)]
+    """Changed in 4.2.4: a name the check does not know has its ``enabled`` (and ``token``) locked already (it may be
+    a platform a plugin registers); a name the running Hermes gives has its whole block locked."""
+    config = base(newchat={"enabled": True, "server": "s"})
+    assert paths(findings(config, context=CTX)) == [("newchat.enabled", LOCKED), ("newchat.server", UNCLASSIFIED)]
     found = findings(config, context=Context(workspace=WS, platforms=frozenset({"newchat"})))
-    assert paths(found) == [("newchat.enabled", LOCKED)]
+    assert paths(found) == [("newchat.enabled", LOCKED), ("newchat.server", LOCKED)]
     assert classify("newchat.enabled", platforms=["newchat"]) == LOCKED
+    assert classify("newchat.server") == UNCLASSIFIED and classify("newchat.server", platforms=["NewChat"]) == LOCKED
 
 
 def test_bundled_platform_plugins_may_be_enabled():
@@ -768,3 +771,140 @@ def test_a_browser_key_hermes_adds_is_not_classified():
     found = findings(base(browser={"brand_new": True, "headed": True}), context=CTX)
     assert paths(found) == [("browser.brand_new", UNCLASSIFIED)]
     assert findings(base(browser={"brand_new": True}), context=CTX, unlocked=["browser.brand_new"]) == []
+
+
+# ── 4.2.4: every platform Hermes takes, by any key it reads; features that left Hermes' core ─────────────
+
+# Platforms that bundled platform plugins add and platforms that left core, and the manifest names Hermes reads as a
+# directory's platform (``Platform._missing_``; Hermes 0.23.2, 1.0.4 to 1.0.6, main 6e1207a8890).
+NEW_PLATFORM_NAMES = ["a2a", "buzz", "google_chat", "homeassistant", "irc", "line", "ntfy", "photon", "raft", "simplex",
+                      "teams", "yuanbao", "irc-platform", "discord-platform", "weixin-platform", "yuanbao-platform"]
+
+
+@pytest.mark.parametrize("name", NEW_PLATFORM_NAMES)
+def test_a_platform_bundled_plugins_add_cannot_be_switched_on_whatever_the_operator_allows(name):
+    """Before 4.2.4 the check took its platform names from Hermes' ``Platform`` members, which on Hermes 1.0 lack
+    every bundled platform plugin: ``irc.enabled`` was not classified, and an operator's entry let it through."""
+    unlocked = [name, f"{name}.enabled", f"gateway.{name}"]
+    found = findings(base(**{name: {"enabled": True}, "gateway": {name: {"enabled": True}}}), context=CTX,
+                     unlocked=unlocked)
+    assert paths(found) == sorted([(f"gateway.{name}.enabled", LOCKED), (f"{name}.enabled", LOCKED)]), found
+    assert allowed.unlock_problem(f"{name}.enabled") and allowed.unlock_problem(f"gateway.{name}")
+
+
+@pytest.mark.parametrize("key", ["Discord", " discord ", "DISCORD", "Irc-Platform", "TEAMS"])
+def test_a_gateway_platform_key_is_read_as_hermes_compares_it(key):
+    """``merge_platform_sections`` takes ``gateway.<key>`` when ``Platform(key)`` resolves, stripped and lower case,
+    a manifest name for its directory's platform: ``gateway.Discord: {enabled: true}`` switches Discord on in the
+    profile (executed on Hermes main, ``tests/contract/test_member_profile_reach.py``)."""
+    found = findings(base(gateway={key: {"enabled": True}}), context=CTX, unlocked=[f"gateway.{key}", "gateway"])
+    assert paths(found) == [(f"gateway.{key}.enabled", LOCKED)], found
+    assert classify(f"gateway.{key}") == LOCKED and allowed.unlock_problem(f"gateway.{key}")
+
+
+@pytest.mark.parametrize("block", [{"enabled": True}, {"server": "irc.invalid", "channel": "#x"}, {"token": "t"}])
+def test_a_gateway_key_no_rule_knows_that_holds_settings_is_locked_as_a_platforms_block(block):
+    """``gateway.<name>`` with settings is the block of the platform ``<name>`` whenever a plugin registers that name,
+    also one the check does not know: locked, whatever the operator allows. Empty, it passes."""
+    found = findings(base(gateway={"xmpp": block}), context=CTX, unlocked=["gateway.xmpp", "gateway"])
+    assert paths(found) == [("gateway.xmpp", LOCKED)] and "platform" in found[0].text, found
+    assert findings(base(gateway={"xmpp": {}}), context=CTX) == []
+
+
+def test_gateway_settings_that_are_no_platform_block_keep_their_class():
+    """Hermes' own gateway settings: a value that is no mapping stays not classified (an operator's entry allows it),
+    and so do the deliberately unclassified ones, mapping or not."""
+    assert paths(findings(base(gateway={"brand_new": 5}), context=CTX)) == [("gateway.brand_new", UNCLASSIFIED)]
+    assert findings(base(gateway={"brand_new": 5}), context=CTX, unlocked=["gateway.brand_new"]) == []
+    for name in ("bot_loop_guard", "stt", "streaming", "max_concurrent_sessions"):     # the last three: bridged
+        block = base(gateway={name: {"enabled": True}})
+        assert paths(findings(block, context=CTX)) == [(f"gateway.{name}.enabled", UNCLASSIFIED)], name
+        assert findings(block, context=CTX, unlocked=[f"gateway.{name}"]) == [], name
+
+
+def test_a_top_level_block_no_rule_knows_cannot_switch_on_or_carry_a_token():
+    """A top-level key no rule knows may be the block of a platform a plugin registers that the check does not know:
+    its ``enabled``, ``token`` and ``api_key`` (fields Hermes reads into ``PlatformConfig``) are locked as a platform's
+    are; its other keys stay not classified."""
+    config = base(xmpp={"enabled": True, "token": "SECRET-TOKEN", "api_key": "SECRET-TOKEN", "server": "s"})
+    found = findings(config, context=CTX, unlocked=["xmpp"])
+    assert paths(found) == [("xmpp.api_key", LOCKED), ("xmpp.enabled", LOCKED), ("xmpp.token", LOCKED)], found
+    assert not any("SECRET-TOKEN" in f.text for f in found)
+    assert findings(base(xmpp={"enabled": False, "server": "s"}), context=CTX, unlocked=["xmpp"]) == []
+    assert classify("xmpp.server") == UNCLASSIFIED and classify("cron.enabled") == UNCLASSIFIED
+
+
+@pytest.mark.parametrize("name, block", [
+    ("teams", {"client_id": "a", "client_secret": "b", "tenant_id": "c"}),     # is_connected: credentials alone
+    ("irc", {"server": "irc.invalid", "channel": "#x"}),
+    ("slack", {"reply_in_thread": True}),
+    ("newchat", {"server": "s"}),
+])
+def test_a_platform_block_holds_only_reviewed_settings(name, block):
+    """Hermes enables a platform plugin whose adapter finds its credentials in the platform's block, without
+    ``enabled`` or a token (``gateway/config_env.py:_enable_plugin_platform``, ``is_connected``; Teams executed on
+    Hermes main): every key of a platform block the check has not reviewed is locked, whatever the operator allows."""
+    context = Context(workspace=WS, platforms=frozenset({"newchat"}))
+    found = findings(base(**{name: block}), context=context, unlocked=[name] + [f"{name}.{k}" for k in block])
+    assert paths(found) == sorted((f"{name}.{k}", LOCKED) for k in block), found
+
+
+@pytest.mark.parametrize("extra", [
+    {"discord": {"require_mention": True, "voice_fx": {"enabled": True}, "channel_prompts": {"1": "be brief"}}},
+    {"slack": {"require_mention": True, "allowed_channels": "C1"}, "telegram": {"extra": {"rich_messages": True}}},
+    {"whatsapp": {}, "irc": {"enabled": False, "channel_overrides": {"#x": {"model": "m"}}}},
+])
+def test_the_reviewed_settings_of_a_platform_block_stay_allowed(extra):
+    assert findings(base(**extra), context=CTX) == []
+
+
+# The toolsets Hermes main 6e1207a8890 counts as use of a feature that left its core, with the platform whose own row
+# does not count (executed: tests/contract/test_config_keys.py).
+LEFT_CORE_TOOLSET_ROWS = [("spotify", ""), ("homeassistant", "homeassistant"), ("hermes-homeassistant", "homeassistant"),
+                          ("yuanbao", "yuanbao"), ("hermes-yuanbao", "yuanbao"), ("hermes-qqbot", "qqbot"),
+                          ("hermes-dingtalk", "dingtalk"), ("feishu_doc", "feishu"), ("feishu_drive", "feishu"),
+                          ("hermes-feishu", "feishu")]
+
+
+@pytest.mark.parametrize("name, row", LEFT_CORE_TOOLSET_ROWS)
+def test_a_toolset_hermes_reads_as_use_of_a_left_core_feature_is_refused(name, row):
+    """Hermes counts a home as using a feature that left its core when one of the feature's toolsets is selected in
+    a row of ``platform_toolsets`` other than the feature's own platform's, or in the top-level ``toolsets``, and
+    installs the feature's plugin into the home by itself (``hermes_cli/left_core_migration``)."""
+    for config, path in ((base(platform_toolsets={"telegram": ["web", name]}), "platform_toolsets.telegram"),
+                         (base(platform_toolsets={"telegram": f'["web", "{name}"]'}), "platform_toolsets.telegram"),
+                         (base(toolsets=["web", name]), "toolsets")):
+        found = findings(config, context=CTX, unlocked=[path, path.split(".")[0]])
+        assert paths(found) == [(path, LOCKED)] and name in found[0].text, (path, found)
+    if row:
+        assert findings(base(platform_toolsets={row: [name]}), context=CTX) == []     # its own platform's row
+
+
+def test_toolsets_that_are_no_left_core_feature_pass():
+    assert dict(LEFT_CORE_TOOLSET_ROWS) == allowed.LEFT_CORE_TOOLSETS
+    assert findings(base(platform_toolsets={"telegram": ["web", "terminal"]}, toolsets=["web"]), context=CTX) == []
+
+
+@pytest.mark.parametrize("value, refused", [("camofox", True), (" CamoFox ", True), ("browserbase", False),
+                                            ("", False), (None, False)])
+def test_camofox_as_the_browser_provider_is_refused(value, refused):
+    """``browser.cloud_provider: camofox`` is what Hermes reads as use of its Camofox backend, which left its core
+    (``camofox_in_use``); ``cdp_url`` and ``use_gateway`` only say it is not used, and stay allowed."""
+    config = base(browser={"cloud_provider": value, "cdp_url": "http://127.0.0.1:9222", "use_gateway": True})
+    found = findings(config, context=CTX, unlocked=["browser", "browser.cloud_provider"])
+    assert paths(found) == ([("browser.cloud_provider", LOCKED)] if refused else []), found
+    assert classify("browser.cloud_provider") == ALLOWED
+
+
+@pytest.mark.parametrize("name", ["CAMOFOX_URL", "RAFT_PROFILE", "HASS_TOKEN", "QQ_APP_ID", "WEIXIN_TOKEN",
+                                  "YUANBAO_APP_KEY", "FEISHU_APP_ID", "MSGRAPH_WEBHOOK_ENABLED",
+                                  "HERMES_ALLOW_PRIVATE_URLS", "HERMES_MEDIA_DELIVERY_STRICT",
+                                  "HERMES_MEDIA_TRUST_RECENT_FILES", "HERMES_MEDIA_ALLOW_DIRS",
+                                  "HERMES_LOCAL_STT_COMMAND", "HERMES_IGNORE_USER_CONFIG"])
+def test_env_names_hermes_reads_as_a_platform_a_left_core_feature_or_a_locked_key_are_locked(name):
+    """Not filed under messaging by Hermes main (none for the platforms that left core, CAMOFOX_URL,
+    MSGRAPH_WEBHOOK_ENABLED and the env spellings of locked and required keys, a setting for RAFT_PROFILE): before
+    4.2.4 each was not classified, and ``env:<NAME>`` let it through."""
+    found = allowed.env_findings({name: "x"}, unlocked=[f"env:{name}"])
+    assert paths(found) == [(f"env:{name}", LOCKED)], found
+    assert "locked" in allowed.unlock_problem(f"env:{name}")

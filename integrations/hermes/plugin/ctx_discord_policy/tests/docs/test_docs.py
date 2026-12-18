@@ -185,13 +185,18 @@ def test_readme_names_the_reads_outside_the_published_api():
                    "`tools.transcription_common.BUILTIN_STT_PROVIDERS`",
                "from tools.tts_tool import BUILTIN_TTS_PROVIDERS": "`tools.tts_tool.BUILTIN_TTS_PROVIDERS`",
                "from hermes_cli.config_backups import backup_config, list_config_backups":
-                   "`hermes_cli.config_backups.backup_config`"}
+                   "`hermes_cli.config_backups.backup_config`",
+               "from hermes_cli.left_core_migration import LEFT_CORE, feature_in_use":
+                   "`hermes_cli.left_core_migration.feature_in_use`",
+               "from hermes_cli.left_core_migration import retired_platform_keys":
+                   "`hermes_cli.left_core_migration.retired_platform_keys`"}
     for statement, named in private.items():
         assert statement in sources, statement
         assert named in section, named
     assert "`hermes_cli.config_backups.list_config_backups`" in section
-    # the count the README gives is the number of names (the install contract test pins the same thirteen)
-    assert "Thirteen names outside Hermes' published plugin API" in section
+    assert "`hermes_cli.left_core_migration.LEFT_CORE`" in section
+    # the count the README gives is the number of names (the install contract test pins the same sixteen)
+    assert "Sixteen names outside Hermes' published plugin API" in section
 
 
 def test_readme_names_every_environment_key_the_plugin_reads():

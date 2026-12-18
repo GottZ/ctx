@@ -66,7 +66,9 @@ adds keeps member profiles closed until it is classified. A profile passes only 
   allowed keys refuse values: a context engine other than Hermes' compressor, an external memory provider, a
   Codex app-server runtime, a provider command (`key_cmd`), a speech provider that is not one of Hermes' own, a
   terminal backend other than `local` (`terminal.backend`, or its legacy name `terminal.env_type`), phone numbers
-  left unmasked, a plugin other than this one, Hermes'
+  left unmasked, `browser.cloud_provider: camofox` and a toolset in `platform_toolsets` or `toolsets` that Hermes
+  reads as use of a feature that left its core (`spotify`, `homeassistant`, `hermes-qqbot`, ...; below), a plugin
+  other than this one, Hermes'
   platform adapters and the platform plugins Hermes installs into every profile by default (from Hermes 0.24.0 QQ
   Bot and Weixin, recorded in `_default_plugins_installed`: each registers a platform and nothing else, stays idle
   without its credentials, and those stay locked in the `.env`) in `plugins.enabled`, unless it is one of the other
@@ -81,7 +83,15 @@ adds keeps member profiles closed until it is classified. A profile passes only 
   there is named by path and reason, never by value;
 - **nothing locked is set**, which no setting can allow: `hooks` (but `hooks.output_spill`'s switch and sizes),
   `hooks_auto_accept`, secret managers (`secrets`), `gateway.proxy_url`, `gateway.media_delivery_allow_dirs`, a
-  platform block and any platform's `enabled` or `token` (a bot of the profile's own), `model.codex_bin`,
+  platform block (a bot of the profile's own: Hermes enables a platform plugin whose adapter finds its credentials
+  in the block, also without `enabled` or a token) of every platform the running Hermes knows, the platform plugins it
+  ships (irc, teams, line, google_chat, ...) and the platforms that left its core included: `platforms.*`,
+  `gateway.platforms.*`, `gateway.<platform>` in any case or under a plugin's manifest name (`gateway.Discord`,
+  `gateway.irc-platform`), and every key of a top-level `<platform>:` block but `channel_overrides` and the settings
+  reviewed for Discord, Slack, Telegram, Matrix and Mattermost; for a name the check does not know (a platform a
+  plugin may register), a top-level block's `enabled`, `token` and `api_key` and a `gateway.<name>` block with
+  settings (but Hermes' own gateway settings such as `gateway.streaming`),
+  `model.codex_bin`,
   `providers.*.key_cmd`, `plugins.host`, the keys under `plugins.entries.*` that widen what a plugin may do,
   the switches and tool filters of plugins' MCP servers (`plugins.mcp_tools`), `security.allow_private_urls` and its
   legacy spelling `browser.allow_private_urls`, `security.fake_ip_ranges`, `skills.inline_shell`, further skill
@@ -98,8 +108,14 @@ adds keeps member profiles closed until it is classified. A profile passes only 
   one classified included, is a finding: `hermes ctx-discord-policy check-profile <profile>` names each;
 - **its `.env` sets only names that may reach members' turns** (names are read, values never shown): model
   providers' credentials and endpoints (what Hermes files under `provider`) pass; `GATEWAY_PROXY_URL`,
-  `GATEWAY_PROXY_KEY`, `DISCORD_BOT_TOKEN`, every platform adapter's setting or credential, `HERMES_ACCEPT_HOOKS`,
-  `HERMES_ENABLE_PROJECT_PLUGINS` and a `TERMINAL_ENV` other than `local` are locked; any other name passes only
+  `GATEWAY_PROXY_KEY`, `DISCORD_BOT_TOKEN`, every platform adapter's setting or credential (what Hermes files under
+  `messaging`, and every name a platform plugin, a platform that left Hermes' core or a default catalog platform
+  declares, whatever Hermes files it under: `RAFT_PROFILE`, `QQ_APP_ID`, `HASS_TOKEN`, `MSGRAPH_WEBHOOK_ENABLED`,
+  ...), `CAMOFOX_URL` (below), `HERMES_ACCEPT_HOOKS`, `HERMES_ENABLE_PROJECT_PLUGINS`, the environment spellings of
+  locked and required keys (`HERMES_ALLOW_PRIVATE_URLS`, `HERMES_MEDIA_DELIVERY_STRICT`,
+  `HERMES_MEDIA_TRUST_RECENT_FILES`, `HERMES_MEDIA_ALLOW_DIRS`, `HERMES_LOCAL_STT_COMMAND`,
+  `HERMES_IGNORE_USER_CONFIG`; Hermes reads these from the process environment, which a run of Hermes in the member
+  profile alone fills from its `.env`) and a `TERMINAL_ENV` other than `local` are locked; any other name passes only
   as `env:<NAME>` in `member_profile_keys`; the same for the administrator's managed `.env`, which Hermes lays over
   every profile's;
 - **its home adds nothing**: no cron jobs (`cron/jobs.json`: the gateway runs them in the profile without a
@@ -117,6 +133,13 @@ adds keeps member profiles closed until it is classified. A profile passes only 
   directory exists and is empty but for its empty git repository, and every skill Hermes finds for the profile is
   in `skills.disabled`, in the file as written and as Hermes loads it (only that list stops Hermes' own skill
   `hermes-agent`, and Hermes' loader reads it with the managed overlay laid over it);
+- **Hermes installs no feature that left its core into it by itself**: for a feature that left Hermes' core for a catalog plugin (Camofox,
+  Spotify, Home Assistant, GitHub Copilot, Gemini, the agent importers, QQ Bot, Weixin, Feishu, ...), Hermes counts a
+  home as using it by its own reading of the home's `config.yaml`, `.env`, `auth.json` and files (a provider in one of
+  its model routes, a login, a toolset selected for another platform, `import-sync.json`, ...) and then installs and
+  enables that plugin there at the next agent start (a member's turn included) and for every served profile at
+  gateway start, before any check of the plugin runs. The check asks Hermes
+  (`hermes_cli/left_core_migration`) and names each such feature with what selects it;
 - **the plugin itself runs there**: its copy is installed in the member profile's home (`plugins/ctx_discord_policy`
   with its `plugin.yaml` and `__init__.py`, as `hermes -p <profile> plugins install` places it, or a link to such a
   folder) and enabled there (`plugins.enabled` names it exactly as written, `plugins.disabled` does not), in the file
@@ -169,7 +192,8 @@ its skill bundles, `plugins/` with each plugin's `plugin.yaml` and Hermes' insta
 directory, the default profile's settings, the policy store, the ledger, the gateway's pid file and the fields of
 the running gateway's record `gateway_state.json` the check reads: the process it names and the profiles it serves,
 not the counters Hermes rewrites the file for whenever a turn starts or ends), and for at most 10 seconds
-(`CHECK_TTL`) for what that does not show (Hermes' resolver, the administrator's managed overlay, a skill's text): a
+(`CHECK_TTL`) for what that does not show (Hermes' resolver, the administrator's managed overlay, a skill's text,
+Hermes' reading of whether the profile uses a feature that left its core): a
 profile widened on the host is checked again by the next message, or counts as checked for up to 10 seconds where
 the change is one of those. Hermes' configuration, the first line, does not depend on that; but what the check finds
 after an Apply, without the plugin loaded, takes effect ("Without the plugin"). With the plugin loaded in the bot's
@@ -605,6 +629,28 @@ configuration (a server's state, member role, channels, wake names) it shows rea
 profiles and those out; activating, finishing and pausing are in `/policy` and on the CLI. The page never writes
 Hermes' configuration beyond the plugin's own settings.
 
+## Upgrading from 4.2.3
+
+Update the plugin in every member profile and in the bot's profile, then run `check-profile` for each member
+profile (or look at `status`). Nothing new is written, so a member profile that passed before fails only where it
+carries one of the following; each finding names the key or the feature. Remove it there and apply (`/policy` →
+Apply configuration, or `hermes ctx-discord-policy apply`):
+
+1. A key in a platform block of the member profile that is not one of the reviewed settings (for Discord, Slack,
+   Telegram, Matrix and Mattermost) or `channel_overrides`, or any key of the block of a platform the plugin did not
+   count as one before (irc, teams, line, google_chat, a2a, buzz, ntfy, photon, raft, simplex, homeassistant,
+   yuanbao), and a `gateway.<name>` block under another case or a manifest name (`gateway.Discord`). An entry in
+   `member_profile_keys` no longer opens one: Hermes switches such a platform on from its credentials there.
+2. `browser.cloud_provider: camofox`, `CAMOFOX_URL` in the `.env`, or a toolset Hermes reads as use of a feature that
+   left its core in `platform_toolsets` or `toolsets`.
+3. A `.env` name that switches a platform on (`RAFT_PROFILE`, `QQ_APP_ID`, `HASS_TOKEN`, `MSGRAPH_WEBHOOK_ENABLED`,
+   ...) or an environment spelling of a locked or required key (`HERMES_ALLOW_PRIVATE_URLS`, ...), even where an
+   `env:<NAME>` entry allowed it before.
+4. Anything Hermes counts as use of a feature that left its core (a Copilot or Gemini provider in a model route, a
+   Spotify login in `auth.json`, `import-sync.json`, ...): Hermes would install that feature's plugin into the
+   profile by itself. If it already did, the plugin's folder is a finding as well: `hermes -p <profile> plugins
+   remove <name>`.
+
 ## Upgrading from 4.2.2
 
 1. **Update the plugin in every member profile first, then in the bot's profile, and apply at once** (`/policy` →
@@ -892,7 +938,7 @@ the plugin").
   (`agent.secret_scope`) to find server members and user names on Discord when you add an operator
   (`member_search: off` turns that off), and the dashboard's public URL (`HERMES_DASHBOARD_PUBLIC_URL` or
   `dashboard.public_url`) for its origin check.
-- **Thirteen names outside Hermes' published plugin API** (`hermes_cli/data/plugin_api.json`), all in
+- **Sixteen names outside Hermes' published plugin API** (`hermes_cli/data/plugin_api.json`), all in
   `dsp/hermes_api.py` and all read-only but the two of one write; `hermes plugins validate` lists them as warnings:
   - `gateway.profile_routing`: the field list of its `ProfileRoute` and its `ROUTES_FOLLOW_CONFIG` flag
     (capability probe): the plugin uses a route's `history_backfill` field and live route reloading as soon as
@@ -917,6 +963,11 @@ the plugin").
     (`tools.transcription_common.BUILTIN_STT_PROVIDERS` and `tools.tts_tool.BUILTIN_TTS_PROVIDERS` on 0.23.2):
     Hermes' own speech providers, so a member profile names only one the running Hermes ships; where they cannot be
     read, the plugin's reviewed lists count alone;
+  - `hermes_cli.left_core_migration.LEFT_CORE`, `hermes_cli.left_core_migration.feature_in_use` and
+    `hermes_cli.left_core_migration.retired_platform_keys`: the features that left Hermes' core and Hermes' own reading
+    of whether a home uses one (for such a home Hermes installs the feature's plugin by itself), asked for each member
+    profile's home, and the platforms among them; there is no public way to ask what Hermes will install into a
+    profile; where it cannot answer, that is a finding;
   - the write: `hermes_cli.config_backups.backup_config` with `hermes_cli.config_backups.list_config_backups`,
     after an apply wrote a member
     profile's `config.yaml` (of a file that parses only): the good copy Hermes falls back to when the file breaks,

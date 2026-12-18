@@ -2,6 +2,70 @@
 
 Changes of the plugin from 3.0.3 on. Earlier versions are described in the commit history of this directory.
 
+## 4.2.4
+
+Three gaps the independent review of 4.2.3 named, each closed as a class: the member-profile check now knows every
+platform the running Hermes takes and every key it reads a platform block under; it refuses what makes Hermes install
+the plugin of a feature that left its core into a member profile by itself; and it locks the `.env` names that switch
+a platform on or stand for a locked key.
+
+### Security
+
+- **Every platform Hermes takes, by every key it reads.** The check took its platform names from Hermes' `Platform`
+  members. From Hermes 1.0 on these lack every platform plugin Hermes ships (irc, teams, line, google_chat, a2a, buzz,
+  ntfy, photon, raft, simplex) and the platforms that left its core, while `Platform(key)` takes them, also by their
+  manifest names (`irc-platform`) and in any case. So `irc.enabled` or `gateway.irc` were not classified, and an
+  entry in `member_profile_keys` let them through; `gateway.Discord: {enabled: true}` passed the same way and switched
+  Discord on in the member profile (executed on Hermes main). The names now come from every source Hermes reads
+  (members, its shipped platform plugins by folder and manifest name, the platforms that left core and their old keys,
+  the platform registry), with the plugin's reviewed list beside them, and `gateway.<key>` is compared as Hermes does.
+  A top-level platform block is locked as a whole, but for `channel_overrides` and the reviewed settings of Discord,
+  Slack, Telegram, Matrix and Mattermost: Hermes switches a platform plugin on when its adapter finds its credentials
+  in the block, without `enabled` or a token (`teams: {client_id, client_secret, tenant_id}` switched Teams on in the
+  gateway configuration Hermes loads for the profile, executed). For a name nobody knows at check time (a platform a
+  plugin may register later), a top-level block's `enabled`, `token` and `api_key` and a `gateway.<name>` block with
+  settings are locked; Hermes' own gateway settings (`gateway.streaming`, `gateway.stt`, ...) keep their class.
+- **Nothing that makes Hermes install a plugin into a member profile by itself.** For a feature that left Hermes'
+  core for a catalog plugin, Hermes reads each home and, when it counts the home as using the feature, installs and
+  enables the plugin there at the next agent start (a member's routed turn included) and for every served profile at
+  gateway start (`hermes_cli/left_core_migration`, on 0.23.2, 1.0.4 to 1.0.6 and main), before any check of the
+  plugin runs. Before 4.2.4 the check allowed most of what counts as use: `browser.cloud_provider: camofox` (in a home
+  without a config stamp or one below 52), `CAMOFOX_URL` with an operator's entry, a toolset of such a feature in
+  another platform's `platform_toolsets` row or in `toolsets` (`spotify`, `homeassistant`, `hermes-qqbot`, ...), the
+  credentials of a platform that left core with an entry, a Spotify login in `auth.json`, `import-sync.json`, and a
+  GitHub Copilot or Gemini provider in a model route. Those config keys are refused now, the `.env` names locked, and
+  the check asks Hermes' own predicate for the home (`feature_in_use`, read-only) and names every feature Hermes
+  counts as used, also one a later Hermes moves out of its core. A member profile as the plugin prepares it uses none
+  (executed on Hermes main).
+- **`.env` names that switch a platform on or stand for a locked key are locked.** Every name a platform plugin, a
+  platform that left core or a default catalog platform declares is locked like a platform's credential, whatever
+  Hermes' own list files it under (`RAFT_PROFILE` is a setting there; the platforms that left core list none);
+  `MSGRAPH_WEBHOOK_ENABLED`, read through the member profile's secret scope, switched the Microsoft Graph webhook on
+  for the member profile (executed). The environment spellings of locked and required keys are locked like
+  `HERMES_ACCEPT_HOOKS`: `HERMES_ALLOW_PRIVATE_URLS`, `HERMES_MEDIA_DELIVERY_STRICT`, `HERMES_MEDIA_TRUST_RECENT_FILES`,
+  `HERMES_MEDIA_ALLOW_DIRS`, `HERMES_LOCAL_STT_COMMAND`, `HERMES_IGNORE_USER_CONFIG`. Hermes reads these from the
+  process environment, which a member's routed turn does not take from the member profile's `.env` (executed for
+  `HERMES_ALLOW_PRIVATE_URLS`: off in the routed scope); a run of Hermes in the member profile alone loads that file
+  into the process environment.
+
+### For operators: what you see after the update
+
+Nothing new is written, so no apply is needed for the plugin's own values. A member profile that passed under 4.2.3
+fails its check only where it carries one of the above, also where an entry in `member_profile_keys` allowed it:
+a key of a platform block that is not a reviewed setting, a platform the plugin did not count before, a
+`gateway.<name>` block under another case or name, `browser.cloud_provider: camofox`, a toolset of a feature that
+left Hermes' core, one of the `.env` names above, or anything Hermes counts as use of such a feature (the finding
+names it with what selects it). Remove it from the member profile, then apply; if Hermes already installed such a
+plugin, remove its folder too (`hermes -p <profile> plugins remove <name>`). A profile Hermes creates passes, on
+Hermes main, 0.23.2 and 1.0.6 (executed).
+
+### Changed
+
+- The check names three more of Hermes' modules outside its published plugin API
+  (`hermes_cli.left_core_migration.LEFT_CORE`, `feature_in_use`, `retired_platform_keys`); the README lists them.
+- The contract suite reports a platform name Hermes takes that the plugin's list lacks, and a toolset Hermes counts
+  as use of a feature that left its core that the allowlist does not refuse.
+
 ## 4.2.3
 
 The review of Hermes' `DEFAULT_CONFIG` between the commit the allowlist was built on (Hermes main 1c995639) and
