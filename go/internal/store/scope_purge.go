@@ -71,7 +71,7 @@ import (
 // deleted. A run without a filter writes it even when it counted nothing:
 // a scope without blocks and blobs can still hold call archive rows without
 // block ids (#680), which such a run deletes, and the row is the mark the
-// call archive's writer reads (ArchiveScopePurgedSince): a row without block
+// call archive's writer reads (HoldArchiveScopes): a row without block
 // ids that began before the run's as_of and reaches the writer after it is
 // not written.
 
