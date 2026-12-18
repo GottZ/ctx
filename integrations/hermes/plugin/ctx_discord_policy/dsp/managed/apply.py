@@ -51,7 +51,7 @@ from .desired import (PLUGINS_OFF_KEY, TOOLSETS_OFF_KEY, Desired, FileWish, Serv
 from .liveness import GatewayStart, gateway_start, in_force, retired_targets, routed_profiles, still_routed
 from .reconcile import Change, _lists, _record_path, own_routes, reconcile, verify
 from .restricted import (ProfileCheck, bundled_platform_plugins, check as check_profile, check_with_config,
-                         defaults_to_turn_off, toolsets_off_form_problem, toolsets_to_disable)
+                         defaults_to_turn_off, home_blocked, toolsets_off_form_problem, toolsets_to_disable)
 
 BACKFILL_ENV = "DISCORD_HISTORY_BACKFILL"
 # Environment variables that win over config.yaml for the keys the plugin writes (``adapter.py:_gate_raw``,
@@ -438,6 +438,14 @@ def apply(desired: Desired, *, root: Optional[Path] = None, dry_run: bool = Fals
                     checks[profile] = ProfileCheck(profile, ("the profile does not exist",))
                 continue
             home = hermes_api.profile_home(profile, root)
+            blocked = home_blocked(home) if is_member else []
+            if blocked:
+                # Hermes' reader of the file, and the check, would wait on a FIFO there: nothing of the profile is read
+                unprepared[profile] = "; ".join(blocked)
+                report.problems.append(f"profile {profile!r}: {unprepared[profile]}; nothing written there, the "
+                                       "servers that use it are not let in and no new route leads there")
+                checks[profile] = ProfileCheck(profile, tuple(blocked))
+                continue
             try:
                 path_exists = hermes_api.config_path(home).is_file()
                 doc = hermes_api.read_config_raw(home)

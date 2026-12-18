@@ -819,3 +819,106 @@ def test_red_a_left_core_toolset_in_the_discord_row_on_disk_refuses_the_first_ap
     assert _hermes_installs(home, tmp_path, monkeypatch) == set()
     admitted, why = _apply_members(root)
     assert admitted and not why, why
+
+
+WHOLE_CHECK_STALLS = [".env", "auth.json", "skills/notes/SKILL.md"]
+
+
+def _hermes_reads_the_home(home: Path) -> None:
+    """What the member-profile check has Hermes do with the home beside its left-core reading: its skill finder, and
+    its toolset resolver for the profile's Discord turns on the path the check asks about where the plugin's toolset
+    is not registered (a list that names no registered toolset: Hermes then looks for xAI credentials in .env and
+    auth.json, ``_composite_toolsets``)."""
+    from hermes_cli.tools_config import _get_platform_tools
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+    from tools.skills_tool import find_all_skills
+
+    token = set_hermes_home_override(str(home))
+    try:
+        find_all_skills(skip_disabled=True)
+        _get_platform_tools({"platform_toolsets": {"discord": ["no toolset of this name"]}}, "discord")
+    finally:
+        reset_hermes_home_override(token)
+
+
+@pytest.mark.parametrize("name", WHOLE_CHECK_STALLS)
+def test_red_a_fifo_in_the_member_home_stalls_hermes_and_the_whole_check_names_it_instead(hermes, tmp_path,
+                                                                                        monkeypatch, name):
+    """Hermes' toolset resolver and skill finder wait on a FIFO in place of ``.env``, ``auth.json`` or a ``SKILL.md`` of
+    the member profile's home; the whole member-profile check looks at those files first and answers at once with the
+    one finding. Red before: the check waited (executed on 1.0.5)."""
+    import time as clock
+
+    from dsp.managed import restricted
+
+    _test_home(tmp_path, monkeypatch)
+    w = build_world(hermes, tmp_path, monkeypatch)
+    home = _home(w)
+    path = home / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.exists():
+        path.unlink()
+    os.mkfifo(path)
+    hermes_reading, _ = _in_thread(lambda: _hermes_reads_the_home(home))
+    checking, box = _in_thread(lambda: restricted.check("members", w.root))
+    try:
+        checking.join(30)
+        hermes_reading.join(3)
+        stalled = hermes_reading.is_alive()
+        hermes.write_report(f"whole-check-stall-{name.replace('/', '_')}", {"hermes_stalls": stalled})
+        assert stalled, "Hermes' reading did not wait on the FIFO: this case shows nothing"       # the gap
+        assert not checking.is_alive(), "the check waited on the FIFO"
+        assert box["value"].problems == (f"{path} is a FIFO, not a regular file: Hermes opens it when it reads the "
+                                         "profile's home, and a FIFO there stalls that reading, so the profile cannot "
+                                         "be checked; make it a regular file or remove it",), box["value"].problems
+    finally:
+        deadline = clock.monotonic() + 10
+        while (hermes_reading.is_alive() or checking.is_alive()) and clock.monotonic() < deadline:
+            _release(path)
+            clock.sleep(0.05)
+        _forget_plugin_modules()
+
+
+def test_every_file_of_the_member_home_the_whole_check_opens_is_looked_at_first(hermes, tmp_path, monkeypatch):
+    """Every file of the member profile's home opened with a blocking open while the check runs, as it is and as it
+    would be prepared (recorded by an audit hook, in a home that has each file Hermes reads, a skill among them), is
+    one the check looks at first (``hermes_api.home_paths``); the plugin's own reads that cannot wait
+    (``read_small``: ``O_NONBLOCK``) are left out. A file a later Hermes opens in addition fails this."""
+    import sys
+
+    from dsp import hermes_api
+    from dsp.managed import restricted
+
+    _test_home(tmp_path, monkeypatch)
+    w = build_world(hermes, tmp_path, monkeypatch)
+    home = _home(w)
+    _edit_member_config(w, lambda doc: doc.update(WEIXIN_WAITING))
+    for name, text in ((".env", "HASS_TOKEN=\nXAI_API_KEY=\n"), ("auth.json", "{}"), ("gateway.json", "{}"),
+                       ("cron/jobs.json", '{"jobs": []}'), ("weixin/accounts/acc.json", "{}"), ("import-sync.json", "{}"),
+                       ("skills/notes/SKILL.md", "---\nname: notes\ndescription: d\n---\nbody\n")):
+        (home / name).parent.mkdir(parents=True, exist_ok=True)
+        (home / name).write_text(text, encoding="utf-8")
+    opened: list[str] = []
+    recording = [False]
+
+    def hook(event, args):
+        if recording[0] and event == "open" and args and isinstance(args[0], (str, bytes, os.PathLike)):
+            flags = args[2] if len(args) > 2 and isinstance(args[2], int) else 0
+            if not flags & getattr(os, "O_NONBLOCK", 0):
+                opened.append(os.fsdecode(args[0]))
+    sys.addaudithook(hook)
+    recording[0] = True
+    try:
+        restricted.check("members", w.root)
+        restricted.check("members", w.root, prepared=True)
+    finally:
+        recording[0] = False
+        _forget_plugin_modules()
+    # Hermes 0.23.2 writes a good copy of config.yaml as it parses it (backups/config/config.yaml.good.<second>): a new
+    # file named by the second it is made, not one of the home's files the check could look at first
+    inside = sorted({str(Path(p).relative_to(home)) for p in opened if Path(p).is_relative_to(home)
+                     and not Path(p).relative_to(home).parts[0] == "backups"})
+    looked_at = {str(p.relative_to(home)) for p in hermes_api.home_paths(home)}
+    hermes.write_report("whole-check-opened", {"opened": inside, "looked_at": sorted(looked_at)})
+    assert {".env", "auth.json", "skills/notes/SKILL.md"} <= set(inside), inside       # the hook saw Hermes read
+    assert set(inside) <= looked_at, sorted(set(inside) - looked_at)

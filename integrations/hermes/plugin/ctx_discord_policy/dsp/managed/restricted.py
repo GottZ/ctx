@@ -390,6 +390,9 @@ def check(name: str, root: Optional[Path] = None, *, unlocked: Iterable[str] = (
         return ProfileCheck(name, ("the profile does not exist (create it with `hermes profile create "
                                    f"{name}`)",))
     home = hermes_api.profile_home(name, root)
+    blocked = home_blocked(home) if name != "default" else []
+    if blocked:
+        return ProfileCheck(name, tuple(blocked))
     config = hermes_api.read_config_plain(home)
     changed = False
     if prepared and name != "default":
@@ -408,7 +411,11 @@ def check_with_config(name: str, home: Path, config: Optional[dict[str, Any]], *
     unreadable) as its ``config.yaml``: the file as written, the same file as Hermes loads it, its ``.env`` and its
     home, each with the operator's ``unlocked`` entries. :func:`check` reads the file (or prepares it in memory);
     the configuration manager passes the file it is about to write (``pending``, ``workspace_pending``: see
-    :func:`home_problems`). One composition for both, so the two can never see a profile differently."""
+    :func:`home_problems`). One composition for both, so the two can never see a profile differently. A file of the
+    home Hermes would open that is no regular file ends the check before Hermes is asked (:func:`home_blocked`)."""
+    blocked = home_blocked(home) if name != "default" else []
+    if blocked:
+        return ProfileCheck(name, tuple(blocked))
     plugins = None if platform_plugins is None else frozenset(platform_plugins)
     off = toolsets_to_disable(home, config) if name != "default" and config is not None else frozenset()
     result = check_config(name, config, home=home, platform_plugins=plugins, unlocked=unlocked, toolsets_off=off)
@@ -418,6 +425,27 @@ def check_with_config(name: str, home: Path, config: Optional[dict[str, Any]], *
     extra = home_problems(name, home, pending=pending, workspace_pending=workspace_pending, config=config)
     return ProfileCheck(name, result.problems + tuple(f.text for f in loaded) + tuple(f.text for f in env)
                         + tuple(extra), result.findings + loaded + tuple(env))
+
+
+def home_blocked(home: Path) -> list[str]:
+    """A finding for each file of the member profile's home that the check would have Hermes open, or would open
+    itself with a blocking read, and that is no regular file (``hermes_api.home_unreadable``: a FIFO, a device, a
+    folder): Hermes opens these files without looking at what they are, and its reading would wait on a FIFO without
+    a writer, the check with it, which runs before members' turns (the review bot's question on PR #714; executed on
+    Hermes 1.0.5 for ``.env``, ``auth.json``, ``config.yaml``, ``gateway.json``, ``cron/jobs.json`` and a
+    ``SKILL.md``). The check then asks Hermes nothing about the profile: it fails."""
+    return [_blocked_text(path, what, "") for path, what in hermes_api.home_unreadable(home)]
+
+
+def _blocked_text(path: Path, what: str, reading: str) -> str:
+    """The finding for a file of the home Hermes would open that is no regular file (``reading``: which reading of
+    Hermes, "" for the whole check)."""
+    if what == hermes_api.UNLISTED:
+        return (f"{path} is {what}: Hermes opens a file in it by its name when it reads the profile's home{reading}, "
+                "and a FIFO there would stall that reading, so the profile cannot be checked; let the gateway's user "
+                "list the folder, or remove it")
+    return (f"{path} is {what}, not a regular file: Hermes opens it when it reads the profile's home{reading}, and a "
+            "FIFO there stalls that reading, so the profile cannot be checked; make it a regular file or remove it")
 
 
 LOADED_NOTE = (" (in the configuration as Hermes loads it: the administrator's managed overlay or an expanded ${...} "
@@ -563,10 +591,7 @@ def left_core_problems(home: Path) -> list[str]:
     try:
         found = hermes_api.left_core_installs(home)
     except hermes_api.LeftCoreBlocked as exc:
-        return [f"{path} is {what}, not a regular file: Hermes opens it when it reads the profile's home for the "
-                "features that left its core, and a FIFO there stalls that reading, so whether Hermes installs a "
-                "plugin into the profile by itself cannot be known; make it a regular file or remove it"
-                for path, what in exc.unreadable]
+        return [_blocked_text(path, what, " for the features that left its core") for path, what in exc.unreadable]
     except hermes_api.LeftCoreUnknown as exc:
         _log_left_core_unknown(exc, home)
         cause = type(exc.cause).__name__

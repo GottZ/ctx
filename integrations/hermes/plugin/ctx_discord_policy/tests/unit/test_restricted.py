@@ -1176,7 +1176,7 @@ def test_the_operator_allows_an_env_name_never_a_locked_one(world, classified):
 def test_an_unreadable_env_is_a_problem(world):
     (world.home("members") / ".env").mkdir()
     result = check(world)
-    assert any(".env cannot be read" in p for p in result.problems), result.problems
+    assert any(".env is a folder, not a regular file" in p for p in result.problems), result.problems
 
 
 def test_without_hermes_reader_an_env_cannot_be_read_and_the_profile_fails(world, monkeypatch):
@@ -1402,7 +1402,7 @@ def test_a_head_that_is_not_utf8_fails_the_profile_and_never_stops_the_apply(wor
 
 @pytest.mark.parametrize("how", SPOILS)
 @pytest.mark.parametrize("where, needle", [(("gateway.json",), "gateway.json"), (("cron", "jobs.json"), "jobs.json"),
-                                           ((".env",), ".env cannot be read")])
+                                           ((".env",), ".env")])
 def test_a_file_of_the_home_that_cannot_be_read_is_a_finding_never_an_error(world, monkeypatch, how, where, needle):
     """``gateway.json``, ``cron/jobs.json`` and ``.env`` that are not a readable small file (a folder, a FIFO, larger
     than the plugin reads, behind a folder it may not search): the check names the file and returns (red before: a
@@ -2059,8 +2059,46 @@ def test_a_file_hermes_left_core_reading_opens_that_is_no_regular_file_is_a_find
     problems = restricted.left_core_problems(home)
     assert problems == [f"{home / 'auth.json'} is {what}, not a regular file: Hermes opens it when it reads the "
                         "profile's home for the features that left its core, and a FIFO there stalls that reading, "
-                        "so whether Hermes installs a plugin into the profile by itself cannot be known; make it a "
-                        "regular file or remove it"], problems
+                        "so the profile cannot be checked; make it a regular file or remove it"], problems
+
+
+def test_a_folder_of_saved_logins_the_check_cannot_list_is_a_finding(monkeypatch, tmp_path):
+    """The independent review of these commits (M32): Hermes opens ``weixin/accounts/<account>.json`` by its name, which
+    a gateway user may do in a folder it may search but not list; the check cannot see what is there, so the folder
+    is a finding of its own (simulated: listing it fails)."""
+    home = tmp_path / "members"
+    (home / "weixin" / "accounts").mkdir(parents=True)
+    real = os.scandir
+
+    def scandir(path="."):
+        if Path(path) == home / "weixin" / "accounts":
+            raise PermissionError(13, "Permission denied", str(path))
+        return real(path)
+    monkeypatch.setattr(os, "scandir", scandir)
+    _left_core_module(monkeypatch)
+    problems = restricted.left_core_problems(home)
+    assert problems == [f"{home / 'weixin' / 'accounts'} is a folder the check cannot list: Hermes opens a file in it "
+                        "by its name when it reads the profile's home for the features that left its core, and a FIFO "
+                        "there would stall that reading, so the profile cannot be checked; let the gateway's user list "
+                        "the folder, or remove it"], problems
+    assert [what for _p, what in hermes_api.home_unreadable(home)] == [hermes_api.UNLISTED]
+
+
+def test_a_file_of_the_home_that_cannot_be_looked_at_is_passed_over(monkeypatch, tmp_path):
+    """The independent review (M31): where ``os.stat`` fails otherwise than with "not there" (a folder above it this
+    process may not search), Hermes' open fails too and nothing waits: no finding from this look (the check's own
+    readers of the file name it where they read it)."""
+    home = tmp_path / "members"
+    home.mkdir()
+    (home / "auth.json").write_text("{}", encoding="utf-8")
+    real = os.stat
+
+    def stat_(path, *args, **kwargs):
+        if Path(path) == home / "auth.json":
+            raise PermissionError(13, "Permission denied", str(path))
+        return real(path, *args, **kwargs)
+    monkeypatch.setattr(os, "stat", stat_)
+    assert hermes_api.home_unreadable(home) == []
 
 
 def test_the_files_of_hermes_left_core_reading_are_only_looked_at_where_hermes_has_one(monkeypatch, tmp_path):
@@ -2108,3 +2146,52 @@ def test_a_left_core_finding_from_the_discord_row_on_disk_says_to_take_it_out_by
                                     f"so take {named} out of that list in config.yaml by hand, then apply"), problems
     else:
         assert "by hand" not in problems[0], problems
+
+
+# The same question for the whole check: beside the left-core reading, Hermes' toolset resolver (credentials in .env
+# and auth.json, with the lock auth.lock) and its skill finder (every SKILL.md) open files of the member profile's home
+# without looking at them (executed on 1.0.5: a FIFO .env, auth.json or SKILL.md stalled the check after 41d7ce25).
+HOME_FILES = [".env", "auth.json", "auth.lock", "config.yaml", "gateway.json", "cron/jobs.json",
+              "weixin/accounts/acc.json", "skills/notes/SKILL.md", "skills/a/b/DESCRIPTION.md",
+              "plugins/ctx_discord_policy/plugin.yaml", "plugins/other/plugin.yml"]
+
+
+@pytest.mark.parametrize("name", HOME_FILES)
+def test_a_file_of_the_member_home_hermes_would_open_that_is_a_fifo_ends_the_check_before_hermes_is_asked(
+        world, monkeypatch, name):
+    """The check and the apply look at every file of the home the check has Hermes open (``hermes_api.home_paths``)
+    first: one that is a FIFO is the profile's only finding, nothing of Hermes is asked about it (here: its resolver
+    and skill finder, recorded), and an apply leaves the profile unprepared. Red before: the check went on into
+    Hermes."""
+    home = world.home("members")
+    path = home / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.exists():
+        path.unlink()
+    os.mkfifo(path)
+    asked = []
+    monkeypatch.setattr(hermes_api, "effective_discord_toolsets", lambda *a, **k: asked.append("resolver"))
+    monkeypatch.setattr(hermes_api, "skill_names", lambda *a, **k: asked.append("skills"))
+    result = check(world)
+    assert asked == [] and result.problems == (
+        f"{path} is a FIFO, not a regular file: Hermes opens it when it reads the profile's home, and a FIFO there "
+        "stalls that reading, so the profile cannot be checked; make it a regular file or remove it",), result.problems
+    report = apply(desired(), root=world.root, now=world.now, dry_run=True)
+    assert asked == [] and not report.checks["members"].ok and GUILD in report.pending, report.problems
+    assert any(f"{path} is a FIFO" in p for p in report.problems), report.problems
+
+
+def test_the_skills_of_a_member_home_are_looked_at_as_hermes_walks_them(tmp_path):
+    """Every file under ``skills/``, links to folders followed (each real folder once, a loop ends), as Hermes' skill
+    finder walks the tree; a folder that cannot be listed is passed over, as Hermes passes it over."""
+    home = tmp_path / "members"
+    (home / "skills" / "a").mkdir(parents=True)
+    (home / "skills" / "a" / "SKILL.md").write_text("x", encoding="utf-8")
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    os.mkfifo(elsewhere / "SKILL.md")
+    (home / "skills" / "linked").symlink_to(elsewhere, target_is_directory=True)
+    (home / "skills" / "a" / "loop").symlink_to(home / "skills", target_is_directory=True)
+    paths = hermes_api.home_paths(home)
+    assert home / "skills" / "a" / "SKILL.md" in paths and home / "skills" / "linked" / "SKILL.md" in paths
+    assert [what for _p, what in hermes_api.home_unreadable(home)] == ["a FIFO"]

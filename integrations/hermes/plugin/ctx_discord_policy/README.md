@@ -133,6 +133,11 @@ adds keeps member profiles closed until it is classified. A profile passes only 
   directory exists and is empty but for its empty git repository, and every skill Hermes finds for the profile is
   in `skills.disabled`, in the file as written and as Hermes loads it (only that list stops Hermes' own skill
   `hermes-agent`, and Hermes' loader reads it with the managed overlay laid over it);
+- **every file of its home that the check has Hermes read is a regular file** (`config.yaml`, `.env`, `auth.json`,
+  `auth.lock`, `gateway.json`, `cron/jobs.json`, a saved Weixin login, the manifests under `plugins/`, the files under
+  `skills/`): Hermes opens them without looking at what they are, and a FIFO there would stall its reading and the
+  check with it, which runs before members' turns. The check names such a file and asks Hermes nothing about the
+  profile;
 - **Hermes installs no feature that left its core into it by itself**: for a feature that left Hermes' core for a catalog plugin (Camofox,
   Spotify, Home Assistant, GitHub Copilot, Gemini, the agent importers, QQ Bot, Weixin, Feishu, ...), Hermes counts a
   home as using it by its own reading of the home's `config.yaml`, `.env`, `auth.json` and files (a provider in one of

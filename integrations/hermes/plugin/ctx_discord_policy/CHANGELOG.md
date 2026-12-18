@@ -120,11 +120,13 @@ Hermes main, 0.23.2 and 1.0.6 (executed).
   for, are read in Hermes' bundled plugins folder where Hermes finds it, `HERMES_BUNDLED_PLUGINS` included (a Nix
   wrapper, a packaged install), as the platform names and their `.env` names already were. Before, they were read
   beside Hermes' code only: there a member profile that enabled a shipped adapter failed its check.
-- A file of the member profile's home that Hermes' left-core reading opens (`config.yaml`, `gateway.json`, `.env`,
-  `auth.json`, `cron/jobs.json`, a saved Weixin login) and that is no regular file is a finding that names it, and
-  Hermes is not asked. Hermes opens these files without looking at what they are: a FIFO without a writer stalled
-  its reading, and with it the member-profile check, which runs before members' turns (executed on 1.0.5). The
-  contract suite records every file Hermes' reading opens and fails on one the check does not look at first.
+- A file of the member profile's home that the check has Hermes open (`config.yaml`, `gateway.json`, `.env`,
+  `auth.json`, `auth.lock`, `cron/jobs.json`, a saved Weixin login, the manifests under `plugins/`, every file under
+  `skills/`) and that is no regular file is the profile's only finding, and Hermes is asked nothing about the profile;
+  an apply leaves such a profile unprepared. Hermes opens these files without looking at what they are: a FIFO
+  without a writer stalled its left-core reading, its toolset resolver (xAI credentials in `.env` and `auth.json`)
+  and its skill finder, and with them the member-profile check, which runs before members' turns (executed on 1.0.5).
+  The contract suite records every file the whole check opens and fails on one it does not look at first.
 - A feature that left Hermes' core selected by the member profile's own `platform_toolsets.discord` on disk
   (`[spotify]`): the finding now says to take the name out of that list by hand. Apply would replace the list, but the
   check reads the home as it is on disk, where Hermes would install the plugin at its next start (executed on 1.0.5:

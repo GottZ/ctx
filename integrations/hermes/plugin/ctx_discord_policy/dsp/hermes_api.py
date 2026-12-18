@@ -767,25 +767,76 @@ LEFT_CORE_FOLDERS = ("weixin/accounts",)
 def left_core_paths(home: Path) -> list[Path]:
     """The files of ``home`` Hermes' left-core reading may open (:data:`LEFT_CORE_FILES`, and each ``*.json`` of
     :data:`LEFT_CORE_FOLDERS` whose name Hermes takes as an account: not starting with a dot), whether they exist or
-    not. A folder of :data:`LEFT_CORE_FOLDERS` that cannot be listed is given itself."""
-    paths = [Path(home) / name for name in LEFT_CORE_FILES]
+    not. A folder of :data:`LEFT_CORE_FOLDERS` that is there and cannot be listed is given itself
+    (:func:`left_core_unreadable` names it): Hermes opens an account's file in it by its name, which a process that may
+    search the folder but not list it can do, so what is there cannot be looked at."""
+    paths = [Path(home) / name for name in LEFT_CORE_FOLDERS if _unlisted(Path(home) / name)]
+    paths = [Path(home) / name for name in LEFT_CORE_FILES] + paths
     for name in LEFT_CORE_FOLDERS:
         folder = Path(home) / name
         try:
-            if not stat.S_ISDIR(os.stat(folder).st_mode):
-                continue
             with os.scandir(folder) as found:
                 paths += sorted(folder / e.name for e in found
                                 if e.name.endswith(".json") and not e.name.startswith("."))
-        except (FileNotFoundError, NotADirectoryError):
-            continue
         except OSError:
-            paths.append(folder)
+            continue
+    return paths
+
+
+def _unlisted(folder: Path) -> bool:
+    """Whether ``folder`` is there, a folder, and cannot be listed by this process."""
+    try:
+        if not stat.S_ISDIR(os.stat(folder).st_mode):
+            return False
+        with os.scandir(folder):
+            return False
+    except OSError:
+        return os.path.isdir(folder)
+
+
+# Files of a member profile's home the rest of the member-profile check has Hermes open, beside those of
+# :data:`LEFT_CORE_FILES` (``.env`` and ``auth.json`` again: Hermes' toolset resolver looks for xAI credentials there,
+# ``_composite_toolsets``): ``auth.lock`` (a lock Hermes opens beside ``auth.json``); and in :func:`home_paths` the
+# manifests under ``plugins/`` and every file under ``skills/`` (Hermes' skill finder walks that tree, links followed,
+# and reads each ``SKILL.md``). A contract test records every file the whole check opens with a blocking open and
+# fails on one not named here.
+HOME_FILES = ("auth.lock",)
+
+
+def home_paths(home: Path) -> list[Path]:
+    """Every file of ``home`` the member-profile check has Hermes open, or opens itself with a blocking read:
+    :func:`left_core_paths`, :data:`HOME_FILES`, ``plugin.yaml`` and ``plugin.yml`` of each folder under ``plugins/``
+    and every file under ``skills/`` (walked as Hermes walks it, links followed, each real folder once; a folder that
+    cannot be listed is passed over, as Hermes' walk passes it over)."""
+    home = Path(home)
+    paths = left_core_paths(home) + [home / name for name in HOME_FILES]
+    try:
+        with os.scandir(home / "plugins") as found:
+            folders = sorted(e.name for e in found if e.is_dir())
+    except OSError:
+        folders = []
+    paths += [home / "plugins" / name / manifest for name in folders for manifest in MANIFESTS]
+    seen: set[str] = set()
+    for root, dirs, files in os.walk(home / "skills", followlinks=True):
+        real = os.path.realpath(root)
+        if real in seen:
+            dirs[:] = []
+            continue
+        seen.add(real)
+        paths += [Path(root) / name for name in sorted(files)]
     return paths
 
 
 _KINDS = ((stat.S_ISFIFO, "a FIFO"), (stat.S_ISCHR, "a character device"), (stat.S_ISBLK, "a block device"),
           (stat.S_ISSOCK, "a socket"), (stat.S_ISDIR, "a folder"))
+UNLISTED = "a folder the check cannot list"     # what :func:`_unreadable` says of a folder of LEFT_CORE_FOLDERS
+
+
+def home_unreadable(home: Path) -> list[tuple[Path, str]]:
+    """:func:`left_core_unreadable` for every file of :func:`home_paths`: the member-profile check looks at these
+    before it asks Hermes anything about the profile (a FIFO in place of ``.env`` or ``auth.json`` stalled Hermes' toolset
+    resolver, one in place of a ``SKILL.md`` its skill finder, executed on 1.0.5)."""
+    return _unreadable(home_paths(home))
 
 
 def left_core_unreadable(home: Path) -> list[tuple[Path, str]]:
@@ -794,16 +845,23 @@ def left_core_unreadable(home: Path) -> list[tuple[Path, str]]:
     files without such a check: a FIFO without a writer stalls its reading, and :func:`left_core_installs` with it
     (executed on 1.0.5 for .env, auth.json, config.yaml, gateway.json and cron/jobs.json), a device is read without
     end. Asked before :func:`left_core_installs`, so that a check never waits on the home."""
+    return _unreadable(left_core_paths(home))
+
+
+def _unreadable(paths: list[Path]) -> list[tuple[Path, str]]:
+    """``(path, what it is)`` of each of ``paths`` that is there and no regular file (a link followed). One that cannot
+    be looked at (a folder above it this process may not search, a loop of links) is passed over: Hermes' open fails
+    there too, and nothing waits. A folder of :data:`LEFT_CORE_FOLDERS` among ``paths`` is :data:`UNLISTED`."""
     out: list[tuple[Path, str]] = []
-    for path in left_core_paths(home):
+    for path in paths:
         try:
             mode = os.stat(path).st_mode
-        except (FileNotFoundError, NotADirectoryError):
+        except OSError:
             continue
-        except OSError as exc:
-            out.append((path, f"not to be looked at ({exc.__class__.__name__})"))
-            continue
-        if not stat.S_ISREG(mode):
+        if stat.S_ISDIR(mode) and any(path.parts[-len(Path(f).parts):] == Path(f).parts for f in LEFT_CORE_FOLDERS) \
+                and _unlisted(path):
+            out.append((path, UNLISTED))
+        elif not stat.S_ISREG(mode):
             out.append((path, next((what for test, what in _KINDS if test(mode)), "no regular file")))
     return out
 
