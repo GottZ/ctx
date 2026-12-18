@@ -40,6 +40,11 @@ func TestRecordUnfilteredPurgeUnderASkewedClock(t *testing.T) {
 			if n := f.rows(t, `scopes = ARRAY['arch-sk1']`); n != 1 {
 				t.Fatalf("%d rows before the purge, want 1 (stats %+v)", n, f.rec.Stats())
 			}
+			// The attempt's duration is read on the recorder's clock too, not
+			// against its skew (the attempt above took milliseconds).
+			if n := f.rows(t, `duration_ms NOT BETWEEN 0 AND 4000`); n != 0 {
+				t.Errorf("%d row(s) with a duration off by the skew", n)
+			}
 			// In flight during the purge.
 			inFlight := f.beginBlockless(t, "arch-sk1", a)
 			res := purge(t, f.pool, "arch-sk1", store.PurgeFilter{})

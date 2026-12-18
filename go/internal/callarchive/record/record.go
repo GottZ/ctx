@@ -163,9 +163,9 @@ type Recorder struct {
 	running int
 	pending atomic.Int64
 
-	// now is the recorder's clock for an attempt's start (time.Now; a test
-	// sets a clock off the database's), and dbClock maps it onto the
-	// database's for the writer.
+	// now is the recorder's clock for an attempt's start and duration
+	// (time.Now; a test sets a clock off the database's), and dbClock maps
+	// it onto the database's for the writer.
 	now     func() time.Time
 	dbClock dbClock
 
@@ -386,7 +386,7 @@ func (a *tapAttempt) Failed(kind string) {
 	}
 	a.done = true
 	a.row.errClass = kind
-	a.row.dur = time.Since(a.row.start)
+	a.row.dur = a.r.now().Sub(a.row.start)
 	a.finish()
 }
 
@@ -499,7 +499,7 @@ func (a *tapAttempt) Done(read int64, complete bool) {
 		return
 	}
 	a.done = true
-	a.row.dur = time.Since(a.row.start)
+	a.row.dur = a.r.now().Sub(a.row.start)
 	a.row.complete = complete && !a.teeOff && int64(len(a.row.resp)) == read
 	a.finish()
 }
