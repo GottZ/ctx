@@ -726,6 +726,7 @@ def test_red_a_fifo_hermes_left_core_reading_opens_stalls_hermes_and_the_check_n
     checking, box = _in_thread(lambda: restricted.left_core_problems(home))
     try:
         checking.join(30)
+        hermes_reading.join(3)                    # a reading that is only slow ends here, one that waits does not
         stalled = hermes_reading.is_alive()
         hermes.write_report(f"left-core-stall-{name.replace('/', '_')}", {"hermes_stalls": stalled})
         assert stalled, "Hermes' reading did not wait on the FIFO: this case shows nothing"   # the gap
