@@ -162,8 +162,24 @@ def test_the_installed_version_is_read_from_the_plugin_yaml_beside_the_running_c
     assert apply_mod.installed_version() == "9.9.9"
     (apply_mod.PLUGIN_ROOT / "plugin.yaml").unlink()
     assert apply_mod.installed_version() is None
-    os.mkfifo(apply_mod.PLUGIN_ROOT / "plugin.yaml")
-    assert apply_mod.installed_version() is None
+    fifo = apply_mod.PLUGIN_ROOT / "plugin.yaml"
+    os.mkfifo(fifo)
+    import threading
+
+    box: list = []
+    reading = threading.Thread(target=lambda: box.append(apply_mod.installed_version()), daemon=True)
+    reading.start()
+    reading.join(10)
+    try:
+        assert not reading.is_alive(), "installed_version waited on a FIFO"        # a blocking read fails here
+        assert box == [None]
+    finally:
+        while reading.is_alive():                                                  # let a waiting read finish
+            try:
+                os.close(os.open(fifo, os.O_WRONLY | os.O_NONBLOCK))
+            except OSError:
+                pass
+            reading.join(0.1)
 
 
 def test_the_apply_button_of_policy_says_restart_then_apply_when_another_version_is_installed(monkeypatch):
