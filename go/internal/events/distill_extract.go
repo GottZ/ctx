@@ -653,7 +653,7 @@ func distillBuildPromptWith(items []distillsource.Item, body, nonce string) (sys
 		}
 		payload := it.Text
 		if utf8.RuneCountInString(payload) > space {
-			payload = util.TruncateRunesWithSuffix(payload, redact.Truncated, space)
+			payload = util.TruncateRunesSuffix(payload, redact.Truncated, space)
 		}
 		wrapped := promptguard.Wrap(nonce, distillWrapKind, payload, attrsOf(it)...)
 		out.WriteString(wrapped)

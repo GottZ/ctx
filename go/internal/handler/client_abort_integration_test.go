@@ -26,10 +26,13 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/GottZ/ctx/internal/backends"
@@ -57,24 +60,78 @@ func abortRoute(t *testing.T, pool *pgxpool.Pool, h http.HandlerFunc) (*httptest
 	return abortServer(t, Auth(pool)(h), nil)
 }
 
-// waitLockWaiters polls pg_stat_activity until n backends of this database
-// wait on a lock (heavyweight or advisory) — the moment the route is parked.
+// waitLockWaiters polls until n backends of this database wait for a lock a
+// lockedTx of pool holds (heavyweight or advisory) — the moment the route is
+// parked behind the test's own lock.
+//
+// It counts only the waiters of the test's locks (heldLockWaiters), not every
+// lock waiter of the database (issue #707): a statement an earlier subtest
+// abandoned keeps waiting on the server until its client's cancel request
+// arrives, and on a loaded two-core runner it was still listed as waiting,
+// with its lock holder already gone, when the next subtest started. Counted,
+// it ended that subtest's wait at its first poll, and the client left before
+// the request reached the statement the subtest parks.
 func waitLockWaiters(t *testing.T, pool *pgxpool.Pool, n int) {
 	t.Helper()
 	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
-		var got int
-		if err := pool.QueryRow(context.Background(),
-			`SELECT count(*)::int FROM pg_stat_activity
-			  WHERE datname = current_database() AND wait_event_type = 'Lock'`).Scan(&got); err != nil {
-			t.Fatalf("read pg_stat_activity: %v", err)
-		}
-		if got >= n {
+		if heldLockWaiters(t, pool) >= n {
 			return
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatalf("no backend started waiting on the lock within 10 s")
+}
+
+// heldLockWaiters counts the backends of this database that wait for a lock
+// held by a lockedTx of pool that is not released yet: pg_blocking_pids names
+// one of those transactions' backends. A backend queued behind another waiter
+// for the same row is named blocked by that waiter, not by the holder; no
+// caller parks two requests on one held row.
+func heldLockWaiters(t *testing.T, pool *pgxpool.Pool) int {
+	t.Helper()
+	holders := lockHolders.of(pool)
+	if len(holders) == 0 {
+		t.Fatal("waiting for lock waiters while no lockedTx of the pool holds a lock")
+	}
+	var got int
+	if err := pool.QueryRow(context.Background(),
+		`SELECT count(*)::int FROM pg_stat_activity
+		  WHERE datname = current_database() AND wait_event_type = 'Lock'
+		    AND pg_blocking_pids(pid) && $1::int[]`, holders).Scan(&got); err != nil {
+		t.Fatalf("read pg_stat_activity: %v", err)
+	}
+	return got
+}
+
+// lockHolders are the backends of the lockedTx transactions not released yet,
+// per pool.
+var lockHolders = heldLocks{pids: map[*pgxpool.Pool][]int32{}}
+
+type heldLocks struct {
+	mu   sync.Mutex
+	pids map[*pgxpool.Pool][]int32
+}
+
+func (h *heldLocks) add(pool *pgxpool.Pool, pid int32) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.pids[pool] = append(h.pids[pool], pid)
+}
+
+func (h *heldLocks) remove(pool *pgxpool.Pool, pid int32) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.pids[pool] = slices.DeleteFunc(h.pids[pool], func(p int32) bool { return p == pid })
+	if len(h.pids[pool]) == 0 {
+		delete(h.pids, pool)
+	}
+}
+
+func (h *heldLocks) of(pool *pgxpool.Pool) []int32 {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return slices.Clone(h.pids[pool])
 }
 
 // abortAfter sends the request and cancels the client once parked returns.
@@ -116,7 +173,8 @@ func assertClientGone(t *testing.T, logs *rejectLogCapture) {
 }
 
 // lockedTx opens a transaction on its own connection that takes lockSQL and
-// holds it until the returned release runs (also at cleanup).
+// holds it until the returned release runs (also at cleanup). Its backend
+// counts as a holder for waitLockWaiters until then.
 func lockedTx(t *testing.T, pool *pgxpool.Pool, lockSQL string, args ...any) (release func()) {
 	t.Helper()
 	ctx := context.Background()
@@ -128,15 +186,93 @@ func lockedTx(t *testing.T, pool *pgxpool.Pool, lockSQL string, args ...any) (re
 		_ = tx.Rollback(ctx)
 		t.Fatalf("take lock %q: %v", lockSQL, err)
 	}
+	var pid int32
+	if err := tx.QueryRow(ctx, `SELECT pg_backend_pid()`).Scan(&pid); err != nil {
+		_ = tx.Rollback(ctx)
+		t.Fatalf("lock tx backend: %v", err)
+	}
+	lockHolders.add(pool, pid)
 	released := false
 	release = func() {
 		if !released {
 			released = true
+			lockHolders.remove(pool, pid) // before its connection goes back to the pool
 			_ = tx.Rollback(ctx)
 		}
 	}
 	t.Cleanup(release)
 	return release
+}
+
+// TestWaitLockWaitersCountsTheHeldLocksOnly (issue #707): a backend that
+// waits for a lock no lockedTx of the pool holds is not parked behind the
+// test's lock, and waitLockWaiters must not return for it. Here it waits for
+// a session lock that a connection of its own holds; the abandoned statement
+// of #707 waited for a holder that had already rolled back, which no
+// lockedTx holds either. The backend behind the test's own lock counts.
+func TestWaitLockWaitersCountsTheHeldLocksOnly(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test")
+	}
+	pool := testdb.SetupTestDB(t)
+	ctx := context.Background()
+	conn := func() *pgx.Conn {
+		t.Helper()
+		c, err := pgx.ConnectConfig(ctx, pool.Config().ConnConfig.Copy())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = c.Close(context.Background()) })
+		return c
+	}
+	// waits reports whether a backend waits for the advisory lock key.
+	waits := func(key int) bool {
+		t.Helper()
+		var n int
+		if err := pool.QueryRow(ctx, `SELECT count(*)::int FROM pg_locks
+			WHERE locktype = 'advisory' AND NOT granted AND objid = $1 AND database = (SELECT oid FROM pg_database WHERE datname = current_database())`,
+			key).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n > 0
+	}
+	lockAsync := func(c *pgx.Conn, key int) <-chan error {
+		done := make(chan error, 1)
+		go func() {
+			_, err := c.Exec(ctx, `SELECT pg_advisory_lock($1)`, key)
+			done <- err
+		}()
+		return done
+	}
+	const foreignKey, ownKey = 70701, 70702
+
+	foreignHolder := conn()
+	if _, err := foreignHolder.Exec(ctx, `SELECT pg_advisory_lock($1)`, foreignKey); err != nil {
+		t.Fatal(err)
+	}
+	foreignDone := lockAsync(conn(), foreignKey)
+	waitFor(t, 10*time.Second, func() bool { return waits(foreignKey) })
+
+	release := lockedTx(t, pool, `SELECT pg_advisory_xact_lock($1)`, ownKey)
+	if got := heldLockWaiters(t, pool); got != 0 {
+		t.Errorf("%d waiters of the test's lock, want 0: the one backend that waits waits for a lock no lockedTx holds", got)
+	}
+	ownDone := lockAsync(conn(), ownKey)
+	waitLockWaiters(t, pool, 1)
+	if !waits(ownKey) {
+		t.Error("waitLockWaiters returned while no backend waited for the test's lock")
+	}
+
+	release()
+	if err := <-ownDone; err != nil {
+		t.Fatalf("own waiter: %v", err)
+	}
+	if _, err := foreignHolder.Exec(ctx, `SELECT pg_advisory_unlock($1)`, foreignKey); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-foreignDone; err != nil {
+		t.Fatalf("foreign waiter: %v", err)
+	}
 }
 
 func TestClientAbortManageStats(t *testing.T) {
