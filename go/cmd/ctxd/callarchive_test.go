@@ -32,7 +32,7 @@ func TestArchivePolicyFromSettings(t *testing.T) {
 		"archive.record": "true", "archive.tenants": tenant + ", 019F0000-0000-7000-8000-00000000B22D",
 		"archive.pipelines": "guard-verdict,Dream-Eval", "archive.max_sensitivity": "credentials",
 		"archive.retention_days": "7", "archive.max_bytes": "1000", "archive.pipeline_share": "0.5",
-		"archive.rows_per_minute": "9",
+		"archive.rows_per_minute": "9", "archive.headers": "No-Credentials",
 	}))
 	pol := archivePolicySource(store)
 	p := pol()
@@ -42,7 +42,8 @@ func TestArchivePolicyFromSettings(t *testing.T) {
 	if !p.Pipelines["guard-verdict"] || !p.Pipelines["dream-eval"] || len(p.Pipelines) != 2 {
 		t.Errorf("pipelines %v", p.Pipelines)
 	}
-	if p.MaxSensitivity != "credentials" || p.RetentionDays != 7 || p.MaxBytes != 1000 || p.PipelineShare != 0.5 || p.RowsPerMinute != 9 {
+	if p.MaxSensitivity != "credentials" || p.RetentionDays != 7 || p.MaxBytes != 1000 || p.PipelineShare != 0.5 || p.RowsPerMinute != 9 ||
+		p.Headers != "no-credentials" {
 		t.Errorf("policy %+v", p)
 	}
 	// One generation, one build: the call path reads the same policy.
@@ -53,7 +54,7 @@ func TestArchivePolicyFromSettings(t *testing.T) {
 	if err := store.Replace(archiveConfig(t, map[string]string{"archive.record": "false"})); err != nil {
 		t.Fatal(err)
 	}
-	if p := pol(); p.Record || len(p.Tenants) != 0 || p.MaxSensitivity != "personal" || p.RetentionDays != 30 {
+	if p := pol(); p.Record || len(p.Tenants) != 0 || p.MaxSensitivity != "personal" || p.RetentionDays != 30 || p.Headers != "all" {
 		t.Errorf("after the reload: %+v, want the defaults", p)
 	}
 }

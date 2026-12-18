@@ -34,11 +34,12 @@ const (
 // Tap is what DoRetryOnce reports each physical attempt of a model call to
 // (the call archive, issue #677). Its signature is narrow on purpose: it
 // receives the wire, the URL path and the request body, then the status,
-// every response header as it came (responseHeaders, as name/value pairs)
-// and the bytes the caller reads — never the *http.Request or an
-// http.Header, so the request's headers (Authorization, a row's
-// extra_headers, the hop stamp) do not reach it (an AST census in the
-// archive's package keeps net/http's Request and Header out of it).
+// every response header as it came (responseHeaders, as name/value pairs),
+// the bytes the caller reads and the requests the attempt wrote with every
+// header field as it went on the wire (SentRequest, issue #697: the
+// Authorization, a row's extra_headers and the hop stamp included) — as
+// name/value pairs, never the *http.Request or an http.Header (an AST census
+// in the archive's package keeps net/http's Request and Header out of it).
 type Tap interface {
 	// Begin is called before an attempt goes out; nil records nothing.
 	// body is the caller's request body: the tap reads it, and may keep it
@@ -60,6 +61,13 @@ type TapAttempt interface {
 	// Done: the caller closed the body after reading read bytes; complete
 	// reports that it read the whole body (EOF, or the announced length).
 	Done(read int64, complete bool)
+	// Sent: the requests the attempt wrote, in order (SentRequest) — one,
+	// or one per hop of a followed redirect and per write the transport
+	// repeated on another connection; none when nothing was written (a
+	// dial that failed). Called once, right before Response or Failed:
+	// the client returned, every request of the attempt is written, and the
+	// tap holds the headers before the response copy starts.
+	Sent(requests []SentRequest)
 }
 
 // tapHolder lets an atomic.Pointer carry an interface value.
@@ -86,13 +94,23 @@ func currentTap() Tap {
 
 // doTapped is one physical attempt: c.Do with the tap around it. The tap
 // can neither fail nor delay the call beyond its own non-blocking work: a
-// panic in it is recovered and turns recording off for the attempt.
+// panic in it is recovered and turns recording off for the attempt. An
+// admitted attempt goes out with a sentLog: a trace that collects every
+// header field net/http writes, and a client copy whose transport marks the
+// start of each request it is handed (a followed redirect's hop included).
 func doTapped(c *http.Client, req *http.Request, body []byte, wire Wire) (*http.Response, error) {
 	at := tapBegin(req.Context(), wire, req.URL.Path, body)
+	var sent *sentLog
+	if at != nil {
+		sent = &sentLog{}
+		c, req = sent.client(c), sent.request(req)
+	}
 	resp, err := c.Do(req) //nolint:gosec // G704: URL from the F3 backend pool (context_backends), admin-gated and validated at write time; tenant rows reach only public hosts and are dialed through ssrfguard (the caller passes Clients.For(b.EgressGuarded()), GHSA 2026-10-31 §3).
 	if at == nil {
 		return resp, err
 	}
+	reqs := sent.take()
+	safeTap(func() { at.Sent(reqs) })
 	if err != nil {
 		safeTap(func() { at.Failed(errKind(err)) })
 		return resp, err

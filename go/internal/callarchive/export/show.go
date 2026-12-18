@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -19,8 +20,9 @@ import (
 // ShowOptions shape the listing of show.
 type ShowOptions struct {
 	// Content prints the decompressed contents under each row, escaped
-	// (EscapeTerminal) and cut at ContentMax bytes. Without it a row shows
-	// only the length and a sha256 prefix of each content.
+	// (EscapeTerminal) and cut at ContentMax bytes, and the value of every
+	// header. Without it a row shows only the length and a sha256 prefix of
+	// each content, and the name and length of each header — never a value.
 	Content    bool
 	ContentMax int // <= 0: 4096
 }
@@ -71,6 +73,19 @@ type showMeta struct {
 	Decode      json.RawMessage `json:"decode"`
 	ErrorClass  *string         `json:"error_class"`
 	DurationMS  *int            `json:"duration_ms"`
+	// The header columns (migration 205).
+	HeaderLevel       *string              `json:"header_level"`
+	RequestHeaders    []sentShow           `json:"request_headers"`
+	ResponseHeaders   map[string]*[]string `json:"headers"`
+	CredentialHeaders []string             `json:"credential_headers"`
+	HeadersWithheld   []string             `json:"headers_withheld"`
+}
+
+// sentShow is one request of request_headers: a value left out is nil.
+type sentShow struct {
+	Method  string       `json:"method"`
+	Target  string       `json:"target"`
+	Headers [][2]*string `json:"headers"`
 }
 
 func showRow(w io.Writer, r *Row, view ShowOptions) error {
@@ -97,6 +112,11 @@ func showRow(w io.Writer, r *Row, view ShowOptions) error {
 	field(&b, "model", optStr(m.Model))
 	field(&b, "duration_ms", optInt(m.DurationMS))
 	field(&b, "decode", compactJSON(m.Decode))
+	field(&b, "header_level", optStr(m.HeaderLevel))
+	field(&b, "sent", sentSummary(m.RequestHeaders))
+	field(&b, "response_headers", responseSummary(m.ResponseHeaders))
+	field(&b, "credential_headers", nameList(m.CredentialHeaders))
+	field(&b, "headers_withheld", nameList(m.HeadersWithheld))
 	for _, c := range []struct {
 		name string
 		data []byte
@@ -111,9 +131,101 @@ func showRow(w io.Writer, r *Row, view ShowOptions) error {
 		}{{"request", r.Request}, {"response", r.Response}, {"inputs", r.Inputs}} {
 			fmt.Fprintf(&b, "  scope=%s %s: %s\n", scopes, c.name, capped(c.data, view.ContentMax))
 		}
+		for i, rq := range m.RequestHeaders {
+			for _, h := range rq.Headers {
+				fmt.Fprintf(&b, "  scope=%s sent[%d] %s: %s\n", scopes, i+1, headerName(h[0]), headerValue(h[1], view.ContentMax))
+			}
+		}
+		for _, name := range sortedKeys(m.ResponseHeaders) {
+			vs := m.ResponseHeaders[name]
+			if vs == nil {
+				fmt.Fprintf(&b, "  scope=%s response_header %s: %s\n", scopes, esc(name), headerValue(nil, view.ContentMax))
+				continue
+			}
+			for _, v := range *vs {
+				fmt.Fprintf(&b, "  scope=%s response_header %s: %s\n", scopes, esc(name), headerValue(&v, view.ContentMax))
+			}
+		}
 	}
 	_, err := io.WriteString(w, b.String())
 	return err
+}
+
+// sentSummary is the requests of request_headers without a value: per
+// request "METHOD:target{Name:length,...}", a left-out value as
+// "Name:withheld", requests joined by "|"; "-" for none.
+func sentSummary(reqs []sentShow) string {
+	if len(reqs) == 0 {
+		return "-"
+	}
+	parts := make([]string, 0, len(reqs))
+	for _, rq := range reqs {
+		fields := make([]string, 0, len(rq.Headers))
+		for _, h := range rq.Headers {
+			fields = append(fields, headerName(h[0])+":"+headerLength(h[1]))
+		}
+		parts = append(parts, esc(rq.Method)+":"+esc(rq.Target)+"{"+strings.Join(fields, ",")+"}")
+	}
+	return strings.Join(parts, "|")
+}
+
+// responseSummary is the response headers without a value: "{Name:length,
+// ...}" by name, one entry per value; "-" for none.
+func responseSummary(m map[string]*[]string) string {
+	if len(m) == 0 {
+		return "-"
+	}
+	var fields []string
+	for _, name := range sortedKeys(m) {
+		vs := m[name]
+		if vs == nil {
+			fields = append(fields, esc(name)+":withheld")
+			continue
+		}
+		for _, v := range *vs {
+			fields = append(fields, esc(name)+":"+strconv.Itoa(len(v)))
+		}
+	}
+	return "{" + strings.Join(fields, ",") + "}"
+}
+
+func sortedKeys(m map[string]*[]string) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func headerName(n *string) string {
+	if n == nil {
+		return "-"
+	}
+	return esc(*n)
+}
+
+func headerLength(v *string) string {
+	if v == nil {
+		return "withheld"
+	}
+	return strconv.Itoa(len(*v))
+}
+
+// headerValue is a header's value for -content, escaped and cut like a
+// content; "<withheld>" for a value the level left out.
+func headerValue(v *string, maxBytes int) string {
+	if v == nil {
+		return "<withheld>"
+	}
+	return capped([]byte(*v), maxBytes)
+}
+
+func nameList(names []string) string {
+	if len(names) == 0 {
+		return "-"
+	}
+	return esc(strings.Join(names, ","))
 }
 
 func field(b *strings.Builder, k, v string) {

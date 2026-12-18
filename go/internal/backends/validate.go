@@ -70,11 +70,22 @@ func deniedHeader(name string) string {
 			return "is a reserved federation header — ctx sets it on the wire itself"
 		}
 	}
-	if headerDenylist[n] || strings.HasSuffix(n, "-token") || strings.HasSuffix(n, "-key") ||
-		strings.HasSuffix(n, "_token") || strings.HasSuffix(n, "_key") {
+	if CredentialHeader(n) {
 		return "is a credential carrier — use api_key_ref (create the secret first)"
 	}
 	return ""
+}
+
+// CredentialHeader reports whether a header of this name carries a
+// credential: the denylist of extra_headers (Authorization,
+// Proxy-Authorization, Cookie, x-api-key) and every name that ends in
+// -token, -key, _token or _key, case-insensitive. extra_headers refuses
+// such a name; the call archive (issue #697) uses the same reading for the
+// headers whose values archive.headers = no-credentials leaves out.
+func CredentialHeader(name string) bool {
+	n := strings.ToLower(strings.TrimSpace(name))
+	return headerDenylist[n] || strings.HasSuffix(n, "-token") || strings.HasSuffix(n, "-key") ||
+		strings.HasSuffix(n, "_token") || strings.HasSuffix(n, "_key")
 }
 
 func findCredentialBodyKey(m map[string]any) string {

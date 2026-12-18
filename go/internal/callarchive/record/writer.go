@@ -7,13 +7,16 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/textproto"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/callarchive"
+	"github.com/GottZ/ctx/internal/httpx"
 	"github.com/GottZ/ctx/internal/pgxdb"
 	"github.com/GottZ/ctx/internal/store"
 )
@@ -28,6 +31,7 @@ type row struct {
 	req      []byte // the caller's request body: read, never written
 	status   int    // 0: no answer
 	headers  [][2]string
+	sent     []httpx.SentRequest // the requests the attempt wrote, with their header fields
 	resp     []byte
 	teeOff   bool
 	complete bool
@@ -113,10 +117,12 @@ func (r *Recorder) Settle(ctx context.Context) error {
 var errSkipTenant = errors.New("call archive: a scope's tenant does not record")
 
 // process compresses, books the budget and inserts one row. The bodies, the
-// path, the headers and the inputs are stored as they were sent and read,
-// byte for byte: the archive blanks nothing.
+// path and the inputs are stored as they were sent and read, byte for byte;
+// the request and response headers as archive.headers, read here for this
+// row, says (rowHeaders) — all of them by default.
 func (r *Recorder) process(rw *row) {
 	pol := r.policy()
+	hdr := rowHeaders(pol.Headers, rw.sent, rw.headers)
 	req, resp := rw.req, rw.resp
 	reqKey := requestKey(rw.wire, rw.path, req, rw.call.Nonces)
 	reqZ := r.enc.EncodeAll(req, nil)
@@ -129,9 +135,11 @@ func (r *Recorder) process(rw *row) {
 	}
 	reqBytes, respBytes := len(rw.req), len(rw.resp)
 	r.account.give(rw.booked)
-	rw.req, rw.resp = nil, nil
+	rw.req, rw.resp, rw.headers, rw.sent = nil, nil, nil, nil
 
-	stored := int64(len(reqZ) + len(respZ) + len(inZ))
+	// The budget counts what the row holds: the three compressed columns
+	// and the JSON text of the two header columns.
+	stored := int64(len(reqZ)+len(respZ)+len(inZ)) + int64(len(hdr.request)+len(hdr.response))
 	if !pol.Record {
 		// Switched off while the attempt ran: nothing more is written.
 		r.cnt.skippedOff.Add(1)
@@ -141,7 +149,7 @@ func (r *Recorder) process(rw *row) {
 		r.cnt.skippedBudget.Add(1)
 		return
 	}
-	err := r.insert(rw, pol, reqKey, reqZ, reqBytes, respZ, respBytes, inZ, stored)
+	err := r.insert(rw, pol, hdr, reqKey, reqZ, reqBytes, respZ, respBytes, inZ, stored)
 	switch {
 	case err == nil:
 		r.budget.commit(rw.call.Pipeline, stored)
@@ -231,17 +239,19 @@ const insertSQL = `INSERT INTO context_call_archive
  (call_id, group_id, attempt, retry, pipeline, prompt_id, prompt_version, prompt_variant,
   wire, path, backend_name, model, scopes, block_ids, sensitivity,
   request_key, request_z, request_bytes, status, response_z, response_bytes, response_complete,
-  headers, error_class, duration_ms, decode, inputs_z, nonces, ctx_version, stored_bytes, created_at)
+  headers, error_class, duration_ms, decode, inputs_z, nonces, ctx_version, stored_bytes, created_at,
+  request_headers, header_level, credential_headers, headers_withheld)
  VALUES ($1::uuid, $2::uuid, $3, $4, $5, $6, $7, $8,
   $9, $10, $11, $12, $13, $31::uuid[], $14,
   $15, $16, $17, $18, $19, $20, $21,
-  $22, $23, $24, $25, $26, $27, $28, $29, $30)`
+  $22::jsonb, $23, $24, $25, $26, $27, $28, $29, $30,
+  $32::jsonb, $33, $34::text[], $35::text[])`
 
 // insert writes the row in one transaction: the tenants of its scopes, each
 // tenant's run gate (shared, sorted — store.HoldRunTenant, which a tenant's
 // delete takes exclusively before it drains the archive), the scopes still
 // theirs, nobody opted out, then the insert. Any "no" is errSkipTenant.
-func (r *Recorder) insert(rw *row, pol Policy, reqKey, reqZ []byte, reqBytes int, respZ []byte, respBytes int, inZ []byte, stored int64) error {
+func (r *Recorder) insert(rw *row, pol Policy, hdr headerCols, reqKey, reqZ []byte, reqBytes int, respZ []byte, respBytes int, inZ []byte, stored int64) error {
 	ctx, cancel := context.WithTimeout(context.Background(), r.opts.InsertTimeout)
 	defer cancel()
 	scopes := slices.Clone(rw.call.Scopes)
@@ -282,7 +292,7 @@ func (r *Recorder) insert(rw *row, pol Policy, reqKey, reqZ []byte, reqBytes int
 		if err := r.holdBlocks(ctx, tx, rw.call.BlockIDs); err != nil {
 			return err
 		}
-		return r.insertRow(ctx, tx, rw, scopes, reqKey, reqZ, reqBytes, respZ, respBytes, inZ, stored)
+		return r.insertRow(ctx, tx, rw, hdr, scopes, reqKey, reqZ, reqBytes, respZ, respBytes, inZ, stored)
 	})
 }
 
@@ -347,7 +357,7 @@ func (r *Recorder) tenantsOf(ctx context.Context, tx pgx.Tx, scopes []string) ([
 	return tenants, nil
 }
 
-func (r *Recorder) insertRow(ctx context.Context, tx pgx.Tx, rw *row, scopes []string, reqKey, reqZ []byte, reqBytes int, respZ []byte, respBytes int, inZ []byte, stored int64) error {
+func (r *Recorder) insertRow(ctx context.Context, tx pgx.Tx, rw *row, hdr headerCols, scopes []string, reqKey, reqZ []byte, reqBytes int, respZ []byte, respBytes int, inZ []byte, stored int64) error {
 	c := rw.call
 	var attempt *int16
 	var backend, model *string
@@ -375,22 +385,124 @@ func (r *Recorder) insertRow(ctx context.Context, tx pgx.Tx, rw *row, scopes []s
 		n := int32(min(respBytes, 1<<31-1)) //nolint:gosec // G115: clamped
 		respSize = &n
 	}
-	var headers map[string][]string
-	if len(rw.headers) > 0 {
-		headers = make(map[string][]string, len(rw.headers))
-		for _, h := range rw.headers {
-			headers[h[0]] = append(headers[h[0]], h[1])
-		}
-	}
 	dur := int32(min(rw.dur.Milliseconds(), 1<<31-1)) //nolint:gosec // G115: clamped
 	_, err := tx.Exec(ctx, insertSQL,
 		nullStr(c.ID), nullStr(c.Group), attempt, rw.retry, c.Pipeline,
 		nullStr(promptID), nullStr(promptVersion), nullStr(promptVariant),
 		nullStr(rw.wire), nullStr(rw.path), backend, model, scopes, nullStr(c.Sensitivity),
 		reqKey, reqZ, int32(min(reqBytes, 1<<31-1)), status, respZ, respSize, rw.complete, //nolint:gosec // G115: clamped
-		headers, nullStr(rw.errClass), dur, decode, inZ, c.Nonces, nullStr(r.opts.Version),
-		int32(min(stored, 1<<31-1)), rw.start.UTC(), nullIDs(c.BlockIDs)) //nolint:gosec // G115: clamped
+		jsonOrNull(hdr.response), nullStr(rw.errClass), dur, decode, inZ, c.Nonces, nullStr(r.opts.Version),
+		int32(min(stored, 1<<31-1)), rw.start.UTC(), nullIDs(c.BlockIDs), //nolint:gosec // G115: clamped
+		jsonOrNull(hdr.request), hdr.level, nullIDs(hdr.credential), nullIDs(hdr.withheld))
 	return err
+}
+
+// headerCols are the header columns of one row (migration 205).
+type headerCols struct {
+	// request is request_headers, response is headers — both JSON text,
+	// nil for NULL.
+	request, response []byte
+	// level is header_level, the level that applied.
+	level string
+	// credential names the credential-carrying headers whose values the
+	// row holds; withheld the headers whose values it left out.
+	credential, withheld []string
+}
+
+// sentJSON is one request of request_headers.
+type sentJSON struct {
+	Method  string   `json:"method"`
+	Target  string   `json:"target"`
+	Headers [][2]any `json:"headers"`
+}
+
+// rowHeaders applies the level of archive.headers to the request headers
+// the attempt wrote and to the response headers: all keeps every header
+// with its value, no-credentials keeps every header and puts null in place
+// of the value of each credential-carrying one (credentialHeader) and names
+// it, none keeps no header. An empty or unknown level reads as all.
+func rowHeaders(level string, sent []httpx.SentRequest, resp [][2]string) headerCols {
+	if !callarchive.ValidHeaderLevel(level) {
+		level = callarchive.HeadersAll
+	}
+	out := headerCols{level: level}
+	if level == callarchive.HeadersNone {
+		return out
+	}
+	var credential, withheld []string
+	value := func(name, v string) any {
+		if !credentialHeader(name) {
+			return v
+		}
+		// The two name lists hold canonical names, whatever the wire wrote
+		// (HTTP/2 writes them in lower case): a query finds Authorization
+		// whichever protocol carried it.
+		if level == callarchive.HeadersNoCredentials {
+			withheld = append(withheld, textproto.CanonicalMIMEHeaderKey(name))
+			return nil
+		}
+		credential = append(credential, textproto.CanonicalMIMEHeaderKey(name))
+		return v
+	}
+	if len(sent) > 0 {
+		reqs := make([]sentJSON, 0, len(sent))
+		for _, rq := range sent {
+			s := sentJSON{Method: rq.Method, Target: rq.Target, Headers: make([][2]any, 0, len(rq.Header))}
+			for _, h := range rq.Header {
+				s.Headers = append(s.Headers, [2]any{h[0], value(h[0], h[1])})
+			}
+			reqs = append(reqs, s)
+		}
+		out.request = marshalJSON(reqs)
+	}
+	if len(resp) > 0 {
+		// The response side keeps its form of 204: canonical name -> all its
+		// values in their order; a left-out header is name -> null.
+		m := make(map[string]any, len(resp))
+		for _, h := range resp {
+			v := value(h[0], h[1])
+			if v == nil {
+				m[h[0]] = nil
+				continue
+			}
+			vs, _ := m[h[0]].([]string)
+			m[h[0]] = append(vs, h[1])
+		}
+		out.response = marshalJSON(m)
+	}
+	out.credential = sortedNames(credential)
+	out.withheld = sortedNames(withheld)
+	return out
+}
+
+// credentialHeader is the reading of which headers carry a credential: the
+// backend validation's (backends.CredentialHeader, what extra_headers
+// refuses) and Set-Cookie, the response side of Cookie.
+func credentialHeader(name string) bool {
+	return backends.CredentialHeader(name) || strings.EqualFold(name, "Set-Cookie")
+}
+
+func sortedNames(names []string) []string {
+	slices.Sort(names)
+	return slices.Compact(names)
+}
+
+// marshalJSON is v as JSON text (a list of strings and nulls always
+// marshals).
+func marshalJSON(v any) []byte {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return nil
+	}
+	return b
+}
+
+// jsonOrNull is b as a jsonb parameter, NULL for none.
+func jsonOrNull(b []byte) any {
+	if len(b) == 0 {
+		return nil
+	}
+	return string(b)
 }
 
 func withKey(m map[string]any, k string, v any) map[string]any {
