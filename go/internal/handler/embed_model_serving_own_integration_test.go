@@ -448,6 +448,24 @@ func TestEmbedMigrationServingRefusesWhatIsNotOwnBesideOwnVectors(t *testing.T) 
 		}
 		refused(t, pool, h, "the columns of a re-embed migration hold vectors", "embedding_old 1", "embed-migration cleanup")
 	})
+	t.Run("a label that only differs in case or a space is another model's", func(t *testing.T) {
+		pool, h := servOwnStore(t)
+		// The labels are compared as written: the register, the guard
+		// (embed_model = ANY of the serving model's labels) and create do
+		// so, and a writer that labels its vectors with another spelling of
+		// the name is another model to all of them.
+		for i, label := range []string{"Serv-Harrier", "serv-harrier "} {
+			servOwnBlock(t, pool, "spelt "+label, "private", label, servOwnVec(25+i, -1, 1))
+		}
+		refused(t, pool, h, other, `1 vector(s) of \"Serv-Harrier\"`, `1 vector(s) of \"serv-harrier \"`, `1 vector(s) of \"serv-harrier\"`, mixed)
+	})
+	t.Run("an enabled _global embed row on another model", func(t *testing.T) {
+		pool, h := servOwnStore(t)
+		// Every vector is the model's; the row would write the next ones with
+		// another model, which the named pointer then refuses.
+		createFromSeedRow(t, pool, "row-on-other", servOther)
+		refused(t, pool, h, "embeds with another model", "row-on-other", "move the row to the model or disable it first")
+	})
 	t.Run("an active migration", func(t *testing.T) {
 		pool, h := servOwnStore(t)
 		if _, err := pool.Exec(ctx, `INSERT INTO context_embed_migrations (from_model, to_model, to_backend, total_blocks) VALUES ($1, $2, 'x', 1)`, servModel, servOther); err != nil {
