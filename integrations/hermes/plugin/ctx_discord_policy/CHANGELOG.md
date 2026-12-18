@@ -57,7 +57,11 @@ a platform on or stand for a locked key.
 
 ### For operators: what you see after the update
 
-Restart the gateway after the update, then apply once, also where every member profile passes and nothing changes:
+After the update, and before the restart, check each member profile with the installed version (`hermes
+ctx-discord-policy check-profile <profile>`; the CLI runs it) and fix what it finds, then check again until it passes:
+the gateway's start acts on some of what a finding names (with `platform_toolsets.discord: [spotify]` in a member
+profile, Hermes installs the Spotify plugin into it as the gateway starts, before an apply can refuse the profile).
+Then restart the gateway, then apply once, also where every member profile passes and nothing changes:
 the check that takes a server's members out when their member profile loses the plugin acts only once an apply of
 the running version has completed, and only in a gateway that runs that version's check. Until then it is off;
 `status` says so, and from 4.2.4 on the gateway's log says so once. This holds after every update of the plugin, in
@@ -69,7 +73,8 @@ fails its check only where it carries one of the above, also where an entry in `
 a key of a platform block that is not a reviewed setting, a platform the plugin did not count before, a
 `gateway.<name>` block under another case or name, `browser.cloud_provider: camofox`, a toolset of a feature that
 left Hermes' core, one of the `.env` names above, or anything Hermes counts as use of such a feature where it would
-install the plugin (the finding names it with what selects it). Remove it from the member profile, then apply; for a
+install the plugin (the finding names it with what selects it). Remove it from the member profile and check again, before
+the restart; for a
 Google key Hermes picks by itself because no main provider is set, set `model.provider` to the main provider (not
 `auto`). If Hermes already installed
 such a plugin, remove its folder too (`hermes -p <profile> plugins remove <name>`). A profile Hermes creates passes, on
@@ -83,7 +88,8 @@ Hermes main, 0.23.2 and 1.0.6 (executed).
 - An apply in a process that loaded the plugin before an update (a gateway that has not restarted, on Hermes 0.23.2
   or after an update that did not reach it) says so in its first note, also in `/policy`'s preview and in the notice
   of Apply configuration: it runs the old version's code, and after the restart the installed version takes nobody
-  out until it has applied; restart the gateway, then apply. The apply still goes ahead and records the running
+  out until it has applied; check the member profiles with the installed version, restart the gateway, then apply. The
+  apply still goes ahead and records the running
   version, whose check runs in that process until the restart. From Hermes 1.0.4 on, an update that reaches the
   running gateway also wires the new version's `/policy` (executed with a stand-in plugin), so there it applies the
   new version.

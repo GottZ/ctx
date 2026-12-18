@@ -458,8 +458,10 @@ def _tell_idle(base: Path, report: WithdrawReport) -> None:
         _IDLE_TOLD.add(key)
     logger.warning("ctx_discord_policy: members are not taken out when their member profile loses the plugin: no "
                    "apply of version %s has completed. Apply once (`hermes ctx-discord-policy apply`, or Apply "
-                   "configuration in /policy); after every update of the plugin, restart the gateway, then apply "
-                   "(`hermes ctx-discord-policy status` shows the state)", __version__)
+                   "configuration in /policy); after every update of the plugin, check each member profile "
+                   "(`hermes ctx-discord-policy check-profile <profile>`) and fix what it finds until it passes again, "
+                   "then restart the gateway, then apply (`hermes ctx-discord-policy status` shows the state)",
+                   __version__)
 
 
 def set_messenger(root: Optional[Path], messenger: Optional[Callable[[str], None]]) -> None:

@@ -141,8 +141,8 @@ def test_an_apply_in_a_process_that_runs_an_older_version_than_is_installed_says
     for shown in (preview, report):
         assert shown.installed_version == "4.2.5"
         assert shown.notes[0] == apply_mod.version_note("4.2.4", "4.2.5"), shown.notes
-        assert "4.2.5 takes no member out" in shown.notes[0] and shown.notes[0].endswith("Restart the gateway, "
-                                                                                          "then apply")
+        assert "4.2.5 takes no member out" in shown.notes[0] and shown.notes[0].endswith("then restart the "
+                                                                                          "gateway, then apply")
     led = ledger.load(world.root / "plugin-data" / "ctx_discord_policy")
     assert led[ledger.ARMED_AFTER]["version"] == "4.2.4"                 # the running version's check is armed
     monkeypatch.setattr(apply_mod, "__version__", "4.2.5")               # the gateway restarted with 4.2.5

@@ -242,6 +242,39 @@ def test_readme_says_each_member_has_an_own_session_until_hermes_shares_one():
     assert "`discord.shared_session_channels`" in text
 
 
+def _update_order(text: str) -> tuple[int, int, int, str]:
+    """In ``text`` (whitespace folded, lower case): where it first names ``check-profile``, where it says to fix
+    (from shortly before that on), where it first restarts the gateway after it, and what follows the restart."""
+    low = " ".join(text.split()).lower()
+    check = low.find("check-profile")
+    fix = low.find("fix", max(0, check - 40)) if check >= 0 else -1
+    restart = low.find("restart the gateway", check) if check >= 0 else -1
+    return check, fix, restart, low[restart:restart + 200] if restart >= 0 else ""
+
+
+def test_the_update_order_has_member_profiles_pass_their_check_before_the_restart():
+    """The review bot on PR #714 at 280af5c4: the gateway's start acts on some of what a finding names (Hermes installs
+    a feature that left its core, such as Spotify for ``platform_toolsets.discord: [spotify]``, into a member profile
+    that uses it, before an apply can refuse the profile). Every text that gives the order after an update says to
+    check each member profile, fix what it finds and check again, before the restart; the apply after the restart
+    stays. Red before: the README checked and restarted, the changelog, the apply's note and the gateway's log line
+    restarted first."""
+    from dsp.managed import apply as apply_mod
+
+    changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+    texts = {
+        "README Install": _readme_section("Install"),
+        "README Upgrading from 4.2.3": _readme_section("Upgrading from 4.2.3"),
+        "CHANGELOG 4.2.4": changelog[changelog.index("## 4.2.4"):changelog.index("\n## ", changelog.index("## 4.2.4"))],
+        "the apply's note": apply_mod.version_note("4.2.4", "4.2.5"),
+        "the gateway's log line": (ROOT / "dsp" / "managed" / "withdraw.py").read_text(encoding="utf-8"),
+    }
+    for name, text in texts.items():
+        check, fix, restart, after = _update_order(text)
+        assert 0 <= check < restart and 0 <= fix < restart, (name, check, fix, restart)
+        assert "then apply" in after, (name, after)                   # the apply after the restart stays
+
+
 def test_readme_links_nothing_above_the_plugin_directory():
     """An installed copy is the plugin directory alone: a relative path out of it (the banner) leads nowhere
     there, and Hermes' install scanner reports it as a path traversal."""

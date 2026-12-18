@@ -272,8 +272,8 @@ taken out only once no member role of the plugin's for it is left in the allowli
 `notify_operators` is on), and `status` names the server. Restore the profile, then apply: the members are let in
 again once the profile passes its check. Any other finding of the check takes nobody out (the copy in the member
 profile refuses those turns itself). Nothing is taken out before an apply of the installed plugin version has run
-once, in a gateway that runs that version (update the member profiles first, then the default profile, restart the
-gateway, then apply). Hermes reloads an updated plugin's hooks at once. From Hermes 1.0.4 on, an update that reaches
+once, in a gateway that runs that version (update the member profiles first, then the default profile, check each
+member profile and fix what it finds, restart the gateway, then apply). Hermes reloads an updated plugin's hooks at once. From Hermes 1.0.4 on, an update that reaches
 the running gateway (`hermes plugins update`, Hermes' own auto-update) also wires the bot's platform handler of the
 new version, with `/policy`, the message listener and this check's timer (executed with a stand-in plugin:
 `gateway/run_plugin_rewire.py:wire_platform_handlers`); on 0.23.2, and after an update that does not reach the
@@ -565,8 +565,11 @@ hermes -p <profile> plugins install GottZ/ctx/integrations/hermes/plugin/ctx_dis
 ```
 
 `--ref <commit>` (the full 40-character commit) installs one exact commit everywhere. Restart the gateway
-afterwards. After every update of the plugin, restart the gateway, then apply once (`/policy` → Apply
-configuration, or `hermes ctx-discord-policy apply`), also when nothing else changes: the check of "When a member
+afterwards. After every update of the plugin, check each member profile with the installed version first (`hermes
+ctx-discord-policy check-profile <profile>`) and fix what it finds until it passes, since the gateway's start acts on
+some of it (Hermes installs a feature that left its core into a profile that uses it); then restart the gateway,
+then apply once (`/policy` → Apply configuration, or `hermes ctx-discord-policy apply`), also when nothing else
+changes: the check of "When a member
 profile loses the plugin" stays off until an apply of the installed version has run in a gateway that runs it
 (`status` and the gateway's log say so). An apply from `/policy` in a gateway that still runs the version before the
 update runs that version's code; it says so, and its stamp does not hold after the restart. The CLI runs the
@@ -654,14 +657,20 @@ Hermes' configuration beyond the plugin's own settings.
 
 ## Upgrading from 4.2.3
 
-Update the plugin in every member profile and in the bot's profile, then run `check-profile` for each member
-profile (or look at `status`). Then restart the gateway, and only then apply (`/policy` → Apply configuration, or
-`hermes ctx-discord-policy apply`), also where every member profile passes and nothing changes: the check that takes
+Update the plugin in every member profile and in the bot's profile, then run `hermes ctx-discord-policy
+check-profile <profile>` for each member profile (the CLI runs the installed version; so does `hermes
+ctx-discord-policy status`). Where it finds something (the list below), fix it and run `check-profile` again, until
+the profile passes, before you restart: the gateway's start acts on some of what a finding names. A member profile
+whose `platform_toolsets.discord` names `spotify`, for one, gets the Spotify plugin installed into it by Hermes when
+the gateway starts, before an apply can refuse the profile (item 2). Then restart the gateway, and only then apply
+(`/policy` → Apply configuration, or `hermes ctx-discord-policy apply`), also where every member profile passed and
+nothing changes: the check that takes
 members out when their member profile loses the plugin acts only after an apply of the installed version, in a
 gateway that runs it ("When a member profile loses the plugin"); until then it is off, and `status` and the
 gateway's log say so. An apply from `/policy` before the restart can run 4.2.3's code (Hermes 0.23.2, or an update
 that did not reach the running gateway), which records 4.2.3 and does not say so: apply again after the restart. The apply writes nothing new for 4.2.4 into the member profiles, so a member profile that passed before fails
-only where it carries one of the following; each finding names the key or the feature. Remove it there, then apply:
+only where it carries one of the following; each finding names the key or the feature. Remove it there and check the
+profile again (before the restart, as above):
 
 1. A key in a platform block of the member profile that is not one of the reviewed settings (for Discord, Slack,
    Telegram, Matrix and Mattermost) or `channel_overrides`, or any key of the block of a platform the plugin did not
@@ -672,7 +681,7 @@ only where it carries one of the following; each finding names the key or the fe
    left its core in `platform_toolsets` or `toolsets`. Also in the member profile's own `platform_toolsets.discord`,
    which an apply replaces with the plugin's list: while that list is on disk Hermes would install the feature's
    plugin at its next start, so the apply refuses before it writes anything. Take the name out of that list by hand
-   (the finding names it), then apply.
+   (the finding names it) and check the profile again.
 3. A `.env` name that switches a platform on (`RAFT_PROFILE`, `QQ_APP_ID`, `HASS_TOKEN`, `MSGRAPH_WEBHOOK_ENABLED`,
    ...) or an environment spelling of a locked or required key (`HERMES_ALLOW_PRIVATE_URLS`, ...), even where an
    `env:<NAME>` entry allowed it before.
