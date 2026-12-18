@@ -72,3 +72,37 @@ def test_status_before_the_first_apply_of_this_version_names_both_steps(world, m
     monkeypatch.setattr(cli, "__version__", "9.9.9")       # a CLI of a newer version, nothing of it applied or run
     state = _state(world)
     assert "next apply of this version" in state and "restart" in state, state
+
+
+def test_the_gateway_log_says_once_that_the_check_stands_still_after_an_update_without_an_apply(world, monkeypatch,
+                                                                                                caplog):
+    """After an update of the plugin and a restart without an apply, the ledger still names the version before
+    (``armed_after``): the timer checks nothing (``ledger.armed``). The gateway's log says so once per process and
+    home, not once per check (every 30 seconds), and again only after the check acted in between; nothing is said
+    where no server is let in, or once an apply of the running version has completed (red before: the timer was
+    silent)."""
+    import logging
+
+    monkeypatch.setattr(withdraw, "_IDLE_TOLD", set(), raising=False)
+    caplog.set_level(logging.WARNING, logger="ctx_discord_policy")
+
+    def told() -> list[str]:
+        return [r.getMessage() for r in caplog.records if "are not taken out when their member profile" in r.getMessage()]
+
+    with monkeypatch.context() as updated:
+        updated.setattr(dsp, "__version__", "9.9.9")
+        withdraw._check(world.root)                        # nothing let in yet: nothing to check, nothing said
+    assert told() == []
+    _let_in(world)
+    with monkeypatch.context() as updated:
+        updated.setattr(dsp, "__version__", "9.9.9")       # the updated plugin runs; its apply has not run
+        for _ in range(3):
+            withdraw._check(world.root)
+    assert len(told()) == 1 and "no apply of version 9.9.9" in told()[0] and "after every update" in told()[0], told()
+    withdraw._check(world.root)                            # the running version's apply has completed: it acts
+    assert len(told()) == 1, told()
+    with monkeypatch.context() as updated:
+        updated.setattr(dsp, "__version__", "9.9.10")      # the next update without an apply: said again, once
+        withdraw._check(world.root)
+        withdraw._check(world.root)
+    assert len(told()) == 2 and "9.9.10" in told()[1], told()

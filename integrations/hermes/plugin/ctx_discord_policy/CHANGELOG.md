@@ -57,7 +57,11 @@ a platform on or stand for a locked key.
 
 ### For operators: what you see after the update
 
-Nothing new is written, so no apply is needed for the plugin's own values. A member profile that passed under 4.2.3
+Apply once and restart the gateway after the update, also where every member profile passes and nothing changes:
+the check that takes a server's members out when their member profile loses the plugin acts only once an apply of
+the running version has completed, and only in a gateway that runs that version's check. Until then it is off;
+`status` says so, and from 4.2.4 on the gateway's log says so once. This holds after every update of the plugin.
+The apply writes nothing new for 4.2.4 into the member profiles. A member profile that passed under 4.2.3
 fails its check only where it carries one of the above, also where an entry in `member_profile_keys` allowed it:
 a key of a platform block that is not a reviewed setting, a platform the plugin did not count before, a
 `gateway.<name>` block under another case or name, `browser.cloud_provider: camofox`, a toolset of a feature that
@@ -69,6 +73,9 @@ Hermes main, 0.23.2 and 1.0.6 (executed).
 
 ### Changed
 
+- The gateway's log says once per process when the check that takes members out stands still because no apply of
+  the running version has completed (after an update of the plugin without an apply), and again only after it acted
+  in between. Before, only `status` said so.
 - The check reads four more names outside Hermes' published plugin API, all from `hermes_cli.left_core_migration`:
   `LEFT_CORE`, `feature_in_use`, `retired_platform_keys`, and its installer module `migrate` (the records it reads
   before it installs); the README lists them.
