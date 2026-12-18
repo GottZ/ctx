@@ -136,10 +136,15 @@ adds keeps member profiles closed until it is classified. A profile passes only 
 - **Hermes installs no feature that left its core into it by itself**: for a feature that left Hermes' core for a catalog plugin (Camofox,
   Spotify, Home Assistant, GitHub Copilot, Gemini, the agent importers, QQ Bot, Weixin, Feishu, ...), Hermes counts a
   home as using it by its own reading of the home's `config.yaml`, `.env`, `auth.json` and files (a provider in one of
-  its model routes, a login, a toolset selected for another platform, `import-sync.json`, ...) and then installs and
+  its model routes, a login, a toolset selected for another platform, `import-sync.json`, ...). It then installs and
   enables that plugin there at the next agent start (a member's turn included) and for every served profile at
-  gateway start, before any check of the plugin runs. The check asks Hermes
-  (`hermes_cli/left_core_migration`) and names each such feature with what selects it;
+  gateway start, before any check of the plugin runs, unless the home's `config.yaml` rules that out: the plugin was
+  installed there once before, by this installer (`_left_core_installed`) or by Hermes' default installer
+  (`_default_plugins_installed`, which every profile Hermes 1.0 creates has for Google), or the home never ran the
+  feature in Hermes' core (its config is stamped at or above the version the feature left core at, for the few
+  features that have one). A plugin folder in the home, a failed install or `security.allow_lazy_installs` do not
+  count: each can change without the file. The check asks Hermes (`hermes_cli/left_core_migration`) and names each
+  feature it would install with what selects it;
 - **the plugin itself runs there**: its copy is installed in the member profile's home (`plugins/ctx_discord_policy`
   with its `plugin.yaml` and `__init__.py`, as `hermes -p <profile> plugins install` places it, or a link to such a
   folder) and enabled there (`plugins.enabled` names it exactly as written, `plugins.disabled` does not), in the file
@@ -647,9 +652,12 @@ Apply configuration, or `hermes ctx-discord-policy apply`):
    ...) or an environment spelling of a locked or required key (`HERMES_ALLOW_PRIVATE_URLS`, ...), even where an
    `env:<NAME>` entry allowed it before.
 4. Anything Hermes counts as use of a feature that left its core (a Copilot or Gemini provider in a model route, a
-   Spotify login in `auth.json`, `import-sync.json`, ...): Hermes would install that feature's plugin into the
-   profile by itself. If it already did, the plugin's folder is a finding as well: `hermes -p <profile> plugins
-   remove <name>`.
+   Spotify login in `auth.json`, `import-sync.json`, ...), where the profile's `config.yaml` does not rule out that
+   Hermes installs the feature's plugin (Hermes installs it once per home: a profile Hermes 1.0 created records
+   Google as installed, so a Google key or a Gemini side route there is no finding). Hermes would install that
+   plugin into the profile by itself. For a Google key Hermes picks by itself because no main provider is set,
+   set `model.provider`. If Hermes already installed such a plugin, its folder is a finding as well:
+   `hermes -p <profile> plugins remove <name>`.
 
 ## Upgrading from 4.2.2
 
@@ -938,7 +946,7 @@ the plugin").
   (`agent.secret_scope`) to find server members and user names on Discord when you add an operator
   (`member_search: off` turns that off), and the dashboard's public URL (`HERMES_DASHBOARD_PUBLIC_URL` or
   `dashboard.public_url`) for its origin check.
-- **Sixteen names outside Hermes' published plugin API** (`hermes_cli/data/plugin_api.json`), all in
+- **Seventeen names outside Hermes' published plugin API** (`hermes_cli/data/plugin_api.json`), all in
   `dsp/hermes_api.py` and all read-only but the two of one write; `hermes plugins validate` lists them as warnings:
   - `gateway.profile_routing`: the field list of its `ProfileRoute` and its `ROUTES_FOLLOW_CONFIG` flag
     (capability probe): the plugin uses a route's `history_backfill` field and live route reloading as soon as
@@ -968,6 +976,11 @@ the plugin").
     of whether a home uses one (for such a home Hermes installs the feature's plugin by itself), asked for each member
     profile's home, and the platforms among them; there is no public way to ask what Hermes will install into a
     profile; where it cannot answer, that is a finding;
+  - `hermes_cli.left_core_migration.migrate` (on 0.23.2 the module above): the records its installer reads before it
+    installs (`_read_config`, `_marked`, `_predates_split`, `_INSTALLED_KEY`, `_DEFAULT_INSTALLED_KEY`), so a feature
+    Hermes counts as used whose plugin it never installs there is no finding. A record counts only where the
+    installer's `_pending` refers to it (only the names its code refers to are read; it is never called, as it
+    writes); a name that is missing, or a call that fails, rules nothing out, and the finding stays;
   - the write: `hermes_cli.config_backups.backup_config` with `hermes_cli.config_backups.list_config_backups`,
     after an apply wrote a member
     profile's `config.yaml` (of a file that parses only): the good copy Hermes falls back to when the file breaks,

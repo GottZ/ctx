@@ -1511,24 +1511,129 @@ def test_an_env_name_hermes_takes_as_a_platforms_is_locked_whatever_its_own_list
 @pytest.mark.parametrize("found, needle", [
     ([("camofox", "Camofox browser backend")], "browser.cloud_provider: camofox"),
     ([("spotify", "Spotify")], "auth.json"),
+    ([("google", "Google (Gemini & Google AI Ultra)")], "set model.provider"),
     ([("someone-new", "Something New")], "'someone-new' plugin"),
     (None, "cannot say whether it installs a plugin"),
 ])
-def test_a_feature_that_left_hermes_core_which_hermes_counts_the_profile_as_using_is_a_problem(world, monkeypatch,
-                                                                                               found, needle):
-    """``hermes_api.left_core_in_use``: Hermes' own reading of the home (``feature_in_use`` of each left-core row).
-    For such a feature Hermes installs its plugin into the home by itself at the next agent or gateway start."""
+def test_a_feature_that_left_hermes_core_whose_plugin_hermes_would_install_is_a_problem(world, monkeypatch, found,
+                                                                                        needle):
+    """``hermes_api.left_core_installs``: Hermes' own reading of the home (``feature_in_use`` of each left-core row)
+    where its records do not rule the install out. For such a feature Hermes installs its plugin into the home by
+    itself at the next agent or gateway start. The finding names what selects it and, for a Google key Hermes picks by
+    itself, the remedy (``model.provider``)."""
     assert check(world).ok
-    monkeypatch.setattr(hermes_api, "left_core_in_use", lambda home: found, raising=False)
+    monkeypatch.setattr(hermes_api, "left_core_installs", lambda home: found)
     result = check(world)
     assert not result.ok and any(needle in p for p in result.problems), result.problems
 
 
-def test_hermes_left_core_reading_that_fails_is_unknown_not_unused(monkeypatch, tmp_path):
-    """``hermes_api.left_core_in_use``: the rows Hermes counts as used, ``[]`` where this Hermes has no left-core
-    mechanism, None where its predicate fails (the check then reports that it cannot know)."""
-    import types
+def _left_core_modules(monkeypatch, *, installer: str = "1.0", config: dict | None = None):
+    """A stand-in for Hermes' ``hermes_cli.left_core_migration`` (``installer``: "1.0", a package whose ``migrate``
+    module's ``_pending`` reads both install records and the stamp; "0.23.2", one module whose ``_pending`` does not
+    read the default installer's record; "other", a package whose ``_pending`` refers to neither) with four rows Hermes
+    counts as used, and the home's config.yaml as ``_read_config`` reads it."""
+    rows = (types.SimpleNamespace(plugin="camofox", label="Camofox", left_at=52),
+            types.SimpleNamespace(plugin="google", label="Google", left_at=0),
+            types.SimpleNamespace(plugin="spotify", label="Spotify", left_at=0),
+            types.SimpleNamespace(plugin="dingtalk", label="DingTalk", left_at=55))
+    package = types.ModuleType("hermes_cli.left_core_migration")
+    package.LEFT_CORE = rows
+    package.feature_in_use = lambda row, home, process_env=False: not process_env
+    migrate = package if installer == "0.23.2" else types.ModuleType("hermes_cli.left_core_migration.migrate")
+    if installer != "0.23.2":
+        package.__path__ = []                                   # a package; 0.23.2's one module has no submodule
+    migrate._INSTALLED_KEY = "_left_core_installed"
+    migrate._DEFAULT_INSTALLED_KEY = "_default_plugins_installed"
+    migrate._read_config = lambda home: dict(config or {})
+    migrate._marked = lambda cfg, key, feature: isinstance(cfg.get(key), list) and feature.plugin in cfg[key]
+    migrate._predates_split = lambda home, feature: not feature.left_at or \
+        int((config or {}).get("_config_version", 0)) < feature.left_at
 
+    # Only the names each _pending's code refers to matter (never called here).
+    def pending_1_0(home, *, say):
+        return [_marked, _INSTALLED_KEY, _DEFAULT_INSTALLED_KEY, _predates_split, _read_config]  # noqa: F821
+
+    def pending_0_23_2(home, *, say):
+        return [_marked, _INSTALLED_KEY, _predates_split, _read_config]  # noqa: F821
+
+    def pending_other(home, *, say):
+        return [_decide]  # noqa: F821
+    migrate._pending = {"1.0": pending_1_0, "0.23.2": pending_0_23_2, "other": pending_other}[installer]
+    hermes = types.ModuleType("hermes_cli")
+    hermes.__path__ = []
+    monkeypatch.setitem(sys.modules, "hermes_cli", hermes)
+    monkeypatch.setitem(sys.modules, "hermes_cli.left_core_migration", package)
+    if installer != "0.23.2":
+        monkeypatch.setitem(sys.modules, "hermes_cli.left_core_migration.migrate", migrate)
+    else:
+        monkeypatch.delitem(sys.modules, "hermes_cli.left_core_migration.migrate", raising=False)
+    return migrate
+
+
+@pytest.mark.parametrize("installer, config, expected", [
+    # nothing recorded, stamped below camofox's left_at: Hermes installs every plugin, DingTalk (a Labs row) too
+    ("1.0", {"_config_version": 51}, ["camofox", "dingtalk", "google", "spotify"]),
+    # stamped at or above left_at: camofox and DingTalk never ran in core in this home, Hermes installs neither
+    ("1.0", {"_config_version": 59}, ["google", "spotify"]),
+    # Hermes' default installer recorded google, its left-core installer spotify: each is installed once at most
+    ("1.0", {"_config_version": 59, "_default_plugins_installed": ["google"], "_left_core_installed": ["spotify"]},
+     []),
+    # 0.23.2's installer does not read the default installer's record: google stays
+    ("0.23.2", {"_config_version": 59, "_default_plugins_installed": ["google"], "_left_core_installed": ["spotify"]},
+     ["google"]),
+    # an installer whose code refers to none of the records: nothing is ruled out
+    ("other", {"_config_version": 59, "_default_plugins_installed": ["google"], "_left_core_installed": ["spotify"]},
+     ["camofox", "dingtalk", "google", "spotify"]),
+])
+def test_hermes_left_core_installs_leave_out_what_hermes_own_records_rule_out(monkeypatch, tmp_path, installer,
+                                                                              config, expected):
+    """``hermes_api.left_core_installs``: a row Hermes counts as used is left out only where Hermes' installer
+    (``migrate._pending``) would not install it by the home's config.yaml: marked installed once by either installer,
+    or a home that never ran the feature in core (``_predates_split`` false). A record counts only where ``_pending``'s
+    code refers to it (red before: every row Hermes counts as used was a finding, as in the Google key case of PR
+    #714's review)."""
+    _left_core_modules(monkeypatch, installer=installer, config=config)
+    assert [plugin for plugin, _label in hermes_api.left_core_installs(tmp_path)] == expected
+
+
+@pytest.mark.parametrize("break_it", ["predates_raises", "marked_not_bool", "predates_not_bool", "read_config_missing",
+                                      "read_config_raises", "config_not_a_mapping", "pending_missing"])
+def test_hermes_records_that_cannot_be_read_as_its_installer_reads_them_rule_nothing_out(monkeypatch, tmp_path,
+                                                                                        break_it):
+    """A name missing, a call that raises or answers other than True/False: the row stays a finding (fail closed)."""
+    migrate = _left_core_modules(monkeypatch, config={"_config_version": 59, "_default_plugins_installed": ["google"],
+                                                      "_left_core_installed": ["spotify"]})
+
+    def raises(*_args, **_kwargs):
+        raise RuntimeError("unreadable")
+    if break_it == "predates_raises":
+        migrate._predates_split = raises
+        expected = ["camofox", "dingtalk"]
+    elif break_it == "marked_not_bool":
+        migrate._marked = lambda cfg, key, feature: "yes"
+        expected = ["camofox", "google", "spotify", "dingtalk"]
+        migrate._predates_split = lambda home, feature: True
+    elif break_it == "predates_not_bool":
+        migrate._predates_split = lambda home, feature: 0
+        expected = ["camofox", "dingtalk"]
+    elif break_it == "read_config_missing":
+        del migrate._read_config
+        expected = ["camofox", "google", "spotify", "dingtalk"]
+    elif break_it == "read_config_raises":
+        migrate._read_config = raises
+        expected = ["camofox", "google", "spotify", "dingtalk"]
+    elif break_it == "config_not_a_mapping":
+        migrate._read_config = lambda home: ["google"]
+        expected = ["camofox", "google", "spotify", "dingtalk"]
+    else:
+        del migrate._pending
+        expected = ["camofox", "google", "spotify", "dingtalk"]
+    assert sorted(p for p, _ in hermes_api.left_core_installs(tmp_path)) == sorted(expected)
+
+
+def test_hermes_left_core_reading_that_fails_is_unknown_not_unused(monkeypatch, tmp_path):
+    """``hermes_api.left_core_installs``: the rows Hermes counts as used, ``[]`` where this Hermes has no left-core
+    mechanism, None where its predicate fails (the check then reports that it cannot know)."""
     module = types.ModuleType("hermes_cli.left_core_migration")
     module.LEFT_CORE = (types.SimpleNamespace(plugin="camofox", label="Camofox"),
                         types.SimpleNamespace(plugin="spotify", label="Spotify"))
@@ -1537,16 +1642,16 @@ def test_hermes_left_core_reading_that_fails_is_unknown_not_unused(monkeypatch, 
     package.__path__ = []
     monkeypatch.setitem(sys.modules, "hermes_cli", sys.modules.get("hermes_cli") or package)
     monkeypatch.setitem(sys.modules, "hermes_cli.left_core_migration", module)
-    assert hermes_api.left_core_in_use(tmp_path) == [("camofox", "Camofox")]
+    assert hermes_api.left_core_installs(tmp_path) == [("camofox", "Camofox")]
 
     def fails(row, home, process_env=False):
         raise RuntimeError("unreadable")
     module.feature_in_use = fails
-    assert hermes_api.left_core_in_use(tmp_path) is None
+    assert hermes_api.left_core_installs(tmp_path) is None
     del module.feature_in_use                                                     # the module without the name
-    assert hermes_api.left_core_in_use(tmp_path) is None
+    assert hermes_api.left_core_installs(tmp_path) is None
     monkeypatch.setitem(sys.modules, "hermes_cli.left_core_migration", None)        # no such module
-    assert hermes_api.left_core_in_use(tmp_path) == []
+    assert hermes_api.left_core_installs(tmp_path) == []
 
 
 def test_hermes_platform_names_take_the_shipped_platform_plugins_by_folder_and_manifest_name(monkeypatch, tmp_path):

@@ -229,5 +229,6 @@ def test_every_hermes_name_the_plugin_imports_is_published_or_named_as_an_except
                            "tools.transcription_common.BUILTIN_STT_PROVIDERS", "tools.tts_tool.BUILTIN_TTS_PROVIDERS",
                            "hermes_cli.config_backups.backup_config", "hermes_cli.config_backups.list_config_backups",
                            "hermes_cli.left_core_migration.LEFT_CORE", "hermes_cli.left_core_migration.feature_in_use",
-                           "hermes_cli.left_core_migration.retired_platform_keys"}
+                           "hermes_cli.left_core_migration.retired_platform_keys",
+                           "hermes_cli.left_core_migration.migrate"}
     assert all(f"``{name}``" in named for name in unpublished)

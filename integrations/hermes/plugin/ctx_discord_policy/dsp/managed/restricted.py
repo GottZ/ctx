@@ -33,8 +33,9 @@ A member's turn runs in the routed profile's home with that profile's configurat
   same for the administrator's managed ``.env``, which Hermes lays over every profile's secret scope. A name the
   running Hermes takes as a platform adapter's setting or credential counts as one whatever its own list files it
   under (:func:`env_categories`);
-* Hermes counts the home as using no feature that left its core (:func:`left_core_problems`): for such a home it
-  installs and enables the feature's catalog plugin there by itself, at the next agent or gateway start;
+* Hermes would install no plugin of a feature that left its core into the home (:func:`left_core_problems`): for a
+  home it counts as using one, and whose config.yaml does not rule the install out, it installs and enables the
+  feature's catalog plugin there by itself, at the next agent or gateway start;
 * its home holds no ``gateway.json`` with settings: Hermes reads it as the base of the profile's gateway
   configuration and starts a platform it enables (``gateway/config_loader.py:26-38``,
   ``gateway/run_adapters.py:1145-1157,1383-1411``);
@@ -517,7 +518,7 @@ LEFT_CORE_HINTS = {
     "github-copilot": "a Copilot provider in one of its model routes (model, fallbacks, auxiliary, delegation, moa, "
                       "cron, auth.json's active provider, HERMES_INFERENCE_PROVIDER) or a route at githubcopilot.com",
     "google": "a Gemini or Google provider in one of its model routes, a route at Gemini's own API, or a Google key in "
-              "its .env that Hermes picks by itself",
+              "its .env that Hermes picks by itself while model.provider names no provider: set model.provider",
     "singularity": "terminal.backend or TERMINAL_ENV singularity",
     "langfuse": "the plugin in plugins.enabled", "google-meet": "the plugin in plugins.enabled",
     "teams-pipeline": "the plugin in plugins.enabled",
@@ -525,19 +526,21 @@ LEFT_CORE_HINTS = {
 
 
 def left_core_problems(home: Path) -> list[str]:
-    """A feature that left Hermes' core which Hermes counts the member profile as using
-    (:func:`hermes_api.left_core_in_use`, Hermes' own reading of the home's config.yaml, .env, auth.json and files):
-    Hermes installs and enables its catalog plugin in the home by itself, at the next agent start there and for every
-    served profile at gateway start, before any check of the plugin runs, and a member's turn then runs code, hooks and
-    tools no operator moved there (and the profile fails its check from then on). The home as it is on disk: what the
-    plugin writes into config.yaml never selects such a feature."""
-    found = hermes_api.left_core_in_use(home)
+    """A feature that left Hermes' core whose catalog plugin Hermes would install into the member profile by itself
+    (:func:`hermes_api.left_core_installs`): Hermes counts the profile as using it (its own reading of the home's
+    config.yaml, .env, auth.json and files), and its records in the home's config.yaml do not rule the install out (the
+    plugin installed there once before, by its left-core installer or its default installer, or a home that never ran
+    the feature in core). Hermes then installs and enables the plugin in the home at the next agent start there and
+    for every served profile at gateway start, before any check of the plugin runs, and a member's turn runs code,
+    hooks and tools no operator moved there (and the profile fails its check from then on). The home as it is on disk:
+    what the plugin writes into config.yaml never selects such a feature and never changes those records."""
+    found = hermes_api.left_core_installs(home)
     if found is None:
         return ["Hermes cannot say whether it installs a plugin into the profile by itself (its left-core migration "
                 "failed to read the home): what a member's turn would run cannot be known"]
-    return [f"Hermes counts the profile as using {label}, which left its core: at the next agent or gateway start it "
-            f"installs the '{plugin}' plugin into the profile by itself (hermes_cli/left_core_migration), code and "
-            f"tools no operator moved there; take out what selects it"
+    return [f"Hermes counts the profile as using {label}, which left its core, and its config.yaml does not rule out "
+            f"the install: at the next agent or gateway start Hermes installs the '{plugin}' plugin into the profile by "
+            f"itself (hermes_cli/left_core_migration), code and tools no operator moved there; take out what selects it"
             + (f" ({LEFT_CORE_HINTS[plugin]})" if plugin in LEFT_CORE_HINTS else "")
             for plugin, label in found]
 

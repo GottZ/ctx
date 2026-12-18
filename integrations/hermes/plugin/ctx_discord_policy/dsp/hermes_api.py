@@ -21,14 +21,18 @@ not Hermes. Some names are not on that API, each imported read-only where it is 
 ``tools.transcription_common.BUILTIN_STT_PROVIDERS`` and ``tools.tts_tool.BUILTIN_TTS_PROVIDERS``
 (:func:`builtin_speech_providers`: Hermes' own speech providers), and ``hermes_cli.left_core_migration.LEFT_CORE``,
 ``hermes_cli.left_core_migration.feature_in_use`` and ``hermes_cli.left_core_migration.retired_platform_keys``
-(:func:`left_core_in_use`, :func:`platform_names`, :func:`platform_env_names`: the features that left Hermes' core,
-which Hermes installs into a home that uses one, and the platforms among them). One writes:
+(:func:`left_core_installs`, :func:`platform_names`, :func:`platform_env_names`: the features that left Hermes' core,
+which Hermes installs into a home that uses one, and the platforms among them), and
+``hermes_cli.left_core_migration.migrate`` (on 0.23.2 the module above: its ``_read_config``, ``_marked``,
+``_predates_split``, ``_INSTALLED_KEY``, ``_DEFAULT_INSTALLED_KEY`` and the names ``_pending``'s code refers to;
+:func:`_left_core_ruled_out`: the records Hermes' installer reads before it installs). One writes:
 ``hermes_cli.config_backups.backup_config`` with ``hermes_cli.config_backups.list_config_backups``
 (:func:`keep_good_copy`: the good copy of a member profile's file the plugin wrote, which Hermes writes itself of a
 file it parses as the active home and falls back to when the file breaks; nothing else of Hermes' backups is
 touched).
 
-Nothing here assigns to a Hermes object, wraps a Hermes function or reads a private attribute of one.
+Nothing here assigns to a Hermes object, wraps a Hermes function or reads a private attribute of one (of
+``_pending`` only the names its code refers to are read, :func:`_left_core_ruled_out`).
 """
 
 from __future__ import annotations
@@ -573,13 +577,15 @@ def _catalog_platform_default_env(folder: Path) -> frozenset[str]:
     return frozenset(names)
 
 
-def left_core_in_use(home: Path) -> Optional[list[tuple[str, str]]]:
-    """``(plugin, label)`` of every feature that left Hermes' core which Hermes counts the profile whose home is
-    ``home`` as using (``hermes_cli.left_core_migration.feature_in_use``, read-only, the home's files only, never the
-    process environment): for such a feature Hermes installs its catalog plugin into the home by itself, at the next
-    agent start there (``agent/agent_init.py:_load_tools``, also in a member's routed turn) and for every served
-    profile at gateway start (``gateway/run_startup.py:recover_left_core_in``), once per home. ``[]`` where this Hermes
-    has no such mechanism (or no Hermes); None where it has one and cannot answer."""
+def left_core_installs(home: Path) -> Optional[list[tuple[str, str]]]:
+    """``(plugin, label)`` of every feature that left Hermes' core whose catalog plugin Hermes would install into the
+    profile whose home is ``home`` by itself: one Hermes counts the profile as using
+    (``hermes_cli.left_core_migration.feature_in_use``, read-only, the home's files only, never the process
+    environment) where Hermes' own records in the home do not rule the install out (:func:`_left_core_ruled_out`).
+    Hermes installs such a plugin at the next agent start there (``agent/agent_init.py:_load_tools``, also in a
+    member's routed turn) and for every served profile at gateway start (``gateway/run_startup.py:
+    recover_left_core_in``). ``[]`` where this Hermes has no such mechanism (or no Hermes); None where it has one and
+    cannot answer."""
     try:
         from hermes_cli.left_core_migration import LEFT_CORE, feature_in_use
     except ModuleNotFoundError as exc:
@@ -588,14 +594,70 @@ def left_core_in_use(home: Path) -> Optional[list[tuple[str, str]]]:
         return [] if exc.name in ("hermes_cli", "hermes_cli.left_core_migration") else None
     except Exception:
         return None
+    ruled_out = _left_core_ruled_out(Path(home))
     found: set[tuple[str, str]] = set()
     try:
         for row in LEFT_CORE:
-            if feature_in_use(row, Path(home), process_env=False):
+            if feature_in_use(row, Path(home), process_env=False) and not ruled_out(row):
                 found.add((str(row.plugin), str(getattr(row, "label", "") or row.plugin)))
     except Exception:
         return None
     return sorted(found)
+
+
+def _left_core_ruled_out(home: Path) -> Any:
+    """``row -> bool``: whether Hermes' own records in ``home`` rule out that Hermes ever installs that left-core row's
+    plugin there by itself, read as Hermes' installer decides before it installs
+    (``hermes_cli/left_core_migration/migrate.py:_pending``, on 0.23.2 the module itself; every path that installs
+    such a plugin goes through it). Ruled out, by the home's config.yaml as Hermes reads it (``_read_config``):
+
+    * the plugin is marked installed (``_left_core_installed``: Hermes installs each such plugin into a home at most
+      once, and a removal afterwards sticks);
+    * Hermes' default installer recorded it (``_default_plugins_installed``: likewise; Hermes 0.23.2's installer does
+      not read this record);
+    * the home never ran the feature in Hermes' core (``_predates_split`` is false: the row has a ``left_at`` and the
+      config is stamped at or above it without a record of core-era use, or it is a Hermes Labs row and the config is
+      unstamped).
+
+    Each holds once it holds: Hermes adds to the two records and never takes from them, raises the stamp and never
+    lowers it, and records core-era use only while the stamp is below ``left_at``. A condition counts only where
+    ``_pending``'s code refers to what it reads (``_marked`` with ``_INSTALLED_KEY`` or ``_DEFAULT_INSTALLED_KEY``,
+    ``_predates_split``), so a Hermes whose installer decides another way rules nothing out; a name that is missing,
+    a call that raises or answers other than ``True``/``False`` rules nothing out either (the finding stays). Not
+    taken, because each changes without the home's config.yaml: the plugin's folder in the home (a finding of its own
+    while it is there), a marker of a placed copy under ``cache/``, a recent failed install, a catalog that lacks the
+    plugin, ``security.allow_lazy_installs``."""
+    def nothing(_row: Any) -> bool:
+        return False
+
+    try:
+        try:
+            from hermes_cli.left_core_migration import migrate
+        except ImportError:
+            # 0.23.2: one module, no migrate in it; anywhere else the module has no _pending (nothing ruled out)
+            import hermes_cli.left_core_migration as migrate      # type: ignore[no-redef]
+        decides = frozenset(migrate._pending.__code__.co_names)
+        marked, predates = migrate._marked, migrate._predates_split
+        keys = []
+        for name in ("_INSTALLED_KEY", "_DEFAULT_INSTALLED_KEY"):
+            key = getattr(migrate, name, None)
+            if "_marked" in decides and name in decides and isinstance(key, str):
+                keys.append(key)
+        stamped = "_predates_split" in decides
+        config = migrate._read_config(home)
+        if not isinstance(config, dict):
+            return nothing
+    except Exception:
+        return nothing
+
+    def ruled_out(row: Any) -> bool:
+        try:
+            if any(marked(config, key, row) is True for key in keys):
+                return True
+            return stamped and predates(home, row) is False
+        except Exception:
+            return False
+    return ruled_out
 
 
 def builtin_speech_providers() -> tuple[Optional[frozenset[str]], Optional[frozenset[str]]]:

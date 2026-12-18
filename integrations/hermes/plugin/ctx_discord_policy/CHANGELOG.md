@@ -29,14 +29,21 @@ a platform on or stand for a locked key.
   core for a catalog plugin, Hermes reads each home and, when it counts the home as using the feature, installs and
   enables the plugin there at the next agent start (a member's routed turn included) and for every served profile at
   gateway start (`hermes_cli/left_core_migration`, on 0.23.2, 1.0.4 to 1.0.6 and main), before any check of the
-  plugin runs. Before 4.2.4 the check allowed most of what counts as use: `browser.cloud_provider: camofox` (in a home
+  plugin runs. It does so unless the home's `config.yaml` rules it out: the plugin was installed there once before,
+  by this installer (`_left_core_installed`) or by Hermes' default installer (`_default_plugins_installed`; not on
+  0.23.2), or the home never ran the feature in core (a stamp at or above the feature's `left_at`; only Camofox,
+  DingTalk and WeCom have one). Before 4.2.4 the check allowed most of what counts as use: `browser.cloud_provider: camofox` (in a home
   without a config stamp or one below 52), `CAMOFOX_URL` with an operator's entry, a toolset of such a feature in
   another platform's `platform_toolsets` row or in `toolsets` (`spotify`, `homeassistant`, `hermes-qqbot`, ...), the
   credentials of a platform that left core with an entry, a Spotify login in `auth.json`, `import-sync.json`, and a
   GitHub Copilot or Gemini provider in a model route. Those config keys are refused now, the `.env` names locked, and
   the check asks Hermes' own predicate for the home (`feature_in_use`, read-only) and names every feature Hermes
-  counts as used, also one a later Hermes moves out of its core. A member profile as the plugin prepares it uses none
-  (executed on Hermes main).
+  counts as used where the records its installer reads (`migrate.py:_pending`) do not rule the install out, also one
+  a later Hermes moves out of its core. A record counts only where `_pending`'s code refers to it; otherwise, and
+  where a read fails, the finding stays. A member profile as the plugin prepares it uses none (executed on Hermes
+  main). A profile Hermes 1.0 created has Google recorded by the default installer: a Google key without a pinned
+  main provider, or a Gemini side route, is no finding there, as under 4.2.3 (executed on 1.0.5: Hermes' installer
+  installs nothing there).
 - **`.env` names that switch a platform on or stand for a locked key are locked.** Every name a platform plugin, a
   platform that left core or a default catalog platform declares is locked like a platform's credential, whatever
   Hermes' own list files it under (`RAFT_PROFILE` is a setting there; the platforms that left core list none);
@@ -54,15 +61,17 @@ Nothing new is written, so no apply is needed for the plugin's own values. A mem
 fails its check only where it carries one of the above, also where an entry in `member_profile_keys` allowed it:
 a key of a platform block that is not a reviewed setting, a platform the plugin did not count before, a
 `gateway.<name>` block under another case or name, `browser.cloud_provider: camofox`, a toolset of a feature that
-left Hermes' core, one of the `.env` names above, or anything Hermes counts as use of such a feature (the finding
-names it with what selects it). Remove it from the member profile, then apply; if Hermes already installed such a
-plugin, remove its folder too (`hermes -p <profile> plugins remove <name>`). A profile Hermes creates passes, on
+left Hermes' core, one of the `.env` names above, or anything Hermes counts as use of such a feature where it would
+install the plugin (the finding names it with what selects it). Remove it from the member profile, then apply; for a
+Google key Hermes picks by itself because no main provider is set, set `model.provider`. If Hermes already installed
+such a plugin, remove its folder too (`hermes -p <profile> plugins remove <name>`). A profile Hermes creates passes, on
 Hermes main, 0.23.2 and 1.0.6 (executed).
 
 ### Changed
 
-- The check names three more of Hermes' modules outside its published plugin API
-  (`hermes_cli.left_core_migration.LEFT_CORE`, `feature_in_use`, `retired_platform_keys`); the README lists them.
+- The check reads four more names outside Hermes' published plugin API, all from `hermes_cli.left_core_migration`:
+  `LEFT_CORE`, `feature_in_use`, `retired_platform_keys`, and its installer module `migrate` (the records it reads
+  before it installs); the README lists them.
 - The contract suite reports a platform name Hermes takes that the plugin's list lacks, and a toolset Hermes counts
   as use of a feature that left its core that the allowlist does not refuse.
 

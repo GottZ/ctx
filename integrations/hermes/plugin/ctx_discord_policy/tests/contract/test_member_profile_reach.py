@@ -17,12 +17,13 @@ from __future__ import annotations
 
 import json
 import os
+import time
 from pathlib import Path
 
 import pytest
 
 from contract.test_member_profile import _edit_member_config, _member_dotenv, _test_home
-from contract.test_without_plugin import _forget_plugin_modules, build_world, event_for, message
+from contract.test_without_plugin import _forget_plugin_modules, build_world, event_for, install_in, message
 
 
 def _check(w, unlocked=()):
@@ -233,6 +234,265 @@ def test_red_camofox_selected_in_a_home_from_before_the_split_is_one_hermes_inst
     assert _predates_split(_home(w), row) and "camofox" in _in_use(_home(w))
     result = _check(w, ["browser.cloud_provider", "browser"])
     assert ("browser.cloud_provider", "locked") in {(f.path, f.kind) for f in result.findings}, result.problems
+
+
+# ── what Hermes' installer rules out: counted as used is not installed ─────────────────────────────────────
+
+def _installer():
+    """Hermes' left-core installer: ``hermes_cli/left_core_migration/migrate.py``, on 0.23.2 the module itself."""
+    try:
+        from hermes_cli.left_core_migration import migrate
+    except ImportError:
+        import hermes_cli.left_core_migration as migrate
+    return migrate
+
+
+def _hermes_installs(home: Path, tmp_path: Path, monkeypatch) -> set[str]:
+    """The plugins Hermes' installer would install into ``home`` (``_pending``, what agent start, gateway start and
+    ``hermes update`` install: every row it returns), asked in a copy of the home, because ``_pending`` also writes
+    (the toolset scope, its markers). Its catalog is the tested checkout's (no fetch), recent failures are not waited
+    out (``backoff`` off), the process environment does not count (a member profile is not the launch home)."""
+    import shutil
+
+    from hermes_cli import plugin_catalog
+
+    monkeypatch.setattr(plugin_catalog, "fetch_live_catalog", lambda *args, **kwargs: None)
+    copy = tmp_path / f"installer-copy-{len(list(tmp_path.glob('installer-copy-*')))}" / home.name
+    shutil.copytree(home, copy, symlinks=True)
+    return {row.plugin for row in _installer()._pending(copy, say=lambda _line: None, process_env=False,
+                                                         backoff=False)}
+
+
+def _ours(home: Path) -> set[str]:
+    from dsp import hermes_api
+
+    try:
+        found = hermes_api.left_core_installs(home)
+    finally:
+        _forget_plugin_modules()
+    assert found is not None
+    return {plugin for plugin, _label in found}
+
+
+def _every_row_used(monkeypatch) -> None:
+    """Hermes counts the home as using every row: the predicate both Hermes' installer and the check ask, replaced,
+    so that only what decides the install (the home's records, its stamp) differs between the states below."""
+    import hermes_cli.left_core_migration as package
+
+    def used(_feature, _home, *, process_env=False):
+        return True
+    monkeypatch.setattr(package, "feature_in_use", used)
+    monkeypatch.setattr(_installer(), "feature_in_use", used)
+
+
+def _latest_stamp() -> int:
+    from hermes_cli.config import DEFAULT_CONFIG
+
+    return int(DEFAULT_CONFIG["_config_version"])
+
+
+INSTALLER_STATES = ["unstamped", "stamped_below_every_split", "stamped_current", "stamped_current_core_era_use",
+                    "recorded_installed", "recorded_by_the_default_installer", "plugin_folders_present"]
+
+
+@pytest.mark.parametrize("state", INSTALLER_STATES)
+def test_the_check_leaves_out_a_left_core_row_only_where_hermes_installer_does_not_install_it(
+        hermes, tmp_path, monkeypatch, state):
+    """For every row and every state of the home ``_pending`` tells apart by the home's config.yaml and folders, the
+    rows the check reports (``hermes_api.left_core_installs``) include every row Hermes' installer installs: the
+    check never leaves out a row Hermes installs. Where the check leaves a row out, the reason is one that holds
+    (a record Hermes only adds to, a stamp Hermes only raises); a plugin folder in the home rules nothing out for the
+    check (it is a finding of its own, and gone it would be installed again where nothing records it)."""
+    _test_home(tmp_path, monkeypatch)
+    w = build_world(hermes, tmp_path, monkeypatch)
+    rows = _rows()
+    if not rows:
+        pytest.skip("this Hermes moves no feature out of its core")
+    home = _home(w)
+    plugins = sorted(rows)
+    latest = _latest_stamp()
+    labs = {p for p, r in rows.items() if getattr(r, "labs", False)}
+    split = {p for p, r in rows.items() if getattr(r, "left_at", 0)}
+    installer = _installer()
+    reads_default = "_DEFAULT_INSTALLED_KEY" in installer._pending.__code__.co_names
+    changes = {
+        "unstamped": {},
+        "stamped_below_every_split": {"_config_version": 1},
+        "stamped_current": {"_config_version": latest},
+        "stamped_current_core_era_use": {"_config_version": latest, "_left_core_used": plugins},
+        "recorded_installed": {"_config_version": 1, "_left_core_installed": plugins},
+        "recorded_by_the_default_installer": {"_config_version": 1, "_default_plugins_installed": plugins},
+        "plugin_folders_present": {"_config_version": 1},
+    }[state]
+    _edit_member_config(w, lambda doc: (doc.pop("_config_version", None), doc.update(changes)))
+    if state == "plugin_folders_present":
+        for plugin in plugins:
+            (home / "plugins" / plugin).mkdir(parents=True, exist_ok=True)
+            (home / "plugins" / plugin / "plugin.yaml").write_text(f"name: {plugin}\n", encoding="utf-8")
+            (home / "plugins" / plugin / "__init__.py").write_text("", encoding="utf-8")
+    from hermes_cli.config_backend import read_config_doc
+
+    stamp = read_config_doc(home / "config.yaml").get("_config_version")
+    if stamp != changes.get("_config_version"):
+        pytest.skip("Hermes' writer stamps the file anew")
+    _every_row_used(monkeypatch)
+    ours = _ours(home)
+    installs = _hermes_installs(home, tmp_path, monkeypatch)
+    hermes.write_report(f"left-core-installer-{state}", {"check": sorted(ours), "hermes_installs": sorted(installs)})
+    assert installs <= ours, sorted(installs - ours)                  # never a row Hermes installs left out
+    expected = {
+        "unstamped": set(plugins) - labs,
+        "stamped_below_every_split": set(plugins),
+        "stamped_current": set(plugins) - split,
+        "stamped_current_core_era_use": set(plugins),
+        "recorded_installed": set(),
+        "recorded_by_the_default_installer": set() if reads_default else set(plugins),
+        "plugin_folders_present": set(plugins),
+    }[state]
+    assert ours == expected, (sorted(ours - expected), sorted(expected - ours))
+    if state in ("unstamped", "stamped_below_every_split"):
+        assert installs, "Hermes' installer installs nothing here: the comparison would show nothing"
+
+
+def _google_profile(hermes, tmp_path, monkeypatch, case: str) -> Path:
+    """A profile as ``hermes profile create`` makes it (Hermes' catalog defaults installed and recorded, unless
+    ``case`` ends in ``_without_defaults``: a home the default installer has not run in), set up by an operator from
+    their own: a Google key in its .env (a provider key the plugin allows; Gemini as speech-to-text is allowed too),
+    and ``case``: ``key_auto_provider`` (no main provider, so Hermes would pick the key's provider by itself),
+    ``key_pinned_provider``, ``aux_gemini_pinned_main`` (a Gemini side route beside a pinned main provider)."""
+    from contract.test_member_profile import _auto_enabled, _provision, _root
+
+    for name in ("GEMINI_API_KEY", "GOOGLE_API_KEY", "OPENROUTER_API_KEY", "OPENAI_API_KEY",
+                 "HERMES_INFERENCE_PROVIDER"):
+        monkeypatch.delenv(name, raising=False)
+    _test_home(tmp_path, monkeypatch)
+    root = _root(tmp_path, monkeypatch, "model:\n  default: test-model\n  provider: anthropic\n")
+    (root / ".env").write_text("GEMINI_API_KEY=AIzaSyA-0123456789abcdefghijklmnopqrstu\n"
+                               "ANTHROPIC_API_KEY=sk-ant-0123456789abcdefghijklmnop\n", encoding="utf-8")
+    from hermes_cli import default_plugins
+
+    _provision("fresh")
+    home = root / "profiles" / "fresh"
+    install_in(home)
+    entries = list(default_plugins.default_entries())
+    if entries and not case.endswith("_without_defaults"):
+        _auto_enabled(home, monkeypatch, entries)
+    from hermes_cli.config import atomic_config_replace, read_user_config_raw
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+
+    token = set_hermes_home_override(str(home))
+    try:
+        doc = read_user_config_raw(home / "config.yaml")
+        if case.startswith("key_auto_provider"):
+            doc["model"] = {"default": "test-model"}
+        else:
+            doc["model"] = {"default": "test-model", "provider": "anthropic"}
+        if case == "aux_gemini_pinned_main":
+            doc["auxiliary"] = {"vision": {"provider": "gemini", "model": "g"}}
+        doc["stt"] = {"enabled": True, "provider": "gemini"}
+        atomic_config_replace(home / "config.yaml", doc)
+    finally:
+        reset_hermes_home_override(token)
+    return root
+
+
+def _apply_members(root: Path):
+    """The plugin's apply, both phases (a restart between), for a server whose members go to profile ``fresh``;
+    ``(admitted servers, why it refused or "")``."""
+    from dsp.capabilities import Capabilities
+    from dsp.managed.apply import Refused, apply
+    from dsp.managed.desired import Desired, Server
+    from dsp.managed.liveness import GatewayStart
+
+    from contract.test_without_plugin import GUILD, OP
+
+    desired = Desired(operators=(OP,), general_profile="fresh", caps=Capabilities(),
+                      servers=(Server(GUILD, "active", "fresh", member_roles=(GUILD,)),))
+    served = ("default", "fresh")
+    try:
+        apply(desired, root=root, start=GatewayStart(1, time.time() - 60, served))
+        return apply(desired, root=root, start=GatewayStart(2, time.time() + 60, served)).admitted, ""
+    except Refused as exc:
+        return [], str(exc)
+    finally:
+        _forget_plugin_modules()
+
+
+def _google_row():
+    row = _rows().get("google")
+    if row is None:
+        pytest.skip("Google has not left this Hermes' core")
+    return row
+
+
+@pytest.mark.parametrize("case", ["key_auto_provider", "aux_gemini_pinned_main"])
+def test_a_google_feature_hermes_counts_as_used_in_a_profile_it_installed_google_into_once_passes(
+        hermes, tmp_path, monkeypatch, case):
+    """Since Hermes 1.0.0 every new profile gets the Google plugin from Hermes' default installer, which records it
+    (``_default_plugins_installed``); the plugin turns it off there (``plugins.disabled``). Hermes counts a Google key
+    without a pinned main provider, or a Gemini side route, as use of Google, which left its core, but its installer
+    does not install the plugin again into a home that recorded it once (``migrate.py:_pending``). The profile passes
+    and its members are let in, as under 4.2.3 (red before: apply refused with "installs the 'google' plugin")."""
+    from contract.test_without_plugin import GUILD
+
+    row = _google_row()
+    root = _google_profile(hermes, tmp_path, monkeypatch, case)
+    home = root / "profiles" / "fresh"
+    from hermes_cli.left_core_migration import feature_in_use
+
+    if "google" not in (read := _recorded_defaults(home)):
+        pytest.skip(f"this Hermes does not install Google into a new profile by default ({read})")
+    assert feature_in_use(row, home, process_env=False)                 # Hermes counts the profile as using Google
+    admitted, refused = _apply_members(root)
+    from dsp.managed import restricted
+
+    try:
+        after = restricted.check("fresh", root)
+    finally:
+        _forget_plugin_modules()
+    assert "google" not in _hermes_installs(home, tmp_path, monkeypatch)     # and does not install it
+    assert not refused and admitted == [GUILD], refused
+    assert after.ok, after.problems
+
+
+def test_a_google_key_in_a_home_hermes_installs_google_into_stays_refused_and_names_the_remedy(hermes, tmp_path,
+                                                                                               monkeypatch):
+    """The key case in a home whose config.yaml records no install of the Google plugin (Hermes' default installer
+    has not run there): Hermes' installer installs it at the next agent or gateway start, and the check refuses the
+    profile, naming what selects it and the remedy, ``model.provider``."""
+    row = _google_row()
+    root = _google_profile(hermes, tmp_path, monkeypatch, "key_auto_provider_without_defaults")
+    home = root / "profiles" / "fresh"
+    from hermes_cli.left_core_migration import feature_in_use
+
+    assert "google" not in _recorded_defaults(home)
+    assert feature_in_use(row, home, process_env=False)
+    if "google" not in _hermes_installs(home, tmp_path, monkeypatch):
+        pytest.skip("this Hermes' catalog does not ship the Google plugin")
+    admitted, refused = _apply_members(root)
+    assert admitted == [] and "'google' plugin" in refused, refused
+    assert "set model.provider" in refused, refused
+
+
+@pytest.mark.parametrize("case", ["key_pinned_provider", "key_pinned_provider_without_defaults"])
+def test_a_google_key_beside_a_pinned_main_provider_is_no_use_of_google(hermes, tmp_path, monkeypatch, case):
+    """The counter-case: with ``model.provider`` set, Hermes does not count the key as use of Google, in a home with or
+    without the default installer's record; the profile passes on 4.2.3 and 4.2.4."""
+    from contract.test_without_plugin import GUILD
+
+    row = _google_row()
+    root = _google_profile(hermes, tmp_path, monkeypatch, case)
+    from hermes_cli.left_core_migration import feature_in_use
+
+    assert not feature_in_use(row, root / "profiles" / "fresh", process_env=False)
+    admitted, refused = _apply_members(root)
+    assert not refused and admitted == [GUILD], refused
+
+
+def _recorded_defaults(home: Path) -> list:
+    from hermes_cli.config_backend import read_config_doc
+
+    return list(read_config_doc(home / "config.yaml").get("_default_plugins_installed") or [])
 
 
 def test_the_private_address_switch_in_the_member_env_is_locked_though_a_routed_turn_does_not_read_it(
