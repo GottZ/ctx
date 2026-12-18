@@ -202,10 +202,10 @@ def split_keys(values: list[Any]) -> KeyList:
     with why (:func:`dsp.managed.allowed.unlock_problem`, and the ``.env`` names the allowlist locks before it
     looks at the operator's list). No logging: the settings page validates input with it."""
     from . import hermes_api
-    from .managed import allowed
+    from .managed import allowed, restricted
 
     platforms = hermes_api.platform_names()
-    categories, terminal = hermes_api.env_classification()
+    categories, terminal = restricted.env_categories()
     entries: dict[str, None] = {}      # insertion-ordered set
     ignored: list[tuple[str, str]] = []
     for value in values:

@@ -1,0 +1,929 @@
+"""What else a member profile can switch on, through Hermes' own code (4.2.4).
+
+* A platform block of the member profile, by any key Hermes reads as one: ``gateway.<key>`` in another case or by a
+  bundled plugin's manifest name, and credentials in a top-level block that a platform plugin's ``is_connected``
+  accepts without ``enabled`` or a token. Read through ``gateway.config.load_gateway_config`` inside Hermes' runtime
+  scope of the member profile, the loader a multiplexing gateway runs for every served profile
+  (``gateway/run_adapters.py:_load_secondary_profile_config``).
+* A feature that left Hermes' core (``hermes_cli/left_core_migration``): for a home Hermes counts as using one
+  (``feature_in_use``), it installs the feature's catalog plugin into the home by itself at the next agent or gateway
+  start. Each trigger is shown with Hermes' own predicate, then refused by the check.
+* ``.env`` names that switch a platform on through the member profile's secret scope.
+
+The red half of each test shows the gap on Hermes; the check then reports it, whatever the operator allows.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import time
+from pathlib import Path
+
+import pytest
+
+from contract.test_member_profile import _edit_member_config, _member_dotenv, _test_home
+from contract.test_without_plugin import _forget_plugin_modules, build_world, event_for, install_in, message
+
+
+def _check(w, unlocked=()):
+    from dsp.managed import restricted
+
+    try:
+        return restricted.check("members", w.root, unlocked=list(unlocked))
+    finally:
+        _forget_plugin_modules()
+
+
+def _home(w) -> Path:
+    return w.root / "profiles" / "members"
+
+
+def _enabled_platforms(w, mid: int) -> set[str]:
+    """The platforms Hermes' gateway loader enables for the member profile, in that profile's runtime scope (its .env
+    bound as the secret scope). The loader bridges settings into the process environment: restored afterwards."""
+    from gateway.config import load_gateway_config
+    from gateway.run import _profile_runtime_scope
+
+    before = dict(os.environ)
+    event = event_for(w, message(w, w.d.member, w.d.channel, mid, "hello"))
+    try:
+        with _profile_runtime_scope(w.runner._resolve_profile_home_for_source(event.source)):
+            config = load_gateway_config()
+        return {p.value for p, c in config.platforms.items() if c.enabled}
+    finally:
+        for key in [k for k in os.environ if k not in before]:
+            del os.environ[key]
+        os.environ.update(before)
+
+
+# ── platform blocks by any key Hermes reads ─────────────────────────────────────────────────────────────
+
+PLATFORM_BLOCKS = [
+    # Platform(key) compares stripped and lower case: gateway.Discord is Discord's block
+    ("gateway_key_in_another_case", {"gateway": {"Discord": {"enabled": True}}}, "discord",
+     ["gateway.Discord", "gateway"], {"gateway.Discord.enabled"}),
+    # a bundled platform plugin's manifest name names its directory's platform (Platform._missing_)
+    ("gateway_key_by_manifest_name", {"gateway": {"Irc-Platform": {"enabled": True}}}, "irc",
+     ["gateway.Irc-Platform"], {"gateway.Irc-Platform.enabled"}),
+    # credentials alone: Teams' is_connected accepts them, the plugin-enable pass switches Teams on
+    ("credentials_in_a_top_level_block", {"teams": {"client_id": "a", "client_secret": "b", "tenant_id": "c"}},
+     "teams", ["teams"], {"teams.client_id", "teams.client_secret", "teams.tenant_id"}),
+]
+
+
+@pytest.mark.parametrize("change, platform, unlocked, paths", [c[1:] for c in PLATFORM_BLOCKS],
+                         ids=[c[0] for c in PLATFORM_BLOCKS])
+def test_red_a_platform_block_switches_a_bot_on_by_any_key_hermes_reads_and_the_check_refuses_it(
+        hermes, tmp_path, monkeypatch, change, platform, unlocked, paths):
+    _test_home(tmp_path, monkeypatch)
+    w = build_world(hermes, tmp_path, monkeypatch)
+    assert platform not in _enabled_platforms(w, 430)
+
+    def edit(doc):
+        for key, value in change.items():
+            if isinstance(doc.get(key), dict) and isinstance(value, dict):
+                doc[key].update(value)
+            else:
+                doc[key] = value
+    _edit_member_config(w, edit)
+    assert platform in _enabled_platforms(w, 431)                       # the gap: a bot of the member profile's own
+    result = _check(w, unlocked)
+    assert {(f.path, f.kind) for f in result.findings} == {(p, "locked") for p in paths}, result.problems
+
+
+# ── top-level blocks under a key Hermes does not read ─────────────────────────────────────────────────────
+# Hermes reads a top-level platform block only under the platform's own key, exactly as written
+# (gateway/config_loader.py:platform_section, yaml_cfg.get(name); _merge_yaml_platform_blocks bridges a bundled
+# platform's block by its folder name, exactly). The check lets such a block through except for its enabled, token and
+# api_key (_UNKNOWN_HEAD_RULES), and a manifest name is a platform head of its own (locked as a whole). These cases pin
+# that Hermes switches nothing on from them: red here is a gap, and the block is then to be locked.
+
+TEAMS_CREDENTIALS = {"client_id": "a", "client_secret": "b", "tenant_id": "c"}
+
+
+def _enabled_alone(home: Path) -> set[str]:
+    """The platforms Hermes' gateway loader enables for a run of Hermes in this profile alone (its home bound as
+    Hermes' home, ``load_gateway_config``). The loader bridges settings into the process environment: restored."""
+    from gateway.config import load_gateway_config
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+
+    before = dict(os.environ)
+    token = set_hermes_home_override(str(home))
+    try:
+        return {p.value for p, c in load_gateway_config().platforms.items() if c.enabled}
+    finally:
+        reset_hermes_home_override(token)
+        for key in [k for k in os.environ if k not in before]:
+            del os.environ[key]
+        os.environ.update(before)
+
+
+def _blocks(home: Path):
+    """The platforms Hermes' one reader of a saved platform block outside the gateway finds a block for
+    (``gateway.config_loader.platform_blocks``: cron, the left-core migration); None where this Hermes has no such
+    reader (0.23.2)."""
+    try:
+        from gateway.config_loader import platform_blocks
+    except ImportError:
+        return None
+    return set(platform_blocks(home))
+
+
+TOP_LEVEL_SPELLINGS = [
+    # key, block, platform, whether the check lets the block through with the operator's entry for the key
+    ("teams_capitalised", "Teams", TEAMS_CREDENTIALS, "teams", True),
+    ("teams_upper_case", "TEAMS", TEAMS_CREDENTIALS, "teams", True),
+    ("teams_with_spaces", " teams ", TEAMS_CREDENTIALS, "teams", False),
+    ("teams_by_manifest_name", "teams-platform", TEAMS_CREDENTIALS, "teams", False),
+    ("teams_by_manifest_name_capitalised", "Teams-Platform", TEAMS_CREDENTIALS, "teams", True),
+    ("discord_capitalised", "Discord", {"enabled": True, "token": "t"}, "discord", False),
+    ("discord_with_spaces", " discord ", {"enabled": True, "token": "t"}, "discord", False),
+]
+
+
+@pytest.mark.parametrize("key, block, platform, passes", [c[1:] for c in TOP_LEVEL_SPELLINGS],
+                         ids=[c[0] for c in TOP_LEVEL_SPELLINGS])
+def test_a_top_level_block_under_another_spelling_switches_no_platform_on(hermes, tmp_path, monkeypatch, key, block,
+                                                                         platform, passes):
+    """W4-NERF's question on PR #714: ``Teams: {client_id, client_secret, tenant_id}`` with the operator's entry
+    ``Teams`` passes the check, ``teams:`` is locked. Hermes switches no platform on from such a block, in the routed
+    scope of the member profile (the loader a multiplexing gateway runs for it) and in a run of Hermes in the profile
+    alone, and finds no block for the platform in it; the same block under the platform's own key does (the control)."""
+    _test_home(tmp_path, monkeypatch)
+    w = build_world(hermes, tmp_path, monkeypatch)
+    home = _home(w)
+    if platform not in hermes_api_platform_names():
+        pytest.skip(f"this Hermes takes no platform {platform}")
+    routed, alone, blocks = _enabled_platforms(w, 440), _enabled_alone(home), _blocks(home)
+    assert platform not in routed | alone
+    _edit_member_config(w, lambda doc: doc.update({key: dict(block)}))
+    assert platform not in _enabled_platforms(w, 441)                   # not in the member profile's routed scope
+    assert platform not in _enabled_alone(home)                         # nor in a run of the profile alone
+    assert _blocks(home) == blocks, (_blocks(home), blocks)               # nor a block Hermes' reader finds
+    result = _check(w, [key])
+    found = {(f.path, f.kind) for f in result.findings}
+    if passes:
+        assert not {f for f in found if f[0] == key or f[0].startswith(key + ".")}, result.problems
+    _edit_member_config(w, lambda doc: (doc.pop(key, None), doc.update({platform: dict(block)})))
+    on = _enabled_platforms(w, 442) | _enabled_alone(home)
+    if platform == "teams" or platform in on:                           # the control: the platform's own key reads it
+        assert platform in on and (blocks is None or platform in _blocks(home)), (on, _blocks(home))
+    slug = "".join(c if c.isalnum() else "_" for c in key)
+    hermes.write_report(f"top-level-{slug}", {"key": key, "routed": sorted(routed), "control_enabled": sorted(on)})
+
+
+def hermes_api_platform_names() -> frozenset:
+    from dsp import hermes_api
+
+    try:
+        return hermes_api.platform_names()
+    finally:
+        _forget_plugin_modules()
+
+
+def test_no_top_level_block_under_another_spelling_of_any_platform_name_is_read(hermes, tmp_path, monkeypatch):
+    """The class: for every name Hermes takes as a platform (and every manifest name), a top-level block under that
+    name in another case or with spaces, holding a switch, a token and credentials, switches nothing on in either
+    loader and is no block Hermes' reader finds."""
+    from gateway.config import Platform
+
+    _test_home(tmp_path, monkeypatch)
+    w = build_world(hermes, tmp_path, monkeypatch)
+    home = _home(w)
+    names = set(hermes_api_platform_names())
+    aliases = set(Platform._scan_bundled_plugin_platforms()[1])
+    spellings = {s for n in names | aliases for s in (n.title(), n.upper(), f" {n} ", f"{n} ") if s != n} - names
+    blocks = {"enabled": True, "token": "t", "api_key": "k", **TEAMS_CREDENTIALS}
+    routed, alone, found = _enabled_platforms(w, 443), _enabled_alone(home), _blocks(home)
+    _edit_member_config(w, lambda doc: doc.update({s: dict(blocks) for s in sorted(spellings)}))
+    assert _enabled_platforms(w, 444) == routed
+    assert _enabled_alone(home) == alone
+    assert _blocks(home) == found, (_blocks(home), found)
+    hermes.write_report("top-level-spellings", {"spellings": len(spellings), "names": len(names)})
+
+
+def test_red_the_microsoft_graph_webhook_switch_in_the_member_env_turns_the_platform_on_and_is_locked(
+        hermes, tmp_path, monkeypatch):
+    """``MSGRAPH_WEBHOOK_ENABLED`` is read through the profile's secret scope (``gateway/config_env.py:_msgraph_webhook``,
+    ``gateway.config._getenv``); Hermes' own list of .env names does not classify it."""
+    monkeypatch.delenv("MSGRAPH_WEBHOOK_ENABLED", raising=False)
+    _test_home(tmp_path, monkeypatch)
+    w = build_world(hermes, tmp_path, monkeypatch)
+    try:
+        from gateway.config_env import _msgraph_webhook  # noqa: F401
+    except ImportError:                                  # an older Hermes: the switch is read elsewhere or not at all
+        pytest.skip("this Hermes has no gateway/config_env.py")
+    _member_dotenv(w, "MSGRAPH_WEBHOOK_ENABLED=true\n")
+    assert "msgraph_webhook" in _enabled_platforms(w, 432)
+    result = _check(w, ["env:MSGRAPH_WEBHOOK_ENABLED"])
+    assert [(f.path, f.kind) for f in result.findings] == [("env:MSGRAPH_WEBHOOK_ENABLED", "locked")], result.problems
+
+
+# ── features that left Hermes' core ─────────────────────────────────────────────────────────────────────
+
+def _rows():
+    """Hermes' left-core rows by plugin; {} only for a Hermes without the module (any other failure is red)."""
+    try:
+        from hermes_cli.left_core_migration import LEFT_CORE
+    except ModuleNotFoundError as exc:
+        if exc.name != "hermes_cli.left_core_migration":
+            raise
+        return {}
+    return {row.plugin: row for row in LEFT_CORE}
+
+
+def _in_use(home: Path) -> set[str]:
+    from hermes_cli.left_core_migration import feature_in_use
+
+    return {plugin for plugin, row in _rows().items() if feature_in_use(row, home, process_env=False)}
+
+
+def test_a_member_profile_as_the_plugin_prepares_it_uses_no_feature_that_left_hermes_core(hermes, tmp_path,
+                                                                                          monkeypatch):
+    _test_home(tmp_path, monkeypatch)
+    w = build_world(hermes, tmp_path, monkeypatch)
+    if not _rows():
+        pytest.skip("this Hermes moves no feature out of its core")
+    assert _in_use(_home(w)) == set()
+    assert _check(w).ok
+
+
+def _camofox_selected(w):
+    _edit_member_config(w, lambda doc: doc.setdefault("browser", {}).update(cloud_provider="camofox"))
+
+
+def _camofox_address(w):
+    _member_dotenv(w, "CAMOFOX_URL=http://127.0.0.1:9377\n")
+
+
+def _spotify_toolset(w):
+    _edit_member_config(w, lambda doc: doc.setdefault("platform_toolsets", {}).update(telegram=["spotify"]))
+
+
+def _homeassistant_toolset(w):
+    _edit_member_config(w, lambda doc: doc.update(toolsets=["hermes-homeassistant"]))
+
+
+def _homeassistant_token(w):
+    _member_dotenv(w, "HASS_TOKEN=t\n")
+
+
+def _qqbot_credentials(w):
+    _member_dotenv(w, "QQ_APP_ID=a\nQQ_CLIENT_SECRET=b\n")
+
+
+def _import_sources(w):
+    (_home(w) / "import-sync.json").write_text("{}", encoding="utf-8")
+
+
+def _spotify_login(w):
+    (_home(w) / "auth.json").write_text(json.dumps({"providers": {"spotify": {"access_token": "x"}}}),
+                                        encoding="utf-8")
+
+
+def _copilot_provider(w):
+    _edit_member_config(w, lambda doc: doc.setdefault("model", {}).update(provider="copilot"))
+
+
+TRIGGERS = [
+    ("camofox_selected", _camofox_selected, "camofox", [], {("browser.cloud_provider", "locked")}),
+    ("camofox_address", _camofox_address, "camofox", ["env:CAMOFOX_URL"], {("env:CAMOFOX_URL", "locked")}),
+    ("spotify_toolset", _spotify_toolset, "spotify", ["platform_toolsets.telegram"],
+     {("platform_toolsets.telegram", "locked")}),
+    ("homeassistant_toolset", _homeassistant_toolset, "homeassistant", ["toolsets"], {("toolsets", "locked")}),
+    ("homeassistant_token", _homeassistant_token, "homeassistant", ["env:HASS_TOKEN"],
+     {("env:HASS_TOKEN", "locked")}),
+    ("qqbot_credentials", _qqbot_credentials, "qqbot", ["env:QQ_APP_ID", "env:QQ_CLIENT_SECRET"],
+     {("env:QQ_APP_ID", "locked"), ("env:QQ_CLIENT_SECRET", "locked")}),
+    ("import_sources", _import_sources, "agent-importers", [], set()),
+    ("spotify_login", _spotify_login, "spotify", [], set()),
+    ("copilot_provider", _copilot_provider, "github-copilot", [], set()),
+]
+
+
+@pytest.mark.parametrize("make, plugin, unlocked, found", [t[1:] for t in TRIGGERS], ids=[t[0] for t in TRIGGERS])
+def test_red_what_hermes_counts_as_use_of_a_feature_that_left_its_core_is_refused(hermes, tmp_path, monkeypatch,
+                                                                                  make, plugin, unlocked, found):
+    """For a home that uses such a feature Hermes installs its plugin into the home by itself
+    (``hermes_cli/left_core_migration``: at agent start, ``agent/agent_init.py:_load_tools``, also in a member's routed
+    turn, and for every served profile at gateway start, ``gateway/run_startup.py:recover_left_core_in``), before any
+    check of the plugin runs. The check reports the key it knows, and every feature Hermes counts as used."""
+    for name in ("CAMOFOX_URL", "HASS_TOKEN", "QQ_APP_ID", "QQ_CLIENT_SECRET", "HERMES_INFERENCE_PROVIDER"):
+        monkeypatch.delenv(name, raising=False)
+    _test_home(tmp_path, monkeypatch)
+    w = build_world(hermes, tmp_path, monkeypatch)
+    rows = _rows()
+    if plugin not in rows:
+        pytest.skip(f"{plugin} has not left this Hermes' core")
+    make(w)
+    assert plugin in _in_use(_home(w))                                  # the gap: Hermes would install the plugin
+    result = _check(w, unlocked)
+    assert found <= {(f.path, f.kind) for f in result.findings}, result.problems
+    assert any(f"'{plugin}' plugin" in p for p in result.problems), result.problems
+
+
+def _left_core_reads_toolset_text() -> bool:
+    """Whether Hermes' left-core reader takes a toolset list saved as text (``homes._toolset_listed`` parses it with
+    ``parse_platform_toolsets_value``, 1.0.4 and newer); 0.23.2's reads a YAML list only (the parser exists there,
+    but only its toolset conversion uses it)."""
+    try:
+        from hermes_cli.left_core_migration.homes import _toolset_listed
+    except ImportError:
+        return False
+    return "parse_platform_toolsets_value" in _toolset_listed.__code__.co_names
+
+
+SPOTIFY_TEXTS = ['["spot" "ify"]', r'["\x73potify"]', r'["\u0073potify"]']
+
+
+@pytest.mark.parametrize("text", SPOTIFY_TEXTS, ids=["adjacent_literals", "hex_escape", "unicode_escape"])
+def test_red_a_toolset_list_saved_as_text_names_spotify_as_hermes_reads_it_and_the_key_is_refused(
+        hermes, tmp_path, monkeypatch, text):
+    """``platform_toolsets.telegram`` saved as text: Hermes 1.0.4 and newer parse it as a Python literal
+    (``hermes_cli/toolset_validation.py:parse_platform_toolsets_value``), join adjacent literals, decode escapes, and
+    count Spotify as selected (``spotify_in_use``); 0.23.2 reads no list there. The allowlist's rule for the key reads
+    it as the newer ones do and refuses it on every version, whatever the operator allows (red before: it found the name-like parts only, "spot", "ify",
+    "x73potify", and the key passed; only Hermes' own reading of the home caught it)."""
+    _test_home(tmp_path, monkeypatch)
+    w = build_world(hermes, tmp_path, monkeypatch)
+    rows = _rows()
+    if "spotify" not in rows:
+        pytest.skip("spotify has not left this Hermes' core")
+    _edit_member_config(w, lambda doc: doc.setdefault("platform_toolsets", {}).update(telegram=text))
+    if _left_core_reads_toolset_text():                                 # 1.0.4 and newer read a list from text
+        from hermes_cli.toolset_validation import parse_platform_toolsets_value
+
+        assert "spotify" in parse_platform_toolsets_value(text)
+        assert "spotify" in _in_use(_home(w))                           # Hermes counts Spotify as selected
+    else:                                                               # 0.23.2 reads a YAML list only there
+        assert "spotify" not in _in_use(_home(w))
+    result = _check(w, ["platform_toolsets.telegram", "platform_toolsets"])
+    assert ("platform_toolsets.telegram", "locked") in {(f.path, f.kind) for f in result.findings}, result.problems
+
+
+def test_red_camofox_selected_in_a_home_from_before_the_split_is_one_hermes_installs_the_plugin_into(
+        hermes, tmp_path, monkeypatch):
+    """Camofox left core at config version 52: Hermes installs its plugin into a home stamped below that, or without a
+    stamp (``migrate.py:_predates_split``). ``_config_version`` is allowed (Hermes' schema stamp)."""
+    _test_home(tmp_path, monkeypatch)
+    w = build_world(hermes, tmp_path, monkeypatch)
+    row = _rows().get("camofox")
+    if row is None:
+        pytest.skip("camofox has not left this Hermes' core")
+    try:
+        from hermes_cli.left_core_migration.migrate import _predates_split
+    except ImportError:
+        from hermes_cli.left_core_migration import _predates_split  # type: ignore[no-redef,attr-defined]
+    _edit_member_config(w, lambda doc: doc.update(_config_version=row.left_at - 1,
+                                                  browser={"cloud_provider": "camofox"}))
+    from hermes_cli.config_backend import read_config_doc
+
+    if read_config_doc(_home(w) / "config.yaml").get("_config_version") != row.left_at - 1:
+        pytest.skip("Hermes' writer stamps the file anew")
+    assert _predates_split(_home(w), row) and "camofox" in _in_use(_home(w))
+    result = _check(w, ["browser.cloud_provider", "browser"])
+    assert ("browser.cloud_provider", "locked") in {(f.path, f.kind) for f in result.findings}, result.problems
+
+
+# ── what Hermes' installer rules out: counted as used is not installed ─────────────────────────────────────
+
+def _installer():
+    """Hermes' left-core installer: ``hermes_cli/left_core_migration/migrate.py``, on 0.23.2 the module itself."""
+    try:
+        from hermes_cli.left_core_migration import migrate
+    except ImportError:
+        import hermes_cli.left_core_migration as migrate
+    return migrate
+
+
+def _hermes_installs(home: Path, tmp_path: Path, monkeypatch) -> set[str]:
+    """The plugins Hermes' installer would install into ``home`` (``_pending``, what agent start, gateway start and
+    ``hermes update`` install: every row it returns), asked in a copy of the home, because ``_pending`` also writes
+    (the toolset scope, its markers). Its catalog is the tested checkout's (no fetch), recent failures are not waited
+    out (``backoff`` off), the process environment does not count (a member profile is not the launch home)."""
+    import shutil
+
+    from hermes_cli import plugin_catalog
+
+    monkeypatch.setattr(plugin_catalog, "fetch_live_catalog", lambda *args, **kwargs: None)
+    copy = tmp_path / f"installer-copy-{len(list(tmp_path.glob('installer-copy-*')))}" / home.name
+    shutil.copytree(home, copy, symlinks=True)
+    return {row.plugin for row in _installer()._pending(copy, say=lambda _line: None, process_env=False,
+                                                         backoff=False)}
+
+
+def _ours(home: Path) -> set[str]:
+    from dsp import hermes_api
+
+    try:
+        found = hermes_api.left_core_installs(home)
+    finally:
+        _forget_plugin_modules()
+    assert found is not None
+    return {plugin for plugin, _label in found}
+
+
+def _every_row_used(monkeypatch) -> None:
+    """Hermes counts the home as using every row: the predicate both Hermes' installer and the check ask, replaced,
+    so that only what decides the install (the home's records, its stamp) differs between the states below."""
+    import hermes_cli.left_core_migration as package
+
+    def used(_feature, _home, *, process_env=False):
+        return True
+    monkeypatch.setattr(package, "feature_in_use", used)
+    monkeypatch.setattr(_installer(), "feature_in_use", used)
+
+
+def _latest_stamp() -> int:
+    from hermes_cli.config import DEFAULT_CONFIG
+
+    return int(DEFAULT_CONFIG["_config_version"])
+
+
+INSTALLER_STATES = ["unstamped", "stamped_below_every_split", "stamped_current", "stamped_current_core_era_use",
+                    "recorded_installed", "recorded_by_the_default_installer", "plugin_folders_present"]
+
+
+@pytest.mark.parametrize("state", INSTALLER_STATES)
+def test_the_check_leaves_out_a_left_core_row_only_where_hermes_installer_does_not_install_it(
+        hermes, tmp_path, monkeypatch, state):
+    """For every row and every state of the home ``_pending`` tells apart by the home's config.yaml and folders, the
+    rows the check reports (``hermes_api.left_core_installs``) include every row Hermes' installer installs: the
+    check never leaves out a row Hermes installs. Where the check leaves a row out, the reason is one that holds
+    (a record Hermes only adds to, a stamp Hermes only raises); a plugin folder in the home rules nothing out for the
+    check (it is a finding of its own, and gone it would be installed again where nothing records it)."""
+    _test_home(tmp_path, monkeypatch)
+    w = build_world(hermes, tmp_path, monkeypatch)
+    rows = _rows()
+    if not rows:
+        pytest.skip("this Hermes moves no feature out of its core")
+    home = _home(w)
+    plugins = sorted(rows)
+    latest = _latest_stamp()
+    labs = {p for p, r in rows.items() if getattr(r, "labs", False)}
+    split = {p for p, r in rows.items() if getattr(r, "left_at", 0)}
+    installer = _installer()
+    reads_default = "_DEFAULT_INSTALLED_KEY" in installer._pending.__code__.co_names
+    changes = {
+        "unstamped": {},
+        "stamped_below_every_split": {"_config_version": 1},
+        "stamped_current": {"_config_version": latest},
+        "stamped_current_core_era_use": {"_config_version": latest, "_left_core_used": plugins},
+        "recorded_installed": {"_config_version": 1, "_left_core_installed": plugins},
+        "recorded_by_the_default_installer": {"_config_version": 1, "_default_plugins_installed": plugins},
+        "plugin_folders_present": {"_config_version": 1},
+    }[state]
+    _edit_member_config(w, lambda doc: (doc.pop("_config_version", None), doc.update(changes)))
+    if state == "plugin_folders_present":
+        for plugin in plugins:
+            (home / "plugins" / plugin).mkdir(parents=True, exist_ok=True)
+            (home / "plugins" / plugin / "plugin.yaml").write_text(f"name: {plugin}\n", encoding="utf-8")
+            (home / "plugins" / plugin / "__init__.py").write_text("", encoding="utf-8")
+    from hermes_cli.config_backend import read_config_doc
+
+    stamp = read_config_doc(home / "config.yaml").get("_config_version")
+    if stamp != changes.get("_config_version"):
+        pytest.skip("Hermes' writer stamps the file anew")
+    _every_row_used(monkeypatch)
+    ours = _ours(home)
+    installs = _hermes_installs(home, tmp_path, monkeypatch)
+    hermes.write_report(f"left-core-installer-{state}", {"check": sorted(ours), "hermes_installs": sorted(installs)})
+    assert installs <= ours, sorted(installs - ours)                  # never a row Hermes installs left out
+    expected = {
+        "unstamped": set(plugins) - labs,
+        "stamped_below_every_split": set(plugins),
+        "stamped_current": set(plugins) - split,
+        "stamped_current_core_era_use": set(plugins),
+        "recorded_installed": set(),
+        "recorded_by_the_default_installer": set() if reads_default else set(plugins),
+        "plugin_folders_present": set(plugins),
+    }[state]
+    assert ours == expected, (sorted(ours - expected), sorted(expected - ours))
+    if state in ("unstamped", "stamped_below_every_split"):
+        assert installs, "Hermes' installer installs nothing here: the comparison would show nothing"
+
+
+def _google_profile(hermes, tmp_path, monkeypatch, case: str) -> Path:
+    """A profile as ``hermes profile create`` makes it (Hermes' catalog defaults installed and recorded, unless
+    ``case`` ends in ``_without_defaults``: a home the default installer has not run in), set up by an operator from
+    their own: a Google key in its .env (a provider key the plugin allows; Gemini as speech-to-text is allowed too),
+    and ``case``: ``key_auto_provider`` (no main provider, so Hermes would pick the key's provider by itself),
+    ``key_pinned_provider``, ``aux_gemini_pinned_main`` (a Gemini side route beside a pinned main provider)."""
+    from contract.test_member_profile import _auto_enabled, _provision, _root
+
+    for name in ("GEMINI_API_KEY", "GOOGLE_API_KEY", "OPENROUTER_API_KEY", "OPENAI_API_KEY",
+                 "HERMES_INFERENCE_PROVIDER"):
+        monkeypatch.delenv(name, raising=False)
+    _test_home(tmp_path, monkeypatch)
+    root = _root(tmp_path, monkeypatch, "model:\n  default: test-model\n  provider: anthropic\n")
+    (root / ".env").write_text("GEMINI_API_KEY=AIzaSyA-0123456789abcdefghijklmnopqrstu\n"
+                               "ANTHROPIC_API_KEY=sk-ant-0123456789abcdefghijklmnop\n", encoding="utf-8")
+    from hermes_cli import default_plugins
+
+    _provision("fresh")
+    home = root / "profiles" / "fresh"
+    install_in(home)
+    entries = list(default_plugins.default_entries())
+    if entries and not case.endswith("_without_defaults"):
+        _auto_enabled(home, monkeypatch, entries)
+    from hermes_cli.config import atomic_config_replace, read_user_config_raw
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+
+    token = set_hermes_home_override(str(home))
+    try:
+        doc = read_user_config_raw(home / "config.yaml")
+        if case.startswith("key_auto_provider"):
+            doc["model"] = {"default": "test-model"}
+        else:
+            doc["model"] = {"default": "test-model", "provider": "anthropic"}
+        if case == "aux_gemini_pinned_main":
+            doc["auxiliary"] = {"vision": {"provider": "gemini", "model": "g"}}
+        doc["stt"] = {"enabled": True, "provider": "gemini"}
+        atomic_config_replace(home / "config.yaml", doc)
+    finally:
+        reset_hermes_home_override(token)
+    return root
+
+
+def _apply_members(root: Path):
+    """The plugin's apply, both phases (a restart between), for a server whose members go to profile ``fresh``;
+    ``(admitted servers, why it refused or "")``."""
+    from dsp.capabilities import Capabilities
+    from dsp.managed.apply import Refused, apply
+    from dsp.managed.desired import Desired, Server
+    from dsp.managed.liveness import GatewayStart
+
+    from contract.test_without_plugin import GUILD, OP
+
+    desired = Desired(operators=(OP,), general_profile="fresh", caps=Capabilities(),
+                      servers=(Server(GUILD, "active", "fresh", member_roles=(GUILD,)),))
+    served = ("default", "fresh")
+    try:
+        apply(desired, root=root, start=GatewayStart(1, time.time() - 60, served))
+        return apply(desired, root=root, start=GatewayStart(2, time.time() + 60, served)).admitted, ""
+    except Refused as exc:
+        return [], str(exc)
+    finally:
+        _forget_plugin_modules()
+
+
+def _google_row():
+    row = _rows().get("google")
+    if row is None:
+        pytest.skip("Google has not left this Hermes' core")
+    return row
+
+
+@pytest.mark.parametrize("case", ["key_auto_provider", "aux_gemini_pinned_main"])
+def test_a_google_feature_hermes_counts_as_used_in_a_profile_it_installed_google_into_once_passes(
+        hermes, tmp_path, monkeypatch, case):
+    """Since Hermes 1.0.0 every new profile gets the Google plugin from Hermes' default installer, which records it
+    (``_default_plugins_installed``); the plugin turns it off there (``plugins.disabled``). Hermes counts a Google key
+    without a pinned main provider, or a Gemini side route, as use of Google, which left its core, but its installer
+    does not install the plugin again into a home that recorded it once (``migrate.py:_pending``). The profile passes
+    and its members are let in, as under 4.2.3 (red before: apply refused with "installs the 'google' plugin")."""
+    from contract.test_without_plugin import GUILD
+
+    row = _google_row()
+    root = _google_profile(hermes, tmp_path, monkeypatch, case)
+    home = root / "profiles" / "fresh"
+    from hermes_cli.left_core_migration import feature_in_use
+
+    if "google" not in (read := _recorded_defaults(home)):
+        pytest.skip(f"this Hermes does not install Google into a new profile by default ({read})")
+    assert feature_in_use(row, home, process_env=False)                 # Hermes counts the profile as using Google
+    admitted, refused = _apply_members(root)
+    from dsp.managed import restricted
+
+    try:
+        after = restricted.check("fresh", root)
+    finally:
+        _forget_plugin_modules()
+    assert "google" not in _hermes_installs(home, tmp_path, monkeypatch)     # and does not install it
+    assert not refused and admitted == [GUILD], refused
+    assert after.ok, after.problems
+
+
+def test_a_google_key_in_a_home_hermes_installs_google_into_stays_refused_and_names_the_remedy(hermes, tmp_path,
+                                                                                               monkeypatch):
+    """The key case in a home whose config.yaml records no install of the Google plugin (Hermes' default installer
+    has not run there): Hermes' installer installs it at the next agent or gateway start, and the check refuses the
+    profile, naming what selects it and the remedy, ``model.provider``."""
+    row = _google_row()
+    root = _google_profile(hermes, tmp_path, monkeypatch, "key_auto_provider_without_defaults")
+    home = root / "profiles" / "fresh"
+    from hermes_cli.left_core_migration import feature_in_use
+
+    assert "google" not in _recorded_defaults(home)
+    assert feature_in_use(row, home, process_env=False)
+    if "google" not in _hermes_installs(home, tmp_path, monkeypatch):
+        pytest.skip("this Hermes' catalog does not ship the Google plugin")
+    admitted, refused = _apply_members(root)
+    assert admitted == [] and "'google' plugin" in refused, refused
+    assert "set model.provider" in refused, refused
+
+
+@pytest.mark.parametrize("case", ["key_pinned_provider", "key_pinned_provider_without_defaults"])
+def test_a_google_key_beside_a_pinned_main_provider_is_no_use_of_google(hermes, tmp_path, monkeypatch, case):
+    """The counter-case: with ``model.provider`` set, Hermes does not count the key as use of Google, in a home with or
+    without the default installer's record; the profile passes on 4.2.3 and 4.2.4."""
+    from contract.test_without_plugin import GUILD
+
+    row = _google_row()
+    root = _google_profile(hermes, tmp_path, monkeypatch, case)
+    from hermes_cli.left_core_migration import feature_in_use
+
+    assert not feature_in_use(row, root / "profiles" / "fresh", process_env=False)
+    admitted, refused = _apply_members(root)
+    assert not refused and admitted == [GUILD], refused
+
+
+def _recorded_defaults(home: Path) -> list:
+    from hermes_cli.config_backend import read_config_doc
+
+    return list(read_config_doc(home / "config.yaml").get("_default_plugins_installed") or [])
+
+
+def test_the_private_address_switch_in_the_member_env_is_locked_though_a_routed_turn_does_not_read_it(
+        hermes, tmp_path, monkeypatch):
+    """``HERMES_ALLOW_PRIVATE_URLS`` (``utils/url_safety.py:_resolve_allow_private_urls``) is read with ``os.getenv``:
+    the member profile's .env, bound as the routed turn's secret scope, does not reach it (executed here). A run of
+    Hermes in the member profile alone loads that .env into the process environment, where it does; the name is the
+    environment spelling of the locked ``security.allow_private_urls``, so it is locked like ``HERMES_ACCEPT_HOOKS``."""
+    from gateway.run import _profile_runtime_scope
+
+    monkeypatch.delenv("HERMES_ALLOW_PRIVATE_URLS", raising=False)
+    _test_home(tmp_path, monkeypatch)
+    w = build_world(hermes, tmp_path, monkeypatch)
+    _member_dotenv(w, "HERMES_ALLOW_PRIVATE_URLS=true\n")
+    try:
+        from utils import url_safety
+    except ImportError:                                            # before Hermes 1.0: tools/url_safety.py
+        from tools import url_safety
+    event = event_for(w, message(w, w.d.member, w.d.channel, 433, "hi"))
+    with _profile_runtime_scope(w.runner._resolve_profile_home_for_source(event.source)):
+        assert url_safety._resolve_allow_private_urls() is False
+    result = _check(w, ["env:HERMES_ALLOW_PRIVATE_URLS"])
+    assert [(f.path, f.kind) for f in result.findings] == [("env:HERMES_ALLOW_PRIVATE_URLS", "locked")], \
+        result.problems
+
+
+# ── a file of the home Hermes' left-core reading opens that is no regular file ─────────────────────────────────
+# The review bot's open question on PR #714 at 118a66f9: Hermes' predicates open the home's files without looking at
+# what they are, so a FIFO without a writer stalls them; the member-profile check runs them before members' turns.
+
+STALL_FILES = [".env", "auth.json", "config.yaml", "gateway.json", "cron/jobs.json", "weixin/accounts/acc.json"]
+WEIXIN_WAITING = {"weixin": {"enabled": True, "extra": {"account_id": "acc"}}}      # a saved login is looked up
+
+
+def _in_thread(fn):
+    import threading
+
+    box: dict = {}
+    thread = threading.Thread(target=lambda: box.update(value=fn()), daemon=True)
+    thread.start()
+    return thread, box
+
+
+def _release(path: Path) -> None:
+    """Open a FIFO for writing once and close it: a reader that waits on it gets the end of the file."""
+    try:
+        os.close(os.open(path, os.O_WRONLY | os.O_NONBLOCK))
+    except OSError:
+        pass
+
+
+@pytest.mark.parametrize("name", STALL_FILES)
+def test_red_a_fifo_hermes_left_core_reading_opens_stalls_hermes_and_the_check_names_it_instead(hermes, tmp_path,
+                                                                                              monkeypatch, name):
+    """Hermes' own reading of the home (``feature_in_use`` of every row, the installer's ``_read_config``) waits on a
+    FIFO in place of one of the files it opens; the check looks at those files first and answers at once with a
+    finding that names the file. Red before: the check waited with Hermes (executed on 1.0.5)."""
+    import time as clock
+
+    from dsp.managed import restricted
+
+    _test_home(tmp_path, monkeypatch)
+    w = build_world(hermes, tmp_path, monkeypatch)
+    rows = _rows()
+    if not rows:
+        pytest.skip("this Hermes moves no feature out of its core")
+    if name.startswith("weixin/"):
+        if "weixin" not in rows:
+            pytest.skip("Weixin has not left this Hermes' core")
+        _edit_member_config(w, lambda doc: doc.update(WEIXIN_WAITING))
+    home = _home(w)
+    path = home / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.exists():
+        path.unlink()
+    os.mkfifo(path)
+    from hermes_cli.left_core_migration import feature_in_use
+
+    hermes_reading, _ = _in_thread(lambda: [feature_in_use(row, home, process_env=False) for row in rows.values()]
+                                   + [_installer()._read_config(home)])
+    checking, box = _in_thread(lambda: restricted.left_core_problems(home))
+    try:
+        checking.join(30)
+        hermes_reading.join(3)                    # a reading that is only slow ends here, one that waits does not
+        stalled = hermes_reading.is_alive()
+        hermes.write_report(f"left-core-stall-{name.replace('/', '_')}", {"hermes_stalls": stalled})
+        assert stalled, "Hermes' reading did not wait on the FIFO: this case shows nothing"   # the gap
+        assert not checking.is_alive(), "the check waited on the FIFO"
+        assert box["value"] and all(f"{path} is a FIFO, not a regular file" in p for p in box["value"]), box
+    finally:
+        deadline = clock.monotonic() + 10
+        while (hermes_reading.is_alive() or checking.is_alive()) and clock.monotonic() < deadline:
+            _release(path)
+            clock.sleep(0.05)
+        _forget_plugin_modules()
+
+
+def test_every_file_hermes_left_core_reading_opens_is_looked_at_before_it_is_asked(hermes, tmp_path, monkeypatch):
+    """Every file of the home Hermes' left-core reading opens (recorded by an audit hook while the check asks Hermes,
+    in a home that has each file Hermes reads) is one the check looks at first (``hermes_api.left_core_paths``): a
+    file a later Hermes reads in addition makes this fail until the check looks at it too."""
+    import sys
+
+    from dsp import hermes_api
+
+    _test_home(tmp_path, monkeypatch)
+    w = build_world(hermes, tmp_path, monkeypatch)
+    if not _rows():
+        pytest.skip("this Hermes moves no feature out of its core")
+    home = _home(w)
+    _edit_member_config(w, lambda doc: doc.update(WEIXIN_WAITING))
+    for name, text in ((".env", "HASS_TOKEN=\nQQ_APP_ID=\n"), ("auth.json", "{}"), ("gateway.json", "{}"),
+                       ("cron/jobs.json", '{"jobs": [{"provider": "openrouter"}]}'), ("weixin/accounts/acc.json", "{}"),
+                       ("import-sync.json", "{}")):
+        (home / name).parent.mkdir(parents=True, exist_ok=True)
+        (home / name).write_text(text, encoding="utf-8")
+    opened: list[str] = []
+    recording = [False]
+
+    def hook(event, args):
+        if recording[0] and event == "open" and args and isinstance(args[0], (str, bytes, os.PathLike)):
+            opened.append(os.fsdecode(args[0]))
+    sys.addaudithook(hook)
+    recording[0] = True
+    try:
+        hermes_api.left_core_installs(home)
+    finally:
+        recording[0] = False
+        _forget_plugin_modules()
+    inside = sorted({str(Path(p).relative_to(home)) for p in opened if Path(p).is_relative_to(home)})
+    looked_at = {str(p.relative_to(home)) for p in hermes_api.left_core_paths(home)}
+    hermes.write_report("left-core-opened", {"opened": inside, "looked_at": sorted(looked_at)})
+    assert inside, "the audit hook saw no file of the home opened: this test shows nothing"
+    assert set(inside) <= looked_at, sorted(set(inside) - looked_at)
+
+
+def test_red_a_left_core_toolset_in_the_discord_row_on_disk_refuses_the_first_apply_with_the_remedy(hermes, tmp_path,
+                                                                                                  monkeypatch):
+    """The review bot's point 5 on PR #714 at 118a66f9: a profile whose ``platform_toolsets.discord`` names
+    ``spotify`` on disk. Hermes' installer installs Spotify into it now (``_pending``, before any apply), so the
+    check's finding holds while the row is there, and the first apply, which would replace the row, refuses before it
+    writes anything. The finding names the row and says to take the name out by hand; once that is done, Hermes
+    installs nothing and the apply lets the members in. Not built here: an apply that writes the row first."""
+    from contract.test_member_profile import _provision, _root
+    from hermes_cli.config import atomic_config_replace, read_user_config_raw
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+
+    from dsp import hermes_api
+
+    if "spotify" not in _rows():
+        pytest.skip("Spotify has not left this Hermes' core")
+    _test_home(tmp_path, monkeypatch)
+    root = _root(tmp_path, monkeypatch, "model:\n  default: test-model\n  provider: anthropic\n")
+    _provision("fresh")
+    home = root / "profiles" / "fresh"
+    install_in(home)
+
+    def edit(change):
+        token = set_hermes_home_override(str(home))
+        try:
+            doc = read_user_config_raw(home / "config.yaml")
+            change(doc)
+            atomic_config_replace(home / "config.yaml", doc)
+        finally:
+            reset_hermes_home_override(token)
+    edit(lambda doc: doc.setdefault("platform_toolsets", {}).update(discord=["spotify"]))
+    assert "spotify" in _hermes_installs(home, tmp_path, monkeypatch)        # the gap: Hermes installs it now
+    admitted, why = _apply_members(root)
+    assert admitted == [] and "'spotify' plugin" in why, why
+    assert ("its config.yaml's platform_toolsets.discord names spotify: apply writes the plugin's own list there, "
+            "but not while that list makes Hermes install the plugin, so take spotify out of that list in config.yaml "
+            "by hand, then apply") in why, why
+    assert (hermes_api.read_config_plain(home) or {})["platform_toolsets"]["discord"] == ["spotify"]   # not written
+    edit(lambda doc: doc["platform_toolsets"].update(discord=["ctx_discord_policy", "no_mcp"]))       # the remedy
+    assert _hermes_installs(home, tmp_path, monkeypatch) == set()
+    admitted, why = _apply_members(root)
+    assert admitted and not why, why
+
+
+WHOLE_CHECK_STALLS = [".env", "auth.json", "skills/notes/SKILL.md"]
+
+
+def _hermes_reads_the_home(home: Path) -> None:
+    """What the member-profile check has Hermes do with the home beside its left-core reading: its skill finder, and
+    its toolset resolver for the profile's Discord turns on the path the check asks about where the plugin's toolset
+    is not registered (a list that names no registered toolset: Hermes then looks for xAI credentials in .env and
+    auth.json, ``_composite_toolsets``)."""
+    from hermes_cli.tools_config import _get_platform_tools
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+    from tools.skills_tool import find_all_skills
+
+    token = set_hermes_home_override(str(home))
+    try:
+        find_all_skills(skip_disabled=True)
+        _get_platform_tools({"platform_toolsets": {"discord": ["no toolset of this name"]}}, "discord")
+    finally:
+        reset_hermes_home_override(token)
+
+
+@pytest.mark.parametrize("name", WHOLE_CHECK_STALLS)
+def test_red_a_fifo_in_the_member_home_stalls_hermes_and_the_whole_check_names_it_instead(hermes, tmp_path,
+                                                                                        monkeypatch, name):
+    """Hermes' toolset resolver and skill finder wait on a FIFO in place of ``.env``, ``auth.json`` or a ``SKILL.md`` of
+    the member profile's home; the whole member-profile check looks at those files first and answers at once with the
+    one finding. Red before: the check waited (executed on 1.0.5)."""
+    import time as clock
+
+    from dsp.managed import restricted
+
+    _test_home(tmp_path, monkeypatch)
+    w = build_world(hermes, tmp_path, monkeypatch)
+    home = _home(w)
+    path = home / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.exists():
+        path.unlink()
+    os.mkfifo(path)
+    hermes_reading, _ = _in_thread(lambda: _hermes_reads_the_home(home))
+    checking, box = _in_thread(lambda: restricted.check("members", w.root))
+    try:
+        checking.join(30)
+        hermes_reading.join(3)
+        stalled = hermes_reading.is_alive()
+        hermes.write_report(f"whole-check-stall-{name.replace('/', '_')}", {"hermes_stalls": stalled})
+        assert stalled, "Hermes' reading did not wait on the FIFO: this case shows nothing"       # the gap
+        assert not checking.is_alive(), "the check waited on the FIFO"
+        assert box["value"].problems == (f"{path} is a FIFO, not a regular file: Hermes opens it when it reads the "
+                                         "profile's home, and a FIFO there stalls that reading, so the profile cannot "
+                                         "be checked; make it a regular file or remove it",), box["value"].problems
+    finally:
+        deadline = clock.monotonic() + 10
+        while (hermes_reading.is_alive() or checking.is_alive()) and clock.monotonic() < deadline:
+            _release(path)
+            clock.sleep(0.05)
+        _forget_plugin_modules()
+
+
+def test_every_file_of_the_member_home_the_whole_check_opens_is_looked_at_first(hermes, tmp_path, monkeypatch):
+    """Every file of the member profile's home opened with a blocking open while the check runs, as it is and as it
+    would be prepared (recorded by an audit hook, in a home that has each file Hermes reads, a skill among them), is
+    one the check looks at first (``hermes_api.home_paths``); the plugin's own reads that cannot wait
+    (``read_small``: ``O_NONBLOCK``) are left out. A file a later Hermes opens in addition fails this."""
+    import sys
+
+    from dsp import hermes_api
+    from dsp.managed import restricted
+
+    _test_home(tmp_path, monkeypatch)
+    w = build_world(hermes, tmp_path, monkeypatch)
+    home = _home(w)
+    _edit_member_config(w, lambda doc: doc.update(WEIXIN_WAITING))
+    for name, text in ((".env", "HASS_TOKEN=\nXAI_API_KEY=\n"), ("auth.json", "{}"), ("gateway.json", "{}"),
+                       ("cron/jobs.json", '{"jobs": []}'), ("weixin/accounts/acc.json", "{}"), ("import-sync.json", "{}"),
+                       ("skills/notes/SKILL.md", "---\nname: notes\ndescription: d\n---\nbody\n"),
+                       # Hermes' resolver also reads platform manifests under the home's plugins/platforms/ (the second
+                       # review of the fourth round), and a skin a later Hermes might read
+                       ("plugins/platforms/xmpp/plugin.yaml", "name: xmpp\nkind: platform\n"),
+                       ("plugins/platforms/xmpp/__init__.py", ""), ("skins/plain.yaml", "name: plain\n")):
+        (home / name).parent.mkdir(parents=True, exist_ok=True)
+        (home / name).write_text(text, encoding="utf-8")
+    opened: list[str] = []
+    recording = [False]
+
+    def hook(event, args):
+        if recording[0] and event == "open" and args and isinstance(args[0], (str, bytes, os.PathLike)):
+            flags = args[2] if len(args) > 2 and isinstance(args[2], int) else 0
+            if not flags & getattr(os, "O_NONBLOCK", 0):
+                opened.append(os.fsdecode(args[0]))
+    sys.addaudithook(hook)
+    recording[0] = True
+    try:
+        restricted.check("members", w.root)
+        restricted.check("members", w.root, prepared=True)
+    finally:
+        recording[0] = False
+        _forget_plugin_modules()
+    # Hermes 0.23.2 writes a good copy of config.yaml as it parses it (backups/config/config.yaml.good.<second>): a new
+    # file named by the second it is made, not one of the home's files the check could look at first
+    inside = sorted({str(Path(p).relative_to(home)) for p in opened if Path(p).is_relative_to(home)
+                     and not Path(p).relative_to(home).parts[0] == "backups"})
+    looked_at = {str(p.relative_to(home)) for p in hermes_api.home_paths(home)}
+    hermes.write_report("whole-check-opened", {"opened": inside, "looked_at": sorted(looked_at)})
+    assert {".env", "auth.json", "skills/notes/SKILL.md"} <= set(inside), inside       # the hook saw Hermes read
+    assert set(inside) <= looked_at, sorted(set(inside) - looked_at)
