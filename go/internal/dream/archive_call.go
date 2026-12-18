@@ -188,8 +188,10 @@ type dailyInputs struct {
 // records (#680): a day whose prompt shows no new block shows only the
 // scope's counts, and nothing else ties the row to its tenant
 // (callarchive.Call.Anchored; the writer checks that the scope still
-// belongs to that tenant). A scope of no tenant, or a failed read, leaves
-// ctx as it is: the call records only through the blocks it shows.
+// belongs to that tenant). The report calls it before its first read of
+// the scope's data, so a scope that changes hands during the reads writes
+// no row (#716). A scope of no tenant, or a failed read, leaves ctx as it
+// is: the call records only through the blocks it shows.
 func dailyReportOwner(ctx context.Context, pool *pgxpool.Pool, scope string) context.Context {
 	if !callarchive.Enabled() {
 		return ctx

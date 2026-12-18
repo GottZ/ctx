@@ -312,6 +312,14 @@ func (e *WriteLogEvictedError) Error() string {
 // starts before the write log's eviction boundary (backfill only — see
 // fetchDailyDecisions).
 func generateDailyReportWindow(ctx context.Context, pool *pgxpool.Pool, r *Router, scope string, from, to time.Time, date string, includeGuardQueue, evictionGate bool) (string, error) {
+	// The call archive's owner of the report (#680): the scope's tenant,
+	// read BEFORE the report reads the scope's data. Read after them, a
+	// tenant deleted in between and the scope's name given to another
+	// tenant would make the next owner the home of the deleted tenant's
+	// counts; read first, the writer finds the scope changed hands and
+	// writes no row (#716). One lookup per report while the archive
+	// records, on a day without activity too; nothing while it does not.
+	ctx = dailyReportOwner(ctx, pool, scope)
 	decisions, err := fetchDailyDecisions(ctx, pool, scope, from, to, evictionGate)
 	if err != nil {
 		return "", fmt.Errorf("dream: synthesize report: %w", err)
@@ -363,11 +371,11 @@ func generateDailyReportWindow(ctx context.Context, pool *pgxpool.Pool, r *Route
 	entry := newDreamEntry("dream-daily-synthesis", sysPrompt, userPrompt, nil, sysPromptID)
 	defer func() { llmlog.Record(pool, entry.Slimmed(r.Devmode)) }()
 	// The call archive (#680): the prompt shows the titles of the new blocks
-	// of the report's scope and counts; the scope's tenant anchors the row
-	// (also on a day without a new block), and the row is as sensitive as
-	// the chain's internal or the most sensitive title.
-	if callarchive.Enabled() { // the lookup and the copies only while the archive records
-		ctx = dailyReportOwner(ctx, pool, scope)
+	// of the report's scope and counts; the scope's tenant, read before the
+	// reads above, anchors the row (also on a day without a new block), and
+	// the row is as sensitive as the chain's internal or the most sensitive
+	// title.
+	if callarchive.Enabled() { // the copies only while the archive records
 		ctx = archiveCall(ctx, "dream-daily-synthesis", sysPromptID,
 			dailyInputs{Date: date, Decisions: decisions, DreamLinks: dreamLinks, StructLinks: structLinks,
 				NewBlocks: newBlocks, GuardQueue: guardQueue},
