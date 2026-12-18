@@ -735,3 +735,18 @@ def test_the_timer_hands_hermes_reader_no_config_it_would_not_end_on(world, monk
     why = withdraw.lost_second_line("members", world.root)
     assert why == "its config.yaml cannot be read (nested too deep), more than the check reads", why
     assert read == []
+
+
+def test_each_guard_against_a_document_the_parser_cannot_read_holds_on_its_own(tmp_path):
+    """Two guards of ``_yaml_shape`` stand in for each other (mutants of each survived the tests above): characters
+    YAML does not take as printable are read as spaces, so a document 150 deep with one of them is named by its depth
+    (below the bound on what can open a collection); and a document the parser refuses at its first character is
+    bounded by what can open a collection."""
+    home = tmp_path / "members"
+    home.mkdir()
+    (home / "config.yaml").write_text("x: " + "[" * 150 + "]" * 150 + "\n# \x01\n", encoding="utf-8")
+    assert hermes_api.home_unreadable(home) == [(home / "config.yaml", hermes_api.TOO_NESTED)]
+    (home / "config.yaml").write_text("\tx: " + "[" * 2000 + "]" * 2000 + "\n", encoding="utf-8")
+    assert hermes_api.home_unreadable(home) == [(home / "config.yaml", hermes_api.TOO_NESTED)]
+    (home / "config.yaml").write_text("\tx: [[1]]\n", encoding="utf-8")
+    assert hermes_api.home_unreadable(home) == []
