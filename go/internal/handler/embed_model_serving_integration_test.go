@@ -684,31 +684,74 @@ func TestEmbedMigrationServingHoldsAgainstConcurrentWrites(t *testing.T) {
 
 	t.Run("a guard batch bound before the naming is waited for", func(t *testing.T) {
 		pool, h := servSetup(t)
-		// A guard batch's first two statements: the lock every read takes,
-		// then the binding it decides the whole batch with.
-		batch, err := pool.Begin(ctx)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer func() { _ = batch.Rollback(ctx) }()
-		if _, err := batch.Exec(ctx, `LOCK TABLE context_blocks IN ACCESS SHARE MODE`); err != nil {
-			t.Fatal(err)
-		}
-		set, err := guard.BindServing(ctx, batch, blocktype.NewRegistry().Snapshot())
-		if err != nil || set.GuardServingModel() != "" {
-			t.Fatalf("batch binding = %q (%v), want no model", set.GuardServingModel(), err)
-		}
+		// A real batch, stopped after its bind lock and its binding (no model
+		// yet), before its pick: had the naming not waited for it, it would
+		// pick the first vectors of the named model after the commit and
+		// compare them with the shipped thresholds (issue #706: the bind lock
+		// is the one the batch's writes take, which SHARE conflicts with).
+		// What such a batch decides is checked on a store of the model's
+		// vectors (embed_model_serving_own_integration_test.go).
+		pp := servPause(t, pool, "SAVEPOINT ")
+		batch := servBatchAsync(t, pool, pp)
+		servAwaitPaused(t, pp, batch)
 		res := servAsync(t, h, servModel)
 		select {
 		case rec := <-res:
 			t.Fatalf("the naming answered %d %s while a batch bound to no model ran, want it to wait", rec.Code, rec.Body.String())
 		case <-time.After(servQuiet):
 		}
-		if err := batch.Commit(ctx); err != nil {
-			t.Fatal(err)
+		servAwaitLockWait(t, pool, "ShareLock")
+		pp.resume()
+		if err := <-batch; err != nil {
+			t.Fatalf("the batch bound before the naming = %v", err)
 		}
 		if rec := <-res; rec.Code != http.StatusOK {
 			t.Errorf("naming after the batch = %d %s, want 200", rec.Code, rec.Body.String())
+		}
+	})
+
+	t.Run("a writer that read context_blocks before the naming and writes during it goes through", func(t *testing.T) {
+		pool, h := servSetup(t)
+		id := servBlock(t, pool, "read first", "private")
+		// The shape of a write that reads its block first in its own
+		// transaction (ACCESS SHARE to its end) and writes it while the
+		// naming holds the writes: an exclusive lock of the naming would
+		// wait for the read while the write waits for the naming's SHARE.
+		tx, err := pool.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = tx.Rollback(ctx) }()
+		var title string
+		if err := tx.QueryRow(ctx, `SELECT title FROM context_blocks WHERE id = $1`, id).Scan(&title); err != nil {
+			t.Fatal(err)
+		}
+		held, release := servHold(t)
+		res := servAsync(t, h, servModel)
+		servAwaitHeld(t, held, res)
+		wrote := make(chan error, 1)
+		go func() {
+			_, err := tx.Exec(ctx, `UPDATE context_blocks SET tags = tags WHERE id = $1`, id)
+			wrote <- err
+		}()
+		servAwaitLockWait(t, pool, "RowExclusiveLock")
+		select {
+		case err := <-wrote:
+			t.Fatalf("the write ended (%v) while the naming held the writes, want it to wait", err)
+		default:
+		}
+		release()
+		if rec := <-res; rec.Code != http.StatusOK {
+			t.Errorf("naming beside a writer that read before it = %d %s, want 200", rec.Code, rec.Body.String())
+		}
+		if err := <-wrote; err != nil {
+			t.Errorf("the write after the naming = %v, want it through", err)
+		}
+		if err := tx.Commit(ctx); err != nil {
+			t.Errorf("the writer's commit = %v", err)
+		}
+		if p := servPointer(t, pool); p != servModel {
+			t.Errorf("pointer = %q, want %q", p, servModel)
 		}
 	})
 }
