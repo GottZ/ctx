@@ -1427,7 +1427,12 @@ there, and a plain `CREATE INDEX` or `VALIDATE CONSTRAINT` holds its lock on the
 commit while it reads the whole heap (`SHARE` for a build: readers go on, writers wait). Such a
 file does the work inline below a row threshold of the table and above it leaves it to an
 out-of-band runbook in its header, with a WARNING (115, 140, 171, 172, 173, 175, 176, 182,
-184–187). Decide the size with
+184–187). **A file that takes `context_blocks` in `SHARE` or stronger takes that lock first, or
+takes no second table exclusively before it:** since #706 a guard batch of another instance holds
+`ROW EXCLUSIVE` on `context_blocks` from its first statement and then reads the embedding register
+and the block types, so a file that alters one of those tables and builds an index on
+`context_blocks` afterwards deadlocks with it (40P01, run with `context_embed_models`: the batch
+was the one ended; no migration up to 205 has this form). Decide the size with
 `ctx_migration_rows(<table>::regclass, <threshold>)` (migration 191), not with
 `pg_class.reltuples`, the live-row counter or the file size: each can trail the table — the
 estimate of the last `ANALYZE` a table that grew since, a `VACUUM`'s extrapolation all three

@@ -100,16 +100,19 @@ var (
 	ErrNameServingWritesHeld = errors.New("embedmigration: serving: the writes were not free within the lock timeout, nothing was written")
 )
 
-// writesHeldBy names, per table the vector check holds, what keeps its
-// writes for longer than a statement: a guard batch holds those of
+// writesHeldBy names, per table the vector check holds, what most often keeps
+// its writes for longer than a statement: a guard batch holds those of
 // context_blocks from its first statement to its commit (issue #706;
 // docs/operations.md, "A new installation names its serving model", has the
-// time measured per batch), a centroid build those of the centroids.
+// time measured per batch), a centroid build those of the centroids. The
+// naming knows the SQLSTATE and the table, not the holder: the text names the
+// likely one and says so (review of #710).
 var writesHeldBy = map[string]string{
-	"context_blocks": "a transaction that writes blocks held them: a guard batch holds them from its first statement to its commit " +
-		"(seconds for a batch of 100 blocks; ctx guard stats shows in pending_count the blocks it still has to check), a block write for its statement — " +
+	"context_blocks": "the holder is not read; most often a guard batch holds them from its first statement to its commit " +
+		"(seconds for a batch of 100 blocks; ctx guard stats shows in pending_count the blocks it still has to check), " +
+		"else another transaction that wrote a block and is still open, or VACUUM, ANALYZE or CREATE INDEX CONCURRENTLY on the table — " +
 		"run it again, or while pending_count is 0",
-	"graph_cluster_centroid": "a centroid build of the cluster arm held them — run it again",
+	"graph_cluster_centroid": "the holder is not read; most often a centroid build of the cluster arm — run it again",
 }
 
 // NamedServing is what NameServing did, or what CheckNameServing found.
@@ -182,8 +185,9 @@ func CheckNameServing(ctx context.Context, q Querier, model string) (*NamedServi
 // commit waits at that lock and then reads the pointer this writes (issue
 // #706). A guard batch of a release before #706 binds after ACCESS SHARE,
 // which SHARE does not wait for. No lock beyond SHARE is
-// taken for the write: an exclusive lock there would gain nothing over it
-// and would meet every transaction that read context_blocks before the
+// taken for the write: beside instances with #706 an exclusive lock there
+// would gain nothing over it (it would wait for the ACCESS SHARE of an older
+// instance's batch), and it would meet every transaction that read context_blocks before the
 // SHARE lock and writes during it, each waiting for the other — a deadlock
 // (40P01) PostgreSQL ends at once, for the naming when the other's write
 // waits already (#669 took it on a store without vectors, #702 left it out

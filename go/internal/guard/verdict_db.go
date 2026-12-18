@@ -585,10 +585,10 @@ var verdictCandidateLockSQL = `SELECT ` + store.SupersededSQL("cb") + ` FROM con
 const verdictMetaSQL = `jsonb_build_object('verdict', $3::text, 'action', $4::text, 'candidate', $5::text,
 	'source', $6::text, 'at', ` + flagStampSQL + `, 'pairs', $7::int) || $8::jsonb`
 
-// ApplyVerdict writes plan in one short transaction. Lock order, every lock
-// after the table lock without a wait: the scope's supersedes lock — SHARED,
-// or EXCLUSIVE when a pair of the plan links (below) — then context_blocks in
-// ROW EXCLUSIVE mode, then the block row (SKIP
+// ApplyVerdict writes plan in one short transaction. Lock order: the scope's
+// supersedes lock — SHARED, or EXCLUSIVE when a pair of the plan links (below)
+// — then context_blocks in ROW EXCLUSIVE mode, both waited for; every lock
+// after the table lock without a wait: the block row (SKIP
 // LOCKED: ErrVerdictStale when held, gone or changed), the judged candidates
 // (FOR SHARE SKIP LOCKED), then by plan:
 //   - archive: the guard batch's own claim (claimArchive — pair advisory locks,
