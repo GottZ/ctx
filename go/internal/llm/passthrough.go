@@ -813,6 +813,14 @@ var ErrNoContinuation = errors.New("llm: continuation acquire not available")
 // no lease was ever asked for (/v1 maps it to 503, K29).
 var ErrWalkClass = errors.New("llm: walk class not allowed")
 
+// ErrPromptOverWindow ends a gateway walk whose last word was the window
+// check before the call (WalkRules.OverWindow): the prompt cannot fit the
+// window of a row it would have called, no later row has a larger or
+// unknown one, and no earlier row could still take it (windowEnd). The
+// check itself made no wire attempt; /v1 answers it as
+// context_length_exceeded, like a refusal of the prompt by the row (#721).
+var ErrPromptOverWindow = errors.New("llm: the prompt cannot fit the window of a row left in the chain")
+
 // Acquirer separates the ONE wait point of a gateway request from its
 // follow-ups (design/02 §4.11.1, L5): First blocks (the wait budget lives in
 // the dispatcher, A03-W4), Next never blocks (TryAcquire semantics — no
@@ -851,6 +859,18 @@ type WalkRules struct {
 	// ChatTimeout). The walker hands the SAME value to the acquire as its
 	// deadline hint and to the attempt as its wire deadline (rule V1).
 	Timeout func(b *backends.Backend) time.Duration
+	// OverWindow reports that the request's prompt cannot fit row b's
+	// window (NumCtx > 0), proven before the call (#721). Such a row is
+	// passed over without an acquire or an attempt and raises the window
+	// floor as its refusal would (K27): later rows are tried only with a
+	// larger or unknown window. nil: no check. It may be called from the
+	// acquirer's goroutine (the equal-row choice) and must be safe for that.
+	OverWindow func(b *backends.Backend) bool
+}
+
+// overWindow is rules.OverWindow for a row with a known window.
+func (r *WalkRules) overWindow(b *backends.Backend) bool {
+	return r.OverWindow != nil && b.NumCtx > 0 && r.OverWindow(b)
 }
 
 // AttemptFunc is one gateway attempt on row b under lease: build the body,
@@ -929,7 +949,15 @@ func windowAbove(cand, floor int) bool {
 //     to a later row whose NumCtx is larger or unknown (0) — smaller/equal
 //     rows are skipped without an attempt, and with no such row left the
 //     walk stops with the backend's error (the prompt, not the row, is at
-//     fault). A refusal by a row of unknown window sets no floor.
+//     fault). A refusal by a row of unknown window sets no floor;
+//   - the window check before the call (rules.OverWindow, #721): a row the
+//     prompt cannot fit is passed over as if it had refused the prompt —
+//     no acquire, no attempt, the floor raised to its window — and with no
+//     larger or unknown window left the walk stops with ErrPromptOverWindow;
+//   - either stop is the prompt's fault only while no row of the chain
+//     could still serve it (windowEnd): a row of a larger or unknown window
+//     that failed for another reason, or that the busy rule left out, ends
+//     the walk as one that ran out of rows (Onward.Exhausted) instead.
 //
 // attempts carries wire attempts only, one per lease: a row without a model
 // for role and a window-skipped row leave no entry (a pseudo-attempt would
@@ -950,6 +978,9 @@ func WalkChain(ctx context.Context, chain []backends.Backend, role string, acq A
 	}
 	var lastErr error
 	acquired, floored, floor := false, false, 0
+	// How the walk ends when the window floor leaves no row: over the chain
+	// as the caller gave it (windowEnd).
+	ends := &windowEnd{all: chain, rules: &rules, role: role}
 	// The walk may move a row forward (equal-priority balance, StepAcquirer):
 	// it walks its own copy, never the caller's slice.
 	chain = slices.Clone(chain)
@@ -963,8 +994,11 @@ func WalkChain(ctx context.Context, chain []backends.Backend, role string, acq A
 			slog.Error("llm: gateway chain backend has no model for role — skipping", "backend", b.Name, "role", role)
 			continue
 		}
-		if floored && !windowAbove(b.NumCtx, floor) {
-			slog.Info("llm: gateway window rule skips backend", "backend", b.Name, "role", role, "num_ctx", b.NumCtx, "failed_num_ctx", floor)
+		if skip, ended := gatewaySkip(&rules, chain, i, role, &floored, &floor); skip {
+			if ended {
+				over := fmt.Errorf("%w (num_ctx %d)", ErrPromptOverWindow, floor)
+				return nil, attempts, ends.end(floor, over, lastErr, onward)
+			}
 			continue
 		}
 		if err := rules.admits(acq.Class()); err != nil {
@@ -976,7 +1010,7 @@ func WalkChain(ctx context.Context, chain []backends.Backend, role string, acq A
 		// time-remaining cap resolved again after a queue wait would hand
 		// the wire a shorter one than the lease hint.
 		resolved := newStepTimeouts(timeoutOf)
-		lease, runCtx, aerr := acquireStep(ctx, acq, &rules, acquired, chain, i, role, gatewayUsable(role, floored, floor), resolved.of)
+		lease, runCtx, aerr := acquireStep(ctx, acq, &rules, acquired, chain, i, role, gatewayUsable(role, floored, floor, &rules), resolved.of)
 		if aerr != nil {
 			return nil, attempts, aerr
 		}
@@ -1017,11 +1051,17 @@ func WalkChain(ctx context.Context, chain []backends.Backend, role string, acq A
 		// Only a KNOWN window raises the floor: an unknown row's refusal says
 		// nothing about how large a known window would have to be (the
 		// briefing's "NumCtx > the failed row's" with 0 admits every known
-		// window). b passed the floor, so its window is never lower.
-		if class == backends.ClassBadRequest && rules.WindowRule && windowBound(err) && b.NumCtx > 0 {
+		// window), only that this row will not take the prompt — nor will a
+		// row that does not know the model (404, 3xx). b passed the floor, so
+		// its window is never lower.
+		if class == backends.ClassBadRequest {
+			if !rules.WindowRule || !windowBound(err) || b.NumCtx <= 0 {
+				ends.ruledOut = append(ends.ruledOut, stepRowKey{b.ID, b.Name, b.Host})
+				continue
+			}
 			floored, floor = true, b.NumCtx
 			if !laterWindowAbove(chain[i+1:], role, floor) {
-				return nil, attempts, lastErr
+				return nil, attempts, ends.end(floor, lastErr, lastErr, onward)
 			}
 		}
 	}
@@ -1029,6 +1069,65 @@ func WalkChain(ctx context.Context, chain []backends.Backend, role string, acq A
 		return nil, attempts, fmt.Errorf("llm: no chain backend serves role %q", role)
 	}
 	return nil, attempts, onward.Exhausted(fmt.Errorf("llm: chain exhausted for role %q: %w", role, lastErr))
+}
+
+// gatewaySkip decides whether the gateway walk passes row i over without an
+// acquire: below the window floor (K27), or proven over its window by the
+// check before the call (rules.OverWindow). The check raises the floor to
+// the row's window as the row's refusal of the prompt would — the row
+// passed the floor, so its window is above it — and with no larger or
+// unknown window left it ends the walk (ended; windowEnd says how).
+func gatewaySkip(rules *WalkRules, chain []backends.Backend, i int, role string, floored *bool, floor *int) (skip, ended bool) {
+	b := &chain[i]
+	if *floored && !windowAbove(b.NumCtx, *floor) {
+		slog.Info("llm: gateway window rule skips backend", "backend", b.Name, "role", role, "num_ctx", b.NumCtx, "failed_num_ctx", *floor)
+		return true, false
+	}
+	if !rules.overWindow(b) {
+		return false, false
+	}
+	slog.Info("llm: gateway window check passes backend over", "backend", b.Name, "role", role, "num_ctx", b.NumCtx)
+	*floored, *floor = true, b.NumCtx
+	return true, !laterWindowAbove(chain[i+1:], role, *floor)
+}
+
+// windowEnd is how a gateway walk ends when no row left in it can take the
+// prompt (the K27 floor, raised by a refusal or by the check before the
+// call): all is the chain as the caller gave it, ruledOut the rows whose own
+// answer ruled them out for this request — a refusal of the prompt by a row
+// of unknown window (it sets no floor), a 404 or 3xx (the row does not know
+// the model).
+type windowEnd struct {
+	all      []backends.Backend
+	rules    *WalkRules
+	role     string
+	ruledOut []stepRowKey
+}
+
+// end is the walk's error at floor. refusal — the prompt, not a row, is at
+// fault — when no row of all could still serve the prompt: every row that
+// serves the role has a known window at or below the floor, is proven over
+// its window by the check before the call, or is ruled out. Otherwise a row
+// of a larger or unknown window failed for another reason (busy, a 5xx, a
+// dead connection) or was left out after a busy answer, and the prompt may
+// fit it on a retry: the walk ends as one that ran out of rows
+// (onward.Exhausted over lastErr, the last wire attempt's error — the busy
+// refusal after a busy answer; after a refusal the refusal itself), as it
+// would have without the floor. Without a wire attempt every row was passed
+// over by the floor or the check: the refusal.
+func (w *windowEnd) end(floor int, refusal, lastErr error, onward *backends.Onward) error {
+	if lastErr == nil {
+		return refusal
+	}
+	for i := range w.all {
+		b := &w.all[i]
+		if b.ModelFor(w.role).Model == "" || !windowAbove(b.NumCtx, floor) || w.rules.overWindow(b) ||
+			slices.Contains(w.ruledOut, stepRowKey{b.ID, b.Name, b.Host}) {
+			continue
+		}
+		return onward.Exhausted(fmt.Errorf("llm: chain exhausted for role %q: %w", w.role, lastErr))
+	}
+	return refusal
 }
 
 // stepTimeouts resolves each row's timeout once for one step of the gateway
@@ -1077,11 +1176,12 @@ func logSafeError(err error) string {
 }
 
 // gatewayUsable is the gateway walk's rule for a row it would attempt at
-// this step: a model for the role, and past a window floor a larger (or
-// unknown) window — the rows the loop itself skips are no candidates.
-func gatewayUsable(role string, floored bool, floor int) func(*backends.Backend) bool {
+// this step: a model for the role, past a window floor a larger (or
+// unknown) window, and a window the prompt can fit (rules.OverWindow) — the
+// rows the loop itself skips are no candidates.
+func gatewayUsable(role string, floored bool, floor int, rules *WalkRules) func(*backends.Backend) bool {
 	return func(b *backends.Backend) bool {
-		return b.ModelFor(role).Model != "" && (!floored || windowAbove(b.NumCtx, floor))
+		return b.ModelFor(role).Model != "" && (!floored || windowAbove(b.NumCtx, floor)) && !rules.overWindow(b)
 	}
 }
 
