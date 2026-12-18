@@ -320,16 +320,29 @@ type initMock struct {
 	reachable map[string]bool
 	// createWarnings are the "warnings" backend-create answers, by row name.
 	createWarnings map[string][]string
+	// window is the server's window of a chat model for backend-test probe
+	// "window" and "models" (#701): tokens/source/reason/limit. A row the mock
+	// holds unreachable answers reason unreachable.
+	window map[string]any
+	// models replaces the "models" answer of probe "models" for a row id
+	// (default: every role of the row ok).
+	models map[string][]map[string]any
+	// windowRefusal, when set, is the 400 probe "window" answers an unsaved
+	// spec without confirm_plaintext_credential (B24, the #704 review).
+	windowRefusal string
 
 	mu      sync.Mutex
 	creates []map[string]any
+	updates []map[string]any
+	probes  []map[string]any
 	secrets map[string]string
 	actions []string
 }
 
 func newInitMock(t *testing.T, whoami map[string]any, rows []map[string]any) *initMock {
 	t.Helper()
-	m := &initMock{t: t, whoami: whoami, rows: rows, reachable: map[string]bool{}, secrets: map[string]string{}}
+	m := &initMock{t: t, whoami: whoami, rows: rows, reachable: map[string]bool{}, secrets: map[string]string{},
+		window: map[string]any{"tokens": 32768, "source": "ollama:/api/ps context_length"}}
 	m.srv = httptest.NewServer(http.HandlerFunc(m.route))
 	t.Cleanup(m.srv.Close)
 	return m
@@ -390,6 +403,7 @@ func (m *initMock) manage(w http.ResponseWriter, r *http.Request) {
 		m.rows = append(m.rows, map[string]any{
 			"id": "id-" + name, "name": name, "scope": "_global", "enabled": true,
 			"base_url": req.Data["base_url"], "roles": req.Data["roles"],
+			"protocol": req.Data["protocol"], "provider_class": req.Data["provider_class"], "num_ctx": req.Data["num_ctx"],
 		})
 		m.reachable["id-"+name] = true
 		warnings := m.createWarnings[name]
@@ -401,13 +415,71 @@ func (m *initMock) manage(w http.ResponseWriter, r *http.Request) {
 		writeMockJSON(w, answer)
 	case "backend-test":
 		m.mu.Lock()
+		m.probes = append(m.probes, req.Data)
 		ok := m.reachable[req.ID]
+		row := m.rowByID(req.ID)
 		m.mu.Unlock()
-		writeMockJSON(w, map[string]any{"success": true, "reachable": ok, "latency_ms": 1})
+		window := map[string]any{"fallback": 0}
+		for k, v := range m.window {
+			window[k] = v
+		}
+		if row != nil {
+			window["declared"] = row["num_ctx"]
+			if !ok {
+				window = map[string]any{"tokens": 0, "reason": "unreachable", "declared": row["num_ctx"]}
+			}
+		}
+		switch req.Data["probe"] {
+		case "window":
+			if m.windowRefusal != "" && req.ID == "" && req.Data["confirm_plaintext_credential"] != true {
+				w.WriteHeader(http.StatusBadRequest)
+				writeMockJSON(w, map[string]any{"success": false, "error": m.windowRefusal})
+				return
+			}
+			writeMockJSON(w, map[string]any{"success": true, "probe": "window", "model": "the-model", "window": window})
+		case "models":
+			answer := map[string]any{"success": true, "reachable": ok, "latency_ms": 1}
+			if !ok && m.models[req.ID] != nil {
+				// A base URL that answers 404 at its root: the server still
+				// sends the model requests (#704 review).
+				answer["models"] = m.models[req.ID]
+			}
+			if ok {
+				models := m.models[req.ID]
+				if models == nil && row != nil {
+					models = []map[string]any{{"model": "the-model", "roles": row["roles"], "check": "ok"}}
+				}
+				answer["models"] = models
+				answer["window"] = window
+			}
+			writeMockJSON(w, answer)
+		default:
+			writeMockJSON(w, map[string]any{"success": true, "reachable": ok, "latency_ms": 1})
+		}
+	case "backend-update":
+		m.mu.Lock()
+		m.updates = append(m.updates, map[string]any{"id": req.ID, "data": req.Data})
+		if row := m.rowByID(req.ID); row != nil {
+			for k, v := range req.Data {
+				row[k] = v
+			}
+		}
+		m.mu.Unlock()
+		writeMockJSON(w, map[string]any{"success": true})
 	default:
 		m.t.Errorf("unexpected manage action %q", req.Action)
 		writeMockJSON(w, map[string]any{"success": false, "error": "unexpected action"})
 	}
+}
+
+// rowByID is the mock's row of id (nil when none); the caller holds mu.
+func (m *initMock) rowByID(id string) map[string]any {
+	for _, r := range m.rows {
+		if r["id"] == id {
+			return r
+		}
+	}
+	return nil
 }
 
 func (m *initMock) did(action string) bool {
@@ -451,10 +523,14 @@ var serverAdmin = map[string]any{"success": true, "admin": true, "role": "admin"
 
 func TestInitBackendsStepSeedsEmptyPool(t *testing.T) {
 	m := newInitMock(t, serverAdmin, nil)
-	ask, secretCalls := scriptedAsk([]string{"http://gpu:11434", "", "qwen3", "qwen3-embedding", "n"}, "")
+	ask, secretCalls := scriptedAsk([]string{"http://gpu:11434", "", "qwen3", "qwen3-embedding",
+		"",  // embedding host → the chat host
+		"n", // no key
+		"",  // window → the 32768 the server runs
+	}, "")
 
 	var ok bool
-	out := captureStdout(t, func() { ok = runBackendsStep(m.client(), ask) })
+	out := captureStdout(t, func() { ok = runBackendsStep(m.client(), ask) == backendsServing })
 	if !ok {
 		t.Fatalf("a freshly seeded, reachable pool must end the step green; output:\n%s", out)
 	}
@@ -497,10 +573,10 @@ func TestInitBackendsStepSeedsEmptyPool(t *testing.T) {
 
 func TestInitBackendsStepSealsAPIKeyWithoutEcho(t *testing.T) {
 	m := newInitMock(t, serverAdmin, nil)
-	ask, secretCalls := scriptedAsk([]string{"https://api.example.com", "openai", "big", "big-embed", "y"}, "sk-live")
+	ask, secretCalls := scriptedAsk([]string{"https://api.example.com", "openai", "big", "big-embed", "", "y", ""}, "sk-live")
 
 	var ok bool
-	out := captureStdout(t, func() { ok = runBackendsStep(m.client(), ask) })
+	out := captureStdout(t, func() { ok = runBackendsStep(m.client(), ask) == backendsServing })
 	if !ok {
 		t.Fatalf("seed with a key must succeed; output:\n%s", out)
 	}
@@ -540,7 +616,7 @@ func TestInitBackendsStepRefusesBelowServerAdmin(t *testing.T) {
 			ask, secretCalls := scriptedAsk([]string{"http://gpu:11434", "", "m", "e", "n"}, "")
 
 			var ok bool
-			out := captureStdout(t, func() { ok = runBackendsStep(m.client(), ask) })
+			out := captureStdout(t, func() { ok = runBackendsStep(m.client(), ask) == backendsServing })
 			if ok {
 				t.Error("a key below server-admin must not report a verified pool")
 			}
@@ -576,7 +652,7 @@ func TestInitBackendsStepNamesDeadLegacyRows(t *testing.T) {
 	ask, _ := scriptedAsk(nil, "")
 
 	var ok bool
-	out := captureStdout(t, func() { ok = runBackendsStep(m.client(), ask) })
+	out := captureStdout(t, func() { ok = runBackendsStep(m.client(), ask) == backendsServing })
 	if ok {
 		t.Error("dead rows must not pass as a serving pool")
 	}
@@ -690,6 +766,10 @@ func TestInitSummaryIgnoresBackendsVerdict(t *testing.T) {
 	}
 	if !initSummaryOK(initResult{ConfigOK: true, ServerOK: true, KeyOK: true, HooksOK: true, StatuslineOK: true, BackendsOK: false}) {
 		t.Error("a degraded backends step must not flip the summary — init stays usable for non-admins")
+	}
+	// #701: a pool init verified and found unable to answer is no "ready".
+	if initSummaryOK(initResult{ConfigOK: true, ServerOK: true, KeyOK: true, HooksOK: true, StatuslineOK: true, BackendsBroken: true}) {
+		t.Error("a pool that answers no question must not end in ready")
 	}
 	if initSummaryOK(initResult{ConfigOK: true, ServerOK: true, KeyOK: true, HooksOK: false, StatuslineOK: true, BackendsOK: true}) {
 		t.Error("the steps init actually owns must still count")
@@ -881,7 +961,7 @@ func TestInitBackendsStepAnthropicAsksEmbedLegSeparately(t *testing.T) {
 	}, "sk-ant-live")
 
 	var ok bool
-	out := captureStdout(t, func() { ok = runBackendsStep(m.client(), ask) })
+	out := captureStdout(t, func() { ok = runBackendsStep(m.client(), ask) == backendsServing })
 	if !ok {
 		t.Fatalf("anthropic seed must succeed; output:\n%s", out)
 	}
@@ -929,7 +1009,7 @@ func TestInitBackendsStepAnthropicRejectsBadWindow(t *testing.T) {
 		"https://api.anthropic.com", "anthropic", "claude-opus-5-5", "qwen3-embedding", "100k",
 	}, "sk-ant-live")
 	var ok bool
-	out := captureStdout(t, func() { ok = runBackendsStep(m.client(), ask) })
+	out := captureStdout(t, func() { ok = runBackendsStep(m.client(), ask) == backendsServing })
 	if ok {
 		t.Fatalf("a bad window must fail the step; output:\n%s", out)
 	}
