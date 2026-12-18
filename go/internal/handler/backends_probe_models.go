@@ -396,15 +396,21 @@ func (h *ManageHandler) probeCandidate(ctx context.Context, req manageRequest, s
 		return &cand, ""
 	}
 	// The backend dialog's edit sends its draft WITH the row's id: the write
-	// it precedes is backend-update, whose plaintext check arms only when the
-	// draft moves the key to another host or names another credential
-	// (gateBackendUpdate). The probe arms the same way; a spec without an id
-	// precedes a create and always arms.
+	// it precedes is backend-update. Its key resolves in the row's scope,
+	// which update keeps (immutable), never in one the draft names or leaves
+	// out — a tenant row's draft would otherwise resolve an operator secret
+	// of the same name in _global and send it to the tenant's host (#704
+	// review). In that scope, an unchanged host and ref resolve the key the
+	// row's own calls send, and the plaintext check stays unarmed as the
+	// update's does (gateBackendUpdate); a moved host or another ref arms it.
+	// A spec without an id precedes a create and always arms.
 	armed := true
 	if req.ID != "" {
-		if prev := h.poolBackendByID(req.ID); prev != nil && prev.Host == *spec.BaseURL &&
-			spec.APIKeyRef != nil && prev.APIKeyRef == *spec.APIKeyRef {
-			armed = false
+		if prev := h.poolBackendByID(req.ID); prev != nil {
+			draft := *spec
+			draft.Scope = &prev.Scope
+			spec = &draft
+			armed = prev.Host != *spec.BaseURL || spec.APIKeyRef == nil || prev.APIKeyRef != *spec.APIKeyRef
 		}
 	}
 	return h.unsavedCandidate(ctx, spec, armed)

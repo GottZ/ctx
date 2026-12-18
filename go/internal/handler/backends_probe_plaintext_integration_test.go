@@ -20,6 +20,8 @@ import (
 	"testing"
 
 	"github.com/GottZ/ctx/internal/modelkey"
+	"github.com/GottZ/ctx/internal/sealbox"
+	"github.com/GottZ/ctx/internal/store"
 )
 
 // manageRaw posts one manage request and returns the status and the answer,
@@ -240,5 +242,58 @@ func TestProbePlaintextEditOfARowArmsAsTheUpdateDoes(t *testing.T) {
 		if len(other.seen()) != 0 || len(cand.seen()) != before {
 			t.Errorf("%s: the refused probe sent requests", c.name)
 		}
+	}
+}
+
+// An edit draft resolves its key in the edited row's scope, not in the one
+// the draft names or leaves out (#704 review of 1f134551). A tenant row and
+// _global can hold different secrets under the same api_key_ref; the
+// dialog's draft carries no scope, so it resolved the operator's _global
+// secret — here a model key — and, its host and ref unchanged, sent it to the
+// tenant row's http:// host without a confirm. Now the draft resolves the
+// tenant's own key, the one the row's calls send.
+func TestProbePlaintextEditDraftResolvesInTheRowsScope(t *testing.T) {
+	sh := newSeedHarness(t, seedTestKeyHex, false)
+	globalKey := newModelKey(t)
+	sh.sealSecret("shared-ref", globalKey)
+	box, err := sealbox.New(seedTestKeyHex, "")
+	if err != nil {
+		t.Fatalf("sealbox: %v", err)
+	}
+	nonce, ct, err := box.Seal("shared-ref", "tenant-a", []byte("sk-tenant-own"))
+	if err != nil {
+		t.Fatalf("seal: %v", err)
+	}
+	tx, err := sh.pool.Begin(sh.ctx)
+	if err != nil {
+		t.Fatalf("begin: %v", err)
+	}
+	if _, err := store.PutSecret(sh.ctx, tx, "shared-ref", "tenant-a", nonce, ct, 1, nil); err != nil {
+		t.Fatalf("put tenant secret: %v", err)
+	}
+	if err := tx.Commit(sh.ctx); err != nil {
+		t.Fatalf("commit: %v", err)
+	}
+	const host = "http://tenant-host.example:8000"
+	sh.manage(map[string]any{"action": "backend-create", "data": map[string]any{
+		"name": "tenant-chat", "scope": "tenant-a", "base_url": host, "protocol": "openai", "trust": "full-trust",
+		"confirm_trust_elevation": true, "roles": []string{"synthesis"}, "num_ctx": 8192, "api_key_ref": "shared-ref",
+		"model_map": map[string]any{"default": map[string]any{"model": "m"}},
+	}})
+	id := sh.idOf("tenant-chat")
+
+	h := NewManageHandler(sh.pool, sh.cfg, nil, sh.bp, nil, nil, nil, nil)
+	baseURL, ref, protocol := host, "shared-ref", "openai"
+	spec := &backendSpec{BaseURL: &baseURL, APIKeyRef: &ref, Protocol: &protocol}
+	cand, failure := h.probeCandidate(sh.ctx, manageRequest{ID: id}, spec)
+	if failure != "" || cand == nil {
+		t.Fatalf("edit draft: failure %q", failure)
+	}
+	if cand.APIKey == globalKey || cand.APIKey != "sk-tenant-own" || cand.Scope != "tenant-a" {
+		t.Errorf("edit draft resolved scope %q and %s, want tenant-a and the tenant's own key",
+			cand.Scope, map[bool]string{true: "the operator's model key", false: "another key"}[cand.APIKey == globalKey])
+	}
+	if spec.Scope != nil {
+		t.Errorf("the request's spec was written: scope %q", *spec.Scope)
 	}
 }
