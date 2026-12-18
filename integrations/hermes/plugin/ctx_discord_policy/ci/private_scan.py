@@ -333,7 +333,8 @@ def commit_messages(root: Path, also: list[str] = ()) -> list[tuple[str, str]]:
 def history_blobs(root: Path, current: set[str], also: list[str] = ()) -> list[tuple[str, str, str | None]]:
     """Every version of a file under ``root`` (or an ``--also`` path) reachable from HEAD that is not in the
     current tree: (label relative to ``root``, or from the repository top for an ``--also`` path; blob id; the path
-    inside the plugin, None for a file outside it or for content a file outside it also had)."""
+    inside the plugin, None for a file outside it). ``rev-list --objects`` names each version once, with the first
+    path its walk finds it under: content a file inside the plugin and one outside both had is read as that one."""
     if subprocess.run(["git", "-C", str(root), "rev-parse", "--verify", "-q", "HEAD"],
                       capture_output=True).returncode != 0:
         return []
@@ -349,12 +350,8 @@ def history_blobs(root: Path, current: set[str], also: list[str] = ()) -> list[t
             continue  # the trees above root, which the path-limited walk passes through
         else:
             name = own
-        if not name or sha in current:
-            continue
-        if sha not in seen:
+        if name and sha not in current and sha not in seen:
             seen[sha] = (name, own)
-        elif seen[sha][1] != own:
-            seen[sha] = (seen[sha][0], None)  # the same content under another name: no exemption
     blobs = []
     for sha, (name, own) in seen.items():
         kind = _git(root, "cat-file", "-t", sha).decode().strip()

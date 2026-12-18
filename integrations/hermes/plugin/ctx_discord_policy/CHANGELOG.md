@@ -40,8 +40,10 @@ key; and the daily compatibility run now also reports a key Hermes adds below a 
   argv; and the text of a mapping at `providers.*.key_cmd` runs through a shell when Hermes mints a declared
   provider's key. A mapping below a locked key is now read whole, like a list, except where Hermes reads a block of
   settings (`hooks`, `secrets` and each manager's block, a platform block, `plugins.mcp_tools` and its servers,
-  `plugins.host`, `skills.config`, the speech providers): only an empty one passes, and the finding names the key.
-  A profile that carries such a mapping fails its check.
+  `plugins.host`, `plugins.entries.*.llm`, `skills.config` itself, the speech providers): only an empty one passes,
+  and the finding names the key. A skill's variable below `skills.config` is read whole too: a skill reads it at
+  whatever depth it names, and a mapping there reaches the skill's message as text, keys included. A profile that
+  carries such a mapping fails its check.
 - **`browser.allow_private_urls` is locked, and the browser block is read key by key.** Hermes' guard reads it as
   `security.allow_private_urls` (its legacy spelling, every release since 0.23.2): either one lets the gateway fetch
   private addresses for the profile. It was allowed with the rest of `browser` as a block only browser tools read.
@@ -78,7 +80,8 @@ key; and the daily compatibility run now also reports a key Hermes adds below a 
   labels it, which for a file added with `--also` is its path from the repository top: a file named
   `tests/contract/hermes_defaults.json`, `ci/private_scan.py` or `ci/private_patterns.txt` at the top of the
   repository got the plugin file's exemption, in the tree and in its earlier versions, and the plugin's own fixture
-  lost it when `--also` named it. Each file is now looked up by its path inside the plugin.
+  lost it when `--also` named it. Each file is now looked up by its path inside the plugin. An earlier version is
+  named once, by the first path git's walk finds it under.
 
 ## 4.2.2
 

@@ -88,10 +88,11 @@ adds keeps member profiles closed until it is classified. A profile passes only 
   sources, speech command providers, and Grok Voice in Discord voice channels (`voice.grok_live.discord`: a live
   voice model of xAI would answer the speakers in a voice channel by itself, outside Hermes' turns and the plugin's
   checks). A mapping at a locked key is read whole, like a list, and passes only while it is empty, except where
-  Hermes reads a block of settings (`hooks`, `secrets` and each secret manager's block, a platform block,
-  `plugins.mcp_tools`, `skills.config`): Hermes reads a switch such as `voice.grok_live.discord` with `bool()` or its
-  truthy-value test, so `{enabled: false}` there is on, and the keys of a mapping where it expects a list or a
-  command can be what it runs;
+  Hermes reads a block of settings (`hooks` and `hooks.output_spill`, `secrets` and each secret manager's block, a
+  platform block, `plugins.host`, `plugins.mcp_tools` and each server's block, `plugins.entries.*.llm`,
+  `skills.config` itself, the speech providers' blocks): Hermes reads a switch such as `voice.grok_live.discord` with
+  `bool()` or its truthy-value test, so `{enabled: false}` there is on, and the keys of a mapping where it expects a
+  list, a command or a skill's variable can be what it runs or puts into the turn;
 - **the values the plugin writes are there** (above), and nothing allows them away;
 - **every other key is one you allowed** in the setting `member_profile_keys` (below). Everything else, a key no
   one classified included, is a finding: `hermes ctx-discord-policy check-profile <profile>` names each;

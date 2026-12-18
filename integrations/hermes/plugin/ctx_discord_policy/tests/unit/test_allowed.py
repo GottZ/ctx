@@ -631,6 +631,7 @@ def test_a_mapping_at_a_locked_switch_is_a_finding_there(path, value):
     as it reads a list, and reports the switch itself; no entry of the operator opens it."""
     found = findings(_at(path, value), context=CTX)
     assert paths(found) == [(path, LOCKED)], found
+    assert "to a mapping, which Hermes reads as one value there" in found[0].text
     assert findings(_at(path, value), context=CTX, unlocked=[path, path.split(".")[0]]) == found
 
 
@@ -663,6 +664,8 @@ LOCKED_VALUES = [
     ("plugins.entries.ctx_discord_policy.fork_tools", {"terminal": None}),
     ("plugins.entries.ctx_discord_policy.mcp_allowlist", {"x": None}),
     ("plugins.entries.ctx_discord_policy.allow_gateway_injection", {"x": None}),
+    # a skill's variable at any depth: its keys reach the skill's message as text (agent/skill_commands.py:227-241)
+    ("skills.config.wiki", {"/srv/private-notes": None}),
 ]
 
 
@@ -683,7 +686,7 @@ def test_a_mapping_where_hermes_reads_a_locked_text_number_or_list_is_a_finding_
                  "telegram": {"enabled": False, "extra": {"x": None}, "channel_overrides": {"1": {"model": None}}}}},
     {"plugins": {"host": {"launcher": []}, "mcp_tools": {"worker": {"enabled": False, "include": []}},
                  "entries": {"ctx_discord_policy": {"llm": {"allow_model_override": False}}}}},
-    {"skills": {"config": {"wiki": {"path": None, "deep": {"er": ""}}}}},
+    {"skills": {"config": {"wiki_path": None, "notes": ""}}},
     {"stt": {"providers": {"mine": {"type": None, "command": ""}}},
      "tts": {"providers": {"mine": {"command": None}}}},
 ])
@@ -695,7 +698,7 @@ def test_blocks_hermes_reads_below_a_locked_rule_are_still_read_key_by_key(extra
 
 @pytest.mark.parametrize("extra, path", [
     ({"secrets": {"bitwarden": {"encrypted_cache": {"enabled": True}}}}, "secrets.bitwarden.encrypted_cache.enabled"),
-    ({"skills": {"config": {"wiki": {"path": "~/wiki"}}}}, "skills.config.wiki.path"),
+    ({"skills": {"config": {"wiki_path": "~/wiki"}}}, "skills.config.wiki_path"),
     ({"platforms": {"telegram": {"channel_overrides": {"1": {"model": "m"}}}}},
      "platforms.telegram.channel_overrides.1.model"),
     ({"hooks": {"output_spill": {"directory": "/srv"}}}, "hooks.output_spill.directory"),

@@ -19,8 +19,9 @@ while ``hooks.output_spill.enabled`` is allowed. A list is one value, read whole
 a locked rule, except where Hermes reads a block of settings there (``Rule.blocks``: ``hooks``, ``secrets`` and
 ``secrets.<manager>``, a platform block, ...): everywhere else Hermes reads one value, a switch, a text, a number or a
 list, and a non-empty mapping is on for it (``is_truthy_value``, ``bool``) or its keys are what it reads (a
-launcher's argv). Values that are empty (``null``, ``""``, ``[]``, ``{}``) are what Hermes does without the key and
-are not findings, nor is ``false`` at a locked switch, except where a required value is missing.
+launcher's argv, a command's text, a skill variable's text). Values that are empty (``null``, ``""``, ``[]``,
+``{}``) are what Hermes does without the key and are not findings, nor is ``false`` at a locked switch, except where
+a required value is missing.
 
 The source references (``file:line``) are to Hermes main ``1c995639`` unless a rule's comment names a later
 commit; the per-key reasoning is in the four classification reports of the 4.1.0 design.
@@ -306,6 +307,10 @@ RULES += _rules(ALLOWED, "code_execution command_allowlist computer_use file_rea
 # CLI's /browser connect, doctor and tools setup, and the dashboard; a member's turn has no browser tool. One key is
 # read beside them, by the gateway's private-address guard: allow_private_urls (locked below), so a key Hermes adds
 # here is a finding until it is read. camofox is the block of a browser engine that left Hermes' core for a plugin.
+# cdp_url, use_gateway and cloud_provider are also read when an agent starts in the profile, to decide whether the
+# home ran Camofox in core and gets the camofox plugin installed (hermes_cli/left_core_migration/feature_use.py:
+# camofox_in_use, migrate.py:_pending): only for a home without a config stamp or one from before the split; not
+# examined further (the pull request's "Not covered"), allowed as before this review.
 RULES += _rules(ALLOWED, _under("browser", "auto_local_for_private_urls camofox cdp_url chromium_args cloud_provider "
                                            "command_timeout dialog_policy dialog_timeout_s engine executable_path "
                                            "headed inactivity_timeout real_profile_autoclose real_profile_pin "
@@ -553,9 +558,11 @@ RULES += _rules(LOCKED, "skills.inline_shell", "runs the shell lines of a skill 
 RULES += _rules(LOCKED, _under("skills", "external_dirs create_dir trusted_project_dirs"),
                 "more skill sources, or host paths and values put into a member's turn",
                 "agent/skill_utils.py:402-428,513-591,828-840; agent/skill_commands.py:218-233")
-# skills.config holds the skills' variables by dotted name, at any depth (agent/skill_utils.py:_resolve_dotpath)
+# skills.config holds the skills' variables by dotted name (agent/skill_utils.py:_resolve_dotpath): a skill reads its
+# variable at whatever depth it names, and a mapping there is the variable's value, put into the skill's message as text
+# with its keys (agent/skill_commands.py:227-241). Only the block itself is read key by key.
 RULES += _rules(LOCKED, "skills.config", "more skill sources, or host paths and values put into a member's turn",
-                "agent/skill_utils.py:759-800; agent/skill_commands.py:218-233", blocks=((), ("**",)))
+                "agent/skill_utils.py:759-803; agent/skill_commands.py:218-241", blocks=((),))
 
 # speech
 RULES += _rules(ALLOWED, _under("stt", "enabled echo_transcripts language streaming cloud_trim_silence "
@@ -1107,7 +1114,7 @@ def findings(config: Mapping[str, Any], *, context: Context = Context(),
             return
         if rule.cls == LOCKED:
             if not rule.ok(value):
-                how = (" to a mapping, which Hermes reads as one value there (a non-empty one as on)"
+                how = (" to a mapping, which Hermes reads as one value there, not as a block of settings"
                        if isinstance(value, dict) else "")
                 out.append(Finding(dotted(path), LOCKED, f"{dotted(path)} is set{how}: {rule.why}"))
             return
