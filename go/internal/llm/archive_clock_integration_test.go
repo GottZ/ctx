@@ -14,6 +14,29 @@ import (
 
 //	go test -tags=integration ./internal/llm/ -run TestArchiveTemporalInputsKeepTheClocksZone -count=1 -v
 
+// atJSONOffset is now as a reader of its JSON gets it back without the
+// zone: the instant at the offset JSON keeps, in a zone fixed at that
+// offset. json.Unmarshal alone hands back the process's local zone, rules
+// included, when the offset is one of Local's (TZ=America/Santiago, #716
+// round 3); the test pins the fixed zone itself and leaves time.Local alone.
+func atJSONOffset(t *testing.T, now time.Time) time.Time {
+	t.Helper()
+	raw, err := json.Marshal(now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var back time.Time
+	if err := json.Unmarshal(raw, &back); err != nil {
+		t.Fatal(err)
+	}
+	_, offset := back.Zone()
+	fixed := back.In(time.FixedZone("", offset))
+	if !fixed.Equal(now) || fixed.Location() == now.Location() {
+		t.Fatalf("premise: %s at its JSON offset is %s", now, fixed)
+	}
+	return fixed
+}
+
 // TestArchiveTemporalInputsKeepTheClocksZone (#716 round 2, P5): the
 // temporal check's calendar is built with AddDate in the location of the
 // clock reading (query.timezone). JSON keeps a time's offset, not its zone:
@@ -28,11 +51,7 @@ func TestArchiveTemporalInputsKeepTheClocksZone(t *testing.T) {
 		t.Skipf("no zone data: %v", err)
 	}
 	now := time.Date(2026, 8, 30, 0, 30, 0, 0, loc)
-	var fixed time.Time
-	raw, _ := json.Marshal(now)
-	if err := json.Unmarshal(raw, &fixed); err != nil {
-		t.Fatal(err)
-	}
+	fixed := atJSONOffset(t, now)
 	if llm.TemporalSystemForTest(fixed) == llm.TemporalSystemForTest(now) {
 		t.Fatal("premise: the reading at its fixed offset renders the same calendar; the test would prove nothing")
 	}
@@ -91,11 +110,7 @@ func TestArchiveSynthesisClockNeedsNoZone(t *testing.T) {
 		time.Date(2026, 9, 6, 1, 30, 0, 0, loc),
 		time.Date(2026, 4, 4, 23, 30, 0, 0, loc),
 	} {
-		var fixed time.Time
-		raw, _ := json.Marshal(now)
-		if err := json.Unmarshal(raw, &fixed); err != nil {
-			t.Fatal(err)
-		}
+		fixed := atJSONOffset(t, now)
 		dates := []llm.TemporalDate{{Ref: "nächsten Sonntag", Date: "2026-09-06"}}
 		s := llm.SynthesisSettings{PromptVersion: llm.PromptVersionV52}
 		sys1, usr1 := llm.RenderSynthesisForTest(s, "0123456789abcdef", now, "q", nil, dates, 100)
