@@ -43,9 +43,13 @@ package handler
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -161,11 +165,11 @@ func (f *tfrFixture) setFloor(t *testing.T, ar *auth.AuthResult, floor map[strin
 	t.Helper()
 	inner, _ := json.Marshal(floor)
 	body, _ := json.Marshal(map[string]any{"value": string(inner)})
-	rec := f.api.as(ar).do(t, http.MethodPut, "/api/settings/"+scopeFloorSettingKey, string(body))
+	rec := f.api.as(ar).do(t, http.MethodPut, "/api/settings/"+settings.ScopeFloorKey, string(body))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("PUT floor as %s: status %d, body %s", ar.HomeScope, rec.Code, rec.Body.String())
 	}
-	if _, ok := scopeRowValue(t, f.pool, scopeFloorSettingKey, wantScope); !ok {
+	if _, ok := scopeRowValue(t, f.pool, settings.ScopeFloorKey, wantScope); !ok {
 		t.Fatalf("premise: the floor row is not at %s", wantScope)
 	}
 }
@@ -456,6 +460,133 @@ func TestTenantFloorHoldsForEveryKey(t *testing.T) {
 			}
 			if body["error_code"] != "no_eligible_backend" || body["required_sensitivity"] != internal {
 				t.Errorf("answer %v: want no_eligible_backend at internal: the block went to a synthesis backend below its tenant's floor", body)
+			}
+		})
+	}
+}
+
+// tfrWire records every request body the backends of the fail-closed test
+// receive, by path: /api/embed answers a vector, /api/chat a fixed answer.
+type tfrWire struct {
+	srv    *httptest.Server
+	mu     sync.Mutex
+	bodies map[string][]string
+}
+
+func tfrNewWire(t *testing.T) *tfrWire {
+	t.Helper()
+	r := &tfrWire{bodies: map[string][]string{}}
+	vec := make([]float64, 1024)
+	for i := range vec {
+		vec[i] = float64((i % 2) * 2)
+	}
+	r.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		raw, _ := io.ReadAll(req.Body)
+		r.mu.Lock()
+		r.bodies[req.URL.Path] = append(r.bodies[req.URL.Path], string(raw))
+		r.mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		if req.URL.Path == "/api/embed" {
+			_ = json.NewEncoder(w).Encode(map[string]any{"embeddings": [][]float64{vec}})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"message": map[string]any{"role": "assistant", "content": "database status"},
+			"done":    true, "eval_count": 1, "prompt_eval_count": 1,
+		})
+	}))
+	t.Cleanup(r.srv.Close)
+	return r
+}
+
+// got reports whether a body on path contains s.
+func (r *tfrWire) got(path, s string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, b := range r.bodies[path] {
+		if strings.Contains(b, s) {
+			return true
+		}
+	}
+	return false
+}
+
+// TestTenantFloorFailsClosedWhenARowDoesNotBuild: the generation of the
+// scope that holds the tenant's floor row (tfr:m) does not build. The query
+// path then has no floor to apply and sends nothing on a lower one: the embed
+// backfill skips the request, and rerank and synthesis see the candidates as
+// credentials. With the arm on the fold reads the row through the owner's row
+// scopes (settings.OwnerFloor), with the arm off through the rows beside the
+// configurations (settings.OwnerFloorEveryScope). Both backends take public
+// only, the block is public, its tenant floored it to internal.
+//
+// Taken over from the independent check of #747 (probe P11, issue #750): a
+// fold that skips a row whose generation does not build (return err replaced
+// by continue in eachOtherRow, the walk of foldOtherRows, or in
+// foldRowsBesideTheConfigs) sent the block on at public, and every other test
+// stayed green.
+func TestTenantFloorFailsClosedWhenARowDoesNotBuild(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test")
+	}
+	const word = "quuxfloorprobe"
+	for _, armOn := range []bool{true, false} {
+		name := "row_generation_error"
+		if !armOn {
+			name += "_arm_off"
+		}
+		t.Run(name, func(t *testing.T) {
+			f, rec := tfrSetup(t), tfrNewWire(t)
+			title := word + " block of " + tfrFloored
+			if _, err := store.UpsertBlock(context.Background(), f.pool, "tfr", title, "body "+word+" "+title, nil, nil, tfrFloored, true,
+				store.SensitivityWrite{Value: backends.SensPublic}, ""); err != nil {
+				t.Fatal(err)
+			}
+			f.setFloor(t, f.admin, map[string]string{tfrFloored: string(backends.SensInternal)}, tfrHome)
+			reader := f.key(t, "tfr-x", tfrFloored, nil, f.tenant, auth.RoleMember)
+
+			var builds atomic.Int64
+			cs := f.configStore(armOn)
+			ov := settings.TenantOverlay(f.pool)
+			cs.SetOverlay(func(ctx context.Context, base *config.Config, scope string) (*config.Config, error) {
+				if scope == tfrHome {
+					builds.Add(1)
+					return nil, errors.New("tfr: injected build failure")
+				}
+				return ov(ctx, base, scope)
+			})
+			cs.Snapshot().EmbedBackfill.SyncBudget = 2 * time.Second
+			bpool := backends.NewPool(nil, nil)
+			bpool.SeedSnapshotForTest([]backends.Backend{
+				{ID: "e", Name: "tfr-embed", Host: rec.srv.URL, Protocol: backends.ProtocolOllama,
+					Model: "test-embed", Trust: backends.TrustPublic, Enabled: true, Priority: 1, Roles: []string{backends.RoleEmbed}},
+				{ID: "t", Name: "tfr-translate", Host: rec.srv.URL, Protocol: backends.ProtocolOllama,
+					Model: "test-chat", Trust: backends.TrustFull, Enabled: true, Priority: 1, Roles: []string{backends.RoleTranslate}},
+				{ID: "s", Name: "tfr-synthesis", Host: rec.srv.URL, Protocol: backends.ProtocolOllama,
+					Model: "test-chat", Trust: backends.TrustPublic, Enabled: true, Priority: 1, NumCtx: 8192, Roles: []string{backends.RoleSynthesis}},
+			})
+			h := NewQueryHandler(f.pool, cs, bpool, nil, f.reg, snapshotTestAdmitter(t))
+			raw, _ := json.Marshal(map[string]any{"query": word, "synthesize": true, "sensitivity": "public"})
+			keyCtx := context.WithValue(context.Background(), authResultKey, reader)
+			req := httptest.NewRequest(http.MethodPost, "/api/query", strings.NewReader(string(raw))).WithContext(keyCtx)
+			req.Header.Set("Content-Type", "application/json")
+			w := httptest.NewRecorder()
+			h.HandleQuery(w, req)
+			t.Logf("status %d, body %s, builds of %s %d", w.Code, strings.TrimSpace(w.Body.String()), tfrHome, builds.Load())
+			if builds.Load() == 0 {
+				t.Fatalf("premise: the generation of %s was never asked for, the failure was not exercised", tfrHome)
+			}
+			if rec.got("/api/embed", title) || f.embedded(t, title) {
+				t.Errorf("the public-only embed backend received %q although its tenant's floor could not be read", title)
+			}
+			if rec.got("/api/chat", title) {
+				t.Errorf("the public-only synthesis backend received %q although its tenant's floor could not be read", title)
+			}
+			// The block was a candidate, and the annotation counted it as
+			// credentials: the synthesis found no backend for it.
+			if !strings.Contains(w.Body.String(), `"error_code":"no_eligible_backend"`) ||
+				!strings.Contains(w.Body.String(), `"required_sensitivity":"credentials"`) {
+				t.Errorf("answer %s: want no_eligible_backend at credentials (the candidates of an unreadable floor count as credentials)", strings.TrimSpace(w.Body.String()))
 			}
 		})
 	}
