@@ -174,6 +174,14 @@ func TestWalkWindowEndAnswersAnOpenRow(t *testing.T) {
 			map[string]ptStep{"peer": busy, "far": {status: 503}}, []string{"peer"}, wantBusy},
 		{"the same far row asked before the busy row", overWindowRules(), []backends.Backend{ptChainRow("far", 0), peerChainRow("peer", 500), peerChainRow("small", 1000)},
 			map[string]ptStep{"peer": busy, "far": {status: 503}}, []string{"far", "peer"}, want503},
+		// The same for a row whose credentials fail (#732 point 5): left out,
+		// it counts as busy; asked, its own answer rules it out and the
+		// check's proof answers. The busy rule's order decides between a
+		// retry and a shorter prompt.
+		{"a row whose credentials fail left out behind a busy row the window rules out", overWindowRules(), []backends.Backend{peerChainRow("peer", 500), ptChainRow("far", 0), peerChainRow("small", 1000)},
+			map[string]ptStep{"peer": busy, "far": {status: 401}}, []string{"peer"}, wantBusy},
+		{"the same row whose credentials fail asked before the busy row", overWindowRules(), []backends.Backend{ptChainRow("far", 0), peerChainRow("peer", 500), peerChainRow("small", 1000)},
+			map[string]ptStep{"peer": busy, "far": {status: 401}}, []string{"far", "peer"}, wantOver},
 		{"a row the busy rule left out and the check rules out", overWindowRules(), []backends.Backend{peerChainRow("peer", 500), ptChainRow("smallfar", 2000), peerChainRow("small", 1000)},
 			map[string]ptStep{"peer": busy}, []string{"peer"}, wantOver},
 		{"a row without a model for the role", overWindowRules(), []backends.Backend{ptChainRow("narrow", 500), {Name: "other", Host: "http://other.invalid:1", ModelMap: map[string]backends.ModelSpec{"embed": {Model: "e"}}}, ptChainRow("small", 1000)},
@@ -187,6 +195,11 @@ func TestWalkWindowEndAnswersAnOpenRow(t *testing.T) {
 			map[string]ptStep{"wide": {status: 503}, "spark": {status: 400}}, []string{"wide", "spark"}, want503},
 		{"K27: a busy peer the floor rules out", k27, []backends.Backend{peerChainRow("peer", 100000), peerChainRow("spark", 262144)},
 			map[string]ptStep{"peer": busy, "spark": {status: 400}}, []string{"peer", "spark"}, want400},
+		// A ctx row's refusal raises no floor while the walk goes on (#732
+		// point 5): the busy peer of a smaller window after it is still
+		// asked; at the end the refusal rules it out as above.
+		{"K27: a busy peer asked after a peer that refused", k27, []backends.Backend{peerChainRow("spark", 262144), peerChainRow("peer", 100000)},
+			map[string]ptStep{"peer": busy, "spark": {status: 400}}, []string{"spark", "peer"}, want400},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

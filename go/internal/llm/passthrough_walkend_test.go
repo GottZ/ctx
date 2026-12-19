@@ -6,7 +6,9 @@ package llm
 //
 //   - every row is ruled out for the prompt (a known window at or below the
 //     floor, proven over its window by the check, or its own answer: it
-//     refused the prompt or does not know the model) ⇒ the window answer:
+//     refused the prompt, does not know the model, or failed for a reason
+//     only an operator heals — auth, billing, no_providers —; a row that
+//     loops only next to a window answer) ⇒ the window answer:
 //     ErrPromptOverWindow when the check proves the prompt over a row at the
 //     floor's window, else the engine's refusal at that window, else the
 //     last refusal by a row of unknown window;
@@ -15,11 +17,15 @@ package llm
 //     answers only;
 //   - else a row that could still take the prompt failed otherwise ⇒
 //     ExhaustedError naming that failure, its Retry-After from the failures
-//     of such rows only.
+//     of such rows only;
+//   - without a window answer a looping row stays open (its 508), and with
+//     no row open the failures only an operator heals are the answer, as
+//     before #732 point 5.
 //
 // Each case runs in every order of its rows and must give the same answer.
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"slices"
@@ -57,6 +63,26 @@ func (w endWant) String() string {
 	return fmt.Sprintf("a plain exhausted error over a %d", w.plain)
 }
 
+// noProvidersBody is OpenRouter's answer when no provider may serve the
+// model (Classify: no_providers on a row of provider class openrouter).
+const noProvidersBody = `{"error":{"message":"No allowed providers are available for the selected model.","code":404}}`
+
+// routerChainRow is a chat row of provider class openrouter.
+func routerChainRow(name string, numCtx int) backends.Backend {
+	b := ptChainRow(name, numCtx)
+	b.ProviderClass = backends.ProviderOpenRouter
+	return b
+}
+
+// classedError is an attempt error that names its own failover class, as
+// embed's register check does for a vector of another model's length
+// (ClassModelMismatch).
+type classedError struct{ class backends.ErrClass }
+
+func (e *classedError) Error() string { return "classed " + e.class.String() }
+
+func (e *classedError) FailoverClass() backends.ErrClass { return e.class }
+
 // permutations lists every order of n rows (n! of them).
 func permutations(n int) [][]int {
 	if n == 0 {
@@ -79,7 +105,10 @@ func TestWalkEndAnswerIsTheSameInEveryOrder(t *testing.T) {
 	refuse := func(name string) ptStep { return status(400, 0, "refused by "+name) }
 	busy := func(ra time.Duration) ptStep { return ptStep{err: busyPeerAnswer(ra)} }
 	transport := ptStep{err: fmt.Errorf("llm: request failed: %w", syscall.ECONNREFUSED)}
+	loop := func() ptStep { return status(508, 0, `{"error":{"code":"federation_loop"}}`) }
 	check, k27 := overWindowRules(), ptRules // the check proves the prompt over every row named small…
+	noWindow := ptRules
+	noWindow.WindowRule = false
 
 	cases := []struct {
 		name   string
@@ -118,6 +147,38 @@ func TestWalkEndAnswerIsTheSameInEveryOrder(t *testing.T) {
 		{"engine refusals only: the largest known window answers", k27,
 			[]backends.Backend{peerChainRow("narrow", 500), peerChainRow("mid", 1000), peerChainRow("wide", 2000)},
 			map[string]ptStep{"narrow": busy(3 * time.Second), "mid": refuse("mid"), "wide": refuse("wide")}, endWant{refusal: "wide"}},
+		{"engine refusals only, rows of this instance", k27,
+			[]backends.Backend{ptChainRow("narrow", 500), ptChainRow("mid", 1000), ptChainRow("wide", 2000)},
+			map[string]ptStep{"narrow": refuse("narrow"), "mid": refuse("mid"), "wide": refuse("wide")}, endWant{refusal: "wide"}},
+		// A ctx row's refusal is the end of the peer's own walk, decided over
+		// the peer's rows: a peer whose larger rows failed for a reason a
+		// retry cannot heal, or whose way to them loops back here, refuses
+		// below the window this row declares. It raises no floor while the
+		// walk goes on, so the rows of a smaller window are still asked
+		// (TestWalkAPeerRefusalSetsNoFloor: one of them serves); when none
+		// serves, the end counts the refusal at the row's window like an
+		// engine's (#732 point 5). An engine's refusal at the same window
+		// is the answer before a peer's.
+		{"a peer's refusal and an engine's refusal below the peer's window", k27,
+			[]backends.Backend{peerChainRow("peer", 200000), ptChainRow("own", 2000)},
+			map[string]ptStep{"peer": refuse("peer"), "own": refuse("own")}, endWant{refusal: "peer"}},
+		{"a peer's refusal at the engine's window", k27,
+			[]backends.Backend{peerChainRow("peer", 2000), ptChainRow("own", 2000)},
+			map[string]ptStep{"peer": refuse("peer"), "own": refuse("own")}, endWant{refusal: "own"}},
+		{"a peer's refusal and a row of a smaller window that fails", k27,
+			[]backends.Backend{peerChainRow("peer", 200000), ptChainRow("own", 2000)},
+			map[string]ptStep{"peer": refuse("peer"), "own": status(503, 0, "own")}, endWant{refusal: "peer"}},
+		{"a peer's refusal and a busy peer of a smaller window", k27,
+			[]backends.Backend{peerChainRow("refuser", 200000), peerChainRow("busy", 100000)},
+			map[string]ptStep{"refuser": refuse("refuser"), "busy": busy(2 * time.Second)}, endWant{refusal: "refuser"}},
+		// Without the window rule no refusal counts at a window, a peer's
+		// neither: the busy peer stays open.
+		{"a peer's refusal without the window rule", noWindow,
+			[]backends.Backend{peerChainRow("refuser", 200000), peerChainRow("busy", 100000)},
+			map[string]ptStep{"refuser": refuse("refuser"), "busy": busy(2 * time.Second)}, endWant{busy: 2 * time.Second}},
+		{"two peers that refuse: the larger window answers", k27,
+			[]backends.Backend{peerChainRow("a", 2000), peerChainRow("b", 1000)},
+			map[string]ptStep{"a": refuse("a"), "b": refuse("b")}, endWant{refusal: "a"}},
 		{"the check and an engine's refusal at the same window", check,
 			[]backends.Backend{peerChainRow("small", 1000), peerChainRow("spark", 1000)},
 			map[string]ptStep{"spark": refuse("spark")}, endWant{over: true}},
@@ -141,14 +202,105 @@ func TestWalkEndAnswerIsTheSameInEveryOrder(t *testing.T) {
 		{"a row without a model for the role the busy rule left out", check,
 			[]backends.Backend{peerChainRow("peer", 500), {Name: "other", Host: "http://other.invalid:1", ModelMap: map[string]backends.ModelSpec{"embed": {Model: "e"}}}, peerChainRow("small", 1000)},
 			map[string]ptStep{"peer": busy(4 * time.Second)}, endWant{over: true}},
-		// A row that loops stays open (#732 point 5 is not this PR): with
-		// the refusing row ruled out, its loop is the answer.
+		// A row that loops is ruled out where a window answer exists (#732
+		// point 5, C'): the prompt is over every row that could serve it, and
+		// that is what the client can act on. Changed from #735, which
+		// answered the loop here.
 		{"a looping row and an engine's refusal", k27,
 			[]backends.Backend{peerChainRow("loop", 0), peerChainRow("spark", 1000)},
-			map[string]ptStep{"loop": status(508, 0, `{"error":{"code":"federation_loop"}}`), "spark": refuse("spark")}, endWant{open: []string{"loop"}}},
+			map[string]ptStep{"loop": loop(), "spark": refuse("spark")}, endWant{refusal: "spark"}},
 		{"a declaring row without a model for the role", check,
 			[]backends.Backend{peerChainRow("wide", 1500), {Name: "smallembed", Host: "http://smallembed.invalid:1", NumCtx: 2000, ModelMap: map[string]backends.ModelSpec{"embed": {Model: "e"}}}, peerChainRow("small", 1000)},
 			map[string]ptStep{"wide": status(503, 0, "wide")}, endWant{open: []string{"wide"}}},
+
+		// #732 point 5, B: a row that failed for a reason only an operator
+		// heals (ctx's credentials for it: auth; its account: billing; the
+		// provider's routing for the model: no_providers) is ruled out like a
+		// row that does not know the model; a retry meets the same answer.
+		// With every other row ruled out for the prompt, the window answer
+		// is the answer.
+		{"a row whose credentials fail and an engine's refusal", k27,
+			[]backends.Backend{ptChainRow("auth", 0), ptChainRow("spark", 1000)},
+			map[string]ptStep{"auth": status(401, 7*time.Second, "auth"), "spark": refuse("spark")}, endWant{refusal: "spark"}},
+		{"a row whose account is spent and the check", check,
+			[]backends.Backend{ptChainRow("billing", 0), peerChainRow("small", 1000)},
+			map[string]ptStep{"billing": status(402, 0, "billing")}, endWant{over: true}},
+		{"a row without providers for the model and an engine's refusal", k27,
+			[]backends.Backend{routerChainRow("router", 0), ptChainRow("spark", 1000)},
+			map[string]ptStep{"router": status(404, 0, noProvidersBody), "spark": refuse("spark")}, endWant{refusal: "spark"}},
+		// Its own answer rules the row out whatever its window, a larger one
+		// too.
+		{"a row of a larger window whose credentials fail and an engine's refusal", k27,
+			[]backends.Backend{ptChainRow("auth", 5000), ptChainRow("spark", 1000)},
+			map[string]ptStep{"auth": status(403, 0, "auth"), "spark": refuse("spark")}, endWant{refusal: "spark"}},
+		{"a looping row, a row whose credentials fail and an engine's refusal", k27,
+			[]backends.Backend{peerChainRow("loop", 0), ptChainRow("auth", 0), ptChainRow("spark", 1000)},
+			map[string]ptStep{"loop": loop(), "auth": status(401, 0, "auth"), "spark": refuse("spark")}, endWant{refusal: "spark"}},
+		// Without a window answer such rows stay the answer, as before.
+		{"rows only an operator heals", k27,
+			[]backends.Backend{ptChainRow("auth", 0), ptChainRow("billing", 0), routerChainRow("router", 0)},
+			map[string]ptStep{"auth": status(401, 0, "auth"), "billing": status(402, 0, "billing"), "router": status(404, 0, noProvidersBody)},
+			endWant{open: []string{"auth", "billing", "router"}}},
+		{"a row whose credentials fail and a row that does not know the model", k27,
+			[]backends.Backend{ptChainRow("auth", 0), peerChainRow("lost", 0)},
+			map[string]ptStep{"auth": status(401, 0, "auth"), "lost": status(404, 0, "lost")}, endWant{open: []string{"auth"}}},
+		// A row a retry may heal is open beside them: its failure answers,
+		// read against such rows only (no Retry-After of the broken row).
+		{"a row whose credentials fail and a failed open row", k27,
+			[]backends.Backend{ptChainRow("auth", 0), peerChainRow("open", 0), ptChainRow("spark", 1000)},
+			map[string]ptStep{"auth": status(401, time.Second, "auth"), "open": status(503, 9*time.Second, "open"), "spark": refuse("spark")},
+			endWant{open: []string{"open"}}},
+		{"a row whose account is spent and a failed open row, no window answer", k27,
+			[]backends.Backend{ptChainRow("billing", 0), peerChainRow("open", 0)},
+			map[string]ptStep{"billing": status(402, time.Second, "billing"), "open": transport}, endWant{open: []string{"open"}}},
+		{"an open busy row and a row whose account is spent", k27,
+			[]backends.Backend{peerChainRow("peer", 0), ptChainRow("billing", 0), ptChainRow("spark", 1000)},
+			map[string]ptStep{"peer": busy(4 * time.Second), "billing": status(402, 0, "billing"), "spark": refuse("spark")}, endWant{busy: 4 * time.Second}},
+		// The classes a retry may heal stay open beside a refusal: a rate
+		// limit, a dead connection, an endpoint that answered with another
+		// model under the name (a server that answers every name with the
+		// model it has loaded may have the right one loaded again).
+		{"a rate-limited row and an engine's refusal", k27,
+			[]backends.Backend{ptChainRow("limited", 0), ptChainRow("spark", 1000)},
+			map[string]ptStep{"limited": status(429, 3*time.Second, "limited"), "spark": refuse("spark")}, endWant{open: []string{"limited"}}},
+		{"a dead connection and an engine's refusal", k27,
+			[]backends.Backend{ptChainRow("dead", 0), ptChainRow("spark", 1000)},
+			map[string]ptStep{"dead": transport, "spark": refuse("spark")}, endWant{open: []string{"dead"}}},
+		{"a row of another model under the name and an engine's refusal", k27,
+			[]backends.Backend{ptChainRow("swapped", 0), ptChainRow("spark", 1000)},
+			map[string]ptStep{"swapped": {err: &classedError{class: backends.ClassModelMismatch}}, "spark": refuse("spark")},
+			endWant{open: []string{"swapped"}}},
+
+		// #732 point 5, C': a looping row is ruled out only where a window
+		// answer exists. Without one its 508 stays the answer, so the
+		// instance before this one passes the row by instead of cooling it
+		// for every caller (F-W10).
+		{"a looping row and the check", check,
+			[]backends.Backend{peerChainRow("loop", 0), peerChainRow("small", 1000)},
+			map[string]ptStep{"loop": loop()}, endWant{over: true}},
+		{"a looping row, a failed open row and an engine's refusal", k27,
+			[]backends.Backend{peerChainRow("loop", 0), peerChainRow("open", 0), ptChainRow("spark", 1000)},
+			map[string]ptStep{"loop": loop(), "open": status(503, 0, "open"), "spark": refuse("spark")}, endWant{open: []string{"open"}}},
+		{"a looping row and a row that does not know the model", k27,
+			[]backends.Backend{peerChainRow("loop", 0), peerChainRow("lost", 0)},
+			map[string]ptStep{"loop": loop(), "lost": status(404, 0, "lost")}, endWant{open: []string{"loop"}}},
+		{"a looping row and a row whose credentials fail", k27,
+			[]backends.Backend{peerChainRow("loop", 0), ptChainRow("auth", 0)},
+			map[string]ptStep{"loop": loop(), "auth": status(401, 0, "auth")}, endWant{open: []string{"loop"}}},
+		{"looping rows only", k27,
+			[]backends.Backend{peerChainRow("loopa", 0), peerChainRow("loopb", 0)},
+			map[string]ptStep{"loopa": loop(), "loopb": loop()}, endWant{open: []string{"loopa", "loopb"}}},
+		{"a looping row and a failed open row", k27,
+			[]backends.Backend{peerChainRow("loop", 0), peerChainRow("open", 0)},
+			map[string]ptStep{"loop": loop(), "open": status(503, 0, "open")}, endWant{open: []string{"loop", "open"}}},
+		// A window answer without a floor: the refusal of a row of unknown
+		// window rules out a looping row and a row fault as well.
+		{"a looping row and a refusal by a row of unknown window", k27,
+			[]backends.Backend{peerChainRow("loop", 0), ptChainRow("open", 0)},
+			map[string]ptStep{"loop": loop(), "open": refuse("open")}, endWant{refusal: "open"}},
+		{"a row whose credentials fail and a refusal by a row of unknown window", k27,
+			[]backends.Backend{ptChainRow("auth", 0), ptChainRow("open", 0)},
+			map[string]ptStep{"auth": status(401, 0, "auth"), "open": refuse("open")}, endWant{refusal: "open"}},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -221,4 +373,58 @@ func walkEndMismatch(err error, want endWant, script map[string]ptStep) string {
 		}
 	}
 	return ""
+}
+
+// The classes that stop the walk at their row never reach the end decision
+// (#732 point 5 lists them as terminal): a 500 (the server ran the request),
+// the attempt's deadline, a peer's spent quota, a cancel of the attempt's
+// own. The answer is that row's error, also when a row after it would refuse
+// the prompt.
+func TestWalkStopClassesEndTheWalkAtTheirRow(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		row   backends.Backend
+		err   error
+		class backends.ErrClass
+	}{
+		{"server_fault", ptChainRow("stop", 0), fmt.Errorf("llm: %w", &httpx.StatusError{Code: 500, Body: "x"}), backends.ClassServerFault},
+		{"timeout", ptChainRow("stop", 0), fmt.Errorf("llm: %w", context.DeadlineExceeded), backends.ClassTimeout},
+		{"quota_exhausted", peerChainRow("stop", 0), fmt.Errorf("llm: %w", &httpx.StatusError{Code: 429, Body: `{"error":{"code":"insufficient_quota"}}`}), backends.ClassQuotaExhausted},
+		{"canceled", ptChainRow("stop", 0), fmt.Errorf("llm: %w", context.Canceled), backends.ClassCanceled},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			if got := backends.Classify(c.err, c.row.ProviderClass); got != c.class {
+				t.Fatalf("class %s, want %s", got, c.class)
+			}
+			w, served, _, err := ptRun(t, newPTAcquirer(t), []backends.Backend{c.row, ptChainRow("spark", 1000)}, ptRules,
+				map[string]ptStep{"stop": {err: c.err}, "spark": {status: 400}})
+			var ee *ExhaustedError
+			if served != nil || !slices.Equal(w.calls, []string{"stop"}) || !errors.Is(err, c.err) || errors.As(err, &ee) {
+				t.Fatalf("served %v calls %v err %v, want the walk stopped at its first row with that row's error", served, w.calls, err)
+			}
+		})
+	}
+}
+
+// A ctx peer's refusal sets no floor (#732 point 5, review of the change):
+// a peer row declared with a large window, whose larger rows failed for a
+// reason a retry cannot heal or loop back here, refuses a prompt this
+// instance's own smaller row can hold. That row is asked and serves it, in
+// either order; before, the peer's refusal raised the floor to the peer
+// row's window and the own row was passed over. An engine's refusal at a
+// known window still raises the floor (K27).
+func TestWalkAPeerRefusalSetsNoFloor(t *testing.T) {
+	peer, own := peerChainRow("peer", 200000), ptChainRow("own", 2000)
+	for _, chain := range [][]backends.Backend{{peer, own}, {own, peer}} {
+		w, served, _, err := ptRun(t, newPTAcquirer(t), chain, ptRules, map[string]ptStep{"peer": {status: 400}})
+		if err != nil || served == nil || served.Name != "own" {
+			t.Errorf("chain %s, %s: served %v err %v calls %v, want own to serve", chain[0].Name, chain[1].Name, served, err, w.calls)
+		}
+	}
+	w, served, _, err := ptRun(t, newPTAcquirer(t), []backends.Backend{ptChainRow("engine", 200000), own}, ptRules,
+		map[string]ptStep{"engine": {status: 400}})
+	var se *httpx.StatusError
+	if served != nil || !slices.Equal(w.calls, []string{"engine"}) || !errors.As(err, &se) || se.Code != 400 {
+		t.Errorf("an engine's refusal: served %v calls %v err %v, want the walk ended at the floor with the refusal", served, w.calls, err)
+	}
 }
