@@ -1,8 +1,11 @@
 package schemacontract
 
 import (
+	"context"
+	"errors"
 	"strings"
 	"testing"
+	"time"
 )
 
 // The pure half of issue #753: how Diff classifies what Introspect reads as
@@ -138,5 +141,24 @@ func TestMigrationBuilding(t *testing.T) {
 	}
 	if got := concurrentBuild("CREATE UNIQUE INDEX u ON public.t USING btree (a)"); got != "CREATE UNIQUE INDEX CONCURRENTLY u ON public.t USING btree (a)" {
 		t.Errorf("concurrentBuild(unique) = %q", got)
+	}
+}
+
+// TestSecondReadPause: the pause before the second read of a leftover lasts a
+// second (a build reports its new index's OID a moment after the commit that
+// makes the index visible), and a caller that goes away ends it.
+func TestSecondReadPause(t *testing.T) {
+	start := time.Now()
+	if err := recheckInvalidIndexWait(context.Background()); err != nil {
+		t.Fatalf("pause: %v", err)
+	}
+	if took := time.Since(start); took < time.Second {
+		t.Errorf("the pause took %v, want a second", took)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	start = time.Now()
+	if err := recheckInvalidIndexWait(ctx); !errors.Is(err, context.Canceled) || time.Since(start) > 500*time.Millisecond {
+		t.Errorf("pause of a gone caller: err=%v after %v, want context.Canceled at once", err, time.Since(start))
 	}
 }

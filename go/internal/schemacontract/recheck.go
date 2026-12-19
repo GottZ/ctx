@@ -80,7 +80,8 @@ func CheckRunCountForTest() int64 {
 // result via StoreReport — UNLESS a check is already in flight, in which
 // case it is a no-op that returns the current stored report (or, before
 // any check has ever run, a zero unchecked report with a descriptive
-// error). It is shared by cmd/ctxd's schemaContractBoot (the boot-time
+// error), or the check failed because ctx was cancelled, in which case the
+// stored report stays. It is shared by cmd/ctxd's schemaContractBoot (the boot-time
 // first check), the periodic re-check ticker, and — from W03-4 — the
 // ?refresh=1 admin endpoint. It NEVER decides enforce/warn boot behavior
 // (design/03 §4.5's last bullet: "Re-Check enforced nie") — that decision
@@ -120,10 +121,21 @@ func RunCheckSingleFlight(ctx context.Context, pool *pgxpool.Pool) (Report, erro
 		}
 	}
 
-	// StoreReport ALWAYS runs, success or failure — the Fehler-Semantik
-	// invariant (design/03 §4.5): "nie den alten ok-Stand stehen lassen".
-	// report.Status is already StatusUnchecked on any Check failure (set
-	// by Check itself before returning), so overwriting unconditionally is
+	// A check that failed because its caller cancelled it (a ?refresh=1
+	// client that went away, the process shutting down) failed on the
+	// caller, not on the database: it says nothing about the schema, and the
+	// stored report stays (issue #753: the pause before the second read of a
+	// leftover made that window a second long). A deadline is not that: it
+	// bounds the check, and a check that does not finish in it is a check
+	// that could not run.
+	if err != nil && errors.Is(ctx.Err(), context.Canceled) {
+		return report, err
+	}
+
+	// Every other run stores its report, success or failure — the
+	// Fehler-Semantik invariant (design/03 §4.5): "nie den alten ok-Stand
+	// stehen lassen". report.Status is already StatusUnchecked on any Check
+	// failure (set by Check itself before returning), so overwriting is
 	// exactly the fail-closed behavior Gate 4 tests.
 	StoreReport(report)
 	return report, err

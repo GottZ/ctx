@@ -293,11 +293,13 @@ type InvalidIndex struct {
 	// Ready is pg_index.indisready: every write maintains the index, which
 	// no read uses.
 	Ready bool
-	// Building: a CREATE INDEX or REINDEX may be building it right now.
+	// Building: a CREATE INDEX or REINDEX may be building it right now, or a
+	// build's last step has not committed yet.
 	Building bool
 	// Build names it: "<command>, phase <phase>" from
-	// pg_stat_progress_create_index, or "" when the progress row belongs to
-	// a role whose target this role cannot read (no pg_read_all_stats) and
-	// holds or awaits a lock on the index or Table.
+	// pg_stat_progress_create_index, the transaction whose update of the
+	// index's pg_index row has not committed yet, or "" when the progress
+	// row belongs to a role whose target this role cannot read (no
+	// pg_read_all_stats) and holds or awaits a lock on the index or Table.
 	Build string
 }

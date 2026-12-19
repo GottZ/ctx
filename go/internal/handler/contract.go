@@ -76,7 +76,9 @@ type contractResponse struct {
 //     replaces the stored report with Status=unchecked + logs ERROR
 //     (design/03 §4.5 Fehler-Semantik, proven at the schemacontract-package
 //     level by TestRunCheckSingleFlight_ErrorSemantics_NeverServesStaleOK;
-//     W03-4 Gate 4 re-proves it end-to-end through this handler).
+//     W03-4 Gate 4 re-proves it end-to-end through this handler). The one
+//     exception lives there too: a refresh whose client went away (the
+//     request context cancelled) leaves the stored report as it was.
 func (h *ContractHandler) HandleContract(w http.ResponseWriter, r *http.Request) {
 	refresh, _ := strconv.ParseBool(r.URL.Query().Get("refresh"))
 	report, hasReport := schemacontract.LatestReport()

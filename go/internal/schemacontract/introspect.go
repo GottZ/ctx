@@ -206,65 +206,78 @@ SELECT c.relname, a.attname, format_type(a.atttypid, a.atttypmod) AS coltype,
 // It also reads pg_index's validity and readiness (issue #753): an index with
 // indisvalid false is in pg_indexes with its full definition and no read uses
 // it. For such an index only, `build` reads whether a CREATE INDEX or REINDEX
-// may be building it now: a row of pg_stat_progress_create_index in this
-// database whose index_relid is the index (NULL: no build seen). A role
-// without pg_read_all_stats sees the row of another role's build with its pid
-// and database only; such a row counts (an empty `build`) when its backend
-// holds or awaits a lock on the index or its table. A CREATE INDEX
-// CONCURRENTLY holds its table by a session lock across its transactions;
-// TimescaleDB's chunk-by-chunk build (timescaledb.transaction_per_chunk; it
-// refuses CONCURRENTLY on a hypertable) holds the hypertable's index by one
-// and locks the chunks, not the hypertable. pg_locks has no visibility rule.
+// may be building it now. Any of these counts:
 //
-// Neither is exact at the edges of a build: the index becomes visible a
-// transaction before its progress row names it, a build ends its progress row
-// and its lock before the commit that makes the index valid, and the
-// statement reads pg_index with its snapshot but the progress row and the
-// locks when it reaches them. So an index that reads as invalid with no build
-// is read once more, after recheckInvalidIndexWait, before it counts as the
-// leftover of an aborted build: then it is valid, or its build is seen.
+//   - A row of pg_stat_progress_create_index in this database whose
+//     index_relid is the index.
+//   - A REINDEX CONCURRENTLY whose backend holds or awaits a lock on the
+//     index. It builds a copy (<name>_ccnew) and reports the copy from its
+//     build phase on; it holds a session lock on the index it replaces through
+//     every phase until it ends. Any other lock on the index ties no build to
+//     it: a transaction that read or wrote the table holds one on each of its
+//     indexes (the planner and every write lock them all). A REINDEX TABLE
+//     CONCURRENTLY opens every index of its table in its first transaction,
+//     the invalid one it skips included; for that catalog step a leftover
+//     reads as being built.
+//   - A role without pg_read_all_stats sees the row of another role's build
+//     with its pid and database only (index_relid NULL); such a row counts
+//     when its backend holds or awaits a lock on the index or its table. A
+//     CREATE INDEX CONCURRENTLY holds its table by a session lock across its
+//     transactions; TimescaleDB's chunk-by-chunk build
+//     (timescaledb.transaction_per_chunk; it refuses CONCURRENTLY on a
+//     hypertable) holds the hypertable's index by one and locks the chunks,
+//     not the hypertable. pg_locks has no visibility rule.
+//   - The last step of a build: it ends its progress row and its session lock,
+//     then commits the update of the index's pg_index row that makes it valid.
+//     Until that commit is visible the row read here carries the updating
+//     transaction as its xmax, and that transaction holds its own transaction
+//     id lock: the build, however long its commit takes (a synchronous
+//     standby, a stalled fsync).
+//
+// They are not exact at one edge: the statement reads pg_index with its
+// snapshot but the progress rows and the locks when it reaches them, and a
+// CREATE INDEX CONCURRENTLY reports its index's OID a moment after the commit
+// that makes the index visible. Check therefore reads the indexes a second
+// time before an index counts as the leftover of an aborted build
+// (secondIndexRead).
 func introspectIndexes(ctx context.Context, q Querier, live *LiveSnapshot) error {
 	specs, invalid, err := readIndexes(ctx, q)
 	if err != nil {
 		return err
 	}
-	live.Indexes = specs
-	if len(invalid) == 0 {
-		return nil
-	}
-	live.InvalidIndexes = invalid
-	if !hasLeftover(invalid) {
+	live.Indexes, live.InvalidIndexes = specs, invalid
+	return nil
+}
+
+// secondIndexRead reads the indexes again, after recheckInvalidIndexWait,
+// when the first read found the leftover of an aborted build: an index of
+// the manifest, of its declared definition, invalid, and no build of it
+// seen. Only such an index turns on that read (a breaking drift); the drift
+// of an index of another definition or of no manifest, a _ccnew for one, is
+// the same whatever the second read says. The second read replaces the first
+// for every index: it is the later state, a build seen first may have ended
+// and an index may have been replaced in the pause.
+func secondIndexRead(ctx context.Context, q Querier, m Manifest, live *LiveSnapshot) error {
+	if !hasLeftover(m, *live) {
 		return nil
 	}
 	if err := recheckInvalidIndexWait(ctx); err != nil {
 		return err
 	}
-	specs, again, err := readIndexes(ctx, q)
+	specs, invalid, err := readIndexes(ctx, q)
 	if err != nil {
 		return err
 	}
-	for name, inv := range invalid {
-		if inv.Building {
-			continue
-		}
-		if now, ok := again[name]; ok {
-			if now.Building {
-				invalid[name] = now
-			}
-			continue
-		}
-		if _, present := specs[name]; present {
-			delete(invalid, name) // valid by now: its build committed in between
-		}
-	}
+	live.Indexes, live.InvalidIndexes = specs, invalid
 	return nil
 }
 
-// recheckInvalidIndexWait is the pause before the second read of an index
-// that read as invalid with no build. A build ends its progress row a commit
-// before its index is valid; a second covers that commit under load. It runs
-// only while such an index stands. A variable for the test that ends a build
-// in the pause.
+// recheckInvalidIndexWait is the pause before the second read: it covers the
+// moment between the commit that makes a CREATE INDEX CONCURRENTLY's index
+// visible and the progress row that names it, and the skew of one statement
+// between its snapshot and its reads of the progress rows and locks. It runs
+// only while a leftover stands. A variable for the tests that change the
+// indexes in the pause.
 var recheckInvalidIndexWait = func(ctx context.Context) error {
 	select {
 	case <-ctx.Done():
@@ -274,9 +287,12 @@ var recheckInvalidIndexWait = func(ctx context.Context) error {
 	}
 }
 
-func hasLeftover(invalid map[string]InvalidIndex) bool {
-	for _, inv := range invalid {
-		if !inv.Building {
+// hasLeftover reports whether live holds an invalid index that Diff would
+// call the leftover of an aborted build.
+func hasLeftover(m Manifest, live LiveSnapshot) bool {
+	for name, inv := range live.InvalidIndexes {
+		spec, declared := m.Indexes[name]
+		if declared && !inv.Building && describeIndexDiff(spec, live.Indexes[name]) == "" {
 			return true
 		}
 	}
@@ -289,17 +305,22 @@ func readIndexes(ctx context.Context, q Querier) (map[string]IndexSpec, map[stri
 	const sqlIdx = `
 SELECT c.relname, pgi.indexdef, c.reloptions, i.indisvalid, i.indisready,
        quote_ident(pgi.schemaname) || '.' || quote_ident(pgi.tablename) AS tbl, pgi.tablename,
-       CASE WHEN NOT i.indisvalid THEN (
+       CASE WHEN NOT i.indisvalid THEN COALESCE((
            SELECT COALESCE(p.command || ', phase ' || p.phase, '')
              FROM pg_stat_progress_create_index p
             WHERE p.datid = (SELECT d.oid FROM pg_database d WHERE d.datname = current_database())
               AND (p.index_relid = i.indexrelid
-                   OR (p.index_relid IS NULL AND EXISTS (
+                   OR EXISTS (
                        SELECT 1 FROM pg_locks l
                         WHERE l.pid = p.pid AND l.locktype = 'relation' AND l.database = p.datid
-                          AND l.relation IN (i.indexrelid, i.indrelid))))
+                          AND ((l.relation = i.indexrelid AND (p.index_relid IS NULL OR p.command = 'REINDEX CONCURRENTLY'))
+                               OR (l.relation = i.indrelid AND p.index_relid IS NULL))))
             ORDER BY p.index_relid IS NULL
-            LIMIT 1)
+            LIMIT 1), (
+           SELECT 'transaction ' || l.transactionid::text || ' has updated its pg_index row and not committed yet, as the last step of a build does'
+             FROM pg_locks l
+            WHERE l.locktype = 'transactionid' AND l.transactionid = i.xmax AND l.mode = 'ExclusiveLock' AND l.granted
+            LIMIT 1))
        END AS build
   FROM pg_indexes pgi
   JOIN pg_namespace n ON n.nspname = pgi.schemaname
@@ -475,7 +496,9 @@ SELECT c.relname, pol.polname
 }
 
 func introspectHypertables(ctx context.Context, q Querier, live *LiveSnapshot) error {
-	const sqlHt = `SELECT hypertable_name FROM timescaledb_information.hypertables ORDER BY hypertable_name`
+	// public only, as every other read: a hypertable of the same name in
+	// another schema is not the public table.
+	const sqlHt = `SELECT hypertable_name FROM timescaledb_information.hypertables WHERE hypertable_schema = 'public' ORDER BY hypertable_name`
 	rows, err := q.Query(ctx, sqlHt)
 	if err != nil {
 		return err

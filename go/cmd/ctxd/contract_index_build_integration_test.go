@@ -126,3 +126,72 @@ func TestSchemaContractBoot_Enforce_StartsWhileAnIndexIsBuilt(t *testing.T) {
 		t.Fatalf("exit code after the build = %d, want 0\noutput:\n%s", exitCode, out)
 	}
 }
+
+// TestSchemaContractBoot_Enforce_StartsWhileALeftoverIsReindexed: the other
+// repair of a leftover, REINDEX INDEX CONCURRENTLY, builds a copy and reports
+// the copy from its build phase on. A boot in mode enforce whose role sees
+// that progress row (here the role that runs the REINDEX) refused to start
+// in the middle of the repair, with advice to drop the index. It starts, and
+// after the repair the contract is ok.
+func TestSchemaContractBoot_Enforce_StartsWhileALeftoverIsReindexed(t *testing.T) {
+	pool, dsn := testdb.SetupTestDBWithDSN(t)
+	ctx := context.Background()
+	pid, outcome, release := buildBehindSnapshot(t, pool)
+	if _, err := pool.Exec(ctx, `SELECT pg_cancel_backend($1)`, pid); err != nil {
+		t.Fatalf("cancel the build: %v", err)
+	}
+	var pgErr *pgconn.PgError
+	if err := <-outcome; !errors.As(err, &pgErr) || pgErr.Code != "57014" {
+		t.Fatalf("cancelled build ended with %v, want 57014", err)
+	}
+	release()
+
+	holder, err := pool.Acquire(ctx)
+	if err != nil {
+		t.Fatalf("acquire: %v", err)
+	}
+	if _, err := holder.Exec(ctx, `BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM _migrations`); err != nil {
+		holder.Release()
+		t.Fatalf("snapshot holder: %v", err)
+	}
+	ended := false
+	endSnapshot := func() {
+		if !ended {
+			ended = true
+			_, _ = holder.Exec(ctx, `ROLLBACK`)
+			holder.Release()
+		}
+	}
+	t.Cleanup(endSnapshot)
+	repaired := make(chan error, 1)
+	go func() {
+		_, err := pool.Exec(ctx, `REINDEX INDEX CONCURRENTLY `+bootIndex753)
+		repaired <- err
+	}()
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		var n int
+		if err := pool.QueryRow(ctx, `SELECT count(*) FROM pg_stat_progress_create_index
+			WHERE command = 'REINDEX CONCURRENTLY' AND phase = 'waiting for old snapshots'`).Scan(&n); err == nil && n == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the REINDEX did not reach its wait for old snapshots")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	out, exitCode := runContractBootHelper(t, dsn, schemacontract.ModeEnforce)
+	if exitCode != 0 || !strings.Contains(out, "schemaContractBoot returned") {
+		t.Fatalf("exit code = %d, want 0 — a leftover in repair must not stop an enforce boot\noutput:\n%s", exitCode, out)
+	}
+
+	endSnapshot()
+	if err := <-repaired; err != nil {
+		t.Fatalf("the REINDEX after the snapshot ended: %v", err)
+	}
+	out, exitCode = runContractBootHelper(t, dsn, schemacontract.ModeEnforce)
+	if exitCode != 0 {
+		t.Fatalf("exit code after the repair = %d, want 0\noutput:\n%s", exitCode, out)
+	}
+}
