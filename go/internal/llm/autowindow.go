@@ -54,7 +54,7 @@ import (
 //  3. 8192 is one generous reasoning trace plus the answer — an order above
 //     the largest bound in (2), and irrelevant at the sizes it actually meets:
 //     at a 262 144-token provider the planned window lands ~250 k tokens,
-//     which promptguard.BudgetSynthesis (60 000 runes) truncates far below
+//     which promptguard.BudgetSynthesis (64 000 runes) truncates far below
 //     that anyway. The reserve exists to keep (1) true, not to
 //     shape prompt size.
 const AutoWindowOutputFloor = 8192
