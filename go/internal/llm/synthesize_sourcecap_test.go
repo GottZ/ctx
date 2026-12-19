@@ -146,7 +146,7 @@ func TestBuildPromptSourceCutFollowsSetting(t *testing.T) {
 // TestFitSourcesToBudgetChargesTheGivenCut: the budget pass charges each
 // source at the cut the builder will render it at. Three 9000-rune sources at a
 // 6000-rune cut do not fit a 10 080-rune budget, so the pass must cut — read off
-// the sources as the builder renders them with the rooms the pass handed it.
+// the prompt the builder renders with the cuts the pass handed it.
 //
 // Falsifying implementation: fitSourcesToBudget charging MaxBlockChars while
 // the builder renders the raised cut — the pass sees three 1500-rune sources,
@@ -154,17 +154,14 @@ func TestBuildPromptSourceCutFollowsSetting(t *testing.T) {
 func TestFitSourcesToBudgetChargesTheGivenCut(t *testing.T) {
 	budget := promptguard.RuneBudget(5600)
 	sys, _ := selectSystemPrompt(budgetSettings(0))
-	kept, rooms, rep := fitSourcesToBudget(sys, "q", sourceCapSources(3, 9000), budget, 6000)
+	v, now := synthesisVariant{body: sys}, time.Now()
+	kept, keeps, rep := fitSourcesToBudget(v, oneCutNonce, now, "q", sourceCapSources(3, 9000), nil, budget, 6000)
 	if rep.Err != nil {
 		t.Fatalf("budget pass: %v", rep.Err)
 	}
-	_, user := buildPromptWith(synthesisVariant{body: sys}, oneCutNonce, time.Now(), "q", kept, rooms, nil, 6000)
-	total := 0
-	for i := range kept {
-		total += len([]rune(renderedSource(t, user, i+1)))
-	}
-	if total > budget {
-		t.Errorf("sources the builder would render carry %d runes against a %d-rune budget — the pass measured a shorter cut than the builder renders", total, budget)
+	system, user := buildPromptWith(v, oneCutNonce, now, "q", kept, keeps, nil, 6000)
+	if total := len([]rune(system)) + len([]rune(user)); total > budget {
+		t.Errorf("the builder renders %d runes against a %d-rune budget — the pass measured a shorter cut than the builder renders", total, budget)
 	}
 }
 
@@ -215,15 +212,16 @@ func TestSynthesizeRaisedCutNeverCostsASource(t *testing.T) {
 // drops below MaxBlockChars.
 func TestFitSourceCutToBudgetLeavesTheDefaultAlone(t *testing.T) {
 	src := sourceCapSources(5, 9000)
+	v, now := synthesisVariant{body: "sys"}, time.Now()
 	for _, budget := range []int{100, 5000, 40000} {
-		if got := fitSourceCutToBudget(MaxBlockChars, budget, "sys", "q", src); got != MaxBlockChars {
+		if got := fitSourceCutToBudget(MaxBlockChars, budget, v, oneCutNonce, now, "q", src, nil); got != MaxBlockChars {
 			t.Errorf("budget %d: default cut became %d", budget, got)
 		}
-		if got := fitSourceCutToBudget(6000, budget, "sys", "q", src); got < MaxBlockChars || got > 6000 {
+		if got := fitSourceCutToBudget(6000, budget, v, oneCutNonce, now, "q", src, nil); got < MaxBlockChars || got > 6000 {
 			t.Errorf("budget %d: raised cut became %d, want within [%d, 6000]", budget, got, MaxBlockChars)
 		}
 	}
-	if got := fitSourceCutToBudget(6000, 40000, "sys", "q", nil); got != 6000 {
+	if got := fitSourceCutToBudget(6000, 40000, v, oneCutNonce, now, "q", nil, nil); got != 6000 {
 		t.Errorf("no sources: cut %d, want 6000 unchanged", got)
 	}
 }

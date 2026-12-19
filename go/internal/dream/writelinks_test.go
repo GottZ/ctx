@@ -543,7 +543,7 @@ var _ interface {
 var _ = (func(_ context.Context, _ interface {
 	pgxdb.Beginner
 	pgxdb.Execer
-}, _ *blocktype.Set, _, _ string, _ float64, _ []Link) (int, error))(WriteLinks)
+}, _ *blocktype.Set, _, _ string, _ float64, _ []Link, _ ...string) (int, error))(WriteLinks)
 
 // silence "unused" for pgx import in some build configurations.
 var _ = pgx.TxOptions{}

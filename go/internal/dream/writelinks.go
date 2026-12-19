@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"slices"
 	"time"
 
 	"github.com/GottZ/ctx/internal/blocktype"
@@ -147,6 +148,15 @@ var ErrSourceLeftScope = errors.New("dream: write links: the source left the sco
 // transient LLM failures (Pessimist M1: stochastic empty responses must
 // not be destructive).
 //
+// unevaluated names the candidates the cycle's eval left out of its prompt
+// (#733, its budget pass). Their existing links are no stale links: the
+// cycle has no verdict on them, so the replace sweep keeps them as they are:
+// not deleted, not re-written, and a supersedes target among them keeps its
+// snapshot. A link to such a target in links is still written: the batch
+// carries only what the cycle confirmed (the eval's answer is filtered to the
+// candidates its prompt shows, a recurrent link is the recurrence confirm's
+// own verdict). A caller that evaluated every target passes none.
+//
 // The supersedes side-effect (snapshot marking, restore, pointer moves) runs
 // once at the END of the transaction over every target whose supersedes state
 // the batch may have changed — written supersedes links, links re-classified
@@ -168,7 +178,7 @@ var ErrSourceLeftScope = errors.New("dream: write links: the source left the sco
 func WriteLinks(ctx context.Context, pool interface {
 	pgxdb.Beginner
 	pgxdb.Execer
-}, set *blocktype.Set, sourceID, sourceScope string, sourceQuality float64, links []Link) (int, error) {
+}, set *blocktype.Set, sourceID, sourceScope string, sourceQuality float64, links []Link, unevaluated ...string) (int, error) {
 	if len(links) == 0 {
 		return 0, nil
 	}
@@ -442,9 +452,10 @@ func WriteLinks(ctx context.Context, pool interface {
 
 		// Replace-Semantik: only when at least one link was successfully written.
 		// 0-written cycles preserve old links (LLM stochastic empty/all-filtered must
-		// not be destructive — see Pessimist M1).
+		// not be destructive — see Pessimist M1). The targets the cycle did not
+		// evaluate are kept beside the written ones (unevaluated).
 		if written > 0 {
-			staleTargets, err := replaceStaleLinks(ctx, tx, sourceID, keptTargets)
+			staleTargets, err := replaceStaleLinks(ctx, tx, sourceID, slices.Concat(keptTargets, unevaluated))
 			if err != nil {
 				return err
 			}

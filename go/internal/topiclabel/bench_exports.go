@@ -13,11 +13,14 @@ package topiclabel
 // inklusive Nonce-Rule (prompt.go:58).
 func BenchSystemPromptFor(lang, nonce string) string { return systemPromptFor(lang, nonce) }
 
-// BenchBuildUser baut die User-Message der cluster-label-Pipeline
-// (prompt.go:85). Der interne Typ promptCore bleibt unexportiert; der Shim
-// nimmt seine Felder einzeln entgegen und reicht sie unverändert durch.
+// BenchBuildUser baut die User-Message der cluster-label-Pipeline so, wie
+// labelOne sie sendet: mit dem Budget-Pass (labelPrompt, #733) für die
+// Sprache "de", deren System-Prompt BenchSystemPromptFor("de", …) ist. Der
+// interne Typ promptCore bleibt unexportiert; der Shim nimmt seine Felder
+// einzeln entgegen. "" wie in labelOne, wenn kein Titel ins Budget passt.
 func BenchBuildUser(nonce string, titles, tags, categories []string) string {
-	return buildUser(nonce, promptCore{Titles: titles, Tags: tags, Categories: categories})
+	_, user, _, _ := labelPrompt("de", nonce, promptCore{Titles: titles, Tags: tags, Categories: categories})
+	return user
 }
 
 // BenchParseLabel validiert eine Modell-Antwort strukturell wie parseLabel

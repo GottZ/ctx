@@ -440,7 +440,7 @@ func RunDreamCycle(ctx context.Context, pool *pgxpool.Pool, r *Router, opts llm.
 	}
 
 	// Step 4: LLM evaluation.
-	links, err := evaluateRelationships(ctx, pool, r, opts, *block, candidates, capped)
+	links, unevaluated, err := evaluateRelationships(ctx, pool, r, opts, *block, candidates, capped)
 	if err != nil {
 		// Preempt semantics pin (MW19, design/02 §4.6 dream-eval row): a
 		// dispatcher preempt is a scheduling decision, not a quality signal
@@ -509,7 +509,14 @@ func RunDreamCycle(ctx context.Context, pool *pgxpool.Pool, r *Router, opts llm.
 	// had just written (live: 394 of 399 sources with a recurrent link had no
 	// other outgoing link). DetectRecurrence reads no context_dream_links, so
 	// detecting before the write costs the detection nothing.
-	written, err := WriteLinks(ctx, pool, typeSet, block.ID, block.Scope, block.QualityScore, links)
+	//
+	// unevaluated are the candidates the eval's budget pass left out of its
+	// prompt (#733): the model never saw them, so their existing links are no
+	// stale links and the sweep keeps them as they are. A candidate the
+	// aggregate cap dropped (capped) never entered the candidate set; its
+	// link is swept like that of any block the search did not return this
+	// cycle, the replace semantics the cycle has always had.
+	written, err := WriteLinks(ctx, pool, typeSet, block.ID, block.Scope, block.QualityScore, links, unevaluated...)
 	if errors.Is(err, ErrSourceLeftScope) {
 		// Moved or archived during the cycle: no verdict about the block was
 		// recorded, so no back-off step either — a moved block comes back in
@@ -1210,10 +1217,10 @@ func searchByKeywords(ctx context.Context, pool *pgxpool.Pool, r *Router, typeSe
 // post-batch check alone the batch that crosses the cap still appends in full
 // — ending the cycle at up to cap+MaxCandidatesPerKeyword-1 candidates (29
 // observed in production). MaxCandidatesPerKeyword*MaxKeywords is also the
-// item count promptguard's budget gate models for dream-eval
-// (internal/promptguard/budget_gate_test.go, "dream-eval" row, against
-// promptguard.BudgetDreamEval); the gate's declared worst case is the real
-// worst case only while this guard stands.
+// candidate count the dream-eval budget tests render as the worst case
+// (TestDreamEvalPromptStaysInItsBudget, TestDreamEvalBudgetSizesProse, against
+// promptguard.BudgetDreamEval); that worst case is the real one only while
+// this guard stands.
 //
 // seen is mutated: it enters carrying the source block ID and every candidate
 // already collected, and leaves carrying the newly appended ones. Skipped

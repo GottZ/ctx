@@ -50,6 +50,12 @@ const (
 	VerdictSourceShortcut = "shortcut"
 )
 
+// VerdictDetailNotAsked is the key of a pair's detail that says why no model
+// was asked about the pair: its prompt does not fit its budget (#733). Such a
+// pair is in the plan and in the audit, unsure and without an action, but
+// nothing judged it (PairVerdict.NotAsked).
+const VerdictDetailNotAsked = "not_asked"
+
 // VerdictBlock is one side of a verdict pair: the block and the references the
 // verdict reads (GUARD-LLM.md §1: type, category, tags, time, origin, links,
 // neighbours — what a person would need to look up to tell the pair apart).
@@ -494,6 +500,20 @@ type PairVerdict struct {
 	Detail map[string]any
 }
 
+// NotAsked reports whether neither the shortcut nor a model judged the pair:
+// its prompt did not fit its budget (VerdictDetailNotAsked).
+func (p PairVerdict) NotAsked() bool {
+	_, ok := p.Detail[VerdictDetailNotAsked]
+	return ok
+}
+
+// planNotAsked reports whether plan has pairs and none of them was judged
+// (PairVerdict.NotAsked): ApplyVerdict then leaves the block to a person
+// instead of writing it clean.
+func planNotAsked(plan VerdictPlan) bool {
+	return len(plan.Pairs) > 0 && !slices.ContainsFunc(plan.Pairs, func(p PairVerdict) bool { return !p.NotAsked() })
+}
+
 // VerdictState is the part of a block a verdict was given on: a write that
 // finds the block otherwise is stale (ErrVerdictStale) and the block is
 // judged again (review H3/M1 of #635). It is the text and where it stands —
@@ -607,7 +627,11 @@ const verdictMetaSQL = `jsonb_build_object('verdict', $3::text, 'action', $4::te
 //   - otherwise: a pinned topical link N→C for each pair whose action is link
 //     — same scope and both types dream-linkable, the candidate held by a
 //     key-share lock taken without waiting (a candidate held otherwise loses
-//     its link, never the verdict) — and status clean.
+//     its link, never the verdict) — and status clean;
+//   - but a plan none of whose pairs was judged (every pair not asked, its
+//     prompt over its budget, planNotAsked) is no verdict: the block stays
+//     needs_review for a person (applyVerdictNotAsked), never clean (review of
+//     #743: not judged is not clean).
 //
 // The advisory locks of lockVerdictScope come first, then context_blocks in
 // ROW EXCLUSIVE mode (guardBindLockSQL, the lock the writes take anyway,
@@ -706,7 +730,7 @@ func ApplyVerdict(ctx context.Context, pool interface {
 			}
 		}
 		if plan.Archive < 0 {
-			if err := applyVerdictKeep(ctx, tx, set, plan, scope, typeName); err != nil {
+			if err := applyVerdictKept(ctx, tx, set, plan, scope, typeName); err != nil {
 				return err
 			}
 		}
@@ -854,6 +878,41 @@ const verdictLinkSQL = `INSERT INTO context_dream_links AS l
 		created_at = now()
 	WHERE NOT l.pinned AND l.relationship <> 'supersedes'`
 
+// applyVerdictKept writes a plan that keeps N: clean with the links of its
+// pairs (applyVerdictKeep), or, when none of its pairs was judged
+// (planNotAsked), left to a person (applyVerdictNotAsked).
+func applyVerdictKept(ctx context.Context, tx pgx.Tx, set *blocktype.Set, plan VerdictPlan, scope, typeName string) error {
+	if planNotAsked(plan) {
+		return applyVerdictNotAsked(ctx, tx, plan.BlockID)
+	}
+	return applyVerdictKeep(ctx, tx, set, plan, scope, typeName)
+}
+
+// applyVerdictNotAsked leaves N to a person when no pair of its plan was
+// judged (planNotAsked): N stays needs_review with the code no_room
+// (VerdictDeferNoRoom), which exhausts it at once
+// (store.GuardVerdictExhaustedSQL) — the pass does not take it again: while
+// its pairs stay as they are they would not fit their budget on the next
+// pass either, and a change of a candidate does not bring the block back by
+// itself (a person's retry does), so there is no retry to wait for and no
+// loop — and its pause goes. Its attempts and
+// waits stay as they were. It is the state the guard gives a review case
+// when no model judges (guard.verdict = off): needs_review, on the review
+// list (guard-list status=verdict_exhausted lists it, guard-stats counts it),
+// until a person resolves it, guard-resolve retry hands it back, a new text
+// or the next check of the guard batch drops the code. No guard_checked_at
+// is written: the block keeps the batch's flag time, by which the review
+// queue ages it. The pairs' audit rows (ApplyVerdict) say not_asked.
+func applyVerdictNotAsked(ctx context.Context, tx pgx.Tx, blockID string) error {
+	if _, err := tx.Exec(ctx, `UPDATE context_blocks
+			SET metadata = COALESCE(metadata, '{}'::jsonb) - 'guard_verdict_retry_at'
+				|| jsonb_build_object('guard_verdict_deferred', $2::text)
+		WHERE id = $1::uuid`, blockID, string(VerdictDeferNoRoom)); err != nil {
+		return fmt.Errorf("guard: verdict not asked: %w", err)
+	}
+	return nil
+}
+
 // applyVerdictKeep keeps N: links for the pairs that link, status clean.
 func applyVerdictKeep(ctx context.Context, tx pgx.Tx, set *blocktype.Set, plan VerdictPlan, scope, typeName string) error {
 	linkable := func(name string) bool { p, ok := set.Resolve(name); return ok && p.Dream.Linkable }
@@ -867,8 +926,14 @@ func applyVerdictKeep(ctx context.Context, tx pgx.Tx, set *blocktype.Set, plan V
 	}
 	verdict, action, candidate, source := VerdictDistinct, VerdictActionNone, "", VerdictSourceLLM
 	var summary PairVerdict
+	// A pair no model was asked about says nothing about the block: where a
+	// pair was judged, the unasked one stays in the audit but never names the
+	// block's verdict (review of #743; its unsure outranked a judged
+	// distinct). A plan of unasked pairs alone does not get here
+	// (planNotAsked).
+	judged := slices.ContainsFunc(plan.Pairs, func(p PairVerdict) bool { return !p.NotAsked() })
 	for _, p := range plan.Pairs {
-		if summary.Verdict == "" || verdictRank(p.Verdict) > verdictRank(summary.Verdict) {
+		if (!judged || !p.NotAsked()) && (summary.Verdict == "" || verdictRank(p.Verdict) > verdictRank(summary.Verdict)) {
 			summary = p
 		}
 		if p.Action != VerdictActionLink || !linkable(typeName) || !topical(typeName) {
@@ -944,7 +1009,7 @@ func verdictLinkConfidence(p PairVerdict) float64 {
 // verdictDetail is the part of a pair's audit the block's metadata carries.
 func verdictDetail(p PairVerdict) map[string]any {
 	out := map[string]any{"similarity": p.Similarity}
-	for _, k := range []string{"model", "backend", "prompt_id", "prompt_version", "shortcut", "thought"} {
+	for _, k := range []string{"model", "backend", "prompt_id", "prompt_version", "shortcut", "thought", VerdictDetailNotAsked} {
 		if v, ok := p.Detail[k]; ok {
 			out[k] = v
 		}
@@ -1029,6 +1094,11 @@ const (
 	// interactive work while the model answered (issue #673). Written by
 	// PreemptVerdict alone: neither an attempt nor a wait.
 	VerdictDeferPreempted VerdictDeferReason = "preempted"
+	// VerdictDeferNoRoom: no pair of the block could be asked, no pair's
+	// prompt fits its budget (#733). Written by ApplyVerdict alone
+	// (applyVerdictNotAsked), with the pairs' audit: no pause, the block is
+	// exhausted at once and left to a person (review of #743).
+	VerdictDeferNoRoom VerdictDeferReason = store.GuardVerdictDeferNoRoom
 )
 
 // DeferVerdict leaves a block waiting and pauses it (review M5): the model
