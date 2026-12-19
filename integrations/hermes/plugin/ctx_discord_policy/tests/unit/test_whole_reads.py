@@ -87,7 +87,12 @@ def test_the_large_state_hermes_keeps_passes_up_to_its_bound(world, where):
 
 @pytest.mark.parametrize("where", ["cache/a_cache_of_a_later_release", "bot-desktop/env", "log_hash_salt",
                                    "a_file_of_a_later_release", "logs/agent.log", "logs/errors.log",
-                                   "cache/scratch/.last_prune"])
+                                   "cache/scratch/.last_prune",
+                                   # the folders the gateway touches in a member's dispatch (the class review of 4.2.6),
+                                   # by a name no list holds
+                                   "runtime/a_file_of_a_later_release", "state/a_file_of_a_later_release",
+                                   "backups/config/config.yaml.next.20261219-090000",
+                                   "sessions/20261219_000000_0123abcd.jsonl", "rate_limits/another_provider.json"])
 def test_a_fifo_or_device_among_hermes_state_is_named_by_any_name(world, where):
     """Hermes opens files at the top of the home, in ``cache/`` and ``bot-desktop/`` by names that change from release
     to release, and writes the logs of a member's turn and its scratch marker by name (a FIFO holds a writer as it
@@ -811,3 +816,19 @@ def test_the_looks_work_on_key_hashes_is_bounded_by_the_values_it_may_count(worl
     path.write_text(doc * (400_000 // len(doc)), encoding="utf-8")
     assert [named for named, _what in hermes_api.home_unreadable(home)] == [path]
     assert len(calls) <= 2 * (hermes_api.HOME_VALUES + hermes_api.HOME_LOOK_VALUES), len(calls)
+
+
+def test_a_busy_profile_with_many_entries_in_the_swept_folders_passes_and_a_bound_holds(world, monkeypatch):
+    """The folders the look lists only to sweep them by kind (``sessions/``, ``logs/``, ``runtime/``, ...) hold what a
+    busy profile piles up: 12 000 old session transcripts in ``sessions/`` (Hermes' layout where its session database
+    cannot be opened) pass, beside the home's own budget of 10 000 entries; past the sweep's own bound the folder is
+    named, with its remedy. Red before the swept folders had their own budget: too many entries."""
+    home = world.home("members")
+    (home / "sessions").mkdir(exist_ok=True)
+    for number in range(12_000):
+        (home / "sessions" / f"2026121{number % 10}_{number:06d}.jsonl").touch()
+    assert hermes_api.home_unreadable(home) == []
+    monkeypatch.setattr(hermes_api, "SWEPT_ENTRIES", 11_000)
+    found = hermes_api.home_unreadable(home)
+    assert found == [(home / "sessions", hermes_api.SWEPT_MANY)], found
+    assert "remove old entries" in restricted._blocked_text(home / "sessions", hermes_api.SWEPT_MANY, "")

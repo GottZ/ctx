@@ -28,7 +28,9 @@ slower than linear, and more costs of what it passed; the bullets marked *(class
   folder the look does not sweep or a file it does not name. The rule is the folder: `runtime/`, `state/`,
   `backups/config/` (the gateway writes its next good copy there by a name of the clock), and, for what Hermes reads
   only after its session database failed or with the Nous provider, `sessions/`, `pending_messages/` and
-  `rate_limits/` are swept like `cache/`; the files the gateway reads whole there and beside them are bounded in size
+  `rate_limits/` are swept like `cache/` (the folders the look lists only to sweep them take from a budget of their
+  own, 100 000 entries, so a busy profile's old session transcripts and logs are no finding); the files the gateway
+  reads whole there and beside them are bounded in size
   (`log_hash_salt`, `ESTOP`, `cache/left-core-notices.jsonl`, which the first build took for a log it only appends to,
   the legacy session index, the Nous rate-limit state, every file of `pending_messages/`, `skills/SKILL.md`, which
   Hermes opens by name also where `skills/` cannot be listed), and the session database and its WAL in kind. An end to

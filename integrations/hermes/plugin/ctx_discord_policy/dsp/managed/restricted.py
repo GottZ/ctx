@@ -547,6 +547,11 @@ def _blocked_text_of(path: Path, what: str, reading: str) -> str:
                 f"walk them without a bound of their own when they read the profile's home{reading}, so the profile "
                 "cannot be checked; take out what a member profile does not need (its skills are disabled for members "
                 "anyway)")
+    if what == hermes_api.SWEPT_MANY:
+        return (f"{shown} is where the folders of Hermes' own state the check sweeps (runtime/, state/, sessions/, "
+                f"logs/, backups/config/, ...) pass {hermes_api.SWEPT_ENTRIES} entries together: the check looks at "
+                f"each before members' messages, so the profile cannot be checked{reading}; remove old entries (old "
+                "session transcripts, rotated logs, old copies of config.yaml)")
     if what == hermes_api.TOO_DEEP:
         return (f"{shown} holds folders more than {hermes_api.HOME_DEPTH} deep (links followed): Hermes' skill finder "
                 f"and the check walk them without a bound of their own when they read the profile's home{reading}, so "

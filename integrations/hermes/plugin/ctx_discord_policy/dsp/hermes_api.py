@@ -852,6 +852,7 @@ SKILL_INDEX_FILES = ("SKILL.md", "DESCRIPTION.md")
 # What :func:`home_unreadable` says beside the kind of a file that is no regular file.
 UNLISTED = "a folder the check cannot list"     # a folder of LEFT_CORE_FOLDERS
 TOO_MANY = "too many entries"                   # more than HOME_ENTRIES
+SWEPT_MANY = "too many entries to sweep"        # the folders swept only by kind, more than SWEPT_ENTRIES together
 TOO_DEEP = "too deep"                           # a folder more than HOME_DEPTH below skills/
 LOOP = "a loop of links"                        # a link under skills/ to a folder it is in
 TOO_LARGE = "too large"                         # a file Hermes reads whole, larger than SMALL_FILE_LIMIT
@@ -884,15 +885,16 @@ class HomeTooLarge(RuntimeError):
 
 
 class _Budget:
-    """The entries a look at one home may still list (:data:`HOME_ENTRIES`)."""
+    """The entries a look at one home may still list (:data:`HOME_ENTRIES`, or ``left``), and the finding past them."""
 
-    def __init__(self) -> None:
-        self.left = HOME_ENTRIES
+    def __init__(self, left: Optional[int] = None, what: str = TOO_MANY) -> None:
+        self.left = HOME_ENTRIES if left is None else left
+        self.what = what
 
     def take(self, top: Path) -> None:
         self.left -= 1
         if self.left < 0:
-            raise HomeTooLarge(top, TOO_MANY)
+            raise HomeTooLarge(top, self.what)
 
 
 def _listing(folder: Path, budget: _Budget, top: Path) -> list[tuple[str, bool]]:
@@ -1045,6 +1047,12 @@ STATE_FOLDERS = ("cache", "bot-desktop", "telemetry/shared_metrics", "logs", "ca
 # 1.0.6 and 0.23.2). A regular file is all the kind there can tell, so the look asks the lock itself, without waiting
 # (:func:`_held`). The contract test records every blocking lock of the dispatch and fails on one not named here.
 LOCKED_FILES = ("runtime/active_sessions.lock",)
+# Entries of the folders the look lists only to sweep them by kind (STATE_FOLDERS but STATE_WHOLE_FOLDERS), together:
+# Hermes keeps state there that grows with a busy profile (``sessions/``: a transcript per session where the session
+# database cannot be opened, the legacy layout; ``logs/``, ``backups/config/``), so they do not take from
+# HOME_ENTRIES, and a profile of many sessions is no finding; a stat of each costs about a microsecond, at the check
+# and in the runtime hook's signature (which lists the first HOME_ENTRIES of each folder).
+SWEPT_ENTRIES = 100_000
 
 # YAML Hermes reads from a profile's home in a member's routed turn beside config.yaml, the manifests and the skills'
 # frontmatter (the fremd review of 4.2.5, executed on main, 1.0.6 and 0.23.2: 1 153 bytes of aliases in
@@ -1124,8 +1132,11 @@ def _state_paths(home: Path, budget: _Budget, top: list[tuple[str, bool]]) -> tu
     each entry of ``cache/`` that is no folder (:data:`STATE_WHOLE_FOLDERS`); ``top``: the listing of the home, each
     further entry listed taken from ``budget``."""
     listed = {"": top}
+    swept = _Budget(SWEPT_ENTRIES, SWEPT_MANY)
     for folder in STATE_FOLDERS:
-        listed[folder] = _listing(home / folder, budget, home / folder)
+        # a folder whose files are named (cache/, pending_messages/) takes from the home's budget; one the look lists
+        # only to sweep it by kind from its own, larger one (old session transcripts and logs pile up there)
+        listed[folder] = _listing(home / folder, budget if folder in STATE_WHOLE_FOLDERS else swept, home / folder)
     named = [home / name for name in STATE_FILES + tuple(STATE_LIMITS) + STATE_PAGED + LOCKED_FILES]
     found = sorted([home / folder / name for folder in STATE_JSON_FOLDERS for name, is_dir in listed.get(folder, ())
                     if not is_dir and name.lower().endswith(".json")]
