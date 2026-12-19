@@ -494,17 +494,31 @@ def test_text_and_key_paths_of_real_size_pass(world):
     assert hermes_api.home_unreadable(home) == []
 
 
+@pytest.mark.parametrize("encode", ["utf-8", "utf-16", "a NUL inside each reference"])
 @pytest.mark.parametrize("name", [".env", ".op.env"])
-def test_a_dotenv_whose_values_grow_with_their_references_is_named(world, name):
+def test_a_dotenv_whose_values_grow_with_their_references_is_named(world, name, encode):
     """The independent review of 4.2.6, fourth round (executed on main): Hermes fills in ``${NAME}`` in each value of a
     profile's ``.env`` from the lines before it, each time it reads the file; 2 498 bytes whose lines each named the one
     before ten times grew to 10^9 characters, took the check 16 to 21 s and 1.2 GB, and one line more ended it out of
     memory. The look bounds what the values grow to, without building them. Red on 4.2.5: no finding."""
     home = world.home("members")
     path = home / name
-    path.write_text("ANTHROPIC_API_KEY=" + "a" * 1000 + "\n"
-                    + "".join("ANTHROPIC_API_KEY=" + "${ANTHROPIC_API_KEY}" * 10 + "\n" for _ in range(6)),
-                    encoding="utf-8")
+    reference = "$\x00{ANTHROPIC_API_KEY}" if encode.startswith("a NUL") else "${ANTHROPIC_API_KEY}"
+    text = ("ANTHROPIC_API_KEY=" + "a" * 1000 + "\n"
+            + "".join("ANTHROPIC_API_KEY=" + reference * 10 + "\n" for _ in range(6)))
+    path.write_bytes(text.encode("utf-16" if encode == "utf-16" else "utf-8"))
+    found = hermes_api.home_unreadable(home)
+    assert [named for named, _what in found] == [path], found        # on 4.2.5: []
+    assert found[0][1] == hermes_api.GROWS
+
+
+def test_references_of_config_yaml_behind_an_anchor_count_each_time_they_stand(world):
+    """The fifth round (executed on main): behind a YAML anchor, 900 references passed a count of the text, and
+    Hermes fills in each where it stands. Red on 4.2.5: no finding."""
+    home = world.home("members")
+    path = home / "config.yaml"
+    path.write_text(path.read_text(encoding="utf-8") + "x_ref: &r '${A}'\nx_refs: [" + ", ".join(["*r"] * 20)
+                    + "]\n", encoding="utf-8")
     found = hermes_api.home_unreadable(home)
     assert [named for named, _what in found] == [path], found        # on 4.2.5: []
     assert found[0][1] == hermes_api.GROWS

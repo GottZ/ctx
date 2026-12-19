@@ -224,3 +224,42 @@ def test_red_what_hermes_readers_build_from_yaml_the_look_passes_is_bounded(api,
     finally:
         tracemalloc.stop()
     assert peak <= 16 << 20, peak
+
+
+def _dotenv_chain(form: str) -> bytes:
+    """A ``.env`` whose lines each name the line before ten times, written as ``form``."""
+    head = "ANTHROPIC_API_KEY=" + "a" * 1000 + "\n"
+    if form == "on one line each":
+        body = "".join("ANTHROPIC_API_KEY=" + "${ANTHROPIC_API_KEY}" * 10 + "\n" for _ in range(6))
+    elif form == "a quoted value over two lines":
+        body = "".join('ANTHROPIC_API_KEY="\n' + "${ANTHROPIC_API_KEY}" * 10 + '"\n' for _ in range(6))
+    elif form == "a NUL inside each reference":
+        body = "".join("ANTHROPIC_API_KEY=" + "$\x00{ANTHROPIC_API_KEY}" * 10 + "\n" for _ in range(6))
+    else:
+        return (head + "".join("ANTHROPIC_API_KEY=" + "${ANTHROPIC_API_KEY}" * 10 + "\n" for _ in range(6))
+                ).encode("utf-16")
+    return (head + body).encode("utf-8")
+
+
+@pytest.mark.parametrize("form", ["on one line each", "a quoted value over two lines", "a NUL inside each reference",
+                                  "UTF-16"])
+def test_red_a_dotenv_whose_values_grow_as_hermes_fills_them_in_is_named(api, tmp_path, form):
+    """The independent review of 4.2.6, fourth and fifth rounds (executed on main): Hermes fills in ``${NAME}`` in each
+    value of a profile's ``.env`` from the lines before it, also when the check asks it about the home; a chain of ten
+    references a line grew 2.5 KB to 10^9 characters (the check 16 to 21 s and 1.2 GB, a turn at its 6 GB cap). Hermes
+    reads the file with its own decoder and parser: a quoted value over two lines, a NUL dropped and UTF-16 hid the
+    chain from a reading line by line. Hermes' own reading of the file grows that far, and the look names it in every
+    form; a reference in a comment, which Hermes' parser drops, is none. Red on 4.2.5: no finding."""
+    home = tmp_path / "members"
+    home.mkdir()
+    (home / ".env").write_bytes(_dotenv_chain(form))
+    try:
+        from hermes_cli.dotenv_parser import decode_dotenv_bytes, parse_dotenv_text
+    except ImportError:
+        pass
+    else:
+        values = dict(parse_dotenv_text(decode_dotenv_bytes((home / ".env").read_bytes())))
+        assert values["ANTHROPIC_API_KEY"].count("${ANTHROPIC_API_KEY}") == 10     # as Hermes reads it
+    assert [path.name for path, _what in api.home_unreadable(home)] == [".env"]
+    (home / ".env").write_text("A=x # " + "${B}" * 9 + "\n", encoding="utf-8")
+    assert api.home_unreadable(home) == []

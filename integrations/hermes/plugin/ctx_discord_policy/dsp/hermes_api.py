@@ -1200,29 +1200,69 @@ _ENV_LINE = re.compile(r"\s*(?:export\s+)?([^=\s#]+)\s*=(.*)")
 def _dotenv_grows(home: Path) -> list[tuple[Path, str]]:
     """``[(path, GROWS)]`` for the first of ``.env`` and ``.op.env`` of ``home`` whose values, their references filled
     in as Hermes fills them in, can grow beyond :data:`HOME_ENV_VALUE` one or :data:`HOME_ENV_TEXT` together; ``[]``
-    else (and for a file that is not there or cannot be read: other findings name that)."""
+    else (and for a file that is not there or cannot be read: other findings name that). Read as Hermes reads it
+    (:func:`_dotenv_readings`: its decoder and its parser, multi-line values, a NUL dropped, UTF-16; the independent
+    review of 4.2.6, fifth round, executed on main: each of these hid a chain from a line-by-line reading)."""
     for name in (".env", ".op.env"):
         path = Path(home) / name
         try:
-            text = _hermes_text(read_small(path), errors="replace") or ""
+            raw = read_small(path)
         except (OSError, ValueError):
             continue
-        longest: dict[str, int] = {}
-        total = 0
-        for line in text.split("\n"):
-            match = _ENV_LINE.match(line)
-            if match is None:
-                continue
-            key, value = match.group(1).strip("'\""), match.group(2)
-            grown = len(value)
-            for ref in _ENV_REFERENCE.finditer(value):
-                grown += max(longest.get(ref.group(1).strip(), HOME_ENV_REF), len(ref.group(2) or "")) \
-                    - len(ref.group(0))
-            longest[key] = max(longest.get(key, 0), grown)
-            total += grown
-            if grown > HOME_ENV_VALUE or total > HOME_ENV_TEXT:
-                return [(path, GROWS)]
+        for assignments in _dotenv_readings(raw):
+            longest: dict[str, int] = {}
+            total = 0
+            for key, value in assignments:
+                if value is None:
+                    continue
+                grown = len(value)
+                for ref_name, default, token in _dotenv_references(value):
+                    grown += max(longest.get(ref_name, HOME_ENV_REF), len(default or "")) - len(token)
+                longest[key] = max(longest.get(key, 0), grown)
+                total += grown
+                if grown > HOME_ENV_VALUE or total > HOME_ENV_TEXT:
+                    return [(path, GROWS)]
     return []
+
+
+def _dotenv_readings(raw: bytes) -> list[list[tuple[str, Optional[str]]]]:
+    """The assignments of a ``.env`` file's ``raw`` bytes as each of Hermes' readings takes them, uninterpolated: its
+    decoder (``hermes_cli.dotenv_parser.decode_dotenv_bytes``, 1.0.4 and newer: UTF-16, a NUL dropped) or the same
+    rules here, then its parser (``parse_dotenv_text``) or python-dotenv's (0.23.2), which take a quoted value over
+    several lines. Without either parser (the plugin's unit tests) each line ``NAME=value``."""
+    texts = []
+    try:
+        from hermes_cli.dotenv_parser import decode_dotenv_bytes
+        texts.append(decode_dotenv_bytes(raw))
+    except Exception:  # noqa: BLE001 -- an older Hermes: the same rules below
+        pass
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        texts.append(raw.decode("utf-16", errors="replace"))
+    texts.append(raw.decode("utf-8", errors="replace").lstrip("\ufeff").replace("\x00", ""))
+    readings: list[list[tuple[str, Optional[str]]]] = []
+    for text in dict.fromkeys(texts):
+        parsed = None
+        try:
+            from hermes_cli.dotenv_parser import parse_dotenv_text
+            parsed = list(parse_dotenv_text(text))
+        except Exception:  # noqa: BLE001 -- an older Hermes, or none
+            try:
+                import io
+
+                from dotenv.parser import parse_stream
+                parsed = [(b.key, b.value) for b in parse_stream(io.StringIO(text)) if b.key is not None]
+            except Exception:  # noqa: BLE001 -- no python-dotenv (the unit tests)
+                parsed = None
+        if parsed is None:
+            parsed = [(m.group(1).strip("'\""), m.group(2)) for m in map(_ENV_LINE.match, text.split("\n")) if m]
+        readings.append(parsed)
+    return readings
+
+
+def _dotenv_references(value: str) -> list[tuple[str, Optional[str], str]]:
+    """``(name, default, the reference as written)`` of each reference in a raw ``.env`` value, as python-dotenv
+    finds them (``dotenv.variables.parse_variables``, the parser Hermes fills them in with), else by its pattern."""
+    return [(m.group(1).strip(), m.group(2), m.group(0)) for m in _ENV_REFERENCE.finditer(value)]
 
 
 def skill_roots_unreadable(home: Path) -> list[tuple[Path, str]]:
@@ -1408,8 +1448,6 @@ def _beyond(paths: list[Path], whole: Any, config: Optional[Path], plugins: Opti
         parsed += len(text)
         if parsed > HOME_YAML_BYTES:
             return [(path, TOO_MUCH)]
-        if path == config and home is not None and len(_ENV_REFERENCE_ANY.findall(text)) > HOME_CONFIG_REFS:
-            return [(path, GROWS)]
         each_turn = path == config or (home is not None and _home_yaml_file(home, path)
                                        and not any(path.parent == home / folder for folder in CONFIG_COPIES))
         if each_turn:
@@ -1417,9 +1455,12 @@ def _beyond(paths: list[Path], whole: Any, config: Optional[Path], plugins: Opti
             if turn_bytes > HOME_TURN_BYTES:
                 return [(path, TOO_MUCH)]
         values: list[int] = []
-        what = _yaml_shape(text, values)
+        references: list[int] = []
+        what = _yaml_shape(text, values, references)
         if what is not None:
             return [(path, what)]
+        if path == config and home is not None and max(references, default=0) > HOME_CONFIG_REFS:
+            return [(path, GROWS)]
         if path == config and home is not None and max(values, default=0) > HOME_CONFIG_VALUES:
             return [(path, CONFIG_VALUES)]
         if each_turn:
@@ -1463,7 +1504,7 @@ def _yaml_parsers() -> list[tuple[str, Any]]:
         + [("pure", lambda text: parse(text, True))]
 
 
-def _yaml_shape(text: str, values: Optional[list[int]] = None) -> Optional[str]:
+def _yaml_shape(text: str, values: Optional[list[int]] = None, references: Optional[list[int]] = None) -> Optional[str]:
     """:data:`TOO_NESTED` when a collection of the YAML ``text`` is nested deeper than :data:`HOME_YAML_DEPTH`,
     :data:`TOO_MANY_VALUES` when a document holds more than :data:`HOME_VALUES` values once what its aliases repeat is
     counted each time it stands (each mapping, list, key and item counts), or holds itself (an alias inside its own
@@ -1480,7 +1521,7 @@ def _yaml_shape(text: str, values: Optional[list[int]] = None) -> Optional[str]:
         # reads the text as Hermes hands it over.
         source = text if name == "C" else _NOT_PRINTABLE.sub(" ", text)
         try:
-            what = _shape_of(parse(source), values)
+            what = _shape_of(parse(source), values, references)
         except Exception:
             continue
         read = True
@@ -1494,18 +1535,20 @@ def _yaml_shape(text: str, values: Optional[list[int]] = None) -> Optional[str]:
     return TOO_NESTED if opening > 10 * HOME_YAML_DEPTH else None
 
 
-def _shape_of(events: Iterable[Any], counted: Optional[list[int]] = None) -> Optional[str]:
+def _shape_of(events: Iterable[Any], counted: Optional[list[int]] = None,
+              referenced: Optional[list[int]] = None) -> Optional[str]:
     """:func:`_yaml_shape` of one parser's ``events``; raises where the parser does (what it counted until then was
     within the bounds). ``counted``: where the values of all its documents together go, also those read before the
     parser stopped at an error or the count stopped at a bound (Hermes' loader reads them each time too: the
     independent review of 4.2.6, a status phrase file without its closing bracket cost a turn 3 s and counted 0).
     Keys that Hermes' loader would put into one dict with one hash are counted too (:func:`_key_hash`,
     :data:`COLLIDES`), and so are the text a document grows to with its aliases written out and the keys along each path
-    (:data:`EXPANDS`)."""
-    anchors: dict[Any, tuple[int, int]] = {}     # anchor -> (values, characters), aliases written out
-    # [values, anchor, mapping?, a key comes next?, characters, characters of the keys above, of the last key]
+    (:data:`EXPANDS`). ``referenced``: where the ``${...}`` references of all its documents go, aliases written out (the
+    independent review of 4.2.6, fifth round: behind an anchor, 900 references passed a count of the text)."""
+    anchors: dict[Any, tuple[int, int, int]] = {}    # anchor -> (values, characters, references), aliases written out
+    # [values, anchor, mapping?, a key comes next?, characters, characters of the keys above, of the last key, references]
     stack: list[list[Any]] = []
-    total = seen = text = 0          # values and characters of the open document; values of all documents
+    total = seen = text = refs = 0   # values and characters of the open document; values, references of all documents
     hashes: dict[int, int] = {}      # hash of a key that is a number -> how often, in the open document (aliases too)
     anchored: dict[Any, dict[int, int]] = {}     # those of an anchored collection, for its aliases
     complex_keys = 0                 # keys that are collections or aliases, in the open document
@@ -1524,15 +1567,16 @@ def _shape_of(events: Iterable[Any], counted: Optional[list[int]] = None) -> Opt
                 anchor = getattr(event, "anchor", None)
                 if anchor is not None:
                     anchored[anchor] = {}
-                stack.append([1, anchor, kind == "MappingStartEvent", True, 2, above, 0])
+                stack.append([1, anchor, kind == "MappingStartEvent", True, 2, above, 0, 0])
                 seen += 1
                 continue
             if kind in ("MappingEndEvent", "SequenceEndEvent"):
-                size, anchor, _mapping, _key_next, chars, _above, _last = stack.pop()
+                size, anchor, _mapping, _key_next, chars, _above, _last, found = stack.pop()
                 keyed = bool(stack) and stack[-1][2] and stack[-1][3]   # the closed collection was a key there
             elif kind == "ScalarEvent":
                 value = getattr(event, "value", "")
                 size, anchor, chars = 1, getattr(event, "anchor", None), len(value) + 2 if isinstance(value, str) else 2
+                found = len(_ENV_REFERENCE_ANY.findall(value)) if isinstance(value, str) and "${" in value else 0
                 seen += 1
                 if _costly(event):
                     return TOO_COSTLY
@@ -1542,7 +1586,7 @@ def _shape_of(events: Iterable[Any], counted: Optional[list[int]] = None) -> Opt
                 name = getattr(event, "anchor", None)
                 if any(frame[1] is not None and frame[1] == name for frame in stack):
                     return TOO_MANY_VALUES       # an alias inside its own anchor: expands without end
-                (size, chars), anchor = anchors.get(name, (1, 2)), None
+                (size, chars, found), anchor = anchors.get(name, (1, 2, 0)), None
                 seen += size
                 if keyed:
                     complex_keys += 1
@@ -1564,10 +1608,11 @@ def _shape_of(events: Iterable[Any], counted: Optional[list[int]] = None) -> Opt
             if stack and stack[-1][2]:
                 stack[-1][3] = not stack[-1][3]  # key, value, key, ...
             if anchor is not None:
-                anchors[anchor] = (size, chars)
+                anchors[anchor] = (size, chars, found)
             if stack:
                 stack[-1][0] += size
                 stack[-1][4] += chars
+                stack[-1][7] += found
                 if stack[-1][0] > HOME_VALUES:
                     return TOO_MANY_VALUES
                 if stack[-1][4] > HOME_TEXT:
@@ -1575,6 +1620,7 @@ def _shape_of(events: Iterable[Any], counted: Optional[list[int]] = None) -> Opt
             else:
                 total += size
                 text += chars
+                refs += found
                 if total > HOME_VALUES:
                     return TOO_MANY_VALUES
                 if text > HOME_TEXT:
@@ -1583,6 +1629,8 @@ def _shape_of(events: Iterable[Any], counted: Optional[list[int]] = None) -> Opt
     finally:
         if counted is not None:
             counted.append(seen)
+        if referenced is not None:
+            referenced.append(refs)
 
 
 # Hermes' readers build text from what they load: the status phrases of a turn with ``str()`` of each item, the

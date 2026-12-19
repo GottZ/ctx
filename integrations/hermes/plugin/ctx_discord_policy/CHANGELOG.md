@@ -77,9 +77,11 @@ what happened (#738, points 3, 4, 8, 9 and 10).
   from the lines before it, each time it reads the file, also when the check asks Hermes about the home: 2 498 bytes
   whose lines each named the one before ten times grew to 10^9 characters, took the check 16 to 21 s and 1.2 GB, and
   one line more ended it out of memory (the independent review, fourth round, main). The look bounds what the values
-  grow to without building them (256 KiB a value, 1 MiB together; a name the file does not set counted as 32 KiB), and
-  `config.yaml`, whose references Hermes fills in from them at every load, may hold 16 references (homes in use: no
-  reference in a `.env`, at most 2 in a `config.yaml`).
+  grow to without building them (256 KiB a value, 1 MiB together; a name the file does not set counted as 32 KiB),
+  reading the file with Hermes' own decoder and parser (a quoted value over two lines, a NUL dropped and UTF-16 hid
+  such a chain from a reading line by line, the fifth round), and `config.yaml`, whose references Hermes fills in
+  from them at every load, may hold 16 references, each counted where an alias repeats it (homes in use: no reference
+  in a `.env`, at most 2 in a `config.yaml`).
 - **The check itself is bounded in time.** It reads all YAML of the home with both parsers before members' messages:
   good copies of many documents took it 106 s (the review). The YAML it reads may hold 512 KiB (4 MiB before; homes in
   use held 43 to 139 KB) and 25 000 values together (homes in use: 2 700 to 7 900); within one check it is read once,
