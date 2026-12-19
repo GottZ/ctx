@@ -181,7 +181,9 @@ def test_every_file_hermes_opens_in_the_whole_check_is_one_the_check_bounds_in_s
     inside = sorted({str(Path(p).relative_to(home)) for p in opened if Path(p).is_relative_to(home)
                      and Path(p).relative_to(home).parts[0] not in ("backups", "ctx_discord_policy")
                      and Path(p).is_file()})
-    unbounded = [p for p in inside if p != "auth.lock" and not hermes_api.read_whole(home, home / p)]
+    # auth.lock and the locks the look asks (hermes_api.LOCKED_FILES) are opened and never read
+    unbounded = [p for p in inside if p != "auth.lock" and p not in hermes_api.LOCKED_FILES
+                 and not hermes_api.read_whole(home, home / p)]
     hermes.write_report("whole-check-read", {"opened": inside, "unbounded": unbounded})
     assert {".env", "auth.json", "skills/notes/SKILL.md"} <= set(inside), inside       # the hook saw Hermes read
     assert not unbounded, unbounded
