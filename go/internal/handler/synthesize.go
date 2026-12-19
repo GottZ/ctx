@@ -14,6 +14,7 @@ import (
 	"github.com/GottZ/ctx/internal/dispatch"
 	"github.com/GottZ/ctx/internal/dream"
 	"github.com/GottZ/ctx/internal/llm"
+	"github.com/GottZ/ctx/internal/settings"
 	"github.com/GottZ/ctx/internal/store"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -51,8 +52,9 @@ type SynthesizeHandler struct {
 }
 
 // NewSynthesizeHandler wires the daily-synthesis trigger handler. The LLM
-// call chains over the pool's digest role at constant internal (G28/E6) —
-// the same gate as the scheduler's 03:00 iteration. Without this explicit
+// call chains over the pool's digest role at internal (G28/E6) raised to the
+// scope's floor (issue #750) — the same gate as the scheduler's 03:00
+// iteration. Without this explicit
 // pool wiring the handler would re-attach to an env tuple on the next
 // signature break and become a permanent Chain() bypass (gaming toggle and
 // trust gate dead on this path — design 03 P4 step). admitter is the ONE
@@ -117,9 +119,10 @@ func (h *SynthesizeHandler) dailyAdmission() llm.Admission {
 	}
 }
 
-// dailyRouter builds the per-request dream router. Digest needs no scope
-// floor — the role gates at constant internal, block contents never enter the
-// prompt (E6). The API path classifies interactive (a human waits
+// dailyRouter builds the per-request dream router. Block contents never enter
+// the prompt (E6), titles and categories do: the role gates at internal
+// raised to the scope's floor, which HandleDaily sets on the router
+// (dailyFloor, issue #750). The API path classifies interactive (a human waits
 // synchronously — E-U2); the 03:00 scheduler path binds background through
 // the same GenerateDailyReport. The report language is read HERE, per
 // request, not captured at wiring time: dream.language is mut:"hot", and the
@@ -205,6 +208,24 @@ func writeLogBoundaryRefusal(boundary time.Time) string {
 		boundary.UTC().Format(time.RFC3339))
 }
 
+// dailyFloor is the floor the report's chain takes for scope, the caller's
+// home scope (issue #750): the floor of the caller's configuration raised by
+// the floor the tenant that owns scope sets, its rows at every one of its
+// scopes folded in (settings.OwnerFloor, the rule of the query path; the
+// 03:00 run takes the same fold through the scheduler's tenantRouter). An
+// error leaves the request no floor to apply, and HandleDaily sends nothing.
+// A handler without config wiring applies none (unit tests).
+func (h *SynthesizeHandler) dailyFloor(ctx context.Context, scope string) (func(backends.Sensitivity, string) backends.Sensitivity, error) {
+	if h.cfg == nil {
+		return nil, nil
+	}
+	f, err := settings.OwnerFloor(ctx, h.pool, h.cfg, h.cfg.SnapshotForRequest(ctx).Pool.ScopeSensitivityFloor, []string{scope})
+	if err != nil {
+		return nil, err
+	}
+	return f.Apply, nil
+}
+
 // devmode is the caller tenant's resolved tenant.devmode (C6-C). Nil-safe like
 // reportLanguage: a handler without config wiring seals.
 func (h *SynthesizeHandler) devmode(ctx context.Context) bool {
@@ -283,9 +304,15 @@ func (h *SynthesizeHandler) HandleDaily(w http.ResponseWriter, r *http.Request) 
 	}
 
 	router := h.dailyRouter(ctx)
+	floor, err := h.dailyFloor(ctx, scope)
+	if err != nil {
+		logRequestError(ctx, "synthesize: daily: sensitivity floor unreadable", "request_id", requestID, "scope", scope, "error", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "sensitivity floor unreadable; synthesis refused"})
+		return
+	}
+	router.Floor = floor
 
 	var blockID string
-	var err error
 	if day.IsZero() {
 		blockID, err = dream.GenerateDailyReport(ctx, h.pool, router, scope)
 	} else {

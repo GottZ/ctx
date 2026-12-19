@@ -15,6 +15,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -195,7 +196,16 @@ type Executor struct {
 	// Unset (nil, false), ctx_search binds no exclusion, as before the key.
 	searchTypes         *blocktype.Set
 	leaveOutNeverRanked bool
+	// floor is the sensitivity floor of the scopes of a result's blocks
+	// (WithFloor, issue #750); nil applies none (an unwired executor).
+	floor FloorFunc
 }
+
+// FloorFunc resolves the sensitivity floor of scopes, the scopes of the
+// blocks one tool result carries: the floor applies to a block's stored
+// level and its scope (config.ScopeFloor.Apply). An error leaves no floor to
+// apply; the result then counts as credentials.
+type FloorFunc func(ctx context.Context, scopes []string) (func(backends.Sensitivity, string) backends.Sensitivity, error)
 
 // NewExecutor builds the tool executor. maxContentWindow <= 0 falls back to 8000.
 func NewExecutor(pool *pgxpool.Pool, query QueryRunner, maxContentWindow int) *Executor {
@@ -219,6 +229,18 @@ func (ex *Executor) WithStage(stage StageRunner) *Executor {
 func (ex *Executor) WithSearchTypes(set *blocktype.Set, leaveOutNeverRanked bool) *Executor {
 	ex.searchTypes = set
 	ex.leaveOutNeverRanked = leaveOutNeverRanked
+	return ex
+}
+
+// WithFloor hands the executor the floor of the scopes a result's blocks are
+// of (issue #750): a tool result's sensitivity, which raises the session's
+// level and with it the chat chain of the next model call, is then each
+// block's stored level raised to its scope's floor, not the stored level
+// alone. The handler resolves it the way the query path resolves a
+// candidate's (the caller's floor and the floor of the tenant that owns the
+// scope, its rows at every one of its scopes folded in).
+func (ex *Executor) WithFloor(f FloorFunc) *Executor {
+	ex.floor = f
 	return ex
 }
 
@@ -474,10 +496,12 @@ func (ex *Executor) runRecent(ctx context.Context, readScopes []string, raw json
 	}
 }
 
-// annotate folds max(sensitivity) over the blocks a result carries. No blocks
-// (empty result, error) → public (nothing to protect). A block whose row went
-// missing between retrieval and lookup → credentials, fail-closed (a real block
-// we could not classify, §2.3a); a lookup error → credentials for the whole set.
+// annotate folds max(sensitivity) over the blocks a result carries, each
+// raised to its scope's floor (ex.floor, issue #750). No blocks (empty
+// result, error) → public (nothing to protect). A block whose row went
+// missing between retrieval and lookup → credentials, fail-closed (a real
+// block we could not classify, §2.3a); a lookup error, or a floor that cannot
+// be read → credentials for the whole set.
 func (ex *Executor) annotate(ctx context.Context, ids []string) backends.Sensitivity {
 	if len(ids) == 0 {
 		return backends.SensPublic
@@ -486,15 +510,44 @@ func (ex *Executor) annotate(ctx context.Context, ids []string) backends.Sensiti
 	if err != nil {
 		return backends.SensCredentials
 	}
+	apply := func(s backends.Sensitivity, _ string) backends.Sensitivity { return s }
+	if ex.floor != nil {
+		scopes := make([]string, 0, 2)
+		for _, bs := range m {
+			if !slices.Contains(scopes, bs.Scope) {
+				scopes = append(scopes, bs.Scope)
+			}
+		}
+		f, err := ex.floor(ctx, scopes)
+		if err != nil {
+			return backends.SensCredentials
+		}
+		apply = f
+	}
 	senses := make([]backends.Sensitivity, 0, len(ids))
 	for _, id := range ids {
 		if bs, ok := m[id]; ok {
-			senses = append(senses, bs.Sensitivity)
+			senses = append(senses, apply(bs.Sensitivity, bs.Scope))
 		} else {
 			senses = append(senses, backends.SensCredentials)
 		}
 	}
 	return backends.MaxSensitivity(senses...)
+}
+
+// floored is s raised to scope's floor (ex.floor, issue #750): the level of a
+// staged update's card, which carries the target block's title, category and
+// scope. Credentials when the floor cannot be read; s as it is on an executor
+// without a floor.
+func (ex *Executor) floored(ctx context.Context, s backends.Sensitivity, scope string) backends.Sensitivity {
+	if ex.floor == nil {
+		return s
+	}
+	f, err := ex.floor(ctx, []string{scope})
+	if err != nil {
+		return backends.SensCredentials
+	}
+	return f(s, scope)
 }
 
 // windowContent returns the rune-safe content window starting at offset, the
@@ -661,9 +714,10 @@ func (ex *Executor) runStore(ctx context.Context, raw json.RawMessage) ToolOutco
 // executes one. Field pointers keep the omit-vs-clear distinction the staged
 // form hash-binds (update_fields list); the TOCTOU pin is captured by the
 // stage runner. The outcome sensitivity is the TARGET block's (fail-closed on
-// an unknown one): the staged card carries the target's category, title and
-// scope for every field the update leaves alone, and the engine writes this
-// content with this sensitivity into history and the turn maximum (§9h).
+// an unknown one), raised to its scope's floor (issue #750): the staged card
+// carries the target's category, title and scope for every field the update
+// leaves alone, and the engine writes this content with this sensitivity
+// into history and the turn maximum (§9h).
 func (ex *Executor) runUpdate(ctx context.Context, raw json.RawMessage) ToolOutcome {
 	if ex.stage == nil {
 		return errOutcome("ctx_update is not available")
@@ -694,7 +748,7 @@ func (ex *Executor) runUpdate(ctx context.Context, raw json.RawMessage) ToolOutc
 			"staged": staged,
 			"note":   "Update staged, NOT applied yet. The user must confirm the card shown in the UI. Tell the user to confirm or dismiss it; do not call ctx_update again for this change.",
 		}),
-		Sensitivity: backends.MaxSensitivity(backends.SensPublic, backends.Sensitivity(staged.TargetSensitivity)),
+		Sensitivity: ex.floored(ctx, backends.MaxSensitivity(backends.SensPublic, backends.Sensitivity(staged.TargetSensitivity)), staged.Scope),
 		OK:          true,
 		Summary:     "staged update — awaiting user confirmation",
 		Staged:      staged,

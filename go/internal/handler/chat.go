@@ -36,6 +36,7 @@ import (
 	"github.com/GottZ/ctx/internal/config"
 	"github.com/GottZ/ctx/internal/chat"
 	"github.com/GottZ/ctx/internal/dispatch"
+	"github.com/GottZ/ctx/internal/settings"
 	"github.com/GottZ/ctx/internal/store"
 )
 
@@ -182,7 +183,28 @@ func (h *ChatHandler) turnExecutor(ctx context.Context, cfg *config.Config) *cha
 		set = h.blocktypes.SnapshotForRequest(ctx)
 	}
 	return chat.NewExecutor(h.pool, h.queryRunner, cfg.WebChat.ToolResultMaxChars).WithStage(h.stageRunner).
-		WithSearchTypes(set, cfg.Search.LeaveOutNeverRanked)
+		WithSearchTypes(set, cfg.Search.LeaveOutNeverRanked).WithFloor(h.toolFloor(cfg))
+}
+
+// toolFloor is the floor of the blocks a tool result carries (issue #750):
+// per scope, the floor of the turn's configuration (cfg, the caller's) raised
+// by the floor the tenant that owns the scope sets, its rows at every one of
+// its scopes folded in (settings.OwnerFloor, the fold the query path applies
+// to its candidates before rerank and synthesis). The result's level raises
+// the session's, and with it the chat chain of the next model call. One
+// statement per tool result with blocks; config.Store's cached generations.
+// A handler without config wiring (unit tests) applies none.
+func (h *ChatHandler) toolFloor(cfg *config.Config) chat.FloorFunc {
+	if h.cfg == nil {
+		return nil
+	}
+	return func(ctx context.Context, scopes []string) (func(backends.Sensitivity, string) backends.Sensitivity, error) {
+		f, err := settings.OwnerFloor(ctx, h.pool, h.cfg, cfg.Pool.ScopeSensitivityFloor, scopes)
+		if err != nil {
+			return nil, err
+		}
+		return f.Apply, nil
+	}
 }
 
 // acquire reserves a turn slot for home_scope; ok=false means the per-scope cap

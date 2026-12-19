@@ -93,7 +93,6 @@ func (s *Scheduler) labelTopicsOnce(ctx context.Context, bt backgroundTenant) {
 		Backends: s.backendPool,
 		Adm:      s.backgroundAdmission(),
 		Demand:   s.interactiveDemand,
-		Floor:    cfg.Pool.ScopeSensitivityFloor.Apply,
 		Chat:     topiclabel.ChainCall,
 		Cfg: topiclabel.Config{
 			Enabled:                 cfg.GraphOverview.Enabled && cfg.GraphOverview.LabelEnabled,
@@ -118,6 +117,25 @@ func (s *Scheduler) labelTopicsOnce(ctx context.Context, bt backgroundTenant) {
 	}
 	deps.Cfg.VisibleTypes = s.blocktypes.Snapshot().VisibleTypes()
 
+	// The floor of the titles a label prompt shows (issue #750): the floor of
+	// the base configuration, the one this arm applied before, raised by the
+	// floor of the tenant's configuration and of every other row the tenant
+	// keeps on the key (tenantFloor over the base, the fold of the embed arm
+	// and the dream loop). Starting from the base keeps a _global floor on a
+	// scope of the tenant that a row of the tenant's own would replace in its
+	// configuration. Read only when the arm is on. One that cannot be read
+	// labels nothing for the tenant on this tick: no title leaves on a lower
+	// floor.
+	if deps.Cfg.Enabled {
+		floor, err := s.tenantFloorFn(ctx, cfg, bt)
+		if err != nil {
+			slog.Error("scheduler: topic labeling of a tenant skipped, its sensitivity floor could not be read",
+				"tenant_scope", bt.scope, "error", err)
+			s.labelState.Store(labelSnapshot{stats: topiclabel.Stats{State: topiclabel.StateFloorUnreadable, MinTopics: deps.Cfg.MinTopics}, at: time.Now()})
+			return
+		}
+		deps.Floor = floor.Apply
+	}
 	st := topiclabel.Run(ctx, deps, window)
 	s.labelState.Store(labelSnapshot{stats: st, at: time.Now()})
 

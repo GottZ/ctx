@@ -236,11 +236,11 @@ func dailyBlockIDs(blocks []dailyNewBlock) []string {
 }
 
 // dailyArchiveSensitivity is the sensitivity of a daily report's archive
-// row: the chain's constant internal (E6) or, above it, the most sensitive
-// title the prompt shows, with the scope's floor — a zero value counts as
+// row: the chain's internal (E6) or, above it, the most sensitive title the
+// prompt shows, each with the scope's floor — a zero value counts as
 // credentials (backends.MaxSensitivity).
 func dailyArchiveSensitivity(r *Router, scope string, blocks []dailyNewBlock) backends.Sensitivity {
-	parts := []backends.Sensitivity{backends.SensInternal}
+	parts := []backends.Sensitivity{r.FloorSens(backends.SensInternal, scope)}
 	for _, b := range blocks {
 		parts = append(parts, r.FloorSens(b.Sensitivity, scope))
 	}
