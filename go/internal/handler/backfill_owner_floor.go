@@ -123,49 +123,95 @@ func (h *QueryHandler) backfillFloor(ctx context.Context, callerFloor config.Sco
 // configuration that did not build included); the search with a ceiling then
 // answers no page.
 func searchCeilingFloor(ctx context.Context, cfg ConfigStore, db pgxdb.Querier, callerScope string, callerFloor config.ScopeFloor, readScopes []string) (config.ScopeFloor, error) {
-	from := maps.Clone(callerFloor)
-	if from == nil {
-		from = config.ScopeFloor{}
-	}
-	if callerScope != "" && !strings.HasPrefix(callerScope, "_") {
-		withRow, err := store.SettingScopesWithRow(ctx, db, settings.ScopeFloorKey, []string{callerScope})
-		if err != nil {
-			return nil, fmt.Errorf("backfill floor: %w", err)
-		}
-		if withRow[callerScope] {
-			snap, resolved := cfg.SnapshotForTenantResolved(ctx, callerScope)
-			if err := ctx.Err(); err != nil && !resolved {
-				return nil, fmt.Errorf("owner floor: the wait for %s's configuration ended: %w", callerScope, err)
-			}
-			if !resolved {
-				return nil, fmt.Errorf("%w (%s)", settings.ErrOwnerConfigFallback, callerScope)
-			}
-			// A row there that did not take effect leaves snap's floor short of
-			// it (issue #758); the owners' fold does not read it when no
-			// tenant owns callerScope.
-			if err := settings.RefusedRow(snap, callerScope, settings.ScopeFloorKey); err != nil {
-				return nil, err
-			}
-			for s, level := range snap.Pool.ScopeSensitivityFloor {
-				if mine, ok := from[s]; ok {
-					level = backends.MaxSensitivity(mine, level)
-				}
-				from[s] = level
-			}
-		}
+	from, err := callerRowFloor(ctx, cfg, db, callerScope, callerFloor)
+	if err != nil {
+		return nil, err
 	}
 	return settings.OwnerFloor(ctx, db, cfg, from, readScopes)
 }
 
-// callerBackfillFloor is backfillFloor for a request whose own floor,
-// callerFloor, is cfg's (HandleQuery: the request's generation). A floor row
-// of cfg that did not take effect (config.Config.RowRefused, issue #758)
-// leaves callerFloor short of what the settings hold, and the owner fold
-// does not read that row when the key's home scope is no tenant's: it is an
-// error like an owner's, and the caller sends nothing on the floor.
-func (h *QueryHandler) callerBackfillFloor(ctx context.Context, cfg *config.Config, callerFloor config.ScopeFloor, readScopes []string, everyScope bool) (config.ScopeFloor, error) {
+// callerRowFloor is callerFloor, the floor of the request's own
+// configuration, with the caller's floor row read again from a generation
+// that says it was resolved (searchCeilingFloor's reason, which holds for
+// every request path that folds the owners' floors into the caller's): when
+// callerScope holds a floor row, its generation is read through
+// SnapshotForTenantResolved and its floor folded into callerFloor (the higher
+// level per scope), and a generation that did not build, whose build ctx did
+// not wait for, or on which the row did not take effect (issue #758) is an
+// error. Without such a row callerFloor is returned as it is: the caller
+// inherits the base's floor, which the owners' fold reads and checks. One
+// statement (store.SettingScopesWithRow, the unique index on key and scope)
+// and config.Store's cached generation.
+func callerRowFloor(ctx context.Context, cfg ConfigStore, db pgxdb.Querier, callerScope string, callerFloor config.ScopeFloor) (config.ScopeFloor, error) {
+	from := maps.Clone(callerFloor)
+	if from == nil {
+		from = config.ScopeFloor{}
+	}
+	if callerScope == "" || strings.HasPrefix(callerScope, "_") {
+		return from, nil
+	}
+	withRow, err := store.SettingScopesWithRow(ctx, db, settings.ScopeFloorKey, []string{callerScope})
+	if err != nil {
+		return nil, fmt.Errorf("caller floor: %w", err)
+	}
+	if !withRow[callerScope] {
+		return from, nil
+	}
+	snap, resolved := cfg.SnapshotForTenantResolved(ctx, callerScope)
+	if err := ctx.Err(); err != nil && !resolved {
+		return nil, fmt.Errorf("owner floor: the wait for %s's configuration ended: %w", callerScope, err)
+	}
+	if !resolved {
+		return nil, fmt.Errorf("%w (%s)", settings.ErrOwnerConfigFallback, callerScope)
+	}
+	// A row there that did not take effect leaves snap's floor short of it
+	// (issue #758); the owners' fold does not read it for a scope its tenant
+	// does not own, nor at all when no tenant owns callerScope.
+	if err := settings.RefusedRow(snap, callerScope, settings.ScopeFloorKey); err != nil {
+		return nil, err
+	}
+	for s, level := range snap.Pool.ScopeSensitivityFloor {
+		if mine, ok := from[s]; ok {
+			level = backends.MaxSensitivity(mine, level)
+		}
+		from[s] = level
+	}
+	return from, nil
+}
+
+// callerFloor is the floor of a request's own configuration cfg (its
+// SnapshotForRequest), floor, as every request path folds the owners' floors
+// into it: the query path (its backfill, the annotation of its candidates and
+// the grantee floor), the daily report (dailyFloor) and the web chat's tool
+// results and ctx_update card (toolFloor). The owners' fold reads a row for
+// the scopes of the row's tenant only, so a row the caller keeps at its home
+// scope holds for a scope another tenant granted it, or for any scope when no
+// tenant owns the home, in cfg alone. Two ways cfg is short of that row are
+// errors, and the caller sends nothing on the floor:
+//
+//   - a floor row of cfg that did not take effect (config.Config.RowRefused,
+//     issue #758);
+//   - cfg is config.Store's fallback to the base for a home whose generation
+//     did not build, which SnapshotForRequest does not say: callerRowFloor
+//     reads the row again, for the scope cfg was resolved for
+//     (RequestTenantScope), from a generation that says it was resolved (B1
+//     of the check of #760; the rule searchCeilingFloor has since #744).
+func callerFloor(ctx context.Context, cs ConfigStore, db pgxdb.Querier, cfg *config.Config, floor config.ScopeFloor) (config.ScopeFloor, error) {
 	if err := settings.RefusedRow(cfg, "the request's configuration", settings.ScopeFloorKey); err != nil {
 		return nil, err
 	}
-	return h.backfillFloor(ctx, callerFloor, readScopes, everyScope)
+	return callerRowFloor(ctx, cs, db, RequestTenantScope(ctx), floor)
+}
+
+// callerBackfillFloor is backfillFloor for a request whose own floor,
+// callerFloor, is cfg's (HandleQuery: the request's generation), read by
+// callerFloor first: a floor row of cfg that did not take effect, or a
+// fallback to the base in cfg's place, is an error like an owner's, and the
+// caller sends nothing on the floor.
+func (h *QueryHandler) callerBackfillFloor(ctx context.Context, cfg *config.Config, floor config.ScopeFloor, readScopes []string, everyScope bool) (config.ScopeFloor, error) {
+	from, err := callerFloor(ctx, h.cfg, h.pool, cfg, floor)
+	if err != nil {
+		return nil, err
+	}
+	return h.backfillFloor(ctx, from, readScopes, everyScope)
 }
