@@ -398,8 +398,9 @@ func TestChatWalkEndOfTwoInstancesThatCarryEachOther(t *testing.T) {
 
 // B refuses a prompt with a window answer while its larger row failed for a
 // reason a retry cannot heal, does not know the model, or loops back to A.
-// B's refusal is the end of B's own walk, below the window A declares for
-// its row to B (200000): it sets no floor at A, so A's own engine of window
+// B's refusal is the end of B's own walk, far below the window A declares
+// for its row to B (200000): it names the window B decided at (its engine's,
+// 1000), A raises its floor to that one only, so A's own engine of window
 // 2000 is still asked and serves the prompt, in either order of A's chain.
 // Before, the refusal raised A's floor to 200000 and A answered 400 (a row
 // of B that does not know the model did so already before #732 point 5).

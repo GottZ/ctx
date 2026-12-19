@@ -194,12 +194,17 @@ func TestWalkWindowEndAnswersAnOpenRow(t *testing.T) {
 		{"K27: a failed row of a larger window before the refusal", k27, []backends.Backend{ptChainRow("wide", 500000), ptChainRow("spark", 262144)},
 			map[string]ptStep{"wide": {status: 503}, "spark": {status: 400}}, []string{"wide", "spark"}, want503},
 		{"K27: a busy peer the floor rules out", k27, []backends.Backend{peerChainRow("peer", 100000), peerChainRow("spark", 262144)},
-			map[string]ptStep{"peer": busy, "spark": {status: 400}}, []string{"peer", "spark"}, want400},
-		// A ctx row's refusal raises no floor while the walk goes on (#732
-		// point 5): the busy peer of a smaller window after it is still
-		// asked; at the end the refusal rules it out as above.
-		{"K27: a busy peer asked after a peer that refused", k27, []backends.Backend{peerChainRow("spark", 262144), peerChainRow("peer", 100000)},
-			map[string]ptStep{"peer": busy, "spark": {status: 400}}, []string{"spark", "peer"}, want400},
+			map[string]ptStep{"peer": busy, "spark": peerRefusal(262144)}, []string{"peer", "spark"}, want400},
+		// A ctx row's refusal counts at the window it names (#732 point 5),
+		// not at the one declared for it: a busy peer at or below that
+		// window is passed over, one above it is asked and stays open; a
+		// refusal that names no window rules nothing out but its own row.
+		{"K27: a busy peer at or below the window a peer's refusal names", k27, []backends.Backend{peerChainRow("spark", 262144), peerChainRow("peer", 100000)},
+			map[string]ptStep{"peer": busy, "spark": peerRefusal(100000)}, []string{"spark"}, want400},
+		{"K27: a busy peer above the window a peer's refusal names", k27, []backends.Backend{peerChainRow("spark", 262144), peerChainRow("peer", 100000)},
+			map[string]ptStep{"peer": busy, "spark": peerRefusal(50000)}, []string{"spark", "peer"}, wantBusy},
+		{"K27: a busy peer behind a peer's refusal that names no window", k27, []backends.Backend{peerChainRow("peer", 100000), peerChainRow("spark", 262144)},
+			map[string]ptStep{"peer": busy, "spark": peerRefusal(0)}, []string{"peer", "spark"}, wantBusy},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

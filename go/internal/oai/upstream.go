@@ -98,6 +98,19 @@ type attemptAnswer struct {
 	// upstream 4xx, answered by rejectedAnswer. The embeddings route gives
 	// this answer at every sub-block and names the input (FOLGE-EMBLIMIT).
 	rejected bool
+	// overWindow is the window the walk's refusal was decided at
+	// (namesWindow; 0: none), sent as error.over_window.
+	overWindow int
+}
+
+// namesWindow sets the window a's refusal names: the one the walk that
+// ended with walkErr decided its window answer at (llm.WindowError, #732
+// point 5) — on a refusal of the request only (a 400 of the backend, or its
+// error event without a status), never on another answer.
+func (a *attemptAnswer) namesWindow(walkErr error) {
+	if a.code == CodeContextLengthExceeded || a.code == CodeUpstreamRejected {
+		a.overWindow = llm.OverWindow(walkErr)
+	}
 }
 
 // answerContext is what the mapping reads besides the error: the alias (its

@@ -1289,6 +1289,7 @@ func (c *embedCall) outcome(plan Plan, attempts []llm.ChainAttempt, err error, s
 	a := mapAttemptFailure(last, failed, lastClass, answerContext{
 		alias: c.alias, name: c.name(), chain: plan.Chain, relay4xx: c.s.RelayUpstream4xxMessages, snapshot: c.d.Pool.Snapshot,
 	})
+	a.namesWindow(err)
 	// A block ≥ 2 whose inputs the backend refused gets the answer it would
 	// get as the first block — the client's 400, which no retry can fix
 	// (FOLGE-EMBLIMIT: at E = 1 every input is its own block, and an
@@ -1305,7 +1306,8 @@ func (c *embedCall) outcome(plan Plan, attempts []llm.ChainAttempt, err error, s
 		if last.hi-last.lo == 1 {
 			param = fmt.Sprintf("input[%d]", last.lo)
 		}
-		c.refuseParam(&paramError{a.code, param, a.message})
+		c.rec.Reason = a.code
+		writeCode(c.w, Error{Code: a.code, Param: param, Message: a.message, OverWindow: a.overWindow})
 	} else {
 		c.refuse(a.code, a.message, a.shouldRetry)
 	}

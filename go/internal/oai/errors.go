@@ -151,7 +151,10 @@ const overloadedRetryAfter = "1"
 // Error is one envelope answer. Code and Param render as JSON null when
 // empty. ShouldRetry is always sent as an explicit x-should-retry header:
 // both SDKs honour it over their status-based default, so the server — not
-// the client's guess — decides whether a retry can help.
+// the client's guess — decides whether a retry can help. OverWindow (0:
+// none) is the window a walk's refusal of the prompt was decided at
+// (llm.WindowError): sent as error.over_window, for a ctx instance before
+// this one (backends.NamedWindow, #732 point 5); a client may ignore it.
 type Error struct {
 	Status      int
 	Type        string
@@ -159,18 +162,24 @@ type Error struct {
 	Param       string
 	Message     string
 	ShouldRetry bool
+	OverWindow  int
 }
 
-// envelope is the wire form: all four keys, always (OpenAI spec).
+// envelope is the wire form: all four keys, always (OpenAI spec), and
+// over_window only on a refusal of the prompt at a known window. It comes
+// first: an instance before this one reads 1 KiB of an error body, and a
+// relayed upstream text can push the members after it past that
+// (backends.NamedWindow reads a cut body up to the member).
 type envelope struct {
 	Error envelopeError `json:"error"`
 }
 
 type envelopeError struct {
-	Message string  `json:"message"`
-	Type    string  `json:"type"`
-	Param   *string `json:"param"`
-	Code    *string `json:"code"`
+	OverWindow *int    `json:"over_window,omitempty"`
+	Message    string  `json:"message"`
+	Type       string  `json:"type"`
+	Param      *string `json:"param"`
+	Code       *string `json:"code"`
 }
 
 func nullable(s string) *string {
@@ -193,6 +202,9 @@ func Write(w http.ResponseWriter, e Error) {
 	}
 	w.WriteHeader(e.Status)
 	body := envelope{Error: envelopeError{Message: e.Message, Type: e.Type, Param: nullable(e.Param), Code: nullable(e.Code)}}
+	if e.OverWindow > 0 {
+		body.Error.OverWindow = &e.OverWindow
+	}
 	if err := json.NewEncoder(w).Encode(body); err != nil {
 		slog.Error("gateway: failed to encode error envelope", "error", err, "status", e.Status, "code", e.Code)
 	}
@@ -226,14 +238,22 @@ func MethodNotAllowed(w http.ResponseWriter, _ *http.Request) {
 // wiring defect: logged as ERROR and answered as WriteInternal — never sent
 // with a guessed status.
 func WriteCode(w http.ResponseWriter, code, message string, shouldRetry bool) {
-	i := slices.IndexFunc(codes, func(c CodeSpec) bool { return c.Code == code })
+	writeCode(w, Error{Code: code, Message: message, ShouldRetry: shouldRetry})
+}
+
+// writeCode is WriteCode for e: its status and type come from the
+// vocabulary by e.Code, the rest (the message, the retry flag, the param,
+// the window of a refusal) is the caller's.
+func writeCode(w http.ResponseWriter, e Error) {
+	i := slices.IndexFunc(codes, func(c CodeSpec) bool { return c.Code == e.Code })
 	if i < 0 {
-		slog.Error("gateway: error code outside the vocabulary (wiring defect) — answered as internal_error", "code", code)
+		slog.Error("gateway: error code outside the vocabulary (wiring defect) — answered as internal_error", "code", e.Code)
 		WriteInternal(w)
 		return
 	}
 	spec := codes[i]
-	Write(w, Error{Status: spec.Status, Type: spec.Type, Code: spec.Code, Message: message, ShouldRetry: shouldRetry})
+	e.Status, e.Type = spec.Status, spec.Type
+	Write(w, e)
 }
 
 // WriteInvalidAPIKey is the 401 of the model-key door (W01-6): missing,

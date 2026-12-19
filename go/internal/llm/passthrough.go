@@ -821,6 +821,34 @@ var ErrWalkClass = errors.New("llm: walk class not allowed")
 // like a refusal of the prompt by the row (#721).
 var ErrPromptOverWindow = errors.New("llm: the prompt cannot fit the window of a row left in the chain")
 
+// WindowError is the window answer of a gateway walk decided at a known
+// window (walkEnd.windowAnswer, #732 point 5): Err is the answer at that
+// window — ErrPromptOverWindow, an engine's refusal or a ctx row's —, Window
+// the window, the largest one the prompt is shown not to fit (by an
+// engine's refusal at its window, by the check before the call, or by the
+// window a ctx row's refusal named). The /v1 routes name it in their
+// answer (error.over_window), so the instance before this one raises its
+// floor to it (backends.NamedWindow). A window answer without a known
+// window (the refusal of a row of unknown window, a ctx row's that named
+// none) is the refusal itself, never a WindowError.
+type WindowError struct {
+	Window int
+	Err    error
+}
+
+func (e *WindowError) Error() string { return e.Err.Error() }
+
+func (e *WindowError) Unwrap() error { return e.Err }
+
+// OverWindow is the window a failed walk's answer was decided at (err is a
+// WindowError), 0 when it names none.
+func OverWindow(err error) int {
+	if we, ok := errors.AsType[*WindowError](err); ok {
+		return we.Window
+	}
+	return 0
+}
+
 // ExhaustedError ends a gateway walk that ran out of rows while a row that
 // could still take the prompt — no window rule and no answer of its own
 // ruled it out — had failed for another reason (walkEnd, #732): Err is the
@@ -970,9 +998,12 @@ func windowAbove(cand, floor int) bool {
 //     to a later row whose NumCtx is larger or unknown (0) — smaller/equal
 //     rows are skipped without an attempt, and with no such row left the
 //     walk stops with the backend's error (the prompt, not the row, is at
-//     fault). A refusal by a row of unknown window sets no floor, and a ctx
-//     peer's sets none while the walk goes on (its refusal is the end of its
-//     own walk; the end of this one counts it at the row's window);
+//     fault). A refusal by a row of unknown window sets no floor. A ctx
+//     row's refusal is the end of the peer's own walk, which may lie far
+//     below the window declared for the row: it raises the floor to the
+//     window its answer names (backends.NamedWindow) — larger or smaller
+//     than the declared one —, and without one it sets none, like a row of
+//     unknown window (refusalWindow);
 //   - the window check before the call (rules.OverWindow, #721): a row the
 //     prompt cannot fit is passed over as if it had refused the prompt —
 //     no acquire, no attempt, the floor raised to its window — and with no
@@ -1079,11 +1110,11 @@ func WalkChain(ctx context.Context, chain []backends.Backend, role string, acq A
 		}
 		ends.saw(chain, next, i, class, err)
 		chain = next
-		// A refusal at a known window raises the floor (raisesFloor); every
-		// answer that does not is in ends.saw. b passed the floor, so its
-		// window is never lower.
-		if raisesFloor(&rules, class, err, b) {
-			floored, floor = true, b.NumCtx
+		// A refusal at a known window raises the floor (refusalWindow); every
+		// answer that does not is in ends.saw. An engine passed the floor, so
+		// its window is above it; a ctx row's named window may lie below it.
+		if win := refusalWindow(&rules, class, err, b); win > 0 && (!floored || win > floor) {
+			floored, floor = true, win
 			if !laterWindowAbove(chain[i+1:], role, floor) {
 				return nil, attempts, ends.end(floored, floor, lastErr)
 			}
@@ -1095,21 +1126,34 @@ func WalkChain(ctx context.Context, chain []backends.Backend, role string, acq A
 	return nil, attempts, ends.end(floored, floor, lastErr)
 }
 
-// raisesFloor reports whether the failed attempt on b (class, err) raises
-// the window floor to b's window (K27): a refusal the window rule binds, by
-// a row of a KNOWN window. An unknown row's refusal says nothing about how
-// large a known window would have to be (the briefing's "NumCtx > the
-// failed row's" with 0 admits every known window), only that this row will
-// not take the prompt — nor will a row that does not know the model (404,
-// 3xx). Neither does a ctx peer's refusal while the walk goes on: it is the
-// end of the peer's own walk, over the peer's rows (walkEnd there), and a
-// peer whose larger rows failed for a reason a retry cannot heal, or whose
-// way to them loops back here, refuses below the window this row declares
-// (#732 point 5). So the rows of a smaller window are still asked, and one
-// of them may serve the prompt; when none does, walkEnd.end counts the
-// peer's refusal at the row's window.
-func raisesFloor(rules *WalkRules, class backends.ErrClass, err error, b *backends.Backend) bool {
-	return class == backends.ClassBadRequest && rules.WindowRule && windowBound(err) && b.NumCtx > 0 && b.ProviderClass != backends.ProviderCtx
+// refusalWindow is the window the failed attempt on b (class, err) refuses
+// the prompt at, for the window rule K27 (0: none): a refusal the window
+// rule binds, at b's KNOWN window. An unknown row's refusal says nothing
+// about how large a known window would have to be (the briefing's "NumCtx >
+// the failed row's" with 0 admits every known window), only that this row
+// will not take the prompt — nor will a row that does not know the model
+// (404, 3xx).
+//
+// A ctx row's refusal is the end of the peer's own walk over its rows
+// (walkEnd there): a peer whose larger rows failed for a reason a retry
+// cannot heal, or whose way to them loops back here, refuses far below the
+// window declared for the row, so the declared window proves nothing (#732
+// point 5). The peer names the window its answer was decided at (its floor:
+// backends.NamedWindow), and that is the refusal's window — also above the
+// declared one: it is the peer's evidence about the prompt, the declaration
+// only this instance's guess about the peer, and a row of a window up to it
+// would be sent a prompt the peer showed too long for it. Believing it gives
+// the peer no reach it lacks: a 500 of its own ends this walk at its row. A
+// ctx row whose answer names none (an instance before #732 point 5, or one
+// that decided at no known window) refuses like a row of unknown window.
+func refusalWindow(rules *WalkRules, class backends.ErrClass, err error, b *backends.Backend) int {
+	if class != backends.ClassBadRequest || !rules.WindowRule || !windowBound(err) {
+		return 0
+	}
+	if b.ProviderClass == backends.ProviderCtx {
+		return backends.NamedWindow(err, b.ProviderClass)
+	}
+	return max(b.NumCtx, 0)
 }
 
 // gatewaySkip decides whether the gateway walk passes row i over without an
@@ -1152,6 +1196,8 @@ type rowAnswer struct {
 	kind rowAnswerKind
 	err  error
 	by   int
+	// win is the window a refusal was decided at (refusalWindow; 0: none).
+	win int
 }
 
 // rowAnswerKind is what a row's answer says about the request.
@@ -1209,7 +1255,7 @@ func (w *walkEnd) saw(chain, next []backends.Backend, i int, class backends.ErrC
 	case class == backends.ClassLoop:
 		kind = answerLoop
 	}
-	w.seen = append(w.seen, rowAnswer{row: chain[i], kind: kind, err: err})
+	w.seen = append(w.seen, rowAnswer{row: chain[i], kind: kind, err: err, win: refusalWindow(w.rules, class, err, &chain[i])})
 	if kind != answerBusy {
 		return
 	}
@@ -1236,9 +1282,7 @@ func (w *walkEnd) serves(b *backends.Backend) bool { return b.ModelFor(w.role).M
 //     3xx, a failure a retry of the client cannot heal: rowFault) rules it
 //     out. The floor includes the window of every row the check proves the
 //     prompt over, also of one the walk did not reach (left out after a busy
-//     answer, passed by the floor): the proof needs no wire; and the window
-//     of a ctx row that refused the prompt, which the walk did not take as
-//     its floor so the rows below it were still asked. A row that loops
+//     answer, passed by the floor): the proof needs no wire. A row that loops
 //     is open only while the walk has no window answer: beside one, the
 //     prompt is over every row that could serve it, and that is what the
 //     client can act on; without one its 508 tells the instance before this
@@ -1317,53 +1361,36 @@ func (w *walkEnd) end(floored bool, floor int, lastErr error) error {
 // endFloor is the window floor the end of a walk decides at: the floor the
 // walk reached (floored, floor), raised to the window of every row the check
 // proves the prompt over — also of one the walk did not reach: the proof
-// needs no wire — and of every ctx row that refused the prompt. A ctx row's
-// refusal raised no floor while the walk went on (raisesFloor): the rows of
-// a smaller window were still asked, and none of them served. Here it counts
-// at the window declared for the row, as an engine's refusal would.
+// needs no wire.
 func (w *walkEnd) endFloor(floored bool, floor int) (bool, int) {
 	for i := range w.all {
 		if b := &w.all[i]; w.serves(b) && w.rules.overWindow(b) && (!floored || b.NumCtx > floor) {
 			floored, floor = true, b.NumCtx
 		}
 	}
-	for i := range w.seen {
-		if a := &w.seen[i]; w.rules.WindowRule && a.kind == answerRefused && a.row.NumCtx > 0 && (!floored || a.row.NumCtx > floor) {
-			floored, floor = true, a.row.NumCtx
-		}
-	}
 	return floored, floor
 }
 
 // windowAnswer is the answer of a walk no row of which can take the prompt,
-// nil when the walk has none: the answer at the floor's window —
-// ErrPromptOverWindow when the check proves the prompt over a row of that
-// window (the proof holds whichever of two rows of one window the walk met
-// first), else the engine's refusal there, else a ctx row's —; without a
-// floor the last refusal by a row of unknown window. A floor is always one
-// of these: the check's proof or a refusal at a known window raised it.
+// nil when the walk has none: at the floor's window a WindowError over the
+// answer there — ErrPromptOverWindow when the check proves the prompt over a
+// row of that window (the proof holds whichever of two rows of one window
+// the walk met first), else the first refusal at that window the walk met
+// (an engine's at its own window, a ctx row's at the one it named) —; without
+// a floor the last refusal by a row of unknown window or by a ctx row that
+// named none. A floor is always one of these: the check's proof or a
+// refusal at a known window raised it.
 func (w *walkEnd) windowAnswer(floored bool, floor int) error {
 	if floored {
 		for i := range w.all {
 			if b := &w.all[i]; b.NumCtx == floor && w.serves(b) && w.rules.overWindow(b) {
-				return fmt.Errorf("%w (num_ctx %d)", ErrPromptOverWindow, floor)
+				return &WindowError{Window: floor, Err: fmt.Errorf("%w (num_ctx %d)", ErrPromptOverWindow, floor)}
 			}
 		}
-		var peer error
 		for i := range w.seen {
-			a := &w.seen[i]
-			if a.kind != answerRefused || a.row.NumCtx != floor {
-				continue
+			if a := &w.seen[i]; a.kind == answerRefused && a.win == floor {
+				return &WindowError{Window: floor, Err: a.err}
 			}
-			if a.row.ProviderClass != backends.ProviderCtx {
-				return a.err
-			}
-			if peer == nil {
-				peer = a.err
-			}
-		}
-		if peer != nil {
-			return peer
 		}
 	}
 	for i := len(w.seen) - 1; i >= 0; i-- {

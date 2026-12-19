@@ -1341,7 +1341,8 @@ func (c *chatCall) outcomeError(plan Plan, attempts []llm.ChainAttempt, err erro
 		// wire contact (book: endMeter), as after any refusal.
 		code, msg := contextLengthAnswer(c.alias, plan.Chain)
 		c.rec.Reason = code
-		c.reply(func(w http.ResponseWriter) { WriteCode(w, code, msg, false) })
+		window := llm.OverWindow(err)
+		c.reply(func(w http.ResponseWriter) { writeCode(w, Error{Code: code, Message: msg, OverWindow: window}) })
 		return chatOutcome{finish: llmlog.FinishError, redacted: &llmlog.RedactedErr{Class: backends.ClassBadRequest.String(), Code: code}}
 	}
 	if len(attempts) == 0 {
@@ -1365,10 +1366,11 @@ func (c *chatCall) outcomeError(plan Plan, attempts []llm.ChainAttempt, err erro
 	a := mapAttemptFailure(last, failed, lastClass, answerContext{
 		alias: c.alias, name: c.name(), chain: plan.Chain, relay4xx: c.s.RelayUpstream4xxMessages, snapshot: c.d.Pool.Snapshot,
 	})
+	a.namesWindow(err)
 	c.rec.Reason = a.code
 	c.reply(func(w http.ResponseWriter) {
 		writeRetryAfter(w.Header(), a.retryAfter)
-		WriteCode(w, a.code, a.message, a.shouldRetry)
+		writeCode(w, Error{Code: a.code, Message: a.message, ShouldRetry: a.shouldRetry, OverWindow: a.overWindow})
 	})
 	return chatOutcome{finish: llmlog.FinishError, redacted: &llmlog.RedactedErr{Class: a.class, Status: a.status, Code: a.code}}
 }
