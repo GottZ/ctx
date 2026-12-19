@@ -2,9 +2,15 @@ package handler
 
 import (
 	"context"
+	"fmt"
+	"maps"
+	"strings"
 
+	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/config"
+	"github.com/GottZ/ctx/internal/pgxdb"
 	"github.com/GottZ/ctx/internal/settings"
+	"github.com/GottZ/ctx/internal/store"
 )
 
 // backfillFloor is the sensitivity floor the query path's embed backfill
@@ -80,4 +86,67 @@ func (h *QueryHandler) backfillFloor(ctx context.Context, callerFloor config.Sco
 		return settings.OwnerFloorEveryScope(ctx, h.pool, h.cfg, callerFloor)
 	}
 	return settings.OwnerFloor(ctx, h.pool, h.cfg, callerFloor, readScopes)
+}
+
+// searchCeilingFloor is the floor the sensitivity ceiling of POST /api/search
+// judges a block with: per read scope the higher of the floor the caller's
+// configuration sets (callerFloor, from the request's snapshot) and the floor
+// the tenant that owns the scope sets — backfillFloor's fold over the
+// caller's read scopes (settings.OwnerFloor), for the same reason: the read
+// scopes are not bound to the caller's tenant, and two keys of one tenant
+// with different home scopes can resolve different configurations, so a floor
+// only the owner set was not applied and a `public` ceiling answered a block
+// the owner had raised. The caller's floor stays in the fold, so the result
+// only ever raises. The owner's floor is every floor row the owning tenant
+// keeps on the key at one of its scopes, the one of its configuration and the
+// one at any other scope. The cost is settings.OwnerFloor's: one statement
+// for the owners and the owners' scopes that hold a floor row
+// (store.ScopeOwnerConfigs), one for the caller's own row (below), and
+// config.Store's cached generations, one per scope that holds a row.
+//
+// callerScope is the scope the request's snapshot was resolved for
+// (RequestTenantScope). config.Store answers a request whose tenant
+// generation did not build with the base and does not say so
+// (SnapshotForRequest), and the owners' fold cannot put back a floor only the
+// caller's configuration sets for a scope its tenant does not own (a scope
+// another tenant granted): an owner's rows count for the scopes that owner
+// owns only. So when the caller's configuration has a floor row of its own,
+// its floor is read again through SnapshotForTenantResolved and folded into
+// callerFloor (the higher level per scope: a generation newer than the
+// request's snapshot does not lower what the snapshot set), and a generation
+// that did not build, or whose build the request's context did not wait for,
+// is an error (settings.ErrOwnerConfigFallback, the rule the owners' fold has
+// for a configuration with a row). Without such a row the caller inherits the
+// base's floor, which callerFloor holds either way.
+//
+// An error leaves the caller no floor to apply (the caller's or an owner's
+// configuration that did not build included); the search with a ceiling then
+// answers no page.
+func searchCeilingFloor(ctx context.Context, cfg ConfigStore, db pgxdb.Querier, callerScope string, callerFloor config.ScopeFloor, readScopes []string) (config.ScopeFloor, error) {
+	from := maps.Clone(callerFloor)
+	if from == nil {
+		from = config.ScopeFloor{}
+	}
+	if callerScope != "" && !strings.HasPrefix(callerScope, "_") {
+		withRow, err := store.SettingScopesWithRow(ctx, db, settings.ScopeFloorKey, []string{callerScope})
+		if err != nil {
+			return nil, fmt.Errorf("backfill floor: %w", err)
+		}
+		if withRow[callerScope] {
+			snap, resolved := cfg.SnapshotForTenantResolved(ctx, callerScope)
+			if err := ctx.Err(); err != nil && !resolved {
+				return nil, fmt.Errorf("owner floor: the wait for %s's configuration ended: %w", callerScope, err)
+			}
+			if !resolved {
+				return nil, fmt.Errorf("%w (%s)", settings.ErrOwnerConfigFallback, callerScope)
+			}
+			for s, level := range snap.Pool.ScopeSensitivityFloor {
+				if mine, ok := from[s]; ok {
+					level = backends.MaxSensitivity(mine, level)
+				}
+				from[s] = level
+			}
+		}
+	}
+	return settings.OwnerFloor(ctx, db, cfg, from, readScopes)
 }
