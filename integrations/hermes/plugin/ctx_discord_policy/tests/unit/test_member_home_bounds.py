@@ -568,7 +568,8 @@ def test_a_skill_frontmatter_whose_aliases_expand_is_a_finding_and_hermes_skill_
 def test_many_aliases_of_a_part_under_the_bound_are_counted_without_expanding_them(tmp_path):
     """Twenty aliases of a part of 49 000 values: a million values expanded, counted from the parser's events in one
     pass (the review's mutant without the reuse of a counted part survived the earlier tests); the part and one alias
-    of it, 98 000 values, pass."""
+    of it, 98 000 values, pass the bound of one document, and since 4.2.6 not the bound of the YAML Hermes loads in
+    every member's turn (#738 point 2)."""
     home = tmp_path / "members"
     home.mkdir()
     part = "p: &p [" + ", ".join(["x"] * 49_000) + "]\n"
@@ -577,7 +578,7 @@ def test_many_aliases_of_a_part_under_the_bound_are_counted_without_expanding_th
     assert hermes_api.home_unreadable(home) == [(home / "config.yaml", hermes_api.TOO_MANY_VALUES)]
     assert time.monotonic() - started < 30
     (home / "config.yaml").write_text(part + "q: [*p]\n", encoding="utf-8")
-    assert hermes_api.home_unreadable(home) == []
+    assert hermes_api.home_unreadable(home) == [(home / "config.yaml", hermes_api.TURN_VALUES)]
 
 
 def test_a_skill_folder_hermes_walks_outside_the_home_is_looked_at_before_hermes_is_asked(world, monkeypatch, tmp_path):

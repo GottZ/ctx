@@ -489,11 +489,12 @@ def test_names_the_op_env_layer_sets_are_checked_like_those_of_env(world):
     assert not restricted.check("members", world.root).ok
 
 
-@pytest.mark.parametrize("where", ["backups/config/config.yaml.good.20261219-101742", "config.yaml.bak"])
+@pytest.mark.parametrize("where", ["backups/config/config.yaml.good.20261219-101742"])
 def test_copies_of_config_yaml_hermes_may_load_are_bounded(world, where):
-    """Hermes keeps copies of config.yaml under ``backups/config/`` (older ones beside the file) and loads the newest
-    good one with its YAML loader when the file breaks (``config_backups.load_newest_good_backup``): YAML whatever the
-    suffix, bounded like config.yaml. Red on 4.2.4: no finding."""
+    """Hermes keeps copies of config.yaml under ``backups/config/`` and loads the newest good one with its YAML loader
+    when the file breaks (``config_backups.load_newest_good_backup``): YAML whatever the suffix, bounded like
+    config.yaml (since 4.2.6 the good copies only: Hermes parses no other, ``tests/unit/test_findings_texts.py``). Red
+    on 4.2.4: no finding."""
     home = world.home("members")
     path = home / where
     path.parent.mkdir(parents=True, exist_ok=True)

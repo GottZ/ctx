@@ -1,0 +1,271 @@
+"""4.2.6: what Hermes reads of a member profile's home in a member's routed turn is bounded in kind, size and link,
+and so is what the YAML it loads there costs (#738 points 1 and 2, each as a class).
+
+Point 1: Hermes reads its own state in the home whole while it prepares and runs such a turn (``.managed``, the
+models.dev registry, the plugins' install record, JSON under ``cache/``, the desktop launcher's state under
+``bot-desktop/``), without looking at what a file is; a FIFO at any of them held the turn while the check passed
+(executed by the review of 4.2.5 on main, 1.0.6 and 0.23.2). ``tests/contract/test_turn_reads.py`` records every file a
+real Hermes opens then. Point 2: one YAML 1.1 sexagesimal number of many parts costs Hermes' loader time that grows with
+the square of its parts, and the YAML Hermes loads in every routed turn costs time for each of its values. No Hermes
+needed here: PyYAML's two parsers stand in for ruamel's (``hermes_api._yaml_parsers``).
+"""
+
+from __future__ import annotations
+
+import os
+import shutil
+import socket
+import tempfile
+from pathlib import Path
+
+import pytest
+from unit.test_manage import world  # noqa: F401  (fixture)
+
+from dsp import hermes_api
+from dsp.managed import restricted
+
+MIB = 1 << 20
+# Each file of Hermes' state the look bounds, with the most it lets Hermes read whole there (the models.dev registry
+# and the live plugin catalog are kept larger by Hermes; everything else is small).
+STATE = {".managed": MIB, "models_dev_cache.json": 16 * MIB, "models_dev_cache.etag": MIB,
+         "plugins/.install-metadata.json": MIB, "bot-desktop/launcher.pid": MIB, "bot-desktop/lease.json": MIB,
+         "bot-desktop/sandbox.json": MIB, "cache/plugin-catalog.json": 16 * MIB,
+         "cache/prompt_cache_routes.json": MIB, "cache/local_endpoint_probes.json": MIB,
+         "cache/image_token_costs.json": MIB, "cache/tool_discovery_cache.json": MIB,
+         "cache/model_metadata_of_a_later_release.json": MIB, ".skills_prompt_snapshot.json": MIB}
+
+
+def _spoil(path, spoil: str, limit: int) -> str:
+    """``path`` made into a FIFO, a link to /dev/zero or a file one byte above ``limit``; what the look names."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if spoil == "fifo":
+        os.mkfifo(path)
+        return "a FIFO"
+    if spoil == "zero":
+        if not os.path.exists("/dev/zero"):
+            pytest.skip("no /dev/zero")
+        path.symlink_to("/dev/zero")
+        return "a character device"
+    with open(path, "wb") as out:
+        out.truncate(limit + 1)
+    return hermes_api.TOO_LARGE
+
+
+@pytest.mark.parametrize("spoil", ["fifo", "zero", "large"])
+@pytest.mark.parametrize("where", sorted(STATE))
+def test_hermes_state_read_whole_in_a_members_turn_is_bounded(world, where, spoil):
+    """#738 point 1: a file of Hermes' state it reads whole in a member's turn, spoiled, is named, and the check fails
+    before the turn. Red on 4.2.5: no finding."""
+    home = world.home("members")
+    path = home / where
+    expected = _spoil(path, spoil, STATE[where])
+    assert (path, expected) in hermes_api.home_unreadable(home)
+    assert not restricted.check("members", world.root).ok
+    os.unlink(path)
+    path.write_text("{}", encoding="utf-8")
+    assert hermes_api.home_unreadable(home) == []
+
+
+@pytest.mark.parametrize("where", ["models_dev_cache.json", "cache/plugin-catalog.json"])
+def test_the_large_state_hermes_keeps_passes_up_to_its_bound(world, where):
+    """The models.dev registry (3.2 to 7.1 MB in the homes of a gateway in use) and the live plugin catalog (6.5 MB;
+    Hermes refuses a download beyond 16 MiB) pass up to 16 MiB each."""
+    home = world.home("members")
+    path = home / where
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "wb") as out:
+        out.truncate(16 * MIB)
+    assert hermes_api.home_unreadable(home) == []
+
+
+@pytest.mark.parametrize("where", ["cache/a_cache_of_a_later_release", "bot-desktop/env", "log_hash_salt",
+                                   "a_file_of_a_later_release"])
+def test_a_fifo_or_device_among_hermes_state_is_named_by_any_name(world, where):
+    """Hermes opens files at the top of the home, in ``cache/`` and ``bot-desktop/`` by names that change from release
+    to release: a FIFO or a device there is named whatever its name. Red on 4.2.5: no finding."""
+    home = world.home("members")
+    path = home / where
+    path.parent.mkdir(parents=True, exist_ok=True)
+    os.mkfifo(path)
+    assert hermes_api.home_unreadable(home) == [(path, "a FIFO")]
+    os.unlink(path)
+    if os.path.exists("/dev/zero"):
+        path.symlink_to("/dev/zero")
+        assert hermes_api.home_unreadable(home) == [(path, "a character device")]
+
+
+def test_what_hermes_keeps_there_and_does_not_read_whole_passes(world):
+    """A socket (the desktop's ``rfb.sock``; an open of one fails at once), folders, a log that grows, a notice log of
+    JSON lines and the shared metrics database (SQLite reads it in pages) are no findings by their size. Holds on
+    4.2.5 too."""
+    home = world.home("members")
+    for folder in ("cache/scratch", "bot-desktop/xdg", "telemetry/shared_metrics"):
+        (home / folder).mkdir(parents=True)
+    for where in ("bot-desktop/launcher.log", "cache/left-core-notices.jsonl", "telemetry/shared_metrics/metrics.sqlite3"):
+        with open(home / where, "wb") as out:
+            out.truncate(2 * MIB)
+    short = Path(tempfile.mkdtemp(prefix="dsp-"))   # a socket's path must be short: bound here, linked from the home
+    server = socket.socket(socket.AF_UNIX)
+    try:
+        server.bind(str(short / "rfb.sock"))
+        (home / "bot-desktop" / "rfb.sock").symlink_to(short / "rfb.sock")
+        assert hermes_api.home_unreadable(home) == []
+    finally:
+        server.close()
+        shutil.rmtree(short)
+
+
+def test_the_shared_metrics_database_is_bounded_in_kind(world):
+    """Hermes opens ``telemetry/shared_metrics/metrics.sqlite3`` in a member's turn (recorded on main): a FIFO there is
+    named. Red on 4.2.5: no finding."""
+    home = world.home("members")
+    path = home / "telemetry" / "shared_metrics" / "metrics.sqlite3"
+    path.parent.mkdir(parents=True)
+    os.mkfifo(path)
+    assert hermes_api.home_unreadable(home) == [(path, "a FIFO")]
+
+
+def test_hermes_state_counts_toward_what_the_look_lets_hermes_read_whole(world):
+    """The state Hermes reads whole counts toward the bytes the look lets Hermes read whole together: two large files,
+    each within its own bound, beyond it together are named. Red on 4.2.5: no finding."""
+    home = world.home("members")
+    for where in ("models_dev_cache.json", "cache/plugin-catalog.json", "cache/router_catalog.json"):
+        (home / where).parent.mkdir(parents=True, exist_ok=True)
+        with open(home / where, "wb") as out:
+            out.truncate(16 * MIB if "cache/router" not in where else MIB)
+    assert [what for _path, what in hermes_api.home_unreadable(home)] == [hermes_api.TOO_MUCH]
+
+
+def test_the_runtime_check_sees_a_fifo_put_among_hermes_state_and_not_hermes_own_rewrites(world):
+    """The runtime hook reuses a check while its inputs' signature stands: a FIFO or a link put into ``cache/`` or
+    ``bot-desktop/`` changes it at once; Hermes rewriting a cache there (a new regular file in place of the old) does
+    not, so a member's turn that updates a cache costs the next message no new check. Red on 4.2.5: the FIFO left the
+    signature as it was."""
+    from dsp.policy import hooks
+
+    home = world.home("members")
+    (home / "cache").mkdir()
+    path = home / "cache" / "prompt_cache_routes.json"
+    path.write_text("{}", encoding="utf-8")
+    before = hooks.check_inputs("members", world.root)
+    spare = home / "cache" / ".tmp-write"
+    spare.write_text('{"route": "longer than before"}', encoding="utf-8")
+    os.replace(spare, path)
+    assert hooks.check_inputs("members", world.root) == before
+    os.unlink(path)
+    os.mkfifo(path)
+    assert hooks.check_inputs("members", world.root) != before
+
+
+# ── point 2: what the YAML Hermes loads costs ──────────────────────────────────────────────────────────────────────
+
+def _sexagesimal(parts: int, head: str = "x: ") -> str:
+    return head + "1" + ":00" * (parts - 1) + "\n"
+
+
+@pytest.mark.parametrize("where", ["config.yaml", "status_phrases.yaml", "status_phrases/more.yaml",
+                                   "skins/default.yaml", "plugins/other/plugin.yaml", "skills/notes/SKILL.md"])
+@pytest.mark.parametrize("form", ["plain", "tagged int", "quoted with an int tag", "a key", "underscores and sign"])
+def test_a_sexagesimal_number_of_many_parts_is_named(world, where, form):
+    """#738 point 2 (executed on main, 1.0.6 and 0.23.2): Hermes' loader computes a YAML 1.1 sexagesimal integer part
+    by part with a growing base, in time that grows with the square of its parts: 524 313 bytes of ``1:00:00…`` in
+    ``status_phrases.yaml`` cost every routed turn 3.8 to 8.5 s, within every bound of 4.2.5. A scalar of more than 64
+    such parts is named wherever the look parses YAML, in any style an int tag reads. Red on 4.2.5: no finding."""
+    home = world.home("members")
+    body = {"plain": _sexagesimal(65), "tagged int": "x: !!int " + _sexagesimal(65, ""),
+            "quoted with an int tag": 'x: !!int "' + _sexagesimal(65, "").strip() + '"\n',
+            "a key": _sexagesimal(65, "").strip() + ": 1\n",
+            "underscores and sign": "x: -1_0" + ":0_0" * 64 + "\n"}[form]
+    path = home / where
+    path.parent.mkdir(parents=True, exist_ok=True)
+    text = "---\n" + body + "---\nbody\n" if where.endswith("SKILL.md") else body
+    if where == "config.yaml":
+        text = path.read_text(encoding="utf-8") + body.replace("x:", "x_extra:", 1)
+    path.write_text(text, encoding="utf-8")
+    found = hermes_api.home_unreadable(home)
+    assert [named for named, _what in found] == [path], found        # on 4.2.5: [] (the finding before its name)
+    assert found[0][1] == hermes_api.TOO_COSTLY
+    result = restricted.check("members", world.root)
+    assert any("64 parts" in problem for problem in result.problems), result.problems
+
+
+def test_a_time_of_a_few_parts_passes(world):
+    """What a real profile writes (``1:30``, ``12:30:45``) and 64 parts pass; so does a string of colons that is no
+    number. Holds on 4.2.5 too."""
+    home = world.home("members")
+    (home / "status_phrases.yaml").write_text("a: 1:30\nb: 12:30:45\n" + _sexagesimal(64, "c: ")
+                                              + "d: '" + "a:" * 200 + "'\n", encoding="utf-8")
+    assert hermes_api.home_unreadable(home) == []
+
+
+def _values(count: int, key: str = "thinking") -> str:
+    """A status phrase file of about ``count`` values (a list of short phrases)."""
+    return f"{key}: [" + ", ".join(["p"] * (count - 2)) + "]\n"
+
+
+def test_the_yaml_hermes_loads_in_every_turn_is_bounded_in_values_together(world):
+    """#738 point 2, the cost per value: Hermes' loader took about 16 us a value with its C parser and 44 us with its
+    pure one (main), and Hermes loads ``config.yaml``, the status phrases, locales and skins of a member's home in
+    every routed turn; each file within the bound of one document (100 000 values) cost a turn 1.6 to 4.4 s, and
+    ``status_phrases/`` holds as many files as the bytes allow. Together they are bounded by 20 000 values, 30 times
+    what the homes of a gateway in use held. Red on 4.2.5: no finding."""
+    home = world.home("members")
+    (home / "status_phrases").mkdir()
+    for number in range(2):
+        (home / "status_phrases" / f"p{number}.yaml").write_text(_values(9_000), encoding="utf-8")
+    assert hermes_api.home_unreadable(home) == []
+    third = home / "status_phrases" / "p2.yaml"
+    third.write_text(_values(9_000), encoding="utf-8")
+    found = hermes_api.home_unreadable(home)
+    assert [named for named, _what in found] == [third], found       # on 4.2.5: [] (the finding before its name)
+    assert found[0][1] == hermes_api.TURN_VALUES
+    assert not restricted.check("members", world.root).ok
+
+
+def test_yaml_hermes_does_not_load_in_a_turn_is_not_counted_toward_it(world):
+    """A skill's frontmatter, a plugin's manifest and Hermes' copies of config.yaml are not loaded in every routed turn:
+    their values are bounded per document, not toward the turn's. Holds on 4.2.5 too."""
+    home = world.home("members")
+    for where in ("plugins/other/plugin.yaml", "backups/config/config.yaml.good.20261219-101742"):
+        (home / where).parent.mkdir(parents=True, exist_ok=True)
+        (home / where).write_text(_values(30_000, "name"), encoding="utf-8")
+    (home / "skills" / "notes").mkdir(parents=True)
+    (home / "skills" / "notes" / "SKILL.md").write_text("---\n" + _values(30_000, "name") + "---\nbody\n",
+                                                         encoding="utf-8")
+    assert hermes_api.home_unreadable(home) == []
+
+
+# ── #738 point 4 (b): the copies of config.yaml Hermes loads, and no others ────────────────────────────────────
+
+_BOMB = "a0: &a0 [x, x, x, x, x, x, x, x, x, x]\n" + "".join(
+    f"a{i}: &a{i} [" + ", ".join([f"*a{i - 1}"] * 10) + "]\n" for i in range(1, 8))
+
+
+@pytest.mark.parametrize("where", ["backups/config/config.yaml.corrupt.20261219-090000",
+                                   "backups/config/config.yaml.pre-setup.20261219-090000",
+                                   "backups/config/config.yaml.bak.1", "config.yaml.bak",
+                                   "config.yaml.pre-dsp424-20261218T225704Z"])
+@pytest.mark.parametrize("text", ["model: [unclosed\n" + "x: [" * 1100 + "\n", _BOMB])
+def test_a_copy_of_config_yaml_hermes_never_loads_is_no_finding(world, where, text):
+    """(b) Hermes parses one copy of config.yaml: its newest good one under ``backups/config/``
+    (``config_backups.load_newest_good_backup``, 0.23.2, 1.0.6 and main), never one of another reason or one beside the
+    file. Such a copy, broken or full of aliases, is no finding. Red on 4.2.5: "write it flatter", "write it without
+    such aliases"."""
+    home = world.home("members")
+    path = home / where
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    assert hermes_api.home_unreadable(home) == []
+
+
+def test_a_good_copy_beyond_a_bound_is_named_with_its_remedy(world):
+    """(b) A good copy Hermes may load, beyond a bound, is still a finding; the remedy is to remove it, not to rewrite
+    a file Hermes wrote. Red on 4.2.5: "write it without such aliases"."""
+    home = world.home("members")
+    path = home / "backups" / "config" / "config.yaml.good.20261219-090000"
+    path.parent.mkdir(parents=True)
+    path.write_text(_BOMB, encoding="utf-8")
+    problems = restricted.check("members", world.root).problems
+    assert len(problems) == 1 and str(path) in problems[0], problems
+    assert problems[0].endswith("; " + "remove that copy (Hermes loads its newest good copy of config.yaml when the "
+                                "file breaks, and writes a new one the next time it loads the file)"), problems

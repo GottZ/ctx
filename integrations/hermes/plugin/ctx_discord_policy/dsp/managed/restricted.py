@@ -445,11 +445,25 @@ def home_blocked(home: Path) -> list[str]:
     return [_blocked_text(path, what, "") for path, what in hermes_api.home_unreadable(home)]
 
 
+# The remedy for one of Hermes' good copies of config.yaml beyond a bound (the review of 4.2.5: the finding said to
+# rewrite a file Hermes wrote): the copy goes, Hermes writes the next one from the file when it next loads it.
+COPY_REMEDY = ("remove that copy (Hermes loads its newest good copy of config.yaml when the file breaks, and writes a "
+               "new one the next time it loads the file)")
+
+
 def _blocked_text(path: Path, what: str, reading: str) -> str:
     """The finding for what keeps the check from asking Hermes about the home (``hermes_api.home_unreadable``: a file
     Hermes would open that is no regular file or too large, a home beyond what the check walks, a config.yaml that
     expands too far; ``reading``: which reading of Hermes, "" for the whole check). The path as text any writer takes
-    (``hermes_api.shown``: a file name that is no UTF-8)."""
+    (``hermes_api.shown``: a file name that is no UTF-8). For one of Hermes' good copies of config.yaml, the remedy is to
+    remove it (:data:`COPY_REMEDY`)."""
+    text = _blocked_text_of(path, what, reading)
+    if Path(path).name.startswith(hermes_api.CONFIG_COPY_PREFIX) and "; " in text:
+        text = text.rsplit("; ", 1)[0] + "; " + COPY_REMEDY
+    return text
+
+
+def _blocked_text_of(path: Path, what: str, reading: str) -> str:
     shown = hermes_api.shown(path)
     if what == hermes_api.UNLISTED:
         return (f"{shown} is {what}: Hermes opens a file in it by its name when it reads the profile's home{reading}, "
@@ -471,7 +485,7 @@ def _blocked_text(path: Path, what: str, reading: str) -> str:
                 f"release without a guard against loops walks it without end{reading}, so the profile cannot be "
                 "checked; remove the link")
     if what == hermes_api.TOO_LARGE:
-        return (f"{shown} is larger than {hermes_api.SMALL_FILE_LIMIT} bytes: Hermes reads it whole when it reads the "
+        return (f"{shown} is larger than {hermes_api.limit_named(path)} bytes: Hermes reads it whole when it reads the "
                 f"profile's home{reading}, so the profile cannot be checked; make it smaller or remove it")
     if what == hermes_api.VIRTUAL:
         return (f"{shown} is {what}: what looks like a regular file there can be read without end or wait for a "
@@ -489,6 +503,16 @@ def _blocked_text(path: Path, what: str, reading: str) -> str:
         return (f"{shown} holds more than {hermes_api.HOME_VALUES} values once its YAML aliases are expanded (or an "
                 f"alias inside its own anchor): Hermes expands them each time it reads the file{reading}, so the "
                 "profile cannot be checked; write it without such aliases")
+    if what == hermes_api.TOO_COSTLY:
+        return (f"{shown} holds a YAML number of more than {hermes_api.HOME_YAML_PARTS} parts separated by colons (such "
+                f"as 1:00:00:...): YAML 1.1 reads it as one sexagesimal number, which Hermes' YAML loader computes in "
+                f"time that grows with the square of its parts each time it reads the file{reading}, so the profile "
+                "cannot be checked; write the value as a plain number")
+    if what == hermes_api.TURN_VALUES:
+        return (f"{shown} is where the YAML Hermes loads in every member's turn (config.yaml, status phrases, locales, "
+                f"skins and the other YAML at the top of the home) passes {hermes_api.HOME_TURN_VALUES} values "
+                f"together: Hermes' YAML loader takes time for each of them in every routed turn{reading}, so the "
+                "profile cannot be checked; take out what a member profile does not need")
     if what == hermes_api.TWO_WAYS:
         return (f"{shown} starts with more than one byte order mark: Hermes' readers drop one, two or none of them and "
                 f"read the file two ways when they read the profile's home{reading}, so the profile cannot be checked; "
