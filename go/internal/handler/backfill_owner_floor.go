@@ -254,8 +254,10 @@ func (r *ownerFloors) foldEveryScope(ctx context.Context, db *pgxpool.Pool) erro
 // caller's configuration sets: a key's configuration is the one at its home
 // scope, the owner's the one at the tenant's first scope. So when the
 // caller's configuration has a floor row of its own, its floor is read again
-// through SnapshotForTenantResolved and replaces callerFloor, and a
-// generation that did not build is an error (floorOf). Without such a row the
+// through SnapshotForTenantResolved and folded into callerFloor (the higher
+// level per scope: a generation newer than the request's snapshot does not
+// lower what the snapshot set), and a generation that did not build is an
+// error (floorOf). Without such a row the
 // caller inherits the base's floor, which callerFloor holds either way.
 //
 // An error leaves the caller no floor to apply (the caller's or an owner's
@@ -263,13 +265,14 @@ func (r *ownerFloors) foldEveryScope(ctx context.Context, db *pgxpool.Pool) erro
 // answers no page.
 func searchCeilingFloor(ctx context.Context, cfg ConfigStore, db pgxdb.Querier, callerScope string, callerFloor config.ScopeFloor, readScopes []string) (config.ScopeFloor, error) {
 	r := &ownerFloors{cfg: cfg, ctx: ctx, floors: map[string]config.ScopeFloor{}}
+	var resolved config.ScopeFloor
 	if callerScope != "" && !strings.HasPrefix(callerScope, "_") {
 		withRow, err := store.SettingScopesWithRow(ctx, db, scopeFloorSettingKey, []string{callerScope})
 		if err != nil {
 			return nil, fmt.Errorf("backfill floor: %w", err)
 		}
 		if withRow[callerScope] {
-			if callerFloor, err = r.floorOf(callerScope, true); err != nil {
+			if resolved, err = r.floorOf(callerScope, true); err != nil {
 				return nil, err
 			}
 		}
@@ -277,6 +280,9 @@ func searchCeilingFloor(ctx context.Context, cfg ConfigStore, db pgxdb.Querier, 
 	r.out = maps.Clone(callerFloor)
 	if r.out == nil {
 		r.out = config.ScopeFloor{}
+	}
+	for s, level := range resolved {
+		r.fold(s, level)
 	}
 	if err := r.foldReadScopes(ctx, db, readScopes); err != nil {
 		return nil, err
