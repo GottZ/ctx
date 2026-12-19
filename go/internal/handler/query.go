@@ -30,6 +30,7 @@ import (
 	"github.com/GottZ/ctx/internal/pgxdb"
 	"github.com/GottZ/ctx/internal/rrf"
 	"github.com/GottZ/ctx/internal/sensitivity"
+	"github.com/GottZ/ctx/internal/settings"
 	"github.com/GottZ/ctx/internal/store"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -2571,18 +2572,28 @@ func sensitivityScopes(sensMap map[string]store.BlockSensitivity) []string {
 // across ALL scopes the grantee tenant owns (design/07 §5.4): a grant-mediated
 // block is held to the grantee's strictest egress floor, never just its home
 // scope. Unconfigured scopes contribute nothing (SensPublic is the neutral fold
-// element). A lookup error is logged and returns SensPublic — the protection never
-// DEPENDS on this lookup, because GrantFloorDefault still applies in
-// annotateSensitivities (fail-closed by construction).
+// element). The floor of each scope is the one its tenant sets at every one of
+// its scopes (settings.OwnerFloor, issue #750) with the caller's floor folded
+// in, not the caller's home generation alone: a row another admin of the
+// tenant wrote at another home scope binds the tenant here as it does on the
+// query path and in the background. A lookup that fails (the tenant's
+// scopes, or a floor row whose configuration does not build) answers
+// credentials: the grant-mediated blocks then leave for no backend below
+// full trust, never on a lower floor than the tenant set.
 func (h *QueryHandler) granteeScopeFloor(ctx context.Context, tenantID string, floor config.ScopeFloor) backends.Sensitivity {
 	scopes, err := store.TenantScopes(ctx, h.pool, tenantID)
 	if err != nil {
-		slog.Warn("query: grantee scope floor lookup failed; GrantFloorDefault still applies", "error", err)
-		return backends.SensPublic
+		slog.Warn("query: grantee scope floor lookup failed; grant-mediated results act as credentials", "error", err)
+		return backends.SensCredentials
+	}
+	folded, err := settings.OwnerFloor(ctx, h.pool, h.cfg, floor, scopes)
+	if err != nil {
+		slog.Warn("query: grantee scope floor unreadable; grant-mediated results act as credentials", "error", err)
+		return backends.SensCredentials
 	}
 	maxFloor := backends.SensPublic
 	for _, s := range scopes {
-		maxFloor = backends.MaxSensitivity(maxFloor, floor.Apply(backends.SensPublic, s))
+		maxFloor = backends.MaxSensitivity(maxFloor, folded.Apply(backends.SensPublic, s))
 	}
 	return maxFloor
 }

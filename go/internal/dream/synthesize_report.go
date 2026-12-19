@@ -262,11 +262,14 @@ const dailySynthesisHourUTC = 3
 // language (Router.Language; empty = the legacy German report), and persists
 // the result as a synthesis/audit-trail block. Returns the new block_id, or
 // an empty string + nil error when there was zero activity to report.
-// The chain resolves for role digest at CONSTANT internal (E6): the prompt
-// carries aggregate counts + titles/categories — structure, not content. A
-// secret in a TITLE is a corpus hygiene problem, not a routing problem. Both
-// digest callers (03:00 scheduler iteration and the manual
-// POST /api/synthesize/daily trigger) gate identically through here.
+// The chain resolves for role digest at internal (E6) raised to the scope's
+// floor (r.FloorSens, issue #750): the prompt carries aggregate counts +
+// titles/categories — structure, not content. A secret in a TITLE is a corpus
+// hygiene problem, not a routing problem; a floor the tenant set for the scope
+// is the tenant's word about every block of it, titles included. Both digest
+// callers (03:00 scheduler iteration and the manual POST /api/synthesize/daily
+// trigger) gate identically through here, each with the floor of the scope's
+// tenant on its router.
 func GenerateDailyReport(ctx context.Context, pool *pgxpool.Pool, r *Router, scope string) (string, error) {
 	now := time.Now().UTC()
 	return generateDailyReportWindow(ctx, pool, r, scope,
@@ -397,11 +400,18 @@ func generateDailyReportWindow(ctx context.Context, pool *pgxpool.Pool, r *Route
 	// but a corruptor: the "Tagesbericht <date>" body comes back as a JSON
 	// envelope with a made-up key. It stays plain unconditionally — the
 	// pipeline's JSON-mode setting has nothing to decide here.
-	resp, served, attempts, err := r.chatPlain(ctx, backends.RoleDigest, backends.SensInternal,
+	//
+	// The level is internal (E6) raised to the floor of the report's scope
+	// (issue #750): every title and category the prompt shows is of a block
+	// of that scope, and a tenant that floors the scope above internal keeps
+	// them off a backend below its floor. The caller's router carries the
+	// floor (the scheduler's tenantRouter, the handler's request fold).
+	required := r.FloorSens(backends.SensInternal, scope)
+	resp, served, attempts, err := r.chatPlain(ctx, backends.RoleDigest, required,
 		sysPrompt, userPrompt, opts, DailySynthesisTimeout)
 	entry.Duration = time.Since(start)
 	entry.Err = err
-	r.applyChainTelemetry(entry, backends.RoleDigest, backends.SensInternal, served, resp, attempts, err)
+	r.applyChainTelemetry(entry, backends.RoleDigest, required, served, resp, attempts, err)
 	llm.StampSentVariant(entry, variants, attempts)
 
 	if resp != nil {

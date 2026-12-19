@@ -7,6 +7,7 @@ import (
 
 	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/llm"
+	"github.com/GottZ/ctx/internal/store"
 )
 
 // Hooks for the external tests of this package (package events_test). The
@@ -24,6 +25,39 @@ func (s *Scheduler) RunDreamLoopForTest(ctx context.Context) { s.runDreamLoop(ct
 
 // RunGuardVerdictsForTest runs one guard verdict pass (runGuardVerdicts).
 func (s *Scheduler) RunGuardVerdictsForTest(ctx context.Context) { s.runGuardVerdicts(ctx) }
+
+// LabelTopicsForTest runs one tick of the topic-label arm (labelTopicsOnce)
+// for every tenant of the overview loop's list, and returns each tick's
+// labelling state.
+func (s *Scheduler) LabelTopicsForTest(ctx context.Context) []string {
+	var states []string
+	for _, bt := range s.overviewTenants(ctx) {
+		s.labelTopicsOnce(ctx, bt)
+		st, _, _ := s.LabelingState()
+		states = append(states, st.State)
+	}
+	return states
+}
+
+// DailyReportsForTest writes the day's report of every tenant, as the 03:00
+// tick of runDailySynthesis does.
+func (s *Scheduler) DailyReportsForTest(ctx context.Context) { s.dailyReports(ctx) }
+
+// RunEmbedMigrationForTest runs one cycle of the re-embed migration arm as its
+// loop does (runEmbedMigration), the verify gate synchronous.
+func (s *Scheduler) RunEmbedMigrationForTest(ctx context.Context) bool {
+	s.embedVerifySync = true
+	return s.runEmbedMigration(ctx)
+}
+
+// SetTenantlessForTest makes the background take its tenant-less pass: one
+// pass over every scope under the base generation, as when the tenant
+// register cannot be read (backgroundTenants' fallback).
+func (s *Scheduler) SetTenantlessForTest() {
+	s.backgroundTenantsFn = func(context.Context) []backgroundTenant {
+		return []backgroundTenant{{scope: store.GlobalScope}}
+	}
+}
 
 // SetClassifyForTest answers the sensitivity audit's two questions with
 // answer instead of the classify chain.

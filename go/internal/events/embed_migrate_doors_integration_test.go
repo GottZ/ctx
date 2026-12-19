@@ -14,11 +14,17 @@ import (
 // The test doors of the migration arm: one cycle with an injected router and
 // config (backfillOneEmbedding test convention), and one round of one block.
 
-// runEmbedMigrationCycle is embedMigrationCycle without the full flag.
+// runEmbedMigrationCycle is embedMigrationCycle without the full flag, on
+// the injected router's floor as it is (keepRouterFloor).
 func (s *Scheduler) runEmbedMigrationCycle(ctx context.Context, router *dream.Router, cfg *config.Config) error {
-	_, err := s.embedMigrationCycle(ctx, router, cfg)
+	_, err := s.embedMigrationCycle(ctx, router, cfg, keepRouterFloor)
 	return err
 }
+
+// keepRouterFloor is the floor step of a test cycle with an injected router:
+// the router keeps the floor the test gave it (the production step,
+// migrationFloor, folds every tenant's rows; issue #750).
+func keepRouterFloor(context.Context, *dream.Router, *config.Config) error { return nil }
 
 // migrateOneEmbedding is one round of one block outside a cycle (the tests'
 // door to the single path): the round of a run with one unit and a quota of

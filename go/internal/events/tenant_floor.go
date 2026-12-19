@@ -5,11 +5,14 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
+	"slices"
 
 	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/config"
 	"github.com/GottZ/ctx/internal/dream"
 	"github.com/GottZ/ctx/internal/settings"
+	"github.com/GottZ/ctx/internal/store"
 )
 
 // errTenantFloor marks a background run of a tenant that sends nothing: the
@@ -52,8 +55,9 @@ func (s *Scheduler) tenantFloor(ctx context.Context, cfg *config.Config, bt back
 }
 
 // tenantRouter is newRouter for the iterated tenant bt with the floor of
-// tenantFloor (tenantFloorFn): the router of the embed arm, of the dream loop (its inline
-// backfill and its cycle) and of the guard verdicts. An error is
+// tenantFloor (tenantFloorFn) and the scopes it names (Router.FloorScopes):
+// the router of the embed arm, of the dream loop (its inline backfill and its
+// cycle), of the guard verdicts and of the daily report. An error is
 // tenantFloor's; the caller skips the tenant for this round.
 func (s *Scheduler) tenantRouter(ctx context.Context, cfg *config.Config, bt backgroundTenant) (*dream.Router, error) {
 	f, err := s.tenantFloorFn(ctx, cfg, bt)
@@ -62,7 +66,31 @@ func (s *Scheduler) tenantRouter(ctx context.Context, cfg *config.Config, bt bac
 	}
 	r := s.newRouter(cfg, bt.scope)
 	r.Floor = f.Apply
+	if bt.owned == nil {
+		// Only the pick that reaches every scope reads them (backfillClasses);
+		// a bound pick leaves a lifted scope out by its owned list.
+		r.FloorScopes = slices.Sorted(maps.Keys(f))
+	}
 	return r, nil
+}
+
+// migrationFloorFn raises a migration cycle's router to the floor its sends
+// take (embedMigrationCycle).
+type migrationFloorFn func(ctx context.Context, router *dream.Router, cfg *config.Config) error
+
+// migrationFloor is the floor of the re-embed migration (issue #750): the
+// migration is no per-tenant iteration, its rounds pick the blocks of every
+// scope and its space check embeds an anchor block of any scope, so its
+// router takes the fold over every scope (tenantFloor for the tenant-less
+// pass: cfg's floor raised by the floor of every row of every tenant). An
+// error wraps errTenantFloor; the cycle then sends nothing.
+func (s *Scheduler) migrationFloor(ctx context.Context, router *dream.Router, cfg *config.Config) error {
+	f, err := s.tenantFloorFn(ctx, cfg, backgroundTenant{scope: store.GlobalScope})
+	if err != nil {
+		return err
+	}
+	router.Floor = f.Apply
+	return nil
 }
 
 // dreamRouter is the dream loop's router for the iterated tenant bt

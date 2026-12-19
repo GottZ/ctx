@@ -522,7 +522,7 @@ func TestEmbedMigrateBatchedReview_Integration(t *testing.T) {
 		}
 		release := lockAllBlocks(t, pool)
 		defer release()
-		full, err := s.embedMigrationCycle(ctx, backfillRouter(oneRow(srv.srv.URL), d), migCfg(8, 0))
+		full, err := s.embedMigrationCycle(ctx, backfillRouter(oneRow(srv.srv.URL), d), migCfg(8, 0), keepRouterFloor)
 		if err != nil {
 			t.Fatalf("cycle: %v", err)
 		}
