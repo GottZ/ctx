@@ -24,7 +24,9 @@
 // of 195 with the level as a filter read the whole scope) — and EXPLAINs
 // page 1 and a page at 80 % depth of each case as the store sends it, at
 // both random_page_cost values, as a generic and as a custom plan. A page
-// may read ceilCostArmBuffers per arm, whatever its scopes hold. A browse
+// may read ceilCostArmBuffers per arm, whatever its scopes hold (no case
+// here sets types_exclude, which is a filter in the arms: an arm then reads
+// past the excluded rows and the bound does not hold). A browse
 // with a category below `credentials` keeps the statement before, planned
 // with its parameters; its page may not read more than a tenth of the heap.
 //
@@ -146,7 +148,8 @@ func ceilCostSeed(rows int) func(ctx context.Context, pool *pgxpool.Pool) error 
 
 // ceilCostArmBuffers is what a page of a walk may read per arm: the descent
 // and up to limit + 1 rows of the arm's range. Measured here: 5 to 20
-// buffers per arm.
+// buffers per arm. It holds without types_exclude only: that filter makes
+// an arm read past the rows it drops.
 const ceilCostArmBuffers = 30
 
 func TestSearchSensitivityCeilingPageCost(t *testing.T) {
