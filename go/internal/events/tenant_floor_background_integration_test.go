@@ -161,7 +161,7 @@ type bgFixture struct {
 	builds atomic.Int64
 }
 
-func bgSetup(t *testing.T) *bgFixture {
+func bgSetup(t *testing.T, env ...string) *bgFixture {
 	t.Helper()
 	for _, v := range config.EnvVars() {
 		t.Setenv(v, "")
@@ -171,6 +171,9 @@ func bgSetup(t *testing.T) *bgFixture {
 	t.Setenv("CTX_READ_SCOPES", strings.Join([]string{"private", "shared", "work", bgFirst, bgHome, bgFloored, bgLoose}, ","))
 	t.Setenv("CTX_DREAM_IDLE_WAIT", "1")
 	t.Setenv("CTX_GUARD_VERDICT", guard.VerdictLLM)
+	for i := 0; i+1 < len(env); i += 2 { // more of the environment: name, value pairs
+		t.Setenv(env[i], env[i+1])
+	}
 	pool := testdb.SetupTestDB(t)
 	ctx := context.Background()
 	f := &bgFixture{pool: pool}

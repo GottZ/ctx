@@ -15,6 +15,7 @@ import (
 	"github.com/GottZ/ctx/internal/dispatch"
 	"github.com/GottZ/ctx/internal/embed"
 	"github.com/GottZ/ctx/internal/embedmigration"
+	"github.com/GottZ/ctx/internal/settings"
 )
 
 // endpointProbeTimeout bounds one probe (three wire calls of one short text).
@@ -72,6 +73,14 @@ func (h *ManageHandler) endpointProbes(ctx context.Context, toBackend, fromModel
 			rows = append(rows, b)
 		}
 	}
+	var floor func(backends.Sensitivity, string) backends.Sensitivity
+	if stored != storedNone {
+		f, err := h.migrationFloor(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("embed-migration: endpoint probe: %w", err)
+		}
+		floor = f
+	}
 	out := make([]*embedmigration.EndpointProbe, 0, len(rows))
 	for i := range rows {
 		p, err := h.probeRow(ctx, rows[i], fromModel, toModel)
@@ -83,13 +92,36 @@ func (h *ManageHandler) endpointProbes(ctx context.Context, toBackend, fromModel
 			if i > 0 {
 				target = &rows[0]
 			}
-			if err := h.probeStoredSpace(ctx, p, rows[i], target, toModel, stored == storedWhole); err != nil {
+			if err := h.probeStoredSpace(ctx, p, rows[i], target, toModel, stored == storedWhole, floor); err != nil {
 				return nil, err
 			}
 		}
 		out = append(out, p)
 	}
 	return out, nil
+}
+
+// migrationFloor is the floor the stored-space probe sends a block's text by
+// (issue #750): the floor the migration arm sends it by, the base
+// configuration's floor raised by the floor of every row of every tenant
+// (settings.OwnerFloorEveryScope; events.migrationFloor is the arm's). The
+// anchor can be a block of any scope. A floor that cannot be read is an
+// error, and the probe sends no block: create, confirm and status refuse, as
+// for a probe that failed. A handler without config wiring (unit tests)
+// applies no floor.
+func (h *ManageHandler) migrationFloor(ctx context.Context) (func(backends.Sensitivity, string) backends.Sensitivity, error) {
+	if h.cfg == nil {
+		return nil, nil
+	}
+	base := h.cfg.SnapshotForTenant(ctx, backends.GlobalScope)
+	if base == nil {
+		return nil, nil
+	}
+	f, err := settings.OwnerFloorEveryScope(ctx, h.pool, h.cfg, base.Pool.ScopeSensitivityFloor)
+	if err != nil {
+		return nil, fmt.Errorf("the sensitivity floor of the stored blocks could not be read: %w", err)
+	}
+	return f.Apply, nil
 }
 
 // storedLook is where endpointProbes looks for stored vectors.
@@ -106,21 +138,17 @@ const (
 // a row other than to_backend (target) also against to_backend's vector of
 // the same block, when to_backend may see it — the stored block may be one
 // the row stored itself (harrier wave 1c review). No stored block, or none
-// the row's trust admits under the base configuration's scope floors (the
-// arm's), records nothing for to_backend and in create's look (the window);
+// the row's trust admits under the floor the arm sends by (floor), records
+// nothing for to_backend and in create's look (the window);
 // a row other than to_backend then embeds spaceCheckText beside to_backend
 // when whole (the confirm, and the status of a migration that stored):
 // unchecked, the confirm would flip it, and after the swap it embeds the
 // blocks its trust admits into the serving column (review of #644). The same
 // when to_backend may not see the row's stored block (issue #650): that
 // vector can be the row's own, and nothing else held the row to to_backend.
-func (h *ManageHandler) probeStoredSpace(ctx context.Context, p *embedmigration.EndpointProbe, row backends.Backend, target *backends.Backend, toModel string, whole bool) error {
-	var floor func(backends.Sensitivity, string) backends.Sensitivity
-	if h.cfg != nil {
-		if cfg := h.cfg.SnapshotForTenant(ctx, backends.GlobalScope); cfg != nil {
-			floor = cfg.Pool.ScopeSensitivityFloor.Apply
-		}
-	}
+// floor is the arm's (migrationFloor): every tenant's rows folded in.
+func (h *ManageHandler) probeStoredSpace(ctx context.Context, p *embedmigration.EndpointProbe, row backends.Backend, target *backends.Backend, toModel string, whole bool,
+	floor func(backends.Sensitivity, string) backends.Sensitivity) error {
 	a, err := embedmigration.FindAnchor(ctx, h.pool, toModel, whole, &row, floor, nil)
 	if err != nil {
 		return fmt.Errorf("embed-migration: endpoint probe: %w", err)

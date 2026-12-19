@@ -1,0 +1,197 @@
+//go:build integration
+
+package main
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/GottZ/ctx/internal/schemacontract"
+	"github.com/GottZ/ctx/internal/testdb"
+)
+
+// Issue #753 at the boot: an index of the manifest with indisvalid false
+// stops a boot in mode enforce when it is the leftover of an aborted
+// CREATE INDEX CONCURRENTLY, and does not stop it while the build runs.
+
+// The index of migration 195 and the build of its runbook.
+const (
+	bootIndex753 = "idx_blocks_scope_updated"
+	bootCIC753   = `CREATE INDEX CONCURRENTLY idx_blocks_scope_updated ON context_blocks (scope, updated_at DESC, id DESC) WHERE NOT is_archived`
+)
+
+// buildBehindSnapshot drops the index of 195 and starts the runbook's build
+// behind a transaction holding an older snapshot: the build builds the index
+// (indisready) and waits for that snapshot with indisvalid false. It returns
+// the builder's pid, the build's outcome and the func that ends the snapshot.
+func buildBehindSnapshot(t *testing.T, pool *pgxpool.Pool) (int, <-chan error, func()) {
+	t.Helper()
+	ctx := context.Background()
+	if _, err := pool.Exec(ctx, `DROP INDEX `+bootIndex753); err != nil {
+		t.Fatalf("drop %s: %v", bootIndex753, err)
+	}
+	holder, err := pool.Acquire(ctx)
+	if err != nil {
+		t.Fatalf("acquire: %v", err)
+	}
+	if _, err := holder.Exec(ctx, `BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM _migrations`); err != nil {
+		holder.Release()
+		t.Fatalf("snapshot holder: %v", err)
+	}
+	ended := false
+	release := func() {
+		if !ended {
+			ended = true
+			_, _ = holder.Exec(ctx, `ROLLBACK`)
+			holder.Release()
+		}
+	}
+	t.Cleanup(release)
+
+	outcome := make(chan error, 1)
+	go func() {
+		_, err := pool.Exec(ctx, bootCIC753)
+		outcome <- err
+	}()
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		var pid int
+		err := pool.QueryRow(ctx, `
+SELECT p.pid FROM pg_stat_progress_create_index p JOIN pg_class c ON c.oid = p.index_relid
+ WHERE c.relname = $1 AND p.phase = 'waiting for old snapshots'`, bootIndex753).Scan(&pid)
+		if err == nil {
+			return pid, outcome, release
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the build of %s did not reach its wait for old snapshots: %v", bootIndex753, err)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// TestSchemaContractBoot_Enforce_ExitsOnAnAbortedIndexBuild: the runbook's
+// build cancelled leaves the index of 195 INVALID with its exact definition.
+// Before #753 the contract read it as present and an enforce boot started on
+// it; it is breaking now, as the missing index is.
+func TestSchemaContractBoot_Enforce_ExitsOnAnAbortedIndexBuild(t *testing.T) {
+	pool, dsn := testdb.SetupTestDBWithDSN(t)
+	pid, outcome, release := buildBehindSnapshot(t, pool)
+	if _, err := pool.Exec(context.Background(), `SELECT pg_cancel_backend($1)`, pid); err != nil {
+		t.Fatalf("cancel the build: %v", err)
+	}
+	var pgErr *pgconn.PgError
+	if err := <-outcome; !errors.As(err, &pgErr) || pgErr.Code != "57014" {
+		t.Fatalf("cancelled build ended with %v, want 57014", err)
+	}
+	release()
+
+	out, exitCode := runContractBootHelper(t, dsn, schemacontract.ModeEnforce)
+	if exitCode != 1 {
+		t.Fatalf("exit code = %d, want 1 — an aborted build's INVALID index is breaking\noutput:\n%s", exitCode, out)
+	}
+	for _, want := range []string{"inactive_object", bootIndex753, "DROP INDEX CONCURRENTLY"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("output does not contain %q:\n%s", want, out)
+		}
+	}
+}
+
+// TestSchemaContractBoot_Enforce_StartsWhileAnIndexIsBuilt: a boot in mode
+// enforce while the runbook's CREATE INDEX CONCURRENTLY runs (indisvalid
+// false until its last phase) starts: the index is a param drift while it is
+// built. A restart during the build of a large table must not turn the
+// runbook into an outage. Green before #753 as well (the contract did not
+// read validity); it holds the line the aborted build's test draws.
+func TestSchemaContractBoot_Enforce_StartsWhileAnIndexIsBuilt(t *testing.T) {
+	pool, dsn := testdb.SetupTestDBWithDSN(t)
+	_, outcome, release := buildBehindSnapshot(t, pool)
+
+	out, exitCode := runContractBootHelper(t, dsn, schemacontract.ModeEnforce)
+	if exitCode != 0 || !strings.Contains(out, "schemaContractBoot returned") {
+		t.Fatalf("exit code = %d, want 0 — an index being built must not stop an enforce boot\noutput:\n%s", exitCode, out)
+	}
+
+	release()
+	if err := <-outcome; err != nil {
+		t.Fatalf("the build after the snapshot ended: %v", err)
+	}
+	out, exitCode = runContractBootHelper(t, dsn, schemacontract.ModeEnforce)
+	if exitCode != 0 {
+		t.Fatalf("exit code after the build = %d, want 0\noutput:\n%s", exitCode, out)
+	}
+}
+
+// TestSchemaContractBoot_Enforce_StartsWhileALeftoverIsReindexed: the other
+// repair of a leftover, REINDEX INDEX CONCURRENTLY, builds a copy and reports
+// the copy from its build phase on. A boot in mode enforce whose role sees
+// that progress row (here the role that runs the REINDEX) refused to start
+// in the middle of the repair, with advice to drop the index. It starts, and
+// after the repair the contract is ok.
+func TestSchemaContractBoot_Enforce_StartsWhileALeftoverIsReindexed(t *testing.T) {
+	pool, dsn := testdb.SetupTestDBWithDSN(t)
+	ctx := context.Background()
+	pid, outcome, release := buildBehindSnapshot(t, pool)
+	if _, err := pool.Exec(ctx, `SELECT pg_cancel_backend($1)`, pid); err != nil {
+		t.Fatalf("cancel the build: %v", err)
+	}
+	var pgErr *pgconn.PgError
+	if err := <-outcome; !errors.As(err, &pgErr) || pgErr.Code != "57014" {
+		t.Fatalf("cancelled build ended with %v, want 57014", err)
+	}
+	release()
+
+	holder, err := pool.Acquire(ctx)
+	if err != nil {
+		t.Fatalf("acquire: %v", err)
+	}
+	if _, err := holder.Exec(ctx, `BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM _migrations`); err != nil {
+		holder.Release()
+		t.Fatalf("snapshot holder: %v", err)
+	}
+	ended := false
+	endSnapshot := func() {
+		if !ended {
+			ended = true
+			_, _ = holder.Exec(ctx, `ROLLBACK`)
+			holder.Release()
+		}
+	}
+	t.Cleanup(endSnapshot)
+	repaired := make(chan error, 1)
+	go func() {
+		_, err := pool.Exec(ctx, `REINDEX INDEX CONCURRENTLY `+bootIndex753)
+		repaired <- err
+	}()
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		var n int
+		if err := pool.QueryRow(ctx, `SELECT count(*) FROM pg_stat_progress_create_index
+			WHERE command = 'REINDEX CONCURRENTLY' AND phase = 'waiting for old snapshots'`).Scan(&n); err == nil && n == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the REINDEX did not reach its wait for old snapshots")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	out, exitCode := runContractBootHelper(t, dsn, schemacontract.ModeEnforce)
+	if exitCode != 0 || !strings.Contains(out, "schemaContractBoot returned") {
+		t.Fatalf("exit code = %d, want 0 — a leftover in repair must not stop an enforce boot\noutput:\n%s", exitCode, out)
+	}
+
+	endSnapshot()
+	if err := <-repaired; err != nil {
+		t.Fatalf("the REINDEX after the snapshot ended: %v", err)
+	}
+	out, exitCode = runContractBootHelper(t, dsn, schemacontract.ModeEnforce)
+	if exitCode != 0 {
+		t.Fatalf("exit code after the repair = %d, want 0\noutput:\n%s", exitCode, out)
+	}
+}

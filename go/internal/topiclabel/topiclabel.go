@@ -96,6 +96,9 @@ const (
 	StateNoBackend      = "no-backend"
 	StateBelowThreshold = "below-threshold"
 	StateActive         = "active"
+	// StateFloorUnreadable: the tick's tenant has a sensitivity floor the
+	// caller could not read (issue #750), so the tick labels nothing for it.
+	StateFloorUnreadable = "floor-unreadable"
 )
 
 // Config is the resolved policy of one run. Passed as values rather than as a
@@ -131,7 +134,8 @@ type Deps struct {
 	// (tests, an unwired dispatcher).
 	Demand func() int
 	// Floor raises a required sensitivity to a scope's floor (raise-only). nil
-	// = no floor configured.
+	// = no floor configured. The scheduler sets the floor of the tick's tenant,
+	// its rows at every one of its scopes folded in (issue #750).
 	Floor func(backends.Sensitivity, string) backends.Sensitivity
 	// Chat is the dispatch seam. Production is chainCall; tests substitute a
 	// fake backend with a call counter, which is the only way the gates can

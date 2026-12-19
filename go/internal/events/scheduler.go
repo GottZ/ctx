@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -821,11 +822,12 @@ func (s *Scheduler) enforcing() bool {
 // tenant). The default tenant's '_global' is the shared-only view — byte-
 // identical to the pre-T38 hardcoded "". The scope floor is cfg's
 // (Pool.ScopeSensitivityFloor from SnapshotForTenant, §4.4-(c)), the floor of
-// the configuration alone: the routers of the embed arm, the dream loop and
-// the guard verdicts are built by tenantRouter, which raises it by the floor
-// of every row the iterated tenant keeps (issue #750). The daily report and
-// the _global-scoped callers (embed migration, recall check, the arm's worker
-// count) build theirs here.
+// the configuration alone: the routers of the embed arm, the dream loop, the
+// guard verdicts, the daily report and the embed migration are built by
+// tenantRouter, which raises it by the floor of every row the iterated tenant
+// keeps (issue #750; the migration's over every tenant's rows). The callers
+// that only resolve a chain and send no block (the recall check's model, the
+// arm's worker count) build theirs here.
 func (s *Scheduler) newRouter(cfg *config.Config, tenant string) *dream.Router {
 	return &dream.Router{
 		Pool:       s.backendPool,
@@ -1140,35 +1142,48 @@ func (s *Scheduler) runDailySynthesis(ctx context.Context) {
 			slog.Info("scheduler: dangling-link cleanup", "removed", n)
 		}
 
-		// One report per tenant per day-iteration (06-C6 / T38): each runs under
-		// its own config generation, a tenant-visible Chain (newRouter tenant),
-		// and its entitlement-clamped home scope. Single-tenant: a 1-element loop
-		// over _global == the pre-T13 single pass.
-		for _, bt := range s.backgroundTenantsFn(ctx) {
-			cfg := s.cfg.SnapshotForTenant(ctx, bt.scope)
-			router := s.newRouter(cfg, bt.scope)
-			scope := effectiveHomeScope(cfg.Scheduler.HomeScope, bt.owned)
-			if scope == "" {
-				scope = "private"
-			}
+		s.dailyReports(ctx)
+	}
+}
 
-			slog.Info("scheduler: daily synthesis started", "scope", scope)
-
-			blockID, err := dream.GenerateDailyReport(bt.runCtx(ctx), s.pool, router, scope)
-			if errors.Is(err, store.ErrRunTenantGone) {
-				slog.Info("scheduler: daily synthesis skipped — its tenant is not active", "scope", scope)
-				continue
-			}
-			if err != nil {
-				slog.Error("scheduler: daily synthesis failed", "error", err, "scope", scope)
-				continue
-			}
-			if blockID == "" {
-				slog.Info("scheduler: daily synthesis skipped (no activity)", "scope", scope)
-				continue
-			}
-			slog.Info("scheduler: daily synthesis completed", "block_id", blockID, "scope", scope)
+// dailyReports writes the day's report of every tenant (06-C6 / T38): each
+// runs under its own config generation, a tenant-visible Chain (the router's
+// tenant), and its entitlement-clamped home scope. Single-tenant: a 1-element
+// loop over _global == the pre-T13 single pass.
+//
+// The report's prompt shows titles and categories of the scope's new blocks,
+// so its chain takes the tenant's floor, its rows at every one of its scopes
+// folded in (tenantRouter, issue #750). A floor that cannot be read skips
+// that tenant's report for the day; the other tenants' reports are written.
+func (s *Scheduler) dailyReports(ctx context.Context) {
+	for _, bt := range s.backgroundTenantsFn(ctx) {
+		cfg := s.cfg.SnapshotForTenant(ctx, bt.scope)
+		scope := effectiveHomeScope(cfg.Scheduler.HomeScope, bt.owned)
+		if scope == "" {
+			scope = "private"
 		}
+		router, err := s.tenantRouter(ctx, cfg, bt)
+		if err != nil {
+			slog.Error("scheduler: daily synthesis of a tenant skipped, its sensitivity floor could not be read", "scope", scope, "error", err)
+			continue
+		}
+
+		slog.Info("scheduler: daily synthesis started", "scope", scope)
+
+		blockID, err := dream.GenerateDailyReport(bt.runCtx(ctx), s.pool, router, scope)
+		if errors.Is(err, store.ErrRunTenantGone) {
+			slog.Info("scheduler: daily synthesis skipped — its tenant is not active", "scope", scope)
+			continue
+		}
+		if err != nil {
+			slog.Error("scheduler: daily synthesis failed", "error", err, "scope", scope)
+			continue
+		}
+		if blockID == "" {
+			slog.Info("scheduler: daily synthesis skipped (no activity)", "scope", scope)
+			continue
+		}
+		slog.Info("scheduler: daily synthesis completed", "block_id", blockID, "scope", scope)
 	}
 }
 
@@ -2709,10 +2724,12 @@ var backfillSensLevels = [...]backends.Sensitivity{
 // and the scopes whose floor lifts above the ceiling are Dead. The floors are
 // read through router.FloorSens (tenantRouter: cfg's floor raised by the
 // floor of every row of the tenant, issue #750). The Dead list of the
-// unbounded pass names the scopes of cfg's floor: a scope only a row beside
-// a configuration lifts is not Dead there, and a pick of its block finds no
-// chain at FloorSens and sends nothing. A ceiling below 0 (the embed role is
-// out for this tenant: eject profile, disabled rows) gives no branch.
+// unbounded pass names the scopes of cfg's floor and the scopes of the
+// router's folded floor (Router.FloorScopes): a scope only a row beside a
+// configuration lifts is Dead there too, so its oldest block does not hold
+// the head of the pass (issue #750, the check of #755). A ceiling below 0
+// (the embed role is out for this tenant: eject profile, disabled rows)
+// gives no branch.
 func backfillClasses(router *dream.Router, cfg *config.Config, owned []string, ceiling int) store.PendingClasses {
 	cl := store.NewPendingClasses()
 	lifted := func(scope string) bool {
@@ -2739,12 +2756,13 @@ func backfillClasses(router *dream.Router, cfg *config.Config, owned []string, c
 		return cl
 	}
 	cl.Shared = append(cl.Shared, levels...)
-	for scope := range cfg.Pool.ScopeSensitivityFloor {
+	floored := slices.Concat(slices.Collect(maps.Keys(cfg.Pool.ScopeSensitivityFloor)), router.FloorScopes)
+	slices.Sort(floored)
+	for _, scope := range slices.Compact(floored) {
 		if lifted(scope) {
 			cl.Dead = append(cl.Dead, scope)
 		}
 	}
-	slices.Sort(cl.Dead)
 	return cl
 }
 
