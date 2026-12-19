@@ -44,7 +44,7 @@ type classifyInputs struct {
 // synthesisInputs are the inputs of buildPromptWith for every rendering a
 // synthesis call may send: the query, the temporal dates, the clock reading,
 // and per rendering — "" for the body, else the variant's name — the
-// sources its budget pass kept and their cut. The body's text is the one
+// sources its budget pass kept, their cut and the rooms the pass left them. The body's text is the one
 // the call's prompt identity names (selectSystemPrompt), a variant's the
 // one its name does (synthesisVariants). Now needs no zone: the builder
 // only formats its date, which the offset JSON keeps decides.
@@ -59,6 +59,9 @@ type synthesisInputs struct {
 type synthesisRendering struct {
 	Sources   []synthesisSourceInput `json:"sources"`
 	SourceCut int                    `json:"source_cut"`
+	// Rooms are the rooms the budget pass left the sources, by index, as
+	// buildPromptWith takes them; absent when no source was trimmed (#723).
+	Rooms []int `json:"rooms,omitempty"`
 }
 
 // synthesisSourceInput is a Source as buildPromptWith reads it, with its id
@@ -89,7 +92,7 @@ func synthesisArchive(query string, dates []TemporalDate, now time.Time, nonce s
 	var scopes []string
 	for _, name := range slices.Sorted(maps.Keys(builds)) {
 		b := builds[name]
-		r := synthesisRendering{SourceCut: b.cut, Sources: make([]synthesisSourceInput, len(b.sources))}
+		r := synthesisRendering{SourceCut: b.cut, Rooms: b.rooms, Sources: make([]synthesisSourceInput, len(b.sources))}
 		for i, s := range b.sources {
 			if s.Scope == "" {
 				return nil

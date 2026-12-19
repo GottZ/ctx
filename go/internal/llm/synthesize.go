@@ -272,8 +272,10 @@ type synthesisBuild struct {
 	system, user string
 	sources      []Source
 	report       promptguard.Report
-	// cut is the per-source rune cut the rendering was built with.
-	cut int
+	// cut is the per-source rune cut the rendering was built with, rooms the
+	// rooms its budget pass left the sources, by index (nil: no pass trimmed).
+	cut   int
+	rooms []int
 }
 
 // synthesisVariants are the variants by body id, then by name — the body the
@@ -575,6 +577,10 @@ const (
 	// not have. Mirrors the same floor inside promptguard.Assemble.
 	minSourceContentRunes = 64
 
+	// noBudgetRoom is the room of a source the budget pass did not shorten:
+	// sourceContent cuts it at the per-source cut alone.
+	noBudgetRoom = -1
+
 	// securityClose is the tail both prompt literals end on. The nonce rule is
 	// spliced in FRONT of it so the prompt keeps exactly ONE <security>
 	// element — promptguard.Rule returns its sentence bare for this reason; a
@@ -677,7 +683,7 @@ func BuildPrompt(originalQuery string, sources []Source, temporalDates []Tempora
 // measured.
 func buildPrompt(originalQuery string, sources []Source, temporalDates []TemporalDate, s SynthesisSettings, sourceCut int) (systemPrompt, userPrompt string) {
 	body, _ := selectSystemPrompt(s)
-	return buildPromptWith(synthesisVariant{body: body}, promptguard.NewNonce(), time.Now(), originalQuery, sources, temporalDates, sourceCut)
+	return buildPromptWith(synthesisVariant{body: body}, promptguard.NewNonce(), time.Now(), originalQuery, sources, nil, temporalDates, sourceCut)
 }
 
 // BuildPromptVariant is BuildPrompt with the variant of the selected body
@@ -693,7 +699,7 @@ func BuildPromptVariant(variant, originalQuery string, sources []Source, tempora
 	if !ok {
 		return "", "", false
 	}
-	systemPrompt, userPrompt = buildPromptWith(v, promptguard.NewNonce(), time.Now(), originalQuery, sources, temporalDates,
+	systemPrompt, userPrompt = buildPromptWith(v, promptguard.NewNonce(), time.Now(), originalQuery, sources, nil, temporalDates,
 		SourceRuneCap(s.MaxSourceRunes, len(sources)))
 	return systemPrompt, userPrompt, true
 }
@@ -705,7 +711,11 @@ func BuildPromptVariant(variant, originalQuery string, sources []Source, tempora
 // is a pure function of its arguments (the call archive keeps them as the
 // call's inputs, #680); now is read only for the date line of a query with
 // temporal references.
-func buildPromptWith(v synthesisVariant, nonce string, now time.Time, originalQuery string, sources []Source, temporalDates []TemporalDate, sourceCut int) (systemPrompt, userPrompt string) {
+//
+// rooms are the rooms fitSourcesToBudget left the sources, by index (nil: no
+// budget pass ran). The builder makes the one cut each source gets
+// (sourceContent).
+func buildPromptWith(v synthesisVariant, nonce string, now time.Time, originalQuery string, sources []Source, rooms []int, temporalDates []TemporalDate, sourceCut int) (systemPrompt, userPrompt string) {
 	systemPrompt = withNonceRule(v.body, nonce)
 	// W02-4: conditional, exactly like the temporal block below — a prompt with
 	// no foreign-text source keeps its pre-wave bytes, which is what leaves the
@@ -757,7 +767,11 @@ func buildPromptWith(v synthesisVariant, nonce string, now time.Time, originalQu
 		// Truncation runs BEFORE the guard, so the cap keeps measuring the
 		// original text rather than a CGJ-inflated one (same order as
 		// buildClassifyUser).
-		content := util.TruncateRunesWithSuffix(src.Content, redact.Truncated, sourceCut)
+		room := noBudgetRoom
+		if rooms != nil {
+			room = rooms[i]
+		}
+		content := sourceContent(src.Content, sourceCut, room)
 
 		// Title and category stay in their ATTRIBUTE positions — no ClampLine:
 		// unlike the dream header lines (design 04 §2.3-c2) this position is
@@ -828,7 +842,15 @@ func chainWindows(chain []backends.Backend) []int {
 //
 // sourceCut is the per-source cut the builder will apply (SourceRuneCap), so
 // each source is charged at the length it will be rendered at.
-func fitSourcesToBudget(systemPrompt, question string, sources []Source, budget, sourceCut int) ([]Source, promptguard.Report) {
+//
+// The pass does not cut a source itself (#723). It returns the kept sources
+// unchanged and, by index, the room it leaves each one (noBudgetRoom where it
+// did not shorten the source); the builder makes the one cut with the same
+// function the pass measures with (sourceContent). A pass that cut the capped
+// text to its room and a builder that cut the result again at the per-source
+// cut rendered a source trimmed by 1 to 14 runes over its room, with a broken
+// double marker.
+func fitSourcesToBudget(systemPrompt, question string, sources []Source, budget, sourceCut int) ([]Source, []int, promptguard.Report) {
 	parts := make([]promptguard.Part, 0, len(sources)+2)
 	parts = append(parts,
 		promptguard.Part{Kind: "system", Payload: systemPrompt + promptguard.CanonicalRule(), Priority: promptguard.PriorityRule},
@@ -841,14 +863,14 @@ func fitSourcesToBudget(systemPrompt, question string, sources []Source, budget,
 		parts = append(parts, promptguard.Part{
 			Kind:     sourceMarkerKind,
 			Ref:      strconv.Itoa(i + 1),
-			Payload:  util.TruncateRunesWithSuffix(src.Content, redact.Truncated, sourceCut) + src.Title + src.Category,
+			Payload:  sourceContent(src.Content, sourceCut, noBudgetRoom) + src.Title + src.Category,
 			Priority: promptguard.PriorityContent,
 		})
 	}
 
 	_, rep := promptguard.Assemble(parts, budget)
 	if rep.Err != nil || !rep.Cut() {
-		return sources, rep
+		return sources, nil, rep
 	}
 
 	// Apply the verdict: keep the sources whose part survived, in input order.
@@ -864,6 +886,7 @@ func fitSourcesToBudget(systemPrompt, question string, sources []Source, budget,
 		}
 	}
 	kept := make([]Source, 0, len(sources))
+	rooms := make([]int, 0, len(sources))
 	var droppedRefs []string
 	truncated := 0
 	for i, src := range sources {
@@ -880,18 +903,41 @@ func fitSourcesToBudget(systemPrompt, question string, sources []Source, budget,
 			droppedRefs = append(droppedRefs, ref)
 			continue
 		}
-		if room < utf8.RuneCountInString(src.Content) {
-			src.Content = util.TruncateRunesSuffix(src.Content, redact.Truncated, room)
-			truncated++
+		// A room only where the pass left less than the source measured at its
+		// per-source cut; any other source renders exactly as without a budget
+		// pass. Counted only where the room cuts the content: a source longer
+		// than the per-source cut is not one the budget shortened, and a source
+		// whose whole text fits the room is not shortened at all.
+		if room < utf8.RuneCountInString(sourceContent(src.Content, sourceCut, noBudgetRoom)) {
+			if room < utf8.RuneCountInString(src.Content) {
+				truncated++
+			}
+		} else {
+			room = noBudgetRoom
 		}
 		kept = append(kept, src)
+		rooms = append(rooms, room)
 	}
 
 	// Counts recomputed from the RESULT, not adjusted from Assemble's: this
 	// pass can drop a part Assemble had merely shortened, and an adjusted
 	// counter would double-count it (or go negative).
 	rep.Dropped, rep.Truncated, rep.DroppedRefs = len(droppedRefs), truncated, droppedRefs
-	return kept, rep
+	return kept, rooms, rep
+}
+
+// sourceContent is the one cut a source's content gets, and the form the
+// budget pass measures and the builder renders (#723). Without a room
+// (noBudgetRoom) it is the content at the per-source cut: sourceCut runes of
+// text, then the marker. With the room the budget pass left the source, it is
+// the content cut once to that room, marker included. The pass only hands a
+// room of at least minSourceContentRunes, so the marker always has text in
+// front of it.
+func sourceContent(content string, sourceCut, room int) string {
+	if room == noBudgetRoom {
+		return util.TruncateRunesWithSuffix(content, redact.Truncated, sourceCut)
+	}
+	return util.TruncateRunesSuffix(content, redact.Truncated, room)
 }
 
 // applyBudgetTelemetry stamps the H12 prompt-budget outcome onto an llmlog
@@ -1091,13 +1137,14 @@ func Synthesize(ctx context.Context, db *pgxpool.Pool, bpool *backends.Pool, quo
 		// window holds, and used unchanged by the builder below.
 		sourceCut := fitSourceCutToBudget(SourceRuneCap(settings.MaxSourceRunes, len(llmSources)),
 			budget, budgetSystemPrompt, originalQuery, llmSources)
-		fitted, rep := fitSourcesToBudget(budgetSystemPrompt, originalQuery, llmSources, budget, sourceCut)
+		fitted, rooms, rep := fitSourcesToBudget(budgetSystemPrompt, originalQuery, llmSources, budget, sourceCut)
 		if rep.Err != nil {
 			return synthesisBuild{}, rep.Err
 		}
-		// Step 8: Build prompt over the fitted source set.
-		system, user := buildPromptWith(v, nonce, now, originalQuery, fitted, temporalDates, sourceCut)
-		return synthesisBuild{system: system, user: user, sources: fitted, report: rep, cut: sourceCut}, nil
+		// Step 8: Build prompt over the fitted source set, each source cut
+		// once: at the per-source cut, or at the room the pass left it.
+		system, user := buildPromptWith(v, nonce, now, originalQuery, fitted, rooms, temporalDates, sourceCut)
+		return synthesisBuild{system: system, user: user, sources: fitted, report: rep, cut: sourceCut, rooms: rooms}, nil
 	}
 	def, budgetErr := fit(synthesisVariant{body: body})
 	if budgetErr != nil {

@@ -448,7 +448,8 @@ func TestArchiveSynthesisShowsItsSourcesScopes(t *testing.T) {
 				AgeDays                             int `json:"age_days"`
 				Untrusted                           bool
 			} `json:"sources"`
-			SourceCut int `json:"source_cut"`
+			SourceCut int   `json:"source_cut"`
+			Rooms     []int `json:"rooms"`
 		} `json:"renderings"`
 	}
 	if err := json.Unmarshal(r.inputs, &in); err != nil {
@@ -463,7 +464,7 @@ func TestArchiveSynthesisShowsItsSourcesScopes(t *testing.T) {
 		sources = append(sources, llm.Source{ID: s.ID, Scope: s.Scope, Title: s.Title, Category: s.Category, Content: s.Content,
 			Score: s.Score, AgeDays: s.AgeDays, Untrusted: s.Untrusted})
 	}
-	system, user := llm.RenderSynthesisForTest(settings, r.nonces[0], in.Now, in.Query, sources, in.TemporalDates, body.SourceCut)
+	system, user := llm.RenderSynthesisForTest(settings, r.nonces[0], in.Now, in.Query, sources, body.Rooms, in.TemporalDates, body.SourceCut)
 	var sent struct {
 		Messages []struct{ Content string } `json:"messages"`
 	}

@@ -125,8 +125,8 @@ func TestArchiveSynthesisClockNeedsNoZone(t *testing.T) {
 		fixed := atJSONOffset(t, now)
 		dates := []llm.TemporalDate{{Ref: "nächsten Sonntag", Date: "2026-09-06"}}
 		s := llm.SynthesisSettings{PromptVersion: llm.PromptVersionV52}
-		sys1, usr1 := llm.RenderSynthesisForTest(s, "0123456789abcdef", now, "q", nil, dates, 100)
-		sys2, usr2 := llm.RenderSynthesisForTest(s, "0123456789abcdef", fixed, "q", nil, dates, 100)
+		sys1, usr1 := llm.RenderSynthesisForTest(s, "0123456789abcdef", now, "q", nil, nil, dates, 100)
+		sys2, usr2 := llm.RenderSynthesisForTest(s, "0123456789abcdef", fixed, "q", nil, nil, dates, 100)
 		if sys1 != sys2 || usr1 != usr2 {
 			t.Errorf("%s: the synthesis prompt differs at the fixed offset", now)
 		}

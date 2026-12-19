@@ -57,7 +57,7 @@ func archiveGoldenSynthesisCases() []archiveGoldenSynthesisCase {
 func TestSynthesisBuilderIsByteEqualToTheBuilderBeforeThePureClock(t *testing.T) {
 	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.Local)
 	for _, c := range archiveGoldenSynthesisCases() {
-		system, user := buildPromptWith(c.v, archiveGoldenNonce, now, c.query, c.sources, c.dates, c.cut)
+		system, user := buildPromptWith(c.v, archiveGoldenNonce, now, c.query, c.sources, nil, c.dates, c.cut)
 		for part, got := range map[string]string{"system": system, "user": user} {
 			want, err := os.ReadFile(filepath.Join("testdata", "archive-golden", "synthesis-"+c.name+"."+part+".txt"))
 			if err != nil {
@@ -75,7 +75,7 @@ func TestSynthesisBuilderIsByteEqualToTheBuilderBeforeThePureClock(t *testing.T)
 // renders the archived call's date on any later day.
 func TestSynthesisBuilderReadsTheClockItIsHanded(t *testing.T) {
 	c := archiveGoldenSynthesisCases()[1] // body-dates
-	system, _ := buildPromptWith(c.v, archiveGoldenNonce, time.Date(2030, 1, 1, 12, 0, 0, 0, time.Local), c.query, c.sources, c.dates, c.cut)
+	system, _ := buildPromptWith(c.v, archiveGoldenNonce, time.Date(2030, 1, 1, 12, 0, 0, 0, time.Local), c.query, c.sources, nil, c.dates, c.cut)
 	if !strings.Contains(system, "Current date: 2030-01-01 (Tuesday).") {
 		t.Errorf("the date line does not name the clock reading handed in: %q", system)
 	}
