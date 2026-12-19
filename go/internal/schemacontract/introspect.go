@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/GottZ/ctx/internal/pgxdb"
 )
@@ -138,11 +139,17 @@ SELECT c.relname, c.relrowsecurity
 	}
 	rows.Close()
 
+	// nn_unvalidated: PostgreSQL 18 keeps a not-null constraint in
+	// pg_constraint and sets attnotnull for it valid or not (issue #753).
 	const sqlColumns = `
 SELECT c.relname, a.attname, format_type(a.atttypid, a.atttypmod) AS coltype,
        a.attnotnull, a.attgenerated,
        CASE WHEN a.attgenerated <> '' THEN pg_get_expr(ad.adbin, ad.adrelid) ELSE NULL END AS gen_expr,
-       a.attstorage
+       a.attstorage,
+       (SELECT con.conname FROM pg_constraint con
+         WHERE con.conrelid = c.oid AND con.contype = 'n' AND NOT con.convalidated
+           AND con.conkey = ARRAY[a.attnum]
+         LIMIT 1) AS nn_unvalidated
   FROM pg_class c
   JOIN pg_namespace n ON n.oid = c.relnamespace
   JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
@@ -163,8 +170,8 @@ SELECT c.relname, a.attname, format_type(a.atttypid, a.atttypmod) AS coltype,
 	for crows.Next() {
 		var table, colName, colType, generated, storage string
 		var notNull bool
-		var genExpr *string
-		if err := crows.Scan(&table, &colName, &colType, &notNull, &generated, &genExpr, &storage); err != nil {
+		var genExpr, nnUnvalidated *string
+		if err := crows.Scan(&table, &colName, &colType, &notNull, &generated, &genExpr, &storage, &nnUnvalidated); err != nil {
 			return err
 		}
 		cs := ColumnSpec{Name: colName, Type: colType, NotNull: notNull, Storage: storage}
@@ -172,6 +179,12 @@ SELECT c.relname, a.attname, format_type(a.atttypid, a.atttypmod) AS coltype,
 			cs.GeneratedExprHash = sha256Hex(normalizeDef(*genExpr))
 		}
 		cols[table] = append(cols[table], cs)
+		if nnUnvalidated != nil {
+			if live.UnvalidatedNotNull == nil {
+				live.UnvalidatedNotNull = map[string]string{}
+			}
+			live.UnvalidatedNotNull[table+"."+colName] = *nnUnvalidated
+		}
 	}
 	if err := crows.Err(); err != nil {
 		return err
@@ -189,12 +202,109 @@ SELECT c.relname, a.attname, format_type(a.atttypid, a.atttypmod) AS coltype,
 // introspectIndexes reads public indexes plus their reloptions. TimescaleDB
 // chunk indexes live in _timescaledb_internal and never appear here (schema
 // filter alone excludes them — design/03 §2 live re-verification).
+//
+// It also reads pg_index's validity and readiness (issue #753): an index with
+// indisvalid false is in pg_indexes with its full definition and no read uses
+// it. For such an index only, `build` reads whether a CREATE INDEX or REINDEX
+// may be building it now: a row of pg_stat_progress_create_index in this
+// database whose index_relid is the index (NULL: no build seen). A role
+// without pg_read_all_stats sees the row of another role's build with its pid
+// and database only; such a row counts (an empty `build`) when its backend
+// holds or awaits a lock on the index or its table. A CREATE INDEX
+// CONCURRENTLY holds its table by a session lock across its transactions;
+// TimescaleDB's chunk-by-chunk build (timescaledb.transaction_per_chunk; it
+// refuses CONCURRENTLY on a hypertable) holds the hypertable's index by one
+// and locks the chunks, not the hypertable. pg_locks has no visibility rule.
+//
+// Neither is exact at the edges of a build: the index becomes visible a
+// transaction before its progress row names it, a build ends its progress row
+// and its lock before the commit that makes the index valid, and the
+// statement reads pg_index with its snapshot but the progress row and the
+// locks when it reaches them. So an index that reads as invalid with no build
+// is read once more, after recheckInvalidIndexWait, before it counts as the
+// leftover of an aborted build: then it is valid, or its build is seen.
 func introspectIndexes(ctx context.Context, q Querier, live *LiveSnapshot) error {
+	specs, invalid, err := readIndexes(ctx, q)
+	if err != nil {
+		return err
+	}
+	live.Indexes = specs
+	if len(invalid) == 0 {
+		return nil
+	}
+	live.InvalidIndexes = invalid
+	if !hasLeftover(invalid) {
+		return nil
+	}
+	if err := recheckInvalidIndexWait(ctx); err != nil {
+		return err
+	}
+	specs, again, err := readIndexes(ctx, q)
+	if err != nil {
+		return err
+	}
+	for name, inv := range invalid {
+		if inv.Building {
+			continue
+		}
+		if now, ok := again[name]; ok {
+			if now.Building {
+				invalid[name] = now
+			}
+			continue
+		}
+		if _, present := specs[name]; present {
+			delete(invalid, name) // valid by now: its build committed in between
+		}
+	}
+	return nil
+}
+
+// recheckInvalidIndexWait is the pause before the second read of an index
+// that read as invalid with no build. A build ends its progress row a commit
+// before its index is valid; a second covers that commit under load. It runs
+// only while such an index stands. A variable for the test that ends a build
+// in the pause.
+var recheckInvalidIndexWait = func(ctx context.Context) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(time.Second):
+		return nil
+	}
+}
+
+func hasLeftover(invalid map[string]InvalidIndex) bool {
+	for _, inv := range invalid {
+		if !inv.Building {
+			return true
+		}
+	}
+	return false
+}
+
+// readIndexes is one read of the public indexes: every index's spec, and what
+// the catalog says about the ones with indisvalid false.
+func readIndexes(ctx context.Context, q Querier) (map[string]IndexSpec, map[string]InvalidIndex, error) {
 	const sqlIdx = `
-SELECT c.relname, pgi.indexdef, c.reloptions
+SELECT c.relname, pgi.indexdef, c.reloptions, i.indisvalid, i.indisready,
+       quote_ident(pgi.schemaname) || '.' || quote_ident(pgi.tablename) AS tbl, pgi.tablename,
+       CASE WHEN NOT i.indisvalid THEN (
+           SELECT COALESCE(p.command || ', phase ' || p.phase, '')
+             FROM pg_stat_progress_create_index p
+            WHERE p.datid = (SELECT d.oid FROM pg_database d WHERE d.datname = current_database())
+              AND (p.index_relid = i.indexrelid
+                   OR (p.index_relid IS NULL AND EXISTS (
+                       SELECT 1 FROM pg_locks l
+                        WHERE l.pid = p.pid AND l.locktype = 'relation' AND l.database = p.datid
+                          AND l.relation IN (i.indexrelid, i.indrelid))))
+            ORDER BY p.index_relid IS NULL
+            LIMIT 1)
+       END AS build
   FROM pg_indexes pgi
   JOIN pg_namespace n ON n.nspname = pgi.schemaname
   JOIN pg_class c ON c.relname = pgi.indexname AND c.relnamespace = n.oid
+  JOIN pg_index i ON i.indexrelid = c.oid
  WHERE pgi.schemaname = 'public'
    AND NOT EXISTS (
        SELECT 1 FROM pg_depend dep
@@ -203,21 +313,36 @@ SELECT c.relname, pgi.indexdef, c.reloptions
  ORDER BY c.relname`
 	rows, err := q.Query(ctx, sqlIdx)
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
 	defer rows.Close()
+	specs := map[string]IndexSpec{}
+	var invalid map[string]InvalidIndex
 	for rows.Next() {
-		var name, def string
+		var name, def, table, relname string
 		var relopts []string
-		if err := rows.Scan(&name, &def, &relopts); err != nil {
-			return err
+		var valid, ready bool
+		var build *string
+		if err := rows.Scan(&name, &def, &relopts, &valid, &ready, &table, &relname, &build); err != nil {
+			return nil, nil, err
 		}
-		live.Indexes[name] = IndexSpec{
+		specs[name] = IndexSpec{
 			DefHash:    sha256Hex(normalizeDef(def)),
 			RelOptions: parseRelOptions(relopts),
 		}
+		if valid {
+			continue
+		}
+		if invalid == nil {
+			invalid = map[string]InvalidIndex{}
+		}
+		inv := InvalidIndex{Table: table, TableName: relname, Def: def, Ready: ready, Building: build != nil}
+		if build != nil {
+			inv.Build = *build
+		}
+		invalid[name] = inv
 	}
-	return rows.Err()
+	return specs, invalid, rows.Err()
 }
 
 func parseRelOptions(opts []string) map[string]string {
@@ -265,9 +390,13 @@ SELECT p.proname, pg_get_function_identity_arguments(p.oid) AS args, pg_get_func
 	return rows.Err()
 }
 
+// introspectTriggers also reads pg_trigger.tgenabled, which
+// pg_get_triggerdef does not carry (issue #753): O fires in a session of
+// session_replication_role origin (every session of ctx), A in every session,
+// R only in replica sessions, D never.
 func introspectTriggers(ctx context.Context, q Querier, live *LiveSnapshot) error {
 	const sqlTrig = `
-SELECT c.relname, t.tgname, pg_get_triggerdef(t.oid) AS def
+SELECT c.relname, t.tgname, pg_get_triggerdef(t.oid) AS def, t.tgenabled::text
   FROM pg_trigger t
   JOIN pg_class c ON c.oid = t.tgrelid
   JOIN pg_namespace n ON n.oid = c.relnamespace
@@ -279,12 +408,18 @@ SELECT c.relname, t.tgname, pg_get_triggerdef(t.oid) AS def
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var table, name, def string
-		if err := rows.Scan(&table, &name, &def); err != nil {
+		var table, name, def, enabled string
+		if err := rows.Scan(&table, &name, &def, &enabled); err != nil {
 			return err
 		}
 		key := table + "." + name
 		live.Triggers[key] = TriggerSpec{DefHash: sha256Hex(normalizeDef(def))}
+		if enabled != "O" && enabled != "A" {
+			if live.InactiveTriggers == nil {
+				live.InactiveTriggers = map[string]string{}
+			}
+			live.InactiveTriggers[key] = enabled
+		}
 	}
 	return rows.Err()
 }

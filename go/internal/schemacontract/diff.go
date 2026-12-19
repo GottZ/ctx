@@ -154,11 +154,17 @@ func diffTables(m Manifest, live LiveSnapshot) ([]Drift, int) {
 				})
 				continue
 			}
+			constraint, unvalidated := live.UnvalidatedNotNull[name+"."+colName]
 			if diff := describeColumnDiff(mc, lc); diff != "" {
+				if unvalidated {
+					diff += "; not-null constraint " + constraint + " is NOT VALID"
+				}
 				drifts = append(drifts, Drift{
 					Class: ClassDefinitionDrift, Severity: SeverityParam,
 					Object: "table:" + name + "." + colName, Detail: diff,
 				})
+			} else if unvalidated && mc.NotNull {
+				drifts = append(drifts, unvalidatedNotNullDrift(name, colName, constraint))
 			}
 		}
 		for colName := range lCols {
@@ -218,24 +224,50 @@ func diffIndexes(m Manifest, live LiveSnapshot) []Drift {
 			})
 			continue
 		}
+		// An invalid index of the declared definition is the declared index
+		// not in effect (issue #753). One of another definition stays a
+		// definition drift whose detail names the state as well: it is not
+		// ctx's index, so no advice to drop it.
+		inv, invalid := live.InvalidIndexes[name]
 		if diff := describeIndexDiff(spec, liveI); diff != "" {
+			if invalid {
+				diff += "; " + invalidState(inv)
+			}
 			drifts = append(drifts, Drift{
 				Class: ClassDefinitionDrift, Severity: SeverityParam,
 				Object: "index:" + name, Detail: diff,
 			})
+		} else if invalid {
+			drifts = append(drifts, invalidIndexDrift(name, inv, onHypertable(live, inv.TableName)))
 		}
 	}
 	for name := range live.Indexes {
 		if _, ok := m.Indexes[name]; !ok {
 			// No snapshot exception for indexes — design/03 §4.4 draws the
 			// exception exclusively around relkind='r' tables.
+			detail := "unknown index not in manifest"
+			if inv, invalid := live.InvalidIndexes[name]; invalid {
+				// The _ccnew leftover of an aborted REINDEX CONCURRENTLY, for one.
+				detail += "; " + invalidState(inv)
+			}
 			drifts = append(drifts, Drift{
 				Class: ClassUnknownObject, Severity: SeverityParam,
-				Object: "index:" + name, Detail: "unknown index not in manifest",
+				Object: "index:" + name, Detail: detail,
 			})
 		}
 	}
 	return drifts
+}
+
+// onHypertable reports whether the public table of that bare name
+// (InvalidIndex.TableName) is one of the live hypertables.
+func onHypertable(live LiveSnapshot, table string) bool {
+	for _, h := range live.Hypertables {
+		if h == table {
+			return true
+		}
+	}
+	return false
 }
 
 func describeIndexDiff(spec, liveI IndexSpec) string {
@@ -309,11 +341,20 @@ func diffTriggers(m Manifest, live LiveSnapshot) []Drift {
 			})
 			continue
 		}
+		// The same rule as for indexes: inactive_object is the declared
+		// definition not in effect (issue #753).
+		enabled, inactive := live.InactiveTriggers[key]
 		if !spec.definedAs(liveT.DefHash) {
+			detail := "trigger definition hash differs"
+			if inactive {
+				detail += "; does not fire in a session of ctx (tgenabled=" + enabled + ")"
+			}
 			drifts = append(drifts, Drift{
 				Class: ClassDefinitionDrift, Severity: SeverityParam,
-				Object: "trigger:" + key, Detail: "trigger definition hash differs",
+				Object: "trigger:" + key, Detail: detail,
 			})
+		} else if inactive {
+			drifts = append(drifts, inactiveTriggerDrift(key, enabled))
 		}
 	}
 	for key := range live.Triggers {

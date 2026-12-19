@@ -1,0 +1,142 @@
+package schemacontract
+
+import (
+	"strings"
+	"testing"
+)
+
+// The pure half of issue #753: how Diff classifies what Introspect reads as
+// not in effect. The integration tests make the states the operator's way.
+
+func TestDiff_InvalidIndexOfTheDeclaredDefinition(t *testing.T) {
+	const def = "CREATE INDEX idx_a ON public.t USING btree (a)"
+	m := Manifest{Indexes: map[string]IndexSpec{"idx_a": {DefHash: "h"}}}
+	for _, c := range []struct {
+		name   string
+		inv    InvalidIndex
+		ht     []string
+		sev    Severity
+		says   []string
+		denies []string
+	}{
+		{"leftover, ready", InvalidIndex{Table: "public.t", TableName: "t", Def: def, Ready: true}, nil, SeverityBreaking,
+			[]string{"INVALID", "indisready=true", "DROP INDEX CONCURRENTLY public.idx_a", "CREATE INDEX CONCURRENTLY idx_a ON public.t USING btree (a)"}, nil},
+		{"leftover, not ready", InvalidIndex{Table: "public.t", TableName: "t", Def: def}, nil, SeverityBreaking,
+			[]string{"indisready=false"}, nil},
+		{"leftover on a hypertable", InvalidIndex{Table: "public.t", TableName: "t", Def: def, Ready: true}, []string{"t"}, SeverityBreaking,
+			[]string{"DROP INDEX public.idx_a", def, "transaction_per_chunk"}, []string{"CONCURRENTLY public.idx_a", "CREATE INDEX CONCURRENTLY"}},
+		{"being built, seen", InvalidIndex{Table: "public.t", TableName: "t", Def: def, Building: true, Build: "CREATE INDEX CONCURRENTLY, phase building index: scanning table"}, nil, SeverityParam,
+			[]string{"being built", "phase building index"}, []string{"DROP INDEX"}},
+		{"being built, hidden", InvalidIndex{Table: "public.t", TableName: "t", Def: def, Building: true}, nil, SeverityParam,
+			[]string{"being built", "cannot read", "public.t", "DROP INDEX CONCURRENTLY public.idx_a"}, nil},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			m.Hypertables = c.ht
+			live := LiveSnapshot{
+				Indexes:        map[string]IndexSpec{"idx_a": {DefHash: "h"}},
+				InvalidIndexes: map[string]InvalidIndex{"idx_a": c.inv},
+				Hypertables:    c.ht,
+			}
+			drifts := Diff(m, live)
+			if len(drifts) != 1 || drifts[0].Class != ClassInactiveObject || drifts[0].Severity != c.sev || drifts[0].Object != "index:idx_a" {
+				t.Fatalf("drifts %+v, want one inactive_object/%s on index:idx_a", drifts, c.sev)
+			}
+			for _, s := range c.says {
+				if !strings.Contains(drifts[0].Detail, s) {
+					t.Errorf("detail does not name %q: %s", s, drifts[0].Detail)
+				}
+			}
+			for _, s := range c.denies {
+				if strings.Contains(drifts[0].Detail, s) {
+					t.Errorf("detail names %q: %s", s, drifts[0].Detail)
+				}
+			}
+		})
+	}
+}
+
+// An invalid index of another definition is not ctx's index: a definition
+// drift as before, its detail names the state, nothing advises to drop it. An
+// invalid index the manifest does not know (an aborted REINDEX
+// CONCURRENTLY's _ccnew) stays unknown_object, with its state.
+func TestDiff_InvalidIndexOutsideTheDeclaredDefinition(t *testing.T) {
+	m := Manifest{Indexes: map[string]IndexSpec{"idx_a": {DefHash: "h"}}}
+	inv := InvalidIndex{Table: "public.t", Def: "CREATE INDEX x ON public.t USING btree (b)", Ready: true}
+	live := LiveSnapshot{
+		Indexes:        map[string]IndexSpec{"idx_a": {DefHash: "other"}, "idx_a_ccnew": {DefHash: "h"}},
+		InvalidIndexes: map[string]InvalidIndex{"idx_a": inv, "idx_a_ccnew": inv},
+	}
+	drifts := Diff(m, live)
+	if len(drifts) != 2 {
+		t.Fatalf("drifts %+v, want 2", drifts)
+	}
+	for _, d := range drifts {
+		want := map[string]DriftClass{"index:idx_a": ClassDefinitionDrift, "index:idx_a_ccnew": ClassUnknownObject}[d.Object]
+		if d.Class != want || d.Severity != SeverityParam || !strings.Contains(d.Detail, "INVALID") || strings.Contains(d.Detail, "DROP") {
+			t.Errorf("%+v: want %s/param naming INVALID and no DROP", d, want)
+		}
+	}
+}
+
+func TestDiff_InactiveTrigger(t *testing.T) {
+	m := Manifest{Triggers: map[string]TriggerSpec{"t.trg": {DefHash: "h"}}}
+	for _, enabled := range []string{"D", "R"} {
+		live := LiveSnapshot{Triggers: map[string]TriggerSpec{"t.trg": {DefHash: "h"}}, InactiveTriggers: map[string]string{"t.trg": enabled}}
+		drifts := Diff(m, live)
+		if len(drifts) != 1 || drifts[0].Class != ClassInactiveObject || drifts[0].Severity != SeverityBreaking ||
+			!strings.Contains(drifts[0].Detail, "tgenabled="+enabled) || !strings.Contains(drifts[0].Detail, "ENABLE TRIGGER trg") {
+			t.Errorf("tgenabled %s: drifts %+v, want one breaking inactive_object", enabled, drifts)
+		}
+	}
+	// Of another definition: the definition drift, naming the state.
+	live := LiveSnapshot{Triggers: map[string]TriggerSpec{"t.trg": {DefHash: "x"}}, InactiveTriggers: map[string]string{"t.trg": "D"}}
+	if drifts := Diff(m, live); len(drifts) != 1 || drifts[0].Class != ClassDefinitionDrift || !strings.Contains(drifts[0].Detail, "does not fire") {
+		t.Errorf("drifts %+v, want one definition_drift naming the state", drifts)
+	}
+}
+
+func TestDiff_UnvalidatedNotNull(t *testing.T) {
+	m := Manifest{Tables: map[string]TableSpec{"t": {Columns: []ColumnSpec{
+		{Name: "a", Type: "timestamp with time zone", NotNull: true, Storage: "p"},
+		{Name: "b", Type: "timestamp with time zone", NotNull: false, Storage: "p"},
+	}}}}
+	live := LiveSnapshot{
+		Tables: map[string]TableSpec{"t": {Columns: []ColumnSpec{
+			{Name: "a", Type: "timestamp with time zone", NotNull: true, Storage: "p"},
+			{Name: "b", Type: "timestamp with time zone", NotNull: true, Storage: "p"},
+		}}},
+		UnvalidatedNotNull: map[string]string{"t.a": "t_a_not_null", "t.b": "t_b_not_null"},
+	}
+	got := map[string]Drift{}
+	for _, d := range Diff(m, live) {
+		got[d.Object] = d
+	}
+	if d := got["table:t.a"]; d.Class != ClassInactiveObject || d.Severity != SeverityParam || !strings.Contains(d.Detail, "VALIDATE CONSTRAINT t_a_not_null") {
+		t.Errorf("declared not null, NOT VALID: %+v, want inactive_object/param", d)
+	}
+	if d := got["table:t.b"]; d.Class != ClassDefinitionDrift || !strings.Contains(d.Detail, "not_null: manifest=false live=true") || !strings.Contains(d.Detail, "NOT VALID") {
+		t.Errorf("declared nullable, NOT VALID not-null live: %+v, want the not_null definition drift naming the state", d)
+	}
+	if len(got) != 2 {
+		t.Errorf("drifts %+v, want 2", got)
+	}
+}
+
+// TestMigrationBuilding: the runbook pointer of an invalid index is the
+// migration of the highest version that builds it by name.
+func TestMigrationBuilding(t *testing.T) {
+	for name, want := range map[string]string{
+		"idx_blocks_scope_updated":          "195_blocks_scope_updated_index.sql",
+		"idx_blocks_scope_category_updated": "195_blocks_scope_updated_index.sql",
+		"idx_embedding_hnsw":                "115_hnsw_ef_construction_canonical.sql", // built in the baseline, rebuilt by 115
+		"idx_blocks_scope":                  "",                                       // a prefix of names, built by none
+		"context_blocks_pkey":               "",                                       // a primary key
+	} {
+		if got := migrationBuilding(name); got != want {
+			t.Errorf("migrationBuilding(%q) = %q, want %q", name, got, want)
+		}
+	}
+	if got := concurrentBuild("CREATE UNIQUE INDEX u ON public.t USING btree (a)"); got != "CREATE UNIQUE INDEX CONCURRENTLY u ON public.t USING btree (a)" {
+		t.Errorf("concurrentBuild(unique) = %q", got)
+	}
+}
