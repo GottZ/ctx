@@ -690,7 +690,9 @@ def test_a_dotenv_that_repeats_its_names_is_counted_by_line(world):
 
 @pytest.mark.parametrize("field", ["{minutes:>1000000000}", "{minutes:.65}", "{detail:>{minutes}}",
                                    "{minutes:>\u0661\u0660\u0660}", "{minutes:>99999999999999999999}",
-                                   "{detail}" * 13, "x" * 4_097 + "{minutes}"])
+                                   "{detail}" * 13, "x" * 4_097 + "{minutes}"],
+                         ids=["width 10^9", "precision 65", "width from a field", "Arabic-Indic width",
+                              "width of 20 digits", "13 fields", "4 097 characters"])
 def test_a_locale_text_whose_format_field_asks_for_a_large_width_is_named(world, field):
     """The class review of 4.2.6 (executed on main): Hermes fills in its language overlay with ``str.format`` and
     catches no ``MemoryError``; ``{minutes:>1000000000}`` in ``locales/en.yaml`` made a long turn's progress notice
@@ -923,3 +925,13 @@ def test_the_runtime_check_asks_the_registry_lock_at_every_message(world, monkey
         holder.wait()
     assert hooks.member_profile_ok("members", world.root)
 
+
+
+def test_an_alias_of_an_earlier_documents_anchor_counts_as_a_composer_reads_it(world):
+    """A YAML composer forgets the anchors at the end of each document (an alias to an earlier one fails Hermes' load),
+    and the look counts so: four aliases in a second document of an anchor of 5 000 values in the first add nothing,
+    and the file passes (counted with the anchor, 25 000 values, it would pass the 20 000 a turn may load)."""
+    home = world.home("members")
+    (home / "status_phrases.yaml").write_text(
+        "a: &a [" + ", ".join(["p"] * 4_999) + "]\n---\nb: [*a, *a, *a, *a]\n", encoding="utf-8")
+    assert hermes_api.home_unreadable(home) == []
