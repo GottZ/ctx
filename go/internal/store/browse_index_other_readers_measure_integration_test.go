@@ -66,7 +66,7 @@ func TestBrowseIndexOtherReadersMeasure(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, limit := range []int{10, 50} {
-		if _, _, err := store.SearchBlocksPage(ctx, tp, nil, "", every, "", nil, nil, limit, true, nil, nil, nil, nil, nil); err != nil {
+		if _, _, err := store.SearchBlocksPage(ctx, tp, nil, "", every, "", nil, nil, limit, true, nil, nil, nil, nil, nil, nil); err != nil {
 			t.Fatal(err)
 		}
 		sql, args := tr.last(t)

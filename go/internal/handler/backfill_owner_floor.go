@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
@@ -231,4 +232,60 @@ func (r *ownerFloors) foldEveryScope(ctx context.Context, db *pgxpool.Pool) erro
 		}
 	}
 	return nil
+}
+
+// searchCeilingFloor is the floor the sensitivity ceiling of POST /api/search
+// judges a block with: per read scope the higher of the floor the caller's
+// configuration sets (callerFloor, from the request's snapshot) and the floor
+// the configuration of the tenant that owns the scope sets — backfillFloor's
+// fold over the caller's read scopes, for the same reason: the read scopes
+// are not bound to the caller's tenant, and two keys of one tenant with
+// different home scopes can resolve different configurations, so a floor only
+// the owner set was not applied and a `public` ceiling answered a block the
+// owner had raised. The caller's floor stays in the fold, so the result only
+// ever raises. The cost is backfillFloor's for read scopes: one statement for
+// the owners, one for their floor rows when an owner is not the default
+// tenant, and config.Store's cached generations.
+//
+// callerScope is the scope the request's snapshot was resolved for
+// (RequestTenantScope). config.Store answers a request whose tenant
+// generation did not build with the base and does not say so
+// (SnapshotForRequest), and the owners' fold cannot put back a floor only the
+// caller's configuration sets: a key's configuration is the one at its home
+// scope, the owner's the one at the tenant's first scope. So when the
+// caller's configuration has a floor row of its own, its floor is read again
+// through SnapshotForTenantResolved and folded into callerFloor (the higher
+// level per scope: a generation newer than the request's snapshot does not
+// lower what the snapshot set), and a generation that did not build is an
+// error (floorOf). Without such a row the
+// caller inherits the base's floor, which callerFloor holds either way.
+//
+// An error leaves the caller no floor to apply (the caller's or an owner's
+// configuration that did not build included); the search with a ceiling then
+// answers no page.
+func searchCeilingFloor(ctx context.Context, cfg ConfigStore, db pgxdb.Querier, callerScope string, callerFloor config.ScopeFloor, readScopes []string) (config.ScopeFloor, error) {
+	r := &ownerFloors{cfg: cfg, ctx: ctx, floors: map[string]config.ScopeFloor{}}
+	var resolved config.ScopeFloor
+	if callerScope != "" && !strings.HasPrefix(callerScope, "_") {
+		withRow, err := store.SettingScopesWithRow(ctx, db, scopeFloorSettingKey, []string{callerScope})
+		if err != nil {
+			return nil, fmt.Errorf("backfill floor: %w", err)
+		}
+		if withRow[callerScope] {
+			if resolved, err = r.floorOf(callerScope, true); err != nil {
+				return nil, err
+			}
+		}
+	}
+	r.out = maps.Clone(callerFloor)
+	if r.out == nil {
+		r.out = config.ScopeFloor{}
+	}
+	for s, level := range resolved {
+		r.fold(s, level)
+	}
+	if err := r.foldReadScopes(ctx, db, readScopes); err != nil {
+		return nil, err
+	}
+	return r.out, nil
 }
