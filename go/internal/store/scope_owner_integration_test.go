@@ -12,12 +12,15 @@ import (
 	"github.com/GottZ/ctx/internal/testdb"
 )
 
-// TestScopeOwnerConfigScopes pins the rule of events.backgroundTenantFor as
-// ScopeOwnerConfigScopes states it: a scope of the default tenant resolves
-// under _global, a scope of any other tenant under that tenant's first owned
-// scope in scope order (whichever of its scopes is asked for), and a scope no
-// tenant owns is absent.
-func TestScopeOwnerConfigScopes(t *testing.T) {
+// TestScopeOwnerConfigs pins the rule of events.backgroundTenantFor as
+// ScopeOwnerConfigs states it: a scope of the default tenant resolves under
+// _global, a scope of any other tenant under that tenant's first owned scope
+// in scope order (whichever of its scopes is asked for), and a scope no
+// tenant owns is absent. Each owned scope carries every scope of its tenant
+// that holds a row on the key, whichever of them is asked for: the first
+// scope, another one, and the default tenant's scopes alike, and not a row
+// of another key.
+func TestScopeOwnerConfigs(t *testing.T) {
 	pool := testdb.SetupTestDB(t)
 	ctx := context.Background()
 	tenant, err := store.CreateTenant(ctx, pool, "sown", "sown")
@@ -31,28 +34,83 @@ func TestScopeOwnerConfigScopes(t *testing.T) {
 			t.Fatalf("assign %s: %v", s, err)
 		}
 	}
-	got, err := store.ScopeOwnerConfigScopes(ctx, pool, []string{"private", "shared", "sown:zeta", "sown:mid", "sown:alpha", "nobody"})
+	const key = "pool.scope_sensitivity_floor"
+	tx, err := pool.Begin(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := map[string]string{
-		"private":    store.GlobalScope,
-		"shared":     store.GlobalScope,
-		"sown:zeta":  "sown:alpha",
-		"sown:mid":   "sown:alpha",
-		"sown:alpha": "sown:alpha",
+	for _, row := range []struct{ key, scope string }{
+		{key, "sown:mid"}, {key, "sown:zeta"}, {"rerank.enabled", "sown:alpha"}, {key, "private"},
+	} {
+		value := []byte(`"{}"`)
+		if row.key != key {
+			value = []byte(`true`)
+		}
+		if err := store.UpsertSetting(ctx, tx, row.key, row.scope, value, nil); err != nil {
+			t.Fatalf("row %s at %s: %v", row.key, row.scope, err)
+		}
 	}
-	if !maps.Equal(got, want) {
-		t.Errorf("ScopeOwnerConfigScopes = %v, want %v", got, want)
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	got, err := store.ScopeOwnerConfigs(ctx, pool, key, []string{"private", "shared", "sown:zeta", "sown:mid", "sown:alpha", "nobody"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sown := store.ScopeOwnerConfig{ConfigScope: "sown:alpha", RowScopes: []string{"sown:mid", "sown:zeta"}}
+	dflt := store.ScopeOwnerConfig{ConfigScope: store.GlobalScope, RowScopes: []string{"private"}}
+	want := map[string]store.ScopeOwnerConfig{
+		"private": dflt, "shared": dflt,
+		"sown:zeta": sown, "sown:mid": sown, "sown:alpha": sown,
+	}
+	if len(got) != len(want) {
+		t.Errorf("ScopeOwnerConfigs = %v, want %v", got, want)
+	}
+	for s, w := range want {
+		if g, ok := got[s]; !ok || g.ConfigScope != w.ConfigScope || !slices.Equal(g.RowScopes, w.RowScopes) {
+			t.Errorf("ScopeOwnerConfigs[%s] = %+v (%v), want %+v", s, g, ok, w)
+		}
 	}
 	// The scheduler's form of the same rule: TenantScopes ORDER BY scope,
 	// first entry.
 	owned, err := store.TenantScopes(ctx, pool, tenant.ID)
-	if err != nil || len(owned) == 0 || owned[0] != want["sown:zeta"] {
-		t.Errorf("TenantScopes = %v (%v), want %q first", owned, err, want["sown:zeta"])
+	if err != nil || len(owned) == 0 || owned[0] != want["sown:zeta"].ConfigScope {
+		t.Errorf("TenantScopes = %v (%v), want %q first", owned, err, want["sown:zeta"].ConfigScope)
 	}
 
-	empty, err := store.ScopeOwnerConfigScopes(ctx, pool, nil)
+	empty, err := store.ScopeOwnerConfigs(ctx, pool, key, nil)
+	if err != nil || len(empty) != 0 {
+		t.Errorf("no scopes: %v, %v; want an empty map and no read", empty, err)
+	}
+}
+
+// TestTenantScopesOf: every scope asked for that a tenant owns maps to all
+// scopes of that tenant, the default tenant included; a scope nobody owns is
+// absent.
+func TestTenantScopesOf(t *testing.T) {
+	pool := testdb.SetupTestDB(t)
+	ctx := context.Background()
+	tenant, err := store.CreateTenant(ctx, pool, "tsof", "tsof")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range []string{"tsof:zeta", "tsof:alpha"} {
+		if _, err := store.AssignTenantScope(ctx, pool, tenant.ID, s, nil); err != nil {
+			t.Fatalf("assign %s: %v", s, err)
+		}
+	}
+	defaultOwned, err := store.TenantScopes(ctx, pool, store.DefaultTenantID)
+	if err != nil || len(defaultOwned) == 0 {
+		t.Fatalf("default tenant scopes: %v, %v", defaultOwned, err)
+	}
+	got, err := store.TenantScopesOf(ctx, pool, []string{"tsof:zeta", "private", "nobody"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 || !slices.Equal(got["tsof:zeta"], []string{"tsof:alpha", "tsof:zeta"}) || !slices.Equal(got["private"], defaultOwned) {
+		t.Errorf("TenantScopesOf = %v, want tsof:zeta -> [tsof:alpha tsof:zeta] and private -> %v", got, defaultOwned)
+	}
+	empty, err := store.TenantScopesOf(ctx, pool, nil)
 	if err != nil || len(empty) != 0 {
 		t.Errorf("no scopes: %v, %v; want an empty map and no read", empty, err)
 	}
