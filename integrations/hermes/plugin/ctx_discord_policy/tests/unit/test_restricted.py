@@ -264,6 +264,18 @@ def test_a_default_plugin_that_is_not_a_quiet_platform_is_a_finding_until_the_pl
     assert check(world).ok, check(world).problems
 
 
+def test_hooks_a_default_plugin_declares_under_the_older_spelling_count(world, catalog):
+    """Hermes' manifest reader takes ``hooks:`` for ``provides_hooks`` where that is not there
+    (``parse_manifest_file``, #108371): such a default plugin declares hooks, is no quiet platform plugin, and the plugin
+    turns it off. Red on 4.2.4: it counted as quiet (the fremd review of 4.2.5)."""
+    _default_platform(world, "qqbot")
+    manifest = world.home("members") / "plugins" / "qqbot" / "plugin.yaml"
+    manifest.write_text(manifest.read_text(encoding="utf-8").replace("provides_hooks: []", "hooks: [pre_llm_call]"),
+                        encoding="utf-8")
+    assert "qqbot" not in restricted.default_platform_plugins(world.home("members"))
+    assert restricted.defaults_to_turn_off(world.home("members")) == {"qqbot"}
+
+
 def test_a_default_plugin_turned_off_by_the_plugin_is_a_finding_again_when_plugins_disabled_loses_it(world, catalog):
     """The operator (or Hermes) takes the plugin's entry out of plugins.disabled: Hermes would load it again, the
     profile fails; the next apply names it again. An entry the plugin wrote stays while its folder is there, also
@@ -2104,11 +2116,11 @@ def test_the_saved_weixin_logins_are_looked_at_as_hermes_names_them(tmp_path):
     ('["spot" "ify"]', "spotify"),                                         # text, as Hermes reads a saved list
     (["ctx_discord_policy", "no_mcp"], None),                              # the plugin's own: nothing to take out
 ])
-def test_a_left_core_finding_from_the_discord_row_on_disk_says_to_take_it_out_by_hand(world, monkeypatch, row, named):
+def test_a_left_core_finding_from_the_discord_row_on_disk_says_apply_writes_the_row_first(world, monkeypatch, row, named):
     """The review bot's point 5 on PR #714 at 118a66f9: ``platform_toolsets.discord: [spotify]`` on disk is Spotify to
-    Hermes, which installs the plugin at its next start (executed on 1.0.5), so the check refuses the first apply,
-    which would replace that list, before it writes anything. Until an apply that writes the list first, the finding
-    names the list and says to take the name out by hand. Red before: the hint named platform_toolsets in general."""
+    Hermes, which installs the plugin at its next start (executed on 1.0.5). From 4.2.5 on an apply writes the plugin's
+    list there before it decides anything and asks Hermes again (#730): the finding names the list and says so; for
+    the choice of a member profile (``row_replaced``) it is no finding."""
     home = world.home("members")
     config = world.read("members")
     config["platform_toolsets"] = {"discord": row}
@@ -2119,10 +2131,12 @@ def test_a_left_core_finding_from_the_discord_row_on_disk_says_to_take_it_out_by
     assert len(problems) == 1 and "'spotify' plugin" in problems[0], problems
     if named:
         assert problems[0].endswith(f"; its config.yaml's platform_toolsets.discord names {named}: apply writes the "
-                                    "plugin's own list there, but not while that list makes Hermes install the plugin, "
-                                    f"so take {named} out of that list in config.yaml by hand, then apply"), problems
+                                    "plugin's own list there first and asks Hermes again before it lets members in"), \
+            problems
+        assert restricted.left_core_problems(home, row_replaced=True) == []
     else:
-        assert "by hand" not in problems[0], problems
+        assert "apply writes" not in problems[0], problems
+        assert restricted.left_core_problems(home, row_replaced=True) == problems
 
 
 # The same question for the whole check: beside the left-core reading, Hermes' toolset resolver (credentials in .env

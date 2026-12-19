@@ -5,7 +5,9 @@ Order of one :func:`apply`:
 1. member profiles (the values the allowlist requires, ``allowed.REQUIRED_VALUES``, its skills disabled for
    Discord, every toolset Hermes could give a member's turn but the plugin's in ``agent.disabled_toolsets``,
    and the profile's empty working directory, created when the run prepares the profile, before the file
-   that names it is written and before anything is decided): inert until a route points there;
+   that names it is written and before anything is decided): inert until a route points there. They are written
+   before anything is decided (a write there only narrows), and each is then checked again as it is on disk, Hermes
+   asked about the home anew: that check decides whether its servers are let in and a route leads there (#730);
 2. the operators' profiles (``approvals.approvers: []``): only narrows who answers cards;
 3. the default profile: routes, ``multiplex_profiles``, admin lists, ``approvals.approvers``,
    ``history_backfill``, excluded channels, and the admission entries (member roles, conversation channels) of
@@ -19,9 +21,10 @@ A member or operators' profile that cannot be prepared (its file unreadable, a v
 around, such as ``approvals: off``, a member profile's working directory that cannot be created, a member profile's
 home that the check cannot look at, ``restricted.home_blocked``, or any error while it is read or checked) is not
 written: the servers that use it are not let in and no new route leads there, while the run goes on, so the
-default profile's file can always take members out. Where the run cannot go on (a new or changed route into a
-member profile that fails its check is refused; a member or operators' profile's write fails or does not read
-back), the default profile is written with removals only before the run ends with the error: the plugin's own
+default profile's file can always take members out; so does a member profile whose write fails or does not read
+back. Where the run cannot go on (a new or changed route into a member profile that fails its check is refused; an
+operators' profile's write fails or does not read back), the default profile is written with removals only before
+the run ends with the error: the plugin's own
 admission entries (:data:`ADMISSION_KEYS`) of every server the run does not let in go, nothing is added, no route
 and no other key changes (:func:`take_out`).
 
@@ -355,7 +358,8 @@ def write_default(root: Optional[Path], edit: Callable[[Any], list[Change]], *, 
         if _signature(base) != before:
             continue                     # written by someone else since the read: read again, decide anew
         hermes_api.write_config_raw(base, doc)
-        if hermes_api.to_plain(hermes_api.read_config_raw(base)) != hermes_api.to_plain(doc):
+        if hermes_api.to_plain(hermes_api.read_config_raw(base), distinct=False) \
+                != hermes_api.to_plain(doc, distinct=False):
             raise Refused(["default: config.yaml does not read back as written (changed by someone else at the "
                            "same moment?); run the action again"])
         return DefaultWrite(changes=list(changes), written=True, attempts=attempt)
@@ -514,6 +518,7 @@ def apply(desired: Desired, *, root: Optional[Path] = None, dry_run: bool = Fals
                     prepared = hermes_api.to_plain(doc) if (path_exists or changes) else None
                     checks[profile] = check_with_config(profile, home, prepared, unlocked=desired.unlocked,
                                                         platform_plugins=platform_plugins, pending=written,
+                                                        row_replaced=written,
                                                         workspace_pending=profile in workspaces)
                 except Exception as exc:  # noqa: BLE001 -- fail closed for the profile, not for the whole run
                     checks[profile] = _failed_check(profile, exc)
@@ -521,6 +526,66 @@ def apply(desired: Desired, *, root: Optional[Path] = None, dry_run: bool = Fals
                 planned.append((profile, doc, wish, changes))
                 report.changes += changes
         report.checks = checks
+
+        # 1b. the member profiles are written now, before anything is decided (#730): a write there only narrows. Then
+        # Hermes is asked again about each home as it now is on disk, and that check decides admission and routes. A
+        # member profile whose Discord row names a toolset of a feature that left Hermes' core (``spotify``) fails the
+        # check while that row is on disk (Hermes would install the feature's plugin there at its next start), and the
+        # plugin's own list replaces the row: the check of the written home lets the run admit (also a server let in
+        # before, whose admission the default profile's write keeps only on this check). A member profile whose write
+        # fails or does not read back fails its check, and the run goes on, so the default profile's file can always
+        # take members out. A dry run writes nothing: its check is the one of the prepared file, whose Discord row is the
+        # plugin's (``row_replaced``), as this step's check of the written file will see it; where Hermes still counts the
+        # profile as using such a feature for another reason, only that check names it.
+        on_disk = led                      # the ledger as it is on disk
+        early = [item for item in planned if item[0] in member_names and any(c.key != "workspace" for c in item[3])] \
+            if not dry_run else []
+        if early:
+            # the ledger claims what these writes add before they are made (as the intent of step 4 does for the rest)
+            early_work = ledger_mod.clone(led)
+            for profile, *_rest in early:
+                early_work["files"][profile] = copy.deepcopy(work["files"][profile])
+            on_disk = ledger_mod.intent(led, early_work)
+            ledger_mod.save(data_dir, on_disk)
+        failed: list[str] = []           # member profiles whose file this run did not replace
+        for item in early:
+            profile, doc, wish, _changes = item
+            planned.remove(item)
+            home = hermes_api.profile_home(profile, root)
+            replaced_now = False
+            try:
+                hermes_api.write_config_raw(home, doc)
+                replaced_now = True
+                problems = verify(hermes_api.read_config_raw(home), wish)
+                if problems:
+                    raise Refused([f"config.yaml does not read back as written: {'; '.join(problems)}"])
+            except Exception as exc:  # noqa: BLE001 -- fail closed for the profile, not for the whole run
+                why = f"config.yaml was not written as planned ({_problem_text(exc)})"
+                unprepared[profile] = why
+                report.problems.append(f"profile {profile!r}: {why}; the servers that use it are not let in and no "
+                                       "new route leads there")
+                checks[profile] = ProfileCheck(profile, (why,))
+                if not replaced_now:
+                    failed.append(profile)  # written but not read back as written: the ledger keeps its claim
+                continue
+            report.written.append(profile)
+            try:
+                checks[profile] = check_profile(profile, root, unlocked=desired.unlocked)
+            except Exception as exc:  # noqa: BLE001 -- fail closed for the profile, not for the whole run
+                checks[profile] = _failed_check(profile, exc)
+        if failed:
+            # a file that was not replaced keeps the plugin's record of it from before the run (its working directory as
+            # this run left it): the ledger claims nothing this run did not write there; a file replaced that does not
+            # read back keeps the claim, as after a failed write of step 5
+            for profile in failed:
+                before = (led.get("files") or {}).get(profile)
+                for ledger in (work, early_work):
+                    if before is None:
+                        ledger["files"].pop(profile, None)
+                    else:
+                        ledger["files"][profile] = copy.deepcopy(before)
+            on_disk = ledger_mod.intent(led, early_work)
+            ledger_mod.save(data_dir, on_disk)
 
         def check_of(name: str) -> ProfileCheck:
             if name not in checks:
@@ -646,9 +711,10 @@ def apply(desired: Desired, *, root: Optional[Path] = None, dry_run: bool = Fals
         if refusals:
             if not dry_run:
                 # Taking members out always works: the removals of the default profile's admission entries are
-                # written before the run is refused (nothing else is: no member profile, no route).
+                # written before the run is refused (nothing else is: no route; the member profiles written in step 1b
+                # only narrow).
                 try:
-                    refusals += _removals_only(root, data_dir, led, led, default, admitted)
+                    refusals += _removals_only(root, data_dir, on_disk, led, default, admitted)
                 except Exception as exc:  # noqa: BLE001 -- the refusal and this failure both reach the operator
                     refusals.append(f"default: the removals could not be written either ({_problem_text(exc)})")
             raise Refused(refusals)
@@ -660,7 +726,7 @@ def apply(desired: Desired, *, root: Optional[Path] = None, dry_run: bool = Fals
             raise Refused([f"default profile: {exc}"]) from exc
         opens = None if open_admission or open_before else _opening(default_doc, admission_env)
         if opens:
-            raise Refused([_OPENS.format(why=opens) + "; nothing is written. Add a user allowlist "
+            raise Refused([_OPENS.format(why=opens) + "; the default profile is not written. Add a user allowlist "
                            "(discord.allow_from) or remove that setting, then apply (with the plugin loaded, the "
                            "members of a server the policy does not let in are dropped meanwhile)"])
         if changes:
@@ -706,7 +772,7 @@ def apply(desired: Desired, *, root: Optional[Path] = None, dry_run: bool = Fals
         intent = ledger_mod.intent(led, work)
         ledger_mod.save(data_dir, intent)
 
-        # 5. write in order (member profiles, operator profiles, default), read each back
+        # 5. write in order (operator profiles, default; the member profiles were written in step 1b), read each back
         replaced: set[str] = set()
         writing = ""
         try:
@@ -730,7 +796,7 @@ def apply(desired: Desired, *, root: Optional[Path] = None, dry_run: bool = Fals
                     ledger_mod.save(data_dir, intent)
             if writing in ("", "default"):
                 raise
-            # A member or operators' profile was not written as planned: the planned default file is not written
+            # An operators' profile was not written as planned: the planned default file is not written
             # (it may let in members of servers that use that profile), its removals are, without the servers that
             # depend on that profile or on one the run did not get to: taking members out always works.
             unwritten = {writing} | {p for p, _doc, _wish, changes in planned if p != "default" and p not in replaced

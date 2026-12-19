@@ -153,7 +153,8 @@ def _takes(registrar: Any, keyword: str) -> bool:
 def _named_for_discord(instance: Any) -> bool:
     """Whether the profile's own Discord toolsets name :data:`TOOLSET`: a member profile the plugin prepared
     (``desired.MEMBER_TOOLSETS``), or one whose operator listed it."""
-    config = hermes_api.read_yaml_cached(hermes_api.config_path(instance.home), limit=hermes_api.SMALL_FILE_LIMIT) or {}
+    config = hermes_api.read_yaml_cached(hermes_api.config_path(instance.home), limit=hermes_api.SMALL_FILE_LIMIT,
+                                         distinct=False) or {}
     section = config.get("platform_toolsets") if isinstance(config.get("platform_toolsets"), dict) else {}
     listed = section.get("discord")
     return isinstance(listed, list) and TOOLSET in {str(name).strip() for name in listed}

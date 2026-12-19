@@ -779,13 +779,14 @@ def test_every_file_hermes_left_core_reading_opens_is_looked_at_before_it_is_ask
     assert set(inside) <= looked_at, sorted(set(inside) - looked_at)
 
 
-def test_red_a_left_core_toolset_in_the_discord_row_on_disk_refuses_the_first_apply_with_the_remedy(hermes, tmp_path,
-                                                                                                  monkeypatch):
-    """The review bot's point 5 on PR #714 at 118a66f9: a profile whose ``platform_toolsets.discord`` names
+def test_red_an_apply_repairs_a_left_core_toolset_in_the_discord_row_and_asks_hermes_again(hermes, tmp_path,
+                                                                                         monkeypatch):
+    """#730 (the review bot's point 5 on PR #714 at 118a66f9): a profile whose ``platform_toolsets.discord`` names
     ``spotify`` on disk. Hermes' installer installs Spotify into it now (``_pending``, before any apply), so the
-    check's finding holds while the row is there, and the first apply, which would replace the row, refuses before it
-    writes anything. The finding names the row and says to take the name out by hand; once that is done, Hermes
-    installs nothing and the apply lets the members in. Not built here: an apply that writes the row first."""
+    check's finding holds while the row is there. 4.2.4's first apply refused before it wrote anything, and the
+    operator had to take the name out by hand. The apply now writes the member profile first (the plugin's list
+    replaces the row), asks Hermes again about the home as written, and lets the members in: Hermes installs nothing
+    there. Red on 4.2.4: refused, the row stayed."""
     from contract.test_member_profile import _provision, _root
     from hermes_cli.config import atomic_config_replace, read_user_config_raw
     from hermes_constants import reset_hermes_home_override, set_hermes_home_override
@@ -810,16 +811,16 @@ def test_red_a_left_core_toolset_in_the_discord_row_on_disk_refuses_the_first_ap
             reset_hermes_home_override(token)
     edit(lambda doc: doc.setdefault("platform_toolsets", {}).update(discord=["spotify"]))
     assert "spotify" in _hermes_installs(home, tmp_path, monkeypatch)        # the gap: Hermes installs it now
-    admitted, why = _apply_members(root)
-    assert admitted == [] and "'spotify' plugin" in why, why
-    assert ("its config.yaml's platform_toolsets.discord names spotify: apply writes the plugin's own list there, "
-            "but not while that list makes Hermes install the plugin, so take spotify out of that list in config.yaml "
-            "by hand, then apply") in why, why
-    assert (hermes_api.read_config_plain(home) or {})["platform_toolsets"]["discord"] == ["spotify"]   # not written
-    edit(lambda doc: doc["platform_toolsets"].update(discord=["ctx_discord_policy", "no_mcp"]))       # the remedy
-    assert _hermes_installs(home, tmp_path, monkeypatch) == set()
+    from dsp.managed import restricted
+
+    finding = restricted.left_core_problems(home)
+    assert len(finding) == 1 and finding[0].endswith(
+        "its config.yaml's platform_toolsets.discord names spotify: apply writes the plugin's own list there first and "
+        "asks Hermes again before it lets members in"), finding
     admitted, why = _apply_members(root)
     assert admitted and not why, why
+    assert "spotify" not in (hermes_api.read_config_plain(home) or {})["platform_toolsets"]["discord"]  # written
+    assert _hermes_installs(home, tmp_path, monkeypatch) == set()
 
 
 WHOLE_CHECK_STALLS = [".env", "auth.json", "skills/notes/SKILL.md"]

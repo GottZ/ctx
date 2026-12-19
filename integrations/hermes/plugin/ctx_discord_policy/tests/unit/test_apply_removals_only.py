@@ -1,9 +1,10 @@
 """A run that cannot go on still takes members out (issue #588), and the write it makes then only takes out.
 
 ``apply`` writes the default profile with removals only when it ends with an error before its planned write (a
-refused route, a member or operators' profile whose write fails): the plugin's own admission entries of every
-server the run does not let in go, nothing is added. A server whose member profile was not written as planned is
-not let in, like one whose profile cannot be prepared; a server that does not use that profile keeps its members.
+refused route, an operators' profile whose write fails): the plugin's own admission entries of every server the run
+does not let in go, nothing is added. From 4.2.5 on a member profile is written before anything is decided (#730):
+one whose write fails fails its check and the run goes on, so its servers are not let in, like one whose profile
+cannot be prepared, and a server that does not use that profile keeps its members.
 """
 
 from __future__ import annotations
@@ -32,19 +33,29 @@ def _two_servers(world):
 
 def _needs_a_write(world, profile):
     doc = world.read(profile)
-    del doc["gateway"]["strict"]                 # the next run has something to write into that profile
+    if profile == "owner":
+        del doc["approvals"]                     # the next run has something to write into the operators' profile
+    else:
+        del doc["gateway"]["strict"]             # the next run has something to write into that profile
     world.write(profile, doc)
+
+
+def _owner_of_guild2(world):
+    """GUILD2's operators run in profile ``owner`` (the run writes ``approvals.approvers: []`` there)."""
+    world.make_profile("owner", {"model": {"default": "m"}})
+    manage.set_profiles(BOT, GUILD2, by=OP, operators="owner", root=world.root)
+    manage.reconcile(BOT, root=world.root)
+    assert world.read("owner")["approvals"] == {"approvers": []}
 
 
 def test_a_server_whose_member_profile_cannot_be_written_is_taken_out_and_the_others_stay(world):
     _two_servers(world)
     _needs_a_write(world, "members2")
     world.fail_write.add("members2")
-    with pytest.raises(hermes_api.ConfigNotWritable) as failed:         # the write's own error, extended
-        manage.reconcile(BOT, root=world.root)
+    report = manage.reconcile(BOT, root=world.root)                    # the run goes on (4.2.5, #730)
     assert ROLE2 not in roles(world), "a server whose member profile was not prepared stays let in"
     assert ROLE in roles(world), "a server that does not use that profile lost its members"
-    assert "members2" in str(failed.value) and "removals only" in str(failed.value), str(failed.value)
+    assert any("members2" in p and "was not written as planned" in p for p in report.problems), report.problems
     from dsp.managed import ledger
 
     applied = ledger.admission(ledger.load(hermes_api.plugin_data_dir(world.root)))
@@ -57,11 +68,12 @@ def test_a_server_whose_member_profile_cannot_be_written_is_taken_out_and_the_ot
 
 def test_the_write_of_a_failed_run_adds_nothing_back(world):
     _two_servers(world)
+    _owner_of_guild2(world)
     cfg = world.read("default")
     cfg["discord"]["allowed_roles"] = [r for r in cfg["discord"]["allowed_roles"] if r != ROLE]   # by hand
     world.write("default", cfg)
-    _needs_a_write(world, "members2")
-    world.fail_write.add("members2")
+    _needs_a_write(world, "owner")
+    world.fail_write.add("owner")
     with pytest.raises(hermes_api.ConfigNotWritable):
         manage.reconcile(BOT, root=world.root)
     assert ROLE2 not in roles(world)
@@ -81,12 +93,13 @@ def test_the_write_of_a_failed_run_changes_no_route(world):
     from dsp.store import ops
 
     _two_servers(world)
+    _owner_of_guild2(world)
     trace = members_route_name(GUILD)        # GUILD is let in on the general member profile: its route traces it
     before = world.read("default")["profile_routes"]
     assert trace in {r["name"] for r in before}, before
     ops.set_state(manage.store(world.root), BOT, GUILD, "paused", by=OP)     # the store only: the run's wish drops it
-    _needs_a_write(world, "members2")
-    world.fail_write.add("members2")
+    _needs_a_write(world, "owner")
+    world.fail_write.add("owner")
     with pytest.raises(hermes_api.ConfigNotWritable):
         manage.reconcile(BOT, root=world.root)
     assert ROLE not in roles(world) and ROLE2 not in roles(world), roles(world)
@@ -118,9 +131,11 @@ def test_a_dry_run_that_is_refused_writes_nothing_and_the_real_run_takes_members
     assert any("removals only" in p for p in refused.value.problems), refused.value.problems
 
 
-def test_a_profile_the_failed_run_did_not_get_to_keeps_its_servers_out_too(world):
-    """Member profiles are written in name order: when ``fresh`` fails, ``members2`` is not written either, so
-    GUILD2 (in members2) stays out too, while GUILD (in members, nothing to write there) keeps its members."""
+def test_a_member_profile_whose_write_fails_keeps_only_its_own_servers_out(world):
+    """From 4.2.5 on each member profile is written on its own before anything is decided (#730): when ``fresh``
+    fails, ``members2`` is still written and checked, so guild3 (in fresh) stays out while GUILD2 (in members2) and
+    GUILD (in members, nothing to write there) keep their members. Before, the run stopped at ``fresh`` and took
+    GUILD2's members out with it."""
     _two_servers(world)
     guild3, role3 = "200000000000000003", "300000000000000003"
     world.make_profile("fresh", member_profile_config())
@@ -131,7 +146,7 @@ def test_a_profile_the_failed_run_did_not_get_to_keeps_its_servers_out_too(world
     _needs_a_write(world, "fresh")
     _needs_a_write(world, "members2")
     world.fail_write.add("fresh")
-    with pytest.raises(hermes_api.ConfigNotWritable):
-        manage.reconcile(BOT, root=world.root)
-    assert role3 not in roles(world) and ROLE2 not in roles(world), roles(world)
-    assert ROLE in roles(world)
+    report = manage.reconcile(BOT, root=world.root)
+    assert role3 not in roles(world), roles(world)
+    assert ROLE2 in roles(world) and ROLE in roles(world), roles(world)
+    assert world.read("members2")["gateway"]["strict"] is True and "members2" in report.written

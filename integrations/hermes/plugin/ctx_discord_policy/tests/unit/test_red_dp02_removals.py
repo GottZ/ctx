@@ -39,10 +39,11 @@ def test_a_member_profile_that_cannot_be_written_does_not_keep_a_pause_from_bein
     before = _routes(world)
     _pause(world)
     assert ROLE not in roles(world), "the pause was not written: the member role stays in Hermes' allowlist"
-    # negative: nothing into the profile that was not written, and nothing let in
+    # negative: nothing into the profile that was not written, and nothing let in; no route into it is added or
+    # changed (from 4.2.5 on the run goes on past the member profile's failed write, #730, and the pause takes the
+    # server's own route out with its member role)
     assert "members" not in world.writes[-1:] and world.read("members").get("gateway", {}).get("strict") is None
-    assert {n: r for n, r in _routes(world).items() if r.get("profile") == "members"} == \
-        {n: r for n, r in before.items() if r.get("profile") == "members"}
+    assert all(before.get(n) == r for n, r in _routes(world).items() if r.get("profile") == "members"), _routes(world)
 
 
 def test_a_refused_route_does_not_keep_a_pause_from_being_written(world):

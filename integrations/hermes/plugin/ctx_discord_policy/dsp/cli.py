@@ -217,7 +217,7 @@ def _migrate(args: argparse.Namespace) -> int:
     print("plugin 3.x settings, and what 4.0 does with them:")
     for line in migrate.v1_report(raw) or ["(nothing is dropped)"]:
         print(f"  {line}")
-    legacy = [r for r in (hermes_api.read_config_plain(root) or {}).get("profile_routes") or []
+    legacy = [r for r in (hermes_api.read_config_plain(root, distinct=False) or {}).get("profile_routes") or []
               if isinstance(r, dict) and str(r.get("name") or "").startswith("ctx_discord_policy:")
               and len(str(r["name"]).split(":")) == 3]
     for route in legacy:

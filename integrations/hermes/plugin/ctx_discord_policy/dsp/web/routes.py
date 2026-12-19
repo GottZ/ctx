@@ -61,7 +61,7 @@ class HermesBackend(settings_io.HermesSettings, policy_view.Probe):
     def spill_config(self) -> Optional[dict]:
         """``hooks.output_spill`` of the default profile (the context budget of a turn; Hermes' defaults apply
         to what is missing, ``prompts.budget_from_spill``)."""
-        config = hermes_api.read_config_plain(hermes_api.default_root()) or {}
+        config = hermes_api.read_config_plain(hermes_api.default_root(), distinct=False) or {}
         hooks = config.get("hooks") if isinstance(config.get("hooks"), dict) else {}
         spill = hooks.get("output_spill")
         return spill if isinstance(spill, dict) else None

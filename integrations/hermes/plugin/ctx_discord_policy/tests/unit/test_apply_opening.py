@@ -74,6 +74,34 @@ def test_a_pause_takes_the_role_out_while_a_user_allowlist_is_left(world):
 
 
 def test_the_removals_of_a_failed_run_are_not_written_where_they_would_let_everyone_in(world):
+    """An operators' profile whose write fails ends the run, which then writes the default profile's removals only:
+    not where they would let everyone in."""
+    from dsp.store import ops
+
+    _only_member_roles(world, allow_all_users=True)
+    world.make_profile("members2", member_profile_config())
+    world.make_profile("owner", {"model": {"default": "m"}})
+    _let_in(world)
+    _let_in(world, GUILD2, ROLE2, "members2")
+    manage.set_profiles(BOT, GUILD2, by=OP, operators="owner", root=world.root)
+    manage.reconcile(BOT, root=world.root)
+    ops.set_state(manage.store(world.root), BOT, GUILD, "paused", by=OP)       # the store only
+    doc = world.read("owner")
+    del doc["approvals"]                               # the run has something to write into owner ...
+    world.write("owner", doc)
+    world.fail_write.add("owner")                      # ... and cannot
+    before = world.text("default")
+    with pytest.raises(hermes_api.ConfigNotWritable) as failed:
+        manage.reconcile(BOT, root=world.root)
+    assert "let everyone in" in str(failed.value), str(failed.value)
+    assert world.text("default") == before and _opened(world) is None
+    assert {GUILD, GUILD2} <= _let_in_now(world)
+
+
+def test_a_member_profile_whose_write_fails_takes_no_member_role_out_where_that_would_let_everyone_in(world):
+    """From 4.2.5 on a member profile is written before anything is decided (#730): where its write fails, it fails
+    its check and the run goes on; the default profile's write that would then take the last member role out is
+    refused like any other, and nothing is written there."""
     from dsp.store import ops
 
     _only_member_roles(world, allow_all_users=True)
@@ -86,9 +114,9 @@ def test_the_removals_of_a_failed_run_are_not_written_where_they_would_let_every
     world.write("members2", doc)
     world.fail_write.add("members2")                   # ... and cannot
     before = world.text("default")
-    with pytest.raises(hermes_api.ConfigNotWritable) as failed:
+    with pytest.raises(Refused) as refused:
         manage.reconcile(BOT, root=world.root)
-    assert "let everyone in" in str(failed.value), str(failed.value)
+    assert any("let everyone in" in p for p in refused.value.problems), refused.value.problems
     assert world.text("default") == before and _opened(world) is None
     assert {GUILD, GUILD2} <= _let_in_now(world)
 

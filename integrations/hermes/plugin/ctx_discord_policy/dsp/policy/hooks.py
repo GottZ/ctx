@@ -106,7 +106,7 @@ def managing(root: Any) -> bool:
         data = ledger.load(hermes_api.plugin_data_dir(root))
         if data.get("routes") or ledger.let_in(data) or owned_roles(data):
             return True
-        document = hermes_api.read_yaml_cached(hermes_api.config_path(root)) or {}
+        document = hermes_api.read_yaml_cached(hermes_api.config_path(root), distinct=False) or {}
         if own_routes(document):
             return True
         known = manage.member_roles(root)
@@ -186,7 +186,8 @@ def check_inputs(name: str, root: Any) -> Any:
     """A signature of everything the member-profile check of profile ``name`` reads that can be looked at cheaply:
     the profile's home and its ``config.yaml``, ``.env``, ``gateway.json``, ``cron/jobs.json``, ``hooks/``, its skill
     bundles' folder, every entry of its ``plugins/`` folder with its manifest (the install record among them), its
-    skills' folders, its working directory; the default profile's ``config.yaml`` (the operators and
+    skills' folders, the YAML Hermes reads in a member's turn (``status_phrases``, ``locales``, ``profile.yaml``, the
+    context-length cache), its working directory; the default profile's ``config.yaml`` (the operators and
     ``member_profile_keys``), the policy store and the configuration ledger (whether the profile serves members),
     the gateway's pid file and the fields of the running gateway's record the check reads (:func:`_gateway_record`;
     not the file itself, which Hermes rewrites at every turn boundary). A change of any of them changes the
@@ -209,6 +210,11 @@ def check_inputs(name: str, root: Any) -> Any:
                                  home / "skills", work.parent, work, work / "HEAD", base / "config.yaml",
                                  data / manage.STORE_NAME, data / ledger.FILENAME, base / "gateway.pid")),
         str(bundles), _entries(home / "plugins", "plugin.yaml"), _entries(home / "skills"),
+        # the YAML Hermes reads in a member's turn beside config.yaml (``hermes_api.HOME_YAML_FOLDERS``, the top of the
+        # home: a file added or renamed there changes the home's own signature, one rewritten in place its own)
+        tuple(_stat(home / name) for name in ("status_phrases.yaml", "profile.yaml", "context_length_cache.yaml",
+                                              *hermes_api.HOME_READ_FILES)),
+        tuple(_entries(home / name) for name in hermes_api.HOME_YAML_FOLDERS),
         _gateway_record(base / "gateway_state.json"),
     )
 
@@ -605,7 +611,7 @@ def holds_stream(instance: Instance) -> bool:
     from .. import hermes_api
     from ..managed.desired import MEMBER_TOOLSETS
 
-    config = hermes_api.read_yaml_cached(hermes_api.config_path(instance.home)) or {}
+    config = hermes_api.read_yaml_cached(hermes_api.config_path(instance.home), distinct=False) or {}
     toolsets = config.get("platform_toolsets") if isinstance(config.get("platform_toolsets"), dict) else {}
     return list(toolsets.get("discord") or ()) == list(MEMBER_TOOLSETS)
 

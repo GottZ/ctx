@@ -134,17 +134,23 @@ adds keeps member profiles closed until it is classified. A profile passes only 
   in `skills.disabled`, in the file as written and as Hermes loads it (only that list stops Hermes' own skill
   `hermes-agent`, and Hermes' loader reads it with the managed overlay laid over it);
 - **every file of its home that the check has Hermes read is a regular file, and the home is one Hermes reads in
-  bounded time** (`config.yaml`, `.env`, `auth.json`, `auth.lock`, `gateway.json`, `cron/jobs.json`, a saved Weixin
-  login, the manifests under `plugins/`, the files under `skills/`): Hermes opens them without looking at what they
+  bounded time** (`config.yaml`, `.env`, `.op.env`, `SOUL.md`, `auth.json`, `auth.lock`, `gateway.json`,
+  `cron/jobs.json`, a saved Weixin login, the manifests under `plugins/`, the files under `skills/`): Hermes opens them without looking at what they
   are, and a FIFO there would stall its reading and the check with it, which runs before members' turns. Hermes also
   walks its skill folders with links followed, reads those files whole and parses their YAML (its loader, written in
   C, ends the whole process on a document nested about 50 000 deep on Python 3.11 to 3.13) and expands YAML aliases,
   each without a bound of its own, so the check looks first: more than 10 000 entries under `skills/` (each path a
-  link makes counted), `plugins/` and `weixin/accounts/` together, folders more than 32 deep or a loop of links under
+  link makes counted), `plugins/`, `weixin/accounts/`, the top of the home, its YAML folders and `backups/config/`
+  together, folders more than 32 deep or a loop of links under
   `skills/`, a file Hermes reads whole that is larger than 1 MiB, a link from one into `/proc`, `/sys` or `/dev`, such
   files over 32 MiB together, and YAML
-  (`config.yaml`, the manifests under `plugins/`, a skill's frontmatter) nested more than 100 deep or whose aliases
-  expand to more than 100 000 values are findings too (a real profile holds a few hundred entries and values). The
+  (`config.yaml`, the manifests under `plugins/`, a skill's frontmatter, and the YAML Hermes reads in every routed turn:
+  each YAML file at the top of the home and in `status_phrases/`, `locales/`, `skins/` and `proxy/`, and Hermes' copies
+  of `config.yaml` under `backups/config/`) nested more than 100 deep or whose aliases
+  expand to more than 100 000 values are findings too (a real profile holds a few hundred entries and values), as
+  either of the two parsers Hermes' loader loads with reads it (ruamel's C parser, and its pure parser where C
+  refuses: they do not read every document alike), and so is such a file that starts with more than one byte order
+  mark (Hermes' readers drop different numbers of them and read it two ways). The
   same holds for every other folder Hermes' skill finder walks for the profile (`skills.external_dirs`, which is locked
   anyway). The check names such a file or folder and asks Hermes nothing about it. Whatever else fails while one
   profile is checked fails that profile only: an apply, `/policy`, `status`, the settings page and the runtime hook go
@@ -360,8 +366,11 @@ write; restore the directory, or take the member roles out by hand, then `apply`
 
 A member or operators' profile whose `config.yaml` cannot be prepared (unreadable, or a value such as
 `approvals: off`), or a member profile whose working directory cannot be created, is left as it is: the servers
-that use it stay pending and no new route leads there, while a pause or a removal still takes members out. A
-member or operators' profile whose `config.yaml` cannot be written (or does not read back as written) ends the run
+that use it stay pending and no new route leads there, while a pause or a removal still takes members out. An apply
+writes the member profiles before it decides anything (that only narrows) and checks each again as written, Hermes
+asked anew about the home on disk: that check lets their servers in. A member profile whose `config.yaml` cannot be
+written (or does not read back as written) fails its check, its servers are not let in, and the run goes on. An
+operators' profile whose `config.yaml` cannot be written (or does not read back as written) ends the run
 with an error, and the run still writes the default profile's removals instead of its planned file: the servers it
 does not let in, and those that depend on a profile it did not write, lose their member roles, conversation
 channels and wake names; nothing is added and no route changes. A
@@ -666,6 +675,34 @@ configuration (a server's state, member role, channels, wake names) it shows rea
 profiles and those out; activating, finishing and pausing are in `/policy` and on the CLI. The page never writes
 Hermes' configuration beyond the plugin's own settings.
 
+## Upgrading from 4.2.4
+
+Update the plugin in every member profile and in the bot's profile, then run `hermes ctx-discord-policy
+check-profile <profile>` for each member profile (the CLI runs the installed version). Where it finds something, fix
+it and run `check-profile` again, until the profile passes, before you restart. A member profile whose
+`platform_toolsets.discord` names `spotify` or another toolset of a feature that left Hermes' core is fixed by `hermes
+ctx-discord-policy apply`, which from 4.2.5 on writes the member profiles first and asks Hermes again before it lets
+anyone in; run it before the restart, since the gateway's start installs that feature's plugin into the profile. Then
+restart the gateway, and only then apply (`/policy` → Apply configuration, or `hermes ctx-discord-policy apply`), also
+where nothing changes, as after every update. A member profile that passed under 4.2.4 fails only where
+
+1. one of its YAML files (`config.yaml`, a manifest under `plugins/`, a skill's frontmatter) holds aliases that expand
+   beyond 100 000 values, or nesting deeper than 100, as only ruamel's C parser reads it (a tab after a key's colon,
+   for one): Hermes' loader reads it that way;
+2. one of those files starts with more than one byte order mark: save it as UTF-8 with one at most;
+3. its `config.yaml` holds two keys of one mapping that read as one text (`1` and `"1"`);
+4. on Hermes 0.23.2, its `.env` sets a name one of Hermes' two readers of the file reads otherwise
+   (`'DISCORD_BOT_TOKEN'=x`); the finding names it as the other reader reads it;
+5. a YAML file at the top of its home or in `status_phrases/`, `locales/`, `skins/` or `proxy/` (Hermes reads them
+   in a routed turn: status phrases, the language overlay, the skin, `profile.yaml`) holds aliases beyond 100 000
+   values or nesting deeper than 100;
+6. a `display` status phrase section names files (`display.status_phrases.path` or `paths`, also per platform and as
+   `generic_status_phrases`): write the phrases into the section instead; or `display.skin` is no plain name (a
+   path): put the skin into the profile's `skins/` and name it;
+7. its `SOUL.md` (Hermes reads it whole in every routed turn) is no regular file, larger than 1 MiB or a link into
+   `/proc`, `/sys` or `/dev`; its `.op.env` (a second dotenv layer Hermes reads beside `.env`) sets a name `.env` may
+   not; or a copy of its `config.yaml` under `backups/config/` is beyond the YAML bound.
+
 ## Upgrading from 4.2.3
 
 Update the plugin in every member profile and in the bot's profile, then run `hermes ctx-discord-policy
@@ -691,8 +728,9 @@ profile again (before the restart, as above):
 2. `browser.cloud_provider: camofox`, `CAMOFOX_URL` in the `.env`, or a toolset Hermes reads as use of a feature that
    left its core in `platform_toolsets` or `toolsets`. Also in the member profile's own `platform_toolsets.discord`,
    which an apply replaces with the plugin's list: while that list is on disk Hermes would install the feature's
-   plugin at its next start, so the apply refuses before it writes anything. Take the name out of that list by hand
-   (the finding names it) and check the profile again.
+   plugin at its next start. 4.2.4's apply refused such a profile before it wrote anything, and the name had to come out
+   of that list by hand; from 4.2.5 on `hermes ctx-discord-policy apply` writes the plugin's list there first (before
+   the restart, as above).
 3. A `.env` name that switches a platform on (`RAFT_PROFILE`, `QQ_APP_ID`, `HASS_TOKEN`, `MSGRAPH_WEBHOOK_ENABLED`,
    ...) or an environment spelling of a locked or required key (`HERMES_ALLOW_PRIVATE_URLS`, ...), even where an
    `env:<NAME>` entry allowed it before.
@@ -975,13 +1013,15 @@ the plugin").
   shown); in the gateway process its own
   `DISCORD_REQUIRE_MENTION` and `DISCORD_FREE_RESPONSE_CHANNELS` (whether a message can become a turn); the
   gateway's own record `gateway_state.json` (`gateway.status`); the `config.yaml` of member and operators' profiles;
-  the names a member profile's `.env` sets (Hermes' `agent.secret_scope.load_env_file`, the only reader that opens
-  the file: the plugin itself looks at its type, size and access only; the values stay in memory, only names are
-  shown), the same of the administrator's managed `.env`, the member profile's configuration as Hermes loads it (the managed
+  the names a member profile's `.env` and `.op.env` set (Hermes' `agent.secret_scope.load_env_file` and, for the process
+  environment, `hermes_cli.env_loader._parse_dotenv_file`, the only readers that open the file: the plugin itself looks
+  at its type, size and access only; the values stay in memory, only names are shown), the same of the administrator's
+  managed `.env`, the member profile's configuration as Hermes loads it (the managed
   overlay, `${VAR}` expanded; values stay in memory, only paths are shown), its `cron/jobs.json`, its
   `gateway.json`, the entries of its `hooks/`, `plugins/` and `skill-bundles/` folders (bundle names) and of its
   working directory, Hermes' install records in its `plugins/` folder and the plugin's own copy there (its
-  `plugin.yaml`), and its skills (Hermes' skill finder); Hermes' shipped plugin catalog (`plugin-catalog/<name>.yaml`
+  `plugin.yaml`), its skills (Hermes' skill finder), and the YAML Hermes reads in a member's turn (the files at the top
+  of its home and in `status_phrases/`, `locales/`, `skins/` and `proxy/`, parsed for their shape only, never kept); Hermes' shipped plugin catalog (`plugin-catalog/<name>.yaml`
   of the running Hermes, as files) for the default platform plugins; the toolsets Hermes knows (below); Hermes' own
   classification of keys and `.env` names
   (`DEFAULT_CONFIG`, `OPTIONAL_ENV_VARS`, `TERMINAL_CONFIG_ENV_MAP`, the platform names), Hermes' parser of `@`
@@ -991,7 +1031,7 @@ the plugin").
   (`agent.secret_scope`) to find server members and user names on Discord when you add an operator
   (`member_search: off` turns that off), and the dashboard's public URL (`HERMES_DASHBOARD_PUBLIC_URL` or
   `dashboard.public_url`) for its origin check.
-- **Seventeen names outside Hermes' published plugin API** (`hermes_cli/data/plugin_api.json`), all in
+- **Eighteen names outside Hermes' published plugin API** (`hermes_cli/data/plugin_api.json`), all in
   `dsp/hermes_api.py` and all read-only but the two of one write; `hermes plugins validate` lists them as warnings:
   - `gateway.profile_routing`: the field list of its `ProfileRoute` and its `ROUTES_FOLLOW_CONFIG` flag
     (capability probe): the plugin uses a route's `history_backfill` field and live route reloading as soon as
@@ -1012,6 +1052,10 @@ the plugin").
     a profile's file; where it fails, the check reports that it cannot know what a member's turn gets;
   - `hermes_cli.managed_scope.load_managed_env` (the administrator's managed `.env`, which Hermes lays over every
     profile's): its names are checked like the member profile's own; where it cannot be read, that is a finding;
+  - `hermes_cli.env_loader._parse_dotenv_file` (a member profile's `.env` as Hermes' loader of a process's environment
+    reads it): on Hermes 0.23.2 that loader and the secret scope's reader are two tokenizers, which read some lines as
+    two different names, so the check takes the findings of both readings; where it is there and fails, that is a
+    finding;
   - `speech.transcription.settings.BUILTIN_STT_PROVIDERS` and `speech.command_provider.BUILTIN_TTS_PROVIDERS`
     (`tools.transcription_common.BUILTIN_STT_PROVIDERS` and `tools.tts_tool.BUILTIN_TTS_PROVIDERS` on 0.23.2):
     Hermes' own speech providers, so a member profile names only one the running Hermes ships; where they cannot be
