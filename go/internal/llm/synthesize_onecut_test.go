@@ -69,32 +69,32 @@ func oneCutCapped(content string, sourceCut int) string {
 }
 
 // oneCutRender runs the budget pass with a budget trim runes below what the
-// sources measure, renders the result and returns the second source as it is
-// rendered, the room the pass measured for it, and the pass's report.
+// sources render, renders the result and returns the second source as it is
+// rendered, the room the pass left its content, and the pass's report. The
+// alphabet renders rune for rune, so the room of the content is the room of
+// the element less its markup: the content at its per-source cut, less trim.
 func oneCutRender(t *testing.T, sourceCut, runes, trim int) (got string, room int, rep promptguard.Report) {
 	t.Helper()
 	sys, _ := selectSystemPrompt(budgetSettings(0))
+	v := synthesisVariant{body: sys}
+	now := time.Now()
 	sources := oneCutSources(runes)
-	// The measured length of the whole set: Assemble with room to spare.
-	parts := []promptguard.Part{
-		{Kind: "system", Payload: sys + promptguard.CanonicalRule(), Priority: promptguard.PriorityRule},
-		{Kind: "question", Payload: "q", Priority: promptguard.PriorityQuestion},
-	}
+	// What the whole set renders: the budget a pass with nothing to cut gets.
+	full := synthesisFixedRunes(v, oneCutNonce, now, "q", sources, nil)
 	for i, src := range sources {
-		parts = append(parts, promptguard.Part{
-			Kind: sourceMarkerKind, Ref: strconv.Itoa(i + 1), Priority: promptguard.PriorityContent,
-			Payload: oneCutCapped(src.Content, sourceCut) + src.Title + src.Category,
-		})
+		full += utf8.RuneCountInString(synthesisSource(oneCutNonce, i, src, sourceContent(src.Content, sourceCut, noBudgetRoom)))
 	}
-	_, full := promptguard.Assemble(parts, 1<<30)
-	fitted, rooms, rep := fitSourcesToBudget(sys, "q", sources, full.Runes-trim, sourceCut)
+	fitted, keeps, rep := fitSourcesToBudget(v, oneCutNonce, now, "q", sources, nil, full-trim, sourceCut)
 	if rep.Err != nil {
 		t.Fatalf("trim %d: budget pass: %v", trim, rep.Err)
 	}
 	if len(fitted) != 2 {
 		t.Fatalf("trim %d: %d sources kept, want 2", trim, len(fitted))
 	}
-	_, user := buildPromptWith(synthesisVariant{body: sys}, oneCutNonce, time.Now(), "q", fitted, rooms, nil, sourceCut)
+	sys2, user := buildPromptWith(v, oneCutNonce, now, "q", fitted, keeps, nil, sourceCut)
+	if n := utf8.RuneCountInString(sys2) + utf8.RuneCountInString(user); n > full-trim {
+		t.Errorf("trim %d: the prompt renders %d runes against a budget of %d", trim, n, full-trim)
+	}
 	return renderedSource(t, user, 2), utf8.RuneCountInString(oneCutCapped(sources[1].Content, sourceCut)) - trim, rep
 }
 

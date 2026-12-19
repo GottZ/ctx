@@ -26,18 +26,24 @@ type judgeDoc struct {
 // nil while the archive does not record (the copy costs a call nothing
 // then), and nil when a document's scope is unknown: a row must name the
 // scope of every block it shows.
+//
+// docs are the builder's inputs, also the ones its budget pass leaves out of
+// the prompt (#733), so the row names every one of them (BlockIDs): the
+// llmlog row names the documents the judge was shown, and a hard delete of a
+// left-out document must take the archive row that holds its text too.
 func judgeArchive(nonce, query string, docs []SearchResult) *llm.Archive {
 	if !callarchive.Enabled() {
 		return nil
 	}
 	in := judgeInputs{Query: query, Docs: make([]judgeDoc, len(docs))}
 	scopes := make([]string, len(docs))
+	ids := make([]string, len(docs))
 	for i, d := range docs {
 		if d.Scope == "" {
 			return nil
 		}
 		in.Docs[i] = judgeDoc{ID: d.ID, Scope: d.Scope, Category: d.Category, Title: d.Title, Content: d.Content}
-		scopes[i] = d.Scope
+		scopes[i], ids[i] = d.Scope, d.ID
 	}
-	return &llm.Archive{Inputs: in, Nonces: []string{nonce}, Scopes: scopes}
+	return &llm.Archive{Inputs: in, Nonces: []string{nonce}, Scopes: scopes, BlockIDs: ids}
 }

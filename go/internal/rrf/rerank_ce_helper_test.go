@@ -12,6 +12,6 @@ import (
 // "m" — the shape of the tests written against the one-row entry point.
 func rerankCE(ctx context.Context, b backends.Backend, maxDocs int, blend float64, timeout time.Duration, q string, results []SearchResult, adm llm.Admission) ([]SearchResult, RerankWire, error) {
 	b.ModelMap = map[string]backends.ModelSpec{"default": {Model: "m"}}
-	out, tel, _, err := RerankCrossEncoderChain(ctx, []backends.Backend{b}, maxDocs, blend, timeout, q, results, adm)
+	out, tel, _, err := RerankCrossEncoderChain(ctx, []backends.Backend{b}, maxDocs, blend, timeout, q, results, adm, backends.SensInternal, "")
 	return out, tel, err
 }

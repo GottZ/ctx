@@ -282,7 +282,7 @@ func buildKeywordPrompt(title, content string) string {
 	}
 	var b strings.Builder
 	b.WriteString("<block>\nTitle: ")
-	b.WriteString(promptguard.GuardText(title))
+	b.WriteString(promptguard.GuardText(promptTitle(title)))
 	b.WriteString("\n\nContent: ")
 	b.WriteString(promptguard.GuardText(truncated))
 	b.WriteString("\n</block>")

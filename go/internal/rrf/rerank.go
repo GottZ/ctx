@@ -12,12 +12,14 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/dispatch"
 	"github.com/GottZ/ctx/internal/llm"
 	"github.com/GottZ/ctx/internal/promptguard"
 	"github.com/GottZ/ctx/internal/prompts"
+	"github.com/GottZ/ctx/internal/redact"
 	"github.com/GottZ/ctx/internal/rerank"
 	"github.com/GottZ/ctx/internal/util"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -133,12 +135,35 @@ func Rerank(ctx context.Context, db *pgxpool.Pool, bpool *backends.Pool, quota *
 		docsToRerank = docsToRerank[:RerankMaxDocs]
 	}
 
+	nonce := promptguard.NewNonce()
+	system, user, shown, budget := rerankJudgePrompt(nonce, query, docsToRerank)
+	if budget.Err != nil {
+		// The query alone outgrows the judge's budget: no prompt that fits,
+		// fail-open like any other judge error.
+		err := fmt.Errorf("rerank: the query does not fit the judge's prompt budget (%d runes): %w",
+			promptguard.BudgetRerankJudge, budget.Err)
+		slog.Warn("rerank: query over the judge's prompt budget, returning original order", "error", err)
+		return results, err
+	}
+	if shown == 0 {
+		err := fmt.Errorf("rerank: no document fits the judge's prompt budget (%d runes) beside the query", promptguard.BudgetRerankJudge)
+		slog.Warn("rerank: no document left in the judge's prompt, returning original order", "error", err)
+		return results, err
+	}
+	if budget.Cut() {
+		slog.Warn("rerank: judge prompt cut to its budget",
+			"docs", len(docsToRerank), "shown", shown, "truncated", budget.Truncated, "dropped", budget.Dropped,
+			"budget", promptguard.BudgetRerankJudge)
+	}
+	// The judge scores the documents its prompt shows: the first shown of
+	// docsToRerank (the budget leaves out from the last). The others keep
+	// their place like the documents past RerankMaxDocs.
+	judged := docsToRerank
+	docsToRerank = docsToRerank[:shown]
 	blockIDs := make([]string, len(docsToRerank))
 	for i, r := range docsToRerank {
 		blockIDs[i] = r.ID
 	}
-	nonce := promptguard.NewNonce()
-	system, user := buildRerankJudgePromptWith(nonce, query, docsToRerank)
 
 	// Call the LLM over the synthesis chain (fail-open on any error).
 	resp, err := llm.ChainCall{
@@ -155,10 +180,11 @@ func Rerank(ctx context.Context, db *pgxpool.Pool, bpool *backends.Pool, quota *
 		APIKeyID:   apiKeyID, // T35b: foreground caller attribution
 		Quota:      quota,
 		QuotaScope: scope,
-		// The call archive (#680): the judged documents as the builder reads
-		// them, the nonce, and their scopes (the caller's home scope joins
-		// from the request's owner).
-		Archive: judgeArchive(nonce, query, docsToRerank),
+		// The call archive (#680): the documents as the builder reads them
+		// (its budget pass included), the nonce, and their scopes (the
+		// caller's home scope joins from the request's owner).
+		Archive: judgeArchive(nonce, query, judged),
+		Budget:  budget,
 	}.Do(ctx, db, adm)
 	if err != nil {
 		slog.Warn("rerank: LLM call failed, returning original order", "error", err)
@@ -224,20 +250,64 @@ func buildRerankJudgePrompt(query string, docsToRerank []SearchResult) (system, 
 // in: a pure function of its arguments, which the call archive keeps as the
 // call's inputs (#680) so a later build renders the same prompt.
 func buildRerankJudgePromptWith(nonce, query string, docsToRerank []SearchResult) (system, user string) {
-	var sb strings.Builder
-	sb.WriteString("Query: ")
-	sb.WriteString(promptguard.GuardLine(query))
-	sb.WriteString("\n\n")
+	system, user, _, _ = rerankJudgePrompt(nonce, query, docsToRerank)
+	return system, user
+}
 
+// rerankJudgePrompt is buildRerankJudgePromptWith with the verdict of its
+// budget pass: how many documents the prompt shows (the first shown of
+// docsToRerank) and what the pass cut or left out.
+//
+// THE BUDGET MEASURES THE PROMPT AS IT IS SENT (#733). Each document counts
+// as its header line and its block as rendered (renderJudgeDoc), the system
+// prompt and the query line as they are, and the whole is held to
+// BudgetRerankJudge by promptguard.Fit, from the last document. The
+// constant used to be held by a static product of the raw cap and the count
+// alone; the prompt carries the content through GuardText (six runes for a
+// quote) and titles and categories nobody counted: 15 documents at the cap
+// rendered 8 567 runes of prose, 20 567 of ChatML openers and 38 567 of
+// quotes against the 16 000 it held then. A query the budget cannot hold beside the system
+// prompt is ErrRuleOverBudget (no documents shown).
+//
+// A cut a document gets from the budget ends in the truncation marker; the
+// cut at RerankContentLimit still shows none (truncRunes).
+func rerankJudgePrompt(nonce, query string, docsToRerank []SearchResult) (system, user string, shown int, rep promptguard.Report) {
+	system = rerankSystemPrompt + "\n\n" + promptguard.Rule(nonce) + rerankHarden
+	head := "Query: " + promptguard.GuardLine(query) + "\n\n"
+	items := make([]promptguard.Item, len(docsToRerank))
 	for i, r := range docsToRerank {
-		fmt.Fprintf(&sb, "Doc %d [%s/%s]:\n", i+1, promptguard.GuardLine(r.Category), promptguard.GuardLine(r.Title))
-		sb.WriteString(promptguard.Wrap(nonce, rerankDocKind,
-			promptguard.GuardText(truncRunes(r.Content, RerankContentLimit)),
-			promptguard.Attr{Name: "ref", Value: strconv.Itoa(i + 1)}))
-		sb.WriteString("\n\n")
+		items[i] = promptguard.Item{
+			Ref:    strconv.Itoa(i + 1),
+			Shown:  truncRunes(r.Content, RerankContentLimit),
+			Render: func(content string) string { return renderJudgeDoc(nonce, i, r, content) },
+			Marker: redact.Truncated,
+			Floor:  promptguard.MinCutRunes - utf8.RuneCountInString(redact.Truncated),
+		}
 	}
+	fitted, rep := promptguard.Fit(utf8.RuneCountInString(system)+utf8.RuneCountInString(head), items, promptguard.BudgetRerankJudge)
+	if rep.Err != nil {
+		return system, head, 0, rep
+	}
+	var sb strings.Builder
+	sb.WriteString(head)
+	for i, f := range fitted {
+		if f.Dropped {
+			break // the kept documents are a prefix (promptguard.Fit)
+		}
+		sb.WriteString(items[i].Render(f.Text))
+		shown++
+	}
+	return system, sb.String(), shown, rep
+}
 
-	return rerankSystemPrompt + "\n\n" + promptguard.Rule(nonce) + rerankHarden, sb.String()
+// renderJudgeDoc is the one rendering of document i (0-based) of the judge prompt
+// with the given content: what the prompt carries and what its budget
+// measures.
+func renderJudgeDoc(nonce string, i int, r SearchResult, content string) string {
+	return fmt.Sprintf("Doc %d [%s/%s]:\n", i+1, promptguard.GuardLine(r.Category), promptguard.GuardLine(r.Title)) +
+		promptguard.Wrap(nonce, rerankDocKind, promptguard.GuardText(content),
+			promptguard.Attr{Name: "ref", Value: strconv.Itoa(i + 1)}) +
+		"\n\n"
 }
 
 // buildCrossEncoderDocs builds one query/document pair body per candidate.
@@ -294,6 +364,9 @@ type RerankWire struct {
 	// starts after admission — the caller's old clock around the whole
 	// function would have counted the lease wait into duration_ms.
 	WireDur time.Duration
+	// CallID is the call archive's id of the call (#680 layer 3), for the
+	// llmlog row's metadata.call_id; "" while the archive does not record.
+	CallID string
 }
 
 // MW5 admission (design/01 §4.6 N4): the ONE sidecar wire call runs under a
@@ -323,13 +396,19 @@ type RerankWire struct {
 // (balance.md) — the dispatcher picks the member, served names it (nil when
 // no call was made). Each member's model is its own ModelFor(rerank), which
 // is the head's by the group rule. No failover beyond the pick, as before.
-func RerankCrossEncoderChain(ctx context.Context, chain []backends.Backend, maxDocs int, blendWeight float64, timeout time.Duration, query string, results []SearchResult, adm llm.Admission) ([]SearchResult, RerankWire, *backends.Backend, error) {
+//
+// required is the sensitivity the call resolved its chain at and apiKeyID
+// the caller it acts for: the call archive's row of the call (#680 layer 3,
+// archiveCall) carries both, and RerankWire.CallID is its id.
+func RerankCrossEncoderChain(ctx context.Context, chain []backends.Backend, maxDocs int, blendWeight float64, timeout time.Duration, query string, results []SearchResult, adm llm.Admission,
+	required backends.Sensitivity, apiKeyID string) ([]SearchResult, RerankWire, *backends.Backend, error) {
 	return rerankCrossEncoder(ctx, slices.Clone(chain), func(b *backends.Backend) string { return b.ModelFor(backends.RoleRerank).Model },
-		maxDocs, blendWeight, timeout, query, results, adm)
+		maxDocs, blendWeight, timeout, query, results, adm, required, apiKeyID)
 }
 
 // rerankCrossEncoder is the one body: chain[0] (after the pick) is the row.
-func rerankCrossEncoder(ctx context.Context, chain []backends.Backend, modelOf func(*backends.Backend) string, maxDocs int, blendWeight float64, timeout time.Duration, query string, results []SearchResult, adm llm.Admission) ([]SearchResult, RerankWire, *backends.Backend, error) {
+func rerankCrossEncoder(ctx context.Context, chain []backends.Backend, modelOf func(*backends.Backend) string, maxDocs int, blendWeight float64, timeout time.Duration, query string, results []SearchResult, adm llm.Admission,
+	required backends.Sensitivity, apiKeyID string) ([]SearchResult, RerankWire, *backends.Backend, error) {
 	if len(results) < RerankMinResults {
 		slog.Debug("cross-encoder rerank: skipping, fewer than min results",
 			"result_count", len(results),
@@ -349,6 +428,7 @@ func rerankCrossEncoder(ctx context.Context, chain []backends.Backend, modelOf f
 	// Build one query/document pair per candidate. Title carries strong relevance
 	// signal and is cheap, so prepend it to the (truncated) content.
 	docs := buildCrossEncoderDocs(docsToRerank)
+	ctx, callID := archiveCall(ctx, query, docsToRerank, required, apiKeyID)
 
 	wireTimeout := crossEncoderTimeout(timeout)
 	lease, runCtx, admErr := adm.AcquireAt(ctx, chain, 0, backends.RoleRerank,
@@ -360,7 +440,7 @@ func rerankCrossEncoder(ctx context.Context, chain []backends.Backend, modelOf f
 	model := modelOf(&b)
 	// Lease wait captured before the wire call; the clock below starts
 	// AFTER admission so WireDur is wait-free (design/05 §4.4a, MW11).
-	tel := RerankWire{Wired: true, WaitMs: lease.WaitDur().Milliseconds()}
+	tel := RerankWire{Wired: true, WaitMs: lease.WaitDur().Milliseconds(), CallID: callID}
 	start := time.Now()
 	logits, err := func() ([]float64, error) {
 		// defer is the only allowed release form (B1: panic-safe).
@@ -369,10 +449,10 @@ func rerankCrossEncoder(ctx context.Context, chain []backends.Backend, modelOf f
 		// deadline is laid over it here, from the same instant (admission). At
 		// the cap the context stays as it was, so a request without the key
 		// runs exactly the call it ran before the key existed.
-		wireCtx := runCtx
+		wireCtx := crossEncoderAttempt(ctx, runCtx, &b, model)
 		if wireTimeout < rerank.Timeout {
 			var cancel context.CancelFunc
-			wireCtx, cancel = context.WithTimeout(runCtx, wireTimeout)
+			wireCtx, cancel = context.WithTimeout(wireCtx, wireTimeout)
 			defer cancel()
 		}
 		logits, ptoks, err := rerank.Score(wireCtx, b, model, query, docs, b.ScoreDomain())

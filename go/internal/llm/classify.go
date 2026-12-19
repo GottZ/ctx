@@ -15,8 +15,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/promptguard"
@@ -69,10 +71,18 @@ func ClassifyOptions(numCtx int) Options {
 	return opts
 }
 
-// ErrClassifyParse marks a response that reached us but is no verdict (not
-// valid JSON / no boolean "answer"). The audit loop separates this (cooldown
-// the BLOCK, continue) from chain failures (abort the RUN) via errors.Is.
+// ErrClassifyParse marks no verdict for THIS block: a response that reached
+// us but is none (not valid JSON / no boolean "answer"), or a block the
+// audit's prompt budget cannot hold (ErrClassifyNoRoom). The audit loop
+// separates this (cooldown the BLOCK, continue) from chain failures (abort
+// the RUN) via errors.Is.
 var ErrClassifyParse = errors.New("llm: classify answer is no verdict")
+
+// ErrClassifyNoRoom is the block that does not fit the audit's prompt budget
+// even with its content cut to classifyMinContentRunes: a title so long that
+// the budget cannot hold it. No call is made, so there is no verdict for the
+// block, the same as for an answer that is none (it stays credentials).
+var ErrClassifyNoRoom = fmt.Errorf("%w: the block does not fit the audit's prompt budget", ErrClassifyParse)
 
 // classifyAnswer is the strict wire shape. The pointer distinguishes a
 // missing field from an explicit false — both exist in model output and only
@@ -134,6 +144,12 @@ const (
 	// the wording the model was tuned on is unchanged; only its POSITION moves
 	// (inside the block, where foreign text belongs).
 	classifyTitleLabel = "Titel: "
+
+	// classifyMinContentRunes is the least content a block the budget cuts
+	// keeps before the marker; below it the audit is not asked
+	// (ErrClassifyNoRoom). The floor the synthesis pass keeps, marker
+	// included (minSourceContentRunes).
+	classifyMinContentRunes = minSourceContentRunes - len(classifyTruncSuffix)
 )
 
 // buildClassifyUser assembles the user message for one audit question.
@@ -149,19 +165,51 @@ const (
 //
 // Order is load-bearing twice over:
 //
-//   - truncate BEFORE the block is built, so the cap is measured against the
-//     original text rather than against a CGJ-inflated one;
+//   - truncate BEFORE the block is built: the cut is a prefix of the
+//     original text, and the budget measures the block it is rendered in
+//     (classifyPrompt);
 //   - Neutralize runs LAST over the assembled payload (inside Wrap), so no
 //     later step can rejoin a broken control token across a cut or a suffix.
 //
 // No nonce and no Rule() sentence here: one foreign block, no boundary
 // semantics for the model to verify (design 04 §4.3). Whether the three
 // one-block pipelines get a nonce anyway is decision §8-E2, not this wave.
+//
+// "" when the block does not fit the budget (classifyPrompt).
 func buildClassifyUser(question, title, content string) string {
-	body := classifyTitleLabel + title + "\n\n" +
-		util.TruncateRunesWithSuffix(content, classifyTruncSuffix, ClassifyContentLimit)
-	return question + classifySeparator +
-		promptguard.Wrap(classifyMarkerID, classifyMarkerKind, body)
+	user, _ := classifyPrompt(question, title, content)
+	return user
+}
+
+// classifyPrompt is buildClassifyUser with the verdict of its budget pass.
+//
+// THE BUDGET MEASURES THE PROMPT AS IT IS SENT (#733). The content is shown
+// at ClassifyContentLimit runes, and the whole prompt (system prompt,
+// question, the block as Wrap renders it) is held to BudgetClassifyAudit by
+// promptguard.Fit. A cap of raw runes let the block render up to half as
+// long again: Neutralize breaks every "<|" with a CGJ, so 8 000 runes of
+// ChatML openers rendered 12 166 runes of user prompt against a budget of
+// 12 000. Text without marker tokens is never cut by the budget at the cap
+// (8 470 runes in all with the system prompt); a title the budget cannot hold
+// beside classifyMinContentRunes of content leaves no block ("").
+func classifyPrompt(question, title, content string) (string, promptguard.Report) {
+	render := func(text string) string {
+		return promptguard.Wrap(classifyMarkerID, classifyMarkerKind, classifyTitleLabel+title+"\n\n"+text)
+	}
+	head := question + classifySeparator
+	fixed := utf8.RuneCountInString(classifySystemPrompt) + utf8.RuneCountInString(head)
+	fitted, rep := promptguard.Fit(fixed, []promptguard.Item{{
+		Ref:    "block",
+		Shown:  util.TruncateRunesWithSuffix(content, classifyTruncSuffix, ClassifyContentLimit),
+		Source: content,
+		Render: render,
+		Marker: classifyTruncSuffix,
+		Floor:  classifyMinContentRunes,
+	}}, promptguard.BudgetClassifyAudit)
+	if rep.Err != nil || fitted[0].Dropped {
+		return "", rep
+	}
+	return head + render(fitted[0].Text), rep
 }
 
 // ClassifyBlockBool asks ONE audit question about one block over the classify
@@ -173,7 +221,12 @@ func buildClassifyUser(question, title, content string) string {
 func ClassifyBlockBool(ctx context.Context, db *pgxpool.Pool, bpool *backends.Pool,
 	question, title, content, blockID, scope string, adm Admission,
 ) (bool, error) {
-	user := buildClassifyUser(question, title, content)
+	user, budget := classifyPrompt(question, title, content)
+	if user == "" {
+		slog.Warn("sensitivity audit: the block does not fit the prompt budget, no verdict",
+			"block_id", blockID, "title_runes", utf8.RuneCountInString(title), "budget", promptguard.BudgetClassifyAudit)
+		return false, ErrClassifyNoRoom
+	}
 	// TENANT-DECISION(classify-attribution): no APIKeyID set — the only caller
 	// is the scheduler sensitivity-audit (events/scheduler.go:190), a background
 	// job with no request-bound key. Leaving it "" keeps the row NULL, the same
@@ -196,6 +249,7 @@ func ClassifyBlockBool(ctx context.Context, db *pgxpool.Pool, bpool *backends.Po
 		// block is unclassified, its content may be anything.
 		Archive: &Archive{Inputs: classifyInputs{Question: question, Title: title, Content: content},
 			Scopes: []string{scope}},
+		Budget: budget,
 	}.Do(ctx, db, adm)
 	if err != nil {
 		return false, err

@@ -758,8 +758,10 @@ func fetchDailyGuardReview(ctx context.Context, pool *pgxpool.Pool, scope string
 // runs because the ChatML openers carry no newline at all, and this prompt
 // escapes nothing (there is no XML here to escape into).
 //
-// No truncation: every value in this prompt is an aggregate label or a block
-// title, both length-capped on the write path.
+// No truncation here: every value in this prompt is an aggregate label or a
+// block title, and a title is cut to promptTitleRunes where buildDailyPrompt
+// renders it (#733: context_blocks.title is TEXT, the write path's cap holds
+// for the API only).
 func clampField(s string) string {
 	n, _ := promptguard.Neutralize(promptguard.ClampLine(s))
 	return n
@@ -810,7 +812,7 @@ func buildDailyPrompt(date string, decisions []dailyDecisionStat, dreamLinks []d
 	if len(newBlocks) > 0 {
 		b.WriteString("\nNeue Blocks 24h:\n")
 		for _, nb := range newBlocks {
-			fmt.Fprintf(&b, "- [%s] %s\n", clampField(nb.Category), clampField(nb.Title))
+			fmt.Fprintf(&b, "- [%s] %s\n", clampField(nb.Category), clampField(promptTitle(nb.Title)))
 		}
 	}
 

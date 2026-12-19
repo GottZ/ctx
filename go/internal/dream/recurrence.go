@@ -283,12 +283,12 @@ func buildRecurrencePrompt(source BlockInfo, c recurrenceCandidate) (system, use
 func buildRecurrencePromptWith(nonce string, source BlockInfo, c recurrenceCandidate) (system, user string) {
 	var b strings.Builder
 	fmt.Fprintf(&b, "block_a: id=%s title=\"%s\" updated=\"%s\"\n",
-		source.ID, promptguard.GuardLine(source.Title), source.UpdatedAt.Format("2006-01-02"))
+		source.ID, promptguard.GuardLine(promptTitle(source.Title)), source.UpdatedAt.Format("2006-01-02"))
 	b.WriteString(promptguard.Wrap(nonce, "block_a",
 		promptguard.GuardText(truncate(source.Content, MaxContentLen))))
 	b.WriteString("\n\n")
 	fmt.Fprintf(&b, "block_b: id=%s title=\"%s\" title_sim=\"%.2f\"\n",
-		c.TargetID, promptguard.GuardLine(c.TargetTitle), c.TitleSim)
+		c.TargetID, promptguard.GuardLine(promptTitle(c.TargetTitle)), c.TitleSim)
 	b.WriteString(promptguard.Wrap(nonce, "block_b",
 		promptguard.GuardText(truncate(c.TargetText, MaxContentLen))))
 

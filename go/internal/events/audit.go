@@ -33,7 +33,6 @@ import (
 	"time"
 
 	"github.com/GottZ/ctx/internal/backends"
-	"github.com/GottZ/ctx/internal/config"
 	"github.com/GottZ/ctx/internal/llm"
 	"github.com/GottZ/ctx/internal/sensitivity"
 	"github.com/GottZ/ctx/internal/store"
@@ -219,6 +218,20 @@ func (s *Scheduler) auditTenantScope(ctx context.Context, bt backgroundTenant, d
 			return false
 		}
 
+		// The verdict's floor is the strictest of the tenant's rows on
+		// pool.llm_audit_min_sensitivity (issue #750): a tenant admin's row
+		// lands at its key's home scope, not where cfg resolves. When it
+		// cannot be read the tenant is not audited in this run: no verdict
+		// is written on a lower floor.
+		floor, err := s.tenantAuditMin(ctx, cfg, scope)
+		if err != nil {
+			slog.Error("scheduler: sensitivity audit skipped a tenant", "scope", scope, "error", err)
+			s.audit.mu.Lock()
+			s.audit.status.LastError = fmt.Sprintf("tenant floor: %v", err)
+			s.audit.mu.Unlock()
+			return false
+		}
+
 		blocks, err := store.PickAuditBlocks(ctx, s.pool, scope, auditRetryCooldown, batch, dryRun)
 		if err != nil {
 			s.auditAbort(fmt.Sprintf("pick: %v", err))
@@ -233,9 +246,9 @@ func (s *Scheduler) auditTenantScope(ctx context.Context, bt backgroundTenant, d
 				s.auditAbort("shutdown")
 				return true
 			}
-			// cfg is THIS tenant's generation (:194) — the audit floor is
-			// tenant-overridable and must not be read process-wide.
-			sample, abort := s.auditOneBlock(ctx, cfg, blk, dryRun)
+			// floor is THIS tenant's (cfg's value and its rows'): the audit
+			// floor is tenant-overridable and must not be read process-wide.
+			sample, abort := s.auditOneBlock(ctx, floor, blk, dryRun)
 			if abort {
 				return true
 			}
@@ -293,12 +306,14 @@ func clampVerdict(v backends.Sensitivity, content string, floor backends.Sensiti
 // abort=true when the chain/backend failed — that is an infrastructure
 // condition, not a block verdict.
 //
-// cfg is the ITERATED TENANT's generation, handed down from auditTenantScope —
-// never s.cfg.Snapshot(). pool.llm_audit_min_sensitivity is tenant-overridable,
-// so reading the process-wide base here would serve the _global value to every
-// tenant and turn "a tenant can be stricter for itself" into a false promise at
-// exactly the security-relevant seam (design 04 §4.5-c).
-func (s *Scheduler) auditOneBlock(ctx context.Context, cfg *config.Config, blk store.AuditBlock, dryRun bool) (AuditSample, bool) {
+// floor is the ITERATED TENANT's pool.llm_audit_min_sensitivity, handed down
+// from auditTenantScope: its generation's value raised by the tenant's rows on
+// the key (tenantAuditMin) — never s.cfg.Snapshot(). The key is
+// tenant-overridable, so reading the process-wide base here would serve the
+// _global value to every tenant and turn "a tenant can be stricter for
+// itself" into a false promise at exactly the security-relevant seam (design
+// 04 §4.5-c). An empty floor ranks as credentials (clampVerdict).
+func (s *Scheduler) auditOneBlock(ctx context.Context, floor backends.Sensitivity, blk store.AuditBlock, dryRun bool) (AuditSample, bool) {
 	sample := AuditSample{ID: blk.ID, Title: blk.Title}
 	// The two questions about one block are one group in the call archive
 	// (#680).
@@ -350,10 +365,6 @@ func (s *Scheduler) auditOneBlock(ctx context.Context, cfg *config.Config, blk s
 	// The clamp sits BEFORE sample.Verdict and therefore before the dry-run
 	// return: sample and live write carry the SAME result, which is the only
 	// reason the N=30 gate predicts live behaviour (design 04 §4.5-b).
-	floor := backends.SensCredentials // no config generation ⇒ no downgrade
-	if cfg != nil {
-		floor = cfg.Pool.LLMAuditMinSensitivity
-	}
 	verdict, detected := clampVerdict(verdict, blk.Content, floor)
 	sample.Detector = detected
 

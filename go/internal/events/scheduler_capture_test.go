@@ -150,6 +150,13 @@ func dreamPoolRow(host, model string) backends.Backend {
 	}
 }
 
+// configFloorOnly is the tenantFloorFn of the dream-loop tests without a
+// database (deadPool): the iterated configuration's floor alone, the floor
+// tenantFloor folds the tenant's rows into (issue #750).
+func configFloorOnly(_ context.Context, cfg *config.Config, _ backgroundTenant) (config.ScopeFloor, error) {
+	return cfg.Pool.ScopeSensitivityFloor, nil
+}
+
 // deadPool returns a lazily-connecting pool aimed at a closed loopback port.
 // The dream-loop's embed-backfill stage needs a non-nil pool; against this
 // one it fails open instantly (ECONNREFUSED) and the loop proceeds to the
@@ -203,6 +210,7 @@ func TestDreamLoopSeesReplacedConfigNextCycle(t *testing.T) {
 	bpool := backends.NewPool(nil, nil)
 	bpool.SeedSnapshotForTest([]backends.Backend{dreamPoolRow(srvA.srv.URL, "dream-model-a")})
 	s := NewScheduler(deadPool(t), store, bpool, StartupConfig{})
+	s.tenantFloorFn = configFloorOnly // no database: the configuration's floor alone (issue #750)
 
 	got := make(chan cycleObs, 4)
 	release := make(chan struct{})
@@ -375,6 +383,7 @@ func TestDreamLoopResolvesPerTenantGenerationEachCycle(t *testing.T) {
 	bpool := backends.NewPool(nil, nil)
 	bpool.SeedSnapshotForTest([]backends.Backend{dreamPoolRow(srv.srv.URL, "dream-model")})
 	s := NewScheduler(deadPool(t), st, bpool, StartupConfig{})
+	s.tenantFloorFn = configFloorOnly // no database: the configuration's floor alone (issue #750)
 	s.backgroundTenantsFn = func(context.Context) []backgroundTenant { return []backgroundTenant{{scope: "tenant-a"}} }
 
 	got := make(chan cycleObs, 4)
