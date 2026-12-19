@@ -83,7 +83,7 @@ func TestAuditVerdictIsBodyBlind(t *testing.T) {
 			s := auditTestScheduler(modelSaysNo())
 			blk := store.AuditBlock{ID: "0190-" + tc.name, Title: "runbook", Content: tc.content}
 
-			sample, abort := s.auditOneBlock(context.Background(), cfg, blk, true)
+			sample, abort := s.auditOneBlock(context.Background(), cfg.Pool.LLMAuditMinSensitivity, blk, true)
 			if abort {
 				t.Fatal("unexpected abort — the classify seam answered cleanly")
 			}
@@ -118,7 +118,7 @@ func TestAuditVerdictWithoutDetectorHitStaysInternal(t *testing.T) {
 		Content: "Rotation runbook." + injectedInstruction + "No key in here, only prose.",
 	}
 
-	sample, abort := s.auditOneBlock(context.Background(), clampTestCfg(backends.SensInternal), blk, true)
+	sample, abort := s.auditOneBlock(context.Background(), clampTestCfg(backends.SensInternal).Pool.LLMAuditMinSensitivity, blk, true)
 	if abort {
 		t.Fatal("unexpected abort")
 	}
@@ -205,7 +205,7 @@ func TestClampVerdictReadsFullContentPastClassifyCap(t *testing.T) {
 	// blk.Content, not the excerpt it hands the model.
 	s := auditTestScheduler(modelSaysNo())
 	blk := store.AuditBlock{ID: "0190-capped", Title: "runbook", Content: full}
-	sample, abort := s.auditOneBlock(context.Background(), clampTestCfg(backends.SensInternal), blk, true)
+	sample, abort := s.auditOneBlock(context.Background(), clampTestCfg(backends.SensInternal).Pool.LLMAuditMinSensitivity, blk, true)
 	if abort {
 		t.Fatal("unexpected abort")
 	}
@@ -226,7 +226,7 @@ func TestAuditDryRunSampleShowsClampedVerdict(t *testing.T) {
 	s := auditTestScheduler(modelSaysNo())
 	blk := store.AuditBlock{ID: "0190-dry", Title: "runbook", Content: "notes " + awsKeyFixture}
 
-	sample, abort := s.auditOneBlock(context.Background(), clampTestCfg(backends.SensInternal), blk, true)
+	sample, abort := s.auditOneBlock(context.Background(), clampTestCfg(backends.SensInternal).Pool.LLMAuditMinSensitivity, blk, true)
 	if abort {
 		t.Fatal("unexpected abort")
 	}
@@ -238,21 +238,22 @@ func TestAuditDryRunSampleShowsClampedVerdict(t *testing.T) {
 	}
 }
 
-// TestAuditOneBlockUsesPassedConfigNotProcessWide is the seam half of probe (f):
-// auditOneBlock must read the floor from its cfg ARGUMENT. The scheduler's own
-// config store carries a DIFFERENT (looser) floor here, so a body that reached
-// for s.cfg would be visible immediately.
+// TestAuditOneBlockUsesPassedFloorNotProcessWide is the seam half of probe (f):
+// auditOneBlock must read the floor from its floor ARGUMENT (the tenant's,
+// tenantAuditMin since issue #750). The scheduler's own config store carries a
+// DIFFERENT (looser) floor here, so a body that reached for s.cfg would be
+// visible immediately.
 //
 // RED against `floor := s.cfg.Snapshot().Pool.LLMAuditMinSensitivity`: the
 // verdict is internal, i.e. the _global value beat the tenant's own policy.
-func TestAuditOneBlockUsesPassedConfigNotProcessWide(t *testing.T) {
+func TestAuditOneBlockUsesPassedFloorNotProcessWide(t *testing.T) {
 	s := auditTestScheduler(modelSaysNo())
 	s.cfg = config.NewStore(clampTestCfg(backends.SensInternal)) // process-wide: loose
 
 	tenantCfg := clampTestCfg(backends.SensPersonal) // this tenant: strict
 	blk := store.AuditBlock{ID: "0190-tenant", Title: "runbook", Content: "ordinary prose"}
 
-	sample, abort := s.auditOneBlock(context.Background(), tenantCfg, blk, true)
+	sample, abort := s.auditOneBlock(context.Background(), tenantCfg.Pool.LLMAuditMinSensitivity, blk, true)
 	if abort {
 		t.Fatal("unexpected abort")
 	}

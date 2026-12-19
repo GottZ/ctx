@@ -56,6 +56,7 @@ func TestDreamOptionsTrackHotNumPredict(t *testing.T) {
 	bpool := backends.NewPool(nil, nil)
 	bpool.SeedSnapshotForTest([]backends.Backend{dreamPoolRow("http://dream.example", "dream-model-a")})
 	s := NewScheduler(deadPool(t), st, bpool, StartupConfig{})
+	s.tenantFloorFn = configFloorOnly // no database: the configuration's floor alone (issue #750)
 
 	got := make(chan llm.Options, 4)
 	release := make(chan struct{})

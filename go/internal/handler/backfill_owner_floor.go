@@ -2,30 +2,10 @@ package handler
 
 import (
 	"context"
-	"errors"
-	"fmt"
-	"maps"
-	"slices"
 
-	"github.com/jackc/pgx/v5/pgxpool"
-
-	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/config"
-	"github.com/GottZ/ctx/internal/pgxdb"
-	"github.com/GottZ/ctx/internal/store"
+	"github.com/GottZ/ctx/internal/settings"
 )
-
-// scopeFloorSettingKey is the registry key of config.PoolConfig's
-// ScopeSensitivityFloor (pinned by TestScopeFloorSettingKeyIsTheRegistryKey).
-const scopeFloorSettingKey = "pool.scope_sensitivity_floor"
-
-// errOwnerConfigFallback: config.Store answered with its fallback, the base
-// generation, for a configuration that has a floor row of its own: the
-// overlay's build failed or declined, and the base's floor is not the
-// owner's. The store says so from the call that returned the generation
-// (SnapshotForTenantResolved); a base read at another time cannot tell, a
-// settings reload in between makes the fallback a different base.
-var errOwnerConfigFallback = errors.New("backfill floor: an owner's configuration did not build")
 
 // backfillFloor is the sensitivity floor the query path's embed backfill
 // applies to the blocks it may pick (issue #253): per scope, the higher of
@@ -35,10 +15,12 @@ var errOwnerConfigFallback = errors.New("backfill floor: an owner's configuratio
 // granted, and with the background arm off the old end of every scope), and
 // pool.scope_sensitivity_floor is tenant-overridable: a floor only the owner
 // set was not applied, and the owner's block could reach an embed backend
-// below it. The background arm resolves the floor per owner
-// (SnapshotForTenant of the iterated tenant); this is the same floor for the
-// request path. The caller's own floor stays in the fold so that the change
-// only raises: a block the request did not send before it does not send now.
+// below it. The background resolves the same floor for the tenant it
+// iterates (settings.OwnerFloor over the tenant's scopes, issue #750); this
+// is that floor for the request path. The caller's own floor stays in the
+// fold so that the change only raises: a block the request did not send
+// before it does not send now. The fold is settings.OwnerFloor and
+// settings.OwnerFloorEveryScope, one rule for both paths.
 //
 // A tenant's configuration is the one the background resolves for it: the
 // _global base for the default tenant, its first owned scope for any other
@@ -46,7 +28,7 @@ var errOwnerConfigFallback = errors.New("backfill floor: an owner's configuratio
 // no tenant owns takes the base's floor. A configuration without a row of its
 // own on the key inherits the base's floor. The owner's floor is that
 // configuration's and, next to it, the floor of every other row the tenant
-// keeps on the key at one of its scopes (foldOtherRows): a tenant admin's
+// keeps on the key at one of its scopes (settings.OwnerFloor): a tenant admin's
 // write lands at its key's home scope, which need not be the configuration
 // scope.
 //
@@ -82,7 +64,8 @@ var errOwnerConfigFallback = errors.New("backfill floor: an owner's configuratio
 // An error leaves the caller nothing to apply; backfillPending then skips
 // the backfill for the request (fail-closed: no block leaves on a floor that
 // could not be read). That includes an owner's configuration that did not
-// build (errOwnerConfigFallback) and one that did not build before ctx ended.
+// build (settings.ErrOwnerConfigFallback) and one that did not build before
+// ctx ended.
 //
 // ctx bounds the whole resolution, the statements and the wait for an owner's
 // configuration (issue #372, part 4): backfillPending passes the request's
@@ -90,150 +73,11 @@ var errOwnerConfigFallback = errors.New("backfill floor: an owner's configuratio
 // built by config.Store on a context of its own and cached, so a wait that
 // ends with the budget ends this request's backfill and not the build, and a
 // later request finds the configuration built. Only a configuration with a
-// floor row of its own is built: one without inherits the base's floor
-// (floorOf). The same holds for the generation of every other scope that
-// holds a floor row.
+// floor row of its own is built: one without inherits the base's floor. The
+// same holds for the generation of every other scope that holds a floor row.
 func (h *QueryHandler) backfillFloor(ctx context.Context, callerFloor config.ScopeFloor, readScopes []string, everyScope bool) (config.ScopeFloor, error) {
-	r := &ownerFloors{cfg: h.cfg, ctx: ctx, floors: map[string]config.ScopeFloor{}, out: maps.Clone(callerFloor)}
-	if r.out == nil {
-		r.out = config.ScopeFloor{}
-	}
-	var err error
 	if everyScope {
-		err = r.foldEveryScope(ctx, h.pool)
-	} else {
-		err = r.foldReadScopes(ctx, h.pool, readScopes)
+		return settings.OwnerFloorEveryScope(ctx, h.pool, h.cfg, callerFloor)
 	}
-	if err != nil {
-		return nil, err
-	}
-	return r.out, nil
-}
-
-// ownerFloors is one backfillFloor call: the configurations' floors read so
-// far and the fold of them into the caller's.
-type ownerFloors struct {
-	cfg    ConfigStore
-	ctx    context.Context
-	floors map[string]config.ScopeFloor
-	out    config.ScopeFloor
-}
-
-// floorOf is the floor of the configuration at configScope. hasRow says the
-// configuration has a floor row of its own, so it must not resolve to
-// config.Store's fallback to the base generation (errOwnerConfigFallback),
-// nor to the base because the wait for its build ended with r.ctx. The base
-// answering for _global is not a fallback: it is that configuration. A
-// configuration without a floor row of its own inherits the base's floor,
-// which the base generation holds: it is read there, without building the
-// tenant's generation on the request path.
-func (r *ownerFloors) floorOf(configScope string, hasRow bool) (config.ScopeFloor, error) {
-	if f, ok := r.floors[configScope]; ok {
-		return f, nil
-	}
-	if !hasRow || configScope == store.GlobalScope {
-		// The base generation: config.Store answers the reserved _global
-		// scope with it at once, without a build.
-		base, _ := r.cfg.SnapshotForTenantResolved(r.ctx, store.GlobalScope)
-		r.floors[configScope] = base.Pool.ScopeSensitivityFloor
-		return r.floors[configScope], nil
-	}
-	snap, resolved := r.cfg.SnapshotForTenantResolved(r.ctx, configScope)
-	if err := r.ctx.Err(); err != nil && !resolved {
-		return nil, fmt.Errorf("backfill floor: the wait for %s's configuration ended: %w", configScope, err)
-	}
-	if !resolved {
-		return nil, fmt.Errorf("%w (%s)", errOwnerConfigFallback, configScope)
-	}
-	r.floors[configScope] = snap.Pool.ScopeSensitivityFloor
-	return r.floors[configScope], nil
-}
-
-// fold raises the floor of scope to level where level is higher.
-func (r *ownerFloors) fold(scope string, level backends.Sensitivity) {
-	if mine, ok := r.out[scope]; ok {
-		level = backends.MaxSensitivity(mine, level)
-	}
-	r.out[scope] = level
-}
-
-// foldReadScopes folds the owners' floors of the caller's read scopes (the
-// arm runs, so the pick reaches nothing else).
-func (r *ownerFloors) foldReadScopes(ctx context.Context, db pgxdb.Querier, readScopes []string) error {
-	scopes := slices.Clone(readScopes)
-	slices.Sort(scopes)
-	scopes = slices.Compact(scopes)
-	if len(scopes) == 0 {
-		return nil
-	}
-	owners, err := store.ScopeOwnerConfigs(ctx, db, scopeFloorSettingKey, scopes)
-	if err != nil {
-		return fmt.Errorf("backfill floor: %w", err)
-	}
-	for _, s := range scopes {
-		owner, ok := owners[s]
-		if !ok {
-			owner.ConfigScope = store.GlobalScope
-		}
-		f, err := r.floorOf(owner.ConfigScope, slices.Contains(owner.RowScopes, owner.ConfigScope))
-		if err != nil {
-			return err
-		}
-		if level, ok := f[s]; ok {
-			r.fold(s, level)
-		}
-		if err := r.foldOtherRows(s, owner); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// foldEveryScope folds the owners' floors of every scope (the arm is off,
-// so the old end of the pick reaches every scope): the floor of each
-// configuration with a row of its own for the scopes its tenant owns, and
-// the base's for every other scope.
-func (r *ownerFloors) foldEveryScope(ctx context.Context, db *pgxpool.Pool) error {
-	refs, err := store.SettingRowsForKeys(ctx, db, []string{scopeFloorSettingKey})
-	if err != nil {
-		return fmt.Errorf("backfill floor: settings rows: %w", err)
-	}
-	var rowScopes []string
-	for _, ref := range refs {
-		if ref.Scope != store.GlobalScope {
-			rowScopes = append(rowScopes, ref.Scope)
-		}
-	}
-	owned, err := store.ConfigScopeOwnedScopes(ctx, db, rowScopes)
-	if err != nil {
-		return fmt.Errorf("backfill floor: %w", err)
-	}
-	// The scopes whose owner's configuration has a floor row of its own:
-	// that configuration's floor replaces the base's for them.
-	covered := map[string]bool{}
-	for configScope, scopes := range owned {
-		f, err := r.floorOf(configScope, true)
-		if err != nil {
-			return err
-		}
-		for _, s := range scopes {
-			covered[s] = true
-			if level, ok := f[s]; ok {
-				r.fold(s, level)
-			}
-		}
-	}
-	if err := r.foldRowsBesideTheConfigs(ctx, db, rowScopes, owned); err != nil {
-		return err
-	}
-	baseFloor, err := r.floorOf(store.GlobalScope, false)
-	if err != nil {
-		return err
-	}
-	for s, level := range baseFloor {
-		if !covered[s] {
-			r.fold(s, level)
-		}
-	}
-	return nil
+	return settings.OwnerFloor(ctx, h.pool, h.cfg, callerFloor, readScopes)
 }

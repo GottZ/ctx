@@ -1,0 +1,97 @@
+package events
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+
+	"github.com/GottZ/ctx/internal/backends"
+	"github.com/GottZ/ctx/internal/config"
+	"github.com/GottZ/ctx/internal/dream"
+	"github.com/GottZ/ctx/internal/settings"
+)
+
+// errTenantFloor marks a background run of a tenant that sends nothing: the
+// floor of the tenant's rows could not be read (issue #750).
+var errTenantFloor = errors.New("scheduler: the tenant's sensitivity floor could not be read")
+
+// tenantFloor is the scope floor the background applies for the iterated
+// tenant bt (issue #750): the floor of its configuration (cfg, the iterated
+// generation, as before) raised by the floor of every row the tenant keeps on
+// pool.scope_sensitivity_floor at one of its scopes. A tenant admin writes at
+// its key's home scope, which need not be the scope the background resolves
+// the tenant's configuration under (its first owned scope, _global for the
+// default tenant): read from the configuration alone, such a row held on the
+// query path and nowhere in the background.
+//
+// It is the owner fold of the query path (settings.OwnerFloor), one rule for
+// both: over bt.owned, the scopes the background's picks of the tenant are
+// bound to; for the tenant-less pass (owned nil), whose picks reach every
+// scope, over every scope (settings.OwnerFloorEveryScope). It only raises:
+// cfg's floor stays in the fold. The cost is one statement
+// (store.ScopeOwnerConfigs over the tenant's scopes) and config.Store's
+// cached generations, one per scope of the tenant that holds a row.
+//
+// A generation of a row that does not build, a configuration with a row of
+// its own that falls back to the base, or a failed statement is an error
+// wrapping errTenantFloor: the caller sends nothing for this tenant in this
+// round, and never sends on the lower floor of cfg alone.
+func (s *Scheduler) tenantFloor(ctx context.Context, cfg *config.Config, bt backgroundTenant) (config.ScopeFloor, error) {
+	var f config.ScopeFloor
+	var err error
+	if bt.owned == nil {
+		f, err = settings.OwnerFloorEveryScope(ctx, s.pool, s.cfg, cfg.Pool.ScopeSensitivityFloor)
+	} else {
+		f, err = settings.OwnerFloor(ctx, s.pool, s.cfg, cfg.Pool.ScopeSensitivityFloor, bt.owned)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("%w (tenant scope %s): %w", errTenantFloor, bt.scope, err)
+	}
+	return f, nil
+}
+
+// tenantRouter is newRouter for the iterated tenant bt with the floor of
+// tenantFloor (tenantFloorFn): the router of the embed arm, of the dream loop (its inline
+// backfill and its cycle) and of the guard verdicts. An error is
+// tenantFloor's; the caller skips the tenant for this round.
+func (s *Scheduler) tenantRouter(ctx context.Context, cfg *config.Config, bt backgroundTenant) (*dream.Router, error) {
+	f, err := s.tenantFloorFn(ctx, cfg, bt)
+	if err != nil {
+		return nil, err
+	}
+	r := s.newRouter(cfg, bt.scope)
+	r.Floor = f.Apply
+	return r, nil
+}
+
+// dreamRouter is the dream loop's router for the iterated tenant bt
+// (tenantRouter), for its inline backfill and its cycle. When the tenant's
+// floor cannot be read it says so, takes the idle wait and answers false: the
+// tenant's round sends nothing, no backfill, no pick, no call on a lower
+// floor.
+func (s *Scheduler) dreamRouter(ctx context.Context, cfg *config.Config, bt backgroundTenant) (*dream.Router, bool) {
+	r, err := s.tenantRouter(ctx, cfg, bt)
+	if err != nil {
+		if ctx.Err() == nil {
+			slog.Error("scheduler: dream round of a tenant skipped, its sensitivity floor could not be read", "tenant_scope", bt.scope, "error", err)
+		}
+		waitDreamIdle(ctx, cfg)
+		return nil, false
+	}
+	return r, true
+}
+
+// tenantAuditMin is the floor of the audit verdict for the blocks of scope,
+// the scope the iterated tenant's audit drains: cfg's
+// pool.llm_audit_min_sensitivity raised by the value of every row the tenant
+// that owns scope keeps on that key (settings.OwnerAuditMin, the rule of
+// tenantFloor for this key). An error wraps errTenantFloor; the audit then
+// skips the tenant for this run.
+func (s *Scheduler) tenantAuditMin(ctx context.Context, cfg *config.Config, scope string) (backends.Sensitivity, error) {
+	l, err := settings.OwnerAuditMin(ctx, s.pool, s.cfg, cfg.Pool.LLMAuditMinSensitivity, scope)
+	if err != nil {
+		return "", fmt.Errorf("%w (audit scope %s): %w", errTenantFloor, scope, err)
+	}
+	return l, nil
+}
