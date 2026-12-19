@@ -553,11 +553,12 @@ var distillVariants = map[string]string{
 // actually see.
 //
 // ASSEMBLE IS THE POLICY, NOT THE RENDERER — the shape llm.fitSourcesToBudget
-// established (synthesize.go:535-540). The parts carry the RAW chunk text as
-// their measurement payload; the wrapper markup is rendered afterwards around
-// whatever survived. Feeding the wrapped form to Assemble would let a
-// truncation cut through the markers themselves, which is the one shortening a
-// guard may never suffer.
+// established (synthesize.go:535-540). Assemble's joined string is never sent:
+// its parts carry each chunk AS IT WILL BE RENDERED, wrapper markup and
+// neutralised text included, as a measurement only, and the wrapper is
+// rendered afterwards around the text that survived. A cut through Assemble's
+// payload therefore never reaches the markers themselves, which is the one
+// shortening a guard may never suffer.
 //
 // The nonce is fresh PER PROMPT (promptguard.NewNonce; the topiclabel.go:475
 // pattern): a nonce reused across prompts is one a foreign text can learn from
@@ -603,21 +604,35 @@ func distillBuildPromptWith(items []distillsource.Item, body, nonce string) (sys
 		}
 	}
 
+	// render is the one rendering of a chunk: what the prompt carries and what
+	// the budget measures.
+	render := func(it distillsource.Item, payload string) string {
+		return promptguard.Wrap(nonce, distillWrapKind, payload, attrsOf(it)...)
+	}
+
 	// THE MARKUP IS CHARGED TO THE BUDGET (round-2 note #15). Assemble measures
 	// payloads, so the ~115 runes of wrapper per chunk used to sit OUTSIDE the
 	// budget and BudgetDistill was a lower bound rather than a ceiling. The cost
 	// is not estimated but rendered: Wrap with an empty payload IS the markup,
 	// down to the attribute values of this very item.
+	//
+	// SO IS WHAT NEUTRALIZE ADDS (#722). Wrap neutralises the text, one CGJ per
+	// marker token it breaks, and session transcripts carry ChatML tokens. A
+	// measure of the raw text let such a chunk render that many runes above
+	// its room, and the prompt above BudgetDistill. The part is the rendered
+	// chunk itself, so measure and render are one function.
 	markup := make([]int, len(items))
+	rendered := make([]string, len(items))
 	parts := make([]promptguard.Part, 0, len(items)+1)
 	parts = append(parts,
 		promptguard.Part{Kind: "rule", Payload: body + promptguard.CanonicalRule(), Priority: promptguard.PriorityRule})
 	for i, it := range items {
-		markup[i] = utf8.RuneCountInString(promptguard.Wrap(nonce, distillWrapKind, "", attrsOf(it)...))
+		markup[i] = utf8.RuneCountInString(render(it, ""))
+		rendered[i] = render(it, it.Text)
 		parts = append(parts, promptguard.Part{
 			Kind:     distillWrapKind,
 			Ref:      strconv.Itoa(i),
-			Payload:  it.Text + strings.Repeat(" ", markup[i]),
+			Payload:  rendered[i],
 			Priority: promptguard.PriorityContent,
 		})
 	}
@@ -629,10 +644,9 @@ func distillBuildPromptWith(items []distillsource.Item, body, nonce string) (sys
 
 	// The verdict applied back onto the items — the llm.fitSourcesToBudget shape
 	// (synthesize.go:568-600): a part Assemble dropped is absent from rep.Parts,
-	// a part it shortened carries fewer runes there, and the surviving room is
-	// mapped back onto the CONTENT by subtracting the markup. Subtracting is the
-	// conservative direction: charging the markup and then cutting only the text
-	// keeps the rendered prompt at or below the budget it passed.
+	// a part it shortened carries fewer runes there. That count is the room the
+	// rendered chunk may fill; a chunk that does not fit whole is cut until its
+	// rendering does (distillCutToRoom).
 	room := make(map[string]int, len(rep.Parts))
 	for _, p := range rep.Parts {
 		if p.Priority == promptguard.PriorityContent {
@@ -640,22 +654,42 @@ func distillBuildPromptWith(items []distillsource.Item, body, nonce string) (sys
 		}
 	}
 
+	// The counters are recomputed from the RESULT (the llm.fitSourcesToBudget
+	// rule): a part Assemble shortened that the floor then leaves out is a
+	// dropped chunk, not a truncated one.
 	var out strings.Builder
+	var droppedRefs []string
+	truncated := 0
 	for i, it := range items {
-		space, ok := room[strconv.Itoa(i)]
-		space -= markup[i]
-		if !ok || space < derived.MinQuoteRunes {
-			// Either Assemble evicted the part, or what is left cannot even hold
-			// the shortest admissible quote. A block rendered with a marker and a
-			// stub of text is not a shorter source, it is a citation target with
-			// no evidence in it.
+		ref := strconv.Itoa(i)
+		r, ok := room[ref]
+		if !ok {
+			droppedRefs = append(droppedRefs, ref)
 			continue
 		}
-		payload := it.Text
-		if utf8.RuneCountInString(payload) > space {
-			payload = util.TruncateRunesSuffix(payload, redact.Truncated, space)
+		// The room is counted in rendered runes, the form the model reads and
+		// G2/G3 check a quote against (shown.text below), so the floor is too.
+		space := r - markup[i]
+		shortened := utf8.RuneCountInString(rendered[i]) > r
+		if space < derived.MinQuoteRunes {
+			// What is left cannot even hold the shortest admissible quote. A
+			// block rendered with a marker and a stub of text is not a shorter
+			// source, it is a citation target with no evidence in it.
+			if shortened {
+				droppedRefs = append(droppedRefs, ref)
+			}
+			continue
 		}
-		wrapped := promptguard.Wrap(nonce, distillWrapKind, payload, attrsOf(it)...)
+		payload, wrapped := it.Text, rendered[i]
+		if shortened {
+			// The same holds for a chunk that is cut: it needs one quote's text
+			// BESIDE the marker (#722), not one quote's room in all.
+			if payload, wrapped, ok = distillCutToRoom(it.Text, r, markup[i], func(p string) string { return render(it, p) }); !ok {
+				droppedRefs = append(droppedRefs, ref)
+				continue
+			}
+			truncated++
+		}
 		out.WriteString(wrapped)
 		out.WriteString("\n\n")
 
@@ -669,6 +703,7 @@ func distillBuildPromptWith(items []distillsource.Item, body, nonce string) (sys
 		shown.text[key] = seen
 		shown.uuid[key.block] = it.Origin.BlockID
 	}
+	rep.Dropped, rep.Truncated, rep.DroppedRefs = len(droppedRefs), truncated, droppedRefs
 	if out.Len() == 0 {
 		return "", "", shown, rep, errors.New("distill: every chunk was evicted by the prompt budget")
 	}
@@ -684,6 +719,51 @@ func distillBuildPromptWith(items []distillsource.Item, body, nonce string) (sys
 	}
 	slices.Sort(shown.blockIDs)
 	return body + promptguard.Rule(nonce), out.String(), shown, rep, nil
+}
+
+// distillCutToRoom returns the longest cut of text, marker included, whose
+// rendering fits room runes, and false when even that cut keeps less than one
+// admissible quote (derived.MinQuoteRunes) of rendered text beside the marker.
+// markup is what the rendering adds around the text.
+//
+// The rendering grows with every rune the cut keeps: one rune of text, plus a
+// CGJ where that rune completes a marker token Neutralize breaks; no token can
+// end in the marker ("[" completes none). So the cut at the room the markup
+// leaves is the longest that can fit, and when its rendering runs over, a
+// binary search over the shorter cuts finds the longest one that does. Text
+// without marker tokens fits at the first cut, as before #722.
+func distillCutToRoom(text string, room, markup int, render func(string) string) (payload, wrapped string, ok bool) {
+	marker := utf8.RuneCountInString(redact.Truncated)
+	if room-markup-marker < derived.MinQuoteRunes {
+		return "", "", false
+	}
+	cut := func(n int) (string, string, bool) {
+		p := util.TruncateRunesSuffix(text, redact.Truncated, n)
+		w := render(p)
+		return p, w, utf8.RuneCountInString(w) <= room
+	}
+	lo, hi := marker+1, min(room-markup, utf8.RuneCountInString(text)-1)
+	if hi < lo {
+		return "", "", false
+	}
+	if payload, wrapped, ok = cut(hi); !ok {
+		if _, _, fits := cut(lo); !fits {
+			return "", "", false
+		}
+		for hi-lo > 1 { // cut(lo) fits, cut(hi) does not
+			mid := lo + (hi-lo)/2
+			if _, _, fits := cut(mid); fits {
+				lo = mid
+			} else {
+				hi = mid
+			}
+		}
+		payload, wrapped, _ = cut(lo)
+	}
+	if utf8.RuneCountInString(wrapped)-markup-marker < derived.MinQuoteRunes {
+		return "", "", false
+	}
+	return payload, wrapped, true
 }
 
 // Below: the answer (§4.3).
@@ -1309,7 +1389,10 @@ func distillCoverage(claim, chunk string) float64 {
 // variants are the prompt's variants for the rows that pick one
 // (distillVariantPrompts); variant names the one the answering row got, ""
 // for the body.
-func (s *Scheduler) distillCall(ctx context.Context, d distillCallOpts, system, user string, variants *llm.PromptVariants, blockIDs []string) (answer, backend, model, variant string, err error) {
+//
+// arch is what the call archive keeps of the call beyond its wire (#680):
+// the items, the nonce and the arm's one scope.
+func (s *Scheduler) distillCall(ctx context.Context, d distillCallOpts, system, user string, variants *llm.PromptVariants, blockIDs []string, arch *llm.Archive) (answer, backend, model, variant string, err error) {
 	var served, servedModel string
 	resp, err := llm.ChainCall{
 		Pool:     s.backendPool,
@@ -1334,6 +1417,7 @@ func (s *Scheduler) distillCall(ctx context.Context, d distillCallOpts, system, 
 		// the same value on its own row (chain.go:700-701), so the block and
 		// the log row can be read against each other.
 		OnServed: func(name, m string) { served, servedModel = name, m },
+		Archive:  arch,
 	}.Do(ctx, s.pool, s.backgroundAdmission())
 	if err != nil {
 		return "", served, servedModel, "", err
@@ -1587,7 +1671,16 @@ func (s *Scheduler) distillOneCall(ctx context.Context, t distillTick, group []d
 	}
 
 	started := time.Now()
-	answer, backend, model, variant, err := s.distillCall(ctx, t.opts, system, user, variants, shown.blockIDs)
+	// The call archive (#680): the items, rendered with this nonce, all read
+	// from the arm's one scope (distillScope; the source reads nothing
+	// else). The row's sensitivity is the call's fixed credentials. The
+	// inputs hold the whole group, also the items the prompt budget left
+	// out of every rendering, so the archive row names every block of the
+	// group (#716), a superset of every rendering's; the llmlog row names
+	// the shown ones.
+	arch := &llm.Archive{Inputs: distillInputs{Items: group}, Nonces: []string{nonce}, Scopes: []string{t.scope},
+		BlockIDs: distillItemBlocks(group)}
+	answer, backend, model, variant, err := s.distillCall(ctx, t.opts, system, user, variants, shown.blockIDs, arch)
 	t.gpu.add(time.Since(started))
 	t.calls.add()
 	res.calls++

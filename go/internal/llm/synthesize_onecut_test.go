@@ -4,6 +4,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	"github.com/GottZ/ctx/internal/backends"
@@ -93,7 +94,7 @@ func oneCutRender(t *testing.T, sourceCut, runes, trim int) (got string, room in
 	if len(fitted) != 2 {
 		t.Fatalf("trim %d: %d sources kept, want 2", trim, len(fitted))
 	}
-	_, user := buildPromptWith(synthesisVariant{body: sys}, oneCutNonce, "q", fitted, rooms, nil, sourceCut)
+	_, user := buildPromptWith(synthesisVariant{body: sys}, oneCutNonce, time.Now(), "q", fitted, rooms, nil, sourceCut)
 	return renderedSource(t, user, 2), utf8.RuneCountInString(oneCutCapped(sources[1].Content, sourceCut)) - trim, rep
 }
 

@@ -159,6 +159,336 @@ def test_every_platform_hermes_names_is_known_to_the_allowlist():
     assert all(allowed.classify(f"{name}.enabled") == allowed.LOCKED for name in names)
 
 
+def _names_hermes_takes_as_platforms() -> set[str]:
+    """Every name ``Platform(key)`` resolves, read here from Hermes' own sources: the members, the bundled platform
+    plugins by directory and manifest name (``_missing_``), the platforms that left core and their old keys, and the
+    names the platform registry knows once Hermes' plugins are discovered."""
+    from gateway.config import Platform
+
+    names = {str(m.value) for m in Platform.__members__.values()}
+    scan = getattr(Platform, "_bundled_plugin_platforms", None) or Platform._scan_bundled_plugin_platforms
+    dirs, aliases = scan()
+    names |= set(dirs) | set(aliases)
+    try:
+        from hermes_cli.left_core_migration import LEFT_CORE
+        names |= {row.platform for row in LEFT_CORE if row.platform}
+        from hermes_cli.left_core_migration import retired_platform_keys
+        names |= set(retired_platform_keys())
+    except ImportError:
+        pass
+    from hermes_cli.plugins import discover_plugins
+
+    discover_plugins()
+    from gateway.platform_registry import platform_registry
+
+    names |= set(platform_registry.registered_names())
+    return {str(n).strip().lower() for n in names}
+
+
+def test_every_name_hermes_takes_as_a_platform_is_on_the_allowlists_list_and_has_its_block_locked(hermes):
+    """Bundled platform plugins (irc, teams, line, google_chat, ...) are no ``Platform`` members on Hermes 1.0 and
+    newer, yet ``Platform(key)`` takes them, by directory and by manifest name. The allowlist's own list must hold
+    every such name (a new one turns this red), and the check's reading of the running Hermes
+    (``hermes_api.platform_names``) must find each one."""
+    from dsp import hermes_api
+    from dsp.managed import allowed
+
+    names = _names_hermes_takes_as_platforms()
+    hermes.write_report("platform-names", {"names": sorted(names)})
+    assert names <= allowed.PLATFORMS, sorted(names - allowed.PLATFORMS)
+    assert names <= hermes_api.platform_names(), sorted(names - hermes_api.platform_names())
+    for name in sorted(names):
+        for path in (f"{name}.enabled", f"{name}.token", f"{name}.anything", f"gateway.{name}",
+                     f"gateway.{name.upper()}.enabled"):
+            assert allowed.classify(path) == allowed.LOCKED, path
+
+
+def test_every_toolset_hermes_reads_as_use_of_a_feature_that_left_its_core_is_refused(hermes, tmp_path):
+    """Hermes counts a home as using a feature that left its core when a row of ``platform_toolsets`` (not the
+    feature's own platform's) or the top-level ``toolsets`` selects one of its toolsets, and installs the feature's
+    plugin into the home. Every toolset Hermes knows, and every name of its left-core rows, is tried in both places
+    with Hermes' own predicates: each one that counts must be refused by the allowlist (a new one turns this red)."""
+    from dsp.managed import allowed
+
+    try:
+        from hermes_cli.left_core_migration import LEFT_CORE, feature_in_use
+    except ModuleNotFoundError as exc:                  # a Hermes without the mechanism; any other failure is red
+        if exc.name != "hermes_cli.left_core_migration":
+            raise
+        return
+    candidates = set(allowed.LEFT_CORE_TOOLSETS)
+    for row in LEFT_CORE:
+        candidates |= {row.plugin, *getattr(row, "toolsets", ()), *getattr(row, "legacy_toolsets", ()),
+                       *getattr(row, "replaces_toolsets", ())}
+        if row.platform:
+            candidates |= {row.platform, f"hermes-{row.platform}"}
+    try:
+        from toolsets import TOOLSETS
+        candidates |= set(TOOLSETS)
+    except Exception:
+        pass
+    home = tmp_path / "left-core-home"
+    home.mkdir()
+    counted = set()
+    for name in sorted(candidates):
+        for config in ({"platform_toolsets": {"cli": [name]}}, {"toolsets": [name]}):
+            (home / "config.yaml").write_text(json.dumps(config), encoding="utf-8")
+            if any(feature_in_use(row, home, process_env=False) for row in LEFT_CORE):
+                counted.add(name)
+    hermes.write_report("left-core-toolsets", {"counted": sorted(counted), "tried": len(candidates)})
+    assert counted <= set(allowed.LEFT_CORE_TOOLSETS), sorted(counted - set(allowed.LEFT_CORE_TOOLSETS))
+    for name in counted:
+        refused = allowed.findings({"toolsets": [name]}, context=allowed.Context(workspace="/w"))
+        assert ("toolsets", allowed.LOCKED) in {(f.path, f.kind) for f in refused}, name
+    # The feature's own platform's row, which the allowlist lets through as Hermes does (_toolset_listed's
+    # own_platform): if Hermes counts it as use, the allowlist must refuse it there too.
+    for name, row in sorted(allowed.LEFT_CORE_TOOLSETS.items()):
+        if not row:
+            continue
+        (home / "config.yaml").write_text(json.dumps({"platform_toolsets": {row: [name]}}), encoding="utf-8")
+        counts = any(feature_in_use(feature, home, process_env=False) for feature in LEFT_CORE)
+        found = allowed.findings({"platform_toolsets": {row: [name]}}, context=allowed.Context(workspace="/w"))
+        assert not counts or (f"platform_toolsets.{row}", allowed.LOCKED) in {(f.path, f.kind) for f in found}, \
+            (name, row)
+
+
+def test_the_gateway_blocks_hermes_reads_as_its_own_settings_are_no_platform_blocks_for_the_check(hermes):
+    """``gateway.<key>`` with settings is locked as the block of a platform the check may not know, except where
+    Hermes reads the key as a gateway setting of its own (``gateway/config_loader.py:_TOPLEVEL_BRIDGE``: ``stt``,
+    ``streaming``, ...): those keep the class they have (a new one turns this red until it is looked at)."""
+    from gateway.config_loader import _TOPLEVEL_BRIDGE
+
+    from dsp.managed import allowed
+
+    rules = allowed.rules_for()
+    keys = {row[0] for row in _TOPLEVEL_BRIDGE}
+    assert keys <= allowed.GATEWAY_SETTINGS, sorted(keys - allowed.GATEWAY_SETTINGS)
+    assert not [k for k in keys if rules.may_be_a_platform_block(("gateway", k), {"brand_new_knob": 1})]
+
+
+def test_every_env_name_hermes_declares_for_a_platform_is_locked(hermes):
+    """The ``.env`` names Hermes declares for a platform, read here from its own sources (each shipped platform
+    plugin's manifest, the registry's ``required_env`` once its plugins are discovered, the left-core rows that ship a
+    platform): each one is one the check's reading of the running Hermes finds (``hermes_api.platform_env_names``)
+    and locks, also with an operator's entry."""
+    from utils import fast_safe_load
+
+    from dsp import hermes_api
+    from dsp.managed import allowed, restricted
+
+    declared: set[str] = set()
+    # the manifests as Hermes selects them (plugin.yaml, else plugin.yml: hermes_cli/config.py:_platform_manifest_paths)
+    try:
+        from hermes_cli.config import _platform_manifest_paths
+
+        manifests = sorted(path for _name, path, _kind, _st in _platform_manifest_paths(source="bundled") if path)
+    except (ImportError, TypeError):
+        manifests = sorted(m for folder in (hermes.src / "plugins" / "platforms").iterdir() if folder.is_dir()
+                           for m in [next((folder / n for n in ("plugin.yaml", "plugin.yml")
+                                           if (folder / n).is_file()), None)] if m is not None)
+    assert manifests, "Hermes ships no platform plugin manifest: the comparison would show nothing"
+    for manifest in manifests:
+        data = fast_safe_load(manifest.read_text(encoding="utf-8")) or {}
+        for key in ("requires_env", "optional_env"):
+            for item in data.get(key) or ():
+                name = item.get("name") if isinstance(item, dict) else item
+                if isinstance(name, str) and name.strip():
+                    declared.add(name.strip())
+    from hermes_cli.plugins import discover_plugins
+
+    discover_plugins()
+    from gateway.platform_registry import platform_registry
+
+    declared |= set(platform_registry.required_env_names())
+    try:
+        from hermes_cli.left_core_migration import LEFT_CORE
+        declared |= {n for row in LEFT_CORE if row.platform for n in (*row.enable_env, *row.secret_env,
+                                                                       *row.private_env)}
+    except ModuleNotFoundError as exc:
+        if exc.name != "hermes_cli.left_core_migration":
+            raise
+    hermes.write_report("platform-env-names", {"declared": sorted(declared)})
+    assert declared <= hermes_api.platform_env_names(), sorted(declared - hermes_api.platform_env_names())
+    context = allowed.EnvContext(*restricted.env_categories())
+    for name in sorted(declared):
+        found = allowed.env_findings({name: "x"}, context=context, unlocked=[f"env:{name}"])
+        assert [(f.path, f.kind) for f in found] == [(f"env:{name}", allowed.LOCKED)], name
+
+
+# One platform default in YAML spellings Hermes' catalog loader takes (the review bot's point 1 on PR #714 at 118a66f9:
+# the check looked for a raw line ``category: platform`` and parsed only entries that had one).
+CATALOG_SPELLINGS = {
+    "plain": "category: platform\n",
+    "quoted_key": '"category": platform\n',
+    "single_quoted_key_and_value": "'category': 'platform'\n",
+    "space_before_colon": "category : platform\n",
+    "anchor_and_alias": "kind_of: &kind platform\ncategory: *kind\n",
+    "hex_escape": 'category: "plat\\x66orm"\n',
+    "unicode_escape": 'category: "\\u0070latform"\n',
+    "escaped_line_break": 'category: "plat\\\n  form"\n',
+    "complex_key": "? category\n: platform\n",
+    "merge_key": "<<: {category: platform}\n",
+    "byte_order_mark_first_line": "\ufeffcategory: platform\n",
+    "flow_mapping": None,
+}
+
+
+def _catalog_entry(name: str, spelling: str) -> str:
+    env = f"{name.upper().replace('-', '_')}_KEY"
+    if spelling == "flow_mapping":
+        return (f"{{name: {name}, repo: 'https://example.invalid/{name}', sha: {'a' * 40}, tier: official, "
+                f"category: platform, default: true, capabilities: {{requires_env: [{env}]}}}}\n")
+    body = (f"name: {name}\nrepo: https://example.invalid/{name}\nsha: {'a' * 40}\ntier: official\ndefault: true\n"
+            f"capabilities:\n  requires_env: [{env}]\n")
+    text = CATALOG_SPELLINGS[spelling]
+    return text + body if text.startswith("\ufeff") else body + text
+
+
+def test_every_platform_default_hermes_catalog_loader_takes_has_its_env_names_locked(hermes, tmp_path, monkeypatch):
+    """The ``.env`` names of a catalog platform default (the gateway installs it into a profile that sets them,
+    ``hermes_cli/catalog_platforms.py``) as Hermes' own loader reads the entries (``plugin_catalog.load_catalog``:
+    parse, then ``entry_from_mapping``): in the shipped catalog, and in a catalog of one entry per YAML spelling that
+    loader takes. Each one Hermes loads as a platform default is one the check's reading finds and locks, also with
+    an operator's entry. Red before: the check parsed only entries with a raw line ``category: platform``."""
+    from hermes_cli.plugin_catalog import load_catalog
+
+    from dsp import hermes_api
+    from dsp.managed import allowed, restricted
+
+    shipped = {name for entry in load_catalog() if entry.category == "platform" and entry.default
+               for name in entry.capabilities.requires_env}
+    hermes.write_report("catalog-platform-default-env", {"shipped": sorted(shipped)})
+    assert shipped <= hermes_api.platform_env_names(), sorted(shipped - hermes_api.platform_env_names())
+    catalog = tmp_path / "plugin-catalog"
+    catalog.mkdir()
+    for spelling in CATALOG_SPELLINGS:
+        name = f"chat-{spelling.replace('_', '-')}"
+        (catalog / f"{name}.yaml").write_text(_catalog_entry(name, spelling), encoding="utf-8")
+    loaded = {entry.name: entry for entry in load_catalog(catalog)}
+    assert set(loaded) == {f"chat-{s.replace('_', '-')}" for s in CATALOG_SPELLINGS}, sorted(loaded)
+    monkeypatch.setattr(hermes_api, "project_root", lambda: tmp_path)      # the catalog above as Hermes' own
+    monkeypatch.delenv("HERMES_BUNDLED_PLUGINS", raising=False)
+    context = allowed.EnvContext(*restricted.env_categories())
+    for name, entry in sorted(loaded.items()):
+        assert entry.category == "platform" and entry.default, name          # Hermes: a platform default
+        assert entry.capabilities.requires_env, name
+        for env in entry.capabilities.requires_env:
+            found = allowed.env_findings({env: "x"}, context=context, unlocked=[f"env:{env}"])
+            assert [(f.path, f.kind) for f in found] == [(f"env:{env}", allowed.LOCKED)], (name, env)
+
+
+CATALOG_DEFAULTS = ["true", "1", "'true'", "yes", "'>=0.1'", "'>=99.0'", "'<0.1'", "'>=0.1,<99'", "''", "null",
+                    "false", "'0.1'", "'>=0.1,'", "'>= 0.1rc1'"]
+
+
+def test_a_catalog_platform_entry_is_a_default_for_the_check_only_where_hermes_reads_one(hermes, tmp_path):
+    """The review bot's point 2 on PR #714 at 118a66f9: Hermes' loader makes an entry a default only for the boolean
+    ``true`` or a version spec the running Hermes satisfies, in tier official or verified (``entry_from_mapping``:
+    ``_default_here`` and the tier; 0.23.2 takes only ``true``). The check locks the ``.env`` names of every entry
+    Hermes' loader makes a default, and beyond those only of an entry with a version spec in such a tier (Hermes
+    judges the spec of the catalog it reads, live or cached, which the check does not read). Red before: every truthy
+    ``default`` counted, in any tier."""
+    from hermes_cli.plugin_catalog import load_catalog
+    from hermes_yaml import safe_load
+
+    from dsp import hermes_api
+
+    catalog = tmp_path / "plugin-catalog"
+    catalog.mkdir()
+    for number, default in enumerate(CATALOG_DEFAULTS):
+        for tier in ("official", "community"):
+            name = f"chat-{number}-{tier}"
+            (catalog / f"{name}.yaml").write_text(
+                f"name: {name}\nrepo: https://example.invalid/{name}\nsha: {'a' * 40}\ntier: {tier}\n"
+                f"category: platform\ndefault: {default}\ncapabilities:\n  requires_env: [KEY_{number}_{tier.upper()}]\n",
+                encoding="utf-8")
+    entries = load_catalog(catalog)
+    assert len(entries) == 2 * len(CATALOG_DEFAULTS), sorted(e.name for e in entries)
+    hermes_defaults = {env for e in entries if e.category == "platform" and e.default
+                       for env in e.capabilities.requires_env}
+    ours = set(hermes_api._catalog_platform_default_env(catalog))
+    written = {f"KEY_{n}_OFFICIAL" for n, d in enumerate(CATALOG_DEFAULTS)
+               if (value := safe_load(f"d: {d}")["d"]) is True
+               or (isinstance(value, str) and hermes_api.catalog_default_written(value))}
+    hermes.write_report("catalog-defaults", {"hermes": sorted(hermes_defaults), "check": sorted(ours)})
+    assert hermes_defaults <= ours, sorted(hermes_defaults - ours)             # never a default left unlocked
+    assert ours == written, sorted(ours ^ written)                             # true or a spec, official tier
+
+
+def test_a_shipped_platform_adapter_may_be_enabled_by_the_names_hermes_gives_it(hermes, tmp_path, monkeypatch):
+    """The ``plugins.enabled`` entries that name a platform adapter Hermes ships are its registry key and its
+    manifest's name, as Hermes parses the manifest (``plugins_manifest.parse_manifest_file``, under the ``platforms``
+    prefix): for every shipped one, and for manifests in other YAML spellings, the check allows exactly those."""
+    from hermes_cli.plugins_manifest import parse_manifest_file
+
+    from dsp import hermes_api
+    from dsp.managed import restricted
+
+    def hermes_names(root: Path) -> set[str]:
+        out: set[str] = set()
+        for folder in sorted(p for p in (root / "plugins" / "platforms").iterdir() if p.is_dir()):
+            manifest = hermes_api.plugin_manifest(folder)
+            parsed = parse_manifest_file(manifest, folder, "bundled", "platforms") if manifest else None
+            if parsed is not None:
+                out |= {getattr(parsed, "key", "") or f"platforms/{folder.name}", parsed.name}
+        return out
+
+    shipped = hermes_names(hermes.src)
+    assert shipped and shipped == restricted.bundled_platform_plugins(), \
+        sorted(shipped ^ restricted.bundled_platform_plugins())
+    root = tmp_path / "hermes"
+    for folder, text in (("quoted", '"name": quoted-platform\nkind: platform\n'),
+                         ("flow", "{name: flow-platform, kind: platform}\n"),
+                         ("escaped", 'name: "esc\\x61ped-platform"\n'),
+                         ("nameless", "kind: platform\n"),
+                         ("two_documents", "name: first-platform\n---\nname: second-platform\n")):
+        (root / "plugins" / "platforms" / folder).mkdir(parents=True)
+        (root / "plugins" / "platforms" / folder / "plugin.yaml").write_text(text, encoding="utf-8")
+    monkeypatch.setattr(hermes_api, "project_root", lambda: root)
+    monkeypatch.delenv("HERMES_BUNDLED_PLUGINS", raising=False)
+    assert restricted.bundled_platform_plugins() == hermes_names(root)
+
+
+def _hermes_bundled_plugins_dir() -> Path:
+    """Hermes' own resolver of its shipped plugins folder (``plugin_identity.bundled_plugins_dir``; on 0.23.2
+    ``plugins.get_bundled_plugins_dir``)."""
+    try:
+        from hermes_cli.plugin_identity import bundled_plugins_dir
+    except ImportError:
+        from hermes_cli.plugins import get_bundled_plugins_dir as bundled_plugins_dir
+    return Path(bundled_plugins_dir())
+
+
+def test_a_platform_adapter_hermes_ships_outside_its_project_folder_is_found_where_hermes_finds_it(hermes, tmp_path,
+                                                                                                  monkeypatch):
+    """The review bot's point 3 on PR #714 at 118a66f9: with ``HERMES_BUNDLED_PLUGINS`` (a Nix wrapper, a packaged
+    install) Hermes finds its shipped plugins outside its project folder, and a member profile may name an adapter
+    there in ``plugins.enabled``. The check reads the adapters, and the file of its ``ambient_silence`` probe, where
+    Hermes' own resolver points. Red before: the project folder was read."""
+    import shutil
+
+    from dsp import capabilities
+    from dsp.managed import restricted
+
+    store = tmp_path / "store" / "plugins"
+    shutil.copytree(_hermes_bundled_plugins_dir() / "platforms", store / "platforms", symlinks=True)
+    (store / "platforms" / "xmpp").mkdir()
+    (store / "platforms" / "xmpp" / "__init__.py").write_text("", encoding="utf-8")
+    (store / "platforms" / "xmpp" / "plugin.yaml").write_text("name: xmpp-platform\nkind: platform\n",
+                                                               encoding="utf-8")
+    monkeypatch.setenv("HERMES_BUNDLED_PLUGINS", str(store))
+    assert _hermes_bundled_plugins_dir() == store                              # Hermes looks there now
+    from hermes_cli.plugins_manifest import parse_manifest_file
+
+    parsed = parse_manifest_file(store / "platforms" / "xmpp" / "plugin.yaml", store / "platforms" / "xmpp",
+                                 "bundled", "platforms")
+    assert {getattr(parsed, "key", "") or "platforms/xmpp", parsed.name} <= restricted.bundled_platform_plugins()
+    shipped_silence = (store / "platforms" / "discord" / "reply_policy.py").is_file()
+    assert capabilities.probe().ambient_silence is shipped_silence
+    shutil.rmtree(store / "platforms" / "discord")                             # gone from where Hermes looks
+    assert capabilities.probe().ambient_silence is False
+
+
 def test_hermes_speech_providers_are_reviewed_and_count_only_where_the_running_hermes_ships_them(hermes):
     """The providers ``stt.provider``/``tts.provider`` may name are exactly the tested Hermes' built-in ones, without
     a command: each one is on the plugin's reviewed list (a provider a newer Hermes adds turns this red until it is

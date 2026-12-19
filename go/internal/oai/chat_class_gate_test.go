@@ -510,6 +510,9 @@ var cgNotKeyTables = map[string]string{
 	// gate (rerank_class_gate_test.go).
 	"rerankKeys":    "request-key table of the rerank parse (rerank_parse.go), gated by the rerank class gate",
 	"rerankDocKeys": "document-object key table of the rerank parse (rerank_parse.go), gated by the rerank class gate",
+	// The window check before the call (#721) maps a row's declaration to
+	// its counter.
+	"promptFloorCounters": "value table (promptfloor.go): a row's metadata.prompt_floor kind to its counter, no key of a request",
 }
 
 // cgCensus is the census of the package's string tables over every non-test

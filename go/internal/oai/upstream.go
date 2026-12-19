@@ -151,10 +151,7 @@ func mapAttemptFailure(last failedAttempt, failed []failedAttempt, lastClass str
 // sanitized upstream text when gateway.relay_upstream_4xx_messages is on.
 func rejectedAnswer(se *httpx.StatusError, ac answerContext) (string, string) {
 	if contextLengthExceeded(se.Body) {
-		if n := contextLength(ac.alias, ac.chain); n > 0 {
-			return CodeContextLengthExceeded, fmt.Sprintf(contextLengthMessage, n)
-		}
-		return CodeContextLengthExceeded, contextLengthNoNumber
+		return contextLengthAnswer(ac.alias, ac.chain)
 	}
 	if ac.relay4xx {
 		var snap []backends.Backend
@@ -166,6 +163,16 @@ func rejectedAnswer(se *httpx.StatusError, ac answerContext) (string, string) {
 		}
 	}
 	return CodeUpstreamRejected, upstreamRejectedMessage
+}
+
+// contextLengthAnswer is the context_length_exceeded answer: the code and
+// ctx's text with contextLength's number — one form for an upstream's
+// refusal and for the window check before the call (#721).
+func contextLengthAnswer(a modelalias.Alias, chain []backends.Backend) (string, string) {
+	if n := contextLength(a, chain); n > 0 {
+		return CodeContextLengthExceeded, fmt.Sprintf(contextLengthMessage, n)
+	}
+	return CodeContextLengthExceeded, contextLengthNoNumber
 }
 
 // contextLengthPatterns is the whitelist of the context-length detector

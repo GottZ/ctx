@@ -49,9 +49,10 @@ ARMED_AFTER = "armed_after"
 # ``running_check``: ``{"version": str, "pid": int, "started_at": float | None, "at": float}``, the plugin version
 # whose timer of ``dsp.managed.withdraw`` runs in the gateway process ``pid`` (``started_at``: that process's start
 # time, as ``liveness.gateway_start`` reads it), written by that timer only. Hermes reloads an updated plugin's hooks
-# at once but wires the bot's platform handler, which starts the timer, once per connection: until the gateway
-# restarts, the timer that acts is the version the gateway started with. ``status`` compares this with the running
-# gateway (:func:`running_check`).
+# at once; the bot's platform handler, which starts the timer, is wired anew from the new version only where the
+# update reaches the running gateway on Hermes 1.0.4 or newer, else once per connection: until the gateway restarts,
+# the timer that acts can be the version the gateway started with. ``status`` compares this with the running gateway
+# (:func:`running_check`).
 RUNNING_CHECK = "running_check"
 # ``admission``: ``{guild: {"roles": [...], "channels": [...]}}``, the member roles and conversation channels an
 # apply wrote into Hermes' Discord allowlist for each server it let in (``apply``: the record of the run, widened by

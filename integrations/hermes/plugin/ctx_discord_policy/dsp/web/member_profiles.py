@@ -21,10 +21,13 @@ not classify (names only, never values).
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 from typing import Any, Optional
 
 from .responses import WebResponse, ok, redact_paths
+
+logger = logging.getLogger("ctx_discord_policy")
 
 DEPTH = 2          # a suggestion names a key and at most one level below it
 
@@ -45,15 +48,21 @@ def _carried(root: Path) -> tuple[dict[str, set[str]], dict[str, set[str]]]:
         if not hermes_api.valid_profile_name(name) or name == "default" or not hermes_api.profile_exists(name, root):
             continue
         home = hermes_api.profile_home(name, root)
-        config = hermes_api.read_config_plain(home)
-        if isinstance(config, dict):
-            raw = tuple(allowed.findings(config, context=restricted.context(home), unlocked=()))
-            for finding in raw + restricted.effective_findings(config, home, raw, unlocked=()):
+        try:
+            if restricted.home_blocked(home):
+                continue                  # its check fails before Hermes is asked; nothing of it is read here either
+            config = hermes_api.read_config_plain(home)
+            if isinstance(config, dict):
+                raw = tuple(allowed.findings(config, context=restricted.context(home), unlocked=()))
+                for finding in raw + restricted.effective_findings(config, home, raw, unlocked=()):
+                    if finding.unlockable:
+                        paths.setdefault(_suggested(finding.path), set()).add(name)
+            for finding in restricted.env_check(home, unlocked=()):
                 if finding.unlockable:
-                    paths.setdefault(_suggested(finding.path), set()).add(name)
-        for finding in restricted.env_check(home, unlocked=()):
-            if finding.unlockable:
-                names.setdefault(finding.path, set()).add(name)
+                    names.setdefault(finding.path, set()).add(name)
+        except Exception:  # noqa: BLE001 -- one profile that cannot be read suggests nothing; the others still do
+            logger.warning("ctx_discord_policy: the settings carried by member profile %r could not be read", name,
+                           exc_info=True)
     return paths, names
 
 

@@ -33,6 +33,7 @@ classification was checked against (``tests/contract/hermes_defaults.json``: Her
 
 from __future__ import annotations
 
+import ast
 import re
 from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Iterable, Mapping, Optional
@@ -223,6 +224,74 @@ def _speech_provider(names: frozenset[str], kind: str) -> Callable[[Path_, Any, 
     return rule
 
 
+# Features that left Hermes' core for a catalog plugin (``hermes_cli/left_core_migration``, on 0.23.2 one module): for a
+# home that "uses" one, by its own reading of the home's config.yaml, .env and files (``feature_in_use``), Hermes
+# installs and enables that plugin in the home by itself, at the next agent start there (also in a member's routed
+# turn, ``agent/agent_init.py:_load_tools``) and for every served profile at gateway start
+# (``gateway/run_startup.py:recover_left_core_in``). In a member profile that is code, tools and hooks no operator
+# moved there. The keys of config.yaml Hermes reads as use, with the values that count, are refused here; the rest of
+# the mechanism (a login in auth.json, a file of the home, a provider route) the check asks Hermes about
+# (``restricted.left_core_problems``).
+_INSTALLS = ("Hermes counts that as use of a feature that left its core and installs its plugin into the profile by "
+             "itself at the next agent or gateway start (hermes_cli/left_core_migration), code and tools no operator "
+             "moved there")
+# Toolsets whose selection Hermes counts as use (``spotify_in_use``, ``homeassistant_in_use``, ``platform_in_use``'s
+# ``toolsets``, main 6e1207a8890; 0.23.2 and 1.0.4 to 1.0.6 a subset): selected in a row of ``platform_toolsets`` or in
+# the top-level ``toolsets`` list. Name -> the platform whose own row Hermes does not count ("" for none:
+# ``_toolset_listed(own_platform=...)``).
+LEFT_CORE_TOOLSETS: dict[str, str] = {
+    "spotify": "", "homeassistant": "homeassistant", "hermes-homeassistant": "homeassistant",
+    "yuanbao": "yuanbao", "hermes-yuanbao": "yuanbao", "hermes-qqbot": "qqbot", "hermes-dingtalk": "dingtalk",
+    "feishu_doc": "feishu", "feishu_drive": "feishu", "hermes-feishu": "feishu"}
+_NAME_PART = re.compile(r"[A-Za-z0-9_.-]+")
+
+
+def _toolset_names(value: Any) -> Optional[list[str]]:
+    """The names a saved toolset list holds as Hermes reads them, and more (fail closed): a YAML list as it is; text
+    as Hermes reads a list older builds saved as its literal (``hermes_cli/toolset_validation.py:
+    parse_platform_toolsets_value``, 1.0.4 to main: text starting with ``[``, read by ``ast.literal_eval`` with its
+    escapes and adjacent literals joined, ``'["spot" "ify"]'`` is ``spotify``; 0.23.2 reads no text), together with
+    every name-like part of the text, so that a reader that takes the text another way still finds a name. None for
+    text starting with ``[`` that Hermes' parser fails on with anything but the ``ValueError`` or ``SyntaxError`` it
+    turns into "no list" (a literal nested too deep): what Hermes makes of it cannot be known, and the value is
+    refused as a whole."""
+    if isinstance(value, (list, tuple)):
+        return [str(v) for v in value]
+    if not isinstance(value, str):
+        return []
+    names = _NAME_PART.findall(value)
+    text = value.strip()
+    if text.startswith("["):
+        try:
+            parsed = ast.literal_eval(text)
+        except (ValueError, SyntaxError):
+            parsed = None                       # Hermes reads no list there
+        except Exception:                       # RecursionError, MemoryError, ...: Hermes' parser raises too
+            return None
+        if isinstance(parsed, list):
+            names += [str(item) for item in parsed]
+    return names
+
+
+def _left_core_toolsets(path: Path_, value: Any, _ctx: Context) -> Optional[str]:
+    # hermes_cli/left_core_migration/homes.py:_toolset_listed; feature_use.py:spotify_in_use;
+    # platform_use.py:homeassistant_in_use, platform_in_use
+    row = path[1] if len(path) > 1 and path[0] == "platform_toolsets" else None
+    names = _toolset_names(value)
+    if names is None:
+        return ("is text Hermes' toolset parser cannot take apart (a list literal it fails on): whether it names a "
+                "toolset of a feature that left Hermes' core, whose plugin Hermes then installs into the profile by "
+                "itself, cannot be known; write it as a YAML list")
+    hit = sorted({n for n in (_text(v) for v in names) if n in LEFT_CORE_TOOLSETS and LEFT_CORE_TOOLSETS[n] != row})
+    return f"names {', '.join(hit)}: {_INSTALLS}" if hit else None
+
+
+def _browser_provider(path: Path_, value: Any, _ctx: Context) -> Optional[str]:
+    # hermes_cli/left_core_migration/feature_use.py:camofox_in_use (str(value).strip().lower() == "camofox"); Hermes
+    # installs the camofox plugin for a home whose config has no stamp or one below 52, or that recorded core-era use
+    return f"names camofox: {_INSTALLS}" if _text(value) == "camofox" else None
+
+
 # ── the rules ────────────────────────────────────────────────────────────────────────────────────────
 
 Check = Callable[[Path_, Any, Context], Optional[str]]
@@ -264,12 +333,28 @@ def _under(prefix: str, names: str) -> str:
     return " ".join(f"{prefix}.{n}" for n in names.split())
 
 
-# Hermes' platform names (``gateway.config.Platform`` on main, 0.23.5 and 0.23.2); the running Hermes' list is
-# added at check time (``Context.platforms``), the contract suite checks this one is not behind.
+# Every name Hermes takes as a platform (``gateway.config.Platform``: its members, and through ``Platform._missing_``
+# the bundled platform plugins under ``plugins/platforms/`` by directory and by manifest name, the keys of platforms that
+# left core, ``hermes_cli.left_core_migration.retired_platform_keys``, and whatever a loaded plugin registers), on
+# Hermes 0.23.2, 1.0.4 to 1.0.6 and main 6e1207a8890. The running Hermes' names are added at check time
+# (``Context.platforms``, read from Hermes by ``restricted.context``); the contract suite checks this list is not
+# behind them.
+_PLATFORM_DIRS = ("a2a bluebubbles buzz dingtalk discord email feishu google_chat irc line matrix mattermost ntfy photon "
+                  "qqbot raft signal simplex slack sms teams telegram wecom weixin whatsapp whatsapp_cloud yuanbao")
 PLATFORMS = frozenset({
     "api_server", "bluebubbles", "dingtalk", "discord", "email", "feishu", "local", "matrix", "mattermost",
     "msgraph_webhook", "qqbot", "relay", "signal", "slack", "sms", "telegram", "webhook", "wecom", "wecom_callback",
-    "weixin", "whatsapp", "whatsapp_cloud"})
+    "weixin", "whatsapp", "whatsapp_cloud",
+    # bundled platform plugins and platforms that left core (their catalog plugins register them)
+    "a2a", "buzz", "google_chat", "homeassistant", "irc", "line", "ntfy", "photon", "raft", "simplex", "teams",
+    "yuanbao",
+    # the manifest names Hermes reads as the directory's platform (``a2a-platform`` -> ``a2a``)
+    *(f"{name}-platform" for name in _PLATFORM_DIRS.split())})
+
+
+def platform_key(name: str) -> str:
+    """A platform map key as Hermes compares it (``Platform._missing_``: stripped, lower case)."""
+    return str(name).strip().lower()
 
 _N = "N"     # short marker in the reasons below: no effect on what a member's turn can reach
 
@@ -307,11 +392,15 @@ RULES += _rules(ALLOWED, "code_execution command_allowlist computer_use file_rea
 # CLI's /browser connect, doctor and tools setup, and the dashboard; a member's turn has no browser tool. One key is
 # read beside them, by the gateway's private-address guard: allow_private_urls (locked below), so a key Hermes adds
 # here is a finding until it is read. camofox is the block of a browser engine that left Hermes' core for a plugin.
-# cdp_url, use_gateway and cloud_provider are also read when an agent starts in the profile, to decide whether the
-# home ran Camofox in core and gets the camofox plugin installed (hermes_cli/left_core_migration/feature_use.py:
-# camofox_in_use, migrate.py:_pending): only for a home without a config stamp or one from before the split; not
-# examined further (the pull request's "Not covered"), allowed as before this review.
-RULES += _rules(ALLOWED, _under("browser", "auto_local_for_private_urls camofox cdp_url chromium_args cloud_provider "
+# cdp_url, use_gateway and cloud_provider are also read when an agent or the gateway starts in the profile, to decide
+# whether the home uses Camofox (hermes_cli/left_core_migration/feature_use.py:camofox_in_use): cdp_url (or
+# BROWSER_CDP_URL) and a truthy use_gateway only say it does not, and stay allowed; cloud_provider: camofox says it
+# does, and Hermes installs the camofox plugin into a home without a config stamp or one from before the split
+# (migrate.py:_predates_split, _pending), so that value is refused (as CAMOFOX_URL in the profile's .env is locked).
+RULES += _rules(ALLOWED, "browser.cloud_provider", f"{_N} unless camofox: the provider of a browser tool the member's "
+                "turn does not have", "browser/session_cloud.py:browser_cfg; "
+                "hermes_cli/left_core_migration/feature_use.py:camofox_in_use", refuse=_browser_provider)
+RULES += _rules(ALLOWED, _under("browser", "auto_local_for_private_urls camofox cdp_url chromium_args "
                                            "command_timeout dialog_policy dialog_timeout_s engine executable_path "
                                            "headed inactivity_timeout real_profile_autoclose real_profile_pin "
                                            "use_gateway use_real_profile user_data_dir"),
@@ -319,9 +408,13 @@ RULES += _rules(ALLOWED, _under("browser", "auto_local_for_private_urls camofox 
                 "browser/session_cloud.py:browser_cfg; tools/browser_url_policy.py:123-150; "
                 "hermes_cli/browser_connect.py:575-585")
 RULES += _rules(ALLOWED, "compression tool_loop_guardrails tool_output database sessions session human_delay "
-                         "streaming timezone context_file_max_chars context_file_read_timeout tools toolsets vision",
+                         "streaming timezone context_file_max_chars context_file_read_timeout tools vision",
                 f"{_N}: compaction, limits, timing, display",
                 "agent/agent_init.py:1128-1133,1331-1429; tools/results.py:184-200")
+# The top-level toolsets list (the CLI's): Hermes also reads it as use of a feature that left its core
+# (hermes_cli/left_core_migration/homes.py:_toolset_listed).
+RULES += _rules(ALLOWED, "toolsets", f"{_N}: the CLI's toolsets, unless one Hermes reads as use of a feature that left "
+                "its core", "hermes_cli/left_core_migration/homes.py:_toolset_listed", refuse=_left_core_toolsets)
 RULES += _rules(ALLOWED, "doctor goals hosted_rooms kanban logging loops max_concurrent_sessions mcp "
                          "mcp_discovery_timeout mcp_single_query_discovery_timeout monitoring network "
                          "paste_collapse_char_threshold paste_collapse_threshold paste_collapse_threshold_fallback "
@@ -393,7 +486,7 @@ RULES += _rules(ALLOWED, _under("agent", "agent_cache api_max_retries auto_recov
                                          "gateway_startup_restore_drain_timeout gateway_startup_warmup_timeout "
                                          "gateway_timeout gateway_timeout_warning gateway_turn_lease_timeout "
                                          "image_input_mode intent_ack_continuation local_stream_stale_timeout "
-                                         "max_turns "
+                                         "max_turns offline_wait_minutes "
                                          "max_verify_nudges parallel_tool_call_guidance reasoning_overrides "
                                          "reconnect_attention_after restart_after_turn_timeout restart_drain_timeout "
                                          "run_budget_seconds sanitizer_heal_escalation_threshold service_tier "
@@ -649,9 +742,11 @@ RULES += _rules(ALLOWED, "display.answer_wrap", f"{_N}: how the CLI wraps answer
 RULES += _rules(ALLOWED, "display.prompt_suggestions", f"{_N}: next-prompt suggestions for the CLI, TUI and Desktop "
                 "composers, not for Discord", "agent/prompt_suggestion.py:_COMPOSER_PLATFORMS,_worth_predicting")
 
-# platform_toolsets of other platforms: only with that platform's own adapter, whose enabling is locked
+# platform_toolsets of other platforms: only with that platform's own adapter, whose enabling is locked; a toolset
+# Hermes reads there as use of a feature that left its core is refused (_left_core_toolsets)
 RULES += _rules(ALLOWED, "platform_toolsets.*", f"{_N}: only for a platform adapter of the profile's own",
-                "hermes_cli/tools_config.py:611-618")
+                "hermes_cli/tools_config.py:611-618; hermes_cli/left_core_migration/homes.py:_toolset_listed",
+                refuse=_left_core_toolsets)
 
 # Top-level platform blocks: settings of an adapter of the profile's own; enabling one, or a token, is locked.
 _DISCORD_KEYS = ("allow_any_attachment allowed_channels approval_mentions auto_thread bots_require_inline_mention "
@@ -673,18 +768,53 @@ RULES += _rules(ALLOWED, _under("slack", "allowed_channels channel_prompts free_
                 f"{_N} for Discord turns: settings of another platform's adapter", "gateway/config_loader.py:193-205")
 
 
+_PLATFORM_BLOCK_WHY = ("a platform block of the profile can start a bot of its own, with this profile's command rules: "
+                       "Hermes enables a platform plugin whose adapter finds its credentials in the block "
+                       "(is_connected), also without enabled or a token")
+_PLATFORM_BLOCK_WHERE = ("gateway/config_loader.py:merge_platform_sections,_bridged_keys; "
+                         "gateway/config_env.py:_enable_plugin_platform")
+
+
 def _platform_rules(names: Iterable[str]) -> list[Rule]:
+    """The rules of each platform name: its top-level block (``<name>:``, read as the platform's
+    ``PlatformConfig``, its other keys bridged into ``extra``) and ``gateway.<name>`` are locked as a whole, every key
+    a reviewed rule does not allow (``discord.require_mention``, ``slack.allowed_channels``, ...); ``enabled`` is
+    locked unless off, a token always, ``channel_overrides`` allowed."""
     out: list[Rule] = []
     for name in sorted(set(names)):
-        out += [Rule((name, "enabled"), LOCKED, f"{'Discord' if name == 'discord' else name} is enabled in this "
+        out += [Rule((name,), LOCKED, _PLATFORM_BLOCK_WHY, _PLATFORM_BLOCK_WHERE, blocks=_PLATFORM_BLOCKS),
+                Rule((name, "enabled"), LOCKED, f"{'Discord' if name == 'discord' else name} is enabled in this "
                      "profile: a bot of its own would follow this profile's command rules, which have no admin list",
                      "gateway/config_loader.py:362-389; gateway/run_adapters.py:1383-1411", ok=_is_false),
                 Rule((name, "token"), LOCKED, "a bot token of the profile's own", "gateway/config.py:576"),
                 Rule((name, "channel_overrides"), ALLOWED, f"{_N}: model, provider and the operator's prompt per "
                      "channel", "gateway/run_config_loaders.py:42-71,224-232"),
-                Rule(("gateway", name), LOCKED, "a platform block of the profile can start a bot of its own",
-                     "gateway/config_loader.py:148-181", blocks=_PLATFORM_BLOCKS)]
+                Rule(("gateway", name), LOCKED, _PLATFORM_BLOCK_WHY, "gateway/config_loader.py:148-181",
+                     blocks=_PLATFORM_BLOCKS)]
     return out
+
+
+# The keys Hermes reads below ``gateway`` as gateway settings of its own (``gateway/config_loader.py:_TOPLEVEL_BRIDGE``,
+# 0.23.2 to main 6e1207a8890; ``stt`` and ``streaming`` are blocks): no platform block, whatever their value
+# (``Rules.may_be_a_platform_block``). Their class is what it was; the contract suite checks this list is not behind.
+GATEWAY_SETTINGS = frozenset((
+    "always_log_local filter_silence_narration group_sessions_per_user loop_watchdog loop_watchdog_max_strikes "
+    "loop_watchdog_probe_interval_s loop_watchdog_probe_timeout_s max_concurrent_sessions multiplex_profiles "
+    "profile_routes quick_commands reset_triggers room_link_url session_store_max_age_days streaming stt "
+    "stt_echo_transcripts systemd_watchdog_seconds thread_sessions_per_user unauthorized_dm_behavior "
+    "unauthorized_dm_decline_message write_sessions_json").split())
+
+# A top-level key no rule knows may be the block of a platform a plugin registers that the check does not know (the
+# set of platform names is not fully known when the check runs: a plugin loaded by other means than a profile's
+# plugins folder can register any name): its switch, token and api_key are locked as a platform's are, whatever the
+# operator allows. Hermes reads such a block only for a registered name, exactly as written (``platform_section``).
+_UNKNOWN_HEAD_RULES = (
+    Rule(("*", "enabled"), LOCKED, "may switch on the platform of a plugin the check does not know: a bot of the "
+         "profile's own would follow this profile's command rules", "gateway/config_loader.py:platform_section; "
+         "gateway/config.py:Platform._missing_", ok=_is_false),
+    Rule(("*", "token"), LOCKED, "may be the bot token of a platform a plugin registers", "gateway/config.py:576"),
+    Rule(("*", "api_key"), LOCKED, "may be the credential of a platform a plugin registers",
+         "gateway/config.py:PlatformConfig._TYPED_KEYS"))
 
 
 # ── required values ──────────────────────────────────────────────────────────────────────────────────
@@ -804,21 +934,41 @@ class Rules:
     """The rules for one set of platform names, indexed by first segment."""
 
     def __init__(self, platforms: Iterable[str] = ()) -> None:
-        self.platforms = frozenset(PLATFORMS) | frozenset(platforms)
+        self.platforms = frozenset(PLATFORMS) | frozenset(platform_key(p) for p in platforms)
         self.by_head: dict[str, list[Rule]] = {}
         for rule in RULES + _platform_rules(self.platforms):
             self.by_head.setdefault(rule.pattern[0], []).append(rule)
+        self.known_heads = frozenset(self.by_head) | {split(k)[0] for k in UNCLASSIFIED_KNOWN} \
+            | {p[0] for p in REQUIRED_VALUES}
 
     def best(self, path: Path_) -> Optional[Rule]:
-        found = [r for r in self.by_head.get(path[0], ()) if _matches(r.pattern, path, r.exact)] if path else []
+        if not path:
+            return None
+        # gateway.<key> names a platform as Hermes compares keys (``merge_platform_sections`` takes it when
+        # ``Platform(key)`` resolves: stripped, lower case, a manifest name for its directory's platform).
+        if len(path) > 1 and path[0] == "gateway" and path[1] != platform_key(path[1]) \
+                and platform_key(path[1]) in self.platforms:
+            path = ("gateway", platform_key(path[1])) + tuple(path[2:])
+        found = [r for r in self.by_head.get(path[0], ()) if _matches(r.pattern, path, r.exact)]
+        if not found and path[0] not in self.known_heads:
+            found = [r for r in _UNKNOWN_HEAD_RULES if _matches(r.pattern, path, r.exact)]
         return max(found, key=_rank) if found else None
+
+    def may_be_a_platform_block(self, path: Path_, value: Any) -> bool:
+        """``gateway.<key>`` holding settings where no rule knows ``key``: Hermes reads it as the block of the
+        platform ``key`` names whenever one is registered by that name (``merge_platform_sections``), also one the
+        check does not know, so it is locked as a platform's block (fail closed). Hermes' own gateway settings
+        (:data:`GATEWAY_SETTINGS`, and those not classified on purpose, :data:`UNCLASSIFIED_KNOWN`) stay what they
+        are."""
+        return len(path) == 2 and path[0] == "gateway" and isinstance(value, dict) and bool(value) \
+            and path[1] not in GATEWAY_SETTINGS and self.best(path) is None and _known(path) is None
 
 
 _RULES_CACHE: dict[frozenset[str], Rules] = {}
 
 
 def rules_for(platforms: Iterable[str] = ()) -> Rules:
-    key = frozenset(PLATFORMS) | frozenset(platforms)
+    key = frozenset(PLATFORMS) | frozenset(platform_key(p) for p in platforms)
     if key not in _RULES_CACHE:
         _RULES_CACHE[key] = Rules(key)
     return _RULES_CACHE[key]
@@ -860,6 +1010,8 @@ def unlock_problem(entry: str, *, platforms: Iterable[str] = ()) -> Optional[str
             return f"{text!r} is not an environment variable name"
         if name in ENV_LOCKED:
             return f"{name} is locked: {ENV_LOCKED[name]}"
+        if name in PLATFORM_ENV:
+            return f"{name} is locked: a platform adapter's setting or credential (a bot of the profile's own)"
         return None
     parts = split(text)
     if not text or any(not p or p != p.strip() or p == "*" for p in parts):
@@ -891,7 +1043,53 @@ ENV_LOCKED: dict[str, str] = {
     "HERMES_ACCEPT_HOOKS": "accepts every shell hook without asking (agent/shell_hooks.py:821-828)",
     "HERMES_ENABLE_PROJECT_PLUGINS": "loads plugins from the working directory's .hermes/plugins "
                                      "(hermes_cli/plugins_discovery.py:199-204)",
+    # Hermes reads it as use of its Camofox backend, which left its core, when config.yaml selects no browser
+    # provider, and installs the camofox plugin into the profile by itself
+    # (hermes_cli/left_core_migration/feature_use.py:camofox_in_use; the browser.cloud_provider rule above)
+    "CAMOFOX_URL": "Hermes reads it as use of its Camofox backend, which left its core, and installs the camofox "
+                   "plugin into the profile by itself (hermes_cli/left_core_migration/feature_use.py:camofox_in_use)",
+    # The environment spellings of locked and required keys (main 6e1207a8890). Hermes reads these from the process
+    # environment only, which a routed member's turn does not take from the member profile's .env (it binds that
+    # file as the turn's secret scope, agent/secret_scope.py); a run of Hermes in this profile alone loads its .env
+    # into the process environment (hermes_cli/env_loader.py:load_hermes_dotenv), as HERMES_ACCEPT_HOOKS above.
+    "HERMES_ALLOW_PRIVATE_URLS": "lets the gateway fetch private addresses, as security.allow_private_urls "
+                                 "(utils/url_safety.py:_resolve_allow_private_urls)",
+    "HERMES_MEDIA_DELIVERY_STRICT": "answers could attach files from outside Hermes' trusted folders, as "
+                                    "gateway.strict (gateway/media_policy.py:media_delivery_strict)",
+    "HERMES_MEDIA_TRUST_RECENT_FILES": "recently written files would count as trusted, as gateway.trust_recent_files "
+                                       "(gateway/media_policy.py:media_delivery_trust_recent)",
+    "HERMES_MEDIA_ALLOW_DIRS": "answers could attach files from those folders, as gateway.media_delivery_allow_dirs "
+                               "(gateway/media_policy.py:media_delivery_allow_dirs)",
+    "HERMES_LOCAL_STT_COMMAND": "a command run on the host with the member's audio, as a speech provider of the "
+                                "profile's own (speech/transcription/local.py:64)",
+    "HERMES_IGNORE_USER_CONFIG": "Hermes would ignore the profile's config.yaml and every value the plugin writes "
+                                 "there (hermes_cli/config_backend.py:185)",
 }
+
+# .env names that are a platform adapter's setting or credential where Hermes' own list does not file them under
+# messaging (main 6e1207a8890: the platforms that left core list none, ``RAFT_PROFILE`` is a ``setting``): each
+# switches its platform on for the profile, a bot of its own (``env_enablement_fn``, ``is_connected``,
+# ``hermes_cli/left_core_migration/platform_use.py``, which installs the platform's plugin for them). The running
+# Hermes' names are added at check time (``EnvContext.categories``, ``restricted.env_categories``).
+PLATFORM_ENV = frozenset(
+    "RAFT_PROFILE HASS_TOKEN HASS_URL "
+    "DINGTALK_ALLOWED_USERS DINGTALK_CLIENT_ID DINGTALK_CLIENT_SECRET DINGTALK_HOME_CHANNEL DINGTALK_HOME_CHANNEL_NAME "
+    "DINGTALK_WEBHOOK_URL FEISHU_ALLOWED_USERS FEISHU_ALLOW_ALL_USERS FEISHU_APP_ID FEISHU_APP_SECRET FEISHU_DOMAIN "
+    "FEISHU_ENCRYPT_KEY FEISHU_HOME_CHANNEL FEISHU_HOME_CHANNEL_NAME FEISHU_VERIFICATION_TOKEN QQBOT_HOME_CHANNEL "
+    "QQBOT_HOME_CHANNEL_NAME QQBOT_HOME_CHANNEL_THREAD_ID QQ_ALLOWED_USERS QQ_ALLOW_ALL_USERS QQ_APP_ID QQ_CLIENT_SECRET "
+    "QQ_GROUP_ALLOWED_USERS QQ_MARKDOWN_SUPPORT QQ_PORTAL_HOST QQ_SANDBOX QQ_STT_BASE_URL QQ_STT_MODEL "
+    "WECOM_ALLOWED_USERS WECOM_BOT_ID WECOM_HOME_CHANNEL WECOM_SECRET WECOM_WEBSOCKET_URL WECOM_CALLBACK_AGENT_ID "
+    "WECOM_CALLBACK_CORP_ID WECOM_CALLBACK_CORP_SECRET WECOM_CALLBACK_ENCODING_AES_KEY WECOM_CALLBACK_TOKEN "
+    "WEIXIN_ACCOUNT_ID WEIXIN_ALLOWED_USERS WEIXIN_ALLOW_ALL_USERS WEIXIN_BASE_URL WEIXIN_CDN_BASE_URL WEIXIN_DM_POLICY "
+    "WEIXIN_GROUP_ALLOWED_USERS WEIXIN_GROUP_POLICY WEIXIN_HOME_CHANNEL WEIXIN_HOME_CHANNEL_NAME "
+    "WEIXIN_SPLIT_MULTILINE_MESSAGES WEIXIN_TOKEN YUANBAO_ALLOWED_USERS YUANBAO_ALLOW_ALL_USERS YUANBAO_API_DOMAIN "
+    "YUANBAO_APP_ID YUANBAO_APP_KEY YUANBAO_APP_SECRET YUANBAO_BOT_ID YUANBAO_DM_ALLOW_FROM YUANBAO_DM_POLICY "
+    "YUANBAO_GROUP_ALLOW_FROM YUANBAO_GROUP_POLICY YUANBAO_HOME_CHANNEL YUANBAO_HOME_CHANNEL_NAME YUANBAO_ROUTE_ENV "
+    "YUANBAO_WS_URL "
+    # Microsoft Graph webhook (gateway/config_env.py:_msgraph_webhook, read through the profile's secret scope): the
+    # switch turns the platform on for a served profile, which then gets a listener of its own on the shared one
+    "MSGRAPH_WEBHOOK_ENABLED MSGRAPH_WEBHOOK_PORT MSGRAPH_WEBHOOK_CLIENT_STATE MSGRAPH_WEBHOOK_ACCEPTED_RESOURCES "
+    "MSGRAPH_WEBHOOK_ALLOWED_SOURCE_CIDRS".split())
 
 
 @dataclass(frozen=True)
@@ -909,8 +1107,9 @@ def env_name_valid(name: str) -> bool:
 def env_finding(name: str, value: str, context: EnvContext, unlocked: Iterable[str] = ()) -> Optional[Finding]:
     """The finding for one name the profile's .env sets to a non-empty ``value`` (never shown), or None.
 
-    Locked: :data:`ENV_LOCKED`, every name Hermes files under ``messaging`` (a platform adapter's credentials and
-    settings: a bot of the profile's own), and ``TERMINAL_ENV`` other than ``local`` (``terminal.backend``).
+    Locked: :data:`ENV_LOCKED`, every name Hermes files under ``messaging`` and every name of :data:`PLATFORM_ENV` (a
+    platform adapter's credentials and settings: a bot of the profile's own), and ``TERMINAL_ENV`` other than
+    ``local`` (``terminal.backend``).
     Allowed: what Hermes files under ``provider`` (model providers' credentials and endpoints), and the other
     ``TERMINAL_*`` names as their ``terminal:`` key is classified (``TERMINAL_CWD``: config.yaml's value, which the
     plugin writes, wins). Everything else is not classified; ``env:<NAME>`` in ``unlocked`` allows it."""
@@ -918,7 +1117,7 @@ def env_finding(name: str, value: str, context: EnvContext, unlocked: Iterable[s
     if name in ENV_LOCKED:
         return Finding(path, LOCKED, f"its .env sets {name}: {ENV_LOCKED[name]}")
     category = str(context.categories.get(name) or "")
-    if category == ENV_MESSAGING:
+    if category == ENV_MESSAGING or name in PLATFORM_ENV:
         return Finding(path, LOCKED, f"its .env sets {name}, a platform adapter's setting or credential: a bot of "
                                      "the profile's own would follow this profile's command rules")
     key = context.terminal.get(name)
@@ -1100,6 +1299,11 @@ def findings(config: Mapping[str, Any], *, context: Context = Context(),
                                    f"{dotted(path)} is {_shown(value)}, not {_shown(wanted)}: {spec.why}"))
             return
         rule = rules.best(path)
+        if rule is None and rules.may_be_a_platform_block(path, value):
+            out.append(Finding(dotted(path), LOCKED, f"{dotted(path)} holds settings: Hermes reads gateway.<name> as "
+                               "the block of the platform of that name for any platform a plugin registers, also one "
+                               f"the check does not know, and {_PLATFORM_BLOCK_WHY}"))
+            return
         # A mapping is a block of settings, read key by key, except below a locked rule where Hermes reads one value
         # (a switch, a text, a number, a list): there it is that value, read whole like a list (``Rule.blocks``).
         if isinstance(value, dict) and value and (rule is None or rule.cls != LOCKED or rule.reads_block_at(path)):

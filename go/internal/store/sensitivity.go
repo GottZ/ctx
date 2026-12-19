@@ -108,6 +108,10 @@ type AuditBlock struct {
 	// asked about the title and the content (issue #452), so the verdict is
 	// bound to both.
 	TitleMD5 string
+	// Scope is the scope the block was picked from (PickAuditBlocks reads
+	// one scope): the scope of the call archive's rows of its questions
+	// (#680).
+	Scope string
 }
 
 // PickAuditBlocks loads up to limit unclassified blocks of the server's home
@@ -136,7 +140,7 @@ func PickAuditBlocks(ctx context.Context, pool *pgxpool.Pool, homeScope string,
 
 	var out []AuditBlock
 	for rows.Next() {
-		var b AuditBlock
+		b := AuditBlock{Scope: homeScope}
 		if err := rows.Scan(&b.ID, &b.Title, &b.Content, &b.ContentMD5, &b.TitleMD5); err != nil {
 			return nil, fmt.Errorf("store: pick audit blocks scan: %w", err)
 		}

@@ -8,6 +8,7 @@ package llm
 import (
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/promptguard"
@@ -157,7 +158,7 @@ func TestFitSourcesToBudgetChargesTheGivenCut(t *testing.T) {
 	if rep.Err != nil {
 		t.Fatalf("budget pass: %v", rep.Err)
 	}
-	_, user := buildPromptWith(synthesisVariant{body: sys}, oneCutNonce, "q", kept, rooms, nil, 6000)
+	_, user := buildPromptWith(synthesisVariant{body: sys}, oneCutNonce, time.Now(), "q", kept, rooms, nil, 6000)
 	total := 0
 	for i := range kept {
 		total += len([]rune(renderedSource(t, user, i+1)))

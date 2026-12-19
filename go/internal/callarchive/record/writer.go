@@ -36,7 +36,7 @@ type row struct {
 	teeOff   bool
 	complete bool
 	errClass string
-	start    time.Time
+	start    time.Time // this process's clock (Recorder.now); the writer moves it onto the database's (dbClock)
 	dur      time.Duration
 	booked   int64 // bytes of this row on the memory account
 }
@@ -213,8 +213,9 @@ func requestKey(wire, path string, body []byte, nonces []string) []byte {
 	return h.Sum(nil)
 }
 
-// tenantsOfSQL maps the row's scopes to their tenants.
-const tenantsOfSQL = `SELECT ts.scope::text, ts.tenant_id::text FROM context_tenant_scopes ts WHERE ts.scope = ANY($1::text[])`
+// tenantsOfSQL maps the row's scopes to their tenants, and reads the
+// database's clock for the row's start (dbClock) in the same round trip.
+const tenantsOfSQL = `SELECT ts.scope::text, ts.tenant_id::text, clock_timestamp() FROM context_tenant_scopes ts WHERE ts.scope = ANY($1::text[])`
 
 // stillOwnedSQL counts, after the gates, the row's scopes that still belong
 // to the tenants read before them.
@@ -247,10 +248,15 @@ const insertSQL = `INSERT INTO context_call_archive
   $22::jsonb, $23, $24, $25, $26, $27, $28, $29, $30,
   $32::jsonb, $33, $34::text[], $35::text[])`
 
-// insert writes the row in one transaction: the tenants of its scopes, each
+// insert writes the row in one transaction: the tenants of its scopes (and
+// the attempt's start on the database's clock, dbClock), for a row without
+// block ids its scopes' archive gates (shared, sorted —
+// store.HoldArchiveScopes, which an unfiltered scope purge takes
+// exclusively before its archive pass; errSkipGone after such a purge), each
 // tenant's run gate (shared, sorted — store.HoldRunTenant, which a tenant's
 // delete takes exclusively before it drains the archive), the scopes still
-// theirs, nobody opted out, then the insert. Any "no" is errSkipTenant.
+// theirs, nobody opted out, the blocks it shows, then the insert. Any other
+// "no" is errSkipTenant.
 func (r *Recorder) insert(rw *row, pol Policy, hdr headerCols, reqKey, reqZ []byte, reqBytes int, respZ []byte, respBytes int, inZ []byte, stored int64) error {
 	ctx, cancel := context.WithTimeout(context.Background(), r.opts.InsertTimeout)
 	defer cancel()
@@ -258,13 +264,38 @@ func (r *Recorder) insert(rw *row, pol Policy, hdr headerCols, reqKey, reqZ []by
 	slices.Sort(scopes)
 	scopes = slices.Compact(scopes)
 	return pgxdb.Write(ctx, r.opts.Pool, pgxdb.At("call archive: insert"), func(tx pgx.Tx) error {
-		tenants, err := r.tenantsOf(ctx, tx, scopes)
+		tenants, owner, rd, err := r.tenantsOf(ctx, tx, scopes)
 		if err != nil {
 			return err
+		}
+		// The row's start on the purge's clock: created_at and the purge
+		// check below compare it with an as_of the database read.
+		start := r.dbClock.startOf(rd, rw.start)
+		// A request-bound call: its home scope still belongs to the
+		// caller's tenant (callarchive.Call.HomeTenant). A home scope that
+		// changed hands since the call — its tenant deleted, the name given
+		// to another — writes no row under the next owner (#698 point 11);
+		// the gate below then holds that tenant, so its delete waits for
+		// this insert or comes first.
+		if h := rw.call.HomeScope; h != "" && (owner[h] == "" || !strings.EqualFold(owner[h], rw.call.HomeTenant)) {
+			return errSkipTenant
 		}
 		for _, t := range tenants {
 			if !pol.Tenants[t] {
 				return errSkipTenant
+			}
+		}
+		// A row without block ids holds no block a purge deletes: it
+		// holds its scopes' archive gates instead, and an unfiltered purge
+		// of one of them that counted after the call began (the row
+		// predates its cutoff, and the purge's pass is done or waits for
+		// this insert) means no row (#716).
+		if len(rw.call.BlockIDs) == 0 {
+			if err := store.HoldArchiveScopes(ctx, tx, scopes, start); err != nil {
+				if errors.Is(err, store.ErrArchiveScopePurged) {
+					return errSkipGone
+				}
+				return err
 			}
 		}
 		for _, t := range tenants {
@@ -292,12 +323,13 @@ func (r *Recorder) insert(rw *row, pol Policy, hdr headerCols, reqKey, reqZ []by
 		if err := r.holdBlocks(ctx, tx, rw.call.BlockIDs); err != nil {
 			return err
 		}
-		return r.insertRow(ctx, tx, rw, hdr, scopes, reqKey, reqZ, reqBytes, respZ, respBytes, inZ, stored)
+		return r.insertRow(ctx, tx, rw, start, hdr, scopes, reqKey, reqZ, reqBytes, respZ, respBytes, inZ, stored)
 	})
 }
 
 // errSkipGone: a block the prompt showed no longer exists (a purge deleted
-// it) — the row is not written.
+// it), or an unfiltered purge of a scope of a row without block ids ran
+// after its call began — the row is not written.
 var errSkipGone = errors.New("call archive: a block of the prompt is gone")
 
 // holdBlocks locks the row's blocks against a purge's delete until the
@@ -324,40 +356,47 @@ func (r *Recorder) holdBlocks(ctx context.Context, tx pgx.Tx, ids []string) erro
 	return nil
 }
 
-// tenantsOf is the sorted tenants of scopes; errSkipTenant when a scope has
-// none. It refreshes the early-skip cache.
-func (r *Recorder) tenantsOf(ctx context.Context, tx pgx.Tx, scopes []string) ([]string, error) {
+// tenantsOf is the sorted tenants of scopes and the tenant of each scope,
+// and the reading of the database's clock the statement made; errSkipTenant
+// when a scope has none. It refreshes the early-skip cache.
+func (r *Recorder) tenantsOf(ctx context.Context, tx pgx.Tx, scopes []string) ([]string, map[string]string, clockReading, error) {
+	var rd clockReading
 	rows, err := tx.Query(ctx, tenantsOfSQL, scopes)
 	if err != nil {
-		return nil, err
+		return nil, nil, rd, err
 	}
 	defer rows.Close()
-	seen := map[string]bool{}
+	owner := make(map[string]string, len(scopes))
 	var tenants []string
-	mapped := 0
 	for rows.Next() {
 		var scope, tenant string
-		if err := rows.Scan(&scope, &tenant); err != nil {
-			return nil, err
+		var db time.Time
+		if err := rows.Scan(&scope, &tenant, &db); err != nil {
+			return nil, nil, rd, err
 		}
 		r.tenantOf.Store(scope, tenantSeen{tenant: tenant, at: time.Now()})
-		mapped++
-		if !seen[tenant] {
-			seen[tenant] = true
+		owner[scope] = tenant
+		if !slices.Contains(tenants, tenant) {
 			tenants = append(tenants, tenant)
 		}
+		if db.After(rd.db) {
+			rd.db = db
+		}
 	}
+	// The answer is in: this process's clock now reads at or after the
+	// database's reading.
+	rd.here = r.now()
 	if err := rows.Err(); err != nil {
-		return nil, err
+		return nil, nil, rd, err
 	}
-	if mapped != len(scopes) {
-		return nil, errSkipTenant
+	if len(owner) != len(scopes) {
+		return nil, nil, rd, errSkipTenant
 	}
 	slices.Sort(tenants)
-	return tenants, nil
+	return tenants, owner, rd, nil
 }
 
-func (r *Recorder) insertRow(ctx context.Context, tx pgx.Tx, rw *row, hdr headerCols, scopes []string, reqKey, reqZ []byte, reqBytes int, respZ []byte, respBytes int, inZ []byte, stored int64) error {
+func (r *Recorder) insertRow(ctx context.Context, tx pgx.Tx, rw *row, start time.Time, hdr headerCols, scopes []string, reqKey, reqZ []byte, reqBytes int, respZ []byte, respBytes int, inZ []byte, stored int64) error {
 	c := rw.call
 	var attempt *int16
 	var backend, model *string
@@ -392,7 +431,7 @@ func (r *Recorder) insertRow(ctx context.Context, tx pgx.Tx, rw *row, hdr header
 		nullStr(rw.wire), nullStr(rw.path), backend, model, scopes, nullStr(c.Sensitivity),
 		reqKey, reqZ, int32(min(reqBytes, 1<<31-1)), status, respZ, respSize, rw.complete, //nolint:gosec // G115: clamped
 		jsonOrNull(hdr.response), nullStr(rw.errClass), dur, decode, inZ, c.Nonces, nullStr(r.opts.Version),
-		int32(min(stored, 1<<31-1)), rw.start.UTC(), nullIDs(c.BlockIDs), //nolint:gosec // G115: clamped
+		int32(min(stored, 1<<31-1)), start.UTC(), nullIDs(c.BlockIDs), //nolint:gosec // G115: clamped
 		jsonOrNull(hdr.request), hdr.level, nullIDs(hdr.credential), nullIDs(hdr.withheld))
 	return err
 }

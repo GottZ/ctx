@@ -185,13 +185,19 @@ def test_readme_names_the_reads_outside_the_published_api():
                    "`tools.transcription_common.BUILTIN_STT_PROVIDERS`",
                "from tools.tts_tool import BUILTIN_TTS_PROVIDERS": "`tools.tts_tool.BUILTIN_TTS_PROVIDERS`",
                "from hermes_cli.config_backups import backup_config, list_config_backups":
-                   "`hermes_cli.config_backups.backup_config`"}
+                   "`hermes_cli.config_backups.backup_config`",
+               "from hermes_cli.left_core_migration import LEFT_CORE, feature_in_use":
+                   "`hermes_cli.left_core_migration.feature_in_use`",
+               "from hermes_cli.left_core_migration import retired_platform_keys":
+                   "`hermes_cli.left_core_migration.retired_platform_keys`",
+               "from hermes_cli.left_core_migration import migrate": "`hermes_cli.left_core_migration.migrate`"}
     for statement, named in private.items():
         assert statement in sources, statement
         assert named in section, named
     assert "`hermes_cli.config_backups.list_config_backups`" in section
-    # the count the README gives is the number of names (the install contract test pins the same thirteen)
-    assert "Thirteen names outside Hermes' published plugin API" in section
+    assert "`hermes_cli.left_core_migration.LEFT_CORE`" in section
+    # the count the README gives is the number of names (the install contract test pins the same seventeen)
+    assert "Seventeen names outside Hermes' published plugin API" in section
 
 
 def test_readme_names_every_environment_key_the_plugin_reads():
@@ -234,6 +240,39 @@ def test_readme_says_each_member_has_an_own_session_until_hermes_shares_one():
     text = " ".join((ROOT / "README.md").read_text(encoding="utf-8").split())
     assert "runs each member of a conversation channel in their own session" in text
     assert "`discord.shared_session_channels`" in text
+
+
+def _update_order(text: str) -> tuple[int, int, int, str]:
+    """In ``text`` (whitespace folded, lower case): where it first names ``check-profile``, where it says to fix
+    (from shortly before that on), where it first restarts the gateway after it, and what follows the restart."""
+    low = " ".join(text.split()).lower()
+    check = low.find("check-profile")
+    fix = low.find("fix", max(0, check - 40)) if check >= 0 else -1
+    restart = low.find("restart the gateway", check) if check >= 0 else -1
+    return check, fix, restart, low[restart:restart + 200] if restart >= 0 else ""
+
+
+def test_the_update_order_has_member_profiles_pass_their_check_before_the_restart():
+    """The review bot on PR #714 at 280af5c4: the gateway's start acts on some of what a finding names (Hermes installs
+    a feature that left its core, such as Spotify for ``platform_toolsets.discord: [spotify]``, into a member profile
+    that uses it, before an apply can refuse the profile). Every text that gives the order after an update says to
+    check each member profile, fix what it finds and check again, before the restart; the apply after the restart
+    stays. Red before: the README checked and restarted, the changelog, the apply's note and the gateway's log line
+    restarted first."""
+    from dsp.managed import apply as apply_mod
+
+    changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+    texts = {
+        "README Install": _readme_section("Install"),
+        "README Upgrading from 4.2.3": _readme_section("Upgrading from 4.2.3"),
+        "CHANGELOG 4.2.4": changelog[changelog.index("## 4.2.4"):changelog.index("\n## ", changelog.index("## 4.2.4"))],
+        "the apply's note": apply_mod.version_note("4.2.4", "4.2.5"),
+        "the gateway's log line": (ROOT / "dsp" / "managed" / "withdraw.py").read_text(encoding="utf-8"),
+    }
+    for name, text in texts.items():
+        check, fix, restart, after = _update_order(text)
+        assert 0 <= check < restart and 0 <= fix < restart, (name, check, fix, restart)
+        assert "then apply" in after, (name, after)                   # the apply after the restart stays
 
 
 def test_readme_links_nothing_above_the_plugin_directory():

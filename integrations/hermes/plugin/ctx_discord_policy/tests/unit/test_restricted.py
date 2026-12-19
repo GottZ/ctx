@@ -1176,7 +1176,7 @@ def test_the_operator_allows_an_env_name_never_a_locked_one(world, classified):
 def test_an_unreadable_env_is_a_problem(world):
     (world.home("members") / ".env").mkdir()
     result = check(world)
-    assert any(".env cannot be read" in p for p in result.problems), result.problems
+    assert any(".env is a folder, not a regular file" in p for p in result.problems), result.problems
 
 
 def test_without_hermes_reader_an_env_cannot_be_read_and_the_profile_fails(world, monkeypatch):
@@ -1402,7 +1402,7 @@ def test_a_head_that_is_not_utf8_fails_the_profile_and_never_stops_the_apply(wor
 
 @pytest.mark.parametrize("how", SPOILS)
 @pytest.mark.parametrize("where, needle", [(("gateway.json",), "gateway.json"), (("cron", "jobs.json"), "jobs.json"),
-                                           ((".env",), ".env cannot be read")])
+                                           ((".env",), ".env")])
 def test_a_file_of_the_home_that_cannot_be_read_is_a_finding_never_an_error(world, monkeypatch, how, where, needle):
     """``gateway.json``, ``cron/jobs.json`` and ``.env`` that are not a readable small file (a folder, a FIFO, larger
     than the plugin reads, behind a folder it may not search): the check names the file and returns (red before: a
@@ -1487,3 +1487,701 @@ def test_a_member_config_that_cannot_be_looked_at_leaves_the_profile_unprepared_
     report = apply(wanted, root=world.root, now=world.now)
     assert report.admitted == [] and ROLE not in (world.read("default").get("discord") or {}).get("allowed_roles", [])
     assert not report.checks["members"].ok
+
+
+# ── 4.2.4: what the running Hermes takes as a platform's .env, and features that left its core ───────────────
+
+def test_an_env_name_hermes_takes_as_a_platforms_is_locked_whatever_its_own_list_files_it_under(world, classified,
+                                                                                                monkeypatch):
+    """``hermes_api.platform_env_names``: the names a platform plugin's manifest or registry entry, a left-core row
+    with a platform or a default catalog platform declares (``RAFT_PROFILE`` is a ``setting`` in Hermes' list and
+    switches Raft on). The check and the operator's list read them the same way."""
+    monkeypatch.setattr(hermes_api, "platform_env_names", lambda: frozenset({"XMPP_JID", "TAVILY_API_KEY"}),
+                        raising=False)
+    _dotenv(world, "XMPP_JID=me@example.invalid\nTAVILY_API_KEY=k\nSOME_NEW_NAME=x\n")
+    result = check(world, unlocked=["env:XMPP_JID", "env:TAVILY_API_KEY", "env:SOME_NEW_NAME"])
+    assert [(f.path, f.kind) for f in result.findings] == [("env:TAVILY_API_KEY", "locked"),
+                                                           ("env:XMPP_JID", "locked")], result.problems
+    from dsp import config
+
+    keys = config.split_keys(["env:XMPP_JID", "env:SOME_NEW_NAME"])
+    assert keys.entries == ("env:SOME_NEW_NAME",) and "locked" in keys.ignored[0][1], keys
+
+
+@pytest.mark.parametrize("found, needle", [
+    ([("camofox", "Camofox browser backend")], "browser.cloud_provider: camofox"),
+    ([("spotify", "Spotify")], "auth.json"),
+    ([("google", "Google (Gemini & Google AI Ultra)")], "set model.provider"),
+    ([("someone-new", "Something New")], "'someone-new' plugin"),
+])
+def test_a_feature_that_left_hermes_core_whose_plugin_hermes_would_install_is_a_problem(world, monkeypatch, found,
+                                                                                        needle):
+    """``hermes_api.left_core_installs``: Hermes' own reading of the home (``feature_in_use`` of each left-core row)
+    where its records do not rule the install out. For such a feature Hermes installs its plugin into the home by
+    itself at the next agent or gateway start. The finding names what selects it and, for a Google key Hermes picks by
+    itself, the remedy (``model.provider``)."""
+    assert check(world).ok
+    monkeypatch.setattr(hermes_api, "left_core_installs", lambda home: found)
+    result = check(world)
+    assert not result.ok and any(needle in p for p in result.problems), result.problems
+
+
+def _left_core_modules(monkeypatch, *, installer: str = "1.0", config: dict | None = None):
+    """A stand-in for Hermes' ``hermes_cli.left_core_migration`` (``installer``: "1.0", a package whose ``migrate``
+    module's ``_pending`` reads both install records and the stamp; "0.23.2", one module whose ``_pending`` does not
+    read the default installer's record; "other", a package whose ``_pending`` refers to neither) with four rows Hermes
+    counts as used, and the home's config.yaml as ``_read_config`` reads it."""
+    rows = (types.SimpleNamespace(plugin="camofox", label="Camofox", left_at=52),
+            types.SimpleNamespace(plugin="google", label="Google", left_at=0),
+            types.SimpleNamespace(plugin="spotify", label="Spotify", left_at=0),
+            types.SimpleNamespace(plugin="dingtalk", label="DingTalk", left_at=55))
+    package = types.ModuleType("hermes_cli.left_core_migration")
+    package.LEFT_CORE = rows
+    package.feature_in_use = lambda row, home, process_env=False: not process_env
+    migrate = package if installer == "0.23.2" else types.ModuleType("hermes_cli.left_core_migration.migrate")
+    if installer != "0.23.2":
+        package.__path__ = []                                   # a package; 0.23.2's one module has no submodule
+    migrate._INSTALLED_KEY = "_left_core_installed"
+    migrate._DEFAULT_INSTALLED_KEY = "_default_plugins_installed"
+    migrate._read_config = lambda home: dict(config or {})
+    migrate._marked = lambda cfg, key, feature: isinstance(cfg.get(key), list) and feature.plugin in cfg[key]
+    migrate._predates_split = lambda home, feature: not feature.left_at or \
+        int((config or {}).get("_config_version", 0)) < feature.left_at
+
+    # Only the names each _pending's code refers to matter (never called here).
+    def pending_1_0(home, *, say):
+        return [_marked, _INSTALLED_KEY, _DEFAULT_INSTALLED_KEY, _predates_split, _read_config]  # noqa: F821
+
+    def pending_0_23_2(home, *, say):
+        return [_marked, _INSTALLED_KEY, _predates_split, _read_config]  # noqa: F821
+
+    def pending_other(home, *, say):
+        return [_decide]  # noqa: F821
+    migrate._pending = {"1.0": pending_1_0, "0.23.2": pending_0_23_2, "other": pending_other}[installer]
+    hermes = types.ModuleType("hermes_cli")
+    hermes.__path__ = []
+    monkeypatch.setitem(sys.modules, "hermes_cli", hermes)
+    monkeypatch.setitem(sys.modules, "hermes_cli.left_core_migration", package)
+    if installer != "0.23.2":
+        monkeypatch.setitem(sys.modules, "hermes_cli.left_core_migration.migrate", migrate)
+    else:
+        monkeypatch.delitem(sys.modules, "hermes_cli.left_core_migration.migrate", raising=False)
+    return migrate
+
+
+@pytest.mark.parametrize("installer, config, expected", [
+    # nothing recorded, stamped below camofox's left_at: Hermes installs every plugin, DingTalk (a Labs row) too
+    ("1.0", {"_config_version": 51}, ["camofox", "dingtalk", "google", "spotify"]),
+    # stamped at or above left_at: camofox and DingTalk never ran in core in this home, Hermes installs neither
+    ("1.0", {"_config_version": 59}, ["google", "spotify"]),
+    # Hermes' default installer recorded google, its left-core installer spotify: each is installed once at most
+    ("1.0", {"_config_version": 59, "_default_plugins_installed": ["google"], "_left_core_installed": ["spotify"]},
+     []),
+    # 0.23.2's installer does not read the default installer's record: google stays
+    ("0.23.2", {"_config_version": 59, "_default_plugins_installed": ["google"], "_left_core_installed": ["spotify"]},
+     ["google"]),
+    # an installer whose code refers to none of the records: nothing is ruled out
+    ("other", {"_config_version": 59, "_default_plugins_installed": ["google"], "_left_core_installed": ["spotify"]},
+     ["camofox", "dingtalk", "google", "spotify"]),
+])
+def test_hermes_left_core_installs_leave_out_what_hermes_own_records_rule_out(monkeypatch, tmp_path, installer,
+                                                                              config, expected):
+    """``hermes_api.left_core_installs``: a row Hermes counts as used is left out only where Hermes' installer
+    (``migrate._pending``) would not install it by the home's config.yaml: marked installed once by either installer,
+    or a home that never ran the feature in core (``_predates_split`` false). A record counts only where ``_pending``'s
+    code refers to it (red before: every row Hermes counts as used was a finding, as in the Google key case of PR
+    #714's review)."""
+    _left_core_modules(monkeypatch, installer=installer, config=config)
+    assert [plugin for plugin, _label in hermes_api.left_core_installs(tmp_path)] == expected
+
+
+@pytest.mark.parametrize("break_it", ["predates_raises", "marked_not_bool", "predates_not_bool", "read_config_missing",
+                                      "read_config_raises", "config_not_a_mapping", "pending_missing"])
+def test_hermes_records_that_cannot_be_read_as_its_installer_reads_them_rule_nothing_out(monkeypatch, tmp_path,
+                                                                                        break_it):
+    """A name missing, a call that raises or answers other than True/False: the row stays a finding (fail closed)."""
+    migrate = _left_core_modules(monkeypatch, config={"_config_version": 59, "_default_plugins_installed": ["google"],
+                                                      "_left_core_installed": ["spotify"]})
+
+    def raises(*_args, **_kwargs):
+        raise RuntimeError("unreadable")
+    if break_it == "predates_raises":
+        migrate._predates_split = raises
+        expected = ["camofox", "dingtalk"]
+    elif break_it == "marked_not_bool":
+        migrate._marked = lambda cfg, key, feature: "yes"
+        expected = ["camofox", "google", "spotify", "dingtalk"]
+        migrate._predates_split = lambda home, feature: True
+    elif break_it == "predates_not_bool":
+        migrate._predates_split = lambda home, feature: 0
+        expected = ["camofox", "dingtalk"]
+    elif break_it == "read_config_missing":
+        del migrate._read_config
+        expected = ["camofox", "google", "spotify", "dingtalk"]
+    elif break_it == "read_config_raises":
+        migrate._read_config = raises
+        expected = ["camofox", "google", "spotify", "dingtalk"]
+    elif break_it == "config_not_a_mapping":
+        migrate._read_config = lambda home: ["google"]
+        expected = ["camofox", "google", "spotify", "dingtalk"]
+    else:
+        del migrate._pending
+        expected = ["camofox", "google", "spotify", "dingtalk"]
+    assert sorted(p for p, _ in hermes_api.left_core_installs(tmp_path)) == sorted(expected)
+
+
+def _left_core_module(monkeypatch):
+    module = types.ModuleType("hermes_cli.left_core_migration")
+    module.LEFT_CORE = (types.SimpleNamespace(plugin="camofox", label="Camofox"),
+                        types.SimpleNamespace(plugin="spotify", label="Spotify"))
+    module.feature_in_use = lambda row, home, process_env=False: row.plugin == "camofox" and not process_env
+    package = types.ModuleType("hermes_cli")
+    package.__path__ = []
+    monkeypatch.setitem(sys.modules, "hermes_cli", sys.modules.get("hermes_cli") or package)
+    monkeypatch.setitem(sys.modules, "hermes_cli.left_core_migration", module)
+    return module
+
+
+def _unknown(home) -> hermes_api.LeftCoreUnknown:
+    with pytest.raises(hermes_api.LeftCoreUnknown) as caught:
+        hermes_api.left_core_installs(home)
+    return caught.value
+
+
+def test_hermes_left_core_reading_that_fails_is_unknown_not_unused_and_says_why(monkeypatch, tmp_path):
+    """``hermes_api.left_core_installs``: the rows Hermes counts as used, ``[]`` where this Hermes has no left-core
+    mechanism, and :class:`LeftCoreUnknown` where it has one and cannot answer: ``api`` for a name it lacks, a
+    predicate of another signature, a row without its fields; not for a predicate that raises reading the home."""
+    module = _left_core_module(monkeypatch)
+    assert hermes_api.left_core_installs(tmp_path) == [("camofox", "Camofox")]
+
+    def fails(row, home, process_env=False):
+        raise RuntimeError("unreadable")
+    module.feature_in_use = fails
+    assert not _unknown(tmp_path).api and isinstance(_unknown(tmp_path).cause, RuntimeError)
+    module.feature_in_use = lambda row, home: True                               # another signature
+    assert _unknown(tmp_path).api
+    module.feature_in_use = lambda row, home, process_env=False: True
+    module.LEFT_CORE = (types.SimpleNamespace(label="no plugin field"),)          # a row of another shape
+    assert _unknown(tmp_path).api
+    del module.feature_in_use                                                     # the module without the name
+    assert _unknown(tmp_path).api and isinstance(_unknown(tmp_path).cause, ImportError)
+    monkeypatch.setitem(sys.modules, "hermes_cli.left_core_migration", None)        # no such module
+    assert hermes_api.left_core_installs(tmp_path) == []
+
+
+@pytest.mark.parametrize("break_it, needle", [
+    ("missing_name", "does not fit this version of the plugin (ImportError"),
+    ("other_signature", "does not fit this version of the plugin (TypeError"),
+    ("predicate_raises", "failed reading the profile's home (OSError"),
+])
+def test_a_left_core_migration_that_cannot_answer_is_a_finding_that_names_the_cause_and_is_logged_once(
+        monkeypatch, tmp_path, caplog, break_it, needle):
+    """N1 of PR #714's review: the finding tells a Hermes whose API does not fit this plugin version from one that
+    failed reading the home, and the exception is logged with its traceback once per process and cause, not at every
+    check (red before: one text for both, "failed to read the home", and nothing logged)."""
+    import logging
+
+    module = _left_core_module(monkeypatch)
+    if break_it == "missing_name":
+        del module.feature_in_use
+    elif break_it == "other_signature":
+        module.feature_in_use = lambda row, home: True
+    else:
+        calls = []
+
+        def fails(row, home, process_env=False):            # its message changes from call to call
+            calls.append(1)
+            raise OSError(f"permission denied ({len(calls)})")
+        module.feature_in_use = fails
+    monkeypatch.setattr(restricted, "_LEFT_CORE_LOGGED", set(), raising=False)
+    caplog.set_level(logging.ERROR, logger="ctx_discord_policy")
+    for _ in range(3):                                                           # three checks
+        problems = restricted.left_core_problems(tmp_path)
+        assert len(problems) == 1 and needle in problems[0], problems
+        assert "cannot say whether it installs a plugin" in problems[0]
+    logged = [r for r in caplog.records if "left-core migration cannot say" in r.getMessage()]
+    assert len(logged) == 1 and logged[0].exc_info is not None, logged
+
+
+def test_a_shipped_platform_plugin_with_a_plugin_yml_manifest_counts_in_every_reader_as_hermes_reads_it(monkeypatch,
+                                                                                                        tmp_path):
+    """Hermes takes ``plugin.yaml``, else ``plugin.yml`` (``hermes_cli/plugins_discovery.py``,
+    ``gateway/config.py:Platform._scan_bundled_plugin_platforms``, ``hermes_cli/config.py:_platform_manifest_paths``,
+    0.23.2 to main): a platform plugin whose manifest is ``plugin.yml`` gives its platform name, its manifest name and
+    the ``.env`` names it declares (locked like every platform's) in each of the three readers, and with both files
+    there ``plugin.yaml`` is the one read. Red before: ``platform_env_names`` and ``bundled_platform_plugins`` read
+    ``plugin.yaml`` only, so ``XMPP_HOST`` was not locked and an ``env:XMPP_HOST`` entry let it through."""
+    platforms = tmp_path / "plugins" / "platforms"
+    for folder, files in (("xmpp", {"plugin.yml": "name: xmpp-platform\nrequires_env: [XMPP_JID]\n"
+                                                  "optional_env:\n  - name: XMPP_HOST\n"}),
+                          ("both", {"plugin.yaml": "name: both-platform\nrequires_env: [BOTH_YAML_KEY]\n",
+                                    "plugin.yml": "name: both-other\nrequires_env: [BOTH_YML_KEY]\n"}),
+                          ("odd", {"plugin.yml": "name: odd-platform\nrequires_env: [ODD_KEY]\n"})):
+        (platforms / folder).mkdir(parents=True)
+        (platforms / folder / "__init__.py").write_text("", encoding="utf-8")
+        for name, text in files.items():
+            (platforms / folder / name).write_text(text, encoding="utf-8")
+    # plugin.yaml a folder beside a plugin.yml: Hermes finds the plugin and its platform by the folder that exists
+    # (and reads no name from it), but takes the declared .env names from the first regular file, plugin.yml
+    (platforms / "odd" / "plugin.yaml").mkdir()
+    monkeypatch.setattr(hermes_api, "project_root", lambda: tmp_path)
+    assert hermes_api.bundled_platforms() == (frozenset({"xmpp", "both", "odd"}),
+                                              {"xmpp-platform": "xmpp", "both-platform": "both"})
+    assert hermes_api.platform_env_names() == {"XMPP_JID", "XMPP_HOST", "BOTH_YAML_KEY", "ODD_KEY"}
+    assert restricted.bundled_platform_plugins() == {"platforms/xmpp", "xmpp-platform", "platforms/both",
+                                                     "both-platform"}
+    from dsp.managed import allowed
+
+    context = allowed.EnvContext(*restricted.env_categories())
+    found = allowed.env_findings({"XMPP_HOST": "x"}, context=context, unlocked=["env:XMPP_HOST"])
+    assert [(f.path, f.kind) for f in found] == [("env:XMPP_HOST", allowed.LOCKED)], found
+    assert hermes_api.plugin_manifest(platforms / "xmpp") == platforms / "xmpp" / "plugin.yml"
+    assert hermes_api.plugin_manifest(platforms / "both") == platforms / "both" / "plugin.yaml"
+    assert hermes_api.plugin_manifest(platforms / "odd") == platforms / "odd" / "plugin.yaml"
+    assert hermes_api.plugin_manifest(platforms / "odd", regular=True) == platforms / "odd" / "plugin.yml"
+
+
+def test_hermes_platform_names_take_the_shipped_platform_plugins_by_folder_and_manifest_name(monkeypatch, tmp_path):
+    """``hermes_api.platform_names``: ``Platform``'s members and every folder of ``plugins/platforms`` with an
+    ``__init__.py`` and a manifest, by its name and by the manifest's ``name:`` (as ``Platform._missing_`` takes
+    them); lower case."""
+    import enum
+    import types
+
+    for folder, name in (("irc", "irc-platform"), ("Teams", "teams")):
+        (tmp_path / "plugins" / "platforms" / folder).mkdir(parents=True)
+        (tmp_path / "plugins" / "platforms" / folder / "__init__.py").write_text("", encoding="utf-8")
+        (tmp_path / "plugins" / "platforms" / folder / "plugin.yaml").write_text(
+            f"name: {name}\nrequires_env:\n  - name: {folder.upper()}_TOKEN\noptional_env: [{folder.upper()}_HOST]\n",
+            encoding="utf-8")
+    (tmp_path / "plugins" / "platforms" / "half").mkdir()                          # no __init__.py: none
+    (tmp_path / "plugins" / "platforms" / "half" / "plugin.yaml").write_text("name: half-platform\n",
+                                                                            encoding="utf-8")
+    catalog = tmp_path / "plugin-catalog"
+    catalog.mkdir()
+    (catalog / "chatbot.yaml").write_text("name: chatbot\ncategory: platform\ndefault: '>=1.0.0'\ntier: official\n"
+                                          "capabilities:\n  requires_env:\n    - CHATBOT_KEY\n", encoding="utf-8")
+    (catalog / "other.yaml").write_text("name: other\ncategory: platform\ncapabilities:\n  requires_env: [OTHER_KEY]\n",
+                                        encoding="utf-8")                        # not a default: never installed
+    monkeypatch.setattr(hermes_api, "project_root", lambda: tmp_path)
+    assert hermes_api.bundled_platforms() == (frozenset({"irc", "teams"}), {"irc-platform": "irc"})
+    assert hermes_api.platform_env_names() == {"IRC_TOKEN", "IRC_HOST", "TEAMS_TOKEN", "TEAMS_HOST", "CHATBOT_KEY"}
+
+    platform = enum.Enum("Platform", {"DISCORD": "discord", "LOCAL": "local"})
+    package = types.ModuleType("gateway")
+    package.__path__ = []
+    config_module = types.ModuleType("gateway.config")
+    config_module.Platform = platform
+    monkeypatch.setitem(sys.modules, "gateway", package)
+    monkeypatch.setitem(sys.modules, "gateway.config", config_module)
+    monkeypatch.setitem(sys.modules, "gateway.platform_registry", None)
+    assert hermes_api.platform_names() == {"discord", "local", "irc", "teams", "irc-platform"}
+    registry_module = types.ModuleType("gateway.platform_registry")             # a name a loaded plugin registered
+    registry_module.platform_registry = types.SimpleNamespace(registered_names=lambda: {"XMPP"},
+                                                              required_env_names=lambda: {"XMPP_JID"})
+    monkeypatch.setitem(sys.modules, "gateway.platform_registry", registry_module)
+    assert hermes_api.platform_names() == {"discord", "local", "irc", "teams", "irc-platform", "xmpp"}
+    assert "XMPP_JID" in hermes_api.platform_env_names()
+
+
+def test_a_catalog_entry_rewritten_in_place_is_read_again(monkeypatch, tmp_path):
+    """W4-NERF's point 4 on PR #714: the names of Hermes' default catalog platforms were read again only when the
+    catalog folder's modification time changed, which a file rewritten in place does not change (an operator's edit;
+    Hermes' own reader keys each file by its signature, ``hermes_cli/plugin_catalog.py:_read_yaml``). Each file is
+    keyed by its own signature now: an entry made a default in place, with the folder's and the file's modification
+    time put back, is seen at the next call (red before: the old answer stayed)."""
+    catalog = tmp_path / "plugin-catalog"
+    catalog.mkdir()
+    entry = catalog / "chatbot.yaml"
+    entry.write_text("name: chatbot\ncategory: platform\ndefault: no\ntier: official\ncapabilities:\n"
+                     "  requires_env: [CHAT_KEY]\n", encoding="utf-8")
+    (catalog / "other.yaml").write_text("name: other\ncategory: tools\n", encoding="utf-8")
+    monkeypatch.setattr(hermes_api, "project_root", lambda: tmp_path)
+    assert "CHAT_KEY" not in hermes_api.platform_env_names()                        # no default: never installed
+    folder, file = catalog.stat(), entry.stat()
+    with entry.open("r+", encoding="utf-8") as f:                                   # in place: same inode
+        f.write("name: chatbot\ncategory: platform\ndefault: on\ntier: official\ncapabilities:\n"
+                "  requires_env: [CHAT_KEY]\n")
+    os.utime(entry, ns=(file.st_atime_ns, file.st_mtime_ns))
+    os.utime(catalog, ns=(folder.st_atime_ns, folder.st_mtime_ns))
+    now = entry.stat()                                        # only the change time tells the files apart
+    assert catalog.stat().st_mtime_ns == folder.st_mtime_ns
+    assert (now.st_ino, now.st_size, now.st_mtime_ns) == (file.st_ino, file.st_size, file.st_mtime_ns)
+    assert "CHAT_KEY" in hermes_api.platform_env_names()
+    entry.unlink()                                                                  # gone: its names go too
+    assert "CHAT_KEY" not in hermes_api.platform_env_names()
+
+
+# The review bot's point 1 on PR #714 at 118a66f9: Hermes parses a catalog entry, then reads its category
+# (``plugin_catalog.load_catalog``, ``entry_from_mapping``); the plugin decided on a line of the raw text first. Every
+# spelling below is a platform default with CATALOG_KEY to Hermes (the contract test asks Hermes' own loader).
+CATALOG_SPELLINGS = {
+    "quoted_key": '"category": platform\n',
+    "single_quoted_key_and_value": "'category': 'platform'\n",
+    "space_before_colon": "category : platform\n",
+    "flow_mapping": None,                                       # the whole entry as one flow mapping
+    "anchor_and_alias": "kind_of: &kind platform\ncategory: *kind\n",
+    "hex_escape": 'category: "plat\\x66orm"\n',
+    "unicode_escape": 'category: "\\u0070latform"\n',
+    "escaped_line_break": 'category: "plat\\\n  form"\n',
+    "complex_key": "? category\n: platform\n",
+    "merge_key": "<<: {category: platform}\n",
+    "byte_order_mark_first_line": "\ufeffcategory: platform\n",
+}
+
+
+def _catalog_entry(spelling: str) -> str:
+    body = ("name: chatbot\nrepo: https://example.invalid/chatbot\nsha: " + "a" * 40 + "\ntier: official\n"
+            "default: true\ncapabilities:\n  requires_env: [CATALOG_KEY]\n")
+    if spelling == "flow_mapping":
+        return ("{name: chatbot, repo: 'https://example.invalid/chatbot', sha: " + "a" * 40 + ", tier: official, "
+                "category: platform, default: true, capabilities: {requires_env: [CATALOG_KEY]}}\n")
+    text = CATALOG_SPELLINGS[spelling]
+    return text + body if text.startswith("\ufeff") else body + text
+
+
+@pytest.mark.parametrize("spelling", sorted(CATALOG_SPELLINGS))
+def test_a_catalog_platform_default_is_read_from_the_parsed_entry_whatever_its_yaml_spelling(monkeypatch, tmp_path,
+                                                                                            spelling):
+    """Hermes reads the category from the parsed mapping, so ``"category": platform`` (or a flow mapping, an alias, an
+    escape, a merge key) is a platform default whose ``.env`` names the gateway installs it for; they are locked, also
+    where an ``env:`` entry allows them. Red before: a line ``category: platform`` was looked for in the raw text, the
+    entry was never parsed, and ``env:CATALOG_KEY`` let the name through."""
+    catalog = tmp_path / "plugin-catalog"
+    catalog.mkdir()
+    (catalog / "chatbot.yaml").write_text(_catalog_entry(spelling), encoding="utf-8")
+    monkeypatch.setattr(hermes_api, "project_root", lambda: tmp_path)
+    assert "CATALOG_KEY" in hermes_api.platform_env_names()
+    from dsp.managed import allowed
+
+    context = allowed.EnvContext(*restricted.env_categories())
+    found = allowed.env_findings({"CATALOG_KEY": "x"}, context=context, unlocked=["env:CATALOG_KEY"])
+    assert [(f.path, f.kind) for f in found] == [("env:CATALOG_KEY", allowed.LOCKED)], found
+
+
+@pytest.mark.parametrize("category", ["platforms", "Platform", " platform", "platform-x", "[platform]"])
+def test_a_catalog_entry_hermes_does_not_read_as_a_platform_contributes_no_names(monkeypatch, tmp_path, category):
+    """The category as Hermes compares it: exactly ``platform`` (``entry_from_mapping`` takes ``str(category or
+    "desktop")`` and drops an entry whose category is no catalog category)."""
+    catalog = tmp_path / "plugin-catalog"
+    catalog.mkdir()
+    entry = _catalog_entry("quoted_key").replace('"category": platform', f'"category": {json.dumps(category)}')
+    (catalog / "chatbot.yaml").write_text(entry, encoding="utf-8")
+    monkeypatch.setattr(hermes_api, "project_root", lambda: tmp_path)
+    assert "CATALOG_KEY" not in hermes_api.platform_env_names()
+
+
+def test_a_catalog_entry_names_its_env_as_hermes_lists_them(monkeypatch, tmp_path):
+    """``capabilities.requires_env`` as Hermes' ``_str_list`` reads it: every text or number, as text (each also
+    stripped); a mapping or a list in it names nothing."""
+    catalog = tmp_path / "plugin-catalog"
+    catalog.mkdir()
+    (catalog / "chatbot.yaml").write_text(
+        _catalog_entry("quoted_key").replace("[CATALOG_KEY]", "[CATALOG_KEY, ' SPACED_KEY ', 7, {a: b}, [c]]"),
+        encoding="utf-8")
+    monkeypatch.setattr(hermes_api, "project_root", lambda: tmp_path)
+    names = hermes_api.platform_env_names()
+    assert {"CATALOG_KEY", " SPACED_KEY ", "SPACED_KEY", "7"} <= names
+    assert not {"a", "b", "c"} & names
+
+
+def test_a_shipped_platform_plugin_is_named_by_its_parsed_manifest(monkeypatch, tmp_path):
+    """The names under which a member profile may enable a platform adapter Hermes ships: its key and its manifest's
+    ``name`` as Hermes parses the manifest (``parse_manifest_file``: ``data.get("name", <folder>)``), whatever the YAML
+    spelling. Red before: a line starting with ``name:`` was looked for in the raw text, so a quoted key, a flow
+    mapping or an escape gave no name (or the text of a line Hermes does not read as the name)."""
+    platforms = tmp_path / "plugins" / "platforms"
+    for folder, text in (("quoted", '"name": quoted-platform\nkind: platform\n'),
+                         ("flow", "{name: flow-platform, kind: platform}\n"),
+                         ("escaped", 'name: "esc\\x61ped-platform"\n'),
+                         ("nameless", "kind: platform\n"),
+                         ("indented", "kind: platform\nlabels:\nname: indented-platform\n"),
+                         ("two_documents", "name: first-platform\n---\nname: second-platform\n")):
+        (platforms / folder).mkdir(parents=True)
+        (platforms / folder / "plugin.yaml").write_text(text, encoding="utf-8")
+    monkeypatch.setattr(hermes_api, "project_root", lambda: tmp_path)
+    assert restricted.bundled_platform_plugins() == {
+        "platforms/quoted", "quoted-platform", "platforms/flow", "flow-platform", "platforms/escaped",
+        "escaped-platform", "platforms/nameless", "nameless", "platforms/indented", "indented-platform"}
+
+
+# The review bot's point 2 on PR #714 at 118a66f9: Hermes makes a catalog entry a default only for the boolean ``true``
+# or a version spec (``plugin_catalog._default_here``, 1.0.4 to main), and only in a tier it installs defaults of; the
+# check locked the names of every entry with a truthy ``default``. A spec counts whatever the running version: Hermes
+# judges the spec of the catalog it reads (live, or its cached copy), which the plugin does not read.
+DEFAULT_CASES = [
+    # default as written in YAML, tier, whether the check counts the entry as a default
+    ("true", "official", True),
+    ("true", "verified", True),
+    ("true", "community", False),
+    ("true", None, False),                                             # no tier is "community"
+    ("1", "official", False),
+    ("'true'", "official", False),
+    ("yes", "official", True),                                         # YAML 1.1: the boolean true
+    ("'yes please'", "official", False),
+    ("'>=0.24.0'", "official", True),
+    ("'>=99.0'", "official", True),                                    # whatever the running version
+    ("'<1.0.0'", "official", True),
+    ("'>=1.0.0,<1.0.5'", "official", True),
+    ("'>=1.0.0,'", "official", False),                                 # an empty clause: not the spec form
+    ("'1.0.0'", "official", False),                                    # no operator: not the spec form
+    ("'>= 1.0.4rc1'", "official", False),                              # a suffix: not the spec form
+    ("false", "official", False),
+    ("null", "official", False),
+]
+
+
+@pytest.mark.parametrize("default, tier, expected", DEFAULT_CASES, ids=[f"{d}-{t}" for d, t, _e in DEFAULT_CASES])
+def test_a_catalog_platform_entry_counts_as_a_default_as_hermes_reads_one(monkeypatch, tmp_path, default, tier,
+                                                                         expected):
+    """Only an entry whose ``default`` Hermes reads as a default (the boolean ``true``, or a version spec in its form)
+    in tier official or verified has its ``.env`` names locked; a spec whatever the running version. Red before:
+    every truthy ``default`` counted, in any tier (``1``, ``"true"``, a community entry)."""
+    catalog = tmp_path / "plugin-catalog"
+    catalog.mkdir()
+    (catalog / "chatbot.yaml").write_text(
+        f"name: chatbot\ncategory: platform\ndefault: {default}\n" + (f"tier: {tier}\n" if tier else "")
+        + "capabilities:\n  requires_env: [CATALOG_KEY]\n", encoding="utf-8")
+    assert ("CATALOG_KEY" in hermes_api._catalog_platform_default_env(catalog)) is expected
+
+
+@pytest.mark.parametrize("entry, counts", [
+    ("tier: official\ndefault: '>=99.0'\ncategory: platform\n", True),      # some release: the home may hold it
+    ("tier: official\ndefault: 1\ncategory: platform\n", False),
+    ("tier: official\ndefault: 'true'\ncategory: platform\n", False),
+    ("tier: ' official'\ndefault: true\ncategory: platform\n", False),
+    ("tier: official\ndefault: true\ncategory: ' platform'\n", False),       # no category of Hermes': dropped
+    ("tier: official\ndefault: true\n", True),                              # no category: desktop
+])
+def test_a_default_of_hermes_catalog_is_one_hermes_reads_as_a_default_on_some_release(world, tmp_path, monkeypatch,
+                                                                                      entry, counts):
+    """``catalog_default`` (which default plugins a member profile's plugins folder may hold): ``default`` as Hermes'
+    ``_default_here`` reads it on some release (``true`` or a version spec; the version is not judged, a home may
+    hold what an earlier release installed), tier and category compared as Hermes compares them, an entry whose
+    category is none of Hermes' dropped as Hermes drops it. Red before: any text or truthy ``default`` and a stripped
+    tier counted, and a stripped category made a quiet platform."""
+    project = tmp_path / "hermes-src"
+    (project / "plugin-catalog").mkdir(parents=True)
+    (project / "plugin-catalog" / "qqbot.yaml").write_text(f"name: qqbot\nrepo: {CATALOG_REPO}\n{entry}",
+                                                           encoding="utf-8")
+    monkeypatch.setattr(hermes_api, "project_root", lambda: project)
+    found = restricted.catalog_default("qqbot")
+    assert (found is not None) is counts, found
+
+
+def test_a_platform_adapter_hermes_ships_outside_its_project_folder_may_be_enabled(world, tmp_path, monkeypatch):
+    """The review bot's point 3 on PR #714 at 118a66f9: Hermes finds its shipped plugins in ``HERMES_BUNDLED_PLUGINS``
+    where that is set (a Nix wrapper, a packaged install), outside its project folder. The adapters a member profile
+    may enable are read there too, as Hermes' platform names and ``.env`` names already were; so is the file the
+    ``ambient_silence`` probe looks for. Red before: ``bundled_platform_plugins`` and the probe read
+    ``<project>/plugins`` only, and a member profile that enables a shipped adapter failed its check."""
+    from dsp import capabilities
+
+    project = tmp_path / "hermes-src"
+    (project / "plugins" / "platforms").mkdir(parents=True)                      # the project's own folder: empty
+    bundled = tmp_path / "store" / "plugins"
+    (bundled / "platforms" / "xmpp").mkdir(parents=True)
+    (bundled / "platforms" / "xmpp" / "__init__.py").write_text("", encoding="utf-8")
+    (bundled / "platforms" / "xmpp" / "plugin.yaml").write_text("name: xmpp-platform\nkind: platform\n",
+                                                                 encoding="utf-8")
+    (bundled / "platforms" / "discord").mkdir(parents=True)
+    (bundled / "platforms" / "discord" / "reply_policy.py").write_text("", encoding="utf-8")
+    monkeypatch.setattr(hermes_api, "project_root", lambda: project)
+    monkeypatch.setenv("HERMES_BUNDLED_PLUGINS", str(bundled))
+    assert restricted.bundled_platform_plugins() == {"platforms/xmpp", "xmpp-platform"}
+    assert capabilities.probe().ambient_silence is True
+    assert check(world).ok
+    config = world.read("members")
+    config["plugins"]["enabled"] = [*config["plugins"]["enabled"], "xmpp-platform", "platforms/xmpp"]
+    world.write("members", config)
+    result = check(world)
+    assert result.ok, result.problems
+
+
+# The review bot's open question on PR #714 at 118a66f9: Hermes' left-core reading opens files of the member
+# profile's home without looking at what they are; a FIFO without a writer stalled it, and the member-profile check
+# with it (executed on Hermes 1.0.5 for .env, auth.json, config.yaml, gateway.json and cron/jobs.json).
+LEFT_CORE_FILES = [".env", "auth.json", "config.yaml", "gateway.json", "cron/jobs.json", "weixin/accounts/acc.json"]
+
+
+@pytest.mark.parametrize("name", LEFT_CORE_FILES)
+def test_a_file_hermes_left_core_reading_opens_that_is_a_fifo_is_a_finding_and_hermes_is_not_asked(monkeypatch,
+                                                                                                 tmp_path, name):
+    """Before Hermes' predicates read the home, every file they open is looked at (``os.stat``, a link followed): one
+    that is a FIFO is a finding that names it, and Hermes is not asked. Red before: Hermes' predicate was called (here
+    a stand-in that opens the files as Hermes does, and would wait on the FIFO)."""
+    home = tmp_path / "members"
+    (home / Path(name).parent).mkdir(parents=True, exist_ok=True)
+    os.mkfifo(home / name)
+    asked = []
+    module = _left_core_module(monkeypatch)
+    module.feature_in_use = lambda row, home_, process_env=False: asked.append(row.plugin)
+    problems = restricted.left_core_problems(home)
+    assert asked == []
+    assert len(problems) == 1 and f"{home / name} is a FIFO, not a regular file" in problems[0], problems
+
+
+@pytest.mark.parametrize("make, what", [
+    (lambda p: p.mkdir(), "a folder"),
+    (lambda p: p.symlink_to("/dev/zero"), "a character device"),
+])
+def test_a_file_hermes_left_core_reading_opens_that_is_no_regular_file_is_a_finding(monkeypatch, tmp_path, make,
+                                                                                   what):
+    """A folder in its place, or a link to a device (read without end), is named the same way."""
+    home = tmp_path / "members"
+    home.mkdir()
+    make(home / "auth.json")
+    _left_core_module(monkeypatch)
+    problems = restricted.left_core_problems(home)
+    assert problems == [f"{home / 'auth.json'} is {what}, not a regular file: Hermes opens it when it reads the "
+                        "profile's home for the features that left its core, and a FIFO there stalls that reading, "
+                        "so the profile cannot be checked; make it a regular file or remove it"], problems
+
+
+def test_a_folder_of_saved_logins_the_check_cannot_list_is_a_finding(monkeypatch, tmp_path):
+    """The independent review of these commits (M32): Hermes opens ``weixin/accounts/<account>.json`` by its name, which
+    a gateway user may do in a folder it may search but not list; the check cannot see what is there, so the folder
+    is a finding of its own (simulated: listing it fails)."""
+    home = tmp_path / "members"
+    (home / "weixin" / "accounts").mkdir(parents=True)
+    real = os.scandir
+
+    def scandir(path="."):
+        if Path(path) == home / "weixin" / "accounts":
+            raise PermissionError(13, "Permission denied", str(path))
+        return real(path)
+    monkeypatch.setattr(os, "scandir", scandir)
+    _left_core_module(monkeypatch)
+    problems = restricted.left_core_problems(home)
+    assert problems == [f"{home / 'weixin' / 'accounts'} is a folder the check cannot list: Hermes opens a file in it "
+                        "by its name when it reads the profile's home for the features that left its core, and a FIFO "
+                        "there would stall that reading, so the profile cannot be checked; let the gateway's user list "
+                        "the folder, or remove it"], problems
+    assert [what for _p, what in hermes_api.home_unreadable(home)] == [hermes_api.UNLISTED]
+
+
+def test_a_file_of_the_home_that_cannot_be_looked_at_is_passed_over(monkeypatch, tmp_path):
+    """The independent review (M31): where ``os.stat`` fails otherwise than with "not there" (a folder above it this
+    process may not search), Hermes' open fails too and nothing waits: no finding from this look (the check's own
+    readers of the file name it where they read it)."""
+    home = tmp_path / "members"
+    home.mkdir()
+    (home / "auth.json").write_text("{}", encoding="utf-8")
+    real = os.stat
+
+    def stat_(path, *args, **kwargs):
+        if Path(path) == home / "auth.json":
+            raise PermissionError(13, "Permission denied", str(path))
+        return real(path, *args, **kwargs)
+    monkeypatch.setattr(os, "stat", stat_)
+    assert hermes_api.home_unreadable(home) == []
+
+
+def test_the_files_of_hermes_left_core_reading_are_only_looked_at_where_hermes_has_one(monkeypatch, tmp_path):
+    """Without Hermes' left-core module nothing reads those files: no finding (``.env`` has a check of its own)."""
+    home = tmp_path / "members"
+    home.mkdir()
+    os.mkfifo(home / "auth.json")
+    monkeypatch.setitem(sys.modules, "hermes_cli.left_core_migration", None)
+    assert restricted.left_core_problems(home) == []
+
+
+def test_the_saved_weixin_logins_are_looked_at_as_hermes_names_them(tmp_path):
+    """``weixin/accounts/<account>.json`` for an account Hermes takes (no leading dot); a folder that cannot be listed
+    is given itself."""
+    home = tmp_path / "members"
+    (home / "weixin" / "accounts").mkdir(parents=True)
+    for name in ("a.json", ".hidden.json", "b.txt"):
+        (home / "weixin" / "accounts" / name).write_text("{}", encoding="utf-8")
+    assert hermes_api.left_core_paths(home)[len(hermes_api.LEFT_CORE_FILES):] == [home / "weixin" / "accounts" /
+                                                                                    "a.json"]
+    assert hermes_api.left_core_unreadable(home) == []
+
+
+@pytest.mark.parametrize("row, named", [
+    (["spotify"], "spotify"),
+    ('["spot" "ify"]', "spotify"),                                         # text, as Hermes reads a saved list
+    (["ctx_discord_policy", "no_mcp"], None),                              # the plugin's own: nothing to take out
+])
+def test_a_left_core_finding_from_the_discord_row_on_disk_says_to_take_it_out_by_hand(world, monkeypatch, row, named):
+    """The review bot's point 5 on PR #714 at 118a66f9: ``platform_toolsets.discord: [spotify]`` on disk is Spotify to
+    Hermes, which installs the plugin at its next start (executed on 1.0.5), so the check refuses the first apply,
+    which would replace that list, before it writes anything. Until an apply that writes the list first, the finding
+    names the list and says to take the name out by hand. Red before: the hint named platform_toolsets in general."""
+    home = world.home("members")
+    config = world.read("members")
+    config["platform_toolsets"] = {"discord": row}
+    world.write("members", config)
+    module = _left_core_module(monkeypatch)
+    module.feature_in_use = lambda feature, home_, process_env=False: feature.plugin == "spotify"
+    problems = restricted.left_core_problems(home)
+    assert len(problems) == 1 and "'spotify' plugin" in problems[0], problems
+    if named:
+        assert problems[0].endswith(f"; its config.yaml's platform_toolsets.discord names {named}: apply writes the "
+                                    "plugin's own list there, but not while that list makes Hermes install the plugin, "
+                                    f"so take {named} out of that list in config.yaml by hand, then apply"), problems
+    else:
+        assert "by hand" not in problems[0], problems
+
+
+# The same question for the whole check: beside the left-core reading, Hermes' toolset resolver (credentials in .env
+# and auth.json, with the lock auth.lock) and its skill finder (every SKILL.md) open files of the member profile's home
+# without looking at them (executed on 1.0.5: a FIFO .env, auth.json or SKILL.md stalled the check after 41d7ce25).
+HOME_FILES = [".env", "auth.json", "auth.lock", "config.yaml", "gateway.json", "cron/jobs.json",
+              "weixin/accounts/acc.json", "skills/notes/SKILL.md", "skills/a/b/DESCRIPTION.md",
+              "plugins/ctx_discord_policy/plugin.yaml", "plugins/other/plugin.yml"]
+
+
+@pytest.mark.parametrize("name", HOME_FILES)
+def test_a_file_of_the_member_home_hermes_would_open_that_is_a_fifo_ends_the_check_before_hermes_is_asked(
+        world, monkeypatch, name):
+    """The check and the apply look at every file of the home the check has Hermes open (``hermes_api.home_paths``)
+    first: one that is a FIFO is the profile's only finding, nothing of Hermes is asked about it (here: its resolver
+    and skill finder, recorded), and an apply leaves the profile unprepared. Red before: the check went on into
+    Hermes."""
+    home = world.home("members")
+    path = home / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.exists():
+        path.unlink()
+    os.mkfifo(path)
+    asked = []
+    monkeypatch.setattr(hermes_api, "effective_discord_toolsets", lambda *a, **k: asked.append("resolver"))
+    monkeypatch.setattr(hermes_api, "skill_names", lambda *a, **k: asked.append("skills"))
+    result = check(world)
+    assert asked == [] and result.problems == (
+        f"{path} is a FIFO, not a regular file: Hermes opens it when it reads the profile's home, and a FIFO there "
+        "stalls that reading, so the profile cannot be checked; make it a regular file or remove it",), result.problems
+    report = apply(desired(), root=world.root, now=world.now, dry_run=True)
+    assert asked == [] and not report.checks["members"].ok and GUILD in report.pending, report.problems
+    assert any(f"{path} is a FIFO" in p for p in report.problems), report.problems
+
+
+def test_the_skills_of_a_member_home_are_looked_at_as_hermes_walks_them(tmp_path):
+    """Every file under ``skills/``, links to folders followed, as Hermes' skill finder walks the tree; a folder that
+    cannot be listed is passed over, as Hermes passes it over. A loop of links is a finding of its own (below)."""
+    home = tmp_path / "members"
+    (home / "skills" / "a").mkdir(parents=True)
+    (home / "skills" / "a" / "SKILL.md").write_text("x", encoding="utf-8")
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    os.mkfifo(elsewhere / "SKILL.md")
+    (home / "skills" / "linked").symlink_to(elsewhere, target_is_directory=True)
+    paths = hermes_api.home_paths(home)
+    assert home / "skills" / "a" / "SKILL.md" in paths and home / "skills" / "linked" / "SKILL.md" in paths
+    assert [what for _p, what in hermes_api.home_unreadable(home)] == ["a FIFO"]
+
+
+def test_a_catalog_entry_larger_than_the_plugin_reads_of_a_profile_file_is_read_whole(monkeypatch, tmp_path):
+    """The independent review of these commits (M47): Hermes reads a catalog file whole, whatever its size; so does the
+    check, beyond the 1 MiB it reads of a profile's file."""
+    catalog = tmp_path / "plugin-catalog"
+    catalog.mkdir()
+    padding = "# " + "x" * 1000 + "\n"
+    (catalog / "chatbot.yaml").write_text(
+        padding * (hermes_api.SMALL_FILE_LIMIT // len(padding) + 10)
+        + "name: chatbot\ncategory: platform\ndefault: true\ntier: official\ncapabilities:\n"
+        "  requires_env: [BIG_CATALOG_KEY]\n", encoding="utf-8")
+    assert (catalog / "chatbot.yaml").stat().st_size > hermes_api.SMALL_FILE_LIMIT
+    assert "BIG_CATALOG_KEY" in hermes_api._catalog_platform_default_env(catalog)

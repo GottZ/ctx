@@ -11,6 +11,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/GottZ/ctx/internal/backends"
+	"github.com/GottZ/ctx/internal/callarchive"
 	"github.com/GottZ/ctx/internal/llmlog"
 	"github.com/GottZ/ctx/internal/promptguard"
 	"github.com/GottZ/ctx/internal/prompts"
@@ -271,6 +272,10 @@ type synthesisBuild struct {
 	system, user string
 	sources      []Source
 	report       promptguard.Report
+	// cut is the per-source rune cut the rendering was built with, rooms the
+	// rooms its budget pass left the sources, by index (nil: no pass trimmed).
+	cut   int
+	rooms []int
 }
 
 // synthesisVariants are the variants by body id, then by name — the body the
@@ -380,6 +385,10 @@ type Source struct {
 	// distinguishable from an ordinal, and omitempty so a response without a
 	// synthesis step keeps its pre-wave bytes.
 	CitationIndex *int `json:"citation_index,omitempty"`
+
+	// Scope is the block's scope: the call archive's row names the scope of
+	// every block the synthesis prompt shows (#680). Never serialized.
+	Scope string `json:"-"`
 
 	// Sensitivity is the scope-floor-adjusted classification from the batch
 	// lookup (F3 §2.3). Feeds the synthesis trust gate over the FINAL prompt
@@ -674,7 +683,7 @@ func BuildPrompt(originalQuery string, sources []Source, temporalDates []Tempora
 // measured.
 func buildPrompt(originalQuery string, sources []Source, temporalDates []TemporalDate, s SynthesisSettings, sourceCut int) (systemPrompt, userPrompt string) {
 	body, _ := selectSystemPrompt(s)
-	return buildPromptWith(synthesisVariant{body: body}, promptguard.NewNonce(), originalQuery, sources, nil, temporalDates, sourceCut)
+	return buildPromptWith(synthesisVariant{body: body}, promptguard.NewNonce(), time.Now(), originalQuery, sources, nil, temporalDates, sourceCut)
 }
 
 // BuildPromptVariant is BuildPrompt with the variant of the selected body
@@ -690,20 +699,23 @@ func BuildPromptVariant(variant, originalQuery string, sources []Source, tempora
 	if !ok {
 		return "", "", false
 	}
-	systemPrompt, userPrompt = buildPromptWith(v, promptguard.NewNonce(), originalQuery, sources, nil, temporalDates,
+	systemPrompt, userPrompt = buildPromptWith(v, promptguard.NewNonce(), time.Now(), originalQuery, sources, nil, temporalDates,
 		SourceRuneCap(s.MaxSourceRunes, len(sources)))
 	return systemPrompt, userPrompt, true
 }
 
-// buildPromptWith is buildPrompt with the body variant and the nonce handed
-// in: Synthesize renders the body and every variant a row of its chain picks
-// with ONE nonce, so two renderings whose source cut came out the same carry
-// the same user prompt byte for byte.
+// buildPromptWith is buildPrompt with the body variant, the nonce and the
+// clock handed in: Synthesize renders the body and every variant a row of its
+// chain picks with ONE nonce and one clock reading, so two renderings whose
+// source cut came out the same carry the same user prompt byte for byte. It
+// is a pure function of its arguments (the call archive keeps them as the
+// call's inputs, #680); now is read only for the date line of a query with
+// temporal references.
 //
 // rooms are the rooms fitSourcesToBudget left the sources, by index (nil: no
 // budget pass ran). The builder makes the one cut each source gets
 // (sourceContent).
-func buildPromptWith(v synthesisVariant, nonce, originalQuery string, sources []Source, rooms []int, temporalDates []TemporalDate, sourceCut int) (systemPrompt, userPrompt string) {
+func buildPromptWith(v synthesisVariant, nonce string, now time.Time, originalQuery string, sources []Source, rooms []int, temporalDates []TemporalDate, sourceCut int) (systemPrompt, userPrompt string) {
 	systemPrompt = withNonceRule(v.body, nonce)
 	// W02-4: conditional, exactly like the temporal block below — a prompt with
 	// no foreign-text source keeps its pre-wave bytes, which is what leaves the
@@ -715,7 +727,6 @@ func buildPromptWith(v synthesisVariant, nonce, originalQuery string, sources []
 	// Conditional date injection — only when the query has temporal references.
 	// Avoids polluting the prompt for non-temporal queries (fixes S08/M05 regressions).
 	if len(temporalDates) > 0 {
-		now := time.Now()
 		systemPrompt += fmt.Sprintf(
 			"\n\n<context>Current date: %s. The user's query references these dates: ",
 			now.Format("2006-01-02 (Monday)"),
@@ -1111,6 +1122,9 @@ func Synthesize(ctx context.Context, db *pgxpool.Pool, bpool *backends.Pool, quo
 	// (buildPromptWith), so renderings with the same source cut share their
 	// user prompt.
 	nonce := promptguard.NewNonce()
+	// One clock reading for every rendering, and the one the call archive
+	// keeps as an input (buildPromptWith reads it for the date line).
+	now := time.Now()
 	fit := func(v synthesisVariant) (synthesisBuild, error) {
 		budgetSystemPrompt := v.body
 		if hasUntrusted(llmSources) {
@@ -1129,8 +1143,8 @@ func Synthesize(ctx context.Context, db *pgxpool.Pool, bpool *backends.Pool, quo
 		}
 		// Step 8: Build prompt over the fitted source set, each source cut
 		// once: at the per-source cut, or at the room the pass left it.
-		system, user := buildPromptWith(v, nonce, originalQuery, fitted, rooms, temporalDates, sourceCut)
-		return synthesisBuild{system: system, user: user, sources: fitted, report: rep}, nil
+		system, user := buildPromptWith(v, nonce, now, originalQuery, fitted, rooms, temporalDates, sourceCut)
+		return synthesisBuild{system: system, user: user, sources: fitted, report: rep, cut: sourceCut, rooms: rooms}, nil
 	}
 	def, budgetErr := fit(synthesisVariant{body: body})
 	if budgetErr != nil {
@@ -1158,6 +1172,14 @@ func Synthesize(ctx context.Context, db *pgxpool.Pool, bpool *backends.Pool, quo
 
 	baseOpts.Caller = "query-synthesize" // the identity a row's thinking.callers keys on
 	baseOpts.Variants = variants
+	// The call archive (#680): the builder's inputs of every rendering the
+	// walk may send, the nonce, the scopes and ids of every source they
+	// carry, the query's caller (its home scope from the request's owner).
+	var callID string
+	if callarchive.Enabled() { // the inputs' copy only while the archive records
+		ctx, callID = archiveCall(ctx, synthesisArchive(originalQuery, temporalDates, now, nonce, builds),
+			"query-synthesize", promptID, synthesisBlockIDs(builds), required, apiKeyID)
+	}
 	resp, served, attempts, err := ChatChain(ctx, chain, backends.RoleSynthesis,
 		def.system, def.user, baseOpts, "", ChatTimeout, PoolReporter(bpool), adm)
 
@@ -1194,6 +1216,7 @@ func Synthesize(ctx context.Context, db *pgxpool.Pool, bpool *backends.Pool, quo
 	entry.RequestSystem = def.system
 	entry.RequestUser = def.user
 	entry.Metadata = map[string]any{"chain": attempts}
+	stampCallID(&entry, callID)
 	entry.StampPrompt(promptID)
 	StampSentVariant(&entry, variants, attempts)
 	applyBudgetTelemetry(&entry, sent.report)

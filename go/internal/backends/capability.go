@@ -37,6 +37,7 @@ const (
 	CapSourceSGLang     = "sglang:/get_model_info has_image_understanding"
 	CapSourceLlamaCpp   = "llamacpp:/props modalities.vision"
 	CapSourceOpenRouter = "openrouter:/api/v1/models architecture.input_modalities"
+	CapSourceModelList  = "openai:/v1/models capabilities.vision"
 	CapSourceUnknown    = "unknown"
 )
 
@@ -277,8 +278,9 @@ func capModels(b *Backend) []string {
 }
 
 // capProbeKind is the probe source of a row: "engine" (SGLang
-// /get_model_info, then llama.cpp /props), "openrouter" (the model list), or
-// "" (no probe source: ollama, anthropic, rerank, a ctx peer).
+// /get_model_info, then llama.cpp /props, then the model list's
+// capabilities.vision), "openrouter" (the model list), or "" (no probe
+// source: ollama, anthropic, rerank, a ctx peer).
 func capProbeKind(b *Backend) string {
 	if b.Protocol != ProtocolOpenAI {
 		return ""
@@ -481,8 +483,16 @@ func (p *Pool) probeRow(ctx context.Context, b *Backend, lists *modelLists) Capa
 		}
 		return Capabilities{Vision: &all, Source: CapSourceOpenRouter, ProbedAt: time.Now()}
 	}
-	// An engine row: SGLang answers /get_model_info, llama.cpp /props. The
-	// first endpoint that carries its field decides.
+	return engineVision(ctx, b, base, unknown)
+}
+
+// engineVision is the engine row's probe: SGLang answers /get_model_info,
+// llama.cpp /props, and an engine with neither may name capabilities.vision
+// in its model list. The first source that carries its field decides; the
+// reason of an unknown answer stays the one the first two sources give,
+// unless the model list carries the field and cannot say which entry is the
+// row's model (not_listed).
+func engineVision(ctx context.Context, b *Backend, base string, unknown func(string) Capabilities) Capabilities {
 	var info struct {
 		HasImage *bool `json:"has_image_understanding"`
 	}
@@ -508,14 +518,96 @@ func (p *Pool) probeRow(ctx context.Context, b *Backend, lists *modelLists) Capa
 	case r == "" && props.Modalities != nil && props.Modalities.Vision != nil:
 		return Capabilities{Vision: props.Modalities.Vision, Source: CapSourceLlamaCpp, ProbedAt: time.Now()}
 	case r == "":
-		return unknown("no_field")
+		reason = "no_field"
 	case r == "http_status_404" && reason == "http_status_404":
-		return unknown("no_endpoint")
+		reason = "no_endpoint"
 	case r == "http_status_404":
 		// Not a llama.cpp engine: the first endpoint's answer says more.
+	default:
+		reason = r
+	}
+	if reason == "timeout" {
 		return unknown(reason)
 	}
-	return unknown(r)
+	if vision, listReason := modelListVision(ctx, b, base); vision != nil {
+		return Capabilities{Vision: vision, Source: CapSourceModelList, ProbedAt: time.Now()}
+	} else if listReason != "" {
+		return unknown(listReason)
+	}
+	return unknown(reason)
+}
+
+// modelListVision is the engine row's third source: capabilities.vision of
+// the row's model in GET /v1/models. It answers (vision non-nil) only when
+// every model the chain sends for the row's roles finds its entry and that
+// entry carries the field as a boolean; one false makes the row false. An
+// entry is the row's model when its id is the model's — or, when no id is,
+// when the list holds exactly one entry: a server that lists one model runs
+// that one, and a server that checks the name would refuse every request of
+// the row, text included, so an image request only reaches that model or no
+// model at all (the 404 moves the walk on). With several entries and none of
+// them the row's, the list cannot say which model answers: unknown, never a
+// guess — a false "takes images" routes image requests to a text model,
+// which is worse than not knowing. A list that names capabilities.vision on
+// none of its entries is no source at all (vLLM, llama.cpp: their lists carry
+// no such field) and leaves the earlier sources' reason, and so does a list
+// that cannot be read (a 404, a bad body); a list that carries it but not for
+// the row's model reads not_listed. The probe's deadline is the row's, shared
+// with the two GETs before it; running out of it on the list reads timeout.
+func modelListVision(ctx context.Context, b *Backend, base string) (*bool, string) {
+	var list struct {
+		Data []struct {
+			ID           string          `json:"id"`
+			Capabilities json.RawMessage `json:"capabilities"`
+		} `json:"data"`
+	}
+	switch r := capGET(ctx, b, base+"/v1/models", capModelListBodyCap, &list); r {
+	case "":
+	case "timeout":
+		// The row's time ran out on the list: say so, not the reason of the
+		// two routes before it.
+		return nil, r
+	default:
+		return nil, ""
+	}
+	entries := make(map[string]*bool, len(list.Data))
+	carries := false
+	for _, m := range list.Data {
+		var c struct {
+			Vision *bool `json:"vision"`
+		}
+		if json.Unmarshal(m.Capabilities, &c) == nil && c.Vision != nil {
+			entries[m.ID], carries = c.Vision, true
+		} else if _, dup := entries[m.ID]; !dup {
+			entries[m.ID] = nil
+		}
+	}
+	if !carries {
+		return nil, ""
+	}
+	models := capModels(b)
+	if len(models) == 0 {
+		models = []string{b.ModelFor("default").Model}
+	}
+	all := true
+	for _, model := range models {
+		if model == "" {
+			return nil, "no_model"
+		}
+		v, listed := entries[model]
+		if !listed && len(list.Data) == 1 {
+			v, listed = entries[list.Data[0].ID], true
+		}
+		switch {
+		case !listed:
+			return nil, "not_listed"
+		case v == nil:
+			return nil, "no_field"
+		case !*v:
+			all = false
+		}
+	}
+	return &all, ""
 }
 
 // fetchModelList reads an OpenRouter-shaped model list: data[].id with
