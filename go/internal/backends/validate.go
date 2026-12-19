@@ -162,6 +162,7 @@ func ValidateBackend(b *Backend) (warnings []string, errs []FieldError) {
 	errs = append(errs, validateAnthropic(b)...)
 	errs = append(errs, validateForeignLoadProbe(b)...)
 	errs = append(errs, validatePromptFloor(b)...)
+	errs = append(errs, validateModelList(b)...)
 	errs = append(errs, validateDispatchExternalLimits(b)...)
 	w, e = validateCtx(b)
 	warnings = append(warnings, w...)
@@ -293,6 +294,21 @@ func validatePromptFloor(b *Backend) []FieldError {
 	}
 	if v, isStr := raw.(string); !isStr || !slices.Contains(promptFloorKinds, v) {
 		return []FieldError{{"metadata.prompt_floor", "must be one of: " + strings.Join(promptFloorKinds, ", ")}}
+	}
+	return nil
+}
+
+// validateModelList guards metadata.model_list (#732): the value must name a
+// known rule. A typo would otherwise leave the one-entry rule on silently.
+// Any scope may carry it: it only narrows what the row's own server list is
+// read to say about the row.
+func validateModelList(b *Backend) []FieldError {
+	raw, ok := b.Metadata[modelListKey]
+	if !ok {
+		return nil
+	}
+	if v, isStr := raw.(string); !isStr || !slices.Contains(modelListKinds, v) {
+		return []FieldError{{"metadata.model_list", "must be one of: " + strings.Join(modelListKinds, ", ")}}
 	}
 	return nil
 }

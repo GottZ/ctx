@@ -481,18 +481,53 @@ def test_measure_prefill(fake, cut):
         assert got.get("prefill_s", 0) >= 0.35 and got.get("first_byte_s", 9) < got["prefill_s"], f"prefill times {got}"
 
 
+def _fl_row(**kv):
+    """A foreign_load row of /api/status as the detector publishes it after a
+    measured round (internal/handler/foreign_load.go foreignLoadRow), with kv
+    over it."""
+    row = {"target": "http://spark:30000", "probe": "q4_batch", "backends": ["spark-chat"], "running": 0, "active": 0,
+           "held": 0, "held_weight": 0, "delta": 0, "suspected": False, "since": None, "suspected_hourly": False,
+           "hourly": None, "probe_error": None, "probed_at": "2026-12-19T10:00:00Z"}
+    row.update(kv)
+    return row
+
+
+_PARTITION_OK = [{"name": "spark-chat", "limits": {"internal_reserved_slots": 4, "abort_settle_ms": {"stream": 500}}}]
+_UNMEASURED = {"running": None, "active": None, "held": None, "held_weight": None, "delta": None}
+
+
 @pytest.mark.parametrize("fake,foreign,backends,want_rc,needle", [
-    ("on", [{"target": "http://spark:30000", "suspected": False, "suspected_hourly": False}],
-     [{"name": "spark-chat", "limits": {"internal_reserved_slots": 4, "abort_settle_ms": {"stream": 500}}}], 0, "PASS"),
-    ("on", [{"target": "http://spark:30000", "suspected": True, "suspected_hourly": False}],
-     [{"name": "spark-chat", "limits": {"internal_reserved_slots": 4, "abort_settle_ms": {"stream": 500}}}], 1, "foreign load"),
+    ("on", [_fl_row()], _PARTITION_OK, 0, "PASS"),
+    ("on", [_fl_row(suspected=True, delta=1)], _PARTITION_OK, 1, "foreign load suspected"),
     ("on", [], [{"name": "spark-chat", "limits": {"internal_reserved_slots": 2}}], 1, "internal_reserved_slots"),
     ("on", [], [{"name": "spark-chat", "limits": {"internal_reserved_slots": 4}}], 1, "abort_settle_ms"),
+    # #732 point 2: a row without a verdict is no clean row. A probe that
+    # failed (wrong kind, unreachable /metrics), no round yet, and a
+    # pass-through target (held unknown) whose hour is not evaluated yet.
+    ("on", [_fl_row(probe_error="metric family absent: q4_batch:active_requests", **_UNMEASURED)], _PARTITION_OK, 1,
+     "not measured on http://spark:30000 (probe_error metric family absent: q4_batch:active_requests; fix the probe"),
+    ("on", [_fl_row(probe_error="unreachable", **_UNMEASURED)], _PARTITION_OK, 1, "probe_error unreachable"),
+    ("on", [_fl_row(probed_at=None, **_UNMEASURED)], _PARTITION_OK, 1, "no probe round has landed"),
+    ("on", [_fl_row(held=None, held_weight=None, delta=None)], _PARTITION_OK, 1, "no hour is evaluated"),
+    ("on", [_fl_row(held=None, held_weight=None, delta=None,
+                    hourly={"hour": "2026-12-19T09:00:00Z", "engine_requests": 40, "ctx_requests": 40})], _PARTITION_OK, 0, "PASS"),
+    ("on", [_fl_row(held=None, held_weight=None, delta=None, probed_at="2026-12-19T10:00:04.123456789Z",
+                    hourly={"hour": "2026-12-19T08:00:00Z", "engine_requests": 40, "ctx_requests": 40})], _PARTITION_OK, 0, "PASS"),
+    # A failing rollup read leaves the last evaluated hour in place: one
+    # older than the hour before the last round's is no current verdict.
+    ("on", [_fl_row(held=None, held_weight=None, delta=None,
+                    hourly={"hour": "2026-12-19T07:00:00Z", "engine_requests": 40, "ctx_requests": 40})], _PARTITION_OK, 1,
+     "the last evaluated hour, 2026-12-19T07:00:00Z, is older"),
+    ("on", [_fl_row(), _fl_row(target="http://spark2:30000", probe_error="timeout", **_UNMEASURED)], _PARTITION_OK, 1,
+     "not measured on http://spark2:30000 (probe_error timeout;"),
+    # A suspicion outranks a missing measurement: it is the finding.
+    ("on", [_fl_row(probe_error="timeout", suspected=True, **_UNMEASURED)], _PARTITION_OK, 1, "foreign load suspected"),
 ], indirect=["fake"])
 def test_preflight(fake, foreign, backends, want_rc, needle):
     """W02-15 checklist items foreign-load and partition: preflight fails on a
-    suspected foreign load, a wrong internal reservation or a missing
-    abort_settle_ms."""
+    suspected foreign load, on a row without a verdict (#732: a probe error, no
+    round yet, a pass-through target without an evaluated hour), a wrong
+    internal reservation or a missing abort_settle_ms."""
     fake.foreign_load, fake.backends = foreign, backends
     rc, last, out = _run(SMOKE, "preflight", "--base-url", fake.url, "--admin-key-env", "CTX_SELFTEST_ADMIN",
                          "--partition", "spark-chat=4")

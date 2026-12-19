@@ -409,6 +409,11 @@ func (h *ManageHandler) probeCandidate(ctx context.Context, req manageRequest, s
 		if prev := h.poolBackendByID(req.ID); prev != nil {
 			draft := *spec
 			draft.Scope = &prev.Scope
+			if draft.Metadata == nil {
+				// A draft without metadata leaves the row's in place, as the
+				// update does: the row's model-list rule holds (#732).
+				draft.Metadata = prev.Metadata
+			}
 			spec = &draft
 			armed = prev.Host != *spec.BaseURL || spec.APIKeyRef == nil || prev.APIKeyRef != *spec.APIKeyRef
 		}

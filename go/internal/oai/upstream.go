@@ -209,15 +209,23 @@ func contextLengthAnswer(a modelalias.Alias, chain []backends.Backend) (string, 
 
 // contextLengthPatterns is the whitelist of the context-length detector
 // (design/02 §4.10.1): the wordings of vLLM and OpenAI-shaped providers
-// ("maximum context length is N tokens"), SGLang ("longer than the model's
-// context length"), llama.cpp ("exceeds the available context size",
-// type exceed_context_size_error), Ollama's /api/embed with truncate:false
-// ("the input length exceeds the context length" — 400 of its server check,
-// 413 of its runner, with the token counts in its MLX runner; FOLGE-EMBLIMIT)
-// and the OpenAI code itself. Pinned per engine against fixtures
-// (TestContextLengthDetectorFixtures, TestEmbedOllamaRefusesInsteadOfCutting).
-// A text that matches none is upstream_rejected — the detector never guesses.
-var contextLengthPatterns = regexp.MustCompile(`(?i)maximum context length|longer than the model'?s context length|exceeds? the available context size|exceed_context_size_error|exceeds the context length|context_length_exceeded`)
+// ("maximum context length is N tokens"), vLLM's engine ("longer than the
+// maximum model length"), SGLang ("longer than the model's context length";
+// up to v0.5.23 its scheduler's "Input length (N tokens) exceeds the maximum
+// allowed length"), llama.cpp ("exceeds the available context size", type
+// exceed_context_size_error), Ollama's /api/embed with truncate:false ("the
+// input length exceeds the context length" — 400 of its server check, 413 of
+// its runner, with the token counts in its MLX runner; FOLGE-EMBLIMIT) and
+// its chat ("the prompt is longer than the context length"), the q4_batch
+// engine ("is N over the limit: engine max_ctx", "exceeds engine max_ctx"),
+// Anthropic's wording ("prompt is too long: N tokens") and the OpenAI code
+// itself. The detector reads the whole body, which may echo the client's
+// input: each wording keeps the part an engine writes and a sentence of
+// prose rarely does (the token count, the engine's field name). Pinned per
+// engine against fixtures (TestContextLengthDetectorFixtures,
+// TestEmbedOllamaRefusesInsteadOfCutting). A text that matches none is
+// upstream_rejected — the detector never guesses.
+var contextLengthPatterns = regexp.MustCompile(`(?i)maximum context length|longer than the model'?s context length|prompt is longer than the context length|longer than the maximum model length|input length \(\d+ tokens\) exceeds the maximum allowed length|over the limit: engine max_ctx|exceeds engine max_ctx|prompt is too long: \d+ tokens|exceeds? the available context size|exceed_context_size_error|exceeds the context length|context_length_exceeded`)
 
 func contextLengthExceeded(body string) bool { return contextLengthPatterns.MatchString(body) }
 
