@@ -578,6 +578,16 @@ def _blocked_text_of(path: Path, what: str, reading: str) -> str:
                 f"as 1:00:00:...): YAML 1.1 reads it as one sexagesimal number, which Hermes' YAML loader computes in "
                 f"time that grows with the square of its parts each time it reads the file{reading}, so the profile "
                 "cannot be checked; write the value as a plain number")
+    if what == hermes_api.COLLIDES:
+        return (f"{shown} holds more than {hermes_api.HOME_KEY_COLLISIONS} keys that Hermes reads as numbers with one "
+                f"hash, or that are lists or aliases: Python does not salt the hash of a number, and Hermes' YAML loader "
+                f"builds such a mapping in time that grows with the square of its keys each time it reads the "
+                f"file{reading}, so the profile cannot be checked; write the keys as text")
+    if what == hermes_api.EXPANDS:
+        return (f"{shown} grows to more than {hermes_api.HOME_TEXT} characters once its YAML aliases are written out, "
+                f"or holds keys of more than {hermes_api.HOME_KEY_PATH} characters along one path: Hermes' readers build "
+                f"text from it each time they read the file{reading}, so the profile cannot be checked; write it "
+                "without such aliases and with shorter keys")
     if what == hermes_api.TURN_VALUES:
         return (f"{shown} is where the YAML Hermes loads in every member's turn (config.yaml, status phrases, locales, "
                 f"skins and the other YAML at the top of the home) passes {hermes_api.HOME_TURN_VALUES} values "

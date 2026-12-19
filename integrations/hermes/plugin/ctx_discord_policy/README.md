@@ -155,7 +155,8 @@ adds keeps member profiles closed until it is classified. A profile passes only 
   parts separated by colons (`1:00:00:...`, which YAML 1.1 reads as one base-60 number and Hermes' loader computes in
   time that grows with the square of its parts; with an explicit tag, any value with as many colons), more than 64
   keys Hermes reads as numbers with one hash in a document (the hash of a number is not salted, and such a dict costs
-  the square of its keys), a member profile's `config.yaml` of more than 1 000 values (Hermes loads and copies it
+  the square of its keys), a document that grows beyond 1 MiB of text with its aliases written out or holds keys of
+  more than 1 KiB along one path (Hermes' readers build text from it), a member profile's `config.yaml` of more than 1 000 values (Hermes loads and copies it
   several times a turn) or an `extra_body` of more than 64, all the YAML the check reads beyond 512 KiB or 25 000
   values together, and YAML that Hermes loads in every routed turn (`config.yaml` and
   the files at the top of the home and in those folders) holding more than 20 000 values or 128 KiB together (Hermes'
@@ -712,8 +713,9 @@ after every update. A member profile that passed under 4.2.5 fails only where
    of the home or any other file in `cache/` (but a `*.jsonl` or `*.log`) above 1 MiB, or all the files Hermes reads
    whole above 32 MiB together: remove it (Hermes fetches its caches again);
 3. one of its YAML files holds a number of more than 64 parts separated by colons (`1:00:00:...`, or any value with
-   as many colons under an explicit tag), or more than 64 keys of one hash (numbers chosen so): write the value as a
-   plain number, the keys as text;
+   as many colons under an explicit tag), more than 64 keys of one hash (numbers chosen so), more than 1 MiB of text
+   once its aliases are written out, or keys of more than 1 KiB along one path: write the value as a plain number,
+   the keys as text, the file without such aliases;
 4. `config.yaml` and the YAML at the top of its home and in `status_phrases/`, `locales/`, `skins/` and `proxy/` hold
    more than 20 000 values or 128 KiB together (a file that does not parse to its end counts with what it holds up to
    there), its `config.yaml` more than 1 000 values or an `extra_body` there more than 64, or all YAML the check reads

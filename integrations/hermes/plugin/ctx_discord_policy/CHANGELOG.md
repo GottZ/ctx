@@ -64,9 +64,15 @@ what happened (#738, points 3, 4, 8, 9 and 10).
 - **Keys of one hash are bounded.** Python's hash of a number is not salted: every multiple of 2^61 - 1 hashes to 0,
   and a dict of such keys is built in time that grows with the square of its keys (ruamel checks each key against those
   before it; Hermes copies the configuration at every load). 9 943 of them in `model.extra_body` held every member's
-  turn beyond 150 s and the check 192 s (the independent review, main). Keys Hermes reads as numbers are counted by
-  hash in each YAML document, also where an alias merges or repeats them and across an `!!omap`, and keys that are
-  collections: more than 64 of one hash is a finding.
+  turn beyond 150 s and the check 192 s (the independent review, main). Keys Hermes reads as numbers (in any base,
+  base-60 too) are counted by hash in each YAML document, also where an alias merges or repeats them and across an
+  `!!omap`, and keys that are collections or aliases: more than 64 of one hash is a finding, named as such.
+- **Text Hermes builds from YAML is bounded.** Hermes' readers build text from what they load: the status phrases of
+  a turn `str()` each item, the language overlay makes a key for each leaf from the keys above it. An alias is one
+  value there and its anchor's whole text (the independent review, third round, at Hermes' readers on main: 12 000
+  aliases of an 82 KB text took the phrases 3.8 s and 959 MB; a 20 000-character key repeated down 64 levels of
+  `locales/en.yaml` gave each leaf a key of 1.28 MB, 4 000 leaves more than 4 GB). A YAML document may grow to 1 MiB
+  of text with its aliases written out, and the keys along one path may hold 1 KiB.
 - **The check itself is bounded in time.** It reads all YAML of the home with both parsers before members' messages:
   good copies of many documents took it 106 s (the review). The YAML it reads may hold 512 KiB (4 MiB before; homes in
   use held 43 to 139 KB) and 25 000 values together (homes in use: 2 700 to 7 900); within one check it is read once,
@@ -123,7 +129,8 @@ device or a link into `/proc`, `/sys` or `/dev`, where one of those folders or a
 listed by the gateway's user, where a file of Hermes' own state is beyond its bound (`models_dev_cache.json` or
 `cache/plugin-catalog.json` above 16 MiB, `.managed`, the install record, the launcher's files, another `*.json` at the
 top of the home or another file in `cache/` above 1 MiB), where a YAML file holds a number of more than 64 parts
-separated by colons or more than 64 keys of one hash, where its `config.yaml` holds more than 1 000 values or an
+separated by colons or more than 64 keys of one hash, where a YAML file grows beyond 1 MiB of text with its aliases
+written out or holds keys of more than 1 KiB along one path, where its `config.yaml` holds more than 1 000 values or an
 `extra_body` more than 64, where `config.yaml` and the YAML Hermes loads in every routed turn hold more than 20 000
 values or 128 KiB together, or where all YAML the check reads holds more than 512 KiB or 25 000 values; each finding
 names the file, folder or key. A copy of `config.yaml` Hermes never loads no longer fails a profile.

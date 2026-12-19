@@ -359,7 +359,7 @@ _P = (1 << 61) - 1       # every multiple of it has Python's hash 0: the hash of
 
 
 @pytest.mark.parametrize("form", ["a mapping", "a mapping in hex", "merged from anchors", "an ordered map",
-                                  "keys that are lists"])
+                                  "keys that are lists", "base-60 keys"])
 def test_keys_hermes_reads_into_one_dict_with_one_hash_are_named(world, form):
     """The independent review of 4.2.6, second round (executed on main): 9 943 int keys of one hash in
     ``model.extra_body`` (an allowed key) held every member's turn beyond 150 s; ruamel checks each key against those
@@ -373,12 +373,14 @@ def test_keys_hermes_reads_into_one_dict_with_one_hash_are_named(world, form):
             "merged from anchors": "".join(f"a{j}: &a{j} {{" + ", ".join(f"{k}: 1" for k in keys[j * 23:j * 23 + 23])
                                            + "}\n" for j in range(3)) + "m:\n  <<: [*a0, *a1, *a2]\n",
             "an ordered map": "x: !!omap [" + ", ".join(f"{{{k}: 1}}" for k in keys) + "]\n",
-            "keys that are lists": "x: {" + ", ".join(f"? [{k}]: 1" for k in keys) + "}\n"}[form]
+            "keys that are lists": "x: {" + ", ".join(f"? [{k}]: 1" for k in keys) + "}\n",
+            "base-60 keys": "x: {" + ", ".join(f"{k // 60}:{k % 60}: 1" for k in keys) + "}\n"}[form]
     path = home / "status_phrases.yaml"
     path.write_text(body, encoding="utf-8")
     found = hermes_api.home_unreadable(home)
     assert [named for named, _what in found] == [path], found        # on 4.2.5: []
-    assert found[0][1] == hermes_api.TOO_COSTLY
+    assert found[0][1] == hermes_api.COLLIDES
+    assert "keys that Hermes reads as numbers with one hash" in restricted._blocked_text(path, found[0][1], "")
 
 
 def test_keys_of_one_text_or_of_real_ids_pass(world):
@@ -458,3 +460,35 @@ def test_a_member_profiles_config_yaml_is_bounded_in_values_and_its_extra_body_i
     config["model"]["extra_body"] = {"reasoning": {"effort": "high"}, "provider": {"order": ["a", "b"]}}
     world.write("members", config)
     assert not any("extra_body" in p for p in restricted.check("members", world.root).problems)
+
+
+@pytest.mark.parametrize("where", ["status_phrases.yaml", "locales/en.yaml", "skins/default.yaml"])
+@pytest.mark.parametrize("form", ["a text repeated by alias", "a long key repeated down a path"])
+def test_yaml_whose_text_grows_with_its_aliases_is_named(world, where, form):
+    """The independent review of 4.2.6, third round (executed at Hermes' readers on main): Hermes' readers build text
+    from what they load, an alias is one value and its anchor's whole text: 12 000 aliases of an 82 KB text in
+    ``status_phrases.yaml`` took the turn's phrases 3.8 s and 959 MB, a 20 000-character key repeated down 64 levels of
+    ``locales/en.yaml`` gave each leaf a key of 1.28 MB. A document is bounded in the text it grows to with its aliases
+    written out (1 MiB) and in the characters of the keys along a path (1 KiB). Red on 4.2.5: no finding."""
+    home = world.home("members")
+    body = {"a text repeated by alias": "s: &s " + "x" * 20_000 + "\nstatus: [[" + ", ".join(["*s"] * 60) + "]]\n",
+            "a long key repeated down a path": "k: &k " + "a" * 400 + "\nm:\n" + "".join(
+                "  " * (i + 1) + "*k :\n" for i in range(3)) + "        leaf: x\n"}[form]
+    path = home / where
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(body, encoding="utf-8")
+    found = hermes_api.home_unreadable(home)
+    assert [named for named, _what in found] == [path], found        # on 4.2.5: []
+    assert found[0][1] == hermes_api.EXPANDS
+
+
+def test_text_and_key_paths_of_real_size_pass(world):
+    """A long text once, a mapping of long texts as a value, keys of real length down a deep path, an alias of a short
+    text a few times: no finding (a value is no key, however long). Holds on 4.2.5 too."""
+    home = world.home("members")
+    (home / "status_phrases.yaml").write_text(
+        "status: [" + "x" * 60_000 + "]\n" + "a: &a short\nb: [*a, *a, *a]\n"
+        + "big:\n  text: " + "y" * 3_000 + "\n  more: {inner: " + "z" * 3_000 + "}\n"
+        + "".join("  " * i + f"level_{i}_with_a_name:\n" for i in range(12)) + "  " * 12 + "leaf: x\n",
+        encoding="utf-8")
+    assert hermes_api.home_unreadable(home) == []

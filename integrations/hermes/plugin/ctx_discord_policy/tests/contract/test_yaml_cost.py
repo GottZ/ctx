@@ -169,3 +169,58 @@ def test_red_the_yaml_hermes_loads_in_a_members_turn_is_bounded_in_values_togeth
     values = sum(_values(path.read_text(encoding="utf-8")) for path in loaded)
     if not api.home_unreadable(home):
         assert values <= 20_000, values
+
+
+def _phrases_by_alias(length: int, count: int) -> str:
+    return "s: &s " + "x" * length + "\nstatus: [[" + ", ".join(["*s"] * count) + "]]\n"
+
+
+def _locale_by_alias(length: int, depth: int, leaves: int) -> str:
+    text = "k: &k " + "a" * length + "\nm:\n"
+    for level in range(depth):
+        text += "  " * (level + 1) + "*k :\n"
+    return text + "".join("  " * (depth + 1) + f"leaf{i}: x\n" for i in range(leaves))
+
+
+@pytest.mark.parametrize("where", ["status phrases", "language overlay"])
+def test_red_what_hermes_readers_build_from_yaml_the_look_passes_is_bounded(api, tmp_path, where):
+    """Hermes' readers build text from the YAML they load in a member's turn: the status phrases ``str()`` each item,
+    the language overlay makes a key for each leaf from the keys above it (``agent/i18n_layers.py:flatten``). An alias
+    is one value there and its anchor's whole text (the independent review of 4.2.6, third round, executed at Hermes'
+    readers on main: 12 000 aliases of an 82 KB text took the phrases 3.8 s and 959 MB). If the look passes such a
+    file, what Hermes' reader allocates for it stays under 16 MiB. Red on 4.2.5: about 40 MB and 40 MB."""
+    import tracemalloc
+
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+
+    home = tmp_path / "members"
+    if where == "status phrases":
+        from gateway.status_phrases import resolve_status_phrase_catalog
+
+        path = home / "status_phrases.yaml"
+        path.parent.mkdir(parents=True)
+        path.write_text(_phrases_by_alias(20_000, 2_000), encoding="utf-8")
+
+        def read():
+            token = set_hermes_home_override(str(home))
+            try:
+                resolve_status_phrase_catalog({}, "discord")
+            finally:
+                reset_hermes_home_override(token)
+    else:
+        i18n = pytest.importorskip("agent.i18n_layers")
+        path = home / "locales" / "en.yaml"
+        path.parent.mkdir(parents=True)
+        path.write_text(_locale_by_alias(2_000, 20, 1_000), encoding="utf-8")
+
+        def read():
+            i18n.parse_locale_file(path)
+    if api.home_unreadable(home):
+        return                               # refused by the look: Hermes is never asked to read it for a member
+    tracemalloc.start()
+    try:
+        read()
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert peak <= 16 << 20, peak

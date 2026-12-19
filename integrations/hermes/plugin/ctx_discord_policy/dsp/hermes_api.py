@@ -859,6 +859,8 @@ TOO_MANY_VALUES = "too many values"             # a YAML document, more than HOM
 VIRTUAL = "a link into /proc, /sys or /dev"     # a file Hermes reads whole that a link takes there
 TWO_WAYS = "read two ways"                      # a YAML file that starts with more than one byte order mark
 TOO_COSTLY = "a number that costs more than its size"   # a YAML scalar beyond HOME_YAML_PARTS (:func:`_costly`)
+COLLIDES = "keys of one hash"                   # more than HOME_KEY_COLLISIONS keys of one hash in a YAML document
+EXPANDS = "text that grows too long"            # beyond HOME_TEXT with its aliases written out, or HOME_KEY_PATH
 TURN_VALUES = "too many values for one turn"    # the YAML Hermes loads in every routed turn, beyond HOME_TURN_VALUES
 CONFIG_VALUES = "too many values for config.yaml"   # a member profile's config.yaml, beyond HOME_CONFIG_VALUES
 
@@ -1445,10 +1447,13 @@ def _shape_of(events: Iterable[Any], counted: Optional[list[int]] = None) -> Opt
     within the bounds). ``counted``: where the values of all its documents together go, also those read before the
     parser stopped at an error or the count stopped at a bound (Hermes' loader reads them each time too: the
     independent review of 4.2.6, a status phrase file without its closing bracket cost a turn 3 s and counted 0).
-    Keys that Hermes' loader would put into one dict with one hash are counted too (:func:`_key_hash`)."""
-    anchors: dict[Any, int] = {}
-    stack: list[list[Any]] = []      # [values so far, anchor, mapping?, a key comes next?] of each open collection
-    total = seen = 0                 # values of the open document; of all documents, aliases expanded
+    Keys that Hermes' loader would put into one dict with one hash are counted too (:func:`_key_hash`,
+    :data:`COLLIDES`), and so are the text a document grows to with its aliases written out and the keys along each path
+    (:data:`EXPANDS`)."""
+    anchors: dict[Any, tuple[int, int]] = {}     # anchor -> (values, characters), aliases written out
+    # [values, anchor, mapping?, a key comes next?, characters, characters of the keys above, of the last key]
+    stack: list[list[Any]] = []
+    total = seen = text = 0          # values and characters of the open document; values of all documents
     hashes: dict[int, int] = {}      # hash of a key that is a number -> how often, in the open document (aliases too)
     anchored: dict[Any, dict[int, int]] = {}     # those of an anchored collection, for its aliases
     complex_keys = 0                 # keys that are collections or aliases, in the open document
@@ -1456,63 +1461,88 @@ def _shape_of(events: Iterable[Any], counted: Optional[list[int]] = None) -> Opt
         for event in events:
             kind = type(event).__name__
             keyed = bool(stack) and stack[-1][2] and stack[-1][3]       # this node is a key of a mapping
+            above = (stack[-1][5] + (stack[-1][6] if stack[-1][2] else 0)) if stack else 0
             if kind in ("MappingStartEvent", "SequenceStartEvent"):
                 if len(stack) >= HOME_YAML_DEPTH:
                     return TOO_NESTED
                 if keyed:
                     complex_keys += 1
                     if complex_keys > HOME_KEY_COLLISIONS:
-                        return TOO_COSTLY
+                        return COLLIDES
                 anchor = getattr(event, "anchor", None)
                 if anchor is not None:
                     anchored[anchor] = {}
-                stack.append([1, anchor, kind == "MappingStartEvent", True])
+                stack.append([1, anchor, kind == "MappingStartEvent", True, 2, above, 0])
                 seen += 1
                 continue
             if kind in ("MappingEndEvent", "SequenceEndEvent"):
-                size, anchor, _mapping, _key_next = stack.pop()
+                size, anchor, _mapping, _key_next, chars, _above, _last = stack.pop()
+                keyed = bool(stack) and stack[-1][2] and stack[-1][3]   # the closed collection was a key there
             elif kind == "ScalarEvent":
-                size, anchor = 1, getattr(event, "anchor", None)
+                value = getattr(event, "value", "")
+                size, anchor, chars = 1, getattr(event, "anchor", None), len(value) + 2 if isinstance(value, str) else 2
                 seen += 1
                 if _costly(event):
                     return TOO_COSTLY
                 if keyed and _collides(hashes, anchored, stack, _key_hash(event)):
-                    return TOO_COSTLY
+                    return COLLIDES
             elif kind == "AliasEvent":
                 name = getattr(event, "anchor", None)
                 if any(frame[1] is not None and frame[1] == name for frame in stack):
                     return TOO_MANY_VALUES       # an alias inside its own anchor: expands without end
-                size, anchor = anchors.get(name, 1), None
+                (size, chars), anchor = anchors.get(name, (1, 2)), None
                 seen += size
                 if keyed:
                     complex_keys += 1
                     if complex_keys > HOME_KEY_COLLISIONS:
-                        return TOO_COSTLY
+                        return COLLIDES
                 # what the aliased collection's keys add where it is merged or repeated
                 for value, times in list(anchored.get(name, {}).items()):
                     for _ in range(times):
                         if _collides(hashes, anchored, stack, value):
-                            return TOO_COSTLY
+                            return COLLIDES
             else:
                 if kind == "DocumentEndEvent":
-                    total, hashes, complex_keys = 0, {}, 0
+                    total, text, hashes, complex_keys = 0, 0, {}, 0
                 continue
+            if keyed:
+                stack[-1][6] = chars             # the key under which the next value stands
+                if stack[-1][5] + chars > HOME_KEY_PATH:
+                    return EXPANDS
             if stack and stack[-1][2]:
                 stack[-1][3] = not stack[-1][3]  # key, value, key, ...
             if anchor is not None:
-                anchors[anchor] = size
+                anchors[anchor] = (size, chars)
             if stack:
                 stack[-1][0] += size
+                stack[-1][4] += chars
                 if stack[-1][0] > HOME_VALUES:
                     return TOO_MANY_VALUES
+                if stack[-1][4] > HOME_TEXT:
+                    return EXPANDS
             else:
                 total += size
+                text += chars
                 if total > HOME_VALUES:
                     return TOO_MANY_VALUES
+                if text > HOME_TEXT:
+                    return EXPANDS
         return None
     finally:
         if counted is not None:
             counted.append(seen)
+
+
+# Hermes' readers build text from what they load: the status phrases of a turn with ``str()`` of each item, the
+# language overlay a key for each leaf from the keys above it (``agent/i18n_layers.py:flatten``), the skin a name. An
+# alias is one value and its anchor's whole text wherever it stands (the independent review of 4.2.6, third round, at
+# Hermes' readers on main: 12 000 aliases of an 82 KB text in ``status_phrases.yaml`` took the turn's phrases 3.8 s and
+# 959 MB; a 20 000-character key repeated by alias down 64 levels of ``locales/en.yaml`` gave each leaf a key of 1.28 MB,
+# 1 000 leaves 1 s and 1.28 GB, 4 000 more than 4 GB). A document is bounded in the text it grows to with its aliases
+# written out, and each path in the characters of its keys; real documents hold no such aliases, their longest key
+# paths are a few dozen characters, and the largest YAML of the homes of a gateway in use was 12 KB.
+HOME_TEXT = 1 << 20
+HOME_KEY_PATH = 1024
 
 
 # Python's hash of a number is not salted (``hash(n * (2**61 - 1)) == 0`` for every int ``n``; a float's derives from
@@ -1540,6 +1570,16 @@ def _key_hash(event: Any) -> Optional[int]:
     if tag is not None and not str(tag).endswith((":int", ":float")):
         return None
     text = value.replace("_", "").strip()
+    if ":" in text and _SEXAGESIMAL.fullmatch(text) and text.count(":") < HOME_YAML_PARTS:
+        try:                             # a base-60 number (YAML 1.1): its value, as the constructor computes it
+            sign, digits = (-1, text[1:]) if text.startswith("-") else (1, text.lstrip("+"))
+            whole, _, fraction = digits.partition(".")
+            number = 0
+            for part in whole.split(":"):
+                number = number * 60 + int(part or "0")
+            return hash(sign * (number + float("0." + fraction) if fraction or "." in digits else number))
+        except (ValueError, OverflowError):
+            return None
     for kind, pattern, base in _KEY_NUMBER:
         if pattern.fullmatch(text):
             try:
@@ -1612,8 +1652,8 @@ def _frontmatter(text: str) -> Optional[str]:
 
 
 # What the plugin's own readers do not hand to Hermes' loader: nesting that ends the process (Python 3.11 to 3.13), a
-# scalar whose cost grows faster than its size (:func:`_costly`).
-_NOT_LOADED = (TOO_NESTED, TOO_COSTLY)
+# scalar or keys whose cost grows faster than their size (:func:`_costly`, :func:`_key_hash`).
+_NOT_LOADED = (TOO_NESTED, TOO_COSTLY, COLLIDES)
 
 # Characters YAML 1.1 does not take as printable (ruamel's and PyYAML's ``Reader.NON_PRINTABLE``).
 _NOT_PRINTABLE = re.compile("[^\x09\x0A\x0D\x20-\x7E\x85\xA0-\uD7FF\uE000-\uFFFD\U00010000-\U0010FFFF]")
