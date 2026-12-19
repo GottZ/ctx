@@ -279,6 +279,10 @@ func TestSearchSensitivityCeilingOwnerFloor(t *testing.T) {
 		foreignPublic = "sensceil-foreign-public"
 		ownPublic     = "sensceil-own-public"
 	)
+	// requestFloor is the floor of the request's snapshot, the caller's
+	// configuration as the handler reads it; nil in every case but the one
+	// that pins it.
+	var requestFloor config.ScopeFloor
 	setup := func(t *testing.T, ownerFloor map[string]string, overlay func(*bfsFixture, *config.Store) config.TenantOverlay) (*SearchHandler, context.Context) {
 		t.Helper()
 		f := bfsSetup(t)
@@ -292,8 +296,10 @@ func TestSearchSensitivityCeilingOwnerFloor(t *testing.T) {
 		cs := config.NewStore(base)
 		cs.SetOverlay(overlay(f, cs))
 		// The caller's own configuration (the base: it is a key of the
-		// default tenant) sets no floor.
-		return NewSearchHandler(f.pool, ownfConfigStore{Store: cs, request: base}, f.reg), keyCtx
+		// default tenant) sets no floor unless the case sets requestFloor.
+		request := *base
+		request.Pool.ScopeSensitivityFloor = requestFloor
+		return NewSearchHandler(f.pool, ownfConfigStore{Store: cs, request: &request}, f.reg), keyCtx
 	}
 	production := func(f *bfsFixture, _ *config.Store) config.TenantOverlay { return settings.TenantOverlay(f.pool) }
 	body := func() map[string]any {
@@ -352,6 +358,53 @@ func TestSearchSensitivityCeilingOwnerFloor(t *testing.T) {
 		delete(b, "sensitivity")
 		if code, _ := ceilSearch(t, h, keyCtx, b); code != http.StatusOK {
 			t.Errorf("a search without the ceiling answers %d: it reads no floor", code)
+		}
+	})
+
+	// Under `credentials` no floor can take a scope out, so none is read: an
+	// owner's configuration that does not build fails the ceilings below it
+	// and not this one.
+	t.Run("credentials_reads_no_floor", func(t *testing.T) {
+		failing := func(*bfsFixture, *config.Store) config.TenantOverlay {
+			return func(context.Context, *config.Config, string) (*config.Config, error) {
+				return nil, errors.New("overlay build failed")
+			}
+		}
+		h, keyCtx := setup(t, map[string]string{bfsForeignScope: string(backends.SensInternal)}, failing)
+		b := body()
+		b["sensitivity"] = "credentials"
+		code, got := ceilSearch(t, h, keyCtx, b)
+		if code != http.StatusOK || !contains(got, foreignPublic) || !contains(got, ownPublic) {
+			t.Errorf("status %d, rows %v: want 200 and both blocks under credentials, whatever the owner's configuration does", code, got)
+		}
+		b["sensitivity"] = "personal"
+		if code, got := ceilSearch(t, h, keyCtx, b); code != http.StatusInternalServerError || len(got) != 0 {
+			t.Errorf("status %d, rows %v: want 500 and no row under personal", code, got)
+		}
+	})
+
+	// A floor only the request's SNAPSHOT sets: the caller's configuration
+	// floors the granted scope, and the scope's owner has a floor row of its
+	// own that does not name it. The owners' fold reads nothing for the
+	// scope, so only the snapshot's floor keeps the block out.
+	t.Run("snapshot_floor_only", func(t *testing.T) {
+		requestFloor = config.ScopeFloor{bfsForeignScope: backends.SensInternal}
+		defer func() { requestFloor = nil }()
+		h, keyCtx := setup(t, map[string]string{"sensceil-another-scope": string(backends.SensPersonal)}, production)
+		code, got := ceilSearch(t, h, keyCtx, body())
+		if code != http.StatusOK {
+			t.Fatalf("status %d", code)
+		}
+		if contains(got, foreignPublic) {
+			t.Errorf("a public ceiling answered a block the caller's snapshot floors to internal: %v", got)
+		}
+		if !contains(got, ownPublic) {
+			t.Errorf("the caller's own public block is missing: %v", got)
+		}
+		b := body()
+		b["sensitivity"] = "internal"
+		if _, got := ceilSearch(t, h, keyCtx, b); !contains(got, foreignPublic) {
+			t.Errorf("an internal ceiling does not answer the block floored to internal: %v", got)
 		}
 	})
 

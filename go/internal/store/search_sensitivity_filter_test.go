@@ -170,3 +170,94 @@ func containsArg(args []any, v any) bool {
 	}
 	return false
 }
+
+// TestCeilingWalkChoice pins which statement a search under a ceiling sends
+// for each reading of the indexes (ceilingWalk): the level walk below
+// `credentials` while the index of migration 206 stands, the scope walk of
+// migration 195 under `credentials`, and searchBlocksSQL's statement, sent
+// for a custom plan, wherever a walk could read past its page or its index
+// does not stand. Without the field nothing changes with the third index.
+func TestCeilingWalkChoice(t *testing.T) {
+	all := listIndexes{scope: true, category: true, sensitivity: true}
+	cluster := "topic"
+	ceil := func(max backends.Sensitivity) *SearchSensitivityCeiling {
+		return &SearchSensitivityCeiling{Max: max, Floor: map[string]backends.Sensitivity{"floored": backends.SensPersonal}}
+	}
+	base := searchParams{ReadScopes: []string{"a", "floored"}, Limit: 10, Compact: true, ProbeNext: true}
+	with := func(f func(*searchParams)) searchParams {
+		p := base
+		f(&p)
+		return p
+	}
+	for _, c := range []struct {
+		name string
+		p    searchParams
+		ix   listIndexes
+		want int
+	}{
+		{"public", with(func(p *searchParams) { p.Sensitivity = ceil(backends.SensPublic) }), all, ceilingLevelsWalk},
+		{"personal", with(func(p *searchParams) { p.Sensitivity = ceil(backends.SensPersonal) }), all, ceilingLevelsWalk},
+		{"personal, only the index of 206", with(func(p *searchParams) { p.Sensitivity = ceil(backends.SensPersonal) }), listIndexes{sensitivity: true}, ceilingLevelsWalk},
+		{"personal without the index of 206", with(func(p *searchParams) { p.Sensitivity = ceil(backends.SensPersonal) }), listIndexes{scope: true, category: true}, ceilingNoWalk},
+		{"personal with a category", with(func(p *searchParams) { p.Sensitivity = ceil(backends.SensPersonal); p.Category = "c" }), all, ceilingNoWalk},
+		{"credentials", with(func(p *searchParams) { p.Sensitivity = ceil(backends.SensCredentials) }), all, ceilingScopeWalk},
+		{"credentials, only the indexes of 195", with(func(p *searchParams) { p.Sensitivity = ceil(backends.SensCredentials) }), listIndexes{scope: true, category: true}, ceilingScopeWalk},
+		{"credentials without the scope index", with(func(p *searchParams) { p.Sensitivity = ceil(backends.SensCredentials) }), listIndexes{category: true, sensitivity: true}, ceilingNoWalk},
+		{"credentials with a category", with(func(p *searchParams) { p.Sensitivity = ceil(backends.SensCredentials); p.Category = "c" }), all, ceilingScopeWalk},
+		{"credentials with a category, without its index", with(func(p *searchParams) { p.Sensitivity = ceil(backends.SensCredentials); p.Category = "c" }), listIndexes{scope: true, sensitivity: true}, ceilingNoWalk},
+		{"a query", with(func(p *searchParams) { p.Sensitivity = ceil(backends.SensPublic); p.Query = "needle" }), all, ceilingNoWalk},
+		{"tags", with(func(p *searchParams) { p.Sensitivity = ceil(backends.SensPublic); p.Tags = []string{"t"} }), all, ceilingNoWalk},
+		{"tags_all", with(func(p *searchParams) { p.Sensitivity = ceil(backends.SensCredentials); p.TagsAll = []string{"t"} }), all, ceilingNoWalk},
+		{"a type list", with(func(p *searchParams) { p.Sensitivity = ceil(backends.SensPublic); p.Types = []string{"knowledge"} }), all, ceilingNoWalk},
+		{"the cluster facet", with(func(p *searchParams) { p.Sensitivity = ceil(backends.SensCredentials); p.Cluster = &cluster }), all, ceilingNoWalk},
+		{"a type exclusion", with(func(p *searchParams) {
+			p.Sensitivity = ceil(backends.SensPublic)
+			p.TypesExclude = []string{"checkpoint"}
+		}), all, ceilingLevelsWalk},
+		{"a level that is none", with(func(p *searchParams) { p.Sensitivity = ceil("secret") }), all, ceilingNoWalk},
+	} {
+		if got := ceilingWalk(c.p, c.ix); got != c.want {
+			t.Errorf("%s: ceilingWalk = %d, want %d", c.name, got, c.want)
+			continue
+		}
+		sql, args := searchStatementFor(c.p, c.ix)
+		flat, flatArgs := searchBlocksSQL(c.p)
+		switch c.want {
+		case ceilingNoWalk:
+			if sql != flat || len(args) != len(flatArgs) {
+				t.Errorf("%s: without a walk the statement is not searchBlocksSQL's", c.name)
+			}
+		default:
+			if !strings.Contains(sql, "CROSS JOIN LATERAL") || strings.Contains(sql, "sensitivity = ANY(") || strings.Contains(sql, "id = ANY(") {
+				t.Errorf("%s: the walk carries the flat predicate or a grant arm, or is no walk:\n%s", c.name, sql)
+			}
+			byLevel := strings.Contains(sql, "sensitivity = lv.level AND sensitivity <> 'credentials'")
+			if byLevel != (c.want == ceilingLevelsWalk) {
+				t.Errorf("%s: arms by level = %v:\n%s", c.name, byLevel, sql)
+			}
+			// $1 is the admitted read scopes: the floored scope is out below
+			// its floor and in at or above it.
+			scopes, ok := args[0].([]string)
+			wantScopes := []string{"a"}
+			if c.p.Sensitivity.Max.Rank() >= backends.SensPersonal.Rank() {
+				wantScopes = []string{"a", "floored"}
+			}
+			if !ok || strings.Join(scopes, ",") != strings.Join(wantScopes, ",") {
+				t.Errorf("%s: $1 = %v, want the admitted scopes %v", c.name, args[0], wantScopes)
+			}
+		}
+	}
+
+	// Without the field the third index changes nothing.
+	for _, ix := range []listIndexes{{}, {scope: true}, {scope: true, category: true}} {
+		withIx := ix
+		withIx.sensitivity = true
+		for _, p := range []searchParams{base, with(func(p *searchParams) { p.Category = "c" }), with(func(p *searchParams) { p.Query = "needle" })} {
+			a, aArgs := searchStatementFor(p, ix)
+			b, bArgs := searchStatementFor(p, withIx)
+			if a != b || len(aArgs) != len(bArgs) {
+				t.Errorf("without the field the index of 206 changes the statement (%+v)", ix)
+			}
+		}
+	}
+}

@@ -1,11 +1,11 @@
 {
   "manifest_version": 1,
   "generated_against": {
-    "migration_max": 205,
-    "migration_count": 93,
-    "migration_chain_sha256": "6126d712e27c7cfd07e68ec77219a84a002845a81d912ed34b516786b47b6414",
+    "migration_max": 206,
+    "migration_count": 94,
+    "migration_chain_sha256": "4e2dff46b89e55ebb8792643eadedd678673fad2c0e645b6ebd87329910c5dd9",
     "pg_major": 18,
-    "image": "pgvector-timescaledb:pg18"
+    "image": "timescale/timescaledb-ha:pg18.6-ts2.31.0-r598.1"
   },
   "extensions": {
     "pg_trgm": {
@@ -5958,6 +5958,9 @@
     },
     "idx_blocks_scope_category_updated": {
       "def_hash": "a59cc6f4b26266f2de53fb7538d1e634735f262f17582cbe7e3bd8471b433b9e"
+    },
+    "idx_blocks_scope_sensitivity_updated": {
+      "def_hash": "cdff06f670b54104244f4602904325ee99ec2a8618a43ba054b2852eaa0db7b2"
     },
     "idx_blocks_scope_updated": {
       "def_hash": "631a66da80f6d50c4c0163e6b897e32e2398e04f29cb4d4fc3cfe30ccb058064"

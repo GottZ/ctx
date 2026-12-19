@@ -3087,6 +3087,65 @@ Issue #697. Four columns on `context_call_archive`: `request_headers` (JSONB, th
 
 **Way back.** Stop every instance of a release that embeds this file, then `ALTER TABLE context_call_archive DROP COLUMN request_headers, DROP COLUMN header_level, DROP COLUMN credential_headers, DROP COLUMN headers_withheld;` and `DELETE FROM _migrations WHERE version = 205;` — `TestMigration205WayBack` runs exactly these and compares the catalog with 204's.
 
+### Migration 206: a browse under a sensitivity ceiling reads its page from an index per scope and level
+
+PR #744. `POST /api/search` takes an optional `sensitivity` ceiling ([API](api.md#manage-actions), "Sensitivity ceiling on `/api/search`"): the levels at or below it, in the read scopes whose floor is at or below it. The browse lists newest first with the keyset cursor `(updated_at, id)`. No index delivers `scope = ANY(…) AND sensitivity = ANY(…)` in that order, so the statement read every admitted row of the read scopes for page 1, every row of the read scopes after the cursor for a later page, and sorted them. Migration 206 adds
+
+```sql
+CREATE INDEX idx_blocks_scope_sensitivity_updated ON context_blocks (scope, sensitivity, updated_at DESC, id DESC)
+ WHERE NOT is_archived AND sensitivity <> 'credentials';
+```
+
+and a browse under a ceiling reads a walk (`store/blocks_list.go`, `ceilingWalk`):
+
+- **Below `credentials`:** one `LATERAL` arm per admitted scope and admitted level over the new index, each from the cursor on with the page's `LIMIT`, and the sort of the arms' rows for the `LIMIT` above them. Each arm states `sensitivity <> 'credentials'` beside its level, so the planner can prove the index holds its rows.
+- **Under `credentials`:** every level is admitted, so the browse is the walk of [migration 195](#migration-195-browse-and-recent-read-their-page-from-an-index-per-scope) over the admitted scopes, without the grant arm, and reads no index of its own.
+
+The rows and their order are the ones of the statement before (`TestCeilingWalkSameRowsAsTheFlatStatement`: 1 549 pages, 1 387 of them on a walk, with the indexes and again without them — the four ceilings, floors that take a scope out, one, three and duplicated scopes, a scope without rows, an empty list, a category, type exclusions, limits 1 to 50, the probe row, full pagings and cursors on rows, on ties and between rows, compact and full).
+
+**Cost per page.** A page reads one descent and up to the page's rows per arm, and there are (admitted scopes × admitted levels) arms below `credentials`, one per admitted scope under it. It does not depend on what the scopes hold or on how much of it the ceiling admits. `TestSearchSensitivityCeilingPageCost` holds page 1 and a page at four fifths of each case to 30 buffers per arm, at `random_page_cost` 1.1 and 4 (60 000 rows, three read scopes of 15 000 rows, limit 10, compact; measured in the cloud container on `timescale/timescaledb-ha:pg18.6`):
+
+| read scopes, ceiling | admitted rows | arms | buffers per page |
+|---|---:|---:|---:|
+| one row in forty public, `public` | 375 | 1 | 14–20 |
+| the same scope, `personal` | 1 125 | 3 | 42–48 |
+| a scope that is eight tenths internal, `internal` | 13 500 | 2 | 20–26 |
+| a scope whose 100 public rows are its oldest, `public` | 100 | 1 | 5–11 |
+| the three scopes, `personal` | 22 175 | 9 | 78–86 |
+| one scope, `credentials` (the walk of 195) | 15 000 | 1 | 5–11 |
+| the three scopes and a category, `credentials` | 3 000 | 3 | 16–20 |
+
+The numbers that led to the index are in the review of #744, at 1 000 000 rows: the statement before read 4 559–200 094 buffers for page 1 and 12 655–22 200 for a later page in the corresponding cases, and the walk on the full key (without the predicate on the level) 12–68. A key with many read scopes pays per arm: 500 read scopes under `personal` are 1 500 descents and up to 1 500 × the page's rows (computed, not measured).
+
+**What the walk does not serve.** A full-text query, `tags`, `tags_all`, `types` and the cluster facet keep the statement before under a ceiling, as they keep the statement before 195 without one. So does a category below `credentials`: the index has no category column. That statement is sent for a custom plan (`store.CustomPlanMode`), since which way into the table is cheap depends on the levels and scopes the ceiling admits; the cost test holds its page to a tenth of the heap (385 buffers of 7 552 pages for 375 admitted rows).
+
+**Why the predicate on the level.** `credentials` is the column's default and the level of every block nothing has classified lower. Below a `credentials` ceiling no arm reads such a row, and under it the walk of 195 serves the browse. So the index holds no entry for a block at the default level, and no write of one touches it.
+
+**Without the index** a browse under a ceiling below `credentials` sends the statement before. The browse reads the catalog (`store.listIndexReadySQL`: valid, ready, exactly the definition the migration adopts), a process keeps that reading for a minute (`TestCeilingIndexReadinessIsTheMigrationsDefinition`: dropped, `INVALID`, another definition under the name).
+
+**HOT, writes.** `scope`, `sensitivity`, `updated_at`, `id` and `is_archived` are named by other indexes of `context_blocks` already (`idx_blocks_sensitivity`, `idx_blocks_scope_updated`), so no update that was HOT stops being HOT (`TestCeilingIndexTakesNoUpdateOffHOT`). The index names no embedding column. It takes one entry per insert of a block below `credentials` and one per update of such a block that writes `updated_at`, `sensitivity`, `scope` or `is_archived`. Its size and its write cost were not measured for this release; the review measured 59 MB at 1 000 000 rows for the key without the predicate on the level.
+
+**The migration.** The rule of migration 195, for one index. Below 500 000 rows (`ctx_migration_rows`) it builds the index inline under `SHARE` on `context_blocks`: readers go on, writers wait for the build (`TestMigration206`). The threshold is the one measured for 195; the build of this index was not measured on its own. Above the threshold, or when the name is held by anything else (another definition, an `INVALID` index, a relation that is not an index), the file warns, builds and drops nothing and takes no `SHARE` lock. Then check what holds the name:
+
+```sql
+SELECT c.relname, c.relkind, i.indisvalid, pg_get_indexdef(c.oid)
+  FROM pg_class c
+  JOIN pg_namespace n ON n.oid = c.relnamespace
+  LEFT JOIN pg_index i ON i.indexrelid = c.oid
+ WHERE n.nspname = 'public'
+   AND c.relname = 'idx_blocks_scope_sensitivity_updated';
+```
+
+The migration adopts an index that is valid and deparses exactly as `CREATE INDEX idx_blocks_scope_sensitivity_updated ON public.context_blocks USING btree (scope, sensitivity, updated_at DESC, id DESC) WHERE ((NOT is_archived) AND (sensitivity <> 'credentials'::text))`. No row — build it; such an index, valid — keep it; that definition with `indisvalid` false (an aborted `CONCURRENTLY` build) — `DROP INDEX CONCURRENTLY idx_blocks_scope_sensitivity_updated;`, then build it; anything else — rename it, then build it:
+
+```sql
+CREATE INDEX CONCURRENTLY idx_blocks_scope_sensitivity_updated
+    ON context_blocks (scope, sensitivity, updated_at DESC, id DESC)
+    WHERE NOT is_archived AND sensitivity <> 'credentials';
+```
+
+Until the index stands with its definition the schema-contract manifest stays red. **Way back:** `DROP INDEX CONCURRENTLY idx_blocks_scope_sensitivity_updated;`, then `DELETE FROM _migrations WHERE version = 206;` — a browse under a ceiling sends the statement before from its next reading of the catalog on. An older binary ignores the `sensitivity` field, reads no statement of this index and pays its writes.
+
 ### `graph_overview.csr_loader`: the rebuild's input substrate
 
 `CTX_GRAPH_OVERVIEW_CSR_LOADER` (default `false`, hot) switches how the rebuild gets its graph into memory. It changes no result — the partition, the modularity and the intra-cluster degrees are byte-identical either way, and that identity is a gate, not a hope.

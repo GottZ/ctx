@@ -9,6 +9,7 @@ import (
 
 	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/blocktype"
+	"github.com/GottZ/ctx/internal/config"
 	"github.com/GottZ/ctx/internal/store"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -177,10 +178,17 @@ func (h *SearchHandler) HandleSearch(w http.ResponseWriter, r *http.Request) {
 			})
 			return
 		}
-		floor, err := searchCeilingFloor(ctx, h.cfg, h.pool, RequestTenantScope(ctx), cfgSnap.Pool.ScopeSensitivityFloor, authResult.ReadScopes)
-		if err != nil {
-			internalError(w, ctx, "search: sensitivity ceiling floor", err)
-			return
+		// Under `credentials` no floor can take a scope out (no level lies
+		// above it), so none is resolved: the answer is the same, and an
+		// owner's configuration that does not build cannot fail it.
+		var floor config.ScopeFloor
+		if level != backends.SensCredentials {
+			var err error
+			floor, err = searchCeilingFloor(ctx, h.cfg, h.pool, RequestTenantScope(ctx), cfgSnap.Pool.ScopeSensitivityFloor, authResult.ReadScopes)
+			if err != nil {
+				internalError(w, ctx, "search: sensitivity ceiling floor", err)
+				return
+			}
 		}
 		sensitivity = &store.SearchSensitivityCeiling{Max: level, Floor: floor}
 	}

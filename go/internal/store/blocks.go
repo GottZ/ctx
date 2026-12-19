@@ -2767,16 +2767,19 @@ func searchBlocks(ctx context.Context, pool *pgxpool.Pool, set *blocktype.Set, p
 	if err := RequireScopes(p.ReadScopes); err != nil { // T07 fail-closed (design/01 §5.4)
 		return nil, false, err
 	}
-	sql, args, err := searchStatement(ctx, pool, p) // issue #237: the browse walk while its index stands
+	sql, args, customPlan, err := searchStatement(ctx, pool, p) // issue #237: the browse walk while its index stands
 	if err != nil {
 		return nil, false, err
 	}
-	if p.Sensitivity != nil {
-		// Planned with its parameters on every execution (CustomPlanMode):
-		// which way into the table is cheap depends on the levels the
-		// ceiling admits and on the scopes left, and both are parameters. The
-		// generic plan cannot see them and read every row of the read scopes
-		// for the first page (search_sensitivity_ceiling_cost_integration_test.go).
+	if customPlan {
+		// searchBlocksSQL's statement under a sensitivity ceiling, planned
+		// with its parameters on every execution (CustomPlanMode): which way
+		// into the table is cheap depends on the levels the ceiling admits
+		// and on the scopes left, and both are parameters. The generic plan
+		// cannot see them and read every row of the read scopes for the
+		// first page (search_sensitivity_ceiling_cost_integration_test.go).
+		// The ceiling's walks (ceilingWalk) read one range per arm whatever
+		// the parameters are and are sent as every other statement.
 		args = append([]any{CustomPlanMode(pool)}, args...)
 	}
 	rows, err := runSearchBlocks(ctx, pool, set, sql, args, p.Compact)
