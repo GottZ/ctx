@@ -31,11 +31,15 @@ const (
 // happens to offer, so a 262 144-token provider does not silently turn a
 // 15-document judge prompt into a 400-document one.
 //
-// Each value is the pipeline's worst case (item cap x item count + rule +
-// question) plus head-room for the code-generated markup around the items. The
-// arithmetic is not documented here in prose — it is a TEST
-// (TestPromptBudgetsCoverPipelineConstants), which goes red the day one of the
-// item constants grows without its budget growing with it.
+// Each value holds the pipeline's prose worst case at its caps AS THE PROMPT
+// RENDERS IT: markup, system prompt and question included (#733). A product
+// of raw caps (item cap x item count + rule + question) is no measure of it:
+// the guard escapes and neutralises the items, and a quote renders as six
+// runes. What a pipeline's text adds beyond prose is cut by its run-time
+// pass (Fit, or Assemble over rendered parts) and reported. The arithmetic
+// is not documented here in prose — the tests named in
+// TestPromptBudgetsCoverPipelineConstants render it, and go red the day a cap
+// grows without its budget growing with it.
 const (
 	// BudgetSynthesis is query-synthesize: llm.MaxBlockChars x the query
 	// handler's limit clamp, plus the caller's question.
@@ -44,11 +48,32 @@ const (
 	// rrf.RerankMaxDocs, plus the query.
 	BudgetRerankJudge = 16000
 	// BudgetDreamEval is dream-eval: the source block plus
-	// MaxCandidatesPerKeyword x MaxKeywords candidates at half the cap.
-	BudgetDreamEval = 16000
+	// MaxCandidatesPerKeyword x MaxKeywords candidates at half the cap, held
+	// at run time by promptguard.Fit over the rendered prompt (#733). The
+	// temporal review holds the same ceiling, and the dream prompts without
+	// a pass of their own (link decide, recurrence, keywords) render below
+	// it at their input caps (the gates in internal/dream): a dream row
+	// whose window holds dream-eval holds every dream prompt but the guard
+	// verdict's (BudgetGuardVerdict). 20 000 since #733: the rendered prose
+	// worst case at the caps, markup and system prompt included, is 17 628
+	// runes with one-rune titles, above the 16 000 the raw product had set.
+	BudgetDreamEval = 20000
+	// BudgetGuardVerdict is guard-verdict: two blocks at the verdict's
+	// content cap (6 000 runes each, the measurement's) with their reference
+	// lines (titles of 8 links and 3 neighbours each), held at run time by
+	// promptguard.Fit (#733). The largest ceiling of the dream role: prose at
+	// the caps with every title at the 500-rune title cap renders about
+	// 28 230 runes, and a cut N is never archived, so the ceiling holds that
+	// case whole.
+	BudgetGuardVerdict = 30000
 	// BudgetClassifyAudit is sensitivity-audit: exactly ONE block at
 	// llm.ClassifyContentLimit plus the code-generated audit question.
 	BudgetClassifyAudit = 12000
+	// BudgetClusterLabel is cluster-label: graph_overview.label_prompt_max_titles
+	// core titles (24 by default, a setting without an upper bound) plus the
+	// top tags and categories, held at run time by promptguard.Fit (#733). It
+	// holds 24 titles of 500 runes of prose (13 689 runes in all).
+	BudgetClusterLabel = 16000
 	// BudgetDailyReport is dream-daily-synthesis: ten new-block titles plus the
 	// aggregate sections. The section count is guarded separately — three of
 	// its sections carry no SQL LIMIT and are bounded only by their vocabulary

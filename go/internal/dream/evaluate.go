@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/callarchive"
@@ -14,6 +15,7 @@ import (
 	"github.com/GottZ/ctx/internal/llmlog"
 	"github.com/GottZ/ctx/internal/promptguard"
 	"github.com/GottZ/ctx/internal/prompts"
+	"github.com/GottZ/ctx/internal/redact"
 	"github.com/GottZ/ctx/internal/util"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -160,15 +162,25 @@ var ErrOutputCapHit = errors.New("dream: eval output cap hit")
 // built prompt and the derived gate/telemetry inputs. Assembled once so a
 // retry re-sends the IDENTICAL prompt — no shrinking, no candidate
 // re-planning, so the retry isolates the cap as the single variable.
+//
+// candidates are the builder's inputs (the call archive keeps them, and the
+// builder renders the same prompt from them, its budget pass included);
+// prompted are the first of them the prompt shows. Everything that reads the
+// answer reads prompted: a candidate the budget left out is one the model
+// never saw, so a link to it is no answer (candidateIDs) and the llmlog row
+// does not name it (blockIDs). archiveIDs name every block the inputs hold.
 type evalRequest struct {
 	system, user string
 	nonce        string
 	blockIDs     []string
+	archiveIDs   []string
 	required     backends.Sensitivity
 	source       BlockInfo
 	candidates   []BlockInfo
+	prompted     []BlockInfo
 	candidateIDs map[string]bool
 	capped       int
+	budget       promptguard.Report
 }
 
 // attemptResult is one wire call's outcome as the retry decision needs it.
@@ -240,7 +252,10 @@ func evaluateRelationships(ctx context.Context, pool *pgxpool.Pool, r *Router, o
 			"block_id", source.ID, "error", err)
 	}
 
-	req := buildEvalRequest(source, candidates, capped)
+	req, err := buildEvalRequest(source, candidates, capped)
+	if err != nil {
+		return nil, err
+	}
 	// The call and its cap retry are one group in the call archive (#680).
 	ctx = archiveSeries(ctx)
 
@@ -274,11 +289,15 @@ func evaluateRelationships(ctx context.Context, pool *pgxpool.Pool, r *Router, o
 // the output cap.
 var errEmptyCutAnswer = errors.New("empty answer cut at the output cap")
 
-// buildEvalRequest assembles the per-evaluation invariants: the guarded
-// prompt, the block-id list for the llmlog row, the folded sensitivity the
-// chain resolves at (max over source + every candidate — a zero value folds to
-// credentials, fail-closed) and the candidate-id set the answer is filtered
-// against.
+// ErrEvalNoRoom marks an evaluation whose prompt the budget
+// (promptguard.BudgetDreamEval) cannot hold: the source block alone outgrows
+// it, or no candidate fits beside it. No call is made. A block of the store
+// cannot get here: its title is cut to promptTitleRunes, its category column
+// holds 100 characters and its content is cut to MaxContentLen, so the
+// source part stays near 10 000 runes and the first candidate fits beside
+// it. The error is the guard for the day a cap grows past the ceiling.
+var ErrEvalNoRoom = errors.New("dream: the eval prompt does not fit its budget")
+
 // foldSensitivity is the chain sensitivity of a source-plus-candidates call
 // (max over all, zero folds to credentials) — the same fold buildEvalRequest
 // computes, exposed for the decide capability probe.
@@ -291,28 +310,63 @@ func foldSensitivity(source BlockInfo, candidates []BlockInfo) backends.Sensitiv
 	return backends.MaxSensitivity(parts...)
 }
 
-func buildEvalRequest(source BlockInfo, candidates []BlockInfo, capped int) *evalRequest {
+// buildEvalRequest assembles the per-evaluation invariants: the guarded
+// prompt, the block-id list for the llmlog row, the folded sensitivity the
+// chain resolves at (max over source + every candidate — a zero value folds to
+// credentials, fail-closed) and the candidate-id set the answer is filtered
+// against.
+//
+// The budget pass (evalPrompt) decides which candidates the prompt shows;
+// one it leaves out is neither in the answer filter nor on the llmlog row,
+// and is counted (metadata.promptguard_dropped, a WARN line). The fold stays
+// over every candidate: the call archive keeps them all as the builder's
+// inputs, and a chain at least as strict as before costs nothing a prompt
+// without them could save. ErrEvalNoRoom when the prompt shows no candidate.
+func buildEvalRequest(source BlockInfo, candidates []BlockInfo, capped int) (*evalRequest, error) {
 	nonce := promptguard.NewNonce()
-	system, user := buildEvalPromptWith(nonce, source, candidates)
-	blockIDs := make([]string, 0, 1+len(candidates))
+	system, user, shown, budget := evalPrompt(nonce, source, candidates)
+	if budget.Err != nil || shown == 0 {
+		err := fmt.Errorf("%w (%d runes): the source block and %d candidates leave no candidate in the prompt",
+			ErrEvalNoRoom, promptguard.BudgetDreamEval, len(candidates))
+		if budget.Err != nil {
+			err = fmt.Errorf("%w (%d runes): the source block alone outgrows it: %w",
+				ErrEvalNoRoom, promptguard.BudgetDreamEval, budget.Err)
+		}
+		slog.Warn("dream: eval prompt over its budget, no call",
+			"block_id", source.ID, "candidates", len(candidates), "dropped", budget.Dropped,
+			"budget", promptguard.BudgetDreamEval, "error", err)
+		return nil, err
+	}
+	if budget.Cut() {
+		slog.Warn("dream: eval prompt cut to its budget",
+			"block_id", source.ID, "candidates", len(candidates), "shown", shown,
+			"truncated", budget.Truncated, "dropped", budget.Dropped, "budget", promptguard.BudgetDreamEval)
+	}
+	prompted := candidates[:shown]
+	blockIDs := make([]string, 0, 1+len(prompted))
 	blockIDs = append(blockIDs, source.ID)
-	sensParts := make([]backends.Sensitivity, 0, 1+len(candidates))
-	sensParts = append(sensParts, source.Sensitivity)
-	candidateIDs := make(map[string]bool, len(candidates))
-	for _, c := range candidates {
-		blockIDs = append(blockIDs, c.ID)
-		sensParts = append(sensParts, c.Sensitivity)
-		candidateIDs[c.ID] = true
+	archiveIDs := make([]string, 0, 1+len(candidates))
+	archiveIDs = append(archiveIDs, source.ID)
+	candidateIDs := make(map[string]bool, len(prompted))
+	for i, c := range candidates {
+		archiveIDs = append(archiveIDs, c.ID)
+		if i < shown {
+			blockIDs = append(blockIDs, c.ID)
+			candidateIDs[c.ID] = true
+		}
 	}
 	return &evalRequest{
 		system: system, user: user, nonce: nonce,
 		blockIDs:     blockIDs,
-		required:     backends.MaxSensitivity(sensParts...),
+		archiveIDs:   archiveIDs,
+		required:     foldSensitivity(source, candidates),
 		source:       source,
 		candidates:   candidates,
+		prompted:     prompted,
 		candidateIDs: candidateIDs,
 		capped:       capped,
-	}
+		budget:       budget,
+	}, nil
 }
 
 // evalAttempt performs ONE link-evaluation wire call and turns its answer into
@@ -334,6 +388,9 @@ func evalAttempt(ctx context.Context, pool *pgxpool.Pool, r *Router, req *evalRe
 	// cycles where a shortened candidate set is worth seeing. On BOTH attempt
 	// rows: the retry evaluates the same shortened set.
 	noteCandidatesCapped(entry, req.capped)
+	// What the budget pass cut or left out, on both attempt rows like the
+	// cap above: the retry sends the same prompt.
+	llm.StampBudget(entry, req.budget)
 	if retry {
 		if entry.Metadata == nil {
 			entry.Metadata = map[string]any{}
@@ -343,7 +400,7 @@ func evalAttempt(ctx context.Context, pool *pgxpool.Pool, r *Router, req *evalRe
 	defer func() { llmlog.Record(pool, entry.Slimmed(r.Devmode)) }()
 	if callarchive.Enabled() { // the inputs' copy only while the archive records
 		ctx = archiveCall(ctx, "dream-eval", promptEval, evalInputsOf(req.source, req.candidates),
-			req.nonce, evalScopes(req.source, req.candidates), req.blockIDs, req.required, entry)
+			req.nonce, evalScopes(req.source, req.candidates), req.archiveIDs, req.required, entry)
 	}
 
 	start := time.Now()
@@ -425,7 +482,7 @@ func evalAttempt(ctx context.Context, pool *pgxpool.Pool, r *Router, req *evalRe
 	// len-diff telemetry here was structurally dead (downgrade never changes
 	// the count) — the function now reports the downgrade count itself.
 	var dirDowngraded int
-	links, dirDowngraded = enforceSupersedesDirection(links, req.source.CreatedAt, req.candidates)
+	links, dirDowngraded = enforceSupersedesDirection(links, req.source.CreatedAt, req.prompted)
 	if dirDowngraded > 0 {
 		entry.Metadata["supersedes_direction_downgraded"] = dirDowngraded
 	}
@@ -632,27 +689,95 @@ func buildEvalPrompt(source BlockInfo, candidates []BlockInfo) (system, user str
 
 // buildEvalPromptWith is buildEvalPrompt with the nonce handed in: a pure
 // function of its arguments, which the call archive keeps as the call's
-// inputs (#680).
+// inputs (#680). Its budget pass is part of it (evalPrompt): the same inputs
+// render the same prompt.
 func buildEvalPromptWith(nonce string, source BlockInfo, candidates []BlockInfo) (system, user string) {
+	system, user, _, _ = evalPrompt(nonce, source, candidates)
+	return system, user
+}
+
+// evalPrompt is buildEvalPromptWith with the verdict of its budget pass: how
+// many candidates the prompt shows (the first shown of candidates) and what
+// the pass cut or left out.
+//
+// THE BUDGET MEASURES THE PROMPT AS IT IS SENT (#733). The system prompt
+// with its rule, the source block and the frame of the candidate list are
+// fixed; each candidate counts as its element as rendered (renderEvalCandidate:
+// the header line with the guarded title and category, the content through
+// GuardText in its nonce block), and the whole is held to
+// promptguard.BudgetDreamEval by promptguard.Fit, from the last candidate.
+// The budget used to be a static product of the raw content cap and the
+// candidate count; the prompt carries the content through GuardText (six
+// runes for a quote) and titles nobody counted: 25 candidates at the caps
+// rendered 17 628 runes of prose with one-rune titles and 165 206 of quotes
+// with titles at the write path's caps. A source block the budget cannot hold
+// beside the system prompt is promptguard.ErrRuleOverBudget (no candidate
+// shown).
+//
+// A cut the budget gives a candidate ends in the truncation marker; the cut
+// at MaxContentLen/2 still shows none (truncate).
+func evalPrompt(nonce string, source BlockInfo, candidates []BlockInfo) (system, user string, shown int, rep promptguard.Report) {
+	system = dreamSystemPrompt + "\n\n" + promptguard.Rule(nonce)
 	var b strings.Builder
 	b.WriteString("<source>\n")
 	fmt.Fprintf(&b, "ID: %s\nTitle: %s\nCategory: %s\nUpdated: %s\n",
-		source.ID, promptguard.GuardLine(source.Title), promptguard.GuardLine(source.Category),
+		source.ID, promptguard.GuardLine(promptTitle(source.Title)), promptguard.GuardLine(source.Category),
 		source.UpdatedAt.Format("2006-01-02"))
 	b.WriteString(promptguard.Wrap(nonce, "source",
 		promptguard.GuardText(truncate(source.Content, MaxContentLen))))
 	b.WriteString("\n</source>\n\n<candidates>\n")
+	head := b.String()
+	const tail = "</candidates>"
 
-	for _, c := range candidates {
-		fmt.Fprintf(&b, "<block id=\"%s\" title=\"%s\" category=\"%s\" updated=\"%s\">\n",
-			c.ID, promptguard.GuardLine(c.Title), promptguard.GuardLine(c.Category), c.UpdatedAt.Format("2006-01-02"))
-		b.WriteString(promptguard.Wrap(nonce, "candidate",
-			promptguard.GuardText(truncate(c.Content, MaxContentLen/2))))
-		b.WriteString("\n</block>\n")
+	items := make([]promptguard.Item, len(candidates))
+	for i, c := range candidates {
+		items[i] = promptguard.Item{
+			Ref:    c.ID,
+			Shown:  truncate(c.Content, MaxContentLen/2),
+			Render: func(content string) string { return renderEvalCandidate(nonce, c, content) },
+			Marker: redact.Truncated,
+			Floor:  promptguard.MinCutRunes - utf8.RuneCountInString(redact.Truncated),
+		}
 	}
-	b.WriteString("</candidates>")
+	fixed := utf8.RuneCountInString(system) + utf8.RuneCountInString(head) + utf8.RuneCountInString(tail)
+	fitted, rep := promptguard.Fit(fixed, items, promptguard.BudgetDreamEval)
+	if rep.Err != nil {
+		return system, head + tail, 0, rep
+	}
+	for i, f := range fitted {
+		if f.Dropped {
+			break // the kept candidates are a prefix (promptguard.Fit)
+		}
+		b.WriteString(items[i].Render(f.Text))
+		shown++
+	}
+	b.WriteString(tail)
+	return system, b.String(), shown, rep
+}
 
-	return dreamSystemPrompt + "\n\n" + promptguard.Rule(nonce), b.String()
+// renderEvalCandidate is the one rendering of candidate c of the eval prompt
+// with the given content: what the prompt carries and what its budget
+// measures.
+func renderEvalCandidate(nonce string, c BlockInfo, content string) string {
+	return fmt.Sprintf("<block id=\"%s\" title=\"%s\" category=\"%s\" updated=\"%s\">\n",
+		c.ID, promptguard.GuardLine(promptTitle(c.Title)), promptguard.GuardLine(c.Category), c.UpdatedAt.Format("2006-01-02")) +
+		promptguard.Wrap(nonce, "candidate", promptguard.GuardText(content)) +
+		"\n</block>\n"
+}
+
+// promptTitleRunes is the most runes of a block title a dream prompt shows:
+// the 500 bytes the write handlers accept (handler/ingest.go maxTitleLen,
+// context_store.go, blob), so no title written through the API is cut, and
+// no title in the live store is (the longest is 296 characters, 19.12.2026).
+// context_blocks.title is TEXT: a title written past the API would grow a
+// prompt without a pass of its own past the ceiling its gate holds it to
+// (#733), and push the fixed part of a prompt with a pass past its budget.
+const promptTitleRunes = 500
+
+// promptTitle is a block title as a dream prompt shows it: at most
+// promptTitleRunes runes, the cut marked. Before the guard, like every cut.
+func promptTitle(s string) string {
+	return util.TruncateRunesWithSuffix(s, redact.Truncated, promptTitleRunes)
 }
 
 // truncate limits string length to n, cutting at a word boundary when one sits

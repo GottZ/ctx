@@ -1,24 +1,27 @@
-// Wave H12 constants gate (design/04 §4.7, §7-H12 e/f): the per-pipeline
-// budgets are only meaningful for as long as they still cover the item caps
-// their pipelines actually apply. This test does the multiplication — item cap
-// x item count + rule + question — for EVERY foreign-text pipeline and goes red
-// the moment one of those constants grows without its budget growing with it.
+// Wave H12 constants gate (design/04 §4.7, §7-H12 e/f), rebuilt for #733:
+// the per-pipeline budgets are only meaningful for as long as they hold the
+// prompt AS IT IS SENT. The gate used to multiply each item cap by its count
+// against the budget, in raw runes, while the prompts carry the items through
+// Neutralize, EscapeXML and their markup (six runes for a quote, a CGJ per
+// ChatML opener, titles and categories the product did not count): at their
+// caps the judge prompt rendered 38 567 runes of quotes against 16 000, the
+// dream-eval prompt 17 628 of plain prose against 16 000.
 //
-// External test package on purpose: the gate imports the pipelines whose
-// constants it checks (llm, rrf, dream), and every one of them imports
-// promptguard. `package promptguard_test` is what makes that legal — a gate
-// that had to hand-copy the numbers would assert nothing.
+// No product of raw caps can hold that, so the worst cases are RENDERED now,
+// by the builders themselves, in the tests of their packages (this package
+// may not import every pipeline it would have to render; the F1 layering
+// rule keeps internal/config out entirely). What stays here is the census
+// that makes those tests unavoidable: every production file that renders
+// foreign text into a prompt (a call of Wrap, GuardText, GuardLine or
+// Neutralize) is either a prompt builder with its pass and the tests that
+// render its worst case, or named below as no prompt builder with the reason.
+// A NEW builder is red here until it says which budget holds it, how, and
+// which test renders its worst case; a builder that drops its pass is red
+// too.
 //
-// The same rule is why BudgetDistill (A03-W03-3) is guarded on the CONFIG side
-// instead of here: its two item constants are settings keys, internal/config
-// may not be imported from this package (F1 layering, enforced by depguard),
-// and hand-copied numbers would assert nothing. See the note above the table.
-//
-// The daily report is the one pipeline whose volume is NOT expressible in
-// exported constants: three of its sections carry no SQL LIMIT at all. That
-// half of the gate reads the source file, exactly like the H11 call-site test
-// reads the module — and pins the number of unlimited sections, the same way
-// H13d pins its two exec exceptions.
+// The daily report's section count is the one part still read from source:
+// three of its sections carry no SQL LIMIT at all, and that number is pinned
+// the same way H13d pins its two exec exceptions.
 //
 // No DB, no build tag: runs under `go test -short`.
 package promptguard_test
@@ -27,127 +30,219 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"unicode/utf8"
 
-	"github.com/GottZ/ctx/internal/dream"
-	"github.com/GottZ/ctx/internal/llm"
 	"github.com/GottZ/ctx/internal/promptguard"
-	"github.com/GottZ/ctx/internal/rrf"
 )
 
-// Write-path caps that are NOT Go constants — they live in request validation
-// and in the DDL, and the daily prompt inherits them by construction.
+// promptPass is how a builder holds its prompt to its budget.
+type promptPass string
+
 const (
-	// blockTitleMaxRunes is the ingest title cap (internal/handler/ingest.go
-	// maxTitleLen, and the 500 in handler/blob.go). The daily prompt prints one
-	// title per new block.
-	blockTitleMaxRunes = 500
-	// blockCategoryMaxRunes is the category cap (context_blocks.category,
-	// len <= 100 — the free-string field dream/evaluate.go's doc names).
-	blockCategoryMaxRunes = 100
-	// dailyItemMarkupRunes is the per-line framing of a daily-report item
-	// ("- [category] title\n" plus head-room).
-	dailyItemMarkupRunes = 32
+	// passFit: a run-time budget pass over the rendered items
+	// (promptguard.Fit, #733).
+	passFit promptPass = "promptguard.Fit("
+	// passAssemble: Assemble as the policy over parts that carry each item
+	// as it is rendered (distill, #729).
+	passAssemble promptPass = "promptguard.Assemble("
+	// passRefuse: the rendered prompt is measured against the chain's
+	// windows and refused, never cut (recording-translate).
+	passRefuse promptPass = "checkRecordingWindow("
+	// passCaps: no pass; its rendered worst case at its input caps stays
+	// under the ceiling of its role, which the role's largest pipeline holds
+	// at run time (the named tests render that worst case).
+	passCaps promptPass = ""
 )
 
-// budgetCase is one foreign-text pipeline's worst case.
-type budgetCase struct {
+// promptBuilder is one production file that renders foreign text into a
+// prompt.
+type promptBuilder struct {
 	pipeline string
-	itemCap  int // runes of foreign text per item
-	items    int // maximum number of items
-	fixed    int // code-side reserve that is not per-item (e.g. the source block)
-	question bool
-	budget   int
+	budget   string     // the budget constant that holds it
+	pass     promptPass // how
+	// tests render its worst case through the builder ("<dir>:<TestName>",
+	// dir below internal/).
+	tests []string
 }
 
-// pipelines are the prompt paths that carry foreign text AND express their
-// volume in Go constants. The two pipelines with no foreign text at all
-// (query-translate, query-temporal — the caller's own query only) are absent by
-// the same reasoning that keeps them out of the H11 call-site guard list.
-//
-// distill-insights (BudgetDistill, A03-W03-3) is absent for a different reason,
-// and it is a layering statement rather than an omission: its item cap and item
-// count are CONFIG KEYS (distill.max_row_runes x distill.rows_per_call), and the
-// F1 layering rule forbids internal/config from being imported here — hard, via
-// depguard, external test package included. Hand-copied numbers would assert
-// nothing, which is this file's own doctrine, so the gate lives on the other
-// side of the border instead: config.TestDistillDefaultsFitPromptBudget runs
-// exactly this arithmetic against the registry DEFAULTS, and V24
-// (config.validateDistill) runs it against a live OVERRIDE — the half no
-// compile-time gate on either side can see. Both read promptguard.BudgetDistill
-// and promptguard.RuleReserve directly; the direction config -> promptguard is
-// the allowed one.
-func foreignTextPipelines() []budgetCase {
-	return []budgetCase{
-		{
-			pipeline: "query-synthesize",
-			itemCap:  llm.MaxBlockChars,
-			items:    llm.MaxPromptSources,
-			// W02-4: the untrusted framing sentence is a SECOND code-side rule,
-			// spliced in whenever a foreign-text source is in the prompt, and
-			// RuleReserve pays for the nonce rule only. Charged from the
-			// constant rather than a copied number — the same doctrine as
-			// TestRuleReserveCoversRule.
-			fixed:    utf8.RuneCountInString(llm.UntrustedSourceRule),
-			question: true,
-			budget:   promptguard.BudgetSynthesis,
-		},
-		{
-			pipeline: "query-rerank-judge",
-			itemCap:  rrf.RerankContentLimit,
-			items:    rrf.RerankMaxDocs,
-			question: true,
-			budget:   promptguard.BudgetRerankJudge,
-		},
-		{
-			pipeline: "dream-eval",
-			itemCap:  dream.MaxContentLen / 2, // candidates get half (buildEvalPrompt)
-			items:    dream.MaxCandidatesPerKeyword * dream.MaxKeywords,
-			fixed:    dream.MaxContentLen, // the source block, at the full cap
-			budget:   promptguard.BudgetDreamEval,
-		},
-		{
-			pipeline: "sensitivity-audit",
-			itemCap:  llm.ClassifyContentLimit,
-			items:    1, // exactly ONE block per audit question
-			budget:   promptguard.BudgetClassifyAudit,
-		},
-		// distill-insights is ABSENT from this table on purpose, and its budget
-		// is guarded no less closely for it — see the note above the table.
-	}
+// promptBuilders is the closed list of prompt builders, by file below the
+// module root.
+var promptBuilders = map[string]promptBuilder{
+	"internal/llm/synthesize.go": {"query-synthesize", "BudgetSynthesis", passFit,
+		[]string{"llm:TestSynthesisBudgetChargesTheRenderedPrompt", "llm:TestSynthesisBudgetSizesProse"}},
+	"internal/llm/classify.go": {"sensitivity-audit", "BudgetClassifyAudit", passFit,
+		[]string{"llm:TestClassifyPromptStaysInItsBudget", "llm:TestClassifyBudgetKeepsTheCapForProse"}},
+	"internal/rrf/rerank.go": {"query-rerank-judge", "BudgetRerankJudge", passFit,
+		[]string{"rrf:TestRerankJudgePromptStaysInItsBudget", "rrf:TestRerankJudgeBudgetSizesProse"}},
+	"internal/dream/evaluate.go": {"dream-eval", "BudgetDreamEval", passFit,
+		[]string{"dream:TestDreamEvalPromptStaysInItsBudget"}},
+	"internal/dream/decide_eval.go": {"dream-eval", "BudgetDreamEval", passCaps,
+		[]string{"dream:TestDreamRolePromptsStayUnderTheRoleCeiling"}},
+	"internal/dream/recurrence.go": {"dream-recurrence", "BudgetDreamEval", passCaps,
+		[]string{"dream:TestDreamRolePromptsStayUnderTheRoleCeiling"}},
+	"internal/dream/decide_recurrence.go": {"dream-recurrence", "BudgetDreamEval", passCaps,
+		[]string{"dream:TestDreamRolePromptsStayUnderTheRoleCeiling"}},
+	"internal/dream/keywords.go": {"dream-keywords", "BudgetDreamEval", passCaps,
+		[]string{"dream:TestDreamRolePromptsStayUnderTheRoleCeiling"}},
+	"internal/dream/validate_temporal.go": {"dream-temporal", "BudgetDreamEval", passFit,
+		[]string{"dream:TestTemporalReviewPromptStaysInItsBudget"}},
+	"internal/dream/guard_verdict.go": {"guard-verdict", "BudgetGuardVerdict", passFit,
+		[]string{"dream:TestGuardVerdictPromptStaysInItsBudget", "dream:TestGuardVerdictBudgetSizesProse"}},
+	"internal/dream/synthesize_report.go": {"dream-daily-synthesis", "BudgetDailyReport", passCaps,
+		[]string{"dream:TestDailyReportPromptStaysInItsBudget"}},
+	"internal/topiclabel/prompt.go": {"cluster-label", "BudgetClusterLabel", passFit,
+		[]string{"topiclabel:TestClusterLabelPromptStaysInItsBudget"}},
+	"internal/events/distill_extract.go": {"distill-insights", "BudgetDistill", passAssemble,
+		[]string{"events:TestDistillBudgetChargesTheNeutralizedText"}},
+	"internal/llm/recording_translate.go": {"recording-translate", "", passRefuse,
+		[]string{"llm:TestRecordingWindow"}},
 }
 
-// TestPromptBudgetsCoverPipelineConstants is probe (e): every pipeline's worst
-// case must fit its budget.
+// notPromptBuilders is the closed list of files that call the guard without
+// building a prompt it would have to budget, with the reason.
+var notPromptBuilders = map[string]string{
+	// A check: a claim or quote that Neutralize would change is refused, the
+	// text is not rendered from here.
+	"internal/derived/citegate.go": "check, not a prompt",
+	// A label the model wrote is refused when Neutralize would change it.
+	"internal/topiclabel/guard.go": "check, not a prompt",
+	// Renders a derived block's stored content (safeLine), not a prompt.
+	"internal/derived/render.go": "block content, not a prompt",
+	// web-chat tool results: Neutralize inside the JSON of a tool message.
+	// The turn's history budget (chat/engine.go buildHistory) counts the
+	// tool message as it goes on the wire, after the guard and the JSON.
+	"internal/chat/tools.go": "tool results; the history budget counts the wire form",
+	// The goldbench renders gold items an operator chose against a model it
+	// measures; no pipeline of ctx, no budget.
+	"internal/goldbench/axis_keywords.go": "bench harness, no pipeline",
+}
+
+// promptBuilderCall is a call that renders foreign text into a prompt.
+var promptBuilderCall = regexp.MustCompile(`\bpromptguard\.(Wrap|GuardText|GuardLine|Neutralize)\(`)
+
+// TestPromptBudgetsCoverPipelineConstants is the census: every file that
+// renders foreign text into a prompt is a listed prompt builder whose pass is
+// still there and whose worst-case tests exist, or listed as none.
 //
-// Falsifying mutation, and the one the probe was measured against: raise
-// dream.MaxCandidatesPerKeyword from 5 to 50. The dream-eval worst case goes
-// from 10 800 to 100 800 runes against a 16 000-rune budget and this test goes
-// red — WITHOUT a prompt ever being built, which is the point of a static gate:
-// it fires at `go test`, not at the first oversized prompt in production.
+// Falsifying mutations: a new file calling promptguard.GuardText; the
+// promptguard.Fit call removed from rrf/rerank.go; a listed test renamed.
+// Each turns this test red; the worst cases themselves turn the named tests
+// red.
 func TestPromptBudgetsCoverPipelineConstants(t *testing.T) {
-	for _, c := range foreignTextPipelines() {
-		t.Run(c.pipeline, func(t *testing.T) {
-			worst := c.itemCap*c.items + c.fixed + promptguard.RuleReserve
-			if c.question {
-				worst += promptguard.QuestionReserve
+	root := moduleRoot(t)
+	found := map[string]bool{}
+	err := filepath.Walk(filepath.Join(root, "internal"), func(path string, info os.FileInfo, werr error) error {
+		if werr != nil {
+			return werr
+		}
+		if info.IsDir() || !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
+			return nil
+		}
+		src, rerr := os.ReadFile(path)
+		if rerr != nil {
+			return rerr
+		}
+		if promptBuilderCall.MatchString(stripLineComments(string(src))) {
+			rel, _ := filepath.Rel(root, path)
+			found[filepath.ToSlash(rel)] = true
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walk: %v", err)
+	}
+	var bad []string
+	for file := range found {
+		_, builder := promptBuilders[file]
+		_, none := notPromptBuilders[file]
+		if !builder && !none {
+			bad = append(bad, file+": renders foreign text into a prompt and is in no list — name the budget that holds it, "+
+				"its pass and the test that renders its worst case (promptBuilders), or why it builds no prompt")
+		}
+	}
+	for file, b := range promptBuilders {
+		if !found[file] {
+			bad = append(bad, file+": listed as a prompt builder but renders no foreign text any more — a stale line")
+			continue
+		}
+		src, _ := os.ReadFile(filepath.Join(root, file))
+		if b.pass != passCaps && !strings.Contains(stripLineComments(string(src)), string(b.pass)) {
+			bad = append(bad, file+": its budget pass "+string(b.pass)+"…) is gone")
+		}
+		for _, test := range b.tests {
+			if !testExists(t, root, test) {
+				bad = append(bad, file+": the worst-case test "+test+" does not exist")
 			}
-			if worst > c.budget {
-				t.Errorf("%s worst case = %d runes (%d x %d + %d fixed + rule%s), budget %d.\n"+
-					"A cap grew without its budget: either lower the cap again, or raise the budget "+
-					"AND re-check it against the smallest context window the role's chain can resolve to.",
-					c.pipeline, worst, c.itemCap, c.items, c.fixed,
-					map[bool]string{true: " + question", false: ""}[c.question], c.budget)
-			}
-		})
+		}
+	}
+	for file := range notPromptBuilders {
+		if !found[file] {
+			bad = append(bad, file+": listed as no prompt builder but calls the guard no more — a stale line")
+		}
+	}
+	slices.Sort(bad)
+	if len(bad) > 0 {
+		t.Errorf("prompt budget census:\n\t%s", strings.Join(bad, "\n\t"))
+	}
+	if len(found) < 15 {
+		t.Errorf("only %d files call the guard — the scan lost its anchor", len(found))
 	}
 }
 
-// TestRuleReserveCoversRule keeps the gate's rule charge honest: RuleReserve is
-// what every case above pays for the security sentence, so it must actually
-// cover it. Red if Rule's wording ever grows past the reserve.
+// testExists reports whether "<dir>:<Name>" names a test function in a
+// _test.go file of internal/<dir>.
+func testExists(t *testing.T, root, test string) bool {
+	t.Helper()
+	dir, name, ok := strings.Cut(test, ":")
+	if !ok {
+		t.Fatalf("malformed test reference %q", test)
+	}
+	files, err := filepath.Glob(filepath.Join(root, "internal", dir, "*_test.go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	decl := "func " + name + "(t *testing.T)"
+	for _, f := range files {
+		if src, rerr := os.ReadFile(f); rerr == nil && strings.Contains(string(src), decl) {
+			return true
+		}
+	}
+	return false
+}
+
+// stripLineComments drops whole-line comments, so a doc comment that merely
+// names a guard function is no call (the H11 call-site test does the same).
+func stripLineComments(src string) string {
+	lines := strings.Split(src, "\n")
+	out := lines[:0]
+	for _, l := range lines {
+		if !strings.HasPrefix(strings.TrimSpace(l), "//") {
+			out = append(out, l)
+		}
+	}
+	return strings.Join(out, "\n")
+}
+
+// moduleRoot is the module root, verified by its go.mod.
+func moduleRoot(t *testing.T) string {
+	t.Helper()
+	root, err := filepath.Abs("../..")
+	if err != nil {
+		t.Fatalf("resolve module root: %v", err)
+	}
+	if _, serr := os.Stat(filepath.Join(root, "go.mod")); serr != nil {
+		t.Fatalf("scan root %s is not the module root (no go.mod): %v", root, serr)
+	}
+	return root
+}
+
+// TestRuleReserveCoversRule keeps the rule charge honest: RuleReserve is what
+// a static check that does not render the prompt pays for the security
+// sentence, so it must actually cover it. Red if Rule's wording ever grows
+// past the reserve.
 func TestRuleReserveCoversRule(t *testing.T) {
 	got := utf8.RuneCountInString(promptguard.CanonicalRule())
 	if got > promptguard.RuleReserve {
@@ -274,16 +369,12 @@ func TestDailyReportUnlimitedSectionCount(t *testing.T) {
 	if len(limited) == 0 {
 		t.Fatalf("no LIMIT-bounded section found — the scan did not reach the fetchers")
 	}
-
-	// The bounded half feeds the budget check: ten new blocks, each a title +
-	// a category on one line.
-	worst := promptguard.RuleReserve
+	// The bounded half is rendered, not multiplied (#733): the prompt carries
+	// each title and category through clampField, a CGJ per ChatML opener,
+	// beside a system prompt the product never counted. The daily report's
+	// entry in promptBuilders names the test that renders it at these limits.
 	for name, n := range limits {
-		worst += n * (blockTitleMaxRunes + blockCategoryMaxRunes + dailyItemMarkupRunes)
 		t.Logf("bounded section %s: LIMIT %d", name, n)
-	}
-	if worst > promptguard.BudgetDailyReport {
-		t.Errorf("daily report worst case = %d runes, budget %d", worst, promptguard.BudgetDailyReport)
 	}
 }
 

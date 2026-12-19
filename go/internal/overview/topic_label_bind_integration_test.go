@@ -29,6 +29,7 @@ import (
 
 	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/llm"
+	"github.com/GottZ/ctx/internal/promptguard"
 	"github.com/GottZ/ctx/internal/testdb"
 	"github.com/GottZ/ctx/internal/topiclabel"
 )
@@ -104,7 +105,7 @@ func TestTopicLabelAnchor(t *testing.T) {
 		const scope = "i452lbl1"
 		topic, second := i452Generations(t, pool, scope, "internal")
 		calls := 0
-		chat := func(context.Context, topiclabel.Deps, backends.Sensitivity, string, string, []string, *llm.Archive) (string, string, error) {
+		chat := func(context.Context, topiclabel.Deps, backends.Sensitivity, string, string, []string, *llm.Archive, promptguard.Report) (string, string, error) {
 			calls++
 			if calls == 1 {
 				w3Run(t, pool, scope, 45*24*time.Hour, second)
@@ -133,7 +134,7 @@ func TestTopicLabelAnchor(t *testing.T) {
 		const scope = "i452lbl4"
 		topic, second := i452Generations(t, pool, scope, "credentials")
 		calls, floors := 0, 0
-		chat := func(context.Context, topiclabel.Deps, backends.Sensitivity, string, string, []string, *llm.Archive) (string, string, error) {
+		chat := func(context.Context, topiclabel.Deps, backends.Sensitivity, string, string, []string, *llm.Archive, promptguard.Report) (string, string, error) {
 			calls++
 			return `{"label":"Harbour logistics"}`, "fake-model", nil
 		}
@@ -189,7 +190,7 @@ func TestTopicLabelAnchor(t *testing.T) {
 
 			var mu sync.Mutex
 			calls := 0
-			chat := func(context.Context, topiclabel.Deps, backends.Sensitivity, string, string, []string, *llm.Archive) (string, string, error) {
+			chat := func(context.Context, topiclabel.Deps, backends.Sensitivity, string, string, []string, *llm.Archive, promptguard.Report) (string, string, error) {
 				mu.Lock()
 				calls++
 				mu.Unlock()

@@ -24,6 +24,7 @@ import (
 
 	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/llm"
+	"github.com/GottZ/ctx/internal/promptguard"
 	"github.com/GottZ/ctx/internal/testdb"
 )
 
@@ -105,7 +106,7 @@ type fakeChat struct {
 	budgets []time.Duration
 }
 
-func (f *fakeChat) fn(ctx context.Context, _ Deps, required backends.Sensitivity, _, user string, _ []string, _ *llm.Archive) (string, string, error) {
+func (f *fakeChat) fn(ctx context.Context, _ Deps, required backends.Sensitivity, _, user string, _ []string, _ *llm.Archive, _ promptguard.Report) (string, string, error) {
 	if f.before != nil {
 		f.before()
 	}

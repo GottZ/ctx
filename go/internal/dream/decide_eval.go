@@ -244,13 +244,13 @@ func buildDecideEvalPrompt(source, cand BlockInfo, nonce string) (system, user s
 	var b strings.Builder
 	b.WriteString("<source>\n")
 	fmt.Fprintf(&b, "ID: %s\nTitle: %s\nCategory: %s\nUpdated: %s\n",
-		source.ID, promptguard.GuardLine(source.Title), promptguard.GuardLine(source.Category),
+		source.ID, promptguard.GuardLine(promptTitle(source.Title)), promptguard.GuardLine(source.Category),
 		source.UpdatedAt.Format("2006-01-02"))
 	b.WriteString(promptguard.Wrap(nonce, "source",
 		promptguard.GuardText(truncate(source.Content, MaxContentLen))))
 	b.WriteString("\n</source>\n\n<candidate>\n")
 	fmt.Fprintf(&b, "ID: %s\nTitle: %s\nCategory: %s\nUpdated: %s\n",
-		cand.ID, promptguard.GuardLine(cand.Title), promptguard.GuardLine(cand.Category),
+		cand.ID, promptguard.GuardLine(promptTitle(cand.Title)), promptguard.GuardLine(cand.Category),
 		cand.UpdatedAt.Format("2006-01-02"))
 	b.WriteString(promptguard.Wrap(nonce, "candidate",
 		promptguard.GuardText(truncate(cand.Content, MaxContentLen/2))))

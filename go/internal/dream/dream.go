@@ -1210,10 +1210,10 @@ func searchByKeywords(ctx context.Context, pool *pgxpool.Pool, r *Router, typeSe
 // post-batch check alone the batch that crosses the cap still appends in full
 // — ending the cycle at up to cap+MaxCandidatesPerKeyword-1 candidates (29
 // observed in production). MaxCandidatesPerKeyword*MaxKeywords is also the
-// item count promptguard's budget gate models for dream-eval
-// (internal/promptguard/budget_gate_test.go, "dream-eval" row, against
-// promptguard.BudgetDreamEval); the gate's declared worst case is the real
-// worst case only while this guard stands.
+// candidate count the dream-eval budget tests render as the worst case
+// (TestDreamEvalPromptStaysInItsBudget, TestDreamEvalBudgetSizesProse, against
+// promptguard.BudgetDreamEval); that worst case is the real one only while
+// this guard stands.
 //
 // seen is mutated: it enters carrying the source block ID and every candidate
 // already collected, and leaves carrying the newly appended ones. Skipped

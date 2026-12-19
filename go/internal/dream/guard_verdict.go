@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
@@ -445,6 +446,15 @@ func blockRejected(err error) bool {
 // errVerdictCut: the answer stopped at the token cap — no verdict.
 var errVerdictCut = errors.New("dream: guard verdict: answer cut at the token cap")
 
+// errVerdictNoRoom: the pair's prompt does not fit its ceiling
+// (guardVerdictPrompt), so no call is made. It belongs to the PAIR, not to
+// the block: judgePair records the pair as not asked (unsure, no action, the
+// reason in its detail) and the block's other candidates are still judged;
+// a pair too long for the ceiling is the same on every retry, and deferring
+// the whole block on it would keep N from every other candidate until it is
+// given up.
+var errVerdictNoRoom = errors.New("dream: guard verdict: the pair's prompt does not fit its budget")
+
 // errVerdictNoAnswer: the call answered, but with no letter to read.
 var errVerdictNoAnswer = errors.New("dream: guard verdict: no readable letter")
 
@@ -463,6 +473,14 @@ func judgePair(ctx context.Context, pool *pgxpool.Pool, r *Router, n, c *guard.V
 	// archive decision reads them together (archiveDecision).
 	ctx = archiveSeries(ctx)
 	first, err := askVerdict(ctx, pool, r, n, c, true, asked)
+	if errors.Is(err, errVerdictNoRoom) {
+		// No prompt of this pair fits its ceiling (#733): the pair is kept
+		// as not asked, the block goes on with its other candidates. Both
+		// orders render the same parts, so the second would not fit either.
+		p.Verdict, p.Action = guard.VerdictUnsure, guard.VerdictActionNone
+		p.Detail["not_asked"] = "the pair's prompt does not fit its budget"
+		return p, nil
+	}
 	if err != nil {
 		return p, err
 	}
@@ -513,6 +531,7 @@ type verdictAnswer struct {
 	d              llm.Decision
 	thought        bool
 	logprobs       bool // read from logprobs, not parsed from the text
+	nWhole         bool // the prompt showed N's content whole (guardVerdictPrompt)
 	model, backend string
 }
 
@@ -524,9 +543,11 @@ func wantsArchive(a verdictAnswer) bool {
 // eligible: the answer is in the form the verdict was measured in — after
 // thinking, read from logprobs (not a letter parsed from text), on an N shown
 // whole (review M3: a letter without logprobs counted as certainty, and a row
-// without thinking was measured at half the hits).
+// without thinking was measured at half the hits). Whole means within
+// guardVerdictContentCap and not cut by the prompt budget either (nWhole,
+// #733): an N the budget cut is as little proof as one over the cap.
 func eligible(a verdictAnswer, n *guard.VerdictBlock) bool {
-	return a.thought && a.logprobs && len([]rune(n.Content)) <= guardVerdictContentCap
+	return a.thought && a.logprobs && a.nWhole && len([]rune(n.Content)) <= guardVerdictContentCap
 }
 
 // archiveDecision: both orders want the archive, both are eligible, and both
@@ -559,8 +580,19 @@ func keepLetter(d llm.Decision) string {
 // (promptguard.NewNonce: fresh per prompt build).
 func askVerdict(ctx context.Context, pool *pgxpool.Pool, r *Router, n, c *guard.VerdictBlock, nFirst bool, asked *verdictAsked) (verdictAnswer, error) {
 	nonce := promptguard.NewNonce()
-	system := guardVerdictSystemPrompt + "\n\n" + promptguard.Rule(nonce)
-	user := buildGuardVerdictUser(n, c, nFirst, nonce)
+	system, user, nWhole, budget := guardVerdictPrompt(n, c, nFirst, nonce)
+	if user == "" {
+		slog.Warn("dream: guard verdict prompt over its budget, no call; the pair is recorded as not asked",
+			"block_id", n.ID, "candidate_id", c.ID, "n_runes", utf8.RuneCountInString(n.Content),
+			"c_runes", utf8.RuneCountInString(c.Content), "dropped", budget.Dropped,
+			"budget", promptguard.BudgetGuardVerdict, "error", budget.Err)
+		return verdictAnswer{}, errVerdictNoRoom
+	}
+	if budget.Cut() {
+		slog.Warn("dream: guard verdict prompt cut to its budget",
+			"block_id", n.ID, "candidate_id", c.ID, "n_whole", nWhole,
+			"truncated", budget.Truncated, "budget", promptguard.BudgetGuardVerdict)
+	}
 	required := verdictSensitivity(r, n, c)
 
 	entry := newDreamEntry(GuardVerdictPipeline, system, user, []string{n.ID, c.ID}, promptGuardVerdict)
@@ -569,6 +601,7 @@ func askVerdict(ctx context.Context, pool *pgxpool.Pool, r *Router, n, c *guard.
 	}
 	entry.Metadata["decide"] = true
 	entry.Metadata["order"] = map[bool]string{true: "nc", false: "cn"}[nFirst]
+	llm.StampBudget(entry, budget)
 	sent := false
 	defer func() {
 		if sent {
@@ -624,7 +657,7 @@ func askVerdict(ctx context.Context, pool *pgxpool.Pool, r *Router, n, c *guard.
 	}
 	stampDecision(entry, d, guardVerdictCodes)
 	entry.Metadata["thought"] = resp.Thought
-	a := verdictAnswer{d: d, thought: resp.Thought, logprobs: fromLogprobs, backend: backendName(served)}
+	a := verdictAnswer{d: d, thought: resp.Thought, logprobs: fromLogprobs, nWhole: nWhole, backend: backendName(served)}
 	if served != nil {
 		a.model = served.Model
 	}
@@ -688,27 +721,67 @@ func verdictRefsShown(n, c *guard.VerdictBlock) map[string]any {
 var relDE = map[string]string{"topical": "thematisch", "recurrent": "wiederkehrend", "causal": "ursächlich",
 	"factual": "faktisch", "supersedes": "ersetzt", "references": "verweist"}
 
-// buildGuardVerdictUser renders the pair as the measurement did (render.py
-// with refwrap, byte for byte on measured pairs in both orders): each block
-// with its reference lines — every value from the store through verdictLine,
-// the lines together in a nonce-bound block — and its content in a second
-// nonce-bound promptguard.Wrap.
-func buildGuardVerdictUser(n, c *guard.VerdictBlock, nFirst bool, nonce string) string {
-	tn := renderVerdictBlock("NEUER BLOCK (N)", "neu", n, c.ID, nonce)
-	tc := renderVerdictBlock("KANDIDAT (C)", "kandidat", c, n.ID, nonce)
-	parts := []string{tn, tc}
-	if !nFirst {
-		parts = []string{tc, tn}
-	}
-	out := strings.Join(parts, "\n\n")
+// guardVerdictPrompt renders the system prompt and the pair as the
+// measurement did (render.py with refwrap, byte for byte on measured pairs in
+// both orders): each block with its reference lines — every value from the
+// store through verdictLine, the lines together in a nonce-bound block — and
+// its content in a second nonce-bound promptguard.Wrap; with the verdict of
+// its budget pass: whether the prompt shows N's content whole (eligible
+// reads it) and what the pass cut. A pure function of its arguments: the
+// call archive keeps them, and the same pair renders the same prompt
+// (BenchBuildGuardVerdictPrompt).
+//
+// THE BUDGET MEASURES THE PROMPT AS IT IS SENT (#733). The verdict's ceiling
+// is promptguard.BudgetGuardVerdict, the largest of the dream role. The system
+// prompt with its rule, both reference blocks and the frame are fixed; each
+// content counts as its head line and its block as rendered
+// (verdictContent), and promptguard.Fit holds the whole to the ceiling.
+// Without a pass two contents at guardVerdictContentCap rendered 27 710 runes
+// of code and 88 334 of quotes with titles at the write path's caps.
+//
+// The contents are fitted in the order N, C whatever order the prompt shows
+// them in: C is cut first, so N stays whole wherever the budget can hold it
+// beside some of C, and both orders of a pair show the same text. A C cut
+// keeps the archive possible — every essential statement of N must stand in
+// what the prompt shows of C, so it stands in C. Only where C cannot keep a
+// cut at all beside N whole is N cut too (splitVerdictRoom); such an answer
+// is not eligible (nWhole false), like one on an N over the cap. A cut, by
+// the cap or by the budget, ends in the German marker and its head says
+// "hier gekürzt". A pair whose fixed part outgrows the ceiling, or that
+// cannot show both contents, renders "" (askVerdict: no call,
+// errVerdictNoRoom).
+func guardVerdictPrompt(n, c *guard.VerdictBlock, nFirst bool, nonce string) (system, user string, nWhole bool, rep promptguard.Report) {
+	system = guardVerdictSystemPrompt + "\n\n" + promptguard.Rule(nonce)
+	rn := verdictRefs("NEUER BLOCK (N)", "neu", n, c.ID, nonce)
+	rc := verdictRefs("KANDIDAT (C)", "kandidat", c, n.ID, nonce)
+	tail := ""
 	if n.Origin.Session != "" && c.Origin.Session != "" {
 		same := "verschieden"
 		if n.Origin.Session == c.Origin.Session {
 			same = "gleich"
 		}
-		out += "\nSitzung von N und C: " + same + "."
+		tail = "\nSitzung von N und C: " + same + "."
 	}
-	return out + "\n\nUrteil:"
+	tail += "\n\nUrteil:"
+	fixed := utf8.RuneCountInString(system) + utf8.RuneCountInString(rn) + utf8.RuneCountInString(rc) +
+		len("\n\n") + utf8.RuneCountInString(tail)
+
+	in, ic := verdictItem("neu", n, nonce), verdictItem("kandidat", c, nonce)
+	fitted, rep := promptguard.Fit(fixed, []promptguard.Item{in, ic}, promptguard.BudgetGuardVerdict)
+	fn, fc := fitted[0], fitted[1]
+	if rep.Err == nil && fc.Dropped {
+		// C cannot keep a cut beside N whole: the room is split.
+		fn, fc, rep = splitVerdictRoom(fixed, in, ic)
+	}
+	if rep.Err != nil || fn.Dropped || fc.Dropped {
+		return system, "", false, rep
+	}
+	tn, tc := rn+in.Render(fn.Text), rc+ic.Render(fc.Text)
+	parts := []string{tn, tc}
+	if !nFirst {
+		parts = []string{tc, tn}
+	}
+	return system, strings.Join(parts, "\n\n") + tail, fn.Text == n.Content, rep
 }
 
 // verdictLine guards a value of a line position outside the blocks (a title,
@@ -721,10 +794,12 @@ func verdictLine(s string) string {
 	return n
 }
 
-func renderVerdictBlock(name, kind string, b *guard.VerdictBlock, partnerID, nonce string) string {
+// verdictRefs renders the head of one block of the verdict prompt: its name
+// line and its reference lines in their nonce block.
+func verdictRefs(name, kind string, b *guard.VerdictBlock, partnerID, nonce string) string {
 	gl := verdictLine
 	var z []string
-	z = append(z, "Titel: "+gl(b.Title))
+	z = append(z, "Titel: "+gl(promptTitle(b.Title)))
 	tags := "—"
 	if len(b.Tags) > 0 {
 		tags = gl(strings.Join(b.Tags, ", "))
@@ -746,7 +821,7 @@ func renderVerdictBlock(name, kind string, b *guard.VerdictBlock, partnerID, non
 		if rel == "" {
 			rel = gl(l.Relationship)
 		}
-		target := "„" + gl(l.OtherTitle) + "“ (" + l.OtherCreated.UTC().Format("2006-01-02") + ")"
+		target := "„" + gl(promptTitle(l.OtherTitle)) + "“ (" + l.OtherCreated.UTC().Format("2006-01-02") + ")"
 		if l.OtherID == partnerID {
 			target = "DEM ANDEREN BLOCK DIESES PAARS"
 		}
@@ -760,23 +835,85 @@ func renderVerdictBlock(name, kind string, b *guard.VerdictBlock, partnerID, non
 	if len(b.Neighbours) > 0 {
 		nb := make([]string, 0, len(b.Neighbours))
 		for _, v := range b.Neighbours {
-			nb = append(nb, "„"+gl(v.Title)+"“ ("+v.CreatedAt.UTC().Format("2006-01-02")+")")
+			nb = append(nb, "„"+gl(promptTitle(v.Title))+"“ ("+v.CreatedAt.UTC().Format("2006-01-02")+")")
 		}
 		z = append(z, "Weitere ähnliche Blöcke im Bestand: "+strings.Join(nb, "; "))
 	}
 	// The reference lines are foreign text as much as the content: they ride
 	// in a nonce block of their own (kind "<side>-bezuege"), so the rule's
 	// "data only" covers them — not only the line clamp (review 2026-12-16).
-	refs := promptguard.Wrap(nonce, kind+"-bezuege", strings.Join(z, "\n"))
-	z = []string{"=== " + name + " ===", refs}
-	content := []rune(b.Content)
-	shown, head := b.Content, fmt.Sprintf("Inhalt (%d Zeichen):", len(content))
-	if len(content) > guardVerdictContentCap {
-		shown = string(content[:guardVerdictContentCap]) + fmt.Sprintf("\n[… gekürzt, Gesamtlänge %d Zeichen]", len(content))
-		head = fmt.Sprintf("Inhalt (%d Zeichen, hier gekürzt):", len(content))
+	return "=== " + name + " ===\n" + promptguard.Wrap(nonce, kind+"-bezuege", strings.Join(z, "\n"))
+}
+
+// splitVerdictRoom fits the two contents of a verdict prompt when C cannot
+// keep a cut beside N whole: the room the fixed part leaves is split, C keeps
+// up to half of it (all it needs when it needs less), N is cut to the rest,
+// and C then takes what N leaves. Each cut is the longest whose rendering
+// fits (promptguard.CutToFit), counted like promptguard.Fit counts them; a
+// content that cannot keep its floor is left out (the caller asks nothing).
+func splitVerdictRoom(fixed int, in, ic promptguard.Item) (fn, fc promptguard.Fitted, rep promptguard.Report) {
+	rep = promptguard.Report{Budget: promptguard.BudgetGuardVerdict}
+	size := func(it promptguard.Item, text string) int { return utf8.RuneCountInString(it.Render(text)) }
+	fit := func(it promptguard.Item, room int) promptguard.Fitted {
+		if size(it, it.Shown) <= room {
+			return promptguard.Fitted{Text: it.Shown, Keep: -1}
+		}
+		text, keep, ok := promptguard.CutToFit(it, room)
+		if !ok {
+			rep.Dropped++
+			rep.DroppedRefs = append(rep.DroppedRefs, it.Ref)
+			return promptguard.Fitted{Dropped: true, Keep: -1}
+		}
+		if keep < utf8.RuneCountInString(it.Source) {
+			rep.Truncated++
+		}
+		return promptguard.Fitted{Text: text, Keep: keep}
 	}
-	z = append(z, head, promptguard.Wrap(nonce, kind, promptguard.GuardText(shown)))
-	return strings.Join(z, "\n")
+	room := promptguard.BudgetGuardVerdict - fixed
+	fn = fit(in, room-min(size(ic, ic.Shown), room/2))
+	if fn.Dropped {
+		return fn, promptguard.Fitted{Dropped: true, Keep: -1}, rep
+	}
+	fc = fit(ic, room-size(in, fn.Text))
+	if !fc.Dropped {
+		rep.Runes = fixed + size(in, fn.Text) + size(ic, fc.Text)
+	}
+	return fn, fc, rep
+}
+
+// verdictItem is the content of one block of the verdict prompt as an item
+// of its budget pass: shown whole up to guardVerdictContentCap runes, else
+// cut there with the German marker naming the whole length; a cut the budget
+// makes is a prefix of the whole content with the same marker (one marker,
+// never a second behind the cap's).
+func verdictItem(kind string, b *guard.VerdictBlock, nonce string) promptguard.Item {
+	content := []rune(b.Content)
+	marker := fmt.Sprintf("\n[… gekürzt, Gesamtlänge %d Zeichen]", len(content))
+	shown := b.Content
+	if len(content) > guardVerdictContentCap {
+		shown = string(content[:guardVerdictContentCap]) + marker
+	}
+	return promptguard.Item{
+		Ref:    kind,
+		Shown:  shown,
+		Source: b.Content,
+		Render: func(text string) string { return verdictContent(kind, b, text, nonce) },
+		Marker: marker,
+		Floor:  promptguard.MinCutRunes - utf8.RuneCountInString(marker),
+	}
+}
+
+// verdictContent is the one rendering of a block's content in the verdict
+// prompt with the given text: the head line — "hier gekürzt" for any text
+// but the whole content — and the text in its nonce block. It follows the
+// block's reference lines (verdictRefs).
+func verdictContent(kind string, b *guard.VerdictBlock, text, nonce string) string {
+	total := utf8.RuneCountInString(b.Content)
+	head := fmt.Sprintf("Inhalt (%d Zeichen):", total)
+	if text != b.Content {
+		head = fmt.Sprintf("Inhalt (%d Zeichen, hier gekürzt):", total)
+	}
+	return "\n" + head + "\n" + promptguard.Wrap(nonce, kind, promptguard.GuardText(text))
 }
 
 func renderOrigin(o guard.VerdictOrigin) string {

@@ -13,7 +13,6 @@ package dream
 import (
 	"github.com/GottZ/ctx/internal/guard"
 	"github.com/GottZ/ctx/internal/llm"
-	"github.com/GottZ/ctx/internal/promptguard"
 )
 
 // BenchTemporalValidationPrompt liefert den System-Prompt der
@@ -171,9 +170,12 @@ func BenchDecideRecurrenceVerdict(d llm.Decision, gates WriteGates) (verdict str
 }
 
 // BenchBuildGuardVerdictPrompt baut System- und User-Prompt eines
-// guard-verdict-Aufrufs (askVerdict, buildGuardVerdictUser) aus dem Paar in
-// der Reihenfolge nFirst (N vor C) mit der Nonce des Aufrufs — die Form, in
-// der das Aufrufarchiv (#677) die Eingaben des Urteils festhält.
+// guard-verdict-Aufrufs (askVerdict, guardVerdictPrompt samt Budget-Pass,
+// #733) aus dem Paar in der Reihenfolge nFirst (N vor C) mit der Nonce des
+// Aufrufs — die Form, in der das Aufrufarchiv (#677) die Eingaben des
+// Urteils festhält. Der User-Prompt ist "", wenn das Paar nicht ins Budget
+// passt (askVerdict fragt dann nicht).
 func BenchBuildGuardVerdictPrompt(n, c *guard.VerdictBlock, nFirst bool, nonce string) (system, user string) {
-	return guardVerdictSystemPrompt + "\n\n" + promptguard.Rule(nonce), buildGuardVerdictUser(n, c, nFirst, nonce)
+	system, user, _, _ = guardVerdictPrompt(n, c, nFirst, nonce)
+	return system, user
 }

@@ -13,6 +13,7 @@ import (
 	"github.com/GottZ/ctx/internal/dispatch"
 	"github.com/GottZ/ctx/internal/httpx"
 	"github.com/GottZ/ctx/internal/llmlog"
+	"github.com/GottZ/ctx/internal/promptguard"
 	"github.com/GottZ/ctx/internal/prompts"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -890,6 +891,11 @@ type ChainCall struct {
 	// as an exemption with its reason in the call-site census
 	// (internal/callarchive); nil records nothing.
 	Archive *Archive
+	// Budget is the verdict of the prompt budget pass that built System and
+	// User (promptguard.Fit, #733), stamped onto the row as
+	// metadata.promptguard_dropped when it cut or left out anything; the
+	// zero value stamps nothing.
+	Budget promptguard.Report
 }
 
 // GateQuota applies the tenant quota of scope to a resolved chain (T36; GHSA
@@ -985,6 +991,7 @@ func (c ChainCall) Do(ctx context.Context, db *pgxpool.Pool, adm Admission) (*Ch
 	// The variant the row-defining attempt sent, if its row picked one.
 	StampSentVariant(&entry, c.Opts.Variants, attempts)
 	StampServed(&entry, c.Role, served)
+	applyBudgetTelemetry(&entry, c.Budget)
 	// Caller policy, not provenance: fires once, after the walk, only when a
 	// backend answered — and reads the model back off the stamped row.
 	if served != nil && c.OnServed != nil {
