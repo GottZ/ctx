@@ -30,6 +30,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -493,7 +494,7 @@ func TestSearchSensitivityCeilingLeavesOutGrantOnlyBlocks(t *testing.T) {
 // tenant owns three scopes, the floor of the third sits at the second, and
 // the public block of the third is searched with `sensitivity: "public"` by
 // a key of each home scope and by a key of another tenant that reads the
-// scope through a grant. The same in the default tenant, whose row sits at
+// scope through a grant, with a category and without one. The same in the default tenant, whose row sits at
 // `private` and not at `_global`. Before #747 the key with the row's home
 // scope got no rows and every other reader got the floored block.
 //
@@ -519,21 +520,29 @@ func TestSearchSensitivityCeilingTenantRowAwayFromTheFirstScope(t *testing.T) {
 				t.Fatalf("premise: %s reads %v, want %s among them", r.name, r.ar.ReadScopes, scope)
 			}
 			keyCtx := context.WithValue(context.Background(), authResultKey, r.ar)
-			body := map[string]any{"category": "tfr", "limit": 50}
-			if code, got := ceilSearch(t, h, keyCtx, body); code != http.StatusOK || !contains(got, title) {
-				t.Fatalf("premise, %s: status %d, rows %v: the search without a ceiling does not answer %q", r.name, code, got, title)
-			}
-			body["sensitivity"] = "public"
-			code, got := ceilSearch(t, h, keyCtx, body)
-			if code != http.StatusOK {
-				t.Fatalf("%s: status %d under a public ceiling", r.name, code)
-			}
-			if contains(got, title) {
-				t.Errorf("%s: a public ceiling answered the block of %s, which its tenant floors to internal: %v", r.name, scope, got)
-			}
-			body["sensitivity"] = internal
-			if _, got := ceilSearch(t, h, keyCtx, body); !contains(got, title) {
-				t.Errorf("%s: an internal ceiling does not answer the block floored to internal: %v", r.name, got)
+			// With the fixture's category the browse reads the second index
+			// of migration 206, without one the first.
+			for _, category := range []string{"tfr", ""} {
+				name := r.name + ", category " + strconv.Quote(category)
+				body := map[string]any{"limit": 50}
+				if category != "" {
+					body["category"] = category
+				}
+				if code, got := ceilSearch(t, h, keyCtx, body); code != http.StatusOK || !contains(got, title) {
+					t.Fatalf("premise, %s: status %d, rows %v: the search without a ceiling does not answer %q", name, code, got, title)
+				}
+				body["sensitivity"] = "public"
+				code, got := ceilSearch(t, h, keyCtx, body)
+				if code != http.StatusOK {
+					t.Fatalf("%s: status %d under a public ceiling", name, code)
+				}
+				if contains(got, title) {
+					t.Errorf("%s: a public ceiling answered the block of %s, which its tenant floors to internal: %v", name, scope, got)
+				}
+				body["sensitivity"] = internal
+				if _, got := ceilSearch(t, h, keyCtx, body); !contains(got, title) {
+					t.Errorf("%s: an internal ceiling does not answer the block floored to internal: %v", name, got)
+				}
 			}
 		}
 	}

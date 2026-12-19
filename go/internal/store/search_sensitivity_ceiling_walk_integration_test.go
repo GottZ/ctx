@@ -5,7 +5,8 @@ package store_test
 // A browse under a sensitivity ceiling reads its page through a walk
 // (store/blocks_list.go, ceilingWalk): under `credentials` one LATERAL arm
 // per admitted scope on an index of migration 195, below it one arm per
-// admitted scope and admitted level on the index of migration 206. The walk
+// admitted scope and admitted level on an index of migration 206 (the one
+// with the category for a browse with a category). The walk
 // answers the rows of the statement before (searchBlocksSQL under the same
 // ceiling) in its order.
 //
@@ -30,8 +31,8 @@ import (
 // `credentials`), read scopes (one, three, a scope without rows, a scope
 // named twice, an empty list), a category, type exclusions, grants (which a
 // ceiling does not answer in either form), limits, the probe row and cursors
-// (every page of a full paging, random rows of the listing, a tie, a
-// position between rows), for the compact and the full browse — with the
+// (every page of a full paging, without a category and with one, random
+// rows of the listing, a tie, a position between rows), for the compact and the full browse — with the
 // indexes and again after they are dropped. The fixture is the one of the
 // walk of 195 (timestamps that tie in mass within a scope and across scopes,
 // archived blocks), its blocks spread over the four levels.
@@ -81,15 +82,16 @@ func TestCeilingWalkSameRowsAsTheFlatStatement(t *testing.T) {
 			p: store.SearchBlocksParams{ReadScopes: scopes, Category: category, Limit: limit, Compact: compact, After: after,
 				GrantedBlockIDs: grants, TypesExclude: excl, ProbeNext: probe,
 				Sensitivity: &store.SearchSensitivityCeiling{Max: max, Floor: floor}},
-			// Below credentials the index of 206 has no category column.
-			walks: max == backends.SensCredentials || category == "",
+			// Every browse under a ceiling walks: below credentials on the
+			// index of 206 its category, or none, names.
+			walks: true,
 		}
 	}
 	pages, walked := 0, 0
 	check := func(t *testing.T, c kase) []string {
 		t.Helper()
-		base, ba, baseCustom := store.SearchStatementForIndexesTest(c.p, false, false, false)
-		walk, wa, walkCustom := store.SearchStatementForIndexesTest(c.p, true, true, true)
+		base, ba, baseCustom := store.SearchStatementForIndexesTest(c.p, false, false, false, false)
+		walk, wa, walkCustom := store.SearchStatementForIndexesTest(c.p, true, true, true, true)
 		if !baseCustom || strings.Contains(base, "CROSS JOIN LATERAL") {
 			t.Fatalf("%+v: without the indexes the statement is a walk, or not sent for a custom plan (%v)", c.p, baseCustom)
 		}
@@ -116,28 +118,31 @@ func TestCeilingWalkSameRowsAsTheFlatStatement(t *testing.T) {
 		rng := rand.New(rand.NewPCG(744, 2))
 		// Full pagings: every page of every listing at a small page size,
 		// the cursor taken from the page as a client takes it.
-		for _, scopes := range scopeSets {
-			for _, max := range ceilings {
-				for fi, floor := range floors {
-					compact := (fi+len(scopes))%2 == 0
-					keys := listKeys(t, pool, scopes, []string{})
-					var after *store.SearchCursor
-					for page := 0; page <= len(keys)/7+1; page++ {
-						rows := check(t, mk(scopes, max, floor, "", nil, nil, 7, true, compact, after))
-						if len(rows) < 8 {
-							break
-						}
-						// The seventh row of the page, read back by its
-						// position in the admitted listing.
-						var k store.SearchCursor
-						c := store.SearchSensitivityCeiling{Max: max, Floor: floor}
-						lv, sc := store.CeilingBindsForTest(c, scopes)
-						if err := pool.QueryRow(ctx, `SELECT updated_at, id::text FROM context_blocks
+		for _, category := range []string{"", "cat-1"} {
+			for _, scopes := range scopeSets {
+				for _, max := range ceilings {
+					for fi, floor := range floors {
+						compact := (fi+len(scopes))%2 == 0
+						keys := listKeys(t, pool, scopes, []string{})
+						var after *store.SearchCursor
+						for page := 0; page <= len(keys)/7+1; page++ {
+							rows := check(t, mk(scopes, max, floor, category, nil, nil, 7, true, compact, after))
+							if len(rows) < 8 {
+								break
+							}
+							// The seventh row of the page, read back by its
+							// position in the admitted listing.
+							var k store.SearchCursor
+							c := store.SearchSensitivityCeiling{Max: max, Floor: floor}
+							lv, sc := store.CeilingBindsForTest(c, scopes)
+							if err := pool.QueryRow(ctx, `SELECT updated_at, id::text FROM context_blocks
 							WHERE NOT is_archived AND scope = ANY($1::text[]) AND sensitivity = ANY($2::text[])
-							ORDER BY updated_at DESC, id DESC OFFSET $3 LIMIT 1`, sc, lv, (page+1)*7-1).Scan(&k.UpdatedAt, &k.ID); err != nil {
-							t.Fatalf("cursor of page %d: %v", page, err)
+							  AND ($4 = '' OR category = $4)
+							ORDER BY updated_at DESC, id DESC OFFSET $3 LIMIT 1`, sc, lv, (page+1)*7-1, category).Scan(&k.UpdatedAt, &k.ID); err != nil {
+								t.Fatalf("cursor of page %d: %v", page, err)
+							}
+							after = &k
 						}
-						after = &k
 					}
 				}
 			}
@@ -163,13 +168,15 @@ func TestCeilingWalkSameRowsAsTheFlatStatement(t *testing.T) {
 			}
 			check(t, c)
 		}
+		// The count is not a fixed number: the levels follow the hash of
+		// random ids.
 		t.Logf("%d pages compared, %d of them on a walk", pages, walked)
-		if walked < 400 {
-			t.Errorf("%d pages compared on a walk, want at least 400", walked)
+		if walked < 400 || walked != pages {
+			t.Errorf("%d of %d pages compared on a walk, want every page and at least 400", walked, pages)
 		}
 	}
 	t.Run("with_index", run)
-	for _, ix := range []string{"idx_blocks_scope_updated", "idx_blocks_scope_category_updated", "idx_blocks_scope_sensitivity_updated"} {
+	for _, ix := range []string{"idx_blocks_scope_updated", "idx_blocks_scope_category_updated", "idx_blocks_scope_sensitivity_updated", "idx_blocks_scope_category_sensitivity_updated"} {
 		if _, err := pool.Exec(ctx, `DROP INDEX `+ix); err != nil {
 			t.Fatal(err)
 		}

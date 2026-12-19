@@ -120,13 +120,17 @@ ORDER BY updated_at DESC, id DESC`, p.OuterCols, p.PageCols, filter.String(), li
 }
 
 // listIndexes is a reading of the two indexes of migration 195 and of the
-// index of migration 206: whether each stands as its migration builds it.
+// two of migration 206: whether each stands as its migration builds it.
 type listIndexes struct {
 	scope    bool // idx_blocks_scope_updated
 	category bool // idx_blocks_scope_category_updated
 	// sensitivity is idx_blocks_scope_sensitivity_updated (migration 206),
 	// which only a browse under a sensitivity ceiling reads (ceilingWalk).
 	sensitivity bool
+	// sensitivityCategory is idx_blocks_scope_category_sensitivity_updated
+	// (migration 206), which only a browse with a category under a
+	// sensitivity ceiling reads (ceilingWalk).
+	sensitivityCategory bool
 }
 
 // listWalks reports whether a listing with these filters reads the walk, given
@@ -214,12 +218,18 @@ const listIndexReadySQL = `SELECT
 		  AND pg_get_indexdef(indexrelid) = 'CREATE INDEX idx_blocks_scope_category_updated ON public.context_blocks USING btree (scope, category, updated_at DESC, id DESC) WHERE (NOT is_archived)'),
 	EXISTS (SELECT 1 FROM pg_index
 		WHERE indexrelid = to_regclass('public.idx_blocks_scope_sensitivity_updated') AND indisvalid AND indisready
-		  AND pg_get_indexdef(indexrelid) = '` + scopeSensitivityIndexDef + `')`
+		  AND pg_get_indexdef(indexrelid) = '` + scopeSensitivityIndexDef + `'),
+	EXISTS (SELECT 1 FROM pg_index
+		WHERE indexrelid = to_regclass('public.idx_blocks_scope_category_sensitivity_updated') AND indisvalid AND indisready
+		  AND pg_get_indexdef(indexrelid) = '` + scopeCategorySensitivityIndexDef + `')`
 
-// scopeSensitivityIndexDef is the index of migration 206 as PostgreSQL
-// deparses it, the definition the migration adopts and the readiness probe
-// compares with (TestCeilingIndexReadinessIsTheMigrationsDefinition).
+// scopeSensitivityIndexDef and scopeCategorySensitivityIndexDef are the two
+// indexes of migration 206 as PostgreSQL deparses them, the definitions the
+// migration adopts and the readiness probe compares with
+// (TestCeilingIndexReadinessIsTheMigrationsDefinition).
 const scopeSensitivityIndexDef = `CREATE INDEX idx_blocks_scope_sensitivity_updated ON public.context_blocks USING btree (scope, sensitivity, updated_at DESC, id DESC) WHERE ((NOT is_archived) AND (sensitivity <> ''credentials''::text))`
+
+const scopeCategorySensitivityIndexDef = `CREATE INDEX idx_blocks_scope_category_sensitivity_updated ON public.context_blocks USING btree (scope, category, sensitivity, updated_at DESC, id DESC) WHERE ((NOT is_archived) AND (sensitivity <> ''credentials''::text))`
 
 // listIndexProbeInterval is how long a process trusts its last reading of
 // listIndexReadySQL for one database (the rule of
@@ -256,7 +266,7 @@ func listIndexReady(ctx context.Context, pool *pgxpool.Pool) (listIndexes, error
 		}
 	}
 	var ix listIndexes
-	if err := pool.QueryRow(ctx, listIndexReadySQL).Scan(&ix.scope, &ix.category, &ix.sensitivity); err != nil {
+	if err := pool.QueryRow(ctx, listIndexReadySQL).Scan(&ix.scope, &ix.category, &ix.sensitivity, &ix.sensitivityCategory); err != nil {
 		return listIndexes{}, fmt.Errorf("store: list index probe: %w", err)
 	}
 	if keep {
@@ -302,7 +312,7 @@ func searchStatementFor(p searchParams, ix listIndexes) (string, []any) {
 const (
 	ceilingNoWalk     = iota // searchBlocksSQL's statement, planned with its parameters
 	ceilingScopeWalk         // one arm per admitted scope, on an index of migration 195
-	ceilingLevelsWalk        // one arm per admitted scope and level, on the index of migration 206
+	ceilingLevelsWalk        // one arm per admitted scope and level, on an index of migration 206
 )
 
 // ceilingWalk is how a search under a sensitivity ceiling reads its page,
@@ -321,11 +331,15 @@ const (
 //     (ceilingScopeWalk), on the index listWalks names for the listing.
 //   - Below it the arms of that walk would read past every row the ceiling
 //     leaves out, the whole scope where the admitted rows are few and old.
-//     The index of migration 206 carries the level as part of the range:
+//     The indexes of migration 206 carry the level as part of the range:
 //     one arm per admitted scope and admitted level (ceilingLevelsWalk),
-//     each an ordered range of (scope, sensitivity) from the cursor on. It
-//     has no category column, so a listing with a category keeps
-//     searchBlocksSQL's statement below `credentials`.
+//     each an ordered range of (scope, sensitivity) from the cursor on, and
+//     of (scope, category, sensitivity) for a listing with a category, on
+//     the second index. Without that one a category under a ceiling read
+//     the category's admitted range for every page (second review of #744,
+//     at 1 000 000 rows: 1 387 to 16 759 buffers for page 1 where the same
+//     browse without the ceiling reads 14), and an export of a category
+//     pages through exactly this.
 //
 // A full-text query, tags, a type list and the cluster facet keep
 // searchBlocksSQL's statement, as without the ceiling, and so does every
@@ -342,7 +356,7 @@ func ceilingWalk(p searchParams, ix listIndexes) int {
 		}
 		return ceilingNoWalk
 	}
-	if p.Category == "" && ix.sensitivity {
+	if p.Category == "" && ix.sensitivity || p.Category != "" && ix.sensitivityCategory {
 		return ceilingLevelsWalk
 	}
 	return ceilingNoWalk
@@ -360,7 +374,7 @@ func ceilingWalk(p searchParams, ix listIndexes) int {
 //     through a block grant only lies outside the admitted scopes.
 //   - ceilingLevelsWalk crosses the scopes with the admitted levels. Each
 //     arm states `sensitivity <> 'credentials'` as constant text beside its
-//     level, the predicate of the index of migration 206, so the planner can
+//     level, the predicate of the indexes of migration 206, so the planner can
 //     prove the index holds the arm's rows whatever the level parameter is
 //     (below `credentials` the admitted levels never name it).
 //   - Every arm orders by the total order (updated_at, id) and returns its

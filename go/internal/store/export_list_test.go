@@ -25,10 +25,11 @@ func ResetListIndexReadingsForTest() {
 }
 
 // SearchStatementForIndexesTest is SearchStatementForTest with a reading of
-// the index of migration 206 (idx_blocks_scope_sensitivity_updated) as well,
-// and whether searchBlocks sends the statement for a custom plan.
-func SearchStatementForIndexesTest(p SearchBlocksParams, scopeIndex, categoryIndex, sensitivityIndex bool) (sql string, args []any, customPlan bool) {
-	ix := listIndexes{scope: scopeIndex, category: categoryIndex, sensitivity: sensitivityIndex}
+// the indexes of migration 206 (idx_blocks_scope_sensitivity_updated and
+// idx_blocks_scope_category_sensitivity_updated) as well, and whether
+// searchBlocks sends the statement for a custom plan.
+func SearchStatementForIndexesTest(p SearchBlocksParams, scopeIndex, categoryIndex, sensitivityIndex, sensitivityCategoryIndex bool) (sql string, args []any, customPlan bool) {
+	ix := listIndexes{scope: scopeIndex, category: categoryIndex, sensitivity: sensitivityIndex, sensitivityCategory: sensitivityCategoryIndex}
 	sql, args = searchStatementFor(p, ix)
 	return sql, args, p.Sensitivity != nil && ceilingWalk(p, ix) == ceilingNoWalk
 }
@@ -37,6 +38,10 @@ func SearchStatementForIndexesTest(p SearchBlocksParams, scopeIndex, categoryInd
 // compares idx_blocks_scope_sensitivity_updated with, as it stands inside
 // the probe's SQL literal.
 func ScopeSensitivityIndexDefForTest() string { return scopeSensitivityIndexDef }
+
+// ScopeCategorySensitivityIndexDefForTest is the same for
+// idx_blocks_scope_category_sensitivity_updated.
+func ScopeCategorySensitivityIndexDefForTest() string { return scopeCategorySensitivityIndexDef }
 
 // CeilingBindsForTest is the two binds of a ceiling over readScopes: the
 // admitted levels and the admitted read scopes.

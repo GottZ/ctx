@@ -16,7 +16,8 @@
 // A browse under a ceiling now reads a walk (store/blocks_list.go,
 // ceilingWalk): under `credentials` one arm per admitted scope on an index of
 // migration 195, below it one arm per admitted scope and admitted level on
-// the index of migration 206. TestSearchSensitivityCeilingPageCost seeds a
+// an index of migration 206, with a category on the one that carries the
+// category. TestSearchSensitivityCeilingPageCost seeds a
 // store of 60 000 rows with three read scopes of 15 000 rows each — one in
 // which one row in forty is public, one in forty internal and one in forty
 // personal; one that is mostly internal (the broad case); one whose only
@@ -26,9 +27,10 @@
 // both random_page_cost values, as a generic and as a custom plan. A page
 // may read ceilCostArmBuffers per arm, whatever its scopes hold (no case
 // here sets types_exclude, which is a filter in the arms: an arm then reads
-// past the excluded rows and the bound does not hold). A browse
-// with a category below `credentials` keeps the statement before, planned
-// with its parameters; its page may not read more than a tenth of the heap.
+// past the excluded rows and the bound does not hold). A browse with a
+// category below `credentials` kept the statement before until the second
+// review of #744 (1 387 to 16 759 buffers for page 1 at 1 000 000 rows); its
+// cases here hold it to the same bound per arm.
 //
 //	go test -tags=integration ./internal/store/ -run TestSearchSensitivityCeilingPageCost -count=1 -v
 
@@ -156,19 +158,12 @@ func TestSearchSensitivityCeilingPageCost(t *testing.T) {
 	if testing.Short() {
 		t.Skip("integration test")
 	}
-	pool := testdb.SetupSeededTestDB(t, fmt.Sprintf("ceiling-walk-cost-%d", ceilCostRows), ceilCostSeed(ceilCostRows))
+	pool := testdb.SetupSeededTestDB(t, fmt.Sprintf("ceiling-walk-cost-category-%d", ceilCostRows), ceilCostSeed(ceilCostRows))
 	ctx := context.Background()
 	store.ResetListIndexReadingsForTest()
 	tr := &listTracer{}
 	tp := listTracedPool(t, pool, tr)
 
-	var heapPages int64
-	if err := pool.QueryRow(ctx, `SELECT relpages FROM pg_class WHERE oid = 'context_blocks'::regclass`).Scan(&heapPages); err != nil {
-		t.Fatal(err)
-	}
-	if heapPages/10 < 100 {
-		t.Fatalf("premise: a heap of %d pages is too small to tell a page from the store", heapPages)
-	}
 	three := []string{ceilCostScope, ceilCostBroad, ceilCostOld}
 	rpcPools := map[string]*pgxpool.Pool{}
 	for _, rpc := range testdb.RandomPageCosts {
@@ -179,8 +174,7 @@ func TestSearchSensitivityCeilingPageCost(t *testing.T) {
 		scopes   []string
 		max      backends.Sensitivity
 		category string
-		// arms is the number of arms of the walk; 0 is the statement
-		// before, sent for a custom plan.
+		// arms is the number of arms of the walk.
 		arms int
 		// admitted bounds the rows the ceiling admits in the scopes: the
 		// premise that the case is the one its name says.
@@ -193,7 +187,13 @@ func TestSearchSensitivityCeilingPageCost(t *testing.T) {
 		{"three scopes, personal", three, backends.SensPersonal, "", 9, 20000, 23000},
 		{"credentials: the walk of 195", []string{ceilCostBroad}, backends.SensCredentials, "", 1, 15000, 15000},
 		{"credentials with a category: the walk of 195", three, backends.SensCredentials, "cat-1", 3, 2900, 3100},
-		{"a category below credentials: the statement before", []string{ceilCostScope}, backends.SensPublic, "cat-1", 0, 300, 400},
+		// Below credentials a category is part of each arm's range, on the
+		// second index of 206: every public row of the scope has this
+		// category, the broad scope's category is half public and half
+		// internal, and of the three scopes only one holds the third.
+		{"a category, public", []string{ceilCostScope}, backends.SensPublic, "cat-1", 1, 300, 400},
+		{"a category, internal over the broad scope", []string{ceilCostBroad}, backends.SensInternal, "cat-4", 2, 2900, 3100},
+		{"a category, three scopes, personal", three, backends.SensPersonal, "cat-2", 9, 1400, 1700},
 	} {
 		ceiling := &store.SearchSensitivityCeiling{Max: c.max}
 		levels, _ := store.CeilingBindsForTest(*ceiling, c.scopes)
@@ -233,25 +233,6 @@ func TestSearchSensitivityCeilingPageCost(t *testing.T) {
 				t.Fatalf("%s: no arguments traced", name)
 			}
 			_, custom := args[0].(pgx.QueryExecMode)
-			if c.arms == 0 {
-				// The statement before goes out planned with its
-				// parameters: the generic plan cannot see which levels and
-				// scopes the ceiling admits.
-				if !custom || strings.Contains(sql, "CROSS JOIN LATERAL") {
-					t.Fatalf("%s: want the statement before, sent for a custom plan (custom %v):\n%s", name, custom, sql)
-				}
-				args = args[1:]
-				bound := heapPages / 10
-				for _, rpc := range testdb.RandomPageCosts {
-					cost := testdb.ExplainCustom(t, rpcPools[rpc], sql, args...)
-					t.Logf("%s (rpc %s): %d buffers; heap %d pages, bound %d", name, rpc, cost.Buffers, heapPages, bound)
-					if cost.Buffers > bound {
-						t.Errorf("%s (rpc %s): the page reads %d buffers of a heap of %d pages, more than %d: it reads the read scope, not its page\n%s",
-							name, rpc, cost.Buffers, heapPages, bound, cost.Plan)
-					}
-				}
-				continue
-			}
 			if custom || !strings.Contains(sql, "CROSS JOIN LATERAL") || strings.Contains(sql, "AS lv(level)") != (c.max != backends.SensCredentials) {
 				t.Fatalf("%s: want the walk, by level below credentials, sent as every statement (custom %v):\n%s", name, custom, sql)
 			}
