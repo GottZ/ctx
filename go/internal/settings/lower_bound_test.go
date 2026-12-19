@@ -1,0 +1,139 @@
+package settings
+
+// The build of a tenant generation (issue #750: the _global floor is a lower
+// bound) and the record of a row that did not take effect (issue #758), at
+// the settings layer: toOverrides passes every row of the floor key, and a
+// row it reads and cannot use; the owner fold refuses a generation that
+// records one.
+
+import (
+	"context"
+	"errors"
+	"testing"
+
+	"github.com/GottZ/ctx/internal/backends"
+	"github.com/GottZ/ctx/internal/config"
+	"github.com/GottZ/ctx/internal/store"
+)
+
+func buildTenant(t *testing.T, rows ...store.SettingOverride) *config.Config {
+	t.Helper()
+	cfg, issues := buildWith(rows, nil, []string{store.GlobalScope, testTenant})
+	if config.HasErrors(issues) {
+		t.Fatalf("issues: %v", issues)
+	}
+	return cfg
+}
+
+// TestTenantGenerationKeepsTheGlobalFloor: a tenant row on the floor key that
+// names a scope lower than _global, or leaves it out, keeps the _global level
+// for that scope; it raises what it names higher. RED before: the tenant row
+// replaced the _global map.
+func TestTenantGenerationKeepsTheGlobalFloor(t *testing.T) {
+	resetEnv(t)
+	cfg := buildTenant(t,
+		row(ScopeFloorKey, `"{\"a\":\"internal\",\"b\":\"personal\",\"c\":\"public\"}"`),
+		tenantRow(ScopeFloorKey, testTenant, `"{\"a\":\"public\",\"c\":\"credentials\"}"`),
+	)
+	f := cfg.Pool.ScopeSensitivityFloor
+	if f["a"] != backends.SensInternal || f["b"] != backends.SensPersonal || f["c"] != backends.SensCredentials {
+		t.Errorf("floor = %v, want a internal (not lowered), b personal (not dropped), c credentials (raised)", f)
+	}
+	if cfg.Source(ScopeFloorKey) != config.SourceTenant || cfg.RowRefused(ScopeFloorKey) {
+		t.Errorf("source %q refused %v, want tenant, false", cfg.Source(ScopeFloorKey), cfg.RowRefused(ScopeFloorKey))
+	}
+	// The audit key is not covered by the decision: its tenant row replaces.
+	cfg = buildTenant(t,
+		row(AuditMinKey, `"personal"`),
+		tenantRow(AuditMinKey, testTenant, `"internal"`),
+	)
+	if cfg.Pool.LLMAuditMinSensitivity != backends.SensInternal {
+		t.Errorf("audit min = %s, want internal (the tenant row replaces)", cfg.Pool.LLMAuditMinSensitivity)
+	}
+}
+
+// TestRowThatDidNotTakeEffectIsRecorded: a row the build reads and cannot use
+// is recorded on the generation (config.Config.RowRefused), whether its value
+// is not a scalar or names an unknown level, at the tenant's scope or at
+// _global. A _global row a readable tenant row shadows on a key without the
+// merge is not read, and not recorded. RED before: nothing recorded it.
+func TestRowThatDidNotTakeEffectIsRecorded(t *testing.T) {
+	resetEnv(t)
+	for _, c := range []struct {
+		name    string
+		key     string
+		rows    []store.SettingOverride
+		refused bool
+	}{
+		{"floor_tenant_unknown_level", ScopeFloorKey, []store.SettingOverride{
+			row(ScopeFloorKey, `"{\"a\":\"internal\"}"`),
+			tenantRow(ScopeFloorKey, testTenant, `"{\"a\":\"bogus\"}"`)}, true},
+		{"floor_tenant_not_a_scalar", ScopeFloorKey, []store.SettingOverride{
+			tenantRow(ScopeFloorKey, testTenant, `{"a":"internal"}`)}, true},
+		{"floor_global_unknown_level", ScopeFloorKey, []store.SettingOverride{
+			row(ScopeFloorKey, `"{\"a\":\"bogus\"}"`),
+			tenantRow(ScopeFloorKey, testTenant, `"{\"b\":\"internal\"}"`)}, true},
+		{"audit_tenant_not_a_scalar_falls_to_global", AuditMinKey, []store.SettingOverride{
+			row(AuditMinKey, `"internal"`),
+			tenantRow(AuditMinKey, testTenant, `{"x":1}`)}, true},
+		{"audit_tenant_unknown_level", AuditMinKey, []store.SettingOverride{
+			tenantRow(AuditMinKey, testTenant, `"bogus"`)}, true},
+		{"audit_global_shadowed", AuditMinKey, []store.SettingOverride{
+			row(AuditMinKey, `{"x":1}`),
+			tenantRow(AuditMinKey, testTenant, `"personal"`)}, false},
+		{"readable", ScopeFloorKey, []store.SettingOverride{
+			row(ScopeFloorKey, `"{\"a\":\"internal\"}"`),
+			tenantRow(ScopeFloorKey, testTenant, `"{\"a\":\"personal\"}"`)}, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			cfg, _ := buildWith(c.rows, nil, []string{store.GlobalScope, testTenant})
+			if cfg.RowRefused(c.key) != c.refused {
+				t.Errorf("RowRefused(%s) = %v, want %v", c.key, cfg.RowRefused(c.key), c.refused)
+			}
+		})
+	}
+}
+
+// TestOwnerFoldRefusesAGenerationWithARefusedRow: the fold reads a
+// generation that builds while a row on its key did not take effect, at an
+// owner's configuration or at the base, as ErrOwnerConfigFallback, never as
+// the floor it holds. RED before: the fold took it.
+func TestOwnerFoldRefusesAGenerationWithARefusedRow(t *testing.T) {
+	resetEnv(t)
+	ctx := context.Background()
+	refused, _ := config.Build([]config.Override{{Key: ScopeFloorKey, Value: `{"acme":"bogus"}`}}, nil)
+	readable, _ := config.Build([]config.Override{{Key: ScopeFloorKey, Value: `{"acme":"internal"}`}}, nil)
+	if !refused.RowRefused(ScopeFloorKey) || readable.RowRefused(ScopeFloorKey) {
+		t.Fatal("premise: the two generations do not record what they should")
+	}
+	overlay := func(g *config.Config) config.TenantOverlay {
+		return func(context.Context, *config.Config, string) (*config.Config, error) { return g, nil }
+	}
+
+	cs := config.NewStore(readable)
+	cs.SetOverlay(overlay(refused))
+	if f, err := newOwnerFold(ctx, cs, ScopeFloorKey, nil).floorOf("acme", true); !errors.Is(err, ErrOwnerConfigFallback) {
+		t.Errorf("owner's generation: floorOf = %v, %v; want ErrOwnerConfigFallback", f, err)
+	}
+	cs = config.NewStore(refused)
+	cs.SetOverlay(overlay(readable))
+	if f, err := newOwnerFold(ctx, cs, ScopeFloorKey, nil).floorOf(store.GlobalScope, false); !errors.Is(err, ErrOwnerConfigFallback) {
+		t.Errorf("base: floorOf = %v, %v; want ErrOwnerConfigFallback", f, err)
+	}
+	// The audit key's fold does not read the scope floor's record.
+	if _, err := newOwnerFold(ctx, cs, AuditMinKey, nil).generation(store.GlobalScope, false); err != nil {
+		t.Errorf("audit fold over a base with a refused floor row: %v, want none", err)
+	}
+	// Control: readable generations fold.
+	cs = config.NewStore(readable)
+	cs.SetOverlay(overlay(readable))
+	if f, err := newOwnerFold(ctx, cs, ScopeFloorKey, nil).floorOf("acme", true); err != nil || f["acme"] != backends.SensInternal {
+		t.Errorf("control: floorOf = %v, %v; want acme internal", f, err)
+	}
+	if err := RefusedRow(refused, "acme", ScopeFloorKey); !errors.Is(err, ErrOwnerConfigFallback) {
+		t.Errorf("RefusedRow = %v, want ErrOwnerConfigFallback", err)
+	}
+	if err := RefusedRow(readable, "acme", ScopeFloorKey); err != nil {
+		t.Errorf("RefusedRow of a readable generation = %v", err)
+	}
+}

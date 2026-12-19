@@ -26,6 +26,7 @@ type entry struct {
 	Guard   string // "" | "sensitivity-downgrade" — lowering needs a confirm flag (F3 §3.5) | "federation-ingress" (bool) — turning it on needs the registered federation ingress (F-W8) | "toward-off" (bool) — a tenant may only switch it off past the _global value (#677)
 	Tenancy string // tenant-overridable | global-only — MT3-W2: may a tenant override this key on top of _global?
 	Scale   string // "" | "cosine": the value is a cosine (or cosine distance) of the serving embedding model's space (migration 202, cosine.go)
+	Merge   string // "" | MergeMax: a tenant row raises the _global value per entry instead of replacing it (MergesByMax, issue #750)
 
 	defRaw string       // raw default tag value
 	defVal any          // default parsed through the same typed parser
@@ -230,6 +231,10 @@ func buildEntry(owner string, f reflect.StructField, key string, path []int) (en
 	if scale != "" && (scale != ScaleCosine || f.Type != typFloat) {
 		return entry{}, fmt.Errorf("%s: invalid scale tag %q (only %q, on a float field)", loc, scale, ScaleCosine)
 	}
+	merge, err := mergeTag(loc, f, tenancy)
+	if err != nil {
+		return entry{}, err
+	}
 
 	e := entry{
 		Key:     key,
@@ -240,6 +245,7 @@ func buildEntry(owner string, f reflect.StructField, key string, path []int) (en
 		Guard:   guard,
 		Tenancy: tenancy,
 		Scale:   scale,
+		Merge:   merge,
 		defRaw:  def,
 		path:    path,
 		typ:     f.Type,
@@ -253,6 +259,40 @@ func buildEntry(owner string, f reflect.StructField, key string, path []int) (en
 	}
 	e.defVal = defVal
 	return e, nil
+}
+
+// mergeTag is the merge tag of f: "" or MergeMax, on a tenant-overridable
+// scope floor field only (the composition config.Build applies exists for
+// that type).
+func mergeTag(loc string, f reflect.StructField, tenancy string) (string, error) {
+	merge := f.Tag.Get("merge")
+	if merge != "" && (merge != MergeMax || f.Type != typScopeFloor || tenancy != TenancyOverridable) {
+		return "", fmt.Errorf("%s: invalid merge tag %q (only %q, on a tenant-overridable scope floor field)", loc, merge, MergeMax)
+	}
+	return merge, nil
+}
+
+// MergeMax is the merge tag of a tenant-overridable key whose _global value
+// is a lower bound for every tenant (issue #750; the owner's decision of
+// 2026-12-19: a floor the operator sets at _global holds for every tenant, a
+// tenant can make its scopes stricter, never looser). Its one carrier is
+// pool.scope_sensitivity_floor.
+//
+// A generation built from rows at several scopes (a tenant generation:
+// _global and the tenant's scope) does not take the highest scope's row in
+// place of the others for such a key: it takes, per entry, the highest level
+// any of the rows sets (config.Build, settings.toOverrides). A tenant row that
+// sets a scope lower than _global, or leaves it out, lowers nothing. The rule
+// lives in the generation, so every reader of a tenant generation gets it:
+// the request generation of a key, the configuration the background resolves
+// for a tenant, the owner fold (settings.OwnerFloor) and every caller that
+// reads Pool.ScopeSensitivityFloor of a generation directly.
+const MergeMax = "max"
+
+// MergesByMax reports whether key's tenant rows raise its _global value per
+// entry instead of replacing it (MergeMax). Unknown keys do not.
+func MergesByMax(key string) bool {
+	return entryByKey()[key].Merge == MergeMax
 }
 
 // IsGlobalOnly reports whether a registry key is server-global — never

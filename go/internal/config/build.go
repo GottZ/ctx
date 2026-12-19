@@ -24,10 +24,19 @@ const (
 // the sources-map label to record for this override; the zero value defaults to
 // SourceSettings, the per-tenant overlay sets SourceTenant for tenant-won keys
 // (06-C2). It does not affect the effective value, only its attribution.
+//
+// Several overrides of one key are applied in order: the last one wins, and
+// on a MergeMax key each one after the first raises the value per entry
+// instead (the caller passes them lowest precedence first). Refused marks a
+// row the caller could not read a value from (settings: a value that is not
+// a JSON scalar; the caller has said why): Build applies nothing for it and
+// records the key as refused (Config.RowRefused), as it does for an override
+// it refuses itself.
 type Override struct {
-	Key    string
-	Value  string
-	Source string
+	Key     string
+	Value   string
+	Source  string
+	Refused bool
 }
 
 // SecretResolver resolves a secret_ref value (the NAME of a context_secrets
@@ -69,13 +78,25 @@ type admittedOverride struct {
 // degrades to a WARN naming field and reason while the env/default value
 // stays active. SeverityError in the returned issues can therefore only
 // originate from the env base itself, which the boot already fail-fasted on.
+//
+// Every key on which an override was refused, at admission, by a validation
+// drop or by the withdrawal of all overrides, or marked Refused by the
+// caller, is recorded in the generation (RowRefused, issue #758): tolerance
+// keeps the boot alive, and a caller that applies the key as a floor learns
+// that the value is not the one the settings hold.
 func Build(overrides []Override, resolve SecretResolver) (*Config, []Issue) {
 	var issues []Issue
+	refused := map[string]bool{}
 	adm := make([]admittedOverride, 0, len(overrides))
 	for _, o := range overrides {
+		if o.Refused {
+			refused[o.Key] = true
+			continue
+		}
 		a, warn := admitOverride(o, resolve)
 		if warn != nil {
 			issues = append(issues, *warn)
+			refused[o.Key] = true
 			continue
 		}
 		adm = append(adm, a)
@@ -90,25 +111,41 @@ func Build(overrides []Override, resolve SecretResolver) (*Config, []Issue) {
 	for {
 		candidate, runIssues := buildCandidate(adm)
 		if !HasErrors(runIssues) {
-			return candidate, append(issues, runIssues...)
+			return withRefused(candidate, refused), append(issues, runIssues...)
 		}
 
 		keep, dropWarns := dropOffenders(adm, runIssues)
 		if len(dropWarns) > 0 {
 			issues = append(issues, dropWarns...)
+			for _, w := range dropWarns {
+				refused[w.Field] = true // one WARN per dropped override, Field is its key
+			}
 			adm = keep
 			continue
 		}
 		if len(adm) > 0 {
 			issues = append(issues, Issue{Field: "settings", Severity: SeverityWarn,
 				Msg: fmt.Sprintf("validation failed on non-overridden fields — withdrawing all %d DB overrides for this generation", len(adm))})
+			for _, a := range adm {
+				refused[a.e.Key] = true
+			}
 			adm = nil
 			continue
 		}
 		// Pure env build still carries errors: surface them unchanged (the
 		// boot path has already exited on env errors before any Build call).
-		return candidate, append(issues, runIssues...)
+		return withRefused(candidate, refused), append(issues, runIssues...)
 	}
+}
+
+// withRefused records refused in c (Config.RowRefused). An empty set leaves
+// the field nil, so a build without refusals equals the env build it starts
+// from.
+func withRefused(c *Config, refused map[string]bool) *Config {
+	if len(refused) > 0 {
+		c.refused = refused
+	}
+	return c
 }
 
 // admitOverride gates one override against the registry: key known, mutability
@@ -169,6 +206,7 @@ func admitOverride(o Override, resolve SecretResolver) (admittedOverride, *Issue
 func buildCandidate(adm []admittedOverride) (*Config, []Issue) {
 	c, issues := FromEnv()
 	rv := reflect.ValueOf(c).Elem()
+	set := map[string]bool{}
 	for _, a := range adm {
 		val := a.val
 		if s, isSlice := val.([]string); isSlice {
@@ -179,6 +217,12 @@ func buildCandidate(adm []admittedOverride) (*Config, []Issue) {
 		if r, isRoles := val.(RoleList); isRoles {
 			val = slices.Clone(r)
 		}
+		if f, isFloor := val.(ScopeFloor); isFloor && a.e.Merge == MergeMax && set[a.e.Key] {
+			// A later row of a MergeMax key raises what the earlier rows set,
+			// per scope; it does not replace it (issue #750).
+			val = raiseFloor(rv.FieldByIndex(a.e.path).Interface().(ScopeFloor), f)
+		}
+		set[a.e.Key] = true
 		rv.FieldByIndex(a.e.path).Set(reflect.ValueOf(val))
 		src := a.source
 		if src == "" {
@@ -188,6 +232,19 @@ func buildCandidate(adm []admittedOverride) (*Config, []Issue) {
 	}
 	issues = append(issues, Validate(c)...)
 	return c, issues
+}
+
+// raiseFloor returns a fresh floor holding, per scope, the higher level of
+// below and above: a scope only one of them names keeps that one's level.
+func raiseFloor(below, above ScopeFloor) ScopeFloor {
+	out := make(ScopeFloor, len(below)+len(above))
+	for s, l := range below {
+		out[s] = l
+	}
+	for s, l := range above {
+		out[s] = out.Apply(l, s)
+	}
+	return out
 }
 
 // dropOffenders removes every admitted override whose field carries a

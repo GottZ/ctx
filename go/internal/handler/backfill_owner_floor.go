@@ -140,6 +140,12 @@ func searchCeilingFloor(ctx context.Context, cfg ConfigStore, db pgxdb.Querier, 
 			if !resolved {
 				return nil, fmt.Errorf("%w (%s)", settings.ErrOwnerConfigFallback, callerScope)
 			}
+			// A row there that did not take effect leaves snap's floor short of
+			// it (issue #758); the owners' fold does not read it when no
+			// tenant owns callerScope.
+			if err := settings.RefusedRow(snap, callerScope, settings.ScopeFloorKey); err != nil {
+				return nil, err
+			}
 			for s, level := range snap.Pool.ScopeSensitivityFloor {
 				if mine, ok := from[s]; ok {
 					level = backends.MaxSensitivity(mine, level)
@@ -149,4 +155,17 @@ func searchCeilingFloor(ctx context.Context, cfg ConfigStore, db pgxdb.Querier, 
 		}
 	}
 	return settings.OwnerFloor(ctx, db, cfg, from, readScopes)
+}
+
+// callerBackfillFloor is backfillFloor for a request whose own floor,
+// callerFloor, is cfg's (HandleQuery: the request's generation). A floor row
+// of cfg that did not take effect (config.Config.RowRefused, issue #758)
+// leaves callerFloor short of what the settings hold, and the owner fold
+// does not read that row when the key's home scope is no tenant's: it is an
+// error like an owner's, and the caller sends nothing on the floor.
+func (h *QueryHandler) callerBackfillFloor(ctx context.Context, cfg *config.Config, callerFloor config.ScopeFloor, readScopes []string, everyScope bool) (config.ScopeFloor, error) {
+	if err := settings.RefusedRow(cfg, "the request's configuration", settings.ScopeFloorKey); err != nil {
+		return nil, err
+	}
+	return h.backfillFloor(ctx, callerFloor, readScopes, everyScope)
 }

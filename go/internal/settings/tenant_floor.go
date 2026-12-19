@@ -36,8 +36,22 @@ import (
 // cached, and dropped by the settings listener on a write at that scope. A
 // generation that does not build is an error, never the base's value in its
 // place (ErrOwnerConfigFallback): the caller then sends nothing on that floor.
-// A row counts for the scopes of its own tenant only, and the fold takes the
-// higher level, so nothing here lowers what the caller started from.
+// So is a generation that builds while a row on the key it was built from did
+// not take effect (config.Config.RowRefused, issue #758: an unknown level, a
+// value that is not a scalar), the base's included: its value is not the
+// row's, and read as is it would count as no floor. A row counts for the
+// scopes of its own tenant only, and the fold takes the higher level, so
+// nothing here lowers what the caller started from.
+//
+// The _global floor is a lower bound for every scope (issue #750, the owner's
+// decision of 2026-12-19). The rule lives in the generation: config.Build
+// raises a tenant generation's pool.scope_sensitivity_floor by the _global
+// row per scope (config.MergeMax), so the configuration and every row
+// generation read here already hold it, and so does every reader of a
+// generation that does not come here. The fold states it once more for the
+// scopes it answers for, from the base generation it reads anyway: its
+// answer does not depend on the overlay that built a generation, nor on a
+// settings reload between that build and this read.
 
 // ScopeFloorKey is the registry key of config.PoolConfig.ScopeSensitivityFloor
 // (pinned by TestTenantFloorKeysAreTheRegistryKeys).
@@ -53,7 +67,20 @@ const AuditMinKey = "pool.llm_audit_min_sensitivity"
 // owner's. The store says so from the call that returned the generation
 // (SnapshotForTenantResolved); a base read at another time cannot tell, a
 // settings reload in between makes the fallback a different base.
-var ErrOwnerConfigFallback = errors.New("owner floor: an owner's configuration did not build")
+var ErrOwnerConfigFallback = errors.New("owner floor: an owner's configuration is not the one its rows set")
+
+// RefusedRow is the error for a generation g, read for scope, on which a
+// settings row on key did not take effect (config.Config.RowRefused, issue
+// #758): ErrOwnerConfigFallback, since the value is not the one the settings
+// hold. nil when every row on key took effect. A caller that applies key as
+// a floor from a generation it reads itself checks it the way the fold does,
+// and sends nothing on that floor when it is not nil.
+func RefusedRow(g *config.Config, scope, key string) error {
+	if g.RowRefused(key) {
+		return fmt.Errorf("%w (%s): a settings row on %s did not take effect", ErrOwnerConfigFallback, scope, key)
+	}
+	return nil
+}
 
 // Generations is where the fold reads a configuration from: config.Store
 // (handler.ConfigStore and the scheduler's store both are one). The scopes it
@@ -66,16 +93,17 @@ type Generations interface {
 // OwnerFloor returns from raised, per scope of scopes, by the floor the tenant
 // that owns the scope sets: its configuration's floor (a configuration without
 // a row of its own on the key inherits the base's) and the floor of every
-// other row the tenant keeps on the key (foldOtherRows). A scope no tenant
-// owns takes the base's floor. One statement (store.ScopeOwnerConfigs) and
-// config.Store's cached generations, one per scope that holds a row.
+// other row the tenant keeps on the key (foldOtherRows). The base's floor
+// holds for every scope, owned or not, as the lower bound (issue #750). One
+// statement (store.ScopeOwnerConfigs) and config.Store's cached generations,
+// one per scope that holds a row.
 //
 // ctx bounds the statement and the wait for a generation that has to be
 // built; the build itself runs on config.Store's own context and is cached
 // for the next caller. An error (the statement, a generation that did not
 // build, ctx ended first) leaves the caller no floor to apply.
 func OwnerFloor(ctx context.Context, db pgxdb.Querier, gens Generations, from config.ScopeFloor, scopes []string) (config.ScopeFloor, error) {
-	r := newOwnerFold(ctx, gens, from)
+	r := newOwnerFold(ctx, gens, ScopeFloorKey, from)
 	if err := r.foldScopes(db, scopes); err != nil {
 		return nil, err
 	}
@@ -87,11 +115,11 @@ func OwnerFloor(ctx context.Context, db pgxdb.Querier, gens Generations, from co
 // tenant-less pass): the floor of each configuration with a row of its own
 // for the scopes its tenant owns, the floor of every other row for the scopes
 // of its tenant (foldRowsBesideTheConfigs), and the base's floor for every
-// scope no configuration with a row covers. One statement for the rows on the
-// key, one for the configurations among them, one for the tenants of the
+// scope, the lower bound of each (issue #750). One statement for the rows on
+// the key, one for the configurations among them, one for the tenants of the
 // other rows (only when there is such a row).
 func OwnerFloorEveryScope(ctx context.Context, db *pgxpool.Pool, gens Generations, from config.ScopeFloor) (config.ScopeFloor, error) {
-	r := newOwnerFold(ctx, gens, from)
+	r := newOwnerFold(ctx, gens, ScopeFloorKey, from)
 	if err := r.foldEveryScope(db); err != nil {
 		return nil, err
 	}
@@ -104,6 +132,12 @@ func OwnerFloorEveryScope(ctx context.Context, db *pgxpool.Pool, gens Generation
 // OwnerFloor. A scope no tenant owns leaves from as it is (the caller's
 // configuration, the one the background resolved). One statement and the
 // cached generations of the scopes that hold a row.
+//
+// The _global value is not a lower bound here: a tenant row on this key
+// replaces it (the owner's decision of 2026-12-19 names
+// pool.scope_sensitivity_floor alone). A row that did not take effect is an
+// error as for the scope floor (RefusedRow), at the configuration (the base
+// for a configuration without a row of its own) and at every other row.
 func OwnerAuditMin(ctx context.Context, db pgxdb.Querier, gens Generations, from backends.Sensitivity, scope string) (backends.Sensitivity, error) {
 	owners, err := store.ScopeOwnerConfigs(ctx, db, AuditMinKey, []string{scope})
 	if err != nil {
@@ -113,7 +147,7 @@ func OwnerAuditMin(ctx context.Context, db pgxdb.Querier, gens Generations, from
 	if !ok {
 		return from, nil
 	}
-	r := newOwnerFold(ctx, gens, nil)
+	r := newOwnerFold(ctx, gens, AuditMinKey, nil)
 	level := from
 	g, err := r.generation(owner.ConfigScope, slices.Contains(owner.RowScopes, owner.ConfigScope))
 	if err != nil {
@@ -129,21 +163,22 @@ func OwnerAuditMin(ctx context.Context, db pgxdb.Querier, gens Generations, from
 	return level, nil
 }
 
-// ownerFold is one resolution: the generations read so far, by scope, and
-// the fold of their floors into what the caller started from.
+// ownerFold is one resolution of key: the generations read so far, by scope,
+// and the fold of their floors into what the caller started from.
 type ownerFold struct {
 	ctx  context.Context
 	gens Generations
+	key  string
 	seen map[string]*config.Config
 	out  config.ScopeFloor
 }
 
-func newOwnerFold(ctx context.Context, gens Generations, from config.ScopeFloor) *ownerFold {
+func newOwnerFold(ctx context.Context, gens Generations, key string, from config.ScopeFloor) *ownerFold {
 	out := maps.Clone(from)
 	if out == nil {
 		out = config.ScopeFloor{}
 	}
-	return &ownerFold{ctx: ctx, gens: gens, seen: map[string]*config.Config{}, out: out}
+	return &ownerFold{ctx: ctx, gens: gens, key: key, seen: map[string]*config.Config{}, out: out}
 }
 
 // generation is the configuration at configScope. hasRow says the
@@ -153,7 +188,8 @@ func newOwnerFold(ctx context.Context, gens Generations, from config.ScopeFloor)
 // answering for _global is not a fallback: it is that configuration. A
 // configuration without a row of its own on the key inherits the base's
 // value, which the base generation holds: it is read there, without building
-// the tenant's generation.
+// the tenant's generation. Either way a generation on which a row of the key
+// did not take effect is an error (RefusedRow, issue #758).
 func (r *ownerFold) generation(configScope string, hasRow bool) (*config.Config, error) {
 	if g, ok := r.seen[configScope]; ok {
 		return g, nil
@@ -162,6 +198,9 @@ func (r *ownerFold) generation(configScope string, hasRow bool) (*config.Config,
 		// The base generation: config.Store answers the reserved _global
 		// scope with it at once, without a build.
 		base, _ := r.gens.SnapshotForTenantResolved(r.ctx, store.GlobalScope)
+		if err := RefusedRow(base, store.GlobalScope, r.key); err != nil {
+			return nil, err
+		}
 		r.seen[configScope] = base
 		return base, nil
 	}
@@ -170,7 +209,10 @@ func (r *ownerFold) generation(configScope string, hasRow bool) (*config.Config,
 		return nil, fmt.Errorf("owner floor: the wait for %s's configuration ended: %w", configScope, err)
 	}
 	if !resolved {
-		return nil, fmt.Errorf("%w (%s)", ErrOwnerConfigFallback, configScope)
+		return nil, fmt.Errorf("%w (%s): it did not build", ErrOwnerConfigFallback, configScope)
+	}
+	if err := RefusedRow(snap, configScope, r.key); err != nil {
+		return nil, err
 	}
 	r.seen[configScope] = snap
 	return snap, nil
@@ -205,7 +247,16 @@ func (r *ownerFold) foldScopes(db pgxdb.Querier, scopes []string) error {
 	if err != nil {
 		return fmt.Errorf("owner floor: %w", err)
 	}
+	baseFloor, err := r.floorOf(store.GlobalScope, false)
+	if err != nil {
+		return err
+	}
 	for _, s := range scopes {
+		// The lower bound: the base's floor holds for s whatever its owner's
+		// rows say (issue #750).
+		if level, ok := baseFloor[s]; ok {
+			r.fold(s, level)
+		}
 		owner, ok := owners[s]
 		if !ok {
 			owner.ConfigScope = store.GlobalScope
@@ -271,15 +322,15 @@ func (r *ownerFold) foldEveryScope(db *pgxpool.Pool) error {
 		return fmt.Errorf("owner floor: %w", err)
 	}
 	// The scopes whose owner's configuration has a floor row of its own:
-	// that configuration's floor replaces the base's for them.
-	covered := map[string]bool{}
+	// that configuration's floor raises the base's for them. Up to issue
+	// #750 it replaced the base's, so a tenant row could lower a scope the
+	// operator floored, or drop it by leaving it out.
 	for configScope, scopes := range owned {
 		f, err := r.floorOf(configScope, true)
 		if err != nil {
 			return err
 		}
 		for _, s := range scopes {
-			covered[s] = true
 			if level, ok := f[s]; ok {
 				r.fold(s, level)
 			}
@@ -288,14 +339,13 @@ func (r *ownerFold) foldEveryScope(db *pgxpool.Pool) error {
 	if err := r.foldRowsBesideTheConfigs(db, rowScopes, owned); err != nil {
 		return err
 	}
+	// The lower bound for every scope (issue #750).
 	baseFloor, err := r.floorOf(store.GlobalScope, false)
 	if err != nil {
 		return err
 	}
 	for s, level := range baseFloor {
-		if !covered[s] {
-			r.fold(s, level)
-		}
+		r.fold(s, level)
 	}
 	return nil
 }

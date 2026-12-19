@@ -25,6 +25,7 @@ import (
 	"net/http"
 	"slices"
 	"strconv"
+	"strings"
 
 	"github.com/GottZ/ctx/internal/auth"
 	"github.com/GottZ/ctx/internal/backends"
@@ -425,15 +426,16 @@ func (h *SettingsHandler) HandlePut(w http.ResponseWriter, r *http.Request) {
 	}
 	candRows := upsertRow(baseRows, key, normalized, ws)
 	candidate, candIssues := settings.BuildFromRowsScoped(r.Context(), h.pool, candRows, rs, ws, allowShared)
-	if !appliedFromDB(candidate.Source(key)) {
+	if reason, refused := h.writeRefused(r, candidate, candIssues, key, normalized, rs, ws, allowShared); refused {
 		writeJSON(w, http.StatusUnprocessableEntity, map[string]any{
 			"success": false,
-			"error":   fmt.Sprintf("validation: %s: %s", key, issueFor(candIssues, key)),
+			"error":   fmt.Sprintf("validation: %s: %s", key, reason),
 		})
 		return
 	}
 	_, baseIssues := settings.BuildFromRowsScoped(r.Context(), h.pool, baseRows, rs, ws, allowShared)
 	warnings := append(newWarnings(candIssues, baseIssues), shippedCopyWarning(key, raw)...)
+	warnings = append(warnings, heldByGlobalFloor(key, raw, ws, candidate)...)
 
 	// Previous effective value + source, masked, BEFORE the swap. The override
 	// map is precedence-aware so a tenant's own ref name shows, not _global's.
@@ -525,6 +527,62 @@ func shippedCopyWarning(key, raw string) []string {
 	return []string{fmt.Sprintf(
 		"%s: the text equals shipped wording #%d, so it is not an own text — the instance sends the newest shipped wording (#%d) and follows updates; unset the key to drop the copy",
 		key, st.Matches, st.Current.ID)}
+}
+
+// writeRefused reports whether the written value would not take effect, and
+// the build's reason: the candidate's value of key does not come from a
+// settings row. On a MergeMax key (config.MergesByMax) every row of the key
+// counts, so the candidate's source can be the _global row while the written
+// one is refused (issue #758: a level or a form the binary cannot read). The
+// written row is then built alone through the same path, and refused unless
+// it takes effect by itself.
+func (h *SettingsHandler) writeRefused(r *http.Request, candidate *config.Config, candIssues []config.Issue,
+	key string, value json.RawMessage, rs []string, ws string, allowShared bool) (string, bool) {
+	if !appliedFromDB(candidate.Source(key)) {
+		return issueFor(candIssues, key), true
+	}
+	if !config.MergesByMax(key) {
+		return "", false
+	}
+	alone, aloneIssues := settings.BuildFromRowsScoped(r.Context(), h.pool, upsertRow(nil, key, value, ws), rs, ws, allowShared)
+	if alone.RowRefused(key) || !appliedFromDB(alone.Source(key)) {
+		return issueFor(aloneIssues, key), true
+	}
+	return "", false
+}
+
+// heldByGlobalFloor: a tenant admin's write (writeScope is not _global) of a
+// key whose _global value is a lower bound (config.MergesByMax,
+// pool.scope_sensitivity_floor; issue #750) is accepted as written, and a
+// scope it sets below the operator's level keeps the operator's. Said at the write, naming those scopes and the level
+// that holds, since the answer's value is the effective map and not the one
+// written. Accepted rather than refused: the row is the tenant's own value,
+// and it takes effect as written for a scope the operator lowers or drops
+// later. The levels named are what GET /api/settings shows the same caller
+// as the effective value.
+func heldByGlobalFloor(key, raw, writeScope string, cand *config.Config) []string {
+	if !config.MergesByMax(key) || writeScope == store.GlobalScope {
+		return nil
+	}
+	var written map[string]string
+	if json.Unmarshal([]byte(raw), &written) != nil {
+		return nil // the candidate build accepted it, so this does not happen
+	}
+	v, _ := config.RenderValue(cand, key)
+	effective, _ := v.(config.ScopeFloor)
+	var held []string
+	for scope, level := range written {
+		if e, ok := effective[scope]; ok && e.Rank() > backends.Sensitivity(level).Rank() {
+			held = append(held, fmt.Sprintf("%s stays %s", scope, e))
+		}
+	}
+	if len(held) == 0 {
+		return nil
+	}
+	slices.Sort(held)
+	return []string{fmt.Sprintf(
+		"%s: the floor the operator set at _global is a lower bound, a tenant's floor only raises it: %s",
+		key, strings.Join(held, ", "))}
 }
 
 // mcpInstructionsEnabledKey is the switch of the MCP instructions.

@@ -1376,11 +1376,13 @@ func (h *QueryHandler) HandleQuery(w http.ResponseWriter, r *http.Request) {
 	// the floor that tenant set, and rerank and synthesis choose the backend
 	// that receives the candidate's text by this annotation. A floor that
 	// cannot be read leaves every candidate at credentials, like a failed
-	// lookup.
+	// lookup; so does a floor row of this request's configuration that did
+	// not take effect (issue #758): floor, and the grantee floor read from
+	// it, are short of what the settings hold.
 	if sensMap, serr := store.FetchSensitivities(ctx, h.pool, sensIDs); serr != nil {
 		slog.Warn("sensitivity lookup failed; candidates act as credentials",
 			"error", serr, "request_id", requestID)
-	} else if resultFloor, ferr := h.backfillFloor(ctx, floor, sensitivityScopes(sensMap), false); ferr != nil {
+	} else if resultFloor, ferr := h.callerBackfillFloor(ctx, cfg, floor, sensitivityScopes(sensMap), false); ferr != nil {
 		slog.Warn("owner sensitivity floors unreadable; candidates act as credentials",
 			"error", ferr, "request_id", requestID)
 	} else {
@@ -2034,7 +2036,7 @@ func (h *QueryHandler) backfillPending(ctx context.Context, callerFloor config.S
 		floorCtx, cancelFloor = context.WithDeadline(ctx, budgetDeadline)
 		defer cancelFloor()
 	}
-	floor, err := h.backfillFloor(floorCtx, callerFloor, readScopes, !armRuns)
+	floor, err := h.callerBackfillFloor(floorCtx, cfg, callerFloor, readScopes, !armRuns)
 	if err != nil {
 		if floorCtx.Err() != nil && ctx.Err() == nil {
 			slog.Info("query backfill: sync budget spent resolving the sensitivity floors, backfill skipped",
