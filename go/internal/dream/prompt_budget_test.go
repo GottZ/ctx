@@ -150,6 +150,35 @@ func TestDreamEvalAnswersOnlyForTheCandidatesItShows(t *testing.T) {
 	}
 }
 
+// TestDreamEvalNamesTheCandidatesItLeftOut: the evaluation hands the cycle
+// the candidates its prompt did not show, in candidate order, so the write
+// keeps their links (writeLinks); with every candidate shown it names none.
+func TestDreamEvalNamesTheCandidatesItLeftOut(t *testing.T) {
+	cands := budgetCandidates(budgetKinds["quote"], 1)
+	var sent string
+	mockChatJSON(t, func(_ context.Context, _, _, _ string, _ *bool, system, user string, _ llm.Options, _ time.Duration) (*llm.ChatResponse, error) {
+		sent = system + user
+		return &llm.ChatResponse{Message: llm.Message{Role: "assistant", Content: "[]"}}, nil
+	})
+	_, unevaluated, err := evaluateRelationships(context.Background(), nil, newTestRouter(), DreamOptions(), budgetBlock(0, budgetKinds["quote"], 1), cands, 0)
+	if err != nil {
+		t.Fatalf("evaluateRelationships: %v", err)
+	}
+	var want []string
+	for _, c := range cands {
+		if !strings.Contains(sent, `<block id="`+c.ID+`"`) {
+			want = append(want, c.ID)
+		}
+	}
+	if len(want) == 0 || !slices.Equal(unevaluated, want) {
+		t.Errorf("unevaluated %v, want the candidates the prompt does not show %v", unevaluated, want)
+	}
+	prose := budgetCandidates(budgetKinds["prose"], 1)[:3]
+	if _, unevaluated, err = evaluateRelationships(context.Background(), nil, newTestRouter(), DreamOptions(), budgetBlock(0, budgetKinds["prose"], 1), prose, 0); err != nil || unevaluated != nil {
+		t.Errorf("every candidate shown: unevaluated %v, err %v; want none", unevaluated, err)
+	}
+}
+
 // TestDreamEvalWithoutRoomMakesNoCall: a source block whose header alone
 // outgrows the budget makes no call and returns an error. The store cannot
 // hold such a block (title cut to promptTitleRunes, category column of 100

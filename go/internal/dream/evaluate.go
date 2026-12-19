@@ -167,8 +167,9 @@ var ErrOutputCapHit = errors.New("dream: eval output cap hit")
 // builder renders the same prompt from them, its budget pass included);
 // prompted are the first of them the prompt shows. Everything that reads the
 // answer reads prompted: a candidate the budget left out is one the model
-// never saw, so a link to it is no answer (candidateIDs) and the llmlog row
-// does not name it (blockIDs). archiveIDs name every block the inputs hold.
+// never saw, so a link to it is no answer (candidateIDs), the llmlog row
+// does not name it (blockIDs), and the write keeps its existing link
+// (omitted). archiveIDs name every block the inputs hold.
 type evalRequest struct {
 	system, user string
 	nonce        string
@@ -204,7 +205,8 @@ type attemptResult struct {
 // at the max over every involved block's sensitivity (design 03 §2.2, dream
 // row); a zero-value sensitivity folds to credentials (fail-closed).
 func EvaluateRelationships(ctx context.Context, pool *pgxpool.Pool, r *Router, opts llm.Options, source BlockInfo, candidates []BlockInfo) ([]Link, error) {
-	return evaluateRelationships(ctx, pool, r, opts, source, candidates, 0)
+	links, _, err := evaluateRelationships(ctx, pool, r, opts, source, candidates, 0)
+	return links, err
 }
 
 // evaluateRelationships is EvaluateRelationships plus the retrieval telemetry
@@ -212,6 +214,14 @@ func EvaluateRelationships(ctx context.Context, pool *pgxpool.Pool, r *Router, o
 // aggregate cap dropped before this set was handed over (searchByKeywords).
 // The exported form passes 0 — a caller that assembled its own candidate set
 // has no cap of ours to report.
+//
+// The second return value names the candidates this evaluation did not
+// evaluate: the ones the budget pass left out of the prompt (#733). The
+// model never saw them and its answer is filtered to the ones it saw, so no
+// link in the result says anything about them; the cycle hands them to the
+// write (writeLinks), which keeps their existing links as they are instead
+// of sweeping them as stale. The decide path asks every candidate (or fails
+// as a whole) and names none.
 //
 // It owns the cap-hit RETRY POLICY; evalAttempt owns one wire call. At most
 // two calls are ever made, each with its own llmlog row (token and cost
@@ -233,9 +243,9 @@ func EvaluateRelationships(ctx context.Context, pool *pgxpool.Pool, r *Router, o
 //     (llm.applyModelParams), so a model_map num_predict override is scaled
 //     rather than bypassed;
 //   - a cap hit on that retry — and only then — returns ErrOutputCapHit.
-func evaluateRelationships(ctx context.Context, pool *pgxpool.Pool, r *Router, opts llm.Options, source BlockInfo, candidates []BlockInfo, capped int) ([]Link, error) {
+func evaluateRelationships(ctx context.Context, pool *pgxpool.Pool, r *Router, opts llm.Options, source BlockInfo, candidates []BlockInfo, capped int) ([]Link, []string, error) {
 	if len(candidates) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 
 	// Decide mode (dream.decide_mode eval|all): prefill-only pairwise
@@ -246,7 +256,7 @@ func evaluateRelationships(ctx context.Context, pool *pgxpool.Pool, r *Router, o
 	if wantDecide(r, decideStageEval) && decideCapable(r, backends.RoleDream, foldSensitivity(source, candidates)) {
 		links, err := evaluateRelationshipsDecide(ctx, pool, r, source, candidates, capped)
 		if err == nil || !errors.Is(err, errDecideFallback) {
-			return links, err
+			return links, nil, err
 		}
 		slog.Info("dream: decide mode unavailable on the serving backend — falling back to the generating prompt for this block",
 			"block_id", source.ID, "error", err)
@@ -254,35 +264,35 @@ func evaluateRelationships(ctx context.Context, pool *pgxpool.Pool, r *Router, o
 
 	req, err := buildEvalRequest(source, candidates, capped)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	// The call and its cap retry are one group in the call archive (#680).
 	ctx = archiveSeries(ctx)
 
 	res := evalAttempt(ctx, pool, r, req, opts, false)
 	if !res.capHit {
-		return res.links, res.err
+		return res.links, req.omitted(), res.err
 	}
 
 	switch {
 	case r.CapRetryFactor <= 1 || opts.NumPredict <= 0:
 		// Retry disabled (or an uncapped call site, which cannot be scaled):
 		// today's behaviour, plain parse error, transient cooldown.
-		return nil, res.err
+		return nil, nil, res.err
 	case rowPinsMaxTokens(res.served):
 		slog.Warn("dream: output cap hit on a backend row that pins extra_body.max_tokens — retry skipped, it would send the same cap",
 			"block_id", source.ID, "backend", backendName(res.served),
 			"num_predict", opts.NumPredict, "factor", r.CapRetryFactor)
-		return nil, res.err
+		return nil, nil, res.err
 	}
 
 	retryOpts := opts
 	retryOpts.NumPredictScale = r.CapRetryFactor
 	retry := evalAttempt(ctx, pool, r, req, retryOpts, true)
 	if retry.capHit {
-		return nil, fmt.Errorf("%w: %w", ErrOutputCapHit, retry.err)
+		return nil, nil, fmt.Errorf("%w: %w", ErrOutputCapHit, retry.err)
 	}
-	return retry.links, retry.err
+	return retry.links, req.omitted(), retry.err
 }
 
 // errEmptyCutAnswer is evalAttempt's parse error for an empty answer cut at
@@ -367,6 +377,19 @@ func buildEvalRequest(source BlockInfo, candidates []BlockInfo, capped int) (*ev
 		capped:       capped,
 		budget:       budget,
 	}, nil
+}
+
+// omitted names the candidates the budget pass left out of the prompt, in
+// candidate order: the ones past the prompted prefix.
+func (req *evalRequest) omitted() []string {
+	if len(req.prompted) == len(req.candidates) {
+		return nil
+	}
+	ids := make([]string, 0, len(req.candidates)-len(req.prompted))
+	for _, c := range req.candidates[len(req.prompted):] {
+		ids = append(ids, c.ID)
+	}
+	return ids
 }
 
 // evalAttempt performs ONE link-evaluation wire call and turns its answer into

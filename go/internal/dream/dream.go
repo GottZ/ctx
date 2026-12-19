@@ -440,7 +440,7 @@ func RunDreamCycle(ctx context.Context, pool *pgxpool.Pool, r *Router, opts llm.
 	}
 
 	// Step 4: LLM evaluation.
-	links, err := evaluateRelationships(ctx, pool, r, opts, *block, candidates, capped)
+	links, unevaluated, err := evaluateRelationships(ctx, pool, r, opts, *block, candidates, capped)
 	if err != nil {
 		// Preempt semantics pin (MW19, design/02 §4.6 dream-eval row): a
 		// dispatcher preempt is a scheduling decision, not a quality signal
@@ -509,7 +509,14 @@ func RunDreamCycle(ctx context.Context, pool *pgxpool.Pool, r *Router, opts llm.
 	// had just written (live: 394 of 399 sources with a recurrent link had no
 	// other outgoing link). DetectRecurrence reads no context_dream_links, so
 	// detecting before the write costs the detection nothing.
-	written, err := WriteLinks(ctx, pool, typeSet, block.ID, block.Scope, block.QualityScore, links)
+	//
+	// unevaluated are the candidates the eval's budget pass left out of its
+	// prompt (#733): the model never saw them, so their existing links are no
+	// stale links and the sweep keeps them as they are. A candidate the
+	// aggregate cap dropped (capped) never entered the candidate set; its
+	// link is swept like that of any block the search did not return this
+	// cycle, the replace semantics the cycle has always had.
+	written, err := writeLinks(ctx, pool, typeSet, block.ID, block.Scope, block.QualityScore, links, unevaluated)
 	if errors.Is(err, ErrSourceLeftScope) {
 		// Moved or archived during the cycle: no verdict about the block was
 		// recorded, so no back-off step either — a moved block comes back in
