@@ -174,11 +174,14 @@ type distillChunkKey struct {
 
 // distillShown is what the model actually saw: the neutralised payload per
 // chunk key, the prompt-local number → uuid map, and the deduped block ids of
-// the call (the egress trace).
+// the call (the egress trace). belowFloor counts the chunks it did not see
+// because their whole rendered text is shorter than one quote, which the
+// budget pass never measures (#733 B).
 type distillShown struct {
-	text     map[distillChunkKey]string
-	uuid     map[string]string
-	blockIDs []string
+	text       map[distillChunkKey]string
+	uuid       map[string]string
+	blockIDs   []string
+	belowFloor int
 }
 
 // distillKept is ONE insight that survived G1-G7, resolved back onto the corpus.
@@ -621,14 +624,28 @@ func distillBuildPromptWith(items []distillsource.Item, body, nonce string) (sys
 	// measure of the raw text let such a chunk render that many runes above
 	// its room, and the prompt above BudgetDistill. The part is the rendered
 	// chunk itself, so measure and render are one function.
+	//
+	// A CHUNK SHORTER THAN ONE QUOTE IS NO PART AT ALL (#733 B). Its whole
+	// rendered text cannot hold the shortest admissible quote, so it is left
+	// out under any budget: a citation target with no evidence in it. It is
+	// counted apart (shown.belowFloor) and kept out of the budget pass, where
+	// it would take room from the other chunks and, evicted or shortened
+	// there, count as a drop the budget's readers ("cut to budget") would
+	// misread.
 	markup := make([]int, len(items))
 	rendered := make([]string, len(items))
+	below := make([]bool, len(items))
 	parts := make([]promptguard.Part, 0, len(items)+1)
 	parts = append(parts,
 		promptguard.Part{Kind: "rule", Payload: body + promptguard.CanonicalRule(), Priority: promptguard.PriorityRule})
 	for i, it := range items {
 		markup[i] = utf8.RuneCountInString(render(it, ""))
 		rendered[i] = render(it, it.Text)
+		if utf8.RuneCountInString(rendered[i])-markup[i] < derived.MinQuoteRunes {
+			below[i] = true
+			shown.belowFloor++
+			continue
+		}
 		parts = append(parts, promptguard.Part{
 			Kind:     distillWrapKind,
 			Ref:      strconv.Itoa(i),
@@ -661,6 +678,9 @@ func distillBuildPromptWith(items []distillsource.Item, body, nonce string) (sys
 	var droppedRefs []string
 	truncated := 0
 	for i, it := range items {
+		if below[i] {
+			continue
+		}
 		ref := strconv.Itoa(i)
 		r, ok := room[ref]
 		if !ok {
@@ -674,10 +694,10 @@ func distillBuildPromptWith(items []distillsource.Item, body, nonce string) (sys
 		if space < derived.MinQuoteRunes {
 			// What is left cannot even hold the shortest admissible quote. A
 			// block rendered with a marker and a stub of text is not a shorter
-			// source, it is a citation target with no evidence in it.
-			if shortened {
-				droppedRefs = append(droppedRefs, ref)
-			}
+			// source, it is a citation target with no evidence in it. Only a
+			// chunk the budget shortened gets here (a whole one this short is
+			// no part, above), so it is the budget's drop.
+			droppedRefs = append(droppedRefs, ref)
 			continue
 		}
 		payload, wrapped := it.Text, rendered[i]
@@ -705,7 +725,8 @@ func distillBuildPromptWith(items []distillsource.Item, body, nonce string) (sys
 	}
 	rep.Dropped, rep.Truncated, rep.DroppedRefs = len(droppedRefs), truncated, droppedRefs
 	if out.Len() == 0 {
-		return "", "", shown, rep, errors.New("distill: every chunk was evicted by the prompt budget")
+		return "", "", shown, rep, fmt.Errorf("distill: no chunk is left in the prompt: %d dropped by the prompt budget, %d shorter than one quote",
+			rep.Dropped, shown.belowFloor)
 	}
 	// The egress trace, DEDUPED and free of empty ids (round-2 note #16): several
 	// chunks of one part would otherwise repeat its uuid in the uuid[] column,
@@ -726,30 +747,41 @@ func distillBuildPromptWith(items []distillsource.Item, body, nonce string) (sys
 // admissible quote (derived.MinQuoteRunes) of rendered text beside the marker.
 // markup is what the rendering adds around the text.
 //
-// The rendering grows with every rune the cut keeps: one rune of text, plus a
-// CGJ where that rune completes a marker token Neutralize breaks; no token can
-// end in the marker ("[" completes none). So the cut at the room the markup
-// leaves is the longest that can fit, and when its rendering runs over, a
-// binary search over the shorter cuts finds the longest one that does. Text
-// without marker tokens fits at the first cut, as before #722.
+// THE SEARCH RUNS OVER THE KEPT PREFIX, AND THE MARKER IS APPENDED TO IT
+// (#733 A). It used to run over util.TruncateRunesSuffix's limit, a length
+// that includes the marker, bounded by the raw length of the text; that
+// function returns the text unchanged from the raw length on. So a cut could
+// keep no more than len(text)-1-marker runes, which binds where the raw text
+// is shorter than its room but its rendering is not: a short chunk dense in
+// marker tokens. 18 "<|" in a room of the markup plus 53 kept 20 runes (30
+// rendered, below the floor) and the chunk was left out, while 25 runes (37
+// rendered) and the marker need 52.
+//
+// The rendering grows with every rune the prefix keeps: one rune of text, plus
+// a CGJ where that rune completes a marker token Neutralize breaks; no token
+// can end in the marker ("[" completes none). So the prefix at the room the
+// markup and the marker leave is the longest that can fit, and when its
+// rendering runs over, a binary search over the shorter prefixes finds the
+// longest one that does. Text without marker tokens fits at the first prefix,
+// as before #722. The prefix stops one rune short of the whole text: the
+// caller cuts only a chunk whose whole rendering does not fit.
 func distillCutToRoom(text string, room, markup int, render func(string) string) (payload, wrapped string, ok bool) {
 	marker := utf8.RuneCountInString(redact.Truncated)
 	if room-markup-marker < derived.MinQuoteRunes {
 		return "", "", false
 	}
-	cut := func(n int) (string, string, bool) {
-		p := util.TruncateRunesSuffix(text, redact.Truncated, n)
+	runes := []rune(text)
+	cut := func(k int) (string, string, bool) {
+		p := string(runes[:k]) + redact.Truncated
 		w := render(p)
 		return p, w, utf8.RuneCountInString(w) <= room
 	}
-	lo, hi := marker+1, min(room-markup, utf8.RuneCountInString(text)-1)
-	if hi < lo {
+	// cut(0), the marker alone, fits: the room holds the marker and a quote.
+	lo, hi := 0, min(room-markup-marker, len(runes)-1)
+	if hi < 1 {
 		return "", "", false
 	}
 	if payload, wrapped, ok = cut(hi); !ok {
-		if _, _, fits := cut(lo); !fits {
-			return "", "", false
-		}
 		for hi-lo > 1 { // cut(lo) fits, cut(hi) does not
 			mid := lo + (hi-lo)/2
 			if _, _, fits := cut(mid); fits {
@@ -1668,6 +1700,16 @@ func (s *Scheduler) distillOneCall(ctx context.Context, t distillTick, group []d
 	if rep.Cut() {
 		slog.Warn("scheduler: distiller prompt was cut to budget",
 			"dropped", rep.Dropped, "truncated", rep.Truncated, "budget", rep.Budget)
+	}
+	// A whole chunk shorter than one quote is no budget cut and has its own
+	// line (#733 B). It reaches the prompt builder only while
+	// distill.min_row_runes is below derived.MinQuoteRunes, so the line names
+	// that key, not the budget. The body's count stands for every rendering:
+	// it is taken before the budget pass, from the chunk alone, so a variant's
+	// longer system prompt does not move it.
+	if shown.belowFloor > 0 {
+		slog.Warn("scheduler: distiller left out chunks shorter than one quote (distill.min_row_runes lets them in)",
+			"chunks", shown.belowFloor, "min_quote_runes", derived.MinQuoteRunes)
 	}
 
 	started := time.Now()

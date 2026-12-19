@@ -1333,7 +1333,7 @@ func (c *chatCall) outcomeError(plan Plan, attempts []llm.ChainAttempt, err erro
 	if errors.Is(err, llm.ErrPromptOverWindow) {
 		// The window check before the call ended the walk (#721): the
 		// prompt cannot fit the row it would have called, nor any other row
-		// of the chain (llm.WalkChain, windowEnd) — the answer an upstream's
+		// of the chain (llm.WalkChain, walkEnd) — the answer an upstream's
 		// refusal of the prompt gets. Without a wire attempt the request
 		// writes no row (book) and its reservation goes back (close: Abort);
 		// after one (a smaller row refused the prompt before the check) the
@@ -1358,7 +1358,11 @@ func (c *chatCall) outcomeError(plan Plan, attempts []llm.ChainAttempt, err erro
 	if st.last.err == nil {
 		st.last.err = err
 	}
-	a := mapAttemptFailure(st.last, st.failed, lastClass, answerContext{
+	// The attempt the walk names answers, not necessarily the last one: a
+	// walk that ran out of rows answers by a row that could still take the
+	// prompt (llm.WalkChain, #732).
+	last, failed := walkAnswer(err, st.last, st.failed)
+	a := mapAttemptFailure(last, failed, lastClass, answerContext{
 		alias: c.alias, name: c.name(), chain: plan.Chain, relay4xx: c.s.RelayUpstream4xxMessages, snapshot: c.d.Pool.Snapshot,
 	})
 	c.rec.Reason = a.code

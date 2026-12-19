@@ -227,6 +227,10 @@ type foreignLoadTarget struct {
 	// speaks one vocabulary, so one of them is wrong; the round reports it
 	// instead of reading the body with whichever kind came first.
 	conflict bool
+	// gen is the history generation of the target's state when this target
+	// list was synced (syncLocked stamps it; only the round reads it): the
+	// round writes into the state only while it is still of that generation.
+	gen uint64
 }
 
 // foreignLoadTargets derives the probed origins from one pool snapshot: every
@@ -389,6 +393,14 @@ type foreignLoadState struct {
 	hourly          *foreignLoadHour
 	suspectedHourly bool
 	hourlyReadFail  bool // the last due rollup read failed (WARN once, not per round)
+	// gen is the state's history generation (#732): a fresh state takes a
+	// new one, and so does the state when a row leaves the origin and its
+	// hour boundary goes (syncLocked). A round takes the generation with its
+	// targets (the sync of its tick stamps them), a due rollup read from the
+	// state when the round starts (dueHours); either writes only into it
+	// (round): a sample or a read failure from before the history started
+	// over is not the new history's.
+	gen uint64
 }
 
 // foreignLoadDetector holds the per-origin state, the published rows and the
@@ -408,6 +420,7 @@ type foreignLoadDetector struct {
 	mu       sync.Mutex
 	states   map[string]*foreignLoadState
 	order    []string
+	gen      uint64 // the last history generation handed out (newGenLocked)
 	rows     atomic.Pointer[[]foreignLoadRow]
 }
 
@@ -495,33 +508,43 @@ func (d *foreignLoadDetector) kick(ctx context.Context, targets []foreignLoadTar
 	}()
 }
 
+// syncLocked syncs the states with targets and stamps each target with its
+// state's history generation (foreignLoadTarget.gen), for the round kick
+// starts over the same list.
 func (d *foreignLoadDetector) syncLocked(targets []foreignLoadTarget) {
 	keep := make(map[string]bool, len(targets))
 	d.order = d.order[:0]
-	for _, t := range targets {
+	for i := range targets {
+		t := &targets[i]
 		keep[t.origin] = true
 		d.order = append(d.order, t.origin)
 		st := d.states[t.origin]
 		switch {
 		case st == nil:
-			d.states[t.origin] = &foreignLoadState{target: t}
+			st = &foreignLoadState{target: *t, gen: d.newGenLocked()}
+			d.states[t.origin] = st
 		case st.target.kind != t.kind:
 			// Another probe kind reads other counter families: nothing the
 			// state holds compares with them (an sglang sample is no start
-			// for a q4_batch hour). The target starts over; a round of the
-			// old kind still in flight writes nothing (round).
+			// for a q4_batch hour). The target starts over; a round or a
+			// read of the old state still in flight writes nothing (round).
 			st.retire(t.kind, d.log())
-			d.states[t.origin] = &foreignLoadState{target: t}
+			st = &foreignLoadState{target: *t, gen: d.newGenLocked()}
+			d.states[t.origin] = st
 		default:
 			if !coversKeys(t.rollupKeys, st.target.rollupKeys) {
 				// A row left the origin (renamed, moved, deleted): the read of
 				// an hour it served would miss its calls and read ctx's side
 				// short, an excess no foreign client made. The hour boundary
-				// sample and a pending hour go; the next boundary starts over.
+				// sample and a pending hour go; the next boundary starts over,
+				// and a round or a read in flight from before belongs to the
+				// old history (a new generation). A row that joins keeps it.
 				st.mark, st.pending = foreignLoadMark{}, nil
+				st.gen = d.newGenLocked()
 			}
-			st.target = t
+			st.target = *t
 		}
+		t.gen = st.gen
 	}
 	for origin := range d.states {
 		if !keep[origin] {
@@ -529,6 +552,12 @@ func (d *foreignLoadDetector) syncLocked(targets []foreignLoadTarget) {
 		}
 	}
 	d.publishLocked()
+}
+
+// newGenLocked hands out the next history generation (never 0).
+func (d *foreignLoadDetector) newGenLocked() uint64 {
+	d.gen++
+	return d.gen
 }
 
 // retire ends a state whose target changed its probe kind to kind: the
@@ -599,15 +628,21 @@ func (d *foreignLoadDetector) round(ctx context.Context, targets []foreignLoadTa
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	for _, r := range reads {
-		if st := d.states[r.origin]; st != nil {
+		// A read of a state whose history started over while it ran (a
+		// fresh state, a row that left) is for an hour the state no longer
+		// holds: its outcome, a failure too, is not the state's.
+		if st := d.states[r.origin]; st != nil && st.gen == r.gen {
 			st.settleRead(r, set, log)
 		}
 	}
 	for i, t := range targets {
 		st := d.states[t.origin]
-		if st == nil || st.target.kind != t.kind {
-			// Unmarked while the round ran, or marked with another kind: the
-			// body was read with the vocabulary the target no longer has.
+		if st == nil || st.gen != t.gen {
+			// Unmarked while the round ran, marked with another kind (the
+			// body was read with the vocabulary the target no longer has),
+			// or a row left the origin (the sample may stand for a boundary
+			// whose hour the rollup keys no longer cover): the state's
+			// history started over after the round took its targets.
 			continue
 		}
 		held, weight, known := mergeHeld(before, after, wired, t.origin)
@@ -616,11 +651,13 @@ func (d *foreignLoadDetector) round(ctx context.Context, targets []foreignLoadTa
 	d.publishLocked()
 }
 
-// foreignLoadRead is one due hourly rollup read and its outcome.
+// foreignLoadRead is one due hourly rollup read and its outcome; gen is the
+// history generation of the state it was taken from.
 type foreignLoadRead struct {
 	origin string
 	hour   time.Time
 	keys   []string
+	gen    uint64
 	n      int64
 	err    error
 }
@@ -638,7 +675,7 @@ func (d *foreignLoadDetector) dueHours(now time.Time, set foreignLoadSettings) [
 	var due []foreignLoadRead
 	for origin, st := range d.states {
 		if p := st.pending; p != nil && now.Sub(p.Hour.Add(time.Hour)) >= set.grace {
-			due = append(due, foreignLoadRead{origin: origin, hour: p.Hour, keys: st.target.rollupKeys})
+			due = append(due, foreignLoadRead{origin: origin, hour: p.Hour, keys: st.target.rollupKeys, gen: st.gen})
 		}
 	}
 	return due
