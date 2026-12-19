@@ -336,18 +336,37 @@ def read_config_plain(home: os.PathLike | str, *, distinct: bool = True) -> Opti
     """``config.yaml`` of ``home`` as plain data, or None when it is missing, unreadable or no mapping, or holds more
     values than :func:`to_plain` copies, or (with ``distinct``, the member-profile check's reading) two keys of one
     mapping that read as one (used by checks that must treat every such case as 'not configured'). A reader of the
-    default profile's own file passes ``distinct=False``: it takes such a file as before."""
+    default profile's own file passes ``distinct=False``: it takes such a file as before; so do the runtime hooks'
+    readers of a profile's own Discord row (``tools._named_for_discord``, ``hooks.holds_stream``), whose answer for a
+    member profile with such a file does not matter, since its check fails and its turns are refused."""
+    return _config_plain(home, distinct)[0]
+
+
+def config_read_problem(home: os.PathLike | str, *, distinct: bool = True) -> Optional[tuple[str, str]]:
+    """Why :func:`read_config_plain` gives None for ``config.yaml`` of ``home``: ``(how, text)`` with ``how`` one of
+    ``"missing"``, ``"hermes"`` (Hermes' reader refuses it, or it cannot be looked at) and ``"copy"`` (Hermes reads it,
+    the plain copy the check compares cannot hold it: two keys that read as one, too many values, a document that holds
+    itself); None where it reads."""
+    return _config_plain(home, distinct)[1]
+
+
+def _config_plain(home: os.PathLike | str, distinct: bool) -> tuple[Optional[dict[str, Any]], Optional[tuple[str, str]]]:
     path = config_path(home)
     try:
         if not path.is_file():
-            return None
-    except OSError:                       # it cannot be looked at: unreadable
-        return None
+            return None, ("missing", "it is missing")
+    except OSError as exc:                # it cannot be looked at: unreadable
+        return None, ("hermes", f"it cannot be looked at: {shown(exc)}")
     try:
         data = read_config_raw(home)
-        return to_plain(data, distinct=distinct) if isinstance(data, dict) else None
-    except (ConfigNotWritable, HermesUnavailable, ValueError):
-        return None
+    except (ConfigNotWritable, HermesUnavailable, ValueError) as exc:
+        return None, ("hermes", shown(exc))
+    if not isinstance(data, dict):
+        return None, ("hermes", "it holds no mapping")
+    try:
+        return to_plain(data, distinct=distinct), None
+    except ValueError as exc:
+        return None, ("copy", shown(exc))
 
 
 # The most values :func:`to_plain` copies. A YAML alias repeats a part of the document wherever it stands, and Hermes'
@@ -1534,6 +1553,46 @@ def left_core_installs(home: Path) -> list[tuple[str, str]]:
         if used and not ruled_out(row):
             found.add((plugin, label))
     return sorted(found)
+
+
+def left_core_installs_as_written(home: Path, config: dict[str, Any]) -> list[tuple[str, str]]:
+    """:func:`left_core_installs` of ``home`` as it will be once its ``config.yaml`` holds ``config`` (plain data, the
+    file an apply is about to write), nothing written: Hermes is asked about a stand-in home, a folder of the same name
+    whose every entry is a link to the entry of ``home`` but ``config.yaml``, which holds ``config``. Hermes' reading
+    of a home takes the home's files only (:func:`left_core_installs`) and reads them anew at each question, and gives
+    no reason with its answer (``feature_in_use`` answers yes or no, on 0.23.2, 1.0.6 and main): so a dry run and the
+    choice of a member profile judge a feature the profile uses for more than one reason as the apply's check of the
+    written file will (#738 point 3). Raises as :func:`left_core_installs` does, and ``OSError`` where the stand-in
+    cannot be made."""
+    import tempfile
+
+    home = Path(home)
+    with tempfile.TemporaryDirectory(prefix="dsp-as-written-") as folder:
+        stand_in = Path(folder) / home.name
+        stand_in.mkdir()
+        with os.scandir(home) as entries:
+            for entry in entries:
+                if entry.name != "config.yaml":
+                    os.symlink(home / entry.name, stand_in / entry.name)
+        (stand_in / "config.yaml").write_text(_yaml_text(config), encoding="utf-8")
+        return left_core_installs(stand_in)
+
+
+def _yaml_text(config: dict[str, Any]) -> str:
+    """``config`` (plain data) as YAML text Hermes' loader reads back as the same data."""
+    try:
+        import io
+
+        from ruamel.yaml import YAML
+    except ImportError:
+        import yaml  # type: ignore
+
+        return yaml.safe_dump(config, sort_keys=False)
+    out = io.StringIO()
+    writer = YAML(typ="safe")
+    writer.default_flow_style = False
+    writer.dump(config, out)
+    return out.getvalue()
 
 
 def _left_core_ruled_out(home: Path) -> Any:

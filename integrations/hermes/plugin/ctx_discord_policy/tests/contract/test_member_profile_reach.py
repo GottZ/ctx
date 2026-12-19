@@ -814,13 +814,54 @@ def test_red_an_apply_repairs_a_left_core_toolset_in_the_discord_row_and_asks_he
     from dsp.managed import restricted
 
     finding = restricted.left_core_problems(home)
-    assert len(finding) == 1 and finding[0].endswith(
+    assert len(finding) == 1, finding
+    admitted, why = _apply_members(root)
+    assert admitted and not why, why                                        # 4.2.4 refused here (the substance)
+    assert finding[0].endswith(                                             # and its finding had no such note
         "its config.yaml's platform_toolsets.discord names spotify: apply writes the plugin's own list there first and "
         "asks Hermes again before it lets members in"), finding
-    admitted, why = _apply_members(root)
-    assert admitted and not why, why
     assert "spotify" not in (hermes_api.read_config_plain(home) or {})["platform_toolsets"]["discord"]  # written
     assert _hermes_installs(home, tmp_path, monkeypatch) == set()
+
+
+@pytest.mark.parametrize("login", [False, True])
+def test_red_the_choice_of_a_member_profile_judges_the_discord_row_as_the_apply_will(hermes, tmp_path, monkeypatch,
+                                                                                   login):
+    """#738 point 3 (the review of 4.2.5, executed on main): the choice of a member profile and a dry run judge the
+    file an apply is about to write (``check(prepared=True)``); 4.2.5 dropped a left-core feature there as soon as the
+    profile's Discord row named it, also where Hermes counts the profile as using it for a second reason (a Spotify
+    login in ``auth.json``), and so passed a profile the apply's check of the written file keeps out. Hermes is now
+    asked about the home as it will be written: with the login the choice fails as the apply will, without it the
+    profile passes. Red on 4.2.5: the profile with the login passed."""
+    from contract.test_member_profile import _provision, _root
+    from hermes_cli.config import atomic_config_replace, read_user_config_raw
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+
+    from dsp.managed import restricted
+
+    if "spotify" not in _rows():
+        pytest.skip("Spotify has not left this Hermes' core")
+    _test_home(tmp_path, monkeypatch)
+    root = _root(tmp_path, monkeypatch, "model:\n  default: test-model\n  provider: anthropic\n")
+    _provision("fresh")
+    home = root / "profiles" / "fresh"
+    install_in(home)
+    token = set_hermes_home_override(str(home))
+    try:
+        doc = read_user_config_raw(home / "config.yaml")
+        doc.setdefault("platform_toolsets", {}).update(discord=["spotify"])
+        atomic_config_replace(home / "config.yaml", doc)
+    finally:
+        reset_hermes_home_override(token)
+    if login:
+        (home / "auth.json").write_text(json.dumps({"providers": {"spotify": {"access_token": "t"}}}),
+                                        encoding="utf-8")
+    prepared = restricted.check("fresh", root, prepared=True)
+    spotify = [p for p in prepared.problems if "Spotify" in p]
+    assert bool(spotify) == login, prepared.problems
+    if login:
+        assert not prepared.ok and spotify[0].endswith("for another reason"), spotify
+    assert len(restricted.left_core_problems(home)) == 1          # the home on disk: named, with the note on the row
 
 
 WHOLE_CHECK_STALLS = [".env", "auth.json", "skills/notes/SKILL.md"]

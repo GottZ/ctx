@@ -373,12 +373,27 @@ def check_config(name: str, config: Optional[dict[str, Any]], *, home: Optional[
         return ProfileCheck(name, ("the default profile is where unrouted messages and the operators run; it "
                                    "cannot be a member profile",))
     if config is None:
-        return ProfileCheck(name, ("its config.yaml is missing or cannot be read: Hermes would run members' turns "
-                                   "with the platform's default tools",))
+        return ProfileCheck(name, (_unread_config_text(home),))
     off = toolsets_to_disable(home, config) if toolsets_off is _COMPUTE else toolsets_off
     found = tuple(allowed.findings(config, context=context(home, platform_plugins, toolsets_off=off),
                                    unlocked=unlocked))
     return ProfileCheck(name, tuple(f.text for f in found), found)
+
+
+def _unread_config_text(home: Optional[Path]) -> str:
+    """The finding for a member profile whose ``config.yaml`` the check cannot take as plain data, with its cause
+    (``hermes_api.config_read_problem``; the review of 4.2.5: two keys that read as one were named as a file missing or
+    unreadable, which Hermes reads)."""
+    why = hermes_api.config_read_problem(home) if home is not None else None
+    if why is None or why[0] == "missing":
+        return ("its config.yaml is missing or cannot be read: Hermes would run members' turns with the platform's "
+                "default tools")
+    if why[0] == "copy":
+        return (f"its config.yaml holds what the check cannot compare ({why[1]}): Hermes reads the file, the check "
+                "compares a plain copy of it whose keys are text, so it cannot say what members' turns would get; "
+                "write each key of a mapping once, as text")
+    return (f"its config.yaml cannot be read ({why[1]}): Hermes would run members' turns with the platform's default "
+            "tools")
 
 
 def check(name: str, root: Optional[Path] = None, *, unlocked: Iterable[str] = (),
@@ -631,7 +646,8 @@ def home_problems(name: str, home: Path, *, pending: bool = False, workspace_pen
     if config is not None:
         problems += _skill_problems(home, config)
     if name != "default":
-        problems += second_line_problems(home, config) + left_core_problems(home, row_replaced=row_replaced)
+        problems += second_line_problems(home, config) + left_core_problems(
+            home, row_replaced=row_replaced, prepared=config if row_replaced else None)
     written = pending and config is not None
     try:
         present = written or hermes_api.config_path(home).is_file()
@@ -660,7 +676,8 @@ LEFT_CORE_HINTS = {
 }
 
 
-def left_core_problems(home: Path, *, row_replaced: bool = False) -> list[str]:
+def left_core_problems(home: Path, *, row_replaced: bool = False,
+                       prepared: Optional[dict[str, Any]] = None) -> list[str]:
     """A feature that left Hermes' core whose catalog plugin Hermes would install into the member profile by itself
     (:func:`hermes_api.left_core_installs`): Hermes counts the profile as using it (its own reading of the home's
     config.yaml, .env, auth.json and files), and its records in the home's config.yaml do not rule the install out (the
@@ -677,8 +694,14 @@ def left_core_problems(home: Path, *, row_replaced: bool = False) -> list[str]:
 
     A feature the profile's own ``platform_toolsets.discord`` names (:func:`_discord_row_left_core`) is one an apply
     takes out: it writes the plugin's list there before it decides anything, then asks Hermes again about the home as
-    written, and only that check lets members in (#730). With ``row_replaced`` (whether the profile can be chosen for
-    members at all) such a feature is no finding; every other check, ``plan`` included, names it."""
+    written, and only that check lets members in (#730). With ``row_replaced`` (the check of the file an apply is about
+    to write, ``prepared``, else the file on disk with the plugin's own row: a dry run, ``plan``, the preview of
+    ``/policy``, the choice of a member profile), Hermes is
+    asked about the home as it will be written (``hermes_api.left_core_installs_as_written``), so such a feature is a
+    finding exactly where the apply's check of the written file names it: where Hermes still counts the profile as
+    using it for another reason (a login in ``auth.json``, another row), and not where the row was the only one (#738
+    point 3; 4.2.5 dropped it for every reason). Where that cannot be asked, the finding stays. ``check-profile``
+    judges the home as it is on disk and names it with the note that apply repairs the row."""
     try:
         found = hermes_api.left_core_installs(home)
     except hermes_api.LeftCoreBlocked as exc:
@@ -695,14 +718,32 @@ def left_core_problems(home: Path, *, row_replaced: bool = False) -> list[str]:
                 f"failed reading the profile's home ({cause}; the log has the details): what a member's turn would "
                 "run cannot be known"]
     in_row = _discord_row_left_core(home) if found else {}
-    if row_replaced:
-        found = [(plugin, label) for plugin, label in found if plugin not in in_row]
+    still: set[str] = set()                 # features Hermes counts in the home as the apply will write it
+    if row_replaced and any(plugin in in_row for plugin, _label in found):
+        try:
+            if prepared is None:                # the file on disk with the plugin's own Discord row in place
+                from .desired import MEMBER_TOOLSETS
+
+                prepared = copy.deepcopy(hermes_api.read_config_plain(home) or {})
+                toolsets = prepared.get("platform_toolsets")
+                prepared["platform_toolsets"] = {**(toolsets if isinstance(toolsets, dict) else {}),
+                                                 "discord": list(MEMBER_TOOLSETS)}
+            written = {plugin for plugin, _label in hermes_api.left_core_installs_as_written(home, prepared)}
+        except Exception:  # noqa: BLE001 -- not asked: the findings stay (fail closed)
+            logger.warning("ctx_discord_policy: Hermes cannot be asked about %s as an apply writes it", home,
+                           exc_info=True)
+            written = {plugin for plugin, _label in found}
+        still = {plugin for plugin in in_row if plugin in written}
+        found = [(plugin, label) for plugin, label in found if plugin not in in_row or plugin in written]
     return [f"Hermes counts the profile as using {label}, which left its core, and its config.yaml does not rule out "
             f"the install: at the next agent or gateway start Hermes installs the '{plugin}' plugin into the profile by "
             f"itself (hermes_cli/left_core_migration), code and tools no operator moved there; take out what selects it"
             + (f" ({LEFT_CORE_HINTS[plugin]})" if plugin in LEFT_CORE_HINTS else "")
-            + (f"; its config.yaml's platform_toolsets.discord names {', '.join(in_row[plugin])}: apply writes the "
-               "plugin's own list there first and asks Hermes again before it lets members in" if plugin in in_row
+            + (f"; its config.yaml's platform_toolsets.discord names {', '.join(in_row[plugin])}, which apply replaces "
+               "with the plugin's own list, and Hermes counts the profile as using it with that list too, for another "
+               "reason" if plugin in still
+               else f"; its config.yaml's platform_toolsets.discord names {', '.join(in_row[plugin])}: apply writes "
+               "the plugin's own list there first and asks Hermes again before it lets members in" if plugin in in_row
                else "")
             for plugin, label in found]
 
@@ -777,7 +818,10 @@ def second_line_problems(home: Path, config: Optional[dict[str, Any]]) -> list[s
         remedy = (f"point the link at a copy of the plugin, or remove it and install: {install}" if linked
                   else f"remove it, or install over it: {install} --force" if present else f"install it: {install}")
         problems.append(f"the plugin is not installed in its home ({folder} {why}): {_NO_SECOND_LINE}; {remedy}")
-    why = _enable_problem(config, "")
+    # a file the check cannot read as plain data says nothing about its plugin lists: the finding for the file names
+    # that (``check_config``); a missing file has no list, so the plugin is not enabled
+    readable = config is not None or (hermes_api.config_read_problem(home) or ("missing",))[0] == "missing"
+    why = _enable_problem(config, "") if readable else None
     if why:
         problems.append(f"{why}: {_NO_SECOND_LINE}; hermes -p {profile} plugins enable {PLUGIN}")
     elif config is not None and hermes_api.hermes_available():
