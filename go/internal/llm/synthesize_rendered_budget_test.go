@@ -188,7 +188,9 @@ func escapedRun(user, marker string) int {
 // MaxPromptSources sources at MaxBlockChars, every title at the write path's
 // 500 bytes, every category at the column's 100 characters, the question at
 // the query handler's 10 KiB (handler/query.go refuses a longer one), the
-// W02-4 sentence and a date line of three references. 58 115 runes. Sized
+// W02-4 sentence and a date line of three references. 58 115 runes, 61 875
+// at the escape density of the live corpus's 90th percentile
+// (promptguard/budget.go). Sized
 // with short titles and a question of QuestionReserve before (39 287 of the
 // old 40 000; review of #743): categories at their cap alone left the last
 // source cut. It goes red the day a cap or the count grows without the
@@ -201,7 +203,7 @@ func TestSynthesisBudgetSizesProse(t *testing.T) {
 		{Ref: "since march", Date: "2026-03-01", Dir: DirFrom},
 		{Ref: "before christmas", Date: "2026-12-24", Dir: DirUntil},
 	}
-	for _, unit := range []string{renderedKinds["prose"], "abcdefghij"} {
+	for _, unit := range []string{renderedKinds["prose"], "abcdefghij", strings.Repeat("a", 66) + `"`} {
 		sources := renderedSources(unit, MaxPromptSources, 2*MaxBlockChars)
 		for i := range sources {
 			sources[i].Title, sources[i].Category, sources[i].Untrusted = renderedText(unit, 500), renderedText(unit, 100), true

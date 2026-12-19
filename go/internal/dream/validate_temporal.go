@@ -367,9 +367,10 @@ func buildTemporalReviewPrompt(block *BlockInfo) string {
 // whole to the ceiling. The content cap of 3 000 raw runes rendered up to
 // 18 000 runes of quotes (22 106 in all with a title at the write path's
 // cap), above the ceiling of 20 000 it held before; under the ceiling the
-// review holds since the review of #743 no block the store can hold is cut
-// (TestTemporalReviewCutsNoBlockOfTheStore), so a review never records a
-// version whose tail it did not read. A cut the budget gives the
+// review holds since the review of #743 the budget cuts no block the store
+// can hold (TestTemporalReviewCutsNoBlockOfTheStore): a review records its
+// version over the content up to temporalContentLimit, as before the pass,
+// and never over a shorter budget cut. A cut the budget gives the
 // content ends in the truncation marker; the cut at temporalContentLimit
 // still shows none. A title that leaves the content no room for a cut that
 // keeps the floor ("", a dropped item, no call) or no room at all

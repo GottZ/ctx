@@ -35,7 +35,11 @@ const (
 // PROMPT RENDERS IT: markup, system prompt and question included (#733), and
 // every field at its own cap — a title at the 500 bytes the write handlers
 // accept, a category at the column's 100 characters, a tag at
-// store.MaxTagBytes, a query at the 10 KiB the query handler accepts. A
+// store.MaxTagBytes, a query at the 10 KiB the query handler accepts. Prose
+// is measured twice: as text the guard leaves as it is, and at the escape
+// density of the live corpus's 90th percentile (1.5 % of a content's first
+// 800 characters are one of &<>"', measured 19.12.2026 over 11 833 blocks;
+// GuardText renders each as up to six runes). A
 // product of raw caps (item cap x item count + rule + question) is no measure
 // of it: the guard escapes and neutralises the items, and a quote renders as
 // six runes. What a pipeline's text adds beyond prose is cut by its run-time
@@ -45,26 +49,29 @@ const (
 // TestPromptBudgetsCoverPipelineConstants render it, and go red the day a cap
 // grows without its budget growing with it.
 //
-// Tokens at the 9/5 ratio below: 60 000 runes are 33 334 tokens, 34 000 are
-// 18 889, 30 000 are 16 667, 28 000 are 15 556, 20 000 are 11 112.
+// Tokens at the 9/5 ratio below: 64 000 runes are 35 556 tokens, 36 000 are
+// 20 000, 30 000 are 16 667, 20 000 are 11 112, 12 000 are 6 667.
 const (
 	// BudgetSynthesis is query-synthesize: MaxPromptSources sources at
 	// llm.MaxBlockChars with their titles and categories, the caller's
 	// question at the query handler's 10 KiB, the W02-4 sentence and the date
 	// line. Prose at those caps renders 58 115 runes with a date line of three
-	// references (TestSynthesisBudgetSizesProse); the chain's window lowers it further
+	// references, 61 875 at the corpus's escape density
+	// (TestSynthesisBudgetSizesProse); the chain's window lowers it further
 	// (ChainRuneBudget).
-	BudgetSynthesis = 60000
+	BudgetSynthesis = 64000
 	// BudgetRerankJudge is query-rerank-judge: rrf.RerankMaxDocs documents
 	// at rrf.RerankContentLimit with their titles and categories, plus the
 	// query at the query handler's 10 KiB. Prose at those caps renders 27 776
-	// runes (TestRerankJudgeBudgetSizesProse).
-	BudgetRerankJudge = 28000
+	// runes, 29 511 at the corpus's escape density
+	// (TestRerankJudgeBudgetSizesProse).
+	BudgetRerankJudge = 30000
 	// BudgetDreamEval is dream-eval: the source block plus
 	// MaxCandidatesPerKeyword x MaxKeywords candidates at half the cap, with
 	// their titles and categories, held at run time by promptguard.Fit over
-	// the rendered prompt (#733). Prose at all the caps renders 33 206 runes
-	// (TestDreamEvalBudgetSizesProse); sized with one-rune titles (17 628, a
+	// the rendered prompt (#733). Prose at all the caps renders 33 206 runes,
+	// 34 926 at the corpus's escape density (TestDreamEvalBudgetSizesProse);
+	// sized with one-rune titles (17 628, a
 	// ceiling of 20 000) the pass left the last candidates of a full cycle
 	// out from titles of about 40 runes on. The temporal review holds the
 	// same ceiling and cuts no block the store can hold, and the dream
@@ -73,7 +80,7 @@ const (
 	// internal/dream): a dream row whose window holds dream-eval holds every
 	// dream prompt, the guard verdict's included. The largest ceiling of the
 	// dream role.
-	BudgetDreamEval = 34000
+	BudgetDreamEval = 36000
 	// BudgetGuardVerdict is guard-verdict: two blocks at the verdict's
 	// content cap (6 000 runes each, the measurement's) with their reference
 	// lines (titles of 8 links and 3 neighbours each), held at run time by
@@ -93,8 +100,9 @@ const (
 	// three top tags and the three top categories, held at run time by
 	// promptguard.Fit (#733). 24 titles of 500 runes of prose with the tags at
 	// store.MaxTagBytes and the categories at 100 render 19 513 runes
-	// (TestClusterLabelBudgetSizesProse); a raised setting has the pass leave
-	// the last titles out.
+	// (TestClusterLabelBudgetSizesProse); the label prompt neutralises but does
+	// not escape, so the corpus's escape density adds nothing. A raised
+	// setting has the pass leave the last titles out.
 	BudgetClusterLabel = 20000
 	// BudgetDailyReport is dream-daily-synthesis: ten new-block titles plus the
 	// aggregate sections. The section count is guarded separately — three of

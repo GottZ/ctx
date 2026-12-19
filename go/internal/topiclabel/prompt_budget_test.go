@@ -101,7 +101,7 @@ func TestClusterLabelPromptStaysInItsBudget(t *testing.T) {
 // tags of 60 it was 13 569, and three tags at the cap left seven titles out
 // of 16 000 (review of #743).
 func TestClusterLabelBudgetSizesProse(t *testing.T) {
-	for _, unit := range []string{labelKinds["prose"], "abcdefghij"} {
+	for _, unit := range []string{labelKinds["prose"], "abcdefghij", strings.Repeat("a", 66) + `"`} {
 		core := labelCore(unit, 24, 500)
 		for i := range core.Tags {
 			core.Tags[i] = labelText(unit, store.MaxTagBytes)

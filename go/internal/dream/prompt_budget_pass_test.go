@@ -37,18 +37,19 @@ func TestDreamEvalBudgetMeasuresTheRenderedPrompt(t *testing.T) {
 	}
 }
 
-// budgetProseUnits are the two kinds of text the guard leaves as they are:
-// prose with spaces, which the content caps cut back to a word, and prose
-// without (a long compound, a script without spaces), which they cut at the
-// cap itself.
-var budgetProseUnits = []string{budgetKinds["prose"], "abcdefghij"}
+// budgetProseUnits are prose: with spaces, which the content caps cut back to
+// a word; without (a long compound, a script without spaces), which they cut
+// at the cap itself; and at the escape density of the live corpus's 90th
+// percentile (one of &<>"' in 67 characters, promptguard/budget.go).
+var budgetProseUnits = []string{budgetKinds["prose"], "abcdefghij", strings.Repeat("a", 66) + `"`}
 
 // TestDreamEvalBudgetSizesProse: the budget holds the prose worst case of all
 // its caps without cutting anything: the source and MaxCandidatesPerKeyword x
 // MaxKeywords candidates, every title at the write path's 500 bytes
 // (promptTitleRunes), every category at the column's 100 characters, the
 // contents at MaxContentLen and its half. 33 206 runes for prose without
-// spaces (truncate cuts prose with spaces back to a word). Sized with
+// spaces (truncate cuts prose with spaces back to a word), 34 926 at the
+// corpus's escape density. Sized with
 // one-rune titles before (17 628 runes; review of #743): from titles of
 // about 40 runes on, the pass left the last candidates of a full cycle out.
 func TestDreamEvalBudgetSizesProse(t *testing.T) {
@@ -318,7 +319,7 @@ func TestGuardVerdictSplitKeepsBothShortestCuts(t *testing.T) {
 		n, c := pair(tc.n, tc.c, 1)
 		need := shortest(verdictItem("neu", n, budgetNonce)) + shortest(verdictItem("kandidat", c, budgetNonce))
 		base := fixedOf(1) - 1
-		checked, failed := 0, 0
+		checked, failed, halves := 0, 0, 0
 		// Every room around the need, then a coarser step up to where the half
 		// split holds both shortest cuts by itself.
 		for room := need - 5; room <= need+700; room += max(1, (room-need)/16) {
@@ -341,7 +342,25 @@ func TestGuardVerdictSplitKeepsBothShortestCuts(t *testing.T) {
 					t.Errorf("%s, room %d (the shortest cuts need %d): prompt of %d runes, report %+v; want both contents cut within the budget",
 						tc.name, room, need, budgetRunes(system, user), rep)
 				}
+				continue
 			}
+			// Where the half share holds N's shortest cut and leaves C its own,
+			// the split is the half split: N is cut to the half share.
+			in, ic := verdictItem("neu", n, budgetNonce), verdictItem("kandidat", c, budgetNonce)
+			half := room - min(budgetRunes(ic.Render(ic.Shown)), room/2)
+			nText, ok := in.Shown, true
+			if budgetRunes(in.Render(in.Shown)) > half {
+				nText, _, ok = promptguard.CutToFit(in, half)
+			}
+			if ok && half >= shortest(in) && half <= room-shortest(ic) {
+				halves++
+				if !strings.Contains(user, in.Render(nText)) {
+					t.Errorf("%s, room %d: both shortest cuts fit the half split, and N is not cut to the half share", tc.name, room)
+				}
+			}
+		}
+		if halves == 0 {
+			t.Errorf("%s: no room of the sweep is one the half split holds by itself", tc.name)
 		}
 		if failed > 0 {
 			t.Errorf("%s: %d of %d rooms that hold both shortest cuts left the pair without a prompt", tc.name, failed, checked)

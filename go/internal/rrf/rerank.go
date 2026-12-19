@@ -266,7 +266,7 @@ func buildRerankJudgePromptWith(nonce, query string, docsToRerank []SearchResult
 // alone; the prompt carries the content through GuardText (six runes for a
 // quote) and titles and categories nobody counted: 15 documents at the cap
 // rendered 8 567 runes of prose, 20 567 of ChatML openers and 38 567 of
-// quotes against 16 000. A query the budget cannot hold beside the system
+// quotes against the 16 000 it held then. A query the budget cannot hold beside the system
 // prompt is ErrRuleOverBudget (no documents shown).
 //
 // A cut a document gets from the budget ends in the truncation marker; the
