@@ -21,9 +21,8 @@ import (
 // titles of 500 runes of ChatML openers outgrows BudgetClusterLabel. The call
 // gets a prompt within the budget and the pass's report; the archive row
 // still names every block read (the prompt's top tags are counted over all of
-// them), the archived inputs render the prompt on the wire, and the echo gate does not
-// index a credentials title the model never saw: a label that shares a word
-// with it is written. The llmlog row keeps the whole core.
+// them), the archived inputs render the prompt on the wire, and the label is
+// written. The llmlog row keeps the whole core.
 func TestClusterLabelBudgetLeavesTitlesOutOfThePrompt(t *testing.T) {
 	pool := testdb.SetupTestDB(t)
 	ctx := context.Background()
@@ -53,7 +52,7 @@ func TestClusterLabelBudgetLeavesTitlesOutOfThePrompt(t *testing.T) {
 	chat := func(_ context.Context, _ Deps, _ backends.Sensitivity, s, u string, ids []string, a *llm.Archive, b promptguard.Report) (string, string, error) {
 		calls++
 		system, user, blockIDs, arch, budget = s, u, ids, a, b
-		return `{"label":"grafanakluster Verbund"}`, "fake-model", nil
+		return `{"label":"Verbund Übersicht"}`, "fake-model", nil
 	}
 	d := w6Deps(pool, &fakeChat{}, func(d *Deps) {
 		d.Chat = chat
@@ -88,8 +87,60 @@ func TestClusterLabelBudgetLeavesTitlesOutOfThePrompt(t *testing.T) {
 	if !ok || len(arch.Nonces) != 1 || buildUser(arch.Nonces[0], in.Core) != user {
 		t.Error("the archived inputs do not render the prompt on the wire")
 	}
-	if row := w6State(t, pool, topic); row.label != "grafanakluster Verbund" {
-		t.Errorf("label %q (stats %+v); want the label written: the credentials title it shares a word with was not in the prompt", row.label, st)
+	if row := w6State(t, pool, topic); row.label != "Verbund Übersicht" {
+		t.Errorf("label %q (stats %+v); want the label written", row.label, st)
+	}
+}
+
+// TestClusterLabelEchoGateIndexesTitlesTheBudgetLeftOut (review of #743): the
+// prompt's top tags are counted over every block read, so an identifier of a
+// credentials title the budget left out can stand in the prompt as a tag, and
+// a label that echoes it carries it out. The echo gate indexes every
+// sensitive title read, as before the budget pass: such a label is rejected
+// and not written. Base (15971435): the gate indexed the titles the prompt
+// shows only, and the label was written.
+func TestClusterLabelEchoGateIndexesTitlesTheBudgetLeftOut(t *testing.T) {
+	pool := testdb.SetupTestDB(t)
+	ctx := context.Background()
+	const scope = "w743echo"
+	var core []string
+	var leftOut string
+	for i := 0; i < 30; i++ {
+		title := fmt.Sprintf("T%02d ", i) + labelText(labelKinds["openers"], 496)
+		if i == 29 {
+			leftOut = "T29 grafanakluster " + labelText(labelKinds["openers"], 481)
+			core = append(core, w6Block(t, pool, scope, leftOut, "credentials", 7430+i, "grafanakluster"))
+			continue
+		}
+		core = append(core, w6Block(t, pool, scope, title, "internal", 7430+i))
+	}
+	topic := w6Topic(t, pool, scope, core)
+
+	var user string
+	calls := 0
+	chat := func(_ context.Context, _ Deps, _ backends.Sensitivity, _, u string, _ []string, _ *llm.Archive, _ promptguard.Report) (string, string, error) {
+		calls++
+		user = u
+		return `{"label":"grafanakluster Verbund"}`, "fake-model", nil
+	}
+	d := w6Deps(pool, &fakeChat{}, func(d *Deps) {
+		d.Chat = chat
+		d.Cfg.PromptMaxTitles = 30
+	})
+	st := Run(ctx, d, []string{scope})
+	if calls != 1 {
+		t.Fatalf("calls %d, stats %+v; want one call", calls, st)
+	}
+	// Premise: the credentials title is not in the prompt, its identifier is,
+	// as a tag.
+	if strings.Contains(user, leftOut[:20]) || !strings.Contains(user, "Tags: grafanakluster") {
+		t.Fatalf("premise: want the credentials title left out and its identifier among the tags; prompt of %d runes", labelRunes(user))
+	}
+	if st.RejectedEcho != 1 || st.Labeled != 0 {
+		t.Errorf("stats %+v; want the label rejected by the echo gate", st)
+	}
+	if row := w6State(t, pool, topic); row.label == "grafanakluster Verbund" {
+		t.Errorf("label %q written; want it rejected: it echoes a credentials title through the tags", row.label)
 	}
 }
 

@@ -523,12 +523,15 @@ func labelOne(ctx context.Context, d Deps, c candidate, st *Stats) time.Duration
 			"topic", c.topicID, "scope", c.scope, "titles", len(core.Titles), "shown", len(prompted.Titles),
 			"truncated", budget.Truncated, "dropped", budget.Dropped, "budget", promptguard.BudgetClusterLabel)
 	}
-	// The titles the budget left out are not in the prompt, so the echo
-	// gate does not index them (the model cannot echo what it did not see).
+	// The echo gate indexes every sensitive title read, the ones the budget
+	// left out of the prompt included (review of #743): the prompt's top
+	// tags are counted over every block read, so an identifier of a title
+	// the model did not see can stand in the prompt as a tag, and a label
+	// that echoes it carries it out all the same.
 	var sensitive []string
-	for i := range prompted.Titles {
+	for i, title := range core.Titles {
 		if sensitiveAt[i] {
-			sensitive = append(sensitive, core.Titles[i])
+			sensitive = append(sensitive, title)
 		}
 	}
 
