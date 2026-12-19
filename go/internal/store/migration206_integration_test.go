@@ -207,7 +207,7 @@ func TestMigration206(t *testing.T) {
 		}
 	})
 
-	for _, ix := range m206Indexes {
+	for n, ix := range m206Indexes {
 		for _, c := range []struct {
 			name      string
 			setup     []string
@@ -248,13 +248,20 @@ func TestMigration206(t *testing.T) {
 				if k := m18xRelkind(t, pool, ix.name); k != kind {
 					t.Errorf("the file changed what holds the name: relkind %q -> %q", kind, k)
 				}
+				other := m206Indexes[1-n]
 				if c.reltuples > 0 {
 					// Above the threshold nothing is built: no SHARE lock, no
-					// writer waits. (Below it the file builds the other
-					// index, which is missing.)
+					// writer waits, and the other index stays missing.
 					if m182Holds(run.modes, "ShareLock") || run.writerWaited {
 						t.Errorf("the file holds %v on context_blocks (writer waited %v)", run.modes, run.writerWaited)
 					}
+					if m182Index(t, pool, other.name).found {
+						t.Errorf("above the threshold the file built %s", other.name)
+					}
+				} else if got := m182Index(t, pool, other.name); got.def != other.def || !got.valid {
+					// Below it a taken name does not stop the build of the
+					// other index, which is missing (review round 3, F7).
+					t.Errorf("with %s taken the file did not build %s: %q (found %v, valid %v)", ix.name, other.name, got.def, got.found, got.valid)
 				}
 				// Without this index the browse that reads it answers the
 				// same rows with the statement before.
@@ -266,9 +273,9 @@ func TestMigration206(t *testing.T) {
 					m182Exec(t, pool, c.clear)
 				}
 				// The runbook builds what is missing; the file then adopts it.
-				for _, other := range m206Indexes {
-					if !m182Index(t, pool, other.name).found {
-						m182Exec(t, pool, "CREATE INDEX CONCURRENTLY "+other.bare)
+				for _, missing := range m206Indexes {
+					if !m182Index(t, pool, missing.name).found {
+						m182Exec(t, pool, "CREATE INDEX CONCURRENTLY "+missing.bare)
 					}
 				}
 				again := m18xApply(t, dsn, pool, body, "context_blocks", c.reltuples, m206Read, m206Write)

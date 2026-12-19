@@ -51,12 +51,13 @@
 -- WHY THE SECOND INDEX. Without the ceiling a browse with a category walks
 -- idx_blocks_scope_category_updated (migration 195). Under a ceiling below
 -- `credentials` the first index has no category in its key, and the
--- statement before read the category's admitted range for every page: 1 387
--- to 16 759 buffers for page 1 and 315 to 3 390 for a later page where the
--- category has 1 200 to 15 000 admitted rows in the scope (same review),
--- against 14 without the field. An export selects one category and pages
--- through this route, so it would pay that range per page. On the second
--- index the same pages read 3-32 buffers.
+-- statement before read the category's admitted range for every page: 1 797
+-- to 17 352 buffers for page 1 and 3 006 to 7 957 for a later page where the
+-- category has 1 200 to 17 000 admitted rows in the read scopes (third
+-- review, the indexes of this file absent as they are when that statement
+-- goes out), against 14 without the field. An export selects one category
+-- and pages through this route, so it would pay that range per page. On the
+-- second index the same pages read 14-66 buffers with up to nine arms.
 -- The type exclusion (types_exclude) stays in the arms as a filter, as in
 -- the walk of 195: the LIMIT bounds the rows an arm returns, and an arm whose
 -- range holds mostly excluded types reads past them.
@@ -88,11 +89,12 @@
 -- `credentials`, and one per update of such a block that writes updated_at,
 -- sensitivity, scope, is_archived or (the second) category, as for the
 -- indexes of 195; nothing for a block at `credentials`. Measured in the
--- second review per 10 000 writes: 1.6 MB of index WAL for inserts below
--- `credentials`, 11 to 31 MB for updates of updated_at or sensitivity with
--- the full-page images after a checkpoint, 0 to 2 % of the statement's own
--- WAL. Size at 1 000 000 rows: 20.3 MB and 23.3 MB where a third of the rows
--- is below `credentials`, 53.0 MB and 62.4 MB where 90 % are (the first
+-- reviews per 10 000 writes and index: 1.1 to 1.7 MB of index WAL for
+-- inserts below `credentials`, 2.2 to 18.6 MB for updates of updated_at,
+-- sensitivity or category with the full-page images after a checkpoint, 0 to
+-- 2.8 % of the statement's own WAL. Size at 1 000 000 rows: 20.3 MB and
+-- 23.3 MB where a third of the rows is below `credentials`, 53.0 MB and
+-- 60.9 MB where 90 % are (the first
 -- index's full key without the predicate on the level: 58.9 MB).
 --
 -- WITHOUT ITS INDEX the arms would read their scope through another index
@@ -119,8 +121,8 @@
 --     whose two builds of this size were measured there (0.61-0.86 s at
 --     250 000 rows, 1.29-1.83 s at 500 000, the writer's longest wait the
 --     same); this file builds two indexes as well, each over a part of the
---     rows. (Second review: the first index alone inline at 1 000 000 rows
---     0.90 s, the writer waited 923 ms.)
+--     rows. (Third review: both inline at 1 000 000 rows 0.69 s and 0.93 s,
+--     the writer waited 1 624 ms.)
 --   * Above, or the name taken by anything else (another definition, an
 --     INVALID index — an aborted CONCURRENTLY build — or a relation that is
 --     not an index): WARNING, nothing built or dropped, and no SHARE lock on
@@ -148,15 +150,19 @@
 --           ON context_blocks (scope, category, sensitivity, updated_at DESC, id DESC)
 --           WHERE NOT is_archived AND sensitivity <> 'credentials';
 --
---     (Second review, 1 000 000 rows with a writer every 5 ms: 2.8 s and
---     2.4 s, the writer waited at most 281 ms.) No IF NOT EXISTS: it would
---     pass over an INVALID index or a foreign object of the name. Until an
+--     (Third review, 1 000 000 rows with a writer every 5 ms: 1.38 s and
+--     1.46 s, the writer waited at most 7 and 286 ms.) No IF NOT EXISTS: it
+--     would pass over an INVALID index or a foreign object of the name. Until an
 --     index stands with its definition the browse under a ceiling below
 --     `credentials` that reads it sends the statement before, at its cost,
 --     and the schema-contract manifest stays red.
 --
--- Rows, not the heap: the threshold counts live rows, the build reads every
--- heap page (migration 195 has the note on a heap far larger than its rows).
+-- Rows, not the heap: the threshold is the answer of ctx_migration_rows, the
+-- catalog's estimate when that is at or above it and a count below it (a
+-- stale estimate after a mass delete takes the out-of-band path with fewer
+-- live rows; SELECT ctx_migration_rows('public.context_blocks'::regclass,
+-- 500000) says which path the file takes). The build reads every heap page
+-- (migration 195 has the note on a heap far larger than its rows).
 --
 -- `SET LOCAL lock_timeout = '3s'` (house pattern) bounds the acquisition of
 -- the SHARE lock, not the build: a transaction that holds a write on
