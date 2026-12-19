@@ -403,6 +403,42 @@ func (b *Backend) PromptFloor() string {
 	return ""
 }
 
+// modelListKey is the metadata slot that tells the readers of a server's
+// model list how the row's model is found in it (#732 point 7). Without it
+// a list with exactly one entry stands for the row's model whatever the
+// entry's id (the vision probe's model-list source, window discovery): a
+// server that lists one model runs that one, and if it checked the name it
+// would refuse every request of the row. Metadata, for the score_domain
+// reason: a property of the server behind the row, and no migration.
+const modelListKey = "model_list"
+
+// ModelListExact declares a server that lists only the model it has loaded
+// and swaps models by the request's name: its one entry says nothing about
+// the row's model, which is found by its id only.
+const ModelListExact = "exact"
+
+// modelListKinds is every known rule, sorted.
+var modelListKinds = []string{ModelListExact}
+
+// ExactModelList reports whether the row's model is found in its server's
+// model list by its id only (metadata.model_list = "exact"). An unknown
+// stored value resolves to false, the default rule; ValidateBackend refuses
+// it at write time.
+func (b *Backend) ExactModelList() bool {
+	v, ok := b.Metadata[modelListKey].(string)
+	return ok && v == ModelListExact
+}
+
+// ModelListMetadata is the model_list entry of a metadata object alone (nil
+// without one): what the probe of an unsaved row takes from the row it will
+// write, and nothing else of its metadata (#732).
+func ModelListMetadata(md map[string]any) map[string]any {
+	if v, ok := md[modelListKey]; ok {
+		return map[string]any{modelListKey: v}
+	}
+	return nil
+}
+
 // TimeoutFor resolves the per-role timeout override, falling back to def.
 func (b *Backend) TimeoutFor(role string, def time.Duration) time.Duration {
 	if secs, ok := b.Timeouts[role]; ok && secs > 0 {

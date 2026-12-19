@@ -17,7 +17,9 @@ package backends
 // guess. The sources, in the order they are asked:
 //
 //   - openai wire (vLLM, SGLang): GET /v1/models, data[].max_model_len of the
-//     row's model — the engine's --max-model-len / --context-length.
+//     row's model — the engine's --max-model-len / --context-length; in a
+//     list of exactly one entry, that entry's whatever its id (the vision
+//     probe's rule, #732; metadata.model_list "exact" turns it off).
 //   - openai wire (llama.cpp): GET /props?model=<model>,
 //     default_generation_settings.n_ctx — the window of ONE slot (ctx-size,
 //     divided by --parallel without a unified KV cache). The model parameter
@@ -57,6 +59,11 @@ const (
 	WindowSourceLlamaCpp  = "llamacpp:/props default_generation_settings.n_ctx"
 	WindowSourceOllamaRun = "ollama:/api/show num_ctx"
 	WindowSourceOllamaPS  = "ollama:/api/ps context_length"
+
+	// WindowSourceModelListOnly is the same field of a list with exactly one
+	// entry under another id than the row's model (#732): the window of the
+	// one model the server runs.
+	WindowSourceModelListOnly = "openai:/v1/models max_model_len of the only listed model"
 )
 
 // WindowProbeTimeout bounds one discovery (every request of it together).
@@ -100,26 +107,50 @@ func DiscoverWindow(ctx context.Context, b *Backend, model string) WindowDiscove
 	return WindowDiscovery{Reason: "no_discovery"}
 }
 
+// windowListEntry is one entry of GET /v1/models as window discovery reads it.
+type windowListEntry struct {
+	ID          string `json:"id"`
+	MaxModelLen int    `json:"max_model_len"`
+}
+
+// listedWindow is the window the model list names for model (Tokens 0: none)
+// and whether the list names model by its id. A list of exactly one model
+// under another id names the window of the model the server runs, the
+// vision probe's rule (modelListVision, #732): the window the row's requests
+// get, or none, when the server checks the name and refuses them all. It
+// has its own source, so the operator sees it was not the row's id; a row
+// whose server lists only the model it has loaded opts out (exact,
+// ExactModelList). The list alone decides that: /props keeps its own
+// evidence (engineWindow).
+func listedWindow(data []windowListEntry, model string, exact bool) (WindowDiscovery, bool) {
+	listed := false
+	for _, m := range data {
+		if m.ID != model {
+			continue
+		}
+		listed = true
+		if m.MaxModelLen > 0 {
+			return WindowDiscovery{Tokens: m.MaxModelLen, Source: WindowSourceModelList}, true
+		}
+	}
+	if !listed && len(data) == 1 && data[0].MaxModelLen > 0 && !exact {
+		return WindowDiscovery{Tokens: data[0].MaxModelLen, Source: WindowSourceModelListOnly}, false
+	}
+	return WindowDiscovery{}, listed
+}
+
 // engineWindow is the openai wire: the model list first (vLLM, SGLang), then
 // llama.cpp's /props.
 func engineWindow(ctx context.Context, b *Backend, base, model string) WindowDiscovery {
 	var list struct {
-		Data []struct {
-			ID          string `json:"id"`
-			MaxModelLen int    `json:"max_model_len"`
-		} `json:"data"`
+		Data []windowListEntry `json:"data"`
 	}
 	listed := false
 	listReason := capGET(ctx, b, base+"/v1/models", capModelListBodyCap, &list)
 	if listReason == "" {
-		for _, m := range list.Data {
-			if m.ID != model {
-				continue
-			}
-			listed = true
-			if m.MaxModelLen > 0 {
-				return WindowDiscovery{Tokens: m.MaxModelLen, Source: WindowSourceModelList}
-			}
+		var w WindowDiscovery
+		if w, listed = listedWindow(list.Data, model, b.ExactModelList()); w.Tokens > 0 {
+			return w
 		}
 	}
 	if listReason == "timeout" {

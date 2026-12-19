@@ -80,20 +80,26 @@ const (
 	// (see TestDailyReportUnlimitedSectionCount).
 	BudgetDailyReport = 12000
 	// BudgetDistill is distill-insights: distill.rows_per_call rows at
-	// distill.max_row_runes each, plus the code-generated wrapper markup.
+	// distill.max_row_runes each, plus the system prompt with its rule and
+	// the code-generated wrapper markup.
 	//
 	// The one budget whose item cap and item count are CONFIG values, not Go
 	// constants — and therefore the one whose gate does NOT live next to the
 	// others in budget_gate_test.go: the F1 layering rule forbids importing
 	// internal/config from this package, external test package included. Both
 	// halves of the guard sit on the config side instead, reading this constant
-	// and RuleReserve from here: TestDistillDefaultsFitPromptBudget covers the
-	// compiled defaults, V24 (config/validate.go) refuses a settings write that
-	// would outgrow this number.
+	// and PartSeparatorRunes from here: TestDistillDefaultsFitPromptBudget
+	// covers the compiled defaults, V24 (config/validate.go) refuses a settings
+	// write that would outgrow this number. They charge the system prompt and
+	// the markup of a chunk as config.DistillSystemReserve and
+	// config.DistillChunkMarkupReserve, not as RuleReserve: the system part is
+	// the extraction body plus the rule, rendered in internal/events, whose
+	// tests hold both reserves to the rendering.
 	//
 	// Derived, not set. 24 000 runes ≈ 13 333 prompt tokens at the pessimistic
 	// 9/5 ratio above; at the default cap (4 000) and batch size (5) the
-	// payload is 20 000 runes and the rest is rule + wrapper markup. Why not
+	// payload is 20 000 runes, and with the system prompt and the markup V24
+	// charges 23 060. Why not
 	// larger, when the serving row offers a 262 144-token window: this is a
 	// BACKGROUND, BATCHED pipeline, so its budget decides the CALL COUNT per
 	// generation — and the call count, not the prompt size, is what the spend

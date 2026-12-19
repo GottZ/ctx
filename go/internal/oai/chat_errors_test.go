@@ -199,7 +199,36 @@ func TestContextLengthDetectorFixtures(t *testing.T) {
 		{"llamacpp", `{"error":{"code":400,"message":"the request exceeds the available context size, try increasing it","type":"exceed_context_size_error"}}`, oai.CodeContextLengthExceeded},
 		{"openrouter", `{"error":{"message":"This endpoint's maximum context length is 32768 tokens. However, you requested about 40000 tokens (39000 of text input, 1000 in the output). Please reduce the length of either one.","code":400}}`, oai.CodeContextLengthExceeded},
 		{"ollama", `{"error":"the input length exceeds the context length"}`, oai.CodeContextLengthExceeded},
+		// #732 point 1: the wordings the list did not know, each as its
+		// engine writes it. The q4_batch engine's Python server (FastAPI
+		// HTTPException, /v1/chat/completions and /v1/completions) and its
+		// native C++ server (aldrise_q4_http); its /v1/messages uses
+		// Anthropic's wording, which hosted Anthropic models give too (a
+		// relay such as OpenRouter passes it on). SGLang up to v0.5.23
+		// refuses a prompt over its KV pool in the scheduler without the
+		// OpenAI sentence (v1.0 adds it, the second sglang case). vLLM's
+		// engine refuses a prompt its renderer let through (multimodal
+		// tokens, or exactly max_model_len with no room for one output
+		// token). Ollama refuses a chat prompt over num_ctx when it may not
+		// truncate or shift.
+		{"q4_batch_python", `{"detail":"prompt_tokens (40000) is 7233 over the limit: engine max_ctx (32768) allows at most 32767 prompt tokens so 1 output token fits."}`, oai.CodeContextLengthExceeded},
+		{"q4_batch_native", `{"error":{"message":"prompt_tokens (40000) exceeds engine max_ctx (32768); at least 1 output token slot is required.","type":"invalid_request_error"}}`, oai.CodeContextLengthExceeded},
+		{"anthropic_wording", `{"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: 40000 tokens >= 32768 maximum"}}`, oai.CodeContextLengthExceeded},
+		{"sglang_scheduler", `{"object":"error","message":"Input length (40000 tokens) exceeds the maximum allowed length (32767 tokens). Use a shorter input or enable --allow-auto-truncate.","type":"BadRequestError","param":null,"code":400}`, oai.CodeContextLengthExceeded},
+		{"sglang_scheduler_v1", `{"object":"error","message":"Input length (40000 tokens) exceeds the maximum allowed length (32767 tokens). This model's maximum context length is 32767 tokens on this server. ","type":"BadRequestError","param":null,"code":400}`, oai.CodeContextLengthExceeded},
+		{"vllm_engine", `{"error":{"message":"The decoder prompt (length 40000) is longer than the maximum model length of 32768. Make sure that ` + "`max_model_len`" + ` is no smaller than the number of text tokens.","type":"BadRequestError","param":null,"code":400}}`, oai.CodeContextLengthExceeded},
+		{"vllm_engine_no_room", `{"error":{"message":"The decoder prompt (length 32768) plus the number of requested output tokens (at least 1) is longer than the maximum model length of 32768. Make sure that ` + "`max_model_len`" + ` is no smaller than the number of text tokens (prompt + requested output tokens).","type":"BadRequestError","param":null,"code":400}}`, oai.CodeContextLengthExceeded},
+		{"ollama_chat", `{"error":{"message":"the prompt is longer than the context length currently available to the model; shorten the prompt, adjust the context length in settings, or use a model with a longer context length","type":"invalid_request_error","param":null,"code":null}}`, oai.CodeContextLengthExceeded},
 		{"control", `{"error":{"message":"temperature must be between 0 and 2","code":400}}`, oai.CodeUpstreamRejected},
+		// Near misses: a size limit of the row that is not its window
+		// (llama.cpp's physical batch for a non-causal model) and a
+		// parameter of the engine named in another refusal stay
+		// upstream_rejected — the detector never guesses.
+		{"llamacpp_batch", `{"error":{"code":400,"message":"input (40000 tokens) is too large to process. increase the physical batch size (current batch size: 2048)","type":"invalid_request_error"}}`, oai.CodeUpstreamRejected},
+		{"q4_batch_max_tokens_zero", `{"detail":"max_tokens=0 prompt-only scoring is not supported by the generation IPC; use prompt_logprobs without echo or send max_tokens>=1"}`, oai.CodeUpstreamRejected},
+		// A validation error that echoes the client's input: prose that
+		// happens to read like a refusal is not one.
+		{"echoed_input", `{"detail":[{"type":"string_type","loc":["body","messages",0,"content"],"msg":"Input should be a valid string","input":{"text":"my prompt is too long, and longer than the context length you allow"}}]}`, oai.CodeUpstreamRejected},
 	} {
 		t.Run(f.engine, func(t *testing.T) {
 			u := newUpstream(t, answerSGLang)
