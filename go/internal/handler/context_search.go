@@ -164,8 +164,8 @@ func (h *SearchHandler) HandleSearch(w http.ResponseWriter, r *http.Request) {
 	// Sensitivity ceiling. Validated HERE, so a bad name is the 400 that names
 	// the four levels instead of a store error. The floor it is judged with is
 	// resolved per read scope as the higher of the caller's and the scope
-	// owner's (searchCeilingFloor); a floor that cannot be read answers 500
-	// and no page — a ceiling that guessed a floor could hand out a block its
+	// owner's (searchCeilingFloor); a floor that cannot be read, the caller's
+	// own included, answers 500 and no page — a ceiling that guessed a floor could hand out a block its
 	// owner had raised.
 	var sensitivity *store.SearchSensitivityCeiling
 	if req.Sensitivity != nil {
@@ -177,7 +177,7 @@ func (h *SearchHandler) HandleSearch(w http.ResponseWriter, r *http.Request) {
 			})
 			return
 		}
-		floor, err := searchCeilingFloor(ctx, h.cfg, h.pool, cfgSnap.Pool.ScopeSensitivityFloor, authResult.ReadScopes)
+		floor, err := searchCeilingFloor(ctx, h.cfg, h.pool, RequestTenantScope(ctx), cfgSnap.Pool.ScopeSensitivityFloor, authResult.ReadScopes)
 		if err != nil {
 			internalError(w, ctx, "search: sensitivity ceiling floor", err)
 			return

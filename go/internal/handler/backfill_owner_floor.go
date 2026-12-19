@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
@@ -246,10 +247,34 @@ func (r *ownerFloors) foldEveryScope(ctx context.Context, db *pgxpool.Pool) erro
 // the owners, one for their floor rows when an owner is not the default
 // tenant, and config.Store's cached generations.
 //
-// An error leaves the caller no floor to apply (an owner's configuration that
-// did not build included); the search with a ceiling then answers no page.
-func searchCeilingFloor(ctx context.Context, cfg ConfigStore, db pgxdb.Querier, callerFloor config.ScopeFloor, readScopes []string) (config.ScopeFloor, error) {
-	r := &ownerFloors{cfg: cfg, ctx: ctx, floors: map[string]config.ScopeFloor{}, out: maps.Clone(callerFloor)}
+// callerScope is the scope the request's snapshot was resolved for
+// (RequestTenantScope). config.Store answers a request whose tenant
+// generation did not build with the base and does not say so
+// (SnapshotForRequest), and the owners' fold cannot put back a floor only the
+// caller's configuration sets: a key's configuration is the one at its home
+// scope, the owner's the one at the tenant's first scope. So when the
+// caller's configuration has a floor row of its own, its floor is read again
+// through SnapshotForTenantResolved and replaces callerFloor, and a
+// generation that did not build is an error (floorOf). Without such a row the
+// caller inherits the base's floor, which callerFloor holds either way.
+//
+// An error leaves the caller no floor to apply (the caller's or an owner's
+// configuration that did not build included); the search with a ceiling then
+// answers no page.
+func searchCeilingFloor(ctx context.Context, cfg ConfigStore, db pgxdb.Querier, callerScope string, callerFloor config.ScopeFloor, readScopes []string) (config.ScopeFloor, error) {
+	r := &ownerFloors{cfg: cfg, ctx: ctx, floors: map[string]config.ScopeFloor{}}
+	if callerScope != "" && !strings.HasPrefix(callerScope, "_") {
+		withRow, err := store.SettingScopesWithRow(ctx, db, scopeFloorSettingKey, []string{callerScope})
+		if err != nil {
+			return nil, fmt.Errorf("backfill floor: %w", err)
+		}
+		if withRow[callerScope] {
+			if callerFloor, err = r.floorOf(callerScope, true); err != nil {
+				return nil, err
+			}
+		}
+	}
+	r.out = maps.Clone(callerFloor)
 	if r.out == nil {
 		r.out = config.ScopeFloor{}
 	}

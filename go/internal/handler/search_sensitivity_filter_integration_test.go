@@ -354,6 +354,54 @@ func TestSearchSensitivityCeilingOwnerFloor(t *testing.T) {
 			t.Errorf("a search without the ceiling answers %d: it reads no floor", code)
 		}
 	})
+
+	// A floor only the CALLER's configuration sets (a row at its home scope;
+	// the owner of that scope, the default tenant, resolves _global) is not
+	// in the owners' fold, and the request's snapshot is the base whenever
+	// the caller's generation did not build. The ceiling reads the caller's
+	// floor from a generation that says it was resolved.
+	callerFloorRow := func(t *testing.T, h *SearchHandler) {
+		t.Helper()
+		pool := h.pool
+		t.Cleanup(func() {
+			_, _ = pool.Exec(context.Background(),
+				`DELETE FROM context_settings WHERE key = $1 AND scope = 'private'`, scopeFloorSettingKey)
+		})
+	}
+	t.Run("caller_floor_applies_from_the_resolved_generation", func(t *testing.T) {
+		h, keyCtx := setup(t, nil, production)
+		callerFloorRow(t, h)
+		ownfSetFloor(t, &bfsFixture{pool: h.pool}, "private", map[string]string{"private": string(backends.SensInternal)})
+		code, got := ceilSearch(t, h, keyCtx, body())
+		if code != http.StatusOK {
+			t.Fatalf("status %d", code)
+		}
+		if contains(got, ownPublic) {
+			t.Errorf("a public ceiling answered a block the caller's own configuration floors to internal: %v", got)
+		}
+		if !contains(got, foreignPublic) {
+			t.Errorf("the granted scope's public block is missing: %v", got)
+		}
+	})
+	t.Run("caller_config_unreadable_fails_closed", func(t *testing.T) {
+		failing := func(*bfsFixture, *config.Store) config.TenantOverlay {
+			return func(context.Context, *config.Config, string) (*config.Config, error) {
+				return nil, errors.New("overlay build failed")
+			}
+		}
+		h, keyCtx := setup(t, nil, failing)
+		callerFloorRow(t, h)
+		ownfSetFloor(t, &bfsFixture{pool: h.pool}, "private", map[string]string{"private": string(backends.SensInternal)})
+		code, got := ceilSearch(t, h, keyCtx, body())
+		if code != http.StatusInternalServerError || len(got) != 0 {
+			t.Fatalf("status %d, rows %v: want 500 and no row when the caller's floor cannot be read", code, got)
+		}
+		b := body()
+		delete(b, "sensitivity")
+		if code, _ := ceilSearch(t, h, keyCtx, b); code != http.StatusOK {
+			t.Errorf("a search without the ceiling answers %d: it reads no floor", code)
+		}
+	})
 }
 
 // TestSearchSensitivityCeilingLeavesOutGrantOnlyBlocks: a block the caller
