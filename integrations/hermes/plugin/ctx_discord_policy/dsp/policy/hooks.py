@@ -272,6 +272,12 @@ def member_profile_ok(name: str, root: Any) -> bool:
     inputs = check_inputs(name, root)
     cached = _CHECKS.get(name)
     if cached is not None and now - cached[0] < CHECK_TTL and cached[1] == inputs:
+        # a lock Hermes waits for without a time limit is asked at every message, not reused: one taken after the
+        # last check would hold this very message's dispatch (the class review of 4.2.6); free, it costs an open
+        if cached[2] and _held_now(name, root):
+            logger.warning("ctx_discord_policy: member profile %r: a lock the gateway waits for is held by another "
+                           "process", name)
+            return False
         return cached[2]
     ok = manage.serves_members(name, root) and manage.check_member_profile(name, root).ok
     if not ok:
@@ -281,6 +287,16 @@ def member_profile_ok(name: str, root: Any) -> bool:
     # reused for CHECK_TTL like any other (the independent review of 4.2.6: stamped before, it was never reused)
     _CHECKS[name] = (time.monotonic(), inputs, ok)
     return ok
+
+
+def _held_now(name: str, root: Any) -> bool:
+    """Whether another process holds a lock of ``hermes_api.LOCKED_FILES`` in the home of profile ``name`` now."""
+    from .. import hermes_api
+
+    if not hermes_api.valid_profile_name(name):
+        return False
+    base = Path(root) if root is not None else hermes_api.default_root()
+    return bool(hermes_api.held_locks(hermes_api.profile_home(name, base)))
 
 
 def _slug(name: str) -> str:

@@ -159,10 +159,11 @@ adds keeps member profiles closed until it is classified. A profile passes only 
   the square of its keys), a document that grows beyond 1 MiB of text with its aliases written out or holds keys of
   more than 1 KiB along one path (Hermes' readers build text from it), a `.env` or `.op.env` whose values grow beyond
   256 KiB each or 1 MiB together once Hermes fills in their `${...}` references (a line may name the lines before it),
-  a `.env` and `.op.env` that set more than 1 024 names together (Hermes fills in each line from a copy of every name
-  before it, in time that grows with the square of the names), a text of the language overlay (`locales/`) whose
-  format field asks for a width or precision above 64 (Hermes fills it in with `str.format` and allocates what it asks
-  for), a `config.yaml` with more than 16 such references, a member profile's `config.yaml` of more than 1 000 values (Hermes loads and copies it
+  a `.env` and `.op.env` that hold more than 1 024 lines with a value together, or one of them more than 16 384 lines
+  (Hermes fills in each line from a copy of every name before it, in time that grows with the lines times the names),
+  a text of the language overlay (`locales/`) whose format field asks for a width or precision above 64 or takes one
+  from another field, or that holds more than 12 fields or 4 096 characters (Hermes fills it in with `str.format`,
+  fills such texts into each other and allocates what they ask for), a `config.yaml` with more than 16 such references, a member profile's `config.yaml` of more than 1 000 values (Hermes loads and copies it
   several times a turn) or an `extra_body` of more than 64, all the YAML the check reads beyond 512 KiB or 25 000
   values together, and YAML that Hermes loads in every routed turn (`config.yaml` and
   the files at the top of the home and in those folders) holding more than 20 000 values or 128 KiB together (Hermes'
@@ -185,7 +186,8 @@ adds keeps member profiles closed until it is classified. A profile passes only 
   path, and fails on one the check does not sweep. So is one of those folders, or a YAML folder of the home, that the
   gateway's user cannot list (Hermes opens files in it by their names), a lock another process holds on the registry
   of active sessions (`runtime/active_sessions.lock`: the gateway waits for it without a time limit, on its event
-  loop), and a lease another process holds on a file Hermes reads (an open waits 45 s for it). The
+  loop; asked at the check and again at every member's message), and a lease another process holds on a file Hermes
+  reads whole (an open waits 45 s for it). The
   same holds for every other folder Hermes' skill finder walks for the profile (`skills.external_dirs`, which is locked
   anyway). The check names such a file or folder and asks Hermes nothing about it. Whatever else fails while one
   profile is checked fails that profile only: an apply, `/policy`, `status`, the settings page and the runtime hook go
@@ -738,9 +740,10 @@ after every update. A member profile that passed under 4.2.5 fails only where
    once its aliases are written out, or keys of more than 1 KiB along one path: write the value as a plain number,
    the keys as text, the file without such aliases; or a value of its `.env` or `.op.env` grows beyond 256 KiB with
    its `${...}` references filled in (1 MiB together), or its `config.yaml` holds more than 16 references: write the
-   values out; or its `.env` and `.op.env` set more than 1 024 names together: take out the names a member profile
-   does not need; or a text of its language overlay (`locales/`) has a format field of a width or precision above 64,
-   or one taken from another field: write the field without it;
+   values out; or its `.env` and `.op.env` hold more than 1 024 lines with a value together (a name set again counts
+   again), or one of them more than 16 384 lines: take out the lines a member profile does not need; or a text of its
+   language overlay (`locales/`) has a format field of a width or precision above 64, or one taken from another
+   field, or more than 12 fields or 4 096 characters: write the text without it;
 4. `config.yaml` and the YAML at the top of its home and in `status_phrases/`, `locales/`, `skins/` and `proxy/` hold
    more than 20 000 values or 128 KiB together (a file that does not parse to its end counts with what it holds up to
    there), its `config.yaml` more than 1 000 values or an `extra_body` there more than 64, or all YAML the check reads
@@ -1234,11 +1237,11 @@ the plugin").
   each server's plain settings, and records the choice of profiles in the policy store (an operator applies it);
   activation, Finish, pause, member role and channels are in `/policy` and on the CLI.
 - **macOS and Windows** are listed as platforms, but the test suites run on Linux only.
-- **A lock or a lease taken after the check**: the gateway takes the lock of `runtime/active_sessions.lock` without a
-  time limit on its event loop, and opens the files of a turn without a time limit for a lease. The check asks both
-  without waiting, so a lock or lease held when it runs is a finding; one another process takes after it holds the
-  gateway until it is let go (a lease: 45 s at a time), and the check sees it at the next member's message after its
-  10 s of reuse. Only a process that can open the file can take either (a lease needs its owner's account or
+- **A lock or a lease taken after the plugin looked**: the gateway takes the lock of `runtime/active_sessions.lock`
+  without a time limit on its event loop, and opens the files of a turn without a time limit for a lease. The plugin
+  asks both without waiting, the lock at every member's message, so a lock or lease held then is a finding; a lock
+  another process takes between that question and the gateway's own claim a moment later, or a lease taken after a
+  check (seen at the next check, at most 10 s later), holds the gateway until it is let go (a lease: 45 s at a time). Only a process that can open the file can take either (a lease needs its owner's account or
   `CAP_LEASE`); such a process can change the plugin's copy there too. Let no account but the gateway's own open a
   member profile's home, and where the gateway stops answering, end the process that holds the lock (`fuser -v
   runtime/active_sessions.lock` in the member profile's home names it); a time limit on that lock belongs in Hermes.

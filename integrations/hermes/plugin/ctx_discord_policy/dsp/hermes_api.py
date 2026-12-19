@@ -868,8 +868,8 @@ EXPANDS = "text that grows too long"            # beyond HOME_TEXT with its alia
 GROWS = "values that grow with their ${...} references"   # a .env beyond HOME_ENV_TEXT filled in, a config.yaml
                                                 # with more references than HOME_CONFIG_REFS
 TURN_VALUES = "too many values for one turn"    # the YAML Hermes loads in every routed turn, beyond HOME_TURN_VALUES
-ENV_NAMES = "too many names"                    # .env and .op.env together, more than HOME_ENV_NAMES names with a value
-WIDE = "a format field too wide"                # a locale text whose format field asks for more than HOME_FORMAT_WIDTH
+ENV_NAMES = "too many names"                    # .env and .op.env together, more than HOME_ENV_NAMES lines with a value
+WIDE = "a format text that grows too far"       # a locale text beyond HOME_FORMAT_WIDTH, _FIELDS or _TEXT
 CONFIG_VALUES = "too many values for config.yaml"   # a member profile's config.yaml, beyond HOME_CONFIG_VALUES
 
 
@@ -1282,6 +1282,12 @@ def _held(home: Path) -> list[tuple[Path, str]]:
     return out
 
 
+def held_locks(home: Path) -> list[tuple[Path, str]]:
+    """:func:`_held` for the runtime hook, which asks it at every member's message (a lock taken after the last check
+    would hold that message's dispatch)."""
+    return _held(Path(home))
+
+
 def _leased(path: Path) -> bool:
     """Whether another process holds a lease on the regular file ``path`` that a blocking open for reading waits
     for (``F_SETLEASE`` with ``F_WRLCK``: Hermes' open then waits ``/proc/sys/fs/lease-break-time``, 45 s by default,
@@ -1314,23 +1320,27 @@ HOME_ENV_REF = 32 << 10
 HOME_ENV_VALUE = 256 << 10
 HOME_ENV_TEXT = 1 << 20
 HOME_CONFIG_REFS = 16
-# Hermes fills in each line from a copy of the environment and of every name set before it
+# Hermes fills in each line that carries a value from a copy of the environment and of every name set before it
 # (``hermes_cli/dotenv_parser.py:resolve_dotenv_assignments``: ``{**lookup_env, **resolved_values}`` per line; python-
-# dotenv the same on 0.23.2), so the reading takes time that grows with the square of the names that carry a value, an
-# empty one too, references or none (the class review of 4.2.6, executed on main: 19 349 names in 128 KiB, every value
-# empty, passed the look and took the check 138 s and a member's turn 281 s more). Measured on main (2 cores, the
-# shortest of three): 1 024 names 14 ms a reading, 2 048 52 ms, 4 096 295 ms; the check reads the file a dozen times
-# and more. Hermes knows 333 names (``OPTIONAL_ENV_VARS``) and its ``.env.example`` sets 225: ``.env`` and ``.op.env``
-# may set this many names together, each counted once per file.
+# dotenv the same on 0.23.2), so the reading takes time that grows with the lines times the names, an empty value too,
+# references or none (the class review of 4.2.6, executed on main: 19 349 names in 128 KiB, every value empty, passed
+# the look and took the check 138 s and a member's turn 281 s more; its second look: 1 024 names over 177 249 lines,
+# 6.4 s a reading, and one name over 262 128 lines 0.54 s). Measured on main (2 cores, the shortest of three): 1 024
+# lines of as many names 14 ms a reading, 2 048 52 ms, 4 096 295 ms; the check reads the file a dozen times and more.
+# Hermes knows 333 names (``OPTIONAL_ENV_VARS``) and its ``.env.example`` sets 225: ``.env`` and ``.op.env`` may hold
+# this many lines with a value together (a name set again counts again), and HOME_ENV_LINES lines at all (a quoted
+# value may span several), so the look's own reading stays small too.
 HOME_ENV_NAMES = 1024
+HOME_ENV_LINES = 16 * HOME_ENV_NAMES
 _ENV_REFERENCE_ANY = re.compile(r"\$\{[^}]*\}")     # as Hermes finds them in config.yaml's values
 _ENV_REFERENCE = re.compile(r"\$\{([^}:]*)(?::-([^}]*))?\}")
 _ENV_LINE = re.compile(r"\s*(?:export\s+)?([^=\s#]+)\s*=(.*)")
 
 
 def _dotenv_grows(home: Path) -> list[tuple[Path, str]]:
-    """``[(path, ENV_NAMES)]`` where ``.env`` and ``.op.env`` of ``home`` set more than :data:`HOME_ENV_NAMES` names
-    together (the file where they pass it), else ``[(path, GROWS)]`` for the first of them whose values, their
+    """``[(path, ENV_NAMES)]`` where ``.env`` and ``.op.env`` of ``home`` set more than :data:`HOME_ENV_NAMES` values
+    together (a name set again counts again; the file where they pass it), or one holds more than
+    :data:`HOME_ENV_LINES` lines, else ``[(path, GROWS)]`` for the first of them whose values, their
     references filled in as Hermes fills them in, can grow beyond :data:`HOME_ENV_VALUE` one or :data:`HOME_ENV_TEXT`
     together; ``[]`` else (and for a file that is not there or cannot be read: other findings name that). Read as
     Hermes reads it (:func:`_dotenv_readings`: its decoder and its parser, multi-line values, a NUL dropped, UTF-16; the
@@ -1343,8 +1353,10 @@ def _dotenv_grows(home: Path) -> list[tuple[Path, str]]:
             raw = read_small(path)
         except (OSError, ValueError):
             continue
+        if raw.count(b"\n") > HOME_ENV_LINES:
+            return [(path, ENV_NAMES)]       # before it is parsed: the look's own reading of it is bounded too
         readings = _dotenv_readings(raw)
-        names += max((len({key for key, value in assignments if value is not None}) for assignments in readings),
+        names += max((sum(1 for _key, value in assignments if value is not None) for assignments in readings),
                      default=0)
         if names > HOME_ENV_NAMES:
             return [(path, ENV_NAMES)]
@@ -1502,8 +1514,8 @@ def _unreadable(paths: list[Path], whole: Any, limit: Any = None) -> list[tuple[
             out.append((path, TOO_LARGE))
         elif whole(path) and _virtual(path):
             out.append((path, VIRTUAL))
-        elif _leased(path):
-            out.append((path, HELD))
+        elif whole(path) and _leased(path):
+            out.append((path, HELD))     # only where Hermes opens it: not a skill's other files
     return out
 
 
@@ -1678,6 +1690,9 @@ def _yaml_shape(text: str, values: Optional[list[int]] = None, references: Optio
     515 s).
     ``formatted``: the text's values are templates Hermes fills in with ``str.format`` (:data:`WIDE`,
     :func:`_wide_format`)."""
+    # without a bound of the caller's (the plugin's own readers, before they hand a text to Hermes' loader): the values
+    # of one document, after which a loader of one document stops anyway (``expected a single document``)
+    limit = HOME_VALUES if limit is None else limit
     read = False
     for name, parse in _yaml_parsers():
         # The pure reader refuses a whole text with one character YAML calls not printable before its first event (the
@@ -1721,11 +1736,15 @@ def _shape_of(events: Iterable[Any], counted: Optional[list[int]] = None,
     that passes it (the class review of 4.2.6: an alias of 7 bytes replayed 48 000 keys of an anchor of an earlier
     document, document after document, and 127 KB took the look 515 s)."""
     anchors: dict[Any, tuple[int, int, int]] = {}    # anchor -> (values, characters, references), aliases written out
-    # [values, anchor, mapping?, a key comes next?, characters, characters of the keys above, of the last key, references]
+    # [values, anchor, mapping?, a key comes next?, characters, characters of the keys above, of the last key,
+    #  references, where its key hashes start in ``events``]
     stack: list[list[Any]] = []
     total = seen = text = refs = 0   # values and characters of the open document; values, references of all documents
     hashes: dict[int, int] = {}      # hash of a key that is a number -> how often, in the open document (aliases too)
-    anchored: dict[Any, dict[int, int]] = {}     # those of an anchored collection, for its aliases
+    events_: list[tuple[int, int]] = []          # (hash, how often) of each key counted in the open document, in order
+    spans: dict[Any, tuple[int, int]] = {}       # anchored collection -> its stretch of ``events_``
+    replayed: dict[Any, dict[int, int]] = {}     # anchored collection -> its key hashes, made at its first alias
+    open_anchors: dict[Any, int] = {}            # anchors of the collections open on the stack
     complex_keys = 0                 # keys that are collections or aliases, in the open document
     try:
         for event in events:
@@ -1741,13 +1760,17 @@ def _shape_of(events: Iterable[Any], counted: Optional[list[int]] = None,
                         return COLLIDES
                 anchor = getattr(event, "anchor", None)
                 if anchor is not None:
-                    anchored[anchor] = {}
-                stack.append([1, anchor, kind == "MappingStartEvent", True, 2, above, 0, 0])
+                    open_anchors[anchor] = open_anchors.get(anchor, 0) + 1
+                stack.append([1, anchor, kind == "MappingStartEvent", True, 2, above, 0, 0, len(events_)])
                 seen += 1
                 continue
             if kind in ("MappingEndEvent", "SequenceEndEvent"):
-                size, anchor, _mapping, _key_next, chars, _above, _last, found = stack.pop()
+                size, anchor, _mapping, _key_next, chars, _above, _last, found, start = stack.pop()
                 keyed = bool(stack) and stack[-1][2] and stack[-1][3]   # the closed collection was a key there
+                if anchor is not None:
+                    open_anchors[anchor] -= 1
+                    spans[anchor] = (start, len(events_))
+                    replayed.pop(anchor, None)       # a name given again names the new collection
             elif kind == "ScalarEvent":
                 value = getattr(event, "value", "")
                 size, anchor, chars = 1, getattr(event, "anchor", None), len(value) + 2 if isinstance(value, str) else 2
@@ -1757,11 +1780,11 @@ def _shape_of(events: Iterable[Any], counted: Optional[list[int]] = None,
                     return TOO_COSTLY
                 if formatted and isinstance(value, str) and "{" in value and _wide_format(value):
                     return WIDE
-                if keyed and _collides(hashes, anchored, stack, _key_hash(event)):
+                if keyed and _collides(hashes, events_, _key_hash(event)):
                     return COLLIDES
             elif kind == "AliasEvent":
                 name = getattr(event, "anchor", None)
-                if any(frame[1] is not None and frame[1] == name for frame in stack):
+                if open_anchors.get(name):
                     return TOO_MANY_VALUES       # an alias inside its own anchor: expands without end
                 (size, chars, found), anchor = anchors.get(name, (1, 2, 0)), None
                 seen += size
@@ -1771,14 +1794,23 @@ def _shape_of(events: Iterable[Any], counted: Optional[list[int]] = None,
                     complex_keys += 1
                     if complex_keys > HOME_KEY_COLLISIONS:
                         return COLLIDES
-                # what the aliased collection's keys add where it is merged or repeated, once per distinct hash
-                for value, times in list(anchored.get(name, {}).items()):
-                    if _collides(hashes, anchored, stack, value, times):
+                # what the aliased collection's keys add where it is merged or repeated, once per distinct hash (made
+                # once per anchor from its stretch of events_, which holds no more entries than its values)
+                counts = replayed.get(name)
+                if counts is None and name in spans:
+                    counts = {}
+                    start, end = spans[name]
+                    for value, times in events_[start:end]:
+                        counts[value] = counts.get(value, 0) + times
+                    replayed[name] = counts
+                for value, times in list((counts or {}).items()):
+                    if _collides(hashes, events_, value, times):
                         return COLLIDES
             else:
                 if kind == "DocumentEndEvent":
                     # the next document starts afresh: its own values, text, keys, and anchors (a composer forgets them)
-                    total, text, hashes, complex_keys, anchors, anchored = 0, 0, {}, 0, {}, {}
+                    total, text, hashes, complex_keys, anchors = 0, 0, {}, 0, {}
+                    events_, spans, replayed, open_anchors = [], {}, {}, {}
                     if limit is not None and seen > limit:
                         return None              # past the caller's bound: it names the finding
                 continue
@@ -1875,16 +1907,14 @@ def _key_hash(event: Any) -> Optional[int]:
     return None
 
 
-def _collides(hashes: dict[int, int], anchored: dict[Any, dict[int, int]], stack: list[list[Any]],
-              value: Optional[int], times: int = 1) -> bool:
-    """Count the key hash ``value`` ``times`` in the document and in each open anchored collection; whether it passed
+def _collides(hashes: dict[int, int], events: list[tuple[int, int]], value: Optional[int], times: int = 1) -> bool:
+    """Count the key hash ``value`` ``times`` in the document and note it in its ``events`` (whose stretches are the
+    anchored collections' keys, for their aliases: no cost per open collection); whether it passed
     :data:`HOME_KEY_COLLISIONS`."""
     if value is None:
         return False
     hashes[value] = hashes.get(value, 0) + times
-    for frame in stack:
-        if frame[1] is not None and frame[1] in anchored:
-            anchored[frame[1]][value] = anchored[frame[1]].get(value, 0) + times
+    events.append((value, times))
     return hashes[value] > HOME_KEY_COLLISIONS
 
 
@@ -1922,19 +1952,34 @@ def _costly(event: Any) -> bool:
 # ``MemoryError``: a width in a format field is allocated as asked (executed on main: ``{minutes:>1000000000}`` in
 # ``locales/en.yaml`` made the progress notice of a long turn 1 GB, 4 * 10^9 ended the process). Hermes' own
 # locales ask for 9 at most (``{verb:9}``): a width or precision above HOME_FORMAT_WIDTH, or one taken from an argument
-# (``{detail:>{minutes}}``), is a finding. Python reads any Unicode digits there.
+# (``{detail:>{minutes}}``), is a finding. Python reads any Unicode digits there. A text grows with its fields too, and
+# Hermes fills one text into another (``gateway/run_busy.py``: the busy notice's detail is itself a ``t()``; the class
+# review's second look, executed on main: two texts of 7 000 ``{detail}`` each made 24 characters 1.18 * 10^9): Hermes'
+# own texts hold at most 7 fields and 1 110 characters (all its locales, main), so a text of the overlay may hold
+# HOME_FORMAT_FIELDS fields and HOME_FORMAT_TEXT characters (three texts filled into each other stay within a few MB).
 HOME_FORMAT_WIDTH = 64
+HOME_FORMAT_FIELDS = 12
+HOME_FORMAT_TEXT = 4096
 _FORMATTER = string.Formatter()
 _SPEC_NUMBER = re.compile(r"\d+")
 
 
 def _wide_format(text: str) -> bool:
-    """Whether a replacement field of the template ``text`` asks ``str.format`` for a width or precision above
-    :data:`HOME_FORMAT_WIDTH`, or for one from another field. A template ``str.format`` cannot parse is none: Hermes'
-    ``t()`` returns it unformatted."""
+    """Whether the template ``text`` is longer than :data:`HOME_FORMAT_TEXT`, holds more than
+    :data:`HOME_FORMAT_FIELDS` replacement fields, or one that asks ``str.format`` for a width or precision above
+    :data:`HOME_FORMAT_WIDTH` or for one from another field. A template ``str.format`` cannot parse is none past its
+    length: Hermes' ``t()`` returns it unformatted."""
+    if len(text) > HOME_FORMAT_TEXT:
+        return True
+    fields = 0
     try:
         for _literal, field, spec, _conversion in _FORMATTER.parse(text):
-            if field is None or not spec:
+            if field is None:
+                continue
+            fields += 1
+            if fields > HOME_FORMAT_FIELDS:
+                return True
+            if not spec:
                 continue
             if "{" in spec:
                 return True

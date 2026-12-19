@@ -38,10 +38,11 @@ slower than linear, and more costs of what it passed; the bullets marked *(class
   ends (the first build: it hung).
 - **A lock or a lease another process holds is named** *(class review)*. A regular file is all its kind can tell: the
   look now asks the lock of `runtime/active_sessions.lock` without waiting (`flock` with `LOCK_NB`, let go at once,
-  five tries 20 ms apart, as the gateway holds it for a moment itself), and opens every file Hermes reads without
-  blocking, which fails at once where a write lease would hold Hermes' open 45 s (executed on main at `SOUL.md`;
-  `F_GETLEASE` cannot tell, it names the caller's own lease only). A lock or lease taken after the check stays open
-  until the next check ("What does not work, or only partly").
+  five tries 20 ms apart, as the gateway holds it for a moment itself), at the check and, since a lock changes no
+  signature, again at every member's message while a check is reused; and it opens every file Hermes reads whole
+  without blocking, which fails at once where a write lease would hold Hermes' open 45 s (executed on main at
+  `SOUL.md`; `F_GETLEASE` cannot tell, it names the caller's own lease only). A lock taken between that question and
+  the gateway's own a moment later, and a lease taken after the check, stay open ("Not covered").
 - **Hermes' own state in a member's home is bounded like `SOUL.md`.** Hermes reads files it keeps for itself whole
   while it prepares and runs a member's routed turn, without looking at what they are: `.managed`, the models.dev
   registry (`models_dev_cache.json`, read behind an existence check, so 4.2.5's contract test did not see it), the
@@ -117,25 +118,33 @@ slower than linear, and more costs of what it passed; the bullets marked *(class
   `config.yaml`, whose references Hermes fills in
   from them at every load, may hold 16 references, each counted where an alias repeats it (homes in use: no reference
   in a `.env`, at most 2 in a `config.yaml`).
-- **What a `.env` costs to fill in is bounded by its names** *(class review)*. Hermes fills in each line from a copy of
-  the environment and of every name set before it, so its reading takes time that grows with the square of the names
-  that carry a value, an empty one too: 19 349 names with empty values (128 KiB, no reference) passed the look and took
-  the check 138 s and a member's turn 281 s more (executed on main). `.env` and `.op.env` may set 1 024 names together
-  (Hermes knows 333 names, its `.env.example` sets 225; at 1 024 one reading took 14 ms on two cores, at 4 096 295 ms).
-  A contract test fills in the largest `.env` the look passes with Hermes' reader in at most 0.1 s.
-- **A width in a format field of the language overlay is bounded** *(class review)*. Hermes fills in the texts of
+- **What a `.env` costs to fill in is bounded by its lines** *(class review)*. Hermes fills in each line that carries
+  a value from a copy of the environment and of every name set before it, so its reading takes time that grows with
+  the lines times the names, an empty value too: 19 349 names with empty values (128 KiB, no reference) passed the look
+  and took the check 138 s and a member's turn 281 s more (executed on main); a second look at this answer passed 1 024
+  names over 177 249 lines (6.4 s a reading). `.env` and `.op.env` may hold 1 024 lines with a value together (a name
+  set again counts again; Hermes knows 333 names, its `.env.example` sets 225; at 1 024 one reading took 14 ms on two
+  cores, at 4 096 295 ms), and 16 384 lines each, counted before the look parses the file. A contract test fills in
+  the largest `.env` the look passes, of distinct names and of ten names again and again, with Hermes' reader in at
+  most 0.1 s.
+- **What a text of the language overlay grows to is bounded** *(class review)*. Hermes fills in the texts of
   `locales/<lang>.yaml` with `str.format` and catches no `MemoryError`: `{minutes:>1000000000}` made the progress
   notice of a long turn 1 GB, 4 * 10^9 ended the process (executed on main). Of the 97 calls of `format` and
-  `format_map` on main whose template is no literal, this is the only one whose template comes from a home's file. A
-  field asking for a width or precision above 64 (Hermes' own locales ask for 9 at most), or for one taken from
-  another field, is a finding.
+  `format_map` on main whose template is no literal, this is the only one whose template comes from a home's file.
+  Hermes also fills one text into another (the busy notice: a tool's line, its wrap, the notice), so a second look at
+  this answer made 24 characters 1.18 * 10^9 with two texts of 7 000 fields each. A field asking for a width or
+  precision above 64 (Hermes' own locales ask for 9 at most), or for one taken from another field, a text of more than
+  12 fields or more than 4 096 characters (Hermes' own: 7 and 1 110 at most) is a finding; the busy notice's texts at
+  those bounds, filled into each other, stay under 32 MiB (contract test).
 - **The check itself is bounded in time.** The look's own count of key hashes replayed every key of an anchor at each
   of its aliases, also of an anchor of an earlier document, and counted a file's values only after the file: 127 KB at
   the top of a member's home took the look 515 s before it named the file (4.2.5: 1.2 s; the class review, executed on
   main). An anchor now counts in its own document only (as Hermes' composer reads it), an alias adds its anchor's key
   hashes once per hash and only after its values passed the bound of one document, and the count of a file stops
-  after the document where the YAML passes the values the look lets Hermes load; unit and contract tests hold the
-  look's time at each form within four times its time for a plain list of the same size. It reads all YAML of the home
+  after the document where the YAML passes the values the look lets Hermes load (the plugin's own readers, which ask
+  without a bound, stop after one document's bound: Hermes' loader reads one document); a key hash costs the same at
+  any depth of anchored collections (a second look at this answer: 97 levels made 12 KB cost the look 1.77 s). Unit
+  and contract tests hold the look's time at each form within four times its time for a plain list of the same size. It reads all YAML of the home
   with both parsers before members' messages:
   good copies of many documents took it 106 s (the review). The YAML it reads may hold 512 KiB (4 MiB before; homes in
   use held 43 to 139 KB) and 25 000 values together (homes in use: 2 700 to 7 900); within one check it is read once,
@@ -150,7 +159,8 @@ slower than linear, and more costs of what it passed; the bullets marked *(class
   counted as a lost second line and the timer withdrew the server, although Hermes reads the file and the plugin's copy
   there; the check refuses such a profile, and that refusal holds members out. What Hermes' reader builds in more than
   linear time (a number of many colons, keys of one hash, text that grows with its aliases) counts as a file it cannot
-  read, for the timer as for the check.
+  read, for the timer as for the check, and so does a `config.yaml` under a write lease of another process (Hermes'
+  reader would wait 45 s for it at every interval).
 
 ### Fixed
 
@@ -196,10 +206,11 @@ slower than linear, and more costs of what it passed; the bullets marked *(class
   gateway's rights, so this reaches nothing new under the model the check documents.
 - A file that changes between the look and Hermes' own read, and turns with tool calls, compaction or titles: not
   recorded by the contract tests, which dispatch two plain messages (the second a reply to the bot).
-- A lock of `runtime/active_sessions.lock` or a lease another process takes after the check holds the gateway until
-  it is let go (a lease: 45 s at a time); the check sees it at the next member's message after its 10 s of reuse. The
-  lock has no time limit in Hermes, on its event loop; the plugin cannot add one *(class review)*. A read lease, which
-  holds Hermes' writes and not its reads, is not looked at.
+- A lock of `runtime/active_sessions.lock` another process takes between the runtime hook's question (at every
+  member's message) and the gateway's own claim a moment later, and a lease taken after the check (seen at the next
+  check, at most 10 s later), hold the gateway until let go (a lease: 45 s at a time). The lock has no time limit in
+  Hermes, on its event loop; the plugin cannot add one *(class review)*. A read lease, which holds Hermes' writes and not
+  its reads, is not looked at.
 - What Hermes reads only under a condition the contract tests do not bring about: an attachment whose content it
   keeps already (`cache/documents/native-inputs/`, not walked: it grows with every attachment), the media folders of
   `cache/` (new names, read back by Hermes itself), a file system other than `/proc`, `/sys` and `/dev` whose files
@@ -219,8 +230,9 @@ user, where another process holds the lock of `runtime/active_sessions.lock` or 
 file of Hermes' own state is beyond its bound (`models_dev_cache.json` or `cache/plugin-catalog.json` above 16 MiB,
 `.managed`, the install record, the launcher's files, the gateway's registry of active sessions, its index of sent
 messages, `log_hash_salt`, `ESTOP`, `cache/left-core-notices.jsonl`, a file of `pending_messages/`, another `*.json`
-at the top of the home or another file in `cache/` above 1 MiB), where its `.env` and `.op.env` set more than 1 024
-names together, where a text of its language overlay asks for a format width above 64, where a YAML file holds a number of more than 64 parts
+at the top of the home or another file in `cache/` above 1 MiB), where its `.env` and `.op.env` hold more than 1 024
+lines with a value together (or one of them more than 16 384 lines), where a text of its language overlay asks for a
+format width above 64 or holds more than 12 fields or 4 096 characters, where a YAML file holds a number of more than 64 parts
 separated by colons or more than 64 keys of one hash, where a YAML file grows beyond 1 MiB of text with its aliases
 written out or holds keys of more than 1 KiB along one path, where a value of its `.env` or `.op.env` grows beyond
 256 KiB with its `${...}` references filled in (1 MiB together) or its `config.yaml` holds more than 16 such

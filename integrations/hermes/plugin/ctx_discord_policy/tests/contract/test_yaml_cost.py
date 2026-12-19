@@ -326,13 +326,31 @@ def test_red_the_looks_own_time_with_hermes_parsers_grows_with_what_it_reads(api
     assert [path.name for path, _what in api.home_unreadable(home)] == ["x.yaml"]
 
 
-@pytest.mark.parametrize("field", ["{minutes:>1000000000}", "{minutes:.65}", "{detail:>{minutes}}",
-                                   "{minutes:>\u0661\u0660\u0660}", "{minutes:9}", "{minutes:>64}"])
-def test_red_hermes_formats_no_locale_text_the_look_passes_beyond_its_width(api, tmp_path, monkeypatch, field):
+_LONG = "x" * 4_000
+
+
+@pytest.mark.parametrize("form,passes", [
+    ({"progress.working_heartbeat": "{minutes:>1000000000} min {detail}"}, False),
+    ({"progress.working_heartbeat": "{minutes:.65} min {detail}"}, False),
+    ({"progress.working_heartbeat": "{detail:>{minutes}} min"}, False),
+    ({"progress.working_heartbeat": "{minutes:>\u0661\u0660\u0660} min {detail}"}, False),
+    ({"busy.ack_detail_wrap": "{detail}" * 13}, False),
+    ({"busy.ack": _LONG + "{head}{detail}{tail}" + "y" * 200}, False),
+    ({"progress.working_heartbeat": "{minutes:9} min {detail}"}, True),
+    ({"progress.working_heartbeat": "{minutes:>64} min {detail}"}, True),
+    # the busy notice's texts at the bounds, filled into each other as Hermes fills them (gateway/run_busy.py)
+    ({"busy.running_tool": _LONG[:3_900] + "{tool}" * 12, "busy.ack_detail_wrap": _LONG[:3_900] + "{detail}" * 12,
+      "busy.ack": _LONG[:3_900] + "{head}" + "{detail}" * 10 + "{tail}"}, True),
+])
+def test_red_hermes_formats_no_locale_text_the_look_passes_beyond_a_few_mb(api, tmp_path, monkeypatch, form, passes):
     """The class review of 4.2.6 (executed on main): Hermes fills in its language overlay with ``str.format``
     (``agent/i18n.py:t``) and catches no ``MemoryError``; ``{minutes:>1000000000}`` in ``locales/en.yaml`` made the
-    progress notice of a long turn 1 GB. Where the look passes the overlay, Hermes' ``t()`` of the notice (the catalogs
-    loaded) allocates at most 1 MiB. Red on 4.2.6 before the class review: the look passed every form."""
+    progress notice of a long turn 1 GB; and Hermes fills one text into another (the busy notice: a tool's line, its
+    wrap, the notice), so texts of 7 000 ``{detail}`` each made 24 characters 1.18 * 10^9 (its second look). The look
+    refuses a width or precision above 64 or from another field, more than 12 fields and more than 4 096 characters a
+    text, and passes Hermes' own kind of text; where it passes the overlay, Hermes' texts filled into each other as
+    the busy notice fills them allocate at most 32 MiB. Red on 4.2.6 before the class review: the look passed every
+    form."""
     import tracemalloc
 
     from agent import i18n
@@ -340,41 +358,54 @@ def test_red_hermes_formats_no_locale_text_the_look_passes_beyond_its_width(api,
 
     home = tmp_path / "members"
     (home / "locales").mkdir(parents=True)
+    lines = {}
+    for key, text in form.items():
+        group, name = key.split(".")
+        lines.setdefault(group, []).append(f"    {name}: \"{text}\"\n")
     (home / "locales" / "en.yaml").write_text(
-        "gateway:\n  progress:\n    working_heartbeat: \"" + field + " min {detail}\"\n", encoding="utf-8")
-    if api.home_unreadable(home):
+        "gateway:\n" + "".join(f"  {group}:\n" + "".join(items) for group, items in lines.items()), encoding="utf-8")
+    found = api.home_unreadable(home)
+    assert (found == []) == passes, found
+    if found:
         return                               # refused by the look: Hermes is never asked to read it for a member
     monkeypatch.setenv("HERMES_LANGUAGE", "en")
     token = set_hermes_home_override(str(home))
     try:
         i18n.reset_language_cache()
-        assert field in i18n.t("gateway.progress.working_heartbeat")       # the overlay loaded, not yet formatted
+        i18n.t("gateway.busy.ack")                                      # the catalogs loaded, nothing formatted yet
         tracemalloc.start()
         try:
-            text = i18n.t("gateway.progress.working_heartbeat", minutes=5, detail="x")
+            beat = i18n.t("gateway.progress.working_heartbeat", minutes=5, detail="x")
+            tool = i18n.t("gateway.busy.running_tool", tool="web_search")
+            detail = i18n.t("gateway.busy.ack_detail_wrap", detail=", ".join([tool] * 3))
+            notice = i18n.t("gateway.busy.ack", head=i18n.t("gateway.busy.queued_head"), detail=detail,
+                            tail=i18n.t("gateway.busy.queued_tail"))
             peak = tracemalloc.get_traced_memory()[1]
         finally:
             tracemalloc.stop()
     finally:
         reset_hermes_home_override(token)
         i18n.reset_language_cache()
-    assert peak <= 1 << 20 and len(text) <= 1 << 16, (peak, len(text))
+    assert peak <= 32 << 20, (peak, len(beat), len(notice))
 
 
+@pytest.mark.parametrize("names", ["distinct", "ten, again and again"])
 @pytest.mark.parametrize("value", ["", "x"])
-def test_red_the_dotenv_the_look_passes_costs_hermes_resolver_little(api, tmp_path, value):
-    """The class review of 4.2.6 (executed on main): Hermes fills in each line of a ``.env`` from a copy of the
-    environment and of every name before it, in time that grows with the square of the names; 19 349 names with empty
-    values (128 KiB) passed the look and took the check 138 s. The largest ``.env`` of distinct names the look passes
-    (for a ``.env`` of short names) costs Hermes' reading of the home's dotenv layers at most 0.1 s (the shortest of
-    three; 14 ms measured on two cores at 1 024 names), and one name more is named. Red on 4.2.6 before the class
-    review: the look passed 128 KiB of names."""
+def test_red_the_dotenv_the_look_passes_costs_hermes_resolver_little(api, tmp_path, value, names):
+    """The class review of 4.2.6 (executed on main): Hermes fills in each line of a ``.env`` that carries a value from
+    a copy of the environment and of every name before it, in time that grows with the lines times the names; 19 349
+    names with empty values (128 KiB) passed the look and took the check 138 s, and its second look passed 1 024 names
+    over 177 249 lines (6.4 s a reading). The largest ``.env`` the look passes, of distinct names or of ten names set
+    again and again, costs Hermes' reading of the home's dotenv layers at most 0.1 s (the shortest of three; 14 ms
+    measured on two cores at 1 024 names), and one line more is named. Red on 4.2.6 before the class review: the look
+    passed 128 KiB of names."""
     resolve = pytest.importorskip("hermes_cli.env_loader").resolve_home_dotenv
     home = tmp_path / "members"
     home.mkdir()
-    names = getattr(api, "HOME_ENV_NAMES", None)
-    count = names if names is not None else (128 * KIB) // len(f"A{0:x}={value}\n")
-    lines = "".join(f"A{i:x}={value}\n" for i in range(count))
+    bound = getattr(api, "HOME_ENV_NAMES", None)
+    count = bound if bound is not None else (128 * KIB) // len(f"A{0:x}={value}\n")
+    width = 10 if names != "distinct" else count
+    lines = "".join(f"A{i % width:x}={value}\n" for i in range(count))
     while len(lines.encode()) > api.SMALL_FILE_LIMIT:
         lines = lines[: len(lines) // 2]
     (home / ".env").write_text(lines, encoding="utf-8")
@@ -388,4 +419,4 @@ def test_red_the_dotenv_the_look_passes_costs_hermes_resolver_little(api, tmp_pa
         best = took if best is None else min(best, took)
     assert best <= 0.1, (count, round(best, 3))
     (home / ".env").write_text(lines + f"B={value}\n", encoding="utf-8")
-    assert api.home_unreadable(home), "one name more passes"
+    assert api.home_unreadable(home), "one line more passes"

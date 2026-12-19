@@ -584,10 +584,22 @@ def _plain_list(n: int) -> str:
     return "x: [" + ", ".join(["p"] * (n // 3)) + "]\n"
 
 
+def _anchors_nested_deep(n: int) -> str:
+    """97 levels of anchored mappings, inside them 60 aliases of an anchor of 800 number keys (the class review's
+    second look: 12 KB took ``_yaml_shape`` 1.77 s, a plain list 0.12 s; each key was counted in every open anchor)."""
+    head = "".join("  " * i + f"k{i}: &n{i}\n" for i in range(97))
+    pad = "  " * 97
+    body = (pad + "a: &a {" + ", ".join(f"{i}: 0" for i in range(800)) + "}\n" + pad + "b: ["
+            + ", ".join(["*a"] * 60) + "]\n")
+    text = head + body
+    return text + "".join(pad + f"x{i}: y\n" for i in range(max(0, (n - len(text)) // (len(pad) + 9))))
+
+
 _LOOK_COST_FORMS = {"aliases of an earlier document's anchor": _aliases_of_an_earlier_document,
                     "anchors of each document repeated": _anchors_of_each_document,
                     "a mapping merged again and again": _a_mapping_merged_again_and_again,
-                    "anchors in anchors": _anchors_in_anchors}
+                    "anchors in anchors": _anchors_in_anchors,
+                    "anchors nested deep": _anchors_nested_deep}
 
 
 def _look_seconds(home: Path, runs: int = 3) -> float:
@@ -639,7 +651,7 @@ def test_keys_an_alias_merges_are_counted_each_time_it_merges_them(world):
 def test_a_dotenv_of_more_names_than_hermes_fills_in_cheaply_is_named(world, value):
     """The class review of 4.2.6 (executed on main): Hermes fills in each line of ``.env`` from a copy of every name
     set before it, so 19 349 names with empty values (128 KiB, no reference) passed the look and took the check 138 s.
-    ``.env`` and ``.op.env`` may set 1 024 names together; one more is named, in either file. Red on 4.2.6 before the
+    ``.env`` and ``.op.env`` may set 1 024 values together; one more is named, in either file. Red on 4.2.6 before the
     class review: no finding."""
     home = world.home("members")
     names = "".join(f"A{i:x}={value}\n" for i in range(hermes_api.HOME_ENV_NAMES))
@@ -650,18 +662,33 @@ def test_a_dotenv_of_more_names_than_hermes_fills_in_cheaply_is_named(world, val
     (home / ".env").write_text(names[: len(names) // 2], encoding="utf-8")
     (home / ".op.env").write_text(names[len(names) // 2:] + f"B={value}\n" + f"C={value}\n", encoding="utf-8")
     assert hermes_api.home_unreadable(home) == [(home / ".op.env", hermes_api.ENV_NAMES)]
-    assert "more than 1024 names together" in restricted._blocked_text(home / ".op.env", hermes_api.ENV_NAMES, "")
+    assert "more than 1024 values together" in restricted._blocked_text(home / ".op.env", hermes_api.ENV_NAMES, "")
 
 
-def test_a_dotenv_that_repeats_its_names_is_counted_by_name(world):
-    """A name set again does not widen Hermes' copy: 5 000 lines of the same ten names pass."""
+def test_a_dotenv_that_repeats_its_names_is_counted_by_line(world):
+    """Hermes copies every name set before a line at each line with a value, a name set again too: the class review's
+    second look (executed on main) passed 1 024 names over 177 249 lines (6.4 s a reading) and one name over 262 128
+    lines (0.54 s a reading, the look itself 5.8 s). Lines with a value count, each time; a file of more than 16 384
+    lines is named before it is parsed; 1 024 lines of ten names pass."""
     home = world.home("members")
-    (home / ".env").write_text("".join(f"A{i % 10}=x\n" for i in range(5_000)), encoding="utf-8")
+    (home / ".env").write_text("".join(f"A{i % 10}=x\n" for i in range(hermes_api.HOME_ENV_NAMES)), encoding="utf-8")
     assert hermes_api.home_unreadable(home) == []
+    (home / ".env").write_text("".join(f"A{i % 10}=x\n" for i in range(5_000)), encoding="utf-8")
+    assert hermes_api.home_unreadable(home) == [(home / ".env", hermes_api.ENV_NAMES)]
+    (home / ".env").write_text("A=x\n" + "# a comment\n" * (hermes_api.HOME_ENV_LINES + 1), encoding="utf-8")
+    parsed = []
+    real = hermes_api._dotenv_readings
+    hermes_api._dotenv_readings = lambda raw: (parsed.append(1), real(raw))[1]
+    try:
+        assert hermes_api.home_unreadable(home) == [(home / ".env", hermes_api.ENV_NAMES)]
+    finally:
+        hermes_api._dotenv_readings = real
+    assert parsed == []                                       # named before the look parsed it
 
 
 @pytest.mark.parametrize("field", ["{minutes:>1000000000}", "{minutes:.65}", "{detail:>{minutes}}",
-                                   "{minutes:>\u0661\u0660\u0660}", "{minutes:>99999999999999999999}"])
+                                   "{minutes:>\u0661\u0660\u0660}", "{minutes:>99999999999999999999}",
+                                   "{detail}" * 13, "x" * 4_097 + "{minutes}"])
 def test_a_locale_text_whose_format_field_asks_for_a_large_width_is_named(world, field):
     """The class review of 4.2.6 (executed on main): Hermes fills in its language overlay with ``str.format`` and
     catches no ``MemoryError``; ``{minutes:>1000000000}`` in ``locales/en.yaml`` made a long turn's progress notice
@@ -674,7 +701,8 @@ def test_a_locale_text_whose_format_field_asks_for_a_large_width_is_named(world,
     assert hermes_api.home_unreadable(home) == [(path, hermes_api.WIDE)]
     assert "format field" in restricted._blocked_text(path, hermes_api.WIDE, "")
     path.write_text("gateway:\n  progress:\n    working_heartbeat: \"{verb:9} {minutes:>64} min {detail!r}\"\n"
-                    "    broken: \"{unclosed\"\n", encoding="utf-8")
+                    "    broken: \"{unclosed\"\n    many: \"" + "{detail}" * 12 + "\"\n"
+                    "    long: \"" + "x" * 4_000 + "{minutes}\"\n", encoding="utf-8")
     assert hermes_api.home_unreadable(home) == []
 
 
@@ -810,12 +838,17 @@ def test_the_looks_work_on_key_hashes_is_bounded_by_the_values_it_may_count(worl
     real = hermes_api._collides
     monkeypatch.setattr(hermes_api, "_collides", lambda *args: (calls.append(1), real(*args))[1])
     home = world.home("members")
-    doc = "a: &a {" + ", ".join(f"{i}: 0" for i in range(316)) + "}\nb: [" + ", ".join(["*a"] * 300) + "]\n---\n"
+    # 800 number keys repeated 60 times a document: 97 700 values, each key's hash 61 times (within 64)
+    doc = "a: &a {" + ", ".join(f"{i}: 0" for i in range(800)) + "}\nb: [" + ", ".join(["*a"] * 60) + "]\n---\n"
     path = home / "backups" / "config" / "config.yaml.good.20261219-090000"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(doc * (400_000 // len(doc)), encoding="utf-8")
     assert [named for named, _what in hermes_api.home_unreadable(home)] == [path]
     assert len(calls) <= 2 * (hermes_api.HOME_VALUES + hermes_api.HOME_LOOK_VALUES), len(calls)
+    # the plugin's own readers ask without a bound: they stop after the document that passes one document's bound
+    calls.clear()
+    assert hermes_api._yaml_shape(path.read_text(encoding="utf-8")) is None
+    assert len(calls) <= 2 * 2 * hermes_api.HOME_VALUES, len(calls)
 
 
 def test_a_busy_profile_with_many_entries_in_the_swept_folders_passes_and_a_bound_holds(world, monkeypatch):
@@ -832,3 +865,52 @@ def test_a_busy_profile_with_many_entries_in_the_swept_folders_passes_and_a_boun
     found = hermes_api.home_unreadable(home)
     assert found == [(home / "sessions", hermes_api.SWEPT_MANY)], found
     assert "remove old entries" in restricted._blocked_text(home / "sessions", hermes_api.SWEPT_MANY, "")
+
+
+def test_a_lease_on_a_file_hermes_does_not_open_is_no_finding(world):
+    """A skill's other files (its references, scripts, assets) Hermes does not open: a lease there holds nothing, and
+    the look does not ask it (the class review's second look: on a network file system every open counts)."""
+    import fcntl
+    import subprocess
+    import sys
+
+    if not hasattr(fcntl, "F_SETLEASE"):
+        pytest.skip("no leases here")
+    home = world.home("members")
+    path = home / "skills" / "one" / "assets" / "picture.txt"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("x\n", encoding="utf-8")
+    holder = subprocess.Popen([sys.executable, "-c", "import fcntl, os, signal, sys, time; "
+                               "signal.signal(signal.SIGIO, signal.SIG_IGN); fd = os.open(sys.argv[1], os.O_WRONLY); "
+                               "fcntl.fcntl(fd, fcntl.F_SETLEASE, fcntl.F_WRLCK); print('held', flush=True); "
+                               "time.sleep(600)", str(path)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        if holder.stdout.readline().strip() != "held":
+            pytest.skip("the kernel grants no lease here")
+        assert hermes_api.home_unreadable(home) == []
+    finally:
+        holder.kill()
+        holder.wait()
+
+
+def test_the_runtime_check_asks_the_registry_lock_at_every_message(world, monkeypatch):
+    """The check is reused for 10 s while the home's signature stands, and a lock holds no signature: the class
+    review's second look found that a lock taken right after a passing check held the next member's message. The
+    runtime hook asks the lock at every message, even with a check to reuse."""
+    from dsp.policy import hooks
+
+    home = world.home("members")
+    path = home / "runtime" / "active_sessions.lock"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"")
+    monkeypatch.setattr(hooks.manage, "serves_members", lambda name, root=None: True)
+    hooks._CHECKS.clear()
+    assert hooks.member_profile_ok("members", world.root)
+    holder = _holding(path, "LOCK_EX")
+    try:
+        assert not hooks.member_profile_ok("members", world.root)          # within the 10 s of reuse
+    finally:
+        holder.kill()
+        holder.wait()
+    assert hooks.member_profile_ok("members", world.root)
+
