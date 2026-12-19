@@ -57,3 +57,19 @@ func TestRerankLogEntryAttributesCaller(t *testing.T) {
 		t.Errorf("api_key_id = %q, want the caller's key-1", e.APIKeyID)
 	}
 }
+
+// TestRerankLogEntryCarriesTheArchivesCallID (#680 layer 3): the call
+// archive's id of the cross-encoder call (RerankWire.CallID) is the row's
+// metadata.call_id, the bridge from the archive row to it; without one the
+// row carries no metadata.
+func TestRerankLogEntryCarriesTheArchivesCallID(t *testing.T) {
+	b := backends.Backend{Name: "sidecar", Host: "http://rerank:8082"}
+	wired := rrf.RerankWire{Wired: true, WireDur: time.Millisecond, CallID: "019f0000-0000-7000-8000-000000000001"}
+	if e := rerankLogEntry("m", b, backends.SensInternal, nil, wired, time.Millisecond, nil, dispatch.ClassInteractive, "k"); e.Metadata["call_id"] != wired.CallID {
+		t.Errorf("metadata %v, want call_id %s", e.Metadata, wired.CallID)
+	}
+	wired.CallID = ""
+	if e := rerankLogEntry("m", b, backends.SensInternal, nil, wired, time.Millisecond, nil, dispatch.ClassInteractive, "k"); e.Metadata != nil {
+		t.Errorf("metadata %v without a call id, want none", e.Metadata)
+	}
+}

@@ -314,6 +314,30 @@ func TestRequestKeyReplacesOnlyTheCallsNonces(t *testing.T) {
 	}
 }
 
+// TestRequestKeyOfARerankNamesItsQueryAndDocuments (#680 layer 3): the key
+// of a cross-encoder request is its query and its documents — two calls
+// that score other documents, or the same ones for another query, have
+// other keys; the model and return_documents are fields a player compares
+// on their own.
+func TestRequestKeyOfARerankNamesItsQueryAndDocuments(t *testing.T) {
+	key := func(body string) []byte { return requestKey("rerank", "/v1/rerank", []byte(body), nil) }
+	a := key(`{"model":"m","query":"q","documents":["a","b"],"return_documents":false}`)
+	if b := key(`{"model":"n","query":"q","documents":["a","b"],"return_documents":true}`); !bytes.Equal(a, b) {
+		t.Error("two requests that differ only in the model and return_documents have different keys")
+	}
+	if b := key(`{"model":"m","query":"q","documents":["a","c"],"return_documents":false}`); bytes.Equal(a, b) {
+		t.Error("two requests over other documents have the same key")
+	}
+	if b := key(`{"model":"m","query":"r","documents":["a","b"],"return_documents":false}`); bytes.Equal(a, b) {
+		t.Error("two requests for another query have the same key")
+	}
+	// An embedding's key is its input (unchanged by this layer).
+	e := func(body string) []byte { return requestKey("openai-embed", "/v1/embeddings", []byte(body), nil) }
+	if bytes.Equal(e(`{"model":"m","input":["a"]}`), e(`{"model":"m","input":["b"]}`)) {
+		t.Error("two embeddings of other texts have the same key")
+	}
+}
+
 func TestSettleWaitsForQueuedRows(t *testing.T) {
 	r := New(Options{Policy: func() Policy { return testPolicy() }})
 	r.pending.Add(1)

@@ -116,9 +116,9 @@ func TestChainAndEmbed_AttributesAPIKeyID(t *testing.T) {
 	// served=nil keeps the row minimal (no ModelFor lookup); api_key_id is what we assert.
 	wireAttempts := []embedcache.WireAttempt{{Backend: "b", Class: "ok", Ms: 1, WaitMs: 0}}
 	llm.LogEmbedWire(pool, "query-embed", backends.RoleEmbed, backends.SensInternal,
-		nil, wireAttempts, []string{"00000000-0000-0000-0000-000000000001"}, nil, attrKey, dispatch.ClassInteractive)
+		nil, wireAttempts, []string{"00000000-0000-0000-0000-000000000001"}, nil, attrKey, dispatch.ClassInteractive, "")
 	llm.LogEmbedWire(pool, "embed-backfill", backends.RoleEmbed, backends.SensInternal,
-		nil, wireAttempts, []string{"00000000-0000-0000-0000-000000000002"}, nil, "", dispatch.ClassBackground)
+		nil, wireAttempts, []string{"00000000-0000-0000-0000-000000000002"}, nil, "", dispatch.ClassBackground, "")
 	waitForPipelineRows(t, pool, "query-embed", 1)
 	waitForPipelineRows(t, pool, "embed-backfill", 1)
 

@@ -1045,14 +1045,21 @@ func (h *QueryHandler) HandleQuery(w http.ResponseWriter, r *http.Request) {
 	// wire call. Read from the chain head exactly like embedcache does, so the
 	// reported model cannot diverge from the one that produced the vector.
 	embedModel := embChain[0].ModelFor(backends.RoleEmbed).Model
+	// The call archive (#680 layer 3): the embedded text is the caller's
+	// search text — the call acts for the caller, whose home scope is its
+	// scope and anchor (callarchive.Site.ForCaller).
+	embCtx, embCallID := callarchive.WithSite(ctx, "query-embed", callarchive.Site{
+		Sensitivity: string(querySens), Caller: ar.ApiKeyID, ForCaller: true,
+		Inputs: embed.ArchiveInputs{Side: embed.PrefixQuery.Name(), Texts: []string{embedQuery}},
+	})
 	embedding, embServed, embAttempts, embWired, err := embedcache.EmbedChain(
-		ctx, h.pool, embChain, backends.RoleEmbed, embedQuery, embed.PrefixQuery,
+		embCtx, h.pool, embChain, backends.RoleEmbed, embedQuery, embed.PrefixQuery,
 		embedcache.ReportFunc(llm.PoolReporter(h.backendPool)), h.embedAdmission())
 	if embWired {
 		// Slim row per actual wire call — cache hits are no egress (§2.7.3).
 		// MW11: duration/queue_wait derive from the attempts inside
 		// LogEmbedWire (§4.4a) — no caller-side clock spanning the acquires.
-		h.logEmbedWire(ctx, "query-embed", querySens, embServed, embAttempts, nil, err, ar.ApiKeyID)
+		h.logEmbedWire(ctx, "query-embed", querySens, embServed, embAttempts, nil, err, ar.ApiKeyID, embCallID)
 	}
 	if err != nil {
 		if dispatch.IsRejection(err) {
@@ -1408,7 +1415,8 @@ func (h *QueryHandler) HandleQuery(w http.ResponseWriter, r *http.Request) {
 				rrStart := time.Now()
 				// The head's equal-priority group shares the calls
 				// (balance.md): served is the row the dispatcher picked.
-				reranked, rerankTel, served, rerr := rrf.RerankCrossEncoderChain(ctx, chain, maxDocs, rerankCfg.BlendWeight, rerankCfg.Timeout, originalQuery, results, h.admission())
+				reranked, rerankTel, served, rerr := rrf.RerankCrossEncoderChain(ctx, chain, maxDocs, rerankCfg.BlendWeight, rerankCfg.Timeout, originalQuery, results, h.admission(),
+					required, ar.ApiKeyID)
 				b, booked := reportRerankOutcome(h.backendPool, chain, served, rerr)
 				model := b.ModelFor(backends.RoleRerank).Model
 				if llm.IsAdmissionError(rerr) {
@@ -2110,8 +2118,15 @@ func (h *QueryHandler) backfillPending(ctx context.Context, callerFloor config.S
 		if !budgetDeadline.IsZero() {
 			embedCtx, cancelEmbed = context.WithDeadline(ctx, budgetDeadline)
 		}
+		// The call archive (#680 layer 3): the embedded text is the block's,
+		// a background call in nature (the attribution below) — its scope
+		// and its id, not the caller's, name and anchor the row.
+		archCtx, callID := callarchive.WithSite(embedCtx, "embed-backfill", callarchive.Site{
+			Sensitivity: string(required), Scopes: []string{scope}, BlockIDs: []string{blockID},
+			Inputs: embed.ArchiveInputs{Side: embed.PrefixDocument.Name(), Texts: []string{embedText}, BlockIDs: []string{blockID}},
+		})
 		vec, served, wireAttempts, wired, err := embedcache.EmbedChain(
-			embedCtx, nil, chain, backends.RoleEmbed, embedText, embed.PrefixDocument,
+			archCtx, nil, chain, backends.RoleEmbed, embedText, embed.PrefixDocument,
 			embedcache.ReportFunc(llm.PoolReporter(h.backendPool)), adm)
 		callerCut := !budgetDeadline.IsZero() && err != nil && embedCtx.Err() != nil
 		requestGone := callerCut && ctx.Err() != nil
@@ -2126,7 +2141,7 @@ func (h *QueryHandler) backfillPending(ctx context.Context, callerFloor config.S
 			// embed calls). Treated as background, same as the scheduler backfill.
 			// Reversible if backfill cost should follow the triggering caller (then
 			// backfillPending gains an apiKeyID param alongside its readScopes param).
-			h.logEmbedWire(ctx, "embed-backfill", required, served, wireAttempts, []string{blockID}, err, "")
+			h.logEmbedWire(ctx, "embed-backfill", required, served, wireAttempts, []string{blockID}, err, "", callID)
 		}
 		if err != nil {
 			// The loop BREAKS on a failed embed (unchanged from pre-W04-2): a
@@ -2608,6 +2623,11 @@ func rerankLogEntry(model string, b backends.Backend, required backends.Sensitiv
 		w := tel.WaitMs
 		entry.QueueWaitMs = &w
 	}
+	// The call archive's id of the call (#680 layer 3): the bridge from its
+	// archive row to this one.
+	if tel.CallID != "" {
+		entry.Metadata = map[string]any{"call_id": tel.CallID}
+	}
 	return entry
 }
 
@@ -2634,8 +2654,8 @@ func rerankRequired(querySens backends.Sensitivity, results []rrf.SearchResult, 
 // binding — interactive for BOTH pipelines here, including the pre-search
 // backfill (E-U5(a): it runs inside the request latency; the dispatch class
 // is deliberately separate from the T35b llmlog attribution).
-func (h *QueryHandler) logEmbedWire(_ context.Context, pipeline string, required backends.Sensitivity, served *backends.Backend, attempts []embedcache.WireAttempt, blockIDs []string, err error, apiKeyID string) {
-	llm.LogEmbedWire(h.pool, pipeline, backends.RoleEmbed, required, served, attempts, blockIDs, err, apiKeyID, h.embedAdmission().Class)
+func (h *QueryHandler) logEmbedWire(_ context.Context, pipeline string, required backends.Sensitivity, served *backends.Backend, attempts []embedcache.WireAttempt, blockIDs []string, err error, apiKeyID, callID string) {
+	llm.LogEmbedWire(h.pool, pipeline, backends.RoleEmbed, required, served, attempts, blockIDs, err, apiKeyID, h.embedAdmission().Class, callID)
 }
 
 // dropSettledSuperseded removes the blocks a pinned supersedes link settles

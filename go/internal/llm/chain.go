@@ -717,12 +717,16 @@ func thinkModeOf(think *bool) backends.ThinkMode {
 // wire span (the old caller-measured sequence span contained every lease
 // wait and would double-count queue_wait_ms under enforcement), the full
 // per-attempt slice lands in metadata.chain, and class travels from the
-// caller's admission binding.
+// caller's admission binding. callID is the call archive's id of the call
+// (callarchive.WithSite, #680 layer 3), stamped as metadata.call_id — the
+// bridge from an archive row to this one; "" stamps none.
 func LogEmbedWire(db *pgxpool.Pool, pipeline, role string, required backends.Sensitivity,
 	served *backends.Backend, attempts []llmlog.WireAttempt, blockIDs []string, err error,
-	apiKeyID string, class dispatch.Class,
+	apiKeyID string, class dispatch.Class, callID string,
 ) {
-	llmlog.Record(db, embedWireEntry(pipeline, role, required, served, attempts, blockIDs, err, apiKeyID, class))
+	entry := embedWireEntry(pipeline, role, required, served, attempts, blockIDs, err, apiKeyID, class)
+	stampCallID(&entry, callID)
+	llmlog.Record(db, entry)
 }
 
 // embedWireEntry builds the embed row (split from LogEmbedWire so the column

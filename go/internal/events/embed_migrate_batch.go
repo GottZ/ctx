@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/GottZ/ctx/internal/backends"
+	"github.com/GottZ/ctx/internal/callarchive"
 	"github.com/GottZ/ctx/internal/config"
 	"github.com/GottZ/ctx/internal/dispatch"
 	"github.com/GottZ/ctx/internal/dream"
@@ -940,11 +941,13 @@ func (s *Scheduler) migrateList(ctx context.Context, tx pgx.Tx, run *migrateRun,
 	mig, router, key := run.mig, run.router, embedmigration.ModelMapKeyEmbedNext
 	texts := make([]string, len(list))
 	ids := make([]string, len(list))
+	scopes := make([]string, len(list))
 	for k, i := range list {
-		texts[k], ids[k] = rows[i].text(), rows[i].id
+		texts[k], ids[k], scopes[k] = rows[i].text(), rows[i].id, rows[i].scope
 	}
 	served := &chain[member]
-	vecs, att, err := embedcache.EmbedBatchOn(run.wire, served, key, texts, embed.PrefixDocument,
+	listCtx, callID := callarchive.WithSite(run.wire, "embed-migrate", documentEmbedSite(required, texts, ids, scopes))
+	vecs, att, err := embedcache.EmbedBatchOn(listCtx, served, key, texts, embed.PrefixDocument,
 		embedcache.ReportFunc(router.Report), units.leases, units.runCtxs)
 	logServed := served
 	if err != nil {
@@ -952,7 +955,7 @@ func (s *Scheduler) migrateList(ctx context.Context, tx pgx.Tx, run *migrateRun,
 	}
 	// "" → NULL: background, no request-bound caller (T35b). One row for the
 	// one wire call, every block id attached.
-	llm.LogEmbedWire(s.pool, "embed-migrate", key, required, logServed, []embedcache.WireAttempt{att}, ids, err, "", guarded.Class)
+	llm.LogEmbedWire(s.pool, "embed-migrate", key, required, logServed, []embedcache.WireAttempt{att}, ids, err, "", guarded.Class, callID)
 	if errors.Is(err, embed.ErrRegisterDimensions) {
 		// The endpoint answered with another model under to_model's name
 		// (H1a): the guard's pause, with the answer's length.
@@ -1065,13 +1068,15 @@ func (s *Scheduler) migrateSingle(ctx context.Context, tx pgx.Tx, run *migrateRu
 	// pool=nil: document embeddings never enter the query cache (§4.3).
 	// Role parameter is the model_map KEY embed_next — the chain itself was
 	// resolved over RoleEmbed above (§4.2 Rollensemantik).
+	text := r.text()
+	callCtx, callID := callarchive.WithSite(run.wire, "embed-migrate", documentEmbedSite(required, []string{text}, []string{r.id}, []string{r.scope}))
 	vec, served, attempts, wired, err := embedcache.EmbedChain(
-		run.wire, nil, chain, embedmigration.ModelMapKeyEmbedNext, r.text(), embed.PrefixDocument,
+		callCtx, nil, chain, embedmigration.ModelMapKeyEmbedNext, text, embed.PrefixDocument,
 		embedcache.ReportFunc(router.Report), guarded)
 	if wired {
 		// "" → NULL: background, no request-bound caller (T35b).
 		llm.LogEmbedWire(s.pool, "embed-migrate", embedmigration.ModelMapKeyEmbedNext, required, served, attempts,
-			[]string{r.id}, err, "", guarded.Class)
+			[]string{r.id}, err, "", guarded.Class, callID)
 	} else if err != nil {
 		llm.RecordRejection(s.pool, "embed-migrate", err, guarded.Class)
 	}

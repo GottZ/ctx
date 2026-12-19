@@ -364,6 +364,9 @@ type RerankWire struct {
 	// starts after admission — the caller's old clock around the whole
 	// function would have counted the lease wait into duration_ms.
 	WireDur time.Duration
+	// CallID is the call archive's id of the call (#680 layer 3), for the
+	// llmlog row's metadata.call_id; "" while the archive does not record.
+	CallID string
 }
 
 // MW5 admission (design/01 §4.6 N4): the ONE sidecar wire call runs under a
@@ -393,13 +396,19 @@ type RerankWire struct {
 // (balance.md) — the dispatcher picks the member, served names it (nil when
 // no call was made). Each member's model is its own ModelFor(rerank), which
 // is the head's by the group rule. No failover beyond the pick, as before.
-func RerankCrossEncoderChain(ctx context.Context, chain []backends.Backend, maxDocs int, blendWeight float64, timeout time.Duration, query string, results []SearchResult, adm llm.Admission) ([]SearchResult, RerankWire, *backends.Backend, error) {
+//
+// required is the sensitivity the call resolved its chain at and apiKeyID
+// the caller it acts for: the call archive's row of the call (#680 layer 3,
+// archiveCall) carries both, and RerankWire.CallID is its id.
+func RerankCrossEncoderChain(ctx context.Context, chain []backends.Backend, maxDocs int, blendWeight float64, timeout time.Duration, query string, results []SearchResult, adm llm.Admission,
+	required backends.Sensitivity, apiKeyID string) ([]SearchResult, RerankWire, *backends.Backend, error) {
 	return rerankCrossEncoder(ctx, slices.Clone(chain), func(b *backends.Backend) string { return b.ModelFor(backends.RoleRerank).Model },
-		maxDocs, blendWeight, timeout, query, results, adm)
+		maxDocs, blendWeight, timeout, query, results, adm, required, apiKeyID)
 }
 
 // rerankCrossEncoder is the one body: chain[0] (after the pick) is the row.
-func rerankCrossEncoder(ctx context.Context, chain []backends.Backend, modelOf func(*backends.Backend) string, maxDocs int, blendWeight float64, timeout time.Duration, query string, results []SearchResult, adm llm.Admission) ([]SearchResult, RerankWire, *backends.Backend, error) {
+func rerankCrossEncoder(ctx context.Context, chain []backends.Backend, modelOf func(*backends.Backend) string, maxDocs int, blendWeight float64, timeout time.Duration, query string, results []SearchResult, adm llm.Admission,
+	required backends.Sensitivity, apiKeyID string) ([]SearchResult, RerankWire, *backends.Backend, error) {
 	if len(results) < RerankMinResults {
 		slog.Debug("cross-encoder rerank: skipping, fewer than min results",
 			"result_count", len(results),
@@ -419,6 +428,7 @@ func rerankCrossEncoder(ctx context.Context, chain []backends.Backend, modelOf f
 	// Build one query/document pair per candidate. Title carries strong relevance
 	// signal and is cheap, so prepend it to the (truncated) content.
 	docs := buildCrossEncoderDocs(docsToRerank)
+	ctx, callID := archiveCall(ctx, query, docsToRerank, required, apiKeyID)
 
 	wireTimeout := crossEncoderTimeout(timeout)
 	lease, runCtx, admErr := adm.AcquireAt(ctx, chain, 0, backends.RoleRerank,
@@ -430,7 +440,7 @@ func rerankCrossEncoder(ctx context.Context, chain []backends.Backend, modelOf f
 	model := modelOf(&b)
 	// Lease wait captured before the wire call; the clock below starts
 	// AFTER admission so WireDur is wait-free (design/05 §4.4a, MW11).
-	tel := RerankWire{Wired: true, WaitMs: lease.WaitDur().Milliseconds()}
+	tel := RerankWire{Wired: true, WaitMs: lease.WaitDur().Milliseconds(), CallID: callID}
 	start := time.Now()
 	logits, err := func() ([]float64, error) {
 		// defer is the only allowed release form (B1: panic-safe).
@@ -439,10 +449,10 @@ func rerankCrossEncoder(ctx context.Context, chain []backends.Backend, modelOf f
 		// deadline is laid over it here, from the same instant (admission). At
 		// the cap the context stays as it was, so a request without the key
 		// runs exactly the call it ran before the key existed.
-		wireCtx := runCtx
+		wireCtx := crossEncoderAttempt(ctx, runCtx, &b, model)
 		if wireTimeout < rerank.Timeout {
 			var cancel context.CancelFunc
-			wireCtx, cancel = context.WithTimeout(runCtx, wireTimeout)
+			wireCtx, cancel = context.WithTimeout(wireCtx, wireTimeout)
 			defer cancel()
 		}
 		logits, ptoks, err := rerank.Score(wireCtx, b, model, query, docs, b.ScoreDomain())
