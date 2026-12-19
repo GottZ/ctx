@@ -248,16 +248,21 @@ func (r *ownerFloors) foldEveryScope(ctx context.Context, db *pgxpool.Pool) erro
 // different home scopes can resolve different configurations, so a floor only
 // the owner set was not applied and a `public` ceiling answered a block the
 // owner had raised. The caller's floor stays in the fold, so the result only
-// ever raises. The cost is backfillFloor's for read scopes: one statement for
-// the owners, one for their floor rows when an owner is not the default
-// tenant, and config.Store's cached generations.
+// ever raises. The owner's floor is backfillFloor's: every floor row the
+// owning tenant keeps on the key at one of its scopes, the one of its
+// configuration and the one at any other scope (store.ScopeOwnerConfigs,
+// foldOtherRows). The cost is backfillFloor's for read scopes: one statement
+// for the owners and the owners' scopes that hold a floor row, one for the
+// caller's own row (below), and config.Store's cached generations, one per
+// scope that holds a row.
 //
 // callerScope is the scope the request's snapshot was resolved for
 // (RequestTenantScope). config.Store answers a request whose tenant
 // generation did not build with the base and does not say so
 // (SnapshotForRequest), and the owners' fold cannot put back a floor only the
-// caller's configuration sets: a key's configuration is the one at its home
-// scope, the owner's the one at the tenant's first scope. So when the
+// caller's configuration sets for a scope its tenant does not own (a scope
+// another tenant granted): an owner's rows count for the scopes that owner
+// owns only. So when the
 // caller's configuration has a floor row of its own, its floor is read again
 // through SnapshotForTenantResolved and folded into callerFloor (the higher
 // level per scope: a generation newer than the request's snapshot does not

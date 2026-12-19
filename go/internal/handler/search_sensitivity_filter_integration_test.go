@@ -484,3 +484,80 @@ func TestSearchSensitivityCeilingLeavesOutGrantOnlyBlocks(t *testing.T) {
 		t.Errorf("a search with a ceiling answered a block outside the read scopes: %v", got)
 	}
 }
+
+// TestSearchSensitivityCeilingTenantRowAwayFromTheFirstScope: a floor row a
+// tenant keeps at another of its scopes than its first (a tenant admin's
+// write lands at its key's home scope) holds under a ceiling for every
+// reader of the tenant's scopes, not only for the keys whose home scope
+// holds the row. The layout is the one of the first review of #744: the
+// tenant owns three scopes, the floor of the third sits at the second, and
+// the public block of the third is searched with `sensitivity: "public"` by
+// a key of each home scope and by a key of another tenant that reads the
+// scope through a grant. The same in the default tenant, whose row sits at
+// `private` and not at `_global`. Before #747 the key with the row's home
+// scope got no rows and every other reader got the floored block.
+//
+// The fixture is #747's (TestTenantFloorHoldsForEveryKey): the floor is
+// written through PUT /api/settings as the tenant admin, and the store is
+// the production config.Store with the production tenant overlay.
+//
+//	go test -tags=integration ./internal/handler/ -run TestSearchSensitivityCeilingTenantRowAwayFromTheFirstScope -count=1 -v
+func TestSearchSensitivityCeilingTenantRowAwayFromTheFirstScope(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test")
+	}
+	internal := string(backends.SensInternal)
+	type reader struct {
+		name string
+		ar   *auth.AuthResult
+	}
+	check := func(t *testing.T, f *tfrFixture, scope, title string, readers []reader) {
+		t.Helper()
+		h := NewSearchHandler(f.pool, f.configStore(true), f.reg)
+		for _, r := range readers {
+			if !contains(r.ar.ReadScopes, scope) {
+				t.Fatalf("premise: %s reads %v, want %s among them", r.name, r.ar.ReadScopes, scope)
+			}
+			keyCtx := context.WithValue(context.Background(), authResultKey, r.ar)
+			body := map[string]any{"category": "tfr", "limit": 50}
+			if code, got := ceilSearch(t, h, keyCtx, body); code != http.StatusOK || !contains(got, title) {
+				t.Fatalf("premise, %s: status %d, rows %v: the search without a ceiling does not answer %q", r.name, code, got, title)
+			}
+			body["sensitivity"] = "public"
+			code, got := ceilSearch(t, h, keyCtx, body)
+			if code != http.StatusOK {
+				t.Fatalf("%s: status %d under a public ceiling", r.name, code)
+			}
+			if contains(got, title) {
+				t.Errorf("%s: a public ceiling answered the block of %s, which its tenant floors to internal: %v", r.name, scope, got)
+			}
+			body["sensitivity"] = internal
+			if _, got := ceilSearch(t, h, keyCtx, body); !contains(got, title) {
+				t.Errorf("%s: an internal ceiling does not answer the block floored to internal: %v", r.name, got)
+			}
+		}
+	}
+
+	t.Run("tenant_row_not_at_the_first_scope", func(t *testing.T) {
+		f := tfrSetup(t)
+		f.setFloor(t, f.admin, map[string]string{tfrFloored: internal}, tfrHome)
+		granted := f.grantedReader(t, tfrFloored)
+		check(t, f, tfrFloored, tfrTitle, []reader{
+			{"key_with_the_rows_home_scope", f.key(t, "tfr-m", tfrHome, []string{tfrFloored}, f.tenant, auth.RoleMember)},
+			{"other_key_same_tenant", f.key(t, "tfr-x", tfrFloored, nil, f.tenant, auth.RoleMember)},
+			{"first_scope_key", f.key(t, "tfr-a", tfrFirst, []string{tfrFloored}, f.tenant, auth.RoleMember)},
+			{"granted_other_tenant", granted},
+		})
+	})
+
+	t.Run("default_tenant_row_not_at_global", func(t *testing.T) {
+		f := tfrSetup(t)
+		f.setFloor(t, f.defAdm, map[string]string{"private": internal}, "private")
+		granted := f.grantedReader(t, "private")
+		check(t, f, "private", tfrPrivate, []reader{
+			{"key_with_the_rows_home_scope", f.key(t, "def-private", "private", nil, store.DefaultTenantID, auth.RoleMember)},
+			{"other_key_same_tenant", f.key(t, "def-shared", "shared", []string{"private"}, store.DefaultTenantID, auth.RoleMember)},
+			{"granted_other_tenant", granted},
+		})
+	})
+}
