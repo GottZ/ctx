@@ -861,6 +861,8 @@ TWO_WAYS = "read two ways"                      # a YAML file that starts with m
 TOO_COSTLY = "a number that costs more than its size"   # a YAML scalar beyond HOME_YAML_PARTS (:func:`_costly`)
 COLLIDES = "keys of one hash"                   # more than HOME_KEY_COLLISIONS keys of one hash in a YAML document
 EXPANDS = "text that grows too long"            # beyond HOME_TEXT with its aliases written out, or HOME_KEY_PATH
+GROWS = "values that grow with their ${...} references"   # a .env beyond HOME_ENV_TEXT filled in, a config.yaml
+                                                # with more references than HOME_CONFIG_REFS
 TURN_VALUES = "too many values for one turn"    # the YAML Hermes loads in every routed turn, beyond HOME_TURN_VALUES
 CONFIG_VALUES = "too many values for config.yaml"   # a member profile's config.yaml, beyond HOME_CONFIG_VALUES
 
@@ -1172,7 +1174,55 @@ def home_unreadable(home: Path) -> list[tuple[Path, str]]:
     found += _unreadable(paths, whole, lambda path: whole_limit(home, path))
     named = {path for path, _what in found}
     found += [(path, what) for path, what in _swept(swept) if path not in named]
-    return found or _beyond(paths, whole, config_path(home), home / "plugins", home)
+    return found or _dotenv_grows(home) or _beyond(paths, whole, config_path(home), home / "plugins", home)
+
+
+# Hermes fills in ``${NAME}`` and ``${NAME:-default}`` in each value of a profile's ``.env`` and ``.op.env`` from the
+# lines before it and the environment, each time it reads the file (``hermes_cli/dotenv_parser.py:
+# resolve_dotenv_assignments``; python-dotenv's on 0.23.2), also when the check asks Hermes about the home's
+# left-core features and when a member's turn builds the profile's secret scope. A value that names an earlier one
+# several times grows with each line: the independent review of 4.2.6, fourth round (executed on main): 2 498 bytes of
+# ``.env`` grew to 10^9 characters, took the check 16 to 21 s and 1.2 GB, one line more ended it out of memory, while
+# the look passed. The look bounds what the file grows to, without building it: each reference counted as the longest
+# the line it names can be (one the file does not set as HOME_ENV_REF, a value of the environment), each value to
+# HOME_ENV_VALUE and the file to HOME_ENV_TEXT. The homes of a gateway in use held no reference in their ``.env``
+# (2026-12-19). ``config.yaml``, whose references Hermes fills in from these values at every load, may hold
+# HOME_CONFIG_REFS of them (those homes: at most 2).
+HOME_ENV_REF = 32 << 10
+HOME_ENV_VALUE = 256 << 10
+HOME_ENV_TEXT = 1 << 20
+HOME_CONFIG_REFS = 16
+_ENV_REFERENCE_ANY = re.compile(r"\$\{[^}]*\}")     # as Hermes finds them in config.yaml's values
+_ENV_REFERENCE = re.compile(r"\$\{([^}:]*)(?::-([^}]*))?\}")
+_ENV_LINE = re.compile(r"\s*(?:export\s+)?([^=\s#]+)\s*=(.*)")
+
+
+def _dotenv_grows(home: Path) -> list[tuple[Path, str]]:
+    """``[(path, GROWS)]`` for the first of ``.env`` and ``.op.env`` of ``home`` whose values, their references filled
+    in as Hermes fills them in, can grow beyond :data:`HOME_ENV_VALUE` one or :data:`HOME_ENV_TEXT` together; ``[]``
+    else (and for a file that is not there or cannot be read: other findings name that)."""
+    for name in (".env", ".op.env"):
+        path = Path(home) / name
+        try:
+            text = _hermes_text(read_small(path), errors="replace") or ""
+        except (OSError, ValueError):
+            continue
+        longest: dict[str, int] = {}
+        total = 0
+        for line in text.split("\n"):
+            match = _ENV_LINE.match(line)
+            if match is None:
+                continue
+            key, value = match.group(1).strip("'\""), match.group(2)
+            grown = len(value)
+            for ref in _ENV_REFERENCE.finditer(value):
+                grown += max(longest.get(ref.group(1).strip(), HOME_ENV_REF), len(ref.group(2) or "")) \
+                    - len(ref.group(0))
+            longest[key] = max(longest.get(key, 0), grown)
+            total += grown
+            if grown > HOME_ENV_VALUE or total > HOME_ENV_TEXT:
+                return [(path, GROWS)]
+    return []
 
 
 def skill_roots_unreadable(home: Path) -> list[tuple[Path, str]]:
@@ -1358,6 +1408,8 @@ def _beyond(paths: list[Path], whole: Any, config: Optional[Path], plugins: Opti
         parsed += len(text)
         if parsed > HOME_YAML_BYTES:
             return [(path, TOO_MUCH)]
+        if path == config and home is not None and len(_ENV_REFERENCE_ANY.findall(text)) > HOME_CONFIG_REFS:
+            return [(path, GROWS)]
         each_turn = path == config or (home is not None and _home_yaml_file(home, path)
                                        and not any(path.parent == home / folder for folder in CONFIG_COPIES))
         if each_turn:

@@ -73,6 +73,13 @@ what happened (#738, points 3, 4, 8, 9 and 10).
   aliases of an 82 KB text took the phrases 3.8 s and 959 MB; a 20 000-character key repeated down 64 levels of
   `locales/en.yaml` gave each leaf a key of 1.28 MB, 4 000 leaves more than 4 GB). A YAML document may grow to 1 MiB
   of text with its aliases written out, and the keys along one path may hold 1 KiB.
+- **What a `.env` grows to is bounded.** Hermes fills in `${NAME}` in each value of a profile's `.env` and `.op.env`
+  from the lines before it, each time it reads the file, also when the check asks Hermes about the home: 2 498 bytes
+  whose lines each named the one before ten times grew to 10^9 characters, took the check 16 to 21 s and 1.2 GB, and
+  one line more ended it out of memory (the independent review, fourth round, main). The look bounds what the values
+  grow to without building them (256 KiB a value, 1 MiB together; a name the file does not set counted as 32 KiB), and
+  `config.yaml`, whose references Hermes fills in from them at every load, may hold 16 references (homes in use: no
+  reference in a `.env`, at most 2 in a `config.yaml`).
 - **The check itself is bounded in time.** It reads all YAML of the home with both parsers before members' messages:
   good copies of many documents took it 106 s (the review). The YAML it reads may hold 512 KiB (4 MiB before; homes in
   use held 43 to 139 KB) and 25 000 values together (homes in use: 2 700 to 7 900); within one check it is read once,
@@ -130,7 +137,9 @@ listed by the gateway's user, where a file of Hermes' own state is beyond its bo
 `cache/plugin-catalog.json` above 16 MiB, `.managed`, the install record, the launcher's files, another `*.json` at the
 top of the home or another file in `cache/` above 1 MiB), where a YAML file holds a number of more than 64 parts
 separated by colons or more than 64 keys of one hash, where a YAML file grows beyond 1 MiB of text with its aliases
-written out or holds keys of more than 1 KiB along one path, where its `config.yaml` holds more than 1 000 values or an
+written out or holds keys of more than 1 KiB along one path, where a value of its `.env` or `.op.env` grows beyond
+256 KiB with its `${...}` references filled in (1 MiB together) or its `config.yaml` holds more than 16 such
+references, where its `config.yaml` holds more than 1 000 values or an
 `extra_body` more than 64, where `config.yaml` and the YAML Hermes loads in every routed turn hold more than 20 000
 values or 128 KiB together, or where all YAML the check reads holds more than 512 KiB or 25 000 values; each finding
 names the file, folder or key. A copy of `config.yaml` Hermes never loads no longer fails a profile.

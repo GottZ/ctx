@@ -588,6 +588,12 @@ def _blocked_text_of(path: Path, what: str, reading: str) -> str:
                 f"or holds keys of more than {hermes_api.HOME_KEY_PATH} characters along one path: Hermes' readers build "
                 f"text from it each time they read the file{reading}, so the profile cannot be checked; write it "
                 "without such aliases and with shorter keys")
+    if what == hermes_api.GROWS:
+        return (f"{shown} holds values that can grow beyond {hermes_api.HOME_ENV_VALUE} characters each or "
+                f"{hermes_api.HOME_ENV_TEXT} together once their ${{...}} references are filled in (a line may name the "
+                f"lines before it), or, a config.yaml, more than {hermes_api.HOME_CONFIG_REFS} such references: Hermes "
+                f"fills them in each time it reads the file{reading}, so the profile cannot be checked; write the "
+                "values out")
     if what == hermes_api.TURN_VALUES:
         return (f"{shown} is where the YAML Hermes loads in every member's turn (config.yaml, status phrases, locales, "
                 f"skins and the other YAML at the top of the home) passes {hermes_api.HOME_TURN_VALUES} values "

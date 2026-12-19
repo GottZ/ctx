@@ -492,3 +492,34 @@ def test_text_and_key_paths_of_real_size_pass(world):
         + "".join("  " * i + f"level_{i}_with_a_name:\n" for i in range(12)) + "  " * 12 + "leaf: x\n",
         encoding="utf-8")
     assert hermes_api.home_unreadable(home) == []
+
+
+@pytest.mark.parametrize("name", [".env", ".op.env"])
+def test_a_dotenv_whose_values_grow_with_their_references_is_named(world, name):
+    """The independent review of 4.2.6, fourth round (executed on main): Hermes fills in ``${NAME}`` in each value of a
+    profile's ``.env`` from the lines before it, each time it reads the file; 2 498 bytes whose lines each named the one
+    before ten times grew to 10^9 characters, took the check 16 to 21 s and 1.2 GB, and one line more ended it out of
+    memory. The look bounds what the values grow to, without building them. Red on 4.2.5: no finding."""
+    home = world.home("members")
+    path = home / name
+    path.write_text("ANTHROPIC_API_KEY=" + "a" * 1000 + "\n"
+                    + "".join("ANTHROPIC_API_KEY=" + "${ANTHROPIC_API_KEY}" * 10 + "\n" for _ in range(6)),
+                    encoding="utf-8")
+    found = hermes_api.home_unreadable(home)
+    assert [named for named, _what in found] == [path], found        # on 4.2.5: []
+    assert found[0][1] == hermes_api.GROWS
+
+
+def test_a_config_yaml_with_many_references_is_named_and_a_few_pass(world):
+    """Hermes fills in the references of ``config.yaml`` from those values at every load: more than 16 are a finding;
+    a few (an api_key, a base_url, a header) and a ``.env`` that names the environment pass. Red on 4.2.5: no finding."""
+    home = world.home("members")
+    (home / ".env").write_text("A=x\nB=${A}\nC=${HOME}/bin\n", encoding="utf-8")
+    path = home / "config.yaml"
+    text = path.read_text(encoding="utf-8")
+    path.write_text(text + "x_refs: [" + ", ".join(["'${A}'"] * 3) + "]\n", encoding="utf-8")
+    assert hermes_api.home_unreadable(home) == []
+    path.write_text(text + "x_refs: [" + ", ".join(["'${A}'"] * 17) + "]\n", encoding="utf-8")
+    found = hermes_api.home_unreadable(home)
+    assert [named for named, _what in found] == [path], found        # on 4.2.5: []
+    assert found[0][1] == hermes_api.GROWS
