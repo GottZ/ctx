@@ -437,6 +437,25 @@ func TestSearchSensitivityCeilingOwnerFloor(t *testing.T) {
 			t.Errorf("the granted scope's public block is missing: %v", got)
 		}
 	})
+	// A stored floor row the build cannot parse (one invalid level; the
+	// settings API refuses such a value, a row written past it or by another
+	// release can hold one) is dropped as a whole, and the generation is
+	// built without it. The ceiling does not take that generation for the
+	// caller's floor: the row names private as internal.
+	t.Run("caller_floor_row_that_does_not_build_fails_closed", func(t *testing.T) {
+		h, keyCtx := setup(t, nil, production)
+		callerFloorRow(t, h)
+		ownfSetFloor(t, &bfsFixture{pool: h.pool}, "private", map[string]string{"private": string(backends.SensInternal), "other": "secret"})
+		code, got := ceilSearch(t, h, keyCtx, body())
+		if code != http.StatusInternalServerError || len(got) != 0 {
+			t.Fatalf("status %d, rows %v: want 500 and no row when the caller's floor row did not build", code, got)
+		}
+		b := body()
+		b["sensitivity"] = "credentials"
+		if code, _ := ceilSearch(t, h, keyCtx, b); code != http.StatusOK {
+			t.Errorf("a credentials ceiling answers %d: it reads no floor", code)
+		}
+	})
 	t.Run("caller_config_unreadable_fails_closed", func(t *testing.T) {
 		failing := func(*bfsFixture, *config.Store) config.TenantOverlay {
 			return func(context.Context, *config.Config, string) (*config.Config, error) {

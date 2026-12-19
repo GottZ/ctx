@@ -116,8 +116,11 @@ func (h *QueryHandler) backfillFloor(ctx context.Context, callerFloor config.Sco
 // request's snapshot does not lower what the snapshot set), and a generation
 // that did not build, or whose build the request's context did not wait for,
 // is an error (settings.ErrOwnerConfigFallback, the rule the owners' fold has
-// for a configuration with a row). Without such a row the caller inherits the
-// base's floor, which callerFloor holds either way.
+// for a configuration with a row). So is a generation that was built without
+// the row: a stored value the build cannot parse is dropped with a warning
+// and the default stays, and the key's source in that generation is then not
+// the tenant's. Without a row the caller inherits the base's floor, which
+// callerFloor holds either way.
 //
 // An error leaves the caller no floor to apply (the caller's or an owner's
 // configuration that did not build included); the search with a ceiling then
@@ -139,6 +142,14 @@ func searchCeilingFloor(ctx context.Context, cfg ConfigStore, db pgxdb.Querier, 
 			}
 			if !resolved {
 				return nil, fmt.Errorf("%w (%s)", settings.ErrOwnerConfigFallback, callerScope)
+			}
+			// Resolved says the generation was built, not that the row took
+			// effect: the build drops a stored value it cannot parse and
+			// keeps the default (boot tolerance), so the floor would be
+			// missing from a generation that looks complete. The source of
+			// the key in the same generation says whether the row is in it.
+			if snap.Source(settings.ScopeFloorKey) != config.SourceTenant {
+				return nil, fmt.Errorf("owner floor: the floor row at %s is not in its configuration (the stored value did not build)", callerScope)
 			}
 			for s, level := range snap.Pool.ScopeSensitivityFloor {
 				if mine, ok := from[s]; ok {
