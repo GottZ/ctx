@@ -260,9 +260,12 @@ func (p *Pool) afterReload(rows []Backend) {
 }
 
 // capFingerprint is what a probe result was learned for: a reload that moves
-// any of these drops the stored result (unknown until the next round).
+// any of these drops the stored result (unknown until the next round). The
+// model-list rule is one of them: an answer read through the one-entry rule
+// must not outlive the row's opt-out (ExactModelList).
 func capFingerprint(b *Backend) string {
-	parts := []string{b.Host, string(b.Protocol), b.ProviderClass, b.ModelFor("default").Model}
+	parts := []string{b.Host, string(b.Protocol), b.ProviderClass, b.ModelFor("default").Model,
+		strconv.FormatBool(b.ExactModelList())}
 	return strings.Join(append(parts, capModels(b)...), "\x00")
 }
 
@@ -545,7 +548,10 @@ func engineVision(ctx context.Context, b *Backend, base string, unknown func(str
 // when the list holds exactly one entry: a server that lists one model runs
 // that one, and a server that checks the name would refuse every request of
 // the row, text included, so an image request only reaches that model or no
-// model at all (the 404 moves the walk on). With several entries and none of
+// model at all (the 404 moves the walk on). A server that lists only the
+// model it has loaded and swaps models by the request's name breaks that
+// assumption: its row declares metadata.model_list "exact" (ExactModelList,
+// #732), and then only the row's id counts. With several entries and none of
 // them the row's, the list cannot say which model answers: unknown, never a
 // guess — a false "takes images" routes image requests to a text model,
 // which is worse than not knowing. A list that names capabilities.vision on
@@ -595,7 +601,7 @@ func modelListVision(ctx context.Context, b *Backend, base string) (*bool, strin
 			return nil, "no_model"
 		}
 		v, listed := entries[model]
-		if !listed && len(list.Data) == 1 {
+		if !listed && len(list.Data) == 1 && !b.ExactModelList() {
 			v, listed = entries[list.Data[0].ID], true
 		}
 		switch {
