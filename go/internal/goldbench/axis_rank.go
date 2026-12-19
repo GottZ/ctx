@@ -35,8 +35,8 @@ func axisRerank() axisDef {
 			if err := decodeInto(c.Input, &in, "rerank input", c.ID); err != nil {
 				return nil, err
 			}
-			system, user, shown := rrf.BenchBuildRerankJudgePrompt(in.Query, rerankBenchDocs(in))
-			if shown == 0 {
+			system, user := rrf.BenchBuildRerankJudgePrompt(in.Query, rerankBenchDocs(in))
+			if rrf.BenchRerankJudgeShown(user) == 0 {
 				// Rerank ruft den Judge nicht auf, wenn sein Prompt kein
 				// Dokument zeigt (Budget-Pass, #733), und gibt die
 				// Eingangsreihenfolge zurück: kein Request, scoreRerank
@@ -91,7 +91,10 @@ func scoreRerank(runs []caseRun) (AxisResult, []CaseScore) {
 		_ = json.Unmarshal(r.c.Gold, &gold)
 
 		docs := rerankBenchDocs(in)
-		_, _, shown := rrf.BenchBuildRerankJudgePrompt(in.Query, docs)
+		shown := 0 // keine Anfrage gebaut: der Judge-Prompt zeigt kein Dokument
+		if len(r.reqs) > 0 {
+			shown = rrf.BenchRerankJudgeShown(r.reqs[0].User)
+		}
 		ranked := make([]float64, len(docs))
 		for i := range ranked {
 			ranked[i] = -1 // hinter jedem Score des Judge (0-10), in Eingangsreihenfolge

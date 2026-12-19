@@ -152,7 +152,7 @@ func TestDreamEvalAnswersOnlyForTheCandidatesItShows(t *testing.T) {
 
 // TestDreamEvalNamesTheCandidatesItLeftOut: the evaluation hands the cycle
 // the candidates its prompt did not show, in candidate order, so the write
-// keeps their links (writeLinks); with every candidate shown it names none.
+// keeps their links (WriteLinks); with every candidate shown it names none.
 func TestDreamEvalNamesTheCandidatesItLeftOut(t *testing.T) {
 	cands := budgetCandidates(budgetKinds["quote"], 1)
 	var sent string

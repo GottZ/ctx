@@ -516,7 +516,7 @@ func RunDreamCycle(ctx context.Context, pool *pgxpool.Pool, r *Router, opts llm.
 	// aggregate cap dropped (capped) never entered the candidate set; its
 	// link is swept like that of any block the search did not return this
 	// cycle, the replace semantics the cycle has always had.
-	written, err := writeLinks(ctx, pool, typeSet, block.ID, block.Scope, block.QualityScore, links, unevaluated)
+	written, err := WriteLinks(ctx, pool, typeSet, block.ID, block.Scope, block.QualityScore, links, unevaluated...)
 	if errors.Is(err, ErrSourceLeftScope) {
 		// Moved or archived during the cycle: no verdict about the block was
 		// recorded, so no back-off step either — a moved block comes back in

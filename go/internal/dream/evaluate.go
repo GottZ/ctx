@@ -219,7 +219,7 @@ func EvaluateRelationships(ctx context.Context, pool *pgxpool.Pool, r *Router, o
 // evaluate: the ones the budget pass left out of the prompt (#733). The
 // model never saw them and its answer is filtered to the ones it saw, so no
 // link in the result says anything about them; the cycle hands them to the
-// write (writeLinks), which keeps their existing links as they are instead
+// write (WriteLinks), which keeps their existing links as they are instead
 // of sweeping them as stale. The decide path asks every candidate (or fails
 // as a whole) and names none.
 //
