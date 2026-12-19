@@ -2635,6 +2635,74 @@ const SearchMaxLimit = 50
 // SearchDefaultLimit is the page size of a search without a positive limit.
 const SearchDefaultLimit = 10
 
+// SearchSensitivityCeiling is the optional `sensitivity` filter of a search
+// — a CEILING on a block's EFFECTIVE sensitivity, applied in the statement,
+// never as a filter over rows the caller already paginated, which would break
+// `limit`, `after` and `compact`.
+//
+// Max is the strictest level the caller accepts. The order is the one of
+// backends.Sensitivity (trust.go): public 0, internal 1, personal 2,
+// credentials 3, a HIGHER rank being the STRICTER level — so `internal`
+// answers ranks 0..1 and refuses personal/credentials. It is fail-closed: a
+// caller that asks for public is never handed a more sensitive block.
+//
+// Floor is the per-scope minimum the CALLER resolved for the read scopes of
+// the search: per scope the higher of the floor its own configuration sets
+// and the floor the configuration of the scope's owner sets
+// (pool.scope_sensitivity_floor is tenant-overridable; handed in as the plain
+// map so this package does not import config). A block's effective level is
+// max(block.sensitivity, floor[scope]) — the rule of config.ScopeFloor.Apply
+// — so a `public` block in a scope floored to `internal` counts as internal
+// and falls out of a `public` ceiling.
+//
+// The statement does not compute that maximum per row. max(a, b) <= Max holds
+// exactly when a <= Max and b <= Max, and the floor is a property of the
+// scope, so the ceiling is two plain binds (ceilingBinds): the levels at or
+// below Max for `sensitivity = ANY(...)`, which the indexes on the column can
+// serve, and the read scopes whose floor is at or below Max, which take the
+// place of the read scopes in the statement's `scope = ANY($1)`. A row
+// outside the read scopes — one the caller reaches through a block grant only
+// — is in neither list: its scope's floor was not resolved, so a search with
+// a ceiling does not answer it.
+type SearchSensitivityCeiling struct {
+	Max   backends.Sensitivity
+	Floor map[string]backends.Sensitivity
+}
+
+// ceilingBinds are the two binds of the ceiling predicate for a search over
+// readScopes: the sensitivity levels at or below c.Max, ascending, and the
+// read scopes whose floor is at or below it, in the order given. A Max that
+// is not one of the four levels admits nothing (both empty, never nil, so the
+// binds are '{}' and not NULL): Sensitivity.Rank reads an unknown name as
+// credentials, which as a ceiling would admit every level.
+func (c SearchSensitivityCeiling) ceilingBinds(readScopes []string) (levels, scopes []string) {
+	levels, scopes = []string{}, []string{}
+	if !backends.ValidSensitivity(c.Max) {
+		return levels, scopes
+	}
+	max := c.Max.Rank()
+	for _, l := range backends.SensitivityLevels {
+		if l.Rank() <= max {
+			levels = append(levels, string(l))
+		}
+	}
+	for _, s := range readScopes {
+		if floor, ok := c.Floor[s]; ok && floor.Rank() > max {
+			continue
+		}
+		scopes = append(scopes, s)
+	}
+	return levels, scopes
+}
+
+// sensitivityCeilingSQL is the level half of the ceiling over a row of
+// context_blocks, for the levels of ceilingBinds. The scope half is the
+// statement's own `scope = ANY($1)`: searchBlocksSQL binds the admitted read
+// scopes as $1 under a ceiling.
+func sensitivityCeilingSQL(levelsArg string) string {
+	return fmt.Sprintf(`sensitivity = ANY(%s::text[])`, levelsArg)
+}
+
 // SearchBlocks performs a lightweight search with optional FTS, category, and tag filters.
 // Uses precomputed ts_de tsvector for FTS ranking.
 //
@@ -2679,11 +2747,18 @@ func SearchBlocks(ctx context.Context, pool *pgxpool.Pool, set *blocktype.Set, q
 // tagsAll (#219) is the containment filter beside the overlap of tags: a row
 // carries every one of them. nil/empty = no filter. SearchBlocks has no such
 // argument; its one caller (the chat ctx_search tool) offers no such field.
-func SearchBlocksPage(ctx context.Context, pool *pgxpool.Pool, set *blocktype.Set, query string, readScopes []string, category string, tags, tagsAll []string, limit int, compact bool, after *SearchCursor, grantedBlockIDs []string, types []string, typesExclude []string, cluster *string) (rows []BlockPreview, more bool, err error) {
+//
+// sens is the optional sensitivity ceiling. nil is the statement this
+// function ran before the feature, argument for argument — the unfiltered
+// route is untouched. Set, the ceiling and the scope floor are bind parameters
+// of the SAME statement, so the page (its `limit`, its keyset `after`, its
+// probe row) is decided by the database.
+func SearchBlocksPage(ctx context.Context, pool *pgxpool.Pool, set *blocktype.Set, query string, readScopes []string, category string, tags, tagsAll []string, limit int, compact bool, after *SearchCursor, grantedBlockIDs []string, types []string, typesExclude []string, cluster *string, sens *SearchSensitivityCeiling) (rows []BlockPreview, more bool, err error) {
 	return searchBlocks(ctx, pool, set, searchParams{
 		Query: query, ReadScopes: readScopes, Category: category, Tags: tags, TagsAll: tagsAll,
 		Limit: limit, Compact: compact, After: after, GrantedBlockIDs: grantedBlockIDs,
 		Types: types, TypesExclude: typesExclude, Cluster: cluster, ProbeNext: true,
+		Sensitivity: sens,
 	})
 }
 
@@ -2692,9 +2767,20 @@ func searchBlocks(ctx context.Context, pool *pgxpool.Pool, set *blocktype.Set, p
 	if err := RequireScopes(p.ReadScopes); err != nil { // T07 fail-closed (design/01 §5.4)
 		return nil, false, err
 	}
-	sql, args, err := searchStatement(ctx, pool, p) // issue #237: the browse walk while its index stands
+	sql, args, customPlan, err := searchStatement(ctx, pool, p) // issue #237: the browse walk while its index stands
 	if err != nil {
 		return nil, false, err
+	}
+	if customPlan {
+		// searchBlocksSQL's statement under a sensitivity ceiling, planned
+		// with its parameters on every execution (CustomPlanMode): which way
+		// into the table is cheap depends on the levels the ceiling admits
+		// and on the scopes left, and both are parameters. The generic plan
+		// cannot see them and read every row of the read scopes for the
+		// first page (search_sensitivity_ceiling_cost_integration_test.go).
+		// The ceiling's walks (ceilingWalk) read one range per arm whatever
+		// the parameters are and are sent as every other statement.
+		args = append([]any{CustomPlanMode(pool)}, args...)
 	}
 	rows, err := runSearchBlocks(ctx, pool, set, sql, args, p.Compact)
 	if err != nil {
@@ -2724,6 +2810,9 @@ type searchParams struct {
 	Types           []string
 	TypesExclude    []string
 	Cluster         *string
+	// Sensitivity is the optional ceiling filter (SearchSensitivityCeiling).
+	// nil = no filter, and the statement is the one before the feature.
+	Sensitivity *SearchSensitivityCeiling
 	// ProbeNext asks the browse path for one row past the page
 	// (SearchBlocksPage). Inert on the full-text path.
 	ProbeNext bool
@@ -2839,6 +2928,22 @@ func searchBlocksSQL(p searchParams) (string, []any) {
 		argIdx++
 	}
 
+	// Sensitivity ceiling: the EFFECTIVE level
+	// max(block.sensitivity, floor[scope]) must be at or below the ceiling. It
+	// is decided in the statement like every other filter — the page, its
+	// LIMIT, its keyset cursor and its probe row are the database's, not a
+	// client's that drops rows from an already paginated answer. The level
+	// half is a conjunct of its own; the scope half narrows $1 to the admitted
+	// read scopes (ceilingBinds), which every reference to $1 below then reads
+	// — one scope predicate, so the planner estimates it once.
+	if p.Sensitivity != nil {
+		levels, scopes := p.Sensitivity.ceilingBinds(readScopes)
+		args[0] = scopes
+		whereClauses = append(whereClauses, sensitivityCeilingSQL(fmt.Sprintf("$%d", argIdx)))
+		args = append(args, levels)
+		argIdx++
+	}
+
 	// Keyset cursor (block-workbench W7). Only the empty-query browse path
 	// (ORDER BY updated_at DESC, id DESC) paginates by keyset: resume strictly
 	// after the cursor's (updated_at, id) via the row-value comparison
@@ -2856,10 +2961,22 @@ func searchBlocksSQL(p searchParams) (string, []any) {
 	// grant uuid[] is allocated AFTER every dynamic arg so it never lands on $2.
 	// Mandatory parentheses: NOT is_archived already AND-ed up front, the OR group
 	// stays self-contained (a granted archived block must not leak, design/07 §4).
+	//
+	// Under a sensitivity ceiling the grant arm is not part of the statement:
+	// the ceiling admits rows of the admitted read scopes only ($1 there,
+	// ceilingBinds), so the arm must not add a row, and as an OR it took the
+	// planner's way into the table by scope — the generic plan then read the
+	// read scopes' rows through a BitmapOr instead of the page. The
+	// visibility clause is the plain conjunct there and the grant set is not
+	// bound.
+	if p.Sensitivity != nil {
+		whereClauses = append(whereClauses, "scope = ANY($1::text[])")
+	} else {
 	grantIdx := argIdx
 	args = append(args, grantedBlockIDs)
 	argIdx++
 	whereClauses = append(whereClauses, fmt.Sprintf("(scope = ANY($1::text[]) OR id = ANY($%d::uuid[]))", grantIdx))
+	}
 
 	whereClause := strings.Join(whereClauses, " AND ")
 
