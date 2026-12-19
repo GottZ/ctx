@@ -19,24 +19,33 @@ what happened (#738, points 3, 4, 8, 9 and 10).
   at any of them held the turn while the check passed (executed on main, 1.0.6 and 0.23.2), and a link to `/dev/zero`
   ran the turn out of memory (main). Each is bounded in kind, size and link, never parsed: the models.dev registry and
   the plugin catalog up to 16 MiB each (3.2 to 7.1 MB and 6.5 MB in the homes of a gateway in use; Hermes refuses a
-  catalog download beyond 16 MiB), every other `*.json` at the top of the home and in `cache/` and the named files up
-  to 1 MiB (at most 359 KB there), all of them within the 32 MiB Hermes may read whole together. Since Hermes opens
-  files there by names that change with the release, any entry at the top of the home, in `cache/` or in
-  `bot-desktop/` that is a FIFO or a device, or a link into `/proc`, `/sys` or `/dev`, is a finding whatever its name
-  (a socket is not: an open of one fails at once). The contract test now records, besides every file Hermes opens,
-  every place it asks about first (`os.stat`, `os.lstat`, `os.access`), puts a candidate there and runs the turn
-  again until no new place shows, and it runs the turn against a stand-in for the model; a file a later Hermes reads
-  in such a turn fails it, and the look must name a FIFO, a link to `/dev/zero` and an oversized file at every file
-  it found. The runtime hook's signature carries the kind of every entry of `cache/` and `bot-desktop/` (a FIFO put
-  there is seen by the next message; Hermes rewriting its caches costs no new check); a file grown in place is seen
-  within the check's 10 s, as before.
+  catalog download beyond 16 MiB), every other `*.json` at the top of the home, every other file in `cache/` (logs
+  Hermes appends to aside; on 0.23.2 it reads a failed install's marker there) and the named files up to 1 MiB (at
+  most 359 KB there), all of them within the 32 MiB Hermes may read whole together. Since Hermes opens files there by
+  names that change with the release, for reading and for writing (a FIFO holds a writer too: the logs of a member's
+  turn), any entry at the top of the home, in `cache/`, `cache/scratch/`, `bot-desktop/`, `logs/` or beside the shared
+  metrics database that is a FIFO or a device, or a link into `/proc`, `/sys` or `/dev`, is a finding whatever its
+  name (a socket is not: an open of one fails at once). Hermes opens such files by their names, which a gateway that
+  may search a folder and not list it can do: the top of the home, its YAML folders and these folders must be ones the
+  check can list (the independent review of this release, executed on main without root's rights: a FIFO in a
+  `cache/` of mode 0311 passed and held the turn). The contract test now records, besides every file Hermes opens for
+  reading, every file it opens for writing by its name and every place it asks about first (`os.stat`, `os.lstat`,
+  `os.access`), puts a candidate there and runs the turn again until no new place shows, and it runs the turn against
+  a stand-in for the model; a file a later Hermes opens in such a turn fails it, and the look must name a FIFO, a link
+  to `/dev/zero` and an oversized file at every file it found, and every folder holding one that it cannot list. The
+  runtime hook's signature carries the kind of every entry of those folders (a FIFO put there is seen by the next
+  message; Hermes rewriting its caches costs no new check); a file grown in place is seen within the check's 10 s, as
+  before.
 - **What one YAML scalar costs is bounded.** Hermes' loader reads a YAML 1.1 base-60 integer (`1:00:00:...`) part by
   part with a growing base, in time that grows with the square of its parts: 524 313 bytes in `status_phrases.yaml`
   cost every routed turn 3.8 to 8.5 s (main, 1.0.6, 0.23.2), within every bound of 4.2.5. Of 33 forms measured
   against Hermes' loader and ruamel's pure parser (ints in every base, floats, base-60 floats, timestamps, binary,
   long keys, merge keys, anchors, tags, plain, quoted and block scalars, comments), only that one, plain or with an
-  explicit `!!int` tag in any style, grows faster than its size. A scalar of digits and colons with more than 64 parts
-  is a finding wherever the look parses YAML, and the plugin's own readers hand none to Hermes' loader. A contract test
+  explicit `!!int` tag in any style, grows faster than its size. A plain scalar of digits and colons with more than 64
+  parts is a finding wherever the look parses YAML, and so is any tagged scalar with as many colons (the constructor
+  reads each part with Python's `int()`, which takes spaces, a sign and every Unicode digit: the independent review of
+  this release passed such forms through the first build); the plugin's own readers hand none to Hermes' loader. A
+  contract test
   times each form of the measured family at 32 KiB and 512 KiB where the look passes both, with Hermes' loader and with
   the pure parser alone, and fails where the time grows more than 48 times (linear: 16).
 - **What the YAML Hermes loads in every routed turn costs together is bounded.** Hermes' loader takes about 16 us a
@@ -44,7 +53,9 @@ what happened (#738, points 3, 4, 8, 9 and 10).
   overlay and the skin of a member's home in every routed turn: each file within the bound of one document (100 000
   values) cost a turn 1.6 to 4.4 s, and `status_phrases/` holds as many files as the bytes allow. Together they may
   hold 20 000 values now (at most 0.3 s with the C parser, 0.9 s with the pure one; the homes of a gateway in use held
-  at most about 600).
+  at most about 600). A file Hermes' loader reads to an error (a list without its closing bracket) counts with what it
+  read until then, which Hermes reads in every turn before it fails (the independent review: ten such files passed,
+  counted 0 and cost a turn 45 s more).
 
 ### Fixed
 
@@ -91,12 +102,13 @@ what happened (#738, points 3, 4, 8, 9 and 10).
 After the update, and before the restart, check each member profile with the installed version (`hermes
 ctx-discord-policy check-profile <profile>`) and fix what it finds, then check again until it passes. Then restart the
 gateway, then apply once, as after every update. A member profile that passed under 4.2.5 fails only where an entry at
-the top of its home, in `cache/` or in `bot-desktop/` is a FIFO, a device or a link into `/proc`, `/sys` or `/dev`,
-where a file of Hermes' own state is beyond its bound (`models_dev_cache.json` or `cache/plugin-catalog.json` above
-16 MiB, `.managed`, the install record, the launcher's files or another `*.json` at the top of the home or in `cache/`
-above 1 MiB), where a YAML file holds a number of more than 64 parts separated by colons, or where `config.yaml` and
-the YAML Hermes loads in every routed turn hold more than 20 000 values together; each finding names the file. A copy
-of `config.yaml` Hermes never loads no longer fails a profile.
+the top of its home, in `cache/`, `cache/scratch/`, `bot-desktop/`, `logs/` or `telemetry/shared_metrics/` is a FIFO, a
+device or a link into `/proc`, `/sys` or `/dev`, where one of those folders or a YAML folder of the home cannot be
+listed by the gateway's user, where a file of Hermes' own state is beyond its bound (`models_dev_cache.json` or
+`cache/plugin-catalog.json` above 16 MiB, `.managed`, the install record, the launcher's files, another `*.json` at the
+top of the home or another file in `cache/` above 1 MiB), where a YAML file holds a number of more than 64 parts
+separated by colons, or where `config.yaml` and the YAML Hermes loads in every routed turn hold more than 20 000 values
+together; each finding names the file or folder. A copy of `config.yaml` Hermes never loads no longer fails a profile.
 
 ## 4.2.5
 

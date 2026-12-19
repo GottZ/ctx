@@ -217,41 +217,49 @@ def check_inputs(name: str, root: Any) -> Any:
                                               *hermes_api.HOME_READ_FILES)),
         tuple(_entries(home / name) for name in hermes_api.HOME_YAML_FOLDERS),
         _gateway_record(base / "gateway_state.json"),
-        # Hermes' own state it reads in a member's turn (``hermes_api.STATE_FILES``): the kind of every entry of its
-        # folders, so a FIFO, a device or a link put there is seen by the next message; not their times, since Hermes
-        # rewrites its caches in members' turns (a file grown in place is seen within CHECK_TTL). Those at the top of
-        # the home change the home's own signature when one is added, replaced or renamed.
+        # Hermes' own state it opens in a member's turn (``hermes_api.STATE_FILES``, ``STATE_FOLDERS``): every entry of
+        # its folders that is no regular file or folder, so a FIFO, a device or a link put there is seen by the next
+        # message, and a folder that can no longer be listed; not the regular files, which Hermes writes in members'
+        # turns (one grown in place is seen within CHECK_TTL). Those at the top of the home change the home's own
+        # signature when one is added, replaced or renamed.
         tuple(_entry_kinds(home / name) for name in hermes_api.STATE_FOLDERS),
         tuple(_stat(home / name) for name in hermes_api.STATE_FILES if "/" not in name),
     )
 
 
 def _entry_kinds(folder: Any) -> tuple:
-    """``(name, kind, kind with links followed, link target)`` of every entry of ``folder`` (the first
-    ``hermes_api.HOME_ENTRIES``, with a marker after them where there are more): what the look's sweep of Hermes' state
-    folders judges (``hermes_api._swept``), without the times and sizes Hermes changes when it rewrites a file."""
+    """``(name, kind, kind with links followed, link target)`` of every entry of ``folder`` that is no regular file and
+    no folder (a link, a FIFO, a device, a socket), of the first ``hermes_api.HOME_ENTRIES`` entries, with a marker after
+    them where there are more: what the look's sweep of Hermes' state folders judges (``hermes_api._swept``), without
+    the regular files Hermes creates, rewrites and deletes there in members' turns (its caches, scratch files, logs, the
+    metrics database's journal), so those cost the next message no new check."""
     from .. import hermes_api
 
     out: list[tuple] = []
+    listed = 0
     try:
         with os.scandir(folder) as found:
             for entry in found:
-                if len(out) >= hermes_api.HOME_ENTRIES:
+                listed += 1
+                if listed > hermes_api.HOME_ENTRIES:
                     out.append(("more",))
                     break
                 path = os.path.join(folder, entry.name)
                 try:
                     own = stat.S_IFMT(os.lstat(path).st_mode)
-                    target = os.readlink(path) if stat.S_ISLNK(own) else None
                 except OSError as exc:
-                    own, target = type(exc).__name__, None
+                    out.append((entry.name, type(exc).__name__))
+                    continue
+                if own in (stat.S_IFREG, stat.S_IFDIR):
+                    continue
+                target = os.readlink(path) if own == stat.S_IFLNK else None
                 try:
                     followed = stat.S_IFMT(os.stat(path).st_mode)
                 except OSError as exc:
                     followed = type(exc).__name__
                 out.append((entry.name, own, followed, target))
-    except OSError:
-        return ()
+    except OSError as exc:
+        return (type(exc).__name__,)
     return tuple(sorted(out, key=repr))
 
 

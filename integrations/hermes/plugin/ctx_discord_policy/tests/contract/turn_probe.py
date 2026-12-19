@@ -6,10 +6,12 @@ identity file on), the model call, and the skin of a tool's progress line. Run b
 ``tests/contract/test_turn_reads.py`` in a process of its own; not a test itself.
 
 argv: <member home> <out json>. ``HERMES_HOME`` names the root. Recorded under the member home: every file opened
-for reading (an audit hook: ``open``, ``os.open``), every path asked about with ``os.stat``, ``os.lstat`` or
+for reading (an audit hook: ``open``, ``os.open``), every file opened for writing by its name (not exclusively, as a new
+temporary file is: a FIFO there holds the writer as one holds a reader), every path asked about with ``os.stat``, ``os.lstat`` or
 ``os.access`` (``Path.exists``, ``is_file`` and ``os.path.exists`` go through ``os.stat``: a read behind such a
 question shows without the file), every folder listed (``os.listdir``, ``os.scandir``) and every SQLite database
-opened. Writes ``{"opened": [...], "asked": [...], "listed": [...], "sqlite": [...], "answer": ..., "error": ...}``,
+opened. Writes ``{"opened": [...], "written": [...], "asked": [...], "listed": [...], "sqlite": [...], "answer": ...,
+"error": ...}``,
 paths relative to the member home.
 """
 
@@ -24,7 +26,7 @@ from pathlib import Path
 member = Path(sys.argv[1]).resolve()
 out_path = Path(sys.argv[2])
 prefix = str(member) + os.sep
-seen = {"opened": set(), "asked": set(), "listed": set(), "sqlite": set()}
+seen = {"opened": set(), "written": set(), "asked": set(), "listed": set(), "sqlite": set()}
 
 
 def _under(path) -> "str | None":
@@ -45,6 +47,8 @@ def _hook(event, args):
             where = _under(args[0])
             if where is not None and reading:
                 seen["opened"].add(where)
+            elif where is not None and not (flags & getattr(os, "O_EXCL", 0)) and "x" not in str(mode or ""):
+                seen["written"].add(where)        # opened for writing by its name (not a new temporary file)
         elif event in ("os.listdir", "os.scandir") and args and args[0] is not None:
             where = _under(args[0])
             if where is not None:

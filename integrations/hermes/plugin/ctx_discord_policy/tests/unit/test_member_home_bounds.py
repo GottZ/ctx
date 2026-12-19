@@ -578,7 +578,9 @@ def test_many_aliases_of_a_part_under_the_bound_are_counted_without_expanding_th
     assert hermes_api.home_unreadable(home) == [(home / "config.yaml", hermes_api.TOO_MANY_VALUES)]
     assert time.monotonic() - started < 30
     (home / "config.yaml").write_text(part + "q: [*p]\n", encoding="utf-8")
-    assert hermes_api.home_unreadable(home) == [(home / "config.yaml", hermes_api.TURN_VALUES)]
+    found = hermes_api.home_unreadable(home)
+    assert [path for path, _what in found] == [home / "config.yaml"], found  # on 4.2.5: [] (the finding before its name)
+    assert found[0][1] == hermes_api.TURN_VALUES
 
 
 def test_a_skill_folder_hermes_walks_outside_the_home_is_looked_at_before_hermes_is_asked(world, monkeypatch, tmp_path):

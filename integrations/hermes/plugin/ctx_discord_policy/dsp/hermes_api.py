@@ -948,26 +948,37 @@ HOME_READ_FILES = ("SOUL.md", ".op.env")
 # without the file), and fails on one the look does not bound. Each is bounded as ``SOUL.md`` is (kind, size, a link
 # into /proc, /sys or /dev; never parsed), to :data:`SMALL_FILE_LIMIT` unless :data:`STATE_LIMITS` names it.
 STATE_FILES = (".managed", "models_dev_cache.json", "models_dev_cache.etag", "plugins/.install-metadata.json",
-               "bot-desktop/launcher.pid", "bot-desktop/lease.json", "bot-desktop/sandbox.json")
+               "bot-desktop/launcher.pid", "bot-desktop/lease.json", "bot-desktop/sandbox.json",
+               "cache/prompt_cache_routes.json", "cache/local_endpoint_probes.json", "cache/image_token_costs.json",
+               "cache/tool_discovery_cache.json")
 # State Hermes keeps larger than SMALL_FILE_LIMIT, with its bound (bytes). The models.dev registry: 3.2 to 7.1 MB in the
 # homes of a gateway in use on 2026-12-19 (4.3 MB in August, growing): 16 MiB. The live plugin catalog
 # (``hermes_cli/plugin_catalog.py``: ``_stale_live_cache`` reads it whole): 6.5 MB there; Hermes refuses a download of
 # it larger than 16 MiB (``_MAX_LIVE_BYTES``, 0.23.2 to main), so a larger file is none Hermes wrote.
 STATE_LIMITS = {"models_dev_cache.json": 16 << 20, "cache/plugin-catalog.json": 16 << 20}
-# JSON Hermes keeps at the top of a home and in ``cache/`` under names that change with the release and the provider
-# (``utils/files.py:read_json_or_empty``: prompt-cache routes, endpoint probes, image token costs; on 0.23.2 the tool
-# discovery cache; with other providers their model metadata, reasoning caps): every ``*.json`` there is bounded as
-# the named files are. The largest such file in the homes of a gateway in use was 359 KB (2026-12-19), those of
-# STATE_LIMITS aside.
-STATE_JSON_FOLDERS = ("", "cache")
+# State Hermes keeps under names that change with the release and the provider (``utils/files.py:read_json_or_empty``:
+# prompt-cache routes, endpoint probes, image token costs; on 0.23.2 the tool discovery cache and a failed left-core
+# install's marker ``cache/left-core-<plugin>.failed``; with other providers their model metadata, reasoning caps):
+# every ``*.json`` at the top of the home (where Hermes also keeps its databases and logs, which it does not read whole)
+# and every regular file directly in ``cache/`` is bounded as the named files are. The largest such file in the homes
+# of a gateway in use was 359 KB (2026-12-19), those of STATE_LIMITS aside; the other files of their ``cache/`` held 4 KB
+# at most.
+STATE_JSON_FOLDERS = ("",)
+STATE_WHOLE_FOLDERS = ("cache",)
+# Logs Hermes appends to there and does not read whole in a turn (``cache/left-core-notices.jsonl``): their kind is
+# bounded, not their size; the contract test fails where a later Hermes reads one whole.
+APPENDED = (".jsonl", ".log")
 # Files Hermes opens in a member's turn and reads in pages (SQLite), not whole: their kind is bounded, not their size.
 STATE_PAGED = ("telemetry/shared_metrics/metrics.sqlite3",)
-# Folders where Hermes keeps its own state and opens files by names no list here can hold for every release: every
-# entry of one of them, and of the top of the home, that is a FIFO or a device, or a link into /proc, /sys or /dev, is
-# a finding (:func:`_swept`). A socket is not (opening one fails at once: the desktop's ``rfb.sock``, ``gateway.sock``),
-# nor a folder, nor a regular file. Hermes reads such entries by other names than the ones above only where a release
-# adds one, which the contract test then names.
-STATE_FOLDERS = ("cache", "bot-desktop")
+# Folders where Hermes keeps its own state and opens files by names no list here can hold for every release (for
+# reading, and for writing, which a FIFO holds as well: the logs of a member's turn, ``logs/agent.log`` and
+# ``logs/errors.log``, and ``cache/scratch/.last_prune``, recorded on main by the contract test; the shared metrics
+# database's journal and WAL beside it, which SQLite opens by itself): every entry of one of them, and of the top of the
+# home, that is a FIFO or a device, or a link into /proc, /sys or /dev, is a finding (:func:`_swept`). A socket is not
+# (opening one fails at once: the desktop's ``rfb.sock``, ``gateway.sock``), nor a folder, nor a regular file. Hermes
+# reads such entries by other names than the ones above only where a release adds one, which the contract test then
+# names.
+STATE_FOLDERS = ("cache", "bot-desktop", "telemetry/shared_metrics", "logs", "cache/scratch")
 
 # YAML Hermes reads from a profile's home in a member's routed turn beside config.yaml, the manifests and the skills'
 # frontmatter (the fremd review of 4.2.5, executed on main, 1.0.6 and 0.23.2: 1 153 bytes of aliases in
@@ -983,6 +994,12 @@ STATE_FOLDERS = ("cache", "bot-desktop")
 # ``display`` section names (``path``, ``paths``) are locked keys of the allowlist instead.
 YAML_SUFFIXES = (".yaml", ".yml")
 HOME_YAML_FOLDERS = ("status_phrases", "status_phrases.yaml", "locales", "skins", "proxy")
+# Folders the look lists to find files Hermes opens by their names: the top of the home, its YAML folders and the state
+# folders. Hermes opens such a file by its name, which a process that may search the folder and not list it can do, so a
+# folder of these that is there and cannot be listed is a finding (:data:`UNLISTED`; the independent review of 4.2.6,
+# executed on main: a FIFO at ``cache/prompt_cache_routes.json`` in a ``cache/`` of mode 0311 passed and held the turn,
+# for a gateway that does not run as root).
+LISTED_FOLDERS = ("",) + HOME_YAML_FOLDERS + STATE_FOLDERS
 # Hermes' copies of config.yaml (``hermes_cli/config_backups.py``: ``backups/config/config.yaml.<reason>.<time>``):
 # the newest ``good`` one (the greatest name) is parsed with Hermes' loader when the file breaks
 # (``load_newest_good_backup``, 0.23.2, 1.0.6 and main) and read while a turn's configuration loads: YAML too, whatever
@@ -1038,14 +1055,17 @@ def _home_look(home: Path) -> tuple[list[Path], list[Path]]:
 def _state_paths(home: Path, budget: _Budget, top: list[tuple[str, bool]]) -> tuple[list[Path], list[Path]]:
     """``(the files of Hermes' own state in home it reads whole or in pages in a member's turn, every entry of the top
     of the home and of its STATE_FOLDERS)``: :data:`STATE_FILES`, :data:`STATE_LIMITS`, :data:`STATE_PAGED` whether
-    they are there or not, and each ``*.json`` that is no folder at the top of the home and in ``cache/``
-    (:data:`STATE_JSON_FOLDERS`); ``top``: the listing of the home, each further entry listed taken from ``budget``."""
+    they are there or not, each ``*.json`` that is no folder at the top of the home (:data:`STATE_JSON_FOLDERS`) and
+    each entry of ``cache/`` that is no folder (:data:`STATE_WHOLE_FOLDERS`); ``top``: the listing of the home, each
+    further entry listed taken from ``budget``."""
     listed = {"": top}
     for folder in STATE_FOLDERS:
         listed[folder] = _listing(home / folder, budget, home / folder)
     named = [home / name for name in STATE_FILES + tuple(STATE_LIMITS) + STATE_PAGED]
-    found = sorted(home / folder / name for folder in STATE_JSON_FOLDERS for name, is_dir in listed.get(folder, ())
-                   if not is_dir and name.lower().endswith(".json"))
+    found = sorted([home / folder / name for folder in STATE_JSON_FOLDERS for name, is_dir in listed.get(folder, ())
+                    if not is_dir and name.lower().endswith(".json")]
+                   + [home / folder / name for folder in STATE_WHOLE_FOLDERS for name, is_dir in listed.get(folder, ())
+                      if not is_dir and not name.lower().endswith(APPENDED)])
     swept = sorted(home / folder / name for folder, entries in listed.items() for name, _is_dir in entries)
     return list(dict.fromkeys(named + found)), swept
 
@@ -1128,7 +1148,9 @@ def home_unreadable(home: Path) -> list[tuple[Path, str]]:
 
     def whole(path: Path) -> bool:
         return read_whole(home, path)
-    found = _unreadable(paths, whole, lambda path: whole_limit(home, path))
+    found = [(home / folder if folder else home, UNLISTED) for folder in LISTED_FOLDERS
+             if _unlisted(home / folder if folder else home)]
+    found += _unreadable(paths, whole, lambda path: whole_limit(home, path))
     named = {path for path, _what in found}
     found += [(path, what) for path, what in _swept(swept) if path not in named]
     return found or _beyond(paths, whole, config_path(home), home / "plugins", home)
@@ -1317,12 +1339,13 @@ def _beyond(paths: list[Path], whole: Any, config: Optional[Path], plugins: Opti
         parsed += len(text)
         if parsed > HOME_YAML_BYTES:
             return [(path, TOO_MUCH)]
+        each_turn = path == config or (home is not None and _home_yaml_file(home, path)
+                                       and not any(path.parent == home / folder for folder in CONFIG_COPIES))
         values: list[int] = []
         what = _yaml_shape(text, values)
         if what is not None:
             return [(path, what)]
-        if path == config or (home is not None and _home_yaml_file(home, path)
-                              and not any(path.parent == home / folder for folder in CONFIG_COPIES)):
+        if each_turn:
             turn += max(values, default=0)       # YAML Hermes loads in every routed turn (HOME_TURN_VALUES)
             if turn > HOME_TURN_VALUES:
                 return [(path, TURN_VALUES)]
@@ -1369,7 +1392,7 @@ def _yaml_shape(text: str, values: Optional[list[int]] = None) -> Optional[str]:
     neither parser reads (Hermes' load fails on it too, and other findings name that). Counted from each parser's events,
     in one pass: the size of an anchored node is known when it ends. A parser that stops at an error has its events up
     to there counted: Hermes' C loader builds the nesting it reads before the error ends its load. ``values``: where
-    the values of all its documents go, for each parser that reads the whole text."""
+    the values of all its documents go, for each parser, read to its end or to where it stopped."""
     read = False
     for name, parse in _yaml_parsers():
         # The pure reader refuses a whole text with one character YAML calls not printable before its first event (the
@@ -1393,45 +1416,52 @@ def _yaml_shape(text: str, values: Optional[list[int]] = None) -> Optional[str]:
 
 def _shape_of(events: Iterable[Any], counted: Optional[list[int]] = None) -> Optional[str]:
     """:func:`_yaml_shape` of one parser's ``events``; raises where the parser does (what it counted until then was
-    within the bounds). ``counted``: where the values of all its documents together go, once every event is read."""
+    within the bounds). ``counted``: where the values of all its documents together go, also those read before the
+    parser stopped at an error or the count stopped at a bound (Hermes' loader reads them each time too: the
+    independent review of 4.2.6, a status phrase file without its closing bracket cost a turn 3 s and counted 0)."""
     anchors: dict[Any, int] = {}
     stack: list[list[Any]] = []      # [values so far, anchor] of each open collection
-    total = done = 0
-    for event in events:
-        kind = type(event).__name__
-        if kind in ("MappingStartEvent", "SequenceStartEvent"):
-            if len(stack) >= HOME_YAML_DEPTH:
-                return TOO_NESTED
-            stack.append([1, getattr(event, "anchor", None)])
-            continue
-        if kind in ("MappingEndEvent", "SequenceEndEvent"):
-            size, anchor = stack.pop()
-        elif kind == "ScalarEvent":
-            size, anchor = 1, getattr(event, "anchor", None)
-            if _costly(getattr(event, "value", None)):
-                return TOO_COSTLY
-        elif kind == "AliasEvent":
-            name = getattr(event, "anchor", None)
-            if any(frame[1] is not None and frame[1] == name for frame in stack):
-                return TOO_MANY_VALUES       # an alias inside its own anchor: expands without end
-            size, anchor = anchors.get(name, 1), None
-        else:
-            if kind == "DocumentEndEvent":
-                done, total = done + total, 0
-            continue
-        if anchor is not None:
-            anchors[anchor] = size
-        if stack:
-            stack[-1][0] += size
-            if stack[-1][0] > HOME_VALUES:
-                return TOO_MANY_VALUES
-        else:
-            total += size
-            if total > HOME_VALUES:
-                return TOO_MANY_VALUES
-    if counted is not None:
-        counted.append(done + total)
-    return None
+    total = seen = 0                 # values of the open document; of all documents, aliases expanded
+    try:
+        for event in events:
+            kind = type(event).__name__
+            if kind in ("MappingStartEvent", "SequenceStartEvent"):
+                if len(stack) >= HOME_YAML_DEPTH:
+                    return TOO_NESTED
+                stack.append([1, getattr(event, "anchor", None)])
+                seen += 1
+                continue
+            if kind in ("MappingEndEvent", "SequenceEndEvent"):
+                size, anchor = stack.pop()
+            elif kind == "ScalarEvent":
+                size, anchor = 1, getattr(event, "anchor", None)
+                seen += 1
+                if _costly(event):
+                    return TOO_COSTLY
+            elif kind == "AliasEvent":
+                name = getattr(event, "anchor", None)
+                if any(frame[1] is not None and frame[1] == name for frame in stack):
+                    return TOO_MANY_VALUES       # an alias inside its own anchor: expands without end
+                size, anchor = anchors.get(name, 1), None
+                seen += size
+            else:
+                if kind == "DocumentEndEvent":
+                    total = 0
+                continue
+            if anchor is not None:
+                anchors[anchor] = size
+            if stack:
+                stack[-1][0] += size
+                if stack[-1][0] > HOME_VALUES:
+                    return TOO_MANY_VALUES
+            else:
+                total += size
+                if total > HOME_VALUES:
+                    return TOO_MANY_VALUES
+        return None
+    finally:
+        if counted is not None:
+            counted.append(seen)
 
 
 # A YAML 1.1 sexagesimal integer (``1:30`` is 90): Hermes' loader computes it part by part with a growing base
@@ -1442,16 +1472,24 @@ def _shape_of(events: Iterable[Any], counted: Optional[list[int]] = None) -> Opt
 # digits per part the same way. Of 33 forms measured (ints in every base, floats, sexagesimal floats, timestamps,
 # binary, long keys, merge keys, anchors, tags, plain, quoted and block scalars, comments) only this one grew faster than
 # its bytes; ints of more than 4 300 decimal digits and sexagesimal floats past a float's range fail at once. A real
-# profile writes a time as two or three parts: a scalar of digits and colons (underscores, a sign and a fraction
-# aside) with more than HOME_YAML_PARTS parts is a finding, whatever its style and tag.
+# profile writes a time as two or three parts: a scalar of more than HOME_YAML_PARTS parts is a finding where it can
+# be read as such a number. Without a tag that is a plain scalar of digits and colons (the resolver's pattern, ASCII,
+# underscores, a sign and a fraction aside; a quoted one too, which is a string, to be safe); with a tag, any value of
+# that many colons: the constructor reads each part with Python's ``int()``, which takes spaces, a sign and every
+# Unicode digit (the independent review of 4.2.6, executed on main: ``!!int 1:+0:+0…``, ``!!int "1: 0: 0…"`` and
+# Arabic-Indic zeros, 614 KB each, passed and cost a turn 7 to 20 s more).
 HOME_YAML_PARTS = 64
 _SEXAGESIMAL = re.compile(r"[-+]?[0-9:]*(?:\.[0-9]*)?")
 
 
-def _costly(value: Any) -> bool:
-    """Whether the scalar ``value`` reads as a sexagesimal number of more than :data:`HOME_YAML_PARTS` parts."""
-    return isinstance(value, str) and value.count(":") >= HOME_YAML_PARTS \
-        and _SEXAGESIMAL.fullmatch(value.replace("_", "")) is not None
+def _costly(event: Any) -> bool:
+    """Whether the scalar ``event`` can be read as a sexagesimal number of more than :data:`HOME_YAML_PARTS` parts."""
+    value = getattr(event, "value", None)
+    if not isinstance(value, str) or value.count(":") < HOME_YAML_PARTS:
+        return False
+    if getattr(event, "tag", None) is not None:
+        return True                      # an explicit tag (``!!int`` in any spelling): every part goes through int()
+    return _SEXAGESIMAL.fullmatch(value.replace("_", "")) is not None
 
 
 # Hermes' readers of a home's YAML files do not drop the same byte order marks at the start of a file: one decodes it as
@@ -1579,7 +1617,10 @@ def left_core_installs_as_written(home: Path, config: dict[str, Any]) -> list[tu
 
 
 def _yaml_text(config: dict[str, Any]) -> str:
-    """``config`` (plain data) as YAML text Hermes' loader reads back as the same data."""
+    """``config`` (plain data) as YAML text Hermes' loader (YAML 1.1) reads back as the same data: every string double
+    quoted, so none reads as another type (``off``, ``y``, ``1:30`` are a bool and a number to YAML 1.1; the independent
+    review of 4.2.6: the stand-in home's file read otherwise than the one the apply writes)."""
+    style = "\""
     try:
         import io
 
@@ -1587,10 +1628,14 @@ def _yaml_text(config: dict[str, Any]) -> str:
     except ImportError:
         import yaml  # type: ignore
 
-        return yaml.safe_dump(config, sort_keys=False)
+        class _Dumper(yaml.SafeDumper):
+            pass
+        _Dumper.add_representer(str, lambda r, d: r.represent_scalar("tag:yaml.org,2002:str", d, style=style))
+        return yaml.dump(config, Dumper=_Dumper, sort_keys=False, allow_unicode=True)
     out = io.StringIO()
     writer = YAML(typ="safe")
     writer.default_flow_style = False
+    writer.representer.add_representer(str, lambda r, d: r.represent_scalar("tag:yaml.org,2002:str", d, style=style))
     writer.dump(config, out)
     return out.getvalue()
 

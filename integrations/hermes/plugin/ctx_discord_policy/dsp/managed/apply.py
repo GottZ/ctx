@@ -555,7 +555,7 @@ def apply(desired: Desired, *, root: Optional[Path] = None, dry_run: bool = Fals
             planned.remove(item)
             home = hermes_api.profile_home(profile, root)
             replaced_now = False
-            before = _bytes_of(home)
+            before = _state_of(home)
             try:
                 hermes_api.write_config_raw(home, doc)
                 replaced_now = True
@@ -568,7 +568,7 @@ def apply(desired: Desired, *, root: Optional[Path] = None, dry_run: bool = Fals
                 report.problems.append(f"profile {profile!r}: {why}; the servers that use it are not let in and no "
                                        "new route leads there")
                 checks[profile] = ProfileCheck(profile, (why,))
-                if not replaced_now and before is not None and _bytes_of(home) == before:
+                if not replaced_now and before is not None and _state_of(home) == before:
                     # the file is as it was: the ledger claims nothing this run did not write there. One written but
                     # not read back as written, or changed by a write that raised afterwards (Hermes' writer copies
                     # the file in place where a rename cannot be used and can raise after that: 0.23.2, 1.0.6 and
@@ -924,10 +924,14 @@ def _removals_only(root: Path, data_dir: Path, saved: dict, led: dict, wish: Fil
             "Hermes' allowlist all the same: " + "; ".join(c.line() for c in done.changes)]
 
 
-def _bytes_of(home: Path) -> Optional[bytes]:
-    """The bytes of ``config.yaml`` of ``home``, or None where it cannot be read (or is beyond what a check reads)."""
+def _state_of(home: Path) -> Optional[tuple]:
+    """``config.yaml`` of ``home`` as it is: ``("missing",)``, ``("bytes", its bytes)``, or None where it cannot be
+    read (or is beyond what a check reads): two equal states are the same file."""
+    path = hermes_api.config_path(home)
     try:
-        return hermes_api.read_small(hermes_api.config_path(home))
+        return ("bytes", hermes_api.read_small(path))
+    except (FileNotFoundError, NotADirectoryError):
+        return ("missing",)
     except (OSError, ValueError):
         return None
 

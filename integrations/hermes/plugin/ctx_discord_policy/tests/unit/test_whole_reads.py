@@ -79,10 +79,12 @@ def test_the_large_state_hermes_keeps_passes_up_to_its_bound(world, where):
 
 
 @pytest.mark.parametrize("where", ["cache/a_cache_of_a_later_release", "bot-desktop/env", "log_hash_salt",
-                                   "a_file_of_a_later_release"])
+                                   "a_file_of_a_later_release", "logs/agent.log", "logs/errors.log",
+                                   "cache/scratch/.last_prune"])
 def test_a_fifo_or_device_among_hermes_state_is_named_by_any_name(world, where):
     """Hermes opens files at the top of the home, in ``cache/`` and ``bot-desktop/`` by names that change from release
-    to release: a FIFO or a device there is named whatever its name. Red on 4.2.5: no finding."""
+    to release, and writes the logs of a member's turn and its scratch marker by name (a FIFO holds a writer as it
+    holds a reader): a FIFO or a device there is named whatever its name. Red on 4.2.5: no finding."""
     home = world.home("members")
     path = home / where
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -139,18 +141,22 @@ def test_hermes_state_counts_toward_what_the_look_lets_hermes_read_whole(world):
 def test_the_runtime_check_sees_a_fifo_put_among_hermes_state_and_not_hermes_own_rewrites(world):
     """The runtime hook reuses a check while its inputs' signature stands: a FIFO or a link put into ``cache/`` or
     ``bot-desktop/`` changes it at once; Hermes rewriting a cache there (a new regular file in place of the old) does
-    not, so a member's turn that updates a cache costs the next message no new check. Red on 4.2.5: the FIFO left the
-    signature as it was."""
+    not, nor a turn's scratch file or log, so a member's turn costs the next message no new check. Red on 4.2.5: the FIFO
+    left the signature as it was."""
     from dsp.policy import hooks
 
     home = world.home("members")
     (home / "cache").mkdir()
     path = home / "cache" / "prompt_cache_routes.json"
     path.write_text("{}", encoding="utf-8")
+    (home / "cache" / "scratch").mkdir()
+    (home / "logs").mkdir()
     before = hooks.check_inputs("members", world.root)
     spare = home / "cache" / ".tmp-write"
     spare.write_text('{"route": "longer than before"}', encoding="utf-8")
     os.replace(spare, path)
+    (home / "cache" / "scratch" / "turn-1").write_text("x", encoding="utf-8")       # a turn's scratch file, a log
+    (home / "logs" / "agent.log").write_text("a line\n", encoding="utf-8")
     assert hooks.check_inputs("members", world.root) == before
     os.unlink(path)
     os.mkfifo(path)
@@ -165,17 +171,29 @@ def _sexagesimal(parts: int, head: str = "x: ") -> str:
 
 @pytest.mark.parametrize("where", ["config.yaml", "status_phrases.yaml", "status_phrases/more.yaml",
                                    "skins/default.yaml", "plugins/other/plugin.yaml", "skills/notes/SKILL.md"])
-@pytest.mark.parametrize("form", ["plain", "tagged int", "quoted with an int tag", "a key", "underscores and sign"])
+@pytest.mark.parametrize("form", ["plain", "tagged int", "quoted with an int tag", "a key", "underscores and sign",
+                                  "a sign in each part", "a space in each part", "Arabic-Indic digits",
+                                  "a verbatim tag", "a %TAG handle"])
 def test_a_sexagesimal_number_of_many_parts_is_named(world, where, form):
     """#738 point 2 (executed on main, 1.0.6 and 0.23.2): Hermes' loader computes a YAML 1.1 sexagesimal integer part
     by part with a growing base, in time that grows with the square of its parts: 524 313 bytes of ``1:00:00…`` in
     ``status_phrases.yaml`` cost every routed turn 3.8 to 8.5 s, within every bound of 4.2.5. A scalar of more than 64
-    such parts is named wherever the look parses YAML, in any style an int tag reads. Red on 4.2.5: no finding."""
+    such parts is named wherever the look parses YAML, in any style an int tag reads; with a tag, whatever its parts
+    hold, since the constructor reads each with ``int()`` (the independent review of 4.2.6, executed on main: a sign
+    or a space in each part, or Arabic-Indic digits, passed the first build and cost a turn 7 to 20 s more). Red on
+    4.2.5: no finding."""
     home = world.home("members")
     body = {"plain": _sexagesimal(65), "tagged int": "x: !!int " + _sexagesimal(65, ""),
             "quoted with an int tag": 'x: !!int "' + _sexagesimal(65, "").strip() + '"\n',
             "a key": _sexagesimal(65, "").strip() + ": 1\n",
-            "underscores and sign": "x: -1_0" + ":0_0" * 64 + "\n"}[form]
+            "underscores and sign": "x: -1_0" + ":0_0" * 64 + "\n",
+            "a sign in each part": "x: !!int 1" + ":+0" * 64 + "\n",
+            "a space in each part": 'x: !!int "1' + ": 0" * 64 + '"\n',
+            "Arabic-Indic digits": "x: !!int 1" + ":\u0660" * 64 + "\n",
+            "a verbatim tag": "x: !<tag:yaml.org,2002:int> " + _sexagesimal(65, ""),
+            "a %TAG handle": "%TAG !e! tag:yaml.org,2002:\n---\nx: !e!int " + _sexagesimal(65, "")}[form]
+    if form == "a %TAG handle" and where in ("config.yaml", "skills/notes/SKILL.md"):
+        pytest.skip("a directive stands before the document, not inside config.yaml's or a frontmatter's text")
     path = home / where
     path.parent.mkdir(parents=True, exist_ok=True)
     text = "---\n" + body + "---\nbody\n" if where.endswith("SKILL.md") else body
@@ -269,3 +287,66 @@ def test_a_good_copy_beyond_a_bound_is_named_with_its_remedy(world):
     assert len(problems) == 1 and str(path) in problems[0], problems
     assert problems[0].endswith("; " + "remove that copy (Hermes loads its newest good copy of config.yaml when the "
                                 "file breaks, and writes a new one the next time it loads the file)"), problems
+
+
+
+def test_values_read_before_a_parser_stops_count_toward_the_turn(world):
+    """The independent review of 4.2.6 (executed on main): a status phrase file without its closing bracket reads to
+    its end in neither parser, and the values read until then counted 0, while Hermes' loader reads them in every turn
+    (twice: C, then pure) before it fails: ten such files passed and cost a turn 45 s more, the check itself 97 s. Those
+    values count now, and the file where they pass the turn's bound is named (the look reads no further). Red on 4.2.5:
+    no finding."""
+    home = world.home("members")
+    (home / "status_phrases").mkdir()
+    first = home / "status_phrases" / "p0.yaml"
+    first.write_text("thinking: [" + "p, " * 12_000 + "\n", encoding="utf-8")
+    assert hermes_api.home_unreadable(home) == []
+    second = home / "status_phrases" / "p1.yaml"
+    second.write_text("thinking: [" + "p, " * 12_000 + "\n", encoding="utf-8")
+    found = hermes_api.home_unreadable(home)
+    assert [named for named, _what in found] == [second], found       # on 4.2.5: []
+    assert found[0][1] == hermes_api.TURN_VALUES
+
+
+@pytest.mark.parametrize("folder", ["", "cache", "bot-desktop", "skins", "locales", "status_phrases"])
+def test_a_folder_hermes_opens_files_in_by_name_that_cannot_be_listed_is_named(world, monkeypatch, folder):
+    """The independent review of 4.2.6 (executed on main, a gateway without root's rights): ``cache/`` of mode 0311 let
+    Hermes open ``cache/prompt_cache_routes.json`` by its name, a FIFO, while the look could not list the folder and
+    passed; the turn hung. Such a folder of the home (the top, its YAML and state folders) is a finding, as a saved
+    logins' folder is. Listing is stood in for (the tests run as root). Red on 4.2.5: no finding."""
+    home = world.home("members")
+    target = home / folder if folder else home
+    target.mkdir(parents=True, exist_ok=True)
+    real = os.scandir
+
+    def scandir(path="."):
+        if os.fspath(path) == os.fspath(target):
+            raise PermissionError(13, "Permission denied", os.fspath(path))
+        return real(path)
+    monkeypatch.setattr(os, "scandir", scandir)
+    found = hermes_api.home_unreadable(home)
+    assert (target, "a folder the check cannot list") in found, found
+
+
+@pytest.mark.parametrize("where", ["cache/left-core-agent-importers.failed", "cache/a_state_file_of_a_later_release"])
+def test_every_file_directly_in_cache_is_bounded_in_size(world, where):
+    """Hermes 0.23.2 reads ``cache/left-core-<plugin>.failed`` whole in a member's turn (recorded by the contract test):
+    every regular file directly in ``cache/`` is bounded like the JSON there. Red on 4.2.5: no finding."""
+    home = world.home("members")
+    path = home / where
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "wb") as out:
+        out.truncate(MIB + 1)
+    found = hermes_api.home_unreadable(home)
+    assert [named for named, _what in found] == [path], found
+    assert found[0][1] == hermes_api.TOO_LARGE
+
+
+def test_a_fifo_beside_the_shared_metrics_database_is_named(world):
+    """SQLite opens the database's journal and WAL beside it by itself: a FIFO there is named. Red on 4.2.5: no
+    finding."""
+    home = world.home("members")
+    folder = home / "telemetry" / "shared_metrics"
+    folder.mkdir(parents=True)
+    os.mkfifo(folder / "metrics.sqlite3-wal")
+    assert hermes_api.home_unreadable(home) == [(folder / "metrics.sqlite3-wal", "a FIFO")]

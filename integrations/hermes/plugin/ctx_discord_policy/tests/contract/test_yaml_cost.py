@@ -37,6 +37,10 @@ def _forms(n: int) -> dict[str, str]:
         "sexagesimal int, 59s": "x: 1" + ":59" * (n // 3) + "\n",
         "sexagesimal int, explicit tag": "x: !!int 1" + ":00" * (n // 3) + "\n",
         "sexagesimal int, quoted with a tag": 'x: !!int "1' + ":00" * (n // 3) + '"\n',
+        "sexagesimal int, tag, a sign in each part": "x: !!int 1" + ":+0" * (n // 3) + "\n",
+        "sexagesimal int, tag, a space in each part": 'x: !!int "1' + ": 0" * (n // 3) + '"\n',
+        "sexagesimal int, tag, Arabic-Indic digits": "x: !!int 1" + ":\u0660" * (n // 3) + "\n",
+        "sexagesimal int, verbatim tag": "x: !<tag:yaml.org,2002:int> 1" + ":00" * (n // 3) + "\n",
         "sexagesimal float": "x: 1" + ":00" * (n // 3) + ".5\n",
         "decimal int": "x: " + "9" * min(n, 4000) + "\n",
         "binary int": "x: 0b" + "1" * n + "\n",
@@ -56,14 +60,19 @@ def _forms(n: int) -> dict[str, str]:
 
 
 def _values(text: str) -> int:
-    """The nodes Hermes' loader builds for ``text`` (each mapping, list and scalar; an alias once), by ruamel's
-    events: what its cost per value is counted on."""
+    """The nodes Hermes' loader reads for ``text`` (each mapping, list and scalar; an alias once), by ruamel's events,
+    up to where its parser stops at an error: what its cost per value is counted on."""
     from ruamel.yaml import YAML
 
     parser = YAML(typ="safe", pure=True)
     parser.version = (1, 1)
-    return sum(1 for event in parser.parse(text)
-               if type(event).__name__ in ("ScalarEvent", "MappingStartEvent", "SequenceStartEvent"))
+    count = 0
+    try:
+        for event in parser.parse(text):
+            count += type(event).__name__ in ("ScalarEvent", "MappingStartEvent", "SequenceStartEvent")
+    except Exception:  # noqa: BLE001 -- Hermes' loader reads as far, then fails
+        pass
+    return count
 
 
 def _seconds(load, text: str) -> float:
@@ -126,12 +135,14 @@ def test_red_no_yaml_document_the_look_passes_costs_hermes_loader_more_than_its_
     assert not over, over
 
 
-def test_red_the_yaml_hermes_loads_in_a_members_turn_is_bounded_in_values_together(api, tmp_path, monkeypatch):
+@pytest.mark.parametrize("closed", [True, False])
+def test_red_the_yaml_hermes_loads_in_a_members_turn_is_bounded_in_values_together(api, tmp_path, monkeypatch, closed):
     """Hermes loads every status phrase file of a member's home in every routed turn
     (``gateway/status_phrases.py:resolve_status_phrase_catalog``), each with its loader, at a cost per value: three
     files of 9 000 values each, each within the bound of one document, cost a turn three times one. If the look passes
-    such a home, the YAML Hermes loaded for the turn holds at most 20 000 values (with ``config.yaml``). Red on 4.2.5:
-    the look passed 27 000 values in three files."""
+    such a home, the YAML Hermes loaded for the turn holds at most 20 000 values (with ``config.yaml``). The same for
+    files without their closing bracket, which Hermes' loader reads to the end before it fails (the independent review
+    of 4.2.6: they counted 0). Red on 4.2.5: the look passed 27 000 values in three files."""
     from gateway import status_phrases
     from hermes_constants import reset_hermes_home_override, set_hermes_home_override
 
@@ -139,7 +150,7 @@ def test_red_the_yaml_hermes_loads_in_a_members_turn_is_bounded_in_values_togeth
     (home / "status_phrases").mkdir(parents=True)
     for number in range(3):
         (home / "status_phrases" / f"p{number}.yaml").write_text(
-            "thinking: [" + ", ".join(f"p{i}" for i in range(8_998)) + "]\n", encoding="utf-8")
+            "thinking: [" + ", ".join(f"p{i}" for i in range(8_998)) + ("]\n" if closed else "\n"), encoding="utf-8")
     loaded = []
     merge = status_phrases._merge_phrase_file
 

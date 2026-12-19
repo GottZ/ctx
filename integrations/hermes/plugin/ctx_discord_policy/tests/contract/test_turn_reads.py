@@ -72,7 +72,8 @@ def _candidates(member: Path, data: dict) -> dict[str, str]:
 
 @pytest.fixture(scope="module")
 def recording(hermes, tmp_path_factory):
-    """``(root, member home, files opened, rounds)``: the turn recorded until no new place is asked about."""
+    """``(root, member home, files opened for reading, files opened for writing by their names)``: the turn recorded
+    until no new place is asked about."""
     tmp_path = tmp_path_factory.mktemp("turn-reads")
     with pytest.MonkeyPatch.context() as monkeypatch:
         w = build_world(hermes, tmp_path, monkeypatch)
@@ -82,14 +83,17 @@ def recording(hermes, tmp_path_factory):
             (member / where).parent.mkdir(parents=True, exist_ok=True)
             (member / where).write_text(text, encoding="utf-8")
         opened: set[str] = set()
+        written: set[str] = set()
         placed: set[str] = set()
         rounds = []
         for number in range(ROUNDS):
             data = _record(hermes, root, member, tmp_path / f"round-{number}.json")
             assert data["error"] is None and data["answer"], data      # the turn ran to the stand-in's answer
             opened |= set(data["opened"]) | set(data["sqlite"])
+            written |= set(data["written"])
             put = _candidates(member, data)
-            rounds.append({"opened": data["opened"], "sqlite": data["sqlite"], "candidates": sorted(put)})
+            rounds.append({"opened": data["opened"], "written": data["written"], "sqlite": data["sqlite"],
+                           "candidates": sorted(put)})
             if not set(put) - placed:
                 break                        # no new place: what Hermes moved aside again is no new read
             placed |= set(put)
@@ -98,8 +102,8 @@ def recording(hermes, tmp_path_factory):
                 (member / where).write_text(text, encoding="utf-8")
         else:
             pytest.fail(f"Hermes asked about new places in each of {ROUNDS} rounds: {rounds[-1]['candidates']}")
-        hermes.write_report("turn-reads", {"opened": sorted(opened), "rounds": rounds})
-        yield root, member, opened
+        hermes.write_report("turn-reads", {"opened": sorted(opened), "written": sorted(written), "rounds": rounds})
+        yield root, member, opened, written
         _forget_plugin_modules()
 
 
@@ -109,7 +113,7 @@ def test_every_file_hermes_opens_in_a_members_turn_is_one_the_look_bounds(record
     from dsp import hermes_api
     from dsp.managed import workspace
 
-    _root, member, opened = recording
+    _root, member, opened, _written = recording
     assert "SOUL.md" in opened and "config.yaml" in opened, sorted(opened)     # the recording sees Hermes' reads
     looked_at = {str(path.relative_to(member)) for path in hermes_api.home_paths(member)}
     assert not sorted(where for where in opened if not _own(where) and where not in looked_at), \
@@ -122,16 +126,17 @@ def test_every_file_hermes_opens_in_a_members_turn_is_one_the_look_bounds(record
 def test_the_look_names_each_file_hermes_opens_in_a_members_turn_spoiled(recording, kind):
     """At every file the turn opened, a FIFO (Hermes' open waits for a writer: the turn hangs), a link to /dev/zero
     (read without end) and a file larger than every bound (Hermes reads it whole) are named by the look, so the check
-    fails before a member's turn starts. Red on 4.2.5: the files above."""
+    fails before a member's turn starts; at every file the turn opened for writing by its name, a FIFO (the open waits
+    for a reader). Red on 4.2.5: the files above."""
     from dsp import hermes_api
 
-    _root, member, opened = recording
+    _root, member, opened, written = recording
     if kind == "dev-zero" and not os.path.exists("/dev/zero"):
         pytest.skip("no /dev/zero")
     missed = []
-    for where in sorted(w for w in opened if not _own(w)):
+    for where in sorted(w for w in (opened | written if kind == "fifo" else opened) if not _own(w)):
         path = member / where
-        whole = hermes_api.read_whole(member, path)
+        whole = hermes_api.read_whole(member, path) and where in opened
         if kind == "oversize" and not whole:
             continue                         # read in pages (SQLite), not whole: its kind is bounded, not its size
         saved = None
@@ -159,4 +164,37 @@ def test_the_look_names_each_file_hermes_opens_in_a_members_turn_spoiled(recordi
             os.unlink(path)
             if saved is not None:
                 os.replace(saved, path)
+    assert not missed, missed
+
+
+def test_a_folder_the_look_cannot_list_hides_no_file_hermes_opens_in_a_members_turn(recording, monkeypatch):
+    """The independent review of 4.2.6 (executed on main, a gateway without root's rights): Hermes opens a file by its
+    name in a folder it may search and not list, and the look, which lists the folder, passed a FIFO there. For every
+    folder holding a file the turn opened, that folder made unlistable (stood in for: the tests run as root) either is
+    named, or the file is one the look names by itself. Left out: ``backups/config/``, where Hermes finds its copies by
+    listing the folder too. Red on 4.2.5: ``cache/``, ``bot-desktop/``, the top of the home."""
+    from dsp import hermes_api
+
+    _root, member, opened, written = recording
+    folders = sorted({str(PurePosixPath(where).parent) for where in opened | written if not _own(where)})
+    real = os.scandir
+    missed = []
+    for folder in folders:
+        if folder in hermes_api.CONFIG_COPIES:
+            continue
+        target = member / folder if folder != "." else member
+
+        def scandir(path=".", target=target):
+            if os.fspath(path) == os.fspath(target):
+                raise PermissionError(13, "Permission denied", os.fspath(path))
+            return real(path)
+        monkeypatch.setattr(os, "scandir", scandir)
+        try:
+            found = hermes_api.home_unreadable(member)
+            named = {str(path.relative_to(member)) for path in hermes_api.home_paths(member)}
+        finally:
+            monkeypatch.setattr(os, "scandir", real)
+        inside = [where for where in opened | written if not _own(where) and str(PurePosixPath(where).parent) == folder]
+        if (target, hermes_api.UNLISTED) not in found and not all(where in named for where in inside):
+            missed.append((folder, [where for where in inside if where not in named]))
     assert not missed, missed

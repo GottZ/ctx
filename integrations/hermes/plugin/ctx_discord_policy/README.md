@@ -153,15 +153,19 @@ adds keeps member profiles closed until it is classified. A profile passes only 
   refuses: they do not read every document alike), and so is such a file that starts with more than one byte order
   mark (Hermes' readers drop different numbers of them and read it two ways). So is a YAML number of more than 64
   parts separated by colons (`1:00:00:...`, which YAML 1.1 reads as one base-60 number and Hermes' loader computes in
-  time that grows with the square of its parts), and YAML that Hermes loads in every routed turn (`config.yaml` and
+  time that grows with the square of its parts; with an explicit tag, any value with as many colons), and YAML that
+  Hermes loads in every routed turn (`config.yaml` and
   the files at the top of the home and in those folders) holding more than 20 000 values together (Hermes' loader
   takes time for each; the homes of a gateway in use held at most about 600). Hermes' own state it reads whole while
   it prepares and runs a member's turn is bounded the same way, never parsed: `.managed`, the models.dev registry
-  (`models_dev_cache.json`, and its ETag), the plugins' install record, every `*.json` at the top of the home and in
-  `cache/` (the live plugin catalog among them) and the desktop launcher's state in `bot-desktop/`; the models.dev
-  registry and the plugin catalog may hold up to 16 MiB each (Hermes keeps them at a few MB), the others 1 MiB. Any
-  entry at the top of the home, in `cache/` or in `bot-desktop/` that is a FIFO or a device, or a link into `/proc`,
-  `/sys` or `/dev`, is a finding whatever its name (a socket is not: an open of one fails at once). The
+  (`models_dev_cache.json`, and its ETag), the plugins' install record, every `*.json` at the top of the home, every
+  file in `cache/` but the logs Hermes appends to (the live plugin catalog among them) and the desktop launcher's state
+  in `bot-desktop/`; the models.dev registry and the plugin catalog may hold up to 16 MiB each (Hermes keeps them at a
+  few MB), the others 1 MiB. Any entry at the top of the home, in `cache/`, `cache/scratch/`, `bot-desktop/`, `logs/`
+  or `telemetry/shared_metrics/` that is a FIFO or a device, or a link into `/proc`, `/sys` or `/dev`, is a finding
+  whatever its name (a socket is not: an open of one fails at once; Hermes opens files there for reading and for
+  writing), and so is one of those folders, or a YAML folder of the home, that the gateway's user cannot list (Hermes
+  opens files in it by their names). The
   same holds for every other folder Hermes' skill finder walks for the profile (`skills.external_dirs`, which is locked
   anyway). The check names such a file or folder and asks Hermes nothing about it. Whatever else fails while one
   profile is checked fails that profile only: an apply, `/policy`, `status`, the settings page and the runtime hook go
@@ -695,17 +699,20 @@ it and run `check-profile` again, until the profile passes, before you restart. 
 then apply (`/policy` → Apply configuration, or `hermes ctx-discord-policy apply`), also where nothing changes, as
 after every update. A member profile that passed under 4.2.5 fails only where
 
-1. an entry at the top of its home, in `cache/` or in `bot-desktop/` is a FIFO or a device, or a link into `/proc`,
-   `/sys` or `/dev` (Hermes opens files there in a member's turn without looking at what they are): remove it;
+1. an entry at the top of its home, in `cache/`, `cache/scratch/`, `bot-desktop/`, `logs/` or
+   `telemetry/shared_metrics/` is a FIFO or a device, or a link into `/proc`, `/sys` or `/dev` (Hermes opens files
+   there in a member's turn without looking at what they are): remove it; or one of those folders, or `skins/`,
+   `locales/`, `status_phrases/` or `proxy/`, cannot be listed by the gateway's user: let it list the folder;
 2. a file of Hermes' own state it reads whole in a member's turn is too large: `models_dev_cache.json` or
    `cache/plugin-catalog.json` above 16 MiB, or `.managed`, `models_dev_cache.etag`, `plugins/.install-metadata.json`,
-   a file of `bot-desktop/` Hermes reads (`launcher.pid`, `lease.json`, `sandbox.json`) or any other `*.json` at the
-   top of the home or in `cache/` above 1 MiB, or all the files Hermes reads whole above 32 MiB together: remove it
-   (Hermes fetches its caches again);
-3. one of its YAML files holds a number of more than 64 parts separated by colons (`1:00:00:...`): write the value as
-   a plain number;
+   a file of `bot-desktop/` Hermes reads (`launcher.pid`, `lease.json`, `sandbox.json`), any other `*.json` at the top
+   of the home or any other file in `cache/` (but a `*.jsonl` or `*.log`) above 1 MiB, or all the files Hermes reads
+   whole above 32 MiB together: remove it (Hermes fetches its caches again);
+3. one of its YAML files holds a number of more than 64 parts separated by colons (`1:00:00:...`, or any value with
+   as many colons under an explicit tag): write the value as a plain number;
 4. `config.yaml` and the YAML at the top of its home and in `status_phrases/`, `locales/`, `skins/` and `proxy/` hold
-   more than 20 000 values together: take out what a member profile does not need.
+   more than 20 000 values together (a file that does not parse to its end counts with what it holds up to there):
+   take out what a member profile does not need.
 
 The other way round, a copy of `config.yaml` Hermes never loads (one under `backups/config/` of another kind than
 `good`, or one beside the file) no longer fails a profile. Two findings read otherwise: a `config.yaml` with two keys

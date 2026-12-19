@@ -729,12 +729,12 @@ def left_core_problems(home: Path, *, row_replaced: bool = False,
                 prepared["platform_toolsets"] = {**(toolsets if isinstance(toolsets, dict) else {}),
                                                  "discord": list(MEMBER_TOOLSETS)}
             written = {plugin for plugin, _label in hermes_api.left_core_installs_as_written(home, prepared)}
-        except Exception:  # noqa: BLE001 -- not asked: the findings stay (fail closed)
+        except Exception:  # noqa: BLE001 -- not asked: the findings stay (fail closed), with the note on the row
             logger.warning("ctx_discord_policy: Hermes cannot be asked about %s as an apply writes it", home,
                            exc_info=True)
-            written = {plugin for plugin, _label in found}
-        still = {plugin for plugin in in_row if plugin in written}
-        found = [(plugin, label) for plugin, label in found if plugin not in in_row or plugin in written]
+        else:
+            still = {plugin for plugin in in_row if plugin in written}
+            found = [(plugin, label) for plugin, label in found if plugin not in in_row or plugin in written]
     return [f"Hermes counts the profile as using {label}, which left its core, and its config.yaml does not rule out "
             f"the install: at the next agent or gateway start Hermes installs the '{plugin}' plugin into the profile by "
             f"itself (hermes_cli/left_core_migration), code and tools no operator moved there; take out what selects it"
